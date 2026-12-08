@@ -1339,7 +1339,8 @@ fn shape_packet(sh: &J) -> Vec<u8> {
         } else {
             w.bool(false);
         }
-        w.f32(0.0);
+        // 行の間（TextPrimitive.lineGapHeight。この位置の f32 と見た: 推測。背景の色と深さの間）
+        w.f32(sh["lg"].as_f64().unwrap_or(0.0) as f32);
         w.bool(sh["depth"].as_bool().unwrap_or(true));
         w.bool(sh["bf"].as_bool().unwrap_or(false));
         w.bool(sh["tbf"].as_bool().unwrap_or(false));

@@ -474,6 +474,13 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
     let st = &mut s.ac.mv;
     let hover_lim = if c.strict { 10 } else { 20 };
     if st.hover >= hover_lim && c.flight.on() {
+        // 足元のチャンクがまだ無い（地形を作っている途中）と、クライアントはその場で止まって待つ。浮いて見えるが不正ではない
+        let pos = crate::world::bedrock::ChunkPos { x: (client[0].floor() as i32) >> 4, z: (client[2].floor() as i32) >> 4, dim: s.dim };
+        if shared.world_in(s.dim).is_some_and(|w| !w.has_chunk(pos, &shared.blocks, shared.fallback_block)) {
+            s.ac.mv.hover = 0;
+            return client;
+        }
+        let st = &mut s.ac.mv;
         let to = st.ground_pos;
         let h = st.hover;
         st.hover = 0;

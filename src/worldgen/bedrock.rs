@@ -38,6 +38,7 @@ fn rename(n: &str) -> &str {
         "twisting_vines_plant" => "twisting_vines",
         "small_dripleaf" => "small_dripleaf_block",
         "big_dripleaf_stem" => "big_dripleaf",
+        "flowering_azalea_leaves" => "azalea_leaves_flowered",
         other => other,
     }
 }
@@ -56,7 +57,7 @@ pub fn to_bedrock(j: &JState) -> (String, Vec<(String, BVal)>) {
     if let Some(a) = p("axis") {
         st.push(("pillar_axis".into(), BVal::S(a.into())));
     }
-    if name.ends_with("_leaves") {
+    if name.ends_with("_leaves") || name == "azalea_leaves_flowered" {
         st.push(("persistent_bit".into(), BVal::B(false)));
         st.push(("update_bit".into(), BVal::B(false)));
     }
@@ -142,7 +143,8 @@ pub fn to_bedrock(j: &JState) -> (String, Vec<(String, BVal)>) {
     // 枝垂れ・ねじれツタ（茎は age 0、先は Java の age）
     if matches!(short, "weeping_vines" | "weeping_vines_plant" | "twisting_vines" | "twisting_vines_plant") {
         let k = if short.starts_with("weeping") { "weeping_vines_age" } else { "twisting_vines_age" };
-        st.push((k.into(), BVal::I(p("age").and_then(|v| v.parse().ok()).unwrap_or(0))));
+        // 統合版の age は 0〜25（生成の表には 31 まであるが、使われるのは 25 まで）
+        st.push((k.into(), BVal::I(p("age").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0).min(25))));
     }
     // ドリップリーフ（統合版は minecraft:cardinal_direction。大きいものは頭かどうかと傾き）
     if short == "small_dripleaf" {

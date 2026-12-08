@@ -64,6 +64,7 @@ const JS_PARTS: &[(&str, &str)] = &[
     ("62-world-cd.js", include_str!("js/api/62-world-cd.js")),
     ("63-item-more.js", include_str!("js/api/63-item-more.js")),
     ("63-world1.js", include_str!("js/api/63-world1.js")),
+    ("65-player-new.js", include_str!("js/api/65-player-new.js")),
     ("70-commands.js", include_str!("js/api/70-commands.js")),
     ("80-ui.js", include_str!("js/api/80-ui.js")),
     ("81-net.js", include_str!("js/api/81-net.js")),
@@ -183,6 +184,12 @@ pub(crate) const EMITTED: &[&str] = &[
     "WorldAfterEvents.messageReceive",
     "WorldAfterEvents.packSettingChange",
     "NetworkBeforeEvents.packetSend",
+    // 12/8 sapi2: 1.26.66 で増えた出来事（events.rs の breaking・sneaking。番号は world1::bit で名前から引く）
+    "WorldAfterEvents.entityStartSneaking",
+    "WorldAfterEvents.entityStopSneaking",
+    "WorldAfterEvents.playerStartBreakingBlock",
+    "WorldAfterEvents.playerCancelBreakingBlock",
+    "WorldBeforeEvents.entityTamed",
 ];
 
 /// ゲームからスクリプトへ渡す出来事（tick でまとめて渡す）
@@ -1028,6 +1035,7 @@ pub fn on_leave(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
         st.rid_of.remove(&id);
         st.id_of.remove(&rid);
         host::entity::forget_nametag(rid);
+        host::entity_more::player_props_forget(rid);
         st.forms.retain(|_, f| f.1 != rid);
         st.queue.push(Ev::Leave { id, name });
     });

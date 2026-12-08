@@ -130,7 +130,9 @@ fn table() -> &'static Vec<(String, Row)> {
     static T: OnceLock<Vec<(String, Row)>> = OnceLock::new();
     T.get_or_init(|| {
         let mut v = vec![];
-        for line in include_str!("../../data/java/custom-entities.tsv").lines() {
+        // パックの横の表を先に（同じ名前なら、そちらが勝つ）
+        let side = super::rpack::side_table("custom-entities.tsv");
+        for line in side.lines().chain(include_str!("../../data/java/custom-entities.tsv").lines()) {
             if line.starts_with('#') || line.trim().is_empty() {
                 continue;
             }
@@ -157,8 +159,11 @@ fn table() -> &'static Vec<(String, Row)> {
 fn models() -> &'static HashMap<String, (String, f32)> {
     static T: OnceLock<HashMap<String, (String, f32)>> = OnceLock::new();
     T.get_or_init(|| {
+        // 埋め込みの表のあとにパックの横の表（同じ名前なら、あとの横の表が勝つ）
+        let side = super::rpack::side_table("entity-models.tsv");
         include_str!("../../data/java/entity-models.tsv")
             .lines()
+            .chain(side.lines())
             .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
             .filter_map(|l| {
                 let f: Vec<&str> = l.split('\t').collect();

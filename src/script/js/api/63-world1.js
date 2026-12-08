@@ -664,8 +664,16 @@
             count: (j) => NR(j.count ?? 1), durability: (j) => NR(j.durability ?? 0), enchantments: (j) => ench(j.enchantments), itemName: (j) => j.item ?? "",
             itemTagsAll: (j) => j["minecraft:match_tool_filter_all"] ?? [], itemTagsAny: (j) => j["minecraft:match_tool_filter_any"] ?? [], itemTagsNone: (j) => j["minecraft:match_tool_filter_none"] ?? [],
         });
+        // 1.26.66 で増えた条件（BDS のゾンビの表で KilledByPlayerOrPetsCondition・PassengerOfEntityCondition・IsBabyCondition。12/8 sh-probe）
+        for (const n of ["IsBabyCondition", "KilledByPlayerCondition", "KilledByPlayerOrPetsCondition"]) mkL(n, "LootItemCondition", {});
+        for (const n of ["DamagedByEntityCondition", "EntityKilledCondition", "KilledByEntityCondition", "PassengerOfEntityCondition"]) mkL(n, "LootItemCondition", { entityType: (j) => j.entity_type ?? "" });
+        mkL("EntityHasMarkVariantCondition", "LootItemCondition", { value: (j) => num(j.value) });
+        mkL("EntityHasVariantCondition", "LootItemCondition", { value: (j) => num(j.value) });
         const COND = { random_chance: "RandomChanceCondition", random_chance_with_looting: "RandomChanceWithLootingCondition", random_difficulty_chance: "RandomDifficultyChanceCondition",
-            random_regional_difficulty_chance: "RandomRegionalDifficultyChanceCondition", match_tool: "MatchToolCondition" };
+            random_regional_difficulty_chance: "RandomRegionalDifficultyChanceCondition", match_tool: "MatchToolCondition",
+            is_baby: "IsBabyCondition", killed_by_player: "KilledByPlayerCondition", killed_by_player_or_pets: "KilledByPlayerOrPetsCondition", damaged_by_entity: "DamagedByEntityCondition",
+            entity_killed: "EntityKilledCondition", killed_by_entity: "KilledByEntityCondition", passenger_of_entity: "PassengerOfEntityCondition",
+            has_mark_variant: "EntityHasMarkVariantCondition", has_variant: "EntityHasVariantCondition" };
         const conds = (a) => (a ?? []).map((c) => new LT[COND[c.condition] ?? "LootItemCondition"](c));
         mkL("LootItemFunction", null, { conditions: (j) => conds(j.conditions) });
         const FN = {
@@ -685,7 +693,8 @@
         for (const [, [n, f]] of Object.entries(FN)) mkL(n, "LootItemFunction", f);
         const fns = (a) => (a ?? []).map((f) => new LT[FN[f.function]?.[0] ?? "LootItemFunction"](f));
         mkL("LootPoolEntry", null, { quality: (j) => j.quality ?? 0, weight: (j) => j.weight ?? 1, subTable: (j) => (j.pools ? new LootTableReference({ path: "" }) : undefined) });
-        mkL("LootItem", "LootPoolEntry", { functions: (j) => fns(j.functions), name: (j) => (j.name ? ItemTypes.get(j.name) ?? new ItemType(j.name) : undefined) });
+        // conditions（1.26.66 の LootItem。BDS は項目の conditions を返す。バニラのゾンビは空、条件はプールの側。12/8 sh-probe）
+        mkL("LootItem", "LootPoolEntry", { conditions: (j) => conds(j.conditions), functions: (j) => fns(j.functions), name: (j) => (j.name ? ItemTypes.get(j.name) ?? new ItemType(j.name) : undefined) });
         mkL("LootTableEntry", "LootPoolEntry", { lootTable: (j) => new LootTable(lpath(j.name ?? "")) });
         mkL("EmptyLootItem", "LootPoolEntry", {});
         const LootTableReference = mkL("LootTableReference", null, { path: (j) => j.path ?? "" });
@@ -842,11 +851,13 @@
             removeAll() { for (const t of [...live.values()]) t.remove(); }
         }
         const psm = new PrimitiveShapesManager();
+        W1.shapesLive = () => [...live.values()];
         Object.defineProperty(World.prototype, "primitiveShapesManager", { configurable: true, get() { return psm; } });
         // あとから入った人にも出す・時間切れを外す
         world.afterEvents.playerSpawn.subscribe((ev) => {
             if (!ev.initialSpawn || !live.size) return;
-            for (const t of live.values()) if (!t._s.vis) W1.R.w1_shape(JSON.stringify({ ...t._s, att: t._s.att?.id, to: [ev.player.id] }));
+            // 見せる相手は 65-player-new.js の _send が決める（visibleTo・hiddenFrom・defaultVisibleToAll）
+            for (const t of live.values()) t._send();
         });
         system.runInterval(() => { for (const t of live.values()) if (t._s.end !== undefined && system.currentTick >= t._s.end) { t._s.on = false; live.delete(t._s.id); } }, 20);
         exportApi(S, { PrimitiveShape, TextPrimitive, PrimitiveShapesManager });

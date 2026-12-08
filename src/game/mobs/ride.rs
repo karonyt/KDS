@@ -389,7 +389,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         // 野生の馬が暴れる
         if x.buck_at > 0 && x.age >= x.buck_at {
             x.buck_at = 0;
-            if rng.range(0, 99) < x.temper {
+            if rng.range(0, 99) < x.temper && crate::script::events::tamed_before(x, Some(s)) {
                 x.tamed = true;
                 x.owner = Some(s.runtime_id as i64);
                 x.meta_dirty = true;

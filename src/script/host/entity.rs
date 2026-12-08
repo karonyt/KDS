@@ -24,6 +24,22 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
         })?,
     )?;
 
+    // fogSettings: 積みを丸ごと置き換えて送る（[[tag, 霧], ...]。/fog と同じ s.extra.fog）
+    o.set(
+        "fog_set",
+        Function::new(ctx.clone(), move |id: String, json: String| {
+            let stack: Vec<(String, String)> = serde_json::from_str(&json).unwrap_or_default();
+            with_w(|w| {
+                if let Some(Ent::Player(cn)) = target(w, &id) {
+                    if let Some(s) = w.sessions.get_mut(&cn) {
+                        s.extra.fog = stack;
+                        let ids: Vec<String> = s.extra.fog.iter().map(|f| f.1.clone()).collect();
+                        s.queue(crate::proto::packets_cmd::player_fog(&ids));
+                    }
+                }
+            });
+        })?,
+    )?;
     o.set(
         "eget",
         Function::new(ctx.clone(), move |c: Ctx<'js>, id: String, field: String| -> Result<Value<'js>> {
@@ -65,6 +81,10 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                     },
                     "tags" => js_str(&c, &serde_json::to_string(&w.tags(e)).unwrap_or_default()),
                     "slot" => sess.map(|s| s.inv.held_slot as i32).unwrap_or(0).into_js(&c),
+                    // Player.getPing（ms。BDS 1.26.66 は数）・persistentId（PlayFab の ID、admin の asyncPlayerJoin と同じ）・fogSettings の積み（[[tag, 霧], ...]）
+                    "ping" => sess.map(|s| s.ping_ms.map(|v| v.round() as i32).unwrap_or(0)).unwrap_or(0).into_js(&c),
+                    "pfid" => sess.map(|s| s.client.raw["PlayFabId"].as_str().unwrap_or("").to_ascii_lowercase()).unwrap_or_default().into_js(&c),
+                    "fog" => js_str(&c, &serde_json::to_string(&sess.map(|s| s.extra.fog.clone()).unwrap_or_default()).unwrap_or_default()),
                     "gamemode" => sess
                         .map(|s| match s.game_mode {
                             1 => 1,

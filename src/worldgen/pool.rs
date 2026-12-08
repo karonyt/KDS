@@ -134,7 +134,8 @@ struct PoolQ {
 }
 
 impl Pool {
-    pub fn start(shared: Arc<Shared>, threads: usize) -> Self {
+    /// dim: この列の次元（0 地上・1 ネザー・2 エンド）。近い所を選ぶのは、同じ次元にいる人だけで見る
+    pub fn start(shared: Arc<Shared>, threads: usize, dim: i32) -> Self {
         let q: Arc<(Mutex<PoolQ>, Condvar)> = Arc::new((Mutex::new(PoolQ::default()), Condvar::new()));
         for i in 0..threads.max(1) {
             let q = q.clone();
@@ -149,7 +150,7 @@ impl Pool {
                             return;
                         }
                         // 立っている人に近いものから（どの人のそばも無ければ頼まれた順）
-                        let i = nearest(&g.order, &focus_list());
+                        let i = nearest(&g.order, &focus_list(dim));
                         g.order.remove(i).unwrap()
                     };
                     let t = std::time::Instant::now();
@@ -205,11 +206,10 @@ pub fn set_focus(who: u64, dim: i32, cx: i32, cz: i32) {
     FOCUS.lock().unwrap().insert(who, (dim, cx, cz, std::time::Instant::now()));
 }
 
-fn focus_list() -> Vec<(i32, i32)> {
+fn focus_list(dim: i32) -> Vec<(i32, i32)> {
     let mut f = FOCUS.lock().unwrap();
     f.retain(|_, v| v.3.elapsed().as_secs() < 30);
-    // 次元は区別しない（列は次元ごとに別なので、別の次元の人は遠いだけで害はない）
-    f.values().map(|v| (v.1, v.2)).collect()
+    f.values().filter(|v| v.0 == dim).map(|v| (v.1, v.2)).collect()
 }
 
 /// 列の中で、だれかにいちばん近いものの位置。人がいなければ先頭
