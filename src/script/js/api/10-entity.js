@@ -229,7 +229,8 @@
             this._need();
             if (this.typeId === "minecraft:player") { this.teleport(loc, opts); return true; }
             const dim = opts?.dimension ?? this.dimension;
-            if (!dim.getBlock({ x: Math.floor(loc.x), y: Math.floor(loc.y), z: Math.floor(loc.z) })) return false;
+            // 行き先のチャンクが読み込まれていなければ false（BDS 1.26.66 tt-probe: 豚を人のいないネザーへ → false）
+            if (!dim.isChunkLoaded(loc) || !dim.getBlock({ x: Math.floor(loc.x), y: Math.floor(loc.y), z: Math.floor(loc.z) })) return false;
             if (opts?.checkForBlocks) {
                 const sz = (() => { try { const j = N.einfo?.(this._r(), "size"); if (j) return JSON.parse(j); } catch {} return [0.9, 0.9]; })();
                 const hw = sz[0] / 2 - 1e-4, ht = sz[1] - 1e-4;

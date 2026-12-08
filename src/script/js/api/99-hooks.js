@@ -209,7 +209,7 @@
     let roDepth = 0;
     const roLater = [];
     const RO_OK = new Set(["w1_us", "w1_prof", "bprof", "block", "inv_get", "item_info", "vars", "sb", "log", "http", "dp_get", "dp_set", "dp_keys", "dp_bytes", "dp_clear", "script_event", "cmd_register",
-        "players", "eget", "ef", "entities", "missing", "emitted", "time", "spawn", "ev_sub", "erid", "effects", "view_hit", "comp", "evel", "einfo", "brid", "perm", "query", "ematch", "perm_find", "block_all", "btop", "sign_get", "sign_info", "c_size", "c_get", "c_list", "c_empty", "item_all", "ench_defs"]);
+        "players", "eget", "ef", "entities", "missing", "emitted", "time", "spawn", "ev_sub", "erid", "effects", "view_hit", "comp", "evel", "einfo", "brid", "cloaded", "perm", "query", "ematch", "perm_find", "block_all", "btop", "sign_get", "sign_info", "c_size", "c_get", "c_list", "c_empty", "item_all", "ench_defs"]);
     const RO_LATER = new Set(["msg", "title", "form", "close_forms"]);
     for (const k of Object.keys(N)) {
         const f = N[k];

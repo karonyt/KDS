@@ -10,6 +10,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     o.set(
         "log",
         Function::new(ctx.clone(), move |level: f64, msg: String| {
+            let Some(msg) = crate::console::throttle(&msg) else { return };
             // BDS の形: 「[時刻 WARN] [Scripting] 本文」と空の行（bds_enhancer が「[Scripting] bds_enhancer:{json}」を読む。src/console.rs）
             if crate::console::bds() {
                 let lv = match level as i32 {

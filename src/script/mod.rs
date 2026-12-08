@@ -64,6 +64,7 @@ const JS_PARTS: &[(&str, &str)] = &[
     ("62-world-cd.js", include_str!("js/api/62-world-cd.js")),
     ("63-item-more.js", include_str!("js/api/63-item-more.js")),
     ("63-world1.js", include_str!("js/api/63-world1.js")),
+    ("64-clock.js", include_str!("js/api/64-clock.js")),
     ("65-player-new.js", include_str!("js/api/65-player-new.js")),
     ("70-commands.js", include_str!("js/api/70-commands.js")),
     ("80-ui.js", include_str!("js/api/80-ui.js")),
@@ -74,6 +75,7 @@ const JS_PARTS: &[(&str, &str)] = &[
     ("89-s2-late.js", include_str!("js/api/89-s2-late.js")),
     ("90-modules.js", include_str!("js/api/90-modules.js")),
     ("99-hooks.js", include_str!("js/api/99-hooks.js")),
+    ("99-clock-tick.js", include_str!("js/api/99-clock-tick.js")),
     ("99-world1-ev.js", include_str!("js/api/99-world1-ev.js")),
     ("99-karo.js", include_str!("js/api/99-karo.js")),
     ("99-prof.js", include_str!("js/api/99-prof.js")),
@@ -96,6 +98,11 @@ fn prelude() -> String {
 /// Rust が実際に出すイベント（これ以外を subscribe すると「未実装」に数える）
 pub(crate) const EMITTED: &[&str] = &[
     "SystemBeforeEvents.startup",
+    // 時計（js/api/64-clock.js が JS の中で出す）
+    "WorldAfterEvents.worldClockOnTimeModified",
+    "WorldAfterEvents.worldClockOnPaused",
+    "WorldAfterEvents.worldClockOnResumed",
+    "WorldAfterEvents.worldClockOnTimeMarker",
     "SystemBeforeEvents.shutdown",
     "SystemAfterEvents.scriptEventReceive",
     "WorldAfterEvents.worldLoad",
@@ -452,6 +459,8 @@ fn module_exports() -> HashMap<String, Vec<String>> {
 
 /// スクリプトの例外。BDS の形なら「[時刻 ERROR] [Scripting] [どこ] 文」（src/console.rs）
 fn script_err(what: &str, msg: &str) {
+    let Some(msg) = crate::console::throttle(&format!("[{what}] {msg}")).map(|m| m.trim_start_matches(&format!("[{what}] ")).to_string()) else { return };
+    let msg = msg.as_str();
     if crate::console::bds() {
         crate::console::script(crate::console::Level::Error, &format!("[{what}] {}", msg.trim_end()));
     } else {

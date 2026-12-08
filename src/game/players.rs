@@ -166,6 +166,9 @@ pub fn process(
                     for p in inv::equipment_all(me.runtime_id, &me.inv, &shared.tables) {
                         out.broadcast(sessions, &p, Some(id));
                     }
+                    // AddPlayer を送った相手の「見えている人」に入れる（次の reshow_entering がもう一度送らないように）
+                    let (rid, dim) = (me.runtime_id, me.dim);
+                    mark_shown_to_dim(sessions, id, rid, dim);
                     ents.show_all(shared, id, out);
                     super::commands::on_join(sessions, shared, id, out);
                     if let Some(me) = sessions.get_mut(&id) {
@@ -560,8 +563,10 @@ pub fn process(
                             }
                         }
                     }
+                    let (rid, dim) = (me.runtime_id, me.dim);
                     ents.dim_changed(shared, id, old, me.dim, out);
                     crate::script::events::dim_changed(me, old);
+                    mark_shown_to_dim(sessions, id, rid, dim);
                 }
                 Event::Chat(msg) => {
                     // スクリプトが動いていれば、beforeEvents.chatSend を通してから配る（src/script）
@@ -758,6 +763,30 @@ impl Drop for CostGuard {
                 c.2 += 1;
             }
             None => cost.push((self.name, ms, 1)),
+        }
+    }
+}
+
+/// id（runtime id rid・次元 dim）に AddPlayer を送ったので、同じ次元の人の「見えている人」（near_players）に rid を入れる。
+/// 本人の一覧は、見えている同じ次元の人を全部にする（入った・次元を移ったときに全員を送ってある）。
+/// 前は次の reshow_entering が「新しく入ってきた」と見て、消して AddPlayer をもう一度送っていた（AddPlayer が 2 回。12/9）
+fn mark_shown_to_dim(sessions: &mut HashMap<ConnId, Session>, id: ConnId, rid: u64, dim: i32) {
+    let mut mine: Vec<u64> = vec![];
+    for (&other, o) in sessions.iter_mut() {
+        if other == id || o.state != State::InGame || o.dim != dim {
+            continue;
+        }
+        mine.push(o.runtime_id);
+        if let Some(v) = o.near_players.as_mut() {
+            if let Err(k) = v.binary_search(&rid) {
+                v.insert(k, rid);
+            }
+        }
+    }
+    if let Some(me) = sessions.get_mut(&id) {
+        if me.near_players.is_some() {
+            mine.sort_unstable();
+            me.near_players = Some(mine);
         }
     }
 }

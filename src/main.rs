@@ -26,7 +26,7 @@ fn mimalloc_return_freed() {
 }
 
 use karo_server::game::players::{self, Outbox};
-use karo_server::game::session::{Session, Shared, State, game_protocol, game_version};
+use karo_server::game::session::{Session, Shared, State};
 use karo_server::nethernet::server::{Config, ConnId, NetEvent, NetherNetServer};
 use karo_server::raknet::offline::{Offline, OfflineHandler};
 use std::collections::HashMap;
