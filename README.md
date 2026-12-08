@@ -14,6 +14,66 @@ Mojang・Microsoft とは関係のない、非公式のソフトウェアです�
 
 KaroEarth では、ロビーのサーバーが KDS で動いています。
 
+## BDS と比べて
+
+### 測った数字
+
+同じロビーのワールドとアドオンで、BDS 1.26.66.1 と KDS を 1 本ずつ起こして測りました（2026-12-08、x86_64 の Linux。CPU 時間は 1 コアに対する割合）。
+
+| | BDS | KDS |
+|---|---|---|
+| 起動直後のメモリ（RSS） | 498 MB | **115 MB** |
+| 何もしないときの CPU | 1 コアの 20% | **1 コアの 0.9%** |
+| 試験の客が入って動いているときの CPU（40 秒） | 1 コアの 82%（7 人） | **1 コアの 19%（10 人）** |
+| そのときの最大メモリ | 674 MB | **157 MB** |
+| 起動まで | 4 秒 | 3 秒 |
+
+本番（KaroEarth のロビー）では、約 40 人が一度に入ったときも、1 コアの 30〜43%・メモリ 約 300 MB・TPS 20.0 でした。
+BDS の 10 人のうち 3 人は、接続の時間切れで入れませんでした（同じ IP から 0.5 秒おきに入れたため）。そのため BDS は 7 人の数字です。
+
+### KDS にあって BDS に無いもの
+
+| | BDS | KDS |
+|---|---|---|
+| 本体の入れ替え・再起動 | 全員が切れる | 入口（karo-gate）が接続を持つので、本体を入れ替えても人が切れない |
+| Java 版の人 | 入れない（別に Geyser などが要る） | 同じワールドに入れる（`KARO_JAVA_PORT`） |
+| チート対策 | 動きの確かめ（server-authoritative）だけ | 動き・飛行・すり抜け・CPS・キルオーラ・持ち物・パケット数・鉱石隠し（anti-xray）。記録だけにもできる |
+| スクリプトのイベント | ScriptAPI のものだけ。しゃがむ・範囲に入った などは毎 tick 全員を見て判定する | `globalThis.karo` の独自イベント（しゃがむ・走る・着地・持ち替え・範囲に入った/出た・近くに来た・釣り など 30 種）。変わった時だけ呼ばれるので軽い |
+| リソースパックの配り方 | サーバーが送る | URL（CDN など）から取ってもらえる（`KARO_PACK_URL`） |
+| ワールドの保存 | LevelDB | 独自の KWF（KaroEarth の 22 GB のワールドが 19 GB に。BDS の LevelDB へいつでも戻せる） |
+| ソース | 非公開 | 公開（AGPL-3.0）。不具合を自分で直せる |
+
+### BDS のほうがよいところ
+
+- 公式なので、統合版のすべての機能がそのまま動き、新しい版にもすぐ対応する。KDS は 1.26.66 だけで、BDS と動きを突き合わせながら合わせている途中（足りない所は `PLAN.md`・`docs/scriptapi-missing.md`）。
+- Windows でも動く（KDS は Linux だけ）。
+- KDS のビルドには、BDS から作るデータが要る。
+
+## 対応 OS
+
+| | |
+|---|---|
+| Linux x86_64（glibc） | 対応。Ubuntu 24.04（glibc 2.39）で動かしています |
+| Linux arm64（glibc） | CPU の種類に頼るコードは無いのでビルドできるはずですが、試していません |
+| macOS・Windows | 対応していません（Unix ソケット・`/proc`・glibc の `malloc_trim` などを使うため） |
+| 遊ぶ側 | 統合版 1.26.66 のすべての機種（Windows・Android・iOS・Switch・Xbox・PlayStation）と、Java 版 26.3 |
+
+## 独自の ScriptAPI
+
+`@minecraft/server` には手を加えず、KDS だけの機能を `globalThis.karo` に置いています。BDS では `globalThis.karo` が無いので、同じアドオンを BDS と KDS の両方で動かせます。
+
+```js
+const k = globalThis.karo;
+if (k) {
+    k.afterEvents.playerSneak.subscribe((ev) => { if (ev.isSneaking) ev.player.sendMessage("しゃがんだ"); });
+    k.regions.add("spawn", { dimension: "minecraft:overworld", center: { x: 0, y: 64, z: 0 }, radius: 50 });
+    k.beforeEvents.regionEnter.subscribe((ev) => { ev.cancel = true; }, { regionIds: ["spawn"] });
+}
+```
+
+- 説明: `docs/karo-events.md`（決まりと全イベントの一覧）、`docs/karo-events-fish.md`（釣り）
+- 型の定義（TypeScript）: `docs/karo-events.d.ts`。アドオンにそのまま置いて `import "./karo-events";` で使えます。`@minecraft/server` 2.11.0 と TypeScript 5（strict）で検査しています
+
 ## このリポジトリに入っていないもの
 
 - `data/`: バニラのデータ（BDS の behavior_packs・BDS から撮ったパケット・Java 版のデータなど）。Mojang の配布物から作るため、ここには置いていません。ビルドに要ります（下の「data/ を用意する」）。
@@ -101,6 +161,81 @@ KARO_WORLD=worlds/main-kwf ./karo-server
 `KARO_WORLD` が無いときは、平らな地面で起きます。まだ無いチャンクは、地上・ネザー・エンドとも KDS が地形を生成します。
 コンソールでは BDS と同じコマンド（`stop`・`save hold`・`allowlist`・`serveridentity` など）が使えます。くわしくは `docs/console.md` です。
 止めるときは `stop` を打ってください（ワールドを書き終えてから終わります）。
+
+## アドオン（behavior pack）を入れる
+
+BDS と同じ置き方です。
+
+1. パックのフォルダ（`manifest.json` のあるもの）を、サーバーのフォルダの `behavior_packs/` か `development_behavior_packs/` に置く。
+   ほかの場所も探させるときは `KARO_BP_DIRS=/path/a:/path/b`。
+2. ワールド（`KARO_WORLD` の KWF のフォルダ）の `world_behavior_packs.json` に、使うパックを書く（BDS と同じ形）。
+
+   ```json
+   [{ "pack_id": "<manifest.json の header.uuid>", "version": [1, 0, 0] }]
+   ```
+
+3. スクリプト（ScriptAPI）を使うパックがあるときは、`KARO_SCRIPTS=1` を付けて起動する（既定では動かしません）。
+   スクリプトから HTTP・WebSocket でつなぐ先は、`KARO_SCRIPT_NET_ALLOW=host:port,host:port` に書いたものだけ通します（何も書かなければ全部止めます）。
+   `@minecraft/server-admin` の `variables.json`・`secrets.json` も BDS と同じく、`config/<パックの uuid>/`（無ければ `config/default/`）から読みます。
+4. 起動のログに、読み込んだパック・独自ブロック・アイテム・モブの数が出ます。足りない ScriptAPI は呼ばれた回数とともに `KARO_SCRIPT_MISSING_DUMP=<ファイル>` に書き出せます。
+
+独自ブロック・独自アイテム・独自モブ（data-driven）・ドロップの表・レシピ・ループテーブルも、パックから読みます。
+
+## リソースパックを配る（統合版）
+
+1. パックのフォルダ（または `.zip`・`.mcpack`）を、サーバーのフォルダの `resource_packs/` か `development_resource_packs/` に置く（`KARO_PACK_DIRS=a:b` で場所を足せます）。
+2. ワールドの `world_resource_packs.json` に、配るパックを書く（BDS と同じ形。上にあるものほど優先）。
+3. 入らないと遊べないようにするなら、`server.properties` に `texturepack-required=true`。
+
+フォルダのパックは、起動のときに一度だけ zip にして `pack-cache/` に置きます（中身が変わらなければ作り直しません）。
+人が多いときは、サーバーから送らずに外から取ってもらえます。`pack-cache/` の zip（`<uuid>_<版>.zip`）を CDN などに置き、`KARO_PACK_URL=https://置き場所` を付けて起動します。
+
+**パックを直したときは、`manifest.json` の版と `world_resource_packs.json` の版の両方を上げてください。** 版が同じだと、プレイヤーの端末は前に取ったものを使い続けます（BDS と同じ）。
+
+## Java 版の人を入れる
+
+KDS は、Java 版 26.3（protocol 777）のクライアントを直接受け付けます。Geyser などの中継は要りません。統合版の人と同じワールドで、同時に遊べます。
+
+1. 待ち受ける番号を決めて、`KARO_JAVA_PORT` を付けて起動する（TCP。付けなければ Java の入口は起きません）。
+
+   ```sh
+   KARO_WORLD=worlds/main-kwf KARO_JAVA_PORT=25565 ./karo-server
+   ```
+
+2. その番号（TCP）を外から入れるように開ける。Java 版の「サーバーを追加」に `<サーバーのアドレス>:25565` を入れて参加します。
+3. 認証: 既定では Mojang のセッションサーバーで、正規のアカウントか確かめます（Java の `online-mode=true` と同じ）。試験のときだけ `KARO_JAVA_OFFLINE=1` で確かめずに入れます。
+
+- 名前: Java の人は、表示名の頭に `.` が付きます（統合版の人と名前がぶつからないように。`KARO_JAVA_PREFIX` で変えられます）。
+- 権限・allowlist: Java の人の ID は `java-<UUID の 16 進>` です。`permissions.json`・`allowlist.json` にはこの ID で書きます。
+- 肌（スキン）: 両方向に見せます。`KARO_SKINS=0` で止められます。
+  - 統合版の人の肌を Java 版で見せるには、統合版の人の肌を GeyserMC Global API（外のサービス）へ上げて、Mojang の署名を付けてもらいます。上げたくないときは `KARO_SKIN_UPLOAD=0`（前にどこかの Geyser が上げた肌だけを使います）。
+  - Java 版の人の肌は、Mojang の textures.minecraft.net から読んで、統合版の人に見せます。
+  - ゲーム中に着せ替えた肌は、相手側には入り直すまで出ません（Geyser と同じ）。
+- 統合版のアカウントとの紐づけは、まだできません。
+- できること・できないことの一覧は `JAVA-PARITY.md` にあります。
+
+## Java 版にリソースパックを配る
+
+統合版のリソースパック・アドオンを、Java 版のリソースパックに作り直して配ります。独自アイテム・独自ブロック・音・パーティクル・フォームの画面の見た目が、Java 版でも出るようになります。
+
+1. 作る（統合版のパックを直したら、作り直します）:
+
+   ```sh
+   python3 -I tools/java-rp/convert.py \
+       --rp development_resource_packs --order worlds/main-kwf/world_resource_packs.json \
+       --bp development_behavior_packs \
+       --vanilla-texts <BDS>/resource_packs/vanilla/texts \
+       --java-lang <Java 版の assets の minecraft/lang/en_us.json> \
+       --client-jar <Java 版 26.3 の client.jar> \
+       --unifont <Java 版の assets の minecraft/font/unifont.zip> \
+       --out java-rp
+   ```
+
+   `java-rp/karo-java-rp.zip`（パック）と `java-rp/karo-java-rp.map.json`（KDS が読む割り当て表）ができます。`--only items,blocks` のように、段階を絞っても作れます。
+
+2. 配る: 何もしなくても、KDS が `java-rp/karo-java-rp.zip` を読み、Java の入口（`KARO_JAVA_PORT`）と同じ番号の HTTP で配ります。入るときに「このパックを使いますか」と聞かれ、断っても遊べます。
+   - パックの場所を変える: `KARO_JAVA_RP=<zip のパス>`。配らない: `KARO_JAVA_RP=0`
+   - 外の CDN などに置く: `KARO_JAVA_RP_URL=https://…/karo-java-rp.zip`（zip の URL そのもの）。番号やホスト名を変えるときは `KARO_JAVA_RP_URL=http://名前:番号`
 
 ## 設定
 
