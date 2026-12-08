@@ -1007,6 +1007,30 @@ def build_entities(packs, res, imgs, z, geos):
     return out, rigs
 
 
+def vanilla_npc_skins(vrp, imgs):
+    """バニラの NPC（minecraft:npc）の肌 60 枚 → (絵の名前の並び（query.variant の順）, slim)。
+    統合版の npc.render_controllers.json の Array.skins[query.variant] と同じ順。絵は bedrock-samples から（パックにだけ入れる。リポジトリには置かない）"""
+    try:
+        ent = read_json(os.path.join(vrp, "entity", "npc.entity.json"))["minecraft:client_entity"]["description"]
+        rc = read_json(os.path.join(vrp, "render_controllers", "npc.render_controllers.json"))["render_controllers"]["controller.render.npc"]
+    except Exception as e:
+        print(f"バニラの NPC の肌: 読めない（{e}）")
+        return None
+    texs = ent.get("textures") or {}
+    order = (rc.get("arrays", {}).get("textures", {}) or {}).get("Array.skins") or []
+    old = list(imgs.res.packs)
+    imgs.res.packs = old + [vrp]  # いちばん下に足す（アドオンの絵が勝つ）
+    out = []
+    for t in order:
+        path = texs.get(t.split(".", 1)[-1])
+        name = imgs.add(path) if path else None
+        out.append(name or (out[0] if out else None))
+    imgs.res.packs = old
+    out = [x for x in out if x]
+    print(f"バニラの NPC の肌: {len(out)} 枚")
+    return (out, False) if out else None
+
+
 def load_anims(packs):
     """リソースパックの animations/**/*.json（クライアントのアニメーション）→ 名前 → 中身。上のパックが勝つ"""
     out = {}
@@ -2068,6 +2092,7 @@ def main():
     ap.add_argument("--order", help="world_resource_packs.json（無ければフォルダの全部）")
     ap.add_argument("--vanilla-texts", help="BDS の resource_packs/vanilla/texts")
     ap.add_argument("--java-lang", required=True, help="Java の en_us.json（同じキーは入れない）")
+    ap.add_argument("--vanilla-rp", help="統合版のバニラのリソースパック（Mojang/bedrock-samples の resource_pack）。あればバニラの NPC の肌を入れる")
     ap.add_argument("--out", required=True)
     ap.add_argument("--bp", help="統合版の行動パックの親フォルダ（items/・blocks/ を読む）")
     ap.add_argument("--client-jar", help="Java 版 26.3 の client.jar（バニラの blockstates を読む）")
@@ -2148,7 +2173,12 @@ def main():
             for k, v in sorted(mapping["entities"].items()):
                 f.write(f"{k}\t{v['model']}\t{v['scale']}\n")
         import humanoid  # noqa: E402  人の形の独自エンティティ → mannequin の肌
-        humanoid.write(os.path.join(a.out, "entity-skins.tsv"), humanoid.build(packs, imgs, read_json))
+        skins = humanoid.build(packs, imgs, read_json)
+        if a.vanilla_rp:
+            npc = vanilla_npc_skins(a.vanilla_rp, imgs)
+            if npc:
+                skins["minecraft:npc"] = npc
+        humanoid.write(os.path.join(a.out, "entity-skins.tsv"), skins)
     if "gui" in steps:
         mapping["gui"] = build_gui(res, z, a.client_jar, a.unifont, langs)
     if "icons" in steps and a.addon_src and a.client_jar:

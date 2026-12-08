@@ -88,6 +88,41 @@ pub fn event(msg: &str) {
     }
 }
 
+/// スクリプトの同じ文の繰り返しを間引く（12/9 実験サーバー: 外への通信を止めているので同じ誤りが 3 時間で約 10 万行出て、
+/// 本当の誤りが埋もれた）。数字を除いて同じ文は 1 分に KARO_LOG_REPEAT 回（既定 3、0 = 間引かない）まで。
+/// 省いた数は、次に同じ文を出すときに頭へ付ける。出さないなら None
+pub fn throttle(msg: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static LIMIT: OnceLock<u32> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| std::env::var("KARO_LOG_REPEAT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3));
+    // bds_enhancer の約束の行は外のプロセスが読むので間引かない
+    if limit == 0 || msg.starts_with("bds_enhancer:") {
+        return Some(msg.to_string());
+    }
+    let key: String = msg.chars().take(200).filter(|c| !c.is_ascii_digit()).collect();
+    static SEEN: Mutex<Option<HashMap<String, (Instant, u32, u32)>>> = Mutex::new(None);
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > 4096 {
+        m.retain(|_, v| v.0.elapsed().as_secs() < 60);
+    }
+    let now = Instant::now();
+    let e = m.entry(key).or_insert((now, 0, 0));
+    if now.duration_since(e.0).as_secs() >= 60 {
+        let skipped = e.2;
+        *e = (now, 1, 0);
+        return Some(if skipped > 0 { format!("（同じ文を {skipped} 回省いた）{msg}") } else { msg.to_string() });
+    }
+    e.1 += 1;
+    if e.1 > limit {
+        e.2 += 1;
+        return None;
+    }
+    Some(msg.to_string())
+}
+
 /// スクリプトの console.*。BDS は本文のあとに改行を 1 つ足して出す（空の行が続く）
 pub fn script(level: Level, msg: &str) {
     log(level, &format!("[Scripting] {msg}\n"));

@@ -284,6 +284,19 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
             with_w(|w| rid_at(w, dim as i32, [x.floor() as i32, y.floor() as i32, z.floor() as i32])).flatten().map(|r| r as f64).unwrap_or(-1.0)
         })?,
     )?;
+    // そのブロックのチャンクが読み込まれているか（Dimension.isChunkLoaded・非プレイヤーの tryTeleport）。
+    // BDS はプレイヤーのまわり（送っているチャンク）と /tickingarea だけを持つ。高さは見ない
+    o.set(
+        "cloaded",
+        Function::new(ctx.clone(), |dim: f64, x: f64, z: f64| -> bool {
+            let (dim, cx, cz) = (dim as i32, (x.floor() as i32) >> 4, (z.floor() as i32) >> 4);
+            with_w(|w| {
+                w.sessions.values().any(|s| s.state == crate::game::session::State::InGame && s.wants_chunk_in(dim, cx, cz))
+                    || w.shared.ws.ticking_in(dim).contains(&(cx, cz))
+            })
+            .unwrap_or(false)
+        })?,
+    )?;
     // rid → [名前, 状態, 固い, 空気, 液体, 水を含める(状態)]（JS が覚える）
     o.set(
         "perm",
