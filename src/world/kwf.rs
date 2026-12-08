@@ -598,7 +598,7 @@ impl RegionSnap {
     }
 
     fn blob_as_is(&self, i: usize) -> io::Result<Option<Vec<u8>>> {
-        use std::os::unix::fs::FileExt;
+        use crate::os::ReadAt;
         let l = self.locs[i];
         if l.len == 0 {
             return Ok(None);
