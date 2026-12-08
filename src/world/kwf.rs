@@ -874,6 +874,7 @@ pub fn create_new(root: &Path, level_name: &str, seed: i64, game_type: i32, diff
     let c = Compound::new()
         .with("LevelName", Value::String(level_name.to_string()))
         .with("RandomSeed", Value::Long(seed))
+        .with("Generator", Value::Int(1))
         .with("GameType", Value::Int(game_type))
         .with("Difficulty", Value::Int(difficulty))
         .with("StorageVersion", Value::Int(10));
