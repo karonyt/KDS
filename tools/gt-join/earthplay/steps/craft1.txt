@@ -1,0 +1,24 @@
+# 料理（フライパン・まな板）・化学（化学実験台）・鍛冶（鍛冶台）の台に触って、フォームが出るか
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /setblock 2 51 15018 mc:fryingpan
+cmd /setblock 0 51 15018 mc:chemical_lab
+cmd /setblock -2 51 15018 mc:blacksmith
+cmd /setblock -4 51 15018 mc:cutting_board
+sleep 1
+mark
+useblock 2 51 15018 1
+sleep 3
+look
+mark
+useblock 0 51 15018 1
+sleep 3
+look
+mark
+useblock -2 51 15018 1
+sleep 3
+look
+mark
+useblock -4 51 15018 1
+sleep 3
+look

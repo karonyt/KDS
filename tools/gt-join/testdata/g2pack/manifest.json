@@ -1,0 +1,2 @@
+{"format_version": 2, "header": {"name": "g2 test", "description": "item_specific_speeds", "uuid": "6b0f6b3e-2c1a-4f0e-9a51-7d2f1c0a9e11", "version": [1, 0, 0], "min_engine_version": [1, 21, 40]},
+ "modules": [{"type": "data", "uuid": "0c3e5a91-8f2d-4b6a-a7e4-3d9b2f61c802", "version": [1, 0, 0]}]}

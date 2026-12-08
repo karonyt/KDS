@@ -1,0 +1,212 @@
+//! 戦闘（PvP）: InventoryTransaction の UseItemOnEntity（攻撃）でほかのプレイヤーを殴る。
+//! 攻撃力・クリティカル・ノックバック・無敵時間・防具の軽減・道具の耐久は dragonfly の player.AttackEntity にそろえる。
+//! 届く距離は遠くの国の人のラグを見込んで広め（体の箱までの距離でサバイバル 6・クリエイティブ 8）。巻き戻しはまだ。
+
+use super::effects;
+use super::players::Outbox;
+use super::session::{Session, Shared, State};
+use super::survival::{self, Source};
+use crate::config::Permission;
+use crate::nethernet::server::ConnId;
+use crate::proto::packets as pk;
+use std::collections::HashMap;
+
+/// 体の箱（足元から 0.6×1.8）までのいちばん近い距離。
+fn dist_to_box(eye: [f32; 3], target_eye: [f32; 3]) -> f32 {
+    let feet = target_eye[1] - 1.62;
+    let c = [
+        eye[0].clamp(target_eye[0] - 0.3, target_eye[0] + 0.3),
+        eye[1].clamp(feet, feet + 1.8),
+        eye[2].clamp(target_eye[2] - 0.3, target_eye[2] + 0.3),
+    ];
+    (0..3).map(|i| (eye[i] - c[i]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// attacker が runtime id = target の人を殴る。
+pub fn attack(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, attacker: ConnId, target_rid: u64, out: &mut Outbox) {
+    let Some(tid) = sessions.iter().find(|(_, s)| s.runtime_id == target_rid && s.state == State::InGame).map(|(&id, _)| id) else { return };
+    if tid == attacker {
+        return;
+    }
+    let (a, t) = (&sessions[&attacker], &sessions[&tid]);
+    if a.dead || t.dead || a.game_mode == 6 || a.permission == Permission::Visitor || !shared.body.gamerules.bool("pvp") {
+        return;
+    }
+    let reach = if a.game_mode == 1 { 8.0 } else { 6.0 };
+    let d = dist_to_box(a.position, t.position);
+    if d > reach {
+        if std::env::var_os("KARO_DEBUG").is_some() {
+            eprintln!("攻撃: {} → {} 遠すぎる {d:.2}", a.identity.display_name, t.identity.display_name);
+        }
+        return;
+    }
+    let held = a.inv.held().cloned();
+    let info = held.as_ref().and_then(|h| shared.tables.info(h.id));
+    let ench = held.as_ref().map(survival::enchantments).unwrap_or_default();
+    let lvl = |id: i32| ench.iter().find(|e| e.0 == id).map(|e| e.1).unwrap_or(0);
+    let fx = &a.body.effects;
+    let mut dmg = melee_damage(a, info, &ench, Target::Player);
+    let sharp = lvl(9);
+    let critical = a.falling() && !a.body.sprinting && !a.body.flying && !fx.has(effects::SLOW_FALLING) && !fx.has(effects::BLINDNESS);
+    if critical {
+        dmg *= 1.5;
+    }
+    let (apos, aname, agm) = (a.position, a.identity.display_name.clone(), a.game_mode);
+    let (kb_lvl, sprinting) = (lvl(12), a.body.sprinting);
+    let fire = lvl(13);
+    // 殴る
+    let mut pkts: Vec<Vec<u8>> = vec![];
+    let t = sessions.get_mut(&tid).unwrap();
+    let axe = info.is_some_and(|i| i.tool.as_ref().is_some_and(|x| x.0 == "axe"));
+    if survival::try_block(t, shared, apos, dmg, axe) {
+        return;
+    }
+    let smash = info.is_some_and(|i| i.name == "minecraft:mace") && sessions[&attacker].fall_distance() >= 1.5 && !sessions[&attacker].body.flying;
+    let t = sessions.get_mut(&tid).unwrap();
+    let dealt = survival::with_breach(lvl(40), || survival::hurt(t, shared, dmg, Source::player(&aname)));
+    if smash && dealt > 0.0 {
+        if let Some(a) = sessions.get_mut(&attacker) {
+            after_smash(a, lvl(38));
+        }
+    }
+    let t = sessions.get_mut(&tid).unwrap();
+    if std::env::var_os("KARO_DEBUG").is_some() {
+        eprintln!("攻撃: {aname} → {} {dmg:.1}（クリティカル {critical}）与えた {dealt:.1} 残り {}", t.identity.display_name, t.health);
+    }
+    if dealt > 0.0 {
+        // ノックバック（BDS 1.26.66 で測った。ネザライトの防具 1 つで 10% 減る: 4 つで 0.4 → 0.24）
+        let resist = kb_resist(t, shared);
+        let (vx, vz) = (t.position[0] - apos[0], t.position[2] - apos[2]);
+        let l = (vx * vx + vz * vz).sqrt();
+        let dir = if l > 0.0 { [vx / l, vz / l] } else { [0.0, 0.0] };
+        let v = knockback(dir, kb_lvl, sprinting, resist);
+        if !t.dead {
+            if fire > 0 {
+                survival::set_on_fire(t, 80 * fire);
+            }
+            pkts.push(pk::set_actor_motion(target_rid, v, 0));
+            // BDS はエンチャントか走りの 2 段目でも同じ速さをもう 1 回送る（1.26.66 で測った）
+            if kb_lvl > 0 || sprinting {
+                pkts.push(pk::set_actor_motion(target_rid, v, 0));
+            }
+            if critical {
+                pkts.push(pk::animate(4, target_rid, 55.0));
+            }
+            if sharp > 0 {
+                pkts.push(pk::animate(5, target_rid, 15.0));
+            }
+        }
+    }
+    for p in pkts {
+        out.broadcast(sessions, &p, None);
+    }
+    // 棘の鎧: 殴られた人の防具から殴った人へ
+    let (thorns, tname) = if dealt > 0.0 {
+        let t = sessions.get_mut(&tid).unwrap();
+        (survival::thorns(t, shared), t.identity.display_name.clone())
+    } else {
+        (0.0, String::new())
+    };
+    // 殴った人: 疲れ 0.1・手の道具の耐久（剣 1・ほかの道具 2）
+    let hit = if crate::script::events::item_dd_on() { crate::script::events::pdesc(&sessions[&tid]) } else { serde_json::Value::Null };
+    let a = sessions.get_mut(&attacker).unwrap();
+    if thorns > 0.0 {
+        survival::hurt(a, shared, thorns, Source { key: "death.attack.thorns", armour: false, resistance: true, fire: false, attacker: Some(tname) });
+    }
+    if dealt > 0.0 {
+        survival::exhaust(a, shared, 0.1);
+    }
+    if matches!(agm, 0 | 2) {
+        survival::wear_on_hit(a, shared, held, info, hit);
+    }
+}
+
+/// 殴られる相手の種類（聖なる力・虫特効が効くか）
+#[derive(Clone, Copy, PartialEq)]
+pub enum Target {
+    Player,
+    Mob { undead: bool, arthropod: bool },
+}
+
+/// 手の物で殴る力（クリティカルの前）。BDS 1.26.66 で測った（12/8 gt-join cmb）:
+/// - 武器は表の攻撃力 + 1（ダイヤの剣 8・ネザライトの剣 9・ダイヤの斧 7…）、素手 1
+/// - 鋭さは 1.25×レベルを切り捨てて足す（鋭さ I = +1・V = +6）。聖なる力・虫特効も 2.5×レベルを切り捨て（推測）
+/// - 力: 1 段ごとに ×1.3 + 1（ダイヤ剣 8 → 力 I 11.4・力 II 15.82、素手 1 → 2.3）
+/// - 弱体化: 1 段ごとに ×0.8 − 0.5（ダイヤ剣 8 → 5.9、素手 1 → 0.3）。0 より下げない
+pub fn melee_damage(a: &Session, info: Option<&super::items::ItemInfo>, ench: &[(i32, i32)], target: Target) -> f32 {
+    let lvl = |id: i32| ench.iter().find(|e| e.0 == id).map(|e| e.1).unwrap_or(0);
+    let mut dmg = match info {
+        Some(i) if i.attack > 0 => i.attack as f32 + 1.0,
+        _ => 1.0,
+    };
+    dmg += (1.25 * lvl(9) as f32).floor();
+    if let Target::Mob { undead, arthropod } = target {
+        if undead {
+            dmg += (2.5 * lvl(10) as f32).floor();
+        }
+        if arthropod {
+            dmg += (2.5 * lvl(11) as f32).floor();
+        }
+    }
+    let fx = &a.body.effects;
+    for _ in 0..fx.level(effects::STRENGTH) {
+        dmg = dmg * 1.3 + 1.0;
+    }
+    for _ in 0..fx.level(effects::WEAKNESS) {
+        dmg = (dmg * 0.8 - 0.5).max(0.0);
+    }
+    if info.is_some_and(|i| i.name == "minecraft:mace") {
+        dmg += smash_bonus(a, lvl(39));
+    }
+    dmg
+}
+
+/// メイスの落下攻撃の上乗せ（1.5 ブロック以上落ちているとき）。
+/// ※ BDS で測れていない（gophertunnel から落ちながら殴っても BDS は落下攻撃にしなかった）。minecraft.wiki の式（統合版も同じとある）:
+///   最初の 3 ブロックは 1 ブロック 4、次の 5 ブロックは 2、それより先は 1。重撃（density）は 1 ブロックごとに 0.5×段
+pub fn smash_bonus(a: &Session, density: i32) -> f32 {
+    let fd = a.fall_distance();
+    if fd < 1.5 || a.body.flying {
+        return 0.0;
+    }
+    4.0 * fd.min(3.0) + 2.0 * (fd - 3.0).clamp(0.0, 5.0) + (fd - 8.0).max(0.0) + 0.5 * density as f32 * fd
+}
+
+/// メイスで落下攻撃をしたあと: 落ちた距離を 0 に戻し（落下の傷を受けない）、ウィンドバーストなら上へ飛ばす。
+/// ※ BDS で測れていない・wiki の値（I 1.2・II 1.75・III 2.2、それより上は 1.15 + 0.35×段。I で 8 ブロックほど上がる）
+pub fn after_smash(a: &mut Session, wind: i32) {
+    a.reset_fall();
+    if wind > 0 {
+        let v = match wind {
+            1 => 1.2,
+            2 => 1.75,
+            3 => 2.2,
+            n => 1.15 + 0.35 * n as f32,
+        };
+        a.queue(pk::set_actor_motion(a.runtime_id, [0.0, v, 0.0], 0));
+    }
+}
+
+/// 殴られた人のノックバックの速さ [x, y, z]。dir は殴った人から殴られた人への横の向き（長さ 1）、r はノックバック耐性（ネザライト 1 つ 0.1）。
+/// BDS 1.26.66 で止まっている人を殴って測った値（12/8 gt-join cmb）から組んだ 2 段の形:
+///   1 段目: 横 0.4×(1−r)・縦 f(r)（f(0)=0.4・f(0.1)=0.3928・f(0.4)=0.2488 に合わせた 0.4+0.03r−1.02r²）
+///   2 段目（ノックバックのエンチャントか走っているとき）: 今の速さを半分にして P = 0.46×レベル + 0.4×走り を足す
+///   （横 P×(1−r)・縦 0.3P×(1−r)）。縦は 0.4 まで。
+/// 測った値: ふつう 0.4/0.4・走る 0.6/0.32・I 0.66/0.338・I+走る 1.06/0.4・II 1.12/0.4・II+走る 1.52/0.4・
+/// ネザライト 4 つ 0.24/0.2488・ネザライト 4 つに II 0.672/0.29・ネザライト 1 つ 0.36/0.3928
+pub fn knockback(dir: [f32; 2], ench: i32, sprint: bool, r: f32) -> [f32; 3] {
+    let r = r.clamp(0.0, 1.0);
+    let mut h = 0.4 * (1.0 - r);
+    let mut v = 0.4 + 0.03 * r - 1.02 * r * r;
+    let p = 0.46 * ench.clamp(0, 2) as f32 + if sprint { 0.4 } else { 0.0 };
+    if p > 0.0 {
+        h = h / 2.0 + p * (1.0 - r);
+        v = (v / 2.0 + 0.3 * p * (1.0 - r)).min(0.4);
+    }
+    [dir[0] * h, v.max(0.0), dir[1] * h]
+}
+
+/// ノックバック耐性（ネザライトの防具 1 つにつき 0.1）
+pub fn kb_resist(s: &Session, shared: &Shared) -> f32 {
+    s.inv.armor.iter().flatten().filter(|x| shared.tables.name(x.id).starts_with("minecraft:netherite_")).count() as f32 * 0.1
+}

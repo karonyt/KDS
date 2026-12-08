@@ -1,0 +1,17 @@
+# /setblock のチェストの組（12/8）
+gamerule sendcommandfeedback true
+tp @s 0 150 0
+fill -3 149 -3 6 152 6 air
+setblock 0 150 2 chest ["minecraft:cardinal_direction"="north"]
+setblock 1 150 2 chest ["minecraft:cardinal_direction"="north"]
+setblock 2 150 2 chest ["minecraft:cardinal_direction"="north"]
+setblock 0 150 4 chest ["minecraft:cardinal_direction"="east"]
+setblock 0 150 5 chest ["minecraft:cardinal_direction"="north"]
+setblock 4 150 4 chest ["minecraft:cardinal_direction"="east"]
+setblock 4 150 5 chest ["minecraft:cardinal_direction"="east"]
+setblock 4 151 4 trapped_chest ["minecraft:cardinal_direction"="east"]
+setblock 5 151 4 chest ["minecraft:cardinal_direction"="east"]
+setblock -2 150 0 chest
+setblock -2 150 1 chest
+fill -3 149 -3 6 152 6 air
+fill 0 150 0 1 150 0 chest

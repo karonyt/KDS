@@ -1,0 +1,2 @@
+{"format_version": 2, "header": {"name": "bpx test", "description": "行動パックの部品の試験（gt-join bpx）", "uuid": "a7d1c0e2-5b3f-4e8a-9c6d-1f2e3a4b5c6d", "version": [1, 0, 0], "min_engine_version": [1, 21, 40]},
+ "modules": [{"type": "data", "uuid": "b8e2d1f3-6c4a-4f9b-8d7e-2a3b4c5d6e7f", "version": [1, 0, 0]}]}

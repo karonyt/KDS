@@ -1,0 +1,50 @@
+ans close   # チュートリアル
+sleep 12
+cmd /gamerule sendcommandfeedback true
+mark
+cmd /scriptevent karo:add 500000
+sleep 2
+cmd /money
+expect 500
+look
+# 陸チャンク (-16,-33) へ（出現地点 z=15016 は地球の外）。平らな空のワールドなので足場を置く
+cmd /tp @s -248 51 -520
+sleep 1
+cmd /fill -272 50 -544 -209 50 -497 stone
+sleep 1
+move -248 51 -520
+sleep 2
+# 国を作る
+mark
+ans raw:["TestLand",false]
+ans idx:0
+ans idx:0
+cmd /mc
+sleep 4
+look
+mark
+cmd /checkchunk
+sleep 2
+look
+mark
+cmd /money
+sleep 2
+look
+# 土地を買う（隣のチャンクへ動いてから）
+mark
+move -232 51 -520
+sleep 1
+cmd /tp @s -232 51 -520
+sleep 1
+ans idx:0
+cmd /buyc
+sleep 3
+look
+mark
+cmd /cl
+sleep 3
+look
+mark
+cmd /chome
+sleep 3
+look

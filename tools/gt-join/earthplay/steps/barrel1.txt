@@ -1,0 +1,20 @@
+# 樽に入れた物が、閉じたあとも残り、スクリプトから見えるか
+sleep 8
+cmd /gamerule sendcommandfeedback true
+cmd /give @s diamond 10
+sleep 1
+cmd /setblock 2 51 15018 barrel
+sleep 1
+useblock 2 51 15018 1
+expect 開いた
+tobarrel 0 0 10
+sleep 1
+closewin
+sleep 2
+mark
+useblock 2 51 15018 1
+sleep 2
+look
+closewin
+sleep 1
+cmd /testforblock 2 51 15018 barrel

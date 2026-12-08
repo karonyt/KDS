@@ -1,0 +1,37 @@
+// ロケーターバー（LocatorBar・Waypoint）を BDS と karo で比べる。gt-join の locbar が LocatorBar パケットを書く（12/8）
+import { world, system, LocationWaypoint, EntityWaypoint, PlayerWaypoint, WaypointTexture } from "@minecraft/server";
+const log = (s) => console.warn("LB " + s);
+const S = (v) => { try { return JSON.stringify(v); } catch (e) { return String(v); } };
+const T = (name, f) => { try { log(`${name} -> ${S(f())}`); } catch (err) { log(`${name} -> ERR ${String(err?.name ?? "")}|${String(err).replace(/\n/g, " ").slice(0, 240)}`); } };
+const sel = (t) => ({ textureBoundsList: [{ lowerBound: 0, texture: t }] });
+world.afterEvents.playerSpawn.subscribe((e) => {
+    if (!e.initialSpawn) return;
+    const p = e.player;
+    const steps = [];
+    let lw, ew, pw, lw2, pig;
+    const d = p.dimension;
+    const at = { x: Math.floor(p.location.x) + 0.5, y: 120, z: Math.floor(p.location.z) + 0.5 };
+    steps.push(() => { T("bar", () => [p.locatorBar.count, p.locatorBar.maxCount, p.locatorBar.getAllWaypoints().length]); });
+    steps.push(() => { lw = new LocationWaypoint({ dimension: d, x: at.x + 100, y: 64, z: at.z }, sel(WaypointTexture.Square), { red: 1, green: 0, blue: 0 }); T("add location", () => { p.locatorBar.addWaypoint(lw); return [p.locatorBar.count, lw.isValid, lw.isEnabled, lw.color, lw.textureSelector]; }); });
+    steps.push(() => { T("add again", () => p.locatorBar.addWaypoint(lw)); });
+    steps.push(() => { T("move location", () => { lw.setDimensionLocation({ dimension: d, x: at.x + 50, y: 70, z: at.z + 50 }); return lw.getDimensionLocation().x - at.x; }); });
+    steps.push(() => { T("disable", () => { lw.isEnabled = false; return lw.isEnabled; }); });
+    steps.push(() => { T("enable", () => { lw.isEnabled = true; return lw.isEnabled; }); });
+    steps.push(() => { T("color", () => { lw.color = { red: 0, green: 1, blue: 0.5 }; return lw.color; }); });
+    steps.push(() => { T("texture", () => { lw.textureSelector = sel(WaypointTexture.SmallStar); return lw.textureSelector; }); });
+    steps.push(() => { pig = d.spawnEntity("minecraft:pig", { x: at.x + 3, y: at.y, z: at.z }); ew = new EntityWaypoint(pig, sel(WaypointTexture.Circle), { showDead: false }); T("add entity", () => { p.locatorBar.addWaypoint(ew); return [p.locatorBar.count, ew.entityRules]; }); });
+    steps.push(() => { T("entity moved", () => { pig.teleport({ x: at.x + 20, y: at.y, z: at.z + 20 }); return "ok"; }); });
+    steps.push(() => { pw = new PlayerWaypoint(p, sel(WaypointTexture.SmallSquare), { showHidden: true }); T("add player", () => { p.locatorBar.addWaypoint(pw); return [p.locatorBar.count, pw.playerRules]; }); });
+    steps.push(() => { T("no color", () => { lw2 = new LocationWaypoint({ dimension: d, x: 0, y: 0, z: 0 }, sel(WaypointTexture.Circle)); p.locatorBar.addWaypoint(lw2); return [String(lw2.color)]; }); });
+    steps.push(() => { T("bounds", () => { const w = new LocationWaypoint({ dimension: d, x: 9, y: 9, z: 9 }, { textureBoundsList: [{ lowerBound: 0, upperBound: 10, texture: WaypointTexture.Square }, { lowerBound: 10, texture: WaypointTexture.Circle }] }); p.locatorBar.addWaypoint(w); return p.locatorBar.count; }); });
+    steps.push(() => { T("remove", () => { p.locatorBar.removeWaypoint(lw); return [p.locatorBar.count, p.locatorBar.hasWaypoint(lw), lw.isValid]; }); });
+    steps.push(() => { T("remove again", () => p.locatorBar.removeWaypoint(lw)); });
+    steps.push(() => { T("waypoint remove", () => { ew.remove(); return [ew.isValid, p.locatorBar.count]; }); });
+    steps.push(() => { T("pig kill", () => { pig.remove(); return [ew.isValid, pw.isValid]; }); });
+    steps.push(() => { T("removeAll", () => { p.locatorBar.removeAllWaypoints(); return p.locatorBar.count; }); });
+    steps.push(() => { T("full", () => { for (let i = 0; i < 33; i++) p.locatorBar.addWaypoint(new LocationWaypoint({ dimension: d, x: i, y: 0, z: 0 }, sel(WaypointTexture.Square))); return p.locatorBar.count; }); });
+    steps.push(() => { T("count after full", () => p.locatorBar.count); p.locatorBar.removeAllWaypoints(); log("DONE"); });
+    let i = 0;
+    const next = () => { if (i >= steps.length) return; p.sendMessage(`LBS ${i}`); steps[i++](); system.runTimeout(next, 20); };
+    system.runTimeout(next, 100);
+});

@@ -1,0 +1,10 @@
+sleep 12
+cmd /scriptevent karo:add 100000
+sleep 100
+cmd /tp @s -234 51 -525
+move -234 51 -525
+sleep 1
+mark
+useblock -236 52 -523 1
+sleep 4
+look

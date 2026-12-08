@@ -1,0 +1,14 @@
+# ダンジョンの敵（mc:sl_mob_139）を地上で呼んで殴る
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /fill -6 50 15010 4 50 15022 stone
+cmd /gamemode creative
+cmd /give @s netherite_sword
+sleep 1
+holditem minecraft:netherite_sword
+cmd /summon mc:sl_mob_139 0 51 15019
+sleep 2
+ents
+hunt mc:sl_mob_139 1 40
+sleep 2
+look

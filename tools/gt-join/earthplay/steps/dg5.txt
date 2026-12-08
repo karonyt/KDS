@@ -1,0 +1,45 @@
+# ダンジョン: 雑魚を倒す→上の階へ（1/4 未満で戻される）→スキル 1 つずつ・オート発動
+sleep 10
+cmd /gamerule sendcommandfeedback true
+mark
+waitfor 900 Floor kills
+sleep 5
+cmd /gamemode creative
+cmd /give @s netherite_sword
+sleep 1
+holditem minecraft:netherite_sword
+cmd /tp @s ~20 ~ ~
+sleep 40
+cmd /tp @s ~-40 ~ ~
+sleep 10
+hunt mc:sl_mob_ 2 25
+sleep 2
+look
+cmd /tp @s ~ ~12 ~
+sleep 4
+look
+cmd /tp @s ~ ~36 ~
+sleep 4
+look
+sleep 3
+hunt mc:sl_mob_ 1 1
+cmd /scriptevent karoearth:skill 1
+sleep 3
+cmd /scriptevent karoearth:skill 2
+sleep 3
+cmd /scriptevent karoearth:skill 3
+sleep 3
+cmd /scriptevent karoearth:skill 4
+sleep 3
+cmd /scriptevent karoearth:skill 5
+sleep 3
+cmd /scriptevent karoearth:skill 6
+sleep 3
+cmd /scriptevent karoearth:skill 1
+sleep 2
+hunt mc:sl_mob_ 1 1
+cmd /scriptevent karoearth:skill_auto on
+sleep 20
+cmd /scriptevent karoearth:skill_auto off
+sleep 3
+inv

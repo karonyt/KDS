@@ -1,0 +1,348 @@
+//! 村人の暮らし: 仕事場のブロックで職業に就く・仕事場を失う・取引の補充・ゾンビ村人を治す。
+//! 値段の計算（需要・治療・村の英雄）は trade.rs。
+//!
+//! BDS（entities/villager_v2.json）と同じにしたこと:
+//! - /summon（minecraft:entity_spawned）は職業 13 種＋ニートから 1 つ。spawn_from_village は無職 90%・ニート 10%。
+//!   spawn_farmer（農民系 4 種）・spawn_librarian・spawn_cleric・spawn_armorer・spawn_butcher・become_<職業>・become_unskilled も同じ。
+//! - 無職（Variant 0）は近くの、ほかの村人が使っていない仕事場のブロックへ就く（composter → 農民 など。表は JOB_SITES）。
+//! - 仕事場が壊れたら手放す。まだ一度も取引していなければ無職に戻る（取引した村人は職業を保ち、同じ仕事場を探す）。
+//! - 補充: 仕事場を持つ村人は、働く時間（朝 2000〜夕 9000）に 5 分（6000 tick）ごと、使った取引があれば補充（1 日 2 回まで）。
+//!   補充のたびに需要（demand）が変わり、値段が上下する（trade.rs）。
+//! - ゾンビ村人: 弱体化の効果がある間に金のリンゴ → 震える（ActorEvent 16）→ 80〜200 秒で村人へ（職業・名前を保つ）。
+//!   治した村人は値段が下がる（治した回数。Bedrock は全員に効く）。
+//!
+//! 軽さ: 20 tick に 1 回、村人とゾンビ村人だけを見る。1 体あたり 100 tick に 1 回。
+//! 仕事場を探すのは無職か仕事場の無い村人だけで、spots.rs の POI の一覧（半径 12・高さ ±4）から選ぶ（ワールドは読まない）。
+
+use super::defs::MobDef;
+use super::{mob_sound, send_to, Mobs};
+use crate::game::entities::Entities;
+use crate::game::items::Rng;
+use crate::game::players::Outbox;
+use crate::game::session::{Session, Shared};
+use crate::nethernet::server::ConnId;
+use crate::proto::packets as pk;
+use std::collections::{HashMap, HashSet};
+
+pub const UNEMPLOYED: i32 = 0;
+pub const NITWIT: i32 = 14;
+
+/// 仕事場のブロック → 職業（Variant）
+const JOB_SITES: &[(&str, i32)] = &[
+    ("composter", 1),
+    ("barrel", 2),
+    ("loom", 3),
+    ("fletching_table", 4),
+    ("lectern", 5),
+    ("cartography_table", 6),
+    ("brewing_stand", 7),
+    ("blast_furnace", 8),
+    ("lit_blast_furnace", 8),
+    ("grindstone", 9),
+    ("smithing_table", 10),
+    ("smoker", 11),
+    ("lit_smoker", 11),
+    ("cauldron", 12),
+    ("stonecutter_block", 13),
+];
+
+/// become_<名前> の名前 → 職業（BP の綴りのまま。sheperd は BDS の綴り）
+const BECOME: &[(&str, i32)] = &[
+    ("farmer", 1),
+    ("fisherman", 2),
+    ("sheperd", 3),
+    ("shepherd", 3),
+    ("fletcher", 4),
+    ("librarian", 5),
+    ("cartographer", 6),
+    ("cleric", 7),
+    ("armorer", 8),
+    ("weaponsmith", 9),
+    ("toolsmith", 10),
+    ("butcher", 11),
+    ("leatherworker", 12),
+    ("mason", 13),
+    ("unskilled", UNEMPLOYED),
+];
+
+/// 仕事場を探す広さ（Java の AcquirePoi は 48。BDS でも 20 ブロック先の堆肥箱を取った。前は 12 で届かなかった）
+const SEARCH_R: i32 = 48;
+const SEARCH_DY: i32 = 16;
+const RESTOCK_EVERY: u64 = 6000;
+
+/// 仕事場のブロックの名前（minecraft: あり・なし）→ 職業
+pub fn job_of_block(name: &str) -> Option<i32> {
+    let n = name.trim_start_matches("minecraft:");
+    JOB_SITES.iter().find(|(b, _)| *b == n).map(|x| x.1)
+}
+
+fn is_villager(d: &MobDef) -> bool {
+    // 行商人も取引の表（professions）を持つが、仕事場は探さない（仕事場を取って variant が変わり、歩いて行ってしまった）
+    !d.professions.is_empty() && d.id != "minecraft:wandering_trader"
+}
+
+fn is_zombie_villager(d: &MobDef) -> bool {
+    d.id == "minecraft:zombie_villager_v2"
+}
+
+/// 湧いたときの職業（Variant）。event は /summon の出来事（読み込みは None）。
+pub fn initial_variant(d: &MobDef, event: Option<&str>, rng: &mut Rng) -> i32 {
+    let mut pick = |vs: &[i32]| vs[(rng.next() % vs.len() as u64) as usize];
+    if is_zombie_villager(d) {
+        // ゾンビ村人も職業を持つ（無職・ニート・13 種から 1 つ。spawn_skilled_adult は職業 13 種から）
+        if event.is_some_and(|e| e.ends_with("spawn_skilled_adult")) {
+            return pick(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        }
+        return pick(&[0, 14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    }
+    if !is_villager(d) {
+        return 0;
+    }
+    let Some(ev) = event else { return UNEMPLOYED };
+    let e = ev.trim_start_matches("minecraft:");
+    match e {
+        "spawn_from_village" => {
+            if rng.next() % 10 == 0 {
+                NITWIT
+            } else {
+                UNEMPLOYED
+            }
+        }
+        "entity_born" | "become_unskilled" => UNEMPLOYED,
+        "spawn_farmer" => pick(&[1, 2, 3, 4]),
+        "spawn_librarian" => pick(&[5, 6]),
+        "spawn_cleric" => 7,
+        "spawn_armorer" => pick(&[8, 9, 10]),
+        "spawn_butcher" => pick(&[11, 12]),
+        _ => {
+            if let Some(name) = e.strip_prefix("become_") {
+                if let Some((_, v)) = BECOME.iter().find(|(n, _)| *n == name) {
+                    return *v;
+                }
+            }
+            // entity_spawned（/summon・スポーンエッグ）: 職業 13 種とニートから
+            pick(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, NITWIT])
+        }
+    }
+}
+
+/// 種類（MarkVariant）を持つ村人（村人・ゾンビ村人）
+pub fn has_mark(d: &MobDef) -> bool {
+    is_villager(d) || is_zombie_villager(d)
+}
+
+/// バイオームのタグ → 村人の種類（BDS の villager_v2.json の spawn_from_village・entity_spawned の並び。あとのものが勝つ）
+pub fn mark_of_biome(tags: &[String]) -> i32 {
+    let has = |t: &str| tags.iter().any(|x| x == t);
+    let mut m = 0;
+    if has("desert") || has("mesa") {
+        m = 1;
+    }
+    if has("jungle") {
+        m = 2;
+    }
+    if has("savanna") {
+        m = 3;
+    }
+    if (has("cold") && !has("ocean")) || has("frozen") {
+        m = 4;
+    }
+    if has("swamp") || has("mangrove_swamp") {
+        m = 5;
+    }
+    if (has("taiga") || has("extreme_hills")) && !has("cold") {
+        m = 6;
+    }
+    m
+}
+
+/// 職業のある村人か（取引できる）
+pub fn employed(variant: i32) -> bool {
+    variant != UNEMPLOYED && variant != NITWIT
+}
+
+/// 触る: ゾンビ村人に金のリンゴ（弱体化の間だけ）。何かしたら true。
+pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox, rng: &mut Rng) -> bool {
+    let Some(s) = sessions.get(&id) else { return false };
+    let Some(h) = s.inv.held() else { return false };
+    if shared.tables.name(h.id) != "minecraft:golden_apple" {
+        return false;
+    }
+    let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
+    if !is_zombie_villager(m.def()) || m.dead.is_some() || m.convert_at > 0 || !m.effects.has(crate::game::effects::WEAKNESS) {
+        return false;
+    }
+    let secs = std::env::var("KARO_CURE_TICKS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| rng.range(80, 200) as u64 * 20);
+    m.convert_at = m.age + secs.max(1);
+    m.persistent = true;
+    m.remove_effect(crate::game::effects::WEAKNESS, out);
+    m.add_effect(crate::game::effects::STRENGTH, 0, 300 * 20, true, out);
+    send_to(out, &m.viewers, &pk::actor_event(target, 16, 0)); // ZombieConverting（震える）
+    send_to(out, &m.viewers, &mob_sound("remedy", m.eye(), &m.def().id));
+    if super::dbg() {
+        eprintln!("村人: ゾンビ村人 {target} を治し始めた（{secs} tick）");
+    }
+    super::life::use_held(sessions, shared, id, None, out);
+    true
+}
+
+/// 20 tick に 1 回（mod.rs の tick から）。
+pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
+    let now = m.tick;
+    if now % 20 != 11 {
+        return;
+    }
+    let slot = (now / 20) % 5;
+    let time = shared.time.load(std::sync::atomic::Ordering::Relaxed).rem_euclid(24000);
+    let work = (2000..=9000).contains(&time);
+    let due: Vec<u64> = m
+        .list
+        .values()
+        .filter(|x| x.dead.is_none() && (x.rid % 5) == slot && (is_villager(x.def()) || x.convert_at > 0))
+        .map(|x| x.rid)
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    // 使われている仕事場（次元ごと。探すときだけ作る）
+    let mut claimed: Option<HashSet<(i32, [i32; 3])>> = None;
+    for rid in due {
+        let Some(x) = m.list.get(&rid) else { continue };
+        let (dim, convert_at, age, baby, variant, job_site, pos) = (x.dim, x.convert_at, x.age, x.is_baby(), x.variant, x.job_site, x.pos);
+        let _dim = crate::game::dim::enter(dim);
+        if convert_at > 0 {
+            if age >= convert_at {
+                convert(m, shared, rid, out);
+            }
+            continue;
+        }
+        if baby || variant == NITWIT {
+            continue;
+        }
+        // 仕事場がまだあるか
+        if let Some(site) = job_site {
+            let h = m.terrain_in(dim).block(shared, site);
+            let still = shared.blocks.by_hash(h).and_then(|b| job_of_block(&b.name));
+            let x = m.list.get_mut(&rid).unwrap();
+            if still != Some(x.variant) {
+                x.job_site = None;
+                let traded = x.trade.as_ref().is_some_and(|t| t.exp > 0);
+                if !traded {
+                    // まだ取引していない: 無職に戻る
+                    x.variant = UNEMPLOYED;
+                    x.trade = None;
+                    x.meta_dirty = true;
+                    send_to(out, &x.viewers, &pk::actor_event(rid, 22, 0)); // VillagerAngry
+                }
+                if super::dbg() {
+                    eprintln!("村人: {rid} が仕事場 {site:?} を失った（{}）", if traded { "職業はそのまま" } else { "無職へ" });
+                }
+            } else if work {
+                // 補充
+                let age = x.age;
+                // KARO_RESTOCK_TICKS: 試験用に間隔を短くする
+                let every = std::env::var("KARO_RESTOCK_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(RESTOCK_EVERY);
+                if let Some(t) = x.trade.as_mut() {
+                    if age >= t.restocked + every && t.restock() {
+                        t.restocked = age;
+                        send_to(out, &x.viewers, &pk::actor_event(rid, 23, 0)); // VillagerHappy
+                        if super::dbg() {
+                            eprintln!("村人: {rid} が取引を補充した");
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // 仕事場を探す（無職はどれでも、職業のある村人は同じ職業の物）
+        let want = if variant == UNEMPLOYED { None } else { Some(variant) };
+        let claimed = claimed.get_or_insert_with(|| m.list.values().filter_map(|y| y.job_site.map(|j| (y.dim, j))).collect());
+        let Some((site, v)) = find_site(&m.newworld.spots, dim, pos, want, |p| claimed.contains(&(dim, p))) else { continue };
+        claimed.insert((dim, site));
+        let x = m.list.get_mut(&rid).unwrap();
+        x.job_site = Some(site);
+        x.persistent = true;
+        if x.variant != v {
+            x.variant = v;
+            x.trade = None;
+            x.meta_dirty = true;
+        }
+        // 仕事場へ顔を向けて歩く
+        let to = [site[0] as f32 + 0.5, site[1] as f32, site[2] as f32 + 0.5];
+        x.ai.goal = Some((to, 0.6));
+        x.ai.look_at = Some(to);
+        send_to(out, &x.viewers, &pk::actor_event(rid, 23, 0)); // VillagerHappy
+        if super::dbg() {
+            eprintln!("村人: {rid} が仕事場 {site:?} で職業 {v} に就いた");
+        }
+    }
+}
+
+/// 近くの仕事場を探す（近い順。want があればその職業のものだけ）。spots.rs の一覧から。
+fn find_site(spots: &super::spots::Spots, dim: i32, pos: [f32; 3], want: Option<i32>, taken: impl Fn([i32; 3]) -> bool) -> Option<([i32; 3], i32)> {
+    spots
+        .near_f(dim, pos, SEARCH_R as f32 + 0.5, SEARCH_DY as f32 + 0.5, |k| matches!(k, super::spots::Kind::Job(v) if want.is_none_or(|w| w == v)))
+        .into_iter()
+        .filter(|(p, _)| !taken(*p))
+        .filter_map(|(p, k)| if let super::spots::Kind::Job(v) = k { Some((p, v)) } else { None })
+        .min_by(|a, b| super::spots::dist2(a.0, pos).total_cmp(&super::spots::dist2(b.0, pos)))
+}
+
+/// ゾンビ村人 → 村人（職業・名前・向きを保つ。治した回数 +1）
+fn convert(m: &mut Mobs, shared: &Shared, rid: u64, out: &mut Outbox) {
+    let Some(z) = m.list.get(&rid) else { return };
+    let Some(def) = super::tables().find("minecraft:villager_v2") else { return };
+    let (pos, yaw, variant, name, cured, mark) = (z.pos, z.yaw, z.variant, z.name.clone(), z.cured, z.mark);
+    let eye = z.eye();
+    send_to(out, &z.viewers, &mob_sound("unfect", eye, "minecraft:zombie_villager_v2"));
+    m.remove(shared, rid, out);
+    let nid = m.spawn_ex(shared, def, pos, yaw, true, None);
+    if let Some(v) = m.list.get_mut(&nid) {
+        v.variant = variant;
+        v.name = name;
+        v.cured = cured.saturating_add(1);
+        v.mark = mark;
+        v.on_ground = true;
+    }
+    if super::dbg() {
+        eprintln!("村人: ゾンビ村人 {rid} が村人 {nid} に治った（職業 {variant}）");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mark_by_biome_tags() {
+        let t = |v: &[&str]| mark_of_biome(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(t(&["plains", "overworld"]), 0);
+        assert_eq!(t(&["desert", "overworld"]), 1);
+        assert_eq!(t(&["mesa"]), 1);
+        assert_eq!(t(&["jungle"]), 2);
+        assert_eq!(t(&["savanna"]), 3);
+        assert_eq!(t(&["cold", "taiga"]), 4); // 雪のタイガは雪
+        assert_eq!(t(&["cold", "ocean"]), 0);
+        assert_eq!(t(&["frozen", "ocean"]), 4);
+        assert_eq!(t(&["swamp"]), 5);
+        assert_eq!(t(&["mangrove_swamp"]), 5);
+        assert_eq!(t(&["taiga"]), 6);
+        assert_eq!(t(&["extreme_hills"]), 6);
+    }
+
+    #[test]
+    fn job_blocks() {
+        assert_eq!(job_of_block("minecraft:composter"), Some(1));
+        assert_eq!(job_of_block("minecraft:lectern"), Some(5));
+        assert_eq!(job_of_block("stonecutter_block"), Some(13));
+        assert_eq!(job_of_block("minecraft:lit_smoker"), Some(11));
+        assert_eq!(job_of_block("minecraft:stone"), None);
+    }
+
+    #[test]
+    fn employed_variants() {
+        assert!(!employed(UNEMPLOYED));
+        assert!(!employed(NITWIT));
+        assert!(employed(5));
+    }
+}

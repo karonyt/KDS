@@ -1,0 +1,12 @@
+# ゲート: 偽 Core の gate.list に E 級ゲート（FAKE_GATE=-244,51,-516）。入口のモブが出て、触ると gate.prepareEntry → 転送
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /tp @s -248 51 -520
+cmd /fill -272 46 -544 -209 50 -497 stone
+move -248 51 -520
+sleep 15
+ents
+mark
+interact mc:gate_e
+sleep 5
+look

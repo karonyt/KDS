@@ -1,0 +1,17 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptS2",
+    "description": "karo-server の ScriptAPI の試験用（gt-join scripts2: 受け持ち 2 の残り。実体の部品・アイテム・カメラ・UI・イベント）",
+    "uuid": "f119b33f-f274-4a35-be96-7eaf4582291b",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "c9ce23b5-c469-4feb-a888-28dcc4b0fca7", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" },
+    { "module_name": "@minecraft/server-ui", "version": "beta" }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptTest",
+    "description": "karo-server の ScriptAPI の試験用（gt-join script）",
+    "uuid": "464da942-4e1b-4fa6-89d8-4585d99dd09f",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "53ca7a62-68cd-44ab-bdd3-dfe9897d149e", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" },
+    { "module_name": "@minecraft/server-ui", "version": "beta" },
+    { "module_name": "@minecraft/server-net", "version": "beta" },
+    { "module_name": "@minecraft/server-admin", "version": "beta" }
+  ]
+}

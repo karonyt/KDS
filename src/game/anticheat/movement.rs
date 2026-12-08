@@ -1,0 +1,551 @@
+//! 動きの検査（BDS の server-authoritative-movement に当たるもの）。
+//!
+//! 統合版はクライアントが自分の位置を PlayerAuthInput で送ってくる。サーバーは前の位置・速さ・足もとの
+//! ブロック・効果から「次の tick に出せる速さの上限」と「落ち方（重力 0.08・空気抵抗 0.98）」を同じ式で
+//! 計算し、送られた位置と比べる（上限の側で計算するので、正当な動きはいつも内側に入る）。
+//! 外れた量を BDS の考え方で貯める:
+//!   1 tick の外れ → ずれ（drift。毎 tick 0.9 倍で薄れる）に足す。
+//!   ずれが player-movement-distance-threshold を越えたまま player-movement-duration-threshold-in-ms 続いたら
+//!   点（score）を 1 足す。player-movement-score-threshold に届いたら、ずれる前の位置へ戻す（MovePlayer reset）。
+//! 飛ぶ（落ちない・浮く・上がり続ける）は重力の予測より上にいる tick を数え、続いたら最後に立っていた所へ戻す。
+//! 壁抜けは、足もとの小さな箱が丸ごとのブロックに入って 2 tick 続いたら、入る前の位置へ戻す。
+//! 瞬間移動（1 tick に 10 ブロック以上）はその場で戻す。
+//! 正当な場合は数えない: クリエイティブ・スペクテイター・乗り物・エリトラ・激流・浮遊・死んでいる・寝ている・
+//! 次元の移動中・サーバーが動かした直後（テレポート・リスポーン・押し戻し。受け取るまで待つ）・
+//! サーバーが送った動き（ノックバック・爆発・風の弾・トライデントなど SetActorMotion）・水/溶岩/泡の柱・
+//! はしご/つた/足場・クモの巣/粉雪/ハチミツ・スライム/ベッドで跳ねる・氷・ソウルスピード・速さ/跳躍の効果。
+
+use super::blockcls as bc;
+use super::{cfg, flag, Mode};
+use crate::game::effects;
+use crate::game::session::{Session, Shared};
+use crate::proto::packets::input;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+const EYE: f32 = 1.62;
+const HALF_W: f32 = 0.3;
+
+#[derive(Default)]
+pub struct MoveState {
+    started: bool,
+    /// 前の入力のあとのサーバーの位置（違っていたら、サーバーが動かした）
+    server_seen: Option<[f32; 3]>,
+    /// サーバーが動かした先と、その tick・最後に送り直した tick（受け取るまで待つ）
+    await_tp: Option<([f32; 3], u64, u64)>,
+    /// 最後に受け入れた位置（目の高さ）・クライアントの tick
+    last: [f32; 3],
+    last_ctick: u64,
+    /// 前の tick の水平の速さ（受け入れた分）
+    vh: f32,
+    /// 次の tick の縦の速さの予測（空中）
+    sim_vy: f32,
+    on_ground: bool,
+    /// 最後に地面にいた位置（飛ぶのを戻す先）
+    ground_pos: [f32; 3],
+    /// ずれが小さかった最後の位置（速すぎるのを戻す先）
+    good_pos: [f32; 3],
+    drift: f32,
+    out_since: Option<u64>,
+    score: f32,
+    /// 重力より上にいた tick の数
+    hover: u32,
+    /// 壁に入った（入る前の位置・tick）
+    phase_pending: Option<([f32; 3], u64)>,
+    /// サーバーが送った動き（水平・縦・いつまで）
+    imp_h: f32,
+    imp_v: f32,
+    imp_until: u64,
+    /// 跳ねる（スライム・ベッド）で上がれる速さ
+    bounce_v: f32,
+    /// 例外（エリトラなど）が終わってからの猶予（この tick まで縦は見ない）
+    grace_until: u64,
+    /// 外れの理由（ログ用。いちばん大きいもの）
+    why: &'static str,
+    why_val: f32,
+}
+
+/// サーバーがプレイヤーへ送った動き（SetActorMotion）。pk::set_actor_motion から呼ばれる
+static MOTION: Mutex<Option<HashMap<u64, ([f32; 3], std::time::Instant)>>> = Mutex::new(None);
+
+pub fn note_motion(rid: u64, v: [f32; 3]) {
+    let mut g = MOTION.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    let now = std::time::Instant::now();
+    if m.len() > 4096 {
+        m.retain(|_, x| now.duration_since(x.1).as_secs() < 5);
+    }
+    let e = m.entry(rid).or_insert(([0.0; 3], now));
+    // 同じ tick に何度も来たら大きいほう
+    let mag = |v: [f32; 3]| v[0].abs() + v[1].abs() + v[2].abs();
+    if now.duration_since(e.1).as_millis() > 100 || mag(v) > mag(e.0) {
+        *e = (v, now);
+    }
+}
+
+fn take_motion(rid: u64) -> Option<[f32; 3]> {
+    let mut g = MOTION.lock().unwrap();
+    let m = g.as_mut()?;
+    let (v, at) = m.remove(&rid)?;
+    (at.elapsed().as_secs() < 3).then_some(v)
+}
+
+/// 乗れる・立てるエンティティ（ボート・トロッコ・シュルカーなど）の箱。毎 tick live.rs が入れ替える
+pub static SOLID_ENTS: std::sync::RwLock<Vec<(i32, [f32; 3], f32, f32)>> = std::sync::RwLock::new(Vec::new());
+
+/// まわりのブロック（1 回の read_box で読む）
+struct Env {
+    min: [i32; 3],
+    size: [usize; 3],
+    rids: Vec<u32>,
+    dim: i32,
+}
+
+impl Env {
+    fn read(shared: &Shared, dim: i32, a: [f32; 3], b: [f32; 3]) -> Option<Self> {
+        let w = shared.world()?;
+        let lo = [a[0].min(b[0]) - 1.0, a[1].min(b[1]) - EYE - 1.7, a[2].min(b[2]) - 1.0];
+        let hi = [a[0].max(b[0]) + 1.0, a[1].max(b[1]) + 0.6, a[2].max(b[2]) + 1.0];
+        // 遠すぎる（瞬間移動）なら読まない
+        if hi[0] - lo[0] > 24.0 || hi[1] - lo[1] > 24.0 || hi[2] - lo[2] > 24.0 {
+            return None;
+        }
+        let min = [lo[0].floor() as i32, lo[1].floor() as i32, lo[2].floor() as i32];
+        let max = [hi[0].floor() as i32, hi[1].floor() as i32, hi[2].floor() as i32];
+        let rids = w.read_box(min, max, &shared.blocks, shared.air, shared.fallback_block);
+        let size = [(max[0] - min[0] + 1) as usize, (max[1] - min[1] + 1) as usize, (max[2] - min[2] + 1) as usize];
+        Some(Env { min, size, rids, dim })
+    }
+
+    fn rid(&self, b: [i32; 3]) -> Option<u32> {
+        let d = [b[0] - self.min[0], b[1] - self.min[1], b[2] - self.min[2]];
+        if d.iter().any(|&v| v < 0) || d[0] as usize >= self.size[0] || d[1] as usize >= self.size[1] || d[2] as usize >= self.size[2] {
+            return None;
+        }
+        self.rids.get(((d[0] as usize) * self.size[2] + d[2] as usize) * self.size[1] + d[1] as usize).copied()
+    }
+
+    fn cls(&self, b: [i32; 3]) -> u16 {
+        self.rid(b).map(bc::get).unwrap_or(0)
+    }
+
+    /// 箱（min, max）と重なるブロックのどれかが mask を持つか
+    fn touches(&self, min: [f32; 3], max: [f32; 3], mask: u16) -> bool {
+        for x in min[0].floor() as i32..=max[0].floor() as i32 {
+            for y in min[1].floor() as i32..=max[1].floor() as i32 {
+                for z in min[2].floor() as i32..=max[2].floor() as i32 {
+                    if self.cls([x, y, z]) & mask != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// 体の箱（目の位置から）を e だけ広げたものが mask に触れるか
+    fn body_touches(&self, eye: [f32; 3], e: f32, down: f32, mask: u16) -> bool {
+        let feet = eye[1] - EYE;
+        self.touches([eye[0] - HALF_W - e, feet - down, eye[2] - HALF_W - e], [eye[0] + HALF_W + e, feet + 1.8, eye[2] + HALF_W + e], mask)
+    }
+
+    /// 足もとに立てる物がある（ブロックの箱の上面か、乗れるエンティティ）
+    fn on_ground(&self, eye: [f32; 3]) -> bool {
+        let feet = eye[1] - EYE;
+        let (x0, x1, z0, z1) = (eye[0] - HALF_W - 0.02, eye[0] + HALF_W + 0.02, eye[2] - HALF_W - 0.02, eye[2] + HALF_W + 0.02);
+        for x in x0.floor() as i32..=x1.floor() as i32 {
+            for z in z0.floor() as i32..=z1.floor() as i32 {
+                for y in (feet - 1.6).floor() as i32..=(feet + 0.1).floor() as i32 {
+                    let Some(rid) = self.rid([x, y, z]) else { continue };
+                    let Some(info) = bc::info(rid) else {
+                        // 知らないブロックは丸ごと
+                        if (y as f32 + 1.0 - feet).abs() <= 0.1 {
+                            return true;
+                        }
+                        continue;
+                    };
+                    for bx in &info.boxes {
+                        let top = y as f32 + bx[4];
+                        if top >= feet - 0.1
+                            && top <= feet + 0.1
+                            && x as f32 + bx[0] < x1
+                            && x as f32 + bx[3] > x0
+                            && z as f32 + bx[2] < z1
+                            && z as f32 + bx[5] > z0
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // ボート・トロッコなどの上
+        if let Ok(l) = SOLID_ENTS.read() {
+            for &(d, p, hw, h) in l.iter() {
+                if d == self.dim && (p[1] + h - feet).abs() <= 0.25 && (p[0] - eye[0]).abs() < hw + HALF_W + 0.1 && (p[2] - eye[2]).abs() < hw + HALF_W + 0.1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 足の下の床の種類（氷・スライム・ソウルサンド）
+    fn below(&self, eye: [f32; 3]) -> u16 {
+        let feet = eye[1] - EYE;
+        let mut c = 0;
+        for x in (eye[0] - HALF_W).floor() as i32..=(eye[0] + HALF_W).floor() as i32 {
+            for z in (eye[2] - HALF_W).floor() as i32..=(eye[2] + HALF_W).floor() as i32 {
+                for y in (feet - 0.7).floor() as i32..=(feet - 0.01).floor() as i32 {
+                    c |= self.cls([x, y, z]);
+                }
+            }
+        }
+        c
+    }
+
+    /// 足もとの小さな箱が丸ごとのブロックの中にあるか（壁抜け）
+    fn inside_full(&self, eye: [f32; 3]) -> bool {
+        let feet = eye[1] - EYE;
+        let (lo, hi) = ([eye[0] - 0.15, feet + 0.2, eye[2] - 0.15], [eye[0] + 0.15, feet + 0.45, eye[2] + 0.15]);
+        for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
+            for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
+                for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
+                    let r = self.rid([x, y, z]);
+                    if r.is_some_and(|r| bc::get(r) & bc::FULL != 0 && bc::info(r).is_some()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn hdist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+impl MoveState {
+    fn reset_at(&mut self, p: [f32; 3], tick: u64) {
+        let vh = if self.started { hdist(p, self.last) } else { 0.0 };
+        self.vh = vh.min(4.0);
+        self.last = p;
+        self.good_pos = p;
+        self.ground_pos = p;
+        self.drift = 0.0;
+        self.out_since = None;
+        self.score = 0.0;
+        self.hover = 0;
+        self.phase_pending = None;
+        self.sim_vy = 0.0;
+        self.grace_until = tick + 20;
+        self.started = true;
+    }
+}
+
+/// 送られた位置を確かめ、受け入れる位置を返す（戻したときはサーバーの位置）。
+pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128, ctick: u64) -> [f32; 3] {
+    let c = cfg();
+    if !(c.movement.on() || c.flight.on() || c.phase.on()) {
+        return client;
+    }
+    let tick = s.tick;
+    // 数でない位置は受け取らない
+    if client.iter().any(|v| !v.is_finite() || v.abs() > 3.0e7) {
+        flag(s, "不正な位置", format_args!("{client:?}"));
+        return s.position;
+    }
+    // サーバーが動かした（テレポート・リスポーン・次元・降りる・押し戻し）: 受け取るまで待つ
+    let moved_by_server = match s.ac.mv.server_seen {
+        Some(seen) => super::dist3(seen, s.position) > 0.01,
+        None => !s.ac.mv.started,
+    };
+    let exempt = s.game_mode == 1 || s.game_mode == 6 || s.dead || s.body.riding.is_some() || s.body.sleeping.is_some() || s.dim_changing.is_some();
+    if exempt {
+        let st = &mut s.ac.mv;
+        st.await_tp = None;
+        st.reset_at(client, tick);
+        st.last_ctick = ctick;
+        return client;
+    }
+    if moved_by_server {
+        let st = &mut s.ac.mv;
+        st.await_tp = Some((s.position, tick, tick));
+    }
+    if let Some((target, since, sent)) = s.ac.mv.await_tp {
+        if super::dist3(client, target) <= 2.5 + c.acceptance {
+            let st = &mut s.ac.mv;
+            st.await_tp = None;
+            st.reset_at(client, tick);
+            st.vh = 0.0;
+            st.last_ctick = ctick;
+            return client;
+        }
+        // 受け取らない: 1 秒ごとに送り直す（本物のクライアントは受け取る）
+        if tick.saturating_sub(sent) >= 20 {
+            s.ac.mv.await_tp = Some((target, since, tick));
+            s.queue(crate::proto::packets::move_player_mode(s.runtime_id, target, s.pitch, s.yaw, s.yaw, 1, s.tick));
+            if tick.saturating_sub(since) >= 100 && tick.saturating_sub(since) % 100 < 20 && !c.movement.enforce() {
+                // 見るだけの設定: 待ち続けず、クライアントの位置を受け入れる
+                s.ac.mv.await_tp = None;
+                s.ac.mv.reset_at(client, tick);
+                return client;
+            }
+        }
+        if !c.movement.enforce() {
+            // 見るだけ: 古い位置でも受け入れる（戻さない）
+            return client;
+        }
+        return target;
+    }
+
+    let st_last = s.ac.mv.last;
+    let k = if ctick > s.ac.mv.last_ctick && s.ac.mv.last_ctick > 0 { (ctick - s.ac.mv.last_ctick).clamp(1, 20) as f32 } else { 1.0 };
+    s.ac.mv.last_ctick = ctick;
+    let dh = hdist(client, st_last);
+    let dy = client[1] - st_last[1];
+    // 瞬間移動: 1 tick に 10 ブロック以上（例外の中でも 12 + 速さ）
+    let gliding = s.body.gliding;
+    let spinning = s.body.age < s.body.spin_until + 10;
+    let blink_lim = 10.0 * k + if gliding || spinning { 6.0 } else { 0.0 } + if tick < s.ac.mv.imp_until { s.ac.mv.imp_h * 2.0 } else { 0.0 };
+    if dh > blink_lim || dy < -(4.0 * k + 6.0) || dy > 6.0 * k + if tick < s.ac.mv.imp_until { s.ac.mv.imp_v * 3.0 } else { 0.0 } {
+        let to = s.ac.mv.good_pos;
+        correct(s, c.movement, to, "瞬間移動", format_args!("{:.1} ブロック（水平 {dh:.1}・縦 {dy:.1}）", super::dist3(client, st_last)));
+        return if c.movement.enforce() { to } else { client };
+    }
+    let Some(env) = Env::read(shared, s.dim, st_last, client) else {
+        s.ac.mv.reset_at(client, tick);
+        return client;
+    };
+    let fx = &s.body.effects;
+    let (speed, slow, jump, lev, slowfall) = (
+        fx.level(effects::SPEED),
+        fx.level(effects::SLOWNESS),
+        fx.level(effects::JUMP_BOOST),
+        fx.level(effects::LEVITATION),
+        fx.level(effects::SLOW_FALLING),
+    );
+    let boots = s.inv.armor.get(3).and_then(|a| a.as_ref());
+    let depth = boots.map(|b| crate::game::enchant::level(b, 7)).unwrap_or(0);
+    let soul = boots.map(|b| crate::game::enchant::level(b, 36)).unwrap_or(0);
+    // サーバーが送った動き（ノックバック・爆発・風の弾・トライデントなど）
+    if let Some(v) = take_motion(s.runtime_id) {
+        let st = &mut s.ac.mv;
+        st.imp_h = st.imp_h.max((v[0] * v[0] + v[2] * v[2]).sqrt() * 1.3 + 0.3);
+        st.imp_v = st.imp_v.max(v[1].max(0.0) * 1.3 + 0.2);
+        st.imp_until = tick + 40;
+        st.sim_vy = st.sim_vy.max(v[1]);
+    }
+    let st = &mut s.ac.mv;
+    if tick >= st.imp_until {
+        st.imp_h = 0.0;
+        st.imp_v = 0.0;
+    }
+    let impulse = tick < st.imp_until;
+    let ground_old = st.on_ground;
+    let ground_new = env.on_ground(client);
+    let liquid = env.body_touches(client, 0.1, 0.6, bc::LIQUID) || env.body_touches(st_last, 0.1, 0.6, bc::LIQUID);
+    let climb = env.body_touches(client, 0.15, 0.0, bc::CLIMB) || env.body_touches(st_last, 0.15, 0.0, bc::CLIMB);
+    let sticky = env.body_touches(client, 0.05, 0.0, bc::STICKY) || env.body_touches(st_last, 0.05, 0.0, bc::STICKY);
+    let partial = env.body_touches(client, 0.05, 0.1, bc::PARTIAL);
+    let below = env.below(st_last) | env.below(client);
+    // 跳ねる床に落ちたら、落ちた速さまで上がれる
+    if below & bc::BOUNCE != 0 {
+        st.bounce_v = st.bounce_v.max(-st.sim_vy.min(dy) + 0.2).max(0.6);
+    } else if ground_new {
+        st.bounce_v = 0.0;
+    }
+    let jumping = flags & ((1u128 << input::JUMPING) | (1u128 << input::START_JUMPING)) != 0 || (ground_old && dy > 0.1);
+
+    // ---- 水平: 出せる速さの上限（バニラと同じ式: 速さ × 摩擦 × 0.91 + 加速） ----
+    let mut mult = (1.0 + 0.2 * speed as f32) * (1.0 - 0.15 * slow as f32).max(0.15);
+    // スクリプトが速さの元を変えたとき（setCurrentValue）は、その分だけ速くてよい
+    if let Some(b) = s.body.effects.move_base {
+        mult *= (b / 0.1).max(0.0);
+    }
+    if below & bc::SOUL != 0 && soul > 0 {
+        mult *= 1.0 + 0.45 * soul as f32;
+    }
+    let friction = if below & bc::ICE != 0 { 0.989 } else if below & bc::BOUNCE != 0 { 0.8 } else { 0.6 };
+    // model_h は許しを足さない物理の上限（次の tick の速さはこれで頭打ち。許しが積み重ならないように）
+    let mut model_h = if liquid {
+        st.vh * 0.8 + (0.07 + 0.045 * depth as f32) * mult + 0.02
+    } else if ground_old {
+        let drag = friction * 0.91;
+        st.vh * drag + 0.13 * mult * (0.162_771_36 / (drag * drag * drag)).min(1.0) + if jumping { 0.2 * mult } else { 0.0 }
+    } else {
+        st.vh * 0.91 + 0.026 * mult + if jumping && ground_new { 0.2 * mult } else { 0.0 }
+    };
+    if gliding || spinning || tick < st.grace_until && st.vh > 0.6 {
+        model_h = model_h.max(st.vh + 0.4).max(3.5);
+    }
+    let mut allow_h = model_h * (1.0 + 0.05) + 0.06 + c.acceptance * 0.1;
+    if impulse {
+        allow_h += st.imp_h;
+    }
+    let excess_h = (dh - allow_h * k).max(0.0);
+    st.vh = (dh / k).min(model_h);
+
+    // ---- 縦: 上がれる量と、重力で落ちる予測 ----
+    let vert_free = liquid || lev > 0 || gliding || spinning || tick < st.grace_until;
+    let mut allow_up = if ground_old { 0.42 + 0.1 * jump as f32 } else { st.sim_vy };
+    if ground_old || ground_new || partial {
+        allow_up = allow_up.max(0.6);
+    }
+    if climb {
+        allow_up = allow_up.max(0.3);
+    }
+    if sticky {
+        allow_up = allow_up.max(0.2);
+    }
+    if st.bounce_v > 0.0 {
+        allow_up = allow_up.max(st.bounce_v);
+    }
+    if impulse {
+        allow_up = allow_up.max(st.imp_v);
+    }
+    let excess_v = if vert_free { 0.0 } else { (dy - (allow_up + 0.06) * k).max(0.0) };
+    // 重力の予測より上にいる（落ちない・浮く）
+    let air = !ground_new && !ground_old && !liquid && !climb && !sticky && !impulse && slowfall == 0 && !vert_free && !partial;
+    let pred = st.sim_vy;
+    if air && st.bounce_v <= 0.0 && pred < -0.05 && dy > pred + 0.1 {
+        st.hover += 1;
+    } else if ground_new || liquid || climb {
+        st.hover = 0;
+    } else {
+        st.hover = st.hover.saturating_sub(1);
+    }
+    // 次の tick の予測（空中なら重力。落ち方がクライアントより速ければ、クライアントの値から）
+    st.sim_vy = if ground_new {
+        0.0
+    } else if !air || ground_old || dy < pred - 0.02 {
+        (dy / k - 0.08) * 0.98
+    } else {
+        (pred - 0.08) * 0.98
+    };
+    if slowfall > 0 {
+        st.sim_vy = st.sim_vy.max(-0.1);
+    }
+    st.on_ground = ground_new;
+    if ground_new && !env.inside_full(client) {
+        st.ground_pos = client;
+    }
+
+    // ---- 壁抜け: 丸ごとのブロックへ入り、2 tick 続いた ----
+    let inside_now = env.inside_full(client);
+    let inside_before = env.inside_full(st_last);
+    let mut phase_hit: Option<[f32; 3]> = None;
+    if c.phase.on() {
+        if inside_now && !inside_before && dh + dy.abs() > 0.05 {
+            st.phase_pending = Some((st_last, tick));
+        } else if !inside_now {
+            st.phase_pending = None;
+        }
+        // 長い 1 歩は途中も見る（1 tick で壁を抜ける）
+        let len = super::dist3(client, st_last);
+        if !inside_now && !inside_before && len > 0.8 && !impulse {
+            let n = (len / 0.25).ceil() as i32;
+            let mut hits = 0;
+            for i in 1..n {
+                let t = i as f32 / n as f32;
+                let p = [st_last[0] + (client[0] - st_last[0]) * t, st_last[1] + (client[1] - st_last[1]) * t, st_last[2] + (client[2] - st_last[2]) * t];
+                if env.inside_full(p) {
+                    hits += 1;
+                }
+            }
+            if hits >= 2 {
+                phase_hit = Some(st_last);
+            }
+        }
+        if let Some((from, at)) = st.phase_pending {
+            if inside_now && tick > at && tick - at >= 1 {
+                phase_hit = Some(from);
+            }
+        }
+    }
+    if let Some(to) = phase_hit {
+        s.ac.mv.phase_pending = None;
+        correct(s, c.phase, to, "壁抜け", format_args!("{:?} → {:?}", round(st_last), round(client)));
+        return if c.phase.enforce() { to } else { client };
+    }
+
+    // ---- 飛ぶ ----
+    let st = &mut s.ac.mv;
+    let hover_lim = if c.strict { 10 } else { 20 };
+    if st.hover >= hover_lim && c.flight.on() {
+        let to = st.ground_pos;
+        let h = st.hover;
+        st.hover = 0;
+        correct(s, c.flight, to, "飛ぶ", format_args!("重力より上に {h} tick（縦 {dy:.2}・予測 {pred:.2}）"));
+        return if c.flight.enforce() { to } else { client };
+    }
+
+    // ---- 速すぎる・上がりすぎる: ずれを貯める ----
+    let (excess, why, kind_mode) = if excess_v > excess_h { (excess_v, "飛ぶ(上昇)", c.flight) } else { (excess_h, "速すぎる", c.movement) };
+    let excess = if kind_mode.on() { excess } else { 0.0 };
+    if excess > 0.0 && excess >= st.why_val * 0.5 {
+        st.why = why;
+        st.why_val = excess;
+    }
+    st.drift = st.drift * 0.9 + excess;
+    if st.drift > c.distance_threshold {
+        let since = *st.out_since.get_or_insert(tick);
+        if tick - since >= c.duration_ticks {
+            st.score += 1.0;
+        }
+    } else {
+        st.out_since = None;
+        st.score = (st.score - 0.05).max(0.0);
+        st.why_val = 0.0;
+        if !inside_now {
+            st.good_pos = client;
+        }
+    }
+    if st.score >= c.score_threshold {
+        let (to, why, drift) = (st.good_pos, st.why, st.drift);
+        let mode = if why == "速すぎる" { c.movement } else { c.flight };
+        correct(s, mode, to, why, format_args!("ずれ {drift:.2}（水平 {dh:.2}/上限 {allow_h:.2}・縦 {dy:.2}/上限 {allow_up:.2}）"));
+        return if mode.enforce() { to } else { client };
+    }
+    s.ac.mv.last = client;
+    client
+}
+
+fn round(p: [f32; 3]) -> [f32; 3] {
+    p.map(|v| (v * 100.0).round() / 100.0)
+}
+
+/// 戻す（enforce）か、記録だけ（observe）
+fn correct(s: &mut Session, mode: Mode, to: [f32; 3], kind: &'static str, detail: std::fmt::Arguments) {
+    flag(s, kind, detail);
+    let tick = s.tick;
+    if mode.enforce() {
+        s.teleport(to);
+        let st = &mut s.ac.mv;
+        st.await_tp = Some((to, tick, tick));
+        st.reset_at(to, tick);
+        st.vh = 0.0;
+        st.server_seen = Some(to);
+    } else {
+        let st = &mut s.ac.mv;
+        st.drift = 0.0;
+        st.score = 0.0;
+        st.out_since = None;
+        st.hover = 0;
+    }
+}
+
+/// PlayerAuthInput を処理し終えたら呼ぶ（このあとサーバーが動かしたら、次の入力で分かる）
+pub fn after_input(s: &mut Session) {
+    let p = s.position;
+    s.ac.mv.server_seen = Some(p);
+    if s.ac.mv.await_tp.is_none() {
+        s.ac.mv.last = p;
+    }
+}
+
+/// 足もとにいるか（壊す時間の空中 ×5 に使う）
+pub fn on_ground(s: &Session) -> bool {
+    s.ac.mv.on_ground || !s.ac.mv.started
+}

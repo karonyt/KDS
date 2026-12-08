@@ -1,0 +1,1648 @@
+//! ブロックまわり: 置く（向き・2 マスのもの・支え）、触る（ドア・トラップドア・門・レバー・ボタン・入れ物・作業台・看板）、
+//! 壊したときの後始末（もう片方・支えの無くなったもの・入れ物の中身）、ブロックエンティティ（チェスト・かまどなど）。
+//!
+//! 軽さの決まり: 毎 tick 見るのは「開いている・燃えている入れ物」と「戻る時刻を予約したボタン」だけ。
+//! 入れ物の中身はワールドのブロックエンティティ（KWF のチャンクの BlockEntity 記録）に書き、BDS と同じ形で LevelDB へ戻せる。
+
+pub mod crafter;
+pub mod dispense;
+pub mod entity;
+pub mod hopper;
+pub mod lectern;
+mod flowerpot;
+pub mod spawner;
+pub mod replaced;
+pub mod place;
+pub mod state;
+
+use super::entities::Entities;
+use super::inventory::{self as inv, Inv};
+use super::items::{Rng, Stack};
+use super::players::Outbox;
+use super::session::{Session, Shared, State};
+use crate::nethernet::server::ConnId;
+use crate::proto::nbt::{self, Compound, Enc, Value};
+use crate::proto::packets::{self as pk, packet};
+use place::{side, Ctx, Dir, UseOn};
+use state::V;
+use std::collections::{BTreeMap, HashMap};
+
+/// セッションから全体の処理へ渡す、ブロックの出来事。
+pub enum BlockEv {
+    /// ブロックに右クリック（触る・置く）。held はサーバーの持ち物（クリエイティブはクライアントの物）、slot は減らす場所
+    /// first: 押した 1 回目（押し続けの繰り返しは false）
+    UseOn { pos: [i32; 3], face: u8, click: [f32; 3], held: Option<Stack>, slot: Option<u8>, first: bool },
+    /// 開いている入れ物の中身を動かした
+    ContainerChanged,
+    /// 入れ物を閉じた
+    ContainerClosed,
+    /// 看板の文字（BlockActorData）
+    SignEdit([i32; 3], Compound),
+    /// 金床を使った（12% で一段傷む）
+    AnvilUsed,
+    /// クラフターの場所を止める・戻す（位置・場所・止める）
+    CrafterToggle([i32; 3], u8, bool),
+    /// 書見台のページ（LecternUpdate。lectern.rs）
+    LecternPage([i32; 3], u8),
+    /// 書見台の本を取る（Java の窓のボタン 3）
+    LecternTake([i32; 3]),
+}
+
+/// プレイヤーが開いている入れ物
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenRef {
+    pub pos: [i32; 3],
+    pub window: u8,
+    pub ty: u8,
+}
+
+/// 読み込んだ入れ物（開いている・燃えている間だけ持つ）
+struct Loaded {
+    id: &'static str,
+    /// ブロックエンティティの位置（場所の並び順。ラージチェストは 2 つ）
+    parts: Vec<[i32; 3]>,
+    items: Vec<Option<Stack>>,
+    smelter: Option<entity::Smelter>,
+    brewer: Option<entity::Brewer>,
+    viewers: Vec<(ConnId, u8)>,
+    dirty: bool,
+}
+
+#[derive(Default)]
+pub struct BlockWorld {
+    loaded: HashMap<[i32; 3], Loaded>,
+    part_of: HashMap<[i32; 3], [i32; 3]>,
+    /// 戻すボタン（tick → 位置）
+    buttons: BTreeMap<u64, Vec<[i32; 3]>>,
+    next_window: u8,
+    smelt: Option<entity::SmeltTable>,
+    last_tick: u64,
+    /// 燃えているかまどの次のパチパチ（block.furnace.lit）の tick
+    crackle: HashMap<[i32; 3], u64>,
+}
+
+impl BlockWorld {
+    /// その入れ物を読み込んでいる（だれかが開いている。中身はここが正）
+    pub fn is_loaded(&self, p: [i32; 3]) -> bool {
+        self.part_of.contains_key(&p)
+    }
+    pub fn window(&mut self) -> u8 {
+        self.next_window = if self.next_window >= 99 { 1 } else { self.next_window + 1 };
+        self.next_window
+    }
+    fn smelt(&mut self) -> &entity::SmeltTable {
+        self.smelt.get_or_insert_with(|| {
+            let t = entity::SmeltTable::load();
+            eprintln!("かまどのレシピ {} 件", t.len());
+            t
+        })
+    }
+}
+
+// ---- パケット ----
+
+pub fn block_event(p: [i32; 3], ty: i32, data: i32) -> Vec<u8> {
+    packet(26, |w| {
+        w.block_pos(p).vari32(ty).vari32(data);
+    })
+}
+
+/// LevelSoundEvent（1.26 では音の名前が文字列）
+pub fn sound(name: &str, p: [i32; 3], data: i32) -> Vec<u8> {
+    packet(123, |w| {
+        w.string(name).vec3([p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5]).vari32(data).string(":").bool(false).bool(false).i64(-1).bool(false);
+    })
+}
+
+pub fn block_actor_data(p: [i32; 3], be: &Compound) -> Vec<u8> {
+    packet(56, |w| {
+        w.block_pos(p);
+        nbt::write_root(w, Enc::Network, "", &Value::Compound(be.clone()));
+    })
+}
+
+fn container_set_data(window: u8, key: i32, value: i32) -> Vec<u8> {
+    packet(51, |w| {
+        w.u8(window).vari32(key).vari32(value);
+    })
+}
+
+fn open_sign(p: [i32; 3], front: bool) -> Vec<u8> {
+    packet(303, |w| {
+        w.block_pos(p).bool(front);
+    })
+}
+
+/// BlockActorData（クライアントから）: 位置と NBT
+pub fn read_block_actor_data(r: &mut crate::proto::io::Reader) -> crate::proto::io::Result<([i32; 3], Compound)> {
+    let p = r.block_pos()?;
+    let c = nbt::read_compound(r, Enc::Network)?;
+    Ok((p, c))
+}
+
+fn with_pos(be: &Compound, p: [i32; 3]) -> Compound {
+    let mut b = be.clone();
+    b.insert("x", Value::Int(p[0]));
+    b.insert("y", Value::Int(p[1]));
+    b.insert("z", Value::Int(p[2]));
+    b
+}
+
+fn same(a: &Option<Stack>, b: &Option<Stack>) -> bool {
+    match (a.as_ref().filter(|x| !x.is_empty()), b.as_ref().filter(|x| !x.is_empty())) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.same_kind(y) && x.count == y.count,
+        _ => false,
+    }
+}
+
+fn debug() -> bool {
+    std::env::var_os("KARO_DEBUG").is_some()
+}
+
+/// ブロックを置き換えて全員へ知らせる。
+fn put(c: &Ctx, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], rid: u32) -> bool {
+    let s = c.shared;
+    if !c.w.set_block(p, rid, &s.blocks, s.air, s.fallback_block) {
+        return false;
+    }
+    out.broadcast(sessions, &pk::update_block(p, c.get(p)), None);
+    true
+}
+
+/// 元に戻す（クライアントの予測を取り消す）
+fn revert(c: &Ctx, out: &mut Outbox, id: ConnId, ps: &[[i32; 3]]) {
+    for &p in ps {
+        out.push(id, pk::update_block(p, c.get(p)));
+    }
+}
+
+/// クリックしたブロックと隣を送り直す（スクリプトが playerInteractWithBlock を止めたとき。players.rs）
+pub fn revert_use(shared: &Shared, out: &mut Outbox, id: ConnId, pos: [i32; 3], face: u8) {
+    let Some(c) = Ctx::new(shared) else { return };
+    revert(&c, out, id, &[pos, side(pos, face)]);
+}
+
+fn resend_slot(sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, id: ConnId, slot: Option<u8>) {
+    if let (Some(slot), Some(me)) = (slot, sessions.get(&id)) {
+        out.push(id, inv::inventory_slot(0, slot as u32, &me.inv.main[slot as usize], &shared.tables));
+    }
+}
+
+/// 触ってよいか（ビジター・スペクテイターは不可・届く距離）
+fn may_interact(me: &Session, p: [i32; 3]) -> bool {
+    let d2: f32 = (0..3).map(|i| (p[i] as f32 + 0.5 - me.position[i]).powi(2)).sum();
+    me.permission != crate::config::Permission::Visitor && me.game_mode != 6 && d2 <= 14.0 * 14.0 && (me.game_mode == 1 || me.health > 0.0)
+}
+
+// ---- 入口 ----
+
+thread_local! {
+    /// 直前の UseOn で何も起きなかった（触れないブロック・置けない物・空の手）。BDS 1.26.66 はそのとき after の playerInteractWithBlock も
+    /// itemStartUseOn も出さない（12/8 use-probe で撮った）。players.rs が take_unused で読む
+    static UNUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn mark_unused() {
+    UNUSED.with(|c| c.set(true));
+}
+pub fn take_unused() -> bool {
+    UNUSED.with(|c| c.replace(false))
+}
+
+pub fn handle(
+    sessions: &mut HashMap<ConnId, Session>,
+    shared: &Shared,
+    id: ConnId,
+    ev: BlockEv,
+    out: &mut Outbox,
+    ents: &mut Entities,
+    rng: &mut Rng,
+) {
+    let Some(c) = Ctx::new(shared) else { return };
+    let mut bw = shared.bw().lock().unwrap();
+    match ev {
+        BlockEv::UseOn { pos, face, click, held, slot, .. } => { let mut g = Some(bw); use_on(&c, &mut g, sessions, id, pos, face, click, held, slot, out, ents, rng) }
+        BlockEv::ContainerChanged => container_changed(&c, &mut bw, sessions, id, out),
+        BlockEv::AnvilUsed => anvil_used(&c, sessions, id, out, rng),
+        BlockEv::ContainerClosed => close_container(&c, &mut bw, sessions, id, out, false),
+        BlockEv::SignEdit(p, data) => sign_edit(&c, sessions, id, p, &data, out),
+        BlockEv::LecternPage(p, page) => lectern::turn(&c, &mut bw, sessions, id, p, page, out),
+        BlockEv::LecternTake(p) => lectern::take(&c, &mut bw, sessions, id, p, out, ents),
+        BlockEv::CrafterToggle(p, slot, on) => {
+            drop(bw);
+            crafter::toggle(sessions, shared, id, p, slot, on, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn use_on<'s>(
+    c: &Ctx<'s>,
+    bw: &mut Option<std::sync::MutexGuard<'s, BlockWorld>>,
+    sessions: &mut HashMap<ConnId, Session>,
+    id: ConnId,
+    pos: [i32; 3],
+    face: u8,
+    click: [f32; 3],
+    held: Option<Stack>,
+    slot: Option<u8>,
+    out: &mut Outbox,
+    ents: &mut Entities,
+    rng: &mut Rng,
+) {
+    let shared = c.shared;
+    let Some(me) = sessions.get(&id) else { return };
+    let clicked = c.get(pos);
+    let other = side(pos, face);
+    if c.is_air(clicked) || !may_interact(me, pos) {
+        if std::env::var_os("KARO_DEBUG").is_some() {
+            eprintln!("使えない: {} {:?} air={} pos={:?}", me.identity.display_name, pos, c.is_air(clicked), me.position);
+        }
+        mark_unused();
+        revert(c, out, id, &[pos, other]);
+        resend_slot(sessions, shared, out, id, slot);
+        return;
+    }
+    // 額縁（入れる・回す。スニーク中は手が空のときだけ）
+    if (!me.body.sneaking || held.is_none()) && frame_use(c, sessions, id, pos, clicked, held.as_ref(), slot, out) {
+        revert(c, out, id, &[other]);
+        return;
+    }
+    // 書見台（本を置く・開く。lectern.rs）
+    if (!sessions[&id].body.sneaking || held.is_none()) && lectern::use_on(c, bw.as_mut().unwrap(), sessions, id, pos, clicked, held.as_ref(), slot, out) {
+        revert(c, out, id, &[other]);
+        return;
+    }
+    // 植木鉢（植える・取り出す。flowerpot.rs）
+    if (!sessions[&id].body.sneaking || held.is_none()) && flowerpot::use_on(c, sessions, id, pos, clicked, held.as_ref(), slot, out, ents) {
+        revert(c, out, id, &[other]);
+        return;
+    }
+    // モンスタースポナーにスポーンエッグ（クリエイティブ。spawner.rs）
+    if spawner::use_egg(c, sessions, id, pos, clicked, held.as_ref(), out) {
+        revert(c, out, id, &[other]);
+        return;
+    }
+    // 銅: 斧で錆を削る・蝋を取る、ハニカムで蝋を塗る（ドアより先。src/game/ticking/copper.rs）
+    if let Some(h) = held.as_ref() {
+        if crate::game::ticking::copper::use_on(sessions, shared, id, pos, h, slot, out, ents, rng) {
+            revert(c, out, id, &[other]);
+            return;
+        }
+    }
+    // リードでつないだモブを柵に結ぶ（mobs/hanging.rs）
+    if c.name(clicked).ends_with("_fence") && crate::game::mobs::hanging::tie_to_fence(ents, sessions, shared, id, pos, out) {
+        revert(c, out, id, &[other]);
+        resend_slot(sessions, shared, out, id, slot);
+        return;
+    }
+    let Some(me) = sessions.get(&id) else { return };
+    // 触る（スニーク中は手が空のときだけ）
+    if !me.body.sneaking || held.is_none() {
+        // ベッド・リスポーンアンカー（眠る・出現地点・爆発。src/game/sleep.rs）
+        let done = match c.name(clicked) {
+            "bed" => crate::game::sleep::use_bed(c, sessions, id, pos, clicked, ents, out),
+            "respawn_anchor" => crate::game::sleep::use_anchor(c, sessions, id, pos, clicked, held.as_ref(), slot, out),
+            // 巣（ハサミ・瓶）・保管庫（鍵）: mobs/newmob.rs・trial.rs
+            "beehive" | "bee_nest" | "vault" => crate::game::mobs::newmob::use_block(ents, sessions, shared, id, pos, clicked, held.as_ref(), slot, out, rng),
+            // 鐘（村人が家へ・襲撃者が光る。mobs/bell.rs）
+            "bell" => {
+                crate::game::mobs::bell::ring(sessions, shared, out, me.dim, pos, clicked, face);
+                true
+            }
+            _ => false,
+        };
+        if done {
+            revert(c, out, id, &[other]);
+            resend_slot(sessions, shared, out, id, slot);
+            return;
+        }
+        if activate(c, bw.as_mut().unwrap(), sessions, id, pos, clicked, out) {
+            // 置こうとしていた予測を取り消す
+            revert(c, out, id, &[other]);
+            resend_slot(sessions, shared, out, id, slot);
+            return;
+        }
+    }
+    let Some(h) = held else {
+        mark_unused();
+        revert(c, out, id, &[other]);
+        return;
+    };
+    // 釣り竿: ブロックへ向けて使っても投げる・巻く（mobs/fishing.rs。何もない所への使用と同じクリックなら 1 回だけ）
+    if shared.tables.name(h.id) == "minecraft:fishing_rod" {
+        let me = sessions.get_mut(&id).unwrap();
+        if me.body.age >= me.body.rod_ready {
+            me.body.rod_ready = me.body.age + 4;
+            crate::game::mobs::fishing::use_rod(ents, sessions, shared, id, out, rng);
+        }
+        revert(c, out, id, &[other]);
+        return;
+    }
+    // ボート・トロッコ・スポーンエッグ（mobs/ride.rs）
+    if crate::game::mobs::ride::place_item(ents, sessions, shared, id, pos, face, &h, out) {
+        return;
+    }
+    // バケツ・骨粉（src/game/ticking）
+    if crate::game::ticking::use_item::use_on(sessions, shared, id, pos, face, &h, slot, out, ents, rng) {
+        return;
+    }
+    let item_name = shared.tables.name(h.id).to_string();
+    let Some(block) = place::block_for_item(shared, &item_name, h.block_rid) else {
+        mark_unused();
+        revert(c, out, id, &[other]);
+        return;
+    };
+    // コマンドブロックはオペレーターのクリエイティブだけ（BDS の advMode.notAllowed）
+    if super::command_block::is_name(c.name(block)) && !super::command_block::may_edit(&sessions[&id]) {
+        revert(c, out, id, &[pos, other]);
+        resend_slot(sessions, shared, out, id, slot);
+        return;
+    }
+    let me = &sessions[&id];
+    if !crate::game::players::may_edit(me, shared, other) && !crate::game::players::may_edit(me, shared, pos) {
+        revert(c, out, id, &[pos, other]);
+        resend_slot(sessions, shared, out, id, slot);
+        return;
+    }
+    let u = UseOn { pos, face, click, yaw: me.yaw, pitch: me.pitch, eye: me.position };
+    let plan = place::plan(c, &u, block, h.meta, h.nbt.as_ref());
+    let ok = plan.as_ref().is_some_and(|pl| {
+        pl.sets.iter().all(|(p, rid)| crate::game::players::may_edit(me, shared, *p) && (pl.ignore_bbox || !crate::game::players::player_inside(sessions, *p, *rid, shared)))
+    });
+    let Some(mut plan) = plan.filter(|_| ok) else {
+        if debug() {
+            eprintln!("置けない: {} {:?} face={face} {}", item_name, pos, c.name(block));
+        }
+        revert(c, out, id, &[pos, other, side(other, 1)]);
+        resend_slot(sessions, shared, out, id, slot);
+        return;
+    };
+    // 隣で決まる形（階段の角・柵のつながりなど）
+    for (p, rid) in plan.sets.iter_mut() {
+        *rid = place::derive(c, *p, *rid);
+    }
+    // スクリプトの beforeEvents.playerPlaceBlock（止めたら置かない）。JS を呼ぶ間はブロックの錠を外す（src/script/events.rs）
+    if crate::script::events::wants(crate::script::events::k::PLACE_B) {
+        let (p0, r0) = plan.sets[0];
+        *bw = None;
+        let stop = crate::script::events::place_before(&sessions[&id], shared, p0, face, click, r0);
+        *bw = Some(shared.bw().lock().unwrap());
+        if stop {
+            revert(c, out, id, &[pos, other, side(other, 1)]);
+            resend_slot(sessions, shared, out, id, slot);
+            return;
+        }
+    }
+    let mut placed = vec![];
+    for &(p, rid) in &plan.sets {
+        if put(c, sessions, out, p, rid) {
+            placed.push(p);
+        }
+    }
+    if placed.is_empty() {
+        revert(c, out, id, &[pos, other]);
+        resend_slot(sessions, shared, out, id, slot);
+        return;
+    }
+    if debug() {
+        eprintln!("置く: {} → {:?}", item_name, plan.sets.iter().map(|(p, r)| (*p, shared.world().map(|w| w.describe(*r)).unwrap_or_default(), state_dump(c, *r))).collect::<Vec<_>>());
+    }
+    for (p, be) in &plan.bes {
+        let s = c.shared;
+        c.w.set_block_entity(*p, Some(be.clone()), &s.blocks, s.fallback_block);
+        out.broadcast(sessions, &block_actor_data(*p, &with_pos(be, *p)), None);
+    }
+    // チェストは隣のチェストと組になる
+    let (p0, r0) = plan.sets[0];
+    if matches!(c.name(r0), "chest" | "trapped_chest") || c.name(r0).ends_with("copper_chest") {
+        pair_chest(c, bw.as_mut().unwrap(), sessions, p0, r0, out, false);
+    }
+    out.broadcast(sessions, &sound("place", p0, r0 as i32), None);
+    for &p in &placed {
+        update_around(c, bw.as_mut().unwrap(), sessions, p, out, ents, rng, 0);
+    }
+    if let Some(sp) = plan.open_sign {
+        out.push(id, open_sign(sp, true));
+    }
+    // 持ち物を減らす（サバイバル）
+    if let Some(slot) = slot {
+        let me = sessions.get_mut(&id).unwrap();
+        let cur = me.inv.main[slot as usize].clone();
+        let next = cur.and_then(|mut x| {
+            x.count = x.count.saturating_sub(1);
+            (x.count > 0).then_some(x)
+        });
+        me.inv.set(Inv::Main, slot as usize, next);
+        let sl = me.inv.main[slot as usize].clone();
+        out.push(id, inv::inventory_slot(0, slot as u32, &sl, &shared.tables));
+        let eq = inv::mob_equipment(me.runtime_id, &me.inv.held().cloned(), me.inv.held_slot, 0, &shared.tables);
+        out.broadcast(sessions, &eq, Some(id));
+    }
+    crate::script::events::placed(&sessions[&id], shared, p0);
+    // ウィザースケルトンの頭でウィザーの形ができたら呼び出す（mobs/wither.rs）
+    if c.name(r0) == "wither_skeleton_skull" {
+        crate::game::mobs::wither::on_skull_placed(ents, sessions, shared, p0, out);
+    }
+}
+
+fn state_dump(c: &Ctx, rid: u32) -> String {
+    c.shared.blocks.by_hash(rid).map(|b| format!("{:?}", b.states.0.iter().map(|(k, v)| format!("{k}={v:?}")).collect::<Vec<_>>())).unwrap_or_default()
+}
+
+// ---- 触る ----
+
+/// 右クリックで動くブロックなら動かして true。
+fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], rid: u32, out: &mut Outbox) -> bool {
+    let n = c.name(rid);
+    let shared = c.shared;
+    let get_i = |k: &str| state::get_i(&shared.blocks, rid, k);
+    if (n.ends_with("_door") || n == "wooden_door") && n != "iron_door" {
+        let open = get_i("open_bit") != Some(1);
+        put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("open_bit", V::B(open))]));
+        let q = if get_i("upper_block_bit") == Some(1) { side(p, 0) } else { side(p, 1) };
+        let qr = c.get(q);
+        if c.name(qr) == n {
+            put(c, sessions, out, q, state::set(&shared.blocks, qr, &[("open_bit", V::B(open))]));
+        }
+        out.broadcast(sessions, &sound(if open { "door.open" } else { "door.close" }, p, rid as i32), None);
+        return true;
+    }
+    if n.ends_with("trapdoor") && n != "iron_trapdoor" {
+        let open = get_i("open_bit") != Some(1);
+        put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("open_bit", V::B(open))]));
+        out.broadcast(sessions, &sound(if open { "trapdoor.open" } else { "trapdoor.close" }, p, rid as i32), None);
+        return true;
+    }
+    if n.ends_with("fence_gate") {
+        let open = get_i("open_bit") != Some(1);
+        let mut facing = Dir::from_name(state::get_s(&shared.blocks, rid, "minecraft:cardinal_direction").unwrap_or("north")).unwrap_or(Dir::N);
+        let pd = Dir::from_yaw(sessions[&id].yaw);
+        if open && facing.opposite() == pd {
+            facing = facing.opposite();
+        }
+        put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("open_bit", V::B(open)), ("minecraft:cardinal_direction", V::S(facing.name()))]));
+        out.broadcast(sessions, &sound(if open { "fence_gate.open" } else { "fence_gate.close" }, p, rid as i32), None);
+        return true;
+    }
+    if n == "lever" {
+        let on = get_i("open_bit") != Some(1);
+        put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("open_bit", V::B(on))]));
+        out.broadcast(sessions, &sound(if on { "power.on" } else { "power.off" }, p, rid as i32), None);
+        crate::script::events::lever_action(&sessions[&id], shared, p, on);
+        return true;
+    }
+    if n.ends_with("_button") {
+        if get_i("button_pressed_bit") == Some(1) {
+            return true;
+        }
+        let r = state::set(&shared.blocks, rid, &[("button_pressed_bit", V::B(true))]);
+        put(c, sessions, out, p, r);
+        out.broadcast(sessions, &sound("button.click_on", p, r as i32), None);
+        // 木のボタンは 1.5 秒、石のボタンは 1 秒で戻る（予約）
+        let wooden = !(n == "stone_button" || n == "polished_blackstone_button");
+        let at = sessions[&id].tick + if wooden { 30 } else { 20 };
+        bw.buttons.entry(at).or_default().push(p);
+        crate::script::events::button_pushed(&sessions[&id], shared, p);
+        return true;
+    }
+    if super::command_block::is_name(n) {
+        if !super::command_block::may_edit(&sessions[&id]) {
+            return false;
+        }
+        close_container(c, bw, sessions, id, out, true);
+        let w = bw.window();
+        if super::command_block::on_use(shared, sessions, id, p, w, out) {
+            sessions.get_mut(&id).unwrap().container = Some(OpenRef { pos: p, window: w, ty: super::command_block::CONTAINER_TYPE });
+        }
+        return true;
+    }
+    // リピーターの遅延・コンパレーターのモード・日照センサーの反転・音符ブロックの高さ（redstone/）
+    if let Some(r2) = super::redstone::on_use(sessions, shared, out, p, rid) {
+        if r2 != rid {
+            put(c, sessions, out, p, r2);
+        }
+        return true;
+    }
+    // 作業ブロック（中身は持たない。UI の場所は持ち物の ui に入り、閉じるとクライアントが戻す）
+    let station = match n {
+        "anvil" | "chipped_anvil" | "damaged_anvil" => Some(crate::game::inventory::station::ANVIL),
+        "enchanting_table" => Some(crate::game::inventory::station::ENCHANTMENT),
+        "grindstone" => Some(crate::game::inventory::station::GRINDSTONE),
+        "smithing_table" => Some(crate::game::inventory::station::SMITHING_TABLE),
+        "stonecutter_block" => Some(crate::game::inventory::station::STONECUTTER),
+        "loom" => Some(crate::game::inventory::station::LOOM),
+        "cartography_table" => Some(crate::game::inventory::station::CARTOGRAPHY),
+        "beacon" => Some(crate::game::inventory::station::BEACON),
+        _ => None,
+    };
+    if let Some(ty) = station {
+        close_container(c, bw, sessions, id, out, true);
+        let w = bw.window();
+        let shelves = if n == "enchanting_table" { bookshelves(c, p) } else { 0 };
+        let me = sessions.get_mut(&id).unwrap();
+        me.container = Some(OpenRef { pos: p, window: w, ty });
+        me.bookshelves = shelves;
+        out.push(id, pk::container_open(w, ty, p, -1));
+        if ty == crate::game::inventory::station::BEACON {
+            crate::game::beacon::on_open(shared, sessions, id, p, out);
+        }
+        return true;
+    }
+    if n == "crafting_table" || c.shared.tables.workbenches.contains(n) {
+        close_container(c, bw, sessions, id, out, true);
+        let w = bw.window();
+        let me = sessions.get_mut(&id).unwrap();
+        me.container = Some(OpenRef { pos: p, window: w, ty: 1 });
+        out.push(id, pk::container_open(w, 1, p, -1));
+        return true;
+    }
+    if n.ends_with("_sign") {
+        let be = c.w.block_entity(p, &shared.blocks, shared.fallback_block).unwrap_or_default();
+        if be.int("IsWaxed") == Some(1) {
+            return true;
+        }
+        let me = &sessions[&id];
+        let yaw: f32 = if n.ends_with("wall_sign") {
+            match Dir::from_face(get_i("facing_direction").unwrap_or(2) as u8) {
+                Dir::W => 90.0,
+                Dir::E => -90.0,
+                Dir::N => 180.0,
+                Dir::S => 0.0,
+            }
+        } else {
+            get_i("ground_sign_direction").unwrap_or(0) as f32 * 22.5
+        };
+        let (dx, dz) = (me.position[0] - (p[0] as f32 + 0.5), me.position[2] - (p[2] as f32 + 0.5));
+        let r = yaw.to_radians();
+        let front = dx * -r.sin() + dz * r.cos() > 0.0;
+        out.push(id, open_sign(p, front));
+        return true;
+    }
+    if n == "ender_chest" {
+        // 上がふさがっていると開かない（チェストと同じ）
+        let above = c.get(side(p, 1));
+        if !c.is_air(above) && shared.tables.blocks.get(&above).map(|b| b.diffuse.unwrap_or(15) > 2).unwrap_or(true) {
+            return true;
+        }
+        open_ender(c, bw, sessions, id, p, out);
+        return true;
+    }
+    if let Some(be_id) = entity::be_id(n) {
+        // チェストは上がふさがっていると開かない
+        if be_id == "Chest" {
+            let above = c.get(side(p, 1));
+            if !c.is_air(above) && shared.tables.blocks.get(&above).map(|b| b.diffuse.unwrap_or(15) > 2).unwrap_or(true) {
+                return true;
+            }
+        }
+        open_container(c, bw, sessions, id, p, rid, be_id, out);
+        return true;
+    }
+    false
+}
+
+// ---- 入れ物 ----
+
+/// チェストの組の相手（ブロックエンティティの pairx/pairz と、相手からも組になっているか）
+fn chest_pair(c: &Ctx, p: [i32; 3], rid: u32) -> Option<[i32; 3]> {
+    let s = c.shared;
+    let be = c.w.block_entity(p, &s.blocks, s.fallback_block)?;
+    let q = [be.int("pairx")? as i32, p[1], be.int("pairz")? as i32];
+    if (q[0] - p[0]).abs() + (q[2] - p[2]).abs() != 1 || c.name(c.get(q)) != c.name(rid) {
+        return None;
+    }
+    let qb = c.w.block_entity(q, &s.blocks, s.fallback_block)?;
+    (qb.int("pairx") == Some(p[0] as i64) && qb.int("pairz") == Some(p[2] as i64)).then_some(q)
+}
+
+/// ラージチェストの並び（向きの右側にある方が先＝dragonfly の pair と同じ）
+fn chest_order(c: &Ctx, a: [i32; 3], b: [i32; 3], rid: u32) -> Vec<[i32; 3]> {
+    let facing = Dir::from_name(state::get_s(&c.shared.blocks, rid, "minecraft:cardinal_direction").unwrap_or("north")).unwrap_or(Dir::N);
+    if side(a, facing.right().face()) == b {
+        vec![b, a]
+    } else {
+        vec![a, b]
+    }
+}
+
+/// 読み込む（すでに読み込んでいればその鍵）
+fn load(c: &Ctx, bw: &mut BlockWorld, p: [i32; 3], rid: u32, be_id: &'static str) -> [i32; 3] {
+    if let Some(k) = bw.part_of.get(&p) {
+        return *k;
+    }
+    let s = c.shared;
+    let parts = match (be_id, chest_pair(c, p, rid)) {
+        ("Chest", Some(q)) if !bw.part_of.contains_key(&q) => chest_order(c, p, q, rid),
+        _ => vec![p],
+    };
+    let size = entity::container_size(be_id);
+    let mut items = vec![];
+    let mut smelter = None;
+    let mut brewer = None;
+    for &q in &parts {
+        crate::game::loot::unpack_at(s, q);
+    }
+    for &q in &parts {
+        let be = c.w.block_entity(q, &s.blocks, s.fallback_block).unwrap_or_default();
+        items.extend(entity::items_from_nbt(&be, size, &s.tables));
+        if entity::is_smelter(be_id) {
+            smelter = Some(entity::Smelter::from_nbt(&be));
+        }
+        if be_id == "BrewingStand" {
+            brewer = Some(entity::Brewer::from_nbt(&be));
+        }
+    }
+    let key = parts[0];
+    for &q in &parts {
+        bw.part_of.insert(q, key);
+    }
+    bw.loaded.insert(key, Loaded { id: be_id, parts, items, smelter, brewer, viewers: vec![], dirty: false });
+    key
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_container(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], rid: u32, be_id: &'static str, out: &mut Outbox) {
+    if sessions[&id].container.is_some_and(|r| r.pos == p) {
+        return;
+    }
+    close_container(c, bw, sessions, id, out, true);
+    let shared = c.shared;
+    let key = load(c, bw, p, rid, be_id);
+    let w = bw.window();
+    let ty = entity::container_type(be_id);
+    let l = bw.loaded.get_mut(&key).unwrap();
+    let first = l.viewers.is_empty();
+    l.viewers.push((id, w));
+    let items = l.items.clone();
+    let parts = l.parts.clone();
+    let sm = l.smelter.clone();
+    let br = l.brewer.clone();
+    let me = sessions.get_mut(&id).unwrap();
+    me.container = Some(OpenRef { pos: p, window: w, ty });
+    me.inv.opened = Some(vec![None; items.len()]);
+    for (i, s) in items.into_iter().enumerate() {
+        me.inv.set(Inv::Opened, i, s);
+    }
+    out.push(id, pk::container_open(w, ty, p, -1));
+    out.push(id, inv::inventory_content(w as u32, me.inv.opened.as_ref().unwrap(), &shared.tables));
+    if let Some(sm) = sm {
+        out.push(id, container_set_data(w, 0, sm.cook_time));
+        out.push(id, container_set_data(w, 1, sm.burn_time));
+        out.push(id, container_set_data(w, 2, sm.burn_duration));
+    }
+    // 醸造台: 0 = 醸造の残り時間・1 = 燃料・2 = 燃料の最大
+    if let Some(b) = br {
+        out.push(id, container_set_data(w, 0, b.brew_time));
+        out.push(id, container_set_data(w, 1, b.fuel));
+        out.push(id, container_set_data(w, 2, b.fuel_total));
+    }
+    if first {
+        open_anim(c, sessions, &parts, be_id, true, out);
+    }
+    crate::script::events::container(&sessions[&id], shared, p, true);
+}
+
+/// エンダーチェストを開いている人の数（次元・位置 → 人数）。ふたの開け閉めに使う
+static ENDER_VIEWERS: std::sync::Mutex<Option<HashMap<(i32, [i32; 3]), u32>>> = std::sync::Mutex::new(None);
+
+/// エンダーチェスト: その人の中身（PlayerInventory.ender）を 27 か所の窓で見せる。中身は閉じるときに戻す（動かすたびにも写す）
+fn open_ender(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], out: &mut Outbox) {
+    if sessions[&id].container.is_some_and(|r| r.pos == p) {
+        return;
+    }
+    close_container(c, bw, sessions, id, out, true);
+    let w = bw.window();
+    let me = sessions.get_mut(&id).unwrap();
+    let items = me.inv.ender.clone();
+    me.container = Some(OpenRef { pos: p, window: w, ty: 0 });
+    me.inv.opened = Some(vec![None; items.len()]);
+    me.inv.ender_open = true;
+    for (i, s) in items.into_iter().enumerate() {
+        me.inv.set(Inv::Opened, i, s);
+    }
+    out.push(id, pk::container_open(w, 0, p, -1));
+    out.push(id, inv::inventory_content(w as u32, me.inv.opened.as_ref().unwrap(), &c.shared.tables));
+    let dim = me.dim;
+    let first = {
+        let mut g = ENDER_VIEWERS.lock().unwrap();
+        let n = g.get_or_insert_with(HashMap::new).entry((dim, p)).or_insert(0);
+        *n += 1;
+        *n == 1
+    };
+    if first {
+        out.broadcast(sessions, &block_event(p, 1, 1), None);
+        out.broadcast(sessions, &sound("enderchest.open", p, -1), None);
+    }
+    crate::script::events::container(&sessions[&id], c.shared, p, true);
+}
+
+/// エンダーチェストを閉じた（close_container から）。中身を戻し、最後の人ならふたを閉じる
+fn close_ender(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, r: OpenRef, out: &mut Outbox) {
+    let Some(me) = sessions.get_mut(&id) else { return };
+    if let Some(v) = me.inv.opened.take() {
+        me.inv.ender = v.into_iter().map(|x| x.filter(|x| !x.is_empty())).collect();
+        me.inv.ender.resize(27, None);
+    }
+    me.inv.ender_open = false;
+    let dim = me.dim;
+    let last = {
+        let mut g = ENDER_VIEWERS.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        let n = m.entry((dim, r.pos)).or_insert(1);
+        *n = n.saturating_sub(1);
+        let last = *n == 0;
+        if last {
+            m.remove(&(dim, r.pos));
+        }
+        last
+    };
+    if last {
+        out.broadcast(sessions, &block_event(r.pos, 1, 0), None);
+        out.broadcast(sessions, &sound("enderchest.closed", r.pos, -1), None);
+    }
+    crate::script::events::container(&sessions[&id], c.shared, r.pos, false);
+}
+
+/// 開く・閉じる見た目と音（チェスト・シュルカーは BlockEvent、樽は open_bit）
+fn open_anim(c: &Ctx, sessions: &HashMap<ConnId, Session>, parts: &[[i32; 3]], be_id: &str, open: bool, out: &mut Outbox) {
+    let p = parts[0];
+    match be_id {
+        "Chest" => {
+            for &q in parts {
+                out.broadcast(sessions, &block_event(q, 1, open as i32), None);
+            }
+            out.broadcast(sessions, &sound(if open { "chest.open" } else { "chest.closed" }, p, -1), None);
+        }
+        "ShulkerBox" => {
+            out.broadcast(sessions, &block_event(p, 1, open as i32), None);
+            out.broadcast(sessions, &sound(if open { "shulkerbox.open" } else { "shulkerbox.closed" }, p, -1), None);
+        }
+        "Barrel" => {
+            let r = c.get(p);
+            if c.name(r) == "barrel" {
+                put(c, sessions, out, p, state::set(&c.shared.blocks, r, &[("open_bit", V::B(open))]));
+            }
+            out.broadcast(sessions, &sound(if open { "block.barrel.open" } else { "block.barrel.close" }, p, -1), None);
+        }
+        _ => {}
+    }
+}
+
+/// 閉じる。server_side なら閉じる合図もこちらから送る。
+fn close_container(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox, server_side: bool) {
+    let Some(me) = sessions.get_mut(&id) else { return };
+    let Some(r) = me.container.take() else { return };
+    if me.inv.ender_open {
+        if server_side {
+            out.push(id, pk::container_close(r.window, r.ty, true));
+        }
+        return close_ender(c, sessions, id, r, out);
+    }
+    me.inv.opened = None;
+    if server_side {
+        out.push(id, pk::container_close(r.window, r.ty, true));
+    }
+    if bw.part_of.contains_key(&r.pos) {
+        crate::script::events::container(&sessions[&id], c.shared, r.pos, false);
+    }
+    let Some(&key) = bw.part_of.get(&r.pos) else { return };
+    let Some(l) = bw.loaded.get_mut(&key) else { return };
+    l.viewers.retain(|(v, _)| *v != id);
+    if l.viewers.is_empty() {
+        let (parts, be_id) = (l.parts.clone(), l.id);
+        open_anim(c, sessions, &parts, be_id, false, out);
+        flush_one(c, bw, key);
+        unload_if_idle(c, bw, key);
+    }
+}
+
+/// エンチャントテーブルのまわりの本棚の数（dragonfly の searchBookshelves。間は空気、最大 15）
+fn bookshelves(c: &Ctx, pos: [i32; 3]) -> i32 {
+    let is = |d: [i32; 3], name: &str| c.name(c.get([pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]])) == name;
+    let mut n = 0;
+    for x in -1..=1 {
+        for z in -1..=1 {
+            for y in 0..=1 {
+                if (x == 0 && z == 0) || !c.is_air(c.get([pos[0] + x, pos[1] + y, pos[2] + z])) {
+                    continue;
+                }
+                n += is([x * 2, y, z * 2], "bookshelf") as i32;
+                if x != 0 && z != 0 {
+                    n += is([x * 2, y, z], "bookshelf") as i32;
+                    n += is([x, y, z * 2], "bookshelf") as i32;
+                }
+                if n >= 15 {
+                    return 15;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// 金床を使った: 音を出し、12% で一段傷む（anvil → chipped → damaged → 壊れる）
+fn anvil_used(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox, rng: &mut Rng) {
+    let Some(r) = sessions.get(&id).and_then(|s| s.container) else { return };
+    let rid = c.get(r.pos);
+    let n = c.name(rid);
+    if !n.ends_with("anvil") {
+        return;
+    }
+    let creative = sessions.get(&id).is_some_and(|s| s.game_mode == 1);
+    if creative || rng.f32() >= 0.12 {
+        out.broadcast(sessions, &pk::level_event(1021, [r.pos[0] as f32, r.pos[1] as f32, r.pos[2] as f32], 0), None);
+        return;
+    }
+    let next = match n {
+        "anvil" => Some("minecraft:chipped_anvil"),
+        "chipped_anvil" => Some("minecraft:damaged_anvil"),
+        _ => None,
+    };
+    match next.and_then(|nn| state::rename(&c.shared.blocks, rid, nn)) {
+        Some(nr) => {
+            put(c, sessions, out, r.pos, nr);
+            out.broadcast(sessions, &pk::level_event(1021, [r.pos[0] as f32, r.pos[1] as f32, r.pos[2] as f32], 0), None);
+        }
+        None => {
+            // 壊れた: 閉じて空気に
+            if let Some(me) = sessions.get_mut(&id) {
+                me.container = None;
+                out.push(id, pk::container_close(r.window, r.ty, true));
+            }
+            put(c, sessions, out, r.pos, c.shared.air);
+            out.broadcast(sessions, &pk::level_event(1020, [r.pos[0] as f32, r.pos[1] as f32, r.pos[2] as f32], 0), None);
+        }
+    }
+}
+
+fn unload_if_idle(c: &Ctx, bw: &mut BlockWorld, key: [i32; 3]) {
+    let t = &c.shared.tables;
+    let idle = {
+        let Some(l) = bw.loaded.get(&key) else { return };
+        let active = match (&l.smelter, &l.brewer) {
+            (Some(sm), _) => entity::smelter_active(sm, &l.items, l.id, bw.smelt.get_or_insert_with(entity::SmeltTable::load), t),
+            (_, Some(b)) => entity::brewer_active(b, &l.items, t),
+            _ => false,
+        };
+        l.viewers.is_empty() && !active
+    };
+    if idle {
+        flush_one(c, bw, key);
+        if let Some(l) = bw.loaded.remove(&key) {
+            for q in l.parts {
+                bw.part_of.remove(&q);
+            }
+        }
+    }
+}
+
+/// 中身をワールドのブロックエンティティへ書く。
+fn flush_one(c: &Ctx, bw: &mut BlockWorld, key: [i32; 3]) {
+    let Some(l) = bw.loaded.get_mut(&key) else { return };
+    if !l.dirty {
+        return;
+    }
+    l.dirty = false;
+    let s = c.shared;
+    let size = entity::container_size(l.id);
+    for (i, &q) in l.parts.iter().enumerate() {
+        let mut be = c.w.block_entity(q, &s.blocks, s.fallback_block).unwrap_or_default();
+        be.insert("id", Value::String(l.id.into()));
+        let end = ((i + 1) * size).min(l.items.len());
+        be.insert("Items", entity::items_to_nbt(&l.items[i * size..end], &s.tables, &s.blocks));
+        if let Some(sm) = &l.smelter {
+            sm.to_nbt(&mut be);
+        }
+        if let Some(b) = &l.brewer {
+            b.to_nbt(&mut be);
+        }
+        c.w.set_block_entity(q, Some(be), &s.blocks, s.fallback_block);
+    }
+}
+
+/// 中身を動かした人の持ち物（opened）から、入れ物と、ほかに開いている人へ写す。
+fn container_changed(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox) {
+    // エンダーチェストは自分の中身へ写すだけ（ほかの人とは分かち合わない）
+    if let Some(me) = sessions.get_mut(&id) {
+        if me.inv.ender_open {
+            if let Some(v) = me.inv.opened.clone() {
+                me.inv.ender = v.into_iter().map(|x| x.filter(|x| !x.is_empty())).collect();
+                me.inv.ender.resize(27, None);
+            }
+            return;
+        }
+    }
+    let Some(me) = sessions.get(&id) else { return };
+    let (Some(r), Some(opened)) = (me.container, me.inv.opened.clone()) else { return };
+    let Some(&key) = bw.part_of.get(&r.pos) else { return };
+    let Some(l) = bw.loaded.get_mut(&key) else { return };
+    let mut changed = vec![];
+    for (i, s) in opened.iter().enumerate().take(l.items.len()) {
+        if !same(&l.items[i], s) {
+            l.items[i] = s.clone().filter(|x| !x.is_empty());
+            changed.push(i);
+        }
+    }
+    if changed.is_empty() {
+        return;
+    }
+    l.dirty = true;
+    let viewers = l.viewers.clone();
+    let items: Vec<(usize, Option<Stack>)> = changed.iter().map(|&i| (i, l.items[i].clone())).collect();
+    send_slots(c, sessions, &viewers, Some(id), &items, out);
+    // シュルカーボックスなどに持ち物を入れたら、すぐ書く（止まっても消えないように）
+    flush_one(c, bw, key);
+}
+
+/// ほかに開いている人の持ち物を変えて、InventorySlot を送る。
+fn send_slots(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, viewers: &[(ConnId, u8)], except: Option<ConnId>, items: &[(usize, Option<Stack>)], out: &mut Outbox) {
+    for &(v, w) in viewers {
+        if Some(v) == except {
+            continue;
+        }
+        let Some(s) = sessions.get_mut(&v) else { continue };
+        if s.inv.opened.is_none() {
+            continue;
+        }
+        for (i, it) in items {
+            s.inv.set(Inv::Opened, *i, it.clone());
+            let now = s.inv.opened.as_ref().and_then(|o| o.get(*i).cloned()).flatten();
+            out.push(v, inv::inventory_slot(w as u32, *i as u32, &now, &c.shared.tables));
+        }
+    }
+}
+
+/// /setblock・/fill で置いたチェストも組にする（BDS は組にする。12/8 BDS で撮った: 同じ向き・横並び・相手が組でなければ）
+pub fn pair_placed_chests(shared: &Shared, sessions: &mut HashMap<ConnId, Session>, ps: &[[i32; 3]], out: &mut Outbox) {
+    let Some(c) = Ctx::new(shared) else { return };
+    let mut bw = shared.bw().lock().unwrap();
+    for &p in ps {
+        let r = c.get(p);
+        let n = c.name(r);
+        if matches!(n, "chest" | "trapped_chest") || n.ends_with("copper_chest") {
+            pair_chest(&c, &mut bw, sessions, p, r, out, true);
+        }
+    }
+}
+
+/// 置いたチェストを、隣の同じ向きのチェストと組にする（dragonfly の Chest.UseOnBlock）。
+/// low_lead: 座標の小さい方を pairlead にする（/setblock・/fill の BDS の結果。12/8 撮った: 北向き x=0 と 1 → 0、東向き z=4 と 5 → 4）
+fn pair_chest(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, p: [i32; 3], rid: u32, out: &mut Outbox, low_lead: bool) {
+    let s = c.shared;
+    let facing = Dir::from_name(state::get_s(&s.blocks, rid, "minecraft:cardinal_direction").unwrap_or("north")).unwrap_or(Dir::N);
+    for d in [facing.left(), facing.right()] {
+        let q = side(p, d.face());
+        let qr = c.get(q);
+        if c.name(qr) != c.name(rid) || state::get_s(&s.blocks, qr, "minecraft:cardinal_direction") != Some(facing.name()) {
+            continue;
+        }
+        let qbe = c.w.block_entity(q, &s.blocks, s.fallback_block).unwrap_or_else(|| {
+            let mut b = Compound::new();
+            b.insert("id", Value::String("Chest".into()));
+            b.insert("Items", Value::List(10, vec![]));
+            b
+        });
+        if qbe.get("pairx").is_some() && chest_pair(c, q, qr).is_some() {
+            continue; // もう組になっている
+        }
+        // 相手を開いている人がいれば閉じてもらう（中身の並びが変わるので）
+        force_close_at(c, bw, sessions, q, out);
+        let order = if low_lead { if (p[0], p[2]) < (q[0], q[2]) { vec![p, q] } else { vec![q, p] } } else { chest_order(c, p, q, rid) };
+        for (i, &(a, b)) in [(p, q), (q, p)].iter().enumerate() {
+            let mut be = if i == 0 { c.w.block_entity(a, &s.blocks, s.fallback_block).unwrap_or_default() } else { qbe.clone() };
+            be.insert("id", Value::String("Chest".into()));
+            be.insert("pairx", Value::Int(b[0]));
+            be.insert("pairz", Value::Int(b[2]));
+            be.insert("pairlead", Value::Byte((order[0] == a) as i8));
+            c.w.set_block_entity(a, Some(be.clone()), &s.blocks, s.fallback_block);
+            out.broadcast(sessions, &block_actor_data(a, &with_pos(&be, a)), None);
+        }
+        return;
+    }
+}
+
+/// その位置の入れ物を開いている人を全員閉じて、書き出して手放す。
+fn force_close_at(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, p: [i32; 3], out: &mut Outbox) {
+    let Some(&key) = bw.part_of.get(&p) else { return };
+    let viewers: Vec<ConnId> = bw.loaded.get(&key).map(|l| l.viewers.iter().map(|v| v.0).collect()).unwrap_or_default();
+    for v in viewers {
+        close_container(c, bw, sessions, v, out, true);
+    }
+    flush_one(c, bw, key);
+    if let Some(l) = bw.loaded.remove(&key) {
+        for q in l.parts {
+            bw.part_of.remove(&q);
+        }
+    }
+}
+
+// ---- 看板 ----
+
+fn sign_edit(c: &Ctx, sessions: &HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], data: &Compound, out: &mut Outbox) {
+    let Some(me) = sessions.get(&id) else { return };
+    let rid = c.get(p);
+    let n = c.name(rid);
+    if !n.ends_with("_sign") || !may_interact(me, p) || data.str("id").is_some_and(|x| x != "Sign" && x != "HangingSign") {
+        return;
+    }
+    let s = c.shared;
+    let mut be = c.w.block_entity(p, &s.blocks, s.fallback_block).unwrap_or_default();
+    if be.int("IsWaxed") == Some(1) {
+        return;
+    }
+    if be.str("id").is_none() {
+        be.insert("id", Value::String(if n.ends_with("hanging_sign") { "HangingSign" } else { "Sign" }.into()));
+    }
+    for k in ["FrontText", "BackText"] {
+        let Some(text) = data.compound(k).and_then(|t| t.str("Text")) else { continue };
+        let text = text.trim_end_matches('\n');
+        if text.len() > 256 {
+            return;
+        }
+        let mut side = be.compound(k).cloned().unwrap_or_default();
+        side.insert("Text", Value::String(text.to_string()));
+        side.insert("TextOwner", Value::String(me.identity.xuid.clone()));
+        if side.get("SignTextColor").is_none() {
+            side.insert("SignTextColor", Value::Int(-16777216));
+        }
+        be.insert(k, Value::Compound(side));
+    }
+    c.w.set_block_entity(p, Some(be.clone()), &s.blocks, s.fallback_block);
+    out.broadcast(sessions, &block_actor_data(p, &with_pos(&be, p)), None);
+}
+
+// ---- 壊したあと ----
+
+/// 落とす物の表（dragonfly.json）に無いブロックの、自分自身のドロップ（ボタン・壁の看板・はしご・レール・たいまつなど）。
+/// iron_door / iron_trapdoor はプレイヤーが壊すときはつるはしが要るので、支えが無くなったときだけ（detached）。
+fn self_drop(c: &Ctx, rid: u32, detached: bool) -> Option<Stack> {
+    let n = c.name(rid);
+    let item = if n.ends_with("_button")
+        || n.ends_with("hanging_sign")
+        || n.ends_with("rail")
+        || n == "ladder"
+        || n == "flower_pot"
+        || n.starts_with("colored_torch_")
+        || n == "underwater_torch"
+        || n == "torchflower"
+        || n == "wildflowers"
+        || n == "cactus_flower"
+        || n == "pale_moss_carpet"
+    {
+        n.to_string()
+    } else if n == "wall_sign" {
+        "oak_sign".into()
+    } else if n == "darkoak_wall_sign" {
+        "dark_oak_sign".into()
+    } else if let Some(w) = n.strip_suffix("_wall_sign") {
+        format!("{w}_sign")
+    } else if detached && n == "iron_door" && state::get_i(&c.shared.blocks, rid, "upper_block_bit") != Some(1) {
+        n.to_string()
+    } else if detached && n == "iron_trapdoor" {
+        n.to_string()
+    } else {
+        return None;
+    };
+    let t = &c.shared.tables;
+    let info = t.by_name(&format!("minecraft:{item}"))?;
+    Some(Stack { id: info.id, meta: 0, count: 1, block_rid: t.item_block(&format!("minecraft:{item}"), 0), nbt: None, stack_id: 0 })
+}
+
+
+/// ブロックを壊した（もう空気にしてある）あとの後始末。drops はプレイヤーの手で出るドロップ（変えてよい）。
+#[allow(clippy::too_many_arguments)]
+pub fn broken(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, p: [i32; 3], old: u32, survival: bool, drops: &mut Vec<Stack>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+    let Some(c) = Ctx::new(shared) else { return };
+    let mut bw = shared.bw().lock().unwrap();
+    // サバイバルで壊したのに表にドロップが無いもの（ボタン・壁の看板など）
+    if drops.is_empty() && survival {
+        drops.extend(self_drop(&c, old, false));
+    }
+    after_remove(&c, &mut bw, sessions, p, old, drops, out, ents, rng);
+    let mut extra = vec![];
+    if let Some(q) = place::other_half(&c, p, old) {
+        // もう片方（ドアの上下・ベッド・2 マスの草花）はドロップなしで消す
+        let qr = c.get(q);
+        if put(&c, sessions, out, q, shared.air) {
+            out.broadcast(sessions, &pk::level_event(2001, [q[0] as f32 + 0.5, q[1] as f32 + 0.5, q[2] as f32 + 0.5], qr as i32), None);
+            after_remove(&c, &mut bw, sessions, q, qr, &mut extra, out, ents, rng);
+            update_around(&c, &mut bw, sessions, q, out, ents, rng, 0);
+        }
+    }
+    update_around(&c, &mut bw, sessions, p, out, ents, rng, 0);
+}
+
+/// 消えたブロックのブロックエンティティの後始末（中身を落とす・組を解く・ドロップに色や中身を付ける）。
+#[allow(clippy::too_many_arguments)]
+fn after_remove(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, p: [i32; 3], old: u32, drops: &mut Vec<Stack>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+    let s = c.shared;
+    // 開いていれば閉じて書き出す
+    force_close_at(c, bw, sessions, p, out);
+    crate::game::loot::unpack_at(s, p);
+    let Some(be) = c.w.block_entity(p, &s.blocks, s.fallback_block) else { return };
+    c.w.set_block_entity(p, None, &s.blocks, s.fallback_block);
+    let _ = old;
+    removed_be(c, bw, sessions, p, &be, drops, out, ents, rng);
+}
+
+// ---- ピストン（redstone/engine/piston.rs）----
+
+/// ピストンで動かす・壊す前: 開いている画面を閉じ、中身をワールドへ書いて手放す（読み込んだままだと古い中身で上書きしてしまう）
+pub fn piston_detach(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ps: &[[i32; 3]], out: &mut Outbox) {
+    let Some(c) = Ctx::new(shared) else { return };
+    let mut bw = shared.bw().lock().unwrap();
+    for &p in ps {
+        force_close_at(&c, &mut bw, sessions, p, out);
+        crate::game::loot::unpack_at(shared, p);
+    }
+}
+
+/// ピストンで動いて落ち着いた: 燃えているかまど・醸造台を読み込み直して続ける
+pub fn piston_attach(shared: &Shared, p: [i32; 3]) {
+    let Some(c) = Ctx::new(shared) else { return };
+    let rid = c.get(p);
+    let Some(id) = entity::be_id(c.name(rid)) else { return };
+    if !(entity::is_smelter(id) || id == "BrewingStand") {
+        return;
+    }
+    let mut bw = shared.bw().lock().unwrap();
+    let key = load(&c, &mut bw, p, rid, id);
+    unload_if_idle(&c, &mut bw, key);
+}
+
+/// ピストンで壊れた（ブロックエンティティはエンジンが読んで消してある）
+#[allow(clippy::too_many_arguments)]
+pub fn piston_broken_be(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, p: [i32; 3], be: &Compound, drops: &mut Vec<Stack>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+    let Some(c) = Ctx::new(shared) else { return };
+    let mut bw = shared.bw().lock().unwrap();
+    removed_be(&c, &mut bw, sessions, p, be, drops, out, ents, rng);
+}
+
+/// 消えたブロックエンティティの中身の後始末（after_remove とピストンで共通）
+#[allow(clippy::too_many_arguments)]
+fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, p: [i32; 3], be: &Compound, drops: &mut Vec<Stack>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+    let s = c.shared;
+    let be = be.clone();
+    let id = be.str("id").unwrap_or("").to_string();
+    match id.as_str() {
+        "ShulkerBox" => {
+            // 中身ごとアイテムに
+            if let Some(Value::List(_, l)) = be.get("Items") {
+                if !l.is_empty() {
+                    for d in drops.iter_mut() {
+                        if s.tables.name(d.id).ends_with("shulker_box") {
+                            let mut tag = d.nbt.clone().unwrap_or_default();
+                            tag.insert("Items", Value::List(10, l.clone()));
+                            d.nbt = Some(tag);
+                        }
+                    }
+                }
+            }
+        }
+        "Bed" => {
+            let color = be.int("color").unwrap_or(0) as u32;
+            for d in drops.iter_mut() {
+                if s.tables.name(d.id) == "minecraft:bed" {
+                    d.meta = color;
+                }
+            }
+        }
+        "Banner" => {
+            // 色は meta、模様と種類は tag へ（置いたときの tag に戻す）
+            let base = be.int("Base").unwrap_or(0) as u32;
+            let pats = match be.get("Patterns") {
+                Some(Value::List(_, l)) if !l.is_empty() => Some(l.clone()),
+                _ => None,
+            };
+            let ty = be.int("Type").unwrap_or(0) as i32;
+            for d in drops.iter_mut() {
+                if s.tables.name(d.id) == "minecraft:banner" {
+                    d.meta = base;
+                    if pats.is_some() || ty != 0 {
+                        let mut tag = d.nbt.clone().unwrap_or_default();
+                        if let Some(p) = &pats {
+                            tag.insert("Patterns", Value::List(10, p.clone()));
+                        }
+                        if ty != 0 {
+                            tag.insert("Type", Value::Int(ty));
+                        }
+                        d.nbt = Some(tag);
+                    }
+                }
+            }
+        }
+        "Lectern" => lectern::broken(c, bw, sessions, &be, p, out, ents, rng),
+        "FlowerPot" => flowerpot::broken(s, sessions, &be, p, out, ents, rng),
+        "ItemFrame" | "GlowItemFrame" => {
+            // 壊れた額縁の中身（叩かずに壊れた: 支えが無くなった・爆発など）
+            if let Some(it) = frame_item(&be, s) {
+                if rng.f32() <= float_of(&be, "ItemDropChance", 1.0) {
+                    let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+                    ents.spawn_item(s, sessions, out, it, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], v, 10);
+                }
+            }
+        }
+        x if entity::container_size(x) > 0 => {
+            let size = entity::container_size(x);
+            for it in entity::items_from_nbt(&be, size, &s.tables).into_iter().flatten() {
+                let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+                let pos = [p[0] as f32 + 0.25 + rng.f32() * 0.5, p[1] as f32 + 0.25 + rng.f32() * 0.5, p[2] as f32 + 0.25 + rng.f32() * 0.5];
+                ents.spawn_item(s, sessions, out, it, pos, v, 10);
+            }
+            // ラージチェストの組を解く
+            if x == "Chest" {
+                if let (Some(px), Some(pz)) = (be.int("pairx"), be.int("pairz")) {
+                    let q = [px as i32, p[1], pz as i32];
+                    let paired_back = c.w.block_entity(q, &s.blocks, s.fallback_block).is_some_and(|qb| qb.int("pairx") == Some(p[0] as i64) && qb.int("pairz") == Some(p[2] as i64));
+                    if paired_back {
+                        force_close_at(c, bw, sessions, q, out);
+                        if let Some(mut qb) = c.w.block_entity(q, &s.blocks, s.fallback_block) {
+                            qb.0.retain(|(k, _)| k != "pairx" && k != "pairz" && k != "pairlead");
+                            c.w.set_block_entity(q, Some(qb.clone()), &s.blocks, s.fallback_block);
+                            out.broadcast(sessions, &block_actor_data(q, &with_pos(&qb, q)), None);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 道具なしで壊れたときの落とし物（液体に流された・支えが無くなったなど。src/game/ticking から）。
+pub fn natural_drops(shared: &Shared, rid: u32, rng: &mut Rng) -> Vec<Stack> {
+    let (mut drops, _) = shared.tables.drops_for(rid, None, rng);
+    if drops.is_empty() {
+        if let Some(c) = Ctx::new(shared) {
+            drops.extend(self_drop(&c, rid, true));
+        }
+    }
+    drops
+}
+
+/// その位置の支えと形を確かめる（ブロックの更新＝src/game/ticking の隣の知らせから。update_around の 1 か所分）。
+pub fn support_check(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, q: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+    let Some(c) = Ctx::new(shared) else { return };
+    let mut bw = shared.bw().lock().unwrap();
+    check_one(&c, &mut bw, sessions, q, out, ents, rng, 0);
+}
+
+/// 変わった位置のまわり 6 方向を見て、支えが無くなったものは壊し（ドロップあり）、隣で決まる形は直す。
+#[allow(clippy::too_many_arguments)]
+fn update_around(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, p: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, depth: u32) {
+    // 昆布・サトウキビ・足場などの高い柱が上まで崩れるように 64 段まで
+    if depth > 64 {
+        return;
+    }
+    for f in 0..6u8 {
+        check_one(c, bw, sessions, side(p, f), out, ents, rng, depth);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_one(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, q: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, depth: u32) {
+    let s = c.shared;
+    {
+        let r = c.get(q);
+        if c.is_air(r) {
+            return;
+        }
+        if !place::can_stay(c, q, r) {
+            if !put(c, sessions, out, q, place::left_after(c, r)) {
+                return;
+            }
+            out.broadcast(sessions, &pk::level_event(2001, [q[0] as f32 + 0.5, q[1] as f32 + 0.5, q[2] as f32 + 0.5], r as i32), None);
+            let (mut drops, _) = s.tables.drops_for(r, None, rng);
+            if drops.is_empty() && c.name(r) != "portal" {
+                drops.extend(self_drop(c, r, true));
+            }
+            after_remove(c, bw, sessions, q, r, &mut drops, out, ents, rng);
+            for d in drops {
+                let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+                ents.spawn_item(s, sessions, out, d, [q[0] as f32 + 0.5, q[1] as f32 + 0.3, q[2] as f32 + 0.5], v, 10);
+            }
+            if let Some(o) = place::other_half(c, q, r) {
+                if put(c, sessions, out, o, s.air) {
+                    update_around(c, bw, sessions, o, out, ents, rng, depth + 1);
+                }
+            }
+            update_around(c, bw, sessions, q, out, ents, rng, depth + 1);
+            return;
+        }
+        let d = place::derive(c, q, r);
+        if d != r {
+            put(c, sessions, out, q, d);
+        }
+    }
+}
+
+// ---- tick ----
+
+/// 毎 tick（予約したボタン・燃えているかまど・開いている入れ物だけ）。
+pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, now: u64, out: &mut Outbox) {
+    let Some(c) = Ctx::new(shared) else { return };
+    let mut guard = shared.bw().lock().unwrap();
+    let bw = &mut *guard;
+    if bw.last_tick == 0 {
+        bw.last_tick = now;
+    }
+    let from = bw.last_tick;
+    if now <= from {
+        return;
+    }
+    bw.last_tick = now;
+    let steps = (now - from).min(5);
+    // ボタンを戻す
+    let due: Vec<u64> = bw.buttons.range(..=now).map(|(k, _)| *k).collect();
+    for k in due {
+        for p in bw.buttons.remove(&k).unwrap_or_default() {
+            let r = c.get(p);
+            if c.name(r) == "lectern" {
+                lectern::unpower(&c, sessions, out, p, r);
+                continue;
+            }
+            if c.name(r).ends_with("_button") && state::get_b(&shared.blocks, r, "button_pressed_bit") {
+                let r2 = state::set(&shared.blocks, r, &[("button_pressed_bit", V::B(false))]);
+                put(&c, sessions, out, p, r2);
+                out.broadcast(sessions, &sound("button.click_off", p, r2 as i32), None);
+            }
+        }
+    }
+    // かまど
+    let keys: Vec<[i32; 3]> = bw.loaded.iter().filter(|(_, l)| l.smelter.is_some()).map(|(k, _)| *k).collect();
+    if !keys.is_empty() {
+        bw.smelt();
+    }
+    for key in keys {
+        for _ in 0..steps {
+            let table = bw.smelt.as_ref().unwrap();
+            let l = bw.loaded.get_mut(&key).unwrap();
+            let sm = l.smelter.as_mut().unwrap();
+            if !entity::smelter_active(sm, &l.items, l.id, table, &shared.tables) {
+                break;
+            }
+            let before = sm.clone();
+            let was_lit = before.burn_time > 0;
+            let (lit, changed) = entity::tick_smelter(sm, &mut l.items, l.id, table, &shared.tables);
+            let after = sm.clone();
+            l.dirty = true;
+            let viewers = l.viewers.clone();
+            for &(v, w) in &viewers {
+                if before.cook_time != after.cook_time {
+                    out.push(v, container_set_data(w, 0, after.cook_time));
+                }
+                if before.burn_time != after.burn_time {
+                    out.push(v, container_set_data(w, 1, after.burn_time));
+                }
+                if before.burn_duration != after.burn_duration {
+                    out.push(v, container_set_data(w, 2, after.burn_duration));
+                }
+            }
+            if !changed.is_empty() {
+                let items: Vec<(usize, Option<Stack>)> = changed.iter().map(|&i| (i, l.items[i].clone())).collect();
+                send_slots(&c, sessions, &viewers, None, &items, out);
+                // 中身が変わったらすぐ書く（下のホッパー・コンパレーターがすぐ気づく。BDS の自動かまど）
+                flush_one(&c, bw, key);
+            }
+            if lit != was_lit {
+                // 火のついた見た目へ（lit_furnace ⇔ furnace）
+                let p = key;
+                let r = c.get(p);
+                let n = c.name(r);
+                let next = if lit { format!("minecraft:lit_{n}") } else { format!("minecraft:{}", n.trim_start_matches("lit_")) };
+                if let Some(r2) = state::rename(&shared.blocks, r, &next) {
+                    put(&c, sessions, out, p, r2);
+                }
+            }
+        }
+    }
+    // 燃えているかまどのパチパチ（BDS: 火がついた次の tick と、そのあと 40〜100 tick ごと。12/8 撮った）
+    let lit: Vec<[i32; 3]> = bw.loaded.iter().filter(|(k, l)| l.smelter.is_some() && c.name(c.get(**k)) == "lit_furnace").map(|(k, _)| *k).collect();
+    bw.crackle.retain(|k, _| lit.contains(k));
+    for p in lit {
+        let due = *bw.crackle.entry(p).or_insert(now + 1);
+        if now >= due {
+            let h = (now ^ (p[0] as u64).wrapping_mul(0x9E37_79B9) ^ (p[2] as u64).wrapping_mul(0x85EB_CA6B) ^ (p[1] as u64)).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
+            bw.crackle.insert(p, now + 40 + h % 61);
+            out.broadcast(sessions, &sound("block.furnace.lit", p, -1), None);
+        }
+    }
+    // 醸造台
+    let keys: Vec<[i32; 3]> = bw.loaded.iter().filter(|(_, l)| l.brewer.is_some()).map(|(k, _)| *k).collect();
+    for key in keys {
+        for _ in 0..steps {
+            let l = bw.loaded.get_mut(&key).unwrap();
+            let b = l.brewer.as_mut().unwrap();
+            if !entity::brewer_active(b, &l.items, &shared.tables) {
+                break;
+            }
+            let before = b.clone();
+            let (changed, done) = entity::tick_brewer(b, &mut l.items, &shared.tables);
+            let after = b.clone();
+            l.dirty = true;
+            let viewers = l.viewers.clone();
+            for &(v, w) in &viewers {
+                if before.brew_time != after.brew_time {
+                    out.push(v, container_set_data(w, 0, after.brew_time));
+                }
+                if before.fuel != after.fuel {
+                    out.push(v, container_set_data(w, 1, after.fuel));
+                }
+                if before.fuel_total != after.fuel_total {
+                    out.push(v, container_set_data(w, 2, after.fuel_total));
+                }
+            }
+            if !changed.is_empty() {
+                let items: Vec<(usize, Option<Stack>)> = changed.iter().map(|&i| (i, l.items[i].clone())).collect();
+                send_slots(&c, sessions, &viewers, None, &items, out);
+            }
+            if done {
+                out.broadcast(sessions, &sound("potion.brewed", key, -1), None);
+            }
+        }
+    }
+    // 1 秒ごと: 書き出し・閉じ忘れ（抜けた人）の片付け・使っていない物を手放す
+    if now / 20 != from / 20 {
+        let keys: Vec<[i32; 3]> = bw.loaded.keys().copied().collect();
+        for key in keys {
+            let l = bw.loaded.get_mut(&key).unwrap();
+            let before = l.viewers.len();
+            l.viewers.retain(|(v, w)| sessions.get(v).is_some_and(|s| s.state == State::InGame && s.container.is_some_and(|r| r.window == *w)));
+            if before > 0 && l.viewers.is_empty() {
+                let (parts, id) = (l.parts.clone(), l.id);
+                open_anim(&c, sessions, &parts, id, false, out);
+            }
+            flush_one(&c, bw, key);
+            unload_if_idle(&c, bw, key);
+        }
+    }
+}
+
+/// 止める前に、読み込んでいる入れ物を全部ワールドへ書く。
+pub fn flush_all(shared: &Shared) {
+    super::command_block::flush_all(shared);
+    super::redstone::flush_all(shared);
+    // 次元ごとの開いている入れ物
+    for d in crate::game::dim::all() {
+        let _dim = super::dim::enter(d);
+        let Some(c) = Ctx::new(shared) else { return };
+        let mut bw = shared.bw().lock().unwrap();
+        let keys: Vec<[i32; 3]> = bw.loaded.keys().copied().collect();
+        for k in keys {
+            flush_one(&c, &mut bw, k);
+        }
+    }
+}
+
+// ---- 額縁（frame・glow_frame） ----
+// ブロックエンティティは BDS と同じ形: id ItemFrame / GlowItemFrame・Item（物の NBT、Slot なし）・ItemRotation（度の Float、45 刻み）・
+// ItemDropChance（Float、1.0）。Earth の写しの額縁もこの形（ItemRotation 180.0 など）。
+// 右クリック: 空なら手の物を 1 つ入れる・入っていれば 45 度回す（地図は 90 度ずつ）。叩く: 物を落とす（クリエイティブは消すだけ）。物が無ければふつうに壊れる。
+
+pub fn is_frame_rid(shared: &Shared, rid: u32) -> bool {
+    matches!(state::name(&shared.blocks, rid), "minecraft:frame" | "minecraft:glow_frame")
+}
+
+pub fn is_frame_at(shared: &Shared, p: [i32; 3]) -> bool {
+    shared.world().and_then(|w| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block)).is_some_and(|r| is_frame_rid(shared, r))
+}
+
+/// その位置の額縁のブロックエンティティ（無ければ空の額縁）
+fn frame_be(c: &Ctx, p: [i32; 3], rid: u32) -> Compound {
+    let s = c.shared;
+    let id = if c.name(rid) == "glow_frame" { "GlowItemFrame" } else { "ItemFrame" };
+    let mut be = c.w.block_entity(p, &s.blocks, s.fallback_block).unwrap_or_default();
+    if be.str("id") != Some(id) {
+        be = Compound::new();
+        be.insert("id", Value::String(id.into()));
+        be.insert("ItemDropChance", Value::Float(1.0));
+        be.insert("ItemRotation", Value::Float(0.0));
+    }
+    be
+}
+
+fn frame_item(be: &Compound, shared: &Shared) -> Option<Stack> {
+    be.compound("Item").and_then(|i| inv::stack_from_nbt(i, &shared.tables)).map(|(_, s)| s).filter(|s| !s.is_empty())
+}
+
+fn float_of(be: &Compound, k: &str, d: f32) -> f32 {
+    match be.get(k) {
+        Some(Value::Float(x)) => *x,
+        Some(Value::Byte(x)) => *x as f32,
+        Some(Value::Int(x)) => *x as f32,
+        _ => d,
+    }
+}
+
+/// ブロックエンティティを書いて見せる。地図が入っていれば item_frame_map_bit を立てる
+fn frame_write(c: &Ctx, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], rid: u32, be: Compound) {
+    let s = c.shared;
+    let map = frame_item(&be, s).is_some_and(|i| s.tables.name(i.id) == "minecraft:filled_map");
+    let nr = state::set(&s.blocks, rid, &[("item_frame_map_bit", V::B(map))]);
+    if nr != rid {
+        put(c, sessions, out, p, nr);
+    }
+    c.w.set_block_entity(p, Some(be.clone()), &s.blocks, s.fallback_block);
+    out.broadcast(sessions, &block_actor_data(p, &with_pos(&be, p)), None);
+}
+
+fn frame_sound(sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], ev: i32) {
+    out.broadcast(sessions, &pk::level_event(ev, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], 0), None);
+}
+
+/// 右クリック（入れる・回す）。額縁でなければ false
+#[allow(clippy::too_many_arguments)]
+fn frame_use(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], rid: u32, held: Option<&Stack>, slot: Option<u8>, out: &mut Outbox) -> bool {
+    let shared = c.shared;
+    if !is_frame_rid(shared, rid) {
+        return false;
+    }
+    if !crate::game::players::may_edit(&sessions[&id], shared, p) {
+        return true;
+    }
+    let mut be = frame_be(c, p, rid);
+    if let Some(it) = frame_item(&be, shared) {
+        // 45 度ずつ（8 段）。地図も同じ（クライアントは地図を「45 度の段 % 4」×90 度で描くので、90 度ずつにすると 2 向きしか出ない。12/7 実機）
+        let _ = it;
+        let step = 45.0;
+        let cur = float_of(&be, "ItemRotation", 0.0);
+        let r = ((cur / step).round() * step + step).rem_euclid(360.0);
+        be.insert("ItemRotation", Value::Float(r));
+        frame_sound(sessions, out, p, 1044);
+        frame_write(c, sessions, out, p, rid, be);
+        return true;
+    }
+    let Some(h) = held.filter(|h| !h.is_empty()) else { return true };
+    let mut one = h.clone();
+    one.count = 1;
+    let mut nbt = inv::stack_to_nbt(&one, 0, &shared.tables, &shared.blocks);
+    nbt.0.retain(|(k, _)| k != "Slot");
+    be.insert("Item", Value::Compound(nbt));
+    be.insert("ItemRotation", Value::Float(0.0));
+    be.insert("ItemDropChance", Value::Float(1.0));
+    frame_sound(sessions, out, p, 1040);
+    frame_write(c, sessions, out, p, rid, be);
+    // サバイバル: 1 つ減らす
+    if let Some(slot) = slot {
+        let me = sessions.get_mut(&id).unwrap();
+        let cur = me.inv.main[slot as usize].clone();
+        let next = cur.and_then(|mut x| {
+            x.count = x.count.saturating_sub(1);
+            (x.count > 0).then_some(x)
+        });
+        me.inv.set(Inv::Main, slot as usize, next);
+        let sl = me.inv.main[slot as usize].clone();
+        out.push(id, inv::inventory_slot(0, slot as u32, &sl, &shared.tables));
+        let eq = inv::mob_equipment(me.runtime_id, &me.inv.held().cloned(), me.inv.held_slot, 0, &shared.tables);
+        out.broadcast(sessions, &eq, Some(id));
+    }
+    if debug() {
+        eprintln!("額縁: {:?} に {} を入れた", p, shared.tables.name(h.id));
+    }
+    true
+}
+
+/// 叩いた: 物が入っていれば落とし（クリエイティブは消すだけ）true
+pub fn frame_punch(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, p: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) -> bool {
+    if lectern::punch(sessions, shared, id, p, out, ents) {
+        return true;
+    }
+    let Some(c) = Ctx::new(shared) else { return false };
+    let rid = c.get(p);
+    if !is_frame_rid(shared, rid) {
+        return false;
+    }
+    let Some(me) = sessions.get(&id) else { return false };
+    if !may_interact(me, p) || !crate::game::players::may_edit(me, shared, p) {
+        return false;
+    }
+    let creative = me.game_mode == 1;
+    let mut be = frame_be(&c, p, rid);
+    let Some(item) = frame_item(&be, shared) else { return false };
+    if !creative && rng.f32() <= float_of(&be, "ItemDropChance", 1.0) {
+        let v = [(rng.f32() - 0.5) * 0.1, 0.1, (rng.f32() - 0.5) * 0.1];
+        ents.spawn_item(shared, sessions, out, item.clone(), [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], v, 10);
+    }
+    be.0.retain(|(k, _)| k != "Item");
+    be.insert("ItemRotation", Value::Float(0.0));
+    frame_sound(sessions, out, p, 1043);
+    frame_write(&c, sessions, out, p, rid, be);
+    if let Some(me) = sessions.get_mut(&id) {
+        me.body.frame_pop = Some((p, me.body.age));
+    }
+    if debug() {
+        eprintln!("額縁: {:?} の {} を落とした（クリエイティブ {creative}）", p, shared.tables.name(item.id));
+    }
+    true
+}
+
+/// 壊させなかった額縁を、その人へ送り直す（クライアントは壊れたと思っている）
+pub fn resend_frame(shared: &Shared, p: [i32; 3], out: &mut Outbox, id: ConnId) {
+    let Some(c) = Ctx::new(shared) else { return };
+    let rid = c.get(p);
+    out.push(id, pk::update_block(p, rid));
+    if let Some(be) = c.w.block_entity(p, &shared.blocks, shared.fallback_block) {
+        out.push(id, block_actor_data(p, &with_pos(&be, p)));
+    }
+}

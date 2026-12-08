@@ -1,0 +1,498 @@
+//! 自然の変化: 草・菌糸が広がる/土に戻る、葉が消える、氷・雪が溶ける、火が広がる/燃え尽きる、耕地が乾く/湿る、つたが伸びる。
+//! 手本は dragonfly の grass.go・dirt.go（spreadDirt）・leaves.go・ice.go・fire.go・lava.go・farmland.go・vine.go。
+
+use super::kind::{Liq, K};
+use super::light;
+use super::{add, Tk, FACES, HORIZ, UNLOADED};
+use crate::game::blocks::state::{self, V};
+
+fn name<'a>(tk: &Tk<'a>, rid: u32) -> &'a str {
+    state::short(&tk.sh.blocks, rid)
+}
+
+// ---- 草・菌糸 ----
+
+/// dragonfly の spreadDirt（minY = -3）: 上が暗ければ土に戻り、明るければ周りの土へ広がる。
+pub fn grass_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let up = add(p, [0, 1, 0]);
+    // 土に戻るのは、上が光を通さないブロックでふさがれたときだけ（光は近似で、横から入る空の光を数えないため。
+    // 明るさだけで決めると、張り出しの下の草が次々に土になる。書見台・足場のような形の物の下も変えない）
+    let ur = tk.get(up);
+    if ur != UNLOADED && ur != tk.air() && tk.info(ur).diffuse >= 15 && tk.info(ur).full {
+        if std::env::var_os("KARO_TICK_TRACE").is_some() {
+            eprintln!("ブロックの更新: 草の上 {:?} = {}", up, name(tk, ur));
+        }
+        tk.set(p, tk.k.dirt);
+        return;
+    }
+    let above_light = light_at(tk, up);
+    if above_light < 9 {
+        return;
+    }
+    let mut n = tk.rng.next() as u32;
+    for _ in 0..4 {
+        let (x, y, z) = ((n % 3) as i32, ((n >> 2) % 5) as i32, ((n >> 5) % 3) as i32);
+        n >>= 7;
+        let sp = add(p, [x - 1, y - 3, z - 1]);
+        if tk.get(sp) != tk.k.dirt {
+            continue;
+        }
+        if light_at(tk, add(sp, [0, 1, 0])) < 4 {
+            continue;
+        }
+        tk.set(sp, rid);
+    }
+}
+
+/// その位置の明るさ（光を通さないブロックの中は 0）
+fn light_at(tk: &mut Tk, p: [i32; 3]) -> u8 {
+    let r = tk.get(p);
+    if r != tk.air() && (r == UNLOADED || tk.info(r).diffuse >= 15) {
+        return 0;
+    }
+    light::light(tk, p)
+}
+
+// ---- 葉 ----
+
+fn is_log(n: &str) -> bool {
+    n.ends_with("_log") || n.ends_with("_wood") || n.ends_with("_stem") && (n.contains("crimson") || n.contains("warped")) || n.ends_with("_hyphae")
+}
+
+/// 原木か葉が無くなった: つながった葉（距離 5 まで）に update_bit を立てる（ランダム tick で消えるか確かめる）。
+pub fn on_removed(tk: &mut Tk, p: [i32; 3], old: u32) {
+    let on = name(tk, old);
+    if !(is_log(on) || tk.info(old).k == K::Leaves) {
+        return;
+    }
+    let now = tk.get(p);
+    if now == old || tk.info(now).k == K::Leaves || is_log(name(tk, now)) {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut step = vec![p];
+    seen.insert(p);
+    let mut marked = 0;
+    for _dist in 0..5 {
+        let mut next = vec![];
+        for at in step {
+            for f in FACES {
+                let q = add(at, f);
+                if !seen.insert(q) {
+                    continue;
+                }
+                let r = tk.get(q);
+                if tk.info(r).k != K::Leaves {
+                    continue;
+                }
+                let b = &tk.sh.blocks;
+                if state::get_i(b, r, "persistent_bit") != Some(1) && state::get_i(b, r, "update_bit") != Some(1) {
+                    let r2 = state::set(b, r, &[("update_bit", V::B(true))]);
+                    tk.set(q, r2);
+                    marked += 1;
+                }
+                next.push(q);
+            }
+        }
+        step = next;
+        if seen.len() > 2000 {
+            break;
+        }
+    }
+    let _ = marked;
+}
+
+/// 原木から距離 4 以内か（dragonfly の findLog）
+fn find_log(tk: &mut Tk, p: [i32; 3]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(p);
+    let mut step = vec![p];
+    let mut distance = 0;
+    while !step.is_empty() {
+        let mut next = vec![];
+        for at in step {
+            let r = tk.get(at);
+            if is_log(name(tk, r)) {
+                return true;
+            }
+            if tk.info(r).k != K::Leaves || distance >= 4 {
+                continue;
+            }
+            for f in FACES {
+                let q = add(at, f);
+                if seen.insert(q) {
+                    next.push(q);
+                }
+            }
+        }
+        step = next;
+        distance += 1;
+    }
+    false
+}
+
+pub fn leaves_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let b = &tk.sh.blocks;
+    if state::get_i(b, rid, "persistent_bit") == Some(1) || state::get_i(b, rid, "update_bit") != Some(1) {
+        return;
+    }
+    if find_log(tk, p) {
+        let r2 = state::set(&tk.sh.blocks, rid, &[("update_bit", V::B(false))]);
+        tk.set(p, r2);
+        return;
+    }
+    // 葉が枯れて消えるときは粒（LevelEvent 2001）を出さない（BDS 1.26.66 で見た: 落とし物と UpdateBlock だけ）
+    tk.remove_block(p, true);
+}
+
+// ---- 氷・雪 ----
+
+/// 氷: 隣のブロックの光が 11 より明るいと溶けて水源に（dragonfly の Ice.RandomTick）
+pub fn ice_random(tk: &mut Tk, p: [i32; 3]) {
+    if light::block(tk, p) > 12 {
+        let w = tk.k.liquid_rid(Liq::Water, 8, false, true);
+        tk.set(p, w);
+    }
+}
+
+/// 積もった雪: ブロックの光が 11 より明るいと消える
+pub fn snow_random(tk: &mut Tk, p: [i32; 3]) {
+    if light::block(tk, p) > 11 {
+        tk.set(p, tk.air());
+    }
+}
+
+// ---- 耕地 ----
+
+fn hydrated(tk: &mut Tk, p: [i32; 3]) -> bool {
+    let s = tk.sh;
+    let v = tk.w.read_box([p[0] - 4, p[1], p[2] - 4], [p[0] + 4, p[1] + 1, p[2] + 4], &s.blocks, s.air, s.fallback_block);
+    v.iter().any(|&r| matches!(tk.info(r).k, K::Liquid { t: Liq::Water, .. }))
+}
+
+pub fn farmland_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let b = &tk.sh.blocks;
+    let m = state::get_i(b, rid, "moisturized_amount").unwrap_or(0);
+    if hydrated(tk, p) {
+        if m != 7 {
+            let r = state::set(&tk.sh.blocks, rid, &[("moisturized_amount", V::I(7))]);
+            tk.set(p, r);
+        }
+        return;
+    }
+    if m > 0 {
+        let r = state::set(&tk.sh.blocks, rid, &[("moisturized_amount", V::I(m - 1))]);
+        tk.set(p, r);
+        return;
+    }
+    let above = tk.get(add(p, [0, 1, 0]));
+    if !matches!(tk.info(above).k, K::Crop { .. } | K::Stem { .. }) {
+        tk.set(p, tk.k.dirt);
+    }
+}
+
+/// 上に固いブロック（下の面が固い）が置かれたら土に
+pub fn farmland_neighbour(tk: &mut Tk, p: [i32; 3]) {
+    let above = tk.get(add(p, [0, 1, 0]));
+    if above != tk.air() && above != UNLOADED && tk.sh.tables.blocks.get(&above).is_some_and(|b| b.solid[0]) {
+        tk.set(p, tk.k.dirt);
+    }
+}
+
+// ---- つた ----
+
+/// つた: 下へ伸びる（dragonfly の Vines.RandomTick の下向きの部分。横・上へ広がるのはまだ）
+pub fn vine_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    if tk.f() > 0.25 {
+        return;
+    }
+    if tk.rand(6) != 0 {
+        return; // dragonfly は 6 面から 1 つ選ぶ。下を選んだときだけ
+    }
+    let below = add(p, [0, -1, 0]);
+    let br = tk.get(below);
+    let b = &tk.sh.blocks;
+    let bits = state::get_i(b, rid, "vine_direction_bits").unwrap_or(0);
+    let (cur, is_vine) = if br == tk.air() {
+        (0, false)
+    } else if name(tk, br) == "vine" {
+        (state::get_i(b, br, "vine_direction_bits").unwrap_or(0), true)
+    } else {
+        return;
+    };
+    let _ = is_vine;
+    let mut nb = cur;
+    for k in 0..4 {
+        if tk.rand(2) == 0 && bits & (1 << k) != 0 && cur & (1 << k) == 0 {
+            nb |= 1 << k;
+        }
+    }
+    if nb != cur {
+        if let Some(r) = state::of(&tk.sh.blocks, "minecraft:vine", &[("vine_direction_bits", V::I(nb))]) {
+            tk.set(below, r);
+        }
+    }
+}
+
+// ---- 火 ----
+
+fn fire_tick_on(tk: &Tk) -> bool {
+    match tk.sh.body.gamerules.get("dofiretick") {
+        Some(crate::game::survival::RuleValue::Bool(b)) => b,
+        Some(crate::game::survival::RuleValue::Int(i)) => i != 0,
+        None => true,
+    }
+}
+
+fn flame(tk: &mut Tk, p: [i32; 3]) -> Option<[i32; 3]> {
+    let r = tk.get(p);
+    tk.info(r).flame
+}
+
+/// 燃えやすい（燃え広がりが 0 より大きい）
+fn flammable(tk: &mut Tk, p: [i32; 3]) -> bool {
+    flame(tk, p).is_some_and(|f| f[0] > 0)
+}
+
+fn neighbours_flammable(tk: &mut Tk, p: [i32; 3]) -> bool {
+    FACES.iter().any(|&f| flammable(tk, add(p, f)))
+}
+
+fn raining_around(tk: &mut Tk, p: [i32; 3]) -> bool {
+    if !tk.sh.ws.weather.lock().unwrap().rain {
+        return false;
+    }
+    if light::sees_sky(tk, p) {
+        return true;
+    }
+    HORIZ.iter().any(|&d| light::sees_sky(tk, add(p, d)))
+}
+
+fn top_solid(tk: &mut Tk, p: [i32; 3]) -> bool {
+    let r = tk.get(p);
+    r != tk.air() && r != UNLOADED && tk.sh.tables.blocks.get(&r).map(|b| b.solid[1]).unwrap_or(true)
+}
+
+/// 火のつながり（minecraft:connection_*。下が燃えるか固ければ全部 0）
+fn with_connections(tk: &mut Tk, p: [i32; 3], fire: u32) -> u32 {
+    if name(tk, fire) != "fire" {
+        return fire;
+    }
+    let below = add(p, [0, -1, 0]);
+    let grounded = flammable(tk, below) || top_solid(tk, below);
+    let c = |tk: &mut Tk, d: [i32; 3]| !grounded && flammable(tk, add(p, d));
+    let (n, e, s, w, u) = (c(tk, [0, 0, -1]), c(tk, [1, 0, 0]), c(tk, [0, 0, 1]), c(tk, [-1, 0, 0]), c(tk, [0, 1, 0]));
+    state::set(
+        &tk.sh.blocks,
+        fire,
+        &[
+            ("minecraft:connection_north", V::B(n)),
+            ("minecraft:connection_east", V::B(e)),
+            ("minecraft:connection_south", V::B(s)),
+            ("minecraft:connection_west", V::B(w)),
+            ("minecraft:connection_up", V::B(u)),
+        ],
+    )
+}
+
+fn fire_age(tk: &Tk, r: u32) -> i32 {
+    state::get_i(&tk.sh.blocks, r, "age").unwrap_or(0)
+}
+
+fn fire_delay(tk: &mut Tk) -> u64 {
+    30 + tk.rand(10) as u64
+}
+
+/// 火の tick（予約・ランダムどちらも。dragonfly の Fire.tick）
+pub fn fire_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    if tk.info(rid).k == K::SoulFire || !fire_tick_on(tk) {
+        return;
+    }
+    let below = add(p, [0, -1, 0]);
+    let br = tk.get(below);
+    let infinite = matches!(name(tk, br), "netherrack" | "magma");
+    let age = fire_age(tk, rid);
+    if !infinite && (20 + age * 3) > tk.rand(100) as i32 && raining_around(tk, p) {
+        tk.set(p, tk.air());
+        return;
+    }
+    let mut me = rid;
+    let mut age = age;
+    if age < 15 && tk.rand(3) == 0 {
+        age += 1;
+        me = state::set(&tk.sh.blocks, rid, &[("age", V::I(age))]);
+        tk.set(p, me);
+    }
+    let d = fire_delay(tk);
+    tk.schedule(p, me, d);
+    if !infinite {
+        let br = tk.get(below);
+        if matches!(tk.info(br).k, K::Liquid { t: Liq::Water, .. }) {
+            tk.set(p, tk.air());
+            return;
+        }
+        if !neighbours_flammable(tk, p) {
+            if !top_solid(tk, below) || age > 3 {
+                tk.set(p, tk.air());
+            }
+            return;
+        }
+        if !flammable(tk, below) && age == 15 && tk.rand(4) == 0 {
+            tk.set(p, tk.air());
+            return;
+        }
+    }
+    // 隣を燃やす
+    for f in FACES {
+        let bound = if f[1] != 0 { 300 } else { 250 };
+        burn(tk, p, add(p, f), age, bound);
+    }
+    // 周りへ広がる
+    let inc = match tk.sh.body.difficulty() {
+        0 => 0,
+        1 => 7,
+        2 => 14,
+        _ => 21,
+    };
+    for y in -1..=4 {
+        let bound = 100 + if y > 1 { (y - 1) * 100 } else { 0 };
+        for x in -1..=1 {
+            for z in -1..=1 {
+                if x == 0 && y == 0 && z == 0 {
+                    continue;
+                }
+                let bp = add(p, [x, y, z]);
+                if tk.get(bp) != tk.air() {
+                    continue;
+                }
+                let mut enc = 0;
+                for f in FACES {
+                    if let Some(fl) = flame(tk, add(bp, f)) {
+                        enc = enc.max(fl[0]);
+                    }
+                }
+                if enc <= 0 {
+                    continue;
+                }
+                let max_chance = (enc + 40 + inc) / (age + 30);
+                if max_chance > 0 && tk.rand(bound as u32) as i32 <= max_chance && !raining_around(tk, bp) {
+                    spread(tk, bp, age);
+                }
+            }
+        }
+    }
+}
+
+fn burn(tk: &mut Tk, _from: [i32; 3], to: [i32; 3], age: i32, bound: u32) {
+    let Some(fl) = flame(tk, to) else { return };
+    if (tk.rand(bound) as i32) < fl[1] {
+        // TNT は燃え尽きずに火がつく（Java の FireBlock.checkBurnOut）
+        let r = tk.get(to);
+        if crate::game::mobs::tnt::is_tnt(tk.sh, r) {
+            // tntexplodes が false なら燃えも火がつきもしない（BDS で 20 秒置いても TNT のまま）
+            if !crate::game::mobs::tnt::ignites(tk.sh) {
+                return;
+            }
+            tk.set(to, tk.air());
+            let sh = tk.sh;
+            crate::game::mobs::tnt::spawn_at_block(&mut tk.ents.mobs, sh, tk.sessions, tk.out, tk.rng, to, crate::game::mobs::tnt::FUSE);
+            return;
+        }
+        if (tk.rand((age + 10) as u32) as i32) < 5 && !raining_around(tk, to) {
+            spread(tk, to, age);
+            return;
+        }
+        tk.set(to, tk.air());
+    }
+}
+
+fn spread(tk: &mut Tk, to: [i32; 3], age: i32) {
+    let a = (age + tk.rand(5) as i32 / 4).min(15);
+    let Some(f) = state::of(&tk.sh.blocks, "minecraft:fire", &[("age", V::I(a))]) else { return };
+    // 燃えるブロックの所に置くときは、先に消してから（つながりを周りで決める）
+    let r = tk.get(to);
+    if r != tk.air() {
+        tk.set(to, tk.air());
+    }
+    let f = with_connections(tk, to, f);
+    tk.set(to, f);
+    let d = fire_delay(tk);
+    tk.schedule(to, f, d);
+}
+
+/// 火をつける（溶岩から。dragonfly の Fire.Start）
+pub fn start_fire(tk: &mut Tk, p: [i32; 3]) {
+    let r = tk.get(p);
+    if !(r == tk.air() || matches!(name(tk, r), "short_grass" | "fern")) {
+        return;
+    }
+    if !(top_solid(tk, add(p, [0, -1, 0])) || neighbours_flammable(tk, p)) {
+        return;
+    }
+    let f = with_connections(tk, p, tk.k.fire);
+    tk.set(p, f);
+    let d = fire_delay(tk);
+    tk.schedule(p, f, d);
+}
+
+/// 火の隣が変わった（dragonfly の Fire.NeighbourUpdateTick）。置かれたばかりなら予約する。
+pub fn fire_neighbour(tk: &mut Tk, p: [i32; 3], changed: [i32; 3], rid: u32) {
+    let below_p = add(p, [0, -1, 0]);
+    let below = tk.get(below_p);
+    let soul = tk.info(rid).k == K::SoulFire;
+    let bi = tk.info(below);
+    if (below == tk.air() || bi.diffuse != 15) && (!neighbours_flammable(tk, p) || soul) {
+        tk.set(p, tk.air());
+        return;
+    }
+    let bn = name(tk, below);
+    if matches!(bn, "soul_sand" | "soul_soil") {
+        if !soul {
+            if let Some(sf) = state::of(&tk.sh.blocks, "minecraft:soul_fire", &[("age", V::I(fire_age(tk, rid)))]) {
+                tk.set(p, sf);
+            }
+        }
+        return;
+    }
+    if matches!(bi.k, K::Liquid { t: Liq::Water, .. }) && changed == p {
+        tk.set(p, tk.air());
+        return;
+    }
+    if soul {
+        tk.set(p, tk.air());
+        return;
+    }
+    let upd = with_connections(tk, p, rid);
+    if upd != rid {
+        tk.set(p, upd);
+    }
+    if changed == p || upd != rid {
+        let d = fire_delay(tk);
+        tk.schedule(p, upd, d);
+    }
+}
+
+/// 溶岩のランダム tick: 周りに火をつける（dragonfly の Lava.RandomTick）
+pub fn lava_random(tk: &mut Tk, p: [i32; 3]) {
+    if !fire_tick_on(tk) {
+        return;
+    }
+    let lava_flammable = |tk: &mut Tk, q: [i32; 3]| flame(tk, q).is_some_and(|f| f[2] != 0);
+    let i = tk.rand(3);
+    let mut pos = p;
+    if i > 0 {
+        for _ in 0..i {
+            pos = add(pos, [tk.rand(3) as i32 - 1, 1, tk.rand(3) as i32 - 1]);
+            if tk.get(pos) == tk.air() && FACES.iter().any(|&f| lava_flammable(tk, add(pos, f))) {
+                start_fire(tk, pos);
+            }
+        }
+    } else {
+        for _ in 0..3 {
+            pos = add(pos, [tk.rand(3) as i32 - 1, 0, tk.rand(3) as i32 - 1]);
+            if tk.get(add(pos, [0, 1, 0])) == tk.air() && lava_flammable(tk, pos) && flame(tk, pos).is_some_and(|f| f[0] > 0) {
+                start_fire(tk, add(pos, [0, 1, 0]));
+            }
+        }
+    }
+}

@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptTestCD",
+    "description": "karo-server の ScriptAPI の試験用（gt-join scd: 持ち物・アイテム・次元・ブロック）",
+    "uuid": "6b1f3c52-9e0d-4a7b-8c11-2f5d0e7a9c31",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "0c7e4d1a-5b62-4f3e-a9d8-7e21b3c4f590", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

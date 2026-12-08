@@ -1,0 +1,244 @@
+//! 経験値: レベルと進み具合（バニラの式。dragonfly の entity/experience.go）と、経験値オーブ（minecraft:xp_orb）。
+//! オーブは落ちている物と同じ動き（重力 0.04・空気抵抗 0.02・5 分で消える）。8 ブロック以内の人へ寄っていき、触れたら吸われる。
+//! 寄る相手を探すのは 1 秒に 1 回（dragonfly と同じ）。
+
+use super::players::Outbox;
+use super::session::{Session, Shared, State};
+use crate::nethernet::server::ConnId;
+use crate::proto::io::Writer;
+use crate::proto::packets::{self as pk, packet};
+use std::collections::HashMap;
+
+/// level レベルまでに要る合計。
+pub fn for_levels(level: i32) -> i32 {
+    let l = level as f64;
+    if level <= 16 {
+        level * level + level * 6
+    } else if level <= 31 {
+        (l * l * 2.5 - 40.5 * l + 360.0) as i32
+    } else {
+        (l * l * 4.5 - 162.5 * l + 2220.0) as i32
+    }
+}
+
+/// level から次へ進むのに要る量。
+pub fn for_level(level: i32) -> i32 {
+    if level <= 15 {
+        2 * level + 7
+    } else if level <= 30 {
+        5 * level - 38
+    } else {
+        9 * level - 158
+    }
+}
+
+/// 合計からレベルと進み具合（0〜1）。
+pub fn level_of(total: i32) -> (i32, f32) {
+    let x = total.max(0) as f64;
+    let (a, b, c) = if x <= for_levels(16) as f64 {
+        (1.0, 6.0, 0.0)
+    } else if x <= for_levels(31) as f64 {
+        (2.5, -40.5, 360.0)
+    } else {
+        (4.5, -162.5, 2220.0)
+    };
+    let d = b * b - 4.0 * a * (c - x);
+    let sol = if d > 0.0 { ((-b + d.sqrt()) / (2.0 * a)).max((-b - d.sqrt()) / (2.0 * a)) } else if d == 0.0 { -b / (2.0 * a) } else { 0.0 };
+    let lvl = sol.trunc() as i32;
+    // 浮動小数の誤差で境目がずれないよう、整数で確かめ直す
+    let lvl = if for_levels(lvl + 1) <= total { lvl + 1 } else if for_levels(lvl) > total { (lvl - 1).max(0) } else { lvl };
+    let need = for_level(lvl).max(1);
+    (lvl, ((total - for_levels(lvl)) as f32 / need as f32).clamp(0.0, 1.0))
+}
+
+/// オーブの大きさの分け方（dragonfly の orbSplitSizes）。
+const SPLIT: [i32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1];
+
+pub fn split(mut amount: i32) -> Vec<i32> {
+    let mut v = vec![];
+    while amount > 0 {
+        let s = SPLIT.iter().copied().find(|&s| amount >= s).unwrap_or(1);
+        v.push(s);
+        amount -= s;
+    }
+    v
+}
+
+pub struct Orb {
+    pub rid: u64,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub value: i32,
+    pub age: u32,
+    on_ground: bool,
+    sent_pos: [f32; 3],
+    /// 寄っていく相手
+    target: Option<ConnId>,
+    /// 次元（src/game/dim.rs）
+    pub dim: i32,
+}
+
+#[derive(Default)]
+pub struct Orbs {
+    pub list: HashMap<u64, Orb>,
+}
+
+fn add_actor(o: &Orb) -> Vec<u8> {
+    packet(13, |w: &mut Writer| {
+        w.vari64(o.rid as i64).varu64(o.rid).string("minecraft:xp_orb");
+        w.vec3(o.pos).vec3(o.vel).f32(0.0).f32(0.0).f32(0.0).f32(0.0);
+        w.varu32(0); // attributes
+        // metadata: flags（重力 49）・Value 15（経験値の量で見た目が変わる）・幅と高さ
+        let ty = |w: &mut Writer, key: u32, t: u32| {
+            w.varu32(key).varu32(t).u8(t as u8);
+        };
+        w.varu32(4);
+        ty(w, 0, 7);
+        w.vari64(1 << 49);
+        ty(w, 15, 2);
+        w.vari32(o.value);
+        ty(w, 53, 3);
+        w.f32(0.25);
+        ty(w, 54, 3);
+        w.f32(0.25);
+        w.varu32(0).varu32(0); // entity properties
+        w.varu32(0); // links
+        w.bool(false); // passenger of block
+    })
+}
+
+fn move_abs(rid: u64, pos: [f32; 3], on_ground: bool) -> Vec<u8> {
+    packet(18, |w: &mut Writer| {
+        w.varu64(rid).u8(if on_ground { 1 } else { 0 }).vec3(pos).u8(0).u8(0).u8(0);
+    })
+}
+
+fn broadcast(sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: &[u8]) {
+    out.broadcast(sessions, p, None);
+}
+
+impl Orbs {
+    /// 経験値をオーブにして出す（大きさで分ける）。
+    pub fn spawn(&mut self, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, pos: [f32; 3], amount: i32, rng: &mut super::items::Rng) {
+        for v in split(amount) {
+            let rid = shared.next_entity_id();
+            let vel = [(rng.f32() * 0.2 - 0.1) * 2.0, rng.f32() * 0.4, (rng.f32() * 0.2 - 0.1) * 2.0];
+            let o = Orb { rid, pos, vel, value: v, age: 0, on_ground: false, sent_pos: pos, target: None, dim: super::dim::current() };
+            broadcast(sessions, out, &add_actor(&o));
+            self.list.insert(rid, o);
+        }
+    }
+
+    /// その次元のオーブを見せる。
+    pub fn show_all(&self, id: ConnId, dim: i32, out: &mut Outbox) {
+        for o in self.list.values().filter(|o| o.dim == dim) {
+            out.push(id, add_actor(o));
+        }
+    }
+
+    /// その次元のオーブを消して見せる（次元を変えた人へ）。
+    pub fn hide_all(&self, id: ConnId, dim: i32, out: &mut Outbox) {
+        for o in self.list.values().filter(|o| o.dim == dim) {
+            out.push(id, pk::remove_actor(o.rid as i64));
+        }
+    }
+
+    /// 1 tick 進める。吸った人の経験値を増やす。
+    pub fn tick(&mut self, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
+        if self.list.is_empty() {
+            return;
+        }
+        let mut gone = vec![];
+        for o in self.list.values_mut() {
+            // オーブの次元で動かす（src/game/dim.rs）
+            let _dim = super::dim::enter(o.dim);
+            let world = shared.world();
+            o.age += 1;
+            if o.age > 6000 {
+                gone.push(o.rid);
+                continue;
+            }
+            // 寄る相手を 1 秒に 1 回探す（生きていて 8 ブロック以内、いちばん近い人）
+            let alive = |s: &Session| s.state == State::InGame && !s.dead && s.game_mode != 6 && s.dim == o.dim;
+            let near = |s: &Session| {
+                let c = [s.position[0], s.position[1] - 0.81, s.position[2]];
+                (0..3).map(|i| (c[i] - o.pos[i]).powi(2)).sum::<f32>()
+            };
+            if o.target.and_then(|t| sessions.get(&t)).is_none_or(|s| !alive(s) || near(s) > 64.0) {
+                o.target = None;
+                if o.age % 20 == (o.rid % 20) as u32 {
+                    o.target = sessions.iter().filter(|(_, s)| alive(s) && near(s) <= 64.0).min_by(|a, b| near(a.1).total_cmp(&near(b.1))).map(|(&id, _)| id);
+                }
+            }
+            if let Some(s) = o.target.and_then(|t| sessions.get(&t)) {
+                let dst = [s.position[0], s.position[1] - 1.62 + 0.81, s.position[2]];
+                let diff = [(dst[0] - o.pos[0]) * 0.125, (dst[1] - o.pos[1]) * 0.125, (dst[2] - o.pos[2]) * 0.125];
+                let d2: f32 = diff.iter().map(|v| v * v).sum();
+                if d2 < 1.0 && d2 > 0.0 {
+                    let l = d2.sqrt();
+                    let f = 0.2 * (1.0 - l).powi(2) / l;
+                    for i in 0..3 {
+                        o.vel[i] += diff[i] * f;
+                    }
+                }
+            }
+            // 動く（落ちている物と同じ）
+            o.vel[1] -= 0.04;
+            let mut np = [o.pos[0] + o.vel[0], o.pos[1] + o.vel[1], o.pos[2] + o.vel[2]];
+            o.on_ground = false;
+            if let Some(w) = world {
+                let (bx, bz) = (np[0].floor() as i32, np[2].floor() as i32);
+                for by in [np[1].floor() as i32, np[1].floor() as i32 - 1] {
+                    let h = w.block_at([bx, by, bz], &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    let top = shared.tables.boxes(h, shared.air).iter().map(|b| b[4]).fold(f32::MIN, f32::max);
+                    if top > f32::MIN && o.vel[1] <= 0.0 && np[1] < by as f32 + top && o.pos[1] >= by as f32 + top - 0.6 {
+                        np[1] = by as f32 + top;
+                        o.vel[1] = 0.0;
+                        o.on_ground = true;
+                        break;
+                    }
+                }
+            }
+            if np[1] < -128.0 {
+                gone.push(o.rid);
+                continue;
+            }
+            o.pos = np;
+            let f = if o.on_ground { 0.6 * 0.98 } else { 0.98 };
+            o.vel[0] *= f;
+            o.vel[2] *= f;
+            o.vel[1] *= 0.98;
+            if o.on_ground && o.vel[0].abs() < 0.003 && o.vel[2].abs() < 0.003 {
+                o.vel[0] = 0.0;
+                o.vel[2] = 0.0;
+            }
+            let moved: f32 = (0..3).map(|i| (o.pos[i] - o.sent_pos[i]).powi(2)).sum();
+            if moved > 0.0025 {
+                o.sent_pos = o.pos;
+                out.broadcast_later(move_abs(o.rid, o.pos, o.on_ground));
+            }
+            // 吸われる（体の箱 0.6×1.8 とオーブの箱 0.25 が重なる）
+            if let Some(tid) = o.target {
+                if let Some(s) = sessions.get_mut(&tid) {
+                    let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
+                    let hit = (o.pos[0] - feet[0]).abs() < 0.3 + 0.125
+                        && (o.pos[2] - feet[2]).abs() < 0.3 + 0.125
+                        && o.pos[1] + 0.25 > feet[1]
+                        && o.pos[1] < feet[1] + 1.8;
+                    if hit && s.body.can_pick_xp() {
+                        s.add_experience(o.value);
+                        s.body.xp_picked();
+                        gone.push(o.rid);
+                    }
+                }
+            }
+        }
+        for rid in gone {
+            if let Some(o) = self.list.remove(&rid) {
+                let _dim = super::dim::enter(o.dim);
+                out.broadcast_later(pk::remove_actor(rid as i64));
+            }
+        }
+        out.flush_broadcasts(sessions);
+    }
+}

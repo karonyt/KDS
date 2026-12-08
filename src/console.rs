@@ -1,0 +1,592 @@
+//! BDS と同じ運用の口（12/8）: 標準入力のコンソールと、BDS 1.26.66 と同じ形のログ。
+//!
+//! 外の道具（bds_enhancer・systemd の ExecStop・bds-safestop.sh・Ops パネル・見張り）は BDS の標準出力の行を読み、
+//! 標準入力（tmux の send-keys）へコマンドを打つ。道具の側は直さず、こちらを BDS に合わせる。
+//!
+//! - KARO_LOG_STYLE=bds（既定）: 標準出力へ `[YYYY-MM-DD HH:MM:SS:mmm INFO] …` の形で書く。最初の行だけ
+//!   `NO LOG FILE! - ` が付く（BDS をパイプにつないだときと同じ）。karo 自身の診断（eprintln!）は標準エラーを
+//!   パイプで受けて `[時刻 INFO] [karo] …` にして同じ標準出力へ流す（BDS の形を壊さない）。
+//! - KARO_LOG_STYLE=karo: 今までどおり標準エラーへ日本語のログ。BDS の出来事の行（Player connected など）は出さない。
+//!   コンソールの返事は、どちらの形でも標準出力へ BDS の形で出す（スクリプトの出力は今までどおり標準エラー）。
+//!
+//! 行の文字・順は BDS 1.26.66.1 をパイプで起こし、同じコマンドを打って撮ったものに合わせた
+//! （撮り方は docs/console.md）。
+
+use crate::game::cmd_parse::Args;
+use crate::game::commands::{self, Ctx, Ent, Out, W};
+use crate::game::entities::Entities;
+use crate::game::items::Rng;
+use crate::game::players::Outbox;
+use crate::game::session::{Session, Shared};
+use crate::nethernet::server::ConnId;
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock, mpsc};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    fn tag(self) -> &'static str {
+        match self {
+            Level::Info => "INFO",
+            Level::Warn => "WARN",
+            Level::Error => "ERROR",
+        }
+    }
+}
+
+/// BDS の形でログを書くか（KARO_LOG_STYLE=karo のときだけ今までの形）
+pub fn bds() -> bool {
+    static B: OnceLock<bool> = OnceLock::new();
+    *B.get_or_init(|| std::env::var("KARO_LOG_STYLE").map(|v| v.trim() != "karo").unwrap_or(true))
+}
+
+/// 標準出力（fd 1 を写したもの。1 回の書き込みを 1 回の write にして、スレッドの間で行が混ざらないように）
+static OUT: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+fn write_out(s: &str) {
+    let mut g = OUT.lock().unwrap_or_else(|e| e.into_inner());
+    match g.as_mut() {
+        Some(f) => {
+            let _ = f.write_all(s.as_bytes());
+        }
+        None => {
+            let mut o = std::io::stdout().lock();
+            let _ = o.write_all(s.as_bytes());
+            let _ = o.flush();
+        }
+    }
+}
+
+/// 時刻（BDS と同じ「2026-12-08 14:45:29:573」。その機の地方時）
+pub fn stamp() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = now.as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r は渡した tm に書くだけ
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}:{:03}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        now.subsec_millis()
+    )
+}
+
+/// 1 件を BDS の形で書く（msg に改行があればそのまま。BDS も複数行の 1 件をそのまま出す）
+pub fn log(level: Level, msg: &str) {
+    write_out(&format!("[{} {}] {msg}\n", stamp(), level.tag()));
+}
+
+/// 時刻の付かない行（「Quit correctly」）
+pub fn raw_line(s: &str) {
+    write_out(&format!("{s}\n"));
+}
+
+/// BDS の出来事の行（Player connected など）。karo の形のときは出さない（日本語のログがある）
+pub fn event(msg: &str) {
+    if bds() {
+        log(Level::Info, msg);
+    }
+}
+
+/// スクリプトの console.*。BDS は本文のあとに改行を 1 つ足して出す（空の行が続く）
+pub fn script(level: Level, msg: &str) {
+    log(level, &format!("[Scripting] {msg}\n"));
+}
+
+/// 起動のいちばん初めに一度。標準出力を写し、BDS の形なら標準エラーを [karo] 行へつなぎ替える
+pub fn init() {
+    // SAFETY: fd 1 を写すだけ。写した fd はこの File が持つ
+    unsafe {
+        let fd = libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 3);
+        if fd >= 0 {
+            use std::os::fd::FromRawFd;
+            *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::fs::File::from_raw_fd(fd));
+        }
+    }
+    session_id();
+    if !bds() {
+        return;
+    }
+    write_out("NO LOG FILE! - setting up server logging...\n");
+    // 標準エラー → パイプ → [karo] の行。読む側はこのプロセスの中なので、外の読み手が止まっても eprintln! は失敗しない
+    let mut fds = [0i32; 2];
+    // SAFETY: pipe2 は fds に 2 つ書くだけ。dup2 で fd 2 をパイプの書き口にする
+    let ok = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0;
+    if ok {
+        unsafe {
+            libc::dup2(fds[1], 2);
+            libc::close(fds[1]);
+        }
+        let r = unsafe {
+            use std::os::fd::FromRawFd;
+            std::fs::File::from_raw_fd(fds[0])
+        };
+        std::thread::Builder::new()
+            .name("karo-log".into())
+            .spawn(move || {
+                let mut r = std::io::BufReader::new(r);
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match r.read_until(b'\n', &mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf);
+                            let line = line.trim_end_matches(['\n', '\r']);
+                            let level = if line.contains("panic") { Level::Error } else { Level::Info };
+                            log(level, &format!("[karo] {line}"));
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+    // panic は標準エラー（パイプ）を通さず、その場で書く（すぐ落ちてもログに残る）
+    std::panic::set_hook(Box::new(|info| {
+        let t = std::thread::current();
+        log(Level::Error, &format!("[karo] panic（{}）: {info}", t.name().unwrap_or("?")));
+        let bt = std::backtrace::Backtrace::capture();
+        if bt.status() == std::backtrace::BacktraceStatus::Captured {
+            log(Level::Error, &format!("[karo] {bt}"));
+        }
+    }));
+}
+
+/// BDS の Session ID（起動ごと。listd の activeSessionId にも使う）
+pub fn session_id() -> &'static str {
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| {
+        let mut b = [0u8; 16];
+        let _ = getrandom::fill(&mut b);
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        uuid_str(&b)
+    })
+}
+
+pub fn uuid_str(b: &[u8; 16]) -> String {
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// 起動の行（BDS の「Starting Server」〜「Level Name」の分。BDS の形のときだけ）
+pub fn startup(level_name: &str, gamemode: i32, difficulty: i32, props: &HashMap<String, String>) {
+    if !bds() {
+        return;
+    }
+    let v = crate::data::vanilla();
+    log(Level::Info, "Starting Server");
+    log(Level::Info, &format!("Version: {}", v.game_version));
+    log(Level::Info, &format!("Session ID: {}", session_id()));
+    log(Level::Info, &format!("Build ID: karo-server {}", env!("CARGO_PKG_VERSION")));
+    log(Level::Info, "Branch: karo-server");
+    log(Level::Info, "Configuration: Publish");
+    let sorted: std::collections::BTreeMap<&String, &String> = props.iter().collect();
+    log(Level::Info, &format!("Contents of server.properties: {}", serde_json::to_string(&sorted).unwrap_or_default()));
+    log(Level::Info, &format!("Level Name: {level_name}"));
+    let gm = match gamemode {
+        1 => "Creative",
+        2 => "Adventure",
+        3 => "Spectator",
+        _ => "Survival",
+    };
+    log(Level::Info, &format!("Game mode: {gamemode} {gm}"));
+    let df = match difficulty {
+        0 => "PEACEFUL",
+        2 => "NORMAL",
+        3 => "HARD",
+        _ => "EASY",
+    };
+    log(Level::Info, &format!("Difficulty: {difficulty} {df}"));
+}
+
+/// 待ち受けを始めた（BDS の「IPv4 supported, port: N: Used for gameplay」と「Server started.」）
+pub fn started(port: Option<u16>) {
+    if !bds() {
+        return;
+    }
+    if let Some(p) = port {
+        log(Level::Info, &format!("IPv4 supported, port: {p}: Used for gameplay"));
+    }
+    log(Level::Info, "Server started.");
+}
+
+/// 止め始めた（BDS の「Stopping server...」）
+pub fn stopping() {
+    if bds() {
+        log(Level::Info, "Stopping server...");
+    }
+}
+
+/// 止まった（BDS の「Quit correctly」。時刻は付かない）
+pub fn quit() {
+    if bds() {
+        // 標準エラー（[karo] の行）を読むスレッドが書き終えるのを少し待つ（「Quit correctly」を最後の行にする）
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        raw_line("Quit correctly");
+    }
+}
+
+// ---- プレイヤーの出来事 ----
+
+/// PlayFab の id（BDS は認証の通った人だけ大文字で出す。試験モード（online-mode=false）では空。12/8 撮った）
+fn pfid(s: &Session) -> String {
+    if !s.identity.authenticated {
+        return String::new();
+    }
+    s.client.raw["PlayFabId"].as_str().unwrap_or("").to_ascii_uppercase()
+}
+
+/// ログインが通った（BDS の「Player connected: 名前, xuid: 数字」。bds_enhancer が system:on_join を打つ）
+pub fn player_connected(s: &Session) {
+    event(&format!("Player connected: {}, xuid: {}", s.identity.display_name, s.identity.xuid));
+}
+
+/// ワールドに入った（BDS の「Player Spawned: 名前 xuid: 数字, pfid: X」。bds_enhancer が system:on_spawn を打つ）
+pub fn player_spawned(s: &Session) {
+    event(&format!("Player Spawned: {} xuid: {}, pfid: {}", s.identity.display_name, s.identity.xuid, pfid(s)));
+}
+
+/// 抜けた（BDS の「Player disconnected: 名前, xuid: 数字, pfid: X」）
+pub fn player_disconnected(s: &Session) {
+    event(&format!("Player disconnected: {}, xuid: {}, pfid: {}", s.identity.display_name, s.identity.xuid, pfid(s)));
+}
+
+// ---- 標準入力 ----
+
+static LINES: Mutex<Option<mpsc::Receiver<String>>> = Mutex::new(None);
+
+/// 標準入力を 1 行ずつ読むスレッドを起こす。閉じても（/dev/null・パイプの切断）止まらない（読むのをやめるだけ）
+pub fn start_stdin() {
+    let (tx, rx) = mpsc::channel();
+    *LINES.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+    std::thread::Builder::new()
+        .name("karo-stdin".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut r = stdin.lock();
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match r.read_until(b'\n', &mut buf) {
+                    Ok(0) => return,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string();
+                        if tx.send(line).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                }
+            }
+        })
+        .ok();
+}
+
+fn take_lines() -> Vec<String> {
+    let g = LINES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rx) = g.as_ref() else { return vec![] };
+    let mut v = vec![];
+    while let Ok(l) = rx.try_recv() {
+        v.push(l);
+    }
+    v
+}
+
+/// 本体の回りから毎回呼ぶ: 届いたコマンドを実行する（本体のスレッドで。スクリプトも同じスレッド）
+pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, tick: u64) {
+    for line in take_lines() {
+        let mut w = W { sessions: &mut *sessions, shared, ents: &mut *ents, out: &mut *out, rng: &mut *rng, tick, depth: 0, ran: 0 };
+        run(&mut w, &line);
+    }
+}
+
+/// コンソールの文脈（BDS のサーバーのコマンドの出どころ: 段 4・名前 Server・ワールドの出現地点）
+pub fn console_ctx(w: &W) -> Ctx {
+    let sp = commands::spawn_of(w, None);
+    Ctx { executor: None, pos: sp, rot: [0.0, 0.0], eyes: false, level: 4, name: "Server".into(), dim: 0 }
+}
+
+/// コンソールの 1 行
+pub fn run(w: &mut W, line: &str) {
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+    let ctx = console_ctx(w);
+    let word = line.split_whitespace().next().unwrap_or("").trim_start_matches('/').to_ascii_lowercase();
+    match word.as_str() {
+        "stop" => {
+            log(Level::Info, "Server stop requested.");
+            w.shared.ws.stop.store(true, Ordering::SeqCst);
+            return;
+        }
+        "listd" => {
+            log(Level::Info, &listd(w));
+            return;
+        }
+        _ => {}
+    }
+    let mut o = Out::default();
+    commands::run_line(w, &ctx, line, &mut o);
+    // コンソールで知らないコマンドは「Unknown command」（ゲームの中は構文の誤り。12/8 BDS で撮った）
+    if o.success == 0 && o.msgs.len() == 1 && o.msgs[0].0 == "commands.generic.syntax" && o.msgs[0].2.first().is_some_and(|b| b.is_empty()) {
+        let first = Args::new(line.trim_start_matches('/')).toks.first().map(|t| t.s.to_ascii_lowercase());
+        if first.as_deref() == o.msgs[0].2.get(1).map(|s| s.to_ascii_lowercase()).as_deref() && crate::game::command_tree::tree().get(&word).is_none() {
+            o.msgs[0] = ("commands.generic.unknown".into(), false, vec![word.clone()]);
+        }
+    }
+    // コンソールの BDS は行の頭の「/」も「前」に数える（「/kick>><<」「/transfer>><<」。12/8 撮った）。
+    // ゲームの中・スクリプトは数えない（["" "nosuchcommand" ""]）ので、ここでだけ足す。
+    for m in o.msgs.iter_mut().filter(|m| m.0 == "commands.generic.syntax") {
+        if let Some(b) = m.2.first_mut() {
+            if b.chars().count() < 10 {
+                b.insert(0, '/');
+            }
+        }
+    }
+    if let Some((level, text)) = render(&o) {
+        log(level, &text);
+    }
+}
+
+/// コマンドの返事を BDS のコンソールの文に（1 件にまとめる。成功が 1 つでもあれば INFO、無ければ ERROR）
+pub fn render(o: &Out) -> Option<(Level, String)> {
+    if o.msgs.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = o.msgs.iter().map(|(k, _, p)| english(k, p)).collect();
+    let level = if o.success > 0 || o.msgs.iter().all(|m| m.1) { Level::Info } else { Level::Error };
+    Some((level, lines.join("\n")))
+}
+
+// ---- 英語の文（en_US.lang） ----
+
+fn lang() -> &'static HashMap<String, String> {
+    static T: OnceLock<HashMap<String, String>> = OnceLock::new();
+    T.get_or_init(|| {
+        use std::io::Read;
+        let mut s = String::new();
+        let mut m = HashMap::new();
+        if flate2::read::GzDecoder::new(&include_bytes!("../data/vanilla/1.26.66/en_US.lang.gz")[..]).read_to_string(&mut s).is_ok() {
+            for l in s.lines() {
+                if let Some((k, v)) = l.split_once('=') {
+                    // 値の後ろの「\t#」からは注釈
+                    let v = v.split("\t#").next().unwrap_or(v).trim_end_matches('\t');
+                    m.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+        m
+    })
+}
+
+/// 翻訳キーの英語（無ければ None）
+pub fn en(key: &str) -> Option<&'static str> {
+    lang().get(key).map(|s| s.as_str())
+}
+
+/// 翻訳キーと引数 → 英文（BDS のコンソールと同じ）。キーが表に無ければ、キーそのものを文として埋める
+pub fn english(key: &str, params: &[String]) -> String {
+    let params: Vec<String> = params.iter().map(|p| param_text(p)).collect();
+    match en(key) {
+        Some(t) => fill(t, &params),
+        // 「Script event %%s has been sent」のように、文そのものを送っているもの
+        None => fill(&key.replace("%%s", "%s"), &params),
+    }
+}
+
+/// 引数のうち「%tile.stone.name」のような翻訳キーは英語に
+fn param_text(p: &str) -> String {
+    if let Some(k) = p.strip_prefix('%') {
+        if let Some(v) = en(k) {
+            return v.to_string();
+        }
+    }
+    p.to_string()
+}
+
+/// %s・%d・%1$s・%2$d・%% を埋める
+pub fn fill(t: &str, params: &[String]) -> String {
+    let b = t.as_bytes();
+    let mut out = String::with_capacity(t.len() + 16);
+    let mut next = 0usize;
+    let mut i = 0;
+    let mut lit = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        // %% → %
+        if b.get(i + 1) == Some(&b'%') {
+            out.push_str(&t[lit..i + 1]);
+            i += 2;
+            lit = i;
+            continue;
+        }
+        // %n$s / %n$d
+        let mut j = i + 1;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        let (idx, end) = if j > i + 1 && b.get(j) == Some(&b'$') && matches!(b.get(j + 1), Some(b's' | b'd' | b'f')) {
+            (t[i + 1..j].parse::<usize>().ok().map(|n| n.saturating_sub(1)), j + 2)
+        } else if j == i + 1 && matches!(b.get(i + 1), Some(b's' | b'd' | b'f')) {
+            let n = next;
+            next += 1;
+            (Some(n), i + 2)
+        } else {
+            i += 1;
+            continue;
+        };
+        out.push_str(&t[lit..i]);
+        if let Some(n) = idx {
+            out.push_str(params.get(n).map(|s| s.as_str()).unwrap_or(""));
+        }
+        i = end;
+        lit = i;
+    }
+    out.push_str(&t[lit..]);
+    out
+}
+
+// ---- listd ----
+
+/// プレイヤーのスクリプトの id（BDS の Entity.id。listd の id・querytarget の id と同じ）
+pub fn player_id(s: &Session) -> i64 {
+    crate::script::player_script_id(s.runtime_id).and_then(|v| v.parse().ok()).unwrap_or(-(s.runtime_id as i64))
+}
+
+fn color_of(rid: u64) -> &'static str {
+    // BDS が人ごとに付ける色（表から順に）
+    const C: [&str; 10] = ["ffededed", "ff54ffff", "ffffa900", "ff5ac85a", "ffff5555", "ff55ffff", "ffaa55ff", "ffff55ff", "ffffff55", "ff5555ff"];
+    C[(rid as usize) % C.len()]
+}
+
+/// BDS の listd と同じ: 「There are N/M players online:」・名前・###* {json} *###（1 件）
+pub fn listd(w: &W) -> String {
+    let ids = w.players();
+    let names: Vec<String> = ids.iter().map(|i| w.sessions[i].identity.display_name.clone()).collect();
+    let max = w.shared.ws.max_players.load(Ordering::Relaxed);
+    let mut list = vec![];
+    for (&id, s) in ids.iter().map(|i| (i, &w.sessions[i])) {
+        let raw = &s.client.raw;
+        let device = raw["DeviceId"].as_str().unwrap_or("").to_string();
+        let random = raw["ClientRandomId"].as_i64().or_else(|| raw["ClientRandomId"].as_u64().map(|v| v as i64)).unwrap_or(0);
+        let uuid = if s.identity.uuid.is_empty() { uuid_str(&s.uuid) } else { s.identity.uuid.clone() };
+        let corr = &uuid_str(&s.uuid).replace('-', "")[..16];
+        let mut m = serde_json::Map::new();
+        m.insert("activeSessionId".into(), session_id().into());
+        m.insert("clientId".into(), format!("nethernet:{id}").into());
+        m.insert("color".into(), color_of(s.runtime_id).into());
+        m.insert("deviceSessionId".into(), device.into());
+        m.insert("globalMultiplayerCorrelationId".into(), format!("<nethernet>{}-{}-{}-{}", &corr[0..4], &corr[4..8], &corr[8..12], &corr[12..16]).into());
+        m.insert("id".into(), player_id(s).into());
+        m.insert("name".into(), s.identity.display_name.clone().into());
+        m.insert("pfid".into(), pfid(s).into());
+        m.insert("randomId".into(), random.into());
+        m.insert("split-screen-player".into(), false.into());
+        m.insert("uuid".into(), uuid.into());
+        m.insert("xuid".into(), s.identity.xuid.clone().into());
+        list.push(serde_json::Value::Object(m));
+    }
+    let j = serde_json::json!({ "command": "listd", "result": list });
+    // 名前の行は誰もいなければ無い（list は空の行を出すが listd は出さない。12/8 撮った）
+    let names = if names.is_empty() { String::new() } else { format!("{}\n", names.join(", ")) };
+    format!("There are {}/{max} players online:\n{names}###* {j}\n *###", ids.len())
+}
+
+// ---- querytarget ----
+
+/// BDS の querytarget の数の書き方（12/8 撮った: 0.5 → 0.50・-60 → -60.0・-58.38f → -58.37998962402344）。
+/// 有効 16 桁（%.16g）で書き、小数点が無ければ「.0」、小数が 1 桁なら 0 を足す
+fn num(v: f64) -> String {
+    let mut buf = [0u8; 64];
+    // SAFETY: buf の大きさを渡して書かせるだけ
+    let n = unsafe { libc::snprintf(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), c"%.16g".as_ptr(), v) };
+    let mut s = String::from_utf8_lossy(&buf[..(n.max(0) as usize).min(buf.len() - 1)]).to_string();
+    if s.contains(['e', 'n', 'i']) {
+        return s;
+    }
+    match s.find('.') {
+        None => s.push_str(".0"),
+        Some(i) if s.len() - i - 1 == 1 && !s.ends_with('0') => s.push('0'),
+        _ => {}
+    }
+    s
+}
+
+/// /querytarget <対象>（BDS: 「Target data: [ … ]」。JSON は 3 文字の字下げ・キーは名前順）
+pub fn querytarget(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
+    if a.done() {
+        return commands::syntax(a, o);
+    }
+    let Some(es) = commands::targets(w, ctx, a, o, false) else { return };
+    let mut s = String::from("[\n");
+    let n = es.len();
+    for (i, e) in es.iter().enumerate() {
+        let (id, pos, yrot, uniq) = match *e {
+            Ent::Player(c) => {
+                let p = &w.sessions[&c];
+                let uuid = if p.identity.uuid.is_empty() { uuid_str(&p.uuid) } else { p.identity.uuid.clone() };
+                (player_id(p), [p.position[0] as f64, p.position[1] as f64, p.position[2] as f64], p.yaw as f64, uuid)
+            }
+            other => {
+                let f = w.feet(other).unwrap_or_default();
+                let r = match other {
+                    Ent::Mob(r) | Ent::Item(r) | Ent::Proj(r) => r,
+                    Ent::Player(_) => 0,
+                };
+                (r as i64, f, w.rot(other)[0] as f64, format!("{r}"))
+            }
+        };
+        let dim = w.dim_of(*e);
+        s.push_str(&format!(
+            "   {{\n      \"dimension\" : {dim},\n      \"id\" : {id},\n      \"position\" : {{\n         \"x\" : {},\n         \"y\" : {},\n         \"z\" : {}\n      }},\n      \"uniqueId\" : \"{uniq}\",\n      \"yRot\" : {}\n   }}{}\n",
+            num(pos[0]),
+            num(pos[1]),
+            num(pos[2]),
+            num(yrot),
+            if i + 1 < n { "," } else { "" }
+        ));
+    }
+    s.push_str("]\n");
+    o.ok("commands.querytarget.success", vec![s]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fills() {
+        assert_eq!(fill("There are %1$d/%2$d players online:", &["2".into(), "10".into()]), "There are 2/10 players online:");
+        assert_eq!(fill("Syntax error: Unexpected \"%2$s\": at \"%1$s>>%2$s<<%3$s\"", &["as @a run ".into(), "knw".into(), "".into()]), "Syntax error: Unexpected \"knw\": at \"as @a run >>knw<<\"");
+        assert_eq!(english("Script event %%s has been sent", &["probe:x".into()]), "Script event probe:x has been sent");
+        assert_eq!(english("commands.kick.success.reason", &["A".into(), "bye now".into()]), "Kicked A from the game: 'bye now'");
+        assert_eq!(fill("100%% %s", &["x".into()]), "100% x");
+    }
+
+    #[test]
+    fn nums() {
+        assert_eq!(num(0.5), "0.50");
+        assert_eq!(num(-60.0), "-60.0");
+        assert_eq!(num(-58.38f32 as f64), "-58.37998962402344");
+        assert_eq!(num(-25.799862f32 as f64), "-25.79986190795898");
+        assert_eq!(num(0.0), "0.0");
+    }
+}

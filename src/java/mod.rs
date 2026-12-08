@@ -1,0 +1,507 @@
+//! Java 版のクライアントが直接入れる入口（KARO_JAVA_PORT を設定したときだけ起こす）。
+//!
+//! - 統合版のパケットを変換しない。Java の人も統合版の人と同じ `Session`（ゲームの状態）として扱い、
+//!   入力は `Session` の値と出来事（Event）へ、出力はゲームの状態（位置・持ち物・体・ワールド・モブ・落ちている物）から Java の形で作る。
+//! - Java の人の `Session` に積まれた統合版のパケットは送らずに捨てる（メッセージ（Text・CommandOutput）だけは文を取り出して出す）。
+//! - 表は data/java/<版>（tools/java-data.py）。
+//!
+//! 版: Java 版 26.3（protocol 777）。
+
+pub mod chunk;
+pub mod codec;
+pub mod data;
+pub mod net;
+pub mod blockent;
+pub mod craft;
+mod audit;
+mod cmds;
+mod display;
+mod ents;
+mod meta;
+mod fast;
+mod comp;
+mod form;
+pub(crate) mod lang;
+mod textc;
+mod input;
+mod fx;
+mod custom;
+mod frames;
+mod gui;
+pub mod maps;
+mod ride;
+mod shot;
+mod station;
+mod lectern;
+mod fluid_use;
+mod cmdblock;
+mod structblock;
+mod recipe_book;
+mod be_look;
+mod comp_more;
+mod bundle_click;
+mod dragon_parts;
+mod java_cmd;
+mod textfmt;
+mod biome_reg;
+mod pick;
+mod play;
+pub mod rpack;
+mod skins;
+mod addon_light;
+mod ent_anim;
+mod ent_skin;
+mod transfer_probe;
+mod boss;
+
+use crate::game::players::Outbox;
+use crate::game::session::{Session, Shared};
+use crate::nethernet::server::ConnId;
+use data::JavaData;
+use net::{ToMain, WCmd};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Java の人の接続番号（統合版の接続と重ならないように上の方）
+pub const CONN_BASE: ConnId = 1 << 62;
+
+pub fn is_java(id: ConnId) -> bool {
+    id >= CONN_BASE
+}
+
+/// 紐づけていない Java の人の表示名の頭の印（KARO_JAVA_PREFIX、既定 "."）
+pub fn prefix() -> &'static str {
+    static P: OnceLock<String> = OnceLock::new();
+    P.get_or_init(|| std::env::var("KARO_JAVA_PREFIX").unwrap_or_else(|_| ".".into()))
+}
+
+/// Java の人の ID（統合版の XUID の代わり。保存・権限・allowlist はこれで引く）。紐づけは後の段階（PLAN.md）
+pub fn java_id(uuid: &[u8; 16]) -> String {
+    format!("java-{}", codec::uuid_hex(uuid))
+}
+
+pub(crate) fn registry_packets() -> &'static Vec<Vec<u8>> {
+    static R: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    R.get_or_init(|| data::get().registry_packets())
+}
+
+pub(crate) fn config_tags_packet() -> &'static Vec<u8> {
+    static T: OnceLock<Vec<u8>> = OnceLock::new();
+    T.get_or_init(|| data::get().tags_packet("configuration"))
+}
+
+type Key = (i32, i32, i32);
+
+/// Java の形のチャンクの使い回し（圧縮済み）。作るのは別スレッド。
+pub(crate) struct Chunks {
+    pub cache: HashMap<Key, Arc<Vec<u8>>>,
+    pending: HashSet<Key>,
+    req: Sender<Key>,
+    res: Receiver<(Key, Arc<Vec<u8>>, u64)>,
+    /// 作り始めたときの番号（作っている間に変わったら捨てる）
+    epoch: Arc<Mutex<HashMap<Key, u64>>>,
+    pub built: u64,
+    pub build_us: u64,
+}
+
+const CACHE_CAP: usize = 4096;
+
+impl Chunks {
+    fn new(shared: Arc<Shared>, data: &'static JavaData) -> Self {
+        let (req, rx) = channel::<Key>();
+        let (tx, res) = channel();
+        let rx = Arc::new(Mutex::new(rx));
+        let epoch: Arc<Mutex<HashMap<Key, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+        for _ in 0..2 {
+            let (rx, tx, sh, ep, again) = (rx.clone(), tx.clone(), shared.clone(), epoch.clone(), req.clone());
+            std::thread::Builder::new()
+                .name("java-chunk".into())
+                .spawn(move || loop {
+                    let Ok(k) = rx.lock().unwrap().recv() else { return };
+                    let e = ep.lock().unwrap().get(&k).copied().unwrap_or(0);
+                    // 地上のまだ無いチャンクは地形生成に頼み、できたら作り直す（統合版と同じ。12/7 実機: 座標 10 万で地形が無かった）
+                    if k.0 == 0 {
+                        if let Some(w) = sh.world_in(0) {
+                            if !w.has_chunk(crate::world::bedrock::ChunkPos { x: k.1, z: k.2, dim: 0 }, &sh.blocks, sh.fallback_block) {
+                                let again = again.clone();
+                                if crate::worldgen::server::request(&sh, k.1, k.2, Box::new(move || {
+                                    let _ = again.send(k);
+                                })) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let t = std::time::Instant::now();
+                    let body = chunk::build(&sh, data, k.0, k.1, k.2);
+                    let packed = net::compress(&body, net::THRESHOLD);
+                    let us = t.elapsed().as_micros() as u64;
+                    let _ = us;
+                    if tx.send((k, Arc::new(packed), e)).is_err() {
+                        return;
+                    }
+                })
+                .expect("java-chunk");
+        }
+        Chunks { cache: HashMap::new(), pending: HashSet::new(), req, res, epoch, built: 0, build_us: 0 }
+    }
+    /// あれば返す。無ければ作るよう頼む。
+    fn get(&mut self, k: Key) -> Option<Arc<Vec<u8>>> {
+        if let Some(c) = self.cache.get(&k) {
+            return Some(c.clone());
+        }
+        if self.pending.insert(k) {
+            let _ = self.req.send(k);
+        }
+        None
+    }
+    fn invalidate(&mut self, k: Key) {
+        self.cache.remove(&k);
+        *self.epoch.lock().unwrap().entry(k).or_insert(0) += 1;
+    }
+    fn drain(&mut self) {
+        let ep = self.epoch.lock().unwrap().clone();
+        while let Ok((k, c, e)) = self.res.try_recv() {
+            self.pending.remove(&k);
+            self.built += 1;
+            if ep.get(&k).copied().unwrap_or(0) != e {
+                continue; // 作っている間に変わった（次に頼み直す）
+            }
+            if self.cache.len() >= CACHE_CAP {
+                self.cache.clear();
+            }
+            self.cache.insert(k, c);
+        }
+    }
+}
+
+pub struct JavaServer {
+    rx: Receiver<ToMain>,
+    pub(crate) data: &'static JavaData,
+    pub(crate) players: HashMap<ConnId, play::JP>,
+    /// 読み替えの状態（fx.rs）
+    fx: HashMap<ConnId, fx::Fx>,
+    /// configuration を済ませて、まだ入れていない人（本体の tick で入れる）
+    joining: Vec<Box<net::Joined>>,
+    /// スクリプトの beforeEvents.asyncPlayerJoin が決めるのを待っている人（統合版の join_gate と同じ。番号は入ったときの runtime id）
+    gated: Vec<(u64, Box<net::Joined>)>,
+    pub(crate) chunks: Chunks,
+    status: Arc<net::Status>,
+    /// 次元ごとのワールドの変化の番号（source.rs の edits_since）
+    seq: [Option<u64>; 3],
+    started: std::time::Instant,
+    /// 計測（1 tick の Java の処理の μ秒の合計と回数）
+    pub cost_us: u64,
+    pub cost_n: u64,
+    report_tick: u64,
+}
+
+impl JavaServer {
+    /// KARO_JAVA_PORT が無い・0 なら None（何も起こさない）。
+    pub fn start(shared: &Arc<Shared>) -> Option<JavaServer> {
+        let port: u16 = std::env::var("KARO_JAVA_PORT").ok().and_then(|p| p.parse().ok()).filter(|&p| p != 0)?;
+        let data = data::init(&shared.blocks, &|h| shared.tables.blocks.get(&h).map(|p| p.light).unwrap_or(0));
+        custom::init(shared);
+        if std::env::var("KARO_JAVA_AUDIT").is_ok_and(|v| v == "1") {
+            audit::run(shared, data);
+        }
+        let online_mode = std::env::var("KARO_JAVA_OFFLINE").map(|v| v != "1").unwrap_or(true);
+        let status = Arc::new(net::Status {
+            online: std::sync::atomic::AtomicUsize::new(0),
+            max: shared.config.max_players,
+            motd: shared.config.props.get("server-name").cloned().unwrap_or_else(|| "KaroServer".into()),
+            online_mode,
+        });
+        let (tx, rx) = channel();
+        let ctx = Arc::new(net::Ctx { data, status: status.clone(), to_main: tx, next_id: std::sync::atomic::AtomicU64::new(0) });
+        let _ = registry_packets();
+        let _ = config_tags_packet();
+        let _ = rpack::get();
+        match net::listen(port, ctx) {
+            Ok(a) => eprintln!("java: Java 版 {}（protocol {}）を TCP {a} で待ち受け中（{}）", data.version, data.protocol, if online_mode { "オンライン: Mojang の認証あり" } else { "オフライン: 認証なし（試験用）" }),
+            Err(e) => {
+                eprintln!("java: TCP {port} で待てない: {e}");
+                return None;
+            }
+        }
+        Some(JavaServer { rx, data, players: HashMap::new(), fx: HashMap::new(), joining: vec![], gated: vec![], chunks: Chunks::new(shared.clone(), data), status, seq: [None; 3], started: std::time::Instant::now(), cost_us: 0, cost_n: 0, report_tick: 0 })
+    }
+
+    /// 届いたもの（入った・パケット・切れた）を扱う。players::process より前に呼ぶ（入力を出来事にするため）。
+    pub fn poll(&mut self, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox) {
+        let t = std::time::Instant::now();
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                ToMain::Ready(j) => self.joining.push(j),
+                ToMain::Packet(id, p) => {
+                    let conn = CONN_BASE + id;
+                    if let (Some(jp), Some(s)) = (self.players.get_mut(&conn), sessions.get_mut(&conn)) {
+                        let _dim = crate::game::dim::enter(s.dim);
+                        if let Err(e) = play::handle(jp, s, shared, self.data, &p) {
+                            let hex: String = if std::env::var("KARO_JAVA_DEBUG").is_ok_and(|v| v == "1") { p.iter().take(64).map(|b| format!("{b:02x}")).collect() } else { String::new() };
+                            eprintln!("java: {} のパケット（番号 {}・{} バイト）を読めない: {e} {hex}", s.identity.display_name, p.first().copied().unwrap_or(0), p.len());
+                        }
+                    }
+                }
+                ToMain::Closed(id, why) => {
+                    let conn = CONN_BASE + id;
+                    self.joining.retain(|j| j.id != id);
+                    self.gated.retain(|(rid, j)| {
+                        let keep = j.id != id;
+                        if !keep {
+                            crate::script::host::admin::join::forget(*rid);
+                        }
+                        keep
+                    });
+                    let jp = self.players.remove(&conn);
+                    self.fx.remove(&conn);
+                    if let Some(jp) = &jp {
+                        let _ = jp.tx.send(WCmd::Close);
+                    }
+                    if let Some(mut s) = sessions.remove(&conn) {
+                        eprintln!("java: 切断 {} ({why})", s.identity.display_name);
+                        // 手の物・クラフトの並びを持ち物へ戻してから保存
+                        if let Some(mut jp) = jp {
+                            play::return_grid(&mut jp, &mut s, shared);
+                        }
+                        s.save_data(shared);
+                        if s.counted {
+                            shared.online.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        crate::game::players::left(sessions, &s, out);
+                    }
+                }
+            }
+        }
+        // スクリプトの asyncPlayerJoin（アドオンの入室判定・BAN）を統合版と同じく通す
+        for j in std::mem::take(&mut self.joining) {
+            // 同じ Java のアカウントがもう入っている（落ちてすぐ入り直し、前の接続がまだ切れていない）: バニラと同じく
+            // 前の接続を「別の場所でログイン」で切り、保存してから新しい接続を入れる（前は新しい方を断っていたので、
+            // 前の接続が時間切れになる 40 秒ほど入れなかった）。統合版の人と名前が重なるときは今までどおり新しい方を断る
+            let xid = java_id(&j.uuid);
+            let olds: Vec<ConnId> = sessions.iter().filter(|(c, s)| is_java(**c) && s.identity.xuid == xid).map(|(c, _)| *c).collect();
+            for old in olds {
+                let jp = self.players.remove(&old);
+                self.fx.remove(&old);
+                if let Some(jp) = &jp {
+                    let mut w = codec::W::packet(self.data.pid("play", "clientbound", "CLIENTBOUND_DISCONNECT"));
+                    w.text("別の場所からログインしました");
+                    let _ = jp.tx.send(WCmd::Pkt(w.finish()));
+                    let _ = jp.tx.send(WCmd::Close);
+                }
+                if let Some(mut s) = sessions.remove(&old) {
+                    eprintln!("java: 二重ログイン: {} の前の接続を切る", s.identity.display_name);
+                    if let Some(mut jp) = jp {
+                        play::return_grid(&mut jp, &mut s, shared);
+                    }
+                    s.save_data(shared);
+                    if s.counted {
+                        shared.online.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    crate::game::players::left(sessions, &s, out);
+                }
+            }
+            let rid = shared.next_entity_id();
+            let display = format!("{}{}", prefix(), j.name);
+            if crate::script::host::admin::join::begin(rid, &display, "") {
+                self.gated.push((rid, j));
+            } else {
+                play::join(self, sessions, shared, j, rid);
+            }
+        }
+        for (rid, j) in std::mem::take(&mut self.gated) {
+            match crate::script::host::admin::join::take(rid) {
+                None => self.gated.push((rid, j)),
+                Some(Ok(())) => play::join(self, sessions, shared, j, rid),
+                Some(Err(m)) => {
+                    let why = textc::form_text(&serde_json::Value::String(m));
+                    eprintln!("java: {}{} はスクリプト（asyncPlayerJoin）が断った: {why}", prefix(), j.name);
+                    let mut w = codec::W::packet(self.data.pid("play", "clientbound", "CLIENTBOUND_DISCONNECT"));
+                    w.text(&why);
+                    let _ = j.tx.send(WCmd::Pkt(w.finish()));
+                    let _ = j.tx.send(WCmd::Close);
+                }
+            }
+        }
+        self.status.online.store(sessions.values().filter(|s| s.state == crate::game::session::State::InGame).count(), std::sync::atomic::Ordering::Relaxed);
+        self.cost_us += t.elapsed().as_micros() as u64;
+    }
+
+    /// Java の人へ、ゲームの状態から作ったものを送る。統合版のパケットの箱（outbox・s.out）から Java の人の分を取り除く。
+    /// main のループで、outbox を各 Session へ配る前に呼ぶ。
+    pub fn tick(&mut self, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &crate::game::entities::Entities, out: &mut Outbox, tick: u64) {
+        if self.players.is_empty() {
+            // 誰もいなくても、統合版のパケットが溜まらないように
+            out.per_conn.retain(|id, _| !is_java(*id));
+            self.chunks.drain();
+            skins::tick(&mut self.players, sessions, self.data);
+            return;
+        }
+        let t = std::time::Instant::now();
+        self.chunks.drain();
+        // ワールドの変化 → 使い回しを捨てて、持っている人へブロックを送る
+        let mut changed: Vec<(i32, [i32; 3])> = vec![];
+        for d in 0..3i32 {
+            let Some(w) = shared.world_in(d) else { continue };
+            let mut buf = vec![];
+            match self.seq[d as usize] {
+                None => self.seq[d as usize] = Some(w.edit_seq()),
+                Some(s) => match w.edits_since(s, &mut buf) {
+                    Some(n) => {
+                        self.seq[d as usize] = Some(n);
+                        for p in buf {
+                            changed.push((d, p));
+                        }
+                    }
+                    None => {
+                        // 控えがあふれた: 全部作り直し
+                        self.seq[d as usize] = Some(w.edit_seq());
+                        self.chunks.cache.retain(|k, _| k.0 != d);
+                        for jp in self.players.values_mut() {
+                            if jp.dim == d {
+                                jp.reload_all();
+                            }
+                        }
+                    }
+                },
+            }
+            if shared.worlds.is_empty() {
+                break;
+            }
+        }
+        let mut by_chunk: HashMap<Key, Vec<[i32; 3]>> = HashMap::new();
+        for (d, p) in changed {
+            by_chunk.entry((d, p[0] >> 4, p[2] >> 4)).or_default().push(p);
+        }
+        for k in by_chunk.keys() {
+            self.chunks.invalidate(*k);
+        }
+        let ids: Vec<ConnId> = self.players.keys().copied().collect();
+        let mut roster = play::Roster::new(sessions);
+        ents::add_mob_riders(&mut roster.riders, ents);
+        let mut sign_changed: Vec<[i32; 3]> = vec![];
+        for id in ids {
+            // メッセージ（統合版の Text・CommandOutput）だけ取り出し、残りは捨てる
+            let mut pks = out.per_conn.remove(&id).unwrap_or_default();
+            if let Some(s) = sessions.get_mut(&id) {
+                // 食べ終える・飲み終える（効果などのパケットが s.out に入る）のは取り出す前に。
+                // 後だと、その tick の終わりにゲームが s.out を統合版の送り先へ流して捨て、Java に届かない（食べ物・ポーションの効果が出なかった）
+                crate::game::survival::java_finish_use(s, shared);
+                pks.append(&mut s.out);
+            }
+            let jp = self.players.get_mut(&id).unwrap();
+            let fx = self.fx.entry(id).or_default();
+            // スコアボードの持ち主（統合版の unique id → 表示名）
+            let name_of = |u: i64| sessions.values().find(|o| o.runtime_id as i64 == u).map(|o| o.identity.display_name.clone());
+            // pks は長さ（varint）つきで並べたパケット列（proto::batch::append の形）
+            // 翻訳の言語はその人の設定（lang.rs）
+            lang::set_locale(shared, sessions.get(&id).map(|s| s.client.language_code.as_str()).unwrap_or(""));
+            let mut i = 0usize;
+            while i < pks.len() {
+                let (mut n, mut sh) = (0usize, 0u32);
+                while i < pks.len() {
+                    let b = pks[i];
+                    i += 1;
+                    n |= ((b & 0x7f) as usize) << sh;
+                    sh += 7;
+                    if b & 0x80 == 0 || sh > 28 {
+                        break;
+                    }
+                }
+                let end = (i + n).min(pks.len());
+                if fx::handle(fx, jp, self.data, shared, &pks[i..end]) {
+                    i = end;
+                    continue;
+                }
+                if let Some(p) = play::bedrock_message(jp, self.data, &pks[i..end], &name_of) {
+                    sign_changed.push(p);
+                }
+                i = end;
+            }
+            fx::tick(fx, jp, self.data, shared);
+            if let Some(s) = sessions.get_mut(&id) {
+                play::input_tick(jp, s, shared, id, &ents.mobs, self.data);
+            }
+            let Some(s) = sessions.get(&id) else { continue };
+            // 人の一覧のピング・ゲームモードを 5 秒ごとに送り直す（統合版の PlayerList と同じく変わったら届く）
+            if s.tick % 100 == 0 {
+                play::refresh_list(jp, self.data, sessions);
+            }
+            for p in sign_changed.drain(..) {
+                self.chunks.invalidate((s.dim, p[0] >> 4, p[2] >> 4));
+                if let Some(w) = be_look::block_packet(shared, self.data, s.dim, p) {
+                    jp.send(w);
+                }
+            }
+            let _dim = crate::game::dim::enter(s.dim);
+            play::sync(jp, s, sessions, shared, ents, self.data, &mut self.chunks, &by_chunk, tick, &roster);
+        }
+        // 肌の橋渡し（統合版⇔Java。src/java/skins.rs）
+        skins::tick(&mut self.players, sessions, self.data);
+        out.per_conn.retain(|id, _| !is_java(*id));
+        // 閉じた（コマンドで出された）人
+        let closed: Vec<ConnId> = self.players.keys().copied().filter(|id| sessions.get(id).is_some_and(|s| s.state == crate::game::session::State::Closed)).collect();
+        for id in closed {
+            if let Some(jp) = self.players.get(&id) {
+                let why = sessions.get(&id).and_then(|s| s.close_reason.clone()).unwrap_or_default();
+                jp.disconnect(self.data, &why);
+            }
+        }
+        let us = t.elapsed().as_micros() as u64;
+        self.cost_us += us;
+        self.cost_n += 1;
+        if tick / 1200 != self.report_tick / 1200 && self.cost_n > 0 {
+            self.report_tick = tick;
+            eprintln!(
+                "java: {} 人・1 tick 平均 {:.3}ms（1 人 {:.1}µs）・チャンク作成 {} 個（使い回し {} 個）・起動から {:?}",
+                self.players.len(),
+                self.cost_us as f64 / self.cost_n as f64 / 1000.0,
+                self.cost_us as f64 / self.cost_n as f64 / self.players.len().max(1) as f64,
+                self.chunks.built,
+                self.chunks.cache.len(),
+                self.started.elapsed()
+            );
+            self.cost_us = 0;
+            self.cost_n = 0;
+        }
+    }
+
+    /// 入れ替え・止めるとき: Java の人には切断を送る（引き継ぎは後の段階。PLAN.md）
+    pub fn shutdown(&mut self, msg: &str) {
+        for jp in self.players.values() {
+            jp.disconnect(self.data, msg);
+        }
+        // 書き出しのスレッドが送り終えるまで少し待つ（このあと exec・終了で接続が閉じる）
+        if !self.players.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+
+    /// 本体の入れ替え（SIGUSR1・exec）の前: Java の人は入口（karo-gate）が持っていないので引き継げない。
+    /// 切断の理由を送り、保存して sessions から外す（入口へ預けないように）。待ち受け口は CLOEXEC なので exec で閉じ、新しい本体が開き直す。
+    pub fn before_exec(&mut self, sessions: &mut HashMap<ConnId, Session>, shared: &Shared) {
+        let n = self.players.len();
+        self.shutdown("サーバーを入れ替えます。少し待って入り直してください");
+        for (id, jp) in self.players.iter_mut() {
+            if let Some(mut s) = sessions.remove(id) {
+                play::return_grid(jp, &mut s, shared);
+                s.save_data(shared);
+                if s.counted {
+                    shared.online.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        // 統合版の人の画面から消す（新しい本体は Java の人を知らない）
+        let gone: Vec<(u64, [u8; 16])> = self.players.values().map(|jp| (jp.rid, jp.uuid)).collect();
+        for s in sessions.values_mut() {
+            for &(rid, uuid) in &gone {
+                s.queue(crate::proto::packets::remove_actor(rid as i64));
+                s.queue(crate::proto::packets::player_list_remove(&[uuid]));
+            }
+        }
+        self.players.clear();
+        self.fx.clear();
+        eprintln!("java: 入れ替えの前に Java の人 {n} 人を切った（保存済み）");
+    }
+}

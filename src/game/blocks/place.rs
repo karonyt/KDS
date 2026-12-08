@@ -1,0 +1,1077 @@
+//! 置く向き・置ける場所・隣に合わせて変わる形（階段の角・柵/板ガラス/塀のつながり）・支えが無くなったら壊れるもの。
+//! 手本は dragonfly の block/*.go の UseOnBlock・NeighbourUpdateTick・DeriveState（MIT）。
+//! 面の番号は統合版と同じ（0 下・1 上・2 北・3 南・4 西・5 東）。
+
+use super::state::{self, V};
+use crate::game::session::Shared;
+use crate::proto::nbt::{Compound, Value};
+use crate::world::source::KwfWorld;
+
+/// 水平の向き（dragonfly の cube.Direction と同じ番号: 北 0・南 1・西 2・東 3）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    N = 0,
+    S = 1,
+    W = 2,
+    E = 3,
+}
+
+impl Dir {
+    pub const ALL: [Dir; 4] = [Dir::N, Dir::E, Dir::S, Dir::W];
+
+    /// プレイヤーの向いている方角（yaw。dragonfly の Rotation.Direction）。
+    pub fn from_yaw(yaw: f32) -> Dir {
+        let mut y = (yaw + 180.0).rem_euclid(360.0) - 180.0;
+        if y == -180.0 {
+            y = 180.0;
+        }
+        if y > 45.0 && y <= 135.0 {
+            Dir::W
+        } else if y > -45.0 && y <= 45.0 {
+            Dir::S
+        } else if y > -135.0 && y <= -45.0 {
+            Dir::E
+        } else {
+            Dir::N
+        }
+    }
+    pub fn from_i(i: i32) -> Dir {
+        match i & 3 {
+            0 => Dir::N,
+            1 => Dir::S,
+            2 => Dir::W,
+            _ => Dir::E,
+        }
+    }
+    /// 面から（上下は北）
+    pub fn from_face(f: u8) -> Dir {
+        match f {
+            3 => Dir::S,
+            4 => Dir::W,
+            5 => Dir::E,
+            _ => Dir::N,
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Dir> {
+        Some(match s {
+            "north" => Dir::N,
+            "south" => Dir::S,
+            "west" => Dir::W,
+            "east" => Dir::E,
+            _ => return None,
+        })
+    }
+    pub fn opposite(self) -> Dir {
+        match self {
+            Dir::N => Dir::S,
+            Dir::S => Dir::N,
+            Dir::W => Dir::E,
+            Dir::E => Dir::W,
+        }
+    }
+    pub fn right(self) -> Dir {
+        match self {
+            Dir::N => Dir::E,
+            Dir::E => Dir::S,
+            Dir::S => Dir::W,
+            Dir::W => Dir::N,
+        }
+    }
+    pub fn left(self) -> Dir {
+        match self {
+            Dir::N => Dir::W,
+            Dir::E => Dir::N,
+            Dir::S => Dir::E,
+            Dir::W => Dir::S,
+        }
+    }
+    pub fn face(self) -> u8 {
+        self as u8 + 2
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Dir::N => "north",
+            Dir::S => "south",
+            Dir::W => "west",
+            Dir::E => "east",
+        }
+    }
+    /// 統合版の "direction"（南 0・西 1・北 2・東 3。dragonfly の horizontalDirection）
+    pub fn horizontal(self) -> i32 {
+        match self {
+            Dir::S => 0,
+            Dir::W => 1,
+            Dir::N => 2,
+            Dir::E => 3,
+        }
+    }
+    pub fn from_horizontal(v: i32) -> Dir {
+        match v & 3 {
+            0 => Dir::S,
+            1 => Dir::W,
+            2 => Dir::N,
+            _ => Dir::E,
+        }
+    }
+}
+
+pub const FACE_NAMES: [&str; 6] = ["down", "up", "north", "south", "west", "east"];
+
+pub fn opposite_face(f: u8) -> u8 {
+    f ^ 1
+}
+
+pub fn face_axis(f: u8) -> char {
+    match f {
+        0 | 1 => 'y',
+        2 | 3 => 'z',
+        _ => 'x',
+    }
+}
+
+pub fn side(p: [i32; 3], f: u8) -> [i32; 3] {
+    match f {
+        0 => [p[0], p[1] - 1, p[2]],
+        1 => [p[0], p[1] + 1, p[2]],
+        2 => [p[0], p[1], p[2] - 1],
+        3 => [p[0], p[1], p[2] + 1],
+        4 => [p[0] - 1, p[1], p[2]],
+        _ => [p[0] + 1, p[1], p[2]],
+    }
+}
+
+/// 16 方位（看板・旗・頭。dragonfly の Orientation）
+pub fn orientation(yaw: f32) -> i32 {
+    ((yaw.rem_euclid(360.0) / 22.5).round() as i32).rem_euclid(16)
+}
+
+/// ワールドを読むための小さな道具。
+pub struct Ctx<'a> {
+    pub shared: &'a Shared,
+    pub w: &'a KwfWorld,
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(shared: &'a Shared) -> Option<Self> {
+        Some(Self { shared, w: shared.world()? })
+    }
+    pub fn get(&self, p: [i32; 3]) -> u32 {
+        let s = self.shared;
+        if !(-64..320).contains(&p[1]) {
+            return s.air;
+        }
+        self.w.block_at(p, &s.blocks, s.air, s.fallback_block).unwrap_or(s.air)
+    }
+    pub fn name(&self, rid: u32) -> &'a str {
+        state::short(&self.shared.blocks, rid)
+    }
+    pub fn is_air(&self, rid: u32) -> bool {
+        rid == self.shared.air
+    }
+    /// その面が固いか（dragonfly の Model().FaceSolid）
+    pub fn solid(&self, p: [i32; 3], face: u8) -> bool {
+        let rid = self.get(p);
+        self.solid_rid(rid, face)
+    }
+    pub fn solid_rid(&self, rid: u32, face: u8) -> bool {
+        if self.is_air(rid) {
+            return false;
+        }
+        self.shared.tables.blocks.get(&rid).map(|b| b.solid[face as usize]).unwrap_or(true)
+    }
+    pub fn replaceable(&self, p: [i32; 3]) -> bool {
+        if !(-64..320).contains(&p[1]) {
+            return false;
+        }
+        let rid = self.get(p);
+        self.is_air(rid) || self.shared.tables.blocks.get(&rid).is_some_and(|b| b.replaceable)
+    }
+    /// 6 面とも固いか
+    fn full(&self, rid: u32) -> bool {
+        (0..6).all(|f| self.solid_rid(rid, f))
+    }
+    /// 光を通さないか（diffuse が無い＝ふつうの不透明ブロック、または 15）
+    fn opaque(&self, rid: u32) -> bool {
+        !self.is_air(rid) && self.shared.tables.blocks.get(&rid).map(|b| b.diffuse.unwrap_or(15) == 15).unwrap_or(true)
+    }
+    fn i(&self, rid: u32, k: &str) -> Option<i32> {
+        state::get_i(&self.shared.blocks, rid, k)
+    }
+    fn s(&self, rid: u32, k: &str) -> Option<&'a str> {
+        state::get_s(&self.shared.blocks, rid, k)
+    }
+    fn set(&self, rid: u32, ch: &[(&str, V)]) -> u32 {
+        state::set(&self.shared.blocks, rid, ch)
+    }
+    fn of(&self, name: &str, ch: &[(&str, V)]) -> Option<u32> {
+        state::of(&self.shared.blocks, &format!("minecraft:{name}"), ch)
+    }
+}
+
+/// 右クリックで当てた情報
+pub struct UseOn {
+    pub pos: [i32; 3],
+    pub face: u8,
+    pub click: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    /// 目の位置
+    pub eye: [f32; 3],
+}
+
+/// 置く計画（置くブロック・ブロックエンティティ・看板を開くか）
+#[derive(Default)]
+pub struct Plan {
+    pub sets: Vec<([i32; 3], u32)>,
+    pub bes: Vec<([i32; 3], Compound)>,
+    pub open_sign: Option<[i32; 3]>,
+    /// 当たり判定を見ない（ドア・ベッドは自分の足元にも置ける）
+    pub ignore_bbox: bool,
+}
+
+/// 手に持つ物から置くブロック（ブロックでないアイテム＝ドア・看板・ベッド・種なども）。
+pub fn block_for_item(shared: &Shared, item_name: &str, block_rid: u32) -> Option<u32> {
+    let n = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
+    let b = &shared.blocks;
+    let by = |s: &str| b.default_of(&format!("minecraft:{s}")).map(|x| x.network_hash);
+    // 看板: oak_sign → standing_sign、dark_oak_sign → darkoak_standing_sign
+    if let Some(w) = n.strip_suffix("_sign") {
+        if !w.ends_with("_hanging") {
+            let w = match w {
+                "oak" => String::new(),
+                "dark_oak" => "darkoak_".into(),
+                o => format!("{o}_"),
+            };
+            return by(&format!("{w}standing_sign"));
+        }
+    }
+    let mapped = match n {
+        "banner" => Some("standing_banner"),
+        "sugar_cane" => Some("reeds"),
+        "redstone" => Some("redstone_wire"),
+        "wheat_seeds" => Some("wheat"),
+        "carrot" => Some("carrots"),
+        "potato" => Some("potatoes"),
+        "beetroot_seeds" => Some("beetroot"),
+        "melon_seeds" => Some("melon_stem"),
+        "pumpkin_seeds" => Some("pumpkin_stem"),
+        "string" => Some("trip_wire"),
+        "repeater" => Some("unpowered_repeater"),
+        "comparator" => Some("unpowered_comparator"),
+        "sweet_berries" => Some("sweet_berry_bush"),
+        "torchflower_seeds" => Some("torchflower_crop"),
+        "pitcher_pod" => Some("pitcher_crop"),
+        _ => None,
+    };
+    if let Some(m) = mapped {
+        return by(m);
+    }
+    if block_rid != 0 {
+        return Some(block_rid);
+    }
+    // ドア・ベッド・大釜など、アイテムとブロックが同じ名前のもの
+    by(n)
+}
+
+fn is_door(n: &str) -> bool {
+    n.ends_with("_door") || n == "wooden_door"
+}
+
+fn is_slab(n: &str) -> bool {
+    n.ends_with("_slab") && !n.ends_with("double_slab")
+}
+
+/// 片方のハーフから、2 枚重ねのハーフの名前
+fn double_slab(c: &Ctx, n: &str) -> Option<String> {
+    let base = n.strip_suffix("_slab")?;
+    let cand = format!("{base}_double_slab");
+    c.shared.blocks.default_of(&format!("minecraft:{cand}")).map(|_| cand)
+}
+
+/// 置く計画を作る。置けなければ None。
+pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Compound>) -> Option<Plan> {
+    let blocks = &c.shared.blocks;
+    let mut n = c.name(block).to_string();
+    let dir = Dir::from_yaw(u.yaw);
+    let clicked = c.get(u.pos);
+    let mut out = Plan::default();
+
+    // ハーフ: 同じハーフの上（下）に重ねると 2 枚に
+    if is_slab(&n) {
+        if let Some(dn) = double_slab(c, &n) {
+            let cn = c.name(clicked);
+            let top = c.s(clicked, "minecraft:vertical_half") == Some("top");
+            if cn == n && ((u.face == 1 && !top) || (u.face == 0 && top)) {
+                let r = c.of(&dn, &[("minecraft:vertical_half", V::S(if top { "top" } else { "bottom" }))])?;
+                out.sets.push((u.pos, r));
+                return Some(out);
+            }
+            let sp = side(u.pos, u.face);
+            let sr = c.get(sp);
+            if c.name(sr) == n && !c.replaceable(u.pos) {
+                let top = c.s(sr, "minecraft:vertical_half") == Some("top");
+                let r = c.of(&dn, &[("minecraft:vertical_half", V::S(if top { "top" } else { "bottom" }))])?;
+                out.sets.push((sp, r));
+                return Some(out);
+            }
+        }
+    }
+
+    // 置く場所（当てたブロックが草などなら、そこを置き換える。面は上とみなす）
+    // スイレン・カエルの卵は水を当てても水の上に置く（水を置き換えない）
+    let on_water = matches!(n.as_str(), "waterlily" | "frog_spawn") && matches!(c.name(clicked), "water" | "flowing_water");
+    let (pos, face) = if c.replaceable(u.pos) && clicked != block && !on_water {
+        (u.pos, 1u8)
+    } else {
+        let s = side(u.pos, u.face);
+        if !c.replaceable(s) {
+            return None;
+        }
+        (s, u.face)
+    };
+    let top_half = face == 0 || (u.click[1] > 0.5 && face != 1);
+    let has = |k: &str| state::has(blocks, block, k);
+    let mut rid = block;
+
+    if has("weirdo_direction") {
+        // 階段: 向きはプレイヤーの向き、下面か上半分に当てたら逆さ
+        rid = c.set(rid, &[("weirdo_direction", V::I(3 - dir as i32)), ("upside_down_bit", V::B(top_half))]);
+    } else if is_slab(&n) {
+        rid = c.set(rid, &[("minecraft:vertical_half", V::S(if top_half { "top" } else { "bottom" }))]);
+    } else if has("pillar_axis") {
+        let a = match face_axis(face) {
+            'x' => "x",
+            'z' => "z",
+            _ => "y",
+        };
+        rid = c.set(rid, &[("pillar_axis", V::S(a))]);
+    } else if is_door(&n) {
+        // ドア: 上面に置く・上も空いている・下の上面が固い。向きは他より 90 度ずれる（右回り）
+        let up = side(pos, 1);
+        if face != 1 || !c.replaceable(up) || !c.solid(side(pos, 0), 1) {
+            return None;
+        }
+        let right = door_hinge_right(c, pos, dir);
+        let base = c.set(rid, &[("minecraft:cardinal_direction", V::S(dir.right().name())), ("door_hinge_bit", V::B(right)), ("open_bit", V::B(false))]);
+        out.sets.push((pos, c.set(base, &[("upper_block_bit", V::B(false))])));
+        out.sets.push((up, c.set(base, &[("upper_block_bit", V::B(true))])));
+        out.ignore_bbox = true;
+        return Some(out);
+    } else if n == "bed" {
+        // ベッド: 足元側に置き、頭は向いている方の 1 マス先
+        let head = side(pos, dir.face());
+        if !c.solid(side(pos, 0), 1) || !c.replaceable(head) || !c.solid(side(head, 0), 1) {
+            return None;
+        }
+        let base = c.set(rid, &[("direction", V::I(dir.horizontal())), ("occupied_bit", V::B(false))]);
+        out.sets.push((pos, c.set(base, &[("head_piece_bit", V::B(false))])));
+        out.sets.push((head, c.set(base, &[("head_piece_bit", V::B(true))])));
+        for p in [pos, head] {
+            let mut be = Compound::new();
+            be.insert("id", Value::String("Bed".into()));
+            be.insert("color", Value::Byte(item_meta as i8));
+            out.bes.push((p, be));
+        }
+        out.ignore_bbox = true;
+        return Some(out);
+    } else if has("upper_block_bit") {
+        // 2 マスの草花（ヒマワリ・ライラック・背の高い草など）
+        let up = side(pos, 1);
+        if !c.replaceable(up) {
+            return None;
+        }
+        out.sets.push((pos, c.set(rid, &[("upper_block_bit", V::B(false))])));
+        out.sets.push((up, c.set(rid, &[("upper_block_bit", V::B(true))])));
+        if !can_stay(c, pos, out.sets[0].1) {
+            return None;
+        }
+        return Some(out);
+    } else if has("torch_facing_direction") {
+        // たいまつ: 当てた面の反対（支え）が固くなければ、ほかの面を探す
+        if face == 0 {
+            return None;
+        }
+        let mut f = face;
+        let sup = side(pos, opposite_face(f));
+        if !c.solid(sup, f) {
+            let mut found = false;
+            for i in [3u8, 4, 2, 5, 0] {
+                if c.solid(side(pos, i), opposite_face(i)) {
+                    f = opposite_face(i);
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return None;
+            }
+        }
+        let facing = opposite_face(f); // 支えの方
+        let v = if facing == 0 { "top" } else { FACE_NAMES[facing as usize] };
+        rid = c.set(rid, &[("torch_facing_direction", V::S(v))]);
+    } else if n.ends_with("standing_sign") || n == "standing_banner" {
+        if face == 0 {
+            return None;
+        }
+        if face == 1 {
+            let o = (orientation(u.yaw) + 8) % 16;
+            rid = c.set(rid, &[("ground_sign_direction", V::I(o))]);
+        } else {
+            let wall = if n == "standing_banner" { "wall_banner".to_string() } else { n.replace("standing_sign", "wall_sign") };
+            rid = c.of(&wall, &[("facing_direction", V::I(face as i32))])?;
+        }
+        n = c.name(rid).to_string();
+        if n.ends_with("_sign") {
+            out.bes.push((pos, new_sign()));
+            out.open_sign = Some(pos);
+        } else {
+            let mut be = Compound::new();
+            be.insert("id", Value::String("Banner".into()));
+            // 色は meta、模様（Patterns: Color・Pattern）と種類（Type 1 = 不吉な旗）はアイテムの tag から
+            be.insert("Base", Value::Int(item_meta as i32));
+            let pats = match item_nbt.and_then(|t| t.get("Patterns")) {
+                Some(Value::List(_, l)) => l.clone(),
+                _ => vec![],
+            };
+            be.insert("Patterns", Value::List(10, pats));
+            be.insert("Type", Value::Int(item_nbt.and_then(|t| t.int("Type")).unwrap_or(0) as i32));
+            out.bes.push((pos, be));
+        }
+    } else if n.ends_with("hanging_sign") {
+        // 吊り看板: 下面に当てたら吊る（向きはプレイヤーの反対）、横の面なら壁に付ける
+        if face == 1 {
+            return None;
+        }
+        if face == 0 {
+            let o = (orientation(u.yaw) + 8) % 16;
+            rid = c.set(rid, &[("hanging", V::B(true)), ("attached_bit", V::B(false)), ("facing_direction", V::I(dir.opposite().face() as i32)), ("ground_sign_direction", V::I(o))]);
+        } else {
+            rid = c.set(rid, &[("hanging", V::B(false)), ("attached_bit", V::B(false)), ("facing_direction", V::I(Dir::from_face(face).right().face() as i32))]);
+        }
+        let mut be = new_sign();
+        be.insert("id", Value::String("HangingSign".into()));
+        out.bes.push((pos, be));
+        out.open_sign = Some(pos);
+    } else if n.ends_with("_button") {
+        rid = c.set(rid, &[("facing_direction", V::I(face as i32)), ("button_pressed_bit", V::B(false))]);
+    } else if n == "lever" {
+        if !c.solid(side(pos, opposite_face(face)), face) {
+            return None;
+        }
+        let mut v = FACE_NAMES[face as usize].to_string();
+        if face <= 1 {
+            v += if face_axis(dir.face()) == 'x' { "_east_west" } else { "_north_south" };
+        }
+        rid = c.set(rid, &[("lever_direction", V::S(&v)), ("open_bit", V::B(false))]);
+    } else if n == "ladder" {
+        if face <= 1 {
+            return None;
+        }
+        let mut f = face;
+        if !c.opaque(c.get(side(pos, opposite_face(f)))) {
+            let mut found = false;
+            for i in [3u8, 2, 5, 4] {
+                if c.opaque(c.get(side(pos, i))) {
+                    f = opposite_face(i);
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return None;
+            }
+        }
+        rid = c.set(rid, &[("facing_direction", V::I(f as i32))]);
+    } else if n.ends_with("trapdoor") {
+        let facing = dir.opposite();
+        rid = c.set(rid, &[("direction", V::I((facing as i32 - 3).abs())), ("upside_down_bit", V::B(top_half)), ("open_bit", V::B(false))]);
+    } else if n.ends_with("fence_gate") {
+        rid = c.set(rid, &[("minecraft:cardinal_direction", V::S(dir.name())), ("open_bit", V::B(false))]);
+    } else if has("minecraft:cardinal_direction") {
+        // アドオンの独自ブロック（placement_direction）は、プレイヤーの向いている方そのもの（BDS・クライアントの予測と同じ）
+        let d = if n.contains(':') { dir } else if n.contains("anvil") { dir.left() } else { dir.opposite() };
+        rid = c.set(rid, &[("minecraft:cardinal_direction", V::S(d.name()))]);
+    } else if n == "cocoa" {
+        // カカオ: ジャングルの原木の横だけ
+        if face <= 1 || !c.name(c.get(side(pos, opposite_face(face)))).starts_with("jungle_") {
+            return None;
+        }
+        rid = c.set(rid, &[("direction", V::I(Dir::from_face(opposite_face(face)).horizontal())), ("age", V::I(0))]);
+    } else if n == "grindstone" {
+        let (att, d) = match face {
+            0 => ("hanging", dir.opposite()),
+            1 => ("standing", dir.opposite()),
+            f => ("side", Dir::from_face(f)),
+        };
+        rid = c.set(rid, &[("attachment", V::S(att)), ("direction", V::I(d.horizontal()))]);
+    } else if n == "bell" {
+        // 鐘: 統合版の direction は北 0・東 1・南 2・西 3（ほかのブロックと違う。Geyser の対応表で確かめた）。
+        // 床・天井はプレイヤーの向き、壁は壁の方（Java の BellBlock）。両側に壁があれば multiple
+        let bd = |d: Dir| match d { Dir::N => 0, Dir::E => 1, Dir::S => 2, Dir::W => 3 };
+        let (att, d) = match face {
+            0 => ("hanging", dir),
+            1 => ("standing", dir),
+            f => {
+                let toward = Dir::from_face(opposite_face(f));
+                let both = !c.replaceable(side(pos, f));
+                (if both { "multiple" } else { "side" }, toward)
+            }
+        };
+        rid = c.set(rid, &[("attachment", V::S(att)), ("direction", V::I(bd(d)))]);
+    } else if has("direction") {
+        rid = c.set(rid, &[("direction", V::I(dir.opposite().horizontal()))]);
+    } else if has("facing_direction") {
+        let f: i32 = if n.ends_with("glazed_terracotta") {
+            dir.opposite().face() as i32
+        } else if n == "hopper" {
+            if face == 0 { 0 } else { opposite_face(face) as i32 }
+        } else if n == "end_rod" {
+            let mut f = face;
+            let o = c.get(side(pos, opposite_face(face)));
+            if c.name(o) == "end_rod" {
+                let of = c.i(o, "facing_direction").unwrap_or(1) as u8;
+                let of = if of <= 1 { of } else { opposite_face(of) };
+                if of == face {
+                    f = opposite_face(face);
+                }
+            }
+            if f <= 1 { f as i32 } else { opposite_face(f) as i32 }
+        } else if n.ends_with("_skull") || n.ends_with("_head") {
+            if face == 0 {
+                return None;
+            }
+            let mut be = Compound::new();
+            be.insert("id", Value::String("Skull".into()));
+            be.insert("SkullType", Value::Byte(-1));
+            let rot = if face == 1 { orientation(u.yaw) as f32 * 22.5 } else { 0.0 };
+            be.insert("Rotation", Value::Float(rot));
+            out.bes.push((pos, be));
+            if face == 1 { 1 } else { face as i32 }
+        } else if matches!(n.as_str(), "piston" | "sticky_piston") {
+            // ピストンの facing_direction は横向きの番号がほかと逆（redstone/kind.rs の piston_state）。押す面はプレイヤーの方
+            crate::game::redstone::kind::piston_state(calculate_face(u, pos, dir))
+        } else if matches!(n.as_str(), "barrel" | "dispenser" | "dropper" | "command_block" | "chain_command_block" | "repeating_command_block") {
+            calculate_face(u, pos, dir) as i32
+        } else if matches!(n.as_str(), "frame" | "glow_frame") {
+            if c.is_air(c.get(side(pos, opposite_face(face)))) {
+                return None;
+            }
+            // 額縁のブロックエンティティ（空。BDS と同じ形）
+            let mut be = Compound::new();
+            be.insert("id", Value::String(if n == "glow_frame" { "GlowItemFrame" } else { "ItemFrame" }.into()));
+            be.insert("ItemDropChance", Value::Float(1.0));
+            be.insert("ItemRotation", Value::Float(0.0));
+            out.bes.push((pos, be));
+            face as i32
+        } else {
+            face as i32
+        };
+        rid = c.set(rid, &[("facing_direction", V::I(f))]);
+    } else if has("minecraft:facing_direction") {
+        // 観察者: 顔はプレイヤーから見て奥（見ている方）を向く
+        let f = if n.contains(':') { calculate_face(u, pos, dir) } else { opposite_face(calculate_face(u, pos, dir)) };
+        rid = c.set(rid, &[("minecraft:facing_direction", V::S(FACE_NAMES[f as usize]))]);
+    } else if has("minecraft:block_face") {
+        rid = c.set(rid, &[("minecraft:block_face", V::S(FACE_NAMES[face as usize]))]);
+    } else if has("hanging") && (n.ends_with("lantern")) {
+        let mut f = face;
+        if f == 0 {
+            let up = side(pos, 1);
+            if !c.name(c.get(up)).ends_with("chain") && !c.solid(up, 0) {
+                f = 1;
+            }
+        }
+        if f != 0 && !c.solid(side(pos, 0), 1) {
+            return None;
+        }
+        rid = c.set(rid, &[("hanging", V::B(f == 0))]);
+    }
+
+    // 行動パックのブロック: 特性（placement_direction・placement_position）の状態を全部入れる・y_rotation_offset・placement_filter
+    if n.contains(':') {
+        let bx = crate::game::bp::block::get(&n);
+        let mut d = dir;
+        for _ in 0..bx.map_or(0, |x| x.y_quarters) {
+            d = d.right();
+        }
+        let mut st: Vec<(&str, V)> = vec![];
+        if has("minecraft:cardinal_direction") {
+            st.push(("minecraft:cardinal_direction", V::S(d.name())));
+        }
+        if has("minecraft:corner_and_cardinal_direction") {
+            st.push(("minecraft:corner_and_cardinal_direction", V::S(d.name())));
+        }
+        if has("minecraft:block_face") {
+            st.push(("minecraft:block_face", V::S(FACE_NAMES[face as usize])));
+        }
+        if has("minecraft:vertical_half") {
+            st.push(("minecraft:vertical_half", V::S(if top_half { "top" } else { "bottom" })));
+        }
+        if !st.is_empty() {
+            rid = c.set(rid, &st);
+        }
+        if let Some(x) = bx {
+            if !crate::game::bp::block::fits(x, face, c.name(c.get(side(pos, opposite_face(face))))) {
+                return None;
+            }
+        }
+    }
+    // 入れ物などのブロックエンティティ
+    if let Some(be) = new_block_entity(c, &n, rid, item_nbt, face) {
+        out.bes.push((pos, be));
+    }
+    if !can_stay(c, pos, rid) {
+        return None;
+    }
+    // ストラクチャーブロックは置いたときから save（BDS と同じ。game/structure_block.rs）
+    let rid = if crate::game::structure_block::is_name(&n) { state::set(&c.shared.blocks, rid, &[("structure_block_type", V::S("save"))]) } else { rid };
+    out.sets.push((pos, rid));
+    Some(out)
+}
+
+fn new_sign() -> Compound {
+    let side = || {
+        let mut t = Compound::new();
+        t.insert("SignTextColor", Value::Int(-16777216));
+        t.insert("IgnoreLighting", Value::Byte(0));
+        t.insert("HideGlowOutline", Value::Byte(0));
+        t.insert("PersistFormatting", Value::Byte(1));
+        t.insert("Text", Value::String(String::new()));
+        t.insert("TextOwner", Value::String(String::new()));
+        t
+    };
+    let mut c = Compound::new();
+    c.insert("id", Value::String("Sign".into()));
+    c.insert("IsWaxed", Value::Byte(0));
+    c.insert("FrontText", Value::Compound(side()));
+    c.insert("BackText", Value::Compound(side()));
+    c
+}
+
+/// 置いたときに作るブロックエンティティ（チェスト・樽・かまど・シュルカーボックス）。
+fn new_block_entity(_c: &Ctx, n: &str, _rid: u32, item_nbt: Option<&Compound>, face: u8) -> Option<Compound> {
+    // 銅のゴーレムの像: BDS 1.26.66 の BlockActorData（setblock で撮った）は
+    // {Actor {ActorIdentifier "minecraft:copper_golem<>", SaveData {}}, BlockEntityVersion 0, Pose 0（int）, id CopperGolemStatue}
+    if n.ends_with("copper_golem_statue") {
+        let mut actor = Compound::new();
+        actor.insert("ActorIdentifier", Value::String("minecraft:copper_golem<>".into()));
+        actor.insert("SaveData", Value::Compound(Compound::new()));
+        let mut be = Compound::new();
+        be.insert("Actor", Value::Compound(actor));
+        be.insert("BlockEntityVersion", Value::Int(0));
+        be.insert("Pose", Value::Int(0));
+        be.insert("id", Value::String("CopperGolemStatue".into()));
+        return Some(be);
+    }
+    if crate::game::structure_block::is_name(n) {
+        return Some(crate::game::structure_block::default_nbt([0; 3]));
+    }
+    let id = super::entity::be_id(n)?;
+    let mut be = Compound::new();
+    be.insert("id", Value::String(id.into()));
+    // シュルカーボックスは中身ごと（アイテムの tag の Items）
+    if let Some(Value::List(_, items)) = item_nbt.and_then(|t| t.get("Items")) {
+        be.insert("Items", Value::List(10, items.clone()));
+    } else if super::entity::container_size(id) > 0 {
+        be.insert("Items", Value::List(10, vec![]));
+    }
+    if id == "Chest" || id == "Barrel" || id == "ShulkerBox" {
+        be.insert("Findable", Value::Byte(0));
+    }
+    if id == "ShulkerBox" {
+        // 当てた面の向きに開く
+        be.insert("facing", Value::Byte(face as i8));
+    }
+    Some(be)
+}
+
+/// 樽・ディスペンサーの向き（dragonfly の calculateFace）。近くの上下からならその向き、ほかはプレイヤーの方。
+fn calculate_face(u: &UseOn, place: [i32; 3], dir: Dir) -> u8 {
+    let feet = [u.eye[0].floor() as i32, (u.eye[1] - 1.62).floor() as i32, u.eye[2].floor() as i32];
+    if (feet[0] - place[0]).abs() < 2 && (feet[2] - place[2]).abs() < 2 {
+        let y = u.eye[1];
+        if y - place[1] as f32 > 2.0 {
+            return 1;
+        } else if place[1] as f32 - y > 0.0 {
+            return 0;
+        }
+    }
+    dir.opposite().face()
+}
+
+/// ドアの蝶番を右にするか（dragonfly の doorHingeRight）
+fn door_hinge_right(c: &Ctx, pos: [i32; 3], facing: Dir) -> bool {
+    let (lc, ld) = hinge_side(c, side(pos, facing.left().face()));
+    let (rc, rd) = hinge_side(c, side(pos, facing.right().face()));
+    (ld && !rd) || rc > lc
+}
+
+fn hinge_side(c: &Ctx, p: [i32; 3]) -> (i32, bool) {
+    let mut solid = 0;
+    let mut door = false;
+    for q in [p, side(p, 1)] {
+        let b = c.get(q);
+        if is_door(c.name(b)) {
+            door = true;
+        }
+        if !c.opaque(b) {
+            continue;
+        }
+        if c.full(b) {
+            solid += 1;
+        }
+    }
+    (solid, door)
+}
+
+// ---- 支え ----
+
+const SOIL: &[&str] = &[
+    "grass_block", "dirt", "coarse_dirt", "podzol", "mycelium", "rooted_dirt", "moss_block", "pale_moss_block", "farmland", "mud", "muddy_mangrove_roots", "dirt_with_roots",
+];
+
+fn is_plant(n: &str) -> bool {
+    n.ends_with("_sapling")
+        || n.ends_with("_tulip")
+        || matches!(
+            n,
+            "dandelion" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "oxeye_daisy" | "cornflower" | "lily_of_the_valley" | "wither_rose" | "torchflower"
+                | "short_grass" | "fern" | "tall_grass" | "large_fern" | "sunflower" | "lilac" | "rose_bush" | "peony" | "pitcher_plant" | "dead_bush"
+                | "pink_petals" | "wildflowers" | "sweet_berry_bush" | "open_eyeblossom" | "closed_eyeblossom" | "short_dry_grass" | "tall_dry_grass" | "bush"
+                | "firefly_bush" | "azalea" | "flowering_azalea"
+        )
+}
+
+fn is_crop(n: &str) -> bool {
+    matches!(n, "wheat" | "carrots" | "potatoes" | "beetroot" | "melon_stem" | "pumpkin_stem" | "torchflower_crop" | "pitcher_crop")
+}
+
+/// 下の上面が固くなければならないもの
+fn needs_floor(n: &str) -> bool {
+    n.ends_with("_carpet")
+        || n == "carpet"
+        || n.ends_with("pressure_plate")
+        || n.ends_with("rail")
+        || n.ends_with("standing_sign")
+        || n == "standing_banner"
+        || matches!(n, "redstone_wire" | "unpowered_repeater" | "powered_repeater" | "unpowered_comparator" | "powered_comparator" | "snow_layer" | "cake" | "flower_pot")
+}
+
+/// その場所に、そのブロックがいられるか（支えがあるか）。
+pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
+    let n = c.name(rid);
+    if n.contains(':') {
+        // 行動パックの placement_filter（どれかの面の支えで合えば残る）
+        if let Some(x) = crate::game::bp::block::get(n).filter(|x| !x.filter.is_empty()) {
+            return crate::game::bp::block::stays(x, |f| c.name(c.get(side(p, opposite_face(f)))).to_string());
+        }
+    }
+    let below = side(p, 0);
+    if n == "portal" {
+        // ネザーゲート: 軸の両隣と上下が、ゲートか黒曜石でなければ消える（1 か所壊すと連鎖して全部消える）
+        let horiz: [u8; 2] = if c.s(rid, "portal_axis") == Some("z") { [2, 3] } else { [4, 5] };
+        return [0u8, 1, horiz[0], horiz[1]].iter().all(|&f| matches!(c.name(c.get(side(p, f))), "portal" | "obsidian"));
+    }
+    if is_door(n) {
+        if c.i(rid, "upper_block_bit") == Some(1) {
+            return is_door(c.name(c.get(below)));
+        }
+        return c.solid(below, 1);
+    }
+    if state::has(&c.shared.blocks, rid, "upper_block_bit") && c.i(rid, "upper_block_bit") == Some(1) {
+        // 2 マスの草花の上: 下に同じものがあればよい
+        return c.name(c.get(below)) == n;
+    }
+    if let Some(t) = c.s(rid, "torch_facing_direction") {
+        let f = match t {
+            "top" => 0u8,
+            "unknown" => return true,
+            o => match FACE_NAMES.iter().position(|x| *x == o) {
+                Some(i) => i as u8,
+                None => return true,
+            },
+        };
+        return c.solid(side(p, f), opposite_face(f));
+    }
+    if n == "ladder" || n.ends_with("wall_sign") || n == "wall_banner" || ((n.ends_with("_skull") || n.ends_with("_head")) && c.i(rid, "facing_direction").unwrap_or(1) > 1) {
+        let f = c.i(rid, "facing_direction").unwrap_or(2) as u8;
+        if f <= 1 {
+            return true;
+        }
+        let s = c.get(side(p, opposite_face(f)));
+        return !c.is_air(s);
+    }
+    if n == "frame" || n == "glow_frame" {
+        // 掛けてあるブロック（facing_direction の向きの裏）が無くなると落ちる
+        let f = c.i(rid, "facing_direction").unwrap_or(1).clamp(0, 5) as u8;
+        return !c.is_air(c.get(side(p, opposite_face(f))));
+    }
+    if n.ends_with("_button") {
+        let f = c.i(rid, "facing_direction").unwrap_or(1) as u8;
+        return !c.is_air(c.get(side(p, opposite_face(f.min(5)))));
+    }
+    if n == "lever" {
+        let v = c.s(rid, "lever_direction").unwrap_or("up_north_south");
+        let f = FACE_NAMES.iter().position(|x| v.starts_with(x)).unwrap_or(1) as u8;
+        return c.solid(side(p, opposite_face(f)), f);
+    }
+    if n.ends_with("hanging_sign") && c.i(rid, "hanging") == Some(1) {
+        return !c.is_air(c.get(side(p, 1)));
+    }
+    if n.ends_with("lantern") && c.i(rid, "hanging") == Some(1) {
+        let up = side(p, 1);
+        return c.solid(up, 0) || c.name(c.get(up)).ends_with("chain");
+    }
+    if n == "bed" {
+        return c.solid(below, 1);
+    }
+    if is_crop(n) {
+        return c.name(c.get(below)) == "farmland";
+    }
+    // 水の植物: 昆布は下が昆布か上の面が固いブロック、海草・シーピクルス・サンゴは上の面が固いブロック
+    if n == "kelp" {
+        return c.name(c.get(below)) == "kelp" || c.solid(below, 1);
+    }
+    if n == "seagrass" {
+        return match c.s(rid, "sea_grass_type") {
+            Some("double_top") => c.name(c.get(below)) == "seagrass",
+            _ => c.solid(below, 1),
+        };
+    }
+    if n == "sea_pickle" || ((n.ends_with("_coral") || n.ends_with("_coral_fan")) && !n.contains("block")) {
+        return c.solid(below, 1);
+    }
+    if n == "cactus" {
+        let b = c.name(c.get(below));
+        return b == "cactus" || b == "sand" || b == "red_sand";
+    }
+    if n == "nether_wart" {
+        return c.name(c.get(below)) == "soul_sand";
+    }
+    if n == "reeds" {
+        let b = c.name(c.get(below));
+        if b == "reeds" {
+            return true;
+        }
+        if !(SOIL.contains(&b) || b == "sand" || b == "red_sand" || b == "suspicious_sand") {
+            return false;
+        }
+        // 下のブロックの横に水
+        return [2u8, 3, 4, 5].iter().any(|&f| {
+            let w = c.name(c.get(side(below, f)));
+            w == "water" || w == "flowing_water"
+        });
+    }
+    if is_plant(n) {
+        let b = c.name(c.get(below));
+        return SOIL.contains(&b) || (n == "dead_bush" && (b.contains("sand") || b.contains("terracotta")));
+    }
+    if n.ends_with("_mushroom") && !n.contains("block") {
+        return c.solid(below, 1);
+    }
+    if needs_floor(n) {
+        return if n.ends_with("carpet") { !c.is_air(c.get(below)) } else { c.solid(below, 1) };
+    }
+    true
+}
+
+/// 片方が壊れたら一緒に消える、もう片方（ドア・2 マスの草花・ベッド）。
+pub fn other_half(c: &Ctx, p: [i32; 3], rid: u32) -> Option<[i32; 3]> {
+    let n = c.name(rid);
+    if let Some(u) = c.i(rid, "upper_block_bit") {
+        let q = if u == 1 { side(p, 0) } else { side(p, 1) };
+        return (c.name(c.get(q)) == n).then_some(q);
+    }
+    if n == "bed" {
+        let d = Dir::from_horizontal(c.i(rid, "direction").unwrap_or(0));
+        let head = c.i(rid, "head_piece_bit") == Some(1);
+        let q = side(p, if head { d.opposite().face() } else { d.face() });
+        return (c.name(c.get(q)) == "bed").then_some(q);
+    }
+    None
+}
+
+// ---- 隣に合わせて変わる形 ----
+
+fn stairs(c: &Ctx, rid: u32) -> Option<(Dir, bool)> {
+    let w = c.i(rid, "weirdo_direction")?;
+    Some((Dir::from_i(3 - w), c.i(rid, "upside_down_bit") == Some(1)))
+}
+
+fn stairs_corner(c: &Ctx, p: [i32; 3], rid: u32) -> &'static str {
+    let Some((facing, ud)) = stairs(c, rid) else { return "none" };
+    let n = c.name(rid);
+    let (left, right) = (facing.left(), facing.right());
+    let continued = |d: Dir| {
+        let b = c.get(side(p, d.face()));
+        stairs(c, b).is_some_and(|(f, u)| f == facing && u == ud) && c.name(b) == n
+    };
+    if let Some((ff, fu)) = stairs(c, c.get(side(p, facing.face()))) {
+        if fu == ud {
+            if ff == left && !continued(right) {
+                return "outer_left";
+            } else if ff == right && !continued(left) {
+                return "outer_right";
+            }
+        }
+    }
+    if let Some((bf, bu)) = stairs(c, c.get(side(p, facing.opposite().face()))) {
+        if bu == ud {
+            if bf == left && !continued(left) {
+                return "inner_left";
+            } else if bf == right && !continued(right) {
+                return "inner_right";
+            }
+        }
+    }
+    "none"
+}
+
+fn is_fence(n: &str) -> bool {
+    n.ends_with("_fence") || n == "fence"
+}
+fn is_wall(c: &Ctx, rid: u32) -> bool {
+    state::has(&c.shared.blocks, rid, "wall_post_bit")
+}
+fn is_thin(c: &Ctx, rid: u32) -> bool {
+    let n = c.name(rid);
+    state::has(&c.shared.blocks, rid, "minecraft:connection_north") && !is_fence(n) && !matches!(n, "fire" | "soul_fire" | "chorus_plant")
+}
+
+/// 柵・板ガラス・塀・階段・柵のゲートの、隣で決まる状態を計算し直す。
+pub fn derive(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
+    let blocks = &c.shared.blocks;
+    let n = c.name(rid);
+    if state::has(blocks, rid, "minecraft:corner") {
+        return c.set(rid, &[("minecraft:corner", V::S(stairs_corner(c, p, rid)))]);
+    }
+    let fence = is_fence(n);
+    let thin = !fence && is_thin(c, rid);
+    if fence || thin {
+        let wooden = n != "nether_brick_fence";
+        let mut ch: Vec<(&str, V)> = vec![];
+        for (k, f) in [("minecraft:connection_north", 2u8), ("minecraft:connection_east", 5), ("minecraft:connection_south", 3), ("minecraft:connection_west", 4)] {
+            let sp = side(p, f);
+            let sb = c.get(sp);
+            let sn = c.name(sb);
+            let on = if fence {
+                (is_fence(sn) && (sn != "nether_brick_fence") == wooden) || c.solid_rid(sb, opposite_face(f)) || sn.ends_with("fence_gate")
+            } else {
+                is_thin(c, sb) || is_wall(c, sb) || c.solid_rid(sb, opposite_face(f))
+            };
+            ch.push((k, V::B(on)));
+        }
+        return c.set(rid, &ch);
+    }
+    if is_wall(c, rid) {
+        return wall_state(c, p, rid);
+    }
+    if n.ends_with("fence_gate") {
+        let facing = Dir::from_name(c.s(rid, "minecraft:cardinal_direction").unwrap_or("north")).unwrap_or(Dir::N);
+        let l = side(p, facing.left().face());
+        let r = side(p, facing.right().face());
+        let low = is_wall(c, c.get(l)) || is_wall(c, c.get(r));
+        return c.set(rid, &[("in_wall_bit", V::B(low))]);
+    }
+    rid
+}
+
+/// 塀のつながりと柱（dragonfly の Wall.calculateConnections・calculatePost）。
+fn wall_state(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
+    let above_p = side(p, 1);
+    let above = c.get(above_p);
+    let boxes = c.shared.tables.boxes(above, c.shared.air);
+    let mut conn = [0u8; 4]; // north east south west: 0 none 1 short 2 tall
+    for (i, f) in [2u8, 5, 3, 4].into_iter().enumerate() {
+        let sb = c.get(side(p, f));
+        let mut on = c.solid_rid(sb, opposite_face(f));
+        if !on {
+            let sn = c.name(sb);
+            if is_wall(c, sb) || is_thin(c, sb) {
+                on = true;
+            } else if sn.ends_with("fence_gate") {
+                let gf = Dir::from_name(c.s(sb, "minecraft:cardinal_direction").unwrap_or("north")).unwrap_or(Dir::N);
+                on = face_axis(gf.face()) != face_axis(f);
+            }
+        }
+        if on {
+            conn[i] = 1;
+            for b in &boxes {
+                if b[1] != 0.0 {
+                    continue;
+                }
+                let xo = b[0] < 0.75 && b[3] > 0.25;
+                let zo = b[2] < 0.75 && b[5] > 0.25;
+                let tall = match f {
+                    2 => xo && b[5] > 0.75,
+                    5 => b[0] < 0.25 && zo,
+                    3 => xo && b[2] < 0.25,
+                    _ => b[3] > 0.75 && zo,
+                };
+                if tall {
+                    conn[i] = 2;
+                    break;
+                }
+            }
+        }
+    }
+    let an = c.name(above);
+    let mut post = false;
+    if an.ends_with("lantern") {
+        post = c.i(above, "hanging") != Some(1);
+    } else if an.ends_with("standing_sign") {
+        post = true;
+    } else if c.s(above, "torch_facing_direction") == Some("top") {
+        post = true;
+    } else if is_wall(c, above) {
+        post = c.i(above, "wall_post_bit") == Some(1);
+    } else if an.ends_with("trapdoor") && c.i(above, "open_bit") == Some(1) {
+        // 開いたトラップドアの向き（direction = |向き-3|）
+        let facing = Dir::from_i(3 - c.i(above, "direction").unwrap_or(0));
+        let idx = match facing {
+            Dir::N => 0,
+            Dir::E => 1,
+            Dir::S => 2,
+            Dir::W => 3,
+        };
+        post = conn[idx] != 0;
+    }
+    if !post {
+        let count = conn.iter().filter(|&&x| x != 0).count();
+        if count < 2 {
+            post = true;
+        } else if conn[0] != 0 && conn[2] != 0 {
+            post = conn[1] != 0 || conn[3] != 0;
+        } else if conn[1] != 0 && conn[3] != 0 {
+            post = conn[0] != 0 || conn[2] != 0;
+        } else {
+            post = true;
+        }
+    }
+    let t = |x: u8| match x {
+        0 => "none",
+        1 => "short",
+        _ => "tall",
+    };
+    c.set(
+        rid,
+        &[
+            ("wall_connection_type_north", V::S(t(conn[0]))),
+            ("wall_connection_type_east", V::S(t(conn[1]))),
+            ("wall_connection_type_south", V::S(t(conn[2]))),
+            ("wall_connection_type_west", V::S(t(conn[3]))),
+            ("wall_post_bit", V::B(post)),
+        ],
+    )
+}
+
+/// 壊れたあとに残るもの（水の中の植物は水、ほかは空気）
+pub fn left_after(c: &Ctx, rid: u32) -> u32 {
+    let n = c.name(rid);
+    if matches!(n, "kelp" | "seagrass") {
+        if let Some(w) = state::of(&c.shared.blocks, "minecraft:water", &[("liquid_depth", state::V::I(0))]) {
+            return w;
+        }
+    }
+    c.shared.air
+}

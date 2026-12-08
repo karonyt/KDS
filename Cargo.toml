@@ -1,0 +1,49 @@
+[package]
+name = "karo-server"
+version = "0.0.1"
+edition = "2024"
+description = "Karon Dedicated Server（KDS）: KaroEarth 向けの軽量な統合版サーバー"
+license = "MIT"
+
+[dependencies]
+aes = "0.9"
+sha1 = "0.11"
+libc = "0.2"
+base64 = "0.23.1"
+# zlib-rs: miniz_oxide より速い（小さいまとめの圧縮が多い。12/7 測定）
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+getrandom = "0.4.3"
+if-addrs = "0.15.0"
+md-5 = "0.10"
+p384 = "0.14"
+rsa = { version = "0.9", features = ["sha2"] }
+serde = "1"
+serde_json = "1.0.154"
+sha2 = "0.10"
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+ureq = "3.6.0"
+# GeyserMC Global API の WebSocket（src/java/skins.rs）。ureq が使っているものと同じ版・機能
+rustls = { version = "0.23.48", default-features = false, features = ["logging", "std", "tls12", "aws-lc-rs"] }
+webpki-roots = "1"
+mimalloc = { version = "0.1.52", default-features = false }
+rquickjs = { version = "0.15", features = ["loader"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# 急ぎの直し用（tools/deploy-test.sh を KARO_PROFILE=hotfix で）。変えた所だけ作り直すので速い。少しだけ遅い本体になる
+[profile.hotfix]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+# 担当の試験用: 最適化を軽くして速く・少ないメモリでビルドする（本番には使わない）
+[profile.quick]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 256
+incremental = true
+debug = 0

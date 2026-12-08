@@ -1,0 +1,31 @@
+# ハンターのスキルを 1 つずつ（戦士 E: 1,37,73,109,145,181）・オート発動。地上でゾンビ相手
+sleep 15
+cmd /gamerule sendcommandfeedback true
+cmd /gamerule dodaylightcycle false
+cmd /time set noon
+cmd /fill -6 50 15010 4 50 15022 stone
+cmd /summon zombie ~3 ~ ~
+cmd /summon zombie ~3 ~ ~1
+cmd /summon zombie ~3 ~ ~-1
+sleep 3
+ents
+cmd /scriptevent karoearth:skill 1
+sleep 3
+cmd /scriptevent karoearth:skill 2
+sleep 3
+cmd /scriptevent karoearth:skill 3
+sleep 3
+cmd /scriptevent karoearth:skill 4
+sleep 3
+cmd /scriptevent karoearth:skill 5
+sleep 3
+cmd /scriptevent karoearth:skill 6
+sleep 3
+cmd /scriptevent karoearth:skill 1
+sleep 2
+ents
+cmd /scriptevent karoearth:skill_auto on
+sleep 20
+cmd /scriptevent karoearth:skill_auto off
+sleep 3
+ents

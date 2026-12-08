@@ -1,0 +1,1180 @@
+//! モブの表（data/vanilla/<版>/mobs.json。tools/mobs-from-bp.py で BDS の behavior_packs から作る）と、ドロップ表を振る。
+//! 起動時に一度読んで型にし、JSON は捨てる。
+
+use crate::game::items::{Rng, Stack, Tables};
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// AI の型（振る舞いの組み合わせ。新しいモブは表の値と、この型のどれかで足せる）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Brain {
+    /// 近づいて殴る（ゾンビなど）
+    Melee,
+    /// 離れて撃つ（スケルトンなど）
+    Ranged,
+    /// 近づいて爆発（クリーパー）
+    Exploder,
+    /// 暗い所でだけ敵（クモ）
+    Spider,
+    /// 殴られるか目を見られたら怒る・テレポート（エンダーマン）
+    Enderman,
+    /// 歩き回る・殴られたら逃げる（動物）
+    Animal,
+    /// 立っている・見るだけ（村人など）
+    Idle,
+    /// 動かない（独自モブで歩く振る舞いが無いもの。look_at_player があれば見るだけ）
+    Still,
+    /// 乗り物（ボート・トロッコ。自分では動かない）
+    Vehicle,
+    /// 防具立て（考えない・歩かない。落ちるだけ。armor_stand.rs）
+    Stand,
+    /// 壁や柵に掛かる物（絵画・首ひもの結び目。動かない・落ちない。hanging.rs）
+    Hang,
+}
+
+/// 繁殖（BDS の minecraft:breedable）
+#[derive(Clone, Debug, Default)]
+pub struct Breed {
+    pub items: Vec<String>,
+    /// 一緒に子を作れる相手
+    pub with: Vec<String>,
+    /// 飼い慣らしてからでないと繁殖しない（馬・オオカミなど）
+    pub tame: bool,
+}
+
+/// 子供（minecraft:is_baby の群・minecraft:ageable）
+#[derive(Clone, Debug, Default)]
+pub struct BabyDef {
+    pub scale: f32,
+    /// 大人になるまでの秒
+    pub duration: i32,
+    /// 食べさせると育つ物と、育つ割合（0.1 = 残りの 10%）
+    pub feed: Vec<(String, f32)>,
+}
+
+/// 乗る（minecraft:rideable の席・操り方）
+#[derive(Clone, Debug, PartialEq)]
+pub enum Control {
+    /// 乗った人が動かす（馬・ラクダ: input_ground_controlled）
+    Ground,
+    /// その物を持っていると動かせる（ブタ: ニンジン付きの棒）
+    Item(String),
+    /// 乗るだけ（ラマなど）
+    None,
+    /// ボート・トロッコ
+    Vehicle,
+}
+
+#[derive(Clone, Debug)]
+pub struct RideDef {
+    pub seat: [f32; 3],
+    pub control: Control,
+    /// 鞍が要る
+    pub saddle: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VehicleKind {
+    Boat,
+    Minecart,
+}
+
+/// 村人の職業（Variant の値・取引の表・表示名）
+#[derive(Clone, Debug)]
+pub struct Profession {
+    pub variant: i32,
+    pub table: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct MobDef {
+    pub id: String,
+    pub category: String,
+    pub summonable: bool,
+    pub families: Vec<String>,
+    pub health: f32,
+    pub speed: f32,
+    pub width: f32,
+    pub height: f32,
+    pub attack: f32,
+    pub xp: (i32, i32),
+    pub burns: bool,
+    pub fire_immune: bool,
+    pub kb_resist: f32,
+    pub follow: f32,
+    pub stroll: f32,
+    pub panic: f32,
+    pub hostile: bool,
+    pub melee_speed: f32,
+    /// (矢の種類, 間隔の秒 min・max, 届く距離)
+    pub ranged: Option<(String, f32, f32, f32)>,
+    /// (強さ, 導火線の秒, ブロックを壊すか)
+    pub explode: Option<(f32, f32, bool)>,
+    pub swell: (f32, f32),
+    pub teleport: bool,
+    pub angry_speed: f32,
+    pub loot: Option<String>,
+    pub equipment: Option<String>,
+    /// 装備の落とす確率・拾う（gear.rs）
+    pub gear: Option<Box<super::gear::GearDef>>,
+    pub shear: Option<String>,
+    pub sheared_loot: Option<String>,
+    /// (アイテム, 間隔の秒 min・max)
+    pub lays: Option<(String, i32, i32)>,
+    pub color: Option<i32>,
+    pub avoid_water: bool,
+    pub brain: Brain,
+    pub undead: bool,
+    pub arthropod: bool,
+    // ---- ここから下は独自モブ（addon_entities.rs）のための値。バニラは既定の値 ----
+    /// 行動パックの独自モブなら、その番号（addon::Addons::entities）
+    pub custom: Option<u32>,
+    pub gravity: bool,
+    pub collide: bool,
+    /// 飛ぶ（can_fly か重力なし。道を探さずまっすぐ）
+    pub flies: bool,
+    pub climbs: bool,
+    pub scale: f32,
+    pub variant: i32,
+    pub mark_variant: i32,
+    pub skin_id: i32,
+    /// 殴る間隔（tick）
+    pub melee_cd: u32,
+    /// 自分からは狙わない（hurt_by_target の仕返しだけ）
+    pub retaliate: bool,
+    /// 見えている相手だけ狙う
+    pub must_see: bool,
+    /// 近くのプレイヤーを見る（Still のとき）
+    pub look: bool,
+    /// 出てきたときの体力（health の value）
+    pub init_health: f32,
+    pub hitboxes: Vec<crate::game::addon_entities::HitBox>,
+    pub sensors: Vec<crate::game::addon_entities::Sensor>,
+    pub on_attack: Option<String>,
+    pub timer: Option<crate::game::addon_entities::Timer>,
+    /// instant_despawn（すぐ消える）
+    pub despawn_now: bool,
+    pub breed: Option<Breed>,
+    pub baby: Option<BabyDef>,
+    /// 持っていると付いてくる物・速さの倍率
+    pub tempt: Option<(Vec<String>, f32)>,
+    pub ride: Option<RideDef>,
+    /// 飼い慣らす物と確率（オオカミの骨など）
+    pub tame: Option<(Vec<String>, f32)>,
+    pub professions: Vec<Profession>,
+    pub vehicle: Option<VehicleKind>,
+    /// 決まった振る舞いを持つ新しいモブ（newmob.rs。ウォーデン・ブリーズ・カエルなど）
+    pub special: super::newmob::Special,
+    /// 独自モブの部品（振る舞い・センサーなど。custom.rs・custom_ai.rs）。バニラは None
+    pub bpx: Option<Box<crate::game::bp::entity::X>>,
+}
+
+#[derive(Clone, Debug)]
+enum Cond {
+    KilledByPlayer,
+    Chance(f32),
+    ChanceLooting(f32, f32),
+    /// 難しさごとの割合（0 ピースフル〜3 ハード）
+    Difficulty([f32; 4]),
+    Regional(f32),
+    /// biome_has_tag（タグ, != なら true）。入れ物の場所のバイオーム
+    BiomeTag(String, bool),
+    /// 分からない条件（通らない）
+    Never,
+}
+
+#[derive(Clone, Debug)]
+enum Func {
+    Count(i32, i32),
+    Looting(i32, i32),
+    Smelt,
+    ColorData,
+    /// 耐久の傷みを最大の割合 (min, max) で（釣りのがらくた・宝）
+    Damage(f32, f32),
+    /// エンチャントテーブルと同じ付け方で（レベルの幅, 宝も出す）
+    EnchantLevels(i32, i32, bool),
+    /// ポーションの種類（set_potion の id → 統合版の meta）
+    Potion(u32),
+    /// set_data の幅（{min, max} なら振る）
+    DataRange(u32, u32),
+    /// enchant_randomly（付けられるエンチャントから 1 つ・レベルは 1〜最大。本はエンチャントの本に）
+    EnchantRandom,
+    EnchantGear(f32),
+    /// specific_enchants（(番号, 下, 上)）
+    Specific(Vec<(i32, i32, i32)>),
+    /// enchant_book_for_trading（候補 (番号, 下, 上) から 1 つ）
+    BookTrade(Vec<(i32, i32, i32)>),
+    /// random_aux_value / set_stew_effect / set_ominous_bottle_amplifier（meta を候補から）
+    Aux(Vec<u32>),
+    /// exploration_map（行き先）
+    ExploreMap(String),
+    Other,
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
+    Item(String, Vec<Func>),
+    Table(String),
+    Empty,
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    weight: u32,
+    /// 幸運で重みが変わる量（釣り: 重み + quality × 幸運。統合版の loot の quality）
+    quality: i32,
+    kind: Kind,
+    /// 項目の条件（通らなければ候補に入れない）
+    conds: Vec<Cond>,
+    /// 項目の中の pools（BDS の armor_set_*.json: 兜が出たら次の段で胸当て…）。選ばれたら続けて振る
+    sub: Vec<Pool>,
+}
+
+#[derive(Clone, Debug)]
+struct Pool {
+    rolls: (i32, i32),
+    conds: Vec<Cond>,
+    entries: Vec<Entry>,
+    /// tiers（装備の段）: 段の数を 1〜initial_range で選び、上の段へ bonus_chance で上がる
+    tiers: Option<(i32, i32, f32)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LootTable {
+    pools: Vec<Pool>,
+}
+
+/// 振るときの文脈。
+pub struct LootCtx {
+    pub killed_by_player: bool,
+    pub looting: i32,
+    pub on_fire: bool,
+    pub color: i32,
+    pub difficulty: i32,
+    /// 幸運（釣りの宝釣り＋幸運の効果）。entry の quality に掛ける
+    pub luck: i32,
+}
+
+pub struct MobTables {
+    pub defs: Vec<MobDef>,
+    /// 取引の表（表の道 → 中身。trade.rs が読む）
+    pub trades: HashMap<String, super::trade::TradeTable>,
+    pub by_id: HashMap<String, usize>,
+    loot: HashMap<String, LootTable>,
+    pub spawn: HashMap<String, super::spawn::Rules>,
+    /// 自然に湧かせるモブ（バニラは spawn::NATURAL、独自モブは行動パックに spawn_rules のあるもの）
+    pub natural: Vec<usize>,
+}
+
+const COLORS: [&str; 16] = [
+    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+];
+
+fn f(v: &Value, k: &str, d: f32) -> f32 {
+    v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(d)
+}
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(|x| x.as_str()).map(String::from)
+}
+
+fn range(v: &Value) -> (i32, i32) {
+    match v {
+        Value::Number(n) => {
+            let x = n.as_f64().unwrap_or(1.0) as i32;
+            (x, x)
+        }
+        Value::Object(_) => (f(v, "min", 0.0) as i32, f(v, "max", 0.0) as i32),
+        _ => (1, 1),
+    }
+}
+
+pub(super) fn parse_table(v: &Value) -> LootTable {
+    let mut pools = vec![];
+    for p in v.get("pools").and_then(|x| x.as_array()).into_iter().flatten() {
+        let conds = p
+            .get("conditions")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .map(parse_cond)
+            .collect();
+        let entries = p
+            .get("entries")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .map(|e| parse_entry(e))
+            .collect();
+        let tiers = p.get("tiers").map(|t| (f(t, "initial_range", 1.0) as i32, f(t, "bonus_rolls", 0.0) as i32, f(t, "bonus_chance", 0.0)));
+        pools.push(Pool { rolls: range(p.get("rolls").unwrap_or(&Value::Null)), conds, entries, tiers });
+    }
+    LootTable { pools }
+}
+
+/// 地域の難しさ（0〜1。random_regional_difficulty_chance の max_chance に掛ける・装備のエンチャント・拾えるか）。
+/// BDS 1.26.66 で、ゾンビ 400 体ずつ湧かせて防具（max 0.15）と手の物（max 0.05）の率を数えて決めた（12/8・gt-join gearstat）:
+///   やさしい 防具 0%・手 0% → 0 ／ ふつう 防具 8.4%（1612 体）・手 2.5% → 0.5 ／ むずかしい 防具 15.3% → 1。
+/// ワールドの時間（/time set 1600000 = 66 日目）でも 7.0% と変わらず、BDS はチャンクに InhabitedTime を保存しない
+/// （LevelDB のキーにも bedrock_server の文字列にも無い）ので、Java の式（住んだ時間・月・日数）は使わない。
+/// むずかしいの手の物だけは 2.7%（405 体）で 1 の 5% より少なかった（数が少なく確かめきれていない）
+pub fn regional(difficulty: i32) -> f32 {
+    match difficulty {
+        2 => 0.5,
+        3 => 1.0,
+        _ => 0.0,
+    }
+}
+
+fn parse_cond(c: &Value) -> Cond {
+    match c.get("condition").and_then(|x| x.as_str()).unwrap_or("").trim_start_matches("minecraft:") {
+                "killed_by_player" | "killed_by_player_or_pets" => Cond::KilledByPlayer,
+                "random_chance" => Cond::Chance(f(c, "chance", 1.0)),
+                "random_chance_with_looting" => Cond::ChanceLooting(f(c, "chance", 1.0), f(c, "looting_multiplier", 0.0)),
+                "random_difficulty_chance" => {
+                    let d = f(c, "default_chance", 1.0);
+                    Cond::Difficulty([f(c, "peaceful", d), f(c, "easy", d), f(c, "normal", d), f(c, "hard", d)])
+                }
+                "random_regional_difficulty_chance" => Cond::Regional(f(c, "max_chance", 0.0)),
+                "biome_has_tag" => Cond::BiomeTag(s(c, "tag").unwrap_or_default(), c.get("operator").and_then(|x| x.as_str()) == Some("!=")),
+                _ => Cond::Never,
+    }
+}
+
+fn ench_id(name: &str) -> Option<i32> {
+    let n = name.trim_start_matches("minecraft:");
+    crate::game::enchant::DEFS.iter().find(|d| d.name == n).map(|d| d.id)
+}
+
+fn parse_entry(e: &Value) -> Entry {
+                let weight = e.get("weight").and_then(|x| x.as_u64()).unwrap_or(1) as u32;
+                let kind = match e.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                    "item" => {
+                        let funcs = e
+                            .get("functions")
+                            .and_then(|x| x.as_array())
+                            .into_iter()
+                            .flatten()
+                            .map(|fu| match fu.get("function").and_then(|x| x.as_str()).unwrap_or("").trim_start_matches("minecraft:") {
+                                "set_count" => {
+                                    let (a, b) = range(fu.get("count").unwrap_or(&Value::Null));
+                                    Func::Count(a, b)
+                                }
+                                "looting_enchant" => {
+                                    let (a, b) = range(fu.get("count").unwrap_or(&Value::Null));
+                                    Func::Looting(a, b)
+                                }
+                                "furnace_smelt" => Func::Smelt,
+                                "set_data" => {
+                                    let (a, b) = range(fu.get("data").unwrap_or(&Value::Null));
+                                    Func::DataRange(a.max(0) as u32, b.max(a).max(0) as u32)
+                                }
+                                "enchant_randomly" => Func::EnchantRandom,
+                                // 湧いたモブの装備: chance × 地域の難しさで、レベル 5 + random(18 × 地域の難しさ)（Java の enchantSpawnedEquipment）
+                                "enchant_random_gear" => Func::EnchantGear(f(fu, "chance", 0.0)),
+                                "specific_enchants" => Func::Specific(
+                                    fu.get("enchants")
+                                        .and_then(|x| x.as_array())
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|en| match en {
+                                            Value::String(n) => ench_id(n).map(|i| (i, 1, 1)),
+                                            _ => {
+                                                let id = ench_id(en.get("id").and_then(|x| x.as_str()).unwrap_or(""))?;
+                                                let (a, b) = match en.get("level") {
+                                                    Some(Value::Array(l)) => (l.first().and_then(|x| x.as_i64()).unwrap_or(1) as i32, l.get(1).and_then(|x| x.as_i64()).unwrap_or(1) as i32),
+                                                    Some(v) => range(v),
+                                                    None => (1, 1),
+                                                };
+                                                Some((id, a, b.max(a)))
+                                            }
+                                        })
+                                        .collect(),
+                                ),
+                                "enchant_book_for_trading" => Func::BookTrade(
+                                    fu.get("enchantments")
+                                        .and_then(|x| x.as_array())
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|en| {
+                                            let id = ench_id(en.get("name").and_then(|x| x.as_str()).unwrap_or(""))?;
+                                            let a = en.get("min").and_then(|x| x.as_i64()).unwrap_or(1) as i32;
+                                            let b = en.get("max").and_then(|x| x.as_i64()).unwrap_or(a as i64) as i32;
+                                            Some((id, a, b.max(a)))
+                                        })
+                                        .collect(),
+                                ),
+                                "random_aux_value" => {
+                                    let (a, b) = range(fu.get("values").unwrap_or(&Value::Null));
+                                    Func::Aux((a.max(0)..=b.max(a).max(0)).map(|x| x as u32).collect())
+                                }
+                                "set_ominous_bottle_amplifier" => {
+                                    let (a, b) = range(fu.get("amplifier").unwrap_or(&Value::Null));
+                                    Func::Aux((a.max(0)..=b.max(a).max(0)).map(|x| x as u32).collect())
+                                }
+                                "set_stew_effect" => Func::Aux(fu.get("effects").and_then(|x| x.as_array()).into_iter().flatten().filter_map(|x| x.get("id").and_then(|i| i.as_u64()).map(|i| i as u32)).collect()),
+                                "exploration_map" => Func::ExploreMap(s(fu, "destination").unwrap_or_default()),
+                                "set_data_from_color_index" => Func::ColorData,
+                                "set_damage" => {
+                                    let d = fu.get("damage").unwrap_or(&Value::Null);
+                                    match d {
+                                        Value::Number(n) => {
+                                            let x = n.as_f64().unwrap_or(0.0) as f32;
+                                            Func::Damage(x, x)
+                                        }
+                                        _ => Func::Damage(f(d, "min", 0.0), f(d, "max", 0.0)),
+                                    }
+                                }
+                                "enchant_with_levels" => {
+                                    let (a, b) = range(fu.get("levels").unwrap_or(&Value::Null));
+                                    Func::EnchantLevels(a, b.max(a), fu.get("treasure").and_then(|x| x.as_bool()).unwrap_or(false))
+                                }
+                                "set_potion" => match potion_meta(fu.get("id").and_then(|x| x.as_str()).unwrap_or("")) {
+                                    Some(m) => Func::Potion(m),
+                                    None => Func::Other,
+                                },
+                                _ => Func::Other,
+                            })
+                            .collect();
+                        Kind::Item(s(e, "name").unwrap_or_default(), funcs)
+                    }
+                    "loot_table" => Kind::Table(s(e, "name").unwrap_or_default()),
+                    _ => Kind::Empty,
+                };
+                let quality = e.get("quality").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                let conds = e.get("conditions").and_then(|x| x.as_array()).into_iter().flatten().map(parse_cond).collect();
+                let sub = if e.get("pools").is_some() { parse_table(e).pools } else { vec![] };
+                Entry { weight, quality, kind, conds, sub }
+}
+
+/// set_potion の id → ポーションの meta（統合版の番号）
+fn potion_meta(id: &str) -> Option<u32> {
+    Some(match id.trim_start_matches("minecraft:") {
+        "water" => 0,
+        "mundane" => 1,
+        "thick" => 3,
+        "awkward" => 4,
+        "night_vision" => 5,
+        "invisibility" => 7,
+        "leaping" => 9,
+        "fire_resistance" => 12,
+        "swiftness" => 14,
+        "slowness" => 17,
+        "water_breathing" => 19,
+        "healing" => 21,
+        "harming" => 23,
+        "poison" => 25,
+        "regeneration" => 28,
+        "strength" => 31,
+        "weakness" => 34,
+        "turtle_master" => 37,
+        "slow_falling" => 40,
+        "wind_charged" => 43,
+        "weaving" => 44,
+        "oozing" => 45,
+        "infested" => 46,
+        _ => return None,
+    })
+}
+
+fn def_of(v: &Value) -> MobDef {
+    let id = s(v, "id").unwrap_or_default();
+    let families: Vec<String> = v.get("families").and_then(|x| x.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+    let ranged = v.get("ranged").map(|r| {
+        let iv = r.get("interval").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        let a = iv.first().and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+        let b = iv.get(1).and_then(|x| x.as_f64()).unwrap_or(a as f64) as f32;
+        (s(r, "projectile").unwrap_or_default(), a, b, f(r, "range", 15.0))
+    });
+    let explode = v.get("explode").map(|e| (f(e, "power", 3.0), f(e, "fuse", 1.5), e.get("griefing").and_then(|x| x.as_bool()).unwrap_or(true)));
+    let swell = v.get("swell").and_then(|x| x.as_array()).map(|a| (a[0].as_f64().unwrap_or(2.5) as f32, a[1].as_f64().unwrap_or(6.0) as f32)).unwrap_or((2.5, 6.0));
+    let xp = v.get("xp").and_then(|x| x.as_array()).map(|a| (a[0].as_i64().unwrap_or(0) as i32, a[1].as_i64().unwrap_or(0) as i32)).unwrap_or((0, 0));
+    let lays = v.get("lays").map(|l| (s(l, "item").unwrap_or_default(), f(l, "min", 300.0) as i32, f(l, "max", 600.0) as i32));
+    let hostile = v.get("hostile").and_then(|x| x.as_bool()).unwrap_or(false);
+    let melee = v.get("melee").and_then(|x| x.as_f64()).map(|x| x as f32);
+    let teleport = v.get("teleport").is_some();
+    let has = |n: &str| families.iter().any(|x| x == n);
+    let strs = |x: Option<&Value>| -> Vec<String> { x.and_then(|x| x.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
+    let breed = v.get("breed").map(|b| Breed { items: strs(b.get("items")), with: strs(b.get("with")), tame: b.get("tame").and_then(|x| x.as_bool()).unwrap_or(false) });
+    let baby = v.get("baby").map(|b| BabyDef {
+        scale: f(b, "scale", 0.5),
+        duration: f(b, "duration", 1200.0) as i32,
+        feed: b.get("feed").and_then(|x| x.as_array()).into_iter().flatten().filter_map(|x| Some((x.get(0)?.as_str()?.to_string(), x.get(1)?.as_f64()? as f32))).collect(),
+    });
+    let tempt = v.get("tempt").map(|t| (strs(t.get("items")), f(t, "speed", 1.0)));
+    let tame = v.get("tame").map(|t| (strs(t.get("items")), f(t, "chance", 1.0)));
+    let ride = v.get("ride").map(|r| {
+        let seat = r.get("seat").and_then(|x| x.as_array()).map(|a| [0, 1, 2].map(|i| a.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32)).unwrap_or([0.0, 1.0, 0.0]);
+        let c = s(r, "control").unwrap_or_default();
+        let control = match c.as_str() {
+            "ground" => Control::Ground,
+            "vehicle" => Control::Vehicle,
+            x if x.starts_with("item:") => Control::Item(x[5..].to_string()),
+            _ => Control::None,
+        };
+        RideDef { seat, control, saddle: r.get("saddle").and_then(|x| x.as_bool()).unwrap_or(false) }
+    });
+    let professions = v
+        .get("trades")
+        .and_then(|x| x.as_array())
+        .into_iter()
+        .flatten()
+        .map(|t| Profession { variant: f(t, "variant", 0.0) as i32, table: s(t, "table").unwrap_or_default(), name: s(t, "name").unwrap_or_default() })
+        .collect();
+    let vehicle = match v.get("vehicle").and_then(|x| x.as_str()) {
+        Some("boat") => Some(VehicleKind::Boat),
+        Some("minecart") => Some(VehicleKind::Minecart),
+        _ => None,
+    };
+    let brain = if vehicle.is_some() {
+        Brain::Vehicle
+    } else if id == "minecraft:armor_stand" {
+        Brain::Stand
+    } else if explode.is_some() && hostile {
+        Brain::Exploder
+    } else if teleport && id.ends_with("enderman") {
+        Brain::Enderman
+    } else if has("spider") || has("cavespider") {
+        Brain::Spider
+    } else if ranged.is_some() && hostile {
+        Brain::Ranged
+    } else if hostile && melee.is_some() {
+        Brain::Melee
+    } else if f(v, "panic", 0.0) > 0.0 && !has("villager") {
+        Brain::Animal
+    } else if f(v, "stroll", 0.0) > 0.0 && !has("villager") {
+        Brain::Animal
+    } else {
+        Brain::Idle
+    };
+    let mut d = MobDef {
+        category: s(v, "category").unwrap_or_default(),
+        summonable: v.get("summonable").and_then(|x| x.as_bool()).unwrap_or(false),
+        health: f(v, "health", 10.0),
+        speed: f(v, "speed", 0.25),
+        width: f(v, "width", 0.6),
+        height: f(v, "height", 1.8),
+        attack: f(v, "attack", 0.0),
+        xp,
+        burns: v.get("burns").and_then(|x| x.as_bool()).unwrap_or(false),
+        fire_immune: v.get("fire_immune").and_then(|x| x.as_bool()).unwrap_or(false),
+        kb_resist: f(v, "kb_resist", 0.0),
+        follow: f(v, "follow", 16.0),
+        stroll: f(v, "stroll", 0.0),
+        panic: f(v, "panic", 0.0),
+        hostile,
+        melee_speed: melee.unwrap_or(1.0),
+        ranged,
+        explode,
+        swell,
+        teleport,
+        angry_speed: f(v, "angry_speed", f(v, "speed", 0.25)),
+        loot: s(v, "loot"),
+        equipment: s(v, "equipment"),
+        gear: super::gear::parse_def(v),
+        shear: s(v, "shear"),
+        sheared_loot: s(v, "sheared_loot"),
+        lays,
+        color: v.get("color").and_then(|x| x.as_i64()).map(|x| x as i32),
+        avoid_water: v.get("avoid_water").and_then(|x| x.as_bool()).unwrap_or(false),
+        brain,
+        undead: has("undead"),
+        arthropod: has("arthropod"),
+        custom: None,
+        gravity: true,
+        collide: true,
+        flies: false,
+        climbs: has("spider") || has("cavespider"),
+        scale: 1.0,
+        variant: 0,
+        mark_variant: 0,
+        skin_id: 0,
+        melee_cd: 20,
+        retaliate: false,
+        must_see: true,
+        look: false,
+        init_health: f(v, "health", 10.0),
+        hitboxes: vec![],
+        sensors: vec![],
+        on_attack: None,
+        timer: None,
+        despawn_now: false,
+        breed,
+        baby,
+        tempt,
+        ride,
+        tame,
+        professions,
+        vehicle,
+        special: super::newmob::Special::of(&id),
+        bpx: None,
+        families,
+        id,
+    };
+    nether_end_fixes(&mut d);
+    super::newmob::fix_def(&mut d);
+    d
+}
+
+/// ネザー・エンドのモブの手直し（BDS の表は component_groups の切り替えで決まるものが多く、tools/mobs-from-bp.py の値だけでは動かない）。
+fn nether_end_fixes(d: &mut MobDef) {
+    match d.id.as_str() {
+        // ゾンビピグリン: 自分からは狙わず、殴られたら仕返し（hurt_by_target）
+        "minecraft:zombie_pigman" => {
+            d.brain = Brain::Melee;
+            d.retaliate = true;
+        }
+        // マグマキューブ: 中の大きさ（slime_medium: variant 2・体力 4・攻撃 4・1.04×1.02）で近づいて当たる
+        "minecraft:magma_cube" => {
+            d.brain = Brain::Melee;
+            d.melee_speed = 1.0;
+            d.variant = 2;
+            d.health = 4.0;
+            d.init_health = 4.0;
+            d.attack = 4.0;
+            d.width = 1.04;
+            d.height = 1.02;
+            d.speed = 0.66;
+            if d.loot.is_none() {
+                d.loot = Some("loot_tables/entities/magma_cube.json".into());
+            }
+            d.xp = (2, 2);
+        }
+        // ファントム: 飛んで人へ急降下して噛む（swoop_attack を「まっすぐ飛んで殴る」にした。phantom.rs が湧かせる）
+        "minecraft:phantom" => {
+            d.brain = Brain::Melee;
+            d.hostile = true;
+            d.flies = true;
+            d.gravity = false;
+            d.must_see = false;
+            d.speed = d.speed.max(0.3);
+            d.melee_speed = 1.0;
+        }
+        // ガスト: 飛んで火の玉（大）を撃つ
+        "minecraft:ghast" => {
+            d.flies = true;
+            d.gravity = false;
+            d.speed = d.speed.max(0.1);
+        }
+        // ブレイズ: 浮いて小さな火の玉（ranged_mode: 3〜5 秒・届く 48 だが狙うのは follow の 48 → 32 まで）
+        "minecraft:blaze" => {
+            d.flies = true;
+            d.gravity = false;
+            d.ranged = Some(("minecraft:small_fireball".into(), 3.0, 5.0, 16.0));
+            d.brain = Brain::Ranged;
+        }
+        // 襲撃のモブ（raid.rs）: BDS の表は component_groups で決まるので、型を当てる
+        // ラヴェジャー: 近づいて殴る
+        "minecraft:ravager" => {
+            d.brain = Brain::Melee;
+            d.melee_speed = 1.0;
+        }
+        // ヴェックス: 飛んで壁を抜け、近づいて殴る
+        "minecraft:vex" => {
+            d.brain = Brain::Melee;
+            d.flies = true;
+            d.gravity = false;
+            d.collide = false;
+            d.must_see = false;
+            d.melee_speed = 1.0;
+        }
+        // ウィッチ: ポーションを投げる（3 秒おき・10 ブロック）
+        "minecraft:witch" => {
+            d.brain = Brain::Ranged;
+            d.hostile = true;
+            d.ranged = Some(("minecraft:splash_potion".into(), 3.0, 3.0, 10.0));
+        }
+        // エヴォーカー: 牙かヴェックス（5 秒おき・12 ブロック）
+        "minecraft:evocation_illager" => {
+            d.brain = Brain::Ranged;
+            d.ranged = Some(("minecraft:evocation_fang".into(), 5.0, 5.0, 12.0));
+        }
+        // エンダードラゴン・エンドクリスタル: 動きは dragon.rs が持つ（重力なし）
+        "minecraft:ender_dragon" | "minecraft:ender_crystal" => {
+            d.gravity = false;
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn raw_json() -> Vec<u8> {
+    if let Some(bp) = crate::data::vanilla().bp_dir.as_ref() {
+        if let Some(dir) = bp.parent() {
+            if let Ok(b) = std::fs::read(dir.join("mobs.json")) {
+                return b;
+            }
+        }
+    }
+    include_bytes!("../../../data/vanilla/1.26.66/mobs.json").to_vec()
+}
+
+impl MobTables {
+    pub fn load() -> Self {
+        let v: Value = serde_json::from_slice(&raw_json()).expect("mobs.json");
+        let mut defs = vec![];
+        let mut by_id = HashMap::new();
+        if let Some(m) = v.get("mobs").and_then(|x| x.as_object()) {
+            for d in m.values() {
+                let d = def_of(d);
+                by_id.insert(d.id.clone(), defs.len());
+                defs.push(d);
+            }
+        }
+        // 古い mobs.json（付きのトロッコが無い）: トロッコの表を写して乗れないものにする
+        if let Some(&base) = by_id.get("minecraft:minecart") {
+            for n in ["minecraft:chest_minecart", "minecraft:hopper_minecart", "minecraft:tnt_minecart", "minecraft:command_block_minecart"] {
+                if !by_id.contains_key(n) {
+                    let mut d: MobDef = defs[base].clone();
+                    d.id = n.to_string();
+                    d.ride = None;
+                    by_id.insert(d.id.clone(), defs.len());
+                    defs.push(d);
+                }
+            }
+        }
+        // 絵画・首ひもの結び目（行動パックに定義が無い。hanging.rs が動かす）
+        if let Some(&base) = by_id.get("minecraft:armor_stand") {
+            for (n, w, h, summon) in [("minecraft:painting", 0.5, 0.5, false), ("minecraft:leash_knot", 0.375, 0.5, true)] {
+                if !by_id.contains_key(n) {
+                    let mut d: MobDef = defs[base].clone();
+                    d.id = n.to_string();
+                    d.brain = Brain::Hang;
+                    d.width = w;
+                    d.height = h;
+                    d.health = 1.0;
+                    d.init_health = 1.0;
+                    d.summonable = summon;
+                    d.gravity = false;
+                    d.collide = false;
+                    d.loot = None;
+                    d.families = vec![n.trim_start_matches("minecraft:").to_string()];
+                    d.category = String::new();
+                    by_id.insert(d.id.clone(), defs.len());
+                    defs.push(d);
+                }
+            }
+        }
+        // NPC（行動パックの npc.json に minecraft:health が無く mobs.json から落ちる。npc.rs）
+        if let Some(&base) = by_id.get("minecraft:armor_stand") {
+            if !by_id.contains_key(super::npc::ID) {
+                let d = super::npc::def(&defs[base]);
+                by_id.insert(d.id.clone(), defs.len());
+                defs.push(d);
+            }
+        }
+        let mut loot: HashMap<String, LootTable> = v.get("loot_tables").and_then(|x| x.as_object()).map(|m| m.iter().map(|(k, t)| (k.clone(), parse_table(t))).collect()).unwrap_or_default();
+        // mobs.json に入っていない表（大きさで変わるマグマキューブ・釣り）
+        // 釣り（fishing.rs。宝・がらくた・魚の 3 つの表を quality と幸運で選ぶ）
+        macro_rules! bp_loot {
+            ($p:literal) => {
+                ($p, include_str!(concat!("../../../data/vanilla/1.26.66/bp/", $p)))
+            };
+        }
+        for (path, text) in [
+            bp_loot!("loot_tables/entities/magma_cube.json"),
+            // 沼地のスケルトンを刈る（more.rs）
+            bp_loot!("loot_tables/entities/bogged_shear.json"),
+            bp_loot!("loot_tables/gameplay/fishing.json"),
+            bp_loot!("loot_tables/gameplay/fishing/fish.json"),
+            bp_loot!("loot_tables/gameplay/fishing/junk.json"),
+            bp_loot!("loot_tables/gameplay/fishing/treasure.json"),
+            bp_loot!("loot_tables/gameplay/jungle_fishing.json"),
+            bp_loot!("loot_tables/gameplay/fishing/jungle_fish.json"),
+            bp_loot!("loot_tables/gameplay/fishing/jungle_junk.json"),
+            // スニッファーの掘り出し物・トライアルスポナー/保管庫（newmob.rs・trial.rs）
+            bp_loot!("loot_tables/gameplay/entities/sniffer_seeds.json"),
+            bp_loot!("loot_tables/spawners/trial_chamber/key.json"),
+            bp_loot!("loot_tables/spawners/trial_chamber/consumables.json"),
+            bp_loot!("loot_tables/spawners/trial_chamber/items_to_drop_when_ominous.json"),
+            bp_loot!("loot_tables/spawners/ominous/trial_chamber/key.json"),
+            bp_loot!("loot_tables/spawners/ominous/trial_chamber/consumables.json"),
+            bp_loot!("loot_tables/chests/trial_chambers/reward.json"),
+            bp_loot!("loot_tables/chests/trial_chambers/reward_common.json"),
+            bp_loot!("loot_tables/chests/trial_chambers/reward_rare.json"),
+            bp_loot!("loot_tables/chests/trial_chambers/reward_unique.json"),
+            bp_loot!("loot_tables/chests/trial_chambers/reward_ominous.json"),
+            bp_loot!("loot_tables/chests/trial_chambers/reward_ominous_common.json"),
+            bp_loot!("loot_tables/chests/trial_chambers/reward_ominous_rare.json"),
+            bp_loot!("loot_tables/chests/trial_chambers/reward_ominous_unique.json"),
+        ] {
+            if !loot.contains_key(path) {
+                if let Ok(j) = serde_json::from_str::<Value>(text) {
+                    loot.insert(path.to_string(), parse_table(&j));
+                }
+            }
+        }
+        // 入れ物の宝の表（loot.rs）
+        for (path, text) in crate::game::loot::TABLES {
+            if !loot.contains_key(*path) {
+                if let Ok(j) = serde_json::from_str::<Value>(text) {
+                    loot.insert(path.to_string(), parse_table(&j));
+                }
+            }
+        }
+        let mut pack_trades: Vec<(String, Value)> = vec![];
+        let mut spawn: HashMap<String, super::spawn::Rules> = v.get("spawn_rules").and_then(|x| x.as_object()).map(|m| m.iter().map(|(k, r)| (k.clone(), super::spawn::Rules::parse(r))).collect()).unwrap_or_default();
+        // 行動パックの独自モブ（minecraft: の上書きは表を変えない。番号はバニラの後ろ）
+        if let Some(a) = crate::game::addon::get() {
+            for (i, e) in a.entities.iter().enumerate() {
+                if e.id.starts_with("minecraft:") {
+                    continue;
+                }
+                let d = super::custom::build(e, i as u32, &[]);
+                by_id.insert(d.id.clone(), defs.len());
+                defs.push(d);
+            }
+            for (path, j) in a.entity_loot.lock().unwrap().take().unwrap_or_default() {
+                if path.starts_with("trading/") {
+                    pack_trades.push((path, j));
+                } else {
+                    loot.insert(path, parse_table(&j));
+                }
+            }
+            // 行動パックの湧き方（バニラの上書きも）
+            for j in a.spawn_rules.lock().unwrap().take().unwrap_or_default() {
+                if let Some((id, r)) = super::spawn::Rules::from_bp(&j) {
+                    spawn.insert(id, r);
+                }
+            }
+        }
+        let mut natural: Vec<usize> = super::spawn::NATURAL.iter().filter_map(|n| by_id.get(*n).copied()).collect();
+        for (id, &i) in &by_id {
+            if defs[i].custom.is_some() && spawn.contains_key(id) && !natural.contains(&i) {
+                natural.push(i);
+            }
+        }
+        if natural.len() > super::spawn::NATURAL.len() {
+            eprintln!("モブ: 行動パックの湧き方 {} 種（{}）", natural.len() - super::spawn::NATURAL.len(), natural.iter().skip(super::spawn::NATURAL.len()).map(|&i| defs[i].id.as_str()).collect::<Vec<_>>().join("・"));
+        }
+        let mut trades: HashMap<String, super::trade::TradeTable> = v.get("trade_tables").and_then(|x| x.as_object()).map(|m| m.iter().map(|(k, t)| (k.clone(), super::trade::TradeTable::parse(t))).collect()).unwrap_or_default();
+        // 行動パックの取引の表（同じパスはパックが勝つ）
+        for (path, j) in pack_trades {
+            trades.insert(path, super::trade::TradeTable::parse(&j));
+        }
+        Self { defs, by_id, loot, spawn, trades, natural }
+    }
+
+    /// 名前から（minecraft: は無くてよい。villager は villager_v2 など BDS と同じ別名も）。
+    pub fn find(&self, name: &str) -> Option<usize> {
+        let n = name.to_ascii_lowercase();
+        let n = if n.contains(':') { n } else { format!("minecraft:{n}") };
+        let n = match n.as_str() {
+            "minecraft:villager" => "minecraft:villager_v2".to_string(),
+            "minecraft:zombie_villager" => "minecraft:zombie_villager_v2".to_string(),
+            "minecraft:zombified_piglin" => "minecraft:zombie_pigman".to_string(),
+            _ => n,
+        };
+        self.by_id.get(&n).copied()
+    }
+
+    pub fn has_loot(&self, path: &str) -> bool {
+        self.loot.contains_key(path)
+    }
+
+    /// ドロップ表を振る。
+    pub fn roll(&self, path: &str, ctx: &LootCtx, t: &Tables, rng: &mut Rng) -> Vec<Stack> {
+        let mut out = vec![];
+        self.roll_into(path, ctx, t, rng, &mut out, 0, None);
+        out
+    }
+
+    /// 入れ物の表を振る（biome_has_tag の条件に、入れ物の場所のバイオームのタグを使う）
+    pub fn roll_at(&self, path: &str, ctx: &LootCtx, t: &Tables, rng: &mut Rng, tags: Option<&[String]>) -> Vec<Stack> {
+        let mut out = vec![];
+        self.roll_into(path, ctx, t, rng, &mut out, 0, tags);
+        out
+    }
+
+    fn cond_ok(c: &Cond, ctx: &LootCtx, rng: &mut Rng, tags: Option<&[String]>) -> bool {
+        match c {
+            Cond::KilledByPlayer => ctx.killed_by_player,
+            Cond::Chance(x) => rng.f32() < *x,
+            Cond::ChanceLooting(x, m) => rng.f32() < x + m * ctx.looting as f32,
+            Cond::Difficulty(d) => rng.f32() < d[ctx.difficulty.clamp(0, 3) as usize],
+            Cond::Regional(x) => rng.f32() < x * regional(ctx.difficulty),
+            Cond::BiomeTag(tag, neg) => tags.is_some_and(|ts| ts.iter().any(|t| t == tag)) != *neg,
+            Cond::Never => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn roll_into(&self, path: &str, ctx: &LootCtx, t: &Tables, rng: &mut Rng, out: &mut Vec<Stack>, depth: u32, tags: Option<&[String]>) {
+        let Some(table) = self.loot.get(path) else { return };
+        if depth > 4 {
+            return;
+        }
+        self.roll_pools(&table.pools, ctx, t, rng, out, depth, tags);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn roll_pools(&self, pools: &[Pool], ctx: &LootCtx, t: &Tables, rng: &mut Rng, out: &mut Vec<Stack>, depth: u32, tags: Option<&[String]>) {
+        if depth > 8 {
+            return;
+        }
+        for p in pools {
+            let ok = p.conds.iter().all(|c| Self::cond_ok(c, ctx, rng, tags));
+            if !ok || p.entries.is_empty() {
+                continue;
+            }
+            if let Some((initial, bonus, chance)) = p.tiers {
+                // 段: 1〜initial、bonus 回まで bonus_chance で上がる
+                let mut tier = rng.range(1, initial.max(1));
+                for _ in 0..bonus {
+                    if rng.f32() < chance {
+                        tier += 1;
+                    }
+                }
+                if let Some(e) = p.entries.get((tier as usize).saturating_sub(1).min(p.entries.len() - 1)) {
+                    self.entry(e, ctx, t, rng, out, depth, tags);
+                }
+                continue;
+            }
+            let n = rng.range(p.rolls.0, p.rolls.1.max(p.rolls.0));
+            // 重み（幸運があれば 重み + quality × 幸運、0 より下は 0）
+            let weight = |e: &Entry| -> u32 { if ctx.luck == 0 { e.weight } else { (e.weight as i32 + e.quality * ctx.luck).max(0) as u32 } };
+            for _ in 0..n {
+                // 条件のある項目は、振るたびに通るものだけ候補にする
+                let cands: Vec<&Entry> = p.entries.iter().filter(|e| e.conds.iter().all(|c| Self::cond_ok(c, ctx, rng, tags))).collect();
+                let total: u32 = cands.iter().map(|e| weight(e)).sum();
+                if total == 0 {
+                    continue;
+                }
+                let mut x = (rng.next() % total as u64) as u32;
+                let mut pick = cands[0];
+                for e in cands {
+                    let w = weight(e);
+                    if x < w {
+                        pick = e;
+                        break;
+                    }
+                    x -= w;
+                }
+                self.entry(pick, ctx, t, rng, out, depth, tags);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn entry(&self, e: &Entry, ctx: &LootCtx, t: &Tables, rng: &mut Rng, out: &mut Vec<Stack>, depth: u32, tags: Option<&[String]>) {
+        self.entry_one(e, ctx, t, rng, out, depth, tags);
+        if !e.sub.is_empty() {
+            self.roll_pools(&e.sub, ctx, t, rng, out, depth + 1, tags);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn entry_one(&self, e: &Entry, ctx: &LootCtx, t: &Tables, rng: &mut Rng, out: &mut Vec<Stack>, depth: u32, tags: Option<&[String]>) {
+        match &e.kind {
+            Kind::Table(p) => self.roll_into(p, ctx, t, rng, out, depth + 1, tags),
+            Kind::Empty => {}
+            Kind::Item(name, funcs) => {
+                let mut name = name.clone();
+                let mut count = 1i32;
+                let mut meta = 0u32;
+                let mut damage: Option<f32> = None;
+                let mut ench: Option<(i32, bool)> = None;
+                // そのまま付けるエンチャント（番号, レベル）
+                let mut fixed: Vec<(i32, i32)> = vec![];
+                let mut random_ench = false;
+                let mut map_to: Option<&str> = None;
+                for fu in funcs {
+                    match *fu {
+                        Func::Count(a, b) => count = rng.range(a, b.max(a)),
+                        Func::Looting(a, b) => {
+                            if ctx.looting > 0 {
+                                count += rng.range(a, b.max(a)) * ctx.looting;
+                            }
+                        }
+                        Func::Smelt => {
+                            if ctx.on_fire {
+                                let cooked = format!("minecraft:cooked_{}", name.trim_start_matches("minecraft:"));
+                                if t.by_name(&cooked).is_some() {
+                                    name = cooked;
+                                }
+                            }
+                        }
+                        Func::ColorData => meta = ctx.color.clamp(0, 15) as u32,
+                        Func::Damage(a, b) => damage = Some(a + (b - a).max(0.0) * rng.f32()),
+                        Func::EnchantLevels(a, b, tr) => ench = Some((rng.range(a, b), tr)),
+                        Func::Potion(m) => meta = m,
+                        Func::DataRange(a, b) => meta = rng.range(a as i32, b as i32) as u32,
+                        Func::EnchantRandom => random_ench = true,
+                        Func::EnchantGear(c) => {
+                            let r = regional(ctx.difficulty);
+                            if rng.f32() < c * r {
+                                ench = Some((5 + rng.below((18.0 * r) as i32 + 1), false));
+                            }
+                        }
+                        Func::Specific(ref l) => {
+                            for &(id, a, b) in l {
+                                fixed.push((id, rng.range(a, b)));
+                            }
+                        }
+                        Func::BookTrade(ref l) => {
+                            if !l.is_empty() {
+                                let (id, a, b) = l[rng.below(l.len() as i32) as usize];
+                                fixed.push((id, rng.range(a, b)));
+                            }
+                        }
+                        Func::Aux(ref l) => {
+                            if !l.is_empty() {
+                                meta = l[rng.below(l.len() as i32) as usize];
+                            }
+                        }
+                        Func::ExploreMap(ref d) => map_to = Some(d.as_str()),
+                        Func::Other => {}
+                    }
+                }
+                // 1.26 で名前の変わった古い名前（釣りの表は古い名前のまま。BDS は読み替える）
+                match (name.as_str(), meta) {
+                    ("minecraft:fish", _) => name = "minecraft:cod".into(),
+                    ("minecraft:netherStar", _) => name = "minecraft:nether_star".into(),
+                    ("minecraft:clownfish", _) => name = "minecraft:tropical_fish".into(),
+                    ("minecraft:waterlily", _) => name = "minecraft:lily_pad".into(),
+                    ("minecraft:dye", 0) => (name, meta) = ("minecraft:ink_sac".into(), 0),
+                    ("minecraft:dye", 3) => (name, meta) = ("minecraft:cocoa_beans".into(), 0),
+                    _ => {}
+                }
+                if t.by_name(&name).is_none() {
+                    let alt = match name.as_str() {
+                        "minecraft:cod" => "minecraft:fish",
+                        "minecraft:tropical_fish" => "minecraft:clownfish",
+                        "minecraft:lily_pad" => "minecraft:waterlily",
+                        _ => "",
+                    };
+                    if !alt.is_empty() {
+                        name = alt.into();
+                    }
+                }
+                if count <= 0 {
+                    return;
+                }
+                // 1.26 では羊毛は色ごとの名前
+                if name == "minecraft:wool" {
+                    name = format!("minecraft:{}_wool", COLORS[meta as usize & 15]);
+                    meta = 0;
+                }
+                let Some(info) = t.by_name(&name) else { return };
+                let max = info.max_count.max(1) as i32;
+                let block_rid = t.item_block(&name, meta);
+                // 宝の地図: 白紙の地図に行き先の印（karo_map_dest）を付けて返す。箱の中身にするとき（loot::fill）に、行き先を探した地図に替える。
+                // 替えられないとき（印が残ったまま）は白紙の地図のまま
+                if let Some(d) = map_to {
+                    if let Some(m) = t.by_name("minecraft:empty_map") {
+                        let nbt = crate::proto::nbt::Compound::new().with("karo_map_dest", crate::proto::nbt::Value::String(d.to_string()));
+                        out.push(Stack { id: m.id, meta: 0, count: 1, block_rid: 0, nbt: Some(nbt), stack_id: 0 });
+                    }
+                    return;
+                }
+                // 耐久の傷み・エンチャント（1 個ずつの物）
+                if damage.is_some() || ench.is_some() || random_ench || !fixed.is_empty() {
+                    let mut st = Stack { id: info.id, meta, count: 1, block_rid, nbt: None, stack_id: 0 };
+                    if let Some(f) = damage {
+                        let d = (info.durability as f32 * f.clamp(0.0, 1.0)) as i32;
+                        if info.durability > 0 && d > 0 {
+                            crate::game::enchant::set_damage(&mut st, d.min(info.durability - 1));
+                        }
+                    }
+                    if let Some((lv, treasure)) = ench {
+                        st = crate::game::enchant::enchant_with_levels(t, &st, lv, treasure, rng);
+                    }
+                    if random_ench {
+                        // 付けられるもの（本は全部）から 1 つ。レベルは 1〜最大
+                        let book = name == "minecraft:book";
+                        let cat = crate::game::enchant::category(t, st.id);
+                        let c: Vec<&crate::game::enchant::Def> = crate::game::enchant::DEFS.iter().filter(|d| book || d.items & cat != 0).collect();
+                        if !c.is_empty() {
+                            let d = c[rng.below(c.len() as i32) as usize];
+                            fixed.push((d.id, rng.range(1, d.max)));
+                        }
+                    }
+                    if !fixed.is_empty() {
+                        let mut l = crate::game::enchant::list(&st);
+                        l.extend(fixed.iter().copied());
+                        st = crate::game::enchant::apply_table(t, &st, &l);
+                    }
+                    out.push(st);
+                    return;
+                }
+                while count > 0 {
+                    let c = count.min(max);
+                    out.push(Stack { id: info.id, meta, count: c as u8, block_rid, nbt: None, stack_id: 0 });
+                    count -= c;
+                }
+            }
+        }
+    }
+
+    /// 表で使うアイテムの名前のうち、アイテムの一覧に無いもの（起動時の点検用）。
+    pub fn unknown_items(&self, t: &Tables) -> Vec<String> {
+        let mut v = vec![];
+        for table in self.loot.values() {
+            for p in &table.pools {
+                for e in &p.entries {
+                    if let Kind::Item(n, _) = &e.kind {
+                        if n != "minecraft:wool" && t.by_name(n).is_none() && !v.contains(n) {
+                            v.push(n.clone());
+                        }
+                    }
+                }
+            }
+        }
+        v
+    }
+}
+
+/// SetLastHurtBy などに使う ActorType（番号の下 8 ビットは AvailableActorIdentifiers の rid、上は種類の印）。
+/// BDS 1.26.66 で撮った値: ゾンビ 0x30B20・ハスク 0x30B2F・スケルトン 0x110B22・ウィザースケルトン 0x110B30・ヴィンディケーター 0xB39・独自モブ 0x100。
+/// 印は種類の家族から: スケルトン 0x110B00・ゾンビ（アンデッド）0x30B00・アンデッド 0x10B00・節足動物 0x40B00・敵 0xB00・
+/// 飼える動物 0x5300・動物 0x1300・水の動物 0x2300・ほか 0x100（Mob）。プレイヤーは 0x13F。
+pub fn actor_type(id: &str) -> i32 {
+    if id == "minecraft:player" {
+        return 0x13f;
+    }
+    if !id.starts_with("minecraft:") {
+        return 0x100;
+    }
+    static RID: std::sync::OnceLock<std::collections::HashMap<String, i32>> = std::sync::OnceLock::new();
+    let rids = RID.get_or_init(|| {
+        use crate::proto::nbt::{Enc, Value};
+        let mut m = std::collections::HashMap::new();
+        let base = crate::data::vanilla().bds.get(&119).map(|b| b.to_vec()).unwrap_or_default();
+        if let Ok(root) = crate::proto::nbt::read_compound(&mut crate::proto::io::Reader::new(&base), Enc::Network) {
+            if let Some(Value::List(_, list)) = root.get("idlist") {
+                for v in list {
+                    if let Value::Compound(c) = v {
+                        if let (Some(i), Some(r)) = (c.str("id"), c.int("rid")) {
+                            m.insert(i.to_string(), r as i32);
+                        }
+                    }
+                }
+            }
+        }
+        m
+    });
+    let low = rids.get(id).copied().unwrap_or(0) & 0xff;
+    let t = super::tables();
+    let Some(d) = t.find(id).map(|i| &t.defs[i]) else { return 0x100 | low };
+    let fam = |f: &str| d.families.iter().any(|x| x == f);
+    let flags = if fam("skeleton") {
+        0x110b00
+    } else if d.undead && fam("zombie") {
+        0x30b00
+    } else if d.undead {
+        0x10b00
+    } else if d.arthropod && (d.hostile || fam("monster")) {
+        0x40b00
+    } else if d.hostile || fam("monster") {
+        0xb00
+    } else if matches!(id, "minecraft:wolf" | "minecraft:cat" | "minecraft:parrot" | "minecraft:ocelot") {
+        0x5300
+    } else if fam("fish") || matches!(id, "minecraft:squid" | "minecraft:glow_squid" | "minecraft:dolphin") {
+        0x2300
+    } else if fam("animal") || d.category == "creature" {
+        0x1300
+    } else {
+        0x100
+    };
+    flags | low
+}

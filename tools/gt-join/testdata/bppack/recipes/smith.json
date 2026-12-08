@@ -1,0 +1,2 @@
+{"format_version":"1.20.10","minecraft:recipe_smithing_transform":{"description":{"identifier":"t:smith_pick"},"tags":["smithing_table"],
+ "template":"minecraft:netherite_upgrade_smithing_template","base":"t:pick","addition":"minecraft:iron_ingot","result":"t:pick2"}}

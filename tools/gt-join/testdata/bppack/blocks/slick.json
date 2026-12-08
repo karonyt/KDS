@@ -1,0 +1,2 @@
+{"format_version":"1.21.40","minecraft:block":{"description":{"identifier":"t:slick","menu_category":{"category":"construction"}},
+ "components":{"minecraft:geometry":"minecraft:geometry.full_block","minecraft:material_instances":{"*":{"texture":"ice"}},"minecraft:friction":0.02}}}

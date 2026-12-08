@@ -1,0 +1,2 @@
+{"format_version":"1.21.40","minecraft:item":{"description":{"identifier":"t:placer","menu_category":{"category":"items"}},
+ "components":{"minecraft:entity_placer":{"entity":"t:prey","use_on":["minecraft:stone"]}}}}

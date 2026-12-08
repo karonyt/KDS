@@ -1,0 +1,1530 @@
+//! プレイヤーの持ち物をサーバーで持つ（BDS の server_authoritative_inventory と同じ）。
+//! ItemStackRequest の取る・置く・入れ替え・捨てる・消す・クリエイティブ・クラフトを処理して返事をする。
+//! 作りは dragonfly の session/handler_item_stack_request.go（MIT）にならう。
+
+use super::items::{Stack, Tables};
+use crate::proto::io::{Reader, Result, Writer};
+use crate::proto::nbt::{Compound, Value};
+use std::collections::HashMap;
+
+/// 入れ物の番号（protocol/container.go）
+pub mod cid {
+    pub const ARMOR: u8 = 6;
+    pub const LEVEL_ENTITY: u8 = 7;
+    pub const COMBINED: u8 = 12;
+    pub const CRAFTING_INPUT: u8 = 13;
+    pub const HOTBAR: u8 = 28;
+    pub const INVENTORY: u8 = 29;
+    pub const SHULKER: u8 = 30;
+    pub const OFFHAND: u8 = 34;
+    pub const BARREL: u8 = 58;
+    /// クラフターの 3×3
+    pub const CRAFTER: u8 = 62;
+    pub const CURSOR: u8 = 59;
+    pub const CREATED_OUTPUT: u8 = 60;
+    pub const FURNACE_FUEL: u8 = 24;
+    pub const FURNACE_INGREDIENT: u8 = 25;
+    pub const FURNACE_RESULT: u8 = 26;
+    pub const BLAST_FURNACE_INGREDIENT: u8 = 45;
+    pub const SMOKER_INGREDIENT: u8 = 46;
+    pub const ANVIL_INPUT: u8 = 0;
+    pub const ANVIL_MATERIAL: u8 = 1;
+    pub const SMITHING_INPUT: u8 = 3;
+    pub const SMITHING_MATERIAL: u8 = 4;
+    pub const BREWING_INPUT: u8 = 9;
+    pub const BREWING_RESULT: u8 = 10;
+    pub const BREWING_FUEL: u8 = 11;
+    pub const ENCHANTING_INPUT: u8 = 22;
+    pub const ENCHANTING_MATERIAL: u8 = 23;
+    pub const LOOM_INPUT: u8 = 41;
+    pub const LOOM_DYE: u8 = 42;
+    pub const LOOM_MATERIAL: u8 = 43;
+    pub const GRINDSTONE_INPUT: u8 = 50;
+    pub const GRINDSTONE_ADDITIONAL: u8 = 51;
+    pub const STONECUTTER_INPUT: u8 = 53;
+    pub const CARTOGRAPHY_INPUT: u8 = 55;
+    pub const BEACON_PAYMENT: u8 = 8;
+    pub const CARTOGRAPHY_ADDITIONAL: u8 = 56;
+    pub const SMITHING_TEMPLATE: u8 = 61;
+}
+
+/// UI の窓（124）の中の場所（dragonfly の session/handler_*.go）
+pub mod ui_slot {
+    pub const ANVIL_INPUT: usize = 1;
+    pub const ANVIL_MATERIAL: usize = 2;
+    pub const STONECUTTER_INPUT: usize = 3;
+    pub const CARTOGRAPHY_INPUT: usize = 12;
+    pub const BEACON_PAYMENT: usize = 27;
+    pub const CARTOGRAPHY_ADDITIONAL: usize = 13;
+    pub const LOOM_INPUT: usize = 9;
+    pub const LOOM_DYE: usize = 10;
+    pub const LOOM_MATERIAL: usize = 11;
+    pub const ENCHANTING_INPUT: usize = 14;
+    pub const ENCHANTING_LAPIS: usize = 15;
+    pub const GRINDSTONE_INPUT: usize = 16;
+    pub const GRINDSTONE_ADDITIONAL: usize = 17;
+    pub const SMITHING_INPUT: usize = 51;
+    pub const SMITHING_MATERIAL: usize = 52;
+    pub const SMITHING_TEMPLATE: usize = 53;
+}
+
+/// 開いている作業ブロック（ContainerOpen の種類。gophertunnel protocol/container.go）
+pub mod station {
+    pub const WORKBENCH: u8 = 1;
+    pub const BEACON: u8 = 13;
+    pub const ENCHANTMENT: u8 = 3;
+    pub const BREWING_STAND: u8 = 4;
+    pub const ANVIL: u8 = 5;
+    pub const LOOM: u8 = 24;
+    pub const GRINDSTONE: u8 = 26;
+    pub const STONECUTTER: u8 = 29;
+    pub const CARTOGRAPHY: u8 = 30;
+    pub const SMITHING_TABLE: u8 = 33;
+}
+
+/// 作業ブロックの文脈（入れる物）と結果（出す物）。セッションが作って handle_at に渡す。
+#[derive(Default)]
+pub struct StationCtx {
+    /// 開いている作業ブロックの種類（station::*。0 = なし）
+    pub kind: u8,
+    /// 経験値のレベル
+    pub level: i32,
+    /// エンチャントテーブルで見せた候補（番号・必要レベル・エンチャント）
+    pub enchant: Vec<(u32, i32, Vec<(i32, i32)>)>,
+    // ---- 結果 ----
+    /// 使った経験値のレベル
+    pub levels_used: i32,
+    /// 出た経験値（砥石）
+    pub xp_out: i32,
+    /// 金床を使った（12% で傷む）
+    pub anvil_used: bool,
+    /// エンチャントした（種を変える）
+    pub enchanted: bool,
+    /// ビーコンに払った（主・副の効果）。呼んだ側が beacon::pay でブロックへ書く
+    pub beacon: Option<(i32, i32)>,
+    /// 通ったクラフト（レシピ・回数）。スクリプトの playerCraftRecipe
+    pub crafted: Vec<(u32, u8)>,
+    /// カーソルに掴んだ（true）・カーソルから置いた（false）物。スクリプトの playerCursorItemGrab/Release
+    pub cursor: Vec<(bool, Stack)>,
+}
+
+/// apply の中で場所を書き換える関数の形
+type SetC<'a> = dyn Fn(&mut PlayerInventory, u8, Inv, usize, Option<Stack>, &mut Vec<Change>) + 'a;
+
+/// 窓の番号（InventoryContent）
+pub mod window {
+    pub const INVENTORY: u32 = 0;
+    pub const OFFHAND: u32 = 119;
+    pub const ARMOUR: u32 = 120;
+    pub const UI: u32 = 124;
+}
+
+/// UI の窓の場所
+pub const CRAFT_RESULT: usize = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Inv {
+    Main,
+    Armor,
+    Offhand,
+    Ui,
+    /// 開いている入れ物（チェストなど）
+    Opened,
+    /// バンドルの中（入れ物 63 + bundle_id。bundle.rs）
+    Bundle(u32),
+    /// エンダーチェストの中身（27 か所。開いている間は opened に写して窓で見せ、閉じるときに戻す。blocks/mod.rs の open_ender）
+    Ender,
+}
+
+/// クラフトの材料を確かめる（バニラ・行動パックのレシピ共通）。
+/// - 使った物（Consume）は、どれもレシピの材料のどれかに当たること（名前と meta。meta の無い材料・耐久のある物は meta を見ない）。
+/// - item_tag（minecraft:planks など）と特別な材料は、タグの中身の表を持たないので何でも通す。
+/// - 使った数の合計が、材料の数の合計 × 回数 以上であること（空きの材料は数えない）。
+pub fn check_ingredients(t: &Tables, r: &super::items::Recipe, times: u8, consumed: &[(i16, u32, u32)]) -> std::result::Result<(), String> {
+    use super::items::Descriptor;
+    let need: u32 = r.inputs.iter().filter(|(d, _)| !matches!(d, Descriptor::Any)).map(|(_, c)| (*c).max(1)).sum::<u32>() * times as u32;
+    let got: u32 = consumed.iter().map(|c| c.2).sum();
+    if got < need {
+        return Err(format!("レシピ {} の材料が足りない（{got}/{need}）", r.id));
+    }
+    for (id, meta, _) in consumed {
+        let name = t.name(*id);
+        let ok = r.inputs.iter().any(|(d, _)| match d {
+            // 名前に値が付いている材料（石切台の minecraft:stone:0・矢の minecraft:lingering_potion:16 など。recipes.json では値はいつも MetadataValue と同じ）は、
+            // 名前の部分が同じで、値が持ち物の物の meta と同じこと（耐久のある物は meta を見ない）
+            Descriptor::Item { name: n, meta: m } => (n == name || n.rsplit_once(':').is_some_and(|(b, v)| b == name && v.parse::<u32>().is_ok_and(|v| v == *meta || t.info(*id).is_some_and(|i| i.durability > 0)))) && m.is_none_or(|m| m == *meta || t.info(*id).is_some_and(|i| i.durability > 0)),
+            Descriptor::Tag(_) | Descriptor::Other => true,
+            Descriptor::Any => false,
+        });
+        if !ok {
+            return Err(format!("レシピ {} の材料ではない物（{name}:{meta}）を使った", r.id));
+        }
+    }
+    Ok(())
+}
+
+pub fn inv_of(container: u8) -> Option<Inv> {
+    use cid::*;
+    Some(match container {
+        HOTBAR | INVENTORY | COMBINED => Inv::Main,
+        ARMOR => Inv::Armor,
+        OFFHAND => Inv::Offhand,
+        CURSOR | CRAFTING_INPUT | CREATED_OUTPUT => Inv::Ui,
+        LEVEL_ENTITY | SHULKER | BARREL | CRAFTER => Inv::Opened,
+        // 醸造台（材料 0・瓶 1〜3・燃料 4）はブロックエンティティ
+        BREWING_INPUT | BREWING_RESULT | BREWING_FUEL => Inv::Opened,
+        // かまど（燃料・材料・できた物）・溶鉱炉・燻製器の材料
+        FURNACE_FUEL | FURNACE_INGREDIENT | FURNACE_RESULT | BLAST_FURNACE_INGREDIENT | SMOKER_INGREDIENT => Inv::Opened,
+        // 作業台・金床などの UI の入力は UI の窓にある
+        0..=5 | 8 | 22..=27 | 31..=33 | 35..=57 | 61 => Inv::Ui,
+        _ => return None,
+    })
+}
+
+/// 馬の鞍・鎧の入れ物（ContainerHorseEquip）
+pub const HORSE_EQUIP: u8 = 27;
+
+pub struct PlayerInventory {
+    /// 要求を断った（呼んだ側が持ち物を送り直す）
+    pub rejected: bool,
+    /// 最後の要求で作った物（終わると CRAFT_RESULT は空にする。Java の窓の見本が読む: java/station.rs）
+    pub last_created: Option<Stack>,
+    /// 馬の持ち物を開いている（HorseEquip を opened の 0 番へ）
+    pub horse: bool,
+    pub main: Vec<Option<Stack>>,
+    pub armor: Vec<Option<Stack>>,
+    pub offhand: Vec<Option<Stack>>,
+    pub ui: Vec<Option<Stack>>,
+    pub opened: Option<Vec<Option<Stack>>>,
+    /// エンダーチェストの中身（保存は EnderChestInventory。BDS と同じ名前）
+    pub ender: Vec<Option<Stack>>,
+    /// opened がエンダーチェスト（閉じるときに ender へ戻す）
+    pub ender_open: bool,
+    pub held_slot: u8,
+    next_id: i32,
+    /// 前の要求で変えた場所（要求の番号 → (入れ物, 場所) → 新しい番号）。クライアントは負の番号で前の要求を指す
+    changes: HashMap<i32, HashMap<(Inv, u8), i32>>,
+    change_order: Vec<i32>,
+    /// 中身が変わったバンドル（番号）。呼んだ側が窓 125 で送る
+    pub bundle_dirty: Vec<u32>,
+    /// 次の bundle_sync で、全部のバンドルの中身を送る（入ったとき・送り直したとき）
+    pub bundle_resend_all: bool,
+    /// 要求の途中で、指されたバンドルが見つからなかった（自分の中へ入れたなど）
+    bundle_missing: bool,
+    /// 中身をクライアントへ送ったバンドル
+    bundle_known: std::collections::HashSet<u32>,
+}
+
+impl Default for PlayerInventory {
+    fn default() -> Self {
+        Self {
+            rejected: false,
+            last_created: None,
+            horse: false,
+            main: vec![None; 36],
+            armor: vec![None; 4],
+            offhand: vec![None; 1],
+            ui: vec![None; 54],
+            opened: None,
+            ender: vec![None; 27],
+            ender_open: false,
+            held_slot: 0,
+            next_id: 1,
+            changes: HashMap::new(),
+            change_order: vec![],
+            bundle_dirty: vec![],
+            bundle_resend_all: false,
+            bundle_missing: false,
+            bundle_known: Default::default(),
+        }
+    }
+}
+
+/// ItemStackRequest の 1 つの動き
+#[derive(Debug, Clone)]
+pub struct Slot {
+    pub container: u8,
+    /// 入れ物 63（Dynamic）のときの番号（バンドルの bundle_id）
+    pub dyn_id: Option<u32>,
+    pub slot: u8,
+    pub stack_id: i32,
+}
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Take { count: u8, src: Slot, dst: Slot },
+    Place { count: u8, src: Slot, dst: Slot },
+    Swap { src: Slot, dst: Slot },
+    Drop { count: u8, src: Slot, randomly: bool },
+    Destroy { count: u8, src: Slot },
+    Consume { count: u8, src: Slot },
+    Create { slot: u8 },
+    MineBlock { hotbar: i32, durability: i32, stack_id: i32 },
+    CraftRecipe { recipe: u32, times: u8 },
+    AutoCraft { recipe: u32, times: u8 },
+    CraftCreative { creative: u32, times: u8 },
+    /// 金床・地図製作台（名前は要求の filter 文字列）
+    CraftOptional { recipe: u32, filter: i32 },
+    CraftGrindstone,
+    CraftLoom { pattern: String },
+    /// ビーコンの支払い（主・副の効果の番号）
+    BeaconPayment { primary: i32, secondary: i32 },
+    ResultsDeprecated,
+    Other(u8),
+}
+
+pub struct Request {
+    pub id: i32,
+    pub actions: Vec<Action>,
+    /// 名前などの文字列（金床の名前）
+    pub filters: Vec<String>,
+}
+
+fn read_slot(r: &mut Reader) -> Result<Slot> {
+    let container = r.u8()?;
+    let dyn_id = if r.bool()? { Some(r.u32()?) } else { None };
+    let slot = r.u8()?;
+    let stack_id = r.i32()?;
+    Ok(Slot { container, dyn_id, slot, stack_id })
+}
+
+fn skip_descriptor_count(r: &mut Reader) -> Result<()> {
+    let variant = r.varu32()?;
+    if variant == 0 {
+        r.vari32()?;
+    } else {
+        let kind = r.string()?;
+        match kind.as_str() {
+            "name" => {
+                r.string()?;
+                r.vari32()?;
+            }
+            _ => {
+                r.string()?;
+                r.vari32()?;
+            }
+        }
+    }
+    r.vari32()?;
+    Ok(())
+}
+
+/// ItemStackRequest を読む。
+pub fn read_requests(r: &mut Reader) -> Result<Vec<Request>> {
+    let n = r.varu32()?;
+    read_requests_n(r, n)
+}
+
+/// 数の無い ItemStackRequest を n 個読む（PlayerAuthInput の中の 1 個は数が付かない）
+pub fn read_requests_n(r: &mut Reader, n: u32) -> Result<Vec<Request>> {
+    let mut out = vec![];
+    for _ in 0..n.min(64) {
+        let id = r.vari32()?;
+        let na = r.varu32()?;
+        let mut actions = vec![];
+        for _ in 0..na.min(256) {
+            let variant = r.varu32()?;
+            let _legacy = r.u8()?;
+            let t = if variant >= 7 { variant as u8 + 2 } else { variant as u8 };
+            let a = match t {
+                0 => Action::Take { count: r.u8()?, src: read_slot(r)?, dst: read_slot(r)? },
+                1 => Action::Place { count: r.u8()?, src: read_slot(r)?, dst: read_slot(r)? },
+                2 => Action::Swap { src: read_slot(r)?, dst: read_slot(r)? },
+                3 => Action::Drop { count: r.u8()?, src: read_slot(r)?, randomly: r.bool()? },
+                4 => Action::Destroy { count: r.u8()?, src: read_slot(r)? },
+                5 => Action::Consume { count: r.u8()?, src: read_slot(r)? },
+                6 => Action::Create { slot: r.u8()? },
+                9 => Action::Other(9),
+                10 => Action::BeaconPayment { primary: r.vari32()?, secondary: r.vari32()? },
+                11 => Action::MineBlock { hotbar: r.vari32()?, durability: r.vari32()?, stack_id: r.i32()? },
+                12 => Action::CraftRecipe { recipe: r.varu32()?, times: r.u8()? },
+                13 => {
+                    let recipe = r.varu32()?;
+                    let times = r.u8()?;
+                    let ni = r.varu32()?;
+                    for _ in 0..ni.min(64) {
+                        skip_descriptor_count(r)?;
+                    }
+                    Action::AutoCraft { recipe, times }
+                }
+                14 => Action::CraftCreative { creative: r.varu32()?, times: r.u8()? },
+                15 => Action::CraftOptional { recipe: r.varu32()?, filter: r.i32()? },
+                16 => {
+                    r.i32()?;
+                    r.u8()?;
+                    r.vari32()?;
+                    Action::CraftGrindstone
+                }
+                17 => {
+                    let pattern = r.string()?;
+                    r.u8()?;
+                    Action::CraftLoom { pattern }
+                }
+                18 => {
+                    r.string()?;
+                    r.u8()?;
+                    Action::Other(18)
+                }
+                19 => Action::Other(19),
+                20 => {
+                    let ni = r.varu32()?;
+                    for _ in 0..ni.min(64) {
+                        let v = r.varu32()?;
+                        r.u8()?;
+                        if v == 1 {
+                            r.string()?;
+                            r.vari32()?;
+                        }
+                        r.i16()?;
+                        r.varu32()?;
+                        r.byte_slice()?;
+                    }
+                    r.u8()?;
+                    Action::ResultsDeprecated
+                }
+                x => return Err(crate::proto::io::DecodeError(format!("知らない動き {x}"))),
+            };
+            actions.push(a);
+        }
+        let nf = r.varu32()?;
+        let mut filters = vec![];
+        for _ in 0..nf.min(64) {
+            filters.push(r.string()?);
+        }
+        r.i32()?; // filter cause
+        out.push(Request { id, actions, filters });
+    }
+    Ok(out)
+}
+
+/// ItemInstance を書く。
+pub fn write_instance(w: &mut Writer, s: &Option<Stack>, t: &Tables) {
+    match s {
+        Some(s) if !s.is_empty() => {
+            w.i16(s.id).u16(s.count as u16).varu32(s.meta);
+            w.bool(s.stack_id != 0);
+            if s.stack_id != 0 {
+                w.vari32(s.stack_id);
+            }
+            w.varu32(s.block_rid);
+            super::items::write_extra(w, &s.nbt, s.id == t.shield_id);
+        }
+        _ => {
+            w.i16(0).u16(0).varu32(0).bool(false).varu32(0).varu32(0);
+        }
+    }
+}
+
+/// クライアントが送った ItemInstance を読む。
+pub fn read_instance(r: &mut Reader) -> Result<Option<Stack>> {
+    let id = r.i16()?;
+    let count = r.u16()?;
+    let meta = r.varu32()?;
+    let stack_id = if r.bool()? { r.vari32()? } else { 0 };
+    let block_rid = r.varu32()?;
+    let extra = r.byte_slice()?;
+    if id == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Stack { id, meta, count: count as u8, block_rid, nbt: super::items::parse_extra(extra), stack_id }))
+}
+
+pub fn inventory_content(win: u32, slots: &[Option<Stack>], t: &Tables) -> Vec<u8> {
+    crate::proto::packets::packet(49, |w| {
+        w.varu32(win).varu32(slots.len() as u32);
+        for s in slots {
+            write_instance(w, s, t);
+        }
+        w.u8(0).bool(false); // container
+        write_instance(w, &None, t); // storage item
+    })
+}
+
+pub fn inventory_slot(win: u32, slot: u32, s: &Option<Stack>, t: &Tables) -> Vec<u8> {
+    crate::proto::packets::packet(50, |w| {
+        w.varu32(win).varu32(slot);
+        w.bool(false); // container
+        w.bool(false); // storage item
+        write_instance(w, s, t);
+    })
+}
+
+/// MobEquipment（手に持つ物）
+pub fn mob_equipment(runtime_id: u64, s: &Option<Stack>, slot: u8, win: u8, t: &Tables) -> Vec<u8> {
+    crate::proto::packets::packet(31, |w| {
+        w.varu64(runtime_id);
+        write_instance(w, s, t);
+        w.u8(slot).u8(slot).u8(win);
+    })
+}
+
+/// MobArmorEquipment（32）: ほかの人に見せる防具（頭・胴・脚・足・体）。
+pub fn mob_armor(runtime_id: u64, armor: &[Option<Stack>], t: &Tables) -> Vec<u8> {
+    crate::proto::packets::packet(32, |w| {
+        w.varu64(runtime_id);
+        for i in 0..4 {
+            write_instance(w, &armor.get(i).cloned().flatten(), t);
+        }
+        write_instance(w, &None, t);
+    })
+}
+
+/// MobArmorEquipment の体の場所（5 番目）だけ（馬の鎧・ラマのじゅうたん）。
+pub fn mob_armor_body(runtime_id: u64, body: &Option<Stack>, t: &Tables) -> Vec<u8> {
+    crate::proto::packets::packet(32, |w| {
+        w.varu64(runtime_id);
+        for _ in 0..4 {
+            write_instance(w, &None, t);
+        }
+        write_instance(w, body, t);
+    })
+}
+
+/// 人の見た目の装備（手・左手・防具）をまとめて。
+pub fn equipment_all(runtime_id: u64, inv: &PlayerInventory, t: &Tables) -> [Vec<u8>; 3] {
+    [
+        mob_equipment(runtime_id, &inv.held().cloned(), inv.held_slot, 0, t),
+        // 左手: 窓 119・場所 1
+        mob_equipment(runtime_id, &inv.offhand.first().cloned().flatten(), 1, 119, t),
+        mob_armor(runtime_id, &inv.armor, t),
+    ]
+}
+
+/// MobEquipment を読む（runtime id, アイテム, 場所, 窓）。
+pub fn read_mob_equipment(r: &mut Reader) -> Result<(Option<Stack>, u8, u8)> {
+    r.varu64()?;
+    let it = read_instance(r)?;
+    let slot = r.u8()?;
+    let _hot = r.u8()?;
+    let win = r.u8()?;
+    Ok((it, slot, win))
+}
+
+/// 返事の 1 か所
+struct Change {
+    container: u8,
+    /// バンドルの中なら bundle_id
+    dyn_id: Option<u32>,
+    slot: u8,
+    count: u8,
+    stack_id: i32,
+    /// 名前（金床で付けた名前。BDS も返事に入れる）
+    name: String,
+}
+
+pub struct Outcome {
+    /// ItemStackResponse（まとめて 1 つ）
+    pub response: Vec<u8>,
+    /// 地面に落とす物
+    pub dropped: Vec<Stack>,
+    /// 手に持つ物が変わった
+    pub held_changed: bool,
+}
+
+impl PlayerInventory {
+    pub fn new_id(&mut self) -> i32 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn slots(&self, inv: Inv) -> &Vec<Option<Stack>> {
+        match inv {
+            Inv::Main => &self.main,
+            Inv::Armor => &self.armor,
+            Inv::Offhand => &self.offhand,
+            Inv::Ui => &self.ui,
+            Inv::Opened => self.opened.as_ref().unwrap_or(&self.ui),
+            Inv::Ender => &self.ender,
+            // バンドルの中は get_owned・set で扱う
+            Inv::Bundle(_) => &self.ui,
+        }
+    }
+    fn slots_mut(&mut self, inv: Inv) -> Option<&mut Vec<Option<Stack>>> {
+        Some(match inv {
+            Inv::Main => &mut self.main,
+            Inv::Armor => &mut self.armor,
+            Inv::Offhand => &mut self.offhand,
+            Inv::Ui => &mut self.ui,
+            Inv::Opened => self.opened.as_mut()?,
+            Inv::Ender => &mut self.ender,
+            Inv::Bundle(_) => return None,
+        })
+    }
+
+    /// バンドルをそろえる（毎 tick）: 番号の無いバンドルに番号を付けてその場所を送り直し、
+    /// まだ送っていない・中身が変わったバンドルの中身を窓 125 で送る。opened_window は開いている入れ物の窓。
+    pub fn bundle_sync(&mut self, t: &Tables, opened_window: Option<u32>) -> Vec<Vec<u8>> {
+        use super::bundle;
+        let mut out = vec![];
+        if std::mem::take(&mut self.bundle_resend_all) {
+            self.bundle_known.clear();
+        }
+        let mut spots: Vec<(Inv, usize, u32)> =
+            (0..self.main.len()).filter(|&i| self.main[i].as_ref().is_some_and(|s| bundle::is_bundle(t, s.id))).map(|i| (Inv::Main, i, window::INVENTORY)).collect();
+        if self.offhand[0].as_ref().is_some_and(|s| bundle::is_bundle(t, s.id)) {
+            spots.push((Inv::Offhand, 0, window::OFFHAND));
+        }
+        if self.ui[0].as_ref().is_some_and(|s| bundle::is_bundle(t, s.id)) {
+            spots.push((Inv::Ui, 0, window::UI));
+        }
+        if let (Some(o), Some(w)) = (&self.opened, opened_window) {
+            for (i, s) in o.iter().enumerate() {
+                if s.as_ref().is_some_and(|s| bundle::is_bundle(t, s.id)) {
+                    spots.push((Inv::Opened, i, w));
+                }
+            }
+        }
+        let dirty = std::mem::take(&mut self.bundle_dirty);
+        // 手元から無くなったバンドルは忘れる（捨てて拾い直したら、また中身を送る）
+        if !self.bundle_known.is_empty() {
+            let here: Vec<u32> = spots.iter().filter_map(|(inv, i, _)| self.slots(*inv)[*i].as_ref().and_then(bundle::id_of)).collect();
+            self.bundle_known.retain(|id| here.contains(id));
+        }
+        for (inv, i, win) in spots {
+            let Some(b) = self.slots_mut(inv).and_then(|v| v.get_mut(i)).and_then(|s| s.as_mut()) else { continue };
+            if bundle::ensure_id(b) {
+                let b = b.clone();
+                out.push(inventory_slot(win, i as u32, &Some(b), t));
+            }
+            let Some(b) = self.slots(inv)[i].clone() else { continue };
+            let id = bundle::id_of(&b).unwrap_or(0);
+            if self.bundle_known.contains(&id) && !dirty.contains(&id) {
+                continue;
+            }
+            // 初めて送るバンドル（読み込んだ・拾った）は、中の物に番号を付け直す（前の持ち主の番号と重ならないように）
+            let mut v = bundle::contents(&b, t);
+            let fresh = !self.bundle_known.contains(&id);
+            if fresh && v.iter().any(|s| s.is_some()) {
+                for s in v.iter_mut().flatten() {
+                    s.stack_id = self.new_id();
+                }
+                if let Some(b) = self.slots_mut(inv).and_then(|x| x.get_mut(i)).and_then(|s| s.as_mut()) {
+                    bundle::set_contents(b, &v, t);
+                }
+            }
+            if let Some(Some(b)) = self.slots(inv).get(i) {
+                if let Some(p) = bundle::content_packet(b, t) {
+                    out.push(p);
+                }
+            }
+            self.bundle_known.insert(id);
+        }
+        out
+    }
+
+    /// 番号 id のバンドルがある場所（持ち物・オフハンド・カーソル・開いている入れ物）
+    fn find_bundle(&self, id: u32) -> Option<(Inv, usize)> {
+        let has = |s: &Option<Stack>| s.as_ref().is_some_and(|s| super::bundle::id_of(s) == Some(id));
+        if let Some(i) = self.main.iter().position(has) {
+            return Some((Inv::Main, i));
+        }
+        if has(&self.offhand[0]) {
+            return Some((Inv::Offhand, 0));
+        }
+        if has(&self.ui[0]) {
+            return Some((Inv::Ui, 0));
+        }
+        self.opened.as_ref().and_then(|o| o.iter().position(has)).map(|i| (Inv::Opened, i))
+    }
+
+    fn bundle_mut(&mut self, id: u32) -> Option<&mut Stack> {
+        let (inv, i) = self.find_bundle(id)?;
+        self.slots_mut(inv)?.get_mut(i)?.as_mut()
+    }
+
+    /// 場所の物を写して返す（バンドルの中も）。
+    pub fn get_owned(&self, inv: Inv, slot: usize, t: &Tables) -> Option<Stack> {
+        if let Inv::Bundle(id) = inv {
+            let (bi, i) = self.find_bundle(id)?;
+            let b = self.slots(bi)[i].as_ref()?;
+            return super::bundle::contents(b, t).get(slot).cloned().flatten();
+        }
+        self.get(inv, slot).cloned()
+    }
+
+    /// set と同じ（バンドルの中も）。バンドルの中を変えたら bundle_dirty に入れる。
+    fn set_in(&mut self, inv: Inv, slot: usize, s: Option<Stack>, t: &Tables) -> i32 {
+        let Inv::Bundle(id) = inv else { return self.set(inv, slot, s) };
+        let s = s.filter(|s| !s.is_empty()).map(|mut s| {
+            s.stack_id = self.new_id();
+            s
+        });
+        let sid = s.as_ref().map(|s| s.stack_id).unwrap_or(0);
+        let Some(b) = self.bundle_mut(id) else {
+            self.bundle_missing = true;
+            return 0;
+        };
+        let mut v = super::bundle::contents(b, t);
+        if slot >= v.len() {
+            self.bundle_missing = true;
+            return 0;
+        }
+        v[slot] = s;
+        super::bundle::set_contents(b, &v, t);
+        if !self.bundle_dirty.contains(&id) {
+            self.bundle_dirty.push(id);
+        }
+        sid
+    }
+
+    pub fn get(&self, inv: Inv, slot: usize) -> Option<&Stack> {
+        let slot = if inv == Inv::Offhand { 0 } else { slot };
+        self.slots(inv).get(slot).and_then(|s| s.as_ref()).filter(|s| !s.is_empty())
+    }
+
+    pub fn held(&self) -> Option<&Stack> {
+        self.get(Inv::Main, self.held_slot as usize)
+    }
+
+    /// 場所に入れる（番号を付け直す）。空なら None。
+    pub fn set(&mut self, inv: Inv, slot: usize, s: Option<Stack>) -> i32 {
+        let slot = if inv == Inv::Offhand { 0 } else { slot };
+        let s = s.filter(|s| !s.is_empty()).map(|mut s| {
+            s.stack_id = self.new_id();
+            s
+        });
+        let id = s.as_ref().map(|s| s.stack_id).unwrap_or(0);
+        if let Some(v) = self.slots_mut(inv) {
+            if slot < v.len() {
+                v[slot] = s;
+            }
+        }
+        id
+    }
+
+    /// 持ち物に入れる（同じ物に重ね、余りを空きへ）。入らなかった分を返す。
+    pub fn add(&mut self, mut s: Stack, t: &Tables) -> (Option<Stack>, Vec<usize>) {
+        let max = t.max_count(s.id);
+        let mut touched = vec![];
+        // ホットバー → 残り の順
+        for i in 0..36 {
+            if s.count == 0 {
+                break;
+            }
+            if let Some(Some(e)) = self.main.get_mut(i) {
+                if e.same_kind(&s) && e.count < max {
+                    let n = (max - e.count).min(s.count);
+                    e.count += n;
+                    s.count -= n;
+                    touched.push(i);
+                }
+            }
+        }
+        for i in 0..36 {
+            if s.count == 0 {
+                break;
+            }
+            if self.main[i].is_none() {
+                let n = s.count.min(max);
+                let mut p = s.clone();
+                p.count = n;
+                s.count -= n;
+                self.set(Inv::Main, i, Some(p));
+                touched.push(i);
+            }
+        }
+        (if s.count > 0 { Some(s) } else { None }, touched)
+    }
+
+    /// スクリプトの Container.addItem（BDS 1.26.66 で撮った: 前から順に「空き」か「重ねられる所」の最初へ入れる。重ねる所を先に探さない）
+    pub fn add_first_fit(&mut self, mut s: Stack, t: &Tables) -> (Option<Stack>, Vec<usize>) {
+        let max = t.max_count(s.id).max(1);
+        let mut touched = vec![];
+        for i in 0..36 {
+            if s.count == 0 {
+                break;
+            }
+            if let Some(e) = &mut self.main[i] {
+                if e.same_kind(&s) && e.count < max {
+                    let n = (max - e.count).min(s.count);
+                    e.count += n;
+                    s.count -= n;
+                    touched.push(i);
+                }
+            } else {
+                let mut p = s.clone();
+                p.count = s.count.min(max);
+                s.count -= p.count;
+                self.set(Inv::Main, i, Some(p));
+                touched.push(i);
+            }
+        }
+        (if s.count > 0 { Some(s) } else { None }, touched)
+    }
+
+    /// クライアントの番号（負なら前の要求で変わったもの）を、今の番号にする。
+    fn resolve(&self, inv: Inv, s: &Slot) -> std::result::Result<i32, String> {
+        if s.stack_id >= 0 {
+            return Ok(s.stack_id);
+        }
+        self.changes
+            .get(&s.stack_id)
+            .and_then(|m| m.get(&(inv, s.slot)))
+            .copied()
+            .ok_or_else(|| format!("前の要求 {} の {:?}/{} が見つからない", s.stack_id, inv, s.slot))
+    }
+
+    fn verify(&self, s: &Slot, t: &Tables) -> std::result::Result<Inv, String> {
+        let inv = if s.container == super::bundle::CONTAINER {
+            // バンドルの中（dyn = bundle_id）
+            let id = s.dyn_id.ok_or("入れ物 63 に番号が無い")?;
+            self.find_bundle(id).ok_or_else(|| format!("バンドル {id} が見つからない"))?;
+            Inv::Bundle(id)
+        } else if s.container == HORSE_EQUIP && self.horse {
+            // 馬の鞍の場所（HorseEquip 27）は、馬の持ち物を開いている間はその 0 番（mobs/ride.rs）
+            Inv::Opened
+        } else {
+            inv_of(s.container).ok_or_else(|| format!("知らない入れ物 {}", s.container))?
+        };
+        if inv == Inv::Opened && self.opened.is_none() {
+            return Err("入れ物を開いていない".into());
+        }
+        let want = self.resolve(inv, s)?;
+        let have = self.get_owned(inv, s.slot as usize, t).map(|x| x.stack_id).unwrap_or(0);
+        if want != have {
+            return Err(format!("番号が合わない {:?}/{}: クライアント {want} サーバー {have}", inv, s.slot));
+        }
+        Ok(inv)
+    }
+
+    /// 1 つの要求を処理する。失敗したら元に戻して Err。
+    fn apply(
+        &mut self,
+        req: &Request,
+        t: &Tables,
+        creative: bool,
+        changes: &mut Vec<Change>,
+        dropped: &mut Vec<Stack>,
+        st: &mut StationCtx,
+        trade: Option<&crate::game::mobs::trade::OpenTrade>,
+        traded: &mut Vec<(usize, u8)>,
+    ) -> std::result::Result<(), String> {
+        let mut pending: Vec<Stack> = vec![];
+        // 作業ブロックの処理で材料を減らした（このあとの Consume は数えない。dragonfly と同じ）
+        let mut special = false;
+        // ビーコンに払った時の支払いの数（Consume が来なかったら減らす）
+        let mut beacon_paid: Option<u8> = None;
+        // 取引: 使った材料（種類・meta・数）と、求められた材料
+        let mut consumed: Vec<(i16, u32, u32)> = vec![];
+        let mut wanted: Vec<(i16, u32, u32)> = vec![];
+        // ふつうのクラフト（作業台・石切台・パックの作業台）で作ったレシピと回数（材料をあとで確かめる）
+        let mut crafted: Option<(u32, u8)> = None;
+        let mut cursor_moves: Vec<(bool, Stack)> = vec![];
+        let rid = req.id;
+        let setc = move |inv_: &mut PlayerInventory, container: u8, inv: Inv, slot: usize, s: Option<Stack>, changes: &mut Vec<Change>| {
+            let count = s.as_ref().map(|s| s.count).unwrap_or(0);
+            let name = s.as_ref().and_then(super::enchant::custom_name).unwrap_or_default();
+            let id = inv_.set_in(inv, slot, s, t);
+            // 同じ要求の中で、あとの動きが負の番号（この要求）で指せるように
+            inv_.changes.entry(rid).or_default().insert((inv, slot as u8), id);
+            let dyn_id = if let Inv::Bundle(d) = inv { Some(d) } else { None };
+            changes.retain(|c| !(c.container == container && c.dyn_id == dyn_id && c.slot == slot as u8));
+            changes.push(Change { container, dyn_id, slot: slot as u8, count, stack_id: id, name });
+        };
+        self.bundle_missing = false;
+        for a in &req.actions {
+            match a {
+                Action::Take { count, src, dst } | Action::Place { count, src, dst } => {
+                    let ia = self.verify(src, t)?;
+                    let ib = self.verify(dst, t)?;
+                    let from = self.get_owned(ia, src.slot as usize, t).ok_or("取る物が無い")?;
+                    let to = self.get_owned(ib, dst.slot as usize, t);
+                    if *count == 0 || from.count < *count {
+                        return Err(format!("{} 個は取れない（{} 個ある）", count, from.count));
+                    }
+                    if let Some(to) = &to {
+                        if !to.same_kind(&from) {
+                            return Err("違う物の上に置こうとした".into());
+                        }
+                        if to.count as u16 + *count as u16 > t.max_count(to.id) as u16 {
+                            return Err("重ねられる数を越える".into());
+                        }
+                    }
+                    if src.container == cid::CURSOR || dst.container == cid::CURSOR {
+                        let mut one = from.clone();
+                        one.count = *count;
+                        cursor_moves.push((dst.container == cid::CURSOR, one));
+                    }
+                    let mut moved = from.clone();
+                    moved.count = to.as_ref().map(|x| x.count).unwrap_or(0) + count;
+                    let mut rest = from.clone();
+                    rest.count -= count;
+                    setc(self, src.container, ia, src.slot as usize, Some(rest), changes);
+                    setc(self, dst.container, ib, dst.slot as usize, Some(moved), changes);
+                }
+                Action::Swap { src, dst } => {
+                    let ia = self.verify(src, t)?;
+                    let ib = self.verify(dst, t)?;
+                    let x = self.get_owned(ia, src.slot as usize, t);
+                    let y = self.get_owned(ib, dst.slot as usize, t);
+                    if src.container == cid::CURSOR || dst.container == cid::CURSOR {
+                        let (c, o) = if src.container == cid::CURSOR { (&x, &y) } else { (&y, &x) };
+                        if let Some(c) = c {
+                            cursor_moves.push((false, c.clone()));
+                        }
+                        if let Some(o) = o {
+                            cursor_moves.push((true, o.clone()));
+                        }
+                    }
+                    setc(self, src.container, ia, src.slot as usize, y, changes);
+                    setc(self, dst.container, ib, dst.slot as usize, x, changes);
+                }
+                Action::Drop { count, src, .. } => {
+                    let ia = self.verify(src, t)?;
+                    let from = self.get_owned(ia, src.slot as usize, t).ok_or("捨てる物が無い")?;
+                    if from.count < *count {
+                        return Err("捨てる数が多い".into());
+                    }
+                    let mut d = from.clone();
+                    d.count = *count;
+                    d.stack_id = 0;
+                    dropped.push(d);
+                    let mut rest = from;
+                    rest.count -= count;
+                    setc(self, src.container, ia, src.slot as usize, Some(rest), changes);
+                }
+                Action::Destroy { count, src } => {
+                    if !creative {
+                        return Err("消せるのはクリエイティブだけ".into());
+                    }
+                    let ia = self.verify(src, t)?;
+                    let from = self.get_owned(ia, src.slot as usize, t).ok_or("消す物が無い")?;
+                    let mut rest = from;
+                    rest.count = rest.count.saturating_sub(*count);
+                    setc(self, src.container, ia, src.slot as usize, Some(rest), changes);
+                }
+                Action::Consume { count, src } => {
+                    if special {
+                        continue;
+                    }
+                    // クラフトで材料を使う
+                    let ia = self.verify(src, t)?;
+                    let from = self.get_owned(ia, src.slot as usize, t).ok_or("使う材料が無い")?;
+                    if from.count < *count {
+                        return Err("材料が足りない".into());
+                    }
+                    consumed.push((from.id, from.meta, *count as u32));
+                    let mut rest = from;
+                    rest.count -= count;
+                    setc(self, src.container, ia, src.slot as usize, Some(rest), changes);
+                }
+                Action::CraftCreative { creative: cid, .. } => {
+                    if !creative {
+                        return Err("クリエイティブではない".into());
+                    }
+                    let mut s = t.creative.get(cid).cloned().ok_or_else(|| format!("クリエイティブの {cid} が無い"))?;
+                    s.count = t.max_count(s.id);
+                    pending.push(s);
+                    let s = pending.remove(0);
+                    setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(s), changes);
+                }
+                Action::CraftRecipe { recipe, times } if trade.is_some_and(|tr| tr.find(*recipe).is_some()) => {
+                    // 村人との取引（mobs/trade.rs）。番号は Offer の netId
+                    let tr = trade.unwrap();
+                    let o = tr.find(*recipe).unwrap();
+                    let times = (*times).max(1);
+                    if o.uses + times as i32 > o.max_uses {
+                        return Err("この取引は使い切った".into());
+                    }
+                    for w in std::iter::once(&o.a).chain(o.b.iter()) {
+                        wanted.push((w.id, w.meta, w.count as u32 * times as u32));
+                    }
+                    let mut s = o.sell.clone();
+                    s.count = s.count.saturating_mul(times);
+                    traded.push(((*recipe - crate::game::mobs::trade::NET_ID_BASE) as usize, times));
+                    setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(s), changes);
+                }
+                Action::CraftRecipe { recipe, .. } if st.kind == station::ENCHANTMENT => {
+                    let s = self.enchant_table(t, creative, st, *recipe, changes, &setc)?;
+                    special = true;
+                    pending.push(s.clone());
+                    setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(s), changes);
+                }
+                Action::CraftRecipe { recipe, .. } if st.kind == station::SMITHING_TABLE => {
+                    let s = self.smithing(t, *recipe, changes, &setc)?;
+                    special = true;
+                    pending.push(s.clone());
+                    setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(s), changes);
+                }
+                Action::CraftRecipe { recipe, times } if t.recipes.get(recipe).is_some_and(|r| r.id.starts_with("cartography_")) => {
+                    if st.kind != station::CARTOGRAPHY {
+                        return Err("地図製作台を開いていない".into());
+                    }
+                    let kind = t.recipes[recipe].id.clone();
+                    let out = self.cartography(t, &kind, (*times).max(1), changes, &setc)?;
+                    special = true;
+                    pending.push(out.clone());
+                    setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(out), changes);
+                }
+                Action::CraftOptional { filter, .. } => {
+                    if st.kind != station::ANVIL {
+                        return Err("金床を開いていない".into());
+                    }
+                    let name = req.filters.get(*filter as usize).map(|x| x.as_str());
+                    let input = self.get(Inv::Ui, ui_slot::ANVIL_INPUT).cloned().ok_or("金床に物が無い")?;
+                    let material = self.get(Inv::Ui, ui_slot::ANVIL_MATERIAL).cloned();
+                    let (out, cost, used) = super::enchant::anvil(t, &input, material.as_ref(), name, creative)?;
+                    if !creative && st.level < cost {
+                        return Err(format!("レベルが足りない（{cost} 要る）"));
+                    }
+                    if !creative {
+                        st.levels_used += cost;
+                    }
+                    st.anvil_used = true;
+                    special = true;
+                    setc(self, cid::ANVIL_INPUT, Inv::Ui, ui_slot::ANVIL_INPUT, None, changes);
+                    if material.is_some() {
+                        let rest = material.filter(|_| used > 0).map(|mut m| {
+                            m.count = m.count.saturating_sub(used);
+                            m
+                        });
+                        setc(self, cid::ANVIL_MATERIAL, Inv::Ui, ui_slot::ANVIL_MATERIAL, rest, changes);
+                    }
+                    pending.push(out.clone());
+                    setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(out), changes);
+                }
+                Action::CraftGrindstone => {
+                    if st.kind != station::GRINDSTONE {
+                        return Err("砥石を開いていない".into());
+                    }
+                    let a = self.get(Inv::Ui, ui_slot::GRINDSTONE_INPUT).cloned();
+                    let b = self.get(Inv::Ui, ui_slot::GRINDSTONE_ADDITIONAL).cloned();
+                    let (out, xp) = super::enchant::grindstone(t, a.as_ref(), b.as_ref(), &mut super::items::Rng::new())?;
+                    st.xp_out += xp;
+                    special = true;
+                    setc(self, cid::GRINDSTONE_INPUT, Inv::Ui, ui_slot::GRINDSTONE_INPUT, None, changes);
+                    setc(self, cid::GRINDSTONE_ADDITIONAL, Inv::Ui, ui_slot::GRINDSTONE_ADDITIONAL, None, changes);
+                    pending.push(out.clone());
+                    setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(out), changes);
+                }
+                Action::CraftRecipe { recipe, .. } if t.recipes.get(recipe).is_some_and(|r| r.id == "crafting_multi") => {
+                    // 作業台の特別なレシピ（盾に旗の模様・旗の模様を写す）。材料はここで減らす
+                    let out = self.crafting_multi(t, changes, &setc)?;
+                    special = true;
+                    pending.push(out.clone());
+                    setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(out), changes);
+                }
+                Action::CraftLoom { pattern } => {
+                    if st.kind != station::LOOM {
+                        return Err("機織り機を開いていない".into());
+                    }
+                    let out = self.loom(t, pattern, changes, &setc)?;
+                    special = true;
+                    pending.push(out.clone());
+                    setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(out), changes);
+                }
+                Action::CraftRecipe { recipe, times } | Action::AutoCraft { recipe, times } => {
+                    let r = t.recipes.get(recipe).ok_or_else(|| format!("レシピ {recipe} が無い"))?;
+                    if matches!(r.block.as_str(), "furnace" | "smoker" | "blast_furnace" | "campfire" | "soul_campfire" | "delete") {
+                        return Err(format!("かまどのレシピ {} は作業台では作れない", r.id));
+                    }
+                    let times = (*times).max(1);
+                    crafted = Some((*recipe, times));
+                    for o in &r.outputs {
+                        let mut s = o.clone();
+                        s.count = s.count.saturating_mul(times);
+                        pending.push(s);
+                    }
+                    if pending.len() == 1 {
+                        let s = pending.remove(0);
+                        setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(s), changes);
+                    }
+                }
+                Action::Create { slot } => {
+                    let s = pending.get(*slot as usize).cloned().ok_or("作った物の場所が無い")?;
+                    setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(s), changes);
+                }
+                Action::MineBlock { hotbar, stack_id, .. } => {
+                    let s = Slot { container: cid::INVENTORY, dyn_id: None, slot: *hotbar as u8, stack_id: *stack_id };
+                    self.verify(&s, t)?;
+                }
+                Action::BeaconPayment { primary, secondary } => {
+                    if st.kind != station::BEACON {
+                        return Err("ビーコンを開いていない（または選べない効果）".into());
+                    }
+                    let pay = self.get(Inv::Ui, ui_slot::BEACON_PAYMENT).cloned().ok_or("支払いの物が無い")?;
+                    if !crate::game::beacon::is_payment(t.name(pay.id)) {
+                        return Err("ビーコンに払えない物".into());
+                    }
+                    st.beacon = Some((*primary, *secondary));
+                    // クライアントはこのあと支払いの場所を Consume する。来なければここで 1 つ減らす（下）
+                    beacon_paid = Some(pay.count);
+                }
+                Action::ResultsDeprecated => {}
+                Action::Other(x) => return Err(format!("まだ対応していない動き {x}")),
+            }
+        }
+        if let Some(before) = beacon_paid {
+            if let Some(pay) = self.get(Inv::Ui, ui_slot::BEACON_PAYMENT).cloned() {
+                if pay.count == before {
+                    let mut rest = pay;
+                    rest.count -= 1;
+                    setc(self, cid::BEACON_PAYMENT, Inv::Ui, ui_slot::BEACON_PAYMENT, Some(rest), changes);
+                }
+            }
+        }
+        // バンドル: 指したバンドルが最後まであるか、中身の重さ・入れられない物
+        if self.bundle_missing {
+            return Err("バンドルが見つからない（自分の中へは入れられない）".into());
+        }
+        for id in self.bundle_dirty.clone() {
+            if let Some((bi, i)) = self.find_bundle(id) {
+                if let Some(b) = &self.slots(bi)[i] {
+                    super::bundle::check(&super::bundle::contents(b, t), t)?;
+                }
+            }
+        }
+        // クラフトなら、使った材料がレシピの材料か・数が足りるか（クリエイティブは見ない）
+        if let (Some((recipe, times)), false) = (crafted, creative) {
+            // 実機の Consume の形を確かめるまでは記録だけ（KARO_STRICT_CRAFT=1 で断る）
+            if let Err(e) = check_ingredients(t, &t.recipes[&recipe], times, &consumed) {
+                // チート対策の持ち物が enforce なら断る（KARO_STRICT_CRAFT=1 でも）
+                if std::env::var_os("KARO_STRICT_CRAFT").is_some() || crate::game::anticheat::items::strict_craft() {
+                    eprintln!("不正: クラフトの偽装（断った）: {e}");
+                    return Err(e);
+                }
+                eprintln!("クラフト: 材料が合わない（通した）: {e}");
+            }
+        }
+        // 取引なら、求められた材料を使ったか（種類ごとの合計。meta はアイテムの形の違いなので見ない物もある）
+        for (id, meta, n) in &wanted {
+            let got: u32 = consumed.iter().filter(|c| c.0 == *id && (c.1 == *meta || *meta == 0)).map(|c| c.2).sum();
+            if got < *n {
+                traded.clear();
+                return Err(format!("取引の材料が足りない（{} が {got}/{n}）", t.name(*id)));
+            }
+        }
+        if let Some(c) = crafted {
+            st.crafted.push(c);
+        }
+        st.cursor.extend(cursor_moves);
+        Ok(())
+    }
+
+    /// エンチャントテーブル: 見せた候補 recipe を付ける（材料と経験値を確かめ、入力とラピスを減らす）。
+    fn enchant_table(&mut self, t: &Tables, creative: bool, st: &mut StationCtx, recipe: u32, changes: &mut Vec<Change>, setc: &SetC<'_>) -> std::result::Result<Stack, String> {
+        let i = st.enchant.iter().position(|o| o.0 == recipe).ok_or_else(|| format!("見せていない候補 {recipe}"))?;
+        let (_, need, ench) = st.enchant[i].clone();
+        if ench.is_empty() {
+            return Err("空の候補".into());
+        }
+        let input = self.get(Inv::Ui, ui_slot::ENCHANTING_INPUT).cloned().ok_or("テーブルに物が無い")?;
+        if input.count > 1 {
+            return Err("1 個ずつ".into());
+        }
+        let cost = i as i32 + 1;
+        if !creative {
+            if st.level < need || st.level < cost {
+                return Err(format!("レベルが足りない（{need} 要る）"));
+            }
+            let lapis = self.get(Inv::Ui, ui_slot::ENCHANTING_LAPIS).cloned().ok_or("ラピスが無い")?;
+            if t.name(lapis.id) != "minecraft:lapis_lazuli" || (lapis.count as i32) < cost {
+                return Err("ラピスが足りない".into());
+            }
+            let mut rest = lapis;
+            rest.count -= cost as u8;
+            setc(self, cid::ENCHANTING_MATERIAL, Inv::Ui, ui_slot::ENCHANTING_LAPIS, Some(rest), changes);
+            st.levels_used += cost;
+        }
+        st.enchanted = true;
+        setc(self, cid::ENCHANTING_INPUT, Inv::Ui, ui_slot::ENCHANTING_INPUT, None, changes);
+        Ok(super::enchant::apply_table(t, &input, &ench))
+    }
+
+    /// 鍛冶台: ネザライトへの強化（エンチャント・名前・傷はそのまま）と装飾（tag.Trim）。
+    fn smithing(&mut self, t: &Tables, recipe: u32, changes: &mut Vec<Change>, setc: &SetC<'_>) -> std::result::Result<Stack, String> {
+        let r = t.recipes.get(&recipe).ok_or_else(|| format!("鍛冶台のレシピ {recipe} が無い"))?;
+        if r.block != "smithing_table" {
+            return Err("鍛冶台のレシピではない".into());
+        }
+        let base = self.get(Inv::Ui, ui_slot::SMITHING_INPUT).cloned().ok_or("強化する物が無い")?;
+        let add = self.get(Inv::Ui, ui_slot::SMITHING_MATERIAL).cloned().ok_or("材料が無い")?;
+        let tmpl = self.get(Inv::Ui, ui_slot::SMITHING_TEMPLATE).cloned().ok_or("型が無い")?;
+        let ok = |d: &super::items::Descriptor, s: &Stack| match d {
+            super::items::Descriptor::Item { name, meta } => t.name(s.id) == name && meta.is_none_or(|m| m == s.meta),
+            _ => true,
+        };
+        if r.inputs.len() >= 3 && !(ok(&r.inputs[0].0, &tmpl) && ok(&r.inputs[1].0, &base) && ok(&r.inputs[2].0, &add)) {
+            return Err("鍛冶台の材料が合わない".into());
+        }
+        let mut out = base.clone();
+        out.count = 1;
+        out.stack_id = 0;
+        if let Some(o) = r.outputs.first() {
+            // 強化: 種類だけ変える
+            out.id = o.id;
+            out.meta = o.meta;
+        } else {
+            // 装飾: 型の名前（minecraft:coast_armor_trim_smithing_template → coast）と材料（iron_ingot → iron）
+            if t.info(base.id).and_then(|i| i.armour.as_ref()).is_none() {
+                return Err("装飾できない物".into());
+            }
+            let pattern = t.name(tmpl.id).trim_start_matches("minecraft:").trim_end_matches("_armor_trim_smithing_template").to_string();
+            let m = t.name(add.id).trim_start_matches("minecraft:");
+            let material = match m {
+                "lapis_lazuli" => "lapis",
+                "amethyst_shard" => "amethyst",
+                "resin_brick" => "resin",
+                x => x.trim_end_matches("_ingot"),
+            }
+            .to_string();
+            let mut tag = out.nbt.clone().unwrap_or_default();
+            tag.insert("Trim", Value::Compound(Compound::new().with("Material", Value::String(material)).with("Pattern", Value::String(pattern))));
+            out.nbt = Some(tag);
+        }
+        let dec = |s: Stack| {
+            let mut s = s;
+            s.count -= 1;
+            Some(s)
+        };
+        setc(self, cid::SMITHING_INPUT, Inv::Ui, ui_slot::SMITHING_INPUT, dec(base), changes);
+        setc(self, cid::SMITHING_MATERIAL, Inv::Ui, ui_slot::SMITHING_MATERIAL, dec(add), changes);
+        setc(self, cid::SMITHING_TEMPLATE, Inv::Ui, ui_slot::SMITHING_TEMPLATE, dec(tmpl), changes);
+        Ok(out)
+    }
+
+    /// 地図製作台（BDS の multi レシピ）。入力 12 に地図、追加 13 に材料。
+    /// - 写す（clone）: 地図 + 白紙の地図 → 同じ地図 2 枚
+    /// - 広げる（extend）: 地図 + 紙 → 縮尺 +1（最大 4）。map_is_scaling = 1 にして、新しい地図は開いたときに作る（BDS と同じ持ち方）
+    /// - 位置を出す（upgrade）: 地図 + コンパス → map_display_players = 1
+    /// - 固定する（lock）: 地図 + ガラス板 → map_is_locked = 1（地図の中身はまだ持たない）
+    fn cartography(&mut self, t: &Tables, kind: &str, times: u8, changes: &mut Vec<Change>, setc: &SetC) -> std::result::Result<Stack, String> {
+        let map = self.get(Inv::Ui, ui_slot::CARTOGRAPHY_INPUT).cloned().ok_or("地図が無い")?;
+        let add = self.get(Inv::Ui, ui_slot::CARTOGRAPHY_ADDITIONAL).cloned().ok_or("材料が無い")?;
+        let mn = t.name(map.id);
+        if mn != "minecraft:filled_map" {
+            return Err("描いた地図ではない".into());
+        }
+        let an = t.name(add.id);
+        let times = times.min(map.count).min(add.count).max(1);
+        let mut tag = map.nbt.clone().unwrap_or_default();
+        let mut out = map.clone();
+        out.stack_id = 0;
+        out.count = times;
+        match kind {
+            "cartography_clone" => {
+                if an != "minecraft:empty_map" {
+                    return Err("写すには白紙の地図".into());
+                }
+                out.count = times.saturating_mul(2);
+            }
+            "cartography_extend" => {
+                if an != "minecraft:paper" {
+                    return Err("広げるには紙".into());
+                }
+                let scale = tag.int("map_scale").unwrap_or(0) as i32;
+                if scale >= 4 || tag.int("map_is_locked").unwrap_or(0) != 0 {
+                    return Err("これ以上広げられない".into());
+                }
+                tag.insert("map_scale", Value::Int(scale + 1));
+                tag.insert("map_is_scaling", Value::Byte(1));
+            }
+            "cartography_upgrade" => {
+                if an != "minecraft:compass" {
+                    return Err("位置を出すにはコンパス".into());
+                }
+                tag.insert("map_display_players", Value::Byte(1));
+            }
+            "cartography_lock" => {
+                if an != "minecraft:glass_pane" {
+                    return Err("固定するにはガラス板".into());
+                }
+                tag.insert("map_is_locked", Value::Byte(1));
+            }
+            _ => return Err(format!("知らない地図のレシピ {kind}")),
+        }
+        out.nbt = (!tag.0.is_empty()).then_some(tag);
+        if out.count > t.max_count(out.id) {
+            return Err("重ねられる数を越える".into());
+        }
+        let dec = |s: Stack| {
+            let mut s = s;
+            s.count -= times;
+            Some(s)
+        };
+        setc(self, cid::CARTOGRAPHY_INPUT, Inv::Ui, ui_slot::CARTOGRAPHY_INPUT, dec(map), changes);
+        setc(self, cid::CARTOGRAPHY_ADDITIONAL, Inv::Ui, ui_slot::CARTOGRAPHY_ADDITIONAL, dec(add), changes);
+        Ok(out)
+    }
+
+    /// 作業台の特別なレシピ（BDS の multi。どの UUID がどれかは確かめていないので、並べた物で決める）
+    /// - 盾 + 旗 → 旗の色（Base）と模様（Patterns）の付いた盾（模様の付いた盾には付けない）
+    /// - 模様のある旗 + 同じ色の無地の旗 → 模様を写した旗（元の旗は残す）
+    fn crafting_multi(&mut self, t: &Tables, changes: &mut Vec<Change>, setc: &SetC<'_>) -> std::result::Result<Stack, String> {
+        // 作業台の場所（2×2 は 28〜31、3×3 は 32〜40）
+        let grid: Vec<(usize, Stack)> = (28..=40).filter_map(|i| self.get(Inv::Ui, i).cloned().map(|s| (i, s))).collect();
+        let pats = |s: &Stack| match s.nbt.as_ref().and_then(|n| n.get("Patterns")) {
+            Some(Value::List(_, l)) if !l.is_empty() => Some(l.clone()),
+            _ => None,
+        };
+        let names: Vec<&str> = grid.iter().map(|(_, s)| t.name(s.id)).collect();
+        let take_one = |inv: &mut PlayerInventory, slot: usize, s: &Stack, changes: &mut Vec<Change>| {
+            let mut r = s.clone();
+            r.count -= 1;
+            setc(inv, cid::CRAFTING_INPUT, Inv::Ui, slot, Some(r), changes);
+        };
+        if grid.len() == 2 && names.contains(&"minecraft:shield") && names.contains(&"minecraft:banner") {
+            let (si, shield) = grid.iter().find(|(_, s)| t.name(s.id) == "minecraft:shield").cloned().unwrap();
+            let (bi, banner) = grid.iter().find(|(_, s)| t.name(s.id) == "minecraft:banner").cloned().unwrap();
+            if shield.nbt.as_ref().is_some_and(|n| n.get("Base").is_some()) {
+                return Err("模様の付いた盾".into());
+            }
+            let mut out = shield.clone();
+            out.count = 1;
+            out.stack_id = 0;
+            let mut tag = out.nbt.clone().unwrap_or_default();
+            tag.insert("Base", Value::Int(banner.meta as i32));
+            tag.insert("Patterns", Value::List(10, pats(&banner).unwrap_or_default()));
+            out.nbt = Some(tag);
+            take_one(self, si, &shield, changes);
+            take_one(self, bi, &banner, changes);
+            return Ok(out);
+        }
+        if grid.len() == 2 && names.iter().all(|n| *n == "minecraft:banner") && grid[0].1.meta == grid[1].1.meta {
+            let (src, dst) = match (pats(&grid[0].1), pats(&grid[1].1)) {
+                (Some(_), None) => (&grid[0], &grid[1]),
+                (None, Some(_)) => (&grid[1], &grid[0]),
+                _ => return Err("模様のある旗と無地の旗を並べる".into()),
+            };
+            let mut out = src.1.clone();
+            out.count = 1;
+            out.stack_id = 0;
+            take_one(self, dst.0, &dst.1, changes);
+            return Ok(out);
+        }
+        Err("作業台の特別なレシピに合わない".into())
+    }
+
+    /// 機織り機: 旗に模様を 1 つ足す（tag.Patterns: Color・Pattern。色は 15 − 羊毛の色の番号）
+    fn loom(&mut self, t: &Tables, pattern: &str, changes: &mut Vec<Change>, setc: &SetC<'_>) -> std::result::Result<Stack, String> {
+        let banner = self.get(Inv::Ui, ui_slot::LOOM_INPUT).cloned().ok_or("旗が無い")?;
+        if t.name(banner.id) != "minecraft:banner" {
+            return Err("旗ではない".into());
+        }
+        let dye = self.get(Inv::Ui, ui_slot::LOOM_DYE).cloned().ok_or("染料が無い")?;
+        const COLOURS: [&str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"];
+        let dn = t.name(dye.id).trim_start_matches("minecraft:");
+        let c = match dn {
+            "ink_sac" => 15,
+            "bone_meal" => 0,
+            "lapis_lazuli" => 11,
+            "cocoa_beans" => 12,
+            _ => COLOURS.iter().position(|c| dn == format!("{c}_dye")).ok_or("染料ではない")?,
+        };
+        // 旗の模様の物が要る模様（物は減らない）
+        let need = match pattern {
+            "cre" => Some("creeper_banner_pattern"),
+            "sku" => Some("skull_banner_pattern"),
+            "flo" => Some("flower_banner_pattern"),
+            "moj" => Some("mojang_banner_pattern"),
+            "bri" => Some("field_masoned_banner_pattern"),
+            "cbo" => Some("bordure_indented_banner_pattern"),
+            "glb" => Some("globe_banner_pattern"),
+            "pig" => Some("piglin_banner_pattern"),
+            "flw" => Some("flow_banner_pattern"),
+            "gus" => Some("guster_banner_pattern"),
+            _ => None,
+        };
+        if let Some(need) = need {
+            let have = self.get(Inv::Ui, ui_slot::LOOM_MATERIAL).map(|m| t.name(m.id).trim_start_matches("minecraft:").to_string());
+            if have.as_deref() != Some(need) {
+                return Err(format!("模様 {pattern} には {need} が要る"));
+            }
+        }
+        let mut out = banner.clone();
+        out.count = 1;
+        out.stack_id = 0;
+        let mut tag = out.nbt.clone().unwrap_or_default();
+        let mut list = match tag.get("Patterns") {
+            Some(Value::List(_, l)) => l.clone(),
+            _ => vec![],
+        };
+        if list.len() >= 6 {
+            return Err("模様は 6 つまで".into());
+        }
+        list.push(Value::Compound(Compound::new().with("Color", Value::Int(15 - c as i32)).with("Pattern", Value::String(pattern.to_string()))));
+        tag.insert("Patterns", Value::List(10, list));
+        out.nbt = Some(tag);
+        let dec = |s: Stack| {
+            let mut s = s;
+            s.count -= 1;
+            Some(s)
+        };
+        setc(self, cid::LOOM_INPUT, Inv::Ui, ui_slot::LOOM_INPUT, dec(banner), changes);
+        setc(self, cid::LOOM_DYE, Inv::Ui, ui_slot::LOOM_DYE, dec(dye), changes);
+        Ok(out)
+    }
+
+    /// ItemStackRequest をまとめて処理する。
+    /// 取引を開いていれば trade（通った取引の (番号, 回数) を返す）。
+    pub fn handle(&mut self, reqs: &[Request], t: &Tables, creative: bool, trade: Option<&crate::game::mobs::trade::OpenTrade>) -> (Vec<u8>, Vec<Stack>, Vec<(usize, u8)>) {
+        self.handle_at(reqs, t, creative, &mut StationCtx::default(), trade)
+    }
+
+    /// 作業ブロックの文脈つき。
+    pub fn handle_at(&mut self, reqs: &[Request], t: &Tables, creative: bool, st: &mut StationCtx, trade: Option<&crate::game::mobs::trade::OpenTrade>) -> (Vec<u8>, Vec<Stack>, Vec<(usize, u8)>) {
+        let mut dropped_all = vec![];
+        let mut traded_all = vec![];
+        let resp = crate::proto::packets::packet(148, |w| {
+            w.varu32(reqs.len() as u32);
+            for req in reqs {
+                let backup = (self.main.clone(), self.armor.clone(), self.offhand.clone(), self.ui.clone(), self.opened.clone());
+                let mut changes = vec![];
+                let mut dropped = vec![];
+                let before = (st.levels_used, st.xp_out, st.anvil_used, st.enchanted);
+                let mut traded = vec![];
+                match self.apply(req, t, creative, &mut changes, &mut dropped, st, trade, &mut traded) {
+                    Ok(()) => {
+                        traded_all.extend(traded);
+                        // 前の要求の番号を覚える（新しい 64 件まで。中身は apply の中で入れた）
+                        self.change_order.push(req.id);
+                        if self.change_order.len() > 64 {
+                            let old = self.change_order.remove(0);
+                            self.changes.remove(&old);
+                        }
+                        dropped_all.extend(dropped);
+                        w.u8(0).vari32(req.id);
+                        // 入れ物ごとにまとめる
+                        let mut by: Vec<((u8, Option<u32>), Vec<&Change>)> = vec![];
+                        for c in &changes {
+                            match by.iter_mut().find(|(k, _)| *k == (c.container, c.dyn_id)) {
+                                Some((_, v)) => v.push(c),
+                                None => by.push(((c.container, c.dyn_id), vec![c])),
+                            }
+                        }
+                        w.bool(!by.is_empty());
+                        if !by.is_empty() {
+                            w.varu32(by.len() as u32);
+                            for ((container, dyn_id), cs) in by {
+                                w.u8(container).bool(dyn_id.is_some());
+                                if let Some(d) = dyn_id {
+                                    w.u32(d);
+                                }
+                                w.varu32(cs.len() as u32);
+                                for c in cs {
+                                    w.u8(c.slot).u8(c.slot).u8(c.count);
+                                    w.bool(c.stack_id > 0);
+                                    if c.stack_id > 0 {
+                                        w.vari32(c.stack_id);
+                                    }
+                                    w.string(&c.name).bool(false).vari32(0);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("持ち物: 要求 {} を断った: {e}（{:?}）", req.id, req.actions);
+                        // 番号がずれたまま続けると、何をしても戻される。持ち物を丸ごと送り直してそろえる
+                        self.rejected = true;
+                        self.changes.remove(&req.id);
+                        (self.main, self.armor, self.offhand, self.ui, self.opened) = backup;
+                        (st.levels_used, st.xp_out, st.anvil_used, st.enchanted) = before;
+                        w.u8(1).vari32(req.id).bool(false);
+                    }
+                }
+                // UI（作業台の結果など）は終わったら空にする
+                self.last_created = self.ui[CRAFT_RESULT].take();
+            }
+        });
+        (resp, dropped_all, traded_all)
+    }
+}
+
+// ---- 保存（BDS の player_server_* と同じ形の NBT） ----
+
+pub fn stack_to_nbt(s: &Stack, slot: u8, t: &Tables, blocks: &crate::data::Blocks) -> Compound {
+    let mut c = Compound::new();
+    c.insert("Count", Value::Byte(s.count as i8));
+    c.insert("Damage", Value::Short(s.meta as i16));
+    c.insert("Name", Value::String(t.name(s.id).to_string()));
+    c.insert("Slot", Value::Byte(slot as i8));
+    c.insert("WasPickedUp", Value::Byte(0));
+    if s.block_rid != 0 {
+        if let Some(b) = blocks.by_hash(s.block_rid) {
+            let mut bc = Compound::new();
+            bc.insert("name", Value::String(b.name.clone()));
+            bc.insert("states", Value::Compound(b.states.clone()));
+            bc.insert("version", Value::Int(b.version));
+            c.insert("Block", Value::Compound(bc));
+        }
+    }
+    if let Some(n) = &s.nbt {
+        let n = if n.get(super::bundle::ID).is_some() || n.get(super::bundle::CONTENT).is_some() { super::bundle::tag_for_save(n, t, blocks) } else { n.clone() };
+        c.insert("tag", Value::Compound(n));
+    }
+    c
+}
+
+pub fn stack_from_nbt(c: &Compound, t: &Tables) -> Option<(u8, Stack)> {
+    let name = c.str("Name")?;
+    let info = t.by_name(name)?;
+    let block_rid = c
+        .compound("Block")
+        .and_then(|b| Some(crate::data::network_block_hash(b.str("name")?, &b.compound("states").cloned().unwrap_or_default())))
+        .unwrap_or(0);
+    let s = Stack {
+        id: info.id,
+        meta: c.int("Damage").unwrap_or(0) as u32,
+        count: c.int("Count").unwrap_or(1).clamp(1, 255) as u8,
+        block_rid,
+        nbt: c.compound("tag").cloned().and_then(|mut n| {
+            // バンドルの中身を中の形へ（bundle.rs）
+            if n.get(super::bundle::CONTENT).is_some() || n.get(super::bundle::ID).is_some() {
+                super::bundle::tag_from_save(&mut n, t);
+                return (!n.0.is_empty()).then_some(n);
+            }
+            Some(n)
+        }),
+        stack_id: 0,
+    };
+    Some((c.int("Slot").unwrap_or(0) as u8, s))
+}
+
+fn list_of(v: &[Option<Stack>], t: &Tables, blocks: &crate::data::Blocks) -> Value {
+    Value::List(10, v.iter().enumerate().map(|(i, s)| Value::Compound(s.as_ref().map(|s| stack_to_nbt(s, i as u8, t, blocks)).unwrap_or_else(|| empty_item(i as u8)))).collect())
+}
+
+fn empty_item(slot: u8) -> Compound {
+    let mut c = Compound::new();
+    c.insert("Count", Value::Byte(0));
+    c.insert("Damage", Value::Short(0));
+    c.insert("Name", Value::String(String::new()));
+    c.insert("Slot", Value::Byte(slot as i8));
+    c.insert("WasPickedUp", Value::Byte(0));
+    c
+}
+
+impl PlayerInventory {
+    /// BDS と同じ名前の項目（Inventory・Armor・Offhand・SelectedInventorySlot）。
+    pub fn to_nbt(&self, c: &mut Compound, t: &Tables, blocks: &crate::data::Blocks) {
+        c.insert("Inventory", list_of(&self.main, t, blocks));
+        c.insert("Armor", list_of(&self.armor, t, blocks));
+        c.insert("Offhand", list_of(&self.offhand, t, blocks));
+        // 開いている間は opened が新しい
+        let ender = if self.ender_open { self.opened.as_ref().unwrap_or(&self.ender) } else { &self.ender };
+        c.insert("EnderChestInventory", list_of(ender, t, blocks));
+        c.insert("SelectedInventorySlot", Value::Int(self.held_slot as i32));
+    }
+
+    pub fn from_nbt(&mut self, c: &Compound, t: &Tables) {
+        let load = |k: &str, n: usize, inv: &mut PlayerInventory, which: Inv| {
+            if let Some(Value::List(_, l)) = c.get(k) {
+                for (i, v) in l.iter().enumerate() {
+                    if let Value::Compound(e) = v {
+                        if let Some((slot, s)) = stack_from_nbt(e, t) {
+                            let slot = if k == "Inventory" || k == "EnderChestInventory" { slot as usize } else { i };
+                            if slot < n {
+                                inv.set(which, slot, Some(s));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        load("Inventory", 36, self, Inv::Main);
+        load("Armor", 4, self, Inv::Armor);
+        load("Offhand", 1, self, Inv::Offhand);
+        load("EnderChestInventory", 27, self, Inv::Ender);
+        self.held_slot = c.int("SelectedInventorySlot").unwrap_or(0).clamp(0, 8) as u8;
+    }
+}

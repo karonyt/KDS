@@ -1,0 +1,88 @@
+//! Java の人が乗る（馬・ロバ・ラバ・ブタ・ストライダー・ボート・トロッコ）。乗る・降りる・動かすは統合版と同じ処理（game/mobs/ride.rs）へ渡す。
+//! - 乗る: 触る（INTERACT → Event::Interact）。統合版と同じ。
+//! - 動かす: Java の乗り物はクライアントが動かす（MOVE_VEHICLE: 位置 f64×3・向き f32×2・地面 bool）→ Event::VehicleMove（統合版の MoveActorAbsolute と同じ）。
+//!   サーバーが動かす乗り物（トロッコ・ブタ）は PLAYER_INPUT の前後左右を統合版の MoveVector（x 左右・y 前後）にする。
+//! - 降りる: PLAYER_INPUT のしゃがむを押したとき → Event::Dismount。
+//! - 見せる: 誰が何に乗っているか（Session.body.riding）を SET_PASSENGERS（乗り物・乗る人の並び）で送る。
+use super::codec::{R, W};
+use super::data::JavaData;
+use super::fast::FastMap;
+use crate::game::session::{Event, Session};
+use crate::nethernet::server::ConnId;
+use std::collections::HashMap;
+use std::io;
+
+/// その tick の「乗り物 → 乗っている人」（全員で 1 回だけ作る）
+pub(crate) fn riders(sessions: &HashMap<ConnId, Session>) -> FastMap<u64, Vec<i32>> {
+    let mut m: FastMap<u64, Vec<i32>> = FastMap::default();
+    for o in sessions.values() {
+        if let Some((v, _, _)) = o.body.riding {
+            m.entry(v).or_default().push(o.runtime_id as i32);
+        }
+    }
+    for v in m.values_mut() {
+        v.sort_unstable();
+    }
+    m
+}
+
+/// SET_PASSENGERS: 見えている乗り物の乗る人が変わったら送る
+pub(crate) fn sync(sent: &mut FastMap<u64, Vec<i32>>, riders: &FastMap<u64, Vec<i32>>, tracked: &dyn Fn(u64) -> bool, data: &JavaData) -> Vec<W> {
+    let mut out = vec![];
+    let pk = |v: u64, list: &[i32]| {
+        let mut w = W::packet(data.pid("play", "clientbound", "CLIENTBOUND_SET_PASSENGERS"));
+        w.varint(v as i32).varint(list.len() as i32);
+        for p in list {
+            w.varint(*p);
+        }
+        w
+    };
+    for (v, list) in riders {
+        if !tracked(*v) {
+            continue;
+        }
+        if sent.get(v) != Some(list) {
+            out.push(pk(*v, list));
+            sent.insert(*v, list.clone());
+        }
+    }
+    let gone: Vec<u64> = sent.keys().copied().filter(|v| !riders.contains_key(v) || !tracked(*v)).collect();
+    for v in gone {
+        sent.remove(&v);
+        if tracked(v) {
+            out.push(pk(v, &[]));
+        }
+    }
+    out
+}
+
+/// PLAYER_INPUT（forward 1・backward 2・left 4・right 8・jump 16・shift 32・sprint 64）
+pub(crate) fn input(s: &mut Session, f: u8) {
+    let was = s.body.sneaking;
+    // inputpermission: しゃがむ・降りるを止めている
+    let f = if super::input::sneak_locked(s) || (s.body.riding.is_some() && super::input::dismount_locked(s)) { f & !0x20 } else { f };
+    if std::env::var_os("KARO_JAVA_DEBUG").is_some() {
+        eprintln!("java-debug: 操作 {f:#04x}・乗っている {:?}・前のしゃがみ {was}", s.body.riding.map(|r| r.0));
+    }
+    s.body.sneaking = f & 0x20 != 0;
+    // スクリプトの playerButtonInput は input.rs の keys が SneakDown の変わり目で出す
+    let fwd = (f & 1 != 0) as i32 - (f & 2 != 0) as i32;
+    let side = (f & 4 != 0) as i32 - (f & 8 != 0) as i32;
+    s.move_vec = [side as f32, fwd as f32];
+    if s.body.riding.is_some() && s.body.sneaking && !was {
+        s.events.push(Event::Dismount);
+    }
+}
+
+/// MOVE_VEHICLE（26.3: PositionAndRotation = 位置 f64×3・yaw f32・pitch f32、地面 bool）
+pub(crate) fn move_vehicle(s: &mut Session, r: &mut R) -> io::Result<()> {
+    let pos = [r.f64()? as f32, r.f64()? as f32, r.f64()? as f32];
+    let yaw = r.f32()?;
+    let _pitch = r.f32()?;
+    if let Some((v, _, _)) = s.body.riding {
+        if pos.iter().all(|x| x.is_finite()) {
+            s.events.push(Event::VehicleMove(v, pos, yaw));
+        }
+    }
+    Ok(())
+}

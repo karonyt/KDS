@@ -1,0 +1,525 @@
+//! 自然に湧く・消える。
+//! 湧き方は BDS の spawn_rules（地上/地下・明るさ・難しさ・重み・群れ・足元のブロック・高さ）。
+//! 上限は Bedrock の population control（プレイヤーのまわり 9×9 チャンクで 敵 地上 8/洞窟 16・動物 地上 4。Minecraft Wiki「Mob spawning」）。
+//! 場所はプレイヤーから 24〜44 ブロック（simulation distance 4 のとき）。
+//! バイオーム: チャンクの Data3D（ワールドの記録）からその場所のバイオームの番号を読み、data/vanilla/<版>/biomes.json
+//! （tools/biomes-from-bp.py。BDS の biomes/*.biome.json の minecraft:tags）でタグを引く。
+//! Data3D の無いチャンク・番号の分からないバイオームは「monster」「animal」「overworld」のタグがあるとみなす。
+//! 行動パックの spawn_rules（独自モブ）も同じ形に直して同じ処理で湧かせる（from_bp。条件は下の Cond）。
+//! 密度（density_limit）は同じ種類の数を、プレイヤーのまわり 9×9 チャンクで地上・洞窟に分けて数える。
+//! 光: light.rs（ブロックの光・空の光をサブチャンクごとに計算して覚える）。空の光から時刻と雨の分（sky_level）を引く。
+//! 敵（population monster）はブロックの光 0 のときだけ・明るさ（空とブロックの大きいほう）は spawn_rules の brightness_filter（ゾンビなど 0〜7）。
+
+use super::physics::Terrain;
+use crate::game::session::Shared;
+use serde_json::Value;
+
+/// biome_filter（has_biome_tag の木。all_of / any_of / none_of）
+#[derive(Clone, Debug)]
+pub enum BiomeFilter {
+    Tag(String, bool),
+    All(Vec<BiomeFilter>),
+    Any(Vec<BiomeFilter>),
+    /// 分からない条件（通す）
+    Pass,
+}
+
+impl BiomeFilter {
+    pub fn parse(v: &Value) -> Self {
+        if let Some(a) = v.as_array() {
+            return BiomeFilter::All(a.iter().map(Self::parse).collect());
+        }
+        let list = |k: &str| {
+            v.get(k).map(|x| match x.as_array() {
+                Some(a) => a.iter().map(Self::parse).collect(),
+                None => vec![Self::parse(x)],
+            })
+        };
+        if let Some(l) = list("all_of").or_else(|| list("AND")) {
+            return BiomeFilter::All(l);
+        }
+        if let Some(l) = list("any_of").or_else(|| list("OR")) {
+            return BiomeFilter::Any(l);
+        }
+        if let Some(l) = list("none_of") {
+            return BiomeFilter::All(
+                l.into_iter()
+                    .map(|f| match f {
+                        BiomeFilter::Tag(t, want) => BiomeFilter::Tag(t, !want),
+                        other => other,
+                    })
+                    .collect(),
+            );
+        }
+        match v.get("test").and_then(|x| x.as_str()) {
+            Some("has_biome_tag") => {
+                let op = v.get("operator").and_then(|x| x.as_str()).unwrap_or("==");
+                let want = !matches!(op, "!=" | "not" | "<>");
+                BiomeFilter::Tag(v.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string(), want)
+            }
+            _ => BiomeFilter::Pass,
+        }
+    }
+    pub fn eval(&self, has: &dyn Fn(&str) -> bool) -> bool {
+        match self {
+            BiomeFilter::Tag(t, want) => has(t) == *want,
+            BiomeFilter::All(l) => l.iter().all(|f| f.eval(has)),
+            BiomeFilter::Any(l) => l.is_empty() || l.iter().any(|f| f.eval(has)),
+            BiomeFilter::Pass => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Cond {
+    pub surface: bool,
+    pub underground: bool,
+    /// 水の中に湧く（spawns_underwater）
+    pub water: bool,
+    pub light: Option<(i32, i32)>,
+    pub difficulty: Option<(i32, i32)>,
+    pub weight: u32,
+    pub herd: (i32, i32),
+    pub on: Vec<String>,
+    pub tags: Vec<(String, bool)>,
+    /// 行動パックの biome_filter（そのままの木）
+    pub biome: Option<BiomeFilter>,
+    /// 置けないブロック（spawns_on_block_prevented_filter）
+    pub not_on: Vec<String>,
+    pub y: Option<(i32, i32)>,
+    /// 同じ種類の数の上限（地上・洞窟。-1 = なし）
+    pub density: (i32, i32),
+    /// プレイヤーからの距離（distance_filter）
+    pub distance: Option<(f32, f32)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Rules {
+    pub population: String,
+    pub conds: Vec<Cond>,
+}
+
+fn diff(s: &str) -> i32 {
+    match s {
+        "peaceful" => 0,
+        "easy" => 1,
+        "normal" => 2,
+        _ => 3,
+    }
+}
+
+impl Rules {
+    pub fn parse(v: &Value) -> Self {
+        let pair = |x: Option<&Value>| x.and_then(|a| a.as_array()).map(|a| (a[0].as_i64().unwrap_or(0) as i32, a[1].as_i64().unwrap_or(0) as i32));
+        let conds = v
+            .get("conditions")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .map(|c| Cond {
+                surface: c.get("surface").and_then(|x| x.as_bool()).unwrap_or(false),
+                underground: c.get("underground").and_then(|x| x.as_bool()).unwrap_or(false),
+                water: c.get("water").and_then(|x| x.as_bool()).unwrap_or(false),
+                biome: None,
+                not_on: vec![],
+                density: pair(c.get("density")).unwrap_or((-1, -1)),
+                distance: None,
+                light: pair(c.get("light")),
+                difficulty: c.get("difficulty").and_then(|x| x.as_array()).map(|a| (diff(a[0].as_str().unwrap_or("")), diff(a[1].as_str().unwrap_or("")))),
+                weight: c.get("weight").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                herd: pair(c.get("herd")).unwrap_or((1, 1)),
+                on: c.get("on").and_then(|x| x.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(),
+                tags: c
+                    .get("tags")
+                    .and_then(|x| x.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| Some((t.get(0)?.as_str()?.to_string(), t.get(1)?.as_bool()?)))
+                    .collect(),
+                y: pair(c.get("y")),
+            })
+            .collect();
+        Rules { population: v.get("population").and_then(|x| x.as_str()).unwrap_or("").to_string(), conds }
+    }
+
+    /// 行動パックの spawn_rules（minecraft:spawn_rules の JSON）から。(identifier, 表)
+    pub fn from_bp(j: &Value) -> Option<(String, Self)> {
+        let s = j.get("minecraft:spawn_rules")?;
+        let id = s.get("description")?.get("identifier")?.as_str()?.to_string();
+        let population = s.get("description").and_then(|d| d.get("population_control")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let num = |v: Option<&Value>, k: &str, d: f64| v.and_then(|x| x.get(k)).and_then(|x| x.as_f64()).unwrap_or(d);
+        let blocks = |v: Option<&Value>| -> Vec<String> {
+            let one = |x: &Value| x.as_str().map(String::from).or_else(|| x.get("name").and_then(|n| n.as_str()).map(String::from));
+            let mut l: Vec<String> = match v {
+                Some(Value::Array(a)) => a.iter().filter_map(one).collect(),
+                Some(x) => one(x).into_iter().collect(),
+                None => vec![],
+            };
+            for n in l.iter_mut() {
+                if !n.contains(':') {
+                    *n = format!("minecraft:{n}");
+                }
+            }
+            l
+        };
+        let mut conds = vec![];
+        for c in s.get("conditions").and_then(|x| x.as_array()).into_iter().flatten() {
+            let b = c.get("minecraft:brightness_filter");
+            let df = c.get("minecraft:difficulty_filter");
+            let herd = match c.get("minecraft:herd") {
+                Some(Value::Array(a)) => a.first().cloned(),
+                x => x.cloned(),
+            };
+            let dl = c.get("minecraft:density_limit");
+            let hf = c.get("minecraft:height_filter");
+            let ds = c.get("minecraft:distance_filter");
+            let dname = |k: &str| df.and_then(|d| d.get(k)).and_then(|x| x.as_str()).map(String::from);
+            conds.push(Cond {
+                surface: c.get("minecraft:spawns_on_surface").is_some(),
+                underground: c.get("minecraft:spawns_underground").is_some(),
+                water: c.get("minecraft:spawns_underwater").is_some(),
+                light: b.map(|_| (num(b, "min", 0.0) as i32, num(b, "max", 15.0) as i32)),
+                difficulty: df.map(|_| (diff(&dname("min").unwrap_or_else(|| "peaceful".into())), diff(&dname("max").unwrap_or_else(|| "hard".into())))),
+                weight: c.get("minecraft:weight").map(|w| num(Some(w), "default", 0.0) as u32).unwrap_or(100),
+                herd: herd.as_ref().map(|h| (num(Some(h), "min_size", 1.0) as i32, num(Some(h), "max_size", 1.0) as i32)).unwrap_or((1, 1)),
+                on: blocks(c.get("minecraft:spawns_on_block_filter")),
+                not_on: blocks(c.get("minecraft:spawns_on_block_prevented_filter")),
+                tags: vec![],
+                biome: c.get("minecraft:biome_filter").map(BiomeFilter::parse),
+                y: hf.map(|_| (num(hf, "min", -64.0) as i32, num(hf, "max", 320.0) as i32)),
+                density: dl.map(|_| (num(dl, "surface", -1.0) as i32, num(dl, "underground", -1.0) as i32)).unwrap_or((-1, -1)),
+                distance: ds.map(|_| (num(ds, "min", 0.0) as f32, num(ds, "max", 1e9) as f32)),
+            });
+        }
+        Some((id, Rules { population, conds }))
+    }
+}
+
+/// バイオームの表（番号 → タグ）。data/vanilla/<版>/biomes.json（tools/biomes-from-bp.py）
+fn biome_tags() -> &'static std::collections::HashMap<u32, Vec<String>> {
+    static T: std::sync::OnceLock<std::collections::HashMap<u32, Vec<String>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let raw: &[u8] = include_bytes!("../../../data/vanilla/1.26.66/biomes.json");
+        let v: Value = serde_json::from_slice(raw).unwrap_or(Value::Null);
+        let mut m = std::collections::HashMap::new();
+        for (_, b) in v.as_object().into_iter().flatten() {
+            let Some(id) = b.get(0).and_then(|x| x.as_u64()) else { continue };
+            let tags = b.get(1).and_then(|x| x.as_array()).into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect();
+            m.insert(id as u32, tags);
+        }
+        m
+    })
+}
+
+/// その場所のバイオームのタグ（分からなければ None = ASSUMED_TAGS）
+pub fn biome_tags_at(sh: &Shared, p: [i32; 3]) -> Option<&'static [String]> {
+    let id = biome_at(sh, p)?;
+    tags_of(id)
+}
+
+/// バイオームの番号 → タグ（BDS の biomes/*.json）
+pub fn tags_of(id: u32) -> Option<&'static [String]> {
+    biome_tags().get(&id).map(|v| v.as_slice()).or_else(|| crate::game::bp::biome::by_id(id).map(|d| d.tags.as_slice()))
+}
+
+/// バイオームの名前（mc:salt_flats・minecraft:desert・desert）→ (表示の名前, 番号)
+pub fn biome_id_of(name: &str) -> Option<(String, u32)> {
+    if let Some(d) = crate::game::bp::biome::by_name(name) {
+        return Some((d.name.clone(), d.id as u32));
+    }
+    static NAMES: std::sync::OnceLock<std::collections::HashMap<String, u32>> = std::sync::OnceLock::new();
+    let m = NAMES.get_or_init(|| {
+        let raw: &[u8] = include_bytes!("../../../data/vanilla/1.26.66/biomes.json");
+        let v: Value = serde_json::from_slice(raw).unwrap_or(Value::Null);
+        v.as_object().into_iter().flatten().filter_map(|(n, b)| Some((n.clone(), b.get(0)?.as_u64()? as u32))).collect()
+    });
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    m.get(short).map(|i| (format!("minecraft:{short}"), *i))
+}
+
+/// /locate biome: 保存してあるチャンクの中で、from から四角の輪で外へ 64 ブロックおきに探す（半径 3200 まで）。
+/// BDS は生成の仕組みから探すので、まだ無い所も見つける。karo は生成済みの所だけ。y は地表（Data3D の高さ）
+pub fn locate_biome(sh: &Shared, name: &str, from: [i32; 2]) -> Option<(String, [i32; 3])> {
+    let (full, want) = biome_id_of(name)?;
+    let w = sh.world()?;
+    const STEP: i32 = 64;
+    for r in 0..=(3200 / STEP) {
+        for i in -r..=r {
+            let ring: [(i32, i32); 4] = [(i, -r), (i, r), (-r, i), (r, i)];
+            for (k, (dx, dz)) in ring.into_iter().enumerate() {
+                if r == 0 && k > 0 || (k >= 2 && (i == -r || i == r)) {
+                    continue;
+                }
+                let (x, z) = (from[0] + dx * STEP, from[1] + dz * STEP);
+                let Some(raw) = w.raw_record(x >> 4, z >> 4, crate::world::bedrock::TAG_DATA3D, &sh.blocks, sh.fallback_block) else { continue };
+                let hi = (((z & 15) << 4) | (x & 15)) as usize * 2;
+                let top = raw.get(hi..hi + 2).map(|b| i16::from_le_bytes([b[0], b[1]]) as i32 - 64).unwrap_or(64);
+                if biome_in_data3d(&raw, [x, top.max(-64), z]) == Some(want) {
+                    return Some((full, [x, top, z]));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// チャンクの Data3D からバイオームの番号（地上のみ。y は -64 から 16 ずつの区切り）
+pub fn biome_at(sh: &Shared, p: [i32; 3]) -> Option<u32> {
+    let w = sh.world()?;
+    let raw = w.raw_record(p[0] >> 4, p[2] >> 4, crate::world::bedrock::TAG_DATA3D, &sh.blocks, sh.fallback_block)?;
+    biome_in_data3d(&raw, p)
+}
+
+/// Data3D（高さ 512 バイト + サブチャンクごとのバイオームの並び。-64 から）から 1 か所を読む。
+pub fn biome_in_data3d(d: &[u8], p: [i32; 3]) -> Option<u32> {
+    let want = ((p[1] + 64) >> 4).max(0) as usize;
+    let idx = (((p[0] & 15) << 8) | ((p[2] & 15) << 4) | (p[1] & 15)) as usize;
+    let mut i = 512usize;
+    let rd = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(d.get(i..i + 4)?.try_into().ok()?)) };
+    let mut last: Option<u32> = None;
+    for sub in 0..=want {
+        let h = *d.get(i)?;
+        i += 1;
+        let bits = h >> 1;
+        if bits == 0x7f {
+            // 前と同じ
+            if sub == want {
+                return last;
+            }
+            continue;
+        }
+        let words = crate::world::bedrock::word_count(bits);
+        let wstart = i;
+        i += words * 4;
+        let n = if bits == 0 {
+            1
+        } else {
+            let n = rd(i)? as usize;
+            i += 4;
+            n
+        };
+        let pal = i;
+        i += n * 4;
+        let v = if bits == 0 {
+            rd(pal)?
+        } else {
+            let per = 32 / bits as usize;
+            let word = rd(wstart + (idx / per) * 4)?;
+            let k = (word >> ((idx % per) * bits as usize)) & ((1u32 << bits) - 1);
+            rd(pal + k as usize * 4)?
+        };
+        if sub == want {
+            return Some(v);
+        }
+        last = Some(v);
+    }
+    last
+}
+
+
+/// バイオームを見ないあいだ、どこにでもあるとみなすタグ。
+const ASSUMED_TAGS: &[&str] = &["monster", "animal", "overworld", "overworld_generation"];
+
+/// バイオームのタグを持つか（biome が None なら ASSUMED_TAGS）
+fn has_tag(biome: Option<&[String]>, t: &str) -> bool {
+    match biome {
+        Some(b) => b.iter().any(|x| x == t),
+        None => ASSUMED_TAGS.contains(&t),
+    }
+}
+
+fn tags_ok(tags: &[(String, bool)], biome: Option<&[String]>) -> bool {
+    tags.iter().all(|(t, req)| {
+        let has = if let Some(any) = t.strip_prefix("any:") { any.split(',').any(|x| has_tag(biome, x)) } else { has_tag(biome, t) };
+        has == *req
+    })
+}
+
+/// 自然に湧かせるモブ（表の作りが同じなので、ここへ足せば湧く）。
+pub const NATURAL: &[&str] = &[
+    "minecraft:zombie",
+    "minecraft:skeleton",
+    "minecraft:creeper",
+    "minecraft:spider",
+    "minecraft:enderman",
+    "minecraft:cow",
+    "minecraft:pig",
+    "minecraft:sheep",
+    "minecraft:chicken",
+    // バイオームで決まる敵（砂漠のハスク・凍ったバイオームのストレイ）とウィッチ
+    "minecraft:husk",
+    "minecraft:stray",
+    "minecraft:witch",
+];
+
+/// 空の明るさ（時刻から。0〜15）。
+pub fn sky_level(time: i64, raining: bool) -> i32 {
+    let t = time.rem_euclid(24000);
+    let l = match t {
+        0..=12000 => 15,
+        12001..=13800 => 15 - ((t - 12000) * 11 / 1800) as i32,
+        13801..=22200 => 4,
+        22201..=23999 => 4 + ((t - 22200) * 11 / 1800) as i32,
+        _ => 15,
+    };
+    if raining { (l - 3).max(4) } else { l }
+}
+
+/// 空の光（light.rs の時刻を引く前の値）から、時刻と雨の分を引いた値。sky は sky_level の値。
+pub fn sky_now(raw: i32, sky: i32) -> i32 {
+    (raw - (15 - sky)).max(0)
+}
+
+/// 湧く場所の様子（natural_spawn が作る）
+pub struct Spot<'a> {
+    pub p: [i32; 3],
+    pub surface: bool,
+    /// 水の中（spawns_underwater の条件だけ通る）
+    pub water: bool,
+    pub light: i32,
+    pub difficulty: i32,
+    /// バイオームのタグ（None = 分からない）
+    pub biome: Option<&'a [String]>,
+    /// いちばん近いプレイヤーまでの距離
+    pub player_dist: f32,
+}
+
+/// 湧く場所でのモブ選び（重みで）。返すのは (表の番号, 群れの数)。
+/// caps_ok は population の上限、density は表の番号 → まわりの同じ種類の数（地上・洞窟は Spot に合わせて呼ぶ側が分ける）。
+pub fn choose(
+    tables: &super::defs::MobTables,
+    t: &mut Terrain,
+    sh: &Shared,
+    spot: &Spot,
+    caps_ok: &dyn Fn(&str) -> bool,
+    density: &dyn Fn(usize) -> i32,
+    rng: &mut crate::game::items::Rng,
+) -> Option<(usize, i32)> {
+    let p = spot.p;
+    let below = t.block(sh, [p[0], p[1] - 1, p[2]]);
+    let below_name = sh.blocks.by_hash(below).map(|b| b.name.as_str()).unwrap_or("");
+    let mut cands: Vec<(usize, u32, (i32, i32))> = vec![];
+    for &idx in &tables.natural {
+        let name = tables.defs[idx].id.as_str();
+        // ファントムは眠らない日数で湧く（phantom.rs）。spawn_rules にはあるが自然には湧かせない
+        if name == "minecraft:phantom" {
+            continue;
+        }
+        let Some(r) = tables.spawn.get(name) else { continue };
+        if !caps_ok(&r.population) {
+            continue;
+        }
+        for c in &r.conds {
+            let place_ok = if spot.water { c.water } else { (spot.surface && c.surface) || (!spot.surface && c.underground) };
+            if !place_ok || c.weight == 0 {
+                continue;
+            }
+            if c.light.is_some_and(|(lo, hi)| spot.light < lo || spot.light > hi) || c.difficulty.is_some_and(|(lo, hi)| spot.difficulty < lo || spot.difficulty > hi) {
+                continue;
+            }
+            if !spot.water && !c.on.is_empty() && !c.on.iter().any(|b| b == below_name) {
+                continue;
+            }
+            if c.not_on.iter().any(|b| b == below_name) {
+                continue;
+            }
+            if c.y.is_some_and(|(lo, hi)| p[1] < lo || p[1] > hi) || !tags_ok(&c.tags, spot.biome) {
+                continue;
+            }
+            if c.biome.as_ref().is_some_and(|f| !f.eval(&|tag| has_tag(spot.biome, tag))) {
+                continue;
+            }
+            if c.distance.is_some_and(|(lo, hi)| spot.player_dist < lo || spot.player_dist > hi) {
+                continue;
+            }
+            let lim = if spot.surface { c.density.0 } else { c.density.1 };
+            if lim >= 0 && density(idx) >= lim {
+                continue;
+            }
+            cands.push((idx, c.weight, c.herd));
+        }
+    }
+    let total: u32 = cands.iter().map(|c| c.1).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut x = (rng.next() % total as u64) as u32;
+    for (idx, w, herd) in cands {
+        if x < w {
+            return Some((idx, rng.range(herd.0, herd.1.max(herd.0))));
+        }
+        x -= w;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn biome_filter_tree() {
+        let f = BiomeFilter::parse(&serde_json::json!({"all_of": [
+            {"test": "has_biome_tag", "value": "overworld"},
+            {"any_of": [{"test": "has_biome_tag", "value": "forest"}, {"test": "has_biome_tag", "value": "plains"}]},
+            {"test": "has_biome_tag", "operator": "!=", "value": "frozen"}
+        ]}));
+        let tags = |l: &'static [&'static str]| move |t: &str| l.contains(&t);
+        assert!(f.eval(&tags(&["overworld", "plains"])));
+        assert!(!f.eval(&tags(&["overworld", "desert"])));
+        assert!(!f.eval(&tags(&["overworld", "forest", "frozen"])));
+        let n = BiomeFilter::parse(&serde_json::json!({"none_of": [{"test": "has_biome_tag", "value": "ocean"}]}));
+        assert!(n.eval(&tags(&["plains"])));
+        assert!(!n.eval(&tags(&["ocean"])));
+    }
+
+    #[test]
+    fn bp_rules() {
+        let j = serde_json::json!({"format_version": "1.8.0", "minecraft:spawn_rules": {
+            "description": {"identifier": "mc:goblin", "population_control": "monster"},
+            "conditions": [{
+                "minecraft:spawns_on_surface": {}, "minecraft:spawns_underground": {},
+                "minecraft:brightness_filter": {"min": 0, "max": 7, "adjust_for_weather": true},
+                "minecraft:difficulty_filter": {"min": "easy", "max": "hard"},
+                "minecraft:weight": {"default": 30},
+                "minecraft:herd": {"min_size": 1, "max_size": 3},
+                "minecraft:density_limit": {"surface": 4, "underground": 6},
+                "minecraft:spawns_on_block_filter": ["grass_block", {"name": "minecraft:stone"}],
+                "minecraft:biome_filter": {"test": "has_biome_tag", "value": "forest"}
+            }]
+        }});
+        let (id, r) = Rules::from_bp(&j).unwrap();
+        assert_eq!(id, "mc:goblin");
+        assert_eq!(r.population, "monster");
+        let c = &r.conds[0];
+        assert!(c.surface && c.underground && !c.water);
+        assert_eq!(c.light, Some((0, 7)));
+        assert_eq!(c.difficulty, Some((1, 3)));
+        assert_eq!((c.weight, c.herd, c.density), (30, (1, 3), (4, 6)));
+        assert_eq!(c.on, vec!["minecraft:grass_block".to_string(), "minecraft:stone".to_string()]);
+        assert!(c.biome.as_ref().unwrap().eval(&|t| t == "forest"));
+    }
+
+    #[test]
+    fn data3d_biome() {
+        // 高さ 512 バイト、1 つ目のサブチャンクは 1 色（平原 1）、2 つ目は 1 bit（0 → 4 森, 1 → 21 ジャングル）、3 つ目は前と同じ
+        let mut d = vec![0u8; 512];
+        d.push(1);
+        d.extend(1u32.to_le_bytes());
+        d.push((1 << 1) | 1);
+        let mut words = vec![0u32; 128];
+        // idx = (x<<8)|(z<<4)|y の x=0,z=0,y=1 → bit 1 を 1 に
+        words[0] = 1 << 1;
+        for w in &words {
+            d.extend(w.to_le_bytes());
+        }
+        d.extend(2u32.to_le_bytes());
+        d.extend(4u32.to_le_bytes());
+        d.extend(21u32.to_le_bytes());
+        d.push((0x7f << 1) | 1);
+        assert_eq!(biome_in_data3d(&d, [5, -60, 7]), Some(1));
+        assert_eq!(biome_in_data3d(&d, [0, -48, 0]), Some(4));
+        assert_eq!(biome_in_data3d(&d, [0, -47, 0]), Some(21));
+        assert_eq!(biome_in_data3d(&d, [0, -31, 0]), Some(21));
+    }
+}

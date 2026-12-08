@@ -1,0 +1,18 @@
+# 化学・鍛冶: 1 品目を選んで、要る材料を見る
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /setblock 0 51 15018 mc:chemical_lab
+cmd /setblock -2 51 15018 mc:blacksmith
+sleep 1
+ans if:"slider" raw:[1]
+ans if:stack#01 idx:10
+mark
+useblock 0 51 15018 1
+sleep 5
+look
+ans if:"slider" raw:[1]
+ans if:stack#01 idx:10
+mark
+useblock -2 51 15018 1
+sleep 5
+look

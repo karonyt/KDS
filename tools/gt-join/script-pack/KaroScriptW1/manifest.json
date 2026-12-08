@@ -1,0 +1,75 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptW1",
+    "description": "karo-server の ScriptAPI の試験用（gt-join sw1: ワールド・ブロック・構造物・ルートテーブル・独自ブロックのコンポーネント・gametest・admin）",
+    "uuid": "b3606399-7686-4e89-ab7f-487c8c034dcd",
+    "version": [
+      1,
+      0,
+      0
+    ],
+    "min_engine_version": [
+      1,
+      21,
+      120
+    ]
+  },
+  "modules": [
+    {
+      "type": "data",
+      "uuid": "5d1c8e2a-3f47-4b9e-8a61-0c2d7e9f4b13",
+      "version": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "type": "script",
+      "language": "javascript",
+      "uuid": "fd7c30a9-27e5-4f8a-a932-441d8e51279b",
+      "version": [
+        1,
+        0,
+        0
+      ],
+      "entry": "scripts/main.js"
+    }
+  ],
+  "dependencies": [
+    {
+      "module_name": "@minecraft/server",
+      "version": "beta"
+    },
+    {
+      "module_name": "@minecraft/server-gametest",
+      "version": "beta"
+    },
+    {
+      "module_name": "@minecraft/server-admin",
+      "version": "beta"
+    }
+  ],
+  "settings": [
+    {
+      "type": "label",
+      "text": "KT"
+    },
+    {
+      "type": "toggle",
+      "name": "kt:flag",
+      "text": "flag",
+      "default": true
+    },
+    {
+      "type": "slider",
+      "name": "kt:level",
+      "text": "level",
+      "min": 0,
+      "max": 10,
+      "step": 1,
+      "default": 4
+    }
+  ]
+}

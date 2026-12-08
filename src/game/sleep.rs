@@ -1,0 +1,427 @@
+//! ベッドで眠る・出現地点・夜を飛ばす・リスポーンアンカー（バニラの統合版に合わせる）。
+//!
+//! - ベッド: 地上で触ると出現地点になる（「リスポーン地点を設定しました」）。夜（雨は少し早く・雷はいつでも）で、
+//!   近く（横 8・縦 5）に敵がいなければ眠る。眠っている姿は PlayerFlags（26）の眠る・BedPosition（28）で、ほかの人にも見える。
+//!   眠った人が playerssleepingpercentage（既定 100）% 以上、5 秒眠ると朝（時刻 0）になり、雨がやむ。
+//!   起きる: クライアントの StopSleeping（PlayerAction 6）・殴られた・朝になった・ベッドが壊れた。Animate 3（StopSleep）を配る。
+//!   ネザー・エンドでは爆発する（respawnblocksexplode が切ってあれば何もしない）。
+//! - 生き返る: ベッドが残っていて、まわりに立てる所があればそこへ。無い・ふさがっていれば世界の出現地点へ「ベッドが無いか、ふさがれています」。
+//! - リスポーンアンカー: グロウストーンで充填（4 まで）。ネザーで触ると出現地点、ほかの次元で触ると爆発。生き返るたびに 1 減る。
+//!
+//! 軽さ: 毎 tick 見るのは眠っている人だけ（いなければ何もしない）。爆発はブロックの処理の外（次の tick）で起こす。
+
+use super::blocks::place::{other_half, side, Ctx};
+use super::blocks::state::{self, V};
+use super::dim;
+use super::entities::Entities;
+use super::items::Rng;
+use super::players::Outbox;
+use super::session::{Event, Session, Shared, State};
+use crate::nethernet::server::ConnId;
+use crate::proto::packets as pk;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct Sleep {
+    /// 眠っている人 → (ベッドの頭の位置, 次元)
+    sleepers: HashMap<ConnId, ([i32; 3], i32)>,
+    /// 起こす爆発（次元, 中心, 強さ）
+    booms: Vec<(i32, [f32; 3], f32)>,
+}
+
+static STATE: Mutex<Option<Sleep>> = Mutex::new(None);
+
+fn with<R>(f: impl FnOnce(&mut Sleep) -> R) -> R {
+    let mut g = STATE.lock().unwrap();
+    f(g.get_or_insert_with(Default::default))
+}
+
+/// 眠れる時刻か（晴れ 12542〜23459・雨 12010〜23991・雷はいつでも）。
+pub fn can_sleep_now(t: i64, rain: bool, thunder: bool) -> bool {
+    if thunder {
+        return true;
+    }
+    let t = t.rem_euclid(24000);
+    if rain {
+        (12010..=23991).contains(&t)
+    } else {
+        (12542..=23459).contains(&t)
+    }
+}
+
+/// 爆発を予約する（次の tick に起こす）。
+pub fn queue_boom(d: i32, c: [f32; 3], power: f32) {
+    with(|s| s.booms.push((d, c, power)));
+}
+
+fn put(c: &Ctx, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], rid: u32) {
+    let s = c.shared;
+    if c.w.set_block(p, rid, &s.blocks, s.air, s.fallback_block) {
+        out.broadcast(sessions, &pk::update_block(p, c.get(p)), None);
+    }
+}
+
+fn center(p: [i32; 3]) -> [f32; 3] {
+    [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5]
+}
+
+/// ベッドの頭の側の位置（足を触ったら頭へ）
+fn bed_head(c: &Ctx, p: [i32; 3], rid: u32) -> [i32; 3] {
+    if state::get_i(&c.shared.blocks, rid, "head_piece_bit") == Some(1) {
+        return p;
+    }
+    other_half(c, p, rid).unwrap_or(p)
+}
+
+/// ベッドの両方の場所の occupied_bit を変える
+fn set_occupied(c: &Ctx, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, head: [i32; 3], on: bool) {
+    let rid = c.get(head);
+    if c.name(rid) != "bed" {
+        return;
+    }
+    let mut parts = vec![head];
+    parts.extend(other_half(c, head, rid));
+    for p in parts {
+        let r = c.get(p);
+        if c.name(r) == "bed" && state::get_i(&c.shared.blocks, r, "occupied_bit") != Some(on as i32) {
+            put(c, sessions, out, p, state::set(&c.shared.blocks, r, &[("occupied_bit", V::B(on))]));
+        }
+    }
+}
+
+/// 出現地点を決める（ベッド・アンカー）。変わったら true。
+fn set_spawn(s: &mut Session, p: [i32; 3], d: i32) -> bool {
+    if s.extra.bed == Some((p, d)) && s.extra.spawn_point.is_none() {
+        return false;
+    }
+    s.extra.bed = Some((p, d));
+    s.extra.spawn_point = None;
+    s.queue(pk::set_spawn_position(0, p, d, p));
+    true
+}
+
+/// 地上で眠っている人・地上にいる人（スペクテイターは数えない）・眠りの必要な数
+fn counts(sessions: &HashMap<ConnId, Session>, shared: &Shared, deep_only: bool) -> (usize, usize, usize) {
+    let players: Vec<&Session> = sessions.values().filter(|s| s.state == State::InGame && s.dim == dim::OVERWORLD && s.game_mode != 6).collect();
+    let sleeping = players.iter().filter(|s| s.body.sleeping.is_some() && (!deep_only || s.body.sleep_ticks >= 100)).count();
+    let pct = super::world_state::rule_int(&shared.body.gamerules, "playerssleepingpercentage", 100).max(0) as usize;
+    let need = ((players.len() * pct).div_ceil(100)).max(1);
+    (sleeping, players.len(), need)
+}
+
+/// ベッドを右クリック（blocks の use_on から。ブロックの錠を持ったまま）。処理したら true。
+#[allow(clippy::too_many_arguments)]
+pub fn use_bed(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], rid: u32, ents: &Entities, out: &mut Outbox) -> bool {
+    let shared = c.shared;
+    let Some(me) = sessions.get(&id) else { return false };
+    let d = me.dim;
+    let head = bed_head(c, p, rid);
+    let foot = other_half(c, head, c.get(head)).unwrap_or(head);
+    // ネザー・エンドでは爆発する（強さ 5）
+    if d != dim::OVERWORLD {
+        if !shared.body.gamerules.bool("respawnblocksexplode") {
+            return true;
+        }
+        put(c, sessions, out, foot, shared.air);
+        put(c, sessions, out, head, shared.air);
+        for q in [head, foot] {
+            c.w.set_block_entity(q, None, &shared.blocks, shared.fallback_block);
+        }
+        queue_boom(d, center(head), 5.0);
+        return true;
+    }
+    // 遠すぎる（どちらかの場所から横 3・縦 2 まで）
+    let feet = [me.position[0], me.position[1] - 1.62, me.position[2]];
+    let near = [head, foot].iter().any(|q| (q[0] as f32 + 0.5 - feet[0]).abs() <= 3.5 && (q[2] as f32 + 0.5 - feet[2]).abs() <= 3.5 && (q[1] as f32 - feet[1]).abs() <= 2.5);
+    if !near {
+        out.push(id, pk::text_translate("tile.bed.tooFar", &[]));
+        return true;
+    }
+    // 出現地点（眠れなくても決まる。統合版と同じ）
+    let me = sessions.get_mut(&id).unwrap();
+    if set_spawn(me, head, d) {
+        out.push(id, pk::text_translate("tile.bed.respawnSet", &[]));
+    }
+    if me.body.sleeping.is_some() {
+        return true;
+    }
+    if state::get_i(&shared.blocks, c.get(head), "occupied_bit") == Some(1) {
+        out.push(id, pk::text_translate("tile.bed.occupied", &[]));
+        return true;
+    }
+    let t = shared.time.load(std::sync::atomic::Ordering::Relaxed);
+    let (rain, thunder) = shared.ws.weather.lock().map(|w| (w.rain, w.thunder)).unwrap_or((false, false));
+    if !can_sleep_now(t, rain, thunder) {
+        out.push(id, pk::text_translate("tile.bed.noSleep", &[]));
+        return true;
+    }
+    // 近くの敵（横 8・縦 5）
+    let hc = center(head);
+    let unsafe_ = ents.mobs.list.values().any(|m| {
+        m.dim == d && m.dead.is_none() && m.health > 0.0 && m.def().category == "monster" && m.def().hostile && (m.pos[0] - hc[0]).abs() <= 8.0 && (m.pos[2] - hc[2]).abs() <= 8.0 && (m.pos[1] - hc[1]).abs() <= 5.0
+    });
+    if unsafe_ {
+        out.push(id, pk::text_translate("tile.bed.notSafe", &[]));
+        return true;
+    }
+    // 眠る: ベッドの上へ（PMMP と同じく +0.5, +0.5625, +0.5）、occupied_bit を立てる
+    let me = sessions.get_mut(&id).unwrap();
+    me.body.sleeping = Some(head);
+    me.body.sleep_ticks = 0;
+    me.teleport([head[0] as f32 + 0.5, head[1] as f32 + 0.5625 + 1.62, head[2] as f32 + 0.5]);
+    let name = me.identity.display_name.clone();
+    with(|s| s.sleepers.insert(id, (head, d)));
+    set_occupied(c, sessions, out, head, true);
+    // 「〜がベッドで眠っています。朝にするにはあと N 人」
+    let (sleeping, _, need) = counts(sessions, shared, false);
+    if need > sleeping {
+        let rest = (need - sleeping).to_string();
+        for (&o, s) in sessions.iter() {
+            if s.state == State::InGame && s.dim == dim::OVERWORLD && o != id {
+                out.push(o, pk::text_translate("chat.type.sleeping", &[&name, &rest]));
+            }
+        }
+    }
+    eprintln!("眠る: {name} {:?}（{sleeping}/{need}）", head);
+    true
+}
+
+/// リスポーンアンカーを右クリック。処理したら true（何もしないなら false で、ふつうに置く）。
+#[allow(clippy::too_many_arguments)]
+pub fn use_anchor(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], rid: u32, held: Option<&super::items::Stack>, slot: Option<u8>, out: &mut Outbox) -> bool {
+    let shared = c.shared;
+    let Some(me) = sessions.get(&id) else { return false };
+    let d = me.dim;
+    let charge = state::get_i(&shared.blocks, rid, "respawn_anchor_charge").unwrap_or(0);
+    let glow = held.is_some_and(|h| shared.tables.name(h.id) == "minecraft:glowstone");
+    if glow && charge < 4 {
+        put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("respawn_anchor_charge", V::I(charge + 1))]));
+        out.broadcast(sessions, &super::mobs::mob_sound("respawn_anchor.charge", center(p), ""), None);
+        // サバイバルならグロウストーンを 1 つ使う
+        if let (Some(slot), true) = (slot, me.game_mode != 1) {
+            let me = sessions.get_mut(&id).unwrap();
+            let next = me.inv.main[slot as usize].clone().and_then(|mut x| {
+                x.count = x.count.saturating_sub(1);
+                (x.count > 0).then_some(x)
+            });
+            me.inv.set(super::inventory::Inv::Main, slot as usize, next);
+            me.resend_slot(slot as usize);
+            me.events.push(Event::Equipment);
+        }
+        return true;
+    }
+    if charge <= 0 {
+        return false;
+    }
+    if d != dim::NETHER {
+        if !shared.body.gamerules.bool("respawnblocksexplode") {
+            return true;
+        }
+        put(c, sessions, out, p, shared.air);
+        queue_boom(d, center(p), 5.0);
+        return true;
+    }
+    let me = sessions.get_mut(&id).unwrap();
+    if set_spawn(me, p, d) {
+        out.push(id, pk::text_translate("tile.respawn_anchor.respawnSet", &[]));
+        out.broadcast(sessions, &super::mobs::mob_sound("respawn_anchor.set_spawn", center(p), ""), None);
+    }
+    true
+}
+
+/// ベッド・アンカーのまわりで立てる所（足もとの位置）。無ければ None。
+fn stand_spot(c: &Ctx, parts: &[[i32; 3]], top: f32) -> Option<[f32; 3]> {
+    let free = |q: [i32; 3]| c.replaceable(q) && !matches!(c.name(c.get(q)), "water" | "flowing_water" | "lava" | "flowing_lava" | "fire");
+    for &b in parts {
+        for dy in [0, -1, 1] {
+            for (dx, dz) in [(0, -1), (-1, 0), (0, 1), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                let q = [b[0] + dx, b[1] + dy, b[2] + dz];
+                if parts.contains(&q) {
+                    continue;
+                }
+                if free(q) && free(side(q, 1)) && c.solid(side(q, 0), 1) {
+                    return Some([q[0] as f32 + 0.5, q[1] as f32, q[2] as f32 + 0.5]);
+                }
+            }
+        }
+    }
+    // まわりが全部ふさがっていれば上に立つ
+    let b = parts[0];
+    let up = side(b, 1);
+    (free(up) && free(side(up, 1))).then_some([b[0] as f32 + 0.5, b[1] as f32 + top, b[2] as f32 + 0.5])
+}
+
+/// 生き返る次元と場所（目の高さ）。ベッド・アンカーが無ければ世界の出現地点（/spawnpoint）へ、知らせを出す。
+pub fn respawn_target(s: &mut Session, shared: &Shared) -> (i32, [f32; 3]) {
+    if let Some((bp, d)) = s.extra.bed {
+        let _dim = dim::enter(d);
+        if let Some(c) = Ctx::new(shared) {
+            let rid = c.get(bp);
+            match c.name(rid) {
+                "bed" if d == dim::OVERWORLD => {
+                    let mut parts = vec![bp];
+                    parts.extend(other_half(&c, bp, rid));
+                    if let Some(f) = stand_spot(&c, &parts, 0.5625) {
+                        return (d, [f[0], f[1] + 1.62, f[2]]);
+                    }
+                }
+                "respawn_anchor" if d == dim::NETHER => {
+                    let charge = state::get_i(&shared.blocks, rid, "respawn_anchor_charge").unwrap_or(0);
+                    if charge > 0 {
+                        if let Some(f) = stand_spot(&c, &[bp], 1.0) {
+                            // 1 つ減らす（生き返ったあと、その次元の人へ配る）
+                            let next = state::set(&shared.blocks, rid, &[("respawn_anchor_charge", V::I(charge - 1))]);
+                            if c.w.set_block(bp, next, &shared.blocks, shared.air, shared.fallback_block) {
+                                s.events.push(Event::Broadcast(pk::update_block(bp, next)));
+                                s.events.push(Event::Broadcast(super::mobs::mob_sound("respawn_anchor.deplete", center(bp), "")));
+                            }
+                            return (d, [f[0], f[1] + 1.62, f[2]]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let anchor = d == dim::NETHER;
+            s.extra.bed = None;
+            s.queue(pk::text_translate(if anchor { "tile.respawn_anchor.notValid" } else { "tile.bed.notValid" }, &[]));
+        }
+    }
+    // /spawnpoint・setSpawnPoint で別の次元を決めていればそこ（無くなった独自の次元はオーバーワールド）
+    let d = if s.extra.spawn_point.is_some() && dim::known(s.extra.spawn_dim) { s.extra.spawn_dim } else { dim::OVERWORLD };
+    (d, super::world_state::spawn_point(shared.spawn, &shared.ws, Some(&s.extra)))
+}
+
+/// 起きた人の後始末（ベッドを空ける・起きる動き）
+fn woke(sessions: &HashMap<ConnId, Session>, shared: &Shared, id: ConnId, bed: [i32; 3], d: i32, out: &mut Outbox) {
+    let _dim = dim::enter(d);
+    if let Some(c) = Ctx::new(shared) {
+        set_occupied(&c, sessions, out, bed, false);
+    }
+    if let Some(s) = sessions.get(&id) {
+        out.broadcast(sessions, &pk::animate(3, s.runtime_id, 0.0), None);
+        eprintln!("起きる: {}", s.identity.display_name);
+    }
+}
+
+/// 1 tick ごと（main から）: 爆発・眠っている人・夜を飛ばす。
+pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+    let (booms, sleepers) = with(|s| (std::mem::take(&mut s.booms), (!s.sleepers.is_empty()).then(|| s.sleepers.clone())));
+    for (d, c, power) in booms {
+        let _dim = dim::enter(d);
+        let mut m = std::mem::take(&mut ents.mobs);
+        let grief = shared.body.gamerules.bool("mobgriefing");
+        super::mobs::explode(&mut m, shared, ents, sessions, out, rng, c, power, grief, shared.body.difficulty(), None);
+        ents.mobs = m;
+        boom_fire(sessions, shared, out, rng, d, c, power);
+    }
+    let Some(sleepers) = sleepers else { return };
+    let t = shared.time.load(std::sync::atomic::Ordering::Relaxed);
+    let (rain, thunder) = shared.ws.weather.lock().map(|w| (w.rain, w.thunder)).unwrap_or((false, false));
+    let night = can_sleep_now(t, rain, thunder);
+    let mut gone = vec![];
+    for (&id, &(bed, d)) in &sleepers {
+        let Some(s) = sessions.get_mut(&id) else {
+            gone.push((id, bed, d));
+            continue;
+        };
+        if s.state != State::InGame || s.dead || s.dim != d || s.body.sleeping != Some(bed) || !night {
+            s.body.sleeping = None;
+            gone.push((id, bed, d));
+            continue;
+        }
+        s.body.sleep_ticks += 1;
+        // ベッドが壊れた（1 秒に 1 回見る）
+        if s.body.sleep_ticks % 20 == 0 {
+            let _dim = dim::enter(d);
+            let ok = Ctx::new(shared).is_some_and(|c| c.name(c.get(bed)) == "bed");
+            if !ok {
+                s.body.sleeping = None;
+                gone.push((id, bed, d));
+            }
+        }
+    }
+    for (id, bed, d) in gone {
+        with(|s| s.sleepers.remove(&id));
+        woke(sessions, shared, id, bed, d, out);
+    }
+    // 夜を飛ばす: 5 秒以上眠っている人が必要な数に届いた（割合が 100 を超えると飛ばない）
+    let pct = super::world_state::rule_int(&shared.body.gamerules, "playerssleepingpercentage", 100);
+    let (deep, _, need) = counts(sessions, shared, true);
+    if pct > 100 || deep == 0 || deep < need {
+        return;
+    }
+    let next = (t.div_euclid(24000) + 1) * 24000;
+    eprintln!("眠る: 朝にする（{deep}/{need}人）時刻 {t} → {next}");
+    shared.time.store(next, std::sync::atomic::Ordering::Relaxed);
+    out.broadcast_all(sessions, &pk::set_time(next as i32), None);
+    if rain || thunder {
+        let ps = {
+            let mut w = shared.ws.weather.lock().unwrap();
+            w.rain = false;
+            w.thunder = false;
+            w.timer = 12000 + rng.range(0, 168000);
+            w.packets()
+        };
+        shared.ws.mark_dirty();
+        for p in ps {
+            out.broadcast_all(sessions, &p, None);
+        }
+    }
+    let all: Vec<(ConnId, ([i32; 3], i32))> = with(|s| s.sleepers.drain().collect());
+    for (id, (bed, d)) in all {
+        if let Some(s) = sessions.get_mut(&id) {
+            s.body.sleeping = None;
+        }
+        woke(sessions, shared, id, bed, d, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn night_window() {
+        assert!(!can_sleep_now(6000, false, false));
+        assert!(!can_sleep_now(12541, false, false));
+        assert!(can_sleep_now(12542, false, false));
+        assert!(can_sleep_now(18000 + 24000 * 3, false, false));
+        assert!(!can_sleep_now(23460, false, false));
+        assert!(can_sleep_now(12010, true, false));
+        assert!(can_sleep_now(1000, true, true));
+    }
+}
+
+/// ベッド・リスポーンアンカーの爆発は火を付ける（Java の Explosion の createFire と同じ: 範囲の空気で、下が燃えないものでない固いブロックなら 1/3）
+fn boom_fire(sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, rng: &mut Rng, d: i32, c: [f32; 3], power: f32) {
+    let Some(w) = shared.world_in(d) else { return };
+    let Some(fire) = shared.blocks.default_of("minecraft:fire").map(|b| b.network_hash) else { return };
+    let r = power.ceil() as i32;
+    let b = [c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32];
+    let get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+    let mut list = vec![];
+    for dx in -r..=r {
+        for dy in -r..=r {
+            for dz in -r..=r {
+                if dx * dx + dy * dy + dz * dz > r * r || rng.range(0, 2) != 0 {
+                    continue;
+                }
+                let p = [b[0] + dx, b[1] + dy, b[2] + dz];
+                if get(p) != shared.air {
+                    continue;
+                }
+                let under = get([p[0], p[1] - 1, p[2]]);
+                let n = state::name(&shared.blocks, under);
+                if under == shared.air || n.ends_with("water") || n.ends_with("lava") || n == "minecraft:fire" {
+                    continue;
+                }
+                list.push((p, fire));
+            }
+        }
+    }
+    if !list.is_empty() {
+        eprintln!("爆発の火: {} 個", list.len());
+        super::dimension::put_blocks(sessions, shared, d, &list, out);
+    }
+}

@@ -1,0 +1,8 @@
+{"format_version":"1.21.40","minecraft:entity":{"description":{"identifier":"t:guard","is_spawnable":false,"is_summonable":true},
+ "components":{"minecraft:health":{"value":20,"max":20},"minecraft:type_family":{"family":["guard","mob"]},"minecraft:collision_box":{"width":0.6,"height":1.8},
+  "minecraft:physics":{},"minecraft:movement":{"value":0.3},"minecraft:attack":{"damage":4},"minecraft:persistent":{},
+  "minecraft:navigation.walk":{"can_path_over_water":true},"minecraft:movement.basic":{},"minecraft:jump.static":{},
+  "minecraft:behavior.nearest_attackable_target":{"priority":1,"must_see":false,"entity_types":[{"filters":{"test":"is_family","subject":"other","value":"prey"},"max_dist":16}]},
+  "minecraft:behavior.melee_box_attack":{"priority":2,"speed_multiplier":1.2},
+  "minecraft:on_target_acquired":{"event":"t:found","target":"self"}},
+ "events":{"t:found":{"queue_command":{"command":["say guard-found"]}}}}}

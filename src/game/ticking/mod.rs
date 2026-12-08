@@ -1,0 +1,748 @@
+//! ブロックの更新: 予約 tick・ランダム tick・隣の変化（dragonfly の world/tick.go と block/*.go が手本）。
+//!
+//! 軽さの決まり（PLAN.md）: ワールドを毎 tick 全部は見ない。
+//! - 隣の変化: ワールドが記録した「変わった位置」（source.rs の changes）だけを見る。1 tick の上限つき。
+//! - 予約 tick: 位置・ブロック・時刻のキュー。1 tick の上限つき（大きな水の流れは次の tick へ回す）。
+//! - ランダム tick: プレイヤーの周りの tick-distance チャンクの中だけ、サブチャンクごとに randomtickspeed 個。
+//!   育つブロックが palette に無いサブチャンクは飛ばす。
+//! 変わったブロックは、そのチャンクを持っている人にだけ UpdateBlock を送る。
+//! 予約はチャンクの PendingTicks 記録（0x33、BDS と同じ形）に書く（save.rs）。
+
+pub mod copper;
+pub mod fall;
+pub mod grow;
+pub mod kind;
+pub mod light;
+pub mod liquid;
+pub mod nature;
+pub mod save;
+pub mod use_item;
+
+use super::entities::Entities;
+use super::items::{Rng, Stack};
+use super::players::Outbox;
+use super::session::{Session, Shared, State};
+use crate::nethernet::server::ConnId;
+use crate::world::source::{Change, KwfWorld};
+use kind::{Info, Kinds, K};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::Instant;
+
+/// 1 tick に動かす予約 tick の上限（超えた分は次の tick へ）。
+const SCHED_CAP: usize = 1024;
+/// 1 tick に見る「変わった位置」の上限。
+const CHANGE_CAP: usize = 2048;
+/// チャンクが無い位置（読めない）。何も流れ込まない・壊せない。
+pub const UNLOADED: u32 = u32::MAX - 7;
+
+/// 6 方向（下・上・北・南・西・東。統合版の面の番号と同じ）
+pub const FACES: [[i32; 3]; 6] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
+pub const HORIZ: [[i32; 3]; 4] = [[0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
+
+#[inline]
+pub fn add(p: [i32; 3], d: [i32; 3]) -> [i32; 3] {
+    [p[0] + d[0], p[1] + d[1], p[2] + d[2]]
+}
+
+/// 予約 tick のキュー（dragonfly の scheduledTickQueue と同じ考え: 位置とブロックごとに、いちばん遅い予約より早いものは足さない）。
+#[derive(Default)]
+pub struct Queue {
+    due: BTreeMap<u64, Vec<([i32; 3], u32)>>,
+    furthest: HashMap<([i32; 3], u32), u64>,
+    /// 予約が変わったチャンク（保存のとき書き直す）
+    pub dirty: HashSet<(i32, i32)>,
+    pub len: usize,
+}
+
+impl Queue {
+    pub fn schedule(&mut self, p: [i32; 3], rid: u32, now: u64, delay: u64) {
+        let t = now + delay.max(1);
+        let key = (p, rid);
+        if let Some(&f) = self.furthest.get(&key) {
+            if f >= t && f > now {
+                return;
+            }
+        }
+        self.furthest.insert(key, t);
+        self.due.entry(t).or_default().push((p, rid));
+        self.dirty.insert((p[0] >> 4, p[2] >> 4));
+        self.len += 1;
+    }
+
+    /// 時刻が来たものを上限まで取り出す。
+    fn take_due(&mut self, now: u64, cap: usize) -> Vec<([i32; 3], u32)> {
+        let mut out = vec![];
+        while out.len() < cap {
+            let Some((&t, _)) = self.due.iter().next() else { break };
+            if t > now {
+                break;
+            }
+            let v = self.due.get_mut(&t).unwrap();
+            let n = (cap - out.len()).min(v.len());
+            let rest = v.split_off(n);
+            let taken = std::mem::replace(v, rest);
+            if v.is_empty() {
+                self.due.remove(&t);
+            }
+            out.extend(taken);
+        }
+        for (p, rid) in &out {
+            self.len -= 1;
+            self.dirty.insert((p[0] >> 4, p[2] >> 4));
+            if self.furthest.get(&(*p, *rid)).is_some_and(|&f| f <= now) {
+                self.furthest.remove(&(*p, *rid));
+            }
+        }
+        out
+    }
+
+    /// 全部の予約（位置, ブロック, 時刻）をチャンクごとに。
+    pub fn by_chunk(&self) -> HashMap<(i32, i32), Vec<([i32; 3], u32, u64)>> {
+        let mut m: HashMap<(i32, i32), Vec<([i32; 3], u32, u64)>> = HashMap::new();
+        for (&t, v) in &self.due {
+            for &(p, rid) in v {
+                m.entry((p[0] >> 4, p[2] >> 4)).or_default().push((p, rid, t));
+            }
+        }
+        m
+    }
+}
+
+/// 1 tick の処理に渡す道具（ワールド・送る先・落とし物・乱数・予約）。
+pub struct Tk<'a> {
+    pub sh: &'a Shared,
+    pub w: &'a KwfWorld,
+    pub k: &'static Kinds,
+    pub sessions: &'a mut HashMap<ConnId, Session>,
+    pub out: &'a mut Outbox,
+    pub ents: &'a mut Entities,
+    pub rng: &'a mut Rng,
+    pub q: &'a mut Queue,
+    pub now: u64,
+    /// この tick で読んだブロック（同じ位置を何度も読むので）
+    cache: HashMap<[i32; 3], (u32, u32)>,
+    /// 送る UpdateBlock（位置, ブロック, レイヤー）
+    sends: Vec<([i32; 3], u32, u8)>,
+    /// 送るそのほかのパケット（位置, パケット）
+    extra: Vec<([i32; 3], Vec<u8>)>,
+    pub n_set: usize,
+}
+
+impl<'a> Tk<'a> {
+    pub fn new(sh: &'a Shared, w: &'a KwfWorld, sessions: &'a mut HashMap<ConnId, Session>, out: &'a mut Outbox, ents: &'a mut Entities, rng: &'a mut Rng, q: &'a mut Queue, now: u64) -> Self {
+        Self { sh, w, k: kind::kinds(sh), sessions, out, ents, rng, q, now, cache: HashMap::new(), sends: vec![], extra: vec![], n_set: 0 }
+    }
+
+    pub fn layers(&mut self, p: [i32; 3]) -> (u32, u32) {
+        if !self.w.y_ok(p[1]) {
+            return (self.k.air, self.k.air);
+        }
+        if let Some(&v) = self.cache.get(&p) {
+            return v;
+        }
+        let s = self.sh;
+        let v = self.w.layers_at(p, &s.blocks, s.air, s.fallback_block).unwrap_or((UNLOADED, s.air));
+        self.cache.insert(p, v);
+        v
+    }
+    #[inline]
+    pub fn get(&mut self, p: [i32; 3]) -> u32 {
+        self.layers(p).0
+    }
+    #[inline]
+    pub fn info(&self, rid: u32) -> &'static Info {
+        self.k.get(rid)
+    }
+    #[inline]
+    pub fn air(&self) -> u32 {
+        self.k.air
+    }
+    /// 読んだ写しを捨てる（ほかの仕組みがブロックを変えたあと）
+    pub fn forget(&mut self) {
+        self.cache.clear();
+    }
+
+    pub fn set(&mut self, p: [i32; 3], rid: u32) -> bool {
+        self.set_l(p, 0, rid)
+    }
+
+    pub fn set_l(&mut self, p: [i32; 3], layer: u8, rid: u32) -> bool {
+        let s = self.sh;
+        if !self.w.set_block_layer(p, layer as usize, rid, &s.blocks, s.air, s.fallback_block) {
+            return false;
+        }
+        let mut v = self.layers(p);
+        if layer == 0 {
+            v.0 = rid;
+        } else {
+            v.1 = rid;
+        }
+        self.cache.insert(p, v);
+        self.sends.push((p, rid, layer));
+        self.n_set += 1;
+        true
+    }
+
+    /// 液体（ふつうのブロックの層、なければ 2 層目）。(ブロック, レイヤー)
+    pub fn liquid(&mut self, p: [i32; 3]) -> Option<(u32, u8)> {
+        let (a, b) = self.layers(p);
+        if self.k.liq(a).is_some() {
+            return Some((a, 0));
+        }
+        if self.k.liq(b).is_some() {
+            return Some((b, 1));
+        }
+        None
+    }
+
+    pub fn schedule(&mut self, p: [i32; 3], rid: u32, delay: u64) {
+        self.q.schedule(p, rid, self.now, delay);
+    }
+
+    pub fn rand(&mut self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        (self.rng.next() % n as u64) as u32
+    }
+    pub fn f(&mut self) -> f32 {
+        self.rng.f32()
+    }
+
+    /// 近くの人へ（そのチャンクを持っている人）
+    pub fn send_near(&mut self, p: [i32; 3], pk: Vec<u8>) {
+        self.extra.push((p, pk));
+    }
+    pub fn sound(&mut self, name: &str, p: [i32; 3]) {
+        self.send_near(p, super::blocks::sound(name, p, -1));
+    }
+    pub fn level_event(&mut self, id: i32, p: [i32; 3], data: i32) {
+        self.send_near(p, crate::proto::packets::level_event(id, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], data));
+    }
+
+    /// 壊す（壊れる粒・落とし物）。
+    pub fn break_block(&mut self, p: [i32; 3], drops: bool) {
+        let old = self.get(p);
+        if old == self.k.air || old == UNLOADED || !self.set(p, self.k.air) {
+            return;
+        }
+        self.level_event(2001, p, old as i32);
+        if drops {
+            self.drop_of(p, old);
+        }
+    }
+
+    /// 粒を出さずに消す（葉が枯れる）。落とし物は出す。
+    pub fn remove_block(&mut self, p: [i32; 3], drops: bool) {
+        let old = self.get(p);
+        if old == self.k.air || old == UNLOADED || !self.set(p, self.k.air) {
+            return;
+        }
+        if drops {
+            self.drop_of(p, old);
+        }
+    }
+
+    /// そのブロックの、道具なしの落とし物を出す。
+    pub fn drop_of(&mut self, p: [i32; 3], rid: u32) {
+        let list = super::blocks::natural_drops(self.sh, rid, self.rng);
+        for d in list {
+            self.drop_item(p, d);
+        }
+    }
+
+    pub fn drop_item(&mut self, p: [i32; 3], st: Stack) {
+        let v = [(self.rng.f32() - 0.5) * 0.2, 0.2, (self.rng.f32() - 0.5) * 0.2];
+        let pos = [p[0] as f32 + 0.5, p[1] as f32 + 0.3, p[2] as f32 + 0.5];
+        self.ents.spawn_item(self.sh, self.sessions, self.out, st, pos, v, 10);
+    }
+
+    /// 支えの確かめ・隣で決まる形（src/game/blocks の can_stay と derive）。
+    pub fn support(&mut self, p: [i32; 3]) {
+        let n = self.n_set;
+        super::blocks::support_check(self.sessions, self.sh, p, self.out, self.ents, self.rng);
+        let _ = n;
+        self.cache.remove(&p);
+        for f in FACES {
+            self.cache.remove(&add(p, f));
+        }
+    }
+
+    /// 溜めた UpdateBlock とそのほかを、チャンクを持っている人へ。
+    pub fn flush(&mut self) {
+        if self.sends.is_empty() && self.extra.is_empty() {
+            return;
+        }
+        let mut pks: Vec<((i32, i32), Vec<u8>)> = Vec::with_capacity(self.sends.len() + self.extra.len());
+        for &(p, rid, layer) in &self.sends {
+            pks.push(((p[0] >> 4, p[2] >> 4), update_block(p, rid, layer)));
+        }
+        for (p, pk) in self.extra.drain(..) {
+            pks.push(((p[0] >> 4, p[2] >> 4), pk));
+        }
+        self.sends.clear();
+        for (&id, s) in self.sessions.iter() {
+            if s.state != State::InGame {
+                continue;
+            }
+            for (c, pk) in &pks {
+                if s.wants_chunk(c.0, c.1) {
+                    self.out.push(id, pk.clone());
+                }
+            }
+        }
+    }
+}
+
+/// UpdateBlock（レイヤーつき。1 は水を含むブロックの水）
+pub fn update_block(p: [i32; 3], rid: u32, layer: u8) -> Vec<u8> {
+    crate::proto::packets::packet(21, |w| {
+        w.block_pos(p).varu32(rid).varu32(3).varu32(layer as u32);
+    })
+}
+
+/// ブロックの更新の状態（main が 1 つ持つ）。
+#[derive(Default)]
+pub struct Ticker {
+    now: u64,
+    q: Queue,
+    pending: VecDeque<Change>,
+    /// 予約の記録（0x33）を読んだチャンク
+    loaded: HashSet<(i32, i32)>,
+    /// 扱わないブロックの予約（そのまま書き戻す。(位置, 残り tick, blockState)）
+    foreign: HashMap<(i32, i32), Vec<save::Foreign>>,
+    /// 計測（KARO_TICK_STATS=1 で 1 秒ごとに出す）
+    stat: Stat,
+}
+
+#[derive(Default)]
+struct Stat {
+    ticks: u64,
+    max_us: u128,
+    sum_us: u128,
+    sched: usize,
+    random: usize,
+    changes: usize,
+    sets: usize,
+}
+
+fn tick_distance(shared: &Shared) -> i32 {
+    shared.config.props.get("tick-distance").and_then(|v| v.parse().ok()).unwrap_or(4).clamp(0, 12)
+}
+
+impl Ticker {
+    /// 毎 tick（main から）。now は起動からの tick。
+    pub fn tick(&mut self, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, now: u64) {
+        let Some(w) = shared.world() else { return };
+        if self.now == 0 {
+            self.now = now.max(1);
+            return;
+        }
+        if now <= self.now {
+            return;
+        }
+        let steps = (now - self.now).min(3);
+        self.now = now - steps;
+        for _ in 0..steps {
+            self.now += 1;
+            self.step(sessions, shared, w, out, ents, rng);
+        }
+        self.now = now;
+        if now % 600 == 0 {
+            self.save(shared, w);
+        }
+    }
+
+    fn step(&mut self, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, w: &KwfWorld, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+        let t0 = Instant::now();
+        let now = self.now;
+        // 予約の記録を、プレイヤーの近くのチャンクに入ったときに読む（1 秒ごと）
+        w.next_epoch();
+        let near = ticking_chunks(sessions, shared, tick_distance(shared));
+        // 近くに入ったチャンクの予約を読む。まとめて読むと 1 tick が跳ねるので、1 tick に 16 個まで
+        let mut budget = 16;
+        for &c in &near {
+            if budget == 0 {
+                break;
+            }
+            if !self.loaded.contains(&c) {
+                self.load_chunk(shared, w, c);
+                budget -= 1;
+            }
+        }
+        let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut self.q, now);
+        // 1. 予約 tick
+        let due = tk.q.take_due(now, SCHED_CAP);
+        let n_sched = due.len();
+        for (p, rid) in due {
+            scheduled(&mut tk, p, rid);
+        }
+        // 2. ランダム tick
+        let speed = super::world_state::rule_int(&shared.body.gamerules, "randomtickspeed", 1);
+        let mut n_random = 0;
+        if speed > 0 && !near.is_empty() {
+            let k = tk.k;
+            let mut list = vec![];
+            for &(cx, cz) in &near {
+                let rng2 = &mut *tk.rng;
+                let mut rnd = || rng2.next() as u32;
+                w.sample_random(cx, cz, speed.min(4096) as u32, &mut rnd, &|r| k.get(r).random, &mut list, &shared.blocks, shared.fallback_block);
+            }
+            n_random = list.len();
+            for (p, rid) in list {
+                random_tick(&mut tk, p, rid);
+            }
+        }
+        // 3. 隣の変化（このあいだに変わったもの全部。上限を超えた分は次へ）
+        self.pending.extend(w.take_changes());
+        let n = self.pending.len().min(CHANGE_CAP);
+        let batch: Vec<Change> = self.pending.drain(..n).collect();
+        let n_changes = batch.len();
+        neighbour_updates(&mut tk, &batch);
+        tk.flush();
+        let sets = tk.n_set;
+        drop(tk);
+        let us = t0.elapsed().as_micros();
+        let st = &mut self.stat;
+        st.ticks += 1;
+        st.max_us = st.max_us.max(us);
+        st.sum_us += us;
+        st.sched += n_sched;
+        st.random += n_random;
+        st.changes += n_changes;
+        st.sets += sets;
+        if now % 20 == 0 {
+            if std::env::var_os("KARO_TICK_STATS").is_some() && (st.sched + st.changes + st.sets > 0 || st.max_us > 2000) {
+                eprintln!(
+                    "ブロックの更新: 20 tick で 最大 {}µs 平均 {}µs・予約 {}（残り {}）・ランダム {}・変化 {}（残り {}）・置き換え {}",
+                    st.max_us,
+                    st.sum_us / st.ticks.max(1) as u128,
+                    st.sched,
+                    self.q.len,
+                    st.random,
+                    st.changes,
+                    self.pending.len(),
+                    st.sets
+                );
+            }
+            self.stat = Stat::default();
+        }
+    }
+
+    fn load_chunk(&mut self, shared: &Shared, w: &KwfWorld, c: (i32, i32)) {
+        self.loaded.insert(c);
+        let pos = crate::world::bedrock::ChunkPos { x: c.0, z: c.1, dim: w.dim };
+        let Some(raw) = w.chunk_record(pos, save::TAG_PENDING_TICKS, &shared.blocks, shared.fallback_block) else { return };
+        let (mine, foreign) = save::decode(&raw, shared);
+        let k = kind::kinds(shared);
+        let n = mine.len();
+        for (p, rid, delay) in mine {
+            if save::handled(k, rid) {
+                self.q.schedule(p, rid, self.now, delay);
+            }
+        }
+        if !foreign.is_empty() {
+            self.foreign.insert(c, foreign);
+        }
+        if std::env::var_os("KARO_DEBUG").is_some() {
+            eprintln!("ブロックの更新: チャンク {c:?} の予約 {n} 件を読んだ");
+        }
+    }
+
+    /// 予約の変わったチャンクへ PendingTicks を書く（ワールドの保存の前に）。
+    pub fn save(&mut self, shared: &Shared, w: &KwfWorld) {
+        if self.q.dirty.is_empty() {
+            return;
+        }
+        let dirty: Vec<(i32, i32)> = self.q.dirty.drain().collect();
+        for &c in &dirty {
+            if !self.loaded.contains(&c) {
+                self.load_chunk(shared, w, c);
+            }
+        }
+        let by = self.q.by_chunk();
+        let mut n = 0;
+        for c in dirty {
+            let mine = by.get(&c).map(|v| v.as_slice()).unwrap_or(&[]);
+            let foreign = self.foreign.get(&c).map(|v| v.as_slice()).unwrap_or(&[]);
+            let rec = save::encode(mine, foreign, self.now, shared);
+            let pos = crate::world::bedrock::ChunkPos { x: c.0, z: c.1, dim: w.dim };
+            w.set_chunk_record(pos, save::TAG_PENDING_TICKS, rec, &shared.blocks, shared.fallback_block);
+            n += mine.len();
+        }
+        if std::env::var_os("KARO_DEBUG").is_some() {
+            eprintln!("ブロックの更新: 予約 {n} 件をチャンクへ書いた");
+        }
+    }
+}
+
+/// プレイヤーの周りの tick-distance のチャンク（円）。
+fn near_chunks(sessions: &HashMap<ConnId, Session>, r: i32) -> Vec<(i32, i32)> {
+    // 最後に並べ替えるので、速いハッシュでも結果は同じ
+    let mut set: crate::game::redstone::kind::Set<(i32, i32)> = Default::default();
+    let d = crate::game::dim::current();
+    for s in sessions.values() {
+        // 今の次元（このブロックの更新の次元）にいる人だけ
+        if s.state != State::InGame || s.dim != d {
+            continue;
+        }
+        let (cx, cz) = ((s.position[0].floor() as i32) >> 4, (s.position[2].floor() as i32) >> 4);
+        for dx in -r..=r {
+            for dz in -r..=r {
+                if dx * dx + dz * dz <= r * r {
+                    set.insert((cx + dx, cz + dz));
+                }
+            }
+        }
+    }
+    let mut v: Vec<_> = set.into_iter().collect();
+    v.sort();
+    v
+}
+
+/// プレイヤーの近く＋/tickingarea のチャンク
+fn ticking_chunks(sessions: &HashMap<ConnId, Session>, shared: &Shared, r: i32) -> Vec<(i32, i32)> {
+    let mut v = near_chunks(sessions, r);
+    // /tickingarea（今の次元）
+    let t = shared.ws.ticking_in(crate::game::dim::current());
+    if !t.is_empty() {
+        let have: HashSet<(i32, i32)> = v.iter().copied().collect();
+        v.extend(t.iter().copied().filter(|c| !have.contains(c)));
+        v.sort();
+    }
+    v
+}
+
+/// 予約 tick（その位置のブロックが予約したときと同じなら動かす）。
+fn scheduled(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let (a, b) = tk.layers(p);
+    let r = if a == rid {
+        a
+    } else if b == rid && tk.k.liq(b).is_some() {
+        b
+    } else {
+        return;
+    };
+    match tk.info(r).k {
+        K::Liquid { .. } => liquid::scheduled(tk, p, r),
+        K::Fire | K::SoulFire => nature::fire_tick(tk, p, r),
+        _ => {}
+    }
+}
+
+/// ランダム tick。
+fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    if tk.get(p) != rid {
+        return;
+    }
+    match tk.info(rid).k {
+        K::Crop { beet } => grow::crop_random(tk, p, rid, beet),
+        K::Stem { melon } => grow::stem_random(tk, p, rid, melon),
+        K::Cane => grow::cane_random(tk, p, rid),
+        K::Cactus => grow::cactus_random(tk, p, rid),
+        K::Bamboo => grow::bamboo_random(tk, p, rid),
+        K::BambooSapling => grow::bamboo_sapling_random(tk, p, rid),
+        K::Kelp => grow::kelp_random(tk, p, rid),
+        K::Wart => grow::wart_random(tk, p, rid),
+        K::Cocoa => grow::cocoa_random(tk, p, rid),
+        K::Berry => grow::berry_random(tk, p, rid),
+        K::Sapling(t) => grow::sapling_random(tk, p, rid, t),
+        K::Grass | K::Mycelium => nature::grass_random(tk, p, rid),
+        K::Leaves => nature::leaves_random(tk, p, rid),
+        K::Ice => nature::ice_random(tk, p),
+        K::Snow => nature::snow_random(tk, p),
+        K::Fire | K::SoulFire => nature::fire_tick(tk, p, rid),
+        K::Farmland => nature::farmland_random(tk, p, rid),
+        K::Vine => nature::vine_random(tk, p, rid),
+        K::Liquid { t: kind::Liq::Lava, .. } => nature::lava_random(tk, p),
+        // 銅の錆び（copper.rs）
+        _ if tk.info(rid).random => copper::random_tick(tk, p, rid),
+        _ => {}
+    }
+}
+
+/// 変わった位置の後始末（水を含むブロック）と、その位置と周り 6 つへの知らせ。
+fn neighbour_updates(tk: &mut Tk, batch: &[Change]) {
+    if batch.is_empty() {
+        return;
+    }
+    // その位置が変わった: 2 層目の水を動かす・消す・入れる（dragonfly の setBlock の液体の扱い）
+    let trace = std::env::var_os("KARO_TICK_TRACE").is_some();
+    for c in batch {
+        if c.layer == 0 {
+            if trace {
+                let b = &tk.sh.blocks;
+                let now = tk.get(c.pos);
+                eprintln!("ブロックの更新: {:?} {} -> {}", c.pos, crate::game::blocks::state::short(b, c.old), crate::game::blocks::state::short(b, now));
+            }
+            displace(tk, c);
+            // 原木・葉が無くなった: 周りの葉に「消えるか確かめる」印
+            nature::on_removed(tk, c.pos, c.old);
+        }
+    }
+    // 知らせる位置（同じ位置は 1 回。自分自身が変わったものを先に）
+    let mut targets: HashMap<[i32; 3], [i32; 3]> = HashMap::with_capacity(batch.len() * 4);
+    for c in batch {
+        targets.insert(c.pos, c.pos);
+    }
+    for c in batch {
+        for f in FACES {
+            targets.entry(add(c.pos, f)).or_insert(c.pos);
+        }
+    }
+    let mut list: Vec<([i32; 3], [i32; 3])> = targets.into_iter().collect();
+    list.sort_by_key(|(p, _)| (p[0] >> 4, p[2] >> 4, p[1]));
+    // まとめて読んで、動くものだけ残す
+    let ps: Vec<[i32; 3]> = list.iter().map(|x| x.0).collect();
+    let mut ls = vec![(0u32, 0u32); ps.len()];
+    let s = tk.sh;
+    tk.w.layers_many(&ps, &mut ls, &s.blocks, s.air, s.fallback_block);
+    for (i, (q, changed)) in list.into_iter().enumerate() {
+        let (a, b) = ls[i];
+        let ia = tk.info(a);
+        let reacts = ia.k != K::None || !ia.full || b != tk.k.air;
+        if !reacts || a == tk.k.air && b == tk.k.air {
+            continue;
+        }
+        tk.cache.entry(q).or_insert((a, b));
+        neighbour(tk, q, changed);
+    }
+}
+
+fn displace(tk: &mut Tk, c: &Change) {
+    let p = c.pos;
+    let (a, b) = tk.layers(p);
+    let air = tk.k.air;
+    if a == UNLOADED {
+        return;
+    }
+    if a == air {
+        if tk.k.liq(b).is_some() {
+            // 水を含むブロックが壊れた: 水を 1 層目へ
+            tk.set_l(p, 0, b);
+            tk.set_l(p, 1, air);
+        }
+        return;
+    }
+    if tk.k.liq(a).is_some() {
+        if b != air {
+            tk.set_l(p, 1, air);
+        }
+        return;
+    }
+    let ia = tk.info(a);
+    if ia.disp == 0 {
+        if b != air {
+            tk.set_l(p, 1, air);
+        }
+    } else if b == air {
+        // 水の中に置いた: 前の水を 2 層目へ
+        if let Some((t, depth, falling, _)) = tk.k.liq(c.old) {
+            if liquid::can_displace(ia, t, depth, falling) {
+                tk.set_l(p, 1, c.old);
+            }
+        }
+    }
+}
+
+/// 隣が変わった（dragonfly の NeighbourUpdateTick）。
+fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
+    let (a, b) = tk.layers(q);
+    let ia = tk.info(a);
+    let mut support = !ia.full && a != tk.k.air && a != UNLOADED;
+    match ia.k {
+        K::Liquid { .. } => {
+            liquid::neighbour(tk, q, a);
+            support = false;
+        }
+        K::Falling => fall::neighbour(tk, q, a),
+        K::Powder(c) => fall::powder(tk, q, a, c),
+        K::Farmland => nature::farmland_neighbour(tk, q),
+        K::Fire | K::SoulFire => {
+            nature::fire_neighbour(tk, q, changed, a);
+            support = false;
+        }
+        K::Cactus => {
+            grow::cactus_neighbour(tk, q);
+            support = false;
+        }
+        K::Kelp => {
+            grow::kelp_neighbour(tk, q, changed, a);
+            support = false;
+        }
+        K::Bamboo | K::BambooSapling => {
+            grow::bamboo_neighbour(tk, q);
+            support = false;
+        }
+        K::Cocoa => {
+            grow::cocoa_neighbour(tk, q, a);
+            support = false;
+        }
+        K::Stem { melon } => grow::stem_neighbour(tk, q, a, melon),
+        K::Berry => {
+            grow::berry_neighbour(tk, q);
+            support = false;
+        }
+        _ => {}
+    }
+    if let Some((t, ..)) = tk.k.liq(b) {
+        if tk.get(q) == a && tk.layers(q).1 == b {
+            let _ = t;
+            liquid::neighbour(tk, q, b);
+        }
+    }
+    if support && tk.get(q) == a {
+        tk.support(q);
+    }
+}
+
+/// 止める前に（main から）: 予約をチャンクへ書く。
+pub fn flush_all(t: &mut Ticker, shared: &Shared) {
+    if let Some(w) = shared.world() {
+        // 残っている変化の分も予約にしておく（水を含むブロックは今は扱わない）
+        let ch = w.take_changes();
+        t.pending.extend(ch);
+        let k = kind::kinds(shared);
+        let mut extra = vec![];
+        for c in t.pending.iter() {
+            for f in std::iter::once([0, 0, 0]).chain(FACES) {
+                let q = add(c.pos, f);
+                if let Some((a, b)) = w.layers_at(q, &shared.blocks, shared.air, shared.fallback_block) {
+                    for r in [a, b] {
+                        if let Some((lt, ..)) = k.liq(r) {
+                            extra.push((q, r, liquid::delay(lt)));
+                        }
+                    }
+                }
+            }
+        }
+        for (q, r, d) in extra {
+            t.q.schedule(q, r, t.now, d);
+        }
+        t.pending.clear();
+        t.save(shared, w);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn queue_order_and_dedupe() {
+        let mut q = Queue::default();
+        q.schedule([0, 0, 0], 1, 10, 5);
+        q.schedule([0, 0, 0], 1, 10, 3); // もっと遅い予約があるので足さない
+        q.schedule([1, 0, 0], 1, 10, 1);
+        assert_eq!(q.len, 2);
+        assert_eq!(q.take_due(11, 10), vec![([1, 0, 0], 1)]);
+        assert!(q.take_due(14, 10).is_empty());
+        assert_eq!(q.take_due(15, 10), vec![([0, 0, 0], 1)]);
+        assert_eq!(q.len, 0);
+        // 上限で分ける
+        for i in 0..5 {
+            q.schedule([i, 0, 0], 2, 20, 1);
+        }
+        assert_eq!(q.take_due(21, 3).len(), 3);
+        assert_eq!(q.take_due(21, 3).len(), 2);
+    }
+}

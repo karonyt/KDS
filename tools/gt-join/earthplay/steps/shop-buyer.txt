@@ -1,0 +1,17 @@
+# 樽ショップの客: 店主の国の土地で 1 番目の品を買う
+sleep 20
+cmd /scriptevent karo:add 100000
+cmd /tp @s -248 51 -524
+move -248 51 -524
+sleep 25
+mark
+ans if:1000$ idx:13
+ans if:item.lore.price idx:0
+useblock -250 52 -522 1
+sleep 6
+look
+inv
+expect finish.bought
+mark
+cmd /money
+expect $ 99000

@@ -1,0 +1,33 @@
+# dg7 をサバイバルで（ボスの流れは creative の人を数えない）。スキル 2・4・5・6 → ボス部屋で殴り続ける
+sleep 10
+cmd /gamerule sendcommandfeedback true
+mark
+waitfor 900 Floor kills
+sleep 5
+cmd /gamemode survival
+cmd /give @s netherite_sword
+sleep 1
+holditem minecraft:netherite_sword
+cmd /tp @s ~20 ~ ~
+sleep 40
+cmd /tp @s ~-40 ~ ~
+sleep 10
+hunt mc:sl_mob_ 1 1
+cmd /scriptevent karoearth:skill 2
+sleep 3
+hunt mc:sl_mob_ 1 1
+cmd /scriptevent karoearth:skill 4
+sleep 3
+hunt mc:sl_mob_ 1 1
+cmd /scriptevent karoearth:skill 5
+sleep 3
+hunt mc:sl_mob_ 1 1
+cmd /scriptevent karoearth:skill 6
+sleep 3
+cmd /scriptevent epdbg:open
+sleep 2
+cmd /scriptevent epdbg:boss
+sleep 15
+ents
+hunt mc:sl_mob_ 1 150
+inv

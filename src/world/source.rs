@@ -1,0 +1,2078 @@
+//! ゲームへ地形を渡す: KWF のチャンクを、クライアントへ送る LevelChunk の中身にする。
+
+use super::bedrock::{self, ChunkPos};
+use super::kwf::{self, Payload, Region};
+use crate::data::Blocks;
+use crate::proto::io::{Reader, Writer};
+use crate::proto::nbt::{self, Enc};
+use std::collections::HashMap;
+
+/// 展開したチャンクの写しの上限（数）。1 つ数 KB〜数十 KB（Earth の地上で約 21KB）
+const CACHE_CAP: usize = 8192;
+/// 写しの上限（MB）の既定。KARO_CHUNK_CACHE_MB で変える。12/7: 数だけの上限では Earth の地上で 8192 × 21KB ≈ 170MB まで膨らむ
+/// （試験サーバーは MemoryMax 1G）。ランダム tick は毎 tick 近くのチャンクを触るので、小さすぎると展開し直しが増えて重い
+const CACHE_MB_DEFAULT: usize = 128;
+
+fn cache_cap_bytes() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("KARO_CHUNK_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(CACHE_MB_DEFAULT) << 20)
+}
+
+/// チャンク 1 つが持つメモリの見積もり（中身の Vec と見出し）
+fn chunk_bytes(c: &kwf::Chunk) -> usize {
+    c.entries
+        .iter()
+        .map(|e| {
+            48 + match &e.payload {
+                Payload::Raw(v) => v.capacity(),
+                Payload::Sub { layers, .. } => layers.iter().map(|l| 40 + l.1.capacity() * 4 + l.2.capacity() * 4).sum(),
+            }
+        })
+        .sum::<usize>()
+        + 64
+}
+
+/// 読んだチャンクの写し（数と MB の両方で上限）。値は（チャンク・最後に使った区切り・見積もりのバイト）
+#[derive(Default)]
+struct ChunkCache {
+    map: FxMap<ChunkPos, (std::sync::Arc<kwf::Chunk>, u64, usize)>,
+    bytes: usize,
+}
+
+impl ChunkCache {
+    fn get(&self, p: &ChunkPos) -> Option<&(std::sync::Arc<kwf::Chunk>, u64, usize)> {
+        self.map.get(p)
+    }
+    fn get_mut(&mut self, p: &ChunkPos) -> Option<&mut (std::sync::Arc<kwf::Chunk>, u64, usize)> {
+        self.map.get_mut(p)
+    }
+    fn contains_key(&self, p: &ChunkPos) -> bool {
+        self.map.contains_key(p)
+    }
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+    fn remove(&mut self, p: &ChunkPos) {
+        if let Some(v) = self.map.remove(p) {
+            self.bytes -= v.2;
+        }
+    }
+    /// 入れる。上限を超えそうなら、最後に使ったのが古いものから捨てて 3/4 まで減らす（前は全部捨てていた）
+    fn insert(&mut self, p: ChunkPos, c: std::sync::Arc<kwf::Chunk>, epoch: u64) {
+        let b = chunk_bytes(&c);
+        let cap = cache_cap_bytes();
+        if self.map.len() >= CACHE_CAP || self.bytes + b > cap {
+            let mut ages: Vec<u64> = self.map.values().map(|v| v.1).collect();
+            // 残す数（数でも MB でも 3/4 に収まる数）
+            let avg = (self.bytes / self.map.len().max(1)).max(1);
+            let keep = (CACHE_CAP * 3 / 4).min(cap * 3 / 4 / avg);
+            if keep < ages.len() {
+                let cut = ages.len() - keep;
+                let (_, &mut nth, _) = ages.select_nth_unstable(cut);
+                // nth より古いものを捨てる（同じ区切りのものは残る）
+                let mut freed = 0;
+                self.map.retain(|_, v| {
+                    let k = v.1 >= nth;
+                    if !k {
+                        freed += v.2;
+                    }
+                    k
+                });
+                self.bytes -= freed;
+                // 全部が同じ区切り（1 tick に大量に読んだ）で減らなかったら全部捨てる
+                if self.bytes + b > cap {
+                    self.map.clear();
+                    self.bytes = 0;
+                }
+            }
+        }
+        if let Some(old) = self.map.insert(p, (c, epoch, b)) {
+            self.bytes -= old.2;
+        }
+        self.bytes += b;
+    }
+}
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const OVERWORLD_MIN_SUB: i32 = -4;
+pub const OVERWORLD_SUBS: usize = 24;
+
+struct OpenRegion {
+    region: Region,
+    /// 状態表の番号 → ネットワークの block runtime id（ハッシュ）
+    rids: std::sync::Arc<Vec<u32>>,
+    /// 状態表の番号 → ランダム tick を受けるか（sample_random の want を前もって引いたもの。rids と同じく後ろへ足すだけ）
+    random: std::sync::Arc<Vec<bool>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    regions: FxMap<(i32, i32, i32), Option<OpenRegion>>,
+    /// 変えたチャンク（保存まで持つ）
+    edited: FxMap<ChunkPos, kwf::Chunk>,
+    /// ネットワークのハッシュ → ディスクの状態 NBT（表とワールドから集める）
+    by_hash: HashMap<u32, Vec<u8>>,
+    /// 読んだチャンクの写し（block_at を何度も呼ぶので、毎回ファイルから展開しない）。変えたチャンクは edited にある
+    /// 写しと、最後に使った区切り（epoch）
+    cache: ChunkCache,
+    epoch: u64,
+    /// 変わった位置の控え（モブの地形の覚え（src/game/mobs/physics.rs）が、そこだけ忘れるため）。番号・次元・位置・前と後のブロック
+    recent: std::collections::VecDeque<(u64, i32, [i32; 3], u32, u32)>,
+    seq: u64,
+    /// 変わったブロック（ブロックの更新＝src/game/ticking が tick ごとに取り出して、まわりへ知らせる）。次元ごと
+    changes: [Vec<Change>; crate::game::dim::SLOTS],
+    /// ランダム tick を受けるブロックがあるサブチャンクの印（sample_random。ビット = サブチャンクの高さ + 32）。
+    /// 写し（Arc）が同じ間だけ使う（Weak を持つので、同じ番地が別のチャンクに使い回されることはない）
+    rmask: FxMap<ChunkPos, (std::sync::Weak<kwf::Chunk>, u64)>,
+}
+
+/// rmask の数の上限（超えたら全部捨てて作り直す）
+const RMASK_CAP: usize = 65_536;
+
+/// 変わったブロック 1 つ（位置・前のブロック・レイヤー）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub pos: [i32; 3],
+    pub old: u32,
+    pub layer: u8,
+}
+
+/// 溜める変化の上限（取り出す側が止まっていても膨らまないように）。
+const MAX_CHANGES: usize = 1 << 20;
+
+/// 変わった位置の控えの上限（あふれたら、読む側は全部忘れる）
+const MAX_RECENT: usize = 1 << 16;
+
+type FxMap<K, V> = crate::game::redstone::kind::Map<K, V>;
+
+fn note_recent(inner: &mut Inner, dim: i32, p: [i32; 3], old: u32, new: u32) {
+    inner.seq += 1;
+    let seq = inner.seq;
+    inner.recent.push_back((seq, dim, p, old, new));
+    if inner.recent.len() > MAX_RECENT {
+        inner.recent.pop_front();
+    }
+}
+
+/// KWF のワールドの「次元 1 つの見方」。中身（読んだリージョン・変えたチャンク・保存）は全部の次元で共通で、
+/// in_dim で同じ中身の別の次元の見方を作る（ChunkPos の dim とリージョンの置き場 region/<dim> で分ける）。
+pub struct KwfWorld {
+    root: PathBuf,
+    inner: Arc<Mutex<Inner>>,
+    pub unknown_states: Arc<Mutex<HashMap<String, u64>>>,
+    /// この見方の次元（0 地上・1 ネザー・2 エンド）
+    pub dim: i32,
+}
+
+/// 次元の番号 → 次元ごとの配列の番号（src/game/dim.rs の idx）
+pub fn dim_idx(dim: i32) -> usize {
+    crate::game::dim::idx(dim)
+}
+
+pub struct NetChunk {
+    pub payload: Vec<u8>,
+    pub sub_count: u32,
+}
+
+/// ディスクの状態 NBT から、ネットワークのハッシュ（アドオンのブロックは None）。
+fn hash_of_state_nbt(b: &[u8], blocks: &Blocks) -> Option<(u32, String)> {
+    let c = nbt::read_compound(&mut Reader::new(b), Enc::LittleEndian).ok()?;
+    let name = c.str("name").unwrap_or("").to_string();
+    let mut states = c.compound("states").cloned().unwrap_or_default();
+    let mut version = c.int("version").unwrap_or(0) as i32;
+    // 1.13 より前のパレットは {name, val}（meta）。1.12 の表で状態にしてから読み替える
+    if let (None, Some(nbt::Value::Short(m))) = (c.get("states"), c.get("val")) {
+        if let Some(st) = super::upgrade::legacy_meta(&name, *m as u16) {
+            states = st.clone();
+            version = super::upgrade::legacy_version();
+        }
+    }
+    if name.starts_with("minecraft:") {
+        let h = crate::data::network_block_hash(&name, &states);
+        // 表に無い古い名前・状態は今の版へ読み替える（src/world/upgrade.rs）。読み替えても無ければ、表より新しい版として元のまま
+        if blocks.by_hash(h).is_none() && version <= super::upgrade::latest() {
+            if let Some(b) = blocks.resolve_exact(&name, &states, version) {
+                return Some((b.network_hash, b.name.clone()));
+            }
+        }
+        return Some((h, name));
+    }
+    blocks.resolve(&name, &states, version).map(|s| (s.network_hash, name))
+}
+
+impl KwfWorld {
+    pub fn open(root: &Path, blocks: &Blocks) -> std::io::Result<Self> {
+        if !root.join("kwf.json").exists() {
+            return Err(std::io::Error::other(format!("{} は KWF でない", root.display())));
+        }
+        let mut inner = Inner::default();
+        for s in &blocks.states {
+            let c = nbt::Compound(vec![
+                ("name".into(), nbt::Value::String(s.name.clone())),
+                ("states".into(), nbt::Value::Compound(s.states.clone())),
+                ("version".into(), nbt::Value::Int(s.version)),
+            ]);
+            inner.by_hash.insert(s.network_hash, nbt::to_bytes(Enc::LittleEndian, &c));
+        }
+        Ok(Self { root: root.into(), inner: Arc::new(Mutex::new(inner)), unknown_states: Arc::new(Mutex::new(HashMap::new())), dim: 0 })
+    }
+
+    /// 同じ中身の、別の次元の見方。
+    pub fn in_dim(&self, dim: i32) -> KwfWorld {
+        KwfWorld { root: self.root.clone(), inner: self.inner.clone(), unknown_states: self.unknown_states.clone(), dim }
+    }
+
+    /// この次元の高さの中か。
+    pub fn y_ok(&self, y: i32) -> bool {
+        let (lo, hi) = super::terrain_gen::y_range(self.dim);
+        (lo..hi).contains(&y)
+    }
+
+    fn map_states(&self, inner: &mut Inner, blocks: &Blocks, fallback: u32, list: &[Vec<u8>]) -> Vec<u32> {
+        let mut unknown = self.unknown_states.lock().unwrap();
+        list.iter()
+            .map(|b| match hash_of_state_nbt(b, blocks) {
+                Some((h, _)) => {
+                    // ワールドに書かれた状態を正とする（表より新しい版のことがある）
+                    inner.by_hash.insert(h, b.clone());
+                    h
+                }
+                None => {
+                    let name = nbt::read_compound(&mut Reader::new(b), Enc::LittleEndian)
+                        .ok()
+                        .and_then(|c| c.str("name").map(String::from))
+                        .unwrap_or_default();
+                    *unknown.entry(name).or_default() += 1;
+                    fallback
+                }
+            })
+            .collect()
+    }
+
+    fn region<'a>(&self, inner: &'a mut Inner, key: (i32, i32, i32), blocks: &Blocks, fallback: u32) -> std::io::Result<Option<&'a mut OpenRegion>> {
+        if inner.regions.len() > 512 {
+            // 変えたチャンクのあるリージョンは残す（状態表を足しているため）
+            let keep: std::collections::HashSet<_> = inner.edited.keys().map(|p| (p.dim, p.region().0, p.region().1)).collect();
+            inner.regions.retain(|k, _| keep.contains(k));
+        }
+        if !inner.regions.contains_key(&key) {
+            let p = kwf::region_path(&self.root, key.0, key.1, key.2);
+            let r = if p.exists() {
+                let region = Region::open(&p)?;
+                let list = region.states.list.clone();
+                let rids = std::sync::Arc::new(self.map_states(inner, blocks, fallback, &list));
+                Some(OpenRegion { region, rids, random: Default::default() })
+            } else {
+                None
+            };
+            inner.regions.insert(key, r);
+        }
+        Ok(inner.regions.get_mut(&key).and_then(|r| r.as_mut()))
+    }
+
+    /// チャンクを読み、ネットワークの形にする。無ければ None。
+    /// ロックの中では読むだけにして、組み立てはロックの外で行う（読み出しのスレッドを並べられる）。
+    pub fn network_chunk(&self, pos: ChunkPos, blocks: &Blocks, air: u32, fallback: u32) -> std::io::Result<Option<NetChunk>> {
+        Ok(self.network_parts(pos, blocks, air, fallback, None)?.map(|p| p.full(air)))
+    }
+
+    /// network_chunk と同じだが、サブチャンクごとに分けた形で（要求方式。class があれば高さの地図も）
+    pub fn network_parts(&self, pos: ChunkPos, blocks: &Blocks, air: u32, fallback: u32, class: Option<TopClass>) -> std::io::Result<Option<NetParts>> {
+        let (rx, rz) = pos.region();
+        // 変えたチャンクは写す・写し（cache）にあればそれを借りる・無ければ圧縮したまま読むだけ（展開はロックの外）
+        enum Got {
+            Own(kwf::Chunk),
+            Shared(std::sync::Arc<kwf::Chunk>),
+            Raw(kwf::RawChunk),
+        }
+        let (got, rids) = {
+            let mut g = self.inner.lock().unwrap();
+            let inner = &mut *g;
+            let got = if let Some(c) = inner.edited.get(&pos) {
+                Got::Own(c.clone())
+            } else if let Some(c) = inner.cache.get(&pos) {
+                Got::Shared(c.0.clone())
+            } else {
+                let read = match self.region(inner, (pos.dim, rx, rz), blocks, fallback)? {
+                    Some(reg) => reg.region.read_raw(pos)?,
+                    None => None,
+                };
+                match read {
+                    Some(r) => Got::Raw(r),
+                    // ネザー・エンドのデータの無い所は作る（edited に入る）
+                    None => match self.generate(inner, pos, blocks, fallback) {
+                        Some(c) => Got::Own(c),
+                        None => return Ok(None),
+                    },
+                }
+            };
+            let Some(reg) = self.region(inner, (pos.dim, rx, rz), blocks, fallback)? else { return Ok(None) };
+            (got, reg.rids.clone())
+        };
+        let shared_c;
+        let own_c;
+        let c: &kwf::Chunk = match got {
+            Got::Own(c) => {
+                own_c = c;
+                &own_c
+            }
+            Got::Shared(c) => {
+                shared_c = c;
+                &shared_c
+            }
+            Got::Raw(r) => {
+                own_c = r.decode()?;
+                &own_c
+            }
+        };
+        // ホッパーを探すため、チャンクを読んだら知らせる（watch.rs。次元ごと）
+        super::watch::hop_loaded(pos.dim, pos.x, pos.z);
+        // コマンドブロックなどの入ったチャンクを読んだら知らせる（watch.rs）
+        if let Some(be) = c.entries.iter().find_map(|e| match (e.tag, &e.payload) {
+            (bedrock::TAG_BLOCK_ENTITY, Payload::Raw(v)) => Some(v),
+            _ => None,
+        }) {
+            super::watch::note_loaded(pos.dim, pos.x, pos.z, be);
+        }
+        // アンチ X-ray: チャンクの外の隣は、そのブロックを引いて決める（鉱石が縁にあるときだけ）
+        let mut edge = |lx: i32, y: i32, lz: i32| -> bool {
+            let Some(x) = super::xray::get() else { return true };
+            match self.block_at([pos.x * 16 + lx, y, pos.z * 16 + lz], blocks, air, fallback) {
+                Some(r) => x.hide.contains(&r),
+                None => false,
+            }
+        };
+        Ok(Some(encode_parts(c, &rids, air, pos.dim, Some(&mut edge), class)))
+    }
+
+    /// 読むだけのとき: 写し（cache）のチャンクは clone せずに借りる（変えたチャンクだけ写す）
+    fn chunk_arc(&self, inner: &mut Inner, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> Option<std::sync::Arc<kwf::Chunk>> {
+        if let Some(c) = inner.edited.get(&pos) {
+            return Some(std::sync::Arc::new(c.clone()));
+        }
+        self.cached(inner, pos, blocks, fallback)
+    }
+
+    /// チャンクの中身（KWF の形）と、状態表の番号 → ハッシュ。無ければ None（Java 版の入口 src/java が自分の形にする）。
+    /// 読んだときの知らせ（ホッパー・コマンドブロック）は network_chunk と同じ。
+    pub fn raw_chunk(&self, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> std::io::Result<Option<(kwf::Chunk, std::sync::Arc<Vec<u32>>)>> {
+        let (rx, rz) = pos.region();
+        let (c, rids) = {
+            let mut g = self.inner.lock().unwrap();
+            let inner = &mut *g;
+            let c = match inner.edited.get(&pos).cloned() {
+                Some(c) => c,
+                None => {
+                    let read = match self.region(inner, (pos.dim, rx, rz), blocks, fallback)? {
+                        Some(reg) => reg.region.read(pos)?,
+                        None => None,
+                    };
+                    match read.or_else(|| self.generate(inner, pos, blocks, fallback)) {
+                        Some(c) => c,
+                        None => return Ok(None),
+                    }
+                }
+            };
+            let Some(reg) = self.region(inner, (pos.dim, rx, rz), blocks, fallback)? else { return Ok(None) };
+            (c, reg.rids.clone())
+        };
+        super::watch::hop_loaded(pos.dim, pos.x, pos.z);
+        if let Some(be) = c.entries.iter().find_map(|e| match (e.tag, &e.payload) {
+            (bedrock::TAG_BLOCK_ENTITY, Payload::Raw(v)) => Some(v),
+            _ => None,
+        }) {
+            super::watch::note_loaded(pos.dim, pos.x, pos.z, be);
+        }
+        Ok(Some((c, rids)))
+    }
+
+    fn chunk(&self, inner: &mut Inner, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> Option<kwf::Chunk> {
+        if let Some(c) = inner.edited.get(&pos) {
+            return Some(c.clone());
+        }
+        self.cached(inner, pos, blocks, fallback).map(|c| (*c).clone())
+    }
+
+    /// 変えていないチャンクを写しから（無ければ読んで写しに入れる）。写しは CACHE_CAP 個まで（ランダム tick で毎 tick 触るので、少ないと毎回展開し直して重い）。
+    fn cached(&self, inner: &mut Inner, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> Option<std::sync::Arc<kwf::Chunk>> {
+        let epoch = inner.epoch;
+        if let Some(c) = inner.cache.get_mut(&pos) {
+            c.1 = epoch;
+            return Some(c.0.clone());
+        }
+        let (rx, rz) = pos.region();
+        let read = match self.region(inner, (pos.dim, rx, rz), blocks, fallback).ok()? {
+            Some(reg) => reg.region.read(pos).ok()?,
+            None => None,
+        };
+        let Some(c) = read else {
+            // ネザー・エンドのデータの無い所は作る（edited に入るので写しには入れない）
+            return self.generate(inner, pos, blocks, fallback).map(std::sync::Arc::new);
+        };
+        // BDS が地形を作る前に記録だけ書いたチャンク（FinalizedState などだけ・サブチャンクなし。読み込んだ所の外周に多い）は
+        // 無いチャンクとして扱い、地形生成に作らせる（12/8: そのままだと地面の無い穴になり、BDS がそこに置いていた村人が
+        // 奈落へ落ちて消えた。BDS は読み込むときに作るので、そこに立っていられる）
+        if ungenerated(&c) && crate::worldgen::server::get_dim(pos.dim).is_some() {
+            return None;
+        }
+        let c = std::sync::Arc::new(c);
+        inner.cache.insert(pos, c.clone(), epoch);
+        Some(c)
+    }
+
+    /// ネザー・エンドで、まだ無いチャンクなら先に作っておく（リージョンの番号表を引く前に呼ぶ）。
+    fn touch(&self, inner: &mut Inner, pos: ChunkPos, blocks: &Blocks, fallback: u32) {
+        if pos.dim != 0 && !inner.edited.contains_key(&pos) && !inner.cache.contains_key(&pos) {
+            let _ = self.cached(inner, pos, blocks, fallback);
+        }
+    }
+
+    /// ネザー・エンドの、データの無いチャンクを作る（src/world/terrain_gen.rs）。作ったものは edited に入れる（編集と同じく保存で書かれる）。
+    fn generate(&self, inner: &mut Inner, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> Option<kwf::Chunk> {
+        // 独自の次元（registerCustomDimension）は void: 空のチャンク
+        let custom = crate::game::dim::is_custom(pos.dim);
+        if pos.dim != 1 && pos.dim != 2 && !custom {
+            return None;
+        }
+        // バニラの地形生成（src/worldgen）がこの次元を作るなら、そちらに任せる（無いチャンクとして返す）
+        if crate::worldgen::server::get_dim(pos.dim).is_some() {
+            return None;
+        }
+        let h = |n: &str| blocks.default_of(n).map(|b| b.network_hash);
+        let g = super::terrain_gen::GenBlocks {
+            air: h("minecraft:air")?,
+            bedrock: h("minecraft:bedrock")?,
+            netherrack: h("minecraft:netherrack")?,
+            lava: h("minecraft:lava")?,
+            end_stone: h("minecraft:end_stone")?,
+            obsidian: h("minecraft:obsidian")?,
+            glowstone: h("minecraft:glowstone")?,
+            soul_sand: h("minecraft:soul_sand")?,
+        };
+        let subs = if custom { vec![] } else if pos.dim == 1 { super::terrain_gen::nether(pos.x, pos.z, &g) } else { super::terrain_gen::end(pos.x, pos.z, &g) };
+        let (rx, rz) = pos.region();
+        let key = (pos.dim, rx, rz);
+        if matches!(self.region(inner, key, blocks, fallback), Ok(None)) {
+            let region = Region::empty(&kwf::region_path(&self.root, pos.dim, rx, rz)).ok()?;
+            inner.regions.insert(key, Some(OpenRegion { region, rids: std::sync::Arc::new(vec![]), random: Default::default() }));
+        }
+        // 使うブロックの状態 NBT（表から）
+        let mut uniq: Vec<u32> = vec![];
+        for s in &subs {
+            for &b in &s.blocks {
+                if !uniq.contains(&b) {
+                    uniq.push(b);
+                }
+            }
+        }
+        let nbts: Vec<(u32, Vec<u8>)> = uniq.iter().filter_map(|&b| inner.by_hash.get(&b).map(|n| (b, n.clone()))).collect();
+        if nbts.len() != uniq.len() {
+            return None;
+        }
+        let Ok(Some(reg)) = self.region(inner, key, blocks, fallback) else { return None };
+        let mut st_of: HashMap<u32, u32> = HashMap::new();
+        for (b, nbt) in &nbts {
+            let before = reg.region.states.list.len();
+            let i = reg.region.states.intern(nbt);
+            if reg.region.states.list.len() > before {
+                std::sync::Arc::make_mut(&mut reg.rids).push(*b);
+            }
+            st_of.insert(*b, i);
+        }
+        let mut c = kwf::Chunk {
+            entries: vec![
+                kwf::Entry { tag: bedrock::TAG_VERSION, sub: None, payload: Payload::Raw(vec![41]) },
+                kwf::Entry { tag: 0x36, sub: None, payload: Payload::Raw(2i32.to_le_bytes().to_vec()) },
+            ],
+        };
+        for s in subs {
+            let mut pal: Vec<u32> = vec![];
+            let idx: Vec<u16> = s
+                .blocks
+                .iter()
+                .map(|b| {
+                    let st = st_of[b];
+                    match pal.iter().position(|&x| x == st) {
+                        Some(i) => i as u16,
+                        None => {
+                            pal.push(st);
+                            (pal.len() - 1) as u16
+                        }
+                    }
+                })
+                .collect();
+            let bits = bits_for(pal.len());
+            let words = pack(bits, &idx);
+            c.entries.push(kwf::Entry { tag: bedrock::TAG_SUBCHUNK, sub: Some(s.y), payload: Payload::Sub { version: 9, y: Some(s.y), layers: vec![(bits << 1, words, pal)] } });
+        }
+        inner.edited.insert(pos, c.clone());
+        Some(c)
+    }
+
+    /// 地形生成（src/worldgen）で作ったチャンクを入れる。地形の無い BDS の記録だけのチャンク（ungenerated）は上書きする。保存済み・変えたチャンクがある所には入れない（false）。
+    /// subs は (サブチャンクの y, x<<8|z<<4|y の 4096 個のハッシュ, 2 層目（水）があればその 4096 個)、data3d は Data3D の中身。
+    pub fn install_generated(&self, pos: ChunkPos, subs: Vec<(i8, Vec<u32>, Option<Vec<u32>>)>, data3d: Vec<u8>, blocks: &Blocks, fallback: u32) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        if inner.edited.contains_key(&pos) || inner.cache.contains_key(&pos) {
+            return false;
+        }
+        let (rx, rz) = pos.region();
+        let key = (pos.dim, rx, rz);
+        match self.region(inner, key, blocks, fallback) {
+            Ok(Some(reg)) => {
+                if matches!(reg.region.read(pos), Ok(Some(c)) if !ungenerated(&c)) {
+                    return false;
+                }
+            }
+            Ok(None) => {
+                let Ok(region) = Region::empty(&kwf::region_path(&self.root, pos.dim, rx, rz)) else { return false };
+                inner.regions.insert(key, Some(OpenRegion { region, rids: std::sync::Arc::new(vec![]), random: Default::default() }));
+            }
+            Err(_) => return false,
+        }
+        let mut uniq: Vec<u32> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for (_, b, w) in &subs {
+            for &h in b.iter().chain(w.iter().flatten()) {
+                if seen.insert(h) {
+                    uniq.push(h);
+                }
+            }
+        }
+        let nbts: Vec<(u32, Vec<u8>)> = uniq.iter().filter_map(|&b| inner.by_hash.get(&b).map(|n| (b, n.clone()))).collect();
+        if nbts.len() != uniq.len() {
+            return false;
+        }
+        let Ok(Some(reg)) = self.region(inner, key, blocks, fallback) else { return false };
+        let mut st_of: HashMap<u32, u32> = HashMap::new();
+        for (b, nbt) in &nbts {
+            let before = reg.region.states.list.len();
+            let i = reg.region.states.intern(nbt);
+            if reg.region.states.list.len() > before {
+                std::sync::Arc::make_mut(&mut reg.rids).push(*b);
+            }
+            st_of.insert(*b, i);
+        }
+        let mut c = kwf::Chunk {
+            entries: vec![
+                kwf::Entry { tag: bedrock::TAG_VERSION, sub: None, payload: Payload::Raw(vec![41]) },
+                kwf::Entry { tag: bedrock::TAG_DATA3D, sub: None, payload: Payload::Raw(data3d) },
+                kwf::Entry { tag: 0x36, sub: None, payload: Payload::Raw(2i32.to_le_bytes().to_vec()) },
+            ],
+        };
+        for (y, b, w) in subs {
+            let mut layers = vec![];
+            for l in std::iter::once(b).chain(w) {
+                let mut pal: Vec<u32> = vec![];
+                let idx: Vec<u16> = l
+                    .iter()
+                    .map(|h| {
+                        let st = st_of[h];
+                        match pal.iter().position(|&x| x == st) {
+                            Some(i) => i as u16,
+                            None => {
+                                pal.push(st);
+                                (pal.len() - 1) as u16
+                            }
+                        }
+                    })
+                    .collect();
+                let bits = bits_for(pal.len());
+                let words = pack(bits, &idx);
+                layers.push((bits << 1, words, pal));
+            }
+            c.entries.push(kwf::Entry { tag: bedrock::TAG_SUBCHUNK, sub: Some(y), payload: Payload::Sub { version: 9, y: Some(y), layers } });
+        }
+        inner.edited.insert(pos, c);
+        true
+    }
+
+    /// seq より後にこの次元で変わった位置を out へ。戻り値は新しい番号。控えがあふれて分からなければ None（全部忘れること）
+    pub fn edits_since(&self, seq: u64, out: &mut Vec<[i32; 3]>) -> Option<u64> {
+        let g = self.inner.lock().unwrap();
+        if let Some(&(first, ..)) = g.recent.front() {
+            if first > seq + 1 {
+                return None;
+            }
+        }
+        for &(n, d, p, _, _) in g.recent.iter().rev() {
+            if n <= seq {
+                break;
+            }
+            if d == self.dim {
+                out.push(p);
+            }
+        }
+        Some(g.seq)
+    }
+
+    /// edits_since と同じで、前と後のブロックも（新しい順）
+    pub fn edits_since_with(&self, seq: u64, out: &mut Vec<([i32; 3], u32, u32)>) -> Option<u64> {
+        let g = self.inner.lock().unwrap();
+        if let Some(&(first, ..)) = g.recent.front() {
+            if first > seq + 1 {
+                return None;
+            }
+        }
+        for &(n, d, p, old, new) in g.recent.iter().rev() {
+            if n <= seq {
+                break;
+            }
+            if d == self.dim {
+                out.push((p, old, new));
+            }
+        }
+        Some(g.seq)
+    }
+
+    /// 最近（新しい n 件の中で）この位置のブロックが変わったか（チート対策: 壊した直後の所へ置く）
+    pub fn recently_changed(&self, p: [i32; 3], n: usize) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.recent.iter().rev().take(n).any(|&(_, d, q, _, _)| d == self.dim && q == p)
+    }
+
+    /// 今の番号（覚えを作り直したあと、ここから追う）
+    pub fn edit_seq(&self) -> u64 {
+        self.inner.lock().unwrap().seq
+    }
+
+    /// 区切りを進める（1 tick に 1 回。写しを捨てるときに、最近使ったかを見るため）
+    pub fn next_epoch(&self) {
+        self.inner.lock().unwrap().epoch += 1;
+    }
+
+    /// その位置のブロック（ネットワークのハッシュ）。
+    pub fn block_at(&self, p: [i32; 3], blocks: &Blocks, air: u32, fallback: u32) -> Option<u32> {
+        let pos = ChunkPos { x: p[0] >> 4, z: p[2] >> 4, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        self.touch(inner, pos, blocks, fallback);
+        // 変えたチャンクは借りるだけ、変えていないチャンクは写しから（clone しない）
+        let shared_c;
+        let (rx, rz) = pos.region();
+        let rids = self.region(inner, (self.dim, rx, rz), blocks, fallback).ok()??.rids.clone();
+        let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
+            &inner.edited[&pos]
+        } else {
+            shared_c = self.cached(inner, pos, blocks, fallback)?;
+            &shared_c
+        };
+        let sy = (p[1] >> 4) as i8;
+        for e in &c.entries {
+            if e.sub != Some(sy) {
+                continue;
+            }
+            if let Payload::Sub { layers, .. } = &e.payload {
+                let (h, words, pal) = layers.first()?;
+                let idx = (((p[0] & 15) as usize) << 8) | (((p[2] & 15) as usize) << 4) | (p[1] & 15) as usize;
+                let i = palette_index(h >> 1, words, idx);
+                return pal.get(i).and_then(|&s| rids.get(s as usize)).copied();
+            }
+        }
+        Some(air)
+    }
+
+    /// ブロックを置き換える（layer 0）。置けたら true。
+    pub fn set_block(&self, p: [i32; 3], rid: u32, blocks: &Blocks, air: u32, fallback: u32) -> bool {
+        self.set_block_layer(p, 0, rid, blocks, air, fallback)
+    }
+
+    /// ブロックを置き換える（layer 0 = ふつうのブロック、layer 1 = 水を含むブロックの水。統合版の 2 層目）。置けたら true。
+    /// チャンクはその場で書き換える（写しを作り直さない）。palette の幅に収まるときは 1 か所のビットだけ変える。
+    /// 変わったら changes に積む（ブロックの更新が取り出す）。
+    pub fn set_block_layer(&self, p: [i32; 3], layer: usize, rid: u32, blocks: &Blocks, air: u32, fallback: u32) -> bool {
+        if !self.y_ok(p[1]) || layer > 1 {
+            return false;
+        }
+        let pos = ChunkPos { x: p[0] >> 4, z: p[2] >> 4, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let (Some(state_nbt), Some(air_nbt)) = (inner.by_hash.get(&rid).cloned(), inner.by_hash.get(&air).cloned()) else {
+            return false;
+        };
+        let (rx, rz) = pos.region();
+        if !self.ensure_chunk(inner, pos, blocks, fallback) {
+            return false;
+        }
+        let (st, a, rids) = {
+            let Ok(Some(reg)) = self.region(inner, (self.dim, rx, rz), blocks, fallback) else { return false };
+            let mut intern = |nbt: &[u8], h: u32| {
+                let before = reg.region.states.list.len();
+                let i = reg.region.states.intern(nbt);
+                if reg.region.states.list.len() > before {
+                    std::sync::Arc::make_mut(&mut reg.rids).push(h);
+                }
+                i
+            };
+            let st = intern(&state_nbt, rid);
+            let a = intern(&air_nbt, air);
+            (st, a, reg.rids.clone())
+        };
+        if !inner.edited.contains_key(&pos) {
+            let Some(c) = self.cached(inner, pos, blocks, fallback) else { return false };
+            let c = (*c).clone();
+            inner.cache.remove(&pos);
+            inner.edited.insert(pos, c);
+        }
+        let c = inner.edited.get_mut(&pos).unwrap();
+        let sy = (p[1] >> 4) as i8;
+        let ei = match c.entries.iter().position(|e| e.tag == bedrock::TAG_SUBCHUNK && e.sub == Some(sy)) {
+            Some(i) => i,
+            None => {
+                if rid == air {
+                    return true; // 空のサブチャンクに空気: 何も変わらない
+                }
+                c.entries.push(kwf::Entry {
+                    tag: bedrock::TAG_SUBCHUNK,
+                    sub: Some(sy),
+                    payload: Payload::Sub { version: 9, y: Some(sy), layers: vec![(0, vec![], vec![a])] },
+                });
+                c.entries.len() - 1
+            }
+        };
+        let Payload::Sub { layers, .. } = &mut c.entries[ei].payload else { return false };
+        if layers.len() <= layer && rid == air {
+            return true; // 2 層目が無いところへ空気
+        }
+        while layers.len() <= layer {
+            layers.push((0, vec![], vec![a]));
+        }
+        let i = (((p[0] & 15) as usize) << 8) | (((p[2] & 15) as usize) << 4) | (p[1] & 15) as usize;
+        let old_st = set_in_layer(&mut layers[layer], i, st);
+        let old = rids.get(old_st as usize).copied().unwrap_or(air);
+        let di = dim_idx(self.dim);
+        if old != rid {
+            note_recent(inner, self.dim, p, old, rid);
+        }
+        if old != rid && inner.changes[di].len() < MAX_CHANGES {
+            inner.changes[di].push(Change { pos: p, old, layer: layer as u8 });
+        }
+        // コマンドブロック（地上だけ）・レッドストーン・ホッパーの見張り（watch.rs が次元で分ける）
+        if layer == 0 {
+            super::watch::note(self.dim, p, old, rid);
+        }
+        true
+    }
+
+    /// その位置の 2 つのレイヤー（ふつうのブロック, 2 層目）。チャンクが無ければ None。
+    pub fn layers_at(&self, p: [i32; 3], blocks: &Blocks, air: u32, fallback: u32) -> Option<(u32, u32)> {
+        let mut out = [(air, air)];
+        if self.layers_many(&[p], &mut out, blocks, air, fallback) == 0 {
+            return None;
+        }
+        Some(out[0])
+    }
+
+    /// 多くの位置の 2 つのレイヤーをまとめて読む（ロックは 1 回、チャンクは続く間は引き直さない）。
+    /// 読めた数を返す（チャンクの無い位置は (空気, 空気) のまま）。
+    pub fn layers_many(&self, ps: &[[i32; 3]], out: &mut [(u32, u32)], blocks: &Blocks, air: u32, fallback: u32) -> usize {
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let mut n = 0;
+        // (チャンク, 変えていないチャンクの写し（変えたものは None）, 状態表の番号 → ハッシュ)
+        let mut cur: Option<(ChunkPos, Option<std::sync::Arc<kwf::Chunk>>, std::sync::Arc<Vec<u32>>)> = None;
+        for (k, p) in ps.iter().enumerate() {
+            out[k] = (air, air);
+            if !self.y_ok(p[1]) {
+                continue;
+            }
+            let pos = ChunkPos { x: p[0] >> 4, z: p[2] >> 4, dim: self.dim };
+            if cur.as_ref().map(|c| c.0) != Some(pos) {
+                cur = None;
+                self.touch(inner, pos, blocks, fallback);
+                let (rx, rz) = pos.region();
+                let Some(rids) = self.region(inner, (self.dim, rx, rz), blocks, fallback).ok().flatten().map(|r| r.rids.clone()) else { continue };
+                if inner.edited.contains_key(&pos) {
+                    cur = Some((pos, None, rids));
+                } else {
+                    let Some(c) = self.cached(inner, pos, blocks, fallback) else { continue };
+                    cur = Some((pos, Some(c), rids));
+                }
+            }
+            let Some((_, arc, rids)) = cur.as_ref() else { continue };
+            let c: &kwf::Chunk = match arc {
+                Some(a) => a,
+                None => &inner.edited[&pos],
+            };
+            n += 1;
+            let sy = (p[1] >> 4) as i8;
+            let idx = (((p[0] & 15) as usize) << 8) | (((p[2] & 15) as usize) << 4) | (p[1] & 15) as usize;
+            for e in &c.entries {
+                if e.tag != bedrock::TAG_SUBCHUNK || e.sub != Some(sy) {
+                    continue;
+                }
+                if let Payload::Sub { layers, .. } = &e.payload {
+                    let get = |l: usize| {
+                        layers.get(l).and_then(|(h, words, pal)| pal.get(palette_index(h >> 1, words, idx)).and_then(|&s| rids.get(s as usize)).copied()).unwrap_or(air)
+                    };
+                    out[k] = (get(0), get(1));
+                }
+                break;
+            }
+        }
+        n
+    }
+
+    /// 溜まった変化を取り出す。
+    pub fn take_changes(&self) -> Vec<Change> {
+        std::mem::take(&mut self.inner.lock().unwrap().changes[dim_idx(self.dim)])
+    }
+
+    /// チャンクのその記録（サブチャンク以外の、読み解いていない記録）のバイト列。
+    pub fn chunk_record(&self, pos: ChunkPos, tag: u8, blocks: &Blocks, fallback: u32) -> Option<Vec<u8>> {
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let find = |c: &kwf::Chunk| {
+            c.entries.iter().find_map(|e| match (&e.payload, e.sub) {
+                (Payload::Raw(v), None) if e.tag == tag => Some(v.clone()),
+                _ => None,
+            })
+        };
+        if let Some(c) = inner.edited.get(&pos) {
+            return find(c);
+        }
+        let c = self.cached(inner, pos, blocks, fallback)?;
+        find(&c)
+    }
+
+    /// チャンクがあるか。
+    pub fn has_chunk(&self, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        inner.edited.contains_key(&pos) || self.cached(inner, pos, blocks, fallback).is_some()
+    }
+
+    /// チャンクの記録を入れる・置き換える（None なら消す）。チャンクが無ければ false。
+    pub fn set_chunk_record(&self, pos: ChunkPos, tag: u8, value: Option<Vec<u8>>, blocks: &Blocks, fallback: u32) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        if !inner.edited.contains_key(&pos) {
+            let Some(c) = self.cached(inner, pos, blocks, fallback) else { return false };
+            let has = c.entries.iter().any(|e| e.tag == tag && e.sub.is_none());
+            if value.is_none() && !has {
+                return true;
+            }
+            let c = (*c).clone();
+            inner.cache.remove(&pos);
+            inner.edited.insert(pos, c);
+        }
+        let c = inner.edited.get_mut(&pos).unwrap();
+        let i = c.entries.iter().position(|e| e.tag == tag && e.sub.is_none() && matches!(e.payload, Payload::Raw(_)));
+        match (i, value) {
+            (Some(i), Some(v)) => c.entries[i].payload = Payload::Raw(v),
+            (Some(i), None) => {
+                c.entries.remove(i);
+            }
+            (None, Some(v)) => c.entries.push(kwf::Entry { tag, sub: None, payload: Payload::Raw(v) }),
+            (None, None) => {}
+        }
+        true
+    }
+
+    /// ランダム tick の位置を選ぶ（dragonfly の tickBlocksRandomly と同じ選び方）。
+    /// サブチャンクごとに per_sub 回ランダムな位置を引き、want が true のブロックなら (位置, ブロック) を out へ。
+    /// want に当たるブロックが palette に 1 つも無いサブチャンクは飛ばす。
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_random(&self, cx: i32, cz: i32, per_sub: u32, rnd: &mut dyn FnMut() -> u32, want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
+        let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        self.touch(inner, pos, blocks, fallback);
+        let (rx, rz) = pos.region();
+        let Some(reg) = self.region(inner, (self.dim, rx, rz), blocks, fallback).ok().flatten() else { return };
+        // 状態表の番号ごとの want を前もって引いておく（毎 tick palette の 1 個ずつにハッシュを引かない）。
+        // want はいつも同じ（ticking の「ランダム tick を受けるか」。表は起動時に決まる）なので、足りない分だけ足す
+        if reg.random.len() < reg.rids.len() {
+            let rids = reg.rids.clone();
+            let t = std::sync::Arc::make_mut(&mut reg.random);
+            for &r in &rids[t.len()..] {
+                t.push(want(r));
+            }
+        }
+        let (rids, random) = (reg.rids.clone(), reg.random.clone());
+        let arc: Option<Arc<kwf::Chunk>> = if inner.edited.contains_key(&pos) {
+            None
+        } else {
+            match self.cached(inner, pos, blocks, fallback) {
+                Some(c) => Some(c),
+                None => return,
+            }
+        };
+        // 写しのチャンクなら、前に調べた「受ける物があるサブチャンク」の印を使う（12/8: 200 人で本体の 9% が palette を毎 tick 調べ直すことだった）
+        let known = arc.as_ref().and_then(|a| inner.rmask.get(&pos).filter(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(a))).map(|&(_, m)| m));
+        let c: &kwf::Chunk = match &arc {
+            Some(a) => a,
+            None => &inner.edited[&pos],
+        };
+        let wants = |s: u32| random.get(s as usize).copied().unwrap_or(false);
+        let mut mask = 0u64;
+        for e in &c.entries {
+            let (Some(sy), Payload::Sub { layers, .. }) = (e.sub, &e.payload) else { continue };
+            if e.tag != bedrock::TAG_SUBCHUNK {
+                continue;
+            }
+            let bit = 1u64 << ((sy as i32 + 32) & 63);
+            if let Some(m) = known {
+                if m & bit == 0 {
+                    continue;
+                }
+            }
+            let Some((h, words, pal)) = layers.first() else { continue };
+            // 受ける物が palette に 1 つも無いサブチャンクは丸ごと飛ばす（乱数も引かない。前と同じ）
+            if known.is_none() {
+                if !pal.iter().any(|&s| wants(s)) {
+                    continue;
+                }
+                mask |= bit;
+            }
+            for _ in 0..per_sub {
+                let v = rnd();
+                let (x, y, z) = ((v & 15) as i32, ((v >> 4) & 15) as i32, ((v >> 8) & 15) as i32);
+                let idx = ((x as usize) << 8) | ((z as usize) << 4) | y as usize;
+                let Some(&s) = pal.get(palette_index(h >> 1, words, idx)) else { continue };
+                if wants(s) {
+                    if let Some(&r) = rids.get(s as usize) {
+                        out.push(([cx * 16 + x, sy as i32 * 16 + y, cz * 16 + z], r));
+                    }
+                }
+            }
+        }
+        if let (Some(a), None) = (&arc, known) {
+            if inner.rmask.len() >= RMASK_CAP {
+                inner.rmask.clear();
+            }
+            inner.rmask.insert(pos, (Arc::downgrade(a), mask));
+        }
+    }
+
+    /// チャンクの中の、want に当たるブロックの位置を全部 out へ（palette に無いサブチャンクは飛ばす。
+    /// スカルクセンサー・トライアルスポナーなど、数の少ないブロックを見つけるため。mobs/spots.rs）。
+    pub fn find_blocks(&self, cx: i32, cz: i32, want: &std::collections::HashSet<u32>, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
+        let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        self.touch(inner, pos, blocks, fallback);
+        let (rx, rz) = pos.region();
+        let Some(rids) = self.region(inner, (self.dim, rx, rz), blocks, fallback).ok().flatten().map(|r| r.rids.clone()) else { return };
+        let arc;
+        let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
+            &inner.edited[&pos]
+        } else {
+            match self.cached(inner, pos, blocks, fallback) {
+                Some(c) => {
+                    arc = c;
+                    &arc
+                }
+                None => return,
+            }
+        };
+        for e in &c.entries {
+            let (Some(sy), Payload::Sub { layers, .. }) = (e.sub, &e.payload) else { continue };
+            if e.tag != bedrock::TAG_SUBCHUNK {
+                continue;
+            }
+            let Some((h, words, pal)) = layers.first() else { continue };
+            if !pal.iter().any(|&s| rids.get(s as usize).is_some_and(|r| want.contains(r))) {
+                continue;
+            }
+            for idx in 0..4096usize {
+                let Some(&r) = pal.get(palette_index(h >> 1, words, idx)).and_then(|&s| rids.get(s as usize)) else { continue };
+                if want.contains(&r) {
+                    let (x, z, y) = ((idx >> 8) as i32, ((idx >> 4) & 15) as i32, (idx & 15) as i32);
+                    out.push(([cx * 16 + x, sy as i32 * 16 + y, cz * 16 + z], r));
+                }
+            }
+        }
+    }
+
+    /// その位置のブロックエンティティ（チャンクの BlockEntity 記録＝LittleEndian NBT の並びから x y z で探す）。
+    pub fn block_entity(&self, p: [i32; 3], blocks: &Blocks, fallback: u32) -> Option<nbt::Compound> {
+        let pos = ChunkPos { x: p[0] >> 4, z: p[2] >> 4, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let shared_c;
+        let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
+            &inner.edited[&pos]
+        } else {
+            shared_c = self.cached(inner, pos, blocks, fallback)?;
+            &shared_c
+        };
+        let raw = c.entries.iter().find_map(|e| match (e.tag, &e.payload) {
+            (bedrock::TAG_BLOCK_ENTITY, Payload::Raw(v)) => Some(v),
+            _ => None,
+        })?;
+        // 全部を読まず、位置だけ拾って当たった 1 つだけ読む
+        let (_, range) = index_block_entities(raw).into_iter().find(|(q, _)| *q == Some(p))?;
+        match nbt::read_root(&mut Reader::new(&raw[range]), Enc::LittleEndian) {
+            Ok((_, nbt::Value::Compound(c))) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// チャンクのブロックエンティティの生の並び（LittleEndian NBT の続き）。無ければ None。
+    /// index_block_entities で位置ごとの範囲が取れる（読むのは要るものだけにできる）。
+    pub fn block_entities_raw(&self, cx: i32, cz: i32, blocks: &Blocks, fallback: u32) -> Option<Vec<u8>> {
+        let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let shared_c;
+        let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
+            &inner.edited[&pos]
+        } else {
+            shared_c = self.cached(inner, pos, blocks, fallback)?;
+            &shared_c
+        };
+        c.entries.iter().find_map(|e| match (e.tag, &e.payload) {
+            (bedrock::TAG_BLOCK_ENTITY, Payload::Raw(v)) => Some(v.clone()),
+            _ => None,
+        })
+    }
+
+    /// チャンクのブロックエンティティを全部（無ければ空）。
+    pub fn block_entities_in(&self, cx: i32, cz: i32, blocks: &Blocks, fallback: u32) -> Vec<nbt::Compound> {
+        let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let shared_c;
+        let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
+            &inner.edited[&pos]
+        } else {
+            match self.cached(inner, pos, blocks, fallback) {
+                Some(x) => {
+                    shared_c = x;
+                    &shared_c
+                }
+                None => return vec![],
+            }
+        };
+        c.entries
+            .iter()
+            .find_map(|e| match (e.tag, &e.payload) {
+                (bedrock::TAG_BLOCK_ENTITY, Payload::Raw(v)) => Some(read_block_entities(v)),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// ブロックエンティティを入れる・置き換える（None なら消す）。BDS と同じく x y z を持たせる。
+    /// チャンクが無ければ false。
+    pub fn set_block_entity(&self, p: [i32; 3], be: Option<nbt::Compound>, blocks: &Blocks, fallback: u32) -> bool {
+        self.set_block_entities(vec![(p, be)], blocks, fallback) > 0
+    }
+
+    /// ブロックエンティティをまとめて書く（チャンクごとに 1 回だけ読み直して書く。写しも作らない）。書けた数を返す。
+    pub fn set_block_entities(&self, items: Vec<([i32; 3], Option<nbt::Compound>)>, blocks: &Blocks, fallback: u32) -> usize {
+        let mut by_chunk: HashMap<ChunkPos, Vec<([i32; 3], Option<nbt::Compound>)>> = HashMap::new();
+        for (p, be) in items {
+            by_chunk.entry(ChunkPos { x: p[0] >> 4, z: p[2] >> 4, dim: self.dim }).or_default().push((p, be));
+        }
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let mut n = 0;
+        for (pos, its) in by_chunk {
+            if !inner.edited.contains_key(&pos) {
+                let Some(c) = self.cached(inner, pos, blocks, fallback) else { continue };
+                if !inner.edited.contains_key(&pos) {
+                    inner.edited.insert(pos, (*c).clone());
+                }
+            }
+            inner.cache.remove(&pos);
+            let c = inner.edited.get_mut(&pos).unwrap();
+            let idx = c.entries.iter().position(|e| e.tag == bedrock::TAG_BLOCK_ENTITY && matches!(e.payload, Payload::Raw(_)));
+            // 生の並びのまま、置き換える位置のものだけ抜いて、新しいものを後ろへ（全部を読み直さない）
+            let raw: &[u8] = match idx {
+                Some(i) => match &c.entries[i].payload {
+                    Payload::Raw(v) => v,
+                    _ => &[],
+                },
+                None => &[],
+            };
+            let index = index_block_entities(raw);
+            let parsed_all = index.iter().map(|x| x.1.end).max().unwrap_or(0) == raw.len();
+            let mut changed = false;
+            let mut drop_pos: std::collections::HashSet<[i32; 3]> = std::collections::HashSet::new();
+            let mut add = Writer::new();
+            for (p, be) in its {
+                drop_pos.insert(p);
+                if let Some(mut b) = be {
+                    b.insert("x", nbt::Value::Int(p[0]));
+                    b.insert("y", nbt::Value::Int(p[1]));
+                    b.insert("z", nbt::Value::Int(p[2]));
+                    nbt::write_root(&mut add, Enc::LittleEndian, "", &nbt::Value::Compound(b));
+                    changed = true;
+                }
+                super::watch::note_be(self.dim, p);
+                n += 1;
+            }
+            let mut w = Writer::new();
+            for (q, range) in &index {
+                if q.is_some_and(|q| drop_pos.contains(&q)) {
+                    changed = true;
+                    continue;
+                }
+                w.bytes(&raw[range.clone()]);
+            }
+            if !parsed_all {
+                // 読めない後ろの部分は捨てる（これまでの読み直しと同じ。後ろへ足した物が読めなくならないように）
+                changed = true;
+            }
+            if !changed {
+                continue;
+            }
+            w.bytes(&add.into_inner());
+            let bytes = w.into_inner();
+            match (idx, bytes.is_empty()) {
+                (Some(i), true) => {
+                    c.entries.remove(i);
+                }
+                (Some(i), false) => c.entries[i].payload = Payload::Raw(bytes),
+                (None, false) => c.entries.push(kwf::Entry { tag: bedrock::TAG_BLOCK_ENTITY, sub: None, payload: Payload::Raw(bytes) }),
+                (None, true) => {}
+            }
+        }
+        n
+    }
+
+    /// チャンクに、そのどれかのブロックが入っているか（サブチャンクの palette だけを見る。軽い）。
+    /// チャンクが無ければ false。
+    pub fn chunk_has_any(&self, cx: i32, cz: i32, rids: &std::collections::HashSet<u32>, blocks: &Blocks, fallback: u32) -> bool {
+        let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        self.touch(inner, pos, blocks, fallback);
+        let (rx, rz) = pos.region();
+        let Some(table) = self.region(inner, (self.dim, rx, rz), blocks, fallback).ok().flatten().map(|r| r.rids.clone()) else { return false };
+        let shared_c;
+        let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
+            &inner.edited[&pos]
+        } else {
+            match self.cached(inner, pos, blocks, fallback) {
+                Some(x) => {
+                    shared_c = x;
+                    &shared_c
+                }
+                None => return false,
+            }
+        };
+        c.entries.iter().any(|e| match &e.payload {
+            Payload::Sub { layers, .. } => layers.first().is_some_and(|(_, _, pal)| pal.iter().any(|&s| table.get(s as usize).is_some_and(|h| rids.contains(h)))),
+            _ => false,
+        })
+    }
+
+    /// チャンクの中の、そのどれかのブロックの位置を全部（palette に無いサブチャンクは飛ばす）。チャンクが無ければ空。
+    pub fn find_block_positions(&self, cx: i32, cz: i32, rids: &std::collections::HashSet<u32>, blocks: &Blocks, fallback: u32) -> Vec<[i32; 3]> {
+        let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let (rx, rz) = pos.region();
+        let Some(table) = self.region(inner, (self.dim, rx, rz), blocks, fallback).ok().flatten().map(|r| r.rids.clone()) else { return vec![] };
+        let shared_c;
+        let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
+            &inner.edited[&pos]
+        } else {
+            match self.cached(inner, pos, blocks, fallback) {
+                Some(x) => {
+                    shared_c = x;
+                    &shared_c
+                }
+                None => return vec![],
+            }
+        };
+        let mut out = vec![];
+        for e in &c.entries {
+            let (Some(sy), Payload::Sub { layers, .. }) = (e.sub, &e.payload) else { continue };
+            if e.tag != bedrock::TAG_SUBCHUNK {
+                continue;
+            }
+            let Some((h, words, pal)) = layers.first() else { continue };
+            let want: Vec<bool> = pal.iter().map(|&s| table.get(s as usize).is_some_and(|r| rids.contains(r))).collect();
+            if !want.iter().any(|x| *x) {
+                continue;
+            }
+            for idx in 0..4096usize {
+                if want.get(palette_index(h >> 1, words, idx)).copied().unwrap_or(false) {
+                    let (x, z, y) = ((idx >> 8) as i32, ((idx >> 4) & 15) as i32, (idx & 15) as i32);
+                    out.push([cx * 16 + x, sy as i32 * 16 + y, cz * 16 + z]);
+                }
+            }
+        }
+        out
+    }
+
+    /// チャンクの 256 列（並びは (x & 15) * 16 + (z & 15)）それぞれで、stops が true になるいちばん上のブロックの y。
+    /// 無い列は i16::MIN。サブチャンクを上から見て、palette に当たるものが無いサブチャンクは飛ばす（空の光の計算用）。
+    /// チャンクが無ければ None。
+    pub fn column_tops(&self, cx: i32, cz: i32, stops: &mut dyn FnMut(u32) -> bool, blocks: &Blocks, fallback: u32) -> Option<Box<[i16; 256]>> {
+        let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let c = self.chunk_arc(inner, pos, blocks, fallback)?;
+        let (rx, rz) = pos.region();
+        let table = self.region(inner, (self.dim, rx, rz), blocks, fallback).ok().flatten().map(|r| r.rids.clone())?;
+        drop(g);
+        let mut subs: Vec<(i32, &(u8, Vec<u32>, Vec<u32>))> = c
+            .entries
+            .iter()
+            .filter(|e| e.tag == bedrock::TAG_SUBCHUNK)
+            .filter_map(|e| match (e.sub, &e.payload) {
+                (Some(sy), Payload::Sub { layers, .. }) => layers.first().map(|l| (sy as i32, l)),
+                _ => None,
+            })
+            .collect();
+        subs.sort_by_key(|s| -s.0);
+        let mut out = Box::new([i16::MIN; 256]);
+        let mut left = 256;
+        for (sy, (h, words, pal)) in subs {
+            let want: Vec<bool> = pal.iter().map(|&s| table.get(s as usize).is_some_and(|&r| stops(r))).collect();
+            if !want.iter().any(|x| *x) {
+                continue;
+            }
+            for (col, o) in out.iter_mut().enumerate() {
+                if *o != i16::MIN {
+                    continue;
+                }
+                for y in (0..16usize).rev() {
+                    if want.get(palette_index(h >> 1, words, (col << 4) | y)).copied().unwrap_or(false) {
+                        *o = (sy * 16 + y as i32) as i16;
+                        left -= 1;
+                        break;
+                    }
+                }
+            }
+            if left == 0 {
+                break;
+            }
+        }
+        Some(out)
+    }
+
+    /// チャンクの、サブチャンクを持たない記録（tag）の中身（エンティティの 0x32 など）。チャンクか記録が無ければ None。
+    pub fn raw_record(&self, x: i32, z: i32, tag: u8, blocks: &Blocks, fallback: u32) -> Option<Vec<u8>> {
+        let pos = ChunkPos { x, z, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let shared_c;
+        let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
+            &inner.edited[&pos]
+        } else {
+            shared_c = self.cached(inner, pos, blocks, fallback)?;
+            &shared_c
+        };
+        c.entries.iter().find_map(|e| match (&e.payload, e.sub) {
+            (Payload::Raw(v), None) if e.tag == tag => Some(v.clone()),
+            _ => None,
+        })
+    }
+
+    /// 記録を入れる・置き換える（None か空なら消す）。チャンクが無ければ false。
+    pub fn set_raw_record(&self, x: i32, z: i32, tag: u8, v: Option<Vec<u8>>, blocks: &Blocks, fallback: u32) -> bool {
+        let pos = ChunkPos { x, z, dim: self.dim };
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let Some(mut c) = self.chunk(inner, pos, blocks, fallback) else { return false };
+        let idx = c.entries.iter().position(|e| e.tag == tag && e.sub.is_none());
+        match (idx, v.filter(|b| !b.is_empty())) {
+            (Some(i), None) => {
+                c.entries.remove(i);
+            }
+            (Some(i), Some(b)) => {
+                if matches!(&c.entries[i].payload, Payload::Raw(o) if *o == b) {
+                    return true; // 同じなら書かない
+                }
+                c.entries[i].payload = Payload::Raw(b)
+            }
+            (None, Some(b)) => c.entries.push(kwf::Entry { tag, sub: None, payload: Payload::Raw(b) }),
+            (None, None) => return true,
+        }
+        inner.cache.remove(&pos);
+        inner.edited.insert(pos, c);
+        true
+    }
+
+    /// 箱（min〜max、両端を含む）の中のブロックをまとめて読む（チャンクは 1 回ずつだけ読む。/fill・/clone 用）。
+    /// 並びは ((x - min.x) * 奥行き + (z - min.z)) * 高さ + (y - min.y)。世界の外は空気。
+    pub fn read_box(&self, min: [i32; 3], max: [i32; 3], blocks: &Blocks, air: u32, fallback: u32) -> Vec<u32> {
+        let (sx, sy, sz) = ((max[0] - min[0] + 1) as usize, (max[1] - min[1] + 1) as usize, (max[2] - min[2] + 1) as usize);
+        let mut out = vec![air; sx * sy * sz];
+        let mut mapped: Vec<u32> = Vec::with_capacity(64);
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        for cx in (min[0] >> 4)..=(max[0] >> 4) {
+            for cz in (min[2] >> 4)..=(max[2] >> 4) {
+                let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
+                let (rx, rz) = pos.region();
+                let Ok(Some(reg)) = self.region(inner, (self.dim, rx, rz), blocks, fallback) else { continue };
+                let rids = reg.rids.clone();
+                // 変えたチャンクは借りる・写しは Arc（clone しない）
+                let shared_c;
+                let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
+                    &inner.edited[&pos]
+                } else {
+                    match self.cached(inner, pos, blocks, fallback) {
+                        Some(c) => {
+                            shared_c = c;
+                            &shared_c
+                        }
+                        None => continue,
+                    }
+                };
+                for e in &c.entries {
+                    let (Some(sy_), Payload::Sub { layers, .. }) = (e.sub, &e.payload) else { continue };
+                    if e.tag != bedrock::TAG_SUBCHUNK {
+                        continue;
+                    }
+                    let (y0, y1) = ((sy_ as i32) * 16, (sy_ as i32) * 16 + 15);
+                    if y1 < min[1] || y0 > max[1] {
+                        continue;
+                    }
+                    let Some((h, words, pal)) = layers.first() else { continue };
+                    // palette を先にブロックの番号へ（1 個ずつ 2 回引かない）。値は palette_index と同じ
+                    mapped.clear();
+                    mapped.extend(pal.iter().map(|&s| rids.get(s as usize).copied().unwrap_or(air)));
+                    let bits = (h >> 1) as usize;
+                    let (ya, yb) = (min[1].max(y0), max[1].min(y1));
+                    for x in min[0].max(cx * 16)..=max[0].min(cx * 16 + 15) {
+                        for z in min[2].max(cz * 16)..=max[2].min(cz * 16 + 15) {
+                            let o0 = (((x - min[0]) as usize) * sz + (z - min[2]) as usize) * sy + (ya - min[1]) as usize;
+                            let n = (yb - ya + 1) as usize;
+                            let dst = &mut out[o0..o0 + n];
+                            if bits == 0 {
+                                dst.fill(mapped.first().copied().unwrap_or(air));
+                                continue;
+                            }
+                            // y は続いた番号なので、語と位置を 1 つずつ進める（割り算は最初の 1 回だけ）
+                            let per = 32 / bits;
+                            let mask = (1u32 << bits) - 1;
+                            let i0 = (((x & 15) as usize) << 8) | (((z & 15) as usize) << 4) | (ya & 15) as usize;
+                            let (mut wi, mut k) = (i0 / per, i0 % per);
+                            for d in dst.iter_mut() {
+                                let w = words.get(wi).copied().unwrap_or(0);
+                                let i = ((w >> (k * bits)) & mask) as usize;
+                                *d = mapped.get(i).copied().unwrap_or(air);
+                                k += 1;
+                                if k == per {
+                                    k = 0;
+                                    wi += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// まとめて置き換える（layer 0）。サブチャンクごとに 1 回だけ詰め直す。置けた数を返す。
+    /// リージョン・チャンクが無い所（切り出したワールドの外など）は、空のものを作る。作れなければ false。
+    fn ensure_chunk(&self, inner: &mut Inner, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> bool {
+        let (rx, rz) = pos.region();
+        if matches!(self.region(inner, (pos.dim, rx, rz), blocks, fallback), Ok(None)) {
+            let path = kwf::region_path(&self.root, pos.dim, rx, rz);
+            match Region::empty(&path) {
+                Ok(region) => {
+                    inner.regions.insert((pos.dim, rx, rz), Some(OpenRegion { region, rids: std::sync::Arc::new(vec![]), random: Default::default() }));
+                }
+                Err(_) => return false,
+            }
+        }
+        if !inner.edited.contains_key(&pos) && self.cached(inner, pos, blocks, fallback).is_none() {
+            // 版（41）と「出来上がり」（2）だけの空のチャンク
+            let c = kwf::Chunk {
+                entries: vec![
+                    kwf::Entry { tag: bedrock::TAG_VERSION, sub: None, payload: Payload::Raw(vec![41]) },
+                    kwf::Entry { tag: 0x36, sub: None, payload: Payload::Raw(2i32.to_le_bytes().to_vec()) },
+                ],
+            };
+            inner.edited.insert(pos, c);
+        }
+        true
+    }
+
+    pub fn set_blocks(&self, changes: &[([i32; 3], u32)], blocks: &Blocks, air: u32, fallback: u32) -> usize {
+        let mut by_chunk: HashMap<(i32, i32), Vec<([i32; 3], u32)>> = HashMap::new();
+        for &(p, rid) in changes {
+            if self.y_ok(p[1]) {
+                by_chunk.entry((p[0] >> 4, p[2] >> 4)).or_default().push((p, rid));
+            }
+        }
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let Some(air_nbt) = inner.by_hash.get(&air).cloned() else { return 0 };
+        let mut done = 0;
+        for ((cx, cz), list) in by_chunk {
+            let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
+            if !self.ensure_chunk(inner, pos, blocks, fallback) {
+                continue;
+            }
+            let Some(mut c) = self.chunk(inner, pos, blocks, fallback) else { continue };
+            let states: Vec<Option<Vec<u8>>> = list.iter().map(|(_, rid)| inner.by_hash.get(rid).cloned()).collect();
+            let (rx, rz) = pos.region();
+            let Ok(Some(reg)) = self.region(inner, (self.dim, rx, rz), blocks, fallback) else { continue };
+            let mut intern = |nbt: &[u8], h: u32| {
+                let before = reg.region.states.list.len();
+                let i = reg.region.states.intern(nbt);
+                if reg.region.states.list.len() > before {
+                    std::sync::Arc::make_mut(&mut reg.rids).push(h);
+                }
+                i
+            };
+            // サブチャンクごとに分ける
+            let mut by_sub: HashMap<i8, Vec<(usize, u32)>> = HashMap::new();
+            for (k, &(p, rid)) in list.iter().enumerate() {
+                let Some(nbt) = &states[k] else { continue };
+                let st = intern(nbt, rid);
+                let i = (((p[0] & 15) as usize) << 8) | (((p[2] & 15) as usize) << 4) | (p[1] & 15) as usize;
+                by_sub.entry((p[1] >> 4) as i8).or_default().push((i, st));
+            }
+            let mut olds: Vec<([i32; 3], u32, u32)> = vec![];
+            for (sy, sets) in by_sub {
+                let ei = match c.entries.iter().position(|e| e.tag == bedrock::TAG_SUBCHUNK && e.sub == Some(sy)) {
+                    Some(i) => i,
+                    None => {
+                        let a = intern(&air_nbt, air);
+                        c.entries.push(kwf::Entry { tag: bedrock::TAG_SUBCHUNK, sub: Some(sy), payload: Payload::Sub { version: 9, y: Some(sy), layers: vec![(0, vec![], vec![a])] } });
+                        c.entries.len() - 1
+                    }
+                };
+                let Payload::Sub { layers, .. } = &mut c.entries[ei].payload else { continue };
+                if layers.is_empty() {
+                    let a = intern(&air_nbt, air);
+                    layers.push((0, vec![], vec![a]));
+                }
+                let (h, words, pal) = &mut layers[0];
+                let bits = *h >> 1;
+                let mut idx: Vec<u16> = (0..4096).map(|i| palette_index(bits, words, i) as u16).collect();
+                for (i, st) in sets {
+                    let pi = match pal.iter().position(|&s| s == st) {
+                        Some(i) => i,
+                        None => {
+                            pal.push(st);
+                            pal.len() - 1
+                        }
+                    };
+                    if idx[i] as usize != pi {
+                        let old = pal.get(idx[i] as usize).copied().unwrap_or(st);
+                        let q = [cx * 16 + (i >> 8) as i32, sy as i32 * 16 + (i & 15) as i32, cz * 16 + ((i >> 4) & 15) as i32];
+                        olds.push((q, old, st));
+                    }
+                    idx[i] = pi as u16;
+                    done += 1;
+                }
+                // 使わなくなった palette を詰める
+                let mut used = vec![false; pal.len()];
+                for &v in &idx {
+                    used[v as usize] = true;
+                }
+                if used.iter().any(|u| !u) {
+                    let mut remap = vec![0u16; pal.len()];
+                    let mut np = vec![];
+                    for (k, &s) in pal.iter().enumerate() {
+                        if used[k] {
+                            remap[k] = np.len() as u16;
+                            np.push(s);
+                        }
+                    }
+                    for v in idx.iter_mut() {
+                        *v = remap[*v as usize];
+                    }
+                    *pal = np;
+                }
+                let nb = bits_for(pal.len());
+                *h = nb << 1;
+                *words = pack(nb, &idx);
+            }
+            // 写し（cache）を消す。残すと、保存で edited から外れたあとに古い写しを読んでしまう
+            inner.cache.remove(&pos);
+            inner.edited.insert(pos, c);
+            // 変わった位置を積む（ブロックの更新へ）
+            let mut old_of: HashMap<[i32; 3], u32> = HashMap::new();
+            if let Ok(Some(reg)) = self.region(inner, (self.dim, rx, rz), blocks, fallback) {
+                let rids = reg.rids.clone();
+                for (q, old, new) in olds {
+                    let (o, n) = (rids.get(old as usize).copied().unwrap_or(air), rids.get(new as usize).copied().unwrap_or(air));
+                    old_of.entry(q).or_insert(o);
+                    let di = dim_idx(self.dim);
+                    if o != n {
+                        note_recent(inner, self.dim, q, o, n);
+                    }
+                    if o != n && inner.changes[di].len() < MAX_CHANGES {
+                        inner.changes[di].push(Change { pos: q, old: o, layer: 0 });
+                    }
+                }
+            }
+            for &(p, rid) in &list {
+                super::watch::note(self.dim, p, old_of.get(&p).copied().unwrap_or(rid), rid);
+            }
+        }
+        done
+    }
+
+    /// ハッシュからブロックの名前と状態（ディスクの NBT を文字にしたもの）。
+    pub fn describe(&self, h: u32) -> String {
+        let g = self.inner.lock().unwrap();
+        match g.by_hash.get(&h).and_then(|b| nbt::read_compound(&mut Reader::new(b), Enc::LittleEndian).ok()) {
+            Some(c) => format!("{} {:?}", c.str("name").unwrap_or("?"), c.compound("states").map(|s| s.0.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>())),
+            None => format!("不明 {h}"),
+        }
+    }
+
+    /// 変えたチャンクの数。
+    pub fn dirty(&self) -> usize {
+        self.inner.lock().unwrap().edited.len()
+    }
+
+    /// 変えたチャンクをリージョンへ書く（リージョンごとに一時ファイル→fsync→名前の付け替え）。
+    /// 変えたチャンクをリージョンへ書く。
+    /// 錠の中では写しを取るだけにして、圧縮・書き込み・fsync は錠の外で行う（本体の tick を止めない）。
+    /// 書いている間に変わったチャンクは edited に残し（次の保存で書く）、状態表が増えたリージョンは前のファイルの見方のまま残す。
+    /// メモリの見積もり（KARO_PERF_STATS）: 写しの数・写しのバイト・変えた/作ったチャンクの数・そのバイト・開いたリージョンの数
+    pub fn mem_stats(&self) -> (usize, usize, usize, usize, usize) {
+        let g = self.inner.lock().unwrap();
+        let eb: usize = g.edited.values().map(chunk_bytes).sum();
+        (g.cache.len(), g.cache.bytes, g.edited.len(), eb, g.regions.len())
+    }
+
+    pub fn save(&self) -> std::io::Result<usize> {
+        // 保存は 1 つずつ（30 秒ごとの保存と /save・止めるときが重ならないように）
+        static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        type Job = ((i32, i32, i32), kwf::RegionSnap, Vec<(ChunkPos, kwf::Chunk)>);
+        let mut jobs: Vec<Job> = vec![];
+        let t0 = std::time::Instant::now();
+        {
+            let g = self.inner.lock().unwrap();
+            let mut by_region: HashMap<(i32, i32, i32), Vec<ChunkPos>> = HashMap::new();
+            for p in g.edited.keys() {
+                by_region.entry((p.dim, p.region().0, p.region().1)).or_default().push(*p);
+            }
+            for (key, list) in by_region {
+                let Some(Some(open)) = g.regions.get(&key) else { continue };
+                let snap = open.region.snapshot()?;
+                let chunks: Vec<(ChunkPos, kwf::Chunk)> = list.iter().map(|p| (*p, g.edited[p].clone())).collect();
+                jobs.push((key, snap, chunks));
+            }
+        }
+        let t_snap = t0.elapsed();
+        // 書いて、新しいファイルを開くところまで錠の外で
+        let mut written: Vec<(Job, kwf::Region)> = vec![];
+        let mut failed = None;
+        for (key, snap, chunks) in jobs {
+            let path = kwf::region_path(&self.root, key.0, key.1, key.2);
+            let refs: Vec<(ChunkPos, &kwf::Chunk)> = chunks.iter().map(|(p, c)| (*p, c)).collect();
+            match snap.write(&path, &refs).and_then(|_| kwf::Region::open(&path)) {
+                Ok(r) => written.push(((key, snap, chunks), r)),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        let mut n = 0;
+        let t1 = std::time::Instant::now();
+        {
+            let mut g = self.inner.lock().unwrap();
+            let inner = &mut *g;
+            for ((key, snap, chunks), region) in written {
+                let same = matches!(inner.regions.get(&key), Some(Some(o)) if o.region.states.list.len() == snap.states_len);
+                if !same {
+                    continue;
+                }
+                if let Some(Some(o)) = inner.regions.get_mut(&key) {
+                    o.region = region;
+                }
+                for (p, c) in chunks {
+                    if inner.edited.get(&p) == Some(&c) {
+                        inner.edited.remove(&p);
+                        n += 1;
+                    }
+                }
+            }
+        }
+        let t_swap = t1.elapsed();
+        if t_snap.as_millis() + t_swap.as_millis() >= 20 {
+            eprintln!("保存: 錠の中 写し {t_snap:?}・入れ替え {t_swap:?}");
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(n),
+        }
+    }
+
+    /// その列でいちばん上の空気でないブロックの y（無ければ None）。
+    pub fn top_y(&self, x: i32, z: i32, blocks: &Blocks, air: u32, fallback: u32) -> Option<i32> {
+        { let (lo, hi) = super::terrain_gen::y_range(self.dim); lo..hi }.rev().find(|&y| self.block_at([x, y, z], blocks, air, fallback).is_some_and(|r| r != air))
+    }
+}
+
+/// BlockEntity 記録（LittleEndian NBT が並んだもの）を読む。読めない所で止める。
+pub fn read_block_entities(b: &[u8]) -> Vec<nbt::Compound> {
+    let mut r = Reader::new(b);
+    let mut out = vec![];
+    while r.remaining() > 0 {
+        match nbt::read_root(&mut r, Enc::LittleEndian) {
+            Ok((_, nbt::Value::Compound(c))) => out.push(c),
+            _ => break,
+        }
+    }
+    out
+}
+
+/// ブロックエンティティの生の並びを、読まずに区切る（位置 x y z と、その 1 つのバイトの範囲）。
+/// 壊れた所から後ろは区切らない（範囲の終わりが全体の長さに届かない）。
+pub fn index_block_entities(b: &[u8]) -> Vec<(Option<[i32; 3]>, std::ops::Range<usize>)> {
+    let mut out = vec![];
+    let mut i = 0usize;
+    while i < b.len() {
+        let start = i;
+        let Some(pos) = skip_root(b, &mut i) else { break };
+        out.push((pos, start..i));
+    }
+    out
+}
+
+fn rd<const N: usize>(b: &[u8], i: &mut usize) -> Option<[u8; N]> {
+    let v: [u8; N] = b.get(*i..*i + N)?.try_into().ok()?;
+    *i += N;
+    Some(v)
+}
+
+/// ルートの複合タグ 1 つを飛ばす。中のいちばん上の Int の x y z を返す
+fn skip_root(b: &[u8], i: &mut usize) -> Option<Option<[i32; 3]>> {
+    let [tag] = rd::<1>(b, i)?;
+    if tag != 10 {
+        return None;
+    }
+    let n = u16::from_le_bytes(rd::<2>(b, i)?) as usize;
+    *i = i.checked_add(n).filter(|&e| e <= b.len())?;
+    let mut xyz = [None; 3];
+    loop {
+        let [t] = rd::<1>(b, i)?;
+        if t == 0 {
+            break;
+        }
+        let n = u16::from_le_bytes(rd::<2>(b, i)?) as usize;
+        let name = b.get(*i..*i + n)?;
+        *i += n;
+        if t == 3 && n == 1 && matches!(name[0], b'x' | b'y' | b'z') {
+            let v = i32::from_le_bytes(rd::<4>(b, i)?);
+            xyz[(name[0] - b'x') as usize] = Some(v);
+        } else {
+            skip_payload(b, i, t, 0)?;
+        }
+    }
+    Some(match xyz {
+        [Some(x), Some(y), Some(z)] => Some([x, y, z]),
+        _ => None,
+    })
+}
+
+fn skip_payload(b: &[u8], i: &mut usize, tag: u8, depth: usize) -> Option<()> {
+    if depth > 512 {
+        return None;
+    }
+    let adv = |n: usize, i: &mut usize| -> Option<()> {
+        *i = i.checked_add(n).filter(|&e| e <= b.len())?;
+        Some(())
+    };
+    match tag {
+        1 => adv(1, i),
+        2 => adv(2, i),
+        3 | 5 => adv(4, i),
+        4 | 6 => adv(8, i),
+        7 => {
+            let n = i32::from_le_bytes(rd::<4>(b, i)?).max(0) as usize;
+            adv(n, i)
+        }
+        8 => {
+            let n = u16::from_le_bytes(rd::<2>(b, i)?) as usize;
+            adv(n, i)
+        }
+        9 => {
+            let [t] = rd::<1>(b, i)?;
+            let n = i32::from_le_bytes(rd::<4>(b, i)?).max(0);
+            for _ in 0..n {
+                skip_payload(b, i, t, depth + 1)?;
+            }
+            Some(())
+        }
+        10 => loop {
+            let [t] = rd::<1>(b, i)?;
+            if t == 0 {
+                return Some(());
+            }
+            let n = u16::from_le_bytes(rd::<2>(b, i)?) as usize;
+            adv(n, i)?;
+            skip_payload(b, i, t, depth + 1)?;
+        },
+        11 => {
+            let n = i32::from_le_bytes(rd::<4>(b, i)?).max(0) as usize;
+            adv(n.checked_mul(4)?, i)
+        }
+        12 => {
+            let n = i32::from_le_bytes(rd::<4>(b, i)?).max(0) as usize;
+            adv(n.checked_mul(8)?, i)
+        }
+        _ => None,
+    }
+}
+
+/// 1 つのレイヤーの 1 か所を palette の st にする。前の st を返す。
+/// 幅に収まればそのビットだけ書き、収まらなければ詰め直す（使わなくなった palette も捨てる）。
+fn set_in_layer(l: &mut (u8, Vec<u32>, Vec<u32>), i: usize, st: u32) -> u32 {
+    let (h, words, pal) = l;
+    let bits = *h >> 1;
+    let old_pi = palette_index(bits, words, i);
+    let old = pal.get(old_pi).copied().unwrap_or(st);
+    let pi = match pal.iter().position(|&s| s == st) {
+        Some(x) => x,
+        None => {
+            pal.push(st);
+            pal.len() - 1
+        }
+    };
+    if pi == old_pi {
+        return old;
+    }
+    if bits > 0 && pi < (1usize << bits) && words.len() == bedrock::word_count(bits) {
+        let per = 32 / bits as usize;
+        let sh = (i % per) * bits as usize;
+        let mask = ((1u32 << bits) - 1) << sh;
+        let w = &mut words[i / per];
+        *w = (*w & !mask) | ((pi as u32) << sh);
+        return old;
+    }
+    let mut idx: Vec<u16> = (0..4096).map(|k| palette_index(bits, words, k) as u16).collect();
+    idx[i] = pi as u16;
+    let mut used = vec![false; pal.len()];
+    for &v in &idx {
+        if let Some(u) = used.get_mut(v as usize) {
+            *u = true;
+        }
+    }
+    if used.iter().any(|u| !u) {
+        let mut remap = vec![0u16; pal.len()];
+        let mut np = vec![];
+        for (k, &s) in pal.iter().enumerate() {
+            if used[k] {
+                remap[k] = np.len() as u16;
+                np.push(s);
+            }
+        }
+        for v in idx.iter_mut() {
+            *v = remap.get(*v as usize).copied().unwrap_or(0);
+        }
+        *pal = np;
+    }
+    let nb = bits_for(pal.len());
+    *h = nb << 1;
+    *words = pack(nb, &idx);
+    old
+}
+
+fn bits_for(n: usize) -> u8 {
+    for b in [0u8, 1, 2, 3, 4, 5, 6, 8, 16] {
+        if n <= (1usize << b) {
+            return b;
+        }
+    }
+    16
+}
+
+fn pack(bits: u8, idx: &[u16]) -> Vec<u32> {
+    if bits == 0 {
+        return vec![];
+    }
+    let per = 32 / bits as usize;
+    let mut w = vec![0u32; bedrock::word_count(bits)];
+    for (i, &v) in idx.iter().enumerate() {
+        w[i / per] |= (v as u32) << ((i % per) * bits as usize);
+    }
+    w
+}
+
+fn palette_index(bits: u8, words: &[u32], i: usize) -> usize {
+    if bits == 0 {
+        return 0;
+    }
+    let per = 32 / bits as usize;
+    let w = words.get(i / per).copied().unwrap_or(0);
+    ((w >> ((i % per) * bits as usize)) & ((1u32 << bits) - 1)) as usize
+}
+
+/// KWF のチャンク → LevelChunk の中身（サブチャンク・バイオーム・ブロックエンティティ）。
+pub fn encode_network(c: &kwf::Chunk, rids: &[u32], air: u32, dim: i32) -> NetChunk {
+    encode_network_x(c, rids, air, dim, None)
+}
+
+/// encode_network と同じ。edge があればアンチ X-ray で鉱石を隠す（xray.rs）
+pub fn encode_network_x(c: &kwf::Chunk, rids: &[u32], air: u32, dim: i32, edge: Option<&mut dyn FnMut(i32, i32, i32) -> bool>) -> NetChunk {
+    encode_parts(c, rids, air, dim, edge, None).full(air)
+}
+
+impl NetParts {
+    /// 全部送り（LevelChunk に中身を全部入れる）の形
+    pub fn full(&self, air: u32) -> NetChunk {
+    let p = self;
+    let mut w = Writer::new();
+    for (i, s) in p.subs.iter().take(p.count).enumerate() {
+        match s {
+            Some(b) => {
+                w.bytes(b);
+            }
+            None => {
+                // 空のサブチャンク（空気 1 色）
+                w.u8(9).u8(1).i8((i as i32 + p.min_sub) as i8).u8(1).vari32(air as i32);
+            }
+        }
+    }
+    w.bytes(&p.biomes);
+    for (_, be) in &p.block_entities {
+        w.bytes(be);
+    }
+    NetChunk { payload: w.into_inner(), sub_count: p.count as u32 }
+    }
+}
+
+/// 要求方式（LevelChunk に枠だけ・中身は SubChunkRequest に SubChunk で返す。BDS 1.26.66 と同じ）で送るための、分けた形。12/8
+pub struct NetParts {
+    /// いちばん下のサブチャンクの番号（地上 -4）
+    pub min_sub: i32,
+    /// サブチャンクの層（9・層の数・y・層…）。データが無い・空気だけなら None
+    pub subs: Vec<Option<Vec<u8>>>,
+    /// 中身のあるいちばん上のサブチャンクの次（BDS の SubChunkLimit・全部送りの sub_count）
+    pub count: usize,
+    /// バイオーム + 縁（LevelChunk の中身）
+    pub biomes: Vec<u8>,
+    /// ブロックエンティティ（y・ネットワークの NBT）
+    pub block_entities: Vec<(i32, Vec<u8>)>,
+    /// 列（z*16+x）ごとの「数えるブロックのいちばん上の y + 1」。[0] 光（高さの地図）・[1] 描画。無ければ世界のいちばん下
+    pub tops: Option<Box<[[i32; 256]; 2]>>,
+}
+
+/// ブロックの数え方: bit0 = 光の高さの地図に数える・bit1 = 描画の高さの地図に数える
+pub type TopClass<'a> = &'a dyn Fn(u32) -> u8;
+
+pub fn encode_parts(c: &kwf::Chunk, rids: &[u32], air: u32, dim: i32, edge: Option<&mut dyn FnMut(i32, i32, i32) -> bool>, class: Option<TopClass>) -> NetParts {
+    // 次元の高さ: 地上 -64〜319（24 個）・ネザー 0〜127（8 個）・エンド 0〜255（16 個）
+    let (lo, hi) = super::terrain_gen::y_range(dim);
+    let (min_sub, n_subs) = (lo >> 4, ((hi - lo) >> 4) as usize);
+    let mut subs: Vec<Option<&kwf::Entry>> = vec![None; n_subs];
+    let mut data3d: Option<&[u8]> = None;
+    let mut block_entities: Option<&[u8]> = None;
+    for e in &c.entries {
+        match (e.tag, &e.payload) {
+            (bedrock::TAG_SUBCHUNK, Payload::Sub { .. }) => {
+                if let Some(s) = e.sub {
+                    let i = s as i32 - min_sub;
+                    if (0..n_subs as i32).contains(&i) {
+                        subs[i as usize] = Some(e);
+                    }
+                }
+            }
+            (bedrock::TAG_DATA3D, Payload::Raw(v)) => data3d = Some(v),
+            (bedrock::TAG_BLOCK_ENTITY, Payload::Raw(v)) => block_entities = Some(v),
+            _ => {}
+        }
+    }
+    let count = subs.iter().rposition(|s| s.is_some()).map(|i| i + 1).unwrap_or(0);
+    // アンチ X-ray: 置き換えたサブチャンクの 1 層目
+    let mut hidden: Vec<Option<super::xray::Replaced>> = vec![];
+    if let (Some(edge), Some(_)) = (edge, super::xray::get()) {
+        let layers: Vec<Option<super::xray::Layer>> = subs
+            .iter()
+            .map(|s| match s {
+                Some(kwf::Entry { payload: Payload::Sub { layers, .. }, .. }) => layers.first().map(|(h, words, pal)| super::xray::Layer {
+                    bits: h >> 1,
+                    words: words.as_slice(),
+                    pal: pal.iter().map(|&p| rids.get(p as usize).copied().unwrap_or(air)).collect(),
+                }),
+                _ => None,
+            })
+            .collect();
+        let r = super::xray::obfuscate(&layers, lo, edge);
+        if !r.is_empty() {
+            hidden = vec![None; n_subs];
+            for (i, x) in r {
+                hidden[i] = Some(x);
+            }
+        }
+    }
+    // 何も無い列は世界のいちばん下（BDS も同じ: 地上ならいちばん下のサブチャンクで 0）
+    let mut tops = class.map(|_| Box::new([[lo; 256]; 2]));
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; n_subs];
+    for (i, s) in subs.iter().take(count).enumerate() {
+        let y = (i as i32 + min_sub) as i8;
+        let Some(kwf::Entry { payload: Payload::Sub { layers, .. }, .. }) = s else { continue };
+        let mut w = Writer::new();
+        w.u8(9).u8(layers.len() as u8).i8(y);
+        let mut any = false;
+        for (li, (h, words, pal)) in layers.iter().enumerate() {
+            if li == 0 {
+                if let Some(Some((bits, words, pal))) = hidden.get(i) {
+                    w.u8((bits << 1) | 1);
+                    for x in words {
+                        w.u32(*x);
+                    }
+                    w.vari32(pal.len() as i32);
+                    for &p in pal {
+                        w.vari32(p as i32);
+                    }
+                    any |= pal.iter().any(|&p| p != air);
+                    continue;
+                }
+            }
+            let bits = h >> 1;
+            w.u8((bits << 1) | 1);
+            for x in words {
+                w.u32(*x);
+            }
+            if bits != 0 {
+                w.vari32(pal.len() as i32);
+            }
+            let prids: Vec<u32> = pal.iter().map(|&p| rids.get(p as usize).copied().unwrap_or(air)).collect();
+            for &r in &prids {
+                w.vari32(r as i32);
+            }
+            any |= prids.iter().any(|&r| r != air);
+            // 高さの地図: 列ごとに数えるブロックのいちばん上を探す（並びは x・z・y）
+            if let (Some(class), Some(t)) = (class, tops.as_mut()) {
+                let cls: Vec<u8> = prids.iter().map(|&r| if r == air { 0 } else { class(r) }).collect();
+                if cls.iter().any(|&c| c != 0) {
+                    let base = (y as i32) * 16;
+                    let get = |idx: usize| -> u8 {
+                        if bits == 0 {
+                            return cls[0];
+                        }
+                        let per = 32 / bits as usize;
+                        let word = words.get(idx / per).copied().unwrap_or(0);
+                        let v = (word >> ((idx % per) as u32 * bits as u32)) & ((1u32 << bits) - 1);
+                        cls.get(v as usize).copied().unwrap_or(0)
+                    };
+                    for x in 0..16usize {
+                        for z in 0..16usize {
+                            let col = z * 16 + x;
+                            for ly in (0..16usize).rev() {
+                                let cl = get((x << 8) | (z << 4) | ly);
+                                if cl == 0 {
+                                    continue;
+                                }
+                                let top = base + ly as i32 + 1;
+                                for k in 0..2 {
+                                    if cl & (1 << k) != 0 && t[k][col] < top {
+                                        t[k][col] = top;
+                                    }
+                                }
+                                if cl == 3 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if any {
+            out[i] = Some(w.into_inner());
+        }
+    }
+    let mut bw = Writer::new();
+    write_biomes(&mut bw, data3d, n_subs, super::terrain_gen::default_biome(dim));
+    bw.u8(0); // border blocks
+    let mut bes = vec![];
+    if let Some(be) = block_entities {
+        let mut r = Reader::new(be);
+        while r.remaining() > 0 {
+            match nbt::read_root(&mut r, Enc::LittleEndian) {
+                Ok((name, v)) => {
+                    let y = match &v {
+                        nbt::Value::Compound(c) => c.int("y").unwrap_or(0) as i32,
+                        _ => 0,
+                    };
+                    let mut w = Writer::new();
+                    nbt::write_root(&mut w, Enc::Network, &name, &v);
+                    bes.push((y, w.into_inner()));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    NetParts { min_sub, subs: out, count, biomes: bw.into_inner(), block_entities: bes, tops }
+}
+
+/// Data3D（高さ 512 バイト + バイオームの並び）から、ネットワークのバイオーム n 個（次元の高さの分）を書く。
+/// 無ければ biome 1 色（地上は平原、ネザー・エンドはその次元のバイオーム）。
+fn write_biomes(w: &mut Writer, data3d: Option<&[u8]>, n_subs: usize, biome: u32) {
+    let mut written = 0;
+    if let Some(d) = data3d.filter(|d| d.len() > 512) {
+        let mut r = Reader::new(&d[512..]);
+        let mut last: Option<Vec<u8>> = None;
+        while written < n_subs && r.remaining() > 0 {
+            let Ok(h) = r.u8() else { break };
+            let bits = h >> 1;
+            if bits == 0x7f {
+                // 前と同じ（BDS もそのまま 0xff で送る。12/8: 前は前の区切りを丸ごと写していて、1 チャンク 12KB になっていた）
+                if last.is_none() {
+                    break;
+                }
+                w.u8(0xff);
+                written += 1;
+                continue;
+            }
+            let mut one = Writer::new();
+            one.u8((bits << 1) | 1);
+            let Ok(raw) = r.take(bedrock::word_count(bits) * 4) else { break };
+            one.bytes(raw);
+            let n = if bits == 0 {
+                1
+            } else {
+                match r.u32() {
+                    Ok(n) => n as usize,
+                    Err(_) => break,
+                }
+            };
+            if bits != 0 {
+                one.vari32(n as i32);
+            }
+            let mut ok = true;
+            for _ in 0..n {
+                match r.u32() {
+                    Ok(v) => {
+                        one.vari32(v as i32);
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            let b = one.into_inner();
+            // 同じ区切りが続いても、ディスクに書いてあるとおりに送る（BDS と同じ。0x7f の所だけ 0xff）
+            w.bytes(&b);
+            last = Some(b);
+            written += 1;
+        }
+        if last.is_some() {
+            while written < n_subs {
+                w.u8(0xff);
+                written += 1;
+            }
+        }
+    }
+    while written < n_subs {
+        w.u8(1).vari32(biome as i32); // 1 色
+        written += 1;
+    }
+}
+
+/// 地形の無いチャンク（BDS が生成の前に FinalizedState などだけを書いたもの）。サブチャンク・版・ブロックエンティティ・
+/// エンティティのどれも無い
+pub fn ungenerated(c: &kwf::Chunk) -> bool {
+    !c.entries.iter().any(|e| e.sub.is_some() || matches!(e.tag, bedrock::TAG_VERSION | 0x76 | bedrock::TAG_SUBCHUNK | bedrock::TAG_BLOCK_ENTITY | 0x32 | bedrock::TAG_DATA3D | 0x2d))
+}

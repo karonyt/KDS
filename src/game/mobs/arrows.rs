@@ -1,0 +1,1163 @@
+//! 矢とトライデント（飛ぶ・当たる・刺さる・拾う・戻る）と、弓・クロスボウ・トライデントを使う所。
+//! 数値: 矢の傷は速さ×2（切り上げ）・会心は +0〜(傷/2+1)・力は 1 段 +25%（Java/統合版）。
+//! パンチ 1 段 +0.25 のノックバック・フレイム 5 秒燃える（dragonfly の item/enchantment）。
+//! クロスボウ: 引く 1.25 秒（高速装填 1 段 −0.25 秒）・矢は速さ 3.15 でいつも会心・拡散は ±10 度の 3 本・
+//! 貫通はレベルの数だけ突き抜ける・耐久は矢 1・花火 3（dragonfly の item/crossbow.go）。
+//! トライデント: 傷 8・串刺し 1 段 +2.5（水の中か雨の中の相手）・忠誠は持ち主へ戻る（Java の ThrownTrident）・
+//! 召雷は雷雨のときに当てた相手へ雷。
+
+use super::*;
+use crate::game::enchant;
+use crate::game::inventory::Inv;
+use crate::game::items::Tables;
+use crate::game::survival;
+
+/// トライデントの性質
+#[derive(Clone)]
+pub struct Trident {
+    /// 投げたトライデント（拾う・戻ると持ち物へ）
+    pub item: Stack,
+    pub loyalty: i32,
+    pub channeling: bool,
+    pub impaling: i32,
+    /// 投げたときの場所（戻ったらそこへ）
+    pub slot: u8,
+}
+
+/// 矢の付け足し
+#[derive(Clone, Default)]
+pub struct ArrowEx {
+    pub punch: i32,
+    pub flame: bool,
+    /// 貫通（突き抜ける数）と、もう当たった相手
+    pub pierce: i32,
+    pub pierced: Vec<u64>,
+    /// 拾える物（サバイバルで撃った矢）
+    pub pickup: Option<Stack>,
+    /// クリエイティブで撃った・投げた（クリエイティブの人が触れると消える。物は渡さない。サバイバルの人は拾えない）
+    pub creative: bool,
+    pub trident: Option<Trident>,
+    /// 忠誠で戻っている途中
+    pub returning: bool,
+    /// 火の玉（1 = ガストの大きい火の玉: 当たると爆発 1・2 = ブレイズの小さい火の玉: 5 と火・3 = ドラゴンの火の玉: 当たった所にドラゴンの息の雲・
+    /// 6 = ウィザーの頭蓋骨・7 = 青い頭蓋骨: 当たると 8 とウィザーの効果・爆発 1。wither.rs）。重力なし
+    pub fireball: u8,
+    /// ディスペンサーが撃った（撃った者なし。モブにも当たる）
+    pub dispensed: bool,
+    /// シュルカーの弾が追うプレイヤー（fireball 4）
+    pub homing: Option<ConnId>,
+    /// 最後に送った向き（pitch, yaw 度）。刺さって止まった後もこの向きのまま
+    pub rot: Option<[f32; 2]>,
+    /// 効能付きの矢（矢のアイテムの aux = ポーションの番号 + 1。0 = ふつうの矢）。当たると効果（tipped_effects）
+    pub tip: u32,
+}
+
+/// 撃った矢（モブの飛び道具・プレイヤーの弓/クロスボウ・トライデント）。
+pub struct Arrow {
+    pub rid: u64,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub owner: u64,
+    pub owner_name: String,
+    pub age: u32,
+    pub stuck: bool,
+    pub(super) viewers: HashSet<ConnId>,
+    /// プレイヤーが撃った（その人・会心・力のエンチャント）
+    pub shooter: Option<(ConnId, bool, i32)>,
+    pub ex: ArrowEx,
+    /// 次元
+    pub dim: i32,
+}
+
+/// 矢・火の玉・トライデントのエンティティの種類
+pub(crate) fn arrow_type(a: &Arrow) -> &'static str {
+    match a.ex.fireball {
+        1 => "minecraft:fireball",
+        2 => "minecraft:small_fireball",
+        3 => "minecraft:dragon_fireball",
+        4 => "minecraft:shulker_bullet",
+        5 => "minecraft:llama_spit",
+        6 => "minecraft:wither_skull",
+        7 => "minecraft:wither_skull_dangerous",
+        _ if a.ex.trident.is_some() => "minecraft:thrown_trident",
+        _ => "minecraft:arrow",
+    }
+}
+
+/// 飛ぶ向きから矢の向き（pitch, yaw 度）。止まっているときは最後の向き。
+/// BDS 1.26.66 の矢・投げ物の決まり（ディスペンサーの矢で撮った）: 上向きの pitch が +（= atan2(vy, h)）、yaw = atan2(vx, vz)。
+/// プレイヤーの向きとは pitch・yaw とも符号が逆（+x へ少し下向きに飛ぶ矢は pitch 358.6・yaw 90）
+pub(crate) fn arrow_rot(a: &Arrow) -> [f32; 2] {
+    let v = a.vel;
+    let h = (v[0] * v[0] + v[2] * v[2]).sqrt();
+    if h * h + v[1] * v[1] < 1e-8 {
+        return a.ex.rot.unwrap_or([0.0, 0.0]);
+    }
+    [v[1].atan2(h).to_degrees(), v[0].atan2(v[2]).to_degrees()]
+}
+
+/// 位置と向きを送る（向きを覚える）。向きを送らないと矢・トライデントがいつも北・水平を向いていた（12/7 実機）
+fn arrow_move(a: &mut Arrow, flags: u8) -> Vec<u8> {
+    let r = arrow_rot(a);
+    a.ex.rot = Some(r);
+    let b = |d: f32| ((d.rem_euclid(360.0)) / 360.0 * 256.0) as u8;
+    crate::proto::packets::packet(18, |w| {
+        // 頭の向きは 0（BDS と同じ）
+        w.varu64(a.rid).u8(flags).vec3(a.pos).u8(b(r[0])).u8(b(r[1])).u8(0);
+    })
+}
+
+/// Java の人に見せる種類（src/java/shot.rs から）。Java に wither_skull_dangerous は無い（wither_skull の dangerous）ので wither_skull に
+pub(crate) fn java_type(a: &Arrow) -> &'static str {
+    match arrow_type(a) {
+        "minecraft:wither_skull_dangerous" => "minecraft:wither_skull",
+        t => t,
+    }
+}
+
+pub(super) fn arrow_add(a: &Arrow) -> Vec<u8> {
+    let ty = arrow_type(a);
+    // 重力: 矢・トライデント・ラマの唾（シュルカーの弾は追うので重力なしで送る）
+    let gravity: i64 = if a.ex.fireball > 0 && a.ex.fireball != 5 { 0 } else { 1 << 49 };
+    let burning = a.ex.flame || matches!(a.ex.fireball, 1..=3);
+    packet(13, |w| {
+        w.vari64(a.rid as i64).varu64(a.rid).string(ty);
+        let r = arrow_rot(a);
+        w.vec3(a.pos).vec3(a.vel).f32(r[0]).f32(r[1]).f32(0.0).f32(0.0);
+        w.varu32(0);
+        let ty = |w: &mut Writer, key: u32, t: u32| {
+            w.varu32(key).varu32(t).u8(t as u8);
+        };
+        // 青いウィザーの頭蓋骨: 16（DisplayBlockState の番号 = WitherSkullDangerous）を 1。大きさ 0.15（BDS で撮った値）
+        let blue = a.ex.fireball == 7;
+        let size = if a.ex.fireball >= 6 { 0.15 } else { 0.25 };
+        // 矢は 18（CustomDisplay、byte）に効能の aux（BDS 1.26.66 で撮った: aux 26 の矢は 18 = 26。ふつうの矢は 0）
+        let plain_arrow = a.ex.fireball == 0 && a.ex.trident.is_none();
+        w.varu32(4 + blue as u32 + plain_arrow as u32);
+        if plain_arrow {
+            ty(w, 18, 0);
+            w.u8(a.ex.tip as u8);
+        }
+        ty(w, 0, 7);
+        // 重力・当たり判定（48・49）、燃えている（0）
+        w.vari64((1 << 48) | gravity | burning as i64);
+        ty(w, 5, 7);
+        w.vari64(a.owner as i64); // 撃った者
+        if blue {
+            ty(w, 16, 0);
+            w.u8(1);
+        }
+        ty(w, 53, 3);
+        w.f32(size);
+        ty(w, 54, 3);
+        w.f32(size);
+        w.varu32(0).varu32(0);
+        w.varu32(0);
+        w.bool(false);
+    })
+}
+
+/// 効能付きの矢の効果（BDS の arrow の on_hit arrow_effect）。tip は矢の aux（ポーションの番号 + 1）。
+/// 時間はポーションの 1/8（即時のものは 1 回）。
+pub fn tipped_effects(tip: u32) -> Vec<(i32, i32, i32)> {
+    if tip <= 1 {
+        return vec![];
+    }
+    crate::game::effects::potion_effects(tip - 1).into_iter().map(|(id, amp, t)| (id, amp, if crate::game::effects::is_instant(id) { 1 } else { (t / 8).max(1) })).collect()
+}
+
+/// モブが撃つ矢の aux（BDS の minecraft:shooter の aux_val: ストレイ 19 鈍化・ボグド 26 毒・パーチド 35 弱体化）
+pub fn mob_tip(id: &str) -> u32 {
+    match id {
+        "minecraft:stray" => 19,
+        "minecraft:bogged" => 26,
+        "minecraft:parched" => 35,
+        _ => 0,
+    }
+}
+
+/// 水の中のモブ（串刺しが効く。統合版は水か雨の中の相手すべて）
+fn aquatic(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:cod" | "minecraft:salmon" | "minecraft:squid" | "minecraft:glow_squid" | "minecraft:dolphin" | "minecraft:guardian" | "minecraft:elder_guardian" | "minecraft:turtle" | "minecraft:pufferfish" | "minecraft:tropicalfish" | "minecraft:axolotl" | "minecraft:drowned"
+    )
+}
+
+enum Hit2 {
+    Player(ConnId),
+    Mob(u64),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, difficulty: i32, rng: &mut Rng) {
+    if m.arrows.is_empty() {
+        return;
+    }
+    let mut gone = vec![];
+    let mut strikes: Vec<([f32; 3], ConnId)> = vec![];
+    // 火の矢が当たった TNT（位置, 次元）
+    let mut ignite: Vec<([i32; 3], i32)> = vec![];
+    // 火の玉の爆発（場所・撃ったモブ）
+    let mut blasts: Vec<([f32; 3], u64, i32)> = vec![];
+    // ドラゴンの火の玉が当たった所（場所・撃ったモブ・次元）
+    let mut breaths: Vec<([f32; 3], u64, i32)> = vec![];
+    // ウィザーの頭蓋骨が当たった所（場所・撃ったウィザー・次元・青）
+    let mut skulls: Vec<([f32; 3], u64, i32, bool)> = vec![];
+    let thunder = shared.ws.weather.lock().map(|w| w.thunder).unwrap_or(false);
+    let raining = shared.ws.weather.lock().map(|w| w.rain).unwrap_or(false);
+    let Mobs { arrows, terrain, terrain_x, list, .. } = m;
+    for a in arrows.values_mut() {
+        let _dim = crate::game::dim::enter(a.dim);
+        let terrain = if a.dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(a.dim).max(1) - 1] };
+        a.age += 1;
+        // 撃った矢・投げたトライデントは、出た時に disappeared・2 tick 後（まだ飛んでいれば）reappeared の音（BDS 1.26.66。
+        // 実体の種類つき。何の音かは分からないが BDS がそう送る）
+        if a.age == 2 && !a.stuck && a.ex.fireball == 0 && a.shooter.is_some() {
+            send_to(out, &a.viewers, &mob_sound("reappeared", a.pos, arrow_type(a)));
+        }
+        let keep_stuck = a.ex.pickup.is_some() || a.ex.trident.is_some();
+        if a.age > 1200 || (a.stuck && a.age > if keep_stuck { 1200 } else { 100 }) {
+            gone.push(a.rid);
+            continue;
+        }
+        // 忠誠: 持ち主へ戻る（ブロックを通り抜ける）
+        if a.ex.returning {
+            let owner = a.shooter.and_then(|(sh, _, _)| sessions.get(&sh).filter(|s| s.state == State::InGame && !s.dead).map(|s| (sh, s.position)));
+            let Some((sh, eye)) = owner else {
+                // 持ち主がいない: その場に落とす
+                if let Some(t) = a.ex.trident.as_ref().filter(|_| !a.ex.creative) {
+                    ents.spawn_item(shared, sessions, out, t.item.clone(), a.pos, [0.0, 0.1, 0.0], 10);
+                }
+                gone.push(a.rid);
+                continue;
+            };
+            let to = [eye[0] - a.pos[0], eye[1] - 0.6 - a.pos[1], eye[2] - a.pos[2]];
+            let d = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+            if d < 1.5 {
+                if let Some(t) = a.ex.trident.clone() {
+                    // クリエイティブで投げた物は手元に残っているので返さない（増える）
+                    if !a.ex.creative {
+                        give_back(sessions.get_mut(&sh).unwrap(), shared, t.item, Some(t.slot));
+                    }
+                    out.broadcast_later(crate::game::entities::take_item_actor(a.rid, sessions[&sh].runtime_id));
+                    let p = a.pos;
+                    out.broadcast(sessions, &mob_sound("item.trident.return", p, "minecraft:player"), None);
+                }
+                gone.push(a.rid);
+                continue;
+            }
+            let lvl = a.ex.trident.as_ref().map(|t| t.loyalty).unwrap_or(1) as f32;
+            a.vel = [0, 1, 2].map(|i| a.vel[i] * 0.95 + to[i] / d * 0.05 * lvl * 3.0);
+            a.pos = [0, 1, 2].map(|i| a.pos[i] + a.vel[i]);
+            a.stuck = false;
+            let mv = arrow_move(a, 0);
+            send_to(out, &a.viewers, &mv);
+            continue;
+        }
+        if a.stuck {
+            let near = |s: &Session| (s.position[0] - a.pos[0]).abs() < 1.3 && (s.position[2] - a.pos[2]).abs() < 1.3 && a.pos[1] > s.position[1] - 2.7 && a.pos[1] < s.position[1] + 0.8;
+            // クリエイティブで撃った・投げた物は、クリエイティブの人が触れると消える（物は渡さない。バニラと同じ。12/7 運営）
+            if a.ex.creative {
+                if a.age > 10 && a.ex.trident.as_ref().is_none_or(|t| t.loyalty == 0) {
+                    if let Some(s) = sessions.values().find(|s| s.state == State::InGame && !s.dead && s.game_mode == 1 && s.dim == a.dim && near(s)) {
+                        out.broadcast_later(crate::game::entities::take_item_actor(a.rid, s.runtime_id));
+                        gone.push(a.rid);
+                    }
+                }
+                if a.ex.trident.as_ref().is_some_and(|t| t.loyalty > 0) && a.age > 5 {
+                    a.ex.returning = true;
+                }
+                continue;
+            }
+            // 刺さった物を拾う（サバイバルのプレイヤーが 1 ブロック以内）
+            if a.age > 10 && (a.ex.pickup.is_some() || (a.ex.trident.is_some() && a.ex.trident.as_ref().is_some_and(|t| t.loyalty == 0))) {
+                let taker = sessions.iter().find(|(_, s)| {
+                    s.state == State::InGame && !s.dead && matches!(s.game_mode, 0 | 2) && (s.position[0] - a.pos[0]).abs() < 1.3 && (s.position[2] - a.pos[2]).abs() < 1.3 && a.pos[1] > s.position[1] - 2.7 && a.pos[1] < s.position[1] + 0.8
+                });
+                if let Some((&tid, _)) = taker {
+                    let st = a.ex.trident.as_ref().map(|t| t.item.clone()).or_else(|| a.ex.pickup.clone()).unwrap();
+                    let slot = a.ex.trident.as_ref().filter(|_| a.shooter.is_some_and(|x| x.0 == tid)).map(|t| t.slot);
+                    let s = sessions.get_mut(&tid).unwrap();
+                    if give_back(s, shared, st, slot) {
+                        out.broadcast_later(crate::game::entities::take_item_actor(a.rid, s.runtime_id));
+                        gone.push(a.rid);
+                    }
+                }
+            }
+            if a.ex.trident.as_ref().is_some_and(|t| t.loyalty > 0) && a.age > 5 {
+                a.ex.returning = true;
+            }
+            continue;
+        }
+        let next = [a.pos[0] + a.vel[0], a.pos[1] + a.vel[1], a.pos[2] + a.vel[2]];
+        // 体の箱・モブ・ブロックに当たるか（線分を 0.1 刻み）
+        let speed = (a.vel[0] * a.vel[0] + a.vel[1] * a.vel[1] + a.vel[2] * a.vel[2]).sqrt();
+        let steps = (speed / 0.1).ceil().max(1.0) as i32;
+        let mut hit: Option<Hit2> = None;
+        let mut hit_block = false;
+        let mut hit_at = [0; 3];
+        let mut stop = next;
+        'walk: for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let p = [a.pos[0] + a.vel[0] * t, a.pos[1] + a.vel[1] * t, a.pos[2] + a.vel[2] * t];
+            for (&id, s) in sessions.iter() {
+                if s.state != State::InGame || s.dead || !matches!(s.game_mode, 0 | 2) || s.dim != a.dim || a.ex.pierced.contains(&s.runtime_id) {
+                    continue;
+                }
+                // 撃った本人には、出てすぐは当たらない
+                if a.shooter.is_some_and(|(sh, _, _)| sh == id) && a.age < 5 {
+                    continue;
+                }
+                let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
+                if (p[0] - f[0]).abs() < 0.4 && (p[2] - f[2]).abs() < 0.4 && p[1] > f[1] - 0.1 && p[1] < f[1] + 1.9 {
+                    hit = Some(Hit2::Player(id));
+                    stop = p;
+                    break 'walk;
+                }
+            }
+            // プレイヤー・ディスペンサーの矢はモブにも当たる。ラマの唾・ウィザーの頭蓋骨も（撃った者には当たらない）
+            if a.shooter.is_some() || a.ex.dispensed || a.ex.fireball == 5 || a.ex.fireball >= 6 {
+                let h = list.iter().find(|(r, mb)| {
+                    let d = mb.def();
+                    mb.dead.is_none() && mb.dim == a.dim && !a.ex.pierced.contains(r) && **r != a.owner && (a.ex.fireball < 6 || (d.id != super::wither::ID && mb.hang.is_none() && mb.stand.is_none())) && (p[0] - mb.pos[0]).abs() < d.width / 2.0 + 0.1 && (p[2] - mb.pos[2]).abs() < d.width / 2.0 + 0.1 && p[1] > mb.pos[1] - 0.1 && p[1] < mb.pos[1] + d.height
+                });
+                if let Some((&r, _)) = h {
+                    hit = Some(Hit2::Mob(r));
+                    stop = p;
+                    break 'walk;
+                }
+            }
+            let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
+            let mut inside = false;
+            for bx in terrain.boxes(shared, b) {
+                let l = [p[0] - b[0] as f32, p[1] - b[1] as f32, p[2] - b[2] as f32];
+                if l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5] {
+                    inside = true;
+                    break;
+                }
+            }
+            if inside {
+                // 覚え（Terrain）が古くないか、刺さる前にワールドで確かめる（違えば覚えを捨てて読み直す）
+                let real = shared.world().and_then(|w| w.block_at(b, &shared.blocks, shared.air, shared.fallback_block));
+                let memo = terrain.block(shared, b);
+                if real.is_some_and(|r| r != memo) {
+                    eprintln!("矢: 地形の覚え違い {:?} 覚え={} 実際={}", b, shared.blocks.by_hash(memo).map(|x| x.name.as_str()).unwrap_or("?"), real.and_then(|r| shared.blocks.by_hash(r)).map(|x| x.name.as_str()).unwrap_or("?"));
+                    terrain.clear();
+                    continue;
+                }
+                if crate::game::mobs::dbg() {
+                    eprintln!("矢: ブロックに刺さった {:?} {} 年齢 {} 速さ {:.2}", b, shared.blocks.by_hash(memo).map(|x| x.name.as_str()).unwrap_or("?"), a.age, speed);
+                }
+                hit_block = true;
+                hit_at = b;
+                stop = p;
+                break 'walk;
+            }
+        }
+        // スクリプトの projectileHitEntity / projectileHitBlock（購読しているときだけ）
+        {
+            use crate::script::events::{self as se, k};
+            let want_hit = (hit.is_some() || hit_block) && se::wants_any(&[k::PROJ_ENT, k::PROJ_BLOCK]);
+            // 矢・トライデントが当たる傷の相手（damageSource.damagingEntity・damagingProjectile）
+            let want_dmg = hit.is_some() && a.ex.fireball == 0 && se::wants_any(&[k::HURT, k::HURT_B, k::DIE]);
+            if want_hit || want_dmg {
+            let proj = serde_json::json!({ "id": a.rid.to_string(), "p": 0, "t": arrow_type(a), "l": stop, "d": a.dim });
+            let src = match a.shooter {
+                Some((sh, _, _)) => sessions.get(&sh).map(se::pdesc),
+                None => list.get(&a.owner).map(se::mdesc),
+            }
+            .unwrap_or(serde_json::Value::Null);
+            if want_dmg {
+                se::damager(src.clone(), Some(proj.clone()));
+            }
+            if want_hit {
+            let ent = match hit {
+                Some(Hit2::Mob(r)) => list.get(&r).map(se::mdesc),
+                Some(Hit2::Player(id)) => sessions.get(&id).map(se::pdesc),
+                _ => None,
+            };
+            let blk = if ent.is_none() && hit_block {
+                let v = a.vel;
+                let (ax, ay, az) = (v[0].abs(), v[1].abs(), v[2].abs());
+                // 入ってきた向きの面（0 下・1 上・2 北・3 南・4 西・5 東）
+                let face = if ay >= ax && ay >= az {
+                    if v[1] < 0.0 { 1 } else { 0 }
+                } else if ax >= az {
+                    if v[0] > 0.0 { 4 } else { 5 }
+                } else if v[2] > 0.0 {
+                    2
+                } else {
+                    3
+                };
+                Some((se::bdesc_at(shared, hit_at), face))
+            } else {
+                None
+            };
+            se::projectile_hit(proj, src, a.dim, stop, a.vel, ent, blk);
+            }
+            }
+        }
+        // 傷: 矢は速さ × 2（切り上げ）、会心はさらに最大 +50%、力のエンチャントは 1 段 +25%（+25%）。トライデントは 8
+        let rv = terrain_rand(a.rid, a.age);
+        let arrow_dmg = |a: &Arrow, wet: bool| -> f32 {
+            if let Some(t) = &a.ex.trident {
+                return 8.0 + if wet { 2.5 * t.impaling as f32 } else { 0.0 };
+            }
+            let mut d = (speed * 2.0).ceil();
+            if let Some((_, crit, power)) = a.shooter {
+                if power > 0 {
+                    d *= 1.0 + 0.25 * (power + 1) as f32;
+                }
+                if crit {
+                    // 会心の上乗せは端数のまま（BDS 1.26.66: 満タンの矢は 6.3〜9.4 のようにばらつき、端数が付く。溜めきらない矢は整数。12/8 gt-join cmb）
+                    d += rv * (d / 2.0 + 2.0);
+                }
+            }
+            d
+        };
+        let mut done = false;
+        match hit {
+            Some(Hit2::Mob(r)) if list.get(&r).is_some_and(|mb| mb.stand.is_some()) => {
+                // 防具立て: 撃った人が殴ったのと同じ（撃った人がいなければすぐ壊れる）。矢は消えて bow.hit の音（BDS）
+                let shooter = a.shooter.map(|(sh, _, _)| sessions.get(&sh).is_some_and(|s| s.game_mode == 1));
+                if let Some(mb) = list.get_mut(&r) {
+                    super::armor_stand::shot(mb, shooter, out);
+                    send_to(out, &mb.viewers, &mob_sound("bow.hit", stop, ""));
+                }
+                a.ex.pierced.push(r);
+                done = true;
+            }
+            Some(Hit2::Mob(r)) if a.ex.fireball >= 6 => {
+                if let Some(mb) = list.get_mut(&r) {
+                    super::wither::skull_hit_mob(mb, difficulty, out);
+                }
+                skulls.push((stop, a.owner, a.dim, a.ex.fireball == 7));
+                gone.push(a.rid);
+                continue;
+            }
+            Some(Hit2::Mob(r)) if a.ex.fireball > 0 => {
+                // 火の玉・唾がモブに当たる（跳ね返した物・ラマの唾。BDS の impact_damage: 大 6 と爆発・小 5 と火・唾 1・弾 4 と浮遊・ドラゴンの火の玉は雲だけ）
+                let player = a.shooter.map(|(sh, _, _)| (sh, 0));
+                if let Some(mb) = list.get_mut(&r) {
+                    let dmg = match a.ex.fireball {
+                        1 => 6.0,
+                        2 => 5.0,
+                        4 => 4.0,
+                        5 => 1.0,
+                        _ => 0.0,
+                    };
+                    if dmg > 0.0 {
+                        let kb = if matches!(a.ex.fireball, 2 | 4) { 0.4 } else { 0.0 };
+                        let h = Hit { player, fire: a.ex.fireball == 2, from: Some(a.pos), kb, cause: "projectile" };
+                        let dealt = mb.hurt(dmg, &h, out);
+                        if dealt > 0.0 && a.ex.fireball == 2 {
+                            mb.fire_ticks = mb.fire_ticks.max(100);
+                            mb.meta_dirty = true;
+                        }
+                        if dealt > 0.0 && a.ex.fireball == 4 {
+                            mb.add_effect(crate::game::effects::LEVITATION, 0, 200, true, out);
+                        }
+                        if dealt > 0.0 {
+                            match player {
+                                Some((sh, _)) => ai::on_hurt(mb, Some(sh), rng),
+                                None => super::llama::hurt_by_mob(mb, a.owner),
+                            }
+                        }
+                    }
+                }
+                match a.ex.fireball {
+                    1 => blasts.push((stop, a.owner, a.dim)),
+                    3 => breaths.push((stop, a.owner, a.dim)),
+                    4 => send_to(out, &a.viewers, &mob_sound("bullet.hit", stop, "minecraft:shulker_bullet")),
+                    _ => {}
+                }
+                gone.push(a.rid);
+                continue;
+            }
+            Some(Hit2::Mob(r)) => {
+                // 当たった音（BDS 1.26.66: 矢 bow.hit・トライデント item.trident.hit。12/8 gt-join cmb の音）
+                send_to(out, &a.viewers, &mob_sound(if a.ex.trident.is_some() { "item.trident.hit" } else { "bow.hit" }, stop, ""));
+                if let Some(mb) = list.get_mut(&r) {
+                    let wet = aquatic(&mb.def().id) || raining;
+                    let mut dmg = arrow_dmg(a, wet);
+                    if mb.boss {
+                        dmg = super::dragon::part_damage(mb, dmg, Some(stop));
+                    }
+                    let looting = 0;
+                    let h = Hit { player: a.shooter.map(|(sh, _, _)| (sh, looting)), fire: false, from: Some(a.pos), kb: 0.25 * a.ex.punch as f32, cause: "projectile" };
+                    let dealt = mb.hurt(dmg, &h, out);
+                    if dealt > 0.0 && a.ex.flame {
+                        mb.fire_ticks = mb.fire_ticks.max(100);
+                        mb.meta_dirty = true;
+                    }
+                    if dealt > 0.0 {
+                        for (eid, amp, tk) in tipped_effects(a.ex.tip) {
+                            mb.add_effect(eid, amp, tk, true, out);
+                        }
+                    }
+                    if dealt > 0.0 {
+                        if let Some((sh, _, _)) = a.shooter {
+                            ai::on_hurt(mb, Some(sh), rng);
+                        }
+                    }
+                    if let (Some(t), Some((sh, _, _))) = (&a.ex.trident, a.shooter) {
+                        if t.channeling && thunder {
+                            strikes.push((mb.pos, sh));
+                        }
+                    }
+                }
+                a.ex.pierced.push(r);
+                done = a.ex.pierced.len() as i32 > a.ex.pierce;
+            }
+            Some(Hit2::Player(id)) if a.ex.fireball >= 6 => {
+                // ウィザーの頭蓋骨: 8（難しさで変わる）とウィザーの効果、そこで爆発 1（wither.rs）
+                let s = sessions.get_mut(&id).unwrap();
+                if !survival::try_block(s, shared, a.pos, 8.0, false) {
+                    super::wither::skull_hit_player(s, shared, difficulty);
+                }
+                skulls.push((stop, a.owner, a.dim, a.ex.fireball == 7));
+                gone.push(a.rid);
+                continue;
+            }
+            Some(Hit2::Player(_)) if a.ex.fireball == 3 => {
+                // ドラゴンの火の玉: 傷は雲から（BDS の on_hit は雲だけ）
+                breaths.push((stop, a.owner, a.dim));
+                gone.push(a.rid);
+                continue;
+            }
+            Some(Hit2::Player(id)) if a.ex.fireball >= 4 => {
+                // シュルカーの弾: 4 と浮遊 10 秒（BP: impact_damage 4・levitation 200 tick）・ラマの唾: 1
+                let s = sessions.get_mut(&id).unwrap();
+                let bullet = a.ex.fireball == 4;
+                let dmg = difficulty_scale(if bullet { 4.0 } else { 1.0 }, difficulty);
+                if !survival::try_block(s, shared, a.pos, dmg, false) {
+                    let src = survival::Source { key: "death.attack.mob", armour: true, resistance: true, fire: false, attacker: Some(format!("%entity.{}.name", a.owner_name)) };
+                    if survival::hurt(s, shared, dmg, src) > 0.0 && bullet {
+                        s.add_effect(crate::game::effects::LEVITATION, 0, 200, true);
+                    }
+                }
+                if bullet {
+                    send_to(out, &a.viewers, &mob_sound("bullet.hit", stop, "minecraft:shulker_bullet"));
+                }
+                gone.push(a.rid);
+                continue;
+            }
+            Some(Hit2::Player(id)) if a.ex.fireball > 0 => {
+                // 火の玉: 大は当たった所で爆発（傷は爆発から）＋ 6、小は 5 と 5 秒の火
+                let s = sessions.get_mut(&id).unwrap();
+                let dmg = difficulty_scale(if a.ex.fireball == 1 { 6.0 } else { 5.0 }, difficulty);
+                if !survival::try_block(s, shared, a.pos, dmg, false) {
+                    let src = survival::Source { key: "death.attack.fireball", armour: true, resistance: true, fire: a.ex.fireball == 2, attacker: Some(format!("%entity.{}.name", a.owner_name)) };
+                    if survival::hurt(s, shared, dmg, src) > 0.0 && a.ex.fireball == 2 {
+                        survival::set_on_fire(s, 100);
+                    }
+                }
+                if a.ex.fireball == 1 {
+                    blasts.push((stop, a.owner, a.dim));
+                }
+                gone.push(a.rid);
+                continue;
+            }
+            Some(Hit2::Player(id)) => {
+                send_to(out, &a.viewers, &mob_sound(if a.ex.trident.is_some() { "item.trident.hit" } else { "bow.hit" }, stop, ""));
+                let dmg = arrow_dmg(a, raining);
+                let s = sessions.get_mut(&id).unwrap();
+                let rid = s.runtime_id;
+                if survival::try_block(s, shared, a.pos, dmg, false) {
+                    gone.push(a.rid);
+                    continue;
+                }
+                let attacker = match a.shooter {
+                    Some(_) => Some(a.owner_name.clone()),
+                    None => Some(format!("%entity.{}.name", a.owner_name)),
+                };
+                let key = if a.ex.trident.is_some() { "death.attack.trident" } else { "death.attack.arrow" };
+                let src = survival::Source { key, armour: true, resistance: true, fire: false, attacker };
+                let dmg = if a.shooter.is_some() { dmg } else { difficulty_scale(dmg, difficulty) };
+                let dealt = survival::hurt(s, shared, dmg, src);
+                // 効能は傷が 0（耐性 V）でも付く（BDS 1.26.66 で撮った: 耐性 V で毒の矢 → 毒 112 tick）
+                if !s.dead {
+                    for (eid, amp, tk) in tipped_effects(a.ex.tip) {
+                        s.add_effect(eid, amp, tk, true);
+                    }
+                }
+                if dealt > 0.0 {
+                    if a.ex.flame {
+                        survival::set_on_fire(s, 100);
+                    }
+                    let th = survival::thorns(s, shared);
+                    let spos = s.position;
+                    let l = (a.vel[0] * a.vel[0] + a.vel[2] * a.vel[2]).sqrt().max(1e-3);
+                    // BDS 1.26.66: 矢・トライデントで飛ぶのは 0.4/0.4（殴るのと同じ）。衝撃（punch）があると、もう 1 回 横 0.2 + 0.64×段・上 0.4 を送る
+                    // （衝撃 I 0.84・II 1.48。12/8 gt-join cmb ranged）
+                    let p = pk::set_actor_motion(rid, [a.vel[0] / l * 0.4, 0.4, a.vel[2] / l * 0.4], 0);
+                    out.broadcast(sessions, &p, None);
+                    if a.ex.punch > 0 {
+                        let f = 0.2 + 0.64 * a.ex.punch as f32;
+                        let p = pk::set_actor_motion(rid, [a.vel[0] / l * f, 0.4, a.vel[2] / l * f], 0);
+                        out.broadcast(sessions, &p, None);
+                    }
+                    // 棘の鎧は撃った者へ
+                    if th > 0.0 {
+                        match a.shooter {
+                            Some((sh, _, _)) => {
+                                let name = sessions.get(&id).map(|x| x.identity.display_name.clone());
+                                if let Some(o) = sessions.get_mut(&sh) {
+                                    survival::hurt(o, shared, th, survival::Source { key: "death.attack.thorns", armour: false, resistance: true, fire: false, attacker: name });
+                                }
+                            }
+                            None => {
+                                if let Some(mb) = list.get_mut(&a.owner) {
+                                    mb.hurt(th, &Hit { player: Some((id, 0)), fire: false, from: None, kb: 0.0, cause: "thorns" }, out);
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(t), Some((sh, _, _))) = (&a.ex.trident, a.shooter) {
+                        if t.channeling && thunder {
+                            strikes.push(([spos[0], spos[1] - 1.62, spos[2]], sh));
+                        }
+                    }
+                }
+                a.ex.pierced.push(rid);
+                done = a.ex.pierced.len() as i32 > a.ex.pierce;
+            }
+            None => {}
+        }
+        if hit.is_some() {
+            if !done {
+                // 貫通: そのまま飛ぶ
+                a.pos = next;
+                a.vel = [a.vel[0] * 0.99, a.vel[1] * 0.99 - 0.05, a.vel[2] * 0.99];
+                continue;
+            }
+            if a.ex.trident.is_some() {
+                // トライデントは跳ね返って落ちる（忠誠なら戻る）
+                a.pos = stop;
+                a.vel = [-a.vel[0] * 0.01, -0.1, -a.vel[2] * 0.01];
+                if a.ex.trident.as_ref().is_some_and(|t| t.loyalty > 0) {
+                    a.ex.returning = true;
+                }
+                continue;
+            }
+            gone.push(a.rid);
+            continue;
+        }
+        if hit_block && a.ex.fireball >= 6 {
+            skulls.push((stop, a.owner, a.dim, a.ex.fireball == 7));
+            gone.push(a.rid);
+            continue;
+        }
+        if hit_block && !a.ex.returning {
+            // 鐘に当たると鳴る
+            let rid = terrain.block(shared, hit_at);
+            super::bell::projectile_hit(sessions, shared, out, a.dim, hit_at, rid, a.vel);
+        }
+        if hit_block && a.ex.fireball > 0 {
+            if a.ex.fireball == 4 {
+                send_to(out, &a.viewers, &mob_sound("bullet.hit", stop, "minecraft:shulker_bullet"));
+            }
+            if a.ex.fireball == 1 {
+                blasts.push((stop, a.owner, a.dim));
+            }
+            if a.ex.fireball == 3 {
+                breaths.push((stop, a.owner, a.dim));
+            }
+            gone.push(a.rid);
+            continue;
+        }
+        if hit_block {
+            if a.ex.flame {
+                ignite.push((hit_at, a.dim));
+            }
+            a.pos = stop;
+            a.vel = [0.0; 3];
+            a.stuck = true;
+            a.age = 0;
+            // 刺さった振動（スカルクセンサー・ウォーデン）
+            super::sculk::vibrate(a.dim, a.pos, a.shooter.map(|x| x.0), super::sculk::VKind::Projectile);
+            send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, [0.0; 3], 0));
+            let mv = arrow_move(a, 2);
+            send_to(out, &a.viewers, &mv);
+            if a.ex.trident.is_some() {
+                let p = a.pos;
+                send_to(out, &a.viewers, &mob_sound("item.trident.hit_ground", p, ""));
+            } else if a.ex.fireball == 0 {
+                // 矢が地面・壁に刺さった音（BDS 1.26.66）
+                send_to(out, &a.viewers, &mob_sound("bow.hit", stop, ""));
+            }
+            continue;
+        }
+        a.pos = next;
+        if a.ex.fireball == 4 {
+            // シュルカーの弾: 狙った人へ曲がりながら進む（速さ 0.4 くらい・10 秒で消える）
+            let to = a.ex.homing.and_then(|h| sessions.get(&h)).filter(|s| s.state == State::InGame && !s.dead && s.dim == a.dim).map(|s| [s.position[0], s.position[1] - 0.8, s.position[2]]);
+            if let Some(t) = to {
+                let d = [t[0] - a.pos[0], t[1] - a.pos[1], t[2] - a.pos[2]];
+                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
+                let v = [0, 1, 2].map(|i| a.vel[i] * 0.8 + d[i] / l * 0.12);
+                let vl = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-3);
+                a.vel = v.map(|x| x / vl * 0.4);
+            } else {
+                a.vel[1] -= 0.04;
+            }
+            if a.age % 2 == 0 {
+                let mv = arrow_move(a, 0);
+            send_to(out, &a.viewers, &mv);
+                send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
+            }
+            if a.age > 200 || a.pos[1] < -128.0 {
+                gone.push(a.rid);
+            }
+            continue;
+        }
+        if a.ex.fireball == 5 {
+            // ラマの唾: 重力 0.06（BP）・空気で 0.99
+            a.vel = [a.vel[0] * 0.99, a.vel[1] * 0.99 - 0.06, a.vel[2] * 0.99];
+            if a.age % 2 == 0 {
+                let mv = arrow_move(a, 0);
+            send_to(out, &a.viewers, &mv);
+                send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
+            }
+            if a.age > 100 || a.pos[1] < -128.0 {
+                gone.push(a.rid);
+            }
+            continue;
+        }
+        if a.ex.fireball > 0 {
+            // 火の玉はまっすぐ（クライアントの見た目がずれないよう、ときどき位置を送る）
+            if a.age % 10 == 0 {
+                let mv = arrow_move(a, 0);
+            send_to(out, &a.viewers, &mv);
+            }
+            if a.age > 200 {
+                gone.push(a.rid);
+            }
+            continue;
+        }
+        a.vel = [a.vel[0] * 0.99, a.vel[1] * 0.99 - 0.05, a.vel[2] * 0.99];
+        // 飛んでいる間も位置と速さを送る（クライアント任せだと、その場で止まって見えることがある）。2 tick に 1 回
+        if a.age % 2 == 0 {
+            let mv = arrow_move(a, 0);
+            send_to(out, &a.viewers, &mv);
+            send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
+        }
+        if a.pos[1] < -128.0 {
+            gone.push(a.rid);
+        }
+    }
+    for rid in gone {
+        if let Some(a) = m.arrows.remove(&rid) {
+            send_to(out, &a.viewers, &pk::remove_actor(rid as i64));
+            crate::script::events::proj_gone(rid, arrow_type(&a));
+        }
+    }
+    for (b, dim) in ignite {
+        let _dim = crate::game::dim::enter(dim);
+        super::tnt::ignite_block(m, shared, sessions, out, rng, b, super::tnt::FUSE);
+    }
+    for (p, by) in strikes {
+        super::lightning::strike(m, shared, sessions, out, p, Some(by));
+    }
+    for (p, by, d) in blasts {
+        let _dim = crate::game::dim::enter(d);
+        let grief = shared.body.gamerules.bool("mobgriefing");
+        super::explode(m, shared, ents, sessions, out, rng, p, 1.0, grief, difficulty, Some(by));
+    }
+    for (p, by, d, blue) in skulls {
+        let _dim = crate::game::dim::enter(d);
+        let grief = shared.body.gamerules.bool("mobgriefing");
+        m.boom_max_res = Some(if blue { 4.0 } else { f32::MAX });
+        super::explode(m, shared, ents, sessions, out, rng, p, 1.0, grief, difficulty, Some(by));
+        m.boom_max_res = None;
+    }
+    for (p, by, d) in breaths {
+        let _dim = crate::game::dim::enter(d);
+        super::dragon::fireball_hit(m, shared, sessions, out, p, by);
+    }
+}
+
+/// プレイヤーが飛び道具を殴った（UseItemOnEntity の攻撃）。飛び道具だったら true（ほかの処理へ回さない）。
+/// BDS 1.26.66 の minecraft:projectile: 火の玉・小さい火の玉・ドラゴンの火の玉・ラマの唾は reflect_on_hurt（跳ね返る）、
+/// トライデントは stop_on_hurt（止まって落ちる）、シュルカーの弾は destroy_on_hurt（壊れる）。矢は何も起きない。
+/// 跳ね返すと、殴った人の向いている方へ、今の速さのまま飛ぶ。撃った者は殴った人になる（モブにも当たる）。
+pub fn punch(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, _shared: &Shared, attacker: ConnId, target: u64, out: &mut Outbox) -> bool {
+    if ents.mobs.thrown.contains_key(&target) {
+        return super::thrown::punch(ents, sessions, attacker, target, out);
+    }
+    let Some(a) = ents.mobs.arrows.get_mut(&target) else { return false };
+    let Some(s) = sessions.get(&attacker) else { return true };
+    if s.dead || s.game_mode == 6 || s.dim != a.dim || a.stuck || a.ex.returning {
+        return true;
+    }
+    let d2: f32 = (0..3).map(|i| (s.position[i] - a.pos[i]).powi(2)).sum();
+    if d2 > 8.0 * 8.0 {
+        return true;
+    }
+    match a.ex.fireball {
+        1 | 2 | 3 | 5 => {
+            let dir = look_dir(s.yaw, s.pitch, 0.0);
+            let speed = (a.vel[0] * a.vel[0] + a.vel[1] * a.vel[1] + a.vel[2] * a.vel[2]).sqrt().max(0.1);
+            a.vel = dir.map(|x| x * speed);
+            a.shooter = Some((attacker, false, 0));
+            a.owner = s.runtime_id;
+            a.owner_name = s.identity.display_name.clone();
+            a.age = 0;
+            a.ex.pierced.clear();
+            if crate::game::mobs::dbg() {
+                eprintln!("飛び道具: {} を跳ね返した 速さ {:.2}", arrow_type(a), speed);
+            }
+            let mv = arrow_move(a, 0);
+            send_to(out, &a.viewers, &mv);
+            send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
+        }
+        4 => {
+            // シュルカーの弾は壊れる（crit_particle_on_hurt）
+            a.age = 2_000_000;
+        }
+        0 if a.ex.trident.is_some() => {
+            a.vel = [0.0; 3];
+            send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
+        }
+        _ => {}
+    }
+    true
+}
+
+/// 持ち物へ返す（slot が空ならそこへ）。入らなければ false。
+fn give_back(s: &mut Session, shared: &Shared, st: Stack, slot: Option<u8>) -> bool {
+    if s.game_mode == 1 {
+        // クリエイティブは減らしていないので、返さない
+        return true;
+    }
+    if let Some(sl) = slot {
+        if s.inv.main.get(sl as usize).is_some_and(|x| x.is_none()) {
+            s.inv.set(Inv::Main, sl as usize, Some(st));
+            s.resend_slot(sl as usize);
+            s.events.push(crate::game::session::Event::Equipment);
+            return true;
+        }
+    }
+    let (rest, touched) = s.inv.add(st, &shared.tables);
+    for t in touched {
+        s.resend_slot(t);
+    }
+    rest.is_none()
+}
+
+fn terrain_rand(a: u64, b: u32) -> f32 {
+    let mut x = a.wrapping_mul(0x9e3779b97f4a7c15) ^ (b as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 31;
+    (x >> 40) as f32 / (1u64 << 24) as f32
+}
+
+fn viewers_at(sessions: &HashMap<ConnId, Session>, p: [f32; 3]) -> HashSet<ConnId> {
+    sessions.iter().filter(|(_, o)| o.state == State::InGame && o.wants_chunk((p[0].floor() as i32) >> 4, (p[2].floor() as i32) >> 4)).map(|(&i, _)| i).collect()
+}
+
+/// ディスペンサーが撃つ（矢・火の玉）。撃った者は無し
+pub fn dispense(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, from: [f32; 3], vel: [f32; 3], mut ex: ArrowEx, out: &mut Outbox) -> u64 {
+    ex.dispensed = true;
+    if ex.fireball == 0 && ex.trident.is_none() {
+        ex.tip = ex.pickup.as_ref().map(|p| p.meta).unwrap_or(0);
+    }
+    let rid = shared.next_entity_id();
+    let viewers = viewers_at(sessions, from);
+    let a = Arrow { rid, pos: from, vel, owner: 0, owner_name: "dispenser".into(), age: 0, stuck: false, viewers, shooter: None, ex, dim: crate::game::dim::current() };
+    send_to(out, &a.viewers, &arrow_add(&a));
+    ents.mobs.arrows.insert(rid, a);
+    rid
+}
+
+/// 向き（yaw に offset 度を足す）
+fn look_dir(yaw: f32, pitch: f32, offset: f32) -> [f32; 3] {
+    let (y, p) = ((yaw + offset).to_radians(), pitch.to_radians());
+    [-y.sin() * p.cos(), -p.sin(), y.cos() * p.cos()]
+}
+
+/// プレイヤーが弓を撃つ（power 0.1〜1）。矢は向いている方へ、速さ power × 3。
+pub fn player_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, power: f32, out: &mut Outbox, rng: &mut Rng) {
+    let Some(s) = sessions.get_mut(&id) else { return };
+    let Some(arrow) = survival::take_arrow_stack(s, shared) else { return };
+    let held = s.inv.held().cloned();
+    let ench = held.as_ref().map(survival::enchantments).unwrap_or_default();
+    let lvl = |e: i32| ench.iter().find(|x| x.0 == e).map(|x| x.1).unwrap_or(0);
+    // 弓の耐久を 1 減らす
+    if matches!(s.game_mode, 0 | 2) {
+        if let (Some(h), Some(i)) = (held, shared.tables.by_name("minecraft:bow")) {
+            let slot = s.inv.held_slot as usize;
+            s.inv.set(Inv::Main, slot, survival::damage_stack(h, 1, i.durability));
+            s.resend_slot(slot);
+        }
+    }
+    let dir = look_dir(s.yaw, s.pitch, 0.0);
+    let mut v = dir.map(|x| x * power * 3.0);
+    for x in v.iter_mut() {
+        *x += (rng.f32() - 0.5) * 0.0075 * 2.0;
+    }
+    let from = [s.position[0] + dir[0] * 0.3, s.position[1] - 0.1, s.position[2] + dir[2] * 0.3];
+    // 無限・クリエイティブの矢は拾えない
+    let pickup = (matches!(s.game_mode, 0 | 2) && lvl(22) == 0).then(|| {
+        let mut a = arrow.clone();
+        a.count = 1;
+        a
+    });
+    let ex = ArrowEx { punch: lvl(20), flame: lvl(21) > 0, pickup, creative: s.game_mode == 1, tip: arrow.meta, ..Default::default() };
+    let rid = spawn_player_arrow(ents, sessions, shared, id, from, v, power >= 1.0, lvl(19), ex, out);
+    let viewers = ents.mobs.arrows[&rid].viewers.clone();
+    send_to(out, &viewers, &mob_sound("bow", from, ""));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_player_arrow(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, id: ConnId, from: [f32; 3], v: [f32; 3], crit: bool, power: i32, ex: ArrowEx, out: &mut Outbox) -> u64 {
+    let rid = shared.next_entity_id();
+    let viewers = viewers_at(sessions, from);
+    let name = sessions.get(&id).map(|s| s.identity.display_name.clone()).unwrap_or_default();
+    let a = Arrow { rid, pos: from, vel: v, owner: sessions[&id].runtime_id, owner_name: name, age: 0, stuck: false, viewers, shooter: Some((id, crit, power)), ex, dim: sessions[&id].dim };
+    if crate::game::mobs::dbg() {
+        eprintln!("矢: 撃った {:?} 速さ {:?} 見る人 {}", a.pos, a.vel, a.viewers.len());
+    }
+    send_to(out, &a.viewers, &arrow_add(&a));
+    // 出た時の音（BDS 1.26.66: 弓・クロスボウ・トライデントとも disappeared と実体の種類。2 tick 後の reappeared は tick_arrows）
+    send_to(out, &a.viewers, &mob_sound("disappeared", from, arrow_type(&a)));
+    ents.mobs.arrows.insert(rid, a);
+    rid
+}
+
+// ---- クロスボウ ----
+
+/// 込めてある物（NBT の chargedItem）
+pub fn charged(st: &Stack, t: &Tables) -> Option<Stack> {
+    let c = st.nbt.as_ref()?.compound("chargedItem")?;
+    crate::game::inventory::stack_from_nbt(c, t).map(|x| x.1)
+}
+
+/// 引き終わるまでの tick（25、高速装填 1 段 −5）
+pub fn charge_ticks(st: &Stack) -> u64 {
+    (25 - 5 * enchant::level(st, 35).clamp(0, 5)).max(0) as u64
+}
+
+/// クロスボウに込める（引き終わった）。込めたら true。
+pub fn crossbow_load(s: &mut Session, shared: &Shared) -> bool {
+    let slot = s.inv.held_slot as usize;
+    let Some(mut bow) = s.inv.main[slot].clone() else { return false };
+    if charged(&bow, &shared.tables).is_some() {
+        return false;
+    }
+    // 花火・矢（オフハンドが先）、なければ持ち物の矢、クリエイティブは矢
+    let Some(proj) = survival::take_crossbow_ammo(s, shared) else { return false };
+    let mut tag = bow.nbt.clone().unwrap_or_default();
+    let mut one = proj;
+    one.count = 1;
+    tag.insert("chargedItem", Value::Compound(crate::game::inventory::stack_to_nbt(&one, 0, &shared.tables, &shared.blocks)));
+    bow.nbt = Some(tag);
+    s.inv.set(Inv::Main, slot, Some(bow));
+    s.resend_slot(slot);
+    s.events.push(crate::game::session::Event::Equipment);
+    // 74 = 引き終わった（クライアントの見た目）
+    s.queue(pk::actor_event(s.runtime_id, 74, 0));
+    // crossbow.loading.end は引き終わった tick に鳴らす（survival.rs の tick_all）
+    true
+}
+
+/// 込めた物を撃つ（矢か花火。拡散で 3 本、貫通）。
+pub fn crossbow_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, out: &mut Outbox, rng: &mut Rng) {
+    let Some(s) = sessions.get_mut(&id) else { return };
+    let slot = s.inv.held_slot as usize;
+    let Some(mut bow) = s.inv.main[slot].clone() else { return };
+    let Some(proj) = charged(&bow, &shared.tables) else { return };
+    let multishot = enchant::level(&bow, 33) > 0;
+    let pierce = enchant::level(&bow, 34);
+    let firework = shared.tables.name(proj.id) == "minecraft:firework_rocket";
+    // 込めた物を外し、耐久を減らす（矢 1・花火 3）
+    if let Some(t) = bow.nbt.as_mut() {
+        t.0.retain(|(k, _)| k != "chargedItem");
+    }
+    if bow.nbt.as_ref().is_some_and(|t| t.0.is_empty()) {
+        bow.nbt = None;
+    }
+    let creative = s.game_mode == 1;
+    let dur = shared.tables.info(bow.id).map(|i| i.durability).unwrap_or(464);
+    let after = if creative { Some(bow) } else { survival::damage_stack(bow, if firework { 3 } else { 1 }, dur) };
+    s.inv.set(Inv::Main, slot, after);
+    s.resend_slot(slot);
+    s.events.push(crate::game::session::Event::Equipment);
+    let (yaw, pitch, pos) = (s.yaw, s.pitch, s.position);
+    let from = [pos[0], pos[1] - 0.2, pos[2]];
+    let offsets: &[f32] = if multishot { &[0.0, -10.0, 10.0] } else { &[0.0] };
+    for (i, off) in offsets.iter().enumerate() {
+        let dir = look_dir(yaw, pitch, *off);
+        if firework {
+            super::firework::launch(ents, sessions, shared, Some(id), from, dir.map(|x| x * 1.6), proj.nbt.clone(), true, None, out, rng);
+        } else {
+            let pickup = (!creative && i == 0).then(|| proj.clone());
+            let ex = ArrowEx { pierce, pickup, creative: creative && i == 0, tip: proj.meta, ..Default::default() };
+            let mut v = dir.map(|x| x * 3.15);
+            for x in v.iter_mut() {
+                *x += (rng.f32() - 0.5) * 0.0075;
+            }
+            spawn_player_arrow(ents, sessions, shared, id, [from[0] + dir[0] * 0.3, from[1], from[2] + dir[2] * 0.3], v, true, 0, ex, out);
+        }
+    }
+    out.broadcast(sessions, &mob_sound("crossbow.shoot", from, ""), None);
+}
+
+// ---- トライデント ----
+
+/// トライデントを投げる（手から離す。忠誠なら戻ってくる）。
+pub fn throw_trident(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, out: &mut Outbox) {
+    let Some(s) = sessions.get_mut(&id) else { return };
+    let slot = s.inv.held_slot;
+    let Some(item) = s.inv.main[slot as usize].clone() else { return };
+    if shared.tables.name(item.id) != "minecraft:trident" {
+        return;
+    }
+    let dur = shared.tables.info(item.id).map(|i| i.durability).unwrap_or(250);
+    let creative = s.game_mode == 1;
+    let thrown = if creative { Some(item.clone()) } else { survival::damage_stack(item.clone(), 1, dur) };
+    let Some(thrown) = thrown else {
+        // 投げたら壊れた
+        s.inv.set(Inv::Main, slot as usize, None);
+        s.resend_slot(slot as usize);
+        s.events.push(crate::game::session::Event::Equipment);
+        return;
+    };
+    if !creative {
+        s.inv.set(Inv::Main, slot as usize, None);
+        s.resend_slot(slot as usize);
+        s.events.push(crate::game::session::Event::Equipment);
+    }
+    let t = Trident { loyalty: enchant::level(&thrown, 31), channeling: enchant::level(&thrown, 32) > 0, impaling: enchant::level(&thrown, 29), slot, item: thrown };
+    let dir = look_dir(s.yaw, s.pitch, 0.0);
+    let from = [s.position[0] + dir[0] * 0.3, s.position[1] - 0.1, s.position[2] + dir[2] * 0.3];
+    let ex = ArrowEx { trident: Some(t), creative, ..Default::default() };
+    spawn_player_arrow(ents, sessions, shared, id, from, dir.map(|x| x * 2.5), false, 0, ex, out);
+    out.broadcast(sessions, &mob_sound("item.trident.throw", from, ""), None);
+}
+
+
+// ---- 飛び道具をエンティティとして（スクリプトの Entity・コマンドの @e） ----
+
+/// 飛び道具の今のようす（矢・火の玉・トライデント・投げた物・釣りの浮き）
+pub struct ProjView {
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub dim: i32,
+    pub ty: &'static str,
+    /// 撃った・投げたプレイヤー
+    pub owner_conn: Option<ConnId>,
+    /// 撃ったモブ（runtime id）
+    pub owner_mob: Option<u64>,
+}
+
+impl Mobs {
+    /// 飛び道具なら、そのようす
+    pub fn proj(&self, r: u64) -> Option<ProjView> {
+        if let Some(a) = self.arrows.get(&r) {
+            if a.age > 1_000_000 {
+                return None;
+            }
+            let owner_conn = a.shooter.map(|s| s.0);
+            let owner_mob = (owner_conn.is_none() && a.owner != 0 && self.list.contains_key(&a.owner)).then_some(a.owner);
+            return Some(ProjView { pos: a.pos, vel: a.vel, dim: a.dim, ty: arrow_type(a), owner_conn, owner_mob });
+        }
+        if let Some(t) = self.thrown.get(&r) {
+            let owner_conn = (t.owner != ConnId::MAX).then_some(t.owner);
+            return Some(ProjView { pos: t.pos, vel: t.vel, dim: t.dim, ty: t.kind.entity(), owner_conn, owner_mob: None });
+        }
+        if let Some(h) = self.hooks.get(&r) {
+            return Some(ProjView { pos: h.pos, vel: h.velocity(), dim: h.dim, ty: "minecraft:fishing_hook", owner_conn: Some(h.owner), owner_mob: None });
+        }
+        None
+    }
+
+    /// 飛び道具の番号（@e・getEntities）
+    pub fn proj_ids(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.arrows.values().filter(|a| a.age <= 1_000_000).map(|a| a.rid).collect();
+        v.extend(self.thrown.keys().copied());
+        v.extend(self.hooks.keys().copied());
+        v
+    }
+
+    /// 消す（次の tick で消える）。釣りの浮きは竿の側で消すので消さない
+    pub fn proj_remove(&mut self, r: u64) -> bool {
+        if let Some(a) = self.arrows.get_mut(&r) {
+            a.age = 2_000_000;
+            return true;
+        }
+        if let Some(t) = self.thrown.get_mut(&r) {
+            t.discard();
+            return true;
+        }
+        false
+    }
+
+    /// 速さを変える（ProjectileComponent.shoot・applyImpulse・clearVelocity）
+    pub fn proj_set_vel(&mut self, r: u64, v: [f32; 3]) -> bool {
+        if let Some(a) = self.arrows.get_mut(&r) {
+            a.vel = v;
+            a.stuck = false;
+            return true;
+        }
+        if let Some(t) = self.thrown.get_mut(&r) {
+            t.vel = v;
+            return true;
+        }
+        false
+    }
+
+    /// 動かす（teleport）
+    pub fn proj_move(&mut self, r: u64, pos: [f32; 3]) -> bool {
+        if let Some(a) = self.arrows.get_mut(&r) {
+            a.pos = pos;
+            return true;
+        }
+        if let Some(t) = self.thrown.get_mut(&r) {
+            t.pos = pos;
+            return true;
+        }
+        false
+    }
+
+    /// 撃った者を変える（ProjectileComponent.owner）。プレイヤーなら (接続, runtime id, 名前)、モブなら runtime id
+    pub fn proj_set_owner(&mut self, r: u64, player: Option<(ConnId, u64, String)>, mob: Option<(u64, String)>) -> bool {
+        let Some(a) = self.arrows.get_mut(&r) else { return false };
+        match (player, mob) {
+            (Some((c, rid, name)), _) => {
+                let (crit, power) = a.shooter.map(|s| (s.1, s.2)).unwrap_or((false, 0));
+                a.shooter = Some((c, crit, power));
+                a.owner = rid;
+                a.owner_name = name;
+            }
+            (None, Some((rid, id))) => {
+                a.shooter = None;
+                a.owner = rid;
+                a.owner_name = id.trim_start_matches("minecraft:").to_string();
+            }
+            (None, None) => {
+                a.shooter = None;
+                a.owner = 0;
+            }
+        }
+        true
+    }
+}
+
+/// スクリプトの spawnEntity・/summon で矢・火の玉を出す（止まった状態。shoot で飛ぶ）
+pub fn spawn_plain(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, ty: &str, pos: [f32; 3], out: &mut Outbox) -> Option<u64> {
+    let fireball = match ty.trim_start_matches("minecraft:") {
+        "arrow" => 0,
+        "fireball" => 1,
+        "small_fireball" => 2,
+        "dragon_fireball" => 3,
+        _ => return None,
+    };
+    let rid = shared.next_entity_id();
+    let viewers = viewers_at(sessions, pos);
+    let ex = ArrowEx { fireball, ..Default::default() };
+    let a = Arrow { rid, pos, vel: [0.0; 3], owner: 0, owner_name: "arrow".into(), age: 0, stuck: false, viewers, shooter: None, ex, dim: crate::game::dim::current() };
+    send_to(out, &a.viewers, &arrow_add(&a));
+    ents.mobs.arrows.insert(rid, a);
+    Some(rid)
+}

@@ -1,0 +1,112 @@
+ans close
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /scriptevent karo:add 500000
+# 職業（国に入る前に。国に入ると国のレベルで一覧が絞られる）
+ans btn:"farmer"
+ans close
+ans close
+cmd /jobs
+sleep 3
+ans btn:"woodcutter"
+ans close
+ans close
+cmd /jobs
+sleep 3
+cmd /tp @s -248 51 -520
+cmd /fill -272 46 -544 -209 50 -497 stone
+move -248 51 -520
+sleep 1
+ans raw:["TestLand",false]
+cmd /mc
+sleep 4
+# 国庫（予算）へ 100000
+mark
+ans btn:"form.setting.button.treasury"
+ans btn:"resourcepoint"
+ans btn:"conversion"
+ans raw:["100000"]
+cmd /sc
+sleep 4
+look
+mark
+cmd /money
+expect 390000
+# 隣のチャンクを買う
+mark
+cmd /tp @s -232 51 -520
+move -232 51 -520
+sleep 1
+ans idx:0
+cmd /buyc
+sleep 3
+look
+mark
+cmd /checkchunk
+expect command.checkchunk.result.territory
+# 農家: 実った小麦を刈る
+cmd /setblock -230 51 -522 farmland
+cmd /setblock -230 52 -522 wheat ["growth"=7]
+cmd /setblock -229 51 -522 farmland
+cmd /setblock -229 52 -522 wheat ["growth"=7]
+sleep 1
+mark
+dig -230 52 -522 2
+sleep 1
+dig -229 52 -522 2
+sleep 1
+move -230 52 -522
+sleep 1
+move -229 52 -522
+sleep 2
+look
+inv
+# 木こり
+cmd /setblock -233 51 -522 oak_log
+cmd /give @s diamond_axe
+sleep 1
+inv
+holditem minecraft:diamond_axe
+mark
+dig -233 51 -522 12
+sleep 1
+move -233 51 -522
+sleep 2
+look
+inv
+# 相棒（コスメの同期は 5〜25 秒後。偽の KaronPoint は pet-cat を持っていると答える）
+sleep 20
+mark
+ans btn:"相棒"
+ans idx:0
+ans close
+ans close
+cmd /pet
+sleep 4
+look
+ents
+# 樽ショップ（店主 Tester）
+cmd /setblock -240 51 -525 barrel
+cmd /replaceitem block -240 51 -525 slot.container 0 diamond 10
+cmd /give @s mc:shop_block
+sleep 1
+inv
+holditem mc:shop_block
+sneak 1
+mark
+place -240 51 -525 1
+sleep 1
+sneak 0
+sleep 1
+look
+mark
+useblock -240 52 -525 1
+sleep 4
+look
+# 死ぬ・生き返る
+mark
+cmd /kill @s
+sleep 3
+respawn
+sleep 3
+look

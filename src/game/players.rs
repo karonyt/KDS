@@ -1,0 +1,834 @@
+//! プレイヤー同士: 入った・動いた・チャット・抜けた を全員に配る。
+
+use super::inventory as inv;
+use super::session::{Event, Session, State};
+use crate::nethernet::server::ConnId;
+use crate::proto::packets::{self as pk, AddPlayer, ListEntry};
+use std::collections::HashMap;
+
+pub struct Outbox {
+    /// 接続ごとに送るパケット（まとめる前）。
+    /// 送る人ごとに、パケットを長さ付きで並べた 1 本（batch::append）
+    /// （速いハッシュ・中身は空にして使い回す）
+    pub per_conn: crate::game::redstone::kind::Map<ConnId, Vec<u8>>,
+    /// あとで入っている（同じ次元の）全員へ送るもの（次元, パケット）
+    later: Vec<(i32, Vec<u8>)>,
+}
+
+impl Outbox {
+    pub fn new() -> Self {
+        Self { per_conn: Default::default(), later: vec![] }
+    }
+    /// p は Vec でも &[u8] でもよい（配るときは clone せずに参照で渡す）
+    pub fn push(&mut self, to: ConnId, p: impl AsRef<[u8]>) {
+        crate::script::host::world1::pk_sent(crate::script::host::world1::PkTo::Conn(to), p.as_ref());
+        crate::proto::batch::append(self.per_conn.entry(to).or_default(), p.as_ref());
+    }
+    /// あとで、今の次元（src/game/dim.rs）にいる全員へ
+    pub fn broadcast_later(&mut self, p: Vec<u8>) {
+        self.later.push((super::dim::current(), p));
+    }
+    pub fn flush_broadcasts(&mut self, sessions: &HashMap<ConnId, Session>) {
+        for (d, p) in std::mem::take(&mut self.later) {
+            for (&id, s) in sessions.iter() {
+                if s.state == State::InGame && s.dim == d {
+                    self.push(id, &p);
+                }
+            }
+        }
+    }
+    /// 今の次元（src/game/dim.rs）にいる全員へ（except を除く）。ブロック・音・エンティティの動きなど場所のあるもの
+    pub fn broadcast(&mut self, sessions: &HashMap<ConnId, Session>, p: &[u8], except: Option<ConnId>) {
+        let d = super::dim::current();
+        for (&id, s) in sessions.iter() {
+            if s.state == State::InGame && s.dim == d && Some(id) != except {
+                self.push(id, p);
+            }
+        }
+    }
+    /// 次元を問わず入っている全員へ（except を除く）。チャット・死亡のメッセージ・スコアボード・天気など
+    pub fn broadcast_all(&mut self, sessions: &HashMap<ConnId, Session>, p: &[u8], except: Option<ConnId>) {
+        for (&id, s) in sessions.iter() {
+            if s.state == State::InGame && Some(id) != except {
+                self.push(id, p);
+            }
+        }
+    }
+}
+
+/// その人の PlayerList（追加）。1 回だけ作って覚える（session.rs の list_pk）
+fn list_pk(s: &Session) -> &Vec<u8> {
+    s.list_pk.get_or_init(|| pk::player_list_add(&[list_entry(s)]))
+}
+
+fn list_entry(s: &Session) -> ListEntry<'_> {
+    ListEntry {
+        uuid: s.uuid,
+        entity_unique_id: s.runtime_id as i64,
+        username: &s.identity.display_name,
+        xuid: &s.identity.xuid,
+        build_platform: s.client.device_os as i32,
+        skin: &s.skin,
+    }
+}
+
+fn add_player_pk(s: &Session) -> Vec<u8> {
+    pk::add_player(&AddPlayer {
+        uuid: s.uuid,
+        username: &s.identity.display_name,
+        runtime_id: s.runtime_id,
+        unique_id: s.runtime_id as i64,
+        position: s.position,
+        pitch: s.pitch,
+        yaw: s.yaw,
+        game_type: s.game_mode,
+        build_platform: s.client.device_os as i32,
+    })
+}
+
+/// セッションに溜まった出来事を処理して、配るパケットを積む。
+pub fn process(
+    sessions: &mut HashMap<ConnId, Session>,
+    shared: &super::session::Shared,
+    tick: u64,
+    out: &mut Outbox,
+    ents: &mut super::entities::Entities,
+    rng: &mut super::items::Rng,
+) {
+    for s in sessions.values_mut() {
+        s.tick = tick;
+    }
+    // スクリプトの before イベントが読むワールドの入口（src/script/events.rs）
+    crate::script::events::frame(sessions, shared, out, ents, rng, tick);
+    // 予約したボタン・燃えているかまど・開いている入れ物だけ進める
+    for d in crate::game::dim::all() {
+        let _dim = super::dim::enter(d);
+        super::blocks::tick(sessions, shared, tick, out);
+        if shared.worlds.is_empty() {
+            break;
+        }
+    }
+    let ids: Vec<ConnId> = sessions.keys().copied().collect();
+    let t_all = std::time::Instant::now();
+    let mut cost: Vec<(&'static str, f32, u32)> = vec![];
+    for id in ids {
+        let events = std::mem::take(&mut sessions.get_mut(&id).unwrap().events);
+        for ev in events {
+            let t_ev = std::time::Instant::now();
+            let ev_name = ev.name();
+            let _cost = CostGuard { t: t_ev, name: ev_name, cost: &mut cost as *mut _ };
+            let me = &sessions[&id];
+            // この人の次元で処理する（ワールド・近くへ配るもの。src/game/dim.rs）
+            let _dim = super::dim::enter(me.dim);
+            match ev {
+                Event::Joined => {
+                    // スクリプト（playerJoin・playerSpawn。src/script）
+                    crate::script::on_join(me);
+                    crate::script::events::bind_conn(id, me.runtime_id);
+                    // 自分を全員（自分も含む）の一覧へ。ほかの人を自分へ。
+                    let my_list = list_pk(me).clone();
+                    let my_add = add_player_pk(me);
+                    let join_msg = pk::text_translate("§e%multiplayer.player.joined", &[me.identity.display_name.as_str()]);
+                    for (&other, o) in sessions.iter() {
+                        if o.state != State::InGame {
+                            continue;
+                        }
+                        out.push(other, &my_list);
+                        // 本人には出さない（BDS 1.26.66.1 も本人へは送らない。12/8 ロビー 3 人で確認）
+                        if !me.resumed && other != id {
+                            out.push(other, &join_msg);
+                        }
+                        // 体を見せ合うのは同じ次元の人だけ
+                        if other != id && o.dim == me.dim {
+                            // 入れ替えのあと: 相手の画面には前の自分が残っているので、消してから出し直す
+                            if me.resumed || o.resumed {
+                                out.push(other, pk::remove_actor(me.runtime_id as i64));
+                            }
+                            out.push(other, &my_add);
+                            // まだ「入った」を配っていない人（同じ回に入った・引き継いだ人）は、その人の番で送られる
+                            if !o.announced {
+                                continue;
+                            }
+                            out.push(id, list_pk(o));
+                            if me.resumed {
+                                out.push(id, pk::remove_actor(o.runtime_id as i64));
+                            }
+                            out.push(id, add_player_pk(o));
+                            for p in inv::equipment_all(o.runtime_id, &o.inv, &shared.tables) {
+                                out.push(id, p);
+                            }
+                            // 眠っている人は眠っている姿で（AddPlayer の状態は既定のまま）
+                            if o.body.sleeping.is_some() {
+                                out.push(id, pk::set_actor_data_player_meta(o.runtime_id, 0, &o.body.meta()));
+                            }
+                        }
+                    }
+                    for p in inv::equipment_all(me.runtime_id, &me.inv, &shared.tables) {
+                        out.broadcast(sessions, &p, Some(id));
+                    }
+                    ents.show_all(shared, id, out);
+                    super::commands::on_join(sessions, shared, id, out);
+                    if let Some(me) = sessions.get_mut(&id) {
+                        me.announced = true;
+                    }
+                }
+                Event::Moved => {
+                    // 毎回配るのは、この人のいるチャンクを持っている（見えている）人だけ。遠くの人へは下で 1 秒に 1 回
+                    let p = pk::move_player(me.runtime_id, [me.position[0], me.position[1], me.position[2]], me.pitch, me.yaw, me.head_yaw, true, tick);
+                    let (cx, cz) = ((me.position[0].floor() as i32) >> 4, (me.position[2].floor() as i32) >> 4);
+                    for (&other, o) in sessions.iter() {
+                        if other != id && o.state == State::InGame && o.wants_chunk_in(me.dim, cx, cz) {
+                            out.push(other, &p);
+                        }
+                    }
+                }
+                Event::SetBlock(p, rid) => {
+                    // 元に戻すだけ（u32::MAX - 1）か、そのまま置く
+                    let Some(w) = shared.world() else { continue };
+                    if rid != u32::MAX - 1 && may_edit(me, shared, p) {
+                        let rid = if rid == u32::MAX { shared.air } else { rid };
+                        if w.set_block(p, rid, &shared.blocks, shared.air, shared.fallback_block) {
+                            let now = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                            out.broadcast(sessions, &pk::update_block(p, now), None);
+                            continue;
+                        }
+                    }
+                    let now = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    out.push(id, pk::update_block(p, now));
+                }
+                Event::Block(ev) => {
+                    // スクリプト: playerInteractWithBlock（before で止める・after）。置くときの playerPlaceBlock は blocks/mod.rs
+                    let mut after_use = None;
+                    if let super::blocks::BlockEv::UseOn { pos, face, click, slot, first, .. } = &ev {
+                        if crate::script::events::interact_block_before(me, shared, *pos, *face, *click, *first) {
+                            super::blocks::revert_use(shared, out, id, *pos, *face);
+                            if let Some(slot) = *slot {
+                                sessions.get_mut(&id).unwrap().resend_slot(slot as usize);
+                            }
+                            continue;
+                        }
+                        if crate::script::events::wants_any(&[crate::script::events::k::IWB, crate::script::events::k::USE_ON_START, crate::script::events::k::USE_ON_STOP]) {
+                            after_use = Some((*pos, *face, *click, me.inv.held().cloned(), *first));
+                        }
+                    }
+                    let _ = super::blocks::take_unused();
+                    super::blocks::handle(sessions, shared, id, ev, out, ents, rng);
+                    let unused = super::blocks::take_unused();
+                    if let Some((pos, face, click, before, first)) = after_use.filter(|_| !unused) {
+                        crate::script::events::interacted_block(&sessions[&id], shared, pos, face, click, before.as_ref(), first);
+                    }
+                }
+                Event::CommandBlock(u) => {
+                    super::command_block::update(sessions, shared, id, u, out, tick);
+                }
+                Event::StructureBlock(u) => {
+                    let mut w = super::commands::W { sessions, shared, ents, out, rng, tick, depth: 0, ran: 0 };
+                    super::structure_block::update(&mut w, id, *u);
+                }
+                Event::StructureTemplate(q) => {
+                    let mut w = super::commands::W { sessions, shared, ents, out, rng, tick, depth: 0, ran: 0 };
+                    super::structure_block::template_request(&mut w, id, *q);
+                }
+                Event::Break(p) => {
+                    let Some(w) = shared.world() else { continue };
+                    let old = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    // 額縁: 物が入っていれば物だけ落とす（額縁は残す）。叩き落としたすぐあとの「壊す」でも残す
+                    if super::blocks::is_frame_rid(shared, old) {
+                        let recent = me.body.frame_pop.is_some_and(|(q, t)| q == p && me.body.age < t + 6);
+                        if recent || super::blocks::frame_punch(sessions, shared, id, p, out, ents, rng) {
+                            super::blocks::resend_frame(shared, p, out, id);
+                            continue;
+                        }
+                    }
+                    let me = &sessions[&id];
+                    // スクリプトの beforeEvents.playerBreakBlock（止めたら元に戻す。src/script/events.rs）
+                    if old != shared.air && crate::script::events::break_before(me, shared, p, old) {
+                        out.push(id, pk::update_block(p, old));
+                        continue;
+                    }
+                    let held_before = crate::script::events::wants(crate::script::events::k::BREAK).then(|| me.inv.held().cloned()).flatten();
+                    let hard = shared.tables.blocks.get(&old).map(|b| b.hardness).unwrap_or(0.0);
+                    // 水の中の植物（昆布・海草）を壊したら水が残る
+                    let left = match shared.blocks.by_hash(old).map(|b| b.name.as_str()) {
+                        Some("minecraft:kelp" | "minecraft:seagrass") => super::blocks::state::of(&shared.blocks, "minecraft:water", &[("liquid_depth", super::blocks::state::V::I(0))]).unwrap_or(shared.air),
+                        _ => shared.air,
+                    };
+                    // 岩盤など壊せない物はクリエイティブだけ
+                    let ok = old != shared.air
+                        && may_edit(me, shared, p)
+                        && (me.game_mode == 1 || hard >= 0.0)
+                        && w.set_block(p, left, &shared.blocks, shared.air, shared.fallback_block);
+                    let now = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    if !ok {
+                        if std::env::var_os("KARO_DEBUG").is_some() {
+                            eprintln!("壊せない: {:?} {} mode={} hard={hard} pos={:?} hp={} perm={:?} denied={}", p, shared.blocks.by_hash(old).map(|b| b.name.as_str()).unwrap_or("?"), me.game_mode, me.position, me.health, me.permission, denied(me, shared, p));
+                        }
+                        out.push(id, pk::update_block(p, now));
+                        continue;
+                    }
+                    out.broadcast(sessions, &pk::update_block(p, now), None);
+                    // ひびを消し、壊れる音と粒（LevelEvent 2001 = 壊れる粒、data はブロック）。壊した本人にも送る
+                    out.broadcast(sessions, &pk::level_event(3601, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], 0), None);
+                    out.broadcast(sessions, &pk::level_event(2001, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], old as i32), None);
+                    let survival = me.game_mode == 0;
+                    let mut drops = vec![];
+                    if survival {
+                        let held = me.inv.held().cloned();
+                        let (d, mut xp) = shared.tables.drops_for(old, held.as_ref(), rng);
+                        drops = d;
+                        // モンスタースポナーは 15〜43（blocks/spawner.rs）
+                        let silk = held.as_ref().and_then(|h| h.nbt.as_ref()).is_some_and(super::items::has_silk_touch);
+                        xp += super::blocks::spawner::break_xp(shared.blocks.by_hash(old).map(|b| b.name.as_str()).unwrap_or(""), silk, rng);
+                        // 経験値のオーブ・掘る疲れ（player.json の exhaustion_values.mine）
+                        if xp > 0 {
+                            ents.orbs.spawn(shared, sessions, out, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], xp, rng);
+                        }
+                        super::survival::exhaust(sessions.get_mut(&id).unwrap(), shared, 0.005);
+                        if std::env::var_os("KARO_DEBUG").is_some() {
+                            eprintln!("壊す: {:?} {} → ドロップ {:?}", p, shared.blocks.by_hash(old).map(|b| b.name.as_str()).unwrap_or("?"), drops.iter().map(|d| (shared.tables.name(d.id).to_string(), d.count)).collect::<Vec<_>>());
+                        }
+                    }
+                    // ブロックエンティティ・もう片方・支えの無くなったもの（src/game/blocks）
+                    super::blocks::broken(sessions, shared, p, old, survival, &mut drops, out, ents, rng);
+                    for d in drops {
+                        let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+                        let pos = [p[0] as f32 + 0.25 + rng.f32() * 0.5, p[1] as f32 + 0.25 + rng.f32() * 0.5, p[2] as f32 + 0.25 + rng.f32() * 0.5];
+                        ents.spawn_item(shared, sessions, out, d, pos, v, 10);
+                    }
+                    if survival {
+                        // 道具の耐久を減らす
+                        wear_held(sessions.get_mut(&id).unwrap(), shared, out, id);
+                    }
+                    crate::script::events::broke(&sessions[&id], shared, p, old, held_before.as_ref());
+                }
+                Event::Drop(stacks) => {
+                    let (pos, yaw, pitch) = (me.position, me.yaw, me.pitch);
+                    let (ry, rp) = (yaw.to_radians(), pitch.to_radians());
+                    let dir = [-ry.sin() * rp.cos(), -rp.sin(), ry.cos() * rp.cos()];
+                    let mut made = vec![];
+                    for st in stacks {
+                        let v = [dir[0] * 0.3, dir[1] * 0.3 + 0.1, dir[2] * 0.3];
+                        let n0 = ents.items.len();
+                        ents.spawn_item(shared, sessions, out, st, [pos[0], pos[1] - 0.3, pos[2]], v, 40);
+                        // 出した物（番号は増えるだけなので、いちばん大きいもの）
+                        if ents.items.len() > n0 {
+                            if let Some(&r) = ents.items.keys().max() {
+                                made.push(r);
+                            }
+                        }
+                    }
+                    crate::script::events::dropped(&sessions[&id], sessions, ents, &made);
+                }
+                Event::Hurt => {
+                    out.broadcast(sessions, &pk::actor_event(me.runtime_id, 2, me.body.hurt_cause), None);
+                }
+                Event::Died(death) => {
+                    crate::script::events::player_died(me, death.key);
+                    let name = me.identity.display_name.clone();
+                    let pos = death.pos;
+                    // 死んだ本人にも送る（BDS 1.26.66 は本人にも ActorEvent 3 を送る。12/8 gt-join earthplay の k1 で撮った）
+                    out.broadcast(sessions, &pk::actor_event(me.runtime_id, 3, 0), None);
+                    // showdeathmessages が切ってあれば出さない
+                    if shared.body.gamerules.bool("showdeathmessages") {
+                        let msg = match &death.killer {
+                            Some(k) => pk::text_translate(death.key, &[&name, k]),
+                            None => pk::text_translate(death.key, &[&name]),
+                        };
+                        out.broadcast_all(sessions, &msg, None);
+                    }
+                    eprintln!("死亡: {name} ({} {:?}) 経験値 {}", death.key, death.killer, death.xp);
+                    if death.xp > 0 {
+                        ents.orbs.spawn(shared, sessions, out, [pos[0], pos[1] - 1.3, pos[2]], death.xp, rng);
+                    }
+                    for d in death.drops {
+                        let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+                        ents.spawn_item(shared, sessions, out, d, [pos[0], pos[1] - 1.3, pos[2]], v, 40);
+                    }
+                    // 死んだときに起きる効果（風の力・機織り・滲み出し）は次のモブの tick で
+                    if !death.fx.is_empty() {
+                        ents.mobs.bursts.push(super::mobs::effect_fx::Burst { pos: [pos[0], pos[1] - 1.62, pos[2]], dim: me.dim, fx: death.fx });
+                    }
+                    let me = sessions.get_mut(&id).unwrap();
+                    me.send_inventory(shared);
+                    let eq = inv::mob_equipment(me.runtime_id, &None, me.inv.held_slot, 0, &shared.tables);
+                    out.broadcast(sessions, &eq, Some(id));
+                }
+                Event::BeaconPay(p, a, b) => {
+                    super::beacon::pay(shared, sessions, p, a, b, out);
+                }
+                Event::Respawned => {
+                    crate::script::on_respawn(me);
+                    // 倒れた姿を消して、出し直す
+                    let rm = pk::remove_actor(me.runtime_id as i64);
+                    let add = add_player_pk(me);
+                    for (&other, o) in sessions.iter() {
+                        if other != id && o.state == State::InGame && o.dim == me.dim {
+                            out.push(other, rm.clone());
+                            out.push(other, add.clone());
+                        }
+                    }
+                }
+                Event::Attack(target, click) => {
+                    // 読み込み画面が開いている間は殴れない（BDS と同じ）
+                    if sessions.get(&id).is_some_and(|s| s.join_loading()) {
+                        continue;
+                    }
+                    // チート対策: 自分を殴る・届かない・連打・キルオーラ（src/game/anticheat/combat.rs）
+                    if !crate::game::anticheat::combat::check_attack(sessions, shared, ents, id, target) {
+                        continue;
+                    }
+                    // スクリプト: beforeEvents.playerItemAttackEntity（止める）・afterEvents.entityHitEntity・傷の相手（src/script/events.rs）
+                    if crate::script::active() && crate::script::events::attack(sessions, shared, ents, id, target) {
+                        continue;
+                    }
+                    if super::mobs::arrows::punch(ents, sessions, shared, id, target, out) {
+                        // 飛び道具を殴った（跳ね返す・止める・壊す）
+                    } else if ents.mobs.has(target) {
+                        super::mobs::player_attack(ents, sessions, shared, id, target, click, out, rng);
+                    } else {
+                        super::combat::attack(sessions, shared, id, target, out);
+                    }
+                    crate::script::events::clear_damager();
+                }
+                Event::EnderEye => {
+                    super::mobs::eye::throw(ents, sessions, shared, id, out, rng);
+                }
+                Event::Throw(kind) => {
+                    super::mobs::thrown::throw(ents, sessions, shared, id, kind, out);
+                }
+                Event::Fish => {
+                    super::mobs::fishing::use_rod(ents, sessions, shared, id, out, rng);
+                }
+                Event::FramePunch(p) => {
+                    super::blocks::frame_punch(sessions, shared, id, p, out, ents, rng);
+                }
+                Event::PingResult(to, ms) => {
+                    let name = me.identity.display_name.clone();
+                    let col = if ms < 80.0 { "§a" } else if ms < 200.0 { "§e" } else { "§c" };
+                    out.push(to, pk::text_raw(&format!("§7ping§r {name}: {col}{ms:.0} ms")));
+                }
+                Event::Crack(p, start) => {
+                    let c = [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5];
+                    if !start {
+                        out.broadcast(sessions, &pk::level_event(3601, c, 0), None);
+                        continue;
+                    }
+                    let Some(w) = shared.world() else { continue };
+                    let b = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    let ticks = break_ticks(me, shared, b);
+                    if ticks > 0.0 {
+                        out.broadcast(sessions, &pk::level_event(3600, c, (65535.0 / ticks) as i32), None);
+                    }
+                }
+                Event::PickBlock(p, nbt) => {
+                    super::pick::block(sessions, shared, id, p, nbt, out);
+                }
+                Event::PickEntity(rid, _nbt) => {
+                    super::pick::entity(sessions, shared, ents, id, rid, out);
+                }
+                Event::Shoot(power) => {
+                    super::mobs::player_shoot(ents, sessions, shared, id, power, out, rng);
+                }
+                Event::BpShoot(def, mult) => {
+                    super::mobs::custom_ai::player_launch(ents, sessions, shared, id, &def, mult, out);
+                }
+                Event::CrossbowShoot => {
+                    super::mobs::arrows::crossbow_shoot(ents, sessions, shared, id, out, rng);
+                }
+                Event::ThrowTrident => {
+                    super::mobs::arrows::throw_trident(ents, sessions, shared, id, out);
+                }
+                Event::Firework(at, tag) => match at {
+                    Some(p) => super::mobs::firework::use_on_block(ents, sessions, shared, id, p, tag, out, rng),
+                    None => {
+                        let p = me.position;
+                        super::mobs::firework::launch(ents, sessions, shared, Some(id), p, [0.0; 3], tag, false, Some(id), out, rng);
+                    }
+                },
+                Event::Interact(target, click) => {
+                    // スクリプト: playerInteractWithEntity（before で止める・after）
+                    let held_before = crate::script::events::wants(crate::script::events::k::IWE).then(|| me.inv.held().cloned()).flatten();
+                    if crate::script::active() && crate::script::events::interact_entity(sessions, shared, ents, id, target) {
+                        continue;
+                    }
+                    super::mobs::player_interact(ents, sessions, shared, id, target, click, out, rng);
+                    crate::script::events::interacted_entity(sessions, shared, ents, id, target, held_before.as_ref());
+                }
+                Event::UseAir => {
+                    // スクリプトが itemUse を見ているとき（session.rs が回す）: before で止められる・after を積む
+                    if crate::script::events::use_before(me, shared) {
+                        eprintln!("script: {} の使う（{}）をアドオンの beforeEvents.itemUse が止めた", me.identity.display_name, me.inv.held().map(|h| shared.tables.name(h.id)).unwrap_or("?"));
+                        let slot = me.inv.held_slot as usize;
+                        sessions.get_mut(&id).unwrap().resend_slot(slot);
+                        continue;
+                    }
+                    crate::script::events::used(me, shared);
+                    super::survival::click_air(sessions.get_mut(&id).unwrap(), shared);
+                }
+                Event::Traded(villager, done) => {
+                    super::mobs::traded(ents, sessions, shared, id, villager, &done, out, rng);
+                }
+                Event::Dismount => {
+                    super::mobs::ride::dismount(ents, sessions, id, out);
+                }
+                Event::Trample(p, fall) => {
+                    // 畑に落ちた: Java と同じく「落ちた高さ − 0.5」の確率で土に。スクリプトが karo.beforeEvents.farmlandTrample で止めたら残す
+                    let Some(w) = shared.world() else { continue };
+                    let cur = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    if shared.blocks.by_hash(cur).is_none_or(|b| b.name != "minecraft:farmland") || rng.f32() >= fall - 0.5 {
+                        continue;
+                    }
+                    if crate::script::kevents::trample_before(me, shared, p, fall, cur) {
+                        continue;
+                    }
+                    let Some(dirt) = shared.blocks.default_of("minecraft:dirt").map(|b| b.network_hash) else { continue };
+                    if w.set_block(p, dirt, &shared.blocks, shared.air, shared.fallback_block) {
+                        out.broadcast(sessions, &pk::update_block(p, dirt), None);
+                    }
+                }
+                Event::EntityInv(closed) => {
+                    super::mobs::ride::inventory_changed(ents, sessions, shared, id, closed, out);
+                }
+                Event::VehicleMove(rid, pos, yaw) => {
+                    // チート対策: 乗り物の瞬間移動（1 回に 10 ブロック以上）は受け取らず、元の位置を送り直す
+                    if let Some(m) = ents.mobs.list.get(&rid) {
+                        let d = crate::game::anticheat::dist3(m.pos, pos);
+                        let c = crate::game::anticheat::cfg();
+                        if d > 10.0 && c.movement.on() {
+                            let at = m.pos;
+                            let s = sessions.get_mut(&id).unwrap();
+                            crate::game::anticheat::flag(s, "乗り物の瞬間移動", format_args!("{d:.1} ブロック"));
+                            if c.movement.enforce() {
+                                out.push(id, crate::proto::packets_cmd::move_actor_absolute(rid, at, 2));
+                                continue;
+                            }
+                        }
+                    }
+                    super::mobs::ride::client_move(ents, sessions, id, rid, pos, yaw, out);
+                }
+                Event::Equipment => {
+                    for p in inv::equipment_all(me.runtime_id, &me.inv, &shared.tables) {
+                        out.broadcast(sessions, &p, Some(id));
+                    }
+                }
+                Event::Broadcast(p) => {
+                    for (&other, o) in sessions.iter() {
+                        if o.state == State::InGame && o.dim == me.dim {
+                            out.push(other, &p);
+                        }
+                    }
+                }
+                Event::Command(line, origin) => {
+                    super::commands::execute(sessions, shared, id, &line, &origin, out, ents, rng, tick);
+                }
+                Event::SetTime(t) => {
+                    shared.time.store(t as i64, std::sync::atomic::Ordering::Relaxed);
+                    let p = pk::set_time(t);
+                    for (&other, o) in sessions.iter() {
+                        if o.state == State::InGame {
+                            out.push(other, &p);
+                        }
+                    }
+                }
+                Event::DimChanged(old) => {
+                    // 乗っていたら、その場に乗り物を残して降りる（降りる位置へは飛ばさない）
+                    if let Some((rid, _, _)) = sessions.get_mut(&id).and_then(|s| s.body.riding.take()) {
+                        if let Some(m) = ents.mobs.list.get_mut(&rid) {
+                            super::mobs::ride::forget_rider(m, id);
+                        }
+                    }
+                    let me = &sessions[&id];
+                    // 前の次元の人から自分を消し、新しい次元の人と見せ合う
+                    let rm_me = pk::remove_actor(me.runtime_id as i64);
+                    let add_me = add_player_pk(me);
+                    let eq_me = inv::equipment_all(me.runtime_id, &me.inv, &shared.tables);
+                    for (&other, o) in sessions.iter() {
+                        if other == id || o.state != State::InGame {
+                            continue;
+                        }
+                        if o.dim == old {
+                            out.push(other, rm_me.clone());
+                            out.push(id, pk::remove_actor(o.runtime_id as i64));
+                        } else if o.dim == me.dim {
+                            out.push(other, add_me.clone());
+                            for p in &eq_me {
+                                out.push(other, &p);
+                            }
+                            out.push(id, add_player_pk(o));
+                            for p in inv::equipment_all(o.runtime_id, &o.inv, &shared.tables) {
+                                out.push(id, p);
+                            }
+                        }
+                    }
+                    ents.dim_changed(shared, id, old, me.dim, out);
+                    crate::script::events::dim_changed(me, old);
+                }
+                Event::Chat(msg) => {
+                    // スクリプトが動いていれば、beforeEvents.chatSend を通してから配る（src/script）
+                    if crate::script::on_chat(me, &msg) {
+                        continue;
+                    }
+                    eprintln!("chat: <{}> {}", me.identity.display_name, msg);
+                    let p = pk::text_chat(&me.identity.display_name, &msg, &me.identity.xuid);
+                    for (&other, o) in sessions.iter() {
+                        if o.state == State::InGame {
+                            out.push(other, &p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    send_far_moves(sessions, tick, out);
+    if tick % 5 == 0 {
+        reshow_entering(sessions, shared, out);
+    }
+    let total = t_all.elapsed().as_secs_f32() * 1000.0;
+    if total >= 10.0 {
+        cost.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let top: Vec<String> = cost.iter().take(5).map(|(n, ms, c)| format!("{n} {ms:.1}ms×{c}")).collect();
+        eprintln!("プレイヤーの出来事が重い: {total:.1} ms（{}）", top.join("・"));
+    }
+}
+
+/// 抜けた人を全員から消す。
+pub fn left(sessions: &HashMap<ConnId, Session>, gone: &Session, out: &mut Outbox) {
+    if gone.state != State::InGame {
+        return;
+    }
+    let rm = pk::remove_actor(gone.runtime_id as i64);
+    let rl = pk::player_list_remove(&[gone.uuid]);
+    let msg = pk::text_translate("§e%multiplayer.player.left", &[gone.identity.display_name.as_str()]);
+    for (&other, o) in sessions.iter() {
+        if o.state == State::InGame {
+            out.push(other, rm.clone());
+            out.push(other, rl.clone());
+            out.push(other, msg.clone());
+        }
+    }
+}
+
+/// 変えてよいか（権限・ゲームモード・届く距離・拒否/許可ブロック）。
+pub(crate) fn may_edit(me: &Session, shared: &super::session::Shared, p: [i32; 3]) -> bool {
+    let d2: f32 = (0..3).map(|i| (p[i] as f32 + 0.5 - me.position[i]).powi(2)).sum();
+    me.permission != crate::config::Permission::Visitor && matches!(me.game_mode, 0 | 1) && d2 <= 14.0 * 14.0 && (me.game_mode == 1 || me.health > 0.0) && !denied(me, shared, p)
+}
+
+/// 拒否ブロック（deny）の上の列か。下へ見て、先に見つかったのが deny なら不可・allow なら可（BDS と同じ）。
+/// オペレーターのクリエイティブは対象外。
+fn denied(me: &Session, shared: &super::session::Shared, p: [i32; 3]) -> bool {
+    if me.game_mode == 1 && me.permission == crate::config::Permission::Operator {
+        return false;
+    }
+    let Some(w) = shared.world() else { return false };
+    let (Some(deny), Some(allow)) = (shared.blocks.default_of("minecraft:deny").map(|b| b.network_hash), shared.blocks.default_of("minecraft:allow").map(|b| b.network_hash)) else { return false };
+    let mut y = p[1];
+    while y >= -64 {
+        let r = w.block_at([p[0], y, p[2]], &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+        if r == deny {
+            if std::env::var_os("KARO_DEBUG").is_some() {
+                eprintln!("拒否: y={y} r={r} deny={deny} allow={allow} fallback={} air={} name={:?}", shared.fallback_block, shared.air, shared.blocks.by_hash(r).map(|b| &b.name));
+            }
+            return true;
+        }
+        if r == allow {
+            return false;
+        }
+        y -= 1;
+    }
+    false
+}
+
+/// 置くブロックにプレイヤーが重なるか（当たり判定のあるブロックだけ）。
+pub(crate) fn player_inside(sessions: &HashMap<ConnId, Session>, p: [i32; 3], rid: u32, shared: &super::session::Shared) -> bool {
+    let boxes = shared.tables.boxes(rid, shared.air);
+    sessions.values().filter(|s| s.state == State::InGame && s.game_mode != 6).any(|s| {
+        let (x, y, z) = (s.position[0], s.position[1] - 1.62, s.position[2]);
+        boxes.iter().any(|b| {
+            let (bx0, by0, bz0) = (p[0] as f32 + b[0], p[1] as f32 + b[1], p[2] as f32 + b[2]);
+            let (bx1, by1, bz1) = (p[0] as f32 + b[3], p[1] as f32 + b[4], p[2] as f32 + b[5]);
+            x + 0.3 > bx0 && x - 0.3 < bx1 && y + 1.8 > by0 && y < by1 && z + 0.3 > bz0 && z - 0.3 < bz1
+        })
+    })
+}
+
+/// 手に持つ道具の耐久を 1 減らす（NBT の Damage）。壊れたら消す。
+pub(crate) fn wear_held(me: &mut Session, shared: &super::session::Shared, out: &mut Outbox, id: ConnId) {
+    let slot = me.inv.held_slot as usize;
+    let Some(h) = me.inv.main[slot].clone() else { return };
+    let Some(info) = shared.tables.info(h.id) else { return };
+    if info.durability <= 0 || info.tool.is_none() {
+        return;
+    }
+    let mut h = h;
+    let mut tag = h.nbt.clone().unwrap_or_default();
+    let dmg = tag.int("Damage").unwrap_or(0) as i32 + 1;
+    let next = if dmg >= info.durability {
+        None
+    } else {
+        tag.insert("Damage", crate::proto::nbt::Value::Int(dmg));
+        h.nbt = Some(tag);
+        Some(h)
+    };
+    me.inv.set(inv::Inv::Main, slot, next);
+    let sl = me.inv.main[slot].clone();
+    out.push(id, inv::inventory_slot(0, slot as u32, &sl, &shared.tables));
+}
+
+/// 壊れるまでの tick（硬さ・道具・効率・採掘速度上昇/低下）
+pub(crate) fn break_ticks(me: &Session, shared: &super::session::Shared, block: u32) -> f32 {
+    let t = &shared.tables;
+    let Some(p) = t.blocks.get(&block) else { return 0.0 };
+    if p.hardness <= 0.0 {
+        return 0.0;
+    }
+    let held = me.inv.held();
+    let tool = held.and_then(|h| t.info(h.id)).and_then(|i| i.tool.clone());
+    let effective = tool.as_ref().is_some_and(|(k, _)| p.effective.iter().any(|e| e == k));
+    let can_harvest = p.harvest.iter().any(|(k, lv)| k == "hand" || tool.as_ref().is_some_and(|(tk, tier)| tk == k && tier >= lv));
+    let mut speed = 1.0f32;
+    // 行動パックのアイテムの digger（destroy_speeds。use_efficiency なら効率も足す）
+    let dig = held.and_then(|h| crate::game::bp::item::get(t.name(h.id))).and_then(|x| {
+        let s = crate::game::bp::item::dig_speed(x, super::blocks::state::name(&shared.blocks, block))?;
+        Some((s, x.dig_eff))
+    });
+    // 独自ブロックの item_specific_speeds（持っているアイテムの名前か道具の種類が合えば、その速さ。効率も足す）
+    let special = if p.item_speeds.is_empty() {
+        None
+    } else {
+        let name = held.map(|h| t.name(h.id)).unwrap_or("");
+        p.item_speeds.iter().find(|(k, _)| k == name || tool.as_ref().is_some_and(|(tk, _)| k.strip_prefix('#').is_some_and(|x| x == tk || x == "tool"))).map(|x| x.1)
+    };
+    if let Some((sp, eff_on)) = dig.filter(|_| special.is_none()) {
+        speed = sp.max(0.0001);
+        let eff = held.map(super::survival::enchantments).unwrap_or_default().iter().find(|e| e.0 == 15).map(|e| e.1).unwrap_or(0);
+        if eff_on && eff > 0 {
+            speed += (eff * eff + 1) as f32;
+        }
+    } else if let Some(sp) = special {
+        speed = sp.max(0.0001);
+        let eff = held.map(super::survival::enchantments).unwrap_or_default().iter().find(|e| e.0 == 15).map(|e| e.1).unwrap_or(0);
+        if eff > 0 {
+            speed += (eff * eff + 1) as f32;
+        }
+    } else if effective {
+        speed = match tool.as_ref().map(|x| x.1).unwrap_or(0) {
+            1 => 2.0,
+            2 => 4.0,
+            3 => 6.0,
+            4 => 8.0,
+            5 => 9.0,
+            6 => 12.0,
+            _ => 1.0,
+        };
+        let eff = held.map(super::survival::enchantments).unwrap_or_default().iter().find(|e| e.0 == 15).map(|e| e.1).unwrap_or(0);
+        if eff > 0 {
+            speed += (eff * eff + 1) as f32;
+        }
+    }
+    let fx = &me.body.effects;
+    // 海の力は採掘速度上昇と同じに効く（強いほう）
+    let haste = fx.level(super::effects::HASTE).max(fx.level(super::effects::CONDUIT_POWER));
+    if haste > 0 {
+        speed *= 1.0 + 0.2 * haste as f32;
+    }
+    let fatigue = fx.level(super::effects::MINING_FATIGUE);
+    if fatigue > 0 {
+        speed *= 0.3f32.powi(fatigue.min(4));
+    }
+    let per = if can_harvest { 1.5 } else { 5.0 };
+    (p.hardness * per * 20.0 / speed).max(1.0)
+}
+
+/// 出来事 1 つの時間を、名前ごとに足す（drop のときに）
+struct CostGuard {
+    t: std::time::Instant,
+    name: &'static str,
+    cost: *mut Vec<(&'static str, f32, u32)>,
+}
+
+impl Drop for CostGuard {
+    fn drop(&mut self) {
+        let ms = self.t.elapsed().as_secs_f32() * 1000.0;
+        // SAFETY: process の中だけで使い、cost はその間ずっと生きている
+        let cost = unsafe { &mut *self.cost };
+        match cost.iter_mut().find(|c| c.0 == self.name) {
+            Some(c) => {
+                c.1 += ms;
+                c.2 += 1;
+            }
+            None => cost.push((self.name, ms, 1)),
+        }
+    }
+}
+
+/// 見える範囲の外から入ってきたプレイヤーを出し直す（消して AddPlayer・持ち物・姿）。
+/// 統合版のクライアントは読み込んでいないチャンクの人を消すので、遠くから歩いて戻った・tp してきた人が見えないままだった
+fn reshow_entering(sessions: &mut HashMap<ConnId, Session>, shared: &super::session::Shared, out: &mut Outbox) {
+    // 12/7: 前は見る人ごとに HashSet（SipHash）を作り直していて、100 人で本体スレッドの約 6%（5 tick ごとに 人数² 回の insert）。
+    // 見えている人の runtime id を並べた Vec（前の回の物を使い回す）にして、並べた同士を突き合わせる
+    let mut players: Vec<(ConnId, u64, i32, i32, i32)> = sessions
+        .iter()
+        .filter(|(_, s)| s.state == State::InGame && s.announced)
+        .map(|(&i, s)| (i, s.runtime_id, s.dim, (s.position[0].floor() as i32) >> 4, (s.position[2].floor() as i32) >> 4))
+        .collect();
+    // runtime id の順に 1 回だけ並べる（絞った now も同じ順になるので、見る人ごとに並べ直さない）
+    players.sort_unstable_by_key(|p| p.1);
+    let mut enter: Vec<ConnId> = vec![];
+    let mut now: Vec<u64> = vec![];
+    for &(v, ..) in &players {
+        enter.clear();
+        let o = sessions.get_mut(&v).unwrap();
+        // 前の回の Vec を使い回す（入った直後は None: 数えるだけ。入ったときに全員を送ってある）
+        let before = o.near_players.take();
+        now.clear();
+        now.extend(players.iter().filter(|p| p.0 != v && p.2 == o.dim && o.wants_chunk_in(p.2, p.3, p.4)).map(|p| p.1));
+        if let Some(b) = &before {
+            // now にあって before に無いもの（どちらも並べてある）
+            let mut j = 0;
+            for &id in &now {
+                while j < b.len() && b[j] < id {
+                    j += 1;
+                }
+                if j >= b.len() || b[j] != id {
+                    if let Ok(k) = players.binary_search_by_key(&id, |p| p.1) {
+                        enter.push(players[k].0);
+                    }
+                }
+            }
+        }
+        let mut keep = before.unwrap_or_default();
+        std::mem::swap(&mut keep, &mut now);
+        o.near_players = Some(keep);
+        for &id in &enter {
+            let me = &sessions[&id];
+            out.push(v, pk::remove_actor(me.runtime_id as i64));
+            out.push(v, add_player_pk(me));
+            for p in inv::equipment_all(me.runtime_id, &me.inv, &shared.tables) {
+                out.push(v, p);
+            }
+            out.push(v, pk::set_actor_data_player_meta(me.runtime_id, 0, &me.body.meta()));
+        }
+    }
+}
+
+/// 遠くの人へ位置を配る（1 人あたり 1 秒に 1 回・止まっていれば送らない）。見えるところまで来たら毎回の分が届く
+fn send_far_moves(sessions: &mut HashMap<ConnId, Session>, tick: u64, out: &mut Outbox) {
+    let due: Vec<ConnId> = sessions
+        .iter()
+        .filter(|(_, s)| s.state == State::InGame && (tick + s.runtime_id) % 20 == 0 && s.far_sent != s.position)
+        .map(|(&i, _)| i)
+        .collect();
+    for id in due {
+        let me = &sessions[&id];
+        let p = pk::move_player(me.runtime_id, me.position, me.pitch, me.yaw, me.head_yaw, true, tick);
+        let (cx, cz) = ((me.position[0].floor() as i32) >> 4, (me.position[2].floor() as i32) >> 4);
+        for (&other, o) in sessions.iter() {
+            if other != id && o.state == State::InGame && o.dim == me.dim && !o.wants_chunk_in(me.dim, cx, cz) {
+                out.push(other, &p);
+            }
+        }
+        let pos = me.position;
+        sessions.get_mut(&id).unwrap().far_sent = pos;
+    }
+}

@@ -1,0 +1,57 @@
+ans close   # チュートリアル
+sleep 12
+cmd /gamerule sendcommandfeedback true
+cmd /scriptevent karo:add 500000
+cmd /tp @s -248 51 -520
+sleep 1
+cmd /fill -272 46 -544 -209 50 -497 stone
+sleep 1
+move -248 51 -520
+sleep 2
+ans raw:["TestLand",false]
+cmd /mc
+sleep 4
+# 国庫へ入れる
+mark
+cmd /deposit 100000
+sleep 2
+look
+mark
+cmd /money
+sleep 1
+look
+# 隣を買う
+mark
+cmd /tp @s -232 51 -520
+move -232 51 -520
+sleep 1
+ans idx:0
+ans idx:0
+cmd /buyc
+sleep 3
+look
+mark
+cmd /checkchunk
+expect command.checkchunk.result.territory
+# 採掘: 職業 miner・ダイヤのつるはし
+ans btn:"miner"
+ans close
+ans close
+cmd /jobs
+sleep 3
+cmd /give @s diamond_pickaxe
+sleep 1
+inv
+hold 0
+sleep 1
+mark
+dig -232 50 -521 10
+dig -233 50 -521 10
+dig -231 50 -521 10
+sleep 2
+look
+inv
+mark
+cmd /money
+sleep 1
+look

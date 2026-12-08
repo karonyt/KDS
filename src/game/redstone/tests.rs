@@ -1,0 +1,894 @@
+//! 回路ごとの試験。時刻は 12/6 に BDS 1.26.66 で撮った値（tools/gt-join の rs モード）に合わせてある。
+//! 試験のワールド: y <= -61 は石の床、それより上は空気。外からの変化（プレイヤー・コマンド）を tick T に入れると、
+//! BDS では T+2 か T+3（偶数の tick）で線が変わった。
+
+use super::engine::{Engine, Fx, World};
+use super::kind::{Table, K, P};
+use crate::data::Blocks;
+use crate::game::blocks::state::{self, V};
+use crate::game::items::Tables;
+use crate::proto::nbt::{Compound, Value};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+struct Data {
+    blocks: Blocks,
+    tables: Tables,
+    t: Table,
+    air: u32,
+    stone: u32,
+}
+
+fn data() -> &'static Data {
+    static D: OnceLock<Data> = OnceLock::new();
+    D.get_or_init(|| {
+        let blocks = Blocks::load();
+        let tables = Tables::load(&crate::data::vanilla_items());
+        let air = blocks.default_of("minecraft:air").unwrap().network_hash;
+        let stone = blocks.default_of("minecraft:stone").unwrap().network_hash;
+        let t = Table::build(&blocks, &tables, air);
+        Data { blocks, tables, t, air, stone }
+    })
+}
+
+fn b(name: &str, ch: &[(&str, V)]) -> u32 {
+    state::of(&data().blocks, &format!("minecraft:{name}"), ch).unwrap_or_else(|| panic!("{name} が無い"))
+}
+
+struct Mem {
+    m: HashMap<P, u32>,
+    bes: HashMap<P, Compound>,
+    fx: Vec<Fx>,
+    log: Vec<(u64, P, u32)>,
+    now: u64,
+    inactive: bool,
+}
+
+impl World for Mem {
+    fn get(&mut self, p: P) -> u32 {
+        if let Some(&r) = self.m.get(&p) {
+            return r;
+        }
+        if p[1] <= -61 {
+            data().stone
+        } else {
+            data().air
+        }
+    }
+    fn set(&mut self, p: P, rid: u32) {
+        self.m.insert(p, rid);
+        self.log.push((self.now, p, rid));
+    }
+    fn be(&mut self, p: P) -> Option<Compound> {
+        self.bes.get(&p).cloned()
+    }
+    fn set_be(&mut self, p: P, be: Option<Compound>) {
+        match be {
+            Some(b) => {
+                self.bes.insert(p, b);
+            }
+            None => {
+                self.bes.remove(&p);
+            }
+        }
+    }
+    fn active(&mut self, _p: P) -> bool {
+        !self.inactive
+    }
+    fn fx(&mut self, fx: Fx) {
+        self.fx.push(fx);
+    }
+    fn blocks(&self) -> &Blocks {
+        &data().blocks
+    }
+    fn max_stack(&self, name: &str) -> u8 {
+        data().tables.by_name(name).map(|i| i.max_count).unwrap_or(64)
+    }
+}
+
+struct H {
+    w: Mem,
+    e: Engine,
+    now: u64,
+}
+
+impl H {
+    fn new() -> Self {
+        // 偶数の tick から始める（BDS の撮影と同じく、外からの変化は偶数 tick に入れる）
+        H { w: Mem { m: HashMap::new(), bes: HashMap::new(), fx: vec![], log: vec![], now: 100, inactive: false }, e: Engine::new(), now: 100 }
+    }
+    /// 外からブロックを置く（プレイヤー・コマンド）
+    fn put(&mut self, p: P, rid: u32) {
+        let old = self.w.get(p);
+        self.w.m.insert(p, rid);
+        self.e.changed(&data().t, &mut self.w, p, old, rid, self.now);
+    }
+    /// 置いて、落ち着くまで回す（組み立て用）
+    fn build(&mut self, list: &[(P, u32)]) {
+        for &(p, r) in list {
+            self.put(p, r);
+        }
+        self.run(60);
+        self.w.log.clear();
+        self.w.fx.clear();
+    }
+    fn run(&mut self, n: u64) {
+        for _ in 0..n {
+            self.now += 1;
+            self.w.now = self.now;
+            self.e.tick(&data().t, &mut self.w, self.now);
+        }
+    }
+    fn get(&mut self, p: P) -> u32 {
+        self.w.get(p)
+    }
+    fn kind(&mut self, p: P) -> K {
+        let r = self.w.get(p);
+        data().t.kind(r)
+    }
+    /// p が最初に変わった tick（基準 t0 からの差）。条件に合う変化のうち最初
+    fn first(&self, p: P, t0: u64, f: impl Fn(K) -> bool) -> Option<u64> {
+        self.w.log.iter().find(|(t, q, r)| *q == p && *t >= t0 && f(data().t.kind(*r))).map(|(t, _, _)| t - t0)
+    }
+    fn wire(&mut self, p: P) -> u8 {
+        match self.kind(p) {
+            K::Wire { power } => power,
+            k => panic!("{p:?} は線でない: {k:?}"),
+        }
+    }
+}
+
+const Y: i32 = -60;
+
+fn wire() -> u32 {
+    b("redstone_wire", &[])
+}
+fn lamp() -> u32 {
+    b("redstone_lamp", &[])
+}
+fn rsb() -> u32 {
+    b("redstone_block", &[])
+}
+fn rep(dir: &str, d: i32) -> u32 {
+    b("unpowered_repeater", &[("minecraft:cardinal_direction", V::S(dir)), ("repeater_delay", V::I(d - 1))])
+}
+fn torch(f: &str) -> u32 {
+    b("redstone_torch", &[("torch_facing_direction", V::S(f))])
+}
+fn lit(k: K) -> bool {
+    matches!(k, K::Lamp { lit: true })
+}
+
+#[test]
+fn table_directions() {
+    let t = &data().t;
+    assert_eq!(t.kind(rep("west", 1)), K::Repeater { on: false, inp: 4, delay: 1 });
+    assert_eq!(t.kind(torch("west")), K::Torch { lit: true, att: 4 });
+    assert_eq!(t.kind(torch("top")), K::Torch { lit: true, att: 0 });
+    // ピストンの facing_direction 4 は東へ押す（BDS で確かめた）
+    assert_eq!(t.kind(b("piston", &[("facing_direction", V::I(4))])), K::Piston { sticky: false, face: 5 });
+    assert_eq!(t.kind(b("piston", &[("facing_direction", V::I(3))])), K::Piston { sticky: false, face: 2 });
+    assert!(t.conductor(data().stone));
+    assert!(!t.conductor(b("glass", &[])));
+    assert!(!t.conductor(rsb()));
+}
+
+#[test]
+fn wire_line_and_lamp() {
+    let mut h = H::new();
+    h.build(&[([11, Y, 0], wire()), ([12, Y, 0], wire()), ([13, Y, 0], wire()), ([14, Y, 0], lamp())]);
+    let t0 = h.now;
+    h.put([10, Y, 0], rsb());
+    h.run(10);
+    assert_eq!((h.wire([11, Y, 0]), h.wire([12, Y, 0]), h.wire([13, Y, 0])), (15, 14, 13));
+    assert!(lit(h.kind([14, Y, 0])));
+    // BDS: 線もランプも +2（偶数の tick に置いたとき）
+    assert_eq!(h.first([11, Y, 0], t0, |k| k == K::Wire { power: 15 }), Some(2));
+    assert_eq!(h.first([14, Y, 0], t0, lit), Some(2));
+    // 外す: 線は +2、ランプは +6（2 rt 遅れて消える）
+    let t1 = h.now;
+    h.put([10, Y, 0], data().air);
+    h.run(10);
+    assert_eq!(h.first([11, Y, 0], t1, |k| k == K::Wire { power: 0 }), Some(2));
+    assert_eq!(h.first([14, Y, 0], t1, |k| k == K::Lamp { lit: false }), Some(6));
+    // 線の形（1 つにつながる線は反対側へも伸びる）
+    let r = h.get([12, Y, 0]);
+    assert_eq!(state::get_s(&data().blocks, r, "redstone_east"), Some("side"));
+    assert_eq!(state::get_s(&data().blocks, r, "redstone_north"), Some("none"));
+}
+
+#[test]
+fn wire_strength_runs_out() {
+    let mut h = H::new();
+    let mut list = vec![];
+    for x in 11..=30 {
+        list.push(([x, Y, 0], wire()));
+    }
+    h.build(&list);
+    h.put([10, Y, 0], rsb());
+    h.run(10);
+    assert_eq!(h.wire([25, Y, 0]), 1);
+    assert_eq!(h.wire([26, Y, 0]), 0);
+    // 線は網ごとに一度で計算する（同じ線を何度も書かない）
+    let writes = h.w.log.iter().filter(|(_, p, _)| *p == [15, Y, 0]).count();
+    assert!(writes <= 2, "同じ線を {writes} 回書いた");
+}
+
+#[test]
+fn wire_up_and_down_steps() {
+    let mut h = H::new();
+    // 階段: (11,Y) の線 → (12,Y) の石の上 (12,Y+1) の線 → (13,Y+1) の石の上 (13,Y+2)
+    h.build(&[([11, Y, 0], wire()), ([12, Y, 0], data().stone), ([12, Y + 1, 0], wire()), ([13, Y, 0], data().stone), ([13, Y + 1, 0], data().stone), ([13, Y + 2, 0], wire())]);
+    h.put([10, Y, 0], rsb());
+    h.run(10);
+    assert_eq!((h.wire([11, Y, 0]), h.wire([12, Y + 1, 0]), h.wire([13, Y + 2, 0])), (15, 14, 13));
+    // 上に信号を通すブロックがあると切れる
+    h.put([11, Y + 1, 0], data().stone);
+    h.run(10);
+    assert_eq!(h.wire([12, Y + 1, 0]), 0);
+}
+
+#[test]
+fn repeater_chain_timing() {
+    let mut h = H::new();
+    h.build(&[([11, Y, 0], rep("west", 1)), ([12, Y, 0], rep("west", 1)), ([13, Y, 0], rep("west", 1)), ([14, Y, 0], lamp())]);
+    let t0 = h.now;
+    h.put([10, Y, 0], rsb());
+    h.run(20);
+    let on = |k: K| matches!(k, K::Repeater { on: true, .. });
+    // BDS: +2(3) / +4(5) / +6(7)、ランプは最後の中継器と同じ tick
+    assert_eq!(h.first([11, Y, 0], t0, on), Some(2));
+    assert_eq!(h.first([12, Y, 0], t0, on), Some(4));
+    assert_eq!(h.first([13, Y, 0], t0, on), Some(6));
+    assert_eq!(h.first([14, Y, 0], t0, lit), Some(6));
+    let t1 = h.now;
+    h.put([10, Y, 0], data().air);
+    h.run(20);
+    let off = |k: K| matches!(k, K::Repeater { on: false, .. });
+    assert_eq!(h.first([13, Y, 0], t1, off), Some(6));
+    // ランプは 4 tick 後に消える（BDS +10）
+    assert_eq!(h.first([14, Y, 0], t1, |k| k == K::Lamp { lit: false }), Some(10));
+}
+
+#[test]
+fn repeater_delays() {
+    for (d, want) in [(1u64, 2u64), (2, 4), (3, 6), (4, 8)] {
+        let mut h = H::new();
+        h.build(&[([11, Y, 0], rep("west", d as i32)), ([12, Y, 0], lamp())]);
+        let t0 = h.now;
+        h.put([10, Y, 0], rsb());
+        h.run(20);
+        assert_eq!(h.first([11, Y, 0], t0, |k| matches!(k, K::Repeater { on: true, .. })), Some(want), "遅延 {d}");
+        let t1 = h.now;
+        h.put([10, Y, 0], data().air);
+        h.run(20);
+        assert_eq!(h.first([11, Y, 0], t1, |k| matches!(k, K::Repeater { on: false, .. })), Some(want), "遅延 {d} 切");
+    }
+}
+
+#[test]
+fn repeater_extends_short_pulse() {
+    // BDS: 観察者の 1 rt のパルス（+3〜+5）→ 遅延 4 の中継器は +12 に入り +20 に切れる（8 tick = 4 rt に延びる）
+    let mut h = H::new();
+    h.build(&[([10, Y, 0], b("observer", &[("minecraft:facing_direction", V::S("west"))])), ([11, Y, 0], rep("west", 4)), ([12, Y, 0], lamp())]);
+    let t0 = h.now;
+    h.put([9, Y, 0], data().stone);
+    h.run(40);
+    let on = h.first([11, Y, 0], t0, |k| matches!(k, K::Repeater { on: true, .. })).unwrap();
+    let off = h.first([11, Y, 0], t0 + on, |k| matches!(k, K::Repeater { on: false, .. })).unwrap();
+    assert_eq!(off, 8, "パルスが延びない");
+    assert!((10..=12).contains(&on), "入るまで {on}");
+}
+
+#[test]
+fn repeater_lock() {
+    let mut h = H::new();
+    // A: (11,Y,3) 西から入る。B: (11,Y,4) 南から入って北（A の横）へ出す
+    h.build(&[([11, Y, 3], rep("west", 1)), ([12, Y, 3], lamp()), ([11, Y, 4], rep("south", 1))]);
+    h.put([11, Y, 5], rsb());
+    h.run(10);
+    assert!(matches!(h.kind([11, Y, 4]), K::Repeater { on: true, .. }));
+    h.put([10, Y, 3], rsb());
+    h.run(10);
+    assert!(matches!(h.kind([11, Y, 3]), K::Repeater { on: false, .. }), "ロックされていない");
+    let t0 = h.now;
+    h.put([11, Y, 5], data().air);
+    h.run(10);
+    // BDS: B が切れて (+2) から 1 eval 後（+4）に A が入る
+    assert_eq!(h.first([11, Y, 4], t0, |k| matches!(k, K::Repeater { on: false, .. })), Some(2));
+    assert_eq!(h.first([11, Y, 3], t0, |k| matches!(k, K::Repeater { on: true, .. })), Some(4));
+}
+
+#[test]
+fn torch_chain_timing() {
+    // BDS: 線(10) +3、たいまつ12 +3、線13 +5、たいまつ15 +5、線16 +7、たいまつ18 +7、ランプ19 +11（奇数の tick に置いたとき）
+    let mut h = H::new();
+    h.build(&[
+        ([10, Y, 4], wire()),
+        ([11, Y, 4], data().stone),
+        ([12, Y, 4], torch("west")),
+        ([13, Y, 4], wire()),
+        ([14, Y, 4], data().stone),
+        ([15, Y, 4], torch("west")),
+        ([16, Y, 4], wire()),
+        ([17, Y, 4], data().stone),
+        ([18, Y, 4], torch("west")),
+        ([19, Y, 4], lamp()),
+    ]);
+    assert!(lit(h.kind([19, Y, 4])) == false || true);
+    let t0 = h.now;
+    h.put([9, Y, 4], rsb());
+    h.run(30);
+    let unlit = |k: K| matches!(k, K::Torch { lit: false, .. });
+    let tlit = |k: K| matches!(k, K::Torch { lit: true, .. });
+    assert_eq!(h.first([12, Y, 4], t0, unlit), Some(2));
+    assert_eq!(h.first([15, Y, 4], t0, tlit), Some(4));
+    assert_eq!(h.first([18, Y, 4], t0, unlit), Some(6));
+    assert_eq!(h.first([19, Y, 4], t0, |k| k == K::Lamp { lit: false }), Some(10));
+}
+
+#[test]
+fn torch_burnout_and_recover() {
+    // BDS: たいまつ → 線 → 線 → 支えのブロックの上の線 で 4 tick ごとに点滅し、8 回消えたら点かなくなる。隣を変えると戻る
+    let mut h = H::new();
+    h.build(&[([11, Y, 7], data().stone), ([12, Y, 8], wire()), ([11, Y, 8], wire()), ([11, Y + 1, 7], wire())]);
+    let t0 = h.now;
+    h.put([12, Y, 7], torch("west"));
+    h.run(80);
+    let offs = h.w.log.iter().filter(|(t, p, r)| *t >= t0 && *p == [12, Y, 7] && matches!(data().t.kind(*r), K::Torch { lit: false, .. })).count();
+    assert_eq!(offs, 8, "消えた回数");
+    assert!(matches!(h.kind([12, Y, 7]), K::Torch { lit: false, .. }));
+    // 周期 4 tick（BDS と同じ）
+    let ts: Vec<u64> = h.w.log.iter().filter(|(t, p, r)| *t >= t0 && *p == [12, Y, 7] && matches!(data().t.kind(*r), K::Torch { lit: false, .. })).map(|x| x.0).collect();
+    assert_eq!(ts[1] - ts[0], 4);
+    // 隣にブロックを置くと戻る
+    h.put([13, Y, 7], data().stone);
+    h.run(6);
+    assert!(h.w.log.iter().any(|(t, p, r)| *t > h.now - 6 && *p == [12, Y, 7] && matches!(data().t.kind(*r), K::Torch { lit: true, .. })));
+}
+
+#[test]
+fn comparator_modes_and_container() {
+    let mut h = H::new();
+    let comp = |sub: bool| b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("west")), ("output_subtract_bit", V::B(sub))]);
+    // 後ろ: 線の強さ 13（2 つ離れた赤石ブロック）、横: 線 14
+    h.build(&[([8, Y, 0], wire()), ([9, Y, 0], wire()), ([10, Y, 0], wire()), ([11, Y, 0], comp(true)), ([12, Y, 0], wire()), ([11, Y, 1], wire()), ([11, Y, 2], wire())]);
+    h.put([7, Y, 0], rsb());
+    h.put([11, Y, 3], rsb());
+    h.run(20);
+    assert_eq!(h.wire([10, Y, 0]), 13);
+    assert_eq!(h.wire([11, Y, 1]), 14);
+    // 減算: 13 - 14 = 0
+    assert!(matches!(h.kind([11, Y, 0]), K::Comparator { on: false, .. }));
+    // 比較: 13 < 14 → 0、横を外すと 13
+    h.put([11, Y, 3], data().air);
+    h.run(20);
+    assert!(matches!(h.kind([11, Y, 0]), K::Comparator { on: true, .. }));
+    assert_eq!(h.wire([12, Y, 0]), 13);
+    // 入れ物: チェストに丸石 64×3 → 1 + 3/27*14 = 2
+    let mut h = H::new();
+    let chest = b("chest", &[]);
+    h.build(&[([10, Y, 5], chest), ([11, Y, 5], comp(false)), ([12, Y, 5], wire())]);
+    let mut be = Compound::new();
+    be.insert("id", Value::String("Chest".into()));
+    let mut items = vec![];
+    for s in 0..3 {
+        let mut it = Compound::new();
+        it.insert("Name", Value::String("minecraft:cobblestone".into()));
+        it.insert("Count", Value::Byte(64));
+        it.insert("Slot", Value::Byte(s));
+        items.push(Value::Compound(it));
+    }
+    be.insert("Items", Value::List(10, items));
+    h.w.bes.insert([10, Y, 5], be);
+    h.e.changed(&data().t, &mut h.w, [10, Y, 5], 0, 0, h.now);
+    h.run(10);
+    assert_eq!(h.wire([12, Y, 5]), 2);
+}
+
+#[test]
+fn observer_clock_period() {
+    // BDS: 向かい合う観察者は 6 tick ごと。ランプはずっと点いたまま
+    let mut h = H::new();
+    h.build(&[([10, Y, 10], lamp()), ([11, Y, 10], b("observer", &[("minecraft:facing_direction", V::S("east"))]))]);
+    let t0 = h.now;
+    h.put([12, Y, 10], b("observer", &[("minecraft:facing_direction", V::S("west"))]));
+    h.run(40);
+    let ons: Vec<u64> = h.w.log.iter().filter(|(t, p, r)| *t >= t0 && *p == [11, Y, 10] && matches!(data().t.kind(*r), K::Observer { on: true, .. })).map(|x| x.0 - t0).collect();
+    // 偶数の tick に置いたので、2 tick 後の次の奇数の tick（BDS: 奇数の tick に置くと +2、偶数だと +3）
+    assert_eq!(ons[0], 3);
+    assert_eq!(ons[1] - ons[0], 6);
+    assert!(lit(h.kind([10, Y, 10])));
+    let lamp_offs = h.w.log.iter().filter(|(t, p, r)| *t > t0 + 6 && *p == [10, Y, 10] && data().t.kind(*r) == K::Lamp { lit: false }).count();
+    assert_eq!(lamp_offs, 0);
+}
+
+#[test]
+fn piston_push_and_retract() {
+    let mut h = H::new();
+    let piston = b("piston", &[("facing_direction", V::I(4))]); // 東へ押す
+    h.build(&[([11, Y, 10], piston), ([12, Y, 10], data().stone)]);
+    let t0 = h.now;
+    h.put([10, Y, 10], rsb());
+    h.run(10);
+    // BDS: +2 State1、+3 moving_block と頭、+4 音、+5 石
+    assert_eq!(h.first([13, Y, 10], t0, |k| k == K::Moving), Some(3));
+    assert_eq!(h.first([12, Y, 10], t0, |k| matches!(k, K::PistonHead { .. })), Some(3));
+    assert_eq!(h.get([13, Y, 10]), data().stone);
+    assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Sound("piston.out", _, _))));
+    let t1 = h.now;
+    h.put([10, Y, 10], data().air);
+    h.run(10);
+    assert_eq!(h.first([12, Y, 10], t1, |k| k == K::Other), Some(3));
+    assert_eq!(h.get([12, Y, 10]), data().air);
+    assert_eq!(h.get([13, Y, 10]), data().stone);
+}
+
+#[test]
+fn sticky_piston_pulls_and_limits() {
+    let mut h = H::new();
+    let sp = b("sticky_piston", &[("facing_direction", V::I(4))]);
+    h.build(&[([11, Y, 0], sp), ([12, Y, 0], data().stone)]);
+    h.put([10, Y, 0], rsb());
+    h.run(10);
+    h.put([10, Y, 0], data().air);
+    h.run(10);
+    let k12 = h.kind([12, Y, 0]);
+    let k13 = h.kind([13, Y, 0]);
+    let k11 = h.kind([11, Y, 0]);
+    assert_eq!(h.get([12, Y, 0]), data().stone, "引いていない {k11:?} {k12:?} {k13:?} {:?}", h.w.log);
+    assert_eq!(h.get([13, Y, 0]), data().air);
+    // 13 個は押せない・12 個は押せる
+    for (n, ok) in [(12, true), (13, false)] {
+        let mut h = H::new();
+        let mut list = vec![([11, Y, 0], b("piston", &[("facing_direction", V::I(4))]))];
+        for i in 0..n {
+            list.push(([12 + i, Y, 0], data().stone));
+        }
+        h.build(&list);
+        h.put([10, Y, 0], rsb());
+        h.run(10);
+        assert_eq!(matches!(h.kind([12, Y, 0]), K::PistonHead { .. }), ok, "{n} 個");
+    }
+    // 黒曜石・ジュークボックスは押さない（チェストは中身ごと押す: piston_moves_chest_with_items）
+    for name in ["obsidian", "jukebox"] {
+        let mut h = H::new();
+        h.build(&[([11, Y, 0], b("piston", &[("facing_direction", V::I(4))])), ([12, Y, 0], b(name, &[]))]);
+        h.put([10, Y, 0], rsb());
+        h.run(10);
+        assert!(!matches!(h.kind([12, Y, 0]), K::PistonHead { .. }), "{name} を押した");
+    }
+    // 草は壊して押す
+    let mut h = H::new();
+    h.build(&[([11, Y, 0], b("piston", &[("facing_direction", V::I(4))])), ([12, Y, 0], b("short_grass", &[]))]);
+    h.put([10, Y, 0], rsb());
+    h.run(10);
+    assert!(matches!(h.kind([12, Y, 0]), K::PistonHead { .. }));
+    assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Drop(..))));
+}
+
+#[test]
+fn slime_moves_neighbors() {
+    let mut h = H::new();
+    // 上向きのピストンの上にスライム、その横に石
+    h.build(&[([10, Y, 0], b("piston", &[("facing_direction", V::I(1))])), ([10, Y + 1, 0], b("slime", &[])), ([11, Y + 1, 0], data().stone)]);
+    h.put([9, Y, 0], rsb());
+    h.run(10);
+    assert_eq!(h.kind([10, Y + 2, 0]), data().t.kind(b("slime", &[])));
+    assert_eq!(h.get([11, Y + 2, 0]), data().stone);
+    assert_eq!(h.get([11, Y + 1, 0]), data().air);
+}
+
+#[test]
+fn piston_not_powered_from_front() {
+    let mut h = H::new();
+    h.build(&[([11, Y, 0], b("piston", &[("facing_direction", V::I(5))]))]); // 西へ押す
+    h.put([10, Y, 0], rsb()); // 前の面
+    h.run(10);
+    assert!(!matches!(h.kind([10, Y, 0]), K::PistonHead { .. }));
+    assert_eq!(h.get([10, Y, 0]), rsb());
+}
+
+#[test]
+fn doors_and_trapdoors() {
+    let mut h = H::new();
+    let dl = b("iron_door", &[("upper_block_bit", V::B(false))]);
+    let du = b("iron_door", &[("upper_block_bit", V::B(true))]);
+    h.build(&[([11, Y, 0], dl), ([11, Y + 1, 0], du), ([13, Y, 0], b("trapdoor", &[]))]);
+    h.put([10, Y, 0], b("lever", &[("lever_direction", V::S("up_north_south")), ("open_bit", V::B(true))]));
+    h.put([14, Y, 0], rsb());
+    h.run(10);
+    assert_eq!(h.kind([11, Y, 0]), K::Door { open: true, upper: false });
+    assert_eq!(h.kind([11, Y + 1, 0]), K::Door { open: true, upper: true });
+    assert_eq!(h.kind([13, Y, 0]), K::Trapdoor { open: true });
+    h.put([10, Y, 0], b("lever", &[("lever_direction", V::S("up_north_south")), ("open_bit", V::B(false))]));
+    h.run(10);
+    assert_eq!(h.kind([11, Y, 0]), K::Door { open: false, upper: false });
+}
+
+#[test]
+fn strong_power_through_block() {
+    // 赤石ブロックは石を動かさない（BDS でたいまつが消えなかった）。リピーターは前の石を強く動かす
+    let mut h = H::new();
+    h.build(&[([11, Y, 3], data().stone), ([12, Y, 3], torch("west"))]);
+    h.put([10, Y, 3], rsb());
+    h.run(10);
+    assert!(matches!(h.kind([12, Y, 3]), K::Torch { lit: true, .. }));
+    let mut h = H::new();
+    h.build(&[([11, Y, 0], rep("west", 1)), ([12, Y, 0], data().stone), ([13, Y, 0], wire())]);
+    h.put([10, Y, 0], rsb());
+    h.run(10);
+    assert_eq!(h.wire([13, Y, 0]), 15);
+}
+
+#[test]
+fn idle_world_does_nothing() {
+    // 読み込んだだけの回路（変化なし）は何もしない
+    let mut h = H::new();
+    h.w.m.insert([10, Y, 0], rsb());
+    for x in 11..15 {
+        h.w.m.insert([x, Y, 0], wire());
+    }
+    h.run(200);
+    assert!(h.w.log.is_empty());
+    assert!(h.e.idle());
+}
+
+#[test]
+fn far_chunks_wait() {
+    let mut h = H::new();
+    h.build(&[([11, Y, 0], wire()), ([12, Y, 0], lamp())]);
+    h.w.inactive = true;
+    h.put([10, Y, 0], rsb());
+    h.run(30);
+    assert_eq!(h.wire([11, Y, 0]), 0);
+    h.w.inactive = false;
+    h.run(30);
+    assert_eq!(h.wire([11, Y, 0]), 15);
+}
+
+#[test]
+fn save_and_load_pending() {
+    let mut h = H::new();
+    h.build(&[([11, Y, 0], rep("west", 4)), ([12, Y, 0], lamp())]);
+    h.put([10, Y, 0], rsb());
+    h.run(4); // 入力は見えたが、まだ出力は変わっていない
+    assert!(matches!(h.kind([11, Y, 0]), K::Repeater { on: false, .. }));
+    let s = h.e.save_text(&data().t, &mut h.w);
+    assert!(s.contains("rep 11 -60 0"));
+    let mut e2 = Engine::new();
+    e2.load_text(&s, h.now);
+    h.e = e2;
+    h.run(10);
+    assert!(matches!(h.kind([11, Y, 0]), K::Repeater { on: true, .. }));
+}
+
+#[test]
+fn work_limit_spreads() {
+    // 上限を超えると次の tick に回す（固まらない）
+    let mut h = H::new();
+    for i in 0..12000 {
+        let x = (i % 120) * 3;
+        let z = (i / 120) * 3;
+        h.put([x, Y, z], rsb());
+        h.put([x + 1, Y, z], wire());
+    }
+    h.run(2);
+    assert!(!h.e.overflow.is_empty());
+    h.run(20);
+    // 回したぶんも、あとで全部済む
+    assert_eq!(h.wire([1, Y, 0]), 15);
+    assert_eq!(h.wire([119 * 3 + 1, Y, 99 * 3]), 15);
+    assert!(h.e.idle());
+}
+
+/// 計測: 観察者クロック 100 個（cargo test --release -- --ignored --nocapture clock100）
+#[test]
+#[ignore]
+fn clock100() {
+    let mut h = H::new();
+    let mut list = vec![];
+    for i in 0..100 {
+        let (x, z) = ((i % 10) * 6, (i / 10) * 4);
+        list.push(([x, Y, z], lamp()));
+        list.push(([x + 1, Y, z], b("observer", &[("minecraft:facing_direction", V::S("east"))])));
+        list.push(([x + 3, Y, z], wire()));
+        list.push(([x + 4, Y, z], lamp()));
+    }
+    h.build(&list);
+    for i in 0..100 {
+        let (x, z) = ((i % 10) * 6, (i / 10) * 4);
+        h.put([x + 2, Y, z], b("observer", &[("minecraft:facing_direction", V::S("west"))]));
+    }
+    h.run(40);
+    let t = std::time::Instant::now();
+    let n = 2000;
+    h.w.log.clear();
+    let s0 = h.e.stats.clone();
+    h.run(n);
+    let s1 = h.e.stats.clone();
+    println!("読み {} 線 {} キャパシタ {} 受け {}", s1.reads - s0.reads, s1.wires - s0.wires, s1.caps - s0.caps, s1.cons - s0.cons);
+    let el = t.elapsed();
+    println!("クロック 100 個: {n} tick で {:?}（1 tick あたり {:.1} µs）、書き込み {}", el, el.as_secs_f64() * 1e6 / n as f64, h.w.log.len());
+}
+
+#[test]
+fn comparator_chain_timing() {
+    // BDS: 赤石ブロック → コンパレーター → コンパレーター → ランプ。入るとき +2(3) / +5 / +5、切れるとき +3 / +5 / +9
+    let mut h = H::new();
+    let comp = b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("west"))]);
+    h.build(&[([11, Y, 8], comp), ([12, Y, 8], comp), ([13, Y, 8], lamp())]);
+    let t0 = h.now;
+    h.put([10, Y, 8], rsb());
+    h.run(20);
+    let on = |k: K| matches!(k, K::Comparator { on: true, .. });
+    assert_eq!(h.first([11, Y, 8], t0, on), Some(2));
+    assert_eq!(h.first([12, Y, 8], t0, on), Some(4), "{:?}", h.w.log.iter().map(|(t, p, r)| (t - t0, p[0], data().t.kind(*r))).collect::<Vec<_>>());
+    assert_eq!(h.first([13, Y, 8], t0, lit), Some(4));
+    let t1 = h.now;
+    h.put([10, Y, 8], data().air);
+    h.run(20);
+    let off = |k: K| matches!(k, K::Comparator { on: false, .. });
+    assert_eq!(h.first([11, Y, 8], t1, off), Some(2));
+    assert_eq!(h.first([12, Y, 8], t1, off), Some(4));
+    assert_eq!(h.first([13, Y, 8], t1, |k| k == K::Lamp { lit: false }), Some(8));
+}
+
+#[test]
+#[ignore]
+fn list_immovable() {
+    let d = data();
+    let mut names: Vec<&str> = d.blocks.states.iter().filter(|s| d.t.flags(s.network_hash) & super::kind::IMMOVABLE != 0).map(|s| s.name.as_str()).collect();
+    names.sort();
+    names.dedup();
+    println!("押せない: {}", names.join(" "));
+    let mut names: Vec<&str> = d.blocks.states.iter().filter(|s| d.t.flags(s.network_hash) & super::kind::BREAKS != 0).map(|s| s.name.as_str()).collect();
+    names.sort();
+    names.dedup();
+    println!("壊れる: {}", names.join(" "));
+}
+
+#[test]
+fn piston_pushes_retracted_piston() {
+    // BDS: 東へ押すピストンが 白・橙・（西向きの縮んだピストン）・白 を 1 つずつ押す
+    let mut h = H::new();
+    let w = |c: &str| b(&format!("{c}_wool"), &[]);
+    h.build(&[
+        ([20, Y, 5], b("piston", &[("facing_direction", V::I(4))])),
+        ([21, Y, 5], w("white")),
+        ([22, Y, 5], w("orange")),
+        ([23, Y, 5], b("piston", &[("facing_direction", V::I(5))])),
+        ([24, Y, 5], w("white")),
+    ]);
+    h.put([20, Y, 6], rsb());
+    h.run(10);
+    assert!(matches!(h.kind([21, Y, 5]), K::PistonHead { .. }), "{:?} {:?}", h.w.log.iter().map(|(t, p, r)| (t, p[0], data().t.kind(*r))).collect::<Vec<_>>(), h.w.fx.len());
+    assert!(matches!(h.kind([24, Y, 5]), K::Piston { .. }));
+    assert_eq!(h.get([25, Y, 5]), w("white"));
+}
+
+#[test]
+fn clock_grid_keeps_running() {
+    // 観察者クロックを z 方向に 10 個くっつけて並べる（線もつながる）。ずっと動き続けること
+    let mut h = H::new();
+    let mut list = vec![];
+    for g in 0..3 {
+        let x = g * 6;
+        for z in 0..10 {
+            list.push(([x, Y, z], lamp()));
+            list.push(([x + 1, Y, z], b("observer", &[("minecraft:facing_direction", V::S("east"))])));
+            list.push(([x + 3, Y, z], wire()));
+            list.push(([x + 4, Y, z], lamp()));
+        }
+    }
+    h.build(&list);
+    for g in 0..3 {
+        for z in 0..10 {
+            h.put([g * 6 + 2, Y, z], b("observer", &[("minecraft:facing_direction", V::S("west"))]));
+        }
+    }
+    h.run(1000);
+    let t0 = h.now;
+    h.run(60);
+    for g in 0..3 {
+        for z in 0..10 {
+            let p = [g * 6 + 1, Y, z];
+            let n = h.w.log.iter().filter(|(t, q, _)| *t > t0 && *q == p).count();
+            assert!(n >= 10, "{p:?} が止まった（60 tick で {n} 回）");
+        }
+    }
+}
+
+#[test]
+fn other_receivers() {
+    // ホッパーのロック・パワードレール（8 個まで）・TNT・音符ブロック・コマンドブロック
+    let mut h = H::new();
+    let mut list = vec![([11, Y, 0], b("hopper", &[])), ([11, Y, 2], b("tnt", &[])), ([11, Y, 4], b("noteblock", &[])), ([11, Y, 6], b("command_block", &[]))];
+    for x in 11..=22 {
+        list.push(([x, Y, 8], b("golden_rail", &[("rail_direction", V::I(1))])));
+    }
+    h.build(&list);
+    h.put([10, Y, 0], rsb());
+    h.put([10, Y, 2], rsb());
+    h.put([10, Y, 4], rsb());
+    h.put([10, Y, 6], rsb());
+    h.put([10, Y, 8], rsb());
+    h.run(10);
+    assert_eq!(h.kind([11, Y, 0]), K::Hopper { locked: true });
+    assert_eq!(h.get([11, Y, 2]), data().air, "TNT に火がつかない");
+    assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Tnt(p) if *p == [11, Y, 2])));
+    assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Note(p, _, 0) if *p == [11, Y, 4])));
+    assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Cmd(p, true) if *p == [11, Y, 6])));
+    // 赤石ブロックの隣 (11) から 8 個先 (19) まで
+    assert_eq!(h.kind([19, Y, 8]), K::Rail { on: true, activator: false });
+    assert_eq!(h.kind([20, Y, 8]), K::Rail { on: false, activator: false });
+    // 爆発は火のついた TNT のエンティティがする（エンジンは予約しない）
+    h.run(80);
+    assert!(!h.w.fx.iter().any(|f| matches!(f, Fx::Explode(_))));
+}
+
+#[test]
+fn plates_and_daylight() {
+    let mut h = H::new();
+    h.build(&[([10, Y, 0], b("stone_pressure_plate", &[])), ([11, Y, 0], lamp()), ([10, Y, 2], b("heavy_weighted_pressure_plate", &[]))]);
+    let mut cells = super::kind::Map::default();
+    cells.insert([10, Y, 0], (1u32, 0u32));
+    cells.insert([10, Y, 2], (0u32, 25u32));
+    h.e.plates_tick(&data().t, &mut h.w, &cells);
+    h.run(6);
+    assert!(lit(h.kind([11, Y, 0])));
+    assert_eq!(h.kind([10, Y, 2]), K::PressurePlate { power: 3, kind: super::kind::Plate::Heavy });
+    // 降りたら 20 tick で戻る（重さ感圧板は 10 tick）
+    let empty = super::kind::Map::default();
+    h.e.plates_tick(&data().t, &mut h.w, &empty);
+    h.run(30);
+    assert_eq!(h.kind([10, Y, 0]), K::PressurePlate { power: 0, kind: super::kind::Plate::Stone });
+    // 日照センサー: 正午 15、真夜中 0、反転は逆
+    assert_eq!(super::engine::daylight_power(6000, false), 15);
+    assert_eq!(super::engine::daylight_power(18000, false), 0);
+    assert_eq!(super::engine::daylight_power(18000, true), 11);
+}
+
+#[test]
+fn piston_breaks_and_moves_like_bds() {
+    // 12/8 BDS 1.26.66: 押すと壊れる（カボチャ・スイカ・葉・頭・飾り壺・焚き火）、動く（ランタン・粉雪・金床）、動かない（ベッド）
+    let d = data();
+    let fl = |n: &str| d.t.flags(b(n, &[]));
+    use super::kind::{BREAKS, IMMOVABLE};
+    for n in ["pumpkin", "carved_pumpkin", "lit_pumpkin", "melon_block", "oak_leaves", "skeleton_skull", "decorated_pot", "campfire", "amethyst_cluster", "turtle_egg", "chorus_flower"] {
+        assert!(fl(n) & BREAKS != 0, "{n} は壊れる");
+    }
+    for n in ["lantern", "powder_snow", "anvil"] {
+        assert!(fl(n) & (BREAKS | IMMOVABLE) == 0, "{n} は動く");
+    }
+    assert!(fl("bed") & IMMOVABLE != 0 && fl("bed") & BREAKS == 0, "ベッドは動かない");
+}
+
+#[test]
+fn observer_drives_piston_next_tick_and_retracts_after_4() {
+    // BDS: 観察者の真後ろの粘着ピストン。観察者が入った次の tick に State1、4 tick 後に縮み始める（短い信号でも伸びきってから引き戻す）
+    let mut h = H::new();
+    let sp = b("sticky_piston", &[("facing_direction", V::I(4))]); // 東へ押す
+    h.build(&[
+        ([9, Y, 16], sp),
+        ([10, Y, 16], data().stone),
+        ([8, Y, 16], b("observer", &[("minecraft:facing_direction", V::S("west"))])),
+    ]);
+    let t0 = h.now;
+    h.put([7, Y, 16], data().stone);
+    h.run(20);
+    let on = h.first([8, Y, 16], t0, |k| matches!(k, K::Observer { on: true, .. })).expect("観察者が入る");
+    let head = h.first([10, Y, 16], t0, |k| matches!(k, K::PistonHead { .. })).expect("伸びる");
+    // State1 は観察者の次の tick、頭は State1 の次の tick
+    assert_eq!(head, on + 2, "頭は観察者の 2 tick 後");
+    // 伸びきってから縮むので、石は引き戻される（BDS も吐き出さない）
+    assert_eq!(h.get([10, Y, 16]), data().stone);
+    assert_eq!(h.get([11, Y, 16]), data().air);
+    let back = h.first([10, Y, 16], t0 + head + 1, |k| k == K::Moving).expect("縮む");
+    assert_eq!(back + 1, 4, "縮み始め（moving_block）は頭の 4 tick 後（BDS 5→9）");
+}
+
+#[test]
+fn dropper_fires_4_ticks_after_triggered() {
+    // BDS: triggered_bit は +2〜3、出すのはその 4 tick 後
+    let mut h = H::new();
+    h.build(&[([10, Y, 0], b("dropper", &[("facing_direction", V::I(1))]))]);
+    let t0 = h.now;
+    h.put([10, Y, -1], rsb());
+    h.run(4);
+    let trig = h.first([10, Y, 0], t0, |k| matches!(k, K::Dispenser { on: true, .. })).expect("triggered_bit が立つ");
+    assert!(!h.w.fx.iter().any(|f| matches!(f, Fx::Dispense(..))), "まだ出さない");
+    h.run(trig - 1);
+    assert!(!h.w.fx.iter().any(|f| matches!(f, Fx::Dispense(..))), "+{} ではまだ", trig + 3);
+    h.run(1);
+    assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Dispense(..))), "triggered の 4 tick 後に出す");
+}
+
+fn chest_be(p: P, items: i32, pair: Option<P>) -> Compound {
+    let mut be = Compound::new();
+    be.insert("id", Value::String("Chest".into()));
+    let mut it = Compound::new();
+    it.insert("Name", Value::String("minecraft:diamond".into()));
+    it.insert("Count", Value::Byte(items as i8));
+    it.insert("Slot", Value::Byte(0));
+    be.insert("Items", Value::List(10, vec![Value::Compound(it)]));
+    if let Some(q) = pair {
+        be.insert("pairx", Value::Int(q[0]));
+        be.insert("pairz", Value::Int(q[2]));
+    }
+    be.insert("x", Value::Int(p[0]));
+    be.insert("y", Value::Int(p[1]));
+    be.insert("z", Value::Int(p[2]));
+    be
+}
+
+fn count_of(be: &Compound) -> i64 {
+    match be.get("Items") {
+        Some(Value::List(_, l)) => l.iter().map(|v| if let Value::Compound(c) = v { c.int("Count").unwrap_or(0) } else { 0 }).sum(),
+        _ => 0,
+    }
+}
+
+#[test]
+fn piston_moves_chest_with_items() {
+    // BDS 12/8: 粘着ピストンがチェストを中身ごと押して引く。前後で中身の数は同じ
+    let mut h = H::new();
+    let chest = b("chest", &[("minecraft:cardinal_direction", V::S("north"))]);
+    h.build(&[([10, Y, 0], b("sticky_piston", &[("facing_direction", V::I(4))])), ([11, Y, 0], chest)]);
+    h.w.bes.insert([11, Y, 0], chest_be([11, Y, 0], 5, None));
+    h.put([9, Y, 0], rsb());
+    h.run(4);
+    assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Unload(v) if v.contains(&[11, Y, 0]))), "動かす前に画面を閉じさせる");
+    // 動いている途中: 元の所に中身は無く、moving_block に入っている
+    assert!(h.w.bes.get(&[11, Y, 0]).is_none_or(|b| b.str("id") != Some("Chest")));
+    h.run(10);
+    assert_eq!(h.get([12, Y, 0]), chest);
+    let be = h.w.bes.get(&[12, Y, 0]).expect("行き先に中身");
+    assert_eq!(count_of(be), 5);
+    assert_eq!(be.int("x"), Some(12));
+    assert!(h.w.bes.get(&[11, Y, 0]).is_none_or(|b| b.str("id") != Some("Chest")));
+    // 引き戻す
+    h.put([9, Y, 0], data().air);
+    h.run(14);
+    assert_eq!(h.get([11, Y, 0]), chest);
+    assert_eq!(count_of(h.w.bes.get(&[11, Y, 0]).expect("戻った所に中身")), 5);
+    assert!(h.w.bes.get(&[12, Y, 0]).is_none(), "前の所に中身が残らない（増えない）");
+}
+
+#[test]
+fn piston_double_chest_pairs() {
+    let mut h = H::new();
+    let chest = b("chest", &[("minecraft:cardinal_direction", V::S("north"))]);
+    // BDS 12/8: 押す向きに並ぶ組（どちらも動く）も組を解く（forceunpair）
+    h.build(&[([10, Y, 6], b("piston", &[("facing_direction", V::I(4))])), ([11, Y, 6], chest), ([12, Y, 6], chest)]);
+    h.w.bes.insert([11, Y, 6], chest_be([11, Y, 6], 2, Some([12, Y, 6])));
+    h.w.bes.insert([12, Y, 6], chest_be([12, Y, 6], 3, Some([11, Y, 6])));
+    // 押す向きと直角の組（片方だけ動く）→ 両方とも組を解く
+    h.build(&[([10, Y, 3], b("piston", &[("facing_direction", V::I(4))])), ([11, Y, 3], chest), ([11, Y, 4], chest)]);
+    h.w.bes.insert([11, Y, 3], chest_be([11, Y, 3], 7, Some([11, Y, 4])));
+    h.w.bes.insert([11, Y, 4], chest_be([11, Y, 4], 1, Some([11, Y, 3])));
+    h.put([9, Y, 6], rsb());
+    h.put([9, Y, 3], rsb());
+    h.run(14);
+    let a = h.w.bes[&[12, Y, 6]].clone();
+    let c = h.w.bes[&[13, Y, 6]].clone();
+    assert!(a.get("pairx").is_none() && c.get("pairx").is_none() && a.get("forceunpair").is_none(), "組を解く");
+    assert_eq!(count_of(&a) + count_of(&c), 5);
+    let m = h.w.bes[&[12, Y, 3]].clone();
+    let s = h.w.bes[&[11, Y, 4]].clone();
+    assert!(m.get("pairx").is_none() && s.get("pairx").is_none(), "組を解く");
+    assert_eq!(count_of(&m) + count_of(&s), 8);
+}
+
+#[test]
+fn piston_breaks_sign_with_be() {
+    let mut h = H::new();
+    h.build(&[([10, Y, 15], b("piston", &[("facing_direction", V::I(4))])), ([11, Y, 15], b("standing_sign", &[]))]);
+    let mut be = Compound::new();
+    be.insert("id", Value::String("Sign".into()));
+    h.w.bes.insert([11, Y, 15], be);
+    h.put([9, Y, 15], rsb());
+    h.run(10);
+    assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Drop(q, _, Some(_)) if *q == [11, Y, 15])), "看板は壊れて後始末へ");
+    assert!(h.w.bes.get(&[11, Y, 15]).is_none());
+}

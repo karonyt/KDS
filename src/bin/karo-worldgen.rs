@@ -1,0 +1,1394 @@
+//! karo-worldgen: 地形生成の試験と、BDS で作った地形との比べ。
+//!   karo-worldgen gen <種> <cx> <cz> [n]          n×n チャンクを作り、時間とメモリと中身の数を出す
+//!   karo-worldgen blocks <名前の一部>              統合版のブロックの状態の一覧（名前を確かめる）
+//!   karo-worldgen bds <db> [最大チャンク数]         BDS のワールドの数（高さ・バイオーム・鉱石・洞窟）
+//!   karo-worldgen compare <種> <db> [最大チャンク数] BDS の仕上がったチャンクと同じ所を作って比べる
+//!   karo-worldgen map <種> <cx> <cz> <n> <out.ppm>  上から見た地図（バイオームの色と高さ）
+
+use karo_server::world::bedrock::{self, ChunkPos};
+use karo_server::world::leveldb::{DbFilter, DbIter};
+use karo_server::worldgen::{self, bedrock as wb};
+use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
+
+fn rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse().ok()))
+        .unwrap_or(0)
+}
+
+/// 統合版のチャンク 1 つ（比べるため: 名前の表と、柱ごとの並び）
+struct BChunk {
+    names: Vec<String>,
+    /// (x*16+z)*384 + (y+64) → names の番号
+    col: Vec<u16>,
+    /// Data3D のバイオーム（同じ並び）。無ければ空
+    biomes: Vec<u32>,
+}
+
+fn is_terrain(n: &str) -> bool {
+    let n = n.trim_start_matches("minecraft:");
+    if n == "air" || n.contains("water") || n.contains("lava") {
+        return false;
+    }
+    const NOT: [&str; 30] = [
+        "leaves", "log", "wood", "short_grass", "tall_grass", "fern", "flower", "bush", "vine", "snow_layer", "kelp", "seagrass", "coral", "mushroom", "cactus", "reeds", "sapling",
+        "dandelion", "poppy", "tulip", "orchid", "allium", "bluet", "daisy", "lily", "petals", "litter", "sugar", "pumpkin", "melon",
+    ];
+    !NOT.iter().any(|k| n.contains(k))
+}
+
+#[derive(Default)]
+struct Stats {
+    chunks: u64,
+    heights: BTreeMap<i32, u64>,
+    surface_biome: BTreeMap<String, u64>,
+    blocks: HashMap<String, u64>,
+    /// 地表より下（y < 高さ-8）の空気の数と全体
+    under_air: u64,
+    under_all: u64,
+    ores_by_y: BTreeMap<(String, i32), u64>,
+    top_block: HashMap<String, u64>,
+}
+
+impl Stats {
+    fn add(&mut self, c: &BChunk, biome_name: &dyn Fn(u32) -> String) {
+        self.chunks += 1;
+        let mut ids: Vec<u64> = vec![0; c.names.len()];
+        for x in 0..16 {
+            for z in 0..16 {
+                let base = (x * 16 + z) * 384;
+                let mut h = -65;
+                for yi in (0..384).rev() {
+                    if is_terrain(&c.names[c.col[base + yi] as usize]) {
+                        h = yi as i32 - 64;
+                        break;
+                    }
+                }
+                *self.heights.entry(h).or_default() += 1;
+                if h > -65 {
+                    *self.top_block.entry(c.names[c.col[base + (h + 64) as usize] as usize].clone()).or_default() += 1;
+                    if !c.biomes.is_empty() {
+                        *self.surface_biome.entry(biome_name(c.biomes[base + (h + 64) as usize])).or_default() += 1;
+                    }
+                }
+                for yi in 0..384 {
+                    let b = c.col[base + yi] as usize;
+                    ids[b] += 1;
+                    let y = yi as i32 - 64;
+                    if y < h - 8 {
+                        self.under_all += 1;
+                        let n = &c.names[b];
+                        if n.ends_with(":air") || n.ends_with("cave_air") {
+                            self.under_air += 1;
+                        }
+                    }
+                    let n = &c.names[b];
+                    if n.ends_with("_ore") {
+                        *self.ores_by_y.entry((n.trim_start_matches("minecraft:").to_string(), y.div_euclid(16) * 16)).or_default() += 1;
+                    }
+                }
+            }
+        }
+        for (i, n) in ids.into_iter().enumerate() {
+            if n > 0 {
+                *self.blocks.entry(c.names[i].trim_start_matches("minecraft:").to_string()).or_default() += n;
+            }
+        }
+    }
+
+    fn print(&self, label: &str) {
+        let cols: u64 = self.heights.values().sum();
+        let mean = self.heights.iter().map(|(h, n)| *h as f64 * *n as f64).sum::<f64>() / cols.max(1) as f64;
+        println!("== {label}: チャンク {}・柱 {cols}", self.chunks);
+        println!("高さ: 平均 {mean:.1}");
+        let mut buckets: BTreeMap<i32, u64> = BTreeMap::new();
+        for (h, n) in &self.heights {
+            *buckets.entry(h.div_euclid(16) * 16).or_default() += n;
+        }
+        println!("  高さの分布(16ごと): {}", buckets.iter().map(|(h, n)| format!("{h}:{:.1}%", *n as f64 * 100.0 / cols as f64)).collect::<Vec<_>>().join(" "));
+        let mut b: Vec<_> = self.surface_biome.iter().collect();
+        b.sort_by(|a, b| b.1.cmp(a.1));
+        println!("  地表のバイオーム: {}", b.iter().take(30).map(|(k, n)| format!("{k}:{:.1}%", **n as f64 * 100.0 / cols as f64)).collect::<Vec<_>>().join(" "));
+        let mut t: Vec<_> = self.top_block.iter().collect();
+        t.sort_by(|a, b| b.1.cmp(a.1));
+        println!("  いちばん上: {}", t.iter().take(16).map(|(k, n)| format!("{}:{:.1}%", k.trim_start_matches("minecraft:"), **n as f64 * 100.0 / cols as f64)).collect::<Vec<_>>().join(" "));
+        println!("  地下(地表-8 より下)の空気: {:.2}%", self.under_air as f64 * 100.0 / self.under_all.max(1) as f64);
+        let mut bl: Vec<_> = self.blocks.iter().collect();
+        bl.sort_by(|a, b| b.1.cmp(a.1));
+        let per = |n: u64| n as f64 / self.chunks.max(1) as f64;
+        println!("  ブロック(1 チャンクあたり): {}", bl.iter().take(45).map(|(k, n)| format!("{k}:{:.1}", per(**n))).collect::<Vec<_>>().join(" "));
+        let mut ores: BTreeMap<&str, u64> = BTreeMap::new();
+        for ((n, _), c) in &self.ores_by_y {
+            *ores.entry(n.as_str()).or_default() += c;
+        }
+        for (o, total) in &ores {
+            let by: Vec<String> = self.ores_by_y.iter().filter(|((n, _), _)| n == o).map(|((_, y), c)| format!("{y}:{:.1}", per(*c))).collect();
+            println!("  鉱石 {o} {:.1}/チャンク  y別: {}", per(*total), by.join(" "));
+        }
+    }
+}
+
+fn read_bds(db: &std::path::Path, max: usize, finalized_only: bool) -> BTreeMap<(i32, i32), BChunk> {
+    let mut raw: BTreeMap<(i32, i32), (HashMap<i8, Vec<u8>>, Option<Vec<u8>>, Option<i32>)> = BTreeMap::new();
+    for r in DbIter::open(db, DbFilter { file: None }).expect("db") {
+        let r = r.expect("rec");
+        let Some(k) = bedrock::parse_chunk_key(&r.key) else { continue };
+        if k.pos.dim != dimk() {
+            continue;
+        }
+        let e = raw.entry((k.pos.x, k.pos.z)).or_default();
+        match k.tag {
+            bedrock::TAG_SUBCHUNK => {
+                e.0.insert(k.sub.unwrap_or(0), r.value);
+            }
+            bedrock::TAG_DATA3D => e.1 = Some(r.value),
+            0x36 => e.2 = Some(i32::from_le_bytes(r.value[..4].try_into().unwrap_or([0; 4]))),
+            _ => {}
+        }
+    }
+    let mut out = BTreeMap::new();
+    for ((x, z), (subs, d3, fin)) in raw {
+        if finalized_only && fin != Some(2) {
+            continue;
+        }
+        if out.len() >= max {
+            break;
+        }
+        let mut names: Vec<String> = vec!["minecraft:air".into()];
+        let mut col = vec![0u16; 256 * 384];
+        for (sy, v) in subs {
+            let Some(s) = bedrock::decode_subchunk(&v) else { continue };
+            let Some(l) = s.layers.first() else { continue };
+            let pal: Vec<u16> = l
+                .palette
+                .iter()
+                .map(|p| {
+                    let c = karo_server::proto::nbt::read_compound(&mut karo_server::proto::io::Reader::new(p), karo_server::proto::nbt::Enc::LittleEndian).ok();
+                    let n = c.as_ref().and_then(|c| c.str("name").map(String::from)).unwrap_or_default();
+                    match names.iter().position(|x| *x == n) {
+                        Some(i) => i as u16,
+                        None => {
+                            names.push(n);
+                            (names.len() - 1) as u16
+                        }
+                    }
+                })
+                .collect();
+            let bits = l.bits();
+            for idx in 0..4096usize {
+                let pi = if bits == 0 {
+                    0
+                } else {
+                    let per = 32 / bits as usize;
+                    ((l.words[idx / per] >> ((idx % per) * bits as usize)) & ((1u32 << bits) - 1)) as usize
+                };
+                let (lx, lz, ly) = (idx >> 8, (idx >> 4) & 15, idx & 15);
+                let y = sy as i32 * 16 + ly as i32;
+                if !(-64..320).contains(&y) {
+                    continue;
+                }
+                col[(lx * 16 + lz) * 384 + (y + 64) as usize] = pal.get(pi).copied().unwrap_or(0);
+            }
+        }
+        let biomes = d3.map(|d| parse_data3d(&d)).unwrap_or_default();
+        out.insert((x, z), BChunk { names, col, biomes });
+    }
+    out
+}
+
+/// Data3D → 柱ごとのバイオーム（(x*16+z)*384 + y+64）
+fn parse_data3d(d: &[u8]) -> Vec<u32> {
+    let mut out = vec![0u32; 256 * 384];
+    let mut i = 512;
+    let mut last: Option<(u8, Vec<u32>, Vec<u32>)> = None;
+    for sub in 0..24 {
+        if i >= d.len() {
+            break;
+        }
+        let h = d[i];
+        i += 1;
+        let bits = h >> 1;
+        let (bits, words, pal) = if bits == 0x7f {
+            match &last {
+                Some(l) => l.clone(),
+                None => break,
+            }
+        } else {
+            let wc = bedrock::word_count(bits);
+            let words: Vec<u32> = (0..wc).map(|k| u32::from_le_bytes(d[i + k * 4..i + k * 4 + 4].try_into().unwrap())).collect();
+            i += wc * 4;
+            let n = if bits == 0 {
+                1
+            } else {
+                let n = u32::from_le_bytes(d[i..i + 4].try_into().unwrap()) as usize;
+                i += 4;
+                n
+            };
+            let pal: Vec<u32> = (0..n).map(|k| u32::from_le_bytes(d[i + k * 4..i + k * 4 + 4].try_into().unwrap())).collect();
+            i += n * 4;
+            (bits, words, pal)
+        };
+        for idx in 0..4096usize {
+            let pi = if bits == 0 {
+                0
+            } else {
+                let per = 32 / bits as usize;
+                ((words[idx / per] >> ((idx % per) * bits as usize)) & ((1u32 << bits) - 1)) as usize
+            };
+            let (lx, lz, ly) = (idx >> 8, (idx >> 4) & 15, idx & 15);
+            let at = (lx * 16 + lz) * 384 + sub * 16 + ly + if dimk() == 0 { 0 } else { 64 };
+            if at < out.len() && sub * 16 + ly + if dimk() == 0 { 0 } else { 64 } < 384 {
+                out[at] = pal.get(pi).copied().unwrap_or(0);
+            }
+        }
+        last = Some((bits, words, pal));
+    }
+    out
+}
+
+fn bedrock_biome_names() -> HashMap<u32, String> {
+    let raw: &[u8] = include_bytes!("../../data/vanilla/1.26.66/biomes.json");
+    let v: serde_json::Value = serde_json::from_slice(raw).unwrap();
+    v.as_object().unwrap().iter().map(|(k, v)| (v[0].as_u64().unwrap() as u32, k.clone())).collect()
+}
+
+/// 作ったチャンクを比べる形に
+/// KARO_DIM（0 地上・1 ネザー・2 エンド）
+fn dimk() -> i32 {
+    std::env::var("KARO_DIM").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn to_bchunk(ow: &worldgen::Overworld, g: &worldgen::Generated) -> BChunk {
+    let mut names: Vec<String> = vec![];
+    let mut map: HashMap<u16, u16> = HashMap::new();
+    let h = g.height as usize;
+    // 生成の柱（min_y から h 個）を、-64〜320 の 384 個の柱に置く（外は空気）
+    let at = |i: usize| -> usize { (i / h) * 384 + (g.min_y + 64) as usize + i % h };
+    if h != 384 {
+        map.insert(worldgen::blocks::AIR, 0);
+        names.push("minecraft:air".into());
+    }
+    let mut col = vec![0u16; 256 * 384];
+    for (i, &b) in g.blocks.iter().enumerate() {
+        let id = *map.entry(b).or_insert_with(|| {
+            names.push(wb::to_bedrock(ow.reg.get(b)).0);
+            (names.len() - 1) as u16
+        });
+        col[at(i)] = id;
+    }
+    let ids = wb::biome_ids(&ow.dim.biomes);
+    let mut biomes = vec![0u32; 256 * 384];
+    for (i, b) in g.biomes.iter().enumerate() {
+        biomes[at(i)] = ids[*b as usize];
+    }
+    BChunk { names, col, biomes }
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let cmd = a.get(1).map(|s| s.as_str()).unwrap_or("");
+    match cmd {
+        "mem" => {
+            // メモリの測定: mem <種>（地上の用意・型・チャンク 1 つのあとの RSS と山）
+            let st = || {
+                let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+                let f = |k: &str| s.lines().find(|l| l.starts_with(k)).map(|l| l.split_whitespace().nth(1).unwrap_or("0").parse::<u64>().unwrap_or(0) / 1024).unwrap_or(0);
+                format!("RSS {}MB・山 {}MB", f("VmRSS:"), f("VmHWM:"))
+            };
+            println!("始め: {}", st());
+            let t = worldgen::template::all();
+            println!("型 {} 個のあと: {}", t.len(), st());
+            let seed: i64 = a.get(2).and_then(|v| v.parse().ok()).unwrap_or(12345);
+            let ow = worldgen::Overworld::new(seed);
+            println!("地上の用意のあと: {}", st());
+            let mut cache = worldgen::pool::ProtoCache::new(48);
+            let _ = worldgen::pool::generate(&ow, &mut cache, 0, 0);
+            println!("チャンク 1 つのあと: {}", st());
+        }
+        "blocks" => {
+            let b = karo_server::data::Blocks::load();
+            for s in &b.states {
+                if s.name.contains(&a[2]) {
+                    println!("{} {:?}", s.name, s.states.0);
+                }
+            }
+        }
+        "gen" => {
+            let seed: i64 = a[2].parse().unwrap();
+            let cx: i32 = a[3].parse().unwrap();
+            let cz: i32 = a[4].parse().unwrap();
+            let n: i32 = a.get(5).and_then(|v| v.parse().ok()).unwrap_or(1);
+            let t = Instant::now();
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            eprintln!("用意 {:?}  RSS {} KB", t.elapsed(), rss_kb());
+            let names = bedrock_biome_names();
+            let mut st = Stats::default();
+            let t = Instant::now();
+            let mut cache = worldgen::pool::ProtoCache::new(64);
+            for i in 0..n {
+                for j in 0..n {
+                    let g = worldgen::pool::generate(&ow, &mut cache, cx + i, cz + j);
+                    st.add(&to_bchunk(&ow, &g), &|id| names.get(&id).cloned().unwrap_or(id.to_string()));
+                }
+            }
+            let el = t.elapsed();
+            eprintln!("{} チャンク {:?}（1 チャンク {:.1} ms）  RSS(最大) {} KB", n * n, el, el.as_secs_f64() * 1000.0 / (n * n) as f64, rss_kb());
+            st.print("karo-server");
+        }
+        "proto" => {
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let n: i32 = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(16);
+            let t = Instant::now();
+            for i in 0..n {
+                let _ = ow.proto(i, 0);
+            }
+            eprintln!("1 段目 {n} 個 {:?}（1 つ {:.1} ms）RSS {} KB", t.elapsed(), t.elapsed().as_secs_f64() * 1000.0 / n as f64, rss_kb());
+            let p = &worldgen::terrain::PROF;
+            let c = p[3].load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
+            eprintln!("  角を埋める {:.1} ms", worldgen::density::FILL_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / c / 1000.0);
+            eprintln!("  内訳(1 つ): バイオーム {:.1} ms・岩と流体 {:.1} ms・地表 {:.1} ms", p[0].load(std::sync::atomic::Ordering::Relaxed) as f64 / c / 1000.0, p[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / c / 1000.0, p[2].load(std::sync::atomic::Ordering::Relaxed) as f64 / c / 1000.0);
+        }
+        "pcol" => {
+            // 1 本の柱を、洞窟を掘る前（ノイズだけ）と掘ったあとで並べる: pcol 種 x z y0 y1
+            let seed: i64 = a[2].parse().unwrap();
+            let (x, z, y0, y1): (i32, i32, i32, i32) = (a[3].parse().unwrap(), a[4].parse().unwrap(), a[5].parse().unwrap(), a[6].parse().unwrap());
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let p0 = ow.dim.proto(x >> 4, z >> 4);
+            let p1 = ow.proto(x >> 4, z >> 4);
+            for y in (y0..=y1).rev() {
+                let (lx, lz) = ((x & 15) as usize, (z & 15) as usize);
+                println!("{x} {y} {z}  ノイズ {}  洞窟のあと {}", ow.reg.name(p0.get(lx, y, lz)), ow.reg.name(p1.get(lx, y, lz)));
+            }
+        }
+        "bcol" => {
+            // 次元ごとのチャンクの数と、1 チャンクの (0,0) の柱・パレット・バイオーム
+            let (dim, x, z): (i32, i32, i32) = (a[3].parse().unwrap(), a[4].parse().unwrap(), a[5].parse().unwrap());
+            let mut count: BTreeMap<i32, usize> = BTreeMap::new();
+            for r in DbIter::open(std::path::Path::new(&a[2]), DbFilter { file: None }).expect("db") {
+                let r = r.expect("rec");
+                let Some(k) = bedrock::parse_chunk_key(&r.key) else { continue };
+                if k.tag == bedrock::TAG_VERSION {
+                    *count.entry(k.pos.dim).or_default() += 1;
+                }
+                if (k.pos.dim, k.pos.x, k.pos.z) != (dim, x, z) {
+                    continue;
+                }
+                match k.tag {
+                    bedrock::TAG_SUBCHUNK => {
+                        let Some(s) = bedrock::decode_subchunk(&r.value) else { continue };
+                        for (li, l) in s.layers.iter().enumerate() {
+                            let pal: Vec<String> = l.palette.iter().map(|p| karo_server::proto::nbt::read_compound(&mut karo_server::proto::io::Reader::new(p), karo_server::proto::nbt::Enc::LittleEndian).ok().and_then(|c| c.str("name").map(String::from)).unwrap_or_default()).collect();
+                            if let Some(f) = a.get(6) {
+                                for p in &l.palette {
+                                    if let Ok(c) = karo_server::proto::nbt::read_compound(&mut karo_server::proto::io::Reader::new(p), karo_server::proto::nbt::Enc::LittleEndian) {
+                                        if c.str("name").is_some_and(|n| n.contains(f.as_str())) {
+                                            println!("状態 {:?}", c.get("states"));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            let bits = l.bits();
+                            let col: Vec<String> = (0..16usize)
+                                .map(|y| {
+                                    let pi = if bits == 0 { 0 } else { let per = 32 / bits as usize; ((l.words[y / per] >> ((y % per) * bits as usize)) & ((1u32 << bits) - 1)) as usize };
+                                    pal.get(pi).cloned().unwrap_or_default().trim_start_matches("minecraft:").to_string()
+                                })
+                                .collect();
+                            println!("sub {:?} 層{li} パレット {:?}\n   (0,0) の y 0..15: {:?}", k.sub, pal, col);
+                        }
+                    }
+                    bedrock::TAG_DATA3D => {
+                        let b = parse_data3d(&r.value);
+                        let names = bedrock_biome_names();
+                        let mut set: Vec<String> = b.iter().map(|id| names.get(id).cloned().unwrap_or(id.to_string())).collect();
+                        set.sort();
+                        set.dedup();
+                        let hm: Vec<i16> = r.value[..8].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+                        // 区切りの数（パレットの頭を数える）
+                        let d = &r.value;
+                        let (mut i, mut n) = (512usize, 0);
+                        while i < d.len() {
+                            let bits = d[i] >> 1;
+                            i += 1;
+                            n += 1;
+                            if bits == 0x7f {
+                                continue;
+                            }
+                            i += bedrock::word_count(bits) * 4;
+                            let m = if bits == 0 { 1 } else { let m = u32::from_le_bytes(d[i..i + 4].try_into().unwrap()) as usize; i += 4; m };
+                            i += m * 4;
+                        }
+                        println!("Data3D 高さ(先頭) {hm:?} バイオーム {set:?} 区切り {n}・{} B", d.len());
+                    }
+                    t => println!("tag {t:#x} {} B 先頭 {:?}", r.value.len(), &r.value[..r.value.len().min(8)]),
+                }
+            }
+            println!("次元ごとのチャンク数 {count:?}");
+        }
+        "gencheck" => {
+            // バニラの試験: <前のワールド> <後のワールド> [数]。後にだけある地上のチャンクが、この場で作ったものと同じか
+            use karo_server::world::kwf;
+            let (before, after) = (std::path::Path::new(&a[2]), std::path::Path::new(&a[3]));
+            let max: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(30);
+            let blocks = karo_server::data::Blocks::load();
+            let air = blocks.default_of("minecraft:air").map(|b| b.network_hash).unwrap_or(0);
+            let list = |root: &std::path::Path| -> std::collections::BTreeSet<(i32, i32)> {
+                let mut out = std::collections::BTreeSet::new();
+                for (dim, rx, rz) in kwf::list_regions(root).unwrap_or_default() {
+                    if dim != dimk() {
+                        continue;
+                    }
+                    if let Ok(r) = kwf::Region::open(&kwf::region_path(root, dim, rx, rz)) {
+                        for (x, z) in r.present() {
+                            out.insert((rx * 32 + x, rz * 32 + z));
+                        }
+                    }
+                }
+                out
+            };
+            let old = list(before);
+            let new: Vec<(i32, i32)> = list(after).into_iter().filter(|p| !old.contains(p)).collect();
+            let seed = worldgen::server::seed_of(after).unwrap_or(0);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let hashes: Vec<u32> = ow.reg.list.iter().map(|j| worldgen::bedrock::resolve(&blocks, j).unwrap_or(0)).collect();
+            let mut cache = worldgen::pool::ProtoCache::new(64);
+            let w = karo_server::world::source::KwfWorld::open(after, &blocks).expect("world").in_dim(dimk());
+            let (mut ok, mut ng, mut solid) = (0, 0, 0u64);
+            for &(cx, cz) in new.iter().take(max) {
+                let g = worldgen::pool::generate(&ow, &mut cache, cx, cz);
+                let h = g.height as usize;
+                let mut bad = None;
+                for (x, z) in [(0usize, 0usize), (7, 9), (15, 15)] {
+                    for yi in 0..h {
+                        let y = g.min_y + yi as i32;
+                        let e = hashes[g.blocks[(x * 16 + z) * h + yi] as usize];
+                        let got = w.block_at([cx * 16 + x as i32, y, cz * 16 + z as i32], &blocks, air, 0).unwrap_or(air);
+                        if got != air {
+                            solid += 1;
+                        }
+                        if got != e && bad.is_none() {
+                            bad = Some((x, y, z, w.describe(got), w.describe(e)));
+                        }
+                    }
+                }
+                if std::env::var("GENCHECK_COL").is_ok() && bad.is_some() && ng == 0 {
+                    for yi in 0..h.min(24) {
+                        let y = g.min_y + yi as i32;
+                        let e = hashes[g.blocks[yi] as usize];
+                        let got = w.block_at([cx * 16, y, cz * 16], &blocks, air, 0).unwrap_or(air);
+                        println!("    y {y}: 保存 {} / 作り直し {}", w.describe(got), w.describe(e));
+                    }
+                }
+                match bad {
+                    None => ok += 1,
+                    Some(b) => {
+                        ng += 1;
+                        if ng <= 3 {
+                            println!("  違う: チャンク {cx},{cz} {b:?}");
+                        }
+                    }
+                }
+            }
+            println!("新しくできたチャンク {}（見たのは {}）: 同じ {ok}・違う {ng}・空気でないブロック {solid}", new.len(), new.len().min(max));
+            if ok > 0 && ng == 0 && solid > 0 {
+                println!("確認OK: 保存されていない所にバニラの地形ができ、作り直したものと同じ（{ok} チャンク）");
+            } else {
+                println!("確認NG: 同じ {ok}・違う {ng}・空気でない {solid}");
+            }
+        }
+        "flatcheck" => {
+            // フラットの試験: <前のワールド> <後のワールド>。後にだけある地上のチャンクの柱が、level.dat の層どおりか
+            use karo_server::world::kwf;
+            let (before, after) = (std::path::Path::new(&a[2]), std::path::Path::new(&a[3]));
+            let blocks = karo_server::data::Blocks::load();
+            let air = blocks.default_of("minecraft:air").map(|b| b.network_hash).unwrap_or(0);
+            let list = |root: &std::path::Path| -> std::collections::BTreeSet<(i32, i32)> {
+                let mut out = std::collections::BTreeSet::new();
+                for (dim, rx, rz) in kwf::list_regions(root).unwrap_or_default() {
+                    if dim != 0 {
+                        continue;
+                    }
+                    if let Ok(r) = kwf::Region::open(&kwf::region_path(root, 0, rx, rz)) {
+                        for (x, z) in r.present() {
+                            out.insert((rx * 32 + x, rz * 32 + z));
+                        }
+                    }
+                }
+                out
+            };
+            let old = list(before);
+            let new: Vec<(i32, i32)> = list(after).into_iter().filter(|p| !old.contains(p)).collect();
+            let (_, js) = worldgen::server::generator_of(after);
+            let layers = worldgen::server::flat_layers(js.as_deref());
+            let (subs, _) = worldgen::server::flat_chunk(&layers, &blocks, air, 0);
+            let mut want = vec![air; 384];
+            for (sy, v, _) in &subs {
+                for ly in 0..16usize {
+                    want[((*sy as i32 * 16 + 64) as usize) + ly] = v[ly];
+                }
+            }
+            let w = karo_server::world::source::KwfWorld::open(after, &blocks).expect("world");
+            let (mut ok, mut ng) = (0, 0);
+            for &(cx, cz) in &new {
+                let mut bad = None;
+                for (x, z) in [(0, 0), (7, 9), (15, 15)] {
+                    for (i, &e) in want.iter().enumerate() {
+                        let y = i as i32 - 64;
+                        let got = w.block_at([cx * 16 + x, y, cz * 16 + z], &blocks, air, 0).unwrap_or(air);
+                        if got != e && bad.is_none() {
+                            bad = Some((x, y, z, w.describe(got), w.describe(e)));
+                        }
+                    }
+                }
+                match bad {
+                    None => ok += 1,
+                    Some(b) => {
+                        ng += 1;
+                        if ng <= 3 {
+                            println!("  違う: チャンク {cx},{cz} {b:?}");
+                        }
+                    }
+                }
+            }
+            println!("層 {:?}（下の y {}・バイオーム {}）", layers.1, layers.0, layers.2);
+            println!("新しくできたチャンク {}: 層どおり {ok}・違う {ng}", new.len());
+            if !new.is_empty() && ng == 0 {
+                println!("確認OK: 保存されていない所が層どおりにできた（{ok} チャンク）");
+            } else {
+                println!("確認NG: 新しいチャンク {}・違う {ng}", new.len());
+            }
+        }
+        "bds" => {
+            let max: usize = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(100000);
+            let chunks = read_bds(std::path::Path::new(&a[2]), max, true);
+            let names = bedrock_biome_names();
+            let mut st = Stats::default();
+            for c in chunks.values() {
+                st.add(c, &|id| names.get(&id).cloned().unwrap_or(id.to_string()));
+            }
+            st.print("BDS");
+        }
+        "bgrid" => {
+            // 違いの多いチャンクの、y でのバイオームを並べて見る
+            let seed: i64 = a[2].parse().unwrap();
+            let y: usize = (a[4].parse::<i32>().unwrap() + 64) as usize;
+            let chunks = read_bds(std::path::Path::new(&a[3]), 400, true);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut cache = worldgen::pool::ProtoCache::new(64);
+            let mut shown = 0;
+            for (&(x, z), b) in &chunks {
+                let g = worldgen::pool::generate(&ow, &mut cache, x, z);
+                let k = to_bchunk(&ow, &g);
+                if b.biomes.is_empty() {
+                    continue;
+                }
+                let diff = (0..256).filter(|c| b.biomes[c * 384 + y] != k.biomes[c * 384 + y]).count();
+                if diff < 40 || b.biomes.is_empty() {
+                    continue;
+                }
+                println!("チャンク {x},{z}: 違い {diff}");
+                for zz in 0..16 {
+                    let row = |c: &BChunk| (0..16).map(|xx| format!("{:>3}", c.biomes[(xx * 16 + zz) * 384 + y])).collect::<Vec<_>>().join("");
+                    println!("  {}   |  {}", row(b), row(&k));
+                }
+                shown += 1;
+                if shown >= 3 {
+                    break;
+                }
+            }
+        }
+        "bshift" => {
+            // BDS のバイオームと、こちらを (dx,dy,dz) ずらしたものの一致率
+            let seed: i64 = a[2].parse().unwrap();
+            let max: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(150);
+            let chunks = read_bds(std::path::Path::new(&a[3]), max, true);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut cache = worldgen::pool::ProtoCache::new(64);
+            let mut ours: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+            for &(x, z) in chunks.keys() {
+                let g = worldgen::pool::generate(&ow, &mut cache, x, z);
+                ours.insert((x, z), to_bchunk(&ow, &g).biomes);
+            }
+            let get = |wx: i32, yi: usize, wz: i32| -> Option<u32> {
+                let k = ours.get(&(wx.div_euclid(16), wz.div_euclid(16)))?;
+                if k.is_empty() { return None; }
+                Some(k[((wx.rem_euclid(16) * 16 + wz.rem_euclid(16)) as usize) * 384 + yi])
+            };
+            let mut res = vec![];
+            for dy in [-6i32, -4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 8] {
+                for dx in -1..=3 {
+                    for dz in -1..=4 {
+                        let (mut n, mut same) = (0u64, 0u64);
+                        for (&(cx, cz), b) in &chunks {
+                            if b.biomes.is_empty() { continue; }
+                            for c in 0..256usize {
+                                let (lx, lz) = ((c / 16) as i32, (c % 16) as i32);
+                                for yi in (8..376).step_by(16) {
+                                    let bv = b.biomes[c * 384 + yi];
+                                    let Some(v) = get(cx * 16 + lx + dx, (yi as i32 + dy) as usize, cz * 16 + lz + dz) else { continue };
+                                    n += 1;
+                                    if v == bv { same += 1; }
+                                }
+                            }
+                        }
+                        res.push((same as f64 / n.max(1) as f64, dx, dy, dz, n));
+                    }
+                }
+            }
+            res.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            for r in res.iter().take(12) { println!("dx {:>2} dy {:>2} dz {:>2}: {:.4} ({} 点)", r.1, r.2, r.3, r.0, r.4); }
+            if let Some(r) = res.iter().find(|r| r.1 == 0 && r.2 == 0 && r.3 == 0) { println!("ずらし無し: {:.4}", r.0); }
+        }
+        "bexact" => {
+            // バイオームをブロックごとの気候で選んだら BDS に近いか（地表の高さで比べる）
+            let seed: i64 = a[2].parse().unwrap();
+            let max: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(60);
+            let step: i32 = a.get(5).and_then(|v| v.parse().ok()).unwrap_or(1);
+            let chunks = read_bds(std::path::Path::new(&a[3]), max, true);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let d = &ow.dim;
+            let ids = wb::biome_ids(&d.biomes);
+            let mut ctx = worldgen::density::Ctx::new(&d.graph, 1 << 28, 1 << 28, d.min_y, d.height);
+            let r = d.roots;
+            let q = worldgen::biome::q;
+            let offs: Vec<(i32, i32)> = vec![(0, 0), (2, 2), (-2, -2), (0, 2), (2, 0)];
+            let mut same = vec![0u64; offs.len()];
+            let mut n = 0u64;
+            let (mut col, mut scratch) = (vec![], vec![]);
+            for (&(cx, cz), b) in &chunks {
+                if b.biomes.is_empty() { continue; }
+                for c in 0..256usize {
+                    let (lx, lz) = ((c / 16) as i32, (c % 16) as i32);
+                    let base = c * 384;
+                    let Some(yi) = (0..384).rev().find(|&yi| is_terrain(&b.names[b.col[base + yi] as usize])) else { continue };
+                    let bv = b.biomes[base + yi];
+                    n += 1;
+                    for (oi, &(o, oy)) in offs.iter().enumerate() {
+                        let qz = |v: i32| if step > 1 { v.div_euclid(step) * step } else { v };
+                        let x = qz(cx * 16 + lx - o);
+                        let z = qz(cz * 16 + lz - o);
+                        let y = qz(yi as i32 - 64 - oy);
+                        let climate = [
+                            q(ctx.eval(r.temperature, x, 0, z)),
+                            q(ctx.eval(r.vegetation, x, 0, z)),
+                            q(ctx.eval(r.continents, x, 0, z)),
+                            q(ctx.eval(r.erosion, x, 0, z)),
+                            q(ctx.eval(r.ridges, x, 0, z)),
+                        ];
+                        let depth = [q(ctx.eval(r.depth, x, y, z))];
+                        d.biomes.column(climate, &depth, &mut col, &mut scratch);
+                        if ids[col[0] as usize] == bv { same[oi] += 1; }
+                    }
+                }
+            }
+            for (oi, o) in offs.iter().enumerate() { println!("ずらし {:?}: 同じ {:.2}%", o, same[oi] as f64 * 100.0 / n as f64); }
+        }
+        "bexact3" => {
+            // 全部の高さで: xz はブロックごと、y の取り方を変えて比べる
+            let seed: i64 = a[2].parse().unwrap();
+            let max: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(30);
+            let chunks = read_bds(std::path::Path::new(&a[3]), max, true);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let d = &ow.dim;
+            let ids = wb::biome_ids(&d.biomes);
+            let mut ctx = worldgen::density::Ctx::new(&d.graph, 1 << 28, 1 << 28, d.min_y, d.height);
+            let r = d.roots;
+            let q = worldgen::biome::q;
+            let ymodes: Vec<(&str, fn(i32) -> i32)> = vec![
+                ("y そのまま", |y| y),
+                ("y を 4 で切る", |y| y.div_euclid(4) * 4),
+                ("y を 4 で切って +2", |y| y.div_euclid(4) * 4 + 2),
+                ("y-2 を 4 で切る", |y| (y - 2).div_euclid(4) * 4),
+                ("y+2 を 4 で切る", |y| (y + 2).div_euclid(4) * 4),
+                ("y を 8 で切る", |y| y.div_euclid(8) * 8),
+            ];
+            let mut same = vec![0u64; ymodes.len()];
+            let mut fz = 0u64; let mut n = 0u64;
+            let (mut col, mut scratch) = (vec![], vec![]);
+            for (&(cx, cz), b) in &chunks {
+                if b.biomes.is_empty() { continue; }
+                let kb = { let mut cache = worldgen::pool::ProtoCache::new(16); let g = worldgen::pool::generate(&ow, &mut cache, cx, cz); to_bchunk(&ow, &g).biomes };
+                for c in (0..256usize).step_by(3) {
+                    let (lx, lz) = ((c / 16) as i32, (c % 16) as i32);
+                    let (x, z) = (cx * 16 + lx, cz * 16 + lz);
+                    let climate = [
+                        q(ctx.eval(r.temperature, x, 0, z)),
+                        q(ctx.eval(r.vegetation, x, 0, z)),
+                        q(ctx.eval(r.continents, x, 0, z)),
+                        q(ctx.eval(r.erosion, x, 0, z)),
+                        q(ctx.eval(r.ridges, x, 0, z)),
+                    ];
+                    for yi in (1..383).step_by(3) {
+                        let bv = b.biomes[c * 384 + yi];
+                        if kb[c * 384 + yi] == bv { fz += 1; }
+                        n += 1;
+                        for (mi, m) in ymodes.iter().enumerate() {
+                            let y = (m.1)(yi as i32 - 64);
+                            let depth = [q(ctx.eval(r.depth, x, y, z))];
+                            d.biomes.column(climate, &depth, &mut col, &mut scratch);
+                            if ids[col[0] as usize] == bv { same[mi] += 1; }
+                        }
+                    }
+                }
+            }
+            println!("今のやり方: 同じ {:.2}%", fz as f64 * 100.0 / n as f64);
+            for (mi, m) in ymodes.iter().enumerate() { println!("{}: 同じ {:.2}%", m.0, same[mi] as f64 * 100.0 / n as f64); }
+        }
+        "blockbio" => {
+            // ブロックの数を、置かれた所のバイオームごとに BDS とこちらで比べる（高さの帯つき）
+            let seed: i64 = a[2].parse().unwrap();
+            let max: usize = a[4].parse().unwrap();
+            let want: Vec<String> = a[5..].iter().map(|v| v.to_string()).collect();
+            let chunks = read_bds(std::path::Path::new(&a[3]), max, true);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let names = bedrock_biome_names();
+            let bn = |id: u32| names.get(&id).cloned().unwrap_or(id.to_string());
+            let mut cache = worldgen::pool::ProtoCache::new(64);
+            let mut cnt: HashMap<(String, String, i32), [u64; 2]> = HashMap::new();
+            for (&(x, z), b) in &chunks {
+                if b.biomes.is_empty() { continue; }
+                let g = worldgen::pool::generate(&ow, &mut cache, x, z);
+                let k = to_bchunk(&ow, &g);
+                for (side, ch) in [(0usize, b), (1, &k)] {
+                    for i in 0..256 * 384 {
+                        let n = &ch.names[ch.col[i] as usize];
+                        let n = n.trim_start_matches("minecraft:");
+                        if want.iter().any(|w| w == n) {
+                            let band = ((i % 384) as i32 - 64).div_euclid(32) * 32;
+                            cnt.entry((n.to_string(), bn(ch.biomes[i]), band)).or_default()[side] += 1;
+                        }
+                    }
+                }
+            }
+            let mut v: Vec<_> = cnt.into_iter().collect();
+            v.sort_by(|a, b| (b.1[0] + b.1[1]).cmp(&(a.1[0] + a.1[1])));
+            let nc = chunks.len() as f64;
+            for ((n, bi, band), c) in v.iter().take(40) { println!("{n:<16} {bi:<22} y{band:>4}: BDS {:>7.1}  karo {:>7.1}", c[0] as f64 / nc, c[1] as f64 / nc); }
+        }
+        "live" => {
+            // 骨粉・ボーナスチェストの口（feature_live.rs）を、作ったチャンクの上で試す。live 種 x z 名前（grass か bonemeal の表の名前） [地表からの y のずれ | =y0 [ずれ]]
+            let seed: i64 = a[2].parse().unwrap();
+            let (x, z): (i32, i32) = (a[3].parse().unwrap(), a[4].parse().unwrap());
+            let kind = a[5].as_str();
+            let dy: i32 = a.get(6).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut cache = worldgen::pool::ProtoCache::new(64);
+            let mut gs: HashMap<(i32, i32), worldgen::Generated> = HashMap::new();
+            for cx in (x >> 4) - 1..=(x >> 4) + 1 { for cz in (z >> 4) - 1..=(z >> 4) + 1 { gs.insert((cx, cz), worldgen::pool::generate(&ow, &mut cache, cx, cz)); } }
+            let g0 = &gs[&(x >> 4, z >> 4)];
+            let h = g0.height;
+            let top = g0.heights[((x & 15) * 16 + (z & 15)) as usize] as i32 - 1;
+            // y のずれが "=64" の形なら、その高さから下へ空気でない最初のブロック（ネザーなど天井のある所）
+            let y = match a.get(6).and_then(|v| v.strip_prefix('=')).and_then(|v| v.parse::<i32>().ok()) {
+                Some(y0) => {
+                    let col = ((x & 15) * 16 + (z & 15)) * h;
+                    let mut y = y0;
+                    while y > g0.min_y && ow.reg.name(g0.blocks[(col + (y - g0.min_y)) as usize]) == "minecraft:air" { y -= 1; }
+                    y + a.get(7).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0)
+                }
+                None => top + dy,
+            };
+            println!("位置 {x} {y} {z} = {}", ow.reg.name(g0.blocks[(((x & 15) * 16 + (z & 15)) * h + (y - g0.min_y)) as usize]));
+            let mut read = |bx: i32, by: i32, bz: i32| -> Option<u16> {
+                let g = gs.get(&(bx >> 4, bz >> 4))?;
+                if by < g.min_y || by >= g.min_y + h { return None; }
+                Some(g.blocks[(((bx & 15) * 16 + (bz & 15)) * h + (by - g.min_y)) as usize])
+            };
+            let biome = worldgen::structure::biome_at(&ow.dim, x, y, z);
+            let whole = kind.ends_with("bonus_chest");
+            let out = ow.features.place_live(&ow, kind, [x, y, z], biome, 99, (8, 10, 40), whole, &mut read);
+            let Some(out) = out else { println!("置けない"); return; };
+            let mut cnt: HashMap<String, usize> = HashMap::new();
+            for (_, b) in &out.set { *cnt.entry(ow.reg.name(*b).to_string()).or_default() += 1; }
+            println!("バイオーム {} 変わった {} 箱 {:?}", ow.dim.biomes.names[biome as usize], out.set.len(), out.bes.iter().map(|b| b.0).collect::<Vec<_>>());
+            for (k, v) in cnt { println!("  {k} {v}"); }
+        }
+        "spawn" => {
+            // Java の NoiseSpawnFinder（内陸・川でない所を原点の近くから探す）の結果と、そのまわりの地表
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let (x, z) = worldgen::spawn::noise_spawn(&ow.dim);
+            println!("種 {seed}: 気候で選んだ所 ({x}, {z})");
+        }
+        "trees" => {
+            // 木の根元（丸太の下が土・草・ポドゾル）の数を、バイオームと丸太の種類ごとに比べる
+            let seed: i64 = a[2].parse().unwrap();
+            let max: usize = a[4].parse().unwrap();
+            let chunks = read_bds(std::path::Path::new(&a[3]), max, true);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let names = bedrock_biome_names();
+            let bn = |id: u32| names.get(&id).cloned().unwrap_or(id.to_string());
+            let mut cache = worldgen::pool::ProtoCache::new(64);
+            let mut cnt: HashMap<(String, String), [u64; 2]> = HashMap::new();
+            for (&(x, z), b) in &chunks {
+                if b.biomes.is_empty() { continue; }
+                let g = worldgen::pool::generate(&ow, &mut cache, x, z);
+                let k = to_bchunk(&ow, &g);
+                for (side, ch) in [(0usize, b), (1, &k)] {
+                    for c in 0..256 {
+                        for yi in 1..384 {
+                            let i = c * 384 + yi;
+                            let n = ch.names[ch.col[i] as usize].trim_start_matches("minecraft:");
+                            if !(n.ends_with("_log")) { continue; }
+                            let below = ch.names[ch.col[i - 1] as usize].trim_start_matches("minecraft:");
+                            if matches!(below, "dirt" | "grass_block" | "podzol" | "coarse_dirt" | "mud" | "rooted_dirt" | "moss_block") {
+                                cnt.entry((n.to_string(), bn(ch.biomes[i]))).or_default()[side] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut v: Vec<_> = cnt.into_iter().collect();
+            v.sort_by(|a, b| (b.1[0] + b.1[1]).cmp(&(a.1[0] + a.1[1])));
+            let nc = chunks.len() as f64;
+            for ((n, bi), c) in v.iter().take(30) { println!("{n:<16} {bi:<22}: BDS {:>6.2}  karo {:>6.2}", c[0] as f64 / nc, c[1] as f64 / nc); }
+        }
+        "colstat" => {
+            // そのブロックの縦の並び（つながった柱）の数と長さを比べる（昆布の長さなど）
+            let seed: i64 = a[2].parse().unwrap();
+            let max: usize = a[4].parse().unwrap();
+            let want: Vec<String> = a[5..].iter().map(|v| v.to_string()).collect();
+            let chunks = read_bds(std::path::Path::new(&a[3]), max, true);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut cache = worldgen::pool::ProtoCache::new(64);
+            let mut st = [[0u64; 3]; 2];
+            let mut hist = [[0u64; 24]; 2];
+            for &(x, z) in chunks.keys() {
+                let b = &chunks[&(x, z)];
+                let g = worldgen::pool::generate(&ow, &mut cache, x, z);
+                let k = to_bchunk(&ow, &g);
+                for (side, ch) in [(0usize, b), (1, &k)] {
+                    for c in 0..256 {
+                        let mut run = 0;
+                        for yi in 0..=384 {
+                            let hit = yi < 384 && want.iter().any(|w| ch.names[ch.col[c * 384 + yi] as usize].trim_start_matches("minecraft:") == w);
+                            if hit {
+                                run += 1;
+                            } else if run > 0 {
+                                st[side][0] += 1;
+                                st[side][1] += run as u64;
+                                hist[side][run.min(23)] += 1;
+                                run = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            for (side, nm) in ["BDS", "karo"].iter().enumerate() {
+                println!("{nm}: 柱 {} 個・ブロック {}・平均の長さ {:.2}・長さの分布 {:?}", st[side][0], st[side][1], st[side][1] as f64 / st[side][0].max(1) as f64, &hist[side][1..]);
+            }
+        }
+        "find" => {
+            // BDS のチャンクから、その名前のブロックの位置と、まわり 4 方向のブロックを出す
+            let chunks = read_bds(std::path::Path::new(&a[2]), 100000, false);
+            let mut n = 0;
+            for (&(cx, cz), b) in &chunks {
+                for c in 0..256 {
+                    for yi in 0..384 {
+                        if b.names[b.col[c * 384 + yi] as usize].trim_start_matches("minecraft:") != a[3] { continue; }
+                        let (lx, lz) = (c / 16, c % 16);
+                        let nb = |dx: i32, dz: i32| -> String {
+                            let (x, z) = (lx as i32 + dx, lz as i32 + dz);
+                            if !(0..16).contains(&x) || !(0..16).contains(&z) { return "-".into(); }
+                            b.names[b.col[(x as usize * 16 + z as usize) * 384 + yi] as usize].trim_start_matches("minecraft:").to_string()
+                        };
+                        println!("({}, {}, {}) 北 {} 南 {} 西 {} 東 {}", cx * 16 + lx as i32, yi as i32 - 64, cz * 16 + lz as i32, nb(0, -1), nb(0, 1), nb(-1, 0), nb(1, 0));
+                        n += 1;
+                        if n >= 8 { return; }
+                    }
+                }
+            }
+        }
+        "states" => {
+            // BDS のワールドで、名前に <文字> を含むブロックを、状態ごとに数える（層ごと・地上だけ）
+            let f = a[3].clone();
+            let mut cnt: BTreeMap<String, u64> = BTreeMap::new();
+            for r in DbIter::open(std::path::Path::new(&a[2]), DbFilter { file: None }).expect("db") {
+                let r = r.expect("rec");
+                let Some(k) = bedrock::parse_chunk_key(&r.key) else { continue };
+                if k.pos.dim != dimk() || k.tag != bedrock::TAG_SUBCHUNK {
+                    continue;
+                }
+                let Some(s) = bedrock::decode_subchunk(&r.value) else { continue };
+                for (li, l) in s.layers.iter().enumerate() {
+                    let pal: Vec<Option<String>> = l
+                        .palette
+                        .iter()
+                        .map(|p| {
+                            let c = karo_server::proto::nbt::read_compound(&mut karo_server::proto::io::Reader::new(p), karo_server::proto::nbt::Enc::LittleEndian).ok()?;
+                            let n = c.str("name")?.to_string();
+                            if !n.contains(f.as_str()) {
+                                return None;
+                            }
+                            Some(format!("層{li} {n} {:?}", c.get("states")))
+                        })
+                        .collect();
+                    if pal.iter().all(|p| p.is_none()) {
+                        continue;
+                    }
+                    let bits = l.bits();
+                    for i in 0..4096usize {
+                        let pi = if bits == 0 { 0 } else { let per = 32 / bits as usize; ((l.words[i / per] >> ((i % per) * bits as usize)) & ((1u32 << bits) - 1)) as usize };
+                        if let Some(Some(n)) = pal.get(pi) {
+                            *cnt.entry(n.clone()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            for (k, v) in cnt {
+                println!("{v:>9} {k}");
+            }
+        }
+        "yhist" => {
+            // その名前のブロックの数を y ごとに比べる（8 ごと）
+            let seed: i64 = a[2].parse().unwrap();
+            let max: usize = a[4].parse().unwrap();
+            let want: Vec<String> = a[5..].iter().map(|v| v.to_string()).collect();
+            let chunks = read_bds(std::path::Path::new(&a[3]), max, true);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut cache = worldgen::pool::ProtoCache::new(64);
+            let mut h = [[0u64; 48]; 2];
+            for &(x, z) in chunks.keys() {
+                let b = &chunks[&(x, z)];
+                let g = worldgen::pool::generate(&ow, &mut cache, x, z);
+                let k = to_bchunk(&ow, &g);
+                for (side, ch) in [(0usize, b), (1, &k)] {
+                    for c in 0..256 {
+                        for yi in 0..384 {
+                            if want.iter().any(|w| ch.names[ch.col[c * 384 + yi] as usize].trim_start_matches("minecraft:") == w) {
+                                h[side][yi / 8] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..48 {
+                if h[0][i] + h[1][i] > 0 {
+                    println!("y {:>4}..{:>4}: BDS {:>7}  karo {:>7}", i as i32 * 8 - 64, i as i32 * 8 - 57, h[0][i], h[1][i]);
+                }
+            }
+        }
+        "cross" => {
+            // BDS で <名前> の所（y の範囲）に、karo では何があるか。逆向きも
+            let seed: i64 = a[2].parse().unwrap();
+            let max: usize = a[4].parse().unwrap();
+            let name = a[5].clone();
+            let (y0, y1): (i32, i32) = (a[6].parse().unwrap(), a[7].parse().unwrap());
+            let chunks = read_bds(std::path::Path::new(&a[3]), max, true);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut cache = worldgen::pool::ProtoCache::new(64);
+            let mut m: [BTreeMap<String, u64>; 2] = [BTreeMap::new(), BTreeMap::new()];
+            for &(x, z) in chunks.keys() {
+                let b = &chunks[&(x, z)];
+                let g = worldgen::pool::generate(&ow, &mut cache, x, z);
+                let k = to_bchunk(&ow, &g);
+                for c in 0..256 {
+                    for y in y0..=y1 {
+                        let yi = (y + 64) as usize;
+                        let nb = b.names[b.col[c * 384 + yi] as usize].trim_start_matches("minecraft:");
+                        let nk = k.names[k.col[c * 384 + yi] as usize].trim_start_matches("minecraft:");
+                        if nb == name && nk != name {
+                            if std::env::var("CROSS_SHOW").is_ok() && m[0].values().sum::<u64>() % 400 == 0 {
+                                let col = |ch: &BChunk| (y - 6..=y + 6).map(|yy| ch.names[ch.col[c * 384 + (yy + 64) as usize] as usize].trim_start_matches("minecraft:").chars().take(5).collect::<String>()).collect::<Vec<_>>().join(" ");
+                                println!("({}, {y}, {}) BDS: {}\n             karo: {}", x * 16 + (c / 16) as i32, z * 16 + (c % 16) as i32, col(b), col(&k));
+                            }
+                            *m[0].entry(nk.to_string()).or_default() += 1;
+                        }
+                        if nk == name && nb != name {
+                            *m[1].entry(nb.to_string()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            for (i, t) in ["BDS だけ <名前>・karo では", "karo だけ <名前>・BDS では"].iter().enumerate() {
+                let mut v: Vec<_> = m[i].iter().collect();
+                v.sort_by(|a, b| b.1.cmp(a.1));
+                println!("{t}: {:?}", &v[..v.len().min(10)]);
+            }
+        }
+        "zoom" => {
+            // BDS のバイオームの境目が 4 ブロックの格子に乗っているか
+            let chunks = read_bds(std::path::Path::new(&a[2]), 300, true);
+            let (mut inside, mut across, mut ny_in, mut ny_across) = (0u64, 0u64, 0u64, 0u64);
+            for c in chunks.values() {
+                if c.biomes.is_empty() {
+                    continue;
+                }
+                for x in 0..15 {
+                    for z in 0..16 {
+                        for y in 0..384 {
+                            if c.biomes[(x * 16 + z) * 384 + y] != c.biomes[((x + 1) * 16 + z) * 384 + y] {
+                                if (x + 1) % 4 == 0 { across += 1 } else { inside += 1 }
+                            }
+                        }
+                    }
+                }
+                for x in 0..16 {
+                    for z in 0..16 {
+                        for y in 0..383 {
+                            if c.biomes[(x * 16 + z) * 384 + y] != c.biomes[(x * 16 + z) * 384 + y + 1] {
+                                if (y + 1) % 4 == 0 { ny_across += 1 } else { ny_in += 1 }
+                            }
+                        }
+                    }
+                }
+            }
+            println!("x の変わり目: 格子の上 {across}・格子の中 {inside} / y の変わり目: 格子の上 {ny_across}・中 {ny_in}");
+        }
+        "bes" => {
+            // 構造物の箱の中身とエンティティ: bes <種> <cx0> <cz0> <半径>（KARO_DIM で次元）
+            let seed: i64 = a[2].parse().unwrap();
+            let (x0, z0, r): (i32, i32, i32) = (a[3].parse().unwrap(), a[4].parse().unwrap(), a[5].parse().unwrap());
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut cache = worldgen::pool::ProtoCache::new(256);
+            for cx in x0 - r..=x0 + r {
+                for cz in z0 - r..=z0 + r {
+                    let g = worldgen::pool::generate(&ow, &mut cache, cx, cz);
+                    for (p, be) in &g.block_entities {
+                        println!("箱 {p:?} {be:?}");
+                    }
+                    for e in &g.entities {
+                        println!("物 {e:?}");
+                    }
+                }
+            }
+        }
+        "qbio" => {
+            // チャンクの 4 ブロックごとの Java バイオーム（getNoiseBiome）: qbio 種 cx cz → 「qy qz qx 名前」（qy はワールドの下から）
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let (cx, cz): (i32, i32) = (a[3].parse().unwrap(), a[4].parse().unwrap());
+            let p = ow.proto(cx, cz);
+            let ny = (p.height / 4) as usize;
+            for qy in 0..ny {
+                for qz in 0..4usize {
+                    for qx in 0..4usize {
+                        let b = p.qbiomes[((qx + 4) * 12 + qz + 4) * ny + qy];
+                        println!("{qy} {qz} {qx} {}", ow.dim.biomes.names[b as usize]);
+                    }
+                }
+            }
+        }
+        "bpts" => {
+            // BDS の写しと見比べる: bpts 種 < 「x,z,名前」の並び → 「x,z,BDS の名前,karo の統合版の名前」（y 64 の 4 ブロックごとのバイオーム）
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let d = &ow.dim;
+            let mut ctx = worldgen::density::Ctx::new(&d.graph, 1 << 28, 1 << 28, d.min_y, d.noise_height);
+            let (mut col, mut scratch) = (vec![], vec![]);
+            let qy = ((64 - d.min_y) / 4) as usize;
+            for line in std::io::stdin().lines() {
+                let line = line.unwrap();
+                for t in line.split_whitespace() {
+                    let f: Vec<&str> = t.split(',').collect();
+                    if f.len() < 3 {
+                        continue;
+                    }
+                    let (x, z): (i32, i32) = (f[0].parse().unwrap(), f[1].parse().unwrap());
+                    d.biome_column(&mut ctx, x & !3, z & !3, &mut col, &mut scratch);
+                    let n = &d.biomes.names[col[qy.min(col.len() - 1)] as usize];
+                    println!("{x},{z},{},{}", f[2], worldgen::biome::bedrock_name(n));
+                }
+            }
+        }
+        "cbio" => {
+            // 独自バイオームの置き換えの見積もり: cbio 種 biomes のフォルダ x0 z0 x1 z1（ブロック）→ 「x,z,統合版の名前」（4 ブロックごと・y 64）
+            let seed: i64 = a[2].parse().unwrap();
+            let mut defs = vec![];
+            let mut files: Vec<_> = std::fs::read_dir(&a[3]).unwrap().filter_map(|e| e.ok().map(|e| e.path())).collect();
+            files.sort();
+            for (i, f) in files.iter().enumerate() {
+                let j: serde_json::Value = serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap();
+                if let Some(mut d) = karo_server::game::bp::biome::parse(&j) {
+                    d.id = 30000 + i as u16;
+                    defs.push(d);
+                }
+            }
+            let raw: &[u8] = include_bytes!("../../data/vanilla/1.26.66/biomes.json");
+            let bj: serde_json::Value = serde_json::from_slice(raw).unwrap();
+            let bid = |n: &str| bj.get(n).and_then(|e| e[0].as_u64()).map(|x| x as u32);
+            let names: std::collections::HashMap<u32, String> = bj.as_object().unwrap().iter().filter_map(|(k, v)| v[0].as_u64().map(|i| (i as u32, k.clone()))).collect();
+            let c = worldgen::custom_biome::Custom::from_defs(&defs, seed, &bid, &|_| Some(0)).expect("置き換えが無い");
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let d = &ow.dim;
+            let ids = worldgen::bedrock::biome_ids(&d.biomes);
+            let mut ctx = worldgen::density::Ctx::new(&d.graph, 1 << 28, 1 << 28, d.min_y, d.noise_height);
+            let (mut col, mut scratch) = (vec![], vec![]);
+            let qy = ((64 - d.min_y) / 4) as usize;
+            let v: Vec<i32> = a[4..8].iter().map(|x| x.parse().unwrap()).collect();
+            for x in (v[0]..=v[2]).step_by(4) {
+                for z in (v[1]..=v[3]).step_by(4) {
+                    d.biome_column(&mut ctx, x & !3, z & !3, &mut col, &mut scratch);
+                    let b = c.biome(ids[col[qy.min(col.len() - 1)] as usize], x >> 2, z >> 2);
+                    let n = defs.iter().find(|d| d.id as u32 == b).map(|d| d.name.clone()).or_else(|| names.get(&b).cloned()).unwrap_or_default();
+                    println!("{x},{z},{n}");
+                }
+            }
+        }
+        "bfind" => {
+            // バイオームを探す: bfind 種 名前 y cx0 cz0 cx1 cz1 [間引き] [最大]（チャンクの真ん中・KARO_DIM で次元）
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let want = ow.dim.biomes.id_of(&a[3]).expect("バイオームの名前");
+            let v: Vec<i32> = a[4..9].iter().map(|x| x.parse().unwrap()).collect();
+            let stp: usize = a.get(9).and_then(|x| x.parse().ok()).unwrap_or(1);
+            let max: usize = a.get(10).and_then(|x| x.parse().ok()).unwrap_or(20);
+            let mut n = 0;
+            for cx in (v[1]..=v[3]).step_by(stp) {
+                for cz in (v[2]..=v[4]).step_by(stp) {
+                    if worldgen::structure::biome_at(&ow.dim, cx * 16 + 8, v[0], cz * 16 + 8) == want {
+                        println!("{cx} {cz}");
+                        n += 1;
+                        if n >= max {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        "starts" => {
+            // 構造物の始まり: starts 種 cx0 cz0 cx1 cz1（KARO_DIM で次元）
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let v: Vec<i32> = a[3..7].iter().map(|x| x.parse().unwrap()).collect();
+            let mut seen = std::collections::HashSet::new();
+            // 8 つ目の引数は間引き（starts_in_chunk はまわり 8 チャンクの始まりも返すので 16 まで）
+            let stp: usize = a.get(7).and_then(|x| x.parse().ok()).unwrap_or(1);
+            for cx in (v[0]..=v[2]).step_by(stp) {
+                for cz in (v[1]..=v[3]).step_by(stp) {
+                    for st in ow.structures.starts_in_chunk(&ow.dim, cx, cz) {
+                        if seen.insert((st.structure, st.chunk)) {
+                            println!("{} チャンク {:?} 箱 {:?} 部品 {}", ow.structures.key_of(&st), st.chunk, st.bb, st.pieces.len());
+                        }
+                    }
+                }
+            }
+        }
+        "startsf" => {
+            // 構造物の始まりと部品の名前（Random の配置だけ・名前で絞る）: startsf <種> <cx0> <cz0> <cx1> <cz1> [名前の一部]
+            let seed: i64 = a[2].parse().unwrap();
+            let v: Vec<i32> = a[3..7].iter().map(|s| s.parse().unwrap()).collect();
+            let ow = worldgen::Overworld::new(seed);
+            for (k, c, pieces) in ow.structures.starts_in(&ow.dim, v[0], v[1], v[2], v[3], a.get(7).map(|s| s.as_str())) {
+                if a.get(7).is_some_and(|w| !k.contains(w.as_str())) {
+                    continue;
+                }
+                println!("{k} {} {} 部品{} {}", c.0, c.1, pieces.len(), pieces.iter().take(3).cloned().collect::<Vec<_>>().join(" "));
+            }
+        }
+        "strongholds" => {
+            // 要塞の場所（ポータルの部屋の枠の真ん中）
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new(seed);
+            let t = std::time::Instant::now();
+            let list = ow.structures.strongholds(&ow.dim);
+            println!("{} 個（{:?}）", list.len(), t.elapsed());
+            let starts = ow.structures.ring_starts();
+            for (i, (p, c)) in list.iter().take(a.get(3).and_then(|v| v.parse().ok()).unwrap_or(10)).enumerate() {
+                println!("枠 {} {} {} ・始まりのチャンク {:?}（ブロック {} {}）・寄せる前 {:?}", p[0], p[1], p[2], c, c.0 * 16, c.1 * 16, starts.get(i));
+            }
+        }
+        "jcmp" => {
+            // Java 版のサーバーが作ったチャンク（scripts/anvil_dump.py の出力）と、ブロックごとに比べる。KARO_DIM で次元
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut cache = worldgen::pool::ProtoCache::new(256);
+            let text = std::fs::read_to_string(&a[3]).unwrap();
+            let max: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(1000);
+            let solid = |n: &str| !(n.ends_with(":air") || n.ends_with("cave_air") || n.ends_with("void_air") || n.contains("water") || n.contains("lava"));
+            let (mut all, mut exact, mut same_name, mut s_all, mut s_same) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut conf: HashMap<(String, String), u64> = HashMap::new();
+            let mut cnt_j: HashMap<String, u64> = HashMap::new();
+            let mut cnt_k: HashMap<String, u64> = HashMap::new();
+            let mut n = 0;
+            for line in text.lines().take(max) {
+                let mut it = line.split(' ');
+                let (cx, cz): (i32, i32) = (it.next().unwrap().parse().unwrap(), it.next().unwrap().parse().unwrap());
+                let names: Vec<&str> = it.next().unwrap().split('|').collect();
+                let hex = it.next().unwrap();
+                let col: Vec<u16> = (0..hex.len() / 4).map(|i| u16::from_str_radix(&format!("{}{}", &hex[i * 4 + 2..i * 4 + 4], &hex[i * 4..i * 4 + 2]), 16).unwrap()).collect();
+                let g = worldgen::pool::generate(&ow, &mut cache, cx, cz);
+                let h = g.height as usize;
+                if col.len() != 256 * h {
+                    eprintln!("高さが違う {} != {}", col.len(), 256 * h);
+                    return;
+                }
+                n += 1;
+                if std::env::var("JCMP_BE").is_ok() {
+                    for (p, be) in &g.block_entities {
+                        println!("  BE {} {} {} {:?}", p[0], p[1], p[2], be);
+                    }
+                }
+                if let Ok(show) = std::env::var("JCMP_SHOW") {
+                    // 1 つ目のチャンクで、名前に show を含むブロックの位置 (x,y,z) を両方出す
+                    let pos = |f: &dyn Fn(usize) -> bool| -> Vec<(usize, usize, usize)> { (0..col.len()).filter(|&i| f(i)).map(|i| ((i / h) / 16, i % h, (i / h) % 16)).collect() };
+                    let jp = pos(&|i| names[col[i] as usize].contains(show.as_str()));
+                    if jp.is_empty() {
+                        continue;
+                    }
+                    let kp = pos(&|i| ow.reg.get(g.blocks[i]).name.contains(show.as_str()));
+                    println!("チャンク {cx},{cz}\n  Java {jp:?}\n  karo {kp:?}");
+                    return;
+                }
+                for i in 0..col.len() {
+                    let j = names[col[i] as usize];
+                    let k = ow.reg.get(g.blocks[i]);
+                    let ks = if k.props.is_empty() { k.name.clone() } else { format!("{}[{}]", k.name, k.props.iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>().join(",")) };
+                    let jn = j.split('[').next().unwrap();
+                    let jn = if jn == "minecraft:cave_air" || jn == "minecraft:void_air" { "minecraft:air" } else { jn };
+                    all += 1;
+                    if j == ks {
+                        exact += 1;
+                    }
+                    let kn = if k.name == "minecraft:cave_air" { "minecraft:air" } else { k.name.as_str() };
+                    // JCMP_DIFF=名前の一部（, 区切り）: どちらかの名前が当てはまる違う所を出す
+                    if let Ok(d) = std::env::var("JCMP_DIFF") {
+                        if j != ks && d.split(',').any(|w| j.contains(w) || ks.contains(w)) {
+                            let (x, y, z) = ((i / h) / 16, i % h, (i / h) % 16);
+                            println!("  違い {} {} {}  Java {}  karo {}", cx * 16 + x as i32, y as i32 + g.min_y, cz * 16 + z as i32, j.trim_start_matches("minecraft:"), ks.trim_start_matches("minecraft:"));
+                        }
+                    }
+                    if jn == kn {
+                        same_name += 1;
+                    } else {
+                        *conf.entry((jn.to_string(), kn.to_string())).or_default() += 1;
+                    }
+                    *cnt_j.entry(jn.to_string()).or_default() += 1;
+                    *cnt_k.entry(kn.to_string()).or_default() += 1;
+                    let (sj, sk) = (solid(jn), solid(&k.name));
+                    if sj || sk {
+                        s_all += 1;
+                        if sj == sk {
+                            s_same += 1;
+                        }
+                    }
+                }
+            }
+            println!("Java と比べ: チャンク {n}・ブロック {all}");
+            println!("  状態まで同じ {:.2}%・名前が同じ {:.2}%・岩か空か（どちらかが岩の所）同じ {:.2}%", exact as f64 * 100.0 / all.max(1) as f64, same_name as f64 * 100.0 / all.max(1) as f64, s_same as f64 * 100.0 / s_all.max(1) as f64);
+            let mut c: Vec<_> = conf.into_iter().collect();
+            c.sort_by(|a, b| b.1.cmp(&a.1));
+            println!("  違いの多い組(Java→karo): {}", c.iter().take(25).map(|((a, b), n)| format!("{}→{}:{n}", a.trim_start_matches("minecraft:"), b.trim_start_matches("minecraft:"))).collect::<Vec<_>>().join(" "));
+            let mut keys: Vec<&String> = cnt_j.keys().chain(cnt_k.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            let mut rows: Vec<(String, u64, u64)> = keys.iter().map(|k| ((*k).clone(), cnt_j.get(*k).copied().unwrap_or(0), cnt_k.get(*k).copied().unwrap_or(0))).collect();
+            rows.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)));
+            println!("  数(1 チャンクあたり Java／karo): {}", rows.iter().filter(|(k, _, _)| std::env::var("JCMP_ONLY").map(|o| o.split(',').any(|w| k.contains(w))).unwrap_or(true)).take(40).map(|(k, a, b)| format!("{} {:.1}/{:.1}", k.trim_start_matches("minecraft:"), *a as f64 / n.max(1) as f64, *b as f64 / n.max(1) as f64)).collect::<Vec<_>>().join("  "));
+        }
+        "compare" => {
+            let seed: i64 = a[2].parse().unwrap();
+            let max: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(100000);
+            let chunks = read_bds(std::path::Path::new(&a[3]), max, true);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let names = bedrock_biome_names();
+            let bn = |id: u32| names.get(&id).cloned().unwrap_or(id.to_string());
+            let (mut sb, mut sk) = (Stats::default(), Stats::default());
+            let mut cache = worldgen::pool::ProtoCache::new(256);
+            let (mut cols, mut same_h, mut near_h, mut same_b, mut absdiff) = (0u64, 0u64, 0u64, 0u64, 0i64);
+            let mut same_b3 = 0u64;
+            let mut all_b3 = 0u64;
+            // ブロックごとの「岩か・空か」の一致（ネザー・エンドの地形の比べ）
+            let (mut same_s, mut all_s, mut only_b, mut only_k) = (0u64, 0u64, 0u64, 0u64);
+            let mut bconf: HashMap<(String, String), u64> = HashMap::new();
+            let t = Instant::now();
+            for (&(x, z), b) in &chunks {
+                let g = worldgen::pool::generate(&ow, &mut cache, x, z);
+                let k = to_bchunk(&ow, &g);
+                sb.add(b, &bn);
+                sk.add(&k, &bn);
+                for c in 0..256 {
+                    let base = c * 384;
+                    let solid = |ch: &BChunk, i: usize| {
+                        let n = &ch.names[ch.col[i] as usize];
+                        !(n.ends_with(":air") || n.contains("water") || n.contains("lava") || n.is_empty())
+                    };
+                    for yi in 0..384 {
+                        let (sb_, sk_) = (solid(b, base + yi), solid(&k, base + yi));
+                        if sb_ || sk_ {
+                            all_s += 1;
+                            if sb_ == sk_ {
+                                same_s += 1;
+                            } else if sb_ {
+                                only_b += 1;
+                            } else {
+                                only_k += 1;
+                            }
+                        }
+                    }
+                    let th = |ch: &BChunk| (0..384).rev().find(|&yi| is_terrain(&ch.names[ch.col[base + yi] as usize])).map(|v| v as i32 - 64).unwrap_or(-65);
+                    let (hb, hk) = (th(b), th(&k));
+                    cols += 1;
+                    if hb == hk {
+                        same_h += 1;
+                    }
+                    if (hb - hk).abs() <= 2 {
+                        near_h += 1;
+                    }
+                    absdiff += (hb - hk).abs() as i64;
+                    if !b.biomes.is_empty() && hb > -65 {
+                        let (x1, x2) = (bn(b.biomes[base + (hb + 64) as usize]), bn(k.biomes[base + (hb + 64) as usize]));
+                        if x1 == x2 {
+                            same_b += 1;
+                        } else {
+                            *bconf.entry((x1, x2)).or_default() += 1;
+                        }
+                        for yi in (0..384).step_by(4) {
+                            all_b3 += 1;
+                            if b.biomes[base + yi] == k.biomes[base + yi] {
+                                same_b3 += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            eprintln!("作るのに {:?}", t.elapsed());
+            sb.print("BDS");
+            sk.print("karo-server");
+            println!("== 柱ごとの比べ（{cols} 本）");
+            println!("  地形の高さ: 同じ {:.1}%・±2 以内 {:.1}%・差の平均 {:.2}", same_h as f64 * 100.0 / cols as f64, near_h as f64 * 100.0 / cols as f64, absdiff as f64 / cols as f64);
+            println!("  地表のバイオーム: 同じ {:.1}%", same_b as f64 * 100.0 / cols as f64);
+            println!("  岩か空か（どちらかが岩の所 {all_s}）: 同じ {:.1}%・BDS だけ岩 {:.1}%・karo だけ岩 {:.1}%", same_s as f64 * 100.0 / all_s.max(1) as f64, only_b as f64 * 100.0 / all_s.max(1) as f64, only_k as f64 * 100.0 / all_s.max(1) as f64);
+            println!("  バイオーム(全部の高さ 4 ごと): 同じ {:.1}%", same_b3 as f64 * 100.0 / all_b3.max(1) as f64);
+            let mut c: Vec<_> = bconf.into_iter().collect();
+            c.sort_by(|a, b| b.1.cmp(&a.1));
+            println!("  違いの多い組(BDS→karo): {}", c.iter().take(20).map(|((a, b), n)| format!("{a}→{b}:{n}")).collect::<Vec<_>>().join(" "));
+        }
+        "map" => {
+            let seed: i64 = a[2].parse().unwrap();
+            let cx: i32 = a[3].parse().unwrap();
+            let cz: i32 = a[4].parse().unwrap();
+            let n: i32 = a[5].parse().unwrap();
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let w = (n * 16) as usize;
+            let mut img = vec![0u8; w * w * 3];
+            for i in 0..n {
+                for j in 0..n {
+                    let p = ow.proto(cx + i, cz + j);
+                    for x in 0..16usize {
+                        for z in 0..16usize {
+                            let h = p.surface_h[x * 16 + z] as i32 - 1;
+                            let top = p.get(x, h, z);
+                            let name = wb::to_bedrock(ow.reg.get(top)).0;
+                            let (r, g, b) = wb::map_color(&name, h);
+                            let px = (i as usize * 16 + x) + (j as usize * 16 + z) * w;
+                            img[px * 3..px * 3 + 3].copy_from_slice(&[r, g, b]);
+                        }
+                    }
+                }
+            }
+            let mut out = format!("P6 {w} {w} 255\n").into_bytes();
+            out.extend_from_slice(&img);
+            std::fs::write(&a[6], out).unwrap();
+        }
+        _ => {
+            eprintln!("使い方は src/bin/karo-worldgen.rs の頭を見る");
+            std::process::exit(2);
+        }
+    }
+    let _ = ChunkPos { x: 0, z: 0, dim: 0 };
+}

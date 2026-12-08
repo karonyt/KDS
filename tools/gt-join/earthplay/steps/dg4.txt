@@ -1,0 +1,23 @@
+# ダンジョンの中: 入口の部屋から出て、雑魚を倒し、落とし物を拾う（雑魚 1/4 の門・魔法石 60%）
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /fill -6 50 15010 4 50 15022 stone
+sleep 200
+cmd /gamemode creative
+cmd /give @s netherite_sword
+sleep 1
+holditem minecraft:netherite_sword
+mark
+cmd /tp @s ~20 ~ ~
+sleep 40
+ents
+cmd /tp @s ~-40 ~ ~
+sleep 10
+ents
+hunt mc:sl_mob_ 6 25
+sleep 2
+ents
+hunt minecraft:item 12 0
+sleep 3
+inv
+look

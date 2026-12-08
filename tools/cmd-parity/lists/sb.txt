@@ -1,0 +1,49 @@
+# ストラクチャーブロック（12/8）
+gamerule sendcommandfeedback true
+tp @s 0 150 0
+gamemode creative @s
+fill -2 149 -3 12 156 8 air
+fill 0 149 3 2 149 5 stone
+setblock 1 150 4 oak_planks
+setblock 2 150 5 chest
+setblock 0 149 0 structure_block
+!sbu 0,149,0 type=save name=sbt size=3,3,3 off=0,0,3 bb=1 ent=1 blocks=1 trig=0
+!sbu 0,149,0 type=save name=sbt size=3,3,3 off=0,0,3 bb=1 ent=1 blocks=1 trig=1
+!use 0,149,0,1
+structure load sbt 20 150 20
+testforblock 21 151 21 oak_planks
+structure load mystructure:sbt 20 160 20
+!req 0,149,0 name=sbt rt=3 size=3,3,3 off=0,0,3
+!req 0,149,0 name=sbt rt=1 size=3,3,3 off=0,0,3
+!req 0,149,0 name=nosuch rt=3
+!req 0,149,0 name=sbt rt=2 size=3,3,3 off=0,0,3
+setblock 6 149 0 structure_block
+!sbu 6,149,0 type=load name=sbt off=0,1,3 trig=1
+testforblock 7 151 4 oak_planks
+testforblock 8 151 5 chest
+!sbu 6,149,0 type=load name=sbt off=0,1,3 rot=1 trig=1
+testforblock 7 151 4 oak_planks
+!sbu 6,149,0 type=load name=nosuch off=0,1,3 trig=1
+!sbu 6,149,0 type=save name= size=1,1,1 off=0,1,0 trig=1
+!sbu 6,149,0 type=save name=big size=65,1,1 off=0,1,0 trig=1
+!sbu 6,149,0 type=export name=sbt size=3,3,3 off=0,0,3 trig=1
+setblock 8 149 0 structure_block
+!sbu 8,149,0 type=corner name=sbt
+!sbu 8,149,0 type=data data=hello
+setblock 0 149 -2 structure_block
+!sbu 0,149,-2 type=save name=sbr size=1,1,1 off=0,1,0 trig=0 rs=1
+setblock 0 150 -2 stone
+setblock 1 149 -2 redstone_block
+structure load sbr 30 150 30
+testforblock 30 150 30 stone
+setblock 1 149 -2 air
+setblock 0 149 -2 structure_block ["structure_block_type"="save"]
+setblock 9 149 -2 structure_block
+!sbu 9,149,-2 type=load name=sbr off=0,1,0
+setblock 10 149 -2 redstone_block
+testforblock 9 150 -2 stone
+setblock 11 149 0 structure_block
+!sbu 11,149,0 type=save name=sbe size=2,2,2 off=0,1,0 ent=0 trig=1
+structure delete sbt
+structure delete sbr
+structure delete sbe

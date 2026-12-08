@@ -1,0 +1,391 @@
+//! クライアントへ送るコマンドの形（AvailableCommands）。BDS 1.26.66 が送る生のパケットを起動時に 1 回だけ読み、
+//! 実装したコマンドだけを残して組み直す（列挙・補完・チェーンの形は BDS のまま）。
+//! 権限（any/gamedirectors/admin/host/owner）とチート（flags の 0x80 = チートでなくても使える）で絞る。
+
+use crate::proto::io::{Reader, Writer};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+/// BDS の 1 コマンド。
+pub struct BdsCommand {
+    pub name: String,
+    /// 0 any・1 gamedirectors・2 admin・3 host・4 owner・5 internal
+    pub level: u8,
+    pub flags: u16,
+    pub aliases: Vec<String>,
+    /// パケットの中のこのコマンドの部分（そのまま写す）
+    raw: std::ops::Range<usize>,
+}
+
+impl BdsCommand {
+    /// allow-cheats=false でも使えるか（BDS の flags 0x80）。
+    pub fn not_cheat(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
+}
+
+pub struct BdsTree {
+    body: Vec<u8>,
+    /// 列挙の値（独自コマンドの別名を足すとき、この後ろへ足す）
+    values: Vec<String>,
+    /// 値の一覧の後ろ〜列挙の前（チェーンの値・suffix。数も含む）
+    mid: std::ops::Range<usize>,
+    /// 列挙の名前（並びが番号）と、列挙の中身（数を除く）
+    enum_names: Vec<String>,
+    enums_raw: std::ops::Range<usize>,
+    /// チェーンの列挙（数も含む）
+    chained_enums: std::ops::Range<usize>,
+    /// 動的な列挙（soft enum）の数と中身（数を除く）、そのあとの制約（数も含む）
+    soft_count: u32,
+    soft_raw: std::ops::Range<usize>,
+    constraints: std::ops::Range<usize>,
+    /// コマンドの一覧より前（列挙の値・チェーンの値・suffix・列挙・チェーン）
+    head: std::ops::Range<usize>,
+    /// コマンドの一覧より後（動的な列挙・制約）
+    tail: std::ops::Range<usize>,
+    pub commands: Vec<BdsCommand>,
+    /// 名前・別名 → commands の番号
+    by_name: HashMap<String, usize>,
+}
+
+fn level_of(s: &str) -> u8 {
+    match s {
+        "any" => 0,
+        "gamedirectors" => 1,
+        "admin" => 2,
+        "host" => 3,
+        "owner" => 4,
+        _ => 5,
+    }
+}
+
+fn parse(body: Vec<u8>) -> crate::proto::io::Result<BdsTree> {
+    let mut r = Reader::new(&body);
+    let mut values = vec![];
+    for _ in 0..r.varu32()? {
+        values.push(r.string()?);
+    }
+    let mid_start = r.off;
+    for _ in 0..r.varu32()? {
+        r.string()?; // チェーンの値
+    }
+    for _ in 0..r.varu32()? {
+        r.string()?; // suffix
+    }
+    let mid = mid_start..r.off;
+    let mut enums: Vec<Vec<u32>> = vec![];
+    let mut enum_names = vec![];
+    let n_enums = r.varu32()?;
+    let enums_start = r.off;
+    for _ in 0..n_enums {
+        enum_names.push(r.string()?);
+        let n = r.varu32()?;
+        let mut idx = vec![];
+        for _ in 0..n {
+            idx.push(r.u32()?);
+        }
+        enums.push(idx);
+    }
+    let enums_raw = enums_start..r.off;
+    let ce_start = r.off;
+    for _ in 0..r.varu32()? {
+        r.string()?;
+        for _ in 0..r.varu32()? {
+            r.varu32()?;
+            r.varu32()?;
+        }
+    }
+    let chained_enums = ce_start..r.off;
+    let head = 0..r.off;
+    let n = r.varu32()?;
+    let mut commands = vec![];
+    let mut by_name = HashMap::new();
+    for _ in 0..n {
+        let start = r.off;
+        let name = r.string()?;
+        r.string()?; // 説明
+        let flags = r.u16()?;
+        let level = level_of(&r.string()?);
+        let alias = r.u32()?;
+        for _ in 0..r.varu32()? {
+            r.u32()?;
+        }
+        for _ in 0..r.varu32()? {
+            r.bool()?;
+            for _ in 0..r.varu32()? {
+                r.string()?;
+                r.u32()?;
+                r.bool()?;
+                r.u8()?;
+            }
+        }
+        let aliases: Vec<String> = enums.get(alias as usize).map(|e| e.iter().filter_map(|&i| values.get(i as usize).cloned()).collect()).unwrap_or_default();
+        by_name.insert(name.clone(), commands.len());
+        for a in &aliases {
+            by_name.entry(a.clone()).or_insert(commands.len());
+        }
+        commands.push(BdsCommand { name, level, flags, aliases, raw: start..r.off });
+    }
+    let tail = r.off..body.len();
+    let soft_count = r.varu32()?;
+    let soft_start = r.off;
+    for _ in 0..soft_count {
+        r.string()?;
+        for _ in 0..r.varu32()? {
+            r.string()?;
+        }
+    }
+    let soft_raw = soft_start..r.off;
+    let constraints = r.off..body.len();
+    Ok(BdsTree { body, values, mid, enum_names, enums_raw, chained_enums, soft_count, soft_raw, constraints, head, tail, commands, by_name })
+}
+
+static TREE: OnceLock<BdsTree> = OnceLock::new();
+static BUILT: OnceLock<Mutex<HashMap<(u8, bool), Vec<u8>>>> = OnceLock::new();
+
+/// BDS のコマンドの表（初めて呼んだときに 1 回だけ読む）。
+pub fn tree() -> &'static BdsTree {
+    TREE.get_or_init(|| {
+        let body = crate::data::vanilla().bds[&76].to_vec();
+        let t = parse(body).expect("076_AvailableCommands.bin を読めない");
+        eprintln!("karo-server: BDS のコマンド {} 個（実装済み {} 個を送る）", t.commands.len(), t.commands.iter().filter(|c| super::commands::implemented(&c.name)).count());
+        t
+    })
+}
+
+impl BdsTree {
+    /// 名前か別名から引く。
+    pub fn get(&self, name: &str) -> Option<&BdsCommand> {
+        self.by_name.get(name).map(|&i| &self.commands[i])
+    }
+}
+
+/// BDS と同じく、権限・チート・実装の有無に関わらず全コマンドを段つきで送る（クライアントが隠す）。
+/// 前は KARO_BDS_ENHANCER=1 のときだけだったが、本番は外の bds_enhancer で起こすので、いつもにした（12/8）
+fn lobby_all() -> bool {
+    true
+}
+
+/// その権限（0〜4）とチートの設定で使える、実装済みのコマンドだけの AvailableCommands（作ったら使い回す）。
+pub fn packet_for(level: Option<u8>, allow_cheats: bool) -> Vec<u8> {
+    let key = if lobby_all() { (99, true) } else { (level.map(|l| l + 1).unwrap_or(0), allow_cheats) };
+    let cache = BUILT.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(p) = cache.lock().unwrap().get(&key) {
+        return p.clone();
+    }
+    {
+        let custom = CUSTOM.lock().unwrap();
+        if !custom.is_empty_all() {
+            let p = with_custom(level, allow_cheats, &custom);
+            cache.lock().unwrap().insert(key, p.clone());
+            return p;
+        }
+    }
+    let all = lobby_all();
+    let t = tree();
+    let keep: Vec<&BdsCommand> = t
+        .commands
+        .iter()
+        .filter(|c| all || (level.is_some_and(|l| c.level <= l) && (allow_cheats || c.not_cheat()) && super::commands::implemented(&c.name)))
+        .collect();
+    let mut w = Writer::new();
+    crate::proto::batch::write_header(&mut w, 76);
+    w.bytes(&t.body[t.head.clone()]);
+    // BDS に無い独自のコマンド（引数なし・誰でも・チート不要）
+    let extra: &[(&str, &str)] = if level.is_some() && !all { &[("tps", "サーバーの TPS と 1 tick の重さを見る"), ("ping", "ping を測る（運営は全員）")] } else { &[] };
+    w.varu32((keep.len() + extra.len()) as u32);
+    for c in keep {
+        w.bytes(&t.body[c.raw.clone()]);
+    }
+    for (name, desc) in extra {
+        w.string(name).string(desc).u16(0x80).string("any").u32(u32::MAX).varu32(0);
+        // 引数なしの形 1 つ
+        w.varu32(1).bool(false).varu32(0);
+    }
+    w.bytes(&t.body[t.tail.clone()]);
+    let p = w.into_inner();
+    cache.lock().unwrap().insert(key, p.clone());
+    p
+}
+
+// ---- スクリプトの独自コマンド（customCommandRegistry）----
+// BDS 1.26.66 で撮って確かめた形（PLAN の ScriptAPI の節）:
+// - 別名の列挙「<名前>CommandAliases」= [名前空間つき, 名前空間なし]。flags は cheatsRequired: false のときだけ 0x80（既定はチートが要る）。
+// - 引数の型: Integer 0x100001・Float 0x100003・Boolean 0x300000|列挙「Boolean」・Location 0x100040・PlayerSelector/EntitySelector 0x100008・
+//   String 0x100038・BlockType 0x300000|「Block」（options 2）・ItemType 0x300000|「Item」（options 2）・EntityType 0x300000|「EntityType」・
+//   Enum 0x4100000|動的な列挙の番号（registerEnum したものは動的な列挙として後ろへ足す）。引数の名前は名前空間を外す。
+//   重ね（overload）は 1 つ、チェーンなし。
+
+pub struct CustomParam {
+    pub name: String,
+    /// CustomCommandParamType の名前
+    pub kind: String,
+    pub enum_name: Option<String>,
+    pub optional: bool,
+}
+
+pub struct CustomCmd {
+    pub name: String,
+    pub desc: String,
+    /// 0 any 〜 4 owner
+    pub level: u8,
+    pub cheats: bool,
+    pub params: Vec<CustomParam>,
+}
+
+/// パックの番号 → (コマンド, 列挙)
+type CustomPacks = std::collections::BTreeMap<usize, (Vec<CustomCmd>, Vec<(String, Vec<String>)>)>;
+
+static CUSTOM: Mutex<CustomPacks> = Mutex::new(std::collections::BTreeMap::new());
+
+trait CustomEmpty {
+    fn is_empty_all(&self) -> bool;
+}
+impl CustomEmpty for CustomPacks {
+    fn is_empty_all(&self) -> bool {
+        self.values().all(|p| p.0.is_empty() && p.1.is_empty())
+    }
+}
+
+/// パックの独自コマンドを置き換える（スクリプトの startup のあと）。作った AvailableCommands は作り直す
+pub fn set_custom(pack: usize, cmds: Vec<CustomCmd>, enums: Vec<(String, Vec<String>)>) {
+    CUSTOM.lock().unwrap().insert(pack, (cmds, enums));
+    if let Some(c) = BUILT.get() {
+        c.lock().unwrap().clear();
+    }
+}
+
+fn level_name(l: u8) -> &'static str {
+    ["any", "gamedirectors", "admin", "host", "owner"][l.min(4) as usize]
+}
+
+fn param_type(t: &BdsTree, p: &CustomParam, soft: &[(&String, &Vec<String>)]) -> (u32, u8) {
+    let enum_idx = |n: &str| t.enum_names.iter().position(|x| x == n).map(|i| i as u32).unwrap_or(0);
+    match p.kind.as_str() {
+        "Integer" => (0x100001, 0),
+        "Float" => (0x100003, 0),
+        "Boolean" => (0x300000 | enum_idx("Boolean"), 0),
+        "Location" => (0x100040, 0),
+        "PlayerSelector" | "EntitySelector" => (0x100008, 0),
+        "BlockType" => (0x300000 | enum_idx("Block"), 2),
+        "ItemType" => (0x300000 | enum_idx("Item"), 2),
+        "EntityType" => (0x300000 | enum_idx("EntityType"), 0),
+        "Enum" => {
+            let en = p.enum_name.as_deref().unwrap_or(&p.name);
+            match soft.iter().position(|(n, _)| n.as_str() == en) {
+                Some(i) => (0x4100000 | (t.soft_count + i as u32), 0),
+                None => (0x100038, 0),
+            }
+        }
+        _ => (0x100038, 0),
+    }
+}
+
+fn with_custom(level: Option<u8>, allow_cheats: bool, custom: &CustomPacks) -> Vec<u8> {
+    let all = lobby_all();
+    let t = tree();
+    let keep: Vec<&BdsCommand> = t
+        .commands
+        .iter()
+        .filter(|c| all || (level.is_some_and(|l| c.level <= l) && (allow_cheats || c.not_cheat()) && super::commands::implemented(&c.name)))
+        .collect();
+    let cmds: Vec<&CustomCmd> = custom.values().flat_map(|p| p.0.iter()).filter(|c| all || (level.is_some_and(|l| c.level <= l) && (allow_cheats || !c.cheats))).collect();
+    let soft: Vec<(&String, &Vec<String>)> = custom.values().flat_map(|p| p.1.iter().map(|(n, v)| (n, v))).collect();
+    // 値と別名の列挙を足す
+    let mut values = t.values.clone();
+    let mut vidx: HashMap<String, u32> = HashMap::new();
+    for (i, v) in values.iter().enumerate() {
+        vidx.entry(v.clone()).or_insert(i as u32);
+    }
+    let mut alias_enums: Vec<(String, [u32; 2])> = vec![];
+    for c in &cmds {
+        let short = c.name.split_once(':').map(|(_, b)| b).unwrap_or(&c.name);
+        let mut ab = [0u32; 2];
+        for (k, s) in [c.name.as_str(), short].into_iter().enumerate() {
+            ab[k] = *vidx.entry(s.to_string()).or_insert_with(|| {
+                values.push(s.to_string());
+                values.len() as u32 - 1
+            });
+        }
+        alias_enums.push((format!("{}CommandAliases", c.name), ab));
+    }
+    let base_enums = t.enum_names.len() as u32;
+    let mut w = Writer::new();
+    crate::proto::batch::write_header(&mut w, 76);
+    w.varu32(values.len() as u32);
+    for v in &values {
+        w.string(v);
+    }
+    w.bytes(&t.body[t.mid.clone()]);
+    w.varu32(base_enums + alias_enums.len() as u32);
+    w.bytes(&t.body[t.enums_raw.clone()]);
+    for (n, idx) in &alias_enums {
+        w.string(n).varu32(2).u32(idx[0]).u32(idx[1]);
+    }
+    w.bytes(&t.body[t.chained_enums.clone()]);
+    let extra: &[(&str, &str)] = if level.is_some() && !all { &[("tps", "サーバーの TPS と 1 tick の重さを見る"), ("ping", "ping を測る（運営は全員）")] } else { &[] };
+    w.varu32((keep.len() + extra.len() + cmds.len()) as u32);
+    for c in keep {
+        w.bytes(&t.body[c.raw.clone()]);
+    }
+    for (name, desc) in extra {
+        w.string(name).string(desc).u16(0x80).string("any").u32(u32::MAX).varu32(0);
+        w.varu32(1).bool(false).varu32(0);
+    }
+    for (k, c) in cmds.iter().enumerate() {
+        w.string(&c.name).string(&c.desc).u16(if c.cheats { 0 } else { 0x80 }).string(level_name(c.level)).u32(base_enums + k as u32).varu32(0);
+        w.varu32(1).bool(false).varu32(c.params.len() as u32);
+        for p in &c.params {
+            let (ty, opts) = param_type(t, p, &soft);
+            let name = p.name.split_once(':').map(|(_, b)| b).unwrap_or(&p.name);
+            w.string(name).u32(ty).bool(p.optional).u8(opts);
+        }
+    }
+    w.varu32(t.soft_count + soft.len() as u32);
+    w.bytes(&t.body[t.soft_raw.clone()]);
+    for (n, vals) in &soft {
+        w.string(n).varu32(vals.len() as u32);
+        for v in vals.iter() {
+            w.string(v);
+        }
+    }
+    w.bytes(&t.body[t.constraints.clone()]);
+    w.into_inner()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bds_tree() {
+        let t = super::tree();
+        assert!(t.commands.len() >= 80, "{}", t.commands.len());
+        assert!(t.get("tp").is_some_and(|c| c.name == "teleport"));
+        assert!(t.get("list").is_some_and(|c| c.level == 0 && c.not_cheat()));
+        assert!(t.get("gamemode").is_some_and(|c| c.level == 1 && !c.not_cheat()));
+        // 全部を残せば元と同じバイト列になる
+        let mut w = crate::proto::io::Writer::new();
+        w.bytes(&t.body[t.head.clone()]);
+        w.varu32(t.commands.len() as u32);
+        for c in &t.commands {
+            w.bytes(&t.body[c.raw.clone()]);
+        }
+        w.bytes(&t.body[t.tail.clone()]);
+        assert_eq!(w.into_inner(), t.body);
+        // 分けて読んだ部分をつなぐと同じ
+        let mut w = crate::proto::io::Writer::new();
+        w.varu32(t.values.len() as u32);
+        for v in &t.values {
+            w.string(v);
+        }
+        w.bytes(&t.body[t.mid.clone()]);
+        w.varu32(t.enum_names.len() as u32);
+        w.bytes(&t.body[t.enums_raw.clone()]);
+        w.bytes(&t.body[t.chained_enums.clone()]);
+        assert_eq!(w.into_inner(), t.body[t.head.clone()]);
+        let mut w = crate::proto::io::Writer::new();
+        w.varu32(t.soft_count);
+        w.bytes(&t.body[t.soft_raw.clone()]);
+        w.bytes(&t.body[t.constraints.clone()]);
+        assert_eq!(w.into_inner(), t.body[t.tail.clone()]);
+    }
+}

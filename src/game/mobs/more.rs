@@ -1,0 +1,1026 @@
+//! 残りのモブの決まった振る舞い（12/7 mobs3 の区切り 3。critters.rs から呼ばれる）。
+//! 値は BDS 1.26.66 の behavior_packs/vanilla/entities/*.json。flags・property は BDS を gt-join petcap で見て合わせた。
+//!
+//! - 行商人: 取引（wandering_trader_trades.json。職業の variant 0）・湧いたら行商人のラマを 2 頭つなぐ（LeashHolder 37・Leashed 30）・
+//!   ゾンビなど（6）から逃げ、逃げている間に透明化の薬（夜 7・夕方 8）を飲む・昼に見えないなら牛乳を飲む・
+//!   殴られるとつないだラマが相手を狙う（5 秒）・2400 か 3600 秒たち、24 より近くに人がいなければ消える（ラマは放される）。
+//! - ピグリンブルート: 12 以内の人を狙う（Angry 25）・オーバーワールド/エンドでは震え（Shaking 40）、15 秒でゾンビピグリンになる（持ち物そのまま）。
+//! - ゾグリン: ゾグリン・クリーパー以外の 16 以内のモブも狙う（Angry 25）。
+//! - 沼地のスケルトン: ハサミで刈ると Sheared 31・キノコ（bogged_shear.json）。矢に毒（aux 26）。乾いたスケルトン: 矢に弱体化（aux 35）・弱体化が効かない。
+//! - クリーキング: creaking_state（0 中立・1 見られている・2 見られていない）。中立で 12 以内の人に見られると敵対（activate）。
+//!   見られている間は動かない（BodyRotationBlocked 118）・見られていないと追って殴る（2 秒おき）・相手が 24 より遠い/死んだら中立へ（deactivate）。
+//! - ハッピーガスト: 雪玉で育つ子（scale 0.2375）・ハーネスを付けると 4 人乗れる・上に人が乗ると止まる（can_move 0）。
+//! - 銅のゴーレム: oxidation_level（25200〜27600 秒ごとに錆びる）・斧で削る・ハニカムで蝋・蝋は斧で落とす・雷で錆が 1 段取れる。
+//! - オウムガイ: 野生の大人はフグを狙う・殴られると怒って突進（4 秒おき）・フグで手なずける（33%。life.rs）。
+//!   ゾンビオウムガイ: 暖かい浅い海でサンゴの姿（variant 1）・昼に燃える。
+//! - ラクダハスク: spawn_with_rider でハスク（前）と乾いたスケルトン（後ろ）が乗る。
+//! - 硫黄キューブ: 中（variant 2）と小（1。子・スライムボールで育つ）。中は倒すと小 2 つに分かれる。
+
+use super::ai::Ctx;
+use super::newmob::{set_flag, Special};
+use super::*;
+use std::sync::Mutex;
+
+pub const F_ANGRY: u32 = 25;
+pub const F_LEASHED: u32 = 30;
+pub const F_SHEARED: u32 = 31;
+pub const F_SHAKING: u32 = 40;
+pub const F_ROT_BLOCKED: u32 = 118;
+pub const F_RENDERS_INVIS: u32 = 119;
+
+/// クリーキングの creaking_state
+const CR_NEUTRAL: i32 = 0;
+const CR_OBSERVED: i32 = 1;
+const CR_UNOBSERVED: i32 = 2;
+
+/// 行商人の st
+const WT_NEED_LLAMAS: u8 = 1;
+const WT_DRINKING: u8 = 2;
+
+/// 死んだモブ（mod.rs の on_death から。tick で片付ける）: (rid, 種類, 位置, 次元, 変数)
+static DIED: Mutex<Vec<(u64, Special, [f32; 3], i32, i32)>> = Mutex::new(Vec::new());
+/// 殴られた行商人（つないだラマが相手を狙う）
+static SCARED: Mutex<Vec<(u64, ConnId)>> = Mutex::new(Vec::new());
+
+pub fn fix_def(d: &mut MobDef) {
+    match d.special {
+        // alert_for_attack_targets: 12 以内の人（must_see）
+        Special::PiglinBrute => {
+            d.hostile = true;
+            d.follow = 12.0;
+        }
+        // nearest_attackable_target: ゾグリン・クリーパー以外（人も）。attack は [3,8]（表では 0 になる。人へは平均、モブへは振る）
+        Special::Zoglin => {
+            d.hostile = true;
+            if d.attack <= 0.0 {
+                d.attack = 5.5;
+            }
+        }
+        // ホグリンも attack が [3,9]（表では 0 になり殴らなかった）。人へは平均、モブへは振る
+        _ if d.id == "minecraft:hoglin" && d.attack <= 0.0 => d.attack = 6.0,
+        Special::Creaking => d.hostile = false,
+        // 小の硫黄キューブ: スライムボールに誘われ、食べると育つ（ageable 1200 秒・tempt slime_ball）
+        Special::SulfurCube => {
+            d.baby = Some(defs::BabyDef { scale: 1.0, duration: 1200, feed: vec![("minecraft:slime_ball".into(), 0.1)] });
+            d.tempt = Some((vec!["minecraft:slime_ball".into()], 1.0));
+        }
+        Special::HappyGhast => {
+            d.flies = true;
+            d.gravity = false;
+            d.stroll = 1.0;
+        }
+        _ => {}
+    }
+}
+
+pub fn props(m: &Mob) -> Vec<(u32, i32)> {
+    match m.def().special {
+        // creaking_state・creaking_swaying_ticks
+        Special::Creaking => vec![(0, m.ai.x.prop), (1, m.ai.x.props2[0])],
+        // can_move
+        Special::HappyGhast => vec![(0, m.ai.x.prop)],
+        // chest_interaction・has_flower・oxidation_level（SyncActorProperty の並び）
+        Special::CopperGolem => vec![(0, super::more2::chest_interaction(m)), (1, m.ai.x.props2[2]), (2, m.ai.x.props2[0])],
+        // variant（default・coral）
+        Special::ZombieNautilus => vec![(0, m.ai.x.prop)],
+        // sulfur_cube_archetype
+        Special::SulfurCube => vec![(0, m.ai.x.prop)],
+        _ => vec![],
+    }
+}
+
+fn live(s: &Session) -> bool {
+    s.state == State::InGame && !s.dead && matches!(s.game_mode, 0 | 2)
+}
+
+fn sfeet(s: &Session) -> [f32; 3] {
+    [s.position[0], s.position[1] - 1.62, s.position[2]]
+}
+
+fn held<'a>(shared: &'a Shared, s: &Session) -> &'a str {
+    s.inv.held().map(|h| shared.tables.name(h.id)).unwrap_or("")
+}
+
+fn stack_of(shared: &Shared, name: &str, meta: u32) -> Option<Stack> {
+    let info = shared.tables.by_name(name)?;
+    Some(Stack { id: info.id, meta, count: 1, block_rid: shared.tables.item_block(name, meta), nbt: None, stack_id: 0 })
+}
+
+fn time_of_day(shared: &Shared) -> i64 {
+    shared.time.load(std::sync::atomic::Ordering::Relaxed).rem_euclid(24000)
+}
+
+/// 持っている道具を 1 傷める（クリエイティブは傷めない）
+pub(super) fn wear_held(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId) {
+    let Some(s) = sessions.get_mut(&id) else { return };
+    if s.game_mode == 1 {
+        return;
+    }
+    let Some(h) = s.inv.held().cloned() else { return };
+    if let Some(i) = shared.tables.info(h.id) {
+        let slot = s.inv.held_slot as usize;
+        s.inv.set(crate::game::inventory::Inv::Main, slot, crate::game::survival::damage_stack(h, 1, i.durability));
+        s.resend_slot(slot);
+    }
+}
+
+/// 間に見えなくするブロックが無いか（ai::sees と同じ: 0.5 刻み）
+pub(super) fn clear_line(t: &mut super::physics::Terrain, sh: &Shared, from: [f32; 3], to: [f32; 3]) -> bool {
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let n = ((l / 0.5).ceil() as i32).min(64);
+    for i in 1..n {
+        let k = i as f32 / n as f32;
+        let p = [(from[0] + d[0] * k).floor() as i32, (from[1] + d[1] * k).floor() as i32, (from[2] + d[2] * k).floor() as i32];
+        if t.boxes(sh, p).iter().any(|x| x[4] - x[1] > 0.5 && x[3] - x[0] > 0.5) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 出てきたとき
+pub fn init(m: &mut Mob, shared: &Shared, event: Option<&str>, rng: &mut Rng) {
+    let ev = event.unwrap_or("").trim_start_matches("minecraft:");
+    match m.def().special {
+        Special::WanderingTrader => {
+            m.variant = 0;
+            // spawn_entity（single_use）: 湧いた時だけラマを連れる（読み込みは event なし）
+            if event.is_some() {
+                m.ai.x.st = WT_NEED_LLAMAS;
+            }
+            // timer: 2400 か 3600 秒で start_despawn
+            let secs = if rng.f32() < 0.5 { 2400 } else { 3600 };
+            m.ai.x.t1 = m.age + if super::newmob::fast() { 400 } else { secs * 20 };
+        }
+        Special::PiglinBrute => m.variant = 1,
+        Special::Creaking => {
+            m.ai.x.prop = CR_NEUTRAL;
+            set_flag(m, F_RENDERS_INVIS, true);
+        }
+        Special::HappyGhast => {
+            if ev == "entity_born" || ev == "spawn_baby" || (ev == "entity_spawned" && rng.f32() < 0.05) {
+                if let Some(b) = m.def().baby.as_ref() {
+                    m.baby_ticks = b.duration * 20;
+                }
+            }
+            m.ai.x.prop = 1; // can_move
+        }
+        Special::CopperGolem => {
+            // oxidation_level: from_player_exposed などの event で決まる
+            m.ai.x.props2[0] = match ev {
+                "from_player_exposed" => 1,
+                "from_player_weathered" => 2,
+                "from_player_oxidized" => 3,
+                _ => 0,
+            };
+            m.ai.x.t1 = m.age + oxidize_ticks(rng);
+        }
+        Special::ZombieNautilus => {
+            // 暖かい浅い海はサンゴの姿
+            let tags = spawn::biome_tags_at(shared, [m.pos[0].floor() as i32, m.pos[1].floor() as i32, m.pos[2].floor() as i32]).map(|t| t.to_vec()).unwrap_or_default();
+            let has = |t: &str| tags.iter().any(|x| x == t);
+            m.ai.x.prop = (ev == "entity_spawned" && has("ocean") && has("warm") && !has("deep")) as i32;
+        }
+        Special::Nautilus => {
+            if ev == "entity_born" || ev == "spawn_wild_baby" || (ev == "entity_spawned" && rng.f32() < 0.1) {
+                if let Some(b) = m.def().baby.as_ref() {
+                    m.baby_ticks = b.duration * 20;
+                }
+            }
+        }
+        Special::CamelHusk => {
+            if ev == "spawn_with_rider" {
+                m.ai.x.st = 1; // tick_one が乗せる
+            }
+        }
+        Special::SulfurCube => {
+            set_flag(m, F_RENDERS_INVIS, true);
+            let small = ev == "entity_born" || ev == "spawn_small" || (ev == "entity_spawned" && rng.f32() < 0.05);
+            m.variant = if small { 1 } else { 2 };
+            if small {
+                m.baby_ticks = 1200 * 20;
+            }
+            sulfur_size(m);
+        }
+        _ => {}
+    }
+}
+
+/// 銅のゴーレムが錆びる間（copper_oxidizing の timer 25200〜27600 秒）
+fn oxidize_ticks(rng: &mut Rng) -> u64 {
+    if super::newmob::fast() {
+        200
+    } else {
+        rng.range(25200, 27600) as u64 * 20
+    }
+}
+
+/// 硫黄キューブの大きさ（中 0.98・小 0.49。体力 8・4）
+fn sulfur_size(m: &mut Mob) {
+    if m.variant == 1 {
+        m.health = m.health.min(4.0);
+    }
+}
+
+pub fn max_health(m: &Mob) -> Option<f32> {
+    match m.def().special {
+        Special::SulfurCube if m.variant == 1 => Some(4.0),
+        _ => None,
+    }
+}
+
+pub fn load(m: &mut Mob, c: &Compound) {
+    match m.def().special {
+        Special::Creaking | Special::SulfurCube => set_flag(m, F_RENDERS_INVIS, true),
+        Special::Bogged => set_flag(m, F_SHEARED, m.sheared),
+        Special::CopperGolem => m.ai.x.t1 = m.age + oxidize_ticks(&mut Rng::new()),
+        Special::WanderingTrader => {
+            m.variant = 0;
+            m.ai.x.t1 = m.age + c.int("KaroDespawnIn").map(|x| x as u64).unwrap_or(2400 * 20);
+        }
+        _ => {}
+    }
+}
+
+pub fn save(m: &Mob, c: &mut Compound) {
+    if m.def().special == Special::WanderingTrader {
+        c.insert("KaroDespawnIn", crate::proto::nbt::Value::Int(m.ai.x.t1.saturating_sub(m.age) as i32));
+    }
+}
+
+/// 殴られた（true = ふつうの逃げる・仕返しをしない）
+pub fn on_hurt(m: &mut Mob, by: Option<ConnId>) -> bool {
+    match m.def().special {
+        Special::WanderingTrader => {
+            // become_scared: つないだラマへ怒りを伝える（minecraft:scared の angry。5 秒）
+            if let (Some(p), Ok(mut v)) = (by, SCARED.lock()) {
+                v.push((m.rid, p));
+            }
+            false
+        }
+        Special::Creaking => {
+            // 殴られると揺れる（creaking_swaying_ticks を 6 まで）
+            m.ai.x.props2[0] = (m.ai.x.props2[0] + 1).min(6);
+            m.meta_dirty = true;
+            false
+        }
+        Special::Nautilus | Special::ZombieNautilus => {
+            // hurt_by_target → become_angry（20 秒）
+            if let Some(p) = by {
+                if !m.tamed {
+                    m.ai.target = Some(p);
+                    m.ai.angry_until = m.age + 400;
+                    m.ai.x.cd = 0;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// モブに殴られた人への追加（なし。矢の効果は arrows.rs）
+pub fn arrow_aux(id: &str) -> u8 {
+    match id {
+        "minecraft:bogged" => 26,  // 毒の矢
+        "minecraft:parched" => 35, // 弱体化の矢
+        _ => 0,
+    }
+}
+
+/// 死んだ（mod.rs の on_death から）
+pub fn on_death(m: &Mob) {
+    let sp = m.def().special;
+    if matches!(sp, Special::WanderingTrader | Special::SulfurCube) {
+        if let Ok(mut v) = DIED.lock() {
+            v.push((m.rid, sp, m.pos, m.dim, m.variant));
+        }
+    }
+}
+
+/// 毎 tick（全体）: 死んだモブの片付け・行商人の怒り・つながれたラマ
+pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
+    super::more2::trader_schedule(m, shared, sessions);
+    zombify_all(m, shared, out);
+    let died = DIED.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    for (rid, sp, pos, dim, variant) in died {
+        match sp {
+            Special::WanderingTrader => release_llamas(m, rid, out),
+            // 中の硫黄キューブは小 2 つに分かれる（BDS で見た）
+            Special::SulfurCube if variant == 2 => {
+                let Some(def) = super::tables().find("minecraft:sulfur_cube") else { continue };
+                for i in 0..2 {
+                    let off = if i == 0 { 0.25 } else { -0.25 };
+                    let nid = m.spawn_ex(shared, def, [pos[0] + off, pos[1] + 0.5, pos[2] + off], 0.0, false, Some("minecraft:spawn_small"));
+                    if let Some(c) = m.list.get_mut(&nid) {
+                        c.dim = dim;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let scared = SCARED.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    for (trader, p) in scared {
+        for l in m.list.values_mut() {
+            if l.ai.x.tether == trader && l.dead.is_none() {
+                l.ai.target = Some(p);
+                l.ai.angry_until = l.age + 200;
+            }
+        }
+    }
+    // つながれたラマ: 行商人へ引く（life.rs のリードと同じ: 4 より離れたら歩く）
+    if m.tick % 5 == 0 {
+        let tied: Vec<(u64, u64)> = m.list.values().filter(|x| x.ai.x.tether != 0 && x.ai.x.tether != RELEASED).map(|x| (x.rid, x.ai.x.tether)).collect();
+        for (rid, holder) in tied {
+            let hp = m.list.get(&holder).filter(|h| h.dead.is_none()).map(|h| h.pos);
+            let Some(l) = m.list.get_mut(&rid) else { continue };
+            let Some(hp) = hp else {
+                untether(l);
+                continue;
+            };
+            let d2 = ai::dist2(l.pos, hp);
+            if d2 > 4.0 * 4.0 {
+                let (dx, dz) = (hp[0] - l.pos[0], hp[2] - l.pos[2]);
+                let len = (dx * dx + dz * dz).sqrt().max(0.01);
+                l.vel[0] = dx / len * 0.25;
+                l.vel[2] = dz / len * 0.25;
+                l.ai.goal = Some((hp, 1.2));
+            }
+        }
+    }
+}
+
+/// 放されたラマ（LeashHolder を -1 で送るための印）
+const RELEASED: u64 = u64::MAX;
+
+fn untether(l: &mut Mob) {
+    l.ai.x.tether = RELEASED;
+    set_flag(l, F_LEASHED, false);
+    l.meta_dirty = true;
+}
+
+/// 行商人がいなくなった: つないだラマを放す（BDS: ActorEvent 63・LeashHolder -1）
+fn release_llamas(m: &mut Mobs, trader: u64, out: &mut Outbox) {
+    for l in m.list.values_mut() {
+        if l.ai.x.tether == trader {
+            send_to(out, &l.viewers, &pk::actor_event(l.rid, 63, 1));
+            untether(l);
+            if dbg() {
+                eprintln!("残りのモブ: 行商人 {trader} のラマ {} を放した", l.rid);
+            }
+        }
+    }
+}
+
+/// 1 体ずつ（newmob の tick から。生きているものだけ）
+#[allow(clippy::too_many_arguments)]
+pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, sky: i32) {
+    let Some(mb) = m.list.get(&rid) else { return };
+    let sp = mb.def().special;
+    let now = m.tick;
+    match sp {
+        Special::WanderingTrader => trader_tick(m, rid, shared, sessions, out, rng),
+        Special::PiglinBrute => brute_tick(m, rid, shared, out),
+        Special::Zoglin => {
+            let mb = m.list.get_mut(&rid).unwrap();
+            let angry = mb.ai.target.is_some() || mb.ai.x.prey.is_some();
+            set_flag(mb, F_ANGRY, angry);
+            if (now + rid) % 5 == 0 {
+                hunt(m, rid);
+            }
+        }
+        Special::Nautilus | Special::ZombieNautilus => {
+            if (now + rid) % 5 == 0 {
+                hunt(m, rid);
+            }
+            let mb = m.list.get_mut(&rid).unwrap();
+            if mb.ai.target.is_some() && mb.ai.angry_until <= mb.age {
+                mb.ai.target = None; // on_calm
+            }
+        }
+        Special::Creaking => {
+            if (now + rid) % 2 == 0 {
+                creaking_tick(m, rid, shared, sessions, out);
+            }
+        }
+        Special::CopperGolem => {
+            copper_tick(m, rid, out, rng);
+            super::more2::copper_tick(m, rid, shared, sessions, out, rng);
+            super::more2::flush_drops(ents, shared, sessions, out);
+        }
+        Special::SulfurCube => super::more2::sulfur_tick(m, rid, shared, ents, sessions, out, rng),
+        Special::HappyGhast => {
+            if (now + rid) % 5 == 0 {
+                ghast_tick(m, rid, sessions);
+            }
+        }
+        Special::CamelHusk => {
+            let mb = m.list.get_mut(&rid).unwrap();
+            if mb.ai.x.st == 1 {
+                mb.ai.x.st = 0;
+                camel_riders(m, rid, shared);
+            }
+        }
+        _ => {}
+    }
+    let _ = (ents, sky);
+}
+
+/// 行商人: ラマを連れる・逃げる・薬・消える
+fn trader_tick(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
+    let mb = &m.list[&rid];
+    let (pos, dim, age, st) = (mb.pos, mb.dim, mb.age, mb.ai.x.st);
+    if st == WT_NEED_LLAMAS {
+        m.list.get_mut(&rid).unwrap().ai.x.st = 0;
+        let Some(def) = super::tables().find("minecraft:trader_llama") else { return };
+        for _ in 0..2 {
+            let nid = m.spawn_ex(shared, def, [pos[0], pos[1] + 0.5, pos[2]], 0.0, true, Some("minecraft:from_wandering_trader"));
+            if let Some(l) = m.list.get_mut(&nid) {
+                l.dim = dim;
+                l.ai.x.tether = rid;
+                set_flag(l, F_LEASHED, true);
+            }
+        }
+        if dbg() {
+            eprintln!("残りのモブ: 行商人 {rid} がラマを 2 頭連れた");
+        }
+        return;
+    }
+    if (m.tick + rid) % 10 != 0 {
+        return;
+    }
+    // 逃げる相手（avoid_mob_type: ゾンビ・ゾンビ村人・ゾンビピグリン・イリジャー・ヴェックス・ゾグリン。6 以内）
+    let threat = m
+        .list
+        .values()
+        .filter(|t| t.dim == dim && t.dead.is_none() && ai::dist2(t.pos, pos) < 36.0)
+        .find(|t| t.def().families.iter().any(|f| matches!(f.as_str(), "zombie" | "zombie_villager" | "zombie_pigman" | "illager" | "vex" | "zoglin")))
+        .map(|t| t.pos);
+    let tod = time_of_day(shared);
+    let near_player = sessions.values().any(|s| s.state == State::InGame && s.dim == dim && ai::dist2(sfeet(s), pos) < 24.0 * 24.0);
+    let mb = m.list.get_mut(&rid).unwrap();
+    if let Some(tp) = threat {
+        mb.ai.x.flee_from = Some(tp);
+        mb.ai.x.flee_until = age + 40;
+        mb.ai.x.flee_speed = 0.6;
+    }
+    let invisible = mb.effects.has(crate::game::effects::INVISIBILITY);
+    // 飲み終わり（1.6 秒）
+    if mb.ai.x.st == WT_DRINKING {
+        if age >= mb.ai.x.until {
+            mb.ai.x.st = 0;
+            let drank = mb.equipment.take();
+            send_to(out, &mb.viewers, &crate::game::inventory::mob_equipment(rid, &None, 0, 0, &shared.tables));
+            match drank.map(|s| (shared.tables.name(s.id).to_string(), s.meta)) {
+                Some((n, meta)) if n == "minecraft:potion" => {
+                    // 透明化 3 分（7）・8 分（8）
+                    let ticks = if meta == 8 { 9600 } else { 3600 };
+                    mb.add_effect(crate::game::effects::INVISIBILITY, 0, ticks, true, out);
+                }
+                Some((n, _)) if n == "minecraft:milk_bucket" => {
+                    mb.remove_effect(crate::game::effects::INVISIBILITY, out);
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+    let drink = if threat.is_some() && !invisible {
+        // drink_potion: 夕方（12000〜18000）は 8・ほかは 7
+        Some(("minecraft:potion", if (12000..18000).contains(&tod) { 8 } else { 7 }))
+    } else if threat.is_none() && invisible && !(12000..24000).contains(&tod) {
+        // drink_milk: 昼で見えない・逃げていない
+        Some(("minecraft:milk_bucket", 0))
+    } else {
+        None
+    };
+    if let Some((item, meta)) = drink {
+        mb.equipment = stack_of(shared, item, meta);
+        mb.ai.x.st = WT_DRINKING;
+        mb.ai.x.until = age + 32;
+        send_to(out, &mb.viewers, &crate::game::inventory::mob_equipment(rid, &mb.equipment, 0, 0, &shared.tables));
+        send_to(out, &mb.viewers, &mob_sound("drink", mb.eye(), "minecraft:wandering_trader"));
+        return;
+    }
+    // 消える（despawn: start_despawn の後・24 より近くに人がいない）
+    if age >= mb.ai.x.t1 && !near_player {
+        if dbg() {
+            eprintln!("残りのモブ: 行商人 {rid} が去った");
+        }
+        release_llamas(m, rid, out);
+        // remove_child_entities: つないでいたラマも消える
+        let kids: Vec<u64> = m.list.values().filter(|x| x.def().id == "minecraft:trader_llama" && ai::dist2(x.pos, pos) < 16.0 * 16.0 && x.name.is_none() && !x.tamed).map(|x| x.rid).collect();
+        m.remove(shared, rid, out);
+        for k in kids {
+            m.remove(shared, k, out);
+        }
+    }
+    let _ = rng;
+}
+
+/// ピグリンブルート: オーバーワールド・エンドで震え、15 秒でゾンビピグリン
+fn brute_tick(m: &mut Mobs, rid: u64, shared: &Shared, out: &mut Outbox) {
+    let mb = m.list.get_mut(&rid).unwrap();
+    let angry = mb.ai.target.is_some();
+    set_flag(mb, F_ANGRY, angry);
+    zombify_tick(m, rid, shared, out);
+}
+
+/// ネザーの外で震え、15 秒（300 tick）でゾンビ化する種類（ピグリン・ピグリンブルート・ホグリン）。
+/// (変わる先, 音)。BDS の piglin/piglin_brute/hoglin.json の become_zombie
+fn zombify_into(id: &str) -> Option<(&'static str, &'static str)> {
+    match id {
+        "minecraft:piglin" | "minecraft:piglin_brute" => Some(("minecraft:zombie_pigman", "converted_to_zombified")),
+        "minecraft:hoglin" => Some(("minecraft:zoglin", "mob.hoglin.converted_to_zombified")),
+        _ => None,
+    }
+}
+
+/// ピグリン・ホグリンのゾンビ化（more::tick から毎 tick。ブルートは brute_tick から）
+fn zombify_all(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
+    let list: Vec<u64> = m
+        .list
+        .values()
+        .filter(|x| x.dead.is_none() && x.stand.is_none() && x.hang.is_none() && matches!(x.def().id.as_str(), "minecraft:piglin" | "minecraft:hoglin"))
+        .map(|x| x.rid)
+        .collect();
+    for rid in list {
+        zombify_tick(m, rid, shared, out);
+    }
+}
+
+/// BDS で見たもの（1.26.66）: 出てすぐ震え（flag 40）、300 tick で新しいモブが AddActor（手の物・名前・子供はそのまま、
+/// 体力は新しいモブの満タン）→ 古いモブを RemoveActor → 音（ent は空・位置は体の真ん中）
+fn zombify_tick(m: &mut Mobs, rid: u64, shared: &Shared, out: &mut Outbox) {
+    let mb = m.list.get_mut(&rid).unwrap();
+    let Some((into, sound)) = zombify_into(&mb.def().id) else { return };
+    // environment_sensor: in_nether なら止める（stop_zombification_event）
+    if mb.dim == 1 {
+        mb.ai.x.t1 = 0;
+        set_flag(mb, F_SHAKING, false);
+        return;
+    }
+    if mb.ai.x.t1 == 0 {
+        mb.ai.x.t1 = mb.age + 300;
+        set_flag(mb, F_SHAKING, true);
+        return;
+    }
+    if mb.age < mb.ai.x.t1 {
+        return;
+    }
+    // become_zombie（transformation: preserve_equipment・keep_level）
+    let Some(def) = super::tables().find(into) else { return };
+    let (pos, yaw, dim, eq, name, baby) = (mb.pos, mb.yaw, mb.dim, mb.equipment.clone(), mb.name.clone(), mb.baby_ticks);
+    let viewers = mb.viewers.clone();
+    m.remove(shared, rid, out);
+    let nid = m.spawn_ex(shared, def, pos, yaw, true, None);
+    let mut at = pos;
+    if let Some(z) = m.list.get_mut(&nid) {
+        z.dim = dim;
+        z.equipment = eq;
+        z.name = name;
+        z.baby_ticks = baby;
+        z.on_ground = true;
+        z.meta_dirty = true;
+        at[1] += z.def().height * z.scale() * 0.5;
+    }
+    send_to(out, &viewers, &mob_sound(sound, at, ""));
+    if dbg() {
+        eprintln!("残りのモブ: {rid} が {into} {nid} になった");
+    }
+}
+
+/// 狙うモブを探す（ゾグリン: ゾグリン・クリーパー以外 16・オウムガイ: フグ 25）
+fn hunt(m: &mut Mobs, rid: u64) {
+    let mb = &m.list[&rid];
+    let (pos, dim, sp) = (mb.pos, mb.dim, mb.def().special);
+    if let Some(p) = mb.ai.x.prey {
+        let alive = m.list.get(&p).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && ai::dist2(t.pos, pos) < 32.0 * 32.0).map(|t| t.pos);
+        let mb = m.list.get_mut(&rid).unwrap();
+        match alive {
+            Some(tp) => mb.ai.x.spot = Some(tp),
+            None => {
+                mb.ai.x.prey = None;
+                mb.ai.x.spot = None;
+                mb.ai.goal = None;
+            }
+        }
+        return;
+    }
+    if mb.ai.target.is_some() || mb.is_baby() || mb.tamed || mb.leash.is_some() {
+        return;
+    }
+    let range = if sp == Special::Zoglin { 16.0 } else { 25.0 };
+    let found = m
+        .list
+        .values()
+        .filter(|t| t.rid != rid && t.dim == dim && t.dead.is_none() && t.stand.is_none() && t.hang.is_none() && ai::dist2(t.pos, pos) < range * range && (t.pos[1] - pos[1]).abs() < 8.0)
+        .filter(|t| {
+            let d = t.def();
+            if d.vehicle.is_some() || t.boss {
+                return false;
+            }
+            match sp {
+                Special::Zoglin => !d.families.iter().any(|f| f == "zoglin" || f == "creeper") && d.families.iter().any(|f| f == "mob"),
+                _ => d.families.iter().any(|f| f == "pufferfish"),
+            }
+        })
+        .min_by(|a, b| ai::dist2(a.pos, pos).total_cmp(&ai::dist2(b.pos, pos)))
+        .map(|t| (t.rid, t.pos));
+    if let Some((t, tp)) = found {
+        let mb = m.list.get_mut(&rid).unwrap();
+        mb.ai.x.prey = Some(t);
+        mb.ai.x.spot = Some(tp);
+        if dbg() {
+            eprintln!("残りのモブ: {} {rid} が {t} を狙う", mb.def().id);
+        }
+    }
+}
+
+/// クリーキング: 見られているか（12 以内・視野 120 度・間に物がない・頭にくり抜いたカボチャを被っていない）
+fn creaking_tick(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
+    let mb = &m.list[&rid];
+    let (pos, dim, h, state) = (mb.pos, mb.dim, mb.def().height, mb.ai.x.prop);
+    let parts = [[pos[0], pos[1] + h - 0.2, pos[2]], [pos[0], pos[1] + h * 0.5, pos[2]], [pos[0], pos[1] + 0.5, pos[2]]];
+    // 見ている人（先に調べる: 地形を借りるため）
+    let mut seers: Vec<(ConnId, bool)> = vec![];
+    {
+        let terrain = m.terrain_in(dim);
+        for (&id, s) in sessions.iter() {
+            if !live(s) || s.dim != dim {
+                continue;
+            }
+            // 頭にくり抜いたカボチャ
+            if s.inv.armor.first().cloned().flatten().is_some_and(|a| shared.tables.name(a.id) == "minecraft:carved_pumpkin") {
+                continue;
+            }
+            let eye = s.position;
+            let (yaw, pitch) = (s.yaw.to_radians(), s.pitch.to_radians());
+            let look = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+            let seen = parts.iter().any(|p| {
+                let v = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+                let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                if l > 12.0 {
+                    return false;
+                }
+                // field_of_view 120: 見ている向きから 60 度以内
+                l < 0.01 || ((v[0] * look[0] + v[1] * look[1] + v[2] * look[2]) / l > 0.5 && clear_line(terrain, shared, eye, *p))
+            });
+            seers.push((id, seen));
+        }
+    }
+    let mb = m.list.get_mut(&rid).unwrap();
+    let sound = |mb: &Mob, out: &mut Outbox, s: &str| send_to(out, &mb.viewers, &mob_sound(s, mb.eye(), "minecraft:creaking"));
+    match state {
+        CR_NEUTRAL => {
+            // looked_at（12・見られたら become_hostile。狙いはその人）
+            if let Some(&(id, _)) = seers.iter().find(|x| x.1) {
+                mb.ai.x.prop = CR_OBSERVED;
+                mb.ai.target = Some(id);
+                mb.ai.goal = None;
+                mb.ai.path.clear();
+                set_flag(mb, F_ROT_BLOCKED, true);
+                mb.meta_dirty = true;
+                sound(mb, out, "activate");
+            }
+        }
+        _ => {
+            let tgt = mb.ai.target.and_then(|id| sessions.get(&id).map(|s| (s, id)));
+            let far = tgt.is_none_or(|(s, _)| !live(s) || s.dim != dim || ai::dist2(sfeet(s), pos) > 24.0 * 24.0);
+            if far {
+                // become_neutral
+                mb.ai.x.prop = CR_NEUTRAL;
+                mb.ai.target = None;
+                set_flag(mb, F_ROT_BLOCKED, false);
+                mb.meta_dirty = true;
+                sound(mb, out, "deactivate");
+                return;
+            }
+            let seen = seers.iter().any(|x| x.1);
+            if seen && state == CR_UNOBSERVED {
+                mb.ai.x.prop = CR_OBSERVED;
+                mb.ai.goal = None;
+                mb.ai.path.clear();
+                mb.vel[0] = 0.0;
+                mb.vel[2] = 0.0;
+                set_flag(mb, F_ROT_BLOCKED, true);
+                mb.meta_dirty = true;
+                sound(mb, out, "freeze");
+            } else if !seen && state == CR_OBSERVED {
+                mb.ai.x.prop = CR_UNOBSERVED;
+                set_flag(mb, F_ROT_BLOCKED, false);
+                mb.meta_dirty = true;
+                sound(mb, out, "unfreeze");
+            }
+        }
+    }
+}
+
+/// 銅のゴーレム: 錆びる
+fn copper_tick(m: &mut Mobs, rid: u64, out: &mut Outbox, rng: &mut Rng) {
+    let mb = m.list.get_mut(&rid).unwrap();
+    let waxed = mb.ai.x.props2[1] != 0;
+    if waxed || mb.ai.x.props2[0] >= 3 || mb.age < mb.ai.x.t1 {
+        return;
+    }
+    mb.ai.x.props2[0] += 1;
+    mb.ai.x.t1 = mb.age + oxidize_ticks(rng);
+    mb.meta_dirty = true;
+    let _ = out;
+    if dbg() {
+        eprintln!("残りのモブ: 銅のゴーレム {rid} が錆びた（{}）", mb.ai.x.props2[0]);
+    }
+}
+
+/// ハッピーガスト: 上（4.5 の高さ・横 3）に人が立つと止まる（entity_sensor → become_immobile。can_move）
+fn ghast_tick(m: &mut Mobs, rid: u64, sessions: &HashMap<ConnId, Session>) {
+    let mb = m.list.get_mut(&rid).unwrap();
+    if mb.is_baby() {
+        return;
+    }
+    let (pos, dim) = (mb.pos, mb.dim);
+    let top = pos[1] + 4.0;
+    let on_top = sessions.values().any(|s| {
+        let f = sfeet(s);
+        s.state == State::InGame && !s.dead && s.dim == dim && s.body.riding.is_none() && ((f[0] - pos[0]).powi(2) + (f[2] - pos[2]).powi(2)).sqrt() < 3.0 && (f[1] - top).abs() < 1.5
+    });
+    let can_move = !on_top as i32;
+    if mb.ai.x.prop != can_move {
+        mb.ai.x.prop = can_move;
+        mb.meta_dirty = true;
+        if !on_top {
+            return;
+        }
+        mb.vel = [0.0; 3];
+        mb.ai.goal = None;
+    }
+}
+
+/// ラクダハスクに乗る（spawn_with_rider: 前にハスク・後ろに乾いたスケルトン）
+fn camel_riders(m: &mut Mobs, rid: u64, shared: &Shared) {
+    let mb = &m.list[&rid];
+    let (pos, dim, yaw) = (mb.pos, mb.dim, mb.yaw);
+    for (i, id) in ["minecraft:husk", "minecraft:parched"].iter().enumerate() {
+        let Some(def) = super::tables().find(id) else { continue };
+        let nid = m.spawn_ex(shared, def, [pos[0], pos[1] + 1.4, pos[2]], yaw, false, Some("minecraft:entity_spawned"));
+        if let Some(r) = m.list.get_mut(&nid) {
+            r.dim = dim;
+            r.mount = Some(rid);
+            r.ai.x.cd2 = i as u64; // 席（0 前・1 後ろ）
+        }
+    }
+    if let Some(c) = m.list.get_mut(&rid) {
+        c.saddled = false;
+    }
+}
+
+/// ラクダハスクの席（ride.rs の mob_riders から）: (上・前後, リンクの型)
+pub fn seat(vehicle: &Mob, rider: &Mob) -> Option<([f32; 2], u8)> {
+    if vehicle.def().special != Special::CamelHusk {
+        return None;
+    }
+    let back = rider.ai.x.cd2 == 1;
+    Some(([1.4, if back { -0.5 } else { 0.5 }], if back { 2 } else { 1 }))
+}
+
+/// 考え（critters::think から）。振る舞いを持っていれば true
+pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
+    if super::more2::think(m, c) {
+        return true;
+    }
+    let sp = m.def().special;
+    let d = m.def();
+    match sp {
+        Special::Creaking => match m.ai.x.prop {
+            CR_OBSERVED => {
+                // immobile: 動かない・向きも変えない
+                m.ai.goal = None;
+                m.ai.path.clear();
+                m.ai.look_at = None;
+                m.vel[0] = 0.0;
+                m.vel[2] = 0.0;
+                true
+            }
+            CR_UNOBSERVED => {
+                // melee_box_attack（2 秒おき）
+                let tgt = m.ai.target.and_then(|id| c.players.iter().find(|p| p.id == id && p.targetable)).cloned();
+                if let Some(p) = tgt {
+                    ai::chase_and_hit(m, c, &p);
+                    if m.ai.attack_cd > 0 && m.ai.attack_cd < 20 {
+                        m.ai.attack_cd += 20;
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+        Special::Zoglin | Special::Nautilus | Special::ZombieNautilus => {
+            if m.ai.target.is_some() {
+                return false;
+            }
+            let (Some(prey), Some(s)) = (m.ai.x.prey, m.ai.x.spot) else { return false };
+            let h = ((s[0] - m.pos[0]).powi(2) + (s[2] - m.pos[2]).powi(2)).sqrt();
+            m.ai.look_at = Some([s[0], s[1] + 0.5, s[2]]);
+            let reach = d.width / 2.0 + 1.3;
+            if h <= reach && (s[1] - m.pos[1]).abs() < 1.5 {
+                m.ai.goal = None;
+                m.ai.path.clear();
+                if m.ai.attack_cd == 0 {
+                    m.ai.attack_cd = if sp == Special::Zoglin { 20 } else { 80 };
+                    let dmg = zoglin_damage(m, c.rng.f32()).unwrap_or(d.attack);
+                    c.actions.push(Action::New { mob: m.rid, act: super::newmob::Act::MobHit(prey, dmg) });
+                    if dbg() {
+                        eprintln!("残りのモブ: {} {} が {prey} を襲う", d.id, m.rid);
+                    }
+                }
+            } else if sp != Special::Zoglin && c.t.is_water(c.sh, [m.pos[0].floor() as i32, (m.pos[1] + 0.3).floor() as i32, m.pos[2].floor() as i32]) {
+                // 水の中は道を探さずまっすぐ泳ぐ（navigation.swim）
+                m.ai.goal = None;
+                m.ai.path.clear();
+                let v = [s[0] - m.pos[0], s[1] - m.pos[1], s[2] - m.pos[2]];
+                let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(0.01);
+                let sp = 0.12 * if m.ai.angry_until > m.age { 1.6 } else { 1.2 };
+                m.vel = [v[0] / l * sp, v[1] / l * sp + 0.02, v[2] / l * sp];
+            } else {
+                ai::go_to(m, c, s, if sp == Special::Zoglin { 1.15 } else { 1.2 });
+            }
+            true
+        }
+        Special::WanderingTrader if m.ai.x.st == WT_DRINKING => {
+            // 飲んでいる間は止まる（speed_modifier -0.2）
+            m.ai.goal = None;
+            m.ai.path.clear();
+            true
+        }
+        Special::HappyGhast if m.ai.x.prop == 0 || m.rider.is_some() => {
+            m.ai.goal = None;
+            m.ai.path.clear();
+            m.vel = [0.0; 3];
+            true
+        }
+        _ => false,
+    }
+}
+
+/// ゾグリンの一撃（大人 3〜8・子 0.5）・ホグリン（3〜9・子 1）
+pub fn zoglin_damage(m: &Mob, r: f32) -> Option<f32> {
+    if m.def().id == "minecraft:hoglin" {
+        // ホグリン: 大人 3〜9・子 1
+        return Some(if m.is_baby() { 1.0 } else { 3.0 + (r * 7.0).floor().min(6.0) });
+    }
+    if m.def().special != Special::Zoglin {
+        return None;
+    }
+    Some(if m.is_baby() { 0.5 } else { 3.0 + (r * 6.0).floor().min(5.0) })
+}
+
+/// metadata の足し（行商人のラマ: LeashHolder 37）
+pub fn meta_count(m: &Mob) -> u32 {
+    tether_meta(m) + super::more2::meta_count(m)
+}
+
+fn tether_meta(m: &Mob) -> u32 {
+    (m.ai.x.tether != 0 && m.leash.is_none() && m.knot.is_none()) as u32
+}
+
+pub fn write_meta(m: &Mob, w: &mut Writer) {
+    super::more2::write_meta(m, w);
+    if tether_meta(m) == 0 {
+        return;
+    }
+    w.varu32(37).varu32(7).u8(7);
+    w.vari64(if m.ai.x.tether == RELEASED { -1 } else { m.ai.x.tether as i64 });
+}
+
+/// 触った（critters::interact から）。片付けたら true
+pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
+    if super::more2::interact(ents, sessions, shared, id, target, out) {
+        return true;
+    }
+    let Some(s) = sessions.get(&id) else { return false };
+    let item = held(shared, s).to_string();
+    let Some(mb) = ents.mobs.list.get_mut(&target) else { return false };
+    let sp = mb.def().special;
+    let pos = mb.center();
+    match sp {
+        // 刈る（bogged_shear.json）
+        Special::Bogged if item == "minecraft:shears" && !mb.sheared => {
+            mb.sheared = true;
+            set_flag(mb, F_SHEARED, true);
+            mb.meta_dirty = true;
+            send_to(out, &mb.viewers, &mob_sound("shear", pos, "minecraft:bogged"));
+            let ctx = defs::LootCtx { killed_by_player: true, looting: 0, on_fire: false, color: 0, difficulty: shared.body.difficulty(), luck: 0 };
+            let drops = super::tables().roll("loot_tables/entities/bogged_shear.json", &ctx, &shared.tables, &mut Rng::new());
+            for st in drops {
+                ents.spawn_item(shared, sessions, out, st, pos, [0.0, 0.2, 0.0], 10);
+            }
+            wear_held(sessions, shared, id);
+            true
+        }
+        Special::CopperGolem => {
+            let ox = mb.ai.x.props2[0];
+            let waxed = mb.ai.x.props2[1] != 0;
+            let axe = item.ends_with("_axe");
+            let (ev, sound) = if item == "minecraft:honeycomb" && !waxed {
+                mb.ai.x.props2[1] = 1;
+                ("wax_on", "")
+            } else if axe && waxed {
+                mb.ai.x.props2[1] = 0;
+                ("wax_off", "")
+            } else if axe && ox > 0 {
+                mb.ai.x.props2[0] = ox - 1;
+                ("scrape", "")
+            } else {
+                return false;
+            };
+            let mut rng = Rng::new();
+            mb.ai.x.t1 = mb.age + oxidize_ticks(&mut rng);
+            mb.meta_dirty = true;
+            send_to(out, &mb.viewers, &pk::animate(1, target, 0.0));
+            let _ = sound;
+            if ev == "wax_on" {
+                super::tame::use_one(sessions, id);
+            } else {
+                wear_held(sessions, shared, id);
+            }
+            if dbg() {
+                eprintln!("残りのモブ: 銅のゴーレム {target} {ev}（錆 {}・蝋 {}）", mb.ai.x.props2[0], mb.ai.x.props2[1]);
+            }
+            true
+        }
+        // ハーネス（体の場所）を付ける
+        Special::HappyGhast if item.ends_with("_harness") && mb.decor.is_none() && !mb.is_baby() => {
+            mb.decor = stack_of(shared, &item, 0);
+            send_to(out, &mb.viewers, &super::ride::body_packet(mb, &shared.tables));
+            send_to(out, &mb.viewers, &mob_sound("armor.equip_generic", pos, "minecraft:happy_ghast"));
+            mb.persistent = true;
+            super::tame::use_one(sessions, id);
+            true
+        }
+        // ハサミでハーネスを外す（誰も乗っていない時）
+        Special::HappyGhast if item == "minecraft:shears" && mb.decor.is_some() && mb.rider.is_none() => {
+            let h = mb.decor.take();
+            send_to(out, &mb.viewers, &super::ride::body_packet(mb, &shared.tables));
+            if let Some(st) = h {
+                ents.spawn_item(shared, sessions, out, st, pos, [0.0, 0.2, 0.0], 10);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 出来事（/event entity）。片付けたら true
+pub fn on_event(m: &mut Mob, ev: &str) -> bool {
+    let ev = ev.trim_start_matches("minecraft:");
+    match (m.def().special, ev) {
+        (Special::Bogged, "be_sheared") => {
+            m.sheared = true;
+            set_flag(m, F_SHEARED, true);
+            true
+        }
+        (Special::CopperGolem, "oxidize_copper") => {
+            m.ai.x.props2[0] = (m.ai.x.props2[0] + 1).min(3);
+            m.meta_dirty = true;
+            true
+        }
+        (Special::Creaking, "become_hostile" | "become_neutral") => {
+            m.ai.x.prop = if ev == "become_neutral" { CR_NEUTRAL } else { CR_OBSERVED };
+            set_flag(m, F_ROT_BLOCKED, ev != "become_neutral");
+            m.meta_dirty = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 雷（銅のゴーレムの錆が 1 段取れる）
+pub fn struck(m: &mut Mob) {
+    if m.def().special == Special::CopperGolem && m.ai.x.props2[0] > 0 {
+        m.ai.x.props2[0] -= 1;
+        m.meta_dirty = true;
+    }
+}
+
+/// 効果を受け付けない（乾いたスケルトンは弱体化・オウムガイは毒）
+pub fn immune(m: &Mob, effect: i32) -> bool {
+    if super::more2::immune(m, effect) {
+        return true;
+    }
+    match m.def().special {
+        Special::Parched => effect == crate::game::effects::WEAKNESS,
+        Special::Nautilus | Special::ZombieNautilus => effect == crate::game::effects::POISON,
+        _ => false,
+    }
+}
+
+/// 乗れるか（ride.rs の can_ride から）: ハッピーガストはハーネス・オウムガイは飼っていること
+pub fn can_ride(m: &Mob) -> Option<bool> {
+    match m.def().special {
+        Special::HappyGhast => Some(m.decor.is_some() && !m.is_baby()),
+        Special::Nautilus | Special::ZombieNautilus => Some(m.tamed && !m.is_baby()),
+        _ => None,
+    }
+}

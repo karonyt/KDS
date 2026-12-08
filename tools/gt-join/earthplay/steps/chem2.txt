@@ -1,0 +1,33 @@
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /setblock 0 51 15018 mc:chemical_lab
+cmd /give @s mc:lime_powder 4
+sleep 1
+ans if:"slider" raw:[1]
+ans if:stack#01 idx:10
+ans if:chemistry.status.title idx:20
+ans if:chemistry.status.title idx:21
+ans if:chemistry.status.title idx:20
+ans if:chemistry.status.title idx:21
+ans if:chemistry.status.title idx:20
+ans if:chemistry.status.title idx:21
+ans if:chemistry.status.title idx:20
+ans if:chemistry.status.title idx:21
+ans if:chemistry.status.title idx:20
+ans if:chemistry.status.title idx:21
+ans if:chemistry.status.title idx:20
+ans if:chemistry.status.title idx:21
+ans if:chemistry.status.title idx:20
+ans if:chemistry.status.title idx:21
+ans if:chemistry.status.title idx:20
+ans if:chemistry.status.title idx:21
+ans if:chemistry.status.title idx:49
+ans if:chemistry.status.title idx:49
+ans if:chemistry.status.title idx:49
+ans if:chemistry.status.title idx:49
+ans if:"slider" raw:[1]
+ans if:stack#01 idx:10
+useblock 0 51 15018 1
+sleep 25
+look
+inv
