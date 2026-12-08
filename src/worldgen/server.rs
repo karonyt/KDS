@@ -156,6 +156,8 @@ pub fn generator_of(root: &std::path::Path) -> (Option<i32>, Option<String>) {
         crate::proto::nbt::Value::Byte(b) => Some(*b as i32),
         _ => None,
     });
+    // level.dat はあるのに Generator が無い = 12/8 までの KDS が新しく作ったワールド（書き忘れ）。BDS の既定（DEFAULT=1）として扱う
+    let g = g.or(Some(1));
     (g, c.str("FlatWorldLayers").map(String::from))
 }
 
