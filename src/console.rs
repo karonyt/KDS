@@ -607,7 +607,8 @@ mod tests {
     fn nums() {
         assert_eq!(num(0.5), "0.50");
         assert_eq!(num(-60.0), "-60.0");
-        assert_eq!(num(-58.38f32 as f64), "-58.37998962402344");
+        assert_eq!(num(-58.37999f32 as f64), "-58.37998962402344");
+        assert_eq!(num(-58.38f32 as f64), "-58.38000106811523");
         assert_eq!(num(-25.799862f32 as f64), "-25.79986190795898");
         assert_eq!(num(0.0), "0.0");
     }

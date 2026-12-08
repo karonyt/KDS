@@ -215,10 +215,22 @@ def bds_session(bds, work, cap, out, port):
         try:
             wait_log(log, ["Server started"], 300, p)
             print(f"BDS 起動（ポート {port}）", flush=True)
-            r = run([cap, f"127.0.0.1:{port}", os.path.join(out, "capture"), "12"], env={"CAPTURE_ALL": "165"},
-                    out=os.path.join(out, "capture.log"), check=False)
+            clog = os.path.join(out, "capture.log")
+            for i in range(3):
+                # 「Server started」のあと、受け付けられるまで少しかかることがある（Windows）。3 回まで試し直す
+                time.sleep(5)
+                with open(clog, "wb") as cf:
+                    r = subprocess.run([cap, f"127.0.0.1:{port}", os.path.join(out, "capture"), "12"], env=dict(os.environ, CAPTURE_ALL="165"),
+                                       stdout=cf, stderr=subprocess.STDOUT).returncode
+                if r == 0:
+                    break
+                print(f"capture-bds が入れなかった（{i + 1} 回目）", flush=True)
             if r != 0:
-                die(f"capture-bds が BDS に入れなかった（{os.path.join(out, 'capture.log')}。Windows ならファイアウォールの許可を確かめる）")
+                tail = open(clog, encoding="utf-8", errors="replace").read().splitlines()[-15:]
+                print("---- capture.log の最後 ----\n" + "\n".join(tail) + "\n----", flush=True)
+                tail = open(log, encoding="utf-8", errors="replace").read().splitlines()[-10:]
+                print("---- BDS のログの最後 ----\n" + "\n".join(tail) + "\n----", flush=True)
+                die(f"capture-bds が BDS に入れなかった（{clog}）")
             wait_log(log, ["TAGS-END", "AD END", "LK DONE", "BSV END", "ARCH END"], 600, p)
             print("撮影おわり。stop で止める", flush=True)
         finally:
