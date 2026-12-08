@@ -711,6 +711,27 @@ impl DbWriter {
     }
 }
 
+/// 名前を付け替える（上書き）。Linux は rename そのまま。
+/// Windows は、開いたままのファイルの上へは rename できないことがあるので、先に今のファイルを脇へ避ける
+pub fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) if to.exists() => {
+            let old = to.with_extension("old-swap");
+            let _ = fs::remove_file(&old);
+            fs::rename(to, &old)?;
+            if let Err(e) = fs::rename(from, to) {
+                let _ = fs::rename(&old, to);
+                return Err(e);
+            }
+            let _ = fs::remove_file(&old);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// 一時ファイルに書いて fsync し、名前を付け替える。
 pub fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp-write");
@@ -719,7 +740,7 @@ pub fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)?;
+    rename_over(&tmp, path)?;
     if let Some(d) = path.parent() {
         if let Ok(f) = fs::File::open(d) {
             let _ = f.sync_all();

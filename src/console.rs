@@ -67,20 +67,8 @@ fn write_out(s: &str) {
 /// 時刻（BDS と同じ「2026-12-08 14:45:29:573」。その機の地方時）
 pub fn stamp() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let secs = now.as_secs() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: localtime_r は渡した tm に書くだけ
-    unsafe { libc::localtime_r(&secs, &mut tm) };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}:{:03}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
-        now.subsec_millis()
-    )
+    let (y, mo, d, h, mi, s) = crate::os::local_time(now.as_secs() as i64);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}:{:03}", now.subsec_millis())
 }
 
 /// 1 件を BDS の形で書く（msg に改行があればそのまま。BDS も複数行の 1 件をそのまま出す）
@@ -108,6 +96,7 @@ pub fn script(level: Level, msg: &str) {
 /// 起動のいちばん初めに一度。標準出力を写し、BDS の形なら標準エラーを [karo] 行へつなぎ替える
 pub fn init() {
     // SAFETY: fd 1 を写すだけ。写した fd はこの File が持つ
+    #[cfg(unix)]
     unsafe {
         let fd = libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 3);
         if fd >= 0 {
@@ -120,6 +109,13 @@ pub fn init() {
         return;
     }
     write_out("NO LOG FILE! - setting up server logging...\n");
+    // Windows では標準エラーの [karo] 行へのつなぎ替えはしない（標準エラーはそのまま出る）
+    #[cfg(unix)]
+    redirect_stderr();
+}
+
+#[cfg(unix)]
+fn redirect_stderr() {
     // 標準エラー → パイプ → [karo] の行。読む側はこのプロセスの中なので、外の読み手が止まっても eprintln! は失敗しない
     let mut fds = [0i32; 2];
     // SAFETY: pipe2 は fds に 2 つ書くだけ。dup2 で fd 2 をパイプの書き口にする
@@ -514,11 +510,37 @@ pub fn listd(w: &W) -> String {
 
 /// BDS の querytarget の数の書き方（12/8 撮った: 0.5 → 0.50・-60 → -60.0・-58.38f → -58.37998962402344）。
 /// 有効 16 桁（%.16g）で書き、小数点が無ければ「.0」、小数が 1 桁なら 0 を足す
-fn num(v: f64) -> String {
+#[cfg(unix)]
+fn fmt_g16(v: f64) -> String {
     let mut buf = [0u8; 64];
     // SAFETY: buf の大きさを渡して書かせるだけ
     let n = unsafe { libc::snprintf(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), c"%.16g".as_ptr(), v) };
-    let mut s = String::from_utf8_lossy(&buf[..(n.max(0) as usize).min(buf.len() - 1)]).to_string();
+    String::from_utf8_lossy(&buf[..(n.max(0) as usize).min(buf.len() - 1)]).to_string()
+}
+
+/// %.16g（Windows 用。指数が -4 未満か 16 以上は Rust の指数表記になり、C と少し違う）
+#[cfg(not(unix))]
+fn fmt_g16(v: f64) -> String {
+    if !v.is_finite() {
+        return if v.is_nan() { "nan".into() } else if v < 0.0 { "-inf".into() } else { "inf".into() };
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    let e = format!("{:.15e}", v);
+    let exp: i32 = e.split('e').nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+    if !(-4..16).contains(&exp) {
+        return e;
+    }
+    let mut s = format!("{:.*}", (15 - exp).max(0) as usize, v);
+    if s.contains('.') {
+        s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+    }
+    s
+}
+
+fn num(v: f64) -> String {
+    let mut s = fmt_g16(v);
     if s.contains(['e', 'n', 'i']) {
         return s;
     }

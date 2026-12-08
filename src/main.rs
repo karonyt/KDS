@@ -44,7 +44,7 @@ static EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 fn exe_path() -> std::path::PathBuf {
     let a0 = std::env::args_os().next().unwrap_or_default();
     let p = std::path::PathBuf::from(&a0);
-    if a0.to_string_lossy().contains('/') {
+    if a0.to_string_lossy().contains(['/', '\\']) {
         return std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p);
     }
     // / の無い名前: 作業フォルダにあればそれ、無ければ /proc/self/exe（入れ替え前に読んでおく）
@@ -52,13 +52,18 @@ fn exe_path() -> std::path::PathBuf {
     if here.is_file() {
         return here;
     }
-    std::fs::read_link("/proc/self/exe").unwrap_or(p)
+    #[cfg(unix)]
+    return std::fs::read_link("/proc/self/exe").unwrap_or(p);
+    #[cfg(not(unix))]
+    return std::env::current_exe().unwrap_or(p);
 }
 
+#[cfg(unix)]
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+#[cfg(unix)]
 extern "C" fn on_reload(_: libc::c_int) {
     RELOAD.store(true, std::sync::atomic::Ordering::SeqCst);
 }
@@ -191,12 +196,16 @@ fn main() -> std::io::Result<()> {
     karo_server::console::init();
     let _ = EXE.set(exe_path());
     // SIGTERM・SIGINT・SIGHUP（tmux のセッションを消されたとき）で、保存してから終わる
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGHUP, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGUSR1, on_reload as *const () as libc::sighandler_t);
     }
+    // Windows: Ctrl-C・Ctrl-Break・コンソールを閉じる、で保存して終わる（入れ替えは無い）
+    #[cfg(windows)]
+    karo_server::os::on_ctrl(|| STOP.store(true, std::sync::atomic::Ordering::SeqCst));
     let echo = std::env::var("KARO_ECHO").is_ok();
     // 設定は KARO_ROOT（既定はカレントフォルダ）の server.properties など（BDS と同じ）
     let root = std::path::PathBuf::from(std::env::var("KARO_ROOT").unwrap_or_else(|_| ".".into()));
@@ -256,6 +265,12 @@ fn main() -> std::io::Result<()> {
     karo_server::game::perf::mem_mark("スクリプト");
     // 待ち受けは読み込み（スクリプトも）が終わってから（途中で入ろうとした人が待たされて切れないように）
     // KARO_GATE=<ソケット> なら入口（karo-gate）を通す。無ければ自分で NetherNet を持つ。
+    // Windows 版は入口（karo-gate）・本体の入れ替えを持たない
+    #[cfg(windows)]
+    if std::env::var_os("KARO_GATE").is_some() {
+        eprintln!("karo-server: KARO_GATE（入口 karo-gate）は Windows では使えない。KARO_GATE を外して起動し直す");
+        std::process::exit(1);
+    }
     let mut net = match std::env::var("KARO_GATE") {
         Ok(path) => {
             let Some(c) = connect_gate(&path) else {
@@ -843,12 +858,8 @@ fn main() -> std::io::Result<()> {
         if perf_stats && end.duration_since(ps.since) >= Duration::from_secs(10) {
             let secs = end.duration_since(ps.since).as_secs_f64();
             let players = sessions.values().filter(|s| s.state == State::InGame).count();
-            let rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|t| t.lines().find(|l| l.starts_with("VmRSS:")).map(|l| l.split_whitespace().nth(1).unwrap_or("0").to_string())).unwrap_or_default();
-            let cpu = {
-                let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-                unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-                (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) as f64 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) as f64 / 1e6
-            };
+            let rss = karo_server::os::proc_status_kb("VmRSS:");
+            let cpu = karo_server::os::process_cpu_secs();
             let t = ps.ticks.max(1) as f64;
             eprintln!(
                 "重さ: {players} 人・モブ {} 体・TPS {:.1}・tick 平均 {:.2} ms 最大 {:.1} ms・パケット {:.2} ms/tick・送る {:.2} ms/tick・本体スレッド {:.0}%（CPU {:.2} ms/tick）・CPU 全体 {:.0}%・回った {}/秒・RSS {} MB",
@@ -862,7 +873,7 @@ fn main() -> std::io::Result<()> {
                 ps.main_cpu_us as f64 / t / 1000.0,
                 (cpu - ps.cpu) / secs * 100.0,
                 (ps.loops as f64 / secs) as u64,
-                rss.parse::<u64>().unwrap_or(0) / 1024
+                rss / 1024
             );
             let (raw, outb) = (karo_server::proto::batch::RAW_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed), karo_server::proto::batch::OUT_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed));
             let phases: Vec<String> = karo_server::game::perf::take_phase_sums().iter().filter(|p| p.1 / t >= 0.05).map(|(n, ms)| format!("{n} {:.2}", ms / t)).collect();
@@ -1028,9 +1039,15 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
     // ディスク上の本体（入れ替えたファイル）を同じ引数・環境で起こし直す。PID は変わらない（systemd から見て同じ）
     // 起動時に決めた場所（argv[0] が / の無い名前でも PATH を探さない）。argv[0] はそのまま（ps の名前を変えない）
     let exe = EXE.get().cloned().unwrap_or_else(exe_path);
-    let mut cmd = std::process::Command::new(&exe);
-    std::os::unix::process::CommandExt::arg0(&mut cmd, std::env::args_os().next().unwrap_or_default());
-    let err = std::os::unix::process::CommandExt::exec(cmd.args(std::env::args_os().skip(1)));
+    #[cfg(unix)]
+    let err = {
+        let mut cmd = std::process::Command::new(&exe);
+        std::os::unix::process::CommandExt::arg0(&mut cmd, std::env::args_os().next().unwrap_or_default());
+        std::os::unix::process::CommandExt::exec(cmd.args(std::env::args_os().skip(1)))
+    };
+    // Windows では入れ替えを使わない（RELOAD を立てる信号が無い）
+    #[cfg(not(unix))]
+    let err = std::io::Error::other("Windows では本体の入れ替えは使えない");
     eprintln!("karo-server: exec できない（{}）: {err}。止まる", exe.display());
     std::process::exit(1);
 }

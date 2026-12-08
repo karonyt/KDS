@@ -485,10 +485,7 @@ impl Addons {
         let out = v.clone();
         drop(v);
         // 読み込みで使った領域を OS へ返す（glibc は返さずに持ち続ける）
-        #[cfg(target_env = "gnu")]
-        unsafe {
-            libc::malloc_trim(0);
-        }
+        crate::os::malloc_trim();
         out
     }
 
@@ -593,15 +590,11 @@ mod tests {
     }
 
     fn rss() -> u64 {
-        let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        s.lines().find(|l| l.starts_with("VmRSS")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0)
+        crate::os::proc_status_kb("VmRSS")
     }
 
     fn trim() {
-        #[cfg(target_env = "gnu")]
-        unsafe {
-            libc::malloc_trim(0);
-        }
+        crate::os::malloc_trim();
     }
 
     /// KARO_ADDON_SHARED=<ワールド> のときだけ、Shared を作ってから中身を 1 つずつ捨て、どこがメモリを持つか出す

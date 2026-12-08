@@ -174,10 +174,7 @@ impl Shared {
         }
         drop(items);
         // 読み込みに使った JSON の一時的なメモリを OS へ返す（glibc は返さずに持ち続ける。244MB → 60MB）
-        #[cfg(target_env = "gnu")]
-        unsafe {
-            libc::malloc_trim(0);
-        }
+        crate::os::malloc_trim();
         eprintln!(
             "karo-server: アイテム {}・ブロックの性質 {}・レシピ {}・クリエイティブ {}",
             tables.items.len(),

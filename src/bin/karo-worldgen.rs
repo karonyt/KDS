@@ -12,10 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 fn rss_kb() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse().ok()))
-        .unwrap_or(0)
+    karo_server::os::proc_status_kb("VmHWM:")
 }
 
 /// 統合版のチャンク 1 つ（比べるため: 名前の表と、柱ごとの並び）
@@ -293,8 +290,7 @@ fn main() {
         "mem" => {
             // メモリの測定: mem <種>（地上の用意・型・チャンク 1 つのあとの RSS と山）
             let st = || {
-                let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-                let f = |k: &str| s.lines().find(|l| l.starts_with(k)).map(|l| l.split_whitespace().nth(1).unwrap_or("0").parse::<u64>().unwrap_or(0) / 1024).unwrap_or(0);
+                let f = |k: &str| karo_server::os::proc_status_kb(k) / 1024;
                 format!("RSS {}MB・山 {}MB", f("VmRSS:"), f("VmHWM:"))
             };
             println!("始め: {}", st());

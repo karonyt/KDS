@@ -119,7 +119,7 @@ pub(crate) fn init(shared: &Shared) {
     let mut m: HashMap<String, Def> = HashMap::new();
     for p in &shared.packs.list {
         let mut buf = vec![0u8; p.size as usize];
-        use std::os::unix::fs::FileExt;
+        use crate::os::ReadAt;
         if p.file.read_exact_at(&mut buf, 0).is_err() {
             continue;
         }

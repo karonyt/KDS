@@ -19,7 +19,35 @@
 //!   14 Detach     接続番号 0。本体がいなくなる（接続は切らずに待つ）
 
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+/// Windows 版は入口（karo-gate）を持たない。つなごうとするとエラーになる
+#[cfg(not(unix))]
+pub struct UnixStream;
+#[cfg(not(unix))]
+impl UnixStream {
+    fn connect(_: &str) -> io::Result<Self> {
+        Err(io::Error::other("Windows では入口（karo-gate）は使えない"))
+    }
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self)
+    }
+}
+#[cfg(not(unix))]
+impl Read for UnixStream {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Ok(0)
+    }
+}
+#[cfg(not(unix))]
+impl Write for UnixStream {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 use std::sync::mpsc;
 
 pub const CONNECTED: u8 = 1;

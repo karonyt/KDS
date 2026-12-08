@@ -45,7 +45,7 @@ fn load(shared: &Shared) -> Table {
     let mut t = Table::default();
     // アドオン（先に入れたものが勝つ。上のパックほど優先）
     for p in &shared.packs.list {
-        use std::os::unix::fs::FileExt;
+        use crate::os::ReadAt;
         let mut buf = vec![0u8; p.size as usize];
         if p.file.read_exact_at(&mut buf, 0).is_err() {
             continue;

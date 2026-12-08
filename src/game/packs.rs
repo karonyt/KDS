@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::unix::fs::FileExt;
+use crate::os::ReadAt;
 use std::path::{Path, PathBuf};
 
 pub const CHUNK: u32 = 128 * 1024;

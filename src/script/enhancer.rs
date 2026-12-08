@@ -53,15 +53,9 @@ pub(crate) fn log_time() -> String {
 
 fn now_log() -> String {
     // BDS のログの時刻の形（2026-12-08 14:24:52:710）。地方時
-    let t = unsafe {
-        let mut now: libc::time_t = 0;
-        libc::time(&mut now);
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        tm
-    };
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_millis()).unwrap_or(0);
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}:{:03}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, ms)
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let (y, mo, dd, h, mi, s) = crate::os::local_time(d.as_secs() as i64);
+    format!("{y:04}-{mo:02}-{dd:02} {h:02}:{mi:02}:{s:02}:{:03}", d.subsec_millis())
 }
 
 fn find<'a>(w: &'a commands::W, name: &str) -> Option<(crate::nethernet::server::ConnId, &'a Session)> {

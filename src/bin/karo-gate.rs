@@ -6,6 +6,8 @@
 //! 本体がいない間に届いたものは溜めておき（1 人 2000 個まで）、次の本体へ渡す。
 //! 本体が 120 秒戻らなければ、つながっている人を切る。
 
+#[cfg(unix)]
+mod unix_gate {
 use karo_server::gate::{self, read_frame, write_frame};
 use karo_server::nethernet::server::{Config, ConnId, NetEvent, NetherNetServer};
 use karo_server::raknet::offline::{Offline, OfflineHandler};
@@ -31,7 +33,7 @@ struct Core {
     generation: u64,
 }
 
-fn main() -> std::io::Result<()> {
+pub fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("KARO_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(39140);
     let sock = std::env::var("KARO_GATE").unwrap_or_else(|_| "gate.sock".into());
     let mut net = NetherNetServer::bind(Config {
@@ -220,4 +222,17 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
+}
+}
+
+#[cfg(unix)]
+fn main() -> std::io::Result<()> {
+    unix_gate::main()
+}
+
+/// Windows 版は入口を持たない（本体が NetherNet を直接持つ）
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("karo-gate は Windows では使えない。karo-server を KARO_GATE なしで起動する");
+    std::process::exit(1);
 }

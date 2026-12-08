@@ -143,9 +143,12 @@ impl NetherNetServer {
         } else {
             cfg.ips.clone()
         };
+        // 同じアドレスを 2 回 bind しない（Windows では 127.0.0.1 が一覧にも入っていて AddrInUse になる）
+        let mut seen = std::collections::HashSet::new();
+        let ips: Vec<IpAddr> = ips.into_iter().filter(|ip| seen.insert(*ip)).collect();
         let mut sockets = HashMap::new();
         for ip in ips {
-            let sock = UdpSocket::bind(SocketAddr::new(ip, udp_port))?;
+            let sock = UdpSocket::bind(SocketAddr::new(ip, udp_port)).map_err(|e| std::io::Error::new(e.kind(), format!("UDP {ip}:{udp_port} を待ち受けられない: {e}")))?;
             let local = sock.local_addr()?;
             let reader = sock.try_clone()?;
             let tx: SyncSender<Msg> = tx.clone();
@@ -157,7 +160,7 @@ impl NetherNetServer {
                         Ok(x) => x,
                         // ICMP の到達不能などで 1 回失敗しても、受け口は止めない
                         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused || e.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                        Err(_) => break,
+                        Err(e) => { eprintln!("udp 受信が終わった: {e}"); break }
                     };
                     match tx.try_send(Msg::Udp { local, from, data: buf[..n].to_vec() }) {
                         Ok(()) => {}
@@ -179,7 +182,7 @@ impl NetherNetServer {
             .map(|&l| (l, cfg.public_ip.map(|ip| SocketAddr::new(ip, l.port())).unwrap_or(l)))
             .collect();
         let status = Arc::new(RwLock::new(String::new()));
-        let tcp = http::tcp_listen(cfg.port)?;
+        let tcp = http::tcp_listen(cfg.port).map_err(|e| std::io::Error::new(e.kind(), format!("TCP {} を待ち受けられない: {e}", cfg.port)))?;
         let otx = tx.clone();
         http::spawn(tcp, status.clone(), move |o| otx.try_send(Msg::Offer(o)).is_ok());
         Ok(Self {
