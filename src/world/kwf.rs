@@ -23,6 +23,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+/// 試験用（source.rs の KARO_TEST_CRASH_IN_SAVE）: 次のリージョンの書き込みの途中で落ちる
+pub static CRASH_MID_WRITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 試験用: 入れ替えの一覧を書いたあとで落ちる
+pub static CRASH_AFTER_JOURNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub const REGION_MAGIC: &[u8; 4] = b"KWR1";
 pub const REGION_VERSION: u32 = 1;
 pub const HEADER_SIZE: u64 = 24 + 1024 * 16;
@@ -592,8 +597,28 @@ impl RegionSnap {
         Ok(Some(b))
     }
 
+    fn blob_as_is(&self, i: usize) -> io::Result<Option<Vec<u8>>> {
+        use std::os::unix::fs::FileExt;
+        let l = self.locs[i];
+        if l.len == 0 {
+            return Ok(None);
+        }
+        let mut b = vec![0u8; l.len as usize];
+        self.file.read_exact_at(&mut b, l.off)?;
+        Ok(Some(b))
+    }
+
     /// 変えたチャンクを入れ替え・足して、一時ファイルに書いて fsync し、名前を付け替える。
     pub fn write(&self, path: &Path, changed: &[(ChunkPos, &Chunk)]) -> io::Result<()> {
+        let out = self.build(path, changed)?;
+        if let Some(d) = path.parent() {
+            fs::create_dir_all(d)?;
+        }
+        super::leveldb::write_synced(path, &out)
+    }
+
+    /// 書き直したリージョンの中身（path は知らせの文だけに使う）
+    pub fn build(&self, path: &Path, changed: &[(ChunkPos, &Chunk)]) -> io::Result<Vec<u8>> {
         let mut repl: HashMap<usize, Vec<u8>> = HashMap::new();
         for (pos, c) in changed {
             repl.insert(slot(*pos), deflate(&encode_chunk(*pos, c)));
@@ -602,11 +627,20 @@ impl RegionSnap {
         let mut locs = vec![Loc::default(); 1024];
         for i in 0..1024 {
             let blob = match repl.remove(&i) {
-                Some(b) => Some(b),
-                None => self.raw_blob(i)?,
+                Some(b) => Some((b, None)),
+                None => match self.raw_blob(i) {
+                    Ok(b) => b.map(|b| (b, None)),
+                    // 12/8: CRC の合わないチャンクが 1 つあると、リージョン全体が保存できなくなっていた（ほかのチャンクの変更も書けない）。
+                    // 壊れたチャンクは読んだバイトと元の CRC のまま写す（直さない・捨てない。読むと前と同じく壊れていると分かる）
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                        eprintln!("保存: {} の {e}。そのまま写す", path.display());
+                        self.blob_as_is(i)?.map(|b| (b, Some(self.locs[i].crc)))
+                    }
+                    Err(e) => return Err(e),
+                },
             };
-            if let Some(b) = blob {
-                locs[i] = Loc { off: HEADER_SIZE + body.len() as u64, len: b.len() as u32, crc: crc32(&b) };
+            if let Some((b, keep_crc)) = blob {
+                locs[i] = Loc { off: HEADER_SIZE + body.len() as u64, len: b.len() as u32, crc: keep_crc.unwrap_or_else(|| crc32(&b)) };
                 body.extend_from_slice(&b);
             }
         }
@@ -625,10 +659,206 @@ impl RegionSnap {
         }
         out.extend_from_slice(&body);
         out.extend_from_slice(&st);
-        if let Some(d) = path.parent() {
-            fs::create_dir_all(d)?;
+        Ok(out)
+    }
+}
+
+// ---- 何個ものリージョンをまとめて入れ替える（12/8） ----
+// 前はリージョンを 1 つずつ「一時ファイル→名前の付け替え」していたので、保存の途中で落ちると、書けたリージョンは新しく
+// 書けていないリージョンは古い、という混ざった状態になった（リージョンをまたいで歩いたモブが 2 体になる・消える）。
+// 今は 1. 全部を <名前>.pending に書いて fsync → 2. 入れ替える一覧（save-journal.json）を書く → 3. 名前を付け替える → 4. 一覧を消す。
+// 2 より前に落ちたら全部古いまま（pending は捨てる）、2 より後なら起きたときに recover が 3 をやり直す（全部新しくなる）。
+
+pub const JOURNAL: &str = "save-journal.json";
+
+fn pending_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".pending");
+    PathBuf::from(s)
+}
+
+fn sync_dir(d: &Path) {
+    if let Ok(f) = File::open(d) {
+        let _ = f.sync_all();
+    }
+}
+
+/// 1 つ目の段: リージョンの新しい中身を <名前>.pending に書いて fsync する（名前は付け替えない）
+pub fn stage_region(path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let pp = pending_path(path);
+    if CRASH_MID_WRITE.load(std::sync::atomic::Ordering::SeqCst) {
+        // 試験: 書いている途中で落ちる
+        let _ = fs::write(&pp, &data[..data.len() / 2]);
+        std::process::abort();
+    }
+    let r = (|| {
+        let mut f = File::create(&pp)?;
+        f.write_all(data)?;
+        f.sync_all()
+    })();
+    if r.is_err() {
+        let _ = fs::remove_file(&pp);
+    }
+    r
+}
+
+/// 書き損じた pending を捨てる（保存に失敗したとき）
+pub fn unstage(paths: &[PathBuf]) {
+    for p in paths {
+        let _ = fs::remove_file(pending_path(p));
+    }
+}
+
+/// 残りの段: 一覧を書き、名前を付け替え、一覧を消す
+pub fn commit_regions(root: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let rel: Vec<String> = paths.iter().map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string()).collect();
+    // 一覧を書けなかった（ディスクが一杯など）: まだ何も付け替えていないので、書いた pending を消して前の保存のまま
+    // （12/8 一杯の試験: 消さずに残すと、動いている間ずっと場所をふさいでいた）
+    if let Err(e) = super::leveldb::write_synced(&root.join(JOURNAL), serde_json::to_string(&rel).unwrap().as_bytes()) {
+        unstage(paths);
+        return Err(e);
+    }
+    if CRASH_AFTER_JOURNAL.load(std::sync::atomic::Ordering::SeqCst) {
+        // 試験: 一覧を書いたあと、名前を半分だけ付け替えたところで落ちる
+        for p in paths.iter().take(paths.len() / 2) {
+            let _ = super::leveldb::rename_over(&pending_path(p), p);
         }
-        super::leveldb::write_synced(path, &out)
+        std::process::abort();
+    }
+    finish_journal(root, paths)
+}
+
+fn finish_journal(root: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    let mut dirs = std::collections::HashSet::new();
+    for p in paths {
+        let pp = pending_path(p);
+        if pp.exists() {
+            super::leveldb::rename_over(&pp, p)?;
+        }
+        if let Some(d) = p.parent() {
+            dirs.insert(d.to_path_buf());
+        }
+    }
+    for d in dirs {
+        sync_dir(&d);
+    }
+    fs::remove_file(root.join(JOURNAL))?;
+    sync_dir(root);
+    Ok(())
+}
+
+/// 開くとき: 入れ替えの途中で落ちていたら終わらせる（一覧があれば付け替えをやり直す）。一覧の無い pending は捨てる。
+/// 何かしたら知らせの文を返す
+pub fn recover(root: &Path) -> io::Result<Option<String>> {
+    let j = root.join(JOURNAL);
+    let mut msg = None;
+    if j.exists() {
+        let rel: Vec<String> = serde_json::from_str(&fs::read_to_string(&j)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{JOURNAL}: {e}")))?;
+        let paths: Vec<PathBuf> = rel.iter().filter(|r| !r.contains("..")).map(|r| root.join(r)).collect();
+        let left = paths.iter().filter(|p| pending_path(p).exists()).count();
+        finish_journal(root, &paths)?;
+        msg = Some(format!("前の保存の入れ替えの途中で落ちていた: リージョン {} 個のうち残り {left} 個を入れ替えた", paths.len()));
+    }
+    // 一覧より前に落ちた pending（古いまま。捨てる）
+    let mut dropped = 0;
+    if let Ok(rd) = fs::read_dir(root.join("region")) {
+        for d in rd.flatten() {
+            let Ok(files) = fs::read_dir(d.path()) else { continue };
+            for f in files.flatten() {
+                if f.file_name().to_string_lossy().ends_with(".pending") && fs::remove_file(f.path()).is_ok() {
+                    dropped += 1;
+                }
+            }
+        }
+    }
+    if dropped > 0 {
+        let m = format!("書きかけの保存 {dropped} 個を捨てた（前の保存のまま）");
+        msg = Some(match msg {
+            Some(a) => format!("{a}・{m}"),
+            None => m,
+        });
+    }
+    Ok(msg)
+}
+
+/// 起きたときに: 前に落ちたときの書きかけの一時ファイル（*.tmp・*.tmp-write）を消す。
+/// どれも「書いて fsync して名前を付け替える」の途中のもので、元のファイルは別に残っている（場所だけ取る）
+pub fn remove_stale_tmp(root: &Path) -> usize {
+    let mut n = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(p);
+            } else if (name.ends_with(".tmp") || name.ends_with(".tmp-write")) && fs::remove_file(&p).is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    fn tmpdir(n: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("karo-journal-{n}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("region/0")).unwrap();
+        d
+    }
+
+    #[test]
+    fn crash_after_journal_rolls_forward() {
+        let d = tmpdir("fwd");
+        let (a, b) = (region_path(&d, 0, 0, 0), region_path(&d, 0, 1, 0));
+        fs::write(&a, b"old-a").unwrap();
+        fs::write(&b, b"old-b").unwrap();
+        stage_region(&a, b"new-a").unwrap();
+        stage_region(&b, b"new-b").unwrap();
+        // 一覧を書いて、a だけ付け替えたところで落ちた
+        let rel = vec!["region/0/r.0.0.kwr".to_string(), "region/0/r.1.0.kwr".to_string()];
+        fs::write(d.join(JOURNAL), serde_json::to_string(&rel).unwrap()).unwrap();
+        fs::rename(pending_path(&a), &a).unwrap();
+        assert!(recover(&d).unwrap().is_some());
+        assert_eq!(fs::read(&a).unwrap(), b"new-a");
+        assert_eq!(fs::read(&b).unwrap(), b"new-b");
+        assert!(!d.join(JOURNAL).exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn crash_before_journal_keeps_old() {
+        let d = tmpdir("old");
+        let a = region_path(&d, 0, 0, 0);
+        fs::write(&a, b"old-a").unwrap();
+        stage_region(&a, b"new-a").unwrap();
+        assert!(recover(&d).unwrap().is_some());
+        assert_eq!(fs::read(&a).unwrap(), b"old-a");
+        assert!(!pending_path(&a).exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn commit_all() {
+        let d = tmpdir("all");
+        let (a, b) = (region_path(&d, 0, 0, 0), region_path(&d, 0, 1, 0));
+        stage_region(&a, b"new-a").unwrap();
+        stage_region(&b, b"new-b").unwrap();
+        commit_regions(&d, &[a.clone(), b.clone()]).unwrap();
+        assert_eq!(fs::read(&b).unwrap(), b"new-b");
+        assert!(recover(&d).unwrap().is_none());
+        fs::remove_dir_all(&d).unwrap();
     }
 }
 

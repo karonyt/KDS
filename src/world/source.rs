@@ -106,11 +106,54 @@ struct OpenRegion {
     random: std::sync::Arc<Vec<bool>>,
 }
 
+/// 変えたチャンクの置き場（12/8）。中身は Arc で持つ: 保存は錠の中で Arc を写すだけ（前は全部を深く写していて、
+/// 2000 チャンクで錠を 80〜255 ms 握り、本体の tick が止まっていた）。書き換えは Arc::make_mut（保存が写しを持っていれば別に写す）。
+/// 保存し終えたときに「書いている間に変わっていないか」は、同じ Arc か（ptr_eq）で見る（前は中身を全部比べていた）。
+#[derive(Default)]
+struct Edited(FxMap<ChunkPos, std::sync::Arc<kwf::Chunk>>);
+
+impl Edited {
+    fn get(&self, p: &ChunkPos) -> Option<&kwf::Chunk> {
+        self.0.get(p).map(|a| &**a)
+    }
+    fn get_arc(&self, p: &ChunkPos) -> Option<&std::sync::Arc<kwf::Chunk>> {
+        self.0.get(p)
+    }
+    fn get_mut(&mut self, p: &ChunkPos) -> Option<&mut kwf::Chunk> {
+        self.0.get_mut(p).map(std::sync::Arc::make_mut)
+    }
+    fn insert(&mut self, p: ChunkPos, c: kwf::Chunk) {
+        self.0.insert(p, std::sync::Arc::new(c));
+    }
+    fn contains_key(&self, p: &ChunkPos) -> bool {
+        self.0.contains_key(p)
+    }
+    fn keys(&self) -> impl Iterator<Item = &ChunkPos> {
+        self.0.keys()
+    }
+    fn values(&self) -> impl Iterator<Item = &kwf::Chunk> {
+        self.0.values().map(|a| &**a)
+    }
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn remove(&mut self, p: &ChunkPos) {
+        self.0.remove(p);
+    }
+}
+
+impl std::ops::Index<&ChunkPos> for Edited {
+    type Output = kwf::Chunk;
+    fn index(&self, p: &ChunkPos) -> &kwf::Chunk {
+        &self.0[p]
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     regions: FxMap<(i32, i32, i32), Option<OpenRegion>>,
     /// 変えたチャンク（保存まで持つ）
-    edited: FxMap<ChunkPos, kwf::Chunk>,
+    edited: Edited,
     /// ネットワークのハッシュ → ディスクの状態 NBT（表とワールドから集める）
     by_hash: HashMap<u32, Vec<u8>>,
     /// 読んだチャンクの写し（block_at を何度も呼ぶので、毎回ファイルから展開しない）。変えたチャンクは edited にある
@@ -205,6 +248,10 @@ impl KwfWorld {
     pub fn open(root: &Path, blocks: &Blocks) -> std::io::Result<Self> {
         if !root.join("kwf.json").exists() {
             return Err(std::io::Error::other(format!("{} は KWF でない", root.display())));
+        }
+        // 前の保存の入れ替えの途中で落ちていたら終わらせる（kwf::commit_regions）
+        if let Some(m) = kwf::recover(root)? {
+            eprintln!("ワールド: {m}");
         }
         let mut inner = Inner::default();
         for s in &blocks.states {
@@ -348,8 +395,8 @@ impl KwfWorld {
 
     /// 読むだけのとき: 写し（cache）のチャンクは clone せずに借りる（変えたチャンクだけ写す）
     fn chunk_arc(&self, inner: &mut Inner, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> Option<std::sync::Arc<kwf::Chunk>> {
-        if let Some(c) = inner.edited.get(&pos) {
-            return Some(std::sync::Arc::new(c.clone()));
+        if let Some(c) = inner.edited.get_arc(&pos) {
+            return Some(c.clone());
         }
         self.cached(inner, pos, blocks, fallback)
     }
@@ -1540,7 +1587,7 @@ impl KwfWorld {
         // 保存は 1 つずつ（30 秒ごとの保存と /save・止めるときが重ならないように）
         static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
-        type Job = ((i32, i32, i32), kwf::RegionSnap, Vec<(ChunkPos, kwf::Chunk)>);
+        type Job = ((i32, i32, i32), kwf::RegionSnap, Vec<(ChunkPos, std::sync::Arc<kwf::Chunk>)>);
         let mut jobs: Vec<Job> = vec![];
         let t0 = std::time::Instant::now();
         {
@@ -1552,22 +1599,55 @@ impl KwfWorld {
             for (key, list) in by_region {
                 let Some(Some(open)) = g.regions.get(&key) else { continue };
                 let snap = open.region.snapshot()?;
-                let chunks: Vec<(ChunkPos, kwf::Chunk)> = list.iter().map(|p| (*p, g.edited[p].clone())).collect();
+                let chunks: Vec<(ChunkPos, std::sync::Arc<kwf::Chunk>)> = list.iter().map(|p| (*p, g.edited.get_arc(p).unwrap().clone())).collect();
                 jobs.push((key, snap, chunks));
             }
         }
         let t_snap = t0.elapsed();
         // 書いて、新しいファイルを開くところまで錠の外で
-        let mut written: Vec<(Job, kwf::Region)> = vec![];
+        // 試験用（KARO_TEST_CRASH_IN_SAVE=n）: n 個目のリージョンを書いている途中で落ちる・journal なら一覧を書いたあとで落ちる
+        let crash = std::env::var("KARO_TEST_CRASH_IN_SAVE").unwrap_or_default();
+        let crash_at: Option<usize> = crash.parse().ok();
+        if crash == "journal" {
+            kwf::CRASH_AFTER_JOURNAL.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        // 1. 全部を pending に書く（錠の外）
+        let mut staged: Vec<(Job, PathBuf)> = vec![];
         let mut failed = None;
-        for (key, snap, chunks) in jobs {
+        for (k, (key, snap, chunks)) in jobs.into_iter().enumerate() {
+            if crash_at == Some(k + 1) {
+                eprintln!("試験: 保存の {} 個目のリージョンで落ちる", k + 1);
+                kwf::CRASH_MID_WRITE.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             let path = kwf::region_path(&self.root, key.0, key.1, key.2);
-            let refs: Vec<(ChunkPos, &kwf::Chunk)> = chunks.iter().map(|(p, c)| (*p, c)).collect();
-            match snap.write(&path, &refs).and_then(|_| kwf::Region::open(&path)) {
-                Ok(r) => written.push(((key, snap, chunks), r)),
+            let refs: Vec<(ChunkPos, &kwf::Chunk)> = chunks.iter().map(|(p, c)| (*p, &**c)).collect();
+            match snap.build(&path, &refs).and_then(|out| kwf::stage_region(&path, &out)) {
+                Ok(()) => staged.push(((key, snap, chunks), path)),
                 Err(e) => {
                     failed = Some(e);
                     break;
+                }
+            }
+        }
+        // 2〜4. まとめて入れ替える（1 つでも書けなかったら全部やめる: ディスクが一杯など。変えたチャンクは残り、次の保存で書く）
+        let paths: Vec<PathBuf> = staged.iter().map(|(_, p)| p.clone()).collect();
+        if failed.is_none() {
+            if let Err(e) = kwf::commit_regions(&self.root, &paths) {
+                failed = Some(e);
+            }
+        } else {
+            kwf::unstage(&paths);
+            staged.clear();
+        }
+        let mut written: Vec<(Job, kwf::Region)> = vec![];
+        if failed.is_none() {
+            for (job, path) in staged {
+                match kwf::Region::open(&path) {
+                    Ok(r) => written.push((job, r)),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
                 }
             }
         }
@@ -1585,7 +1665,7 @@ impl KwfWorld {
                     o.region = region;
                 }
                 for (p, c) in chunks {
-                    if inner.edited.get(&p) == Some(&c) {
+                    if inner.edited.get_arc(&p).is_some_and(|a| std::sync::Arc::ptr_eq(a, &c)) {
                         inner.edited.remove(&p);
                         n += 1;
                     }

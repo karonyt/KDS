@@ -358,8 +358,18 @@ fn main() -> std::io::Result<()> {
     {
         let sh = shared.clone();
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(30));
-            save_world(&sh);
+            // 30 秒ごと。1 分ごとのプレイヤー・モブの保存のすぐあとにも起こされる（save_nudge）: プレイヤーのファイルとチャンクを
+            // 同じころに書き、落ちたときに「持ち物は戻ったのにチェストは新しい」のようなずれ（増える・消える）を小さくする
+            let (m, cv) = &karo_server::game::world_state::SAVE_NUDGE;
+            let g = m.lock().unwrap();
+            let (mut g, _) = cv.wait_timeout_while(g, Duration::from_secs(30), |n| !*n).unwrap();
+            *g = false;
+            drop(g);
+            if sh.ws.hold_state.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                hold_write(&sh);
+            } else {
+                save_world(&sh);
+            }
         });
     }
     let guid: i64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64;
@@ -406,6 +416,10 @@ fn main() -> std::io::Result<()> {
     // 止めたときの落ちている物（ワールドのフォルダ。karo-world export も読む）と、入れ替え（exec）のときの引き継ぎ
     let ground_ents = std::env::var("KARO_WORLD").ok().map(|w| std::path::Path::new(&w).join("handoff-entities.nbt"));
     if let Ok(w) = std::env::var("KARO_WORLD") {
+        let n = karo_server::world::kwf::remove_stale_tmp(std::path::Path::new(&w));
+        if n > 0 {
+            eprintln!("karo-server: 前に落ちたときの書きかけの一時ファイル {n} 個を消した");
+        }
         karo_server::world::bds_players::ensure(std::path::Path::new(&w));
     }
     let n = ground_ents.as_ref().map(|g| ents.handoff_load(g, &shared)).unwrap_or(0) + ents.handoff_load(&handoff_ents, &shared);
@@ -739,6 +753,7 @@ fn main() -> std::io::Result<()> {
             for s in sessions.values() {
                 s.save_data(&shared);
             }
+            save_nudge();
         }
         lap.mark("保存");
         lap.report(tick, (tick - ticked).min(5));
@@ -1054,13 +1069,46 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
     std::process::exit(1);
 }
 
+use karo_server::game::world_state::save_nudge;
+
+/// /save hold の写しを書く（保存のスレッド。tick は止めない）。書き終えたら save query が一覧を返す
+fn hold_write(shared: &Shared) {
+    let t = Instant::now();
+    eprintln!("save hold: 書き始め");
+    karo_server::game::session::player_io::wait();
+    shared.ws.save(&shared.body, shared.time.load(std::sync::atomic::Ordering::Relaxed));
+    karo_server::game::maps::save_forced(shared);
+    let mut ok = true;
+    if let Some(w) = shared.world_in(0) {
+        if let Err(e) = w.save() {
+            eprintln!("save hold: 保存に失敗: {e}");
+            ok = false;
+        }
+        // 保存のあいだに変わったチャンク（tick は動いている）は写しに入らない。BDS も hold を受けた時点までの中身
+    }
+    if ok {
+        karo_server::game::mobs::hanging::flush_taken();
+    }
+    let root = shared.players_dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let files = karo_server::game::commands::hold_file_list(&root);
+    let n = files.len();
+    *shared.ws.hold_files.lock().unwrap() = files;
+    // resume が先に来ていたら（0）そのまま
+    let _ = shared.ws.hold_state.compare_exchange(1, if ok { 2 } else { 3 }, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+    eprintln!("save hold: 写してよい（ファイル {n} 個・{:?}）", t.elapsed());
+}
+
 fn save_world(shared: &Shared) {
     // /save hold 中は書かない（写しを取っている間）
     if shared.ws.save_hold.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    let t0 = Instant::now();
     shared.ws.save(&shared.body, shared.time.load(std::sync::atomic::Ordering::Relaxed));
     karo_server::game::maps::save(shared);
+    if t0.elapsed() > Duration::from_secs(1) {
+        eprintln!("保存: 状態と地図に {:?}（ディスクが遅い。save hold はこのあとになる）", t0.elapsed());
+    }
     // 保存は全部の次元で共通（どの見方からでも全部書く）
     if let Some(w) = shared.world_in(0) {
         if w.dirty() > 0 {

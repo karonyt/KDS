@@ -735,12 +735,18 @@ pub fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
 /// 一時ファイルに書いて fsync し、名前を付け替える。
 pub fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp-write");
-    {
+    let r = (|| {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
+        drop(f);
+        rename_over(&tmp, path)
+    })();
+    if r.is_err() {
+        // ディスクが一杯などで書けなかった: 元のファイルはそのまま。書きかけの一時ファイルは消す（場所を空けたままにしない）
+        let _ = fs::remove_file(&tmp);
+        return r;
     }
-    rename_over(&tmp, path)?;
     if let Some(d) = path.parent() {
         if let Ok(f) = fs::File::open(d) {
             let _ = f.sync_all();

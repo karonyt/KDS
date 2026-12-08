@@ -101,7 +101,7 @@ pub fn save_table(world: &std::path::Path, table: &[(String, i32)]) {
     let m: serde_json::Map<String, serde_json::Value> = table.iter().map(|(n, d)| (n.clone(), serde_json::Value::from(*d))).collect();
     let t = serde_json::to_string_pretty(&serde_json::Value::Object(m)).unwrap_or_default();
     if std::fs::read_to_string(world.join(TABLE_FILE)).ok().as_deref() != Some(t.as_str()) {
-        if let Err(e) = std::fs::write(world.join(TABLE_FILE), t) {
+        if let Err(e) = crate::config::write_atomic(&world.join(TABLE_FILE), t.as_bytes()) {
             eprintln!("独自の次元: 表を書けない: {e}");
         }
     }

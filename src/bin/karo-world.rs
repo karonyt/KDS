@@ -5,6 +5,7 @@
 //!   karo-world compare <db1> <db2>    2 つの LevelDB の中身（キーと値）が同じか
 //!   karo-world diff <db1> <db2> [例の数]  意味で比べる（ブロック・ブロックエンティティ・エンティティの数・プレイヤー・地図。BDS で開いた後の確かめ）
 //!   karo-world stat <world>
+//!   karo-world check <world>         壊れていないか（全チャンクの CRC・globals・状態の JSON・プレイヤーと地図の NBT・残った一時ファイル）
 //!   karo-world biomes <world> [y]    地上のチャンクのバイオーム（Data3D）を数える
 //! KARO_ONLY_PRESENT=1 のときは、手元にある .ldb だけを読む（一部だけ写した試験用）。
 
@@ -175,6 +176,10 @@ impl Merged {
 /// karo_server::world::bds_export で BDS の形に直して混ぜる。動いているサーバーの写し（/save hold の間に写したもの）から書く。
 fn export(world: &Path, out: &Path) -> R<()> {
     let t0 = Instant::now();
+    // 写したワールドが保存の入れ替えの途中だったら終わらせる
+    if let Some(m) = kwf::recover(world)? {
+        eprintln!("書き出し: {m}");
+    }
     let mut ex = karo_server::world::bds_export::Exporter::prepare(world, extra_globals(world)?)?;
     eprintln!("書き出し: 準備 {:.1}s（上書き {} 件）", t0.elapsed().as_secs_f32(), ex.replace.len());
     if std::env::var_os("KARO_EXPORT_PREPARE_ONLY").is_some() {
@@ -548,6 +553,172 @@ fn stat(world: &Path) -> R<()> {
     Ok(())
 }
 
+/// ワールドが壊れていないか（落ちた・ディスクが一杯のあと）: リージョンの全チャンクの CRC と展開、globals.kwg の CRC と全件、
+/// karo-state.json・dims.json・script/dynamic_properties.json が JSON として読めるか、players/・maps/ の NBT が読めるか、書きかけの一時ファイル。
+/// 壊れたものを並べて、1 つでもあれば終了コード 1
+fn check(world: &Path) -> R<()> {
+    use karo_server::proto::io::Reader;
+    use karo_server::proto::nbt::{self, Enc};
+    let t0 = Instant::now();
+    let mut bad: Vec<String> = vec![];
+    if world.join(kwf::JOURNAL).exists() {
+        println!("  注意: {} がある（保存の入れ替えの途中で落ちた。karo-server か export が開くと終わらせる）", kwf::JOURNAL);
+    }
+    let (mut nreg, mut nchunk) = (0u64, 0u64);
+    for (d, x, z) in kwf::list_regions(world)? {
+        nreg += 1;
+        let path = kwf::region_path(world, d, x, z);
+        let mut r = match Region::open(&path) {
+            Ok(r) => r,
+            Err(e) => {
+                bad.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        for (lx, lz) in r.present() {
+            let p = ChunkPos { x: x * 32 + lx, z: z * 32 + lz, dim: d };
+            match r.read(p) {
+                Ok(Some(c)) => {
+                    nchunk += 1;
+                    for e in &c.entries {
+                        if let Err(er) = kwf::entry_value(e, &r.states) {
+                            bad.push(format!("チャンク {p:?} tag {:#x}: {er}", e.tag));
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => bad.push(format!("チャンク {p:?}: {e}")),
+            }
+        }
+    }
+    let mut nglob = 0u64;
+    match kwf::GlobalsReader::open(world) {
+        Ok(mut g) => loop {
+            match g.next_entry() {
+                Ok(Some(_)) => nglob += 1,
+                Ok(None) => {
+                    if nglob != g.count {
+                        bad.push(format!("globals.kwg: 件数が {nglob}（頭には {}）", g.count));
+                    }
+                    break;
+                }
+                Err(e) => {
+                    bad.push(format!("globals.kwg: {e}"));
+                    break;
+                }
+            }
+        },
+        Err(e) => bad.push(format!("globals.kwg: {e}")),
+    }
+    for f in ["karo-state.json", "dims.json", "script/dynamic_properties.json", "kwf.json"] {
+        let p = world.join(f);
+        if let Ok(t) = std::fs::read_to_string(&p) {
+            if serde_json::from_str::<serde_json::Value>(&t).is_err() {
+                bad.push(format!("{f}: JSON として読めない（{} バイト）", t.len()));
+            }
+        }
+    }
+    let mut nfiles = 0u64;
+    for sub in ["players", "maps"] {
+        let Ok(rd) = std::fs::read_dir(world.join(sub)) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "dat") {
+                nfiles += 1;
+                let b = std::fs::read(&p)?;
+                if nbt::read_compound(&mut Reader::new(&b), Enc::LittleEndian).is_err() && nbt::read_root(&mut Reader::new(&b), Enc::LittleEndian).is_err() {
+                    bad.push(format!("{}: NBT として読めない（{} バイト）", p.display(), b.len()));
+                }
+            }
+        }
+    }
+    // 書きかけの一時ファイル（落ちたときに残る。中身は使われない）
+    let mut tmps = vec![];
+    let mut stack = vec![world.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let n = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                stack.push(p);
+            } else if n.ends_with(".tmp") || n.ends_with(".tmp-write") || n.ends_with(".pending") {
+                tmps.push(p.display().to_string());
+            }
+        }
+    }
+    println!("リージョン {nreg}・チャンク {nchunk}・globals {nglob}・プレイヤー/地図 {nfiles}・一時ファイル {}・{:.1}s", tmps.len(), t0.elapsed().as_secs_f32());
+    for t in &tmps {
+        println!("  一時ファイル: {t}");
+    }
+    if bad.is_empty() {
+        println!("OK: 壊れていない");
+        Ok(())
+    } else {
+        for b in &bad {
+            println!("  壊れている: {b}");
+        }
+        println!("NG: {} 件", bad.len());
+        std::process::exit(1)
+    }
+}
+
+/// 保存の重さを測る（写しのワールドで。中身を変える）: 地上のチャンクを <数> 個「変えた」にして（0x32 の記録に印を足す）、
+/// 保存（KwfWorld::save）にかかる時間と、保存の間に別のスレッドがワールドの錠を待った最長（本体の tick が止まる長さの目安）を出す。
+/// <回> 回くり返す（2 回目からは同じチャンクを変えたまま）
+fn savebench(world: &Path, n: usize, rounds: usize) -> R<()> {
+    let blocks = karo_server::data::Blocks::load();
+    let air = blocks.default_of("minecraft:air").unwrap().network_hash;
+    let stone = blocks.default_of("minecraft:stone").unwrap().network_hash;
+    let w = std::sync::Arc::new(karo_server::world::source::KwfWorld::open(world, &blocks)?);
+    let mut list = vec![];
+    for &(d, rx, rz) in &kwf::list_regions(world)? {
+        if d != 0 {
+            continue;
+        }
+        let r = Region::open(&kwf::region_path(world, d, rx, rz))?;
+        for (lx, lz) in r.present() {
+            list.push((rx * 32 + lx, rz * 32 + lz));
+        }
+    }
+    // 散らす（人が散っているときと同じく、多くのリージョンにまたがる）
+    let step = (list.len() / n.max(1)).max(1);
+    let pick: Vec<(i32, i32)> = list.iter().step_by(step).take(n).copied().collect();
+    let regions: std::collections::HashSet<(i32, i32)> = pick.iter().map(|&(x, z)| (x >> 5, z >> 5)).collect();
+    println!("チャンク {} 個（{} リージョン）を変える", pick.len(), regions.len());
+    for round in 0..rounds {
+        let t = Instant::now();
+        for &(x, z) in &pick {
+            w.set_raw_record(x, z, 0x7f, Some(format!("bench{round}").into_bytes()), &blocks, stone);
+        }
+        let t_edit = t.elapsed();
+        // 錠を待つ長さ（1 ms ごとに 1 ブロック読む）
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = {
+            let (w, stop, blocks) = (w.clone(), stop.clone(), karo_server::data::Blocks::load());
+            std::thread::spawn(move || {
+                let mut worst = std::time::Duration::ZERO;
+                let mut k = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = Instant::now();
+                    let _ = w.block_at([k % 64, 64, 0], &blocks, air, stone);
+                    worst = worst.max(t.elapsed());
+                    k += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                worst
+            })
+        };
+        let t = Instant::now();
+        let saved = w.save()?;
+        let t_save = t.elapsed();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let worst = probe.join().unwrap();
+        println!("{round}: 変える {t_edit:?}・保存 {saved} 個 {t_save:?}・錠を待った最長 {worst:?}");
+    }
+    Ok(())
+}
+
 fn main() -> R<()> {
     let a: Vec<String> = std::env::args().collect();
     let p = |i: usize| PathBuf::from(a.get(i).cloned().unwrap_or_default());
@@ -556,6 +727,8 @@ fn main() -> R<()> {
         Some("export") => export(&p(2), &p(3)),
         Some("compare") => compare(&p(2), &p(3)),
         Some("stat") => stat(&p(2)),
+        Some("check") => check(&p(2)),
+        Some("savebench") => savebench(&p(2), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(1000), a.get(4).and_then(|v| v.parse().ok()).unwrap_or(3)),
         Some("strongholds") => strongholds(&p(2)),
         Some("biomes") => biomes(&p(2), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(64)),
         Some("hash") => hash(&p(2)),
