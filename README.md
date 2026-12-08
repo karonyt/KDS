@@ -46,17 +46,24 @@ BDS の 10 人のうち 3 人は、接続の時間切れで入れませんでし
 ### BDS のほうがよいところ
 
 - 公式なので、統合版のすべての機能がそのまま動き、新しい版にもすぐ対応する。KDS は 1.26.66 だけで、BDS と動きを突き合わせながら合わせている途中（足りない所は `PLAN.md`・`docs/scriptapi-missing.md`）。
-- Windows でも動く（KDS は Linux だけ）。
+- Windows でも入れ替えなどの全部の機能が使える（KDS の Windows 版は一部の機能が無い）。
 - KDS のビルドには、BDS から作るデータが要る。
 
 ## 対応 OS
 
 | | |
 |---|---|
-| Linux x86_64（glibc） | 対応。Ubuntu 24.04（glibc 2.39）で動かしています |
+| Linux x86_64（glibc） | 対応。Ubuntu 24.04（glibc 2.39）で本番を動かしています |
+| Windows x86_64 | 対応（下の「Windows 版でできないこと」を参照）。Linux から作った版を wine で起動・入室・保存まで確かめました。本物の Windows ではまだ試していません |
 | Linux arm64（glibc） | CPU の種類に頼るコードは無いのでビルドできるはずですが、試していません |
-| macOS・Windows | 対応していません（Unix ソケット・`/proc`・glibc の `malloc_trim` などを使うため） |
+| macOS | 対応していません |
 | 遊ぶ側 | 統合版 1.26.66 のすべての機種（Windows・Android・iOS・Switch・Xbox・PlayStation）と、Java 版 26.3 |
+
+### Windows 版でできないこと
+
+- 入口（`karo-gate`）と、本体を止めずに入れ替えること。`KARO_GATE` を付けると「Windows では使えない」と出て止まります
+- CPU・メモリの計測のログ（0 になります）
+- 止め方: コンソールで `stop`、または Ctrl-C・Ctrl-Break・ウィンドウを閉じる（どれも保存してから終わります）
 
 ## 独自の ScriptAPI
 
@@ -134,6 +141,16 @@ cargo build --release
 | `karo-world` | ワールドの道具。BDS の LevelDB と KWF を行き来する（`import`・`export`・`stat`・`diff` など） |
 | `karo-gate` | 入口。プレイヤーとの接続だけを持ち、本体を入れ替えても人を切らない |
 | `karo-worldgen` | 地形生成を単体で試す道具 |
+
+Windows 版は、Linux から作れます（mingw-w64 を使います）:
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+sudo apt-get install -y mingw-w64
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+`target/x86_64-pc-windows-gnu/release/` に `karo-server.exe` などができます。Windows の上で直接ビルドするときも、`x86_64-pc-windows-gnu`（MSYS2 の mingw-w64）を使ってください（MSVC では試していません）。
 
 メモリが少ない機では `CARGO_BUILD_JOBS=2` などで、同時に動くコンパイルの数を絞ってください。試験は `cargo test --release` です。
 

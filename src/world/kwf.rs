@@ -407,7 +407,7 @@ impl Region {
 
     /// 圧縮したままの中身を読むだけ（展開は RawChunk::decode。ロックの外でできる）
     pub fn read_raw(&self, pos: ChunkPos) -> io::Result<Option<RawChunk>> {
-        use std::os::unix::fs::FileExt;
+        use crate::os::ReadAt;
         let l = self.locs[slot(pos)];
         if l.len == 0 {
             return Ok(None);
@@ -579,7 +579,7 @@ pub struct RegionSnap {
 
 impl RegionSnap {
     fn raw_blob(&self, i: usize) -> io::Result<Option<Vec<u8>>> {
-        use std::os::unix::fs::FileExt;
+        use crate::os::ReadAt;
         let l = self.locs[i];
         if l.len == 0 {
             return Ok(None);

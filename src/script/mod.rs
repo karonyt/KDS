@@ -729,11 +729,7 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
                         mem.obj_count
                     )
                 } else {
-                    let rss = std::fs::read_to_string("/proc/self/statm")
-                        .ok()
-                        .and_then(|t| t.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()))
-                        .unwrap_or(0.0);
-                    format!("プロセスの RSS {:.0} MB", rss * 4096.0 / 1e6)
+                    format!("プロセスの RSS {:.0} MB", crate::os::proc_status_kb("VmRSS") as f64 * 1024.0 / 1e6)
                 };
                 let miss = st(|s| (s.missing.len(), s.missing.values().sum::<u64>())).unwrap_or_default();
                 eprintln!(

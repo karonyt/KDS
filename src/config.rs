@@ -301,7 +301,7 @@ impl Config {
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)
+    crate::world::leveldb::rename_over(&tmp, path)
 }
 
 #[cfg(test)]

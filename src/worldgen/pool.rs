@@ -207,7 +207,7 @@ fn note_time(d: std::time::Duration) {
     let us = US.fetch_add(d.as_micros() as u64, Ordering::Relaxed) + d.as_micros() as u64;
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;
     if n % 200 == 0 {
-        let rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmRSS")).map(|l| l.split_whitespace().nth(1).unwrap_or("0").to_string())).unwrap_or_default();
+        let rss = crate::os::proc_status_kb("VmRSS");
         eprintln!("地形生成: {n} チャンク・1 チャンク平均 {:.1} ms（1 スレッドあたり）・RSS {rss} KB", us as f64 / n as f64 / 1000.0);
     }
 }

@@ -74,10 +74,7 @@ pub struct Lap {
 
 /// このスレッドが使った CPU 時間（µs）
 pub fn thread_cpu_us() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: ts は有効な書き込み先
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+    crate::os::thread_cpu_us()
 }
 
 static LAST_SLOW: Mutex<Option<Instant>> = Mutex::new(None);
@@ -130,10 +127,7 @@ pub fn mem_mark(label: &str) {
     if std::env::var_os("KARO_MEM_TRACE").is_none() {
         return;
     }
-    let kb = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|t| t.lines().find(|l| l.starts_with("RssAnon:")).and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok())))
-        .unwrap_or(0);
+    let kb = crate::os::proc_status_kb("RssAnon:");
     let mut last = LAST.lock().unwrap();
     eprintln!("メモリ: {label} … RssAnon {} MB（+{} MB）", kb / 1024, kb.saturating_sub(*last) / 1024);
     *last = kb;

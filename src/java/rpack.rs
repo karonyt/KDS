@@ -34,7 +34,7 @@ fn load() -> Option<Pack> {
     let opened = std::fs::File::open(&path).and_then(|f| {
         // sha1 は 1MB ずつ読んで計算する（まるごと読まない）
         use sha1::Digest;
-        use std::os::unix::fs::FileExt;
+        use crate::os::ReadAt;
         let size = f.metadata()?.len();
         let mut h = sha1::Sha1::new();
         let mut buf = vec![0u8; 1 << 20];
@@ -152,7 +152,7 @@ pub fn serve_http(s: TcpStream) -> io::Result<()> {
         Some(p) => {
             write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nCache-Control: max-age=31536000, immutable\r\nConnection: close\r\n\r\n", p.size)?;
             if method == "GET" {
-                use std::os::unix::fs::FileExt;
+                use crate::os::ReadAt;
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut off = 0u64;
                 while off < p.size {

@@ -5,6 +5,7 @@ pub mod gate;
 pub mod java;
 pub mod game;
 pub mod nethernet;
+pub mod os;
 pub mod proto;
 pub mod raknet;
 pub mod script;
