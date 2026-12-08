@@ -9,7 +9,10 @@
 //!   見せる回転は Ry(180) で挟む（x・z の回りの向きが返る）。
 //! - アニメーションの重さ（animate の条件の値）で足し合わせる。回転・位置は足す、大きさは掛ける。
 //! - 答える query: anim_time・life_time・property・体力・地面・子ども・variant・頭の向き・動いた距離など（ほかは 0）。
-//!   pre_animation・initialize の variable も評価する。コントローラーはまだ（convert.py が書き出さない）。
+//!   pre_animation・initialize の variable も評価する。
+//! - アニメーションコントローラー（convert.py の "ctrl"）: 状態ごとのアニメーション・遷移（上から最初に成り立ったもの・1 回に 1 つ）・
+//!   on_entry / on_exit。状態に入った時にアニメーションの時刻を 0 に戻す。all/any_animation(s)_finished は今の状態のアニメーションが
+//!   1 回流れ切ったか。blend_transition は無視（Java の補間 4 tick でならす）。is_in_water は 0（地形を見ない）
 //! - 送るのは 4 tick ごと・変わった骨だけ（補間 4 tick・丸めて小さな揺れは送らない）。見ている人から遠い（24 マス）ものは動かさない。
 
 use crate::game::bp::molang::{self, Env, Expr, Q, Scope, Sym, V};
@@ -52,9 +55,25 @@ struct Anim {
     bones: Vec<BoneAnim>,
 }
 
+struct CState {
+    /// (anims の番号, 重さ)
+    anims: Vec<(usize, Option<Expr>)>,
+    /// (行き先の状態, 条件)
+    trans: Vec<(usize, Expr)>,
+    entry: Vec<Expr>,
+    exit: Vec<Expr>,
+}
+
+struct Ctrl {
+    initial: usize,
+    states: Vec<CState>,
+    weight: Option<Expr>,
+}
+
 pub(crate) struct Rig {
     pub(crate) bones: Vec<Bone>,
     anims: Vec<Anim>,
+    ctrls: Vec<Ctrl>,
     /// (anims の番号, 条件。無ければいつも 1)
     animate: Vec<(usize, Option<Expr>)>,
     pre: Vec<Expr>,
@@ -138,7 +157,7 @@ fn parse_rig(v: &J) -> Option<Rig> {
         by_name.insert(name.clone(), anims.len());
         anims.push(Anim { looping, len, bones: bs });
     }
-    let animate = v["animate"]
+    let animate: Vec<(usize, Option<Expr>)> = v["animate"]
         .as_array()?
         .iter()
         .filter_map(|e| {
@@ -147,8 +166,49 @@ fn parse_rig(v: &J) -> Option<Rig> {
             Some((i, c))
         })
         .collect();
-    let exprs = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(molang::from_json).collect()).unwrap_or_default();
-    Some(Rig { bones, anims, animate, pre: exprs("pre"), init: exprs("init") })
+    let exprs_of = |x: &J| -> Vec<Expr> { x.as_array().map(|a| a.iter().filter_map(molang::from_json).collect()).unwrap_or_default() };
+    let exprs = |k: &str| exprs_of(&v[k]);
+    let anim_list = |x: &J| -> Vec<(usize, Option<Expr>)> {
+        x.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let i = *by_name.get(e.get(0)?.as_str()?)?;
+                Some((i, e.get(1).filter(|c| !c.is_null()).and_then(molang::from_json)))
+            })
+            .collect()
+    };
+    let ctrls: Vec<Ctrl> = v["ctrl"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let states: Vec<CState> = c["st"]
+                .as_array()?
+                .iter()
+                .map(|st| CState {
+                    anims: anim_list(&st["a"]),
+                    trans: st["t"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| Some((t.get(0)?.as_u64()? as usize, molang::from_json(t.get(1)?)?)))
+                        .collect(),
+                    entry: exprs_of(&st["en"]),
+                    exit: exprs_of(&st["ex"]),
+                })
+                .collect();
+            if states.is_empty() {
+                return None;
+            }
+            let initial = (c["i"].as_u64().unwrap_or(0) as usize).min(states.len() - 1);
+            Some(Ctrl { initial, states, weight: c.get("w").filter(|w| !w.is_null()).and_then(molang::from_json) })
+        })
+        .collect();
+    if animate.is_empty() && ctrls.is_empty() {
+        return None;
+    }
+    Some(Rig { bones, anims, ctrls, animate, pre: exprs("pre"), init: exprs("init") })
 }
 
 /// 統合版の名前 → 骨と動き（パックの横の entity-rigs.json。無ければ空）
@@ -171,6 +231,8 @@ pub(crate) fn rig(id: &str) -> Option<&'static Rig> {
 pub(crate) struct State {
     /// animate ごとの始まった時刻（秒。動いていなければ None）
     started: Vec<Option<f32>>,
+    /// コントローラーごとの (今の状態, 入った時刻（秒）)。入る前は None
+    cstate: Vec<Option<(usize, f32)>>,
     vars: HashMap<u32, V>,
     inited: bool,
     /// 骨（形のあるもの）ごとの送った値（丸めたもの）
@@ -188,6 +250,9 @@ struct E<'a> {
     anim_time: f32,
     life: f32,
     rnd: u64,
+    /// コントローラーの今の状態のアニメーションが（全部・どれか）流れ切ったか
+    fin_all: bool,
+    fin_any: bool,
 }
 
 impl Env for E<'_> {
@@ -231,6 +296,8 @@ impl Env for E<'_> {
             Q::TargetXRotation => n(m.pitch),
             Q::TargetYRotation => n(molang_wrap(m.head_yaw - m.yaw)),
             Q::Scale => n(m.scale()),
+            Q::AllAnimationsFinished => b(self.fin_all),
+            Q::AnyAnimationFinished => b(self.fin_any),
             _ => n(0.0),
         }
     }
@@ -348,7 +415,7 @@ pub(crate) fn pose(rig: &Rig, st: &mut State, m: &Mob, moved: f32, size: f32, at
     st.dist += moved * EVERY as f32;
     st.speed = moved;
     let life = m.age as f32 / 20.0;
-    let mut env = E { m, st, temp: HashMap::new(), anim_time: 0.0, life, rnd: m.age.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678 };
+    let mut env = E { m, st, temp: HashMap::new(), anim_time: 0.0, life, rnd: m.age.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678, fin_all: false, fin_any: false };
     if !env.st.inited {
         env.st.inited = true;
         for e in &rig.init {
@@ -380,33 +447,76 @@ pub(crate) fn pose(rig: &Rig, st: &mut State, m: &Mob, moved: f32, size: f32, at
             continue;
         }
         let start = *env.st.started[ai].get_or_insert(life);
-        let a = &rig.anims[*anim_i];
-        let mut t = (life - start).max(0.0);
-        if a.len > 0.0 {
-            match a.looping {
-                Loop::Loop => t %= a.len,
-                Loop::Hold => t = t.min(a.len),
-                Loop::Once if t > a.len => continue,
-                Loop::Once => {}
+        play(&rig.anims[*anim_i], (life - start).max(0.0), w, &mut env, &mut rot, &mut pos, &mut scl);
+    }
+    // コントローラー
+    if env.st.cstate.len() != rig.ctrls.len() {
+        env.st.cstate = vec![None; rig.ctrls.len()];
+    }
+    for (ci, c) in rig.ctrls.iter().enumerate() {
+        let (mut si, mut since) = match env.st.cstate[ci] {
+            Some(x) => x,
+            None => {
+                env.anim_time = 0.0;
+                for e in &c.states[c.initial].entry {
+                    env.temp.clear();
+                    e.eval(&mut env);
+                }
+                (c.initial, life)
+            }
+        };
+        // 遷移（上から最初に成り立ったもの）。all_animations_finished は今の状態のアニメーションが 1 回流れ切ったか
+        {
+            let t = (life - since).max(0.0);
+            let lens: Vec<f32> = c.states[si].anims.iter().map(|(i, _)| rig.anims[*i].len).collect();
+            env.fin_all = lens.iter().all(|&l| t >= l);
+            env.fin_any = lens.iter().any(|&l| t >= l);
+            env.anim_time = t;
+            let mut to = None;
+            for (dst, cond) in &c.states[si].trans {
+                env.temp.clear();
+                if cond.num(&mut env) != 0.0 {
+                    to = Some(*dst);
+                    break;
+                }
+            }
+            if let Some(dst) = to.filter(|&d| d < c.states.len()) {
+                for e in &c.states[si].exit {
+                    env.temp.clear();
+                    e.eval(&mut env);
+                }
+                si = dst;
+                since = life;
+                env.anim_time = 0.0;
+                for e in &c.states[si].entry {
+                    env.temp.clear();
+                    e.eval(&mut env);
+                }
             }
         }
-        env.anim_time = t;
-        for ba in &a.bones {
-            env.temp.clear();
-            if let Some(v) = sample(&ba.rot, t, &mut env) {
-                for i in 0..3 {
-                    rot[ba.bone][i] += v[i] * w;
-                }
+        env.st.cstate[ci] = Some((si, since));
+        let cw = match &c.weight {
+            Some(x) => {
+                env.temp.clear();
+                x.num(&mut env)
             }
-            if let Some(v) = sample(&ba.pos, t, &mut env) {
-                for i in 0..3 {
-                    pos[ba.bone][i] += v[i] * w;
+            None => 1.0,
+        };
+        if cw <= 0.0 {
+            continue;
+        }
+        let t = (life - since).max(0.0);
+        for (anim_i, cond) in &c.states[si].anims {
+            env.anim_time = t;
+            let w = match cond {
+                Some(x) => {
+                    env.temp.clear();
+                    x.num(&mut env)
                 }
-            }
-            if let Some(v) = sample(&ba.scale, t, &mut env) {
-                for i in 0..3 {
-                    scl[ba.bone][i] *= 1.0 + (v[i] - 1.0) * w;
-                }
+                None => 1.0,
+            } * cw;
+            if w > 0.0 {
+                play(&rig.anims[*anim_i], t, w, &mut env, &mut rot, &mut pos, &mut scl);
             }
         }
     }
@@ -445,6 +555,37 @@ pub(crate) fn pose(rig: &Rig, st: &mut State, m: &Mob, moved: f32, size: f32, at
         out.push(Pose { t: [-t[0] * k, t[1] * k, -t[2] * k], q: [-q[0], q[1], -q[2], q[3]], s: [size * s[0], size * s[1], size * s[2]] });
     }
     out
+}
+
+/// アニメーション 1 つを、時刻 t（秒・始まってから）・重さ w で骨の値へ足す
+fn play(a: &Anim, mut t: f32, w: f32, env: &mut E, rot: &mut [[f32; 3]], pos: &mut [[f32; 3]], scl: &mut [[f32; 3]]) {
+    if a.len > 0.0 {
+        match a.looping {
+            Loop::Loop => t %= a.len,
+            Loop::Hold => t = t.min(a.len),
+            Loop::Once if t > a.len => return,
+            Loop::Once => {}
+        }
+    }
+    env.anim_time = t;
+    for ba in &a.bones {
+        env.temp.clear();
+        if let Some(v) = sample(&ba.rot, t, env) {
+            for i in 0..3 {
+                rot[ba.bone][i] += v[i] * w;
+            }
+        }
+        if let Some(v) = sample(&ba.pos, t, env) {
+            for i in 0..3 {
+                pos[ba.bone][i] += v[i] * w;
+            }
+        }
+        if let Some(v) = sample(&ba.scale, t, env) {
+            for i in 0..3 {
+                scl[ba.bone][i] *= 1.0 + (v[i] - 1.0) * w;
+            }
+        }
+    }
 }
 
 /// 送るかどうかの丸め（変わった骨だけ送る）
@@ -490,6 +631,26 @@ mod tests {
         let q = bed_rot([90.0, 0.0, 0.0]);
         let v = qrot(q, [0.0, 1.0, 0.0]);
         assert!((v[2] + 1.0).abs() < 1e-5 && v[1].abs() < 1e-5, "{v:?}");
+    }
+
+    #[test]
+    fn ctrl_parse() {
+        let v = serde_json::json!({
+            "bones": [{"n": "body", "p": -1, "pv": [0, 0, 0], "r": [0, 0, 0], "m": "karo:x"}],
+            "anims": {"spawn": {"loop": false, "len": 1.0, "bones": {"body": {"rotation": [10, 0, 0]}}}, "idle": {"loop": true, "len": 2.0, "bones": {}}},
+            "animate": [],
+            "ctrl": [{"i": 0, "st": [
+                {"a": [["spawn", null]], "t": [[1, "q.all_animations_finished"]], "en": ["v.x = 1;"], "ex": []},
+                {"a": [["idle", null], ["nope", null]], "t": [], "en": [], "ex": []}
+            ]}]
+        });
+        let r = parse_rig(&v).expect("rig");
+        assert_eq!(r.ctrls.len(), 1);
+        assert_eq!(r.ctrls[0].states.len(), 2);
+        assert_eq!(r.ctrls[0].states[0].trans.len(), 1);
+        assert_eq!(r.ctrls[0].states[0].entry.len(), 1);
+        // 知らない名前のアニメーションは落とす
+        assert_eq!(r.ctrls[0].states[1].anims.len(), 1);
     }
 
     #[test]

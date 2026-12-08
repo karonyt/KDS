@@ -2102,6 +2102,30 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             m.near_key = key;
         }
     }
+    // tick_world のモブ（ゲート・国のコア）のまわりを動かす（1 秒に 1 回。world_state の ent_ticking）
+    static TICK_WORLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let tick_world_on = *TICK_WORLD.get_or_init(|| std::env::var("KARO_TICK_WORLD").map(|v| v != "0").unwrap_or(true));
+    if tick_world_on && now % 20 == 0 && shared.world().is_some() {
+        let mut present: Vec<HashMap<(i32, i32), i32>> = vec![HashMap::new(); crate::game::dim::SLOTS];
+        for mb in m.list.values() {
+            if mb.dead.is_some() {
+                continue;
+            }
+            let Some(e) = mb.def().custom.and_then(custom::entity) else { continue };
+            if !e.has_tick_world() {
+                continue;
+            }
+            if let Some(r) = e.tick_world(&mb.groups) {
+                let c = ((mb.pos[0].floor() as i32) >> 4, (mb.pos[2].floor() as i32) >> 4);
+                let slot = present[crate::game::dim::idx(mb.dim)].entry(c).or_insert(r);
+                *slot = (*slot).max(r);
+            }
+        }
+        for d in crate::game::dim::all() {
+            let p = &present[crate::game::dim::idx(d)];
+            shared.ws.update_entity_ticking(d, p, |c| m.loaded.contains(&(d, c.0, c.1)));
+        }
+    }
     // 読み込み・手放し（1 秒に 1 回）
     let t_load = std::time::Instant::now();
     if now % 20 == 1 && shared.world().is_some() {

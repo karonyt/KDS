@@ -146,6 +146,8 @@ pub struct Comps {
     pub shooter: Option<String>,
     /// (強さ, 導火線の秒, ブロックを壊すか)
     pub explode: Option<(f32, f32, bool)>,
+    /// tick_world の半径（チャンク。2〜6）。人がいなくてもまわりを動かす（ダンジョンのゲート・国のコア）
+    pub tick_world: Option<i32>,
     /// 決まった欄に入らない部品（振る舞い・センサー・on_*・乗る/なつく/子供など。bp/entity.rs）
     pub x: crate::game::bp::entity::X,
 }
@@ -158,7 +160,7 @@ impl Comps {
         }
         ov!(
             health, movement, collision, scale, families, physics, pushable, kb_resist, fire_immune, attack, follow_range, loot, equipment, variant, mark_variant, skin_id,
-            sensors, timer, instant_despawn, burns, xp, hitboxes, can_fly, can_climb, stroll, look, target, melee, hurt_by, float, panic, ranged, shooter, explode
+            sensors, timer, instant_despawn, burns, xp, hitboxes, can_fly, can_climb, stroll, look, target, melee, hurt_by, float, panic, ranged, shooter, explode, tick_world
         );
         self.x.overlay(&o.x);
     }
@@ -232,6 +234,20 @@ impl EntityDef {
                 PKind::Enum(_, d) => PVal::I(*d),
             })
             .collect()
+    }
+    /// tick_world の半径（base に足したかたまりを重ねた結果。Comps を作らずに引く）
+    pub fn tick_world(&self, groups: &[u16]) -> Option<i32> {
+        let mut r = self.base.tick_world;
+        for &g in groups {
+            if let Some((_, gc)) = self.groups.get(g as usize) {
+                r = gc.tick_world.or(r);
+            }
+        }
+        r
+    }
+    /// どこかに tick_world があるか（無い種類は毎回見ない）
+    pub fn has_tick_world(&self) -> bool {
+        self.base.tick_world.is_some() || self.groups.iter().any(|g| g.1.tick_world.is_some())
     }
     /// base に、足した順の component_groups を重ねたもの
     pub fn comps(&self, groups: &[u16]) -> Comps {
@@ -338,6 +354,8 @@ pub fn parse_comps(c: &J, props: crate::game::bp::filter::PropLookup) -> Comps {
             "pushable" => o.pushable = Some(v["is_pushable"].as_bool().unwrap_or(true)),
             "knockback_resistance" => o.kb_resist = fl(&v["value"]),
             "fire_immune" => o.fire_immune = Some(v.as_bool().unwrap_or(true)),
+            // 半径の既定は 2・2〜6（BDS の文書）
+            "tick_world" => o.tick_world = Some(v["radius"].as_i64().unwrap_or(2).clamp(2, 6) as i32),
             "attack" => o.attack = range(&v["damage"]).map(|r| (r.0 + r.1) / 2.0),
             "follow_range" => o.follow_range = fl(&v["value"]),
             "loot" => o.loot = v["table"].as_str().map(String::from),

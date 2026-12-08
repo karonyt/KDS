@@ -961,6 +961,7 @@ def build_entities(packs, res, imgs, z, geos):
     エンティティの担当（ents.rs）が item_display に付けて、独自モブ・NPC・機械の形を見せる。
     アニメーションのあるものは、骨ごとの形と動きの表も作る（entity_rig。KDS の java/rig.rs が動かす）"""
     anims = load_anims(packs)
+    anims["__controllers__"] = load_controllers(packs)
     rigs = {}
     ents = {}
     for p in reversed(packs):
@@ -1049,6 +1050,58 @@ def load_anims(packs):
     return out
 
 
+def load_controllers(packs):
+    """リソースパックの animation_controllers/**/*.json と、entity の中に書かれたもの → 名前 → 中身。上のパックが勝つ"""
+    out = {}
+    for p in reversed(packs):
+        for sub in ("animation_controllers", "entity"):
+            for root, _, fs in os.walk(os.path.join(p, sub)):
+                for f in sorted(fs):
+                    if not f.endswith(".json"):
+                        continue
+                    try:
+                        j = read_json(os.path.join(root, f))
+                    except Exception:
+                        continue
+                    for k, v in (j.get("animation_controllers") or {}).items() if isinstance(j, dict) else []:
+                        if isinstance(v, dict) and isinstance(v.get("states"), dict):
+                            out[k] = v
+    return out
+
+
+def _ctrl_out(c, amap, anims, used):
+    """コントローラー → KDS の形 {"i": 初めの状態の番号, "st": [{"a": [[名前, 条件]], "t": [[番号, 条件]], "en": [...], "ex": [...]}]}。
+    状態の中のアニメーションは entity の animations の短い名前（コントローラーの入れ子は飛ばす）"""
+    names = list(c["states"].keys())
+    ix = {n: i for i, n in enumerate(names)}
+    sts = []
+    for n in names:
+        st = c["states"][n] if isinstance(c["states"][n], dict) else {}
+        al = []
+        for e in st.get("animations") or []:
+            if isinstance(e, str):
+                nm, cond = e, None
+            elif isinstance(e, dict) and len(e) == 1:
+                nm, cond = next(iter(e.items()))
+            else:
+                continue
+            a = anims.get(amap.get(nm)) if isinstance(amap.get(nm), str) else None
+            if not a:
+                continue
+            used[nm] = a
+            al.append([nm, cond if isinstance(cond, (str, int, float)) else None])
+        tl = []
+        for t in st.get("transitions") or []:
+            if isinstance(t, dict) and len(t) == 1:
+                to, cond = next(iter(t.items()))
+                if to in ix and isinstance(cond, (str, int, float)):
+                    tl.append([ix[to], cond])
+        ents = lambda k: [x for x in (st.get(k) or []) if isinstance(x, str)]
+        sts.append({"a": al, "t": tl, "en": ents("on_entry"), "ex": ents("on_exit")})
+    init = c.get("initial_state")
+    return {"i": ix.get(init, 0) if isinstance(init, str) else 0, "st": sts}
+
+
 def entity_rig(d, g, tex, s, k, path, z, anims):
     """動きのある独自エンティティ → 骨ごとの item model と、KDS が毎 tick 動かすための骨・アニメーションの表（java/rig.rs）。
     座標は統合版の geometry の x を返したもの（F。Blockbench と同じ）。回転は統合版の度のまま（KDS が _bed_rot と同じ向きで回す）"""
@@ -1059,6 +1112,8 @@ def entity_rig(d, g, tex, s, k, path, z, anims):
         return None
     used = {}
     order = []
+    ctrls = []
+    cdefs = anims.get("__controllers__") or {}
     for e in animate:
         if isinstance(e, str):
             name, cond = e, None
@@ -1067,12 +1122,18 @@ def entity_rig(d, g, tex, s, k, path, z, anims):
         else:
             continue
         aid = amap.get(name)
+        if isinstance(aid, str) and aid in cdefs:
+            co = _ctrl_out(cdefs[aid], amap, anims, used)
+            if any(st["a"] for st in co["st"]):
+                co["w"] = cond if isinstance(cond, (str, int, float)) else None
+                ctrls.append(co)
+            continue
         a = anims.get(aid) if isinstance(aid, str) else None
         if not a:
-            continue  # アニメーションコントローラー（controller.animation.*）はまだ
+            continue
         used[name] = a
         order.append([name, cond if isinstance(cond, (str, int, float)) else None])
-    if not order:
+    if not order and not ctrls:
         return None
     bones = [b for b in g.get("bones", []) if isinstance(b, dict) and b.get("name")]
     idx = {b["name"]: i for i, b in enumerate(bones)}
@@ -1108,7 +1169,7 @@ def entity_rig(d, g, tex, s, k, path, z, anims):
                 bs[bn.lower()] = {ch: bv[ch] for ch in ("rotation", "position", "scale") if ch in bv}
         an[name] = {"loop": a.get("loop", False), "len": a.get("animation_length"), "bones": bs}
     return {
-        "s": s, "k": k, "bones": out_bones, "anims": an, "animate": order,
+        "s": s, "k": k, "bones": out_bones, "anims": an, "animate": order, "ctrl": ctrls,
         "pre": sc.get("pre_animation") or [], "init": sc.get("initialize") or [],
     }
 

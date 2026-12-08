@@ -1166,7 +1166,7 @@ pub const READ_ONLY: &[&str] = &[
     "bounciness", "air_drag_modifier", "water_movement", "lava_movement", "scheduler", "strength", "spell_effects", "is_collidable", "fall_damage",
     "luck", "player.saturation", "player.exhaustion", "player.level", "player.experience", "default_look_angle", "interact_text", "custom_hit_test",
     "movement.amphibious", "movement.basic", "movement.fly", "movement.generic", "movement.glide", "movement.hover", "movement.jump",
-    "movement.skip", "movement.sway", "movement.dolphin", "conditional_bandwidth", "on_wake", "tick_world", "entity_armor_equipment_slot_mapping",
+    "movement.skip", "movement.sway", "movement.dolphin", "conditional_bandwidth", "on_wake", "entity_armor_equipment_slot_mapping",
 ];
 
 static UNKNOWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
