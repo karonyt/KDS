@@ -1,0 +1,1950 @@
+[
+{
+"id": "minecraft:cracked_deepslate_bricks_furnace",
+"in": "minecraft:deepslate_bricks",
+"in_meta": -1,
+"out": "minecraft:cracked_deepslate_bricks",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:cracked_deepslate_tiles_furnace",
+"in": "minecraft:deepslate_tiles",
+"in_meta": -1,
+"out": "minecraft:cracked_deepslate_tiles",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:deepslate_furnace",
+"in": "minecraft:cobbled_deepslate",
+"in_meta": -1,
+"out": "minecraft:deepslate",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_acacia_leaves",
+"in": "minecraft:acacia_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_ancient_debris",
+"in": "minecraft:ancient_debris",
+"in_meta": -1,
+"out": "minecraft:netherite_scrap",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_azalea_leaves",
+"in": "minecraft:azalea_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_beef",
+"in": "minecraft:beef",
+"in_meta": -1,
+"out": "minecraft:cooked_beef",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"smoker",
+"campfire",
+"soul_campfire"
+]
+},
+{
+"id": "minecraft:furnace_birch_leaves",
+"in": "minecraft:birch_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_cactus",
+"in": "minecraft:cactus",
+"in_meta": -1,
+"out": "minecraft:dye",
+"out_meta": 2,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_chainmail_boots",
+"in": "minecraft:chainmail_boots",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_chainmail_chestplate",
+"in": "minecraft:chainmail_chestplate",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_chainmail_helmet",
+"in": "minecraft:chainmail_helmet",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_chainmail_leggings",
+"in": "minecraft:chainmail_leggings",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_cherry_leaves",
+"in": "minecraft:cherry_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_chicken",
+"in": "minecraft:chicken",
+"in_meta": -1,
+"out": "minecraft:cooked_chicken",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"smoker",
+"campfire",
+"soul_campfire"
+]
+},
+{
+"id": "minecraft:furnace_chorus_fruit",
+"in": "minecraft:chorus_fruit",
+"in_meta": -1,
+"out": "minecraft:chorus_fruit_popped",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_clay",
+"in": "minecraft:clay",
+"in_meta": -1,
+"out": "minecraft:hardened_clay",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_clay_ball",
+"in": "minecraft:clay_ball",
+"in_meta": -1,
+"out": "minecraft:brick",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_coal_ore",
+"in": "minecraft:coal_ore",
+"in_meta": -1,
+"out": "minecraft:coal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_cobblestone",
+"in": "minecraft:cobblestone",
+"in_meta": -1,
+"out": "minecraft:stone",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper",
+"in": "minecraft:raw_copper",
+"in_meta": -1,
+"out": "minecraft:copper_ingot",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_axe",
+"in": "minecraft:copper_axe",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_boots",
+"in": "minecraft:copper_boots",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_chestplate",
+"in": "minecraft:copper_chestplate",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_helmet",
+"in": "minecraft:copper_helmet",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_hoe",
+"in": "minecraft:copper_hoe",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_leggings",
+"in": "minecraft:copper_leggings",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_nautilus_armor",
+"in": "minecraft:copper_nautilus_armor",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_ore",
+"in": "minecraft:copper_ore",
+"in_meta": -1,
+"out": "minecraft:copper_ingot",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_pickaxe",
+"in": "minecraft:copper_pickaxe",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_shovel",
+"in": "minecraft:copper_shovel",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_spear",
+"in": "minecraft:copper_spear",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_copper_sword",
+"in": "minecraft:copper_sword",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_cracked_nether_bricks",
+"in": "minecraft:nether_brick",
+"in_meta": -1,
+"out": "minecraft:cracked_nether_bricks",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_cracked_polished_blackstone_bricks",
+"in": "minecraft:polished_blackstone_bricks",
+"in_meta": -1,
+"out": "minecraft:cracked_polished_blackstone_bricks",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_dark_oak_leaves",
+"in": "minecraft:dark_oak_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_deepslate_coal_ore",
+"in": "minecraft:deepslate_coal_ore",
+"in_meta": -1,
+"out": "minecraft:coal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_deepslate_copper_ore",
+"in": "minecraft:deepslate_copper_ore",
+"in_meta": -1,
+"out": "minecraft:copper_ingot",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_deepslate_diamond_ore",
+"in": "minecraft:deepslate_diamond_ore",
+"in_meta": -1,
+"out": "minecraft:diamond",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_deepslate_emerald_ore",
+"in": "minecraft:deepslate_emerald_ore",
+"in_meta": -1,
+"out": "minecraft:emerald",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_deepslate_gold_ore",
+"in": "minecraft:deepslate_gold_ore",
+"in_meta": -1,
+"out": "minecraft:gold_ingot",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_deepslate_iron_ore",
+"in": "minecraft:deepslate_iron_ore",
+"in_meta": -1,
+"out": "minecraft:iron_ingot",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_deepslate_lapis_ore",
+"in": "minecraft:deepslate_lapis_ore",
+"in_meta": -1,
+"out": "minecraft:dye",
+"out_meta": 4,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_deepslate_redstone_ore",
+"in": "minecraft:deepslate_redstone_ore",
+"in_meta": -1,
+"out": "minecraft:redstone",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_diamond_ore",
+"in": "minecraft:diamond_ore",
+"in_meta": -1,
+"out": "minecraft:diamond",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_emerald_ore",
+"in": "minecraft:emerald_ore",
+"in_meta": -1,
+"out": "minecraft:emerald",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_fish",
+"in": "minecraft:fish",
+"in_meta": -1,
+"out": "minecraft:cooked_fish",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"smoker",
+"campfire",
+"soul_campfire"
+]
+},
+{
+"id": "minecraft:furnace_flowering_azalea_leaves",
+"in": "minecraft:azalea_leaves_flowered",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_gold",
+"in": "minecraft:raw_gold",
+"in_meta": -1,
+"out": "minecraft:gold_ingot",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_gold_ore",
+"in": "minecraft:gold_ore",
+"in_meta": -1,
+"out": "minecraft:gold_ingot",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_golden_axe",
+"in": "minecraft:golden_axe",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_golden_boots",
+"in": "minecraft:golden_boots",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_golden_chestplate",
+"in": "minecraft:golden_chestplate",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_golden_helmet",
+"in": "minecraft:golden_helmet",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_golden_hoe",
+"in": "minecraft:golden_hoe",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_golden_leggings",
+"in": "minecraft:golden_leggings",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_golden_nautilus_armor",
+"in": "minecraft:golden_nautilus_armor",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_golden_pickaxe",
+"in": "minecraft:golden_pickaxe",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_golden_shovel",
+"in": "minecraft:golden_shovel",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_golden_spear",
+"in": "minecraft:golden_spear",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_golden_sword",
+"in": "minecraft:golden_sword",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_horse_armor_copper",
+"in": "minecraft:copper_horse_armor",
+"in_meta": -1,
+"out": "minecraft:copper_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_horse_armor_gold",
+"in": "minecraft:horsearmorgold",
+"in_meta": -1,
+"out": "minecraft:gold_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_horse_armor_iron",
+"in": "minecraft:horsearmoriron",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron",
+"in": "minecraft:raw_iron",
+"in_meta": -1,
+"out": "minecraft:iron_ingot",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_axe",
+"in": "minecraft:iron_axe",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_boots",
+"in": "minecraft:iron_boots",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_chestplate",
+"in": "minecraft:iron_chestplate",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_helmet",
+"in": "minecraft:iron_helmet",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_hoe",
+"in": "minecraft:iron_hoe",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_leggings",
+"in": "minecraft:iron_leggings",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_nautilus_armor",
+"in": "minecraft:iron_nautilus_armor",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_ore",
+"in": "minecraft:iron_ore",
+"in_meta": -1,
+"out": "minecraft:iron_ingot",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_pickaxe",
+"in": "minecraft:iron_pickaxe",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_shovel",
+"in": "minecraft:iron_shovel",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_spear",
+"in": "minecraft:iron_spear",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_iron_sword",
+"in": "minecraft:iron_sword",
+"in_meta": -1,
+"out": "minecraft:iron_nugget",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_jungle_leaves",
+"in": "minecraft:jungle_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_kelp",
+"in": "minecraft:kelp",
+"in_meta": -1,
+"out": "minecraft:dried_kelp",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"smoker",
+"campfire",
+"soul_campfire"
+]
+},
+{
+"id": "minecraft:furnace_lapis_ore",
+"in": "minecraft:lapis_ore",
+"in_meta": -1,
+"out": "minecraft:dye",
+"out_meta": 4,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:oak_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_oak_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:oak_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_oak_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:spruce_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_spruce_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:spruce_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_spruce_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:birch_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_birch_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:birch_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_birch_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:jungle_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_jungle_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:jungle_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_jungle_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:acacia_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_acacia_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:acacia_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_acacia_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:dark_oak_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_dark_oak_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:dark_oak_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_dark_oak_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:mangrove_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_mangrove_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:mangrove_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_mangrove_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:cherry_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_cherry_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:cherry_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_cherry_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:pale_oak_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_pale_oak_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:pale_oak_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_pale_oak_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log_mangrove",
+"in": "minecraft:mangrove_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_mangrove_leaves",
+"in": "minecraft:mangrove_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_mangrove_wood",
+"in": "minecraft:mangrove_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_mutton_raw",
+"in": "minecraft:muttonRaw",
+"in_meta": -1,
+"out": "minecraft:muttonCooked",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"smoker",
+"campfire",
+"soul_campfire"
+]
+},
+{
+"id": "minecraft:furnace_nether_gold_ore",
+"in": "minecraft:nether_gold_ore",
+"in_meta": -1,
+"out": "minecraft:gold_ingot",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_netherrack",
+"in": "minecraft:netherrack",
+"in_meta": -1,
+"out": "minecraft:netherbrick",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_oak_leaves",
+"in": "minecraft:oak_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_orange_poplar_leaves",
+"in": "minecraft:orange_poplar_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_pale_oak_leaves",
+"in": "minecraft:pale_oak_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_porkchop",
+"in": "minecraft:porkchop",
+"in_meta": -1,
+"out": "minecraft:cooked_porkchop",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"smoker",
+"campfire",
+"soul_campfire"
+]
+},
+{
+"id": "minecraft:furnace_potato",
+"in": "minecraft:potato",
+"in_meta": -1,
+"out": "minecraft:baked_potato",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"smoker",
+"campfire",
+"soul_campfire"
+]
+},
+{
+"id": "minecraft:furnace_quartz_block",
+"in": "minecraft:quartz_block",
+"in_meta": 0,
+"out": "minecraft:smooth_quartz",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_quartz_ore",
+"in": "minecraft:quartz_ore",
+"in_meta": -1,
+"out": "minecraft:quartz",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_rabbit",
+"in": "minecraft:rabbit",
+"in_meta": -1,
+"out": "minecraft:cooked_rabbit",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"smoker",
+"campfire",
+"soul_campfire"
+]
+},
+{
+"id": "minecraft:furnace_red_poplar_leaves",
+"in": "minecraft:red_poplar_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_red_sand",
+"in": "minecraft:red_sand",
+"in_meta": -1,
+"out": "minecraft:glass",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_red_sandstone",
+"in": "minecraft:red_sandstone",
+"in_meta": 0,
+"out": "minecraft:smooth_red_sandstone",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_redstone_ore",
+"in": "minecraft:redstone_ore",
+"in_meta": -1,
+"out": "minecraft:redstone",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"blast_furnace"
+]
+},
+{
+"id": "minecraft:furnace_resin_brick",
+"in": "minecraft:resin_clump",
+"in_meta": -1,
+"out": "minecraft:resin_brick",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_salmon",
+"in": "minecraft:salmon",
+"in_meta": -1,
+"out": "minecraft:cooked_salmon",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace",
+"smoker",
+"campfire",
+"soul_campfire"
+]
+},
+{
+"id": "minecraft:furnace_sand",
+"in": "minecraft:sand",
+"in_meta": 0,
+"out": "minecraft:glass",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_sandstone",
+"in": "minecraft:sandstone",
+"in_meta": 0,
+"out": "minecraft:smooth_sandstone",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_sea_pickle",
+"in": "minecraft:sea_pickle",
+"in_meta": -1,
+"out": "minecraft:dye",
+"out_meta": 10,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_smooth_basalt",
+"in": "minecraft:basalt",
+"in_meta": -1,
+"out": "minecraft:smooth_basalt",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_sponge",
+"in": "minecraft:wet_sponge",
+"in_meta": -1,
+"out": "minecraft:sponge",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_spruce_leaves",
+"in": "minecraft:spruce_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay0",
+"in": "minecraft:white_terracotta",
+"in_meta": -1,
+"out": "minecraft:white_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay1",
+"in": "minecraft:orange_terracotta",
+"in_meta": -1,
+"out": "minecraft:orange_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay10",
+"in": "minecraft:purple_terracotta",
+"in_meta": -1,
+"out": "minecraft:purple_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay11",
+"in": "minecraft:blue_terracotta",
+"in_meta": -1,
+"out": "minecraft:blue_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay12",
+"in": "minecraft:brown_terracotta",
+"in_meta": -1,
+"out": "minecraft:brown_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay13",
+"in": "minecraft:green_terracotta",
+"in_meta": -1,
+"out": "minecraft:green_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay14",
+"in": "minecraft:red_terracotta",
+"in_meta": -1,
+"out": "minecraft:red_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay15",
+"in": "minecraft:black_terracotta",
+"in_meta": -1,
+"out": "minecraft:black_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay2",
+"in": "minecraft:magenta_terracotta",
+"in_meta": -1,
+"out": "minecraft:magenta_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay3",
+"in": "minecraft:light_blue_terracotta",
+"in_meta": -1,
+"out": "minecraft:light_blue_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay4",
+"in": "minecraft:yellow_terracotta",
+"in_meta": -1,
+"out": "minecraft:yellow_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay5",
+"in": "minecraft:lime_terracotta",
+"in_meta": -1,
+"out": "minecraft:lime_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay6",
+"in": "minecraft:pink_terracotta",
+"in_meta": -1,
+"out": "minecraft:pink_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay7",
+"in": "minecraft:gray_terracotta",
+"in_meta": -1,
+"out": "minecraft:gray_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay8",
+"in": "minecraft:light_gray_terracotta",
+"in_meta": -1,
+"out": "minecraft:silver_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stained_hardened_clay9",
+"in": "minecraft:cyan_terracotta",
+"in_meta": -1,
+"out": "minecraft:cyan_glazed_terracotta",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stone",
+"in": "minecraft:stone",
+"in_meta": 0,
+"out": "minecraft:smooth_stone",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stone_brick",
+"in": "minecraft:stone_bricks",
+"in_meta": -1,
+"out": "minecraft:cracked_stone_bricks",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stripped_acacia_log",
+"in": "minecraft:stripped_acacia_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stripped_birch_log",
+"in": "minecraft:stripped_birch_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stripped_dark_oak_log",
+"in": "minecraft:stripped_dark_oak_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stripped_jungle_log",
+"in": "minecraft:stripped_jungle_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stripped_mangrove_log",
+"in": "minecraft:stripped_mangrove_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stripped_mangrove_wood",
+"in": "minecraft:stripped_mangrove_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stripped_oak_log",
+"in": "minecraft:stripped_oak_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_stripped_spruce_log",
+"in": "minecraft:stripped_spruce_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_yellow_poplar_leaves",
+"in": "minecraft:yellow_poplar_leaves",
+"in_meta": -1,
+"out": "minecraft:leaf_litter",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+}
+]

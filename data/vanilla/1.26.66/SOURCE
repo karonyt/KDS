@@ -1,0 +1,5 @@
+dragonfly 0f9a3a5736267db60bf46e92d408f81be1de9a64 Sat Nov 7 15:24:51 2026 -0800
+minecraft-data (PrismarineJS, MIT) bedrock/1.26.60: blocks.json・blockStates.json・blockCollisionShapes.json・items.json — tools/fix-block-props.py で dragonfly に無いブロックの性質を埋めた
+block_tags.txt: BDS 1.26.66.1 の BlockPermutation.getTags()（既定の状態）— tools/bds-block-tags のパックで書き出した（12/8）
+features.json.gz: bp/features と bp/feature_rules の JSON をまとめたもの（BDS が無い本番でも placeFeature・placeFeatureRule がバニラの地物を引けるように。script/host/feature1.rs。12/8）
+en_US.lang.gz: BDS 1.26.66.1 resource_packs/vanilla/texts/en_US.lang のうち commands.・entity.・item.・tile. など（コンソールの返事を BDS と同じ英文にする。src/console.rs。12/8）

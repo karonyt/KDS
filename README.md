@@ -19,10 +19,8 @@ KaroEarth では、ロビーのサーバーが KDS で動いています。
 1. このページの「Code」→「Download ZIP」でソースを落として、好きな場所に展開する。
 2. **`start.bat` をダブルクリック**。
 
-初回は、ビルドに要るソフトを自動で取ってきて、ビルドしてから起動します（30 分〜1 時間ほど）。
-- Rust・C コンパイラ（MinGW-w64）・Python・Go・Java（JDK）は、全部フォルダの中の `.kds-cache` に入れます。管理者の権限は要らず、PC の設定（PATH など）も変えません。
-- ビルドに使うデータは、公式の Bedrock Dedicated Server から取り出します。取ってくる前に、Minecraft の使用許諾契約（EULA）への同意を聞きます。
-- BDS を一度だけ起こすので、Windows のファイアウォールの許可を聞かれたら「許可」を押してください。
+初回は、ビルドに要るソフト（Rust・C コンパイラの MinGW-w64）を自動で取ってきて、ビルドしてから起動します（10〜20 分ほど）。
+ソフトは全部フォルダの中の `.kds-cache` に入れます。管理者の権限は要らず、PC の設定（PATH など）も変えません。
 
 2 回目からは、すぐに起動します。サーバーの物（`server.properties`・`worlds`・`allowlist.json` など）は `server` フォルダにあります。BDS の `worlds` フォルダの中のワールドを `server\worlds` に置けば、初回の起動で KDS の形式に変えて開きます。
 
@@ -61,7 +59,6 @@ BDS の 10 人のうち 3 人は、接続の時間切れで入れませんでし
 
 - 公式なので、統合版のすべての機能がそのまま動き、新しい版にもすぐ対応する。KDS は 1.26.66 だけで、BDS と動きを突き合わせながら合わせている途中（足りない所は `PLAN.md`・`docs/scriptapi-missing.md`）。
 - Windows でも Linux と同じ機能が使える（KDS の Windows 版は、入れ替えなど一部の機能が無い）。
-- KDS のビルドには、BDS から作るデータが要る。
 
 ## 対応 OS
 
@@ -95,10 +92,13 @@ if (k) {
 - 説明: `docs/karo-events.md`（決まりと全イベントの一覧）、`docs/karo-events-fish.md`（釣り）
 - 型の定義（TypeScript）: `docs/karo-events.d.ts`。アドオンにそのまま置いて `import "./karo-events";` で使えます。`@minecraft/server` 2.11.0 と TypeScript 5（strict）で検査しています
 
-## このリポジトリに入っていないもの
+## data/ について
 
-- `data/`: バニラのデータ（BDS の behavior_packs・BDS から撮ったパケット・Java 版のデータなど）。Mojang の配布物から作るため、ここには置いていません。ビルドに要ります（下の「data/ を用意する」）。
-- KaroEarth のアドオン・リソースパック。
+`data/` は、ビルドのときに実行ファイルへ埋め込むバニラのデータです。BDS 1.26.66.1・Java 版 26.3・dragonfly・pmmp・GeyserMC・minecraft-data などから作ったもので、出どころは `data/vanilla/1.26.66/version.json`・`SOURCE` にあります。Mojang の配布物から取り出した部分の権利は Mojang にあります。
+
+作り直すときは、`tools/build-all.sh --bds <BDS のフォルダ>`（Linux）か、`tools\windows\kds.ps1 build -Clean`（Windows）で、BDS から作れます。
+
+このリポジトリには、KaroEarth のアドオン・リソースパックは入っていません。
 
 ## ビルド
 
@@ -106,40 +106,6 @@ if (k) {
 
 - Rust（stable。edition 2024 なので 1.85 以上。KaroEarth では 1.100 で作っています）
 - C コンパイラ（gcc か clang。mimalloc・QuickJS を一緒にビルドします）
-- `data/`（ビルドのときに中身を実行ファイルへ埋め込みます。無いとビルドが止まります）
-- 道具を動かすとき: Python 3、Go（`tools/capture-bds`・`tools/df-export`・`tools/gt-join`）、Node.js（`tools/java-bot`）
-
-### data/ を用意する
-
-リポジトリの一番上に `data/` を作り、次の形にします。
-
-```
-data/
-  block_alias.json            統合版のブロックの別名（tools/block-alias/make.py）
-  block_states_list.json
-  skin_geometry.json          Java の人の肌を統合版へ送るときの形
-  block_upgrade/              古いワールドのブロックを今の形へ直す表
-                              （pmmp/BedrockBlockUpgradeSchema、CC0）
-  java/26.3/                  Java 版の表（tools/java-data.py が server.jar・GeyserMC/mappings から作る）
-  java/*.tsv                  Java の人に見せる独自モブの対応（空でも動く）
-  vanilla/1.26.66/
-    version.json              版（game_version・protocol）
-    bds/*.bin                 BDS 1.26.66.1 が入室のときに送るパケット（tools/capture-bds で撮る）
-    bp/                       BDS の behavior_packs/vanilla* をまとめたもの（tools/vanilla-pack.py）
-    block_states.nbt          dragonfly の server/world/block_states.nbt
-    data_driven_blocks.nbt    dragonfly の server/world/data_driven_blocks.nbt
-    dragonfly.json            ブロックの性質（tools/df-export、tools/fix-block-props.py で補う）
-    mobs.json・spawn_groups.json・foods.json・furnace.json・biomes.json
-                              tools/mobs-from-bp.py・spawn-groups-from-bp.py・foods-from-bp.py・
-                              furnace-recipes.py・biomes-from-bp.py（bp/ から作る）
-    worldgen.json.gz・structures.json.gz・features.json.gz
-                              tools/worldgen-data.py・structure-data.py（地形生成）
-    block_tags.txt            tools/bds-block-tags（BDS の上でパックを動かして書き出す）
-    en_US.lang.gz             BDS の resource_packs/vanilla/texts/en_US.lang（tools/java-lang.py）
-```
-
-BDS 1.26.66.1 を手元に置き、`tools/` の道具をそれぞれ動かして作ります。どのファイルがどの道具で作られるかは、ソースの `include_bytes!` と各道具の頭の説明を見てください。
-別の版のデータを、ビルドし直さずに試すときは `KARO_VANILLA_DIR=<フォルダ>` で差し替えられます。
 
 ### ビルドの仕方
 

@@ -38,7 +38,7 @@ OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------
-データを作る道具（tools/）が読むもの（data/ はこのリポジトリに含めていません）
+data/ の出どころ（data/ に含めています。Mojang の配布物から取り出した部分の権利は Mojang にあります）
 
 - Minecraft Bedrock Dedicated Server の behavior_packs と、BDS から撮ったパケット（Mojang）
 - Minecraft Java Edition の server.jar（Mojang）

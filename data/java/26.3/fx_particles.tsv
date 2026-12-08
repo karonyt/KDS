@@ -1,0 +1,155 @@
+minecraft:critical_hit_emitter	crit	8	0.3	0.3	
+minecraft:basic_crit_particle	crit	1	0	0	
+minecraft:magic_critical_hit_emitter	enchanted_hit	8	0.3	0.3	
+minecraft:white_smoke_particle	white_smoke	1	0	0	
+minecraft:basic_smoke_particle	smoke	1	0	0	
+minecraft:campfire_smoke_particle	campfire_cosy_smoke	1	0	0	
+minecraft:campfire_tall_smoke_particle	campfire_signal_smoke	1	0	0	
+minecraft:falling_dust_gravel_particle	falling_dust	1	0	0	block=minecraft:gravel
+minecraft:falling_dust_sand_particle	falling_dust	1	0	0	block=minecraft:sand
+minecraft:falling_dust_red_sand_particle	falling_dust	1	0	0	block=minecraft:red_sand
+minecraft:falling_dust_top_snow_particle	falling_dust	1	0	0	block=minecraft:snow
+minecraft:falling_dust_scaffolding_particle	falling_dust	1	0	0	block=minecraft:scaffolding
+minecraft:falling_dust_dragon_egg_particle	falling_dust	1	0	0	block=minecraft:dragon_egg
+minecraft:falling_dust_concrete_powder_particle	falling_dust	1	0	0	block=minecraft:white_concrete_powder
+minecraft:falling_dust	falling_dust	1	0	0	block=minecraft:sand
+minecraft:falling_border_dust_particle	falling_dust	1	0	0	block=minecraft:sand
+minecraft:soul_particle	soul	1	0	0	
+minecraft:sculk_soul_particle	sculk_soul	1	0	0	
+minecraft:snowflake_particle	snowflake	1	0	0	
+minecraft:basic_flame_particle	flame	1	0	0	
+minecraft:mobflame_single	flame	1	0	0	
+minecraft:small_flame_particle	small_flame	1	0	0	
+minecraft:candle_flame_particle	small_flame	1	0	0	
+minecraft:blue_flame_particle	soul_fire_flame	1	0	0	
+minecraft:small_soul_fire_flame	soul_fire_flame	1	0	0	
+minecraft:green_flame_particle	copper_fire_flame	1	0	0	
+minecraft:colored_flame_particle	flame	1	0	0	
+minecraft:lava_particle	lava	1	0	0	
+minecraft:endrod	end_rod	1	0	0	
+minecraft:electric_spark_particle	electric_spark	1	0	0	
+minecraft:oozing_emitter	item_slime	6	0.4	0	
+minecraft:glow_particle	glow	1	0	0	
+minecraft:redstone_ore_dust_particle	dust	1	0	0	color=ff0000,scale=1
+minecraft:redstone_wire_dust_particle	dust	1	0	0	color=ff0000,scale=1
+minecraft:redstone_repeater_dust_particle	dust	1	0	0	color=ff0000,scale=1
+minecraft:redstone_torch_dust_particle	dust	1	0	0	color=ff0000,scale=1
+minecraft:obsidian_glow_dust_particle	dust	1	0	0	color=8000ff,scale=1
+minecraft:wind_charged_emitter	small_gust	1	0	0	
+minecraft:wind_explosion_emitter	gust_emitter_small	1	0	0	
+minecraft:breeze_wind_explosion_emitter	gust_emitter_large	1	0	0	
+minecraft:large_explosion	explosion	1	0	0	
+minecraft:huge_explosion_emitter	explosion_emitter	1	0	0	
+minecraft:huge_explosion_lab_misc_emitter	explosion_emitter	1	0	0	
+minecraft:explosion_manual	poof	1	0	0	
+minecraft:portal_reverse_particle	reverse_portal	1	0	0	
+minecraft:portal_directional	portal	4	0.3	0.3	
+minecraft:basic_portal_particle	portal	1	0	0	
+minecraft:mob_portal	portal	8	0.3	0.5	
+minecraft:water_drip_particle	dripping_water	1	0	0	
+minecraft:stalactite_water_drip_particle	dripping_dripstone_water	1	0	0	
+minecraft:lava_drip_particle	dripping_lava	1	0	0	
+minecraft:totem_particle	totem_of_undying	1	0	0	
+minecraft:phantom_trail_particle	white_ash	1	0	0	
+minecraft:villager_angry	angry_villager	1	0	0	
+minecraft:villager_happy	happy_villager	1	0	0	
+minecraft:noxious_gas_particle	noxious_gas	1	0	0	
+minecraft:enchanting_table_particle	enchant	1	0	0	
+minecraft:knockback_roar_particle	poof	6	0.5	0.1	
+minecraft:water_evaporation_bucket_emitter	cloud	6	0.3	0.02	
+minecraft:ice_evaporation_emitter	cloud	4	0.3	0.02	
+minecraft:water_evaporation_actor_emitter	large_smoke	4	0.3	0.02	
+minecraft:weaving_emitter	item_cobweb	6	0.3	0	
+minecraft:witchspell_emitter	witch	6	0.3	0	
+minecraft:evoker_spell	witch	6	0.3	0	
+minecraft:mobspell_emitter	entity_effect	6	0.3	0	color=8080ff
+minecraft:splash_spell_emitter	effect	12	0.6	0.1	color=385dc6
+minecraft:crop_growth_emitter	happy_villager	10	0.4	0	
+minecraft:crop_growth_area_emitter	happy_villager	20	1.2	0	
+minecraft:wax_particle	wax_on	1	0	0	
+minecraft:squid_flee_particle	squid_ink	1	0	0	
+minecraft:squid_ink_bubble	squid_ink	1	0	0	
+minecraft:pale_oak_leaves_particle	pale_oak_leaves	1	0	0	
+minecraft:cherry_leaves_particle	cherry_leaves	1	0	0	
+minecraft:yellow_poplar_leaves_particle	yellow_poplar_leaves	1	0	0	
+minecraft:orange_poplar_leaves_particle	orange_poplar_leaves	1	0	0	
+minecraft:red_poplar_leaves_particle	red_poplar_leaves	1	0	0	
+minecraft:sparkler_emitter	firework	4	0.1	0.05	
+minecraft:raid_omen_emitter	raid_omen	6	0.4	0	
+minecraft:trial_omen_emitter	trial_omen	6	0.4	0	
+minecraft:firefly_particle	firefly	1	0	0	
+minecraft:spore_blossom_shower_particle	falling_spore_blossom	1	0	0	
+minecraft:sculk_charge_pop_particle	sculk_charge_pop	1	0	0	
+minecraft:mycelium_dust_particle	mycelium	1	0	0	
+minecraft:sonic_explosion	sonic_boom	1	0	0	
+minecraft:dragon_breath_trail	dragon_breath	1	0	0	power=1
+minecraft:dragon_breath_lingering	dragon_breath	4	0.5	0	power=1
+minecraft:shriek_particle	shriek	1	0	0	delay=0
+minecraft:evocation_fang_particle	crit	4	0.3	0	
+minecraft:heart_particle	heart	1	0	0	
+minecraft:note_particle	note	1	0	0	
+minecraft:llama_spit_smoke	spit	1	0	0	
+minecraft:infested_emitter	infested	6	0.3	0	
+minecraft:wither_boss_invulnerable	entity_effect	6	0.5	0	color=7f7fff
+minecraft:bleach	entity_effect	4	0.3	0	color=ffffff
+minecraft:dust_plume	dust_plume	1	0	0	
+minecraft:glow_particle_manual	glow	1	0	0	
+minecraft:basic_bubble_particle	bubble	1	0	0	
+minecraft:basic_bubble_particle_manual	bubble	1	0	0	
+minecraft:water_splash_particle	splash	1	0	0	
+minecraft:water_splash_particle_manual	splash	1	0	0	
+minecraft:rain_splash_particle	rain	1	0	0	
+minecraft:ink_emitter	squid_ink	6	0.3	0.05	
+minecraft:totem_manual	totem_of_undying	1	0	0	
+minecraft:arrow_spell_emitter	entity_effect	1	0	0	color=ffffff
+minecraft:balloon_gas_particle	cloud	1	0	0	
+minecraft:block_destruct	poof	4	0.3	0	
+minecraft:death_explosion_emitter	poof	10	0.3	0.02	
+minecraft:egg_destroy_emitter	item_snowball	6	0.2	0.05	
+minecraft:snowball_poof	item_snowball	6	0.2	0.05	
+minecraft:cauldron_explosion_emitter	explosion	1	0	0	
+minecraft:dragon_death_explosion_emitter	explosion_emitter	1	0	0	
+minecraft:dragon_destroy_block	explosion	1	0	0	
+minecraft:dragon_dying_explosion	explosion	1	0	0	
+minecraft:eyeofender_death_explode_particle	portal	20	0.3	0.3	
+minecraft:mob_block_spawn_emitter	poof	10	0.4	0.02	
+minecraft:conduit_particle	nautilus	1	0	0	
+minecraft:conduit_attack_emitter	nautilus	6	0.3	0	
+minecraft:honey_drip_particle	dripping_honey	1	0	0	
+minecraft:nectar_drip_particle	falling_nectar	1	0	0	
+minecraft:obsidian_tear_particle	dripping_obsidian_tear	1	0	0	
+minecraft:stalactite_lava_drip_particle	dripping_dripstone_lava	1	0	0	
+minecraft:sculk_sensor_redstone_particle	dust	1	0	0	color=0f9cc2,scale=1
+minecraft:vibration_signal	sculk_charge_pop	1	0	0	
+minecraft:ominous_spawning_particle	ominous_spawning	1	0	0	
+minecraft:trial_spawner_detection	trial_spawner_detection	1	0	0	
+minecraft:trial_spawner_detection_ominous	trial_spawner_detection_ominous	1	0	0	
+minecraft:vault_connection_particle	vault_connection	1	0	0	
+minecraft:smash_ground_particle	dust_pillar	1	0	0	block=minecraft:stone
+minecraft:creaking_crumble_body	block_crumble	1	0	0	block=minecraft:pale_oak_wood
+minecraft:sneeze	sneeze	1	0	0	
+minecraft:stunned_emitter	crit	4	0.3	0	
+minecraft:fish_hook_particle	fishing	1	0	0	
+minecraft:fish_pos_particle	fishing	1	0	0	
+minecraft:water_wake_particle	fishing	1	0	0	
+minecraft:dolphin_move_particle	dolphin	1	0	0	
+minecraft:bubble_column_up_particle	bubble_column_up	1	0	0	
+minecraft:bubble_column_down_particle	current_down	1	0	0	
+minecraft:bubble_column_bubble	bubble_pop	1	0	0	
+minecraft:underwater_torch_particle	bubble	1	0	0	
+minecraft:silverfish_grief_emitter	poof	6	0.3	0	
+minecraft:spore_blossom_ambient_particle	spore_blossom_air	1	0	0	
+minecraft:warped_spore_particle	warped_spore	1	0	0	
+minecraft:crimson_spore_particle	crimson_spore	1	0	0	
+minecraft:white_ash_particle	white_ash	1	0	0	
+minecraft:ash_particle	ash	1	0	0	
+minecraft:portal_east_west	portal	1	0	0	
+minecraft:portal_north_south	portal	1	0	0	
+minecraft:wax_on_particle	wax_on	1	0	0	
+minecraft:wax_off_particle	wax_off	1	0	0	
+minecraft:scrape_particle	scrape	1	0	0	
+minecraft:sulfur_bubble_particle	sulfur_bubbles	1	0	0	
+minecraft:pause_mob_growth	pause_mob_growth	1	0	0	
+minecraft:reset_mob_growth	reset_mob_growth	1	0	0	
+minecraft:raid_omen_ambient	raid_omen	1	0	0	
+minecraft:sulfur_cube_goo	sulfur_cube_goo	1	0	0	

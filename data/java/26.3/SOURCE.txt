@@ -1,0 +1,6 @@
+Java 版 26.3（protocol 777）の表。tools/java-data.py で作る（手で直さない）。
+元:
+- Mojang の server.jar 26.3（パケットの番号・レジストリ・タグ・ブロックの状態の並び）。クラスと data/ をデータとして読んだだけ（動かしていない）。
+- GeyserMC/mappings（MIT）: blocks.nbt（Java の状態 → 統合版の状態）・items.json・biomes.json。
+- GeyserMC/Geyser（MIT）: VanillaEntities.java・BedrockEntityDefinitions.java（エンティティの統合版の名前）。
+- PrismarineJS/minecraft-data（MIT）の 26.3 PR #1345: エンティティの metadata の並び・ブロックの光の値・アイテムの重なる数。
