@@ -210,6 +210,7 @@ fn main() -> std::io::Result<()> {
     // 設定は KARO_ROOT（既定はカレントフォルダ）の server.properties など（BDS と同じ）
     let root = std::path::PathBuf::from(std::env::var("KARO_ROOT").unwrap_or_else(|_| ".".into()));
     let config = karo_server::config::Config::load(&root)?;
+    resolve_world(&root, &config);
     // 待ち受け: 環境変数（KARO_PORT・KARO_UDP_PORT・KARO_PUBLIC_IP）があればそれ、無ければ server.properties（server-port・server-udp-ports）
     let (prop_port, prop_udp, prop_ip) = config.listen_from_props();
     let port: u16 = std::env::var("KARO_PORT").ok().and_then(|p| p.parse().ok()).or(prop_port).unwrap_or(39140);
@@ -247,9 +248,10 @@ fn main() -> std::io::Result<()> {
     karo_server::game::perf::mem_mark("アドオンの表");
     let mut shared = Shared::new(verifier, config);
     karo_server::game::perf::mem_mark("Shared（ブロック・アイテムの表）");
-    // KARO_WORLD=<KWF のフォルダ> で本物の地形を配る。無ければ平らな地面。
+    // ワールド（KARO_WORLD。resolve_world が決めて入れる）。KARO_WORLD=none のときだけ平らな地面。
     if let Ok(w) = std::env::var("KARO_WORLD") {
-        shared.use_world(std::path::Path::new(&w)).expect("KARO_WORLD を開けない");
+        let wp = std::path::Path::new(&w);
+        shared.use_world(wp).expect("KARO_WORLD を開けない");
         shared.packs = karo_server::game::packs::Packs::load(&root, Some(std::path::Path::new(&w)), shared.config.props.get("texturepack-required").map(|v| v == "true").unwrap_or(false));
         karo_server::game::perf::mem_mark("ワールド・RP");
     }
@@ -1074,4 +1076,83 @@ fn save_world(shared: &Shared) {
     }
     // チャンクを書けたあとで、取り込んだ BDS の絵画の一覧を書く
     karo_server::game::mobs::hanging::flush_taken();
+}
+
+/// どのワールドを開くかを決めて、KARO_WORLD に入れる（ほかの所は KARO_WORLD を読む）。
+/// - KARO_WORLD=none: ワールドなし（平らな地面。試験用）
+/// - KARO_WORLD=<フォルダ>: そこ（今までどおり）
+/// - 無ければ BDS と同じく <KARO_ROOT>/worlds/<level-name>:
+///   - KWF なら（kwf.json がある）そのまま開く
+///   - BDS のワールドなら（db/ がある）初回だけ KWF に変えて、同じフォルダに置く（db/ は消さずに残す）
+///   - 無い・空なら、新しいワールドを作る（地形は出現地点のまわりから生成）
+fn resolve_world(root: &std::path::Path, config: &karo_server::config::Config) {
+    use karo_server::world::kwf;
+    let set = |p: &std::path::Path| unsafe { std::env::set_var("KARO_WORLD", p) };
+    let wp = match std::env::var("KARO_WORLD") {
+        Ok(v) if v == "none" => {
+            unsafe { std::env::remove_var("KARO_WORLD") };
+            return;
+        }
+        Ok(v) if !v.is_empty() => std::path::PathBuf::from(v),
+        _ => {
+            let name = config.props.get("level-name").cloned().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Bedrock level".into());
+            root.join("worlds").join(name)
+        }
+    };
+    let name = config.props.get("level-name").cloned().unwrap_or_else(|| "Bedrock level".into());
+    if kwf::is_world(&wp) {
+        set(&wp);
+        return;
+    }
+    if wp.join("db").is_dir() {
+        // BDS のワールド → KWF（karo-world import を使う。本体と同じフォルダにある）
+        eprintln!("BDS のワールドを KDS の形式（KWF）に変える: {}（初回だけ。db/ は残す）", wp.display());
+        let tmp = wp.join(".kds-import");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let exe = EXE.get().cloned().unwrap_or_default();
+        let tool = exe.parent().map(|d| d.join(if cfg!(windows) { "karo-world.exe" } else { "karo-world" })).unwrap_or_default();
+        let ok = std::process::Command::new(&tool).arg("import").arg(wp.join("db")).arg(&tmp).status().map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            panic!("ワールドを変えられない（{} import {} {}）。karo-world が本体と同じフォルダにあるか確かめる", tool.display(), wp.join("db").display(), tmp.display());
+        }
+        // 出来たもの（kwf.json・globals.kwg・region/ など）を、ワールドのフォルダへ移す。level.dat は元のものを使う
+        let mut moved = vec![];
+        for e in std::fs::read_dir(&tmp).expect("変えたワールドを読めない").flatten() {
+            let n = e.file_name();
+            if n == "level.dat" {
+                continue;
+            }
+            let to = wp.join(&n);
+            if to.exists() {
+                panic!("{} がもうあるので、変えたワールドを置けない（{} に残してある）", to.display(), tmp.display());
+            }
+            moved.push(n);
+        }
+        // kwf.json を最後に置く（途中で止まっても、次の起動でやり直せる）
+        moved.sort_by_key(|n| n == "kwf.json");
+        for n in moved {
+            std::fs::rename(tmp.join(&n), wp.join(&n)).expect("変えたワールドを移せない");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        set(&wp);
+        return;
+    }
+    let empty = !wp.exists() || (wp.is_dir() && std::fs::read_dir(&wp).map(|mut d| d.next().is_none()).unwrap_or(false));
+    if !empty {
+        panic!("{} は KDS のワールドでも BDS のワールドでもない（kwf.json も db/ も無い）", wp.display());
+    }
+    let seed = if config.props.get("level-seed").is_some_and(|s| !s.trim().is_empty()) {
+        config.level_seed
+    } else {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        (t.as_nanos() as i64 ^ ((std::process::id() as i64) << 32)) as i32 as i64
+    };
+    if let Some(p) = wp.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    match kwf::create_new(&wp, &name, seed, config.gamemode, config.difficulty) {
+        Ok(()) => eprintln!("新しいワールドを作った: {}（{name}・シード {seed}）", wp.display()),
+        Err(e) => panic!("新しいワールドを作れない（{}）: {e}", wp.display()),
+    }
+    set(&wp);
 }

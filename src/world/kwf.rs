@@ -631,3 +631,36 @@ impl RegionSnap {
         super::leveldb::write_synced(path, &out)
     }
 }
+
+/// 新しい空のワールド（KWF）を作る（BDS がワールドの無いときに新しく作るのと同じ）。
+/// チャンクは入れない（出現地点のまわりから地形生成が作る）。level.dat には名前・シード・ゲームモード・難しさだけを書く
+/// （出現地点は書かない: BDS と同じく気候で選ぶ）。途中で失敗しても半端なフォルダを残さないよう、脇で作ってから名前を付け替える。
+pub fn create_new(root: &Path, level_name: &str, seed: i64, game_type: i32, difficulty: i32) -> io::Result<()> {
+    use crate::proto::nbt::{Compound, Enc, Value};
+    let tmp = root.with_extension("kwf-new");
+    let _ = fs::remove_dir_all(&tmp);
+    let w = ImportWriter::create(&tmp)?;
+    w.finish(&serde_json::json!({ "format": "kwf", "version": 1, "chunks": 0, "globals": 0, "records": 0, "raw_subchunks": 0, "source": "new" }))?;
+    let c = Compound::new()
+        .with("LevelName", Value::String(level_name.to_string()))
+        .with("RandomSeed", Value::Long(seed))
+        .with("GameType", Value::Int(game_type))
+        .with("Difficulty", Value::Int(difficulty))
+        .with("StorageVersion", Value::Int(10));
+    let body = crate::proto::nbt::to_bytes(Enc::LittleEndian, &c);
+    let mut ld = Vec::with_capacity(body.len() + 8);
+    ld.extend_from_slice(&10i32.to_le_bytes());
+    ld.extend_from_slice(&(body.len() as i32).to_le_bytes());
+    ld.extend_from_slice(&body);
+    super::leveldb::write_synced(&tmp.join("level.dat"), &ld)?;
+    // 空のフォルダが置いてあればそれを外す（中身があるなら触らない）
+    if root.is_dir() && fs::read_dir(root)?.next().is_none() {
+        fs::remove_dir(root)?;
+    }
+    fs::rename(&tmp, root)
+}
+
+/// そのフォルダが KWF のワールドか（kwf.json がある）
+pub fn is_world(root: &Path) -> bool {
+    root.join("kwf.json").is_file()
+}

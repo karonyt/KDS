@@ -4,7 +4,7 @@
 Java の人へ送る文の translate のキーが Java に無いと、キーがそのまま出る（entity.zombie.name・death.attack.sweetBerry など）。
 その分だけはサーバーで文字に直して送る（src/java/lang.rs）。
 
-使い方: tools/java-lang.py <BDS の resource_packs/vanilla/texts>
+使い方: tools/java-lang.py <BDS の resource_packs/vanilla/texts> [出力（既定 data/java/26.3/bedrock_lang.tsv.gz）]
 表: キー \\t 英語 \\t 日本語（ゲームの中で出る系統だけ。画面の設定などは入れない）
 """
 import gzip
@@ -35,7 +35,7 @@ def main():
     # 12/7: 全部のキーを入れる（Java にあるキーでも、引数の "%キー" は文字に直すしかない。
     # 例 %createWorldScreen.gameMode.creative がそのまま出た）。文の言い回しも統合版と同じになる
     rows = [f"{k}\t{en[k]}\t{ja.get(k, '')}" for k in sorted(en)]
-    out = 'data/java/26.3/bedrock_lang.tsv.gz'
+    out = sys.argv[2] if len(sys.argv) > 2 else 'data/java/26.3/bedrock_lang.tsv.gz'
     with gzip.open(out, 'wb', 9) as f:
         f.write(('\n'.join(rows) + '\n').encode())
     print(f'{out}: {len(rows)} 件')

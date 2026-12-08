@@ -140,6 +140,11 @@ func pickTest(conn *minecraft.Conn, gd minecraft.GameData, cmd func(string)) {
 	cmd(fmt.Sprintf("/fill %d %d %d %d %d %d stone", bx-3, by-1, bz-3, bx+3, by-1, bz+3))
 	cmd(fmt.Sprintf("/fill %d %d %d %d %d %d air", bx-3, by, bz-3, bx+3, by+3, bz+3))
 	wait(1500)
+	if os.Getenv("KARO_PICK_AIR_FIRST") != "" {
+		// 全ブロック走査用: 石の囲い（中は 5×5×5。水・溶岩が出ても外へ流れない）。立つ所は中
+		cmd(fmt.Sprintf("/fill %d %d %d %d %d %d stone hollow", bx-3, by-1, bz-3, bx+3, by+5, bz+3))
+		wait(500)
+	}
 	hold(0)
 	pw := 400
 	if v := os.Getenv("KARO_PICK_WAIT"); v != "" {
@@ -147,7 +152,22 @@ func pickTest(conn *minecraft.Conn, gd minecraft.GameData, cmd func(string)) {
 	}
 	pickBlock := func(label string, nbt bool) {
 		_ = conn.WritePacket(&packet.BlockPickRequest{Position: p, AddBlockNBT: nbt, HotBarSlot: 0})
-		wait(pw)
+		if os.Getenv("KARO_PICK_AIR_FIRST") != "" {
+			// 返事が来るまで待つ（遅い返事を次のブロックの物と取り違えない）。来なければ pw まで
+			for i := 0; i < pw/50; i++ {
+				at()
+				time.Sleep(50 * time.Millisecond)
+				mu.Lock()
+				n := len(got)
+				mu.Unlock()
+				if n > 0 {
+					wait(150)
+					break
+				}
+			}
+		} else {
+			wait(pw)
+		}
 		fmt.Printf("PICK B %s → %s\n", label, strings.Join(take(), " "))
 	}
 	// ブロック
@@ -157,6 +177,19 @@ func pickTest(conn *minecraft.Conn, gd minecraft.GameData, cmd func(string)) {
 			line = strings.TrimSpace(line)
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
+			}
+			if os.Getenv("KARO_PICK_AIR_FIRST") != "" {
+				// 置けなかったブロックが前のブロックの結果を引き継がないよう、先に空気にする（tools/build-all の全ブロック走査）
+				// 立て直す（位置・中身を空気に）。囲いの中なので、水が出ても流れ出ない
+				cmd(fmt.Sprintf("/tp @s %.2f %.2f %.2f", stand[0], stand[1]-1.62, stand[2]))
+				if os.Getenv("KARO_PICK_NO_CLEAR") == "" {
+					cmd(fmt.Sprintf("/fill %d %d %d %d %d %d air", bx-2, by, bz-2, bx+2, by+4, bz+2))
+				}
+				// 支え（上と東西南北に石）。ボタン・看板・壁の扇などが、置いた直後に落ちて何も返らなくなるのを防ぐ
+				for _, d := range [][3]int32{{0, 1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}} {
+					cmd(fmt.Sprintf("/setblock %d %d %d stone", bx+d[0], by+d[1], bz+d[2]))
+				}
+				wait(100)
 			}
 			cmd(fmt.Sprintf("/setblock %d %d %d %s", bx, by, bz, line))
 			cmd("/clear @s")
