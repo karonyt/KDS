@@ -183,8 +183,26 @@ def wait_log(log, marks, secs, proc=None):
             time.sleep(1)
 
 
+def free_port(start):
+    """UDP で port と port+1 の両方を受けられる番号を探す（Windows は Hyper-V などが番号の範囲を予約していることがある）"""
+    import socket
+    for p in list(range(start, start + 50)) + list(range(19140, 19190, 2)) + list(range(40100, 40150, 2)):
+        ok = True
+        for q, fam, host in ((p, socket.AF_INET, "0.0.0.0"), (p + 1, socket.AF_INET6, "::")):
+            try:
+                with socket.socket(fam, socket.SOCK_DGRAM) as so:
+                    so.bind((host, q))
+            except OSError:
+                if fam == socket.AF_INET:
+                    ok = False
+        if ok:
+            return p
+    die("BDS に使える UDP の番号が見つからない")
+
+
 def bds_session(bds, work, cap, out, port):
     """BDS を写して撮影用のパックを入れ、起こし、capture-bds で入って、撮れたら stop で止める（bds-session.sh と同じ）"""
+    port = free_port(port)
     shutil.rmtree(work, ignore_errors=True)
     skip = {"worlds", "development_behavior_packs", "development_resource_packs", "bds.lock", "allowlist.json", "bds.log"}
     shutil.copytree(bds, work, ignore=lambda d, names: [n for n in names if d == bds and n in skip])
@@ -215,6 +233,9 @@ def bds_session(bds, work, cap, out, port):
         try:
             wait_log(log, ["Server started"], 300, p)
             print(f"BDS 起動（ポート {port}）", flush=True)
+            for l in open(log, encoding="utf-8", errors="replace").read().splitlines():
+                if "port" in l.lower() or "ipv4" in l.lower():
+                    print("  BDS: " + l.strip(), flush=True)
             clog = os.path.join(out, "capture.log")
             for i in range(3):
                 # 「Server started」のあと、受け付けられるまで少しかかることがある（Windows）。3 回まで試し直す
