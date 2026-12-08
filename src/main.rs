@@ -206,10 +206,14 @@ fn main() -> std::io::Result<()> {
     // Windows: Ctrl-C・Ctrl-Break・コンソールを閉じる、で保存して終わる（入れ替えは無い）
     #[cfg(windows)]
     karo_server::os::on_ctrl(|| STOP.store(true, std::sync::atomic::Ordering::SeqCst));
-    let echo = std::env::var("KARO_ECHO").is_ok();
     // 設定は KARO_ROOT（既定はカレントフォルダ）の server.properties など（BDS と同じ）
     let root = std::path::PathBuf::from(std::env::var("KARO_ROOT").unwrap_or_else(|_| ".".into()));
     let config = karo_server::config::Config::load(&root)?;
+    // server.properties に書いた KDS の設定（worldgen-threads=8 など）を環境変数として入れる。環境変数があればそちらが勝つ
+    for (k, env) in config.apply_env_from_props() {
+        eprintln!("設定: server.properties の {k} → {env}");
+    }
+    let echo = std::env::var("KARO_ECHO").is_ok();
     resolve_world(&root, &config);
     // 待ち受け: 環境変数（KARO_PORT・KARO_UDP_PORT・KARO_PUBLIC_IP）があればそれ、無ければ server.properties（server-port・server-udp-ports）
     let (prop_port, prop_udp, prop_ip) = config.listen_from_props();

@@ -253,6 +253,9 @@ BDS と同じファイルを読みます。主に効くもの:
 
 ### 環境変数（KDS だけの設定）
 
+下の設定は、どれも **server.properties にも書けます**。名前の `KARO_` を取って小文字にし、`_` を `-` にします（例: `KARO_WORLDGEN_THREADS=8` → `worldgen-threads=8`、`KARO_PUBLIC_IP` → `public-ip=…`）。両方あれば環境変数が勝ちます。`KARO_ROOT`（server.properties の場所）と `KARO_LOG_STYLE` だけは環境変数でしか決められません。
+
+
 よく使うもの:
 
 | 変数 | 既定 | 意味 |
@@ -269,7 +272,7 @@ BDS と同じファイルを読みます。主に効くもの:
 | `KARO_SUBCHUNK` | 1 | 0 でチャンクを要求方式（SubChunk）でなく、まとめて送る |
 | `KARO_CHUNK_CACHE_MB` | 128 | チャンクの読み込みの写しの上限 |
 | `KARO_WORLDGEN` | 1 | 0 で地形生成を止める（無いチャンクは空） |
-| `KARO_WORLDGEN_THREADS` | CPU の数−1 | 地形生成のスレッドの数（上限なし） |
+| `KARO_WORLDGEN_THREADS` | CPU の数−1 | 地形生成のスレッドの数（上限なし。0 か -1 で CPU を全部使う） |
 | `KARO_STRUCTURES` | 1 | 0 で構造物（村など）を作らない |
 | `KARO_TRUSTED_PROXY` | なし | 本当の接続元を教えてくれる中継の IP（`,` 区切り） |
 | `KARO_NET_PER_IP` | 有効 | 0 で IP ごとの接続の上限を使わない |

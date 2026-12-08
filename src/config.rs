@@ -338,3 +338,171 @@ mod tests {
         assert_eq!(seed_from("abc"), 96354);
     }
 }
+
+/// server.properties にも書ける KDS の設定（環境変数の名前）。書き方は KARO_ を取って小文字にし、_ を - にする
+/// （例: KARO_WORLDGEN_THREADS → worldgen-threads=8）。環境変数があればそちらが勝つ。
+/// KARO_ROOT（server.properties の場所）と KARO_LOG_STYLE（読む前にログを始める）は環境変数だけ（12/8 かろん「環境変数で設定する系も server.properties から」）。
+pub const ENV_KEYS: &[&str] = &[
+    "KARO_ADDON_CHUNKS",
+    "KARO_ADDON_OFF",
+    "KARO_ADDON_ROOT",
+    "KARO_ADDON_SHARED",
+    "KARO_ADDON_WORLD",
+    "KARO_ALLOW_ANON",
+    "KARO_BDS_ENHANCER",
+    "KARO_BEFORE_PROF",
+    "KARO_BIOME",
+    "KARO_BP_DIRS",
+    "KARO_CB_OPEN",
+    "KARO_CHUNK_CACHE_MB",
+    "KARO_CURE_TICKS",
+    "KARO_DEBUG",
+    "KARO_DIM",
+    "KARO_DRAGON_PERCH",
+    "KARO_DRAGON_STRAFE",
+    "KARO_DUMP_CRAFTING",
+    "KARO_DUMP_FULL",
+    "KARO_ECHO",
+    "KARO_ENH_ANY_XUID",
+    "KARO_EXPORT_PREPARE_ONLY",
+    "KARO_FEATURE_ORDER",
+    "KARO_GATE",
+    "KARO_GEYSER_API",
+    "KARO_GEYSER_WS",
+    "KARO_GOLEM_FLOWER",
+    "KARO_HASH_DUMP",
+    "KARO_HOP_STATS",
+    "KARO_IPV6",
+    "KARO_ITEM_CARRY",
+    "KARO_JAVA_AUDIT",
+    "KARO_JAVA_DEBUG",
+    "KARO_JAVA_DUMP",
+    "KARO_JAVA_FX_TABLE",
+    "KARO_JAVA_FX_TEXT",
+    "KARO_JAVA_OFFLINE",
+    "KARO_JAVA_PARTICLE_MODELS",
+    "KARO_JAVA_PORT",
+    "KARO_JAVA_PREFIX",
+    "KARO_JAVA_RP",
+    "KARO_JAVA_RP_URL",
+    "KARO_JAVA_SESSION_URL",
+    "KARO_JAVA_TRANSFER",
+    "KARO_JAVA_TRANSFER_PORT",
+    "KARO_LOOT_LOG",
+    "KARO_MEM_TRACE",
+    "KARO_MOB_STATS",
+    "KARO_NET_PER_IP",
+    "KARO_NEWMOB_FAST",
+    "KARO_OFFLINE",
+    "KARO_ONLY_PRESENT",
+    "KARO_PACK_DIRS",
+    "KARO_PACK_URL",
+    "KARO_PATROL_TICKS",
+    "KARO_PERF_STATS",
+    "KARO_PHANTOM_TICKS",
+    "KARO_PORT",
+    "KARO_PROTO_CACHE",
+    "KARO_PUBLIC_IP",
+    "KARO_RESTOCK_TICKS",
+    "KARO_RS_DEBUG",
+    "KARO_RS_STATS",
+    "KARO_SCRIPTS",
+    "KARO_SCRIPT_BLOCK_TICK",
+    "KARO_SCRIPT_CMDLOG",
+    "KARO_SCRIPT_HTTP",
+    "KARO_SCRIPT_HTTP_TO",
+    "KARO_SCRIPT_JS_DIR",
+    "KARO_SCRIPT_MISSING_DUMP",
+    "KARO_SCRIPT_NET_ALLOW",
+    "KARO_SCRIPT_PROF",
+    "KARO_SCRIPT_REPLACE",
+    "KARO_SCRIPT_SHARE",
+    "KARO_SCRIPT_STATS",
+    "KARO_SCRIPT_WS_MAX",
+    "KARO_SCRIPT_WS_TO",
+    "KARO_SCULK_DEBUG",
+    "KARO_SINCE_REST",
+    "KARO_SKINS",
+    "KARO_SKIN_CACHE",
+    "KARO_SKIN_TEST_XUIDS",
+    "KARO_SKIN_TEXTURE_HOSTS",
+    "KARO_SKIN_UPLOAD",
+    "KARO_SKIN_UPLOAD_UNVERIFIED",
+    "KARO_STRICT_CRAFT",
+    "KARO_STRUCTURES",
+    "KARO_SUBCHUNK",
+    "KARO_TEST_CRASH_IN_SAVE",
+    "KARO_TICK_STATS",
+    "KARO_TICK_TRACE",
+    "KARO_TRADER_FAST",
+    "KARO_TRADE_EXP",
+    "KARO_TRANSFER",
+    "KARO_TRUSTED_PROXY",
+    "KARO_UDP_PORT",
+    "KARO_VANILLA_DIR",
+    "KARO_VLIFE_FAST",
+    "KARO_WORLD",
+    "KARO_WORLDGEN",
+    "KARO_WORLDGEN_DATA",
+    "KARO_WORLDGEN_DIMS",
+    "KARO_WORLDGEN_THREADS",
+];
+
+/// KARO_WORLDGEN_THREADS → worldgen-threads
+pub fn prop_key_of(env: &str) -> String {
+    env.trim_start_matches("KARO_").to_ascii_lowercase().replace('_', "-")
+}
+
+impl Config {
+    /// server.properties に書いた KDS の設定を、環境変数として入れる（起動のはじめ、スレッドを作る前に呼ぶ）。
+    /// 環境変数が既にあれば変えない。返すのは入れたものの (キー, 環境変数)
+    pub fn apply_env_from_props(&self) -> Vec<(String, &'static str)> {
+        let mut done = vec![];
+        for &env in ENV_KEYS {
+            let key = prop_key_of(env);
+            let Some(v) = self.props.get(&key) else { continue };
+            if std::env::var_os(env).is_some() {
+                continue;
+            }
+            // SAFETY: main の最初（ほかのスレッドを起こす前）だけで呼ぶ
+            unsafe { std::env::set_var(env, v) };
+            done.push((key, env));
+        }
+        done
+    }
+}
+
+#[cfg(test)]
+mod env_keys_tests {
+    /// ソースで読んでいる KARO_ の名前が、全部 ENV_KEYS にあるか（足し忘れると server.properties から設定できない）
+    #[test]
+    fn all_env_listed() {
+        let mut missing = std::collections::BTreeSet::new();
+        let mut stack = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let Ok(t) = std::fs::read_to_string(&p) else { continue };
+                let b = t.as_bytes();
+                let mut i = 0;
+                while let Some(off) = t[i..].find("KARO_") {
+                    let s = i + off;
+                    let mut e = s + 5;
+                    while e < b.len() && (b[e].is_ascii_uppercase() || b[e].is_ascii_digit() || b[e] == b'_') {
+                        e += 1;
+                    }
+                    let name = &t[s..e];
+                    if name.len() > 5 && !name.ends_with('_') && name != "KARO_ROOT" && name != "KARO_LOG_STYLE" && !super::ENV_KEYS.contains(&name) {
+                        missing.insert(name.to_string());
+                    }
+                    i = e;
+                }
+            }
+        }
+        assert!(missing.is_empty(), "ENV_KEYS に無い: {missing:?}");
+    }
+}
