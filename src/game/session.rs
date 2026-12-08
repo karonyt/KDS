@@ -753,7 +753,8 @@ impl Session {
             }
             (State::Spawning | State::InGame, id::REQUEST_CHUNK_RADIUS) => {
                 let want = pk::read_request_chunk_radius(r)?;
-                self.chunk_radius = want.clamp(2, 16);
+                // BDS と同じく、頼まれた半径と server.properties の view-distance の小さいほう（前は 16 で頭打ちにしていた）
+                self.chunk_radius = want.clamp(2, shared.config.view_distance.max(2));
                 self.queue(pk::chunk_radius_updated(self.chunk_radius));
                 self.send_chunks(shared);
                 if self.state == State::Spawning && !self.spawn_sent {
