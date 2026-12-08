@@ -951,6 +951,11 @@ fn player_action(jp: &mut JP, s: &mut Session, shared: &Shared, a: i32, pos: [i3
                 jp.reload.insert((p[0] >> 4, p[2] >> 4));
             }
         }
+        4 | 5 if lock_of(s.inv.held()) != 0 => {
+            // ロックした物は捨てない（見た目を戻す）
+            s.events.push(Event::Equipment);
+            jp.inv_sent.fill(Some((-1, 0, 0)));
+        }
         4 | 5 => {
             let slot = s.inv.held_slot as usize;
             if let Some(mut h) = s.inv.held().cloned() {
@@ -966,6 +971,9 @@ fn player_action(jp: &mut JP, s: &mut Session, shared: &Shared, a: i32, pos: [i3
         6 => {
             super::input::release(&mut jp.inp, s, shared);
             crate::game::survival::release(s, shared, 0);
+        }
+        7 if lock_of(s.inv.held()) == 1 || lock_of(s.inv.get(Inv::Offhand, 0)) == 1 => {
+            jp.inv_sent.fill(Some((-1, 0, 0)));
         }
         7 => {
             let slot = s.inv.held_slot as usize;
@@ -1064,7 +1072,56 @@ fn put(s: &mut Session, at: (Inv, usize), st: Option<Stack>) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 物のロック（統合版の minecraft:item_lock）: 0 なし・1 スロットから動かせない・2 持ち物から出せない。
+/// 統合版はクライアントが守るが、Java のクライアントは知らないので、サーバーが断る（12/9 ロビーの Java で効いていなかった）
+fn lock_of(st: Option<&Stack>) -> u8 {
+    st.and_then(|s| s.nbt.as_ref()).and_then(|n| n.get("minecraft:item_lock")).map(|v| match v {
+        crate::proto::nbt::Value::Byte(b) => *b as u8,
+        crate::proto::nbt::Value::Int(i) => *i as u8,
+        _ => 0,
+    }).unwrap_or(0)
+}
+
+/// このクリックでロックした物が動くか（動くなら断る）
+fn click_breaks_lock(jp: &JP, s: &Session, win: i32, slot: i16, button: i8, mode: i32) -> bool {
+    let at = win_slot(jp, win, slot);
+    let here = at.and_then(|a| get(s, a));
+    let here_lock = lock_of(here.as_ref());
+    let cur_lock = lock_of(jp.cursor.as_ref());
+    let in_box = at.is_some_and(|a| a.0 == Inv::Opened);
+    // 捨てる（外へ・Q）
+    if (mode == 0 && slot == -999 && cur_lock != 0) || (mode == 4 && here_lock != 0) {
+        return true;
+    }
+    // スロットに固定した物は、その場から何をしても動かさない
+    if here_lock == 1 {
+        return true;
+    }
+    // 持ち物から出せない物を、箱の中へ置く・箱の中と入れ替える
+    if in_box && cur_lock == 2 {
+        return true;
+    }
+    match mode {
+        // シフトクリック: 開いた箱があれば、持ち物の物は箱へ動く
+        1 => here_lock == 2 && jp.win.is_some() && !in_box,
+        // 数字キーでホットバーと入れ替え（button はホットバーの番号。40 は左手）
+        2 => {
+            let hb = if button == 40 { s.inv.get(Inv::Offhand, 0) } else { s.inv.get(Inv::Main, button.clamp(0, 8) as usize) };
+            let l = lock_of(hb);
+            l == 1 || (l == 2 && in_box) || (here_lock == 2 && in_box)
+        }
+        // ダブルクリックで集める: 固定した物も集めてしまうので、同じ種類に固定した物があれば断る
+        6 => jp.cursor.as_ref().is_some_and(|c| (0..36).any(|i| s.inv.get(Inv::Main, i).is_some_and(|x| x.same_kind(c) && lock_of(Some(x)) == 1))),
+        _ => false,
+    }
+}
+
 fn click(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaData, win: i32, slot: i16, button: i8, mode: i32) {
+    if click_breaks_lock(jp, s, win, slot, button, mode) {
+        // 断った: クライアントの見た目を元に戻す
+        send_window_content(jp, s, shared, data);
+        return;
+    }
     let t = &shared.tables;
     let max = |st: &Stack| t.max_count(st.id).max(1);
     let at = win_slot(jp, win, slot);
