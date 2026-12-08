@@ -238,7 +238,8 @@ pub fn decode_chunk(b: &[u8]) -> io::Result<(ChunkPos, Chunk)> {
 }
 
 fn tempfile_placeholder() -> io::Result<File> {
-    File::open("/dev/null")
+    // 中身の無いリージョンは読まない（locs が全部 0）。開ければ何でもよい: Linux は /dev/null、Windows は NUL
+    File::open(if cfg!(windows) { "NUL" } else { "/dev/null" })
 }
 
 pub fn region_path(root: &Path, dim: i32, rx: i32, rz: i32) -> PathBuf {
