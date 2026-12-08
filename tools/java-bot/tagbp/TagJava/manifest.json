@@ -1,0 +1,6 @@
+{
+  "format_version": 2,
+  "header": { "name": "TagJava", "description": "java bridge head title probe (tools/java-bot/looks.js title)", "uuid": "3f0c6a51-8b2d-4c7e-9a14-5e2d7b9c0a61", "version": [1, 0, 0], "min_engine_version": [1, 21, 120] },
+  "modules": [ { "type": "script", "language": "javascript", "uuid": "3f0c6a51-8b2d-4c7e-9a14-5e2d7b9c0a62", "version": [1, 0, 0], "entry": "scripts/main.js" } ],
+  "dependencies": [ { "module_name": "@minecraft/server", "version": "2.0.0" } ]
+}

@@ -1,0 +1,269 @@
+//! アイテムをブロックに使う: バケツ（汲む・置く・水を含むブロックへ）・ガラス瓶（水を汲んで水入り瓶）と骨粉（dragonfly の item/bucket.go・bone_meal と各ブロックの BoneMeal）。
+//! src/game/blocks の use_on から、置くブロックを探す前に呼ぶ。
+
+use super::kind::Liq;
+use super::{liquid, Queue, Tk};
+use crate::game::blocks::place::side;
+use crate::game::entities::Entities;
+use crate::game::inventory as inv;
+use crate::game::items::{Rng, Stack};
+use crate::game::players::Outbox;
+use crate::game::session::{Session, Shared};
+use crate::nethernet::server::ConnId;
+use std::collections::HashMap;
+
+/// 使えたら true（置く処理へは進まない）。
+#[allow(clippy::too_many_arguments)]
+pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, pos: [i32; 3], face: u8, held: &Stack, slot: Option<u8>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) -> bool {
+    let Some(w) = shared.world() else { return false };
+    let item = shared.tables.name(held.id).to_string();
+    let item = item.strip_prefix("minecraft:").unwrap_or(&item);
+    if !matches!(item, "bone_meal" | "bucket" | "water_bucket" | "lava_bucket" | "flint_and_steel" | "fire_charge" | "ender_eye" | "glass_bottle") {
+        return false;
+    }
+    let me = &sessions[&id];
+    if !crate::game::players::may_edit(me, shared, pos) && !crate::game::players::may_edit(me, shared, side(pos, face)) {
+        return false;
+    }
+    let mut q = Queue::default();
+    let tick = me.tick;
+    let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut q, tick);
+    let mut new_item: Option<&str> = None;
+    let used = match item {
+        "bone_meal" => super::grow::bone_meal(&mut tk, pos),
+        "ender_eye" => fill_end_frame(&mut tk, pos),
+        "flint_and_steel" | "fire_charge" => {
+            use crate::game::blocks::state::{self, V};
+            let r = tk.get(pos);
+            let n = state::name(&shared.blocks, r).strip_prefix("minecraft:").unwrap_or("").to_string();
+            // tntexplodes が false なら TNT に火はつかない（何も起きない）
+            if n == "tnt" && !crate::game::mobs::tnt::ignites(shared) {
+                return false;
+            }
+            if n == "tnt" {
+                // TNT に火をつける（ブロックを消して、火のついた TNT を出す）
+                let air = tk.air();
+                tk.set(pos, air);
+                let fuse = crate::game::mobs::tnt::FUSE;
+                crate::game::mobs::tnt::spawn_at_block(&mut tk.ents.mobs, shared, tk.sessions, tk.out, tk.rng, pos, fuse);
+            }
+            let lit = if n == "tnt" {
+                Some(tk.air())
+            } else if n == "candle" || n.ends_with("_candle") || n.ends_with("candle_cake") {
+                Some(state::set(&shared.blocks, r, &[("lit", V::B(true))]))
+            } else if n == "campfire" || n == "soul_campfire" {
+                Some(state::set(&shared.blocks, r, &[("extinguished", V::B(false))]))
+            } else {
+                None
+            };
+            let done = match lit {
+                Some(nr) if nr != r => {
+                    tk.set(pos, nr);
+                    true
+                }
+                Some(_) => false,
+                None if light_portal(&mut tk, side(pos, face)) => true,
+                None => {
+                    let to = side(pos, face);
+                    let before = tk.get(to);
+                    super::nature::start_fire(&mut tk, to);
+                    tk.get(to) != before
+                }
+            };
+            if done {
+                tk.sound(if item == "fire_charge" { "mob.ghast.fireball" } else { "fire.ignite" }, pos);
+            }
+            done
+        }
+        "glass_bottle" => {
+            // 水（源でも流れでも）に向けると水入り瓶（potion の 0）。水は減らない（BDS・Java と同じ）
+            let water = [pos, side(pos, face)].into_iter().find(|&p| { let r = tk.get(p); tk.k.liq(r).is_some_and(|l| l.0 == Liq::Water) });
+            match water {
+                Some(p) => {
+                    tk.sound("bottle.fill", p);
+                    new_item = Some("potion");
+                    true
+                }
+                None => false,
+            }
+        }
+        "bucket" => {
+            let mut got = None;
+            for p in [pos, side(pos, face)] {
+                if let Some(t) = liquid::take_source(&mut tk, p) {
+                    got = Some((t, p));
+                    break;
+                }
+            }
+            match got {
+                Some((t, p)) => {
+                    tk.sound(if t == Liq::Water { "bucket.fill.water" } else { "bucket.fill.lava" }, p);
+                    new_item = Some(if t == Liq::Water { "water_bucket" } else { "lava_bucket" });
+                    true
+                }
+                None => false,
+            }
+        }
+        _ => {
+            let t = if item == "water_bucket" { Liq::Water } else { Liq::Lava };
+            let a = tk.get(pos);
+            let i = tk.info(a);
+            let at_pos = a == tk.air() || tk.k.liq(a).is_some() || i.replaceable || (i.disp > 0 && liquid::can_displace(i, t, 8, false));
+            let target = if at_pos { pos } else { side(pos, face) };
+            if liquid::place_source(&mut tk, target, t) {
+                tk.sound(if t == Liq::Water { "bucket.empty.water" } else { "bucket.empty.lava" }, target);
+                new_item = Some("bucket");
+                true
+            } else {
+                false
+            }
+        }
+    };
+    tk.flush();
+    drop(tk);
+    if !used {
+        return false;
+    }
+    // サバイバル: 骨粉を 1 つ減らす・バケツを入れ替える・火打石は耐久を減らす
+    let Some(slot) = slot else { return true };
+    if item == "flint_and_steel" {
+        // 耐久を 1 減らす（火打石は道具の種類が無いので wear_held では減らない。耐久力のエンチャントも見る）
+        let s = sessions.get_mut(&id).unwrap();
+        if s.game_mode != 1 {
+            let dur = shared.tables.info(held.id).map(|i| i.durability).unwrap_or(0);
+            if let Some(cur) = s.inv.main[slot as usize].clone().filter(|c| c.id == held.id && dur > 0) {
+                let next = crate::game::survival::damage_stack(cur, 1, dur);
+                if next.is_none() {
+                    let p = s.position;
+                    out.broadcast(sessions, &crate::game::mobs::mob_sound("break", p, "minecraft:player"), None);
+                }
+                let s = sessions.get_mut(&id).unwrap();
+                s.inv.set(inv::Inv::Main, slot as usize, next);
+                let sl = s.inv.main[slot as usize].clone();
+                out.push(id, inv::inventory_slot(0, slot as u32, &sl, &shared.tables));
+            }
+        }
+        return true;
+    }
+    let t = &shared.tables;
+    let s = sessions.get_mut(&id).unwrap();
+    let cur = s.inv.main[slot as usize].clone();
+    let Some(mut cur) = cur else { return true };
+    let make = |n: &str| t.by_name(&format!("minecraft:{n}")).map(|info| Stack { id: info.id, meta: 0, count: 1, block_rid: t.item_block(&format!("minecraft:{n}"), 0), nbt: None, stack_id: 0 });
+    match new_item.and_then(make) {
+        Some(ni) if cur.count <= 1 => {
+            s.inv.set(inv::Inv::Main, slot as usize, Some(ni));
+        }
+        other => {
+            cur.count -= 1;
+            s.inv.set(inv::Inv::Main, slot as usize, (cur.count > 0).then_some(cur));
+            if let Some(ni) = other {
+                let (left, touched) = s.inv.add(ni, t);
+                for i in touched {
+                    let sl = s.inv.main[i].clone();
+                    out.push(id, inv::inventory_slot(0, i as u32, &sl, t));
+                }
+                if let Some(l) = left {
+                    let pos = s.position;
+                    ents.spawn_item(shared, sessions, out, l, [pos[0], pos[1] - 1.0, pos[2]], [0.0, 0.1, 0.0], 40);
+                }
+            }
+        }
+    }
+    let s = sessions.get_mut(&id).unwrap();
+    let sl = s.inv.main[slot as usize].clone();
+    out.push(id, inv::inventory_slot(0, slot as u32, &sl, t));
+    true
+}
+
+/// 黒曜石の枠（中 2〜21 × 3〜21）の中なら、ネザーゲートで埋める（BDS と同じ大きさ）。
+fn light_portal(tk: &mut Tk, p: [i32; 3]) -> bool {
+    use crate::game::blocks::state::{self, V};
+    let obs = |tk: &mut Tk, q: [i32; 3]| state::name(&tk.sh.blocks, tk.get(q)) == "minecraft:obsidian";
+    let empty = |tk: &mut Tk, q: [i32; 3]| {
+        let r = tk.get(q);
+        r == tk.air() || state::name(&tk.sh.blocks, r) == "minecraft:fire"
+    };
+    if !empty(tk, p) {
+        return false;
+    }
+    for (axis, d) in [("x", [1, 0, 0]), ("z", [0, 0, 1])] {
+        let at = |q: [i32; 3], k: i32, h: i32| [q[0] + d[0] * k, q[1] + h, q[2] + d[2] * k];
+        // 下の枠まで降りる
+        let mut b = p;
+        let mut n = 0;
+        while empty(tk, [b[0], b[1] - 1, b[2]]) && n < 21 {
+            b[1] -= 1;
+            n += 1;
+        }
+        if !obs(tk, [b[0], b[1] - 1, b[2]]) {
+            continue;
+        }
+        // 左の端まで
+        let mut k0 = 0;
+        while k0 > -21 && empty(tk, at(b, k0 - 1, 0)) && obs(tk, at(b, k0 - 1, -1)) {
+            k0 -= 1;
+        }
+        if !obs(tk, at(b, k0 - 1, 0)) {
+            continue;
+        }
+        let mut w = 1;
+        while w < 22 && empty(tk, at(b, k0 + w, 0)) && obs(tk, at(b, k0 + w, -1)) {
+            w += 1;
+        }
+        if !(2..=21).contains(&w) || !obs(tk, at(b, k0 + w, 0)) {
+            continue;
+        }
+        // 高さ: 両側が黒曜石で中が空の段を数える
+        let mut h = 0;
+        'up: while h < 22 {
+            if !obs(tk, at(b, k0 - 1, h)) || !obs(tk, at(b, k0 + w, h)) {
+                break;
+            }
+            for k in 0..w {
+                if !empty(tk, at(b, k0 + k, h)) {
+                    break 'up;
+                }
+            }
+            h += 1;
+        }
+        if !(3..=21).contains(&h) || !(0..w).all(|k| obs(tk, at(b, k0 + k, h))) {
+            continue;
+        }
+        let Some(portal) = state::of(&tk.sh.blocks, "minecraft:portal", &[("portal_axis", V::S(axis))]) else { return false };
+        for y in 0..h {
+            for k in 0..w {
+                tk.set(at(b, k0 + k, y), portal);
+            }
+        }
+        tk.sound("portal.trigger", p);
+        return true;
+    }
+    false
+}
+
+/// エンダーアイをエンドポータルの枠へ入れる。12 個そろったら中の 3×3 をエンドポータルにする（src/game/dimension.rs）。
+fn fill_end_frame(tk: &mut Tk, p: [i32; 3]) -> bool {
+    use crate::game::blocks::state::{self, V};
+    let sh = tk.sh;
+    let blocks = &sh.blocks;
+    let r = tk.get(p);
+    if state::name(blocks, r) != "minecraft:end_portal_frame" || state::get_b(blocks, r, "end_portal_eye_bit") {
+        return false;
+    }
+    tk.set(p, state::set(blocks, r, &[("end_portal_eye_bit", V::B(true))]));
+    tk.sound("block.end_portal_frame.fill", p);
+    let mut get = |q: [i32; 3]| {
+        let b = tk.get(q);
+        (state::name(blocks, b) == "minecraft:end_portal_frame", state::get_b(blocks, b, "end_portal_eye_bit"))
+    };
+    if let Some(inside) = crate::game::dimension::end_ring(&mut get, p) {
+        if let Some(ep) = state::of(blocks, "minecraft:end_portal", &[]) {
+            for q in inside {
+                tk.set(q, ep);
+            }
+            tk.sound("block.end_portal.spawn", p);
+        }
+    }
+    true
+}

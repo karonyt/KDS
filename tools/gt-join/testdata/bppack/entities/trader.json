@@ -1,0 +1,4 @@
+{"format_version":"1.21.40","minecraft:entity":{"description":{"identifier":"t:trader","is_spawnable":false,"is_summonable":true},
+ "components":{"minecraft:health":{"value":20,"max":20},"minecraft:type_family":{"family":["trader","mob"]},"minecraft:collision_box":{"width":0.6,"height":1.8},
+  "minecraft:physics":{},"minecraft:movement":{"value":0.0},"minecraft:persistent":{},"minecraft:behavior.trade_with_player":{"priority":1},
+  "minecraft:trade_table":{"display_name":"Tess","table":"trading/t_trade.json","new_screen":true,"persist_trades":true}}}}

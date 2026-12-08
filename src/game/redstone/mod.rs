@@ -1,0 +1,619 @@
+//! バニラのレッドストーン（統合版 BDS 1.26.66 に合わせる）。計算は engine.rs、部品の表は kind.rs、ピストンは engine/piston.rs。
+//!
+//! ここはサーバーとのつなぎ:
+//! - 変化を知る: world/watch.rs の rs_* が、ワールドへの書き込み（前と後のブロック）を全部ためる。
+//!   ここで「レッドストーンの部品が入っているチャンク」（サブチャンクの palette だけ見る・一度だけ）の変化と、
+//!   部品そのものの変化だけをエンジンへ渡す。部品の無いチャンクの fill などは読み捨てる。
+//! - 書く: 1 tick の書き込みをまとめて set_blocks（サブチャンクごとに 1 回詰め直す）、そのチャンクを持つ人へ UpdateBlock。
+//! - 動かすのは、プレイヤーから tick-distance（server.properties、既定 4 チャンク）以内のチャンクだけ。
+//! - 1 tick の仕事の上限（engine::MAX_WORK）を超えたら次へ回し、位置つきでログに出す（同じ所は 1 分に 1 回）。
+//! - 続きの予約（リピーター・ランプ・コンパレーターの強さ・火のついた TNT・日照センサー）は <ワールド>/redstone.txt
+//!   （ネザーは redstone_nether.txt、エンドは redstone_the_end.txt）に保存する。
+//! - コマンドブロックへは command_block::redstone_signal で知らせる（SIMPLE_POWER は false にする。次元ごと）。
+//! - 次元ごと: エンジン・読んだ写し・変化の見張り（watch.rs）は次元ごとに持つ。部品の表は共通。
+//!   ネザー・エンドは、その次元に人がいなくて変化も届いていない tick は何もしない（重さ 0）。
+
+pub mod engine;
+pub mod kind;
+
+#[cfg(test)]
+mod tests;
+
+use super::blocks::place::Ctx as BCtx;
+use super::blocks::state;
+use super::entities::Entities;
+use super::items::Rng;
+use super::players::Outbox;
+use super::session::{Session, Shared, State};
+use crate::nethernet::server::ConnId;
+use crate::proto::nbt::{Compound, Value};
+use crate::proto::packets as pk;
+use crate::world::watch;
+use engine::{Engine, Fx, World};
+use kind::{Table, K, P};
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+
+/// 部品の表（全部の次元で共通）
+struct Tab {
+    t: Table,
+    /// レッドストーンの部品の状態（チャンクに入っているか見る）
+    relevant: HashSet<u32>,
+}
+
+static TAB: std::sync::OnceLock<Tab> = std::sync::OnceLock::new();
+
+fn tab(shared: &Shared) -> &'static Tab {
+    TAB.get_or_init(|| {
+        let t = Table::build(&shared.blocks, &shared.tables, shared.air);
+        let relevant: HashSet<u32> = t.relevant_rids().collect();
+        watch::rs_enable();
+        super::command_block::SIMPLE_POWER.store(false, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("レッドストーン: 部品の状態 {} 個", relevant.len());
+        Tab { t, relevant }
+    })
+}
+
+/// 次元ごとの状態
+struct Glue {
+    e: Engine,
+    /// チャンク → 部品が入っているか
+    chunks: HashMap<(i32, i32), bool>,
+    /// 上限を超えたログ（位置 → 次に出してよい tick）
+    logged: HashMap<P, u64>,
+    loaded_file: bool,
+    /// 計測（200 tick の合計と最大、µs）
+    time_sum: u64,
+    time_max: u64,
+    time_apply: u64,
+    last: u64,
+    /// 見た目を遅らせて送る線（送る tick, 位置）
+    late_send: Vec<(u64, P)>,
+    /// 読んだブロックの写し（tick をまたぐ）
+    cache: kind::Map<P, u32>,
+}
+
+static RS: LazyLock<[Mutex<Glue>; super::dim::SLOTS]> = LazyLock::new(|| {
+    std::array::from_fn(|_| Mutex::new(Glue { e: Engine::new(), chunks: HashMap::new(), logged: HashMap::new(), loaded_file: false, time_sum: 0, time_max: 0, time_apply: 0, last: 0, late_send: vec![], cache: Default::default() }))
+});
+
+/// 続きの予約のファイル名（次元ごと）
+fn save_name(d: i32) -> String {
+    match super::dim::idx(d) {
+        1 => "redstone_nether.txt".into(),
+        2 => "redstone_the_end.txt".into(),
+        0 => "redstone.txt".into(),
+        // 独自の次元は番号つき
+        _ => format!("redstone_{d}.txt"),
+    }
+}
+
+/// 1 tick のワールドの窓口（読んだ物の写し・書いた物をためる）
+struct Wd<'a> {
+    c: &'a BCtx<'a>,
+    cache: kind::Map<P, u32>,
+    writes: Vec<(P, u32)>,
+    /// 見た目を 2 tick 遅らせる位置
+    late: kind::Set<P>,
+    /// この tick にすぐ見せる値（遅らせる前に書いた値）
+    shown: kind::Map<P, u32>,
+    fx: Vec<Fx>,
+    active: &'a kind::Set<(i32, i32)>,
+}
+
+impl World for Wd<'_> {
+    fn get(&mut self, p: P) -> u32 {
+        if let Some(&r) = self.cache.get(&p) {
+            return r;
+        }
+        let r = self.c.get(p);
+        self.cache.insert(p, r);
+        r
+    }
+    fn set(&mut self, p: P, rid: u32) {
+        if !(-64..320).contains(&p[1]) {
+            return;
+        }
+        self.cache.insert(p, rid);
+        self.writes.push((p, rid));
+        self.late.remove(&p);
+        self.shown.insert(p, rid);
+    }
+    fn set_late(&mut self, p: P, rid: u32) {
+        if !(-64..320).contains(&p[1]) {
+            return;
+        }
+        self.cache.insert(p, rid);
+        self.writes.push((p, rid));
+        self.late.insert(p);
+    }
+    fn be(&mut self, p: P) -> Option<Compound> {
+        let s = self.c.shared;
+        self.c.w.block_entity(p, &s.blocks, s.fallback_block)
+    }
+    fn set_be(&mut self, p: P, be: Option<Compound>) {
+        let s = self.c.shared;
+        watch::rs_quiet(|| self.c.w.set_block_entity(p, be, &s.blocks, s.fallback_block));
+    }
+    fn active(&mut self, p: P) -> bool {
+        self.active.contains(&(p[0] >> 4, p[2] >> 4))
+    }
+    fn fx(&mut self, fx: Fx) {
+        self.fx.push(fx);
+    }
+    fn blocks(&self) -> &crate::data::Blocks {
+        &self.c.shared.blocks
+    }
+    fn max_stack(&self, name: &str) -> u8 {
+        self.c.shared.tables.by_name(name).map(|i| i.max_count).unwrap_or(64)
+    }
+    fn tnt_ignites(&self) -> bool {
+        super::mobs::tnt::ignites(self.c.shared)
+    }
+}
+
+impl Glue {
+    /// そのチャンクに部品が入っているか（一度だけ palette を見る）
+    fn chunk_has(&mut self, c: &BCtx, relevant: &HashSet<u32>, cx: i32, cz: i32) -> bool {
+        if let Some(&b) = self.chunks.get(&(cx, cz)) {
+            return b;
+        }
+        let s = c.shared;
+        let b = c.w.chunk_has_any(cx, cz, relevant, &s.blocks, s.fallback_block);
+        if self.chunks.len() > 100_000 {
+            self.chunks.clear();
+        }
+        self.chunks.insert((cx, cz), b);
+        b
+    }
+}
+
+/// 今の次元（dim::current）で、近くにプレイヤーがいるチャンク（tick-distance 以内）と /tickingarea（その次元）のチャンク
+pub(crate) fn active_chunks(sessions: &HashMap<ConnId, Session>, shared: &Shared) -> kind::Set<(i32, i32)> {
+    let r: i32 = shared.config.props.get("tick-distance").and_then(|v| v.parse().ok()).unwrap_or(4).clamp(2, 12);
+    let d = super::dim::current();
+    // 毎 tick 作る（人数 × 約 50 チャンク）ので速いハッシュで
+    let mut set: kind::Set<(i32, i32)> = Default::default();
+    for s in sessions.values() {
+        if s.state != State::InGame || s.dim != d {
+            continue;
+        }
+        let (cx, cz) = ((s.position[0].floor() as i32) >> 4, (s.position[2].floor() as i32) >> 4);
+        for dx in -r..=r {
+            for dz in -r..=r {
+                if dx * dx + dz * dz <= r * r + 1 {
+                    set.insert((cx + dx, cz + dz));
+                }
+            }
+        }
+    }
+    set.extend(shared.ws.ticking_in(d).iter().copied());
+    set
+}
+
+/// 毎 tick（main から）。次元ごと（ネザー・エンドは人がいるか変化が届いたときだけ）
+pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, now: u64) {
+    let tb = tab(shared);
+    for d in crate::game::dim::all() {
+        let _dim = super::dim::enter(d);
+        tick_dim(sessions, shared, out, ents, rng, now, tb, d);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, now: u64, tb: &'static Tab, d: i32) {
+    let Some(c) = BCtx::new(shared) else { return };
+    let started = std::time::Instant::now();
+    let mut guard = RS[super::dim::idx(d)].lock().unwrap();
+    let g = &mut *guard;
+    if now <= g.last {
+        return;
+    }
+    g.last = now;
+    if !g.loaded_file {
+        g.loaded_file = true;
+        if let Some(root) = shared.players_dir.parent() {
+            if let Ok(s) = std::fs::read_to_string(root.join(save_name(d))) {
+                g.e.load_text(&s, now);
+                eprintln!("レッドストーン: 続きの予約を読んだ（{}）", super::dim::name(d));
+            }
+        }
+    }
+    let changes = watch::rs_take(d);
+    // ネザー・エンド: 人がいなくて変化も無ければ何もしない（予約はその次元に人が来てから進む）
+    if d != 0 && changes.is_empty() && shared.ws.ticking_in(d).is_empty() && !sessions.values().any(|s| s.state == State::InGame && s.dim == d) {
+        return;
+    }
+    let active = active_chunks(sessions, shared);
+    let t = &tb.t;
+    let debug = std::env::var_os("KARO_RS_DEBUG").is_some();
+    // 読んだブロックの写しは tick をまたいで使う（ワールドのブロックの変化は全部 watch から届くので、届いた所だけ消す）
+    let mut cache = std::mem::take(&mut g.cache);
+    if changes.len() >= watch::RS_MAX_CHANGES || cache.len() > 200_000 {
+        cache.clear();
+    }
+    for (p, old, _) in &changes {
+        if *old != u32::MAX {
+            cache.remove(p);
+        }
+    }
+    {
+        let mut w = Wd { c: &c, cache, writes: vec![], late: Default::default(), shown: Default::default(), fx: vec![], active: &active };
+        // 1) 外からの変化
+        for (p, old, new) in changes {
+            crate::script::host::blockcomp::state_changed(d, p, old, new);
+            let near_rs = if old == u32::MAX {
+                true
+            } else if tb.relevant.contains(&new) || tb.relevant.contains(&old) {
+                g.chunks.insert((p[0] >> 4, p[2] >> 4), true);
+                true
+            } else {
+                // 2 マス以内に部品の入ったチャンクがあるか
+                let (x0, x1, z0, z1) = ((p[0] - 2) >> 4, (p[0] + 2) >> 4, (p[2] - 2) >> 4, (p[2] + 2) >> 4);
+                let mut any = false;
+                'o: for cx in x0..=x1 {
+                    for cz in z0..=z1 {
+                        if g.chunk_has(&c, &tb.relevant, cx, cz) {
+                            any = true;
+                            break 'o;
+                        }
+                    }
+                }
+                any
+            };
+            if near_rs {
+                let (o, n) = if old == u32::MAX { (0, 0) } else { (old, new) };
+                if debug {
+                    eprintln!("レッドストーン: tick {now} 外 {:?} {} {}", p, state::name(&shared.blocks, n), dbg_states(shared, n));
+                }
+                g.e.changed(t, &mut w, p, o, n, now);
+            }
+        }
+        // 日照センサーの入ったチャンクを読んだ
+        for (cx, cz) in watch::rs_take_loaded(d) {
+            for be in c.w.block_entities_in(cx, cz, &shared.blocks, shared.fallback_block) {
+                if be.str("id") == Some("DaylightDetector") {
+                    if let (Some(x), Some(y), Some(z)) = (be.int("x"), be.int("y"), be.int("z")) {
+                        g.e.daylight.insert([x as i32, y as i32, z as i32]);
+                    }
+                }
+            }
+        }
+        // 2) 感圧板（2 tick に 1 回、人・モブ・落ちている物の足もと）
+        if now % 2 == 0 {
+            let mut cells: kind::Map<P, (u32, u32)> = Default::default();
+            // cart = トロッコ（ディテクターレールはトロッコだけを数える）
+            let mut look = |w: &mut Wd, pos: [f32; 3], mob: bool, cart: bool| {
+                let b = [pos[0].floor() as i32, (pos[1] + 0.01).floor() as i32, pos[2].floor() as i32];
+                if !w.active(b) {
+                    return;
+                }
+                let k = t.kind(w.get(b));
+                if matches!(k, K::PressurePlate { kind: kind::Plate::Detector, .. }) && !cart {
+                    return;
+                }
+                if matches!(k, K::PressurePlate { .. }) {
+                    let e = cells.entry(b).or_insert((0, 0));
+                    if mob {
+                        e.0 += 1;
+                    } else {
+                        e.1 += 1;
+                    }
+                }
+            };
+            // この次元の人・モブ・落ちている物だけ
+            for s in sessions.values() {
+                if s.state == State::InGame && s.dim == d && !s.dead && s.game_mode != 6 {
+                    look(&mut w, [s.position[0], s.position[1] - 1.62, s.position[2]], true, false);
+                }
+            }
+            for m in ents.mobs.list.values() {
+                if m.dim == d {
+                    look(&mut w, m.pos, true, m.def().vehicle == Some(crate::game::mobs::defs::VehicleKind::Minecart));
+                }
+            }
+            for it in ents.items.values() {
+                if it.dim == d {
+                    look(&mut w, it.pos, false, false);
+                }
+            }
+            // スクリプトの pressurePlatePush（購読しているときだけ。強さが上がった板）
+            let ev = crate::script::events::wants(crate::script::events::k::PLATE);
+            let olds: Vec<(P, u8)> = if ev {
+                cells.keys().map(|&p| (p, if let K::PressurePlate { power, .. } = t.kind(w.get(p)) { power } else { 0 })).collect()
+            } else {
+                vec![]
+            };
+            g.e.plates_tick(t, &mut w, &cells);
+            for (p, old) in olds {
+                let r = w.get(p);
+                let K::PressurePlate { power, .. } = t.kind(r) else { continue };
+                if power <= old {
+                    continue;
+                }
+                let at = |pos: [f32; 3]| [pos[0].floor() as i32, (pos[1] + 0.01).floor() as i32, pos[2].floor() as i32] == p;
+                let src = sessions
+                    .values()
+                    .find(|s| s.state == State::InGame && s.dim == d && !s.dead && at([s.position[0], s.position[1] - 1.62, s.position[2]]))
+                    .map(crate::script::events::pdesc)
+                    .or_else(|| ents.mobs.list.values().find(|m| m.dim == d && at(m.pos)).map(crate::script::events::mdesc))
+                    .or_else(|| ents.items.iter().find(|(_, i)| i.dim == d && at(i.pos)).map(|(&r, _)| crate::script::events::target_desc(sessions, ents, r)))
+                    .unwrap_or(serde_json::Value::Null);
+                crate::script::events::plate_pushed(src, shared, d, p, r, old, power);
+            }
+        }
+        // 3) 予約と回路（この tick に動き出すピストンの入れ物は、先に画面を閉じて中身を書かせる）
+        let due = g.e.detach_due();
+        if !due.is_empty() {
+            super::blocks::piston_detach(sessions, shared, &due, out);
+        }
+        g.e.tick(t, &mut w, now);
+        // ScriptAPI の onRedstoneUpdate: 見てほしい位置の強さを量る（購読が無ければ空）
+        {
+            let watch: Vec<P> = crate::script::host::blockcomp::RS_WATCH.lock().map(|v| v.iter().filter(|x| x.0 == d).map(|x| x.1).collect()).unwrap_or_default();
+            if !watch.is_empty() {
+                let got: Vec<((i32, P), u8)> = watch.into_iter().map(|p| ((d, p), g.e.input_power(t, &mut w, p))).collect();
+                if let Ok(mut r) = crate::script::host::blockcomp::RS_POWER.lock() {
+                    r.extend(got);
+                }
+            }
+        }
+        // 4) 日照センサー（1 秒ごと）。ネザー・エンドには空の光が無いので、夜中（18000）として扱う
+        if now % 20 == 0 && !g.e.daylight.is_empty() {
+            let time = if d == 0 { shared.time.load(std::sync::atomic::Ordering::Relaxed) } else { 18000 };
+            g.e.daylight_tick(t, &mut w, time);
+        }
+        // 遅らせた見た目を送る
+        if !g.late_send.is_empty() {
+            let due: Vec<P> = g.late_send.iter().filter(|(at, _)| *at <= now).map(|(_, p)| *p).collect();
+            g.late_send.retain(|(at, _)| *at > now);
+            for p in due {
+                send_block(sessions, out, p, c.get(p));
+            }
+        }
+        let Wd { writes, fx, late, shown, cache, .. } = w;
+        g.cache = cache;
+        // 同じ tick に先に書いた値（BDS は先にこれを送り、キャパシタで戻った値を次の eval で送る）
+        for p in &late {
+            if let Some(&r) = shown.get(p) {
+                send_block(sessions, out, *p, r);
+                if debug {
+                    eprintln!("レッドストーン: tick {now} 書く {:?} {} {}", p, state::name(&shared.blocks, r), dbg_states(shared, r));
+                }
+            }
+        }
+        for (p, _) in &writes {
+            if late.contains(p) {
+                g.late_send.push((now + 2, *p));
+            }
+        }
+        let ta = std::time::Instant::now();
+        apply(&c, sessions, shared, out, ents, rng, writes, fx, now, &late);
+        g.time_apply += ta.elapsed().as_micros() as u64;
+    }
+    // 計測（KARO_RS_STATS があるとき、200 tick ごとに平均と最大）
+    let us = started.elapsed().as_micros() as u64;
+    g.time_sum += us;
+    g.time_max = g.time_max.max(us);
+    if now % 200 == 0 {
+        if std::env::var_os("KARO_RS_STATS").is_some() {
+            let s = &g.e.stats;
+            let dn = if d == 0 { String::new() } else { format!("（{}）", super::dim::name(d)) };
+            eprintln!("レッドストーン{dn}: 200 tick 平均 {} µs（うち書き込みと送信 {} µs）最大 {} µs（計算 {} 回・線 {}・キャパシタ {}・受け {}・書き込み {}・読み {}）", g.time_sum / 200, g.time_apply / 200, g.time_max, s.evals, s.wires, s.caps, s.cons, s.writes, s.reads);
+            g.e.stats = Default::default();
+        }
+        g.time_sum = 0;
+        g.time_max = 0;
+        g.time_apply = 0;
+    }
+    // 5) 上限を超えたログ（同じ所は 1 分に 1 回）
+    for (p, n) in std::mem::take(&mut g.e.overflow) {
+        let key = [p[0] >> 4, 0, p[2] >> 4];
+        if g.logged.get(&key).is_none_or(|&at| at <= now) {
+            g.logged.insert(key, now + 1200);
+            eprintln!("レッドストーン: 1 tick の上限 {} を超えた。{:?} ほか {n} か所を次の tick へ回した", engine::MAX_WORK, p);
+        }
+    }
+    if g.logged.len() > 10_000 {
+        g.logged.retain(|_, &mut at| at > now);
+    }
+}
+
+/// そのチャンクを持っている人へ UpdateBlock
+fn send_block(sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: P, r: u32) {
+    let pkt = pk::update_block(p, r);
+    let (cx, cz) = (p[0] >> 4, p[2] >> 4);
+    for (&id, s) in sessions.iter() {
+        if s.state == State::InGame && s.wants_chunk(cx, cz) {
+            out.push(id, pkt.clone());
+        }
+    }
+}
+
+/// 書き込みをワールドへ、知らせを全員へ
+#[allow(clippy::too_many_arguments)]
+fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, writes: Vec<(P, u32)>, fx: Vec<Fx>, now: u64, late: &kind::Set<P>) {
+    if !writes.is_empty() {
+        // 同じ位置は最後の値だけ
+        let mut last: HashMap<P, u32> = HashMap::with_capacity(writes.len());
+        let mut order = vec![];
+        for (p, r) in writes {
+            if last.insert(p, r).is_none() {
+                order.push(p);
+            }
+        }
+        let list: Vec<(P, u32)> = order.iter().map(|p| (*p, last[p])).collect();
+        if std::env::var_os("KARO_RS_DEBUG").is_some() {
+            for (p, r) in &list {
+                let at = if late.contains(p) { now + 2 } else { now };
+                eprintln!("レッドストーン: tick {at} 書く {:?} {} {}", p, state::name(&shared.blocks, *r), dbg_states(shared, *r));
+            }
+        }
+        watch::rs_quiet(|| c.w.set_blocks(&list, &shared.blocks, shared.air, shared.fallback_block));
+        for (p, r) in list {
+            if !late.contains(&p) {
+                send_block(sessions, out, p, r);
+            }
+        }
+    }
+    for f in fx {
+        match f {
+            Fx::Sound(name, p, data) => {
+                let pkt = if name == "fizz" || name.starts_with("piston.") { sound_corner(name, p, data) } else { super::blocks::sound(name, p, data) };
+                out.broadcast(sessions, &pkt, None);
+                crate::script::host::world1::redstone_sound(shared, super::dim::current(), name, p, data);
+            }
+            Fx::Be(p, be) => out.broadcast(sessions, &super::blocks::block_actor_data(p, &be), None),
+            // コマンドブロック（今の次元。12/7 からネザー・エンドも）
+            Fx::Cmd(p, on) => {
+                super::command_block::redstone_signal(p, on);
+                super::structure_block::redstone_signal(p, on);
+            }
+            Fx::Note(p, inst, pitch) => {
+                out.broadcast(sessions, &note_packet(p, inst, pitch), None);
+            }
+            Fx::Bell(p) => {
+                let rid = shared.world().and_then(|w| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(0);
+                super::mobs::bell::ring(sessions, shared, out, super::dim::current(), p, rid, 255);
+            }
+            Fx::Drop(p, r, be) => {
+                let (mut drops, _) = shared.tables.drops_for(r, None, rng);
+                if let Some(be) = be {
+                    // 中身を撒く・シュルカーボックスの中身や旗の模様をドロップへ
+                    super::blocks::piston_broken_be(sessions, shared, p, &be, &mut drops, out, ents, rng);
+                }
+                for st in drops {
+                    ents.spawn_item(shared, sessions, out, st, [p[0] as f32 + 0.5, p[1] as f32 + 0.3, p[2] as f32 + 0.5], [0.0, 0.1, 0.0], 10);
+                }
+            }
+            Fx::Unload(ps) => super::blocks::piston_detach(sessions, shared, &ps, out),
+            Fx::Attach(p) => super::blocks::piston_attach(shared, p),
+            Fx::Tnt(p) => {
+                // 火のついた TNT（動き・爆発は mobs/tnt.rs）。ブロックはエンジンが消してある
+                super::mobs::tnt::spawn_at_block(&mut ents.mobs, shared, sessions, out, rng, p, super::mobs::tnt::FUSE);
+            }
+            Fx::Explode(p) => {
+                // 前の版で保存した導火線（tnt の予約）だけがここへ来る。tntexplodes が false なら爆発しない
+                if !super::mobs::tnt::ignites(shared) {
+                    continue;
+                }
+                let mut mobs = std::mem::take(&mut ents.mobs);
+                let d = shared.body.difficulty();
+                let center = [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5];
+                mobs.boom_tnt = true;
+                super::mobs::explode(&mut mobs, shared, ents, sessions, out, rng, center, 4.0, shared.body.gamerules.bool("tntexplodes"), d, None);
+                mobs.boom_tnt = false;
+                ents.mobs = mobs;
+            }
+            Fx::Dispense(p, face, dropper) => dispense(c, sessions, shared, out, ents, rng, p, face, dropper),
+        }
+    }
+}
+
+/// 音符ブロック: 音（楽器 << 8 | 高さ）と BlockEvent（音符の粒）
+fn note_packet(p: P, inst: i32, pitch: i32) -> Vec<u8> {
+    crate::proto::packets::packet(123, |w| {
+        w.string("note").vec3([p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5]).vari32((inst << 8) | pitch).string(":").bool(false).bool(false).i64(-1).bool(false);
+    })
+}
+
+/// ディスペンサー・ドロッパー（ふるまいは blocks/dispense.rs）
+#[allow(clippy::too_many_arguments)]
+fn dispense(_c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, p: P, face: u8, dropper: bool) {
+    super::blocks::dispense::run(sessions, shared, out, ents, rng, p, face, dropper);
+}
+
+/// 右クリック（リピーターの遅延・コンパレーターのモード・日照センサーの反転・音符ブロックの高さ）。触ったら true。
+pub fn on_use(sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, p: P, rid: u32) -> Option<u32> {
+    let n = state::short(&shared.blocks, rid);
+    if !(n == "noteblock" || n.ends_with("_repeater") || n.ends_with("_comparator") || n.starts_with("daylight_detector")) {
+        return None;
+    }
+    let c = BCtx::new(shared)?;
+    if n == "noteblock" {
+        let mut be = c.w.block_entity(p, &shared.blocks, shared.fallback_block).unwrap_or_default();
+        let note = (be.int("note").unwrap_or(0) + 1) % 25;
+        be.insert("id", Value::String("Music".into()));
+        be.insert("note", Value::Byte(note as i8));
+        if be.get("powered").is_none() {
+            be.insert("powered", Value::Byte(0));
+        }
+        c.w.set_block_entity(p, Some(be), &shared.blocks, shared.fallback_block);
+        if c.get(kind::side(p, 1)) == shared.air {
+            let inst = engine::instrument(state::short(&shared.blocks, c.get(kind::side(p, 0))));
+            out.broadcast(sessions, &note_packet(p, inst, note as i32), None);
+            // 鳴った振動（アレイが好きになる・スカルクセンサー）
+            crate::game::mobs::sculk::vibrate(crate::game::dim::current(), [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], None, crate::game::mobs::sculk::VKind::Note);
+        }
+        return Some(rid);
+    }
+    let t = &tab(shared).t;
+    let mut guard = RS[super::dim::idx(super::dim::current())].lock().unwrap();
+    let g = &mut *guard;
+    let none: kind::Set<(i32, i32)> = Default::default();
+    let mut w = Wd { c: &c, cache: Default::default(), writes: vec![], late: Default::default(), shown: Default::default(), fx: vec![], active: &none };
+    let r = g.e.on_use(t, &mut w, p);
+    for f in std::mem::take(&mut w.fx) {
+        if let Fx::Sound(name, q, d) = f {
+            out.broadcast(sessions, &super::blocks::sound(name, q, d), None);
+        }
+    }
+    r
+}
+
+/// 音（位置はブロックの角。BDS のたいまつの焼き切れ fizz・ピストンの音）
+fn sound_corner(name: &str, p: P, data: i32) -> Vec<u8> {
+    pk::packet(123, |w| {
+        w.string(name).vec3([p[0] as f32, p[1] as f32, p[2] as f32]).vari32(data).string(":").bool(false).bool(false).i64(-1).bool(false);
+    })
+}
+
+/// 止める前: 動いているピストンを終わらせ、続きの予約を書く（次元ごと）
+pub fn flush_all(shared: &Shared) {
+    // 一度も動いていなければ書くものは無い
+    let Some(tb) = TAB.get() else { return };
+    for d in crate::game::dim::all() {
+        let _dim = super::dim::enter(d);
+        flush_dim(shared, tb, d);
+    }
+}
+
+fn flush_dim(shared: &Shared, tb: &Tab, d: i32) {
+    let Some(c) = BCtx::new(shared) else { return };
+    let mut guard = RS[super::dim::idx(d)].lock().unwrap();
+    let g = &mut *guard;
+    let none: kind::Set<(i32, i32)> = Default::default();
+    let mut w = Wd { c: &c, cache: Default::default(), writes: vec![], late: Default::default(), shown: Default::default(), fx: vec![], active: &none };
+    let s = g.e.save_text(&tb.t, &mut w);
+    let writes = std::mem::take(&mut w.writes);
+    if !writes.is_empty() {
+        watch::rs_quiet(|| c.w.set_blocks(&writes, &shared.blocks, shared.air, shared.fallback_block));
+    }
+    if let Some(root) = shared.players_dir.parent() {
+        let path = root.join(save_name(d));
+        if s.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else if let Err(e) = std::fs::write(&path, s) {
+            eprintln!("レッドストーン: {} に書けない: {e}", path.display());
+        }
+    }
+}
+
+/// 調べる用: 状態を 1 行に（redstone_signal=15 など、数と文字だけ）
+fn dbg_states(shared: &Shared, r: u32) -> String {
+    let Some(b) = shared.blocks.by_hash(r) else { return String::new() };
+    let mut v: Vec<String> = vec![];
+    for k in ["redstone_signal", "powered_bit", "open_bit", "output_lit_bit", "redstone_north", "redstone_east", "redstone_south", "redstone_west", "rail_data_bit"] {
+        if let Some(i) = b.states.int(k) {
+            v.push(format!("{k}={i}"));
+        } else if let Some(x) = b.states.str(k) {
+            v.push(format!("{k}={x}"));
+        }
+    }
+    v.join(",")
+}
+
+/// 計測用: 数
+pub fn stats() -> engine::Stats {
+    RS[0].lock().map(|g| g.e.stats.clone()).unwrap_or_default()
+}

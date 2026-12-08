@@ -1,0 +1,108 @@
+gamerule sendcommandfeedback true
+tp @s 0 150 0
+gamemode creative @s
+# Earth のアドオンが使う形
+scriptevent karoearth:ops_test hello world
+scriptevent karoearth:x
+scriptevent karoearth:x {"a":1}
+tickingarea add circle 1096 64 96 4 dungeon
+tickingarea add circle 1096 64 32 4 dungeon2
+tickingarea add 0 0 0 15 0 15 red_gate_preload true
+tickingarea remove dungeon
+tickingarea remove dungeon
+tickingarea remove red_gate_preload
+tickingarea remove dungeon2
+kill @e[type=minecraft:cow]
+summon cow 2 150 2
+kill @e[type=cow,r=10]
+fill 0 150 0 4 154 4 minecraft:stone_bricks
+fill 1 151 1 3 153 3 air
+setblock 2 155 2 minecraft:sea_lantern
+setblock 2 155 2 minecraft:lodestone
+fill 0 150 0 4 155 4 air
+give @s apple 64
+clear @s apple 0 10
+clear @s apple 0 1
+clear @s apple
+give @s diamond 3
+clear @s diamond 0 5
+recipe give @s *
+camerashake add @s 0.3 0.5 rotational
+camerashake add @s 1 1
+camerashake stop @s
+fog @s push minecraft:fog_hell f2
+fog @s remove f2
+titleraw @s actionbar {"rawtext":[{"text":"§aこんにちは"}]}
+titleraw @s title {"rawtext":[{"translate":"commands.give.success","with":["a","b","c"]}]}
+playsound random.levelup @s ~ ~ ~ 1 1
+playsound note.pling @a
+replaceitem entity @s slot.hotbar 0 stone 3
+replaceitem entity @s slot.armor.chest 0 diamond_chestplate
+replaceitem entity @s slot.weapon.offhand 0 shield
+weather clear 600
+weather rain
+weather clear
+time set 6000
+time set night
+time set sunrise
+time set midnight
+time set noon
+time query day
+loot give @s loot "entities/zombie"
+gamerule doimmediaterespawn true
+gamerule keepinventory true
+gamerule showcoordinates false
+gamerule naturalregeneration true
+gamerule dodaylightcycle false
+gamerule domobspawning true
+gamerule mobgriefing false
+gamerule pvp true
+gamerule falldamage true
+gamerule tntexplodes false
+gamerule commandblockoutput false
+gamerule spawnradius 0
+gamerule randomtickspeed 1
+gamerule
+execute as @a at @s run tp @s ~ ~ ~
+execute as @a[tag=nosuch] run say x
+execute as @a[scores={k=1..}] run say x
+execute as @s[name=Cmd] run say me
+execute at @s positioned ~ ~1 ~ if block ~ ~ ~ air run say a
+execute store result score @s k run say x
+execute in the_end run say end
+execute in nosuch run say x
+scoreboard objectives add k dummy
+scoreboard players set @s k 5
+execute as @a[scores={k=1..}] run say x
+execute if score @s k matches 1..10 run say yes
+execute if score @s k matches 6.. run say no
+execute unless score @s k matches 6.. run say un
+execute if score @s k > @s k run say gt
+execute if score @s k >= @s k run say ge
+scoreboard players operation @s k *= @s k
+scoreboard players operation @s k -= @s k
+scoreboard players operation @s k /= @s k
+scoreboard players get @s k
+tag @s add admin
+execute as @a[tag=admin] run say admin
+tag @s remove admin
+testfor @a[tag=admin]
+testfor @a
+spawnpoint
+spawnpoint @s ~ ~ ~
+setworldspawn
+setworldspawn ~ ~ ~
+xp 0 @s
+xp 100L
+xp -1000L @s
+effect @s night_vision infinite 0 true
+effect @s resistance 99999 4 true
+effect @s clear night_vision
+effect @s clear
+gamemode survival
+gamemode adventure @s
+gamemode spectator @s
+gamemode default @s
+gamemode 1
+gamemode c @s
+gamemode nosuch

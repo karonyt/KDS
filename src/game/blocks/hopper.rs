@@ -1,0 +1,844 @@
+//! ホッパー（ブロック）と、入れ物の出し入れの共通の道具（ドロッパー・ディスペンサー・クラフターも使う）。
+//!
+//! バニラ（統合版）と同じ動き:
+//! - 8 tick（レッドストーンの 4 tick）に 1 回、向いている入れ物へ 1 個渡し（下か横。かまどは上から材料・横から燃料）、
+//!   上の入れ物から 1 個取る（かまどはできた物だけ・醸造台は瓶だけ）。上が入れ物でなければ、上の 1 ブロックに落ちている物を吸う。
+//!   堆肥箱へは堆肥にできる物を入れ、できた骨粉を取る。上のチェスト付き/ホッパー付きトロッコから取り、前のトロッコへ渡す。
+//! - 信号が来ている間（toggle_bit）は止まる（toggle_bit はレッドストーンが書く）。
+//! - 開いている人がいる入れ物は、開いている側（BlockWorld の loaded）を直し、見ている人へ InventorySlot を送る。
+//!
+//! 軽さ（5000 個でも軽く）:
+//! - ワールドを探さない。ホッパーの位置をチャンクごとに覚える（地上のチャンクを読んだとき palette に hopper があれば一度だけ探す、
+//!   置く・壊す・/fill はワールドの変化の知らせ（world/watch.rs の hop_*）で足し引きする）。
+//! - 動かすのは「起きている」ホッパーだけ。何も動かせなかったホッパーは眠り、まわり（2 マス以内）のブロックか入れ物の中身が
+//!   変わったとき・上に物が落ちてきたとき・トロッコが来たときにだけ起きる。動かせたら 8 tick 後にもう一度。
+//! - 動かすのは、プレイヤーの近く（レッドストーンと同じ tick-distance）のチャンクだけ。遠いものは 1 秒ごとに見直す。
+//! - 次元ごと（地上・ネザー・エンド）に表を持つ。ネザー・エンドは人がいなくて変化も無い tick は何もしない。
+//! - 入れ物の記録は 1 tick にチャンクごと 1 回だけ読み、書くのも tick の終わりにまとめて 1 回（Acc）。
+
+use super::entity;
+use super::state::{self, V};
+use super::{flush_one, load, send_slots, unload_if_idle, BlockWorld, Ctx};
+use crate::game::entities::Entities;
+use crate::game::items::{Rng, Stack, Tables};
+use crate::game::players::Outbox;
+use crate::game::redstone::kind::{Map, Set};
+use crate::game::session::{Session, Shared};
+use crate::nethernet::server::ConnId;
+use crate::proto::nbt::{Compound, Value};
+use crate::world::watch;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+
+type P = [i32; 3];
+
+/// 動かした後の待ち（tick）
+pub const COOLDOWN: u64 = 8;
+/// 1 tick に動かすホッパーの上限（超えた分は次の tick へ）
+const MAX_PER_TICK: usize = 4096;
+
+fn side(p: P, f: u8) -> P {
+    super::place::side(p, f)
+}
+fn opp(f: u8) -> u8 {
+    super::place::opposite_face(f)
+}
+
+// ---- 入れ物の出し入れ ----
+
+/// 開いた入れ物（ラージチェストは 2 つをつなげて 54）
+pub struct Cont {
+    pub id: &'static str,
+    pub parts: Vec<P>,
+    pub items: Vec<Option<Stack>>,
+    /// BlockWorld に読み込まれている（開いている人がいる・かまどが燃えている）ときの鍵
+    key: Option<P>,
+    orig: Vec<Option<Stack>>,
+    /// クラフターの止めた場所（ビット）
+    pub disabled: u16,
+}
+
+impl Cont {
+    pub fn changed(&self) -> bool {
+        self.items != self.orig
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.iter().all(|x| x.as_ref().is_none_or(|s| s.is_empty()))
+    }
+}
+
+/// 1 回の処理の間の、入れ物の読み書き（チャンクごとに 1 回だけ読み、最後にまとめて書く）
+pub struct Acc<'a> {
+    pub c: &'a Ctx<'a>,
+    bes: Map<P, Compound>,
+    /// 読んだチャンクの生の並びと、位置 → 範囲（読むのは要るものだけ）
+    raw: Map<(i32, i32), (Vec<u8>, Map<P, std::ops::Range<usize>>)>,
+    dirty: Vec<P>,
+}
+
+/// クラフターの止めた場所（BDS の disabled_slots）
+pub fn crafter_disabled(be: &Compound) -> u16 {
+    be.int("disabled_slots").unwrap_or(0) as u16 & 0x1ff
+}
+
+fn static_id(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "Chest" => "Chest",
+        "Barrel" => "Barrel",
+        "Furnace" => "Furnace",
+        "BlastFurnace" => "BlastFurnace",
+        "Smoker" => "Smoker",
+        "Dispenser" => "Dispenser",
+        "Dropper" => "Dropper",
+        "Hopper" => "Hopper",
+        "BrewingStand" => "BrewingStand",
+        "ShulkerBox" => "ShulkerBox",
+        "Crafter" => "Crafter",
+        _ => return None,
+    })
+}
+
+impl<'a> Acc<'a> {
+    pub fn new(c: &'a Ctx<'a>) -> Self {
+        Acc { c, bes: Map::default(), raw: Map::default(), dirty: vec![] }
+    }
+
+    /// その位置のブロックエンティティ（チャンクの並びは 1 回だけ取って区切り、読むのはその 1 つだけ）
+    pub fn be(&mut self, p: P) -> Option<&Compound> {
+        if !self.bes.contains_key(&p) {
+            let ch = (p[0] >> 4, p[2] >> 4);
+            let s = self.c.shared;
+            let (raw, idx) = self.raw.entry(ch).or_insert_with(|| {
+                let raw = self.c.w.block_entities_raw(ch.0, ch.1, &s.blocks, s.fallback_block).unwrap_or_default();
+                let mut idx = Map::default();
+                for (q, r) in crate::world::source::index_block_entities(&raw) {
+                    if let Some(q) = q {
+                        idx.entry(q).or_insert(r);
+                    }
+                }
+                (raw, idx)
+            });
+            let r = idx.get(&p)?.clone();
+            let Ok((_, Value::Compound(mut c))) = crate::proto::nbt::read_root(&mut crate::proto::io::Reader::new(&raw[r]), crate::proto::nbt::Enc::LittleEndian) else { return None };
+            // 宝の表があれば先に中身にする（ホッパーが吸う・落とす前）
+            if c.get("LootTable").is_some() && crate::game::loot::unpack_at(s, p) {
+                if let Some(nc) = self.c.w.block_entity(p, &s.blocks, s.fallback_block) {
+                    c = nc;
+                }
+            }
+            self.bes.insert(p, c);
+        }
+        self.bes.get(&p)
+    }
+
+    /// ブロックエンティティを置き換える（finish でまとめて書く）
+    pub fn put_be(&mut self, p: P, be: Compound) {
+        let _ = self.be(p);
+        self.bes.insert(p, be);
+        self.dirty.push(p);
+    }
+
+    /// ラージチェストの相手
+    fn chest_pair(&mut self, p: P, rid: u32) -> Option<P> {
+        let be = self.be(p)?;
+        let q = [be.int("pairx")? as i32, p[1], be.int("pairz")? as i32];
+        if (q[0] - p[0]).abs() + (q[2] - p[2]).abs() != 1 || self.c.name(self.c.get(q)) != self.c.name(rid) {
+            return None;
+        }
+        let qb = self.be(q)?;
+        (qb.int("pairx") == Some(p[0] as i64) && qb.int("pairz") == Some(p[2] as i64)).then_some(q)
+    }
+
+    /// 入れ物を開く（入れ物でなければ None）。かまど・醸造台は BlockWorld に読み込む（入れたら焼き始めるように）。
+    pub fn open(&mut self, bw: &mut BlockWorld, p: P) -> Option<Cont> {
+        let rid = self.c.get(p);
+        let n = self.c.name(rid);
+        let id = entity::be_id(n)?;
+        let size = entity::container_size(id);
+        if size == 0 {
+            return None;
+        }
+        let key = match bw.part_of.get(&p) {
+            Some(k) => Some(*k),
+            None if entity::is_smelter(id) || id == "BrewingStand" => Some(load(self.c, bw, p, rid, id)),
+            None => None,
+        };
+        if let Some(k) = key {
+            let l = bw.loaded.get(&k)?;
+            let disabled = if l.id == "Crafter" { self.be(p).map(crafter_disabled).unwrap_or(0) } else { 0 };
+            return Some(Cont { id: l.id, parts: l.parts.clone(), items: l.items.clone(), key: Some(k), orig: l.items.clone(), disabled });
+        }
+        // 記録の id が違う（作り直す前の古い記録など）ときもブロックの名前を正とする
+        let id = self.be(p).and_then(|b| b.str("id")).and_then(static_id).filter(|x| *x == id).unwrap_or(id);
+        let parts = match (id, self.chest_pair(p, rid)) {
+            ("Chest", Some(q)) => super::chest_order(self.c, p, q, rid),
+            _ => vec![p],
+        };
+        let t = &self.c.shared.tables;
+        let mut items = vec![];
+        for &q in &parts {
+            match self.be(q) {
+                Some(be) => items.extend(entity::items_from_nbt(be, size, t)),
+                None => items.extend(std::iter::repeat_n(None, size)),
+            }
+        }
+        let disabled = if id == "Crafter" { self.be(p).map(crafter_disabled).unwrap_or(0) } else { 0 };
+        Some(Cont { id, parts, orig: items.clone(), items, key: None, disabled })
+    }
+
+    /// 開いた入れ物を閉じる（変わっていれば書く・見ている人へ送る）
+    pub fn close(&mut self, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, cont: Cont) {
+        let changed = cont.changed();
+        if let Some(k) = cont.key {
+            if changed {
+                if let Some(l) = bw.loaded.get_mut(&k) {
+                    let mut diff = vec![];
+                    for (i, s) in cont.items.iter().enumerate().take(l.items.len()) {
+                        if l.items[i] != *s {
+                            l.items[i] = s.clone();
+                            diff.push((i, s.clone()));
+                        }
+                    }
+                    l.dirty = true;
+                    let viewers = l.viewers.clone();
+                    send_slots(self.c, sessions, &viewers, None, &diff, out);
+                }
+                // すぐ書く（コンパレーターへ知らせる）。書いた記録を写しにも
+                flush_one(self.c, bw, k);
+                let s = self.c.shared;
+                for q in &cont.parts {
+                    if let Some(be) = self.c.w.block_entity(*q, &s.blocks, s.fallback_block) {
+                        self.bes.insert(*q, be);
+                    }
+                }
+            }
+            unload_if_idle(self.c, bw, k);
+            return;
+        }
+        if !changed {
+            return;
+        }
+        let size = cont.items.len() / cont.parts.len().max(1);
+        let s = self.c.shared;
+        for (i, &q) in cont.parts.iter().enumerate() {
+            let mut be = self.be(q).cloned().unwrap_or_default();
+            be.insert("id", Value::String(cont.id.into()));
+            let end = ((i + 1) * size).min(cont.items.len());
+            be.insert("Items", entity::items_to_nbt(&cont.items[i * size..end], &s.tables, &s.blocks));
+            self.put_be(q, be);
+        }
+    }
+
+    /// 書きためたものを書く
+    pub fn finish(&mut self) {
+        if self.dirty.is_empty() {
+            return;
+        }
+        let mut seen = Set::default();
+        let list: Vec<(P, Option<Compound>)> = std::mem::take(&mut self.dirty).into_iter().filter(|p| seen.insert(*p)).map(|p| (p, self.bes.get(&p).cloned())).collect();
+        let s = self.c.shared;
+        self.c.w.set_block_entities(list, &s.blocks, s.fallback_block);
+    }
+}
+
+/// そこへ入れてよい場所（from = 入れ物のどの面から入るか。1 = 上から）
+pub fn insert_slots(cont: &Cont, from: u8, st: &Stack, t: &Tables) -> Vec<usize> {
+    let name = t.name(st.id);
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    match cont.id {
+        id if entity::is_smelter(id) => {
+            if from == 1 {
+                vec![0]
+            } else if entity::fuel(name).is_some() {
+                vec![1]
+            } else {
+                vec![]
+            }
+        }
+        "BrewingStand" => {
+            if from == 1 {
+                vec![0]
+            } else if n == "blaze_powder" {
+                vec![4]
+            } else if matches!(n, "potion" | "splash_potion" | "lingering_potion" | "glass_bottle") {
+                (1..4).filter(|&i| cont.items[i].is_none()).collect()
+            } else {
+                vec![]
+            }
+        }
+        "ShulkerBox" if n.ends_with("shulker_box") => vec![],
+        // クラフター: 止めた場所（disabled_slots）には入れない。入っている数のいちばん少ない場所へ（バニラ）
+        "Crafter" => vec![],
+        _ => (0..cont.items.len()).collect(),
+    }
+}
+
+/// そこから取ってよい場所（下の面から）
+pub fn extract_slots(cont: &Cont) -> Vec<usize> {
+    match cont.id {
+        id if entity::is_smelter(id) => vec![2],
+        "BrewingStand" => vec![1, 2, 3],
+        _ => (0..cont.items.len()).collect(),
+    }
+}
+
+/// 1 個入れる（同じ物の重なる場所 → 空いている場所）。入れたら true
+pub fn insert_one(items: &mut [Option<Stack>], slots: &[usize], st: &Stack, t: &Tables) -> bool {
+    let max = t.max_count(st.id).max(1);
+    let k = slots.iter().copied().find(|&i| items.get(i).and_then(|x| x.as_ref()).is_some_and(|y| y.same_kind(st) && y.count < max)).or_else(|| slots.iter().copied().find(|&i| items.get(i).is_some_and(|x| x.as_ref().is_none_or(|y| y.is_empty()))));
+    let Some(k) = k else { return false };
+    match &mut items[k] {
+        Some(y) if !y.is_empty() => y.count += 1,
+        slot => {
+            let mut one = st.clone();
+            one.count = 1;
+            one.stack_id = 0;
+            *slot = Some(one);
+        }
+    }
+    true
+}
+
+/// k 番から 1 個取る
+pub fn take_one(items: &mut [Option<Stack>], k: usize) -> Option<Stack> {
+    let x = items.get_mut(k)?.as_mut()?;
+    let mut one = x.clone();
+    one.count = 1;
+    x.count = x.count.saturating_sub(1);
+    if x.count == 0 {
+        items[k] = None;
+    }
+    Some(one)
+}
+
+/// 入れ物（cont）へ 1 個入れる（入れ物の面のきまりつき）
+pub fn put_into(cont: &mut Cont, from: u8, st: &Stack, t: &Tables) -> bool {
+    if cont.id == "Crafter" {
+        // 止めていない場所のうち、入っている数のいちばん少ない場所へ（同じ物か空）
+        let max = t.max_count(st.id).max(1);
+        let k = (0..cont.items.len().min(9))
+            .filter(|&i| cont.disabled & (1 << i) == 0)
+            .filter(|&i| cont.items[i].as_ref().is_none_or(|y| y.is_empty() || (y.same_kind(st) && y.count < max)))
+            .min_by_key(|&i| cont.items[i].as_ref().map(|y| y.count).unwrap_or(0));
+        return match k {
+            Some(k) => insert_one(&mut cont.items, &[k], st, t),
+            None => false,
+        };
+    }
+    let slots = insert_slots(cont, from, st, t);
+    insert_one(&mut cont.items, &slots, st, t)
+}
+
+// ---- 堆肥箱 ----
+
+/// 堆肥にできる物の確率（バニラの表）
+pub fn compost_chance(name: &str) -> Option<f32> {
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    Some(match n {
+        "wheat_seeds" | "beetroot_seeds" | "melon_seeds" | "pumpkin_seeds" | "torchflower_seeds" | "pitcher_pod" | "short_grass" | "kelp" | "sweet_berries" | "glow_berries" | "hanging_roots"
+        | "mangrove_roots" | "moss_carpet" | "pink_petals" | "small_dripleaf_block" | "seagrass" | "dried_kelp" | "leaf_litter" | "wildflowers" | "bush" | "short_dry_grass" | "tall_dry_grass" => 0.3,
+        _ if n.ends_with("_leaves") || n.ends_with("_sapling") || n.ends_with("_propagule") => 0.3,
+        "cactus" | "dried_kelp_block" | "melon_slice" | "sugar_cane" | "tall_grass" | "vine" | "nether_sprouts" | "twisting_vines" | "weeping_vines" | "glow_lichen" | "cactus_flower" | "firefly_bush" => 0.5,
+        "apple" | "beetroot" | "carrot" | "cocoa_beans" | "potato" | "wheat" | "fern" | "large_fern" | "waterlily" | "lily_pad" | "melon_block" | "pumpkin" | "carved_pumpkin" | "brown_mushroom"
+        | "red_mushroom" | "nether_wart" | "sea_pickle" | "shroomlight" | "spore_blossom" | "crimson_fungus" | "warped_fungus" | "crimson_roots" | "warped_roots" | "big_dripleaf" | "moss_block"
+        | "dandelion" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "red_tulip" | "orange_tulip" | "white_tulip" | "pink_tulip" | "oxeye_daisy" | "cornflower" | "lily_of_the_valley"
+        | "wither_rose" | "sunflower" | "lilac" | "rose_bush" | "peony" | "torchflower" | "pitcher_plant" | "azalea" | "red_flower" | "yellow_flower" | "double_plant" | "open_eyeblossom"
+        | "closed_eyeblossom" | "mangrove_leaves_dummy" => 0.65,
+        "baked_potato" | "bread" | "cookie" | "hay_block" | "brown_mushroom_block" | "red_mushroom_block" | "mushroom_stem" | "nether_wart_block" | "warped_wart_block" | "flowering_azalea" => 0.85,
+        "cake" | "pumpkin_pie" => 1.0,
+        _ => return None,
+    })
+}
+
+// ---- ホッパーの登録と tick ----
+
+#[derive(Default)]
+struct Hs {
+    /// この tick までは動かさない
+    until: u64,
+    /// due に入っている
+    queued: bool,
+    /// 上の物・トロッコで起こした tick（同じ物で毎 tick 起こさない）
+    poked: u64,
+}
+
+#[derive(Default)]
+struct Hoppers {
+    init: bool,
+    /// ホッパーのブロックの状態（全部）
+    rids: HashSet<u32>,
+    by_chunk: Map<(i32, i32), u32>,
+    st: Map<P, Hs>,
+    due: BTreeMap<u64, Vec<P>>,
+    /// 一度探したチャンク
+    scanned: Set<(i32, i32)>,
+    /// 堆肥箱 7 → 8（できあがり）の予約
+    ripen: Vec<(u64, P)>,
+    last: u64,
+    // 計測（200 tick）
+    time_sum: u64,
+    time_max: u64,
+    runs: u64,
+    moves: u64,
+}
+
+static HOP: LazyLock<[Mutex<Hoppers>; crate::game::dim::SLOTS]> = LazyLock::new(|| std::array::from_fn(|_| Mutex::new(Hoppers::default())));
+
+/// 2 マス以内（ラージチェストの相手の上・横のホッパーまで届く）
+static NEAR: LazyLock<Vec<P>> = LazyLock::new(|| {
+    let mut v = vec![];
+    for dy in -1..=1 {
+        for dx in -2i32..=2 {
+            for dz in -2i32..=2 {
+                if dx.abs() + dz.abs() <= 2 {
+                    v.push([dx, dy, dz]);
+                }
+            }
+        }
+    }
+    v
+});
+
+impl Hoppers {
+    fn add(&mut self, p: P, now: u64) {
+        if self.st.contains_key(&p) {
+            return;
+        }
+        self.st.insert(p, Hs::default());
+        *self.by_chunk.entry((p[0] >> 4, p[2] >> 4)).or_default() += 1;
+        self.wake(p, now);
+    }
+    fn remove(&mut self, p: P) {
+        if self.st.remove(&p).is_some() {
+            let k = (p[0] >> 4, p[2] >> 4);
+            if let Some(n) = self.by_chunk.get_mut(&k) {
+                *n -= 1;
+                if *n == 0 {
+                    self.by_chunk.remove(&k);
+                }
+            }
+        }
+    }
+    fn wake(&mut self, p: P, now: u64) {
+        if let Some(h) = self.st.get_mut(&p) {
+            if !h.queued {
+                h.queued = true;
+                self.due.entry(now.max(h.until)).or_default().push(p);
+            }
+        }
+    }
+    /// 物・トロッコで起こす（8 tick に 1 回まで）
+    fn poke(&mut self, p: P, now: u64) {
+        if let Some(h) = self.st.get_mut(&p) {
+            if h.queued || h.poked + COOLDOWN > now {
+                return;
+            }
+            h.poked = now;
+        }
+        self.wake(p, now);
+    }
+    fn wake_around(&mut self, q: P, now: u64) {
+        let (x0, x1, z0, z1) = ((q[0] - 2) >> 4, (q[0] + 2) >> 4, (q[2] - 2) >> 4, (q[2] + 2) >> 4);
+        let mut any = false;
+        'o: for cx in x0..=x1 {
+            for cz in z0..=z1 {
+                if self.by_chunk.contains_key(&(cx, cz)) {
+                    any = true;
+                    break 'o;
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        for d in NEAR.iter() {
+            let p = [q[0] + d[0], q[1] + d[1], q[2] + d[2]];
+            if self.st.contains_key(&p) {
+                self.wake(p, now);
+            }
+        }
+    }
+    fn scan(&mut self, c: &Ctx, cx: i32, cz: i32, now: u64) {
+        let s = c.shared;
+        if c.w.chunk_has_any(cx, cz, &self.rids, &s.blocks, s.fallback_block) {
+            for p in c.w.find_block_positions(cx, cz, &self.rids, &s.blocks, s.fallback_block) {
+                self.add(p, now);
+            }
+        }
+    }
+}
+
+/// 数（計測用）
+pub fn count() -> usize {
+    HOP.iter().map(|h| h.lock().map(|g| g.st.len()).unwrap_or(0)).sum()
+}
+
+/// 毎 tick（main から）。次元ごと
+pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, now: u64) {
+    for d in crate::game::dim::all() {
+        let _dim = crate::game::dim::enter(d);
+        tick_dim(sessions, shared, out, ents, rng, now, d);
+    }
+}
+
+fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, now: u64, d: i32) {
+    let Some(c) = Ctx::new(shared) else { return };
+    let started = std::time::Instant::now();
+    let mut guard = HOP[crate::game::dim::idx(d)].lock().unwrap();
+    let g = &mut *guard;
+    if !g.init {
+        g.init = true;
+        g.rids = shared.blocks.states.iter().filter(|s| s.name == "minecraft:hopper").map(|s| s.network_hash).collect();
+        watch::hop_enable();
+        eprintln!("ホッパー: 状態 {} 個", g.rids.len());
+    }
+    if now <= g.last {
+        return;
+    }
+    g.last = now;
+    let loaded = watch::hop_take_loaded(d);
+    let changes = watch::hop_take(d);
+    // ネザー・エンド: 人がいなくて変化も無ければ何もしない
+    if d != 0 && loaded.is_empty() && changes.is_empty() && g.ripen.is_empty() && shared.ws.ticking_in(d).is_empty() && !sessions.values().any(|s| s.state == crate::game::session::State::InGame && s.dim == d) {
+        return;
+    }
+    // 1) 読んだチャンク
+    for (cx, cz) in loaded {
+        if g.scanned.insert((cx, cz)) {
+            g.scan(&c, cx, cz, now);
+        }
+    }
+    // 2) ワールドの変化（置く・壊す・入れ物の中身）
+    if changes.len() >= watch::HOP_MAX_CHANGES {
+        // あふれた: 近くのチャンクを探し直す
+        eprintln!("ホッパー: 変化の知らせがあふれた。近くのチャンクを探し直す");
+        for (cx, cz) in crate::game::redstone::active_chunks(sessions, shared) {
+            g.scan(&c, cx, cz, now);
+        }
+        let all: Vec<P> = g.st.keys().copied().collect();
+        for p in all {
+            g.wake(p, now);
+        }
+    }
+    for (p, old, new) in changes {
+        if old != u32::MAX {
+            let was = g.st.contains_key(&p);
+            let is = g.rids.contains(&new);
+            if is && !was {
+                g.add(p, now);
+            } else if was && !is {
+                g.remove(p);
+            }
+        }
+        g.wake_around(p, now);
+    }
+    // 堆肥箱のできあがり
+    if !g.ripen.is_empty() {
+        let due: Vec<P> = g.ripen.iter().filter(|(t, _)| *t <= now).map(|(_, p)| *p).collect();
+        g.ripen.retain(|(t, _)| *t > now);
+        for p in due {
+            let r = c.get(p);
+            if c.name(r) == "composter" && state::get_i(&shared.blocks, r, "composter_fill_level") == Some(7) {
+                super::put(&c, sessions, out, p, state::set(&shared.blocks, r, &[("composter_fill_level", V::I(8))]));
+                out.broadcast(sessions, &super::sound("block.composter.ready", p, -1), None);
+            }
+        }
+    }
+    if g.st.is_empty() {
+        return;
+    }
+    // 3) 上に落ちている物・トロッコ（どのホッパーの上か）
+    let mut items_at: Map<P, Vec<u64>> = Map::default();
+    for e in ents.items.values() {
+        if e.dim != d {
+            continue;
+        }
+        let b = [e.pos[0].floor() as i32, e.pos[1].floor() as i32, e.pos[2].floor() as i32];
+        for q in [[b[0], b[1] - 1, b[2]], b] {
+            if g.st.contains_key(&q) {
+                items_at.entry(q).or_default().push(e.rid);
+                g.poke(q, now);
+            }
+        }
+    }
+    let mut carts_at: Map<P, u64> = Map::default();
+    for m in ents.mobs.list.values() {
+        if m.dim != d || m.dead.is_some() || !matches!(m.def().id.as_str(), "minecraft:chest_minecart" | "minecraft:hopper_minecart") {
+            continue;
+        }
+        let b = [m.pos[0].floor() as i32, (m.pos[1] + 0.0625).floor() as i32, m.pos[2].floor() as i32];
+        carts_at.insert(b, m.rid);
+        for f in 0..6u8 {
+            let q = side(b, f);
+            if g.st.contains_key(&q) {
+                g.poke(q, now);
+            }
+        }
+    }
+    // 4) 番の来たホッパー
+    let due_keys: Vec<u64> = g.due.range(..=now).map(|(k, _)| *k).collect();
+    let mut list: Vec<P> = vec![];
+    for k in due_keys {
+        list.extend(g.due.remove(&k).unwrap_or_default());
+    }
+    if list.len() > MAX_PER_TICK {
+        let rest = list.split_off(MAX_PER_TICK);
+        g.due.entry(now + 1).or_default().extend(rest);
+    }
+    if !list.is_empty() {
+        let active = crate::game::redstone::active_chunks(sessions, shared);
+        let mut bwg = shared.bw().lock().unwrap();
+        let bw = &mut *bwg;
+        let mut acc = Acc::new(&c);
+        let mut cx = HopCtx { sessions, out, ents, rng, items_at: &items_at, carts_at: &carts_at, now, ripen: vec![], fed: vec![] };
+        for p in list {
+            let Some(h) = g.st.get_mut(&p) else { continue };
+            if !h.queued {
+                continue;
+            }
+            h.queued = false;
+            // 受け取ったばかりで待ちの途中
+            if h.until > now {
+                h.queued = true;
+                let at = h.until;
+                g.due.entry(at).or_default().push(p);
+                continue;
+            }
+            if !active.contains(&(p[0] >> 4, p[2] >> 4)) {
+                // 遠い: 1 秒後に見直す
+                h.queued = true;
+                g.due.entry(now + 20).or_default().push(p);
+                continue;
+            }
+            g.runs += 1;
+            match run(&mut acc, bw, &mut cx, &g.rids, p) {
+                Run::Gone => g.remove(p),
+                Run::Moved => {
+                    g.moves += 1;
+                    if let Some(h) = g.st.get_mut(&p) {
+                        h.until = now + COOLDOWN;
+                    }
+                    g.wake(p, now);
+                }
+                Run::Idle => {}
+            }
+            for q in std::mem::take(&mut cx.fed) {
+                if let Some(h) = g.st.get_mut(&q) {
+                    h.until = h.until.max(now + COOLDOWN);
+                }
+            }
+        }
+        acc.finish();
+        g.ripen.extend(cx.ripen);
+        out.flush_broadcasts(sessions);
+    }
+    let us = started.elapsed().as_micros() as u64;
+    g.time_sum += us;
+    g.time_max = g.time_max.max(us);
+    if now % 200 == 0 {
+        if std::env::var_os("KARO_HOP_STATS").is_some() {
+            let asleep = g.st.values().filter(|h| !h.queued).count();
+            eprintln!("ホッパー（{}）: {} 個（眠り {}）200 tick 平均 {} µs 最大 {} µs・動かした {} 回・見た {} 回", crate::game::dim::name(d), g.st.len(), asleep, g.time_sum / 200, g.time_max, g.moves, g.runs);
+        }
+        g.time_sum = 0;
+        g.time_max = 0;
+        g.runs = 0;
+        g.moves = 0;
+    }
+}
+
+struct HopCtx<'a> {
+    sessions: &'a mut HashMap<ConnId, Session>,
+    out: &'a mut Outbox,
+    ents: &'a mut Entities,
+    rng: &'a mut Rng,
+    items_at: &'a Map<P, Vec<u64>>,
+    carts_at: &'a Map<P, u64>,
+    now: u64,
+    ripen: Vec<(u64, P)>,
+    /// 空のところへホッパーから受け取ったホッパー（8 tick 待たせる）
+    fed: Vec<P>,
+}
+
+enum Run {
+    Gone,
+    Moved,
+    Idle,
+}
+
+/// その位置のトロッコ（チェスト付き・ホッパー付き）。開いている人がいれば None
+fn cart_inv<'b>(cx: &'b mut HopCtx, q: P) -> Option<(u64, &'b mut Vec<Option<Stack>>)> {
+    let rid = *cx.carts_at.get(&q)?;
+    if cx.sessions.values().any(|s| s.entity_inv.is_some_and(|e| e.0 == rid)) {
+        return None;
+    }
+    let m = cx.ents.mobs.list.get_mut(&rid)?;
+    let size = crate::game::mobs::ride::inventory_size(m)?;
+    m.persistent = true;
+    let inv = m.inv.get_or_insert_with(|| vec![None; size]);
+    inv.resize(size, None);
+    Some((rid, inv))
+}
+
+fn run(acc: &mut Acc, bw: &mut BlockWorld, cx: &mut HopCtx, rids: &HashSet<u32>, p: P) -> Run {
+    let c = acc.c;
+    let s = c.shared;
+    let t = &s.tables;
+    let rid = c.get(p);
+    if !rids.contains(&rid) {
+        return Run::Gone;
+    }
+    if state::get_b(&s.blocks, rid, "toggle_bit") {
+        return Run::Idle;
+    }
+    let facing = match state::get_i(&s.blocks, rid, "facing_direction").unwrap_or(0) {
+        f @ 0..=5 if f != 1 => f as u8,
+        _ => 0,
+    };
+    let Some(mut me) = acc.open(bw, p) else { return Run::Idle };
+    let mut moved = false;
+    // 1) 前へ渡す
+    if !me.is_empty() {
+        let q = side(p, facing);
+        let qr = c.get(q);
+        if let Some(mut dst) = acc.open(bw, q) {
+            // 空のホッパーへ渡したら、そのホッパーは 8 tick 待つ（BDS: 列の 1 段に 8 tick かかる）
+            let was_empty = dst.id == "Hopper" && dst.is_empty();
+            for i in 0..me.items.len() {
+                let Some(st) = me.items[i].clone().filter(|x| !x.is_empty()) else { continue };
+                if put_into(&mut dst, opp(facing), &st, t) {
+                    take_one(&mut me.items, i);
+                    moved = true;
+                    if was_empty {
+                        cx.fed.push(q);
+                    }
+                    break;
+                }
+            }
+            acc.close(bw, cx.sessions, cx.out, dst);
+        } else if c.name(qr) == "composter" {
+            let lvl = state::get_i(&s.blocks, qr, "composter_fill_level").unwrap_or(0);
+            if lvl < 7 {
+                if let Some(i) = (0..me.items.len()).find(|&i| me.items[i].as_ref().is_some_and(|x| compost_chance(t.name(x.id)).is_some())) {
+                    let st = take_one(&mut me.items, i).unwrap();
+                    moved = true;
+                    let ch = compost_chance(t.name(st.id)).unwrap_or(0.0);
+                    if lvl == 0 || cx.rng.f32() < ch {
+                        let nl = lvl + 1;
+                        super::put(c, cx.sessions, cx.out, q, state::set(&s.blocks, qr, &[("composter_fill_level", V::I(nl))]));
+                        cx.out.broadcast(cx.sessions, &super::sound("block.composter.fill_success", q, -1), None);
+                        if nl == 7 {
+                            cx.ripen.push((cx.now + 20, q));
+                        }
+                    } else {
+                        cx.out.broadcast(cx.sessions, &super::sound("block.composter.fill", q, -1), None);
+                    }
+                }
+            }
+        } else if let Some((_, inv)) = cart_inv(cx, q) {
+            let n = inv.len();
+            for i in 0..me.items.len() {
+                let Some(st) = me.items[i].clone().filter(|x| !x.is_empty()) else { continue };
+                if insert_one(inv, &(0..n).collect::<Vec<_>>(), &st, t) {
+                    take_one(&mut me.items, i);
+                    moved = true;
+                    break;
+                }
+            }
+        }
+    }
+    // 2) 上から取る
+    let all: Vec<usize> = (0..me.items.len()).collect();
+    let u = side(p, 1);
+    let ur = c.get(u);
+    if let Some(mut src) = acc.open(bw, u) {
+        for i in extract_slots(&src) {
+            let Some(st) = src.items.get(i).cloned().flatten().filter(|x| !x.is_empty()) else { continue };
+            if insert_one(&mut me.items, &all, &st, t) {
+                take_one(&mut src.items, i);
+                moved = true;
+                break;
+            }
+        }
+        acc.close(bw, cx.sessions, cx.out, src);
+    } else if c.name(ur) == "composter" {
+        if state::get_i(&s.blocks, ur, "composter_fill_level") == Some(8) {
+            if let Some(info) = t.by_name("minecraft:bone_meal") {
+                let bm = Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
+                if insert_one(&mut me.items, &all, &bm, t) {
+                    moved = true;
+                    super::put(c, cx.sessions, cx.out, u, state::set(&s.blocks, ur, &[("composter_fill_level", V::I(0))]));
+                    cx.out.broadcast(cx.sessions, &super::sound("block.composter.empty", u, -1), None);
+                }
+            }
+        }
+    } else if let Some((_, inv)) = cart_inv(cx, u) {
+        if let Some(k) = (0..inv.len()).find(|&k| inv[k].as_ref().is_some_and(|x| !x.is_empty())) {
+            let st = inv[k].clone().unwrap();
+            if insert_one(&mut me.items, &all, &st, t) {
+                take_one(inv, k);
+                moved = true;
+            }
+        }
+    } else if !(0..6).all(|f| c.solid_rid(ur, f)) {
+        // 上の 1 ブロックに落ちている物を吸う（上が詰まったブロックなら吸わない）
+        if let Some(list) = cx.items_at.get(&p) {
+            for &erid in list {
+                let Some(e) = cx.ents.items.get_mut(&erid) else { continue };
+                let (x, y, z) = (e.pos[0] - p[0] as f32, e.pos[1] - p[1] as f32, e.pos[2] - p[2] as f32);
+                if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&z) || !(0.5..2.0).contains(&y) || e.stack.is_empty() {
+                    continue;
+                }
+                let mut n = 0;
+                while e.stack.count > 0 && insert_one(&mut me.items, &all, &e.stack, t) {
+                    e.stack.count -= 1;
+                    n += 1;
+                }
+                if n > 0 {
+                    moved = true;
+                    if e.stack.count == 0 {
+                        cx.ents.items.remove(&erid);
+                        cx.out.broadcast(cx.sessions, &crate::proto::packets::remove_actor(erid as i64), None);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    acc.close(bw, cx.sessions, cx.out, me);
+    if moved {
+        Run::Moved
+    } else {
+        Run::Idle
+    }
+}
+
+// ---- /replaceitem block ----
+
+pub enum ReplaceErr {
+    NoContainer,
+    /// 場所の数
+    BadSlot(usize),
+    Keep,
+}
+
+/// 入れ物の slot 番目を置き換える（/replaceitem block … slot.container）。開いている人へも送る。
+pub fn replace_slot(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, p: P, slot: i32, st: Option<Stack>, keep: bool) -> Result<(), ReplaceErr> {
+    let c = Ctx::new(shared).ok_or(ReplaceErr::NoContainer)?;
+    let mut acc = Acc::new(&c);
+    let mut bw = shared.bw().lock().unwrap();
+    let mut cont = acc.open(&mut bw, p).ok_or(ReplaceErr::NoContainer)?;
+    let n = cont.items.len();
+    let r = if slot < 0 || slot as usize >= n {
+        Err(ReplaceErr::BadSlot(n))
+    } else if keep && cont.items[slot as usize].is_some() {
+        Err(ReplaceErr::Keep)
+    } else {
+        cont.items[slot as usize] = st;
+        Ok(())
+    };
+    acc.close(&mut bw, sessions, out, cont);
+    drop(bw);
+    acc.finish();
+    r
+}

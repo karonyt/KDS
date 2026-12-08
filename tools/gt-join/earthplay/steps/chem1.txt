@@ -1,0 +1,12 @@
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /setblock 0 51 15018 mc:chemical_lab
+cmd /give @s mc:lime_powder 4
+sleep 1
+ans if:"slider" raw:[1]
+ans if:stack#01 idx:10
+mark
+useblock 0 51 15018 1
+sleep 6
+look
+inv

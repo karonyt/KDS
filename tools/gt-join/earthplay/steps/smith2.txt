@@ -1,0 +1,45 @@
+# 鍛冶の仕上げ: 加熱 13 → 型どおりに打つ 10 → 焼き入れ 28 → 仕上げ 49
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /setblock -2 51 15018 mc:blacksmith
+cmd /give @s mc:sl_arcane_metal 16
+cmd /give @s iron_block 2
+cmd /give @s mc:mana_stone 16
+cmd /give @s redstone 16
+cmd /give @s amethyst_shard 8
+cmd /give @s mc:circuit_board 2
+sleep 1
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title idx:20
+ans if:smelting.status.title pat:§e▶ "},{"translate":"smelting.strike|smelting.strike.light=23,smelting.strike.heavy=24,smelting.strike.fold_metal=25,smelting.strike.fold=25|20
+ans if:smelting.status.title pat:§e▶ "},{"translate":"smelting.strike|smelting.strike.light=23,smelting.strike.heavy=24,smelting.strike.fold_metal=25,smelting.strike.fold=25|20
+ans if:smelting.status.title pat:§e▶ "},{"translate":"smelting.strike|smelting.strike.light=23,smelting.strike.heavy=24,smelting.strike.fold_metal=25,smelting.strike.fold=25|20
+ans if:smelting.status.title pat:§e▶ "},{"translate":"smelting.strike|smelting.strike.light=23,smelting.strike.heavy=24,smelting.strike.fold_metal=25,smelting.strike.fold=25|20
+ans if:smelting.status.title pat:§e▶ "},{"translate":"smelting.strike|smelting.strike.light=23,smelting.strike.heavy=24,smelting.strike.fold_metal=25,smelting.strike.fold=25|20
+ans if:smelting.status.title pat:§e▶ "},{"translate":"smelting.strike|smelting.strike.light=23,smelting.strike.heavy=24,smelting.strike.fold_metal=25,smelting.strike.fold=25|20
+ans if:smelting.status.title pat:§e▶ "},{"translate":"smelting.strike|smelting.strike.light=23,smelting.strike.heavy=24,smelting.strike.fold_metal=25,smelting.strike.fold=25|20
+ans if:smelting.status.title pat:§e▶ "},{"translate":"smelting.strike|smelting.strike.light=23,smelting.strike.heavy=24,smelting.strike.fold_metal=25,smelting.strike.fold=25|20
+ans if:smelting.status.title pat:§e▶ "},{"translate":"smelting.strike|smelting.strike.light=23,smelting.strike.heavy=24,smelting.strike.fold_metal=25,smelting.strike.fold=25|20
+ans if:smelting.status.title pat:§e▶ "},{"translate":"smelting.strike|smelting.strike.light=23,smelting.strike.heavy=24,smelting.strike.fold_metal=25,smelting.strike.fold=25|20
+ans if:smelting.status.title idx:28
+ans if:smelting.status.title idx:49
+ans if:smelting.status.title idx:49
+ans if:smelting.status.title idx:49
+ans if:"slider" raw:[1]
+ans if:stack#01 idx:10
+mark
+useblock -2 51 15018 1
+sleep 30
+look
+inv

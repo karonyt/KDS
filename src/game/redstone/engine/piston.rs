@@ -1,0 +1,452 @@
+//! ピストン・粘着ピストン（統合版。12/6 BDS 1.26.66 の UpdateBlock と BlockActorData の順に合わせた）。
+//!
+//! 伸びる: eval で PistonArm を State 1（AttachedBlocks に動かすブロック）→ 1 tick 後に動かす先を moving_block
+//! （MovingBlock の中に元のブロック）、元の所を空気、頭を piston_arm_collision → 2 tick 後に音 piston.out と State 2
+//! → 3 tick 後に moving_block を元のブロックへ。縮む: State 3 → 頭を消す（粘着は引くブロックを moving_block）→ 音 piston.in と State 0 → 落ち着く。
+//! 押せるのは 12 個まで。押せないもの（黒曜石・岩盤・伸びたピストン・ベッド・エンチャント台など）は押さない。
+//! ブロックエンティティのあるもの（チェスト・ホッパー・かまど・樽など）は中身ごと動かす（BDS と同じ。moving_block の movingEntity に入れて運ぶ）。
+//! 伸び始め（State 1）で Fx::Unload を出し、開いている画面を閉じて中身をワールドへ書かせてから、次の tick に読む。
+//! 押すと壊れるもの（草・たいまつ・レッドストーンの部品など）は壊してドロップ。スライムとハチミツは隣をくっつけて動かす。
+
+use super::super::kind::{opp, piston_state, side, Table, BREAKS, HAS_BE, HONEY, IMMOVABLE, K, LIQUID, MEASURABLE, NO_PULL, P, SLIME};
+use super::{Engine, Fx, Move, Task, World, PUSH_LIMIT};
+use crate::game::blocks::state::{self, V};
+use crate::proto::nbt::{Compound, Value};
+
+fn pos_list(ps: &[P]) -> Value {
+    Value::List(3, ps.iter().flat_map(|p| p.iter().map(|&v| Value::Int(v))).collect())
+}
+
+fn arm_be(p: P, state_v: i8, progress: f32, last: f32, sticky: bool, attached: &[P], breaks: &[P]) -> Compound {
+    let mut c = Compound::new();
+    c.insert("AttachedBlocks", pos_list(attached));
+    c.insert("BlockEntityVersion", Value::Int(0));
+    c.insert("BreakBlocks", pos_list(breaks));
+    c.insert("LastProgress", Value::Float(last));
+    c.insert("NewState", Value::Byte(state_v));
+    c.insert("Progress", Value::Float(progress));
+    c.insert("State", Value::Byte(state_v));
+    c.insert("Sticky", Value::Byte(sticky as i8));
+    c.insert("id", Value::String("PistonArm".into()));
+    c.insert("isMovable", Value::Byte((state_v == 0) as i8));
+    c.insert("x", Value::Int(p[0]));
+    c.insert("y", Value::Int(p[1]));
+    c.insert("z", Value::Int(p[2]));
+    c
+}
+
+fn block_compound(w: &dyn World, rid: u32) -> Compound {
+    let mut c = Compound::new();
+    match w.blocks().by_hash(rid) {
+        Some(b) => {
+            c.insert("name", Value::String(b.name.clone()));
+            c.insert("states", Value::Compound(b.states.clone()));
+            c.insert("version", Value::Int(b.version));
+        }
+        None => {
+            c.insert("name", Value::String("minecraft:air".into()));
+            c.insert("states", Value::Compound(Compound::new()));
+            c.insert("version", Value::Int(18168865));
+        }
+    }
+    c
+}
+
+impl Engine {
+    fn movable(&mut self, t: &Table, w: &mut dyn World, q: P, piston: P) -> Mov {
+        if !(-64..320).contains(&q[1]) || q == piston {
+            return Mov::No;
+        }
+        let r = w.get(q);
+        if r == t.air {
+            return Mov::Air;
+        }
+        // 縮むピストン自身の頭の所は空くものとして扱う
+        if matches!(t.kind(r), K::PistonHead { .. }) && (0..6u8).any(|f| side(q, f) == piston) {
+            return Mov::Air;
+        }
+        let f = t.flags(r);
+        if f & (LIQUID | BREAKS) != 0 {
+            return Mov::Break;
+        }
+        // 縮んだピストンは押せる（表の固さでは押せない扱いになるので先に見る）。
+        // ブロックエンティティを持つもの（チェスト・ホッパー・かまどなど）は中身ごと動かす（BDS と同じ。12/8 運営）
+        if f & IMMOVABLE != 0 && !matches!(t.kind(r), K::Piston { .. }) {
+            return Mov::No;
+        }
+        match t.kind(r) {
+            // 伸びているピストンは押せない
+            K::Piston { face, .. } => {
+                if matches!(t.kind(w.get(side(q, face))), K::PistonHead { .. }) || self.moves.contains_key(&q) {
+                    return Mov::No;
+                }
+            }
+            K::PistonHead { .. } | K::Moving => return Mov::No,
+            _ => {}
+        }
+        Mov::Yes(f)
+    }
+
+    /// 動かすブロックの組み立て（Java の PistonStructureResolver と同じ考え方）
+    fn resolve(&mut self, t: &Table, w: &mut dyn World, piston: P, start: P, d: u8, extend: bool) -> Option<(Vec<P>, Vec<P>)> {
+        let mut push: Vec<P> = vec![];
+        let mut destroy: Vec<P> = vec![];
+        match self.movable(t, w, start, piston) {
+            Mov::Air => return Some((push, destroy)),
+            Mov::Break => {
+                if extend {
+                    destroy.push(start);
+                    return Some((push, destroy));
+                }
+                return Some((push, destroy));
+            }
+            Mov::No => return if extend { None } else { Some((push, destroy)) },
+            // 引けないものは引かない（押すのは押せる）
+            Mov::Yes(f) if !extend && f & NO_PULL != 0 => return Some((push, destroy)),
+            Mov::Yes(_) => {}
+        }
+        if !self.add_line(t, w, piston, start, d, &mut push, &mut destroy) {
+            return None;
+        }
+        let mut i = 0;
+        while i < push.len() {
+            let q = push[i];
+            if t.flags(w.get(q)) & (SLIME | HONEY) != 0 {
+                for f in 0..6u8 {
+                    if f == d || f == opp(d) {
+                        continue;
+                    }
+                    let n = side(q, f);
+                    if push.contains(&n) {
+                        continue;
+                    }
+                    if let Mov::Yes(nf) = self.movable(t, w, n, piston) {
+                        if !extend && nf & NO_PULL != 0 {
+                            continue;
+                        }
+                        if sticks(t.flags(w.get(q)), nf) && !self.add_line(t, w, piston, n, d, &mut push, &mut destroy) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        Some((push, destroy))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_line(&mut self, t: &Table, w: &mut dyn World, piston: P, o: P, d: u8, push: &mut Vec<P>, destroy: &mut Vec<P>) -> bool {
+        let Mov::Yes(_) = self.movable(t, w, o, piston) else { return true };
+        if push.contains(&o) {
+            return true;
+        }
+        // 後ろへ、くっつくブロックをたどる
+        let mut back: Vec<P> = vec![o];
+        let mut cur = o;
+        loop {
+            let fc = t.flags(w.get(cur));
+            if fc & (SLIME | HONEY) == 0 {
+                break;
+            }
+            let prev = side(cur, opp(d));
+            let Mov::Yes(fp) = self.movable(t, w, prev, piston) else { break };
+            if !sticks(fc, fp) || push.contains(&prev) {
+                break;
+            }
+            back.push(prev);
+            if back.len() + push.len() > PUSH_LIMIT {
+                return false;
+            }
+            cur = prev;
+        }
+        if back.len() + push.len() > PUSH_LIMIT {
+            return false;
+        }
+        for q in back.into_iter().rev() {
+            push.push(q);
+        }
+        // 前へ
+        let mut n = side(o, d);
+        loop {
+            match self.movable(t, w, n, piston) {
+                Mov::Air => return true,
+                Mov::Break => {
+                    if !destroy.contains(&n) {
+                        destroy.push(n);
+                    }
+                    return true;
+                }
+                Mov::No => return false,
+                Mov::Yes(_) => {
+                    if push.contains(&n) {
+                        return true;
+                    }
+                    if push.len() + 1 > PUSH_LIMIT {
+                        return false;
+                    }
+                    push.push(n);
+                    // 前のブロックがくっつくなら、その横も（resolve の続きで見る）
+                }
+            }
+            n = side(n, d);
+        }
+    }
+
+    /// 信号が変わったピストン
+    pub(super) fn piston_power(&mut self, t: &Table, w: &mut dyn World, p: P, sticky: bool, face: u8) {
+        if self.moves.contains_key(&p) {
+            return;
+        }
+        let powered = self.power_at(t, w, p, Some(face)) > 0;
+        self.piston_go(t, w, p, sticky, face, powered);
+    }
+
+    /// 観察者のすぐ後ろのピストン: BDS は観察者が入った次の tick に伸び始める（回路の 2 tick の遅れを待たない）
+    pub(super) fn piston_obs(&mut self, t: &Table, w: &mut dyn World, p: P, obs: P) {
+        if self.moves.contains_key(&p) {
+            return;
+        }
+        let K::Piston { sticky, face } = t.kind(w.get(p)) else { return };
+        // 頭の側からは押さない
+        if side(p, face) == obs {
+            return;
+        }
+        self.piston_go(t, w, p, sticky, face, true);
+    }
+
+    fn piston_go(&mut self, t: &Table, w: &mut dyn World, p: P, sticky: bool, face: u8, powered: bool) {
+        let head = side(p, face);
+        let extended = matches!(t.kind(w.get(head)), K::PistonHead { face: hf, .. } if hf == face);
+        let now = self.now;
+        if powered && !extended {
+            let Some((push, destroy)) = self.resolve(t, w, p, head, face, true) else { return };
+            let blocks: Vec<(P, u32)> = push.iter().map(|&q| (q, w.get(q))).collect();
+            let breaks: Vec<(P, u32)> = destroy.iter().map(|&q| (q, w.get(q))).collect();
+            let be_ps = unload_bes(t, w, blocks.iter().chain(breaks.iter()));
+            w.fx(Fx::Be(p, arm_be(p, 1, 0.0, 0.0, sticky, &push, &destroy)));
+            self.moves.insert(p, Move { extend: true, face, sticky, blocks, breaks, step: 0, bes: vec![], be_ps });
+            self.task(now + 1, Task::Piston(p));
+        } else if !powered && extended {
+            let mut blocks = vec![];
+            if sticky {
+                let start = side(head, face);
+                if let Some((push, _)) = self.resolve(t, w, p, start, opp(face), false) {
+                    // 引くときは頭の位置が空くので、頭までの 1 つは動かせる
+                    blocks = push.iter().map(|&q| (q, w.get(q))).collect();
+                }
+            }
+            let attached: Vec<P> = blocks.iter().map(|(q, _)| *q).collect();
+            let be_ps = unload_bes(t, w, blocks.iter());
+            w.fx(Fx::Be(p, arm_be(p, 3, 1.0, 1.0, sticky, &attached, &[])));
+            self.moves.insert(p, Move { extend: false, face, sticky, blocks, breaks: vec![], step: 0, bes: vec![], be_ps });
+            self.task(now + 1, Task::Piston(p));
+        }
+    }
+
+    /// 動きの次の段（1 tick ごと）
+    pub(super) fn piston_step(&mut self, t: &Table, w: &mut dyn World, p: P) {
+        let Some(mut m) = self.moves.remove(&p) else { return };
+        m.step += 1;
+        let now = self.now;
+        let d = if m.extend { m.face } else { opp(m.face) };
+        let head = side(p, m.face);
+        match m.step {
+            1 => {
+                for &(q, r) in &m.breaks {
+                    if w.get(q) == r {
+                        // 壊れるもの（看板・頭・飾り壺など）のブロックエンティティは Drop で後始末（中身・模様をドロップへ）
+                        let be = w.be(q);
+                        if be.is_some() {
+                            w.set_be(q, None);
+                        }
+                        self.put(t, w, q, t.air);
+                        w.fx(Fx::Drop(q, r, be));
+                    }
+                }
+                let dests: Vec<P> = m.blocks.iter().map(|(q, _)| side(*q, d)).collect();
+                // 動かすもののブロックエンティティを先に全部読んで、元の所から消す（同じ所に別のものが入ることがある）
+                m.bes = carry_bes(w, &m.blocks, d);
+                // 元の所を空ける（動かす先でないところ）
+                for &(q, _) in &m.blocks {
+                    if !dests.contains(&q) && !(m.extend && q == head) {
+                        self.put(t, w, q, t.air);
+                    }
+                }
+                if !m.extend {
+                    self.put(t, w, head, t.air);
+                }
+                // 入れ物などが元の所から消えた: 読んでいるコンパレーターを見直す（BDS: 動き始めから 3 tick で消える）
+                for &(q, r) in &m.blocks {
+                    if t.flags(r) & MEASURABLE != 0 {
+                        self.touch(now + 2, q);
+                    }
+                }
+                let moving = state::of(w.blocks(), "minecraft:moving_block", &[]).unwrap_or(t.air);
+                for (i, &(_, r)) in m.blocks.iter().enumerate() {
+                    let q = dests[i];
+                    self.put(t, w, q, moving);
+                    let mut be = Compound::new();
+                    be.insert("BlockEntityVersion", Value::Int(0));
+                    be.insert("expanding", Value::Byte(m.extend as i8));
+                    be.insert("id", Value::String("MovingBlock".into()));
+                    be.insert("movingBlock", Value::Compound(block_compound(w, r)));
+                    be.insert("movingBlockExtra", Value::Compound(block_compound(w, t.air)));
+                    if let Some(Some(ent)) = m.bes.get(i) {
+                        be.insert("movingEntity", Value::Compound(ent.clone()));
+                    }
+                    be.insert("pistonPosX", Value::Int(p[0]));
+                    be.insert("pistonPosY", Value::Int(p[1]));
+                    be.insert("pistonPosZ", Value::Int(p[2]));
+                    be.insert("x", Value::Int(q[0]));
+                    be.insert("y", Value::Int(q[1]));
+                    be.insert("z", Value::Int(q[2]));
+                    if m.bes.get(i).is_some_and(|x| x.is_some()) {
+                        // 中身のあるものはワールドにも書いておく（途中で止まっても中身が消えない）
+                        w.set_be(q, Some(be.clone()));
+                    }
+                    w.fx(Fx::Be(q, be));
+                    self.moving.insert(q, p);
+                }
+                if m.extend {
+                    let name = if m.sticky { "minecraft:sticky_piston_arm_collision" } else { "minecraft:piston_arm_collision" };
+                    if let Some(hr) = state::of(w.blocks(), name, &[("facing_direction", V::I(piston_state(m.face)))]) {
+                        self.put(t, w, head, hr);
+                    }
+                }
+                self.moves.insert(p, m);
+                self.task(now + 1, Task::Piston(p));
+            }
+            2 => {
+                w.fx(Fx::Sound(if m.extend { "piston.out" } else { "piston.in" }, p, 0));
+                let be = if m.extend { arm_be(p, 2, 1.0, 1.0, m.sticky, &[], &[]) } else { arm_be(p, 0, 0.0, 0.0, m.sticky, &[], &[]) };
+                // 落ち着いた形はワールドにも書く（BDS と同じく PistonArm を持つ）
+                w.set_be(p, Some(be.clone()));
+                w.fx(Fx::Be(p, be));
+                self.moves.insert(p, m);
+                self.task(now + 1, Task::Piston(p));
+            }
+            _ => {
+                // 落ち着く
+                let mut touched = vec![p, head];
+                for (i, &(q, r)) in m.blocks.iter().enumerate() {
+                    let dst = side(q, d);
+                    self.moving.remove(&dst);
+                    let ent = m.bes.get(i).cloned().flatten();
+                    if matches!(t.kind(w.get(dst)), K::Moving) {
+                        if ent.is_some() {
+                            w.set_be(dst, None);
+                        }
+                        self.put(t, w, dst, r);
+                        if let Some(mut be) = ent {
+                            be.0.retain(|(k, _)| k != "forceunpair");
+                            w.set_be(dst, Some(be.clone()));
+                            w.fx(Fx::Be(dst, be));
+                            // かまど・醸造台が燃えていれば続ける
+                            w.fx(Fx::Attach(dst));
+                        }
+                    } else if ent.is_some() {
+                        // 動いている途中で消された: 中身ごと落とす（消えない・増えない）。
+                        // その後に置かれたものの中身は消さない
+                        if w.be(dst).is_some_and(|b| b.str("id") == Some("MovingBlock")) {
+                            w.set_be(dst, None);
+                        }
+                        w.fx(Fx::Drop(dst, r, ent));
+                    }
+                    touched.push(q);
+                    touched.push(dst);
+                }
+                for &(q, _) in &m.breaks {
+                    touched.push(q);
+                }
+                for q in touched {
+                    self.moved(q);
+                }
+                // ピストン自身は落ち着いた次の eval で信号を見直す（BDS: 伸び始めから 4 tick 後に縮み始める）
+                self.touch(now + 1, p);
+            }
+        }
+    }
+
+    /// 形が変わった（ピストンで動いた）: 線の形と回路を見直す
+    fn moved(&mut self, q: P) {
+        let now = self.now;
+        self.task(now + 1, Task::Shape(q));
+        self.touch(now + 2, q);
+    }
+
+    /// この tick に動かし始める（段 0 の）ピストンが運ぶ・壊すブロックエンティティの位置。
+    /// 外（mod.rs）が tick の前に開いている画面を閉じて中身をワールドへ書く（伸び始めから 1 tick の間に開かれても増えない）
+    pub fn detach_due(&self) -> Vec<P> {
+        self.moves.values().filter(|m| m.step == 0).flat_map(|m| m.be_ps.iter().copied()).collect()
+    }
+
+    /// 動きを全部終わらせる（保存の前）
+    pub fn finish_moves(&mut self, t: &Table, w: &mut dyn World) {
+        for _ in 0..4 {
+            let ps: Vec<P> = self.moves.keys().copied().collect();
+            if ps.is_empty() {
+                break;
+            }
+            for p in ps {
+                self.piston_step(t, w, p);
+            }
+        }
+    }
+}
+
+/// 動かす・壊すもののうちブロックエンティティを持つものを、開いている画面ごと閉じてワールドへ書かせる
+fn unload_bes<'a>(t: &Table, w: &mut dyn World, list: impl Iterator<Item = &'a (P, u32)>) -> Vec<P> {
+    let ps: Vec<P> = list.filter(|(_, r)| t.flags(*r) & HAS_BE != 0).map(|(q, _)| *q).collect();
+    if !ps.is_empty() {
+        w.fx(Fx::Unload(ps.clone()));
+    }
+    ps
+}
+
+/// 動かすもののブロックエンティティを読み、元の所から消し、行き先の座標に直す。
+/// ラージチェストは BDS どおり、相手も一緒に動いても組を解く（動いている間は forceunpair:1。残った相手の側も解く）。
+fn carry_bes(w: &mut dyn World, blocks: &[(P, u32)], d: u8) -> Vec<Option<Compound>> {
+    let srcs: Vec<P> = blocks.iter().map(|(q, _)| *q).collect();
+    let mut bes: Vec<Option<Compound>> = srcs.iter().map(|&q| w.be(q)).collect();
+    for (i, be) in bes.iter_mut().enumerate() {
+        let Some(be) = be else { continue };
+        let q = srcs[i];
+        let dst = side(q, d);
+        if let (Some(px), Some(pz)) = (be.int("pairx"), be.int("pairz")) {
+            be.0.retain(|(k, _)| k != "pairx" && k != "pairz" && k != "pairlead");
+            be.insert("forceunpair", Value::Byte(1));
+            let pq = [px as i32, q[1], pz as i32];
+            if !srcs.contains(&pq) {
+                if let Some(mut qb) = w.be(pq) {
+                    if qb.int("pairx") == Some(q[0] as i64) && qb.int("pairz") == Some(q[2] as i64) {
+                        qb.0.retain(|(k, _)| k != "pairx" && k != "pairz" && k != "pairlead");
+                        w.set_be(pq, Some(qb.clone()));
+                        w.fx(Fx::Be(pq, qb));
+                    }
+                }
+            }
+        }
+        be.insert("x", Value::Int(dst[0]));
+        be.insert("y", Value::Int(dst[1]));
+        be.insert("z", Value::Int(dst[2]));
+    }
+    for (i, &q) in srcs.iter().enumerate() {
+        if bes[i].is_some() {
+            w.set_be(q, None);
+        }
+    }
+    bes
+}
+
+enum Mov {
+    Air,
+    Break,
+    No,
+    Yes(u16),
+}
+
+/// くっつくか（スライムとハチミツはくっつかない）
+fn sticks(a: u16, b: u16) -> bool {
+    !((a & SLIME != 0 && b & HONEY != 0) || (a & HONEY != 0 && b & SLIME != 0))
+}

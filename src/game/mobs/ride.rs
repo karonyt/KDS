@@ -1,0 +1,980 @@
+//! 乗る: 馬・ロバ・ラバ・ブタ・ストライダー（鞍）とボート・トロッコ。
+//!
+//! - 乗る: SetActorLink（type 1 = 操る人）を見ている人全員へ。乗った人の状態に「乗っている」（フラグ 2）と席の位置（56）。
+//!   席は BDS の minecraft:rideable の seats.position に、プレイヤーの目の高さの分（1.22。Nukkit のブタ 1.85 = 0.63 + 1.22 と同じ）を足す。
+//! - 動かし方は 2 通り:
+//!   1. クライアントが動かす（実機。乗り物の MoveActorAbsolute を送ってくるか、自分の位置を動かしてくる）→ その位置に合わせ、ほかの人へ配る。
+//!   2. クライアントが動かさない（gophertunnel など）→ PlayerAuthInput の MoveVector と向きでサーバーが動かす。
+//! - 降りる: しゃがむ（StartSneaking）か Interact の 3。乗り物の横へ戻す。
+//! - 野生の馬は乗ると暴れる: 2〜5 秒ごとに「気性」の確率で懐く（BDS の tamemount: 気性 0〜100、失敗のたびに +5）。
+//! - ボート: 水の上で前へ 0.3/tick まで、左右で向きを変える。トロッコはレールに沿って動く（cart.rs）。乗った人が前を押すと、止まりかけのときだけ見ている向きへ押す。
+//!
+//! - 馬の跳ぶ: 実機は乗り物をクライアントが動かす（跳ぶのもクライアント。AddActor に minecraft:horse.jump_strength を付ける）。
+//!   サーバーが動かすとき（gophertunnel など）は、跳ぶキーを押している tick を数え、離したら Java と同じ式で跳ぶ
+//!   （力 = 10 tick まで 0.1×tick、それより長いと 0.8 + 0.2/(tick-9)。上へ 跳ぶ力×力、前へ 0.4×力）。
+//!   跳ぶ力は馬 0.4〜1.0・ロバ/ラバ 0.5（BDS の minecraft:horse.jump_strength）。
+//! - ボートの 2 人目: 2 人目は後ろの席（BDS: 1 人なら [0,-0.2,0]、2 人なら前 [0.2,-0.2,0]・後ろ [-0.6,-0.2,0]、SetActorLink 2 = 乗客）。
+//!   操る人が降りたら乗客が操る人になる。チェスト付きボートは 1 人（[0.2,-0.2,0]）。
+//! - 持ち物: しゃがんで触ると開く。チェスト付きボート 27（窓の種類 34）・馬 2（鞍・鎧。種類 12）・チェストを付けたロバ/ラバ/ラマ 16（0 番は鞍、1〜15）。
+//!   中身は ItemStackRequest の LEVEL_ENTITY（7）・HorseEquip（27）。馬の鞍の場所に鞍を置く/取ると鞍が付く/外れる。保存は BDS と同じ ChestItems・Chested。
+//!   飼い慣らしたロバ・ラバ・ラマにチェストを持って触るとチェストが付く。壊れる・死ぬと中身を落とす。
+//!
+//! - 馬の鎧: 馬の持ち物の 1 番（HorseEquip 1・ChestItems 1。BDS と同じ）か、鎧を持って触る。見ている人へ MobArmorEquipment の体の場所。
+//!   防御点（革 3・銅 4・鉄 5・金 7・ダイヤ 11・ネザライト 19）でダメージを減らす（Java の式・頑丈さ 0。落下・火・魔法は減らない）。
+//! - ラマのじゅうたん: 飼い慣らしたラマにじゅうたんを持って触る（decor・KaroDecor で保存）。見た目だけ。
+//!
+//! 未: リードで柵につなぐ・ラマの強さで変わる場所の数・ラマのじゅうたんを持ち物の画面で付け外し。
+
+use super::defs::{Brain, Control, VehicleKind};
+use super::{send_to, Mob, Mobs};
+use crate::game::entities::Entities;
+use crate::game::items::{Rng, Stack};
+use crate::game::players::Outbox;
+use crate::game::session::{Session, Shared, State};
+use crate::nethernet::server::ConnId;
+use crate::proto::packets as pk;
+use std::collections::HashMap;
+
+/// プレイヤーの目から体の下までの分（席の位置に足す）
+const RIDER_EYE: f32 = 1.22;
+
+/// 席の位置（乗り物から見た差。クライアントへ送る SetActorData 56 の値。プレイヤーの位置＝目の高さ）。
+/// seat: 0 = 操る人、1 = 乗客（ボートの後ろ）
+pub fn seat_local(m: &Mob, seat: usize) -> [f32; 3] {
+    let d = m.def();
+    let mut s = d.ride.as_ref().map(|r| r.seat).unwrap_or([0.0, 1.0, 0.0]);
+    if d.id == "minecraft:boat" && m.passenger.is_some() {
+        s[0] = if seat == 0 { 0.2 } else { -0.6 };
+    } else if d.id == "minecraft:chest_boat" {
+        s[0] = 0.2;
+    } else if d.id == "minecraft:camel" && m.passenger.is_some() {
+        // ラクダの 2 人目は後ろ（rideable の seats: 前 0.5・後ろ −0.5）
+        s[2] = if seat == 0 { 0.5 } else { -0.5 };
+    }
+    let k = m.scale();
+    [s[0] * k, s[1] * k + RIDER_EYE, s[2] * k]
+}
+
+/// 席の、ワールドでの差（ボートは向きに合わせて回す。前 = 乗り物の向き）
+pub fn seat_world(m: &Mob, seat: usize) -> [f32; 3] {
+    let l = seat_local(m, seat);
+    if m.def().id == "minecraft:camel" {
+        // ラクダの席は前後（z）。向きに合わせて回す
+        let a = m.yaw.to_radians();
+        return [-a.sin() * l[2], l[1], a.cos() * l[2]];
+    }
+    if m.def().vehicle != Some(VehicleKind::Boat) || l[0] == 0.0 {
+        return l;
+    }
+    let a = m.yaw.to_radians();
+    [-a.sin() * l[0], l[1], a.cos() * l[0]]
+}
+
+/// 操る人の席（今の人数で）
+pub fn seat_offset(m: &Mob) -> [f32; 3] {
+    seat_world(m, 0)
+}
+
+/// 跳ぶ力（BDS の minecraft:horse.jump_strength。跳ばないモブは 0）
+pub fn initial_jump_strength(d: &super::defs::MobDef, rng: &mut Rng) -> f32 {
+    match d.id.as_str() {
+        "minecraft:horse" | "minecraft:skeleton_horse" | "minecraft:zombie_horse" => 0.4 + rng.f32() * 0.6,
+        "minecraft:donkey" | "minecraft:mule" => 0.5,
+        // 行動パックのモブ: horse.jump_strength（value か range_min〜range_max）
+        _ => match d.bpx.as_deref().and_then(|x| x.jump_strength) {
+            Some((lo, hi)) if hi > lo => lo + rng.f32() * (hi - lo),
+            Some((lo, _)) => lo,
+            None => 0.0,
+        },
+    }
+}
+
+/// 跳ぶ力をためた tick → 力（Java の AbstractHorse と同じ）
+pub fn jump_power(ticks: u16) -> f32 {
+    let t = ticks as f32;
+    if ticks < 10 {
+        t * 0.1
+    } else {
+        0.8 + 2.0 / (t - 9.0) * 0.1
+    }
+}
+
+/// 持ち物の大きさ（無ければ None）
+pub fn inventory_size(m: &Mob) -> Option<usize> {
+    match m.def().id.as_str() {
+        "minecraft:chest_boat" | "minecraft:chest_minecart" => Some(27),
+        "minecraft:hopper_minecart" => Some(5),
+        "minecraft:horse" | "minecraft:skeleton_horse" | "minecraft:zombie_horse" => Some(2),
+        "minecraft:donkey" | "minecraft:mule" | "minecraft:llama" | "minecraft:trader_llama" => Some(if m.chested { 16 } else { 1 }),
+        _ => None,
+    }
+}
+
+/// ScriptAPI の minecraft:inventory を持つか（BDS 1.26.66: チェスト付きボートはある、チェストを付けていないロバは無い）。持つなら大きさ
+pub fn script_inventory_size(m: &Mob) -> Option<usize> {
+    if can_chest(m) && !m.chested {
+        return None;
+    }
+    inventory_size(m)
+}
+
+/// チェストを付けられる（ロバ・ラバ・ラマ）
+fn can_chest(m: &Mob) -> bool {
+    matches!(m.def().id.as_str(), "minecraft:donkey" | "minecraft:mule" | "minecraft:llama" | "minecraft:trader_llama")
+}
+
+/// その人をこの乗り物から外す（席を空けるだけ。パケットは呼んだ側）。乗客は操る人に繰り上がる。
+pub fn forget_rider(m: &mut Mob, id: ConnId) {
+    if m.passenger.is_some_and(|p| p.0 == id) {
+        m.passenger = None;
+    } else if m.rider.is_some_and(|r| r.0 == id) {
+        m.rider = m.passenger.take();
+        m.driven_at = 0;
+    }
+    m.meta_dirty = true;
+}
+
+/// その人が乗っているか（操る人・乗客）
+pub fn rides(m: &Mob, id: ConnId) -> bool {
+    m.rider.is_some_and(|r| r.0 == id) || m.passenger.is_some_and(|p| p.0 == id)
+}
+
+/// 向きを固定する角度（ボートは前を向いて左右 90 度まで）
+fn rotation_lock(m: &Mob) -> Option<f32> {
+    (m.def().vehicle == Some(VehicleKind::Boat)).then_some(90.0)
+}
+
+fn link_packets(m: &Mob, rider_uid: i64, ty: u8) -> Vec<u8> {
+    pk::set_actor_link(m.rid as i64, rider_uid, ty, false, true)
+}
+
+/// 乗れるか（鞍・大人・席が空いている）
+fn can_ride(m: &Mob) -> bool {
+    let d = m.def();
+    let Some(r) = d.ride.as_ref() else { return false };
+    if m.rider.is_some() || m.dead.is_some() || m.is_baby() {
+        return false;
+    }
+    // ハッピーガストはハーネス・オウムガイは飼っていること（more.rs）
+    if let Some(ok) = super::more::can_ride(m) {
+        return ok;
+    }
+    match r.control {
+        Control::Vehicle => true,
+        // 野生の馬にも乗れる（懐かせる）。飼い慣らしたら鞍なしでも乗れる（動かせないだけ）
+        Control::Ground => true,
+        _ => !r.saddle || m.saddled,
+    }
+}
+
+/// 乗る。乗ったら true。
+pub fn mount(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, id: ConnId, target: u64, out: &mut Outbox, rng: &mut Rng) -> bool {
+    let Some(s) = sessions.get(&id) else { return false };
+    if s.dead || s.body.riding.is_some() || s.body.sneaking || s.game_mode == 6 {
+        return false;
+    }
+    let uid = s.runtime_id as i64;
+    // karo.beforeEvents.entityMount（止めたら乗らない）
+    if crate::script::kevents::wants(crate::script::kevents::K::MOUNT_B) {
+        if let Some(m) = ents.mobs.list.get(&target) {
+            if crate::script::kevents::mount_before(s, m) {
+                return false;
+            }
+        }
+    }
+    let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
+    // ボートの 2 人目（後ろの席）
+    if m.rider.is_some() && m.passenger.is_none() && matches!(m.def().id.as_str(), "minecraft:boat" | "minecraft:camel") && m.dead.is_none() && !rides(m, id) {
+        let d2: f32 = (0..3).map(|i| (m.pos[i] - s.position[i]).powi(2)).sum();
+        if d2 > 7.0 * 7.0 {
+            return false;
+        }
+        m.passenger = Some((id, s.runtime_id));
+        m.meta_dirty = true;
+        let link = link_packets(m, uid, 2);
+        let mut to: Vec<ConnId> = m.viewers.iter().copied().collect();
+        if !to.contains(&id) {
+            to.push(id);
+        }
+        for v in to {
+            out.push(v, link.clone());
+        }
+        let (front, back, w) = (seat_local(m, 0), seat_local(m, 1), seat_world(m, 1));
+        let lock = rotation_lock(m);
+        let (pos, driver) = (m.pos, m.rider.map(|r| r.0));
+        // 操る人は前の席へ
+        if let Some(dr) = driver.and_then(|c| sessions.get_mut(&c)) {
+            if let Some(r) = dr.body.riding.as_mut() {
+                r.1 = front;
+            }
+        }
+        let s = sessions.get_mut(&id).unwrap();
+        s.body.riding = Some((target, back, lock));
+        s.position = [pos[0] + w[0], pos[1] + w[1], pos[2] + w[2]];
+        if super::dbg() {
+            eprintln!("乗る: {} がボート {target} の後ろの席に乗った", s.identity.display_name);
+        }
+        return true;
+    }
+    if !can_ride(m) {
+        return false;
+    }
+    // 近くにいること（7 ブロック）
+    let d2: f32 = (0..3).map(|i| (m.pos[i] - s.position[i]).powi(2)).sum();
+    if d2 > 7.0 * 7.0 {
+        return false;
+    }
+    m.rider = Some((id, s.runtime_id));
+    m.rider_seen = s.position;
+    m.driven_at = 0;
+    m.persistent = true;
+    m.ai.goal = None;
+    m.ai.path.clear();
+    m.ai.target = None;
+    m.meta_dirty = true;
+    let d = m.def();
+    // 行動パックのモブ（input_ground_controlled）は暴れない（BDS: 懐かせるのは馬の tamemount だけ）
+    if d.ride.as_ref().is_some_and(|r| r.control == Control::Ground) && !m.tamed && d.custom.is_none() {
+        // 暴れる（2〜5 秒）
+        if m.temper == 0 {
+            m.temper = rng.range(1, 100);
+        }
+        m.buck_at = m.age + rng.range(40, 100) as u64;
+    }
+    let off = seat_local(m, 0);
+    let lock = rotation_lock(m);
+    let link = link_packets(m, uid, 1);
+    let mut to: Vec<ConnId> = m.viewers.iter().copied().collect();
+    if !to.contains(&id) {
+        to.push(id);
+    }
+    for v in to {
+        out.push(v, link.clone());
+    }
+    let pos = m.pos;
+    let s = sessions.get_mut(&id).unwrap();
+    s.body.riding = Some((target, off, lock));
+    s.position = [pos[0] + off[0], pos[1] + off[1], pos[2] + off[2]];
+    if super::dbg() {
+        eprintln!("乗る: {} が {} {target} に乗った", s.identity.display_name, d.id);
+    }
+    true
+}
+
+/// 降りる（乗り物の横へ）。
+pub fn dismount(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox) {
+    dismount_in(&mut ents.mobs, sessions, id, out);
+}
+
+pub fn dismount_in(mobs: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox) {
+    let Some(s) = sessions.get_mut(&id) else { return };
+    let Some((rid, _, _)) = s.body.riding.take() else { return };
+    let uid = s.runtime_id as i64;
+    let link = pk::set_actor_link(rid as i64, uid, 0, false, true);
+    out.push(id, link.clone());
+    if let Some(m) = mobs.list.get_mut(&rid) {
+        let was_driver = m.rider.is_some_and(|r| r.0 == id);
+        forget_rider(m, id);
+        if was_driver && m.rider.is_none() {
+            m.vel = [0.0, m.vel[1], 0.0];
+        }
+        for &v in &m.viewers {
+            if v != id {
+                out.push(v, link.clone());
+            }
+        }
+        // 残った人は前（1 人の席）へ。乗客だった人は操る人になる
+        if let Some((cid, cuid)) = m.rider {
+            let off = seat_local(m, 0);
+            if was_driver {
+                let up = pk::set_actor_link(rid as i64, cuid as i64, 1, false, false);
+                for &v in &m.viewers {
+                    out.push(v, up.clone());
+                }
+            }
+            if let Some(r) = sessions.get_mut(&cid).and_then(|o| o.body.riding.as_mut()) {
+                r.1 = off;
+            }
+        }
+        let Some(s) = sessions.get_mut(&id) else { return };
+        // 横（右側）へ降ろす。塞がっていても上へ
+        let r = m.yaw.to_radians();
+        let w = m.def().width.max(0.6) * 0.5 + 0.5;
+        let p = [m.pos[0] + r.cos() * w, m.pos[1] + m.def().height.max(0.5) + 1.62, m.pos[2] + r.sin() * w];
+        s.teleport(p);
+        if super::dbg() {
+            eprintln!("降りる: {} が {} {rid} から降りた {:?}", s.identity.display_name, m.def().id, p);
+        }
+    }
+}
+
+/// クライアントが乗り物を動かした（MoveActorAbsolute）。
+pub fn client_move(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, id: ConnId, rid: u64, pos: [f32; 3], yaw: f32, out: &mut Outbox) {
+    let Some(m) = ents.mobs.list.get_mut(&rid) else { return };
+    if m.rider.map(|r| r.0) != Some(id) {
+        return;
+    }
+    // 大きく飛ぶ動きは受けない（1 回 10 ブロックまで）
+    let d2: f32 = (0..3).map(|i| (m.pos[i] - pos[i]).powi(2)).sum();
+    if d2 > 100.0 {
+        return;
+    }
+    m.pos = pos;
+    m.yaw = yaw;
+    m.head_yaw = yaw;
+    m.vel = [0.0; 3];
+    m.driven_at = m.age.max(1);
+    m.sent_pos = pos;
+    let p = m.move_packet(false);
+    for &v in &m.viewers {
+        if v != id {
+            out.push(v, p.clone());
+        }
+    }
+    let off = seat_offset(m);
+    if let Some(s) = sessions.get_mut(&id) {
+        s.position = [pos[0] + off[0], pos[1] + off[1], pos[2] + off[2]];
+    }
+}
+
+/// 乗っている乗り物を動かす（モブの tick の前に。考え・体の動きより先）。
+pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
+    let ids: Vec<u64> = m.list.values().filter(|x| x.rider.is_some()).map(|x| x.rid).collect();
+    let mut off = vec![];
+    for rid in ids {
+        // 乗り物の次元で動かす（地形・配る先。src/game/dim.rs）
+        let _dim = crate::game::dim::enter(m.list[&rid].dim);
+        let (rider, d) = {
+            let x = &m.list[&rid];
+            (x.rider, x.def())
+        };
+        let Some((cid, _)) = rider else { continue };
+        if m.list[&rid].dead.is_some() {
+            off.push(cid);
+            if let Some(p) = m.list[&rid].passenger {
+                off.push(p.0);
+            }
+            continue;
+        }
+        // 乗客が抜けた・死んだ
+        if let Some((pid, puid)) = m.list[&rid].passenger {
+            match sessions.get(&pid) {
+                Some(p) if p.state == State::InGame && !p.dead => {}
+                Some(_) => off.push(pid),
+                None => {
+                    let x = m.list.get_mut(&rid).unwrap();
+                    x.passenger = None;
+                    x.meta_dirty = true;
+                    send_to(out, &x.viewers, &pk::set_actor_link(rid as i64, puid as i64, 0, false, true));
+                }
+            }
+        }
+        let Some(s) = sessions.get(&cid).filter(|s| s.state == State::InGame && !s.dead) else {
+            // 抜けた・死んだ: 外す
+            if sessions.contains_key(&cid) {
+                off.push(cid);
+            } else if let Some(x) = m.list.get_mut(&rid) {
+                let uid = x.rider.take().map(|r| r.1 as i64).unwrap_or(0);
+                x.meta_dirty = true;
+                send_to(out, &x.viewers, &pk::set_actor_link(rid as i64, uid, 0, false, true));
+            }
+            continue;
+        };
+        let (cpos, yaw, pitch, mv, held, flags) = (s.client_pos, s.yaw, s.pitch, s.move_vec, s.inv.held().map(|h| shared.tables.name(h.id).to_string()), s.input_flags);
+        let water = {
+            let p = m.list[&rid].pos;
+            super::physics::in_water(m.terrain_in(crate::game::dim::current()), shared, p, d.height.max(0.5))
+        };
+        let x = m.list.get_mut(&rid).unwrap();
+        // 野生の馬が暴れる
+        if x.buck_at > 0 && x.age >= x.buck_at {
+            x.buck_at = 0;
+            if rng.range(0, 99) < x.temper {
+                x.tamed = true;
+                x.owner = Some(s.runtime_id as i64);
+                x.meta_dirty = true;
+                crate::script::events::tamed(x, Some(s));
+                send_to(out, &x.viewers, &pk::actor_event(rid, 7, 0));
+                if super::dbg() {
+                    eprintln!("乗る: {} {rid} が懐いた", d.id);
+                }
+            } else {
+                x.temper = (x.temper + 5).min(100);
+                send_to(out, &x.viewers, &pk::actor_event(rid, 6, 0));
+                off.push(cid);
+                continue;
+            }
+        }
+        // ラクダのダッシュ（跳ぶキーを押した: 2.75 秒おき。dash_action の horizontal_momentum 20・vertical 0.6）
+        if d.special == super::newmob::Special::Camel && x.saddled {
+            let jumping = flags & ((1u128 << pk::input::JUMPING) | (1u128 << 3)) != 0;
+            if jumping && x.jump_hold == 0 && x.age >= x.ai.x.cd {
+                x.ai.x.cd = x.age + 55;
+                let a = yaw.to_radians();
+                let h = (20.0 * d.speed).min(1.8);
+                x.vel = [-a.sin() * h, 0.6, a.cos() * h];
+                x.on_ground = false;
+                x.ai.x.hi |= 1 << (super::newmob::F_DASH_TIMEOUT - 64);
+                x.meta_dirty = true;
+                send_to(out, &x.viewers, &pk::set_actor_motion(rid, x.vel, 0));
+                if super::dbg() {
+                    eprintln!("乗る: ラクダ {rid} のダッシュ");
+                }
+            }
+            x.jump_hold = jumping as u16;
+        }
+        // オウムガイのダッシュ（跳ぶキー: dash_action。水中 154・陸 42・2 秒おき。more2.rs）
+        if matches!(d.special, super::newmob::Special::Nautilus | super::newmob::Special::ZombieNautilus) && x.saddled {
+            let jumping = flags & ((1u128 << pk::input::JUMPING) | (1u128 << 3)) != 0;
+            if jumping && x.jump_hold == 0 && super::more2::nautilus_dash(x, yaw, water) {
+                send_to(out, &x.viewers, &pk::set_actor_motion(rid, x.vel, 0));
+                if super::dbg() {
+                    eprintln!("乗る: オウムガイ {rid} のダッシュ（水中 {water}）");
+                }
+            }
+            x.jump_hold = jumping as u16;
+        }
+        // クライアントが自分の位置を動かしてきたら、乗り物をそこへ（実機の予測）
+        let moved: f32 = (0..3).map(|i| (cpos[i] - x.rider_seen[i]).powi(2)).sum();
+        x.rider_seen = cpos;
+        if moved > 0.0001 && moved < 100.0 {
+            let o = seat_offset(x);
+            x.pos = [cpos[0] - o[0], cpos[1] - o[1], cpos[2] - o[2]];
+            x.vel = [0.0; 3];
+            x.driven_at = x.age.max(1);
+            continue;
+        }
+        if x.driven_at > 0 && x.age < x.driven_at + 10 {
+            continue;
+        }
+        // サーバーが動かす
+        let r = d.ride.as_ref().unwrap();
+        let fwd = mv[1].clamp(-1.0, 1.0);
+        let side = mv[0].clamp(-1.0, 1.0);
+        match (&r.control, d.vehicle) {
+            (Control::Vehicle, Some(VehicleKind::Boat)) => {
+                // 左右で向きを変え、前後で進む
+                x.yaw -= side * 4.0;
+                let sp = if water { 0.3 } else { 0.06 };
+                let a = x.yaw.to_radians();
+                if fwd.abs() > 0.01 {
+                    x.vel[0] = -a.sin() * sp * fwd;
+                    x.vel[2] = a.cos() * sp * fwd;
+                }
+            }
+            (Control::Vehicle, Some(VehicleKind::Minecart)) => {
+                // 前へ押す（見ている向き。cart.rs がレールの向きに直し、止まりかけのときだけ使う）
+                if fwd > 0.01 {
+                    let a = yaw.to_radians();
+                    x.cart_push = [-a.sin() * 0.1, a.cos() * 0.1];
+                }
+            }
+            // 行動パックのモブは input_ground_controlled だけで動かせる（鞍・懐きは要らない）
+            (Control::Ground, _) if d.custom.is_some() || ((x.tamed || d.special == super::newmob::Special::Camel) && x.saddled) => {
+                walk(x, yaw, fwd, side, x.move_speed.unwrap_or(d.speed) * 1.2);
+                // 跳ぶ: 押している間ためて、離したら跳ぶ（ジャンプのキー = Jumping 6・JumpDown 3）
+                let jumping = flags & ((1u128 << pk::input::JUMPING) | (1u128 << 3)) != 0;
+                let charge = d.custom.is_none() || d.bpx.as_deref().is_some_and(|b| b.power_jump == Some(true));
+                if d.special == super::newmob::Special::Camel {
+                    // ダッシュは上で
+                } else if !charge {
+                    // 行動パックのモブで can_power_jump が無い: ためずに押したら跳ぶ（horse.jump_strength の強さ）
+                    if jumping && x.on_ground && x.jump_strength > 0.0 {
+                        x.vel[1] = x.jump_strength;
+                        x.on_ground = false;
+                    }
+                } else if jumping && x.jump_strength > 0.0 {
+                    x.jump_hold = x.jump_hold.saturating_add(1).min(40);
+                } else if x.jump_hold > 0 {
+                    let power = jump_power(x.jump_hold);
+                    x.jump_hold = 0;
+                    if x.on_ground && power > 0.0 {
+                        let a = x.yaw.to_radians();
+                        x.vel[1] = x.jump_strength * power;
+                        x.vel[0] += -a.sin() * 0.4 * power;
+                        x.vel[2] += a.cos() * 0.4 * power;
+                        x.on_ground = false;
+                        if super::dbg() {
+                            eprintln!("乗る: {} {rid} が跳んだ（力 {power:.2}・上へ {:.2}）", d.id, x.vel[1]);
+                        }
+                    }
+                }
+            }
+            // ハッピーガスト: 向き（上下も）へ飛ぶ・跳ぶキーで上へ（free_camera_controlled・vertical_movement_action）
+            (Control::None, _) if d.special == super::newmob::Special::HappyGhast && x.decor.is_some() => {
+                let up = flags & ((1u128 << pk::input::JUMPING) | (1u128 << 3)) != 0;
+                super::more2::ghast_drive(x, yaw, pitch, fwd, side, up);
+            }
+            (Control::Item(item), _) if held.as_deref() == Some(item.as_str()) && x.saddled => walk(x, yaw, 1.0, 0.0, x.move_speed.unwrap_or(d.speed) * 0.9),
+            _ => {}
+        }
+    }
+    for cid in off {
+        dismount_in(m, sessions, cid, out);
+    }
+}
+
+/// 乗った人の向きへ歩く（馬・ブタ）。
+fn walk(x: &mut Mob, yaw: f32, fwd: f32, side: f32, speed: f32) {
+    x.yaw = yaw;
+    x.head_yaw = yaw;
+    let a = yaw.to_radians();
+    let (f, sd) = ([-a.sin(), a.cos()], [a.cos(), a.sin()]);
+    let v = [f[0] * fwd + sd[0] * side, f[1] * fwd + sd[1] * side];
+    let l = (v[0] * v[0] + v[1] * v[1]).sqrt();
+    if l < 0.01 {
+        return;
+    }
+    x.vel[0] = v[0] / l * speed;
+    x.vel[2] = v[1] / l * speed;
+    if x.on_ground {
+        x.ai.jump_cd = 0;
+    }
+}
+
+/// 乗っている人の位置を乗り物に合わせる（モブの tick の後）。乗り物が消えた人は降ろす。
+pub fn follow(m: &Mobs, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
+    for (&id, s) in sessions.iter_mut() {
+        if let Some((rid, _, _)) = s.body.riding {
+            if !m.list.get(&rid).is_some_and(|x| rides(x, id)) {
+                s.body.riding = None;
+                out.push(id, pk::set_actor_link(rid as i64, s.runtime_id as i64, 0, false, true));
+            }
+        }
+    }
+    for x in m.list.values() {
+        let Some((cid, _)) = x.rider else { continue };
+        // 乗客はいつもサーバーが席へ置く
+        if let Some((pid, _)) = x.passenger {
+            if let Some(s) = sessions.get_mut(&pid) {
+                let o = seat_world(x, 1);
+                s.position = [x.pos[0] + o[0], x.pos[1] + o[1], x.pos[2] + o[2]];
+            }
+        }
+        if x.driven_at > 0 && x.age < x.driven_at + 10 {
+            continue;
+        }
+        if let Some(s) = sessions.get_mut(&cid) {
+            let o = seat_offset(x);
+            s.position = [x.pos[0] + o[0], x.pos[1] + o[1], x.pos[2] + o[2]];
+        }
+    }
+}
+
+/// ボート・トロッコ・スポーンエッグを置く（ブロックをクリックしたとき。blocks/mod.rs の use_on から）。置いたら true。
+#[allow(clippy::too_many_arguments)]
+pub fn place_item(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, pos: [i32; 3], face: u8, h: &Stack, out: &mut Outbox) -> bool {
+    let name = shared.tables.name(h.id).to_string();
+    let n = name.trim_start_matches("minecraft:");
+    let Some(s) = sessions.get(&id) else { return false };
+    let yaw = s.yaw;
+    let side = crate::game::blocks::place::side(pos, face);
+    let w = shared.world();
+    let clicked = w.and_then(|w| w.block_at(pos, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(shared.air);
+    let clicked_name = shared.blocks.by_hash(clicked).map(|b| b.name.as_str()).unwrap_or("");
+    let (def_name, at, variant) = if let Some(wood) = n.strip_suffix("_chest_boat") {
+        ("minecraft:chest_boat", boat_spot(pos, side, clicked_name), boat_variant(wood))
+    } else if let Some(wood) = n.strip_suffix("_boat").or_else(|| n.strip_suffix("_raft")) {
+        ("minecraft:boat", boat_spot(pos, side, clicked_name), boat_variant(wood))
+    } else if matches!(n, "minecart" | "chest_minecart" | "hopper_minecart" | "tnt_minecart" | "command_block_minecart") {
+        // レールの上だけ（坂は高さを合わせる。cart.rs）
+        let Some(at) = super::cart::place_spot(&mut ents.mobs, shared, pos) else { return false };
+        let def: &'static str = match n {
+            "chest_minecart" => "minecraft:chest_minecart",
+            "hopper_minecart" => "minecraft:hopper_minecart",
+            "tnt_minecart" => "minecraft:tnt_minecart",
+            "command_block_minecart" => "minecraft:command_block_minecart",
+            _ => "minecraft:minecart",
+        };
+        let _ = clicked_name;
+        (def, at, 0)
+    } else if n == "end_crystal" {
+        // エンドクリスタル（黒曜石・岩盤の上。dragon.rs）
+        return super::dragon::place_crystal(ents, sessions, shared, id, pos, out);
+    } else if n == "painting" {
+        // 絵画（壁の横の面。置ける大きさからでたらめに。hanging.rs）
+        let gm = s.game_mode;
+        if !super::hanging::place_painting(ents, sessions, shared, id, pos, face, out) {
+            return false;
+        }
+        if gm != 1 {
+            super::life::use_held(sessions, shared, id, None, out);
+        }
+        return true;
+    } else if n == "armor_stand" {
+        // 防具立て（クリックした面の外。置いた人の方を向く・45 度刻み）
+        let Some(def) = super::tables().find("minecraft:armor_stand") else { return false };
+        let at = [side[0] as f32 + 0.5, side[1] as f32, side[2] as f32 + 0.5];
+        let rid = ents.mobs.spawn(shared, def, at, super::armor_stand::place_yaw(yaw), true);
+        out.broadcast(sessions, &crate::proto::packets::level_event(1063, at, 0), None);
+        if super::dbg() {
+            eprintln!("置く: 防具立て {rid} {at:?} 向き {}", super::armor_stand::place_yaw(yaw));
+        }
+        if s.game_mode != 1 {
+            super::life::use_held(sessions, shared, id, None, out);
+        }
+        return true;
+    } else if let Some(mob) = n.strip_suffix("_spawn_egg") {
+        // スポーンエッグ（クリックした面の外）
+        let t = super::tables();
+        let Some(def) = t.find(mob) else { return false };
+        ents.mobs.spawn(shared, def, [side[0] as f32 + 0.5, side[1] as f32, side[2] as f32 + 0.5], yaw + 180.0, true);
+        if s.game_mode != 1 {
+            super::life::use_held(sessions, shared, id, None, out);
+        }
+        return true;
+    } else if let Some(ent) = crate::game::bp::item::get(&name).and_then(|x| x.place_entity.as_ref().map(|e| (e, &x.place_on))) {
+        // 行動パックの entity_placer（use_on があればそのブロックの上だけ）
+        if !ent.1.is_empty() && !ent.1.iter().any(|b| b == clicked_name) {
+            return false;
+        }
+        let t = super::tables();
+        let Some(def) = t.find(ent.0) else { return false };
+        ents.mobs.spawn_ex(shared, def, [side[0] as f32 + 0.5, side[1] as f32, side[2] as f32 + 0.5], yaw + 180.0, true, Some("minecraft:entity_spawned"));
+        if s.game_mode != 1 {
+            super::life::use_held(sessions, shared, id, None, out);
+        }
+        return true;
+    } else {
+        return false;
+    };
+    let Some(def) = super::tables().find(def_name) else { return false };
+    let rid = ents.mobs.spawn(shared, def, at, yaw, true);
+    if let Some(m) = ents.mobs.list.get_mut(&rid) {
+        m.variant = variant;
+    }
+    if super::dbg() {
+        eprintln!("置く: {def_name} {rid} {at:?}");
+    }
+    if s.game_mode != 1 {
+        super::life::use_held(sessions, shared, id, None, out);
+    }
+    true
+}
+
+fn boat_spot(pos: [i32; 3], side: [i32; 3], clicked: &str) -> [f32; 3] {
+    if clicked.ends_with("water") {
+        [pos[0] as f32 + 0.5, pos[1] as f32 + 0.9, pos[2] as f32 + 0.5]
+    } else {
+        [side[0] as f32 + 0.5, side[1] as f32, side[2] as f32 + 0.5]
+    }
+}
+
+/// ボートの木の種類 → Variant（BDS: oak 0・spruce 1・birch 2・jungle 3・acacia 4・dark_oak 5・mangrove 6・bamboo 7・cherry 8・pale_oak 9）
+pub fn boat_variant(wood: &str) -> i32 {
+    ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "bamboo", "cherry", "pale_oak"].iter().position(|w| *w == wood).unwrap_or(0) as i32
+}
+
+/// 壊れた乗り物が落とす物
+pub fn vehicle_drop(m: &Mob) -> Option<String> {
+    let d = m.def();
+    match d.vehicle? {
+        // 付きのトロッコはそのまま（BDS と同じ。中身は drop_contents）
+        VehicleKind::Minecart => Some(d.id.clone()),
+        VehicleKind::Boat => {
+            let woods = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "bamboo", "cherry", "pale_oak"];
+            let w = woods.get(m.variant as usize).copied().unwrap_or("oak");
+            let chest = if d.id == "minecraft:chest_boat" { "_chest" } else { "" };
+            Some(if w == "bamboo" { format!("minecraft:bamboo{chest}_raft") } else { format!("minecraft:{w}{chest}_boat") })
+        }
+    }
+}
+
+pub fn is_vehicle(m: &Mob) -> bool {
+    m.def().brain == Brain::Vehicle
+}
+
+/// 馬の形の持ち物か（0 番が鞍の場所）
+fn horse_like(m: &Mob) -> bool {
+    inventory_size(m).is_some() && m.def().vehicle.is_none()
+}
+
+fn one(shared: &Shared, name: &str) -> Option<Stack> {
+    let info = shared.tables.by_name(name)?;
+    Some(Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 })
+}
+
+/// 触る: ロバ・ラバ・ラマにチェストを付ける／しゃがんで持ち物を開く。何かしたら true。
+pub fn interact_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
+    let Some(s) = sessions.get(&id) else { return false };
+    let sneaking = s.body.sneaking;
+    let held = s.inv.held().map(|h| shared.tables.name(h.id).to_string());
+    let busy = s.container.is_some() || s.trading.is_some() || s.entity_inv.is_some();
+    let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
+    if m.dead.is_some() || m.is_baby() {
+        return false;
+    }
+    // チェストを付ける（飼い慣らしたロバ・ラバ・ラマ）
+    if held.as_deref() == Some("minecraft:chest") && can_chest(m) && m.tamed && !m.chested {
+        m.chested = true;
+        m.persistent = true;
+        m.meta_dirty = true;
+        if let Some(inv) = m.inv.as_mut() {
+            inv.resize(16, None);
+        }
+        send_to(out, &m.viewers, &super::mob_sound("armor.equip_generic", m.center(), &m.def().id));
+        if super::dbg() {
+            eprintln!("持ち物: {} {target} にチェストを付けた", m.def().id);
+        }
+        super::life::use_held(sessions, shared, id, None, out);
+        return true;
+    }
+    // 馬の鎧・ラマのじゅうたんを持って触る → 付ける（空いているときだけ）
+    if let Some(h) = held.as_deref() {
+        let horse = m.def().id == "minecraft:horse";
+        let llama = matches!(m.def().id.as_str(), "minecraft:llama" | "minecraft:trader_llama");
+        if m.tamed && !sneaking && ((horse && armor_points_of(h) > 0.0) || (llama && h.ends_with("_carpet"))) && body_item(m).is_none() {
+            let Some(st) = sessions.get(&id).and_then(|s| s.inv.held().cloned()) else { return false };
+            if !put_body(m, &st, &shared.tables, out) {
+                return false;
+            }
+            if super::dbg() {
+                eprintln!("持ち物: {} {target} に {h} を付けた", m.def().id);
+            }
+            super::life::use_held(sessions, shared, id, None, out);
+            return true;
+        }
+    }
+    // チェスト・ホッパー付きトロッコはしゃがまなくても開く
+    let cart = m.def().vehicle == Some(VehicleKind::Minecart);
+    if (!sneaking && !cart) || busy {
+        return false;
+    }
+    let Some(n) = inventory_size(m) else { return false };
+    let horse = horse_like(m);
+    if horse && !m.tamed {
+        return false;
+    }
+    let mut items = m.inv.clone().unwrap_or_default();
+    items.resize(n, None);
+    if horse {
+        items[0] = if m.saddled { one(shared, "minecraft:saddle") } else { None };
+    }
+    m.inv = Some(items.clone());
+    m.persistent = true;
+    // 馬 12・チェスト付きトロッコ 10・ホッパー付きトロッコ 11・チェスト付きボート 34（protocol/container.go）
+    let ty = match m.def().id.as_str() {
+        _ if horse => 12,
+        "minecraft:chest_minecart" => 10,
+        "minecraft:hopper_minecart" => 11,
+        _ => 34,
+    };
+    let pos = [m.pos[0].floor() as i32, m.pos[1].floor() as i32, m.pos[2].floor() as i32];
+    let window = shared.bw().lock().unwrap().window();
+    let s = sessions.get_mut(&id).unwrap();
+    s.inv.opened = Some(vec![None; n]);
+    for (i, it) in items.into_iter().enumerate() {
+        s.inv.set(crate::game::inventory::Inv::Opened, i, it);
+    }
+    s.inv.horse = horse;
+    s.entity_inv = Some((target, window));
+    crate::script::events::entity_container(s, m, true);
+    out.push(id, pk::container_open(window, ty, pos, target as i64));
+    out.push(id, crate::game::inventory::inventory_content(window as u32, s.inv.opened.as_ref().unwrap(), &shared.tables));
+    if super::dbg() {
+        eprintln!("持ち物: {} が {target} の持ち物を開いた（{n} 個・窓 {window}）", s.identity.display_name);
+    }
+    true
+}
+
+/// 開いている持ち物が変わった・閉じた: モブへ戻す（馬は 0 番の鞍で鞍を付け外し）。
+pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, closed: bool, out: &mut Outbox) {
+    let Some(s) = sessions.get_mut(&id) else { return };
+    let Some((rid, _)) = s.entity_inv else { return };
+    let items = s.inv.opened.clone();
+    if closed {
+        s.entity_inv = None;
+        s.inv.opened = None;
+        s.inv.horse = false;
+    }
+    let Some(m) = ents.mobs.list.get_mut(&rid) else { return };
+    if closed {
+        if let Some(s) = sessions.get(&id) {
+            crate::script::events::entity_container(s, m, false);
+        }
+    }
+    let Some(mut items) = items else { return };
+    let body_before = body_item(m);
+    if horse_like(m) {
+        let saddle = items[0].take().is_some_and(|x| shared.tables.name(x.id) == "minecraft:saddle");
+        if saddle != m.saddled {
+            m.saddled = saddle;
+            m.meta_dirty = true;
+            if saddle {
+                send_to(out, &m.viewers, &super::mob_sound("saddle", m.center(), &m.def().id));
+            }
+        }
+    }
+    m.inv = Some(items);
+    m.persistent = true;
+    // 馬の鎧の場所（1 番）が変わった → 見ている人へ
+    let body = body_item(m);
+    refresh_body(m, &shared.tables);
+    if body.as_ref().map(|x| (x.id, x.count)) != body_before.as_ref().map(|x| (x.id, x.count)) {
+        send_to(out, &m.viewers, &body_packet(m, &shared.tables));
+    }
+    if super::dbg() {
+        let n = m.inv.as_ref().map(|v| v.iter().filter(|x| x.is_some()).count()).unwrap_or(0);
+        eprintln!("持ち物: {rid} の中身 {n} 個（鞍 {}）{}", m.saddled, if closed { "・閉じた" } else { "" });
+    }
+}
+
+/// 死ぬ・壊れるとき: 持ち物とチェストを落とす（鞍は mod.rs の on_death が落とす）。
+pub fn drop_contents(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
+    let horse = horse_like(m);
+    let c = m.center();
+    let mut drops: Vec<Stack> = m.inv.take().unwrap_or_default().into_iter().enumerate().filter(|(i, _)| !(horse && *i == 0)).filter_map(|(_, x)| x).collect();
+    if m.chested {
+        m.chested = false;
+        drops.extend(one(shared, "minecraft:chest"));
+    }
+    drops.extend(m.decor.take());
+    for st in drops {
+        ents.spawn_item(shared, sessions, out, st, c, [0.0, 0.2, 0.0], 10);
+    }
+}
+
+/// 体に着けている物（馬の鎧 = 持ち物の 1 番・ラマのじゅうたん）
+pub fn body_item(m: &Mob) -> Option<Stack> {
+    match m.def().id.as_str() {
+        "minecraft:horse" => m.inv.as_ref().and_then(|v| v.get(1).cloned().flatten()),
+        "minecraft:llama" | "minecraft:trader_llama" | "minecraft:wolf" | "minecraft:happy_ghast" => m.decor.clone(),
+        _ => None,
+    }
+}
+
+/// MobArmorEquipment（体の場所）
+pub fn body_packet(m: &Mob, t: &crate::game::items::Tables) -> Vec<u8> {
+    crate::game::inventory::mob_armor_body(m.rid, &body_item(m), t)
+}
+
+/// 馬の鎧の防御点（Java/Bedrock: 革 3・銅 4・鉄 5・金 7・ダイヤ 11・ネザライト 19）
+pub fn armor_points_of(name: &str) -> f32 {
+    match name.trim_start_matches("minecraft:") {
+        "leather_horse_armor" => 3.0,
+        "copper_horse_armor" => 4.0,
+        "iron_horse_armor" => 5.0,
+        "golden_horse_armor" => 7.0,
+        "diamond_horse_armor" => 11.0,
+        "netherite_horse_armor" => 19.0,
+        _ => 0.0,
+    }
+}
+
+/// 鎧でダメージを減らす（Java の式・頑丈さ 0: max(点/5, 点 − ダメージ/2) を 20 まで、1/25 ずつ）。
+/// 落下・火・魔法などは減らさない。
+pub fn armor_reduce(m: &Mob, dmg: f32, cause: &str) -> f32 {
+    if matches!(cause, "fall" | "fire_tick" | "magic" | "starve" | "drowning" | "void" | "suffocation") {
+        return dmg;
+    }
+    armor_formula(dmg, m.body_pts)
+}
+
+/// 馬の鎧・ラマのじゅうたんを 1 つ付ける（触る・ディスペンサー共通。飼い慣らしていて空いているときだけ）
+pub fn put_body(m: &mut Mob, st: &Stack, t: &crate::game::items::Tables, out: &mut Outbox) -> bool {
+    let name = t.name(st.id);
+    let horse = m.def().id == "minecraft:horse";
+    let llama = matches!(m.def().id.as_str(), "minecraft:llama" | "minecraft:trader_llama");
+    if m.dead.is_some() || m.is_baby() || !m.tamed || body_item(m).is_some() || !((horse && armor_points_of(name) > 0.0) || (llama && name.ends_with("_carpet"))) {
+        return false;
+    }
+    let mut one = st.clone();
+    one.count = 1;
+    one.stack_id = 0;
+    if horse {
+        let inv = m.inv.get_or_insert_with(|| vec![None; 2]);
+        inv.resize(inv.len().max(2), None);
+        inv[1] = Some(one);
+    } else {
+        m.decor = Some(one);
+    }
+    m.persistent = true;
+    refresh_body(m, t);
+    send_to(out, &m.viewers, &body_packet(m, t));
+    send_to(out, &m.viewers, &super::mob_sound("armor.equip_generic", m.center(), &m.def().id));
+    true
+}
+
+/// 体に着けた物が変わった: 防御点を覚え直す
+pub fn refresh_body(m: &mut Mob, t: &crate::game::items::Tables) {
+    m.body_pts = body_item(m).map(|s| armor_points_of(t.name(s.id))).unwrap_or(0.0);
+}
+
+pub fn armor_formula(dmg: f32, pts: f32) -> f32 {
+    if pts <= 0.0 {
+        return dmg;
+    }
+    let eff = (pts / 5.0).max(pts - dmg / 2.0).min(20.0);
+    dmg * (1.0 - eff / 25.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn jump_powers() {
+        assert_eq!(jump_power(0), 0.0);
+        assert!((jump_power(5) - 0.5).abs() < 1e-6);
+        assert!((jump_power(10) - 1.0).abs() < 1e-6);
+        assert!(jump_power(30) < 0.82);
+    }
+
+    #[test]
+    fn horse_armor() {
+        assert_eq!(armor_formula(10.0, 0.0), 10.0);
+        // ダイヤ 11 点・10 ダメージ → max(2.2, 6) = 6 → 10 × 0.76
+        assert!((armor_formula(10.0, 11.0) - 7.6).abs() < 1e-4);
+        assert!(armor_formula(4.0, 3.0) < 4.0);
+        assert_eq!(armor_points_of("minecraft:iron_horse_armor"), 5.0);
+    }
+
+    #[test]
+    fn boat_variants() {
+        assert_eq!(boat_variant("oak"), 0);
+        assert_eq!(boat_variant("cherry"), 8);
+        assert_eq!(boat_variant("pale_oak"), 9);
+    }
+}
+
+/// モブに乗るモブ（襲撃のラヴェジャーに乗るピリジャー・ヴィンディケーター・エヴォーカー。raid.rs）。毎 tick、乗っているモブだけ。
+/// 乗っている方は乗り物の上（ラヴェジャーの席 2.1）に置き、乗り物が見えている人へ SetActorLink（1 = 乗る）を 1 回送る。
+/// 乗り物が死んだ・消えたら降りる（0 = 外す）。
+pub fn mob_riders(m: &mut Mobs, out: &mut Outbox) {
+    let riders: Vec<u64> = m.list.values().filter(|x| x.mount.is_some()).map(|x| x.rid).collect();
+    for r in riders {
+        let Some(v) = m.list.get(&r).and_then(|x| x.mount) else { continue };
+        // ラクダハスクの席（前後 2 つ。more.rs）
+        let husk = m.list.get(&v).zip(m.list.get(&r)).and_then(|(a, b)| super::more::seat(a, b));
+        let seat = m.list.get(&v).filter(|x| x.dead.is_none() && x.health > 0.0).map(|x| (x.pos, x.yaw, x.viewers.clone(), x.def().height));
+        let x = m.list.get_mut(&r).unwrap();
+        match seat {
+            Some((p, yaw, vviewers, h)) if x.dead.is_none() => {
+                // 席の高さ（ラヴェジャー 2.1。ほかは体の高さの 0.75）
+                let up = if h > 2.0 { 2.1 } else { h * 0.75 };
+                let (up, fwd) = husk.map(|s| (s.0[0], s.0[1])).unwrap_or((up, 0.0));
+                let a = yaw.to_radians();
+                x.pos = [p[0] - a.sin() * fwd, p[1] + up, p[2] + a.cos() * fwd];
+                x.vel = [0.0; 3];
+                x.on_ground = true;
+                x.ai.goal = None;
+                x.ai.path.clear();
+                if x.ai.look_at.is_none() {
+                    x.yaw = yaw;
+                }
+                let new: Vec<ConnId> = x.viewers.iter().copied().filter(|c| vviewers.contains(c) && !x.mount_sent.contains(c)).collect();
+                for c in new {
+                    out.push(c, pk::set_actor_link(v as i64, r as i64, husk.map_or(1, |s| s.1), true, false));
+                    x.mount_sent.insert(c);
+                }
+                x.mount_sent.retain(|c| x.viewers.contains(c));
+            }
+            _ => {
+                for &c in &x.mount_sent {
+                    out.push(c, pk::set_actor_link(v as i64, r as i64, 0, true, false));
+                }
+                x.mount_sent.clear();
+                x.mount = None;
+            }
+        }
+    }
+}

@@ -1,0 +1,1714 @@
+//! レッドストーンの計算（ワールドの読み書きは `World` を通す。単体テストでは表のワールドを使う）。
+//!
+//! 統合版の時間の決まり（12/6 BDS 1.26.66 で撮って合わせた。tick = ゲームの tick、1 rt = 2 tick）:
+//! - 回路の計算（eval）は 2 tick に 1 回（偶数の tick）。
+//! - 信号の源（レバー・ボタン・レッドストーンブロック・感圧板・観察者など）の変化は、2 tick 後から回路に見える
+//!   （変化した tick を T として、T+2 以降の最初の eval）。それまでの回路は前の状態を見る（`pview`）。
+//! - 線（レッドストーンの粉）は同じ eval の中で一度に届く。ランプ・ピストン・ドアなど受ける側も同じ eval で動く。
+//! - リピーターは入力の変化を見た eval から (遅延-1) rt 後に出力を変える。出力が入ったら最低でも遅延 rt の間は入れたまま（短いパルスを延ばす）。
+//! - たいまつ・コンパレーターは入力を見た eval で変わる。ただしキャパシタ（たいまつ・リピーター・コンパレーター）が
+//!   ほかのキャパシタの変化を見るのは次の eval（同じ eval の中では前の値を読む）。
+//! - ランプは信号が切れてから 2 rt 後に消える。
+//! - 観察者は前のブロックが変わった 2 tick 後に入り、さらに 2 tick 後に切れる。
+//! - たいまつは 60 tick の間に 8 回消えると焼き切れ、まわりのブロックが変わるまで消えたまま。
+//! - ピストン: 動力を見た eval で PistonArm を State 1 に、次の tick に動くブロック（moving_block）と頭、
+//!   その次に音と State 2、その次に動いたブロックが落ち着く。押せるのは 12 個まで。
+//!
+//! 軽さ: 毎 tick 全部を見ない。変わった位置のまわりだけを「触った」として次の eval で見直す。
+//! 線は触った線のつながり（網）だけを、強さの段ごとに一度で計算する（同じ線を何度も更新しない）。
+//! 1 tick の仕事の上限 `MAX_WORK` を超えたら残りを次の eval へ回す。
+
+use super::kind::{opp, side, Plate, Table, BREAKS, HAS_BE, HONEY, HORIZ, IMMOVABLE, K, LIQUID, MEASURABLE, P, SLIME};
+use crate::data::Blocks;
+use crate::game::blocks::state::{self, V};
+use crate::proto::nbt::{Compound, Value};
+use super::kind::{Map as HashMap, Set as HashSet};
+use std::collections::{BTreeMap, VecDeque};
+
+mod piston;
+
+/// 1 tick の仕事（触った位置を調べる・線を計算する・部品を評価する、の数）の上限
+pub const MAX_WORK: usize = 10_000;
+/// 1 つの網の線の数の上限
+pub const MAX_NET: usize = 8192;
+/// ピストンが押せる数
+pub const PUSH_LIMIT: usize = 12;
+
+/// ワールドへの出入り口
+pub trait World {
+    fn get(&mut self, p: P) -> u32;
+    fn set(&mut self, p: P, rid: u32);
+    /// 書くが、見た目（プレイヤーへの知らせ）は 2 tick 後（BDS はキャパシタから来た線の見た目を次の eval で送る）
+    fn set_late(&mut self, p: P, rid: u32) {
+        self.set(p, rid)
+    }
+    fn be(&mut self, p: P) -> Option<Compound>;
+    fn set_be(&mut self, p: P, be: Option<Compound>);
+    /// そのチャンクを動かしてよいか（近くにプレイヤーがいる）
+    fn active(&mut self, p: P) -> bool;
+    fn fx(&mut self, fx: Fx);
+    fn blocks(&self) -> &Blocks;
+    /// アイテムの名前 → 1 つの場所に積める数
+    fn max_stack(&self, name: &str) -> u8;
+    /// TNT に火がつくか（gamerule tntexplodes）
+    fn tnt_ignites(&self) -> bool {
+        true
+    }
+}
+
+/// 音・ブロックエンティティ・ほかの仕組みへの知らせ
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fx {
+    Sound(&'static str, P, i32),
+    /// BlockActorData を送る（ワールドへは書かない。書くものは set_be で別に書く）
+    Be(P, Compound),
+    /// コマンドブロックの信号
+    Cmd(P, bool),
+    /// TNT に火がついた（ブロックはもう消してある）
+    Tnt(P),
+    /// 火のついた TNT が爆発する
+    Explode(P),
+    /// ディスペンサー・ドロッパーが 1 個出す（面, ドロッパーか）
+    Dispense(P, u8, bool),
+    /// 音符ブロック（楽器, 高さ）
+    Note(P, i32, i32),
+    /// ピストンで壊れた（ドロップを出す。ブロックエンティティがあれば中身・模様もドロップへ。ワールドからはもう消してある）
+    Drop(P, u32, Option<Compound>),
+    /// ピストンで動かす・壊す前に、開いている画面を閉じて中身をワールドへ書く（ブロックエンティティを持つもの）
+    Unload(Vec<P>),
+    /// ピストンで動いて落ち着いた（かまど・醸造台が燃えていれば続ける）
+    Attach(P),
+    Bell(P),
+}
+
+#[derive(Clone, Debug)]
+enum Task {
+    /// 線の形を直す
+    Shape(P),
+    ObsOn(P),
+    ObsOff(P),
+    LampOff(P),
+    /// 観察者の前のランプ（BDS は観察者が入った次の tick に点ける）
+    LampOn(P),
+    /// ディスペンサー・ドロッパーが出す
+    Fire(P),
+    /// 観察者の後ろのピストン（BDS は観察者が入った次の tick に伸び始める）。(ピストン, 観察者)
+    ObsPiston(P, P),
+    LampOffFront(P),
+    /// ピストンの動きの段
+    Piston(P),
+    /// 感圧板を見直す
+    Plate(P),
+    /// 火のついた TNT
+    Tnt(P),
+}
+
+/// ピストンの動き
+#[derive(Clone, Debug)]
+struct Move {
+    extend: bool,
+    face: u8,
+    sticky: bool,
+    /// 動かすブロック（元の位置, ブロック）
+    blocks: Vec<(P, u32)>,
+    /// 壊すブロック
+    breaks: Vec<(P, u32)>,
+    step: u8,
+    /// 動かすブロックのブロックエンティティ（blocks と同じ並び。行き先の座標に直したもの）
+    bes: Vec<Option<Compound>>,
+    /// 運ぶ・壊すブロックエンティティの元の位置（動き出す前に画面を閉じる）
+    be_ps: Vec<P>,
+}
+
+/// エンジンの状態（ワールドのブロックの状態にない、少しの記録だけ）
+#[derive(Default)]
+pub struct Engine {
+    now: u64,
+    /// 回路が見ている信号の源（位置 → (見えている状態, まだ見えていない変化 (tick, 状態))）
+    pview: HashMap<P, (u32, VecDeque<(u64, u32)>)>,
+    /// eval の tick → 触った位置
+    touch_at: BTreeMap<u64, Vec<P>>,
+    /// 次の eval で評価するキャパシタ
+    caps_next: HashSet<P>,
+    /// tick → 予約の仕事
+    tasks: BTreeMap<u64, Vec<Task>>,
+    /// リピーター: 次に出力を変える tick
+    rep_due: HashMap<P, u64>,
+    /// リピーター: 出力が入った tick（短いパルスを延ばす）
+    rep_on_since: HashMap<P, u64>,
+    /// コンパレーターの出力の強さ
+    pub comp_out: HashMap<P, u8>,
+    /// たいまつが消えた tick（焼き切れ）
+    torch_offs: HashMap<P, Vec<u64>>,
+    burned: HashSet<P>,
+    /// ランプを消す予約
+    lamp_off: HashMap<P, u64>,
+    /// この tick に消すか決めるランプ
+    lamp_due: Vec<P>,
+    /// 観察者が切れて消すと決めたランプ
+    front_off: HashSet<P>,
+    /// 観察者の予約済み
+    obs_pending: HashSet<P>,
+    /// 受ける部品の前の信号（立ち上がりで動くもの）
+    cons_pow: HashMap<P, bool>,
+    /// ピストンの動き
+    moves: HashMap<P, Move>,
+    /// 動きの途中の moving_block → ピストン
+    moving: HashMap<P, P>,
+    /// 押されている感圧板（離れて戻す時刻）
+    plates: HashMap<P, u64>,
+    /// 感圧板の上に乗っている数（最後に見た tick の）
+    plate_counts: HashMap<P, (u32, u32)>,
+    /// 日照センサー
+    pub daylight: HashSet<P>,
+    /// 1 tick の仕事
+    work: usize,
+    /// 上限を超えた（位置, 数）。外でログに出す
+    pub overflow: Vec<(P, usize)>,
+    /// 数（試験・計測用）
+    pub stats: Stats,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Stats {
+    pub evals: u64,
+    pub wires: u64,
+    pub caps: u64,
+    pub cons: u64,
+    pub writes: u64,
+    pub reads: u64,
+}
+
+fn now_eval(t: u64) -> u64 {
+    // T 以上の最初の偶数
+    t + (t & 1)
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
+    /// 予約がまだあるか（試験用）
+    pub fn idle(&self) -> bool {
+        self.touch_at.is_empty() && self.caps_next.is_empty() && self.tasks.is_empty() && self.rep_due.is_empty() && self.pview.is_empty() && self.moves.is_empty()
+    }
+
+    fn task(&mut self, at: u64, t: Task) {
+        self.tasks.entry(at).or_default().push(t);
+    }
+
+    fn touch(&mut self, at: u64, p: P) {
+        self.touch_at.entry(now_eval(at)).or_default().push(p);
+    }
+
+    // ---- 読む ----
+
+    /// 回路から見たブロック（信号の源は 2 tick 遅れて見える）
+    fn rget(&mut self, w: &mut dyn World, p: P) -> u32 {
+        self.stats.reads += 1;
+        if !self.pview.is_empty() {
+            if let Some((seen, _)) = self.pview.get(&p) {
+                return *seen;
+            }
+        }
+        w.get(p)
+    }
+
+    fn kind(&mut self, t: &Table, w: &mut dyn World, p: P) -> K {
+        let r = self.rget(w, p);
+        t.kind(r)
+    }
+
+    /// q の部品が面 f の向こう（隣）へ出す信号（線を除く）
+    fn out_toward(&self, q: P, k: K, f: u8) -> u8 {
+        match k {
+            K::RsBlock => 15,
+            K::Lever { on: true, .. } | K::Button { on: true, .. } | K::Hook { on: true, .. } | K::Lectern { on: true } => 15,
+            K::PressurePlate { power, .. } | K::Daylight { power, .. } | K::Target { power } => power,
+            K::Sculk => crate::game::mobs::sculk::power_at(q),
+            K::Torch { lit: true, att } if f != att => 15,
+            K::Repeater { on: true, inp, .. } if f == opp(inp) => 15,
+            K::Comparator { on, inp, .. } if f == opp(inp) => self.comp_out.get(&q).copied().unwrap_or(if on { 15 } else { 0 }),
+            K::Observer { face, on: true } if f == opp(face) => 15,
+            _ => 0,
+        }
+    }
+
+    /// q の部品が面 f の向こうのブロックへ入れる「強い」信号
+    fn strong_out(&self, q: P, k: K, f: u8) -> u8 {
+        match k {
+            K::Torch { lit: true, att } if f == 1 && att != 1 => 15,
+            K::Lever { on: true, att } | K::Button { on: true, att, .. } | K::Hook { on: true, att } if f == att => 15,
+            K::PressurePlate { power, .. } if f == 0 => power,
+            K::Lectern { on: true } if f == 0 => 15,
+            // スカルクセンサーは下のブロックへ強く（Java の getDirectSignal は上向きだけ）
+            K::Sculk if f == 0 => crate::game::mobs::sculk::power_at(q),
+            K::Repeater { on: true, inp, .. } if f == opp(inp) => 15,
+            K::Comparator { on, inp, .. } if f == opp(inp) => self.comp_out.get(&q).copied().unwrap_or(if on { 15 } else { 0 }),
+            K::Observer { face, on: true } if f == opp(face) => 15,
+            _ => 0,
+        }
+    }
+
+    /// ブロック x に入っている強い信号
+    fn strong_into(&mut self, t: &Table, w: &mut dyn World, x: P) -> u8 {
+        let mut m = 0;
+        for f in 0..6u8 {
+            let q = side(x, f);
+            let k = self.kind(t, w, q);
+            m = m.max(self.strong_out(q, k, opp(f)));
+            if m >= 15 {
+                break;
+            }
+        }
+        m
+    }
+
+    /// ブロック x に線から入っている弱い信号（上に乗った線・x を指す横の線）
+    fn weak_into(&mut self, t: &Table, w: &mut dyn World, x: P) -> u8 {
+        let mut m = 0;
+        let up = side(x, 1);
+        if let K::Wire { power } = self.kind(t, w, up) {
+            m = power;
+        }
+        for f in HORIZ {
+            let q = side(x, f);
+            if let K::Wire { power } = self.kind(t, w, q) {
+                if power > m && self.wire_points(t, w, q)[horiz_index(opp(f))] {
+                    m = power;
+                }
+            }
+        }
+        m
+    }
+
+    /// 位置 x に来ている信号（ScriptAPI の onRedstoneUpdate。src/script/host/blockcomp.rs）
+    pub fn input_power(&mut self, t: &Table, w: &mut dyn World, x: P) -> u8 {
+        self.power_at(t, w, x, None)
+    }
+
+    /// 受ける部品の位置 x に来ている信号（except の面からは受けない）
+    fn power_at(&mut self, t: &Table, w: &mut dyn World, x: P, except: Option<u8>) -> u8 {
+        let mut m = 0;
+        for f in 0..6u8 {
+            if Some(f) == except {
+                continue;
+            }
+            let q = side(x, f);
+            let r = self.rget(w, q);
+            let k = t.kind(r);
+            let v = match k {
+                K::Wire { power } => {
+                    if f == 1 {
+                        power
+                    } else if f >= 2 && power > m && self.wire_points(t, w, q)[horiz_index(opp(f))] {
+                        power
+                    } else {
+                        0
+                    }
+                }
+                _ if k.is_source() || k.is_capacitor() => self.out_toward(q, k, opp(f)),
+                _ if t.conductor(r) => {
+                    let s = self.strong_into(t, w, q);
+                    if s >= 15 {
+                        s
+                    } else {
+                        s.max(self.weak_into(t, w, q))
+                    }
+                }
+                _ => 0,
+            };
+            m = m.max(v);
+            if m >= 15 {
+                break;
+            }
+        }
+        m
+    }
+
+    /// 線の入力（線以外から）
+    fn wire_base(&mut self, t: &Table, w: &mut dyn World, p: P) -> u8 {
+        let mut m = 0;
+        for f in 0..6u8 {
+            let q = side(p, f);
+            let r = self.rget(w, q);
+            let k = t.kind(r);
+            let v = match k {
+                K::Wire { .. } => 0,
+                _ if k.is_source() || k.is_capacitor() => self.out_toward(q, k, opp(f)),
+                _ if t.conductor(r) => self.strong_into(t, w, q),
+                _ => 0,
+            };
+            m = m.max(v);
+            if m >= 15 {
+                break;
+            }
+        }
+        m
+    }
+
+    // ---- 線のつながり ----
+
+    /// 線 p の 4 方向（北・東・南・西）のつながり: (横, 上の線, 下の線)
+    fn wire_links(&mut self, t: &Table, w: &mut dyn World, p: P) -> [(bool, bool, bool); 4] {
+        let above = self.rget(w, side(p, 1));
+        let above_blocks = t.conductor(above);
+        let below = self.rget(w, side(p, 0));
+        let can_down = t.full_solid(below);
+        let mut out = [(false, false, false); 4];
+        for (i, f) in HORIZ.iter().copied().enumerate() {
+            let q = side(p, f);
+            let rq = self.rget(w, q);
+            let kq = t.kind(rq);
+            let s = kq.is_wire() || connectable(kq, opp(f));
+            let up = !above_blocks && t.kind(self.rget(w, side(q, 1))).is_wire();
+            let down = can_down && !(t.face_solid(rq, 1) && t.conductor(rq)) && t.kind(self.rget(w, side(q, 0))).is_wire();
+            out[i] = (s, up, down);
+        }
+        out
+    }
+
+    /// 線が信号を入れる横の面（北・東・南・西）。つながりが無ければ 4 方向、1 つなら反対側も。
+    fn wire_points(&mut self, t: &Table, w: &mut dyn World, p: P) -> [bool; 4] {
+        let l = self.wire_links(t, w, p);
+        shape_faces(&l.map(|(a, b, c)| a || b || c))
+    }
+
+    /// 線の形の状態（redstone_north など）
+    fn wire_shape(&mut self, t: &Table, w: &mut dyn World, p: P, rid: u32) -> u32 {
+        let l = self.wire_links(t, w, p);
+        // 統合版: 下の段へのつながりは形に出ない（下へだけつながる線は 4 方向とも none。BDS で確かめた）
+        let any = l.iter().filter(|x| x.0 || x.1 || x.2).count();
+        let faces = if any > 0 && !l.iter().any(|x| x.0 || x.1) { [false; 4] } else if any > 1 { l.map(|(a, b, _)| a || b) } else { shape_faces(&l.map(|(a, b, _)| a || b)) };
+        let names = ["redstone_north", "redstone_east", "redstone_south", "redstone_west"];
+        let mut ch: Vec<(&str, V)> = vec![];
+        for i in 0..4 {
+            let v = if !faces[i] {
+                "none"
+            } else if l[i].1 && t.face_solid(self.rget(w, side(p, HORIZ[i])), opp(HORIZ[i])) {
+                "up"
+            } else {
+                "side"
+            };
+            ch.push((names[i], V::S(v)));
+        }
+        state::set(w.blocks(), rid, &ch)
+    }
+
+    /// 線の隣の線（網のつながり）
+    fn wire_neighbors(&mut self, t: &Table, w: &mut dyn World, p: P, out: &mut Vec<P>) {
+        let l = self.wire_links(t, w, p);
+        for (i, f) in HORIZ.iter().copied().enumerate() {
+            let q = side(p, f);
+            if l[i].0 && t.kind(self.rget(w, q)).is_wire() {
+                out.push(q);
+            }
+            if l[i].1 {
+                out.push(side(q, 1));
+            }
+            if l[i].2 {
+                out.push(side(q, 0));
+            }
+        }
+    }
+
+    // ---- 書く ----
+
+    /// ブロックを置き換える（自分の変化。観察者・信号の源の遅れに知らせる）
+    fn put(&mut self, t: &Table, w: &mut dyn World, p: P, rid: u32) {
+        let old = w.get(p);
+        if old == rid {
+            return;
+        }
+        w.set(p, rid);
+        self.stats.writes += 1;
+        self.after_change(t, w, p, old, rid, true);
+    }
+
+    /// 変化のあと: 観察者・信号の源（遅れて見える）
+    fn after_change(&mut self, t: &Table, w: &mut dyn World, p: P, old: u32, new: u32, internal: bool) {
+        let now = self.now;
+        // 観察者
+        for f in 0..6u8 {
+            let o = side(p, f);
+            if let K::Observer { face, on } = t.kind(w.get(o)) {
+                if face == opp(f) && !on && self.obs_pending.insert(o) {
+                    // BDS の観察者は回路の計算と逆の（奇数の）tick にだけ動く: 変化から 2 tick 以上たった最初の奇数の tick
+                    let at = now + 2;
+                    self.task(at | 1, Task::ObsOn(o));
+                }
+            }
+        }
+        let (ko, kn) = (t.kind(old), t.kind(new));
+        let src = |k: K| k.is_source() && !k.is_capacitor();
+        if src(ko) || src(kn) {
+            let e = self.pview.entry(p).or_insert_with(|| (old, VecDeque::new()));
+            e.1.push_back((now, new));
+        } else if !internal {
+            self.touch(now + 2, p);
+        }
+        if !internal {
+            // 線の形は次の tick に直す
+            self.task(now + 1, Task::Shape(p));
+        }
+    }
+
+    /// 外からの変化（プレイヤー・コマンド・ほかの仕組み）
+    pub fn changed(&mut self, t: &Table, w: &mut dyn World, p: P, old: u32, new: u32, now: u64) {
+        self.now = self.now.max(now);
+        if old == new {
+            // ブロックエンティティだけ変わった（入れ物の中身）: コンパレーターを見直す
+            self.touch(self.now + 2, p);
+            return;
+        }
+        if let K::Daylight { .. } = t.kind(new) {
+            self.daylight.insert(p);
+        }
+        if self.burned.contains(&p) && !matches!(t.kind(new), K::Torch { .. }) {
+            self.burned.remove(&p);
+        }
+        self.after_change(t, w, p, old, new, false);
+    }
+
+    // ---- tick ----
+
+    pub fn tick(&mut self, t: &Table, w: &mut dyn World, now: u64) {
+        self.now = now;
+        self.work = 0;
+        // 予約の仕事
+        let due: Vec<u64> = self.tasks.range(..=now).map(|(k, _)| *k).collect();
+        for k in due {
+            for task in self.tasks.remove(&k).unwrap_or_default() {
+                self.run_task(t, w, task);
+            }
+        }
+        if now % 2 == 0 {
+            self.eval(t, w);
+        }
+    }
+
+    fn run_task(&mut self, t: &Table, w: &mut dyn World, task: Task) {
+        let now = self.now;
+        match task {
+            Task::Shape(p) => {
+                // 形は今のワールドで決める（信号の源の 2 tick の遅れは使わない。BDS は置いた次の tick に形を直す）
+                let pv = std::mem::take(&mut self.pview);
+                self.shape_around(t, w, p);
+                for (q, v) in pv {
+                    self.pview.entry(q).or_insert(v);
+                }
+            }
+            Task::ObsOn(p) => {
+                self.obs_pending.remove(&p);
+                let r = w.get(p);
+                if let K::Observer { on: false, .. } = t.kind(r) {
+                    if !w.active(p) {
+                        return;
+                    }
+                    let r2 = state::set(w.blocks(), r, &[("powered_bit", V::B(true))]);
+                    self.put(t, w, p, r2);
+                    self.task(now + 2, Task::ObsOff(p));
+                    if let K::Observer { face, .. } = t.kind(r) {
+                        self.task(now + 1, Task::LampOn(side(p, opp(face))));
+                        self.task(now + 1, Task::ObsPiston(side(p, opp(face)), p));
+                    }
+                }
+            }
+            Task::LampOn(p) => {
+                let r = w.get(p);
+                if let K::Lamp { lit: false } = t.kind(r) {
+                    if let Some(r2) = state::rename(w.blocks(), r, "minecraft:lit_redstone_lamp") {
+                        self.put(t, w, p, r2);
+                    }
+                    self.lamp_off.remove(&p);
+                    self.front_off.remove(&p);
+                } else if let K::Lamp { lit: true } = t.kind(r) {
+                    self.lamp_off.remove(&p);
+                    self.front_off.remove(&p);
+                }
+            }
+            Task::LampOffFront(p) => {
+                // 観察者が切れた次の tick から 4 tick 後に消す（まだ信号があれば消さない）
+                if let K::Lamp { lit: true } = t.kind(w.get(p)) {
+                    if !self.lamp_off.contains_key(&p) {
+                        let at = now + 4;
+                        self.lamp_off.insert(p, at);
+                        self.front_off.insert(p);
+                        self.task(at, Task::LampOff(p));
+                    }
+                }
+            }
+            Task::ObsOff(p) => {
+                let r = w.get(p);
+                if let K::Observer { on: true, face } = t.kind(r) {
+                    let r2 = state::set(w.blocks(), r, &[("powered_bit", V::B(false))]);
+                    self.put(t, w, p, r2);
+                    self.task(now + 1, Task::LampOffFront(side(p, opp(face))));
+                }
+            }
+            Task::LampOff(p) => {
+                // 消すかは、その tick の回路を計算したあとで決める（同じ tick にまた入る観察者クロックなど）
+                if self.lamp_off.get(&p) == Some(&now) {
+                    self.lamp_due.push(p);
+                }
+            }
+            Task::Piston(p) => self.piston_step(t, w, p),
+            Task::Fire(p) => {
+                let r = w.get(p);
+                if let K::Dispenser { dropper, .. } = t.kind(r) {
+                    let f = state::get_i(w.blocks(), r, "facing_direction").unwrap_or(0).clamp(0, 5) as u8;
+                    w.fx(Fx::Dispense(p, f, dropper));
+                }
+            }
+            Task::ObsPiston(p, obs) => {
+                if matches!(t.kind(w.get(obs)), K::Observer { on: true, .. }) {
+                    self.piston_obs(t, w, p, obs);
+                }
+            }
+            Task::Plate(p) => self.plate_check(t, w, p),
+            Task::Tnt(p) => w.fx(Fx::Explode(p)),
+        }
+    }
+
+    fn shape_around(&mut self, t: &Table, w: &mut dyn World, p: P) {
+        let mut ps = vec![p];
+        for f in 0..6u8 {
+            ps.push(side(p, f));
+        }
+        for f in HORIZ {
+            let q = side(p, f);
+            ps.push(side(q, 1));
+            ps.push(side(q, 0));
+        }
+        for q in ps {
+            let r = w.get(q);
+            if t.kind(r).is_wire() {
+                let s = self.wire_shape(t, w, q, r);
+                if s != r {
+                    w.set(q, s);
+                    self.stats.writes += 1;
+                    // 形だけの変化も観察者は見る
+                    self.after_change(t, w, q, r, s, true);
+                }
+            }
+        }
+    }
+
+    /// まわりを調べる位置: p・6 方向・信号を通すブロックの先・斜め上下（線の段差）
+    fn scan(&mut self, t: &Table, w: &mut dyn World, p: P, out: &mut Vec<(P, K)>) {
+        let mut seen: [P; 48] = [[i32::MIN; 3]; 48];
+        let mut n = 0;
+        let mut add = |q: P, k: K, out: &mut Vec<(P, K)>| {
+            if k == K::Other || seen[..n].contains(&q) {
+                return;
+            }
+            if n < seen.len() {
+                seen[n] = q;
+                n += 1;
+            }
+            out.push((q, k));
+        };
+        let k0 = self.kind(t, w, p);
+        add(p, k0, out);
+        for f in 0..6u8 {
+            let q = side(p, f);
+            let r = self.rget(w, q);
+            let k = t.kind(r);
+            add(q, k, out);
+            if t.conductor(r) {
+                for g in 0..6u8 {
+                    if g == opp(f) {
+                        continue;
+                    }
+                    let s = side(q, g);
+                    let ks = self.kind(t, w, s);
+                    add(s, ks, out);
+                }
+            }
+            if f >= 2 {
+                for g in [0u8, 1] {
+                    let s = side(q, g);
+                    let ks = self.kind(t, w, s);
+                    if ks.is_wire() {
+                        add(s, ks, out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 部品の変化で影響を受ける位置（線・キャパシタ・受ける部品）を集める
+    fn affected(&mut self, t: &Table, w: &mut dyn World, p: P, wires: &mut Vec<P>, caps: &mut HashSet<P>, cons: &mut HashSet<P>) {
+        let mut v = vec![];
+        self.scan(t, w, p, &mut v);
+        for (q, k) in v {
+            if q == p {
+                continue;
+            }
+            if k.is_wire() {
+                wires.push(q);
+            } else if k.is_capacitor() {
+                caps.insert(q);
+            } else if k.is_consumer() {
+                cons.insert(q);
+                if let K::Door { upper, .. } = k {
+                    cons.insert(side(q, if upper { 0 } else { 1 }));
+                }
+            }
+        }
+    }
+
+    fn eval(&mut self, t: &Table, w: &mut dyn World) {
+        let now = self.now;
+        self.stats.evals += 1;
+        // 0) 信号の源の遅れを進める
+        let mut touched: Vec<P> = vec![];
+        if !self.pview.is_empty() {
+            let mut done = vec![];
+            for (p, (seen, q)) in self.pview.iter_mut() {
+                let mut moved = false;
+                while let Some(&(tt, r)) = q.front() {
+                    if tt + 2 > now {
+                        break;
+                    }
+                    *seen = r;
+                    q.pop_front();
+                    moved = true;
+                }
+                if moved {
+                    touched.push(*p);
+                }
+                if q.is_empty() {
+                    done.push(*p);
+                }
+            }
+            for p in done {
+                self.pview.remove(&p);
+            }
+        }
+        let due: Vec<u64> = self.touch_at.range(..=now).map(|(k, _)| *k).collect();
+        for k in due {
+            touched.extend(self.touch_at.remove(&k).unwrap_or_default());
+        }
+        let mut caps: HashSet<P> = std::mem::take(&mut self.caps_next);
+        let mut cons: HashSet<P> = HashSet::default();
+        let mut seeds: Vec<P> = vec![];
+        // リピーターの予約
+        let rep: Vec<P> = self.rep_due.iter().filter(|(_, d)| **d <= now).map(|(p, _)| *p).collect();
+        caps.extend(rep);
+        // a) 触った位置のまわり
+        touched.sort_unstable();
+        touched.dedup();
+        let mut deferred = vec![];
+        for (i, &p) in touched.iter().enumerate() {
+            if self.work >= MAX_WORK {
+                deferred.extend_from_slice(&touched[i..]);
+                break;
+            }
+            if !w.active(p) {
+                // 近くに誰もいない: 1 秒あとに見直す
+                self.touch_at.entry(now + 20).or_default().push(p);
+                continue;
+            }
+            self.work += 1;
+            if self.burned.contains(&p) {
+                // 焼き切れたたいまつは、まわりが変わると戻る
+            }
+            let mut v = vec![];
+            self.scan(t, w, p, &mut v);
+            for (q, k) in v {
+                match k {
+                    K::Wire { .. } => seeds.push(q),
+                    _ if k.is_capacitor() => {
+                        if let K::Torch { .. } = k {
+                            if q != p && self.burned.remove(&q) {
+                                self.torch_offs.remove(&q);
+                            }
+                        }
+                        caps.insert(q);
+                    }
+                    _ if k.is_consumer() => {
+                        cons.insert(q);
+                        if let K::Door { upper, .. } = k {
+                            cons.insert(side(q, if upper { 0 } else { 1 }));
+                        }
+                    }
+                    K::Daylight { .. } => {
+                        self.daylight.insert(q);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !deferred.is_empty() {
+            self.overflow.push((deferred[0], deferred.len()));
+            self.touch_at.entry(now + 2).or_default().extend(deferred);
+        }
+        // 網（信号の源は今の見え方、キャパシタは前の eval の値）
+        let changed = self.nets(t, w, &seeds, false);
+        let mut seeds2 = vec![];
+        let mut caps_later = HashSet::default();
+        for p in changed {
+            self.affected(t, w, p, &mut seeds2, &mut caps, &mut cons);
+        }
+        seeds2.clear();
+        // c) キャパシタ（全部の新しい値を決めてから書く）
+        let mut plan: Vec<(P, u32, u32)> = vec![];
+        let mut caps: Vec<P> = caps.into_iter().collect();
+        caps.sort_unstable();
+        for p in caps {
+            if self.work >= MAX_WORK {
+                self.caps_next.insert(p);
+                continue;
+            }
+            if !w.active(p) {
+                if self.rep_due.contains_key(&p) {
+                    self.rep_due.insert(p, now + 20);
+                }
+                self.caps_next.insert(p);
+                continue;
+            }
+            self.stats.caps += 1;
+            self.work += 1;
+            if let Some(r2) = self.cap_eval(t, w, p) {
+                plan.push((p, w.get(p), r2));
+            }
+        }
+        for &(p, old, new) in &plan {
+            if w.get(p) != old {
+                continue;
+            }
+            self.put(t, w, p, new);
+            if let K::Torch { lit: false, .. } = t.kind(new) {
+                self.torch_offs.entry(p).or_default().push(now);
+            }
+            // 影響: 線は同じ eval で（受ける部品のため）、キャパシタは次の eval
+            let mut c2 = HashSet::default();
+            self.affected(t, w, p, &mut seeds2, &mut c2, &mut cons);
+            // 出力の先のブロックの向こう
+            let k = t.kind(new);
+            let fronts: Vec<u8> = match k {
+                K::Repeater { inp, .. } | K::Comparator { inp, .. } => vec![opp(inp)],
+                K::Torch { .. } => vec![1],
+                _ => vec![],
+            };
+            for f in fronts {
+                let q = side(p, f);
+                if t.conductor(w.get(q)) {
+                    self.affected(t, w, q, &mut seeds2, &mut c2, &mut cons);
+                }
+            }
+            c2.remove(&p);
+            caps_later.extend(c2);
+        }
+        // d) キャパシタの変化を線へ
+        let changed = self.nets(t, w, &seeds2, true);
+        let mut dummy = vec![];
+        for p in changed {
+            self.affected(t, w, p, &mut dummy, &mut caps_later, &mut cons);
+        }
+        self.caps_next.extend(caps_later);
+        // e) 受ける部品
+        let mut cons: Vec<P> = cons.into_iter().collect();
+        cons.sort_unstable();
+        for p in cons {
+            self.stats.cons += 1;
+            self.work += 1;
+            self.consume(t, w, p);
+        }
+        // f) 信号が切れて 2 rt たったランプ
+        for p in std::mem::take(&mut self.lamp_due) {
+            if self.lamp_off.get(&p) != Some(&now) {
+                continue;
+            }
+            self.lamp_off.remove(&p);
+            self.front_off.remove(&p);
+            let r = w.get(p);
+            if let K::Lamp { lit: true } = t.kind(r) {
+                if self.power_at(t, w, p, None) == 0 {
+                    if let Some(r2) = state::rename(w.blocks(), r, "minecraft:redstone_lamp") {
+                        self.put(t, w, p, r2);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 網を計算して書く。変わった線を返す。
+    fn nets(&mut self, t: &Table, w: &mut dyn World, seeds: &[P], late: bool) -> Vec<P> {
+        let mut done: HashSet<P> = HashSet::default();
+        let mut changed = vec![];
+        for &s in seeds {
+            if done.contains(&s) || !t.kind(w.get(s)).is_wire() {
+                continue;
+            }
+            // つながった線を集める
+            let mut idx: HashMap<P, usize> = HashMap::default();
+            let mut list: Vec<P> = vec![s];
+            let mut adj: Vec<Vec<usize>> = vec![vec![]];
+            idx.insert(s, 0);
+            let mut i = 0;
+            let mut nb = vec![];
+            while i < list.len() {
+                let p = list[i];
+                nb.clear();
+                self.wire_neighbors(t, w, p, &mut nb);
+                for &q in &nb {
+                    let j = match idx.get(&q) {
+                        Some(&j) => j,
+                        None => {
+                            if list.len() >= MAX_NET || !t.kind(w.get(q)).is_wire() {
+                                continue;
+                            }
+                            idx.insert(q, list.len());
+                            list.push(q);
+                            adj.push(vec![]);
+                            list.len() - 1
+                        }
+                    };
+                    if !adj[i].contains(&j) {
+                        adj[i].push(j);
+                    }
+                    if !adj[j].contains(&i) {
+                        adj[j].push(i);
+                    }
+                }
+                i += 1;
+            }
+            self.stats.wires += list.len() as u64;
+            self.work += list.len();
+            // 線以外からの入力
+            let mut pw: Vec<u8> = list.iter().map(|&p| self.wire_base(t, w, p)).collect();
+            // 強い順に広げる
+            let mut buckets: Vec<Vec<usize>> = vec![vec![]; 16];
+            for (k, &v) in pw.iter().enumerate() {
+                if v > 1 {
+                    buckets[v as usize].push(k);
+                }
+            }
+            for lvl in (2..=15usize).rev() {
+                let b = std::mem::take(&mut buckets[lvl]);
+                for k in b {
+                    if pw[k] as usize != lvl {
+                        continue;
+                    }
+                    for &j in &adj[k] {
+                        let nv = (lvl - 1) as u8;
+                        if pw[j] < nv {
+                            pw[j] = nv;
+                            if nv > 1 {
+                                buckets[nv as usize].push(j);
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, &p) in list.iter().enumerate() {
+                done.insert(p);
+                let r = w.get(p);
+                if let K::Wire { power } = t.kind(r) {
+                    if power != pw[k] {
+                        let r2 = state::set(w.blocks(), r, &[("redstone_signal", V::I(pw[k] as i32))]);
+                        if late {
+                            w.set_late(p, r2);
+                            self.stats.writes += 1;
+                            self.after_change(t, w, p, r, r2, true);
+                        } else {
+                            self.put(t, w, p, r2);
+                        }
+                        changed.push(p);
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    // ---- キャパシタ ----
+
+    /// 入力側から来る信号（リピーター・コンパレーターの後ろ）
+    fn back_input(&mut self, t: &Table, w: &mut dyn World, p: P, inp: u8) -> u8 {
+        let q = side(p, inp);
+        let r = self.rget(w, q);
+        let k = t.kind(r);
+        match k {
+            K::Wire { power } => power,
+            _ if k.is_source() || k.is_capacitor() => self.out_toward(q, k, opp(inp)),
+            _ if t.conductor(r) => {
+                let s = self.strong_into(t, w, q);
+                s.max(self.weak_into(t, w, q))
+            }
+            _ => 0,
+        }
+    }
+
+    /// 横から入る信号（リピーターのロック・コンパレーターの横）
+    fn side_input(&mut self, t: &Table, w: &mut dyn World, p: P, inp: u8, only_diodes: bool) -> u8 {
+        let mut m = 0;
+        for f in HORIZ {
+            if f == inp || f == opp(inp) {
+                continue;
+            }
+            let q = side(p, f);
+            let k = self.kind(t, w, q);
+            let v = match k {
+                K::Repeater { on: true, inp: qi, .. } if qi == f => 15,
+                K::Comparator { inp: qi, .. } if qi == f => self.out_toward(q, k, opp(f)),
+                K::Wire { power } if !only_diodes => power,
+                K::RsBlock if !only_diodes => 15,
+                _ => 0,
+            };
+            m = m.max(v);
+        }
+        m
+    }
+
+    /// 中身の量から強さ
+    fn measure(&mut self, t: &Table, w: &mut dyn World, q: P, r: u32) -> Option<u8> {
+        if t.flags(r) & MEASURABLE == 0 {
+            return None;
+        }
+        let b = w.blocks();
+        let n = state::short(b, r).to_string();
+        let gi = |k: &str| state::get_i(b, r, k).unwrap_or(0);
+        Some(match n.as_str() {
+            "cauldron" => ((gi("fill_level") + 1) / 2).clamp(0, 3) as u8,
+            "composter" => gi("composter_fill_level").clamp(0, 8) as u8,
+            "cake" => ((7 - gi("bite_counter")) * 2).clamp(0, 14) as u8,
+            "end_portal_frame" => {
+                if gi("end_portal_eye_bit") != 0 {
+                    15
+                } else {
+                    0
+                }
+            }
+            "respawn_anchor" => [0u8, 3, 7, 11, 15][gi("respawn_anchor_charge").clamp(0, 4) as usize],
+            "beehive" | "bee_nest" => gi("honey_level").clamp(0, 5) as u8,
+            // 額縁: 物があれば回した向き（0〜7）+ 1
+            "frame" | "glow_frame" => {
+                let Some(be) = w.be(q) else { return Some(0) };
+                if be.compound("Item").is_none_or(|i| i.str("Name").is_none_or(|n| n.is_empty() || n == "minecraft:air")) {
+                    0
+                } else {
+                    let rot = match be.get("ItemRotation") {
+                        Some(Value::Float(f)) => *f as i32,
+                        Some(Value::Byte(b)) => *b as i32 * 45,
+                        _ => 0,
+                    };
+                    ((rot / 45).rem_euclid(8) + 1) as u8
+                }
+            }
+            // 書見台: 開いているページの位置（blocks/lectern.rs）
+            "lectern" => {
+                let Some(be) = w.be(q) else { return Some(0) };
+                crate::game::blocks::lectern::signal(&be)
+            }
+            // ジュークボックス: 入っているレコードごとの強さ
+            "jukebox" => {
+                let Some(be) = w.be(q) else { return Some(0) };
+                let n = be.compound("RecordItem").and_then(|i| i.str("Name")).unwrap_or("");
+                disc_signal(n)
+            }
+            // クラフター: 物が入っているか止めてある場所の数
+            "crafter" => {
+                let Some(be) = w.be(q) else { return Some(0) };
+                let dis = be.int("disabled_slots").unwrap_or(0) as u16;
+                let mut used = [false; 9];
+                if let Some(Value::List(_, items)) = be.get("Items") {
+                    for it in items {
+                        if let Value::Compound(c) = it {
+                            let s = c.int("Slot").unwrap_or(-1);
+                            if (0..9).contains(&s) && c.int("Count").unwrap_or(0) > 0 {
+                                used[s as usize] = true;
+                            }
+                        }
+                    }
+                }
+                (0..9).filter(|&i| used[i] || dis & (1 << i) != 0).count() as u8
+            }
+            _ => {
+                let size = container_slots(&n);
+                let Some(be) = w.be(q) else { return Some(0) };
+                let Some(Value::List(_, items)) = be.get("Items") else { return Some(0) };
+                if size == 0 {
+                    return Some(if items.is_empty() { 0 } else { 15 });
+                }
+                let mut sum = 0f32;
+                let mut any = false;
+                for it in items {
+                    let Value::Compound(c) = it else { continue };
+                    let cnt = c.int("Count").unwrap_or(0) as f32;
+                    if cnt <= 0.0 {
+                        continue;
+                    }
+                    any = true;
+                    let name = c.str("Name").unwrap_or("");
+                    let max = w.max_stack(name).max(1) as f32;
+                    sum += cnt / max;
+                }
+                if !any {
+                    0
+                } else {
+                    (1.0 + sum / size as f32 * 14.0).floor().min(15.0) as u8
+                }
+            }
+        })
+    }
+
+    fn comparator_back(&mut self, t: &Table, w: &mut dyn World, p: P, inp: u8) -> u8 {
+        let q = side(p, inp);
+        let r = self.rget(w, q);
+        if let Some(v) = self.measure(t, w, q, r) {
+            return v;
+        }
+        let v = self.back_input(t, w, p, inp);
+        if v < 15 && t.conductor(r) {
+            let q2 = side(q, inp);
+            let r2 = self.rget(w, q2);
+            if let Some(m) = self.measure(t, w, q2, r2) {
+                return m;
+            }
+        }
+        v
+    }
+
+    /// キャパシタの次の状態（変わるなら）
+    fn cap_eval(&mut self, t: &Table, w: &mut dyn World, p: P) -> Option<u32> {
+        let now = self.now;
+        let r = w.get(p);
+        let k = t.kind(r);
+        match k {
+            K::Repeater { on, inp, delay } => {
+                let locked = self.side_input(t, w, p, inp, true) > 0;
+                let input = self.back_input(t, w, p, inp) > 0;
+                let mut out = on;
+                if let Some(&d) = self.rep_due.get(&p) {
+                    if d <= now {
+                        self.rep_due.remove(&p);
+                        if !locked {
+                            out = !on;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                if locked {
+                    self.rep_due.remove(&p);
+                    return (out != on).then(|| self.rep_state(w, r, out));
+                }
+                if input != out {
+                    let d = delay as u64;
+                    let mut at = now + 2 * (d - 1);
+                    if out {
+                        // 入ってから最低でも遅延の間は入れたまま
+                        let since = if out != on { now } else { self.rep_on_since.get(&p).copied().unwrap_or(0) };
+                        at = at.max(since + 2 * d);
+                    }
+                    if at <= now && out == on {
+                        out = input;
+                    } else {
+                        self.rep_due.insert(p, at);
+                    }
+                }
+                if out != on {
+                    if out {
+                        self.rep_on_since.insert(p, now);
+                    } else {
+                        self.rep_on_since.remove(&p);
+                    }
+                    return Some(self.rep_state(w, r, out));
+                }
+                None
+            }
+            K::Comparator { on, inp, sub } => {
+                let back = self.comparator_back(t, w, p, inp);
+                let side_v = self.side_input(t, w, p, inp, false);
+                let o = if sub {
+                    back.saturating_sub(side_v)
+                } else if back >= side_v {
+                    back
+                } else {
+                    0
+                };
+                let prev = self.comp_out.get(&p).copied().unwrap_or(if on { 15 } else { 0 });
+                if o == 0 {
+                    self.comp_out.remove(&p);
+                } else {
+                    self.comp_out.insert(p, o);
+                }
+                let lit = o > 0;
+                if lit != on {
+                    let name = if lit { "minecraft:powered_comparator" } else { "minecraft:unpowered_comparator" };
+                    let r2 = state::rename(w.blocks(), r, name).unwrap_or(r);
+                    return Some(state::set(w.blocks(), r2, &[("output_lit_bit", V::B(lit))]));
+                }
+                if o != prev {
+                    // 強さだけ変わった: 状態は同じでも先へ伝える
+                    self.caps_touch_front(t, w, p, inp);
+                }
+                None
+            }
+            K::Torch { lit, att } => {
+                if self.burned.contains(&p) {
+                    return None;
+                }
+                let q = side(p, att);
+                let rq = self.rget(w, q);
+                let kq = t.kind(rq);
+                let powered = if kq.is_source() || kq.is_capacitor() {
+                    self.out_toward(q, kq, opp(att)) > 0
+                } else if t.conductor(rq) {
+                    self.strong_into(t, w, q) > 0 || self.weak_into(t, w, q) > 0
+                } else {
+                    false
+                };
+                let want = !powered;
+                if want == lit {
+                    return None;
+                }
+                if want {
+                    // 焼き切れ: 60 tick に 8 回消えたら点かない
+                    let offs = self.torch_offs.entry(p).or_default();
+                    offs.retain(|&x| x + 60 > now);
+                    if offs.len() >= 8 {
+                        self.burned.insert(p);
+                        // BDS は fizz（位置はブロックの角）
+                        w.fx(Fx::Sound("fizz", p, 0));
+                        return None;
+                    }
+                }
+                let name = if want { "minecraft:redstone_torch" } else { "minecraft:unlit_redstone_torch" };
+                state::rename(w.blocks(), r, name)
+            }
+            _ => None,
+        }
+    }
+
+    fn rep_state(&self, w: &mut dyn World, r: u32, on: bool) -> u32 {
+        let name = if on { "minecraft:powered_repeater" } else { "minecraft:unpowered_repeater" };
+        state::rename(w.blocks(), r, name).unwrap_or(r)
+    }
+
+    /// コンパレーターの強さだけが変わったとき、先の線と部品を見直す
+    fn caps_touch_front(&mut self, t: &Table, w: &mut dyn World, p: P, inp: u8) {
+        let q = side(p, opp(inp));
+        self.touch_at.entry(self.now + 2).or_default().push(q);
+        let _ = (t, w);
+    }
+
+    // ---- 受ける部品 ----
+
+    fn edge(&mut self, p: P, powered: bool) -> Option<bool> {
+        let prev = self.cons_pow.get(&p).copied().unwrap_or(false);
+        if powered {
+            self.cons_pow.insert(p, true);
+        } else {
+            self.cons_pow.remove(&p);
+        }
+        (prev != powered).then_some(powered)
+    }
+
+    fn consume(&mut self, t: &Table, w: &mut dyn World, p: P) {
+        let now = self.now;
+        let r = w.get(p);
+        let k = t.kind(r);
+        match k {
+            K::Lamp { lit } => {
+                let on = self.power_at(t, w, p, None) > 0;
+                if on {
+                    // 観察者が切れて決めた消灯は、回路から見える観察者の遅れでは取り消さない（消すときにもう一度信号を見る）
+                    if !self.front_off.contains(&p) {
+                        self.lamp_off.remove(&p);
+                    }
+                    if !lit {
+                        if let Some(r2) = state::rename(w.blocks(), r, "minecraft:lit_redstone_lamp") {
+                            self.put(t, w, p, r2);
+                        }
+                    }
+                } else if lit && !self.lamp_off.contains_key(&p) {
+                    self.lamp_off.insert(p, now + 4);
+                    self.task(now + 4, Task::LampOff(p));
+                }
+            }
+            K::Door { open, upper } => {
+                let other = side(p, if upper { 0 } else { 1 });
+                let on = self.power_at(t, w, p, None) > 0 || (t.kind(w.get(other)).eq_door() && self.power_at(t, w, other, None) > 0);
+                let key = if upper { other } else { p };
+                if let Some(e) = self.edge(key, on) {
+                    if e != open {
+                        let r2 = state::set(w.blocks(), r, &[("open_bit", V::B(e))]);
+                        self.put(t, w, p, r2);
+                        let ro = w.get(other);
+                        if t.kind(ro).eq_door() {
+                            let ro2 = state::set(w.blocks(), ro, &[("open_bit", V::B(e))]);
+                            self.put(t, w, other, ro2);
+                        }
+                        w.fx(Fx::Sound(if e { "door.open" } else { "door.close" }, p, r as i32));
+                    }
+                }
+            }
+            K::Trapdoor { open } | K::Gate { open } => {
+                let on = self.power_at(t, w, p, None) > 0;
+                if let Some(e) = self.edge(p, on) {
+                    if e != open {
+                        let r2 = state::set(w.blocks(), r, &[("open_bit", V::B(e))]);
+                        self.put(t, w, p, r2);
+                        let s = match (matches!(k, K::Gate { .. }), e) {
+                            (true, true) => "fence_gate.open",
+                            (true, false) => "fence_gate.close",
+                            (false, true) => "trapdoor.open",
+                            (false, false) => "trapdoor.close",
+                        };
+                        w.fx(Fx::Sound(s, p, r as i32));
+                    }
+                }
+            }
+            K::Note => {
+                let on = self.power_at(t, w, p, None) > 0;
+                if self.edge(p, on) == Some(true) {
+                    // 上がふさがっていると鳴らない
+                    if w.get(side(p, 1)) == t.air {
+                        let below = w.get(side(p, 0));
+                        let inst = instrument(state::short(w.blocks(), below));
+                        let pitch = w.be(p).and_then(|b| b.int("note")).unwrap_or(0) as i32;
+                        w.fx(Fx::Note(p, inst, pitch));
+                    }
+                }
+            }
+            K::Tnt => {
+                // tntexplodes が false なら火はつかない（ブロックを消す前に止める。BDS と同じ）
+                if w.tnt_ignites() && self.power_at(t, w, p, None) > 0 {
+                    self.put(t, w, p, t.air);
+                    // 爆発は火のついた TNT のエンティティが自分でする（mobs/tnt.rs）
+                    w.fx(Fx::Tnt(p));
+                }
+            }
+            K::Rail { .. } => self.rails(t, w, p),
+            K::Hopper { locked } => {
+                let on = self.power_at(t, w, p, None) > 0;
+                if on != locked {
+                    let r2 = state::set(w.blocks(), r, &[("toggle_bit", V::B(on))]);
+                    self.put(t, w, p, r2);
+                }
+            }
+            K::Dispenser { on, dropper } => {
+                let pw = self.power_at(t, w, p, None) > 0;
+                if pw != on {
+                    let r2 = state::set(w.blocks(), r, &[("triggered_bit", V::B(pw))]);
+                    self.put(t, w, p, r2);
+                    if pw {
+                        // BDS: triggered_bit が立ってから 4 tick 後に出す（12/8 撮影）
+                        let _ = dropper;
+                        let now = self.now;
+                        self.task(now + 4, Task::Fire(p));
+                    }
+                }
+            }
+            K::CmdBlock => {
+                // コマンドブロックは自分の信号の状態を持っている（同じなら何もしない）ので、毎回知らせる
+                let on = self.power_at(t, w, p, None) > 0;
+                w.fx(Fx::Cmd(p, on));
+            }
+            K::Bulb { lit, powered } => {
+                let on = self.power_at(t, w, p, None) > 0;
+                if on != powered {
+                    let nl = if on { !lit } else { lit };
+                    let r2 = state::set(w.blocks(), r, &[("powered_bit", V::B(on)), ("lit", V::B(nl))]);
+                    self.put(t, w, p, r2);
+                    if nl != lit {
+                        w.fx(Fx::Sound(if nl { "copper_bulb.turn_on" } else { "copper_bulb.turn_off" }, p, 0));
+                    }
+                }
+            }
+            K::Bell => {
+                let on = self.power_at(t, w, p, None) > 0;
+                if self.edge(p, on) == Some(true) {
+                    w.fx(Fx::Bell(p));
+                }
+            }
+            K::Piston { sticky, face } => self.piston_power(t, w, p, sticky, face),
+            _ => {
+                self.cons_pow.remove(&p);
+            }
+        }
+    }
+
+    /// パワードレール・アクティベーターレール: まっすぐつながった同じレールへ 8 個まで
+    fn rails(&mut self, t: &Table, w: &mut dyn World, p: P) {
+        let r0 = w.get(p);
+        let K::Rail { activator, .. } = t.kind(r0) else { return };
+        let dir = state::get_i(w.blocks(), r0, "rail_direction").unwrap_or(0);
+        let axis_x = matches!(dir, 1 | 2 | 3);
+        let (a, b) = if axis_x { (4u8, 5u8) } else { (2u8, 3u8) };
+        // 線を集める（上下 1 段の坂も）
+        let mut line: Vec<P> = vec![p];
+        for f in [a, b] {
+            let mut cur = p;
+            for _ in 0..16 {
+                let n = side(cur, f);
+                let cands = [n, side(n, 1), side(n, 0)];
+                let mut next = None;
+                for c in cands {
+                    if let K::Rail { activator: ac, .. } = t.kind(w.get(c)) {
+                        if ac == activator {
+                            next = Some(c);
+                            break;
+                        }
+                    }
+                }
+                match next {
+                    Some(c) => {
+                        if f == a {
+                            line.insert(0, c);
+                        } else {
+                            line.push(c);
+                        }
+                        cur = c;
+                    }
+                    None => break,
+                }
+            }
+        }
+        let direct: Vec<bool> = line.iter().map(|&q| self.power_at(t, w, q, None) > 0).collect();
+        let n = line.len();
+        for i in 0..n {
+            let on = (0..n).any(|j| direct[j] && (i as i32 - j as i32).unsigned_abs() <= 8);
+            let q = line[i];
+            let r = w.get(q);
+            if let K::Rail { on: cur, .. } = t.kind(r) {
+                if cur != on {
+                    let r2 = state::set(w.blocks(), r, &[("rail_data_bit", V::B(on))]);
+                    self.put(t, w, q, r2);
+                }
+            }
+        }
+    }
+
+    // ---- 感圧板 ----
+
+    /// その tick に乗っている物（位置 → (人とモブ, 物)）。感圧板の上だけ数える。
+    pub fn plates_tick(&mut self, t: &Table, w: &mut dyn World, cells: &HashMap<P, (u32, u32)>) {
+        let now = self.now;
+        for (&p, &(mobs, items)) in cells {
+            let r = w.get(p);
+            let K::PressurePlate { power, kind } = t.kind(r) else { continue };
+            let want = plate_power(kind, mobs, items);
+            if want > power || (want > 0 && !self.plates.contains_key(&p)) {
+                if want != power {
+                    let r2 = plate_state(w, r, kind, want);
+                    self.put(t, w, p, r2);
+                    if kind != Plate::Detector {
+                        w.fx(Fx::Sound("power.on", p, r2 as i32));
+                    }
+                }
+                let back = if matches!(kind, Plate::Light | Plate::Heavy) { 10 } else { 20 };
+                if !self.plates.contains_key(&p) {
+                    self.task(now + back, Task::Plate(p));
+                }
+                self.plates.insert(p, now + back);
+            }
+        }
+        self.plate_counts = cells.clone();
+    }
+
+    fn plate_check(&mut self, t: &Table, w: &mut dyn World, p: P) {
+        let now = self.now;
+        let r = w.get(p);
+        let K::PressurePlate { power, kind } = t.kind(r) else {
+            self.plates.remove(&p);
+            return;
+        };
+        let (mobs, items) = self.plate_counts.get(&p).copied().unwrap_or((0, 0));
+        let want = plate_power(kind, mobs, items);
+        if want != power {
+            let r2 = plate_state(w, r, kind, want);
+            self.put(t, w, p, r2);
+            if want == 0 && kind != Plate::Detector {
+                w.fx(Fx::Sound("power.off", p, r2 as i32));
+            }
+        }
+        if want > 0 {
+            let back = if matches!(kind, Plate::Light | Plate::Heavy) { 10 } else { 20 };
+            self.plates.insert(p, now + back);
+            self.task(now + back, Task::Plate(p));
+        } else {
+            self.plates.remove(&p);
+        }
+    }
+
+    // ---- 日照センサー ----
+
+    /// 1 秒ごと。time は 1 日の時刻（0〜24000）
+    pub fn daylight_tick(&mut self, t: &Table, w: &mut dyn World, time: i64) {
+        let list: Vec<P> = self.daylight.iter().copied().collect();
+        for p in list {
+            let r = w.get(p);
+            let K::Daylight { power, inverted } = t.kind(r) else {
+                self.daylight.remove(&p);
+                continue;
+            };
+            if !w.active(p) {
+                continue;
+            }
+            let v = daylight_power(time, inverted);
+            if v != power {
+                let r2 = state::set(w.blocks(), r, &[("redstone_signal", V::I(v as i32))]);
+                self.put(t, w, p, r2);
+            }
+        }
+    }
+
+    // ---- 右クリック ----
+
+    /// 部品を右クリック（リピーターの遅延・コンパレーターのモード・日照センサーの反転）。新しいブロックを返す。
+    pub fn on_use(&mut self, t: &Table, w: &mut dyn World, p: P) -> Option<u32> {
+        let r = w.get(p);
+        let r2 = match t.kind(r) {
+            K::Repeater { delay, .. } => state::set(w.blocks(), r, &[("repeater_delay", V::I((delay as i32) % 4))]),
+            K::Comparator { sub, .. } => {
+                w.fx(Fx::Sound("button.click_on", p, 0));
+                state::set(w.blocks(), r, &[("output_subtract_bit", V::B(!sub))])
+            }
+            K::Daylight { .. } => {
+                let n = if state::short(w.blocks(), r) == "daylight_detector" { "minecraft:daylight_detector_inverted" } else { "minecraft:daylight_detector" };
+                state::rename(w.blocks(), r, n)?
+            }
+            _ => return None,
+        };
+        Some(r2)
+    }
+
+    // ---- 保存 ----
+
+    /// 続きの予約を文字にする（リピーターの予約・ランプを消す予約・火のついた TNT）。ピストンの動きは先に終わらせる。
+    pub fn save_text(&mut self, t: &Table, w: &mut dyn World) -> String {
+        self.finish_moves(t, w);
+        let now = self.now;
+        let mut s = String::new();
+        for (p, d) in &self.rep_due {
+            s += &format!("rep {} {} {} {}\n", p[0], p[1], p[2], d.saturating_sub(now));
+        }
+        for (p, d) in &self.lamp_off {
+            s += &format!("lamp {} {} {} {}\n", p[0], p[1], p[2], d.saturating_sub(now));
+        }
+        for (p, v) in &self.comp_out {
+            s += &format!("comp {} {} {} {}\n", p[0], p[1], p[2], v);
+        }
+        for (at, list) in &self.tasks {
+            for task in list {
+                if let Task::Tnt(p) = task {
+                    s += &format!("tnt {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now));
+                }
+            }
+        }
+        for p in &self.daylight {
+            s += &format!("day {} {} {} 0\n", p[0], p[1], p[2]);
+        }
+        s
+    }
+
+    pub fn load_text(&mut self, s: &str, now: u64) {
+        self.now = now;
+        for line in s.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() != 5 {
+                continue;
+            }
+            let n = |i: usize| f[i].parse::<i64>().unwrap_or(0);
+            let p = [n(1) as i32, n(2) as i32, n(3) as i32];
+            let v = n(4).max(0) as u64;
+            match f[0] {
+                "rep" => {
+                    self.rep_due.insert(p, now + v);
+                }
+                "lamp" => {
+                    self.lamp_off.insert(p, now + v);
+                    self.task(now + v, Task::LampOff(p));
+                }
+                "comp" => {
+                    self.comp_out.insert(p, v.min(15) as u8);
+                }
+                "tnt" => self.task(now + v, Task::Tnt(p)),
+                "day" => {
+                    self.daylight.insert(p);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+trait DoorEq {
+    fn eq_door(self) -> bool;
+}
+impl DoorEq for K {
+    fn eq_door(self) -> bool {
+        matches!(self, K::Door { .. })
+    }
+}
+
+/// 面 → 水平の番号（北 0・東 1・南 2・西 3）
+pub fn horiz_index(f: u8) -> usize {
+    match f {
+        2 => 0,
+        5 => 1,
+        3 => 2,
+        _ => 3,
+    }
+}
+
+/// つながり → 線が向く面。つながりが無ければ 4 方向（十字）、1 つなら反対側も。
+pub fn shape_faces(l: &[bool; 4]) -> [bool; 4] {
+    let n = l.iter().filter(|x| **x).count();
+    match n {
+        0 => [true; 4],
+        1 => {
+            let mut o = *l;
+            let i = l.iter().position(|x| *x).unwrap();
+            o[(i + 2) % 4] = true;
+            o
+        }
+        _ => *l,
+    }
+}
+
+/// 線が横からつながる部品か（f = 部品から線への面）
+fn connectable(k: K, f: u8) -> bool {
+    match k {
+        K::Repeater { inp, .. } => f == inp || f == opp(inp),
+        K::Observer { face, .. } => f == opp(face),
+        K::Comparator { .. } | K::Torch { .. } | K::Lever { .. } | K::Button { .. } | K::PressurePlate { .. } | K::RsBlock | K::Daylight { .. } | K::Hook { .. } | K::Target { .. } | K::Lectern { .. } | K::Sculk => true,
+        _ => false,
+    }
+}
+
+/// レコードの強さ（コンパレーター）
+fn disc_signal(name: &str) -> u8 {
+    match name.strip_prefix("minecraft:music_disc_").unwrap_or("") {
+        "13" => 1,
+        "cat" => 2,
+        "blocks" => 3,
+        "chirp" => 4,
+        "far" => 5,
+        "mall" => 6,
+        "mellohi" => 7,
+        "stal" => 8,
+        "strad" => 9,
+        "ward" | "tears" => 10,
+        "11" | "creator_music_box" => 11,
+        "wait" | "creator" => 12,
+        "pigstep" | "precipice" => 13,
+        "otherside" | "relic" => 14,
+        "5" => 15,
+        "lava_chicken" => 9,
+        "" => 0,
+        _ => 1,
+    }
+}
+
+fn container_slots(n: &str) -> usize {
+    match n {
+        "chest" | "trapped_chest" | "barrel" => 27,
+        _ if n.ends_with("copper_chest") => 27,
+        "hopper" => 5,
+        "dispenser" | "dropper" | "crafter" => 9,
+        "furnace" | "lit_furnace" | "blast_furnace" | "lit_blast_furnace" | "smoker" | "lit_smoker" => 3,
+        "brewing_stand" => 5,
+        "jukebox" | "lectern" | "decorated_pot" => 0,
+        "chiseled_bookshelf" => 6,
+        _ if n.ends_with("shulker_box") => 27,
+        _ => 27,
+    }
+}
+
+/// 感圧板の強さを状態へ（ディテクターレールは rail_data_bit）
+fn plate_state(w: &mut dyn World, r: u32, kind: Plate, want: u8) -> u32 {
+    if kind == Plate::Detector {
+        state::set(w.blocks(), r, &[("rail_data_bit", V::B(want > 0))])
+    } else {
+        state::set(w.blocks(), r, &[("redstone_signal", V::I(want as i32))])
+    }
+}
+
+fn plate_power(kind: Plate, mobs: u32, items: u32) -> u8 {
+    match kind {
+        // ディテクターレール: 数えるのはトロッコだけ（mod.rs で分けている）
+        Plate::Detector => {
+            if mobs > 0 {
+                15
+            } else {
+                0
+            }
+        }
+        Plate::Wood => {
+            if mobs + items > 0 {
+                15
+            } else {
+                0
+            }
+        }
+        Plate::Stone => {
+            if mobs > 0 {
+                15
+            } else {
+                0
+            }
+        }
+        Plate::Light => (mobs + items).min(15) as u8,
+        Plate::Heavy => ((mobs + items).div_ceil(10)).min(15) as u8,
+    }
+}
+
+/// 日照センサーの強さ（晴れ・空が見える前提）
+pub fn daylight_power(time: i64, inverted: bool) -> u8 {
+    let tod = time.rem_euclid(24000) as f64;
+    let d0 = (tod / 24000.0 - 0.25).rem_euclid(1.0);
+    let d1 = 0.5 - (d0 * std::f64::consts::PI).cos() / 2.0;
+    let angle = (d0 * 2.0 + d1) / 3.0;
+    let dark = (1.0 - ((angle * std::f64::consts::TAU).cos() * 2.0 + 0.5)).clamp(0.0, 1.0);
+    let darken = (dark * 11.0) as i32;
+    let mut i = 15 - darken;
+    if inverted {
+        return (15 - i).clamp(0, 15) as u8;
+    }
+    if i > 0 {
+        let mut f = angle * std::f64::consts::TAU;
+        let f2 = if f < std::f64::consts::PI { 0.0 } else { std::f64::consts::TAU };
+        f += (f2 - f) * 0.2;
+        i = (i as f64 * f.cos()).round() as i32;
+    }
+    i.clamp(0, 15) as u8
+}
+
+/// 音符ブロックの楽器（下のブロック）
+pub fn instrument(n: &str) -> i32 {
+    match n {
+        _ if n.ends_with("_planks") || n.ends_with("_log") || n.ends_with("_wood") || n.contains("stem") || n.ends_with("hyphae") || n == "noteblock" || n == "bookshelf" || n.ends_with("chest") || n == "crafting_table" => 4,
+        "sand" | "red_sand" | "gravel" | "concrete_powder" | "suspicious_sand" | "suspicious_gravel" => 2,
+        _ if n.ends_with("concrete_powder") => 2,
+        _ if n.contains("glass") || n == "sea_lantern" || n == "beacon" => 3,
+        _ if n.ends_with("wool") => 7,
+        "clay" | "infested_stone" => 5,
+        "gold_block" => 6,
+        "packed_ice" => 8,
+        "bone_block" => 9,
+        "iron_block" => 10,
+        "soul_sand" => 11,
+        "pumpkin" | "carved_pumpkin" | "lit_pumpkin" => 12,
+        "emerald_block" => 13,
+        "hay_block" => 14,
+        "glowstone" => 15,
+        _ if n.contains("stone") || n.contains("brick") || n.contains("deepslate") || n.ends_with("ore") || n == "obsidian" || n == "netherrack" || n.ends_with("terracotta") || n.contains("concrete") || n == "bedrock" => 1,
+        _ => 0,
+    }
+}
+
+#[allow(dead_code)]
+fn unused_flags() -> u16 {
+    BREAKS | HAS_BE | HONEY | IMMOVABLE | LIQUID | SLIME
+}

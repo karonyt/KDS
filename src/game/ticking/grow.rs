@@ -1,0 +1,755 @@
+//! 育つもの（dragonfly の crop.go・wheat_seeds.go・melon_seeds.go・sugar_cane.go・cactus.go・bamboo.go・kelp.go・
+//! nether_wart.go・cocoa_bean.go・sapling.go が手本）と骨粉。
+//! 明るさは light.rs の近似。暗くても作物は壊さない（近似のずれで畑を壊さないため。育たないだけ）。
+
+use super::kind::{Liq, Tree, K};
+use super::light;
+use super::{add, Tk, HORIZ, UNLOADED};
+use crate::game::blocks::state::{self, V};
+
+fn gi(tk: &Tk, rid: u32, k: &str) -> i32 {
+    state::get_i(&tk.sh.blocks, rid, k).unwrap_or(0)
+}
+fn set_i(tk: &Tk, rid: u32, k: &str, v: i32) -> u32 {
+    state::set(&tk.sh.blocks, rid, &[(k, V::I(v))])
+}
+fn name<'a>(tk: &Tk<'a>, rid: u32) -> &'a str {
+    state::short(&tk.sh.blocks, rid)
+}
+fn of(tk: &Tk, n: &str, ch: &[(&str, V)]) -> Option<u32> {
+    state::of(&tk.sh.blocks, &format!("minecraft:{n}"), ch)
+}
+
+/// 草や苗木が根づく土（dragonfly の Soil）
+pub fn soil(n: &str) -> bool {
+    matches!(
+        n,
+        "grass_block" | "dirt" | "coarse_dirt" | "podzol" | "mycelium" | "rooted_dirt" | "dirt_with_roots" | "moss_block" | "pale_moss_block" | "farmland" | "mud" | "muddy_mangrove_roots"
+    )
+}
+
+// ---- 作物 ----
+
+/// 育つ確率（dragonfly の CalculateGrowthChance）
+fn growth_chance(tk: &mut Tk, p: [i32; 3], rid: u32) -> f32 {
+    let me = name(tk, rid);
+    let under = add(p, [0, -1, 0]);
+    let mut points = 0.0f32;
+    for x in -1..=1 {
+        for z in -1..=1 {
+            let b = tk.get(add(under, [x, 0, z]));
+            if name(tk, b) == "farmland" {
+                let mut fp = if gi(tk, b, "moisturized_amount") > 0 { 4.0 } else { 2.0 };
+                if x != 0 || z != 0 {
+                    fp = (fp - 1.0) / 4.0;
+                }
+                points += fp;
+            }
+        }
+    }
+    let same = |tk: &mut Tk, d: [i32; 3]| {
+        let r = tk.get(add(p, d));
+        name(tk, r) == me
+    };
+    let ns = same(tk, [0, 0, -1]) || same(tk, [0, 0, 1]);
+    let we = same(tk, [-1, 0, 0]) || same(tk, [1, 0, 0]);
+    if ns && we {
+        points /= 2.0;
+    } else if same(tk, [-1, 0, -1]) || same(tk, [1, 0, -1]) || same(tk, [-1, 0, 1]) || same(tk, [1, 0, 1]) {
+        points /= 2.0;
+    }
+    if points <= 0.0 {
+        return 0.0;
+    }
+    1.0 / (25.0 / points + 1.0)
+}
+
+pub fn crop_random(tk: &mut Tk, p: [i32; 3], rid: u32, beet: bool) {
+    let g = gi(tk, rid, "growth");
+    if g >= 7 || light::light(tk, p) < 8 {
+        return;
+    }
+    if beet && tk.rand(3) == 0 {
+        return;
+    }
+    let c = growth_chance(tk, p, rid);
+    if tk.f() <= c {
+        tk.set(p, set_i(tk, rid, "growth", g + 1));
+    }
+}
+
+pub fn stem_random(tk: &mut Tk, p: [i32; 3], rid: u32, melon: bool) {
+    let c = growth_chance(tk, p, rid);
+    if tk.f() > c || light::light(tk, p) < 8 {
+        return;
+    }
+    let g = gi(tk, rid, "growth");
+    if g < 7 {
+        tk.set(p, set_i(tk, rid, "growth", g + 1));
+        return;
+    }
+    let fruit = if melon { "melon_block" } else { "pumpkin" };
+    for d in HORIZ {
+        let r = tk.get(add(p, d));
+        if name(tk, r) == fruit {
+            return;
+        }
+    }
+    // 北・南・西・東（面の番号 2〜5）から 1 つ
+    let k = tk.rand(4) as usize;
+    let to = add(p, HORIZ[k]);
+    if tk.get(to) != tk.air() {
+        return;
+    }
+    let below = tk.get(add(to, [0, -1, 0]));
+    if !matches!(name(tk, below), "farmland" | "dirt" | "grass_block") {
+        return;
+    }
+    let Some(f) = of(tk, fruit, &[]) else { return };
+    tk.set(p, set_i(tk, rid, "facing_direction", 2 + k as i32));
+    tk.set(to, f);
+}
+
+/// 茎の向いている実が無くなったら下向きに戻す
+pub fn stem_neighbour(tk: &mut Tk, p: [i32; 3], rid: u32, melon: bool) {
+    let f = gi(tk, rid, "facing_direction");
+    if !(2..=5).contains(&f) {
+        return;
+    }
+    let fruit = if melon { "melon_block" } else { "pumpkin" };
+    let r = tk.get(add(p, HORIZ[(f - 2) as usize]));
+    if name(tk, r) != fruit {
+        tk.set(p, set_i(tk, rid, "facing_direction", 0));
+    }
+}
+
+// ---- サトウキビ・サボテン ----
+
+fn cane_ok(tk: &mut Tk, p: [i32; 3]) -> bool {
+    let mut q = p;
+    loop {
+        let below = add(q, [0, -1, 0]);
+        let b = tk.get(below);
+        if name(tk, b) == "reeds" {
+            q = below;
+            continue;
+        }
+        if !(soil(name(tk, b)) || matches!(name(tk, b), "sand" | "red_sand" | "suspicious_sand")) {
+            return false;
+        }
+        return HORIZ.iter().any(|&d| {
+            tk.liquid(add(below, d)).is_some_and(|(r, _)| matches!(tk.info(r).k, K::Liquid { t: Liq::Water, .. }))
+        });
+    }
+}
+
+/// 下に同じものが何段あるか（自分を含む）
+fn height_below(tk: &mut Tk, p: [i32; 3], n: &str) -> i32 {
+    let mut h = 1;
+    while h < 32 {
+        let r = tk.get(add(p, [0, -h, 0]));
+        if name(tk, r) != n {
+            break;
+        }
+        h += 1;
+    }
+    h
+}
+
+/// サトウキビ・サボテン: 年齢 15 で上に 1 段（高さ 3 まで。バニラと同じ）
+fn tall_random(tk: &mut Tk, p: [i32; 3], rid: u32, n: &str) {
+    let up = add(p, [0, 1, 0]);
+    if tk.get(up) != tk.air() {
+        return;
+    }
+    if height_below(tk, p, n) >= 3 {
+        return;
+    }
+    let age = gi(tk, rid, "age");
+    if age < 15 {
+        tk.set(p, set_i(tk, rid, "age", age + 1));
+        return;
+    }
+    tk.set(p, set_i(tk, rid, "age", 0));
+    if let Some(r) = of(tk, n, &[]) {
+        tk.set(up, r);
+    }
+}
+
+pub fn cane_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    if !cane_ok(tk, p) {
+        tk.break_block(p, true);
+        return;
+    }
+    tall_random(tk, p, rid, "reeds");
+}
+
+fn cactus_ok(tk: &mut Tk, p: [i32; 3]) -> bool {
+    for d in HORIZ {
+        let r = tk.get(add(p, d));
+        // 横は空気だけ（dragonfly の Cactus.canGrowHere）
+        if r != tk.air() {
+            return false;
+        }
+    }
+    let b = tk.get(add(p, [0, -1, 0]));
+    matches!(name(tk, b), "cactus" | "sand" | "red_sand" | "suspicious_sand")
+}
+
+pub fn cactus_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    tall_random(tk, p, rid, "cactus");
+}
+
+pub fn cactus_neighbour(tk: &mut Tk, p: [i32; 3]) {
+    if !cactus_ok(tk, p) {
+        tk.break_block(p, true);
+    }
+}
+
+// ---- 竹 ----
+
+fn bamboo_max_height(p: [i32; 3]) -> i32 {
+    let mut seed = 3129871u32.wrapping_mul(p[0] as u32) ^ 116129781u32.wrapping_mul(p[2] as u32);
+    seed = seed.wrapping_mul(42317861u32.wrapping_mul(seed).wrapping_add(11));
+    12 + ((seed >> 24) % 5) as i32
+}
+
+fn bamboo(tk: &Tk, thick: bool, leaves: &str) -> Option<u32> {
+    of(tk, "bamboo", &[("bamboo_stalk_thickness", V::S(if thick { "thick" } else { "thin" })), ("bamboo_leaf_size", V::S(leaves)), ("age_bit", V::B(false))])
+}
+
+/// 竹を上へ伸ばす（dragonfly の Bamboo.grow と growthLayout）
+fn bamboo_grow(tk: &mut Tk, top: [i32; 3], amount: i32, max: i32) -> bool {
+    let up = add(top, [0, 1, 0]);
+    let ur = tk.get(up);
+    if !(ur == tk.air() || tk.info(ur).replaceable) {
+        return false;
+    }
+    let mut height = 1;
+    loop {
+        let r = tk.get(add(top, [0, -height, 0]));
+        if name(tk, r) != "bamboo" {
+            break;
+        }
+        height += 1;
+        if height >= max {
+            return false;
+        }
+    }
+    let cur = tk.get(top);
+    let thick_now = state::get_s(&tk.sh.blocks, cur, "bamboo_stalk_thickness") == Some("thick");
+    let nh = height + amount;
+    let thick = thick_now || nh >= 4;
+    let layout: Vec<&str> = match nh {
+        2 => vec!["small_leaves"],
+        3 => vec!["small_leaves", "small_leaves"],
+        4 => vec!["large_leaves", "small_leaves", "no_leaves", "no_leaves"],
+        n if n > 4 => {
+            let mut v = vec!["large_leaves", "large_leaves", "small_leaves"];
+            for _ in 0..amount.min(n - 3) {
+                v.push("no_leaves");
+            }
+            v
+        }
+        _ => vec![],
+    };
+    for (i, leaves) in layout.iter().enumerate() {
+        if let Some(r) = bamboo(tk, thick, leaves) {
+            tk.set(add(top, [0, amount - i as i32, 0]), r);
+        }
+    }
+    true
+}
+
+pub fn bamboo_random(tk: &mut Tk, p: [i32; 3], _rid: u32) {
+    if tk.rand(3) != 0 || light::light(tk, p) < 9 {
+        return;
+    }
+    let up = tk.get(add(p, [0, 1, 0]));
+    if name(tk, up) == "bamboo" {
+        return; // てっぺんだけ伸びる
+    }
+    bamboo_grow(tk, p, 1, bamboo_max_height(p));
+}
+
+fn bamboo_sapling_grow(tk: &mut Tk, p: [i32; 3]) -> bool {
+    let up = add(p, [0, 1, 0]);
+    let ur = tk.get(up);
+    if !(ur == tk.air() || tk.info(ur).replaceable) {
+        return false;
+    }
+    let (Some(a), Some(b)) = (bamboo(tk, false, "no_leaves"), bamboo(tk, false, "small_leaves")) else { return false };
+    tk.set(p, a);
+    tk.set(up, b);
+    true
+}
+
+pub fn bamboo_sapling_random(tk: &mut Tk, p: [i32; 3], _rid: u32) {
+    if tk.rand(3) == 0 && light::light(tk, p) >= 9 {
+        bamboo_sapling_grow(tk, p);
+    }
+}
+
+pub fn bamboo_neighbour(tk: &mut Tk, p: [i32; 3]) {
+    let b = tk.get(add(p, [0, -1, 0]));
+    let n = name(tk, b);
+    let mr = tk.get(p);
+    let me = name(tk, mr);
+    if me == "bamboo" && matches!(n, "bamboo" | "bamboo_sapling") {
+        return;
+    }
+    if soil(n) || matches!(n, "sand" | "red_sand" | "gravel" | "suspicious_sand" | "suspicious_gravel") {
+        return;
+    }
+    tk.break_block(p, true);
+}
+
+// ---- 昆布 ----
+
+pub fn kelp_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let age = gi(tk, rid, "kelp_age");
+    if tk.rand(100) >= 15 || age >= 25 {
+        return;
+    }
+    let up = add(p, [0, 1, 0]);
+    let Some((wr, _)) = tk.liquid(up) else { return };
+    if !matches!(tk.info(wr).k, K::Liquid { t: Liq::Water, .. }) {
+        return;
+    }
+    let a = tk.get(up);
+    if a != tk.air() && tk.k.liq(a).is_none() {
+        return;
+    }
+    let Some(k) = of(tk, "kelp", &[("kelp_age", V::I(age + 1))]) else { return };
+    tk.set(up, k);
+    let src = tk.k.liquid_rid(Liq::Water, 8, false, true);
+    tk.set_l(up, 1, src);
+}
+
+pub fn kelp_neighbour(tk: &mut Tk, p: [i32; 3], _changed: [i32; 3], _rid: u32) {
+    if tk.liquid(p).is_none() {
+        tk.break_block(p, true);
+        return;
+    }
+    let below = add(p, [0, -1, 0]);
+    let b = tk.get(below);
+    if name(tk, b) != "kelp" && !(b != tk.air() && b != UNLOADED && tk.sh.tables.blocks.get(&b).map(|x| x.solid[1]).unwrap_or(true)) {
+        tk.break_block(p, true);
+    }
+}
+
+// ---- ネザーウォート・ココア・スイートベリー ----
+
+pub fn wart_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let age = gi(tk, rid, "age");
+    if age < 3 && tk.f() < 0.1 {
+        tk.set(p, set_i(tk, rid, "age", age + 1));
+    }
+}
+
+/// ココアの向き（"direction" 0 南・1 西・2 北・3 東。dragonfly の horizontalDirection の逆）にある原木
+fn cocoa_log(tk: &Tk, rid: u32, p: [i32; 3]) -> [i32; 3] {
+    let d = match gi(tk, rid, "direction") {
+        0 => [0, 0, 1],
+        1 => [-1, 0, 0],
+        2 => [0, 0, -1],
+        _ => [1, 0, 0],
+    };
+    add(p, d)
+}
+
+pub fn cocoa_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let age = gi(tk, rid, "age");
+    if age < 2 && tk.rand(5) == 0 {
+        tk.set(p, set_i(tk, rid, "age", age + 1));
+    }
+}
+
+pub fn cocoa_neighbour(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let l = cocoa_log(tk, rid, p);
+    let r = tk.get(l);
+    if !matches!(name(tk, r), "jungle_log" | "jungle_wood" | "stripped_jungle_log" | "stripped_jungle_wood") {
+        tk.break_block(p, true);
+    }
+}
+
+/// スイートベリー: 0 苗・1 茂み・2 実が少し・3 実がいっぱい（4 以降は使わない）。明るさ 9 以上で 1/5。
+pub fn berry_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let g = gi(tk, rid, "growth");
+    if g < 3 && tk.rand(5) == 0 && light::light(tk, add(p, [0, 1, 0])) >= 9 {
+        tk.set(p, set_i(tk, rid, "growth", g + 1));
+    }
+}
+
+pub fn berry_neighbour(tk: &mut Tk, p: [i32; 3]) {
+    let b = tk.get(add(p, [0, -1, 0]));
+    if !soil(name(tk, b)) {
+        tk.break_block(p, true);
+    }
+}
+
+// ---- 苗木と木 ----
+
+pub fn sapling_random(tk: &mut Tk, p: [i32; 3], rid: u32, t: Tree) {
+    if light::light(tk, p) >= 8 && tk.rand(7) == 0 {
+        sapling_grow(tk, p, rid, t);
+    }
+}
+
+/// 苗木を 1 段進める（age_bit が立っていなければ立て、立っていれば木にする）
+fn sapling_grow(tk: &mut Tk, p: [i32; 3], rid: u32, t: Tree) -> bool {
+    if gi(tk, rid, "age_bit") == 0 {
+        tk.set(p, state::set(&tk.sh.blocks, rid, &[("age_bit", V::B(true))]));
+        return true;
+    }
+    grow_tree(tk, p, t)
+}
+
+/// 木を置けるか（空気・置き換えられるもの・葉・苗木）
+fn free(tk: &mut Tk, p: [i32; 3]) -> bool {
+    if !(-64..320).contains(&p[1]) {
+        return false;
+    }
+    let r = tk.get(p);
+    if r == tk.air() {
+        return true;
+    }
+    if r == UNLOADED {
+        return false;
+    }
+    let i = tk.info(r);
+    i.replaceable || matches!(i.k, K::Leaves | K::Sapling(_))
+}
+
+/// 木を生やす（形は簡単なもの: 樫・白樺型の丸い葉、トウヒ型の円錐、ダークオーク型は 2×2 の苗木が要る）。生えたら true。
+pub fn grow_tree(tk: &mut Tk, p: [i32; 3], t: Tree) -> bool {
+    let (log_n, leaf_n) = t.blocks();
+    let Some(log) = of(tk, log_n, &[("pillar_axis", V::S("y"))]) else { return false };
+    let Some(leaf) = of(tk, leaf_n, &[("persistent_bit", V::B(false)), ("update_bit", V::B(false))]) else { return false };
+    let sap = tk.get(p);
+    // 2×2 の木（ダークオーク・薄いオーク）: 苗木 4 本の北西の角を探す
+    let mut base = p;
+    let wide = matches!(t, Tree::DarkOak | Tree::PaleOak);
+    if wide {
+        let mut found = None;
+        'o: for dx in [-1, 0] {
+            for dz in [-1, 0] {
+                let c = add(p, [dx, 0, dz]);
+                let all = [[0, 0, 0], [1, 0, 0], [0, 0, 1], [1, 0, 1]].iter().all(|d| {
+                    let r = tk.get(add(c, *d));
+                    name(tk, r) == name(tk, sap)
+                });
+                if all {
+                    found = Some(c);
+                    break 'o;
+                }
+            }
+        }
+        let Some(c) = found else { return false };
+        base = c;
+    }
+    let h = match t {
+        Tree::Oak | Tree::Acacia | Tree::Cherry | Tree::Poplar => 4 + tk.rand(3) as i32,
+        Tree::Birch => 5 + tk.rand(3) as i32,
+        Tree::Spruce => 6 + tk.rand(4) as i32,
+        Tree::Jungle => 4 + tk.rand(7) as i32,
+        Tree::DarkOak | Tree::PaleOak => 6 + tk.rand(3) as i32,
+    };
+    let trunk: Vec<[i32; 3]> = if wide { vec![[0, 0, 0], [1, 0, 0], [0, 0, 1], [1, 0, 1]] } else { vec![[0, 0, 0]] };
+    // 幹の場所が空いているか
+    for y in 0..h {
+        for d in &trunk {
+            let q = add(base, [d[0], y, d[2]]);
+            if !free(tk, q) {
+                return false;
+            }
+        }
+    }
+    if base[1] + h + 2 >= 320 {
+        return false;
+    }
+    let top = base[1] + h;
+    let mut leaves: Vec<[i32; 3]> = vec![];
+    match t {
+        Tree::Spruce => {
+            let start = base[1] + 1 + tk.rand(2) as i32;
+            let mut r: i32 = 0;
+            let mut y = top + 1;
+            while y >= start {
+                for dx in -r..=r {
+                    for dz in -r..=r {
+                        if r > 0 && dx.abs() == r && dz.abs() == r {
+                            continue;
+                        }
+                        leaves.push([base[0] + dx, y, base[2] + dz]);
+                    }
+                }
+                r = if r >= 2 { 1 } else { r + 1 };
+                y -= 1;
+            }
+        }
+        Tree::DarkOak | Tree::PaleOak => {
+            for yy in (top - 3)..=top {
+                let dy = yy - top;
+                let r = if dy >= 0 { 2 } else { 3 };
+                for dx in -r..=r + 1 {
+                    for dz in -r..=r + 1 {
+                        let (ex, ez) = (if dx <= 0 { -dx } else { dx - 1 }, if dz <= 0 { -dz } else { dz - 1 });
+                        if ex == r && ez == r {
+                            continue;
+                        }
+                        leaves.push([base[0] + dx, yy, base[2] + dz]);
+                    }
+                }
+            }
+        }
+        _ => {
+            // 樫型（Java の小さな木と同じ形）
+            for yy in (top - 3)..=top {
+                let dy = yy - top;
+                let r = 1 - dy / 2;
+                for dx in -r..=r {
+                    for dz in -r..=r {
+                        if dx.abs() == r && dz.abs() == r && (dy == 0 || tk.rand(2) == 0) {
+                            continue;
+                        }
+                        leaves.push([base[0] + dx, yy, base[2] + dz]);
+                    }
+                }
+            }
+        }
+    }
+    // 下の草を土に
+    for d in &trunk {
+        let below = add(base, [d[0], -1, d[2]]);
+        let b = tk.get(below);
+        if matches!(name(tk, b), "grass_block" | "mycelium" | "farmland") {
+            tk.set(below, tk.k.dirt);
+        }
+    }
+    for y in 0..h {
+        for d in &trunk {
+            tk.set(add(base, [d[0], y, d[2]]), log);
+        }
+    }
+    for q in leaves {
+        let r = tk.get(q);
+        if r == tk.air() || (r != UNLOADED && tk.info(r).replaceable && tk.k.liq(r).is_none()) {
+            tk.set(q, leaf);
+        }
+    }
+    true
+}
+
+// ---- 骨粉 ----
+
+/// 骨粉を使う（dragonfly の各ブロックの BoneMeal）。使えたら true。
+pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
+    let rid = tk.get(p);
+    let used = match tk.info(rid).k {
+        K::Crop { beet: false } | K::Stem { .. } => {
+            let g = gi(tk, rid, "growth");
+            if g >= 7 {
+                false
+            } else {
+                let n = (g + tk.rand(4) as i32 + 2).min(7);
+                tk.set(p, set_i(tk, rid, "growth", n))
+            }
+        }
+        K::Crop { beet: true } => {
+            let g = gi(tk, rid, "growth");
+            if g >= 7 {
+                false
+            } else {
+                if tk.f() < 0.75 {
+                    tk.set(p, set_i(tk, rid, "growth", g + 1));
+                }
+                true
+            }
+        }
+        K::Sapling(t) => {
+            if matches!(t, Tree::DarkOak | Tree::PaleOak) && !grow_tree_possible_wide(tk, p, rid) {
+                false
+            } else {
+                if tk.f() < 0.45 {
+                    sapling_grow(tk, p, rid, t);
+                }
+                true
+            }
+        }
+        K::Cane => {
+            let mut bottom = p;
+            loop {
+                let b = add(bottom, [0, -1, 0]);
+                let r = tk.get(b);
+                if name(tk, r) != "reeds" {
+                    break;
+                }
+                bottom = b;
+            }
+            let mut grew = false;
+            if let Some(c) = of(tk, "reeds", &[]) {
+                for y in 1..3 {
+                    let q = add(bottom, [0, y, 0]);
+                    let r = tk.get(q);
+                    if r == tk.air() {
+                        tk.set(q, c);
+                        grew = true;
+                    } else if name(tk, r) != "reeds" {
+                        break;
+                    }
+                }
+            }
+            grew
+        }
+        K::Bamboo => {
+            let mut top = p;
+            while {
+                let r = tk.get(add(top, [0, 1, 0]));
+                name(tk, r) == "bamboo"
+            } {
+                top = add(top, [0, 1, 0]);
+            }
+            let amount = tk.rand(2) as i32 + 1;
+            bamboo_grow(tk, top, amount, bamboo_max_height(top))
+        }
+        K::BambooSapling => bamboo_sapling_grow(tk, p),
+        K::Kelp => {
+            let age = gi(tk, rid, "kelp_age");
+            let mut y = p[1];
+            let mut used = false;
+            while y < 320 {
+                let q = [p[0], y, p[2]];
+                let r = tk.get(q);
+                if name(tk, r) == "kelp" {
+                    if gi(tk, r, "kelp_age") == 25 {
+                        break;
+                    }
+                    y += 1;
+                    continue;
+                }
+                if tk.k.liq(r).is_some_and(|(t, d, f, _)| t == Liq::Water && d == 8 && !f) {
+                    if let Some(k) = of(tk, "kelp", &[("kelp_age", V::I((age + 1).min(25)))]) {
+                        tk.set(q, k);
+                        let src = tk.k.liquid_rid(Liq::Water, 8, false, true);
+                        tk.set_l(q, 1, src);
+                        used = true;
+                    }
+                }
+                break;
+            }
+            used
+        }
+        K::Cocoa => {
+            let age = gi(tk, rid, "age");
+            age < 2 && tk.set(p, set_i(tk, rid, "age", age + 1))
+        }
+        K::Berry => {
+            let g = gi(tk, rid, "growth");
+            g < 3 && tk.set(p, set_i(tk, rid, "growth", g + 1))
+        }
+        K::Grass if crate::worldgen::server::get_dim(tk.w.dim).is_some_and(|s| matches!(s, crate::worldgen::server::Server::Vanilla { .. })) => bone_meal_feature(tk, p, rid).unwrap_or(false),
+        K::Grass => {
+            // （バニラの地形生成でないとき）周りの草ブロックの上に草花（dragonfly の plantSelection: 花 8・シダ 8・草 12 の中から）
+            const PLANTS: [&str; 8] = ["oxeye_daisy", "pink_tulip", "cornflower", "white_tulip", "red_tulip", "orange_tulip", "dandelion", "poppy"];
+            let mut any = false;
+            for _ in 0..14 {
+                let c = add(p, [tk.rand(6) as i32 - 3, 0, tk.rand(6) as i32 - 3]);
+                let above = add(c, [0, 1, 0]);
+                let cr = tk.get(c);
+                if tk.get(above) != tk.air() || tk.info(cr).k != K::Grass {
+                    continue;
+                }
+                let k = tk.rand(28) as usize;
+                let n = if k < 8 { PLANTS[k] } else if k < 16 { "fern" } else { "short_grass" };
+                if let Some(r) = of(tk, n, &[]) {
+                    tk.set(above, r);
+                    any = true;
+                }
+            }
+            any
+        }
+        _ => bone_meal_feature(tk, p, rid).unwrap_or(false),
+    };
+    if used {
+        tk.level_event(2005, p, 0);
+    }
+    used
+}
+
+/// 地形生成の地物を呼ぶ骨粉（26.3: GrassBlock・NyliumBlock・BonemealableFeaturePlacerBlock（苔）・MushroomBlock・NetherFungusBlock）。
+/// 地物は src/worldgen/feature_live.rs（バニラの地形生成のときだけ。フラット・地形なしでは何もしない）
+fn bone_meal_feature(tk: &mut Tk, p: [i32; 3], rid: u32) -> Option<bool> {
+    let up = add(p, [0, 1, 0]);
+    let n = name(tk, rid);
+    let above_air = |tk: &mut Tk| tk.get(up) == tk.air();
+    // (地物, 置く位置, 成功の割合, その位置のブロックを先に消す)
+    let (kind, at, chance, clear) = match n {
+        "grass_block" if above_air(tk) => ("grass", p, 1.0, false),
+        "crimson_nylium" | "warped_nylium" if above_air(tk) => ("minecraft:nylium_bonemeal", up, 1.0, false),
+        "moss_block" if above_air(tk) => ("minecraft:moss_patch_bonemeal", up, 1.0, false),
+        "pale_moss_block" if above_air(tk) => ("minecraft:pale_moss_patch_bonemeal", up, 1.0, false),
+        "red_mushroom" => ("minecraft:huge_red_mushroom", p, 0.4, true),
+        "brown_mushroom" => ("minecraft:huge_brown_mushroom", p, 0.4, true),
+        "crimson_fungus" | "warped_fungus" => {
+            // 下が同じ色の菌糸ブロックのときだけ
+            let below = tk.get(add(p, [0, -1, 0]));
+            let want = if n == "crimson_fungus" { "crimson_nylium" } else { "warped_nylium" };
+            if name(tk, below) != want {
+                return Some(false);
+            }
+            (if n == "crimson_fungus" { "minecraft:crimson_fungus_planted" } else { "minecraft:warped_fungus_planted" }, p, 0.4, false)
+        }
+        _ => return None,
+    };
+    // バニラの地形生成のときだけ（フラット・地形なしは今までどおり）
+    if !crate::worldgen::server::get_dim(tk.w.dim).is_some_and(|s| matches!(s, crate::worldgen::server::Server::Vanilla { .. })) {
+        return None;
+    }
+    if chance < 1.0 && tk.f() >= chance {
+        return Some(true);
+    }
+    let seed = tk.rng.next() as i64;
+    let air = tk.air();
+    let dim = tk.w.dim;
+    let out = {
+        let mut read = |q: [i32; 3]| {
+            if clear && q == p {
+                return Some(air);
+            }
+            let r = tk.get(q);
+            (r != UNLOADED).then_some(r)
+        };
+        crate::worldgen::server::place_live(dim, kind, at, seed, (8, 10, 40), false, &mut read)
+    };
+    let out = out?;
+    if out.set.is_empty() {
+        return Some(true);
+    }
+    let water = tk.k.liquid_rid(Liq::Water, 8, false, true);
+    if clear && !out.set.iter().any(|(q, _, _)| *q == p) {
+        tk.set(p, air);
+    }
+    for (q, h, wet) in out.set {
+        tk.set(q, h);
+        if wet {
+            tk.set_l(q, 1, water);
+        }
+    }
+    Some(true)
+}
+
+fn grow_tree_possible_wide(tk: &mut Tk, p: [i32; 3], sap: u32) -> bool {
+    for dx in [-1, 0] {
+        for dz in [-1, 0] {
+            let c = add(p, [dx, 0, dz]);
+            if [[0, 0, 0], [1, 0, 0], [0, 0, 1], [1, 0, 1]].iter().all(|d| {
+                let r = tk.get(add(c, *d));
+                r == sap || name(tk, r) == name(tk, sap)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}

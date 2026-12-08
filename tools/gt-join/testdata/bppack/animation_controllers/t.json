@@ -1,0 +1,3 @@
+{"format_version":"1.10.0","animation_controllers":{"controller.animation.t_ticker":{"initial_state":"default","states":{
+ "default":{"transitions":[{"four":"q.property('t:n') >= 4"}]},
+ "four":{"on_entry":["/say ticker-four","v.seen = 1;"],"transitions":[{"default":"q.property('t:n') < 4"}]}}}}}

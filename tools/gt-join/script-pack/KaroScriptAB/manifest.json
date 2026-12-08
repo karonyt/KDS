@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptAB",
+    "description": "karo-server の ScriptAPI の試験用（gt-join scriptab: イベントとエンティティ）",
+    "uuid": "6958b3ee-bc99-4dc7-99b4-6cd93719aa15",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "352c276f-f4f6-4466-912e-235e56a1b44a", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

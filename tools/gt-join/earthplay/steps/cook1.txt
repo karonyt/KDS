@@ -1,0 +1,11 @@
+# フライパンで 1 品目を選ぶ（材料なしで何が要るかを見る）
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /setblock 2 51 15018 mc:fryingpan
+sleep 1
+mark
+ans if:cooking.title.amount raw:[1]
+ans if:stack#01 idx:10
+useblock 2 51 15018 1
+sleep 4
+look

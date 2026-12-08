@@ -1,0 +1,2 @@
+{"format_version":"1.21.90","minecraft:item":{"description":{"identifier":"t:plain","menu_category":{"category":"equipment"}},
+"components":{"minecraft:max_stack_size":1,"t:dur":{"tag":"plain"}}}}

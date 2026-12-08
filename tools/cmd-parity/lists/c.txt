@@ -1,0 +1,49 @@
+gamerule sendcommandfeedback true
+tp @s 0 150 0
+scoreboard objectives add c1 dummy
+scoreboard players set zed c1 1
+scoreboard players set alpha c1 2
+scoreboard players set @s c1 3
+scoreboard players list
+scoreboard players list *
+scoreboard players reset * c1
+scoreboard players list
+scoreboard players set alpha c1 2
+scoreboard players add * c1 5
+scoreboard players set * c1 7
+scoreboard players list alpha
+scoreboard objectives add c2 dummy
+scoreboard objectives add c3 dummy
+scoreboard objectives list
+scoreboard objectives add c4 dummy toolongtoolongtoolongtoolongtoolong
+scoreboard objectives add "x y" dummy
+scoreboard objectives add c1x dummy "a" extra
+tickingarea add 0 0 0 15 0 15 area1 true
+tickingarea add 16 0 16 31 0 31 area1
+tickingarea add circle 64 64 64 4 dungeon
+tickingarea add circle 64 64 64 4
+tickingarea add 200 0 200 215 0 215
+tickingarea list
+tickingarea remove dungeon
+tickingarea remove nosuch
+tickingarea remove 0 0 0
+tickingarea remove 999 0 999
+tickingarea preload area1
+tickingarea preload area1 false
+tickingarea preload nosuch
+tickingarea add 0 0 0 300 0 300 big
+tickingarea remove_all
+give @s apple 20
+clear @s apple 0 10
+clear @s apple 0 1
+clear @s apple 0 0
+clear @s apple 0 100
+clear @s apple 0 -1
+give @s karo:nosuch 1
+clear @s apple 0
+kill @s
+gamemode survival @s
+kill @s
+@sleep 2000
+gamemode creative @s
+tp @s 0 150 0

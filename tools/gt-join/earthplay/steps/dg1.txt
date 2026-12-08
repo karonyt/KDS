@@ -1,0 +1,4 @@
+sleep 10
+cmd /gamerule sendcommandfeedback true
+sleep 100
+look

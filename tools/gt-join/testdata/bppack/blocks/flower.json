@@ -1,0 +1,4 @@
+{"format_version":"1.21.40","minecraft:block":{"description":{"identifier":"t:flower","menu_category":{"category":"nature"},
+  "traits":{"minecraft:placement_direction":{"enabled_states":["minecraft:cardinal_direction"],"y_rotation_offset":180}}},
+ "components":{"minecraft:geometry":"minecraft:geometry.full_block","minecraft:material_instances":{"*":{"texture":"stone"}},
+  "minecraft:placement_filter":{"conditions":[{"allowed_faces":["up"],"block_filter":["minecraft:dirt"]}]}}}}

@@ -1,0 +1,8 @@
+sleep 8
+cmd /gamerule sendcommandfeedback true
+mark
+cmd /kill @s
+sleep 3
+respawn
+sleep 3
+look

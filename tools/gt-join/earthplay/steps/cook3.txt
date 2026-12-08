@@ -1,0 +1,33 @@
+# フライパンで 1 品目を作り切る（強火 2 → 返す 3 → 仕上げ 49 を数回）
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /setblock 2 51 15018 mc:fryingpan
+cmd /give @s mc:beef_loin 1
+cmd /give @s mc:food_oil 1
+sleep 1
+mark
+ans if:cooking.title.amount raw:[1]
+ans if:cooking.minigame.route_select idx:13
+ans if:cooking.status.title idx:20
+ans if:cooking.status.title idx:21
+ans if:cooking.status.title idx:49
+ans if:cooking.status.title idx:20
+ans if:cooking.status.title idx:21
+ans if:cooking.status.title idx:49
+ans if:cooking.status.title idx:20
+ans if:cooking.status.title idx:21
+ans if:cooking.status.title idx:49
+ans if:cooking.status.title idx:20
+ans if:cooking.status.title idx:21
+ans if:cooking.status.title idx:49
+ans if:cooking.status.title idx:20
+ans if:cooking.status.title idx:21
+ans if:cooking.status.title idx:49
+ans if:cooking.status.title idx:20
+ans if:cooking.status.title idx:21
+ans if:cooking.status.title idx:49
+ans if:stack#01 idx:10
+useblock 2 51 15018 1
+sleep 25
+look
+inv

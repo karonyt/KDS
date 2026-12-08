@@ -1,0 +1,611 @@
+//! ブロックのコマンド: setblock・fill・clone・testforblock・testforblocks（上限 32768 ブロック）。
+//! 読むのも書くのもチャンクごとにまとめる（KwfWorld::read_box・set_blocks）。
+//! 変えたブロックが多いときは UpdateBlock を並べず、そのチャンクを送り直す。
+
+use super::cmd_parse::{block_states, Args, StateVal};
+use super::commands::{block_of, resolve, syntax, Ctx, Out, W};
+use crate::proto::nbt::{Compound, Value};
+use crate::proto::packets as pk;
+use crate::sv;
+
+/// fill・clone・testforblocks で一度に扱える数（BDS と同じ）。
+pub const MAX_BLOCKS: i64 = 32768;
+
+/// 名前と状態で指したブロック（状態は書いたものだけ）。
+#[derive(Clone, Debug)]
+pub struct BlockSpec {
+    pub name: String,
+    pub states: Vec<(String, StateVal)>,
+}
+
+type Fail = (&'static str, Vec<String>);
+
+/// ブロックの名前と、続く状態 [..] を読む。
+pub fn read_block(a: &mut Args) -> Result<BlockSpec, Fail> {
+    // 数字の ID（`setblock ~ ~ ~ 35`）と、名前の後の数字の data 値（`wool 14`）は BDS 1.26.66 では構文エラー（その数字を指す）
+    let digits = |a: &Args| a.peek().is_some_and(|t| !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit()));
+    if digits(a) {
+        return Err(("commands.generic.syntax", a.syntax_params()));
+    }
+    let Some(tok) = a.next() else { return Err(("commands.generic.syntax", a.syntax_params())) };
+    let (name, attached) = match tok.find('[') {
+        Some(i) => (tok[..i].to_string(), Some(tok[i..].to_string())),
+        None => (tok, None),
+    };
+    let st = match attached {
+        Some(s) => Some(s),
+        None if a.peek().is_some_and(|p| p.starts_with('[')) => a.next(),
+        None => None,
+    };
+    let states = match st {
+        Some(s) => block_states(&s).ok_or(("commands.blockstate.invalidState", sv![s]))?,
+        None => vec![],
+    };
+    if digits(a) {
+        return Err(("commands.generic.syntax", a.syntax_params()));
+    }
+    let name = name.to_ascii_lowercase();
+    let name = if name.contains(':') { name } else { format!("minecraft:{name}") };
+    Ok(BlockSpec { name, states })
+}
+
+fn state_value(cur: &Value, v: &StateVal) -> Option<Value> {
+    Some(match (cur, v) {
+        (Value::Byte(_), StateVal::Bool(b)) => Value::Byte(*b as i8),
+        (Value::Byte(_), StateVal::Int(i)) => Value::Byte(*i as i8),
+        (Value::Int(_), StateVal::Int(i)) => Value::Int(*i),
+        (Value::String(_), StateVal::Str(s)) => Value::String(s.clone()),
+        _ => return None,
+    })
+}
+
+/// 今の表に無い名前（minecraft:planks＋wood_type など）を、書いた状態ごと今の版へ読み替える（Blocks::resolve）。
+fn legacy<'a>(blocks: &'a crate::data::Blocks, spec: &BlockSpec) -> Option<&'a crate::data::BlockState> {
+    if blocks.default_of(&spec.name).is_some() {
+        return None;
+    }
+    let mut c = Compound::new();
+    for (k, v) in &spec.states {
+        c.insert(
+            k.clone(),
+            match v {
+                StateVal::Bool(b) => Value::Byte(*b as i8),
+                StateVal::Int(i) => Value::Int(*i),
+                StateVal::Str(s) => Value::String(s.clone()),
+            },
+        );
+    }
+    let b = blocks.resolve(&spec.name, &c, 0)?;
+    // 読み替えで名前が変わったものだけ（同じ名前のまま近い状態を当てたものは「無い名前」のまま）
+    (b.name != spec.name).then_some(b)
+}
+
+fn state_json(v: &StateVal) -> serde_json::Value {
+    match v {
+        StateVal::Bool(b) => (*b).into(),
+        StateVal::Int(i) => (*i as i64).into(),
+        StateVal::Str(s) => s.clone().into(),
+    }
+}
+
+/// 今の名前 + 書いた状態 → ブロック。BDS 1.26.66 で撮った動き:
+/// - 消えた状態（red_wool の color など。src/world/upgrade.rs の aliases）も書ける: `red_wool ["color"="blue"]` → blue_wool、
+///   `oak_log ["old_log_type"="birch"]` → birch_log、`brick_slab ["top_slot_bit"=true]` → 上付き。今の状態は行き先にあれば持っていく。
+/// - 無い状態・合わない値・型はコマンドの失敗（ScriptAPI は捨てるが、コマンドは失敗する）。
+///
+/// 返す 2 つ目は、書いた状態で決まった今の状態の名前（testforblock などで比べる所）。
+fn apply_spec<'a>(blocks: &'a crate::data::Blocks, def: &'a crate::data::BlockState, spec: &BlockSpec) -> Result<(&'a crate::data::BlockState, Vec<String>), Fail> {
+    use crate::world::upgrade::{aliases, Alias};
+    let mut name = spec.name.as_str();
+    let mut st: Compound = def.states.clone();
+    let al = aliases(&spec.name);
+    let mut touched = vec![];
+    // 消えた状態を先に当てる（名前が変わることがある）
+    let mut mirrored = vec![];
+    for (k, v) in &spec.states {
+        if st.get(k).is_some() {
+            continue;
+        }
+        match al.iter().find(|(a, _)| a == k) {
+            None => return Err(("commands.blockstate.stateError", sv![k, spec.name])),
+            Some((_, Alias::Fixed(fv, dest))) => {
+                let j = state_json(v);
+                if &j != fv {
+                    let n = dest.get(&j.to_string()).ok_or(("commands.blockstate.valueError", sv![spec.name]))?;
+                    name = n.as_str();
+                }
+            }
+            Some((_, Alias::Mirror(r, map))) => {
+                if spec.states.iter().any(|(k2, _)| k2 == r) {
+                    continue;
+                }
+                let j = state_json(v);
+                let (rv, _) = map.iter().find(|(_, av)| *av == j).ok_or(("commands.blockstate.valueError", sv![spec.name]))?;
+                mirrored.push((r.clone(), rv.clone()));
+            }
+        }
+    }
+    if name != spec.name {
+        let nd = blocks.default_of(name).ok_or(("commands.blockstate.valueError", sv![spec.name]))?;
+        let mut nc = nd.states.clone();
+        for (k, v) in &st.0 {
+            if nc.get(k).is_some() {
+                let mut t = nc.clone();
+                t.insert(k.clone(), v.clone());
+                if blocks.find(name, &t).is_some() {
+                    nc = t;
+                }
+            }
+        }
+        st = nc;
+    }
+    for (r, rv) in mirrored {
+        let Some(cur) = st.get(&r).cloned() else { continue };
+        let nv = match (&cur, &rv) {
+            (Value::String(_), serde_json::Value::String(s)) => Value::String(s.clone()),
+            (Value::Byte(_), serde_json::Value::Bool(b)) => Value::Byte(*b as i8),
+            (Value::Byte(_), serde_json::Value::Number(n)) => Value::Byte(n.as_i64().unwrap_or(0) as i8),
+            (Value::Int(_), serde_json::Value::Number(n)) => Value::Int(n.as_i64().unwrap_or(0) as i32),
+            _ => continue,
+        };
+        st.insert(r.clone(), nv);
+        touched.push(r);
+    }
+    for (k, v) in &spec.states {
+        let Some(cur) = st.get(k).cloned() else { continue };
+        let nv = state_value(&cur, v).ok_or(("commands.blockstate.typeError", sv![k]))?;
+        st.insert(k.clone(), nv);
+        touched.push(k.clone());
+    }
+    // 引数は [状態の名前, ブロック]（12/8 BDS で確かめた）
+    let key = spec.states.first().map(|(k, _)| k.clone()).unwrap_or_default();
+    blocks.find(name, &st).map(|b| (b, touched)).ok_or(("commands.blockstate.valueError", sv![key, spec.name]))
+}
+
+/// 置くブロックのハッシュ（書いていない状態は既定のまま）。
+pub fn spec_hash(w: &W, spec: &BlockSpec) -> Result<u32, Fail> {
+    let blocks = &w.shared.blocks;
+    let Some(def) = blocks.default_of(&spec.name) else {
+        return legacy(blocks, spec).map(|b| b.network_hash).ok_or(("commands.setblock.notFound", sv![spec.name.trim_start_matches("minecraft:")]));
+    };
+    apply_spec(blocks, def, spec).map(|(b, _)| b.network_hash)
+}
+
+/// そのブロックが spec に合うか（名前と、書いた状態だけを見る）。
+pub fn spec_matches(w: &W, spec: &BlockSpec, hash: u32) -> bool {
+    let blocks = &w.shared.blocks;
+    let Some(b) = blocks.by_hash(hash) else { return false };
+    let plain = b.name == spec.name && spec.states.iter().all(|(k, _)| b.states.get(k).is_some());
+    if plain {
+        return spec.states.iter().all(|(k, v)| b.states.get(k).is_some_and(|cur| state_value(cur, v).as_ref() == Some(cur)));
+    }
+    if spec.states.is_empty() {
+        return b.name != spec.name && legacy(blocks, spec).is_some_and(|l| l.name == b.name);
+    }
+    match blocks.default_of(&spec.name) {
+        // 消えた状態を書いたとき（blue_wool ["color"="red"] は red_wool に合う）: 読み替えた名前と、書いて決まった状態で比べる
+        Some(def) => apply_spec(blocks, def, spec).is_ok_and(|(t, touched)| t.name == b.name && touched.iter().all(|k| t.states.get(k) == b.states.get(k))),
+        // 古い名前で書いたとき: 読み替えた名前（状態を書いていれば状態も）で比べる
+        None => legacy(blocks, spec).is_some_and(|l| if spec.states.is_empty() { l.name == b.name } else { l.network_hash == hash }),
+    }
+}
+
+fn world_or_err<'a>(shared: &'a super::session::Shared, o: &mut Out) -> Option<&'a crate::world::source::KwfWorld> {
+    if shared.world().is_none() {
+        o.err("§cワールド（KARO_WORLD）が読み込まれていないので、ブロックを変えられません", vec![]);
+    }
+    shared.world()
+}
+
+fn block_name(w: &W, h: u32) -> String {
+    w.shared.blocks.by_hash(h).map(|b| b.name.trim_start_matches("minecraft:").to_string()).unwrap_or_else(|| "unknown".into())
+}
+
+/// 変えたブロックを、そのチャンクを持っている人へ送る。
+pub fn send_changes(w: &mut W, changes: &[([i32; 3], u32)]) {
+    if changes.is_empty() {
+        return;
+    }
+    let ids = w.players();
+    if changes.len() <= 256 {
+        for &(p, rid) in changes {
+            let pkt = pk::update_block(p, rid);
+            for &id in &ids {
+                if w.sessions[&id].wants_chunk(p[0] >> 4, p[2] >> 4) {
+                    w.out.push(id, pkt.clone());
+                }
+            }
+        }
+        return;
+    }
+    let Some(world) = w.shared.world() else { return };
+    let mut chunks: Vec<(i32, i32)> = changes.iter().map(|(p, _)| (p[0] >> 4, p[2] >> 4)).collect();
+    chunks.sort();
+    chunks.dedup();
+    for (x, z) in chunks {
+        let holders: Vec<u64> = ids.iter().copied().filter(|id| w.sessions[id].wants_chunk(x, z)).collect();
+        if holders.is_empty() {
+            continue;
+        }
+        let pos = crate::world::bedrock::ChunkPos { x, z, dim: world.dim };
+        let Ok(Some(c)) = world.network_chunk(pos, &w.shared.blocks, w.shared.air, w.shared.fallback_block) else { continue };
+        let pkt = pk::level_chunk(x, z, world.dim, c.sub_count, &c.payload);
+        for id in holders {
+            w.out.push(id, pkt.clone());
+        }
+    }
+}
+
+/// 壊したときと同じく、粒を出して物を落とす（doTileDrops のとき）。
+/// has_be: その位置にブロックエンティティがあった（中身も壊したときと同じに落とす。blocks/replaced.rs）
+fn destroy_effects(w: &mut W, p: [i32; 3], old: u32, drops_left: &mut usize, has_be: bool) {
+    if old == w.shared.air {
+        return;
+    }
+    let c = [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5];
+    if *drops_left > 0 {
+        let e = pk::level_event(2001, c, old as i32);
+        w.broadcast(&e);
+    }
+    if !w.shared.body.gamerules.bool("dotiledrops") {
+        if has_be {
+            crate::game::blocks::replaced::clear(w.sessions, w.shared, p, old, false, &mut vec![], w.out, w.ents, w.rng);
+        }
+        return;
+    }
+    let (mut drops, _) = w.shared.tables.drops_for(old, None, w.rng);
+    if has_be {
+        crate::game::blocks::replaced::clear(w.sessions, w.shared, p, old, true, &mut drops, w.out, w.ents, w.rng);
+    }
+    for d in drops {
+        if *drops_left == 0 {
+            return;
+        }
+        *drops_left -= 1;
+        let v = [(w.rng.f32() - 0.5) * 0.2, 0.2, (w.rng.f32() - 0.5) * 0.2];
+        w.ents.spawn_item(w.shared, w.sessions, w.out, d, c, v, 10);
+    }
+}
+
+fn in_world_y(y: i32) -> bool {
+    (-64..320).contains(&y)
+}
+
+/// 置いたチェストを隣と組にする（BDS の /setblock・/fill は組にする。12/8 撮った）
+fn pair_chests(w: &mut W, changes: &[([i32; 3], u32)]) {
+    let ps: Vec<[i32; 3]> = changes
+        .iter()
+        .filter(|(_, r)| {
+            let n = state_name(w, *r).trim_start_matches("minecraft:");
+            matches!(n, "chest" | "trapped_chest") || n.ends_with("copper_chest")
+        })
+        .map(|c| c.0)
+        .collect();
+    if !ps.is_empty() {
+        super::blocks::pair_placed_chests(w.shared, w.sessions, &ps, w.out);
+    }
+}
+
+fn state_name<'a>(w: &'a W, rid: u32) -> &'a str {
+    super::blocks::state::name(&w.shared.blocks, rid)
+}
+
+pub fn setblock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
+    let Some(c) = a.pos() else { return syntax(a, o) };
+    let p = block_of(resolve(ctx, &c, false));
+    let spec = match read_block(a) {
+        Ok(s) => s,
+        Err((k, v)) => return o.err(k, v),
+    };
+    let mode = a.next().unwrap_or_else(|| "replace".into());
+    if !matches!(mode.as_str(), "replace" | "destroy" | "keep") {
+        a.i -= 1;
+        return syntax(a, o);
+    }
+    let new = match spec_hash(w, &spec) {
+        Ok(h) => h,
+        Err((k, v)) => return o.err(k, v),
+    };
+    // 高さの外は BDS では noChange（12/8 BDS 1.26.66 で確かめた）
+    if !in_world_y(p[1]) {
+        return o.err("commands.setblock.noChange", vec![]);
+    }
+    let shared = w.shared;
+    let Some(world) = world_or_err(shared, o) else { return };
+    let old = world.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+    if old == new || (mode == "keep" && old != shared.air) {
+        return o.err("commands.setblock.noChange", vec![]);
+    }
+    let has_be = !crate::game::blocks::replaced::with_be(shared, &[p]).is_empty();
+    if !world.set_block(p, new, &shared.blocks, shared.air, shared.fallback_block) {
+        return o.err("commands.setblock.failed", vec![]);
+    }
+    // 古いブロックエンティティ: destroy は中身も落とし、ほかは落とさずに消す（BDS どおり。blocks/replaced.rs）
+    if mode == "destroy" {
+        let mut left = 64;
+        destroy_effects(w, p, old, &mut left, has_be);
+    } else if has_be {
+        crate::game::blocks::replaced::clear(w.sessions, shared, p, old, false, &mut vec![], w.out, w.ents, w.rng);
+    }
+    send_changes(w, &[(p, new)]);
+    // ストラクチャーブロックは置いたらすぐ中身を作って送る（BDS は BlockActorData と save への直しを送る。12/8 確かめた）
+    if super::structure_block::is_name(state_name(w, new)) {
+        super::structure_block::ensure(w.shared, w.sessions, w.out, p);
+    }
+    pair_chests(w, &[(p, new)]);
+    o.ok("commands.setblock.success", vec![]);
+}
+
+/// 2 つの座標から箱（min, max, 数）。
+fn read_box(w: &W, ctx: &Ctx, a: &mut Args) -> Option<([i32; 3], [i32; 3], i64)> {
+    let _ = w;
+    let c1 = a.pos()?;
+    let c2 = a.pos()?;
+    let (p1, p2) = (block_of(resolve(ctx, &c1, false)), block_of(resolve(ctx, &c2, false)));
+    let min = [p1[0].min(p2[0]), p1[1].min(p2[1]), p1[2].min(p2[2])];
+    let max = [p1[0].max(p2[0]), p1[1].max(p2[1]), p1[2].max(p2[2])];
+    let n = (0..3).map(|i| (max[i] - min[i] + 1) as i64).product();
+    Some((min, max, n))
+}
+
+fn idx(min: [i32; 3], max: [i32; 3], p: [i32; 3]) -> usize {
+    let (sy, sz) = ((max[1] - min[1] + 1) as usize, (max[2] - min[2] + 1) as usize);
+    (((p[0] - min[0]) as usize) * sz + (p[2] - min[2]) as usize) * sy + (p[1] - min[1]) as usize
+}
+
+fn each(min: [i32; 3], max: [i32; 3]) -> impl Iterator<Item = [i32; 3]> {
+    (min[0]..=max[0]).flat_map(move |x| (min[2]..=max[2]).flat_map(move |z| (min[1]..=max[1]).map(move |y| [x, y, z])))
+}
+
+pub fn fill(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
+    let Some((min, max, n)) = read_box(w, ctx, a) else { return syntax(a, o) };
+    let spec = match read_block(a) {
+        Ok(s) => s,
+        Err((k, v)) => return o.err(k, v),
+    };
+    let mode = a.next().unwrap_or_else(|| "replace".into());
+    let filter = if mode == "replace" && !a.done() {
+        let at = a.i;
+        match read_block(a) {
+            // 知らないブロックは構文の誤り（12/8 BDS で確かめた）
+            Ok(s) if w.shared.blocks.default_of(&s.name).is_none() && spec_hash(w, &s).is_err() => {
+                a.i = at;
+                return syntax(a, o);
+            }
+            Ok(s) => Some(s),
+            Err((k, v)) => return o.err(k, v),
+        }
+    } else {
+        None
+    };
+    if !matches!(mode.as_str(), "replace" | "destroy" | "keep" | "hollow" | "outline") || !a.done() {
+        return syntax(a, o);
+    }
+    if n > MAX_BLOCKS {
+        return o.err("commands.fill.tooManyBlocks", sv![n, MAX_BLOCKS]);
+    }
+    if !in_world_y(min[1]) || !in_world_y(max[1]) {
+        return o.err("commands.fill.outOfWorld", vec![]);
+    }
+    let new = match spec_hash(w, &spec) {
+        Ok(h) => h,
+        Err((k, v)) => return o.err(k, v),
+    };
+    let shared = w.shared;
+    let Some(world) = world_or_err(shared, o) else { return };
+    let (blocks, air, fb) = (&shared.blocks, shared.air, shared.fallback_block);
+    let old = world.read_box(min, max, blocks, air, fb);
+    let mut changes: Vec<([i32; 3], u32)> = vec![];
+    let mut destroyed: Vec<([i32; 3], u32)> = vec![];
+    for p in each(min, max) {
+        let cur = old[idx(min, max, p)];
+        let border = (0..3).any(|i| p[i] == min[i] || p[i] == max[i]);
+        let to = match mode.as_str() {
+            "keep" if cur != air => continue,
+            "outline" if !border => continue,
+            "hollow" if !border => air,
+            "replace" => {
+                if let Some(f) = &filter {
+                    if !spec_matches(w, f, cur) {
+                        continue;
+                    }
+                }
+                new
+            }
+            _ => new,
+        };
+        if mode == "destroy" && cur != air {
+            destroyed.push((p, cur));
+        }
+        if to != cur {
+            changes.push((p, to));
+        }
+    }
+    if changes.is_empty() {
+        return o.err("commands.fill.success", sv![0]);
+    }
+    let ps: Vec<[i32; 3]> = changes.iter().map(|c| c.0).chain(destroyed.iter().map(|d| d.0)).collect();
+    let bes = crate::game::blocks::replaced::with_be(shared, &ps);
+    let done = world.set_blocks(&changes, blocks, air, fb);
+    // 落とす物は多くなりすぎないように（エンティティは 256 個まで）
+    let mut left = 256usize;
+    for &(p, old) in &destroyed {
+        destroy_effects(w, p, old, &mut left, bes.contains(&p));
+    }
+    // destroy でない置き換え: 古いブロックエンティティは中身を落とさずに消す
+    if mode != "destroy" {
+        for &(p, _) in &changes {
+            if bes.contains(&p) {
+                let o0 = old[idx(min, max, p)];
+                crate::game::blocks::replaced::clear(w.sessions, shared, p, o0, false, &mut vec![], w.out, w.ents, w.rng);
+            }
+        }
+    }
+    send_changes(w, &changes);
+    pair_chests(w, &changes);
+    // 1 つも変わらなければ同じ文の失敗（12/8 BDS で確かめた）
+    if done == 0 {
+        return o.err("commands.fill.success", sv![0]);
+    }
+    o.ok("commands.fill.success", sv![done]);
+}
+
+pub fn clone(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
+    let Some((min, max, n)) = read_box(w, ctx, a) else { return syntax(a, o) };
+    let Some(dc) = a.pos() else { return syntax(a, o) };
+    let dst = block_of(resolve(ctx, &dc, false));
+    let mask = a.next().unwrap_or_else(|| "replace".into());
+    let mode = a.next().unwrap_or_else(|| "normal".into());
+    let filter = if mask == "filtered" {
+        match read_block(a) {
+            Ok(s) => Some(s),
+            Err(_) => return o.err("commands.clone.filtered.error", vec![]),
+        }
+    } else {
+        None
+    };
+    if !matches!(mask.as_str(), "replace" | "masked" | "filtered") || !matches!(mode.as_str(), "normal" | "force" | "move") || !a.done() {
+        return syntax(a, o);
+    }
+    if n > MAX_BLOCKS {
+        return o.err("commands.clone.tooManyBlocks", sv![n, MAX_BLOCKS]);
+    }
+    let dmax = [dst[0] + max[0] - min[0], dst[1] + max[1] - min[1], dst[2] + max[2] - min[2]];
+    if !in_world_y(min[1]) || !in_world_y(max[1]) || !in_world_y(dst[1]) || !in_world_y(dmax[1]) {
+        return o.err("commands.generic.outOfWorld", vec![]);
+    }
+    let overlap = (0..3).all(|i| dst[i] <= max[i] && dmax[i] >= min[i]);
+    if overlap && mode != "force" {
+        return o.err("commands.clone.noOverlap", vec![]);
+    }
+    let shared = w.shared;
+    let Some(world) = world_or_err(shared, o) else { return };
+    let (blocks, air, fb) = (&shared.blocks, shared.air, shared.fallback_block);
+    let src = world.read_box(min, max, blocks, air, fb);
+    let mut writes: Vec<([i32; 3], u32)> = vec![];
+    let mut moved: Vec<[i32; 3]> = vec![];
+    for p in each(min, max) {
+        let b = src[idx(min, max, p)];
+        let ok = match mask.as_str() {
+            "masked" => b != air,
+            "filtered" => filter.as_ref().is_some_and(|f| spec_matches(w, f, b)),
+            _ => true,
+        };
+        if !ok {
+            continue;
+        }
+        writes.push(([dst[0] + p[0] - min[0], dst[1] + p[1] - min[1], dst[2] + p[2] - min[2]], b));
+        moved.push(p);
+    }
+    if writes.is_empty() {
+        return o.err("commands.clone.failed", vec![]);
+    }
+    let mut changes: Vec<([i32; 3], u32)> = vec![];
+    if mode == "move" {
+        let in_dst = |p: [i32; 3]| (0..3).all(|i| p[i] >= dst[i] && p[i] <= dmax[i]);
+        changes.extend(moved.into_iter().filter(|&p| !in_dst(p)).map(|p| (p, air)));
+    }
+    changes.extend(writes.iter().copied());
+    // ブロックエンティティ: 元のものを写し（BDS の clone は中身ごと写す）、置き換える場所の古いものは消す
+    let src_ps: Vec<[i32; 3]> = writes.iter().map(|(q, _)| [q[0] - dst[0] + min[0], q[1] - dst[1] + min[1], q[2] - dst[2] + min[2]]).collect();
+    let src_bes = crate::game::blocks::replaced::read_all(shared, &src_ps);
+    let ps: Vec<[i32; 3]> = changes.iter().map(|c| c.0).collect();
+    for p in crate::game::blocks::replaced::with_be(shared, &ps) {
+        let o0 = world.block_at(p, blocks, air, fb).unwrap_or(air);
+        crate::game::blocks::replaced::clear(w.sessions, shared, p, o0, false, &mut vec![], w.out, w.ents, w.rng);
+    }
+    world.set_blocks(&changes, blocks, air, fb);
+    send_changes(w, &changes);
+    for (sp, mut be) in src_bes {
+        let q = [dst[0] + sp[0] - min[0], dst[1] + sp[1] - min[1], dst[2] + sp[2] - min[2]];
+        be.insert("x", crate::proto::nbt::Value::Int(q[0]));
+        be.insert("y", crate::proto::nbt::Value::Int(q[1]));
+        be.insert("z", crate::proto::nbt::Value::Int(q[2]));
+        // ラージチェストの相手も同じだけずらす
+        if let (Some(px), Some(pz)) = (be.int("pairx"), be.int("pairz")) {
+            be.insert("pairx", crate::proto::nbt::Value::Int(px as i32 + dst[0] - min[0]));
+            be.insert("pairz", crate::proto::nbt::Value::Int(pz as i32 + dst[2] - min[2]));
+        }
+        world.set_block_entity(q, Some(be.clone()), blocks, fb);
+        w.broadcast(&crate::game::blocks::block_actor_data(q, &be));
+    }
+    o.ok("commands.clone.success", sv![writes.len()]);
+}
+
+/// その位置のブロックが spec に合うか（execute if block でも使う）。
+pub fn test_block(w: &W, p: [i32; 3], spec: &BlockSpec) -> Option<bool> {
+    let world = w.shared.world()?;
+    let h = world.block_at(p, &w.shared.blocks, w.shared.air, w.shared.fallback_block).unwrap_or(w.shared.air);
+    Some(spec_matches(w, spec, h))
+}
+
+pub fn testforblock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
+    let Some(c) = a.pos() else { return syntax(a, o) };
+    let p = block_of(resolve(ctx, &c, false));
+    let spec = match read_block(a) {
+        Ok(s) => s,
+        Err((k, v)) => return o.err(k, v),
+    };
+    if !in_world_y(p[1]) {
+        return o.err("commands.testforblock.outOfWorld", vec![]);
+    }
+    let shared = w.shared;
+    let Some(world) = world_or_err(shared, o) else { return };
+    let h = world.block_at(p, &w.shared.blocks, w.shared.air, w.shared.fallback_block).unwrap_or(w.shared.air);
+    if spec_matches(w, &spec, h) {
+        o.ok("commands.testforblock.success", sv![p[0], p[1], p[2]]);
+    } else if w.shared.blocks.by_hash(h).is_some_and(|b| b.name == spec.name) {
+        o.err("commands.testforblock.failed.data", sv![p[0], p[1], p[2]]);
+    } else {
+        o.err("commands.testforblock.failed.tile", sv![p[0], p[1], p[2], crate::game::cmd_lang::tile_key(&block_name(w, h)), crate::game::cmd_lang::tile_key(&spec.name)]);
+    }
+}
+
+/// 2 つの箱を比べる（masked は元の空気を見ない）。Ok(比べた数) か Err(違う)。
+pub fn compare(w: &W, min: [i32; 3], max: [i32; 3], dst: [i32; 3], masked: bool) -> Result<usize, ()> {
+    let Some(world) = w.shared.world() else { return Err(()) };
+    let (blocks, air, fb) = (&w.shared.blocks, w.shared.air, w.shared.fallback_block);
+    let dmax = [dst[0] + max[0] - min[0], dst[1] + max[1] - min[1], dst[2] + max[2] - min[2]];
+    let a = world.read_box(min, max, blocks, air, fb);
+    let b = world.read_box(dst, dmax, blocks, air, fb);
+    let mut n = 0;
+    for i in 0..a.len() {
+        if masked && a[i] == air {
+            continue;
+        }
+        if a[i] != b[i] {
+            return Err(());
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+pub fn testforblocks(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
+    let Some((min, max, n)) = read_box(w, ctx, a) else { return syntax(a, o) };
+    let Some(dc) = a.pos() else { return syntax(a, o) };
+    let dst = block_of(resolve(ctx, &dc, false));
+    let masked = match a.next().as_deref() {
+        None | Some("all") => false,
+        Some("masked") => true,
+        Some(_) => {
+            a.i -= 1;
+            return syntax(a, o);
+        }
+    };
+    if n > MAX_BLOCKS {
+        return o.err("commands.compare.tooManyBlocks", sv![n, MAX_BLOCKS]);
+    }
+    if world_or_err(w.shared, o).is_none() {
+        return;
+    }
+    match compare(w, min, max, dst, masked) {
+        Ok(c) => o.ok("commands.compare.success", sv![c]),
+        Err(()) => o.err("commands.compare.failed", vec![]),
+    }
+}
+
+/// execute if blocks 用: 箱を読む（数も返す）。
+pub fn read_box_pub(w: &W, ctx: &Ctx, a: &mut Args) -> Option<([i32; 3], [i32; 3], i64)> {
+    read_box(w, ctx, a)
+}

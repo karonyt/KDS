@@ -1,0 +1,19 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptEF",
+    "description": "karo-server の ScriptAPI 通信・管理・UI・コマンドの試験用（gt-join scriptef）",
+    "uuid": "5c0e8f3a-2d41-4b6e-9f0a-7e1d2c3b4ef0",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "5c0e8f3a-2d41-4b6e-9f0a-7e1d2c3b4ef1", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" },
+    { "module_name": "@minecraft/server-ui", "version": "beta" },
+    { "module_name": "@minecraft/server-net", "version": "beta" },
+    { "module_name": "@minecraft/server-admin", "version": "beta" }
+  ]
+}

@@ -1,0 +1,37 @@
+# Earth 入り: 普通の樽(A)と店の樽(B)に入れて、閉じたあと残るか
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /give @s diamond 10
+cmd /give @s emerald 10
+cmd /give @s mc:shop_block
+sleep 1
+cmd /setblock 2 51 15018 barrel
+cmd /setblock 0 51 15018 barrel
+sleep 1
+useblock 2 51 15018 1
+expect 開いた
+tobarrel 0 0 10
+sleep 1
+closewin
+sleep 1
+holditem mc:shop_block
+sneak 1
+place 0 51 15018 1
+sleep 1
+sneak 0
+sleep 1
+useblock 0 51 15018 1
+sleep 1
+tobarrel 1 0 10
+sleep 1
+closewin
+sleep 3
+mark
+useblock 2 51 15018 1
+sleep 2
+closewin
+sleep 1
+useblock 0 51 15018 1
+sleep 2
+closewin
+look

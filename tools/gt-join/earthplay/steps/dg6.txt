@@ -1,0 +1,19 @@
+# ボス戦: 階の門を開け（試験用の写しの epdbg:open）、ボス部屋へ飛んで殴り続ける（攻める→避ける=無敵→ひるむ=1.5 倍）
+sleep 10
+cmd /gamerule sendcommandfeedback true
+mark
+waitfor 900 Floor kills
+sleep 5
+cmd /gamemode creative
+cmd /give @s netherite_sword
+sleep 1
+holditem minecraft:netherite_sword
+cmd /scriptevent epdbg:open
+sleep 2
+cmd /scriptevent epdbg:boss
+sleep 15
+ents
+mark
+hunt mc:sl_ 1 120
+look
+inv

@@ -1,0 +1,17 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptEV",
+    "description": "karo-server の ScriptAPI の試験用（gt-join scriptev: 操作で起きるイベント・飛び道具の Entity・名札）",
+    "uuid": "d18f166d-8e83-407c-a3f3-e47ad49bb679",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "fa9df847-5255-4bda-b23c-75627677f1b6", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" },
+    { "module_name": "@minecraft/server-net", "version": "beta" }
+  ]
+}

@@ -1,0 +1,1064 @@
+//! ScriptAPI（@minecraft/server・server-ui・server-net・server-admin・server-gametest）を QuickJS で動かす。
+//!
+//! - スクリプトは JS のまま動かし、API の中身（プレイヤー・ワールド・保存・通信・フォーム）は Rust（host.rs）が持つ。
+//!   JS 側（js/prelude.js）は API の形に合わせる薄い層。名前と列挙の値は js/api.json（ディスク上の index.d.ts から作る）。
+//! - パックは `<ワールド>/world_behavior_packs.json` の順に、`<KARO_ROOT>/behavior_packs`・`development_behavior_packs`（KARO_BP_DIRS）から探し、
+//!   manifest.json の `script` モジュール（entry）を読む。パックごとに別の文脈（グローバルが別。BDS と同じ）、ランタイムは 1 つ。
+//! - スクリプトを持つパックが無ければ何も起こさない（`active()` が false。ほかの所の差し込みは何もしない）。
+//! - ゲームの tick と同じ流れで動く（main の tick の中で `tick()`）。1 tick の時間は KARO_SCRIPT_STATS=1 で出す。
+//! - 作っていない API は「未実装: 名前」を 1 回だけ出し、回数を数える（KARO_SCRIPT_MISSING_DUMP=<ファイル> で止めるときに書く）。
+
+pub(crate) mod enhancer;
+pub mod events;
+pub mod host;
+pub mod kevents;
+pub mod net;
+pub(crate) mod share;
+pub mod store;
+
+use crate::game::commands::{self, Ent};
+use crate::game::entities::Entities;
+use crate::game::items::Rng;
+use crate::game::players::Outbox;
+use crate::game::session::{Session, Shared, State};
+use crate::nethernet::server::ConnId;
+use rquickjs::loader::{Loader, Resolver};
+use rquickjs::{Context, Ctx, Function, Module, Runtime};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// スクリプトが動いているか（パックが無ければ false。差し込みはこれだけ見て帰る）
+#[inline]
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(crate) const API_JSON_BUILTIN: &str = include_str!("js/api.json");
+/// 名前の表。KARO_SCRIPT_JS_DIR があり、その 1 つ上に api.json があればそれを（作り直さずに試すとき）
+pub(crate) fn api_json() -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        std::env::var("KARO_SCRIPT_JS_DIR")
+            .ok()
+            .and_then(|d| std::fs::read_to_string(Path::new(&d).join("../api.json")).ok())
+            .unwrap_or_else(|| API_JSON_BUILTIN.to_string())
+    })
+}
+/// JS 側の部品（API ごと）。この順に 1 つの関数 `(function (N, API) { … })(__karo_native, __karo_api)` の中へつなぐ。
+/// 部品を足すときは js/api/ にファイルを作ってここに 1 行足す（Rust 側の表は host/mod.rs の PARTS）。
+const JS_PARTS: &[(&str, &str)] = &[
+    ("00-base.js", include_str!("js/api/00-base.js")),
+    ("10-entity.js", include_str!("js/api/10-entity.js")),
+    ("20-inventory.js", include_str!("js/api/20-inventory.js")),
+    ("21-entity-comp.js", include_str!("js/api/21-entity-comp.js")),
+    ("30-dynprop.js", include_str!("js/api/30-dynprop.js")),
+    ("40-dimension.js", include_str!("js/api/40-dimension.js")),
+    ("50-scoreboard.js", include_str!("js/api/50-scoreboard.js")),
+    ("60-world.js", include_str!("js/api/60-world.js")),
+    ("61-system.js", include_str!("js/api/61-system.js")),
+    ("62-world-cd.js", include_str!("js/api/62-world-cd.js")),
+    ("63-item-more.js", include_str!("js/api/63-item-more.js")),
+    ("63-world1.js", include_str!("js/api/63-world1.js")),
+    ("70-commands.js", include_str!("js/api/70-commands.js")),
+    ("80-ui.js", include_str!("js/api/80-ui.js")),
+    ("81-net.js", include_str!("js/api/81-net.js")),
+    ("82-admin.js", include_str!("js/api/82-admin.js")),
+    ("83-ui-dd.js", include_str!("js/api/83-ui-dd.js")),
+    ("85-gametest.js", include_str!("js/api/85-gametest.js")),
+    ("89-s2-late.js", include_str!("js/api/89-s2-late.js")),
+    ("90-modules.js", include_str!("js/api/90-modules.js")),
+    ("99-hooks.js", include_str!("js/api/99-hooks.js")),
+    ("99-world1-ev.js", include_str!("js/api/99-world1-ev.js")),
+    ("99-karo.js", include_str!("js/api/99-karo.js")),
+    ("99-prof.js", include_str!("js/api/99-prof.js")),
+    ("99-early.js", include_str!("js/api/99-early.js")),
+];
+
+/// 部品をつないだ JS。KARO_SCRIPT_JS_DIR=<js/api のフォルダ> ならディスクから読む（作り直さずに試すとき）
+fn prelude() -> String {
+    let dir = std::env::var("KARO_SCRIPT_JS_DIR").ok();
+    let mut s = String::from("(function (N, API) {\n");
+    for (name, src) in JS_PARTS {
+        let disk = dir.as_ref().and_then(|d| std::fs::read_to_string(Path::new(d).join(name)).ok());
+        s.push_str(disk.as_deref().unwrap_or(src));
+        s.push('\n');
+    }
+    s.push_str("})(__karo_native, __karo_api);\n");
+    s
+}
+
+/// Rust が実際に出すイベント（これ以外を subscribe すると「未実装」に数える）
+pub(crate) const EMITTED: &[&str] = &[
+    "SystemBeforeEvents.startup",
+    "SystemBeforeEvents.shutdown",
+    "SystemAfterEvents.scriptEventReceive",
+    "WorldAfterEvents.worldLoad",
+    "WorldAfterEvents.playerJoin",
+    "WorldAfterEvents.playerSpawn",
+    "WorldAfterEvents.playerLeave",
+    "WorldBeforeEvents.playerLeave",
+    "WorldBeforeEvents.chatSend",
+    "WorldAfterEvents.chatSend",
+    // A イベント（events.rs の KEYS と同じ並び。出す所は events.rs の説明）
+    "WorldAfterEvents.entityDie",
+    "WorldAfterEvents.entityHurt",
+    "WorldBeforeEvents.entityHurt",
+    "WorldAfterEvents.entityHitEntity",
+    "WorldAfterEvents.entityHitBlock",
+    "WorldAfterEvents.itemUse",
+    "WorldBeforeEvents.itemUse",
+    "WorldAfterEvents.itemCompleteUse",
+    "WorldAfterEvents.itemStartUse",
+    "WorldAfterEvents.itemReleaseUse",
+    "WorldAfterEvents.playerInteractWithBlock",
+    "WorldBeforeEvents.playerInteractWithBlock",
+    "WorldAfterEvents.playerInteractWithEntity",
+    "WorldBeforeEvents.playerInteractWithEntity",
+    "WorldBeforeEvents.playerItemAttackEntity",
+    "WorldAfterEvents.playerBreakBlock",
+    "WorldBeforeEvents.playerBreakBlock",
+    "WorldAfterEvents.playerPlaceBlock",
+    "WorldBeforeEvents.playerPlaceBlock",
+    "WorldAfterEvents.entitySpawn",
+    "WorldAfterEvents.entityLoad",
+    "WorldAfterEvents.entityRemove",
+    "WorldBeforeEvents.entityRemove",
+    "WorldAfterEvents.playerDimensionChange",
+    "WorldAfterEvents.effectAdd",
+    "WorldBeforeEvents.explosion",
+    "WorldAfterEvents.explosion",
+    "WorldAfterEvents.buttonPush",
+    "WorldAfterEvents.leverAction",
+    "WorldAfterEvents.playerHotbarSelectedSlotChange",
+    "WorldAfterEvents.playerSwingStart",
+    "WorldAfterEvents.playerButtonInput",
+    "WorldAfterEvents.playerGameModeChange",
+    "WorldAfterEvents.projectileHitEntity",
+    "WorldAfterEvents.projectileHitBlock",
+    "WorldAfterEvents.pressurePlatePush",
+    "WorldBeforeEvents.entityItemPickup",
+    "WorldAfterEvents.entityItemPickup",
+    "WorldAfterEvents.entityItemDrop",
+    "WorldAfterEvents.playerInventoryItemChange",
+    "WorldAfterEvents.playerCraftRecipe",
+    "WorldAfterEvents.entityTamed",
+    "WorldAfterEvents.blockContainerOpened",
+    "WorldAfterEvents.blockContainerClosed",
+    "WorldAfterEvents.itemStopUse",
+    "WorldAfterEvents.playerCursorItemGrab",
+    "WorldAfterEvents.playerCursorItemRelease",
+    "WorldAfterEvents.playerEmote",
+    // server-net（受けたその場で before として呼ぶ。cancel でそのパケットを捨てる）
+    "NetworkBeforeEvents.packetReceive",
+    // 受け持ち 2 の残り（events.rs の k::DD_TRIGGER〜GAMEMODE_B と同じ並び）
+    "WorldAfterEvents.dataDrivenEntityTrigger",
+    "WorldAfterEvents.entityContainerOpened",
+    "WorldAfterEvents.entityContainerClosed",
+    "WorldAfterEvents.entityHeal",
+    "WorldBeforeEvents.entityHeal",
+    "WorldAfterEvents.entityHealthChanged",
+    "WorldAfterEvents.itemStartUseOn",
+    "WorldAfterEvents.itemStopUseOn",
+    "WorldAfterEvents.playerInputModeChange",
+    "WorldAfterEvents.playerInputPermissionCategoryChange",
+    "WorldAfterEvents.playerUseNameTag",
+    "WorldBeforeEvents.effectAdd",
+    "WorldBeforeEvents.playerGameModeChange",
+    // 受け持ち 1（host/world1.rs・js/api/99-world1-ev.js）
+    "WorldAfterEvents.gameRuleChange",
+    "WorldAfterEvents.weatherChange",
+    "WorldBeforeEvents.weatherChange",
+    "WorldAfterEvents.blockExplode",
+    "WorldAfterEvents.pistonActivate",
+    "WorldAfterEvents.pressurePlatePop",
+    "WorldAfterEvents.targetBlockHit",
+    "WorldAfterEvents.tripWireTrip",
+    "SystemBeforeEvents.watchdogTerminate",
+    "AdminBeforeEvents.asyncPlayerJoin",
+    "WorldAfterEvents.messageReceive",
+    "WorldAfterEvents.packSettingChange",
+    "NetworkBeforeEvents.packetSend",
+];
+
+/// ゲームからスクリプトへ渡す出来事（tick でまとめて渡す）
+pub(crate) enum Ev {
+    Join { id: String, name: String },
+    Spawn { id: String, initial: bool },
+    Leave { id: String, name: String },
+    Chat { rid: u64, id: String, name: String, xuid: String, msg: String },
+    ScriptEvent { id: String, msg: String, source: Option<String> },
+    Form { form: u32, data: Option<String>, cancel: i32 },
+    /// 文脈の中で打たれた独自コマンド（入れ子になったので後で動かす）
+    Cmd { pack: usize, name: String, source: Option<String>, line: String },
+    /// A イベントの after（events.rs が積む。名前と JSON をそのまま __karo_emit へ）
+    Js { name: &'static str, json: String },
+}
+
+/// パックの JS の文脈
+struct PackJs {
+    name: String,
+    ctx: Context,
+}
+
+struct Engine {
+    rt: Runtime,
+    packs: Vec<PackJs>,
+    world_loaded: bool,
+    stats: Stats,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // 共有の物（Persistent）は runtime より先に捨てる
+        share::clear();
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    on: bool,
+    n: u32,
+    sum_ms: f64,
+    max_ms: f64,
+}
+
+/// 生きている間のゲームへの入口（tick・独自コマンド・抜ける人の処理の間だけ置く）
+#[derive(Clone, Copy)]
+pub(crate) struct Host {
+    sessions: *mut HashMap<ConnId, Session>,
+    shared: *const Shared,
+    out: *mut Outbox,
+    ents: *mut Entities,
+    rng: *mut Rng,
+    tick: u64,
+}
+
+/// スクリプトの状態（JS から呼ぶ関数が使う。JS を呼んでいる間も借りられるよう ENGINE とは分ける）
+pub(crate) struct St {
+    pub store: store::Store,
+    /// プレイヤーの id（BDS の Entity.id）→ runtime id
+    pub rid_of: HashMap<String, u64>,
+    pub id_of: HashMap<u64, String>,
+    pub queue: Vec<Ev>,
+    /// 未実装の名前 → 呼ばれた回数
+    pub missing: HashMap<String, u64>,
+    /// 独自コマンド（名前空間つき・小文字）→ (パック, 権限の段)
+    pub commands: HashMap<String, (usize, u8)>,
+    /// フォームの番号 → (パック, プレイヤーの runtime id)
+    pub forms: HashMap<u32, (usize, u64)>,
+    pub next_form: u32,
+    pub http: net::Http,
+    /// server-admin の variables・secrets（<KARO_ROOT>/config/default/ と config/<パックの uuid>/）
+    pub root: PathBuf,
+    pub pack_uuids: Vec<String>,
+}
+
+thread_local! {
+    static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+    pub(crate) static ST: RefCell<Option<St>> = const { RefCell::new(None) };
+    static HOST: Cell<Option<Host>> = const { Cell::new(None) };
+    /// 読むだけの表（アイテム・ブロック）。main の Arc<Shared> は終わるまで生きている
+    static SHARED: Cell<Option<*const Shared>> = const { Cell::new(None) };
+    /// これより後まで JS が走ったら止める（無限ループ対策。BDS の watchdog と同じ考え）
+    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// 表だけ読む（tick の外、モジュールを読んでいる間も使える）
+pub(crate) fn shared() -> Option<&'static Shared> {
+    // SAFETY: init で main の Arc<Shared> の中を指す。main は終わるまで Arc を持つ。
+    SHARED.with(|s| s.get()).map(|p| unsafe { &*p })
+}
+
+pub(crate) fn st<R>(f: impl FnOnce(&mut St) -> R) -> Option<R> {
+    ST.with(|s| s.borrow_mut().as_mut().map(f))
+}
+
+/// ゲームの世界（commands::W）を借りる。tick などの間だけ使える。
+pub(crate) fn with_w<R>(f: impl FnOnce(&mut commands::W) -> R) -> Option<R> {
+    let h = HOST.with(|h| h.get())?;
+    // SAFETY: Host はゲームの main ループの中（同じスレッド）で、借りている参照から作って置き、終わったら外す。
+    // JS から呼ばれる関数はその間にしか動かない。入れ子（独自コマンド → JS → runCommand）は同じものを指す。
+    let mut w = unsafe { commands::W { sessions: &mut *h.sessions, shared: &*h.shared, ents: &mut *h.ents, out: &mut *h.out, rng: &mut *h.rng, tick: h.tick, depth: 0, ran: 0 } };
+    Some(f(&mut w))
+}
+
+struct HostGuard(Option<Host>);
+impl Drop for HostGuard {
+    fn drop(&mut self) {
+        HOST.with(|h| h.set(self.0));
+    }
+}
+fn set_host(h: Host) -> HostGuard {
+    HostGuard(HOST.with(|x| x.replace(Some(h))))
+}
+fn host_from_w(w: &mut commands::W) -> Host {
+    Host { sessions: w.sessions as *mut _, shared: w.shared as *const _, out: w.out as *mut _, ents: w.ents as *mut _, rng: w.rng as *mut _, tick: w.tick }
+}
+
+// ---- パックを探す ----
+
+struct ScriptPack {
+    dir: PathBuf,
+    name: String,
+    uuid: String,
+    entry: PathBuf,
+}
+
+fn script_packs(root: &Path, world: &Path) -> Vec<ScriptPack> {
+    let mut out = vec![];
+    for p in crate::game::addon::find_packs(root, world) {
+        let Ok(b) = std::fs::read(p.dir.join("manifest.json")) else { continue };
+        let Some(j) = crate::game::addon::parse_json(&b) else { continue };
+        let uuid = j["header"]["uuid"].as_str().unwrap_or("").to_ascii_lowercase();
+        host::world1::note_settings(&uuid, &j["settings"]);
+        for m in j["modules"].as_array().into_iter().flatten() {
+            if m["type"].as_str() == Some("script") {
+                if let Some(e) = m["entry"].as_str() {
+                    out.push(ScriptPack { dir: p.dir.clone(), name: p.name.clone(), uuid: uuid.clone(), entry: p.dir.join(e) });
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---- モジュールの読み込み ----
+
+/// BDS（1.26.66.1 で確かめた）と同じ補い方: 名前の末尾がちょうど `.js` でなければ `.js` を足す。
+/// `./a` → a.js・`./x.min` → x.min.js・`./e.mjs` → e.mjs.js（無い）・`./m.JS` → m.JS.js（無い）。フォルダの index.js は読まない。
+/// 大文字小文字は区別する。`./m` と `./m.js` は同じモジュール（1 回だけ評価）。
+fn with_js(p: String) -> String {
+    if p.ends_with(".js") { p } else { p + ".js" }
+}
+
+struct KaroResolver;
+impl Resolver for KaroResolver {
+    fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str, _a: Option<rquickjs::loader::ImportAttributes<'js>>) -> rquickjs::Result<String> {
+        if name.starts_with("@minecraft/") {
+            return Ok(name.to_string());
+        }
+        if name.starts_with("./") || name.starts_with("../") {
+            let b = Path::new(base).parent().unwrap_or(Path::new("/"));
+            let mut p = PathBuf::new();
+            for c in b.join(name).components() {
+                match c {
+                    std::path::Component::ParentDir => {
+                        p.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    c => p.push(c),
+                }
+            }
+            return Ok(with_js(p.to_string_lossy().into_owned()));
+        }
+        if name.starts_with('/') {
+            return Ok(with_js(name.to_string()));
+        }
+        Err(rquickjs::Error::new_resolving(base, name))
+    }
+}
+
+struct KaroLoader {
+    /// モジュール名 → 出す名前（api.json の分）
+    exports: HashMap<String, Vec<String>>,
+}
+impl Loader for KaroLoader {
+    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str, _a: Option<rquickjs::loader::ImportAttributes<'js>>) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
+        if let Some(names) = self.exports.get(name) {
+            let src = format!(
+                "const M = globalThis.__karo_mods[{n:?}];\nexport const {{ {list} }} = M;\nexport default M;\n",
+                n = name,
+                list = names.join(", ")
+            );
+            return Module::declare(ctx.clone(), name, src);
+        }
+        if name.starts_with("@minecraft/") {
+            return Err(rquickjs::Error::new_loading(name));
+        }
+        let src = std::fs::read(name).map_err(|_| rquickjs::Error::new_loading(name))?;
+        // 中身が同じ大きなデータ（翻訳の表など）はパックの間で 1 つにする（share.rs）
+        let src = match String::from_utf8(src) {
+            Ok(t) => share::transform(Path::new(name).components().rev().nth(2).map(|c| c.as_os_str().to_string_lossy()).as_deref().unwrap_or(name), t).into_bytes(),
+            Err(e) => e.into_bytes(),
+        };
+        Module::declare(ctx.clone(), name, src)
+    }
+}
+
+fn module_exports() -> HashMap<String, Vec<String>> {
+    let j: serde_json::Value = serde_json::from_str(api_json()).expect("api.json");
+    let mut m = HashMap::new();
+    for (mod_name, d) in j.as_object().unwrap() {
+        let mut names: Vec<String> = vec![];
+        for k in ["c", "e"] {
+            names.extend(d[k].as_object().unwrap().keys().cloned());
+        }
+        for k in ["f", "v"] {
+            names.extend(d[k].as_array().unwrap().iter().filter_map(|x| x.as_str().map(String::from)));
+        }
+        names.sort();
+        names.dedup();
+        m.insert(mod_name.clone(), names);
+    }
+    m
+}
+
+// ---- 起こす ----
+
+/// スクリプトの例外。BDS の形なら「[時刻 ERROR] [Scripting] [どこ] 文」（src/console.rs）
+fn script_err(what: &str, msg: &str) {
+    if crate::console::bds() {
+        crate::console::script(crate::console::Level::Error, &format!("[{what}] {}", msg.trim_end()));
+    } else {
+        eprintln!("script: {what}: {msg}");
+    }
+}
+
+fn report_err(ctx: &Ctx, what: &str, e: rquickjs::Error) {
+    if let rquickjs::Error::Exception = e {
+        let v = ctx.catch();
+        let msg = if let Some(ex) = v.as_exception() {
+            format!("{}\n{}", ex.message().unwrap_or_default(), ex.stack().unwrap_or_default())
+        } else {
+            format!("{v:?}")
+        };
+        script_err(what, &msg);
+    } else {
+        script_err(what, &e.to_string());
+    }
+}
+
+fn drain(ctx: &Ctx, what: &str) {
+    loop {
+        match ctx.drain_jobs() {
+            Ok(()) => break,
+            Err(e) => {
+                let v = e.into_value(ctx).ok();
+                let msg = v
+                    .as_ref()
+                    .and_then(|v| v.as_exception().map(|ex| format!("{}\n{}", ex.message().unwrap_or_default(), ex.stack().unwrap_or_default())))
+                    .unwrap_or_else(|| format!("{v:?}"));
+                script_err(what, &format!("Promise の中で: {msg}"));
+            }
+        }
+    }
+}
+
+/// 起動時に一度。**KARO_SCRIPTS=1 のときだけ**動かす（運営の決まり。既定では起こさない）。スクリプトのあるパックが無ければ何もしない。
+pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
+    let Some(world) = world else { return };
+    if std::env::var("KARO_SCRIPTS").as_deref() != Ok("1") {
+        return;
+    }
+    let packs = script_packs(root, world);
+    if packs.is_empty() {
+        return;
+    }
+    let t = Instant::now();
+    SHARED.with(|s| s.set(Some(sh as *const Shared)));
+    let rt = Runtime::new().expect("QuickJS");
+    // 深い再帰に合わせて大きめ（BDS も深い）
+    rt.set_max_stack_size(8 << 20);
+    rt.set_interrupt_handler(Some(Box::new(|| {
+        let hit = DEADLINE.with(|d| d.get().is_some_and(|t| Instant::now() > t));
+        if hit {
+            host::world1::WATCHDOG.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        hit
+    })));
+    rt.set_host_promise_rejection_tracker(Some(Box::new(|ctx: Ctx<'_>, _p, reason, handled| {
+        if !handled {
+            let msg = reason
+                .as_exception()
+                .map(|ex| format!("{}\n{}", ex.message().unwrap_or_default(), ex.stack().unwrap_or_default()))
+                .or_else(|| ctx.json_stringify(reason.clone()).ok().flatten().map(|s| s.to_string().unwrap_or_default()))
+                .unwrap_or_default();
+            script_err("受け取られなかった Promise の失敗", &msg);
+        }
+    })));
+    rt.set_loader(KaroResolver, KaroLoader { exports: module_exports() });
+    let store = store::Store::load(world);
+    ST.with(|s| {
+        *s.borrow_mut() = Some(St {
+            store,
+            rid_of: HashMap::new(),
+            id_of: HashMap::new(),
+            queue: vec![],
+            missing: HashMap::new(),
+            commands: HashMap::new(),
+            forms: HashMap::new(),
+            next_form: 1,
+            http: net::Http::start(),
+            root: root.to_path_buf(),
+            pack_uuids: packs.iter().map(|p| p.uuid.clone()).collect(),
+        })
+    });
+    let mut out = vec![];
+    let js = prelude();
+    for (i, p) in packs.iter().enumerate() {
+        let t1 = Instant::now();
+        let ctx = Context::full(&rt).expect("QuickJS の文脈");
+        let ok = ctx.with(|ctx| {
+            let set = || -> rquickjs::Result<()> {
+                ctx.globals().set("__karo_native", host::natives(&ctx, i)?)?;
+                ctx.globals().set("__karo_api", ctx.json_parse(api_json())?)?;
+                Ok(())
+            };
+            if let Err(e) = set() {
+                report_err(&ctx, "準備", e);
+                return false;
+            }
+            watch(Duration::from_secs(120));
+            if let Err(e) = ctx.eval::<(), _>(js.clone()) {
+                report_err(&ctx, "js/api", e);
+                return false;
+            }
+            // 相対の道（./development_behavior_packs/…）のままだと、読み込みの道の組み立てで先頭の . が落ちて
+            // /development_behavior_packs/… を探して失敗する（12/7 試験サーバー）。絶対の道にしてから渡す
+            let abs = if p.entry.is_absolute() { p.entry.clone() } else { std::env::current_dir().map(|d| d.join(&p.entry)).unwrap_or_else(|_| p.entry.clone()) };
+            let entry = abs.to_string_lossy().into_owned();
+            let r = Module::import(&ctx, entry.clone()).and_then(|pr| {
+                drain(&ctx, &p.name);
+                match pr.result::<rquickjs::Value>() {
+                    Some(Err(e)) => Err(e),
+                    _ => Ok(()),
+                }
+            });
+            DEADLINE.with(|d| d.set(None));
+            match r {
+                Ok(()) => true,
+                Err(e) => {
+                    report_err(&ctx, &format!("{} の {entry} を読めない", p.name), e);
+                    false
+                }
+            }
+        });
+        let mem = rt.memory_usage();
+        eprintln!(
+            "script: [{i}] {} ({}) {} … {}・{:?}・JS のメモリ {} MB",
+            p.name,
+            &p.uuid[..8.min(p.uuid.len())],
+            p.entry.strip_prefix(&p.dir).unwrap_or(&p.entry).display(),
+            if ok { "読んだ" } else { "失敗" },
+            t1.elapsed(),
+            mem.malloc_size / 1_000_000
+        );
+        if std::env::var("KARO_SCRIPT_STATS").is_ok_and(|v| v == "full") {
+            let mb = |v: i64| v as f64 / 1e6;
+            eprintln!(
+                "script-mem: [{i}] 合計 {:.1} MB = 関数 {:.1}（うちコード {:.1}・行番号 {:.1}）・文字 {:.1}（{} 個）・atom {:.1}・オブジェクト {:.1}（{} 個）・プロパティ {:.1}・shape {:.1}・配列の中身 {}・バイナリ {:.1}",
+                mb(mem.malloc_size),
+                mb(mem.js_func_size),
+                mb(mem.js_func_code_size),
+                mb(mem.js_func_pc2line_size),
+                mb(mem.str_size),
+                mem.str_count,
+                mb(mem.atom_size),
+                mb(mem.obj_size),
+                mem.obj_count,
+                mb(mem.prop_size),
+                mb(mem.shape_size),
+                mem.fast_array_elements,
+                mb(mem.binary_object_size)
+            );
+        }
+        out.push(PackJs { name: p.name.clone(), ctx });
+    }
+    // 読み込みで出た輪になったごみを先に片付ける
+    rt.run_gc();
+    if share::count() > 0 {
+        eprintln!("script: パックの間で共有したデータ {} 個（share.rs）", share::count());
+    }
+    if std::env::var("KARO_SCRIPT_STATS").is_ok_and(|v| v == "full") {
+        let m = rt.memory_usage();
+        eprintln!("script-mem: GC の後 {:.1} MB（使用 {:.1} MB・オブジェクト {}）", m.malloc_size as f64 / 1e6, m.memory_used_size as f64 / 1e6, m.obj_count);
+    }
+    let stats =Stats { on: std::env::var_os("KARO_SCRIPT_STATS").is_some(), ..Default::default() };
+    ENGINE.with(|e| *e.borrow_mut() = Some(Engine { rt, packs: out, world_loaded: false, stats }));
+    ACTIVE.store(true, Ordering::SeqCst);
+    // system.beforeEvents.startup（独自コマンドなどを登録する）
+    ENGINE.with(|e| {
+        let mut g = e.borrow_mut();
+        let eng = g.as_mut().unwrap();
+        for p in &eng.packs {
+            p.ctx.with(|ctx| {
+                let n = call_emit(&ctx, &p.name, "startup", "{}");
+                if n > 0 {
+                    eprintln!("script: {} の独自コンポーネント {n} 個は登録だけ（未実装）", p.name);
+                }
+                drain(&ctx, &p.name);
+            });
+        }
+    });
+    // 独自の次元（registerCustomDimension）の登録を締めて番号を決める（受付を開く前）
+    crate::game::dim::finish_startup(Some(world));
+    let n_cmd = st(|s| s.commands.len()).unwrap_or(0);
+    eprintln!("script: {} 個のパックを起こした（{:?}）・独自コマンド {n_cmd} 個", packs.len(), t.elapsed());
+}
+
+fn call_emit(ctx: &Ctx, pack: &str, name: &str, json: &str) -> i32 {
+    let f: rquickjs::Result<Function> = ctx.globals().get("__karo_emit");
+    let Ok(f) = f else { return 0 };
+    watch(Duration::from_secs(10));
+    let r = f.call::<_, i32>((name, json));
+    unwatch();
+    match r {
+        Ok(n) => n,
+        Err(e) => {
+            report_err(ctx, &format!("{pack} の {name}"), e);
+            0
+        }
+    }
+}
+
+/// JS 1 回の長さの上限（BDS の watchdog と同じ server.properties の値に従う）。
+/// script-watchdog-enable=false か script-watchdog-hang-exception=false なら止めない（Earth はこれ）。
+/// 上限は script-watchdog-hang-threshold（ミリ秒、既定 10000）。止めるのは JS の実行だけで、サーバーは止めない
+/// （script-watchdog-enable-shutdown=true でも止めない。BDS は手当てされない hang でサーバーごと止める）。
+fn hang_limit(default: Duration) -> Option<Duration> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let Some(sh) = shared() else { return Some(default) };
+    let ms = *LIMIT.get_or_init(|| {
+        let p = &sh.config.props;
+        let off = |k: &str| p.get(k).is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+        if off("script-watchdog-enable") || off("script-watchdog-hang-exception") {
+            eprintln!("script: watchdog は切ってある（server.properties）。長い JS も止めない");
+            return None;
+        }
+        let ms = p.get("script-watchdog-hang-threshold").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10_000);
+        Some(ms)
+    });
+    // 既定（10 秒）でない上限は、その値を使う。読み込み（既定 120 秒）は長いほうに合わせる
+    ms.map(|ms| Duration::from_millis(ms).max(if default > Duration::from_secs(10) { default } else { Duration::ZERO }))
+}
+
+fn watch(d: Duration) {
+    let until = hang_limit(d).map(|d| Instant::now() + d);
+    DEADLINE.with(|x| x.set(until));
+}
+fn unwatch() {
+    DEADLINE.with(|x| x.set(None));
+}
+
+// ---- 毎 tick ----
+
+/// ゲームの tick ごと（main ループ）。出来事を渡し、system.run などの予定を進め、Promise を片付ける。
+pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, tick: u64) {
+    if !active() {
+        return;
+    }
+    let t0 = Instant::now();
+    events::inv_scan(sessions, shared);
+    kevents::scan(sessions, shared, ents);
+    events::use_on_scan(sessions, tick);
+    let _g = set_host(Host { sessions, shared, out, ents, rng, tick });
+    // 前の tick に setProperty で書いた値を入れる（BDS は tick の終わりに入る）
+    with_w(host::entity_more::flush_props);
+    // ゲームルール・天気の変化（受け持ち 1。before を呼ぶので ENGINE を借りる前）
+    with_w(host::world1::tick);
+    ENGINE.with(|e| {
+        let Ok(mut g) = e.try_borrow_mut() else { return };
+        let Some(eng) = g.as_mut() else { return };
+        // world.afterEvents.worldLoad は最初の tick の、予定（system.run）のあと（BDS 1.26.66: 最上段の system.run が worldLoad より先。12/8 ee-probe）
+        let first = !eng.world_loaded;
+        eng.world_loaded = true;
+        // 出来事
+        let evs = st(|s| std::mem::take(&mut s.queue)).unwrap_or_default();
+        for ev in evs {
+            dispatch(eng, ev);
+        }
+        // 通信の返事
+        let done = st(|s| s.http.take_done()).unwrap_or_default();
+        for d in done {
+            if let Some(p) = eng.packs.get(d.pack) {
+                p.ctx.with(|ctx| {
+                    if let Ok(f) = ctx.globals().get::<_, Function>("__karo_http_done") {
+                        if let Err(e) = f.call::<_, ()>((d.id, d.status, d.body, d.headers)) {
+                            report_err(&ctx, &format!("{} の http の返事", p.name), e);
+                        }
+                    }
+                    drain(&ctx, &p.name);
+                });
+            }
+        }
+        // 予定（system.run・runInterval・runTimeout・runJob）
+        for p in &eng.packs {
+            p.ctx.with(|ctx| {
+                if let Ok(f) = ctx.globals().get::<_, Function>("__karo_tick") {
+                    watch(Duration::from_secs(10));
+                    if let Err(e) = f.call::<_, i32>((tick as f64, 4.0)) {
+                        report_err(&ctx, &format!("{} の tick", p.name), e);
+                    }
+                    unwatch();
+                }
+                drain(&ctx, &p.name);
+            });
+        }
+        if first {
+            for p in &eng.packs {
+                p.ctx.with(|ctx| {
+                    call_emit(&ctx, &p.name, "worldLoad", "{}");
+                    drain(&ctx, &p.name);
+                });
+            }
+        }
+        // 保存（変わっていれば 30 秒ごと）
+        if tick % 600 == 0 {
+            st(|s| s.store.save_if_dirty(false));
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let s = &mut eng.stats;
+        if s.on {
+            s.n += 1;
+            s.sum_ms += ms;
+            s.max_ms = s.max_ms.max(ms);
+            if s.n >= 200 {
+                // JS のヒープを数えるのは重い（Earth の 5 パックで 150〜350 ms）。KARO_SCRIPT_STATS=full のときだけ数え、ふだんはプロセスの RSS
+                let full = std::env::var("KARO_SCRIPT_STATS").is_ok_and(|v| v == "full");
+                let js = if full {
+                    let mem = eng.rt.memory_usage();
+                    format!(
+                        "JS のメモリ {:.1} MB（使用 {:.1} MB・オブジェクト {}）",
+                        mem.malloc_size as f64 / 1e6,
+                        mem.memory_used_size as f64 / 1e6,
+                        mem.obj_count
+                    )
+                } else {
+                    let rss = std::fs::read_to_string("/proc/self/statm")
+                        .ok()
+                        .and_then(|t| t.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()))
+                        .unwrap_or(0.0);
+                    format!("プロセスの RSS {:.0} MB", rss * 4096.0 / 1e6)
+                };
+                let miss = st(|s| (s.missing.len(), s.missing.values().sum::<u64>())).unwrap_or_default();
+                eprintln!(
+                    "script-stats: 1 tick のスクリプト 平均 {:.3} ms・最大 {:.3} ms（{} tick）・{js}・未実装 {} 種 {} 回",
+                    s.sum_ms / s.n as f64,
+                    s.max_ms,
+                    s.n,
+                    miss.0,
+                    miss.1
+                );
+                *s = Stats { on: true, ..Default::default() };
+            }
+        }
+    });
+}
+
+fn emit_all(eng: &Engine, name: &str, json: &str) -> i32 {
+    let mut r = 0;
+    for p in &eng.packs {
+        p.ctx.with(|ctx| {
+            r |= call_emit(&ctx, &p.name, name, json);
+            drain(&ctx, &p.name);
+        });
+    }
+    r
+}
+
+fn dispatch(eng: &mut Engine, ev: Ev) {
+    match ev {
+        Ev::Join { id, name } => {
+            emit_all(eng, "playerJoin", &serde_json::json!({"id": id, "name": name}).to_string());
+        }
+        Ev::Spawn { id, initial } => {
+            // 入った人・出し直した人（AddPlayer で名札が元に戻る）に、スクリプトが変えた名札を送り直す
+            with_w(|w| host::entity::resend_nametags(w, None));
+            emit_all(eng, "playerSpawn", &serde_json::json!({"id": id, "initial": initial}).to_string());
+        }
+        Ev::Leave { id, name } => {
+            emit_all(eng, "playerLeave", &serde_json::json!({"id": id, "name": name}).to_string());
+        }
+        Ev::Chat { rid, id, name, xuid, msg } => {
+            let cancel = emit_all(eng, "chatSend", &serde_json::json!({"id": id, "message": msg}).to_string());
+            if cancel == 0 {
+                let (name, msg) = host::entity_more::chat_fmt(&id, name, msg);
+                with_w(|w| {
+                    eprintln!("chat: <{name}> {msg}");
+                    let p = crate::proto::packets::text_chat(&name, &msg, &xuid);
+                    w.broadcast(&p);
+                });
+            } else if std::env::var_os("KARO_DEBUG").is_some() {
+                eprintln!("chat（スクリプトが止めた）: <{name}> {msg} rid={rid}");
+            }
+        }
+        Ev::ScriptEvent { id, msg, source } => {
+            emit_all(eng, "scriptEvent", &serde_json::json!({"id": id, "message": msg, "source": source}).to_string());
+        }
+        Ev::Form { form, data, cancel } => {
+            let Some((pack, _)) = st(|s| s.forms.remove(&form)).flatten() else { return };
+            if let Some(p) = eng.packs.get(pack) {
+                p.ctx.with(|ctx| {
+                    if let Ok(f) = ctx.globals().get::<_, Function>("__karo_form_done") {
+                        if let Err(e) = f.call::<_, ()>((form, data, cancel)) {
+                            report_err(&ctx, &format!("{} のフォームの返事", p.name), e);
+                        }
+                    }
+                    drain(&ctx, &p.name);
+                });
+            }
+        }
+        Ev::Js { name, json } => {
+            emit_all(eng, name, &json);
+        }
+        Ev::Cmd { pack, name, source, line } => {
+            if let Some(p) = eng.packs.get(pack) {
+                p.ctx.with(|ctx| {
+                    run_cmd_js(&ctx, &p.name, &name, source.as_deref(), &line);
+                    drain(&ctx, &p.name);
+                });
+            }
+        }
+    }
+}
+
+fn run_cmd_js(ctx: &Ctx, pack: &str, name: &str, source: Option<&str>, line: &str) -> Option<(i32, String)> {
+    let f: Function = ctx.globals().get("__karo_cmd").ok()?;
+    watch(Duration::from_secs(10));
+    let r = f.call::<_, String>((name, source.unwrap_or(""), line));
+    unwatch();
+    match r {
+        Ok(s) => serde_json::from_str::<(i32, String)>(&s).ok(),
+        Err(e) => {
+            report_err(ctx, &format!("{pack} の独自コマンド {name}"), e);
+            None
+        }
+    }
+}
+
+// ---- ゲームからの差し込み ----
+
+/// プレイヤーのスクリプトの id（入ったときに決めたもの。スクリプトが動いていなければ None。src/console.rs の listd）
+pub fn player_script_id(rid: u64) -> Option<String> {
+    st(|s| s.id_of.get(&rid).cloned()).flatten()
+}
+
+/// プレイヤーの id（BDS の Entity.id の形の数字の文字）。xuid（無ければ名前）ごとに決めて保存する。
+fn player_id(s: &Session) -> String {
+    let key = if s.identity.xuid.is_empty() { format!("name:{}", s.identity.display_name) } else { s.identity.xuid.clone() };
+    st(|st| {
+        let id = st.store.player_id(&key);
+        st.rid_of.insert(id.clone(), s.runtime_id);
+        st.id_of.insert(s.runtime_id, id.clone());
+        id
+    })
+    .unwrap_or_default()
+}
+
+/// 入った（players.rs の Joined）。playerJoin と最初の playerSpawn を出す。
+pub fn on_join(s: &Session) {
+    if !active() {
+        return;
+    }
+    let id = player_id(s);
+    let name = s.identity.display_name.clone();
+    st(|st| {
+        st.queue.push(Ev::Join { id: id.clone(), name });
+        st.queue.push(Ev::Spawn { id, initial: true });
+        // bds_enhancer の system:on_join・system:on_spawn（enhancer.rs）
+        enhancer::on_join(s, &mut st.queue);
+    });
+}
+
+/// 生き返った（players.rs の Respawned）
+pub fn on_respawn(s: &Session) {
+    if !active() {
+        return;
+    }
+    let Some(id) = st(|st| st.id_of.get(&s.runtime_id).cloned()).flatten() else { return };
+    st(|st| st.queue.push(Ev::Spawn { id, initial: false }));
+}
+
+/// チャット（players.rs の Chat）。スクリプトが動いていれば true を返し、配るのは tick（chatSend を通したあと）。
+pub fn on_chat(s: &Session, msg: &str) -> bool {
+    if !active() {
+        return false;
+    }
+    let Some(id) = st(|st| st.id_of.get(&s.runtime_id).cloned()).flatten() else { return false };
+    st(|st| st.queue.push(Ev::Chat { rid: s.runtime_id, id, name: s.identity.display_name.clone(), xuid: s.identity.xuid.clone(), msg: msg.to_string() }));
+    true
+}
+
+/// フォームの返事（session.rs の ModalFormResponse）
+pub fn on_form_response(rid: u64, form: u32, data: Option<String>, cancel: Option<u8>) {
+    if !active() {
+        return;
+    }
+    st(|st| {
+        if st.forms.get(&form).is_some_and(|f| f.1 == rid) {
+            st.queue.push(Ev::Form { form, data, cancel: cancel.map(|c| c as i32).unwrap_or(-1) });
+        }
+    });
+}
+
+/// /scriptevent（commands.rs）。動いていなければ false。
+pub fn on_scriptevent(w: &commands::W, ctx: &commands::Ctx, rest: &str) -> bool {
+    if !active() {
+        return false;
+    }
+    let rest = rest.trim();
+    let (id, msg) = rest.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim_start())).unwrap_or((rest, ""));
+    let source = match ctx.executor {
+        Some(Ent::Player(c)) => w.sessions.get(&c).and_then(|s| st(|st| st.id_of.get(&s.runtime_id).cloned()).flatten()),
+        Some(Ent::Mob(r)) | Some(Ent::Item(r)) | Some(Ent::Proj(r)) => Some(r.to_string()),
+        None => None,
+    };
+    st(|st| st.queue.push(Ev::ScriptEvent { id: id.to_string(), msg: msg.to_string(), source }));
+    true
+}
+
+/// その名前の独自コマンドが登録されているか（execute run の前の確かめ。cmd_execute.rs）
+pub fn custom_command_exists(word: &str) -> bool {
+    if !active() {
+        return false;
+    }
+    let word = word.to_ascii_lowercase();
+    st(|s| s.commands.contains_key(&word) || s.commands.keys().filter(|k| k.split(':').nth(1) == Some(word.as_str())).count() == 1).unwrap_or(false)
+}
+
+/// 独自コマンド（commands.rs の run_line で、組み込みに無い名前）。登録されていなければ None。
+pub fn custom_command(w: &mut commands::W, ctx: &commands::Ctx, word: &str, rest: &str, o: &mut commands::Out) -> Option<()> {
+    if !active() {
+        return None;
+    }
+    let word = word.to_ascii_lowercase();
+    let (full, pack, level) = st(|s| {
+        if let Some(&(p, l)) = s.commands.get(&word) {
+            return Some((word.clone(), p, l));
+        }
+        // 名前空間を省いた形（ほかと重ならなければ）
+        let mut hit = s.commands.iter().filter(|(k, _)| k.split(':').nth(1) == Some(word.as_str()));
+        let first = hit.next()?;
+        if hit.next().is_some() {
+            return None;
+        }
+        Some((first.0.clone(), first.1.0, first.1.1))
+    })??;
+    if level > ctx.level {
+        o.err("commands.generic.unknown", vec![word]);
+        return Some(());
+    }
+    let source = match ctx.executor {
+        Some(Ent::Player(c)) => w.sessions.get(&c).and_then(|s| st(|st| st.id_of.get(&s.runtime_id).cloned()).flatten()),
+        _ => None,
+    };
+    eprintln!("script: 独自コマンド /{full} {rest}");
+    let _g = set_host(host_from_w(w));
+    let res = ENGINE.with(|e| {
+        let Ok(g) = e.try_borrow() else { return None };
+        let eng = g.as_ref()?;
+        let p = eng.packs.get(pack)?;
+        Some(p.ctx.with(|c| {
+            let r = run_cmd_js(&c, &p.name, &full, source.as_deref(), rest);
+            drain(&c, &p.name);
+            r
+        }))
+    });
+    match res {
+        // スクリプトの中から打たれた（入れ子）: あとで動かす
+        None => {
+            st(|s| s.queue.push(Ev::Cmd { pack, name: full, source, line: rest.to_string() }));
+            o.count();
+        }
+        Some(None) => o.err("commands.generic.exception", vec![]),
+        Some(Some((0, m))) => {
+            if m.is_empty() {
+                o.count();
+            } else {
+                o.ok(&m, vec![]);
+            }
+        }
+        Some(Some((_, m))) => o.err(if m.is_empty() { "commands.generic.unknown" } else { &m }, vec![]),
+    }
+    Some(())
+}
+
+/// 抜ける（main の Disconnected で、セッションを消す前）。beforeEvents.playerLeave をその場で、afterEvents は次の tick。
+pub fn on_leave(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, conn: ConnId, tick: u64) {
+    if !active() {
+        return;
+    }
+    let Some(s) = sessions.get(&conn) else { return };
+    let rid = s.runtime_id;
+    let name = s.identity.display_name.clone();
+    let Some(id) = st(|st| st.id_of.get(&rid).cloned()).flatten() else { return };
+    {
+        let _g = set_host(Host { sessions, shared, out, ents, rng, tick });
+        ENGINE.with(|e| {
+            let Ok(g) = e.try_borrow() else { return };
+            let Some(eng) = g.as_ref() else { return };
+            emit_all(eng, "playerLeaveBefore", &serde_json::json!({"id": id}).to_string());
+        });
+    }
+    st(|st| {
+        st.rid_of.remove(&id);
+        st.id_of.remove(&rid);
+        host::entity::forget_nametag(rid);
+        st.forms.retain(|_, f| f.1 != rid);
+        st.queue.push(Ev::Leave { id, name });
+    });
+}
+
+/// 止める前（main の STOP）。system.beforeEvents.shutdown を出して保存する。
+pub fn shutdown(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, tick: u64) {
+    if !active() {
+        return;
+    }
+    {
+        let _g = set_host(Host { sessions, shared, out, ents, rng, tick });
+        ENGINE.with(|e| {
+            let Ok(g) = e.try_borrow() else { return };
+            let Some(eng) = g.as_ref() else { return };
+            emit_all(eng, "shutdown", "{}");
+        });
+    }
+    st(|s| s.store.save_if_dirty(true));
+    dump_missing();
+}
+
+/// 未実装で呼ばれた名前と回数（多い順）を KARO_SCRIPT_MISSING_DUMP のファイルへ。
+pub fn dump_missing() {
+    let Some(path) = std::env::var_os("KARO_SCRIPT_MISSING_DUMP") else { return };
+    let mut v: Vec<(String, u64)> = st(|s| s.missing.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let txt: String = v.iter().map(|(k, n)| format!("{n}\t{k}\n")).collect();
+    let _ = std::fs::write(&path, txt);
+    // 作った API の一覧（docs の「作った」の欄）
+    ENGINE.with(|e| {
+        let Ok(g) = e.try_borrow() else { return };
+        let Some(eng) = g.as_ref() else { return };
+        let Some(p) = eng.packs.first() else { return };
+        p.ctx.with(|ctx| {
+            if let Ok(f) = ctx.globals().get::<_, Function>("__karo_implemented") {
+                if let Ok(s) = f.call::<_, String>(()) {
+                    let mut ip = PathBuf::from(&path);
+                    ip.set_extension("implemented.txt");
+                    let _ = std::fs::write(ip, s);
+                }
+            }
+        });
+    });
+}
+
+/// ModalFormRequest を送る（host.rs から）
+pub(crate) fn send_form(w: &mut commands::W, conn: ConnId, form: u32, json: &str) {
+    let p = crate::proto::packets::packet(100, |b| {
+        b.varu32(form).string(json);
+    });
+    w.out.push(conn, p);
+}
+
+/// 状態の確認（試験用）: 入っている人の id
+pub fn player_count() -> usize {
+    st(|s| s.rid_of.len()).unwrap_or(0)
+}
+
+#[allow(dead_code)]
+fn _state_check(s: &Session) -> bool {
+    s.state == State::InGame
+}

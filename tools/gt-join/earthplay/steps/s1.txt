@@ -1,0 +1,11 @@
+# 入ってすぐ: 何が届くか見る
+sleep 15
+look
+mark
+cmd /money
+expect command.money
+mark
+cmd /menu
+expect フォーム
+sleep 3
+look

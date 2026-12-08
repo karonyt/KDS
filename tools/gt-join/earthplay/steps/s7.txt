@@ -1,0 +1,119 @@
+# Earth の通し（店主・国主 Tester）。フォームの答えは if:<そのフォームにある文字> で当てる
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /scriptevent karo:add 500000
+# 職業（国に入る前に）
+ans if:jobs.title btn:"farmer"
+ans if:jobs.title close
+cmd /jobs
+sleep 3
+ans if:jobs.title btn:"woodcutter"
+ans if:jobs.title close
+cmd /jobs
+sleep 3
+ans if:jobs.title btn:"miner"
+ans if:jobs.title close
+cmd /jobs
+sleep 3
+cmd /tag @s list
+expect mcjobs_woodcutter
+# 陸チャンクへ・足場
+cmd /tp @s -248 51 -520
+cmd /fill -272 46 -544 -209 50 -497 stone
+move -248 51 -520
+sleep 1
+# 国を作る
+mark
+ans if:form.makecountry.title raw:["TestLand",false]
+cmd /mc
+expect born.country
+mark
+cmd /money
+expect $ 490000
+# 国庫: お金を RP に 100000
+mark
+ans if:form.setting.body btn:"form.setting.button.treasury"
+ans if:treasurybudget.body btn:"resourcepoint"
+ans if:resource.point.log btn:"conversion"
+ans if:conversion raw:["100000"]
+cmd /sc
+sleep 4
+expect resourcepoint"},{"text":"$ 100000
+# 隣のチャンクを買う
+mark
+cmd /tp @s -232 51 -520
+move -232 51 -520
+sleep 1
+cmd /buyc
+expect command.buychunk.result
+mark
+cmd /checkchunk
+expect command.checkchunk.result.territory
+# 農家
+cmd /setblock -230 51 -522 farmland
+cmd /setblock -230 52 -522 wheat ["growth"=7]
+cmd /setblock -229 51 -522 farmland
+cmd /setblock -229 52 -522 wheat ["growth"=7]
+sleep 1
+mark
+dig -230 52 -522 2
+sleep 1
+dig -229 52 -522 2
+expect [Money]
+move -230 52 -522
+move -229 52 -522
+sleep 2
+# 木こり
+cmd /setblock -233 51 -522 oak_log
+cmd /give @s diamond_axe
+sleep 1
+holditem minecraft:diamond_axe
+mark
+dig -233 51 -522 12
+expect [Money]
+move -233 51 -522
+sleep 2
+# 鉱夫
+cmd /give @s diamond_pickaxe
+sleep 1
+holditem minecraft:diamond_pickaxe
+mark
+dig -232 50 -521 8
+expect [Money]
+move -232 51 -521
+sleep 2
+inv
+# 相棒（コスメの同期は入って 5〜25 秒後）
+mark
+ans if:game.ui.416af6ec0ef6699b idx:1
+cmd /pet
+sleep 5
+look
+ents
+# 樽ショップ
+cmd /setblock -236 51 -523 barrel
+cmd /replaceitem block -236 51 -523 slot.container 0 diamond 10
+cmd /give @s mc:shop_block
+sleep 1
+move -234 51 -521
+holditem mc:shop_block
+sneak 1
+mark
+place -236 51 -523 1
+sleep 1
+sneak 0
+sleep 1
+look
+mark
+useblock -236 52 -523 1
+sleep 4
+look
+# 死ぬ・生き返る
+mark
+cmd /kill @s
+expect 死んだ
+sleep 3
+respawn
+expect 復活
+sleep 2
+look

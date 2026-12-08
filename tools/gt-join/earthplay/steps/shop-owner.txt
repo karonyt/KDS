@@ -1,0 +1,45 @@
+# 樽ショップの店主: 国を作り、自国の土地に店を出す（荒野は shopBuy が無いので客が買えない＝アドオンの決まり）
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /scriptevent karo:add 500000
+cmd /tp @s -248 51 -520
+cmd /fill -272 46 -544 -209 50 -497 stone
+move -248 51 -520
+sleep 1
+mark
+ans if:form.makecountry.title raw:["ShopLand",false]
+cmd /mc
+expect born.country
+cmd /give @s diamond 10
+cmd /give @s mc:shop_block
+sleep 1
+holditem minecraft:diamond
+cmd /price 100
+sleep 1
+cmd /setblock -250 51 -522 barrel
+sleep 1
+holditem mc:shop_block
+sneak 1
+place -250 51 -522 1
+sleep 1
+sneak 0
+sleep 1
+mark
+useblock -250 51 -522 1
+expect 開いた
+tobarrel 0 0 10
+sleep 1
+closewin
+sleep 45
+# 売上を受け取る（店のブロックを使う→編集フォームの 2 番目「売上」）
+mark
+# 売上のフォームにも sales の文字があるので、受け取りの閉じるを先に積む
+ans if:barrelshop.sales.receive close
+ans if:form.button.barrelshop.sales idx:1
+useblock -250 52 -522 1
+sleep 4
+expect barrelshop.sales.receive
+mark
+cmd /money
+sleep 2
+look

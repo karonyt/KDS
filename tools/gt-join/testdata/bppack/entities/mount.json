@@ -1,0 +1,4 @@
+{"format_version":"1.21.40","minecraft:entity":{"description":{"identifier":"t:mount","is_spawnable":false,"is_summonable":true},
+ "components":{"minecraft:health":{"value":20,"max":20},"minecraft:type_family":{"family":["mount","mob"]},"minecraft:collision_box":{"width":0.9,"height":1.2},
+  "minecraft:physics":{},"minecraft:movement":{"value":0.25},"minecraft:persistent":{},"minecraft:input_ground_controlled":{},
+  "minecraft:rideable":{"seat_count":1,"family_types":["player"],"interact_text":"action.interact.ride.horse","seats":[{"position":[0,1.1,0]}]}}}}

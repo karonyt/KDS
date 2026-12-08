@@ -1,0 +1,964 @@
+//! モブの考え（どこへ歩くか・誰を狙うか・いつ殴る/撃つ/爆発するか）と、歩く向きを速さに変える所。
+//! 速さ: BDS の movement の値 s と、振る舞いの speed_multiplier m から、1 tick の歩み = 1.2×0.98×(s×m)²
+//! （Java の歩くモブの式: 入力 s×m・加速 s×m・地面の摩擦 0.546 の釣り合い。ゾンビ 0.23 で約 1.2 ブロック/秒）。
+
+use super::defs::Brain;
+use super::{path, Action, Mob, PlayerView};
+use crate::game::items::Rng;
+use crate::game::session::Shared;
+use crate::nethernet::server::ConnId;
+
+pub struct Ctx<'a> {
+    pub sh: &'a Shared,
+    pub t: &'a mut super::physics::Terrain,
+    pub players: &'a [PlayerView],
+    pub tick: u64,
+    pub rng: &'a mut Rng,
+    pub sky: i32,
+    pub difficulty: i32,
+    pub path_budget: &'a mut usize,
+    pub actions: &'a mut Vec<Action>,
+}
+
+pub(super) fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
+}
+
+fn hdist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+/// 殴られた（狙う・怒る・逃げる・テレポート）。
+pub fn is_llama(id: &str) -> bool {
+    id == "minecraft:llama" || id == "minecraft:trader_llama"
+}
+
+pub fn on_hurt(m: &mut Mob, by: Option<ConnId>, rng: &mut Rng) {
+    let d = m.def();
+    // 眠っている村人は起きる（vlife.rs）
+    if let Some(v) = m.vl.as_mut() {
+        if v.sleeping {
+            v.sleeping = false;
+            m.pos[1] += 0.1;
+            m.meta_dirty = true;
+        }
+    }
+    if d.special != super::newmob::Special::None && super::newmob::on_hurt(m, by) {
+        return;
+    }
+    match d.brain {
+        Brain::Vehicle | Brain::Stand | Brain::Hang => {}
+        // ラマ・行商人のラマは逃げずに唾を吐き返す（BP: hurt_by_target → llama_angry の ranged_attack）
+        Brain::Animal if by.is_some() && is_llama(&d.id) => {
+            m.ai.target = by;
+            m.ai.angry_until = m.age + 80; // BP の minecraft:angry duration 4
+            m.ai.goal = None;
+            m.ai.path.clear();
+        }
+        Brain::Animal | Brain::Idle => {
+            if d.panic > 0.0 {
+                m.ai.panic_until = m.age + 60 + (rng.next() % 40);
+                m.ai.goal = None;
+                m.ai.path.clear();
+                m.ai.next_think = 0;
+            }
+        }
+        Brain::Enderman => {
+            m.ai.angry_until = m.age + 500;
+            if by.is_some() {
+                m.ai.target = by;
+            }
+            m.ai.tp_cd = 0; // 次の考えでテレポートしてよい
+            m.meta_dirty = true;
+        }
+        Brain::Spider => {
+            m.ai.angry_until = m.age + 200;
+            if by.is_some() {
+                m.ai.target = by;
+            }
+        }
+        _ => {
+            if by.is_some() {
+                m.ai.target = by;
+            }
+        }
+    }
+}
+
+/// 見えるか（目から目へ 0.5 刻みで、箱のあるブロックが無いか。32 段まで）。
+pub(super) fn sees(c: &mut Ctx, from: [f32; 3], to: [f32; 3]) -> bool {
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let n = ((l / 0.5).ceil() as i32).min(64);
+    for i in 1..n {
+        let t = i as f32 / n as f32;
+        let p = [(from[0] + d[0] * t).floor() as i32, (from[1] + d[1] * t).floor() as i32, (from[2] + d[2] * t).floor() as i32];
+        let b = c.t.boxes(c.sh, p);
+        if b.iter().any(|x| x[4] - x[1] > 0.5 && x[3] - x[0] > 0.5) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn find_player<'p>(m: &Mob, c: &mut Ctx<'p>, range: f32, must_see: bool) -> Option<&'p PlayerView> {
+    let eye = m.eye();
+    let players = c.players;
+    let mut best: Option<(&PlayerView, f32)> = None;
+    for p in players.iter().filter(|p| p.targetable) {
+        let d2 = dist2(eye, p.eye);
+        if d2 > range * range || best.is_some_and(|b| b.1 <= d2) {
+            continue;
+        }
+        if must_see && !sees(c, eye, p.eye) {
+            continue;
+        }
+        best = Some((p, d2));
+    }
+    best.map(|b| b.0)
+}
+
+/// 毎 tick の考え。
+pub fn think(m: &mut Mob, c: &mut Ctx) {
+    let d = m.def();
+    if m.ai.attack_cd > 0 {
+        m.ai.attack_cd -= 1;
+    }
+    if m.ai.stun > 0 {
+        m.ai.stun -= 1;
+    }
+    // 乗り物・乗られているモブは自分で歩かない（ride.rs が動かす）
+    if matches!(d.brain, Brain::Vehicle | Brain::Stand | Brain::Hang) || m.rider.is_some() {
+        m.ai.goal = None;
+        m.ai.path.clear();
+        return;
+    }
+    // 卵を産む
+    if let Some((item, lo, hi)) = &d.lays {
+        m.ai.egg_in -= 1;
+        if m.ai.egg_in <= 0 {
+            m.ai.egg_in = c.rng.range(*lo, *hi) * 20;
+            c.actions.push(Action::Lay { mob: m.rid, item: item.clone() });
+        }
+    }
+    // ときどき声を出す（ambient。8 秒に 1 回くらい。送るのは Java の人にだけ: mod.rs の Action::Sound）
+    if c.rng.next() % 160 == 0 {
+        c.actions.push(Action::Sound { mob: m.rid, name: "ambient" });
+    }
+    // 逃げる（avoid_mob_type: クリーパー・ファントムがネコから、ネコ・ウサギなどが人から。tame.rs が決める）
+    if let Some(from) = m.ai.x.flee_from {
+        if m.ai.x.flee_until > m.age {
+            if m.ai.fuse >= 0 {
+                m.ai.fuse = -1;
+            }
+            m.ai.target = None;
+            let sp = m.ai.x.flee_speed;
+            flee(m, c, from, sp);
+            face(m);
+            return;
+        }
+        m.ai.x.flee_from = None;
+        m.ai.goal = None;
+        m.ai.path.clear();
+    }
+    // 決まった振る舞いのモブ（newmob.rs）
+    if d.special != super::newmob::Special::None && super::newmob::think(m, c) {
+        face(m);
+        return;
+    }
+    // 行動パックの独自モブ（custom_ai.rs）
+    if d.bpx.is_some() && super::custom_ai::think(m, c) {
+        face(m);
+        return;
+    }
+    let target = m.ai.target.and_then(|id| c.players.iter().find(|p| p.id == id && p.targetable)).cloned();
+    if m.ai.target.is_some() && target.is_none() {
+        m.ai.target = None;
+        m.ai.goal = None;
+        m.ai.path.clear();
+    }
+    match d.brain {
+        Brain::Melee | Brain::Spider | Brain::Enderman => {
+            let hostile_now = match d.brain {
+                // クモは暗い所（空の光が弱いか屋根の下）でだけ自分から狙う
+                Brain::Spider => {
+                    let e = m.eye();
+                    c.sky < 8 || (e[1] as i32) <= c.t.sky_top(c.sh, e[0].floor() as i32, e[2].floor() as i32) || m.ai.angry_until > m.age
+                }
+                Brain::Enderman => m.ai.angry_until > m.age,
+                _ => true,
+            };
+            if d.brain == Brain::Enderman {
+                enderman_extra(m, c);
+            }
+            // クモは nearest_attackable_target の attack_interval 5（秒）: 2 tick ごとの考えで 1/100 の見込み → 10 tick に 1 回なら 1/20（平均 10 秒）。
+            // 12/8 BDS で 5 マス先に 8 回出して、最初の一撃は 1.8〜9.9 秒・3 回は 14 秒たっても来なかった（推定の平均 12 秒）。殴られて怒ったときは待たない
+            if m.ai.target.is_none() && hostile_now && !d.retaliate && (c.tick + m.rid) % 10 == 0 && !(d.brain == Brain::Spider && m.ai.angry_until <= m.age && c.rng.next() % 20 != 0) {
+                if let Some(p) = find_player(m, c, reach(d), d.must_see) {
+                    m.ai.target = Some(p.id);
+                }
+            }
+            match (target, hostile_now) {
+                (Some(p), true) => chase_and_hit(m, c, &p),
+                (Some(_), false) if d.brain == Brain::Spider => {
+                    m.ai.target = None;
+                }
+                // ゾンビの仲間が村人などを追っている（zhunt.rs が goal を置く）: 歩き回らずにそこへ
+                (None, _) if m.ai.x.prey.is_some() && m.ai.goal.is_some() => {
+                    let (to, sp) = m.ai.goal.unwrap();
+                    go_to(m, c, to, sp);
+                }
+                _ => idle_walk(m, c, 0.8),
+            }
+            // スライム・マグマキューブは跳んで進む（slime.rs）
+            if super::slime::is_slime(m) {
+                super::slime::hop(m, c.rng);
+            }
+        }
+        Brain::Ranged => {
+            if m.ai.target.is_none() && (c.tick + m.rid) % 10 == 0 {
+                if let Some(p) = find_player(m, c, reach(d), d.must_see) {
+                    m.ai.target = Some(p.id);
+                    // 見つけてすぐには撃たない: BDS は狙ってから attack_interval（スケルトン 3 秒）たって 1 本目（12/8 BDS で撮った: 見つけて 3.0 秒）
+                    if m.ai.attack_cd == 0 {
+                        let (_, lo, hi, _) = d.ranged.clone().unwrap_or_default();
+                        let iv = lo + c.rng.f32() * (hi - lo).max(0.0);
+                        let iv = if c.difficulty >= 3 { iv.min(2.0) } else { iv };
+                        m.ai.attack_cd = (iv * 20.0) as u32;
+                    }
+                }
+            }
+            match target {
+                Some(p) => {
+                    let (_, lo, hi, range) = d.ranged.clone().unwrap_or_default();
+                    let dist = dist2(m.eye(), p.eye).sqrt();
+                    m.ai.look_at = Some(p.eye);
+                    let see = (c.tick + m.rid) % 4 != 0 || sees(c, m.eye(), p.eye);
+                    if (dist > range * 0.75 || !see) && d.speed > 0.0 {
+                        go_to(m, c, p.feet, 1.0);
+                    } else {
+                        m.ai.goal = None;
+                        m.ai.path.clear();
+                    }
+                    if dist <= range && see && m.ai.attack_cd == 0 {
+                        let iv = lo + c.rng.f32() * (hi - lo).max(0.0);
+                        let iv = if c.difficulty >= 3 { iv.min(2.0) } else { iv };
+                        m.ai.attack_cd = (iv * 20.0) as u32;
+                        c.actions.push(Action::Shoot { mob: m.rid, to: [p.feet[0], p.feet[1] + 1.0, p.feet[2]] });
+                    }
+                }
+                None => {
+                    // 昼の日なたでは日陰へ（flee_sun の簡単なもの: 歩き回る）
+                    idle_walk(m, c, 0.8);
+                }
+            }
+        }
+        Brain::Exploder if m.ai.lit => {
+            // 火打石で付けた火は、人が離れても消えない
+            m.ai.goal = None;
+            m.ai.fuse = m.ai.fuse.max(0) + 1;
+            if m.ai.fuse >= (d.explode.map(|e| e.1).unwrap_or(1.5) * 20.0) as i32 {
+                c.actions.push(Action::Explode { mob: m.rid });
+            }
+        }
+        Brain::Exploder => {
+            if m.ai.target.is_none() && (c.tick + m.rid) % 10 == 0 {
+                if let Some(p) = find_player(m, c, if d.custom.is_some() { reach(d) } else { d.follow.min(16.0) }, d.must_see) {
+                    m.ai.target = Some(p.id);
+                }
+            }
+            let (start, stop) = d.swell;
+            match target {
+                Some(p) => {
+                    let dist = dist2(m.center(), [p.feet[0], p.feet[1] + 0.9, p.feet[2]]).sqrt();
+                    if m.ai.fuse < 0 && dist <= start && sees(c, m.eye(), p.eye) {
+                        m.ai.fuse = 0;
+                        c.actions.push(Action::Sound { mob: m.rid, name: "fuse" });
+                    }
+                    if m.ai.fuse >= 0 {
+                        m.ai.goal = None;
+                        m.ai.look_at = Some(p.eye);
+                        if dist > stop {
+                            m.ai.fuse = -1;
+                        } else {
+                            m.ai.fuse += 1;
+                            let fuse = (d.explode.map(|e| e.1).unwrap_or(1.5) * 20.0) as i32;
+                            if m.ai.fuse >= fuse {
+                                c.actions.push(Action::Explode { mob: m.rid });
+                            }
+                        }
+                    } else {
+                        go_to(m, c, p.feet, d.melee_speed);
+                    }
+                }
+                None => {
+                    m.ai.fuse = -1;
+                    idle_walk(m, c, 0.8);
+                }
+            }
+        }
+        Brain::Animal if is_llama(&d.id) && m.ai.angry_until > m.age && target.is_some() => {
+            // 怒ったラマ: 近づいて 2 秒ごとに唾（BP の llama_angry は ranged_attack・attack_range 64。間隔は Java の 40 tick）
+            let p = target.unwrap();
+            let dist = dist2(m.eye(), p.eye).sqrt();
+            m.ai.look_at = Some(p.eye);
+            if dist > 12.0 {
+                go_to(m, c, p.feet, 1.0);
+            } else {
+                m.ai.goal = None;
+                m.ai.path.clear();
+            }
+            if dist <= 64.0 && m.ai.attack_cd == 0 && sees(c, m.eye(), p.eye) {
+                m.ai.attack_cd = 40;
+                c.actions.push(Action::Shoot { mob: m.rid, to: [p.feet[0], p.feet[1] + 1.0, p.feet[2]] });
+            }
+        }
+        Brain::Animal => {
+            if m.ai.panic_until > m.age {
+                // 逃げる（Java の PanicGoal: 着いたら次の所を横 5・縦 4 から）
+                if m.ai.goal.is_none() {
+                    if let Some(pt) = random_spot(m, c, 5, 4) {
+                        go_to(m, c, pt, d.panic);
+                    }
+                }
+            } else if m.ai.mate.is_some() {
+                // 恋の相手へ（life.rs が goal を決める）。誘いより先（BDS の cow は breed 3・tempt 4、Java も BreedGoal が TemptGoal より先）。
+                // 逆だと麦を持ったままの人に 2 頭とも付いて行き、2 ブロックまで寄らずに子が生まれない
+            } else if tempt(m, c) {
+                // 食べ物を持った人に付いて行く
+            } else if m.ai.follow.is_some() || m.leash.is_some() || m.knot.is_some() {
+                // 親・リードへ（life.rs が goal を決める）
+            } else {
+                look_near(m, c);
+                idle_walk(m, c, 0.6);
+            }
+            // 羊: 毛を刈られていたら草を食べる
+            if m.sheared && d.shear.is_some() && c.rng.next() % 1000 == 0 {
+                let b = [m.pos[0].floor() as i32, m.pos[1].floor() as i32 - 1, m.pos[2].floor() as i32];
+                let h = c.t.block(c.sh, b);
+                if c.sh.blocks.by_hash(h).is_some_and(|x| x.name == "minecraft:grass_block") {
+                    c.actions.push(Action::EatGrass { mob: m.rid, at: b });
+                }
+            }
+        }
+        Brain::Still => {
+            // 独自モブで歩く振る舞いが無いもの: 見るだけ
+            if d.look {
+                look_near(m, c);
+            }
+        }
+        Brain::Vehicle | Brain::Stand | Brain::Hang => {}
+        Brain::Idle => {
+            // 村人: 眠る・逃げる・決まった所の近くにいる（vlife.rs が決める）
+            if m.vl.is_some() && villager_think(m, c) {
+                face(m);
+                return;
+            }
+            look_near(m, c);
+            // 村人は立っているだけ（たまに少し歩く）
+            if c.rng.next() % 4 == 0 {
+                wander(m, c, d.stroll.max(0.3));
+            }
+        }
+    }
+    face(m);
+}
+
+/// 村人の考え（vlife.rs の予定に従う）。決めたら true（ふつうの歩き回りをしない）。
+fn villager_think(m: &mut Mob, c: &mut Ctx) -> bool {
+    let d = m.def();
+    let Some(v) = m.vl.as_ref() else { return false };
+    if v.sleeping {
+        // 眠っている: 動かない
+        m.ai.goal = None;
+        m.ai.path.clear();
+        m.ai.look_at = None;
+        return true;
+    }
+    if m.ai.panic_until > m.age {
+        // 逃げる（Animal と同じ）
+        if m.ai.goal.is_none() {
+            if let Some(pt) = random_spot(m, c, 5, 4) {
+                go_to(m, c, pt, d.panic.max(0.6) * 1.2);
+            }
+        }
+        return true;
+    }
+    let Some((to, r, speed)) = v.anchor else { return false };
+    if m.ai.mate.is_some() {
+        return true; // 繁殖の相手へ（vlife.rs が goal を決める）
+    }
+    if hdist2(m.pos, to) > r * r || (to[1] - m.pos[1]).abs() > 3.0 {
+        if m.ai.goal.is_none() || m.ai.next_think <= m.age {
+            go_to(m, c, to, speed);
+            m.ai.next_think = m.age + 20;
+        }
+    } else {
+        if m.ai.goal.is_some_and(|g| hdist2(g.0, to) > r * r) {
+            m.ai.goal = None;
+            m.ai.path.clear();
+        }
+        look_near(m, c);
+        // 近くで少しだけ動く
+        if m.ai.goal.is_none() && m.ai.next_think <= m.age && r >= 3.0 {
+            m.ai.next_think = m.age + 60 + c.rng.next() % 100;
+            if c.rng.next() % 3 == 0 {
+                let p = [to[0] + c.rng.range(-2, 2) as f32, to[1], to[2] + c.rng.range(-2, 2) as f32];
+                let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
+                if path::walkable(c.t, c.sh, b, 2, true) {
+                    go_to(m, c, p, speed);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// 角度の差（-180〜180）
+fn wrap(a: f32) -> f32 {
+    let d = a.rem_euclid(360.0);
+    if d >= 180.0 { d - 360.0 } else { d }
+}
+
+/// cur を target から max 度以内に収める（Java の Mth.rotateIfNecessary）
+fn keep_within(cur: f32, target: f32, max: f32) -> f32 {
+    target - wrap(target - cur).clamp(-max, max)
+}
+
+/// 見る向き（Java の LookControl + BodyRotationControl）:
+/// 頭は見る所へ 1 tick に 10 度（上下は 40 度）まで回り、見る所が無ければ体の向きへ戻る（上下は 5 度ずつ 0 へ）。
+/// 歩いている間は体 = 進む向き（steer）で、頭は体から ±75 度まで。止まっている間は、頭が 10 tick 落ち着いたら体が 10 tick かけて頭の向きへそろう。
+pub(super) fn face(m: &mut Mob) {
+    if let Some(l) = m.ai.look_at {
+        let e = m.eye();
+        let (dx, dy, dz) = (l[0] - e[0], l[1] - e[1], l[2] - e[2]);
+        let h = (dx * dx + dz * dz).sqrt();
+        if h > 1e-5 || dy.abs() > 1e-5 {
+            let ty = (-dx.atan2(dz)).to_degrees();
+            let tp = (-dy.atan2(h)).to_degrees();
+            m.head_yaw = rotlerp(m.head_yaw, ty, 10.0);
+            m.pitch = rotlerp(m.pitch, tp, 40.0);
+        }
+    } else {
+        m.pitch = rotlerp(m.pitch, 0.0, 5.0);
+        m.head_yaw = rotlerp(m.head_yaw, m.yaw, 10.0);
+    }
+    let moving = m.vel[0] * m.vel[0] + m.vel[2] * m.vel[2] > 2.5e-7;
+    if moving {
+        m.head_yaw = keep_within(m.head_yaw, m.yaw, 75.0);
+        m.ai.stable_head = m.head_yaw;
+        m.ai.stable_ticks = 0;
+    } else if wrap(m.head_yaw - m.ai.stable_head).abs() > 15.0 {
+        m.ai.stable_ticks = 0;
+        m.ai.stable_head = m.head_yaw;
+        m.yaw = keep_within(m.yaw, m.head_yaw, 75.0);
+    } else {
+        m.ai.stable_ticks += 1;
+        if m.ai.stable_ticks > 10 {
+            let f = ((m.ai.stable_ticks - 10) as f32 / 10.0).min(1.0);
+            m.yaw = keep_within(m.yaw, m.head_yaw, 75.0 * (1.0 - f));
+        }
+    }
+}
+
+/// 狙う距離（バニラは 32 まで。独自モブは nearest_attackable_target の max_dist を 64 まで）
+fn reach(d: &super::defs::MobDef) -> f32 {
+    d.follow.min(if d.custom.is_some() { 64.0 } else { 32.0 })
+}
+
+/// 相手がいないとき: 歩き回る（独自モブで random_stroll が無ければ歩かない）
+pub(super) fn idle_walk(m: &mut Mob, c: &mut Ctx, min_speed: f32) {
+    let d = m.def();
+    if d.custom.is_none() {
+        look_near(m, c);
+    }
+    if d.custom.is_some() {
+        if d.look {
+            look_near(m, c);
+        }
+        if d.stroll <= 0.0 {
+            return;
+        }
+    }
+    wander(m, c, d.stroll.max(min_speed));
+}
+
+/// 誘う食べ物を持った人（10 ブロック以内）に付いて行く（BDS の behavior.tempt）。付いて行っていれば true。
+pub(super) fn tempt(m: &mut Mob, c: &mut Ctx) -> bool {
+    let d = m.def();
+    let Some((items, speed)) = d.tempt.as_ref() else { return false };
+    // 5 tick ごとに探し直す
+    if (c.tick + m.rid) % 5 == 0 {
+        let e = m.eye();
+        let before = m.ai.tempted;
+        m.ai.tempted = c.players.iter().filter(|p| !p.held.is_empty() && items.iter().any(|i| *i == p.held) && dist2(e, p.eye) < 100.0).min_by(|a, b| dist2(e, a.eye).total_cmp(&dist2(e, b.eye))).map(|p| p.id);
+        if before.is_some() && m.ai.tempted.is_none() {
+            m.ai.goal = None;
+            m.ai.path.clear();
+        }
+        if before.is_some() != m.ai.tempted.is_some() {
+            m.meta_dirty = true;
+        }
+    }
+    let Some(p) = m.ai.tempted.and_then(|id| c.players.iter().find(|p| p.id == id)).cloned() else {
+        m.ai.tempted = None;
+        return false;
+    };
+    m.ai.look_at = Some(p.eye);
+    if hdist2(m.pos, p.feet) > 2.5 * 2.5 {
+        go_to(m, c, p.feet, *speed);
+    } else {
+        m.ai.goal = None;
+        m.ai.path.clear();
+    }
+    true
+}
+
+/// 見回す（BDS の look_at_player・random_look_around。Java の LookAtPlayerGoal / RandomLookAroundGoal）:
+/// 見ていない間 1 tick に 1/50 で、近く（動物 6・ほか 8 ブロック）に人がいればその人を 2〜4 秒、いなければ（止まっている時だけ）半分の割合で適当な向きを 1〜2 秒。
+pub(super) fn look_near(m: &mut Mob, c: &mut Ctx) {
+    let e = m.eye();
+    // 適当な向きを見るのは止まっている間だけ（Java の RandomLookAroundGoal は歩くのと同時に動かない）
+    if m.ai.look_until > m.age && m.ai.look_player.is_none() && m.ai.goal.is_some() {
+        m.ai.look_until = 0;
+    }
+    if m.ai.look_until > m.age {
+        // 見ている人を追う（離れたら終わり）
+        if let Some(id) = m.ai.look_player {
+            match c.players.iter().find(|p| p.id == id && dist2(e, p.eye) < 12.0 * 12.0) {
+                Some(p) => m.ai.look_at = Some(p.eye),
+                None => {
+                    m.ai.look_until = 0;
+                    m.ai.look_player = None;
+                    m.ai.look_at = None;
+                }
+            }
+        }
+        return;
+    }
+    m.ai.look_at = None;
+    m.ai.look_player = None;
+    if c.rng.next() % 50 != 0 {
+        return;
+    }
+    let range = if m.def().brain == Brain::Animal { 6.0 } else { 8.0 };
+    let near = c.players.iter().filter(|p| dist2(e, p.eye) < range * range).min_by(|a, b| dist2(e, a.eye).total_cmp(&dist2(e, b.eye)));
+    if let Some(p) = near {
+        m.ai.look_player = Some(p.id);
+        m.ai.look_at = Some(p.eye);
+        m.ai.look_until = m.age + 40 + c.rng.next() % 40;
+    } else if m.ai.goal.is_none() && c.rng.next() % 2 == 0 {
+        let a = (c.rng.f32() * 360.0).to_radians();
+        m.ai.look_at = Some([e[0] - a.sin() * 3.0, e[1], e[2] + a.cos() * 3.0]);
+        m.ai.look_until = m.age + 20 + c.rng.next() % 20;
+    }
+}
+
+fn enderman_extra(m: &mut Mob, c: &mut Ctx) {
+    let e = m.eye();
+    // 目を見られたら怒る（64 ブロック以内・かぼちゃをかぶっていない）
+    if m.ai.angry_until <= m.age && (c.tick + m.rid) % 5 == 0 {
+        for p in c.players.iter().filter(|p| p.targetable && !p.pumpkin) {
+            let d = [e[0] - p.eye[0], e[1] - p.eye[1], e[2] - p.eye[2]];
+            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if l > 64.0 || l < 0.1 {
+                continue;
+            }
+            let (yr, pr) = (p.yaw.to_radians(), p.pitch.to_radians());
+            let look = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+            let dot = (look[0] * d[0] + look[1] * d[1] + look[2] * d[2]) / l;
+            if dot > 1.0 - 0.025 / l && sees(c, p.eye, e) {
+                m.ai.angry_until = m.age + 500;
+                m.ai.target = Some(p.id);
+                m.meta_dirty = true;
+                c.actions.push(Action::Sound { mob: m.rid, name: "mad" });
+                break;
+            }
+        }
+    }
+    // ブロックを持ち上げる・置く（Java の EndermanTakeBlockGoal/LeaveBlockGoal: 持つのは 1 tick に 1/20、置くのは 1/2000。
+    // ここでは 20 tick に 1 回だけ見る: 持つ 1 回で試す・置くは 1/100）
+    if m.ai.target.is_none() && (c.tick + m.rid) % 20 == 3 {
+        let b = [m.pos[0].floor() as i32, m.pos[1].floor() as i32, m.pos[2].floor() as i32];
+        match m.carried {
+            None => {
+                // BDS の take_block: xz -2〜2・y 0〜3（足の 1 段下から。BDS で足の下の草ブロックも持った）
+                let p = [b[0] + c.rng.range(-2, 2), b[1] + c.rng.range(-1, 2), b[2] + c.rng.range(-2, 2)];
+                let h = c.t.block(c.sh, p);
+                if ender_holdable(c.sh, h) {
+                    c.actions.push(Action::EnderBlock { mob: m.rid, at: p, take: true });
+                }
+            }
+            Some(_) if c.rng.range(0, 99) == 0 => {
+                let p = [b[0] + c.rng.range(-1, 1), b[1] + c.rng.range(0, 2), b[2] + c.rng.range(-1, 1)];
+                if c.t.block(c.sh, p) == c.sh.air && c.t.standable(c.sh, [p[0], p[1] - 1, p[2]]) {
+                    c.actions.push(Action::EnderBlock { mob: m.rid, at: p, take: false });
+                }
+            }
+            _ => {}
+        }
+    }
+    // テレポート: 水の中・怒っていて離れている・ときどき（簡単なもの）
+    if m.ai.tp_cd > 0 {
+        m.ai.tp_cd -= 1;
+        return;
+    }
+    let wet = c.t.is_water(c.sh, [e[0].floor() as i32, m.pos[1].floor() as i32, e[2].floor() as i32]);
+    let far_target = m.ai.target.and_then(|id| c.players.iter().find(|p| p.id == id)).is_some_and(|p| dist2(p.feet, m.pos) > 16.0 * 16.0);
+    let hurt_recently = m.age < m.immune_until;
+    if wet || far_target || hurt_recently || c.rng.next() % 600 == 0 {
+        m.ai.tp_cd = 20;
+        for _ in 0..8 {
+            let x = m.pos[0].floor() as i32 + c.rng.range(-16, 16);
+            let z = m.pos[2].floor() as i32 + c.rng.range(-16, 16);
+            let mut y = m.pos[1].floor() as i32 + c.rng.range(-8, 8);
+            let mut ok = false;
+            for _ in 0..16 {
+                if path::walkable(c.t, c.sh, [x, y, z], 3, true) {
+                    ok = true;
+                    break;
+                }
+                y -= 1;
+            }
+            if ok {
+                let from = m.pos;
+                m.pos = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
+                m.vel = [0.0; 3];
+                m.ai.path.clear();
+                m.ai.goal = None;
+                m.sent_pos = [f32::MAX; 3]; // 次に必ず送る
+                c.actions.push(Action::Teleported { mob: m.rid, from });
+                break;
+            }
+        }
+    }
+}
+
+/// エンダーマンが持てるブロック（BDS の enderman.json の behavior.take_block の blocks）
+pub fn ender_holdable(sh: &Shared, rid: u32) -> bool {
+    if rid == sh.air {
+        return false;
+    }
+    let n = crate::game::blocks::state::short(&sh.blocks, rid);
+    matches!(
+        n,
+        "dirt" | "grass_block" | "podzol" | "coarse_dirt" | "mycelium" | "dirt_with_roots" | "moss_block" | "pale_moss_block" | "muddy_mangrove_roots" | "mud" | "sand"
+            | "red_sand" | "gravel" | "brown_mushroom" | "red_mushroom" | "tnt" | "cactus" | "cactus_flower" | "clay" | "pumpkin" | "carved_pumpkin" | "melon_block"
+            | "crimson_fungus" | "crimson_nylium" | "crimson_roots" | "warped_fungus" | "warped_nylium" | "warped_roots" | "dandelion" | "open_eyeblossom"
+            | "closed_eyeblossom" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "red_tulip" | "orange_tulip" | "white_tulip" | "pink_tulip" | "oxeye_daisy"
+            | "cornflower" | "lily_of_the_valley" | "wither_rose" | "torchflower" | "golden_dandelion"
+    )
+}
+
+pub(super) fn chase_and_hit(m: &mut Mob, c: &mut Ctx, p: &PlayerView) {
+    let d = m.def();
+    m.ai.look_at = Some(p.eye);
+    let reach = d.width / 2.0 + 0.3 + 1.0;
+    let h = hdist2(m.pos, p.feet).sqrt();
+    let vy = p.feet[1] - m.pos[1];
+    if h <= reach && vy > -1.5 && vy < d.height.max(1.5) {
+        if m.ai.attack_cd == 0 && d.attack > 0.0 {
+            m.ai.attack_cd = d.melee_cd;
+            c.actions.push(Action::Melee { mob: m.rid, target: p.id, dmg: d.attack });
+            // melee_box_attack の on_attack（独自モブ。攻撃の絵を出す property を数え上げるものなど）
+            if let Some(e) = &d.on_attack {
+                m.pending.push(e.clone());
+            }
+        }
+        m.ai.goal = None;
+        m.ai.path.clear();
+        return;
+    }
+    // クモは 2〜4 ブロックで飛びかかる
+    if d.brain == Brain::Spider && m.on_ground && h < 4.0 && h > 2.0 && c.rng.next() % 10 == 0 {
+        let (dx, dz) = ((p.feet[0] - m.pos[0]) / h, (p.feet[2] - m.pos[2]) / h);
+        m.vel = [dx * 0.4, 0.4, dz * 0.4];
+    }
+    let speed = if d.brain == Brain::Enderman { d.angry_speed / d.speed.max(0.01) } else { d.melee_speed };
+    go_to(m, c, p.feet, speed);
+}
+
+/// ランダムに歩き回る（BDS の random_stroll: 止まっている間 1 tick に 1/120 で、横 10・縦 7 の中から選ぶ。Java の RandomStrollGoal と同じ）。
+pub(super) fn wander(m: &mut Mob, c: &mut Ctx, speed: f32) {
+    if m.ai.goal.is_some() || m.ai.next_think > m.age {
+        return;
+    }
+    if c.rng.next() % 120 != 0 {
+        return;
+    }
+    if let Some(pt) = random_spot(m, c, 10, 7) {
+        go_to(m, c, pt, speed);
+    }
+}
+
+/// 離れる（Java の DefaultRandomPos.getPosAway: 相手から遠くなる所を 10 回の中から選ぶ）。
+pub(super) fn flee(m: &mut Mob, c: &mut Ctx, from: [f32; 3], speed: f32) {
+    if let Some((g, _)) = m.ai.goal {
+        if dist2(g, from) > dist2(m.pos, from) && hdist2(g, m.pos) > 1.0 {
+            m.ai.goal = Some((g, speed));
+            return;
+        }
+    }
+    let here = hdist2(m.pos, from);
+    let mut best: Option<([f32; 3], f32)> = None;
+    for _ in 0..4 {
+        if let Some(pt) = random_spot(m, c, 16, 7) {
+            let d = hdist2(pt, from);
+            if d > here && best.is_none_or(|b| d > b.1) {
+                best = Some((pt, d));
+            }
+        }
+    }
+    match best {
+        Some((pt, _)) => go_to(m, c, pt, speed),
+        None => {
+            // 選べなければ相手と反対へまっすぐ
+            let (dx, dz) = (m.pos[0] - from[0], m.pos[2] - from[2]);
+            let l = (dx * dx + dz * dz).sqrt().max(0.01);
+            go_to(m, c, [m.pos[0] + dx / l * 6.0, m.pos[1], m.pos[2] + dz / l * 6.0], speed);
+        }
+    }
+}
+
+/// 行き先の候補（Java の LandRandomPos: 10 回選び、固い所なら上へ出し、下が立てる所だけ。動物は草の上を好む）。
+pub(super) fn random_spot(m: &Mob, c: &mut Ctx, r: i32, ry: i32) -> Option<[f32; 3]> {
+    let d = m.def();
+    if d.flies {
+        // 飛ぶもの: 空いている所ならどこでも（高さは ±3）
+        for _ in 0..4 {
+            let p = [m.pos[0].floor() as i32 + c.rng.range(-r, r), m.pos[1].floor() as i32 + c.rng.range(-3, 3), m.pos[2].floor() as i32 + c.rng.range(-r, r)];
+            if c.t.boxes(c.sh, p).is_empty() {
+                return Some([p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5]);
+            }
+        }
+        return None;
+    }
+    let tall = (d.height.ceil() as i32).clamp(1, 3);
+    let animal = d.brain == Brain::Animal;
+    let mut best: Option<([i32; 3], i32)> = None;
+    for _ in 0..10 {
+        let x = m.pos[0].floor() as i32 + c.rng.range(-r, r);
+        let z = m.pos[2].floor() as i32 + c.rng.range(-r, r);
+        let mut y = m.pos[1].floor() as i32 + c.rng.range(-ry, ry);
+        // 固い所なら上へ出す（8 段まで）
+        let mut n = 0;
+        while !c.t.passable(c.sh, [x, y, z]) && n < 8 {
+            y += 1;
+            n += 1;
+        }
+        if !path::walkable(c.t, c.sh, [x, y, z], tall, true) || c.t.is_water(c.sh, [x, y, z]) {
+            continue;
+        }
+        // 柵の上は選ばない
+        if c.t.boxes(c.sh, [x, y - 1, z]).iter().any(|b| b[4] > 1.0) {
+            continue;
+        }
+        let score = if animal && c.sh.blocks.by_hash(c.t.block(c.sh, [x, y - 1, z])).is_some_and(|b| b.name == "minecraft:grass_block") { 10 } else { 0 };
+        if best.is_none_or(|b| score > b.1) {
+            best = Some(([x, y, z], score));
+        }
+    }
+    best.map(|(p, _)| [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5])
+}
+
+/// 道の点に「着いた」とみなす横のずれ（Java の maxDistanceToWaypoint）
+fn waypoint_reach(width: f32) -> f32 {
+    if width > 0.75 { width / 2.0 } else { 0.75 - width / 2.0 }
+}
+
+/// そこへ向かう（道を探す）。追いかけている時は 4〜10 tick ごと（遠いと延ばす）に道を探し直す（Java の MeleeAttackGoal）。
+pub(super) fn go_to(m: &mut Mob, c: &mut Ctx, to: [f32; 3], speed: f32) {
+    let d = m.def();
+    let goal_b = [to[0].floor() as i32, (to[1] + 0.01).floor() as i32, to[2].floor() as i32];
+    m.ai.goal = Some((to, speed));
+    if d.flies {
+        // 飛ぶもの: 道を探さずまっすぐ
+        m.ai.path.clear();
+        return;
+    }
+    let chasing = m.ai.target.is_some();
+    // 追いかけている時、近くて同じ高さならまっすぐ（相手にぶつかる）
+    if chasing && hdist2(m.pos, to) < 4.0 && (to[1] - m.pos[1]).abs() < 1.0 {
+        m.ai.path.clear();
+        m.ai.path_goal = None;
+        return;
+    }
+    let need = match m.ai.path_goal {
+        None => true,
+        Some(g) if g == goal_b => chasing && m.ai.path.is_empty() && m.age >= m.ai.path_at + 20,
+        Some(_) if chasing => {
+            let d2 = dist2(m.pos, to);
+            let wait = 4 + (m.rid % 7) + if d2 > 32.0 * 32.0 { 10 } else if d2 > 16.0 * 16.0 { 5 } else { 0 };
+            m.age >= m.ai.path_at + wait
+        }
+        // 動く相手（親・恋の相手・ゴーレムの見回り）は 10 tick ごと
+        Some(_) => m.ai.path.is_empty() || m.age >= m.ai.path_at + 10,
+    };
+    if need && *c.path_budget > 0 {
+        *c.path_budget -= 1;
+        let mut start = [m.pos[0].floor() as i32, (m.pos[1] + 0.01).floor() as i32, m.pos[2].floor() as i32];
+        // 水面に浮いている（足が水のブロックの上）: 水のブロックから探す（空の所からは道が作れず、岸へ向かえなかった）
+        if !c.t.is_water(c.sh, start) && c.t.is_water(c.sh, [start[0], start[1] - 1, start[2]]) {
+            start[1] -= 1;
+        }
+        // 村人は木の扉を通る道も探す（通る前に vdoor.rs が開ける）
+        // 水を嫌うモブも、水の中にいる間は水の中を通って岸へ向かう（Java は陸のモブにも水の費用 8 で道を作る）
+        let avoid = d.avoid_water && m.ai.target.is_none() && !c.t.is_water(c.sh, start);
+        // 調べる数: Java は follow_range×16。重くならないよう 64〜400
+        let max_nodes = ((d.follow.min(32.0) * 16.0) as usize).clamp(64, 400);
+        // 行動パックのモブは navigation の値で（扉を開ける・日向・水面・溶岩・避けるブロック）。壊すのは door_break.rs
+        let nav = d.bpx.as_deref().and_then(|x| x.navx);
+        let doors = m.vl.is_some() || nav.is_some_and(|n| n.can_open_doors) || (chasing || m.ai.x.prey.is_some()) && super::door_break::can_break(m, c.sh).is_some();
+        let opts = nav.map(|n| path::Opts::of(&n, c.sky >= 12 && n.avoid_sun));
+        let nodes = path::with_opts(opts, || path::with_doors(doors, || path::find_nodes(c.t, c.sh, start, goal_b, d.height.ceil().clamp(1.0, 3.0) as i32, avoid, max_nodes)));
+        m.ai.path = nodes.iter().map(|n| n.p).collect();
+        m.ai.path_nocut = nodes.iter().map(|n| n.nocut).collect();
+        m.ai.path_goal = Some(goal_b);
+        m.ai.path_at = m.age;
+        m.ai.stuck_at = m.age;
+        m.ai.stuck_pos = m.pos;
+    }
+}
+
+/// 次の次の点へ向かってよいか（Java の PathNavigation.shouldTargetNextNodeInDirection）
+fn target_next_in_direction(pos: [f32; 3], next: [i32; 3], after: [i32; 3]) -> bool {
+    let n = [next[0] as f32 + 0.5, next[1] as f32, next[2] as f32 + 0.5];
+    let a = [after[0] as f32 + 0.5, after[1] as f32, after[2] as f32 + 0.5];
+    if dist2(pos, n) >= 4.0 {
+        return false;
+    }
+    let v1 = [n[0] - pos[0], n[1] - pos[1], n[2] - pos[2]];
+    let v2 = [a[0] - pos[0], a[1] - pos[1], a[2] - pos[2]];
+    let (d1, d2) = (v1.iter().map(|x| x * x).sum::<f32>(), v2.iter().map(|x| x * x).sum::<f32>());
+    if !(d2 < d1) && !(d1 < 0.5) {
+        return false;
+    }
+    let (l1, l2) = (d1.sqrt().max(1e-4), d2.sqrt().max(1e-4));
+    (v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]) / (l1 * l2) < 0.0
+}
+
+/// 向きを target へ最大 max 度だけ回す（Java の MoveControl.rotlerp）
+pub(super) fn rotlerp(from: f32, to: f32, max: f32) -> f32 {
+    let mut d = (to - from) % 360.0;
+    if d >= 180.0 {
+        d -= 360.0;
+    }
+    if d < -180.0 {
+        d += 360.0;
+    }
+    let r = from + d.clamp(-max, max);
+    if r < -180.0 { r + 360.0 } else if r >= 180.0 { r - 360.0 } else { r }
+}
+
+/// 歩く（Java の PathNavigation.followThePath + MoveControl）:
+/// 道の点に着いたら次へ（着いたとみなす幅は体の幅から・通り過ぎたら角を切る）、向きを 1 tick に 90 度まで回し、
+/// 向いた方へ加速する（地面 0.98×s²・空中と水中 0.98×s×0.02。s = 速さ×倍率）。次の点が高ければ跳ぶ。
+pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
+    let d = m.def();
+    if m.ai.stun > 0 {
+        return;
+    }
+    let Some((goal, mult)) = m.ai.goal else { return };
+    let reach = waypoint_reach(d.width);
+    // クモ（Java の WallClimberNavigation）: 道が行き先まで届かなくても、道の終わりから行き先へまっすぐ向かい、壁は登る
+    let climber = d.brain == Brain::Spider && m.ai.target.is_none() && !((m.pos[0] - goal[0]).abs() < reach && (m.pos[2] - goal[2]).abs() < reach && (m.pos[1] - goal[1]).abs() < 1.0);
+    // 道の次の点（1 tick に 1 つまで進める）
+    if let Some(&w) = m.ai.path.first() {
+        let wp = [w[0] as f32 + 0.5, w[1] as f32, w[2] as f32 + 0.5];
+        let at = (m.pos[0] - wp[0]).abs() < reach && (m.pos[2] - wp[2]).abs() < reach && (m.pos[1] - wp[1]).abs() < 1.0;
+        let nocut = m.ai.path_nocut.len() == m.ai.path.len() && m.ai.path_nocut[0];
+        let cut = !nocut && m.ai.path.len() >= 2 && target_next_in_direction(m.pos, w, m.ai.path[1]);
+        if at || cut {
+            m.ai.path.remove(0);
+            if m.ai.path_nocut.len() == m.ai.path.len() + 1 {
+                m.ai.path_nocut.remove(0);
+            }
+            if m.ai.path.is_empty() && m.ai.target.is_none() && !climber {
+                // 道の終わり: 着いた（Java は道を歩き終えると止まる）
+                m.ai.goal = None;
+                m.ai.path_goal = None;
+                return;
+            }
+        }
+    } else if !d.flies && m.ai.target.is_none() {
+        let goal_b = [goal[0].floor() as i32, (goal[1] + 0.01).floor() as i32, goal[2].floor() as i32];
+        if m.ai.path_goal != Some(goal_b) {
+            // まだ道を探していない行き先（life.rs などが goal だけ決めたもの）: 探す
+            go_to(m, c, goal, mult);
+        }
+        if m.ai.path.is_empty() && m.ai.path_goal == Some(goal_b) && !climber {
+            // 探したが道が無い（届かない・もう着いている）: やめる
+            m.ai.goal = None;
+            m.ai.path_goal = None;
+            return;
+        }
+    }
+    // 詰まり（100 tick で s²×25 も動けていない）: やめる。追いかけている時は道を探し直す
+    if m.age >= m.ai.stuck_at + 100 {
+        let s = d.speed * mult;
+        let need = (s * s * 25.0).max(0.1);
+        let moved2 = hdist2(m.pos, m.ai.stuck_pos);
+        m.ai.stuck_at = m.age;
+        m.ai.stuck_pos = m.pos;
+        if moved2 < need * need && !d.flies {
+            m.ai.path.clear();
+            m.ai.path_nocut.clear();
+            m.ai.path_goal = None;
+            if m.ai.target.is_none() {
+                m.ai.goal = None;
+                return;
+            }
+        }
+    }
+    let next = match m.ai.path.first() {
+        Some(w) => [w[0] as f32 + 0.5, w[1] as f32, w[2] as f32 + 0.5],
+        None => goal,
+    };
+    let (dx, dz) = (next[0] - m.pos[0], next[2] - m.pos[2]);
+    let l = (dx * dx + dz * dz).sqrt();
+    if d.flies {
+        // 飛ぶもの: 上下もまっすぐ向かう
+        let dy = next[1] + 0.5 - m.pos[1];
+        let l3 = (l * l + dy * dy).sqrt();
+        if l3 < 0.3 {
+            m.ai.goal = None;
+            return;
+        }
+        let s = d.speed * mult * (m.effects.movement() / 0.1);
+        let v = (1.2 * 0.98 * s * s).max(0.02);
+        m.vel = [dx / l3 * v, dy / l3 * v, dz / l3 * v];
+        if l > 0.01 {
+            m.yaw = (-dx.atan2(dz)).to_degrees();
+        }
+        let _ = (c, water);
+        return;
+    }
+    if m.ai.path.is_empty() && m.ai.target.is_none() && (dx.abs() < reach && dz.abs() < reach) {
+        // まっすぐ向かう行き先（道なし）に着いた
+        m.ai.goal = None;
+        return;
+    }
+    if l < 1e-3 {
+        return;
+    }
+    // 向きを回す（1 tick に 90 度まで）→ 向いた方へ進む
+    m.yaw = rotlerp(m.yaw, (-dx.atan2(dz)).to_degrees(), 90.0);
+    let (fx, fz) = (-m.yaw.to_radians().sin(), m.yaw.to_radians().cos());
+    let s = d.speed * mult * (m.effects.movement() / 0.1);
+    let mut a = if m.on_ground && !water { 0.98 * s * s } else { 0.98 * s * 0.02 };
+    // 滑る地面では歩く力が弱い（Java: 0.546³ / 摩擦³）
+    if m.on_ground && m.slip > 0.0 {
+        a *= (0.546 / m.slip).powi(3);
+    }
+    m.vel[0] += fx * a;
+    m.vel[2] += fz * a;
+    if water && c.t.is_water(c.sh, [m.pos[0].floor() as i32, (m.pos[1] + 0.6).floor() as i32, m.pos[2].floor() as i32]) {
+        m.vel[1] = m.vel[1].max(0.04);
+    }
+    // 次の点が高く、すぐ近くなら跳ぶ（Java: 高さの差 > 段差 0.6・横の距離² < max(1, 幅)）
+    let dy = next[1] - m.pos[1];
+    if dy > 0.6 && dx * dx + dz * dz < d.width.max(1.0) && m.on_ground && m.ai.jump_cd == 0 {
+        m.vel[1] = 0.42;
+        m.ai.jump_cd = 10;
+    }
+}

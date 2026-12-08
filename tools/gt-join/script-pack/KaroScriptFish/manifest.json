@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptFish",
+    "description": "karo-server の karo だけの釣りイベントの試験用（gt-join fishev: karo.beforeEvents.fishCatch の取消・書き換え、fishCast・fishBite）",
+    "uuid": "ba90ae87-70e6-4bd6-82ee-b36d526cdbe7",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "fc27977a-d7f7-4c3f-8539-a9c58c3126c5", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

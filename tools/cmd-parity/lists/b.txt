@@ -1,0 +1,201 @@
+gamerule sendcommandfeedback true
+gamemode creative @s
+tp @s 0 150 0
+scoreboard objectives add e1 dummy
+# execute
+execute as @s run say x
+execute as @s at @s run tp @s ~ ~ ~
+execute positioned 0 150 0 run testforblock ~ ~ ~ air
+execute if entity @s run say ok
+execute unless entity @s run say ng
+execute if entity @e[type=nosuch] run say ok
+execute if block 0 150 0 air run say air
+execute if block 0 150 0 stone run say stone
+execute if blocks 0 150 0 0 150 0 1 150 1 all run say same
+execute if score @s e1 matches 0 run say m
+execute store result score @s e1 run testfor @s
+execute if score @s e1 matches 1 run say stored
+execute store success score @s e1 run testfor @e[type=cow]
+execute as @s run execute as @s run say nested
+execute align xyz run tp @s ~ ~ ~
+execute anchored eyes run tp @s ^ ^ ^
+execute facing 1 150 1 run tp @s ~ ~ ~
+execute rotated 0 0 run tp @s ~ ~ ~
+execute in nether run testforblock 0 100 0 air
+execute in overworld run say ow
+execute positioned as @s run say p
+execute if entity @s
+execute unless entity @s
+execute run say plain
+execute
+execute nosuch run say x
+execute as nosuchplayer run say x
+execute if score @s e1 = @s e1 run say eq
+execute if score @s nosuchobj matches 1 run say x
+execute if block ~ ~-1 ~ air
+execute if blocks 0 150 0 0 150 0 1 150 1 masked
+# setblock / fill / clone
+setblock 0 150 0 stone
+setblock 0 150 0 stone
+setblock 0 150 0 stone replace
+setblock 0 150 0 stone keep
+setblock 0 150 0 air destroy
+setblock 0 150 0 nosuchblock
+setblock 0 150 0 oak_log ["pillar_axis"="x"]
+setblock 0 150 0 oak_log ["pillar_axis"="q"]
+setblock 0 150 0 air
+setblock 0 -70 0 stone
+setblock 0 400 0 stone
+fill 0 150 0 2 152 2 stone
+fill 0 150 0 2 152 2 stone
+fill 0 150 0 2 152 2 glass outline
+fill 0 150 0 2 152 2 air hollow
+fill 0 150 0 2 152 2 dirt keep
+fill 0 150 0 2 152 2 stone replace dirt
+fill 0 150 0 2 152 2 stone replace nosuch
+fill 0 150 0 2 152 2 air destroy
+fill 0 150 0 100 200 100 stone
+fill 0 150 0 2 152 2 air
+setblock 0 150 0 gold_block
+clone 0 150 0 0 150 0 5 150 5
+clone 0 150 0 0 150 0 5 150 5
+clone 0 150 0 0 150 0 0 150 0
+clone 0 150 0 0 150 0 0 150 0 replace force
+clone 0 150 0 0 150 0 5 150 5 masked move
+clone 0 150 0 0 150 0 6 150 6 filtered normal gold_block
+testforblock 0 150 0 air
+testforblock 5 150 5 gold_block
+testforblocks 0 150 0 0 150 0 5 150 5
+fill 0 150 0 6 150 6 air
+# summon kill damage
+summon cow 3 150 3
+summon cow 3 150 3 0 0 minecraft:entity_spawned "Bessie"
+summon nosuch 3 150 3
+summon cow ~ ~ ~ 90 0
+kill @e[type=cow]
+kill @e[type=cow]
+summon zombie 3 150 3
+damage @e[type=zombie] 1
+damage @e[type=zombie] 1 fire
+damage @e[type=zombie] 1 entity_attack entity @s
+damage @e[type=zombie] -1
+damage @e[type=zombie] 1 nosuch
+kill @e[type=zombie]
+kill @s
+@sleep 1500
+# enchant replaceitem
+give @s diamond_sword
+replaceitem entity @s slot.weapon.mainhand 0 diamond_sword
+enchant @s sharpness 1
+enchant @s sharpness 10
+enchant @s protection 1
+enchant @s nosuch 1
+enchant @s sharpness
+replaceitem entity @s slot.hotbar 1 apple 5
+replaceitem entity @s slot.hotbar 1 keep apple 5
+replaceitem entity @s slot.hotbar 9 apple
+replaceitem entity @s slot.armor.head 0 diamond_helmet
+replaceitem entity @s slot.inventory 0 stone 64
+replaceitem block 0 150 0 slot.container 0 stone
+clear @s
+# tickingarea
+tickingarea add 0 0 0 16 0 16 ta1
+tickingarea add 0 0 0 16 0 16 ta1
+tickingarea add circle 100 0 100 2 ta2
+tickingarea add circle 100 0 100 5 ta3
+tickingarea list
+tickingarea list all-dimensions
+tickingarea remove ta1
+tickingarea remove ta1
+tickingarea remove 100 0 100
+tickingarea preload 0 0 0 true
+tickingarea remove_all
+tickingarea remove_all
+tickingarea list
+# function / schedule / scriptevent / reload
+function nosuch
+function
+schedule on_area_loaded add 0 0 0 0 0 0 nosuch
+schedule delay add nosuch 10
+scriptevent karo:test hello
+scriptevent minecraft:x hi
+scriptevent nons hi
+reload
+# 音・画面
+playsound random.click @s
+playsound random.click @s ~ ~ ~ 1 1 0
+playsound random.click nosuchplayer
+stopsound @s
+stopsound @s random.click
+particle minecraft:heart_particle ~ ~ ~
+particle nosuch ~ ~ ~
+music play record.cat
+music queue record.cat
+music stop 1
+music volume 0.5
+fog @s push minecraft:fog_default f1
+fog @s pop f1
+fog @s pop f1
+fog @s remove f1
+camera @s clear
+camera @s fade time 1 1 1 color 0 0 0
+camera @s set minecraft:free pos 0 160 0
+camera @s set nosuch
+camera @s clear
+camerashake add @s 0.5 1 positional
+camerashake stop @s
+hud @s hide all
+hud @s reset all
+inputpermission query @s camera
+inputpermission set @s camera disabled
+inputpermission query @s camera
+inputpermission set @s camera enabled
+inputpermission set @s movement disabled
+inputpermission set @s movement enabled
+# その他
+spreadplayers 0 0 1 10 @s
+spreadplayers 0 0 1 10 @e[type=nosuch]
+locate biome plains
+locate structure nosuch
+ride @s start_riding @s
+ride @s stop_riding
+ride @s evict_riders
+ride @s summon_rider cow
+ride @s summon_ride cow
+kill @e[type=cow]
+loot spawn 0 150 0 loot "entities/cow"
+loot give @s loot "entities/cow"
+loot give @s loot "nosuch"
+loot give @s kill @e[type=nosuch]
+structure save s1 0 150 0 2 152 2
+structure load s1 10 150 10
+structure load nosuch 10 150 10
+structure delete s1
+structure delete s1
+dialogue open @s @s
+transfer
+mobevent minecraft:pillager_patrols_event
+mobevent minecraft:pillager_patrols_event false
+mobevent minecraft:pillager_patrols_event
+mobevent nosuch
+daylock true
+daylock false
+alwaysday
+recipe give @s *
+recipe take @s *
+permission list
+setmaxplayers 20
+setmaxplayers 10
+gamerule showcoordinates true
+gamerule showcoordinates
+toggledownfall
+weather query
+time set noon
+time query daytime
+event entity @s minecraft:nosuch
+event entity @e[type=nosuch] x
+summon armor_stand 0 150 0
+playanimation @e[type=armor_stand] animation.player.attack.positions
+kill @e[type=armor_stand]
+aimassist @s clear
+controlscheme @s clear

@@ -1,0 +1,3 @@
+{"format_version":"1.21.0","minecraft:entity":{"description":{"identifier":"t:pot","is_spawnable":true,"is_summonable":true,
+  "properties":{"t:n":{"type":"int","range":[0,10],"default":0,"client_sync":true},"t:f":{"type":"float","range":[0.0,1.0],"default":0.5,"client_sync":true},"t:hid":{"type":"bool","default":false,"client_sync":false}}},
+ "components":{"minecraft:health":{"value":200,"max":200},"minecraft:collision_box":{"width":0.8,"height":1.8},"minecraft:physics":{},"minecraft:persistent":{},"minecraft:type_family":{"family":["pot","mob"]}}}}

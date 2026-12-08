@@ -1,0 +1,15 @@
+{
+  "format_version": "1.21.100",
+  "minecraft:processor_list": {
+    "description": { "identifier": "kt:proc" },
+    "processors": [
+      { "processor_type": "minecraft:block_ignore", "blocks": ["minecraft:glass"] },
+      {
+        "processor_type": "minecraft:rule",
+        "rules": [
+          { "input_predicate": { "predicate_type": "minecraft:block_match", "block": "minecraft:stone_bricks" }, "output_state": { "name": "minecraft:mossy_stone_bricks" } }
+        ]
+      }
+    ]
+  }
+}

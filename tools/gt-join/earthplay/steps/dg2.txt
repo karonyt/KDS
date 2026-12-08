@@ -1,0 +1,5 @@
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /fill -6 50 15010 4 50 15022 stone
+sleep 280
+look

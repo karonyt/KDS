@@ -1,0 +1,175 @@
+# 準備
+gamerule sendcommandfeedback true
+tp @s 0 150 0
+gamemode creative @s
+# scoreboard
+scoreboard objectives add k1 dummy
+scoreboard objectives add k1 dummy
+scoreboard objectives add k2 dummy "表示名"
+scoreboard objectives add k3 nosuch
+scoreboard objectives add k4
+scoreboard objectives list
+scoreboard players set @s k1 5
+scoreboard players add @s k1 3
+scoreboard players remove @s k1 1
+scoreboard players list @s
+scoreboard players list
+scoreboard players get @s k1
+scoreboard players get @s k2
+scoreboard players test @s k1 0 10
+scoreboard players test @s k1 20 30
+scoreboard players test @s k1 *
+scoreboard players set fake k1 10
+scoreboard players operation @s k1 += fake k1
+scoreboard players operation @s k1 %= fake k1
+scoreboard players operation @s k1 /= fake k1
+scoreboard players operation @s k1 >< fake k1
+scoreboard players operation @s k1 < fake k1
+scoreboard players operation @s k1 = fake k1
+scoreboard players operation @s k1 ?= fake k1
+scoreboard players random @s k1 1 6
+scoreboard players random @s k1 6 1
+scoreboard players reset fake k1
+scoreboard players reset fake
+scoreboard players reset @s k9
+scoreboard players set @s k9 1
+scoreboard objectives setdisplay sidebar k1
+scoreboard objectives setdisplay sidebar k1 ascending
+scoreboard objectives setdisplay list k1
+scoreboard objectives setdisplay belowname k1
+scoreboard objectives setdisplay sidebar
+scoreboard objectives setdisplay sidebar nosuch
+scoreboard objectives remove k2
+scoreboard objectives remove k2
+scoreboard players set @s k1 2147483647
+scoreboard players add @s k1 1
+scoreboard players get @s k1
+scoreboard players set "a b" k1 3
+scoreboard players list "a b"
+scoreboard players set @e[type=nosuch] k1 1
+# tag
+tag @s add t1
+tag @s add t1
+tag @s list
+tag @s remove t1
+tag @s remove t1
+tag @s list
+tag @e[type=nosuch] add t2
+tag @s add "a b"
+tag @s list
+# tp
+tp 1 150 1
+tp @s 2 150 2
+tp @s ~1 ~ ~
+tp @s ^ ^ ^1
+tp @s 0 150 0 90 0
+tp @s 0 150 0 facing 5 150 5
+tp @s 0 150 0 true
+tp @s 0 150 0 facing @s
+teleport @s @s
+tp @e[type=nosuch] 0 150 0
+tp nosuchplayer 0 150 0
+tp @s 0 99999999 0
+tp @s 30000001 150 0
+tp @s 0 150 0
+# give / clear
+give @s diamond
+give @s diamond 64
+give @s diamond 65
+give @s diamond 32767
+give @s nosuch_item
+give @s stone 1 0
+give @s wool 1 3
+give @s diamond_sword 1 0 {"minecraft:can_destroy":{"blocks":["stone"]}}
+give @s diamond_sword 1 0 {"bad json"
+clear @s diamond 0 10
+clear @s diamond
+clear @s diamond
+clear @s nosuch_item
+clear @s stone -1 0
+clear @s
+clear @s
+clear
+# effect
+effect @s speed
+effect @s speed 10
+effect @s speed 10 1
+effect @s speed 10 1 true
+effect @s speed infinite 1
+effect @s nosuch 10
+effect @s speed 1000001
+effect @s speed 10 256
+effect @s clear
+effect @s clear
+effect @s clear speed
+effect @s instant_health 1 0
+effect @e[type=nosuch] speed
+# 運営系
+op Cmd
+deop Cmd
+op nosuchplayer
+op Cmd
+kick nosuchplayer
+allowlist list
+allowlist add nosuch1
+allowlist add nosuch1
+allowlist remove nosuch1
+allowlist remove nosuch1
+whitelist list
+# time weather difficulty
+time set day
+time set 1000
+time add 100
+time query daytime
+time query gametime
+time query day
+weather clear
+weather rain 100
+weather query
+weather thunder
+weather clear
+difficulty easy
+difficulty 2
+difficulty nosuch
+difficulty normal
+# gamerule
+gamerule
+gamerule keepinventory
+gamerule keepinventory true
+gamerule keepinventory false
+gamerule randomtickspeed 3
+gamerule randomtickspeed abc
+gamerule nosuchrule true
+gamerule spawnradius 5
+gamerule doDaylightCycle true
+# その他
+say hello
+me waves
+tell @s hi
+w @s hi
+msg @s hi
+tellraw @s {"rawtext":[{"text":"raw"}]}
+tellraw @s {"rawtext":[{"translate":"commands.give.success","with":["a","1","b"]}]}
+tellraw @s bad
+title @s title hi
+title @s subtitle sub
+title @s actionbar ab
+title @s times 1 2 3
+title @s reset
+title @s clear
+titleraw @s title {"rawtext":[{"text":"rt"}]}
+list
+testfor @s
+testfor @e[type=nosuch]
+kill @e[type=nosuch]
+xp 10 @s
+xp 10L @s
+xp -5L @s
+xp -100 @s
+setworldspawn 0 150 0
+spawnpoint @s 0 150 0
+clearspawnpoint @s
+nosuchcommand
+help
+locate structure village
+seed

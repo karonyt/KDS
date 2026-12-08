@@ -1,0 +1,35 @@
+# gt-join の KARO_HOLD_INIT_MAP 用（gophertunnel v1.63.0 の写しに当てる）。当て方: 写しを作り patch -p1、go.mod の写しに replace を足して go build -modfile=…（main.go の KARO_HOLD_INIT_MAP の説明）
+--- a/minecraft/conn.go	2026-12-06 12:37:35.478971051 +0900
++++ b/minecraft/conn.go	2026-12-08 12:56:25.279980716 +0900
+@@ -9,6 +9,7 @@
+ 	"encoding/base64"
+ 	"errors"
+ 	"fmt"
++	"os"
+ 	"io"
+ 	"log/slog"
+ 	"net"
+@@ -1568,6 +1569,23 @@
+ 		conn.waitingForSpawn.Store(false)
+ 		conn.gameDataReceived.Store(false)
+ 
++		// karo の試験用（agent-jfx の写しだけ）: KARO_HOLD_INIT_MAP=番号 なら、実機の読み込み画面と同じく
++		// 初期化を送る前に MapInfoRequest を送り、3 秒待ってから SetLocalPlayerAsInitialised を送る
++		if v := os.Getenv("KARO_HOLD_INIT_MAP"); v != "" {
++			var id int64
++			fmt.Sscanf(v, "%d", &id)
++			conn.loggedIn = true // Dial はこれで返る（spawn は下で 3 秒後に閉じる）
++			go func() {
++				_ = conn.WritePacket(&packet.MapInfoRequest{MapID: id})
++				_ = conn.Flush()
++				fmt.Printf("[hold] 初期化の前に地図 %d を頼んだ\n", id)
++				time.Sleep(3 * time.Second)
++				fmt.Printf("[hold] 初期化を送る\n")
++				close(conn.spawn)
++				_ = conn.WritePacket(&packet.SetLocalPlayerAsInitialised{EntityRuntimeID: conn.gameData.EntityRuntimeID})
++			}()
++			return
++		}
+ 		close(conn.spawn)
+ 		conn.loggedIn = true
+ 		_ = conn.WritePacket(&packet.SetLocalPlayerAsInitialised{EntityRuntimeID: conn.gameData.EntityRuntimeID})

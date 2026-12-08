@@ -1,0 +1,2250 @@
+//! サバイバルの体: 空腹・自然回復・ダメージ（奈落・溺れる・溶岩・火・燃える・窒息・サボテン・マグマ・甘いベリー）・
+//! 食べる・効果の働き・経験値・ゲームルール・保存。
+//! 数値は BDS の behavior_packs/entities/player.json（exhaustion_values・breathable・hurt_on_condition・experience_reward）と
+//! dragonfly の player/player.go・player/hunger.go・block/ にそろえる。
+//!
+//! 軽さ: 毎 tick やるのは入っている人ごとの軽い計算だけ。ブロックは体の周りの数個だけを、動いたときか 1 秒ごとに見る。
+
+use super::effects::{self, Effect, Effects};
+use super::players::Outbox;
+use super::session::{Event, Session, Shared, State};
+use crate::nethernet::server::ConnId;
+use crate::proto::nbt::{Compound, Value};
+use crate::proto::packets::{self as pk, input};
+use std::collections::HashMap;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+// ---- ゲームルール（読み取り用の置き場。/gamerule は別の担当が書き込む） ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RuleValue {
+    Bool(bool),
+    Int(i32),
+}
+
+/// ゲームルールの値（名前は小文字。BDS の level.dat と同じ）。
+pub struct GameRuleValues {
+    map: RwLock<HashMap<String, RuleValue>>,
+}
+
+/// 体まわりで使うゲームルールと BDS の既定値。
+pub const BODY_RULES: [(&str, RuleValue); 8] = [
+    ("keepinventory", RuleValue::Bool(false)),
+    ("naturalregeneration", RuleValue::Bool(true)),
+    ("falldamage", RuleValue::Bool(true)),
+    ("firedamage", RuleValue::Bool(true)),
+    ("drowningdamage", RuleValue::Bool(true)),
+    ("showdeathmessages", RuleValue::Bool(true)),
+    ("doimmediaterespawn", RuleValue::Bool(false)),
+    ("pvp", RuleValue::Bool(true)),
+];
+
+impl Default for GameRuleValues {
+    fn default() -> Self {
+        // BDS の全部のルールの既定値（/gamerule の一覧・sendcommandfeedback などのため）に、体の分を重ねる
+        let mut m: HashMap<String, RuleValue> = super::world_state::bds_rules().iter().map(|(k, v)| (k.to_ascii_lowercase(), *v)).collect();
+        m.extend(BODY_RULES.iter().map(|(k, v)| (k.to_string(), *v)));
+        Self { map: RwLock::new(m) }
+    }
+}
+
+impl GameRuleValues {
+    pub fn get(&self, name: &str) -> Option<RuleValue> {
+        self.map.read().ok()?.get(&name.to_ascii_lowercase()).copied()
+    }
+    pub fn bool(&self, name: &str) -> bool {
+        match self.get(name) {
+            Some(RuleValue::Bool(b)) => b,
+            Some(RuleValue::Int(i)) => i != 0,
+            None => BODY_RULES.iter().find(|(k, _)| *k == name).is_some_and(|(_, v)| *v == RuleValue::Bool(true)),
+        }
+    }
+    pub fn set(&self, name: &str, v: RuleValue) {
+        if let Ok(mut m) = self.map.write() {
+            m.insert(name.to_ascii_lowercase(), v);
+        }
+    }
+    pub fn all(&self) -> Vec<(String, RuleValue)> {
+        let mut v: Vec<_> = self.map.read().map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// level.dat の直下にあるゲームルール（小文字の名前の Byte/Int）を読む。
+    pub fn load_level_dat(&self, c: &Compound) {
+        const KNOWN: [&str; 40] = [
+            "commandblockoutput", "commandblocksenabled", "dodaylightcycle", "doentitydrops", "dofiretick", "doimmediaterespawn", "doinsomnia",
+            "dolimitedcrafting", "domobloot", "domobspawning", "dotiledrops", "doweathercycle", "drowningdamage", "falldamage", "firedamage",
+            "freezedamage", "functioncommandlimit", "keepinventory", "maxcommandchainlength", "mobgriefing", "naturalregeneration",
+            "playerssleepingpercentage", "projectilescanbreakblocks", "pvp", "randomtickspeed", "recipesunlock", "respawnblocksexplode",
+            "sendcommandfeedback", "showbordereffect", "showcoordinates", "showdaysplayed", "showdeathmessages", "showrecipemessages",
+            "showtags", "spawnradius", "tntexplodes", "tntexplosiondropdecay", "locatorbar", "playerwaypoints", "spawnMobs",
+        ];
+        let mut n = 0;
+        for k in KNOWN {
+            match c.get(k) {
+                Some(Value::Byte(b)) => self.set(k, RuleValue::Bool(*b != 0)),
+                Some(Value::Int(i)) => self.set(k, RuleValue::Int(*i)),
+                _ => continue,
+            }
+            n += 1;
+        }
+        eprintln!("ゲームルール: level.dat から {n} 個（keepinventory={} showdeathmessages={} pvp={}）", self.bool("keepinventory"), self.bool("showdeathmessages"), self.bool("pvp"));
+    }
+
+    /// StartGame に入れるゲームルール（BDS と同じく全部・BDS の名前・今の値。12/8 前は空だった）
+    pub fn start_rules(&self) -> Vec<crate::proto::packets::GameRule> {
+        let cur = self.all();
+        super::world_state::bds_rules()
+            .iter()
+            .map(|(k, d)| {
+                let v = cur.iter().find(|(c, _)| c.eq_ignore_ascii_case(k)).map(|(_, v)| *v).unwrap_or(*d);
+                crate::proto::packets::GameRule {
+                    name: k.as_str(),
+                    editable: false,
+                    value: match v {
+                        RuleValue::Bool(b) => crate::proto::packets::GameRuleValue::Bool(b),
+                        RuleValue::Int(i) => crate::proto::packets::GameRuleValue::Int(i as u32),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// GameRulesChanged（クライアントが見るもの: doimmediaterespawn・showcoordinates など全部）。
+    /// 名前は BDS の書き方（keepInventory など）で、並びも BDS の入室時と同じ。level.dat に無いものは BDS の既定値。
+    /// （前は小文字の名前で送り、その前に BDS の既定値の束を送っていたので、ロビーで BDS と違っていた。12/8）
+    pub fn packet(&self) -> Vec<u8> {
+        let mine = self.all();
+        let mut all: Vec<(String, RuleValue)> = super::world_state::bds_rules()
+            .iter()
+            .map(|(k, v)| (k.clone(), mine.iter().find(|(m, _)| m.eq_ignore_ascii_case(k)).map(|(_, x)| *x).unwrap_or(*v)))
+            .collect();
+        for (k, v) in &mine {
+            if !all.iter().any(|(a, _)| a.eq_ignore_ascii_case(k)) {
+                all.push((super::world_state::rule_canonical(k), *v));
+            }
+        }
+        pk::packet(72, |w| {
+            w.varu32(all.len() as u32);
+            for (k, v) in &all {
+                w.string(k).bool(false);
+                match v {
+                    RuleValue::Bool(b) => {
+                        w.varu32(1).bool(*b);
+                    }
+                    RuleValue::Int(i) => {
+                        w.varu32(2).u32(*i as u32);
+                    }
+                }
+            }
+        })
+    }
+}
+
+// ---- 起動時に作る表 ----
+
+/// 体が触れると何か起きるブロック。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// 水（liquid_depth）
+    Water(u8),
+    Lava,
+    /// 火（ダメージ）
+    Fire(f32),
+    /// 火の付いた焚き火（ダメージ）
+    Campfire(f32),
+    Cactus,
+    Magma,
+    /// 甘いベリーの茂み（growth）
+    SweetBerry(u8),
+}
+
+/// 体まわりの、起動時に一度作る表と、全体の値。
+pub struct BodyShared {
+    pub foods: super::food::Foods,
+    pub kinds: crate::game::redstone::kind::Map<u32, Kind>,
+    pub gamerules: GameRuleValues,
+    /// 今の難しさ（0 ピースフル〜3 ハード。/difficulty で変わる）
+    pub difficulty: AtomicI32,
+}
+
+impl BodyShared {
+    pub fn new(blocks: &crate::data::Blocks, tables: &super::items::Tables, difficulty: i32) -> Self {
+        let mut kinds = HashMap::new();
+        for b in &blocks.states {
+            let st = |k: &str| b.states.int(k).unwrap_or(0);
+            let k = match b.name.as_str() {
+                "minecraft:water" | "minecraft:flowing_water" => Kind::Water(st("liquid_depth") as u8),
+                "minecraft:lava" | "minecraft:flowing_lava" => Kind::Lava,
+                "minecraft:fire" => Kind::Fire(1.0),
+                "minecraft:soul_fire" => Kind::Fire(2.0),
+                "minecraft:campfire" if st("extinguished") == 0 => Kind::Campfire(1.0),
+                "minecraft:soul_campfire" if st("extinguished") == 0 => Kind::Campfire(2.0),
+                "minecraft:cactus" => Kind::Cactus,
+                "minecraft:magma" => Kind::Magma,
+                "minecraft:sweet_berry_bush" => Kind::SweetBerry(st("growth") as u8),
+                _ => continue,
+            };
+            kinds.insert(b.network_hash, k);
+        }
+        let foods = super::food::Foods::load(tables);
+        eprintln!("体: 食べ物 {}・触れると何か起きるブロックの状態 {}", foods.by_id.len(), kinds.len());
+        Self { foods, kinds: kinds.into_iter().collect(), gamerules: GameRuleValues::default(), difficulty: AtomicI32::new(difficulty) }
+    }
+    pub fn difficulty(&self) -> i32 {
+        self.difficulty.load(Ordering::Relaxed)
+    }
+}
+
+// ---- ダメージの出どころ ----
+
+#[derive(Clone, Debug)]
+pub struct Source {
+    /// 死因の翻訳キー（death.attack.*）
+    pub key: &'static str,
+    /// 防具で減る
+    pub armour: bool,
+    /// 耐性の効果・防護のエンチャントで減る
+    pub resistance: bool,
+    /// 火（火炎耐性で無効、firedamage で止まる）
+    pub fire: bool,
+    /// 殴った人
+    pub attacker: Option<String>,
+}
+
+impl Source {
+    pub const fn new(key: &'static str, armour: bool, resistance: bool, fire: bool) -> Self {
+        Self { key, armour, resistance, fire, attacker: None }
+    }
+    pub fn fall() -> Self {
+        Self::new("death.attack.fall", false, true, false)
+    }
+    pub fn void() -> Self {
+        Self::new("death.attack.outOfWorld", false, false, false)
+    }
+    pub fn player(name: &str) -> Self {
+        Self { key: "death.attack.player", armour: true, resistance: true, fire: false, attacker: Some(name.to_string()) }
+    }
+    /// ActorEvent 2（hurt）の data に入る ActorDamageCause の番号。BDS 1.26.66 で撮ったのは 殴る 2・矢 3・火 7・ウィザー 15。ほかは番号の並びから（未確認）
+    pub fn cause(&self) -> i32 {
+        let k = self.key.strip_prefix("death.attack.").unwrap_or(self.key);
+        match k {
+            "sweetBerry" | "cactus" => 1,
+            "mob" | "player" => 2,
+            "arrow" | "thrown" | "trident" | "windCharge" | "witherSkull" | "fireball" => 3,
+            "inWall" => 4,
+            "fall" => 5,
+            "inFire" => 6,
+            "onFire" => 7,
+            "lava" => 8,
+            "drown" => 9,
+            "outOfWorld" => 12,
+            "magic" | "indirectMagic" => 14,
+            "wither" => 15,
+            "starve" => 16,
+            "anvil" => 17,
+            "thorns" => 18,
+            "fallingBlock" => 19,
+            "flyIntoWall" => 21,
+            "magma" => 22,
+            "fireworks" => 23,
+            "lightningBolt" => 24,
+            "freeze" => 27,
+            "stalactite" => 28,
+            "stalagmite" => 29,
+            "sonicBoom" => 31,
+            _ if k.starts_with("explosion") => 11,
+            _ => 0,
+        }
+    }
+    /// 飛び道具（矢・投げた物・トライデント・花火）。飛び道具耐性が効く
+    pub fn projectile(&self) -> bool {
+        matches!(self.key, "death.attack.arrow" | "death.attack.thrown" | "death.attack.trident" | "death.attack.fireworks")
+    }
+}
+
+/// 死んだときの知らせ（Event::Died で全体へ）。
+pub struct Death {
+    pub key: &'static str,
+    pub killer: Option<String>,
+    pub drops: Vec<super::items::Stack>,
+    pub xp: i32,
+    pub pos: [f32; 3],
+    /// 死んだときに起きる効果（風の力・機織り・滲み出し。mobs/effect_fx.rs）
+    pub fx: Vec<(i32, i32)>,
+}
+
+// ---- 体の状態 ----
+
+pub struct Body {
+    /// エンチャントテーブルの種（エンチャントするたびに変わる）
+    pub enchant_seed: u32,
+    pub food: i32,
+    pub saturation: f32,
+    pub exhaustion: f32,
+    food_tick: u32,
+    /// 空気（tick。最大 300 = 15 秒）
+    pub air: i32,
+    pub max_air: i32,
+    /// 燃えている残り tick
+    pub fire_ticks: i32,
+    /// エンダーパールを次に投げられる時（age）
+    pub pearl_ready: u64,
+    /// 釣り竿を次に使える時（age。同じクリックが 2 通りで来ても 1 回だけ）
+    pub rod_ready: u64,
+    /// 額縁の物を叩き落とした（位置, age）。すぐあとの「壊す」で額縁ごと壊さない
+    pub frame_pop: Option<([i32; 3], u64)>,
+    pub effects: Effects,
+    pub absorption: f32,
+    /// 経験値の合計
+    pub xp_total: i32,
+    /// この体の tick（無敵時間・食べる時間に使う）
+    pub age: u64,
+    immune_until: u64,
+    last_damage: f32,
+    /// 最後の傷の原因（ActorEvent 2 の data。ActorDamageCause の番号）
+    pub hurt_cause: i32,
+    pub sprinting: bool,
+    pub sneaking: bool,
+    /// 盾で守っている（しゃがんで盾を持つ）
+    pub blocking: bool,
+    /// スペクテイター（重力・当たり判定なし）
+    pub spectator: bool,
+    /// 壊している途中（位置・始めた tick・要る tick）。長押しで続けて壊すとき、クライアントは「壊した」を送らないのでサーバーが壊す
+    pub breaking: Option<([i32; 3], u64, u64)>,
+    /// 盾を使えるようになる時（age。斧で殴られると 5 秒）
+    pub shield_ready: u64,
+    pub swimming: bool,
+    pub flying: bool,
+    pub gliding: bool,
+    /// エリトラで飛んでいる tick（20 tick ごとに耐久を 1 減らす）
+    glide_ticks: u32,
+    /// 前の入力での横の速さ（ブロック/tick。エリトラで壁にぶつかった傷に使う）
+    last_hspeed: f32,
+    /// 激流で回っている間（age がこれより前）。回っている間は近くのモブに当たる
+    pub spin_until: u64,
+    /// この回転で当てたモブ
+    pub spin_hit: Vec<u64>,
+    /// 虫食いで出すシルバーフィッシュの数（mobs/effect_fx.rs が出す）
+    pub infest: u8,
+    /// 乗っている（乗り物の番号・席の位置・向きの固定）。mobs/ride.rs が決める
+    pub riding: Option<(u64, [f32; 3], Option<f32>)>,
+    /// 眠っているベッド（頭の側）と、眠ってからの tick（sleep.rs）
+    pub sleeping: Option<[i32; 3]>,
+    pub sleep_ticks: u32,
+    /// 眠っていない tick（ファントム。mobs/phantom.rs。保存は TimeSinceRest）
+    pub since_rest: i32,
+    /// ヤギの角笛を次に吹ける age（7 秒の待ち）
+    pub horn_ready: u64,
+    breathing: bool,
+    /// 食べている（始めた tick, アイテム番号）
+    pub using: Option<(u64, i16)>,
+    /// 最後に食べ終わった（tick, アイテム番号）。押し続けて続けて食べるとき用
+    last_consume: Option<(u64, i16)>,
+    /// 最後に殴った人（死因の「〜から逃げようとして」に使う）
+    pub last_attacker: Option<(String, u64)>,
+    last_xp_pick: u64,
+    /// 即時の効果（次の tick で効かせる）
+    pending_instant: Vec<Effect>,
+    rng: super::items::Rng,
+    // 送るもの
+    send_health: bool,
+    send_food: bool,
+    send_xp: bool,
+    send_move: bool,
+    sent_meta: Option<pk::PlayerMeta>,
+    started: bool,
+    // 周りのブロックの覚え（動いたときか 20 tick ごとに見直す）
+    env_key: [i32; 3],
+    env_age: u64,
+    env: Env,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Env {
+    lava: bool,
+    water_feet: bool,
+    eye_water: bool,
+    eye_solid: bool,
+    fire: f32,
+    cactus: bool,
+    berry: bool,
+    magma_below: bool,
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Self {
+            enchant_seed: 0,
+            riding: None,
+            sleeping: None,
+            sleep_ticks: 0,
+            since_rest: 0,
+            horn_ready: 0,
+            food: 20,
+            saturation: 5.0,
+            exhaustion: 0.0,
+            food_tick: 1,
+            air: 300,
+            max_air: 300,
+            fire_ticks: 0,
+            pearl_ready: 0,
+            rod_ready: 0,
+            frame_pop: None,
+            effects: Effects::default(),
+            absorption: 0.0,
+            xp_total: 0,
+            age: 0,
+            immune_until: 0,
+            last_damage: 0.0,
+            hurt_cause: 0,
+            sprinting: false,
+            sneaking: false,
+            blocking: false,
+            spectator: false,
+            breaking: None,
+            shield_ready: 0,
+            swimming: false,
+            flying: false,
+            gliding: false,
+            glide_ticks: 0,
+            last_hspeed: 0.0,
+            spin_until: 0,
+            spin_hit: vec![],
+            infest: 0,
+            breathing: true,
+            using: None,
+            last_consume: None,
+            last_attacker: None,
+            last_xp_pick: 0,
+            pending_instant: vec![],
+            rng: super::items::Rng::new(),
+            send_health: false,
+            send_food: false,
+            send_xp: false,
+            send_move: false,
+            sent_meta: None,
+            started: false,
+            env_key: [i32::MIN; 3],
+            env_age: 0,
+            env: Env::default(),
+        }
+    }
+}
+
+impl Body {
+    /// 足が水の中か（周りの覚え。スクリプトの Entity.isInWater）
+    pub fn in_water(&self) -> bool {
+        self.env.water_feet
+    }
+
+    /// 生き返ったとき（dragonfly の respawn: 体力・空腹・火・空気を戻す）。
+    pub fn reset(&mut self) {
+        self.food = 20;
+        self.saturation = 5.0;
+        self.exhaustion = 0.0;
+        self.food_tick = 1;
+        self.air = self.max_air;
+        self.fire_ticks = 0;
+        self.absorption = 0.0;
+        self.breathing = true;
+        self.using = None;
+        self.last_attacker = None;
+        self.gliding = false;
+        self.glide_ticks = 0;
+        self.spin_until = 0;
+        self.infest = 0;
+        self.sleeping = None;
+        self.sleep_ticks = 0;
+        self.send_health = true;
+        self.send_food = true;
+        self.send_xp = true;
+        self.send_move = true;
+        self.sent_meta = None;
+    }
+    pub fn level(&self) -> (i32, f32) {
+        super::xp::level_of(self.xp_total)
+    }
+    /// 体力の最大（体力増強で増える）
+    pub fn max_health(&self) -> f32 {
+        self.effects.max_health()
+    }
+    pub fn can_pick_xp(&self) -> bool {
+        self.age >= self.last_xp_pick + 2
+    }
+    pub fn xp_picked(&mut self) {
+        self.last_xp_pick = self.age;
+    }
+    pub fn mark_all_dirty(&mut self) {
+        self.send_health = true;
+        self.send_food = true;
+        self.send_xp = true;
+        self.send_move = true;
+        self.sent_meta = None;
+    }
+
+    pub fn meta(&self) -> pk::PlayerMeta {
+        let mut f = 0i64;
+        if self.fire_ticks > 0 {
+            f |= 1 << 0;
+        }
+        if self.sneaking {
+            f |= 1 << 1;
+        }
+        if self.sprinting {
+            f |= 1 << 3;
+        }
+        if self.using.is_some() {
+            f |= 1 << 4;
+        }
+        if self.effects.has(effects::INVISIBILITY) {
+            f |= 1 << 5;
+        }
+        if self.gliding {
+            f |= 1 << 32;
+        }
+        if self.swimming {
+            f |= 1 << 57;
+        }
+        // 56 = 激流で回っている（DamageNearbyMobs）
+        if self.age < self.spin_until {
+            f |= 1 << 56;
+        }
+        let (colour, ambient) = self.effects.colour();
+        pk::PlayerMeta { extra_flags: f, breathing: self.breathing || self.air >= self.max_air, air: self.air.clamp(-20, 32767) as i16, air_max: self.max_air as i16, effect_colour: colour, effect_ambient: ambient, flags2: if self.blocking { 1 << 7 } else { 0 }, ghost: self.spectator, seat: self.riding.map(|r| (r.1, r.2)), bed: self.sleeping }
+    }
+}
+
+fn hunger_attrs(b: &Body) -> [pk::Attr<'static>; 3] {
+    [
+        pk::Attr { name: "minecraft:player.hunger", min: 0.0, max: 20.0, value: b.food as f32, default: 20.0 },
+        pk::Attr { name: "minecraft:player.saturation", min: 0.0, max: 20.0, value: b.saturation, default: 5.0 },
+        pk::Attr { name: "minecraft:player.exhaustion", min: 0.0, max: 5.0, value: b.exhaustion, default: 0.0 },
+    ]
+}
+
+fn health_attrs(s: &Session) -> [pk::Attr<'static>; 2] {
+    [
+        // BDS 1.26.66 は端数のまま送る（力 I のダイヤ剣で 20 → 8.6、素手のクリティカルで 18.5）
+        pk::Attr { name: "minecraft:health", min: 0.0, max: s.body.max_health(), value: s.health.max(0.0), default: 20.0 },
+        pk::Attr { name: "minecraft:absorption", min: 0.0, max: f32::MAX, value: s.body.absorption, default: 0.0 },
+    ]
+}
+
+fn xp_attrs(b: &Body) -> [pk::Attr<'static>; 2] {
+    let (lvl, prog) = b.level();
+    [
+        pk::Attr { name: "minecraft:player.level", min: 0.0, max: 24791.0, value: lvl as f32, default: 0.0 },
+        pk::Attr { name: "minecraft:player.experience", min: 0.0, max: 1.0, value: prog, default: 0.0 },
+    ]
+}
+
+/// 入ったときに送る値（UpdateAttributes 1 つ）。
+pub fn all_attributes(s: &Session) -> Vec<u8> {
+    let mut v: Vec<pk::Attr> = vec![];
+    v.extend(health_attrs(s));
+    v.extend(hunger_attrs(&s.body));
+    v.push(pk::Attr { name: "minecraft:movement", min: 0.0, max: f32::MAX, value: s.body.effects.movement(), default: 0.1 });
+    v.extend(xp_attrs(&s.body));
+    // BDS が入ったときに送るほかの値（029_UpdateAttributes と同じ）
+    let a = |name, min, max, value| pk::Attr { name, min, max, value, default: value };
+    v.extend([
+        a("minecraft:follow_range", 0.0, 2048.0, 16.0),
+        a("minecraft:knockback_resistance", -2.0, 1.0, 0.0),
+        a("minecraft:underwater_movement", 0.0, f32::MAX, 0.02),
+        a("minecraft:lava_movement", 0.0, f32::MAX, 0.02),
+        a("minecraft:attack_damage", 1.0, 1.0, 1.0),
+        a("minecraft:luck", -1024.0, 1024.0, 0.0),
+        a("minecraft:friction_modifier", 0.0, 256.0, 1.0),
+        a("minecraft:bounciness", 0.0, 1.0, 0.0),
+        a("minecraft:air_drag_modifier", 0.0, 256.0, 1.0),
+    ]);
+    pk::update_attributes(s.runtime_id, &v, s.tick)
+}
+
+fn takes_damage(s: &Session) -> bool {
+    matches!(s.game_mode, 0 | 2)
+}
+
+// ---- 空腹 ----
+
+/// 疲れを足す（dragonfly の Exhaust。クリエイティブ・ピースフルでは増えない）。
+pub fn exhaust(s: &mut Session, shared: &Shared, points: f32) {
+    if !takes_damage(s) || shared.body.difficulty() == 0 || s.dead {
+        return;
+    }
+    let b = &mut s.body;
+    b.exhaustion += points;
+    while b.exhaustion >= 4.0 {
+        b.exhaustion -= 4.0;
+        if b.saturation <= 0.0 && b.food > 0 {
+            b.food -= 1;
+        } else if b.saturation > 0.0 {
+            b.saturation = (b.saturation - 1.0).max(0.0);
+        }
+        b.send_food = true;
+    }
+}
+
+/// 満腹度と隠し満腹度を足す（隠し満腹度は満腹度を超えない）。
+pub fn saturate(s: &mut Session, food: i32, sat: f32) {
+    let b = &mut s.body;
+    b.food = (b.food + food).clamp(0, 20);
+    b.saturation = (b.saturation + sat).clamp(0.0, b.food as f32);
+    b.send_food = true;
+}
+
+/// 回復する。回復した量を返す。cause はスクリプトの EntityHealCause（Heal・Regeneration・SelfHeal）
+pub fn heal(s: &mut Session, amount: f32, cause: &str) -> f32 {
+    if s.dead || amount <= 0.0 {
+        return 0.0;
+    }
+    let amount = crate::script::events::healing(|| crate::script::events::pdesc(s), amount, cause);
+    if amount <= 0.0 {
+        return 0.0;
+    }
+    let before = s.health;
+    s.health = (s.health + amount).min(s.body.max_health().max(before));
+    if s.health != before {
+        s.body.send_health = true;
+        crate::script::events::healed(|| crate::script::events::pdesc(s), before, s.health, cause);
+    }
+    s.health - before
+}
+
+/// 体力を決める（スクリプトの EntityHealthComponent.setCurrentValue。0 にはしない＝死なせるのは hurt）
+pub fn set_health(s: &mut Session, v: f32) {
+    if s.dead {
+        return;
+    }
+    s.health = v.clamp(0.5, s.body.max_health().max(1.0));
+    s.body.send_health = true;
+}
+
+// ---- ダメージ・死亡 ----
+
+// 防具の値・タフネス・防護のエンチャント（BDS 1.26.66 で測って合わせた。表は tools/gt-join/cmbcap.go の結果）。
+thread_local! {
+    /// 殴っている武器のブリーチの段（combat.rs が殴る間だけ入れる）
+    static BREACH: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// ブリーチの段を入れて f を呼ぶ（防具で減る割合が 1 段ごとに 15 ポイント減る。BDS 1.26.66: メイス 6 を鉄の防具で受けると
+/// 3.12（48% 減）・ブリーチ II 4.92（18% 減）・ブリーチ IV 6（0%）。12/8 gt-join cmb）
+pub fn with_breach<T>(lvl: i32, f: impl FnOnce() -> T) -> T {
+    BREACH.with(|b| b.set(lvl));
+    let r = f();
+    BREACH.with(|b| b.set(0));
+    r
+}
+
+fn armour_reduction(s: &Session, shared: &Shared, dmg: f32, src: &Source) -> f32 {
+    let (mut def, mut tough, mut prot) = (0.0f32, 0.0f32, 0.0f32);
+    for a in s.inv.armor.iter().flatten() {
+        if let Some(info) = shared.tables.info(a.id) {
+            def += info.defence;
+            if info.name.starts_with("minecraft:diamond_") {
+                tough += 2.0;
+            } else if info.name.starts_with("minecraft:netherite_") {
+                tough += 3.0;
+            }
+        }
+        // 防護 0.04・火炎耐性 0.08・落下耐性 0.12・爆発耐性 0.08・飛び道具耐性 0.08（1 レベルあたり、合わせて 80% まで）
+        for (id, lvl) in enchantments(a) {
+            let m = match id {
+                0 if src.resistance => 0.04,
+                1 if src.fire => 0.08,
+                2 if src.key == "death.attack.fall" => 0.12,
+                3 if src.key.starts_with("death.attack.explosion") || src.key == "death.attack.fireworks" => 0.08,
+                4 if src.projectile() => 0.08,
+                _ => 0.0,
+            };
+            prot += lvl as f32 * m;
+        }
+    }
+    // 防具が先・エンチャントが後（BDS 1.26.66: ダイヤ剣 8 を鉄の防具＋防護 IV×4 で受けると 8×0.56×0.36 = 1.613）
+    let mut d = dmg;
+    // 落ちてくる物（金床・落ちるブロック・鍾乳石）は兜を被っていると先に 3/4 にする（BDS 1.26.66: 鉄の兜だけで 10 → 7.38、
+    // 鉄の防具 4 つで 10 → 4.125 = 7.5 に防具。12/8 gt-join cmb probe）
+    if matches!(src.key, "death.attack.anvil" | "death.attack.fallingBlock" | "death.attack.stalactite") && s.inv.armor[0].is_some() {
+        d *= 0.75;
+    }
+    if src.armour {
+        let breach = BREACH.with(|b| b.get()) as f32;
+        d -= d * (0.04 * (def * 0.2).max(def - d / (2.0 + tough / 4.0)).min(20.0) - 0.15 * breach).max(0.0);
+    }
+    d -= d * prot.min(0.8);
+    dmg - d
+}
+
+/// 防具の damage_absorption（行動パック）: 当てはまる死因なら、耐久のある防具が受けた分を丸ごと耐久で受ける。
+/// BDS 1.26.66: 耐久 50・4 の傷 → 体力はそのまま・防具の Damage が 4 増える。耐久なしは効かない。落下だけの物は殴りを受けない
+fn absorb(s: &mut Session, shared: &Shared, dmg: f32, src: &Source) -> bool {
+    let cause = crate::script::events::cause_of_key(src.key);
+    let snake: String = cause.chars().flat_map(|c| if c.is_ascii_uppercase() { vec!['_', c.to_ascii_lowercase()] } else { vec![c] }).collect();
+    for slot in 0..s.inv.armor.len() {
+        let Some(a) = s.inv.armor[slot].clone() else { continue };
+        let Some(info) = shared.tables.info(a.id) else { continue };
+        if info.durability <= 0 {
+            continue;
+        }
+        let Some(x) = crate::game::bp::item::get(&info.name) else { continue };
+        if !x.absorb.iter().any(|c| c == "all" || *c == snake) {
+            continue;
+        }
+        let n = dmg.ceil().max(1.0) as i32;
+        s.inv.set(super::inventory::Inv::Armor, slot, damage_stack(a, n, info.durability));
+        let p = super::inventory::inventory_content(super::inventory::window::ARMOUR, &s.inv.armor, &shared.tables);
+        s.queue(p);
+        return true;
+    }
+    false
+}
+
+/// アイテムのエンチャント（NBT の ench: id・lvl）。
+pub fn enchantments(st: &super::items::Stack) -> Vec<(i32, i32)> {
+    super::enchant::list(st)
+}
+
+/// 棘の鎧（5）: 殴られたあとに呼ぶ。防具 1 つにつき 15%×レベルで 1〜4（合わせて 4 まで）を返し、
+/// 当たったら棘の付いた防具の 1 つを 2 傷める（dragonfly の Armour.ThornsDamage）。
+pub fn thorns(s: &mut Session, shared: &Shared) -> f32 {
+    let mut dmg = 0.0f32;
+    let mut with: Vec<usize> = vec![];
+    for (i, a) in s.inv.armor.iter().enumerate() {
+        let Some(a) = a else { continue };
+        let lvl = super::enchant::level(a, 5);
+        if lvl <= 0 {
+            continue;
+        }
+        with.push(i);
+        if s.body.rng.f32() < lvl as f32 * 0.15 {
+            dmg = (dmg + s.body.rng.range(1, 4) as f32).min(4.0);
+        }
+    }
+    if dmg > 0.0 && matches!(s.game_mode, 0 | 2) {
+        let slot = with[s.body.rng.below(with.len() as i32) as usize];
+        if let Some(a) = s.inv.armor[slot].clone() {
+            let dur = shared.tables.info(a.id).map(|i| i.durability).unwrap_or(-1);
+            if dur > 0 {
+                s.inv.set(super::inventory::Inv::Armor, slot, damage_stack(a, 2, dur));
+                let p = super::inventory::inventory_content(super::inventory::window::ARMOUR, &s.inv.armor, &shared.tables);
+                s.queue(p);
+            }
+        }
+    }
+    dmg
+}
+
+/// 防具の耐久を減らす（dragonfly: max(floor(dmg/4), 1)）。
+fn wear_armour(s: &mut Session, shared: &Shared, dmg: f32) {
+    let n = ((dmg / 4.0).floor() as i32).max(1);
+    let mut changed = false;
+    for slot in 0..s.inv.armor.len() {
+        let Some(a) = s.inv.armor[slot].clone() else { continue };
+        let Some(info) = shared.tables.info(a.id) else { continue };
+        // エリトラは殴られても傷まない（飛んでいる間だけ減る）
+        if info.durability <= 0 || shared.tables.name(a.id) == "minecraft:elytra" {
+            continue;
+        }
+        s.inv.set(super::inventory::Inv::Armor, slot, damage_stack(a, n, info.durability));
+        changed = true;
+    }
+    if changed {
+        let p = super::inventory::inventory_content(super::inventory::window::ARMOUR, &s.inv.armor, &shared.tables);
+        s.queue(p);
+    }
+}
+
+/// 耐久を n 減らした物（壊れたら None）。耐久力のエンチャントは確率で減らない（dragonfly と同じ 1/(lvl+1)）。
+pub fn damage_stack(mut st: super::items::Stack, n: i32, durability: i32) -> Option<super::items::Stack> {
+    let unbreaking = enchantments(&st).iter().find(|(id, _)| *id == 17).map(|e| e.1).unwrap_or(0);
+    let mut n = n;
+    if unbreaking > 0 {
+        let mut r = super::items::Rng::new();
+        n = (0..n).filter(|_| r.f32() < 1.0 / (unbreaking as f32 + 1.0)).count() as i32;
+    }
+    let mut tag = st.nbt.clone().unwrap_or_default();
+    let dmg = tag.int("Damage").unwrap_or(0) as i32 + n;
+    if dmg >= durability {
+        return None;
+    }
+    tag.insert("Damage", Value::Int(dmg));
+    st.nbt = Some(tag);
+    Some(st)
+}
+
+/// 殴った手の物の耐久を減らす（剣 1・ほかの道具 2・独自アイテムの耐久つき 2（BDS 1.26.66 で撮った: dur-probe の t:blade）。サバイバル・アドベンチャーだけ呼ぶ）。
+/// 独自アイテムは ItemCustomComponent.onBeforeDurabilityDamage を通す（JS が durabilityDamage を変えられる。hit は殴られた実体の写し）
+pub fn wear_on_hit(a: &mut Session, shared: &Shared, held: Option<super::items::Stack>, info: Option<&super::items::ItemInfo>, hit: serde_json::Value) {
+    let (Some(h), Some(i)) = (held, info) else { return };
+    let custom = !shared.tables.name(h.id).starts_with("minecraft:");
+    if i.durability <= 0 || (i.tool.is_none() && !custom) {
+        return;
+    }
+    let mut n = match &i.tool {
+        Some(t) if t.0 == "sword" => 1,
+        Some(_) => 2,
+        None => 2,
+    };
+    if custom && crate::script::events::item_dd_on() {
+        n = crate::script::events::item_durability_before(shared, &h, crate::script::events::pdesc(a), hit, n).max(0);
+    }
+    if n == 0 {
+        return;
+    }
+    let slot = a.inv.held_slot as usize;
+    // JS の中で手の物が変わっていたら減らさない
+    if a.inv.main[slot].as_ref().map(|x| x.id) != Some(h.id) {
+        return;
+    }
+    a.inv.set(super::inventory::Inv::Main, slot, damage_stack(h, n, i.durability));
+    a.resend_slot(slot);
+    if a.inv.main[slot].is_none() {
+        a.events.push(super::session::Event::Equipment);
+    }
+}
+
+/// ダメージを受ける。与えた量を返す（0 なら効かなかった）。スクリプトの entityHurt（before・after）を通す（src/script/events.rs）
+pub fn hurt(s: &mut Session, shared: &Shared, dmg: f32, src: Source) -> f32 {
+    // 入った直後の読み込み画面の間は傷を受けない（BDS と同じ。/kill は通す）
+    if s.join_loading() && dmg < f32::MAX / 8.0 {
+        crate::script::events::clear_damager();
+        return 0.0;
+    }
+    if s.dead || !takes_damage(s) || dmg <= 0.0 {
+        crate::script::events::clear_damager();
+        return 0.0;
+    }
+    if !crate::script::active() {
+        return hurt_inner(s, shared, dmg, src);
+    }
+    let key = src.key;
+    let Some(dmg) = crate::script::events::player_hurt_before(s, dmg, key) else { return 0.0 };
+    let dealt = hurt_inner(s, shared, dmg, src);
+    crate::script::events::player_hurt_after(s, dealt, key);
+    dealt
+}
+
+/// 殴った者の SetLastHurtBy（BDS は傷を受けるたびに送る。火や落下など殴った者の無い傷では送らない。12/8 BDS で撮った）
+fn send_hurt_by(s: &mut Session, src: &Source) {
+    let Some(a) = &src.attacker else { return };
+    let id = match a.strip_prefix("%entity.").and_then(|x| x.strip_suffix(".name")) {
+        Some(x) if x.contains(':') => x.to_string(),
+        Some(x) => format!("minecraft:{x}"),
+        None => "minecraft:player".to_string(),
+    };
+    s.queue(crate::proto::packets::set_last_hurt_by(super::mobs::defs::actor_type(&id)));
+}
+
+/// 傷 0 の当たり（attack 0 のモブが殴る）。BDS は体力を変えずに hurt（ActorEvent 2）・SetLastHurtBy・吹き飛ばしを出す
+/// （12/8 BDS 1.26.66 で attack 0 の独自モブを撮った）。無敵時間の中なら効かない。効いたら true
+pub fn hurt_zero(s: &mut Session, src: &Source) -> bool {
+    if s.dead || !takes_damage(s) || s.body.age < s.body.immune_until {
+        return false;
+    }
+    s.body.immune_until = s.body.age + 10;
+    s.body.last_damage = 0.0;
+    s.body.sleeping = None;
+    if let Some(a) = &src.attacker {
+        s.body.last_attacker = Some((a.clone(), s.body.age));
+    }
+    send_hurt_by(s, src);
+    s.body.hurt_cause = src.cause();
+    s.events.push(Event::Hurt);
+    true
+}
+
+fn hurt_inner(s: &mut Session, shared: &Shared, dmg: f32, src: Source) -> f32 {
+    if s.dead || !takes_damage(s) || dmg <= 0.0 {
+        return 0.0;
+    }
+    let rules = &shared.body.gamerules;
+    if src.fire && (s.body.effects.has(effects::FIRE_RESISTANCE) || !rules.bool("firedamage")) {
+        return 0.0;
+    }
+    if (src.key == "death.attack.fall" && !rules.bool("falldamage")) || (src.key == "death.attack.drown" && !rules.bool("drowningdamage")) {
+        return 0.0;
+    }
+    if absorb(s, shared, dmg, &src) {
+        return 0.0;
+    }
+    let mut total = dmg - armour_reduction(s, shared, dmg, &src);
+    if src.resistance {
+        let lvl = s.body.effects.level(effects::RESISTANCE);
+        if lvl > 0 {
+            total *= (1.0 - 0.2 * lvl as f32).max(0.0);
+        }
+    }
+    let total = total.max(0.0);
+    // 無敵時間 10 tick: その間は前より大きい分だけ効く
+    let mut left = total;
+    if s.body.age < s.body.immune_until {
+        left -= s.body.last_damage;
+        if left <= 0.0 {
+            return 0.0;
+        }
+    }
+    s.body.immune_until = s.body.age + 10;
+    s.body.last_damage = total;
+    if s.body.absorption > 0.0 {
+        let a = s.body.absorption;
+        s.body.absorption = (a - left).max(0.0);
+        left = (left - a).max(0.0);
+        if s.body.absorption <= 0.0 && s.body.effects.has(effects::ABSORPTION) {
+            s.remove_effect(effects::ABSORPTION);
+        }
+    }
+    s.health = (s.health - left).max(0.0);
+    s.body.send_health = true;
+    // 眠っていたら起きる（後始末は sleep.rs の tick）
+    s.body.sleeping = None;
+    if let Some(a) = &src.attacker {
+        s.body.last_attacker = Some((a.clone(), s.body.age));
+    }
+    // 傷を受けても疲れは増えない（BDS 1.26.66: /damage 4・メイスで殴られても exhaustion は動かない。Java は 0.1）
+    if src.armour {
+        wear_armour(s, shared, dmg);
+    }
+    send_hurt_by(s, &src);
+    s.body.hurt_cause = src.cause();
+    s.events.push(Event::Hurt);
+    // 虫食い: 10% で 1〜2 匹（Java の InfestedMobEffect）
+    if left > 0.0 && s.body.effects.has(effects::INFESTED) && s.body.rng.f32() < 0.1 {
+        s.body.infest = s.body.infest.saturating_add(1 + (s.body.rng.f32() < 0.5) as u8);
+    }
+    // /kill（とても大きな傷）と奈落ではトーテムは効かない
+    if s.health <= 0.0 && (dmg >= f32::MAX / 8.0 || !use_totem(s, shared, &src)) {
+        die(s, shared, &src);
+    }
+    total
+}
+
+/// 不死のトーテム（利き手かオフハンド）。奈落では効かない。
+fn use_totem(s: &mut Session, shared: &Shared, src: &Source) -> bool {
+    if src.key == "death.attack.outOfWorld" {
+        return false;
+    }
+    let Some(totem) = shared.tables.by_name("minecraft:totem_of_undying").map(|i| i.id) else { return false };
+    let off = s.inv.offhand.first().and_then(|x| x.as_ref()).is_some_and(|x| x.id == totem);
+    let main = s.inv.held().is_some_and(|x| x.id == totem);
+    if std::env::var_os("KARO_DEBUG").is_some() {
+        eprintln!("トーテム: {} 手={:?}（{}） オフハンド={:?} totem={totem}", s.identity.display_name, s.inv.held().map(|x| x.id), s.inv.held_slot, s.inv.offhand.first());
+    }
+    if !off && !main {
+        return false;
+    }
+    if off {
+        s.inv.offhand[0] = None;
+    } else {
+        let slot = s.inv.held_slot as usize;
+        s.inv.main[slot] = None;
+        s.resend_slot(slot);
+        s.events.push(Event::Equipment);
+    }
+    if off {
+        s.send_inventory(shared);
+    }
+    s.health = 1.0;
+    s.body.send_health = true;
+    for e in s.body.effects.list.clone() {
+        s.remove_effect(e.id);
+    }
+    s.add_effect(effects::REGENERATION, 1, 900, true);
+    s.add_effect(effects::ABSORPTION, 1, 100, true);
+    s.add_effect(effects::FIRE_RESISTANCE, 0, 800, true);
+    // 65 = トーテムを使った（全員に見せる）
+    s.events.push(Event::Broadcast(crate::proto::packets::actor_event(s.runtime_id, 65, 0)));
+    true
+}
+
+/// 「〜から逃げようとして」の形がある死因（en_US.lang の death.attack.<x>.player）。
+fn with_player(key: &'static str) -> Option<&'static str> {
+    Some(match key {
+        "death.attack.drown" => "death.attack.drown.player",
+        "death.attack.lava" => "death.attack.lava.player",
+        "death.attack.inFire" => "death.attack.inFire.player",
+        "death.attack.onFire" => "death.attack.onFire.player",
+        "death.attack.cactus" => "death.attack.cactus.player",
+        "death.attack.magma" => "death.attack.magma.player",
+        _ => return None,
+    })
+}
+
+fn die(s: &mut Session, shared: &Shared, src: &Source) {
+    s.dead = true;
+    s.reset_fall();
+    let keep = shared.body.gamerules.bool("keepinventory");
+    let mut drops = vec![];
+    let mut xp = 0;
+    if !keep {
+        for v in [&mut s.inv.main, &mut s.inv.armor, &mut s.inv.offhand, &mut s.inv.ui] {
+            for st in v.iter_mut() {
+                if let Some(x) = st.take() {
+                    // 消滅の呪い（28）は落とさない
+                    if !enchantments(&x).iter().any(|(id, _)| *id == 28) {
+                        drops.push(x);
+                    }
+                }
+            }
+        }
+        // player.json の experience_reward: Math.Min(query.player_level * 7, 100)
+        xp = (s.body.level().0 * 7).min(100);
+        s.body.xp_total = 0;
+        s.body.send_xp = true;
+    }
+    let fx = s.body.effects.on_death();
+    for e in std::mem::take(&mut s.body.effects.list) {
+        s.queue(effects::mob_effect_remove(s.runtime_id, e.id, s.client_tick));
+    }
+    s.body.absorption = 0.0;
+    s.body.gliding = false;
+    s.body.spin_until = 0;
+    s.body.fire_ticks = 0;
+    s.body.using = None;
+    s.body.send_move = true;
+    let (mut key, mut killer) = (src.key, src.attacker.clone());
+    if killer.is_none() {
+        if let (Some(k), Some((name, at))) = (with_player(key), s.body.last_attacker.as_ref()) {
+            if s.body.age < at + 200 {
+                key = k;
+                killer = Some(name.clone());
+            }
+        }
+    }
+    let pos = s.position;
+    s.events.push(Event::Died(Death { key, killer, drops, xp, pos, fx }));
+}
+
+// ---- 入力（PlayerAuthInput） ----
+
+/// 入力の印と動いた量から、走る・泳ぐ・ジャンプの疲れ（player.json の exhaustion_values）。
+pub fn on_input(s: &mut Session, shared: &Shared, flags: u128, before: [f32; 3]) {
+    let has = |f: u32| flags & (1u128 << f) != 0;
+    let b = &mut s.body;
+    if has(input::START_SPRINTING) {
+        b.sprinting = true;
+    }
+    if has(input::STOP_SPRINTING) || b.food <= 6 {
+        b.sprinting = false;
+    }
+    b.sneaking = has(input::SNEAKING);
+    // スクリプトの playerButtonInput は、ボタンの印（JumpDown・SneakDown）の変わり目で出す（events::buttons。統合版 session.rs・Java java/input.rs）
+    if has(input::START_JUMPING) {
+        crate::script::kevents::jump(s);
+    }
+    let shield = shared.tables.shield_id;
+    let holds = s.inv.offhand.first().and_then(|x| x.as_ref()).is_some_and(|x| x.id == shield) || s.inv.held().is_some_and(|x| x.id == shield);
+    let b = &mut s.body;
+    b.blocking = b.sneaking && holds && b.age >= b.shield_ready && b.using.is_none();
+    if has(input::START_SWIMMING) {
+        b.swimming = true;
+    }
+    if has(input::STOP_SWIMMING) {
+        b.swimming = false;
+    }
+    if has(input::START_GLIDING) && !b.gliding {
+        // エリトラ（耐久が 2 以上残っている）を着ていなければ断る（クライアントの飛ぶ印を消す）。karo.beforeEvents.playerGlide で止めても同じ
+        if elytra_ok(s, shared) && !crate::script::kevents::glide_before(s) {
+            let b = &mut s.body;
+            b.gliding = true;
+            b.glide_ticks = 0;
+        } else {
+            stop_gliding(s);
+        }
+    }
+    let b = &mut s.body;
+    if has(input::STOP_GLIDING) {
+        b.gliding = false;
+        b.glide_ticks = 0;
+    }
+    // 激流: クライアントが自分で飛んで回り始めた（動きはクライアントが持つので送り返さない）
+    if has(input::START_SPIN_ATTACK) {
+        riptide(s, shared, false);
+    }
+    let b = &mut s.body;
+    if has(input::STOP_SPIN_ATTACK) && b.spin_until > b.age {
+        b.spin_until = b.age;
+    }
+    if has(input::START_FLYING) {
+        b.flying = true;
+    }
+    if has(input::STOP_FLYING) {
+        b.flying = false;
+    }
+    if s.dead || !takes_damage(s) {
+        return;
+    }
+    let (dx, dz) = (s.position[0] - before[0], s.position[2] - before[2]);
+    let d = (dx * dx + dz * dz).sqrt();
+    // エリトラで横の壁にぶつかった: 前の速さ ×10 − 3（dragonfly・Java の「運動エネルギー」）
+    if s.body.gliding && has(input::HORIZONTAL_COLLISION) {
+        let force = s.body.last_hspeed * 10.0 - 3.0;
+        if force > 0.0 {
+            let p = s.position;
+            s.events.push(Event::Broadcast(super::mobs::mob_sound(if force > 4.0 { "fall.big" } else { "fall.small" }, p, "minecraft:player")));
+            hurt(s, shared, force, Source::new("death.attack.flyIntoWall", false, true, false));
+        }
+    }
+    // テレポートなどの大きな動きは速さに入れない
+    s.body.last_hspeed = if d < 5.0 { d } else { 0.0 };
+    // テレポートなどの大きな動きは数えない
+    if d > 0.0 && d < 2.0 && !s.body.flying {
+        if s.body.swimming {
+            exhaust(s, shared, 0.01 * d);
+        } else if s.body.sprinting && (s.position[1] - before[1]).abs() < 1e-4 {
+            // 走って地面を進んだ分だけ（跳んで空中にいる間は数えない。BDS 1.26.66: 走る 100 tick で 2.77・走って跳ぶと 2.04）
+            exhaust(s, shared, 0.1 * d);
+        }
+    }
+    if has(input::START_JUMPING) {
+        let p = if s.body.sprinting { 0.2 } else { 0.05 };
+        exhaust(s, shared, p);
+    }
+}
+
+// ---- エリトラ・激流 ----
+
+/// 胸にエリトラを着ていて、耐久が 2 以上残っている（dragonfly の StartGliding）。
+fn elytra_ok(s: &Session, shared: &Shared) -> bool {
+    let Some(chest) = s.inv.armor.get(1).and_then(|x| x.as_ref()) else { return false };
+    if shared.tables.name(chest.id) != "minecraft:elytra" {
+        return false;
+    }
+    let dur = shared.tables.info(chest.id).map(|i| i.durability).unwrap_or(432);
+    let dmg = chest.nbt.as_ref().and_then(|t| t.int("Damage")).unwrap_or(0) as i32;
+    dur - dmg >= 2
+}
+
+/// エリトラの飛行をやめさせる（クライアントにも飛ぶ印を消した状態を送り直す）。
+fn stop_gliding(s: &mut Session) {
+    s.body.gliding = false;
+    s.body.glide_ticks = 0;
+    s.body.sent_meta = None;
+}
+
+/// エリトラで飛んでいる間の 1 tick: 脱いだら止める。サバイバルでは 1 秒に耐久 1（耐久力のエンチャントが効く）、残り 1 で止まる。
+fn tick_glide(s: &mut Session, shared: &Shared) {
+    if !elytra_ok(s, shared) {
+        stop_gliding(s);
+        return;
+    }
+    if !takes_damage(s) {
+        return;
+    }
+    s.body.glide_ticks += 1;
+    if s.body.glide_ticks % 20 != 0 {
+        return;
+    }
+    let Some(chest) = s.inv.armor[1].clone() else { return };
+    let dur = shared.tables.info(chest.id).map(|i| i.durability).unwrap_or(432);
+    s.inv.set(super::inventory::Inv::Armor, 1, damage_stack(chest, 1, dur));
+    let p = super::inventory::inventory_content(super::inventory::window::ARMOUR, &s.inv.armor, &shared.tables);
+    s.queue(p);
+    if !elytra_ok(s, shared) {
+        stop_gliding(s);
+    }
+}
+
+/// 濡れている（足か目が水の中・雨が空から当たっている）。激流を使えるか。
+fn wet(s: &Session, shared: &Shared) -> bool {
+    let Some(w) = shared.world() else { return false };
+    let get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+    let (x, z) = (s.position[0].floor() as i32, s.position[2].floor() as i32);
+    let (feet, eye) = ((s.position[1] - 1.62).floor() as i32, s.position[1].floor() as i32);
+    let kinds = &shared.body.kinds;
+    if [feet, feet + 1, eye].iter().any(|&y| matches!(kinds.get(&get([x, y, z])), Some(Kind::Water(_)))) {
+        return true;
+    }
+    // 雨: 地上で、頭の上に当たり判定のあるブロックが無い（ネザー・エンドは降らない）
+    if s.dim != 0 || !shared.ws.weather.lock().map(|w| w.rain).unwrap_or(false) {
+        return false;
+    }
+    ((eye + 1)..320).all(|y| {
+        let h = get([x, y, z]);
+        h == shared.air || shared.tables.blocks.get(&h).is_none_or(|p| p.boxes.is_empty())
+    })
+}
+
+/// 激流のトライデントを使った: 濡れていれば向いた方へ飛び、1 秒回る（回っている間に当たったモブに 8。mobs/effect_fx.rs）。
+/// send_motion: サーバーが速さを送る（クライアントが自分で飛んだ合図 START_SPIN_ATTACK のときは送らない）。
+/// 速さは Java の TridentItem.releaseUsing: 3 × (1 + 段) / 4。耐久 1・音 item.trident.riptide_<段>。
+pub fn riptide(s: &mut Session, shared: &Shared, send_motion: bool) -> bool {
+    if s.dead || s.game_mode == 6 {
+        return false;
+    }
+    let slot = s.inv.held_slot as usize;
+    let Some(held) = s.inv.main.get(slot).cloned().flatten() else { return false };
+    if shared.tables.name(held.id) != "minecraft:trident" {
+        return false;
+    }
+    let lvl = super::enchant::level(&held, 30);
+    if lvl <= 0 {
+        return false;
+    }
+    // 同じ回転の合図が 2 回来た（放した・START_SPIN_ATTACK の両方）
+    if s.body.spin_until > s.body.age + 15 {
+        return true;
+    }
+    if !wet(s, shared) {
+        return false;
+    }
+    s.body.using = None;
+    if s.game_mode != 1 {
+        let dur = shared.tables.info(held.id).map(|i| i.durability).unwrap_or(250);
+        let left = damage_stack(held, 1, dur);
+        let broke = left.is_none();
+        s.inv.set(super::inventory::Inv::Main, slot, left);
+        s.resend_slot(slot);
+        if broke {
+            s.events.push(Event::Equipment);
+        }
+    }
+    s.body.spin_until = s.body.age + 20;
+    s.body.spin_hit.clear();
+    let p = s.position;
+    let name = match lvl {
+        1 => "item.trident.riptide_1",
+        2 => "item.trident.riptide_2",
+        _ => "item.trident.riptide_3",
+    };
+    s.events.push(Event::Broadcast(super::mobs::mob_sound(name, p, "minecraft:player")));
+    if send_motion {
+        let (y, pt) = (s.yaw.to_radians(), s.pitch.to_radians());
+        let dir = [-y.sin() * pt.cos(), -pt.sin(), y.cos() * pt.cos()];
+        let f = 3.0 * (1.0 + lvl as f32) / 4.0;
+        let v = dir.map(|x| x * f);
+        s.queue(pk::set_actor_motion(s.runtime_id, v, s.client_tick));
+    }
+    if std::env::var_os("KARO_DEBUG").is_some() {
+        eprintln!("激流: {} 段 {lvl} 速さを送る={send_motion}", s.identity.display_name);
+    }
+    true
+}
+
+// ---- 食べる ----
+
+/// 何もない所へ使った（UseItem の ClickAir）。食べ物なら食べ始める。食べている途中にもう一度来たら、食べ終わり。
+pub fn click_air(s: &mut Session, shared: &Shared) {
+    if s.dead || s.game_mode == 6 {
+        return;
+    }
+    let Some(held) = s.inv.held().cloned() else { return };
+    // 防具を手で使うと着る（着ていた物と入れ替える）。BDS 1.26.66 は ClickAir で防具の欄へ移す（12/8 gt-join cmb で確かめた）
+    let armour_slot = match shared.tables.info(held.id).and_then(|i| i.armour.as_deref()) {
+        Some("head") => Some(0),
+        Some("chest") => Some(1),
+        Some("legs") => Some(2),
+        Some("feet") => Some(3),
+        _ => match shared.tables.name(held.id) {
+            "minecraft:turtle_helmet" => Some(0),
+            "minecraft:elytra" => Some(1),
+            _ => None,
+        },
+    };
+    if let Some(slot) = armour_slot {
+        let hs = s.inv.held_slot as usize;
+        let old = s.inv.armor[slot].take();
+        s.inv.set(super::inventory::Inv::Armor, slot, Some(held));
+        s.inv.set(super::inventory::Inv::Main, hs, old);
+        s.send_inventory(shared);
+        s.events.push(Event::Equipment);
+        return;
+    }
+    // 釣り竿: 投げる・巻く（mobs/fishing.rs）
+    if shared.tables.name(held.id) == "minecraft:fishing_rod" {
+        if s.body.age >= s.body.rod_ready {
+            s.body.rod_ready = s.body.age + 4;
+            s.events.push(Event::Fish);
+        }
+        return;
+    }
+    // 投げる物: すぐ投げる（パールは 1 秒待つ）
+    if let Some(kind) = super::mobs::thrown::Kind::of(shared.tables.name(held.id), held.meta) {
+        if kind == super::mobs::thrown::Kind::Pearl {
+            if s.body.age < s.body.pearl_ready {
+                return;
+            }
+            s.body.pearl_ready = s.body.age + 20;
+        }
+        if s.game_mode != 1 {
+            let slot = s.inv.held_slot as usize;
+            let mut h = held.clone();
+            h.count -= 1;
+            s.inv.set(super::inventory::Inv::Main, slot, (h.count > 0).then_some(h));
+            s.resend_slot(slot);
+            if s.inv.main[slot].is_none() {
+                s.events.push(Event::Equipment);
+            }
+        }
+        s.events.push(Event::Throw(kind));
+        return;
+    }
+    let hname = shared.tables.name(held.id);
+    // 行動パックの throwable・shooter・cooldown（bp/item.rs）
+    if let Some(x) = crate::game::bp::item::get(hname) {
+        if crate::game::bp::item::cooling(s.runtime_id, x, s.body.age) {
+            return;
+        }
+        if let (Some(p), Some(pw)) = (&x.projectile, x.throw_power) {
+            if s.game_mode != 1 {
+                let slot = s.inv.held_slot as usize;
+                let mut h = held.clone();
+                h.count -= 1;
+                s.inv.set(super::inventory::Inv::Main, slot, (h.count > 0).then_some(h));
+                s.resend_slot(slot);
+            }
+            crate::game::bp::item::start_cooldown(s.runtime_id, x, s.body.age);
+            s.events.push(Event::BpShoot(p.clone(), pw));
+            return;
+        }
+        if !x.ammo.is_empty() {
+            if s.body.using.is_some_and(|u| u.1 == held.id) {
+                // 2 回目の ClickAir は放したのと同じ（release で撃つ）
+                return;
+            }
+            s.body.using = Some((s.body.age, held.id));
+            return;
+        }
+        // 食べ物でない use_modifiers の物（Earth のワイヤー機動装置 mc:wire_gear など）: 使い始め。
+        // 使う時間が過ぎたら tick_all が itemCompleteUse を出す（BDS 1.26.66: ClickAir だけで itemUse → itemStartUse → itemCompleteUse）
+        if let Some(t) = x.use_ticks {
+            if !shared.body.foods.by_id.contains_key(&held.id) {
+                if !s.body.using.is_some_and(|u| u.1 == held.id) {
+                    s.body.using = Some((s.body.age, held.id));
+                    crate::script::events::item_use(crate::script::events::k::USE_START, s, shared, Some(&held), t as i64);
+                }
+                return;
+            }
+        }
+    }
+    // エンダーアイ: 要塞へ投げる（mobs/eye.rs。減らすのもそちら）
+    if hname == "minecraft:ender_eye" {
+        if s.body.age >= s.body.pearl_ready {
+            s.body.pearl_ready = s.body.age + 4;
+            s.events.push(Event::EnderEye);
+        }
+        return;
+    }
+    // 白紙の地図 → 描いた地図（maps.rs）
+    if hname == "minecraft:empty_map" {
+        super::maps::use_empty(s, shared);
+        return;
+    }
+    // クロスボウ: 込めてあれば撃つ。引いている途中の 2 回目なら、引き終わっていれば込める。なければ引き始める
+    if hname == "minecraft:crossbow" {
+        if super::mobs::arrows::charged(&held, &shared.tables).is_some() {
+            s.body.using = None;
+            s.events.push(Event::CrossbowShoot);
+            return;
+        }
+        if let Some((start, id)) = s.body.using {
+            if id == held.id {
+                s.body.using = None;
+                if s.body.age + 2 >= start + super::mobs::arrows::charge_ticks(&held) {
+                    super::mobs::arrows::crossbow_load(s, shared);
+                }
+                return;
+            }
+        }
+        if s.game_mode == 1 || has_crossbow_ammo(s, shared) {
+            s.body.using = Some((s.body.age, held.id));
+            let p = s.position;
+            s.events.push(Event::Broadcast(super::mobs::mob_sound("crossbow.loading.start", p, "")));
+        }
+        return;
+    }
+    // トライデント: 構える（放すと投げる。激流つきは投げずに、濡れていれば自分が飛ぶ）
+    if hname == "minecraft:trident" {
+        s.body.using = Some((s.body.age, held.id));
+        return;
+    }
+    // 花火: エリトラで飛んでいるときだけ、付いて進む
+    if hname == "minecraft:firework_rocket" {
+        if s.body.gliding && elytra_ok(s, shared) {
+            if s.game_mode != 1 {
+                let slot = s.inv.held_slot as usize;
+                let mut h = held.clone();
+                h.count -= 1;
+                s.inv.set(super::inventory::Inv::Main, slot, (h.count > 0).then_some(h));
+                s.resend_slot(slot);
+            }
+            s.events.push(Event::Firework(None, held.nbt.clone()));
+        }
+        return;
+    }
+    // ヤギの角笛: 楽器の音を鳴らす（7 秒待ち。PlayerStartItemCooldown で手の絵も待たせる）
+    if hname == "minecraft:goat_horn" {
+        if s.body.age < s.body.horn_ready {
+            return;
+        }
+        s.body.horn_ready = s.body.age + HORN_COOLDOWN as u64;
+        let i = horn_instrument(&held);
+        s.queue(crate::proto::packets::packet(176, |w| {
+            w.string("goat_horn").vari32(HORN_COOLDOWN);
+        }));
+        let p = s.position;
+        s.events.push(Event::Broadcast(super::mobs::mob_sound(&format!("horn_call{i}"), p, "minecraft:player")));
+        return;
+    }
+    let potion = hname == "minecraft:potion" || hname == "minecraft:ominous_bottle";
+    // 弓: 引き始める（サバイバルでは矢が要る）
+    if shared.tables.name(held.id) == "minecraft:bow" {
+        if s.game_mode == 1 || has_arrow(s, shared) {
+            s.body.using = Some((s.body.age, held.id));
+            crate::script::events::item_use(crate::script::events::k::USE_START, s, shared, Some(&held), 72000);
+        }
+        return;
+    }
+    let foods = &shared.body.foods;
+    let milk = foods.milk == Some(held.id);
+    let Some(use_ticks) = foods.by_id.get(&held.id).map(|f| f.use_ticks).or((milk || potion).then_some(32)) else { return };
+    if std::env::var_os("KARO_DEBUG").is_some() {
+        eprintln!("食べる: {} ClickAir age={} using={:?}", s.identity.display_name, s.body.age, s.body.using);
+    }
+    if let Some((start, id)) = s.body.using {
+        if id == held.id {
+            // 時間が足りていれば食べる（遅れのぶん 4 tick の余裕）。食べ終わったら「使っている」を解く
+            // （押し続けているなら、次の ClickAir で食べ始めたことにする: last_consume）
+            if s.body.age + 4 >= start + use_ticks as u64 {
+                consume(s, shared);
+                s.body.using = None;
+                s.body.last_consume = Some((s.body.age, held.id));
+            }
+            return;
+        }
+    }
+    // 押し続けて 2 個目を食べ終わった（前に食べ終わってから、使う時間が過ぎている）
+    if let Some((t, id)) = s.body.last_consume {
+        if id == held.id && s.body.age + 4 >= t + use_ticks as u64 && s.body.age <= t + use_ticks as u64 + 8 {
+            consume(s, shared);
+            s.body.last_consume = Some((s.body.age, held.id));
+            return;
+        }
+    }
+    let always = milk || potion || foods.by_id.get(&held.id).is_some_and(|f| f.can_always_eat);
+    if !always && takes_damage(s) && s.body.food >= 20 {
+        s.resend_slot(s.inv.held_slot as usize);
+        return;
+    }
+    s.body.using = Some((s.body.age, held.id));
+    crate::script::events::item_use(crate::script::events::k::USE_START, s, shared, Some(&held), use_ticks as i64);
+}
+
+/// ヤギの角笛の待ち（tick）
+const HORN_COOLDOWN: i32 = 140;
+
+/// ヤギの角笛の楽器（0 ponder〜7 dream）。統合版は meta、NBT の instrument（"minecraft:ponder_goat_horn" など）があればそちら。
+pub fn horn_instrument(h: &super::items::Stack) -> u32 {
+    const NAMES: [&str; 8] = ["ponder", "sing", "seek", "feel", "admire", "call", "yearn", "dream"];
+    if let Some(n) = h.nbt.as_ref().and_then(|t| t.str("instrument")) {
+        let n = n.trim_start_matches("minecraft:").trim_end_matches("_goat_horn");
+        if let Some(i) = NAMES.iter().position(|x| *x == n) {
+            return i as u32;
+        }
+    }
+    h.meta.min(7)
+}
+
+/// 使うのをやめた（ReleaseItem）。action 1 = 食べ終わった。
+pub fn release(s: &mut Session, shared: &Shared, action: i32) {
+    if std::env::var_os("KARO_DEBUG").is_some() {
+        eprintln!("食べる: {} Release action={action} age={} using={:?}", s.identity.display_name, s.body.age, s.body.using);
+    }
+    s.body.last_consume = None;
+    if let Some((start, id)) = s.body.using {
+        let held_now = s.inv.held().is_some_and(|h| h.id == id);
+        // スクリプトの itemReleaseUse（放した）・itemStopUse（やめた）
+        if crate::script::events::wants_any(&[crate::script::events::k::USE_REL, crate::script::events::k::USE_STOP]) {
+            let h = s.inv.held().filter(|h| h.id == id).cloned();
+            let dur = s.body.age.saturating_sub(start) as i64;
+            if crate::script::events::wants(crate::script::events::k::USE_REL) {
+                crate::script::events::item_use(crate::script::events::k::USE_REL, s, shared, h.as_ref(), dur);
+            }
+            crate::script::events::item_stop(s, shared, h.as_ref(), dur);
+        }
+        // クロスボウ: 引き終わってから放したら込める
+        if shared.tables.name(id) == "minecraft:crossbow" {
+            s.body.using = None;
+            if held_now && s.body.age + 2 >= start + s.inv.held().map(super::mobs::arrows::charge_ticks).unwrap_or(25) {
+                super::mobs::arrows::crossbow_load(s, shared);
+            }
+            return;
+        }
+        // トライデント: 0.5 秒以上構えてから放したら投げる（激流つきは飛ぶ）
+        if shared.tables.name(id) == "minecraft:trident" {
+            s.body.using = None;
+            if held_now && s.body.age >= start + 10 {
+                if s.inv.held().is_some_and(|h| super::enchant::level(h, 30) > 0) {
+                    riptide(s, shared, true);
+                } else {
+                    s.events.push(Event::ThrowTrident);
+                }
+            }
+            return;
+        }
+        // 行動パックの shooter: 引いた長さで強さ（scale_power_by_draw_duration）、ammunition を 1 つ使う
+        if let Some(x) = crate::game::bp::item::get(shared.tables.name(id)).filter(|x| !x.ammo.is_empty()) {
+            s.body.using = None;
+            if held_now {
+                bp_shoot(s, shared, x, s.body.age.saturating_sub(start) as u32);
+            }
+            return;
+        }
+        if shared.tables.name(id) == "minecraft:bow" {
+            s.body.using = None;
+            // 引いた長さ（Java/統合版と同じ式）: f = t/20、力 = (f² + 2f)/3（最大 1）
+            let f = (s.body.age.saturating_sub(start)) as f32 / 20.0;
+            let power = ((f * f + 2.0 * f) / 3.0).min(1.0);
+            if power >= 0.1 && s.inv.held().is_some_and(|h| h.id == id) {
+                s.events.push(Event::Shoot(power));
+            }
+            return;
+        }
+    }
+    if let Some((start, id)) = s.body.using.take() {
+        let use_ticks = shared.body.foods.by_id.get(&id).map(|f| f.use_ticks).unwrap_or(32);
+        if action == 1 && s.inv.held().is_some_and(|h| h.id == id) && s.body.age + 4 >= start + use_ticks as u64 {
+            consume(s, shared);
+        }
+    }
+}
+
+/// Java の人: 食べ終わりの合図が来ない（サーバーが時間で決める）ので、使う時間が過ぎたら食べる（java/mod.rs の tick から）。
+pub fn java_finish_use(s: &mut Session, shared: &Shared) {
+    let Some((start, id)) = s.body.using else { return };
+    let name = shared.tables.name(id);
+    let foods = &shared.body.foods;
+    let drink = foods.milk == Some(id) || name == "minecraft:potion" || name == "minecraft:ominous_bottle";
+    let Some(use_ticks) = foods.by_id.get(&id).map(|f| f.use_ticks).or(drink.then_some(32)) else { return };
+    if s.body.age >= start + use_ticks as u64 {
+        s.body.using = None;
+        if s.inv.held().is_some_and(|h| h.id == id) {
+            consume(s, shared);
+        }
+    }
+}
+
+/// 手に持つ食べ物を 1 つ食べる。
+fn consume(s: &mut Session, shared: &Shared) {
+    let slot = s.inv.held_slot as usize;
+    let Some(held) = s.inv.main[slot].clone() else { return };
+    if std::env::var_os("KARO_DEBUG").is_some() {
+        eprintln!("食べる: {} が {} を食べた（満腹度 {}）", s.identity.display_name, shared.tables.name(held.id), s.body.food);
+    }
+    // スクリプトの itemCompleteUse
+    let used = s.body.using.map(|u| (s.body.age.saturating_sub(u.0)) as i64).unwrap_or(0);
+    crate::script::events::item_use(crate::script::events::k::USE_DONE, s, shared, Some(&held), used);
+    let foods = &shared.body.foods;
+    let leftover;
+    if foods.milk == Some(held.id) {
+        for e in s.body.effects.list.clone() {
+            s.remove_effect(e.id);
+        }
+        leftover = foods.bucket;
+    } else if shared.tables.name(held.id) == "minecraft:ominous_bottle" {
+        // 不吉な瓶: 不吉な予感（強さ = meta 0〜4、100 分）。瓶は残らない
+        s.add_effect(effects::BAD_OMEN, held.meta.min(4) as i32, 120000, true);
+        leftover = None;
+    } else if shared.tables.name(held.id) == "minecraft:potion" {
+        for (id, amp, ticks) in effects::potion_effects(held.meta) {
+            s.add_effect(id, amp, ticks, true);
+        }
+        leftover = shared.tables.by_name("minecraft:glass_bottle").map(|i| i.id);
+    } else if let Some(f) = foods.by_id.get(&held.id).cloned() {
+        saturate(s, f.nutrition, f.saturation);
+        for e in &f.effects {
+            if s.body.rng.f32() < e.chance {
+                s.add_effect(e.id, e.amplifier, e.ticks, true);
+            }
+        }
+        for id in &f.remove_effects {
+            s.remove_effect(*id);
+        }
+        leftover = f.converts_to;
+    } else {
+        return;
+    }
+    if s.game_mode != 1 {
+        let mut h = held;
+        h.count = h.count.saturating_sub(1);
+        let rest = (h.count > 0).then_some(h);
+        let empty = rest.is_none();
+        s.inv.set(super::inventory::Inv::Main, slot, rest);
+        if let Some(id) = leftover {
+            let st = super::items::Stack { id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
+            if empty {
+                s.inv.set(super::inventory::Inv::Main, slot, Some(st));
+            } else {
+                let (rest, touched) = s.inv.add(st, &shared.tables);
+                for t in touched {
+                    s.resend_slot(t);
+                }
+                if let Some(r) = rest {
+                    s.events.push(Event::Drop(vec![r]));
+                }
+            }
+        }
+        s.resend_slot(slot);
+        s.events.push(Event::Equipment);
+    }
+}
+
+// ---- 毎 tick ----
+
+/// 周りのブロックを見る（体の箱に重なるブロック・目の高さ・足の下）。
+fn look_around(s: &Session, shared: &Shared) -> Env {
+    let mut env = Env::default();
+    let Some(w) = shared.world() else { return env };
+    let get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+    let kinds = &shared.body.kinds;
+    let (x, z) = (s.position[0], s.position[2]);
+    let feet = s.position[1] - 1.62;
+    let eye = s.position[1];
+    // 体の箱（幅 0.6・高さ 1.8）を少し広げて重なるブロック
+    let (x0, x1) = ((x - 0.31).floor() as i32, (x + 0.31).floor() as i32);
+    let (z0, z1) = ((z - 0.31).floor() as i32, (z + 0.31).floor() as i32);
+    let (y0, y1) = ((feet + 0.01).floor() as i32, (feet + 1.79).floor() as i32);
+    for bx in x0..=x1 {
+        for bz in z0..=z1 {
+            for by in y0..=y1 {
+                let h = get([bx, by, bz]);
+                let Some(k) = kinds.get(&h) else { continue };
+                let inside = bx == x.floor() as i32 && bz == z.floor() as i32;
+                match *k {
+                    Kind::Lava => env.lava |= inside || by == y0,
+                    Kind::Water(_) if by == y0 && inside => env.water_feet = true,
+                    Kind::Fire(d) | Kind::Campfire(d) if inside => env.fire = env.fire.max(d),
+                    Kind::Cactus => env.cactus = true,
+                    Kind::SweetBerry(g) if inside && g > 0 => env.berry = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    // 目の高さ（溺れる・窒息）
+    let ep = [x.floor() as i32, eye.floor() as i32, z.floor() as i32];
+    let eh = get(ep);
+    match kinds.get(&eh) {
+        Some(Kind::Water(depth)) => {
+            // dragonfly の insideOfWater: 水面の高さより目が下なら水の中
+            let d = if *depth >= 8 { 1.0 } else { *depth as f32 + 1.0 };
+            env.eye_water = eye < (ep[1] + 1) as f32 - (d / 9.0 - 0.111_111_11);
+        }
+        _ => {
+            if let Some(p) = shared.tables.blocks.get(&eh) {
+                if p.diffuse.is_none() {
+                    let (lx, ly, lz) = (x - ep[0] as f32, eye - ep[1] as f32, z - ep[2] as f32);
+                    env.eye_solid = p.boxes.iter().any(|b| lx >= b[0] && lx <= b[3] && ly >= b[1] && ly <= b[4] && lz >= b[2] && lz <= b[5]);
+                }
+            }
+        }
+    }
+    // 足の下（マグマ）
+    let below = get([x.floor() as i32, (feet - 0.05).floor() as i32, z.floor() as i32]);
+    env.magma_below = kinds.get(&below) == Some(&Kind::Magma) && (feet - feet.floor()) < 0.06;
+    // 焚き火は上に立っても燃える（足の下が焚き火）
+    if let Some(Kind::Campfire(d)) = kinds.get(&below) {
+        env.fire = env.fire.max(*d);
+    }
+    env
+}
+
+/// 1 人分の 1 tick。
+fn tick_one(s: &mut Session, shared: &Shared) {
+    s.body.age += 1;
+    let age = s.body.age;
+    // 即時の効果
+    for e in std::mem::take(&mut s.body.pending_instant) {
+        apply_instant(s, shared, &e);
+    }
+    if s.dead {
+        return;
+    }
+    // 食べている物が手から変わったら、または使う時間を大きく過ぎても終わりの合図が来なければやめる
+    // （「使っている」の印が残ると、食べる動きが続いて見える）
+    if let Some((start, id)) = s.body.using {
+        let limit = shared.body.foods.by_id.get(&id).map(|f| f.use_ticks).unwrap_or(32) as u64 + 10;
+        if s.inv.held().map(|h| h.id) != Some(id) || age > start + limit {
+            s.body.using = None;
+        }
+    }
+    // 効果
+    if !s.body.effects.list.is_empty() {
+        let mut ap = effects::Applied::default();
+        let ended = s.body.effects.tick(s.health, &mut ap);
+        for e in ended {
+            s.queue(effects::mob_effect_remove(s.runtime_id, e.id, s.client_tick));
+            end_effect(s, &e);
+        }
+        if ap.heal > 0.0 {
+            heal(s, ap.heal, "Regeneration");
+        }
+        for (d, key, _) in ap.hurt {
+            hurt(s, shared, d, Source::new(key, false, true, false));
+        }
+        if ap.exhaust > 0.0 {
+            exhaust(s, shared, ap.exhaust);
+        }
+    }
+    if s.dead {
+        return;
+    }
+    if s.body.gliding {
+        tick_glide(s, shared);
+    }
+    // 空腹（dragonfly の tickFood）
+    let diff = shared.body.difficulty();
+    let natural = shared.body.gamerules.bool("naturalregeneration");
+    let peaceful = diff == 0;
+    let ft = s.body.food_tick;
+    // 満腹で隠し満腹度があるときの速い回復（Java の 1 秒ごと）は統合版には無い。BDS 1.26.66 で確かめた: 満腹・隠し満腹度 4 でも 4 秒（80 tick）に 1 回だけ
+    if ft % 10 == 0 && peaceful {
+        if peaceful && s.body.food < 20 {
+            saturate(s, 1, 0.0);
+        }
+        if ft % 20 == 0 && natural {
+            regenerate(s, shared, true);
+        }
+    }
+    if ft == 1 {
+        if s.body.food >= 18 && natural {
+            regenerate(s, shared, !peaceful);
+        } else if s.body.food == 0 && takes_damage(s) {
+            // 飢え: イージーは 10・ノーマルは 2 まで、ハードは死ぬまで（dragonfly の StarvationHealthLimit）
+            let limit = match diff {
+                0 => 20.0,
+                1 => 10.0,
+                2 => 2.0,
+                _ => -1.0,
+            };
+            if s.health > limit {
+                hurt(s, shared, 1.0, Source::new("death.attack.starve", false, false, false));
+            }
+        }
+    }
+    s.body.food_tick = if ft >= 80 { 1 } else { ft + 1 };
+    if !takes_damage(s) {
+        s.body.fire_ticks = 0;
+        if s.body.air != s.body.max_air {
+            s.body.air = s.body.max_air;
+        }
+        return;
+    }
+    // 周りのブロック（動いたときか 1 秒ごと）
+    let key = [(s.position[0] * 8.0).floor() as i32, (s.position[1] * 8.0).floor() as i32, (s.position[2] * 8.0).floor() as i32];
+    let moved = key != s.body.env_key;
+    if moved || age >= s.body.env_age + 20 {
+        s.body.env = look_around(s, shared);
+        s.body.env_key = key;
+        s.body.env_age = age;
+    }
+    let env = s.body.env;
+    // 奈落: 世界の下（-64）より 64 下
+    if s.position[1] - 1.62 < -128.0 {
+        hurt(s, shared, 4.0, Source::void());
+    }
+    if env.lava {
+        // player.json の hurt_on_condition: 溶岩 4/tick（無敵時間で 0.5 秒に 1 回）・15 秒燃える（dragonfly）
+        // 溶岩・マグマは防具で減る（BDS で鉄の防具: /damage lava 10 → 6・溶岩に 2 秒 12 → 9.6）
+        hurt(s, shared, 4.0, Source::new("death.attack.lava", true, true, true));
+        set_on_fire(s, 300);
+    }
+    if env.fire > 0.0 {
+        hurt(s, shared, env.fire, Source::new("death.attack.inFire", false, true, true));
+        if s.body.fire_ticks < 160 {
+            set_on_fire(s, 160);
+        }
+    }
+    if env.cactus {
+        hurt(s, shared, 1.0, Source::new("death.attack.cactus", true, true, false));
+    }
+    if env.magma_below && !s.body.sneaking {
+        hurt(s, shared, 1.0, Source::new("death.attack.magma", true, true, true));
+    }
+    if env.berry && moved {
+        hurt(s, shared, 1.0, Source::new("death.attack.sweetBerry", true, true, false));
+    }
+    if env.eye_solid && s.game_mode != 6 {
+        if let Some(w) = shared.world() {
+            let ep = [s.position[0].floor() as i32, s.position[1].floor() as i32, s.position[2].floor() as i32];
+            let h = w.block_at(ep, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+            eprintln!("窒息: {} 目 {:?} ブロック {:?} {}", s.identity.display_name, s.position, ep, shared.blocks.by_hash(h).map(|b| b.name.as_str()).unwrap_or("?"));
+        }
+        hurt(s, shared, 1.0, Source::new("death.attack.inWall", false, false, false));
+    }
+    // 燃える: 1 秒に 1。水に入ったら消える
+    if s.body.fire_ticks > 0 {
+        if env.water_feet || env.eye_water {
+            s.body.fire_ticks = 0;
+        } else {
+            s.body.fire_ticks -= 1;
+            if s.body.fire_ticks % 20 == 0 {
+                hurt(s, shared, 1.0, Source::new("death.attack.onFire", false, true, true));
+            }
+        }
+    }
+    // 空気（player.json の breathable: 15 秒・-1 秒で 2 ダメージ・3.75 秒で満タン）
+    let breathe = !env.eye_water || s.body.effects.has(effects::WATER_BREATHING) || s.body.effects.has(effects::CONDUIT_POWER) || s.body.effects.has(effects::BREATH_OF_THE_NAUTILUS);
+    s.body.breathing = breathe;
+    if !breathe {
+        let resp = s.inv.armor.first().and_then(|h| h.as_ref()).map(|h| enchantments(h).iter().find(|(id, _)| *id == 6).map(|e| e.1).unwrap_or(0)).unwrap_or(0);
+        if resp == 0 || s.body.rng.f32() >= resp as f32 / (resp as f32 + 1.0) {
+            s.body.air -= 1;
+            if s.body.air <= -20 {
+                s.body.air = 0;
+                hurt(s, shared, 2.0, Source::new("death.attack.drown", false, false, false));
+            }
+        }
+    } else if s.body.air < s.body.max_air {
+        s.body.air = (s.body.air + 4).min(s.body.max_air);
+    }
+}
+
+/// 自然回復（満腹度で回復するときは疲れ 6）。
+fn regenerate(s: &mut Session, shared: &Shared, exhausts: bool) {
+    if s.health >= s.body.max_health() {
+        return;
+    }
+    if heal(s, 1.0, "SelfHeal") > 0.0 && exhausts {
+        exhaust(s, shared, 6.0);
+    }
+}
+
+pub fn set_on_fire(s: &mut Session, ticks: i32) {
+    if s.body.effects.has(effects::FIRE_RESISTANCE) || !takes_damage(s) {
+        return;
+    }
+    s.body.fire_ticks = s.body.fire_ticks.max(ticks);
+}
+
+fn apply_instant(s: &mut Session, shared: &Shared, e: &Effect) {
+    let lvl = e.level().clamp(1, 30);
+    match e.id {
+        effects::INSTANT_HEALTH => {
+            heal(s, (2i32 << lvl) as f32, "Heal");
+        }
+        effects::INSTANT_DAMAGE => {
+            hurt(s, shared, (3i32 << lvl) as f32, Source::new("death.attack.magic", false, true, false));
+        }
+        effects::SATURATION => saturate(s, lvl, 2.0 * lvl as f32),
+        _ => {}
+    }
+}
+
+fn start_effect(s: &mut Session, e: &Effect) {
+    match e.id {
+        // 体力増強: 最大だけ増える（増えた分は空のハート。dragonfly と同じ）
+        effects::HEALTH_BOOST => s.body.send_health = true,
+        effects::ABSORPTION => {
+            s.body.absorption = 4.0 * e.level() as f32;
+            s.body.send_health = true;
+        }
+        effects::SPEED | effects::SLOWNESS => s.body.send_move = true,
+        _ => {}
+    }
+}
+
+fn end_effect(s: &mut Session, e: &Effect) {
+    match e.id {
+        // 体力増強が切れた: 最大を超えた分を削る（effects から外したあとに呼ばれる）
+        effects::HEALTH_BOOST => {
+            let max = s.body.max_health();
+            if s.health > max {
+                s.health = max;
+            }
+            s.body.send_health = true;
+        }
+        effects::ABSORPTION => {
+            s.body.absorption = 0.0;
+            s.body.send_health = true;
+        }
+        effects::SPEED | effects::SLOWNESS => s.body.send_move = true,
+        _ => {}
+    }
+}
+
+impl Session {
+    /// 効果を付ける（/effect からも使う）。ticks = -1 でずっと。付いたら true。
+    pub fn add_effect(&mut self, id: i32, amplifier: i32, ticks: i32, show_particles: bool) -> bool {
+        if self.dead {
+            return false;
+        }
+        let Some(ticks) = crate::script::events::effect_before(|| crate::script::events::pdesc(self), id, ticks) else { return false };
+        let e = Effect { id, amplifier: amplifier.clamp(0, 255), ticks, age: 0, particles: show_particles, ambient: false };
+        if effects::is_instant(id) {
+            self.body.pending_instant.push(e);
+            return true;
+        }
+        let Some((new, old)) = self.body.effects.add(e) else { return false };
+        if crate::script::events::wants(crate::script::events::k::EFFECT) {
+            crate::script::events::effect_added(crate::script::events::pdesc(self), new.id, new.amplifier, new.ticks);
+        }
+        if let Some(o) = &old {
+            self.queue(effects::mob_effect_remove(self.runtime_id, o.id, self.client_tick));
+            end_effect(self, o);
+        }
+        self.queue(effects::mob_effect(self.runtime_id, 1, &new, self.client_tick));
+        start_effect(self, &new);
+        true
+    }
+
+    /// 効果を消す（/effect clear からも使う）。
+    pub fn remove_effect(&mut self, id: i32) -> bool {
+        let Some(e) = self.body.effects.remove(id) else { return false };
+        self.queue(effects::mob_effect_remove(self.runtime_id, id, self.client_tick));
+        end_effect(self, &e);
+        true
+    }
+
+    /// 効果を全部消す。
+    pub fn clear_effects(&mut self) {
+        for e in self.body.effects.list.clone() {
+            self.remove_effect(e.id);
+        }
+    }
+
+    /// 経験値を足す（マイナスで減らす）。
+    pub fn add_experience(&mut self, n: i32) {
+        self.body.xp_total = self.body.xp_total.saturating_add(n).max(0);
+        self.body.send_xp = true;
+    }
+
+    /// レベルを足す（進み具合はそのまま。/xp <n>L 用）。
+    pub fn add_levels(&mut self, n: i32) {
+        let (lvl, prog) = self.body.level();
+        let to = (lvl + n).clamp(0, 24791);
+        self.body.xp_total = super::xp::for_levels(to) + (super::xp::for_level(to) as f32 * prog) as i32;
+        self.body.send_xp = true;
+    }
+
+    /// 満腹度などを決める（/effect や管理用）。
+    pub fn set_food(&mut self, food: i32, saturation: f32) {
+        self.body.food = food.clamp(0, 20);
+        self.body.saturation = saturation.clamp(0.0, self.body.food as f32);
+        self.body.send_food = true;
+    }
+
+    /// ダメージを受ける（/kill や /damage 用。死因は翻訳キー）。
+    pub fn damage(&mut self, shared: &Shared, dmg: f32, key: &'static str) -> f32 {
+        hurt(self, shared, dmg, Source::new(key, false, false, false))
+    }
+}
+
+/// 入っている全員の 1 tick（main の tick ごとに呼ぶ）。
+pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox) {
+    let mut to_all: Vec<(ConnId, Vec<u8>)> = vec![];
+    for (&id, s) in sessions.iter_mut() {
+        if s.state != State::InGame {
+            continue;
+        }
+        if !s.body.started {
+            s.body.started = true;
+            s.body.mark_all_dirty();
+            for e in s.body.effects.list.clone() {
+                s.queue(effects::mob_effect(s.runtime_id, 1, &e, s.client_tick));
+                start_effect(s, &e);
+            }
+        }
+        {
+            // この人の次元で（環境のダメージ・空気など。src/game/dim.rs）
+            let _dim = super::dim::enter(s.dim);
+            tick_one(s, shared);
+        }
+        // クロスボウを引いている音（BDS 1.26.66: 引き始め start・10 tick で middle・引き終わりで end。12/8 gt-join cmb の音）
+        if let Some((start, item)) = s.body.using {
+            if let Some(held) = s.inv.held().filter(|h| h.id == item && shared.tables.name(h.id) == "minecraft:crossbow") {
+                let n = s.body.age - start;
+                let full = super::mobs::arrows::charge_ticks(held);
+                let name = if n == 10 && full > 12 { Some("crossbow.loading.middle") } else if n == full { Some("crossbow.loading.end") } else { None };
+                if let Some(name) = name {
+                    let p = s.position;
+                    // 引いている本人にも聞こえる（BDS）。to_all は本人を除くので、本人には別に送る
+                    let pkt = super::mobs::mob_sound(name, p, "");
+                    s.queue(pkt.clone());
+                    to_all.push((id, pkt));
+                }
+            }
+        }
+        // 行動パックの use_modifiers の物（食べ物でない）: 使う時間が過ぎたら使い終わり（itemCompleteUse）
+        if let Some((start, item)) = s.body.using {
+            let t = crate::game::bp::item::get(shared.tables.name(item)).and_then(|x| x.use_ticks).filter(|_| !shared.body.foods.by_id.contains_key(&item));
+            if let Some(t) = t {
+                if s.body.age >= start + t as u64 {
+                    s.body.using = None;
+                    let held = s.inv.held().filter(|h| h.id == item).cloned();
+                    if held.is_some() {
+                        crate::script::events::item_use(crate::script::events::k::USE_DONE, s, shared, held.as_ref(), t as i64);
+                    }
+                }
+            }
+        }
+        // 食べている粒（4 tick ごと。dragonfly の EatAction）
+        if let Some((start, item)) = s.body.using {
+            if (s.body.age - start) % 4 == 3 && shared.body.foods.by_id.contains_key(&item) {
+                let meta = s.inv.held().map(|h| h.meta).unwrap_or(0) as i32;
+                to_all.push((id, pk::actor_event(s.runtime_id, 57, ((item as i32) << 16) | meta)));
+            }
+        }
+        // 変わった値を送る
+        if s.body.send_health {
+            s.body.send_health = false;
+            let p = pk::update_attributes(s.runtime_id, &health_attrs(s), s.tick);
+            s.queue(p);
+        }
+        if s.body.send_food {
+            s.body.send_food = false;
+            let p = pk::update_attributes(s.runtime_id, &hunger_attrs(&s.body), s.tick);
+            s.queue(p);
+        }
+        if s.body.send_xp {
+            s.body.send_xp = false;
+            let p = pk::update_attributes(s.runtime_id, &xp_attrs(&s.body), s.tick);
+            s.queue(p);
+        }
+        if s.body.send_move {
+            s.body.send_move = false;
+            let p = pk::update_attributes(s.runtime_id, &[pk::Attr { name: "minecraft:movement", min: 0.0, max: f32::MAX, value: s.body.effects.movement(), default: 0.1 }], s.tick);
+            s.queue(p);
+        }
+        let m = s.body.meta();
+        let before = s.body.sent_meta;
+        if before != Some(m) {
+            s.body.sent_meta = Some(m);
+            let p = pk::set_actor_data_player_meta(s.runtime_id, s.client_tick, &m);
+            // 空気だけ変わったなら自分だけ。フラグ・色が変わったら全員へ
+            let only_air = before.is_some_and(|b| b.extra_flags == m.extra_flags && b.effect_colour == m.effect_colour && b.effect_ambient == m.effect_ambient && b.breathing == m.breathing && b.flags2 == m.flags2 && b.ghost == m.ghost && b.bed == m.bed);
+            // 自分へはクライアントの tick で（古い tick だと自分の画面に当てない）、ほかの人へは 0
+            s.queue(p);
+            if !only_air {
+                to_all.push((id, pk::set_actor_data_player_meta(s.runtime_id, 0, &m)));
+            }
+        }
+    }
+    for (id, p) in to_all {
+        let _dim = super::dim::enter(sessions.get(&id).map(|s| s.dim).unwrap_or(0));
+        out.broadcast(sessions, &p, Some(id));
+    }
+}
+
+// ---- 保存（BDS の player_server_* と同じ名前） ----
+
+fn attr(name: &str, cur: f32, base: f32, max: f32) -> Value {
+    let mut c = Compound::new();
+    c.insert("Name", Value::String(name.into()));
+    c.insert("Current", Value::Float(cur));
+    c.insert("Base", Value::Float(base));
+    c.insert("Max", Value::Float(max));
+    c.insert("Min", Value::Float(0.0));
+    Value::Compound(c)
+}
+
+/// Attributes・PlayerLevel・PlayerLevelProgress・ActiveEffects・Air・Fire を書く。
+pub fn to_nbt(s: &Session, c: &mut Compound) {
+    let b = &s.body;
+    let (lvl, prog) = b.level();
+    let dead = s.dead;
+    c.insert(
+        "Attributes",
+        Value::List(
+            10,
+            vec![
+                attr("minecraft:health", if dead { 20.0 } else { s.health }, 20.0, b.max_health()),
+                attr("minecraft:absorption", b.absorption, 0.0, 16.0),
+                attr("minecraft:player.hunger", if dead { 20.0 } else { b.food as f32 }, 20.0, 20.0),
+                attr("minecraft:player.saturation", if dead { 5.0 } else { b.saturation }, 5.0, 20.0),
+                attr("minecraft:player.exhaustion", b.exhaustion, 0.0, 5.0),
+                attr("minecraft:player.level", lvl as f32, 0.0, 24791.0),
+                attr("minecraft:player.experience", prog, 0.0, 1.0),
+                attr("minecraft:movement", 0.1, 0.1, f32::MAX),
+            ],
+        ),
+    );
+    c.insert("PlayerLevel", Value::Int(lvl));
+    c.insert("PlayerLevelProgress", Value::Float(prog));
+    c.insert("Air", Value::Short(b.air.clamp(0, 300) as i16));
+    c.insert("Fire", Value::Short(b.fire_ticks.clamp(0, 32767) as i16));
+    c.insert("TimeSinceRest", Value::Int(b.since_rest.max(0)));
+    if let Some(e) = b.effects.to_nbt() {
+        c.insert("ActiveEffects", e);
+    }
+}
+
+pub fn from_nbt(s: &mut Session, c: &Compound) {
+    let b = &mut s.body;
+    if let Some(Value::List(_, l)) = c.get("Attributes") {
+        for a in l {
+            let Value::Compound(a) = a else { continue };
+            let Some(Value::String(n)) = a.get("Name") else { continue };
+            let Some(Value::Float(v)) = a.get("Current") else { continue };
+            match n.as_str() {
+                "minecraft:player.hunger" => b.food = (*v as i32).clamp(0, 20),
+                "minecraft:player.saturation" => b.saturation = v.clamp(0.0, 20.0),
+                "minecraft:player.exhaustion" => b.exhaustion = v.clamp(0.0, 4.0),
+                "minecraft:absorption" => b.absorption = v.clamp(0.0, 1000.0),
+                _ => {}
+            }
+        }
+    }
+    let lvl = c.int("PlayerLevel").unwrap_or(0).clamp(0, 24791) as i32;
+    let prog = match c.get("PlayerLevelProgress") {
+        Some(Value::Float(f)) => f.clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    // 四捨五入（12/8: 切り捨てで 29×0.4483=12.99→12 になり、BDS との往復で 1 ずつ減っていた）
+    b.xp_total = super::xp::for_levels(lvl) + (super::xp::for_level(lvl) as f32 * prog).round() as i32;
+    if let Some(a) = c.int("Air") {
+        b.air = (a as i32).clamp(0, 300);
+    }
+    if let Some(f) = c.int("Fire") {
+        b.fire_ticks = (f as i32).max(0);
+    }
+    if let Some(t) = c.int("TimeSinceRest") {
+        b.since_rest = (t as i32).max(0);
+    }
+    b.effects = Effects::from_nbt(c);
+}
+
+/// クロスボウに込める物があるか（オフハンドの花火・矢、持ち物の矢）
+pub fn has_crossbow_ammo(s: &Session, shared: &Shared) -> bool {
+    let fw = shared.tables.by_name("minecraft:firework_rocket").map(|i| i.id);
+    has_arrow(s, shared) || s.inv.offhand.first().and_then(|x| x.as_ref()).is_some_and(|x| Some(x.id) == fw)
+}
+
+/// 持ち物に矢があるか
+pub fn has_arrow(s: &Session, shared: &Shared) -> bool {
+    let Some(arrow) = shared.tables.by_name("minecraft:arrow").map(|i| i.id) else { return false };
+    s.inv.main.iter().chain(s.inv.offhand.iter()).flatten().any(|x| x.id == arrow)
+}
+
+/// 矢を 1 本使う（オフハンドが先）。無限のエンチャント（22）ならサバイバルでも減らさない
+pub fn take_arrow(s: &mut Session, shared: &Shared) -> bool {
+    take_arrow_stack(s, shared).is_some()
+}
+
+/// 矢を 1 本使い、使った矢（1 本）を返す。クリエイティブはふつうの矢。
+pub fn take_arrow_stack(s: &mut Session, shared: &Shared) -> Option<super::items::Stack> {
+    let infinity = s.inv.held().map(enchantments).unwrap_or_default().iter().any(|e| e.0 == 22);
+    take_ammo(s, shared, &["minecraft:arrow"], infinity)
+}
+
+/// クロスボウに込める物（オフハンドの花火か矢 → 持ち物の矢）。クリエイティブは減らさない。
+pub fn take_crossbow_ammo(s: &mut Session, shared: &Shared) -> Option<super::items::Stack> {
+    take_ammo(s, shared, &["minecraft:firework_rocket", "minecraft:arrow"], false)
+}
+
+/// names のどれかをオフハンド → 持ち物の順に探して 1 つ使う（keep なら減らさない）。
+fn take_ammo(s: &mut Session, shared: &Shared, names: &[&str], keep: bool) -> Option<super::items::Stack> {
+    let ids: Vec<i16> = names.iter().filter_map(|n| shared.tables.by_name(n).map(|i| i.id)).collect();
+    let arrow = shared.tables.by_name("minecraft:arrow").map(|i| i.id)?;
+    let creative = s.game_mode == 1;
+    let one = |x: &super::items::Stack| {
+        let mut o = x.clone();
+        o.count = 1;
+        o.stack_id = 0;
+        o
+    };
+    if let Some(Some(x)) = s.inv.offhand.first_mut() {
+        if ids.contains(&x.id) {
+            let got = one(x);
+            if !keep && !creative {
+                x.count -= 1;
+                if x.count == 0 {
+                    s.inv.offhand[0] = None;
+                }
+                s.send_inventory(shared);
+            }
+            return Some(got);
+        }
+    }
+    // 持ち物は矢だけ（花火はオフハンドから）
+    for slot in 0..s.inv.main.len() {
+        if s.inv.main[slot].as_ref().is_some_and(|x| x.id == arrow) {
+            let got = one(s.inv.main[slot].as_ref().unwrap());
+            if !keep && !creative {
+                let x = s.inv.main[slot].as_mut().unwrap();
+                x.count -= 1;
+                if x.count == 0 {
+                    s.inv.main[slot] = None;
+                }
+                s.resend_slot(slot);
+            }
+            return Some(got);
+        }
+    }
+    creative.then_some(super::items::Stack { id: arrow, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 })
+}
+
+/// 盾で防げるか（from = 当ててきた所）。防げたら盾を傷め、斧なら 5 秒使えなくする。
+pub fn try_block(s: &mut Session, shared: &Shared, from: [f32; 3], dmg: f32, axe: bool) -> bool {
+    if !s.body.blocking || s.dead {
+        return false;
+    }
+    // 前（向いている方の左右 90 度ずつ）から来たものだけ
+    let yaw = s.yaw.to_radians();
+    let look = [-yaw.sin(), yaw.cos()];
+    let to = [from[0] - s.position[0], from[2] - s.position[2]];
+    if look[0] * to[0] + look[1] * to[1] <= 0.0 {
+        return false;
+    }
+    let shield = shared.tables.shield_id;
+    let durability = shared.tables.info(shield).map(|i| i.durability).filter(|d| *d > 0).unwrap_or(336);
+    if matches!(s.game_mode, 0 | 2) && dmg >= 3.0 {
+        let n = 1 + dmg.floor() as i32;
+        if s.inv.offhand.first().and_then(|x| x.as_ref()).is_some_and(|x| x.id == shield) {
+            let st = s.inv.offhand[0].take().unwrap();
+            s.inv.offhand[0] = damage_stack(st, n, durability);
+            s.send_inventory(shared);
+        } else if let Some(h) = s.inv.held().cloned() {
+            let slot = s.inv.held_slot as usize;
+            s.inv.set(super::inventory::Inv::Main, slot, damage_stack(h, n, durability));
+            s.resend_slot(slot);
+        }
+        s.events.push(Event::Equipment);
+    }
+    if axe {
+        s.body.shield_ready = s.body.age + 100;
+        s.body.blocking = false;
+    }
+    let p = s.position;
+    s.events.push(Event::Broadcast(crate::game::mobs::mob_sound(if axe { "break" } else { "item.shield.block" }, p, "minecraft:player")));
+    true
+}
+
+/// 行動パックの shooter で撃つ（release から）。矢ならバニラの矢、ほかは弾の projectile_entity
+fn bp_shoot(s: &mut Session, shared: &Shared, x: &crate::game::bp::item::ItemX, draw: u32) {
+    let power = if x.scale_by_draw && x.max_draw > 0 { (draw as f32 / x.max_draw as f32).min(1.0) } else { 1.0 };
+    if power < 0.1 || crate::game::bp::item::cooling(s.runtime_id, x, s.body.age) {
+        return;
+    }
+    let creative = s.game_mode == 1;
+    // 弾を探す（持っている物以外の全部の枠）
+    let held_slot = s.inv.held_slot as usize;
+    let mut found = None;
+    for (i, st) in s.inv.main.iter().enumerate() {
+        if let Some(st) = st {
+            let n = shared.tables.name(st.id);
+            if i != held_slot && x.ammo.iter().any(|a| a == n) {
+                found = Some((i, n.to_string()));
+                break;
+            }
+        }
+    }
+    let Some((slot, ammo)) = found.or_else(|| creative.then(|| (usize::MAX, x.ammo[0].clone()))) else { return };
+    if ammo == "minecraft:arrow" {
+        s.events.push(Event::Shoot(power));
+        return;
+    }
+    let Some(def) = crate::game::bp::item::get(&ammo).and_then(|a| a.projectile.clone()) else { return };
+    if !creative && slot != usize::MAX {
+        if let Some(mut st) = s.inv.main[slot].clone() {
+            st.count -= 1;
+            s.inv.set(super::inventory::Inv::Main, slot, (st.count > 0).then_some(st));
+            s.resend_slot(slot);
+        }
+    }
+    crate::game::bp::item::start_cooldown(s.runtime_id, x, s.body.age);
+    s.events.push(Event::BpShoot(def, power));
+}

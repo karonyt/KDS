@@ -1,0 +1,6 @@
+{"format_version": "1.21.40", "minecraft:block": {"description": {"identifier": "karo:g2_ore", "menu_category": {"category": "construction"}},
+ "components": {"minecraft:geometry": "minecraft:geometry.full_block",
+   "minecraft:material_instances": {"*": {"texture": "stone", "render_method": "opaque"}},
+   "minecraft:destructible_by_mining": {"seconds_to_destroy": 10, "item_specific_speeds": [
+   {"item": "minecraft:wooden_pickaxe", "destroy_speed": 20},
+   {"item": {"tags": "q.any_tag('minecraft:is_shovel')"}, "destroy_speed": 5}]}}}}

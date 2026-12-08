@@ -1,0 +1,13 @@
+{"format_version":"1.21.40","minecraft:entity":{"description":{"identifier":"t:knight","is_spawnable":false,"is_summonable":true},
+ "components":{"minecraft:health":{"value":20,"max":20},"minecraft:type_family":{"family":["knight","mob"]},"minecraft:collision_box":{"width":0.6,"height":1.8},
+  "minecraft:physics":{},"minecraft:movement":{"value":0.25},"minecraft:persistent":{},"minecraft:navigation.walk":{},"minecraft:movement.basic":{},"minecraft:jump.static":{},
+  "minecraft:equipment":{"table":"loot_tables/t_gear.json","slot_drop_chance":[{"slot":"slot.weapon.mainhand","drop_chance":1.0},{"slot":"slot.armor.head","drop_chance":1.0}]},
+  "minecraft:shareables":{"items":[
+    {"item":"minecraft:diamond_sword","want_amount":1,"surplus_amount":1,"priority":0},
+    {"item":"minecraft:iron_sword","want_amount":1,"surplus_amount":1,"priority":1},
+    {"item":"minecraft:diamond_helmet","want_amount":1,"surplus_amount":1,"priority":0},
+    {"item":"minecraft:iron_helmet","want_amount":1,"surplus_amount":1,"priority":1},
+    {"item":"minecraft:bread","want_amount":3,"surplus_amount":3,"stored_in_inventory":true,"max_amount":6}]},
+  "minecraft:inventory":{"inventory_size":8,"private":true},
+  "minecraft:behavior.pickup_items":{"priority":2,"max_dist":6,"goal_radius":1.5,"speed_multiplier":1.0,"can_pickup_to_hand_or_equipment":true},
+  "minecraft:behavior.equip_item":{"priority":1}}}}

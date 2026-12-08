@@ -1,0 +1,28 @@
+ans close   # チュートリアルの 1 ページ目
+sleep 12
+mark
+ans btn:"miner"
+ans close   # 職業の稼ぎ方（初回だけ）
+ans close   # 一覧へ戻る
+cmd /jobs
+expect jobs.title
+sleep 3
+cmd /tag @s list
+expect mcjobs_miner
+look
+mark
+cmd /eco
+sleep 2
+look
+mark
+cmd /menu
+sleep 3
+look
+mark
+cmd /mc
+sleep 3
+look
+mark
+cmd /help eco
+sleep 2
+look

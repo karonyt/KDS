@@ -1,0 +1,10 @@
+{"format_version":"1.21.40","minecraft:entity":{"description":{"identifier":"t:ticker","is_spawnable":false,"is_summonable":true,
+  "properties":{"t:n":{"type":"int","range":[0,10],"default":0,"client_sync":true}},
+  "animations":{"ctl":"controller.animation.t_ticker"},"scripts":{"animate":["ctl"]}},
+ "components":{"minecraft:health":{"value":10,"max":10},"minecraft:collision_box":{"width":0.6,"height":0.9},"minecraft:physics":{},"minecraft:persistent":{},
+  "minecraft:timer":{"looping":true,"time":1,"time_down_event":{"event":"t:tick"}}},
+ "events":{
+  "t:tick":{"sequence":[
+    {"filters":{"test":"has_tag","subject":"self","value":"ticked"},"queue_command":{"command":"say ticker-second"}},
+    {"filters":{"none_of":[{"test":"has_tag","subject":"self","value":"ticked"}]},"queue_command":{"command":"tag @s add ticked"}}]},
+  "t:inc":{"set_property":{"t:n":"math.min(q.property('t:n') + 2, 10)"}}}}}

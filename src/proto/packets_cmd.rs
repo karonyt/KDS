@@ -1,0 +1,211 @@
+//! コマンドで使うパケット（gophertunnel v1.63.0 の packet/ の Marshal に合わせる）。
+
+use super::io::{Reader, Result};
+use super::packets::packet;
+
+/// CommandRequest の送り主（返事の CommandOutput にそのまま入れて返す）。
+#[derive(Clone, Debug, Default)]
+pub struct CommandOrigin {
+    /// "player" など（文字の列挙）
+    pub origin: String,
+    /// 読んだままの 16 バイト（並べ替えずに返す）
+    pub uuid_raw: [u8; 16],
+    pub request_id: String,
+    pub player_unique_id: i64,
+}
+
+/// CommandRequest（コマンド行・送り主・Internal・版）。
+pub fn read_command_request(r: &mut Reader) -> Result<(String, CommandOrigin)> {
+    let line = r.string()?;
+    let origin = r.string()?;
+    let mut uuid_raw = [0u8; 16];
+    uuid_raw.copy_from_slice(r.take(16)?);
+    let request_id = r.string()?;
+    let player_unique_id = r.i64()?;
+    Ok((line, CommandOrigin { origin, uuid_raw, request_id, player_unique_id }))
+}
+
+/// CommandOutput（type "alloutput"）。messages は (翻訳キー, 成功か, 引数)。
+pub fn command_output(o: &CommandOrigin, success_count: u32, messages: &[(String, bool, Vec<String>)]) -> Vec<u8> {
+    packet(79, |w| {
+        w.string(if o.origin.is_empty() { "player" } else { &o.origin });
+        w.bytes(&o.uuid_raw);
+        w.string(&o.request_id).i64(o.player_unique_id);
+        w.string("alloutput").u32(success_count);
+        w.varu32(messages.len() as u32);
+        for (m, ok, params) in messages {
+            w.string(m).bool(*ok).varu32(params.len() as u32);
+            for p in params {
+                w.string(p);
+            }
+        }
+        w.bool(false); // DataSet なし
+    })
+}
+
+/// Text の type 10（object）・9（object whisper）・11（object announcement）。中身は rawtext の JSON。
+pub fn text_object(ty: u8, json: &str) -> Vec<u8> {
+    packet(9, |w| {
+        // BDS の JSON の文（tellraw・sendMessage）は末尾に改行が付く（12/8 ロビーで撮った 1.26.66.1）
+        if json.ends_with('\n') {
+            w.bool(false).u8(0).u8(ty).string(json);
+        } else {
+            w.bool(false).u8(0).u8(ty).string(&format!("{json}\n"));
+        }
+        w.string("").string("").bool(false);
+    })
+}
+
+/// Text の type 8（announcement、/say）: 「[名前] 本文」。
+pub fn text_announcement(source: &str, message: &str) -> Vec<u8> {
+    packet(9, |w| {
+        w.bool(false).u8(1).u8(8).string(source).string(message);
+        w.string("").string("").bool(false);
+    })
+}
+
+/// Text の発言者つきの形（type 1 chat・7 whisper・8 announcement）。
+pub fn text_with_source(ty: u8, source: &str, message: &str) -> Vec<u8> {
+    packet(9, |w| {
+        w.bool(false).u8(1).u8(ty).string(source).string(message);
+        w.string("").string("").bool(false);
+    })
+}
+
+/// SetTitle。action: 0 clear・1 reset・2 title・3 subtitle・4 actionbar・5 times・6/7/8 は JSON（title/subtitle/actionbar）。
+pub fn set_title(action: i32, text: &str, times: [i32; 3]) -> Vec<u8> {
+    packet(88, |w| {
+        w.vari32(action).string(text).vari32(times[0]).vari32(times[1]).vari32(times[2]);
+        w.string("").string("").string("");
+    })
+}
+
+/// PlaySound（位置は 8 倍の BlockPos）。
+pub fn play_sound(name: &str, pos: [f32; 3], volume: f32, pitch: f32) -> Vec<u8> {
+    packet(86, |w| {
+        w.string(name);
+        w.block_pos([(pos[0] * 8.0) as i32, (pos[1] * 8.0) as i32, (pos[2] * 8.0) as i32]);
+        w.f32(volume).f32(pitch).vari32(0).bool(false);
+        w.bool(false).bool(false); // Handle・PlaybackPositionSeconds なし
+    })
+}
+
+pub fn stop_sound(name: &str, all: bool) -> Vec<u8> {
+    packet(87, |w| {
+        w.string(name).bool(all).bool(false);
+    })
+}
+
+/// SpawnParticleEffect（次元・エンティティ -1・位置・名前・MoLang なし）。
+pub fn spawn_particle(dim: u8, pos: [f32; 3], name: &str) -> Vec<u8> {
+    packet(118, |w| {
+        w.u8(dim).vari64(-1).vec3(pos).string(name).bool(false);
+    })
+}
+
+/// SpawnParticleEffect に MoLang の変数（JSON。BDS はスクリプトからは無くても "[]\n" を付ける）を付けて
+pub fn spawn_particle_molang(dim: u8, pos: [f32; 3], name: &str, molang: &str) -> Vec<u8> {
+    packet(118, |w| {
+        w.u8(dim).vari64(-1).vec3(pos).string(name).bool(true).string(molang);
+    })
+}
+
+/// CameraShake（type 0 位置・1 回転、action 0 add・1 stop）。
+pub fn camera_shake(intensity: f32, duration: f32, ty: u8, action: u8) -> Vec<u8> {
+    packet(159, |w| {
+        w.f32(intensity).f32(duration).u8(ty).u8(action);
+    })
+}
+
+pub fn player_fog(stack: &[String]) -> Vec<u8> {
+    packet(160, |w| {
+        w.varu32(stack.len() as u32);
+        for s in stack {
+            w.string(s);
+        }
+    })
+}
+
+/// SetHud（要素の番号・0 hide/1 reset）。
+pub fn set_hud(elements: &[i32], visibility: i32) -> Vec<u8> {
+    packet(308, |w| {
+        w.varu32(elements.len() as u32);
+        for e in elements {
+            w.vari32(*e);
+        }
+        w.vari32(visibility);
+    })
+}
+
+pub fn set_display_objective(slot: &str, objective: &str, display: &str, criteria: &str, sort: i32) -> Vec<u8> {
+    packet(107, |w| {
+        w.string(slot).string(objective).string(display).string(criteria).vari32(sort);
+    })
+}
+
+pub fn remove_objective(name: &str) -> Vec<u8> {
+    packet(106, |w| {
+        w.string(name);
+    })
+}
+
+/// スコアの 1 行。
+pub enum ScoreEntry<'a> {
+    /// 消す（entry id, objective）
+    Remove(i64, &'a str),
+    /// プレイヤー（entry id, objective, 点, unique id）
+    Player(i64, &'a str, i32, i64),
+    /// 名前だけ（entry id, objective, 点, 表示名）
+    Fake(i64, &'a str, i32, &'a str),
+}
+
+/// SetScore（ScoreboardEntry: varuint32 の種類 → 種類の名前 → entry id → 中身）。
+pub fn set_score(entries: &[ScoreEntry]) -> Vec<u8> {
+    packet(108, |w| {
+        w.varu32(entries.len() as u32);
+        for e in entries {
+            match e {
+                ScoreEntry::Remove(id, obj) => {
+                    w.varu32(0).string("remove").vari64(*id);
+                    w.bool(true).string(obj);
+                }
+                ScoreEntry::Player(id, obj, score, uid) => {
+                    w.varu32(1).string("changeplayer").vari64(*id);
+                    w.string(obj).i32(*score).vari64(*uid);
+                }
+                ScoreEntry::Fake(id, obj, score, name) => {
+                    w.varu32(3).string("changefakeplayer").vari64(*id);
+                    w.string(obj).i32(*score).string(name);
+                }
+            }
+        }
+    })
+}
+
+/// UpdateSoftEnum（action 0 add・1 remove・2 set）。
+pub fn update_soft_enum(name: &str, options: &[String], action: u8) -> Vec<u8> {
+    packet(114, |w| {
+        w.string(name).varu32(options.len() as u32);
+        for o in options {
+            w.string(o);
+        }
+        w.u8(action);
+    })
+}
+
+/// UnlockedRecipes（2 newly unlocked・3 remove・4 remove all）。
+pub fn unlocked_recipes(ty: u32, recipes: &[String]) -> Vec<u8> {
+    packet(199, |w| {
+        w.u32(ty).varu32(recipes.len() as u32);
+        for r in recipes {
+            w.string(r);
+        }
+    })
+}
+
+/// MoveActorAbsolute（落ちている物などを動かす。flags 1 = 地面、2 = teleport）。
+pub fn move_actor_absolute(rid: u64, pos: [f32; 3], flags: u8) -> Vec<u8> {
+    packet(18, |w| {
+        w.varu64(rid).u8(flags).vec3(pos).u8(0).u8(0).u8(0);
+    })
+}

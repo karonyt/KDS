@@ -1,0 +1,2 @@
+{"format_version":"1.21.40","minecraft:entity":{"description":{"identifier":"t:chick","is_spawnable":false,"is_summonable":true},
+ "components":{"minecraft:health":{"value":4,"max":4},"minecraft:collision_box":{"width":0.4,"height":0.4},"minecraft:physics":{},"minecraft:persistent":{}}}}

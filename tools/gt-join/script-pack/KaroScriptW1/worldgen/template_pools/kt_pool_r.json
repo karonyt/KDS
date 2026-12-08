@@ -1,0 +1,7 @@
+{
+  "format_version": "1.21.100",
+  "minecraft:template_pool": {
+    "description": { "identifier": "kt:pool_r" },
+    "elements": [ { "element": { "element_type": "minecraft:single_pool_element", "location": "kt:jp", "processors": "kt:proc", "projection": "minecraft:rigid" }, "weight": 1 } ]
+  }
+}

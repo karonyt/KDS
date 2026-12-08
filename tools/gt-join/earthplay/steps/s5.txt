@@ -1,0 +1,23 @@
+ans close
+sleep 10
+cmd /gamerule sendcommandfeedback true
+cmd /tp @s -248 51 -520
+cmd /fill -272 46 -544 -209 50 -497 stone
+move -248 51 -520
+ans btn:"miner"
+ans close
+ans close
+cmd /jobs
+sleep 3
+cmd /give @s diamond_pickaxe
+sleep 1
+hold 0
+mark
+cmd /money
+dig -248 50 -521 10
+dig -249 50 -521 10
+sleep 3
+look
+cmd /money
+sleep 2
+look

@@ -1,0 +1,678 @@
+//! 投げる物: 雪玉・卵・エンダーパール・スプラッシュ/残留ポーション（残留は雲 cloud.rs）・経験値の瓶・ウィンドチャージ。
+//! 速さ・重さは BDS 1.26.66 の vanilla の定義（entities/*.json の minecraft:projectile）: 雪玉・卵 1.5 で重さ 0.03、
+//! パール 1.5 で 0.025（inertia 1 = 遅くならない）、ポーション・経験値の瓶 0.5 で 0.05、ウィンドチャージ 1.5 で重さなし（inertia 1）。ほかは空気で 0.99 倍。
+//! 送り方も BDS と同じ: AddActor は見えない印（5）つきで出し、次の tick から見せて（14・34）、飛んでいる間は毎 tick 位置と向きを
+//! MoveActorDelta で送る（送らないとクライアントは投げた所＝目の前に止めたまま描き、見えなかった。12/7 実機）。
+
+use super::*;
+use crate::game::effects;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Snowball,
+    /// 卵（0 = ふつう・1 = 茶色・2 = 青。当たったときの粒の絵）
+    Egg(u8),
+    Pearl,
+    /// ポーション（meta・残留か）
+    Potion(u32, bool),
+    XpBottle,
+    /// 風のチャージ（true = ブリーズの）
+    WindCharge(bool),
+}
+
+impl Kind {
+    pub fn of(name: &str, meta: u32) -> Option<Kind> {
+        Some(match name {
+            "minecraft:snowball" => Kind::Snowball,
+            "minecraft:egg" => Kind::Egg(0),
+            "minecraft:brown_egg" => Kind::Egg(1),
+            "minecraft:blue_egg" => Kind::Egg(2),
+            "minecraft:ender_pearl" => Kind::Pearl,
+            "minecraft:splash_potion" => Kind::Potion(meta, false),
+            "minecraft:lingering_potion" => Kind::Potion(meta, true),
+            "minecraft:experience_bottle" => Kind::XpBottle,
+            "minecraft:wind_charge" => Kind::WindCharge(false),
+            _ => return None,
+        })
+    }
+    pub(crate) fn entity(self) -> &'static str {
+        match self {
+            Kind::Snowball => "minecraft:snowball",
+            Kind::Egg(_) => "minecraft:egg",
+            Kind::Pearl => "minecraft:ender_pearl",
+            Kind::Potion(_, false) => "minecraft:splash_potion",
+            Kind::Potion(_, true) => "minecraft:lingering_potion",
+            Kind::XpBottle => "minecraft:xp_bottle",
+            Kind::WindCharge(false) => "minecraft:wind_charge_projectile",
+            Kind::WindCharge(true) => "minecraft:breeze_wind_charge_projectile",
+        }
+    }
+    /// (投げる速さ power, 重さ gravity, 上向きに足す角度 angle_offset)
+    pub(crate) fn physics(self) -> (f32, f32, f32) {
+        match self {
+            Kind::Snowball | Kind::Egg(_) => (1.5, 0.03, 0.0),
+            Kind::Pearl => (1.5, 0.025, 0.0),
+            Kind::Potion(..) | Kind::XpBottle => (0.5, 0.05, -20.0),
+            // 風のチャージ: 重さなし（projectile の power 1.5・ブリーズは 0.7）
+            Kind::WindCharge(false) => (1.5, 0.0, 0.0),
+            Kind::WindCharge(true) => (0.7, 0.0, 0.0),
+        }
+    }
+    /// 空気での遅くなり方（inertia。既定 0.99、パール・ウィンドチャージは 1）
+    fn inertia(self) -> f32 {
+        match self {
+            Kind::Pearl | Kind::WindCharge(_) => 1.0,
+            _ => 0.99,
+        }
+    }
+    /// 当たり判定の大きさ（collision_box。ウィンドチャージ 0.3125・ほか 0.25）
+    fn size(self) -> f32 {
+        if matches!(self, Kind::WindCharge(_)) { 0.3125 } else { 0.25 }
+    }
+    /// 印（48 当たり判定・49 重力。残留ポーションは 47、経験値の瓶は 52 も。BDS と同じ）
+    fn flags(self) -> i64 {
+        let mut f = (1i64 << 48) | (1 << 49);
+        if matches!(self, Kind::Potion(_, true)) {
+            f |= 1 << 47;
+        }
+        if self == Kind::XpBottle {
+            f |= 1 << 52;
+        }
+        f
+    }
+}
+
+/// 飛ぶ向き（pitch, yaw 度）。BDS の投げ物は上向きの pitch が +、yaw = atan2(x, z)（プレイヤーの向きと符号が逆）
+fn rot_of(v: [f32; 3]) -> [f32; 2] {
+    let h = (v[0] * v[0] + v[2] * v[2]).sqrt();
+    if h * h + v[1] * v[1] < 1e-10 {
+        return [0.0, 0.0];
+    }
+    [v[1].atan2(h).to_degrees(), v[0].atan2(v[2]).to_degrees()]
+}
+
+fn byte_angle(a: f32) -> u8 {
+    ((a.rem_euclid(360.0)) / 360.0 * 256.0) as i32 as u8
+}
+
+pub struct Thrown {
+    pub rid: u64,
+    pub kind: Kind,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub owner: ConnId,
+    owner_rid: u64,
+    age: u32,
+    viewers: HashSet<ConnId>,
+    /// 次元
+    pub dim: i32,
+    /// 最後に送った位置・向き（MoveActorDelta は変わった所だけ）
+    sent_pos: [f32; 3],
+    sent_rot: [u8; 2],
+}
+
+impl Thrown {
+    fn new(rid: u64, kind: Kind, pos: [f32; 3], vel: [f32; 3], owner: ConnId, owner_rid: u64, viewers: HashSet<ConnId>, dim: i32) -> Thrown {
+        let r = rot_of(vel);
+        Thrown { rid, kind, pos, vel, owner, owner_rid, age: 0, viewers, dim, sent_pos: pos, sent_rot: [byte_angle(r[0]), byte_angle(r[1])] }
+    }
+
+    /// MoveActorDelta（111。BDS と同じく変わった所だけ・頭の向きは 0 のまま）。何も変わっていなければ None
+    fn delta(&mut self) -> Option<Vec<u8>> {
+        let r = rot_of(self.vel);
+        let rot = [byte_angle(r[0]), byte_angle(r[1])];
+        let pch = [0, 1, 2].map(|i| (self.pos[i] - self.sent_pos[i]).abs() > 1e-4);
+        let rch = [rot[0] != self.sent_rot[0], rot[1] != self.sent_rot[1]];
+        if !pch.iter().any(|&b| b) && !rch.iter().any(|&b| b) {
+            return None;
+        }
+        let p = packet(111, |w| {
+            w.varu64(self.rid);
+            for i in 0..3 {
+                w.bool(pch[i]);
+                if pch[i] {
+                    w.f32(self.pos[i]);
+                }
+            }
+            for i in 0..2 {
+                w.bool(rch[i]);
+                if rch[i] {
+                    w.u8(rot[i]);
+                }
+            }
+            w.bool(false); // 頭の向き
+            w.bool(false).bool(false).bool(false).bool(false).varu64(pch.iter().any(|&b| b) as u64);
+        });
+        for i in 0..3 {
+            if pch[i] {
+                self.sent_pos[i] = self.pos[i];
+            }
+        }
+        self.sent_rot = rot;
+        Some(p)
+    }
+
+    /// SetActorData（39）: 印だけ
+    fn flags_packet(&self, flags: i64) -> Vec<u8> {
+        packet(39, |w| {
+            w.varu64(self.rid).varu32(1).varu32(0).varu32(7).u8(7).vari64(flags);
+            w.varu32(0).varu32(0);
+            w.varu64(0);
+        })
+    }
+}
+
+/// AddActor（BDS と同じく、はじめの 1 tick は見えない印 5 をつける。次の tick で見せる）
+fn add_packet(t: &Thrown) -> Vec<u8> {
+    packet(13, |w| {
+        w.vari64(t.rid as i64).varu64(t.rid).string(t.kind.entity());
+        let r = rot_of(t.vel);
+        w.vec3(t.pos).vec3(t.vel).f32(r[0]).f32(r[1]).f32(0.0).f32(0.0);
+        w.varu32(0);
+        let ty = |w: &mut Writer, key: u32, ty: u32| {
+            w.varu32(key).varu32(ty).u8(ty as u8);
+        };
+        let potion = matches!(t.kind, Kind::Potion(..));
+        w.varu32(8 + potion as u32);
+        ty(w, 0, 7);
+        w.vari64(t.kind.flags() | (1 << 5));
+        ty(w, 4, 4);
+        w.string("");
+        ty(w, 5, 7);
+        w.vari64(t.owner_rid as i64);
+        ty(w, 7, 1);
+        w.i16(300);
+        ty(w, 38, 3);
+        w.f32(1.0);
+        ty(w, 42, 1);
+        w.i16(300);
+        let size = t.kind.size();
+        ty(w, 53, 3);
+        w.f32(size);
+        ty(w, 54, 3);
+        w.f32(size);
+        if let Kind::Potion(meta, _) = t.kind {
+            ty(w, 36, 1); // AuxValueData = ポーションの種類
+            w.i16(meta as i16);
+        }
+        // 卵は minecraft:climate_variant（0 temperate・1 warm＝茶色・2 cold＝青。BDS は卵にだけ送る）
+        if let Kind::Egg(v) = t.kind {
+            w.varu32(1).varu32(0).vari32(v as i32);
+        } else {
+            w.varu32(0);
+        }
+        w.varu32(0);
+        w.varu32(0);
+        w.bool(false);
+    })
+}
+
+/// プレイヤーが投げる（手の物はもう減らしてある）
+pub fn throw(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, id: ConnId, kind: Kind, out: &mut Outbox) {
+    let Some(s) = sessions.get(&id) else { return };
+    let (speed, _, lift) = kind.physics();
+    let (yaw, pitch) = (s.yaw.to_radians(), (s.pitch + lift).to_radians());
+    let dir = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+    let from = [s.position[0], s.position[1] - 0.1, s.position[2]];
+    let rid = shared.next_entity_id();
+    let viewers: HashSet<ConnId> = sessions
+        .iter()
+        .filter(|(_, o)| o.state == State::InGame && o.wants_chunk((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4))
+        .map(|(&i, _)| i)
+        .collect();
+    let t = Thrown::new(rid, kind, from, dir.map(|x| x * speed), id, s.runtime_id, viewers, s.dim);
+    send_to(out, &t.viewers, &add_packet(&t));
+    send_to(out, &t.viewers, &mob_sound("throw", from, "minecraft:player"));
+    ents.mobs.thrown.insert(rid, t);
+}
+
+/// プレイヤーが殴った（arrows::punch から）。ウィンドチャージは跳ね返る（BDS の reflect_on_hurt。
+/// 人のウィンドチャージは reflect_immunity 0.5 秒＝出て・跳ね返って 10 tick は跳ね返らない）。ほかの投げ物は何も起きない
+pub fn punch(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, attacker: ConnId, target: u64, out: &mut Outbox) -> bool {
+    let Some(t) = ents.mobs.thrown.get_mut(&target) else { return false };
+    let Kind::WindCharge(breeze) = t.kind else { return true };
+    let Some(s) = sessions.get(&attacker) else { return true };
+    if s.dead || s.game_mode == 6 || s.dim != t.dim || (!breeze && t.age < 10) {
+        return true;
+    }
+    let d2: f32 = (0..3).map(|i| (s.position[i] - t.pos[i]).powi(2)).sum();
+    if d2 > 8.0 * 8.0 {
+        return true;
+    }
+    let (yaw, pitch) = (s.yaw.to_radians(), s.pitch.to_radians());
+    let dir = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+    let speed = (t.vel[0] * t.vel[0] + t.vel[1] * t.vel[1] + t.vel[2] * t.vel[2]).sqrt().max(0.1);
+    t.vel = dir.map(|x| x * speed);
+    t.owner = attacker;
+    t.owner_rid = s.runtime_id;
+    t.age = 0;
+    send_to(out, &t.viewers, &pk::set_actor_motion(t.rid, t.vel, 0));
+    true
+}
+
+/// モブ（ウィッチ）がスプラッシュポーションを投げる。持ち主の人はいない（ConnId::MAX）。
+pub fn mob_potion(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, mob: u64, to: [f32; 3], meta: u32, out: &mut Outbox) {
+    let Some(mb) = m.list.get(&mob) else { return };
+    let from = [mb.pos[0], mb.eye()[1] - 0.1, mb.pos[2]];
+    let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
+    let h = (dx * dx + dz * dz).sqrt();
+    let dy = to[1] - 1.1 - from[1] + h * 0.2;
+    let l = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
+    let vel = [dx / l * 0.75, dy / l * 0.75, dz / l * 0.75];
+    let rid = shared.next_entity_id();
+    let viewers: HashSet<ConnId> = mb.viewers.iter().copied().filter(|v| sessions.contains_key(v)).collect();
+    let t = Thrown::new(rid, Kind::Potion(meta, false), from, vel, ConnId::MAX, mob, viewers, mb.dim);
+    send_to(out, &t.viewers, &add_packet(&t));
+    send_to(out, &t.viewers, &mob_sound("throw", from, &mb.def().id));
+    m.thrown.insert(rid, t);
+}
+
+/// 投げた人のいない物（ディスペンサー）の owner
+pub const NO_OWNER: ConnId = u64::MAX;
+
+/// ディスペンサーが撃つ（雪玉・卵・ポーション・経験値の瓶・ウィンドチャージ）
+pub fn dispense(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, kind: Kind, from: [f32; 3], vel: [f32; 3], out: &mut Outbox) {
+    let rid = shared.next_entity_id();
+    let viewers: HashSet<ConnId> = sessions
+        .iter()
+        .filter(|(_, o)| o.state == State::InGame && o.wants_chunk((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4))
+        .map(|(&i, _)| i)
+        .collect();
+    let t = Thrown::new(rid, kind, from, vel, NO_OWNER, u64::MAX, viewers, crate::game::dim::current());
+    send_to(out, &t.viewers, &add_packet(&t));
+    ents.mobs.thrown.insert(rid, t);
+}
+
+/// ブリーズが風のチャージを撃つ（持ち主の人はいない。ConnId::MAX）
+pub fn mob_wind_charge(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, mob: u64, to: [f32; 3], out: &mut Outbox) {
+    let Some(mb) = m.list.get(&mob) else { return };
+    let from = [mb.pos[0], mb.pos[1] + mb.def().height * 0.5 + 0.3, mb.pos[2]];
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
+    let speed = Kind::WindCharge(true).physics().0;
+    let vel = [d[0] / l * speed, d[1] / l * speed, d[2] / l * speed];
+    let rid = shared.next_entity_id();
+    let viewers: HashSet<ConnId> = mb.viewers.iter().copied().filter(|v| sessions.contains_key(v)).collect();
+    let start = [from[0] + vel[0], from[1] + vel[1], from[2] + vel[2]];
+    let t = Thrown::new(rid, Kind::WindCharge(true), start, vel, ConnId::MAX, mob, viewers, mb.dim);
+    send_to(out, &t.viewers, &add_packet(&t));
+    send_to(out, &t.viewers, &mob_sound("shoot", from, "minecraft:breeze"));
+    m.thrown.insert(rid, t);
+}
+
+/// 風のチャージの破裂（ブロックは壊さない）: 2×強さ の中を押す（(1−足元からの距離/(2×強さ))×knockback_scaling、向きは目の高さへ）、
+/// 強さの中のドア・トラップドア・フェンスゲート・レバーを切り替える（toggles_blocks）。
+/// 押す強さは BDS 1.26.66 で撮った値と合う（足元からの距離で決まる。目からの距離だと、足元で割ったとき 1.62 遠くなって弱かった。12/7 実機）。
+/// 粒は LevelEvent 3614（ParticlesWindExplosion）と LevelEventGeneric 2026（originX/Y/Z・radius・size 0）、音は wind_charge.burst（BDS と同じ）。
+#[allow(clippy::too_many_arguments)]
+pub fn wind_burst(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, c: [f32; 3], dim: i32, power: f32, kb: f32, skip_mob: Option<u64>) {
+    let breeze = power > 2.0;
+    out.broadcast(sessions, &pk::level_event(3614, c, 1), None);
+    out.broadcast(sessions, &burst_particles(c, power), None);
+    out.broadcast(sessions, &mob_sound(if breeze { "breeze_wind_charge.burst" } else { "wind_charge.burst" }, c, ""), None);
+    let r = 2.0 * power;
+    // feet: 足元（距離はここから）、eye: 目の高さ（向きはここへ）
+    let push = |feet: [f32; 3], eye: [f32; 3], k_res: f32| -> Option<[f32; 3]> {
+        let f = [feet[0] - c[0], feet[1] - c[1], feet[2] - c[2]];
+        let l = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+        if l > r {
+            return None;
+        }
+        let d = [eye[0] - c[0], eye[1] - c[1], eye[2] - c[2]];
+        let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if dl < 1e-4 {
+            return None;
+        }
+        let k = (1.0 - l / r) * kb * (1.0 - k_res).max(0.0);
+        Some([d[0] / dl * k, d[1] / dl * k, d[2] / dl * k])
+    };
+    for mb in m.list.values_mut() {
+        if mb.dim != dim || mb.dead.is_some() || Some(mb.rid) == skip_mob || mb.boss {
+            continue;
+        }
+        if let Some(v) = push(mb.pos, mb.eye(), mb.def().kb_resist) {
+            mb.vel = [mb.vel[0] + v[0], mb.vel[1] + v[1], mb.vel[2] + v[2]];
+            mb.on_ground = false;
+            mb.ai.stun = 10;
+            send_to(out, &mb.viewers, &pk::set_actor_motion(mb.rid, mb.vel, 0));
+        }
+    }
+    for (&id, s) in sessions.iter() {
+        if s.state != State::InGame || s.dead || s.dim != dim || s.game_mode == 6 {
+            continue;
+        }
+        let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
+        if let Some(v) = push(feet, s.position, 0.0) {
+            // BDS は tick 0 で送る
+            out.push(id, pk::set_actor_motion(s.runtime_id, v, 0));
+        }
+    }
+    // ブロックを切り替える
+    let Some(w) = shared.world() else { return };
+    let rr = power.min(2.5).ceil() as i32;
+    let b = [c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32];
+    use crate::game::blocks::state::{self, V};
+    let mut toggled: Vec<[i32; 3]> = vec![];
+    for dx in -rr..=rr {
+        for dy in -rr..=rr {
+            for dz in -rr..=rr {
+                let p = [b[0] + dx, b[1] + dy, b[2] + dz];
+                if ((dx * dx + dy * dy + dz * dz) as f32) > power * power + 1.0 || toggled.contains(&p) {
+                    continue;
+                }
+                let Some(rid) = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block) else { continue };
+                let n = state::short(&shared.blocks, rid);
+                let door = (n.ends_with("_door") || n == "wooden_door") && n != "iron_door";
+                let toggle = door || (n.ends_with("trapdoor") && n != "iron_trapdoor") || n.ends_with("fence_gate") || n == "lever";
+                if !toggle {
+                    continue;
+                }
+                let open = state::get_i(&shared.blocks, rid, "open_bit") != Some(1);
+                let r2 = state::set(&shared.blocks, rid, &[("open_bit", V::B(open))]);
+                let mut parts = vec![(p, r2)];
+                if door {
+                    let q = if state::get_i(&shared.blocks, rid, "upper_block_bit") == Some(1) { [p[0], p[1] - 1, p[2]] } else { [p[0], p[1] + 1, p[2]] };
+                    if let Some(qr) = w.block_at(q, &shared.blocks, shared.air, shared.fallback_block) {
+                        if state::short(&shared.blocks, qr) == n {
+                            parts.push((q, state::set(&shared.blocks, qr, &[("open_bit", V::B(open))])));
+                            toggled.push(q);
+                        }
+                    }
+                }
+                for (q, r) in parts {
+                    if w.set_block(q, r, &shared.blocks, shared.air, shared.fallback_block) {
+                        out.broadcast(sessions, &pk::update_block(q, r), None);
+                    }
+                }
+                let snd = if n == "lever" { if open { "power.on" } else { "power.off" } } else if open { "door.open" } else { "door.close" };
+                out.broadcast(sessions, &crate::game::blocks::sound(snd, p, rid as i32), None);
+            }
+        }
+    }
+}
+
+/// 破裂の粒（LevelEventGeneric 2026。中身は NBT の compound の中身だけ: originX/Y/Z・radius（強さ）・size 0）
+fn burst_particles(c: [f32; 3], power: f32) -> Vec<u8> {
+    let mut nb = Compound::new();
+    nb.insert("originX", Value::Float(c[0])).insert("originY", Value::Float(c[1])).insert("originZ", Value::Float(c[2]));
+    nb.insert("radius", Value::Float(power)).insert("size", Value::Int(0));
+    let body = nbt::to_bytes(Enc::Network, &nb);
+    packet(pk::id5::LEVEL_EVENT_GENERIC, |w| {
+        w.vari32(2026).bytes(&body[2..]);
+    })
+}
+
+enum HitWhat {
+    Player(ConnId),
+    Mob(u64),
+    Block,
+}
+
+pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
+    if m.thrown.is_empty() {
+        return;
+    }
+    let mut landed: Vec<(u64, [f32; 3], HitWhat)> = vec![];
+    let mut gone = vec![];
+    {
+        let Mobs { thrown, terrain, terrain_x, list, .. } = &mut *m;
+        for t in thrown.values_mut() {
+            let _dim = crate::game::dim::enter(t.dim);
+            let terrain = if t.dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(t.dim).max(1) - 1] };
+            t.age += 1;
+            if t.age > 1200 || t.pos[1] < -128.0 {
+                gone.push(t.rid);
+                continue;
+            }
+            let speed = (t.vel[0] * t.vel[0] + t.vel[1] * t.vel[1] + t.vel[2] * t.vel[2]).sqrt();
+            let steps = (speed / 0.1).ceil().max(1.0) as i32;
+            let mut hit = None;
+            'walk: for i in 1..=steps {
+                let k = i as f32 / steps as f32;
+                let p = [t.pos[0] + t.vel[0] * k, t.pos[1] + t.vel[1] * k, t.pos[2] + t.vel[2] * k];
+                for (&id, s) in sessions.iter() {
+                    if s.state != State::InGame || s.dead || s.game_mode == 6 || (id == t.owner && t.age < 5) || s.dim != t.dim {
+                        continue;
+                    }
+                    let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
+                    if (p[0] - f[0]).abs() < 0.4 && (p[2] - f[2]).abs() < 0.4 && p[1] > f[1] - 0.1 && p[1] < f[1] + 1.9 {
+                        hit = Some((p, HitWhat::Player(id)));
+                        break 'walk;
+                    }
+                }
+                if let Some((&r, _)) = list.iter().find(|(_, mb)| {
+                    let d = mb.def();
+                    mb.dead.is_none() && (mb.rid != t.owner_rid || t.age >= 5) && (p[0] - mb.pos[0]).abs() < d.width / 2.0 + 0.1 && (p[2] - mb.pos[2]).abs() < d.width / 2.0 + 0.1 && p[1] > mb.pos[1] - 0.1 && p[1] < mb.pos[1] + d.height
+                }) {
+                    hit = Some((p, HitWhat::Mob(r)));
+                    break 'walk;
+                }
+                let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
+                for bx in terrain.boxes(shared, b) {
+                    let l = [p[0] - b[0] as f32, p[1] - b[1] as f32, p[2] - b[2] as f32];
+                    if l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5] {
+                        // 当たる少し手前で止める（パールが壁に埋まらないように）
+                        let back = 0.3 / speed.max(0.01);
+                        let q = [p[0] - t.vel[0] * back, p[1] - t.vel[1] * back, p[2] - t.vel[2] * back];
+                        // 鐘に当たると鳴る
+                        let rid = terrain.block(shared, b);
+                        super::bell::projectile_hit(sessions, shared, out, t.dim, b, rid, t.vel);
+                        hit = Some((q, HitWhat::Block));
+                        break 'walk;
+                    }
+                }
+            }
+            if let Some((p, what)) = hit {
+                // ウィンドチャージが人・モブに当たったときは、その tick の移動の終わりで割れる（BDS 1.26.66 で撮った位置。ブロックは当たった所）
+                let p = if matches!(t.kind, Kind::WindCharge(_)) && !matches!(what, HitWhat::Block) { [t.pos[0] + t.vel[0], t.pos[1] + t.vel[1], t.pos[2] + t.vel[2]] } else { p };
+                landed.push((t.rid, p, what));
+                continue;
+            }
+            let g = t.kind.physics().1;
+            t.pos = [t.pos[0] + t.vel[0], t.pos[1] + t.vel[1], t.pos[2] + t.vel[2]];
+            // inertia（パール・ウィンドチャージは 1.0 = 遅くならない）
+            let drag = t.kind.inertia();
+            t.vel = [t.vel[0] * drag, t.vel[1] * drag - g, t.vel[2] * drag];
+            // 2 tick 目から見せる（14 名札・34 動いている。BDS と同じ）。そのあとは毎 tick 位置と向き
+            if t.age == 1 {
+                send_to(out, &t.viewers, &t.flags_packet(t.kind.flags() | (1 << 14) | (1 << 34)));
+            }
+            if let Some(p) = t.delta() {
+                send_to(out, &t.viewers, &p);
+            }
+        }
+    }
+    for (rid, p, what) in landed {
+        let Some(t) = m.thrown.remove(&rid) else { continue };
+        crate::script::events::proj_gone(rid, t.kind.entity());
+        send_to(out, &t.viewers, &pk::remove_actor(rid as i64));
+        let _dim = crate::game::dim::enter(t.dim);
+        land(m, ents, shared, sessions, out, rng, &t, p, what);
+    }
+    for rid in gone {
+        if let Some(t) = m.thrown.remove(&rid) {
+            send_to(out, &t.viewers, &pk::remove_actor(rid as i64));
+            crate::script::events::proj_gone(rid, t.kind.entity());
+        }
+    }
+}
+
+/// LevelEvent 2009 の data: iconcrack（14）＋ 物の番号 << 16
+fn icon_crack(shared: &Shared, item: &str) -> i32 {
+    let id = shared.tables.by_name(item).map(|i| i.id as i32).unwrap_or(0);
+    (id << 16) | 14
+}
+
+#[allow(clippy::too_many_arguments)]
+fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, t: &Thrown, p: [f32; 3], what: HitWhat) {
+    use crate::game::survival;
+    let owner_name = sessions.get(&t.owner).map(|s| s.identity.display_name.clone());
+    // 当たった相手への小さなノックバック（雪玉・卵・パール）
+    let knock = |sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, id: ConnId| {
+        if let Some(s) = sessions.get_mut(&id) {
+            let src = survival::Source { key: "death.attack.thrown", armour: true, resistance: true, fire: false, attacker: owner_name.clone() };
+            survival::hurt(s, shared, 0.0001, src);
+            let l = (t.vel[0] * t.vel[0] + t.vel[2] * t.vel[2]).sqrt().max(1e-3);
+            let pkt = pk::set_actor_motion(s.runtime_id, [t.vel[0] / l * 0.4, 0.3, t.vel[2] / l * 0.4], 0);
+            out.broadcast(sessions, &pkt, None);
+        }
+    };
+    // 当たった振動（スカルクセンサー・ウォーデン）
+    super::sculk::vibrate(t.dim, p, (t.owner != ConnId::MAX).then_some(t.owner), super::sculk::VKind::Projectile);
+    match t.kind {
+        Kind::WindCharge(breeze) => {
+            // 当たった相手に 1（ノックバックつき）、そのあと破裂（power 1.2・knockback 1.22 / ブリーズ 3.0・0.6）
+            let by = (t.owner != ConnId::MAX).then_some((t.owner, 0));
+            match what {
+                // ディスペンサーの（持ち主のいない）ウィンドチャージは人を傷つけない（BDS 1.26.66 で確かめた。押すのは破裂で）
+                HitWhat::Player(_) if t.owner_rid == u64::MAX => {}
+                HitWhat::Player(id) => {
+                    if let Some(s) = sessions.get_mut(&id) {
+                        let src = survival::Source { key: "death.attack.windCharge", armour: true, resistance: true, fire: false, attacker: owner_name.clone().or(Some("%entity.breeze.name".into())) };
+                        survival::hurt(s, shared, 1.0, src);
+                    }
+                }
+                HitWhat::Mob(r) => {
+                    if let Some(mb) = m.list.get_mut(&r) {
+                        mb.hurt(1.0, &Hit { player: by, fire: false, from: Some(t.pos), kb: 0.0, cause: "wind_charge" }, out);
+                    }
+                }
+                HitWhat::Block => {}
+            }
+            let (power, kb) = if breeze { (3.0, 0.6) } else { (1.2, 1.22) };
+            wind_burst(m, shared, sessions, out, p, t.dim, power, kb, breeze.then_some(t.owner_rid));
+        }
+        Kind::Snowball | Kind::Egg(_) => {
+            // 当たった粒（particle_on_hit 6 個。雪玉は snowballpoof = 15、卵は iconcrack = 14 ＋ 卵の絵）
+            let data = match t.kind {
+                Kind::Egg(v) => icon_crack(shared, ["minecraft:egg", "minecraft:brown_egg", "minecraft:blue_egg"][v.min(2) as usize]),
+                _ => 15,
+            };
+            for _ in 0..6 {
+                out.broadcast(sessions, &pk::level_event(2009, p, data), None);
+            }
+            match what {
+                // ディスペンサーの（持ち主のいない）雪玉・卵は、人に当たっても何も起きない（BDS 1.26.66 で確かめた）
+                HitWhat::Player(_) if t.owner_rid == u64::MAX => {}
+                HitWhat::Player(id) => knock(sessions, out, id),
+                HitWhat::Mob(r) => {
+                    if let Some(mb) = m.list.get_mut(&r) {
+                        // 雪玉はブレイズに 3
+                        let dmg = if t.kind == Kind::Snowball && mb.def().id == "minecraft:blaze" { 3.0 } else { 0.0 };
+                        if dmg > 0.0 {
+                            mb.hurt(dmg, &Hit { player: (t.owner != NO_OWNER).then_some((t.owner, 0)), fire: false, from: Some(t.pos), kb: 0.0, cause: "projectile" }, out);
+                        }
+                    }
+                }
+                HitWhat::Block => {}
+            }
+            if matches!(t.kind, Kind::Egg(_)) && rng.range(0, 7) == 0 {
+                if let Some(def) = tables().find("minecraft:chicken") {
+                    let n = if rng.range(0, 31) == 0 { 4 } else { 1 };
+                    for _ in 0..n {
+                        m.spawn(shared, def, [p[0], p[1].floor() + 0.0, p[2]], rng.f32() * 360.0, false);
+                    }
+                }
+            }
+        }
+        Kind::Pearl => {
+            if let HitWhat::Player(id) = what {
+                knock(sessions, out, id);
+            }
+            if let Some(s) = sessions.get_mut(&t.owner) {
+                if !s.dead {
+                    s.teleport([p[0], p[1] + 1.62, p[2]]);
+                    if matches!(s.game_mode, 0 | 2) {
+                        survival::hurt(s, shared, 5.0, survival::Source { key: "death.attack.fall", armour: false, resistance: true, fire: false, attacker: None });
+                    }
+                    let pos = s.position;
+                    out.broadcast(sessions, &mob_sound("teleport", pos, "minecraft:player"), None);
+                }
+            }
+            // 5% でエンダーマイト
+            if rng.range(0, 19) == 0 {
+                if let Some(def) = tables().find("minecraft:endermite") {
+                    m.spawn(shared, def, p, 0.0, false);
+                }
+            }
+        }
+        Kind::XpBottle => {
+            let amount = 3 + rng.range(0, 4) + rng.range(0, 4);
+            ents.orbs.spawn(shared, sessions, out, p, amount, rng);
+            out.broadcast(sessions, &crate::proto::packets::level_event(2002, p, 0xff38_5dc6u32 as i32), None);
+            out.broadcast(sessions, &mob_sound("glass", p, ""), None);
+        }
+        Kind::Potion(meta, lingering) => {
+            out.broadcast(sessions, &crate::proto::packets::level_event(2002, p, effects::potion_colour(meta)), None);
+            // スプラッシュは瓶のかけら（iconcrack ×5）も（BDS と同じ。残留は出さない）
+            if !lingering {
+                let data = icon_crack(shared, "minecraft:splash_potion");
+                for _ in 0..5 {
+                    out.broadcast(sessions, &pk::level_event(2009, p, data), None);
+                }
+            }
+            out.broadcast(sessions, &mob_sound("glass", p, ""), None);
+            // 残留ポーション: その場に雲を出す（雲が効かせる。cloud.rs）
+            if lingering {
+                super::cloud::spawn(m, shared, sessions, out, p, meta);
+                return;
+            }
+            let fx = effects::potion_effects(meta);
+            let scale_t = 1.0;
+            let direct_player = if let HitWhat::Player(i) = what { Some(i) } else { None };
+            let direct_mob = if let HitWhat::Mob(r) = what { Some(r) } else { None };
+            for (&id, s) in sessions.iter_mut() {
+                if s.state != State::InGame || s.dead {
+                    continue;
+                }
+                let f = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
+                let d = ((f[0] - p[0]).powi(2) + (f[1] - p[1]).powi(2) + (f[2] - p[2]).powi(2)).sqrt();
+                let k = if direct_player == Some(id) { 1.0 } else { 1.0 - d / 4.0 };
+                if k <= 0.0 {
+                    continue;
+                }
+                if meta == 0 {
+                    s.body.fire_ticks = 0;
+                }
+                for &(eid, amp, ticks) in &fx {
+                    if effects::is_instant(eid) {
+                        s.add_effect(eid, amp, 1, true);
+                    } else {
+                        let tk = (ticks as f32 * k * scale_t) as i32;
+                        if tk > 20 {
+                            s.add_effect(eid, amp, tk, true);
+                        }
+                    }
+                }
+            }
+            for (&r, mb) in m.list.iter_mut() {
+                if mb.dead.is_some() {
+                    continue;
+                }
+                let c = mb.center();
+                let d = ((c[0] - p[0]).powi(2) + (c[1] - p[1]).powi(2) + (c[2] - p[2]).powi(2)).sqrt();
+                let k = if direct_mob == Some(r) { 1.0 } else { 1.0 - d / 4.0 };
+                if k <= 0.0 {
+                    continue;
+                }
+                if meta == 0 {
+                    mb.fire_ticks = 0;
+                    mb.meta_dirty = true;
+                }
+                for &(eid, amp, ticks) in &fx {
+                    let tk = if effects::is_instant(eid) { 1 } else { (ticks as f32 * k * scale_t) as i32 };
+                    if tk >= 1 {
+                        mb.add_effect(eid, amp, tk, true, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Thrown {
+    /// スクリプト・コマンドから消す（次の tick で消える）
+    pub fn discard(&mut self) {
+        self.age = u32::MAX / 2;
+    }
+}

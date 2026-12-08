@@ -1,0 +1,154 @@
+//! ゾンビの仲間が村人などのモブを狙って襲う（BDS の nearest_attackable_target。vanilla の zombie/husk/drowned/zombie_villager_v2.json どおり）。
+//!
+//! - 狙うモブ（人を追っていない間だけ。人は ai.rs の find_player が受け持つ）:
+//!   ゾンビ・ハスク: 村人・行商人（見えなくてよい）、アイアンゴーレム・スノーゴーレム（見える）、水の外の子ガメ（見える）。探すのは 25 ブロック。
+//!   ゾンビ村人: 同じもの（村人・行商人も見えるときだけ）。探すのは 35 ブロック（within_radius なし = max_dist）。
+//!   ドラウンド: 相手が水の中か夜のときだけ（子ガメは水の外）。探すのは 12 ブロック。
+//!   狙い続けるのは max_dist（ゾンビ 35・ドラウンド 20）まで。
+//! - 近づいて殴る（届く距離は ai.rs の chase_and_hit と同じ。間隔は melee_cd・傷は attack）。腕を振る ActorEvent 4 と attack の音。
+//! - 村人がゾンビの仲間に殺されたら（villager_v2.json の damage_sensor → become_zombie）: むずかしいは必ず、ふつうは 50% で
+//!   ゾンビ村人になる（職業・種類・名前・取引の段階を保つ。死んだときの落とし物・音は無し）。やさしいはならない。
+//!
+//! 軽さ: 10 tick に 1 回（モブごとにずらす）、狙う相手を探すのはゾンビの仲間だけ。
+//! reselect_targets（4 種とも true）: 探すたびにいちばん近い相手へ乗り換える。BDS は乗り換えのたびに mob.warning を鳴らす。
+
+use super::*;
+
+/// ゾンビの仲間の狙い方（探す半径・狙い続ける距離・村人も見えないといけない・ドラウンド）
+fn kind(id: &str) -> Option<(f32, f32, bool, bool)> {
+    Some(match id {
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:zombie_villager" => (25.0, 35.0, false, false),
+        "minecraft:zombie_villager_v2" => (35.0, 35.0, true, false),
+        "minecraft:drowned" => (12.0, 20.0, false, true),
+        _ => return None,
+    })
+}
+
+fn d2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
+}
+
+/// 狙えるモブか（見えないといけないか）
+fn prey_kind(t: &Mob) -> Option<bool> {
+    let d = t.def();
+    let fam = |f: &str| d.families.iter().any(|x| x == f);
+    if fam("villager") || fam("wandering_trader") || d.id == "minecraft:villager_v2" || d.id == "minecraft:wandering_trader" {
+        return Some(false);
+    }
+    if fam("irongolem") || fam("snowgolem") || matches!(d.id.as_str(), "minecraft:iron_golem" | "minecraft:snow_golem") {
+        return Some(true);
+    }
+    if d.id == "minecraft:turtle" && t.is_baby() {
+        return Some(true);
+    }
+    None
+}
+
+fn is_day(shared: &Shared) -> bool {
+    let t = shared.time.load(std::sync::atomic::Ordering::Relaxed).rem_euclid(24000);
+    !(12542..23460).contains(&t)
+}
+
+pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, difficulty: i32) {
+    let now = m.tick;
+    let hunters: Vec<u64> = m.list.values().filter(|x| x.dead.is_none() && x.ai.target.is_none() && kind(&x.def().id).is_some()).map(|x| x.rid).collect();
+    if hunters.is_empty() {
+        return;
+    }
+    let day = is_day(shared);
+    for h in hunters {
+        let Some(x) = m.list.get(&h) else { continue };
+        let (pos, dim, eye) = (x.pos, x.dim, x.eye());
+        let (radius, keep, see_villager, drowned) = kind(&x.def().id).unwrap();
+        // 1. 今の相手がまだ狙えるか（max_dist まで）
+        let cur = x.ai.x.prey.and_then(|r| m.list.get(&r)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && d2(t.pos, pos) <= keep * keep).map(|t| t.rid);
+        let mut prey = cur;
+        // 2. 探す（10 tick に 1 回。reselect_targets: 狙っていても、もっと近い相手がいれば乗り換える。乗り換えのたびに mob.warning）
+        if (now + h) % 10 == 0 {
+            let mut best: Option<(f32, u64, [f32; 3], bool)> = None;
+            for t in m.list.values() {
+                if t.dim != dim || t.dead.is_some() || t.rid == h {
+                    continue;
+                }
+                let Some(must_see) = prey_kind(t) else { continue };
+                let dd = d2(t.pos, pos);
+                if dd > radius * radius || best.is_some_and(|b| b.0 <= dd) {
+                    continue;
+                }
+                best = Some((dd, t.rid, t.eye(), must_see || see_villager));
+            }
+            if let Some((_, r, teye, must_see)) = best {
+                let t = m.list.get(&r).unwrap();
+                let tpos = t.pos;
+                let baby_turtle = t.def().id == "minecraft:turtle";
+                let tr = m.terrain_in(dim);
+                let in_water = tr.is_water(shared, [tpos[0].floor() as i32, tpos[1].floor() as i32, tpos[2].floor() as i32]);
+                let ok_env = if baby_turtle { !in_water } else if drowned { in_water || !day } else { true };
+                let seen = !must_see || super::more::clear_line(tr, shared, eye, teye);
+                if ok_env && seen {
+                    prey = Some(r);
+                }
+            }
+        }
+        let x = m.list.get_mut(&h).unwrap();
+        let Some(r) = prey else {
+            if x.ai.x.prey.take().is_some() {
+                x.ai.goal = None;
+                x.ai.path.clear();
+            }
+            continue;
+        };
+        if x.ai.x.prey != Some(r) {
+            // 狙う相手を見つけた（mob.warning。ai.rs の人のときと同じ）
+            send_to(out, &x.viewers, &mob_sound(if x.is_baby() { "mob.warning.baby" } else { "mob.warning" }, x.eye(), &x.def().id));
+            if dbg() {
+                eprintln!("{} {h}: モブ {r} を狙う", x.def().id);
+            }
+        }
+        x.ai.x.prey = Some(r);
+        let Some(t) = m.list.get(&r) else { continue };
+        let (tp, tw, teye) = (t.pos, t.def().width, t.eye());
+        let x = m.list.get_mut(&h).unwrap();
+        let d = x.def();
+        x.ai.goal = Some((tp, d.melee_speed.max(1.0)));
+        x.ai.look_at = Some(teye);
+        let reach = d.width / 2.0 + 0.3 + 1.0 + tw / 2.0 - 0.3;
+        let (h2, vy) = ((tp[0] - pos[0]).powi(2) + (tp[2] - pos[2]).powi(2), tp[1] - pos[1]);
+        if h2 > reach * reach || vy <= -1.5 || vy >= d.height.max(1.5) || x.ai.attack_cd != 0 || d.attack <= 0.0 {
+            continue;
+        }
+        x.ai.attack_cd = d.melee_cd;
+        let dmg = d.attack; // モブどうしは難易度で変えない
+        // 腕を振る（BDS は ActorEvent 4）・attack の音（BDS は殴るたびに LevelSoundEvent attack。12/8 gt-join griefduel）
+        send_to(out, &x.viewers, &pk::actor_event(h, 4, 0));
+        send_to(out, &x.viewers, &mob_sound("attack", x.eye(), &d.id));
+        let Some(t) = m.list.get_mut(&r) else { continue };
+        let hit = Hit { player: None, fire: false, from: Some(pos), kb: 0.0, cause: "entity_attack" }; // 飛ぶのは 1 回 2 ブロックほど（BDS の 1 対 1）
+        t.hurt(dmg, &hit, out);
+        if dbg() {
+            eprintln!("ゾンビの仲間 {h}: {} {r} を殴った {dmg:.1}（残り {:.1}）", t.def().id, t.health);
+        }
+        // 村人が殺された: むずかしいは必ず・ふつうは 50% でゾンビ村人に
+        if (t.dead.is_some() || t.health <= 0.0) && t.def().id == "minecraft:villager_v2" && (difficulty >= 3 || difficulty == 2 && rng.below(2) == 0) {
+            zombify(m, shared, r, out);
+        }
+    }
+}
+
+/// 村人 → ゾンビ村人（transformation keep_level: 職業・種類・名前・取引の段階を保つ）
+fn zombify(m: &mut Mobs, shared: &Shared, rid: u64, out: &mut Outbox) {
+    let Some(v) = m.list.get(&rid) else { return };
+    let Some(def) = super::tables().find("minecraft:zombie_villager_v2") else { return };
+    let (pos, yaw, variant, name, mark, persistent) = (v.pos, v.yaw, v.variant, v.name.clone(), v.mark, v.persistent || v.name.is_some());
+    m.remove(shared, rid, out);
+    let nid = m.spawn_ex(shared, def, pos, yaw, persistent, None);
+    if let Some(z) = m.list.get_mut(&nid) {
+        z.variant = variant;
+        z.name = name;
+        z.mark = mark;
+        z.on_ground = true;
+    }
+    if dbg() {
+        eprintln!("村人 {rid} がゾンビ村人 {nid} になった（職業 {variant}）");
+    }
+}

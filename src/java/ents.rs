@@ -1,0 +1,1058 @@
+//! Java の人に見せるエンティティ（ほかの人・モブ・落ちている物・経験値のオーブ・釣りの浮き）。
+//!
+//! - ゲームの状態（Session・Entities）から毎 tick 作り、変わった所だけ送る（位置・向き・体力・装備・entity data・大きさ）。
+//! - Java に無い統合版の種類（アドオンの独自モブ・NPC）は、data/java/custom-entities.tsv の表、無ければ大きさと形から近いバニラに当てる。
+//!   生き物でないもの（ゲート・機械）は「触れる箱（interaction）＋物の見た目（item_display）」。独自モデル（item_model）を表に書けば、それを重ねる。
+//! - 複数行の名札（スクリプトの Player.nameTag・改行のあるモブの名前）は、頭上に text_display を出す。人は本来の名前をチームで隠す。
+//! - 統合版の人へ送るパケットのうち、腕を振る（Animate）・モブの攻撃（ActorEvent 4）・名札（SetActorData の 4）は observe で読む。
+//!
+//! entity data の中身は meta.rs。
+
+use super::codec::{Nbt, W};
+use super::data::JavaData;
+use super::meta::{self, Meta};
+use super::play::{EYE, JI, JP, Roster, equip_raw, jitem, send_player_info, write_slot};
+use crate::game::items::Stack;
+use crate::game::mobs::Mob;
+use crate::game::session::{Session, Shared, State};
+use crate::nethernet::server::ConnId;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use std::sync::mpsc::Sender;
+
+macro_rules! pk {
+    ($d:expr, $n:literal) => {{
+        static P: OnceLock<i32> = OnceLock::new();
+        W::packet(*P.get_or_init(|| $d.pid("play", "clientbound", $n)))
+    }};
+}
+
+/// 見せているエンティティ 1 つ（送った値の控え）
+pub(crate) struct Tracked {
+    pub pos: [f32; 3],
+    pub rot: [u8; 3],
+    pub health: f32,
+    pub equip: u64,
+    /// 落ちている物の中身（変わったら送り直す）
+    pub item: u64,
+    /// entity data の値（変わったら送り直す）
+    meta: u64,
+    /// 大きさ（attribute の scale）
+    scale: f32,
+    /// 頭上の文字（文字の値。0 = 出していない）
+    label: u64,
+    /// 頭上の文字を乗せている（人）
+    mounted: bool,
+    /// 物の見た目（item_display）を出している
+    visual: bool,
+    /// リードを持っている者（Java の番号。0 = なし）
+    leash: i32,
+    /// 見えなくなった（次の tick に消す）
+    gone: bool,
+    /// 頭上の文字・物の見た目の高さ
+    height: f32,
+    /// Java の種類
+    pub(crate) ty: u32,
+    /// 独自モデルの形の動き（ent_anim.rs）
+    pub(crate) anim: super::ent_anim::Anim,
+}
+
+/// 1 人の Java の人の、見た目の控え
+#[derive(Default)]
+pub(crate) struct View {
+    /// スクリプトで変えた人の名札（runtime id → 文字。SetActorData の 4 から）
+    tags: HashMap<u64, String>,
+    /// 本来の名前を隠している人（チーム karo_nametag の中）
+    hidden: HashSet<String>,
+    team: bool,
+    /// 自分: 眠る・最大体力・吸収
+    self_sleep: Option<Option<[i32; 3]>>,
+    self_hp: (f32, f32),
+}
+
+/// 頭上の文字・物の見た目のエンティティの番号（本体の番号から作る。本体の番号は小さい数なので重ならない）
+fn label_id(rid: u64) -> i32 {
+    0x3000_0000 | (rid as i32 & 0x0fff_ffff)
+}
+fn visual_id(rid: u64) -> i32 {
+    0x2000_0000 | (rid as i32 & 0x0fff_ffff)
+}
+
+fn uuid_of(rid: u64) -> [u8; 16] {
+    let mut u = [0u8; 16];
+    u[0..8].copy_from_slice(&0x6b61_726f_6a61_7661u64.to_be_bytes());
+    u[8..16].copy_from_slice(&rid.to_be_bytes());
+    u[6] = (u[6] & 0x0f) | 0x40;
+    u[8] = (u[8] & 0x3f) | 0x80;
+    u
+}
+
+fn uuid_tagged(rid: u64, tag: u8) -> [u8; 16] {
+    let mut u = uuid_of(rid);
+    u[7] ^= tag;
+    u
+}
+
+fn rot_bytes(yaw: f32, pitch: f32, head: f32) -> [u8; 3] {
+    let a = |d: f32| ((d / 360.0 * 256.0).round() as i32 & 0xff) as u8;
+    [a(yaw), a(pitch), a(head)]
+}
+
+fn send(tx: &Sender<super::net::WCmd>, w: W) {
+    let _ = tx.send(super::net::WCmd::Pkt(w.finish()));
+}
+
+/// Java の種類の番号（名前から）
+fn jtype(data: &JavaData, name: &str) -> Option<u32> {
+    static M: OnceLock<HashMap<String, u32>> = OnceLock::new();
+    M.get_or_init(|| data.entities.iter().enumerate().map(|(i, e)| (e.name.trim_start_matches("minecraft:").to_string(), i as u32)).collect()).get(name).copied()
+}
+
+/// Java の種類の名前（minecraft: を除く）
+fn jname(data: &JavaData, ty: u32) -> &str {
+    data.entities.get(ty as usize).map(|e| e.name.trim_start_matches("minecraft:")).unwrap_or("")
+}
+
+// ---------------- 独自の種類の当て方 ----------------
+
+/// 表の 1 行
+#[derive(Clone)]
+struct Row {
+    java: String,
+    item: String,
+    model: String,
+    baby: bool,
+    noscale: bool,
+    fixed: Option<f32>,
+}
+
+fn table() -> &'static Vec<(String, Row)> {
+    static T: OnceLock<Vec<(String, Row)>> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut v = vec![];
+        for line in include_str!("../../data/java/custom-entities.tsv").lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            let flags: Vec<&str> = f.get(4).map(|x| x.split(',').map(|s| s.trim()).collect()).unwrap_or_default();
+            v.push((
+                f[0].trim().to_string(),
+                Row {
+                    java: f.get(1).map(|s| s.trim().to_string()).unwrap_or_default(),
+                    item: f.get(2).map(|s| s.trim().to_string()).unwrap_or_default(),
+                    model: f.get(3).map(|s| s.trim().to_string()).unwrap_or_default(),
+                    baby: flags.contains(&"baby"),
+                    noscale: flags.contains(&"noscale"),
+                    fixed: flags.iter().find_map(|x| x.strip_prefix('x').and_then(|n| n.parse().ok())),
+                },
+            ));
+        }
+        v
+    })
+}
+
+/// リソースパックの担当が作った独自エンティティの形（統合版の名前 → item_model・足りない倍率）。
+/// 形は item_display の fixed で描き、足元が形の中心・正面は北（item_display の向き 0 で南を向く＝モブと同じ）
+fn models() -> &'static HashMap<String, (String, f32)> {
+    static T: OnceLock<HashMap<String, (String, f32)>> = OnceLock::new();
+    T.get_or_init(|| {
+        include_str!("../../data/java/entity-models.tsv")
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                Some((f.first()?.trim().to_string(), (f.get(1)?.trim().to_string(), f.get(2).and_then(|x| x.trim().parse().ok()).unwrap_or(1.0))))
+            })
+            .collect()
+    })
+}
+
+fn lookup(id: &str) -> Option<&'static Row> {
+    table().iter().find(|(k, _)| match k.strip_suffix('*') {
+        Some(p) => id.starts_with(p),
+        None => k == id,
+    }).map(|(_, r)| r).filter(|r| r.java != "-")
+}
+
+/// 表に無い生き物: 大きさ（幅・高さ）と形（飛ぶ・四つ足・二本足）から近いバニラを選ぶ
+fn guess(d: &crate::game::mobs::defs::MobDef, w: f32, h: f32) -> &'static str {
+    let fam = |f: &str| d.families.iter().any(|x| x == f);
+    if fam("inanimate") || !(fam("mob") || fam("monster") || fam("npc") || fam("animal") || d.health > 0.0) {
+        return "display";
+    }
+    if fam("npc") || fam("human") && !fam("monster") {
+        return "mannequin";
+    }
+    if fam("sl_flying") || fam("flying") {
+        return if w >= 2.5 { "ghast" } else if h >= 1.4 { "blaze" } else if w >= 0.8 { "phantom" } else { "vex" };
+    }
+    if fam("human") {
+        return "vindicator";
+    }
+    if fam("skeleton") {
+        return if h >= 2.2 { "wither_skeleton" } else { "skeleton" };
+    }
+    if fam("zombie") {
+        return "zombie";
+    }
+    if fam("spider") || fam("arthropod") {
+        return if w >= 1.0 { "spider" } else { "cave_spider" };
+    }
+    // 横に長い・低い: 四つ足
+    if h < 1.0 {
+        return if w >= 1.0 { "spider" } else if w >= 0.55 { "cave_spider" } else { "silverfish" };
+    }
+    if w >= h * 0.85 {
+        return if h < 1.8 { "hoglin" } else if h < 3.0 { "ravager" } else { "iron_golem" };
+    }
+    // 縦に長い: 二本足
+    if w >= 1.1 {
+        return if h >= 3.0 { "warden" } else { "iron_golem" };
+    }
+    if h >= 2.2 {
+        "wither_skeleton"
+    } else {
+        "zombie"
+    }
+}
+
+/// Java で何として見せるか
+#[derive(Clone)]
+struct Sub {
+    /// 本体の種類
+    ty: u32,
+    /// attribute の scale（1 = そのまま）
+    scale: f32,
+    baby: bool,
+    /// 本体が interaction（触れる箱）。幅・高さ
+    hitbox: Option<(f32, f32)>,
+    /// 物の見た目（item_display）: Java の物の番号・独自モデル・大きさ
+    visual: Option<(i32, &'static str, f32)>,
+    /// 頭上の文字だけ（本体を出さない）
+    label_only: bool,
+}
+
+/// rp = その人がリソースパックを読み込めた（独自の形はそのときだけ。無いと形の無い箱になるのでバニラの姿のまま）
+fn custom(data: &JavaData, m: &Mob, rp: bool) -> Option<Sub> {
+    let d = m.def();
+    let k = m.scale();
+    let (w, h) = (d.width * k, d.height * k);
+    let row = lookup(&d.id);
+    let java: &'static str = match row {
+        Some(r) => r.java.as_str(),
+        None => guess(d, w, h),
+    };
+    let item = |name: &str| -> Option<i32> {
+        if name.is_empty() {
+            return None;
+        }
+        data.item_of(name, 0).map(|i| i as i32)
+    };
+    // 独自の形: 表の model 列が先、無ければリソースパックの担当の一覧（data/java/entity-models.tsv）。形の大きさ = モブの大きさ × 一覧の倍率
+    let (model, mscale): (&'static str, f32) = match row.map(|r| r.model.as_str()).filter(|x| !x.is_empty()) {
+        Some(x) => (x, 1.0),
+        None => models().get(d.id.as_str()).map(|(x, f)| (x.as_str(), *f)).unwrap_or(("", 1.0)),
+    };
+    let model = if rp { model } else { "" };
+    let model_size = k * mscale;
+    if java == "label" {
+        return Some(Sub { ty: jtype(data, "text_display")?, scale: 1.0, baby: false, hitbox: None, visual: None, label_only: true });
+    }
+    if java == "display" {
+        let it = row.and_then(|r| item(&r.item)).or_else(|| item("minecraft:lodestone")).unwrap_or(1);
+        let size = if model.is_empty() { w.max(h).clamp(0.25, 8.0) } else { model_size };
+        return Some(Sub { ty: jtype(data, "interaction")?, scale: 1.0, baby: false, hitbox: Some((w.max(0.3), h.max(0.3))), visual: Some((it, model, size)), label_only: false });
+    }
+    let ty = jtype(data, java)?;
+    let base = &data.entities[ty as usize];
+    let baby = row.is_some_and(|r| r.baby) || m.is_baby();
+    let scale = match row {
+        Some(r) if r.fixed.is_some() => r.fixed.unwrap_or(1.0),
+        Some(r) if r.noscale => 1.0,
+        _ if base.height > 0.0 && h > 0.05 => (h / base.height).clamp(0.0625, 16.0),
+        _ => 1.0,
+    };
+    let visual = if model.is_empty() { None } else { Some((item("minecraft:paper").unwrap_or(1), model, model_size)) };
+    Some(Sub { ty, scale, baby, hitbox: None, visual, label_only: false })
+}
+
+/// バニラのモブ: Java の同じ種類（表に無い名前は custom へ）
+fn mob_sub(data: &JavaData, m: &Mob, rp: bool) -> Option<Sub> {
+    let d = m.def();
+    // ボートの木の種類（統合版は Variant、Java は木ごとに別の種類）
+    if matches!(d.id.as_str(), "minecraft:boat" | "minecraft:chest_boat") {
+        let woods = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "bamboo", "cherry", "pale_oak"];
+        let w = woods.get(m.variant as usize).copied().unwrap_or("oak");
+        let chest = if d.id == "minecraft:chest_boat" { "_chest" } else { "" };
+        let name = if w == "bamboo" { format!("bamboo{chest}_raft") } else { format!("{w}{chest}_boat") };
+        if let Some(ty) = jtype(data, &name) {
+            return Some(Sub { ty, scale: 1.0, baby: false, hitbox: None, visual: None, label_only: false });
+        }
+    }
+    if d.custom.is_none() {
+        if let Some(ty) = data.entity_of(&d.id) {
+            return Some(Sub { ty, scale: 1.0, baby: m.is_baby(), hitbox: None, visual: None, label_only: false });
+        }
+    }
+    custom(data, m, rp)
+}
+
+/// 絵画の位置と向き（ADD_ENTITY の data）。
+/// 統合版: 位置 = 絵の所のブロックの中心の平均から壁へ 15/32。向き 0 南・1 西・2 北・3 東。
+/// Java: 位置は「掛かっている所の基準のブロック」（BlockPos.containing）。クライアントが Painting.calculateBoundingBox で、
+/// 基準のブロックの中心 + 幅が偶数なら反時計回りへ 0.5・高さが偶数なら上へ 0.5、を絵の中心にする。向きは 2 北・3 南・4 西・5 東。
+fn painting_place(pos: [f32; 3], motive: usize, dir: u8) -> ([f32; 3], i32) {
+    let mo = &crate::game::mobs::hanging::MOTIVES[motive.min(crate::game::mobs::hanging::MOTIVES.len() - 1)];
+    let d = dir & 3;
+    // 外向き（絵の向いている向き）と、反時計回り（幅の伸びる向き。Java の getCounterClockWise と同じ）
+    let n: [f32; 3] = [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]][d as usize];
+    let ccw: [f32; 3] = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]][d as usize];
+    let c = [pos[0] + n[0] * 15.0 / 32.0, pos[1], pos[2] + n[2] * 15.0 / 32.0];
+    let ow = if mo.w % 2 == 0 { 0.5 } else { 0.0 };
+    let oh = if mo.h % 2 == 0 { 0.5 } else { 0.0 };
+    let a = [(c[0] - ccw[0] * ow).floor() + 0.5, (c[1] - oh).floor() + 0.5, (c[2] - ccw[2] * ow).floor() + 0.5];
+    (a, [3, 4, 2, 5][d as usize])
+}
+
+// ---------------- 1 tick ぶん ----------------
+
+/// 見えるもの 1 つ（その tick の写し）
+struct Seen<'a> {
+    rid: u64,
+    ty: u32,
+    pos: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    head: f32,
+    health: f32,
+    item: Option<JI>,
+    equip: Eq<'a>,
+    on_ground: bool,
+    /// ADD_ENTITY の data（浮きの持ち主など）
+    data: i32,
+    src: Src<'a>,
+}
+
+enum Src<'a> {
+    Player(ConnId, &'a Session),
+    Mob(&'a Mob, Sub),
+    Item,
+    Orb(i32),
+    Hook,
+    /// 残留ポーションの雲・ドラゴンの息（半径・色・ドラゴンの息か）
+    Cloud(f32, i32, bool),
+}
+
+/// 見えるものの装備（生のまま。変わったときだけ直す）
+enum Eq<'a> {
+    Inv(&'a crate::game::inventory::PlayerInventory),
+    Mob(&'a Mob),
+    None,
+}
+
+fn inv_equip_raw(inv: &crate::game::inventory::PlayerInventory) -> u64 {
+    equip_raw(&[inv.held(), inv.offhand.first().and_then(|x| x.as_ref()), inv.armor.first().and_then(|x| x.as_ref()), inv.armor.get(1).and_then(|x| x.as_ref()), inv.armor.get(2).and_then(|x| x.as_ref()), inv.armor.get(3).and_then(|x| x.as_ref())])
+}
+
+fn equip_of(data: &JavaData, shared: &Shared, inv: &crate::game::inventory::PlayerInventory) -> Vec<(u8, Option<JI>)> {
+    // EquipmentSlot の順: 0 手・1 左手・2 足・3 脚・4 胴・5 頭・6 体（馬の鎧・ラマのじゅうたん）・7 鞍
+    let mut e = vec![(0, jitem(data, shared, inv.held())), (1, jitem(data, shared, inv.offhand.first().and_then(|x| x.as_ref())))];
+    for (i, slot) in [5u8, 4, 3, 2].iter().enumerate() {
+        e.push((*slot, jitem(data, shared, inv.armor.get(i).and_then(|x| x.as_ref()))));
+    }
+    e
+}
+
+/// モブの体の装備（馬の鎧は持ち物の 1 番・ラマのじゅうたん）
+fn mob_body(m: &Mob) -> Option<&Stack> {
+    m.decor.as_ref().or_else(|| m.inv.as_ref().and_then(|v| v.get(1)).and_then(|x| x.as_ref()).filter(|_| m.def().id.ends_with("horse")))
+}
+
+fn mob_equip_raw(m: &Mob) -> u64 {
+    // 防具立ての防具か、ほかのモブの防具（src/game/mobs/gear.rs）
+    let a = |i: usize| m.stand.as_ref().and_then(|s| s.armor[i].as_ref()).or_else(|| m.armor().get(i).and_then(|x| x.as_ref()));
+    equip_raw(&[m.equipment.as_ref(), a(0), a(1), a(2), a(3), mob_body(m)]) ^ (m.saddled as u64) << 63
+}
+
+fn mob_equip(data: &JavaData, shared: &Shared, m: &Mob) -> Vec<(u8, Option<JI>)> {
+    let mut e = vec![(0u8, jitem(data, shared, m.equipment.as_ref()))];
+    if let Some(st) = &m.stand {
+        // 防具立て: 頭・胴・脚・足
+        for (i, slot) in [5u8, 4, 3, 2].iter().enumerate() {
+            e.push((*slot, jitem(data, shared, st.armor[i].as_ref())));
+        }
+    } else if m.gear.is_some() {
+        // ほかのモブの防具（gear.rs）。脱いだ場所も空で送る
+        let a = m.armor();
+        for (i, slot) in [5u8, 4, 3, 2].iter().enumerate() {
+            e.push((*slot, jitem(data, shared, a.get(i).and_then(|x| x.as_ref()))));
+        }
+    }
+    let body = mob_body(m);
+    if body.is_some() || m.inv.is_some() || m.decor.is_some() {
+        e.push((6, jitem(data, shared, body)));
+    }
+    if m.saddled || m.inv.is_some() {
+        let saddle = if m.saddled { data.item_of("minecraft:saddle", 0).map(|i| (i as i32, 1u8, 0u32)) } else { None };
+        e.push((7, saddle));
+    }
+    e
+}
+
+fn send_equipment(tx: &Sender<super::net::WCmd>, data: &JavaData, rid: u64, e: &[(u8, Option<JI>)]) {
+    if e.is_empty() {
+        return;
+    }
+    let mut w = pk!(data, "CLIENTBOUND_SET_EQUIPMENT");
+    w.varint(rid as i32);
+    for (i, (slot, it)) in e.iter().enumerate() {
+        let last = i + 1 == e.len();
+        w.u8(if last { *slot } else { *slot | 0x80 });
+        write_slot(&mut w, *it);
+    }
+    send(tx, w);
+}
+
+fn send_meta(tx: &Sender<super::net::WCmd>, data: &JavaData, id: i32, m: &Meta) {
+    let mut w = pk!(data, "CLIENTBOUND_SET_ENTITY_DATA");
+    w.varint(id).bytes(m.bytes());
+    w.u8(0xff);
+    send(tx, w);
+}
+
+fn add_entity(tx: &Sender<super::net::WCmd>, data: &JavaData, id: i32, uuid: &[u8; 16], ty: u32, pos: [f32; 3], rot: [u8; 3], extra: i32) {
+    let mut w = pk!(data, "CLIENTBOUND_ADD_ENTITY");
+    w.varint(id).uuid(uuid).varint(ty as i32).f64(pos[0] as f64).f64(pos[1] as f64).f64(pos[2] as f64).u8(0).u8(rot[1]).u8(rot[0]).u8(rot[2]).varint(extra);
+    send(tx, w);
+}
+
+fn move_entity(tx: &Sender<super::net::WCmd>, data: &JavaData, id: i32, pos: [f32; 3], yaw: f32, pitch: f32, on_ground: bool) {
+    let mut w = pk!(data, "CLIENTBOUND_ENTITY_POSITION_SYNC");
+    w.varint(id).varint(0).f64(pos[0] as f64).f64(pos[1] as f64).f64(pos[2] as f64).f32(yaw).f32(pitch).bool(on_ground);
+    send(tx, w);
+}
+
+/// SET_ENTITY_LINK（リードでつながれた者・持っている者。0 = 外す）
+fn send_link(tx: &Sender<super::net::WCmd>, data: &JavaData, id: i32, holder: i32) {
+    let mut w = pk!(data, "CLIENTBOUND_SET_ENTITY_LINK");
+    w.i32(id).i32(holder);
+    send(tx, w);
+}
+
+/// 大きさ（attribute 30 = scale。26.3 の BuiltInRegistries.ATTRIBUTE）
+const ATTR_SCALE: i32 = 30;
+const ATTR_MAX_HEALTH: i32 = 23;
+/// 26.3 の Attributes の登録順（air_drag_modifier 0・armor 1・…・attack_speed 5）
+const ATTR_ATTACK_SPEED: i32 = 5;
+
+fn send_attr(tx: &Sender<super::net::WCmd>, data: &JavaData, id: i32, attrs: &[(i32, f64)]) {
+    let mut w = pk!(data, "CLIENTBOUND_UPDATE_ATTRIBUTES");
+    w.varint(id).varint(attrs.len() as i32);
+    for (a, v) in attrs {
+        w.varint(*a).f64(*v).varint(0);
+    }
+    send(tx, w);
+}
+
+/// 物の見た目（item_display）の物: 独自モデルがあれば item_model（部品 10）を付ける
+fn write_visual_item(w: &mut W, item: i32, model: &str) {
+    w.varint(1).varint(item);
+    if model.is_empty() {
+        w.varint(0).varint(0);
+    } else {
+        w.varint(1).varint(0).varint(ITEM_MODEL).string(model);
+    }
+}
+/// 部品 item_model の番号（26.3 の BuiltInRegistries.DATA_COMPONENT_TYPE）
+const ITEM_MODEL: i32 = 10;
+
+/// 頭上に出す文字（無ければ None）
+fn label_of(jp: &JP, x: &Seen) -> Option<String> {
+    match &x.src {
+        Src::Player(_, o) => {
+            let t = jp.ev.tags.get(&x.rid)?;
+            if t.is_empty() || *t == o.identity.display_name || o.dead || o.body.meta().extra_flags & (1 << 5) != 0 {
+                return None;
+            }
+            Some(t.clone())
+        }
+        Src::Mob(m, sub) => {
+            // 色の印（§x）と空白だけの名前（スクリプトが "§r" で名前を消す）は出さない（空の文字の板が出る）
+            let n = m.name.as_deref().filter(|n| n.split('§').enumerate().any(|(i, s)| s.chars().skip(usize::from(i > 0)).any(|c| !c.is_whitespace())))?;
+            // 独自の形のモブは本体が透明 → Java は透明な者の名札を描かない（LivingEntityRenderer.shouldShowName）ので文字で出す
+            if sub.label_only || sub.hitbox.is_some() || sub.visual.is_some() || n.contains('\n') {
+                Some(n.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn text_hash(s: &str) -> u64 {
+    let mut h: u64 = 1469598103934665603;
+    for b in s.bytes() {
+        h = (h ^ b as u64).wrapping_mul(1099511628211);
+    }
+    h | 1
+}
+
+/// 見えるものを合わせる（play::sync から毎 tick）
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>, shared: &Shared, ents: &crate::game::entities::Entities, data: &JavaData, roster: &Roster) {
+    let roster_changed = jp.roster != roster.key;
+    let rp = super::rpack::loaded(&jp.uuid);
+    let range = (jp.view * 16) as f32;
+    let loaded = &jp.loaded;
+    let near = |p: [f32; 3]| (p[0] - s.position[0]).abs() <= range && (p[2] - s.position[2]).abs() <= range && loaded.contains(&((p[0].floor() as i32) >> 4, (p[2].floor() as i32) >> 4));
+    let mut seen: Vec<Seen> = vec![];
+    let mut to_list: Vec<ConnId> = vec![];
+    let player_ty = data.entity_of("minecraft:player").unwrap_or(0);
+    for (&cid, o) in sessions {
+        if cid == jp.conn || o.state != State::InGame || o.dim != s.dim || o.game_mode == 6 {
+            continue;
+        }
+        let feet = [o.position[0], o.position[1] - EYE, o.position[2]];
+        if !near(feet) {
+            // 一覧には出す
+            if roster_changed && !jp.listed.contains(&o.uuid) {
+                to_list.push(cid);
+            }
+            continue;
+        }
+        seen.push(Seen {
+            rid: o.runtime_id,
+            ty: player_ty,
+            pos: feet,
+            yaw: o.yaw,
+            pitch: o.pitch,
+            head: o.head_yaw,
+            health: if o.dead { 0.0 } else { o.health },
+            item: None,
+            equip: Eq::Inv(&o.inv),
+            on_ground: true,
+            data: 0,
+            src: Src::Player(cid, o),
+        });
+    }
+    for cid in to_list {
+        if let Some(o) = sessions.get(&cid) {
+            send_player_info(jp, data, o);
+            jp.listed.insert(o.uuid);
+        }
+    }
+    // 一覧から消えた人
+    let gone: Vec<[u8; 16]> = if roster_changed { jp.listed.iter().copied().filter(|u| !roster.present.contains(u)).collect() } else { vec![] };
+    jp.roster = roster.key;
+    if !gone.is_empty() {
+        let mut w = pk!(data, "CLIENTBOUND_PLAYER_INFO_REMOVE");
+        w.varint(gone.len() as i32);
+        for u in &gone {
+            w.uuid(u);
+            jp.listed.remove(u);
+        }
+        jp.send(w);
+    }
+    let loaded = &jp.loaded;
+    let near = |p: [f32; 3]| (p[0] - s.position[0]).abs() <= range && (p[2] - s.position[2]).abs() <= range && loaded.contains(&((p[0].floor() as i32) >> 4, (p[2].floor() as i32) >> 4));
+    for m in ents.mobs.list.values() {
+        if m.dim != s.dim || !near(m.pos) {
+            continue;
+        }
+        let Some(sub) = mob_sub(data, m, rp) else { continue };
+        let (pos, extra) = match m.hang.as_deref() {
+            Some(crate::game::mobs::hanging::Hang::Painting { motive, dir }) => painting_place(m.pos, *motive, *dir),
+            _ => (m.pos, 0),
+        };
+        seen.push(Seen {
+            rid: m.rid,
+            ty: sub.ty,
+            pos,
+            yaw: m.yaw,
+            pitch: m.pitch,
+            head: m.head_yaw,
+            health: if m.dead.is_some() { 0.0 } else { m.health },
+            item: None,
+            equip: Eq::Mob(m),
+            on_ground: m.on_ground,
+            data: extra,
+            src: Src::Mob(m, sub),
+        });
+    }
+    let item_ty = data.entity_of("minecraft:item").unwrap_or(0);
+    for e in ents.items.values() {
+        if e.dim != s.dim || !near(e.pos) {
+            continue;
+        }
+        seen.push(Seen { rid: e.rid, ty: item_ty, pos: e.pos, yaw: 0.0, pitch: 0.0, head: 0.0, health: 1.0, item: jitem(data, shared, Some(&e.stack)), equip: Eq::None, on_ground: e.on_ground, data: 0, src: Src::Item });
+    }
+    // 経験値のオーブ（量で大きさ・色が変わる）
+    if let Some(orb_ty) = jtype(data, "experience_orb") {
+        for o in ents.orbs.list.values() {
+            if o.dim != s.dim || !near(o.pos) {
+                continue;
+            }
+            seen.push(Seen { rid: o.rid, ty: orb_ty, pos: o.pos, yaw: 0.0, pitch: 0.0, head: 0.0, health: 1.0, item: None, equip: Eq::None, on_ground: false, data: 0, src: Src::Orb(o.value) });
+        }
+    }
+    // 釣りの浮き（data = 投げた人。Java は持ち主の分からない浮きを消す）
+    if let Some(hook_ty) = jtype(data, "fishing_bobber") {
+        for h in ents.mobs.hooks.values() {
+            if h.dim != s.dim || !near(h.pos) {
+                continue;
+            }
+            let owner = if h.owner == jp.conn { Some(jp.rid) } else { sessions.get(&h.owner).map(|o| o.runtime_id) };
+            let Some(owner) = owner else { continue };
+            seen.push(Seen { rid: h.rid, ty: hook_ty, pos: h.pos, yaw: 0.0, pitch: 0.0, head: 0.0, health: 1.0, item: None, equip: Eq::None, on_ground: false, data: owner as i32, src: Src::Hook });
+        }
+    }
+    // 残留ポーションの雲・ドラゴンの息（E2）
+    if let Some(cloud_ty) = jtype(data, "area_effect_cloud") {
+        for c in ents.mobs.clouds.values() {
+            if c.dim != s.dim || !near(c.pos) {
+                continue;
+            }
+            let (r, col, dragon) = c.look();
+            seen.push(Seen { rid: c.rid, ty: cloud_ty, pos: c.pos, yaw: 0.0, pitch: 0.0, head: 0.0, health: 1.0, item: None, equip: Eq::None, on_ground: false, data: 0, src: Src::Cloud(r, col, dragon) });
+        }
+    }
+    // 飛ぶ物（矢・トライデント・火の玉・投げ物・花火・TNT。一覧と向きは shot.rs）
+    for p in super::shot::list(&ents.mobs, s.dim) {
+        if !near(p.pos) {
+            continue;
+        }
+        let Some(ty) = data.entity_of(p.name) else { continue };
+        seen.push(Seen { rid: p.rid, ty, pos: p.pos, yaw: p.yaw, pitch: p.pitch, head: p.yaw, health: 1.0, item: None, equip: Eq::None, on_ground: false, data: p.data, src: Src::Hook });
+    }
+    let rm: Vec<u64> = if jp.ents.is_empty() {
+        vec![]
+    } else {
+        let mut ids: Vec<u64> = seen.iter().map(|x| x.rid).collect();
+        ids.sort_unstable();
+        // 消えた物は 1 tick 待ってから消す（拾う動き TakeItemActor → fx.rs の TAKE_ITEM_ENTITY は消えた次の tick に届く。先に消すと Java は吸い込まれる動きを出せない）
+        let mut rm = vec![];
+        for (k, t) in jp.ents.iter_mut() {
+            if ids.binary_search(k).is_err() {
+                if t.gone {
+                    rm.push(*k);
+                } else {
+                    t.gone = true;
+                }
+            }
+        }
+        rm
+    };
+    if !rm.is_empty() {
+        let mut w = pk!(data, "CLIENTBOUND_REMOVE_ENTITIES");
+        let mut ids: Vec<i32> = vec![];
+        for r in &rm {
+            ids.push(*r as i32);
+            if let Some(t) = jp.ents.remove(r) {
+                if t.label != 0 {
+                    ids.push(label_id(*r));
+                }
+                if t.visual {
+                    ids.push(visual_id(*r));
+                }
+            }
+        }
+        w.varint(ids.len() as i32);
+        for i in ids {
+            w.varint(i);
+        }
+        jp.send(w);
+    }
+    let tx = jp.tx.clone();
+    for x in seen {
+        let rot = rot_bytes(x.yaw, x.pitch, x.head);
+        let eh = match x.equip {
+            Eq::Inv(inv) => inv_equip_raw(inv),
+            Eq::Mob(m) => mob_equip_raw(m),
+            Eq::None => 0,
+        };
+        let conv = |e: &Eq| -> Vec<(u8, Option<JI>)> {
+            match e {
+                Eq::Inv(inv) => equip_of(data, shared, inv),
+                Eq::Mob(m) => mob_equip(data, shared, m),
+                Eq::None => vec![],
+            }
+        };
+        let ih = x.item.map(|(i, n, c)| ((i as u64) << 8 | n as u64) ^ (c as u64) << 32).unwrap_or(0);
+        // entity data（人・モブ・オーブ）
+        let info = &data.entities[x.ty as usize];
+        let mut md = Meta::new(info);
+        let (scale, height) = match &x.src {
+            Src::Player(_, o) => {
+                meta::player(&mut md, o);
+                (1.0, 1.8)
+            }
+            Src::Mob(m, sub) => {
+                if let Some(crate::game::mobs::hanging::Hang::Painting { motive, .. }) = m.hang.as_deref() {
+                    meta::painting(&mut md, data, crate::game::mobs::hanging::MOTIVES[*motive].id, x.data);
+                } else if let Some((w, h)) = sub.hitbox {
+                    meta::hitbox(&mut md, w, h);
+                } else if !sub.label_only {
+                    let owner = m.owner.and_then(|o| sessions.values().find(|p| p.runtime_id as i64 == o).map(|p| p.uuid));
+                    meta::mob(&mut md, data, jname(data, sub.ty), m, owner, sub.baby, sub.visual.is_some());
+                    if rp {
+                        super::ent_skin::apply(&mut md, jname(data, sub.ty), &m.def().id, m.variant);
+                    }
+                }
+                let d = m.def();
+                (sub.scale, (d.height * m.scale()).max(0.2))
+            }
+            Src::Orb(v) => {
+                meta::orb(&mut md, *v);
+                (1.0, 0.5)
+            }
+            Src::Cloud(r, col, dragon) => {
+                meta::cloud(&mut md, *r, *col, *dragon);
+                (1.0, 0.5)
+            }
+            Src::Item | Src::Hook => (1.0, 0.25),
+        };
+        // リード（持っている人・結び目。統合版は metadata 37、Java は SET_ENTITY_LINK）
+        let leash = if let Src::Mob(m, _) = &x.src { m.leash.map(|l| l.1).or(m.knot).unwrap_or(0) as i32 } else { 0 };
+        let mh = if md.bytes().is_empty() { 0 } else { md.hash() };
+        let want_label = label_of(jp, &x);
+        let lh = want_label.as_deref().map(text_hash).unwrap_or(0);
+        let label_only = matches!(&x.src, Src::Mob(_, s) if s.label_only);
+        let lpos = |p: [f32; 3]| [p[0], p[1] + if label_only { 0.0 } else { height + 0.1 }, p[2]];
+        let is_player = matches!(x.src, Src::Player(..));
+        match jp.ents.get_mut(&x.rid) {
+            None => {
+                if let Src::Player(cid, _) = x.src {
+                    if let Some(o) = sessions.get(&cid) {
+                        if !jp.listed.contains(&o.uuid) {
+                            send_player_info(jp, data, o);
+                            jp.listed.insert(o.uuid);
+                        }
+                    }
+                }
+                let uuid = match &x.src {
+                    Src::Player(_, o) => o.uuid,
+                    _ => uuid_of(x.rid),
+                };
+                let mut visual = false;
+                if !label_only {
+                    add_entity(&tx, data, x.rid as i32, &uuid, x.ty, x.pos, rot, x.data);
+                    if let Some(it) = x.item {
+                        let idx = info.meta_index("item").unwrap_or(8);
+                        let mut w = pk!(data, "CLIENTBOUND_SET_ENTITY_DATA");
+                        w.varint(x.rid as i32).u8(idx).varint(7);
+                        write_slot(&mut w, Some(it));
+                        w.u8(0xff);
+                        send(&tx, w);
+                    }
+                    if mh != 0 {
+                        send_meta(&tx, data, x.rid as i32, &md);
+                    }
+                    if scale != 1.0 {
+                        send_attr(&tx, data, x.rid as i32, &[(ATTR_SCALE, scale as f64)]);
+                    }
+                    if eh != 0 {
+                        send_equipment(&tx, data, x.rid, &conv(&x.equip));
+                    }
+                    // 物の見た目（item_display）
+                    if let Src::Mob(_, sub) = &x.src {
+                        if let (Some((it, model, size)), Some(vt)) = (sub.visual, jtype(data, "item_display")) {
+                            add_entity(&tx, data, visual_id(x.rid), &uuid_tagged(x.rid, 0x55), vt, x.pos, rot, 0);
+                            let mut vm = Meta::new(&data.entities[vt as usize]);
+                            meta::visual(&mut vm, size, !model.is_empty(), |w| write_visual_item(w, it, model));
+                            send_meta(&tx, data, visual_id(x.rid), &vm);
+                            visual = true;
+                        }
+                    }
+                }
+                if leash != 0 && !label_only {
+                    send_link(&tx, data, x.rid as i32, leash);
+                }
+                let mut t = Tracked { pos: x.pos, rot, health: x.health, equip: eh, item: ih, meta: mh, scale, label: 0, mounted: false, visual, height, ty: x.ty, leash, gone: false, anim: Default::default() };
+                set_label(&tx, data, &mut t, x.rid, is_player, lpos(x.pos), want_label.as_deref(), lh);
+                jp.ents.insert(x.rid, t);
+            }
+            Some(t) => {
+                t.gone = false;
+                // 独自モデルの形の動き（石像にしない）
+                if let (true, Src::Mob(m, sub)) = (t.visual, &x.src) {
+                    if let (Some((_, model, size)), Some(vt)) = (sub.visual, jtype(data, "item_display")) {
+                        if !model.is_empty() {
+                            let moved = ((x.pos[0] - t.pos[0]).powi(2) + (x.pos[2] - t.pos[2]).powi(2)).sqrt();
+                            if let Some(am) = super::ent_anim::step(&mut t.anim, data, vt, size, moved, x.health < t.health, m.dead.is_some()) {
+                                send(&tx, super::ent_anim::packet(data, visual_id(x.rid), &am));
+                            }
+                        }
+                    }
+                }
+                if t.pos != x.pos || t.rot[0] != rot[0] || t.rot[1] != rot[1] {
+                    if !label_only {
+                        move_entity(&tx, data, x.rid as i32, x.pos, x.yaw, x.pitch, x.on_ground);
+                        if t.visual {
+                            move_entity(&tx, data, visual_id(x.rid), x.pos, x.yaw, 0.0, x.on_ground);
+                        }
+                    }
+                    if t.label != 0 && !t.mounted && t.pos != x.pos {
+                        move_entity(&tx, data, label_id(x.rid), lpos(x.pos), 0.0, 0.0, false);
+                    }
+                    t.pos = x.pos;
+                }
+                if t.leash != leash {
+                    t.leash = leash;
+                    send_link(&tx, data, x.rid as i32, leash);
+                }
+                if label_only {
+                    t.rot = rot;
+                } else {
+                    if t.rot[2] != rot[2] {
+                        let mut w = pk!(data, "CLIENTBOUND_ROTATE_HEAD");
+                        w.varint(x.rid as i32).u8(rot[2]);
+                        send(&tx, w);
+                    }
+                    t.rot = rot;
+                    if x.health < t.health {
+                        let mut w = pk!(data, "CLIENTBOUND_HURT_ANIMATION");
+                        w.varint(x.rid as i32).f32(x.yaw);
+                        send(&tx, w);
+                        if x.health <= 0.0 {
+                            // 3 = 死ぬ
+                            let mut w = pk!(data, "CLIENTBOUND_ENTITY_EVENT");
+                            w.i32(x.rid as i32).u8(3);
+                            send(&tx, w);
+                        }
+                    }
+                    t.health = x.health;
+                    if t.equip != eh {
+                        t.equip = eh;
+                        send_equipment(&tx, data, x.rid, &conv(&x.equip));
+                    }
+                    if t.item != ih {
+                        t.item = ih;
+                        if let Some(it) = x.item {
+                            let idx = info.meta_index("item").unwrap_or(8);
+                            let mut w = pk!(data, "CLIENTBOUND_SET_ENTITY_DATA");
+                            w.varint(x.rid as i32).u8(idx).varint(7);
+                            write_slot(&mut w, Some(it));
+                            w.u8(0xff);
+                            send(&tx, w);
+                        }
+                    }
+                    if t.meta != mh && mh != 0 {
+                        t.meta = mh;
+                        send_meta(&tx, data, x.rid as i32, &md);
+                    }
+                    if (t.scale - scale).abs() > 1e-3 {
+                        t.scale = scale;
+                        send_attr(&tx, data, x.rid as i32, &[(ATTR_SCALE, scale as f64)]);
+                    }
+                }
+                t.height = height;
+                if t.label != lh {
+                    set_label(&tx, data, t, x.rid, is_player, lpos(x.pos), want_label.as_deref(), lh);
+                }
+            }
+        }
+    }
+    sync_names(jp, sessions, data);
+    sync_self(jp, s, data);
+}
+
+/// 頭上の文字（text_display）を出す・変える・消す。人には乗せる（動きに付いてくる）
+#[allow(clippy::too_many_arguments)]
+fn set_label(tx: &Sender<super::net::WCmd>, data: &JavaData, t: &mut Tracked, rid: u64, mount: bool, pos: [f32; 3], text: Option<&str>, lh: u64) {
+    let Some(ty) = jtype(data, "text_display") else { return };
+    let id = label_id(rid);
+    match text {
+        None => {
+            if t.label != 0 {
+                let mut w = pk!(data, "CLIENTBOUND_REMOVE_ENTITIES");
+                w.varint(1).varint(id);
+                send(tx, w);
+            }
+            t.label = 0;
+            t.mounted = false;
+        }
+        Some(s) => {
+            if t.label == 0 {
+                add_entity(tx, data, id, &uuid_tagged(rid, 0x33), ty, pos, [0, 0, 0], 0);
+                if mount {
+                    let mut w = pk!(data, "CLIENTBOUND_SET_PASSENGERS");
+                    w.varint(rid as i32).varint(1).varint(id);
+                    send(tx, w);
+                    t.mounted = true;
+                }
+            }
+            let mut m = Meta::new(&data.entities[ty as usize]);
+            meta::label(&mut m, s);
+            send_meta(tx, data, id, &m);
+            t.label = lh;
+        }
+    }
+}
+
+/// 頭上の文字を出している人の、本来の名前を隠す（チーム karo_nametag・名札を出さない）
+fn sync_names(jp: &mut JP, sessions: &HashMap<ConnId, Session>, data: &JavaData) {
+    let want: HashSet<String> = sessions
+        .values()
+        .filter(|o| jp.ents.get(&o.runtime_id).is_some_and(|t| t.label != 0 && t.mounted))
+        .map(|o| o.identity.display_name.chars().take(16).collect())
+        .collect();
+    if want == jp.ev.hidden {
+        return;
+    }
+    const TEAM: &str = "karo_nametag";
+    if !jp.ev.team {
+        // 作る（mode 0）。26.3 の Parameters の並び（jar の STREAM_CODEC.composite）: 表示名・前・後ろ（文）・名札の見え方（1 = never）・
+        // 押し合い（0 = always）・色（Optional。なし）・印（byte）。そのあと人の並び
+        let mut w = pk!(data, "CLIENTBOUND_SET_PLAYER_TEAM");
+        w.string(TEAM).u8(0);
+        for _ in 0..3 {
+            Nbt::Str(String::new()).write(&mut w.0);
+        }
+        w.varint(1).varint(0).bool(false).u8(0);
+        w.varint(0);
+        jp.send(w);
+        jp.ev.team = true;
+    }
+    let add: Vec<&String> = want.difference(&jp.ev.hidden).collect();
+    let del: Vec<&String> = jp.ev.hidden.difference(&want).collect();
+    for (mode, list) in [(3u8, add), (4u8, del)] {
+        if list.is_empty() {
+            continue;
+        }
+        let mut w = pk!(data, "CLIENTBOUND_SET_PLAYER_TEAM");
+        w.string(TEAM).u8(mode).varint(list.len() as i32);
+        for n in list {
+            w.string(n);
+        }
+        jp.send(w);
+    }
+    jp.ev.hidden = want;
+}
+
+/// 自分: 眠る姿（M12）・最大体力（V8・体力増強）・吸収の黄色いハート
+fn sync_self(jp: &mut JP, s: &Session, data: &JavaData) {
+    let Some(pt) = data.entity_of("minecraft:player") else { return };
+    let info = &data.entities[pt as usize];
+    let bed = s.body.sleeping.filter(|_| !s.dead);
+    if jp.ev.self_sleep != Some(bed) {
+        jp.ev.self_sleep = Some(bed);
+        let mut m = Meta::new(info);
+        m.pose(if bed.is_some() { meta::SLEEPING } else { meta::STANDING });
+        m.opt_block_pos("sleeping_pos", bed);
+        send_meta(&jp.tx, data, jp.rid as i32, &m);
+    }
+    let hp = (s.body.max_health(), s.body.absorption.ceil());
+    if jp.ev.self_hp != hp {
+        if jp.ev.self_hp.0 != hp.0 {
+            // 攻撃の待ち（C5）: 統合版には待ちが無いので、Java の目盛りがいつも満ちるよう attack_speed を大きく
+            send_attr(&jp.tx, data, jp.rid as i32, &[(ATTR_MAX_HEALTH, hp.0 as f64), (ATTR_ATTACK_SPEED, 1024.0)]);
+        }
+        if jp.ev.self_hp.1 != hp.1 {
+            let mut m = Meta::new(info);
+            m.float("player_absorption", hp.1);
+            send_meta(&jp.tx, data, jp.rid as i32, &m);
+        }
+        jp.ev.self_hp = hp;
+    }
+}
+
+/// 腕を振る（26.3 は SWING_ANIMATION: 番号・手 0 = 右・振り方 1 = whack・長さ 6 tick。ANIMATE には腕振りが無い）
+fn swing(jp: &JP, data: &JavaData, rid: u64) {
+    let mut w = pk!(data, "CLIENTBOUND_SWING_ANIMATION");
+    w.varint(rid as i32).varint(0).varint(1).varint(6);
+    jp.send(w);
+}
+
+/// Java の人に積まれた統合版のパケットのうち、見た目に要るものを読む（捨てる前に。ほかの担当の読み替えの邪魔はしない）。
+/// - Animate(44) 1 = 腕を振る → SWING_ANIMATION、3 = 起きる → ANIMATE 0
+/// - ActorEvent(27) 4 = 攻撃（ゴーレム等は ENTITY_EVENT 4、ほかは腕を振る）
+/// - SetActorData(39) の名札（4）だけの物 = スクリプトの Player.nameTag
+pub(crate) fn observe(jp: &mut JP, data: &JavaData, id: u32, p: &[u8]) {
+    if !matches!(id, 27 | 39 | 44) {
+        return;
+    }
+    let mut r = crate::proto::io::Reader::new(p);
+    if crate::proto::batch::read_header(&mut r).is_err() {
+        return;
+    }
+    let _ = (|| -> crate::proto::io::Result<()> {
+        match id {
+            44 => {
+                let action = r.u8()?;
+                let rid = r.varu64()?;
+                if rid == jp.rid || !jp.ents.contains_key(&rid) {
+                    return Ok(());
+                }
+                match action {
+                    1 => swing(jp, data, rid),
+                    3 => {
+                        // 26.3 の ANIMATE: 0 = 起きる・1 クリティカル・2 魔法のクリティカル（粒は fx の担当）
+                        let mut w = pk!(data, "CLIENTBOUND_ANIMATE");
+                        w.varint(rid as i32).u8(0);
+                        jp.send(w);
+                    }
+                    _ => {}
+                }
+            }
+            27 => {
+                let rid = r.varu64()?;
+                let ev = r.u8()?;
+                if ev != 4 || rid == jp.rid || !jp.ents.contains_key(&rid) {
+                    return Ok(());
+                }
+                let ty = jp.ents.get(&rid).map(|t| t.ty).unwrap_or(u32::MAX);
+                if let Some(t) = jp.ents.get_mut(&rid) {
+                    t.anim.attack();
+                }
+                let golem = matches!(jname(data, ty), "iron_golem" | "ravager" | "hoglin" | "zoglin" | "warden");
+                if golem {
+                    let mut w = pk!(data, "CLIENTBOUND_ENTITY_EVENT");
+                    w.i32(rid as i32).u8(4);
+                    jp.send(w);
+                } else {
+                    swing(jp, data, rid);
+                }
+            }
+            39 => {
+                let rid = r.varu64()?;
+                if r.varu32()? != 1 {
+                    return Ok(());
+                }
+                let (key, ty) = (r.varu32()?, r.varu32()?);
+                if key != 4 || ty != 4 {
+                    return Ok(());
+                }
+                let _legacy = r.u8()?;
+                let name = r.string()?;
+                jp.ev.tags.insert(rid, name);
+            }
+            _ => {}
+        }
+        Ok(())
+    })();
+}
+
+/// モブがモブに乗る（ジョッキー・ラヴェジャーの襲撃者。Mob.mount）を「乗り物 → 乗っている者」に足す（play::Roster。全員で 1 回）
+pub(crate) fn add_mob_riders(riders: &mut super::fast::FastMap<u64, Vec<i32>>, ents: &crate::game::entities::Entities) {
+    let mut any = false;
+    for m in ents.mobs.list.values() {
+        if let Some(v) = m.mount {
+            riders.entry(v).or_default().push(m.rid as i32);
+            any = true;
+        }
+    }
+    if any {
+        for v in riders.values_mut() {
+            v.sort_unstable();
+            v.dedup();
+        }
+    }
+}
+
+/// RESPAWN（死んだ・次元を移った）のあと: Java のクライアントは自分の属性・entity data を捨てるので、最大体力・吸収・攻撃の待ちを送り直させる
+pub(crate) fn reset_self(jp: &mut JP) {
+    jp.ev.self_hp = (-1.0, -1.0);
+    jp.ev.self_sleep = None;
+}

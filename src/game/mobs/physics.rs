@@ -1,0 +1,239 @@
+//! モブの体の動き: ブロックの箱（Tables.blocks の boxes）との当たり判定・重力・摩擦・水の中・段差を登る。
+//! 値は Java/Bedrock の歩くモブと同じ（重力 0.08・空気 0.98・地面の摩擦 0.6×0.91・段差 0.6・ジャンプ 0.42）。
+//! ブロックは Terrain で 1 tick の間だけ覚える（同じブロックを何度も読まない）。
+
+use crate::game::session::Shared;
+use crate::game::survival::Kind;
+
+/// 1 tick の間のブロックの写し。
+#[derive(Default)]
+pub struct Terrain {
+    /// 読んだブロックの覚え（tick をまたいで持つ。変わった所だけ sync で忘れる）
+    memo: crate::game::redstone::kind::Map<[i32; 3], u32>,
+    /// 列ごとの「空をさえぎるいちばん上のブロック」の y（日光・空の光）。ときどき消す
+    sky: crate::game::redstone::kind::Map<(i32, i32), i32>,
+    pub reads: u64,
+    /// ワールドの変化をどこまで見たか（None なら次の sync で全部忘れる）
+    seen: Option<u64>,
+    buf: Vec<[i32; 3]>,
+}
+
+const FULL: [[f32; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+
+impl Terrain {
+    pub fn clear(&mut self) {
+        self.memo.clear();
+        self.seen = None;
+    }
+
+    /// 1 tick の始め: 前の tick から変わったブロックだけ忘れる（w はこの覚えの次元のワールド）
+    pub fn sync(&mut self, w: Option<&crate::world::source::KwfWorld>) {
+        let Some(w) = w else { return };
+        // 膨らみすぎたら全部忘れる（遠くへ行ったモブの跡など）
+        if self.memo.len() > 300_000 {
+            self.clear();
+        }
+        match self.seen {
+            Some(seq) => {
+                self.buf.clear();
+                match w.edits_since(seq, &mut self.buf) {
+                    Some(n) => {
+                        for p in self.buf.iter() {
+                            self.memo.remove(p);
+                            self.sky.remove(&(p[0], p[2]));
+                        }
+                        self.seen = Some(n);
+                    }
+                    None => {
+                        self.memo.clear();
+                        self.sky.clear();
+                        self.seen = Some(w.edit_seq());
+                    }
+                }
+            }
+            None => {
+                self.memo.clear();
+                self.seen = Some(w.edit_seq());
+            }
+        }
+    }
+    pub fn clear_sky(&mut self) {
+        self.sky.clear();
+    }
+    pub fn block(&mut self, sh: &Shared, p: [i32; 3]) -> u32 {
+        if let Some(&h) = self.memo.get(&p) {
+            return h;
+        }
+        self.reads += 1;
+        let h = match sh.world() {
+            Some(w) => w.block_at(p, &sh.blocks, sh.air, sh.fallback_block).unwrap_or(sh.air),
+            // 平らな地面（KARO_WORLD なし）
+            None => sh.flat.iter().find(|(y, _)| *y == p[1]).map(|x| x.1).unwrap_or(sh.air),
+        };
+        self.memo.insert(p, h);
+        h
+    }
+    /// 当たり判定の箱（0〜1 の座標）。
+    pub fn boxes<'a>(&mut self, sh: &'a Shared, p: [i32; 3]) -> &'a [[f32; 6]] {
+        let h = self.block(sh, p);
+        if h == sh.air {
+            return &[];
+        }
+        match sh.tables.blocks.get(&h) {
+            Some(b) => &b.boxes,
+            None => &FULL,
+        }
+    }
+    pub fn kind(&mut self, sh: &Shared, p: [i32; 3]) -> Option<Kind> {
+        let h = self.block(sh, p);
+        sh.body.kinds.get(&h).copied()
+    }
+    pub fn is_water(&mut self, sh: &Shared, p: [i32; 3]) -> bool {
+        matches!(self.kind(sh, p), Some(Kind::Water(_)))
+    }
+    /// 体が通れる（箱が無く、溶岩・火でない）。
+    pub fn passable(&mut self, sh: &Shared, p: [i32; 3]) -> bool {
+        self.boxes(sh, p).is_empty() && !matches!(self.kind(sh, p), Some(Kind::Lava | Kind::Fire(_) | Kind::Campfire(_) | Kind::Cactus | Kind::SweetBerry(_)))
+    }
+    /// 上に立てる（箱の上面が 0.5 より上で、危なくない）。
+    pub fn standable(&mut self, sh: &Shared, p: [i32; 3]) -> bool {
+        let top = self.boxes(sh, p).iter().map(|b| b[4]).fold(0.0f32, f32::max);
+        top >= 0.5 && !matches!(self.kind(sh, p), Some(Kind::Magma | Kind::Cactus | Kind::Campfire(_)))
+    }
+    /// 空をさえぎる、いちばん上のブロックの y（無ければ -65）。光の通るブロック（diffuse が 0）は数えない。
+    pub fn sky_top(&mut self, sh: &Shared, x: i32, z: i32) -> i32 {
+        if let Some(&y) = self.sky.get(&(x, z)) {
+            return y;
+        }
+        let mut top = -65;
+        if let Some(w) = sh.world() {
+            // チャンクの 256 列をまとめて（サブチャンクの palette から。1 列ずつ上から block_at で下りると数百回読むので）
+            let air = sh.air;
+            let mut stops = |h: u32| h != air && sh.tables.blocks.get(&h).is_none_or(|b| b.diffuse.is_none_or(|d| d > 0));
+            if let Some(tops) = w.column_tops(x >> 4, z >> 4, &mut stops, &sh.blocks, sh.fallback_block) {
+                let (bx, bz) = (x & !15, z & !15);
+                for (i, &t) in tops.iter().enumerate() {
+                    let y = if t == i16::MIN { -65 } else { (t as i32).max(-65) };
+                    self.sky.insert((bx + (i as i32 >> 4), bz + (i as i32 & 15)), y);
+                }
+                return self.sky[&(x, z)];
+            }
+            if let Some(t) = w.top_y(x, z, &sh.blocks, sh.air, sh.fallback_block) {
+                // 上から、光を止めるブロックまで下りる
+                let mut y = t;
+                while y >= -64 {
+                    let h = w.block_at([x, y, z], &sh.blocks, sh.air, sh.fallback_block).unwrap_or(sh.air);
+                    let stops = h != sh.air && sh.tables.blocks.get(&h).is_none_or(|b| b.diffuse.is_none_or(|d| d > 0));
+                    if stops {
+                        top = y;
+                        break;
+                    }
+                    y -= 1;
+                }
+            }
+        } else {
+            top = sh.flat.iter().map(|x| x.0).max().unwrap_or(-65);
+        }
+        self.sky.insert((x, z), top);
+        top
+    }
+}
+
+/// 体の箱（足元の中心 pos・幅 w・高さ h）。
+pub fn aabb(pos: [f32; 3], w: f32, h: f32) -> [f32; 6] {
+    let r = w / 2.0;
+    [pos[0] - r, pos[1], pos[2] - r, pos[0] + r, pos[1] + h, pos[2] + r]
+}
+
+/// 体の箱のまわりのブロックの箱を集める（世界の座標）。
+fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], out: &mut Vec<[f32; 6]>) {
+    out.clear();
+    let lo = [b[0].min(b[0] + d[0]) - 0.01, b[1].min(b[1] + d[1]) - 0.6, b[2].min(b[2] + d[2]) - 0.01];
+    let hi = [b[3].max(b[3] + d[0]) + 0.01, b[4].max(b[4] + d[1]) + 0.01, b[5].max(b[5] + d[2]) + 0.01];
+    for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
+        for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
+            for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
+                for bx in t.boxes(sh, [x, y, z]) {
+                    out.push([x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]]);
+                }
+            }
+        }
+    }
+}
+
+/// 1 つの軸で、ぶつかるまでの移動量に縮める。
+fn clip(axis: usize, b: &[f32; 6], boxes: &[[f32; 6]], mut d: f32) -> f32 {
+    let (a1, a2) = ((axis + 1) % 3, (axis + 2) % 3);
+    for o in boxes {
+        if b[a1 + 3] <= o[a1] + 1e-4 || b[a1] >= o[a1 + 3] - 1e-4 || b[a2 + 3] <= o[a2] + 1e-4 || b[a2] >= o[a2 + 3] - 1e-4 {
+            continue;
+        }
+        if d > 0.0 && b[axis + 3] <= o[axis] + 1e-4 {
+            d = d.min(o[axis] - b[axis + 3]);
+        } else if d < 0.0 && b[axis] >= o[axis + 3] - 1e-4 {
+            d = d.max(o[axis + 3] - b[axis]);
+        }
+    }
+    d
+}
+
+fn shift(b: &mut [f32; 6], axis: usize, d: f32) {
+    b[axis] += d;
+    b[axis + 3] += d;
+}
+
+pub struct Moved {
+    pub pos: [f32; 3],
+    pub on_ground: bool,
+    /// 横にぶつかった
+    pub hit_wall: bool,
+}
+
+/// 動かす（y → x → z の順に縮める。地面にいて横にぶつかったら段差 0.6 まで登って試す）。
+pub fn move_box(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, d: [f32; 3], buf: &mut Vec<[f32; 6]>, was_on_ground: bool) -> Moved {
+    let b0 = aabb(pos, w, h);
+    collect(t, sh, b0, d, buf);
+    let try_move = |start: [f32; 6], d: [f32; 3], buf: &[[f32; 6]]| -> ([f32; 6], [f32; 3]) {
+        let mut b = start;
+        let dy = clip(1, &b, buf, d[1]);
+        shift(&mut b, 1, dy);
+        let dx = clip(0, &b, buf, d[0]);
+        shift(&mut b, 0, dx);
+        let dz = clip(2, &b, buf, d[2]);
+        shift(&mut b, 2, dz);
+        (b, [dx, dy, dz])
+    };
+    let (mut b, mut got) = try_move(b0, d, buf);
+    let hit_h = (got[0] - d[0]).abs() > 1e-4 || (got[2] - d[2]).abs() > 1e-4;
+    if hit_h && was_on_ground {
+        // 段差: 0.6 上げてから横、そのあと下ろす
+        let up = clip(1, &b0, buf, 0.6);
+        let mut s = b0;
+        shift(&mut s, 1, up);
+        let dx = clip(0, &s, buf, d[0]);
+        shift(&mut s, 0, dx);
+        let dz = clip(2, &s, buf, d[2]);
+        shift(&mut s, 2, dz);
+        let down = clip(1, &s, buf, -up + d[1].min(0.0));
+        shift(&mut s, 1, down);
+        if dx * dx + dz * dz > got[0] * got[0] + got[2] * got[2] + 1e-6 {
+            b = s;
+            got = [dx, up + down, dz];
+        }
+    }
+    // 下へ動こうとして止められた = 地面の上（段差を登ったときも地面）
+    let on_ground = (d[1] < 0.0 && got[1] > d[1] + 1e-5) || (hit_h && was_on_ground && got[1] > 0.0);
+    let hit_wall = (got[0] - d[0]).abs() > 1e-4 || (got[2] - d[2]).abs() > 1e-4;
+    Moved { pos: [(b[0] + b[3]) / 2.0, b[1], (b[2] + b[5]) / 2.0], on_ground, hit_wall }
+}
+
+/// 体が水に入っているか（足元か腰）。
+pub fn in_water(t: &mut Terrain, sh: &Shared, pos: [f32; 3], h: f32) -> bool {
+    let x = pos[0].floor() as i32;
+    let z = pos[2].floor() as i32;
+    t.is_water(sh, [x, pos[1].floor() as i32, z]) || t.is_water(sh, [x, (pos[1] + h * 0.5).floor() as i32, z])
+}
+
+pub fn in_lava(t: &mut Terrain, sh: &Shared, pos: [f32; 3]) -> bool {
+    matches!(t.kind(sh, [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32]), Some(Kind::Lava))
+}

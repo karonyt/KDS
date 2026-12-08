@@ -1,0 +1,6 @@
+{"format_version":"1.21.40","minecraft:entity":{"description":{"identifier":"t:archer","is_spawnable":false,"is_summonable":true},
+ "components":{"minecraft:health":{"value":20,"max":20},"minecraft:type_family":{"family":["archer","mob"]},"minecraft:collision_box":{"width":0.6,"height":1.8},
+  "minecraft:physics":{},"minecraft:movement":{"value":0.0},"minecraft:persistent":{},
+  "minecraft:behavior.nearest_attackable_target":{"priority":1,"must_see":false,"entity_types":[{"filters":{"test":"is_family","subject":"other","value":"target"},"max_dist":20}]},
+  "minecraft:behavior.ranged_attack":{"priority":2,"attack_interval_min":1,"attack_interval_max":1,"attack_radius":20},
+  "minecraft:shooter":{"def":"t:bolt"}}}}
