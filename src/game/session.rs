@@ -2034,6 +2034,7 @@ impl Session {
         let cx = (self.position[0].floor() as i32) >> 4;
         let cz = (self.position[2].floor() as i32) >> 4;
         self.center = (cx, cz);
+        crate::worldgen::pool::set_focus(self.runtime_id, self.dim, cx, cz);
         let r = self.chunk_radius;
         let flat = shared.worlds.is_empty().then(|| shared.flat_column().encode_network(shared.air));
         let mut ring: Vec<(i32, i32)> = vec![];

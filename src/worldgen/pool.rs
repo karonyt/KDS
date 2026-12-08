@@ -148,7 +148,9 @@ impl Pool {
                         if g.stop {
                             return;
                         }
-                        g.order.pop_front().unwrap()
+                        // 立っている人に近いものから（どの人のそばも無ければ頼まれた順）
+                        let i = nearest(&g.order, &focus_list());
+                        g.order.remove(i).unwrap()
                     };
                     let t = std::time::Instant::now();
                     let out = sh.generate(k.0, k.1);
@@ -193,6 +195,41 @@ impl Drop for Pool {
         self.q.0.lock().unwrap().stop = true;
         self.q.1.notify_all();
     }
+}
+
+/// 地形を作る人の立っている所（キーは誰か・値は (次元, チャンク x, z, いつ)）。30 秒より古いものは見ない
+static FOCUS: std::sync::LazyLock<Mutex<HashMap<u64, (i32, i32, i32, std::time::Instant)>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 人の居場所を知らせる（session の send_chunks から）。dim はこの次元の列だけで使う
+pub fn set_focus(who: u64, dim: i32, cx: i32, cz: i32) {
+    FOCUS.lock().unwrap().insert(who, (dim, cx, cz, std::time::Instant::now()));
+}
+
+fn focus_list() -> Vec<(i32, i32)> {
+    let mut f = FOCUS.lock().unwrap();
+    f.retain(|_, v| v.3.elapsed().as_secs() < 30);
+    // 次元は区別しない（列は次元ごとに別なので、別の次元の人は遠いだけで害はない）
+    f.values().map(|v| (v.1, v.2)).collect()
+}
+
+/// 列の中で、だれかにいちばん近いものの位置。人がいなければ先頭
+fn nearest(order: &VecDeque<(i32, i32)>, focus: &[(i32, i32)]) -> usize {
+    if focus.is_empty() {
+        return 0;
+    }
+    let mut best = (i64::MAX, 0);
+    for (i, &(x, z)) in order.iter().enumerate() {
+        let d = focus.iter().map(|&(fx, fz)| { let (dx, dz) = ((x - fx) as i64, (z - fz) as i64); dx * dx + dz * dz }).min().unwrap();
+        if d < best.0 {
+            best = (d, i);
+        }
+    }
+    best.1
+}
+
+/// 既定のスレッドの数: CPU の数 − 1（ゲームの tick に 1 つ残す）、1〜8
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get().saturating_sub(1)).unwrap_or(2).clamp(1, 8)
 }
 
 fn clone_gen(g: &Generated) -> Generated {

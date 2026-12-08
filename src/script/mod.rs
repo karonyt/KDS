@@ -383,11 +383,44 @@ impl Loader for KaroLoader {
         let src = std::fs::read(name).map_err(|_| rquickjs::Error::new_loading(name))?;
         // 中身が同じ大きなデータ（翻訳の表など）はパックの間で 1 つにする（share.rs）
         let src = match String::from_utf8(src) {
-            Ok(t) => share::transform(Path::new(name).components().rev().nth(2).map(|c| c.as_os_str().to_string_lossy()).as_deref().unwrap_or(name), t).into_bytes(),
+            Ok(t) => {
+                let pack = Path::new(name).components().rev().nth(2).map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+                share::transform(&pack, replace_for(&pack, t)).into_bytes()
+            }
             Err(e) => e.into_bytes(),
         };
         Module::declare(ctx.clone(), name, src)
     }
+}
+
+/// KARO_SCRIPT_REPLACE=<JSON のファイル>: パックのスクリプトを読み込むときに文字列を置き換える（ファイルは変えない）。
+/// 形は [{"pack": "MakeCountry", "from": "…", "to": "…"}]。見つからなければ記録に出す。
+/// 例: 実験サーバーで Earth のアドオンを world=dev として動かす（12/8 かろん「dev扱いにしといて」「コピーつくらなくて良い」）。
+fn replace_for(pack: &str, mut src: String) -> String {
+    static RULES: std::sync::OnceLock<Vec<(String, String, String)>> = std::sync::OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let Some(p) = std::env::var_os("KARO_SCRIPT_REPLACE") else { return vec![] };
+        let v: serde_json::Value = match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("KARO_SCRIPT_REPLACE: 読めない {}: {e}", std::path::Path::new(&p).display());
+                return vec![];
+            }
+        };
+        let r: Vec<_> = v.as_array().into_iter().flatten().filter_map(|r| Some((r["pack"].as_str()?.to_string(), r["from"].as_str()?.to_string(), r["to"].as_str()?.to_string()))).collect();
+        eprintln!("KARO_SCRIPT_REPLACE: 置き換え {} 件", r.len());
+        r
+    });
+    for (p, from, to) in rules {
+        if p == pack {
+            let n = src.matches(from.as_str()).count();
+            eprintln!("KARO_SCRIPT_REPLACE: {pack} の {from:?} → {to:?}（{n} か所）");
+            if n > 0 {
+                src = src.replace(from.as_str(), to);
+            }
+        }
+    }
+    src
 }
 
 fn module_exports() -> HashMap<String, Vec<String>> {

@@ -269,7 +269,7 @@ BDS と同じファイルを読みます。主に効くもの:
 | `KARO_SUBCHUNK` | 1 | 0 でチャンクを要求方式（SubChunk）でなく、まとめて送る |
 | `KARO_CHUNK_CACHE_MB` | 128 | チャンクの読み込みの写しの上限 |
 | `KARO_WORLDGEN` | 1 | 0 で地形生成を止める（無いチャンクは空） |
-| `KARO_WORLDGEN_THREADS` | 2 | 地形生成のスレッドの数（1〜8） |
+| `KARO_WORLDGEN_THREADS` | CPU の数−1 | 地形生成のスレッドの数（1〜8） |
 | `KARO_STRUCTURES` | 1 | 0 で構造物（村など）を作らない |
 | `KARO_TRUSTED_PROXY` | なし | 本当の接続元を教えてくれる中継の IP（`,` 区切り） |
 | `KARO_NET_PER_IP` | 有効 | 0 で IP ごとの接続の上限を使わない |
