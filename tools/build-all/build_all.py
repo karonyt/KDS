@@ -186,7 +186,7 @@ def wait_log(log, marks, secs, proc=None):
 def free_port(start):
     """UDP で port と port+1 の両方を受けられる番号を探す（Windows は Hyper-V などが番号の範囲を予約していることがある）"""
     import socket
-    for p in list(range(start, start + 50)) + list(range(19140, 19190, 2)) + list(range(40100, 40150, 2)):
+    for p in [start] + list(range(19140, 19190, 2)) + list(range(39400, 39450, 2)) + list(range(40100, 40150, 2)):
         ok = True
         for q, fam, host in ((p, socket.AF_INET, "0.0.0.0"), (p + 1, socket.AF_INET6, "::")):
             try:
@@ -274,7 +274,8 @@ def main():
     ap.add_argument("--bds", required=True)
     ap.add_argument("--out", default=os.path.join(repo, "data"))
     ap.add_argument("--cache", default=os.path.join(repo, ".kds-cache"))
-    ap.add_argument("--port", type=int, default=39400)
+    # BDS の既定と同じ 19132（使われていれば空いている番号を探す）。Linux の build-all.sh は本番とぶつからない 39400
+    ap.add_argument("--port", type=int, default=19132)
     ap.add_argument("--static", default=os.path.join(B, "static"))
     a = ap.parse_args()
     cache = os.path.abspath(a.cache)
