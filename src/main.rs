@@ -711,7 +711,7 @@ fn main() -> std::io::Result<()> {
         }
         lap.mark("体");
         if let Some(j) = java.as_mut() {
-            j.poll(&mut sessions, &shared, &mut outbox);
+            j.poll(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, last_tick);
         }
         players::process(&mut sessions, &shared, tick, &mut outbox, &mut ents, &mut rng);
         karo_server::game::skins_bridge::tick(&mut sessions);
