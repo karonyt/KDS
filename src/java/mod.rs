@@ -229,7 +229,7 @@ impl JavaServer {
     }
 
     /// 届いたもの（入った・パケット・切れた）を扱う。players::process より前に呼ぶ（入力を出来事にするため）。
-    pub fn poll(&mut self, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox) {
+    pub fn poll(&mut self, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut crate::game::entities::Entities, rng: &mut crate::game::items::Rng, tick: u64) {
         let t = std::time::Instant::now();
         while let Ok(m) = self.rx.try_recv() {
             match m {
@@ -259,6 +259,9 @@ impl JavaServer {
                     if let Some(jp) = &jp {
                         let _ = jp.tx.send(WCmd::Close);
                     }
+                    // スクリプトの playerLeave（統合版の切断と同じ。main.rs）。12/9 まで出しておらず、
+                    // アドオンの人ごとの状態（ロビーのパルクールの計時など）が残り、入り直すと戻され続けた
+                    crate::script::on_leave(sessions, shared, out, ents, rng, conn, tick);
                     if let Some(mut s) = sessions.remove(&conn) {
                         eprintln!("java: 切断 {} ({why})", s.identity.display_name);
                         // 手の物・クラフトの並びを持ち物へ戻してから保存
@@ -290,6 +293,7 @@ impl JavaServer {
                     let _ = jp.tx.send(WCmd::Pkt(w.finish()));
                     let _ = jp.tx.send(WCmd::Close);
                 }
+                crate::script::on_leave(sessions, shared, out, ents, rng, old, tick);
                 if let Some(mut s) = sessions.remove(&old) {
                     eprintln!("java: 二重ログイン: {} の前の接続を切る", s.identity.display_name);
                     if let Some(mut jp) = jp {
