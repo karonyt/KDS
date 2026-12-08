@@ -227,9 +227,9 @@ fn nearest(order: &VecDeque<(i32, i32)>, focus: &[(i32, i32)]) -> usize {
     best.1
 }
 
-/// 既定のスレッドの数: CPU の数 − 1（ゲームの tick に 1 つ残す）、1〜8
+/// 既定のスレッドの数: CPU の数 − 1（ゲームの tick に 1 つ残す）。上限は無い
 pub fn default_threads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get().saturating_sub(1)).unwrap_or(2).clamp(1, 8)
+    std::thread::available_parallelism().map(|n| n.get().saturating_sub(1)).unwrap_or(2).max(1)
 }
 
 fn clone_gen(g: &Generated) -> Generated {
