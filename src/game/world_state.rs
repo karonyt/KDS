@@ -141,6 +141,12 @@ impl Scoreboard {
 
 // ---- ワールド全体 ----
 
+/// 配った物の番号（runtime id）の上。karo-state.json の "next_eid" に書き、次の起動はこれより上から数える
+/// （保存したモブを前と同じ番号で読み戻すため。mobs の reuse_rid。12/8）
+pub static EID_HIGH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 読んだ karo-state.json の "next_eid"（無ければ 0）
+pub static EID_LOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct WorldState {
     pub weather: Mutex<Weather>,
     pub scoreboard: Mutex<Scoreboard>,
@@ -294,6 +300,7 @@ impl WorldState {
         let Ok(text) = std::fs::read_to_string(&path) else { return None };
         let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) else {
             eprintln!("{} を読めない（JSON でない）", path.display());
+            EID_LOADED.store(0, Ordering::Relaxed);
             return None;
         };
         if let Some(m) = j["gamerules"].as_object() {
@@ -384,6 +391,7 @@ impl WorldState {
         }
         let sb = self.scoreboard.lock().unwrap();
         eprintln!("ワールドの状態: {} を読んだ（objective {} 個・ticking area {} 個）", path.display(), sb.objectives.len(), self.ticking_areas.lock().unwrap().len());
+        EID_LOADED.store(j["next_eid"].as_u64().unwrap_or(0), Ordering::Relaxed);
         j["time"].as_i64()
     }
 
@@ -429,6 +437,7 @@ impl WorldState {
             "scoreboard": {"objectives": objs, "display": display},
             "end_fight": end_fight,
             "raids": self.raids.lock().unwrap().clone(),
+            "next_eid": EID_HIGH.load(Ordering::Relaxed),
         });
         let text = serde_json::to_string_pretty(&j).unwrap_or_default();
         if let Err(e) = crate::config::write_atomic(&path, text.as_bytes()) {

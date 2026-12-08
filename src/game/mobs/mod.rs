@@ -367,6 +367,9 @@ pub struct Mobs {
     pub phantom_at: u64,
     /// 結び目の UniqueID（保存の LeasherID）→ runtime id
     pub knot_keys: HashMap<i64, u64>,
+    /// 保存から読むとき、前と同じ番号（保存の UniqueID）で出す（spawn_ex が使って消す）。12/8: 再起動のたびに
+    /// 番号が変わり、スクリプトの Entity.id と動的プロパティが外れていた（Earth のゲートのモンスターが使う）
+    pub reuse_rid: Option<u64>,
     /// BDS のワールドにある絵画・結び目（hanging.rs）
     pub bds: hanging::Bds,
     /// 爆発の煙と音を送った数（tick, (次元, チャンク x, z) → 数）。同じ tick・同じチャンクは BOOM_FX_PER_CHUNK まで
@@ -383,7 +386,7 @@ pub struct Mobs {
 
 impl Default for Mobs {
     fn default() -> Self {
-        Self { list: Default::default(), arrows: HashMap::new(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: HashSet::new(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None }
+        Self { list: Default::default(), arrows: HashMap::new(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: HashSet::new(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None }
     }
 }
 
@@ -801,7 +804,14 @@ impl Mobs {
 
     /// 出す（独自モブは event を起こす。読み込みは None で、あとから custom::load）。
     pub fn spawn_ex(&mut self, shared: &Shared, def: usize, pos: [f32; 3], yaw: f32, persistent: bool, event: Option<&str>) -> u64 {
-        let rid = shared.next_entity_id();
+        let rid = match self.reuse_rid.take() {
+            // JS の数（f64）で正確に表せて、いま使われていない番号だけ
+            Some(u) if u > 0 && u < (1 << 53) && !self.list.contains_key(&u) => {
+                shared.bump_entity_id(u);
+                u
+            }
+            _ => shared.next_entity_id(),
+        };
         let d: &'static MobDef = &tables().defs[def];
         let mut ai = Ai { fuse: -1, ..Default::default() };
         if let Some((_, lo, hi)) = d.lays {
@@ -1238,9 +1248,13 @@ impl Mobs {
                 crate::game::loot::unpack_compound(shared, &mut c, p);
             }
             let id = c.str("identifier").unwrap_or("").to_string();
+            // 前と同じ番号で出す（BDS から取り込んだものは負の大きな数なので、新しい番号になる）
+            self.reuse_rid = c.int("UniqueID").filter(|&u| u > 0).map(|u| u as u64);
             // 絵画・結び目（hanging.rs）
             if hanging::is_hang_id(&id) {
-                if hanging::load(self, shared, &c).is_some() {
+                let got = hanging::load(self, shared, &c);
+                self.reuse_rid = None;
+                if got.is_some() {
                     n += 1;
                 } else {
                     keep.push(c);
@@ -1248,16 +1262,21 @@ impl Mobs {
                 continue;
             }
             let Some(def) = tables().find(&id) else {
+                self.reuse_rid = None;
                 keep.push(c);
                 continue;
             };
-            let Some(p) = float_list(&c, "Pos").filter(|p| p.len() == 3) else { continue };
+            let Some(p) = float_list(&c, "Pos").filter(|p| p.len() == 3) else {
+                self.reuse_rid = None;
+                continue;
+            };
             // BDS の記録から読んだ: 取り込み済みにする（書くのはチャンクを保存したあと。hanging::flush_taken）
             if let Some(sk) = from_bds {
                 self.bds.taken_mob(sk);
             }
             let rot = float_list(&c, "Rotation").unwrap_or_default();
             let rid = self.spawn_ex(shared, def, [p[0], p[1], p[2]], rot.first().copied().unwrap_or(0.0), true, None);
+            self.reuse_rid = None;
             let m = self.list.get_mut(&rid).unwrap();
             m.bds_extra = bds_extra_of(&c);
             custom::load(m, &c, &mut self.rng);

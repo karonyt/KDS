@@ -248,6 +248,13 @@ impl Shared {
         self.players_dir = root.join("players");
         // 時刻: karo-state.json（前の本体が書いた）→ level.dat の Time の順
         let saved = self.ws.load(root, &self.body);
+        // 物の番号は前の起動の続きから（保存したモブを前と同じ番号で読み戻すため。落ちて記録が古いときのために 100 万あける。
+        // 記録の無い前のワールドは、前の起動の番号（1 から数えていた）より上の 2^24 から）
+        {
+            let start = (super::world_state::EID_LOADED.load(Ordering::Relaxed) + 1_000_000).max(1 << 24);
+            self.next_eid.fetch_max(start, Ordering::Relaxed);
+            super::world_state::EID_HIGH.fetch_max(start, Ordering::Relaxed);
+        }
         // level.dat の SpawnX/Y/Z をそのまま世界の出現地点に（BDS は SpawnY=-1 のまま [0 -1 0] を送る）
         if let (true, Some(y)) = (has_spawn, spawn_y) {
             self.level_spawn = Some([sx, y, sz]);
@@ -296,10 +303,13 @@ impl Shared {
     /// 引き継いだ番号より大きい番号から数え直す（ぶつからないように）。
     pub fn bump_entity_id(&self, used: u64) {
         self.next_eid.fetch_max(used + 1, Ordering::Relaxed);
+        super::world_state::EID_HIGH.fetch_max(used + 1, Ordering::Relaxed);
     }
 
     pub fn next_entity_id(&self) -> u64 {
-        self.next_eid.fetch_add(1, Ordering::Relaxed)
+        let v = self.next_eid.fetch_add(1, Ordering::Relaxed);
+        super::world_state::EID_HIGH.fetch_max(v + 1, Ordering::Relaxed);
+        v
     }
 
     pub fn flat_column(&self) -> Column {
