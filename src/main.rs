@@ -387,20 +387,21 @@ fn main() -> std::io::Result<()> {
     };
     let set_status = |net: &mut Net, players: usize| {
         let max = shared.ws.max_players.load(std::sync::atomic::Ordering::Relaxed);
+        let (adv_proto, adv_ver) = karo_server::proto::v2670::advertised();
         let j = serde_json::json!({
-            "name": server_name, "protocol": game_protocol(), "version": game_version(),
+            "name": server_name, "protocol": adv_proto, "version": adv_ver,
             "level": level_name, "players": players, "maxPlayers": max, "gameType": game_type
         })
         .to_string();
-        let m = format!("MCPE;{server_name};{};{};{players};{max};{guid};{level_name};{game_type_name};1;{port};{port};0;0;", game_protocol(), game_version());
+        let m = format!("MCPE;{server_name};{adv_proto};{adv_ver};{players};{max};{guid};{level_name};{game_type_name};1;{port};{port};0;0;");
         net.set_status(&j, &m);
     };
     set_status(&mut net, 0);
     let raknet = OfflineHandler { server_guid: guid, max_mtu: 1400 };
     let motd = format!(
         "MCPE;{server_name};{};{};0;{};{guid};{level_name};{game_type_name};1;{port};{port};0;0;",
-        game_protocol(),
-        game_version(),
+        karo_server::proto::v2670::advertised().0,
+        karo_server::proto::v2670::advertised().1,
         shared.ws.max_players.load(std::sync::atomic::Ordering::Relaxed)
     );
     if let Net::Direct(n) = &net {

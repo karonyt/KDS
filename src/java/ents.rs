@@ -55,6 +55,11 @@ pub(crate) struct Tracked {
     pub(crate) ty: u32,
     /// 独自モデルの形の動き（ent_anim.rs）
     pub(crate) anim: super::ent_anim::Anim,
+    /// 骨ごとの item_display の数（rig.rs。0 = 骨ごとに動かしていない）
+    bones: u8,
+    rig: super::rig::State,
+    /// 前に動かしてから歩いた距離
+    rig_moved: f32,
 }
 
 /// 1 人の Java の人の、見た目の控え
@@ -76,6 +81,25 @@ fn label_id(rid: u64) -> i32 {
 }
 fn visual_id(rid: u64) -> i32 {
     0x2000_0000 | (rid as i32 & 0x0fff_ffff)
+}
+/// 骨ごとの item_display（rig.rs）の番号: 本体の番号 × 64 + 骨（形のある骨の順）
+fn bone_id(rid: u64, i: usize) -> i32 {
+    0x4000_0000 | ((rid as i32 & 0x00ff_ffff) << 6) | (i as i32 & 63)
+}
+/// 骨を動かす遠さ（見ている人からの距離。これより遠いと休みの姿勢のまま）
+const RIG_DIST: f32 = 24.0;
+
+/// 骨ごとの見せ方（rig.rs）→ item_display の SET_ENTITY_DATA
+fn rig_meta<'d>(data: &'d JavaData, vt: u32, p: &super::rig::Pose, interp: bool) -> Meta<'d> {
+    let mut md = Meta::new(&data.entities[vt as usize]);
+    if interp {
+        md.int("transformation_interpolation_start_delta_ticks", 0);
+        md.int("transformation_interpolation_duration", super::rig::EVERY as i32);
+    }
+    md.vec3("translation", p.t);
+    md.quat("left_rotation", p.q);
+    md.vec3("scale", p.s);
+    md
 }
 
 fn uuid_of(rid: u64) -> [u8; 16] {
@@ -661,6 +685,9 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                 if t.visual {
                     ids.push(visual_id(*r));
                 }
+                for i in 0..t.bones as usize {
+                    ids.push(bone_id(*r, i));
+                }
             }
         }
         w.varint(ids.len() as i32);
@@ -741,6 +768,8 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                     _ => uuid_of(x.rid),
                 };
                 let mut visual = false;
+                let mut bones = 0u8;
+                let mut rig_state = super::rig::State::default();
                 if !label_only {
                     add_entity(&tx, data, x.rid as i32, &uuid, x.ty, x.pos, rot, x.data);
                     if let Some(it) = x.item {
@@ -762,7 +791,24 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                     }
                     // 物の見た目（item_display）
                     if let Src::Mob(_, sub) = &x.src {
-                        if let (Some((it, model, size)), Some(vt)) = (sub.visual, jtype(data, "item_display")) {
+                        let rig = sub.visual.filter(|v| !v.1.is_empty()).and_then(|_| super::rig::rig(match &x.src { Src::Mob(m, _) => m.def().id.as_str(), _ => "" }));
+                        if let (Some(rig), Some((it, _, size)), Some(vt)) = (rig, sub.visual, jtype(data, "item_display")) {
+                            // 骨ごとに動かす（rig.rs）: 形のある骨ごとに item_display を 1 つ
+                            let Src::Mob(m, _) = &x.src else { unreachable!() };
+                            let mut st = super::rig::State::default();
+                            let poses = super::rig::pose(rig, &mut st, m, 0.0, size, m.scale());
+                            let models = rig.bones.iter().filter_map(|b| b.model.as_deref());
+                            for (i, (model, p)) in models.zip(poses.iter()).take(64).enumerate() {
+                                add_entity(&tx, data, bone_id(x.rid, i), &uuid_tagged(x.rid, 0x80 | i as u8), vt, x.pos, rot, 0);
+                                let mut vm = Meta::new(&data.entities[vt as usize]);
+                                meta::visual(&mut vm, size, true, |w| write_visual_item(w, it, model));
+                                send_meta(&tx, data, bone_id(x.rid, i), &vm);
+                                send_meta(&tx, data, bone_id(x.rid, i), &rig_meta(data, vt, p, false));
+                                super::rig::changed(&mut st, i, p);
+                                bones += 1;
+                            }
+                            rig_state = st;
+                        } else if let (Some((it, model, size)), Some(vt)) = (sub.visual, jtype(data, "item_display")) {
                             add_entity(&tx, data, visual_id(x.rid), &uuid_tagged(x.rid, 0x55), vt, x.pos, rot, 0);
                             let mut vm = Meta::new(&data.entities[vt as usize]);
                             meta::visual(&mut vm, size, !model.is_empty(), |w| write_visual_item(w, it, model));
@@ -774,12 +820,27 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                 if leash != 0 && !label_only {
                     send_link(&tx, data, x.rid as i32, leash);
                 }
-                let mut t = Tracked { pos: x.pos, rot, health: x.health, equip: eh, item: ih, meta: mh, scale, label: 0, mounted: false, visual, height, ty: x.ty, leash, gone: false, anim: Default::default() };
+                let mut t = Tracked { pos: x.pos, rot, health: x.health, equip: eh, item: ih, meta: mh, scale, label: 0, mounted: false, visual, height, ty: x.ty, leash, gone: false, anim: Default::default(), bones, rig: rig_state, rig_moved: 0.0 };
                 set_label(&tx, data, &mut t, x.rid, is_player, lpos(x.pos), want_label.as_deref(), lh);
                 jp.ents.insert(x.rid, t);
             }
             Some(t) => {
                 t.gone = false;
+                // 骨ごとの動き（rig.rs）
+                if let (true, Src::Mob(m, sub)) = (t.bones > 0, &x.src) {
+                    let near = (0..3).map(|i| (x.pos[i] - s.position[i]).powi(2)).sum::<f32>() < RIG_DIST * RIG_DIST;
+                    let step = ((x.pos[0] - t.pos[0]).powi(2) + (x.pos[2] - t.pos[2]).powi(2)).sqrt();
+                    t.rig_moved += step;
+                    if let (Some(rig), Some((_, _, size)), Some(vt), true) = (super::rig::rig(&m.def().id), sub.visual, jtype(data, "item_display"), super::rig::due(&mut t.rig) && near) {
+                        let moved = std::mem::take(&mut t.rig_moved) / super::rig::EVERY as f32;
+                        let poses = super::rig::pose(rig, &mut t.rig, m, moved, size, m.scale());
+                        for (i, p) in poses.iter().enumerate().take(t.bones as usize) {
+                            if super::rig::changed(&mut t.rig, i, p) {
+                                send(&tx, super::ent_anim::packet(data, bone_id(x.rid, i), &rig_meta(data, vt, p, true)));
+                            }
+                        }
+                    }
+                }
                 // 独自モデルの形の動き（石像にしない）
                 if let (true, Src::Mob(m, sub)) = (t.visual, &x.src) {
                     if let (Some((_, model, size)), Some(vt)) = (sub.visual, jtype(data, "item_display")) {
@@ -796,6 +857,9 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                         move_entity(&tx, data, x.rid as i32, x.pos, x.yaw, x.pitch, x.on_ground);
                         if t.visual {
                             move_entity(&tx, data, visual_id(x.rid), x.pos, x.yaw, 0.0, x.on_ground);
+                        }
+                        for i in 0..t.bones as usize {
+                            move_entity(&tx, data, bone_id(x.rid, i), x.pos, x.yaw, 0.0, x.on_ground);
                         }
                     }
                     if t.label != 0 && !t.mounted && t.pos != x.pos {

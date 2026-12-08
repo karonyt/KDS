@@ -50,6 +50,7 @@ pub mod rpack;
 mod skins;
 mod addon_light;
 mod ent_anim;
+mod rig;
 mod ent_skin;
 mod transfer_probe;
 mod boss;

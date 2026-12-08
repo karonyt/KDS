@@ -622,12 +622,16 @@ impl Session {
         match (self.state, pid) {
             (State::NetworkSettings, id::REQUEST_NETWORK_SETTINGS) => {
                 let proto = pk::read_request_network_settings(r)?;
-                if proto != game_protocol() {
+                if !crate::proto::v2670::accepts(proto) {
                     let st = if proto > game_protocol() { play_status::LOGIN_FAILED_SERVER } else { play_status::LOGIN_FAILED_CLIENT };
                     self.queue(pk::play_status(st));
                     self.close_reason = Some(format!("protocol {proto} には対応していない"));
                     self.state = State::Closed;
                     return Ok(());
+                }
+                self.codec.proto = proto;
+                if crate::proto::v2670::is_new(proto) {
+                    eprintln!("接続: protocol {proto}（26.70 の形で話す）");
                 }
                 self.queue(pk::network_settings(256, COMPRESSION_FLATE));
                 // NetworkSettings は圧縮なしで送り、そのあと圧縮を有効にする。
@@ -1612,6 +1616,7 @@ impl Session {
             login: self.login_raw.clone(),
             transport_key: self.transport_key.clone(),
             catalog: shared.catalog,
+            proto: self.codec.proto,
         })
     }
 
@@ -1628,6 +1633,7 @@ impl Session {
         let mut s = Session::new(st.runtime_id, shared.spawn);
         s.codec.compression_enabled = st.compression;
         s.codec.threshold = st.threshold as usize;
+        s.codec.proto = st.proto;
         // アイテム・ブロックの一覧が変わった（StartGame でしか送れない）→ 入り直してもらう
         if st.catalog != 0 && st.catalog != shared.catalog {
             eprintln!("引き継ぎ: {} はアイテム・ブロックの一覧が変わったので入り直してもらう", ident.display_name);
