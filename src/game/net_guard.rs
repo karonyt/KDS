@@ -106,8 +106,9 @@ mod tests {
         assert!(p.allow_pack_chunk("a_1.0.0", 0, 10));
         assert!(p.allow_pack_chunk("A", 0, 10));
         assert!(!p.allow_pack_chunk("a", 0, 10));
-        for i in 1..80 {
-            p.allow_pack_chunk("a", i, 10);
+        // 上限は 片の総数×2+64（ここでは 84 回）。ここまで 3 回呼んだので、81 回足すと上限ちょうど
+        for i in 1..82 {
+            assert!(p.allow_pack_chunk("a", i, 10), "{i}");
         }
         assert!(!p.allow_pack_chunk("a", 200, 10));
     }
