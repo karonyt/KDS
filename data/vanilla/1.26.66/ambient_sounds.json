@@ -1,0 +1,128 @@
+{
+"minecraft:allay": {
+"event": "ambient",
+"range": 5.0,
+"using": "ambient.tame",
+"value": 5.0
+},
+"minecraft:axolotl": {
+"event": "ambient",
+"range": 16.0,
+"value": 6.0,
+"water": "ambient.in.water"
+},
+"minecraft:breeze": {
+"event": "ambient",
+"range": 16.0,
+"value": 8.0
+},
+"minecraft:cat": {
+"baby": "ambient.baby",
+"event": "ambient",
+"range": 16.0,
+"value": 6.0
+},
+"minecraft:chicken": {
+"baby": "ambient.baby",
+"event": "ambient",
+"range": 16.0,
+"value": 6.0
+},
+"minecraft:dolphin": {
+"event": "ambient",
+"range": 16.0,
+"value": 6.0,
+"water": "ambient.in.water"
+},
+"minecraft:donkey": {
+"event": "ambient",
+"range": 16.0,
+"value": 8.0
+},
+"minecraft:drowned": {
+"event": "ambient",
+"range": 16.0,
+"value": 8.0,
+"water": "ambient.in.water"
+},
+"minecraft:elder_guardian": {
+"event": "ambient",
+"range": 16.0,
+"value": 8.0,
+"water": "ambient.in.water"
+},
+"minecraft:frog": {
+"baby": "ambient.baby",
+"event": "ambient",
+"range": 16.0,
+"value": 6.0
+},
+"minecraft:guardian": {
+"event": "ambient",
+"range": 16.0,
+"value": 8.0,
+"water": "ambient.in.water"
+},
+"minecraft:horse": {
+"baby": "ambient.baby",
+"event": "ambient",
+"range": 16.0,
+"value": 12.0
+},
+"minecraft:mule": {
+"event": "ambient",
+"range": 16.0,
+"value": 8.0
+},
+"minecraft:nautilus": {
+"event": "ambient",
+"range": 16.0,
+"value": 8.0,
+"water": "ambient.in.water"
+},
+"minecraft:panda": {
+"baby": "ambient.baby",
+"event": "ambient",
+"range": 16.0,
+"value": 6.0
+},
+"minecraft:pig": {
+"baby": "ambient.baby",
+"event": "ambient",
+"range": 16.0,
+"value": 6.0
+},
+"minecraft:polar_bear": {
+"baby": "ambient.baby",
+"event": "ambient",
+"range": 16.0,
+"value": 6.0
+},
+"minecraft:skeleton_horse": {
+"event": "ambient",
+"range": 16.0,
+"value": 8.0
+},
+"minecraft:warden": {
+"event": "ambient",
+"range": 4.0,
+"value": 2.0
+},
+"minecraft:wolf": {
+"baby": "ambient.baby",
+"event": "ambient",
+"range": 16.0,
+"value": 6.0
+},
+"minecraft:zombie_horse": {
+"event": "ambient",
+"range": 16.0,
+"value": 8.0
+},
+"minecraft:zombie_nautilus": {
+"event": "ambient",
+"range": 16.0,
+"value": 8.0,
+"water": "ambient.in.water"
+}
+}

@@ -1,0 +1,12 @@
+{
+  "game_version": "1.26.66",
+  "protocol": 2225,
+  "bds": "1.26.66.1",
+  "sources": {
+    "bds/*.bin": "公式 BDS 1.26.66.1 が入室時に送ったパケットの中身（tools/capture-bds で写した）",
+    "block_states.nbt": "dragonfly server/world/block_states.nbt（BDS は状態の一覧を送らないため）",
+    "data_driven_blocks.nbt": "dragonfly server/world/data_driven_blocks.nbt",
+    "protocol": "gophertunnel minecraft/protocol/info.go (v1.63.0)"
+  },
+  "dragonfly_commit": "0f9a3a5736267db60bf46e92d408f81be1de9a64"
+}

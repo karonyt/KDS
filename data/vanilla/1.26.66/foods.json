@@ -1,0 +1,529 @@
+[
+{
+"name": "minecraft:apple",
+"use_ticks": 32,
+"nutrition": 4,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:enchanted_golden_apple",
+"use_ticks": 32,
+"nutrition": 4,
+"saturation_modifier": 1.2,
+"can_always_eat": true,
+"converts_to": null,
+"effects": [
+{
+"name": "regeneration",
+"chance": 1.0,
+"seconds": 30,
+"amplifier": 1
+},
+{
+"name": "absorption",
+"chance": 1.0,
+"seconds": 120,
+"amplifier": 3
+},
+{
+"name": "resistance",
+"chance": 1.0,
+"seconds": 300,
+"amplifier": 0
+},
+{
+"name": "fire_resistance",
+"chance": 1.0,
+"seconds": 300,
+"amplifier": 0
+}
+],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:baked_potato",
+"use_ticks": 32,
+"nutrition": 5,
+"saturation_modifier": 0.6,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:beef",
+"use_ticks": 32,
+"nutrition": 3,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:beetroot",
+"use_ticks": 32,
+"nutrition": 1,
+"saturation_modifier": 0.6,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:beetroot_soup",
+"use_ticks": 32,
+"nutrition": 6,
+"saturation_modifier": 0.6,
+"can_always_eat": false,
+"converts_to": "minecraft:bowl",
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:bread",
+"use_ticks": 32,
+"nutrition": 5,
+"saturation_modifier": 0.6,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:carrot",
+"use_ticks": 32,
+"nutrition": 3,
+"saturation_modifier": 0.6,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:chicken",
+"use_ticks": 32,
+"nutrition": 2,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [
+{
+"name": "hunger",
+"chance": 0.3,
+"seconds": 30,
+"amplifier": 0
+}
+],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:chorus_fruit",
+"use_ticks": 32,
+"nutrition": 4,
+"saturation_modifier": 0.3,
+"can_always_eat": true,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": "chorus_teleport"
+},
+{
+"name": "minecraft:tropical_fish",
+"use_ticks": 32,
+"nutrition": 1,
+"saturation_modifier": 0.1,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:cooked_beef",
+"use_ticks": 32,
+"nutrition": 8,
+"saturation_modifier": 0.8,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:cooked_chicken",
+"use_ticks": 32,
+"nutrition": 6,
+"saturation_modifier": 0.6,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:cooked_cod",
+"use_ticks": 32,
+"nutrition": 5,
+"saturation_modifier": 0.6,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:cooked_porkchop",
+"use_ticks": 32,
+"nutrition": 8,
+"saturation_modifier": 0.8,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:cooked_rabbit",
+"use_ticks": 32,
+"nutrition": 5,
+"saturation_modifier": 0.6,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:cooked_salmon",
+"use_ticks": 32,
+"nutrition": 6,
+"saturation_modifier": 0.8,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:cookie",
+"use_ticks": 32,
+"nutrition": 2,
+"saturation_modifier": 0.1,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:dried_kelp",
+"use_ticks": 16,
+"nutrition": 1,
+"saturation_modifier": 0.1,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:cod",
+"use_ticks": 32,
+"nutrition": 2,
+"saturation_modifier": 0.1,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:glow_berries",
+"use_ticks": 32,
+"nutrition": 2,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:golden_apple",
+"use_ticks": 32,
+"nutrition": 4,
+"saturation_modifier": 1.2,
+"can_always_eat": true,
+"converts_to": null,
+"effects": [
+{
+"name": "regeneration",
+"chance": 1.0,
+"seconds": 5,
+"amplifier": 1
+},
+{
+"name": "absorption",
+"chance": 1.0,
+"seconds": 120,
+"amplifier": 0
+}
+],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:golden_carrot",
+"use_ticks": 32,
+"nutrition": 6,
+"saturation_modifier": 1.2,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:honey_bottle",
+"use_ticks": 40,
+"nutrition": 6,
+"saturation_modifier": 0.1,
+"can_always_eat": true,
+"converts_to": "minecraft:glass_bottle",
+"effects": [],
+"remove_effects": [
+"poison"
+],
+"on_use": null
+},
+{
+"name": "minecraft:melon_slice",
+"use_ticks": 32,
+"nutrition": 2,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:mushroom_stew",
+"use_ticks": 32,
+"nutrition": 6,
+"saturation_modifier": 0.6,
+"can_always_eat": false,
+"converts_to": "minecraft:bowl",
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:cooked_mutton",
+"use_ticks": 32,
+"nutrition": 6,
+"saturation_modifier": 0.8,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:mutton",
+"use_ticks": 32,
+"nutrition": 2,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:poisonous_potato",
+"use_ticks": 32,
+"nutrition": 2,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [
+{
+"name": "poison",
+"chance": 0.6,
+"seconds": 5,
+"amplifier": 0
+}
+],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:porkchop",
+"use_ticks": 32,
+"nutrition": 3,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:potato",
+"use_ticks": 32,
+"nutrition": 1,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:pufferfish",
+"use_ticks": 32,
+"nutrition": 1,
+"saturation_modifier": 0.1,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [
+{
+"name": "poison",
+"chance": 1.0,
+"seconds": 60,
+"amplifier": 1
+},
+{
+"name": "nausea",
+"chance": 1.0,
+"seconds": 15,
+"amplifier": 0
+},
+{
+"name": "hunger",
+"chance": 1.0,
+"seconds": 15,
+"amplifier": 2
+}
+],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:pumpkin_pie",
+"use_ticks": 32,
+"nutrition": 8,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:rabbit",
+"use_ticks": 32,
+"nutrition": 3,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:rabbit_stew",
+"use_ticks": 32,
+"nutrition": 10,
+"saturation_modifier": 0.6,
+"can_always_eat": false,
+"converts_to": "minecraft:bowl",
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:rotten_flesh",
+"use_ticks": 32,
+"nutrition": 4,
+"saturation_modifier": 0.1,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [
+{
+"name": "hunger",
+"chance": 0.8,
+"seconds": 30,
+"amplifier": 0
+}
+],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:salmon",
+"use_ticks": 32,
+"nutrition": 2,
+"saturation_modifier": 0.1,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:spider_eye",
+"use_ticks": 32,
+"nutrition": 2,
+"saturation_modifier": 0.8,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [
+{
+"name": "poison",
+"chance": 1.0,
+"seconds": 5,
+"amplifier": 0
+}
+],
+"remove_effects": [],
+"on_use": null
+},
+{
+"name": "minecraft:suspicious_stew",
+"use_ticks": 32,
+"nutrition": 6,
+"saturation_modifier": 0.6,
+"can_always_eat": true,
+"converts_to": "minecraft:bowl",
+"effects": [],
+"remove_effects": [],
+"on_use": "suspicious_stew_effect"
+},
+{
+"name": "minecraft:sweet_berries",
+"use_ticks": 32,
+"nutrition": 2,
+"saturation_modifier": 0.3,
+"can_always_eat": false,
+"converts_to": null,
+"effects": [],
+"remove_effects": [],
+"on_use": null
+}
+]

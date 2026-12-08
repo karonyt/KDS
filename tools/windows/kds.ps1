@@ -3,7 +3,7 @@
 #   kds.ps1 update  … GitHub から最新のソースを取り、ビルドし直して exe を差し替える（server フォルダの中は触らない）
 #   kds.ps1 build   … ビルドだけ
 # 引数: -Bds <BDS 1.26.66.1 のフォルダか zip>（手元の BDS を使う）・-AcceptEula（BDS を取るときの同意を聞かない）・-Clean（data を作り直す）
-# 要るソフト（Rust・MinGW・Python・Go・JDK・BDS）は全部 .kds-cache フォルダに置く。管理者の権限は要らない。PC の設定（PATH など）は変えない。
+# 要るソフト（Rust・MinGW。data を作り直すときは Python・Go・JDK・BDS も）は全部 .kds-cache フォルダに置く。管理者の権限は要らない。PC の設定（PATH など）は変えない。
 param([string]$Action = "start", [string]$Bds = "", [switch]$AcceptEula, [switch]$Clean)
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -96,27 +96,17 @@ function Ensure-Bds {
     return $d
 }
 
-# data/ が今のソースで作ったものか（作る道具が変わったら作り直す）
-function Data-Stamp {
-    $files = @(Get-ChildItem -Recurse -File (Join-Path $Repo "tools\build-all")) | Sort-Object FullName
-    $s = ($files | ForEach-Object { (Get-FileHash -Algorithm SHA256 $_.FullName).Hash }) -join ""
-    $sha = [Security.Cryptography.SHA256]::Create()
-    return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($s))).Replace("-", "")
-}
-
 function Build {
-    $py = Ensure-Python
     $mingw = Ensure-MinGW
     $cargoBin = Ensure-Rust
     $data = Join-Path $Repo "data"
-    $stampFile = Join-Path $data ".kds-stamp"
-    $stamp = Data-Stamp
-    if ($Clean -or -not (Test-Path $stampFile) -or ((Get-Content $stampFile -Raw).Trim() -ne $stamp)) {
+    # data/ はリポジトリに入っている。無いとき・-Clean のときだけ、BDS から作る
+    if ($Clean -or -not (Test-Path (Join-Path $data "vanilla\1.26.66\version.json"))) {
+        $py = Ensure-Python
         $bdsDir = Ensure-Bds
         Say "data を作る（BDS を一度だけ起こします。ファイアウォールの許可を聞かれたら「許可」を押してください。10 分ほど）"
         & $py -X utf8 (Join-Path $Repo "tools\build-all\build_all.py") --bds $bdsDir --cache $Cache --out $data
         if ($LASTEXITCODE -ne 0) { Fail "data を作れなかった（上のメッセージを見てください）" }
-        Set-Content -Encoding ASCII $stampFile $stamp
     }
     Say "KDS をビルドする（初回は 10〜20 分）"
     $env:PATH = "$cargoBin;$mingw;$env:PATH"
@@ -147,7 +137,7 @@ function Update-Source {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
     Expand-To $zip $tmp
     $src = Get-ChildItem $tmp -Directory | Select-Object -First 1
-    $keep = @("server", ".kds-cache", "data", "target")
+    $keep = @("server", ".kds-cache", "target")
     foreach ($item in Get-ChildItem -Force $src.FullName) {
         if ($keep -contains $item.Name) { continue }
         Copy-Item -Recurse -Force $item.FullName $Repo
