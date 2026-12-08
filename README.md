@@ -14,6 +14,20 @@ Mojang・Microsoft とは関係のない、非公式のソフトウェアです�
 
 KaroEarth では、ロビーのサーバーが KDS で動いています。
 
+## Windows でいちばん簡単に使う
+
+1. このページの「Code」→「Download ZIP」でソースを落として、好きな場所に展開する。
+2. **`start.bat` をダブルクリック**。
+
+初回は、ビルドに要るソフトを自動で取ってきて、ビルドしてから起動します（30 分〜1 時間ほど）。
+- Rust・C コンパイラ（MinGW-w64）・Python・Go・Java（JDK）は、全部フォルダの中の `.kds-cache` に入れます。管理者の権限は要らず、PC の設定（PATH など）も変えません。
+- ビルドに使うデータは、公式の Bedrock Dedicated Server から取り出します。取ってくる前に、Minecraft の使用許諾契約（EULA）への同意を聞きます。
+- BDS を一度だけ起こすので、Windows のファイアウォールの許可を聞かれたら「許可」を押してください。
+
+2 回目からは、すぐに起動します。サーバーの物（`server.properties`・`worlds`・`allowlist.json` など）は `server` フォルダにあります。BDS の `worlds` フォルダの中のワールドを `server\worlds` に置けば、初回の起動で KDS の形式に変えて開きます。
+
+**アップデート**: `update.bat` をダブルクリック。GitHub から最新のソースを取ってきて、ビルドし直します（`server` フォルダの中は変えません）。
+
 ## BDS と比べて
 
 ### 測った数字
@@ -156,26 +170,24 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ## 動かす
 
-### 1. ワールドを KWF にする
+### ワールド
 
-KDS はワールドを独自の KWF 形式で持ちます。BDS のワールドから取り込みます。
+BDS と同じく、`server.properties` の `level-name` のワールドを `worlds/<level-name>` から開きます。
 
-```sh
-karo-world import "worlds/Bedrock level/db" worlds/main-kwf
-```
+- **KDS のワールド**（`kwf.json` がある）なら、そのまま開きます。
+- **BDS のワールド**（`db/` がある）なら、初回の起動で KDS の形式（KWF）に変えて、同じフォルダに置きます（`db/` は消さずに残します）。
+- **無い・空**なら、新しいワールドを作ります。地形（オーバーワールド・ネザー・エンド）は KDS が生成します。シードは `level-seed`（空ならランダム）。
 
-`level.dat` も一緒に写されます。アドオンやリソースパックを使うときは、BDS のワールドの `world_behavior_packs.json`・`world_resource_packs.json` を KWF のフォルダへ写してください。
-BDS へ戻すときは `karo-world export worlds/main-kwf "worlds/戻し先/db"` で、新しいフォルダに LevelDB を作ります。
+別の場所のワールドを開くときは `KARO_WORLD=<フォルダ>` を付けます。BDS へ戻すときは `karo-world export worlds/<名前> "<戻し先>/db"` で、新しいフォルダに LevelDB を作ります。
 
-### 2. 起動する
+### 起動する
 
-BDS と同じフォルダの形で動きます（`server.properties`・`permissions.json`・`allowlist.json`・`behavior_packs/`・`resource_packs/`）。
+BDS と同じフォルダの形で動きます（`server.properties`・`permissions.json`・`allowlist.json`・`behavior_packs/`・`resource_packs/`・`worlds/`）。`server.properties` が無ければ、既定の内容で作ります。
+`karo-server` と `karo-world` は同じフォルダに置いてください（BDS のワールドを変えるときに使います）。
 
-```sh
-KARO_WORLD=worlds/main-kwf ./karo-server
-```
+- **Linux**: `./karo-server`
+- **Windows**: `start.bat` をダブルクリック（下の「Windows でいちばん簡単に使う」）
 
-`KARO_WORLD` が無いときは、平らな地面で起きます。まだ無いチャンクは、地上・ネザー・エンドとも KDS が地形を生成します。
 コンソールでは BDS と同じコマンド（`stop`・`save hold`・`allowlist`・`serveridentity` など）が使えます。くわしくは `docs/console.md` です。
 止めるときは `stop` を打ってください（ワールドを書き終えてから終わります）。
 
@@ -185,7 +197,7 @@ BDS と同じ置き方です。
 
 1. パックのフォルダ（`manifest.json` のあるもの）を、サーバーのフォルダの `behavior_packs/` か `development_behavior_packs/` に置く。
    ほかの場所も探させるときは `KARO_BP_DIRS=/path/a:/path/b`。
-2. ワールド（`KARO_WORLD` の KWF のフォルダ）の `world_behavior_packs.json` に、使うパックを書く（BDS と同じ形）。
+2. ワールドのフォルダ（`worlds/<level-name>`）の `world_behavior_packs.json` に、使うパックを書く（BDS と同じ形）。
 
    ```json
    [{ "pack_id": "<manifest.json の header.uuid>", "version": [1, 0, 0] }]
@@ -216,7 +228,7 @@ KDS は、Java 版 26.3（protocol 777）のクライアントを直接受け付
 1. 待ち受ける番号を決めて、`KARO_JAVA_PORT` を付けて起動する（TCP。付けなければ Java の入口は起きません）。
 
    ```sh
-   KARO_WORLD=worlds/main-kwf KARO_JAVA_PORT=25565 ./karo-server
+   KARO_JAVA_PORT=25565 ./karo-server
    ```
 
 2. その番号（TCP）を外から入れるように開ける。Java 版の「サーバーを追加」に `<サーバーのアドレス>:25565` を入れて参加します。
@@ -239,7 +251,7 @@ KDS は、Java 版 26.3（protocol 777）のクライアントを直接受け付
 
    ```sh
    python3 -I tools/java-rp/convert.py \
-       --rp development_resource_packs --order worlds/main-kwf/world_resource_packs.json \
+       --rp development_resource_packs --order "worlds/Bedrock level/world_resource_packs.json" \
        --bp development_behavior_packs \
        --vanilla-texts <BDS>/resource_packs/vanilla/texts \
        --java-lang <Java 版の assets の minecraft/lang/en_us.json> \
@@ -262,7 +274,7 @@ BDS と同じファイルを読みます。主に効くもの:
 
 | 項目 | 意味 |
 |---|---|
-| `server-name`・`level-name` | 名前（`level-name` は表示だけ。ワールドの場所は `KARO_WORLD`） |
+| `server-name`・`level-name` | 名前。`level-name` は開くワールド（`worlds/<level-name>`） |
 | `server-port` | 待ち受ける番号（TCP。NetherNet の受付と、UDP の既定の番号） |
 | `server-udp-ports` | `<公開 IP>:<外の範囲>:<中の範囲>`。VPS などを通して外から入れるとき |
 | `gamemode`・`force-gamemode`・`difficulty`・`level-seed` | BDS と同じ |
@@ -280,7 +292,7 @@ BDS と同じファイルを読みます。主に効くもの:
 | 変数 | 既定 | 意味 |
 |---|---|---|
 | `KARO_ROOT` | `.` | サーバーのフォルダ（`server.properties` などのある所） |
-| `KARO_WORLD` | なし | KWF のワールドのフォルダ。無ければ平らな地面 |
+| `KARO_WORLD` | `worlds/<level-name>` | ワールドのフォルダ。`none` で平らな地面だけ（試験用） |
 | `KARO_PORT`・`KARO_UDP_PORT`・`KARO_PUBLIC_IP` | `server.properties` | 待ち受け。`server.properties` より優先 |
 | `KARO_IPV6` | 0 | 1 で IPv6 でも待ち受ける |
 | `KARO_SCRIPTS` | 0 | 1 で ScriptAPI（アドオンのスクリプト）を動かす |

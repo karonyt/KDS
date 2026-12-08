@@ -8,6 +8,7 @@ use std::sync::RwLock;
 /// BDS の server.properties の既定値（karo-server が読むもの）。
 const DEFAULT_PROPERTIES: &str = "\
 server-name=KaroServer
+server-port=19132
 # survival / creative / adventure
 gamemode=survival
 force-gamemode=false
