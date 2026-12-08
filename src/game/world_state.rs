@@ -172,6 +172,10 @@ pub struct WorldState {
     /// ticking_areas の全部のチャンク（変わったら作り直す。毎 tick 見るのはこちら）
     /// 次元ごと（0 地上・1 ネザー・2 エンド。12/7 からネザー・エンドの /tickingarea も動く）
     pub ticking_chunks: [std::sync::RwLock<std::collections::HashSet<(i32, i32)>>; crate::game::dim::SLOTS],
+    /// tick_world のモブ（ゲート・国のコア）がいるチャンク → 半径（次元ごと。mobs が 1 秒ごとに直す。karo-state.json に保存し、
+    /// 起動したときにそのモブのチャンクを読み込んでおく＝BDS がエンティティの ticking area を世界に保存するのと同じ）。
+    /// ticking_chunks は /tickingarea と、これを半径で広げたものを合わせたもの
+    pub ent_ticking: [std::sync::Mutex<std::collections::HashMap<(i32, i32), i32>>; crate::game::dim::SLOTS],
     /// /mobevent（名前 → 有効か）
     pub mob_events: Mutex<std::collections::BTreeMap<String, bool>>,
     /// エンダードラゴン戦の記録（mobs/dragon.rs）
@@ -261,6 +265,7 @@ impl WorldState {
             path: Mutex::new(None),
             ticking_areas: Mutex::new(vec![]),
             ticking_chunks: Default::default(),
+            ent_ticking: Default::default(),
             mob_events: Default::default(),
             end_fight: Default::default(),
             raids: Mutex::new(serde_json::Value::Array(vec![])),
@@ -269,13 +274,42 @@ impl WorldState {
 
     /// ticking_areas を変えたら呼ぶ（チャンクの一覧を作り直して、保存の印）
     pub fn ticking_changed(&self) {
+        self.rebuild_ticking();
+        self.mark_dirty();
+    }
+
+    fn rebuild_ticking(&self) {
         let areas = self.ticking_areas.lock().unwrap();
         for (d, slot) in self.ticking_chunks.iter().enumerate() {
-            let set = areas.iter().filter(|a| crate::game::dim::idx(a.dim) == d).flat_map(|a| a.chunks()).collect();
+            let mut set: std::collections::HashSet<(i32, i32)> = areas.iter().filter(|a| crate::game::dim::idx(a.dim) == d).flat_map(|a| a.chunks()).collect();
+            for (&(cx, cz), &r) in self.ent_ticking[d].lock().unwrap().iter() {
+                for x in cx - r..=cx + r {
+                    for z in cz - r..=cz + r {
+                        set.insert((x, z));
+                    }
+                }
+            }
             *slot.write().unwrap() = set;
         }
-        drop(areas);
-        self.mark_dirty();
+    }
+
+    /// tick_world のモブのいる所を直す。present = 今読み込んでいる tick_world のモブのチャンク → 半径。
+    /// 覚えている所のうち、チャンクが読み込まれていて（loaded）モブがもういない所は消す（読み込んでいない所は残す）
+    pub fn update_entity_ticking(&self, dim: i32, present: &std::collections::HashMap<(i32, i32), i32>, loaded: impl Fn((i32, i32)) -> bool) {
+        let d = crate::game::dim::idx(dim);
+        let changed = {
+            let mut g = self.ent_ticking[d].lock().unwrap();
+            let before = g.clone();
+            g.retain(|c, _| present.contains_key(c) || !loaded(*c));
+            for (c, r) in present {
+                g.insert(*c, *r);
+            }
+            *g != before
+        };
+        if changed {
+            self.rebuild_ticking();
+            self.mark_dirty();
+        }
     }
 
     /// そのチャンクは今の次元（dim::current）の /tickingarea の中か（ブロックの更新・モブ・コマンドブロックが見る）
@@ -391,7 +425,18 @@ impl WorldState {
         if j["raids"].is_array() {
             *self.raids.lock().unwrap() = j["raids"].clone();
         }
-        if !self.ticking_areas.lock().unwrap().is_empty() {
+        if let Some(m) = j["entity_ticking"].as_object() {
+            for (k, list) in m {
+                let Ok(dim) = k.parse::<i32>() else { continue };
+                let mut g = self.ent_ticking[crate::game::dim::idx(dim)].lock().unwrap();
+                for e in list.as_array().into_iter().flatten() {
+                    if let (Some(x), Some(z), Some(r)) = (e[0].as_i64(), e[1].as_i64(), e[2].as_i64()) {
+                        g.insert((x as i32, z as i32), r as i32);
+                    }
+                }
+            }
+        }
+        if !self.ticking_areas.lock().unwrap().is_empty() || self.ent_ticking.iter().any(|g| !g.lock().unwrap().is_empty()) {
             self.ticking_changed();
             self.dirty.store(false, Ordering::Relaxed);
         }
@@ -441,6 +486,15 @@ impl WorldState {
                 "name": a.name, "dim": a.dim, "from": [a.from.0, a.from.1], "to": [a.to.0, a.to.1], "radius": a.circle, "preload": a.preload
             })).collect::<Vec<_>>(),
             "scoreboard": {"objectives": objs, "display": display},
+            "entity_ticking": crate::game::dim::all().into_iter().filter_map(|d| {
+                let g = self.ent_ticking[crate::game::dim::idx(d)].lock().unwrap();
+                if g.is_empty() {
+                    return None;
+                }
+                let mut v: Vec<[i32; 3]> = g.iter().map(|(c, r)| [c.0, c.1, *r]).collect();
+                v.sort_unstable();
+                Some((d.to_string(), serde_json::json!(v)))
+            }).collect::<serde_json::Map<_, _>>(),
             "end_fight": end_fight,
             "raids": self.raids.lock().unwrap().clone(),
             "next_eid": EID_HIGH.load(Ordering::Relaxed),
