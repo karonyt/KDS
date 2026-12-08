@@ -1,7 +1,7 @@
 //! サーバーとのつなぎ: 地上のまだ無いチャンクを別スレッドで作り、ワールド（KWF）へ入れる。
 //!
 //! - KARO_WORLD のワールドで、保存されていない地上のチャンクだけを作る（保存済みのチャンクは変えない）。
-//! - 種は level.dat の RandomSeed。KARO_WORLDGEN=0 で止める。スレッドの数は KARO_WORLDGEN_THREADS（既定 CPU の数−1・上限なし）。
+//! - 種は level.dat の RandomSeed。KARO_WORLDGEN=0 で止める。スレッドの数は KARO_WORLDGEN_THREADS（既定 CPU の数−1・上限なし・0 か負の数で CPU を全部）。
 //! - 作ったチャンクは編集と同じ道（source.rs の edited）に入り、保存で書かれる。2 度目は作らない。
 //! - 地形の種類は level.dat の Generator（BDS 1.26.66 で確かめた値: level-type=DEFAULT→1、FLAT→2、LEGACY→0。VOID は BDS が受け付けず 1）。
 //!   1 はバニラの地形、2 はフラット（FlatWorldLayers の層どおり）、ほかは作らない（今までどおり空のまま）。
@@ -250,7 +250,13 @@ pub fn start(root: &std::path::Path, blocks: &crate::data::Blocks, fallback: u32
         }
     }
     let seed = seed_of(root).unwrap_or(0);
-    let threads: usize = std::env::var("KARO_WORLDGEN_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(super::pool::default_threads).max(1);
+    // 0 か負の数（-1 など）なら CPU を全部使う
+    let all = || std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    let threads: usize = match std::env::var("KARO_WORLDGEN_THREADS").ok().and_then(|v| v.trim().parse::<i64>().ok()) {
+        Some(n) if n <= 0 => all(),
+        Some(n) => n as usize,
+        None => super::pool::default_threads(),
+    };
     let t = std::time::Instant::now();
     let _ = SERVER.set(vanilla(seed, 0, blocks, fallback, air, threads));
     // ネザーとエンド（KARO_WORLDGEN_DIMS=0 で作らない）。行く人は少ないのでスレッドは 1 つずつ
