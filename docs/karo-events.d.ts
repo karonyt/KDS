@@ -143,7 +143,6 @@ export interface KaroAfterEvents {
     readonly fishCast: KaroSignal<FishEvent>;
     readonly fishBite: KaroSignal<FishEvent>;
     readonly fishCatch: KaroSignal<FishCatchEvent>;
-    readonly [name: string]: KaroSignal<any, any>;
 }
 
 export interface KaroBeforeEvents {
@@ -152,7 +151,6 @@ export interface KaroBeforeEvents {
     readonly regionEnter: KaroSignal<RegionEnterBeforeEvent, RegionOptions>;
     readonly farmlandTrample: KaroSignal<FarmlandTrampleBeforeEvent>;
     readonly fishCatch: KaroSignal<FishCatchBeforeEvent>;
-    readonly [name: string]: KaroSignal<any, any>;
 }
 
 export type KaroRegion =
