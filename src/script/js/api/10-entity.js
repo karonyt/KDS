@@ -125,7 +125,7 @@
         clearVelocity() { this._need(); N.impulse(this._r(), 0, 0, 0, false); }
         applyImpulse(v) {
             this._need();
-            if (this.typeId === "minecraft:player") throw new KaroError("Cannot apply impulse to a player");
+            // BDS 1.26.66 はプレイヤーにも投げない（12/8 tt-probe。速さはクライアントが持つので、動きとして送る。Earth のシャドウパール・Karontoon のジェットパック）
             N.impulse(this._r(), +v.x || 0, +v.y || 0, +v.z || 0, true);
         }
         applyKnockback(h, vy) {
@@ -175,6 +175,8 @@
         }
         getEntitiesFromViewDirection(o) {
             this._need();
+            // 光線の当て方は Dimension.getEntitiesFromRay と共通（40-dimension.js の entityRay。ブロックで止まる・実の箱。sapi1）
+            if (typeof entityRay === "function") return entityRay(this.dimension, this.getHeadLocation(), this.getViewDirection(), { ...(o ?? {}), exclude: this });
             const max = o?.maxDistance ?? 64;
             const h = this.getHeadLocation(), d = this.getViewDirection();
             const out = [];
@@ -221,7 +223,26 @@
             N.tp(this._id, loc.x, loc.y, loc.z, d, rot ? rot[1] : NaN, rot ? rot[0] : NaN);
             if (opts?.keepVelocity === false && this.typeId !== "minecraft:player") N.impulse(this._r(), 0, 0, 0, false);
         }
-        tryTeleport(loc, opts) { this.teleport(loc, opts); return true; }
+        // BDS 1.26.66（12/8 tt-probe）: プレイヤーはどこへでも移して true（読み込んでいない所・別の次元・石の中も）。
+        // ほかは、行き先のチャンクが読み込まれていなければ false。checkForBlocks: true なら、行き先で体の箱が固いブロックと重なると false（既定は見ない）
+        tryTeleport(loc, opts) {
+            this._need();
+            if (this.typeId === "minecraft:player") { this.teleport(loc, opts); return true; }
+            const dim = opts?.dimension ?? this.dimension;
+            if (!dim.getBlock({ x: Math.floor(loc.x), y: Math.floor(loc.y), z: Math.floor(loc.z) })) return false;
+            if (opts?.checkForBlocks) {
+                const sz = (() => { try { const j = N.einfo?.(this._r(), "size"); if (j) return JSON.parse(j); } catch {} return [0.9, 0.9]; })();
+                const hw = sz[0] / 2 - 1e-4, ht = sz[1] - 1e-4;
+                for (let x = Math.floor(loc.x - hw); x <= Math.floor(loc.x + hw); x++)
+                    for (let y = Math.floor(loc.y); y <= Math.floor(loc.y + ht); y++)
+                        for (let z = Math.floor(loc.z - hw); z <= Math.floor(loc.z + hw); z++) {
+                            const b = dim.getBlock({ x, y, z });
+                            if (b?.isSolid) return false;
+                        }
+            }
+            this.teleport(loc, opts);
+            return true;
+        }
         kill() { this._need(); return N.ekill(this._r(), 0) === true; }
         remove() { this._need(); if (this.typeId === "minecraft:player") throw new KaroError("Cannot remove a player"); N.ekill(this._r(), 1); }
         getComponent(name) { this._need("getComponent"); return entComponent(this, String(name)); }

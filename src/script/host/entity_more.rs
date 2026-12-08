@@ -103,6 +103,8 @@ fn pval_js<'js>(c: &Ctx<'js>, k: &PKind, v: PVal) -> Result<Value<'js>> {
 thread_local! {
     /// setProperty で書いて、まだ入れていない値（runtime id, 何番目, 値）
     static PENDING_PROPS: std::cell::RefCell<Vec<(u64, usize, PVal)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// プレイヤーの書いたプロパティ（tick の終わりに入れる）
+    static PENDING_PLAYER_PROPS: std::cell::RefCell<Vec<(u64, usize, PVal)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// チャットの名前の飾り（Entity.id → (名前の前, 表示名, 名前の後, 文の前)）
     static CHAT: std::cell::RefCell<HashMap<String, [String; 4]>> = std::cell::RefCell::new(HashMap::new());
     static HUD: std::cell::RefCell<HashMap<u64, u32>> = std::cell::RefCell::new(HashMap::new());
@@ -129,7 +131,16 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
         "eprop",
         Function::new(ctx.clone(), move |c: Ctx<'js>, rid: f64, name: String| -> Result<Value<'js>> {
             let r = with_w(|w| {
-                let m = w.ents.mobs.list.get(&(rid as u64))?;
+                let Some(m) = w.ents.mobs.list.get(&(rid as u64)) else {
+                    // プレイヤー: 定義にある名前なら今の値（書いた値は tick の終わりに入る）か既定
+                    if !w.sessions.values().any(|s| s.runtime_id == rid as u64) {
+                        return None;
+                    }
+                    let e = player_def()?;
+                    let i = e.prop_index(&name)? as usize;
+                    let v = player_props().get(&(rid as u64)).and_then(|v| v.get(i).copied()).unwrap_or(e.default_props()[i]);
+                    return Some((e.props[i].kind.clone(), v));
+                };
                 let e = crate::game::mobs::custom::entity(m.def().custom?)?;
                 let i = e.prop_index(&name)? as usize;
                 Some((e.props[i].kind.clone(), *m.props.get(i)?))
@@ -159,7 +170,25 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
         "eprop_set",
         Function::new(ctx.clone(), |rid: f64, name: String, v: Value<'js>, reset: bool| -> i32 {
             with_w(|w| {
-                let Some(m) = w.ents.mobs.list.get_mut(&(rid as u64)) else { return 1 };
+                let Some(m) = w.ents.mobs.list.get_mut(&(rid as u64)) else {
+                    // プレイヤー: 定義（minecraft:player の上書き）にある名前なら、値を確かめて送る。JS も覚える（1）
+                    if w.sessions.values().any(|s| s.runtime_id == rid as u64) {
+                        if let Some(e) = player_def() {
+                            if let Some(i) = e.prop_index(&name).map(|i| i as usize) {
+                                let new = if reset {
+                                    e.default_props()[i]
+                                } else {
+                                    match pval_of(&e.props[i].kind, &v) {
+                                        Ok(x) => x,
+                                        Err(c) => return c,
+                                    }
+                                };
+                                PENDING_PLAYER_PROPS.with(|q| q.borrow_mut().push((rid as u64, i, new)));
+                            }
+                        }
+                    }
+                    return 1;
+                };
                 let Some(e) = m.def().custom.and_then(crate::game::mobs::custom::entity) else { return 1 };
                 // 独自モブで無い名前は 4（BDS は投げる）。バニラ・プレイヤーは 1（JS が覚える）
                 let Some(i) = e.prop_index(&name).map(|i| i as usize) else { return 4 };
@@ -809,7 +838,90 @@ fn pval_of(kind: &PKind, v: &Value<'_>) -> std::result::Result<PVal, i32> {
 }
 
 /// setProperty の値を入れる（スクリプトの tick の頭。前の tick に書いた分）
+/// 行動パックの minecraft:player の定義（プロパティのあるもの）
+fn player_def() -> Option<&'static crate::game::addon_entities::EntityDef> {
+    crate::game::addon::get()?.entities.iter().find(|e| e.id == "minecraft:player" && !e.props.is_empty())
+}
+
+/// プレイヤーのプロパティ（runtime id → 値。行動パックが minecraft:player を上書きしたときの定義の並び。12/8）。
+/// AddPlayer を作る所からも読むので、スレッドをまたげる形にする
+static PLAYER_PROPS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<PVal>>>> = std::sync::LazyLock::new(Default::default);
+
+fn player_props() -> std::sync::MutexGuard<'static, std::collections::HashMap<u64, Vec<PVal>>> {
+    PLAYER_PROPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+type Wire = (Vec<(u32, i32)>, Vec<(u32, f32)>);
+
+fn wire_of(e: &crate::game::addon_entities::EntityDef, vals: &[PVal], only: Option<&std::collections::BTreeSet<usize>>) -> Wire {
+    let (mut ints, mut floats) = (vec![], vec![]);
+    for (i, (p, v)) in e.props.iter().zip(vals).enumerate() {
+        if !p.sync || only.is_some_and(|o| !o.contains(&i)) {
+            continue;
+        }
+        match v {
+            PVal::I(x) => ints.push((p.net_index, *x)),
+            PVal::F(x) => floats.push((p.net_index, *x)),
+        }
+    }
+    (ints, floats)
+}
+
+/// AddPlayer に入れるプロパティ（BDS 1.26.66: 同期するものを全部、書いていなければ既定の値。12/8 pp-probe）
+pub(crate) fn player_props_wire(rid: u64) -> Option<Wire> {
+    let e = player_def()?;
+    let vals = player_props().get(&rid).cloned().unwrap_or_else(|| e.default_props());
+    Some(wire_of(e, &vals, None))
+}
+
+/// 抜けた人のプロパティを忘れる
+pub(crate) fn player_props_forget(rid: u64) {
+    player_props().remove(&rid);
+}
+
 pub(crate) fn flush_props(w: &mut W) {
+    // プレイヤー: BDS 1.26.66 は、この tick に setProperty した名前だけ（同じ値でも）を、メタデータなしの SetActorData で
+    // 本人とまわりへ送る。tick はその人の入力の tick（12/8 pp-probe）
+    let pq = PENDING_PLAYER_PROPS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    if !pq.is_empty() {
+        if let Some(e) = player_def() {
+            let mut touched: std::collections::BTreeMap<u64, std::collections::BTreeSet<usize>> = Default::default();
+            {
+                let mut m = player_props();
+                for (rid, i, v) in pq {
+                    let vals = m.entry(rid).or_insert_with(|| e.default_props());
+                    if let Some(x) = vals.get_mut(i) {
+                        *x = v;
+                        if e.props[i].sync {
+                            touched.entry(rid).or_default().insert(i);
+                        }
+                    }
+                }
+            }
+            for (rid, idx) in touched {
+                let Some(vals) = player_props().get(&rid).cloned() else { continue };
+                let Some((dim, ctick)) = w.sessions.values().find(|s| s.runtime_id == rid).map(|s| (s.dim, s.client_tick)) else { continue };
+                let (ints, floats) = wire_of(e, &vals, Some(&idx));
+                let pk = crate::proto::packets::packet(crate::proto::packets::id5::SET_ACTOR_DATA, |w| {
+                    w.varu64(rid);
+                    w.varu32(0); // メタデータなし
+                    w.varu32(ints.len() as u32);
+                    for (i, v) in &ints {
+                        w.varu32(*i).vari32(*v);
+                    }
+                    w.varu32(floats.len() as u32);
+                    for (i, v) in &floats {
+                        w.varu32(*i).f32(*v);
+                    }
+                    w.varu64(ctick);
+                });
+                let to: Vec<_> = w.sessions.iter().filter(|(_, s)| s.runtime_id == rid || s.dim == dim).map(|(&c, _)| c).collect();
+                for c in to {
+                    w.out.push(c, pk.clone());
+                }
+            }
+        }
+    }
     let q = PENDING_PROPS.with(|q| std::mem::take(&mut *q.borrow_mut()));
     for (rid, i, v) in q {
         let Some(m) = w.ents.mobs.list.get_mut(&rid) else { continue };

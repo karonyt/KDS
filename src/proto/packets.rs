@@ -597,7 +597,22 @@ pub fn add_player(a: &AddPlayer) -> Vec<u8> {
         write_empty_item_instance(w);
         w.vari32(a.game_type);
         write_player_metadata(w, Some(a.username));
-        w.varu32(0).varu32(0); // entity properties: int, float
+        // entity properties: 行動パックが minecraft:player にプロパティを足していれば、同期するものを全部（BDS 1.26.66。12/8 pp-probe）
+        match crate::script::host::entity_more::player_props_wire(a.runtime_id) {
+            Some((ints, floats)) => {
+                w.varu32(ints.len() as u32);
+                for (i, v) in ints {
+                    w.varu32(i).vari32(v);
+                }
+                w.varu32(floats.len() as u32);
+                for (i, v) in floats {
+                    w.varu32(i).f32(v);
+                }
+            }
+            None => {
+                w.varu32(0).varu32(0);
+            }
+        }
         // ability data: unique id(int64), player perms, command perms, layers
         w.i64(a.unique_id).u8(1).u8(0).varu32(0);
         w.varu32(0); // entity links

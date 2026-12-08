@@ -483,7 +483,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         if !m.tamed && items.iter().any(|i| *i == item) {
             use_held(sessions, shared, id, None, out);
             let m = ents.mobs.list.get_mut(&target).unwrap();
-            if rng.f32() < *chance {
+            if rng.f32() < *chance && crate::script::events::tamed_before(m, sessions.get(&id)) {
                 m.tamed = true;
                 m.owner = Some(player_uid);
                 // 首輪は赤（BDS: wolf の on_tame_collar_color・cat の cat_tame が minecraft:color 14）

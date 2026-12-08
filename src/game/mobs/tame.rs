@@ -1142,7 +1142,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
                 // 信頼（on_trust）。BDS は flags を変えない（12/7 BDS で確かめた）
                 m.ai.x.flag = true;
                 m.persistent = true;
-            } else {
+            } else if crate::script::events::tamed_before(m, sessions.get(&id)) {
                 m.tamed = true;
                 m.owner = Some(key);
                 m.ai.x.owner_rid = sessions.get(&id).map(|s| s.runtime_id).unwrap_or(0);

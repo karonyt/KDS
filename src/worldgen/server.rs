@@ -98,7 +98,7 @@ fn vanilla(seed: i64, kind: i32, blocks: &crate::data::Blocks, fallback: u32, ai
         .iter()
         .map(|j| {
             super::bedrock::resolve(blocks, j).unwrap_or_else(|| {
-                missing.push(j.name.clone());
+                missing.push(format!("{}{:?}", j.name, j.props));
                 fallback
             })
         })
@@ -112,7 +112,7 @@ fn vanilla(seed: i64, kind: i32, blocks: &crate::data::Blocks, fallback: u32, ai
     // 1 段目の写しの数（1 つ約 245KB。12/7 160→48: 約 39MB→12MB。KARO_PROTO_CACHE で変えられる）
     let cap = std::env::var("KARO_PROTO_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(48);
     let shared = Arc::new(Shared::new(ow, cap));
-    let pool = Pool::start(shared.clone(), threads);
+    let pool = Pool::start(shared.clone(), threads, kind);
     let custom = if kind == 0 { custom_of(seed, &shared.ow, blocks) } else { None };
     Server::Vanilla { pool, shared, hashes, in_water, water, air, biome_ids, custom }
 }

@@ -454,6 +454,9 @@ func main() {
 	if mode == "samples" {
 		samplesPlay(conn, gd, name)
 	}
+	if mode == "propcap" {
+		propcapInit(conn, gd, name)
+	}
 	if mode == "s2probe" {
 		scriptS2Probe(conn, gd, name)
 	}

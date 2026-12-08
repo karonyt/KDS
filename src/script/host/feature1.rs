@@ -400,12 +400,9 @@ fn java_tree(name: &str) -> Option<&'static str> {
 
 /// 統合版のバニラの地物のうち、Java と同じ処理のもの → (Java の configured feature, 読む広さ (横, 下, 上))。
 /// 統合版の JSON の種類（geode・fossil・sculk_patch）は Java の設定と同じ値なので、生成と同じコードで置く（worldgen/feature_live.rs が名前を登録）
-fn java_other(name: &str) -> Option<(&'static str, (i32, i32, i32))> {
-    Some(match name.strip_prefix("minecraft:")? {
-        "deepslate_diamond_fossil_feature" => ("minecraft:fossil_diamonds", (16, 16, 16)),
-        "diamond_fossil_feature" | "coal_fossil_feature" => ("minecraft:fossil_coal", (16, 16, 16)),
-        _ => return None,
-    })
+// 今は無い（晶洞は統合版の JSON、化石は失敗、スカルクは表に無い。12/8）。Java の処理で置きたい名前ができたらここに足す
+fn java_other(_name: &str) -> Option<(&'static str, (i32, i32, i32))> {
+    None
 }
 
 /// Java の地物を place_live で置く。None = 置けない所（バニラの地形でない・表に無い）で、統合版の JSON で置き直す。
@@ -731,7 +728,7 @@ fn place_def(f: &mut F, kind: &str, j: &J, p: [i32; 3]) -> Option<[i32; 3]> {
         }
         "partially_exposed_blob_feature" => blob(f, j, p),
         "geode_feature" => geode(f, j, p),
-        // 化石は Java の生成と同じ処理（バニラの地形の世界だけ。java_other）。ほかでは置けない（BDS 1.26.66 も石の箱の中で失敗した）
+        // 化石は置けないことにする（BDS 1.26.66 は石の箱の中で「Feature could not be placed」。どこなら置けるかは撮れていない）
         "fossil_feature" => {
             fail(f, "minecraft:feature: Feature could not be placed");
             None

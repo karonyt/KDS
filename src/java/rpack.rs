@@ -348,3 +348,20 @@ mod tests {
         assert_eq!(action_end(1), Some(false));
     }
 }
+
+/// パックと同じフォルダの表（convert.py が zip と一緒に出す entity-models.tsv・entity-skins.tsv・custom-entities.tsv）。
+/// 本体に埋め込んだ表（KaroEarth のもの）に足して使う。ロビーなど、別のパックを配る鯖のため（12/9 ロビーの Java でエンティティが出なかった）
+pub fn side_table(name: &str) -> String {
+    let path = std::env::var("KARO_JAVA_RP").unwrap_or_else(|_| "java-rp/karo-java-rp.zip".into());
+    if path == "0" {
+        return String::new();
+    }
+    let dir = std::path::Path::new(&path).parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    match std::fs::read_to_string(dir.join(name)) {
+        Ok(t) => {
+            eprintln!("java: パックの横の表 {name} を読んだ（{} 行）", t.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).count());
+            t
+        }
+        Err(_) => String::new(),
+    }
+}

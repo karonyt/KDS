@@ -863,6 +863,15 @@ impl Session {
                         super::survival::release(self, shared, 0);
                     }
                     let punched = actions.iter().any(|b| b.action == 0);
+                    // スクリプト: 壊し始め（0）・やめた（1。そのときの進み）・しゃがむ（入力フラグ）
+                    for a in actions.iter().filter(|a| a.action == 0 || a.action == 1) {
+                        crate::script::events::breaking(self, shared, a.pos, a.face, a.action == 1, self.ac.bk.progress);
+                    }
+                    for (bit, start) in [(pk::input::START_SNEAKING, true), (pk::input::STOP_SNEAKING, false)] {
+                        if flags & (1u128 << bit) != 0 {
+                            crate::script::events::sneaking(self, start);
+                        }
+                    }
                     // 壊す進み（その tick の水中・空中で。src/game/anticheat/blocks.rs）
                     super::anticheat::blocks::advance(self, shared);
                     if crate::script::kevents::wants(crate::script::kevents::K::DIG) {

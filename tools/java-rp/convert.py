@@ -116,7 +116,8 @@ def read_lang(path):
             i = v.find("\t#")
             if i >= 0:
                 v = v[:i]
-            v = v.rstrip("\t ").replace("~LINEBREAK~", "\n")
+            # 統合版の言語ファイルは「\\n」（バックスラッシュと n）も改行（12/9 ロビーの Java で文字のまま出た）
+            v = v.rstrip("\t ").replace("~LINEBREAK~", "\n").replace("\\n", "\n")
             out[k] = fix_format(v)
     return out
 

@@ -15,8 +15,10 @@ const RESOLVABLE_PROFILE: i32 = 41;
 fn table() -> &'static HashMap<String, (Vec<String>, bool)> {
     static T: OnceLock<HashMap<String, (Vec<String>, bool)>> = OnceLock::new();
     T.get_or_init(|| {
+        let side = super::rpack::side_table("entity-skins.tsv");
         include_str!("../../data/java/entity-skins.tsv")
             .lines()
+            .chain(side.lines())
             .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
             .filter_map(|l| {
                 let f: Vec<&str> = l.split('\t').collect();

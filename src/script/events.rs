@@ -841,6 +841,22 @@ pub fn hit_block(s: &Session, shared: &Shared, p: [i32; 3], face: i32) {
     }
 }
 
+/// 壊し始めた・やめた（session.rs の PlayerAuthInput のブロック操作 0・1）。名前で引く（world1::bit）
+pub fn breaking(s: &Session, shared: &Shared, p: [i32; 3], face: i32, cancel: bool, progress: f32) {
+    let bit = crate::script::host::world1::bit(if cancel { "WorldAfterEvents.playerCancelBreakingBlock" } else { "WorldAfterEvents.playerStartBreakingBlock" });
+    if wants(bit) {
+        after(bit, json!({ "player": pdesc(s), "block": bdesc_in(shared, s.dim, p), "face": face, "item": idesc(shared, s.inv.held()), "progress": progress.clamp(0.0, 1.0) }));
+    }
+}
+
+/// しゃがんだ・立った（session.rs の入力フラグ）
+pub fn sneaking(s: &Session, start: bool) {
+    let bit = crate::script::host::world1::bit(if start { "WorldAfterEvents.entityStartSneaking" } else { "WorldAfterEvents.entityStopSneaking" });
+    if wants(bit) {
+        after(bit, json!({ "e": pdesc(s) }));
+    }
+}
+
 /// 飛び道具が当たった（mobs/arrows.rs）。proj は写し（矢はまだ Entity として触れない）
 pub fn projectile_hit(proj: J, source: J, dim: i32, at: [f32; 3], vel: [f32; 3], entity: Option<J>, block: Option<(J, i32)>) {
     match (entity, block) {
@@ -934,6 +950,15 @@ pub fn crafted(s: &Session, shared: &Shared, recipes: &[(u32, u8)], block: Optio
             after(k::CRAFT, json!({ "player": pdesc(s), "item": idesc(shared, Some(&st)), "block": b }));
         }
     }
+}
+
+/// 飼い慣らす前（BDS 1.26.66: tameable.tame() でも出る。12/8 pl-probe）。false なら止める
+pub fn tamed_before(m: &Mob, by: Option<&Session>) -> bool {
+    let bit = crate::script::host::world1::bit("WorldBeforeEvents.entityTamed");
+    if !wants(bit) {
+        return true;
+    }
+    !cancelled(&before(bit, json!({ "e": mdesc(m), "by": by.map(pdesc).unwrap_or(J::Null) })))
 }
 
 /// 飼い慣らした（mobs の life.rs・ride.rs）
