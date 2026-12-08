@@ -141,6 +141,8 @@ pub struct Stash {
     pub transport_key: Option<String>,
     /// 入ったときに送ったアイテム・ブロックの一覧のハッシュ（変わっていたら入り直しが要る。0 = 分からない）
     pub catalog: u64,
+    /// 相手の protocol（26.70 の人は送る前に形を直す。0 = 分からない＝KDS の表の版。12/9 に後ろへ足した）
+    pub proto: i32,
 }
 
 const STASH_MAGIC: &[u8; 4] = b"KST1";
@@ -160,6 +162,7 @@ impl Stash {
         b.extend_from_slice(&(self.login.len() as u32).to_le_bytes());
         b.extend_from_slice(&self.login);
         b.extend_from_slice(&self.catalog.to_le_bytes());
+        b.extend_from_slice(&self.proto.to_le_bytes());
         b
     }
 
@@ -183,7 +186,8 @@ impl Stash {
         let ll = u32::from_le_bytes(take(&mut o, 4)?.try_into().ok()?) as usize;
         let login = take(&mut o, ll)?.to_vec();
         let catalog = take(&mut o, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-        Some(Self { compression, threshold, runtime_id, uuid, chunk_radius, login, transport_key: (!key.is_empty()).then_some(key), catalog })
+        let proto = take(&mut o, 4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+        Some(Self { compression, threshold, runtime_id, uuid, chunk_radius, login, transport_key: (!key.is_empty()).then_some(key), catalog, proto })
     }
 }
 
@@ -193,9 +197,9 @@ mod tests {
 
     #[test]
     fn stash_round_trip() {
-        let s = Stash { compression: true, threshold: 256, runtime_id: 42, uuid: [7; 16], chunk_radius: 12, login: vec![1, 2, 3], transport_key: Some("k".into()), catalog: 5 };
+        let s = Stash { compression: true, threshold: 256, runtime_id: 42, uuid: [7; 16], chunk_radius: 12, login: vec![1, 2, 3], transport_key: Some("k".into()), catalog: 5, proto: 2259 };
         let d = Stash::decode(&s.encode()).unwrap();
-        assert_eq!((d.runtime_id, d.chunk_radius, d.login, d.transport_key), (42, 12, vec![1, 2, 3], Some("k".into())));
+        assert_eq!((d.runtime_id, d.chunk_radius, d.login, d.transport_key, d.proto), (42, 12, vec![1, 2, 3], Some("k".into()), 2259));
     }
 
     #[test]

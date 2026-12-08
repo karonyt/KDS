@@ -606,7 +606,7 @@ def geo_cubes(g):
     return out
 
 
-def geo_to_elements(g, face_tex, xf=None, stats=None):
+def geo_to_elements(g, face_tex, xf=None, stats=None, only_bone=None, ent_s=None):
     """統合版の geometry（ブロック）→ Java の elements。face_tex(material_instance 名, 面) → Java の texture 変数名。
     骨の入れ子・骨と箱の回転（何軸でも・角度は自由: 26.3 の element は x/y/z の回転が書ける）・inflate・mirror・面ごとの UV・
     ブロックの transformation（xf: 回転・拡大・移動）をモデルに焼き込む。箱の数は落とさない（stats に数える）"""
@@ -614,6 +614,11 @@ def geo_to_elements(g, face_tex, xf=None, stats=None):
     tw, th = d.get("texture_width", 16) or 16, d.get("texture_height", 16) or 16
     els = []
     for cube, b, bm in geo_cubes(g):
+        if only_bone is not None:
+            # 骨ごとの形（rig）: その骨の箱だけ・骨の回転は入れない（KDS が毎 tick 回す）。箱の回転は焼き込む
+            if b.get("name") != only_bone:
+                continue
+            bm = (_I3, [0.0, 0.0, 0.0])
         o, sz = _num3(cube.get("origin")), _num3(cube.get("size"))
         inf = cube.get("inflate", b.get("inflate", 0)) or 0
         inf = inf if isinstance(inf, (int, float)) else 0
@@ -665,6 +670,10 @@ def geo_to_elements(g, face_tex, xf=None, stats=None):
         oc = _apply_xf(xf, [x + y for x, y in zip(_mv(m[0], cen), m[1])])
         if xf:
             half = [half[i] * abs(xf["s"][i]) for i in range(3)]
+        if ent_s is not None:
+            # エンティティ: 足元を (8, 8, 8) に・s 倍（entity_elements と同じ置き方）
+            oc = [8 + ent_s * (oc[0] - 8), 8 + ent_s * oc[1], 8 + ent_s * (oc[2] - 8)]
+            half = [h * ent_s for h in half]
         fr = [oc[i] - half[i] for i in range(3)]
         to = [oc[i] + half[i] for i in range(3)]
         if any(v < -16 or v > 32 for v in fr + to) and stats is not None:
@@ -949,7 +958,10 @@ def entity_elements(g):
 
 def build_entities(packs, res, imgs, z, geos):
     """統合版の client_entity（entity/**/*.json）→ item model karo:entity/<名前空間>/<名前>。
-    エンティティの担当（ents.rs）が item_display に付けて、独自モブ・NPC・機械の形を見せる。動き（animation）は無い"""
+    エンティティの担当（ents.rs）が item_display に付けて、独自モブ・NPC・機械の形を見せる。
+    アニメーションのあるものは、骨ごとの形と動きの表も作る（entity_rig。KDS の java/rig.rs が動かす）"""
+    anims = load_anims(packs)
+    rigs = {}
     ents = {}
     for p in reversed(packs):
         for root, _, fs in os.walk(os.path.join(p, "entity")):
@@ -988,8 +1000,93 @@ def build_entities(packs, res, imgs, z, geos):
         })
         item_model_def(z, f"karo:{path}", f"karo:{path}")
         out[ident] = {"model": f"karo:{path}", "scale": round(1.0 / (s * k), 4)}
-    print(f"エンティティの形: {len(out)} 種（geometry・絵が無く作らない {n_skip}）")
+        rig = entity_rig(d, g, t, s, k, path, z, anims)
+        if rig:
+            rigs[ident] = rig
+    print(f"エンティティの形: {len(out)} 種（geometry・絵が無く作らない {n_skip}）・骨ごとに動かすもの {len(rigs)} 種")
+    return out, rigs
+
+
+def load_anims(packs):
+    """リソースパックの animations/**/*.json（クライアントのアニメーション）→ 名前 → 中身。上のパックが勝つ"""
+    out = {}
+    for p in reversed(packs):
+        for root, _, fs in os.walk(os.path.join(p, "animations")):
+            for f in sorted(fs):
+                if not f.endswith(".json"):
+                    continue
+                try:
+                    j = read_json(os.path.join(root, f))
+                except Exception:
+                    continue
+                for k, v in (j.get("animations") or {}).items():
+                    if isinstance(v, dict):
+                        out[k] = v
     return out
+
+
+def entity_rig(d, g, tex, s, k, path, z, anims):
+    """動きのある独自エンティティ → 骨ごとの item model と、KDS が毎 tick 動かすための骨・アニメーションの表（java/rig.rs）。
+    座標は統合版の geometry の x を返したもの（F。Blockbench と同じ）。回転は統合版の度のまま（KDS が _bed_rot と同じ向きで回す）"""
+    sc = d.get("scripts") or {}
+    animate = sc.get("animate") or []
+    amap = d.get("animations") or {}
+    if not animate or not isinstance(amap, dict):
+        return None
+    used = {}
+    order = []
+    for e in animate:
+        if isinstance(e, str):
+            name, cond = e, None
+        elif isinstance(e, dict) and len(e) == 1:
+            name, cond = next(iter(e.items()))
+        else:
+            continue
+        aid = amap.get(name)
+        a = anims.get(aid) if isinstance(aid, str) else None
+        if not a:
+            continue  # アニメーションコントローラー（controller.animation.*）はまだ
+        used[name] = a
+        order.append([name, cond if isinstance(cond, (str, int, float)) else None])
+    if not order:
+        return None
+    bones = [b for b in g.get("bones", []) if isinstance(b, dict) and b.get("name")]
+    idx = {b["name"]: i for i, b in enumerate(bones)}
+    out_bones = []
+    for i, b in enumerate(bones):
+        piv = _num3(b.get("pivot"))
+        model = None
+        if not b.get("neverRender") and b.get("cubes"):
+            els = geo_to_elements(g, lambda mi, f: "0", only_bone=b["name"], ent_s=s)
+            if els:
+                bp = f"{path}/bone_{i}"
+                z.add_json(f"assets/karo/models/{bp}.json", {
+                    "textures": {"0": tex, "particle": tex},
+                    "elements": els,
+                    "display": {"fixed": {"scale": [round(k, 4)] * 3}},
+                })
+                item_model_def(z, f"karo:{bp}", f"karo:{bp}")
+                model = f"karo:{bp}"
+        out_bones.append({
+            "n": b["name"].lower(),
+            "p": idx.get(b.get("parent"), -1),
+            "pv": [-piv[0], piv[1], piv[2]],
+            "r": _num3(b.get("rotation")),
+            "m": model,
+        })
+    if not any(b["m"] for b in out_bones):
+        return None
+    an = {}
+    for name, a in used.items():
+        bs = {}
+        for bn, bv in (a.get("bones") or {}).items():
+            if isinstance(bv, dict):
+                bs[bn.lower()] = {ch: bv[ch] for ch in ("rotation", "position", "scale") if ch in bv}
+        an[name] = {"loop": a.get("loop", False), "len": a.get("animation_length"), "bones": bs}
+    return {
+        "s": s, "k": k, "bones": out_bones, "anims": an, "animate": order,
+        "pre": sc.get("pre_animation") or [], "init": sc.get("initialize") or [],
+    }
 
 
 def java_pools(blocks_tsv, block_info_tsv):
@@ -2042,7 +2139,10 @@ def main():
     if "images" in steps:
         mapping["images"] = build_images(packs, imgs, z)
     if "entities" in steps:
-        mapping["entities"] = build_entities(packs, res, imgs, z, load_geos(packs))
+        mapping["entities"], rigs = build_entities(packs, res, imgs, z, load_geos(packs))
+        # 骨ごとに動かす表（KDS の java/rig.rs がパックの横から読む）
+        with open(os.path.join(a.out, "entity-rigs.json"), "w", encoding="utf-8") as f:
+            json.dump(rigs, f, ensure_ascii=False, separators=(",", ":"))
         with open(os.path.join(a.out, "entity-models.tsv"), "w", encoding="utf-8") as f:
             f.write("# 統合版の名前\titem_model\t足りない倍率（item_display の fixed で表示。足元＝中心。正面は北）\n")
             for k, v in sorted(mapping["entities"].items()):

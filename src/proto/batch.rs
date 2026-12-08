@@ -29,11 +29,13 @@ pub const MAX_DECOMPRESSED: usize = 16 << 20;
 pub struct BatchCodec {
     pub compression_enabled: bool,
     pub threshold: usize,
+    /// 相手の protocol（0 = まだ知らない）。26.70 の人には送る前に形を直す（v2670.rs）
+    pub proto: i32,
 }
 
 impl BatchCodec {
     pub fn new() -> Self {
-        Self { compression_enabled: false, threshold: 256 }
+        Self { compression_enabled: false, threshold: 256, proto: 0 }
     }
 
     pub fn encode(&self, packets: &[Vec<u8>]) -> Vec<u8> {
@@ -46,6 +48,13 @@ impl BatchCodec {
 
     /// 長さ付きで並べた中身（append で作ったもの）をまとめにする
     pub fn encode_body(&self, body: &[u8]) -> Vec<u8> {
+        let up;
+        let body: &[u8] = if self.proto != 0 && super::v2670::is_new(self.proto) {
+            up = super::v2670::upgrade_body(body);
+            &up
+        } else {
+            body
+        };
         if !self.compression_enabled {
             return body.to_vec();
         }
@@ -148,7 +157,7 @@ mod tests {
     fn roundtrip() {
         let pk = vec![vec![1u8, 2, 3], vec![7u8; 5000]];
         for c in [false, true] {
-            let codec = BatchCodec { compression_enabled: c, threshold: 256 };
+            let codec = BatchCodec { compression_enabled: c, threshold: 256, proto: 0 };
             assert_eq!(codec.decode(&codec.encode(&pk)).unwrap(), pk);
             // append で並べたものと Writer の byte_slice は同じ
             let mut w = Writer::new();
