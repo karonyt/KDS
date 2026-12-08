@@ -1327,6 +1327,11 @@ pub fn save(shared: &Shared) {
     if shared.ws.save_hold.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    save_forced(shared);
+}
+
+/// /save hold の写しを作るとき（hold を見ない）
+pub fn save_forced(shared: &Shared) {
     let mut g = STORE.lock().unwrap();
     g.init(shared);
     let n = g.save();

@@ -210,7 +210,7 @@ def bds_session(bds, work, cap, out, port):
     wd = os.path.join(work, "worlds", "kdsbuild")
     os.makedirs(wd)
     set_props(os.path.join(work, "server.properties"), {
-        "server-port": port, "server-portv6": port + 1, "online-mode": "false", "allow-list": "false", "level-name": "kdsbuild",
+        "server-port": port, "server-portv6": port + 1, "transport": "raknet", "online-mode": "false", "allow-list": "false", "level-name": "kdsbuild",
         "level-seed": "1", "gamemode": "creative", "difficulty": "normal", "allow-cheats": "true", "default-player-permission-level": "operator",
         "content-log-console-output-enabled": "true", "content-log-file-enabled": "false", "max-players": "4", "view-distance": "8",
         "tick-distance": "4", "max-threads": "4"})

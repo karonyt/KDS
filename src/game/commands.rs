@@ -1461,6 +1461,39 @@ pub fn save_now(w: &mut W) -> Result<(), String> {
     Ok(())
 }
 
+/// /save hold の tick の中の分: メモリの中だけ（ディスクへは書かない）。プレイヤーのデータは書くスレッドへ頼むだけ
+fn hold_prepare(w: &mut W) {
+    for s in w.sessions.values() {
+        s.save_data(w.shared);
+    }
+    w.shared.ws.mark_dirty();
+    crate::game::blocks::flush_all(w.shared);
+    w.ents.mobs.save_all(w.shared);
+}
+
+/// 写すファイルの一覧（<ワールドのフォルダ名>/<相対パス>、長さ）。書きかけの一時ファイルは入れない
+pub fn hold_file_list(root: &std::path::Path) -> Vec<(String, u64)> {
+    let top = root.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    let mut files = vec![];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                stack.push(p);
+            } else if !(name.ends_with(".tmp") || name.ends_with(".tmp-write") || name.ends_with(".pending")) {
+                let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+                let rel = p.strip_prefix(root).unwrap_or(&p).display().to_string();
+                files.push((format!("{top}/{rel}"), len));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 fn save(w: &mut W, a: &mut Args, o: &mut Out) {
     match a.next().as_deref() {
         Some("hold") => {
@@ -1468,10 +1501,14 @@ fn save(w: &mut W, a: &mut Args, o: &mut Out) {
             if w.shared.ws.save_hold.load(Ordering::SeqCst) {
                 return o.err("commands.generic.running", vec![]);
             }
-            if let Err(e) = save_now(w) {
-                return o.err("commands.save.failed", sv![e]);
-            }
+            // 12/8: 前は tick の中でその場で全部書いていた（Earth の大きさで 4 秒ほど全員が止まる）。
+            // BDS と同じく、tick の中ではメモリの中の写し（プレイヤー・モブ・入れ物をチャンクの記録へ）だけ作り、
+            // ディスクへ書くのは保存のスレッド（main.rs）に任せる。書き終わると save query が一覧を返す
+            hold_prepare(w);
+            w.shared.ws.hold_files.lock().unwrap().clear();
+            w.shared.ws.hold_state.store(1, Ordering::SeqCst);
             w.shared.ws.save_hold.store(true, Ordering::SeqCst);
+            crate::game::world_state::save_nudge();
             o.ok("commands.save.start", vec![]);
         }
         Some("query") => {
@@ -1479,31 +1516,22 @@ fn save(w: &mut W, a: &mut Args, o: &mut Out) {
             if !w.shared.ws.save_hold.load(Ordering::SeqCst) {
                 return o.err("commands.save-on.notDone", vec![]);
             }
-            o.ok("commands.save-all.success", vec![]);
-            // BDS と同じく「ファイル:大きさ」を並べる（多すぎるときは先頭だけ）
-            let root = w.shared.players_dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            // BDS は worlds/ から見た名前（「ワールド名/db/000005.ldb:600」）。こちらもワールドのフォルダ名から
-            let top = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let mut files = vec![];
-            let mut stack = vec![root.clone()];
-            while let Some(d) = stack.pop() {
-                let Ok(rd) = std::fs::read_dir(&d) else { continue };
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if files.len() < 2000 {
-                        let len = e.metadata().map(|m| m.len()).unwrap_or(0);
-                        files.push(format!("{top}/{}:{len}", p.strip_prefix(&root).unwrap_or(&p).display()));
-                    }
-                }
+            match w.shared.ws.hold_state.load(Ordering::SeqCst) {
+                2 => {}
+                3 => return o.err("commands.save.failed", sv!["書けなかった（サーバーのログを見る）".to_string()]),
+                // まだ書いている（BDS と同じ答え。一覧は出さない）
+                _ => return o.ok("commands.save-on.notDone", vec![]),
             }
-            o.msgs.push((files.join(", "), true, vec![]));
+            o.ok("commands.save-all.success", vec![]);
+            // BDS と同じく「<ワールドのフォルダ名>/<パス>:長さ」を並べる。長さは書き終えたときのもの（写すときはこの長さまで）
+            let files = w.shared.ws.hold_files.lock().unwrap();
+            o.msgs.push((files.iter().map(|(p, n)| format!("{p}:{n}")).collect::<Vec<_>>().join(", "), true, vec![]));
         }
         Some("resume") => {
             if !w.shared.ws.save_hold.swap(false, Ordering::SeqCst) {
                 return o.err("commands.save-on.notDone", vec![]);
             }
+            w.shared.ws.hold_state.store(0, Ordering::SeqCst);
             o.ok("commands.save-on.success", vec![]);
         }
         _ => syntax(a, o),

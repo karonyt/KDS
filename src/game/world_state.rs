@@ -156,6 +156,10 @@ pub struct WorldState {
     pub max_players: AtomicUsize,
     /// /save hold 中は自動保存しない
     pub save_hold: AtomicBool,
+    /// /save hold の写しの用意: 0 なし・1 保存の途中（保存のスレッドが書いている）・2 写してよい・3 失敗
+    pub hold_state: std::sync::atomic::AtomicU8,
+    /// 写してよくなったときのファイルの一覧（ワールドのフォルダ名から始まる相対パス・長さ）
+    pub hold_files: Mutex<Vec<(String, u64)>>,
     /// /stop で立てる（main が見て、保存して止める）
     pub stop: AtomicBool,
     /// プレイヤー以外のエンティティのタグ（runtime id → タグ）
@@ -249,6 +253,8 @@ impl WorldState {
             world_spawn: Mutex::new(None),
             max_players: AtomicUsize::new(max_players),
             save_hold: AtomicBool::new(false),
+            hold_state: std::sync::atomic::AtomicU8::new(0),
+            hold_files: Mutex::new(vec![]),
             stop: AtomicBool::new(false),
             entity_tags: Mutex::new(HashMap::new()),
             dirty: AtomicBool::new(false),
@@ -504,4 +510,12 @@ impl PlayerExtra {
             self.bed = Some(([x as i32, y as i32, z as i32], c.int("SpawnDimension").unwrap_or(0) as i32));
         }
     }
+}
+
+/// 保存のスレッド（main）を今すぐ起こす合図。待たない
+pub static SAVE_NUDGE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+pub fn save_nudge() {
+    *SAVE_NUDGE.0.lock().unwrap() = true;
+    SAVE_NUDGE.1.notify_all();
 }

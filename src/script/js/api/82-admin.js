@@ -144,6 +144,8 @@
         saveQuery() {
             const [ok, , msgs] = adm("save query");
             if (!ok) throw new AdminErr.LevelStorageSaveStateChangeError("Save is not held");
+            // 書いている途中（BDS の「A previous save has not been completed.」）は一覧が無い
+            if (!msgs || msgs.length < 2) return [];
             const line = msgs[msgs.length - 1] ?? "";
             return line ? line.split(", ").map((x) => { const i = x.lastIndexOf(":"); return new LevelStorageQuerySnapshotFile(x.slice(0, i), +x.slice(i + 1) || 0); }) : [];
         }

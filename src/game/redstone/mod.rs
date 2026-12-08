@@ -593,7 +593,7 @@ fn flush_dim(shared: &Shared, tb: &Tab, d: i32) {
         let path = root.join(save_name(d));
         if s.is_empty() {
             let _ = std::fs::remove_file(path);
-        } else if let Err(e) = std::fs::write(&path, s) {
+        } else if let Err(e) = crate::config::write_atomic(&path, s.as_bytes()) {
             eprintln!("レッドストーン: {} に書けない: {e}", path.display());
         }
     }

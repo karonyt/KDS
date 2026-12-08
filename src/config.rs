@@ -299,10 +299,31 @@ impl Config {
     }
 }
 
+/// 一時ファイルに書いて fsync し、名前を付け替える（落ちても・電源が切れても、前の中身か新しい中身のどちらかが残る）。
+/// 一時ファイルの名前は呼ぶたびに変える（同じファイルを 2 つのスレッドが同時に書いても混ざらない）。書けなければ一時ファイルを消す（ディスクが一杯のとき）。
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
-    crate::world::leveldb::rename_over(&tmp, path)
+    use std::io::Write;
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let r = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        crate::world::leveldb::rename_over(&tmp, path)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return r;
+    }
+    if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Ok(f) = std::fs::File::open(d) {
+            let _ = f.sync_all();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

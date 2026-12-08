@@ -842,3 +842,19 @@ BDS 1.26.66 で確かめた（gt-join hangprobe。BDS は gt-join の物を使�
 - ブロックへ右クリック（ClickBlock）では itemUse は出ない。何も起きなかったとき（触れないブロック・置けない物）は after の playerInteractWithBlock と itemStartUseOn も出ない。
 - 食べ物でない use_modifiers の物は ClickAir で itemUse → itemStartUse → （use_duration のあと）itemCompleteUse。
 - まだ: getDamageChanceRange は BDS では投げる（karo は {min:0,max:100}）。getCanDestroy の stone を石の仲間へ広げること。EquipmentSlot.Body は 2.8.0 には無い。
+## ワールドの保存を安全に・BDS との往復（12/8、ブランチ worldsafe。src/world/kwf.rs・source.rs・bds_players.rs・bds_export.rs・mobs/mod.rs・hanging.rs）
+- 試験: `/srv/bulk/work/agent-worldsafe/bin/rt.sh`（BDS で作ったワールド ws3-base → import → karo で Alice が 40 秒 → 止めて export → BDS で開いて行動パック WSFill が中身を書き出す → 元と diff。`WN=` で NBT も比べる）。
+  中身: チェスト（名前・説明・エンチャント・耐久・動的プロパティつきの剣・本）・シュルカー・樽・かまど・看板（表裏・蝋）・独自ブロック・額縁（物と回転）・防具立て（防具）・名前つきの牛（タグ・動的プロパティ）・飼った狼と猫・馬（鞍と鎧）・チェスト付きのラバ・村人（石工の取引）・スコア・tickingarea・ワールドの動的プロパティ・プレイヤーの持ち物・防具・エンダーチェスト・XP・効果・スポーン・タグ。
+- 直したもの（確かめた）:
+  - BDS のプレイヤーの記録（player_server_*）を読んでいなかった → 全員が空で始まり、export で空を BDS へ戻していた。bds-players/ へ取り出して初めての人はそこから（e33f1d3）。
+  - BDS の actorprefix のモブを読んでいなかった（絵画・結び目だけ）→ karo の中に名前つきの動物・ペット・村人が出なかった。全種類を取り込む。
+  - karo が扱わない欄（村人の職業の definitions・馬の模様・Attributes の速さ・エンティティの動的プロパティなど）を捨てていた → bds_extra に取っておき保存で戻す。
+  - BDS 1.26 は満タンのとき体力の Current を書かない → 既定の体力に戻っていた（狼 40→8・馬 23→10）。個体の最大も保つ。
+  - 体の物（馬の鎧・ラマのじゅうたん・狼の鎧）は Armor の 5 番目にも書く／読む。
+  - ワールドの動的プロパティ（globals の DynamicProperties）を取り込む。
+- 落ちたとき（確かめた）: モブを読んだときにチャンクの記録から外していた（落ちると読み込み中のチャンクのモブが全部消える）→ 残す。モブの保存 5 分→1 分。
+  リージョンをまたぐ保存は save-journal.json で全部か無しか（途中で落ちたら起動時に前へ進める）。壊れたチャンク 1 つでリージョン全体が書けなくなっていた → そのまま写す。
+  書き込みは全部 一時ファイル→fsync→rename（次元の表・レッドストーン・取り込んだ絵画の一覧も）。ディスクが一杯のときは一時ファイルを消して前の保存のまま。
+- save hold: tick の中で書かず、保存のスレッドで書いてから query が一覧を出す（BDS と同じく、書き終わるまでは「前の保存が終わっていない」）。
+- karo-world check <world>: 全チャンクの CRC・globals・JSON・プレイヤーの NBT を確かめる。savebench: 保存の時間と錠を握る時間。
+- 残り: エンティティの UniqueID は export で付け直す（つなぎ・乗っている物の参照は結び目以外は切れる）。プレイヤーのファイルとチャンクは同時の原子的な保存ではない（1 分ごとに続けて書いて近づけている）。karo の中で変えたエンティティの動的プロパティは BDS へ戻らない（取り込んだときの値が戻る）。

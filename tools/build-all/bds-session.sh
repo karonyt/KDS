@@ -33,7 +33,7 @@ mkdir -p "$W/development_behavior_packs" "$W/worlds/kdsbuild"
 chmod +x "$W/bedrock_server"
 [ -f "$W/server.properties" ] || : > "$W/server.properties"
 prop() { if grep -q "^$1=" "$W/server.properties"; then sed -i "s|^$1=.*|$1=$2|" "$W/server.properties"; else echo "$1=$2" >> "$W/server.properties"; fi; }
-prop server-port "$PORT"; prop server-portv6 "$((PORT+1))"
+prop server-port "$PORT"; prop server-portv6 "$((PORT+1))"; prop transport raknet   # 撮影の道具は RakNet でつなぐ（Windows 版の BDS は既定が nethernet）
 sed -i '/^server-udp-ports=/d' "$W/server.properties"
 prop online-mode false; prop allow-list false; prop level-name kdsbuild; prop level-seed 1; prop gamemode creative; prop difficulty normal
 prop allow-cheats true; prop default-player-permission-level operator; prop content-log-console-output-enabled true; prop content-log-file-enabled false
