@@ -2,8 +2,8 @@
 name = "karo-server"
 version = "0.0.1"
 edition = "2024"
+license = "AGPL-3.0-only"
 description = "Karon Dedicated Server（KDS）: KaroEarth 向けの軽量な統合版サーバー"
-license = "MIT"
 
 [dependencies]
 aes = "0.9"

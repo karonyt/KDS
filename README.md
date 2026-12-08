@@ -37,4 +37,6 @@ cargo build --release
 
 ## ライセンス
 
-まだ決めていません。
+GNU Affero General Public License v3.0（AGPL-3.0）。`LICENSE` を見てください。
+手を加えた KDS でサーバーを動かして人に遊ばせるときは、その手を加えたソースを、遊ぶ人が手に入れられるようにしてください。
+参考にしたソフトウェアと、その著作権の表示は `NOTICE` にあります。
