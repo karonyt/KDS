@@ -5,7 +5,7 @@ Mojang・Microsoft とは関係のない、非公式のソフトウェアです�
 
 ## できること（2026-12 時点）
 
-- 統合版 1.26.66 の接続（NetherNet / WebRTC・RakNet）、Xbox の認証
+- 統合版 1.26.66 と 26.70 の接続（NetherNet / WebRTC・RakNet）、Xbox の認証。26.70 の新しいブロック・アイテムはまだ出せない
 - ワールドの読み書き（独自の KWF 形式。BDS の LevelDB から取り込み・書き戻し）
 - サバイバルの遊び（ブロック・モブ・戦闘・レッドストーン・地形生成など。BDS と動きを突き合わせて合わせている）
 - アドオン（behavior pack）と ScriptAPI（`@minecraft/server` ほか。QuickJS で動かす）
@@ -57,7 +57,7 @@ BDS の 10 人のうち 3 人は、接続の時間切れで入れませんでし
 
 ### BDS のほうがよいところ
 
-- 公式なので、統合版のすべての機能がそのまま動き、新しい版にもすぐ対応する。KDS は 1.26.66 だけで、BDS と動きを突き合わせながら合わせている途中（足りない所は `PLAN.md`・`docs/scriptapi-missing.md`）。
+- 公式なので、統合版のすべての機能がそのまま動き、新しい版にもすぐ対応する。KDS は 1.26.66（26.70 は接続だけ）で、BDS と動きを突き合わせながら合わせている途中（足りない所は `PLAN.md`・`docs/scriptapi-missing.md`）。
 - Windows でも Linux と同じ機能が使える（KDS の Windows 版は、入れ替えなど一部の機能が無い）。
 
 ## 対応 OS
@@ -68,7 +68,7 @@ BDS の 10 人のうち 3 人は、接続の時間切れで入れませんでし
 | Windows x86_64 | 対応（下の「Windows 版でできないこと」を参照）。Linux から作った版を wine で起動・入室・保存まで確かめました。本物の Windows ではまだ試していません |
 | Linux arm64（glibc） | CPU の種類に頼るコードは無いのでビルドできるはずですが、試していません |
 | macOS | 対応していません |
-| 遊ぶ側 | 統合版 1.26.66 のすべての機種（Windows・Android・iOS・Switch・Xbox・PlayStation）と、Java 版 26.3 |
+| 遊ぶ側 | 統合版 1.26.66・26.70 のすべての機種（Windows・Android・iOS・Switch・Xbox・PlayStation）と、Java 版 26.3 |
 
 ### Windows 版でできないこと
 
@@ -282,6 +282,9 @@ BDS と同じファイルを読みます。主に効くもの:
 | `KARO_LOG_STYLE` | BDS の形 | `karo` で KDS の昔の形のログ |
 | `KARO_PERF_STATS` | 0 | 1 で 10 秒ごとに重さの内訳をログへ |
 | `KARO_VANILLA_DIR` | 埋め込み | バニラのデータを別のフォルダから読む |
+| `KARO_ADVERTISE_PROTOCOL`・`KARO_ADVERTISE_VERSION` | 1.26.66 | サーバー一覧に出す版（例: `2259`・`1.26.70`）。受け付ける版は変わらない |
+| `KARO_EXTRA_PROTOCOLS` | なし | ほかに受け付ける統合版の protocol 番号（`,` 区切り。26.70 と同じ形のもの） |
+| `KARO_LOG_REPEAT` | 3 | スクリプトの同じ記録（数字を除いて同じ文）を 1 分に何回まで出すか。0 で間引かない |
 
 このほかに、試験・計測用の変数が約 80 あります（`grep -rn '"KARO_' src` で一覧が出ます。名前の近くに説明を書いています）。
 
