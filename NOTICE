@@ -1,0 +1,45 @@
+Karon Dedicated Server (KDS)
+Copyright (C) 2026 TAKUANf / KaroEarth
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU Affero General Public License as published by the Free Software Foundation, version 3.
+See LICENSE.
+
+KDS は Mojang Studios・Microsoft とは関係のない、非公式のソフトウェアです。
+「Minecraft」は Mojang Synergies AB の商標です。
+
+------------------------------------------------------------------------
+参考にしたソフトウェア（振る舞い・形式・アルゴリズムを合わせるために読んだもの）
+
+ソースの中で、次のプロジェクトの処理に合わせた所があります（コメントに名前を書いています）。
+それぞれのライセンスは MIT で、著作権は各作者にあります。
+
+- dragonfly            https://github.com/df-mc/dragonfly       Copyright (c) 2019 Dragonfly Tech
+- go-nethernet         https://github.com/df-mc/go-nethernet    Copyright (c) 2019 Dragonfly Tech
+- gophertunnel         https://github.com/Sandertv/gophertunnel  Copyright (c) 2019 Sandertv
+- go-raknet            https://github.com/Sandertv/go-raknet     Copyright (c) 2019 Sander ten Veldhuis
+- Geyser / mappings    https://github.com/GeyserMC/Geyser        Copyright (c) 2019-2026 GeyserMC
+
+MIT License の本文:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES
+OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------
+データを作る道具（tools/）が読むもの（data/ はこのリポジトリに含めていません）
+
+- Minecraft Bedrock Dedicated Server の behavior_packs と、BDS から撮ったパケット（Mojang）
+- Minecraft Java Edition の server.jar（Mojang）
+- GeyserMC/mappings、PrismarineJS/minecraft-data
