@@ -135,7 +135,8 @@ pub fn tick(m: &mut Mobs, sp: &Spots, st: &mut Spawners, shared: &Shared, sessio
             }
             m.spawn(shared, def, at, rng.f32() * 360.0, false);
             spawned += 1;
-            out.broadcast(sessions, &pk::level_event(2004, [at[0], at[1] + 0.5, at[2]], 0), None);
+            // 粒: 出した数だけ・位置はスポナーの角・data 257（BDS 1.26.70.3）
+            out.broadcast(sessions, &pk::level_event(2004, [p[0] as f32, p[1] as f32, p[2] as f32], 257), None);
         }
         let e = st.at.get_mut(&(d, p)).unwrap();
         if spawned > 0 {

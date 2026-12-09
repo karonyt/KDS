@@ -55,12 +55,13 @@ pub fn ring(sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outb
         w.string("block.bell.hit").vec3([p[0] as f32, p[1] as f32, p[2] as f32]).vari32(-1).string("").bool(false).bool(false).i64(-1).bool(false);
     });
     out.broadcast(sessions, &snd, None);
-    // 揺れる向き（統合版の横向き 0 南・1 西・2 北・3 東）。上下の面なら鐘の向き
+    // 揺れる向き（統合版の横向き 0 南・1 西・2 北・3 東）= 押した向き（叩いた面の反対。BDS 1.26.70.3: 南の面を叩くと 2）。
+    // 上下の面なら鐘の向き。東西の面は対称からの推測
     let dir = match face {
-        2 => 2,
-        3 => 0,
-        4 => 1,
-        5 => 3,
+        2 => 0,
+        3 => 2,
+        4 => 3,
+        5 => 1,
         _ => crate::game::blocks::state::get_i(&shared.blocks, rid, "direction").unwrap_or(0),
     };
     let mut be = Compound::new();

@@ -748,7 +748,7 @@ fn is_plant(n: &str) -> bool {
         )
 }
 
-fn is_crop(n: &str) -> bool {
+pub(super) fn is_crop(n: &str) -> bool {
     matches!(n, "wheat" | "carrots" | "potatoes" | "beetroot" | "melon_stem" | "pumpkin_stem" | "torchflower_crop" | "pitcher_crop")
 }
 

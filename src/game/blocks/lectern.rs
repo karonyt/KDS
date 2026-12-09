@@ -86,7 +86,8 @@ pub(super) fn use_on(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId
     be.insert("page", Value::Int(0));
     be.insert("totalPages", Value::Int(pages_of(&one)));
     write(c, sessions, out, p, be);
-    out.broadcast(sessions, &sound("item.book.put", p, 0), None);
+    // 位置はブロックの角（BDS 1.26.70.3）
+    out.broadcast(sessions, &sound_at("item.book.put", [p[0] as f32, p[1] as f32, p[2] as f32], 0), None);
     if let Some(slot) = slot {
         let me = sessions.get_mut(&id).unwrap();
         let next = me.inv.main[slot as usize].clone().and_then(|mut x| {

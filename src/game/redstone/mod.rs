@@ -524,7 +524,8 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
 /// 音符ブロック: 音（楽器 << 8 | 高さ）と BlockEvent（音符の粒）
 fn note_packet(p: P, inst: i32, pitch: i32) -> Vec<u8> {
     crate::proto::packets::packet(123, |w| {
-        w.string("note").vec3([p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5]).vari32((inst << 8) | pitch).string(":").bool(false).bool(false).i64(-1).bool(false);
+        // 位置はブロックの角（BDS 1.26.70.3）
+        w.string("note").vec3([p[0] as f32, p[1] as f32, p[2] as f32]).vari32((inst << 8) | pitch).string(":").bool(false).bool(false).i64(-1).bool(false);
     })
 }
 

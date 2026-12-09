@@ -159,9 +159,12 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
         let Some(r) = m.rockets.remove(&rid) else { continue };
         // 25 = 花火が開く
         send_to(out, &r.viewers, &pk::actor_event(r.rid, 25, 0));
-        send_to(out, &r.viewers, &mob_sound("blast", r.pos, "minecraft:fireworks_rocket"));
-        send_to(out, &r.viewers, &pk::remove_actor(r.rid as i64));
         let n = explosions(&r.tag);
+        // 星の無い花火は音がしない（BDS 1.26.70.3: 素の firework_rocket は launch だけ）
+        if n > 0 {
+            send_to(out, &r.viewers, &mob_sound("blast", r.pos, "minecraft:fireworks_rocket"));
+        }
+        send_to(out, &r.viewers, &pk::remove_actor(r.rid as i64));
         if n == 0 {
             continue;
         }

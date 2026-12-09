@@ -106,6 +106,8 @@ pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnI
             pb.insert("version", Value::Int(bs.version));
             be.0.retain(|(k, _)| k != "PlantBlock");
             be.insert("PlantBlock", Value::Compound(pb));
+            // 植えると update_bit が立つ（BDS 1.26.70.3）
+            put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("update_bit", V::B(true))]));
             write(c, sessions, out, p, be);
             let me = sessions.get_mut(&id).unwrap();
             if me.game_mode != 1 {

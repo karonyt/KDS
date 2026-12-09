@@ -449,6 +449,9 @@ fn use_on<'s>(
             // 鐘（村人が家へ・襲撃者が光る。mobs/bell.rs）
             "bell" => {
                 crate::game::mobs::bell::ring(sessions, shared, out, me.dim, pos, clicked, face);
+                // 鳴らすたびに toggle_bit が入れ替わる（BDS 1.26.70.3）
+                let t = state::get_b(&shared.blocks, clicked, "toggle_bit");
+                put(c, sessions, out, pos, state::set(&shared.blocks, clicked, &[("toggle_bit", V::B(!t))]));
                 true
             }
             _ => false,
@@ -576,7 +579,15 @@ fn use_on<'s>(
     if matches!(c.name(r0), "chest" | "trapped_chest") || c.name(r0).ends_with("copper_chest") {
         pair_chest(c, bw.as_mut().unwrap(), sessions, p0, r0, out, false);
     }
-    out.broadcast(sessions, &sound("place", p0, r0 as i32), None);
+    // 置いた音。種は当てたブロック（畑）の中心・カカオは置いた所の角（BDS 1.26.70.3）
+    let snd = if place::is_crop(c.name(r0)) {
+        sound("place", pos, r0 as i32)
+    } else if c.name(r0) == "cocoa" {
+        sound_at("place", [p0[0] as f32, p0[1] as f32, p0[2] as f32], r0 as i32)
+    } else {
+        sound("place", p0, r0 as i32)
+    };
+    out.broadcast(sessions, &snd, None);
     for &p in &placed {
         update_around(c, bw.as_mut().unwrap(), sessions, p, out, ents, rng, 0);
     }
