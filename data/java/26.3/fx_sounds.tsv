@@ -134,6 +134,7 @@ i	conduit.attack	block.conduit.attack.target	1	1
 i	conduit.deactivate	block.conduit.deactivate	1	1
 i	conduit.short	block.conduit.ambient.short	1	1
 i	convert_mooshroom	entity.mooshroom.convert	1	1
+i	convert_to_drowned	entity.zombie.converted_to_drowned	1	1
 i	convert_to_frog	entity.tadpole.grow_up	1	1
 i	convert_to_stray	entity.skeleton.converted_to_stray	1	1
 i	converted_to_zombified	entity.piglin.converted_to_zombified	1	1
@@ -226,11 +227,7 @@ i	lava	block.lava.ambient	0.5	0.975
 i	lava.pop	block.lava.pop	0.5	0.975
 i	lay_egg	entity.turtle.lay_egg	0.3	0.9
 i	lay_spawn	entity.frog.lay_spawn	0.3	0.9
-i	lead.break	item.lead.break	1	1
-i	lead.leash	item.lead.tied	1	1
-i	lead.unleash	item.lead.untied	1	1
-i	leashknot.break	item.lead.untied	1	1
-i	leashknot.place	item.lead.tied	1	1
+i	lead.break	item.lead.untied	1	1
 i	levelup	entity.player.levelup	1	1
 i	lodestone_compass.link_compass_to_lodestone	item.lodestone_compass.lock	1	0.9
 i	mace.heavy_smash_ground	item.mace.smash_ground_heavy	1	1
@@ -315,7 +312,6 @@ i	sonic_charge	entity.warden.sonic_charge	3	1
 i	splash	entity.player.splash	0.25	1
 i	sponge.absorb	block.sponge.absorb	1	1
 i	squid.ink_squirt	entity.squid.squirt	1	1
-i	teleport	entity.shulker.teleport	1	1
 i	thorns	enchant.thorns.hit	0.5	1
 i	tilt_down.big_dripleaf	block.big_dripleaf.tilt_down	1	1
 i	tilt_up.big_dripleaf	block.big_dripleaf.tilt_up	1	1
@@ -430,6 +426,7 @@ e	chicken	death	entity.chicken.hurt	1	1
 e	chicken	hurt	entity.chicken.hurt	1	1
 e	chicken	plop	entity.chicken.egg	1	1
 e	chicken	step	entity.chicken.step	0.25	1
+e	cod	death	entity.cod.death	1	1
 e	cod	flop	entity.cod.flop	1	1
 e	cod	hurt	entity.cod.hurt	1	1
 e	cod	hurt.in.water	entity.cod.hurt	1	1
@@ -452,7 +449,6 @@ e	creaking	freeze	entity.creaking.freeze	1	1
 e	creaking	step	entity.creaking.step	0.8	1
 e	creaking	unfreeze	entity.creaking.unfreeze	1	1
 e	creeper	death	entity.creeper.death	1	1
-e	creeper	fuse	entity.tnt.primed	1	0.5
 e	creeper	hurt	entity.creeper.hurt	1	1
 e	cushion	death	entity.cushion.break	1	1
 e	cushion	dismount	entity.cushion.get_up	1	1
@@ -477,7 +473,7 @@ e	donkey	breathe	entity.horse.breathe	0.7	1
 e	donkey	death	entity.donkey.death	0.8	1
 e	donkey	eat	entity.horse.eat	1	1
 e	donkey	hurt	entity.donkey.hurt	0.8	1
-e	donkey	jump	entity.horse.jump	0.4	1
+e	donkey	jump	entity.donkey.jump	1	1
 e	donkey	land	entity.horse.land	0.4	1
 e	donkey	mad	entity.donkey.angry	0.8	1
 e	donkey	saddle	entity.horse.saddle	0.5	1
@@ -489,17 +485,20 @@ e	drowned	death.in.water	entity.drowned.death_water	1	1
 e	drowned	hurt	entity.drowned.hurt	1	1
 e	drowned	hurt.in.water	entity.drowned.hurt_water	1	1
 e	drowned	step	entity.drowned.step	1	1
+e	egg	swim	entity.generic.splash	1	1
+e	egg	throw	entity.egg.throw	0.5	0.415
 e	elder_guardian	ambient	entity.guardian.ambient_land	1	1
 e	elder_guardian	ambient.in.water	entity.ender_dragon.ambient	1	1
 e	elder_guardian	death	entity.elder_guardian.death	1	1
 e	elder_guardian	death.in.water	entity.elder_guardian.death	1	1
-e	elder_guardian	flop	entity.guardian.flop	1	1
-e	elder_guardian	hurt	entity.guardian.hurt_land	1	1
+e	elder_guardian	hurt	entity.elder_guardian.hurt	1	1
 e	elder_guardian	hurt.in.water	entity.elder_guardian.hurt	1	1
 e	ender_dragon	death	entity.ender_dragon.death	80	1
 e	ender_dragon	flap	entity.ender_dragon.flap	80	1
 e	ender_dragon	hurt	entity.ender_dragon.hurt	80	1
 e	ender_dragon	mad	entity.ender_dragon.growl	80	1
+e	ender_pearl	swim	entity.generic.splash	1	1
+e	ender_pearl	throw	entity.ender_pearl.throw	0.5	0.415
 e	enderman	ambient	entity.enderman.ambient	1	1
 e	enderman	death	entity.enderman.death	1	1
 e	enderman	hurt	entity.enderman.hurt	1	1
@@ -519,7 +518,10 @@ e	evocation_illager	hurt	entity.evoker.hurt	1	1
 e	evocation_illager	prepare.attack	entity.evoker.prepare_attack	1	1
 e	evocation_illager	prepare.summon	entity.evoker.prepare_summon	1	1
 e	evocation_illager	prepare.wololo	entity.evoker.prepare_wololo	1	1
-e	fishing_hook	splash	entity.player.splash	0.25	1
+e	eye_of_ender_signal	death	entity.ender_eye.death	1	1
+e	eye_of_ender_signal	swim	entity.generic.splash	1	1
+e	eye_of_ender_signal	throw	entity.ender_eye.launch	0.5	0.415
+e	fishing_hook	throw	entity.fishing_bobber.throw	0.5	0.415
 e	fox	ambient	entity.fox.ambient	1	1
 e	fox	attack	entity.fox.bite	1	1
 e	fox	death	entity.fox.death	1	1
@@ -590,6 +592,7 @@ e	husk	ambient	entity.husk.ambient	1	1
 e	husk	death	entity.husk.death	1	1
 e	husk	hurt	entity.husk.hurt	1	1
 e	husk	step	entity.husk.step	0.35	1
+e	ice_bomb	throw	entity.snowball.throw	1	1
 e	iron_golem	death	entity.iron_golem.death	1	0.9
 e	iron_golem	hurt	entity.iron_golem.hurt	1	0.9
 e	iron_golem	irongolem.crack	entity.iron_golem.damage	1	0.9
@@ -599,6 +602,8 @@ e	iron_golem	throw	entity.iron_golem.attack	1	1
 e	item	fizz	entity.generic.burn	0.4	2.2
 e	lightning_bolt	explode	entity.lightning_bolt.impact	1000	0.5
 e	lightning_bolt	thunder	entity.lightning_bolt.thunder	1000	0.8
+e	lingering_potion	land	entity.splash_potion.break	1	1
+e	lingering_potion	swim	entity.generic.splash	1	1
 e	llama	add.chest	entity.horse.armor	1	1
 e	llama	ambient	entity.llama.ambient	0.8	1
 e	llama	armor	entity.llama.swag	0.5	1
@@ -623,15 +628,10 @@ e	mooshroom	eat	entity.mooshroom.eat	1	1
 e	mooshroom	hurt	entity.cow.hurt	1	1
 e	mooshroom	step	entity.cow.step	0.65	1
 e	mule	add.chest	entity.horse.armor	1	1
-e	mule	ambient	entity.donkey.ambient	0.8	1
 e	mule	armor	entity.horse.armor	0.6	1
 e	mule	breathe	entity.horse.breathe	0.7	1
-e	mule	death	entity.donkey.death	0.8	1
 e	mule	eat	entity.horse.eat	1	1
-e	mule	hurt	entity.donkey.hurt	0.8	1
-e	mule	jump	entity.horse.jump	0.4	1
 e	mule	land	entity.horse.land	0.4	1
-e	mule	mad	entity.donkey.angry	0.8	1
 e	mule	saddle	entity.horse.saddle	0.6	1
 e	mule	unsaddle	item.saddle.unequip	0.8	1
 e	nautilus	ambient	entity.nautilus.ambient	3	1
@@ -757,17 +757,19 @@ e	player	elderguardian.curse	entity.elder_guardian.curse	1	1
 e	player	hurt	entity.player.hurt	1	1
 e	player	hurt.in.water	entity.player.hurt	1	1
 e	player	splash	entity.generic.splash	1	1
+e	player	swim	entity.generic.splash	1	1
 e	player	teleport	entity.player.teleport	1	1
-e	player	throw	entity.arrow.shoot	0.5	0.415
+e	player	throw	entity.ender_eye.launch	0.5	0.415
 e	polar_bear	ambient	entity.polar_bear.ambient	1	1
 e	polar_bear	ambient.baby	entity.polar_bear.ambient_baby	1	1
 e	polar_bear	death	entity.polar_bear.death	1	1
 e	polar_bear	hurt	entity.polar_bear.hurt	0.7	1
 e	polar_bear	mob.warning	entity.polar_bear.warning	1.2	1
 e	polar_bear	step	entity.polar_bear.step	0.7	1
-e	pufferfish	flop	entity.cod.flop	1	1
-e	pufferfish	hurt	entity.cod.hurt	1	1
-e	pufferfish	hurt.in.water	entity.cod.hurt	1	1
+e	pufferfish	death	entity.puffer_fish.death	1	1
+e	pufferfish	flop	entity.puffer_fish.flop	1	1
+e	pufferfish	hurt	entity.puffer_fish.hurt	1	1
+e	pufferfish	hurt.in.water	entity.puffer_fish.hurt	1	1
 e	pufferfish	step	entity.tropical_fish.ambient	0.15	1
 e	rabbit	ambient	entity.rabbit.ambient	0.8	1
 e	rabbit	death	entity.rabbit.death	0.8	1
@@ -781,13 +783,12 @@ e	ravager	hurt	entity.ravager.hurt	1	1
 e	ravager	roar	entity.ravager.roar	1	1
 e	ravager	step	entity.ravager.step	1	1
 e	ravager	stun	entity.ravager.stunned	1	1
-e	salmon	flop	entity.cod.flop	1	1
-e	salmon	hurt	entity.cod.hurt	1	1
-e	salmon	hurt.in.water	entity.cod.hurt	1	1
+e	salmon	death	entity.salmon.death	1	1
+e	salmon	flop	entity.salmon.flop	1	1
+e	salmon	hurt	entity.salmon.hurt	1	1
+e	salmon	hurt.in.water	entity.salmon.hurt	1	1
 e	salmon	step	entity.tropical_fish.ambient	0.15	1
 e	sheep	ambient	entity.sheep.ambient	1	1
-e	sheep	death	entity.sheep.ambient	1	1
-e	sheep	hurt	entity.sheep.ambient	1	1
 e	sheep	step	entity.sheep.step	0.4	1
 e	shulker	ambient	entity.shulker.ambient	1	1
 e	shulker	death	entity.shulker.death	1	1
@@ -827,10 +828,15 @@ e	sniffer	step	entity.sniffer.step	1	1
 e	snow_golem	death	entity.snow_golem.death	1	1
 e	snow_golem	hurt	entity.snow_golem.hurt	1	1
 e	snow_golem	shoot	entity.snow_golem.shoot	1	0.415
+e	snowball	swim	entity.generic.splash	1	1
+e	snowball	throw	entity.snowball.throw	0.5	0.415
 e	spider	ambient	entity.spider.ambient	1	1
 e	spider	death	entity.spider.death	1	1
 e	spider	hurt	entity.spider.ambient	1	1
 e	spider	step	entity.spider.step	0.35	1
+e	splash_potion	land	entity.splash_potion.break	1	1
+e	splash_potion	swim	entity.generic.splash	1	1
+e	splash_potion	throw	entity.splash_potion.throw	0.5	0.415
 e	squid	ambient	entity.squid.ambient	0.4	1
 e	squid	death	entity.squid.death	0.4	1
 e	squid	hurt	entity.squid.hurt	0.4	1
@@ -857,8 +863,9 @@ e	sulfur_cube	slime_landing	entity.sulfur_cube.squish	0.8	1
 e	sulfur_cube	squish.big	entity.sulfur_cube.jump	0.8	1
 e	sulfur_cube	squish.small	entity.small_sulfur_cube.jump	0.8	1
 e	tadpole	death	entity.tadpole.death	1	1
-e	tadpole	flop	entity.cod.flop	1	1
+e	tadpole	flop	entity.tadpole.flop	1	1
 e	tadpole	hurt	entity.tadpole.hurt	1	1
+e	tadpole	hurt.in.water	entity.tadpole.hurt	1	1
 e	trader_llama	add.chest	entity.horse.armor	1	1
 e	trader_llama	ambient	entity.llama.ambient	0.8	1
 e	trader_llama	armor	entity.llama.swag	0.5	1
@@ -868,9 +875,10 @@ e	trader_llama	hurt	entity.llama.hurt	0.8	1
 e	trader_llama	mad	entity.llama.angry	0.8	1
 e	trader_llama	shoot	entity.llama.spit	0.8	1
 e	trader_llama	step	entity.llama.step	0.15	1
-e	tropicalfish	flop	entity.cod.flop	1	1
-e	tropicalfish	hurt	entity.cod.hurt	1	1
-e	tropicalfish	hurt.in.water	entity.cod.hurt	1	1
+e	tropicalfish	death	entity.tropical_fish.death	1	1
+e	tropicalfish	flop	entity.tropical_fish.flop	1	1
+e	tropicalfish	hurt	entity.tropical_fish.hurt	1	1
+e	tropicalfish	hurt.in.water	entity.tropical_fish.hurt	1	1
 e	tropicalfish	step	entity.tropical_fish.ambient	0.15	1
 e	turtle	ambient	entity.turtle.ambient_land	1	1
 e	turtle	born	entity.turtle.egg_hatch	1	1
@@ -928,6 +936,7 @@ e	warden	nearby_closer	entity.warden.nearby_closer	5	1
 e	warden	nearby_closest	entity.warden.nearby_closest	5	1
 e	warden	roar	entity.warden.roar	10	1
 e	warden	step	entity.warden.step	10	1
+e	wind_charge_projectile	throw	entity.wind_charge.throw	0.5	0.4165
 e	witch	ambient	entity.witch.ambient	1	1
 e	witch	ambient.in.raid	entity.witch.ambient	3	1
 e	witch	celebrate	entity.witch.celebrate	1	1
@@ -956,6 +965,8 @@ e	wolf	pant	entity.wolf.pant	1	1
 e	wolf	shake	entity.wolf.shake	1	1
 e	wolf	step	entity.wolf.step	1	1
 e	wolf	whine	entity.wolf.whine	1	1
+e	xp_bottle	land	entity.splash_potion.break	1	1
+e	xp_bottle	swim	entity.generic.splash	1	1
 e	xp_orb	fizz	entity.generic.burn	0.4	2.2
 e	zoglin	ambient	entity.zoglin.ambient	1	1
 e	zoglin	angry	entity.zoglin.angry	1	1
@@ -1065,7 +1076,7 @@ b	bamboo_wood	pressure_plate.click_on	block.bamboo_wood_pressure_plate.click_on	
 b	bamboo_wood	trapdoor.close	block.bamboo_wood_trapdoor.close	1	0.95
 b	bamboo_wood	trapdoor.open	block.bamboo_wood_trapdoor.open	1	0.95
 b	bamboo_wood_hanging_sign	break	block.bamboo_wood_hanging_sign.break	1	0.9
-b	bamboo_wood_hanging_sign	hit	block.bamboo_wood_hanging_sign.step	0.7	0.5
+b	bamboo_wood_hanging_sign	hit	block.bamboo_wood_hanging_sign.hit	0.7	0.5
 b	bamboo_wood_hanging_sign	item.use.on	block.bamboo_wood_hanging_sign.step	1	0.8
 b	bamboo_wood_hanging_sign	place	block.bamboo_wood_hanging_sign.place	1	0.9
 b	basalt	break	block.basalt.break	1	0.9
@@ -1130,7 +1141,7 @@ b	cherry_wood	pressure_plate.click_on	block.cherry_wood_pressure_plate.click_on	
 b	cherry_wood	trapdoor.close	block.cherry_wood_trapdoor.close	1	0.95
 b	cherry_wood	trapdoor.open	block.cherry_wood_trapdoor.open	1	0.95
 b	cherry_wood_hanging_sign	break	block.cherry_wood_hanging_sign.break	1	0.9
-b	cherry_wood_hanging_sign	hit	block.cherry_wood_hanging_sign.step	0.7	0.5
+b	cherry_wood_hanging_sign	hit	block.cherry_wood_hanging_sign.hit	0.7	0.5
 b	cherry_wood_hanging_sign	item.use.on	block.cherry_wood_hanging_sign.step	1	0.8
 b	cherry_wood_hanging_sign	place	block.cherry_wood_hanging_sign.place	1	0.9
 b	chiseled_bookshelf	break	block.chiseled_bookshelf.break	1	1
@@ -1153,8 +1164,8 @@ b	comparator	break	block.wood.break	1	0.9
 b	comparator	hit	block.wood.hit	0.23	0.5
 b	comparator	item.use.on	item.axe.strip	1	0.8
 b	comparator	place	block.wood.place	1	0.8
-b	comparator	power.off	block.dispenser.dispense	1	0.55
-b	comparator	power.on	block.dispenser.dispense	1	0.5
+b	comparator	power.off	block.comparator.click	1	0.55
+b	comparator	power.on	block.comparator.click	1	0.5
 b	copper	break	block.copper.break	1	0.9
 b	copper	door.close	block.copper_door.close	1	1
 b	copper	door.open	block.copper_door.open	1	1.05
@@ -1219,6 +1230,7 @@ b	dirt_with_roots	item.use.on	block.hanging_roots.step	1	0.8
 b	dirt_with_roots	place	block.hanging_roots.place	1	0.9
 b	dirt_with_roots	power.off	block.dispenser.dispense	1	0.5
 b	dirt_with_roots	power.on	block.dispenser.dispense	1	0.6
+b	dispenser	block.click.fail	block.dispenser.fail	1	1.2
 b	dried_ghast	ambient	block.dried_ghast.ambient	1	1
 b	dried_ghast	ambient.in.water	block.dried_ghast.ambient_water	1	1
 b	dried_ghast	break	block.dried_ghast.break	0.8	0.96
@@ -1279,7 +1291,7 @@ b	hanging_roots	place	block.hanging_roots.place	1	0.9
 b	hanging_roots	power.off	block.dispenser.dispense	1	0.5
 b	hanging_roots	power.on	block.dispenser.dispense	1	0.6
 b	hanging_sign	break	block.hanging_sign.break	1	0.9
-b	hanging_sign	hit	block.hanging_sign.step	0.7	0.5
+b	hanging_sign	hit	block.hanging_sign.hit	0.7	0.5
 b	hanging_sign	item.use.on	block.hanging_sign.step	1	0.8
 b	hanging_sign	place	block.hanging_sign.place	1	0.9
 b	heavy_core	break	block.heavy_core.break	1	0.8
@@ -1293,8 +1305,8 @@ b	honey_block	place	block.honey_block.place	1	0.9
 b	honey_block	power.off	block.dispenser.dispense	1	0.5
 b	honey_block	power.on	block.dispenser.dispense	1	0.6
 b	iron	break	block.iron.break	1	0.8
-b	iron	button.click_off	ui.button.click	1	0.5
-b	iron	button.click_on	ui.button.click	1	0.6
+b	iron	button.click_off	block.stone_button.click_on	1	0.5
+b	iron	button.click_on	block.stone_button.click_on	1	0.6
 b	iron	door.close	block.iron_door.close	1	0.95
 b	iron	door.open	block.iron_door.open	1	0.95
 b	iron	hit	block.iron.hit	0.3	0.5
@@ -1356,8 +1368,8 @@ b	medium_amethyst_bud	place	block.medium_amethyst_bud.place	1	1
 b	medium_amethyst_bud	power.off	block.dispenser.dispense	1	0.5
 b	medium_amethyst_bud	power.on	block.dispenser.dispense	1	0.6
 b	metal	break	block.stone.break	1	1.15
-b	metal	button.click_off	ui.button.click	1	0.5
-b	metal	button.click_on	ui.button.click	1	0.6
+b	metal	button.click_off	block.stone_button.click_on	1	0.5
+b	metal	button.click_on	block.stone_button.click_on	1	0.6
 b	metal	door.close	block.iron_door.close	1	0.95
 b	metal	door.open	block.iron_door.open	1	0.95
 b	metal	hit	block.stone.hit	0.3	0.75
@@ -1431,7 +1443,7 @@ b	nether_wood	pressure_plate.click_on	block.nether_wood_pressure_plate.click_on	
 b	nether_wood	trapdoor.close	block.nether_wood_trapdoor.close	1	0.95
 b	nether_wood	trapdoor.open	block.nether_wood_trapdoor.open	1	0.95
 b	nether_wood_hanging_sign	break	block.nether_wood_hanging_sign.break	1	0.9
-b	nether_wood_hanging_sign	hit	block.nether_wood_hanging_sign.step	0.7	0.5
+b	nether_wood_hanging_sign	hit	block.nether_wood_hanging_sign.hit	0.7	0.5
 b	nether_wood_hanging_sign	item.use.on	block.nether_wood_hanging_sign.step	1	0.8
 b	nether_wood_hanging_sign	place	block.nether_wood_hanging_sign.place	1	0.9
 b	netherite	break	block.netherite_block.break	1	0.9
@@ -1448,6 +1460,8 @@ b	netherrack	power.off	block.dispenser.dispense	1	0.5
 b	netherrack	power.on	block.dispenser.dispense	1	0.6
 b	normal	break	block.stone.break	1	0.9
 b	normal	brush	item.brush.brushing.generic	1	0.9
+b	normal	button.click_off	block.stone_button.click_on	1	0.5
+b	normal	button.click_on	block.stone_button.click_on	1	0.6
 b	normal	hit	block.stone.hit	0.27	0.5
 b	normal	item.use.on	block.stone.step	1	0.8
 b	normal	place	block.stone.place	1	0.9
@@ -1474,8 +1488,8 @@ b	pointed_dripstone	item.use.on	block.pointed_dripstone.step	1	1
 b	pointed_dripstone	place	block.pointed_dripstone.place	1	1
 b	pointed_dripstone	power.off	block.dispenser.dispense	1	0.5
 b	pointed_dripstone	power.on	block.dispenser.dispense	1	0.6
-b	polished_tuff	break	block.tuff.break	1	0.96
-b	polished_tuff	hit	block.tuff.hit	0.5	0.6
+b	polished_tuff	break	block.polished_tuff.break	1	0.8
+b	polished_tuff	hit	block.polished_tuff.hit	0.3	0.5
 b	polished_tuff	item.use.on	block.tuff.step	1	1.2
 b	polished_tuff	place	block.tuff.place	1	0.96
 b	poplar_leaves	ambient	block.poplar_leaves.ambient	1	1
@@ -1554,10 +1568,9 @@ b	shroomlight	item.use.on	block.shroomlight.step	1	0.8
 b	shroomlight	place	block.shroomlight.place	1	0.9
 b	shroomlight	power.off	block.dispenser.dispense	1	0.5
 b	shroomlight	power.on	block.dispenser.dispense	1	0.6
-b	slime	break	entity.slime.squish	1	0.9
 b	slime	hit	block.slime_block.hit	0.25	0.5
 b	slime	item.use.on	block.slime_block.place	1	0.8
-b	slime	place	entity.slime.squish	1	0.9
+b	slime	place	block.slime_block.place	1	0.9
 b	slime	power.off	block.dispenser.dispense	1	0.5
 b	slime	power.on	block.dispenser.dispense	1	0.6
 b	small_amethyst_bud	break	block.small_amethyst_bud.break	1	1
@@ -1640,14 +1653,14 @@ b	terracotta	ambient	block.sand.idle	1	1
 b	trial_spawner	break	block.trial_spawner.break	1	0.8
 b	trial_spawner	hit	block.trial_spawner.hit	0.38	0.5
 b	trial_spawner	place	block.trial_spawner.place	1	0.8
-b	tuff	break	block.tuff.place	1	0.8
-b	tuff	hit	block.tuff.step	0.3	0.5
+b	tuff	break	block.tuff.break	1	0.8
+b	tuff	hit	block.tuff.hit	0.3	0.5
 b	tuff	item.use.on	block.tuff.step	0.22	0.8
 b	tuff	place	block.tuff.place	1	0.8
 b	tuff	power.off	block.dispenser.dispense	1	0.5
 b	tuff	power.on	block.dispenser.dispense	1	0.6
-b	tuff_bricks	break	block.tuff_bricks.place	1	0.8
-b	tuff_bricks	hit	block.tuff_bricks.step	0.3	0.5
+b	tuff_bricks	break	block.tuff_bricks.break	1	0.8
+b	tuff_bricks	hit	block.tuff_bricks.hit	0.3	0.5
 b	tuff_bricks	item.use.on	block.tuff_bricks.step	0.22	1
 b	tuff_bricks	place	block.tuff_bricks.place	1	0.8
 b	turtle_egg	hit	block.stone.hit	0.25	0.5
@@ -1694,18 +1707,17 @@ b	wood	trapdoor.close	block.wooden_trapdoor.close	1	0.95
 b	wood	trapdoor.open	block.wooden_trapdoor.open	1	0.95
 b	amethyst_block	fall	block.amethyst_block.fall	0.4	1
 b	amethyst_block	jump	block.amethyst_block.step	1	1
-b	amethyst_block	land	block.amethyst_block.step	0.26	1
+b	amethyst_block	land	block.amethyst_block.fall	0.26	1
 b	amethyst_block	step	block.amethyst_block.step	0.22	1
 b	amethyst_cluster	fall	block.amethyst_cluster.fall	1	1
 b	amethyst_cluster	jump	block.amethyst_cluster.step	1	1
-b	amethyst_cluster	land	block.amethyst_cluster.step	1	1
+b	amethyst_cluster	land	block.amethyst_cluster.fall	1	1
 b	amethyst_cluster	step	block.amethyst_cluster.step	1	1
 b	ancient_debris	fall	block.ancient_debris.fall	0.4	1
 b	ancient_debris	jump	block.ancient_debris.step	0.12	1
 b	ancient_debris	land	block.ancient_debris.fall	0.14	1
 b	ancient_debris	step	block.ancient_debris.step	0.17	1
 b	anvil	fall	block.stone.step	0.4	1
-b	anvil	jump	block.stone.step	0.12	1
 b	anvil	land	block.stone.step	0.22	1
 b	anvil	step	block.stone.step	0.6	1
 b	azalea	fall	block.azalea.fall	0.4	1
@@ -1714,15 +1726,14 @@ b	azalea	land	block.azalea.fall	0.14	1
 b	azalea	step	block.azalea.step	0.17	1
 b	azalea_leaves	fall	block.azalea_leaves.fall	0.4	1
 b	azalea_leaves	jump	block.azalea_leaves.step	0.12	1
-b	azalea_leaves	land	block.azalea_leaves.step	0.22	1
+b	azalea_leaves	land	block.azalea_leaves.fall	0.22	1
 b	azalea_leaves	step	block.azalea_leaves.step	0.3	1
 b	bamboo	fall	block.bamboo.fall	0.4	1
 b	bamboo	jump	block.wood.step	0.15	1
-b	bamboo	land	block.bamboo.fall	0.2	1
 b	bamboo	step	block.bamboo.step	0.3	1
 b	bamboo_wood	fall	block.bamboo_wood.fall	0.4	1
 b	bamboo_wood	jump	block.bamboo_wood.step	0.12	1
-b	bamboo_wood	land	block.bamboo_wood.step	0.18	1
+b	bamboo_wood	land	block.bamboo_wood.fall	0.18	1
 b	bamboo_wood	step	block.bamboo_wood.step	0.2	1
 b	bamboo_wood_hanging_sign	fall	block.bamboo_wood_hanging_sign.step	0.4	1
 b	bamboo_wood_hanging_sign	jump	block.bamboo_wood_hanging_sign.step	0.12	1
@@ -1742,11 +1753,11 @@ b	bone_block	land	block.bone_block.fall	0.18	1
 b	bone_block	step	block.bone_block.step	0.22	1
 b	calcite	fall	block.calcite.fall	1	1
 b	calcite	jump	block.calcite.step	1	1
-b	calcite	land	block.calcite.step	1	1
+b	calcite	land	block.calcite.fall	1	1
 b	calcite	step	block.calcite.step	1	1
 b	candle	fall	block.candle.step	1	1
 b	candle	jump	block.candle.step	1	1
-b	candle	land	block.candle.step	1	1
+b	candle	land	block.candle.fall	1	1
 b	candle	step	block.candle.step	1	1
 b	cave_vines	fall	block.cave_vines.fall	0.4	1
 b	cave_vines	jump	block.cave_vines.step	0.12	1
@@ -1758,11 +1769,11 @@ b	chain	land	block.chain.fall	0.22	1
 b	chain	step	block.chain.step	0.3	1
 b	cherry_leaves	fall	block.cherry_leaves.fall	0.4	1
 b	cherry_leaves	jump	block.cherry_leaves.step	0.12	1
-b	cherry_leaves	land	block.cherry_leaves.step	0.18	1
+b	cherry_leaves	land	block.cherry_leaves.fall	0.18	1
 b	cherry_leaves	step	block.cherry_leaves.step	0.2	1
 b	cherry_wood	fall	block.cherry_wood.fall	0.4	1
 b	cherry_wood	jump	block.cherry_wood.step	0.12	1
-b	cherry_wood	land	block.cherry_wood.step	0.18	1
+b	cherry_wood	land	block.cherry_wood.fall	0.18	1
 b	cherry_wood	step	block.cherry_wood.step	0.2	1
 b	cherry_wood_hanging_sign	fall	block.cherry_wood_hanging_sign.step	0.4	1
 b	cherry_wood_hanging_sign	jump	block.cherry_wood_hanging_sign.step	0.12	1
@@ -1770,12 +1781,10 @@ b	cherry_wood_hanging_sign	land	block.cherry_wood_hanging_sign.step	0.18	1
 b	cherry_wood_hanging_sign	step	block.cherry_wood_hanging_sign.step	0.2	1
 b	chiseled_bookshelf	fall	block.chiseled_bookshelf.step	0.4	1
 b	chiseled_bookshelf	jump	block.chiseled_bookshelf.step	0.12	1
-b	chiseled_bookshelf	land	block.chiseled_bookshelf.step	0.18	1
+b	chiseled_bookshelf	land	block.chiseled_bookshelf.fall	0.18	1
 b	chiseled_bookshelf	step	block.chiseled_bookshelf.step	0.2	1
 b	cinnabar	fall	block.cinnabar.fall	1	0.75
 b	cinnabar	hit	block.cinnabar.hit	0.5	0.5
-b	cinnabar	jump	block.cinnabar.step	0.4	1
-b	cinnabar	land	block.cinnabar.step	0.4	1
 b	cinnabar	step	block.cinnabar.step	0.3	1
 b	cloth	fall	block.wool.fall	0.4	1
 b	cloth	jump	block.wool.step	0.12	1
@@ -1783,29 +1792,27 @@ b	cloth	land	block.wool.fall	0.18	1
 b	cloth	step	block.wool.step	0.3	1
 b	copper	fall	block.copper.fall	0.4	1
 b	copper	jump	block.copper.step	0.12	1
-b	copper	land	block.copper.step	0.22	1
+b	copper	land	block.copper.fall	0.22	1
 b	copper	step	block.copper.step	0.3	1
 b	copper_bulb	fall	block.copper_bulb.step	1	1
 b	copper_bulb	jump	block.copper_bulb.step	0.12	1.1
-b	copper_bulb	land	block.copper_bulb.step	1	1
+b	copper_bulb	land	block.copper_bulb.fall	1	1
 b	copper_bulb	step	block.copper_bulb.step	1	1
 b	copper_golem_statue	fall	block.copper_golem_statue.fall	1	1
 b	copper_golem_statue	step	block.copper_golem_statue.step	1	1
 b	copper_grate	fall	block.copper_grate.step	1	1
 b	copper_grate	jump	block.copper_grate.step	0.12	1.1
-b	copper_grate	land	block.copper_grate.step	1	1
+b	copper_grate	land	block.copper_grate.fall	1	1
 b	copper_grate	step	block.copper_grate.step	0.2	1
 b	coral	fall	block.coral_block.fall	0.4	1
 b	coral	jump	block.coral_block.step	0.12	1
 b	coral	land	block.coral_block.fall	0.14	1
 b	coral	step	block.coral_block.step	0.15	1
 b	creaking_heart	fall	block.creaking_heart.fall	0.5	0.75
-b	creaking_heart	jump	block.creaking_heart.step	0.12	1.1
-b	creaking_heart	land	block.creaking_heart.step	0.4	1
 b	creaking_heart	step	block.creaking_heart.step	0.15	1
 b	decorated_pot	fall	block.decorated_pot.step	1	1
 b	decorated_pot	jump	block.decorated_pot.step	1	1
-b	decorated_pot	land	block.decorated_pot.step	1	1
+b	decorated_pot	land	block.decorated_pot.fall	1	1
 b	decorated_pot	step	block.decorated_pot.step	1	1
 b	deepslate	fall	block.deepslate.fall	0.4	1
 b	deepslate	jump	block.deepslate.step	0.12	1
@@ -1820,8 +1827,6 @@ b	dirt_with_roots	jump	block.hanging_roots.step	0.12	1
 b	dirt_with_roots	land	block.hanging_roots.fall	0.14	1
 b	dirt_with_roots	step	block.hanging_roots.step	0.17	1
 b	dried_ghast	fall	block.dried_ghast.fall	0.4	0.9
-b	dried_ghast	jump	block.dried_ghast.step	0.12	1.2
-b	dried_ghast	land	block.dried_ghast.step	1	1
 b	dried_ghast	step	block.dried_ghast.step	0.12	1.2
 b	dripstone_block	fall	block.dripstone_block.fall	0.4	1
 b	dripstone_block	jump	block.dripstone_block.step	0.12	1
@@ -1829,11 +1834,11 @@ b	dripstone_block	land	block.dripstone_block.fall	0.14	1
 b	dripstone_block	step	block.dripstone_block.step	0.17	1
 b	frog_spawn	fall	block.frogspawn.step	0.3	1.3
 b	frog_spawn	jump	block.frogspawn.step	0.12	1
-b	frog_spawn	land	block.frogspawn.step	0.14	1
+b	frog_spawn	land	block.frogspawn.fall	0.14	1
 b	frog_spawn	step	block.frogspawn.step	0.3	1
 b	froglight	fall	block.froglight.step	0.4	1
 b	froglight	jump	block.froglight.step	0.12	1
-b	froglight	land	block.froglight.step	0.14	1
+b	froglight	land	block.froglight.fall	0.14	1
 b	froglight	step	block.froglight.step	0.17	1
 b	fungus	fall	block.fungus.break	0.4	1
 b	fungus	jump	block.fungus.break	0.12	1
@@ -1864,7 +1869,7 @@ b	hanging_sign	land	block.hanging_sign.step	0.18	1
 b	hanging_sign	step	block.hanging_sign.step	0.2	1
 b	heavy_core	fall	block.heavy_core.step	1	1
 b	heavy_core	jump	block.heavy_core.step	0.12	1.1
-b	heavy_core	land	block.heavy_core.step	1	1
+b	heavy_core	land	block.heavy_core.fall	1	1
 b	heavy_core	step	block.heavy_core.step	1	1
 b	honey_block	fall	block.honey_block.fall	0.4	1
 b	honey_block	jump	block.honey_block.step	0.12	1
@@ -1872,39 +1877,28 @@ b	honey_block	land	block.honey_block.fall	0.14	1
 b	honey_block	step	block.honey_block.step	0.15	1
 b	iron	fall	block.iron.step	1	1
 b	iron	jump	block.iron.step	0.12	1.1
-b	iron	land	block.iron.step	0.4	1
+b	iron	land	block.iron.fall	0.4	1
 b	iron	step	block.iron.step	0.2	1
 b	ladder	fall	block.ladder.fall	0.4	1
 b	ladder	step	block.ladder.step	0.3	1
 b	lantern	fall	block.lantern.fall	0.4	1
-b	lantern	land	block.lantern.fall	0.2	1
 b	lantern	step	block.lantern.step	0.3	1
 b	large_amethyst_bud	fall	block.amethyst_cluster.fall	1	1
-b	large_amethyst_bud	jump	block.amethyst_cluster.step	1	1
-b	large_amethyst_bud	land	block.amethyst_cluster.step	1	1
 b	large_amethyst_bud	step	block.amethyst_cluster.step	1	1
-b	leaf_litter	jump	block.leaf_litter.step	0.12	1
-b	leaf_litter	land	block.leaf_litter.step	0.22	1
 b	leaf_litter	step	block.leaf_litter.step	0.15	1
 b	lodestone	fall	block.stone.fall	0.4	1
 b	lodestone	jump	block.stone.step	0.12	1
 b	lodestone	land	block.stone.fall	0.22	1
 b	lodestone	step	block.stone.step	0.3	1
 b	mangrove_roots	fall	block.mangrove_roots.fall	0.4	1
-b	mangrove_roots	jump	block.mangrove_roots.step	0.1	1
-b	mangrove_roots	land	block.mangrove_roots.fall	0.1	1
 b	mangrove_roots	step	block.mangrove_roots.step	0.1	1
 b	medium_amethyst_bud	fall	block.amethyst_cluster.fall	1	1
-b	medium_amethyst_bud	jump	block.amethyst_cluster.step	1	1
-b	medium_amethyst_bud	land	block.amethyst_cluster.step	1	1
 b	medium_amethyst_bud	step	block.amethyst_cluster.step	1	1
 b	metal	fall	block.stone.fall	0.4	1.5
 b	metal	jump	block.stone.step	0.12	1.5
 b	metal	land	block.stone.fall	0.22	1.5
 b	metal	step	block.stone.step	0.35	1.5
 b	mob_spawner	fall	block.spawner.step	1	1
-b	mob_spawner	jump	block.spawner.step	0.12	1.1
-b	mob_spawner	land	block.spawner.step	1	1
 b	mob_spawner	step	block.spawner.step	0.2	1
 b	moss_block	fall	block.moss.fall	1	1
 b	moss_block	jump	block.moss.step	1	1
@@ -1915,16 +1909,10 @@ b	moss_carpet	jump	block.moss.step	0.9	1.1
 b	moss_carpet	land	block.moss.fall	0.5	1.1
 b	moss_carpet	step	block.moss.step	0.2	1.1
 b	mud	fall	block.mud.fall	0.4	1
-b	mud	jump	block.mud.step	0.1	1
-b	mud	land	block.mud.fall	0.1	1
 b	mud	step	block.mud.step	0.1	1
 b	mud_bricks	fall	block.mud_bricks.fall	0.4	1
-b	mud_bricks	jump	block.mud_bricks.step	0.05	1
-b	mud_bricks	land	block.mud_bricks.fall	0.05	1
 b	mud_bricks	step	block.mud_bricks.step	0.05	1
 b	muddy_mangrove_roots	fall	block.muddy_mangrove_roots.fall	0.4	1
-b	muddy_mangrove_roots	jump	block.muddy_mangrove_roots.step	0.05	1
-b	muddy_mangrove_roots	land	block.muddy_mangrove_roots.fall	0.05	1
 b	muddy_mangrove_roots	step	block.muddy_mangrove_roots.step	0.05	1
 b	nether_brick	fall	block.nether_bricks.fall	0.4	1
 b	nether_brick	jump	block.bone_block.step	0.12	1
@@ -1944,7 +1932,7 @@ b	nether_wart	land	block.wart_block.fall	0.14	1
 b	nether_wart	step	block.wart_block.step	0.17	1
 b	nether_wood	fall	block.nether_wood.fall	0.4	1
 b	nether_wood	jump	block.nether_wood.step	0.12	1
-b	nether_wood	land	block.nether_wood.step	0.18	1
+b	nether_wood	land	block.nether_wood.fall	0.18	1
 b	nether_wood	step	block.nether_wood.step	0.3	1
 b	nether_wood_hanging_sign	fall	block.nether_wood_hanging_sign.step	0.4	1
 b	nether_wood_hanging_sign	jump	block.nether_wood_hanging_sign.step	0.12	1
@@ -1967,20 +1955,16 @@ b	nylium	jump	block.nylium.step	0.12	1
 b	nylium	land	block.nylium.fall	0.14	1
 b	nylium	step	block.nylium.step	0.15	1
 b	packed_mud	fall	block.packed_mud.fall	0.4	1
-b	packed_mud	jump	block.packed_mud.step	0.05	1
-b	packed_mud	land	block.packed_mud.fall	0.05	1
 b	packed_mud	step	block.packed_mud.step	0.05	1
 b	pink_petals	fall	block.pink_petals.fall	0.4	1
 b	pink_petals	jump	block.pink_petals.step	0.12	1
-b	pink_petals	land	block.pink_petals.step	0.18	1
+b	pink_petals	land	block.pink_petals.fall	0.18	1
 b	pink_petals	step	block.pink_petals.step	0.2	1
 b	pointed_dripstone	fall	block.pointed_dripstone.fall	0.4	1
 b	pointed_dripstone	jump	block.pointed_dripstone.step	0.12	1
 b	pointed_dripstone	land	block.pointed_dripstone.land	0.14	1
 b	pointed_dripstone	step	block.pointed_dripstone.step	0.17	1
 b	polished_tuff	fall	block.tuff.fall	1.2	1.2
-b	polished_tuff	jump	block.tuff.step	0.12	1.2
-b	polished_tuff	land	block.tuff.step	0.4	1.2
 b	polished_tuff	step	block.tuff.step	0.3	1.2
 b	poplar_leaves	fall	block.poplar_leaves.fall	1	0.75
 b	poplar_leaves	jump	block.grass.step	0.4	1
@@ -1988,20 +1972,14 @@ b	poplar_leaves	land	block.grass.fall	0.4	1
 b	poplar_leaves	step	block.poplar_leaves.step	0.3	1
 b	potent_sulfur	fall	block.potent_sulfur.fall	1	0.75
 b	potent_sulfur	hit	block.potent_sulfur.hit	0.3	0.5
-b	potent_sulfur	jump	block.potent_sulfur.step	0.4	1
-b	potent_sulfur	land	block.potent_sulfur.step	0.4	1
 b	potent_sulfur	step	block.potent_sulfur.step	0.3	1
 b	powder_snow	fall	block.powder_snow.fall	0.4	1
 b	powder_snow	jump	block.powder_snow.step	0.12	1
-b	powder_snow	land	block.powder_snow.step	0.22	1
+b	powder_snow	land	block.powder_snow.fall	0.22	1
 b	powder_snow	step	block.powder_snow.step	0.3	1
 b	resin	fall	block.resin.fall	0.5	0.75
-b	resin	jump	block.resin.step	0.12	1.1
-b	resin	land	block.resin.step	0.4	1
 b	resin	step	block.resin.step	0.15	1
 b	resin_brick	fall	block.resin_bricks.fall	0.5	0.75
-b	resin_brick	jump	block.resin_bricks.step	0.12	1.1
-b	resin_brick	land	block.resin_bricks.step	0.4	1
 b	resin_brick	step	block.resin_bricks.step	0.15	1
 b	roots	fall	block.roots.fall	0.4	1
 b	roots	jump	block.roots.step	0.12	1
@@ -2013,15 +1991,14 @@ b	sand	land	block.sand.fall	0.14	1
 b	sand	step	block.sand.step	0.15	1
 b	scaffolding	fall	block.scaffolding.fall	0.4	1
 b	scaffolding	jump	block.wood.step	0.15	1
-b	scaffolding	land	block.scaffolding.fall	0.2	1
 b	scaffolding	step	block.scaffolding.step	0.3	1
 b	sculk	fall	block.sculk.step	0.4	1
 b	sculk	jump	block.sculk.step	0.12	1
-b	sculk	land	block.sculk.step	0.14	1
+b	sculk	land	block.sculk.fall	0.14	1
 b	sculk	step	block.sculk.step	0.17	1
 b	sculk_catalyst	fall	block.sculk_catalyst.step	0.4	1
 b	sculk_catalyst	jump	block.sculk_catalyst.step	0.12	1
-b	sculk_catalyst	land	block.sculk_catalyst.step	0.14	1
+b	sculk_catalyst	land	block.sculk_catalyst.fall	0.14	1
 b	sculk_catalyst	step	block.sculk_catalyst.step	0.17	1
 b	sculk_sensor	fall	block.sculk_sensor.fall	0.4	1
 b	sculk_sensor	jump	block.sculk_sensor.step	0.12	1
@@ -2029,14 +2006,13 @@ b	sculk_sensor	land	block.sculk_sensor.fall	0.14	1
 b	sculk_sensor	step	block.sculk_sensor.step	0.17	1
 b	sculk_shrieker	fall	block.sculk_shrieker.step	0.4	1
 b	sculk_shrieker	jump	block.sculk_shrieker.step	0.12	1
-b	sculk_shrieker	land	block.sculk_shrieker.step	0.14	1
+b	sculk_shrieker	land	block.sculk_shrieker.fall	0.14	1
 b	sculk_shrieker	step	block.sculk_shrieker.step	0.17	1
 b	sculk_vein	fall	block.sculk_vein.step	0.4	1
 b	sculk_vein	jump	block.sculk_vein.step	0.12	1
-b	sculk_vein	land	block.sculk_vein.step	0.14	1
+b	sculk_vein	land	block.sculk_vein.fall	0.14	1
 b	sculk_vein	step	block.sculk_vein.step	0.17	1
 b	shelf_mushroom	fall	block.shelf_mushroom.fall	1	0.75
-b	shelf_mushroom	jump	block.shelf_mushroom.fall	0.4	1
 b	shelf_mushroom	land	block.shelf_mushroom.fall	0.4	1
 b	shelf_mushroom	step	block.shelf_mushroom.step	0.3	1
 b	shroomlight	fall	block.shroomlight.fall	0.4	1
@@ -2048,8 +2024,6 @@ b	slime	jump	block.slime_block.step	0.12	1
 b	slime	land	block.slime_block.fall	0.22	1
 b	slime	step	block.slime_block.step	0.3	1
 b	small_amethyst_bud	fall	block.amethyst_cluster.fall	1	1
-b	small_amethyst_bud	jump	block.amethyst_cluster.step	1	1
-b	small_amethyst_bud	land	block.amethyst_cluster.step	1	1
 b	small_amethyst_bud	step	block.amethyst_cluster.step	1	1
 b	snow	fall	block.snow.fall	0.4	1
 b	snow	jump	block.snow.step	0.12	1
@@ -2065,7 +2039,7 @@ b	soul_soil	land	block.soul_soil.fall	0.14	1
 b	soul_soil	step	block.soul_soil.step	0.16	1
 b	sponge	fall	block.sponge.step	1	1
 b	sponge	jump	block.sponge.step	0.12	1.1
-b	sponge	land	block.sponge.step	0.4	1
+b	sponge	land	block.sponge.fall	0.4	1
 b	sponge	step	block.sponge.step	0.2	1
 b	spore_blossom	fall	block.spore_blossom.fall	0.4	1
 b	spore_blossom	jump	block.spore_blossom.step	0.12	1
@@ -2085,25 +2059,20 @@ b	straw_bed	land	block.grass.fall	0.4	1
 b	straw_bed	step	block.straw_bed.step	0.3	1
 b	sulfur	fall	block.sulfur.fall	1	0.75
 b	sulfur	hit	block.sulfur.hit	0.3	0.5
-b	sulfur	jump	block.sulfur.step	0.4	1
-b	sulfur	land	block.sulfur.step	0.4	1
 b	sulfur	step	block.sulfur.step	0.3	1
 b	sulfur_spike	fall	block.sulfur_spike.fall	1	0.75
 b	sulfur_spike	hit	block.sulfur_spike.hit	0.5	0.5
-b	sulfur_spike	jump	block.sulfur_spike.step	0.4	1
 b	sulfur_spike	land	block.sulfur_spike.land	1	1
 b	sulfur_spike	step	block.sulfur_spike.step	0.3	1
 b	suspicious_gravel	fall	block.suspicious_gravel.step	0.4	1
 b	suspicious_gravel	jump	block.suspicious_gravel.step	0.12	1
-b	suspicious_gravel	land	block.suspicious_gravel.step	0.18	1
+b	suspicious_gravel	land	block.suspicious_gravel.fall	0.18	1
 b	suspicious_gravel	step	block.suspicious_gravel.step	0.2	1
 b	suspicious_sand	fall	block.suspicious_sand.step	0.4	1
 b	suspicious_sand	jump	block.suspicious_sand.step	0.12	1
-b	suspicious_sand	land	block.suspicious_sand.step	0.18	1
+b	suspicious_sand	land	block.suspicious_sand.fall	0.18	1
 b	suspicious_sand	step	block.suspicious_sand.step	0.2	1
 b	trial_spawner	fall	block.trial_spawner.step	0.4	1
-b	trial_spawner	jump	block.trial_spawner.step	0.12	1
-b	trial_spawner	land	block.trial_spawner.step	0.2	1
 b	trial_spawner	step	block.trial_spawner.step	0.15	1
 b	tuff	fall	block.tuff.step	1	1
 b	tuff	jump	block.tuff.step	0.12	1.1
@@ -2118,8 +2087,6 @@ b	turtle_egg	jump	block.stone.step	0.15	0.9
 b	turtle_egg	land	entity.zombie.destroy_egg	0.2	0.9
 b	turtle_egg	step	block.stone.step	0.3	0.9
 b	vault	fall	block.vault.step	0.4	1
-b	vault	jump	block.vault.step	0.12	1
-b	vault	land	block.vault.step	0.2	1
 b	vault	step	block.vault.step	0.15	1
 b	vines	fall	block.vine.fall	0.4	1
 b	vines	jump	block.vine.step	0.12	1
@@ -2127,14 +2094,14 @@ b	vines	land	block.vine.fall	0.22	1
 b	vines	step	block.vine.step	0.3	1
 b	web	fall	block.cobweb.step	1	1
 b	web	jump	block.cobweb.step	0.12	1.1
-b	web	land	block.cobweb.step	1	1
+b	web	land	block.cobweb.fall	1	1
 b	web	step	block.cobweb.step	1	1
 b	weeping_vines	jump	block.weeping_vines.step	0.12	1
 b	weeping_vines	land	block.weeping_vines.fall	0.22	1
 b	weeping_vines	step	block.weeping_vines.step	0.3	1
 b	wet_sponge	fall	block.wet_sponge.step	1	1
 b	wet_sponge	jump	block.wet_sponge.step	0.12	1.1
-b	wet_sponge	land	block.wet_sponge.step	0.4	1
+b	wet_sponge	land	block.wet_sponge.fall	0.4	1
 b	wet_sponge	step	block.wet_sponge.step	0.2	1
 b	wood	fall	block.wood.fall	0.4	1
 b	wood	jump	block.wood.step	0.12	1
@@ -2253,7 +2220,7 @@ t	blue_concrete_powder	sand
 t	blue_concrete_slab	stone
 t	blue_concrete_stairs	stone
 t	blue_glazed_terracotta	stone
-t	blue_ice	glass
+t	blue_ice	blue_ice
 t	blue_orchid	grass
 t	blue_shulker_box	stone
 t	blue_stained_glass	glass
@@ -2274,6 +2241,7 @@ t	brewing_stand	stone
 t	brick_double_slab	stone
 t	brick_slab	stone
 t	brick_wall	stone
+t	brittle_ice	brittle_ice
 t	brown_candle	candle
 t	brown_candle_cake	cloth
 t	brown_carpet	cloth
@@ -2303,6 +2271,11 @@ t	cactus	cloth
 t	cactus_flower	cactus_flower
 t	cake	cloth
 t	calcite	calcite
+t	calcite_double_slab	calcite
+t	calcite_pillar	calcite
+t	calcite_slab	calcite
+t	calcite_stairs	calcite
+t	calcite_wall	calcite
 t	calibrated_sculk_sensor	sculk_sensor
 t	campfire	wood
 t	candle	candle
@@ -2341,11 +2314,13 @@ t	chiseled_cinnabar	cinnabar
 t	chiseled_copper	copper
 t	chiseled_deepslate	deepslate_bricks
 t	chiseled_nether_bricks	nether_brick
+t	chiseled_packed_ice	packed_ice
 t	chiseled_polished_blackstone	stone
 t	chiseled_quartz_block	stone
 t	chiseled_red_sandstone	stone
 t	chiseled_resin_bricks	resin_brick
 t	chiseled_sandstone	stone
+t	chiseled_soulshale	chiseled_soulshale
 t	chiseled_stone_bricks	stone
 t	chiseled_sulfur	sulfur
 t	chiseled_tuff	tuff
@@ -2537,7 +2512,7 @@ t	diorite_stairs	stone
 t	diorite_wall	stone
 t	dirt	gravel
 t	dirt_with_roots	dirt_with_roots
-t	dispenser	stone
+t	dispenser	dispenser
 t	double_cut_copper_slab	copper
 t	double_plant	grass
 t	double_stone_slab	stone
@@ -2550,7 +2525,7 @@ t	dragon_head	stone
 t	dried_ghast	dried_ghast
 t	dried_kelp_block	grass
 t	dripstone_block	dripstone_block
-t	dropper	stone
+t	dropper	dispenser
 t	emerald_block	metal
 t	emerald_ore	stone
 t	end_brick_stairs	stone
@@ -2591,7 +2566,7 @@ t	fletching_table	wood
 t	flowering_azalea	azalea
 t	frame	itemframe
 t	frog_spawn	frog_spawn
-t	frosted_ice	glass
+t	frosted_ice	frosted_ice
 t	furnace	stone
 t	gilded_blackstone	stone
 t	glass	glass
@@ -2659,7 +2634,9 @@ t	horn_coral	stone
 t	horn_coral_block	stone
 t	horn_coral_fan	stone
 t	horn_coral_wall_fan	stone
-t	ice	glass
+t	ice	ice
+t	ice_crystal	ice_crystal
+t	icicle	icicle
 t	infested_chiseled_stone_bricks	stone
 t	infested_cobblestone	stone
 t	infested_cracked_stone_bricks	stone
@@ -2849,7 +2826,7 @@ t	muddy_mangrove_roots	muddy_mangrove_roots
 t	mushroom_stem	wood
 t	mycelium	grass
 t	nether_brick	nether_brick
-t	nether_brick_double_slab	stone
+t	nether_brick_double_slab	nether_brick
 t	nether_brick_fence	nether_brick
 t	nether_brick_slab	nether_brick
 t	nether_brick_stairs	nether_brick
@@ -2916,7 +2893,12 @@ t	oxidized_cut_copper_slab	copper
 t	oxidized_cut_copper_stairs	copper
 t	oxidized_double_cut_copper_slab	copper
 t	oxidized_lightning_rod	copper
-t	packed_ice	glass
+t	packed_ice	packed_ice
+t	packed_ice_brick_double_slab	packed_ice
+t	packed_ice_brick_slab	packed_ice
+t	packed_ice_brick_stairs	packed_ice
+t	packed_ice_brick_wall	packed_ice
+t	packed_ice_bricks	packed_ice
 t	packed_mud	packed_mud
 t	pale_hanging_moss	pale_hanging_moss
 t	pale_moss_block	moss_block
@@ -2987,6 +2969,16 @@ t	polished_blackstone_pressure_plate	stone
 t	polished_blackstone_slab	stone
 t	polished_blackstone_stairs	stone
 t	polished_blackstone_wall	stone
+t	polished_calcite	calcite
+t	polished_calcite_brick_double_slab	calcite
+t	polished_calcite_brick_slab	calcite
+t	polished_calcite_brick_stairs	calcite
+t	polished_calcite_brick_wall	calcite
+t	polished_calcite_bricks	calcite
+t	polished_calcite_double_slab	calcite
+t	polished_calcite_slab	calcite
+t	polished_calcite_stairs	calcite
+t	polished_calcite_wall	calcite
 t	polished_cinnabar	cinnabar
 t	polished_cinnabar_double_slab	cinnabar
 t	polished_cinnabar_slab	cinnabar
@@ -3094,7 +3086,7 @@ t	red_glazed_terracotta	stone
 t	red_mushroom	grass
 t	red_mushroom_block	wood
 t	red_nether_brick	nether_brick
-t	red_nether_brick_double_slab	stone
+t	red_nether_brick_double_slab	nether_brick
 t	red_nether_brick_slab	nether_brick
 t	red_nether_brick_stairs	nether_brick
 t	red_nether_brick_wall	nether_brick
@@ -3176,6 +3168,11 @@ t	smooth_stone_double_slab	stone
 t	smooth_stone_slab	stone
 t	sniffer_egg	metal
 t	snow	snow
+t	snow_brick_double_slab	snow
+t	snow_brick_slab	snow
+t	snow_brick_stairs	snow
+t	snow_brick_wall	snow
+t	snow_bricks	snow
 t	snow_layer	snow
 t	soul_campfire	wood
 t	soul_fire	stone
@@ -3276,6 +3273,7 @@ t	torchflower_crop	grass
 t	trapdoor	wood
 t	trapped_chest	wood
 t	trial_spawner	trial_spawner
+t	tripwire_hook	tripwire_hook
 t	tube_coral	stone
 t	tube_coral_block	stone
 t	tube_coral_fan	stone
@@ -3872,83 +3870,141 @@ p	item.wooden_spear.attack_hit	item.spear_wood.hit
 p	item.wooden_spear.attack_miss	item.spear_wood.attack
 p	item.wooden_spear.hit	item.spear_wood.hit
 p	item.wooden_spear.use	item.spear_wood.use
+p	jump.amethyst_block	block.amethyst_block.step
+p	jump.amethyst_cluster	block.amethyst_cluster.step
 p	jump.ancient_debris	block.ancient_debris.step
 p	jump.azalea	block.azalea.step
+p	jump.azalea_leaves	block.azalea_leaves.step
+p	jump.bamboo_wood	block.bamboo_wood.step
 p	jump.basalt	block.basalt.step
 p	jump.big_dripleaf	block.big_dripleaf.step
 p	jump.bone_block	block.bone_block.step
+p	jump.calcite	block.calcite.step
+p	jump.candle	block.candle.step
 p	jump.cave_vines	block.cave_vines.step
 p	jump.chain	block.chain.step
+p	jump.cherry_leaves	block.cherry_leaves.step
+p	jump.cherry_wood	block.cherry_wood.step
+p	jump.chiseled_bookshelf	block.chiseled_bookshelf.step
 p	jump.cloth	block.wool.step
+p	jump.copper	block.copper.step
+p	jump.copper_bulb	block.copper_bulb.step
+p	jump.copper_grate	block.copper_grate.step
 p	jump.coral	block.coral_block.step
+p	jump.decorated_pot	block.decorated_pot.step
 p	jump.deepslate	block.deepslate.step
 p	jump.deepslate_bricks	block.deepslate_bricks.step
 p	jump.dirt_with_roots	block.rooted_dirt.step
 p	jump.dripstone_block	block.dripstone_block.step
+p	jump.frog_spawn	block.frogspawn.step
+p	jump.froglight	block.froglight.step
 p	jump.grass	block.grass.step
 p	jump.gravel	block.gravel.step
 p	jump.hanging_roots	block.hanging_roots.step
+p	jump.heavy_core	block.heavy_core.step
 p	jump.honey_block	block.honey_block.step
+p	jump.iron	block.iron.step
 p	jump.moss	block.moss.step
 p	jump.nether_brick	block.nether_bricks.step
 p	jump.nether_gold_ore	block.nether_gold_ore.step
 p	jump.nether_sprouts	block.nether_sprouts.step
 p	jump.nether_wart	block.wart_block.step
+p	jump.nether_wood	block.nether_wood.step
 p	jump.netherite	block.netherite_block.step
 p	jump.netherrack	block.netherrack.step
 p	jump.nylium	block.nylium.step
+p	jump.pink_petals	block.pink_petals.step
 p	jump.pointed_dripstone	block.pointed_dripstone.step
+p	jump.powder_snow	block.powder_snow.step
 p	jump.roots	block.roots.step
 p	jump.sand	block.sand.step
+p	jump.sculk	block.sculk.step
+p	jump.sculk_catalyst	block.sculk_catalyst.step
 p	jump.sculk_sensor	block.sculk_sensor.step
+p	jump.sculk_shrieker	block.sculk_shrieker.step
+p	jump.sculk_vein	block.sculk_vein.step
 p	jump.shroomlight	block.shroomlight.step
 p	jump.slime	block.slime_block.step
 p	jump.snow	block.snow.step
 p	jump.soul_sand	block.soul_sand.step
 p	jump.soul_soil	block.soul_soil.step
+p	jump.sponge	block.sponge.step
 p	jump.spore_blossom	block.spore_blossom.step
 p	jump.stem	block.stem.step
 p	jump.stone	block.stone.step
+p	jump.suspicious_gravel	block.suspicious_gravel.step
+p	jump.suspicious_sand	block.suspicious_sand.step
 p	jump.vines	block.vine.step
+p	jump.web	block.cobweb.step
+p	jump.wet_sponge	block.wet_sponge.step
 p	jump.wood	block.wood.step
+p	land.amethyst_block	block.amethyst_block.fall
+p	land.amethyst_cluster	block.amethyst_cluster.fall
 p	land.ancient_debris	block.ancient_debris.fall
 p	land.azalea	block.azalea.fall
+p	land.azalea_leaves	block.azalea_leaves.fall
+p	land.bamboo_wood	block.bamboo_wood.fall
 p	land.basalt	block.basalt.fall
 p	land.big_dripleaf	block.big_dripleaf.fall
 p	land.bone_block	block.bone_block.fall
+p	land.calcite	block.calcite.fall
+p	land.candle	block.candle.fall
 p	land.cave_vines	block.cave_vines.fall
 p	land.chain	block.chain.fall
+p	land.cherry_leaves	block.cherry_leaves.fall
+p	land.cherry_wood	block.cherry_wood.fall
+p	land.chiseled_bookshelf	block.chiseled_bookshelf.fall
 p	land.cloth	block.wool.fall
+p	land.copper	block.copper.fall
+p	land.copper_bulb	block.copper_bulb.fall
+p	land.copper_grate	block.copper_grate.fall
 p	land.coral	block.coral_block.fall
+p	land.decorated_pot	block.decorated_pot.fall
 p	land.deepslate	block.deepslate.fall
 p	land.deepslate_bricks	block.deepslate_bricks.fall
 p	land.dirt_with_roots	block.rooted_dirt.fall
 p	land.dripstone_block	block.dripstone_block.fall
+p	land.frog_spawn	block.frogspawn.fall
+p	land.froglight	block.froglight.fall
 p	land.grass	block.grass.fall
 p	land.gravel	block.gravel.fall
 p	land.hanging_roots	block.hanging_roots.fall
+p	land.heavy_core	block.heavy_core.fall
 p	land.honey_block	block.honey_block.fall
+p	land.iron	block.iron.fall
 p	land.moss	block.moss.fall
 p	land.nether_brick	block.nether_bricks.fall
 p	land.nether_gold_ore	block.nether_gold_ore.fall
 p	land.nether_sprouts	block.nether_sprouts.fall
 p	land.nether_wart	block.wart_block.fall
+p	land.nether_wood	block.nether_wood.fall
 p	land.netherite	block.netherite_block.fall
 p	land.netherrack	block.netherrack.fall
 p	land.nylium	block.nylium.fall
+p	land.pink_petals	block.pink_petals.fall
 p	land.pointed_dripstone	block.pointed_dripstone.land
+p	land.powder_snow	block.powder_snow.fall
 p	land.roots	block.roots.fall
 p	land.sand	block.sand.fall
+p	land.sculk	block.sculk.fall
+p	land.sculk_catalyst	block.sculk_catalyst.fall
 p	land.sculk_sensor	block.sculk_sensor.fall
+p	land.sculk_shrieker	block.sculk_shrieker.fall
+p	land.sculk_vein	block.sculk_vein.fall
 p	land.shroomlight	block.shroomlight.fall
 p	land.slime	block.slime_block.fall
 p	land.snow	block.snow.fall
 p	land.soul_sand	block.soul_sand.fall
 p	land.soul_soil	block.soul_soil.fall
+p	land.sponge	block.sponge.fall
 p	land.spore_blossom	block.spore_blossom.fall
 p	land.stem	block.stem.fall
 p	land.stone	block.stone.fall
+p	land.suspicious_gravel	block.suspicious_gravel.fall
+p	land.suspicious_sand	block.suspicious_sand.fall
 p	land.vines	block.vine.fall
+p	land.web	block.cobweb.fall
+p	land.wet_sponge	block.wet_sponge.fall
 p	land.wood	block.wood.fall
 p	lead.break	item.lead.break
 p	leashknot.break	item.lead.untied
@@ -4842,6 +4898,7 @@ p	place.sculk_sensor	block.sculk_sensor.place
 p	place.sculk_shrieker	block.sculk_shrieker.place
 p	place.sculk_vein	block.sculk_vein.place
 p	place.shroomlight	block.shroomlight.place
+p	place.slime	block.slime_block.place
 p	place.slime.big	entity.slime.squish
 p	place.small_amethyst_bud	block.small_amethyst_bud.place
 p	place.snow	block.snow.place

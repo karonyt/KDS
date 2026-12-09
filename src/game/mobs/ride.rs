@@ -437,6 +437,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         // クライアントが自分の位置を動かしてきたら、乗り物をそこへ（実機の予測）
         let moved: f32 = (0..3).map(|i| (cpos[i] - x.rider_seen[i]).powi(2)).sum();
         x.rider_seen = cpos;
+        if super::dbg() && x.age % 20 == 0 {
+            eprintln!("乗る: {} {rid} 入力 {mv:?}・向き {yaw:.0}・人の位置の動き {moved:.4}・動かした時刻 {}", d.id, x.driven_at);
+        }
         if moved > 0.0001 && moved < 100.0 {
             let o = seat_offset(x);
             x.pos = [cpos[0] - o[0], cpos[1] - o[1], cpos[2] - o[2]];

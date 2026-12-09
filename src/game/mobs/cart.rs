@@ -329,6 +329,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         if hopper_due {
             hoppers.push(rid);
         }
+        if super::dbg() && x.rider.is_some() && (now + rid) % 20 == 0 {
+            eprintln!("トロッコ: {rid} 位置 {:?}・速さ {:?}・押し {:?}・レール {:?}", x.pos, x.vel, x.cart_push, find(t, shared, x.pos).map(|f| (f.0, f.1)));
+        }
         let Some((b, shape, kind)) = find(t, shared, x.pos) else {
             // レールの外: ふつうの体の動き（mod.rs）
             if x.rail {

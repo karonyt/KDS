@@ -362,6 +362,16 @@ fn level_sound(fx: &mut Fx, jp: &JP, data: &JavaData, shared: &Shared, name: &st
     if name == "death" && !short.is_empty() && short != "player" {
         return;
     }
+    // レコード: ジュークボックスの出来事（1010 = 曲を鳴らす（data は jukebox_song の番号）・1011 = 止める）。
+    // Java 26.3 に無い曲（flurry は 26.4 から）は wait で代わりにする
+    if let Some(disc) = name.strip_prefix("record.") {
+        if disc == "null" {
+            world_event(jp, data, 1011, pos, 0);
+        } else if let Some(i) = data.registry_index("minecraft:jukebox_song", &format!("minecraft:{disc}")).or_else(|| data.registry_index("minecraft:jukebox_song", "minecraft:wait")) {
+            world_event(jp, data, 1010, pos, i as i32);
+        }
+        return;
+    }
     if name == "note" {
         let (inst, p) = (d >> 8, d & 0xff);
         if let Some(id) = java_sound(note_instrument(inst)) {
@@ -735,6 +745,23 @@ pub(crate) fn handle(fx: &mut Fx, jp: &JP, data: &JavaData, shared: &Shared, p: 
                 // 4（攻撃）は ents.rs（observe）が送る（ゴーレム等は ENTITY_EVENT 4・ほかは腕を振る）
                 if ev == 4 {
                     return Ok(false);
+                }
+                // 釣りの浮きにかかった（13 = FISH_HOOK_HOOK）: Java のサーバーと同じく泡と釣りの粒を 6 個ずつ（浮きの 0.5 上・広がり 0.25）。
+                // Java の人はこの粒を見て巻く（mineflayer の bot.fish も「6 個の fishing/bubble」を待つ）
+                if ev == 13 {
+                    let hook = super::ents::jtype_pub(data, "fishing_bobber");
+                    if std::env::var_os("KARO_JAVA_DEBUG").is_some() {
+                        eprintln!("java: 浮き {rid} にかかった（種類 {:?}・見えている {:?}）", hook, jp.ents.get(&rid).map(|t| t.ty));
+                    }
+                    if let Some(t) = jp.ents.get(&rid).filter(|t| Some(t.ty) == hook) {
+                        let p = [t.pos[0] as f64, t.pos[1] as f64 + 0.5, t.pos[2] as f64];
+                        for name in ["bubble", "fishing"] {
+                            if let Some(ty) = particle_id(name) {
+                                particles_raw(jp, data, ty, "", p, [0.25, 0.0, 0.25], 0.2, 6);
+                            }
+                        }
+                    }
+                    return Ok(true);
                 }
                 let j: Option<u8> = match ev {
                     6 => Some(6),

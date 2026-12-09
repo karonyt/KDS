@@ -4,6 +4,7 @@
 //!   karo-worldgen bds <db> [最大チャンク数]         BDS のワールドの数（高さ・バイオーム・鉱石・洞窟）
 //!   karo-worldgen compare <種> <db> [最大チャンク数] BDS の仕上がったチャンクと同じ所を作って比べる
 //!   karo-worldgen map <種> <cx> <cz> <n> <out.ppm>  上から見た地図（バイオームの色と高さ）
+//!   karo-worldgen findbiome <種> <バイオーム> [半径] [刻み] そのバイオームのあるチャンクを探す（洞窟のバイオームも）
 
 use karo_server::world::bedrock::{self, ChunkPos};
 use karo_server::world::leveldb::{DbFilter, DbIter};
@@ -1380,6 +1381,42 @@ fn main() {
             let mut out = format!("P6 {w} {w} 255\n").into_bytes();
             out.extend_from_slice(&img);
             std::fs::write(&a[6], out).unwrap();
+        }
+        // find <種> <Java のバイオーム名> [半径チャンク] [刻みチャンク]: 原点から外へ、そのバイオームを含むチャンクを探す（洞窟のバイオームも）
+        "findbiome" => {
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let want = a[3].trim_start_matches("minecraft:");
+            let Some(id) = ow.dim.biomes.names.iter().position(|n| n.trim_start_matches("minecraft:") == want) else {
+                eprintln!("そのバイオームは無い: {want}");
+                std::process::exit(1);
+            };
+            let rad: i32 = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(96);
+            let step: i32 = a.get(5).and_then(|v| v.parse().ok()).unwrap_or(4);
+            let mut found = 0;
+            'outer: for r in 0..=rad / step {
+                for i in -r..=r {
+                    for (dx, dz) in [(i, -r), (i, r), (-r, i), (r, i)] {
+                        if (dx.abs() == r && dz.abs() == r) && (dx, dz) != (i, -r) && (dx, dz) != (i, r) {
+                            continue;
+                        }
+                        let p = ow.proto(dx * step, dz * step);
+                        let n = p.biomes.iter().filter(|b| **b as usize == id).count();
+                        if n > 0 {
+                            let per = (p.height / 4) as usize;
+                            let k = p.biomes.iter().position(|b| *b as usize == id).unwrap();
+                            println!("チャンク {} {}（{} 区画・例 x={} y={} z={}）", dx * step, dz * step, n, dx * step * 16 + (k / per / 16) as i32, p.min_y + (k % per) as i32 * 4, dz * step * 16 + (k / per % 16) as i32);
+                            found += 1;
+                            if found >= 5 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+            if found == 0 {
+                println!("見つからない（半径 {rad} チャンク）");
+            }
         }
         _ => {
             eprintln!("使い方は src/bin/karo-worldgen.rs の頭を見る");

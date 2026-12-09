@@ -57,6 +57,12 @@ pub enum K {
     SoulFire,
     Farmland,
     Vine,
+    /// つらら（1.26.70。明るい所・マグマの上・ネザーでとける）
+    Icicle,
+    /// 鍾乳石（下がっている根元の 2 つ上が水・溶岩なら、先の下の大釜にたまる）
+    Dripstone,
+    /// 大釜（雨・雪がたまる。cauldron.rs）
+    Cauldron,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -244,6 +250,9 @@ fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
         "soul_fire" => return K::SoulFire,
         "farmland" => return K::Farmland,
         "vine" => return K::Vine,
+        "icicle" => return K::Icicle,
+        "pointed_dripstone" => return K::Dripstone,
+        "cauldron" => return K::Cauldron,
         _ => {}
     }
     if let Some(c) = n.strip_suffix("_concrete_powder") {
@@ -288,6 +297,11 @@ fn build(shared: &Shared) -> Kinds {
         info.random = match k {
             K::Crop { .. } | K::Stem { .. } | K::Cane | K::Cactus | K::Bamboo | K::BambooSapling | K::Kelp | K::Wart | K::Cocoa | K::Berry | K::Sapling(_) => true,
             K::Grass | K::Mycelium | K::Ice | K::Snow | K::Fire | K::Farmland | K::Vine => true,
+            // つらら: 根元（attached_bit）でなければとける
+            K::Icicle => true,
+            K::Cauldron => state::get_i(b, rid, "fill_level") != Some(6),
+            // 下がっている鍾乳石: しずくが大釜にたまる
+            K::Dripstone => state::get_i(b, rid, "hanging") == Some(1),
             K::Leaves => state::get_i(b, rid, "persistent_bit") != Some(1) && state::get_i(b, rid, "update_bit") == Some(1),
             K::Liquid { t: Liq::Lava, .. } => true,
             // 銅（蝋の無い・酸化しきっていないもの。copper.rs）

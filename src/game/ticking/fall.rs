@@ -24,7 +24,7 @@ fn passable(tk: &mut Tk, p: [i32; 3]) -> bool {
 
 pub fn neighbour(tk: &mut Tk, p: [i32; 3], rid: u32) {
     if passable(tk, add(p, [0, -1, 0])) {
-        fall_instant(tk, p, rid);
+        start(tk, p, rid);
     }
 }
 
@@ -40,28 +40,91 @@ pub fn powder(tk: &mut Tk, p: [i32; 3], rid: u32, concrete: u32) {
     neighbour(tk, p, rid);
 }
 
-/// 下の止まる所まで一気に移す（落下するエンティティの代わり）。
-pub fn fall_instant(tk: &mut Tk, p: [i32; 3], rid: u32) {
-    let mut y = p[1] - 1;
-    while y - 1 >= -64 && passable(tk, [p[0], y - 1, p[2]]) {
-        y -= 1;
-    }
-    let to = [p[0], y, p[2]];
+/// 落とし始める: ブロックを消して、落ちるエンティティ（mobs/falling.rs）にする。金床は当たると痛い（1 ブロック 2・上限 40）。
+fn start(tk: &mut Tk, p: [i32; 3], rid: u32) {
     if !tk.set(p, tk.air()) {
         return;
     }
-    let landed = tk.get(to);
-    if landed != tk.air() && tk.k.liq(landed).is_none() {
-        // 草などは消える（落とし物は出さない: 落下するエンティティが着地して置き換えるのと同じ）
-        tk.set(to, tk.air());
-    }
-    // 液体は置き換える（2 層目に残らないように）
-    if tk.layers(to).1 != tk.air() {
-        tk.set_l(to, 1, tk.air());
-    }
-    tk.set(to, rid);
     let n = crate::game::blocks::state::short(&tk.sh.blocks, rid);
-    if n.ends_with("anvil") {
-        tk.sound("random.anvil_land", to);
+    let hurt = n.ends_with("anvil").then_some(crate::game::mobs::falling::Hurt { per: 2.0, max: 40.0, key: "death.attack.anvil", cause: "anvil" });
+    crate::game::mobs::falling::spawn(&mut tk.ents.mobs, tk.sh, &*tk.sessions, tk.out, p, rid, hurt, false);
+}
+
+/// 着いた落ちるブロックを置く（毎 tick。今の次元の分）。置けない所（固いブロック・たいまつ・ハーフの上など）ではアイテムになる。
+/// 鍾乳石・つららは置かれず、かけら（2021）・音（1064）とアイテム。
+pub fn land_all(tk: &mut Tk) {
+    if tk.ents.mobs.falling_landed.is_empty() {
+        return;
+    }
+    let dim = crate::game::dim::current();
+    let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut tk.ents.mobs.falling_landed).into_iter().partition(|l| l.dim == dim);
+    tk.ents.mobs.falling_landed = rest;
+    for l in mine {
+        let (to, rid) = (l.cell, l.block);
+        let item = tk.sh.tables.pick_item(rid, &tk.sh.blocks);
+        if l.speleothem {
+            tk.level_event(2021, to, rid as i32);
+            tk.level_event(1064, to, rid as i32);
+            if let Some(st) = item {
+                tk.drop_item(to, st);
+            }
+            continue;
+        }
+        let cur = tk.get(to);
+        if cur == UNLOADED {
+            continue;
+        }
+        if !passable(tk, to) {
+            if let Some(st) = item {
+                tk.drop_item(to, st);
+            }
+            continue;
+        }
+        // コンクリートパウダーは水の中に着くと固まる（Java の ConcretePowderBlock.onLand）
+        let in_water = tk.liquid(to).is_some_and(|(r, _)| matches!(tk.info(r).k, K::Liquid { t: super::kind::Liq::Water, .. }));
+        let rid = match tk.info(rid).k {
+            K::Powder(c) if in_water => c,
+            _ => rid,
+        };
+        if cur != tk.air() && tk.k.liq(cur).is_none() {
+            // 草などは消える（落とし物は出さない）
+            tk.set(to, tk.air());
+        }
+        // 液体は置き換える（2 層目に残らないように）
+        if tk.layers(to).1 != tk.air() {
+            tk.set_l(to, 1, tk.air());
+        }
+        // 金床: 落ちた高さ n（切り上げ − 1）が 1 以上なら 5% + n × 5% で 1 段階傷む。いちばん傷んだ物は壊れて消える
+        // （Java の FallingBlockEntity.causeFallDamage。BDS 1.26.70.3 で 30 ブロック落とすと 8 個とも 1 段階傷んだ）。
+        // 着地の音は LevelEvent 1022（位置はブロックの角。BDS で見た）・壊れたときは 1020。
+        let n = crate::game::blocks::state::short(&tk.sh.blocks, rid);
+        let mut rid = rid;
+        if n.ends_with("anvil") {
+            let at = [to[0] as f32, to[1] as f32, to[2] as f32];
+            if l.fell > 0 && tk.rng.f32() < 0.05 + l.fell as f32 * 0.05 {
+                let next = match n {
+                    "anvil" => Some("minecraft:chipped_anvil"),
+                    "chipped_anvil" => Some("minecraft:damaged_anvil"),
+                    _ => None,
+                };
+                let dir = crate::game::blocks::state::get_s(&tk.sh.blocks, rid, "minecraft:cardinal_direction").map(str::to_string);
+                match next.and_then(|x| tk.sh.blocks.default_of(x).map(|s| s.network_hash)) {
+                    Some(nr) => {
+                        rid = match dir {
+                            Some(d) => crate::game::blocks::state::set(&tk.sh.blocks, nr, &[("minecraft:cardinal_direction", crate::game::blocks::state::V::S(match d.as_str() { "north" => "north", "east" => "east", "west" => "west", _ => "south" }))]),
+                            None => nr,
+                        };
+                    }
+                    None => {
+                        tk.send_near(to, crate::proto::packets::level_event(1020, at, 0));
+                        continue;
+                    }
+                }
+            }
+            tk.set(to, rid);
+            tk.send_near(to, crate::proto::packets::level_event(1022, at, 0));
+            continue;
+        }
+        tk.set(to, rid);
     }
 }

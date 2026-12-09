@@ -16,6 +16,8 @@ pub enum Kind {
     /// ポーション（meta・残留か）
     Potion(u32, bool),
     XpBottle,
+    /// 氷の玉（1.26.70。フロストバイトが投げる・人も投げられる）
+    IceBall,
     /// 風のチャージ（true = ブリーズの）
     WindCharge(bool),
 }
@@ -24,6 +26,7 @@ impl Kind {
     pub fn of(name: &str, meta: u32) -> Option<Kind> {
         Some(match name {
             "minecraft:snowball" => Kind::Snowball,
+            "minecraft:ice_ball" => Kind::IceBall,
             "minecraft:egg" => Kind::Egg(0),
             "minecraft:brown_egg" => Kind::Egg(1),
             "minecraft:blue_egg" => Kind::Egg(2),
@@ -38,6 +41,7 @@ impl Kind {
     pub(crate) fn entity(self) -> &'static str {
         match self {
             Kind::Snowball => "minecraft:snowball",
+            Kind::IceBall => "minecraft:ice_ball",
             Kind::Egg(_) => "minecraft:egg",
             Kind::Pearl => "minecraft:ender_pearl",
             Kind::Potion(_, false) => "minecraft:splash_potion",
@@ -50,7 +54,8 @@ impl Kind {
     /// (投げる速さ power, 重さ gravity, 上向きに足す角度 angle_offset)
     pub(crate) fn physics(self) -> (f32, f32, f32) {
         match self {
-            Kind::Snowball | Kind::Egg(_) => (1.5, 0.03, 0.0),
+            // 氷の玉: bp の ice_ball.json（power 1.5・gravity 0.03）
+            Kind::Snowball | Kind::IceBall | Kind::Egg(_) => (1.5, 0.03, 0.0),
             Kind::Pearl => (1.5, 0.025, 0.0),
             Kind::Potion(..) | Kind::XpBottle => (0.5, 0.05, -20.0),
             // 風のチャージ: 重さなし（projectile の power 1.5・ブリーズは 0.7）
@@ -264,6 +269,24 @@ pub fn mob_potion(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Sess
     let t = Thrown::new(rid, Kind::Potion(meta, false), from, vel, ConnId::MAX, mob, viewers, mb.dim);
     send_to(out, &t.viewers, &add_packet(&t));
     send_to(out, &t.viewers, &mob_sound("throw", from, &mb.def().id));
+    m.thrown.insert(rid, t);
+}
+
+/// モブが物を投げる（フロストバイトの氷の玉）。power 1.5 の投げ物をまっすぐ狙う（遠いほど少し上へ）
+pub fn mob_throw(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, mob: u64, to: [f32; 3], kind: Kind, sound: &str, out: &mut Outbox) {
+    let Some(mb) = m.list.get(&mob) else { return };
+    let from = [mb.pos[0], mb.eye()[1] - 0.1, mb.pos[2]];
+    let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
+    let h = (dx * dx + dz * dz).sqrt();
+    let (power, _, _) = kind.physics();
+    let dy = to[1] - from[1] + h * 0.1;
+    let l = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
+    let vel = [dx / l * power, dy / l * power, dz / l * power];
+    let rid = shared.next_entity_id();
+    let viewers: HashSet<ConnId> = mb.viewers.iter().copied().filter(|v| sessions.contains_key(v)).collect();
+    let t = Thrown::new(rid, kind, from, vel, ConnId::MAX, mob, viewers, mb.dim);
+    send_to(out, &t.viewers, &add_packet(&t));
+    send_to(out, &t.viewers, &mob_sound(sound, from, &mb.def().id));
     m.thrown.insert(rid, t);
 }
 
@@ -542,7 +565,7 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
             let (power, kb) = if breeze { (3.0, 0.6) } else { (1.2, 1.22) };
             wind_burst(m, shared, sessions, out, p, t.dim, power, kb, breeze.then_some(t.owner_rid));
         }
-        Kind::Snowball | Kind::Egg(_) => {
+        Kind::Snowball | Kind::IceBall | Kind::Egg(_) => {
             // 当たった粒（particle_on_hit 6 個。雪玉は snowballpoof = 15、卵は iconcrack = 14 ＋ 卵の絵）
             let data = match t.kind {
                 Kind::Egg(v) => icon_crack(shared, ["minecraft:egg", "minecraft:brown_egg", "minecraft:blue_egg"][v.min(2) as usize]),

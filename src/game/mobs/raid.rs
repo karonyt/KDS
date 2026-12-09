@@ -684,6 +684,37 @@ pub fn evoker_cast(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
     }
 }
 
+/// 牙を 1 本その場に出す（/summon evocation_fang。BDS 1.26.70.3 で出せる）。近く（64 ブロック）の人に見え、
+/// 1 ブロック以内の人とモブに 6（エヴォーカーの牙と同じ）。22 tick で消える。
+pub fn fang_at(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, pos: [f32; 3], dim: i32, out: &mut Outbox) {
+    let viewers: HashSet<ConnId> = sessions
+        .iter()
+        .filter(|(_, s)| s.state == State::InGame && s.dim == dim && (s.position[0] - pos[0]).powi(2) + (s.position[2] - pos[2]).powi(2) < 64.0 * 64.0)
+        .map(|(id, _)| *id)
+        .collect();
+    let rid = shared.next_entity_id();
+    send_to(out, &viewers, &fang_add(rid, pos, 0.0));
+    send_to(out, &viewers, &super::mob_sound("fang", pos, "minecraft:evocation_fang"));
+    m.raids.fangs.push((rid, m.tick + 22, viewers));
+    let near = |f: [f32; 3]| (pos[0] - f[0]).powi(2) + (pos[2] - f[2]).powi(2) <= 1.0 && (pos[1] - f[1]).abs() < 2.0;
+    for s in sessions.values_mut() {
+        if s.state != State::InGame || s.dim != dim || s.dead || matches!(s.game_mode, 1 | 6) {
+            continue;
+        }
+        if near([s.position[0], s.position[1] - 1.62, s.position[2]]) {
+            let src = crate::game::survival::Source { key: "death.attack.indirectMagic", armour: false, resistance: true, fire: false, attacker: None };
+            crate::game::survival::hurt(s, shared, 6.0, src);
+        }
+    }
+    for mb in m.list.values_mut() {
+        // 邪悪な村人の仲間には当たらない（evocation_fang の damage は illager を除く）
+        if mb.dim != dim || mb.dead.is_some() || mb.def().families.iter().any(|f| f == "illager") || !near(mb.pos) {
+            continue;
+        }
+        mb.hurt(6.0, &super::Hit { player: None, fire: false, from: None, kb: 0.0, cause: "magic" }, out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

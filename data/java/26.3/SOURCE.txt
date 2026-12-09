@@ -1,6 +1,8 @@
-Java 版 26.3（protocol 777）の表。tools/java-data.py で作る（手で直さない）。
+Java 版 26.3（protocol 777）の表。tools/build-all.sh が tools/java-data.py・java-fx-data.py・java-lang.py で作る（手で直さない）。
 元:
-- Mojang の server.jar 26.3（パケットの番号・レジストリ・タグ・ブロックの状態の並び）。クラスと data/ をデータとして読んだだけ（動かしていない）。
-- GeyserMC/mappings（MIT）: blocks.nbt（Java の状態 → 統合版の状態）・items.json・biomes.json。
+- Mojang の server.jar 26.3（パケットの番号・レジストリ・タグ・ブロックの状態の並び）。クラスと data/ をデータとして読んだだけ（動かしていない。--reports のデータ生成だけは別に動かす）。
+- GeyserMC/mappings 6e7d6c55736f8363535434d02b0391f202e9b399（MIT）: blocks.nbt（Java の状態 → 統合版の状態）・items.json・biomes.json・sounds.json・particles.json。
 - GeyserMC/Geyser（MIT）: VanillaEntities.java・BedrockEntityDefinitions.java（エンティティの統合版の名前）。
-- PrismarineJS/minecraft-data（MIT）の 26.3 PR #1345: エンティティの metadata の並び・ブロックの光の値・アイテムの重なる数。
+- PrismarineJS/minecraft-data（MIT）312f3cada17a7d9e2e1a1834fe26f17296163096: エンティティの metadata の並び・ブロックの光の値・アイテムの重なる数。
+- Mojang/bedrock-samples v1.26.70.3: 統合版の音・ブロックの定義名。
+../custom-entities.tsv・entity-models.tsv・entity-skins.tsv は Mojang 由来ではない（KaroEarth のアドオン向けの表。tools/build-all/static/java/）。

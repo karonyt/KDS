@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/sandertv/gophertunnel/minecraft/nbt"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
@@ -184,4 +185,38 @@ func dump(dir, prefix string) {
 	}
 	_ = os.WriteFile(filepath.Join(dir, "dump-recipes.txt"), []byte(rc.String()), 0o644)
 	fmt.Printf("ブロック %d/%d・アイテム %d・クリエイティブ グループ %d アイテム %d・レシピ %d\n", nb, len(sg.Blocks), len(ir.Items), len(cc.Groups), len(cc.Items), len(cd.ShapedRecipes)+len(cd.ShapelessRecipes))
+}
+
+// ddblocks: StartGame の BlockProperties（データで定義されたバニラのブロック）を、dragonfly の data_driven_blocks.nbt と同じ形
+// （リトルエンディアンの NBT: {blocks: [{name, components}]}）で書く。dragonfly がまだ追いついていない版の BDS 用。
+func ddblocks(dir, out string) {
+	b, err := os.ReadFile(filepath.Join(dir, "011_StartGame.bin"))
+	if err != nil {
+		fmt.Println("NG:", err)
+		os.Exit(1)
+	}
+	var sg packet.StartGame
+	// 末尾の欄は写しに無いことがある（EOF で panic する）。ブロックの表はその前にあるので、読めた所までを使う
+	func() {
+		defer func() { _ = recover() }()
+		sg.Marshal(protocol.NewReader(bytes.NewReader(b), 0, false))
+	}()
+	if len(sg.Blocks) == 0 {
+		fmt.Println("NG: StartGame からブロックの表を読めない")
+		os.Exit(1)
+	}
+	list := make([]any, 0, len(sg.Blocks))
+	for _, e := range sg.Blocks {
+		list = append(list, map[string]any{"name": e.Name, "components": e.Properties})
+	}
+	enc, err := nbt.MarshalEncoding(map[string]any{"blocks": list}, nbt.LittleEndian)
+	if err != nil {
+		fmt.Println("NG:", err)
+		os.Exit(1)
+	}
+	if err := os.WriteFile(out, enc, 0o644); err != nil {
+		fmt.Println("NG:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("データで定義されたブロック %d 個 → %s\n", len(list), out)
 }

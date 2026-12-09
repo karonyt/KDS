@@ -20,7 +20,7 @@ static BREAKING: Mutex<Vec<(u64, i32, [i32; 3], u64, u64)>> = Mutex::new(Vec::ne
 
 /// ゾンビの仲間（湧いたときに 1 割が壊せるようになる）
 pub fn zombie_kind(id: &str) -> bool {
-    matches!(id, "minecraft:zombie" | "minecraft:husk" | "minecraft:zombie_villager" | "minecraft:zombie_villager_v2" | "minecraft:drowned")
+    matches!(id, "minecraft:zombie" | "minecraft:husk" | "minecraft:zombie_villager" | "minecraft:zombie_villager_v2" | "minecraft:drowned" | "minecraft:frostbite")
 }
 
 /// 湧いたとき（mod.rs の spawn_ex）: 壊せるかを振る。1 = ゾンビの仲間（むずかしい・240 tick）、2 = 襲撃のヴィンディケーター

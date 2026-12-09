@@ -139,6 +139,28 @@ pub(super) fn clear_line(t: &mut super::physics::Terrain, sh: &Shared, from: [f3
     true
 }
 
+/// 子供が居るゾンビの仲間（育たない子供・速さ 0.35・経験値 12）
+pub fn zombie_family(id: &str) -> bool {
+    matches!(id, "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite" | "minecraft:zombie_villager_v2" | "minecraft:zombie_pigman")
+}
+
+/// 湧いたとき子供にするか（entity_spawned の randomize: 大人 9500・子供 425・子供のジョッキー 75 → 子供 5%。
+/// ジョッキーの乗り物はまだ無い）。子供のままで育たない（ageable ではなく is_baby の component group）
+pub fn zombie_baby_on_spawn(id: &str, event: &str, rng: &mut Rng) -> bool {
+    let ev = event.trim_start_matches("minecraft:");
+    zombie_family(id) && (matches!(ev, "as_baby" | "as_baby_jockey" | "as_ranged_baby" | "as_ranged_baby_jockey" | "spawn_baby" | "spawn_baby_jockey") || (ev == "entity_spawned" && rng.f32() < 0.05))
+}
+
+/// 子供のゾンビの速さの倍率（movement 0.35 ÷ 大人の値。ゾンビピグリンの子供は大人と同じ）
+pub fn zombie_baby_speed(m: &Mob) -> f32 {
+    let d = m.def();
+    if m.is_baby() && d.speed > 0.0 && d.id != "minecraft:zombie_pigman" && zombie_family(&d.id) {
+        0.35 / d.speed
+    } else {
+        1.0
+    }
+}
+
 /// 出てきたとき
 pub fn init(m: &mut Mob, shared: &Shared, event: Option<&str>, rng: &mut Rng) {
     let ev = event.unwrap_or("").trim_start_matches("minecraft:");
@@ -303,6 +325,7 @@ pub fn on_death(m: &Mob) {
 pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
     super::more2::trader_schedule(m, shared, sessions);
     zombify_all(m, shared, out);
+    zconv_all(m, shared, out);
     let died = DIED.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     for (rid, sp, pos, dim, variant) in died {
         match sp {
@@ -548,6 +571,101 @@ fn zombify_all(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
         .collect();
     for rid in list {
         zombify_tick(m, rid, shared, out);
+    }
+}
+
+/// ゾンビの仲間の変化（bp の zombie・husk・drowned・frostbite.json の transformation。粉雪の変化は 1.26.70 から）。
+/// (水の中か（false = 粉雪の中）) → (変わる先, 音, 入ってから震え始めるまでの秒)。震え始めてから 15 秒で変わる。
+fn zconv_into(id: &str, wet: bool) -> Option<(&'static str, &'static str, u64)> {
+    Some(match (id, wet) {
+        ("minecraft:zombie", true) => ("minecraft:drowned", "convert_to_drowned", 30),
+        ("minecraft:husk", true) => ("minecraft:zombie", "mob.husk.convert_to_zombie", 30),
+        ("minecraft:frostbite", true) => ("minecraft:zombie", "convert_to_zombie", 30),
+        ("minecraft:zombie", false) | ("minecraft:husk", false) => ("minecraft:frostbite", "convert_to_frostbite", 7),
+        ("minecraft:drowned", false) => ("minecraft:zombie", "convert_to_zombie", 7),
+        _ => return None,
+    })
+}
+
+/// 変化の途中（モブ → (水の中か, 震え始める age, 変わる age)）
+static ZCONV: std::sync::Mutex<Vec<(u64, bool, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// ゾンビの仲間の変化（more::tick から。10 tick に 1 回見る）:
+/// 頭まで水の中（is_underwater）か、体が粉雪の中（革の防具なし）に居続けると、時間のあと震えて（15 秒）別の種類になる。
+/// 震え始める前に出れば取りやめ（stop_transforming）。震え始めたら止まらない。手の物・名前・子供はそのまま（preserve_equipment）。
+fn zconv_all(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
+    if m.tick % 10 != 0 {
+        return;
+    }
+    let list: Vec<u64> = m
+        .list
+        .values()
+        .filter(|x| x.dead.is_none() && matches!(x.def().id.as_str(), "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite"))
+        .map(|x| x.rid)
+        .collect();
+    let mut st = ZCONV.lock().unwrap();
+    st.retain(|e| list.contains(&e.0));
+    for rid in list {
+        let (id, pos, dim, h, age) = {
+            let mb = &m.list[&rid];
+            (mb.def().id.clone(), mb.pos, mb.dim, mb.def().height * mb.scale(), mb.age)
+        };
+        let cell = |y: f32| [pos[0].floor() as i32, y.floor() as i32, pos[2].floor() as i32];
+        let t = m.terrain_in(dim);
+        // is_underwater: 目の高さが水の中
+        let wet = t.is_water(shared, cell(pos[1] + h * 0.85));
+        // 粉雪の中で、革の防具を 1 つも着ていない（has_equipment_tag armor leather_tier の否定）
+        let snow = !wet && {
+            let b = t.block(shared, cell(pos[1] + 0.1));
+            shared.blocks.by_hash(b).is_some_and(|x| x.name == "minecraft:powder_snow")
+                && !m.list[&rid].gear.as_ref().is_some_and(|g| g.armor.iter().flatten().any(|a| shared.tables.name(a.id).trim_start_matches("minecraft:").starts_with("leather_")))
+        };
+        let cur = st.iter().position(|e| e.0 == rid);
+        if let Some(i) = cur {
+            let (_, w, shake_at, done_at) = st[i];
+            if age < shake_at {
+                // まだ震えていない: 出たら取りやめ
+                if (w && !wet) || (!w && !snow) {
+                    st.remove(i);
+                }
+                continue;
+            }
+            if age < done_at {
+                if let Some(mb) = m.list.get_mut(&rid) {
+                    set_flag(mb, F_SHAKING, true);
+                }
+                continue;
+            }
+            st.remove(i);
+            let Some((into, sound, _)) = zconv_into(&id, w) else { continue };
+            let Some(def) = super::tables().find(into) else { continue };
+            let mb = &m.list[&rid];
+            let (yaw, eq, name, baby, gear) = (mb.yaw, mb.equipment.clone(), mb.name.clone(), mb.baby_ticks, mb.gear.clone());
+            let viewers = mb.viewers.clone();
+            m.remove(shared, rid, out);
+            let nid = m.spawn_ex(shared, def, pos, yaw, true, None);
+            let mut at = pos;
+            if let Some(z) = m.list.get_mut(&nid) {
+                z.dim = dim;
+                z.equipment = eq;
+                if gear.is_some() {
+                    z.gear = gear;
+                }
+                z.name = name;
+                z.baby_ticks = baby;
+                z.on_ground = true;
+                z.meta_dirty = true;
+                at[1] += z.def().height * z.scale() * 0.5;
+            }
+            send_to(out, &viewers, &mob_sound(sound, at, ""));
+            if dbg() {
+                eprintln!("残りのモブ: {rid}（{id}）が {into} {nid} になった");
+            }
+            continue;
+        }
+        let Some((_, _, secs)) = (if wet { zconv_into(&id, true) } else if snow { zconv_into(&id, false) } else { None }) else { continue };
+        let secs = if super::newmob::fast() { 2 } else { secs };
+        st.push((rid, wet, age + secs * 20, age + secs * 20 + if super::newmob::fast() { 40 } else { 300 }));
     }
 }
 
@@ -1008,6 +1126,15 @@ pub fn struck(m: &mut Mob) {
 pub fn immune(m: &Mob, effect: i32) -> bool {
     if super::more2::immune(m, effect) {
         return true;
+    }
+    // 凍結が効かないもの（bp の mob_effect_immunity に freezing があるもの・freezing_immune だけのウィザー/エンダードラゴンなど。1.26.70）
+    if effect == crate::game::effects::FREEZING {
+        return matches!(
+            m.def().id.trim_start_matches("minecraft:"),
+            "bogged" | "camel_husk" | "creaking" | "drowned" | "ender_dragon" | "frostbite" | "husk" | "parched" | "phantom" | "polar_bear" | "skeleton" | "skeleton_horse"
+                | "snow_golem" | "stray" | "sulfur_cube" | "wither" | "wither_skeleton" | "zoglin" | "zombie" | "zombie_horse" | "zombie_nautilus" | "zombie_pigman"
+                | "zombie_villager_v2"
+        );
     }
     match m.def().special {
         Special::Parched => effect == crate::game::effects::WEAKNESS,

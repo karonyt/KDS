@@ -12,6 +12,8 @@ pub(crate) struct Shot {
     pub yaw: f32,
     pub pitch: f32,
     pub data: i32,
+    /// 落ちるブロック: 統合版のブロックの番号（ADD_ENTITY の data は Java のブロックの状態の番号。ents.rs が直す）
+    pub block: Option<u32>,
 }
 
 fn rot(v: [f32; 3]) -> (f32, f32) {
@@ -31,27 +33,34 @@ pub(crate) fn list(m: &Mobs, dim: i32) -> Vec<Shot> {
         }
         // 統合版と同じ向き（arrow_rot: BDS の矢の決まり = Java の飛ぶ物と同じ。止まったら最後の向き）
         let [p, y] = crate::game::mobs::arrows::arrow_rot(a);
-        v.push(Shot { rid: a.rid, name: crate::game::mobs::arrows::java_type(a), pos: a.pos, yaw: y, pitch: p, data: a.owner as i32 });
+        v.push(Shot { rid: a.rid, name: crate::game::mobs::arrows::java_type(a), pos: a.pos, yaw: y, pitch: p, data: a.owner as i32, block: None });
     }
     for t in m.thrown.values() {
         if t.dim != dim {
             continue;
         }
         let (yaw, pitch) = rot(t.vel);
-        v.push(Shot { rid: t.rid, name: t.kind.entity(), pos: t.pos, yaw, pitch, data: 0 });
+        v.push(Shot { rid: t.rid, name: t.kind.entity(), pos: t.pos, yaw, pitch, data: 0, block: None });
     }
     // 花火は次元を持たない（オーバーワールドで見せる）
     if dim == 0 {
         for r in m.rockets.values() {
             let (yaw, pitch) = rot(r.vel);
-            v.push(Shot { rid: r.rid, name: "minecraft:fireworks_rocket", pos: r.pos, yaw, pitch, data: 0 });
+            v.push(Shot { rid: r.rid, name: "minecraft:fireworks_rocket", pos: r.pos, yaw, pitch, data: 0, block: None });
         }
     }
     for t in m.tnt.values() {
         if t.dim != dim {
             continue;
         }
-        v.push(Shot { rid: t.rid, name: "minecraft:tnt", pos: t.pos, yaw: 0.0, pitch: 0.0, data: 0 });
+        v.push(Shot { rid: t.rid, name: "minecraft:tnt", pos: t.pos, yaw: 0.0, pitch: 0.0, data: 0, block: None });
+    }
+    // 落ちるブロック（砂・砂利・鍾乳石など。game/mobs/falling.rs）
+    for f in m.falling.values() {
+        if f.dim != dim {
+            continue;
+        }
+        v.push(Shot { rid: f.rid, name: "minecraft:falling_block", pos: f.pos, yaw: 0.0, pitch: 0.0, data: 0, block: Some(f.block) });
     }
     v
 }

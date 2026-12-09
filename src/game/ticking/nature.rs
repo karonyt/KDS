@@ -155,6 +155,233 @@ pub fn ice_random(tk: &mut Tk, p: [i32; 3]) {
     }
 }
 
+/// つらら（根元でないもの）: ネザー・ブロックの光が 4 より明るい・1〜2 つ下がマグマブロック、でとける。
+/// 上向きの物と、先が床に付いている物は壊れ、下がっている物は落ちる（Java 26.4 の IcicleBlock.randomTick）
+pub fn icicle_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let b = &tk.sh.blocks;
+    // 根元か（下がっていれば上・上向きなら下が、つららでない）。attached_bit は手で置いたときしか付かないので、場所で見る
+    let root = {
+        let hang = state::get_i(b, rid, "hanging") == Some(1);
+        let r = tk.get([p[0], p[1] + if hang { 1 } else { -1 }, p[2]]);
+        r == UNLOADED || state::short(&tk.sh.blocks, r) != "icicle"
+    };
+    let b = &tk.sh.blocks;
+    if root {
+        // 根元はとけない。下がっていれば育つ
+        speleothem_grow(tk, p, rid, "icicle");
+        return;
+    }
+    let magma = |tk: &mut Tk, q: [i32; 3]| {
+        let r = tk.get(q);
+        r != UNLOADED && crate::game::blocks::state::short(&tk.sh.blocks, r) == "magma"
+    };
+    let melts = crate::game::dim::current() == 1 || light::block(tk, p) > 4 || magma(tk, [p[0], p[1] - 1, p[2]]) || magma(tk, [p[0], p[1] - 2, p[2]]);
+    if !melts {
+        return;
+    }
+    let hanging = crate::game::blocks::state::get_i(b, rid, "hanging") == Some(1);
+    let tip = matches!(crate::game::blocks::state::get_s(b, rid, "dripstone_thickness"), Some("tip") | Some("merge"));
+    let below = tk.get([p[0], p[1] - 1, p[2]]);
+    if !hanging || (tip && below != tk.air()) {
+        tk.break_block(p, true);
+    } else {
+        tk.icicle_fall(p);
+    }
+}
+
+/// 下がっている鍾乳石・つららの根元が育つ（Java 26.4 の SpeleothemBlock.growStalactiteOrStalagmiteIfPossible）。
+/// 1 回のランダム tick で 1.1378%。鍾乳石: 真上が鍾乳石ブロックで、その上が水源。長さ 7 まで。半々で、先が下へ 1 つ伸びるか、
+/// 先から 10 ブロック下までの床に上向きの物が生える（すでにあれば伸びる。向かい合えばつながる）。
+/// つらら: 真上が氷塊で、とける条件に当たらないとき。長さ 4 まで・下へ伸びるだけ・つながらない。
+/// BDS 1.26.70.3 では、鍾乳石の下の床に上向きの物が生えるのを見た（3 回。頻度も同じくらい）。下へ伸びるのとつららは、まだ見ていない。
+/// 太さは、置いたあとの隣の確かめ（blocks/speleothem.rs derive）が付け直す。
+fn speleothem_grow(tk: &mut Tk, p: [i32; 3], rid: u32, name: &str) {
+    if tk.rng.f32() >= 0.011377778 {
+        return;
+    }
+    let icicle = name == "icicle";
+    let get = |tk: &mut Tk, q: [i32; 3]| -> (bool, bool, String) {
+        // (同じ種類か, 下がっているか, 太さ)
+        let x = tk.get(q);
+        if x == UNLOADED || state::short(&tk.sh.blocks, x) != name {
+            return (false, false, String::new());
+        }
+        (true, state::get_i(&tk.sh.blocks, x, "hanging") == Some(1), state::get_s(&tk.sh.blocks, x, "dripstone_thickness").unwrap_or("").to_string())
+    };
+    let named = |tk: &mut Tk, q: [i32; 3], n: &str| {
+        let x = tk.get(q);
+        x != UNLOADED && state::short(&tk.sh.blocks, x) == n
+    };
+    let up = |q: [i32; 3], d: i32| [q[0], q[1] + d, q[2]];
+    if state::get_i(&tk.sh.blocks, rid, "hanging") != Some(1) || get(tk, up(p, 1)).0 {
+        return;
+    }
+    if icicle {
+        let melts = crate::game::dim::current() == 1 || light::block(tk, p) > 4 || named(tk, up(p, -1), "magma") || named(tk, up(p, -2), "magma");
+        if !named(tk, up(p, 1), "packed_ice") || melts {
+            return;
+        }
+    } else {
+        if !named(tk, up(p, 1), "dripstone_block") {
+            return;
+        }
+        let Some((lr, _)) = tk.liquid(up(p, 2)) else { return };
+        if !matches!(tk.info(lr).k, K::Liquid { t: Liq::Water, depth: 8, .. }) {
+            return;
+        }
+    }
+    // 先を探す
+    let max = if icicle { 4 } else { 7 };
+    let mut tip = p;
+    let mut found = false;
+    for _ in 0..max {
+        let (same, hang, th) = get(tk, tip);
+        if !same || !hang {
+            return;
+        }
+        if th == "tip" {
+            found = true;
+            break;
+        }
+        if th == "merge" {
+            return;
+        }
+        tip[1] -= 1;
+    }
+    if !found || tk.liquid(tip).is_some() {
+        return;
+    }
+    // 伸びる先が空気か、向かい合う先（つながっていない）か
+    let free = |tk: &mut Tk, q: [i32; 3], from_hang: bool| -> bool {
+        if tk.liquid(q).is_some() {
+            return false;
+        }
+        if tk.get(q) == tk.air() {
+            return true;
+        }
+        let (same, hang, th) = get(tk, q);
+        same && hang != from_hang && th == "tip"
+    };
+    if !free(tk, up(tip, -1), true) {
+        return;
+    }
+    let tip_rid = tk.get(tip);
+    let make = |tk: &mut Tk, hang: bool, th: &str| {
+        let mut v = vec![("hanging", V::B(hang)), ("dripstone_thickness", V::S(match th { "merge" => "merge", _ => "tip" }))];
+        if icicle {
+            v.push(("attached_bit", V::B(false)));
+        }
+        state::set(&tk.sh.blocks, tip_rid, &v)
+    };
+    // from から dir（−1 下・1 上）へ 1 つ伸ばす
+    let grow = |tk: &mut Tk, from: [i32; 3], dir: i32| {
+        let to = up(from, dir);
+        let (same, hang, th) = get(tk, to);
+        if same && hang != (dir < 0) && th == "tip" && !icicle {
+            let (lo, hi) = if dir < 0 { (to, from) } else { (from, to) };
+            let (a, b) = (make(tk, true, "merge"), make(tk, false, "merge"));
+            tk.set(hi, a);
+            tk.set(lo, b);
+        } else if tk.get(to) == tk.air() {
+            let r = make(tk, dir < 0, "tip");
+            tk.set(to, r);
+        }
+    };
+    if icicle || tk.rng.below(2) == 0 {
+        grow(tk, tip, -1);
+        return;
+    }
+    // 下の床に生やす
+    let mut q = tip;
+    for _ in 0..10 {
+        q[1] -= 1;
+        if tk.liquid(q).is_some() {
+            return;
+        }
+        let (same, hang, th) = get(tk, q);
+        if same && !hang && th == "tip" && free(tk, up(q, 1), false) {
+            grow(tk, q, 1);
+            return;
+        }
+        let x = tk.get(q);
+        if x == UNLOADED {
+            return;
+        }
+        let below = tk.get(up(q, -1));
+        let (bs, bh, _) = get(tk, up(q, -1));
+        if below != UNLOADED && ((tk.info(below).full && below != tk.air() && tk.liquid(up(q, -1)).is_none()) || (bs && !bh)) {
+            grow(tk, up(q, -1), 1);
+            return;
+        }
+        // 途中にしずくを通さない物があれば、そこまで
+        if x != tk.air() {
+            return;
+        }
+    }
+}
+
+/// 下がっている鍾乳石の根元: 2 つ上（支えのブロックの上）が水か溶岩の源なら、先から 11 ブロック下までの大釜にたまる。
+/// 確率は 1 回のランダム tick で 水 45/256・溶岩 15/256（Java の PointedDripstoneBlock.maybeTransferFluid）。
+/// しずくの粒（LevelEvent 2028。data は水 28・溶岩 29。BDS で見た）は、下に大釜があるときだけ出る。育つのはまだ無い。
+pub fn dripstone_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    speleothem_grow(tk, p, rid, "pointed_dripstone");
+    let r = tk.rng.f32();
+    if r > 0.17578125 {
+        return;
+    }
+    let hang = |tk: &mut Tk, q: [i32; 3]| {
+        let x = tk.get(q);
+        x != UNLOADED && state::short(&tk.sh.blocks, x) == "pointed_dripstone" && state::get_i(&tk.sh.blocks, x, "hanging") == Some(1)
+    };
+    // 根元だけ（上が同じ鍾乳石でない）
+    if hang(tk, [p[0], p[1] + 1, p[2]]) {
+        return;
+    }
+    let top = [p[0], p[1] + 2, p[2]];
+    let tr = tk.get(top);
+    if tr != UNLOADED && state::short(&tk.sh.blocks, tr) == "mud" {
+        // 泥の下に下げると、泥が粘土になる（水と同じ確率）
+        if let Some(clay) = tk.sh.blocks.default_of("minecraft:clay").map(|s| s.network_hash) {
+            tk.set(top, clay);
+        }
+        return;
+    }
+    let Some((lr, _)) = tk.liquid(top) else { return };
+    let K::Liquid { t, depth, .. } = tk.info(lr).k else { return };
+    if depth != 8 {
+        return;
+    }
+    let lava = t == Liq::Lava;
+    if lava && r > 0.05859375 {
+        return;
+    }
+    let mut tip = p;
+    for _ in 0..11 {
+        let below = [tip[0], tip[1] - 1, tip[2]];
+        if !hang(tk, below) {
+            break;
+        }
+        tip = below;
+    }
+    let tr = tk.get(tip);
+    if state::get_s(&tk.sh.blocks, tr, "dripstone_thickness") != Some("tip") {
+        return;
+    }
+    let mut q = tip;
+    for _ in 0..11 {
+        q[1] -= 1;
+        let x = tk.get(q);
+        if x == tk.air() {
+            continue;
+        }
+        if x != UNLOADED && super::cauldron::is(tk, x) {
+            tk.send_near(tip, crate::proto::packets::level_event(2028, [tip[0] as f32, tip[1] as f32, tip[2] as f32], if lava { 29 } else { 28 }));
+            super::cauldron::drip(tk, q, lava);
+        }
+        return;
+    }
+}
+
 /// 積もった雪: ブロックの光が 11 より明るいと消える
 pub fn snow_random(tk: &mut Tk, p: [i32; 3]) {
     if light::block(tk, p) > 11 {

@@ -322,6 +322,14 @@ pub fn damage(m: &mut Mob, dmg: f32, cause: &str) -> Option<f32> {
 
 /// 洞窟グモの毒（spider_poison_normal 7 秒・hard 15 秒・easy なし）
 pub fn on_melee_hit(s: &mut Session, d: &MobDef, difficulty: i32) {
+    // フロストバイト: 殴ると凍結 II を 3 秒（bp の attack: effect freezing・amplifier 1・3 秒。BDS 1.26.70.3 で MobEffect 強さ 1・60 tick を見た 12/9）
+    if d.id == "minecraft:frostbite" {
+        s.add_effect(crate::game::effects::FREEZING, 1, 60, true);
+    }
+    // ハスク: 空腹 30 秒（bp の attack: effect hunger・30 秒）
+    if d.id == "minecraft:husk" {
+        s.add_effect(crate::game::effects::HUNGER, 0, 600, true);
+    }
     if d.special == Special::CaveSpider {
         let secs = match difficulty {
             2 => 7,

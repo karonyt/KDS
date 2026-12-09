@@ -835,6 +835,10 @@ impl Session {
                     self.client_tick = ctick;
                     crate::script::kevents::input(self, self.input_flags, flags);
                     crate::script::events::buttons(self, self.input_flags, flags);
+                    let swap = 1u128 << pk::input::SWAP_OFFHAND;
+                    if flags & swap != 0 && self.input_flags & swap == 0 && self.codec.proto != 0 && crate::proto::v2670::is_new(self.codec.proto) {
+                        self.swap_offhand(shared);
+                    }
                     self.input_flags = flags;
                     if self.body.riding.is_some() {
                         // 乗っている間は落ちない。しゃがむと降りる
@@ -1324,6 +1328,14 @@ impl Session {
         self.dim == dim && self.sent_bits.has(x, z)
     }
 
+    /// Java の人が持っているチャンクを、統合版の「送ったチャンク」と同じ所に写す（wants_chunk を使う所 — 矢・雷・花火・
+    /// レッドストーン・コマンドブロック・isChunkLoaded など — が Java の人も数えるように）
+    pub fn mirror_java_chunks<'a>(&mut self, loaded: impl Iterator<Item = &'a (i32, i32)>, center: (i32, i32), view: i32) {
+        self.sent_chunks.clear();
+        self.sent_chunks.extend(loaded.copied());
+        self.sent_bits.rebuild(&self.sent_chunks, center, view + 2);
+    }
+
     /// 次元を変える（ChangeDimension → 出る合図 → DimensionChangeDone → まわりのチャンク。dragonfly の changeDimension と同じ順）。
     /// pos は目の高さ。ほかの人・物との見せ合いは DimChanged（players.rs）で。
     pub fn change_dimension(&mut self, shared: &Shared, dim: i32, pos: [f32; 3], respawn: bool) {
@@ -1684,6 +1696,27 @@ impl Session {
         Some(s)
     }
 
+/// 26.70 の左手と持ち替えるキー（BDS 26.70.3 で撮った 12/9）: 手の物が空か左手に置ける物（allow_off_hand）のときだけ
+    /// 入れ替える。剣・土など左手に置けない物を持っていれば、左手が盾・空でも何もしない
+    pub fn swap_offhand(&mut self, shared: &Shared) {
+        use super::inventory::Inv;
+        if self.dead || self.game_mode == 6 {
+            return;
+        }
+        let t = &shared.tables;
+        let ok = |s: Option<&super::items::Stack>| s.is_none_or(|s| crate::game::bp::item::get(t.name(s.id)).is_some_and(|x| x.off_hand));
+        let main = self.inv.held().cloned();
+        let off = self.inv.get(Inv::Offhand, 0).cloned();
+        if (main.is_none() && off.is_none()) || !ok(main.as_ref()) {
+            return;
+        }
+        let h = self.inv.held_slot as usize;
+        self.inv.set(Inv::Main, h, off);
+        self.inv.set(Inv::Offhand, 0, main);
+        self.send_inventory(shared);
+        self.events.push(Event::Equipment);
+    }
+
     pub fn send_inventory(&mut self, shared: &Shared) {
         use super::inventory::{inventory_content, window};
         let t = &shared.tables;
@@ -1878,6 +1911,15 @@ impl Session {
                 // 畑に落ちた（踏み荒らすかは players.rs。Java: 落ちた高さ − 0.5 の確率）
                 if self.fall_distance > 0.5 && name(h) == "minecraft:farmland" {
                     self.events.push(Event::Trample(at, self.fall_distance));
+                }
+                // とがった鍾乳石・つららの先に落ちた: 落ちた高さ + 2.5 の 2 倍（Java の SpeleothemBlock.fallOn）
+                if self.fall_distance > 0.5 && super::blocks::speleothem::is_spike(&shared.blocks, h) {
+                    let boost = self.body.effects.level(super::effects::JUMP_BOOST) as f32;
+                    let dmg = ((self.fall_distance + 2.5 - 3.0 - boost) * 2.0).ceil();
+                    if dmg >= 1.0 {
+                        super::survival::hurt(self, shared, dmg, super::survival::Source::new("death.attack.stalagmite", false, true, false));
+                    }
+                    self.fall_distance = 0.0;
                 }
                 if self.fall_distance > 3.0 {
                     let n = name(h);

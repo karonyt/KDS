@@ -9,6 +9,7 @@
 //! 予約はチャンクの PendingTicks 記録（0x33、BDS と同じ形）に書く（save.rs）。
 
 pub mod copper;
+pub mod cauldron;
 pub mod fall;
 pub mod grow;
 pub mod kind;
@@ -257,6 +258,12 @@ impl<'a> Tk<'a> {
         self.ents.spawn_item(self.sh, self.sessions, self.out, st, pos, v, 10);
     }
 
+    /// 下がっているつららを落とす（とけた。src/game/blocks/speleothem.rs）
+    pub fn icicle_fall(&mut self, p: [i32; 3]) {
+        super::blocks::speleothem_fall(self.sessions, self.sh, p, self.out, self.ents, self.rng);
+        self.cache.clear();
+    }
+
     /// 支えの確かめ・隣で決まる形（src/game/blocks の can_stay と derive）。
     pub fn support(&mut self, p: [i32; 3]) {
         let n = self.n_set;
@@ -393,6 +400,8 @@ impl Ticker {
                 random_tick(&mut tk, p, rid);
             }
         }
+        // 着いた落ちるブロックを置く（mobs/falling.rs → fall.rs）
+        fall::land_all(&mut tk);
         // 3. 隣の変化（このあいだに変わったもの全部。上限を超えた分は次へ）
         self.pending.extend(w.take_changes());
         let n = self.pending.len().min(CHANGE_CAP);
@@ -526,6 +535,7 @@ fn scheduled(tk: &mut Tk, p: [i32; 3], rid: u32) {
     match tk.info(r).k {
         K::Liquid { .. } => liquid::scheduled(tk, p, r),
         K::Fire | K::SoulFire => nature::fire_tick(tk, p, r),
+        K::Cauldron => cauldron::rain_tick(tk, p, r),
         _ => {}
     }
 }
@@ -554,6 +564,9 @@ fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Fire | K::SoulFire => nature::fire_tick(tk, p, rid),
         K::Farmland => nature::farmland_random(tk, p, rid),
         K::Vine => nature::vine_random(tk, p, rid),
+        K::Icicle => nature::icicle_random(tk, p, rid),
+        K::Dripstone => nature::dripstone_random(tk, p, rid),
+        K::Cauldron => cauldron::arm(tk, p, rid),
         K::Liquid { t: kind::Liq::Lava, .. } => nature::lava_random(tk, p),
         // 銅の錆び（copper.rs）
         _ if tk.info(rid).random => copper::random_tick(tk, p, rid),
@@ -647,6 +660,12 @@ fn displace(tk: &mut Tk, c: &Change) {
 
 /// 隣が変わった（dragonfly の NeighbourUpdateTick）。
 fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
+    if q == changed {
+        let r = tk.get(q);
+        if r != UNLOADED && tk.info(r).k == K::Cauldron {
+            cauldron::arm(tk, q, r);
+        }
+    }
     let (a, b) = tk.layers(q);
     let ia = tk.info(a);
     let mut support = !ia.full && a != tk.k.air && a != UNLOADED;

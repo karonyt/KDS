@@ -108,6 +108,11 @@ async function names (b) {
 }
 
 async function breakPlace (b) {
+  // まわりを空けて床を敷く（試験のワールドの出現地点の近くには建物がある。壁越しに置く・使うとチート対策に断られる）
+  b.chat('/fill ~-4 ~ ~-4 ~4 ~4 ~4 air')
+  await sleep(500)
+  b.chat('/fill ~-4 ~-2 ~-4 ~4 ~-1 ~4 stone')
+  await sleep(1200)
   const p = b.entity.position.floored()
   // 足もとの横のブロックを壊して置き直す
   let target = null

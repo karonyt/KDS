@@ -238,7 +238,7 @@ pub fn biome_id_of(name: &str) -> Option<(String, u32)> {
 }
 
 /// /locate biome: 保存してあるチャンクの中で、from から四角の輪で外へ 64 ブロックおきに探す（半径 3200 まで）。
-/// BDS は生成の仕組みから探すので、まだ無い所も見つける。karo は生成済みの所だけ。y は地表（Data3D の高さ）
+/// そこに無ければ、BDS と同じく生成の仕組みから探す（まだ無い所・洞窟のバイオームも。半径 6400）。y は地表（Data3D の高さ）
 pub fn locate_biome(sh: &Shared, name: &str, from: [i32; 2]) -> Option<(String, [i32; 3])> {
     let (full, want) = biome_id_of(name)?;
     let w = sh.world()?;
@@ -257,10 +257,15 @@ pub fn locate_biome(sh: &Shared, name: &str, from: [i32; 2]) -> Option<(String, 
                 if biome_in_data3d(&raw, [x, top.max(-64), z]) == Some(want) {
                     return Some((full, [x, top, z]));
                 }
+                // 洞窟のバイオーム（氷の洞窟・鍾乳洞など）は地表より下にある
+                if let Some(y) = (-64..top).step_by(16).find(|y| biome_in_data3d(&raw, [x, *y, z]) == Some(want)) {
+                    return Some((full, [x, y + 8, z]));
+                }
             }
         }
     }
-    None
+    // まだ作っていない所は、生成の仕組みから探す（バニラの地形のワールドだけ）
+    crate::worldgen::server::locate_biome(0, want, from[0], from[1], 6400, 64).map(|p| (full, p))
 }
 
 /// チャンクの Data3D からバイオームの番号（地上のみ。y は -64 から 16 ずつの区切り）
@@ -350,6 +355,8 @@ pub const NATURAL: &[&str] = &[
     "minecraft:husk",
     "minecraft:stray",
     "minecraft:witch",
+    // 1.26.70: 氷の洞窟・凍った山のフロストバイト
+    "minecraft:frostbite",
 ];
 
 /// 空の明るさ（時刻から。0〜15）。
@@ -498,6 +505,29 @@ mod tests {
         assert_eq!((c.weight, c.herd, c.density), (30, (1, 3), (4, 6)));
         assert_eq!(c.on, vec!["minecraft:grass_block".to_string(), "minecraft:stone".to_string()]);
         assert!(c.biome.as_ref().unwrap().eval(&|t| t == "forest"));
+    }
+
+    /// フロストバイト（26.70）: 氷の洞窟では地上でも地下でも湧き、凍った海・川・凍った山頂・氷樹では地上だけ。平原では湧かない
+    #[test]
+    fn frostbite_rules() {
+        let raw = include_str!("../../../data/vanilla/1.26.66/bp/spawn_rules/frostbite.json");
+        let j: Value = serde_json::from_str(raw).expect("frostbite.json");
+        let (id, r) = Rules::from_bp(&j).unwrap();
+        assert_eq!(id, "minecraft:frostbite");
+        // (地上で湧く, 地下で湧く)
+        let at = |biome: u32| {
+            let tags = tags_of(biome).expect("タグ");
+            let has = |t: &str| tags.iter().any(|x| x == t);
+            let ok: Vec<&Cond> = r.conds.iter().filter(|c| c.biome.as_ref().is_none_or(|f| f.eval(&has))).collect();
+            (ok.iter().any(|c| c.surface), ok.iter().any(|c| c.underground))
+        };
+        assert_eq!(at(196), (true, true), "氷の洞窟");
+        assert_eq!(at(46), (true, false), "凍った海");
+        assert_eq!(at(11), (true, false), "凍った川");
+        assert_eq!(at(183), (true, false), "凍った山頂");
+        assert_eq!(at(140), (true, false), "氷樹");
+        assert_eq!(at(1), (false, false), "平原");
+        assert!(NATURAL.contains(&"minecraft:frostbite"));
     }
 
     #[test]

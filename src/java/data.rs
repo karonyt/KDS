@@ -106,6 +106,37 @@ fn bedrock_states(s: &str) -> Compound {
 /// - 水・溶岩: liquid_depth（8 以上は落ちている）→ Java の level（同じ数）
 /// - 名前の違うもの（表に名前の無い統合版のブロック）: 近いものへ
 /// - ほか: 同じ統合版の名前の候補のうち、性質（名前と値）の一致がいちばん多いもの（同じなら既定に近いもの）
+/// Java 26.3 に無い統合版のブロック（1.26.70 の方解石・雪レンガ・氷塊レンガ・つららなど）の、見た目と形の近い代わり（統合版の名前）。
+/// 状態（階段の向き・ハーフの上下・塀のつながり・柱の軸）は同じ名前なので、fill_unmatched がそのまま当てる。
+fn java_stand_in(name: &str) -> Option<&'static str> {
+    Some(match name.strip_prefix("minecraft:")? {
+        "calcite_stairs" => "minecraft:diorite_stairs",
+        "calcite_slab" => "minecraft:diorite_slab",
+        "calcite_double_slab" => "minecraft:diorite_double_slab",
+        "calcite_wall" | "polished_calcite_wall" | "polished_calcite_brick_wall" | "snow_brick_wall" => "minecraft:diorite_wall",
+        "calcite_pillar" => "minecraft:quartz_pillar",
+        "polished_calcite" => "minecraft:polished_diorite",
+        "polished_calcite_stairs" => "minecraft:polished_diorite_stairs",
+        "polished_calcite_slab" => "minecraft:polished_diorite_slab",
+        "polished_calcite_double_slab" => "minecraft:polished_diorite_double_slab",
+        "polished_calcite_bricks" => "minecraft:quartz_bricks",
+        "polished_calcite_brick_stairs" | "snow_brick_stairs" => "minecraft:quartz_stairs",
+        "polished_calcite_brick_slab" | "snow_brick_slab" => "minecraft:quartz_slab",
+        "polished_calcite_brick_double_slab" | "snow_brick_double_slab" => "minecraft:quartz_double_slab",
+        "snow_bricks" => "minecraft:snow",
+        "packed_ice_bricks" | "chiseled_packed_ice" => "minecraft:packed_ice",
+        "packed_ice_brick_stairs" => "minecraft:prismarine_bricks_stairs",
+        "packed_ice_brick_slab" => "minecraft:prismarine_brick_slab",
+        "packed_ice_brick_double_slab" => "minecraft:prismarine_brick_double_slab",
+        "packed_ice_brick_wall" => "minecraft:prismarine_wall",
+        "brittle_ice" => "minecraft:frosted_ice",
+        "chiseled_soulshale" => "minecraft:chiseled_deepslate",
+        "icicle" => "minecraft:pointed_dripstone",
+        "ice_crystal" => "minecraft:amethyst_cluster",
+        _ => return None,
+    })
+}
+
 fn fill_unmatched(blocks: &Blocks, cands: &HashMap<String, Vec<(u32, Compound, usize)>>, from: &mut HashMap<u32, u32>, by_name_state: &dyn Fn(&str, &str) -> Option<u32>) -> usize {
     let mut added = 0;
     for b in &blocks.states {
@@ -126,7 +157,7 @@ fn fill_unmatched(blocks: &Blocks, cands: &HashMap<String, Vec<(u32, Compound, u
             _ => None,
         };
         let pick = pick.or_else(|| {
-            let list = cands.get(&b.name)?;
+            let list = cands.get(&b.name).or_else(|| cands.get(java_stand_in(&b.name)?))?;
             let mut best: Option<(u32, usize, usize)> = None;
             for (j, st, diff) in list {
                 let score = b.states.0.iter().filter(|(k, v)| st.get(k) == Some(v)).count();
@@ -347,11 +378,32 @@ impl JavaData {
     }
 
     pub fn item_of(&self, bedrock_name: &str, meta: u32) -> Option<u32> {
-        self.item_from.get(bedrock_name).and_then(|v| v.iter().find(|(d, _)| *d == meta).map(|e| e.1)).or_else(|| self.item_from_name.get(bedrock_name).copied())
+        self.item_from
+            .get(bedrock_name)
+            .and_then(|v| v.iter().find(|(d, _)| *d == meta).map(|e| e.1))
+            .or_else(|| self.item_from_name.get(bedrock_name).copied())
+            // Java 26.3 に無い 1.26.70 の物: 近い物で見せる
+            .or_else(|| {
+                let n = match bedrock_name {
+                    "minecraft:ice_ball" => "minecraft:snowball",
+                    "minecraft:music_disc_flurry" => "minecraft:music_disc_wait",
+                    "minecraft:frostbite_spawn_egg" => "minecraft:stray_spawn_egg",
+                    n => java_stand_in(n)?,
+                };
+                self.item_from_name.get(n).copied()
+            })
     }
 
     pub fn entity_of(&self, bedrock: &str) -> Option<u32> {
-        self.entity_from.get(bedrock).copied()
+        self.entity_from.get(bedrock).copied().or_else(|| {
+            // Java 26.3 に無い 1.26.70 のもの: フロストバイトはゾンビ・氷の玉は雪玉として見せる
+            let n = match bedrock.trim_start_matches("minecraft:") {
+                "frostbite" => "minecraft:zombie",
+                "ice_ball" => "minecraft:snowball",
+                _ => return None,
+            };
+            self.entity_from.get(n).or_else(|| self.entity_from.get(n.trim_start_matches("minecraft:"))).copied()
+        })
     }
 
     pub fn registry_index(&self, reg: &str, entry: &str) -> Option<u32> {

@@ -127,6 +127,10 @@ fn send(tx: &Sender<super::net::WCmd>, w: W) {
 }
 
 /// Java の種類の番号（名前から）
+pub(crate) fn jtype_pub(data: &JavaData, name: &str) -> Option<u32> {
+    jtype(data, name)
+}
+
 fn jtype(data: &JavaData, name: &str) -> Option<u32> {
     static M: OnceLock<HashMap<String, u32>> = OnceLock::new();
     M.get_or_init(|| data.entities.iter().enumerate().map(|(i, e)| (e.name.trim_start_matches("minecraft:").to_string(), i as u32)).collect()).get(name).copied()
@@ -471,6 +475,9 @@ fn send_link(tx: &Sender<super::net::WCmd>, data: &JavaData, id: i32, holder: i3
 
 /// 大きさ（attribute 30 = scale。26.3 の BuiltInRegistries.ATTRIBUTE）
 const ATTR_SCALE: i32 = 30;
+/// 26.3 の属性の番号（minecraft-data pc/26.3 attributes.json）
+const ATTR_MOVEMENT_SPEED: i32 = 26;
+const ATTR_JUMP_STRENGTH: i32 = 19;
 const ATTR_MAX_HEALTH: i32 = 23;
 /// 26.3 の Attributes の登録順（air_drag_modifier 0・armor 1・…・attack_speed 5）
 const ATTR_ATTACK_SPEED: i32 = 5;
@@ -653,7 +660,7 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
             continue;
         }
         let Some(ty) = data.entity_of(p.name) else { continue };
-        seen.push(Seen { rid: p.rid, ty, pos: p.pos, yaw: p.yaw, pitch: p.pitch, head: p.yaw, health: 1.0, item: None, equip: Eq::None, on_ground: false, data: p.data, src: Src::Hook });
+        seen.push(Seen { rid: p.rid, ty, pos: p.pos, yaw: p.yaw, pitch: p.pitch, head: p.yaw, health: 1.0, item: None, equip: Eq::None, on_ground: false, data: p.block.map(|b| data.state_of(b) as i32).unwrap_or(p.data), src: Src::Hook });
     }
     let rm: Vec<u64> = if jp.ents.is_empty() {
         vec![]
@@ -785,6 +792,13 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                     }
                     if scale != 1.0 {
                         send_attr(&tx, data, x.rid as i32, &[(ATTR_SCALE, scale as f64)]);
+                    }
+                    // 馬の仲間: 速さと跳ぶ力（Java は乗った人のクライアントが馬を動かすので、無いと既定の 0.7 / 0.225 で動く）
+                    if let Src::Mob(m, _) = &x.src {
+                        if m.jump_strength > 0.0 {
+                            let sp = m.move_speed.unwrap_or(m.def().speed);
+                            send_attr(&tx, data, x.rid as i32, &[(ATTR_MOVEMENT_SPEED, sp as f64), (ATTR_JUMP_STRENGTH, m.jump_strength as f64)]);
+                        }
                     }
                     if eh != 0 {
                         send_equipment(&tx, data, x.rid, &conv(&x.equip));
@@ -1006,6 +1020,13 @@ fn sync_self(jp: &mut JP, s: &Session, data: &JavaData) {
     let info = &data.entities[pt as usize];
     let bed = s.body.sleeping.filter(|_| !s.dead);
     if jp.ev.self_sleep != Some(bed) {
+        // 眠っていたのが起きた: 自分にも ANIMATE 0（起きる）を送る。Java の画面はこれで寝床の暗い画面を閉じる
+        // （姿勢を立つに戻すだけでは「眠っている」のまま。ほかの人の起きるは observe が送る）
+        if matches!(jp.ev.self_sleep, Some(Some(_))) && bed.is_none() {
+            let mut w = pk!(data, "CLIENTBOUND_ANIMATE");
+            w.varint(jp.rid as i32).u8(0);
+            jp.send(w);
+        }
         jp.ev.self_sleep = Some(bed);
         let mut m = Meta::new(info);
         m.pose(if bed.is_some() { meta::SLEEPING } else { meta::STANDING });

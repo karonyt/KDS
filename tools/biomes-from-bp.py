@@ -27,6 +27,8 @@ IDS = {
     "soulsand_valley": 178, "crimson_forest": 179, "warped_forest": 180, "basalt_deltas": 181, "jagged_peaks": 182,
     "frozen_peaks": 183, "snowy_slopes": 184, "grove": 185, "meadow": 186, "lush_caves": 187, "dripstone_caves": 188,
     "stony_peaks": 189, "deep_dark": 190, "mangrove_swamp": 191, "cherry_grove": 192, "pale_garden": 193,
+    # BDS 1.26.70.3 で /locate biome の場所へ行き、保存された Data3D から読んだ番号（2026-12-09）
+    "sulfur_caves": 194, "dappled_forest": 195, "ice_caves": 196,
 }
 
 src, dst = sys.argv[1], sys.argv[2]

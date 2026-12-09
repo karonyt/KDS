@@ -49,6 +49,39 @@ pub fn locate_map(dim: i32, structure: &str, x: i32, z: i32, radius: i32, skip: 
     shared.ow.structures.locate_map(&shared.ow.dim, structure, x, z, radius, skip)
 }
 
+/// /locate biome: 生成の仕組み（気候の雑音）から探す。まだ作っていない所・洞窟のバイオームも見つかる（BDS と同じ）。
+/// want は統合版のバイオーム番号。(x, z) から四角の輪で外へ step ブロックおき、radius ブロックまで。
+pub fn locate_biome(dim: i32, want: u32, x: i32, z: i32, radius: i32, step: i32) -> Option<[i32; 3]> {
+    let Some(Server::Vanilla { shared, biome_ids, .. }) = get_dim(dim) else { return None };
+    let d = &shared.ow.dim;
+    if !biome_ids.contains(&want) {
+        return None;
+    }
+    let mut ctx = super::density::Ctx::new(&d.graph, 1 << 28, 1 << 28, d.min_y, d.noise_height);
+    let (mut col, mut scratch) = (vec![], vec![]);
+    for r in 0..=(radius / step.max(1)) {
+        for i in -r..=r {
+            let ring: [(i32, i32); 4] = [(i, -r), (i, r), (-r, i), (r, i)];
+            for (k, (dx, dz)) in ring.into_iter().enumerate() {
+                if r == 0 && k > 0 || (k >= 2 && (i == -r || i == r)) {
+                    continue;
+                }
+                let (bx, bz) = (x + dx * step, z + dz * step);
+                d.biome_column(&mut ctx, bx & !3, bz & !3, &mut col, &mut scratch);
+                let hit: Vec<usize> = col.iter().enumerate().filter(|(_, b)| biome_ids.get(**b as usize) == Some(&want)).map(|(q, _)| q).collect();
+                if hit.is_empty() {
+                    continue;
+                }
+                // 地表のバイオームは海面の高さ、洞窟のバイオームは当たった範囲のまん中
+                let sea = ((63 - d.min_y) / 4) as usize;
+                let q = if hit.contains(&sea) { sea } else { hit[hit.len() / 2] };
+                return Some([bx, d.min_y + q as i32 * 4, bz]);
+            }
+        }
+    }
+    None
+}
+
 /// その位置を箱に含む構造物の名前（Java の名前。ScriptAPI の getGeneratedStructures 用）
 pub fn structures_at(dim: i32, x: i32, y: i32, z: i32) -> Vec<String> {
     let Some(Server::Vanilla { shared, .. }) = get_dim(dim) else { return vec![] };

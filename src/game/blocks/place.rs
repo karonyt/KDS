@@ -194,13 +194,13 @@ impl<'a> Ctx<'a> {
     fn opaque(&self, rid: u32) -> bool {
         !self.is_air(rid) && self.shared.tables.blocks.get(&rid).map(|b| b.diffuse.unwrap_or(15) == 15).unwrap_or(true)
     }
-    fn i(&self, rid: u32, k: &str) -> Option<i32> {
+    pub(super) fn i(&self, rid: u32, k: &str) -> Option<i32> {
         state::get_i(&self.shared.blocks, rid, k)
     }
-    fn s(&self, rid: u32, k: &str) -> Option<&'a str> {
+    pub(super) fn s(&self, rid: u32, k: &str) -> Option<&'a str> {
         state::get_s(&self.shared.blocks, rid, k)
     }
-    fn set(&self, rid: u32, ch: &[(&str, V)]) -> u32 {
+    pub(super) fn set(&self, rid: u32, ch: &[(&str, V)]) -> u32 {
         state::set(&self.shared.blocks, rid, ch)
     }
     fn of(&self, name: &str, ch: &[(&str, V)]) -> Option<u32> {
@@ -333,7 +333,10 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
     let has = |k: &str| state::has(blocks, block, k);
     let mut rid = block;
 
-    if has("weirdo_direction") {
+    if super::speleothem::is(&n) {
+        // 鍾乳石・つらら: 下面に当てたら下げる。置けない向きなら逆、どちらも駄目なら置けない（speleothem.rs）
+        rid = super::speleothem::placed(c, pos, rid, face, false)?;
+    } else if has("weirdo_direction") {
         // 階段: 向きはプレイヤーの向き、下面か上半分に当てたら逆さ
         rid = c.set(rid, &[("weirdo_direction", V::I(3 - dir as i32)), ("upside_down_bit", V::B(top_half))]);
     } else if is_slab(&n) {
@@ -766,6 +769,16 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
             return crate::game::bp::block::stays(x, |f| c.name(c.get(side(p, opposite_face(f)))).to_string());
         }
     }
+    if super::speleothem::is(n) {
+        return super::speleothem::can_stay(c, p, rid);
+    }
+    // アメジストの塊・芽、氷の結晶（1.26.70）: 付いている面のブロックが固くなければ壊れる
+    if matches!(n, "amethyst_cluster" | "small_amethyst_bud" | "medium_amethyst_bud" | "large_amethyst_bud" | "ice_crystal") {
+        if let Some(f) = c.s(rid, "minecraft:block_face").and_then(|t| FACE_NAMES.iter().position(|x| *x == t)) {
+            let f = f as u8;
+            return c.solid(side(p, opposite_face(f)), f);
+        }
+    }
     let below = side(p, 0);
     if n == "portal" {
         // ネザーゲート: 軸の両隣と上下が、ゲートか黒曜石でなければ消える（1 か所壊すと連鎖して全部消える）
@@ -942,6 +955,9 @@ fn is_thin(c: &Ctx, rid: u32) -> bool {
 pub fn derive(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
     let blocks = &c.shared.blocks;
     let n = c.name(rid);
+    if super::speleothem::is(n) {
+        return super::speleothem::derive(c, p, rid);
+    }
     if state::has(blocks, rid, "minecraft:corner") {
         return c.set(rid, &[("minecraft:corner", V::S(stairs_corner(c, p, rid)))]);
     }

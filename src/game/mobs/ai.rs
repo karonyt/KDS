@@ -199,6 +199,25 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                 }
             }
             match (target, hostile_now) {
+                // フロストバイトの 4 体に 1 体は氷の玉を投げる型（bp: as_ranged_* が 25%）。5 マスより遠いと投げ、3 マスより近いと殴る
+                // （target_nearby_sensor の inside 3・outside 5。間は前のまま）。投げる間隔は 1〜2 秒・16 マスまで
+                (Some(p), true) if d.id == "minecraft:frostbite" && frostbite_ranged(m) && {
+                    let dist = dist2(m.eye(), p.eye).sqrt();
+                    if dist > 5.0 {
+                        m.ai.x.props2[0] = 1;
+                    } else if dist < 3.0 {
+                        m.ai.x.props2[0] = 0;
+                    }
+                    m.ai.x.props2[0] == 1
+                } => {
+                    let dist = dist2(m.eye(), p.eye).sqrt();
+                    m.ai.look_at = Some(p.eye);
+                    go_to(m, c, p.feet, 1.0);
+                    if dist <= 16.0 && m.ai.attack_cd == 0 && sees(c, m.eye(), p.eye) {
+                        m.ai.attack_cd = ((1.0 + c.rng.f32()) * 20.0) as u32;
+                        c.actions.push(Action::Shoot { mob: m.rid, to: [p.feet[0], p.feet[1] + 1.0, p.feet[2]] });
+                    }
+                }
                 (Some(p), true) => chase_and_hit(m, c, &p),
                 (Some(_), false) if d.brain == Brain::Spider => {
                     m.ai.target = None;
@@ -650,6 +669,11 @@ pub fn ender_holdable(sh: &Shared, rid: u32) -> bool {
     )
 }
 
+/// フロストバイトが投げる型か（出たときに 25%。番号から決めるので、保存をまたいでも同じ個体は同じ）
+pub(super) fn frostbite_ranged(m: &Mob) -> bool {
+    (m.rid.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) % 4 == 0
+}
+
 pub(super) fn chase_and_hit(m: &mut Mob, c: &mut Ctx, p: &PlayerView) {
     let d = m.def();
     m.ai.look_at = Some(p.eye);
@@ -924,7 +948,7 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
             m.ai.goal = None;
             return;
         }
-        let s = d.speed * mult * (m.effects.movement() / 0.1);
+        let s = d.speed * mult * super::more::zombie_baby_speed(m) * (m.effects.movement() / 0.1);
         let v = (1.2 * 0.98 * s * s).max(0.02);
         m.vel = [dx / l3 * v, dy / l3 * v, dz / l3 * v];
         if l > 0.01 {
@@ -944,7 +968,7 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
     // 向きを回す（1 tick に 90 度まで）→ 向いた方へ進む
     m.yaw = rotlerp(m.yaw, (-dx.atan2(dz)).to_degrees(), 90.0);
     let (fx, fz) = (-m.yaw.to_radians().sin(), m.yaw.to_radians().cos());
-    let s = d.speed * mult * (m.effects.movement() / 0.1);
+    let s = d.speed * mult * super::more::zombie_baby_speed(m) * (m.effects.movement() / 0.1);
     let mut a = if m.on_ground && !water { 0.98 * s * s } else { 0.98 * s * 0.02 };
     // 滑る地面では歩く力が弱い（Java: 0.546³ / 摩擦³）
     if m.on_ground && m.slip > 0.0 {

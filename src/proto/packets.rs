@@ -1067,11 +1067,13 @@ pub struct PlayerMeta {
     pub seat: Option<([f32; 3], Option<f32>)>,
     /// 眠っているベッド（頭の側の位置）。PlayerFlags（26）の眠る（1 << 1）と BedPosition（28）
     pub bed: Option<[i32; 3]>,
+    /// 凍え（0〜140。FreezingEffectStrength（120）= 凍え ÷ 140。画面の霜と震え）
+    pub freeze: u8,
 }
 
 impl Default for PlayerMeta {
     fn default() -> Self {
-        Self { extra_flags: 0, breathing: true, air: 300, air_max: 300, effect_colour: 0, effect_ambient: false, flags2: 0, ghost: false, seat: None, bed: None }
+        Self { extra_flags: 0, breathing: true, air: 300, air_max: 300, effect_colour: 0, effect_ambient: false, flags2: 0, ghost: false, seat: None, bed: None, freeze: 0 }
     }
 }
 
@@ -1081,7 +1083,7 @@ pub fn write_player_metadata_with(w: &mut Writer, name: Option<&str>, m: &Player
     let riding: i64 = if m.seat.is_some() { 1 << 2 } else { 0 };
     let flags: i64 = (1 << 14) | (1 << 15) | (1 << 19) | (if m.breathing { 1 << 35 } else { 0 }) | body | m.extra_flags | riding;
     let lock = m.seat.and_then(|s| s.1);
-    let n = 11 + name.is_some() as u32 + (m.flags2 != 0) as u32 + m.seat.is_some() as u32 + 2 * lock.is_some() as u32;
+    let n = 12 + name.is_some() as u32 + (m.flags2 != 0) as u32 + m.seat.is_some() as u32 + 2 * lock.is_some() as u32;
     // 型は varu32 のあとに同じ値の u8（legacy）。キーは小さい順。
     let ty = |w: &mut Writer, key: u32, t: u32| {
         w.varu32(key).varu32(t).u8(t as u8);
@@ -1127,6 +1129,8 @@ pub fn write_player_metadata_with(w: &mut Writer, name: Option<&str>, m: &Player
         ty(w, 92, 7);
         w.vari64(m.flags2); // flags（64 番以降）
     }
+    ty(w, 120, 3);
+    w.f32(m.freeze as f32 / 140.0); // FreezingEffectStrength（BDS 1.26.70 で 1 tick に 1/140 ずつ増えるのを見た）
 }
 
 /// SetActorData（状態つき）
@@ -1451,6 +1455,8 @@ pub mod input {
     pub const MISSED_SWING: u32 = 39;
     pub const START_JUMPING: u32 = 31;
     pub const VERTICAL_COLLISION: u32 = 50;
+    /// 26.70 から: 左手と持ち替えるキー（1.26.66 の InternalUpdate と同じ位置）
+    pub const SWAP_OFFHAND: u32 = 65;
 }
 
 /// 翻訳つきのメッセージ（クライアントの言語で出る。例: death.attack.fall）
