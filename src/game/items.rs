@@ -121,6 +121,27 @@ pub struct BlockProps {
 /// ドロップの 1 つの結果（アイテム, meta, 数）と割合。
 pub type Outcome = (Vec<(String, u32, u8)>, f32);
 
+/// 落とす物の表が BDS と違うブロックの決まり（BDS 1.26.70.3 に全ブロックを destroy させて比べた。12/10 tools/use-cmp/drops.py）
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DropFix {
+    /// 何も落とさない（強化された深層岩・実の無いスイートベリーの低木）
+    Nothing,
+    /// アメジストの塊: ツルハシで 4・ほかは 2
+    Amethyst,
+    /// キノコブロック: 0〜2 個（−6〜2 の乱数を 0 で切る）
+    Mushroom(&'static str),
+    /// メロン・カボチャの茎: 3 回、(growth+1)/15 の確率で種 1 つ
+    Stem(&'static str, u8),
+    /// ツイスティングバイン・ウィーピングバイン: ハサミ・シルクタッチ以外は 33%
+    Vines,
+    /// クモの巣: 剣で糸・ハサミで巣・ほかは無し
+    Web,
+    /// 育ちきっていないピッチャー植物: さや 1 つ
+    PitcherPod,
+    /// 化石化したオークのハーフブロック 2 枚重ね: オークのハーフブロック 2 つ
+    TwoOakSlabs,
+}
+
 #[derive(Clone, Debug)]
 pub enum Descriptor {
     Any,
@@ -145,6 +166,8 @@ pub struct Tables {
     by_name: HashMap<String, usize>,
     pub blocks: crate::game::redstone::kind::Map<u32, BlockProps>,
     pub drop_table: Vec<Vec<Outcome>>,
+    /// 落とす物の表（dragonfly）が BDS と違うブロックの直し（ブロックの番号 → 決まり）
+    drop_fix: HashMap<u32, DropFix>,
     pub recipes: HashMap<u32, Recipe>,
     /// クリエイティブの番号 → アイテム
     pub creative: HashMap<u32, Stack>,
@@ -329,7 +352,29 @@ impl Tables {
                     .collect()
             })
             .collect();
-        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, recipes: HashMap::new(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
+        // 落とす物の表の直し
+        let mut drop_fix = HashMap::new();
+        for b in df["blocks"].as_array().into_iter().flatten() {
+            let name = b["name"].as_str().unwrap_or("");
+            let states = states_from_json(&b["states"]);
+            let int = |k: &str| states.int(k).unwrap_or(0) as u8;
+            let fix = match name.trim_start_matches("minecraft:") {
+                "reinforced_deepslate" => DropFix::Nothing,
+                "sweet_berry_bush" if int("growth") < 2 => DropFix::Nothing,
+                "amethyst_cluster" => DropFix::Amethyst,
+                "red_mushroom_block" => DropFix::Mushroom("minecraft:red_mushroom"),
+                "brown_mushroom_block" => DropFix::Mushroom("minecraft:brown_mushroom"),
+                "melon_stem" => DropFix::Stem("minecraft:melon_seeds", int("growth")),
+                "pumpkin_stem" => DropFix::Stem("minecraft:pumpkin_seeds", int("growth")),
+                "twisting_vines" | "weeping_vines" => DropFix::Vines,
+                "web" => DropFix::Web,
+                "pitcher_crop" if int("growth") < 4 => DropFix::PitcherPod,
+                "petrified_oak_double_slab" => DropFix::TwoOakSlabs,
+                _ => continue,
+            };
+            drop_fix.insert(crate::data::network_block_hash(name, &states), fix);
+        }
+        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, recipes: HashMap::new(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
         t.load_recipes(&v.recipes, remap);
         t.load_creative(creative);
         for c in t.creative.values() {
@@ -598,10 +643,58 @@ impl Tables {
         } else {
             0
         };
+        let xp = if silk { 0 } else { rng.range(p.xp[0], p.xp[1]) };
+        if let Some(out) = self.fixed_drops(hash, tool.as_ref().map(|(t, _)| t.as_str()), shears, silk, rng) {
+            return (out, xp);
+        }
         let Some(idx) = p.drops[which].or(p.drops[0]) else { return (vec![], 0) };
         let out = self.pick_drops(idx, rng);
-        let xp = if silk { 0 } else { rng.range(p.xp[0], p.xp[1]) };
         (out, xp)
+    }
+
+    /// 表が BDS と違うブロックの落とす物（決まりが無い・表のままでよいときは None）
+    fn fixed_drops(&self, hash: u32, tool: Option<&str>, shears: bool, silk: bool, rng: &mut Rng) -> Option<Vec<Stack>> {
+        let fix = *self.drop_fix.get(&hash)?;
+        let mk = |name: &str, count: i32| -> Vec<Stack> {
+            match self.by_name(name) {
+                Some(i) if count > 0 => vec![Stack { id: i.id, meta: 0, count: count.min(64) as u8, block_rid: self.item_block(name, 0), nbt: None, stack_id: 0 }],
+                _ => vec![],
+            }
+        };
+        Some(match fix {
+            DropFix::Nothing => vec![],
+            DropFix::Amethyst if silk => return None,
+            DropFix::Amethyst => mk("minecraft:amethyst_shard", if tool == Some("pickaxe") { 4 } else { 2 }),
+            DropFix::Mushroom(_) if silk => return None,
+            DropFix::Mushroom(m) => mk(m, rng.range(-6, 2)),
+            DropFix::Stem(seed, growth) => mk(seed, (0..3).filter(|_| rng.f32() < (growth as f32 + 1.0) / 15.0).count() as i32),
+            DropFix::Vines if shears || silk => return None,
+            DropFix::Vines if rng.f32() < 0.33 => return None,
+            DropFix::Vines => vec![],
+            DropFix::Web if shears || silk => mk("minecraft:web", 1),
+            DropFix::Web if tool == Some("sword") => mk("minecraft:string", 1),
+            DropFix::Web => vec![],
+            DropFix::PitcherPod => mk("minecraft:pitcher_pod", 1),
+            DropFix::TwoOakSlabs => mk("minecraft:oak_slab", 2),
+        })
+    }
+
+    /// 適正な道具で壊したときに落とす物（シルクタッチ・ハサミなし）。/setblock・/fill の destroy が使う
+    /// （BDS 1.26.70.3: destroy は石や鉱石も落とす＝道具が要るブロックも掘れた扱い。12/10 tools/use-cmp/drops.py）
+    pub fn drops_with_right_tool(&self, hash: u32, rng: &mut Rng) -> Vec<Stack> {
+        let Some(p) = self.blocks.get(&hash) else { return vec![] };
+        // ハサミでしか採れない物（ツタ・ネザースプラウト）は落とさない。クモの巣は糸（BDS）。アメジストの塊は 2（ツルハシなしの数）
+        if !p.harvest.is_empty() && p.harvest.iter().all(|(k, _)| k == "shears") {
+            return vec![];
+        }
+        let web = self.drop_fix.get(&hash) == Some(&DropFix::Web);
+        if let Some(out) = self.fixed_drops(hash, web.then_some("sword"), false, false, rng) {
+            return out;
+        }
+        match p.drops[0] {
+            Some(idx) => self.pick_drops(idx, rng),
+            None => vec![],
+        }
     }
 
     /// アイテムの名前から、置くブロックの番号（クリエイティブの一覧に同じ物があればそれ）。
@@ -628,5 +721,58 @@ pub fn has_silk_touch(nbt: &Compound) -> bool {
     match nbt.get("ench") {
         Some(Value::List(_, l)) => l.iter().any(|e| matches!(e, Value::Compound(c) if c.int("id") == Some(16))),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod drop_names {
+    use super::*;
+
+    /// ブロックが落とす物の表の名前が、全部アイテム表にある（無い名前は pick_drops で黙って飛ばされる）
+    #[test]
+    fn drop_names_resolve() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let mut bad = std::collections::BTreeSet::new();
+        for table in &t.drop_table {
+            for o in table {
+                for (name, _, _) in &o.0 {
+                    if t.by_name(name).is_none() {
+                        bad.insert(name.clone());
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "アイテム表に無い名前: {bad:?}");
+    }
+    #[test]
+    fn drops_that_differ_from_the_table() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let b = crate::data::Blocks::load();
+        let mut rng = Rng(7);
+        let hash = |name: &str| b.default_of(name).unwrap().network_hash;
+        let tool = |name: &str| {
+            let i = t.by_name(name).unwrap();
+            Stack { id: i.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 }
+        };
+        let names = |v: &[Stack]| v.iter().map(|s| (t.name(s.id).to_string(), s.count)).collect::<Vec<_>>();
+        // 強化された深層岩は何も落とさない（BDS）
+        assert!(t.drops_for(hash("minecraft:reinforced_deepslate"), Some(&tool("minecraft:netherite_pickaxe")), &mut rng).0.is_empty());
+        // アメジストの塊: ツルハシ 4・素手 2
+        assert_eq!(names(&t.drops_for(hash("minecraft:amethyst_cluster"), Some(&tool("minecraft:iron_pickaxe")), &mut rng).0), vec![("minecraft:amethyst_shard".to_string(), 4)]);
+        assert_eq!(names(&t.drops_for(hash("minecraft:amethyst_cluster"), None, &mut rng).0), vec![("minecraft:amethyst_shard".to_string(), 2)]);
+        // クモの巣: 剣で糸・素手は無し・ハサミで巣
+        assert_eq!(names(&t.drops_for(hash("minecraft:web"), Some(&tool("minecraft:iron_sword")), &mut rng).0), vec![("minecraft:string".to_string(), 1)]);
+        assert!(t.drops_for(hash("minecraft:web"), None, &mut rng).0.is_empty());
+        assert_eq!(names(&t.drops_for(hash("minecraft:web"), Some(&tool("minecraft:shears")), &mut rng).0), vec![("minecraft:web".to_string(), 1)]);
+        // 実の無いスイートベリーは何も落とさない・育っていないピッチャー植物はさや
+        assert!(t.drops_for(hash("minecraft:sweet_berry_bush"), None, &mut rng).0.is_empty());
+        assert_eq!(names(&t.drops_for(hash("minecraft:pitcher_crop"), None, &mut rng).0), vec![("minecraft:pitcher_pod".to_string(), 1)]);
+        // キノコブロックは 0〜2 個（平均 1/3）
+        let n: i32 = (0..900).map(|_| t.drops_for(hash("minecraft:red_mushroom_block"), None, &mut rng).0.iter().map(|s| s.count as i32).sum::<i32>()).sum();
+        assert!((200..400).contains(&n), "キノコ {n}");
+        // destroy（道具の条件を見ない）: 石は落ちる・ツタは落ちない・クモの巣は糸
+        assert_eq!(names(&t.drops_with_right_tool(hash("minecraft:stone"), &mut rng)), vec![("minecraft:cobblestone".to_string(), 1)]);
+        assert!(t.drops_with_right_tool(hash("minecraft:vine"), &mut rng).is_empty());
+        assert_eq!(names(&t.drops_with_right_tool(hash("minecraft:web"), &mut rng)), vec![("minecraft:string".to_string(), 1)]);
     }
 }

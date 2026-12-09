@@ -988,7 +988,9 @@ impl MobTables {
                         }
                         Func::Smelt => {
                             if ctx.on_fire {
-                                let cooked = format!("minecraft:cooked_{}", name.trim_start_matches("minecraft:"));
+                                // 昔の名前（muttonRaw・fish）は今の名前に直してから「cooked_」を付ける
+                                let (base, _) = modern_name(t, name.clone(), meta);
+                                let cooked = format!("minecraft:cooked_{}", base.trim_start_matches("minecraft:"));
                                 if t.by_name(&cooked).is_some() {
                                     name = cooked;
                                 }
@@ -1185,6 +1187,19 @@ pub fn modern_name(t: &Tables, mut name: String, mut meta: u32) -> (String, u32)
         "map" => Some("empty_map".into()),
         "emptyMap" => Some("empty_map".into()),
         "turtle_shell_piece" => Some("turtle_scute".into()),
+        // バケツは値で中身が決まっていた（取引の表の bucket:10 = 溶岩・bucket:5 = フグ入り など）
+        "bucket" if meta != 0 => match meta {
+            1 => Some("milk_bucket".into()),
+            2 => Some("cod_bucket".into()),
+            3 => Some("salmon_bucket".into()),
+            4 => Some("tropical_fish_bucket".into()),
+            5 => Some("pufferfish_bucket".into()),
+            8 => Some("water_bucket".into()),
+            10 => Some("lava_bucket".into()),
+            _ => None,
+        },
+        // 原木は種類ごとの名前になり、値は使わない（取引の表の birch_log:2 など）
+        n if n.ends_with("_log") && meta != 0 => Some(n.to_string()),
         "dye" => Some(DYES[meta as usize & 15].into()),
         "wool" => Some(format!("{}_wool", COLORS[meta as usize & 15])),
         "sapling" => Some(format!("{}_sapling", WOODS[(meta as usize & 7).min(5)])),
@@ -1243,6 +1258,26 @@ mod loot_names {
                 out.push(p);
             }
         }
+    }
+
+    #[test]
+    fn old_names_with_values() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let m = |n: &str, v: u32| modern_name(&t, n.to_string(), v);
+        assert_eq!(m("minecraft:dye", 4), ("minecraft:lapis_lazuli".to_string(), 0));
+        assert_eq!(m("minecraft:dye", 15), ("minecraft:bone_meal".to_string(), 0));
+        assert_eq!(m("minecraft:bucket", 10), ("minecraft:lava_bucket".to_string(), 0));
+        assert_eq!(m("minecraft:bucket", 5), ("minecraft:pufferfish_bucket".to_string(), 0));
+        assert_eq!(m("minecraft:bucket", 0), ("minecraft:bucket".to_string(), 0));
+        assert_eq!(m("minecraft:birch_log", 2), ("minecraft:birch_log".to_string(), 0));
+        assert_eq!(m("minecraft:skull", 1), ("minecraft:wither_skeleton_skull".to_string(), 0));
+        assert_eq!(m("minecraft:wool", 14), ("minecraft:red_wool".to_string(), 0));
+        assert_eq!(m("minecraft:muttonRaw", 0), ("minecraft:mutton".to_string(), 0));
+        assert_eq!(m("minecraft:record_13", 0), ("minecraft:music_disc_13".to_string(), 0));
+        // 値に意味のある物はそのまま
+        assert_eq!(m("minecraft:potion", 8), ("minecraft:potion".to_string(), 8));
+        assert_eq!(m("minecraft:banner", 11), ("minecraft:banner".to_string(), 11));
+        assert_eq!(m("minecraft:emerald", 0), ("minecraft:emerald".to_string(), 0));
     }
 
     /// バニラの戦利品の表（箱・モブ・釣り・交換）の名前が、全部アイテム表にある
