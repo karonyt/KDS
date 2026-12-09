@@ -83,8 +83,8 @@ fn lcg(r: i64, c: i64) -> i64 {
     r.wrapping_mul(r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)).wrapping_add(c)
 }
 
-/// BiomeManager.getFiddledDistance
-fn fiddled_distance(seed: i64, x: i32, y: i32, z: i32, dx: f64, dy: f64, dz: f64) -> f64 {
+/// BiomeManager.getFiddledDistance の、角ごとの揺らし（fx, fy, fz）。角（4 ブロックごとの格子の点）と種だけで決まる
+fn fiddle_of(seed: i64, x: i32, y: i32, z: i32) -> [f64; 3] {
     let mut r = seed;
     for c in [x, y, z, x, y, z] {
         r = lcg(r, c as i64);
@@ -95,7 +95,24 @@ fn fiddled_distance(seed: i64, x: i32, y: i32, z: i32, dx: f64, dy: f64, dz: f64
     let fy = fiddle(r);
     r = lcg(r, seed);
     let fz = fiddle(r);
-    (dz + fz) * (dz + fz) + (dy + fy) * (dy + fy) + (dx + fx) * (dx + fx)
+    [fx, fy, fz]
+}
+
+/// 角の揺らしの控え（スレッドごと・場所で決まる 1 か所に置くだけ）。地表の規則は同じ柱を下から上へたどるので、
+/// 同じ角を何度も引く。毎回計算すると地形生成の 14% をここで使っていた（12/9 に採った）
+const FIDDLE_SLOTS: usize = 8192;
+thread_local! {
+    static FIDDLES: std::cell::RefCell<Vec<(bool, i64, [i32; 3], [f64; 3])>> = std::cell::RefCell::new(vec![(false, 0, [0; 3], [0.0; 3]); FIDDLE_SLOTS]);
+}
+
+#[inline]
+fn fiddle_cached(tab: &mut [(bool, i64, [i32; 3], [f64; 3])], seed: i64, x: i32, y: i32, z: i32) -> [f64; 3] {
+    let h = (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663) ^ (z as u32).wrapping_mul(83492791);
+    let e = &mut tab[(h ^ (h >> 13)) as usize & (FIDDLE_SLOTS - 1)];
+    if !(e.0 && e.1 == seed && e.2 == [x, y, z]) {
+        *e = (true, seed, [x, y, z], fiddle_of(seed, x, y, z));
+    }
+    e.3
 }
 
 /// BiomeManager.obfuscateSeed: SHA-256(種の 8 バイト・小さい桁から) の先頭 8 バイト（小さい桁から）
@@ -152,16 +169,21 @@ impl Proto {
         let (fx, fy, fz) = ((ax & 3) as f64 / 4.0, (ay & 3) as f64 / 4.0, (az & 3) as f64 / 4.0);
         let mut min_i = 0;
         let mut min_d = f64::INFINITY;
-        for i in 0..8 {
-            let (xe, ye, ze) = (i & 4 == 0, i & 2 == 0, i & 1 == 0);
-            let (cx, cy, cz) = (if xe { px } else { px + 1 }, if ye { py } else { py + 1 }, if ze { pz } else { pz + 1 });
-            let (dx, dy, dz) = (if xe { fx } else { fx - 1.0 }, if ye { fy } else { fy - 1.0 }, if ze { fz } else { fz - 1.0 });
-            let d = fiddled_distance(self.zoom_seed, cx, cy, cz, dx, dy, dz);
-            if min_d > d {
-                min_i = i;
-                min_d = d;
+        FIDDLES.with(|t| {
+            let mut t = t.borrow_mut();
+            for i in 0..8 {
+                let (xe, ye, ze) = (i & 4 == 0, i & 2 == 0, i & 1 == 0);
+                let (cx, cy, cz) = (if xe { px } else { px + 1 }, if ye { py } else { py + 1 }, if ze { pz } else { pz + 1 });
+                let (dx, dy, dz) = (if xe { fx } else { fx - 1.0 }, if ye { fy } else { fy - 1.0 }, if ze { fz } else { fz - 1.0 });
+                let [ox, oy, oz] = fiddle_cached(&mut t, self.zoom_seed, cx, cy, cz);
+                // BiomeManager.getFiddledDistance と同じ足し方の順
+                let d = (dz + oz) * (dz + oz) + (dy + oy) * (dy + oy) + (dx + ox) * (dx + ox);
+                if min_d > d {
+                    min_i = i;
+                    min_d = d;
+                }
             }
-        }
+        });
         let bx = if min_i & 4 == 0 { px } else { px + 1 };
         let by = if min_i & 2 == 0 { py } else { py + 1 };
         let bz = if min_i & 1 == 0 { pz } else { pz + 1 };
@@ -889,4 +911,26 @@ fn pressure(d: &Dimension, ctx: &mut Ctx, barrier: &mut f64, x: i32, y: i32, z: 
 #[allow(dead_code)]
 fn _unused() -> (u16, u16) {
     (STONE, WATER)
+}
+
+#[cfg(test)]
+mod fiddle_tests {
+    use super::*;
+    /// 控えを通しても、角の揺らしは毎回計算したものと同じ（置き場所がぶつかっても）
+    #[test]
+    fn cached_fiddle_is_exact() {
+        let mut tab = vec![(false, 0i64, [0i32; 3], [0.0f64; 3]); FIDDLE_SLOTS];
+        let mut s = 0x1234_5678_9abc_def1u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for n in 0..200_000 {
+            let seed = [7i64, -99, 0x5DEECE66D][n % 3];
+            let (x, y, z) = ((rnd() % 64) as i32 - 32, (rnd() % 100) as i32 - 20, (rnd() % 64) as i32 - 32);
+            assert_eq!(fiddle_cached(&mut tab, seed, x, y, z), fiddle_of(seed, x, y, z));
+        }
+    }
 }
