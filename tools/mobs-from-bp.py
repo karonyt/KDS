@@ -24,6 +24,15 @@ RENAME = {
     "minecraft:carrotOnAStick": "minecraft:carrot_on_a_stick",
     "minecraft:appleEnchanted": "minecraft:enchanted_golden_apple",
     "minecraft:melon_block": "minecraft:melon_block",
+    "minecraft:speckled_melon": "minecraft:glistering_melon_slice",
+    "minecraft:turtle_shell_piece": "minecraft:turtle_scute",
+    "minecraft:horsearmorleather": "minecraft:leather_horse_armor",
+    "minecraft:horsearmoriron": "minecraft:iron_horse_armor",
+    "minecraft:horsearmorgold": "minecraft:golden_horse_armor",
+    "minecraft:horsearmordiamond": "minecraft:diamond_horse_armor",
+    "minecraft:totem": "minecraft:totem_of_undying",
+    "minecraft:fireball": "minecraft:fire_charge",
+    "minecraft:netherStar": "minecraft:nether_star",
 }
 
 

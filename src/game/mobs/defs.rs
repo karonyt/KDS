@@ -1026,34 +1026,9 @@ impl MobTables {
                         Func::Other => {}
                     }
                 }
-                // 1.26 で名前の変わった古い名前（釣りの表は古い名前のまま。BDS は読み替える）
-                match (name.as_str(), meta) {
-                    ("minecraft:fish", _) => name = "minecraft:cod".into(),
-                    ("minecraft:netherStar", _) => name = "minecraft:nether_star".into(),
-                    ("minecraft:clownfish", _) => name = "minecraft:tropical_fish".into(),
-                    ("minecraft:waterlily", _) => name = "minecraft:lily_pad".into(),
-                    ("minecraft:dye", 0) => (name, meta) = ("minecraft:ink_sac".into(), 0),
-                    ("minecraft:dye", 3) => (name, meta) = ("minecraft:cocoa_beans".into(), 0),
-                    _ => {}
-                }
-                if t.by_name(&name).is_none() {
-                    let alt = match name.as_str() {
-                        "minecraft:cod" => "minecraft:fish",
-                        "minecraft:tropical_fish" => "minecraft:clownfish",
-                        "minecraft:lily_pad" => "minecraft:waterlily",
-                        _ => "",
-                    };
-                    if !alt.is_empty() {
-                        name = alt.into();
-                    }
-                }
+                (name, meta) = modern_name(t, name, meta);
                 if count <= 0 {
                     return;
-                }
-                // 1.26 では羊毛は色ごとの名前
-                if name == "minecraft:wool" {
-                    name = format!("minecraft:{}_wool", COLORS[meta as usize & 15]);
-                    meta = 0;
                 }
                 let Some(info) = t.by_name(&name) else { return };
                 let max = info.max_count.max(1) as i32;
@@ -1177,4 +1152,123 @@ pub fn actor_type(id: &str) -> i32 {
         0x100
     };
     flags | low
+}
+
+/// 戦利品の表の昔の名前を、今のアイテムの名前に直す（BDS の表は昔の名前のまま。BDS は読み替える。
+/// 直さないと by_name で見つからず、その物だけ黙って出ない）。全部の表の名前が直ることは loot_names::loot_names_resolve で見張る。
+pub fn modern_name(t: &Tables, mut name: String, mut meta: u32) -> (String, u32) {
+    const DYES: [&str; 16] = [
+        "ink_sac", "red_dye", "green_dye", "cocoa_beans", "lapis_lazuli", "purple_dye", "cyan_dye", "light_gray_dye", "gray_dye", "pink_dye", "lime_dye", "yellow_dye", "light_blue_dye", "magenta_dye",
+        "orange_dye", "bone_meal",
+    ];
+    const WOODS: [&str; 6] = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak"];
+    const SKULLS: [&str; 7] = ["skeleton_skull", "wither_skeleton_skull", "zombie_head", "player_head", "creeper_head", "dragon_head", "piglin_head"];
+    let short = name.trim_start_matches("minecraft:").to_string();
+    let new: Option<String> = match short.as_str() {
+        "fish" => Some("cod".into()),
+        "cooked_fish" => Some("cooked_cod".into()),
+        "clownfish" => Some("tropical_fish".into()),
+        "netherStar" => Some("nether_star".into()),
+        "waterlily" => Some("lily_pad".into()),
+        "muttonRaw" => Some("mutton".into()),
+        "muttonCooked" => Some("cooked_mutton".into()),
+        "appleEnchanted" => Some("enchanted_golden_apple".into()),
+        "horsearmoriron" => Some("iron_horse_armor".into()),
+        "horsearmorgold" => Some("golden_horse_armor".into()),
+        "horsearmordiamond" => Some("diamond_horse_armor".into()),
+        "horsearmorleather" => Some("leather_horse_armor".into()),
+        "fireball" => Some("fire_charge".into()),
+        "speckled_melon" => Some("glistering_melon_slice".into()),
+        "totem" => Some("totem_of_undying".into()),
+        "chain" => Some("iron_chain".into()),
+        // 宝の地図（exploration_map の印が付く。白紙の地図に行き先を書いて返す）
+        "map" => Some("empty_map".into()),
+        "emptyMap" => Some("empty_map".into()),
+        "turtle_shell_piece" => Some("turtle_scute".into()),
+        "dye" => Some(DYES[meta as usize & 15].into()),
+        "wool" => Some(format!("{}_wool", COLORS[meta as usize & 15])),
+        "sapling" => Some(format!("{}_sapling", WOODS[(meta as usize & 7).min(5)])),
+        "sign" => Some(format!("{}_sign", WOODS[(meta as usize).min(5)])),
+        "skull" => Some(SKULLS[(meta as usize).min(6)].into()),
+        n if n.starts_with("record_") => Some(format!("music_disc_{}", &n[7..])),
+        _ => None,
+    };
+    if let Some(n) = new {
+        let full = format!("minecraft:{n}");
+        // 版によっては昔の名前のほうが表にある。今の名前が無ければ、そのままにする
+        if t.by_name(&full).is_some() || t.by_name(&name).is_none() {
+            name = full;
+            meta = 0;
+        }
+    }
+    (name, meta)
+}
+
+#[cfg(test)]
+mod loot_names {
+    use super::*;
+
+    fn walk(v: &serde_json::Value, out: &mut Vec<(String, u32)>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if o.get("type").and_then(|x| x.as_str()) == Some("item") {
+                    if let Some(n) = o.get("name").and_then(|x| x.as_str()) {
+                        let mut metas = vec![0u32];
+                        for f in o.get("functions").and_then(|x| x.as_array()).into_iter().flatten() {
+                            if f["function"].as_str() == Some("set_data") {
+                                if let Some(d) = f["data"].as_u64() {
+                                    metas = vec![d as u32];
+                                } else if let (Some(a), Some(b)) = (f["data"]["min"].as_u64(), f["data"]["max"].as_u64()) {
+                                    metas = (a as u32..=b as u32).collect();
+                                }
+                            }
+                        }
+                        let n = if n.contains(':') { n.to_string() } else { format!("minecraft:{n}") };
+                        out.extend(metas.into_iter().map(|m| (n.clone(), m)));
+                    }
+                }
+                o.values().for_each(|x| walk(x, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "json") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// バニラの戦利品の表（箱・モブ・釣り・交換）の名前が、全部アイテム表にある
+    #[test]
+    fn loot_names_resolve() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let mut list = vec![];
+        files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/vanilla/1.26.66/bp/loot_tables"), &mut list);
+        assert!(list.len() > 300, "表が見つからない: {}", list.len());
+        let mut bad = std::collections::BTreeSet::new();
+        let mut old = std::collections::BTreeSet::new();
+        for f in list {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&f).unwrap_or_default()) else { continue };
+            let mut names = vec![];
+            walk(&v, &mut names);
+            for (n, m) in names {
+                let (nn, _) = modern_name(&t, n.clone(), m);
+                if t.by_name(&nn).is_none() {
+                    bad.insert(format!("{n}:{m}"));
+                }
+                if t.by_name(&n).is_none() {
+                    old.insert(n.clone());
+                }
+            }
+        }
+        println!("読み替えている昔の名前: {old:?}");
+        assert!(bad.is_empty(), "アイテム表に無い名前: {bad:?}");
+    }
 }

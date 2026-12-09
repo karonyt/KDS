@@ -360,7 +360,15 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
     let (pos, face) = if c.replaceable(u.pos) && clicked != block && !on_water {
         (u.pos, 1u8)
     } else {
-        let s = side(u.pos, u.face);
+        let mut s = side(u.pos, u.face);
+        // 足場の上の面に足場を使うと、その柱のてっぺんに積む（BDS 1.26.70.3。横の面はふつうに隣へ置き、ふさがっていれば何もしない）
+        if n == "scaffolding" && u.face == 1 && c.name(clicked) == "scaffolding" {
+            let mut k = 0;
+            while k < 64 && c.name(c.get(s)) == "scaffolding" {
+                s[1] += 1;
+                k += 1;
+            }
+        }
         if !c.replaceable(s) {
             return None;
         }
@@ -685,6 +693,22 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
     // 入れ物などのブロックエンティティ
     if let Some(be) = new_block_entity(c, &n, rid, item_nbt, face) {
         out.bes.push((pos, be));
+    }
+    // 足場: 置いたときから安定度と底の板が入る（BDS 1.26.70.3。stability_check はあとで 1 になる。ticking/scaffold.rs と同じ決まり）
+    if n == "scaffolding" {
+        let below = c.get(side(pos, 0));
+        let (st, bottom) = if c.name(below) == "scaffolding" {
+            (c.i(below, "stability").unwrap_or(0), false)
+        } else if c.solid(side(pos, 0), 1) {
+            (0, false)
+        } else {
+            let near = (2..6u8).filter_map(|f| {
+                let r = c.get(side(pos, f));
+                (c.name(r) == "scaffolding").then(|| c.i(r, "stability").unwrap_or(0) + 1)
+            });
+            (near.min().unwrap_or(7).min(7), true)
+        };
+        rid = c.set(rid, &[("stability", V::I(st)), ("bottom", V::B(bottom)), ("stability_check", V::B(false))]);
     }
     // 竹: 地面に置くとタケノコ。竹（タケノコ）の上に置くと、伸びたときと同じ葉の付き方になる
     // （BDS 1.26.70.3: 竹の上に置いた 2 段めは small_leaves。並びは ticking/grow.rs の bamboo_grow と同じ）

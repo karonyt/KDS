@@ -302,24 +302,14 @@ fn make(cx: &mut Ctx, d: &ItemDef, rng: &mut Rng) -> Option<Stack> {
         let pick = ok[(rng.next() % ok.len() as u64) as usize];
         return make(cx, pick, rng);
     }
-    let mut name = d.name.as_str();
-    // 古い名前
-    let alias = match name {
-        "minecraft:melon_block" => Some("minecraft:melon_block"),
-        "minecraft:fish" => Some("minecraft:cod"),
-        "minecraft:clownfish" => Some("minecraft:tropical_fish"),
-        _ => None,
-    };
-    if t.by_name(name).is_none() {
-        if let Some(a) = alias {
-            name = a;
-        }
-    }
-    let info = t.by_name(name)?;
     let meta = match d.aux {
         Some((lo, hi)) => lo + (rng.next() % (hi.saturating_sub(lo) + 1) as u64) as u32,
         None => d.meta,
     };
+    // 昔の名前を今の名前に（表は昔の名前のまま: dye:4 = ラピスラズリ・fish・muttonRaw など。defs::modern_name）
+    let (name, meta) = super::defs::modern_name(t, d.name.clone(), meta);
+    let name = name.as_str();
+    let info = t.by_name(name)?;
     let count = rng.range(d.qty.0, d.qty.1.max(d.qty.0)).clamp(1, info.max_count.max(1) as i32) as u8;
     let mut st = Stack { id: info.id, meta, count, block_rid: t.item_block(name, meta), nbt: None, stack_id: 0 };
     for f in &d.funcs {
@@ -605,5 +595,76 @@ mod tests {
             }
             assert!(seen.len() >= 3, "種類 {mark} の旗の色 {seen:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod trade_names {
+    use crate::game::items::Tables;
+
+    fn walk(v: &serde_json::Value, out: &mut Vec<(String, u32)>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if let Some(n) = o.get("item").and_then(|x| x.as_str()) {
+                    // "minecraft:dye:4" のように値が付いていることがある
+                    let parts: Vec<&str> = n.split(':').collect();
+                    let (name, meta) = match parts.as_slice() {
+                        [ns, id, m] if m.parse::<u32>().is_ok() => (format!("{ns}:{id}"), m.parse().unwrap()),
+                        [id] => (format!("minecraft:{id}"), 0),
+                        _ => (n.to_string(), 0),
+                    };
+                    let mut metas = vec![meta];
+                    for f in o.get("functions").and_then(|x| x.as_array()).into_iter().flatten() {
+                        if let (Some(a), Some(b)) = (f["data"]["min"].as_u64(), f["data"]["max"].as_u64()) {
+                            metas = (a as u32..=b as u32).collect();
+                        } else if let Some(d) = f["data"].as_u64() {
+                            metas = vec![d as u32];
+                        }
+                    }
+                    out.extend(metas.into_iter().map(|m| (name.clone(), m)));
+                }
+                o.values().for_each(|x| walk(x, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+
+    /// バニラの取引の表の名前が、全部アイテム表にある（昔の名前は defs::modern_name が直す）
+    #[test]
+    fn trade_names_resolve() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/vanilla/1.26.66/bp/trading");
+        let mut list = vec![];
+        let mut dirs = vec![dir];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "json") {
+                    list.push(p);
+                }
+            }
+        }
+        assert!(list.len() > 10, "表が見つからない: {}", list.len());
+        let mut bad = std::collections::BTreeSet::new();
+        let mut old = std::collections::BTreeSet::new();
+        for f in list {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&f).unwrap_or_default()) else { continue };
+            let mut names = vec![];
+            walk(&v, &mut names);
+            for (n, m) in names {
+                let (nn, _) = super::super::defs::modern_name(&t, n.clone(), m);
+                if t.by_name(&nn).is_none() {
+                    bad.insert(format!("{n}:{m}"));
+                }
+                if t.by_name(&n).is_none() {
+                    old.insert(n.clone());
+                }
+            }
+        }
+        println!("読み替えている昔の名前: {old:?}");
+        assert!(bad.is_empty(), "アイテム表に無い名前: {bad:?}");
     }
 }
