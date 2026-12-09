@@ -45,6 +45,24 @@ pub struct Improved {
     pub zo: f64,
 }
 
+/// f64::floor と同じ値（-0.0 の符号も同じ）。ふつうの x86-64（SSE4.1 を当てにしないビルド）では floor が libm の関数呼び出しになり、
+/// ノイズの中で地形生成の 5% を使っていた（12/9 に採った）。|x| < 2^52 なら整数へ切り捨てて直すだけで足りる
+#[inline(always)]
+pub fn ffloor(x: f64) -> f64 {
+    if x.abs() < 4503599627370496.0 {
+        let t = x as i64 as f64;
+        if t == x {
+            x
+        } else if t > x {
+            t - 1.0
+        } else {
+            t
+        }
+    } else {
+        x.floor()
+    }
+}
+
 impl Improved {
     pub fn new<R: Rng>(r: &mut R) -> Self {
         let xo = r.next_double() * 256.0;
@@ -71,15 +89,15 @@ impl Improved {
         let d = x + self.xo;
         let e = y + self.yo;
         let f = z + self.zo;
-        let i = d.floor();
-        let j = e.floor();
-        let k = f.floor();
+        let i = ffloor(d);
+        let j = ffloor(e);
+        let k = ffloor(f);
         let g = d - i;
         let h = e - j;
         let l = f - k;
         let o = if y_scale != 0.0 {
             let m = if y_max >= 0.0 && y_max < h { y_max } else { h };
-            (m / y_scale + 1.0000000116860974e-7).floor() * y_scale
+            ffloor(m / y_scale + 1.0000000116860974e-7) * y_scale
         } else {
             0.0
         };
@@ -111,7 +129,7 @@ impl Improved {
 
 #[inline]
 pub fn wrap(d: f64) -> f64 {
-    d - (d / 3.3554432e7 + 0.5).floor() * 3.3554432e7
+    d - ffloor(d / 3.3554432e7 + 0.5) * 3.3554432e7
 }
 
 #[derive(Clone)]
@@ -338,4 +356,26 @@ pub fn map(v: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
 
 pub fn lerp_pub(t: f64, a: f64, b: f64) -> f64 {
     lerp(t, a, b)
+}
+
+#[cfg(test)]
+mod ffloor_tests {
+    use super::ffloor;
+    #[test]
+    fn same_bits_as_floor() {
+        let mut s = 0x243f6a8885a308d3u64;
+        let mut vals = vec![0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 1e15, -1e15, 4503599627370495.5, -4503599627370495.5, 4503599627370496.0, 1e300, -1e300, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE, -f64::MIN_POSITIVE];
+        for _ in 0..300_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let m = (s >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+            vals.push(m * [1.0, 300.0, 3.4e7, 1e12, 1e17][(s % 5) as usize]);
+            vals.push(((s >> 20) % 2001) as f64 - 1000.0);
+        }
+        for v in vals {
+            assert_eq!(ffloor(v).to_bits(), v.floor().to_bits(), "{v}");
+        }
+        assert!(ffloor(f64::NAN).is_nan());
+    }
 }

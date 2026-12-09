@@ -1787,7 +1787,7 @@ impl Features {
     /// around: となりを含む 9 つ（dx -1..=1 の外側、dz の内側の順。4 番が真ん中）
     pub fn finish(&self, ow: &Overworld, around: &[Arc<Proto>]) -> Generated {
         let c = &around[4];
-        let mut reg = Region { ox: (c.cx - 1) * 16, oz: (c.cz - 1) * 16, min_y: c.min_y, h: c.height, blocks: around.iter().map(|p| p.blocks.clone()).collect(), protos: around, f: self, ow, track: None, bes: vec![], far: Default::default(), ents: vec![] };
+        let mut reg = Region { ox: (c.cx - 1) * 16, oz: (c.cz - 1) * 16, min_y: c.min_y, h: c.height, tops: fresh_tops(around.len()), blocks: around.iter().map(|p| p.blocks.clone()).collect(), protos: around, f: self, ow, track: None, bes: vec![], far: Default::default(), ents: vec![] };
         // x の小さい順・同じなら z の小さい順に（真ん中もその順の 4 番目）。どのチャンクを真ん中にしても、
         // となりどうしの先後が同じになる（真ん中をいつも最後にすると、A を作るときは B が先、B を作るときは A が先になり、
         // チャンクの境をまたぐ地物（ダンジョンなど）が片側だけ抜けた）
@@ -4670,6 +4670,14 @@ struct Region<'a> {
     far: std::cell::RefCell<HashMap<(i32, i32), Arc<Proto>>>,
     /// 構造物のエンティティ（真ん中のチャンクの分だけ）
     ents: Vec<super::structure::Ent>,
+    /// 柱ごとの「いちばん上の空気でないブロックの番号 + 1」の控え（-1 = まだ調べていない）。height が毎回 64 ブロック上から
+    /// 空気をたどり直していて、地物の時間の 1 割近くを使っていた（12/9 に採った）。set で直す
+    tops: Vec<Vec<std::cell::Cell<i16>>>,
+}
+
+/// Region の tops の初めの値（スロットの数 × 256 本、どれも「まだ調べていない」）
+fn fresh_tops(slots: usize) -> Vec<Vec<std::cell::Cell<i16>>> {
+    (0..slots).map(|_| (0..256).map(|_| std::cell::Cell::new(-1)).collect()).collect()
 }
 
 impl super::structure::Level for Region<'_> {
@@ -4841,8 +4849,25 @@ impl Region<'_> {
         }
         if let Some((s, c)) = self.slot(x, z) {
             let h = self.h as usize;
-            self.blocks[s][c * h + (y - self.min_y) as usize] = b;
+            let i = (y - self.min_y) as usize;
+            self.blocks[s][c * h + i] = b;
+            // 高さの控えを合わせる（height が見るのは「地形の高さ + 64」まで。それより上は前から数えていない）
+            let t = self.tops[s][c].get();
+            if t >= 0 {
+                if self.f.cls.air[b as usize] {
+                    if i as i16 + 1 == t {
+                        self.tops[s][c].set(-1);
+                    }
+                } else if i as i16 + 1 > t && i < self.scan_start(s, c) {
+                    self.tops[s][c].set(i as i16 + 1);
+                }
+            }
         }
+    }
+    /// height が上から見始める所（番号。これより下を見る）
+    #[inline]
+    fn scan_start(&self, s: usize, c: usize) -> usize {
+        ((self.protos[s].surface_h[c] as i32 - self.min_y + 64) as usize).min(self.h as usize)
     }
     fn biome(&self, x: i32, y: i32, z: i32) -> u16 {
         let p = match self.slot(x, z) {
@@ -4857,7 +4882,16 @@ impl Region<'_> {
         let h = self.h as usize;
         let col = &self.blocks[s][c * h..(c + 1) * h];
         let cl = &self.f.cls;
-        let start = ((self.protos[s].surface_h[c] as i32 - self.min_y + 64) as usize).min(h);
+        // いちばん上の空気でないブロックは控えから（無ければ今までどおり上からたどって覚える）
+        let mut top = self.tops[s][c].get();
+        if top < 0 {
+            top = (0..self.scan_start(s, c)).rev().find(|&i| !cl.air[col[i] as usize]).map(|i| i as i16 + 1).unwrap_or(0);
+            self.tops[s][c].set(top);
+        }
+        if matches!(hm, Hm::WorldSurface) {
+            return top as i32 + self.min_y;
+        }
+        let start = top as usize;
         for i in (0..start).rev() {
             let b = col[i] as usize;
             let hit = match hm {
