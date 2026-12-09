@@ -182,6 +182,12 @@ def mob(path):
             rng = rng.get("max", 15)
         m["ranged"] = {"projectile": c["minecraft:shooter"].get("def", ""), "interval": iv, "range": rng, "speed": r.get("speed_multiplier", 1)}
     loot = comp(c, "minecraft:loot").get("table")
+    if not loot:
+        # 湧いたときの出来事からたどれないモブ（ストライダーは大人の成分にだけドロップ表がある）: 大人の成分の表を使う
+        for g, gc in groups.items():
+            if g.endswith("_adult") and isinstance(gc.get("minecraft:loot"), dict) and gc["minecraft:loot"].get("table"):
+                loot = gc["minecraft:loot"]["table"]
+                break
     if loot:
         m["loot"] = loot
     eq = comp(c, "minecraft:equipment").get("table")

@@ -326,6 +326,12 @@ fn main() {
                 }
             }
         }
+        "items" => {
+            // 全アイテムの「番号 名前」（試験用クライアントの「物が出た: id=」を名前に直す。tools/use-cmp/drops.py）
+            for i in karo_server::data::vanilla_items() {
+                println!("{} {}", i.runtime_id, i.name);
+            }
+        }
         "blocks" => {
             let b = karo_server::data::Blocks::load();
             for s in &b.states {

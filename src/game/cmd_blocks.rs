@@ -163,13 +163,41 @@ fn apply_spec<'a>(blocks: &'a crate::data::Blocks, def: &'a crate::data::BlockSt
 }
 
 /// コマンドで状態を書かなかったときの既定。表の最初の状態と BDS の既定が違うものだけ、ここで合わせる。
-/// BDS 1.26.70.3（12/9）: setblock pointed_dripstone・icicle は、天井の下でも床の上でも hanging=true の tip になった。
+/// BDS 1.26.70.3 に全ブロックを setblock させて比べた（12/10。tools/use-cmp/defaults.py の「状態だけ違う」）:
+/// 鍾乳石・つらら・硫黄のとげは hanging の tip、チェスト類と石切台は北向き、アメジストの芽・氷の結晶は上向き、
+/// グロウライケン・スカルクヴェイン・樹脂のかたまりは全部の面（63）、ツタは横 4 面（15）、怪しい砂・砂利は hanging、
+/// 額縁は 5・はしごは 3、大きなドリップリーフは頭、ベッドは頭の側、など。
+/// （洞窟のツタ・ウィーピングバイン・ツイスティングバインの age は BDS では乱数。ここでは 0 のまま）
 fn cmd_default<'a>(blocks: &'a crate::data::Blocks, name: &str) -> Option<&'a crate::data::BlockState> {
     let def = blocks.default_of(name)?;
-    if matches!(name, "minecraft:pointed_dripstone" | "minecraft:icicle") {
+    let s = |v: &str| Value::String(v.into());
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    let over: Vec<(&str, Value)> = match short {
+        "pointed_dripstone" | "icicle" | "sulfur_spike" => vec![("hanging", Value::Byte(1)), ("dripstone_thickness", s("tip"))],
+        "stonecutter_block" => vec![("minecraft:cardinal_direction", s("north"))],
+        n if n == "chest" || n.ends_with("_chest") => vec![("minecraft:cardinal_direction", s("north"))],
+        "small_amethyst_bud" | "medium_amethyst_bud" | "large_amethyst_bud" | "amethyst_cluster" | "ice_crystal" => vec![("minecraft:block_face", s("up"))],
+        "resin_clump" | "glow_lichen" | "sculk_vein" => vec![("multi_face_direction_bits", Value::Int(63))],
+        "vine" => vec![("vine_direction_bits", Value::Int(15))],
+        "suspicious_sand" | "suspicious_gravel" => vec![("hanging", Value::Byte(1))],
+        "frame" => vec![("facing_direction", Value::Int(5))],
+        "ladder" => vec![("facing_direction", Value::Int(3))],
+        "small_dripleaf_block" => vec![("minecraft:cardinal_direction", s("east")), ("upper_block_bit", Value::Byte(1))],
+        "big_dripleaf" => vec![("big_dripleaf_head", Value::Byte(1))],
+        "pale_hanging_moss" => vec![("tip", Value::Byte(1))],
+        "mushroom_stem" => vec![("huge_mushroom_bits", Value::Int(15))],
+        "bed" | "straw_bed" => vec![("head_piece_bit", Value::Byte(1))],
+        "trip_wire" => vec![("suspended_bit", Value::Byte(1))],
+        "scaffolding" => vec![("bottom", Value::Byte(1))],
+        _ => vec![],
+    };
+    if !over.is_empty() {
         let mut st = def.states.clone();
-        st.insert("hanging", Value::Byte(1));
-        st.insert("dripstone_thickness", Value::String("tip".into()));
+        for (k, v) in over {
+            if st.get(k).is_some() {
+                st.insert(k, v);
+            }
+        }
         if let Some(b) = blocks.find(name, &st) {
             return Some(b);
         }
@@ -268,7 +296,7 @@ fn destroy_effects(w: &mut W, p: [i32; 3], old: u32, drops_left: &mut usize, has
         }
         return;
     }
-    let (mut drops, _) = w.shared.tables.drops_for(old, None, w.rng);
+    let mut drops = w.shared.tables.drops_with_right_tool(old, w.rng);
     if has_be {
         crate::game::blocks::replaced::clear(w.sessions, w.shared, p, old, true, &mut drops, w.out, w.ents, w.rng);
     }
