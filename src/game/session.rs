@@ -1709,6 +1709,8 @@ impl Session {
             s.queue(pk::update_adventure_settings(false, false, shared.config.disable_player_interaction, true, true));
             s.queue(pk::set_actor_data_player_meta(s.runtime_id, 0, &s.body.meta()));
             // 効果は体の最初の tick（survival::tick_all の started）が送る
+            // 暗転をのばす: 元の本体が暗くしてある。ここからチャンクが届くまで（1 tick 24 個で 1 秒ほど）暗いままにして、戻す
+            s.queue(super::cmd_more::camera_fade_pk([0.0, 0.9, 0.6]));
         }
         if st.moved && st.dim != s.dim {
             // 出る先の次元が違う: クライアントは前の次元にいるつもりなので ChangeDimension で変える（ここだけ読み込み画面が出る）
