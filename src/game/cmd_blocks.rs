@@ -370,13 +370,32 @@ pub fn setblock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     } else if has_be {
         crate::game::blocks::replaced::clear(w.sessions, shared, p, old, false, &mut vec![], w.out, w.ents, w.rng);
     }
-    send_changes(w, &[(p, new)]);
+    crate::game::ticking::mark_cmd_placed(world.dim, std::iter::once(p));
+    // 扉・背の高い草花は、下半分を置くと上半分も置かれる（BDS 1.26.70.3。12/10 tools/use-cmp/touch.py の記録）
+    let mut changes = vec![(p, new)];
+    let up = [p[0], p[1] + 1, p[2]];
+    if tall_lower(shared, new) && in_world_y(up[1]) && world.block_at(up, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air) == shared.air {
+        use crate::game::blocks::state::{self, V};
+        let upper = state::set(&shared.blocks, new, &[("upper_block_bit", V::B(true))]);
+        if upper != new && world.set_block(up, upper, &shared.blocks, shared.air, shared.fallback_block) {
+            crate::game::ticking::mark_cmd_placed(world.dim, std::iter::once(up));
+            changes.push((up, upper));
+        }
+    }
+    send_changes(w, &changes);
     // ストラクチャーブロックは置いたらすぐ中身を作って送る（BDS は BlockActorData と save への直しを送る。12/8 確かめた）
     if super::structure_block::is_name(state_name(w, new)) {
         super::structure_block::ensure(w.shared, w.sessions, w.out, p);
     }
     pair_chests(w, &[(p, new)]);
     o.ok("commands.setblock.success", vec![]);
+}
+
+/// 上半分も一緒に置くブロックの下半分か（扉・背の高い草花）
+fn tall_lower(shared: &super::session::Shared, rid: u32) -> bool {
+    use crate::game::blocks::state;
+    let n = state::name(&shared.blocks, rid).trim_start_matches("minecraft:");
+    (n.ends_with("_door") || matches!(n, "sunflower" | "lilac" | "rose_bush" | "peony" | "tall_grass" | "large_fern" | "pitcher_plant")) && state::get_i(&shared.blocks, rid, "upper_block_bit") == Some(0)
 }
 
 /// 2 つの座標から箱（min, max, 数）。
@@ -470,6 +489,7 @@ pub fn fill(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let ps: Vec<[i32; 3]> = changes.iter().map(|c| c.0).chain(destroyed.iter().map(|d| d.0)).collect();
     let bes = crate::game::blocks::replaced::with_be(shared, &ps);
     let done = world.set_blocks(&changes, blocks, air, fb);
+    crate::game::ticking::mark_cmd_placed(world.dim, changes.iter().map(|c| c.0));
     // 落とす物は多くなりすぎないように（エンティティは 256 個まで）
     let mut left = 256usize;
     for &(p, old) in &destroyed {
@@ -558,6 +578,7 @@ pub fn clone(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         crate::game::blocks::replaced::clear(w.sessions, shared, p, o0, false, &mut vec![], w.out, w.ents, w.rng);
     }
     world.set_blocks(&changes, blocks, air, fb);
+    crate::game::ticking::mark_cmd_placed(world.dim, changes.iter().map(|c| c.0));
     send_changes(w, &changes);
     for (sp, mut be) in src_bes {
         let q = [dst[0] + sp[0] - min[0], dst[1] + sp[1] - min[1], dst[2] + sp[2] - min[2]];
