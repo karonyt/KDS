@@ -304,6 +304,16 @@ fn main() {
             let _ = worldgen::pool::generate(&ow, &mut cache, 0, 0);
             println!("チャンク 1 つのあと: {}", st());
         }
+        // rid <番号>...: 通信用のブロック番号（ハッシュ）から名前と状態を出す（BDS の UpdateBlock を読むとき）
+        "rid" => {
+            let b = karo_server::data::Blocks::load();
+            for h in &a[2..] {
+                match h.parse::<u32>().ok().and_then(|h| b.by_hash(h)) {
+                    Some(s) => println!("{h} {} {:?}", s.name, s.states.0),
+                    None => println!("{h} ?"),
+                }
+            }
+        }
         "blocks" => {
             let b = karo_server::data::Blocks::load();
             for s in &b.states {

@@ -17,6 +17,7 @@ pub mod light;
 pub mod liquid;
 pub mod nature;
 pub mod save;
+pub mod tool_use;
 pub mod use_item;
 
 use super::entities::Entities;
@@ -563,6 +564,10 @@ fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Snow => nature::snow_random(tk, p),
         K::Fire | K::SoulFire => nature::fire_tick(tk, p, rid),
         K::Farmland => nature::farmland_random(tk, p, rid),
+        // 光っているレッドストーン鉱石は、ランダム tick で消える
+        K::LitOre(unlit) => {
+            tk.set(p, unlit);
+        }
         K::Vine => nature::vine_random(tk, p, rid),
         K::Icicle => nature::icicle_random(tk, p, rid),
         K::Dripstone => nature::dripstone_random(tk, p, rid),

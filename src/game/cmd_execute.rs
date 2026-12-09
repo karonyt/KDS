@@ -137,7 +137,7 @@ pub fn execute(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         if let Some(t) = a.toks.get(r + 1) {
             let w0 = t.s.trim_start_matches('/').to_ascii_lowercase();
             let known = super::command_tree::tree().get(&w0).is_some_and(|c| super::commands::implemented(&c.name))
-                || matches!(w0.as_str(), "help" | "?" | "tps" | "ping" | "spawn" | "querytarget")
+                || matches!(w0.as_str(), "help" | "?" | "tps" | "ping" | "spawn" | "querytarget" | "server")
                 || crate::script::custom_command_exists(&w0);
             if !known {
                 let at = a.i;

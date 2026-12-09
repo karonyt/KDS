@@ -1,0 +1,41 @@
+# 名前 ; 準備（| 区切り・{x} は列） ; 持つ物（replaceitem の引数。- は空の手） ; 的の高さ（120 からの差） ; 面
+strip ; setblock {x} 120 0 oak_log ; iron_axe ; 0 ; 1
+path ; setblock {x} 120 0 grass_block ; iron_shovel ; 0 ; 1
+till_dirt ; setblock {x} 120 0 dirt ; iron_hoe ; 0 ; 1
+till_coarse ; setblock {x} 120 0 coarse_dirt ; iron_hoe ; 0 ; 1
+till_rooted ; setblock {x} 120 0 dirt_with_roots ; iron_hoe ; 0 ; 1
+till_grass ; setblock {x} 120 0 grass_block ; iron_hoe ; 0 ; 1
+till_path ; setblock {x} 120 0 grass_path ; iron_hoe ; 0 ; 1
+carve ; setblock {x} 120 0 pumpkin ; shears ; 0 ; 3
+mud ; setblock {x} 120 0 dirt ; potion 1 0 ; 0 ; 1
+candle_light ; setblock {x} 120 0 candle ; flint_and_steel ; 0 ; 1
+campfire_out ; setblock {x} 120 0 campfire ; iron_shovel ; 0 ; 1
+campfire_light ; setblock {x} 120 0 campfire ["extinguished"=true] ; flint_and_steel ; 0 ; 1
+lodestone ; setblock {x} 120 0 lodestone ; compass ; 0 ; 1
+end_frame ; setblock {x} 120 0 end_portal_frame ; ender_eye ; 0 ; 1
+wax_copper ; setblock {x} 120 0 copper_block ; honeycomb ; 0 ; 1
+scrape ; setblock {x} 120 0 exposed_copper ; iron_axe ; 0 ; 1
+unwax ; setblock {x} 120 0 waxed_copper ; iron_axe ; 0 ; 1
+cake_candle ; setblock {x} 120 0 cake ; candle ; 0 ; 1
+anchor ; setblock {x} 120 0 respawn_anchor ; glowstone ; 0 ; 1
+composter ; setblock {x} 120 0 composter ; pumpkin_pie ; 0 ; 1
+jukebox ; setblock {x} 120 0 jukebox ; music_disc_13 ; 0 ; 1
+lectern ; setblock {x} 120 0 lectern ; writable_book ; 0 ; 1
+pot ; setblock {x} 120 0 flower_pot ; poppy ; 0 ; 1
+decopot ; setblock {x} 120 0 decorated_pot ; stick 4 ; 0 ; 1
+crystal ; setblock {x} 120 0 obsidian ; end_crystal ; 0 ; 1
+cocoa ; setblock {x} 120 0 jungle_log ; cocoa_beans ; 0 ; 3
+powder_bucket ; setblock {x} 120 0 powder_snow ; bucket ; 0 ; 1
+berries ; setblock {x} 120 0 grass_block|setblock {x} 121 0 sweet_berry_bush ["growth"=7] ; - ; 1 ; 1
+cave_vines ; setblock {x} 123 0 stone|setblock {x} 122 0 cave_vines_head_with_berries ; - ; 2 ; 3
+dragon_egg ; setblock {x} 120 0 dragon_egg ; - ; 0 ; 1
+noteblock ; setblock {x} 120 0 noteblock ; - ; 0 ; 1
+redstone_ore ; setblock {x} 120 0 redstone_ore ; - ; 0 ; 1
+bell ; setblock {x} 120 0 bell ; - ; 0 ; 3
+firework ; setblock {x} 120 0 stone ; firework_rocket ; 0 ; 1
+honey_bottle ; setblock {x} 120 0 beehive ["honey_level"=5] ; glass_bottle ; 0 ; 1
+shear_hive ; setblock {x} 120 0 beehive ["honey_level"=5] ; shears ; 0 ; 1
+spawner_egg ; setblock {x} 120 0 mob_spawner ; pig_spawn_egg ; 0 ; 1
+armor_stand ; setblock {x} 120 0 stone ; armor_stand ; 0 ; 1
+seeds ; setblock {x} 120 0 farmland ; wheat_seeds ; 0 ; 1
+cake_eat ; setblock {x} 120 0 cake ; - ; 0 ; 1

@@ -393,6 +393,8 @@ pub struct Session {
     pub login_raw: Vec<u8>,
     /// 前の本体から引き継いだ（入ったメッセージを出さない）
     pub resumed: bool,
+    /// 別の本体（別のワールド）から移ってきた（入口のロードなし移動: moving.rs）
+    pub moved_in: bool,
     /// 「入った」をほかの人へ配った（Joined を処理した）
     pub announced: bool,
     /// /inputpermission で止めた入力（UpdateClientInputLocks のビット）
@@ -496,6 +498,7 @@ impl Session {
             body: Default::default(),
             login_raw: vec![],
             resumed: false,
+            moved_in: false,
             announced: false,
             input_locks: 0,
             camera_preset: None,
@@ -520,6 +523,7 @@ impl Session {
 
     pub fn queue(&mut self, p: Vec<u8>) {
         crate::script::host::world1::pk_sent(crate::script::host::world1::PkTo::Rid(self.runtime_id), &p);
+        super::moving::sent_rid(self.runtime_id, &p);
         crate::proto::batch::append(&mut self.out, &p);
     }
 
@@ -1631,6 +1635,8 @@ impl Session {
             transport_key: self.transport_key.clone(),
             catalog: shared.catalog,
             proto: self.codec.proto,
+            moved: false,
+            dim: self.dim,
         })
     }
 
@@ -1676,7 +1682,10 @@ impl Session {
         s.resumed = true;
         s.counted = true;
         shared.online.fetch_add(1, Ordering::SeqCst);
-        shared.bump_entity_id(st.runtime_id);
+        // 入口を通して入った人の番号（moving::PLAYER_BASE 以上）は、エンティティの番号と別の範囲
+        if st.runtime_id < super::moving::PLAYER_BASE {
+            shared.bump_entity_id(st.runtime_id);
+        }
         // 送り直す: ゲームモード・権限・難しさ・時刻・天気・体の値・持ち物・コマンド・位置・チャンク
         s.queue(pk::set_player_game_type(s.game_mode));
         s.send_abilities();
@@ -1690,11 +1699,30 @@ impl Session {
         s.queue(pk::player_hot_bar(s.inv.held_slot as u32, 0, true));
         s.queue(super::commands::packet(s.permission, super::cmd_extra::cheats(&shared.config)));
         let pos = s.position;
-        s.teleport(pos);
-        s.events.clear();
-        s.send_chunks(shared);
+        if st.moved {
+            // 別のワールドから移ってきた: ワールドごとに違う物も送り直す（前のワールドの物は元の本体が消してある: moving.rs）
+            s.moved_in = true;
+            let sp = shared.spawn;
+            let sp = [sp[0].floor() as i32, (sp[1] - 1.62).floor() as i32, sp[2].floor() as i32];
+            s.queue(pk::set_spawn_position(1, sp, 0, sp));
+            s.queue(shared.body.gamerules.packet());
+            s.queue(pk::update_adventure_settings(false, false, shared.config.disable_player_interaction, true, true));
+            s.queue(pk::set_actor_data_player_meta(s.runtime_id, 0, &s.body.meta()));
+            // 効果は体の最初の tick（survival::tick_all の started）が送る
+        }
+        if st.moved && st.dim != s.dim {
+            // 出る先の次元が違う: クライアントは前の次元にいるつもりなので ChangeDimension で変える（ここだけ読み込み画面が出る）
+            let to = s.dim;
+            s.dim = st.dim;
+            s.change_dimension(shared, to, pos, false);
+            s.events.clear();
+        } else {
+            s.teleport(pos);
+            s.events.clear();
+            s.send_chunks(shared);
+        }
         s.events.push(Event::Joined);
-        eprintln!("引き継ぎ: {} を続きから（位置 {:?}）", s.identity.display_name, s.position);
+        eprintln!("引き継ぎ: {} を{}（位置 {:?}）", s.identity.display_name, if st.moved { "別のサーバーから受け取った" } else { "続きから" }, s.position);
         Some(s)
     }
 

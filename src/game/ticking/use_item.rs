@@ -81,7 +81,12 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
                 }
             };
             if done {
-                tk.sound(if item == "fire_charge" { "mob.ghast.fireball" } else { "fire.ignite" }, pos);
+                // 火打石の音は BDS では ignite（位置はブロックの角）
+                if item == "fire_charge" {
+                    tk.sound("mob.ghast.fireball", pos);
+                } else {
+                    tk.send_near(pos, crate::game::blocks::sound_at("ignite", [pos[0] as f32, pos[1] as f32, pos[2] as f32], -1));
+                }
             }
             done
         }
@@ -191,7 +196,7 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
 }
 
 /// 大釜に物を使った結果を、手の物（持ち物の slot）に当てる。クリエイティブ（slot なし）は手の物を変えない
-fn cauldron_result(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, slot: Option<u8>, u: super::cauldron::Used, out: &mut Outbox, ents: &mut Entities) {
+pub(super) fn cauldron_result(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, slot: Option<u8>, u: super::cauldron::Used, out: &mut Outbox, ents: &mut Entities) {
     use super::cauldron::Used;
     let Some(slot) = slot else { return };
     let slot = slot as usize;
