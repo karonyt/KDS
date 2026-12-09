@@ -1045,6 +1045,12 @@ impl Mobs {
         if d.id == npc::ID && self.list[&rid].name.is_none() {
             self.list.get_mut(&rid).unwrap().name = Some("NPC".into());
         }
+        // クッション（置く・/summon・読み直し。hanging.rs）。/summon は白（BDS 1.26.70.3: Variant 15）
+        if d.id == hanging::CUSHION {
+            let m = self.list.get_mut(&rid).unwrap();
+            m.hang = Some(Box::new(hanging::Hang::Cushion { killed: false }));
+            m.variant = 15;
+        }
         // 首ひもの結び目（/summon も）: 柵の真ん中に置き、結び目の番号を付ける（hanging.rs）
         if d.id == "minecraft:leash_knot" {
             let key = hanging::new_key(&mut self.rng);
@@ -1945,6 +1951,22 @@ pub fn player_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessi
     if !sessions.get(&id).is_some_and(|s| !s.dead && s.game_mode != 6) || !ents.mobs.has(target) {
         return;
     }
+    // クッションに座る（BDS 1.26.70.3: mount の音とつながり。座っている間にもう一度触っても何も起きない）
+    if ents.mobs.list.get(&target).is_some_and(|m| matches!(m.hang.as_deref(), Some(hanging::Hang::Cushion { .. }))) {
+        if ride::mount(ents, sessions, id, target, out, rng) {
+            if let Some(m) = ents.mobs.list.get(&target) {
+                let snd = mob_sound("mount", m.pos, hanging::CUSHION);
+                let mut to: Vec<ConnId> = m.viewers.iter().copied().collect();
+                if !to.contains(&id) {
+                    to.push(id);
+                }
+                for v in to {
+                    out.push(v, snd.clone());
+                }
+            }
+        }
+        return;
+    }
     // 絵画・結び目（hanging.rs）
     if ents.mobs.list.get(&target).is_some_and(|m| m.hang.is_some()) {
         hanging::interact(ents, sessions, shared, id, target, out);
@@ -2131,6 +2153,10 @@ pub fn kill(ents: &mut Entities, rid: u64) -> bool {
     match ents.mobs.list.get_mut(&rid) {
         Some(m) if m.dead.is_none() => {
             m.health = 0.0;
+            // クッションは /kill では何も落とさず、音もしない（BDS 1.26.70.3）
+            if let Some(hanging::Hang::Cushion { killed }) = m.hang.as_deref_mut() {
+                *killed = true;
+            }
             true
         }
         _ => false,

@@ -534,7 +534,11 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
         let facing = dir.opposite();
         rid = c.set(rid, &[("direction", V::I((facing as i32 - 3).abs())), ("upside_down_bit", V::B(top_half)), ("open_bit", V::B(false))]);
     } else if n.ends_with("fence_gate") {
-        rid = c.set(rid, &[("minecraft:cardinal_direction", V::S(dir.name())), ("open_bit", V::B(false))]);
+        // BDS 1.26.70.3: 南を向いて置くと north（ほかの向きのあるブロックと同じで、手前を向く）
+        rid = c.set(rid, &[("minecraft:cardinal_direction", V::S(dir.opposite().name())), ("open_bit", V::B(false))]);
+    } else if has("persistent_bit") {
+        // 人が置いた葉は枯れない（BDS 1.26.70.3: 置いた葉は persistent_bit=1）
+        rid = c.set(rid, &[("persistent_bit", V::B(true))]);
     } else if has("minecraft:cardinal_direction") {
         // アドオンの独自ブロック（placement_direction）は、プレイヤーの向いている方そのもの（BDS・クライアントの予測と同じ）
         let d = if n.contains(':') { dir } else if n.contains("anvil") { dir.left() } else { dir.opposite() };

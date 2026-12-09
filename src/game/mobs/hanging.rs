@@ -100,6 +100,63 @@ pub enum Hang {
     Painting { motive: usize, dir: u8 },
     /// 首ひもの結び目（保存する UniqueID = モブの LeasherID）
     Knot { key: i64 },
+    /// クッション（1.26.70。色は Mob.variant。killed = /kill で消えた: 物も音も出さない）
+    Cushion { killed: bool },
+}
+
+pub const CUSHION: &str = "minecraft:cushion";
+/// クッションの支えを見る間隔（BDS 1.26.70.3: 下のブロックを消すと 2 秒ほどで壊れた）
+const CUSHION_CHECK: u64 = 40;
+/// Variant の順（BDS 1.26.70.3 で測った: 黒 0・赤 1・白 15 = 染料の番号）
+const CUSHION_COLORS: [&str; 16] = ["black", "red", "green", "brown", "blue", "purple", "cyan", "light_gray", "gray", "pink", "lime", "yellow", "light_blue", "magenta", "orange", "white"];
+
+/// クッションのアイテムの色（Variant）
+pub fn cushion_variant(item: &str) -> Option<i32> {
+    let c = item.trim_start_matches("minecraft:").strip_suffix("_cushion")?;
+    CUSHION_COLORS.iter().position(|x| *x == c).map(|i| i as i32)
+}
+
+fn cushion_color(m: &Mob) -> &'static str {
+    CUSHION_COLORS[m.variant.clamp(0, 15) as usize]
+}
+
+/// クッションの下に支えがあるか。BDS 1.26.70.3 で測った: 石・ガラス・葉・上付きハーフ・階段・柵・ソウルサンド・泥・ハチミツ・農地は残り、
+/// 下付きハーフ・雪・カーペット・ランタン・エンドポータルの枠・空気は壊れる（= 当たりの箱の上の面が足もとまで届いているか。1/16 のすき間は残る）
+fn cushion_supported(shared: &Shared, pos: [f32; 3]) -> bool {
+    let p = [pos[0].floor() as i32, (pos[1] - 0.01).floor() as i32, pos[2].floor() as i32];
+    let h = block(shared, p);
+    let need = pos[1] - p[1] as f32 - 0.07;
+    shared.tables.boxes(h, shared.air).iter().any(|b| b[4] >= need)
+}
+
+/// クッションを置く（ブロックの上の面だけ。ride.rs の place_item から）。置いたら true。
+pub fn place_cushion(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, pos: [i32; 3], face: u8, variant: i32, out: &mut Outbox) -> bool {
+    let Some(s) = sessions.get(&id) else { return false };
+    if face != 1 || !crate::game::players::may_edit(s, shared, [pos[0], pos[1] + 1, pos[2]]) {
+        return false;
+    }
+    let at = [pos[0] as f32 + 0.5, pos[1] as f32 + 1.0, pos[2] as f32 + 0.5];
+    // 同じ所にもうあれば置けない
+    if ents.mobs.list.values().any(|x| x.dim == s.dim && x.dead.is_none() && x.def().id == CUSHION && (x.pos[0] - at[0]).abs() < 0.999 && (x.pos[2] - at[2]).abs() < 0.999 && (x.pos[1] - at[1]).abs() < 0.249) {
+        return false;
+    }
+    let Some(def) = tables().find(CUSHION) else { return false };
+    // 置いた人の方を向く（BDS: 向き 0 で置くと -180）
+    let yaw = (s.yaw + 180.0).rem_euclid(360.0) - 360.0 * ((s.yaw + 180.0).rem_euclid(360.0) >= 180.0) as i32 as f32;
+    let gm = s.game_mode;
+    let rid = ents.mobs.spawn(shared, def, at, yaw, true);
+    if let Some(m) = ents.mobs.list.get_mut(&rid) {
+        m.variant = variant;
+        m.meta_dirty = true;
+    }
+    out.broadcast(sessions, &mob_sound("spawn", at, CUSHION), None);
+    if gm != 1 {
+        super::life::use_held(sessions, shared, id, None, out);
+    }
+    if dbg() {
+        eprintln!("置く: クッション {rid} {at:?} 色 {variant}");
+    }
+    true
 }
 
 /// 支えを見る間隔
@@ -108,7 +165,7 @@ const CHECK: u64 = 100;
 const KNOT_RANGE: f32 = 7.0;
 
 pub fn is_hang_id(id: &str) -> bool {
-    id == "minecraft:painting" || id == "minecraft:leash_knot"
+    id == "minecraft:painting" || id == "minecraft:leash_knot" || id == CUSHION
 }
 
 /// 絵が向いている向き（外向き）
@@ -289,7 +346,7 @@ pub fn add_painting(m: &Mob, motive: usize, dir: u8) -> Vec<u8> {
 pub fn add_packet(m: &Mob) -> Option<Vec<u8>> {
     match m.hang.as_deref()? {
         Hang::Painting { motive, dir } => Some(add_painting(m, *motive, *dir)),
-        Hang::Knot { .. } => None,
+        Hang::Knot { .. } | Hang::Cushion { .. } => None,
     }
 }
 
@@ -313,6 +370,20 @@ fn broke(m: &mut Mob, shared: &Shared, out: &mut Outbox, drop_item: bool) -> Opt
         }
         Some(Hang::Knot { .. }) => {
             send_to(out, &m.viewers, &mob_sound("leashknot.break", m.pos, ""));
+        }
+        // クッション: /kill は何も出さずに消える。ほかは、色の羊毛のかけら（2021）・death の音・クッションのアイテム（BDS 1.26.70.3）
+        Some(Hang::Cushion { killed: true }) => {}
+        Some(Hang::Cushion { killed: false }) => {
+            let color = cushion_color(m);
+            let wool = shared.blocks.default_of(&format!("minecraft:{color}_wool")).map(|b| b.network_hash).unwrap_or(0);
+            let mid = [m.pos[0], m.pos[1] + 0.1245, m.pos[2]];
+            send_to(out, &m.viewers, &pk::level_event(2021, mid, wool as i32));
+            send_to(out, &m.viewers, &mob_sound("death", mid, CUSHION));
+            if drop_item && shared.body.gamerules.bool("doentitydrops") {
+                if let Some(info) = shared.tables.by_name(&format!("minecraft:{color}_cushion")) {
+                    return Some((Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 }, [m.pos[0], m.pos[1] + 0.125, m.pos[2]]));
+                }
+            }
         }
         None => {}
     }
@@ -338,7 +409,9 @@ pub fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &Ha
 
 /// 傷を受けた: 絵画・結び目は 1 回で壊れる（火・溶岩・落下・魔法では壊れない）。Mob::hurt_inner から。
 pub fn hurt(m: &mut Mob, hit: &Hit) -> f32 {
-    if hit.fire || matches!(hit.cause, "fall" | "lava" | "fire_tick" | "magic" | "drowning" | "suffocation" | "void") {
+    // クッションはどんな傷でも壊れる（BDS 1.26.70.3: /damage 1 で壊れた。溶岩も）
+    let cushion = matches!(m.hang.as_deref(), Some(Hang::Cushion { .. }));
+    if !cushion && (hit.fire || matches!(hit.cause, "fall" | "lava" | "fire_tick" | "magic" | "drowning" | "suffocation" | "void")) {
         return 0.0;
     }
     if let Some((p, looting)) = hit.player {
@@ -510,7 +583,14 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
 pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
     let now = m.tick;
     // 支え（100 tick ごと。番号でずらす）・結び目の空き
-    let ids: Vec<u64> = m.list.values().filter(|x| x.hang.is_some() && x.dead.is_none() && (now + x.rid) % CHECK == 0).map(|x| x.rid).collect();
+    // クッションは出た tick にも見る（BDS: 支えの無い所に置く・召喚するとその場で壊れる）
+    let due = |x: &Mob| match x.hang.as_deref() {
+        // （出た次の tick = 見ている人に出してから。かけらと音が届くように）
+        Some(Hang::Cushion { .. }) => x.age == 2 || (now + x.rid) % CUSHION_CHECK == 0,
+        Some(_) => (now + x.rid) % CHECK == 0,
+        None => false,
+    };
+    let ids: Vec<u64> = m.list.values().filter(|x| x.dead.is_none() && due(x)).map(|x| x.rid).collect();
     for rid in ids {
         let x = &m.list[&rid];
         let dim = x.dim;
@@ -525,6 +605,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashM
                 let p = [x.pos[0].floor() as i32, x.pos[1].floor() as i32, x.pos[2].floor() as i32];
                 is_fence(shared, p) && (x.age < 200 || m.list.values().any(|o| o.knot == Some(rid)) || m.list.values().any(|o| o.knot_wait.is_some()))
             }
+            Hang::Cushion { .. } => cushion_supported(shared, x.pos),
         };
         if !ok {
             let knot = matches!(x.hang.as_deref(), Some(Hang::Knot { .. }));
@@ -615,6 +696,12 @@ pub fn save(m: &Mob, h: &Hang, tags: &[String]) -> Compound {
             c.insert("Motion", f3v([0.0; 3]));
             c.insert("UniqueID", Value::Long(*key));
         }
+        Hang::Cushion { .. } => {
+            c.insert("Rotation", Value::List(5, vec![Value::Float(m.yaw), Value::Float(0.0)]));
+            c.insert("Motion", f3v([0.0; 3]));
+            c.insert("Variant", Value::Int(m.variant));
+            c.insert("UniqueID", Value::Long(m.rid as i64));
+        }
     }
     c.insert("Sitting", Value::Byte(0));
     c.insert("Tags", Value::List(8, tags.iter().map(|t| Value::String(t.clone())).collect()));
@@ -653,6 +740,16 @@ pub fn load(m: &mut Mobs, shared: &Shared, c: &Compound) -> Option<u64> {
                 m.list.get_mut(&rid)?.hang = Some(Box::new(Hang::Knot { key }));
                 m.knot_keys.insert(key, rid);
             }
+            rid
+        }
+        CUSHION => {
+            let def = tables().find(id)?;
+            let yaw = floats(c, "Rotation").and_then(|r| r.first().copied()).unwrap_or(0.0);
+            let rid = m.spawn_ex(shared, def, pos, yaw, true, None);
+            let x = m.list.get_mut(&rid)?;
+            x.variant = c.int("Variant").unwrap_or(15).clamp(0, 15) as i32;
+            // 読み直したときは、出た tick の支えの点検をしない（チャンクがまだ読めていないことがある）
+            x.age = 3;
             rid
         }
         _ => return None,

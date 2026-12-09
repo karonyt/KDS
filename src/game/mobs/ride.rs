@@ -300,7 +300,11 @@ pub fn dismount_in(mobs: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, id:
         // 横（右側）へ降ろす。塞がっていても上へ
         let r = m.yaw.to_radians();
         let w = m.def().width.max(0.6) * 0.5 + 0.5;
-        let p = [m.pos[0] + r.cos() * w, m.pos[1] + m.def().height.max(0.5) + 1.62, m.pos[2] + r.sin() * w];
+        let mut p = [m.pos[0] + r.cos() * w, m.pos[1] + m.def().height.max(0.5) + 1.62, m.pos[2] + r.sin() * w];
+        // クッションは真上へ（dismount_mode: on_top_center。BDS 1.26.70.3: 足もと = クッション + 0.274）
+        if m.def().id == super::hanging::CUSHION {
+            p = [m.pos[0], m.pos[1] + 0.274 + 1.62, m.pos[2]];
+        }
         s.teleport(p);
         if super::dbg() {
             eprintln!("降りる: {} が {} {rid} から降りた {:?}", s.identity.display_name, m.def().id, p);
@@ -617,6 +621,9 @@ pub fn place_item(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
             super::life::use_held(sessions, shared, id, None, out);
         }
         return true;
+    } else if let Some(v) = super::hanging::cushion_variant(n) {
+        // クッション（1.26.70。ブロックの上の面だけ。hanging.rs）
+        return super::hanging::place_cushion(ents, sessions, shared, id, pos, face, v, out);
     } else if let Some(mob) = n.strip_suffix("_spawn_egg") {
         // スポーンエッグ（クリックした面の外）
         let t = super::tables();

@@ -1,6 +1,7 @@
 //! karo-worldgen: 地形生成の試験と、BDS で作った地形との比べ。
 //!   karo-worldgen gen <種> <cx> <cz> [n]          n×n チャンクを作り、時間とメモリと中身の数を出す
 //!   karo-worldgen blocks <名前の一部>              統合版のブロックの状態の一覧（名前を確かめる）
+//!   karo-worldgen blocks <番号>...                 ネットワークの番号（UpdateBlock に出る数）から名前と状態を引く
 //!   karo-worldgen bds <db> [最大チャンク数]         BDS のワールドの数（高さ・バイオーム・鉱石・洞窟）
 //!   karo-worldgen compare <種> <db> [最大チャンク数] BDS の仕上がったチャンクと同じ所を作って比べる
 //!   karo-worldgen map <種> <cx> <cz> <n> <out.ppm>  上から見た地図（バイオームの色と高さ）
@@ -334,8 +335,12 @@ fn main() {
         }
         "blocks" => {
             let b = karo_server::data::Blocks::load();
+            // 数字だけなら、ネットワークの番号（ハッシュ）から引く
+            let want: Vec<u32> = a[2..].iter().filter_map(|v| v.parse().ok()).collect();
             for s in &b.states {
-                if s.name.contains(&a[2]) {
+                if want.contains(&s.network_hash) {
+                    println!("{} {} {:?}", s.network_hash, s.name, s.states.0);
+                } else if want.is_empty() && s.name.contains(&a[2]) {
                     println!("{} {:?}", s.name, s.states.0);
                 }
             }
