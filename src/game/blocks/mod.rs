@@ -140,11 +140,12 @@ fn container_set_data(window: u8, key: i32, value: i32) -> Vec<u8> {
 fn sign_front(shared: &Shared, rid: u32, p: [i32; 3], at: [f32; 3]) -> bool {
     let n = state::short(&shared.blocks, rid);
     let yaw: f32 = if n.ends_with("wall_sign") {
-        match Dir::from_face(state::get_i(&shared.blocks, rid, "facing_direction").unwrap_or(2) as u8) {
-            Dir::W => 90.0,
-            Dir::E => -90.0,
-            Dir::N => 180.0,
-            Dir::S => 0.0,
+        // 向きが下・上（/setblock の既定の 0 など）は南向きとして扱う（BDS 1.26.70.3: 南から触ると表）
+        match state::get_i(&shared.blocks, rid, "facing_direction").unwrap_or(2) {
+            4 => 90.0,
+            5 => -90.0,
+            2 => 180.0,
+            _ => 0.0,
         }
     } else {
         state::get_i(&shared.blocks, rid, "ground_sign_direction").unwrap_or(0) as f32 * 22.5

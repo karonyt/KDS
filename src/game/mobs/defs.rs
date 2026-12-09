@@ -794,6 +794,28 @@ impl MobTables {
                 }
             }
         }
+        // クッション（1.26.70。行動パックの定義に minecraft:health が無く mobs.json に入らない。hanging.rs が動かす）
+        // 当たりの箱 0.999×0.249・席 [0, 0.0625, 0]（bedrock-samples の cushion.json）
+        if let Some(&base) = by_id.get("minecraft:armor_stand") {
+            if !by_id.contains_key(super::hanging::CUSHION) {
+                let mut d: MobDef = defs[base].clone();
+                d.id = super::hanging::CUSHION.to_string();
+                d.brain = Brain::Hang;
+                d.width = 0.999;
+                d.height = 0.249;
+                d.health = 1.0;
+                d.init_health = 1.0;
+                d.summonable = true;
+                d.gravity = false;
+                d.collide = false;
+                d.loot = None;
+                d.families = vec!["cushion".into(), "inanimate".into(), "actor".into()];
+                d.category = String::new();
+                d.ride = Some(RideDef { seat: [0.0, 0.0625, 0.0], control: Control::None, saddle: false });
+                by_id.insert(d.id.clone(), defs.len());
+                defs.push(d);
+            }
+        }
         // NPC（行動パックの npc.json に minecraft:health が無く mobs.json から落ちる。npc.rs）
         if let Some(&base) = by_id.get("minecraft:armor_stand") {
             if !by_id.contains_key(super::npc::ID) {
