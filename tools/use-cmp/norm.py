@@ -33,6 +33,9 @@ for l in lines:
         l=re.sub(r'rid=\d+','rid=N',l)
         l=re.sub(r'(物が出た: id=-?\d+ 数=\d+).*',r'\1',l)
         l=re.sub(r'nbt=map\[Damage:0\]','nbt=map[]',l)
+        # 窓の番号は開いた回数で変わる・小数は 2 桁まで（float の誤差）
+        l=re.sub(r'(窓|window)=\d+',r'\1=N',l)
+        l=re.sub(r'(-?\d+\.\d{2})\d+',r'\1',l)
         if cx is not None: l=re.sub(r'\[%d(\.\d+)? '%cx,lambda m:'[X%s '%(m.group(1) or ''),l).replace(f'x:{cx} ','x:X ')
         out[cur].append(l[:240])
 for k in order:

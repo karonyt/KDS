@@ -665,6 +665,24 @@ fn displace(tk: &mut Tk, c: &Change) {
     }
 }
 
+/// コマンド（setblock・fill・clone）で置いた位置。置いた時点ではそのブロック自身の支えを確かめない
+/// （BDS 1.26.70.3: 支えの無いレバー・洞窟のツタ・ボタンを setblock しても、隣が変わるまで残る。12/10 tools/use-cmp/touch.py）
+static CMD_PLACED: std::sync::Mutex<Option<HashSet<(i32, [i32; 3])>>> = std::sync::Mutex::new(None);
+
+pub fn mark_cmd_placed(dim: i32, ps: impl Iterator<Item = [i32; 3]>) {
+    let mut g = CMD_PLACED.lock().unwrap();
+    let set = g.get_or_insert_with(HashSet::new);
+    // 読み込まれていない所に置いた分が残り続けないように
+    if set.len() > 200_000 {
+        set.clear();
+    }
+    set.extend(ps.map(|p| (dim, p)));
+}
+
+fn take_cmd_placed(dim: i32, p: [i32; 3]) -> bool {
+    CMD_PLACED.lock().unwrap().as_mut().is_some_and(|s| !s.is_empty() && s.remove(&(dim, p)))
+}
+
 /// 隣が変わった（dragonfly の NeighbourUpdateTick）。
 fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
     if q == changed {
@@ -676,6 +694,15 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
     let (a, b) = tk.layers(q);
     let ia = tk.info(a);
     let mut support = !ia.full && a != tk.k.air && a != UNLOADED;
+    // コマンドで置いたばかりのブロック自身: 液体・落ちる物・粉だけ動かす（支えや育ち方の確かめはしない）
+    if q == changed && take_cmd_placed(tk.w.dim, q) && !matches!(ia.k, K::Liquid { .. } | K::Falling | K::Powder(_)) {
+        if let Some((_, ..)) = tk.k.liq(b) {
+            if tk.get(q) == a && tk.layers(q).1 == b {
+                liquid::neighbour(tk, q, b);
+            }
+        }
+        return;
+    }
     match ia.k {
         K::Liquid { .. } => {
             liquid::neighbour(tk, q, a);

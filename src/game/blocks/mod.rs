@@ -736,6 +736,15 @@ fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session
         me.container = Some(OpenRef { pos: p, window: w, ty });
         me.bookshelves = shelves;
         out.push(id, pk::container_open(w, ty, p, -1));
+        // BDS は開いた窓の中身（空の場所）も送る: 金床・砥石・鍛冶台・製図台 3・ストーンカッター・エンチャント 2・機織り機 4・ビーコン 1
+        // （BDS 1.26.70.3。12/10 tools/use-cmp/touch.py）
+        let slots = match n {
+            "stonecutter_block" | "enchanting_table" => 2,
+            "loom" => 4,
+            "beacon" => 1,
+            _ => 3,
+        };
+        out.push(id, inv::inventory_content(w as u32, &vec![None; slots], &shared.tables));
         if ty == crate::game::inventory::station::BEACON {
             crate::game::beacon::on_open(shared, sessions, id, p, out);
         }

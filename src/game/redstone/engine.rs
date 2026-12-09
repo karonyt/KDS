@@ -124,6 +124,8 @@ struct Move {
 #[derive(Default)]
 pub struct Engine {
     now: u64,
+    /// 最後に見た 1 日の時刻（日照センサーを切り替えた瞬間の信号に使う）
+    day_time: i64,
     /// 回路が見ている信号の源（位置 → (見えている状態, まだ見えていない変化 (tick, 状態))）
     pview: HashMap<P, (u32, VecDeque<(u64, u32)>)>,
     /// eval の tick → 触った位置
@@ -1455,6 +1457,7 @@ impl Engine {
 
     /// 1 秒ごと。time は 1 日の時刻（0〜24000）
     pub fn daylight_tick(&mut self, t: &Table, w: &mut dyn World, time: i64) {
+        self.day_time = time;
         let list: Vec<P> = self.daylight.iter().copied().collect();
         for p in list {
             let r = w.get(p);
@@ -1487,8 +1490,11 @@ impl Engine {
                 nr
             }
             K::Daylight { .. } => {
-                let n = if state::short(w.blocks(), r) == "daylight_detector" { "minecraft:daylight_detector_inverted" } else { "minecraft:daylight_detector" };
-                state::rename(w.blocks(), r, n)?
+                // 切り替えた瞬間に、新しい向きの信号にする（BDS 1.26.70.3: 昼の 10 → 反転で 5）
+                let inv = state::short(w.blocks(), r) == "daylight_detector";
+                let n = if inv { "minecraft:daylight_detector_inverted" } else { "minecraft:daylight_detector" };
+                let r2 = state::rename(w.blocks(), r, n)?;
+                state::set(w.blocks(), r2, &[("redstone_signal", V::I(daylight_power(self.day_time, inv) as i32))])
             }
             _ => return None,
         };
