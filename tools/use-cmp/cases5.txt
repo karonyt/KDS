@@ -1,0 +1,11 @@
+wv_place ; setblock {x} 123 0 stone ; weeping_vines ; 3 ; 0
+wv_side ; setblock {x} 122 0 stone ; weeping_vines ; 2 ; 3
+wv_top ; setblock {x} 120 0 stone ; weeping_vines ; 0 ; 1
+wv_extend ; setblock {x} 123 0 stone|setblock {x} 122 0 weeping_vines ; weeping_vines ; 2 ; 0
+wv_bone ; setblock {x} 125 0 stone|setblock {x} 124 0 weeping_vines ; bone_meal ; 4 ; 3
+tv_place ; setblock {x} 120 0 stone ; twisting_vines ; 0 ; 1
+tv_under ; setblock {x} 123 0 stone ; twisting_vines ; 3 ; 0
+tv_extend ; setblock {x} 120 0 stone|setblock {x} 121 0 twisting_vines ; twisting_vines ; 1 ; 1
+tv_bone ; setblock {x} 120 0 stone|setblock {x} 121 0 twisting_vines ; bone_meal ; 1 ; 3
+cv_set ; setblock {x} 123 0 stone|setblock {x} 122 0 cave_vines ; - ; 0 ; 1
+gb_top ; setblock {x} 120 0 stone ; glow_berries ; 0 ; 1

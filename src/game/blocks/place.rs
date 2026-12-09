@@ -260,6 +260,7 @@ pub fn block_for_item(shared: &Shared, item_name: &str, block_rid: u32) -> Optio
         "comparator" => Some("unpowered_comparator"),
         "sweet_berries" => Some("sweet_berry_bush"),
         "cocoa_beans" => Some("cocoa"),
+        "glow_berries" => Some("cave_vines"),
         "torchflower_seeds" => Some("torchflower_crop"),
         "pitcher_pod" => Some("pitcher_crop"),
         _ => None,
@@ -845,6 +846,15 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
         return c.name(c.get(below)) == "farmland";
     }
     // 水の植物: 昆布は下が昆布か上の面が固いブロック、海草・シーピクルス・サンゴは上の面が固いブロック
+    // 洞窟のツタ・垂れるツタは上に、ねじれツタは下に、同じツタか固い面（BDS 1.26.70.3: 横の面・逆の面には置けない）
+    if n.starts_with("cave_vines") || n == "weeping_vines" {
+        let up = side(p, 1);
+        let un = c.name(c.get(up));
+        return un == n || (n.starts_with("cave_vines") && un.starts_with("cave_vines")) || c.solid(up, 0);
+    }
+    if n == "twisting_vines" {
+        return c.name(c.get(below)) == n || c.solid(below, 1);
+    }
     if n == "kelp" {
         return c.name(c.get(below)) == "kelp" || c.solid(below, 1);
     }

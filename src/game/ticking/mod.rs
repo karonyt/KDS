@@ -557,6 +557,7 @@ fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Wart => grow::wart_random(tk, p, rid),
         K::Cocoa => grow::cocoa_random(tk, p, rid),
         K::Berry => grow::berry_random(tk, p, rid),
+        K::Tendril { up } => grow::tendril_random(tk, p, rid, up),
         K::Sapling(t) => grow::sapling_random(tk, p, rid, t),
         K::Grass | K::Mycelium => nature::grass_random(tk, p, rid),
         K::Leaves => nature::leaves_random(tk, p, rid),
@@ -705,6 +706,10 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
         K::Stem { melon } => grow::stem_neighbour(tk, q, a, melon),
         K::Berry => {
             grow::berry_neighbour(tk, q);
+            support = false;
+        }
+        K::Tendril { up } => {
+            grow::tendril_neighbour(tk, q, a, up);
             support = false;
         }
         _ => {}

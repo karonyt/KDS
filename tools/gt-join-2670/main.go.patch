@@ -163,7 +163,7 @@
  			if mode == "mob" {
  				fmt.Printf("[%s] 状態 rid=%d flags=%v property=%v %v\n", name, p.EntityRuntimeID, p.EntityMetadata[0], p.EntityProperties.IntegerProperties, p.EntityProperties.FloatProperties)
  			}
-@@ -1416,14 +1526,24 @@
+@@ -1416,14 +1526,32 @@
  				fmt.Printf("[%s] 手に持つ rid=%d id=%d\n", name, p.EntityRuntimeID, p.NewItem.Stack.NetworkID)
  			}
  		case *packet.LevelEvent:
@@ -179,6 +179,14 @@
 +				smu.Unlock()
 +			}
 +			fmt.Printf("[%s] ブロック: %v -> %d%s\n", name, p.Position, p.NewBlockRuntimeID, tsNow())
++		case *packet.UpdateSubChunkBlocks:
++			// 同じ tick に 2 か所以上変わるとこちらで届く（setblock のあとに置いたときの処理が続くブロックなど）
++			for _, e := range p.Blocks {
++				smu.Lock()
++				blockRIDs[e.BlockPos] = e.BlockRuntimeID
++				smu.Unlock()
++				fmt.Printf("[%s] ブロック: %v -> %d%s\n", name, e.BlockPos, e.BlockRuntimeID, tsNow())
++			}
  		case *packet.Text:
  			fmt.Printf("[%s] 文字(type=%d): %q %q %v\n", name, p.TextType, p.SourceName, p.Message, p.Parameters)
  		case *packet.UpdateAttributes:
@@ -190,7 +198,7 @@
  			for _, a := range p.Attributes {
  				switch a.Name {
  				case "minecraft:health":
-@@ -1444,7 +1564,7 @@
+@@ -1444,7 +1572,7 @@
  			}
  			cmu.Unlock()
  		case *packet.MobEffect:
@@ -199,7 +207,7 @@
  		case *packet.SetActorMotion:
  			fmt.Printf("[%s] ノックバック rid=%d %v\n", name, p.EntityRuntimeID, p.Velocity)
  		case *packet.Animate:
-@@ -1457,6 +1577,10 @@
+@@ -1457,6 +1585,10 @@
  			if !strings.Contains(p.EntityType, "zombie") {
  				fmt.Printf("[%s] 出た %s rid=%d\n", name, p.EntityType, p.EntityRuntimeID)
  			}
@@ -210,7 +218,40 @@
  			mmu.Lock()
  			mobs[p.EntityRuntimeID] = &mobInfo{ty: p.EntityType, pos: p.Position}
  			mmu.Unlock()
-@@ -1557,3 +1681,11 @@
+@@ -1523,6 +1655,32 @@
+ 				fmt.Printf("[%s] 一覧: action=%d %s skin=%dx%d\n", name, e.ActionType, e.Username, e.Skin.SkinImageWidth, e.Skin.SkinImageHeight)
+ 			}
+ 		}
++		// KARO_MOVE_LOG: ロードなしのサーバー移動を見るための記録（暗転・チャンクの数・次元・切断・読み込み画面）
++		if os.Getenv("KARO_MOVE_LOG") != "" {
++			switch p := pk.(type) {
++			case *packet.CameraInstruction:
++				_, fade := p.Fade.Value()
++				fmt.Printf("[%s] カメラ fade=%v%s\n", name, fade, tsNow())
++			case *packet.LevelChunk:
++				fmt.Printf("[%s] チャンク %v 次元=%d%s\n", name, p.Position, p.Dimension, tsNow())
++			case *packet.NetworkChunkPublisherUpdate:
++				fmt.Printf("[%s] チャンクの中心 %v 半径=%d%s\n", name, p.Position, p.Radius, tsNow())
++			case *packet.ChangeDimension:
++				fmt.Printf("[%s] 次元を変える %d %v%s\n", name, p.Dimension, p.Position, tsNow())
++			case *packet.StartGame:
++				fmt.Printf("[%s] StartGame%s\n", name, tsNow())
++			case *packet.Disconnect:
++				fmt.Printf("[%s] 切断 %s%s\n", name, p.Message, tsNow())
++			case *packet.Transfer:
++				fmt.Printf("[%s] Transfer %s:%d%s\n", name, p.Address, p.Port, tsNow())
++			case *packet.RemoveObjective:
++				fmt.Printf("[%s] スコアボードを消す %s%s\n", name, p.ObjectiveName, tsNow())
++			case *packet.BossEvent:
++				fmt.Printf("[%s] ボスバー uid=%d type=%d%s\n", name, p.BossEntityUniqueID, p.EventType, tsNow())
++			case *packet.PlayerList:
++				fmt.Printf("[%s] 一覧 %d 人%s\n", name, len(p.Entries), tsNow())
++			}
++		}
+ 		if lc, ok := pk.(*packet.LevelChunk); ok && counts["*packet.LevelChunk"] == 1 {
+ 			fmt.Printf("最初のチャンク %v sub=%d %dB\n", lc.Position, lc.SubChunkCount, len(lc.RawPayload))
+ 		}
+@@ -1557,3 +1715,11 @@
  	_ = conn.WritePacket(&packet.ServerBoundLoadingScreen{Type: packet.LoadingScreenTypeStart})
  	_ = conn.WritePacket(&packet.ServerBoundLoadingScreen{Type: packet.LoadingScreenTypeEnd})
  }

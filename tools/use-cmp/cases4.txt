@@ -1,0 +1,11 @@
+cv_f0 ; setblock {x} 123 0 stone|setblock {x} 122 0 cave_vines_head_with_berries ; - ; 2 ; 0
+cv_f2 ; setblock {x} 123 0 stone|setblock {x} 122 0 cave_vines_head_with_berries ; - ; 2 ; 2
+cv_f4 ; setblock {x} 123 0 stone|setblock {x} 122 0 cave_vines_head_with_berries ; - ; 2 ; 4
+cv_stick ; setblock {x} 123 0 stone|setblock {x} 122 0 cave_vines_head_with_berries ; stick ; 2 ; 3
+cv_low ; setblock {x} 122 0 stone|setblock {x} 121 0 cave_vines_head_with_berries ; - ; 1 ; 3
+cv_bodylow ; setblock {x} 123 0 stone|setblock {x} 122 0 cave_vines_body_with_berries|setblock {x} 121 0 cave_vines ; - ; 2 ; 3
+gb_place ; setblock {x} 123 0 stone ; glow_berries ; 3 ; 0
+gb_extend ; setblock {x} 123 0 stone|setblock {x} 122 0 cave_vines ; glow_berries ; 2 ; 0
+gb_side ; setblock {x} 122 0 stone ; glow_berries ; 2 ; 3
+cv_bone ; setblock {x} 123 0 stone|setblock {x} 122 0 cave_vines ; bone_meal ; 2 ; 3
+cv_bone2 ; setblock {x} 123 0 stone|setblock {x} 122 0 cave_vines_head_with_berries ; bone_meal ; 2 ; 3
