@@ -54,7 +54,7 @@ fn block_compound(w: &dyn World, rid: u32) -> Compound {
 
 impl Engine {
     fn movable(&mut self, t: &Table, w: &mut dyn World, q: P, piston: P) -> Mov {
-        if !(-64..320).contains(&q[1]) || q == piston {
+        if !crate::world::terrain_gen::y_in(q[1]) || q == piston {
             return Mov::No;
         }
         let r = w.get(q);

@@ -118,7 +118,8 @@ impl Shared {
     }
 }
 
-type Done = Box<dyn FnOnce(Generated) + Send>;
+/// できたら Some（作ったもの）。もうだれの近くでもなくなって取りやめたら None
+type Done = Box<dyn FnOnce(Option<Generated>) + Send>;
 
 /// 頼みを受けて、決まった数のスレッドで作る。
 pub struct Pool {
@@ -149,8 +150,19 @@ impl Pool {
                         if g.stop {
                             return;
                         }
-                        // 立っている人に近いものから（どの人のそばも無ければ頼まれた順）
-                        let i = nearest(&g.order, &focus_list(dim));
+                        // だれの近くでもなくなった頼み（抜けた・遠くへ行った）は作らずに捨てる。
+                        // 前は頼まれた分を最後まで作っていて、描画距離の広い人が抜けたあとも何分も CPU を使い続けた（12/9 Windows の実機）
+                        let focus = focus_list(dim);
+                        let dropped = prune(&mut g, &focus);
+                        if !dropped.is_empty() {
+                            drop(g);
+                            for cb in dropped {
+                                cb(None);
+                            }
+                            continue;
+                        }
+                        // 立っている人に近いものから
+                        let i = nearest(&g.order, &focus.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>());
                         g.order.remove(i).unwrap()
                     };
                     let t = std::time::Instant::now();
@@ -162,7 +174,7 @@ impl Pool {
                     for (i, cb) in cbs.into_iter().enumerate() {
                         // 1 つ目以外へは作り直さずに写しを渡す
                         let g = if i + 1 == n { out.take().unwrap() } else { clone_gen(out.as_ref().unwrap()) };
-                        cb(g);
+                        cb(Some(g));
                     }
                 })
                 .expect("worldgen thread");
@@ -198,18 +210,47 @@ impl Drop for Pool {
     }
 }
 
-/// 地形を作る人の立っている所（キーは誰か・値は (次元, チャンク x, z, いつ)）。30 秒より古いものは見ない
-static FOCUS: std::sync::LazyLock<Mutex<HashMap<u64, (i32, i32, i32, std::time::Instant)>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 地形を作る人の立っている所（キーは誰か・値は (次元, チャンク x, z, 見える半径, いつ)）。FOCUS_SECS より古いものは見ない
+/// （本体が 1 秒ごとに全員ぶんを知らせ直す: main.rs。抜けた人は知らせが止まって消える）
+static FOCUS: std::sync::LazyLock<Mutex<HashMap<u64, (i32, i32, i32, i32, std::time::Instant)>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const FOCUS_SECS: u64 = 10;
+/// 見える半径より、これだけ外までの頼みは残す（session の sent_chunks は半径 + 2 まで覚えている。それより外は、戻ったときに頼み直される）
+const KEEP_MARGIN: i32 = 4;
 
-/// 人の居場所を知らせる（session の send_chunks から）。dim はこの次元の列だけで使う
-pub fn set_focus(who: u64, dim: i32, cx: i32, cz: i32) {
-    FOCUS.lock().unwrap().insert(who, (dim, cx, cz, std::time::Instant::now()));
+/// 人の居場所と見える半径（チャンク）を知らせる。dim はこの次元の列だけで使う
+pub fn set_focus(who: u64, dim: i32, cx: i32, cz: i32, radius: i32) {
+    FOCUS.lock().unwrap().insert(who, (dim, cx, cz, radius, std::time::Instant::now()));
 }
 
-fn focus_list(dim: i32) -> Vec<(i32, i32)> {
+fn focus_list(dim: i32) -> Vec<(i32, i32, i32)> {
     let mut f = FOCUS.lock().unwrap();
-    f.retain(|_, v| v.3.elapsed().as_secs() < 30);
-    f.values().filter(|v| v.0 == dim).map(|v| (v.1, v.2)).collect()
+    f.retain(|_, v| v.4.elapsed().as_secs() < FOCUS_SECS);
+    f.values().filter(|v| v.0 == dim).map(|v| (v.1, v.2, v.3)).collect()
+}
+
+/// だれかの見える範囲（半径 + KEEP_MARGIN）に入っているか
+fn wanted(k: (i32, i32), focus: &[(i32, i32, i32)]) -> bool {
+    focus.iter().any(|&(fx, fz, r)| {
+        let (dx, dz, r) = ((k.0 - fx) as i64, (k.1 - fz) as i64, (r + KEEP_MARGIN) as i64);
+        dx * dx + dz * dz <= r * r
+    })
+}
+
+/// 列から、だれの近くでもない頼みを外す。返すのは、取りやめを知らせる相手
+fn prune(g: &mut PoolQ, focus: &[(i32, i32, i32)]) -> Vec<Done> {
+    if g.order.iter().all(|&k| wanted(k, focus)) {
+        return vec![];
+    }
+    let mut out = vec![];
+    let PoolQ { order, waiting, .. } = g;
+    order.retain(|k| {
+        if wanted(*k, focus) {
+            return true;
+        }
+        out.extend(waiting.remove(k).unwrap_or_default());
+        false
+    });
+    out
 }
 
 /// 列の中で、だれかにいちばん近いものの位置。人がいなければ先頭
@@ -246,5 +287,32 @@ fn note_time(d: std::time::Duration) {
     if n % 200 == 0 {
         let rss = crate::os::proc_status_kb("VmRSS");
         eprintln!("地形生成: {n} チャンク・1 チャンク平均 {:.1} ms（1 スレッドあたり）・RSS {rss} KB", us as f64 / n as f64 / 1000.0);
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+    #[test]
+    fn drops_requests_nobody_wants() {
+        let mut g = PoolQ::default();
+        let hits = Arc::new(Mutex::new(vec![]));
+        for k in [(0, 0), (10, 0), (40, 0), (100, 100)] {
+            let h = hits.clone();
+            g.waiting.insert(k, vec![Box::new(move |r: Option<Generated>| h.lock().unwrap().push((k, r.is_some())))]);
+            g.order.push_back(k);
+        }
+        // 半径 32 の人が (0, 0) にいる: 36 チャンクまで残す
+        let dropped = prune(&mut g, &[(0, 0, 32)]);
+        assert_eq!(g.order.iter().copied().collect::<Vec<_>>(), vec![(0, 0), (10, 0)]);
+        assert_eq!(dropped.len(), 2);
+        for cb in dropped {
+            cb(None);
+        }
+        assert_eq!(*hits.lock().unwrap(), vec![((40, 0), false), ((100, 100), false)]);
+        // だれもいなければ全部やめる
+        let dropped = prune(&mut g, &[]);
+        assert!(g.order.is_empty() && g.waiting.is_empty());
+        assert_eq!(dropped.len(), 2);
     }
 }

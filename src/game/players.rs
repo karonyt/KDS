@@ -631,7 +631,7 @@ fn denied(me: &Session, shared: &super::session::Shared, p: [i32; 3]) -> bool {
     let Some(w) = shared.world() else { return false };
     let (Some(deny), Some(allow)) = (shared.blocks.default_of("minecraft:deny").map(|b| b.network_hash), shared.blocks.default_of("minecraft:allow").map(|b| b.network_hash)) else { return false };
     let mut y = p[1];
-    while y >= -64 {
+    while y >= crate::world::terrain_gen::y_cur().0 {
         let r = w.block_at([p[0], y, p[2]], &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
         if r == deny {
             if std::env::var_os("KARO_DEBUG").is_some() {

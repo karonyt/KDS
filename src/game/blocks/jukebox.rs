@@ -8,7 +8,15 @@
 //! ジュークボックスの下のホッパーは、曲が終わったレコードだけ取る（再生中は取れない）。
 //! 「再生中」は記録に書かず、この表（PLAYING）に終わる tick を持つ（サーバーを止めると、入っているレコードは終わった扱い）。
 //! 曲の長さと「再生中だけまわりへ信号 15・比較器はレコードがある間ずっと曲の番号」は Java 26.4 の実装から
-//! （JukeboxSongPlayer・JukeboxBlock.ownSignal・data/minecraft/jukebox_song）。BDS では未確認。
+//! （JukeboxSongPlayer・JukeboxBlock.ownSignal・data/minecraft/jukebox_song）。
+//!
+//! BDS 1.26.70.3 で測った（12/9。ドロッパーから曲 11 = 71 秒を入れ、下にホッパー・横にレッドストーンの線）:
+//! - 入った時: UpdateBlock（同じ番号）と BlockActorData {BlockEntityVersion 0・FinishedRecording 0・RecordItem・TicksPlaying 1}。
+//! - 再生中は隣の線が 15。72.05 秒後（71 秒 + 20 tick）に UpdateBlock と BlockActorData {FinishedRecording 1・TicksPlaying 0・RecordItem なし}
+//!   （終わった時点で下のホッパーが取った）、線は 0。→ 曲の長さ・再生中だけ 15・終わったら取れる、は BDS と同じ。
+//! - **BDS は LevelSoundEvent（record.<名前>・record.null）を送らなかった**。クライアントはブロックエンティティの TicksPlaying・
+//!   FinishedRecording を見て鳴らしているらしい。KDS は今も LevelSoundEvent で鳴らし、この 2 つの欄は書いていない
+//!   （両方送ると二重に鳴るかもしれないので、実機で確かめてから BDS の形にする）。右クリックで入れたときの BDS の形は未確認。
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};

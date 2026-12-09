@@ -157,7 +157,7 @@ impl<'a> Ctx<'a> {
     }
     pub fn get(&self, p: [i32; 3]) -> u32 {
         let s = self.shared;
-        if !(-64..320).contains(&p[1]) {
+        if !crate::world::terrain_gen::y_in(p[1]) {
             return s.air;
         }
         self.w.block_at(p, &s.blocks, s.air, s.fallback_block).unwrap_or(s.air)
@@ -180,7 +180,7 @@ impl<'a> Ctx<'a> {
         self.shared.tables.blocks.get(&rid).map(|b| b.solid[face as usize]).unwrap_or(true)
     }
     pub fn replaceable(&self, p: [i32; 3]) -> bool {
-        if !(-64..320).contains(&p[1]) {
+        if !crate::world::terrain_gen::y_in(p[1]) {
             return false;
         }
         let rid = self.get(p);

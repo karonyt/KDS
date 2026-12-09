@@ -111,7 +111,7 @@ impl World for Wd<'_> {
         r
     }
     fn set(&mut self, p: P, rid: u32) {
-        if !(-64..320).contains(&p[1]) {
+        if !crate::world::terrain_gen::y_in(p[1]) {
             return;
         }
         self.cache.insert(p, rid);
@@ -120,7 +120,7 @@ impl World for Wd<'_> {
         self.shown.insert(p, rid);
     }
     fn set_late(&mut self, p: P, rid: u32) {
-        if !(-64..320).contains(&p[1]) {
+        if !crate::world::terrain_gen::y_in(p[1]) {
             return;
         }
         self.cache.insert(p, rid);

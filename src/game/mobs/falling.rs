@@ -165,7 +165,7 @@ pub fn settle_all(m: &mut Mobs, shared: &Shared) {
         if get(p) != Some(shared.air) {
             continue;
         }
-        while p[1] > -64 && get([p[0], p[1] - 1, p[2]]) == Some(shared.air) {
+        while p[1] > crate::world::terrain_gen::y_range(dim).0 && get([p[0], p[1] - 1, p[2]]) == Some(shared.air) {
             p[1] -= 1;
         }
         w.set_block(p, block, &shared.blocks, shared.air, shared.fallback_block);

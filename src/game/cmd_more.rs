@@ -871,11 +871,12 @@ pub fn load_at(w: &mut W, name: &str, to: [i32; 3], op: &LoadOpts) -> Result<(),
     let Some(s) = st::load(w.shared, &root, name) else { return Err(("commands.structure.notFound", sv![full_id(name)])) };
     let (rot, mirror, integrity) = (op.rot, op.mirror, op.integrity);
     let rs = st::rotated_size(s.size, rot);
-    if to[1] + rs[1] - 1 > 319 {
-        return Err(("commands.structure.y.tooHigh", sv![320 - rs[1]]));
+    let (wlo, whi) = crate::world::terrain_gen::y_cur();
+    if to[1] + rs[1] - 1 > whi - 1 {
+        return Err(("commands.structure.y.tooHigh", sv![whi - rs[1]]));
     }
-    if to[1] < -64 {
-        return Err(("commands.structure.y.tooLow", sv![-64]));
+    if to[1] < wlo {
+        return Err(("commands.structure.y.tooLow", sv![wlo]));
     }
     let shared = w.shared;
     let world = shared.world().unwrap();

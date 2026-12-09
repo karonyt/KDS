@@ -407,7 +407,7 @@ fn sapling_grow(tk: &mut Tk, p: [i32; 3], rid: u32, t: Tree) -> bool {
 
 /// 木を置けるか（空気・置き換えられるもの・葉・苗木）
 fn free(tk: &mut Tk, p: [i32; 3]) -> bool {
-    if !(-64..320).contains(&p[1]) {
+    if !crate::world::terrain_gen::y_in(p[1]) {
         return false;
     }
     let r = tk.get(p);
@@ -465,7 +465,7 @@ pub fn grow_tree(tk: &mut Tk, p: [i32; 3], t: Tree) -> bool {
             }
         }
     }
-    if base[1] + h + 2 >= 320 {
+    if base[1] + h + 2 >= crate::world::terrain_gen::y_cur().1 {
         return false;
     }
     let top = base[1] + h;
@@ -618,7 +618,7 @@ pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
             let age = gi(tk, rid, "kelp_age");
             let mut y = p[1];
             let mut used = false;
-            while y < 320 {
+            while y < crate::world::terrain_gen::y_cur().1 {
                 let q = [p[0], y, p[2]];
                 let r = tk.get(q);
                 if name(tk, r) == "kelp" {

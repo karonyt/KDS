@@ -8,7 +8,7 @@ use super::{add, Tk, FACES, UNLOADED};
 
 /// 通り抜けて落ちる（空気・液体・置き換えられるもの。dragonfly の replaceableWith）
 fn passable(tk: &mut Tk, p: [i32; 3]) -> bool {
-    if p[1] < -64 {
+    if p[1] < crate::world::terrain_gen::y_cur().0 {
         return false;
     }
     let r = tk.get(p);

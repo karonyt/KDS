@@ -516,7 +516,7 @@ fn height_at(w: &W, dim: i32, x: i32, z: i32) -> i32 {
     let (lo, top) = match dim {
         1 => (0, 127),
         2 => (0, 255),
-        _ => (-64, 319),
+        d => { let r = crate::world::terrain_gen::y_range(d); (r.0, r.1 - 1) }
     };
     let air = w.shared.air;
     let mut y = top;

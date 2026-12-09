@@ -121,7 +121,7 @@ impl Terrain {
             if let Some(t) = w.top_y(x, z, &sh.blocks, sh.air, sh.fallback_block) {
                 // 上から、光を止めるブロックまで下りる
                 let mut y = t;
-                while y >= -64 {
+                while y >= crate::world::terrain_gen::y_cur().0 {
                     let h = w.block_at([x, y, z], &sh.blocks, sh.air, sh.fallback_block).unwrap_or(sh.air);
                     let stops = h != sh.air && sh.tables.blocks.get(&h).is_none_or(|b| b.diffuse.is_none_or(|d| d > 0));
                     if stops {

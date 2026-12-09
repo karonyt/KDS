@@ -3041,12 +3041,13 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
     // 世界の上下の外（y が -64 より下・319 より上に離れた所）での爆発は、壊すブロックの箱が裏返る
     // （大きさが負 → capacity overflow で本体が落ちた。12/7 実機の TNT）ので、ブロックは見ない
     let reach = power.ceil() as i32 * 2 + 2;
-    let in_world = c[1].floor() as i32 + reach >= -64 && c[1].floor() as i32 - reach <= 319;
+    let (wlo, whi) = crate::world::terrain_gen::y_cur();
+    let in_world = c[1].floor() as i32 + reach >= wlo && c[1].floor() as i32 - reach < whi;
     if break_blocks && in_world {
         if let Some(w) = shared.world() {
             let r = reach;
-            let min = [c[0].floor() as i32 - r, (c[1].floor() as i32 - r).max(-64), c[2].floor() as i32 - r];
-            let max = [c[0].floor() as i32 + r, (c[1].floor() as i32 + r).min(319), c[2].floor() as i32 + r];
+            let min = [c[0].floor() as i32 - r, (c[1].floor() as i32 - r).max(wlo), c[2].floor() as i32 - r];
+            let max = [c[0].floor() as i32 + r, (c[1].floor() as i32 + r).min(whi - 1), c[2].floor() as i32 + r];
             let area = w.read_box(min, max, &shared.blocks, shared.air, shared.fallback_block);
             let (sy, sz) = ((max[1] - min[1] + 1) as usize, (max[2] - min[2] + 1) as usize);
             // 箱の中の番号（外なら None）

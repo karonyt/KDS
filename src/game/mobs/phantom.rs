@@ -70,7 +70,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         }
         // 頭の上が空（いちばん上のブロックが足より下）
         let (bx, bz) = (feet[0].floor() as i32, feet[2].floor() as i32);
-        let top = w.and_then(|w| w.top_y(bx, bz, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(-64);
+        let top = w.and_then(|w| w.top_y(bx, bz, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(crate::world::terrain_gen::y_cur().0);
         if top as f32 >= feet[1] + 0.5 {
             continue;
         }

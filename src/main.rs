@@ -337,10 +337,28 @@ fn main() -> std::io::Result<()> {
             } else {
                 w.network_chunk(pos, &sh.blocks, sh.air, sh.fallback_block)
             };
-            if matches!(got, Ok(None)) && karo_server::worldgen::server::request_dim(&sh, dim, x, z, Box::new({
+            // 作ってもまだ読めないチャンク（入れるのに失敗した）を、何度も作り直さない: 3 回で空のチャンクを送って知らせる
+            let stuck = matches!(got, Ok(None)) && {
+                static TRIES: Mutex<Option<HashMap<(i32, i32, i32), u8>>> = Mutex::new(None);
+                let mut g = TRIES.lock().unwrap();
+                let m = g.get_or_insert_with(HashMap::new);
+                if m.len() > 100_000 {
+                    m.clear();
+                }
+                let n = m.entry((dim, x, z)).or_insert(0);
+                *n = n.saturating_add(1);
+                if *n == 4 {
+                    eprintln!("地形生成: チャンク {x},{z}（次元 {dim}）は作っても読めない。作り直しをやめて空で送る");
+                }
+                *n >= 4
+            };
+            if matches!(got, Ok(None)) && !stuck && karo_server::worldgen::server::request_dim(&sh, dim, x, z, Box::new({
                 let again = again.clone();
-                move || {
-                    let _ = again.send(Job::Chunk(id, dim, x, z));
+                move |made| {
+                    // 取りやめ（だれの近くでもなくなった）なら送り直さない。戻ってきたら session が頼み直す
+                    if made {
+                        let _ = again.send(Job::Chunk(id, dim, x, z));
+                    }
                 }
             })) {
                 continue;
@@ -735,6 +753,12 @@ fn main() -> std::io::Result<()> {
             karo_server::game::command_block::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
             lap.mark("コマンドブロック");
             karo_server::game::blocks::jukebox::tick(&mut sessions, &shared, &mut outbox, t);
+            // 地形生成へ、いる人の居場所を 1 秒ごとに知らせ直す（知らせの止まった人＝抜けた人の頼みは捨てられる: worldgen/pool.rs）
+            if t % 20 == 0 {
+                for (_, s) in sessions.iter().filter(|(id, _)| !karo_server::java::is_java(**id)) {
+                    karo_server::worldgen::pool::set_focus(s.runtime_id, s.dim, (s.position[0].floor() as i32) >> 4, (s.position[2].floor() as i32) >> 4, s.chunk_radius);
+                }
+            }
             karo_server::game::redstone::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
             karo_server::game::blocks::hopper::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
             karo_server::game::blocks::brittle::tick(&mut sessions, &shared, &mut outbox, &ents, t);

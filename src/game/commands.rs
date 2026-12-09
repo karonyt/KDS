@@ -2397,8 +2397,9 @@ fn spreadplayers(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         // 地面の高さ（maxHeight より下で）
         let y = match w.shared.world() {
             Some(world) => {
-                let top = max_h.map(|h| h.floor() as i32).unwrap_or(319).min(319);
-                (-64..=top).rev().find(|&y| {
+                let (wlo, whi) = crate::world::terrain_gen::y_cur();
+                let top = max_h.map(|h| h.floor() as i32).unwrap_or(whi - 1).min(whi - 1);
+                (wlo..=top).rev().find(|&y| {
                     world.block_at([x.floor() as i32, y, z.floor() as i32], &w.shared.blocks, w.shared.air, w.shared.fallback_block).is_some_and(|b| b != w.shared.air)
                 })
                 .unwrap_or(64) as f64

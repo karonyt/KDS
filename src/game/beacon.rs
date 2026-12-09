@@ -72,7 +72,7 @@ fn levels(shared: &Shared, p: [i32; 3]) -> i32 {
 
 /// 上が空まで光を通す（ガラスなどは通す。光を止めるブロックがあれば false）
 fn sees_sky(shared: &Shared, p: [i32; 3]) -> bool {
-    ((p[1] + 1)..320).all(|y| {
+    ((p[1] + 1)..crate::world::terrain_gen::y_cur().1).all(|y| {
         let h = get(shared, [p[0], y, p[2]]);
         h == shared.air || shared.tables.blocks.get(&h).is_none_or(|b| b.diffuse.unwrap_or(15) < 15)
     })
@@ -103,12 +103,12 @@ pub fn on_open(shared: &Shared, sessions: &HashMap<ConnId, Session>, id: ConnId,
 
 /// その位置のビーコンで、その主の効果を選べるか（支払いの前に session.rs が見る）
 pub fn can_pay(shared: &Shared, p: [i32; 3], primary: i32) -> bool {
-    p[1] >= -64 && name(shared, get(shared, p)).ends_with("beacon") && primary_ok(primary, levels(shared, p))
+    p[1] >= crate::world::terrain_gen::y_cur().0 && name(shared, get(shared, p)).ends_with("beacon") && primary_ok(primary, levels(shared, p))
 }
 
 /// 払った（BeaconPayment）。選べない効果なら false（呼んだ側は何もしない）。
 pub fn pay(shared: &Shared, sessions: &HashMap<ConnId, Session>, p: [i32; 3], primary: i32, secondary: i32, out: &mut Outbox) -> bool {
-    if p[1] < -64 || !name(shared, get(shared, p)).ends_with("beacon") {
+    if p[1] < crate::world::terrain_gen::y_cur().0 || !name(shared, get(shared, p)).ends_with("beacon") {
         return false;
     }
     let l = levels(shared, p);

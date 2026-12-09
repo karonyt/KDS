@@ -126,8 +126,14 @@ impl Chunks {
                         if let Some(w) = sh.world_in(0) {
                             if !w.has_chunk(crate::world::bedrock::ChunkPos { x: k.1, z: k.2, dim: 0 }, &sh.blocks, sh.fallback_block) {
                                 let again = again.clone();
-                                if crate::worldgen::server::request(&sh, k.1, k.2, Box::new(move || {
-                                    let _ = again.send(k);
+                                let tx2 = tx.clone();
+                                if crate::worldgen::server::request(&sh, k.1, k.2, Box::new(move |made| {
+                                    if made {
+                                        let _ = again.send(k);
+                                    } else {
+                                        // 取りやめ（だれの近くでもなくなった）: 「頼み中」だけ外す。番号が合わないので写しには入らない
+                                        let _ = tx2.send((k, Arc::new(vec![]), u64::MAX));
+                                    }
                                 })) {
                                     continue;
                                 }
@@ -440,6 +446,8 @@ impl JavaServer {
                 }
             }
             let _dim = crate::game::dim::enter(s.dim);
+            // 地形生成へ居場所を知らせる（近くの頼みを先に・だれの近くでもない頼みは捨てる: worldgen/pool.rs）
+            crate::worldgen::pool::set_focus(s.runtime_id, jp.dim, jp.center.0, jp.center.1, jp.view);
             play::sync(jp, s, sessions, shared, ents, self.data, &mut self.chunks, &by_chunk, tick, &roster);
             // 持っているチャンクを Session へ写す（変わったときだけ）
             let sig = (jp.loaded.len(), jp.center, jp.dim);
