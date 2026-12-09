@@ -80,6 +80,26 @@ pub(super) fn tendril_key(n: &str) -> Option<&'static str> {
 }
 
 /// 模様入りの本棚: 正面の面と、クリックした位置から枠（0〜5）。正面でなければ None
+/// 棚の音（BDS 1.26.70.3 で測った名前。置く・取るは同じ音、入れ替えは別）
+const SHELF_PLACE: &str = "place_item";
+const SHELF_TAKE: &str = "place_item";
+const SHELF_SWAP: &str = "single_swap";
+
+/// 棚の当てた列（正面の面だけ。BDS 1.26.70.3 で測った: 高さ 4/16〜11/16 の帯だけが効き、列の境目は 5/16 と 11/16。
+/// 帯の外・ほかの面は「触る」にならず、手のブロックを置く）
+fn shelf_column(direction: i32, face: u8, click: [f32; 3]) -> Option<usize> {
+    let (front, u) = match direction {
+        0 => (3, click[0]),
+        1 => (4, click[2]),
+        2 => (2, 1.0 - click[0]),
+        _ => (5, 1.0 - click[2]),
+    };
+    if face != front || !(0.25..0.6875).contains(&click[1]) {
+        return None;
+    }
+    Some(if u < 0.3125 { 0 } else if u < 0.6875 { 1 } else { 2 })
+}
+
 fn shelf_slot(direction: i32, face: u8, click: [f32; 3]) -> Option<usize> {
     // direction 0 南・1 西・2 北・3 東。横の位置は、正面から見て左から右
     let (front, u) = match direction {
@@ -140,7 +160,7 @@ fn empty_item() -> Compound {
 pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], face: u8, click: [f32; 3], rid: u32, held: Option<&Stack>, slot: Option<u8>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) -> bool {
     let shared = c.shared;
     let n = c.name(rid);
-    if !(matches!(n, "cake" | "sweet_berry_bush" | "composter" | "decorated_pot" | "chiseled_bookshelf" | "dragon_egg" | "cave_vines_head_with_berries" | "cave_vines_body_with_berries" | "lodestone" | "candle" | "campfire" | "soul_campfire") || n.ends_with("candle_cake") || n.ends_with("_candle")) {
+    if !(matches!(n, "cake" | "sweet_berry_bush" | "composter" | "decorated_pot" | "chiseled_bookshelf" | "dragon_egg" | "cave_vines_head_with_berries" | "cave_vines_body_with_berries" | "lodestone" | "candle" | "campfire" | "soul_campfire") || n.ends_with("candle_cake") || n.ends_with("_candle") || n.ends_with("_shelf")) {
         return false;
     }
     let held_name = held.map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
@@ -431,6 +451,60 @@ pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnI
                     }
                 }
                 None => take_one(sessions, shared, id, slot, out),
+            }
+            true
+        }
+        // 棚（物を 3 つ置ける。正面を触ると、当てた列の物と手の物を丸ごと入れ替える）
+        _ if n.ends_with("_shelf") => {
+            let dir = match state::get_s(&shared.blocks, rid, "minecraft:cardinal_direction") {
+                Some("south") => 0,
+                Some("west") => 1,
+                Some("north") => 2,
+                _ => 3,
+            };
+            let Some(i) = shelf_column(dir, face, click) else { return false };
+            let mut be = c.w.block_entity(p, &shared.blocks, shared.fallback_block).unwrap_or_default();
+            if be.str("id") != Some("Shelf") {
+                be = Compound::new();
+                be.insert("id", Value::String("Shelf".into()));
+            }
+            let mut items: Vec<Option<Stack>> = match be.get("Items") {
+                Some(Value::List(_, l)) => l.iter().map(|v| if let Value::Compound(c) = v { inv::stack_from_nbt(c, &shared.tables).map(|(_, s)| s).filter(|s| !s.is_empty()) } else { None }).collect(),
+                _ => vec![],
+            };
+            items.resize(3, None);
+            let hand = held.filter(|h| !h.is_empty()).cloned();
+            let inside = items[i].take();
+            let snd = match (&hand, &inside) {
+                (None, None) => return false,
+                (Some(_), None) => SHELF_PLACE,
+                (None, Some(_)) => SHELF_TAKE,
+                (Some(_), Some(_)) => SHELF_SWAP,
+            };
+            if !may {
+                return true;
+            }
+            items[i] = hand;
+            // 全部空なら Items を書かない（BDS は {id: Shelf} だけを送る）
+            be.0.retain(|(k, _)| k != "Items" && k != "BlockEntityVersion");
+            if items.iter().any(|s| s.is_some()) {
+                be.insert("BlockEntityVersion", Value::Int(0));
+                let l = items.iter().map(|s| Value::Compound(s.as_ref().map(|s| item_nbt(s, shared)).unwrap_or_else(empty_item))).collect();
+                be.insert("Items", Value::List(10, l));
+            }
+            c.w.set_block_entity(p, Some(be.clone()), &shared.blocks, shared.fallback_block);
+            out.broadcast(sessions, &block_actor_data(p, &with_pos(&be, p)), None);
+            out.broadcast(sessions, &sound_at(snd, corner(p), -1), None);
+            // 手の物を、棚にあった物（無ければ空）に置き換える
+            // （素手のときは slot が None なので、いま選んでいる場所を使う）
+            {
+                let me = sessions.get_mut(&id).unwrap();
+                let slot = slot.unwrap_or(me.inv.held_slot as u8);
+                me.inv.set(Inv::Main, slot as usize, inside);
+                let sl = me.inv.main[slot as usize].clone();
+                out.push(id, inv::inventory_slot(0, slot as u32, &sl, &shared.tables));
+                let eq = inv::mob_equipment(me.runtime_id, &me.inv.held().cloned(), me.inv.held_slot, 0, &shared.tables);
+                out.broadcast(sessions, &eq, Some(id));
             }
             true
         }
