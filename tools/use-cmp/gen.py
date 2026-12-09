@@ -9,8 +9,12 @@ c=['say a']*na+['weather clear','gamerule dodaylightcycle false','time set 6000'
 c+=[f'fill {x0-3} 119 -3 {x0+2*n+3} 119 5 stone',f'fill {x0-3} 120 -3 {x0+2*n+3} 126 5 air',f'tp @s {xc}.5 120 1.5']
 for i,l in enumerate(cases):
     name,setup,item,dy,face=[t.strip() for t in l.split(';')]
-    x=x0+2*i
-    c+=[s.replace('{x}',str(x)) for s in setup.split('|')]
+    # 準備が「=」なら、前の件と同じ列をそのまま使う（同じブロックに続けて使う）
+    if setup=='=':
+        x=px
+    else:
+        x=x0+2*i; px=x
+        c+=[s.replace('{x}',str(x)) for s in setup.split('|')]
     slot=3
     if item!='-':
         c.append(f'{P} 2 {item}'); slot=2

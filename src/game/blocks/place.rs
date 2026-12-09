@@ -259,6 +259,7 @@ pub fn block_for_item(shared: &Shared, item_name: &str, block_rid: u32) -> Optio
         "repeater" => Some("unpowered_repeater"),
         "comparator" => Some("unpowered_comparator"),
         "sweet_berries" => Some("sweet_berry_bush"),
+        "cocoa_beans" => Some("cocoa"),
         "torchflower_seeds" => Some("torchflower_crop"),
         "pitcher_pod" => Some("pitcher_crop"),
         _ => None,
@@ -495,11 +496,13 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
         let d = if n.contains(':') { dir } else if n.contains("anvil") { dir.left() } else { dir.opposite() };
         rid = c.set(rid, &[("minecraft:cardinal_direction", V::S(d.name()))]);
     } else if n == "cocoa" {
-        // カカオ: ジャングルの原木の横だけ
-        if face <= 1 || !c.name(c.get(side(pos, opposite_face(face)))).starts_with("jungle_") {
+        // カカオ: ジャングルの原木・木（皮をはいだ物も）の横だけ（BDS 1.26.70.3: オークは不可・上の面は不可）
+        if face <= 1 || !matches!(c.name(c.get(side(pos, opposite_face(face)))), "jungle_log" | "jungle_wood" | "stripped_jungle_log" | "stripped_jungle_wood") {
             return None;
         }
         rid = c.set(rid, &[("direction", V::I(Dir::from_face(opposite_face(face)).horizontal())), ("age", V::I(0))]);
+        // 自分の立っているマスにも置ける（BDS: 原木の前に立って、その原木の面に置けた）
+        out.ignore_bbox = true;
     } else if n == "grindstone" {
         let (att, d) = match face {
             0 => ("hanging", dir.opposite()),

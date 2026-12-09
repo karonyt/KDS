@@ -475,7 +475,17 @@ pub fn count() -> usize {
 }
 
 /// 毎 tick（main から）。次元ごと
+/// ホッパーの時計（最後に tick した時刻。手で入れた堆肥箱のできあがりの予約に使う）
+static LAST_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 手で入れて 7 段になった堆肥箱: 20 tick あとにできあがる（今の次元。touch.rs）
+pub fn ripen_later(p: P) {
+    let now = LAST_NOW.load(std::sync::atomic::Ordering::Relaxed);
+    HOP[crate::game::dim::idx(crate::game::dim::current())].lock().unwrap().ripen.push((now + 20, p));
+}
+
 pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, now: u64) {
+    LAST_NOW.store(now, std::sync::atomic::Ordering::Relaxed);
     for d in crate::game::dim::all() {
         let _dim = crate::game::dim::enter(d);
         tick_dim(sessions, shared, out, ents, rng, now, d);
