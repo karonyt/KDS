@@ -22,6 +22,7 @@ impl Outbox {
     /// p は Vec でも &[u8] でもよい（配るときは clone せずに参照で渡す）
     pub fn push(&mut self, to: ConnId, p: impl AsRef<[u8]>) {
         crate::script::host::world1::pk_sent(crate::script::host::world1::PkTo::Conn(to), p.as_ref());
+        super::moving::sent_conn(to, p.as_ref());
         crate::proto::batch::append(self.per_conn.entry(to).or_default(), p.as_ref());
     }
     /// あとで、今の次元（src/game/dim.rs）にいる全員へ
@@ -135,7 +136,7 @@ pub fn process(
                         }
                         out.push(other, &my_list);
                         // 本人には出さない（BDS 1.26.66.1 も本人へは送らない。12/8 ロビー 3 人で確認）
-                        if !me.resumed && other != id {
+                        if (!me.resumed || me.moved_in) && other != id {
                             out.push(other, &join_msg);
                         }
                         // 体を見せ合うのは同じ次元の人だけ

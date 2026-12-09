@@ -23,6 +23,7 @@ pub mod cmd_score;
 pub mod combat;
 pub mod dim;
 pub mod dimension;
+pub mod moving;
 pub mod command_tree;
 pub mod commands;
 pub mod effects;

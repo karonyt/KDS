@@ -31,7 +31,13 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
         Function::new(ctx.clone(), |id: String, host: String, port: f64| -> bool {
             with_w(|w| {
                 let Some(cn) = player_conn(w, &id) else { return false };
-                w.out.push(cn, crate::proto::packets::transfer(&host, port as u16));
+                // 行き先が入口の別の本体なら、切らずに渡す（ロード画面なし: src/game/moving.rs）
+                let moved = w.sessions.get(&cn).and_then(|s| crate::game::moving::try_transfer(s, w.shared, cn, &host, port as u16));
+                match moved {
+                    Some(None) => {}
+                    Some(Some(msg)) => w.out.push(cn, msg),
+                    None => w.out.push(cn, crate::proto::packets::transfer(&host, port as u16)),
+                }
                 true
             })
             .unwrap_or(false)

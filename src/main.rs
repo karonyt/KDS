@@ -110,6 +110,7 @@ impl Net {
                             queued.remove(&id);
                             out.push(Ev::Net(NetEvent::Disconnected(id, String::from_utf8_lossy(&body).to_string())));
                         }
+                        g::CORES => karo_server::game::moving::set_cores(g::parse_cores(&body)),
                         g::RESUME => match g::Stash::decode(&body) {
                             Some(st) => out.push(Ev::Resume(id, st)),
                             None => c.send(g::DISCONNECT, id, &[]),
@@ -162,6 +163,20 @@ impl Net {
     fn flush(&mut self) {
         if let Net::Gate { c, .. } = self {
             c.flush();
+        }
+    }
+    /// この人を切らずに別の本体へ渡す（ロード画面なしのサーバー移動: src/game/moving.rs）
+    fn move_to(&mut self, id: ConnId, target: &str, stash: &[u8], last: &[u8]) {
+        if let Net::Gate { c, keys, queued, .. } = self {
+            keys.remove(&id);
+            queued.remove(&id);
+            c.send(karo_server::gate::MOVE, id, &karo_server::gate::move_body(target, stash, last));
+        }
+    }
+    /// 入口へ、この本体のアイテム・ブロックの一覧のハッシュを知らせる（同じ本体どうしだけ移れる）
+    fn info(&mut self, catalog: u64) {
+        if let Net::Gate { c, .. } = self {
+            c.send(karo_server::gate::INFO, 0, &catalog.to_le_bytes());
         }
     }
     fn stash(&mut self, id: ConnId, st: &karo_server::gate::Stash) {
@@ -284,7 +299,10 @@ fn main() -> std::io::Result<()> {
                 return Ok(());
             };
             eprintln!("karo-server: 入口 {path} につないだ");
-            Net::Gate { c, keys: HashMap::new(), path, queued: HashMap::new() }
+            karo_server::game::moving::enable();
+            let mut n = Net::Gate { c, keys: HashMap::new(), path, queued: HashMap::new() };
+            n.info(shared.catalog);
+            n
         }
         Err(_) => Net::Direct(NetherNetServer::bind(Config {
             port,
@@ -451,6 +469,8 @@ fn main() -> std::io::Result<()> {
     }
     // 切断のメッセージが届くよう、閉じるのは少し待ってから。
     let mut closing: Vec<(ConnId, Instant)> = vec![];
+    // 別の本体へ移る途中の人（暗転を送ってから少し待って渡す: src/game/moving.rs）
+    let mut departing: Vec<(ConnId, String, Instant)> = vec![];
     let mut pre_swept = Instant::now();
     let mut outbox = Outbox::new();
     // Java 版の入口（KARO_JAVA_PORT を設定したときだけ。src/java）
@@ -571,6 +591,12 @@ fn main() -> std::io::Result<()> {
                 Ev::Resume(id, st) => {
                     match Session::resume(st, &shared) {
                         Some(s) => {
+                            karo_server::game::moving::bind(id, s.runtime_id);
+                            // 入口に預けてある引き継ぎを、この本体のものに置き換える（別の本体から移ってきた人の「移ってきた」印を
+                            // 残すと、次にこの本体を入れ替えたときにもう一度「移ってきた」扱いになる）
+                            if let Some(st2) = s.stash(&shared) {
+                                net.stash(id, &st2);
+                            }
                             announced.insert(id);
                             sessions.insert(id, s);
                         }
@@ -589,8 +615,10 @@ fn main() -> std::io::Result<()> {
                         if s.counted {
                             shared.online.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                         }
+                        karo_server::game::moving::unbind(*id);
                     }
                     sessions.clear();
+                    departing.clear();
                     closing.clear();
                     // 切れた入口へ送るはずだったものは捨てる（つなぎ直した入口へ古いものを送らない）
                     encoder.discard();
@@ -602,18 +630,25 @@ fn main() -> std::io::Result<()> {
                         queued.clear();
                         eprintln!("karo-server: 入口につなぎ直した");
                     }
+                    net.info(shared.catalog);
                     continue;
                 }
             };
             match ev {
                 NetEvent::Connected(id, addr) => {
                     eprintln!("接続 conn={id} from={addr}");
-                    let mut s = Session::new(shared.next_entity_id(), karo_server::game::world_state::spawn_point(shared.spawn, &shared.ws, None));
+                    // 入口を通した人の番号は、エンティティと別の範囲から（別の本体へ移っても番号がぶつからない: moving.rs）
+                    // 入口が本体を 1 つしか持たないとき（ふつうの構成）は今までどおり
+                    let rid = if karo_server::game::moving::multi() { karo_server::game::moving::PLAYER_BASE + id } else { shared.next_entity_id() };
+                    let mut s = Session::new(rid, karo_server::game::world_state::spawn_point(shared.spawn, &shared.ws, None));
+                    karo_server::game::moving::bind(id, rid);
                     s.transport_key = net.client_key(id);
                     sessions.insert(id, s);
                 }
                 NetEvent::Disconnected(id, why) => {
                     karo_server::script::on_leave(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, id, last_tick);
+                    karo_server::game::moving::unbind(id);
+                    departing.retain(|d| d.0 != id);
                     if let Some(s) = sessions.remove(&id) {
                         eprintln!("切断 conn={id} {} ({why})", s.identity.display_name);
                         if announced.remove(&id) {
@@ -781,6 +816,54 @@ fn main() -> std::io::Result<()> {
         lap.mark("スクリプト");
         // 標準入力のコマンド（BDS のコンソールと同じ。src/console.rs）
         karo_server::console::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, tick);
+        // ロード画面なしのサーバー移動（src/game/moving.rs）: 頼まれた人に暗転を送り、少し待ってから入口へ渡す
+        for (id, target) in karo_server::game::moving::take_requests() {
+            let Some(s) = sessions.get(&id) else { continue };
+            if departing.iter().any(|d| d.0 == id) {
+                continue;
+            }
+            match karo_server::game::moving::check(s, &shared, &target) {
+                Ok(()) => {
+                    outbox.push(id, karo_server::game::moving::fade_packet());
+                    departing.push((id, target, Instant::now() + karo_server::game::moving::FADE_WAIT));
+                }
+                Err((ja, en)) => outbox.push(id, karo_server::proto::packets::text_raw(karo_server::game::session::lang_text(&s.client.language_code, ja, en))),
+            }
+        }
+        if departing.iter().any(|d| Instant::now() >= d.2) {
+            let now = Instant::now();
+            let (go, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut departing).into_iter().partition(|d| now >= d.2);
+            departing = wait;
+            for (id, target, _) in go {
+                // 待っている間に条件が変わっていないか（行き先が止まった・死んだ）
+                let ok = sessions.get(&id).map(|s| karo_server::game::moving::check(s, &shared, &target));
+                match ok {
+                    Some(Ok(())) => {}
+                    Some(Err((ja, en))) => {
+                        let s = &sessions[&id];
+                        outbox.push(id, karo_server::proto::packets::text_raw(karo_server::game::session::lang_text(&s.client.language_code, ja, en)));
+                        continue;
+                    }
+                    None => continue,
+                }
+                karo_server::script::on_leave(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, id, last_tick);
+                let Some((stash, last)) = karo_server::game::moving::depart(&mut sessions, &shared, id, &mut outbox, &mut ents.mobs) else { continue };
+                let Some(s) = sessions.remove(&id) else { continue };
+                eprintln!("移動 conn={id} {} → {target}", s.identity.display_name);
+                if announced.remove(&id) {
+                    karo_server::console::player_disconnected(&s);
+                }
+                karo_server::script::host::admin::join::forget(s.runtime_id);
+                if s.counted {
+                    shared.online.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                players::left(&sessions, &s, &mut outbox);
+                karo_server::game::moving::unbind(id);
+                closing.retain(|c| c.0 != id);
+                net.move_to(id, &target, &stash, &last);
+                set_status(&mut net, sessions.values().filter(|s| s.state == State::InGame).count());
+            }
+        }
         // 1 分ごとにプレイヤーのデータを保存（/save hold 中は書かない）
         if tick / 1200 != ticked / 1200 && !shared.ws.save_hold.load(std::sync::atomic::Ordering::SeqCst) {
             for s in sessions.values() {

@@ -41,6 +41,15 @@ enum Cam {
     Fade { time: Option<[f32; 3]>, colour: Option<[f32; 3]> },
 }
 
+/// 画面を暗くして戻す（時間は 入る・そのまま・戻る の秒。サーバー移動の切り替え: src/game/moving.rs）
+pub(crate) fn camera_fade_pk(time: [f32; 3]) -> Vec<u8> {
+    camera_pk(&Cam::Fade { time: Some(time), colour: Some([0.0; 3]) })
+}
+
+pub(crate) fn camera_clear_pk() -> Vec<u8> {
+    camera_pk(&Cam::Clear)
+}
+
 fn camera_pk(c: &Cam) -> Vec<u8> {
     packet(ID_CAMERA_INSTRUCTION, |w| {
         // Set
@@ -110,7 +119,7 @@ fn opt<T: Copy>(w: &mut Writer, v: Option<T>, f: impl FnOnce(&mut Writer, T)) {
     }
 }
 
-fn input_locks_pk(locks: u32) -> Vec<u8> {
+pub(crate) fn input_locks_pk(locks: u32) -> Vec<u8> {
     packet(ID_INPUT_LOCKS, |w| {
         w.varu32(locks);
     })
@@ -557,7 +566,13 @@ pub fn transfer(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         None => 19132,
     };
     for t in ts {
-        w.send(t, crate::proto::packets::transfer(&host, port));
+        // 行き先が入口の別の本体なら、切らずに渡す（ロード画面なし: src/game/moving.rs）
+        let moved = w.sessions.get(&t).and_then(|s| super::moving::try_transfer(s, w.shared, t, &host, port));
+        match moved {
+            Some(None) => {}
+            Some(Some(msg)) => w.send(t, msg),
+            None => w.send(t, crate::proto::packets::transfer(&host, port)),
+        }
     }
     o.ok("commands.transferserver.successful", vec![]);
 }

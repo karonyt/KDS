@@ -11,12 +11,20 @@
 //!   3 Closed     中身: 理由
 //!   4 Resume     中身: 前の本体が預けた引き継ぎ（Stash）。新しい本体はこの人を続きから扱う
 //!   5 Queued     中身: u64 LE 送り待ちのバイト数（変わったときだけ、0.25 秒ごと）
+//!   6 Cores      接続番号 0・中身: 入口が持つ本体の一覧（1 行 1 つ「名前\t一覧のハッシュ\t動いているか\t自分か」）。変わるたび
 //! 本体 → 入口
 //!   10 Send       中身: 送るバッチ
 //!   11 Disconnect
 //!   12 Stash      中身: 引き継ぎ（本体の入れ替えのときに新しい本体へ渡す）
 //!   13 Status     接続番号 0・中身: NetherNet の状態 JSON \0 RakNet の MOTD
 //!   14 Detach     接続番号 0。本体がいなくなる（接続は切らずに待つ）
+//!   15 Move       中身: 行き先の本体の名前 \0 u32 LE 引き継ぎの長さ・引き継ぎ・最後に送るバッチ（空でもよい）。
+//!                 入口は最後のバッチを送ってから、この人を行き先の本体へ Resume で渡す（切らない＝ロード画面なしの移動）。
+//!                 行き先を知らなければ、元の本体へ Resume で返す
+//!   16 Info       接続番号 0・中身: u64 LE アイテム・ブロックの一覧のハッシュ（同じ本体どうしだけ移れる）
+//!
+//! 本体を 2 つ以上持つとき: 入口は KARO_GATE_SERVERS="名前=ソケット,名前=ソケット" で本体ごとのソケットを待つ
+//! （最初のものが、新しく入った人の行き先）。本体は今までどおり KARO_GATE=<自分のソケット> でつなぐ。
 
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -55,11 +63,58 @@ pub const PACKET: u8 = 2;
 pub const CLOSED: u8 = 3;
 pub const RESUME: u8 = 4;
 pub const QUEUED: u8 = 5;
+pub const CORES: u8 = 6;
 pub const SEND: u8 = 10;
 pub const DISCONNECT: u8 = 11;
 pub const STASH: u8 = 12;
 pub const STATUS: u8 = 13;
 pub const DETACH: u8 = 14;
+pub const MOVE: u8 = 15;
+pub const INFO: u8 = 16;
+
+/// 入口が持つ本体 1 つ（Cores の 1 行）
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoreInfo {
+    pub name: String,
+    pub catalog: u64,
+    pub up: bool,
+    /// これを受け取った本体自身か
+    pub me: bool,
+}
+
+pub fn cores_body(list: &[CoreInfo]) -> Vec<u8> {
+    list.iter().map(|c| format!("{}\t{}\t{}\t{}\n", c.name, c.catalog, c.up as u8, c.me as u8)).collect::<String>().into_bytes()
+}
+
+pub fn parse_cores(b: &[u8]) -> Vec<CoreInfo> {
+    String::from_utf8_lossy(b)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split('\t');
+            Some(CoreInfo { name: it.next()?.to_string(), catalog: it.next()?.parse().ok()?, up: it.next()? == "1", me: it.next()? == "1" })
+        })
+        .collect()
+}
+
+/// Move の中身を作る
+pub fn move_body(target: &str, stash: &[u8], last: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(target.len() + 5 + stash.len() + last.len());
+    b.extend_from_slice(target.as_bytes());
+    b.push(0);
+    b.extend_from_slice(&(stash.len() as u32).to_le_bytes());
+    b.extend_from_slice(stash);
+    b.extend_from_slice(last);
+    b
+}
+
+/// Move の中身を読む（行き先・引き継ぎ・最後のバッチ）
+pub fn parse_move(b: &[u8]) -> Option<(&str, &[u8], &[u8])> {
+    let z = b.iter().position(|&c| c == 0)?;
+    let target = std::str::from_utf8(&b[..z]).ok()?;
+    let n = u32::from_le_bytes(b.get(z + 1..z + 5)?.try_into().ok()?) as usize;
+    let stash = b.get(z + 5..z + 5 + n)?;
+    Some((target, stash, &b[z + 5 + n..]))
+}
 
 /// 1 つの枠を書く。
 pub fn write_frame(w: &mut impl Write, kind: u8, conn: u64, body: &[u8]) -> io::Result<()> {
@@ -143,6 +198,10 @@ pub struct Stash {
     pub catalog: u64,
     /// 相手の protocol（26.70 の人は送る前に形を直す。0 = 分からない＝KDS の表の版。12/9 に後ろへ足した）
     pub proto: i32,
+    /// 別の本体（別のワールド）から移ってきた。新しい本体は、ワールドごとに違う物（効果・ルール・次元…）も送り直す
+    pub moved: bool,
+    /// 移る前にいた次元（クライアントが今いると思っている次元）
+    pub dim: i32,
 }
 
 const STASH_MAGIC: &[u8; 4] = b"KST1";
@@ -163,6 +222,8 @@ impl Stash {
         b.extend_from_slice(&self.login);
         b.extend_from_slice(&self.catalog.to_le_bytes());
         b.extend_from_slice(&self.proto.to_le_bytes());
+        b.push(self.moved as u8);
+        b.extend_from_slice(&self.dim.to_le_bytes());
         b
     }
 
@@ -187,7 +248,9 @@ impl Stash {
         let login = take(&mut o, ll)?.to_vec();
         let catalog = take(&mut o, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
         let proto = take(&mut o, 4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-        Some(Self { compression, threshold, runtime_id, uuid, chunk_radius, login, transport_key: (!key.is_empty()).then_some(key), catalog, proto })
+        let moved = take(&mut o, 1).is_some_and(|b| b[0] != 0);
+        let dim = take(&mut o, 4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+        Some(Self { compression, threshold, runtime_id, uuid, chunk_radius, login, transport_key: (!key.is_empty()).then_some(key), catalog, proto, moved, dim })
     }
 }
 
@@ -197,9 +260,24 @@ mod tests {
 
     #[test]
     fn stash_round_trip() {
-        let s = Stash { compression: true, threshold: 256, runtime_id: 42, uuid: [7; 16], chunk_radius: 12, login: vec![1, 2, 3], transport_key: Some("k".into()), catalog: 5, proto: 2259 };
+        let s = Stash { compression: true, threshold: 256, runtime_id: 42, uuid: [7; 16], chunk_radius: 12, login: vec![1, 2, 3], transport_key: Some("k".into()), catalog: 5, proto: 2259, moved: true, dim: 1 };
         let d = Stash::decode(&s.encode()).unwrap();
         assert_eq!((d.runtime_id, d.chunk_radius, d.login, d.transport_key, d.proto), (42, 12, vec![1, 2, 3], Some("k".into()), 2259));
+        assert_eq!((d.moved, d.dim), (true, 1));
+        // 古い形（後ろの 5 バイトが無い）も読める
+        let e = s.encode();
+        let old = Stash::decode(&e[..e.len() - 5]).unwrap();
+        assert_eq!((old.moved, old.dim, old.proto), (false, 0, 2259));
+    }
+
+    #[test]
+    fn move_and_cores() {
+        let b = move_body("earth", &[1, 2, 3], &[9, 9]);
+        assert_eq!(parse_move(&b), Some(("earth", &[1u8, 2, 3][..], &[9u8, 9][..])));
+        assert_eq!(parse_move(&move_body("a", &[], &[])), Some(("a", &[][..], &[][..])));
+        assert_eq!(parse_move(b"abc"), None);
+        let l = vec![CoreInfo { name: "lobby".into(), catalog: 7, up: true, me: true }, CoreInfo { name: "earth".into(), catalog: u64::MAX, up: false, me: false }];
+        assert_eq!(parse_cores(&cores_body(&l)), l);
     }
 
     #[test]

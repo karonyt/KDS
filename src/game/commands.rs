@@ -490,6 +490,38 @@ fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
         }
         // BDS の querytarget（コマンドの一覧には無いがコンソール・スクリプトから打てる。src/console.rs）
         "querytarget" if ctx.level >= 2 => return crate::console::querytarget(w, ctx, &mut a, o),
+        // ロード画面なしのサーバー移動（入口 karo-gate が本体を 2 つ以上持つとき。src/game/moving.rs）
+        // 「/server」で一覧、「/server <名前>」で自分が移る。だれが打てるかは server.properties の gate-server-command
+        "server" if super::moving::command_allowed(w.shared, ctx.level) => {
+            let ja = match ctx.executor {
+                Some(Ent::Player(id)) => w.sessions.get(&id).is_none_or(|s| s.client.language_code.starts_with("ja")),
+                _ => true,
+            };
+            let Some(name) = a.next() else {
+                let list: Vec<String> = super::moving::cores()
+                    .iter()
+                    .map(|c| match (c.me, c.up, ja) {
+                        (true, _, true) => format!("§a{}§r（ここ）", c.name),
+                        (true, _, false) => format!("§a{}§r (here)", c.name),
+                        (_, false, true) => format!("§7{}（停止中）§r", c.name),
+                        (_, false, false) => format!("§7{} (down)§r", c.name),
+                        _ => c.name.clone(),
+                    })
+                    .collect();
+                o.ok(&format!("{}: {}", if ja { "サーバー" } else { "Servers" }, list.join(", ")), vec![]);
+                return;
+            };
+            let Some(Ent::Player(id)) = ctx.executor else {
+                return o.err(if ja { "プレイヤーが打つコマンドです（コンソールからは transfer <プレイヤー> <名前>）" } else { "Players only (console: transfer <player> <name>)" }, vec![]);
+            };
+            let r = w.sessions.get(&id).map(|s| super::moving::try_transfer(s, w.shared, id, &name, 0));
+            match r {
+                Some(Some(None)) => o.ok(&format!("{} {name}", if ja { "移動します:" } else { "Moving to" }), vec![]),
+                Some(Some(Some(msg))) => w.send(id, msg),
+                _ => o.err(if ja { "その名前のサーバーはありません（/server で一覧）" } else { "No such server (/server to list)" }, vec![]),
+            }
+            return;
+        }
         "spawn" => {
             if let Some(Ent::Player(id)) = ctx.executor {
                 let sp = spawn_of(w, Some(id));

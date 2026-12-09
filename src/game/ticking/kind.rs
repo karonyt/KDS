@@ -56,6 +56,8 @@ pub enum K {
     Fire,
     SoulFire,
     Farmland,
+    /// 光っているレッドストーン鉱石（中身は消えたときのブロック）
+    LitOre(u32),
     Vine,
     /// つらら（1.26.70。明るい所・マグマの上・ネザーでとける）
     Icicle,
@@ -249,6 +251,11 @@ fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
         "fire" => return K::Fire,
         "soul_fire" => return K::SoulFire,
         "farmland" => return K::Farmland,
+        "lit_redstone_ore" | "lit_deepslate_redstone_ore" => {
+            if let Some(s) = b.default_of(&format!("minecraft:{}", n.trim_start_matches("lit_"))) {
+                return K::LitOre(s.network_hash);
+            }
+        }
         "vine" => return K::Vine,
         "icicle" => return K::Icicle,
         "pointed_dripstone" => return K::Dripstone,
@@ -296,7 +303,7 @@ fn build(shared: &Shared) -> Kinds {
         };
         info.random = match k {
             K::Crop { .. } | K::Stem { .. } | K::Cane | K::Cactus | K::Bamboo | K::BambooSapling | K::Kelp | K::Wart | K::Cocoa | K::Berry | K::Sapling(_) => true,
-            K::Grass | K::Mycelium | K::Ice | K::Snow | K::Fire | K::Farmland | K::Vine => true,
+            K::Grass | K::Mycelium | K::Ice | K::Snow | K::Fire | K::Farmland | K::Vine | K::LitOre(_) => true,
             // つらら: 根元（attached_bit）でなければとける
             K::Icicle => true,
             K::Cauldron => state::get_i(b, rid, "fill_level") != Some(6),

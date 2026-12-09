@@ -110,10 +110,15 @@ pub fn block_event(p: [i32; 3], ty: i32, data: i32) -> Vec<u8> {
     })
 }
 
-/// LevelSoundEvent（1.26 では音の名前が文字列）
+/// LevelSoundEvent（1.26 では音の名前が文字列）。位置はブロックの中心
 pub fn sound(name: &str, p: [i32; 3], data: i32) -> Vec<u8> {
+    sound_at(name, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], data)
+}
+
+/// 同じ。位置をそのまま渡す（BDS がブロックの角や足元から鳴らす音）
+pub fn sound_at(name: &str, at: [f32; 3], data: i32) -> Vec<u8> {
     packet(123, |w| {
-        w.string(name).vec3([p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5]).vari32(data).string(":").bool(false).bool(false).i64(-1).bool(false);
+        w.string(name).vec3(at).vari32(data).string(":").bool(false).bool(false).i64(-1).bool(false);
     })
 }
 
@@ -150,9 +155,7 @@ fn sign_front(shared: &Shared, rid: u32, p: [i32; 3], at: [f32; 3]) -> bool {
 
 /// 蝋を塗った看板に触れたときの音（BDS: block.sign.waxed_interact_fail。位置はブロックの角）
 fn sign_wax_fail(p: [i32; 3]) -> Vec<u8> {
-    packet(123, |w| {
-        w.string("block.sign.waxed_interact_fail").vec3([p[0] as f32, p[1] as f32, p[2] as f32]).vari32(-1).string(":").bool(false).bool(false).i64(-1).bool(false);
-    })
+    sound_at("block.sign.waxed_interact_fail", [p[0] as f32, p[1] as f32, p[2] as f32], -1)
 }
 
 /// 看板のブロックエンティティに、BDS が持っている欄を補う（/setblock で置いた看板には欄が無い）
@@ -427,6 +430,12 @@ fn use_on<'s>(
         resend_slot(sessions, shared, out, id, slot);
         return;
     }
+    // レッドストーン鉱石は、触ると光る（BDS: 何を持っていても。ブロックを持っていれば置きもする）
+    if matches!(c.name(clicked), "redstone_ore" | "deepslate_redstone_ore") {
+        if let Some(lit) = state::rename(&shared.blocks, clicked, &format!("minecraft:lit_{}", c.name(clicked))) {
+            put(c, sessions, out, pos, lit);
+        }
+    }
     let Some(me) = sessions.get(&id) else { return };
     // 触る（スニーク中は手が空のときだけ）
     if !me.body.sneaking || held.is_none() {
@@ -478,6 +487,11 @@ fn use_on<'s>(
     }
     // ボート・トロッコ・スポーンエッグ（mobs/ride.rs）
     if crate::game::mobs::ride::place_item(ents, sessions, shared, id, pos, face, &h, out) {
+        return;
+    }
+    // 斧・シャベル・クワ・ハサミ・水入り瓶・バケツ（粉雪）をブロックに使う（src/game/ticking/tool_use.rs）
+    if crate::game::ticking::tool_use::use_on(sessions, shared, id, pos, face, &h, slot, out, ents, rng) {
+        revert(c, out, id, &[other]);
         return;
     }
     // バケツ・骨粉（src/game/ticking）

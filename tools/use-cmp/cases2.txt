@@ -1,0 +1,38 @@
+strip_wood ; setblock {x} 120 0 oak_wood ["pillar_axis"="x"] ; iron_axe ; 0 ; 1
+strip_stem ; setblock {x} 120 0 crimson_stem ; iron_axe ; 0 ; 1
+strip_hyphae ; setblock {x} 120 0 warped_hyphae ; iron_axe ; 0 ; 1
+strip_bamboo ; setblock {x} 120 0 bamboo_block ; iron_axe ; 0 ; 1
+strip_cherry ; setblock {x} 120 0 cherry_log ["pillar_axis"="z"] ; iron_axe ; 0 ; 3
+strip_again ; setblock {x} 120 0 stripped_oak_log ; iron_axe ; 0 ; 1
+strip_planks ; setblock {x} 120 0 oak_planks ; iron_axe ; 0 ; 1
+path_dirt ; setblock {x} 120 0 dirt ; iron_shovel ; 0 ; 1
+path_coarse ; setblock {x} 120 0 coarse_dirt ; iron_shovel ; 0 ; 1
+path_podzol ; setblock {x} 120 0 podzol ; iron_shovel ; 0 ; 1
+path_mycelium ; setblock {x} 120 0 mycelium ; iron_shovel ; 0 ; 1
+path_rooted ; setblock {x} 120 0 dirt_with_roots ; iron_shovel ; 0 ; 1
+path_farmland ; setblock {x} 120 0 farmland ; iron_shovel ; 0 ; 1
+path_covered ; setblock {x} 120 0 grass_block|setblock {x} 121 0 glass ; iron_shovel ; 0 ; 3
+path_side ; setblock {x} 120 0 grass_block ; iron_shovel ; 0 ; 3
+path_bottom ; setblock {x} 121 0 grass_block ; iron_shovel ; 1 ; 0
+till_covered ; setblock {x} 120 0 dirt|setblock {x} 121 0 glass ; iron_hoe ; 0 ; 3
+till_side ; setblock {x} 120 0 dirt ; iron_hoe ; 0 ; 3
+till_bottom ; setblock {x} 121 0 dirt ; iron_hoe ; 1 ; 0
+till_podzol ; setblock {x} 120 0 podzol ; iron_hoe ; 0 ; 1
+till_mycelium ; setblock {x} 120 0 mycelium ; iron_hoe ; 0 ; 1
+till_mud ; setblock {x} 120 0 mud ; iron_hoe ; 0 ; 1
+carve_top ; setblock {x} 120 0 pumpkin ; shears ; 0 ; 1
+carve_north ; setblock {x} 120 0 pumpkin ; shears ; 0 ; 2
+carve_again ; setblock {x} 120 0 carved_pumpkin ; shears ; 0 ; 3
+carve_melon ; setblock {x} 120 0 melon_block ; shears ; 0 ; 3
+mud_coarse ; setblock {x} 120 0 coarse_dirt ; potion 1 0 ; 0 ; 1
+mud_rooted ; setblock {x} 120 0 dirt_with_roots ; potion 1 0 ; 0 ; 1
+mud_grass ; setblock {x} 120 0 grass_block ; potion 1 0 ; 0 ; 1
+mud_splash ; setblock {x} 120 0 dirt ; splash_potion 1 0 ; 0 ; 1
+mud_side ; setblock {x} 120 0 dirt ; potion 1 0 ; 0 ; 3
+mud_heal ; setblock {x} 120 0 dirt ; potion 1 21 ; 0 ; 1
+soul_out ; setblock {x} 120 0 soul_campfire ; iron_shovel ; 0 ; 1
+out_again ; setblock {x} 120 0 campfire ["extinguished"=true] ; iron_shovel ; 0 ; 1
+powder2 ; setblock {x} 120 0 powder_snow ; bucket 4 ; 0 ; 3
+rs_deep ; setblock {x} 120 0 deepslate_redstone_ore ; - ; 0 ; 1
+rs_item ; setblock {x} 120 0 redstone_ore ; stick ; 0 ; 1
+rs_block ; setblock {x} 120 0 redstone_ore ; cobblestone ; 0 ; 1
