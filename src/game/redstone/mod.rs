@@ -201,6 +201,17 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
 }
 
 #[allow(clippy::too_many_arguments)]
+/// KARO_RS_DEBUG・KARO_RS_STATS は起動時に 1 度だけ読む（毎 tick・次元ごとに環境変数を引いていた）
+fn rs_debug() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("KARO_RS_DEBUG").is_some())
+}
+
+fn rs_stats() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("KARO_RS_STATS").is_some())
+}
+
 fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, now: u64, tb: &'static Tab, d: i32) {
     let Some(c) = BCtx::new(shared) else { return };
     let started = std::time::Instant::now();
@@ -226,7 +237,7 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     }
     let active = active_chunks(sessions, shared);
     let t = &tb.t;
-    let debug = std::env::var_os("KARO_RS_DEBUG").is_some();
+    let debug = rs_debug();
     // 読んだブロックの写しは tick をまたいで使う（ワールドのブロックの変化は全部 watch から届くので、届いた所だけ消す）
     let mut cache = std::mem::take(&mut g.cache);
     if changes.len() >= watch::RS_MAX_CHANGES || cache.len() > 200_000 {
@@ -396,7 +407,7 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     g.time_sum += us;
     g.time_max = g.time_max.max(us);
     if now % 200 == 0 {
-        if std::env::var_os("KARO_RS_STATS").is_some() {
+        if rs_stats() {
             let s = &g.e.stats;
             let dn = if d == 0 { String::new() } else { format!("（{}）", super::dim::name(d)) };
             eprintln!("レッドストーン{dn}: 200 tick 平均 {} µs（うち書き込みと送信 {} µs）最大 {} µs（計算 {} 回・線 {}・キャパシタ {}・受け {}・書き込み {}・読み {}）", g.time_sum / 200, g.time_apply / 200, g.time_max, s.evals, s.wires, s.caps, s.cons, s.writes, s.reads);
@@ -443,7 +454,7 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
             }
         }
         let list: Vec<(P, u32)> = order.iter().map(|p| (*p, last[p])).collect();
-        if std::env::var_os("KARO_RS_DEBUG").is_some() {
+        if rs_debug() {
             for (p, r) in &list {
                 let at = if late.contains(p) { now + 2 } else { now };
                 eprintln!("レッドストーン: tick {at} 書く {:?} {} {}", p, state::name(&shared.blocks, *r), dbg_states(shared, *r));

@@ -18,13 +18,11 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     let Some(w) = shared.world() else { return false };
     let item = shared.tables.name(held.id).to_string();
     let item = item.strip_prefix("minecraft:").unwrap_or(&item);
-    if !matches!(item, "bone_meal" | "bucket" | "water_bucket" | "lava_bucket" | "flint_and_steel" | "fire_charge" | "ender_eye" | "glass_bottle" | "powder_snow_bucket" | "potion") {
-        return false;
-    }
-    // 大釜に使う物（cauldron.rs）。粉雪のバケツ・瓶は大釜のときだけここで扱う
-    let on_cauldron = matches!(item, "bucket" | "water_bucket" | "lava_bucket" | "glass_bottle" | "powder_snow_bucket" | "potion")
+    let general = matches!(item, "bone_meal" | "bucket" | "water_bucket" | "lava_bucket" | "flint_and_steel" | "fire_charge" | "ender_eye" | "glass_bottle");
+    // 大釜に使う物（cauldron.rs）。粉雪のバケツ・ポーション・染料・革の装備・矢などは、大釜のときだけここで扱う
+    let on_cauldron = super::cauldron::takes(item)
         && w.block_at(pos, &shared.blocks, shared.air, shared.fallback_block).is_some_and(|r| crate::game::blocks::state::short(&shared.blocks, r) == "cauldron");
-    if matches!(item, "powder_snow_bucket" | "potion") && !on_cauldron {
+    if !general && !on_cauldron {
         return false;
     }
     let me = &sessions[&id];
@@ -35,14 +33,13 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     let tick = me.tick;
     let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut q, tick);
     let mut new_item: Option<&str> = None;
+    let mut in_cauldron = None;
     let used = match item {
-        _ if on_cauldron => match super::cauldron::use_item(&mut tk, pos, item, held.meta) {
-            Some(ni) => {
-                new_item = ni;
-                true
-            }
-            None => false,
-        },
+        _ if on_cauldron => {
+            let dyed = held.nbt.as_ref().is_some_and(|n| n.get("customColor").is_some());
+            in_cauldron = super::cauldron::use_item(&mut tk, pos, item, held.meta, held.count, dyed);
+            in_cauldron.is_some()
+        }
         "bone_meal" => super::grow::bone_meal(&mut tk, pos),
         "ender_eye" => fill_end_frame(&mut tk, pos),
         "flint_and_steel" | "fire_charge" => {
@@ -137,6 +134,10 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     if !used {
         return false;
     }
+    if let Some(u) = in_cauldron {
+        cauldron_result(sessions, shared, id, slot, u, out, ents);
+        return true;
+    }
     // サバイバル: 骨粉を 1 つ減らす・バケツを入れ替える・火打石は耐久を減らす
     let Some(slot) = slot else { return true };
     if item == "flint_and_steel" {
@@ -187,6 +188,77 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     let sl = s.inv.main[slot as usize].clone();
     out.push(id, inv::inventory_slot(0, slot as u32, &sl, t));
     true
+}
+
+/// 大釜に物を使った結果を、手の物（持ち物の slot）に当てる。クリエイティブ（slot なし）は手の物を変えない
+fn cauldron_result(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, slot: Option<u8>, u: super::cauldron::Used, out: &mut Outbox, ents: &mut Entities) {
+    use super::cauldron::Used;
+    let Some(slot) = slot else { return };
+    let slot = slot as usize;
+    let t = &shared.tables;
+    let s = sessions.get_mut(&id).unwrap();
+    let Some(mut cur) = s.inv.main[slot].clone() else { return };
+    let make = |n: &str, meta: u32, count: u8| {
+        let name = format!("minecraft:{n}");
+        t.by_name(&name).map(|info| Stack { id: info.id, meta, count, block_rid: t.item_block(&name, meta), nbt: None, stack_id: 0 })
+    };
+    // 手に入りきらず、持ち物へ足す物
+    let mut extra: Option<Stack> = None;
+    match u {
+        Used::Swap(n, meta) => {
+            let ni = make(n, meta, 1);
+            if cur.count <= 1 {
+                s.inv.set(inv::Inv::Main, slot, ni);
+            } else {
+                cur.count -= 1;
+                s.inv.set(inv::Inv::Main, slot, Some(cur));
+                extra = ni;
+            }
+        }
+        Used::Consume => {
+            cur.count -= 1;
+            s.inv.set(inv::Inv::Main, slot, (cur.count > 0).then_some(cur));
+        }
+        Used::Color(c) => {
+            let mut nbt = cur.nbt.take().unwrap_or_default();
+            nbt.0.retain(|(k, _)| k != "customColor");
+            if let Some(c) = c {
+                nbt.insert("customColor", crate::proto::nbt::Value::Int(c));
+            }
+            cur.nbt = (!nbt.0.is_empty()).then_some(nbt);
+            s.inv.set(inv::Inv::Main, slot, Some(cur));
+        }
+        Used::Become(n) => {
+            if let Some(mut ni) = make(n, 0, cur.count) {
+                ni.nbt = cur.nbt.take();
+                s.inv.set(inv::Inv::Main, slot, Some(ni));
+            }
+        }
+        Used::Tip(n, aux) => {
+            let tipped = make("arrow", aux, n.min(cur.count));
+            if n >= cur.count {
+                s.inv.set(inv::Inv::Main, slot, tipped);
+            } else {
+                cur.count -= n;
+                s.inv.set(inv::Inv::Main, slot, Some(cur));
+                extra = tipped;
+            }
+        }
+    }
+    if let Some(e) = extra {
+        let (left, touched) = s.inv.add(e, t);
+        for i in touched {
+            let sl = s.inv.main[i].clone();
+            out.push(id, inv::inventory_slot(0, i as u32, &sl, t));
+        }
+        if let Some(l) = left {
+            let pos = s.position;
+            ents.spawn_item(shared, sessions, out, l, [pos[0], pos[1] - 1.0, pos[2]], [0.0, 0.1, 0.0], 40);
+        }
+    }
+    let s = sessions.get_mut(&id).unwrap();
+    let sl = s.inv.main[slot].clone();
+    out.push(id, inv::inventory_slot(0, slot as u32, &sl, t));
 }
 
 /// 黒曜石の枠（中 2〜21 × 3〜21）の中なら、ネザーゲートで埋める（BDS と同じ大きさ）。

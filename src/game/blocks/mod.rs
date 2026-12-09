@@ -1293,17 +1293,40 @@ pub fn natural_drops(shared: &Shared, rid: u32, rng: &mut Rng) -> Vec<Stack> {
     drops
 }
 
+/// 大釜のブロックエンティティの中身: (PotionId, PotionType, CustomColor)。
+/// PotionId はポーションの番号（無ければ −1）、PotionType は 0 ふつう・1 スプラッシュ・2 残留（入れたことが無ければ −1）、
+/// CustomColor は染めた水の色（ARGB。染めていなければ無い）
+pub fn cauldron_brew(shared: &Shared, p: [i32; 3]) -> (i16, i16, Option<i32>) {
+    let be = Ctx::new(shared).and_then(|c| c.w.block_entity(p, &shared.blocks, shared.fallback_block)).filter(|b| b.str("id") == Some("Cauldron"));
+    match be {
+        Some(b) => (b.int("PotionId").unwrap_or(-1) as i16, b.int("PotionType").unwrap_or(-1) as i16, b.int("CustomColor").map(|c| c as i32)),
+        None => (-1, -1, None),
+    }
+}
+
 /// 大釜のブロックエンティティ（BDS と同じ形。無ければ作る）を書いて、送るパケットを返す（ticking/cauldron.rs）
 pub fn cauldron_be(shared: &Shared, p: [i32; 3]) -> Option<Vec<u8>> {
+    cauldron_be_with(shared, p, None)
+}
+
+/// 同じ。brew があれば中身（cauldron_brew と同じ並び）を書き換える。
+/// 空（目盛り 0）か、水でない中身のときは、ポーションと色は消える（BDS: 種類 PotionType だけは残る）
+pub fn cauldron_be_with(shared: &Shared, p: [i32; 3], brew: Option<(i16, i16, Option<i32>)>) -> Option<Vec<u8>> {
     let c = Ctx::new(shared)?;
-    let be = c.w.block_entity(p, &shared.blocks, shared.fallback_block).filter(|b| b.str("id") == Some("Cauldron")).unwrap_or_else(|| {
-        let mut be = Compound::new();
-        be.insert("id", Value::String("Cauldron".into()));
-        be.insert("Items", Value::List(10, vec![]));
-        be.insert("PotionId", Value::Short(-1));
-        be.insert("PotionType", Value::Short(-1));
-        be
-    });
+    let (mut potion, kind, mut color) = brew.unwrap_or_else(|| cauldron_brew(shared, p));
+    let r = c.get(p);
+    if state::get_i(&shared.blocks, r, "fill_level").unwrap_or(0) == 0 || state::get_s(&shared.blocks, r, "cauldron_liquid").is_some_and(|l| l != "water") {
+        potion = -1;
+        color = None;
+    }
+    let mut be = Compound::new();
+    be.insert("id", Value::String("Cauldron".into()));
+    be.insert("Items", Value::List(10, vec![]));
+    be.insert("PotionId", Value::Short(potion));
+    be.insert("PotionType", Value::Short(kind));
+    if let Some(col) = color {
+        be.insert("CustomColor", Value::Int(col));
+    }
     c.w.set_block_entity(p, Some(be.clone()), &shared.blocks, shared.fallback_block);
     Some(block_actor_data(p, &with_pos(&be, p)))
 }
