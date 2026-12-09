@@ -1427,7 +1427,7 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
         "Lectern" => lectern::broken(c, bw, sessions, &be, p, out, ents, rng),
         "FlowerPot" => flowerpot::broken(s, sessions, &be, p, out, ents, rng),
         "Jukebox" => jukebox::broken(s, sessions, &be, p, out, ents, rng),
-        "DecoratedPot" | "ChiseledBookshelf" | "Campfire" => touch::broken(s, sessions, &be, p, out, ents, rng),
+        "DecoratedPot" | "ChiseledBookshelf" | "Campfire" | "Shelf" => touch::broken(s, sessions, &be, p, out, ents, rng),
         "ItemFrame" | "GlowItemFrame" => {
             // 壊れた額縁の中身（叩かずに壊れた: 支えが無くなった・爆発など）
             if let Some(it) = frame_item(&be, s) {
