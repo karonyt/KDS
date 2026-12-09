@@ -1484,6 +1484,7 @@ pub fn save_now(w: &mut W) -> Result<(), String> {
     w.shared.ws.mark_dirty();
     w.shared.ws.save(&w.shared.body, w.shared.time.load(std::sync::atomic::Ordering::Relaxed));
     crate::game::maps::save(w.shared);
+    crate::game::lodestone::save(w.shared);
     // 動いているモブもチャンクの記録へ写す（/save hold の写しから karo-world export で BDS へ戻すため）
     w.ents.mobs.save_all(w.shared);
     if let Some(world) = w.shared.world() {

@@ -797,6 +797,7 @@ fn main() -> std::io::Result<()> {
             karo_server::game::redstone::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
             karo_server::game::blocks::hopper::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
             karo_server::game::blocks::brittle::tick(&mut sessions, &shared, &mut outbox, &ents, t);
+            karo_server::game::lodestone::tick(&sessions, &shared, &mut outbox, t);
             karo_server::game::beacon::tick(&mut sessions, &shared, t);
             karo_server::game::maps::tick(&mut sessions, &shared, &mut outbox, t);
             lap.mark("レッドストーン");
@@ -1222,6 +1223,7 @@ fn save_world(shared: &Shared) {
     let t0 = Instant::now();
     shared.ws.save(&shared.body, shared.time.load(std::sync::atomic::Ordering::Relaxed));
     karo_server::game::maps::save(shared);
+    karo_server::game::lodestone::save(shared);
     if t0.elapsed() > Duration::from_secs(1) {
         eprintln!("保存: 状態と地図に {:?}（ディスクが遅い。save hold はこのあとになる）", t0.elapsed());
     }
