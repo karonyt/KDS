@@ -1,0 +1,18 @@
+bamboo_ground ; setblock {x} 120 0 grass_block ; bamboo 8 ; 0 ; 1
+bamboo_on_sapling ; = ; - ; 1 ; 1
+bamboo_3 ; = ; - ; 2 ; 1
+bamboo_4 ; = ; - ; 3 ; 1
+bamboo_5 ; = ; - ; 4 ; 1
+bamboo_side ; setblock {x} 120 0 grass_block|setblock {x} 121 0 bamboo ; bamboo ; 1 ; 3
+fire_rack ; setblock {x} 120 0 netherrack ; flint_and_steel ; 0 ; 1
+fire_side ; setblock {x} 120 0 netherrack|setblock {x} 121 0 netherrack ; flint_and_steel ; 1 ; 3
+fire_charge ; setblock {x} 120 0 netherrack ; fire_charge ; 0 ; 1
+fc_candle ; setblock {x} 120 0 candle ; fire_charge ; 0 ; 1
+fs_candle ; setblock {x} 120 0 candle ; flint_and_steel ; 0 ; 1
+fs_campfire ; setblock {x} 120 0 campfire ["extinguished"=true] ; flint_and_steel ; 0 ; 1
+lichen ; setblock {x} 120 0 stone ; glow_lichen ; 0 ; 3
+lichen_top ; setblock {x} 120 0 stone ; glow_lichen ; 0 ; 1
+vine ; setblock {x} 120 0 stone ; vine ; 0 ; 3
+sculk_vein ; setblock {x} 120 0 stone ; sculk_vein ; 0 ; 3
+frame ; setblock {x} 120 0 stone ; frame ; 0 ; 3
+tnt ; gamerule tntexplodes true|setblock {x} 120 0 tnt ; flint_and_steel ; 0 ; 1

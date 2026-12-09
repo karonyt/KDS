@@ -1,0 +1,10 @@
+cf_beef ; setblock {x} 120 0 campfire ; beef ; 0 ; 1
+cf_potato ; = ; potato ; 0 ; 1
+cf_stick ; = ; stick ; 0 ; 1
+cf_soul ; setblock {x} 120 0 soul_campfire ; chicken ; 0 ; 1
+cf_out ; setblock {x} 120 0 campfire ["extinguished"=true] ; mutton ; 0 ; 1
+cf_f1 ; setblock {x} 120 0 campfire ; salmon 5 ; 0 ; 1
+cf_f2 ; = ; - ; 0 ; 1
+cf_f3 ; = ; - ; 0 ; 1
+cf_f4 ; = ; - ; 0 ; 1
+cf_f5 ; = ; - ; 0 ; 1

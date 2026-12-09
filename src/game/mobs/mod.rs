@@ -37,6 +37,7 @@ pub mod raid;
 pub mod newmob;
 pub mod sculk;
 pub mod spots;
+pub mod campfire;
 pub mod bell;
 pub mod trial;
 pub mod spawner;

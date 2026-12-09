@@ -228,6 +228,15 @@
  			mmu.Lock()
  			mobs[p.EntityRuntimeID] = &mobInfo{ty: p.EntityType, pos: p.Position}
  			mmu.Unlock()
+@@ -1472,7 +1614,7 @@
+ 		case *packet.Respawn:
+ 			fmt.Printf("[%s] リスポーン state=%d %v\n", name, p.State, p.Position)
+ 		case *packet.AddItemActor:
+-			fmt.Printf("[%s] 物が出た: id=%d 数=%d %v\n", name, p.Item.Stack.NetworkID, p.Item.Stack.Count, p.Position)
++			fmt.Printf("[%s] 物が出た: id=%d 数=%d %v 速さ=%v\n", name, p.Item.Stack.NetworkID, p.Item.Stack.Count, p.Position, p.Velocity)
+ 		case *packet.TakeItemActor:
+ 			fmt.Printf("[%s] 拾った: 物=%d 人=%d\n", name, p.ItemEntityRuntimeID, p.TakerEntityRuntimeID)
+ 		case *packet.InventorySlot:
 @@ -1523,6 +1665,32 @@
  				fmt.Printf("[%s] 一覧: action=%d %s skin=%dx%d\n", name, e.ActionType, e.Username, e.Skin.SkinImageWidth, e.Skin.SkinImageHeight)
  			}

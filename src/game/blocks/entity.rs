@@ -154,6 +154,8 @@ impl SmeltTable {
         let tag = match kind {
             "BlastFurnace" => "blast_furnace",
             "Smoker" => "smoker",
+            "Campfire" => "campfire",
+            "SoulCampfire" => "soul_campfire",
             _ => "furnace",
         };
         let name = t.name(input.id);
@@ -364,4 +366,48 @@ pub fn brewer_active(b: &Brewer, items: &[Option<Stack>], t: &Tables) -> bool {
     }
     let blaze = t.by_name("minecraft:blaze_powder").map(|i| i.id);
     (b.fuel > 0 || items.get(4).and_then(|x| x.as_ref()).is_some_and(|f| Some(f.id) == blaze)) && brewable(items, t)
+}
+
+#[cfg(test)]
+mod smelt_names {
+    use super::*;
+
+    /// かまどの表の名前が、全部アイテム表にある（BDS のレシピには昔の名前が残っている: muttonRaw・fish・dye:4 など。
+    /// tools/furnace-recipes.py が今の名前に直す。直っていないと、その物だけ黙って焼けない）
+    #[test]
+    fn every_name_is_an_item() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let table = SmeltTable::load();
+        let mut bad = vec![];
+        for (name, list) in &table.recipes {
+            if t.by_name(name).is_none() {
+                bad.push(name.clone());
+            }
+            for r in list {
+                if t.by_name(&r.out).is_none() {
+                    bad.push(r.out.clone());
+                }
+            }
+        }
+        bad.sort();
+        bad.dedup();
+        assert!(bad.is_empty(), "アイテム表に無い名前: {bad:?}");
+    }
+
+    #[test]
+    fn campfire_cooks_the_nine() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let table = SmeltTable::load();
+        for (raw, done) in [("beef", "cooked_beef"), ("chicken", "cooked_chicken"), ("cod", "cooked_cod"), ("salmon", "cooked_salmon"), ("mutton", "cooked_mutton"), ("porkchop", "cooked_porkchop"), ("rabbit", "cooked_rabbit"), ("potato", "baked_potato"), ("kelp", "dried_kelp")] {
+            let i = t.by_name(&format!("minecraft:{raw}")).unwrap();
+            let st = Stack { id: i.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
+            for kind in ["Campfire", "SoulCampfire", "Furnace", "Smoker"] {
+                let out = table.output(&st, kind, &t).unwrap_or_else(|| panic!("{raw} が {kind} で焼けない"));
+                assert_eq!(t.name(out.id), format!("minecraft:{done}"));
+            }
+            assert!(table.output(&st, "BlastFurnace", &t).is_none());
+        }
+        let stick = t.by_name("minecraft:stick").unwrap();
+        assert!(table.output(&Stack { id: stick.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 }, "Campfire", &t).is_none());
+    }
 }

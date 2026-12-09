@@ -95,8 +95,8 @@
 "id": "minecraft:furnace_cactus",
 "in": "minecraft:cactus",
 "in_meta": -1,
-"out": "minecraft:dye",
-"out_meta": 2,
+"out": "minecraft:green_dye",
+"out_meta": 0,
 "count": 1,
 "tags": [
 "furnace"
@@ -179,7 +179,7 @@
 "id": "minecraft:furnace_chorus_fruit",
 "in": "minecraft:chorus_fruit",
 "in_meta": -1,
-"out": "minecraft:chorus_fruit_popped",
+"out": "minecraft:popped_chorus_fruit",
 "out_meta": 0,
 "count": 1,
 "tags": [
@@ -496,8 +496,8 @@
 "id": "minecraft:furnace_deepslate_lapis_ore",
 "in": "minecraft:deepslate_lapis_ore",
 "in_meta": -1,
-"out": "minecraft:dye",
-"out_meta": 4,
+"out": "minecraft:lapis_lazuli",
+"out_meta": 0,
 "count": 1,
 "tags": [
 "furnace",
@@ -542,9 +542,9 @@
 },
 {
 "id": "minecraft:furnace_fish",
-"in": "minecraft:fish",
+"in": "minecraft:cod",
 "in_meta": -1,
-"out": "minecraft:cooked_fish",
+"out": "minecraft:cooked_cod",
 "out_meta": 0,
 "count": 1,
 "tags": [
@@ -735,7 +735,7 @@
 },
 {
 "id": "minecraft:furnace_horse_armor_gold",
-"in": "minecraft:horsearmorgold",
+"in": "minecraft:golden_horse_armor",
 "in_meta": -1,
 "out": "minecraft:gold_nugget",
 "out_meta": 0,
@@ -747,7 +747,7 @@
 },
 {
 "id": "minecraft:furnace_horse_armor_iron",
-"in": "minecraft:horsearmoriron",
+"in": "minecraft:iron_horse_armor",
 "in_meta": -1,
 "out": "minecraft:iron_nugget",
 "out_meta": 0,
@@ -942,8 +942,8 @@
 "id": "minecraft:furnace_lapis_ore",
 "in": "minecraft:lapis_ore",
 "in_meta": -1,
-"out": "minecraft:dye",
-"out_meta": 4,
+"out": "minecraft:lapis_lazuli",
+"out_meta": 0,
 "count": 1,
 "tags": [
 "furnace",
@@ -1381,9 +1381,9 @@
 },
 {
 "id": "minecraft:furnace_mutton_raw",
-"in": "minecraft:muttonRaw",
+"in": "minecraft:mutton",
 "in_meta": -1,
-"out": "minecraft:muttonCooked",
+"out": "minecraft:cooked_mutton",
 "out_meta": 0,
 "count": 1,
 "tags": [
@@ -1610,8 +1610,8 @@
 "id": "minecraft:furnace_sea_pickle",
 "in": "minecraft:sea_pickle",
 "in_meta": -1,
-"out": "minecraft:dye",
-"out_meta": 10,
+"out": "minecraft:lime_dye",
+"out_meta": 0,
 "count": 1,
 "tags": [
 "furnace"

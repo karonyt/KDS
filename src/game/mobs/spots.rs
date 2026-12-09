@@ -29,6 +29,8 @@ pub enum Kind {
     Job(i32),
     /// ジュークボックス（オウムが踊る。tame.rs）
     Jukebox,
+    /// 焚き火（食べ物を焼く。campfire.rs）
+    Campfire,
 }
 
 impl Kind {
@@ -46,6 +48,7 @@ impl Kind {
             "bee_nest" | "beehive" => Kind::Hive,
             "bell" => Kind::Bell,
             "jukebox" => Kind::Jukebox,
+            "campfire" | "soul_campfire" => Kind::Campfire,
             n => Kind::Job(super::villager::job_of_block(n)?),
         })
     }

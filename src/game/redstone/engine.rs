@@ -1481,8 +1481,10 @@ impl Engine {
         let r2 = match t.kind(r) {
             K::Repeater { delay, .. } => state::set(w.blocks(), r, &[("repeater_delay", V::I((delay as i32) % 4))]),
             K::Comparator { sub, .. } => {
-                w.fx(Fx::Sound("button.click_on", p, 0));
-                state::set(w.blocks(), r, &[("output_subtract_bit", V::B(!sub))])
+                // 引き算へは power.off・比べるへは power.on、data は変わった後の番号（BDS 1.26.70.3）
+                let nr = state::set(w.blocks(), r, &[("output_subtract_bit", V::B(!sub))]);
+                w.fx(Fx::Sound(if sub { "power.on" } else { "power.off" }, p, nr as i32));
+                nr
             }
             K::Daylight { .. } => {
                 let n = if state::short(w.blocks(), r) == "daylight_detector" { "minecraft:daylight_detector_inverted" } else { "minecraft:daylight_detector" };

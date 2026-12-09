@@ -866,6 +866,7 @@ pub struct World {
     due: HashMap<(i32, P), u64>,
     /// 巣の中のミツバチ: (次元, 巣) → (蜜を持つ, 出てくる tick)
     hives: HashMap<(i32, P), Vec<(bool, u64)>>,
+    campfires: super::campfire::Campfires,
 }
 
 /// 毎 tick（mod.rs の tick の終わりのほう）
@@ -885,6 +886,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     sculk::tick(m, &w.spots, &mut w.sculk, shared, sessions, out, rng, &edits, difficulty);
     trial::tick(m, &w.spots, &mut w.trial, shared, ents, sessions, out, rng, difficulty);
     super::spawner::tick(m, &w.spots, &mut w.spawners, shared, sessions, out, rng, difficulty, sky);
+    super::campfire::tick(&w.spots, &mut w.campfires, shared, ents, sessions, out, rng);
     blocks_tick(m, &mut w, shared, sessions, out, rng, sky);
     mobs_tick(m, &mut w, shared, ents, sessions, out, rng, sky);
     m.newworld = w;

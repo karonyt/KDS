@@ -585,12 +585,25 @@ fn use_on<'s>(
         pair_chest(c, bw.as_mut().unwrap(), sessions, p0, r0, out, false);
     }
     // 置いた音。種・グロウベリーは当てたブロックの中心・カカオは置いた所の角（BDS 1.26.70.3）
-    let snd = if place::is_crop(c.name(r0)) || c.name(r0) == "cave_vines" {
+    // ブロックのアイテムは、アイテムとしての番号（向きを付ける前の既定の状態。BDS: はしご・たいまつ・グロウライケン）
+    // グロウライケンは、全部の面が付いた状態がアイテムの番号（BDS: multi_face_direction_bits 63。スカルクヴェインは 0）
+    let data = if c.name(r0) == "glow_lichen" {
+        state::set(&c.shared.blocks, r0, &[("multi_face_direction_bits", V::I(63))])
+    } else if state::get_i(&c.shared.blocks, r0, "multi_face_direction_bits").is_some() {
+        state::set(&c.shared.blocks, r0, &[("multi_face_direction_bits", V::I(0))])
+    } else if h.block_rid != 0 && c.name(h.block_rid) == c.name(r0) {
+        h.block_rid
+    } else {
+        r0
+    } as i32;
+    let snd = if let Some((name, at, d)) = plan.sound {
+        sound_at(name, at, d)
+    } else if place::is_crop(c.name(r0)) || c.name(r0) == "cave_vines" {
         sound("place", pos, r0 as i32)
     } else if c.name(r0) == "cocoa" {
         sound_at("place", [p0[0] as f32, p0[1] as f32, p0[2] as f32], r0 as i32)
     } else {
-        sound("place", p0, r0 as i32)
+        sound("place", p0, data)
     };
     out.broadcast(sessions, &snd, None);
     for &p in &placed {
@@ -644,8 +657,10 @@ fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session
     }
     if n.ends_with("trapdoor") && n != "iron_trapdoor" {
         let open = get_i("open_bit") != Some(1);
-        put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("open_bit", V::B(open))]));
-        out.broadcast(sessions, &sound(if open { "trapdoor.open" } else { "trapdoor.close" }, p, rid as i32), None);
+        // 音の data は変わった後の番号（BDS 1.26.70.3。ドアは変わる前のまま）
+        let nr = state::set(&shared.blocks, rid, &[("open_bit", V::B(open))]);
+        put(c, sessions, out, p, nr);
+        out.broadcast(sessions, &sound(if open { "trapdoor.open" } else { "trapdoor.close" }, p, nr as i32), None);
         return true;
     }
     if n.ends_with("fence_gate") {
@@ -655,14 +670,17 @@ fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session
         if open && facing.opposite() == pd {
             facing = facing.opposite();
         }
-        put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("open_bit", V::B(open)), ("minecraft:cardinal_direction", V::S(facing.name()))]));
-        out.broadcast(sessions, &sound(if open { "fence_gate.open" } else { "fence_gate.close" }, p, rid as i32), None);
+        let nr = state::set(&shared.blocks, rid, &[("open_bit", V::B(open)), ("minecraft:cardinal_direction", V::S(facing.name()))]);
+        put(c, sessions, out, p, nr);
+        out.broadcast(sessions, &sound(if open { "fence_gate.open" } else { "fence_gate.close" }, p, nr as i32), None);
         return true;
     }
     if n == "lever" {
         let on = get_i("open_bit") != Some(1);
-        put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("open_bit", V::B(on))]));
-        out.broadcast(sessions, &sound(if on { "power.on" } else { "power.off" }, p, rid as i32), None);
+        // 音はボタンと同じ名前・data は変わった後の番号（BDS 1.26.70.3）
+        let nr = state::set(&shared.blocks, rid, &[("open_bit", V::B(on))]);
+        put(c, sessions, out, p, nr);
+        out.broadcast(sessions, &sound(if on { "button.click_on" } else { "button.click_off" }, p, nr as i32), None);
         crate::script::events::lever_action(&sessions[&id], shared, p, on);
         return true;
     }
@@ -895,7 +913,7 @@ fn open_ender(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
     };
     if first {
         out.broadcast(sessions, &block_event(p, 1, 1), None);
-        out.broadcast(sessions, &sound("enderchest.open", p, -1), None);
+        out.broadcast(sessions, &sound("enderchest.open", p, c.get(p) as i32), None);
     }
     crate::script::events::container(&sessions[&id], c.shared, p, true);
 }
@@ -922,7 +940,7 @@ fn close_ender(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, r: 
     };
     if last {
         out.broadcast(sessions, &block_event(r.pos, 1, 0), None);
-        out.broadcast(sessions, &sound("enderchest.closed", r.pos, -1), None);
+        out.broadcast(sessions, &sound("enderchest.closed", r.pos, c.get(r.pos) as i32), None);
     }
     crate::script::events::container(&sessions[&id], c.shared, r.pos, false);
 }
@@ -935,18 +953,19 @@ fn open_anim(c: &Ctx, sessions: &HashMap<ConnId, Session>, parts: &[[i32; 3]], b
             for &q in parts {
                 out.broadcast(sessions, &block_event(q, 1, open as i32), None);
             }
-            out.broadcast(sessions, &sound(if open { "chest.open" } else { "chest.closed" }, p, -1), None);
+            // 音の data はそのブロックの番号（BDS 1.26.70.3。樽は開いた/閉じた後の番号）
+            out.broadcast(sessions, &sound(if open { "chest.open" } else { "chest.closed" }, p, c.get(p) as i32), None);
         }
         "ShulkerBox" => {
             out.broadcast(sessions, &block_event(p, 1, open as i32), None);
-            out.broadcast(sessions, &sound(if open { "shulkerbox.open" } else { "shulkerbox.closed" }, p, -1), None);
+            out.broadcast(sessions, &sound(if open { "shulkerbox.open" } else { "shulkerbox.closed" }, p, c.get(p) as i32), None);
         }
         "Barrel" => {
             let r = c.get(p);
             if c.name(r) == "barrel" {
                 put(c, sessions, out, p, state::set(&c.shared.blocks, r, &[("open_bit", V::B(open))]));
             }
-            out.broadcast(sessions, &sound(if open { "block.barrel.open" } else { "block.barrel.close" }, p, -1), None);
+            out.broadcast(sessions, &sound(if open { "block.barrel.open" } else { "block.barrel.close" }, p, c.get(p) as i32), None);
         }
         _ => {}
     }
@@ -1399,7 +1418,7 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
         "Lectern" => lectern::broken(c, bw, sessions, &be, p, out, ents, rng),
         "FlowerPot" => flowerpot::broken(s, sessions, &be, p, out, ents, rng),
         "Jukebox" => jukebox::broken(s, sessions, &be, p, out, ents, rng),
-        "DecoratedPot" | "ChiseledBookshelf" => touch::broken(s, sessions, &be, p, out, ents, rng),
+        "DecoratedPot" | "ChiseledBookshelf" | "Campfire" => touch::broken(s, sessions, &be, p, out, ents, rng),
         "ItemFrame" | "GlowItemFrame" => {
             // 壊れた額縁の中身（叩かずに壊れた: 支えが無くなった・爆発など）
             if let Some(it) = frame_item(&be, s) {
