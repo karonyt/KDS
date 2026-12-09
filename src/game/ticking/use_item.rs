@@ -31,6 +31,8 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     }
     let mut q = Queue::default();
     let tick = me.tick;
+    // 使った人の足元（BDS はバケツですくう音をここから鳴らす）
+    let feet = [me.position[0], me.position[1] - 1.62, me.position[2]];
     let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut q, tick);
     let mut new_item: Option<&str> = None;
     let mut in_cauldron = None;
@@ -112,7 +114,7 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
             }
             match got {
                 Some((t, p)) => {
-                    tk.sound(if t == Liq::Water { "bucket.fill.water" } else { "bucket.fill.lava" }, p);
+                    tk.send_near(p, crate::game::blocks::sound_at(if t == Liq::Water { "bucket.fill.water" } else { "bucket.fill.lava" }, feet, -1));
                     new_item = Some(if t == Liq::Water { "water_bucket" } else { "lava_bucket" });
                     true
                 }

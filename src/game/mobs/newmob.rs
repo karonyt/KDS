@@ -1446,16 +1446,22 @@ pub fn use_block(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, s
             let Some(s) = sessions.get(&id) else { return false };
             let dim = s.dim;
             if hn == "minecraft:shears" {
+                // BDS 1.26.70.3: ハニカムは 1 つずつ 3 つ・音は block.beehive.shear（位置はブロックの角 + 1）・ハサミの耐久 −1
                 if let Some(info) = shared.tables.by_name("minecraft:honeycomb") {
-                    let st = Stack { id: info.id, meta: 0, count: 3, block_rid: 0, nbt: None, stack_id: 0 };
-                    ents.spawn_item(shared, sessions, out, st, center(p), [0.0, 0.2, 0.0], 10);
+                    for _ in 0..3 {
+                        let st = Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
+                        let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+                        ents.spawn_item(shared, sessions, out, st, center(p), v, 10);
+                    }
                 }
-                out.broadcast(sessions, &mob_sound("shear", center(p), ""), None);
+                out.broadcast(sessions, &crate::game::blocks::sound_at("block.beehive.shear", [p[0] as f32 + 1.0, p[1] as f32 + 1.0, p[2] as f32 + 1.0], -1), None);
+                crate::game::ticking::tool_use::wear(sessions, shared, id, slot, h, out);
             } else if let Some(info) = shared.tables.by_name("minecraft:honey_bottle") {
                 let st = Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
                 life::use_held(sessions, shared, id, Some(st), out);
+                // BDS の音は bucket.fill.water（同じ位置）
+                out.broadcast(sessions, &crate::game::blocks::sound_at("bucket.fill.water", [p[0] as f32 + 1.0, p[1] as f32 + 1.0, p[2] as f32 + 1.0], -1), None);
             }
-            let _ = slot;
             put_block(shared, sessions, out, p, state::set(&shared.blocks, rid, &[("honey_level", V::I(0))]));
             // 下 5 段に焚き火が無ければ、まわりのミツバチが怒る
             let world = shared.world();

@@ -1,0 +1,388 @@
+//! 触ると何かが起きるブロック: ケーキ・ろうそくケーキ・スイートベリー・コンポスター・飾り壺・模様入りの本棚・ドラゴンの卵。
+//! use_on（mod.rs）から、ふつうの「触る」（activate）の前に呼ぶ。
+//!
+//! BDS 1.26.70.3 で撮った（12/9 夜。tools/use-cmp の cases1・cases3）:
+//! - ケーキ: 空腹のとき食べる（bite_counter +1・7 口めで消える・満腹度 +2）。音 burp（食べた人の目の 0.1 下・minecraft:player）。
+//!   かじっていないケーキにろうそく → <色>candle_cake（lit 0）・音 cake.add_candle（ブロックの角）・ろうそく −1。
+//!   かじったケーキにろうそくを持って触ると、食べるだけ。ろうそくケーキを食べると cake（bite_counter 1）になり、ろうそくが落ちる。
+//! - スイートベリー: growth 2 以上で摘める（何を持っていても）。growth 1 に戻り、実が落ちる。音 block.sweet_berry_bush.pick
+//!   （位置は x+0.5, y, z+0.5）。数は growth 2〜3 で 1〜2・4〜7 で 2〜3（1 回ずつの測定からの推測: 1,2,3,2,2,3）。
+//! - コンポスター: 入れると確率で 1 段（0 段のときは必ず）。LevelEvent 2005（data 0・位置は角の y+0.75）・音 block.composter.fill_success
+//!   （外れは block.composter.fill）。7 段で 20 tick あとに 8 段（できあがり。hopper.rs）、8 段で触ると骨粉が出て 0 段に。
+//! - 飾り壺: 同じ物だけ 1 スタックまで重なる。ブロックエンティティ item {Count,Damage,Name,WasPickedUp}・animation 2・
+//!   音 block.decorated_pot.insert（角・data = (0.7 + 0.5×数/最大)×1000 = 1 本めの棒で 707・2 本めで 715）。
+//!   違う物・空の手は animation 1・音 block.decorated_pot.insert_fail。何を持っていても、壺には置けない。
+//! - 模様入りの本棚: 正面（direction 0 = 南）の 6 つの枠（上段 0〜2・下段 3〜5）。本を入れると books_stored の bit・
+//!   Items[6]・LastInteractedSlot = 枠 + 1・音 insert（中心・data = 変わる前のブロック番号）。入っている枠を触ると取り出す（音 pickup）。
+//!   全部出すと Items・LastInteractedSlot は無くなる。正面でない面は何も起きない。
+//! - ドラゴンの卵: 触ると近くの空気へ飛ぶ。LevelEvent 2010（位置は元の所・data = |dx|<<16 | |dy|<<8 | |dz| と、
+//!   元 − 先 が負の軸の印 bit 24/25/26）。飛ぶ範囲は Java と同じ ±15・±7・±15 とした（BDS の 2 回は (+10,0,−4)・(+4,+5,+6)）。
+//!
+//! まだ: 洞窟のツタの実を摘む・ロードストーンコンパス・エンチャントの本の音（insert_enchanted）以外の細かい違い。
+use super::*;
+
+fn stack_of(shared: &Shared, name: &str, count: u8) -> Option<Stack> {
+    let info = shared.tables.by_name(name)?;
+    Some(Stack { id: info.id, meta: 0, count, block_rid: shared.tables.item_block(name, 0), nbt: None, stack_id: 0 })
+}
+
+/// 手の物を 1 つ減らす（クリエイティブ＝slot なしは減らない）
+fn take_one(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, slot: Option<u8>, out: &mut Outbox) {
+    let Some(slot) = slot else { return };
+    let me = sessions.get_mut(&id).unwrap();
+    let next = me.inv.main[slot as usize].clone().and_then(|mut x| {
+        x.count = x.count.saturating_sub(1);
+        (x.count > 0).then_some(x)
+    });
+    me.inv.set(Inv::Main, slot as usize, next);
+    let sl = me.inv.main[slot as usize].clone();
+    out.push(id, inv::inventory_slot(0, slot as u32, &sl, &shared.tables));
+    let eq = inv::mob_equipment(me.runtime_id, &me.inv.held().cloned(), me.inv.held_slot, 0, &shared.tables);
+    out.broadcast(sessions, &eq, Some(id));
+}
+
+fn drop_at(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, st: Stack, at: [f32; 3]) {
+    let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+    ents.spawn_item(shared, sessions, out, st, at, v, 10);
+}
+
+fn corner(p: [i32; 3]) -> [f32; 3] {
+    [p[0] as f32, p[1] as f32, p[2] as f32]
+}
+
+fn centre(p: [i32; 3]) -> [f32; 3] {
+    [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5]
+}
+
+/// ろうそくのアイテムなら、ケーキに立てたときのブロックの名前（candle → candle_cake・red_candle → red_candle_cake）
+fn candle_cake_of(item: &str) -> Option<String> {
+    let n = item.strip_prefix("minecraft:").unwrap_or(item);
+    (n == "candle" || n.ends_with("_candle")).then(|| format!("minecraft:{n}_cake"))
+}
+
+/// 模様入りの本棚: 正面の面と、クリックした位置から枠（0〜5）。正面でなければ None
+fn shelf_slot(direction: i32, face: u8, click: [f32; 3]) -> Option<usize> {
+    // direction 0 南・1 西・2 北・3 東。横の位置は、正面から見て左から右
+    let (front, u) = match direction {
+        0 => (3, click[0]),
+        1 => (4, click[2]),
+        2 => (2, 1.0 - click[0]),
+        _ => (5, 1.0 - click[2]),
+    };
+    if face != front {
+        return None;
+    }
+    let col = ((u.clamp(0.0, 0.999)) * 3.0) as usize;
+    let row = if click[1] >= 0.5 { 0 } else { 1 };
+    Some(col + row * 3)
+}
+
+/// ドラゴンの卵が飛んだときの LevelEvent 2010 の data（d = 元 − 先）
+fn egg_data(d: [i32; 3]) -> i32 {
+    let mut v = (d[0].abs() << 16) | (d[1].abs() << 8) | d[2].abs();
+    for (i, x) in d.iter().enumerate() {
+        if *x < 0 {
+            v |= 1 << (24 + i);
+        }
+    }
+    v
+}
+
+/// 食べられるか（サバイバルは空腹のとき・クリエイティブはいつでも）
+fn can_eat(s: &Session) -> bool {
+    s.game_mode == 1 || s.body.food < 20
+}
+
+/// ケーキを 1 口食べたあとの音と満腹度
+fn ate(sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox) {
+    let me = sessions.get_mut(&id).unwrap();
+    crate::game::survival::saturate(me, 2, 0.4);
+    let at = [me.position[0], me.position[1] - 0.1, me.position[2]];
+    out.broadcast(sessions, &crate::game::mobs::mob_sound("burp", at, "minecraft:player"), None);
+}
+
+fn item_nbt(st: &Stack, shared: &Shared) -> Compound {
+    let mut nbt = inv::stack_to_nbt(st, 0, &shared.tables, &shared.blocks);
+    nbt.0.retain(|(k, _)| k != "Slot");
+    nbt
+}
+
+fn empty_item() -> Compound {
+    let mut c = Compound::new();
+    c.insert("Count", Value::Byte(0));
+    c.insert("Damage", Value::Short(0));
+    c.insert("Name", Value::String(String::new()));
+    c.insert("WasPickedUp", Value::Byte(0));
+    c
+}
+
+/// 触った。何かしたら true（置く・ふつうの触るへは進まない）
+#[allow(clippy::too_many_arguments)]
+pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], face: u8, click: [f32; 3], rid: u32, held: Option<&Stack>, slot: Option<u8>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) -> bool {
+    let shared = c.shared;
+    let n = c.name(rid);
+    if !(matches!(n, "cake" | "sweet_berry_bush" | "composter" | "decorated_pot" | "chiseled_bookshelf" | "dragon_egg") || n.ends_with("candle_cake")) {
+        return false;
+    }
+    let held_name = held.map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
+    let get_i = |k: &str| state::get_i(&shared.blocks, rid, k).unwrap_or(0);
+    let may = crate::game::players::may_edit(&sessions[&id], shared, p);
+    match n {
+        "cake" => {
+            let bite = get_i("bite_counter");
+            if let Some(cc) = candle_cake_of(&held_name).filter(|_| bite == 0) {
+                let Some(nr) = state::of(&shared.blocks, &cc, &[("lit", V::B(false))]) else { return false };
+                if !may {
+                    return true;
+                }
+                put(c, sessions, out, p, nr);
+                out.broadcast(sessions, &sound_at("cake.add_candle", corner(p), -1), None);
+                take_one(sessions, shared, id, slot, out);
+                return true;
+            }
+            if !can_eat(&sessions[&id]) {
+                return false;
+            }
+            if !may {
+                return true;
+            }
+            let nr = if bite >= 6 { shared.air } else { state::set(&shared.blocks, rid, &[("bite_counter", V::I(bite + 1))]) };
+            put(c, sessions, out, p, nr);
+            ate(sessions, id, out);
+            true
+        }
+        _ if n.ends_with("candle_cake") => {
+            // 火をつける・消すのは別の所（ticking/use_item.rs・activate）。食べられないときはそちらへ
+            let lighter = matches!(held_name.as_str(), "minecraft:flint_and_steel" | "minecraft:fire_charge");
+            if lighter || state::get_b(&shared.blocks, rid, "lit") || !can_eat(&sessions[&id]) {
+                return false;
+            }
+            if !may {
+                return true;
+            }
+            let Some(nr) = state::of(&shared.blocks, "minecraft:cake", &[("bite_counter", V::I(1))]) else { return false };
+            put(c, sessions, out, p, nr);
+            if let Some(st) = stack_of(shared, &format!("minecraft:{}", n.trim_end_matches("_cake")), 1) {
+                drop_at(sessions, shared, out, ents, rng, st, centre(p));
+            }
+            ate(sessions, id, out);
+            true
+        }
+        "sweet_berry_bush" => {
+            let g = get_i("growth");
+            // 骨粉は、育ちきっていなければ育てるほうへ（ticking/use_item.rs）
+            if g < 2 || (held_name == "minecraft:bone_meal" && g < 7) {
+                return false;
+            }
+            if !may {
+                return true;
+            }
+            put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("growth", V::I(1))]));
+            // 実は 1 つずつ落ちる
+            let count = if g >= 4 { rng.range(2, 3) } else { rng.range(1, 2) };
+            for _ in 0..count {
+                if let Some(st) = stack_of(shared, "minecraft:sweet_berries", 1) {
+                    drop_at(sessions, shared, out, ents, rng, st, centre(p));
+                }
+            }
+            out.broadcast(sessions, &sound_at("block.sweet_berry_bush.pick", [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], -1), None);
+            true
+        }
+        "composter" => {
+            let lvl = get_i("composter_fill_level");
+            if lvl >= 8 {
+                if !may {
+                    return true;
+                }
+                put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("composter_fill_level", V::I(0))]));
+                if let Some(st) = stack_of(shared, "minecraft:bone_meal", 1) {
+                    drop_at(sessions, shared, out, ents, rng, st, [p[0] as f32 + 0.5, p[1] as f32 + 1.1, p[2] as f32 + 0.5]);
+                }
+                out.broadcast(sessions, &sound("block.composter.empty", p, -1), None);
+                return true;
+            }
+            let Some(ch) = hopper::compost_chance(&held_name) else { return false };
+            if lvl == 7 || !may {
+                return true;
+            }
+            if lvl == 0 || rng.f32() < ch {
+                put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("composter_fill_level", V::I(lvl + 1))]));
+                out.broadcast(sessions, &pk::level_event(2005, [p[0] as f32, p[1] as f32 + 0.75, p[2] as f32], 0), None);
+                out.broadcast(sessions, &sound("block.composter.fill_success", p, -1), None);
+                if lvl + 1 == 7 {
+                    hopper::ripen_later(p);
+                }
+            } else {
+                out.broadcast(sessions, &sound("block.composter.fill", p, -1), None);
+            }
+            take_one(sessions, shared, id, slot, out);
+            true
+        }
+        "decorated_pot" => {
+            if !may {
+                return true;
+            }
+            let mut be = c.w.block_entity(p, &shared.blocks, shared.fallback_block).unwrap_or_default();
+            if be.str("id") != Some("DecoratedPot") {
+                be.insert("id", Value::String("DecoratedPot".into()));
+            }
+            be.0.retain(|(k, _)| k != "animation");
+            let inside = be.compound("item").and_then(|i| inv::stack_from_nbt(i, &shared.tables)).map(|(_, s)| s).filter(|s| !s.is_empty());
+            let fits = held.filter(|h| !h.is_empty()).filter(|h| match &inside {
+                None => true,
+                Some(i) => i.id == h.id && i.meta == h.meta && i.nbt == h.nbt && i.count < shared.tables.max_count(h.id),
+            });
+            let (anim, snd) = match fits {
+                Some(h) => {
+                    let mut one = h.clone();
+                    one.count = inside.as_ref().map(|i| i.count).unwrap_or(0) + 1;
+                    let max = shared.tables.max_count(h.id).max(1) as f32;
+                    let data = ((0.7 + 0.5 * one.count as f32 / max) * 1000.0) as i32;
+                    be.insert("item", Value::Compound(item_nbt(&one, shared)));
+                    (2, sound_at("block.decorated_pot.insert", corner(p), data))
+                }
+                None => (1, sound_at("block.decorated_pot.insert_fail", corner(p), -1)),
+            };
+            c.w.set_block_entity(p, Some(be.clone()), &shared.blocks, shared.fallback_block);
+            // 揺れ（animation）は送るだけで、ワールドには書かない
+            be.insert("animation", Value::Byte(anim));
+            out.broadcast(sessions, &block_actor_data(p, &with_pos(&be, p)), None);
+            out.broadcast(sessions, &snd, None);
+            if fits.is_some() {
+                take_one(sessions, shared, id, slot, out);
+            }
+            true
+        }
+        "chiseled_bookshelf" => {
+            let Some(i) = shelf_slot(get_i("direction"), face, click) else { return false };
+            let mut be = c.w.block_entity(p, &shared.blocks, shared.fallback_block).unwrap_or_default();
+            if be.str("id") != Some("ChiseledBookshelf") {
+                be = Compound::new();
+                be.insert("id", Value::String("ChiseledBookshelf".into()));
+            }
+            let mut items: Vec<Option<Stack>> = match be.get("Items") {
+                Some(Value::List(_, l)) => l.iter().map(|v| if let Value::Compound(c) = v { inv::stack_from_nbt(c, &shared.tables).map(|(_, s)| s).filter(|s| !s.is_empty()) } else { None }).collect(),
+                _ => vec![],
+            };
+            items.resize(6, None);
+            let is_book = matches!(held_name.as_str(), "minecraft:book" | "minecraft:writable_book" | "minecraft:written_book" | "minecraft:enchanted_book");
+            let taken = items[i].take();
+            let snd = match (&taken, held.filter(|_| is_book)) {
+                (Some(t), _) => if shared.tables.name(t.id) == "minecraft:enchanted_book" { "pickup_enchanted" } else { "pickup" },
+                (None, Some(h)) => {
+                    let mut one = h.clone();
+                    one.count = 1;
+                    items[i] = Some(one);
+                    if held_name == "minecraft:enchanted_book" { "insert_enchanted" } else { "insert" }
+                }
+                (None, None) => return false,
+            };
+            if !may {
+                return true;
+            }
+            let bits = items.iter().enumerate().fold(0, |a, (k, s)| if s.is_some() { a | (1 << k) } else { a });
+            be.0.retain(|(k, _)| k != "Items" && k != "LastInteractedSlot");
+            if bits != 0 {
+                be.insert("BlockEntityVersion", Value::Int(0));
+                let l = items.iter().map(|s| Value::Compound(s.as_ref().map(|s| item_nbt(s, shared)).unwrap_or_else(empty_item))).collect();
+                be.insert("Items", Value::List(10, l));
+                be.insert("LastInteractedSlot", Value::Int(i as i32 + 1));
+            }
+            let nr = state::set(&shared.blocks, rid, &[("books_stored", V::I(bits))]);
+            put(c, sessions, out, p, nr);
+            c.w.set_block_entity(p, Some(be.clone()), &shared.blocks, shared.fallback_block);
+            out.broadcast(sessions, &block_actor_data(p, &with_pos(&be, p)), None);
+            // 音の data は、変わる前のブロック番号（BDS: 入れるとき = 空の本棚・出すとき = 入っていた本棚）
+            out.broadcast(sessions, &sound(snd, p, rid as i32), None);
+            match taken {
+                Some(t) => {
+                    // 取り出した本は持ち物へ（入らなければ落とす）
+                    let me = sessions.get_mut(&id).unwrap();
+                    let (rest, touched) = me.inv.add(t, &shared.tables);
+                    for s in touched {
+                        let sl = me.inv.main[s].clone();
+                        out.push(id, inv::inventory_slot(0, s as u32, &sl, &shared.tables));
+                    }
+                    if let Some(r) = rest {
+                        drop_at(sessions, shared, out, ents, rng, r, centre(p));
+                    }
+                }
+                None => take_one(sessions, shared, id, slot, out),
+            }
+            true
+        }
+        "dragon_egg" => {
+            if !may {
+                return true;
+            }
+            for _ in 0..1000 {
+                let to = [p[0] + rng.below(16) - rng.below(16), p[1] + rng.below(8) - rng.below(8), p[2] + rng.below(16) - rng.below(16)];
+                if to == p || !c.is_air(c.get(to)) || c.w.block_at(to, &shared.blocks, shared.air, shared.fallback_block).is_none() {
+                    continue;
+                }
+                let tick = sessions[&id].tick;
+                let Some(w) = shared.world() else { return true };
+                let mut q = crate::game::ticking::Queue::default();
+                let mut tk = crate::game::ticking::Tk::new(shared, w, sessions, out, ents, rng, &mut q, tick);
+                tk.set(p, shared.air);
+                tk.set(to, rid);
+                tk.send_near(p, pk::level_event(2010, corner(p), egg_data([p[0] - to[0], p[1] - to[1], p[2] - to[2]])));
+                tk.flush();
+                return true;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 壊れた飾り壺・模様入りの本棚の中身を落とす
+pub(super) fn broken(s: &Shared, sessions: &mut HashMap<ConnId, Session>, be: &Compound, p: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+    let mut all: Vec<Stack> = vec![];
+    if let Some(i) = be.compound("item") {
+        all.extend(inv::stack_from_nbt(i, &s.tables).map(|(_, x)| x));
+    }
+    if let Some(Value::List(_, l)) = be.get("Items") {
+        for v in l {
+            if let Value::Compound(c) = v {
+                all.extend(inv::stack_from_nbt(c, &s.tables).map(|(_, x)| x));
+            }
+        }
+    }
+    for st in all.into_iter().filter(|x| !x.is_empty()) {
+        drop_at(sessions, s, out, ents, rng, st, centre(p));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shelf_slots() {
+        // 南向き（direction 0）: 正面は南の面（3）。真ん中の少し上 = 上段の中 = 枠 1（BDS: books_stored 2・LastInteractedSlot 2）
+        assert_eq!(shelf_slot(0, 3, [0.5, 0.5, 1.0]), Some(1));
+        assert_eq!(shelf_slot(0, 3, [0.1, 0.9, 1.0]), Some(0));
+        assert_eq!(shelf_slot(0, 3, [0.9, 0.1, 1.0]), Some(5));
+        assert_eq!(shelf_slot(0, 2, [0.5, 0.5, 0.0]), None);
+        // 北向き: 左右が逆
+        assert_eq!(shelf_slot(2, 2, [0.1, 0.9, 0.0]), Some(2));
+        assert_eq!(shelf_slot(2, 3, [0.5, 0.5, 1.0]), None);
+        assert_eq!(shelf_slot(1, 4, [0.0, 0.2, 0.9]), Some(5));
+        assert_eq!(shelf_slot(3, 5, [1.0, 0.7, 0.9]), Some(0));
+    }
+
+    #[test]
+    fn egg_event_data() {
+        // BDS: [758 120 0] → [768 120 -4] で 17432580、[972 120 0] → [976 125 6] で 117703942
+        assert_eq!(egg_data([758 - 768, 0, 0 - (-4)]), 17432580);
+        assert_eq!(egg_data([972 - 976, 120 - 125, 0 - 6]), 117703942);
+    }
+
+    #[test]
+    fn candle_names() {
+        assert_eq!(candle_cake_of("minecraft:candle").as_deref(), Some("minecraft:candle_cake"));
+        assert_eq!(candle_cake_of("minecraft:red_candle").as_deref(), Some("minecraft:red_candle_cake"));
+        assert_eq!(candle_cake_of("minecraft:stick"), None);
+    }
+}

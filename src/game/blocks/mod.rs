@@ -13,6 +13,7 @@ pub mod jukebox;
 pub mod speleothem;
 pub mod lectern;
 mod flowerpot;
+mod touch;
 pub mod spawner;
 pub mod replaced;
 pub mod place;
@@ -459,6 +460,12 @@ fn use_on<'s>(
         }
         // 看板に染料・光るイカスミ・イカスミ・ハニカム（使えなければ、下の activate が編集画面を開く）
         if sign_use(c, sessions, id, pos, clicked, held.as_ref(), slot, out) {
+            revert(c, out, id, &[other]);
+            resend_slot(sessions, shared, out, id, slot);
+            return;
+        }
+        // ケーキ・スイートベリー・コンポスター・飾り壺・模様入りの本棚・ドラゴンの卵（touch.rs）
+        if touch::use_on(c, sessions, id, pos, face, click, clicked, held.as_ref(), slot, out, ents, rng) {
             revert(c, out, id, &[other]);
             resend_slot(sessions, shared, out, id, slot);
             return;
@@ -1376,6 +1383,7 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
         "Lectern" => lectern::broken(c, bw, sessions, &be, p, out, ents, rng),
         "FlowerPot" => flowerpot::broken(s, sessions, &be, p, out, ents, rng),
         "Jukebox" => jukebox::broken(s, sessions, &be, p, out, ents, rng),
+        "DecoratedPot" | "ChiseledBookshelf" => touch::broken(s, sessions, &be, p, out, ents, rng),
         "ItemFrame" | "GlowItemFrame" => {
             // 壊れた額縁の中身（叩かずに壊れた: 支えが無くなった・爆発など）
             if let Some(it) = frame_item(&be, s) {
