@@ -1,0 +1,48 @@
+trapdoor ; setblock {x} 120 0 trapdoor ; - ; 0 ; 1
+fence_gate ; setblock {x} 120 0 fence_gate ; - ; 0 ; 3
+lever ; setblock {x} 120 0 stone|setblock {x} 121 0 lever ["lever_direction"="up_north_south"] ; - ; 1 ; 1
+button_w ; setblock {x} 120 0 stone|setblock {x} 121 0 wooden_button ["facing_direction"=1] ; - ; 1 ; 1
+button_s ; setblock {x} 120 0 stone|setblock {x} 121 0 stone_button ["facing_direction"=1] ; - ; 1 ; 1
+iron_trap ; setblock {x} 120 0 iron_trapdoor ; - ; 0 ; 1
+repeater ; setblock {x} 120 0 unpowered_repeater ; - ; 0 ; 1
+comparator ; setblock {x} 120 0 unpowered_comparator ; - ; 0 ; 1
+daylight ; setblock {x} 120 0 daylight_detector ; - ; 0 ; 1
+candle_out ; setblock {x} 120 0 candle ["lit"=true] ; - ; 0 ; 1
+candle_add ; setblock {x} 120 0 candle ; candle ; 0 ; 1
+pickle_add ; setblock {x} 120 0 sea_pickle ; sea_pickle ; 0 ; 1
+snow_add ; setblock {x} 120 0 snow_layer ; snow_layer ; 0 ; 1
+egg_add ; setblock {x} 120 0 turtle_egg ; turtle_egg ; 0 ; 1
+fire_rack ; setblock {x} 120 0 netherrack ; flint_and_steel ; 0 ; 1
+fire_charge ; setblock {x} 120 0 netherrack ; fire_charge ; 0 ; 1
+campfire_food ; setblock {x} 120 0 campfire ; beef ; 0 ; 1
+door ; setblock {x} 120 0 wooden_door|setblock {x} 121 0 wooden_door ["upper_block_bit"=true] ; - ; 0 ; 3
+iron_door ; setblock {x} 120 0 iron_door|setblock {x} 121 0 iron_door ["upper_block_bit"=true] ; - ; 0 ; 3
+bed_day ; setblock {x} 120 0 bed ; - ; 0 ; 1
+anchor_empty ; setblock {x} 120 0 respawn_anchor ; - ; 0 ; 1
+bamboo ; setblock {x} 120 0 grass_block|setblock {x} 121 0 bamboo ; bamboo ; 1 ; 1
+scaffold ; setblock {x} 120 0 scaffolding ; scaffolding ; 0 ; 3
+lichen ; setblock {x} 120 0 stone ; glow_lichen ; 0 ; 3
+vine ; setblock {x} 120 0 stone ; vine ; 0 ; 3
+ladder ; setblock {x} 120 0 stone ; ladder ; 0 ; 3
+torch_side ; setblock {x} 120 0 stone ; torch ; 0 ; 3
+painting ; setblock {x} 120 0 stone|setblock {x} 121 0 stone ; painting ; 0 ; 3
+frame ; setblock {x} 120 0 stone ; frame ; 0 ; 3
+boat ; setblock {x} 120 0 stone ; oak_boat ; 0 ; 1
+minecart ; setblock {x} 120 0 rail ; minecart ; 0 ; 1
+bm_grass ; setblock {x} 120 0 grass_block ; bone_meal ; 0 ; 1
+bm_wheat ; setblock {x} 120 0 farmland|setblock {x} 121 0 wheat ; bone_meal ; 1 ; 1
+bm_moss ; setblock {x} 120 0 moss_block ; bone_meal ; 0 ; 1
+bm_stone ; setblock {x} 120 0 stone ; bone_meal ; 0 ; 1
+chest ; setblock {x} 120 0 chest ; - ; 0 ; 1
+barrel ; setblock {x} 120 0 barrel ; - ; 0 ; 1
+ender_chest ; setblock {x} 120 0 ender_chest ; - ; 0 ; 1
+crafting ; setblock {x} 120 0 crafting_table ; - ; 0 ; 1
+lever_off ; setblock {x} 120 0 stone|setblock {x} 121 0 lever ["lever_direction"="up_north_south","open_bit"=true] ; - ; 1 ; 1
+trapdoor_close ; setblock {x} 120 0 trapdoor ["open_bit"=true] ; - ; 0 ; 1
+comparator_back ; setblock {x} 120 0 unpowered_comparator ["output_subtract_bit"=true] ; - ; 0 ; 1
+candle_out_item ; setblock {x} 120 0 candle ["lit"=true] ; stick ; 0 ; 1
+candle_max ; setblock {x} 120 0 candle ["candles"=3] ; candle ; 0 ; 1
+candle_color ; setblock {x} 120 0 candle ; red_candle ; 0 ; 1
+pickle_max ; setblock {x} 120 0 sea_pickle ["cluster_count"=3] ; sea_pickle ; 0 ; 1
+door_close ; setblock {x} 120 0 wooden_door ["open_bit"=true]|setblock {x} 121 0 wooden_door ["upper_block_bit"=true,"open_bit"=true] ; - ; 0 ; 3
+tnt ; setblock {x} 120 0 tnt ; flint_and_steel ; 0 ; 1

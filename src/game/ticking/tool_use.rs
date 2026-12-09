@@ -126,6 +126,11 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
         if let Some((name, at, data)) = sound {
             tk.send_near(pos, crate::game::blocks::sound_at(name, at, data));
         }
+        // 焚き火は、点けた・消したときにブロックエンティティが送り直される（BDS 1.26.70.3 で撮ったのは点けたとき）
+        if shovel && matches!(n, "campfire" | "soul_campfire") {
+            let be = super::use_item::campfire_be(&tk, pos);
+            tk.send_near(pos, crate::game::blocks::block_actor_data(pos, &be));
+        }
         if let Some((name, p)) = drop {
             let name = format!("minecraft:{name}");
             if let Some(info) = shared.tables.by_name(&name) {

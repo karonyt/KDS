@@ -227,6 +227,8 @@ pub struct Plan {
     pub open_sign: Option<[i32; 3]>,
     /// 当たり判定を見ない（ドア・ベッドは自分の足元にも置ける）
     pub ignore_bbox: bool,
+    /// 置いた音を替える（名前・位置・data）。同じブロックに足したとき（ろうそく・シーピクルス・カメの卵・雪）
+    pub sound: Option<(&'static str, [f32; 3], i32)>,
 }
 
 /// 手に持つ物から置くブロック（ブロックでないアイテム＝ドア・看板・ベッド・種なども）。
@@ -316,6 +318,39 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
                 out.sets.push((sp, r));
                 return Some(out);
             }
+        }
+    }
+
+    // 同じブロックに足す（BDS 1.26.70.3: ろうそく・シーピクルスは item.use.on＝置くはずだった所の中心・data は足した後の番号。
+    // カメの卵は place＝そのブロックの中心・足した後の番号。雪は place＝そのブロックの中心・data は置く雪（height 0）の番号）。
+    // いっぱいのときは、ふつうの置き方へ（ろうそく・シーピクルスの上には支えが無くて置けない）
+    {
+        let cn = c.name(clicked);
+        let centre = |p: [i32; 3]| [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5];
+        let more = if cn != n {
+            None
+        } else if cn == "candle" || cn.ends_with("_candle") {
+            c.i(clicked, "candles").filter(|&k| k < 3).map(|k| (c.set(clicked, &[("candles", V::I(k + 1))]), "item.use.on", side(u.pos, u.face), true))
+        } else if cn == "sea_pickle" {
+            c.i(clicked, "cluster_count").filter(|&k| k < 3).map(|k| (c.set(clicked, &[("cluster_count", V::I(k + 1))]), "item.use.on", side(u.pos, u.face), true))
+        } else if cn == "turtle_egg" {
+            let next = match c.s(clicked, "turtle_egg_count") {
+                Some("one_egg") => Some("two_egg"),
+                Some("two_egg") => Some("three_egg"),
+                Some("three_egg") => Some("four_egg"),
+                _ => None,
+            };
+            next.map(|k| (c.set(clicked, &[("turtle_egg_count", V::S(k))]), "place", u.pos, true))
+        } else if cn == "snow_layer" {
+            c.i(clicked, "height").filter(|&k| k < 7).map(|k| (c.set(clicked, &[("height", V::I(k + 1))]), "place", u.pos, false))
+        } else {
+            None
+        };
+        if let Some((r, snd, at, new_data)) = more {
+            out.sets.push((u.pos, r));
+            out.ignore_bbox = true;
+            out.sound = Some((snd, centre(at), if new_data { r as i32 } else { block as i32 }));
+            return Some(out);
         }
     }
 
@@ -563,11 +598,9 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             if c.is_air(c.get(side(pos, opposite_face(face)))) {
                 return None;
             }
-            // 額縁のブロックエンティティ（空。BDS と同じ形）
+            // 額縁のブロックエンティティ（空のときは id だけ。BDS 1.26.70.3。ItemDropChance・ItemRotation は物を入れたときから）
             let mut be = Compound::new();
             be.insert("id", Value::String(if n == "glow_frame" { "GlowItemFrame" } else { "ItemFrame" }.into()));
-            be.insert("ItemDropChance", Value::Float(1.0));
-            be.insert("ItemRotation", Value::Float(0.0));
             out.bes.push((pos, be));
             face as i32
         } else {
@@ -592,6 +625,32 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             return None;
         }
         rid = c.set(rid, &[("hanging", V::B(f == 0))]);
+    } else if has("multi_face_direction_bits") || has("vine_direction_bits") {
+        // グロウライケン・スカルクヴェイン・樹脂のかたまり・ツタ: 付く面（当てた面の反対）の印を立てる
+        // （BDS 1.26.70.3: 南の面に当てて置くと北に付く＝グロウライケン 16・ツタ 4）
+        let to = opposite_face(face);
+        if has("multi_face_direction_bits") {
+            // 下 1・上 2・南 4・西 8・北 16・東 32
+            let bit = match to {
+                0 => 1,
+                1 => 2,
+                3 => 4,
+                4 => 8,
+                2 => 16,
+                _ => 32,
+            };
+            rid = c.set(rid, &[("multi_face_direction_bits", V::I(bit))]);
+        } else {
+            // 南 1・西 2・北 4・東 8（上下の面に当てたときは付く面なし）
+            let bit = match to {
+                3 => 1,
+                4 => 2,
+                2 => 4,
+                5 => 8,
+                _ => 0,
+            };
+            rid = c.set(rid, &[("vine_direction_bits", V::I(bit))]);
+        }
     }
 
     // 行動パックのブロック: 特性（placement_direction・placement_position）の状態を全部入れる・y_rotation_offset・placement_filter
@@ -627,12 +686,50 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
     if let Some(be) = new_block_entity(c, &n, rid, item_nbt, face) {
         out.bes.push((pos, be));
     }
+    // 竹: 地面に置くとタケノコ。竹（タケノコ）の上に置くと、伸びたときと同じ葉の付き方になる
+    // （BDS 1.26.70.3: 竹の上に置いた 2 段めは small_leaves。並びは ticking/grow.rs の bamboo_grow と同じ）
+    let mut more: Vec<([i32; 3], u32)> = vec![];
+    if n == "bamboo" {
+        let mut h = 0;
+        while h < 16 && matches!(c.name(c.get([pos[0], pos[1] - 1 - h, pos[2]])), "bamboo" | "bamboo_sapling") {
+            h += 1;
+        }
+        if h == 0 {
+            if let Some(s) = state::of(&c.shared.blocks, "minecraft:bamboo_sapling", &[]) {
+                rid = s;
+                // BDS: タケノコの音は block.bamboo_sapling.place（ブロックの角・data -1）
+                out.sound = Some(("block.bamboo_sapling.place", [pos[0] as f32, pos[1] as f32, pos[2] as f32], -1));
+            }
+        } else {
+            let nh = h + 1;
+            let thick = nh >= 4 || c.s(c.get(side(pos, 0)), "bamboo_stalk_thickness") == Some("thick");
+            let layout: &[&str] = match nh {
+                2 => &["small_leaves", "no_leaves"],
+                3 => &["small_leaves", "small_leaves"],
+                4 => &["large_leaves", "small_leaves", "no_leaves", "no_leaves"],
+                _ => &["large_leaves", "large_leaves", "small_leaves", "no_leaves"],
+            };
+            for (i, l) in layout.iter().enumerate() {
+                let r = c.set(rid, &[("bamboo_stalk_thickness", V::S(if thick { "thick" } else { "thin" })), ("bamboo_leaf_size", V::S(l)), ("age_bit", V::B(false))]);
+                if i == 0 {
+                    rid = r;
+                } else {
+                    let q = [pos[0], pos[1] - i as i32, pos[2]];
+                    // 2 段めのとき、下がタケノコなら竹にする。竹ならそのまま（BDS: 下の段は変わらない）
+                    if nh > 2 || c.name(c.get(q)) == "bamboo_sapling" {
+                        more.push((q, r));
+                    }
+                }
+            }
+        }
+    }
     if !can_stay(c, pos, rid) {
         return None;
     }
     // ストラクチャーブロックは置いたときから save（BDS と同じ。game/structure_block.rs）
     let rid = if crate::game::structure_block::is_name(&n) { state::set(&c.shared.blocks, rid, &[("structure_block_type", V::S("save"))]) } else { rid };
     out.sets.push((pos, rid));
+    out.sets.extend(more);
     Some(out)
 }
 
@@ -854,6 +951,12 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     }
     if n == "twisting_vines" {
         return c.name(c.get(below)) == n || c.solid(below, 1);
+    }
+    // ろうそく: 下に当たり判定のあるブロック（ろうそくの上・空中・草の上は不可。BDS: ろうそくの上には置けない）
+    if n == "candle" || n.ends_with("_candle") {
+        let b = c.get(below);
+        let bn = c.name(b);
+        return !(bn == "candle" || bn.ends_with("_candle")) && c.shared.tables.blocks.get(&b).is_some_and(|p| !p.boxes.is_empty());
     }
     if n == "kelp" {
         return c.name(c.get(below)) == "kelp" || c.solid(below, 1);

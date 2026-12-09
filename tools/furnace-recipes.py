@@ -16,6 +16,19 @@ TAGS = {
 }
 
 
+# 昔の名前（BDS のレシピに残っている。アイテム表は今の名前だけなので、そのままだと焼けない: 羊肉・タラ・馬鎧・染料 3 つ）
+OLD = {
+    "minecraft:muttonRaw": "minecraft:mutton",
+    "minecraft:muttonCooked": "minecraft:cooked_mutton",
+    "minecraft:fish": "minecraft:cod",
+    "minecraft:cooked_fish": "minecraft:cooked_cod",
+    "minecraft:horsearmorgold": "minecraft:golden_horse_armor",
+    "minecraft:horsearmoriron": "minecraft:iron_horse_armor",
+    "minecraft:chorus_fruit_popped": "minecraft:popped_chorus_fruit",
+}
+OLD_DYE = {2: "minecraft:green_dye", 4: "minecraft:lapis_lazuli", 10: "minecraft:lime_dye"}
+
+
 def split(s):
     # "minecraft:coal:1" → ("minecraft:coal", 1)
     parts = s.split(":")
@@ -52,7 +65,14 @@ for f in sorted(glob.glob(os.path.join(d, "bp", "recipes", "*.json"))):
     else:
         n, m = split(inp)
         ins = [(n, m if ":" in inp.split("minecraft:", 1)[-1] else -1)]
+    if oname == "minecraft:dye" and ometa in OLD_DYE:
+        oname, ometa = OLD_DYE[ometa], 0
+    oname = OLD.get(oname, oname)
+    ins = [(OLD.get(n, n), m) for n, m in ins]
     for n, m in ins:
         out.append({"id": r["description"]["identifier"], "in": n, "in_meta": m, "out": oname, "out_meta": ometa, "count": count, "tags": tags})
+for n in sorted({r[k] for r in out for k in ("in", "out")} - items):
+    if any(c.isupper() for c in n) or n in ("minecraft:dye", "minecraft:fish", "minecraft:cooked_fish"):
+        print("  昔の名前が残っている:", n)
 json.dump(out, open(os.path.join(d, "furnace.json"), "w"), ensure_ascii=False, indent=0)
 print(f"furnace.json: {len(out)} 件")

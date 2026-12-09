@@ -23,6 +23,10 @@
 //!
 //! - ロードストーン: コンパスをつなぐ（game/lodestone.rs）。
 //!
+//! - ろうそく: 火の点いたろうそくを空の手で触ると消える（音 extinguish.candle＝ブロックの角）。物を持っていると何もしない。
+//!   同じろうそくを足す（candles +1）のは place.rs（同じブロックに足す置き方）。
+//! - 焚き火: 焼ける食べ物（かまどの表の campfire の印）を空いている枠に 1 つ置く（4 つまで・LevelEvent 1040）。焼くのは mobs/campfire.rs。
+//!
 //! まだ:・エンチャントの本の音（insert_enchanted）以外の細かい違い。
 use super::*;
 
@@ -136,7 +140,7 @@ fn empty_item() -> Compound {
 pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], face: u8, click: [f32; 3], rid: u32, held: Option<&Stack>, slot: Option<u8>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) -> bool {
     let shared = c.shared;
     let n = c.name(rid);
-    if !(matches!(n, "cake" | "sweet_berry_bush" | "composter" | "decorated_pot" | "chiseled_bookshelf" | "dragon_egg" | "cave_vines_head_with_berries" | "cave_vines_body_with_berries" | "lodestone") || n.ends_with("candle_cake")) {
+    if !(matches!(n, "cake" | "sweet_berry_bush" | "composter" | "decorated_pot" | "chiseled_bookshelf" | "dragon_egg" | "cave_vines_head_with_berries" | "cave_vines_body_with_berries" | "lodestone" | "candle" | "campfire" | "soul_campfire") || n.ends_with("candle_cake") || n.ends_with("_candle")) {
         return false;
     }
     let held_name = held.map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
@@ -214,6 +218,49 @@ pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnI
                 drop_at(sessions, shared, out, ents, rng, st, centre(p));
             }
             out.broadcast(sessions, &sound_at("pick_berries.cave_vines", corner(p), -1), None);
+            true
+        }
+        _ if n == "candle" || n.ends_with("_candle") => {
+            // 空の手で触ると火が消える（BDS 1.26.70.3: 音 extinguish.candle＝ブロックの角。物を持っていると何もしない）
+            if held.is_some_and(|h| !h.is_empty()) || !state::get_b(&shared.blocks, rid, "lit") {
+                return false;
+            }
+            if !may {
+                return true;
+            }
+            put(c, sessions, out, p, state::set(&shared.blocks, rid, &[("lit", V::B(false))]));
+            out.broadcast(sessions, &sound_at("extinguish.candle", corner(p), -1), None);
+            true
+        }
+        "campfire" | "soul_campfire" => {
+            // 焼ける食べ物を空いている枠（4 つ）に 1 つ置く。焼くのは mobs/campfire.rs
+            // （BDS 1.26.70.3: ブロックエンティティ Item1{Count,Damage,Name,WasPickedUp}・ItemTime1〜4・LevelEvent 1040＝ブロックの角）
+            let Some(h) = held.filter(|h| !h.is_empty()) else { return false };
+            if crate::game::mobs::campfire::cooked(shared, h, n == "soul_campfire").is_none() {
+                return false;
+            }
+            let mut be = c.w.block_entity(p, &shared.blocks, shared.fallback_block).unwrap_or_default();
+            if be.str("id") != Some("Campfire") {
+                be = Compound::new();
+                be.insert("id", Value::String("Campfire".into()));
+            }
+            let Some(i) = (1..=4).find(|i| be.compound(&format!("Item{i}")).is_none()) else { return false };
+            if !may {
+                return true;
+            }
+            let mut one = h.clone();
+            one.count = 1;
+            be.insert(&format!("Item{i}"), Value::Compound(item_nbt(&one, shared)));
+            for k in 1..=4 {
+                if k == i || be.get(&format!("ItemTime{k}")).is_none() {
+                    be.insert(&format!("ItemTime{k}"), Value::Int(0));
+                }
+            }
+            c.w.set_block_entity(p, Some(be.clone()), &shared.blocks, shared.fallback_block);
+            out.broadcast(sessions, &block_actor_data(p, &with_pos(&be, p)), None);
+            out.broadcast(sessions, &pk::level_event(1040, corner(p), 0), None);
+            take_one(sessions, shared, id, slot, out);
+            crate::game::mobs::campfire::changed();
             true
         }
         "lodestone" => {
@@ -423,6 +470,12 @@ pub(super) fn broken(s: &Shared, sessions: &mut HashMap<ConnId, Session>, be: &C
             if let Value::Compound(c) = v {
                 all.extend(inv::stack_from_nbt(c, &s.tables).map(|(_, x)| x));
             }
+        }
+    }
+    // 焚き火の上の食べ物（生のまま落ちる）
+    for i in 1..=4 {
+        if let Some(c) = be.compound(&format!("Item{i}")) {
+            all.extend(inv::stack_from_nbt(c, &s.tables).map(|(_, x)| x));
         }
     }
     for st in all.into_iter().filter(|x| !x.is_empty()) {

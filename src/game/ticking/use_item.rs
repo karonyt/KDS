@@ -76,18 +76,35 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
                 Some(_) => false,
                 None if light_portal(&mut tk, side(pos, face)) => true,
                 None => {
+                    // 火が残れない所（支えも燃える物も無い）でも、空いていれば使ったことになる（BDS: 音と道具の傷みだけ）
                     let to = side(pos, face);
                     let before = tk.get(to);
                     super::nature::start_fire(&mut tk, to);
-                    tk.get(to) != before
+                    tk.get(to) != before || before == tk.air()
                 }
             };
             if done {
-                // 火打石の音は BDS では ignite（位置はブロックの角）
+                // BDS 1.26.70.3: 火打石の音は ignite。ろうそく・焚き火に点けたときはそのブロックの角、火を置いたときは火の中心。
+                // TNT は導火線の音（LevelEvent 1005。tnt.rs）だけ。ファイヤーチャージは LevelEvent 1008（data 78642・火を置いた所の角）
+                let at = if lit.is_none() { side(pos, face) } else { pos };
+                let corner = [at[0] as f32, at[1] as f32, at[2] as f32];
                 if item == "fire_charge" {
-                    tk.sound("mob.ghast.fireball", pos);
+                    // 1008 はいつも当てた面の先の角。ろうそく・焚き火に点けたときは ignite（そのブロックの角）も鳴る
+                    let to = side(pos, face);
+                    tk.send_near(pos, crate::proto::packets::level_event(1008, [to[0] as f32, to[1] as f32, to[2] as f32], 78642));
+                    if lit.is_some() && n != "tnt" {
+                        tk.send_near(pos, crate::game::blocks::sound_at("ignite", corner, -1));
+                    }
+                } else if n == "tnt" {
+                } else if lit.is_none() {
+                    tk.send_near(pos, crate::game::blocks::sound_at("ignite", [corner[0] + 0.5, corner[1] + 0.5, corner[2] + 0.5], -1));
                 } else {
-                    tk.send_near(pos, crate::game::blocks::sound_at("ignite", [pos[0] as f32, pos[1] as f32, pos[2] as f32], -1));
+                    tk.send_near(pos, crate::game::blocks::sound_at("ignite", corner, -1));
+                }
+                // 焚き火に点けると、ブロックエンティティが送り直される（BDS）
+                if n == "campfire" || n == "soul_campfire" {
+                    let be = campfire_be(&tk, pos);
+                    tk.send_near(pos, crate::game::blocks::block_actor_data(pos, &be));
                 }
             }
             done
@@ -359,4 +376,20 @@ fn fill_end_frame(tk: &mut Tk, p: [i32; 3]) -> bool {
         }
     }
     true
+}
+
+/// 焚き火のブロックエンティティ（送る形。無ければ空の枠 4 つ）
+pub(super) fn campfire_be(tk: &Tk, p: [i32; 3]) -> crate::proto::nbt::Compound {
+    use crate::proto::nbt::Value;
+    let mut be = tk.w.block_entity(p, &tk.sh.blocks, tk.sh.fallback_block).filter(|b| b.str("id") == Some("Campfire")).unwrap_or_default();
+    be.insert("id", Value::String("Campfire".into()));
+    for i in 1..=4 {
+        if be.get(&format!("ItemTime{i}")).is_none() {
+            be.insert(&format!("ItemTime{i}"), Value::Int(0));
+        }
+    }
+    be.insert("x", Value::Int(p[0]));
+    be.insert("y", Value::Int(p[1]));
+    be.insert("z", Value::Int(p[2]));
+    be
 }
