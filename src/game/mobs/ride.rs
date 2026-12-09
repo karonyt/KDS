@@ -672,7 +672,8 @@ pub fn boat_variant(wood: &str) -> i32 {
 pub fn vehicle_drop(m: &Mob) -> Option<String> {
     let d = m.def();
     match d.vehicle? {
-        // 付きのトロッコはそのまま（BDS と同じ。中身は drop_contents）
+        // 付きのトロッコはそのまま（BDS と同じ。中身は drop_contents）。コマンドブロック付きだけは素のトロッコ（BDS 1.26.70.3。12/10）
+        VehicleKind::Minecart if d.id == "minecraft:command_block_minecart" => Some("minecraft:minecart".into()),
         VehicleKind::Minecart => Some(d.id.clone()),
         VehicleKind::Boat => {
             let woods = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "bamboo", "cherry", "pale_oak"];

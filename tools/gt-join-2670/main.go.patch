@@ -1,6 +1,14 @@
 --- tools/gt-join/main.go
 +++ gt-join-2670/main.go
-@@ -373,6 +373,10 @@
+@@ -3,6 +3,7 @@
+ package main
+ 
+ import (
++	"sort"
+ 	"bytes"
+ 	"context"
+ 	"fmt"
+@@ -373,6 +374,10 @@
  	if mode == "standcap" {
  		standCapture(conn, gd, cmd)
  	}
@@ -11,7 +19,7 @@
  	// 選ぶ（ピック）の試験（pick.go）
  	if mode == "pick" {
  		go pickTest(conn, gd, cmd)
-@@ -466,7 +470,7 @@
+@@ -466,7 +471,7 @@
  	}
  	// コマンドの出力を集める（cmdcap.go）
  	if mode == "cmdcap" {
@@ -20,7 +28,7 @@
  	}
  	if mode == "evwatch" {
  		evWatch(conn, gd, name)
-@@ -843,6 +847,7 @@
+@@ -843,6 +848,7 @@
  	stackIDs := map[byte]int32{}
  	// 持ち物の場所 → サーバーが送ってきた物（KARO_HIT_SLOT）
  	slotItems := map[byte]protocol.ItemInstance{}
@@ -28,7 +36,7 @@
  	uiIDs := map[[2]byte]int32{} // 作業ブロックの場所（入れ物・場所）→ 番号
  	slotInfo := func(c byte, slot byte) protocol.StackRequestSlotInfo {
  		smu.Lock()
-@@ -1177,6 +1182,8 @@
+@@ -1177,6 +1183,8 @@
  			if v := os.Getenv("KARO_CMD_GAP"); v != "" {
  				gap, _ = strconv.Atoi(v)
  			}
@@ -37,7 +45,7 @@
  			for i, line := range strings.Split(os.Getenv("KARO_CMDS"), "|") {
  				// 「#mark」: ここから数え直す（受け取ったパケットの数と量。送らない）
  				if line == "#mark" {
-@@ -1184,6 +1191,110 @@
+@@ -1184,6 +1192,110 @@
  					fmt.Printf("[%s] ここから数える\n", name)
  					continue
  				}
@@ -148,7 +156,7 @@
  				fmt.Printf("[%s] > %s\n", name, line)
  				_ = conn.WritePacket(&packet.CommandRequest{CommandLine: line, CommandOrigin: protocol.CommandOrigin{Origin: protocol.CommandOriginPlayer, RequestID: strconv.Itoa(i)}, Version: "latest"})
  				time.Sleep(time.Duration(gap) * time.Millisecond)
-@@ -1351,7 +1462,11 @@
+@@ -1351,7 +1463,11 @@
  				fmt.Printf("[%s] かまど 窓=%d %d=%d\n", name, p.WindowID, p.Key, p.Value)
  			}
  		case *packet.LevelSoundEvent:
@@ -161,7 +169,7 @@
  		case *packet.BlockActorData:
  			if mode == "cb" {
  				fmt.Printf("[%s] ブロックエンティティ %v %s\n", name, p.Position, nbtTypes(p.NBTData))
-@@ -1401,6 +1516,9 @@
+@@ -1401,6 +1517,9 @@
  			}
  			mmu.Unlock()
  		case *packet.SetActorData:
@@ -171,7 +179,7 @@
  			if mode == "mob" {
  				fmt.Printf("[%s] 状態 rid=%d flags=%v property=%v %v\n", name, p.EntityRuntimeID, p.EntityMetadata[0], p.EntityProperties.IntegerProperties, p.EntityProperties.FloatProperties)
  			}
-@@ -1416,14 +1534,34 @@
+@@ -1416,14 +1535,34 @@
  				fmt.Printf("[%s] 手に持つ rid=%d id=%d\n", name, p.EntityRuntimeID, p.NewItem.Stack.NetworkID)
  			}
  		case *packet.LevelEvent:
@@ -208,7 +216,7 @@
  			for _, a := range p.Attributes {
  				switch a.Name {
  				case "minecraft:health":
-@@ -1444,7 +1582,7 @@
+@@ -1444,7 +1583,7 @@
  			}
  			cmu.Unlock()
  		case *packet.MobEffect:
@@ -217,7 +225,7 @@
  		case *packet.SetActorMotion:
  			fmt.Printf("[%s] ノックバック rid=%d %v\n", name, p.EntityRuntimeID, p.Velocity)
  		case *packet.Animate:
-@@ -1457,6 +1595,10 @@
+@@ -1457,10 +1596,27 @@
  			if !strings.Contains(p.EntityType, "zombie") {
  				fmt.Printf("[%s] 出た %s rid=%d\n", name, p.EntityType, p.EntityRuntimeID)
  			}
@@ -228,7 +236,24 @@
  			mmu.Lock()
  			mobs[p.EntityRuntimeID] = &mobInfo{ty: p.EntityType, pos: p.Position}
  			mmu.Unlock()
-@@ -1472,7 +1614,7 @@
+ 			fmt.Printf("[%s] エンティティ %s rid=%d %.1f %.1f %.1f 属性 %v\n", name, p.EntityType, p.EntityRuntimeID, p.Position[0], p.Position[1], p.Position[2], p.Attributes)
++			if os.Getenv("KARO_SHOW_META") != "" { // 全モブの見た目の値（BDS との突き合わせ用。tools/use-cmp/mobmeta.py）
++				keys := make([]int, 0, len(p.EntityMetadata))
++				for k := range p.EntityMetadata {
++					keys = append(keys, int(k))
++				}
++				sort.Ints(keys)
++				fmt.Printf("[%s] メタ %s %.0f %.0f %.0f :", name, p.EntityType, p.Position[0], p.Position[1], p.Position[2])
++				for _, k := range keys {
++					fmt.Printf(" %d=%v", k, p.EntityMetadata[uint32(k)])
++				}
++				fmt.Printf(" 型: 3=%T 43=%T 82=%T 122=%T 36=%T", p.EntityMetadata[3], p.EntityMetadata[43], p.EntityMetadata[82], p.EntityMetadata[122], p.EntityMetadata[36])
++				fmt.Printf("\n")
++			}
+ 			if strings.Contains(p.EntityType, ":") && !strings.HasPrefix(p.EntityType, "minecraft:") {
+ 				// 独自モブ: property と見た目の値（variant 2・scale 38・mark_variant 43・幅 53・高さ 54・skin_id 104・当たりの箱 118）
+ 				fmt.Printf("[%s] 独自モブ %s property int=%v float=%v variant=%v scale=%v mark=%v 幅=%v 高さ=%v skin=%v 箱=%v flags=%v\n", name, p.EntityType,
+@@ -1472,7 +1628,7 @@
  		case *packet.Respawn:
  			fmt.Printf("[%s] リスポーン state=%d %v\n", name, p.State, p.Position)
  		case *packet.AddItemActor:
@@ -237,7 +262,7 @@
  		case *packet.TakeItemActor:
  			fmt.Printf("[%s] 拾った: 物=%d 人=%d\n", name, p.ItemEntityRuntimeID, p.TakerEntityRuntimeID)
  		case *packet.InventorySlot:
-@@ -1523,6 +1665,32 @@
+@@ -1523,6 +1679,32 @@
  				fmt.Printf("[%s] 一覧: action=%d %s skin=%dx%d\n", name, e.ActionType, e.Username, e.Skin.SkinImageWidth, e.Skin.SkinImageHeight)
  			}
  		}
@@ -270,7 +295,7 @@
  		if lc, ok := pk.(*packet.LevelChunk); ok && counts["*packet.LevelChunk"] == 1 {
  			fmt.Printf("最初のチャンク %v sub=%d %dB\n", lc.Position, lc.SubChunkCount, len(lc.RawPayload))
  		}
-@@ -1557,3 +1725,11 @@
+@@ -1557,3 +1739,11 @@
  	_ = conn.WritePacket(&packet.ServerBoundLoadingScreen{Type: packet.LoadingScreenTypeStart})
  	_ = conn.WritePacket(&packet.ServerBoundLoadingScreen{Type: packet.LoadingScreenTypeEnd})
  }

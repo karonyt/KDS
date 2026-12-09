@@ -105,6 +105,13 @@ pub fn armored(m: &Mob) -> bool {
 
 /// 体力の最大（ウィザーは難しさで変わる。ほかは def）。mod.rs の AddActor からも
 pub fn max_hp(m: &Mob) -> f32 {
+    if m.max_health > 0.0 {
+        return m.max_health;
+    }
+    // 小さい硫黄キューブは 4（BDS は出たときから最大 4）
+    if let Some(x) = super::more::max_health(m) {
+        return x;
+    }
     heads(m).map(|h| h.max).filter(|x| *x > 0.0).unwrap_or(m.def().health)
 }
 

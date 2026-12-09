@@ -533,7 +533,7 @@ fn fox_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessio
             if k >= 40 {
                 mb.ai.x.t2 = 0;
                 mb.equipment = None;
-                mb.health = (mb.health + 2.0).min(mb.def().health);
+                mb.health = (mb.health + 2.0).min(mb.max_hp());
                 set_flag(mb, F_EATING, false);
                 send_to(out, &mb.viewers, &crate::game::inventory::mob_equipment(rid, &None, 0, 0, &shared.tables));
             }

@@ -249,6 +249,8 @@ pub struct Mob {
     pub chested: bool,
     /// 馬の跳ぶ力（0.4〜1.0。BDS の minecraft:horse.jump_strength）と、跳ぶのをためている tick
     pub jump_strength: f32,
+    /// その個体の体力の最大（0 = 定義の値。馬の仲間は 15〜30 で個体ごと・小さい硫黄キューブは 4）
+    pub max_health: f32,
     /// スクリプトが決めた移動の速さ（EntityMovementComponent.setCurrentValue。None は表の値 d.speed）
     pub move_speed: Option<f32>,
     pub jump_hold: u16,
@@ -276,6 +278,8 @@ pub struct Mob {
     pub door_break: u8,
     /// 村人の種類（MarkVariant。0 平原・1 砂漠・2 ジャングル・3 サバンナ・4 雪・5 沼・6 タイガ。湧いた所のバイオームで決める）
     pub mark: i32,
+    /// 2 つめの色（熱帯魚の模様の色。metadata 82・保存は Color2）
+    pub color2: i32,
     /// 絵画・首ひもの結び目（hanging.rs）
     pub hang: Option<Box<hanging::Hang>>,
     /// つないでいる結び目（runtime id）と、読み直した保存の LeasherID（結び目が出るのを待つ）
@@ -413,6 +417,10 @@ pub fn dbg() -> bool {
 // ---- パケット ----
 
 impl Mob {
+    /// 体力の最大（個体ごとの値があればそれ。ウィザーは難しさで変わる。ほかは定義の値）
+    pub fn max_hp(&self) -> f32 {
+        wither::max_hp(self)
+    }
     pub fn def(&self) -> &'static MobDef {
         self.stats
     }
@@ -430,10 +438,14 @@ impl Mob {
     fn flags(&self) -> i64 {
         let d = self.def();
         let mut f: i64 = (1 << 35) | ((d.collide as i64) << 48) | ((d.gravity as i64) << 49); // 息をしている・当たり判定・重力
+        // BDS 1.26.70.3 と同じ印（12/10 tools/use-cmp/mobmeta.py）: 火が効かない 50・乗り物は積み重なる 37（上に立てる）
+        if d.fire_immune {
+            f |= 1 << 50;
+        }
+        if d.vehicle.is_some() && d.id != "minecraft:command_block_minecart" {
+            f |= 1 << 37;
+        }
         if d.custom.is_some() {
-            if d.fire_immune {
-                f |= 1 << 50;
-            }
             if d.climbs {
                 f |= 1 << 19;
             }
@@ -475,7 +487,8 @@ impl Mob {
         if self.saddled {
             f |= 1 << 8;
         }
-        if self.is_baby() && d.special != newmob::Special::Tadpole {
+        // オタマジャクシも子供の印が付く（BDS。大きさは変えない = life.rs の scale）
+        if self.is_baby() {
             f |= 1 << 11;
         }
         if self.tamed {
@@ -522,6 +535,8 @@ impl Mob {
             + has_flags2 as u32
             + bed.is_some() as u32
             + (!custom && self.mark != 0) as u32
+            + (self.color2 != 0) as u32
+            + (d.id == "minecraft:goat") as u32
             + (self.def().brain == Brain::Enderman) as u32
             + if wb.is_some() { 5 } else { 0 }
             + beam.is_some() as u32
@@ -566,7 +581,8 @@ impl Mob {
         }
         let k = self.scale();
         ty(w, 38, 3);
-        w.f32(k * d.scale);
+        // バニラのモブ: 大人は定義の大きさ（ネコ 0.8・ウサギ 0.6・ウィザースケルトン 1.2）・子供は子供の大きさ（そのままの値）
+        w.f32(if custom || !self.is_baby() { k * d.scale } else { k });
         ty(w, 42, 1);
         w.i16(300);
         ty(w, 53, 3);
@@ -578,9 +594,18 @@ impl Mob {
             w.vari32(if self.ai.fuse >= 0 { (fuse * 20.0) as i32 - self.ai.fuse } else { (fuse * 20.0) as i32 });
         }
         if !custom && self.mark != 0 {
-            // 村人の種類（バイオームの服）
+            // 村人の種類（バイオームの服）・馬の模様・熱帯魚の柄
             ty(w, 43, 2);
             w.vari32(self.mark);
+        }
+        if self.color2 != 0 {
+            ty(w, 82, 0);
+            w.u8(self.color2 as u8);
+        }
+        if d.id == "minecraft:goat" {
+            // 角の数（BDS は大人 2。送らないとクライアントは角なしで描く）
+            ty(w, 122, 2);
+            w.vari32(if self.is_baby() { 0 } else { 2 });
         }
         if custom {
             // 見た目を選ぶ値（variant は上の 2 = self.variant。custom::refresh が表の値を入れる）
@@ -855,6 +880,35 @@ impl Mobs {
         // 村人は出来事で職業を決める（/summon は職業つき・村で湧くのは無職。villager.rs）
         let variant = villager::initial_variant(d, event, &mut self.rng);
         let jump_strength = ride::initial_jump_strength(d, &mut self.rng);
+        // 見た目: 定義の決まった値（ハスク 2・シュルカー 16…）と、湧いたときに乱数で決まる値（馬の色と模様・熱帯魚・ラマ）
+        let vanilla = d.custom.is_none();
+        // 湧いたときの子供（定義の確率。飼う動物・ゾンビの仲間・村人・新しいモブはそれぞれの所で決める）
+        let baby0 = match (&d.baby, event) {
+            (Some(b), Some(ev)) if generic_baby(d) && ev.ends_with("entity_spawned") && self.rng.f32() < d.baby_spawn => b.duration * 20,
+            _ => 0,
+        };
+        let mut variant = if variant == 0 && vanilla { d.variant } else { variant };
+        let (mut mark0, mut color0, mut color2) = (if vanilla { d.mark_variant } else { 0 }, d.color.unwrap_or(0), 0);
+        if event.is_some_and(|e| e.ends_with("entity_spawned")) {
+            for set in &d.spawn_random {
+                let total: f32 = set.iter().map(|o| o.w.max(0.0)).sum();
+                let mut r = self.rng.f32() * total;
+                for o in set {
+                    r -= o.w.max(0.0);
+                    if r < 0.0 {
+                        variant = o.variant.unwrap_or(variant);
+                        mark0 = o.mark.unwrap_or(mark0);
+                        color0 = o.color.unwrap_or(color0);
+                        color2 = o.color2.unwrap_or(color2);
+                        break;
+                    }
+                }
+            }
+        }
+        let max_health = match d.health_range {
+            Some((lo, hi)) if hi >= lo => lo + self.rng.below((hi - lo) as i32 + 1) as f32,
+            _ => 0.0,
+        };
         let m = Mob {
             rid,
             def,
@@ -864,7 +918,8 @@ impl Mobs {
             yaw,
             pitch: 0.0,
             head_yaw: yaw,
-            health: d.init_health,
+            health: if max_health > 0.0 { max_health } else { d.init_health },
+            max_health,
             on_ground: false,
             fire_ticks: 0,
             age: 0,
@@ -872,7 +927,7 @@ impl Mobs {
             cave: false,
             name: None,
             sheared: false,
-            color: d.color.unwrap_or(0),
+            color: color0,
             equipment,
             ai,
             immune_until: 0,
@@ -899,7 +954,7 @@ impl Mobs {
             timer_at: None,
             bpx: None,
             dim: crate::game::dim::current(),
-            baby_ticks: 0,
+            baby_ticks: baby0,
             love: 0,
             breed_cd: 0,
             love_cause: None,
@@ -928,7 +983,7 @@ impl Mobs {
             inv: None,
             chested: false,
             jump_strength,
-            move_speed: None,
+            move_speed: d.speed_range.map(|(lo, hi)| lo + self.rng.f32() * (hi - lo)),
             jump_hold: 0,
             job_site: None,
             cured: 0,
@@ -942,7 +997,8 @@ impl Mobs {
             captain: false,
             carried: None,
             door_break: 0,
-            mark: 0,
+            mark: mark0,
+            color2,
             hang: None,
             knot: None,
             knot_wait: None,
@@ -1083,6 +1139,9 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
     if m.mark != 0 {
         c.insert("MarkVariant", Value::Int(m.mark));
     }
+    if m.color2 != 0 {
+        c.insert("Color2", Value::Byte(m.color2 as i8));
+    }
     if let Some(sh) = shared {
         armor_stand::save(m, &mut c, &sh.tables, &sh.blocks);
         gear::save(m, &mut c, &sh.tables, &sh.blocks);
@@ -1147,9 +1206,9 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
     }
     let mut hp = Compound::default();
     hp.insert("Name", Value::String("minecraft:health".into()));
-    hp.insert("Base", Value::Float(d.health));
+    hp.insert("Base", Value::Float(m.max_hp()));
     hp.insert("Current", Value::Float(m.health));
-    hp.insert("Max", Value::Float(d.health));
+    hp.insert("Max", Value::Float(m.max_hp()));
     let mut attrs = vec![Value::Compound(hp)];
     if m.jump_strength > 0.0 {
         let mut j = Compound::default();
@@ -1159,9 +1218,28 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
         j.insert("Max", Value::Float(2.0));
         attrs.push(Value::Compound(j));
     }
+    if let (Some(v), true) = (m.move_speed, d.speed_range.is_some()) {
+        let mut j = Compound::default();
+        j.insert("Name", Value::String("minecraft:movement".into()));
+        j.insert("Base", Value::Float(v));
+        j.insert("Current", Value::Float(v));
+        j.insert("Max", Value::Float(f32::MAX));
+        attrs.push(Value::Compound(j));
+    }
     c.insert("Attributes", Value::List(10, attrs));
     merge_extra(m, &mut c);
     c
+}
+
+/// 湧いたときに子供になるかを、定義の確率（baby_spawn）で決めるモブか
+pub(crate) fn generic_baby(d: &MobDef) -> bool {
+    // ピグリン・ゾンビ村人の子供は育たない（ageable ではない）ので、ここでは決めない
+    d.custom.is_none()
+        && d.baby_spawn > 0.0
+        && d.special == newmob::Special::None
+        && !more::zombie_family(&d.id)
+        && d.professions.is_empty()
+        && !matches!(d.id.as_str(), "minecraft:piglin" | "minecraft:zombie_villager")
 }
 
 /// karo が書く（書かないことに意味がある）欄。これ以外の読んだ欄は bds_extra に取っておく
@@ -1331,10 +1409,25 @@ impl Mobs {
                             if let Some(h) = cur(a) {
                                 m.health = h.max(1.0);
                             }
+                            // 個体ごとの最大（馬の仲間）: 保存した Max（無ければ Base）を範囲に収めて使う
+                            if let Some((lo, hi)) = m.def().health_range {
+                                let max = match (a.get("Max"), a.get("Base")) {
+                                    (Some(Value::Float(x)), _) | (None, Some(Value::Float(x))) => *x,
+                                    _ => m.max_health,
+                                };
+                                m.max_health = max.clamp(lo, hi);
+                                m.health = m.health.min(m.max_health);
+                            }
                         }
                         if a.str("Name") == Some("minecraft:horse.jump_strength") {
                             if let Some(h) = cur(a) {
                                 m.jump_strength = h;
+                            }
+                        }
+                        // 個体ごとの速さ（馬）: Base（薬などの効き目を除いた値）
+                        if a.str("Name") == Some("minecraft:movement") {
+                            if let (Some((lo, hi)), Some(Value::Float(b))) = (m.def().speed_range, a.get("Base")) {
+                                m.move_speed = Some(b.clamp(lo, hi));
                             }
                         }
                     }
@@ -1365,6 +1458,14 @@ impl Mobs {
             }
             if villager::has_mark(m.def()) {
                 m.mark = c.int("MarkVariant").unwrap_or(0) as i32;
+            } else if m.def().custom.is_none() {
+                // 馬・熱帯魚の模様と 2 つめの色（無ければ定義の値のまま）
+                if let Some(v) = c.int("MarkVariant") {
+                    m.mark = v as i32;
+                }
+                if let Some(Value::Byte(v)) = c.get("Color2") {
+                    m.color2 = *v as i32;
+                }
             }
             if slime::is_slime(m) {
                 slime::apply(m, false);
@@ -1517,7 +1618,7 @@ impl Mob {
             if heal {
                 let h = crate::script::events::healing(|| crate::script::events::mdesc(self), (4 << amplifier.clamp(0, 8)) as f32, "Heal");
                 let old = self.health;
-                self.health = (self.health + h).min(d.health);
+                self.health = (self.health + h).min(self.max_hp());
                 crate::script::events::healed(|| crate::script::events::mdesc(self), old, self.health, "Heal");
             } else {
                 let dmg = (6 << amplifier.clamp(0, 8)) as f32;
@@ -2512,7 +2613,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             if ap.heal > 0.0 && mob.health > 0.0 {
                 let h = crate::script::events::healing(|| crate::script::events::mdesc(mob), ap.heal, "Regeneration");
                 let old = mob.health;
-                mob.health = (mob.health + h).min(d.health);
+                mob.health = (mob.health + h).min(mob.max_hp());
                 crate::script::events::healed(|| crate::script::events::mdesc(mob), old, mob.health, "Regeneration");
             }
             for (dmg, _, keep_one) in ap.hurt {
@@ -3635,4 +3736,23 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
 fn chunk_ready(shared: &Shared, cx: i32, cz: i32) -> bool {
     let Some(w) = shared.world() else { return true };
     w.has_chunk(crate::world::bedrock::ChunkPos { x: cx, z: cz, dim: crate::game::dim::current() }, &shared.blocks, shared.fallback_block)
+}
+
+
+#[cfg(test)]
+mod generic_baby_tests {
+    /// 定義の確率で子供になるモブ（コードで決めているモブが入っていないこと）
+    #[test]
+    fn who_gets_the_generic_baby_roll() {
+        let t = super::tables();
+        let mut ids: Vec<&str> = t.defs.iter().filter(|d| super::generic_baby(d) && d.baby.is_some()).map(|d| d.id.trim_start_matches("minecraft:")).collect();
+        ids.sort();
+        eprintln!("定義の確率で子供になる: {ids:?}");
+        for must in ["cow", "pig", "sheep", "chicken", "horse", "donkey", "llama"] {
+            assert!(ids.contains(&must), "{must} が入っていない: {ids:?}");
+        }
+        for not in ["wolf", "cat", "ocelot", "zombie", "husk", "villager_v2", "rabbit"] {
+            assert!(!ids.contains(&not), "{not} が入っている");
+        }
+    }
 }
