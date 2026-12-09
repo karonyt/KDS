@@ -97,6 +97,82 @@ def walk(e, events, groups, depth):
     return out
 
 
+LOOK = (("minecraft:variant", "variant"), ("minecraft:mark_variant", "mark_variant"), ("minecraft:color", "color"), ("minecraft:color2", "color2"))
+
+
+def look_of(names, groups):
+    out = {}
+    for g in names:
+        for k, name in LOOK:
+            v = (groups.get(g) or {}).get(k)
+            if isinstance(v, dict) and isinstance(v.get("value"), int):
+                out[name] = v["value"]
+    return out
+
+
+def look_fixed(e, events, groups, depth=0):
+    """湧いたときに必ず足される成分の見た目の値（シュルカーの色 16 など。乱数の分岐の中は look_sets）。"""
+    out = {}
+    if not isinstance(e, dict) or depth > 8:
+        return out
+    if "filters" in e and difficulty_ok(e["filters"]) is not True:
+        return out
+    out.update(look_of(e.get("add", {}).get("component_groups", []), groups))
+    if "trigger" in e:
+        t = e["trigger"]
+        out.update(look_fixed(events.get(t if isinstance(t, str) else t.get("event")), events, groups, depth + 1))
+    for x in e.get("sequence", []):
+        out.update(look_fixed(x, events, groups, depth + 1))
+    return out
+
+
+def baby_chance(e, depth=0):
+    """湧いたときに子供になる確率（entity_spawned の randomize で、名前に baby の付く成分・出来事を選ぶ重みの割合）。"""
+    if not isinstance(e, dict) or depth > 8:
+        return 0
+    for x in e.get("sequence", []):
+        r = baby_chance(x, depth + 1)
+        if r:
+            return r
+    if "randomize" in e:
+        total = sum(o.get("weight", 1) for o in e["randomize"])
+        baby = sum(o.get("weight", 1) for o in e["randomize"] if any("baby" in g for g in o.get("add", {}).get("component_groups", [])) or "baby" in str(o.get("trigger", "")))
+        if baby and total:
+            return round(baby / total, 4)
+    return 0
+
+
+def look_sets(e, events, groups, depth=0):
+    """湧いたときの randomize のうち、見た目の値を選ぶもの。[[{w, variant?, mark_variant?, color?, color2?}, …], …]（組ごとに 1 つ選ぶ）。"""
+    out = []
+    if not isinstance(e, dict) or depth > 8:
+        return out
+    if "trigger" in e:
+        t = e["trigger"]
+        out += look_sets(events.get(t if isinstance(t, str) else t.get("event")), events, groups, depth + 1)
+    for x in e.get("sequence", []):
+        out += look_sets(x, events, groups, depth + 1)
+    if "randomize" in e:
+        one = []
+        for x in e["randomize"]:
+            one.append({"w": x.get("weight", 1), **look_of(x.get("add", {}).get("component_groups", []), groups)})
+            # 分岐の先の randomize（ラマは大人・子供の先で色を選ぶ）。同じ組は 1 回だけ
+            for s in look_sets({k: v for k, v in x.items() if k in ("trigger", "sequence")}, events, groups, depth + 1):
+                if s not in out:
+                    out.append(s)
+        looks = [{k: v for k, v in o.items() if k != "w"} for o in one]
+        if any(looks) and any(l != looks[0] for l in looks):
+            out.append(one)
+    return out
+
+
+# BDS 1.26.70.3 が送る種類（定義に書かれていない。tools/use-cmp/mobmeta.py で測った）
+FIXED_VARIANT = {"minecraft:stray": 2, "minecraft:bogged": 3, "minecraft:parched": 4, "minecraft:wither_skeleton": 1}
+# 種類をコードで決めているモブ（職業・大きさ・バイオーム・武器）
+LOOK_IN_CODE = {"minecraft:villager", "minecraft:villager_v2", "minecraft:zombie_villager", "minecraft:zombie_villager_v2", "minecraft:slime", "minecraft:magma_cube",
+                "minecraft:sulfur_cube", "minecraft:piglin", "minecraft:rabbit", "minecraft:cat", "minecraft:parrot"}
+
+
 def xp_of(expr):
     """on_death の式 → [最小, 最大]（プレイヤーが倒したとき）。"""
     if not isinstance(expr, str):
@@ -190,6 +266,32 @@ def mob(path):
                 break
     if loot:
         m["loot"] = loot
+    # 見た目: 決まった値（大人の大きさ・種類・模様）と、湧いたときに乱数で決まる値（馬の色と模様・熱帯魚・ラマ・ウーパールーパー）
+    look_base = e.get("components") or {}
+    look_sc = comp(look_base, "minecraft:scale").get("value")
+    if look_sc is None:
+        # 大人の成分の大きさ（ネコ 0.8・ウサギ 0.6）
+        for look_g, look_gc in groups.items():
+            if look_g.endswith("adult") and isinstance(look_gc.get("minecraft:scale"), dict):
+                look_sc = look_gc["minecraft:scale"].get("value")
+    if isinstance(look_sc, (int, float)) and look_sc != 1:
+        m["scale"] = look_sc
+    for look_k, look_name in (("minecraft:variant", "variant"), ("minecraft:mark_variant", "mark_variant")):
+        look_v = comp(look_base, look_k).get("value")
+        if isinstance(look_v, int) and look_v != 0:
+            m[look_name] = look_v
+    for look_name, look_v in look_fixed(events.get("minecraft:entity_spawned"), events, groups).items():
+        if look_v != 0 and look_name not in m:
+            m[look_name] = look_v
+    if ident in FIXED_VARIANT:
+        m["variant"] = FIXED_VARIANT[ident]
+    look_b = baby_chance(events.get("minecraft:entity_spawned"))
+    if look_b:
+        m["baby_spawn"] = look_b
+    if ident not in LOOK_IN_CODE:
+        look_s = look_sets(events.get("minecraft:entity_spawned"), events, groups)
+        if look_s:
+            m["spawn_random"] = look_s
     eq = comp(c, "minecraft:equipment").get("table")
     if eq:
         m["equipment"] = eq

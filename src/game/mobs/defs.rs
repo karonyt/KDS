@@ -87,6 +87,16 @@ pub struct Profession {
     pub name: String,
 }
 
+/// 湧いたときに選ばれる見た目の 1 つ（重みと、決まる値）
+#[derive(Clone, Debug, Default)]
+pub struct LookPick {
+    pub w: f32,
+    pub variant: Option<i32>,
+    pub mark: Option<i32>,
+    pub color: Option<i32>,
+    pub color2: Option<i32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct MobDef {
     pub id: String,
@@ -95,6 +105,8 @@ pub struct MobDef {
     pub families: Vec<String>,
     pub health: f32,
     pub speed: f32,
+    /// 速さが個体ごとに違うモブの範囲（馬 0.1125〜0.3375・ゾンビ馬 0.205〜0.275。BDS は一様）。speed はその真ん中
+    pub speed_range: Option<(f32, f32)>,
     pub width: f32,
     pub height: f32,
     pub attack: f32,
@@ -123,6 +135,10 @@ pub struct MobDef {
     /// (アイテム, 間隔の秒 min・max)
     pub lays: Option<(String, i32, i32)>,
     pub color: Option<i32>,
+    /// 湧いたとき（minecraft:entity_spawned）に乱数で決まる見た目。組ごとに 1 つ選ぶ（馬の色 7 と模様 5・熱帯魚・ラマ・ウーパールーパー）
+    pub spawn_random: Vec<Vec<LookPick>>,
+    /// 湧いたときに子供になる確率（ウシ・ブタ・ヒツジ・ニワトリ 5%・馬の仲間 20%・ラマ 10%…）。コードで決めているモブは使わない
+    pub baby_spawn: f32,
     pub avoid_water: bool,
     pub brain: Brain,
     pub undead: bool,
@@ -149,6 +165,8 @@ pub struct MobDef {
     pub look: bool,
     /// 出てきたときの体力（health の value）
     pub init_health: f32,
+    /// 体力が個体ごとに違うモブの範囲（馬・ロバ・ラバ・ラマは 15〜30。BDS は整数で決める）。health はその上限
+    pub health_range: Option<(f32, f32)>,
     pub hitboxes: Vec<crate::game::addon_entities::HitBox>,
     pub sensors: Vec<crate::game::addon_entities::Sensor>,
     pub on_attack: Option<String>,
@@ -551,8 +569,13 @@ fn def_of(v: &Value) -> MobDef {
     let mut d = MobDef {
         category: s(v, "category").unwrap_or_default(),
         summonable: v.get("summonable").and_then(|x| x.as_bool()).unwrap_or(false),
-        health: f(v, "health", 10.0),
-        speed: f(v, "speed", 0.25),
+        health: v.get("health").and_then(|h| h.get("range_max")).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or_else(|| f(v, "health", 10.0)),
+        health_range: v.get("health").and_then(|h| Some((h.get("range_min")?.as_f64()? as f32, h.get("range_max")?.as_f64()? as f32))),
+        speed: match v.get("speed").and_then(|h| Some((h.get("range_min")?.as_f64()? as f32, h.get("range_max")?.as_f64()? as f32))) {
+            Some((lo, hi)) => (lo + hi) / 2.0,
+            None => f(v, "speed", 0.25),
+        },
+        speed_range: v.get("speed").and_then(|h| Some((h.get("range_min")?.as_f64()? as f32, h.get("range_max")?.as_f64()? as f32))),
         width: f(v, "width", 0.6),
         height: f(v, "height", 1.8),
         attack: f(v, "attack", 0.0),
@@ -586,15 +609,28 @@ fn def_of(v: &Value) -> MobDef {
         collide: true,
         flies: false,
         climbs: has("spider") || has("cavespider"),
-        scale: 1.0,
-        variant: 0,
-        mark_variant: 0,
+        scale: f(v, "scale", 1.0),
+        baby_spawn: f(v, "baby_spawn", 0.0),
+        variant: f(v, "variant", 0.0) as i32,
+        mark_variant: f(v, "mark_variant", 0.0) as i32,
+        spawn_random: v
+            .get("spawn_random")
+            .and_then(|x| x.as_array())
+            .map(|sets| {
+                sets.iter()
+                    .map(|set| {
+                        let int = |o: &Value, k: &str| o.get(k).and_then(|x| x.as_i64()).map(|x| x as i32);
+                        set.as_array().into_iter().flatten().map(|o| LookPick { w: f(o, "w", 1.0), variant: int(o, "variant"), mark: int(o, "mark_variant"), color: int(o, "color"), color2: int(o, "color2") }).collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         skin_id: 0,
         melee_cd: 20,
         retaliate: false,
         must_see: true,
         look: false,
-        init_health: f(v, "health", 10.0),
+        init_health: v.get("health").and_then(|h| h.get("range_max")).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or_else(|| f(v, "health", 10.0)),
         hitboxes: vec![],
         sensors: vec![],
         on_attack: None,

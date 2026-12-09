@@ -251,7 +251,7 @@ fn on_tamed(m: &mut Mob) {
         Special::Wolf | Special::Cat => {
             m.color = 14; // on_tame_collar_color / cat_tame の color 14（赤）
             apply_tamed(m);
-            m.health = m.def().health;
+            m.health = m.max_hp();
         }
         Special::Ocelot => {}
         _ => {}
@@ -285,7 +285,7 @@ pub fn load(m: &mut Mob, c: &Compound) {
     }
     let h = m.health;
     apply_tamed(m);
-    m.health = h.min(m.def().health);
+    m.health = h.min(m.max_hp());
     super::critters::load(m, c);
     sync_flags(m);
 }
@@ -437,7 +437,7 @@ pub fn born(m: &mut Mobs, child: u64, a: u64, b: u64) {
         on_tamed(c);
         // combine_parent_colors: 首輪は親のどちらか
         c.color = if c.rid % 2 == 0 { ca } else { cb };
-        c.health = c.def().health;
+        c.health = c.max_hp();
     }
     if sp == Special::Ocelot {
         c.ai.x.flag = true; // entity_born は ocelot_trusting
@@ -541,8 +541,7 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
     // 体力（オオカミの尻尾の高さ。BDS は飼う動物の体力が変わると UpdateAttributes を送る）
     if mb.ai.x.st != ST_SHOULDER && (mb.health - mb.ai.x.hp_sent).abs() > 0.01 {
         mb.ai.x.hp_sent = mb.health;
-        let d = mb.def();
-        let p = pk::update_attributes(rid, &[pk::Attr { name: "minecraft:health", min: 0.0, max: d.health, value: mb.health.max(0.0), default: d.health }], 0);
+        let p = pk::update_attributes(rid, &[pk::Attr { name: "minecraft:health", min: 0.0, max: mb.max_hp(), value: mb.health.max(0.0), default: mb.max_hp() }], 0);
         send_to(out, &mb.viewers, &p);
     }
     // 鎧が変わった
@@ -1196,8 +1195,8 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     }
     // 回復（healable。満タンでなければ）
     if let Some(h) = heal_amount(sp, &item) {
-        if m.health < m.def().health {
-            m.health = (m.health + h).min(m.def().health);
+        if m.health < m.max_hp() {
+            m.health = (m.health + h).min(m.max_hp());
             send_to(out, &m.viewers, &pk::actor_event(target, 57, held.as_ref().map(|h| (h.id as i32) << 16 | h.meta as i32).unwrap_or(0)));
             use_one(sessions, id);
             return true;
@@ -1217,7 +1216,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     }
     // 繁殖の物は life.rs へ（満タンのときだけ: require_full_health）
     if m.def().breed.as_ref().is_some_and(|b| b.items.iter().any(|i| *i == item)) {
-        return m.health < m.def().health;
+        return m.health < m.max_hp();
     }
     // 座る・立つ（sittable）
     if sneaking && !item.is_empty() {
