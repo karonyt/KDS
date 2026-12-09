@@ -170,17 +170,8 @@ impl BiomeList {
     /// column と同じ。ただし結果は項目の番号で、同点のときは TIE を立てる
     pub fn column_leaves(&self, climate: [i64; 5], depths: &[i64], out: &mut Vec<u32>, scratch: &mut Vec<(i64, u32, u32)>) {
         let groups = &self.depth_groups;
-        scratch.clear();
-        scratch.resize(groups.len(), (i64::MAX, 0, 0));
-        for (i, e) in self.entries.iter().enumerate() {
-            let part = d2(e.r[0], climate[0]) + d2(e.r[1], climate[1]) + d2(e.r[2], climate[2]) + d2(e.r[3], climate[3]) + d2(e.r[5], climate[4]) + e.offset * e.offset;
-            let g = &mut scratch[self.group_of[i] as usize];
-            if part < g.0 {
-                *g = (part, i as u32, 1);
-            } else if part == g.0 {
-                g.2 += 1;
-            }
-        }
+        // 深さ以外の近さは索引で（全部の項目を見るのと同じ結果: biome.rs の Idx）
+        self.group_best(&climate, scratch);
         out.clear();
         for &d in depths {
             let mut best = i64::MAX;
@@ -207,7 +198,13 @@ impl BiomeList {
     /// 同点の所で Java が返す項目: 前の結果が同じ近さならそれ、でなければ木の順の早いもの
     pub fn resolve_tie(&self, climate: [i64; 5], depth: i64, last: Option<u32>) -> u32 {
         let dist = |e: &Entry| d2(e.r[0], climate[0]) + d2(e.r[1], climate[1]) + d2(e.r[2], climate[2]) + d2(e.r[3], climate[3]) + d2(e.r[4], depth) + d2(e.r[5], climate[4]) + e.offset * e.offset;
-        let best = self.entries.iter().map(dist).min().unwrap();
+        // いちばん近い近さは索引から（深さの範囲ごとの「深さ以外の近さ」+ 深さの近さ、の小さいもの。全部を見るのと同じ値）
+        let best = {
+            let mut gb = vec![];
+            self.group_best(&climate, &mut gb);
+            gb.iter().zip(&self.depth_groups).filter(|(g, _)| g.0 != i64::MAX).map(|(g, r)| g.0 + d2(*r, depth)).min().unwrap()
+        };
+        debug_assert_eq!(best, self.entries.iter().map(dist).min().unwrap());
         if let Some(l) = last {
             if dist(&self.entries[l as usize]) == best {
                 return l;
