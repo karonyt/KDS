@@ -101,8 +101,14 @@ fn fiddle_of(seed: i64, x: i32, y: i32, z: i32) -> [f64; 3] {
 /// 角の揺らしの控え（スレッドごと・場所で決まる 1 か所に置くだけ）。地表の規則は同じ柱を下から上へたどるので、
 /// 同じ角を何度も引く。毎回計算すると地形生成の 14% をここで使っていた（12/9 に採った）
 const FIDDLE_SLOTS: usize = 8192;
+struct Fiddles {
+    tab: Vec<(bool, i64, [i32; 3], [f64; 3])>,
+    /// 直前に引いたマス（種・4 ブロックごとの格子の位置）と、その 8 つの角の揺らし
+    last_key: Option<(i64, [i32; 3])>,
+    last: [[f64; 3]; 8],
+}
 thread_local! {
-    static FIDDLES: std::cell::RefCell<Vec<(bool, i64, [i32; 3], [f64; 3])>> = std::cell::RefCell::new(vec![(false, 0, [0; 3], [0.0; 3]); FIDDLE_SLOTS]);
+    static FIDDLES: std::cell::RefCell<Fiddles> = std::cell::RefCell::new(Fiddles { tab: vec![(false, 0, [0; 3], [0.0; 3]); FIDDLE_SLOTS], last_key: None, last: [[0.0; 3]; 8] });
 }
 
 #[inline]
@@ -171,11 +177,20 @@ impl Proto {
         let mut min_d = f64::INFINITY;
         FIDDLES.with(|t| {
             let mut t = t.borrow_mut();
+            let t = &mut *t;
+            // 同じ柱を上へたどると 4 回つづけて同じマスに当たる: 8 つの角をまとめて覚えておく
+            let key = (self.zoom_seed, [px, py, pz]);
+            if t.last_key != Some(key) {
+                for i in 0..8 {
+                    let (cx, cy, cz) = (if i & 4 == 0 { px } else { px + 1 }, if i & 2 == 0 { py } else { py + 1 }, if i & 1 == 0 { pz } else { pz + 1 });
+                    t.last[i] = fiddle_cached(&mut t.tab, self.zoom_seed, cx, cy, cz);
+                }
+                t.last_key = Some(key);
+            }
             for i in 0..8 {
                 let (xe, ye, ze) = (i & 4 == 0, i & 2 == 0, i & 1 == 0);
-                let (cx, cy, cz) = (if xe { px } else { px + 1 }, if ye { py } else { py + 1 }, if ze { pz } else { pz + 1 });
                 let (dx, dy, dz) = (if xe { fx } else { fx - 1.0 }, if ye { fy } else { fy - 1.0 }, if ze { fz } else { fz - 1.0 });
-                let [ox, oy, oz] = fiddle_cached(&mut t, self.zoom_seed, cx, cy, cz);
+                let [ox, oy, oz] = t.last[i];
                 // BiomeManager.getFiddledDistance と同じ足し方の順
                 let d = (dz + oz) * (dz + oz) + (dy + oy) * (dy + oy) + (dx + ox) * (dx + ox);
                 if min_d > d {

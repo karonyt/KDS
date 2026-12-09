@@ -161,7 +161,7 @@ impl Features {
             .map(|s| Arc::new(Proto { cx: cx - 1 + s / 3, cz: cz - 1 + s % 3, min_y: self.min_y, height: self.height, blocks: vec![], biomes: vec![biome; 256 * ny], surface_h: [top as i16; 256], qbiomes: vec![], zoom_seed: 0 }))
             .collect();
         let before = blocks.clone();
-        let mut w = Region { ox, oz, min_y, h: h as i32, blocks, protos: &protos, f: self, ow, track: None, bes: vec![], far: Default::default(), ents: vec![] };
+        let mut w = Region { ox, oz, min_y, h: h as i32, tops: super::fresh_tops(blocks.len()), blocks, protos: &protos, f: self, ow, track: None, bes: vec![], far: Default::default(), ents: vec![] };
         let mut r = Wg::from_seed(seed);
         let (x, y, z) = (pos[0], pos[1], pos[2]);
         match pf {
