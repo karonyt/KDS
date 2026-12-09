@@ -314,6 +314,18 @@ fn main() {
                 }
             }
         }
+        "defaults" => {
+            // 全ブロックの「名前 既定の状態の番号」（BDS の setblock の結果と突き合わせる。tools/use-cmp/README.md）
+            let b = karo_server::data::Blocks::load();
+            let mut seen = std::collections::HashSet::new();
+            for s in &b.states {
+                if seen.insert(s.name.clone()) {
+                    if let Some(d) = b.default_of(&s.name) {
+                        println!("{} {}", s.name, d.network_hash);
+                    }
+                }
+            }
+        }
         "blocks" => {
             let b = karo_server::data::Blocks::load();
             for s in &b.states {

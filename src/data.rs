@@ -199,6 +199,17 @@ pub fn state_key(name: &str, states: &Compound) -> String {
 
 /// ブロックの通信用ハッシュ（UseBlockNetworkIDHashes）。状態を名前順にした LittleEndian NBT の FNV-1a 32。
 /// dragonfly server/world/network_block_hash.go と同じ。
+/// 統合版 26.70 で、もとからあるブロックに増えた状態（どれも byte で、既定は 0）。表には tools/build-all/patch-states-2670.py が足す。
+/// 外から来る古い形（dragonfly の性質の表・Java との対応表・古いワールドの状態）に補うときに使う。
+/// BDS 1.26.70.3 に全ブロックを setblock させ、返った番号が表に無かったものを調べた（12/10）。
+pub fn added_state(name: &str) -> Option<&'static str> {
+    match name {
+        "minecraft:unpowered_repeater" | "minecraft:powered_repeater" => Some("locked"),
+        "minecraft:scaffolding" => Some("bottom"),
+        _ => None,
+    }
+}
+
 pub fn network_block_hash(name: &str, states: &Compound) -> u32 {
     if name == "minecraft:unknown" {
         return 0xffff_fffe;

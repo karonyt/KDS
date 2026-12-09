@@ -7,7 +7,7 @@ use super::kind::K;
 use super::{add, Tk, FACES, UNLOADED};
 
 /// 通り抜けて落ちる（空気・液体・置き換えられるもの。dragonfly の replaceableWith）
-fn passable(tk: &mut Tk, p: [i32; 3]) -> bool {
+pub(super) fn passable(tk: &mut Tk, p: [i32; 3]) -> bool {
     if p[1] < crate::world::terrain_gen::y_cur().0 {
         return false;
     }
@@ -41,7 +41,7 @@ pub fn powder(tk: &mut Tk, p: [i32; 3], rid: u32, concrete: u32) {
 }
 
 /// 落とし始める: ブロックを消して、落ちるエンティティ（mobs/falling.rs）にする。金床は当たると痛い（1 ブロック 2・上限 40）。
-fn start(tk: &mut Tk, p: [i32; 3], rid: u32) {
+pub(super) fn start(tk: &mut Tk, p: [i32; 3], rid: u32) {
     if !tk.set(p, tk.air()) {
         return;
     }

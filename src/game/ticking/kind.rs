@@ -44,6 +44,8 @@ pub enum K {
     Bamboo,
     BambooSapling,
     Kelp,
+    /// 足場（安定度・底の板。scaffold.rs）
+    Scaffold,
     Wart,
     Cocoa,
     Berry,
@@ -243,6 +245,7 @@ fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
         "bamboo" => return K::Bamboo,
         "bamboo_sapling" => return K::BambooSapling,
         "kelp" => return K::Kelp,
+        "scaffolding" => return K::Scaffold,
         "nether_wart" => return K::Wart,
         "cocoa" => return K::Cocoa,
         "sweet_berry_bush" => return K::Berry,

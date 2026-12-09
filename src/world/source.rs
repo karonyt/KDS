@@ -238,6 +238,14 @@ fn hash_of_state_nbt(b: &[u8], blocks: &Blocks) -> Option<(u32, String)> {
             if let Some(b) = blocks.resolve_exact(&name, &states, version) {
                 return Some((b.network_hash, b.name.clone()));
             }
+            // 版が上がって状態が増えたブロック（26.70 のリピーターの locked・足場の bottom）: 足りない状態を既定で補う
+            if let Some(k) = crate::data::added_state(&name).filter(|k| states.get(k).is_none()) {
+                let mut s = states.clone();
+                s.insert(k, nbt::Value::Byte(0));
+                if let Some(b) = blocks.find(&name, &s) {
+                    return Some((b.network_hash, b.name.clone()));
+                }
+            }
         }
         return Some((h, name));
     }

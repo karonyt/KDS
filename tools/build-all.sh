@@ -212,6 +212,8 @@ cp "$CACHE/run/capture-work/recipes.json" "$CACHE/run/capture-work/commands.json
 python3 -I "$B/probe-convert.py" "$CACHE/run/bds/bds.log" "$CACHE/run/capture-work" "$V" "$STAGE"
 # dragonfly がまだ知らないブロック: 状態は BDS の一覧から足し、データで定義されたブロックの表は BDS の StartGame から作る
 python3 -I "$B/add-bds-blocks.py" "$CACHE/run/bds/bds.log" "$V/block_states.nbt"
+# 26.70 で既存のブロックに増えた状態（リピーターの locked・足場の bottom）
+python3 -I "$B/patch-states-2670.py" "$V/block_states.nbt"
 "$CACHE/bin/capture-bds" ddblocks "$CACHE/run/capture-work" "$V/data_driven_blocks.nbt" | tail -1
 python3 -I "$B/add-bds-block-props.py" "$V/dragonfly.json" "$V/block_states.nbt" "$V/bp/blocks"
 python3 -I "$HERE/block-alias/make.py" "$STAGE/ad-lines.txt" "$V/block_states.nbt" > "$STAGE/block_alias.json"
