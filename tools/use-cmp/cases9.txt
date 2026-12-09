@@ -1,0 +1,12 @@
+scaf_ground ; setblock {x} 120 0 stone ; scaffolding 8 ; 0 ; 1
+scaf_side ; = ; - ; 1 ; 3
+scaf_side2 ; = ; - ; 1 ; 3
+scaf_side3 ; = ; - ; 2 ; 3
+scaf_top ; setblock {x} 120 0 scaffolding ; scaffolding 4 ; 0 ; 1
+scaf_top2 ; = ; - ; 0 ; 1
+scaf_low_side ; setblock {x} 120 0 scaffolding ; scaffolding 4 ; 0 ; 3
+scaf_low_west ; = ; - ; 0 ; 4
+scaf_wall ; setblock {x} 120 0 stone|setblock {x} 121 0 stone ; scaffolding ; 1 ; 4
+scaf_floor_side ; setblock {x} 120 0 stone ; scaffolding ; 0 ; 4
+scaf_other ; setblock {x} 120 0 scaffolding ; stone ; 0 ; 3
+scaf_other_top ; setblock {x} 120 0 scaffolding ; stone ; 0 ; 1

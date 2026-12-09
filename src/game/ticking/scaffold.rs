@@ -4,6 +4,8 @@
 //! - 下が足場ならその stability、下が固ければ 0、どちらでもなければ横の足場の最小 + 1（上限 7）。
 //! - bottom（26.70 で増えた状態。底の板）: 下が足場でも固いブロックでもないとき 1。
 //! - 確かめ終わると stability_check が 1 になる（BDS は置いた直後 0 → 次の更新で 1。ここでは 1 回で書く）。
+//! - プレイヤーが置くとき（blocks/place.rs）: 置いた瞬間から stability と bottom が入る（stability_check は 0 → あとで 1）。
+//!   足場の上の面に足場を使うと柱のてっぺんに積む。横の面はふつうに隣へ（ふさがっていれば何もしない）。支えの無い所にも置けて、落ちる。
 //! - stability が 7 になったとき: 置いたばかり（stability_check 0）なら落ちるブロックになり、着いた所で 0 に戻る。
 //!   前からあった物（stability_check 1）は壊れてアイテムになる（支えを消すと、遠い順に 7 になって全部壊れる）。
 use super::{add, fall, Tk, HORIZ, UNLOADED};
@@ -56,6 +58,7 @@ pub fn neighbour(tk: &mut Tk, p: [i32; 3], rid: u32, changed: [i32; 3]) {
     if st >= 7 {
         let fresh = !state::get_b(&tk.sh.blocks, rid, "stability_check");
         if fresh && fall::passable(tk, add(p, [0, -1, 0])) {
+            // 着いた所でも 7・底の板なしのまま置かれ、すぐ確かめ直して 0 になる（BDS は 7 → 0（check 0）→ check 1 の 3 段）
             let r = state::set(&tk.sh.blocks, rid, &[("stability", V::I(7)), ("bottom", V::B(false)), ("stability_check", V::B(false))]);
             fall::start(tk, p, r);
         } else {
