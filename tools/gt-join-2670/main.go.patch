@@ -37,7 +37,7 @@
  			for i, line := range strings.Split(os.Getenv("KARO_CMDS"), "|") {
  				// 「#mark」: ここから数え直す（受け取ったパケットの数と量。送らない）
  				if line == "#mark" {
-@@ -1184,6 +1191,102 @@
+@@ -1184,6 +1191,110 @@
  					fmt.Printf("[%s] ここから数える\n", name)
  					continue
  				}
@@ -68,6 +68,14 @@
 +					continue
 +				}
 +				// 「!inv」: ホットバーの中身（サーバーが送ってきたまま）を出す
++				if strings.HasPrefix(line, "!track ") {
++					// 位置の台帳（ロードストーンコンパス）を問い合わせる: !track <番号>
++					var n int
++					fmt.Sscanf(strings.TrimPrefix(line, "!track "), "%d", &n)
++					_ = conn.WritePacket(&packet.PositionTrackingDBClientRequest{RequestAction: 0, TrackingID: int32(n)})
++					fmt.Printf("[%s] > %s\n", name, line)
++					continue
++				}
 +				if line == "!inv" {
 +					smu.Lock()
 +					for k := byte(0); k < 36; k++ {
@@ -140,7 +148,7 @@
  				fmt.Printf("[%s] > %s\n", name, line)
  				_ = conn.WritePacket(&packet.CommandRequest{CommandLine: line, CommandOrigin: protocol.CommandOrigin{Origin: protocol.CommandOriginPlayer, RequestID: strconv.Itoa(i)}, Version: "latest"})
  				time.Sleep(time.Duration(gap) * time.Millisecond)
-@@ -1351,7 +1454,11 @@
+@@ -1351,7 +1462,11 @@
  				fmt.Printf("[%s] かまど 窓=%d %d=%d\n", name, p.WindowID, p.Key, p.Value)
  			}
  		case *packet.LevelSoundEvent:
@@ -153,7 +161,7 @@
  		case *packet.BlockActorData:
  			if mode == "cb" {
  				fmt.Printf("[%s] ブロックエンティティ %v %s\n", name, p.Position, nbtTypes(p.NBTData))
-@@ -1401,6 +1508,9 @@
+@@ -1401,6 +1516,9 @@
  			}
  			mmu.Unlock()
  		case *packet.SetActorData:
@@ -163,7 +171,7 @@
  			if mode == "mob" {
  				fmt.Printf("[%s] 状態 rid=%d flags=%v property=%v %v\n", name, p.EntityRuntimeID, p.EntityMetadata[0], p.EntityProperties.IntegerProperties, p.EntityProperties.FloatProperties)
  			}
-@@ -1416,14 +1526,32 @@
+@@ -1416,14 +1534,34 @@
  				fmt.Printf("[%s] 手に持つ rid=%d id=%d\n", name, p.EntityRuntimeID, p.NewItem.Stack.NetworkID)
  			}
  		case *packet.LevelEvent:
@@ -179,6 +187,8 @@
 +				smu.Unlock()
 +			}
 +			fmt.Printf("[%s] ブロック: %v -> %d%s\n", name, p.Position, p.NewBlockRuntimeID, tsNow())
++		case *packet.PositionTrackingDBServerBroadcast:
++			fmt.Printf("[%s] 位置の台帳: action=%d id=%d %v%s\n", name, p.BroadcastAction, p.TrackingID, p.Payload, tsNow())
 +		case *packet.UpdateSubChunkBlocks:
 +			// 同じ tick に 2 か所以上変わるとこちらで届く（setblock のあとに置いたときの処理が続くブロックなど）
 +			for _, e := range p.Blocks {
@@ -198,7 +208,7 @@
  			for _, a := range p.Attributes {
  				switch a.Name {
  				case "minecraft:health":
-@@ -1444,7 +1572,7 @@
+@@ -1444,7 +1582,7 @@
  			}
  			cmu.Unlock()
  		case *packet.MobEffect:
@@ -207,7 +217,7 @@
  		case *packet.SetActorMotion:
  			fmt.Printf("[%s] ノックバック rid=%d %v\n", name, p.EntityRuntimeID, p.Velocity)
  		case *packet.Animate:
-@@ -1457,6 +1585,10 @@
+@@ -1457,6 +1595,10 @@
  			if !strings.Contains(p.EntityType, "zombie") {
  				fmt.Printf("[%s] 出た %s rid=%d\n", name, p.EntityType, p.EntityRuntimeID)
  			}
@@ -218,7 +228,7 @@
  			mmu.Lock()
  			mobs[p.EntityRuntimeID] = &mobInfo{ty: p.EntityType, pos: p.Position}
  			mmu.Unlock()
-@@ -1523,6 +1655,32 @@
+@@ -1523,6 +1665,32 @@
  				fmt.Printf("[%s] 一覧: action=%d %s skin=%dx%d\n", name, e.ActionType, e.Username, e.Skin.SkinImageWidth, e.Skin.SkinImageHeight)
  			}
  		}
@@ -251,7 +261,7 @@
  		if lc, ok := pk.(*packet.LevelChunk); ok && counts["*packet.LevelChunk"] == 1 {
  			fmt.Printf("最初のチャンク %v sub=%d %dB\n", lc.Position, lc.SubChunkCount, len(lc.RawPayload))
  		}
-@@ -1557,3 +1715,11 @@
+@@ -1557,3 +1725,11 @@
  	_ = conn.WritePacket(&packet.ServerBoundLoadingScreen{Type: packet.LoadingScreenTypeStart})
  	_ = conn.WritePacket(&packet.ServerBoundLoadingScreen{Type: packet.LoadingScreenTypeEnd})
  }

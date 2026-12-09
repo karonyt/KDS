@@ -40,6 +40,7 @@ pub mod addon_entities;
 pub mod addon_items;
 pub mod addon_recipes;
 pub mod login;
+pub mod lodestone;
 pub mod maps;
 pub mod mobs;
 pub mod packs;

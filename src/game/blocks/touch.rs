@@ -21,7 +21,9 @@
 //! - 洞窟のツタ: 実の付いた所を触ると摘む（cave_vines に戻る・age はそのまま・実 1 つ・音 pick_berries.cave_vines＝ブロックの角）。
 //!   何を持っていても摘む（骨粉でも）。伸びる・支え・骨粉は ticking/grow.rs、置くのは place.rs。
 //!
-//! まだ: ロードストーンコンパス・エンチャントの本の音（insert_enchanted）以外の細かい違い。
+//! - ロードストーン: コンパスをつなぐ（game/lodestone.rs）。
+//!
+//! まだ:・エンチャントの本の音（insert_enchanted）以外の細かい違い。
 use super::*;
 
 fn stack_of(shared: &Shared, name: &str, count: u8) -> Option<Stack> {
@@ -134,7 +136,7 @@ fn empty_item() -> Compound {
 pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], face: u8, click: [f32; 3], rid: u32, held: Option<&Stack>, slot: Option<u8>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) -> bool {
     let shared = c.shared;
     let n = c.name(rid);
-    if !(matches!(n, "cake" | "sweet_berry_bush" | "composter" | "decorated_pot" | "chiseled_bookshelf" | "dragon_egg" | "cave_vines_head_with_berries" | "cave_vines_body_with_berries") || n.ends_with("candle_cake")) {
+    if !(matches!(n, "cake" | "sweet_berry_bush" | "composter" | "decorated_pot" | "chiseled_bookshelf" | "dragon_egg" | "cave_vines_head_with_berries" | "cave_vines_body_with_berries" | "lodestone") || n.ends_with("candle_cake")) {
         return false;
     }
     let held_name = held.map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
@@ -212,6 +214,54 @@ pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnI
                 drop_at(sessions, shared, out, ents, rng, st, centre(p));
             }
             out.broadcast(sessions, &sound_at("pick_berries.cave_vines", corner(p), -1), None);
+            true
+        }
+        "lodestone" => {
+            // コンパスをつなぐ（位置の台帳は game/lodestone.rs）。つないだコンパスを使っても音だけ
+            let linked = held_name == "minecraft:lodestone_compass";
+            if !linked && held_name != "minecraft:compass" {
+                return false;
+            }
+            if !may {
+                return true;
+            }
+            out.broadcast(sessions, &sound("lodestone_compass.link_compass_to_lodestone", p, -1), None);
+            if linked {
+                return true;
+            }
+            let Some(mut st) = stack_of(shared, "minecraft:lodestone_compass", 1) else { return true };
+            let dim = sessions[&id].dim;
+            let (handle, news) = crate::game::lodestone::link(shared, dim, p);
+            if let Some(pk) = news {
+                let all: Vec<ConnId> = sessions.iter().filter(|(_, s)| s.state == State::InGame).map(|(&i, _)| i).collect();
+                for i in all {
+                    out.push(i, pk.clone());
+                }
+            }
+            let mut tag = Compound::new();
+            tag.insert("trackingHandle", Value::Int(handle));
+            st.nbt = Some(tag);
+            // 1 本だけなら手の中で入れ替わる。束なら 1 本減って、つないだ物が持ち物に入る（同じ番号の物があれば重なる）
+            let me = sessions.get_mut(&id).unwrap();
+            let single = held.is_some_and(|h| h.count == 1);
+            if let (true, Some(sl)) = (single, slot) {
+                me.inv.set(Inv::Main, sl as usize, Some(st));
+                let now = me.inv.main[sl as usize].clone();
+                out.push(id, inv::inventory_slot(0, sl as u32, &now, &shared.tables));
+                let eq = inv::mob_equipment(me.runtime_id, &me.inv.held().cloned(), me.inv.held_slot, 0, &shared.tables);
+                out.broadcast(sessions, &eq, Some(id));
+            } else {
+                take_one(sessions, shared, id, slot, out);
+                let me = sessions.get_mut(&id).unwrap();
+                let (rest, touched) = me.inv.add(st, &shared.tables);
+                for s in touched {
+                    let sl = me.inv.main[s].clone();
+                    out.push(id, inv::inventory_slot(0, s as u32, &sl, &shared.tables));
+                }
+                if let Some(r) = rest {
+                    drop_at(sessions, shared, out, ents, rng, r, centre(p));
+                }
+            }
             true
         }
         "composter" => {

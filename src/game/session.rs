@@ -1073,6 +1073,12 @@ impl Session {
                     self.queue(p);
                 }
             }
+            (State::Spawning | State::InGame, super::lodestone::ID_REQUEST) => {
+                // PositionTrackingDBClientRequest: ロードストーンコンパスの指す先を聞いてきた（lodestone.rs）
+                let _action = r.u8()?;
+                let id = r.vari32()?;
+                self.queue(super::lodestone::reply(shared, id));
+            }
             (State::InGame, 97) => {
                 // BookEdit: 本と羽ペンに書く・署名する（books.rs）
                 let (slot, e) = super::books::read(r)?;
