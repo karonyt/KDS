@@ -24,13 +24,73 @@ pub struct GenSub {
     pub blocks: Vec<u32>,
 }
 
-/// 次元の高さ（下端, 上端の次）。
+/// バニラの地上の高さ（下端, 上端の次）。地形生成が作るのはこの中だけ
+pub const VANILLA_OVERWORLD: (i32, i32) = (-64, 320);
+
+/// world-min-y・world-max-y の読み方。どちらも 16 の倍数の境目（上限は 319 のように「いちばん上のブロック」でも、320 のように
+/// 「その次」でもよい）。範囲は −512〜512（統合版のクライアントが受ける幅。Geyser の扱いから。26.70 の実機では未確認）。
+pub fn parse_overworld(min: Option<&str>, max: Option<&str>) -> Result<(i32, i32), String> {
+    let num = |s: Option<&str>, name: &str| -> Result<Option<i32>, String> {
+        match s.map(str::trim).filter(|x| !x.is_empty()) {
+            None => Ok(None),
+            Some(x) => x.parse::<i32>().map(Some).map_err(|_| format!("{name} = {x} は数ではない")),
+        }
+    };
+    let lo = num(min, "world-min-y")?.unwrap_or(VANILLA_OVERWORLD.0);
+    let hi = match num(max, "world-max-y")? {
+        None => VANILLA_OVERWORLD.1,
+        Some(h) if h.rem_euclid(16) == 15 => h + 1,
+        Some(h) => h,
+    };
+    if lo.rem_euclid(16) != 0 || hi.rem_euclid(16) != 0 {
+        return Err(format!("world-min-y = {lo}・world-max-y = {} は 16 の倍数の境目でない（例: -128 と 511）", hi - 1));
+    }
+    if lo < -512 || hi > 512 || hi - lo < 16 {
+        return Err(format!("world-min-y = {lo}・world-max-y = {} は −512〜511 の中でない", hi - 1));
+    }
+    Ok((lo, hi))
+}
+
+/// 地上の高さ（下端, 上端の次）。server.properties の world-min-y・world-max-y（環境変数 KARO_WORLD_MIN_Y・KARO_WORLD_MAX_Y）。
+/// 書かなければバニラと同じ −64〜319。読めない値のときは知らせてバニラの高さで起こす。
+pub fn overworld_range() -> (i32, i32) {
+    static V: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let (a, b) = (std::env::var("KARO_WORLD_MIN_Y").ok(), std::env::var("KARO_WORLD_MAX_Y").ok());
+        match parse_overworld(a.as_deref(), b.as_deref()) {
+            Ok(r) => {
+                if r != VANILLA_OVERWORLD {
+                    eprintln!("地上の高さ: {}〜{}（world-min-y・world-max-y。バニラは -64〜319）", r.0, r.1 - 1);
+                }
+                r
+            }
+            Err(e) => {
+                eprintln!("地上の高さの設定が読めない: {e}。バニラの -64〜319 で起こす");
+                VANILLA_OVERWORLD
+            }
+        }
+    })
+}
+
+/// 次元の高さ（下端, 上端の次）。独自の次元（1000〜）はバニラの地上と同じ（BDS の DimensionData が −64・幅 384）。
 pub fn y_range(dim: i32) -> (i32, i32) {
     match dim {
+        0 => overworld_range(),
         1 => (0, 128),
         2 => (0, 256),
-        _ => (-64, 320),
+        _ => VANILLA_OVERWORLD,
     }
+}
+
+/// 今の次元（game::dim::current）の高さ（下端, 上端の次）
+pub fn y_cur() -> (i32, i32) {
+    y_range(crate::game::dim::current())
+}
+
+/// 今の次元の高さの中か
+pub fn y_in(y: i32) -> bool {
+    let (lo, hi) = y_cur();
+    (lo..hi).contains(&y)
 }
 
 /// 生まれつきのバイオーム（データの無いチャンク）: 平原 1・ネザー 8・ジ・エンド 9・独自の次元 0（海）。
@@ -240,5 +300,23 @@ mod tests {
         assert!(!s.is_empty());
         assert!(end(40, 40, &g()).is_empty());
         assert!(end_island(0, 0).is_some());
+    }
+}
+
+#[cfg(test)]
+mod height_tests {
+    use super::*;
+    #[test]
+    fn parse_overworld_range() {
+        assert_eq!(parse_overworld(None, None), Ok((-64, 320)));
+        assert_eq!(parse_overworld(Some("-128"), Some("511")), Ok((-128, 512)));
+        assert_eq!(parse_overworld(Some("-128"), Some("512")), Ok((-128, 512)));
+        assert_eq!(parse_overworld(Some(" 0 "), None), Ok((0, 320)));
+        assert_eq!(parse_overworld(Some("-512"), Some("511")), Ok((-512, 512)));
+        assert!(parse_overworld(Some("-100"), None).is_err());
+        assert!(parse_overworld(Some("-528"), None).is_err());
+        assert!(parse_overworld(None, Some("600")).is_err());
+        assert!(parse_overworld(Some("320"), Some("319")).is_err());
+        assert!(parse_overworld(Some("abc"), None).is_err());
     }
 }

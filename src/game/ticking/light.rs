@@ -9,10 +9,10 @@ const SKY_SCAN: i32 = 64;
 
 /// 空の光（0〜15）
 pub fn sky(tk: &mut Tk, p: [i32; 3]) -> u8 {
-    if p[1] >= 319 {
+    if p[1] >= crate::world::terrain_gen::y_cur().1 - 1 {
         return 15;
     }
-    let top = (p[1] + SKY_SCAN).min(319);
+    let top = (p[1] + SKY_SCAN).min(crate::world::terrain_gen::y_cur().1 - 1);
     let s = tk.sh;
     let col = tk.w.read_box([p[0], p[1] + 1, p[2]], [p[0], top, p[2]], &s.blocks, s.air, s.fallback_block);
     let mut att = 0u32;
@@ -37,8 +37,8 @@ pub fn sky(tk: &mut Tk, p: [i32; 3]) -> u8 {
 /// 16×16×16 の区画ごとに「光るブロックの一覧」を覚えて使い回す。ブロックが変わった区画だけ捨てる（世界の変化の控えで見る）。
 pub fn block(tk: &mut Tk, p: [i32; 3]) -> u8 {
     const R: i32 = 7;
-    let lo = [p[0] - R, (p[1] - R).max(-64), p[2] - R];
-    let hi = [p[0] + R, (p[1] + R).min(319), p[2] + R];
+    let lo = [p[0] - R, (p[1] - R).max(crate::world::terrain_gen::y_cur().0), p[2] - R];
+    let hi = [p[0] + R, (p[1] + R).min(crate::world::terrain_gen::y_cur().1 - 1), p[2] + R];
     let mut best = 0i32;
     let mut g = EMIT.lock().unwrap();
     g.sync(tk.w);
@@ -114,8 +114,8 @@ static EMIT: std::sync::LazyLock<std::sync::Mutex<Emit>> = std::sync::LazyLock::
 
 /// 区画の中の光るブロック（位置, 光）
 fn emitters(tk: &mut Tk, s: [i32; 3]) -> Vec<([i32; 3], u8)> {
-    let lo = [s[0] << 4, (s[1] << 4).max(-64), s[2] << 4];
-    let hi = [lo[0] + 15, ((s[1] << 4) + 15).min(319), lo[2] + 15];
+    let lo = [s[0] << 4, (s[1] << 4).max(crate::world::terrain_gen::y_cur().0), s[2] << 4];
+    let hi = [lo[0] + 15, ((s[1] << 4) + 15).min(crate::world::terrain_gen::y_cur().1 - 1), lo[2] + 15];
     if lo[1] > hi[1] {
         return vec![];
     }

@@ -1,7 +1,7 @@
 //! Java 版の表（data/java/<版>、tools/java-data.py が公式の server.jar・GeyserMC/mappings・minecraft-data から作ったもの）。
 //! KARO_JAVA_PORT を設定したときだけ読む（設定しなければメモリも時間も使わない）。
 
-use super::codec::W;
+use super::codec::{Nbt, W};
 use crate::data::Blocks;
 use crate::proto::nbt::{Compound, Value};
 use std::collections::HashMap;
@@ -420,7 +420,12 @@ impl JavaData {
                 w.string(name).varint(entries.len() as i32);
                 for e in entries {
                     // 独自バイオームは要素の中身も送る（biome_reg.rs）
-                    match (name == "minecraft:worldgen/biome").then(|| super::biome_reg::element(e)).flatten() {
+                    let elem = match name.as_str() {
+                        "minecraft:worldgen/biome" => super::biome_reg::element(e),
+                        "minecraft:dimension_type" if e == "minecraft:overworld" => overworld_type(),
+                        _ => None,
+                    };
+                    match elem {
                         Some(n) => {
                             w.string(e).bool(true);
                             n.write(&mut w.0);
@@ -470,4 +475,54 @@ pub fn init(blocks: &Blocks, light: &dyn Fn(u32) -> u8) -> &'static JavaData {
 
 pub fn get() -> &'static JavaData {
     DATA.get().expect("java: 表を読む前に使った")
+}
+
+/// 地上の高さを変えているとき（server.properties の world-min-y・world-max-y）の、minecraft:overworld の次元の定義。
+/// バニラの定義（data/java/26.3/dimension_type_overworld.json = server.jar の data/minecraft/dimension_type/overworld.json）の
+/// min_y・height・logical_height だけを入れ替える。バニラの高さのままなら None（クライアントの手持ちの定義を使う）。
+fn overworld_type() -> Option<Nbt> {
+    let (lo, hi) = crate::world::terrain_gen::overworld_range();
+    if (lo, hi) == crate::world::terrain_gen::VANILLA_OVERWORLD {
+        return None;
+    }
+    overworld_type_for(lo, hi)
+}
+
+fn overworld_type_for(lo: i32, hi: i32) -> Option<Nbt> {
+    fn conv(v: &serde_json::Value) -> Nbt {
+        use serde_json::Value as J;
+        match v {
+            J::Bool(b) => Nbt::Byte(*b as i8),
+            J::Number(n) => match n.as_i64() {
+                Some(i) => Nbt::Int(i as i32),
+                None => Nbt::Double(n.as_f64().unwrap_or(0.0)),
+            },
+            J::String(s) => Nbt::Str(s.clone()),
+            J::Array(a) => Nbt::List(a.iter().map(conv).collect()),
+            J::Object(o) => Nbt::Compound(o.iter().map(|(k, v)| (k.clone(), conv(v))).collect()),
+            J::Null => Nbt::Byte(0),
+        }
+    }
+    let mut v: serde_json::Value = serde_json::from_slice(jfile!("dimension_type_overworld.json")).ok()?;
+    let o = v.as_object_mut()?;
+    o.insert("min_y".into(), lo.into());
+    o.insert("height".into(), (hi - lo).into());
+    // logical_height（コーラスフルーツ・ポータルの届く高さ）は height 以下でないと、クライアントが定義を受けない
+    o.insert("logical_height".into(), (hi - lo).into());
+    Some(conv(&v))
+}
+
+#[cfg(test)]
+mod dim_type_tests {
+    use super::*;
+    #[test]
+    fn overworld_type_heights() {
+        let Some(Nbt::Compound(f)) = overworld_type_for(-128, 512) else { panic!("定義が作れない") };
+        let get = |k: &str| f.iter().find(|x| x.0 == k).map(|x| &x.1);
+        assert!(matches!(get("min_y"), Some(Nbt::Int(-128))));
+        assert!(matches!(get("height"), Some(Nbt::Int(640))));
+        assert!(matches!(get("logical_height"), Some(Nbt::Int(640))));
+        assert!(matches!(get("has_skylight"), Some(Nbt::Byte(1))));
+        assert!(matches!(get("attributes"), Some(Nbt::Compound(_))));
+    }
 }

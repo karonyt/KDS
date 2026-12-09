@@ -35,7 +35,7 @@ fn condition(w: &mut W, ctx: &Ctx, a: &mut Args, kind: &str, o: &mut Out) -> Opt
                     return None;
                 }
             };
-            if !(-64..320).contains(&p[1]) {
+            if !crate::world::terrain_gen::y_in(p[1]) {
                 o.err("commands.execute.outRangedDetectPosition", sv![p[0], p[1], p[2]]);
                 return None;
             }

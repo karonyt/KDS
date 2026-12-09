@@ -8,9 +8,14 @@ use crate::world::bedrock::{self, ChunkPos};
 use crate::world::kwf::{self, Payload};
 use std::collections::VecDeque;
 
-/// Java の次元の高さ（data/minecraft/dimension_type の min_y・height: 地上 -64/384・ネザー 0/256・エンド 0/256）
+/// Java の次元の高さ（data/minecraft/dimension_type の min_y・height: 地上 -64/384・ネザー 0/256・エンド 0/256）。
+/// 地上は world-min-y・world-max-y で変えられる（そのときは次元の定義も送る: data.rs の overworld_type）
 pub fn java_height(dim: i32) -> (i32, i32) {
     match dim {
+        0 => {
+            let (lo, hi) = crate::world::terrain_gen::overworld_range();
+            (lo, hi - lo)
+        }
         1 | 2 => (0, 256),
         _ => (-64, 384),
     }

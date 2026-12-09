@@ -38,7 +38,7 @@ fn in_height(dim: i32, y: i32) -> bool {
     match dim {
         1 => (0..128).contains(&y),
         2 => (0..256).contains(&y),
-        _ => (-64..320).contains(&y),
+        d => { let r = crate::world::terrain_gen::y_range(d); (r.0..r.1).contains(&y) }
     }
 }
 
@@ -414,7 +414,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 let (lo, hi) = match dim {
                     1 => (0, 127),
                     2 => (0, 255),
-                    _ => (-64, 319),
+                    d => { let r = crate::world::terrain_gen::y_range(d); (r.0, r.1 - 1) }
                 };
                 let lo = if min_y.is_nan() { lo } else { (min_y as i32).max(lo) };
                 let (x, z) = (x.floor() as i32, z.floor() as i32);

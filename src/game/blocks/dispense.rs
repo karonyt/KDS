@@ -96,7 +96,17 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
     let front = super::place::side(p, face);
     // 前の入れ物へ入れた（BDS は音も煙も出さない）
     let mut into = false;
-    let done = if dropper {
+    let done = if dropper && c.name(c.get(front)) == "jukebox" {
+        // ジュークボックス: 空ならレコードを 1 枚入れて鳴らす（BDS 1.26.70.3 で確かめた。12/9: 71 秒の曲 11 を入れると
+        // 再生中だけ隣の線が 15・72 秒で終わって 0・下のホッパーがレコードを取った）。レコードでない物・もう入っているときは
+        // 入れ物がいっぱいのときと同じく、何も出さない（ここは Java の ContainerSingleItem から。BDS では未確認）
+        if super::jukebox::hopper_put(&mut acc, sessions, out, front, &st) {
+            into = true;
+            Done::Used
+        } else {
+            Done::Fail
+        }
+    } else if dropper {
         // 前の入れ物へ（入れ物の面のきまりつき）
         let dst = {
             let mut bw = shared.bw().lock().unwrap();

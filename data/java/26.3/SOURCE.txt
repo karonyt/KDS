@@ -6,3 +6,4 @@ Java 版 26.3（protocol 777）の表。tools/build-all.sh が tools/java-data.p
 - PrismarineJS/minecraft-data（MIT）312f3cada17a7d9e2e1a1834fe26f17296163096: エンティティの metadata の並び・ブロックの光の値・アイテムの重なる数。
 - Mojang/bedrock-samples v1.26.70.3: 統合版の音・ブロックの定義名。
 ../custom-entities.tsv・entity-models.tsv・entity-skins.tsv は Mojang 由来ではない（KaroEarth のアドオン向けの表。tools/build-all/static/java/）。
+- dimension_type_overworld.json: server.jar 26.3 の data/minecraft/dimension_type/overworld.json そのまま（地上の高さを変えたとき、min_y・height だけ入れ替えて送る。src/java/data.rs の overworld_type）。

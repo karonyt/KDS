@@ -133,7 +133,7 @@ impl F<'_, '_> {
         let (lo, hi) = match self.dim {
             1 => (0, 127),
             2 => (0, 255),
-            _ => (-64, 319),
+            d => { let r = crate::world::terrain_gen::y_range(d); (r.0, r.1 - 1) }
         };
         if p[1] < lo || p[1] > hi || self.pend.len() >= MAX_BLOCKS {
             return false;
@@ -148,9 +148,9 @@ impl F<'_, '_> {
         let top = match self.dim {
             1 => 127,
             2 => 255,
-            _ => 319,
+            d => crate::world::terrain_gen::y_range(d).1 - 1,
         };
-        let lo = if self.dim == 0 { -64 } else { 0 };
+        let lo = if self.dim == 0 { crate::world::terrain_gen::y_range(0).0 } else { 0 };
         let mut y = top;
         while y >= lo {
             let r = self.get([x, y, z]);

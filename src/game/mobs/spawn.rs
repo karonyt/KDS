@@ -254,11 +254,11 @@ pub fn locate_biome(sh: &Shared, name: &str, from: [i32; 2]) -> Option<(String, 
                 let Some(raw) = w.raw_record(x >> 4, z >> 4, crate::world::bedrock::TAG_DATA3D, &sh.blocks, sh.fallback_block) else { continue };
                 let hi = (((z & 15) << 4) | (x & 15)) as usize * 2;
                 let top = raw.get(hi..hi + 2).map(|b| i16::from_le_bytes([b[0], b[1]]) as i32 - 64).unwrap_or(64);
-                if biome_in_data3d(&raw, [x, top.max(-64), z]) == Some(want) {
+                if biome_in_data3d(&raw, [x, top.max(crate::world::terrain_gen::y_cur().0), z]) == Some(want) {
                     return Some((full, [x, top, z]));
                 }
                 // 洞窟のバイオーム（氷の洞窟・鍾乳洞など）は地表より下にある
-                if let Some(y) = (-64..top).step_by(16).find(|y| biome_in_data3d(&raw, [x, *y, z]) == Some(want)) {
+                if let Some(y) = (crate::world::terrain_gen::y_cur().0..top).step_by(16).find(|y| biome_in_data3d(&raw, [x, *y, z]) == Some(want)) {
                     return Some((full, [x, y + 8, z]));
                 }
             }

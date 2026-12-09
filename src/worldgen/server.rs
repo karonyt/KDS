@@ -428,12 +428,13 @@ pub fn to_parts(s: &Server, g: &Generated) -> (Subs, Vec<u8>) {
 
 /// 地上のチャンク (x, z) を作るよう頼む。できたらワールドへ入れて done を呼ぶ（作るスレッドの上で）。
 /// 地形生成を使っていなければ false。
-pub fn request(sh: &Arc<crate::game::session::Shared>, x: i32, z: i32, done: Box<dyn FnOnce() + Send>) -> bool {
+pub fn request(sh: &Arc<crate::game::session::Shared>, x: i32, z: i32, done: Box<dyn FnOnce(bool) + Send>) -> bool {
     request_dim(sh, 0, x, z, done)
 }
 
 /// 次元つき（0 地上・1 ネザー・2 エンド）。その次元を作っていなければ false
-pub fn request_dim(sh: &Arc<crate::game::session::Shared>, dim: i32, x: i32, z: i32, done: Box<dyn FnOnce() + Send>) -> bool {
+/// done(true) = 作って入れた・done(false) = だれの近くでもなくなったので取りやめた（作っていない）
+pub fn request_dim(sh: &Arc<crate::game::session::Shared>, dim: i32, x: i32, z: i32, done: Box<dyn FnOnce(bool) + Send>) -> bool {
     let Some(s) = get_dim(dim) else { return false };
     let pool = match s {
         Server::Flat { subs, data3d } => {
@@ -441,7 +442,7 @@ pub fn request_dim(sh: &Arc<crate::game::session::Shared>, dim: i32, x: i32, z: 
             if let Some(w) = sh.world_in(dim) {
                 w.install_generated(crate::world::bedrock::ChunkPos { x, z, dim }, subs.clone(), data3d.clone(), &sh.blocks, sh.fallback_block);
             }
-            done();
+            done(true);
             return true;
         }
         Server::Vanilla { pool, .. } => pool,
@@ -450,7 +451,8 @@ pub fn request_dim(sh: &Arc<crate::game::session::Shared>, dim: i32, x: i32, z: 
     pool.request(
         x,
         z,
-        Box::new(move |g: Generated| {
+        Box::new(move |g: Option<Generated>| {
+            let Some(g) = g else { return done(false) };
             if let (Some(s), Some(w)) = (get_dim(dim), sh.world_in(dim)) {
                 let (subs, d3) = to_parts(s, &g);
                 let pos = crate::world::bedrock::ChunkPos { x, z, dim };
@@ -459,7 +461,7 @@ pub fn request_dim(sh: &Arc<crate::game::session::Shared>, dim: i32, x: i32, z: 
                     install_entities(w, &g, &sh.blocks, sh.fallback_block);
                 }
             }
-            done();
+            done(true);
         }),
     );
     true

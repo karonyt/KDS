@@ -273,6 +273,7 @@ BDS と同じファイルを読みます。主に効くもの:
 | `KARO_CHUNK_CACHE_MB` | 128 | チャンクの読み込みの写しの上限 |
 | `KARO_WORLDGEN` | 1 | 0 で地形生成を止める（無いチャンクは空） |
 | `KARO_WORLDGEN_THREADS` | CPU の数−1 | 地形生成のスレッドの数（上限なし。0 か -1 で CPU を全部使う） |
+| `KARO_WORLD_MIN_Y`・`KARO_WORLD_MAX_Y` | -64・319 | 地上の高さの下限と上限（server.properties では `world-min-y`・`world-max-y`）。16 の倍数の境目で、-512〜511 の中（例: -128 と 511）。広げた所に地形は作られない（空）。統合版の実機での表示は未確認 |
 | `KARO_STRUCTURES` | 1 | 0 で構造物（村など）を作らない |
 | `KARO_TRUSTED_PROXY` | なし | 本当の接続元を教えてくれる中継の IP（`,` 区切り） |
 | `KARO_NET_PER_IP` | 有効 | 0 で IP ごとの接続の上限を使わない |

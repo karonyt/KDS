@@ -1519,9 +1519,16 @@ pub fn change_dimension(dim: i32, pos: [f32; 3], respawn: bool, loading_screen: 
 /// DimensionData（180）: 独自の次元（registerCustomDimension）の表。登録があるときだけ StartGame の前に送る。
 /// BDS 1.26.66 で撮った値: 高さ −64〜（幅 384）・生成 5（void）・番号 1000〜・登録したパックの UUID・既定のバイオーム
 /// minecraft:ocean・雲の高さ 128・雲なし（並びは gophertunnel protocol/world.go の DimensionDefinition）。
-pub fn dimension_data(list: &[(i32, &str, [u8; 16])]) -> Vec<u8> {
+///
+/// overworld = Some((下端, 上端の次)): 地上の高さを変えたとき（server.properties の world-min-y・world-max-y）は、
+/// minecraft:overworld の行も入れる（生成 1・番号 0・パックなし・平原・雲 192 で雲あり）。Geyser が Java の高さの違うワールドを
+/// 見せるのに同じことをしている。**26.70 の実機が番号 0 の行を受けるかは未確認**（gophertunnel の注記は「0〜2 は上書きできない」）。
+pub fn dimension_data(list: &[(i32, &str, [u8; 16])], overworld: Option<(i32, i32)>) -> Vec<u8> {
     packet(180, |w| {
-        w.varu32(list.len() as u32);
+        w.varu32(list.len() as u32 + overworld.is_some() as u32);
+        if let Some((lo, hi)) = overworld {
+            w.string("minecraft:overworld").vari32(lo).vari32(hi - lo).vari32(1).vari32(0).uuid([0; 16]).string("minecraft:plains").vari32(192).bool(true);
+        }
         for (id, name, pack) in list {
             w.string(name).vari32(-64).vari32(384).vari32(5).vari32(*id).uuid(*pack).string("minecraft:ocean").vari32(128).bool(false);
         }

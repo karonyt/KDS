@@ -2052,9 +2052,11 @@ impl Session {
         let c = &_shared.config;
         // 独自の次元があれば、その表を StartGame より前に（BDS と同じ順）
         let customs = super::dim::customs();
-        if !customs.is_empty() {
+        // 地上の高さを変えているとき（world-min-y・world-max-y）は、その高さも同じ表で知らせる
+        let ow = Some(crate::world::terrain_gen::overworld_range()).filter(|r| *r != crate::world::terrain_gen::VANILLA_OVERWORLD);
+        if !customs.is_empty() || ow.is_some() {
             let list: Vec<(i32, &str, [u8; 16])> = customs.iter().map(|(d, n, pack)| (*d, *n, super::packs::parse_uuid(pack).unwrap_or([0; 16]))).collect();
-            self.queue(pk::dimension_data(&list));
+            self.queue(pk::dimension_data(&list, ow));
         }
         self.queue(crate::data::bds_packet(344)); // SyncWorldClocks
         self.queue(crate::data::bds_packet(313)); // JigsawStructureData
@@ -2094,7 +2096,7 @@ impl Session {
         let cx = (self.position[0].floor() as i32) >> 4;
         let cz = (self.position[2].floor() as i32) >> 4;
         self.center = (cx, cz);
-        crate::worldgen::pool::set_focus(self.runtime_id, self.dim, cx, cz);
+        crate::worldgen::pool::set_focus(self.runtime_id, self.dim, cx, cz, self.chunk_radius);
         let r = self.chunk_radius;
         let flat = shared.worlds.is_empty().then(|| shared.flat_column().encode_network(shared.air));
         let mut ring: Vec<(i32, i32)> = vec![];

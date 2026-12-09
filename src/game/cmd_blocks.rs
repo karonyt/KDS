@@ -162,10 +162,25 @@ fn apply_spec<'a>(blocks: &'a crate::data::Blocks, def: &'a crate::data::BlockSt
     blocks.find(name, &st).map(|b| (b, touched)).ok_or(("commands.blockstate.valueError", sv![key, spec.name]))
 }
 
+/// コマンドで状態を書かなかったときの既定。表の最初の状態と BDS の既定が違うものだけ、ここで合わせる。
+/// BDS 1.26.70.3（12/9）: setblock pointed_dripstone・icicle は、天井の下でも床の上でも hanging=true の tip になった。
+fn cmd_default<'a>(blocks: &'a crate::data::Blocks, name: &str) -> Option<&'a crate::data::BlockState> {
+    let def = blocks.default_of(name)?;
+    if matches!(name, "minecraft:pointed_dripstone" | "minecraft:icicle") {
+        let mut st = def.states.clone();
+        st.insert("hanging", Value::Byte(1));
+        st.insert("dripstone_thickness", Value::String("tip".into()));
+        if let Some(b) = blocks.find(name, &st) {
+            return Some(b);
+        }
+    }
+    Some(def)
+}
+
 /// 置くブロックのハッシュ（書いていない状態は既定のまま）。
 pub fn spec_hash(w: &W, spec: &BlockSpec) -> Result<u32, Fail> {
     let blocks = &w.shared.blocks;
-    let Some(def) = blocks.default_of(&spec.name) else {
+    let Some(def) = cmd_default(blocks, &spec.name) else {
         return legacy(blocks, spec).map(|b| b.network_hash).ok_or(("commands.setblock.notFound", sv![spec.name.trim_start_matches("minecraft:")]));
     };
     apply_spec(blocks, def, spec).map(|(b, _)| b.network_hash)
@@ -268,7 +283,7 @@ fn destroy_effects(w: &mut W, p: [i32; 3], old: u32, drops_left: &mut usize, has
 }
 
 fn in_world_y(y: i32) -> bool {
-    (-64..320).contains(&y)
+    crate::world::terrain_gen::y_in(y)
 }
 
 /// 置いたチェストを隣と組にする（BDS の /setblock・/fill は組にする。12/8 撮った）

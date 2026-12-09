@@ -312,7 +312,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                     if dim != 0 {
                         return 0;
                     }
-                    let col = world.read_box([p[0], p[1] + 1, p[2]], [p[0], (p[1] + 64).min(319), p[2]], &sh.blocks, sh.air, sh.fallback_block);
+                    let col = world.read_box([p[0], p[1] + 1, p[2]], [p[0], (p[1] + 64).min(crate::world::terrain_gen::y_cur().1 - 1), p[2]], &sh.blocks, sh.air, sh.fallback_block);
                     let mut att = 0u32;
                     for r in col {
                         if r == sh.air {
