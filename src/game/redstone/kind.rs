@@ -165,6 +165,8 @@ pub const MEASURABLE: u16 = 1 << 12;
 pub const LIQUID: u16 = 1 << 13;
 /// 押せるが引けない（行動パックの minecraft:movable の push）
 pub const NO_PULL: u16 = 1 << 14;
+/// ジュークボックス（再生中だけまわりへ信号 15。blocks/jukebox.rs の playing）
+pub const JUKEBOX: u16 = 1 << 15;
 
 pub struct Table {
     pub air: u32,
@@ -416,6 +418,9 @@ impl Table {
             }
             if measurable(n) {
                 f |= MEASURABLE;
+            }
+            if n == "jukebox" {
+                f |= JUKEBOX;
             }
             if f != 0 {
                 flags.insert(rid, f);

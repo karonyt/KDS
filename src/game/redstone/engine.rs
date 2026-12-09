@@ -18,7 +18,7 @@
 //! 線は触った線のつながり（網）だけを、強さの段ごとに一度で計算する（同じ線を何度も更新しない）。
 //! 1 tick の仕事の上限 `MAX_WORK` を超えたら残りを次の eval へ回す。
 
-use super::kind::{opp, side, Plate, Table, BREAKS, HAS_BE, HONEY, HORIZ, IMMOVABLE, K, LIQUID, MEASURABLE, P, SLIME};
+use super::kind::{opp, side, Plate, Table, BREAKS, HAS_BE, HONEY, HORIZ, IMMOVABLE, JUKEBOX, K, LIQUID, MEASURABLE, P, SLIME};
 use crate::data::Blocks;
 use crate::game::blocks::state::{self, V};
 use crate::proto::nbt::{Compound, Value};
@@ -313,6 +313,7 @@ impl Engine {
                     }
                 }
                 _ if k.is_source() || k.is_capacitor() => self.out_toward(q, k, opp(f)),
+                _ if jukebox_on(t, r, q) => 15,
                 _ if t.conductor(r) => {
                     let s = self.strong_into(t, w, q);
                     if s >= 15 {
@@ -341,6 +342,7 @@ impl Engine {
             let v = match k {
                 K::Wire { .. } => 0,
                 _ if k.is_source() || k.is_capacitor() => self.out_toward(q, k, opp(f)),
+                _ if jukebox_on(t, r, q) => 15,
                 _ if t.conductor(r) => self.strong_into(t, w, q),
                 _ => 0,
             };
@@ -939,6 +941,7 @@ impl Engine {
         match k {
             K::Wire { power } => power,
             _ if k.is_source() || k.is_capacitor() => self.out_toward(q, k, opp(inp)),
+            _ if jukebox_on(t, r, q) => 15,
             _ if t.conductor(r) => {
                 let s = self.strong_into(t, w, q);
                 s.max(self.weak_into(t, w, q))
@@ -1162,6 +1165,8 @@ impl Engine {
                 let kq = t.kind(rq);
                 let powered = if kq.is_source() || kq.is_capacitor() {
                     self.out_toward(q, kq, opp(att)) > 0
+                } else if jukebox_on(t, rq, q) {
+                    true
                 } else if t.conductor(rq) {
                     self.strong_into(t, w, q) > 0 || self.weak_into(t, w, q) > 0
                 } else {
@@ -1587,7 +1592,13 @@ fn connectable(k: K, f: u8) -> bool {
     }
 }
 
-/// レコードの強さ（コンパレーター）
+/// 再生中のジュークボックスか。Java の JukeboxBlock.ownSignal と同じく、再生中だけまわり（6 方向の隣）へ信号 15 を出す
+/// （強い信号ではない: 隣のブロックを通しては伝わらない）。曲が終わると blocks/jukebox.rs の tick が印を下ろす。BDS では未確認
+fn jukebox_on(t: &Table, r: u32, p: P) -> bool {
+    t.flags(r) & JUKEBOX != 0 && crate::game::blocks::jukebox::playing(p)
+}
+
+/// レコードの強さ（コンパレーター）。レコードが入っている間ずっと（曲が終わっても）。Java 26.4 の jukebox_song の comparator_output
 fn disc_signal(name: &str) -> u8 {
     match name.strip_prefix("minecraft:music_disc_").unwrap_or("") {
         "13" => 1,

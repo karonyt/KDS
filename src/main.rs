@@ -734,6 +734,7 @@ fn main() -> std::io::Result<()> {
             lap.mark("予約のコマンド");
             karo_server::game::command_block::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
             lap.mark("コマンドブロック");
+            karo_server::game::blocks::jukebox::tick(&mut sessions, &shared, &mut outbox, t);
             karo_server::game::redstone::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
             karo_server::game::blocks::hopper::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
             karo_server::game::blocks::brittle::tick(&mut sessions, &shared, &mut outbox, &ents, t);

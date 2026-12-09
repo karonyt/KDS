@@ -4,6 +4,7 @@
 //! - 8 tick（レッドストーンの 4 tick）に 1 回、向いている入れ物へ 1 個渡し（下か横。かまどは上から材料・横から燃料）、
 //!   上の入れ物から 1 個取る（かまどはできた物だけ・醸造台は瓶だけ）。上が入れ物でなければ、上の 1 ブロックに落ちている物を吸う。
 //!   堆肥箱へは堆肥にできる物を入れ、できた骨粉を取る。上のチェスト付き/ホッパー付きトロッコから取り、前のトロッコへ渡す。
+//!   空のジュークボックスへはレコードを 1 枚入れ（鳴り始める）、上のジュークボックスからは曲が終わったレコードだけ取る（jukebox.rs）。
 //! - 信号が来ている間（toggle_bit）は止まる（toggle_bit はレッドストーンが書く）。
 //! - 開いている人がいる入れ物は、開いている側（BlockWorld の loaded）を直し、見ている人へ InventorySlot を送る。
 //!
@@ -735,6 +736,15 @@ fn run(acc: &mut Acc, bw: &mut BlockWorld, cx: &mut HopCtx, rids: &HashSet<u32>,
                     }
                 }
             }
+        } else if c.name(qr) == "jukebox" {
+            // ジュークボックス: 空のときだけレコードを 1 枚入れる（入れたら鳴り始める。jukebox.rs）
+            if let Some(i) = (0..me.items.len()).find(|&i| me.items[i].as_ref().is_some_and(|x| !x.is_empty() && super::jukebox::is_disc(t.name(x.id)))) {
+                let st = me.items[i].clone().unwrap();
+                if super::jukebox::hopper_put(acc, cx.sessions, cx.out, q, &st) {
+                    take_one(&mut me.items, i);
+                    moved = true;
+                }
+            }
         } else if let Some((_, inv)) = cart_inv(cx, q) {
             let n = inv.len();
             for i in 0..me.items.len() {
@@ -770,6 +780,16 @@ fn run(acc: &mut Acc, bw: &mut BlockWorld, cx: &mut HopCtx, rids: &HashSet<u32>,
                     super::put(c, cx.sessions, cx.out, u, state::set(&s.blocks, ur, &[("composter_fill_level", V::I(0))]));
                     cx.out.broadcast(cx.sessions, &super::sound("block.composter.empty", u, -1), None);
                 }
+            }
+        }
+    } else if c.name(ur) == "jukebox" {
+        // 上のジュークボックス: 曲が終わったレコードだけ取る（再生中は取れない）。
+        // 空いた場所があるときだけ（Java の JukeboxBlockEntity.canTakeItem）
+        if let Some(k) = (0..me.items.len()).find(|&k| me.items[k].as_ref().is_none_or(|x| x.is_empty())) {
+            if let Some(mut rec) = super::jukebox::hopper_take(acc, cx.sessions, cx.out, u) {
+                rec.stack_id = 0;
+                me.items[k] = Some(rec);
+                moved = true;
             }
         }
     } else if let Some((_, inv)) = cart_inv(cx, u) {

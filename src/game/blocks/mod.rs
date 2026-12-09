@@ -9,7 +9,7 @@ pub mod crafter;
 pub mod dispense;
 pub mod entity;
 pub mod hopper;
-mod jukebox;
+pub mod jukebox;
 pub mod speleothem;
 pub mod lectern;
 mod flowerpot;
@@ -1313,6 +1313,32 @@ pub fn speleothem_fall(sessions: &mut HashMap<ConnId, Session>, shared: &Shared,
     let Some(c) = Ctx::new(shared) else { return };
     let mut bw = shared.bw().lock().unwrap();
     speleothem::fall(&c, &mut bw, sessions, q, out, ents, rng, 0);
+}
+
+/// 投げたトライデントが鍾乳石・つららに当たった（mobs/arrows.rs から）: 壊してアイテムを落とす。
+/// 上を失った下がっている列は落ちる（update_around → speleothem::fall）。壊したら true。
+/// Java 26.4 の SpeleothemBlock.onProjectileHit（level.destroyBlock(pos, true)）から。BDS では未確認
+pub fn speleothem_hit(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, q: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) -> bool {
+    let Some(c) = Ctx::new(shared) else { return false };
+    let r = c.get(q);
+    if !speleothem::is(c.name(r)) {
+        return false;
+    }
+    let mut bw = shared.bw().lock().unwrap();
+    if !put(&c, sessions, out, q, place::left_after(&c, r)) {
+        return false;
+    }
+    out.broadcast(sessions, &pk::level_event(2001, [q[0] as f32 + 0.5, q[1] as f32 + 0.5, q[2] as f32 + 0.5], r as i32), None);
+    let (mut drops, _) = shared.tables.drops_for(r, None, rng);
+    if drops.is_empty() {
+        drops.extend(self_drop(&c, r, true));
+    }
+    for d in drops {
+        let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+        ents.spawn_item(shared, sessions, out, d, [q[0] as f32 + 0.5, q[1] as f32 + 0.3, q[2] as f32 + 0.5], v, 10);
+    }
+    update_around(&c, &mut bw, sessions, q, out, ents, rng, 0);
+    true
 }
 
 /// その位置の支えと形を確かめる（ブロックの更新＝src/game/ticking の隣の知らせから。update_around の 1 か所分）。

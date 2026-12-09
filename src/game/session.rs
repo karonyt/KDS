@@ -80,6 +80,8 @@ pub enum Event {
     Dismount,
     /// 開いているモブ・乗り物の持ち物（チェスト付きボート・ロバのチェスト・馬の鞍）を変えた。閉じたら true（ride.rs）
     EntityInv(bool),
+    /// 乗っている動物・乗り物の持ち物を開く（Java の持ち物キー。ride.rs の open_ridden_inventory）
+    MountInv,
     /// クライアントが乗り物を動かした（MoveActorAbsolute: 番号・位置・向き）
     VehicleMove(u64, [f32; 3], f32),
     /// 生き返った（ほかの人に出し直す）
@@ -2285,6 +2287,7 @@ impl Event {
             Event::Traded { .. } => "Traded",
             Event::Dismount { .. } => "Dismount",
             Event::EntityInv { .. } => "EntityInv",
+            Event::MountInv => "MountInv",
             Event::VehicleMove { .. } => "VehicleMove",
             Event::Respawned { .. } => "Respawned",
             Event::Broadcast { .. } => "Broadcast",

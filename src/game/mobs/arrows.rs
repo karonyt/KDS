@@ -198,6 +198,8 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
     let mut strikes: Vec<([f32; 3], ConnId)> = vec![];
     // 火の矢が当たった TNT（位置, 次元）
     let mut ignite: Vec<([i32; 3], i32)> = vec![];
+    // トライデントが当たった鍾乳石・つらら（位置, 次元）
+    let mut spikes: Vec<([i32; 3], i32)> = vec![];
     // 火の玉の爆発（場所・撃ったモブ）
     let mut blasts: Vec<([f32; 3], u64, i32)> = vec![];
     // ドラゴンの火の玉が当たった所（場所・撃ったモブ・次元）
@@ -649,6 +651,25 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             gone.push(a.rid);
             continue;
         }
+        // 投げたトライデントが鍾乳石・つららに当たると壊す（当たったときの速さ > 0.6）。Java 26.4 の SpeleothemBlock.onProjectileHit から。
+        // BDS では未確認。壊したトライデントは刺さらず、速さを 0.2 倍にしてそこから落ちる（Java は刺さったブロックが消えると落ち直す）
+        if hit_block && !a.ex.returning && a.ex.trident.is_some() && speed > 0.6 {
+            let rid = terrain.block(shared, hit_at);
+            let may = match a.shooter {
+                Some((sh, _, _)) => sessions.get(&sh).is_none_or(|s| crate::game::players::may_edit(s, shared, hit_at)),
+                None => shared.body.gamerules.bool("mobgriefing"),
+            };
+            if may && crate::game::blocks::speleothem::is(crate::game::blocks::state::short(&shared.blocks, rid)) {
+                spikes.push((hit_at, a.dim));
+                a.pos = stop;
+                a.vel = [a.vel[0] * 0.2, a.vel[1] * 0.2, a.vel[2] * 0.2];
+                send_to(out, &a.viewers, &mob_sound("item.trident.hit_ground", stop, ""));
+                send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
+                let mv = arrow_move(a, 0);
+                send_to(out, &a.viewers, &mv);
+                continue;
+            }
+        }
         if hit_block && !a.ex.returning {
             // 鐘に当たると鳴る
             let rid = terrain.block(shared, hit_at);
@@ -756,6 +777,13 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
     for (b, dim) in ignite {
         let _dim = crate::game::dim::enter(dim);
         super::tnt::ignite_block(m, shared, sessions, out, rng, b, super::tnt::FUSE);
+    }
+    for (b, dim) in spikes {
+        let _dim = crate::game::dim::enter(dim);
+        // モブの tick の間、ents.mobs は空の仮置き（本物は m）。支えを失って落ちる列（falling）は m へ移す
+        if crate::game::blocks::speleothem_hit(sessions, shared, b, out, ents, rng) {
+            m.falling.extend(std::mem::take(&mut ents.mobs.falling));
+        }
     }
     for (p, by) in strikes {
         super::lightning::strike(m, shared, sessions, out, p, Some(by));

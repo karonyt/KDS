@@ -40,9 +40,11 @@ impl Win {
     fn map(&self, j: usize) -> usize {
         if self.kind == 4 {
             [1, 2, 3, 0, 4].get(j).copied().unwrap_or(j)
-        } else if self.kind == MOUNT_CHEST {
-            // ロバ・ラバ・ラマ: Java 0 鞍・1 体（無い）・2〜 箱 → 統合版 0 鞍・1〜 箱
+        } else if self.kind == MOUNT_CHEST || self.kind == MOUNT_LLAMA {
+            // ロバ・ラバ・ラマ: Java 0 鞍・1 体（無い）・2〜 箱 → 統合版 0 鞍・1〜 箱。
+            // ラマは鞍を付けられない（Java の画面では 0 番が出ない）・1 番のじゅうたんは見せるだけ（send_window_content）
             match j {
+                0 if self.kind == MOUNT_LLAMA => usize::MAX,
                 0 => 0,
                 1 => usize::MAX,
                 j => j - 1,
@@ -53,10 +55,11 @@ impl Win {
     }
 }
 
-/// 動物・乗り物の持ち物（統合版の s.entity_inv）。馬（0 鞍・1 鎧）と、ロバ・ラバ・ラマ（0 鞍・1〜 箱）。
+/// 動物・乗り物の持ち物（統合版の s.entity_inv）。馬（0 鞍・1 鎧）と、ロバ・ラバ（0 鞍・1〜 箱）・ラマ（1〜 箱。じゅうたんは Mob.decor）。
 /// チェスト付きボート・トロッコ・ホッパー付きトロッコは ENT_BOX（ふつうの箱の窓）
 const MOUNT_HORSE: u8 = 201;
 const MOUNT_CHEST: u8 = 202;
+const MOUNT_LLAMA: u8 = 203;
 const ENT_BOX: u8 = 200;
 /// クラフター（統合版の ContainerTypeCrafter）。Java は crafter_3x3（MenuType 7）: 0〜8 並び・9〜44 持ち物・45 見本。
 /// 止めた場所は ContainerSetData の 0〜8（1 = 止めた）
@@ -68,6 +71,31 @@ static CRAFTER_OFF: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16:
 fn crafter_off(s: &Session, shared: &Shared) -> u16 {
     let Some(c) = s.container.filter(|c| c.ty == CRAFTER) else { return 0 };
     shared.world_in(s.dim).and_then(|w| w.block_entity(c.pos, &shared.blocks, shared.fallback_block)).map(|be| crate::game::blocks::hopper::crafter_disabled(&be)).unwrap_or(0)
+}
+
+/// 開いているクラフターに信号が入っているか（triggered_bit。Java の画面の矢印 = ContainerSetData の 9）
+fn crafter_powered(s: &Session, shared: &Shared) -> bool {
+    let Some(c) = s.container.filter(|c| c.ty == CRAFTER) else { return false };
+    shared.world_in(s.dim).and_then(|w| w.block_at(c.pos, &shared.blocks, shared.air, shared.fallback_block)).is_some_and(|rid| crate::game::blocks::state::get_b(&shared.blocks, rid, "triggered_bit"))
+}
+
+/// クラフターの結果の見本（Java の 45 番）。並びが変わったときだけレシピを引く。
+/// 作る物は信号が入ったときと同じ探し方（game/blocks/crafter.rs の find）
+fn crafter_preview(st: &mut super::station::State, s: &Session, shared: &Shared) -> Option<Stack> {
+    let mut grid: [Option<Stack>; 9] = Default::default();
+    for (i, g) in grid.iter_mut().enumerate() {
+        *g = s.inv.get(Inv::Opened, i).cloned();
+    }
+    let refs: Vec<Option<&Stack>> = grid.iter().map(|x| x.as_ref()).collect();
+    let key = equip_raw(&refs);
+    match &st.crafter_res {
+        Some((k, r)) if *k == key => r.clone(),
+        _ => {
+            let r = crate::game::blocks::crafter::find(&shared.tables, &grid);
+            st.crafter_res = Some((key, r.clone()));
+            r
+        }
+    }
 }
 
 fn is_smelter_kind(k: u8) -> bool {
@@ -219,6 +247,8 @@ pub(crate) struct JP {
     keepalive: (std::time::Instant, Option<i64>),
     acks: Vec<i32>,
     win: Option<Win>,
+    /// 持ち物を開いているラマの体のじゅうたん（ラマでなければ None。sync で毎 tick 入れる）
+    llama_body: Option<Option<Stack>>,
     /// 統合版から届いた入れ物の数値（ContainerSetData: 窓・番号・値）。窓を開いたあとに Java の形で送る
     wdata: Vec<(u8, i32, i32)>,
     /// タイトル・ボスバー・スコアボード・効果（display.rs）
@@ -376,6 +406,7 @@ pub(crate) fn join(js: &mut JavaServer, sessions: &mut HashMap<ConnId, Session>,
         keepalive: (std::time::Instant::now(), None),
         acks: vec![],
         win: None,
+        llama_body: None,
         wdata: vec![],
         disp: { let mut d = super::display::Display::default(); d.effects_reset(); d },
         forms: Default::default(),
@@ -682,6 +713,8 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
             1 => s.body.sprinting = s.body.food > 6,
             2 => s.body.sprinting = false,
             0 => s.body.sleeping = None,
+            // 乗っている間の持ち物キー（OPEN_INVENTORY）: 馬・ロバ・ラバ・ラマ・チェスト付きボートの持ち物を開く（ride.rs）
+            5 if s.body.riding.is_some() && !s.dead => s.events.push(Event::MountInv),
             // エリトラで飛び始めた（input.rs）
             6 => super::input::fall_flying(&mut jp.inp, s, shared),
             _ => {}
@@ -1282,8 +1315,11 @@ fn click(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaData, win: i3
                 if let Some(o) = other {
                     let a = get(s, at);
                     let b = get(s, o);
-                    put(s, at, b);
-                    put(s, o, a);
+                    // 置けない場所（鞍・体の場所、出来上がり、止めた場所、防具）へは入れ替えない（無い場所へ置くと物が消える）
+                    if b.as_ref().is_none_or(|b| accepts(wk, at, b, shared)) {
+                        put(s, at, b);
+                        put(s, o, a);
+                    }
                 }
             }
         }
@@ -1319,7 +1355,7 @@ fn click(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaData, win: i3
                 2 | 6 | 10 => {
                     let (kind, slots) = std::mem::replace(&mut jp.drag, (-1, vec![]));
                     if let Some(mut c) = jp.cursor.take() {
-                        let ats: Vec<(Inv, usize)> = slots.iter().filter_map(|&sl| win_slot(jp, win, sl)).filter(|a| get(s, *a).is_none_or(|h| h.same_kind(&c))).collect();
+                        let ats: Vec<(Inv, usize)> = slots.iter().filter_map(|&sl| win_slot(jp, win, sl)).filter(|a| get(s, *a).is_none_or(|h| h.same_kind(&c)) && accepts(wk, *a, &c, shared)).collect();
                         if !ats.is_empty() {
                             let per = match kind {
                                 0 => (c.count as usize / ats.len()).max(1) as u8,
@@ -1394,7 +1430,7 @@ fn accepts(kind: u8, at: (Inv, usize), st: &Stack, shared: &Shared) -> bool {
             // 馬の仲間: 0 は鞍だけ・馬の 1 は馬の鎧だけ
             (MOUNT_HORSE | MOUNT_CHEST, 0) => short == "saddle",
             (MOUNT_HORSE, 1) => short.ends_with("_horse_armor"),
-            (MOUNT_CHEST, usize::MAX) => false,
+            (MOUNT_CHEST | MOUNT_LLAMA, usize::MAX) => false,
             // クラフター: 止めた場所には置けない
             (CRAFTER, i) if i < 9 && CRAFTER_OFF.load(std::sync::atomic::Ordering::Relaxed) >> i & 1 == 1 => false,
             // かまど: 2 は出来上がり（置けない）・1 は燃料だけ
@@ -1883,6 +1919,8 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
     sync_body(jp, s, shared, data);
     // 地図の中身（物より先に。maps.rs）
     super::maps::sync(s, sessions, shared, data, tick, super::rpack::map_deco(&jp.uuid), &mut |w| jp.send(w));
+    // 開いている持ち物がラマなら、体のじゅうたん（馬の画面の 1 番に見せる）
+    jp.llama_body = s.entity_inv.and_then(|e| ents.mobs.list.get(&e.0)).filter(|m| matches!(m.def().id.as_str(), "minecraft:llama" | "minecraft:trader_llama")).map(|m| m.decor.clone());
     sync_inventory(jp, s, shared, data);
     super::ents::sync(jp, s, sessions, shared, ents, data, roster);
     // 乗っている人（SET_PASSENGERS。ride.rs）
@@ -2007,15 +2045,15 @@ fn sync_inventory(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
             let size = s.inv.opened.as_ref().map(|v| v.len()).unwrap_or(0);
             let ent = s.entity_inv.filter(|e| e.1 == b && s.container.is_none());
             let kind = match (s.container, &s.trading) {
-                _ if ent.is_some() && s.inv.horse => if size == 2 { MOUNT_HORSE } else { MOUNT_CHEST },
+                _ if ent.is_some() && s.inv.horse => if size == 2 { MOUNT_HORSE } else if jp.llama_body.is_some() { MOUNT_LLAMA } else { MOUNT_CHEST },
                 _ if ent.is_some() => ENT_BOX,
                 (None, Some(_)) => super::station::TRADE,
                 (c, _) => c.map(|c| c.ty).unwrap_or(0),
             };
             // 馬の仲間は MOUNT_SCREEN_OPEN（窓・箱の列の数・エンティティ）。欄は 0 鞍・1 体の鎧・2〜 箱（列×3）
             let mut mount_open = false;
-            if let (Some(e), true) = (ent, kind == MOUNT_HORSE || kind == MOUNT_CHEST) {
-                let cols = if kind == MOUNT_CHEST { size.saturating_sub(1) / 3 } else { 0 };
+            if let (Some(e), true) = (ent, matches!(kind, MOUNT_HORSE | MOUNT_CHEST | MOUNT_LLAMA)) {
+                let cols = if kind == MOUNT_HORSE { 0 } else { size.saturating_sub(1) / 3 };
                 let id = (jp.win.as_ref().map(|w| w.id).unwrap_or(0) % 100) + 1;
                 let mut w = pk!(data, "CLIENTBOUND_MOUNT_SCREEN_OPEN");
                 w.varint(id as i32).varint(cols as i32).i32(e.0 as i32);
@@ -2101,6 +2139,12 @@ fn sync_inventory(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
                 }
             }
             jp.station.crafter_off = Some(off);
+        }
+        // 信号が入っている（9 番。画面の矢印が赤くなる）
+        let on = crafter_powered(s, shared);
+        if jp.station.crafter_on != Some(on) {
+            jp.station.crafter_on = Some(on);
+            set_data(jp, data, id, 9, on as i32);
         }
     }
     // 書見台のページ（property 0。lectern.rs）
@@ -2201,11 +2245,18 @@ fn set_data(jp: &JP, data: &JavaData, win: u8, key: i16, v: i32) {
 }
 
 fn send_window_content(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
+    // クラフターは持ち物の後ろ（45 番）に結果の見本が付く（CrafterMenu: 0〜8 並び・9〜44 持ち物・45 見本）
+    let preview = if jp.win.as_ref().is_some_and(|w| w.kind == CRAFTER) { Some(crafter_preview(&mut jp.station, s, shared)) } else { None };
     let Some(win) = &jp.win else { return };
     let mut w = pk!(data, "CLIENTBOUND_CONTAINER_SET_CONTENT");
     jp.state_id = jp.state_id.wrapping_add(1);
-    w.varint(win.id as i32).varint(jp.state_id).varint((win.size + 36) as i32);
+    w.varint(win.id as i32).varint(jp.state_id).varint((win.size + 36 + preview.is_some() as usize) as i32);
     for i in 0..win.size {
+        if win.kind == MOUNT_LLAMA && i == 1 {
+            // ラマの体の場所: 着けているじゅうたん（空で送ると、クライアントのラマからじゅうたんが消えて見える）
+            write_slot(&mut w, jitem(data, shared, jp.llama_body.as_ref().and_then(|b| b.as_ref())));
+            continue;
+        }
         if win.kind == CRAFT && i == 0 {
             // 出来上がり（並びから出した結果。空で送ると 5 tick ごとに消えて見える）
             write_slot(&mut w, jp.craft_sent);
@@ -2232,6 +2283,9 @@ fn send_window_content(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaDat
     }
     for i in (9..36).chain(0..9) {
         write_slot(&mut w, jitem(data, shared, s.inv.get(Inv::Main, i)));
+    }
+    if let Some(p) = &preview {
+        write_slot(&mut w, jitem(data, shared, p.as_ref()));
     }
     write_slot(&mut w, jitem(data, shared, jp.cursor.as_ref()));
     jp.send(w);
