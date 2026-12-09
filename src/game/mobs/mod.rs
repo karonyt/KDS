@@ -52,6 +52,7 @@ pub mod bp_gear;
 pub mod door_break;
 pub mod ravager;
 pub mod zhunt;
+pub mod jockey;
 pub mod hanging;
 pub mod eye;
 pub mod wither;
@@ -127,6 +128,12 @@ pub struct Ai {
     pub tempted: Option<ConnId>,
     /// 決まった振る舞いのモブの状態（newmob.rs）
     pub x: newmob::X,
+    /// 子供のゾンビの仲間のジョッキー（jockey.rs。find_mount）: 0 = ちがう、1〜 = 乗る相手を探す（失敗の数 + 1）
+    pub jockey: u8,
+    /// 乗りに行く相手（モブ・その場所・向かい始めた tick）。ai::think がそこへ歩く
+    pub jockey_to: Option<(u64, [f32; 3], u64)>,
+    /// 乗っている席（乗り物から見た 横・上・前後。ride.rs の mob_riders と、見た目の 56）
+    pub jockey_seat: Option<[f32; 3]>,
 }
 
 pub struct Mob {
@@ -488,6 +495,9 @@ impl Mob {
         if self.convert_at > 0 {
             f |= 1 << 40; // 震える（治している最中のゾンビ村人）
         }
+        if self.mount.is_some() && self.ai.jockey_seat.is_some() {
+            f |= 1 << 2; // 乗っている（ジョッキー。jockey.rs）
+        }
         f | self.ai.x.lo
     }
     fn write_meta(&self, w: &mut Writer) {
@@ -516,7 +526,8 @@ impl Mob {
             + beam.is_some() as u32
             + (d.id == npc::ID) as u32
             + tame::meta_count(self)
-            + ambient::meta_count(self);
+            + ambient::meta_count(self)
+            + self.ai.jockey_seat.is_some() as u32;
         w.varu32(n);
         if d.id == npc::ID {
             ty(w, 40, 4);
@@ -637,6 +648,11 @@ impl Mob {
         }
         tame::write_meta(self, w);
         ambient::write_meta(self, w);
+        if let Some(seat) = self.ai.jockey_seat {
+            // 乗っている席（RiderSeatPosition。人が乗るときの 56 と同じ。jockey.rs）
+            ty(w, 56, 8);
+            w.vec3(seat);
+        }
         if let Some(st) = &self.stand {
             // 防具立て: StructuralIntegrity・HurtTime・HurtDirection・姿勢（PoseIndex）
             armor_stand::write_meta(st, w);
@@ -827,6 +843,13 @@ impl Mobs {
             let ctx = defs::LootCtx { killed_by_player: false, looting: 0, on_fire: false, color: 0, difficulty: shared.body.difficulty(), luck: 0 };
             rolled = tables().roll(t, &ctx, &shared.tables, &mut self.rng);
         }
+        // フロストバイトの投げる型（ai.rs の frostbite_ranged。4 体に 1 体）は氷の玉を手に持って出る（frostbite.json の ranged_equipment:
+        // frostbite_ranged_equipment.json は氷の玉 1 つ。投げる型は「手に氷の玉」が条件。バニラの定義から。BDS では未確認）
+        if d.id == "minecraft:frostbite" && event.is_some() && ai::frostbite_ranged_rid(rid) {
+            if let Some(i) = shared.tables.by_name("minecraft:ice_ball") {
+                rolled.push(Stack { id: i.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 });
+            }
+        }
         let equipment = None;
         // 村人は出来事で職業を決める（/summon は職業つき・村で湧くのは無職。villager.rs）
         let variant = villager::initial_variant(d, event, &mut self.rng);
@@ -951,8 +974,11 @@ impl Mobs {
         }
         // ゾンビの仲間の子供（5%。more.rs）
         if event.is_some_and(|ev| more::zombie_baby_on_spawn(&d.id, ev, &mut self.rng)) {
+            // 子供の 15% はジョッキー（近くのモブへ乗りに行く。jockey.rs）
+            let jockey = event.is_some_and(|ev| jockey::on_spawn(&d.id, ev, &mut self.rng));
             let m = self.list.get_mut(&rid).unwrap();
             m.baby_ticks = i32::MAX / 2;
+            m.ai.jockey = jockey as u8;
             m.meta_dirty = true;
         }
         if d.special != newmob::Special::None {
@@ -2220,6 +2246,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     let mut path_budget = 4usize;
     let mut gone = vec![];
     let mut died = vec![];
+    let mut doused: Vec<([i32; 3], [f32; 3], f32)> = vec![];
     let mut rng = std::mem::replace(&mut m.rng, Rng::new());
     let mut buf = std::mem::take(&mut m.buf);
     // 乗っている乗り物を先に動かす（ride.rs）・トロッコ（cart.rs）
@@ -2306,7 +2333,23 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             mob.head_wet = water;
             mob.meta_dirty = true;
         }
-        let lava = physics::in_lava(terrain, shared, mob.pos);
+        // 大釜の中（溶岩なら溶岩と同じ・水なら火が消える。survival.rs cauldron_douse）
+        let cauldron = if mob.fire_ticks > 0 || !d.fire_immune {
+            let cell = [mob.pos[0].floor() as i32, (mob.pos[1] + 0.01).floor() as i32, mob.pos[2].floor() as i32];
+            match shared.body.kinds.get(&terrain.block(shared, cell)) {
+                Some(crate::game::survival::Kind::CauldronLava) => Some((cell, true)),
+                Some(crate::game::survival::Kind::CauldronWater) => Some((cell, false)),
+                // 溶岩の大釜は縁に立っても燃える（BDS: 中に入れない幅の牛を上に出すと燃えて死んだ）
+                _ if mob.on_ground && mob.pos[1] - mob.pos[1].floor() < 0.06 => {
+                    let below = [cell[0], (mob.pos[1] - 0.05).floor() as i32, cell[2]];
+                    matches!(shared.body.kinds.get(&terrain.block(shared, below)), Some(crate::game::survival::Kind::CauldronLava)).then_some((below, true))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let lava = physics::in_lava(terrain, shared, mob.pos) || matches!(cauldron, Some((_, true)));
         let idle = driven || mob.rail || ((mob.on_ground || !d.gravity) && mob.ai.goal.is_none() && mob.vel.iter().all(|v| v.abs() < 1e-3) && !water && mob.age % 20 != 0);
         if !idle {
             ai::steer(mob, &mut ai::Ctx { sh: shared, t: terrain, players, tick: now, rng: &mut rng, sky, difficulty, path_budget: &mut path_budget, actions: &mut actions }, water);
@@ -2430,6 +2473,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 mob.fire_ticks = mob.fire_ticks.max(160);
             }
         }
+        if let (true, Some((cell, false))) = (mob.fire_ticks > 0, cauldron) {
+            mob.fire_ticks = 0;
+            doused.push((cell, mob.pos, d.width / 2.0));
+        }
         if mob.fire_ticks > 0 {
             mob.fire_ticks -= 1;
             if mob.fire_ticks % 20 == 0 && mob.hurt(1.0, &Hit { player: None, fire: true, from: None, kb: 0.0, cause: "fire_tick" }, out) > 0.0 && mob.health <= 0.0 {
@@ -2511,6 +2558,11 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     ph.push(("動かす", started.elapsed().as_micros()));
     // 死ぬ（スライムは分かれる: slime.rs）
     let mut splits: Vec<(usize, i32, [f32; 3], i32)> = vec![];
+    for (cell, at, hw) in doused {
+        for pkt in crate::game::survival::cauldron_douse(shared, cell, at, hw) {
+            out.broadcast(sessions, &pkt, None);
+        }
+    }
     for rid in died {
         if let Some(mob) = m.list.get_mut(&rid) {
             let _dim = crate::game::dim::enter(mob.dim);
@@ -2591,6 +2643,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     // 行動パックのモブが shareables で拾う（bp_gear.rs。バニラのモブは上の gear::pickup_tick）
     bp_gear::tick(&mut m, shared, ents, sessions, out);
     phantom::tick(&mut m, shared, sessions, &mut rng, difficulty);
+    // 子供のゾンビの仲間のジョッキー（jockey.rs。乗る相手を探す・乗り物を狙う相手へ向かわせる）
+    jockey::tick(&mut m, &players);
     ride::mob_riders(&mut m, out);
     vdoor::tick(&mut m, shared, sessions, out);
     door_break::tick(&mut m, shared, sessions, out, &mut rng);

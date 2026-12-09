@@ -892,3 +892,42 @@ fn piston_breaks_sign_with_be() {
     assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Drop(q, _, Some(_)) if *q == [11, Y, 15])), "看板は壊れて後始末へ");
     assert!(h.w.bes.get(&[11, Y, 15]).is_none());
 }
+
+/// ジュークボックス: 再生中だけ隣へ信号 15（線・ランプ・下のホッパーの止め）。隣のブロックの先へは伝えない（強い信号ではない）。
+/// 曲が終われば消える（Java 26.4 の JukeboxBlock.ownSignal から。BDS では未確認）
+#[test]
+fn jukebox_playing_signal() {
+    let j = [700, Y, 700];
+    let mut h = H::new();
+    h.build(&[
+        (j, b("jukebox", &[])),
+        ([701, Y - 1, 700], data().stone),
+        ([701, Y, 700], wire()),
+        ([700, Y, 701], lamp()),
+        ([700, Y - 1, 700], b("hopper", &[])),
+        ([699, Y, 700], data().stone),
+        ([698, Y - 1, 700], data().stone),
+        ([698, Y, 700], wire()),
+    ]);
+    let toggled = |h: &mut H| {
+        let r = h.get([700, Y - 1, 700]);
+        state::get_b(&data().blocks, r, "toggle_bit")
+    };
+    assert_eq!(h.wire([701, Y, 700]), 0);
+    assert!(!toggled(&mut h));
+    // 鳴り始めた（記録が変わった知らせ = old == new）
+    crate::game::blocks::jukebox::test_set(j, true);
+    h.e.changed(&data().t, &mut h.w, j, 0, 0, h.now);
+    h.run(10);
+    assert_eq!(h.wire([701, Y, 700]), 15, "隣の線");
+    assert!(matches!(h.kind([700, Y, 701]), K::Lamp { lit: true }), "隣のランプ");
+    assert!(toggled(&mut h), "下のホッパーは止まる");
+    assert_eq!(h.wire([698, Y, 700]), 0, "隣の石の先の線へは伝えない");
+    // 曲が終わった
+    crate::game::blocks::jukebox::test_set(j, false);
+    h.e.changed(&data().t, &mut h.w, j, 0, 0, h.now);
+    h.run(10);
+    assert_eq!(h.wire([701, Y, 700]), 0);
+    assert!(matches!(h.kind([700, Y, 701]), K::Lamp { lit: false }));
+    assert!(!toggled(&mut h), "下のホッパーが動き出す");
+}

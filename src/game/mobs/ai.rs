@@ -161,6 +161,13 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
         m.ai.goal = None;
         m.ai.path.clear();
     }
+    // ジョッキー（jockey.rs）: 乗る相手へ向かう（find_mount は priority 1。人を狙うより先）
+    if let Some((_, to, _)) = m.ai.jockey_to.filter(|_| m.mount.is_none()) {
+        m.ai.look_at = Some(to);
+        go_to(m, c, to, 1.0);
+        face(m);
+        return;
+    }
     // 決まった振る舞いのモブ（newmob.rs）
     if d.special != super::newmob::Special::None && super::newmob::think(m, c) {
         face(m);
@@ -214,7 +221,14 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                     m.ai.look_at = Some(p.eye);
                     go_to(m, c, p.feet, 1.0);
                     if dist <= 16.0 && m.ai.attack_cd == 0 && sees(c, m.eye(), p.eye) {
-                        m.ai.attack_cd = ((1.0 + c.rng.f32()) * 20.0) as u32;
+                        // 投げる間隔は難しさで変わる（frostbite.json の ranged_mode_easy 3 秒・normal 1〜2 秒・hard 0.75〜1.5 秒。
+                        // やさしい・むずかしいはバニラの定義から。BDS では未確認）
+                        let (lo, hi) = match c.difficulty {
+                            x if x <= 1 => (3.0, 3.0),
+                            2 => (1.0, 2.0),
+                            _ => (0.75, 1.5),
+                        };
+                        m.ai.attack_cd = ((lo + c.rng.f32() * (hi - lo)) * 20.0) as u32;
                         c.actions.push(Action::Shoot { mob: m.rid, to: [p.feet[0], p.feet[1] + 1.0, p.feet[2]] });
                     }
                 }
@@ -671,7 +685,12 @@ pub fn ender_holdable(sh: &Shared, rid: u32) -> bool {
 
 /// フロストバイトが投げる型か（出たときに 25%。番号から決めるので、保存をまたいでも同じ個体は同じ）
 pub(super) fn frostbite_ranged(m: &Mob) -> bool {
-    (m.rid.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) % 4 == 0
+    frostbite_ranged_rid(m.rid)
+}
+
+/// 同じ決め方を番号から（出る前に手の物を決める: mod.rs の spawn_ex）
+pub(super) fn frostbite_ranged_rid(rid: u64) -> bool {
+    (rid.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) % 4 == 0
 }
 
 pub(super) fn chase_and_hit(m: &mut Mob, c: &mut Ctx, p: &PlayerView) {
@@ -691,6 +710,10 @@ pub(super) fn chase_and_hit(m: &mut Mob, c: &mut Ctx, p: &PlayerView) {
         }
         m.ai.goal = None;
         m.ai.path.clear();
+        return;
+    }
+    // モブに乗っている（ジョッキー・ラヴェジャーの襲撃者）: 自分では歩かない（道も探さない。動かすのは乗り物）
+    if m.mount.is_some() {
         return;
     }
     // クモは 2〜4 ブロックで飛びかかる

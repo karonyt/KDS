@@ -492,6 +492,9 @@ pub fn process(
                 Event::EntityInv(closed) => {
                     super::mobs::ride::inventory_changed(ents, sessions, shared, id, closed, out);
                 }
+                Event::MountInv => {
+                    super::mobs::ride::open_ridden_inventory(ents, sessions, shared, id, out);
+                }
                 Event::VehicleMove(rid, pos, yaw) => {
                     // チート対策: 乗り物の瞬間移動（1 回に 10 ブロック以上）は受け取らず、元の位置を送り直す
                     if let Some(m) = ents.mobs.list.get(&rid) {

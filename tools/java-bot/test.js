@@ -1,6 +1,7 @@
 // Java 版の入口（src/java）の試験。mineflayer（26.3 のデータを足したもの）で入って、確認OK / 確認NG を出す。
 // 使い方: NODE_PATH=<node_modules> node tools/java-bot/test.js <host> <port> <試験> [名前]
 //   試験: ping | join | chunks | move | break | place | win（かまど・クラフト・作業台・看板）| frame（額縁）| see:<統合版の人の表示名> | all
+//         mountinv（チェスト付きのロバの持ち物 = 馬の画面）| crafter（クラフターの結果の見本）は all に入っていない（1 つずつ流す）
 // node_modules は /srv/bulk/work/agent-java（README.md の手順で 26.3 を足す）。
 'use strict'
 const mc = require('minecraft-protocol')
@@ -500,6 +501,111 @@ async function ride (b) {
     if (Math.abs(x1 - x0) > 0.3) ok(`トロッコ: 前を押して動いた（z ${x0.toFixed(1)} → ${x1.toFixed(1)}）`); else ng(`トロッコ: 動かない（z ${x0.toFixed(1)} → ${x1.toFixed(1)}）`)
     await off('トロッコ')
   }
+}
+
+// 窓の中身をサーバーから届いたまま見る（window_items。mineflayer は馬の画面・クラフターの欄の数を知らないので、クリックも生のパケットで送る）
+function rawWindow (b) {
+  const st = { id: null, cols: null, ent: null, items: null, carried: null }
+  const nameOf = (it) => (it && it.itemCount > 0 ? `${(b.registry.items[it.itemId] || {}).name}×${it.itemCount}` : null)
+  b._client.on('open_horse_window', (d) => { st.id = d.windowId; st.cols = d.nbSlots; st.ent = d.entityId; st.items = null })
+  b._client.on('open_window', (d) => { st.id = d.windowId; st.cols = null; st.ent = null; st.items = null })
+  b._client.on('window_items', (d) => { if (d.windowId !== 0 && d.windowId === st.id) { st.items = d.items.map(nameOf); st.carried = nameOf(d.carriedItem) } })
+  st.click = (slot, button = 0, mode = 0) => b._client.write('window_click', { windowId: st.id, stateId: 0, slot, mouseButton: button, mode, changedSlots: [], cursorItem: undefined })
+  // 次に届く中身（サーバーは開いた窓の中身を 5 tick ごとに送り直す）で cond が真になるまで待つ
+  st.until = async (cond, ms = 3000) => { for (let t = 0; t < ms; t += 100) { if (st.items && cond(st.items)) return true; await sleep(100) } return false }
+  st.close = async () => { if (b.currentWindow) b.closeWindow(b.currentWindow); else if (st.id !== null) b._client.write('close_window', { windowId: st.id }); st.id = null; st.items = null; await sleep(800) }
+  return st
+}
+
+// 馬の仲間の持ち物（馬の画面 = open_horse_window。欄は 0 鞍・1 体・2〜 箱（列×3）・そのあと持ち物 36）:
+// チェストを付けたロバをしゃがんで開く → 箱の列 5・欄 53 → 箱に入れる → 閉じて開き直しても残る → 体の場所（無い）へ数字キーで置いても物が消えない
+// → 乗って持ち物キー（entity_action の open_inventory）でも開く
+async function mountinv (b) {
+  b.chat('/gamemode survival')
+  b.chat('/clear')
+  b.chat(`/give .${name} chest 1`)
+  b.chat(`/give .${name} diamond 3`)
+  b.chat('/summon donkey ~2 ~ ~2 0 0 minecraft:on_tame')
+  await sleep(2500)
+  const st = rawWindow(b)
+  const donkey = b.nearestEntity((e) => e.name === 'donkey')
+  if (!donkey) { ng('ロバが見えない'); return }
+  const touch = async () => { await b.lookAt(donkey.position.offset(0, 0.7, 0), true); b.activateEntity(donkey).catch(() => {}) }
+  const open = async (label, how) => {
+    st.id = null
+    await how()
+    for (let t = 0; t < 4000 && st.id === null; t += 100) await sleep(100)
+    if (st.id === null || st.ent !== donkey.id) { ng(`${label}: 馬の画面が開かない（窓 ${st.id}・相手 ${st.ent}）`); return false }
+    await st.until(() => true)
+    if (st.cols === 5 && st.items && st.items.length === 53) ok(`${label}: 馬の画面が開いた（箱の列 ${st.cols}・欄 ${st.items.length} = 鞍 1 + 体 1 + 箱 15 + 持ち物 36）`)
+    else { ng(`${label}: 箱の列 ${st.cols}・欄 ${st.items && st.items.length}（5・53 のはず）`); return false }
+    return true
+  }
+  // チェストを付ける（手に持って触る）
+  const chest = b.inventory.items().find((i) => i.name === 'chest')
+  if (!chest) { ng('chest が持ち物に無い'); return }
+  await b.equip(chest, 'hand')
+  await touch()
+  await sleep(1200)
+  if (count(b, 'chest') === 0) ok('ロバにチェストを付けた（手の chest が減った）'); else ng(`ロバにチェストが付かない（chest ${count(b, 'chest')}）`)
+  // しゃがんで開く
+  b.setControlState('sneak', true); await sleep(500)
+  if (!await open('しゃがんで触る', touch)) { b.setControlState('sneak', false); return }
+  const find = (n, from) => st.items.findIndex((x, i) => i >= from && x && x.startsWith(n + '×'))
+  const src = find('diamond', 17)
+  if (src < 0) { ng(`馬の画面の持ち物に diamond が無い: ${JSON.stringify(st.items)}`); return }
+  st.click(src); st.click(2)
+  if (await st.until((it) => it[2] === 'diamond×3' && !it[src])) ok(`箱の 1 つ目（2 番）に入れた: ${st.items[2]}`); else ng(`箱に入らない: 2 番 ${st.items[2]}・元 ${st.items[src]}`)
+  await st.close()
+  if (await open('開き直し', touch) && st.items[2] === 'diamond×3') ok('閉じて開き直しても箱の中身が残っている'); else ng(`開き直すと中身が違う: ${st.items && st.items[2]}`)
+  // 取り出してホットバーの 1 つ目（44 番）へ → 体の場所（1 番。ロバには無い）へ数字キー → 消えずに残る → シフトクリックで箱へ
+  st.click(2); st.click(44)
+  await st.until((it) => it[44] === 'diamond×3')
+  st.click(1, 0, 2)
+  await sleep(700)
+  if (st.items[44] === 'diamond×3' && !st.items[1]) ok('体の場所（ロバには無い）へ数字キーで置いても物は消えない'); else ng(`数字キーのあと: 44 番 ${st.items[44]}・1 番 ${st.items[1]}`)
+  st.click(44, 0, 1)
+  if (await st.until((it) => it[2] === 'diamond×3' && !it[44])) ok('シフトクリックで箱へ入った（鞍・体の場所は飛ばす）'); else ng(`シフトクリック: ${JSON.stringify(st.items.slice(0, 5))}・44 番 ${st.items[44]}`)
+  await st.close()
+  b.setControlState('sneak', false); await sleep(600)
+  // 乗って、持ち物キー
+  const m = new Promise((res) => b.once('mount', res))
+  await touch()
+  try { await withTimeout(m, 4000, 'ロバに乗る') } catch (err) { ng(err.message); return }
+  if (await open('乗って持ち物キー', async () => b._client.write('entity_action', { entityId: b.entity.id, actionId: 'open_inventory', jumpBoost: 0 })) && st.items[2] === 'diamond×3') ok('乗っている間の持ち物キーでロバの箱が見える')
+  else ng(`乗って持ち物キー: 中身 ${st.items && st.items[2]}`)
+  await st.close()
+  b.setControlState('sneak', true); await sleep(500); b.setControlState('sneak', false); await sleep(500)
+  // 片づける（出現地点に残すと、あとの all の歩く・壊すの確認の邪魔になる）
+  b.chat('/kill @e[type=donkey]'); await sleep(600); b.chat('/kill @e[type=item]'); await sleep(400)
+}
+
+// クラフター（crafter_3x3: 0〜8 並び・9〜44 持ち物・45 結果の見本）: 原木を 1 つ置く → 45 番に oak_planks×4 → 見本は取れない → 並びを空にすると見本も消える
+async function crafter (b) {
+  b.chat('/gamemode survival')
+  b.chat('/clear')
+  b.chat(`/give .${name} oak_log 2`)
+  const cp = b.entity.position.floored().offset(2, 0, 0)
+  b.chat(`/setblock ${cp.x} ${cp.y} ${cp.z} crafter`)
+  await sleep(2000)
+  const st = rawWindow(b)
+  const w = await openAt(b, cp)
+  await st.until(() => true)
+  if (String(w.type).includes('crafter') && st.items && st.items.length === 46) ok(`クラフターの窓が開いた（${w.type}・欄 ${st.items.length} = 並び 9 + 持ち物 36 + 見本 1）`)
+  else { ng(`クラフターの窓: ${w.type}・欄 ${st.items && st.items.length}（46 のはず）`); return }
+  if (!st.items[45]) ok('並びが空のとき、見本（45 番）は空'); else ng(`並びが空なのに見本: ${st.items[45]}`)
+  const src = st.items.findIndex((x, i) => i >= 9 && i < 45 && x && x.startsWith('oak_log×'))
+  if (src < 0) { ng(`クラフターの窓の持ち物に oak_log が無い: ${JSON.stringify(st.items)}`); return }
+  st.click(src); st.click(0, 1); st.click(src)
+  if (await st.until((it) => it[0] === 'oak_log×1' && it[45] === 'oak_planks×4')) ok(`原木を 1 つ置くと見本（45 番）に ${st.items[45]}`); else ng(`見本が出ない: 0 番 ${st.items[0]}・45 番 ${st.items[45]}`)
+  st.click(45); st.click(45, 0, 1)
+  await sleep(800)
+  if (!st.carried && st.items[45] === 'oak_planks×4' && !st.items.slice(9, 45).some((x) => x && x.startsWith('oak_planks'))) ok('見本は取れない（手にも持ち物にも入らない）'); else ng(`見本を押したあと: 手 ${st.carried}・45 番 ${st.items[45]}`)
+  st.click(0, 0, 1)
+  if (await st.until((it) => !it[0] && !it[45])) ok('並びを空にすると見本も消える'); else ng(`並びを空にしたあと: 0 番 ${st.items[0]}・45 番 ${st.items[45]}`)
+  await st.close()
+  // 片づける（出現地点に残すと、あとの all の歩く確認の邪魔になる）
+  b.chat(`/setblock ${cp.x} ${cp.y} ${cp.z} air`); await sleep(400)
 }
 
 // フォーム（試験用パック bp/formtest を run.sh の FORMS=1 で入れる）: show_dialog が来て、返事（custom_click_action）がスクリプトに届くか
@@ -1565,6 +1671,8 @@ async function frame2 (b) {
     if (test === 'complete' || test === 'tab' || test === 'all') await complete(b)
     if (test === 'shoot') { await chunks(b); await shoot(b) }
     if (test === 'ride') { await chunks(b); await ride(b) }
+    if (test === 'mountinv') { await chunks(b); await mountinv(b) }
+    if (test === 'crafter') { await chunks(b); await crafter(b) }
     if (test === 'trade') { await chunks(b); await trade(b) }
     if (test === 'stations') { await chunks(b); await stations(b) }
     if (test === 'use' || test === 'all') { if (test === 'use') await chunks(b); await use(b) }

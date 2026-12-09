@@ -111,6 +111,10 @@ pub(crate) struct State {
     pub page: Option<i32>,
     /// クラフターの送った止めた場所（play.rs）
     pub crafter_off: Option<u16>,
+    /// クラフターの送った信号の有無（play.rs）
+    pub crafter_on: Option<bool>,
+    /// クラフターの結果の見本（並びの指紋・作れる物。play.rs）
+    pub crafter_res: Option<(u64, Option<Stack>)>,
 }
 
 impl State {

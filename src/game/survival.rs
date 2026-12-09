@@ -159,6 +159,32 @@ pub enum Kind {
     Magma,
     /// 甘いベリーの茂み（growth）
     SweetBerry(u8),
+    /// 水の入った大釜（中に入ると火が消えて 1 目盛り減る）
+    CauldronWater,
+    /// 溶岩の入った大釜（中に入ると溶岩と同じ）
+    CauldronLava,
+}
+
+/// 燃えている物が水の大釜（cell）に入った: 1 目盛り減らして、配るパケット（UpdateBlock と音 fizz）を返す。
+/// BDS 1.26.70.3: 日光で燃え続けるゾンビを満杯の大釜に入れると、2 tick ごとに 1 目盛りずつ減って 0.6 秒で空になった。
+/// 1 回ごとに LevelEvent 2029（fizz の粒。data 513・位置は体の箱の角 = 位置 − 幅の半分）・UpdateBlock・
+/// 大釜のブロックエンティティ・音 fizz（入った物の位置）。half_w は体の幅の半分。
+pub fn cauldron_douse(shared: &Shared, cell: [i32; 3], at: [f32; 3], half_w: f32) -> Vec<Vec<u8>> {
+    use super::blocks::state::{self, V};
+    let Some(w) = shared.world() else { return vec![] };
+    let Some(r) = w.block_at(cell, &shared.blocks, shared.air, shared.fallback_block) else { return vec![] };
+    let lvl = state::get_i(&shared.blocks, r, "fill_level").unwrap_or(0);
+    if state::short(&shared.blocks, r) != "cauldron" || lvl <= 0 {
+        return vec![];
+    }
+    let nr = state::set(&shared.blocks, r, &[("fill_level", V::I(lvl - 1))]);
+    if !w.set_block(cell, nr, &shared.blocks, shared.air, shared.fallback_block) {
+        return vec![];
+    }
+    let mut v = vec![crate::proto::packets::level_event(2029, [at[0] - half_w, at[1], at[2] - half_w], 513), crate::proto::packets::update_block(cell, nr)];
+    v.extend(super::blocks::cauldron_be(shared, cell));
+    v.push(super::mobs::mob_sound("fizz", at, ""));
+    v
 }
 
 /// 体まわりの、起動時に一度作る表と、全体の値。
@@ -184,6 +210,11 @@ impl BodyShared {
                 "minecraft:soul_campfire" if st("extinguished") == 0 => Kind::Campfire(2.0),
                 "minecraft:cactus" => Kind::Cactus,
                 "minecraft:magma" => Kind::Magma,
+                "minecraft:cauldron" if st("fill_level") > 0 => match b.states.str("cauldron_liquid") {
+                    Some("lava") => Kind::CauldronLava,
+                    Some("water") => Kind::CauldronWater,
+                    _ => continue,
+                },
                 "minecraft:sweet_berry_bush" => Kind::SweetBerry(st("growth") as u8),
                 _ => continue,
             };
@@ -279,6 +310,8 @@ pub struct Death {
 // ---- 体の状態 ----
 
 pub struct Body {
+    /// 水の大釜で火が消えた（その大釜。tick の呼び出し側が 1 目盛り減らして配る）
+    pub douse: Option<[i32; 3]>,
     /// エンチャントテーブルの種（エンチャントするたびに変わる）
     pub enchant_seed: u32,
     pub food: i32,
@@ -372,11 +405,14 @@ struct Env {
     cactus: bool,
     berry: bool,
     magma_below: bool,
+    /// 足が水の大釜の中（その位置）
+    cauldron: Option<[i32; 3]>,
 }
 
 impl Default for Body {
     fn default() -> Self {
         Self {
+            douse: None,
             enchant_seed: 0,
             riding: None,
             sleeping: None,
@@ -1616,6 +1652,8 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
                 match *k {
                     Kind::Lava => env.lava |= inside || by == y0,
                     Kind::Water(_) if by == y0 && inside => env.water_feet = true,
+                    Kind::CauldronLava if by == y0 && inside => env.lava = true,
+                    Kind::CauldronWater if by == y0 && inside => env.cauldron = Some([bx, by, bz]),
                     Kind::Fire(d) | Kind::Campfire(d) if inside => env.fire = env.fire.max(d),
                     Kind::Cactus => env.cactus = true,
                     Kind::SweetBerry(g) if inside && g > 0 => env.berry = true,
@@ -1645,6 +1683,10 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
     // 足の下（マグマ）
     let below = get([x.floor() as i32, (feet - 0.05).floor() as i32, z.floor() as i32]);
     env.magma_below = kinds.get(&below) == Some(&Kind::Magma) && (feet - feet.floor()) < 0.06;
+    // 溶岩の大釜は縁に立っても燃える（BDS 1.26.70.3: 中に入れない幅の牛を上に出すと燃えて死んだ）
+    if kinds.get(&below) == Some(&Kind::CauldronLava) && (feet - feet.floor()) < 0.06 {
+        env.lava = true;
+    }
     // 焚き火は上に立っても燃える（足の下が焚き火）
     if let Some(Kind::Campfire(d)) = kinds.get(&below) {
         env.fire = env.fire.max(*d);
@@ -1789,6 +1831,10 @@ fn tick_one(s: &mut Session, shared: &Shared) {
     if s.body.fire_ticks > 0 {
         if env.water_feet || env.eye_water {
             s.body.fire_ticks = 0;
+        } else if let Some(c) = env.cauldron {
+            // 水の大釜で消える（1 目盛り減る。配るのは呼び出し側）
+            s.body.fire_ticks = 0;
+            s.body.douse = Some(c);
         } else {
             s.body.fire_ticks -= 1;
             if s.body.fire_ticks % 20 == 0 {
@@ -1962,6 +2008,14 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
             // この人の次元で（環境のダメージ・空気など。src/game/dim.rs）
             let _dim = super::dim::enter(s.dim);
             tick_one(s, shared);
+        }
+        if let Some(c) = s.body.douse.take() {
+            // 位置は目の高さで持っているので足へ
+            let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
+            for pkt in cauldron_douse(shared, c, feet, 0.3) {
+                s.queue(pkt.clone());
+                to_all.push((id, pkt));
+            }
         }
         // クロスボウを引いている音（BDS 1.26.66: 引き始め start・10 tick で middle・引き終わりで end。12/8 gt-join cmb の音）
         if let Some((start, item)) = s.body.using {

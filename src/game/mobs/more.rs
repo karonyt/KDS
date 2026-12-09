@@ -58,6 +58,9 @@ pub fn fix_def(d: &mut MobDef) {
         }
         // ホグリンも attack が [3,9]（表では 0 になり殴らなかった）。人へは平均、モブへは振る
         _ if d.id == "minecraft:hoglin" && d.attack <= 0.0 => d.attack = 6.0,
+        // フロストバイトの殴る間隔は 1.5 秒（frostbite.json の melee_mode: melee_box_attack の cooldown_time 1.5。ほかのゾンビは既定の 1 秒。
+        // バニラの定義から。BDS では未確認）
+        _ if d.id == "minecraft:frostbite" => d.melee_cd = 30,
         Special::Creaking => d.hostile = false,
         // 小の硫黄キューブ: スライムボールに誘われ、食べると育つ（ageable 1200 秒・tempt slime_ball）
         Special::SulfurCube => {
@@ -145,7 +148,7 @@ pub fn zombie_family(id: &str) -> bool {
 }
 
 /// 湧いたとき子供にするか（entity_spawned の randomize: 大人 9500・子供 425・子供のジョッキー 75 → 子供 5%。
-/// ジョッキーの乗り物はまだ無い）。子供のままで育たない（ageable ではなく is_baby の component group）
+/// 子供の 15% はジョッキーで、近くのモブへ乗りに行く: jockey.rs）。子供のままで育たない（ageable ではなく is_baby の component group）
 pub fn zombie_baby_on_spawn(id: &str, event: &str, rng: &mut Rng) -> bool {
     let ev = event.trim_start_matches("minecraft:");
     zombie_family(id) && (matches!(ev, "as_baby" | "as_baby_jockey" | "as_ranged_baby" | "as_ranged_baby_jockey" | "spawn_baby" | "spawn_baby_jockey") || (ev == "entity_spawned" && rng.f32() < 0.05))

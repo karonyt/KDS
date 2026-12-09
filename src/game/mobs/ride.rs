@@ -702,7 +702,6 @@ pub fn interact_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Se
     let Some(s) = sessions.get(&id) else { return false };
     let sneaking = s.body.sneaking;
     let held = s.inv.held().map(|h| shared.tables.name(h.id).to_string());
-    let busy = s.container.is_some() || s.trading.is_some() || s.entity_inv.is_some();
     let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
     if m.dead.is_some() || m.is_baby() {
         return false;
@@ -740,7 +739,27 @@ pub fn interact_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Se
     }
     // チェスト・ホッパー付きトロッコはしゃがまなくても開く
     let cart = m.def().vehicle == Some(VehicleKind::Minecart);
-    if (!sneaking && !cart) || busy {
+    if !sneaking && !cart {
+        return false;
+    }
+    open_inventory(ents, sessions, shared, id, target, out)
+}
+
+/// 乗っている動物・乗り物の持ち物を開く（Java は乗っている間の持ち物キーでこれを開く。しゃがむと降りるので、しゃがみは見ない）。
+/// 馬の仲間は飼い慣らしてから（Java の AbstractHorse.openCustomInventoryScreen と同じ）
+pub fn open_ridden_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, out: &mut Outbox) -> bool {
+    let Some(rid) = sessions.get(&id).and_then(|s| s.body.riding).map(|r| r.0) else { return false };
+    open_inventory(ents, sessions, shared, id, rid, out)
+}
+
+/// モブ・乗り物の持ち物を開く（ContainerOpen と中身。開けたら true）
+fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
+    let Some(s) = sessions.get(&id) else { return false };
+    if s.container.is_some() || s.trading.is_some() || s.entity_inv.is_some() {
+        return false;
+    }
+    let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
+    if m.dead.is_some() || m.is_baby() {
         return false;
     }
     let Some(n) = inventory_size(m) else { return false };
@@ -955,6 +974,8 @@ pub fn mob_riders(m: &mut Mobs, out: &mut Outbox) {
                 // 席の高さ（ラヴェジャー 2.1。ほかは体の高さの 0.75）
                 let up = if h > 2.0 { 2.1 } else { h * 0.75 };
                 let (up, fwd) = husk.map(|s| (s.0[0], s.0[1])).unwrap_or((up, 0.0));
+                // ジョッキーの席（rideable の seats.position。jockey.rs）
+                let (up, fwd) = x.ai.jockey_seat.map(|s| (s[1], s[2])).unwrap_or((up, fwd));
                 let a = yaw.to_radians();
                 x.pos = [p[0] - a.sin() * fwd, p[1] + up, p[2] + a.cos() * fwd];
                 x.vel = [0.0; 3];

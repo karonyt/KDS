@@ -8,7 +8,7 @@
 //!
 //! 落ちるのは mobs/falling.rs のエンティティ（1 つずつ）。先だけが当たる（⌈落ちた高さ − 1⌉ × 6、上限 40。
 //! Java の setHurtsEntities(size は最低 6, 40)）。着地の場所にアイテムと音（ticking/fall.rs の land_all）。
-//! 育つ・水や溶岩を大釜へ落とす・トライデントで壊れるのは、まだ無い。
+//! 投げたトライデント（速さ > 0.6）が当たると壊れる（mod.rs の speleothem_hit・mobs/arrows.rs。Java の onProjectileHit から。BDS では未確認）。
 use super::*;
 
 pub fn is(n: &str) -> bool {
