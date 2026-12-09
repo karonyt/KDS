@@ -59,6 +59,8 @@ pub enum K {
     /// 光っているレッドストーン鉱石（中身は消えたときのブロック）
     LitOre(u32),
     Vine,
+    /// 洞窟のツタ・垂れるツタ（下へ伸びる）・ねじれツタ（上へ伸びる）
+    Tendril { up: bool },
     /// つらら（1.26.70。明るい所・マグマの上・ネザーでとける）
     Icicle,
     /// 鍾乳石（下がっている根元の 2 つ上が水・溶岩なら、先の下の大釜にたまる）
@@ -244,6 +246,8 @@ fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
         "nether_wart" => return K::Wart,
         "cocoa" => return K::Cocoa,
         "sweet_berry_bush" => return K::Berry,
+        "cave_vines" | "cave_vines_body_with_berries" | "cave_vines_head_with_berries" | "weeping_vines" => return K::Tendril { up: false },
+        "twisting_vines" => return K::Tendril { up: true },
         "grass_block" => return K::Grass,
         "mycelium" => return K::Mycelium,
         "ice" => return K::Ice,
@@ -302,7 +306,7 @@ fn build(shared: &Shared) -> Kinds {
             no_box: props.is_some_and(|p| p.boxes.is_empty()),
         };
         info.random = match k {
-            K::Crop { .. } | K::Stem { .. } | K::Cane | K::Cactus | K::Bamboo | K::BambooSapling | K::Kelp | K::Wart | K::Cocoa | K::Berry | K::Sapling(_) => true,
+            K::Crop { .. } | K::Stem { .. } | K::Cane | K::Cactus | K::Bamboo | K::BambooSapling | K::Kelp | K::Wart | K::Cocoa | K::Berry | K::Sapling(_) | K::Tendril { .. } => true,
             K::Grass | K::Mycelium | K::Ice | K::Snow | K::Fire | K::Farmland | K::Vine | K::LitOre(_) => true,
             // つらら: 根元（attached_bit）でなければとける
             K::Icicle => true,

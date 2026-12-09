@@ -18,7 +18,10 @@
 //! - ドラゴンの卵: 触ると近くの空気へ飛ぶ。LevelEvent 2010（位置は元の所・data = |dx|<<16 | |dy|<<8 | |dz| と、
 //!   元 − 先 が負の軸の印 bit 24/25/26）。飛ぶ範囲は Java と同じ ±15・±7・±15 とした（BDS の 2 回は (+10,0,−4)・(+4,+5,+6)）。
 //!
-//! まだ: 洞窟のツタの実を摘む・ロードストーンコンパス・エンチャントの本の音（insert_enchanted）以外の細かい違い。
+//! - 洞窟のツタ: 実の付いた所を触ると摘む（cave_vines に戻る・age はそのまま・実 1 つ・音 pick_berries.cave_vines＝ブロックの角）。
+//!   何を持っていても摘む（骨粉でも）。伸びる・支え・骨粉は ticking/grow.rs、置くのは place.rs。
+//!
+//! まだ: ロードストーンコンパス・エンチャントの本の音（insert_enchanted）以外の細かい違い。
 use super::*;
 
 fn stack_of(shared: &Shared, name: &str, count: u8) -> Option<Stack> {
@@ -58,6 +61,16 @@ fn centre(p: [i32; 3]) -> [f32; 3] {
 fn candle_cake_of(item: &str) -> Option<String> {
     let n = item.strip_prefix("minecraft:").unwrap_or(item);
     (n == "candle" || n.ends_with("_candle")).then(|| format!("minecraft:{n}_cake"))
+}
+
+/// 置いたときに age が乱数になるツタ（洞窟のツタ・垂れるツタ・ねじれツタ）の、age の名前
+pub(super) fn tendril_key(n: &str) -> Option<&'static str> {
+    match n {
+        "cave_vines" => Some("growing_plant_age"),
+        "weeping_vines" => Some("weeping_vines_age"),
+        "twisting_vines" => Some("twisting_vines_age"),
+        _ => None,
+    }
 }
 
 /// 模様入りの本棚: 正面の面と、クリックした位置から枠（0〜5）。正面でなければ None
@@ -121,7 +134,7 @@ fn empty_item() -> Compound {
 pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], face: u8, click: [f32; 3], rid: u32, held: Option<&Stack>, slot: Option<u8>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) -> bool {
     let shared = c.shared;
     let n = c.name(rid);
-    if !(matches!(n, "cake" | "sweet_berry_bush" | "composter" | "decorated_pot" | "chiseled_bookshelf" | "dragon_egg") || n.ends_with("candle_cake")) {
+    if !(matches!(n, "cake" | "sweet_berry_bush" | "composter" | "decorated_pot" | "chiseled_bookshelf" | "dragon_egg" | "cave_vines_head_with_berries" | "cave_vines_body_with_berries") || n.ends_with("candle_cake")) {
         return false;
     }
     let held_name = held.map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
@@ -186,6 +199,19 @@ pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnI
                 }
             }
             out.broadcast(sessions, &sound_at("block.sweet_berry_bush.pick", [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], -1), None);
+            true
+        }
+        "cave_vines_head_with_berries" | "cave_vines_body_with_berries" => {
+            // 何を持っていても摘む（骨粉でも）。実 1 つ・音はブロックの角
+            let Some(nr) = state::of(&shared.blocks, "minecraft:cave_vines", &[("growing_plant_age", V::I(get_i("growing_plant_age")))]) else { return false };
+            if !may {
+                return true;
+            }
+            put(c, sessions, out, p, nr);
+            if let Some(st) = stack_of(shared, "minecraft:glow_berries", 1) {
+                drop_at(sessions, shared, out, ents, rng, st, centre(p));
+            }
+            out.broadcast(sessions, &sound_at("pick_berries.cave_vines", corner(p), -1), None);
             true
         }
         "composter" => {

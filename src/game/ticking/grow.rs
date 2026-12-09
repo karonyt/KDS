@@ -6,6 +6,7 @@ use super::kind::{Liq, Tree, K};
 use super::light;
 use super::{add, Tk, HORIZ, UNLOADED};
 use crate::game::blocks::state::{self, V};
+use crate::game::items::Stack;
 
 fn gi(tk: &Tk, rid: u32, k: &str) -> i32 {
     state::get_i(&tk.sh.blocks, rid, k).unwrap_or(0)
@@ -388,6 +389,102 @@ pub fn berry_neighbour(tk: &mut Tk, p: [i32; 3]) {
     }
 }
 
+// ---- 洞窟のツタ・垂れるツタ・ねじれツタ ----
+//
+// BDS 1.26.70.3（12/9 夜。tools/use-cmp の cases4・cases5）:
+// - 置いたとき（setblock でも）age は 0〜25 の乱数になる。先のブロックだけが伸びる（先が空気のとき）。
+// - 骨粉: 先へ 1 つ伸びる（age + 1）。洞窟のツタは、当てたブロックに実が付く（cave_vines_head_with_berries。
+//   実の付いている所に骨粉を当てると、摘むほうになる＝blocks/touch.rs）。LevelEvent 2005（位置は当てたブロックの角）。
+// - 伸びる確率（1 回の random tick で 10%）・実の付く確率（11%）・実の付いた先が伸びると胴になるのは Java 26.4 と同じにした（BDS では未確認）。
+
+pub fn tendril_key(n: &str) -> &'static str {
+    match n {
+        "weeping_vines" => "weeping_vines_age",
+        "twisting_vines" => "twisting_vines_age",
+        _ => "growing_plant_age",
+    }
+}
+
+fn same_tendril(a: &str, b: &str) -> bool {
+    a == b || (a.starts_with("cave_vines") && b.starts_with("cave_vines"))
+}
+
+/// 先（その列のいちばん端）を探す
+fn tendril_tip(tk: &mut Tk, mut p: [i32; 3], n: &str, up: bool) -> [i32; 3] {
+    let d = [0, if up { 1 } else { -1 }, 0];
+    for _ in 0..64 {
+        let q = add(p, d);
+        let r = tk.get(q);
+        if !same_tendril(name(tk, r), n) {
+            break;
+        }
+        p = q;
+    }
+    p
+}
+
+/// 先へ 1 つ伸ばす（先が空気のとき）。伸びたら true
+fn tendril_extend(tk: &mut Tk, p: [i32; 3], rid: u32, up: bool, berries: bool) -> bool {
+    let n = name(tk, rid).to_string();
+    let next = add(p, [0, if up { 1 } else { -1 }, 0]);
+    if tk.get(next) != tk.air() {
+        return false;
+    }
+    let key = tendril_key(&n);
+    let age = gi(tk, rid, key);
+    let cave = n.starts_with("cave_vines");
+    let nn = if !cave {
+        n.as_str()
+    } else if berries && tk.f() < 0.11 {
+        "cave_vines_head_with_berries"
+    } else {
+        "cave_vines"
+    };
+    let Some(r) = of(tk, nn, &[(key, V::I((age + 1).min(25)))]) else { return false };
+    if !tk.set(next, r) {
+        return false;
+    }
+    if berries && n == "cave_vines_head_with_berries" {
+        if let Some(b) = of(tk, "cave_vines_body_with_berries", &[(key, V::I(age))]) {
+            tk.set(p, b);
+        }
+    }
+    true
+}
+
+pub fn tendril_random(tk: &mut Tk, p: [i32; 3], rid: u32, up: bool) {
+    if gi(tk, rid, tendril_key(name(tk, rid))) >= 25 || tk.f() >= 0.1 {
+        return;
+    }
+    tendril_extend(tk, p, rid, up, true);
+}
+
+/// 支え（下がるツタは上・ねじれツタは下）が、同じツタか固い面でなければ壊れる
+pub fn tendril_neighbour(tk: &mut Tk, p: [i32; 3], rid: u32, up: bool) {
+    let n = name(tk, rid).to_string();
+    let s = tk.get(add(p, [0, if up { -1 } else { 1 }, 0]));
+    if s == UNLOADED {
+        return;
+    }
+    let solid = s != tk.air() && tk.sh.tables.blocks.get(&s).map(|x| x.solid[if up { 1 } else { 0 }]).unwrap_or(true);
+    if same_tendril(name(tk, s), &n) || solid {
+        return;
+    }
+    tk.break_block(p, false);
+    // 落とし物: 洞窟のツタは実だけ・ネザーのツタは 33%（Java の loot table）
+    let drop = if n.starts_with("cave_vines") {
+        n.ends_with("with_berries").then_some("minecraft:glow_berries")
+    } else if tk.f() < 0.33 {
+        Some(if up { "minecraft:twisting_vines" } else { "minecraft:weeping_vines" })
+    } else {
+        None
+    };
+    if let Some(info) = drop.and_then(|d| tk.sh.tables.by_name(d)) {
+        let st = Stack { id: info.id, meta: 0, count: 1, block_rid: tk.sh.tables.item_block(drop.unwrap(), 0), nbt: None, stack_id: 0 };
+        tk.drop_item(p, st);
+    }
+}
+
 // ---- 苗木と木 ----
 
 pub fn sapling_random(tk: &mut Tk, p: [i32; 3], rid: u32, t: Tree) {
@@ -648,6 +745,18 @@ pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
             let g = gi(tk, rid, "growth");
             g < 3 && tk.set(p, set_i(tk, rid, "growth", g + 1))
         }
+        K::Tendril { up } => {
+            let n = name(tk, rid).to_string();
+            let tip = tendril_tip(tk, p, &n, up);
+            let tr = tk.get(tip);
+            let grew = tendril_extend(tk, tip, tr, up, false);
+            // 洞窟のツタ: 当てたブロックに実が付く（実の付いた所は摘むほう＝ここへは来ない）
+            let fruited = n == "cave_vines" && {
+                let age = gi(tk, rid, "growing_plant_age");
+                of(tk, "cave_vines_head_with_berries", &[("growing_plant_age", V::I(age))]).is_some_and(|r| tk.set(p, r))
+            };
+            grew || fruited
+        }
         K::Grass if crate::worldgen::server::get_dim(tk.w.dim).is_some_and(|s| matches!(s, crate::worldgen::server::Server::Vanilla { .. })) => bone_meal_feature(tk, p, rid).unwrap_or(false),
         K::Grass => {
             // （バニラの地形生成でないとき）周りの草ブロックの上に草花（dragonfly の plantSelection: 花 8・シダ 8・草 12 の中から）
@@ -672,7 +781,8 @@ pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
         _ => bone_meal_feature(tk, p, rid).unwrap_or(false),
     };
     if used {
-        tk.level_event(2005, p, 0);
+        // 位置は当てたブロックの角（BDS 1.26.70.3: 洞窟のツタ・ネザーのツタで確かめた）
+        tk.send_near(p, crate::proto::packets::level_event(2005, [p[0] as f32, p[1] as f32, p[2] as f32], 0));
     }
     used
 }

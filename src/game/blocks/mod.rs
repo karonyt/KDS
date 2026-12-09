@@ -557,6 +557,11 @@ fn use_on<'s>(
     }
     let mut placed = vec![];
     for &(p, rid) in &plan.sets {
+        // ツタは置いたときに age が 0〜25 の乱数になる（音の data は age 0 のまま。BDS 1.26.70.3）
+        let rid = match touch::tendril_key(c.name(rid)) {
+            Some(k) => state::set(&shared.blocks, rid, &[(k, V::I(rng.range(0, 25)))]),
+            None => rid,
+        };
         if put(c, sessions, out, p, rid) {
             placed.push(p);
         }
@@ -579,8 +584,8 @@ fn use_on<'s>(
     if matches!(c.name(r0), "chest" | "trapped_chest") || c.name(r0).ends_with("copper_chest") {
         pair_chest(c, bw.as_mut().unwrap(), sessions, p0, r0, out, false);
     }
-    // 置いた音。種は当てたブロック（畑）の中心・カカオは置いた所の角（BDS 1.26.70.3）
-    let snd = if place::is_crop(c.name(r0)) {
+    // 置いた音。種・グロウベリーは当てたブロックの中心・カカオは置いた所の角（BDS 1.26.70.3）
+    let snd = if place::is_crop(c.name(r0)) || c.name(r0) == "cave_vines" {
         sound("place", pos, r0 as i32)
     } else if c.name(r0) == "cocoa" {
         sound_at("place", [p0[0] as f32, p0[1] as f32, p0[2] as f32], r0 as i32)
