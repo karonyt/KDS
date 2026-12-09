@@ -344,7 +344,8 @@ fn fill_end_frame(tk: &mut Tk, p: [i32; 3]) -> bool {
         return false;
     }
     tk.set(p, state::set(blocks, r, &[("end_portal_eye_bit", V::B(true))]));
-    tk.sound("block.end_portal_frame.fill", p);
+    // 位置は上の面の中心（BDS 1.26.70.3）
+    tk.send_near(p, crate::game::blocks::sound_at("block.end_portal_frame.fill", [p[0] as f32 + 0.5, p[1] as f32 + 1.0, p[2] as f32 + 0.5], -1));
     let mut get = |q: [i32; 3]| {
         let b = tk.get(q);
         (state::name(blocks, b) == "minecraft:end_portal_frame", state::get_b(blocks, b, "end_portal_eye_bit"))

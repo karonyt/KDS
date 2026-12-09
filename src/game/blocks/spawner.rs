@@ -58,7 +58,8 @@ pub(super) fn use_egg(c: &Ctx, sessions: &HashMap<ConnId, Session>, id: ConnId, 
     let Some(h) = held.filter(|h| !h.is_empty()) else { return false };
     let Some(mob) = s.tables.name(h.id).strip_suffix("_spawn_egg") else { return false };
     let me = &sessions[&id];
-    if me.game_mode != 1 || crate::game::mobs::tables().find(mob).is_none() {
+    // 統合版はサバイバルでも卵で中身を変えられる（BDS 1.26.70.3 で確かめた。卵は減らない・Delay は 20 になる）
+    if crate::game::mobs::tables().find(mob).is_none() {
         return false;
     }
     if !crate::game::players::may_edit(me, s, p) {
@@ -77,9 +78,8 @@ pub(super) fn use_egg(c: &Ctx, sessions: &HashMap<ConnId, Session>, id: ConnId, 
     }
     let mut be = filled(c.w.block_entity(p, &s.blocks, s.fallback_block));
     be.insert("EntityIdentifier", Value::String(mob.into()));
-    let (w, hh) = size_of(mob);
-    be.insert("DisplayEntityWidth", Value::Float(w));
-    be.insert("DisplayEntityHeight", Value::Float(hh));
+    // 表示の大きさは変えない（BDS 1.26.70.3: ブタの卵でも 0.8×1.8 のまま）
+    be.insert("Delay", Value::Short(20));
     c.w.set_block_entity(p, Some(be.clone()), &s.blocks, s.fallback_block);
     out.broadcast(sessions, &block_actor_data(p, &with_pos(&be, p)), None);
     crate::game::mobs::spawner::changed(p);
