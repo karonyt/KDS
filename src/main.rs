@@ -469,6 +469,8 @@ fn main() -> std::io::Result<()> {
                 s.save_data(&shared);
             }
             karo_server::game::session::player_io::wait();
+            // 落ちている途中のブロック（砂など）を着地の場所へ置いてから保存する
+            karo_server::game::mobs::falling::settle_all(&mut ents.mobs, &shared);
             karo_server::game::blocks::flush_all(&shared);
             for (d, t) in tickers.iter_mut().enumerate().filter(|(d, _)| karo_server::game::dim::slot_used(*d)) {
                 let _dim = karo_server::game::dim::enter(karo_server::game::dim::of_slot(d));
@@ -734,6 +736,7 @@ fn main() -> std::io::Result<()> {
             lap.mark("コマンドブロック");
             karo_server::game::redstone::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
             karo_server::game::blocks::hopper::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
+            karo_server::game::blocks::brittle::tick(&mut sessions, &shared, &mut outbox, &ents, t);
             karo_server::game::beacon::tick(&mut sessions, &shared, t);
             karo_server::game::maps::tick(&mut sessions, &shared, &mut outbox, t);
             lap.mark("レッドストーン");

@@ -40,10 +40,34 @@ impl Win {
     fn map(&self, j: usize) -> usize {
         if self.kind == 4 {
             [1, 2, 3, 0, 4].get(j).copied().unwrap_or(j)
+        } else if self.kind == MOUNT_CHEST {
+            // ロバ・ラバ・ラマ: Java 0 鞍・1 体（無い）・2〜 箱 → 統合版 0 鞍・1〜 箱
+            match j {
+                0 => 0,
+                1 => usize::MAX,
+                j => j - 1,
+            }
         } else {
             j
         }
     }
+}
+
+/// 動物・乗り物の持ち物（統合版の s.entity_inv）。馬（0 鞍・1 鎧）と、ロバ・ラバ・ラマ（0 鞍・1〜 箱）。
+/// チェスト付きボート・トロッコ・ホッパー付きトロッコは ENT_BOX（ふつうの箱の窓）
+const MOUNT_HORSE: u8 = 201;
+const MOUNT_CHEST: u8 = 202;
+const ENT_BOX: u8 = 200;
+/// クラフター（統合版の ContainerTypeCrafter）。Java は crafter_3x3（MenuType 7）: 0〜8 並び・9〜44 持ち物・45 見本。
+/// 止めた場所は ContainerSetData の 0〜8（1 = 止めた）
+const CRAFTER: u8 = 36;
+/// 今クリックしている人のクラフターの止めた場所（accepts が見る。Java の処理は 1 スレッド）
+static CRAFTER_OFF: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// 開いているクラフターの止めた場所（ビット）
+fn crafter_off(s: &Session, shared: &Shared) -> u16 {
+    let Some(c) = s.container.filter(|c| c.ty == CRAFTER) else { return 0 };
+    shared.world_in(s.dim).and_then(|w| w.block_entity(c.pos, &shared.blocks, shared.fallback_block)).map(|be| crate::game::blocks::hopper::crafter_disabled(&be)).unwrap_or(0)
 }
 
 fn is_smelter_kind(k: u8) -> bool {
@@ -158,7 +182,9 @@ pub(crate) struct JP {
     pub view: i32,
     pub dim: i32,
     pub(crate) loaded: super::fast::FastSet<(i32, i32)>,
-    center: (i32, i32),
+    /// Session へ写した持っているチャンクの印（数・中心・次元。mod.rs）
+    pub(crate) mirrored: Option<(usize, (i32, i32), i32)>,
+    pub(crate) center: (i32, i32),
     /// 送りたいチャンク（近い順）
     want: VecDeque<(i32, i32)>,
     /// 中身が変わったので送り直すチャンク
@@ -321,6 +347,7 @@ pub(crate) fn join(js: &mut JavaServer, sessions: &mut HashMap<ConnId, Session>,
         view: j.view.clamp(2, 16),
         dim: s.dim,
         loaded: Default::default(),
+        mirrored: None,
         frames: Default::default(),
         own: Default::default(),
         center: (i32::MIN, i32::MIN),
@@ -829,6 +856,14 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
                 crate::script::events::cursor(s, shared, &moves);
             }
         }
+    } else if is!("SERVERBOUND_CONTAINER_SLOT_STATE_CHANGED") {
+        // クラフターの場所を止める・戻す（場所・窓・使えるか）→ 統合版の PlayerToggleCrafterSlotRequest と同じ処理
+        let slot = r.varint()?;
+        let win = r.varint()?;
+        let enabled = r.bool()?;
+        if let (Some(c), true, 0..=8) = (s.container.filter(|c| c.ty == CRAFTER), jp.win.as_ref().is_some_and(|w| w.id as i32 == win && w.kind == CRAFTER), slot) {
+            s.events.push(Event::Block(BlockEv::CrafterToggle(c.pos, slot as u8, !enabled)));
+        }
     } else if is!("SERVERBOUND_CONTAINER_CLOSE") {
         let win = r.varint()?;
         if let Some(o) = super::gui::close(&jp.uuid, win) {
@@ -1117,6 +1152,7 @@ fn click_breaks_lock(jp: &JP, s: &Session, win: i32, slot: i16, button: i8, mode
 }
 
 fn click(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaData, win: i32, slot: i16, button: i8, mode: i32) {
+    CRAFTER_OFF.store(crafter_off(s, shared), std::sync::atomic::Ordering::Relaxed);
     if click_breaks_lock(jp, s, win, slot, button, mode) {
         // 断った: クライアントの見た目を元に戻す
         send_window_content(jp, s, shared, data);
@@ -1343,6 +1379,10 @@ fn click(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaData, win: i3
     if s.container.is_some() && s.inv.opened != before_opened {
         s.events.push(Event::Block(BlockEv::ContainerChanged));
     }
+    // 動物・乗り物の持ち物が変わった → モブへ戻す（ride.rs inventory_changed。統合版の run_requests と同じ）
+    if s.entity_inv.is_some() && s.inv.opened != before_opened {
+        s.events.push(Event::EntityInv(false));
+    }
 }
 
 /// 防具の場所には、その場所の防具だけ
@@ -1351,6 +1391,12 @@ fn accepts(kind: u8, at: (Inv, usize), st: &Stack, shared: &Shared) -> bool {
         let name = shared.tables.name(st.id);
         let short = name.strip_prefix("minecraft:").unwrap_or(name);
         return match (kind, at.1) {
+            // 馬の仲間: 0 は鞍だけ・馬の 1 は馬の鎧だけ
+            (MOUNT_HORSE | MOUNT_CHEST, 0) => short == "saddle",
+            (MOUNT_HORSE, 1) => short.ends_with("_horse_armor"),
+            (MOUNT_CHEST, usize::MAX) => false,
+            // クラフター: 止めた場所には置けない
+            (CRAFTER, i) if i < 9 && CRAFTER_OFF.load(std::sync::atomic::Ordering::Relaxed) >> i & 1 == 1 => false,
             // かまど: 2 は出来上がり（置けない）・1 は燃料だけ
             (k, 2) if is_smelter_kind(k) => false,
             (k, 1) if is_smelter_kind(k) => crate::game::blocks::entity::fuel(name).is_some(),
@@ -1416,6 +1462,8 @@ fn close_window(jp: &mut JP, s: &mut Session, shared: &Shared, win: i32) {
         jp.station.reset();
         if s.container.is_some() {
             s.events.push(Event::Block(BlockEv::ContainerClosed));
+        } else if s.entity_inv.is_some() {
+            s.events.push(Event::EntityInv(true));
         }
     }
 }
@@ -1952,15 +2000,32 @@ fn sync_body(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
 
 fn sync_inventory(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
     // 入れ物を開いた・閉じた（ゲームの状態 s.container と s.inv.opened から）
-    let open_now = s.container.filter(|c| s.inv.opened.is_some() || c.ty == CRAFT || c.ty == super::lectern::KIND || super::station::spec(c.ty).is_some()).map(|c| c.window).or_else(|| s.trading.as_ref().map(|t| t.window));
+    let open_now = s.container.filter(|c| s.inv.opened.is_some() || c.ty == CRAFT || c.ty == super::lectern::KIND || super::station::spec(c.ty).is_some()).map(|c| c.window).or_else(|| s.trading.as_ref().map(|t| t.window)).or_else(|| s.entity_inv.filter(|_| s.inv.opened.is_some()).map(|e| e.1));
     match (&jp.win, open_now) {
         (Some(w), Some(b)) if w.bedrock == b => {}
         (_, Some(b)) => {
             let size = s.inv.opened.as_ref().map(|v| v.len()).unwrap_or(0);
+            let ent = s.entity_inv.filter(|e| e.1 == b && s.container.is_none());
             let kind = match (s.container, &s.trading) {
+                _ if ent.is_some() && s.inv.horse => if size == 2 { MOUNT_HORSE } else { MOUNT_CHEST },
+                _ if ent.is_some() => ENT_BOX,
                 (None, Some(_)) => super::station::TRADE,
                 (c, _) => c.map(|c| c.ty).unwrap_or(0),
             };
+            // 馬の仲間は MOUNT_SCREEN_OPEN（窓・箱の列の数・エンティティ）。欄は 0 鞍・1 体の鎧・2〜 箱（列×3）
+            let mut mount_open = false;
+            if let (Some(e), true) = (ent, kind == MOUNT_HORSE || kind == MOUNT_CHEST) {
+                let cols = if kind == MOUNT_CHEST { size.saturating_sub(1) / 3 } else { 0 };
+                let id = (jp.win.as_ref().map(|w| w.id).unwrap_or(0) % 100) + 1;
+                let mut w = pk!(data, "CLIENTBOUND_MOUNT_SCREEN_OPEN");
+                w.varint(id as i32).varint(cols as i32).i32(e.0 as i32);
+                jp.send(w);
+                jp.win = Some(Win { id, bedrock: b, size: 2 + cols * 3, kind });
+                jp.craft_key = u64::MAX;
+                jp.station.reset();
+                send_window_content(jp, s, shared, data);
+                mount_open = true;
+            }
             // MenuType の番号（26.3 の jar の登録順）と題
             let st = super::station::spec(kind);
             let size = st.as_ref().map(|x| x.size()).unwrap_or(if kind == super::lectern::KIND { 1 } else { size });
@@ -1972,6 +2037,7 @@ fn sync_inventory(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
                 (27, 3) => Some((10, "container.blast_furnace")),
                 (28, 3) => Some((22, "container.smoker")),
                 (4, 5) => Some((11, "container.brewing")),
+                (CRAFTER, 9) => Some((7, "container.crafter")),
                 (6, 9) => Some((6, "container.dispenser")),
                 (7, 9) => Some((6, "container.dropper")),
                 (_, 5) => Some((16, "container.hopper")),
@@ -1984,7 +2050,8 @@ fn sync_inventory(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
                 _ => None,
             };
             let id = (jp.win.as_ref().map(|w| w.id).unwrap_or(0) % 100) + 1;
-            match menu {
+            match menu.filter(|_| !mount_open) {
+                _ if mount_open => {}
                 Some((m, title)) => {
                     let mut w = pk!(data, "CLIENTBOUND_OPEN_SCREEN");
                     w.varint(id as i32).varint(m);
@@ -2021,6 +2088,19 @@ fn sync_inventory(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
             if let Some(p) = super::station::offers_packet(data, shared, s, w.id) {
                 jp.send(p);
             }
+        }
+    }
+    // クラフターの止めた場所（開いたとき・変わったとき）
+    if let Some(id) = jp.win.as_ref().filter(|w| w.kind == CRAFTER).map(|w| w.id) {
+        let off = crafter_off(s, shared);
+        let prev = jp.station.crafter_off.unwrap_or(0);
+        if jp.station.crafter_off != Some(off) {
+            for i in 0..9 {
+                if (off ^ prev) >> i & 1 == 1 {
+                    set_data(jp, data, id, i, (off >> i & 1) as i32);
+                }
+            }
+            jp.station.crafter_off = Some(off);
         }
     }
     // 書見台のページ（property 0。lectern.rs）

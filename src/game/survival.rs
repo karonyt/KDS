@@ -513,7 +513,7 @@ impl Body {
             f |= 1 << 56;
         }
         let (colour, ambient) = self.effects.colour();
-        pk::PlayerMeta { extra_flags: f, breathing: self.breathing || self.air >= self.max_air, air: self.air.clamp(-20, 32767) as i16, air_max: self.max_air as i16, effect_colour: colour, effect_ambient: ambient, flags2: if self.blocking { 1 << 7 } else { 0 }, ghost: self.spectator, seat: self.riding.map(|r| (r.1, r.2)), bed: self.sleeping }
+        pk::PlayerMeta { extra_flags: f, breathing: self.breathing || self.air >= self.max_air, air: self.air.clamp(-20, 32767) as i16, air_max: self.max_air as i16, effect_colour: colour, effect_ambient: ambient, flags2: if self.blocking { 1 << 7 } else { 0 }, ghost: self.spectator, seat: self.riding.map(|r| (r.1, r.2)), bed: self.sleeping, freeze: self.effects.freeze }
     }
 }
 
@@ -1671,6 +1671,16 @@ fn tick_one(s: &mut Session, shared: &Shared) {
             s.body.using = None;
         }
     }
+    // 凍え（凍結の効果。1.26.70）
+    if s.body.effects.freeze > 0 || s.body.effects.has(effects::FREEZING) {
+        let mut ap = effects::Applied::default();
+        if s.body.effects.tick_freeze(s.body.fire_ticks > 0, s.tick, &mut ap) {
+            s.body.send_move = true;
+        }
+        for (d, key, _) in ap.hurt {
+            hurt(s, shared, d, Source::new(key, false, true, false));
+        }
+    }
     // 効果
     if !s.body.effects.list.is_empty() {
         let mut ap = effects::Applied::default();
@@ -2015,7 +2025,7 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
             s.body.sent_meta = Some(m);
             let p = pk::set_actor_data_player_meta(s.runtime_id, s.client_tick, &m);
             // 空気だけ変わったなら自分だけ。フラグ・色が変わったら全員へ
-            let only_air = before.is_some_and(|b| b.extra_flags == m.extra_flags && b.effect_colour == m.effect_colour && b.effect_ambient == m.effect_ambient && b.breathing == m.breathing && b.flags2 == m.flags2 && b.ghost == m.ghost && b.bed == m.bed);
+            let only_air = before.is_some_and(|b| b.extra_flags == m.extra_flags && b.effect_colour == m.effect_colour && b.effect_ambient == m.effect_ambient && b.breathing == m.breathing && b.flags2 == m.flags2 && b.ghost == m.ghost && b.bed == m.bed && b.freeze == m.freeze);
             // 自分へはクライアントの tick で（古い tick だと自分の画面に当てない）、ほかの人へは 0
             s.queue(p);
             if !only_air {

@@ -47,7 +47,7 @@ while [ $# -gt 0 ]; do
 done
 
 # ---------------------------------------------------------------- 固定した入力（版・commit・sha）
-BDS_VERSION=1.26.66.1
+BDS_VERSION=1.26.70.3
 BDS_URL="https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-$BDS_VERSION.zip"
 DRAGONFLY_COMMIT=0f9a3a5736267db60bf46e92d408f81be1de9a64                  # df-mc/dragonfly（MIT）
 SCHEMA_COMMIT=1077ee640ed39f60266f7a7c8ab331ef76d7931e                     # pmmp/BedrockBlockUpgradeSchema（CC0-1.0）
@@ -56,9 +56,11 @@ GEYSER_VANILLA_ENTITIES_COMMIT=07e7ecc42945e660d9654b01ad93b8656f490ef2    # Gey
 GEYSER_BEDROCK_DEFS_COMMIT=8f6a9d20b05c302282f9496314b7c18cf6d4cc53        # 同 BedrockEntityDefinitions.java
 MCDATA_BEDROCK_COMMIT=b43925ca90babfd63745de4bbcd84feb35c1b40c             # PrismarineJS/minecraft-data（MIT）data/bedrock/1.26.60
 MCDATA_PC_COMMIT=312f3cada17a7d9e2e1a1834fe26f17296163096                  # 同 data/pc/26.3（PR #1345 の先頭）
-BEDROCK_SAMPLES_TAG=v1.26.60.5                                             # Mojang/bedrock-samples（resource_pack の JSON だけ読む）
+BEDROCK_SAMPLES_TAG=v1.26.70.3                                             # Mojang/bedrock-samples（resource_pack の JSON だけ読む）
+GOPHERTUNNEL_COMMIT=50defa730ee5f2e77ad2bf3973d3bdc9a3ac05ba                      # Sandertv/gophertunnel（MIT）1.26.70（protocol 2259）対応。撮影の道具が使う
 GOPHERTUNNEL_TAG=v1.63.0                                                   # Sandertv/gophertunnel（MIT）skin_geometry.json
 JAVA_SERVER_26_3_SHA1=33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c             # Mojang の Java 版 server.jar 26.3（データとして読むだけ）
+JAVA_SERVER_26_4_SHA1=61082a6d523bb729ae1e775a0c3c74bdee576c27             # 同 26.4（地形だけ。統合版 1.26.70 と同じ「氷の洞窟」が入っている。入口 src/java の表は 26.3 のまま）
 JAVA_SERVER_1_21_11_SHA1=64bb6d763bed0a9f1d632ec347938594144943ed          # 同 1.21.11
 JDK_URL="https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz"
 JDK_SHA256=760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0
@@ -131,6 +133,7 @@ echo "BDS: $BDS"
 say "2. 外から取る入力（MIT・CC0 の物と、データとして読む Mojang の配布物）"
 gh_archive df-mc/dragonfly "$DRAGONFLY_COMMIT" dragonfly
 gh_archive pmmp/BedrockBlockUpgradeSchema "$SCHEMA_COMMIT" block-upgrade-schema
+gh_archive Sandertv/gophertunnel "$GOPHERTUNNEL_COMMIT" "gophertunnel-$GOPHERTUNNEL_COMMIT"
 gh_archive GeyserMC/mappings "$GEYSER_MAPPINGS_COMMIT" geyser-mappings
 mkdir -p "$CACHE/src/gsrc"
 dl "https://raw.githubusercontent.com/GeyserMC/Geyser/$GEYSER_VANILLA_ENTITIES_COMMIT/core/src/main/java/org/geysermc/geyser/entity/VanillaEntities.java" "$CACHE/src/gsrc/VanillaEntities.java"
@@ -142,12 +145,14 @@ if [ ! -d "$MCD_BE" ] || [ ! -d "$MCD_PC" ]; then
   git -C "$CACHE/src/minecraft-data.git" archive "$MCDATA_BEDROCK_COMMIT" data/bedrock/1.26.60 | tar -x -C "$MCD_BE"
   git -C "$CACHE/src/minecraft-data.git" archive "$MCDATA_PC_COMMIT" data/pc/26.3 | tar -x -C "$MCD_PC"
 fi
-if [ ! -d "$CACHE/src/bedrock-samples" ]; then
-  git clone -q --depth 1 --branch "$BEDROCK_SAMPLES_TAG" --filter=blob:none --sparse https://github.com/Mojang/bedrock-samples.git "$CACHE/src/bedrock-samples" 2>/dev/null
-  git -C "$CACHE/src/bedrock-samples" sparse-checkout set --no-cone /resource_pack/sounds.json /resource_pack/blocks.json /resource_pack/sounds/sound_definitions.json
+SAMPLES="$CACHE/src/bedrock-samples-$BEDROCK_SAMPLES_TAG"
+if [ ! -d "$SAMPLES" ]; then
+  git clone -q --depth 1 --branch "$BEDROCK_SAMPLES_TAG" --filter=blob:none --sparse https://github.com/Mojang/bedrock-samples.git "$SAMPLES" 2>/dev/null
+  git -C "$SAMPLES" sparse-checkout set --no-cone /resource_pack/sounds.json /resource_pack/blocks.json /resource_pack/sounds/sound_definitions.json
 fi
 dl "https://raw.githubusercontent.com/Sandertv/gophertunnel/$GOPHERTUNNEL_TAG/minecraft/skin_geometry.json" "$CACHE/dl/skin_geometry-$GOPHERTUNNEL_TAG.json"
 dl "https://piston-data.mojang.com/v1/objects/$JAVA_SERVER_26_3_SHA1/server.jar" "$CACHE/dl/server-26.3.jar" "sha1:$JAVA_SERVER_26_3_SHA1"
+dl "https://piston-data.mojang.com/v1/objects/$JAVA_SERVER_26_4_SHA1/server.jar" "$CACHE/dl/server-26.4.jar" "sha1:$JAVA_SERVER_26_4_SHA1"
 dl "https://piston-data.mojang.com/v1/objects/$JAVA_SERVER_1_21_11_SHA1/server.jar" "$CACHE/dl/server-1.21.11.jar" "sha1:$JAVA_SERVER_1_21_11_SHA1"
 
 # ---------------------------------------------------------------- 3. 道具（Go・JDK 25）
@@ -189,15 +194,26 @@ python3 -I "$B/pack-misc.py" lang "$BDS/resource_packs/vanilla/texts/en_US.lang"
 # ---------------------------------------------------------------- 6. BDS を一時的に起こして撮る
 say "6. BDS を ポート $PORT で一時的に起こして撮る（タグ・消えた状態・localizationKey・BlockStates・硫黄の archetype・入室のパケット）"
 CAPX="$CACHE/work/capture-bds"; rm -rf "$CAPX"; cp -r "$HERE/capture-bds" "$CAPX"
-( cd "$CAPX" && nice "$GO" build -o "$CACHE/bin/capture-bds" . )
-rm -rf "$CACHE/run/bds"
-bash "$B/bds-session.sh" "$BDS" "$CACHE/work/bds" "$CACHE/bin/capture-bds" "$CACHE/run/bds" "$PORT"
+# 撮影の道具は、この版の BDS の protocol を話す gophertunnel で作る
+echo "replace github.com/sandertv/gophertunnel => $CACHE/src/gophertunnel-$GOPHERTUNNEL_COMMIT" >> "$CAPX/go.mod"
+( cd "$CAPX" && nice "$GO" mod tidy >/dev/null 2>&1; nice "$GO" build -o "$CACHE/bin/capture-bds" . )
+# 1.26.70 の BDS は、起動によって合図の口（TCP）が開かないことがある。そのときは起こし直す（4 回まで）
+for try in 1 2 3 4; do
+  rm -rf "$CACHE/run/bds"
+  if bash "$B/bds-session.sh" "$BDS" "$CACHE/work/bds" "$CACHE/bin/capture-bds" "$CACHE/run/bds" "$PORT"; then break; fi
+  [ "$try" = 4 ] && die "BDS の撮影が 4 回とも失敗"
+  echo "撮影をやり直す（$try 回目が失敗）"; sleep 5
+done
 grep -q "Version: $BDS_VERSION\$" "$CACHE/run/bds/bds.log" || die "この BDS は $BDS_VERSION ではない（$(grep -m1 'Version:' "$CACHE/run/bds/bds.log")）。データは $BDS_VERSION 用"
-cp -r "$CACHE/run/bds/capture" "$CACHE/run/capture-work"
+rm -rf "$CACHE/run/capture-work"; cp -r "$CACHE/run/bds/capture" "$CACHE/run/capture-work"   # 前の実行の写しを残さない（残ると古い版のパケットが混ざる）
 "$CACHE/bin/capture-bds" decode "$CACHE/run/capture-work" | tail -1
 "$CACHE/bin/capture-bds" commands "$CACHE/run/capture-work" | tail -1
 cp "$CACHE/run/capture-work/recipes.json" "$CACHE/run/capture-work/commands.json" "$V/"
 python3 -I "$B/probe-convert.py" "$CACHE/run/bds/bds.log" "$CACHE/run/capture-work" "$V" "$STAGE"
+# dragonfly がまだ知らないブロック: 状態は BDS の一覧から足し、データで定義されたブロックの表は BDS の StartGame から作る
+python3 -I "$B/add-bds-blocks.py" "$CACHE/run/bds/bds.log" "$V/block_states.nbt"
+"$CACHE/bin/capture-bds" ddblocks "$CACHE/run/capture-work" "$V/data_driven_blocks.nbt" | tail -1
+python3 -I "$B/add-bds-block-props.py" "$V/dragonfly.json" "$V/block_states.nbt" "$V/bp/blocks"
 python3 -I "$HERE/block-alias/make.py" "$STAGE/ad-lines.txt" "$V/block_states.nbt" > "$STAGE/block_alias.json"
 rm -f "$STAGE/ad-lines.txt"
 
@@ -218,9 +234,9 @@ else
 fi
 
 # ---------------------------------------------------------------- 8. Java 版 26.3（入口 src/java 用の表）・地形・構造物
-say "8. Java 版 server.jar 26.3 / 1.21.11（データとして読む）→ java/26.3・worldgen.json.gz・structures.json.gz"
+say "8. Java 版 server.jar 26.4 / 26.3 / 1.21.11（データとして読む）→ java/26.3・worldgen.json.gz（26.4）・structures.json.gz"
 JW="$CACHE/work/java"; rm -rf "$JW"; mkdir -p "$JW"
-for v in 26.3 1.21.11; do
+for v in 26.4 26.3 1.21.11; do
   mkdir -p "$JW/$v/b" "$JW/$v/x"
   unzip -q -o "$CACHE/dl/server-$v.jar" 'META-INF/versions/*' 'META-INF/libraries/*' version.json -d "$JW/$v/b"
   cp "$JW/$v/b/META-INF/versions/$v/server-$v.jar" "$JW/$v/inner.jar"
@@ -228,13 +244,16 @@ for v in 26.3 1.21.11; do
 done
 mkdir -p "$JW/gen"
 ( cd "$JW/gen" && capped 3G "$JDK/bin/java" -Xmx1g -DbundlerMainClass=net.minecraft.data.Main -jar "$CACHE/dl/server-26.3.jar" --reports --output out >/dev/null 2>&1 ) || die "Java 版の --reports が失敗"
+# 地形は 26.4（統合版 1.26.70 と同じ氷の洞窟）。バイオームの気候の表も 26.4 の --reports から
+mkdir -p "$JW/gen264"
+( cd "$JW/gen264" && capped 3G "$JDK/bin/java" -Xmx1g -DbundlerMainClass=net.minecraft.data.Main -jar "$CACHE/dl/server-26.4.jar" --reports --output out >/dev/null 2>&1 ) || die "Java 版 26.4 の --reports が失敗"
 python3 -I "$HERE/structure-data.py" "$JW/1.21.11/inner.jar" "$JW/26.3/inner.jar" "$V/structures.json.gz" | tail -1
-python3 -I "$HERE/worldgen-data.py" "$JW/1.21.11/x/data/minecraft/worldgen" "$JW/26.3/x/data/minecraft/worldgen" "$JW/gen/out/reports/biome_parameters/minecraft" \
-  "$V/worldgen.json.gz" "$JW/1.21.11/x/data/minecraft/tags/block" "$JW/26.3/x/data/minecraft/tags/block" | cut -c1-120
+python3 -I "$HERE/worldgen-data.py" "$JW/1.21.11/x/data/minecraft/worldgen" "$JW/26.4/x/data/minecraft/worldgen" "$JW/gen264/out/reports/biome_parameters/minecraft" \
+  "$V/worldgen.json.gz" "$JW/1.21.11/x/data/minecraft/tags/block" "$JW/26.4/x/data/minecraft/tags/block" | cut -c1-120
 ( cd "$JW" && PATH="$JDK/bin:$PATH" python3 -I "$HERE/java-data.py" "$CACHE/dl/server-26.3.jar" "$CACHE/src/geyser-mappings" "$CACHE/src/gsrc" "$MCD_PC/data/pc/26.3" "$STAGE/java/26.3" )
 mkdir -p "$JW/reg"
 ( cd "$JW" && capped 2G env JAVA_HOME="$JDK" SERVER_JAR="$JW/26.3/inner.jar" LIBS="$JW/26.3/b/META-INF/libraries" OUT="$JW/chk" sh "$HERE/java-check/registries.sh" "$JW/reg" >/dev/null 2>&1 )
-( cd "$JW" && python3 -I "$HERE/java-fx-data.py" "$CACHE/src/bedrock-samples/resource_pack" "$CACHE/src/geyser-mappings" "$JW/reg" "$STAGE/java/26.3" | tail -1 )
+( cd "$JW" && python3 -I "$HERE/java-fx-data.py" "$SAMPLES/resource_pack" "$CACHE/src/geyser-mappings" "$JW/reg" "$STAGE/java/26.3" | tail -1 )
 python3 -I "$HERE/java-lang.py" "$BDS/resource_packs/vanilla/texts" "$STAGE/java/26.3/bedrock_lang.tsv.gz" | tail -1
 rm -rf "$JW"
 

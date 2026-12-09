@@ -1,5 +1,6 @@
-dragonfly 0f9a3a5736267db60bf46e92d408f81be1de9a64 Sat Nov 7 15:24:51 2026 -0800
-minecraft-data (PrismarineJS, MIT) bedrock/1.26.60: blocks.json・blockStates.json・blockCollisionShapes.json・items.json — tools/fix-block-props.py で dragonfly に無いブロックの性質を埋めた
-block_tags.txt: BDS 1.26.66.1 の BlockPermutation.getTags()（既定の状態）— tools/bds-block-tags のパックで書き出した（12/8）
-features.json.gz: bp/features と bp/feature_rules の JSON をまとめたもの（BDS が無い本番でも placeFeature・placeFeatureRule がバニラの地物を引けるように。script/host/feature1.rs。12/8）
-en_US.lang.gz: BDS 1.26.66.1 resource_packs/vanilla/texts/en_US.lang のうち commands.・entity.・item.・tile. など（コンソールの返事を BDS と同じ英文にする。src/console.rs。12/8）
+このフォルダは tools/build-all.sh が作った（手で直さない）。入力は版・commit を固定してある。
+dragonfly 0f9a3a5736267db60bf46e92d408f81be1de9a64（df-mc/dragonfly・MIT）: dragonfly.json（tools/df-export）・block_states.nbt・data_driven_blocks.nbt・LICENSE
+minecraft-data (PrismarineJS, MIT) b43925ca90babfd63745de4bbcd84feb35c1b40c data/bedrock/1.26.60: blocks.json・blockStates.json・blockCollisionShapes.json・items.json — tools/fix-block-props.py で dragonfly に無いブロックの性質を埋めた
+BDS 1.26.70.3（公式 Linux 版。手元にあるか、EULA に同意して取る）: bp/（behavior_packs の展開）・bds/*.bin・commands.json・recipes.json・block_tags.txt・item_lockeys.json・sulfur_archetypes.json・en_US.lang.gz・features.json.gz・ambient_sounds.json・biomes・foods・furnace・mobs・spawn_groups
+Java 版 server.jar 26.3 / 1.21.11（Mojang・データとして読むだけ）: worldgen.json.gz・structures.json.gz
+Mojang/bedrock-samples v1.26.70.3（resource_pack の JSON だけ）: ../../java/26.3/fx_*.tsv の元

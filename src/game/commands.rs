@@ -1818,6 +1818,47 @@ fn summon(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         w.ents.mobs = m;
         return o.ok("commands.summon.success", vec![]);
     }
+    // エヴォーカーの牙（mobs/raid.rs の fang_at。BDS 1.26.70.3 で成功）
+    if short == "evocation_fang" {
+        let p = match a.pos() {
+            Some(c) => resolve(ctx, &c, true),
+            None => ctx.pos,
+        };
+        let pos = [p[0] as f32, p[1] as f32, p[2] as f32];
+        super::mobs::raid::fang_at(&mut w.ents.mobs, w.shared, w.sessions, pos, ctx.dim, w.out);
+        return o.ok("commands.summon.success", vec![]);
+    }
+    // 投げ物と矢（mobs/thrown.rs・mobs/arrows.rs）。その場に速さ 0 で出て落ちる。BDS 1.26.70.3 で通ったものだけ
+    // （12/9: ice_ball・snowball・egg・arrow・xp_bottle・splash_potion・wind_charge_projectile は成功。
+    //  ender_pearl・thrown_trident・fireball・small_fireball・llama_spit・fishing_hook・shulker_bullet・dragon_fireball・wither_skull・item は構文の誤り）
+    {
+        use super::mobs::thrown::Kind;
+        let kind = match short {
+            "ice_ball" => Some(Some(Kind::IceBall)),
+            "snowball" => Some(Some(Kind::Snowball)),
+            "egg" => Some(Some(Kind::Egg(0))),
+            "xp_bottle" => Some(Some(Kind::XpBottle)),
+            "splash_potion" => Some(Some(Kind::Potion(0, false))),
+            "wind_charge_projectile" => Some(Some(Kind::WindCharge(false))),
+            "arrow" => Some(None),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let p = match a.pos() {
+                Some(c) => resolve(ctx, &c, true),
+                None => ctx.pos,
+            };
+            let pos = [p[0] as f32, p[1] as f32, p[2] as f32];
+            let _dim = super::dim::enter(ctx.dim);
+            match kind {
+                Some(k) => super::mobs::thrown::dispense(w.ents, w.sessions, w.shared, k, pos, [0.0; 3], w.out),
+                None => {
+                    super::mobs::arrows::dispense(w.ents, w.sessions, w.shared, pos, [0.0; 3], Default::default(), w.out);
+                }
+            }
+            return o.ok("commands.summon.success", vec![]);
+        }
+    }
     // 知らない種類は構文の誤り（その語を指す。12/8 BDS で確かめた）
     let Some(def) = super::mobs::tables().find(&ty) else {
         a.i = 1;
@@ -2786,6 +2827,7 @@ fn effect_key(id: i32) -> &'static str {
         e::OOZING => "effect.oozing",
         e::INFESTED => "effect.infested",
         e::RAID_OMEN => "effect.raid_omen",
+        e::FREEZING => "effect.freezing",
         _ => "potion.empty",
     }
 }

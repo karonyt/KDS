@@ -107,7 +107,8 @@ pub fn use_rod(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sha
     let rid = shared.next_entity_id();
     let viewers: HashSet<ConnId> = sessions
         .iter()
-        .filter(|(_, o)| o.state == crate::game::session::State::InGame && o.dim == s.dim && o.wants_chunk((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4))
+        // 投げた本人はいつも入れる（Java の人は wants_chunk が false。入れないと自分の浮きの「かかった」が届かず巻けない）
+        .filter(|&(&i, o)| o.state == crate::game::session::State::InGame && o.dim == s.dim && (i == id || o.wants_chunk((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4)))
         .map(|(&i, _)| i)
         .collect();
     let jungle = super::spawn::biome_tags_at(shared, [from[0].floor() as i32, from[1].floor() as i32, from[2].floor() as i32]).is_some_and(|t| t.iter().any(|x| x == "jungle"));
@@ -368,6 +369,15 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                             let mut q = [p[0] - h.vel[0] * back, p[1] - h.vel[1] * back, p[2] - h.vel[2] * back];
                             if h.vel[1] < 0.0 && l[1] - bx[4] > -0.5 {
                                 q[1] = b[1] as f32 + bx[4];
+                            }
+                            if dbg() {
+                                eprintln!(
+                                    "釣り: 浮きが {b:?} の箱 {bx:?} に当たった（水 {}・覚え {}・ワールド {:?}・次元 {}）",
+                                    terrain.is_water(shared, b),
+                                    terrain.block(shared, b),
+                                    shared.world().map(|w| w.block_at(b, &shared.blocks, shared.air, shared.fallback_block)),
+                                    h.dim
+                                );
                             }
                             stop = Some((q, State::Ground));
                             break 'walk;

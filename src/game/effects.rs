@@ -45,6 +45,10 @@ pub const OOZING: i32 = 34;
 pub const INFESTED: i32 = 35;
 pub const RAID_OMEN: i32 = 36;
 pub const BREATH_OF_THE_NAUTILUS: i32 = 37;
+/// 凍結（1.26.70。番号は BDS 1.26.70.3 の MobEffect で見た 12/9）
+pub const FREEZING: i32 = 38;
+/// 凍え切るまでの tick（BDS 1.26.70: 1 tick に 1/140 ずつ）
+pub const FREEZE_FULL: u8 = 140;
 
 /// 効果の名前（/effect・食べ物の表の名前）→ 番号。
 pub fn id_of(name: &str) -> Option<i32> {
@@ -87,6 +91,7 @@ pub fn id_of(name: &str) -> Option<i32> {
         "infested" => INFESTED,
         "raid_omen" => RAID_OMEN,
         "breath_of_the_nautilus" => BREATH_OF_THE_NAUTILUS,
+        "freezing" => FREEZING,
         _ => return None,
     })
 }
@@ -132,6 +137,7 @@ fn colour(id: i32) -> [u8; 3] {
         INFESTED => [0x8c, 0x9b, 0x8c],
         RAID_OMEN => [0xde, 0x40, 0x58],
         BREATH_OF_THE_NAUTILUS => [0x00, 0x88, 0xcc],
+        FREEZING => [0xa8, 0xd8, 0xf0],
         // 瞬時回復・瞬時ダメージ（BDS 1.26.66 のスプラッシュの色で確かめた。無いと水の色で割れていた）
         INSTANT_HEALTH => [0xf8, 0x24, 0x23],
         INSTANT_DAMAGE => [0xa9, 0x65, 0x6a],
@@ -174,6 +180,8 @@ pub struct Effects {
     pub list: Vec<Effect>,
     /// 速さの元（minecraft:movement の値。スクリプトの EntityMovementComponent.setCurrentValue）。None = 0.1（バニラ）
     pub move_base: Option<f32>,
+    /// 凍え（0〜FREEZE_FULL）。凍結の効果がある間 1 tick に 1 増え、切れると 2 ずつ減る。凍え切ると 40 tick ごとに 1.5 のダメージ
+    pub freeze: u8,
 }
 
 impl Effects {
@@ -256,6 +264,23 @@ impl Effects {
         ended
     }
 
+    /// 凍えを 1 tick 進める（燃えている間は増えない）。変わったら true。凍え切っていて 40 tick の区切りならダメージを out に入れる。
+    /// BDS 1.26.70.3 で測った（12/9）: 強さ 0 で 140 tick かけて凍え切り、そのあと 40 tick ごとに 1.5。解ける速さは未確認（粉雪と同じ 2 にした）
+    pub fn tick_freeze(&mut self, on_fire: bool, tick: u64, out: &mut Applied) -> bool {
+        let before = self.freeze;
+        if self.has(FREEZING) {
+            if !on_fire && self.freeze < FREEZE_FULL {
+                self.freeze += 1;
+            }
+        } else {
+            self.freeze = self.freeze.saturating_sub(2);
+        }
+        if self.freeze >= FREEZE_FULL && tick % 40 == 0 {
+            out.hurt.push((1.5, "death.attack.freeze", true));
+        }
+        self.freeze != before
+    }
+
     /// 粒の色と「ビーコンの効果だけか」（metadata の EffectColor・EffectAmbience）。
     pub fn colour(&self) -> (i32, bool) {
         let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
@@ -295,6 +320,10 @@ impl Effects {
         let sl = self.level(SLOWNESS);
         if sl > 0 {
             v *= (1.0 - sl as f32 * 0.15).max(0.00001);
+        }
+        // 凍え: 凍え切ると半分（BDS 1.26.70: 0.1 が 1 tick に 0.05/140 ずつ減って 0.05 で止まる）
+        if self.freeze > 0 {
+            v *= 1.0 - 0.5 * self.freeze as f32 / FREEZE_FULL as f32;
         }
         v
     }
@@ -408,6 +437,8 @@ pub fn potion_effects(meta: u32) -> Vec<(i32, i32, i32)> {
         44 => vec![(WEAVING, 0, s(180))],
         45 => vec![(OOZING, 0, s(180))],
         46 => vec![(INFESTED, 0, s(180))],
+        // 凍結（1.26.70。奇妙なポーション + 氷の玉。BDS 1.26.70.3 でスプラッシュを浴びて MobEffect 強さ 0・900 tick を見た 12/9）
+        47 => vec![(FREEZING, 0, s(45))],
         _ => vec![],
     }
 }

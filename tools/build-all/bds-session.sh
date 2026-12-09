@@ -5,7 +5,7 @@
 #
 # gt-join を渡すと、同じ BDS のまま「選ぶ（ピック）」の走査（全ブロックを /setblock して BlockPickRequest を送る）もする（pick.log。数分〜十数分）。
 # 出力フォルダに入るもの:
-#   bds.log               … BDS のコンソール（content-log を含む。TAGS / AD / LK / BSV / ARCH の行がここに出る）
+#   bds.log               … BDS のコンソール（content-log を含む。TAGS / AD / LK / BSV / PERM / ARCH の行がここに出る）
 #   capture/              … capture-bds が写した入室時のパケット（*.bin・index.txt・game_data.json）
 # 決まり: BDS に SIGKILL は送らない（止めるのは stop コマンド。終わらなければ待ち続けず、失敗として知らせる）。
 #         メモリは systemd-run の scope で上限 3G（user の systemd が無ければ sudo -n。どちらも無ければ上限なしで、警告を出す）。
@@ -33,7 +33,7 @@ mkdir -p "$W/development_behavior_packs" "$W/worlds/kdsbuild"
 chmod +x "$W/bedrock_server"
 [ -f "$W/server.properties" ] || : > "$W/server.properties"
 prop() { if grep -q "^$1=" "$W/server.properties"; then sed -i "s|^$1=.*|$1=$2|" "$W/server.properties"; else echo "$1=$2" >> "$W/server.properties"; fi; }
-prop server-port "$PORT"; prop server-portv6 "$((PORT+1))"; prop transport raknet   # 撮影の道具は RakNet でつなぐ（Windows 版の BDS は既定が nethernet）
+prop server-port "$PORT"; prop server-portv6 "$((PORT+1))"; prop transport nethernet   # 1.26.70 の BDS は RakNet で待ち受けない。撮影の道具は NetherNet（TCP の server-port で合図）でつなぐ
 sed -i '/^server-udp-ports=/d' "$W/server.properties"
 prop online-mode false; prop allow-list false; prop level-name kdsbuild; prop level-seed 1; prop gamemode creative; prop difficulty normal
 prop allow-cheats true; prop default-player-permission-level operator; prop content-log-console-output-enabled true; prop content-log-file-enabled false
@@ -64,8 +64,15 @@ grep -q "Server started" "$OUT/bds.log" || { echo "NG: 起動しない" >&2; exi
 echo "BDS 起動（ポート $PORT）"
 
 # --- 入室（パケットを写す。入ると lk-probe・probe が動く）
-CAPTURE_ALL=165 "$CAP" "127.0.0.1:$PORT" "$OUT/capture" 12 > "$OUT/capture.log" 2>&1 || { echo "NG: capture-bds が入れなかった" >&2; tail -5 "$OUT/capture.log" >&2; exit 1; }
-for m in "TAGS-END" "AD END" "LK DONE" "BSV END" "ARCH END"; do
+# 合図の口（TCP）は起動のすぐあとには開いていないことがあるので、何度か試す
+ok=0
+for _ in $(seq 1 3); do
+  rm -rf "$OUT/capture"
+  if CAPTURE_ALL=165 "$CAP" "http://127.0.0.1:$PORT" "$OUT/capture" 12 > "$OUT/capture.log" 2>&1; then ok=1; break; fi
+  sleep 5
+done
+[ "$ok" = 1 ] || { echo "NG: capture-bds が入れなかった" >&2; tail -5 "$OUT/capture.log" >&2; exit 1; }
+for m in "TAGS-END" "AD END" "LK DONE" "BSV END" "PERM END" "ARCH END"; do
   for _ in $(seq 1 240); do grep -q "$m" "$OUT/bds.log" && break; sleep 1; done
   grep -q "$m" "$OUT/bds.log" || { echo "NG: BDS のログに '$m' が出ない（パックが読まれていない？）" >&2; exit 1; }
 done

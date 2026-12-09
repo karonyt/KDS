@@ -18,7 +18,13 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     let Some(w) = shared.world() else { return false };
     let item = shared.tables.name(held.id).to_string();
     let item = item.strip_prefix("minecraft:").unwrap_or(&item);
-    if !matches!(item, "bone_meal" | "bucket" | "water_bucket" | "lava_bucket" | "flint_and_steel" | "fire_charge" | "ender_eye" | "glass_bottle") {
+    if !matches!(item, "bone_meal" | "bucket" | "water_bucket" | "lava_bucket" | "flint_and_steel" | "fire_charge" | "ender_eye" | "glass_bottle" | "powder_snow_bucket" | "potion") {
+        return false;
+    }
+    // 大釜に使う物（cauldron.rs）。粉雪のバケツ・瓶は大釜のときだけここで扱う
+    let on_cauldron = matches!(item, "bucket" | "water_bucket" | "lava_bucket" | "glass_bottle" | "powder_snow_bucket" | "potion")
+        && w.block_at(pos, &shared.blocks, shared.air, shared.fallback_block).is_some_and(|r| crate::game::blocks::state::short(&shared.blocks, r) == "cauldron");
+    if matches!(item, "powder_snow_bucket" | "potion") && !on_cauldron {
         return false;
     }
     let me = &sessions[&id];
@@ -30,6 +36,13 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut q, tick);
     let mut new_item: Option<&str> = None;
     let used = match item {
+        _ if on_cauldron => match super::cauldron::use_item(&mut tk, pos, item, held.meta) {
+            Some(ni) => {
+                new_item = ni;
+                true
+            }
+            None => false,
+        },
         "bone_meal" => super::grow::bone_meal(&mut tk, pos),
         "ender_eye" => fill_end_frame(&mut tk, pos),
         "flint_and_steel" | "fire_charge" => {

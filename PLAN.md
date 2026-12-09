@@ -548,21 +548,21 @@ BDS 1.26.66 を手元（/srv/bulk/work/agent-mobmove-bds・平らな世界・394
 |---|---|---|---|
 | 入る | ping・ログイン・設定・ワールドに入る・オンライン認証 | できる | ping/join・online.sh・java-check |
 | 入る | 自分とほかの Java の人の肌（hasJoined の textures） | できる | online.sh（value・signature が player_info に入る）・実機は未確認 |
-| 入る | 統合版の人の肌を Java へ・Java の肌を統合版へ | できない（仮の肌） | — |
+| 入る | 統合版の人の肌を Java へ・Java の肌を統合版へ | 作ってある（src/java/skins.rs: 統合版→Java は GeyserMC Global API で署名つき textures・Java→統合版は hasJoined の PNG を 64x64 に。KARO_SKINS=0 で止める）・実機は未確認 | — |
 | 世界 | チャンク・光・バイオーム | できる | chunks・java-check |
 | 世界 | バニラのブロックの見た目（石に落ちない） | できる（アドオンの独自ブロックを除く） | blocks・KARO_JAVA_AUDIT |
-| 世界 | アドオンの独自ブロック・アイテム | できない（石） | — |
+| 世界 | アドオンの独自ブロック・アイテム | できる（Java の RP: 独自ブロックは rpack.rs apply_blocks・独自アイテムは近いバニラ＋item_model。JAVA-PARITY.md の B1・I1） | — |
 | 世界 | 時間 | できる | java-check（set_time） |
-| 世界 | 天気 | 未確認 | — |
-| 動く | 歩く・走る・跳ぶ・泳ぐ・落ちる | 歩くはできる・ほか未確認 | move |
-| 動く | 次元の移動 | 一部（作ってある・未確認） | — |
+| 世界 | 天気 | できる（12/9 mineflayer: /weather thunder で雨・雷の強さ 1.0） | wxbed.js |
+| 動く | 歩く・走る・跳ぶ・泳ぐ・落ちる | 歩く・走る・走り跳び・跳ぶ・泳ぐはできる（12/9 mineflayer: 2 秒で 8.6/11.5/14.7 マス・水の中で前と上・チート対策に戻されない） | move・run.js |
+| 動く | 次元の移動 | できる（12/9 mineflayer: /execute in nether run tp で the_nether に出る） | misc.js |
 | ブロック | 壊す・置く | できる | break |
 | ブロック | 看板の文字（見る・書く） | できる | win・java-check |
 | ブロック | ドア・トラップドア・ボタン・レバーを使う | できる（ドア・レバー） | use |
-| ブロック | ベッド | 未確認 | — |
+| ブロック | ベッド | できる（12/9 mineflayer: 夜に眠る → 全員眠ると朝・起きる ANIMATE 0 を自分にも送る） | wxbed.js |
 | 窓 | チェスト・ラージチェスト・樽・シュルカー・ホッパー | できる | （前の試験） |
 | 窓 | かまど・溶鉱炉・燻製器（進みの矢印・炎） | できる | win・java-check |
-| 窓 | 醸造台・発射装置・ドロッパー | 作った・未確認 | — |
+| 窓 | 醸造台・発射装置・ドロッパー | 開く（12/9 mineflayer: brewing_stand・generic_3x3）・中身の操作は未確認 | — |
 | 窓 | 作業台・持ち物の 2×2 のクラフト | できる | win |
 | 窓 | 金床・砥石・機織り機・石切台・鍛冶台・エンチャント台・地図製作台・ビーコン | できる（金床・砥石・エンチャント台・鍛冶台・機織り機・石切台。石切台のレシピは UPDATE_RECIPES で 276 件）・地図製作台とビーコンは作った・未確認。統合版と同じ ItemStackRequest を作って Session::run_requests に通す（src/java/station.rs） | stations・java-check |
 | 窓 | 村人との取引 | できる（merchant_offers・SELECT_TRADE で材料を入れる・取ると統合版の取引の要求を通す。紙 24→エメラルド 1 で確認） | trade・java-check |
@@ -572,8 +572,8 @@ BDS 1.26.66 を手元（/srv/bulk/work/agent-mobmove-bds・平らな世界・394
 | 戦い | 殴る・殴られる・死ぬ・リスポーン | できる（殴られるは未確認）。12/7: 同じ次元で生き返っても RESPAWN を送る（Java は来るまで死んだ画面のまま）・死んだ画面に自分の death.* の文 | use |
 | 戦い | 弓・クロスボウ・トライデント・投げ物 | 見える（矢・トライデント・火の玉・雪玉など・花火・TNT を ADD_ENTITY。向きは arrows.rs の arrow_rot の符号を返す。src/java/shot.rs）。撃つ・投げるは統合版と同じ処理。クロスボウの込めた見た目（charged_projectiles）・ポーションの色はまだ | shoot |
 | 使う | 食べる・飲む・ポーション | できる（食べる。Java は食べ終わりの合図が無いので、サーバーが使う時間で食べさせる） | use |
-| 使う | 乗る（馬・ボート・トロッコ・ブタ） | ブタ・ボートの乗る/降りるはできる。トロッコは乗る/降りるはできる・前を押して動くはまだ（触って乗る・SET_PASSENGERS・MOVE_VEHICLE → VehicleMove・しゃがんで降りる・前後左右 → MoveVector。乗っている間の MOVE_PLAYER の位置は使わない。src/java/ride.rs）。馬は未確認 | ride |
-| 使う | 釣り | 浮きが見える（fishing_bobber・持ち主つき）。釣れる・巻くは統合版と同じ処理・未確認 | shoot |
+| 使う | 乗る（馬・ボート・トロッコ・ブタ） | ブタ・ボートの乗る/降りるはできる。トロッコは乗る/降りる・前を押して動く（12/9 mineflayer で、見ている向きに沿ったレールを 1 秒に約 1.3 マス）もできる（触って乗る・SET_PASSENGERS・MOVE_VEHICLE → VehicleMove・しゃがんで降りる・前後左右 → MoveVector。乗っている間の MOVE_PLAYER の位置は使わない。src/java/ride.rs）。馬は未確認 | ride |
+| 使う | 釣り | できる（12/9 mineflayer: 投げる→かかる→巻く→鱈を拾う。かかったら泡と釣りの粒 6 個ずつ＝Java のサーバーと同じ合図。投げた本人をいつも浮きの見ている人に入れる） | fish.js |
 | 話す | チャット・コマンド（/tp・セレクター・名前） | できる | move・names |
 | 話す | コマンドの補完 | できる（統合版の AvailableCommands → brigadier の木。対象・大きい列挙・動的な列挙は ask_server で人の名前・アイテムなど。独自コマンドも。src/java/cmds.rs） | complete・java-check |
 | 話す | 統合版だけの翻訳キー（entity.x.name・commands.*・アドオンの独自キー） | できる（Java に無いキーはサーバーで文字に。言語は locale。src/java/lang.rs・data/java/26.3/bedrock_lang.tsv.gz） | lang |
@@ -581,8 +581,8 @@ BDS 1.26.66 を手元（/srv/bulk/work/agent-mobmove-bds・平らな世界・394
 | 表示 | タイトル・サブタイトル・アクションバー・時間 | できる | display・java-check |
 | 表示 | スコアボード（サイドバー・一覧・名前の下） | できる | display・java-check |
 | 表示 | 効果のアイコン | できる | display・java-check |
-| 表示 | ボスバー | 作った・未確認 | — |
-| 表示 | 音・粒 | できない | — |
+| 表示 | ボスバー | できる（12/9 mineflayer: ウィザーのボスバーを 1 回出して割合を更新。統合版が送り直す「出す」は Java では更新にする） | misc.js |
+| 表示 | 音・粒 | できる（src/java/fx.rs。12/9 mineflayer: playsound・particle が届く） | wxbed.js |
 | 見る | ほかの人・モブ・落ちている物・装備 | できる | see |
 | 見る | モブの見た目（種類ごとの性質・赤ちゃん・色など） | 一部 | — |
 | アドオン | フォーム（ActionForm・ModalForm・CustomForm） | できる（26.x の show_dialog: ボタン→multi_action・はい/いいえ→confirmation・入力→confirmation と inputs。返事は custom_click_action。src/java/form.rs） | forms（FORMS=1 で試験用パック）・java-check |

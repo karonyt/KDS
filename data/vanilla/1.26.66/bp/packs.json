@@ -56,19 +56,19 @@
   "vanilla_1.26.40",
   "vanilla_1.26.50",
   "vanilla_1.26.60",
-  "vanilla_1.26.66"
+  "vanilla_1.26.70"
  ],
  "counts": {
-  "spawn_rules": 60,
+  "spawn_rules": 61,
   "trading": 27,
-  "loot_tables": 309,
+  "loot_tables": 338,
   "item_catalog": 1,
-  "items": 79,
-  "recipes": 1892,
-  "biomes": 89,
-  "entities": 129,
-  "feature_rules": 241,
-  "features": 210,
-  "blocks": 98
+  "items": 82,
+  "recipes": 1946,
+  "biomes": 90,
+  "entities": 131,
+  "feature_rules": 269,
+  "features": 238,
+  "blocks": 125
  }
 }

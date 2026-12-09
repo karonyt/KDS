@@ -17,7 +17,7 @@ use super::*;
 /// ゾンビの仲間の狙い方（探す半径・狙い続ける距離・村人も見えないといけない・ドラウンド）
 fn kind(id: &str) -> Option<(f32, f32, bool, bool)> {
     Some(match id {
-        "minecraft:zombie" | "minecraft:husk" | "minecraft:zombie_villager" => (25.0, 35.0, false, false),
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:zombie_villager" | "minecraft:frostbite" => (25.0, 35.0, false, false),
         "minecraft:zombie_villager_v2" => (35.0, 35.0, true, false),
         "minecraft:drowned" => (12.0, 20.0, false, true),
         _ => return None,

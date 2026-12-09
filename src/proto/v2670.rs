@@ -62,6 +62,7 @@ pub fn advertised() -> (i32, &'static str) {
 }
 
 const TEXT: u32 = 9;
+const COMMAND_OUTPUT: u32 = 79;
 const TRANSFER: u32 = 85;
 const PLAY_SOUND: u32 = 86;
 const NETWORK_SETTINGS: u32 = 143;
@@ -112,6 +113,33 @@ fn upgrade(p: &[u8]) -> Option<Vec<u8>> {
             o.push(0); // UI の選び: なし
             Some(o)
         }
+        COMMAND_OUTPUT => {
+            // 送り主（文字・UUID 16・文字・i64）・型の文字・u32・文の数。文ごとに（文字・bool・引数の文字…）のあとへ RawMessage「なし」を足す
+            // （無いとクライアントは返事を読めない: gt-join-2670 が decode CommandOutput: EOF。12/9）
+            let mut j = i;
+            skip_string(p, &mut j)?;
+            j += 16;
+            skip_string(p, &mut j)?;
+            j += 8;
+            skip_string(p, &mut j)?;
+            j += 4;
+            let n = varuint(p, &mut j)?;
+            let mut o = Vec::with_capacity(p.len() + n as usize);
+            o.extend_from_slice(p.get(..j)?);
+            for _ in 0..n.min(4096) {
+                let st = j;
+                skip_string(p, &mut j)?;
+                j += 1;
+                let k = varuint(p, &mut j)?;
+                for _ in 0..k.min(256) {
+                    skip_string(p, &mut j)?;
+                }
+                o.extend_from_slice(p.get(st..j)?);
+                o.push(0);
+            }
+            o.extend_from_slice(p.get(j..)?);
+            Some(o)
+        }
         TEXT => {
             // bool 翻訳・u8 分類・u8 型
             let ty = *p.get(i + 2)?;
@@ -147,7 +175,7 @@ pub fn upgrade_body(body: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         }
         let mut k = i;
         if let Some(h) = varuint(body, &mut k) {
-            if matches!(h & 0x3ff, TEXT | TRANSFER | PLAY_SOUND | NETWORK_SETTINGS) {
+            if matches!(h & 0x3ff, TEXT | COMMAND_OUTPUT | TRANSFER | PLAY_SOUND | NETWORK_SETTINGS) {
                 any = true;
                 break;
             }
@@ -185,6 +213,21 @@ mod tests {
         assert_eq!(&q[q.len() - 3..], &p[p.len() - 3..]);
         let raw = crate::proto::packets::text_raw("hi");
         assert!(upgrade(&raw).is_none());
+    }
+
+    #[test]
+    fn command_output_gets_raw_message_flag() {
+        let o = crate::proto::packets_cmd::CommandOrigin { origin: "player".into(), uuid_raw: [7; 16], request_id: "r".into(), player_unique_id: 5 };
+        let msgs = vec![("a.b".to_string(), true, vec!["x".to_string(), "y".to_string()]), ("c".to_string(), false, vec![])];
+        let p = crate::proto::packets_cmd::command_output(&o, 1, &msgs);
+        let q = upgrade(&p).unwrap();
+        assert_eq!(q.len(), p.len() + 2);
+        // まとめの中に CommandOutput だけでも変わる
+        let mut b = vec![];
+        crate::proto::batch::append(&mut b, &p);
+        assert_eq!(upgrade_body(&b).len(), b.len() + 2);
+        let none = crate::proto::packets_cmd::command_output(&o, 0, &[]);
+        assert_eq!(upgrade(&none).unwrap().len(), none.len());
     }
 
     #[test]

@@ -86,6 +86,7 @@ fn effect(id: i32) -> Option<i32> {
         35 => 38,         // infested
         36 => 34,         // raid_omen
         37 => 39,         // breath_of_the_nautilus
+        38 => 1,          // freezing（Java 26.3 に無い。鈍化として見せる。速さは属性でも落ちる）
         _ => return None,
     })
 }
@@ -140,7 +141,8 @@ pub fn handle(d: &mut Display, data: &JavaData, id: u32, r: &mut Reader, own_rid
                         let _filtered = r.string()?;
                         let hp = r.f32()?;
                         let color = r.varu32()?.min(6) as i32;
-                        if ev == 0 || !d.bars.contains_key(&uid) {
+                        // 統合版は体力が変わるたびに 0（出す）を送り直す（ウィザーの溜め等）。Java は出し直さず割合と題だけ変える
+                        if !d.bars.contains_key(&uid) {
                             d.bars.insert(uid, ());
                             let mut w = pk(data, "CLIENTBOUND_BOSS_EVENT");
                             w.uuid(&uuid).varint(0);

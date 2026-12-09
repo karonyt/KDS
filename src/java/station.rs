@@ -109,6 +109,8 @@ pub(crate) struct State {
     pub offers_key: u64,
     /// 書見台の送ったページ（lectern.rs）
     pub page: Option<i32>,
+    /// クラフターの送った止めた場所（play.rs）
+    pub crafter_off: Option<u16>,
 }
 
 impl State {

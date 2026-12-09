@@ -114,7 +114,17 @@ pub fn to_bedrock(j: &JState) -> (String, Vec<(String, BVal)>) {
         let bits = if short == "mushroom_stem" { 10 } else { 14 };
         st.push(("huge_mushroom_bits".into(), BVal::I(bits)));
     }
-    if short == "pointed_dripstone" {
+    // 26.4 / 統合版 1.26.70: つらら（鍾乳石と同じ形 + 根元の attached_bit）・氷の結晶（アメジストと同じ向き）
+    if short == "icicle" {
+        st.push(("attached_bit".into(), BVal::B(p("attached") == Some("true"))));
+    }
+    if short == "ice_crystal" {
+        st.push(("minecraft:block_face".into(), BVal::S(p("facing").unwrap_or("up").into())));
+    }
+    if short == "brittle_ice" {
+        st.push(("age".into(), BVal::I(p("age").and_then(|v| v.parse().ok()).unwrap_or(0))));
+    }
+    if short == "pointed_dripstone" || short == "icicle" {
         let th = match p("thickness") {
             Some("tip") => "tip",
             Some("frustum") => "frustum",

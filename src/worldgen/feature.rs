@@ -238,7 +238,8 @@ enum Pred {
     /// 26.x の height_range（y の範囲）
     YRange(i32, i32),
     /// volume_match（箱の中すべてで当てはまる）
-    Volume([i32; 3], [i32; 3], Box<Pred>),
+    Volume([i32; 3], [i32; 3], Box<Pred>),    /// 26.4 の below_heightmap（y が高さ地図より下）
+    BelowHm(Hm),
 }
 
 #[derive(Clone, Debug)]
@@ -449,6 +450,8 @@ struct Drip {
     rep: usize,
     /// base_stone_overworld
     stone: usize,
+    /// 根元を attached=true にしたもの（26.4 の base_block_transformer: set_attached。つらら）
+    att: Option<[[u16; 5]; 2]>,
 }
 
 struct DripCluster {
@@ -464,6 +467,10 @@ struct DripCluster {
     chance_max: f32,
     edge_max: i32,
     center_max: i32,
+    /// 26.4 の placement_options: 0 = 床と天井・1 = 床だけ・2 = 天井だけ
+    mode: u8,
+    /// allow_water_placement（false なら空気の所だけ）
+    water: bool,
 }
 
 struct LargeDrip {
@@ -832,7 +839,7 @@ impl Parser<'_> {
     fn drip(&mut self) -> Drip {
         let th = ["tip_merge", "tip", "frustum", "middle", "base"];
         let pointed = ["up", "down"].map(|d| th.map(|t| self.reg.id("pointed_dripstone", &[("vertical_direction", d), ("thickness", t), ("waterlogged", "false")])));
-        Drip { block: self.reg.id("dripstone_block", &[]), pointed, rep: self.tag_set("dripstone_replaceable_blocks"), stone: self.tag_set("base_stone_overworld") }
+        Drip { block: self.reg.id("dripstone_block", &[]), pointed, rep: self.tag_set("dripstone_replaceable_blocks"), stone: self.tag_set("base_stone_overworld"), att: None }
     }
     fn tag_set(&mut self, tag: &str) -> usize {
         let tag = if tag.contains(':') { tag.to_string() } else { format!("minecraft:{tag}") };
@@ -893,6 +900,7 @@ impl Parser<'_> {
                 };
                 Pred::YRange(a(self, &v["min_inclusive"]), a(self, &v["max_inclusive"]))
             }
+            "below_heightmap" => Pred::BelowHm(hm_of(v["heightmap"].as_str().unwrap_or(""))),
             other => {
                 eprintln!("地形生成: 読めない条件 {other:?}（いつも当たるものとして扱う）");
                 Pred::True
@@ -1288,6 +1296,8 @@ impl Parser<'_> {
                 chance_max: c["chance_of_dripstone_column_at_max_distance_from_center"].as_f64().unwrap_or(0.1) as f32,
                 edge_max: c["max_distance_from_edge_affecting_chance_of_dripstone_column"].as_i64().unwrap_or(3) as i32,
                 center_max: c["max_distance_from_center_affecting_height_bias"].as_i64().unwrap_or(8) as i32,
+                mode: 0,
+                water: true,
             })),
             "large_dripstone" => {
                 let cr = &c["column_radius"];
@@ -2620,7 +2630,7 @@ impl Features {
             return;
         }
         let p = &d.pointed[if up { 0 } else { 1 }];
-        let mut list = vec![];
+        let mut list: Vec<u16> = vec![];
         if h >= 3 {
             list.push(p[4]);
             for _ in 0..h - 3 {
@@ -2632,6 +2642,12 @@ impl Features {
         }
         if h >= 1 {
             list.push(if merge { p[0] } else { p[1] });
+        }
+        // 根元（いちばん最初の 1 つ）を attached に（つらら）
+        if let (Some(att), Some(first)) = (&d.att, list.first_mut()) {
+            if let Some(k) = p.iter().position(|x| x == first) {
+                *first = att[if up { 0 } else { 1 }][k];
+            }
         }
         let mut cy = y;
         for s in list {
@@ -2690,6 +2706,26 @@ impl Features {
 
     /// Column.scan: (床, 天井)
     #[allow(clippy::too_many_arguments)]
+    /// column_scan の、水の中は通らない版（allow_water_placement: false）
+    fn column_scan_air(&self, w: &Region, x: i32, y: i32, z: i32, range: i32, edge: &dyn Fn(&Region, i32, i32, i32) -> bool) -> Option<(Option<i32>, Option<i32>)> {
+        let air = |w: &Region, yy: i32| self.cls.air[w.get(x, yy, z) as usize];
+        if !air(w, y) {
+            return None;
+        }
+        let scan = |dy: i32| {
+            let mut cy = y;
+            let mut i = 1;
+            while i < range && air(w, cy) {
+                cy += dy;
+                i += 1;
+            }
+            if edge(w, x, cy, z) { Some(cy) } else { None }
+        };
+        let ceil = scan(1);
+        let floor = scan(-1);
+        Some((floor, ceil))
+    }
+
     fn column_scan(&self, w: &Region, x: i32, y: i32, z: i32, range: i32, edge: &dyn Fn(&Region, i32, i32, i32) -> bool) -> Option<(Option<i32>, Option<i32>)> {
         if !self.empty_or_water(w, x, y, z) {
             return None;
@@ -2724,10 +2760,25 @@ impl Features {
                 let edge_d = (xr - dx.abs()).min(zr - dz.abs());
                 let chance = super::noise::clamped_map(edge_d as f64, 0.0, c.edge_max as f64, c.chance_max as f64, 1.0);
                 let (px, pz) = (x + dx, z + dz);
-                let Some((floor0, ceil)) = self.column_scan(w, px, y, pz, c.range, &nonempty) else { continue };
+                let can_place = |w: &Region, yy: i32| if c.water { self.empty_or_water(w, px, yy, pz) } else { self.cls.air[w.get(px, yy, pz) as usize] };
+                if !can_place(w, y) {
+                    continue;
+                }
+                let Some((floor_s, ceil_s)) = (if c.water { self.column_scan(w, px, y, pz, c.range, &nonempty) } else { self.column_scan_air(w, px, y, pz, c.range, &nonempty) }) else { continue };
+                // 見つけた柱の高さ（26.4 の getMaxHeightForThisColumn 用）
+                let scanned_h = match (ceil_s, floor_s) {
+                    (Some(cy), Some(fy)) => Some(cy - fy - 1),
+                    _ => None,
+                };
+                let floor0 = if c.mode != 2 { floor_s } else { None };
+                let ceil = if c.mode != 1 { ceil_s } else { None };
                 if floor0.is_none() && ceil.is_none() {
                     continue;
                 }
+                let max_h = |cluster: i32| match scanned_h {
+                    Some(h) if c.mode != 0 => cluster.min(h),
+                    _ => cluster,
+                };
                 let want_pool = r.next_float() < wet;
                 let mut floor = floor0;
                 if let Some(fy) = floor0 {
@@ -2755,8 +2806,8 @@ impl Features {
                             }
                         }
                         let max = match floor {
-                            Some(fy) => height.min(cy - fy),
-                            None => height,
+                            Some(fy) if c.mode == 0 => height.min(cy - fy),
+                            _ => max_h(height),
                         };
                         drip_h(r, max)
                     }
@@ -2771,7 +2822,7 @@ impl Features {
                                 break;
                             }
                         }
-                        if ceil.is_some() { (down_h + r.next_int_bound(2 * c.max_diff + 1) - c.max_diff).max(0) } else { drip_h(r, height) }
+                        if ceil.is_some() { (down_h + r.next_int_bound(2 * c.max_diff + 1) - c.max_diff).max(0) } else { drip_h(r, max_h(height)) }
                     }
                     _ => 0,
                 };
@@ -2784,6 +2835,20 @@ impl Features {
                         ah_down = cy - bottom;
                         ah_up = bottom - 1 - fy;
                     }
+                }
+                // 26.4 の getAvailableSpeleothemHeight: 置ける所が続くぶんだけ
+                let avail = |w: &Region, from: i32, dy: i32, want: i32| {
+                    let mut n = 0;
+                    while n < want && can_place(w, from + dy * n) {
+                        n += 1;
+                    }
+                    n
+                };
+                if let Some(cy) = ceil {
+                    ah_down = avail(w, cy - 1, -1, ah_down);
+                }
+                if let Some(fy) = floor {
+                    ah_up = avail(w, fy + 1, 1, ah_up);
                 }
                 let col_h = match (ceil, floor) {
                     (Some(cy), Some(fy)) => Some(cy - fy - 1),
@@ -3837,6 +3902,7 @@ impl Features {
             Pred::Solid(o) => self.cls.motion[at(o)],
             Pred::Replaceable(o) => self.cls.replaceable[at(o)],
             Pred::YRange(a, b) => (*a..=*b).contains(&y),
+            Pred::BelowHm(hm) => y < w.height(hm, x, z),
             Pred::Volume(lo, hi, q) => {
                 for ox in lo[0]..=hi[0] {
                     for oz in lo[2]..=hi[2] {

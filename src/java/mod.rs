@@ -441,6 +441,14 @@ impl JavaServer {
             }
             let _dim = crate::game::dim::enter(s.dim);
             play::sync(jp, s, sessions, shared, ents, self.data, &mut self.chunks, &by_chunk, tick, &roster);
+            // 持っているチャンクを Session へ写す（変わったときだけ）
+            let sig = (jp.loaded.len(), jp.center, jp.dim);
+            if jp.mirrored != Some(sig) {
+                jp.mirrored = Some(sig);
+                if let Some(s) = sessions.get_mut(&id) {
+                    s.mirror_java_chunks(jp.loaded.iter(), jp.center, jp.view);
+                }
+            }
         }
         // 肌の橋渡し（統合版⇔Java。src/java/skins.rs）
         skins::tick(&mut self.players, sessions, self.data);

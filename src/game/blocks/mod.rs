@@ -4,10 +4,13 @@
 //! 軽さの決まり: 毎 tick 見るのは「開いている・燃えている入れ物」と「戻る時刻を予約したボタン」だけ。
 //! 入れ物の中身はワールドのブロックエンティティ（KWF のチャンクの BlockEntity 記録）に書き、BDS と同じ形で LevelDB へ戻せる。
 
+pub mod brittle;
 pub mod crafter;
 pub mod dispense;
 pub mod entity;
 pub mod hopper;
+mod jukebox;
+pub mod speleothem;
 pub mod lectern;
 mod flowerpot;
 pub mod spawner;
@@ -270,6 +273,11 @@ fn use_on<'s>(
     }
     // 書見台（本を置く・開く。lectern.rs）
     if (!sessions[&id].body.sneaking || held.is_none()) && lectern::use_on(c, bw.as_mut().unwrap(), sessions, id, pos, clicked, held.as_ref(), slot, out) {
+        revert(c, out, id, &[other]);
+        return;
+    }
+    // ジュークボックス（レコードを入れる・出す。jukebox.rs）
+    if (!sessions[&id].body.sneaking || held.is_none()) && jukebox::use_on(c, sessions, id, pos, clicked, held.as_ref(), slot, out, ents) {
         revert(c, out, id, &[other]);
         return;
     }
@@ -1089,6 +1097,9 @@ fn self_drop(c: &Ctx, rid: u32, detached: bool) -> Option<Stack> {
         || n == "wildflowers"
         || n == "cactus_flower"
         || n == "pale_moss_carpet"
+        || (detached && speleothem::is(n))
+        // 氷の結晶: 支えを失うと自分を落とす（BDS 1.26.70.3 で見た。id 855）
+        || (detached && n == "ice_crystal")
     {
         n.to_string()
     } else if n == "wall_sign" {
@@ -1234,6 +1245,7 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
         }
         "Lectern" => lectern::broken(c, bw, sessions, &be, p, out, ents, rng),
         "FlowerPot" => flowerpot::broken(s, sessions, &be, p, out, ents, rng),
+        "Jukebox" => jukebox::broken(s, sessions, &be, p, out, ents, rng),
         "ItemFrame" | "GlowItemFrame" => {
             // 壊れた額縁の中身（叩かずに壊れた: 支えが無くなった・爆発など）
             if let Some(it) = frame_item(&be, s) {
@@ -1281,6 +1293,28 @@ pub fn natural_drops(shared: &Shared, rid: u32, rng: &mut Rng) -> Vec<Stack> {
     drops
 }
 
+/// 大釜のブロックエンティティ（BDS と同じ形。無ければ作る）を書いて、送るパケットを返す（ticking/cauldron.rs）
+pub fn cauldron_be(shared: &Shared, p: [i32; 3]) -> Option<Vec<u8>> {
+    let c = Ctx::new(shared)?;
+    let be = c.w.block_entity(p, &shared.blocks, shared.fallback_block).filter(|b| b.str("id") == Some("Cauldron")).unwrap_or_else(|| {
+        let mut be = Compound::new();
+        be.insert("id", Value::String("Cauldron".into()));
+        be.insert("Items", Value::List(10, vec![]));
+        be.insert("PotionId", Value::Short(-1));
+        be.insert("PotionType", Value::Short(-1));
+        be
+    });
+    c.w.set_block_entity(p, Some(be.clone()), &shared.blocks, shared.fallback_block);
+    Some(block_actor_data(p, &with_pos(&be, p)))
+}
+
+/// 下がっているつらら・鍾乳石を q から落とす（とけたつらら。src/game/ticking/nature.rs から）
+pub fn speleothem_fall(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, q: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+    let Some(c) = Ctx::new(shared) else { return };
+    let mut bw = shared.bw().lock().unwrap();
+    speleothem::fall(&c, &mut bw, sessions, q, out, ents, rng, 0);
+}
+
 /// その位置の支えと形を確かめる（ブロックの更新＝src/game/ticking の隣の知らせから。update_around の 1 か所分）。
 pub fn support_check(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, q: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
     let Some(c) = Ctx::new(shared) else { return };
@@ -1309,11 +1343,21 @@ fn check_one(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessio
             return;
         }
         if !place::can_stay(c, q, r) {
+            // 下がっている鍾乳石・つららは壊れずに落ちる（speleothem.rs）
+            if speleothem::fall(c, bw, sessions, q, out, ents, rng, depth) {
+                return;
+            }
             if !put(c, sessions, out, q, place::left_after(c, r)) {
                 return;
             }
             out.broadcast(sessions, &pk::level_event(2001, [q[0] as f32 + 0.5, q[1] as f32 + 0.5, q[2] as f32 + 0.5], r as i32), None);
             let (mut drops, _) = s.tables.drops_for(r, None, rng);
+            // アメジストの塊: 支えを失うとかけら 2 つ（BDS 1.26.70.3 で見た）
+            if c.name(r) == "amethyst_cluster" {
+                if let Some(d) = drops.first_mut() {
+                    d.count = 2;
+                }
+            }
             if drops.is_empty() && c.name(r) != "portal" {
                 drops.extend(self_drop(c, r, true));
             }

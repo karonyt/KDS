@@ -97,6 +97,17 @@ for e in df["blocks"]:
         e.pop("drops", None)
     fixed.add(n)
 
+# dragonfly に無いアイテムの重なる数（盾・メイス・トライデント・ボート・トロッコ・鞍・魚入りバケツ = 1、吊り看板・卵 = 16 など）。
+# 無いと karo は 64 個重ねてしまう（12/9: 鞍が 1 枠に 2 個）
+have = {x["name"] for x in df["items"]}
+stack_added = 0
+for x in json.load(open(f"{md}/items.json")):
+    n = "minecraft:" + x["name"]
+    if n not in have and x.get("stackSize", 64) != 64:
+        df["items"].append({"name": n, "max_count": x["stackSize"], "durability": -1})
+        stack_added += 1
+print(f"重なる数を足したアイテム: {stack_added} 種")
+
 json.dump(df, open(df_path, "w"), separators=(",", ":"))
 print(f"埋めた: {len(fixed)} 種（状態が合わず最初の形を使ったもの {nostate} 件）")
 left = sorted({e["name"] for e in df["blocks"] if e.get("hardness", -1) == -1})

@@ -5,7 +5,7 @@ Mojang・Microsoft とは関係のない、非公式のソフトウェアです�
 
 ## できること（2026-12 時点）
 
-- 統合版 1.26.66 と 26.70 の接続（NetherNet / WebRTC・RakNet）、Xbox の認証。26.70 の新しいブロック・アイテムはまだ出せない
+- 統合版 1.26.66 と 26.70 の接続（NetherNet / WebRTC・RakNet）、Xbox の認証。26.70 の新しい要素（新ブロック 28 種・氷の洞窟・凍結の効果・フロストバイト・もろい氷・つらら など）も入っている
 - ワールドの読み書き（独自の KWF 形式。BDS の LevelDB から取り込み・書き戻し）
 - サバイバルの遊び（ブロック・モブ・戦闘・レッドストーン・地形生成など。BDS と動きを突き合わせて合わせている）
 - アドオン（behavior pack）と ScriptAPI（`@minecraft/server` ほか。QuickJS で動かす）
@@ -57,7 +57,7 @@ BDS の 10 人のうち 3 人は、接続の時間切れで入れませんでし
 
 ### BDS のほうがよいところ
 
-- 公式なので、統合版のすべての機能がそのまま動き、新しい版にもすぐ対応する。KDS は 1.26.66（26.70 は接続だけ）で、BDS と動きを突き合わせながら合わせている途中（足りない所は `PLAN.md`・`docs/scriptapi-missing.md`）。
+- 公式なので、統合版のすべての機能がそのまま動き、新しい版にもすぐ対応する。KDS は 1.26.66・26.70 で、BDS と動きを突き合わせながら合わせている途中（足りない所は `PLAN.md`・`docs/scriptapi-missing.md`）。
 - Windows でも Linux と同じ機能が使える（KDS の Windows 版は、入れ替えなど一部の機能が無い）。
 
 ## 対応 OS
@@ -94,7 +94,7 @@ if (k) {
 
 ## data/ について
 
-`data/` は、ビルドのときに実行ファイルへ埋め込むバニラのデータです。BDS 1.26.66.1・Java 版 26.3・dragonfly・pmmp・GeyserMC・minecraft-data などから作ったもので、出どころは `data/vanilla/1.26.66/version.json`・`SOURCE` にあります。Mojang の配布物から取り出した部分の権利は Mojang にあります。
+`data/` は、ビルドのときに実行ファイルへ埋め込むバニラのデータです。BDS 1.26.70.3・Java 版 26.3・dragonfly・pmmp・GeyserMC・minecraft-data などから作ったもので（フォルダの名前は 1.26.66 のまま）、出どころは `data/vanilla/1.26.66/version.json`・`SOURCE` にあります。Mojang の配布物から取り出した部分の権利は Mojang にあります。
 
 作り直すときは、`tools/build-all.sh --bds <BDS のフォルダ>`（Linux）か、`tools\windows\kds.ps1 build -Clean`（Windows）で、BDS から作れます。
 

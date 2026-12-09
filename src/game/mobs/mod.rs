@@ -13,6 +13,7 @@ pub mod fishing;
 pub mod arrows;
 pub mod cloud;
 pub mod firework;
+pub mod falling;
 pub mod tnt;
 pub mod lightning;
 pub mod ai;
@@ -327,6 +328,9 @@ pub struct Mobs {
     pub rockets: HashMap<u64, firework::Rocket>,
     /// 火のついた TNT
     pub tnt: HashMap<u64, tnt::Primed>,
+    /// 落ちているブロック（falling.rs）と、着いてブロックの tick が置くのを待っている物
+    pub falling: HashMap<u64, falling::Falling>,
+    pub falling_landed: Vec<falling::Landed>,
     /// 残留ポーションの雲
     pub clouds: HashMap<u64, cloud::Cloud>,
     /// 雷（1 秒で消す）
@@ -386,7 +390,7 @@ pub struct Mobs {
 
 impl Default for Mobs {
     fn default() -> Self {
-        Self { list: Default::default(), arrows: HashMap::new(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: HashSet::new(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None }
+        Self { list: Default::default(), arrows: HashMap::new(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: HashSet::new(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None }
     }
 }
 
@@ -944,6 +948,12 @@ impl Mobs {
                 m.variant = size;
                 slime::apply(m, true);
             }
+        }
+        // ゾンビの仲間の子供（5%。more.rs）
+        if event.is_some_and(|ev| more::zombie_baby_on_spawn(&d.id, ev, &mut self.rng)) {
+            let m = self.list.get_mut(&rid).unwrap();
+            m.baby_ticks = i32::MAX / 2;
+            m.meta_dirty = true;
         }
         if d.special != newmob::Special::None {
             let m = self.list.get_mut(&rid).unwrap();
@@ -1608,7 +1618,9 @@ impl Mob {
 
 /// 倒れたモブの経験値の目安（スカルクカタリストが広げる量。プレイヤーが倒したときだけ）
 fn death_xp(m: &Mob) -> i32 {
-    if m.last_player_hit.is_some_and(|(_, at, _)| m.age < at + 100) && !m.is_baby() {
+    if m.last_player_hit.is_some_and(|(_, at, _)| m.age < at + 100) && m.is_baby() && more::zombie_family(&m.def().id) {
+        12
+    } else if m.last_player_hit.is_some_and(|(_, at, _)| m.age < at + 100) && !m.is_baby() {
         m.def().xp.1
     } else {
         0
@@ -1676,7 +1688,9 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
             ents.spawn_item(shared, sessions, out, st, m.center(), [0.0, 0.2, 0.0], 10);
         }
     }
-    if m.is_baby() {
+    // 子供のゾンビの仲間は大人と同じ物を落とし、経験値は 12（zombie_baby の experience_reward）
+    let zbaby = m.is_baby() && more::zombie_family(&d.id);
+    if m.is_baby() && !zbaby {
         // 子供は何も落とさない
         return;
     }
@@ -1693,7 +1707,7 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
         }
     }
     if by_player.is_some() && d.xp.1 > 0 {
-        let xp = rng.range(d.xp.0, d.xp.1);
+        let xp = if zbaby { 12 } else { rng.range(d.xp.0, d.xp.1) };
         if xp > 0 {
             ents.orbs.spawn(shared, sessions, out, m.center(), xp, rng);
         }
@@ -2330,6 +2344,17 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 mob.fall = 0.0;
             }
             if landed {
+                // とがった鍾乳石・つららの先に落ちた: 落ちた高さ + 2.5 の 2 倍（blocks/speleothem.rs の is_spike。人は session.rs）
+                if mob.fall > 0.5 {
+                    let under = terrain.block(shared, [mob.pos[0].floor() as i32, (mob.pos[1] - 0.2).floor() as i32, mob.pos[2].floor() as i32]);
+                    if crate::game::blocks::speleothem::is_spike(&shared.blocks, under) {
+                        let dmg = ((mob.fall + 2.5 - 3.0) * 2.0).ceil();
+                        if dmg >= 1.0 && mob.hurt(dmg, &Hit { player: None, fire: false, from: None, kb: 0.0, cause: "stalagmite" }, out) > 0.0 && mob.health <= 0.0 {
+                            died.push(rid);
+                        }
+                        mob.fall = 0.0;
+                    }
+                }
                 if mob.fall > 3.0 {
                     let dmg = (mob.fall - 3.0).ceil();
                     if mob.hurt(dmg, &Hit { player: None, fire: false, from: None, kb: 0.0, cause: "fall" }, out) > 0.0 && mob.health <= 0.0 {
@@ -2413,6 +2438,18 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         }
         if was_fire != (mob.fire_ticks > 0) {
             mob.meta_dirty = true;
+        }
+        // 凍え（凍結の効果。1.26.70）: 凍え切ると 40 tick ごとに 1.5。凍結に弱いもの（ブレイズ・マグマキューブ・ストライダー）は 5 倍
+        if mob.effects.freeze > 0 || mob.effects.has(crate::game::effects::FREEZING) {
+            let mut ap = crate::game::effects::Applied::default();
+            mob.effects.tick_freeze(mob.fire_ticks > 0, mob.age as u64, &mut ap);
+            let weak = matches!(d.id.as_str(), "minecraft:blaze" | "minecraft:magma_cube" | "minecraft:strider");
+            for (dmg, _, _) in ap.hurt {
+                mob.immune_until = 0;
+                if mob.hurt(if weak { dmg * 5.0 } else { dmg }, &Hit { player: None, fire: false, from: None, kb: 0.0, cause: "freezing" }, out) > 0.0 && mob.health <= 0.0 && !died.contains(&rid) {
+                    died.push(rid);
+                }
+            }
         }
         // ポーションの効果
         if !mob.effects.list.is_empty() {
@@ -2570,6 +2607,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     fishing::tick(&mut m, shared, sessions, out, &mut rng);
     firework::tick(&mut m, shared, sessions, out);
     tnt::tick(&mut m, ents, shared, sessions, out, &mut rng, difficulty);
+    falling::tick(&mut m, shared, sessions, out);
     cloud::tick(&mut m, sessions, out);
     lightning::tick(&mut m, out);
     effect_fx::tick(&mut m, shared, sessions, out, &mut rng);
@@ -2775,6 +2813,11 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 }
                 Some("minecraft:evocation_fang") => {
                     raid::evoker_cast(m, shared, sessions, mob, to, out, rng);
+                    return;
+                }
+                // フロストバイト（投げる型）は氷の玉
+                _ if d.id == "minecraft:frostbite" => {
+                    thrown::mob_throw(m, shared, sessions, mob, to, thrown::Kind::IceBall, "ice_ball.throw", out);
                     return;
                 }
                 _ => {}

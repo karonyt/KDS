@@ -10,7 +10,34 @@ use super::*;
 /// 東西南北（Direction.Plane.HORIZONTAL の順: 北 東 南 西）
 const HORIZ: [(i32, i32, i32); 4] = [(0, 0, -1), (1, 0, 0), (0, 0, 1), (-1, 0, 0)];
 
+pub(super) struct Crevasse {
+    max_width: i32,
+    max_length: i32,
+    min_footprint: i32,
+    cursor_range: i32,
+    column_range: i32,
+    twist: f32,
+    taper: f32,
+    turn: f32,
+    carve_depth: IntP,
+    fill_depth: IntP,
+    surface: StateP,
+    fill: StateP,
+    carvable: Pred,
+    barrier: Pred,
+}
+
+/// 割れ目の柱 1 本（地表の高さ・元のブロック・掘る深さ）
+#[derive(Clone, Copy)]
+struct CrevCol {
+    y: i32,
+    block: u16,
+    depth: i32,
+}
+
 pub(super) enum More {
+    /// CrevasseFeature（26.4。氷の洞窟の割れ目）
+    Crevasse(Box<Crevasse>),
     /// SpikeFeature（氷樹）
     Spike { state: u16, on: Pred, rep: Pred },
     /// BlockBlobFeature（森の岩）
@@ -233,7 +260,52 @@ impl Parser<'_> {
                     chance_max: c["chance_of_speleothem_at_max_distance_from_center"].as_f64().unwrap_or(0.1) as f32,
                     edge_max: c["max_distance_from_edge_affecting_chance_of_speleothem"].as_i64().unwrap_or(3) as i32,
                     center_max: c["max_distance_from_center_affecting_height_bias"].as_i64().unwrap_or(8) as i32,
+                    mode: match c["placement_options"]["placement_mode"].as_str() {
+                        Some("floor_only") => 1,
+                        Some("ceiling_only") => 2,
+                        _ => 0,
+                    },
+                    water: c["placement_options"]["allow_water_placement"].as_bool().unwrap_or(true),
                 })));
+            }
+            // 26.4: large_dripstone が large_speleothem に（base_block・replaceable_blocks を持つ。大きなつらら）
+            "large_speleothem" => {
+                let d = self.drip_of(c);
+                let cr = &c["column_radius"];
+                return Some(Conf::LargeDrip(Box::new(LargeDrip {
+                    d,
+                    range: c["floor_to_ceiling_search_range"].as_i64().unwrap_or(30) as i32,
+                    rmin: cr["min_inclusive"].as_i64().unwrap_or(3) as i32,
+                    rmax: cr["max_inclusive"].as_i64().unwrap_or(19) as i32,
+                    scale: FloatP::parse(&c["height_scale"]),
+                    ratio: c["max_column_radius_to_cave_height_ratio"].as_f64().unwrap_or(0.33) as f32,
+                    blunt_down: FloatP::parse(&c["stalactite_bluntness"]),
+                    blunt_up: FloatP::parse(&c["stalagmite_bluntness"]),
+                    wind: FloatP::parse(&c["wind_speed"]),
+                    wind_r: c["min_radius_for_wind"].as_i64().unwrap_or(4) as i32,
+                    wind_b: c["min_bluntness_for_wind"].as_f64().unwrap_or(0.6) as f32,
+                })));
+            }
+            // 26.4: CrevasseFeature（氷の洞窟の割れ目。底に水・上にもろい氷）
+            "crevasse" => {
+                let f = |k: &str| c[k].as_f64().unwrap_or(0.0) as f32;
+                let n = |k: &str, d: i64| c[k].as_i64().unwrap_or(d) as i32;
+                More::Crevasse(Box::new(Crevasse {
+                    max_width: n("max_width", 4),
+                    max_length: n("max_length", 16),
+                    min_footprint: n("min_footprint", 10),
+                    cursor_range: n("cursor_surface_search_range", 8),
+                    column_range: n("column_surface_search_range", 8),
+                    twist: f("twistiness"),
+                    taper: f("tapering"),
+                    turn: f("turn_factor"),
+                    carve_depth: IntP::parse(&c["carve_depth"]),
+                    fill_depth: IntP::parse(&c["fill_depth"]),
+                    surface: self.state(&c["surface_block"]),
+                    fill: self.state(&c["fill_block"]),
+                    carvable: self.pred(&c["carvable_blocks"]),
+                    barrier: self.pred(&c["acceptable_barrier"]),
+                }))
             }
             _ => return None,
         };
@@ -247,11 +319,165 @@ impl Parser<'_> {
         let pointed = ["up", "down"].map(|d| th.map(|t| self.reg.id(&pointed_name, &[("vertical_direction", d), ("thickness", t), ("waterlogged", "false")])));
         let block = self.reg.from_json(&c["base_block"]);
         let rep = self.blocks_set(&c["replaceable_blocks"]);
-        Drip { block, pointed, rep, stone: self.tag_set("base_stone_overworld") }
+        // 26.4: 根元を attached にする（つらら）
+        let att = (c["placement_options"]["base_block_transformer"].as_str() == Some("set_attached")).then(|| pointed.map(|row| row.map(|i| self.reg.with(i, "attached", "true"))));
+        Drip { block, pointed, rep, stone: self.tag_set("base_stone_overworld"), att }
     }
 }
 
 impl Features {
+    /// CrevasseFeature.findCarvableSurface: (x, y, z) の上 range/2 から下へ、上が空気で掘れるブロックを探す
+    fn crev_surface(&self, w: &Region, r: &mut Wg, c: &Crevasse, x: i32, y: i32, z: i32, range: i32) -> Option<(i32, u16)> {
+        let top = y + range / 2;
+        let mut above_empty = self.air_at(w, x, top + 1, z);
+        let min = w.min_y.max(top - range);
+        let mut cy = top;
+        while cy >= min {
+            let b = w.get(x, cy, z);
+            if above_empty && self.test(w, &c.carvable, x, cy, z, r) {
+                return Some((cy, b));
+            }
+            above_empty = self.cls.air[b as usize];
+            cy -= 1;
+        }
+        None
+    }
+
+    /// CrevasseFeature.appendBranchColumns
+    #[allow(clippy::too_many_arguments)]
+    fn crev_branch(&self, w: &Region, r: &mut Wg, c: &Crevasse, cols: &mut std::collections::BTreeMap<(i32, i32), CrevCol>, origin: (i32, i32, i32), len: i32, carve: i32, mut yaw: f32) {
+        let (mut cx, mut cz) = (origin.0 as f64, origin.2 as f64);
+        let mut prev_y = origin.1;
+        let mut acc = 0.0f32;
+        for step in 0..len {
+            let dir = r.next_gaussian() as f32;
+            let mag = r.next_float();
+            acc *= 0.5;
+            cx += (yaw as f64).cos();
+            let bx = cx.floor() as i32;
+            acc += dir * mag * c.twist;
+            yaw += acc * c.turn;
+            cz += (yaw as f64).sin();
+            let bz = cz.floor() as i32;
+            let Some((sy, _)) = self.crev_surface(w, r, c, bx, prev_y, bz, c.cursor_range) else { continue };
+            let progress = step as f32 / len as f32;
+            let taper = 1.0 - progress * c.taper;
+            let radius = (c.max_width as f32 * 0.5 * taper).max(0.5);
+            let r2 = radius * radius;
+            let max_depth = ((carve as f32 * taper) as i32).max(1);
+            let er = radius.ceil() as i32;
+            for x in bx - er..=bx + er {
+                for z in bz - er..=bz + er {
+                    let (dx, dz) = (x - bx, z - bz);
+                    if (dx * dx + dz * dz) as f32 > r2 || cols.contains_key(&(x, z)) {
+                        continue;
+                    }
+                    let Some((cy, block)) = self.crev_surface(w, r, c, x, sy, z, c.column_range) else { continue };
+                    let mut depth = 1;
+                    let mut ty = cy - 1;
+                    while depth < max_depth && self.test(w, &c.carvable, x, ty, z, r) {
+                        ty -= 1;
+                        depth += 1;
+                    }
+                    cols.insert((x, z), CrevCol { y: cy, block, depth: depth - 1 });
+                }
+            }
+            prev_y = sy;
+        }
+    }
+
+    fn crevasse(&self, w: &mut Region, r: &mut Wg, c: &Crevasse, x: i32, y: i32, z: i32) -> bool {
+        use std::collections::BTreeMap;
+        const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+        let carve = c.carve_depth.sample(r);
+        if y <= w.min_y + carve {
+            return false;
+        }
+        let len = c.max_length / 2;
+        let yaw = r.next_float() * (std::f32::consts::PI * 2.0);
+        let fill_depth = c.fill_depth.sample(r);
+        // (x, z) の順（Java は最後に x → z で並べ直してから掘る）
+        let mut cols: BTreeMap<(i32, i32), CrevCol> = BTreeMap::new();
+        for d in 0..2 {
+            self.crev_branch(w, r, c, &mut cols, (x, y, z), len, carve, yaw + d as f32 * std::f32::consts::PI);
+        }
+        // removeDisconnectedColumns: 始点からつながり、隣との段差が 1 までの柱だけ残す
+        let steep = |cols: &BTreeMap<(i32, i32), CrevCol>, (cx, cz): (i32, i32)| {
+            let me = cols[&(cx, cz)];
+            SIDES.iter().any(|(dx, dz)| cols.get(&(cx + dx, cz + dz)).is_some_and(|n| (me.y - n.y).abs() > 1))
+        };
+        if !cols.contains_key(&(x, z)) || steep(&cols, (x, z)) {
+            return false;
+        }
+        let mut list = vec![(x, z)];
+        let mut seen: std::collections::HashSet<(i32, i32)> = [(x, z)].into();
+        let mut i = 0;
+        while i < list.len() {
+            let (cx, cz) = list[i];
+            i += 1;
+            for (dx, dz) in SIDES {
+                let n = (cx + dx, cz + dz);
+                if !cols.contains_key(&n) || seen.contains(&n) || steep(&cols, n) {
+                    continue;
+                }
+                list.push(n);
+                seen.insert(n);
+            }
+        }
+        cols.retain(|k, _| seen.contains(k));
+        if (cols.len() as i32) < c.min_footprint {
+            return false;
+        }
+        let lowest = cols.values().map(|k| k.y).min().unwrap_or(y);
+        let fill_level = (y - fill_depth).min(lowest - 1);
+        let keys: Vec<(i32, i32)> = cols.keys().copied().collect();
+        for (cx, cz) in keys {
+            let col = cols[&(cx, cz)];
+            let bottom = col.y - col.depth;
+            let mut carved = false;
+            let mut cy = col.y;
+            while cy >= bottom {
+                let fb = self.pick(w, &c.fill, r, cx, cy, cz);
+                let fill = fb != NONE && cy <= fill_level;
+                if !fill && SIDES.iter().any(|(dx, dz)| self.fluid(w, cx + dx, cy, cz + dz)) {
+                    break;
+                }
+                let put = if fill { fb } else { AIR };
+                let put_name = w.ow.reg.name(put).to_string();
+                // sealExternalSides: 外の隣が壁でなければ、元の地表のブロックでふさぐ
+                for (dx, dz) in SIDES {
+                    let (nx, nz) = (cx + dx, cz + dz);
+                    if self.test(w, &c.barrier, nx, cy, nz, r) || cols.get(&(nx, nz)).is_some_and(|n| cy >= n.y - n.depth && cy <= n.y) {
+                        continue;
+                    }
+                    let nb = w.get(nx, cy, nz);
+                    if (!fill && self.cls.air[nb as usize]) || w.ow.reg.name(nb) == put_name {
+                        continue;
+                    }
+                    w.set(nx, cy, nz, col.block);
+                }
+                w.set(cx, cy, cz, put);
+                if fill && cy == bottom && !self.test(w, &c.barrier, cx, cy - 1, cz, r) && w.ow.reg.name(w.get(cx, cy - 1, cz)) != put_name {
+                    w.set(cx, cy - 1, cz, col.block);
+                }
+                carved = true;
+                cy -= 1;
+            }
+            if carved {
+                let sb = self.pick(w, &c.surface, r, cx, col.y, cz);
+                if sb != NONE {
+                    w.set(cx, col.y, cz, sb);
+                }
+            }
+        }
+        true
+    }
+
+    fn fluid(&self, w: &Region, x: i32, y: i32, z: i32) -> bool {
+        let b = w.get(x, y, z) as usize;
+        self.cls.water[b] || self.cls.lava[b]
+    }
+
     fn air_at(&self, w: &Region, x: i32, y: i32, z: i32) -> bool {
         self.cls.air[w.get(x, y, z) as usize]
     }
@@ -453,6 +679,7 @@ impl Features {
                 }
                 true
             }
+            More::Crevasse(c) => self.crevasse(w, r, c, x, y, z),
             More::VoidStart { stone, cobble } => {
                 let (cx, cz) = (x >> 4, z >> 4);
                 if (cx - 0).abs().max((cz - 0).abs()) > 1 {
