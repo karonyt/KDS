@@ -295,7 +295,19 @@ impl Tables {
                     a
                 },
             };
-            blocks.insert(hash, p);
+            // 26.70 で増えた状態（dragonfly の表には無い）: どちらの値にも同じ性質を付ける
+            match crate::data::added_state(name).filter(|k| states.get(k).is_none()) {
+                Some(k) => {
+                    for v in 0..2 {
+                        let mut s = states.clone();
+                        s.insert(k, crate::proto::nbt::Value::Byte(v));
+                        blocks.insert(crate::data::network_block_hash(name, &s), p.clone());
+                    }
+                }
+                None => {
+                    blocks.insert(hash, p);
+                }
+            }
         }
         let drop_table = df["drop_table"]
             .as_array()

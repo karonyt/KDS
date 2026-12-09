@@ -1088,45 +1088,50 @@ impl Engine {
         match k {
             K::Repeater { on, inp, delay } => {
                 let locked = self.side_input(t, w, p, inp, true) > 0;
-                let input = self.back_input(t, w, p, inp) > 0;
-                let mut out = on;
-                if let Some(&d) = self.rep_due.get(&p) {
-                    if d <= now {
-                        self.rep_due.remove(&p);
-                        if !locked {
-                            out = !on;
+                let res = 'e: {
+                    let input = self.back_input(t, w, p, inp) > 0;
+                    let mut out = on;
+                    if let Some(&d) = self.rep_due.get(&p) {
+                        if d <= now {
+                            self.rep_due.remove(&p);
+                            if !locked {
+                                out = !on;
+                            }
+                        } else {
+                            break 'e None;
                         }
-                    } else {
-                        return None;
                     }
-                }
-                if locked {
-                    self.rep_due.remove(&p);
-                    return (out != on).then(|| self.rep_state(w, r, out));
-                }
-                if input != out {
-                    let d = delay as u64;
-                    let mut at = now + 2 * (d - 1);
-                    if out {
-                        // 入ってから最低でも遅延の間は入れたまま
-                        let since = if out != on { now } else { self.rep_on_since.get(&p).copied().unwrap_or(0) };
-                        at = at.max(since + 2 * d);
+                    if locked {
+                        self.rep_due.remove(&p);
+                        break 'e (out != on).then(|| self.rep_state(w, r, out));
                     }
-                    if at <= now && out == on {
-                        out = input;
-                    } else {
-                        self.rep_due.insert(p, at);
+                    if input != out {
+                        let d = delay as u64;
+                        let mut at = now + 2 * (d - 1);
+                        if out {
+                            // 入ってから最低でも遅延の間は入れたまま
+                            let since = if out != on { now } else { self.rep_on_since.get(&p).copied().unwrap_or(0) };
+                            at = at.max(since + 2 * d);
+                        }
+                        if at <= now && out == on {
+                            out = input;
+                        } else {
+                            self.rep_due.insert(p, at);
+                        }
                     }
-                }
-                if out != on {
-                    if out {
-                        self.rep_on_since.insert(p, now);
-                    } else {
-                        self.rep_on_since.remove(&p);
+                    if out != on {
+                        if out {
+                            self.rep_on_since.insert(p, now);
+                        } else {
+                            self.rep_on_since.remove(&p);
+                        }
+                        break 'e Some(self.rep_state(w, r, out));
                     }
-                    return Some(self.rep_state(w, r, out));
-                }
-                None
+                    None
+                };
+                // 横から止められているか（locked。26.70 で増えた状態。見た目の横棒）も合わせる
+                let fixed = state::set(w.blocks(), res.unwrap_or(r), &[("locked", V::B(locked))]);
+                (fixed != r).then_some(fixed)
             }
             K::Comparator { on, inp, sub } => {
                 let back = self.comparator_back(t, w, p, inp);

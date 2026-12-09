@@ -242,6 +242,11 @@ impl JavaData {
                 full = format!("minecraft:{bname}");
                 full.as_str()
             };
+            // 26.70 で増えた状態（対応表には無い）: Java の同じ名前の性質から補う（locked・bottom）
+            let mut st = st;
+            if let Some(k) = crate::data::added_state(bname).filter(|k| st.get(k).is_none()) {
+                st.insert(k, crate::proto::nbt::Value::Byte(props.split(',').any(|p| p.strip_prefix(k).is_some_and(|r| r == "=true")) as i8));
+            }
             let h = match blocks.find(bname, &st) {
                 Some(b) => b.network_hash,
                 None => match blocks.default_of(bname) {

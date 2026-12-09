@@ -17,6 +17,7 @@ pub mod light;
 pub mod liquid;
 pub mod nature;
 pub mod save;
+pub mod scaffold;
 pub mod tool_use;
 pub mod use_item;
 
@@ -710,6 +711,10 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
         }
         K::Tendril { up } => {
             grow::tendril_neighbour(tk, q, a, up);
+            support = false;
+        }
+        K::Scaffold => {
+            scaffold::neighbour(tk, q, a, changed);
             support = false;
         }
         _ => {}

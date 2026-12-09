@@ -16,8 +16,10 @@
 //! そのまま読める）。PlayerAuthInput の印 InternalUpdate は SwapOffhand に変わった（同じ位置）。
 //! ItemStackRequest の CraftReserved は CraftDiscPress になった（同じ形）。
 //!
-//! ブロックの番号は状態のハッシュ（use_block_network_id_hashes）なので版で変わらない。26.70 の新しいブロック・アイテムは
-//! KDS の表に無いので出せない（1.26.66 のものだけの世界として遊べる）。
+//! ブロックの番号は状態のハッシュ（use_block_network_id_hashes）なので、状態の持ち方が同じなら版で変わらない。
+//! 表（data/vanilla）は 12/9 に BDS 1.26.70.3 から作り直し、26.70 の新しいブロック・アイテムも入っている。
+//! 26.70 で状態が増えた既存のブロック（リピーターの locked・足場の bottom）は 26.70 の番号で送る
+//! （tools/build-all/patch-states-2670.py・crate::data::added_state。12/10）。この 3 つは、1.26.66 のままの人には知らないブロックに見える。
 
 use std::sync::OnceLock;
 
