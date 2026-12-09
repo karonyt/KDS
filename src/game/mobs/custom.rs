@@ -782,6 +782,7 @@ pub fn build(e: &EntityDef, idx: u32, groups: &[u16]) -> MobDef {
         health_range: None,
         spawn_random: Vec::new(),
         baby_spawn: 0.0,
+        xp_equip: None,
         speed: c.movement.unwrap_or(0.0),
         speed_range: None,
         width,

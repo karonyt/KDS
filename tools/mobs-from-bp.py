@@ -174,11 +174,14 @@ LOOK_IN_CODE = {"minecraft:villager", "minecraft:villager_v2", "minecraft:zombie
 
 
 def xp_of(expr):
-    """on_death の式 → [最小, 最大]（プレイヤーが倒したとき）。"""
+    """on_death の式 → [最小, 最大]（プレイヤーが倒したとき・大人）。"""
     if not isinstance(expr, str):
         return [int(expr), int(expr)] if isinstance(expr, (int, float)) else [0, 0]
-    m = re.match(r"\s*query\.last_hit_by_player\s*\?\s*(.*?)\s*:\s*0\s*$", expr)
+    # 条件: last_hit_by_player（と「子供でない」。イカ・オウムガイ）
+    m = re.match(r"\s*(?:!query\.is_baby\s*&&\s*)?query\.last_hit_by_player(?:\s*&&\s*!query\.is_baby)?\s*\?\s*(.*?)\s*:\s*0\s*$", expr)
     body = m.group(1) if m else expr
+    # (query.is_baby ? 12 : 5) + … → 大人の値（略奪者・ヴィンディケーター・ウィッチ）
+    body = re.sub(r"\(\s*query\.is_baby\s*\?\s*\d+\s*:\s*(\d+)\s*\)", r"\1", body)
     r = re.fullmatch(r"\(?\s*Math\.[Rr]andom(?:_integer)?\(\s*(\d+)\s*,\s*(\d+)\s*\)\s*\)?", body)
     if r:
         return [int(r.group(1)), int(r.group(2))]
@@ -187,6 +190,24 @@ def xp_of(expr):
         v = int(n.group(1))
         return [v, v]
     return [0, 0]
+
+
+def xp_equip_of(expr):
+    """装備 1 つごとに足す経験値の範囲（5 + equipment_count * Math.Random(1,3)・Math.die_roll(equipment_count,1,3)）。無ければ None。"""
+    if not isinstance(expr, str) or "equipment_count" not in expr:
+        return None
+    r = re.search(r"equipment_count\s*\*\s*Math\.[Rr]andom\(\s*(\d+)\s*,\s*(\d+)\s*\)", expr) or re.search(r"die_roll\(\s*query\.equipment_count\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", expr)
+    return [int(r.group(1)), int(r.group(2))] if r else None
+
+
+def xp_expr(c, groups):
+    """経験値の式: 湧いたときの成分に無ければ、大人の成分（名前に baby の無い物）から（ストライダー・ゾンビ村人）。"""
+    e = comp(c, "minecraft:experience_reward").get("on_death")
+    if e is None:
+        for g, gc in groups.items():
+            if "baby" not in g and isinstance(gc.get("minecraft:experience_reward"), dict) and "on_death" in gc["minecraft:experience_reward"]:
+                return gc["minecraft:experience_reward"]["on_death"]
+    return 0 if e is None else e
 
 
 def comp(c, k):
@@ -227,7 +248,7 @@ def mob(path):
         "width": comp(c, "minecraft:collision_box").get("width", 0.6),
         "height": comp(c, "minecraft:collision_box").get("height", 1.8),
         "attack": comp(c, "minecraft:attack").get("damage", 0),
-        "xp": xp_of(comp(c, "minecraft:experience_reward").get("on_death", 0)),
+        "xp": xp_of(xp_expr(c, groups)),
         "burns": "minecraft:burns_in_daylight" in c,
         "fire_immune": "minecraft:fire_immune" in c,
         "kb_resist": comp(c, "minecraft:knockback_resistance").get("value", 0),
@@ -266,6 +287,8 @@ def mob(path):
                 break
     if loot:
         m["loot"] = loot
+    if xp_equip_of(xp_expr(c, groups)):
+        m["xp_equip"] = xp_equip_of(xp_expr(c, groups))
     # 見た目: 決まった値（大人の大きさ・種類・模様）と、湧いたときに乱数で決まる値（馬の色と模様・熱帯魚・ラマ・ウーパールーパー）
     look_base = e.get("components") or {}
     look_sc = comp(look_base, "minecraft:scale").get("value")

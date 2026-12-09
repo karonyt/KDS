@@ -111,6 +111,8 @@ pub struct MobDef {
     pub height: f32,
     pub attack: f32,
     pub xp: (i32, i32),
+    /// 装備 1 つごとに足す経験値（ゾンビ・スケルトンの仲間: 5 + 装備の数 × 1〜3）
+    pub xp_equip: Option<(i32, i32)>,
     pub burns: bool,
     pub fire_immune: bool,
     pub kb_resist: f32,
@@ -611,6 +613,7 @@ fn def_of(v: &Value) -> MobDef {
         climbs: has("spider") || has("cavespider"),
         scale: f(v, "scale", 1.0),
         baby_spawn: f(v, "baby_spawn", 0.0),
+        xp_equip: v.get("xp_equip").and_then(|x| Some((x.get(0)?.as_i64()? as i32, x.get(1)?.as_i64()? as i32))),
         variant: f(v, "variant", 0.0) as i32,
         mark_variant: f(v, "mark_variant", 0.0) as i32,
         spawn_random: v
