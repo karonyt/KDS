@@ -1818,6 +1818,9 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
     }
     // 子供のゾンビの仲間は大人と同じ物を落とし、経験値は 12（zombie_baby の experience_reward）
     let zbaby = m.is_baby() && more::zombie_family(&d.id);
+    // 装備の数（経験値の加点。落とす処理が取り出す前に数える）。手の物は数えない
+    // （BDS 1.26.70.3: 弓を持つスケルトン・ストレイ、剣を持つヴェックスはちょうど 5。12/10 mobdrops.py xp）
+    let equip_n = m.gear.as_ref().map(|g| g.armor.iter().filter(|a| a.is_some()).count()).unwrap_or(0);
     if m.is_baby() && !zbaby {
         // 子供は何も落とさない
         return;
@@ -1835,7 +1838,11 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
         }
     }
     if by_player.is_some() && d.xp.1 > 0 {
-        let xp = if zbaby { 12 } else { rng.range(d.xp.0, d.xp.1) };
+        let mut xp = if zbaby { 12 } else { rng.range(d.xp.0, d.xp.1) };
+        // 装備の数 × 1〜3（BDS の式: 5 + query.equipment_count * Math.Random(1,3)）
+        if let Some((lo, hi)) = d.xp_equip {
+            xp += equip_n as i32 * rng.range(lo, hi);
+        }
         if xp > 0 {
             ents.orbs.spawn(shared, sessions, out, m.center(), xp, rng);
         }

@@ -28,14 +28,14 @@ def cell(i, layer):
     return x0 - 27 + STEP * (i % COLS), LAYERS[layer], -30 + STEP * (i // COLS)
 
 
-if mode == "gen":
+if mode in ("gen", "genxp"):
     na, nw = int(sys.argv[4]), int(sys.argv[5])
     c = ["say a"] * na + ["weather clear", "gamemode creative", "gamerule domobspawning false", "gamerule domobloot true", "gamerule mobgriefing false", "time set noon", "gamerule dodaylightcycle false", f"tp @s {x0}.5 181 0.5"] + ["say w"] * nw
     c += [f"fill {x0 - 4} 180 -4 {x0 + 4} 180 4 glass", f"tp @s {x0}.5 181 0.5", f"!at {x0}.5 182.62 0.5", f"!use 0 {x0} 180 0 1"] + ["say w"] * 6
     for y in LAYERS:
         c += [f"fill {x0 - 34} {y - 1} -36 {x0 + 34} {y - 1} 36 stone"]
     c += ["say w"] * 4
-    for layer in range(2):
+    for layer in ([1] if mode == "genxp" else range(2)):
         c.append(f"say LAYER{layer}")
         for i, n in enumerate(ids):
             x, y, z = cell(i, layer)
@@ -44,6 +44,31 @@ if mode == "gen":
             c.append(f"kill {sel}" if layer == 0 else f"damage {sel} 10000 entity_attack entity @s")
             c.append("say w")
     print("|".join(c + ["say w"] * 15 + ["say END"]))
+    sys.exit(0)
+
+if mode == "xp":
+    # 経験値: KARO_SHOW_META=1 で撮った記録の xp_orb（metadata 15 = 値）を、マスごとに足して比べる（genxp で作った命令）
+    def xp(f):
+        got = defaultdict(int)
+        for l in open(f, errors="replace"):
+            m = re.search(r"メタ minecraft:xp_orb (-?\d+) (-?\d+) (-?\d+) :.* 15=(\d+)", l)
+            if not m or int(m.group(2)) < LAYERS[1] - 2:
+                continue
+            x, z = float(m.group(1)), float(m.group(3))
+            best = None
+            for i, n in enumerate(ids):
+                cx, _, cz = cell(i, 1)
+                d = max(abs(x - cx), abs(z - cz))
+                if d <= 3 and (best is None or d < best[0]):
+                    best = (d, n)
+            if best:
+                got[best[1]] += int(m.group(4))
+        return got
+    b, k = xp(sys.argv[4]), xp(sys.argv[5])
+    for n in ids:
+        if b.get(n, 0) != k.get(n, 0):
+            print(f"  {n}: BDS {b.get(n, 0) / N:.1f} KDS {k.get(n, 0) / N:.1f}（1 体あたり）")
+    print(f"== 経験値が同じ {sum(1 for n in ids if b.get(n, 0) == k.get(n, 0))} / {len(ids)}")
     sys.exit(0)
 
 items = {}
