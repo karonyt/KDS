@@ -130,6 +130,129 @@ fn container_set_data(window: u8, key: i32, value: i32) -> Vec<u8> {
     })
 }
 
+/// 看板の、プレイヤー（位置 at）が向かっている面が表か
+fn sign_front(shared: &Shared, rid: u32, p: [i32; 3], at: [f32; 3]) -> bool {
+    let n = state::short(&shared.blocks, rid);
+    let yaw: f32 = if n.ends_with("wall_sign") {
+        match Dir::from_face(state::get_i(&shared.blocks, rid, "facing_direction").unwrap_or(2) as u8) {
+            Dir::W => 90.0,
+            Dir::E => -90.0,
+            Dir::N => 180.0,
+            Dir::S => 0.0,
+        }
+    } else {
+        state::get_i(&shared.blocks, rid, "ground_sign_direction").unwrap_or(0) as f32 * 22.5
+    };
+    let (dx, dz) = (at[0] - (p[0] as f32 + 0.5), at[2] - (p[2] as f32 + 0.5));
+    let r = yaw.to_radians();
+    dx * -r.sin() + dz * r.cos() > 0.0
+}
+
+/// 蝋を塗った看板に触れたときの音（BDS: block.sign.waxed_interact_fail。位置はブロックの角）
+fn sign_wax_fail(p: [i32; 3]) -> Vec<u8> {
+    packet(123, |w| {
+        w.string("block.sign.waxed_interact_fail").vec3([p[0] as f32, p[1] as f32, p[2] as f32]).vari32(-1).string(":").bool(false).bool(false).i64(-1).bool(false);
+    })
+}
+
+/// 看板のブロックエンティティに、BDS が持っている欄を補う（/setblock で置いた看板には欄が無い）
+fn sign_fill(be: &mut Compound, hanging: bool) {
+    if be.str("id").is_none() {
+        be.insert("id", Value::String(if hanging { "HangingSign" } else { "Sign" }.into()));
+    }
+    if be.get("IsWaxed").is_none() {
+        be.insert("IsWaxed", Value::Byte(0));
+    }
+    for k in ["FrontText", "BackText"] {
+        let mut side = be.compound(k).cloned().unwrap_or_default();
+        for (key, v) in [("SignTextColor", Value::Int(-16777216)), ("IgnoreLighting", Value::Byte(0)), ("HideGlowOutline", Value::Byte(0)), ("PersistFormatting", Value::Byte(1)), ("Text", Value::String(String::new())), ("TextOwner", Value::String(String::new()))] {
+            if side.get(key).is_none() {
+                side.insert(key, v);
+            }
+        }
+        be.insert(k, Value::Compound(side));
+    }
+}
+
+/// 看板の文字の色（染料。ARGB）。大釜の水の色と同じ表で、黒だけ 000000（BDS 1.26.70.3 で 16 色を採った）
+fn sign_dye(item: &str) -> Option<i32> {
+    if item == "black_dye" {
+        return Some(0xFF00_0000u32 as i32);
+    }
+    crate::game::ticking::cauldron::dye_color(item)
+}
+
+/// 看板に物を使う: 染料で文字の色・光るイカスミで光らせる・イカスミで光を消す・ハニカムで蝋を塗る。使えたら true。
+/// BDS 1.26.70.3 で撮った（12/9 夜）:
+/// - 染料: 向かっている面（FrontText / BackText）に文字があり、色が違うとき、SignTextColor が染料の色に。LevelEvent 1065
+///   （data 0・位置はブロックの角）。同じ色・文字の無い面なら使われず、編集画面が開く。
+/// - 光るイカスミ: 文字があり光っていない面の IgnoreLighting が 1 に。イカスミ: 光っている面が 0 に。どちらも LevelEvent 1066。
+///   もう光っている（光っていない）面なら使われず、編集画面が開く。
+/// - ハニカム: IsWaxed が 1 に（文字が無くてもよい）。LevelEvent 2030（data 0・位置はブロックの中心）。
+/// - 蝋を塗った看板は、何を使っても失敗の音だけ（物は減らない）。
+/// - 使えたときは物が 1 つ減り、ブロックエンティティが配られる。吊り看板・壁の看板も同じ。
+fn sign_use(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], rid: u32, held: Option<&Stack>, slot: Option<u8>, out: &mut Outbox) -> bool {
+    let s = c.shared;
+    if !c.name(rid).ends_with("_sign") {
+        return false;
+    }
+    let Some(h) = held else { return false };
+    let Some(me) = sessions.get(&id) else { return false };
+    let item = s.tables.name(h.id).to_string();
+    let item = item.strip_prefix("minecraft:").unwrap_or(&item);
+    if !matches!(item, "honeycomb" | "glow_ink_sac" | "ink_sac") && sign_dye(item).is_none() {
+        return false;
+    }
+    if !may_interact(me, p) || !crate::game::players::may_edit(me, s, p) {
+        return false;
+    }
+    let mut be = c.w.block_entity(p, &s.blocks, s.fallback_block).unwrap_or_default();
+    if be.int("IsWaxed") == Some(1) {
+        out.broadcast(sessions, &sign_wax_fail(p), None);
+        return true;
+    }
+    sign_fill(&mut be, c.name(rid).ends_with("hanging_sign"));
+    let key = if sign_front(s, rid, p, me.position) { "FrontText" } else { "BackText" };
+    let mut side = be.compound(key).cloned().unwrap_or_default();
+    let has_text = side.str("Text").is_some_and(|t| !t.is_empty());
+    let glowing = side.int("IgnoreLighting") == Some(1);
+    let corner = [p[0] as f32, p[1] as f32, p[2] as f32];
+    let ev = match item {
+        "honeycomb" => {
+            be.insert("IsWaxed", Value::Byte(1));
+            pk::level_event(2030, [corner[0] + 0.5, corner[1] + 0.5, corner[2] + 0.5], 0)
+        }
+        "glow_ink_sac" | "ink_sac" if has_text && glowing != (item == "glow_ink_sac") => {
+            side.insert("IgnoreLighting", Value::Byte((item == "glow_ink_sac") as i8));
+            be.insert(key, Value::Compound(side));
+            pk::level_event(1066, corner, 0)
+        }
+        _ => match sign_dye(item) {
+            Some(col) if has_text && side.int("SignTextColor").unwrap_or(-16777216) != col as i64 => {
+                side.insert("SignTextColor", Value::Int(col));
+                be.insert(key, Value::Compound(side));
+                pk::level_event(1065, corner, 0)
+            }
+            // 使えない: 編集画面が開く（activate）
+            _ => return false,
+        },
+    };
+    c.w.set_block_entity(p, Some(be.clone()), &s.blocks, s.fallback_block);
+    out.broadcast(sessions, &ev, None);
+    out.broadcast(sessions, &block_actor_data(p, &with_pos(&be, p)), None);
+    // サバイバル: 1 つ減る
+    if let Some(slot) = slot {
+        let me = sessions.get_mut(&id).unwrap();
+        if let Some(mut cur) = me.inv.main[slot as usize].clone().filter(|x| x.id == h.id) {
+            cur.count = cur.count.saturating_sub(1);
+            me.inv.set(inv::Inv::Main, slot as usize, (cur.count > 0).then_some(cur));
+            let sl = me.inv.main[slot as usize].clone();
+            out.push(id, inv::inventory_slot(0, slot as u32, &sl, &s.tables));
+        }
+    }
+    true
+}
+
 fn open_sign(p: [i32; 3], front: bool) -> Vec<u8> {
     packet(303, |w| {
         w.block_pos(p).bool(front);
@@ -321,6 +444,12 @@ fn use_on<'s>(
             _ => false,
         };
         if done {
+            revert(c, out, id, &[other]);
+            resend_slot(sessions, shared, out, id, slot);
+            return;
+        }
+        // 看板に染料・光るイカスミ・イカスミ・ハニカム（使えなければ、下の activate が編集画面を開く）
+        if sign_use(c, sessions, id, pos, clicked, held.as_ref(), slot, out) {
             revert(c, out, id, &[other]);
             resend_slot(sessions, shared, out, id, slot);
             return;
@@ -568,22 +697,11 @@ fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session
     if n.ends_with("_sign") {
         let be = c.w.block_entity(p, &shared.blocks, shared.fallback_block).unwrap_or_default();
         if be.int("IsWaxed") == Some(1) {
+            // 蝋を塗った看板は開かない（BDS: 失敗の音。位置はブロックの角）
+            out.broadcast(sessions, &sign_wax_fail(p), None);
             return true;
         }
-        let me = &sessions[&id];
-        let yaw: f32 = if n.ends_with("wall_sign") {
-            match Dir::from_face(get_i("facing_direction").unwrap_or(2) as u8) {
-                Dir::W => 90.0,
-                Dir::E => -90.0,
-                Dir::N => 180.0,
-                Dir::S => 0.0,
-            }
-        } else {
-            get_i("ground_sign_direction").unwrap_or(0) as f32 * 22.5
-        };
-        let (dx, dz) = (me.position[0] - (p[0] as f32 + 0.5), me.position[2] - (p[2] as f32 + 0.5));
-        let r = yaw.to_radians();
-        let front = dx * -r.sin() + dz * r.cos() > 0.0;
+        let front = sign_front(shared, rid, p, sessions[&id].position);
         out.push(id, open_sign(p, front));
         return true;
     }
@@ -1059,9 +1177,7 @@ fn sign_edit(c: &Ctx, sessions: &HashMap<ConnId, Session>, id: ConnId, p: [i32; 
     if be.int("IsWaxed") == Some(1) {
         return;
     }
-    if be.str("id").is_none() {
-        be.insert("id", Value::String(if n.ends_with("hanging_sign") { "HangingSign" } else { "Sign" }.into()));
-    }
+    sign_fill(&mut be, n.ends_with("hanging_sign"));
     for k in ["FrontText", "BackText"] {
         let Some(text) = data.compound(k).and_then(|t| t.str("Text")) else { continue };
         let text = text.trim_end_matches('\n');
