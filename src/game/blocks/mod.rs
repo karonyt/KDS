@@ -651,6 +651,10 @@ fn use_on<'s>(
     if c.name(r0) == "wither_skeleton_skull" {
         crate::game::mobs::wither::on_skull_placed(ents, sessions, shared, p0, out);
     }
+    // かぼちゃでゴーレムの形ができたら出す（mobs/build.rs）
+    if matches!(c.name(r0), "carved_pumpkin" | "lit_pumpkin") {
+        crate::game::mobs::build::on_pumpkin_placed(ents, sessions, shared, p0, out);
+    }
 }
 
 fn state_dump(c: &Ctx, rid: u32) -> String {

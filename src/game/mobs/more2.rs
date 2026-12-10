@@ -516,9 +516,11 @@ fn with_container(shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out:
     done
 }
 
-fn chest_anim(sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], open: bool) {
+fn chest_anim(shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], open: bool) {
     out.broadcast(sessions, &crate::game::blocks::block_event(p, 1, open as i32), None);
-    out.broadcast(sessions, &crate::game::blocks::sound(if open { "chest.open" } else { "chest.closed" }, p, -1), None);
+    // 音の data はチェストのブロックの番号（人が開けたときと同じ。BDS 1.26.70.3: 銅のチェストで -327497521。12/10 までは -1）
+    let h = shared.world().and_then(|w| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block)).map(|h| h as i32).unwrap_or(-1);
+    out.broadcast(sessions, &crate::game::blocks::sound(if open { "chest.open" } else { "chest.closed" }, p, h), None);
 }
 
 fn block_of(p: [f32; 3]) -> [i32; 3] {
@@ -636,7 +638,7 @@ pub fn copper_tick(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashM
                     items.iter().any(|x| x.as_ref().is_none_or(|y| y.is_empty() || h.is_some_and(|h| y.same_kind(h) && y.count < shared.tables.max_count(y.id))))
                 }
             });
-            chest_anim(sessions, out, q, true);
+            chest_anim(shared, sessions, out, q, true);
             let mb = m.list.get_mut(&rid).unwrap();
             mb.ai.x.t2 = match (take, ok) {
                 (true, true) => 1,
@@ -707,7 +709,7 @@ pub fn copper_tick(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashM
                     true
                 });
             }
-            chest_anim(sessions, out, q, false);
+            chest_anim(shared, sessions, out, q, false);
             let mb = m.list.get_mut(&rid).unwrap();
             mb.equipment = held;
             send_to(out, &mb.viewers, &crate::game::inventory::mob_equipment(rid, &mb.equipment, 0, 0, &shared.tables));

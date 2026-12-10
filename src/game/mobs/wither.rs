@@ -3,7 +3,7 @@
 //!
 //! - 呼び出し: ソウルサンド/ソウルソイルの T 字（足 1・胴 3）の上にウィザースケルトンの頭 3 つ。頭を置いたとき（blocks/mod.rs）に、
 //!   置いた頭がその 3 つのどれかになる形を東西・南北の 2 通りで探す。下の両隅は空気（Java の "~#~"）。ピースフルでは出ない。
-//!   形のブロックを消して（壊れる絵 LevelEvent 2001）、足の位置にウィザーを出す。
+//!   形のブロックを消して（壊れる絵なし）、足の 1 つ隣にウィザーを出す（音 3 つと白い粒 120 個。BDS 1.26.70.3）。
 //! - 体力の最大は難しさで変わる（BDS で撮った値: ノーマル 450。イージー 300・ハード 600 = JSON の 600 × 0.5/0.75/1）。
 //!   体力は UpdateAttributes で見ている人へ送る（統合版の client は体力が半分以下で鎧を描く）。
 //! - 出てくる間（SPAWN_TICKS = 200）: 無敵・動かない・体力が 1 から毎 tick 最大/150 ずつ増える（撮った値: ノーマルで +3）・
@@ -365,7 +365,8 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
             _ => None,
         };
         if let Some(n) = snd {
-            send_to(out, &mb.viewers, &mob_sound(n, pos, ID));
+            // 音の高さは足元 +2.5（BDS 1.26.70.3: 120.05 にいるウィザーの death が 122.55。12/10 までは足元）
+            send_to(out, &mb.viewers, &mob_sound(n, [pos[0], pos[1] + 2.5, pos[2]], ID));
         }
         bar(mb, &mut h, sessions, out, 0.0);
         let done = h.dying == 0;
@@ -702,18 +703,28 @@ pub fn on_skull_placed(ents: &mut Entities, sessions: &HashMap<ConnId, Session>,
             }
             let mut cells: Vec<[i32; 3]> = (-1..=1).flat_map(|k| [at(k, 0), at(k, -1)]).collect();
             cells.push(at(0, -2));
+            // 形のブロックは、壊れる絵なしで消える（BDS 1.26.70.3。12/10 までは 2001 を 7 つ送っていた）
             for &q in &cells {
-                if let Some(h) = w.block_at(q, &shared.blocks, shared.air, shared.fallback_block) {
-                    out.broadcast(sessions, &pk::level_event(2001, [q[0] as f32 + 0.5, q[1] as f32 + 0.5, q[2] as f32 + 0.5], h as i32), None);
-                }
                 w.set_block(q, shared.air, &shared.blocks, shared.air, shared.fallback_block);
+                w.set_block_entity(q, None, &shared.blocks, shared.fallback_block);
                 out.broadcast(sessions, &pk::update_block(q, shared.air), None);
             }
             let Some(def) = tables().find(ID) else { return true };
+            // 出る所は、足のブロックの 1 つ隣（頭が東西に並ぶなら南・南北なら東）の真ん中の 0.05 上
+            // （BDS 1.26.70.3: 足が (6300,120,0) で (6300.5, 120.05, 1.5)／(6301.5, 120.05, 0.5)。12/10 までは足の真上）
             let stem = at(0, -2);
-            let pos = [stem[0] as f32 + 0.5, stem[1] as f32 + 0.55, stem[2] as f32 + 0.5];
+            let side = [stem[0] + axis[1], stem[1], stem[2] + axis[0]];
+            let pos = [side[0] as f32 + 0.5, side[1] as f32 + 0.05, side[2] as f32 + 0.5];
             let yaw = if axis[0] == 1 { 0.0 } else { 90.0 };
             let rid = ents.mobs.spawn(shared, def, pos, yaw, true);
+            // 音 3 つ（目の高さで spawn・mob.warning・足元で spawn）と、白い粒 120 個（出た所から 横 0〜1・縦 ±2）
+            out.broadcast(sessions, &mob_sound("spawn", [pos[0], pos[1] + 2.975, pos[2]], ID), None);
+            out.broadcast(sessions, &mob_sound("mob.warning", [pos[0], pos[1] + 2.5, pos[2]], ID), None);
+            out.broadcast(sessions, &mob_sound("spawn", [pos[0], side[1] as f32, pos[2]], ID), None);
+            for i in 0..120u32 {
+                let r = |k: u32| super::arrows::terrain_rand(rid, i * 3 + k);
+                out.broadcast(sessions, &pk::level_event(2009, [pos[0] + r(0), side[1] as f32 + r(1) * 4.0 - 2.0, pos[2] + r(2)], 15), None);
+            }
             if dbg() {
                 eprintln!("ウィザー: 呼び出した {rid} {:?}", pos);
             }
