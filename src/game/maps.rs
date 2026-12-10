@@ -1010,23 +1010,40 @@ pub fn explorer_map(shared: &Shared, dim: i32, pos: [f32; 3], dest: &str) -> Opt
     g.init(shared);
     let used = g.refs_for(&structure);
     drop(g);
-    let found = crate::worldgen::server::locate_map(dim, &structure, x, z, radius, &|cx, cz| used.contains(&(dim, cx, cz)));
-    let mut g = STORE.lock().unwrap();
-    let (tx, tz) = match found {
-        Some((p, (cx, cz))) => {
-            g.add_ref(&structure, dim, cx, cz);
-            (p[0], p[2])
-        }
-        None => (x, z),
-    };
-    let id = g.create(dim, scale, tx, tz);
-    // 行き先の印（統合版で確かめたのは宝の地図の × だけ。ほかの探検家の地図の印の種類はまだ確かめていないので付けない）
-    if let (Some((p, _)), "minecraft:buried_treasure") = (found, structure.as_str()) {
+    // 行き先を探すのは重い（1 回 0.6〜2.6 秒。12/11 資源ワールドの予行で、箱を読んだ tick が止まった）。
+    // 先に今いる所を中心にした地図を渡し、探すのは別のスレッドで。見つかったら中心を移して印を付ける
+    // （見つからなければそのまま = 前と同じ）。試験（cfg(test)）と KARO_MAP_LOCATE_SYNC=1 ではその場で探す
+    let id = STORE.lock().unwrap().create(dim, scale, x, z);
+    let finish = move || {
+        let t = std::time::Instant::now();
+        let found = crate::worldgen::server::locate_map(dim, &structure, x, z, radius, &|cx, cz| used.contains(&(dim, cx, cz)));
+        let Some((p, (cx, cz))) = found else {
+            eprintln!("地図: map_{id} の行き先（{structure}）は見つからなかった（{} ms）。今いる所の地図のまま", t.elapsed().as_millis());
+            return;
+        };
+        eprintln!("地図: map_{id} の行き先 {structure} [{}, {}]（{} ms）", p[0], p[2], t.elapsed().as_millis());
+        let mut g = STORE.lock().unwrap();
+        g.add_ref(&structure, dim, cx, cz);
         if let Some(m) = g.maps.get_mut(&id) {
-            m.add_mark(p, KIND_TREASURE_X, 8);
+            let fresh = MapData::new(id, dim, scale, p[0], p[2]);
+            m.cx = fresh.cx;
+            m.cz = fresh.cz;
+            m.colors = fresh.colors;
+            m.tile_at = [0; 64];
+            m.rev += 1;
+            m.dirty = true;
+            // 行き先の印（統合版で確かめたのは宝の地図の × だけ。ほかの探検家の地図の印の種類はまだ確かめていないので付けない）
+            if structure == "minecraft:buried_treasure" {
+                m.add_mark(p, KIND_TREASURE_X, 8);
+            }
         }
+        g.save_one(id);
+    };
+    if cfg!(test) || std::env::var_os("KARO_MAP_LOCATE_SYNC").is_some() {
+        finish();
+    } else {
+        let _ = std::thread::Builder::new().name("map-locate".into()).spawn(finish);
     }
-    drop(g);
     let mut st = filled_item(&shared.tables, id, scale, true)?;
     let name = match dest {
         "monument" => "Ocean Explorer Map",

@@ -399,6 +399,7 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_WORLD_MIN_Y",
     "KARO_WORLD_MAX_Y",
     "KARO_LOOT_LOG",
+    "KARO_MAP_LOCATE_SYNC",
     "KARO_MEM_TRACE",
     "KARO_MOB_STATS",
     "KARO_NET_PER_IP",
