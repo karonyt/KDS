@@ -30,6 +30,8 @@ pub enum Server {
         biome_ids: Vec<u32>,
         /// 行動パックの独自バイオーム（custom_biome.rs）と、生成ブロック番号 → 地表の種類
         custom: Option<(super::custom_biome::Custom, Vec<u8>)>,
+        /// 行動パックの生成ルール（鉱石・野生の作物。pack_feature.rs）
+        feats: Option<super::pack_feature::PackFeat>,
     },
     /// どのチャンクも同じ
     Flat { subs: Subs, data3d: Vec<u8> },
@@ -147,7 +149,11 @@ fn vanilla(seed: i64, kind: i32, blocks: &crate::data::Blocks, fallback: u32, ai
     let shared = Arc::new(Shared::new(ow, cap));
     let pool = Pool::start(shared.clone(), threads, kind);
     let custom = if kind == 0 { custom_of(seed, &shared.ow, blocks) } else { None };
-    Server::Vanilla { pool, shared, hashes, in_water, water, air, biome_ids, custom }
+    let feats = if kind == 0 { super::pack_feature::PackFeat::load(seed, blocks, air) } else { None };
+    if let Some(f) = &feats {
+        eprintln!("地形生成: 行動パックの生成ルール {} 個", f.len());
+    }
+    Server::Vanilla { pool, shared, hashes, in_water, water, air, biome_ids, custom, feats }
 }
 
 /// 独自バイオーム（行動パックの biomes/*.json）。無ければ None
@@ -317,7 +323,7 @@ pub fn start(root: &std::path::Path, blocks: &crate::data::Blocks, fallback: u32
 
 /// 作ったものを、サブチャンク（y, x<<8|z<<4|y の 4096 個のハッシュ）と Data3D にする
 pub fn to_parts(s: &Server, g: &Generated) -> (Subs, Vec<u8>) {
-    let Server::Vanilla { hashes, in_water, water, air, biome_ids, shared, custom, .. } = s else { return (vec![], vec![]) };
+    let Server::Vanilla { hashes, in_water, water, air, biome_ids, shared, custom, feats, .. } = s else { return (vec![], vec![]) };
     let h = g.height as usize;
     // 独自バイオーム: 4 ブロックごとの置き換えと、地表のブロック（柱ごとの (位置, ハッシュ)）
     let cbio = |x: usize, z: usize, b: u32| match custom {
@@ -369,6 +375,9 @@ pub fn to_parts(s: &Server, g: &Generated) -> (Subs, Vec<u8>) {
         if any {
             subs.push(((min_sub + si as i32) as i8, v, wl));
         }
+    }
+    if let Some(f) = feats {
+        f.apply(g, &mut subs, &|x, z, yi| cbio(x, z, biome_ids[g.biomes[(x * 16 + z) * h + yi.min(h - 1)] as usize]));
     }
     // Data3D: 高さ 256 個（i16）+ サブチャンクごとのバイオーム
     let mut d = Vec::with_capacity(512 + n_subs * 600);

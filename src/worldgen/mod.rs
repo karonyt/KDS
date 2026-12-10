@@ -16,6 +16,7 @@ pub mod biome;
 pub mod blocks;
 pub mod carver;
 pub mod custom_biome;
+pub mod pack_feature;
 pub mod density;
 pub mod end;
 pub mod feature;

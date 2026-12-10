@@ -18,7 +18,13 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                     2 => crate::console::Level::Error,
                     _ => crate::console::Level::Info,
                 };
-                return crate::console::script(lv, &msg);
+                crate::console::script(lv, &msg);
+                // 内蔵の bds_enhancer（KARO_BDS_ENHANCER=1。外の bds_enhancer が無い試験用）。12/11 まで、BDS の形のログのときは
+                // ここへ来る前に戻っていて、内蔵の返事が一度も出ていなかった（getplayer に返事が無く、入って 7.5 秒で「認証に失敗」で切られた）
+                if msg.starts_with("bds_enhancer:") {
+                    crate::script::enhancer::on_log(&msg);
+                }
+                return;
             }
             let tag = match level as i32 {
                 1 => "[Scripting] 警告",
