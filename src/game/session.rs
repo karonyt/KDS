@@ -238,6 +238,10 @@ impl Shared {
                 crate::worldgen::server::bonus_chest_once(root, &w, &self.blocks, self.fallback_block, sx, sz);
             }
         }
+        // KARO_PREGEN=<半径（チャンク。64 まで）>: 出現地点のまわりを先に作る（資源ワールドの作り直しのあと）
+        if let Some(r) = std::env::var("KARO_PREGEN").ok().and_then(|v| v.trim().parse::<i32>().ok()).filter(|r| *r > 0) {
+            crate::worldgen::server::pregen(&w, &self.blocks, self.fallback_block, sx >> 4, sz >> 4, r.min(64));
+        }
         let top = match spawn_y.filter(|_| has_spawn) {
             Some(y) => y,
             None => w.top_y(sx, sz, &self.blocks, self.air, self.fallback_block).unwrap_or(64),
