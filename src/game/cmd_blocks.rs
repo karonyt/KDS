@@ -370,6 +370,22 @@ pub fn setblock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     } else if has_be {
         crate::game::blocks::replaced::clear(w.sessions, shared, p, old, false, &mut vec![], w.out, w.ents, w.rng);
     }
+    // ベッド・わらのベッドの片方を置き換えると、相方も消える（BDS 1.26.70.3: 相方の角からかけら 2021。落とす物は無い）
+    {
+        use crate::game::blocks::state;
+        let on = state::name(&shared.blocks, old).trim_start_matches("minecraft:").to_string();
+        if matches!(on.as_str(), "bed" | "straw_bed") && state::name(&shared.blocks, new) != state::name(&shared.blocks, old) {
+            let other = crate::game::blocks::place::Ctx::new(shared).and_then(|c| crate::game::blocks::place::other_half(&c, p, old));
+            if let Some(q) = other {
+                let qr = world.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                if world.set_block(q, shared.air, &shared.blocks, shared.air, shared.fallback_block) {
+                    world.set_block_entity(q, None, &shared.blocks, shared.fallback_block);
+                    w.broadcast(&pk::level_event(2021, [q[0] as f32, q[1] as f32, q[2] as f32], qr as i32));
+                    send_changes(w, &[(q, shared.air)]);
+                }
+            }
+        }
+    }
     crate::game::ticking::mark_cmd_placed(world.dim, std::iter::once(p));
     // 扉・背の高い草花は、下半分を置くと上半分も置かれる（BDS 1.26.70.3。12/10 tools/use-cmp/touch.py の記録）
     let mut changes = vec![(p, new)];
@@ -382,7 +398,45 @@ pub fn setblock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             changes.push((up, upper));
         }
     }
+    // ベッド・わらのベッドは、頭の側を置くと足の側も置かれる（BDS 1.26.70.3: 向きの逆の隣。ふつうのベッドは赤 = color 14 の
+    // ブロックエンティティが両方に付く）
+    let mut bed_parts: Vec<[i32; 3]> = vec![];
+    {
+        use crate::game::blocks::place::{side, Dir};
+        use crate::game::blocks::state::{self, V};
+        let n = state_name(w, new).trim_start_matches("minecraft:").to_string();
+        if matches!(n.as_str(), "bed" | "straw_bed") && state::get_i(&shared.blocks, new, "head_piece_bit") == Some(1) {
+            let d = if n == "bed" {
+                Dir::from_horizontal(state::get_i(&shared.blocks, new, "direction").unwrap_or(0))
+            } else {
+                Dir::from_name(state::get_s(&shared.blocks, new, "minecraft:cardinal_direction").unwrap_or("south")).unwrap_or(Dir::S)
+            };
+            let foot_pos = side(p, d.opposite().face());
+            let foot = state::set(&shared.blocks, new, &[("head_piece_bit", V::B(false))]);
+            if in_world_y(foot_pos[1]) && world.block_at(foot_pos, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air) == shared.air && world.set_block(foot_pos, foot, &shared.blocks, shared.air, shared.fallback_block) {
+                crate::game::ticking::mark_cmd_placed(world.dim, std::iter::once(foot_pos));
+                changes.insert(0, (foot_pos, foot));
+                bed_parts.push(foot_pos);
+            }
+            if n == "bed" {
+                bed_parts.push(p);
+            } else {
+                bed_parts.clear();
+            }
+        }
+    }
     send_changes(w, &changes);
+    for q in bed_parts {
+        let mut be = crate::proto::nbt::Compound::new();
+        be.insert("id", Value::String("Bed".into()));
+        be.insert("color", Value::Byte(14));
+        world.set_block_entity(q, Some(be.clone()), &shared.blocks, shared.fallback_block);
+        be.insert("BlockEntityVersion", Value::Int(0));
+        be.insert("x", Value::Int(q[0]));
+        be.insert("y", Value::Int(q[1]));
+        be.insert("z", Value::Int(q[2]));
+        w.broadcast(&crate::game::blocks::block_actor_data(q, &be));
+    }
     // 怪しげな砂・砂利は、空の表の付いたブロックエンティティも置く（BDS 1.26.70.3。blocks/brush.rs）
     {
         let n = state_name(w, new).trim_start_matches("minecraft:").to_string();

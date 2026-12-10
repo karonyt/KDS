@@ -405,6 +405,20 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
         out.sets.push((up, c.set(base, &[("upper_block_bit", V::B(true))])));
         out.ignore_bbox = true;
         return Some(out);
+    } else if n == "straw_bed" {
+        // わらのベッド（1.26.50〜）: ふつうのベッドと同じ並び（足元側に置き、頭は向いている方の 1 マス先）。
+        // 向きは minecraft:cardinal_direction・ブロックエンティティは無い・音は足元の角（BDS 1.26.70.3）
+        let head = side(pos, dir.face());
+        if !c.solid(side(pos, 0), 1) || !c.replaceable(head) || !c.solid(side(head, 0), 1) {
+            return None;
+        }
+        let base = c.set(rid, &[("minecraft:cardinal_direction", V::S(dir.name())), ("occupied_bit", V::B(false))]);
+        let foot = c.set(base, &[("head_piece_bit", V::B(false))]);
+        out.sets.push((pos, foot));
+        out.sets.push((head, c.set(base, &[("head_piece_bit", V::B(true))])));
+        out.sound = Some(("place", [pos[0] as f32, pos[1] as f32, pos[2] as f32], foot as i32));
+        out.ignore_bbox = true;
+        return Some(out);
     } else if n == "bed" {
         // ベッド: 足元側に置き、頭は向いている方の 1 マス先
         let head = side(pos, dir.face());
@@ -420,6 +434,8 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             be.insert("color", Value::Byte(item_meta as i8));
             out.bes.push((p, be));
         }
+        // 音は頭の側の角から（BDS 1.26.70.3）
+        out.sound = Some(("place", [head[0] as f32, head[1] as f32, head[2] as f32], c.set(base, &[("head_piece_bit", V::B(false))]) as i32));
         out.ignore_bbox = true;
         return Some(out);
     } else if has("upper_block_bit") && n != "pale_moss_carpet" {
@@ -1165,9 +1181,7 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
         let up = side(p, 1);
         return c.solid(up, 0) || c.name(c.get(up)).ends_with("chain");
     }
-    if n == "bed" {
-        return c.solid(below, 1);
-    }
+    // ベッドは、置いたあとは下が無くても残る（BDS 1.26.70.3: 下の石を消しても浮いたまま。わらのベッドも）
     if is_crop(n) {
         return c.name(c.get(below)) == "farmland";
     }
@@ -1285,6 +1299,12 @@ pub fn other_half(c: &Ctx, p: [i32; 3], rid: u32) -> Option<[i32; 3]> {
         let head = c.i(rid, "head_piece_bit") == Some(1);
         let q = side(p, if head { d.opposite().face() } else { d.face() });
         return (c.name(c.get(q)) == "bed").then_some(q);
+    }
+    if n == "straw_bed" {
+        let d = Dir::from_name(c.s(rid, "minecraft:cardinal_direction").unwrap_or("south")).unwrap_or(Dir::S);
+        let head = c.i(rid, "head_piece_bit") == Some(1);
+        let q = side(p, if head { d.opposite().face() } else { d.face() });
+        return (c.name(c.get(q)) == "straw_bed").then_some(q);
     }
     None
 }

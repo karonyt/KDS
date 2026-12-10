@@ -66,6 +66,11 @@ fn center(p: [i32; 3]) -> [f32; 3] {
     [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5]
 }
 
+/// 眠れるブロックか（ベッド・わらのベッド）
+fn is_bed(n: &str) -> bool {
+    matches!(n, "bed" | "straw_bed")
+}
+
 /// ベッドの頭の側の位置（足を触ったら頭へ）
 fn bed_head(c: &Ctx, p: [i32; 3], rid: u32) -> [i32; 3] {
     if state::get_i(&c.shared.blocks, rid, "head_piece_bit") == Some(1) {
@@ -74,20 +79,39 @@ fn bed_head(c: &Ctx, p: [i32; 3], rid: u32) -> [i32; 3] {
     other_half(c, p, rid).unwrap_or(p)
 }
 
-/// ベッドの両方の場所の occupied_bit を変える
+/// ベッドの occupied_bit を変える。立てるのは頭の側だけ（BDS 1.26.70.3: 足の側は変わらない）。
+/// 下ろすときは、前の版が足の側にも立てていた物のために両方を見る。ふつうのベッドは頭のブロックエンティティも送り直す。
 fn set_occupied(c: &Ctx, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, head: [i32; 3], on: bool) {
     let rid = c.get(head);
-    if c.name(rid) != "bed" {
+    if !is_bed(c.name(rid)) {
         return;
     }
     let mut parts = vec![head];
-    parts.extend(other_half(c, head, rid));
+    if !on {
+        parts.extend(other_half(c, head, rid));
+    }
     for p in parts {
         let r = c.get(p);
-        if c.name(r) == "bed" && state::get_i(&c.shared.blocks, r, "occupied_bit") != Some(on as i32) {
+        if is_bed(c.name(r)) && state::get_i(&c.shared.blocks, r, "occupied_bit") != Some(on as i32) {
             put(c, sessions, out, p, state::set(&c.shared.blocks, r, &[("occupied_bit", V::B(on))]));
+            if p == head {
+                if let Some(mut be) = c.w.block_entity(p, &c.shared.blocks, c.shared.fallback_block) {
+                    use crate::proto::nbt::Value;
+                    be.insert("BlockEntityVersion", Value::Int(0));
+                    be.insert("x", Value::Int(p[0]));
+                    be.insert("y", Value::Int(p[1]));
+                    be.insert("z", Value::Int(p[2]));
+                    out.broadcast(sessions, &super::blocks::block_actor_data(p, &be), None);
+                }
+            }
         }
     }
+}
+
+/// ベッドの知らせ（BDS 1.26.70.3: Text の type 10 で、灰色の印 §7 のあとに翻訳のキー）
+fn bed_text(key: &str) -> Vec<u8> {
+    let j = serde_json::json!({ "rawtext": [{ "text": "§7" }, { "translate": key }] });
+    crate::proto::packets_cmd::text_object(10, &format!("{j}\n"))
 }
 
 /// 出現地点を決める（ベッド・アンカー）。変わったら true。
@@ -135,25 +159,26 @@ pub fn use_bed(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: 
     let feet = [me.position[0], me.position[1] - 1.62, me.position[2]];
     let near = [head, foot].iter().any(|q| (q[0] as f32 + 0.5 - feet[0]).abs() <= 3.5 && (q[2] as f32 + 0.5 - feet[2]).abs() <= 3.5 && (q[1] as f32 - feet[1]).abs() <= 2.5);
     if !near {
-        out.push(id, pk::text_translate("tile.bed.tooFar", &[]));
+        out.push(id, bed_text("tile.bed.tooFar"));
         return true;
     }
-    // 出現地点（眠れなくても決まる。統合版と同じ）
+    // 出現地点（眠れなくても決まる。統合版と同じ）。わらのベッドは 1 回で壊れるので決めない（BDS では確かめていない）
+    let straw = c.name(c.get(head)) == "straw_bed";
     let me = sessions.get_mut(&id).unwrap();
-    if set_spawn(me, head, d) {
-        out.push(id, pk::text_translate("tile.bed.respawnSet", &[]));
+    if !straw && set_spawn(me, head, d) {
+        out.push(id, bed_text("tile.bed.respawnSet"));
     }
     if me.body.sleeping.is_some() {
         return true;
     }
     if state::get_i(&shared.blocks, c.get(head), "occupied_bit") == Some(1) {
-        out.push(id, pk::text_translate("tile.bed.occupied", &[]));
+        out.push(id, bed_text("tile.bed.occupied"));
         return true;
     }
     let t = shared.time.load(std::sync::atomic::Ordering::Relaxed);
     let (rain, thunder) = shared.ws.weather.lock().map(|w| (w.rain, w.thunder)).unwrap_or((false, false));
     if !can_sleep_now(t, rain, thunder) {
-        out.push(id, pk::text_translate("tile.bed.noSleep", &[]));
+        out.push(id, bed_text("tile.bed.noSleep"));
         return true;
     }
     // 近くの敵（横 8・縦 5）
@@ -162,7 +187,7 @@ pub fn use_bed(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: 
         m.dim == d && m.dead.is_none() && m.health > 0.0 && m.def().category == "monster" && m.def().hostile && (m.pos[0] - hc[0]).abs() <= 8.0 && (m.pos[2] - hc[2]).abs() <= 8.0 && (m.pos[1] - hc[1]).abs() <= 5.0
     });
     if unsafe_ {
-        out.push(id, pk::text_translate("tile.bed.notSafe", &[]));
+        out.push(id, bed_text("tile.bed.notSafe"));
         return true;
     }
     // 眠る: ベッドの上へ（PMMP と同じく +0.5, +0.5625, +0.5）、occupied_bit を立てる
@@ -296,7 +321,26 @@ pub fn respawn_target(s: &mut Session, shared: &Shared) -> (i32, [f32; 3]) {
 fn woke(sessions: &HashMap<ConnId, Session>, shared: &Shared, id: ConnId, bed: [i32; 3], d: i32, out: &mut Outbox) {
     let _dim = dim::enter(d);
     if let Some(c) = Ctx::new(shared) {
-        set_occupied(&c, sessions, out, bed, false);
+        // わらのベッドは、起きると壊れる（BDS 1.26.70.3: 両方の場所にかけら 2021 → 空気 → 音 straw_bed.break_leave。頭の角から）
+        let head = c.get(bed);
+        if c.name(head) == "straw_bed" {
+            let clear = state::set(&c.shared.blocks, head, &[("occupied_bit", V::B(false))]);
+            let foot = other_half(&c, bed, head);
+            let corner = |p: [i32; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
+            out.broadcast(sessions, &pk::level_event(2021, corner(bed), clear as i32), None);
+            if let Some(f) = foot {
+                let fr = state::set(&c.shared.blocks, c.get(f), &[("occupied_bit", V::B(false))]);
+                out.broadcast(sessions, &pk::level_event(2021, corner(f), fr as i32), None);
+            }
+            put(&c, sessions, out, bed, clear);
+            put(&c, sessions, out, bed, shared.air);
+            if let Some(f) = foot {
+                put(&c, sessions, out, f, shared.air);
+            }
+            out.broadcast(sessions, &super::blocks::sound_at("straw_bed.break_leave", corner(bed), -1), None);
+        } else {
+            set_occupied(&c, sessions, out, bed, false);
+        }
     }
     if let Some(s) = sessions.get(&id) {
         out.broadcast(sessions, &pk::animate(3, s.runtime_id, 0.0), None);
@@ -334,7 +378,7 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         // ベッドが壊れた（1 秒に 1 回見る）
         if s.body.sleep_ticks % 20 == 0 {
             let _dim = dim::enter(d);
-            let ok = Ctx::new(shared).is_some_and(|c| c.name(c.get(bed)) == "bed");
+            let ok = Ctx::new(shared).is_some_and(|c| is_bed(c.name(c.get(bed))));
             if !ok {
                 s.body.sleeping = None;
                 gone.push((id, bed, d));

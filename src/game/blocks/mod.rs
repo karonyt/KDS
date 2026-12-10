@@ -444,7 +444,7 @@ fn use_on<'s>(
     if !me.body.sneaking || held.is_none() {
         // ベッド・リスポーンアンカー（眠る・出現地点・爆発。src/game/sleep.rs）
         let done = match c.name(clicked) {
-            "bed" => crate::game::sleep::use_bed(c, sessions, id, pos, clicked, ents, out),
+            "bed" | "straw_bed" => crate::game::sleep::use_bed(c, sessions, id, pos, clicked, ents, out),
             "respawn_anchor" => crate::game::sleep::use_anchor(c, sessions, id, pos, clicked, held.as_ref(), slot, out),
             // 巣（ハサミ・瓶）・保管庫（鍵）: mobs/newmob.rs・trial.rs
             "beehive" | "bee_nest" | "vault" => crate::game::mobs::newmob::use_block(ents, sessions, shared, id, pos, clicked, held.as_ref(), slot, out, rng),
@@ -1337,7 +1337,12 @@ pub fn broken(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, p: [i32;
         // もう片方（ドアの上下・ベッド・2 マスの草花）はドロップなしで消す
         let qr = c.get(q);
         if put(&c, sessions, out, q, shared.air) {
-            out.broadcast(sessions, &pk::level_event(2001, [q[0] as f32 + 0.5, q[1] as f32 + 0.5, q[2] as f32 + 0.5], qr as i32), None);
+            // ベッドの相方は、角からのかけら 2021（BDS 1.26.70.3。ふつうのベッドもわらのベッドも）
+            if matches!(c.name(qr), "bed" | "straw_bed") {
+                out.broadcast(sessions, &pk::level_event(2021, [q[0] as f32, q[1] as f32, q[2] as f32], qr as i32), None);
+            } else {
+                out.broadcast(sessions, &pk::level_event(2001, [q[0] as f32 + 0.5, q[1] as f32 + 0.5, q[2] as f32 + 0.5], qr as i32), None);
+            }
             after_remove(&c, &mut bw, sessions, q, qr, &mut extra, out, ents, rng);
             update_around(&c, &mut bw, sessions, q, out, ents, rng, 0);
         }
