@@ -45,6 +45,12 @@ enum Done {
 }
 
 /// 音（LevelSoundEvent。位置はそのまま）
+fn sound_data(name: &str, pos: [f32; 3], data: i32) -> Vec<u8> {
+    pk::packet(123, |w| {
+        w.string(name).vec3(pos).vari32(data).string(":").bool(false).bool(false).i64(-1).bool(false);
+    })
+}
+
 fn sound_at(name: &str, pos: [f32; 3]) -> Vec<u8> {
     pk::packet(123, |w| {
         w.string(name).vec3(pos).vari32(-1).string(":").bool(false).bool(false).i64(-1).bool(false);
@@ -138,10 +144,12 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
         Done::Drop => {
             let mut one = st.clone();
             one.count = 1;
-            let pos = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - if face <= 1 { 0.125 } else { 0.15625 }, at[2] + dir[2] * 0.7];
-            // Java の DefaultDispenseItemBehavior: 速さ 0.1〜0.2・上へ 0.2・ばらつき 0.0075×6
+            // 横向きの出る高さは真ん中の 0.23125 下（BDS 1.26.70.3: y 122 のディスペンサーで 122.26875。12/10 までは Java の 0.15625）
+            let pos = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - if face <= 1 { 0.125 } else { 0.23125 }, at[2] + dir[2] * 0.7];
+            // Java の DefaultDispenseItemBehavior: 速さ 0.2〜0.3・上へ 0.2・ばらつきは正規分布 0.0075×6
+            // （BDS で 6 回: 横 −0.075〜0・上 0.126〜0.204。12/10 までは山形の乱数で、ばらつきが 4 割ほどだった）
             let sp = rng.f32() * 0.1 + 0.2;
-            let g = |rng: &mut Rng| (rng.f32() - 0.5 + rng.f32() - 0.5) * 0.0075 * 6.0;
+            let g = |rng: &mut Rng| (-2.0 * rng.f32().max(1e-6).ln()).sqrt() * (std::f32::consts::TAU * rng.f32()).cos() * 0.0075 * 6.0;
             let v = [dir[0] * sp + g(rng), 0.2 + g(rng), dir[2] * sp + g(rng)];
             ents.spawn_item(shared, sessions, out, one, pos, v, 10);
             take_one(&mut me.items, i);
@@ -182,7 +190,8 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
         }
         out.broadcast(sessions, &pk::level_event(2000, mouth, smoke), None);
         // BDS は煙の次の tick に鳴る（ここでは同じ tick）
-        out.broadcast(sessions, &sound_at("block.click", mouth), None);
+        // 落としたときの data は空気のブロックの番号・使った/撃ったときは -1（BDS 1.26.70.3: -604749536 と -1）
+        out.broadcast(sessions, &if dropped { sound_data("block.click", mouth, shared.air as i32) } else { sound_at("block.click", mouth) }, None);
         if dropper && dropped {
             out.broadcast(sessions, &sound_at("block.click", [p[0] as f32, p[1] as f32, p[2] as f32]), None);
         }
@@ -211,6 +220,11 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
     };
     let fr = c.get(front);
     let fname = c.name(fr).to_string();
+    // かぼちゃ・ウィザースケルトンの頭: 前に置くとゴーレム・ウィザーの形ができるなら、置いて組み立てる（mobs/build.rs）。
+    // できないなら、ほかの物と同じ（着せる・落とす）。BDS 1.26.70.3: 形が無いと、床の上でも置かずに落とした
+    if matches!(n, "carved_pumpkin" | "lit_pumpkin" | "wither_skeleton_skull") && c.is_air(fr) && crate::game::mobs::build::from_dispenser(ents, sessions, shared, front, n, out) {
+        return Done::Used;
+    }
     match n {
         "arrow" => {
             let mut one = st.clone();
