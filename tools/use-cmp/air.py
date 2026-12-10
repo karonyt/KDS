@@ -50,7 +50,51 @@ def gen(kind, path, start, count):
     print("|".join(c + ["kill @e[type=!player]", "gamerule domobspawning true", "gamerule mobgriefing true", "gamerule dodaylightcycle true", "say w", "say END"]))
 
 
+# 押し続ける使い方: (名前, 持つ物, 準備のコマンド, 手順)。手順は !air・!release・say w の並び（{s} は持つ場所）
+FOODS = ["apple", "bread", "cooked_beef", "dried_kelp", "golden_apple", "enchanted_golden_apple", "chorus_fruit", "honey_bottle", "milk_bucket", "potion", "suspicious_stew",
+         "rotten_flesh", "spider_eye", "pufferfish", "poisonous_potato", "mushroom_stew", "rabbit_stew", "beetroot_soup", "sweet_berries", "glow_berries", "cookie", "melon_slice",
+         "golden_carrot", "chicken", "ominous_bottle"]
+HOLD = (
+    [(f"eat1_{f}", f, [], ["!air {s} 40", "say w"]) for f in FOODS]                                       # 押し続けるだけ（2 秒）
+    + [(f"eat2_{f}", f, [], ["!air {s} 33", "!air {s} 6", "say w"]) for f in FOODS]                      # 1.65 秒のあと、もう一度使う
+    + [(f"short_{f}", f, [], ["!air {s} 10", "!release {s}", "say w"]) for f in ["apple", "potion"]]       # 途中でやめる
+    + [
+        ("bow_full", "bow", ["replaceitem entity @s slot.hotbar 6 arrow 8"], ["!air {s} 25", "!release {s}", "say w", "say w"]),
+        ("bow_short", "bow", ["replaceitem entity @s slot.hotbar 6 arrow 8"], ["!air {s} 5", "!release {s}", "say w", "say w"]),
+        ("bow_noarrow", "bow", [], ["!air {s} 25", "!release {s}", "say w"]),
+        ("bow_tipped", "bow", ["replaceitem entity @s slot.hotbar 6 arrow 8 6"], ["!air {s} 25", "!release {s}", "say w", "say w"]),
+        ("crossbow_load", "crossbow", ["replaceitem entity @s slot.hotbar 6 arrow 8"], ["!air {s} 30", "!release {s}", "say w", "!inv", "!air {s} 6", "say w", "say w"]),
+        ("crossbow_short", "crossbow", ["replaceitem entity @s slot.hotbar 6 arrow 8"], ["!air {s} 8", "!release {s}", "say w", "!inv"]),
+        ("crossbow_rocket", "crossbow", ["replaceitem entity @s slot.weapon.offhand 0 firework_rocket 4"], ["!air {s} 30", "!release {s}", "say w", "!inv", "!air {s} 6", "say w", "say w"]),
+        ("trident_throw", "trident", [], ["!air {s} 15", "!release {s}", "say w", "say w"]),
+        ("trident_short", "trident", [], ["!air {s} 3", "!release {s}", "say w"]),
+        ("shield", "shield", [], ["!air {s} 20", "!release {s}", "say w"]),
+        ("spyglass", "spyglass", [], ["!air {s} 20", "!release {s}", "say w"]),
+        ("brush_air", "brush", [], ["!air {s} 20", "!release {s}", "say w"]),
+        ("goat_horn_twice", "goat_horn", [], ["!air {s} 6", "!air {s} 6", "say w"]),
+        ("ender_pearl_twice", "ender_pearl", [], ["!air {s} 4", "!air {s} 4", "say w", "say w"]),
+    ]
+)
+
+
+def gen2(kind):
+    """押し続ける使い方（食べる・飲む・弓・クロスボウ・トライデント）。食べる前に空腹の効果でお腹を減らす。"""
+    c = head(kind)
+    for i, (name, item, prep, steps) in enumerate(HOLD):
+        slot = 2 + i % 2
+        c += ["clear @s", "kill @e[type=!player]", "effect @s clear", f"tp @s {X}.5 120 1.5 0 0"]
+        if name.startswith(("eat", "short")):
+            # 空腹 255 を 1 秒（お腹が 6 ほど減る）→ 消す
+            c += ["effect @s hunger 1 255 true", "say w", "say w", "say w", "say w", "say w", "say w", "say w", "effect @s clear"]
+        c += [f"replaceitem entity @s slot.hotbar {slot} {item} 2"] + prep + [f"say CASE_{name}"] + [x.replace("{s}", str(slot)) for x in steps] + ["!inv", "say END"]
+        if i % 10 == 9:
+            c += [f"!at {X}.5 121.62 1.5"]
+    print("|".join(c + ["kill @e[type=!player]", "effect @s clear", "gamerule domobspawning true", "gamerule mobgriefing true", "gamerule dodaylightcycle true", "say w", "say END"]))
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "gen2":
+        gen2(sys.argv[2])
     if sys.argv[1] == "gen":
         a = sys.argv
         gen(a[2], a[3], int(a[4]) if len(a) > 4 else 0, int(a[5]) if len(a) > 5 else 100000)

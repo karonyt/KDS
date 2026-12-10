@@ -1415,7 +1415,7 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         }
         if s.game_mode == 1 || has_crossbow_ammo(s, shared) {
             s.body.using = Some((s.body.age, held.id));
-            let p = s.position;
+            let p = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
             s.events.push(Event::Broadcast(super::mobs::mob_sound("crossbow.loading.start", p, "")));
         }
         return;
@@ -1441,6 +1441,8 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
     }
     // ヤギの角笛: 楽器の音を鳴らす（7 秒待ち。PlayerStartItemCooldown で手の絵も待たせる）
     if hname == "minecraft:goat_horn" {
+        // 「使っている」の印が立つ（BDS 1.26.70.3。待ちの間に押しても立つ。放すか 7 秒で解く）
+        s.body.using = Some((s.body.age, held.id));
         if s.body.age < s.body.horn_ready {
             return;
         }
@@ -1452,6 +1454,11 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         // 音は目の 0.1 下から（BDS 1.26.70.3）
         let p = [s.position[0], s.position[1] - 0.1, s.position[2]];
         s.events.push(Event::Broadcast(super::mobs::mob_sound(&format!("horn_call{i}"), p, "minecraft:player")));
+        return;
+    }
+    // 望遠鏡: のぞいている間「使っている」の印が立つ（BDS 1.26.70.3。放すと解く）
+    if hname == "minecraft:spyglass" {
+        s.body.using = Some((s.body.age, held.id));
         return;
     }
     let potion = hname == "minecraft:potion" || hname == "minecraft:ominous_bottle";
@@ -1577,7 +1584,9 @@ pub fn release(s: &mut Session, shared: &Shared, action: i32) {
     }
 }
 
-/// Java の人: 食べ終わりの合図が来ない（サーバーが時間で決める）ので、使う時間が過ぎたら食べる（java/mod.rs の tick から）。
+/// 使う時間が過ぎたら食べ終わる（毎 tick。Java の人は java/mod.rs の tick からも呼ぶ）。
+/// BDS 1.26.70.3 で測った: 統合版も、押し続けるだけで（もう一度使う合図が無くても）サーバーが時間で食べ終える。
+/// 12/10 までは統合版の人は 2 回めの ClickAir を待っていて、来なければ食べ終わらなかった。
 pub fn java_finish_use(s: &mut Session, shared: &Shared) {
     let Some((start, id)) = s.body.using else { return };
     let name = shared.tables.name(id);
@@ -1585,11 +1594,56 @@ pub fn java_finish_use(s: &mut Session, shared: &Shared) {
     let drink = foods.milk == Some(id) || name == "minecraft:potion" || name == "minecraft:ominous_bottle";
     let Some(use_ticks) = foods.by_id.get(&id).map(|f| f.use_ticks).or(drink.then_some(32)) else { return };
     if s.body.age >= start + use_ticks as u64 {
-        s.body.using = None;
         if s.inv.held().is_some_and(|h| h.id == id) {
             consume(s, shared);
+            s.body.last_consume = Some((s.body.age, id));
         }
+        s.body.using = None;
     }
+}
+
+/// コーラスフルーツ: まわり ±8 のどこかへ飛ぶ（16 回まで試す。Java 26.4 の決まり: 下が固い所まで下り、体の 2 マスが空いていること）。
+/// 音は元いた所と行き先の目の高さで teleport（BDS 1.26.70.3）。
+fn chorus_teleport(s: &mut Session, shared: &Shared) {
+    let Some(w) = shared.world() else { return };
+    let get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+    let solid_top = |r: u32| r != shared.air && shared.tables.blocks.get(&r).map(|b| b.solid[1]).unwrap_or(true);
+    let free = |r: u32| r == shared.air || (!shared.body.kinds.contains_key(&r) && shared.tables.blocks.get(&r).is_some_and(|b| !b.solid.iter().any(|x| *x)));
+    let old = s.position;
+    let feet = [old[0], old[1] - 1.62, old[2]];
+    for _ in 0..16 {
+        let x = feet[0] + (s.body.rng.f32() - 0.5) * 16.0;
+        let z = feet[2] + (s.body.rng.f32() - 0.5) * 16.0;
+        let mut y = feet[1].floor() as i32 + (s.body.rng.f32() * 16.0) as i32 - 8;
+        let (bx, bz) = (x.floor() as i32, z.floor() as i32);
+        let mut found = false;
+        while crate::world::terrain_gen::y_in(y - 1) {
+            if solid_top(get([bx, y - 1, bz])) {
+                found = true;
+                break;
+            }
+            y -= 1;
+        }
+        if !found || !free(get([bx, y, bz])) || !free(get([bx, y + 1, bz])) {
+            continue;
+        }
+        s.teleport([x, y as f32 + 1.62, z]);
+        let new = s.position;
+        s.events.push(Event::Broadcast(super::mobs::mob_sound("teleport", old, "minecraft:player")));
+        s.events.push(Event::Broadcast(super::mobs::mob_sound("teleport", new, "minecraft:player")));
+        return;
+    }
+}
+
+/// 怪しげなシチューの効果（meta 0〜12 → 効果の番号・tick）。BDS 1.26.70.3 で 1 つずつ食べて測った（13 以上は効果なし）。
+/// 0 ポピー 暗視・1 ヤグルマギク 跳躍・2 チューリップ 弱体・3 ヒナソウ 盲目・4 スズラン 毒・5 タンポポ/6 ヒスイラン 満腹・
+/// 7 アリウム 耐火・8 フランスギク 再生・9 ウィザーローズ 衰弱・10 トーチフラワー 暗視・11 開いた/12 閉じたアイブロッサム 盲目/吐き気
+const STEW: [(i32, i32); 13] = [(16, 100), (8, 100), (18, 140), (15, 140), (19, 220), (23, 6), (23, 6), (12, 60), (10, 140), (20, 140), (16, 100), (15, 140), (9, 140)];
+
+/// 口の前（飲み終わりの音の位置）
+fn mouth(s: &Session) -> [f32; 3] {
+    let yaw = s.yaw.to_radians();
+    [s.position[0] - yaw.sin() * 0.2, s.position[1] - 0.2, s.position[2] + yaw.cos() * 0.2]
 }
 
 /// 手に持つ食べ物を 1 つ食べる。
@@ -1612,13 +1666,31 @@ fn consume(s: &mut Session, shared: &Shared) {
     } else if shared.tables.name(held.id) == "minecraft:ominous_bottle" {
         // 不吉な瓶: 不吉な予感（強さ = meta 0〜4、100 分）。瓶は残らない
         s.add_effect(effects::BAD_OMEN, held.meta.min(4) as i32, 120000, true);
+        // 音は口の前（目の 0.2 下・向いている方へ 0.2。BDS 1.26.70.3）
+        let at = mouth(s);
+        s.events.push(Event::Broadcast(super::mobs::mob_sound("apply_effect.bad_omen", at, "minecraft:player")));
+        s.events.push(Event::Broadcast(super::mobs::mob_sound("ominous_bottle.end_use", at, "")));
         leftover = None;
     } else if shared.tables.name(held.id) == "minecraft:potion" {
         for (id, amp, ticks) in effects::potion_effects(held.meta) {
             s.add_effect(id, amp, ticks, true);
         }
+        let at = mouth(s);
+        s.events.push(Event::Broadcast(super::mobs::mob_sound("bottle.empty", at, "")));
         leftover = shared.tables.by_name("minecraft:glass_bottle").map(|i| i.id);
     } else if let Some(f) = foods.by_id.get(&held.id).cloned() {
+        if shared.tables.name(held.id) == "minecraft:chorus_fruit" {
+            chorus_teleport(s, shared);
+        }
+        // 怪しげなシチュー: 材料の花（meta）で効果が決まる
+        if shared.tables.name(held.id) == "minecraft:suspicious_stew" {
+            if let Some((id, ticks)) = STEW.get(held.meta as usize).copied() {
+                s.add_effect(id, 0, ticks, true);
+            }
+        }
+        // げっぷ（目の 0.1 下。BDS 1.26.70.3: 食べ物はどれも burp。牛乳は音なし）
+        let at = [s.position[0], s.position[1] - 0.1, s.position[2]];
+        s.events.push(Event::Broadcast(super::mobs::mob_sound("burp", at, "minecraft:player")));
         saturate(s, f.nutrition, f.saturation);
         for e in &f.effects {
             if s.body.rng.f32() < e.chance {
@@ -1736,9 +1808,17 @@ fn tick_one(s: &mut Session, shared: &Shared) {
     }
     // 食べている物が手から変わったら、または使う時間を大きく過ぎても終わりの合図が来なければやめる
     // （「使っている」の印が残ると、食べる動きが続いて見える）
+    // 時間で切るのは食べ物・飲み物・角笛だけ。弓・クロスボウ・トライデント・望遠鏡は放すまで続く
+    // （12/10 までは何でも 42 tick で切っていて、弓を 2.1 秒より長く引くと、放しても矢が出なかった）
     if let Some((start, id)) = s.body.using {
-        let limit = shared.body.foods.by_id.get(&id).map(|f| f.use_ticks).unwrap_or(32) as u64 + 10;
-        if s.inv.held().map(|h| h.id) != Some(id) || age > start + limit {
+        let name = shared.tables.name(id);
+        let limit = match shared.body.foods.by_id.get(&id) {
+            Some(f) => Some(f.use_ticks as u64 + 10),
+            None if shared.body.foods.milk == Some(id) || name == "minecraft:potion" || name == "minecraft:ominous_bottle" => Some(42),
+            None if name == "minecraft:goat_horn" => Some(HORN_COOLDOWN as u64),
+            None => None,
+        };
+        if s.inv.held().map(|h| h.id) != Some(id) || limit.is_some_and(|l| age > start + l) {
             s.body.using = None;
         }
     }
@@ -2053,7 +2133,8 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
                 let full = super::mobs::arrows::charge_ticks(held);
                 let name = if n == 10 && full > 12 { Some("crossbow.loading.middle") } else if n == full { Some("crossbow.loading.end") } else { None };
                 if let Some(name) = name {
-                    let p = s.position;
+                    // 音は足元 +0.9（BDS 1.26.70.3）
+                    let p = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
                     // 引いている本人にも聞こえる（BDS）。to_all は本人を除くので、本人には別に送る
                     let pkt = super::mobs::mob_sound(name, p, "");
                     s.queue(pkt.clone());
@@ -2074,6 +2155,8 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
                 }
             }
         }
+        // 使う時間が過ぎたら食べ終わる（BDS と同じ。もう一度使う合図は要らない）
+        java_finish_use(s, shared);
         // 食べている粒（4 tick ごと。dragonfly の EatAction）
         if let Some((start, item)) = s.body.using {
             if (s.body.age - start) % 4 == 3 && shared.body.foods.by_id.contains_key(&item) {
