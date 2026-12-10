@@ -513,6 +513,16 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                 }
             }
             Fx::Unload(ps) => super::blocks::piston_detach(sessions, shared, &ps, out),
+            Fx::Support(ps) => {
+                for p in &ps {
+                    for f in 0..6u8 {
+                        let q = kind::side(*p, f);
+                        if !ps.contains(&q) {
+                            super::blocks::support_check(sessions, shared, q, out, ents, rng);
+                        }
+                    }
+                }
+            }
             Fx::Attach(p) => super::blocks::piston_attach(shared, p),
             Fx::Tnt(p) => {
                 // 火のついた TNT（動き・爆発は mobs/tnt.rs）。ブロックはエンジンが消してある

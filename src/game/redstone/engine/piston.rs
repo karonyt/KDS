@@ -122,7 +122,9 @@ impl Engine {
                         continue;
                     }
                     if let Mov::Yes(nf) = self.movable(t, w, n, piston) {
-                        if !extend && nf & NO_PULL != 0 {
+                        // 引けない物（彩釉テラコッタなど）はスライム・ハチミツにも付かない
+                        // （BDS 1.26.70.3: スライムの横の彩釉テラコッタは、押すときも付いてこなかった。12/10 までは押すときは付いていた）
+                        if nf & NO_PULL != 0 {
                             continue;
                         }
                         if sticks(t.flags(w.get(q)), nf) && !self.add_line(t, w, piston, n, d, &mut push, &mut destroy) {
@@ -265,6 +267,8 @@ impl Engine {
                         w.fx(Fx::Drop(q, r, be));
                     }
                 }
+                // 動かす物に付いていた物（横の松明など）の支えを確かめ直す
+                w.fx(Fx::Support(m.blocks.iter().map(|(q, _)| *q).collect()));
                 let dests: Vec<P> = m.blocks.iter().map(|(q, _)| side(*q, d)).collect();
                 // 動かすもののブロックエンティティを先に全部読んで、元の所から消す（同じ所に別のものが入ることがある）
                 m.bes = carry_bes(w, &m.blocks, d);
