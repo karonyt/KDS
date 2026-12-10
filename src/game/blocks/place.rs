@@ -417,7 +417,7 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
         out.sets.push((pos, foot));
         out.sets.push((head, c.set(base, &[("head_piece_bit", V::B(true))])));
         out.sound = Some(("place", [pos[0] as f32, pos[1] as f32, pos[2] as f32], foot as i32));
-        out.ignore_bbox = true;
+        // ふつうのベッドと違い、足元・頭のどちらかに人が立っていると置けない（BDS 1.26.70.3）
         return Some(out);
     } else if n == "bed" {
         // ベッド: 足元側に置き、頭は向いている方の 1 マス先
@@ -527,7 +527,16 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             v += if face_axis(dir.face()) == 'x' { "_east_west" } else { "_north_south" };
         }
         rid = c.set(rid, &[("lever_direction", V::S(&v)), ("open_bit", V::B(false))]);
-    } else if n == "ladder" {
+    } else if n == "shelf_mushroom" {
+        // 棚きのこ: ブロックの横の面にだけ付く。向きはクリックした面（BDS 1.26.70.3）
+        if face <= 1 {
+            return None;
+        }
+        rid = c.set(rid, &[("minecraft:cardinal_direction", V::S(FACE_NAMES[face as usize]))]);
+    } else if n == "pale_hanging_moss" {
+        // ペールの垂れ苔: 置いた物が先っぽ（tip）。上の苔は check_one の見直しで tip でなくなる
+        rid = c.set(rid, &[("tip", V::B(true))]);
+} else if n == "ladder" {
         if face <= 1 {
             return None;
         }
@@ -1087,7 +1096,7 @@ fn is_plant(n: &str) -> bool {
             "dandelion" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "oxeye_daisy" | "cornflower" | "lily_of_the_valley" | "wither_rose" | "torchflower"
                 | "short_grass" | "fern" | "tall_grass" | "large_fern" | "sunflower" | "lilac" | "rose_bush" | "peony" | "pitcher_plant" | "dead_bush"
                 | "pink_petals" | "wildflowers" | "sweet_berry_bush" | "open_eyeblossom" | "closed_eyeblossom" | "short_dry_grass" | "tall_dry_grass" | "bush"
-                | "firefly_bush" | "azalea" | "flowering_azalea" | "deadbush" | "golden_dandelion"
+                | "firefly_bush" | "azalea" | "flowering_azalea" | "deadbush" | "golden_dandelion" | "red_shrub"
         )
 }
 
@@ -1274,6 +1283,31 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     if n == "hanging_roots" {
         return c.solid(side(p, 1), 0);
     }
+    // ペールの垂れ苔: 上に同じ苔か、固い面か、葉（BDS 1.26.70.3: 床の上・横の面には置けない）
+    if n == "pale_hanging_moss" {
+        let up = side(p, 1);
+        let un = c.name(c.get(up));
+        return un == n || un.ends_with("_leaves") || c.solid(up, 0);
+    }
+    // 棚きのこ: 向きの逆側に固い面（BDS 1.26.70.3: 葉・耕地の横には付かない）
+    if n == "shelf_mushroom" {
+        let f = match c.s(rid, "minecraft:cardinal_direction") {
+            Some("north") => 2u8,
+            Some("south") => 3,
+            Some("west") => 4,
+            _ => 5,
+        };
+        let back = side(p, opposite_face(f));
+        return c.solid(back, f) && !matches!(c.name(c.get(back)), "farmland" | "grass_path");
+    }
+    // マングローブの芽: 立てる物は土の仲間か粘土の上。下がる物はマングローブの葉の下（BDS 1.26.70.3）
+    if n == "mangrove_propagule" {
+        if c.i(rid, "hanging") == Some(1) {
+            return c.name(c.get(side(p, 1))) == "mangrove_leaves";
+        }
+        let b = c.name(c.get(below));
+        return SOIL.contains(&b) || b == "clay";
+    }
     // カエルの卵: 水の上だけ
     if n == "frog_spawn" {
         return matches!(c.name(c.get(below)), "water" | "flowing_water");
@@ -1362,6 +1396,11 @@ pub fn derive(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
     let n = c.name(rid);
     if super::speleothem::is(n) {
         return super::speleothem::derive(c, p, rid);
+    }
+    // ペールの垂れ苔: 下に同じ苔が無いものが先っぽ
+    if n == "pale_hanging_moss" {
+        let tip = c.name(c.get(side(p, 0))) != n;
+        return c.set(rid, &[("tip", V::B(tip))]);
     }
     if state::has(blocks, rid, "minecraft:corner") {
         return c.set(rid, &[("minecraft:corner", V::S(stairs_corner(c, p, rid)))]);
