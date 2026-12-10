@@ -762,8 +762,10 @@ pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
             // （バニラの地形生成でないとき）周りの草ブロックの上に草花（dragonfly の plantSelection: 花 8・シダ 8・草 12 の中から）
             const PLANTS: [&str; 8] = ["oxeye_daisy", "pink_tulip", "cornflower", "white_tulip", "red_tulip", "orange_tulip", "dandelion", "poppy"];
             let mut any = false;
-            for _ in 0..14 {
-                let c = add(p, [tk.rand(6) as i32 - 3, 0, tk.rand(6) as i32 - 3]);
+            // 1 回目は当てたブロックの真上（BDS 1.26.70.3: 草ブロック 1 つだけでも、必ずその上に草が生えた。
+            // 12/10 まではまわりだけを選んでいて、1 つだけの草ブロックでは何も起きないことが多かった）
+            for i in 0..15 {
+                let c = if i == 0 { p } else { add(p, [tk.rand(6) as i32 - 3, 0, tk.rand(6) as i32 - 3]) };
                 let above = add(c, [0, 1, 0]);
                 let cr = tk.get(c);
                 if tk.get(above) != tk.air() || tk.info(cr).k != K::Grass {

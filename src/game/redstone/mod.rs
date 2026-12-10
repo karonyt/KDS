@@ -467,6 +467,7 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
             }
         }
     }
+    let mut door_done: std::collections::HashSet<[i32; 3]> = Default::default();
     for f in fx {
         match f {
             Fx::Sound(name, p, data) => {
@@ -488,7 +489,21 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                 super::mobs::bell::ring(sessions, shared, out, super::dim::current(), p, rid, 255);
             }
             Fx::Drop(p, r, be) => {
-                let (mut drops, _) = shared.tables.drops_for(r, None, rng);
+                let mut drops = shared.tables.drops_pushed(r, rng);
+                // ドア: もう半分は落とさずに消す（BDS 1.26.70.3: 1 個だけ落ちる。12/10 までは残った半分も落とし、2 個になっていた）
+                if state::name(&shared.blocks, r).ends_with("_door") {
+                    if door_done.contains(&p) {
+                        continue;
+                    }
+                    let upper = state::get_b(&shared.blocks, r, "upper_block_bit");
+                    let o = [p[0], p[1] + if upper { -1 } else { 1 }, p[2]];
+                    door_done.insert(o);
+                    let or = c.get(o);
+                    if state::name(&shared.blocks, or) == state::name(&shared.blocks, r) {
+                        // ふつうの置き方で（レッドストーンの側にも知らせる。黙って消すと、次に押したときにもう 1 個落ちた）
+                        super::blocks::put(c, sessions, out, o, shared.air);
+                    }
+                }
                 if let Some(be) = be {
                     // 中身を撒く・シュルカーボックスの中身や旗の模様をドロップへ
                     super::blocks::piston_broken_be(sessions, shared, p, &be, &mut drops, out, ents, rng);

@@ -77,7 +77,8 @@ impl Engine {
         match t.kind(r) {
             // 伸びているピストンは押せない
             K::Piston { face, .. } => {
-                if matches!(t.kind(w.get(side(q, face))), K::PistonHead { .. }) || self.moves.contains_key(&q) {
+                // 頭は自分の向きの物だけ（下向きのピストンの下に別のピストンの頭があると、引けなくなっていた。BDS 1.26.70.3 は引く）
+                if matches!(t.kind(w.get(side(q, face))), K::PistonHead { face: hf, .. } if hf == face) || self.moves.contains_key(&q) {
                     return Mov::No;
                 }
             }

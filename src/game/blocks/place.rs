@@ -177,7 +177,12 @@ impl<'a> Ctx<'a> {
         if self.is_air(rid) {
             return false;
         }
-        self.shared.tables.blocks.get(&rid).map(|b| b.solid[face as usize]).unwrap_or(true)
+        if self.shared.tables.blocks.get(&rid).map(|b| b.solid[face as usize]).unwrap_or(true) {
+            return true;
+        }
+        // 伸びたピストンの頭は支えになる（BDS 1.26.70.3: ろうそく・レール・カーペット・カカオを押し上げても壊れない。
+        // 12/10 までは支えにならず、押した先で壊れていた）
+        self.name(rid).ends_with("piston_arm_collision")
     }
     pub fn replaceable(&self, p: [i32; 3]) -> bool {
         if !crate::world::terrain_gen::y_in(p[1]) {
@@ -1208,7 +1213,7 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     if n == "candle" || n.ends_with("_candle") {
         let b = c.get(below);
         let bn = c.name(b);
-        return !(bn == "candle" || bn.ends_with("_candle")) && c.shared.tables.blocks.get(&b).is_some_and(|p| !p.boxes.is_empty());
+        return !(bn == "candle" || bn.ends_with("_candle")) && (c.shared.tables.blocks.get(&b).is_some_and(|p| !p.boxes.is_empty()) || bn.ends_with("piston_arm_collision"));
     }
     if n == "kelp" {
         return c.name(c.get(below)) == "kelp" || c.solid(below, 1);

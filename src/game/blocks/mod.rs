@@ -293,7 +293,7 @@ fn debug() -> bool {
 }
 
 /// ブロックを置き換えて全員へ知らせる。
-fn put(c: &Ctx, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], rid: u32) -> bool {
+pub(crate) fn put(c: &Ctx, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], rid: u32) -> bool {
     let s = c.shared;
     if !c.w.set_block(p, rid, &s.blocks, s.air, s.fallback_block) {
         return false;
