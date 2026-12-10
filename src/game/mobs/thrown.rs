@@ -51,6 +51,14 @@ impl Kind {
             Kind::WindCharge(true) => "minecraft:breeze_wind_charge_projectile",
         }
     }
+    /// 高さの半分（音の位置。collision_box の height 0.25・ウィンドチャージ 0.3125）
+    fn half(self) -> f32 {
+        if matches!(self, Kind::WindCharge(_)) {
+            0.15625
+        } else {
+            0.125
+        }
+    }
     /// (投げる速さ power, 重さ gravity, 上向きに足す角度 angle_offset)
     pub(crate) fn physics(self) -> (f32, f32, f32) {
         match self {
@@ -216,9 +224,15 @@ fn add_packet(t: &Thrown) -> Vec<u8> {
 pub fn throw(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, id: ConnId, kind: Kind, out: &mut Outbox) {
     let Some(s) = sessions.get(&id) else { return };
     let (speed, _, lift) = kind.physics();
-    let (yaw, pitch) = (s.yaw.to_radians(), (s.pitch + lift).to_radians());
+    // BDS 1.26.70.3 で 4 つの向きを測った（tools/use-cmp の air.py と同じ手順）:
+    // - 角度のずれ（瓶の angle_offset −20）は、見上げ・見下ろしの cos を掛けて足す（30 度下 → 12.68 度下・60 度下 → 50 度下）
+    // - 人が投げるウィンドチャージは 2.25（power 1.5 の 1.5 倍）
+    // - 出る所は目の高さ。雪玉・ウィンドチャージだけ 0.1 下（projectile の offset）
+    let speed = if kind == Kind::WindCharge(false) { 2.25 } else { speed };
+    let (yaw, pitch) = (s.yaw.to_radians(), (s.pitch + lift * s.pitch.to_radians().cos()).to_radians());
     let dir = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
-    let from = [s.position[0], s.position[1] - 0.1, s.position[2]];
+    let drop = if matches!(kind, Kind::Snowball | Kind::IceBall | Kind::WindCharge(_)) { 0.1 } else { 0.0 };
+    let from = [s.position[0], s.position[1] - drop, s.position[2]];
     let rid = shared.next_entity_id();
     let viewers: HashSet<ConnId> = sessions
         .iter()
@@ -227,7 +241,14 @@ pub fn throw(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &
         .collect();
     let t = Thrown::new(rid, kind, from, dir.map(|x| x * speed), id, s.runtime_id, viewers, s.dim);
     send_to(out, &t.viewers, &add_packet(&t));
-    send_to(out, &t.viewers, &mob_sound("throw", from, "minecraft:player"));
+    // 音は 2 つ（どちらも投げた物の種類つき）: disappeared は物の真ん中（ウィンドチャージは 0.9 上）、
+    // throw は足元 +1.32 の、向いている方へ 0.15 の所（卵だけ +1.42 で、横のずれの向きが逆）
+    let egg = matches!(kind, Kind::Egg(_));
+    let up = if matches!(kind, Kind::WindCharge(_)) { 0.9 } else { kind.half() };
+    send_to(out, &t.viewers, &mob_sound("disappeared", [from[0], from[1] + up, from[2]], kind.entity()));
+    let side = if egg { yaw.sin() } else { -yaw.sin() } * 0.15;
+    let at = [s.position[0] + side, s.position[1] - 1.62 + if egg { 1.42 } else { 1.32 }, s.position[2] + yaw.cos() * 0.15];
+    send_to(out, &t.viewers, &mob_sound("throw", at, kind.entity()));
     ents.mobs.thrown.insert(rid, t);
 }
 
@@ -425,6 +446,24 @@ fn burst_particles(c: [f32; 3], power: f32) -> Vec<u8> {
     })
 }
 
+/// この tick の道すじ（pos から vel だけ進む）が、ブロック b の箱 bx（ブロックの中の座標）に入る点。
+/// k は箱の中にいると分かった点までの割合（0〜1）。始まりがもう箱の中・入る点がその先なら None。
+pub(super) fn entry(pos: [f32; 3], vel: [f32; 3], b: [i32; 3], bx: [f32; 6], k: f32) -> Option<[f32; 3]> {
+    let mut k0 = 0.0f32;
+    for a in 0..3 {
+        let (lo, hi) = (b[a] as f32 + bx[a], b[a] as f32 + bx[a + 3]);
+        if vel[a].abs() < 1e-6 {
+            if pos[a] < lo || pos[a] > hi {
+                return None;
+            }
+        } else {
+            let (k1, k2) = ((lo - pos[a]) / vel[a], (hi - pos[a]) / vel[a]);
+            k0 = k0.max(k1.min(k2));
+        }
+    }
+    (k0 > 0.0 && k0 <= k).then(|| [pos[0] + vel[0] * k0, pos[1] + vel[1] * k0, pos[2] + vel[2] * k0])
+}
+
 enum HitWhat {
     Player(ConnId),
     Mob(u64),
@@ -474,9 +513,10 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                 for bx in terrain.boxes(shared, b) {
                     let l = [p[0] - b[0] as f32, p[1] - b[1] as f32, p[2] - b[2] as f32];
                     if l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5] {
-                        // 当たる少し手前で止める（パールが壁に埋まらないように）
+                        // 当たった所 = この tick の道すじが箱に入る点（BDS 1.26.70.3: 床なら y は床の高さちょうど）。
+                        // 道すじの始まりがもう箱の中なら、少し手前に戻す（前のやり方）
                         let back = 0.3 / speed.max(0.01);
-                        let q = [p[0] - t.vel[0] * back, p[1] - t.vel[1] * back, p[2] - t.vel[2] * back];
+                        let q = entry(t.pos, t.vel, b, *bx, k).unwrap_or([p[0] - t.vel[0] * back, p[1] - t.vel[1] * back, p[2] - t.vel[2] * back]);
                         // 鐘に当たると鳴る
                         let rid = terrain.block(shared, b);
                         super::bell::projectile_hit(sessions, shared, out, t.dim, b, rid, t.vel);
@@ -499,6 +539,10 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
             // 2 tick 目から見せる（14 名札・34 動いている。BDS と同じ）。そのあとは毎 tick 位置と向き
             if t.age == 1 {
                 send_to(out, &t.viewers, &t.flags_packet(t.kind.flags() | (1 << 14) | (1 << 34)));
+            }
+            // 2 tick めに reappeared（物の真ん中。BDS 1.26.70.3。2 tick めに当たったときは land() が当たった所で鳴らす）
+            if t.age == 2 && t.owner != NO_OWNER {
+                send_to(out, &t.viewers, &mob_sound("reappeared", [t.pos[0], t.pos[1] + t.kind.half(), t.pos[2]], t.kind.entity()));
             }
             if let Some(p) = t.delta() {
                 send_to(out, &t.viewers, &p);
@@ -542,6 +586,15 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
     };
     // 当たった振動（スカルクセンサー・ウォーデン）
     super::sculk::vibrate(t.dim, p, (t.owner != ConnId::MAX).then_some(t.owner), super::sculk::VKind::Projectile);
+    // 当たった音（BDS 1.26.70.3: 瓶は land・ほかは undefined。どちらも投げた物の種類つき）。2 tick めなら reappeared も
+    // （氷の玉は当たった音が無い）
+    if t.owner != NO_OWNER && t.kind != Kind::IceBall {
+        let snd = if matches!(t.kind, Kind::XpBottle | Kind::Potion(..)) { "land" } else { "undefined" };
+        send_to(out, &t.viewers, &mob_sound(snd, p, t.kind.entity()));
+        if t.age == 2 {
+            send_to(out, &t.viewers, &mob_sound("reappeared", [p[0], p[1] + t.kind.half(), p[2]], t.kind.entity()));
+        }
+    }
     match t.kind {
         Kind::WindCharge(breeze) => {
             // 当たった相手に 1（ノックバックつき）、そのあと破裂（power 1.2・knockback 1.22 / ブリーズ 3.0・0.6）
@@ -563,7 +616,9 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                 HitWhat::Block => {}
             }
             let (power, kb) = if breeze { (3.0, 0.6) } else { (1.2, 1.22) };
-            wind_burst(m, shared, sessions, out, p, t.dim, power, kb, breeze.then_some(t.owner_rid));
+            // ブロックに当たったときは、当たった所の 0.25 上で破裂（BDS 1.26.70.3）
+            let c = if matches!(what, HitWhat::Block) { [p[0], p[1] + 0.25, p[2]] } else { p };
+            wind_burst(m, shared, sessions, out, c, t.dim, power, kb, breeze.then_some(t.owner_rid));
         }
         Kind::Snowball | Kind::IceBall | Kind::Egg(_) => {
             // 当たった粒（particle_on_hit 6 個。雪玉は snowballpoof = 15、卵は iconcrack = 14 ＋ 卵の絵）
@@ -604,12 +659,18 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
             }
             if let Some(s) = sessions.get_mut(&t.owner) {
                 if !s.dead {
-                    s.teleport([p[0], p[1] + 1.62, p[2]]);
+                    // 行き先は、ブロックに当たる前の tick にパールがいた所（BDS 1.26.70.3。壁や床にめり込まない）。
+                    // 粒 2013 は当たった所・音の出来事 1032 は元いた所と行き先の目の高さ
+                    let to = if matches!(what, HitWhat::Block) && t.age > 1 { t.pos } else { p };
+                    let old = s.position;
+                    s.teleport([to[0], to[1] + 1.62, to[2]]);
                     if matches!(s.game_mode, 0 | 2) {
                         survival::hurt(s, shared, 5.0, survival::Source { key: "death.attack.fall", armour: false, resistance: true, fire: false, attacker: None });
                     }
                     let pos = s.position;
-                    out.broadcast(sessions, &mob_sound("teleport", pos, "minecraft:player"), None);
+                    out.broadcast(sessions, &pk::level_event(2013, p, 0), None);
+                    out.broadcast(sessions, &pk::level_event(1032, old, 0), None);
+                    out.broadcast(sessions, &pk::level_event(1032, pos, 0), None);
                 }
             }
             // 5% でエンダーマイト
@@ -622,8 +683,8 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
         Kind::XpBottle => {
             let amount = 3 + rng.range(0, 4) + rng.range(0, 4);
             ents.orbs.spawn(shared, sessions, out, p, amount, rng);
+            // 割れる音は出来事 2002 がクライアントで鳴らす（BDS は glass の音を別に送らない）
             out.broadcast(sessions, &crate::proto::packets::level_event(2002, p, 0xff38_5dc6u32 as i32), None);
-            out.broadcast(sessions, &mob_sound("glass", p, ""), None);
         }
         Kind::Potion(meta, lingering) => {
             out.broadcast(sessions, &crate::proto::packets::level_event(2002, p, effects::potion_colour(meta)), None);
@@ -634,10 +695,10 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                     out.broadcast(sessions, &pk::level_event(2009, p, data), None);
                 }
             }
-            out.broadcast(sessions, &mob_sound("glass", p, ""), None);
-            // 残留ポーション: その場に雲を出す（雲が効かせる。cloud.rs）
+            // 残留ポーション: 当たったブロックの真ん中に雲を出す（BDS 1.26.70.3。雲が効かせる。cloud.rs）
             if lingering {
-                super::cloud::spawn(m, shared, sessions, out, p, meta);
+                let c = [p[0].floor() + 0.5, p[1].floor() + 0.5, p[2].floor() + 0.5];
+                super::cloud::spawn(m, shared, sessions, out, c, meta);
                 return;
             }
             let fx = effects::potion_effects(meta);

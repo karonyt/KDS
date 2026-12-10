@@ -1283,6 +1283,30 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
     if let Some(slot) = armour_slot {
         let hs = s.inv.held_slot as usize;
         let old = s.inv.armor[slot].take();
+        // 着る音（BDS 1.26.70.3 で全部の防具を測った: 素材ごとの armor.equip_*。頭は目の 0.1 下・胴と脚は足元 +0.9・靴は足元）
+        let n = shared.tables.name(held.id).trim_start_matches("minecraft:");
+        let snd = if n == "elytra" {
+            "armor.equip_elytra"
+        } else if n.starts_with("leather_") || n == "turtle_helmet" {
+            "armor.equip_leather"
+        } else if n.starts_with("chainmail_") {
+            "armor.equip_chain"
+        } else if n.starts_with("iron_") {
+            "armor.equip_iron"
+        } else if n.starts_with("golden_") {
+            "armor.equip_gold"
+        } else if n.starts_with("diamond_") {
+            "armor.equip_diamond"
+        } else if n.starts_with("netherite_") {
+            "armor.equip_netherite"
+        } else if n.starts_with("copper_") {
+            "armor.equip_copper"
+        } else {
+            "armor.equip_generic"
+        };
+        let up = [1.52, 0.9, 0.9, 0.0][slot];
+        let at = [s.position[0], s.position[1] - 1.62 + up, s.position[2]];
+        s.events.push(Event::Broadcast(super::mobs::mob_sound(snd, at, "minecraft:player")));
         s.inv.set(super::inventory::Inv::Armor, slot, Some(held));
         s.inv.set(super::inventory::Inv::Main, hs, old);
         s.send_inventory(shared);
@@ -1366,7 +1390,11 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
     }
     // 白紙の地図 → 描いた地図（maps.rs）
     if hname == "minecraft:empty_map" {
-        super::maps::use_empty(s, shared);
+        if super::maps::use_empty(s, shared) {
+            // 地図ができた音（BDS 1.26.70.3: 目のあるブロックの角から）
+            let at = [s.position[0].floor(), s.position[1].floor(), s.position[2].floor()];
+            s.events.push(Event::Broadcast(super::mobs::mob_sound("ui.cartography_table.take_result", at, "")));
+        }
         return;
     }
     // クロスボウ: 込めてあれば撃つ。引いている途中の 2 回目なら、引き終わっていれば込める。なければ引き始める
@@ -1421,7 +1449,8 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         s.queue(crate::proto::packets::packet(176, |w| {
             w.string("goat_horn").vari32(HORN_COOLDOWN);
         }));
-        let p = s.position;
+        // 音は目の 0.1 下から（BDS 1.26.70.3）
+        let p = [s.position[0], s.position[1] - 0.1, s.position[2]];
         s.events.push(Event::Broadcast(super::mobs::mob_sound(&format!("horn_call{i}"), p, "minecraft:player")));
         return;
     }

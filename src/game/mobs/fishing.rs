@@ -96,14 +96,13 @@ pub fn use_rod(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sha
     }
     let rod = s.inv.held().cloned().unwrap();
     let (yaw, pitch) = (s.yaw.to_radians(), s.pitch.to_radians());
-    // Java: 横は向きの単位ベクトル、縦は tan(-pitch)（±5 まで）を、長さ 0.6 にそろえて少しばらつかせる
-    let mut v = [-yaw.sin(), (-pitch.sin() / pitch.cos().max(1e-3)).clamp(-5.0, 5.0), yaw.cos()];
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-3);
-    for x in v.iter_mut() {
-        let tri = (rng.f32() - rng.f32()) * 0.0103365;
-        *x = *x * (0.6 / l) + tri;
-    }
-    let from = [s.position[0] - yaw.sin() * 0.3, s.position[1] - 0.1, s.position[2] + yaw.cos() * 0.3];
+    // BDS 1.26.70.3 で tick ごとの位置を測った（向き 4 通り。ばらつきは無い）:
+    // 出る所は足元 +1.32 の、向いている方へ 0.15。AddActor の速さは 向き × 1.3。
+    // 実際の動きは 1 tick め (速さ×2 − 縦 0.08)×0.92、2 tick めから (前の動き×0.99 − 縦 0.18)×0.92（tick の Flying）。
+    // 12/10 までは Java の数字（速さ 0.6・重さ 0.03）で、統合版よりずっと手前に落ちていた。
+    let _ = &rng;
+    let v = [-yaw.sin() * pitch.cos() * 1.3, -pitch.sin() * 1.3, yaw.cos() * pitch.cos() * 1.3];
+    let from = [s.position[0] - yaw.sin() * 0.15, s.position[1] - 1.62 + 1.32, s.position[2] + yaw.cos() * 0.15];
     let rid = shared.next_entity_id();
     let viewers: HashSet<ConnId> = sessions
         .iter()
@@ -132,7 +131,11 @@ pub fn use_rod(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sha
         nibble: 0,
     };
     send_to(out, &h.viewers, &add_packet(&h));
-    send_to(out, &h.viewers, &mob_sound("throw", from, "minecraft:player"));
+    // 音は 2 つ（どちらも浮きの種類つき）: disappeared は 0.9 上・throw は出た所
+    send_to(out, &h.viewers, &mob_sound("disappeared", [from[0], from[1] + 0.9, from[2]], "minecraft:fishing_hook"));
+    send_to(out, &h.viewers, &mob_sound("throw", from, "minecraft:fishing_hook"));
+    let mut h = h;
+    h.vel = [v[0] * 2.0 * 0.92, (v[1] * 2.0 - 0.08) * 0.92, v[2] * 2.0 * 0.92];
     if dbg() {
         eprintln!("釣り: {} が投げた rid={rid} 入れ食い {} 宝釣り {} ジャングル {jungle}", s.identity.display_name, h.lure, h.luck);
     }
@@ -325,6 +328,10 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                 }
             },
             State::Ground => {
+                // 1 tick めに着いた浮きも、2 tick めに reappeared（BDS 1.26.70.3）
+                if h.age == 2 {
+                    events.push((h.rid, mob_sound("reappeared", [h.pos[0], h.pos[1] + 0.075, h.pos[2]], "minecraft:fishing_hook")));
+                }
                 // 下が無くなったらまた落ちる
                 let b = [h.pos[0].floor() as i32, (h.pos[1] - 0.1).floor() as i32, h.pos[2].floor() as i32];
                 if terrain.boxes(shared, b).is_empty() {
@@ -364,11 +371,15 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                     for bx in terrain.boxes(shared, b) {
                         let l = [p[0] - b[0] as f32, p[1] - b[1] as f32, p[2] - b[2] as f32];
                         if l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5] {
-                            // 上から落ちたら上面に、横からなら少し手前に止まる
+                            // 止まる所 = 道すじが箱に入る点（BDS 1.26.70.3: 床なら床の高さちょうど）。
+                            // 分からないときは、上から落ちたら上面に、横からなら少し手前に
                             let back = 0.15 / speed.max(0.01);
                             let mut q = [p[0] - h.vel[0] * back, p[1] - h.vel[1] * back, p[2] - h.vel[2] * back];
                             if h.vel[1] < 0.0 && l[1] - bx[4] > -0.5 {
                                 q[1] = b[1] as f32 + bx[4];
+                            }
+                            if let Some(e) = super::thrown::entry(h.pos, h.vel, b, *bx, k) {
+                                q = e;
                             }
                             if dbg() {
                                 eprintln!(
@@ -395,10 +406,20 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                         if st == State::Bobbing {
                             events.push((h.rid, mob_sound("splash", p, "minecraft:fishing_hook")));
                         }
+                        // 地面に着いた音（BDS 1.26.70.3: undefined。2 tick めなら reappeared も）
+                        if st == State::Ground {
+                            events.push((h.rid, mob_sound("undefined", p, "minecraft:fishing_hook")));
+                        }
+                        if h.age == 2 {
+                            events.push((h.rid, mob_sound("reappeared", [p[0], p[1] + 0.075, p[2]], "minecraft:fishing_hook")));
+                        }
                     }
                     None => {
                         h.pos = [h.pos[0] + h.vel[0], h.pos[1] + h.vel[1], h.pos[2] + h.vel[2]];
-                        h.vel = [h.vel[0] * 0.92, h.vel[1] * 0.92 - 0.03, h.vel[2] * 0.92];
+                        h.vel = [h.vel[0] * 0.99 * 0.92, (h.vel[1] * 0.99 - 0.18) * 0.92, h.vel[2] * 0.99 * 0.92];
+                        if h.age == 2 {
+                            events.push((h.rid, mob_sound("reappeared", [h.pos[0], h.pos[1] + 0.075, h.pos[2]], "minecraft:fishing_hook")));
+                        }
                     }
                 }
             }
