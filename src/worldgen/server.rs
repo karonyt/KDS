@@ -145,7 +145,9 @@ fn vanilla(seed: i64, kind: i32, blocks: &crate::data::Blocks, fallback: u32, ai
     let water = hashes[super::blocks::WATER as usize];
     let biome_ids = super::bedrock::biome_ids(&ow.dim.biomes);
     // 1 段目の写しの数（1 つ約 245KB。12/7 160→48: 約 39MB→12MB。KARO_PROTO_CACHE で変えられる）
-    let cap = std::env::var("KARO_PROTO_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(48);
+    // 12/11: スレッドが多いと 48 では足りず、同じ 1 段目を何度も作り直していた（7 スレッドで毎秒 28 個 → 160 で 58 個）。
+    // 1 つ作るのにまわり 9 つを使うので、スレッド 1 本につき 24 個ぶん持つ（7 スレッドで 168 個・約 41MB）
+    let cap = std::env::var("KARO_PROTO_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or((threads * 24).max(48));
     let shared = Arc::new(Shared::new(ow, cap));
     let pool = Pool::start(shared.clone(), threads, kind);
     let custom = if kind == 0 { custom_of(seed, &shared.ow, blocks) } else { None };
@@ -474,6 +476,80 @@ pub fn request_dim(sh: &Arc<crate::game::session::Shared>, dim: i32, x: i32, z: 
         }),
     );
     true
+}
+
+/// 出現地点のまわりを先に作っておく（KARO_PREGEN=<半径（チャンク）>。起動時・人が入る前）。
+/// 資源ワールドを作り直した直後は、入ってきた人の分（1 人で 200 チャンクほど）を一度に作ることになるので、先に済ませておく。
+/// もうあるチャンクは飛ばす。作った数を返す
+pub fn pregen(w: &crate::world::source::KwfWorld, blocks: &crate::data::Blocks, fallback: u32, cx: i32, cz: i32, radius: i32) -> usize {
+    let Some(s @ Server::Vanilla { shared, .. }) = get() else { return 0 };
+    let mut list: Vec<(i32, i32)> = vec![];
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            let (x, z) = (cx + dx, cz + dz);
+            if !w.has_chunk(crate::world::bedrock::ChunkPos { x, z, dim: 0 }, blocks, fallback) {
+                list.push((x, z));
+            }
+        }
+    }
+    if list.is_empty() {
+        return 0;
+    }
+    // 8×8 チャンクのかたまりごとに、出現地点に近いかたまりから作る（近い順に 1 つずつだと、遠くなるほど輪の上をばらばらに
+    // 回ることになり、1 段目の写しを使い回せず 4 倍遅かった。12/11 半径 32 で毎秒 15 個）
+    list.sort_by_key(|&(x, z)| {
+        let (tx, tz) = ((x - cx + radius).div_euclid(8), (z - cz + radius).div_euclid(8));
+        let (mx, mz) = (tx * 8 + 4 - radius, tz * 8 + 4 - radius);
+        (mx * mx + mz * mz, tx, tz, x, z)
+    });
+    let threads = match std::env::var("KARO_WORLDGEN_THREADS").ok().and_then(|v| v.trim().parse::<i64>().ok()) {
+        Some(n) if n > 0 => n as usize,
+        _ => super::pool::default_threads(),
+    };
+    let t = std::time::Instant::now();
+    eprintln!("地形生成: 出現地点のまわり 半径 {radius} チャンクを先に作る（{} 個・スレッド {threads}）", list.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let made = std::sync::atomic::AtomicUsize::new(0);
+    // かかった時間の内訳（地形・仕上げ・ワールドへ入れる。マイクロ秒の合計）
+    let spent = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(x, z)) = list.get(i) else { break };
+                let t0 = std::time::Instant::now();
+                let g = shared.generate(x, z);
+                let t1 = std::time::Instant::now();
+                let (subs, d3) = to_parts(s, &g);
+                let t2 = std::time::Instant::now();
+                let ok = w.install_generated(crate::world::bedrock::ChunkPos { x, z, dim: 0 }, subs, d3, blocks, fallback);
+                if ok {
+                    install_bes(w, &g, blocks, fallback);
+                    install_entities(w, &g, blocks, fallback);
+                }
+                for (i, d) in [t1 - t0, t2 - t1, t2.elapsed()].into_iter().enumerate() {
+                    spent[i].fetch_add(d.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                if ok {
+                    let n = made.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n % 500 == 0 {
+                        eprintln!("地形生成: 先に作る {n}/{}（{:.0} 秒）", list.len(), t.elapsed().as_secs_f64());
+                    }
+                }
+            });
+        }
+    });
+    let n = made.load(std::sync::atomic::Ordering::Relaxed);
+    let ms = |i: usize| spent[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / n.max(1) as f64;
+    eprintln!(
+        "地形生成: 先に作った {n} 個・{:.1} 秒（毎秒 {:.1} 個）・1 個あたり 地形 {:.0} ms・仕上げ {:.0} ms・入れる {:.0} ms",
+        t.elapsed().as_secs_f64(),
+        n as f64 / t.elapsed().as_secs_f64().max(0.001),
+        ms(0),
+        ms(1),
+        ms(2)
+    );
+    n
 }
 
 /// その場で作って入れる（起動時の出現地点など。ゲームの tick からは呼ばない）

@@ -411,6 +411,7 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_PERF_STATS",
     "KARO_PHANTOM_TICKS",
     "KARO_PORT",
+    "KARO_PREGEN",
     "KARO_PROTO_CACHE",
     "KARO_PUBLIC_IP",
     "KARO_RESTOCK_TICKS",
