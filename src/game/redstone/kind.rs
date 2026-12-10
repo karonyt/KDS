@@ -119,6 +119,8 @@ pub enum K {
     Dispenser { on: bool, dropper: bool },
     CmdBlock,
     Bulb { lit: bool, powered: bool },
+    /// 棚（信号で powered_bit。同じ向きの通電した隣とつながる）
+    Shelf { on: bool },
     Bell,
     Moving,
     /// 振動を感じている（sculk_sensor_phase = 1）スカルクセンサー。強さは mobs/sculk.rs の power_at
@@ -138,7 +140,7 @@ impl K {
     pub fn is_consumer(self) -> bool {
         matches!(
             self,
-            K::Lamp { .. } | K::Piston { .. } | K::Door { .. } | K::Trapdoor { .. } | K::Gate { .. } | K::Note | K::Tnt | K::Rail { .. } | K::Hopper { .. } | K::Dispenser { .. } | K::CmdBlock | K::Bulb { .. } | K::Bell
+            K::Lamp { .. } | K::Piston { .. } | K::Door { .. } | K::Trapdoor { .. } | K::Gate { .. } | K::Note | K::Tnt | K::Rail { .. } | K::Hopper { .. } | K::Dispenser { .. } | K::CmdBlock | K::Bulb { .. } | K::Bell | K::Shelf { .. }
         )
     }
     pub fn is_wire(self) -> bool {
@@ -258,6 +260,7 @@ fn measurable(n: &str) -> bool {
         n,
         "chest" | "trapped_chest" | "barrel" | "hopper" | "dispenser" | "dropper" | "furnace" | "lit_furnace" | "blast_furnace" | "lit_blast_furnace" | "smoker" | "lit_smoker" | "brewing_stand" | "cauldron" | "composter" | "cake" | "end_portal_frame" | "jukebox" | "respawn_anchor" | "beehive" | "bee_nest" | "lectern" | "chiseled_bookshelf" | "crafter" | "decorated_pot" | "frame" | "glow_frame"
     ) || n.ends_with("shulker_box")
+        || n.ends_with("_shelf")
         || n.ends_with("copper_chest")
         || n.ends_with("candle_cake")
 }
@@ -323,6 +326,7 @@ impl Table {
                 // ストラクチャーブロックも信号を受ける（structure_block.rs。口はコマンドブロックと同じ）
                 "command_block" | "chain_command_block" | "repeating_command_block" | "structure_block" => K::CmdBlock,
                 _ if n.ends_with("copper_bulb") => K::Bulb { lit: gi("lit") != 0, powered: gi("powered_bit") != 0 },
+                _ if n.ends_with("_shelf") => K::Shelf { on: gi("powered_bit") != 0 },
                 "bell" => K::Bell,
                 _ => K::Other,
             };

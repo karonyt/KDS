@@ -140,6 +140,135 @@ fn ate(sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox) {
     out.broadcast(sessions, &crate::game::mobs::mob_sound("burp", at, "minecraft:player"), None);
 }
 
+/// 棚の中身（3 つ）
+fn shelf_items(c: &Ctx, p: [i32; 3]) -> Vec<Option<Stack>> {
+    let shared = c.shared;
+    let mut items: Vec<Option<Stack>> = match c.w.block_entity(p, &shared.blocks, shared.fallback_block).filter(|be| be.str("id") == Some("Shelf")).as_ref().and_then(|be| be.get("Items")) {
+        Some(Value::List(_, l)) => l.iter().map(|v| if let Value::Compound(c) = v { inv::stack_from_nbt(c, &shared.tables).map(|(_, s)| s).filter(|s| !s.is_empty()) } else { None }).collect(),
+        _ => vec![],
+    };
+    items.resize(3, None);
+    items
+}
+
+/// 棚の中身を書く（全部空なら Items を書かない。BDS は {id: Shelf} だけを送る）
+fn shelf_store(c: &Ctx, p: [i32; 3], items: &[Option<Stack>]) -> Compound {
+    let shared = c.shared;
+    let mut be = Compound::new();
+    be.insert("id", Value::String("Shelf".into()));
+    if items.iter().any(|s| s.is_some()) {
+        be.insert("BlockEntityVersion", Value::Int(0));
+        let l = items.iter().map(|s| Value::Compound(s.as_ref().map(|s| item_nbt(s, shared)).unwrap_or_else(empty_item))).collect();
+        be.insert("Items", Value::List(10, l));
+    }
+    c.w.set_block_entity(p, Some(be.clone()), &shared.blocks, shared.fallback_block);
+    be
+}
+
+/// /replaceitem block … slot.container 0〜2 が棚にも効く（BDS 1.26.70.3。ブロックとブロックエンティティを送り直す）
+pub(super) fn shelf_replace(c: &Ctx, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], slot: i32, st: Option<Stack>, keep: bool) -> Result<(), super::hopper::ReplaceErr> {
+    use super::hopper::ReplaceErr;
+    let mut items = shelf_items(c, p);
+    if !(0..3).contains(&slot) {
+        return Err(ReplaceErr::BadSlot(3));
+    }
+    if keep && items[slot as usize].is_some() {
+        return Err(ReplaceErr::Keep);
+    }
+    items[slot as usize] = st.filter(|s| !s.is_empty());
+    let be = shelf_store(c, p, &items);
+    out.broadcast(sessions, &pk::update_block(p, c.get(p)), None);
+    out.broadcast(sessions, &block_actor_data(p, &with_pos(&be, p)), None);
+    Ok(())
+}
+
+/// 通電した棚をクリックした: つながった棚（左から 1〜3 つ）の中身と、ホットバーの右寄せの場所（棚 3 つなら 0〜8・2 つなら 3〜8・
+/// 1 つなら 6〜8）を丸ごと入れ替える。BDS 1.26.70.3 で測った（どの列を触っても同じ・音は multi_swap）。
+fn shelf_multi_swap(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], rid: u32, f: usize, out: &mut Outbox) {
+    use crate::game::redstone::engine::shelf_sides;
+    let shared = c.shared;
+    // つながれる隣（同じ向きで通電している棚）の型
+    let link = |q: [i32; 3]| -> Option<i32> {
+        let r = c.get(q);
+        let same = c.name(r).ends_with("_shelf") && state::get_s(&shared.blocks, r, "minecraft:cardinal_direction") == state::get_s(&shared.blocks, rid, "minecraft:cardinal_direction") && state::get_i(&shared.blocks, r, "powered_bit") == Some(1);
+        same.then(|| state::get_i(&shared.blocks, r, "powered_shelf_type").unwrap_or(0))
+    };
+    let (lp, rp) = shelf_sides(p, f);
+    let mut chain = vec![p];
+    match state::get_i(&shared.blocks, rid, "powered_shelf_type").unwrap_or(0) {
+        // 右端: 左に中か左端
+        1 => match link(lp) {
+            Some(2) => {
+                chain.insert(0, lp);
+                let ll = shelf_sides(lp, f).0;
+                if link(ll) == Some(3) {
+                    chain.insert(0, ll);
+                }
+            }
+            Some(3) => chain.insert(0, lp),
+            _ => {}
+        },
+        2 => {
+            if link(lp) == Some(3) {
+                chain.insert(0, lp);
+            }
+            if link(rp) == Some(1) {
+                chain.push(rp);
+            }
+        }
+        3 => match link(rp) {
+            Some(2) => {
+                chain.push(rp);
+                let rr = shelf_sides(rp, f).1;
+                if link(rr) == Some(1) {
+                    chain.push(rr);
+                }
+            }
+            Some(1) => chain.push(rp),
+            _ => {}
+        },
+        _ => {}
+    }
+    let n = chain.len();
+    let mut any = false;
+    let mut slots = vec![];
+    for (i, &q) in chain.iter().enumerate() {
+        let mut items = shelf_items(c, q);
+        let me = sessions.get_mut(&id).unwrap();
+        for (j, it) in items.iter_mut().enumerate() {
+            let k = 9 - (n - i) * 3 + j;
+            let hand = me.inv.main[k].clone().filter(|s| !s.is_empty());
+            if hand.is_none() && it.is_none() {
+                continue;
+            }
+            any = true;
+            let inside = it.take();
+            *it = hand;
+            me.inv.set(Inv::Main, k, inside);
+            slots.push(k);
+        }
+        shelf_store(c, q, &items);
+    }
+    if !any {
+        return;
+    }
+    out.broadcast(sessions, &sound_at("multi_swap", corner(p), -1), None);
+    for &q in &chain {
+        out.broadcast(sessions, &pk::update_block(q, c.get(q)), None);
+    }
+    for &q in &chain {
+        let be = c.w.block_entity(q, &shared.blocks, shared.fallback_block).unwrap_or_default();
+        out.broadcast(sessions, &block_actor_data(q, &with_pos(&be, q)), None);
+    }
+    let me = sessions.get_mut(&id).unwrap();
+    for k in slots {
+        let sl = me.inv.main[k].clone();
+        out.push(id, inv::inventory_slot(0, k as u32, &sl, &shared.tables));
+    }
+    let eq = inv::mob_equipment(me.runtime_id, &me.inv.held().cloned(), me.inv.held_slot, 0, &shared.tables);
+    out.broadcast(sessions, &eq, Some(id));
+}
+
 fn item_nbt(st: &Stack, shared: &Shared) -> Compound {
     let mut nbt = inv::stack_to_nbt(st, 0, &shared.tables, &shared.blocks);
     nbt.0.retain(|(k, _)| k != "Slot");
@@ -467,6 +596,13 @@ pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnI
                 _ => 3,
             };
             let Some(i) = shelf_column(dir, face, click) else { return false };
+            // 通電している棚は、つながった棚ごとホットバーと入れ替える
+            if state::get_i(&shared.blocks, rid, "powered_bit") == Some(1) {
+                if may {
+                    shelf_multi_swap(c, sessions, id, p, rid, dir as usize, out);
+                }
+                return true;
+            }
             let mut be = c.w.block_entity(p, &shared.blocks, shared.fallback_block).unwrap_or_default();
             if be.str("id") != Some("Shelf") {
                 be = Compound::new();
@@ -497,6 +633,7 @@ pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnI
                 be.insert("Items", Value::List(10, l));
             }
             c.w.set_block_entity(p, Some(be.clone()), &shared.blocks, shared.fallback_block);
+            out.broadcast(sessions, &pk::update_block(p, rid), None);
             out.broadcast(sessions, &block_actor_data(p, &with_pos(&be, p)), None);
             out.broadcast(sessions, &sound_at(snd, corner(p), -1), None);
             // 手の物を、棚にあった物（無ければ空）に置き換える

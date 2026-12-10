@@ -285,6 +285,10 @@ pub struct Mob {
     /// つないでいる結び目（runtime id）と、読み直した保存の LeasherID（結び目が出るのを待つ）
     pub knot: Option<u64>,
     pub knot_wait: Option<i64>,
+    /// /kill で消えた（ボートは何も落とさない。BDS 1.26.70.3）
+    pub cmd_killed: bool,
+    /// クリエイティブのプレイヤーが壊した乗り物（何も落とさない）
+    pub no_drop: bool,
     /// 頭が水の中（鳴き声の名前を ambient.in.water へ。ambient.rs）
     pub head_wet: bool,
     /// 初めて見せる時に一緒に送る音（分かれたスライムの born。BDS 1.26.66 で見た）
@@ -1002,6 +1006,8 @@ impl Mobs {
             hang: None,
             knot: None,
             knot_wait: None,
+            cmd_killed: false,
+            no_drop: false,
             head_wet: false,
             first_sounds: Vec::new(),
         };
@@ -1801,6 +1807,10 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
     // 乗り物はその物を落としてすぐ消える
     if let Some(item) = ride::vehicle_drop(m) {
         m.dead = Some(19);
+        // /kill のボートは何も落とさない（トロッコは落とす。BDS 1.26.70.3 で測った。/damage ならボートも落とす）
+        if (m.cmd_killed && d.vehicle == Some(defs::VehicleKind::Boat)) || m.no_drop {
+            return;
+        }
         if let Some(info) = shared.tables.by_name(&item) {
             let st = Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
             ents.spawn_item(shared, sessions, out, st, m.center(), [0.0, 0.2, 0.0], 10);
@@ -1905,6 +1915,9 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     // ガーディアンのトゲは殴られる前に止まっていたか（殴られて飛ばされると動いてしまう）
     let still_spikes = guardian::thorns(m);
     let dealt = m.hurt(dmg, &hit, out);
+    if a.game_mode == 1 {
+        creative_break(m);
+    }
     if dbg() {
         eprintln!("モブ: {} が {} {} を殴る {dmg:.1} → {dealt:.1} 残り {:.1}", a.identity.display_name, d.id, target, m.health);
     }
@@ -2153,6 +2166,7 @@ pub fn kill(ents: &mut Entities, rid: u64) -> bool {
     match ents.mobs.list.get_mut(&rid) {
         Some(m) if m.dead.is_none() => {
             m.health = 0.0;
+            m.cmd_killed = true;
             // クッションは /kill では何も落とさず、音もしない（BDS 1.26.70.3）
             if let Some(hanging::Hang::Cushion { killed }) = m.hang.as_deref_mut() {
                 *killed = true;
@@ -2160,6 +2174,15 @@ pub fn kill(ents: &mut Entities, rid: u64) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+/// クリエイティブのプレイヤーが殴った乗り物は、1 回で壊れて何も落とさない（BDS 1.26.70.3。
+/// /damage … entity <クリエイティブの人> でも同じ・ダメージが 1 でも壊れる）
+pub fn creative_break(m: &mut Mob) {
+    if m.def().vehicle.is_some() && m.dead.is_none() {
+        m.health = 0.0;
+        m.no_drop = true;
     }
 }
 

@@ -449,6 +449,15 @@ pub fn setblock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             shown.insert("z", Value::Int(p[2]));
             w.broadcast(&crate::game::blocks::block_actor_data(p, &shown));
         }
+        // 棚は、空のブロックエンティティを送る（BDS 1.26.70.3）
+        if n.ends_with("_shelf") && n != state_name(w, old).trim_start_matches("minecraft:") {
+            let mut shown = crate::proto::nbt::Compound::new();
+            shown.insert("id", Value::String("Shelf".into()));
+            shown.insert("x", Value::Int(p[0]));
+            shown.insert("y", Value::Int(p[1]));
+            shown.insert("z", Value::Int(p[2]));
+            w.broadcast(&crate::game::blocks::block_actor_data(p, &shown));
+        }
     }
     // ストラクチャーブロックは置いたらすぐ中身を作って送る（BDS は BlockActorData と save への直しを送る。12/8 確かめた）
     if super::structure_block::is_name(state_name(w, new)) {
