@@ -1172,6 +1172,10 @@ impl Mobs {
         if let Some(h) = self.hooks.get(&r) {
             return Some(ProjView { pos: h.pos, vel: h.velocity(), dim: h.dim, ty: "minecraft:fishing_hook", owner_conn: Some(h.owner), owner_mob: None });
         }
+        // 火のついた TNT も @e・getEntities に入る
+        if let Some(t) = self.tnt.get(&r).filter(|t| !t.gone) {
+            return Some(ProjView { pos: t.pos, vel: t.vel, dim: t.dim, ty: "minecraft:tnt", owner_conn: None, owner_mob: None });
+        }
         None
     }
 
@@ -1180,6 +1184,7 @@ impl Mobs {
         let mut v: Vec<u64> = self.arrows.values().filter(|a| a.age <= 1_000_000).map(|a| a.rid).collect();
         v.extend(self.thrown.keys().copied());
         v.extend(self.hooks.keys().copied());
+        v.extend(self.tnt.values().filter(|t| !t.gone).map(|t| t.rid));
         v
     }
 
@@ -1191,6 +1196,10 @@ impl Mobs {
         }
         if let Some(t) = self.thrown.get_mut(&r) {
             t.discard();
+            return true;
+        }
+        if let Some(t) = self.tnt.get_mut(&r) {
+            t.gone = true;
             return true;
         }
         false
@@ -1217,6 +1226,10 @@ impl Mobs {
             return true;
         }
         if let Some(t) = self.thrown.get_mut(&r) {
+            t.pos = pos;
+            return true;
+        }
+        if let Some(t) = self.tnt.get_mut(&r) {
             t.pos = pos;
             return true;
         }

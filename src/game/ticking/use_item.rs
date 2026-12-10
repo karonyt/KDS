@@ -21,7 +21,9 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     // 魚・ウーパールーパー・オタマジャクシ入りのバケツ（mobs/bucket.rs）は、水を置いて中のモブを出す
     let fish = crate::game::mobs::bucket::mob_of(item).is_some();
     let mut released = None;
-    let general = fish || matches!(item, "bone_meal" | "bucket" | "water_bucket" | "lava_bucket" | "flint_and_steel" | "fire_charge" | "ender_eye" | "glass_bottle");
+    let general = fish
+        || matches!(item, "bone_meal" | "bucket" | "water_bucket" | "lava_bucket" | "flint_and_steel" | "fire_charge" | "ender_eye" | "glass_bottle" | "powder_snow_bucket" | "sulfur_cube_bucket");
+    let mut cube_at = None;
     // 大釜に使う物（cauldron.rs）。粉雪のバケツ・ポーション・染料・革の装備・矢などは、大釜のときだけここで扱う
     let on_cauldron = super::cauldron::takes(item)
         && w.block_at(pos, &shared.blocks, shared.air, shared.fallback_block).is_some_and(|r| crate::game::blocks::state::short(&shared.blocks, r) == "cauldron");
@@ -138,7 +140,40 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
                     new_item = Some(if t == Liq::Water { "water_bucket" } else { "lava_bucket" });
                     true
                 }
+                // 粉雪をすくう（クリックした粉雪そのもの。どの面でも。BDS 1.26.70.3: 音は足元から bucket.fill.powder_snow）
+                None if crate::game::blocks::state::short(&shared.blocks, tk.get(pos)) == "powder_snow" => {
+                    let air = tk.air();
+                    tk.set(pos, air);
+                    tk.send_near(pos, crate::game::blocks::sound_at("bucket.fill.powder_snow", feet, -1));
+                    new_item = Some("powder_snow_bucket");
+                    true
+                }
                 None => false,
+            }
+        }
+        "powder_snow_bucket" | "sulfur_cube_bucket" => {
+            // 粉雪のバケツ: クリックした面の先に粉雪を置く（音は足元から bucket.empty.powder_snow）。
+            // 硫黄キューブのバケツ（1.26.70）: 面の先に硫黄キューブを出す（水は置かない。音は bucket.empty.land_animal）。BDS 1.26.70.3
+            let a = tk.get(pos);
+            let target = if tk.info(a).replaceable && a != tk.air() { pos } else { side(pos, face) };
+            let b = tk.get(target);
+            if b != tk.air() && !tk.info(b).replaceable {
+                false
+            } else if item == "powder_snow_bucket" {
+                match crate::game::blocks::state::of(&shared.blocks, "minecraft:powder_snow", &[]) {
+                    Some(r) => {
+                        tk.set(target, r);
+                        tk.send_near(target, crate::game::blocks::sound_at("bucket.empty.powder_snow", feet, -1));
+                        new_item = Some("bucket");
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                tk.send_near(target, crate::game::blocks::sound_at("bucket.empty.land_animal", feet, -1));
+                cube_at = Some(target);
+                new_item = Some("bucket");
+                true
             }
         }
         _ => {
@@ -170,6 +205,14 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     }
     if let Some(at) = released {
         crate::game::mobs::bucket::release(ents, sessions, shared, out, item, held.nbt.as_ref(), at);
+    }
+    if let Some(at) = cube_at {
+        if let Some(def) = crate::game::mobs::tables().find("minecraft:sulfur_cube") {
+            let rid = ents.mobs.spawn_ex(shared, def, [at[0] as f32 + 0.5, at[1] as f32, at[2] as f32 + 0.5], 0.0, true, Some("minecraft:entity_spawned"));
+            if let Some(m) = ents.mobs.list.get_mut(&rid) {
+                m.persistent = true;
+            }
+        }
     }
     if let Some(u) = in_cauldron {
         cauldron_result(sessions, shared, id, slot, u, out, ents);

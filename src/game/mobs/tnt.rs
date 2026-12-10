@@ -25,6 +25,8 @@ pub struct Primed {
     on_ground: bool,
     sent_pos: [f32; 3],
     viewers: HashSet<ConnId>,
+    /// /kill などで消された（次の tick に爆発せずに消える）
+    pub gone: bool,
 }
 
 const SIZE: f32 = 0.98;
@@ -131,7 +133,7 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>,
     let rid = shared.next_entity_id();
     let (cx, cz) = ((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
     let viewers: HashSet<ConnId> = sessions.iter().filter(|(_, o)| o.state == State::InGame && o.wants_chunk_in(dim, cx, cz)).map(|(&i, _)| i).collect();
-    let t = Primed { rid, pos, vel, fuse, dim, on_ground: false, sent_pos: pos, viewers };
+    let t = Primed { rid, pos, vel, fuse, dim, on_ground: false, sent_pos: pos, viewers, gone: false };
     send_to(out, &t.viewers, &add_packet(&t));
     send_to(out, &t.viewers, &ignite_packet(&t));
     m.tnt.insert(rid, t);
@@ -185,6 +187,13 @@ pub fn push(t: &mut Primed, v: [f32; 3]) {
 pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, difficulty: i32) {
     if m.tnt.is_empty() {
         return;
+    }
+    // /kill で消された分（爆発しない。BDS 1.26.70.3: kill @e で火のついた TNT も消える。12/10 までは @e に入っていなかった）
+    let gone: Vec<u64> = m.tnt.values().filter(|t| t.gone).map(|t| t.rid).collect();
+    for rid in gone {
+        if let Some(t) = m.tnt.remove(&rid) {
+            send_to(out, &t.viewers, &pk::remove_actor(t.rid as i64));
+        }
     }
     let mut boom: Vec<u64> = vec![];
     {
