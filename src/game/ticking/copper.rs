@@ -202,6 +202,19 @@ pub fn lightning(shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut
 }
 
 /// 斧・ハニカムを銅に使った。使えたら true（置く・触るへは進まない）
+/// ディスペンサーのハニカム: 前の銅に蝋を塗る（LevelEvent 2030 はブロックの中心）。塗れたら true
+pub fn wax_at(tk: &mut Tk, pos: [i32; 3]) -> bool {
+    let rid = tk.get(pos);
+    if table(tk.sh).get(&rid).and_then(|c| c.wax).is_none() {
+        return false;
+    }
+    let done = change(tk, pos, rid, |c| c.wax);
+    if done {
+        tk.level_event(2030, pos, 0);
+    }
+    done
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, pos: [i32; 3], held: &Stack, slot: Option<u8>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) -> bool {
     let item = shared.tables.name(held.id);

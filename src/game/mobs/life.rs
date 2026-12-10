@@ -327,6 +327,12 @@ fn custom_name(h: &Stack) -> Option<String> {
 
 /// 毛を刈る（ハサミ・ディスペンサー共通）。刈れたら true（ハサミの耐久は呼ぶ側）。
 pub fn shear(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, rng: &mut Rng, target: u64) -> bool {
+    shear_at(ents, sessions, shared, out, rng, target, None)
+}
+
+/// 毛を刈る。`at` があれば音はその場所で（ディスペンサー: 出す所で ent なし。BDS 1.26.70.3）
+#[allow(clippy::too_many_arguments)]
+pub fn shear_at(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, rng: &mut Rng, target: u64, at: Option<[f32; 3]>) -> bool {
     let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
     let d = m.def();
     let Some(table) = d.shear.as_ref() else { return false };
@@ -339,7 +345,10 @@ pub fn shear(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &
     let c = m.center();
     let ctx = defs::LootCtx { killed_by_player: true, looting: 0, on_fire: false, color: m.color, difficulty: shared.body.difficulty(), luck: 0 };
     let drops = super::tables().roll(table, &ctx, &shared.tables, rng);
-    send_to(out, &m.viewers, &mob_sound("shear", c, &d.id));
+    match at {
+        Some(p) => send_to(out, &m.viewers, &mob_sound("shear", p, "")),
+        None => send_to(out, &m.viewers, &mob_sound("shear", c, &d.id)),
+    }
     for st in drops {
         let v = [(rng.f32() - 0.5) * 0.2, 0.3, (rng.f32() - 0.5) * 0.2];
         ents.spawn_item(shared, sessions, out, st, c, v, 10);
@@ -349,6 +358,12 @@ pub fn shear(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &
 
 /// ムーシュルームの毛刈り: きのこを 5 つ落として牛になる（BDS 1.26.70.3: 出来事 2009・音 shear・きのこは 1 つずつ 5 個）。
 pub fn shear_mooshroom(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, rng: &mut Rng, target: u64) -> bool {
+    shear_mooshroom_at(ents, sessions, shared, out, rng, target, None)
+}
+
+/// ムーシュルームの毛刈り。`at` があれば音はその場所で・粒は体の真ん中（ディスペンサー。BDS 1.26.70.3: 2009 は y + 0.65）
+#[allow(clippy::too_many_arguments)]
+pub fn shear_mooshroom_at(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, rng: &mut Rng, target: u64, at: Option<[f32; 3]>) -> bool {
     let Some(m) = ents.mobs.list.get(&target) else { return false };
     if m.dead.is_some() || m.is_baby() || m.def().id != "minecraft:mooshroom" {
         return false;
@@ -356,8 +371,16 @@ pub fn shear_mooshroom(ents: &mut Entities, sessions: &HashMap<ConnId, Session>,
     let Some(cow) = super::tables().find("minecraft:cow") else { return false };
     let (pos, yaw, name, health, brown) = (m.pos, m.yaw, m.name.clone(), m.health, m.variant == 1);
     let c = m.center();
-    send_to(out, &m.viewers, &pk::level_event(2009, [pos[0], pos[1] + 1.1, pos[2]], 16));
-    send_to(out, &m.viewers, &mob_sound("shear", c, "minecraft:mooshroom"));
+    match at {
+        Some(p) => {
+            send_to(out, &m.viewers, &pk::level_event(2009, c, 16));
+            send_to(out, &m.viewers, &mob_sound("shear", p, ""));
+        }
+        None => {
+            send_to(out, &m.viewers, &pk::level_event(2009, [pos[0], pos[1] + 1.1, pos[2]], 16));
+            send_to(out, &m.viewers, &mob_sound("shear", c, "minecraft:mooshroom"));
+        }
+    }
     if let Some(st) = stack_of(shared, if brown { "minecraft:brown_mushroom" } else { "minecraft:red_mushroom" }, 0) {
         for _ in 0..5 {
             let v = [(rng.f32() - 0.5) * 0.2, 0.2 + rng.f32() * 0.05, (rng.f32() - 0.5) * 0.25];
@@ -376,6 +399,15 @@ pub fn shear_mooshroom(ents: &mut Entities, sessions: &HashMap<ConnId, Session>,
 
 /// 鞍を付ける（触る・ディスペンサー共通）。付けたら true。
 pub fn saddle(m: &mut Mob, out: &mut Outbox) -> bool {
+    if !saddle_quiet(m) {
+        return false;
+    }
+    send_to(out, &m.viewers, &mob_sound("saddle", m.center(), &m.def().id));
+    true
+}
+
+/// 鞍を付ける（音は呼ぶ側で）
+pub fn saddle_quiet(m: &mut Mob) -> bool {
     let d = m.def();
     if m.dead.is_some() || m.is_baby() || m.saddled {
         return false;
@@ -387,7 +419,6 @@ pub fn saddle(m: &mut Mob, out: &mut Outbox) -> bool {
     m.saddled = true;
     m.persistent = true;
     m.meta_dirty = true;
-    send_to(out, &m.viewers, &mob_sound("saddle", m.center(), &d.id));
     true
 }
 

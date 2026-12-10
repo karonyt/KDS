@@ -104,6 +104,40 @@ fn held<'a>(shared: &'a Shared, s: &Session) -> &'a str {
     s.inv.held().map(|h| shared.tables.name(h.id)).unwrap_or("")
 }
 
+/// ディスペンサーのハサミ: 沼地のスケルトンを刈る（音は出す所で ent なし。BDS 1.26.70.3: キノコ 2 つ）
+pub fn shear_bogged(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, rid: u64, at: [f32; 3]) -> bool {
+    let Some(mb) = ents.mobs.list.get_mut(&rid) else { return false };
+    if mb.def().special != Special::Bogged || mb.sheared || mb.dead.is_some() {
+        return false;
+    }
+    mb.sheared = true;
+    set_flag(mb, F_SHEARED, true);
+    mb.meta_dirty = true;
+    let pos = mb.center();
+    send_to(out, &mb.viewers, &mob_sound("shear", at, ""));
+    let ctx = defs::LootCtx { killed_by_player: true, looting: 0, on_fire: false, color: 0, difficulty: shared.body.difficulty(), luck: 0 };
+    let drops = super::tables().roll("loot_tables/entities/bogged_shear.json", &ctx, &shared.tables, &mut Rng::new());
+    for st in drops {
+        ents.spawn_item(shared, sessions, out, st, pos, [0.0, 0.2, 0.0], 10);
+    }
+    true
+}
+
+/// ディスペンサーのハーネス: 前のハッピーガスト（大人・ハーネスなし）に付ける（BDS 1.26.70.3: 音は出す所で armor.equip_generic）
+pub fn harness(ents: &mut Entities, shared: &Shared, out: &mut Outbox, rid: u64, st: &Stack) -> bool {
+    let Some(mb) = ents.mobs.list.get_mut(&rid) else { return false };
+    if mb.def().special != Special::HappyGhast || mb.decor.is_some() || mb.is_baby() || mb.dead.is_some() {
+        return false;
+    }
+    let mut one = st.clone();
+    one.count = 1;
+    one.stack_id = 0;
+    mb.decor = Some(one);
+    send_to(out, &mb.viewers, &super::ride::body_packet(mb, &shared.tables));
+    mb.persistent = true;
+    true
+}
+
 fn stack_of(shared: &Shared, name: &str, meta: u32) -> Option<Stack> {
     let info = shared.tables.by_name(name)?;
     Some(Stack { id: info.id, meta, count: 1, block_rid: shared.tables.item_block(name, meta), nbt: None, stack_id: 0 })
