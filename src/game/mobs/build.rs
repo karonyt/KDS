@@ -26,6 +26,27 @@ fn clear(sessions: &HashMap<ConnId, Session>, shared: &Shared, cells: &[[i32; 3]
     }
 }
 
+/// ディスペンサーが前（空気）へ出す。置くと形ができるなら、置いて組み立てて true（できないなら何も変えない）。
+/// BDS 1.26.70.3: 消える絵・出る所・音は人が置いたときと同じ（かぼちゃを置く音は無い。頭は place が鳴る）。
+pub fn from_dispenser(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, front: [i32; 3], item: &str, out: &mut Outbox) -> bool {
+    let Some(w) = shared.world() else { return false };
+    let Some(h) = shared.blocks.default_of(&format!("minecraft:{item}")).map(|b| b.network_hash) else { return false };
+    w.set_block(front, h, &shared.blocks, shared.air, shared.fallback_block);
+    let ok = if item == "wither_skeleton_skull" {
+        let ok = super::wither::on_skull_placed(ents, sessions, shared, front, out);
+        if ok {
+            out.broadcast(sessions, &crate::game::blocks::sound("place", front, h as i32), None);
+        }
+        ok
+    } else {
+        on_pumpkin_placed(ents, sessions, shared, front, out)
+    };
+    if !ok {
+        w.set_block(front, shared.air, &shared.blocks, shared.air, shared.fallback_block);
+    }
+    ok
+}
+
 /// かぼちゃを置いた。形ができていれば、ブロックを消してモブを出して true
 pub fn on_pumpkin_placed(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, p: [i32; 3], out: &mut Outbox) -> bool {
     let Some(w) = shared.world() else { return false };
