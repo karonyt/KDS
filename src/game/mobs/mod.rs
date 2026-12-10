@@ -535,7 +535,6 @@ impl Mob {
         let ty = |w: &mut Writer, key: u32, t: u32| {
             w.varu32(key).varu32(t).u8(t as u8);
         };
-        let (colour, ambient) = self.effects.colour();
         let custom = d.custom.is_some();
         let villager = self.trade.is_some() || !d.professions.is_empty();
         // FlagsTwo（92）: 新しいモブの印・眠っている村人
@@ -545,7 +544,7 @@ impl Mob {
         // ウィザー: 出てくる間の残り・3 つの頭の相手（wither.rs）。ガーディアン: レーザーの相手（guardian.rs）
         let wb = wither::meta(self);
         let beam = (d.special == newmob::Special::Guardian).then(|| guardian::beam_target(self));
-        let n = 10 + if self.stand.is_some() { armor_stand::META_KEYS } else { 0 } + self.name.is_some() as u32 + d.explode.is_some() as u32 + self.owner.is_some() as u32 + (self.leash.is_some() || self.knot.is_some()) as u32 + 3 * villager as u32
+        let n = 9 + if self.stand.is_some() { armor_stand::META_KEYS } else { 0 } + self.name.is_some() as u32 + d.explode.is_some() as u32 + self.owner.is_some() as u32 + (self.leash.is_some() || self.knot.is_some()) as u32 + 3 * villager as u32
             + if custom { 2 + !d.hitboxes.is_empty() as u32 } else { 0 }
             + self.beam.is_some() as u32
             + has_flags2 as u32
@@ -565,10 +564,9 @@ impl Mob {
             ty(w, 40, 4);
             w.string(npc::NPC_DATA);
         }
-        ty(w, 8, 2);
-        w.vari32(colour);
-        ty(w, 9, 0);
-        w.u8(ambient as u8);
+        // 効果の粒（131 = VisibleMobEffects。BDS 1.26.70.3 は 8・9 番（色・環境）を送らない。effects::Effects::visible）
+        ty(w, 131, 7);
+        w.vari64(self.effects.visible());
         ty(w, 0, 7);
         w.vari64(self.flags());
         ty(w, 2, 2);
@@ -1646,17 +1644,7 @@ impl Mob {
             return false;
         }
         if fx::is_instant(id) {
-            let heal = (id == fx::INSTANT_HEALTH) != d.undead;
-            if heal {
-                let h = crate::script::events::healing(|| crate::script::events::mdesc(self), (4 << amplifier.clamp(0, 8)) as f32, "Heal");
-                let old = self.health;
-                self.health = (self.health + h).min(self.max_hp());
-                crate::script::events::healed(|| crate::script::events::mdesc(self), old, self.health, "Heal");
-            } else {
-                let dmg = (6 << amplifier.clamp(0, 8)) as f32;
-                self.immune_until = 0;
-                self.hurt(dmg, &Hit { player: None, fire: false, from: None, kb: 0.0, cause: "magic" }, out);
-            }
+            self.instant(id, amplifier, 1.0, false, None, out);
             return true;
         }
         let Some(ticks) = crate::script::events::effect_before(|| crate::script::events::mdesc(self), id, ticks) else { return false };
@@ -1668,6 +1656,64 @@ impl Mob {
         send_to(out, &self.viewers, &fx::mob_effect(self.rid, if old.is_some() { 2 } else { 1 }, &e, 0));
         self.meta_dirty = true;
         true
+    }
+    /// 即時回復・即時ダメージ（k = 効き目の割合。スプラッシュは離れるほど弱い）。
+    /// BDS 1.26.70.3: 量は 回復 4×2^段・ダメージ 6×2^段 に k を掛けて四捨五入。アンデッドは逆になり、
+    /// 回復で受ける傷は回復の量（I で 4・II で 8。Java の 6・12 ではない）、ダメージで治る量も回復の量。
+    /// keep_immune = 傷を受けた直後の守りを残す（効果つきの矢: 矢の傷より小さい即時ダメージは入らない）。
+    /// src = 投げた・撃った者（いれば、そこから吹き飛ぶ）。返すのは与えた傷。
+    pub fn instant(&mut self, id: i32, amplifier: i32, k: f32, keep_immune: bool, src: Option<&Hit>, out: &mut Outbox) -> f32 {
+        use crate::game::effects as fx;
+        let d = self.def();
+        let a = amplifier.clamp(0, 8);
+        let heal = (id == fx::INSTANT_HEALTH) != d.undead;
+        if heal {
+            let amount = ((4 << a) as f32 * k).round();
+            if amount <= 0.0 {
+                return 0.0;
+            }
+            let h = crate::script::events::healing(|| crate::script::events::mdesc(self), amount, "Heal");
+            let old = self.health;
+            self.health = (self.health + h).min(self.max_hp());
+            crate::script::events::healed(|| crate::script::events::mdesc(self), old, self.health, "Heal");
+            if self.health != old {
+                let max = self.max_hp();
+                send_to(out, &self.viewers, &pk::update_attributes(self.rid, &[pk::Attr { name: "minecraft:health", min: 0.0, max, value: self.health.max(0.0), default: max }], 0));
+            }
+        } else {
+            let base = if d.undead { 4 << a } else { 6 << a };
+            let dmg = (base as f32 * k).round();
+            if !keep_immune {
+                self.immune_until = 0;
+            }
+            return self.hurt(dmg, &Hit { player: src.and_then(|h| h.player), fire: false, from: src.and_then(|h| h.from), kb: 0.0, cause: "magic" }, out);
+        }
+        0.0
+    }
+    /// 傷のない当たり（雪玉・卵・エンダーパール）: 赤くなって吹き飛ぶだけ（BDS 1.26.70.3: 出来事 2 data=3・横 0.4 上 0.4。体力の知らせは無い）。
+    pub fn flinch(&mut self, hit: &Hit, out: &mut Outbox) -> bool {
+        let d = self.def();
+        if self.dead.is_some() || self.health <= 0.0 || self.stand.is_some() || self.hang.is_some() || d.vehicle.is_some() || d.id == npc::ID || self.age < self.immune_until {
+            return false;
+        }
+        self.immune_until = self.age + 10;
+        self.last_damage = 0.0;
+        if let Some((p, looting)) = hit.player {
+            self.last_player_hit = Some((p, self.age, looting));
+        }
+        send_to(out, &self.viewers, &pk::actor_event(self.rid, 2, cause_id(hit.cause)));
+        if let Some(f) = hit.from {
+            self.knock([self.pos[0] - f[0], self.pos[2] - f[2]], 0.4);
+        }
+        true
+    }
+    /// 傷は入らなかったが、当たった合図と吹き飛びだけ起きる（BDS 1.26.70.3: 効果つきの矢の即時ダメージ。出来事 2 と吹き飛びが重なる）。
+    pub fn bump(&mut self, cause: &str, dir: [f32; 2], out: &mut Outbox) {
+        if self.dead.is_some() || self.health <= 0.0 {
+            return;
+        }
+        send_to(out, &self.viewers, &pk::actor_event(self.rid, 2, cause_id(cause)));
+        self.knock(dir, 0.4);
     }
     pub fn remove_effect(&mut self, id: i32, out: &mut Outbox) -> bool {
         if self.effects.remove(id).is_none() {
@@ -1769,23 +1815,65 @@ impl Mob {
             send_to(out, &self.viewers, &pk::actor_event(self.rid, 22, 0));
         }
         if let Some(f) = hit.from {
-            let (mut vx, mut vz) = (self.pos[0] - f[0], self.pos[2] - f[2]);
-            let l = (vx * vx + vz * vz).sqrt();
-            if l > 1e-3 {
-                vx /= l;
-                vz /= l;
-            }
-            let k = (1.0 - more2::kb_resist(self).unwrap_or(d.kb_resist)).max(0.0);
             // BDS 1.26.70.3 で tick ごとの位置を測った（12/10 tools/use-cmp/hit.py）: 横 0.4・上 0.4 で飛び出し、
             // 1 tick めは地面の摩擦（0.546）が効いて、そのあと空気（0.91）。横は 0.40→0.22→0.20→0.18、合わせて約 2.0 ブロック・高さ 1.15。
             // 地面にいたかは変えない（体の動きが「動く前に地面にいたか」で摩擦を決める）。
             // 12/10 までは横 0.27 で「空中にいる」ことにしていて、合計は同じでも出だしが遅かった。
-            let force = 0.4 + hit.kb;
-            self.vel = [vx * force * k, 0.4 * k, vz * force * k];
-            self.ai.stun = 10;
             // 速さの知らせ（SetActorMotion）は送らない。BDS は位置の知らせだけで飛ばして見せる（毎 tick 送っている）
+            self.knock([self.pos[0] - f[0], self.pos[2] - f[2]], 0.4 + hit.kb);
         }
         left
+    }
+    /// 吹き飛び: 今の横の速さを半分にして、向き × 強さ を足す。上は、地面にいるときだけ 0.4（飛んでいるブレイズは横だけ）。
+    /// BDS 1.26.70.3: 続けて当たると 0.4→0.6→0.7 と重なる。衝撃（punch）の矢は 0.4 のあと 0.64×段 がもう 1 回（I 0.84・II 1.48）。
+    pub fn knock(&mut self, dir: [f32; 2], power: f32) {
+        let d = self.def();
+        if self.dead.is_some() || self.stand.is_some() || self.hang.is_some() || d.vehicle.is_some() {
+            return;
+        }
+        let l = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
+        let (dx, dz) = if l > 1e-3 { (dir[0] / l, dir[1] / l) } else { (0.0, 0.0) };
+        let k = (1.0 - more2::kb_resist(self).unwrap_or(d.kb_resist)).max(0.0);
+        self.vel[0] = self.vel[0] / 2.0 + dx * power * k;
+        self.vel[2] = self.vel[2] / 2.0 + dz * power * k;
+        if self.on_ground || d.flies == false && self.vel[1].abs() < 0.1 {
+            self.vel[1] = 0.4 * k;
+        }
+        self.ai.stun = 10;
+    }
+    /// 重ねての吹き飛びで、上向きも「今の半分＋up」（0.4 まで）にするもの（ノックバックのエンチャント）。
+    pub fn knock_up(&mut self, dir: [f32; 2], power: f32, up: f32) {
+        let d = self.def();
+        if self.dead.is_some() || self.stand.is_some() || self.hang.is_some() || d.vehicle.is_some() {
+            return;
+        }
+        let l = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
+        let (dx, dz) = if l > 1e-3 { (dir[0] / l, dir[1] / l) } else { (0.0, 0.0) };
+        let k = (1.0 - more2::kb_resist(self).unwrap_or(d.kb_resist)).max(0.0);
+        self.vel[0] = self.vel[0] / 2.0 + dx * power * k;
+        self.vel[2] = self.vel[2] / 2.0 + dz * power * k;
+        if self.vel[1] > 0.0 {
+            self.vel[1] = (self.vel[1] / 2.0 + up * k).min(0.4);
+        }
+        self.ai.stun = 10;
+    }
+    /// 傷つけられて怒る・逃げる（ai::on_hurt）。狙い始めたら mob.warning（BDS 1.26.70.3: ハスク・クモ・ハチ・アイアンゴーレム。目の高さ）。
+    pub fn anger(&mut self, by: Option<ConnId>, rng: &mut Rng, out: &mut Outbox) {
+        // アイアンゴーレムは、怒っている相手を別に覚えている（golem.rs）
+        let aimed = |m: &Mob| m.ai.target.is_some() || (m.def().id == "minecraft:iron_golem" && m.ai.x.owner.is_some() && m.ai.x.until > m.age);
+        let had = aimed(self);
+        ai::on_hurt(self, by, rng);
+        // アイアンゴーレムは、自分を傷つけた人にやり返す（BDS 1.26.70.3: 矢でも雪玉でも mob.warning。12/10 までは村人を殴った人だけだった）。
+        // 人が作ったゴーレムはやり返さないが、KDS にはまだゴーレムを作る仕組みが無い
+        if let (true, Some(p)) = (self.def().id == "minecraft:iron_golem", by) {
+            self.ai.x.owner = Some(p);
+            self.ai.x.until = self.age + 600;
+            self.ai.x.prey = None;
+        }
+        if !had && aimed(self) && self.health > 0.0 && self.dead.is_none() {
+            let id = self.def().id.clone();
+            send_to(out, &self.viewers, &mob_sound(if self.is_baby() { "mob.warning.baby" } else { "mob.warning" }, self.eye(), &id));
+        }
     }
 }
 
@@ -1795,7 +1883,8 @@ fn cause_id(cause: &str) -> i32 {
     match cause {
         "contact" | "cactus" | "sweet_berry" => 1,
         "entity_attack" | "thorns_attack" => 2,
-        "projectile" => 3,
+        // ウィンドチャージがじかに当たった傷も 3（BDS 1.26.70.3）
+        "projectile" | "wind_charge" => 3,
         "suffocation" => 4,
         "fall" => 5,
         "fire" => 6,
@@ -1985,7 +2074,7 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     if m.boss {
         dmg = dragon::part_damage(m, dmg, click.map(|c| if c.iter().any(|v| v.abs() > 24.0) { c } else { [m.pos[0] + c[0], m.pos[1] + c[1], m.pos[2] + c[2]] }));
     }
-    let hit = Hit { player: Some((attacker, lvl(14))), fire: false, from: Some(eye), kb: lvl(12) as f32 * 0.5, cause: "entity_attack" };
+    let hit = Hit { player: Some((attacker, lvl(14))), fire: false, from: Some(eye), kb: 0.0, cause: "entity_attack" };
     // ガーディアンのトゲは殴られる前に止まっていたか（殴られて飛ばされると動いてしまう）
     let still_spikes = guardian::thorns(m);
     let dealt = m.hurt(dmg, &hit, out);
@@ -1996,6 +2085,11 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
         eprintln!("モブ: {} が {} {} を殴る {dmg:.1} → {dealt:.1} 残り {:.1}", a.identity.display_name, d.id, target, m.health);
     }
     if dealt > 0.0 {
+        // ノックバックのエンチャント: ふつうの吹き飛び（0.4/0.4）のあと、もう 1 回 横 0.46×段・上 0.138×段 が重なる
+        // （BDS 1.26.70.3 の tick ごとの位置: I は横 0.66 上 0.338・II は横 1.12 上 0.40。12/10 までは横 0.4+0.5×段・上 0.4 で、I が 0.90 と強すぎた）
+        if lvl(12) > 0 {
+            m.knock_up([m.pos[0] - eye[0], m.pos[2] - eye[2]], 0.46 * lvl(12) as f32, 0.138 * lvl(12) as f32);
+        }
         if lvl(13) > 0 {
             m.fire_ticks = m.fire_ticks.max(80 * lvl(13));
             m.meta_dirty = true;
@@ -2004,11 +2098,7 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
             send_to(out, &m.viewers, &pk::animate(4, target, 55.0));
         }
         // 怒る・逃げる。殴られて相手を狙い始めたら mob.warning（BDS 1.26.70.3: ハスク・クモ・ハチ・アイアンゴーレム。目の高さ）
-        let had_target = m.ai.target.is_some();
-        ai::on_hurt(m, Some(attacker), rng);
-        if !had_target && m.ai.target.is_some() && m.health > 0.0 {
-            send_to(out, &m.viewers, &mob_sound(if m.is_baby() { "mob.warning.baby" } else { "mob.warning" }, m.eye(), &d.id));
-        }
+        m.anger(Some(attacker), rng, out);
         // 村人の噂（小さい悪評）・近くのアイアンゴーレムが怒る・飼っているオオカミが一緒に戦う（tame.rs）
         tame::owner_attacked(attacker, target);
         vlife::on_player_hit(m, a);
@@ -2751,6 +2841,16 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         if let (true, Some((cell, false))) = (mob.fire_ticks > 0, cauldron) {
             mob.fire_ticks = 0;
             doused.push((cell, mob.pos, d.width / 2.0));
+        }
+        // 馬のなかまは、ときどき 1 だけ治る（1 tick に 1/900。BDS 1.26.70.3: 撃たれたラクダが 155 回のうち 6 回、1 秒ほどのうちに 1 戻った。Java の馬と同じ）
+        if mob.health > 0.0 && mob.dead.is_none() && rng.next() % 900 == 0
+            && matches!(d.id.as_str(), "minecraft:horse" | "minecraft:donkey" | "minecraft:mule" | "minecraft:camel" | "minecraft:llama" | "minecraft:trader_llama" | "minecraft:skeleton_horse" | "minecraft:zombie_horse")
+        {
+            let max = mob.max_hp();
+            if mob.health < max {
+                mob.health = (mob.health + 1.0).min(max);
+                send_to(out, &mob.viewers, &pk::update_attributes(mob.rid, &[pk::Attr { name: "minecraft:health", min: 0.0, max, value: mob.health, default: max }], 0));
+            }
         }
         if mob.fire_ticks > 0 {
             mob.fire_ticks -= 1;

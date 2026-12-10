@@ -1057,6 +1057,9 @@ pub struct PlayerMeta {
     pub breathing: bool,
     pub air: i16,
     pub air_max: i16,
+    /// 見える効果の並び（131 = VisibleMobEffects。effects::Effects::visible）
+    pub effect_bits: i64,
+    /// 粒の色と「ビーコンの効果だけか」（Java 版のクライアント用。統合版には送らない）
     pub effect_colour: i32,
     pub effect_ambient: bool,
     /// 64 番以降のフラグ（71 盾で守る = 1 << 7）
@@ -1073,7 +1076,7 @@ pub struct PlayerMeta {
 
 impl Default for PlayerMeta {
     fn default() -> Self {
-        Self { extra_flags: 0, breathing: true, air: 300, air_max: 300, effect_colour: 0, effect_ambient: false, flags2: 0, ghost: false, seat: None, bed: None, freeze: 0 }
+        Self { extra_flags: 0, breathing: true, air: 300, air_max: 300, effect_bits: 0, effect_colour: 0, effect_ambient: false, flags2: 0, ghost: false, seat: None, bed: None, freeze: 0 }
     }
 }
 
@@ -1083,7 +1086,7 @@ pub fn write_player_metadata_with(w: &mut Writer, name: Option<&str>, m: &Player
     let riding: i64 = if m.seat.is_some() { 1 << 2 } else { 0 };
     let flags: i64 = (1 << 14) | (1 << 15) | (1 << 19) | (if m.breathing { 1 << 35 } else { 0 }) | body | m.extra_flags | riding;
     let lock = m.seat.and_then(|s| s.1);
-    let n = 12 + name.is_some() as u32 + (m.flags2 != 0) as u32 + m.seat.is_some() as u32 + 2 * lock.is_some() as u32;
+    let n = 11 + name.is_some() as u32 + (m.flags2 != 0) as u32 + m.seat.is_some() as u32 + 2 * lock.is_some() as u32;
     // 型は varu32 のあとに同じ値の u8（legacy）。キーは小さい順。
     let ty = |w: &mut Writer, key: u32, t: u32| {
         w.varu32(key).varu32(t).u8(t as u8);
@@ -1099,10 +1102,6 @@ pub fn write_player_metadata_with(w: &mut Writer, name: Option<&str>, m: &Player
     }
     ty(w, 7, 1);
     w.i16(m.air); // air supply (int16)
-    ty(w, 8, 2);
-    w.vari32(m.effect_colour); // effect color
-    ty(w, 9, 0);
-    w.u8(m.effect_ambient as u8); // effect ambience
     ty(w, 26, 0);
     w.u8(if m.bed.is_some() { 1 << 1 } else { 0 }); // PlayerFlags（眠る）
     ty(w, 28, 6);
@@ -1131,6 +1130,8 @@ pub fn write_player_metadata_with(w: &mut Writer, name: Option<&str>, m: &Player
     }
     ty(w, 120, 3);
     w.f32(m.freeze as f32 / 140.0); // FreezingEffectStrength（BDS 1.26.70 で 1 tick に 1/140 ずつ増えるのを見た）
+    ty(w, 131, 7);
+    w.vari64(m.effect_bits); // VisibleMobEffects（効果の粒。BDS 1.26.70.3 は 8・9 番を送らない）
 }
 
 /// SetActorData（状態つき）

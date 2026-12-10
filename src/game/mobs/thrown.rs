@@ -502,11 +502,19 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                         break 'walk;
                     }
                 }
-                if let Some((&r, _)) = list.iter().find(|(_, mb)| {
+                // モブの箱。ポーション・経験値の瓶は 0.3 手前で割れる（BDS 1.26.70.3: 正面が 5.65 のラクダに 5.35、6.2 のハスクに 5.9。
+                // 雪玉・卵・矢は箱ちょうど）。当たった所は、この tick の道すじが箱に入る点
+                let grow: f32 = if matches!(t.kind, Kind::Potion(..) | Kind::XpBottle) { 0.3 } else { 0.0 };
+                let near = |mb: &Mob, m: f32| -> [f32; 6] {
                     let d = mb.def();
-                    mb.dead.is_none() && (mb.rid != t.owner_rid || t.age >= 5) && (p[0] - mb.pos[0]).abs() < d.width / 2.0 + 0.1 && (p[2] - mb.pos[2]).abs() < d.width / 2.0 + 0.1 && p[1] > mb.pos[1] - 0.1 && p[1] < mb.pos[1] + d.height
+                    [mb.pos[0] - d.width / 2.0 - m, mb.pos[1] - m, mb.pos[2] - d.width / 2.0 - m, mb.pos[0] + d.width / 2.0 + m, mb.pos[1] + d.height + m, mb.pos[2] + d.width / 2.0 + m]
+                };
+                if let Some((&r, mb)) = list.iter().find(|(_, mb)| {
+                    let bx = near(mb, grow.max(0.05));
+                    mb.dead.is_none() && (mb.rid != t.owner_rid || t.age >= 5) && p[0] > bx[0] && p[0] < bx[3] && p[1] > bx[1] && p[1] < bx[4] && p[2] > bx[2] && p[2] < bx[5]
                 }) {
-                    hit = Some((p, HitWhat::Mob(r)));
+                    let q = entry(t.pos, t.vel, [0, 0, 0], near(mb, grow), 1.0).unwrap_or(p);
+                    hit = Some((q, HitWhat::Mob(r)));
                     break 'walk;
                 }
                 let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
@@ -526,8 +534,9 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                 }
             }
             if let Some((p, what)) = hit {
-                // ウィンドチャージが人・モブに当たったときは、その tick の移動の終わりで割れる（BDS 1.26.66 で撮った位置。ブロックは当たった所）
-                let p = if matches!(t.kind, Kind::WindCharge(_)) && !matches!(what, HitWhat::Block) { [t.pos[0] + t.vel[0], t.pos[1] + t.vel[1], t.pos[2] + t.vel[2]] } else { p };
+                // ウィンドチャージが人に当たったときは、その tick の移動の終わりで割れる（BDS 1.26.66 で撮った位置。ブロックは当たった所）。
+                // モブは当たった所（BDS 1.26.70.3: 正面が 5.65 のラクダに 5.65・10.65 のラクダに 10.65）
+                let p = if matches!(t.kind, Kind::WindCharge(_)) && matches!(what, HitWhat::Player(_)) { [t.pos[0] + t.vel[0], t.pos[1] + t.vel[1], t.pos[2] + t.vel[2]] } else { p };
                 landed.push((t.rid, p, what));
                 continue;
             }
@@ -637,8 +646,12 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                     if let Some(mb) = m.list.get_mut(&r) {
                         // 雪玉はブレイズに 3
                         let dmg = if t.kind == Kind::Snowball && mb.def().id == "minecraft:blaze" { 3.0 } else { 0.0 };
-                        if dmg > 0.0 {
-                            mb.hurt(dmg, &Hit { player: (t.owner != NO_OWNER).then_some((t.owner, 0)), fire: false, from: Some(t.pos), kb: 0.0, cause: "projectile" }, out);
+                        // 吹き飛ぶ向きは飛んできた向き
+                        let h = Hit { player: (t.owner != NO_OWNER).then_some((t.owner, 0)), fire: false, from: Some([mb.pos[0] - t.vel[0], mb.pos[1], mb.pos[2] - t.vel[2]]), kb: 0.0, cause: "projectile" };
+                        // 傷が無くても、当たると赤くなって吹き飛ぶ（BDS 1.26.70.3: 雪玉・卵でラクダが 0.4/0.4 で飛ぶ。12/10 までは何も起きなかった）
+                        let touched = if dmg > 0.0 { mb.hurt(dmg, &h, out) > 0.0 } else { mb.flinch(&h, out) };
+                        if touched && t.owner != NO_OWNER {
+                            mb.anger(Some(t.owner), rng, out);
                         }
                     }
                 }
@@ -657,11 +670,21 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
             if let HitWhat::Player(id) = what {
                 knock(sessions, out, id);
             }
+            // モブに当たると、雪玉と同じく赤くなって吹き飛ぶ（BDS 1.26.70.3）
+            if let HitWhat::Mob(r) = what {
+                if let Some(mb) = m.list.get_mut(&r) {
+                    let h = Hit { player: (t.owner != NO_OWNER).then_some((t.owner, 0)), fire: false, from: Some([mb.pos[0] - t.vel[0], mb.pos[1], mb.pos[2] - t.vel[2]]), kb: 0.0, cause: "projectile" };
+                    if mb.flinch(&h, out) && t.owner != NO_OWNER {
+                        mb.anger(Some(t.owner), rng, out);
+                    }
+                }
+            }
             if let Some(s) = sessions.get_mut(&t.owner) {
                 if !s.dead {
                     // 行き先は、ブロックに当たる前の tick にパールがいた所（BDS 1.26.70.3。壁や床にめり込まない）。
                     // 粒 2013 は当たった所・音の出来事 1032 は元いた所と行き先の目の高さ
-                    let to = if matches!(what, HitWhat::Block) && t.age > 1 { t.pos } else { p };
+                    // モブに当たったときも同じ（1 tick 1.5 ブロックなので、5.65 で当たると行き先は 4.5）
+                    let to = if t.age > 1 { t.pos } else { p };
                     let old = s.position;
                     s.teleport([to[0], to[1] + 1.62, to[2]]);
                     if matches!(s.game_mode, 0 | 2) {
@@ -703,15 +726,27 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
             }
             let fx = effects::potion_effects(meta);
             let scale_t = 1.0;
-            let direct_player = if let HitWhat::Player(i) = what { Some(i) } else { None };
-            let direct_mob = if let HitWhat::Mob(r) = what { Some(r) } else { None };
-            for (&id, s) in sessions.iter_mut() {
-                if s.state != State::InGame || s.dead {
+            // 効き目は、割れた点から相手の箱（0.3 ふくらませる）までの距離で決まる: 1 − 距離 ÷ 4（BDS 1.26.70.3 で投げた人の受けた量から。
+            // 真ん中どうしが 3.85 先で毒 45 秒が 169 tick・3.26 先で負傷 I が 2・2.85 先で治癒 I が 2・4.4 先は 0。0.3 手前で割れるので、
+            // じかに当たった相手は距離 0 = 満額。真ん中どうしの距離ではない）。
+            // 即時の回復・ダメージもこの割合（四捨五入）。12/10 までは即時はいつも満額で、離れて投げた人も 6 を受けていた
+            let gap = |lo: [f32; 3], hi: [f32; 3]| -> f32 {
+                let mut d2 = 0.0f32;
+                for a in 0..3 {
+                    let g = (lo[a] - 0.3 - p[a]).max(p[a] - hi[a] - 0.3).max(0.0);
+                    d2 += g * g;
+                }
+                d2.sqrt()
+            };
+            // 即時ダメージは投げた者からの傷（当たると投げた者の向きから吹き飛ぶ。BDS: ラクダが 0.4/0.4）
+            let thrower = sessions.get(&t.owner).map(|s| [s.position[0], s.position[1] - 1.62, s.position[2]]);
+            let src = Hit { player: (t.owner != NO_OWNER && t.owner != ConnId::MAX).then_some((t.owner, 0)), fire: false, from: thrower, kb: 0.0, cause: "magic" };
+            for (_, s) in sessions.iter_mut() {
+                if s.state != State::InGame || s.dead || s.dim != t.dim {
                     continue;
                 }
-                let f = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
-                let d = ((f[0] - p[0]).powi(2) + (f[1] - p[1]).powi(2) + (f[2] - p[2]).powi(2)).sqrt();
-                let k = if direct_player == Some(id) { 1.0 } else { 1.0 - d / 4.0 };
+                let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
+                let k = 1.0 - gap([f[0] - 0.3, f[1], f[2] - 0.3], [f[0] + 0.3, f[1] + 1.8, f[2] + 0.3]) / 4.0;
                 if k <= 0.0 {
                     continue;
                 }
@@ -720,22 +755,21 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                 }
                 for &(eid, amp, ticks) in &fx {
                     if effects::is_instant(eid) {
-                        s.add_effect(eid, amp, 1, true);
+                        survival::instant_scaled(s, shared, eid, amp, k);
                     } else {
-                        let tk = (ticks as f32 * k * scale_t) as i32;
+                        let tk = (ticks as f32 * k * scale_t).round() as i32;
                         if tk > 20 {
                             s.add_effect(eid, amp, tk, true);
                         }
                     }
                 }
             }
-            for (&r, mb) in m.list.iter_mut() {
-                if mb.dead.is_some() {
+            for (_, mb) in m.list.iter_mut() {
+                if mb.dead.is_some() || mb.dim != t.dim {
                     continue;
                 }
-                let c = mb.center();
-                let d = ((c[0] - p[0]).powi(2) + (c[1] - p[1]).powi(2) + (c[2] - p[2]).powi(2)).sqrt();
-                let k = if direct_mob == Some(r) { 1.0 } else { 1.0 - d / 4.0 };
+                let d = mb.def();
+                let k = 1.0 - gap([mb.pos[0] - d.width / 2.0, mb.pos[1], mb.pos[2] - d.width / 2.0], [mb.pos[0] + d.width / 2.0, mb.pos[1] + d.height, mb.pos[2] + d.width / 2.0]) / 4.0;
                 if k <= 0.0 {
                     continue;
                 }
@@ -744,9 +778,13 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                     mb.meta_dirty = true;
                 }
                 for &(eid, amp, ticks) in &fx {
-                    let tk = if effects::is_instant(eid) { 1 } else { (ticks as f32 * k * scale_t) as i32 };
-                    if tk >= 1 {
-                        mb.add_effect(eid, amp, tk, true, out);
+                    if effects::is_instant(eid) {
+                        mb.instant(eid, amp, k, false, Some(&src), out);
+                    } else {
+                        let tk = (ticks as f32 * k * scale_t).round() as i32;
+                        if tk >= 1 {
+                            mb.add_effect(eid, amp, tk, true, out);
+                        }
                     }
                 }
             }
