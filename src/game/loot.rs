@@ -181,9 +181,18 @@ pub fn unpack_chunk(shared: &Shared, cx: i32, cz: i32) {
         return;
     }
     for c in crate::world::source::read_block_entities(&raw) {
-        if c.get("LootTable").is_some() {
+        if let Some(path) = c.str("LootTable") {
+            // 宝の地図を作る表は、開けたときに（blocks の開く所・ホッパーが unpack_at を呼ぶ）。
+            // 12/11: 難破船の箱 1 つで 0.6〜0.9 秒・アドオンの野営地の箱で 2.6 秒、チャンクを読んだ tick が止まっていた
+            if crate::game::mobs::tables().loot_makes_map(path) {
+                continue;
+            }
             if let (Some(x), Some(y), Some(z)) = (c.int("x"), c.int("y"), c.int("z")) {
+                let t = std::time::Instant::now();
                 unpack_at(shared, [x as i32, y as i32, z as i32]);
+                if t.elapsed().as_millis() >= 20 {
+                    eprintln!("宝の表: 中身にするのが重い {} ms（{} [{x}, {y}, {z}]）", t.elapsed().as_millis(), c.str("LootTable").unwrap_or("?"));
+                }
             }
         }
     }

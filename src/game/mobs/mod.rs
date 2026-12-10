@@ -361,6 +361,8 @@ pub struct Mobs {
     pub bursts: Vec<effect_fx::Burst>,
     /// 記録を読み込んだチャンク（次元, x, z）
     loaded: HashSet<(i32, i32, i32)>,
+    /// 読み込みが 1 回で終わらなかった（次の tick に続きをやる）
+    load_more: bool,
     /// プレイヤーの近く（tick-distance の中）のチャンク。人のいるチャンクが変わったときだけ作り直す
     near_set: crate::game::redstone::kind::Set<(i32, i32, i32)>,
     near_key: Vec<(i32, i32, i32)>,
@@ -412,7 +414,7 @@ pub struct Mobs {
 
 impl Default for Mobs {
     fn default() -> Self {
-        Self { list: Default::default(), arrows: HashMap::new(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: HashSet::new(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None }
+        Self { load_more: false, list: Default::default(), arrows: HashMap::new(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: HashSet::new(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None }
     }
 }
 
@@ -1514,9 +1516,13 @@ impl Mobs {
     /// そのチャンクの記録を読み、モブを出す。読めないもの・知らないもの（落ちている物など）はそのまま残す。
     fn load_chunk(&mut self, shared: &Shared, cx: i32, cz: i32) {
         // BDS のワールドにある絵画・結び目（globals の actorprefix。0x32 が無いチャンクにもある）
+        let t0 = std::time::Instant::now();
         let bds = hanging::Bds::take(self, shared, cx, cz);
+        let t1 = std::time::Instant::now();
         // 入れ物の宝の表を中身にする（ホッパー・比較器・発射装置が読む前に）
         crate::game::loot::unpack_chunk(shared, cx, cz);
+        LOAD_US[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        LOAD_US[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         let Some(w) = shared.world() else { return };
         let raw = w.raw_record(cx, cz, TAG_ENTITY, &shared.blocks, shared.fallback_block);
         if raw.is_none() && bds.is_empty() {
@@ -1582,8 +1588,13 @@ impl Mobs {
         let Some(w) = shared.world() else { return };
         let d = crate::game::dim::current();
         let ids: Vec<u64> = self.list.values().filter(|m| m.chunk() == (cx, cz) && m.dim == d && !m.boss).map(|m| m.rid).collect();
-        let mut keep: Vec<Compound> = w
-            .raw_record(cx, cz, TAG_ENTITY, &shared.blocks, shared.fallback_block)
+        let old = w.raw_record(cx, cz, TAG_ENTITY, &shared.blocks, shared.fallback_block);
+        // モブがいなくて記録も無いチャンクは書かない（12/11: 何もいないチャンクにも空の記録を書いていて、
+        // 8 人が一度に離れると 648 チャンクぶんで 2.8 秒止まった）
+        if ids.is_empty() && old.as_ref().is_none_or(|r| r.is_empty()) {
+            return;
+        }
+        let mut keep: Vec<Compound> = old
             .map(|r| crate::world::source::read_block_entities(&r))
             .unwrap_or_default()
             .into_iter()
@@ -2543,19 +2554,39 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     }
     // 読み込み・手放し（1 秒に 1 回）
     let t_load = std::time::Instant::now();
-    if now % 20 == 1 && shared.world().is_some() {
-        for &(d, px, pz) in &player_chunks {
-            let _dim = crate::game::dim::enter(d);
-            for cx in px - tick_dist..=px + tick_dist {
-                for cz in pz - tick_dist..=pz + tick_dist {
-                    // まだ無いチャンク（地形生成の途中）は、できてから読む（先に読むと生成で入れたモブが出ない）
-                    if !m.loaded.contains(&(d, cx, cz)) && chunk_ready(shared, cx, cz) {
-                        m.loaded.insert((d, cx, cz));
-                        m.load_chunk(shared, cx, cz);
+    // どこで時間を使ったか（人の近く・ティック領域・手放しまでの通算 ms）
+    let mut lap = [0u128; 3];
+    // 読み込みは 1 回に LOAD_BUDGET まで。残りは次の tick に続ける（12/11: 8 人が新しい場所へ着いた tick に
+    // 648 チャンクを一度に読んで 2.6 秒止まった。1 チャンク 4 ms ほど = 入れ物の宝の表・エンティティの記録を読む）
+    const LOAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+    if (now % 20 == 1 || m.load_more) && shared.world().is_some() {
+        m.load_more = false;
+        'first: for r in 0..=tick_dist {
+            for &(d, px, pz) in &player_chunks {
+                let _dim = crate::game::dim::enter(d);
+                for cx in px - r..=px + r {
+                    for cz in pz - r..=pz + r {
+                        if (cx - px).abs().max((cz - pz).abs()) != r {
+                            continue;
+                        }
+                        // まだ無いチャンク（地形生成の途中）は、できてから読む（先に読むと生成で入れたモブが出ない）
+                        if m.loaded.contains(&(d, cx, cz)) {
+                            continue;
+                        }
+                        // 調べるだけでも時間がかかることがある（ワールドのロック待ち・リージョンを読む）ので、先に持ち時間を見る
+                        if t_load.elapsed() >= LOAD_BUDGET {
+                            m.load_more = true;
+                            break 'first;
+                        }
+                        if chunk_ready(shared, cx, cz) {
+                            m.loaded.insert((d, cx, cz));
+                            m.load_chunk(shared, cx, cz);
+                        }
                     }
                 }
             }
         }
+        lap[0] = t_load.elapsed().as_millis();
         for d in crate::game::dim::all() {
             if d > 0 && shared.world_in(d).is_none() {
                 continue;
@@ -2569,12 +2600,19 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 }
             }
         }
+        lap[1] = t_load.elapsed().as_millis();
         let far: Vec<(i32, i32, i32)> = m.loaded.iter().copied().filter(|&(d, x, z)| !near(d, (x, z), keep_dist)).collect();
         for (d, x, z) in far {
+            // 手放しも同じ持ち時間の中で（残りは次の tick）
+            if t_load.elapsed() >= LOAD_BUDGET * 2 {
+                m.load_more = true;
+                break;
+            }
             m.loaded.remove(&(d, x, z));
             let _dim = crate::game::dim::enter(d);
             m.store_chunk(shared, x, z, true, out);
         }
+        lap[2] = t_load.elapsed().as_millis();
         // 奈落の下（コマンドで y=-1000 などへ飛ばされたもの。止まっていても消す）
         let void: Vec<u64> = m.list.values().filter(|x| x.pos[1] < -128.0 && !x.boss).map(|x| x.rid).collect();
         for rid in void {
@@ -2597,8 +2635,19 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             }
         }
     }
-    if t_load.elapsed().as_millis() >= 10 {
-        eprintln!("モブ: 読み込み・手放しが重い {} ms（読み込み済み {} チャンク）", t_load.elapsed().as_millis(), m.loaded.len());
+    if t_load.elapsed().as_millis() >= 25 {
+        let us = |i: usize| LOAD_US[i].swap(0, std::sync::atomic::Ordering::Relaxed) / 1000;
+        eprintln!(
+            "モブ: 読み込み・手放しが重い {} ms（読み込み済み {} チャンク・通算 人の近く {}・ティック領域 {}・手放し {}・前回からの内訳 絵画など {}・宝の表 {}・あるかの調べ {} ms）",
+            t_load.elapsed().as_millis(),
+            m.loaded.len(),
+            lap[0],
+            lap[1],
+            lap[2],
+            us(0),
+            us(1),
+            us(2)
+        );
     }
     // 1 分ごとに記録へ書く（プレイヤーの保存と同じ区切り。止めたときも main から save_all）。
     // 12/8: 5 分では、落ちたときに飼い慣らし・取引・名づけが最大 5 分ぶん戻っていた
@@ -4027,8 +4076,23 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
 }
 
 /// チャンクがワールドにあるか（地形生成がまだなら false）。ワールドが無ければ true（読むものも無い）
+struct UsGuard(std::time::Instant);
+impl Drop for UsGuard {
+    fn drop(&mut self) {
+        LOAD_US[2].fetch_add(self.0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+fn scopeguard_us(t: std::time::Instant) -> UsGuard {
+    UsGuard(t)
+}
+
+/// 読み込みの内訳（マイクロ秒の合計。重かったときに記録へ出して 0 に戻す）: BDS の絵画など・宝の表・チャンクがあるかの調べ
+static LOAD_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 fn chunk_ready(shared: &Shared, cx: i32, cz: i32) -> bool {
     let Some(w) = shared.world() else { return true };
+    let t = std::time::Instant::now();
+    let _g = scopeguard_us(t);
     w.has_chunk(crate::world::bedrock::ChunkPos { x: cx, z: cz, dim: crate::game::dim::current() }, &shared.blocks, shared.fallback_block)
 }
 

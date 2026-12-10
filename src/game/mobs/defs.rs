@@ -943,6 +943,24 @@ impl MobTables {
         self.loot.contains_key(path)
     }
 
+    /// その表（中で呼ぶ表も）に、宝の地図（exploration_map）を作る項目があるか。
+    /// 地図は行き先の構造物を探すので重い（1 つ 0.6〜2.6 秒）。チャンクを読んだときには開けず、入れ物を開けたときに作る
+    pub fn loot_makes_map(&self, path: &str) -> bool {
+        fn pools(t: &MobTables, ps: &[Pool], depth: u8) -> bool {
+            ps.iter().any(|p| {
+                p.entries.iter().any(|e| {
+                    pools(t, &e.sub, depth)
+                        || match &e.kind {
+                            Kind::Item(_, f) => f.iter().any(|x| matches!(x, Func::ExploreMap(_))),
+                            Kind::Table(n) => depth < 4 && t.loot.get(n.as_str()).is_some_and(|l| pools(t, &l.pools, depth + 1)),
+                            Kind::Empty => false,
+                        }
+                })
+            })
+        }
+        self.loot.get(path).is_some_and(|l| pools(self, &l.pools, 0))
+    }
+
     /// ドロップ表を振る。
     pub fn roll(&self, path: &str, ctx: &LootCtx, t: &Tables, rng: &mut Rng) -> Vec<Stack> {
         let mut out = vec![];
