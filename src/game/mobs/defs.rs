@@ -858,6 +858,14 @@ impl MobTables {
             bp_loot!("loot_tables/chests/trial_chambers/reward_ominous_common.json"),
             bp_loot!("loot_tables/chests/trial_chambers/reward_ominous_rare.json"),
             bp_loot!("loot_tables/chests/trial_chambers/reward_ominous_unique.json"),
+            // ブラシではく怪しげな砂・砂利の中身（blocks/brush.rs）
+            bp_loot!("loot_tables/entities/desert_pyramid_brushable_block.json"),
+            bp_loot!("loot_tables/entities/desert_well_brushable_block.json"),
+            bp_loot!("loot_tables/entities/cold_ocean_ruins_brushable_block.json"),
+            bp_loot!("loot_tables/entities/warm_ocean_ruins_brushable_block.json"),
+            bp_loot!("loot_tables/entities/trail_ruins_brushable_block_common.json"),
+            bp_loot!("loot_tables/entities/trail_ruins_brushable_block_rare.json"),
+            bp_loot!("loot_tables/entities/empty_brushable_block.json"),
         ] {
             if !loot.contains_key(path) {
                 if let Ok(j) = serde_json::from_str::<Value>(text) {

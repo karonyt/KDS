@@ -277,7 +277,7 @@ pub fn block_for_item(shared: &Shared, item_name: &str, block_rid: u32) -> Optio
     by(n)
 }
 
-fn is_door(n: &str) -> bool {
+pub(super) fn is_door(n: &str) -> bool {
     n.ends_with("_door") || n == "wooden_door"
 }
 
@@ -422,8 +422,8 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
         }
         out.ignore_bbox = true;
         return Some(out);
-    } else if has("upper_block_bit") {
-        // 2 マスの草花（ヒマワリ・ライラック・背の高い草など）
+    } else if has("upper_block_bit") && n != "pale_moss_carpet" {
+        // 2 マスの草花（ヒマワリ・ライラック・背の高い草など）。ペールモスのカーペットは状態を持つだけで 1 段（BDS 1.26.70.3）
         let up = side(pos, 1);
         if !c.replaceable(up) {
             return None;
@@ -541,7 +541,15 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
         rid = c.set(rid, &[("persistent_bit", V::B(true))]);
     } else if has("minecraft:cardinal_direction") {
         // アドオンの独自ブロック（placement_direction）は、プレイヤーの向いている方そのもの（BDS・クライアントの予測と同じ）
-        let d = if n.contains(':') { dir } else if n.contains("anvil") { dir.left() } else { dir.opposite() };
+        // 焚き火は置いた人の向きそのまま（BDS 1.26.70.3: 南を向いて置くと south）
+        // 調律されたスカルクセンサーは置いた人の方を向く（BDS 1.26.70.3: 北を向いて置くと south）
+        let d = if n.contains(':') || n.ends_with("campfire") || n == "calibrated_sculk_sensor" {
+            dir
+        } else if n.contains("anvil") {
+            dir.left()
+        } else {
+            dir.opposite()
+        };
         rid = c.set(rid, &[("minecraft:cardinal_direction", V::S(d.name()))]);
     } else if n == "cocoa" {
         // カカオ: ジャングルの原木・木（皮をはいだ物も）の横だけ（BDS 1.26.70.3: オークは不可・上の面は不可）
@@ -597,6 +605,8 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             let mut be = Compound::new();
             be.insert("id", Value::String("Skull".into()));
             be.insert("SkullType", Value::Byte(-1));
+            be.insert("DoingAnimation", Value::Byte(0));
+            be.insert("MouthTickCount", Value::Int(0));
             let rot = if face == 1 { orientation(u.yaw) as f32 * 22.5 } else { 0.0 };
             be.insert("Rotation", Value::Float(rot));
             out.bes.push((pos, be));
@@ -653,13 +663,13 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             };
             rid = c.set(rid, &[("multi_face_direction_bits", V::I(bit))]);
         } else {
-            // 南 1・西 2・北 4・東 8（上下の面に当てたときは付く面なし）
+            // 南 1・西 2・北 4・東 8。上下の面に当てたときは置けない（BDS 1.26.70.3: 石の床の上には置けない）
             let bit = match to {
                 3 => 1,
                 4 => 2,
                 2 => 4,
                 5 => 8,
-                _ => 0,
+                _ => return None,
             };
             rid = c.set(rid, &[("vine_direction_bits", V::I(bit))]);
         }
@@ -751,6 +761,32 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             }
         }
     }
+    // 糸は置いたときから suspended_bit=1・シーピクルスは水の中でなければ dead_bit=1（BDS 1.26.70.3）
+    if n == "trip_wire" {
+        rid = c.set(rid, &[("suspended_bit", V::B(true))]);
+    }
+    if n == "sea_pickle" {
+        rid = c.set(rid, &[("dead_bit", V::B(!matches!(c.name(c.get(pos)), "water" | "flowing_water")))]);
+    }
+    // トリップワイヤーフックは横の面だけ（BDS 1.26.70.3: 床の上には置けない）
+    if n == "tripwire_hook" && face < 2 {
+        return None;
+    }
+    // 昆布・海草は水の中にしか置けない（BDS 1.26.70.3: 空中の石の上には置けない）
+    if matches!(n.as_str(), "kelp" | "seagrass") && !matches!(c.name(c.get(pos)), "water" | "flowing_water") {
+        return None;
+    }
+    // サンゴの扇: 向きは置いた人の向きの軸（南北 = 1）。水に触れていなければ、置いたときから死んだサンゴ（BDS 1.26.70.3）
+    let mut rid = rid;
+    if n.ends_with("_coral_fan") && has("coral_fan_direction") {
+        rid = c.set(rid, &[("coral_fan_direction", V::I(matches!(dir, Dir::N | Dir::S) as i32))]);
+        let wet = |q: [i32; 3]| matches!(c.name(c.get(q)), "water" | "flowing_water");
+        if !n.starts_with("dead_") && !wet(pos) && !(0u8..6).any(|f| wet(side(pos, f))) {
+            if let Some(dead) = c.of(&format!("dead_{n}"), &[("coral_fan_direction", V::I(matches!(dir, Dir::N | Dir::S) as i32))]) {
+                rid = dead;
+            }
+        }
+    }
     if !can_stay(c, pos, rid) {
         return None;
     }
@@ -770,6 +806,7 @@ fn new_sign() -> Compound {
         t.insert("PersistFormatting", Value::Byte(1));
         t.insert("Text", Value::String(String::new()));
         t.insert("TextOwner", Value::String(String::new()));
+        t.insert("FilteredText", Value::String(String::new()));
         t
     };
     let mut c = Compound::new();
@@ -778,6 +815,166 @@ fn new_sign() -> Compound {
     c.insert("FrontText", Value::Compound(side()));
     c.insert("BackText", Value::Compound(side()));
     c
+}
+
+/// 置いたときにクライアントへ送る、保存したブロックエンティティの姿（BDS 1.26.70.3 を型つきで測った。tools/use-cmp/place.py）。
+/// None は送らない（かまど・醸造台・ディスペンサー・ドロッパー・ホッパー）。false は x・y・z を付けない（クラフター）。
+/// チェスト・樽は id だけ。看板は置いた人の番号（LockedForEditingBy）が付く。旗の空の模様は付けない。
+pub(super) fn shown_on_place(be: &Compound, placer: i64) -> Option<(Compound, bool)> {
+    let id = be.str("id").unwrap_or("");
+    let mut c = Compound::new();
+    c.insert("BlockEntityVersion", Value::Int(0));
+    match id {
+        "Furnace" | "BlastFurnace" | "Smoker" | "BrewingStand" | "Dispenser" | "Dropper" | "Hopper" => return None,
+        "Chest" | "Barrel" => {
+            // 中身つきで置いた物（シュルカーボックスのような NBT つき）は、そのまま送る
+            if matches!(be.get("Items"), Some(Value::List(_, l)) if !l.is_empty()) {
+                return Some((be.clone(), true));
+            }
+            c.insert("id", Value::String(id.into()));
+        }
+        "Crafter" => {
+            let mut c = Compound::new();
+            c.insert("crafting_ticks_remaining", Value::Int(0));
+            c.insert("disabled_slots", Value::Short(0));
+            return Some((c, false));
+        }
+        "Sign" | "HangingSign" => {
+            let mut b = be.clone();
+            b.insert("BlockEntityVersion", Value::Int(0));
+            b.insert("LockedForEditingBy", Value::Long(placer));
+            return Some((b, true));
+        }
+        "Banner" => {
+            let mut b = be.clone();
+            if matches!(b.get("Patterns"), Some(Value::List(_, l)) if l.is_empty()) {
+                b.0.retain(|(k, _)| k != "Patterns");
+            }
+            b.insert("BlockEntityVersion", Value::Int(0));
+            return Some((b, true));
+        }
+        _ => {
+            let mut b = be.clone();
+            if b.get("BlockEntityVersion").is_none() {
+                b.insert("BlockEntityVersion", Value::Int(0));
+            }
+            return Some((b, true));
+        }
+    }
+    Some((c, true))
+}
+
+/// 中身を保存せずに置くブロックで、BDS が置いたときに送るブロックエンティティ（BDS 1.26.70.3 を型つきで測った）。
+/// クライアントの見た目のための最初の姿で、KDS は保存しない（中身ができたときに、それぞれの処理が保存する）。
+pub(super) fn first_shown(n: &str) -> Vec<Compound> {
+    let base = |id: &str| {
+        let mut c = Compound::new();
+        c.insert("BlockEntityVersion", Value::Int(0));
+        c.insert("id", Value::String(id.into()));
+        c
+    };
+    let empty_item = || {
+        let mut i = Compound::new();
+        i.insert("Count", Value::Byte(0));
+        i.insert("Damage", Value::Short(0));
+        i.insert("Name", Value::String(String::new()));
+        i.insert("WasPickedUp", Value::Byte(0));
+        i
+    };
+    let mut c = match n {
+        n if n.ends_with("_shelf") => base("Shelf"),
+        "beacon" => {
+            let mut c = base("Beacon");
+            c.insert("primary", Value::Int(0));
+            c.insert("secondary", Value::Int(0));
+            c
+        }
+        "bell" => {
+            let mut c = base("Bell");
+            c.insert("Direction", Value::Int(255));
+            c.insert("Ringing", Value::Byte(0));
+            c.insert("Ticks", Value::Int(0));
+            c
+        }
+        "campfire" | "soul_campfire" => {
+            let mut c = base("Campfire");
+            for k in ["ItemTime1", "ItemTime2", "ItemTime3", "ItemTime4"] {
+                c.insert(k, Value::Int(0));
+            }
+            c
+        }
+        "cauldron" => {
+            let mut c = base("Cauldron");
+            c.insert("Items", Value::List(10, vec![]));
+            c.insert("PotionId", Value::Short(-1));
+            c.insert("PotionType", Value::Short(-1));
+            c
+        }
+        "chiseled_bookshelf" => base("ChiseledBookshelf"),
+        "conduit" => {
+            let mut c = base("Conduit");
+            c.insert("Active", Value::Byte(0));
+            c.insert("Target", Value::Long(-1));
+            c
+        }
+        "decorated_pot" => {
+            let mut c = base("DecoratedPot");
+            c.insert("animation", Value::Byte(0));
+            c.insert("item", Value::Compound(empty_item()));
+            c
+        }
+        "enchanting_table" => {
+            let mut c = base("EnchantTable");
+            c.insert("rott", Value::Float(0.0));
+            c
+        }
+        "ender_chest" => base("EnderChest"),
+        "flower_pot" => base("FlowerPot"),
+        "lectern" => base("Lectern"),
+        "lodestone" => base("Lodestone"),
+        "jukebox" => {
+            let mut c = base("Jukebox");
+            c.insert("FinishedRecording", Value::Byte(1));
+            c.insert("TicksPlaying", Value::Long(0));
+            c
+        }
+        "mob_spawner" => {
+            let mut c = base("MobSpawner");
+            c.insert("Delay", Value::Short(20));
+            c.insert("DisplayEntityHeight", Value::Float(1.8));
+            c.insert("DisplayEntityScale", Value::Float(1.0));
+            c.insert("DisplayEntityWidth", Value::Float(0.8));
+            c.insert("EntityIdentifier", Value::String(String::new()));
+            c.insert("MaxNearbyEntities", Value::Short(6));
+            c.insert("MaxSpawnDelay", Value::Short(800));
+            c.insert("MinSpawnDelay", Value::Short(200));
+            c.insert("RequiredPlayerRange", Value::Short(16));
+            c.insert("SpawnCount", Value::Short(4));
+            c.insert("SpawnRange", Value::Short(4));
+            c
+        }
+        "piston" | "sticky_piston" => {
+            let mut c = base("PistonArm");
+            c.insert("AttachedBlocks", Value::List(0, vec![]));
+            c.insert("BreakBlocks", Value::List(0, vec![]));
+            c.insert("LastProgress", Value::Float(0.0));
+            c.insert("NewState", Value::Byte(0));
+            c.insert("Progress", Value::Float(0.0));
+            c.insert("State", Value::Byte(0));
+            c.insert("Sticky", Value::Byte((n == "sticky_piston") as i8));
+            c.insert("isMovable", Value::Byte(1));
+            c
+        }
+        _ => return vec![],
+    };
+    if n == "jukebox" {
+        // BDS は 2 回送る（1 回めは FinishedRecording 0）
+        let mut first = c.clone();
+        first.insert("FinishedRecording", Value::Byte(0));
+        c.insert("FinishedRecording", Value::Byte(1));
+        return vec![first, c];
+    }
+    vec![c]
 }
 
 /// 置いたときに作るブロックエンティティ（チェスト・樽・かまど・シュルカーボックス）。
@@ -797,6 +994,10 @@ fn new_block_entity(_c: &Ctx, n: &str, _rid: u32, item_nbt: Option<&Compound>, f
     }
     if crate::game::structure_block::is_name(n) {
         return Some(crate::game::structure_block::default_nbt([0; 3]));
+    }
+    // 怪しげな砂・砂利は、空の表が付く（BDS 1.26.70.3。blocks/brush.rs）
+    if super::brush::is_brushable(n) {
+        return Some(super::brush::placed_be(n));
     }
     let id = super::entity::be_id(n)?;
     let mut be = Compound::new();
@@ -870,7 +1071,7 @@ fn is_plant(n: &str) -> bool {
             "dandelion" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "oxeye_daisy" | "cornflower" | "lily_of_the_valley" | "wither_rose" | "torchflower"
                 | "short_grass" | "fern" | "tall_grass" | "large_fern" | "sunflower" | "lilac" | "rose_bush" | "peony" | "pitcher_plant" | "dead_bush"
                 | "pink_petals" | "wildflowers" | "sweet_berry_bush" | "open_eyeblossom" | "closed_eyeblossom" | "short_dry_grass" | "tall_dry_grass" | "bush"
-                | "firefly_bush" | "azalea" | "flowering_azalea"
+                | "firefly_bush" | "azalea" | "flowering_azalea" | "deadbush" | "golden_dandelion"
         )
 }
 
@@ -1002,6 +1203,22 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
         let b = c.name(c.get(below));
         return b == "cactus" || b == "sand" || b == "red_sand";
     }
+    // 胞子の花は天井・スイレンの葉は水の上・小さなドリップリーフは粘土か苔の上（水の中なら土でもよい）
+    // （BDS 1.26.70.3: どれも石の床の上には置けない。細かい決まりは Java 26.4 から）
+    if n == "spore_blossom" {
+        return c.solid(side(p, 1), 0);
+    }
+    if n == "waterlily" {
+        return matches!(c.name(c.get(below)), "water" | "flowing_water" | "ice" | "frosted_ice");
+    }
+    if n == "small_dripleaf_block" {
+        if c.i(rid, "upper_block_bit") == Some(1) {
+            return c.name(c.get(below)) == "small_dripleaf_block";
+        }
+        let b = c.name(c.get(below));
+        let wet = matches!(c.name(c.get(p)), "water" | "flowing_water" | "small_dripleaf_block");
+        return matches!(b, "clay" | "moss_block" | "pale_moss_block") || (wet && SOIL.contains(&b));
+    }
     if n == "nether_wart" {
         return c.name(c.get(below)) == "soul_sand";
     }
@@ -1021,7 +1238,31 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     }
     if is_plant(n) {
         let b = c.name(c.get(below));
-        return SOIL.contains(&b) || (n == "dead_bush" && (b.contains("sand") || b.contains("terracotta")));
+        return SOIL.contains(&b) || (matches!(n, "dead_bush" | "deadbush") && (b.contains("sand") || b.contains("terracotta")));
+    }
+    // 以下は 12/10 に全アイテムを石の上に置いて BDS 1.26.70.3 と比べて足した（BDS は石の上に置けない）
+    // ネザーのキノコ・根・芽: ナイリウム・ソウルソイル・土の仲間
+    if matches!(n, "crimson_fungus" | "warped_fungus" | "crimson_roots" | "warped_roots" | "nether_sprouts") {
+        let b = c.name(c.get(below));
+        return SOIL.contains(&b) || b.ends_with("_nylium") || b == "soul_soil";
+    }
+    // 大きなドリップリーフ: 同じ物の上か、粘土・土の仲間
+    if n == "big_dripleaf" {
+        let b = c.name(c.get(below));
+        return b == "big_dripleaf" || b == "clay" || SOIL.contains(&b);
+    }
+    // コーラス: 花はエンドストーンか茎の上、茎はそれに加えて横に茎
+    if n == "chorus_flower" || n == "chorus_plant" {
+        let b = c.name(c.get(below));
+        return b == "end_stone" || b == "chorus_plant" || (n == "chorus_plant" && [2u8, 3, 4, 5].iter().any(|&f| c.name(c.get(side(p, f))) == "chorus_plant"));
+    }
+    // 垂れ根: 上に固い面
+    if n == "hanging_roots" {
+        return c.solid(side(p, 1), 0);
+    }
+    // カエルの卵: 水の上だけ
+    if n == "frog_spawn" {
+        return matches!(c.name(c.get(below)), "water" | "flowing_water");
     }
     if n.ends_with("_mushroom") && !n.contains("block") {
         return c.solid(below, 1);

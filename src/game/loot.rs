@@ -143,6 +143,10 @@ pub fn unpack_at(shared: &Shared, p: [i32; 3]) -> bool {
 
 /// ブロックエンティティ・トロッコの記録の LootTable を Items にする（変えたら true）
 pub fn unpack_compound(shared: &Shared, be: &mut Compound, p: [i32; 3]) -> bool {
+    // 怪しげな砂・砂利の表は、ブラシではいたときに 1 つだけ引く（blocks/brush.rs）。ここでは開けない
+    if be.str("id") == Some("BrushableBlock") {
+        return false;
+    }
     let Some(path) = be.str("LootTable").map(String::from) else { return false };
     let seed = be.int("LootTableSeed").unwrap_or(0);
     let size = match be.str("id") {

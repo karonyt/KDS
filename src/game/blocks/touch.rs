@@ -160,6 +160,10 @@ fn empty_item() -> Compound {
 pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], face: u8, click: [f32; 3], rid: u32, held: Option<&Stack>, slot: Option<u8>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) -> bool {
     let shared = c.shared;
     let n = c.name(rid);
+    // ブラシ（怪しげな砂・砂利をはく。brush.rs）
+    if let Some(h) = held.filter(|h| shared.tables.name(h.id) == "minecraft:brush") {
+        return super::brush::use_on(c, sessions, id, p, face, rid, h, slot, out, ents, rng);
+    }
     if !(matches!(n, "cake" | "sweet_berry_bush" | "composter" | "decorated_pot" | "chiseled_bookshelf" | "dragon_egg" | "cave_vines_head_with_berries" | "cave_vines_body_with_berries" | "lodestone" | "candle" | "campfire" | "soul_campfire") || n.ends_with("candle_cake") || n.ends_with("_candle") || n.ends_with("_shelf")) {
         return false;
     }

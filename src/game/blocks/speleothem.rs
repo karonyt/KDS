@@ -12,7 +12,8 @@
 use super::*;
 
 pub fn is(n: &str) -> bool {
-    matches!(n, "pointed_dripstone" | "icicle")
+    // 硫黄のとげ（sulfur_spike）も同じ状態を持ち、同じ置き方（BDS 1.26.70.3: 床の上に置くと hanging=0）
+    matches!(n, "pointed_dripstone" | "icicle" | "sulfur_spike")
 }
 
 fn hanging(c: &Ctx, rid: u32) -> bool {

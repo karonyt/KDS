@@ -797,6 +797,7 @@ fn main() -> std::io::Result<()> {
             karo_server::game::redstone::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
             karo_server::game::blocks::hopper::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
             karo_server::game::blocks::brittle::tick(&mut sessions, &shared, &mut outbox, &ents, t);
+            karo_server::game::blocks::brush::tick(&mut sessions, &shared, &mut outbox, t);
             karo_server::game::lodestone::tick(&sessions, &shared, &mut outbox, t);
             karo_server::game::beacon::tick(&mut sessions, &shared, t);
             karo_server::game::maps::tick(&mut sessions, &shared, &mut outbox, t);
