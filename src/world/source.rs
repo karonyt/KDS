@@ -568,6 +568,44 @@ impl KwfWorld {
     /// 地形生成（src/worldgen）で作ったチャンクを入れる。地形の無い BDS の記録だけのチャンク（ungenerated）は上書きする。保存済み・変えたチャンクがある所には入れない（false）。
     /// subs は (サブチャンクの y, x<<8|z<<4|y の 4096 個のハッシュ, 2 層目（水）があればその 4096 個)、data3d は Data3D の中身。
     pub fn install_generated(&self, pos: ChunkPos, subs: Vec<(i8, Vec<u32>, Option<Vec<u32>>)>, data3d: Vec<u8>, blocks: &Blocks, fallback: u32) -> bool {
+        // 重い所（ブロックの番号をパレットに詰める）はロックの外でやる。12/11: 全部をロックの中でやっていて、
+        // 地形作りのスレッドが 7 本動くと、ゲームの tick が has_chunk の 1 回ごとに数 ms 待たされていた
+        // （8 人が新しい場所へ着いた tick が 3 秒止まった）
+        let mut uniq: Vec<u32> = vec![];
+        let mut seen: HashMap<u32, ()> = HashMap::new();
+        // (y, 層ごとの (bits<<1, 詰めた番号, パレット（ハッシュのまま）))
+        let mut packed: Vec<(i8, Vec<(u8, Vec<u32>, Vec<u32>)>)> = Vec::with_capacity(subs.len());
+        for (y, b, w) in subs {
+            let mut layers = vec![];
+            for l in std::iter::once(b).chain(w) {
+                let mut pal: Vec<u32> = vec![];
+                let mut at: HashMap<u32, u16> = HashMap::new();
+                let mut last = (u32::MAX, 0u16, false);
+                let idx: Vec<u16> = l
+                    .iter()
+                    .map(|&h| {
+                        if last.2 && last.0 == h {
+                            return last.1;
+                        }
+                        let i = *at.entry(h).or_insert_with(|| {
+                            pal.push(h);
+                            (pal.len() - 1) as u16
+                        });
+                        last = (h, i, true);
+                        i
+                    })
+                    .collect();
+                for &h in &pal {
+                    if seen.insert(h, ()).is_none() {
+                        uniq.push(h);
+                    }
+                }
+                let bits = bits_for(pal.len());
+                let words = pack(bits, &idx);
+                layers.push((bits << 1, words, pal));
+            }
+            packed.push((y, layers));
+        }
         let mut g = self.inner.lock().unwrap();
         let inner = &mut *g;
         if inner.edited.contains_key(&pos) || inner.cache.contains_key(&pos) {
@@ -586,15 +624,6 @@ impl KwfWorld {
                 inner.regions.insert(key, Some(OpenRegion { region, rids: std::sync::Arc::new(vec![]), random: Default::default() }));
             }
             Err(_) => return false,
-        }
-        let mut uniq: Vec<u32> = vec![];
-        let mut seen = std::collections::HashSet::new();
-        for (_, b, w) in &subs {
-            for &h in b.iter().chain(w.iter().flatten()) {
-                if seen.insert(h) {
-                    uniq.push(h);
-                }
-            }
         }
         let nbts: Vec<(u32, Vec<u8>)> = uniq.iter().filter_map(|&b| inner.by_hash.get(&b).map(|n| (b, n.clone()))).collect();
         if nbts.len() != uniq.len() {
@@ -617,27 +646,9 @@ impl KwfWorld {
                 kwf::Entry { tag: 0x36, sub: None, payload: Payload::Raw(2i32.to_le_bytes().to_vec()) },
             ],
         };
-        for (y, b, w) in subs {
-            let mut layers = vec![];
-            for l in std::iter::once(b).chain(w) {
-                let mut pal: Vec<u32> = vec![];
-                let idx: Vec<u16> = l
-                    .iter()
-                    .map(|h| {
-                        let st = st_of[h];
-                        match pal.iter().position(|&x| x == st) {
-                            Some(i) => i as u16,
-                            None => {
-                                pal.push(st);
-                                (pal.len() - 1) as u16
-                            }
-                        }
-                    })
-                    .collect();
-                let bits = bits_for(pal.len());
-                let words = pack(bits, &idx);
-                layers.push((bits << 1, words, pal));
-            }
+        for (y, layers) in packed {
+            // パレットをハッシュ → リージョンの状態の番号に（小さい）
+            let layers = layers.into_iter().map(|(bits, words, pal)| (bits, words, pal.into_iter().map(|h| st_of[&h]).collect())).collect();
             c.entries.push(kwf::Entry { tag: bedrock::TAG_SUBCHUNK, sub: Some(y), payload: Payload::Sub { version: 9, y: Some(y), layers } });
         }
         inner.edited.insert(pos, c);
