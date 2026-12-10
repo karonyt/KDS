@@ -188,6 +188,16 @@ fn plate_kind(n: &str) -> Option<Plate> {
     })
 }
 
+/// ピストンで押す・引くとどうなるかの実測（BDS 1.26.70.3）
+fn measured_move(n: &str) -> Option<&'static str> {
+    static T: std::sync::OnceLock<HashMap<&'static str, &'static str>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        include_str!("../../../data/vanilla/1.26.66/piston_move.tsv").lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('\t')).collect()
+    })
+    .get(n)
+    .copied()
+}
+
 /// 押せないブロック（統合版）
 fn immovable(n: &str) -> bool {
     matches!(
@@ -413,6 +423,14 @@ impl Table {
             if n == "bed" || n.ends_with("_bed") {
                 f &= !BREAKS;
                 f |= IMMOVABLE;
+            }
+            // BDS 1.26.70.3 で 1 つずつ測った表（piston_move.tsv。上の決まりより先。水の入った物・測れなかった物は表に無い）
+            match measured_move(n) {
+                Some("move") => f &= !(BREAKS | IMMOVABLE | NO_PULL),
+                Some("break") => f = (f & !(IMMOVABLE | NO_PULL)) | BREAKS,
+                Some("fixed") => f = (f & !(BREAKS | NO_PULL)) | IMMOVABLE,
+                Some("nopull") => f = (f & !(BREAKS | IMMOVABLE)) | NO_PULL,
+                _ => {}
             }
             if n == "slime" {
                 f |= SLIME;

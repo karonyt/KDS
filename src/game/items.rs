@@ -641,6 +641,19 @@ impl Tables {
         out
     }
 
+    /// ピストンが壊したときの落とす物: 道具が要るブロックでも落とす（BDS 1.26.70.3: 銅のドア・ドラゴンの卵・枯れ木・クモの巣が落ちた。
+    /// 12/10 までは素手で掘ったのと同じで、道具の要る物は何も落とさなかった）
+    pub fn drops_pushed(&self, hash: u32, rng: &mut Rng) -> Vec<Stack> {
+        let Some(p) = self.blocks.get(&hash) else { return vec![] };
+        if let Some(out) = self.fixed_drops(hash, None, false, false, rng) {
+            return out;
+        }
+        match p.drops[0] {
+            Some(idx) => self.pick_drops(idx, rng),
+            None => vec![],
+        }
+    }
+
     pub fn drops_for(&self, hash: u32, held: Option<&Stack>, rng: &mut Rng) -> (Vec<Stack>, i32) {
         let Some(p) = self.blocks.get(&hash) else { return (vec![], 0) };
         let tool = held.and_then(|h| self.info(h.id)).and_then(|i| i.tool.clone());
