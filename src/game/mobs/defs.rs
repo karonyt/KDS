@@ -836,6 +836,8 @@ impl MobTables {
             bp_loot!("loot_tables/entities/magma_cube.json"),
             // 沼地のスケルトンを刈る（more.rs）
             bp_loot!("loot_tables/entities/bogged_shear.json"),
+            // ピグリンの物々交換（barter.rs）
+            bp_loot!("loot_tables/entities/piglin_barter.json"),
             bp_loot!("loot_tables/gameplay/fishing.json"),
             bp_loot!("loot_tables/gameplay/fishing/fish.json"),
             bp_loot!("loot_tables/gameplay/fishing/junk.json"),

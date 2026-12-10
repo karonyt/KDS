@@ -330,7 +330,8 @@ pub fn shear(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &
     let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
     let d = m.def();
     let Some(table) = d.shear.as_ref() else { return false };
-    if m.dead.is_some() || m.sheared || m.is_baby() {
+    // 銅のゴーレムは花を持っているときだけ切れる（more2.rs。BDS 1.26.70.3: 花が無ければ何も起きない）
+    if m.dead.is_some() || m.sheared || m.is_baby() || d.id == "minecraft:copper_golem" {
         return false;
     }
     m.sheared = true;
@@ -342,6 +343,33 @@ pub fn shear(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &
     for st in drops {
         let v = [(rng.f32() - 0.5) * 0.2, 0.3, (rng.f32() - 0.5) * 0.2];
         ents.spawn_item(shared, sessions, out, st, c, v, 10);
+    }
+    true
+}
+
+/// ムーシュルームの毛刈り: きのこを 5 つ落として牛になる（BDS 1.26.70.3: 出来事 2009・音 shear・きのこは 1 つずつ 5 個）。
+pub fn shear_mooshroom(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, rng: &mut Rng, target: u64) -> bool {
+    let Some(m) = ents.mobs.list.get(&target) else { return false };
+    if m.dead.is_some() || m.is_baby() || m.def().id != "minecraft:mooshroom" {
+        return false;
+    }
+    let Some(cow) = super::tables().find("minecraft:cow") else { return false };
+    let (pos, yaw, name, health, brown) = (m.pos, m.yaw, m.name.clone(), m.health, m.variant == 1);
+    let c = m.center();
+    send_to(out, &m.viewers, &pk::level_event(2009, [pos[0], pos[1] + 1.1, pos[2]], 16));
+    send_to(out, &m.viewers, &mob_sound("shear", c, "minecraft:mooshroom"));
+    if let Some(st) = stack_of(shared, if brown { "minecraft:brown_mushroom" } else { "minecraft:red_mushroom" }, 0) {
+        for _ in 0..5 {
+            let v = [(rng.f32() - 0.5) * 0.2, 0.2 + rng.f32() * 0.05, (rng.f32() - 0.5) * 0.25];
+            ents.spawn_item(shared, sessions, out, st.clone(), [pos[0], pos[1] + 1.125, pos[2]], v, 10);
+        }
+    }
+    ents.mobs.remove(shared, target, out);
+    let rid = ents.mobs.spawn_ex(shared, cow, pos, yaw, true, None);
+    if let Some(n) = ents.mobs.list.get_mut(&rid) {
+        n.name = name;
+        n.health = health.min(n.health);
+        n.persistent = true;
     }
     true
 }
@@ -373,6 +401,10 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         return false;
     };
     let item = shared.tables.name(h.id).to_string();
+    // 水入りバケツで魚・ウーパールーパー・オタマジャクシをすくう（bucket.rs）
+    if item == "minecraft:water_bucket" && super::bucket::catch(ents, sessions, shared, id, target, out) {
+        return true;
+    }
     let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
     if m.dead.is_some() {
         return false;
@@ -401,12 +433,14 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             }
             return true;
         }
-        if d.brain != defs::Brain::Animal || m.leash.is_some() || m.knot.is_some() {
+        // ボートにも付く（BDS 1.26.70.3: 乗らずにリードが付く）
+        if (d.brain != defs::Brain::Animal && d.vehicle != Some(defs::VehicleKind::Boat)) || m.leash.is_some() || m.knot.is_some() {
             return false;
         }
         m.leash = Some((id, player_uid as u64));
         m.persistent = true;
         m.meta_dirty = true;
+        send_to(out, &m.viewers, &mob_sound("lead.leash", c, ""));
         use_held(sessions, shared, id, None, out);
         return true;
     }
@@ -431,7 +465,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     }
     // ハサミ（羊の毛）
     if item == "minecraft:shears" {
-        if !shear(ents, sessions, shared, out, rng, target) {
+        if !shear_mooshroom(ents, sessions, shared, out, rng, target) && !shear(ents, sessions, shared, out, rng, target) {
             return false;
         }
         // ハサミの耐久
@@ -446,8 +480,9 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         return true;
     }
     // 乳しぼり（牛・ムーシュルーム・ヤギ）
-    if item == "minecraft:bucket" && h.meta == 0 && adult && (d.families.iter().any(|f| f == "cow") || d.id == "minecraft:goat") {
-        send_to(out, &m.viewers, &mob_sound("milk", c, &d.id));
+    // （BDS 1.26.70.3: ヤギの音は milk_suspiciously。ムーシュルームの仲間の名前は mushroomcow）
+    if item == "minecraft:bucket" && h.meta == 0 && adult && (d.families.iter().any(|f| f == "cow" || f == "mushroomcow") || d.id == "minecraft:goat") {
+        send_to(out, &m.viewers, &mob_sound(if d.id == "minecraft:goat" { "milk_suspiciously" } else { "milk" }, c, &d.id));
         if let Some(milk) = stack_of(shared, "minecraft:milk_bucket", 0) {
             use_held(sessions, shared, id, Some(milk), out);
         }
@@ -461,12 +496,20 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         }
         return true;
     }
+    // イルカに魚（BDS 1.26.70.3: 1 つ減って出来事 72）
+    if d.id == "minecraft:dolphin" && matches!(item.as_str(), "minecraft:cod" | "minecraft:salmon") {
+        send_to(out, &m.viewers, &pk::actor_event(target, 72, 0));
+        use_held(sessions, shared, id, None, out);
+        return true;
+    }
     // 染める（羊）
     if d.shear.is_some() {
         if let Some(col) = dye_colour(&item, h.meta) {
             if m.color != col {
                 m.color = col;
                 m.meta_dirty = true;
+                // BDS 1.26.70.3: 染めた音の出来事 1065（足元）
+                send_to(out, &m.viewers, &pk::level_event(1065, m.pos, 0));
                 use_held(sessions, shared, id, None, out);
                 return true;
             }
@@ -506,7 +549,8 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             if let Some((_, g)) = b.feed.iter().find(|(n, _)| *n == item) {
                 let cut = ((m.baby_ticks as f32) * g).ceil() as i32;
                 m.baby_ticks = (m.baby_ticks - cut).max(1);
-                send_to(out, &m.viewers, &pk::actor_event(target, 57, ((h.id as i32) << 16) | h.meta as i32));
+                // BDS 1.26.70.3: 子供に食べさせると出来事 60（育つ粒）だけ（大人の 21・57 は出ない）
+                send_to(out, &m.viewers, &pk::actor_event(target, 60, 0));
                 use_held(sessions, shared, id, None, out);
                 return true;
             }
@@ -528,7 +572,9 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             if super::dbg() {
                 eprintln!("モブ: {} {target} が恋をした", d.id);
             }
-            use_held(sessions, shared, id, None, out);
+            // ウーパールーパーに熱帯魚入りバケツ: 水入りバケツが残る
+            let into = if item.ends_with("_bucket") { stack_of(shared, "minecraft:water_bucket", 0) } else { None };
+            use_held(sessions, shared, id, into, out);
             return true;
         }
     }

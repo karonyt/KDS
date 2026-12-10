@@ -1060,6 +1060,13 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             mb.ai.x.t1 = mb.age + oxidize_ticks(&mut rng);
             mb.meta_dirty = true;
             send_to(out, &mb.viewers, &pk::animate(1, target, 0.0));
+            // 蝋を塗る・はがす・錆を削る粒（BDS 1.26.70.3: 塗ると出来事 2030。体の真ん中）
+            let code = match ev {
+                "wax_on" => 2030,
+                "wax_off" => 2031,
+                _ => 2032,
+            };
+            send_to(out, &mb.viewers, &pk::level_event(code, mb.center(), 0));
             let _ = sound;
             if ev == "wax_on" {
                 super::tame::use_one(sessions, id);

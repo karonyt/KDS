@@ -215,6 +215,8 @@ pub struct X {
     pub flee_from: Option<[f32; 3]>,
     pub flee_until: u64,
     pub flee_speed: f32,
+    /// ピグリンが金を眺め終わる時（age。0 = 眺めていない。barter.rs）
+    pub admire: u64,
     /// いろいろな時計（age）
     pub t1: u64,
     pub t2: u64,
@@ -793,6 +795,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
                 mb.equipment = Some(one);
                 mb.ai.x.owner = Some(id);
                 send_to(out, &mb.viewers, &crate::game::inventory::mob_equipment(mb.rid, &mb.equipment, 0, 0, &shared.tables));
+                send_to(out, &mb.viewers, &mob_sound("item_given", mb.center(), "minecraft:allay"));
                 let s = sessions.get_mut(&id).unwrap();
                 if s.game_mode != 1 {
                     let slot = s.inv.held_slot as usize;

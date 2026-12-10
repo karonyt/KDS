@@ -18,6 +18,8 @@ pub mod tnt;
 pub mod lightning;
 pub mod ai;
 pub mod defs;
+pub mod barter;
+pub mod bucket;
 pub mod life;
 pub mod path;
 pub mod physics;
@@ -490,6 +492,15 @@ impl Mob {
         }
         if self.saddled {
             f |= 1 << 8;
+            // 鞍を付けた乗り物の印（BDS 1.26.70.3）: 乗った人が動かす 44・馬の仲間は溜めて跳ぶ 45・ラクダとオウムガイは突進 46
+            if d.custom.is_none() && d.ride.as_ref().is_some_and(|r| r.control == defs::Control::Ground) {
+                f |= 1 << 44;
+                f |= if matches!(d.id.as_str(), "minecraft:camel" | "minecraft:camel_husk" | "minecraft:nautilus" | "minecraft:zombie_nautilus") { 1 << 46 } else { 1 << 45 };
+            }
+        }
+        // 初めから手なずけ済みの印が立つもの（minecraft:is_tamed）
+        if matches!(d.id.as_str(), "minecraft:camel" | "minecraft:happy_ghast") {
+            f |= 1 << 28;
         }
         // オタマジャクシも子供の印が付く（BDS。大きさは変えない = life.rs の scale）
         if self.is_baby() {
@@ -889,6 +900,8 @@ impl Mobs {
         // 湧いたときの子供（定義の確率。飼う動物・ゾンビの仲間・村人・新しいモブはそれぞれの所で決める）
         let baby0 = match (&d.baby, event) {
             (Some(b), Some(ev)) if generic_baby(d) && ev.ends_with("entity_spawned") && self.rng.f32() < d.baby_spawn => b.duration * 20,
+            // /summon … minecraft:entity_born は子供（BDS 1.26.70.3: 牛・羊で確かめた）
+            (Some(b), Some(ev)) if ev.ends_with(":entity_born") && d.custom.is_none() && d.special == newmob::Special::None && !more::zombie_family(&d.id) && d.professions.is_empty() => b.duration * 20,
             _ => 0,
         };
         let mut variant = if variant == 0 && vanilla { d.variant } else { variant };
@@ -1347,6 +1360,150 @@ fn float_list(c: &Compound, k: &str) -> Option<Vec<f32>> {
 }
 
 impl Mobs {
+    /// 保存してあった 1 体を出して、中身を戻す（チャンクの読み込み・魚入りバケツ。bucket.rs）。reuse_rid は呼ぶ側が決める。
+    pub(crate) fn restore_one(&mut self, shared: &Shared, def: usize, c: &Compound, p: [f32; 3]) -> u64 {
+        let rot = float_list(&c, "Rotation").unwrap_or_default();
+        let rid = self.spawn_ex(shared, def, [p[0], p[1], p[2]], rot.first().copied().unwrap_or(0.0), true, None);
+        self.reuse_rid = None;
+        let m = self.list.get_mut(&rid).unwrap();
+        m.bds_extra = bds_extra_of(&c);
+        custom::load(m, &c, &mut self.rng);
+        armor_stand::load(m, &c, &shared.tables);
+        gear::load(m, &c, &shared.tables);
+        if let Some(Value::List(_, attrs)) = c.get("Attributes") {
+            for a in attrs {
+                if let Value::Compound(a) = a {
+                    // BDS 1.26 は満タンのとき Current を書かない（Base = その個体の最大）。12/8 まで既定の体力に戻っていた
+                    let cur = |a: &Compound| match (a.get("Current"), a.get("Base")) {
+                        (Some(Value::Float(h)), _) | (None, Some(Value::Float(h))) => Some(*h),
+                        _ => None,
+                    };
+                    if a.str("Name") == Some("minecraft:health") {
+                        if let Some(h) = cur(a) {
+                            m.health = h.max(1.0);
+                        }
+                        // 個体ごとの最大（馬の仲間）: 保存した Max（無ければ Base）を範囲に収めて使う
+                        if let Some((lo, hi)) = m.def().health_range {
+                            let max = match (a.get("Max"), a.get("Base")) {
+                                (Some(Value::Float(x)), _) | (None, Some(Value::Float(x))) => *x,
+                                _ => m.max_health,
+                            };
+                            m.max_health = max.clamp(lo, hi);
+                            m.health = m.health.min(m.max_health);
+                        }
+                    }
+                    if a.str("Name") == Some("minecraft:horse.jump_strength") {
+                        if let Some(h) = cur(a) {
+                            m.jump_strength = h;
+                        }
+                    }
+                    // 個体ごとの速さ（馬）: Base（薬などの効き目を除いた値）
+                    if a.str("Name") == Some("minecraft:movement") {
+                        if let (Some((lo, hi)), Some(Value::Float(b))) = (m.def().speed_range, a.get("Base")) {
+                            m.move_speed = Some(b.clamp(lo, hi));
+                        }
+                    }
+                }
+            }
+        }
+        m.sheared = matches!(c.get("Sheared"), Some(Value::Byte(1)));
+        if let Some(Value::Byte(col)) = c.get("Color") {
+            m.color = *col as i32;
+        }
+        m.name = c.str("CustomName").map(String::from);
+        if let Some(Value::Short(f)) = c.get("Fire") {
+            m.fire_ticks = *f as i32;
+        }
+        m.effects = crate::game::effects::Effects::from_nbt(&c);
+        if c.int("IsBaby") == Some(1) {
+            let dur = m.def().baby.as_ref().map(|b| b.duration).unwrap_or(1200) * 20;
+            m.baby_ticks = c.int("Age").map(|a| (-a) as i32).filter(|&a| a > 0).unwrap_or(dur);
+        }
+        m.love = c.int("InLove").unwrap_or(0).max(0) as i32;
+        m.breed_cd = c.int("BreedCooldown").unwrap_or(0).max(0) as i32;
+        m.saddled = c.int("Saddled") == Some(1);
+        m.tamed = c.int("IsTamed") == Some(1);
+        m.owner = c.int("OwnerNew").filter(|&o| o != -1);
+        m.temper = c.int("Temper").unwrap_or(0) as i32;
+        m.knot_wait = c.int("LeasherID").filter(|&k| k != -1 && k != 0);
+        if let Some(v) = c.int("Variant") {
+            m.variant = v as i32;
+        }
+        if villager::has_mark(m.def()) {
+            m.mark = c.int("MarkVariant").unwrap_or(0) as i32;
+        } else if m.def().custom.is_none() {
+            // 馬・熱帯魚の模様と 2 つめの色（無ければ定義の値のまま）
+            if let Some(v) = c.int("MarkVariant") {
+                m.mark = v as i32;
+            }
+            if let Some(Value::Byte(v)) = c.get("Color2") {
+                m.color2 = *v as i32;
+            }
+        }
+        if slime::is_slime(m) {
+            slime::apply(m, false);
+        }
+        if let Some(o) = c.compound("Offers") {
+            let offers = trade::offers_from_nbt(o, &shared.tables);
+            if !offers.is_empty() {
+                m.trade = Some(Box::new(trade::TradeState { offers, exp: c.int("TradeExperience").unwrap_or(0) as i32, restocked: 0, need: custom_trade(m.def()).and_then(|t| tables().trades.get(&t.table)).map(|t| t.needs()).unwrap_or_default() }));
+            }
+        }
+        if let Some(Value::List(_, j)) = c.get("KaroJobSite") {
+            let v: Vec<i32> = j.iter().filter_map(|x| if let Value::Int(i) = x { Some(*i) } else { None }).collect();
+            if v.len() == 3 {
+                m.job_site = Some([v[0], v[1], v[2]]);
+            }
+        }
+        m.cured = c.int("KaroCured").unwrap_or(0).clamp(0, 255) as u8;
+        vlife::load(m, &c);
+        m.raid_id = c.int("KaroRaid").unwrap_or(0).max(0) as u32;
+        m.captain = c.int("KaroCaptain") == Some(1);
+        m.carried = c.int("KaroCarried").map(|b| b as u32).filter(|b| shared.blocks.by_hash(*b).is_some());
+        m.door_break = c.int("KaroBreakDoors").unwrap_or(0).clamp(0, 2) as u8;
+        if let Some(t) = c.int("KaroConvertIn").filter(|&t| t > 0) {
+            m.convert_at = m.age + t as u64;
+        }
+        m.chested = c.int("Chested") == Some(1);
+        if let Some(Value::List(_, items)) = c.get("ChestItems") {
+            if let Some(n) = ride::inventory_size(m) {
+                let mut inv = vec![None; n];
+                for it in items {
+                    if let Value::Compound(it) = it {
+                        if let Some((slot, st)) = crate::game::inventory::stack_from_nbt(it, &shared.tables) {
+                            if (slot as usize) < n {
+                                inv[slot as usize] = Some(st);
+                            }
+                        }
+                    }
+                }
+                m.inv = Some(inv);
+            }
+        }
+        if let Some(dc) = c.compound("KaroDecor") {
+            m.decor = crate::game::inventory::stack_from_nbt(dc, &shared.tables).map(|x| x.1);
+        }
+        // BDS の体の物（Armor の 5 番目）: 馬は持ち物の 1 番、ラマ・狼・ハッピーガストは decor
+        if let Some(b) = armor_stand::read_list(&c, "Armor", &shared.tables).get(4).cloned().flatten() {
+            if m.def().id == "minecraft:horse" {
+                if let Some(inv) = m.inv.as_mut().filter(|v| v.len() > 1 && v[1].is_none()) {
+                    inv[1] = Some(b);
+                }
+            } else if m.decor.is_none() && matches!(m.def().id.as_str(), "minecraft:llama" | "minecraft:trader_llama" | "minecraft:wolf" | "minecraft:happy_ghast") {
+                m.decor = Some(b);
+            }
+        }
+        ride::refresh_body(m, &shared.tables);
+        tame::load(m, &c);
+        if let Some(Value::List(_, tags)) = c.get("Tags") {
+            let t: Vec<String> = tags.iter().filter_map(|v| if let Value::String(s) = v { Some(s.clone()) } else { None }).collect();
+            if !t.is_empty() {
+                shared.ws.entity_tags.lock().unwrap().insert(rid, t);
+            }
+        }
+        rid
+    }
+
     /// そのチャンクの記録を読み、モブを出す。読めないもの・知らないもの（落ちている物など）はそのまま残す。
     fn load_chunk(&mut self, shared: &Shared, cx: i32, cz: i32) {
         // BDS のワールドにある絵画・結び目（globals の actorprefix。0x32 が無いチャンクにもある）
@@ -1401,145 +1558,7 @@ impl Mobs {
             if let Some(sk) = from_bds {
                 self.bds.taken_mob(sk);
             }
-            let rot = float_list(&c, "Rotation").unwrap_or_default();
-            let rid = self.spawn_ex(shared, def, [p[0], p[1], p[2]], rot.first().copied().unwrap_or(0.0), true, None);
-            self.reuse_rid = None;
-            let m = self.list.get_mut(&rid).unwrap();
-            m.bds_extra = bds_extra_of(&c);
-            custom::load(m, &c, &mut self.rng);
-            armor_stand::load(m, &c, &shared.tables);
-            gear::load(m, &c, &shared.tables);
-            if let Some(Value::List(_, attrs)) = c.get("Attributes") {
-                for a in attrs {
-                    if let Value::Compound(a) = a {
-                        // BDS 1.26 は満タンのとき Current を書かない（Base = その個体の最大）。12/8 まで既定の体力に戻っていた
-                        let cur = |a: &Compound| match (a.get("Current"), a.get("Base")) {
-                            (Some(Value::Float(h)), _) | (None, Some(Value::Float(h))) => Some(*h),
-                            _ => None,
-                        };
-                        if a.str("Name") == Some("minecraft:health") {
-                            if let Some(h) = cur(a) {
-                                m.health = h.max(1.0);
-                            }
-                            // 個体ごとの最大（馬の仲間）: 保存した Max（無ければ Base）を範囲に収めて使う
-                            if let Some((lo, hi)) = m.def().health_range {
-                                let max = match (a.get("Max"), a.get("Base")) {
-                                    (Some(Value::Float(x)), _) | (None, Some(Value::Float(x))) => *x,
-                                    _ => m.max_health,
-                                };
-                                m.max_health = max.clamp(lo, hi);
-                                m.health = m.health.min(m.max_health);
-                            }
-                        }
-                        if a.str("Name") == Some("minecraft:horse.jump_strength") {
-                            if let Some(h) = cur(a) {
-                                m.jump_strength = h;
-                            }
-                        }
-                        // 個体ごとの速さ（馬）: Base（薬などの効き目を除いた値）
-                        if a.str("Name") == Some("minecraft:movement") {
-                            if let (Some((lo, hi)), Some(Value::Float(b))) = (m.def().speed_range, a.get("Base")) {
-                                m.move_speed = Some(b.clamp(lo, hi));
-                            }
-                        }
-                    }
-                }
-            }
-            m.sheared = matches!(c.get("Sheared"), Some(Value::Byte(1)));
-            if let Some(Value::Byte(col)) = c.get("Color") {
-                m.color = *col as i32;
-            }
-            m.name = c.str("CustomName").map(String::from);
-            if let Some(Value::Short(f)) = c.get("Fire") {
-                m.fire_ticks = *f as i32;
-            }
-            m.effects = crate::game::effects::Effects::from_nbt(&c);
-            if c.int("IsBaby") == Some(1) {
-                let dur = m.def().baby.as_ref().map(|b| b.duration).unwrap_or(1200) * 20;
-                m.baby_ticks = c.int("Age").map(|a| (-a) as i32).filter(|&a| a > 0).unwrap_or(dur);
-            }
-            m.love = c.int("InLove").unwrap_or(0).max(0) as i32;
-            m.breed_cd = c.int("BreedCooldown").unwrap_or(0).max(0) as i32;
-            m.saddled = c.int("Saddled") == Some(1);
-            m.tamed = c.int("IsTamed") == Some(1);
-            m.owner = c.int("OwnerNew").filter(|&o| o != -1);
-            m.temper = c.int("Temper").unwrap_or(0) as i32;
-            m.knot_wait = c.int("LeasherID").filter(|&k| k != -1 && k != 0);
-            if let Some(v) = c.int("Variant") {
-                m.variant = v as i32;
-            }
-            if villager::has_mark(m.def()) {
-                m.mark = c.int("MarkVariant").unwrap_or(0) as i32;
-            } else if m.def().custom.is_none() {
-                // 馬・熱帯魚の模様と 2 つめの色（無ければ定義の値のまま）
-                if let Some(v) = c.int("MarkVariant") {
-                    m.mark = v as i32;
-                }
-                if let Some(Value::Byte(v)) = c.get("Color2") {
-                    m.color2 = *v as i32;
-                }
-            }
-            if slime::is_slime(m) {
-                slime::apply(m, false);
-            }
-            if let Some(o) = c.compound("Offers") {
-                let offers = trade::offers_from_nbt(o, &shared.tables);
-                if !offers.is_empty() {
-                    m.trade = Some(Box::new(trade::TradeState { offers, exp: c.int("TradeExperience").unwrap_or(0) as i32, restocked: 0, need: custom_trade(m.def()).and_then(|t| tables().trades.get(&t.table)).map(|t| t.needs()).unwrap_or_default() }));
-                }
-            }
-            if let Some(Value::List(_, j)) = c.get("KaroJobSite") {
-                let v: Vec<i32> = j.iter().filter_map(|x| if let Value::Int(i) = x { Some(*i) } else { None }).collect();
-                if v.len() == 3 {
-                    m.job_site = Some([v[0], v[1], v[2]]);
-                }
-            }
-            m.cured = c.int("KaroCured").unwrap_or(0).clamp(0, 255) as u8;
-            vlife::load(m, &c);
-            m.raid_id = c.int("KaroRaid").unwrap_or(0).max(0) as u32;
-            m.captain = c.int("KaroCaptain") == Some(1);
-            m.carried = c.int("KaroCarried").map(|b| b as u32).filter(|b| shared.blocks.by_hash(*b).is_some());
-            m.door_break = c.int("KaroBreakDoors").unwrap_or(0).clamp(0, 2) as u8;
-            if let Some(t) = c.int("KaroConvertIn").filter(|&t| t > 0) {
-                m.convert_at = m.age + t as u64;
-            }
-            m.chested = c.int("Chested") == Some(1);
-            if let Some(Value::List(_, items)) = c.get("ChestItems") {
-                if let Some(n) = ride::inventory_size(m) {
-                    let mut inv = vec![None; n];
-                    for it in items {
-                        if let Value::Compound(it) = it {
-                            if let Some((slot, st)) = crate::game::inventory::stack_from_nbt(it, &shared.tables) {
-                                if (slot as usize) < n {
-                                    inv[slot as usize] = Some(st);
-                                }
-                            }
-                        }
-                    }
-                    m.inv = Some(inv);
-                }
-            }
-            if let Some(dc) = c.compound("KaroDecor") {
-                m.decor = crate::game::inventory::stack_from_nbt(dc, &shared.tables).map(|x| x.1);
-            }
-            // BDS の体の物（Armor の 5 番目）: 馬は持ち物の 1 番、ラマ・狼・ハッピーガストは decor
-            if let Some(b) = armor_stand::read_list(&c, "Armor", &shared.tables).get(4).cloned().flatten() {
-                if m.def().id == "minecraft:horse" {
-                    if let Some(inv) = m.inv.as_mut().filter(|v| v.len() > 1 && v[1].is_none()) {
-                        inv[1] = Some(b);
-                    }
-                } else if m.decor.is_none() && matches!(m.def().id.as_str(), "minecraft:llama" | "minecraft:trader_llama" | "minecraft:wolf" | "minecraft:happy_ghast") {
-                    m.decor = Some(b);
-                }
-            }
-            ride::refresh_body(m, &shared.tables);
-            tame::load(m, &c);
-            if let Some(Value::List(_, tags)) = c.get("Tags") {
-                let t: Vec<String> = tags.iter().filter_map(|v| if let Value::String(s) = v { Some(s.clone()) } else { None }).collect();
-                if !t.is_empty() {
-                    shared.ws.entity_tags.lock().unwrap().insert(rid, t);
-                }
-            }
+            self.restore_one(shared, def, &c, [p[0], p[1], p[2]]);
             n += 1;
         }
         // 読んだモブは記録に残したままにする（12/8）。前は記録から外していたので、30 秒ごとのチャンクの保存が「モブの居ない記録」を書き、
@@ -2001,6 +2020,10 @@ pub fn player_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessi
     if villager::interact(ents, sessions, shared, id, target, out, rng) {
         return;
     }
+    // ピグリンに金の延べ棒（barter.rs）
+    if barter::interact(ents, sessions, shared, id, target, out) {
+        return;
+    }
     if life::interact(ents, sessions, shared, id, target, out, rng) {
         return;
     }
@@ -2010,7 +2033,32 @@ pub fn player_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessi
     if open_trade(ents, sessions, shared, id, target, out, rng) {
         return;
     }
-    ride::mount(ents, sessions, id, target, out, rng);
+    // 取引の無い村人（職なし・子供）は首を振る音（BDS 1.26.70.3: haggle）
+    if let Some(m) = ents.mobs.list.get(&target) {
+        let d = m.def();
+        if !d.professions.is_empty() && d.id != "minecraft:wandering_trader" && m.dead.is_none() {
+            send_to(out, &m.viewers, &mob_sound("haggle", [m.pos[0], m.pos[1] + d.height * 0.85, m.pos[2]], &d.id));
+            return;
+        }
+    }
+    // 野生の馬・ラマに食べ物や鞍（ride.rs。乗らない）
+    if ride::feed_wild(ents, sessions, shared, id, target, out) {
+        return;
+    }
+    if ride::mount(ents, sessions, id, target, out, rng) {
+        // 乗った音（BDS 1.26.70.3: mount。乗り物の音として）
+        if let Some(m) = ents.mobs.list.get(&target) {
+            let d = m.def();
+            let snd = mob_sound("mount", [m.pos[0], m.pos[1] + d.height * 0.85, m.pos[2]], &d.id);
+            let mut to: Vec<ConnId> = m.viewers.iter().copied().collect();
+            if !to.contains(&id) {
+                to.push(id);
+            }
+            for v in to {
+                out.push(v, snd.clone());
+            }
+        }
+    }
 }
 
 /// 行動パックのモブの trade_table・economy_trade_table（今の component_groups のもの）
@@ -2822,6 +2870,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     falling::tick(&mut m, shared, sessions, out);
     cloud::tick(&mut m, sessions, out);
     lightning::tick(&mut m, out);
+    barter::tick(&mut m, shared, ents, sessions, out, &mut rng);
     effect_fx::tick(&mut m, shared, sessions, out, &mut rng);
     ph.push(("矢など", started.elapsed().as_micros()));
     // エンダードラゴン戦（エンドに人がいるときだけ）
