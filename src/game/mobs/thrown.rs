@@ -230,10 +230,18 @@ pub fn throw(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &
     // - 出る所は目の高さ。雪玉・ウィンドチャージだけ 0.1 下（projectile の offset）
     let speed = if kind == Kind::WindCharge(false) { 2.25 } else { speed };
     let (yaw, pitch) = (s.yaw.to_radians(), (s.pitch + lift * s.pitch.to_radians().cos()).to_radians());
-    let dir = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+    let mut dir = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
     let drop = if matches!(kind, Kind::Snowball | Kind::IceBall | Kind::WindCharge(_)) { 0.1 } else { 0.0 };
     let from = [s.position[0], s.position[1] - drop, s.position[2]];
     let rid = shared.next_entity_id();
+    // 人が投げるウィンドチャージだけ、向きがばらつく（BDS 1.26.70.3: 出だしの速さ 100 回で、どの軸も標準偏差 0.016〜0.020
+    // ＝ 向きに 0.0075 の正規分布を足して 2.25 倍。雪玉・卵・パール・ポーションはばらつかない）
+    if kind == Kind::WindCharge(false) {
+        for (i, d) in dir.iter_mut().enumerate() {
+            let (u, v) = (super::arrows::terrain_rand(rid, i as u32 * 2).max(1e-6), super::arrows::terrain_rand(rid, i as u32 * 2 + 1));
+            *d += (-2.0 * u.ln()).sqrt() * (std::f32::consts::TAU * v).cos() * 0.0075;
+        }
+    }
     let viewers: HashSet<ConnId> = sessions
         .iter()
         .filter(|(_, o)| o.state == State::InGame && o.wants_chunk((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4))
@@ -355,40 +363,64 @@ pub fn wind_burst(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, 
     out.broadcast(sessions, &burst_particles(c, power), None);
     out.broadcast(sessions, &mob_sound(if breeze { "breeze_wind_charge.burst" } else { "wind_charge.burst" }, c, ""), None);
     let r = 2.0 * power;
-    // feet: 足元（距離はここから）、eye: 目の高さ（向きはここへ）
-    let push = |feet: [f32; 3], eye: [f32; 3], k_res: f32| -> Option<[f32; 3]> {
+    // 押す強さ = knockback × (1 − 距離 ÷ (power×2)) × 見える割合。向きは、中心から「足元＋高さ×0.9」へ。今の速さに足す。
+    // BDS 1.26.70.3（tools/use-cmp の wind.py。遮る物のない 20 場面が小数 4 桁で合う）:
+    //  - モブの距離は「足元までの距離 − 幅の半分」（0 より小さくはしない）。投げた人自身は足元までの距離そのまま
+    //  - 地面にいる相手は、重力ぶん（−0.0784）に足される（ラクダの 2.25 先の床で割ると 上 0.2426・横 0.3832）
+    //  - じかに当たったモブは、傷の吹き飛び（上 0.4・横 0.4）のあとに足される（ラクダの足元近くに当てると 上 1.516・横 0.877）
+    //  - 見える割合は seen()。12/10 までは、距離を足元から・向きを高さ×0.85 へ・陰を数えず、ラクダが 0.57/0.69（BDS 0.84/1.02）だった
+    let push = |feet: [f32; 3], top: f32, half: f32, k_res: f32, seen: f32| -> Option<[f32; 3]> {
         let f = [feet[0] - c[0], feet[1] - c[1], feet[2] - c[2]];
-        let l = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+        let l = ((f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt() - half).max(0.0);
         if l > r {
             return None;
         }
-        let d = [eye[0] - c[0], eye[1] - c[1], eye[2] - c[2]];
+        let d = [f[0], f[1] + top, f[2]];
         let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         if dl < 1e-4 {
             return None;
         }
-        let k = (1.0 - l / r) * kb * (1.0 - k_res).max(0.0);
+        let k = (1.0 - l / r) * kb * seen * (1.0 - k_res).max(0.0);
         Some([d[0] / dl * k, d[1] / dl * k, d[2] / dl * k])
     };
-    for mb in m.list.values_mut() {
-        if mb.dim != dim || mb.dead.is_some() || Some(mb.rid) == skip_mob || mb.boss {
-            continue;
+    {
+        let Mobs { list, terrain, terrain_x, .. } = &mut *m;
+        let terrain = if dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(dim).max(1) - 1] };
+        for mb in list.values_mut() {
+            if mb.dim != dim || mb.dead.is_some() || Some(mb.rid) == skip_mob || mb.boss {
+                continue;
+            }
+            let d = mb.def();
+            if (mb.pos[0] - c[0]).abs() > r + 2.0 || (mb.pos[1] - c[1]).abs() > r + 4.0 || (mb.pos[2] - c[2]).abs() > r + 2.0 {
+                continue;
+            }
+            let res = super::more2::kb_resist(mb).unwrap_or(d.kb_resist);
+            if push(mb.pos, d.height * 0.9, d.width / 2.0, res, 1.0).is_none() {
+                continue;
+            }
+            let see = seen(terrain, shared, c, mb.pos, d.width, d.height);
+            if let Some(v) = push(mb.pos, d.height * 0.9, d.width / 2.0, res, see) {
+                let vy = if mb.on_ground && mb.vel[1] <= 0.0 { -0.0784 } else { mb.vel[1] };
+                mb.vel = [mb.vel[0] + v[0], vy + v[1], mb.vel[2] + v[2]];
+                mb.on_ground = false;
+                mb.ai.stun = 10;
+                // 速さの知らせは送らない（BDS は位置の知らせだけで飛ばして見せる）
+            }
         }
-        if let Some(v) = push(mb.pos, mb.eye(), mb.def().kb_resist) {
-            mb.vel = [mb.vel[0] + v[0], mb.vel[1] + v[1], mb.vel[2] + v[2]];
-            mb.on_ground = false;
-            mb.ai.stun = 10;
-            send_to(out, &mb.viewers, &pk::set_actor_motion(mb.rid, mb.vel, 0));
-        }
-    }
-    for (&id, s) in sessions.iter() {
-        if s.state != State::InGame || s.dead || s.dim != dim || s.game_mode == 6 {
-            continue;
-        }
-        let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
-        if let Some(v) = push(feet, s.position, 0.0) {
-            // BDS は tick 0 で送る
-            out.push(id, pk::set_actor_motion(s.runtime_id, v, 0));
+        for (&id, s) in sessions.iter() {
+            if s.state != State::InGame || s.dead || s.dim != dim || s.game_mode == 6 {
+                continue;
+            }
+            let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
+            if push(feet, 1.62, 0.0, 0.0, 1.0).is_none() {
+                continue;
+            }
+            let see = seen(terrain, shared, c, feet, 0.6, 1.8);
+            if let Some(v) = push(feet, 1.62, 0.0, 0.0, see) {
+                // BDS は tick 0 で送る。地面にいる人は重力ぶんに足した値（3.45 先の床で割ると [0, 0.0477, -0.1797]）
+                let g = if crate::game::anticheat::movement::on_ground(s) { -0.0784 } else { 0.0 };
+                out.push(id, pk::set_actor_motion(s.runtime_id, [v[0], v[1] + g, v[2]], 0));
+            }
         }
     }
     // ブロックを切り替える
@@ -467,7 +499,103 @@ pub(super) fn entry(pos: [f32; 3], vel: [f32; 3], b: [i32; 3], bx: [f32; 6], k: 
 enum HitWhat {
     Player(ConnId),
     Mob(u64),
-    Block,
+    /// 当たった面の向き（外向き）
+    Block([f32; 3]),
+}
+
+/// 箱の面のうち、点 q がいちばん近い面の外向きの向き。
+fn face_of(q: [f32; 3], b: [i32; 3], bx: [f32; 6]) -> [f32; 3] {
+    let mut best = (f32::MAX, [0.0, 1.0, 0.0]);
+    for a in 0..3 {
+        for (side, sign) in [(a, -1.0f32), (a + 3, 1.0)] {
+            let d = (q[a] - (b[a] as f32 + bx[side])).abs();
+            if d < best.0 {
+                let mut n = [0.0; 3];
+                n[a] = sign;
+                best = (d, n);
+            }
+        }
+    }
+    best.1
+}
+
+/// a から c まで、ブロックの箱に当たらずに見通せるか（通るマスを順にたどって、箱と線分を比べる）。
+fn clear_line(t: &mut super::physics::Terrain, sh: &Shared, a: [f32; 3], c: [f32; 3]) -> bool {
+    let d = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let mut cell = [a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32];
+    let end = [c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32];
+    let step = [d[0].signum() as i32, d[1].signum() as i32, d[2].signum() as i32];
+    // 次のマスの境目までの割合
+    let mut next = [f32::MAX; 3];
+    let mut per = [f32::MAX; 3];
+    for i in 0..3 {
+        if d[i].abs() > 1e-9 {
+            let edge = if d[i] > 0.0 { cell[i] as f32 + 1.0 } else { cell[i] as f32 };
+            next[i] = (edge - a[i]) / d[i];
+            per[i] = 1.0 / d[i].abs();
+        }
+    }
+    for _ in 0..64 {
+        for bx in t.boxes(sh, cell) {
+            // 線分と箱（スラブ法）。触れるだけは当たりにしない
+            let (mut t0, mut t1) = (0.0f32, 1.0f32);
+            let mut miss = false;
+            for i in 0..3 {
+                let (lo, hi) = (cell[i] as f32 + bx[i], cell[i] as f32 + bx[i + 3]);
+                if d[i].abs() < 1e-9 {
+                    if a[i] <= lo || a[i] >= hi {
+                        miss = true;
+                        break;
+                    }
+                } else {
+                    let (u, v) = ((lo - a[i]) / d[i], (hi - a[i]) / d[i]);
+                    t0 = t0.max(u.min(v));
+                    t1 = t1.min(u.max(v));
+                }
+            }
+            if !miss && t1 - t0 > 1e-5 {
+                return false;
+            }
+        }
+        if cell == end {
+            break;
+        }
+        let i = if next[0] <= next[1] && next[0] <= next[2] { 0 } else if next[1] <= next[2] { 1 } else { 2 };
+        if next[i] > 1.0 {
+            break;
+        }
+        cell[i] += step[i];
+        next[i] += per[i];
+    }
+    true
+}
+
+/// 破裂の中心 c から、箱（足元 feet・幅 w・高さ h）がどれだけ見えるか（0〜1）。
+/// 箱の中に点を並べて（刻みは 1/(長さ×2+1)。横は余りの半分だけずらし、縦は 0.1 上げる）、中心まで見通せる点の割合。
+/// BDS 1.26.70.3: 柱の上のモブの、柱の正面で割ったときの飛び方 12 場面がこの数え方で合う
+/// （ブタ 24/27・15/27・3/27、ニワトリ 12/27・6/27、ウシ 30/36・12/36・6/36、ラクダ 125/150・77/150）。縦を上げないと下の段が全部陰になって合わない。
+fn seen(t: &mut super::physics::Terrain, sh: &Shared, c: [f32; 3], feet: [f32; 3], w: f32, h: f32) -> f32 {
+    let (sx, sy) = (1.0 / (w * 2.0 + 1.0), 1.0 / (h * 2.0 + 1.0));
+    let off = (1.0 - (1.0 / sx).floor() * sx) / 2.0;
+    let (mut hit, mut all) = (0, 0);
+    let mut fx = 0.0f32;
+    while fx <= 1.0 {
+        let mut fy = 0.0f32;
+        while fy <= 1.0 {
+            let mut fz = 0.0f32;
+            while fz <= 1.0 {
+                let p = [feet[0] - w / 2.0 + w * fx + off, feet[1] + h * fy + 0.1, feet[2] - w / 2.0 + w * fz + off];
+                if clear_line(t, sh, p, c) {
+                    hit += 1;
+                }
+                all += 1;
+                fz += sx;
+            }
+            fy += sy;
+        }
+        fx += sx;
+    }
+    if all == 0 { 1.0 } else { hit as f32 / all as f32 }
 }
 
 pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
@@ -513,9 +641,14 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                     let bx = near(mb, grow.max(0.05));
                     mb.dead.is_none() && (mb.rid != t.owner_rid || t.age >= 5) && p[0] > bx[0] && p[0] < bx[3] && p[1] > bx[1] && p[1] < bx[4] && p[2] > bx[2] && p[2] < bx[5]
                 }) {
-                    let q = entry(t.pos, t.vel, [0, 0, 0], near(mb, grow), 1.0).unwrap_or(p);
-                    hit = Some((q, HitWhat::Mob(r)));
-                    break 'walk;
+                    // 余白（0.05）に触れただけで、道すじが箱に入らないものは当たりにしない
+                    // （柱の上のブタの足元すれすれ＝柱の正面に当たるウィンドチャージが、ブタに当たったことになっていた）
+                    let bx = near(mb, grow);
+                    let inside = p[0] > bx[0] && p[0] < bx[3] && p[1] > bx[1] && p[1] < bx[4] && p[2] > bx[2] && p[2] < bx[5];
+                    if let Some(q) = entry(t.pos, t.vel, [0, 0, 0], bx, 1.0).or(inside.then_some(p)) {
+                        hit = Some((q, HitWhat::Mob(r)));
+                        break 'walk;
+                    }
                 }
                 let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
                 for bx in terrain.boxes(shared, b) {
@@ -528,7 +661,7 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                         // 鐘に当たると鳴る
                         let rid = terrain.block(shared, b);
                         super::bell::projectile_hit(sessions, shared, out, t.dim, b, rid, t.vel);
-                        hit = Some((q, HitWhat::Block));
+                        hit = Some((q, HitWhat::Block(face_of(q, b, *bx))));
                         break 'walk;
                     }
                 }
@@ -619,14 +752,16 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                 }
                 HitWhat::Mob(r) => {
                     if let Some(mb) = m.list.get_mut(&r) {
-                        mb.hurt(1.0, &Hit { player: by, fire: false, from: Some(t.pos), kb: 0.0, cause: "wind_charge" }, out);
+                        // 吹き飛ぶ向きは、飛んできた向き（雪玉・矢と同じ。前は「物のいた所→モブの真ん中」で、小さいモブは横へそれていた）
+                        mb.hurt(1.0, &Hit { player: by, fire: false, from: Some([mb.pos[0] - t.vel[0], mb.pos[1], mb.pos[2] - t.vel[2]]), kb: 0.0, cause: "wind_charge" }, out);
                     }
                 }
-                HitWhat::Block => {}
+                HitWhat::Block(_) => {}
             }
             let (power, kb) = if breeze { (3.0, 0.6) } else { (1.2, 1.22) };
-            // ブロックに当たったときは、当たった所の 0.25 上で破裂（BDS 1.26.70.3）
-            let c = if matches!(what, HitWhat::Block) { [p[0], p[1] + 0.25, p[2]] } else { p };
+            // ブロックに当たったときは、当たった面から 0.25 離れた所で破裂
+            // （BDS 1.26.70.3: 床なら 0.25 上・z 6.0 の壁の正面なら 5.75。12/10 までは壁でも 0.25 上にしていた。天井は測っていない）
+            let c = if let HitWhat::Block(n) = what { [p[0] + n[0] * 0.25, p[1] + n[1] * 0.25, p[2] + n[2] * 0.25] } else { p };
             wind_burst(m, shared, sessions, out, c, t.dim, power, kb, breeze.then_some(t.owner_rid));
         }
         Kind::Snowball | Kind::IceBall | Kind::Egg(_) => {
@@ -655,7 +790,7 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                         }
                     }
                 }
-                HitWhat::Block => {}
+                HitWhat::Block(_) => {}
             }
             if matches!(t.kind, Kind::Egg(_)) && rng.range(0, 7) == 0 {
                 if let Some(def) = tables().find("minecraft:chicken") {

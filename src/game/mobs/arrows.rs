@@ -933,7 +933,7 @@ fn give_back(s: &mut Session, shared: &Shared, st: Stack, slot: Option<u8>) -> b
     rest.is_none()
 }
 
-fn terrain_rand(a: u64, b: u32) -> f32 {
+pub(super) fn terrain_rand(a: u64, b: u32) -> f32 {
     // よく混ぜる（12/10 までは掛けて 1 回ずらすだけで、続けて撃つと会心の上乗せが 0.75 ずつ増える並びになっていた）
     let mut x = a.wrapping_mul(0x9e3779b97f4a7c15) ^ (b as u64).wrapping_mul(0xbf58476d1ce4e5b9);
     x ^= x >> 30;
