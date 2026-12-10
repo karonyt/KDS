@@ -691,6 +691,41 @@ pub fn vehicle_drop(m: &Mob) -> Option<String> {
     }
 }
 
+/// 野生（手なずけ前）の馬・ロバ・ラバ・ラマに、食べ物や鞍を持って触った。乗らずに済ませたら true。
+/// BDS 1.26.70.3 で測った: 食べ物（tamemount の feed_items）は 1 つ減って気性が上がる。鞍・馬鎧（auto_reject_items）は
+/// 暴れる（音 mad）だけ。素手やほかの物なら乗る（false）。
+pub fn feed_wild(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
+    let Some(s) = sessions.get(&id) else { return false };
+    let Some(h) = s.inv.held() else { return false };
+    let item = shared.tables.name(h.id).trim_start_matches("minecraft:").to_string();
+    let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
+    let d = m.def();
+    if m.dead.is_some() || m.tamed || m.is_baby() || d.custom.is_some() {
+        return false;
+    }
+    let llama = matches!(d.id.as_str(), "minecraft:llama" | "minecraft:trader_llama");
+    let horse = matches!(d.id.as_str(), "minecraft:horse" | "minecraft:donkey" | "minecraft:mule" | "minecraft:zombie_horse");
+    // 気性の上がり方（horse.json・llama.json の temper_mod）
+    let gain = match (item.as_str(), horse, llama) {
+        ("wheat" | "sugar" | "apple" | "carrot", true, _) => 3,
+        ("golden_carrot", true, _) => 5,
+        ("golden_apple" | "enchanted_golden_apple", true, _) => 10,
+        ("wheat", _, true) => 3,
+        ("hay_block", _, true) => 6,
+        _ => 0,
+    };
+    if gain > 0 {
+        m.temper = (m.temper + gain).min(100);
+        super::life::use_held(sessions, shared, id, None, out);
+        return true;
+    }
+    if horse && (item == "saddle" || item.ends_with("_horse_armor")) {
+        send_to(out, &m.viewers, &super::mob_sound("mad", [m.pos[0], m.pos[1] + d.height * 0.85, m.pos[2]], &d.id));
+        return true;
+    }
+    false
+}
+
 pub fn is_vehicle(m: &Mob) -> bool {
     m.def().brain == Brain::Vehicle
 }
@@ -921,6 +956,8 @@ pub fn put_body(m: &mut Mob, st: &Stack, t: &crate::game::items::Tables, out: &m
     m.persistent = true;
     refresh_body(m, t);
     send_to(out, &m.viewers, &body_packet(m, t));
+    // BDS 1.26.70.3: 馬鎧・ラマのカーペットは armor と armor.equip_generic の 2 つ
+    send_to(out, &m.viewers, &super::mob_sound("armor", m.center(), &m.def().id));
     send_to(out, &m.viewers, &super::mob_sound("armor.equip_generic", m.center(), &m.def().id));
     true
 }

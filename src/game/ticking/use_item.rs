@@ -18,7 +18,10 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     let Some(w) = shared.world() else { return false };
     let item = shared.tables.name(held.id).to_string();
     let item = item.strip_prefix("minecraft:").unwrap_or(&item);
-    let general = matches!(item, "bone_meal" | "bucket" | "water_bucket" | "lava_bucket" | "flint_and_steel" | "fire_charge" | "ender_eye" | "glass_bottle");
+    // 魚・ウーパールーパー・オタマジャクシ入りのバケツ（mobs/bucket.rs）は、水を置いて中のモブを出す
+    let fish = crate::game::mobs::bucket::mob_of(item).is_some();
+    let mut released = None;
+    let general = fish || matches!(item, "bone_meal" | "bucket" | "water_bucket" | "lava_bucket" | "flint_and_steel" | "fire_charge" | "ender_eye" | "glass_bottle");
     // 大釜に使う物（cauldron.rs）。粉雪のバケツ・ポーション・染料・革の装備・矢などは、大釜のときだけここで扱う
     let on_cauldron = super::cauldron::takes(item)
         && w.block_at(pos, &shared.blocks, shared.air, shared.fallback_block).is_some_and(|r| crate::game::blocks::state::short(&shared.blocks, r) == "cauldron");
@@ -139,13 +142,20 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
             }
         }
         _ => {
-            let t = if item == "water_bucket" { Liq::Water } else { Liq::Lava };
+            let t = if item == "water_bucket" || fish { Liq::Water } else { Liq::Lava };
             let a = tk.get(pos);
             let i = tk.info(a);
             let at_pos = a == tk.air() || tk.k.liq(a).is_some() || i.replaceable || (i.disp > 0 && liquid::can_displace(i, t, 8, false));
             let target = if at_pos { pos } else { side(pos, face) };
             if liquid::place_source(&mut tk, target, t) {
-                tk.sound(if t == Liq::Water { "bucket.empty.water" } else { "bucket.empty.lava" }, target);
+                if fish {
+                    // BDS 1.26.70.3: 音は使った人の足元から（ウーパールーパーとオタマジャクシは水の音）
+                    let snd = if matches!(item, "axolotl_bucket" | "tadpole_bucket") { "bucket.empty.water" } else { "bucket.empty.fish" };
+                    tk.send_near(target, crate::game::mobs::mob_sound(snd, feet, ""));
+                    released = Some(target);
+                } else {
+                    tk.sound(if t == Liq::Water { "bucket.empty.water" } else { "bucket.empty.lava" }, target);
+                }
                 new_item = Some("bucket");
                 true
             } else {
@@ -157,6 +167,9 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     drop(tk);
     if !used {
         return false;
+    }
+    if let Some(at) = released {
+        crate::game::mobs::bucket::release(ents, sessions, shared, out, item, held.nbt.as_ref(), at);
     }
     if let Some(u) = in_cauldron {
         cauldron_result(sessions, shared, id, slot, u, out, ents);

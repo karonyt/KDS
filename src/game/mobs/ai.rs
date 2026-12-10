@@ -133,6 +133,12 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
         m.ai.path.clear();
         return;
     }
+    // 金を眺めているピグリンは何もしない（barter.rs）
+    if m.ai.x.admire != 0 {
+        m.ai.goal = None;
+        m.ai.path.clear();
+        return;
+    }
     // 卵を産む
     if let Some((item, lo, hi)) = &d.lays {
         m.ai.egg_in -= 1;

@@ -1134,22 +1134,9 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     if mb.is_baby() || !matches!(held.as_str(), "minecraft:bamboo" | "minecraft:cake") || mb.equipment.is_some() {
         return false;
     }
-    // 竹が 5 以内に 8 本あれば恋をする（breedable の environment_requirements。life.rs へ）
+    // 竹を手で渡すと恋をする（life.rs へ。BDS 1.26.70.3: まわりに竹が無くても恋をした。12/10 まで、竹が 8 本無いと食べさせていた）
     if held == "minecraft:bamboo" {
-        let c = feet(mb.pos);
-        let mut n = 0;
-        for dx in -5..=5 {
-            for dy in -2..=3 {
-                for dz in -5..=5 {
-                    if block_name(shared, [c[0] + dx, c[1] + dy, c[2] + dz]).is_some_and(|(_, b)| b == "bamboo") {
-                        n += 1;
-                    }
-                }
-            }
-        }
-        if n >= 8 {
-            return false;
-        }
+        return false;
     }
     // 大人で恋をしていない・持っていない時に渡す（恋は life.rs が先に見る）
     mb.equipment = stack_of(shared, &held);
