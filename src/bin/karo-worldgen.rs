@@ -194,6 +194,10 @@ fn read_bds(db: &std::path::Path, max: usize, finalized_only: bool) -> BTreeMap<
         let biomes = d3.map(|d| parse_data3d(&d)).unwrap_or_default();
         out.insert((x, z), BChunk { names, col, biomes });
     }
+    if let (Some(a), Some(b)) = (out.keys().next(), out.keys().next_back()) {
+        let zs: Vec<i32> = out.keys().map(|k: &(i32, i32)| k.1).collect();
+        eprintln!("BDS のチャンクの場所: x {}〜{}・z {}〜{}", a.0, b.0, zs.iter().min().unwrap(), zs.iter().max().unwrap());
+    }
     out
 }
 

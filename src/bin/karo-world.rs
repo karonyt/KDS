@@ -7,6 +7,9 @@
 //!   karo-world stat <world>
 //!   karo-world check <world>         壊れていないか（全チャンクの CRC・globals・状態の JSON・プレイヤーと地図の NBT・残った一時ファイル）
 //!   karo-world biomes <world> [y]    地上のチャンクのバイオーム（Data3D）を数える
+//!   karo-world reset <world> [種]    資源ワールドの作り直し: 地形・プレイヤー・スコアボードを捨て、新しい種で空の KWF にする。
+//!                                    level.dat（ゲームルール・出現地点）・パックの一覧・バイオームの番号・ゲームルールは残す。
+//!                                    前のワールドは <world>.prev-reset に 1 世代だけ残す。サーバーを止めてから使う。種を省くと乱数。
 //! KARO_ONLY_PRESENT=1 のときは、手元にある .ldb だけを読む（一部だけ写した試験用）。
 
 use karo_server::world::bedrock::{self, ChunkKey, ChunkPos};
@@ -17,6 +20,73 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// 資源ワールドの作り直し（BDS の資源サーバーのリセット＝ db を消して RandomSeed を書き換える、と同じことを KWF で）
+fn reset(world: &Path, seed: Option<&str>) -> R<()> {
+    use karo_server::proto::io::Reader;
+    use karo_server::proto::nbt::{self, Enc, Value};
+    if !kwf::is_world(world) {
+        return Err(format!("KWF のワールドではない（kwf.json が無い）: {}", world.display()).into());
+    }
+    for n in ["save-journal.json"] {
+        if world.join(n).exists() {
+            return Err(format!("書きかけの保存が残っている（{n}）。サーバーを起こして止めてからやり直す").into());
+        }
+    }
+    let seed: i64 = match seed.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.parse().map_err(|_| format!("種が数字ではない: {s}"))?,
+        None => {
+            let mut b = [0u8; 8];
+            std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))?;
+            i64::from_le_bytes(b)
+        }
+    };
+    let ld = std::fs::read(world.join("level.dat"))?;
+    let mut c = nbt::read_compound(&mut Reader::new(&ld[8..]), Enc::LittleEndian)?;
+    let before = c.0.iter().find(|(k, _)| k == "RandomSeed").map(|(_, v)| format!("{v:?}")).unwrap_or_default();
+    c.0.retain(|(k, _)| k != "RandomSeed");
+    c.insert("RandomSeed", Value::Long(seed));
+    let name = match c.0.iter().find(|(k, _)| k == "LevelName") {
+        Some((_, Value::String(n))) => n.clone(),
+        _ => "Bedrock level".to_string(),
+    };
+    let prev = world.with_extension("prev-reset");
+    if prev.exists() {
+        std::fs::remove_dir_all(&prev)?;
+    }
+    std::fs::rename(world, &prev)?;
+    kwf::create_new(world, &name, seed, 0, 1)?;
+    // level.dat: 前のものの RandomSeed だけ変える（頭の 4 バイト＝保存の版はそのまま）
+    let body = nbt::to_bytes(Enc::LittleEndian, &c);
+    let mut out = Vec::with_capacity(body.len() + 8);
+    out.extend_from_slice(&ld[..4]);
+    out.extend_from_slice(&(body.len() as i32).to_le_bytes());
+    out.extend_from_slice(&body);
+    karo_server::world::leveldb::write_synced(&world.join("level.dat"), &out)?;
+    let mut kept = vec![];
+    for n in ["world_behavior_packs.json", "world_resource_packs.json", "world_behavior_pack_history.json", "world_resource_pack_history.json", "levelname.txt", karo_server::game::bp::biome::IDS_FILE] {
+        if prev.join(n).is_file() {
+            std::fs::copy(prev.join(n), world.join(n))?;
+            kept.push(n);
+        }
+    }
+    // ゲームルール・時刻・天気は残し、ワールドの中身に付く物（スコアボード・ティック領域・出現地点の上書き）は捨てる
+    if let Ok(b) = std::fs::read(prev.join("karo-state.json")) {
+        if let Ok(mut j) = serde_json::from_slice::<serde_json::Value>(&b) {
+            if let Some(o) = j.as_object_mut() {
+                o.insert("scoreboard".into(), serde_json::json!({ "display": {}, "objectives": [] }));
+                o.insert("ticking_areas".into(), serde_json::json!([]));
+                o.insert("spawn".into(), serde_json::Value::Null);
+            }
+            karo_server::world::leveldb::write_synced(&world.join("karo-state.json"), serde_json::to_string_pretty(&j)?.as_bytes())?;
+            kept.push("karo-state.json（ゲームルール・時刻）");
+        }
+    }
+    println!("作り直した: {}（種 {before} → {seed}）", world.display());
+    println!("残した物: level.dat・{}", kept.join("・"));
+    println!("前のワールド: {}", prev.display());
+    Ok(())
+}
 
 fn filter_for(db: &Path) -> DbFilter {
     if std::env::var("KARO_ONLY_PRESENT").is_ok() {
@@ -738,6 +808,7 @@ fn main() -> R<()> {
             println!("{}", if ok { "OK: ブロック・ブロックエンティティ・プレイヤー・地図が残っている" } else { "NG: 違いがある" });
             Ok(())
         }
+        Some("reset") => reset(&p(2), a.get(3).map(String::as_str)),
         Some("leveldat") => {
             // level.dat（8 バイトの頭 + LittleEndian NBT）を 1 行で出す
             use karo_server::proto::io::Reader;

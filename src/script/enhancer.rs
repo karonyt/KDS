@@ -84,8 +84,8 @@ fn script_id(s: &Session) -> String {
     super::st(|st| st.id_of.get(&s.runtime_id).cloned()).flatten().unwrap_or_default()
 }
 
-fn push_event(id: &str, msg: String) {
-    super::st(|st| st.queue.push(super::Ev::ScriptEvent { id: id.into(), msg, source: None }));
+fn push_event(id: &str, msg: String) -> Option<()> {
+    super::st(|st| st.queue.push(super::Ev::ScriptEvent { id: id.into(), msg, source: None }))
 }
 
 /// コマンドの返事を文字にする（BDS の en_US の文）
@@ -113,7 +113,11 @@ pub(crate) fn on_log(msg: &str) -> bool {
             if let Some(Some((dev, id, xuid))) = info {
                 // 欄の並びは BDS と同じ（名前の順）
                 let m = format!("{{\"deviceId\":{},\"id\":{},\"name\":{},\"xuid\":{}}}", serde_json::json!(dev), serde_json::json!(id), serde_json::json!(name), serde_json::json!(xuid));
-                push_event("system:playerinfo", m);
+                if push_event("system:playerinfo", m).is_none() {
+                    eprintln!("bds_enhancer: getplayer {name}: 返事を積めなかった（スクリプトの状態を借りられない）");
+                }
+            } else {
+                eprintln!("bds_enhancer: getplayer {name}: その名前の人が見つからない（{:?}）", info.is_some());
             }
         }
         "execute" => {

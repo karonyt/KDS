@@ -6,6 +6,7 @@
 pub mod anim;
 pub mod biome;
 pub mod entity;
+pub mod feature;
 pub mod filter;
 pub mod block;
 pub mod camera;

@@ -399,6 +399,7 @@ fn load(server_root: &Path, world: &Path) -> Option<Addons> {
     let recipes = super::addon_recipes::load(&packs);
     super::bp::camera::load(&packs);
     super::bp::biome::load(&packs, server_root, world);
+    super::bp::feature::load(&packs);
     super::cmd_dialogue::load(&packs);
     // 独自モブ
     // 行動パックのアニメーション（モブより先に読む。種類ごとに引くため）
