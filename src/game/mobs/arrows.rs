@@ -215,8 +215,10 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
         a.age += 1;
         // 撃った矢・投げたトライデントは、出た時に disappeared・2 tick 後（まだ飛んでいれば）reappeared の音（BDS 1.26.66。
         // 実体の種類つき。何の音かは分からないが BDS がそう送る）
-        if a.age == 2 && !a.stuck && a.ex.fireball == 0 && a.shooter.is_some() {
-            send_to(out, &a.viewers, &mob_sound("reappeared", a.pos, arrow_type(a)));
+        // （2 回動いたあとの位置で鳴らす = 3 tick めの頭。BDS 1.26.70.3 の位置と合う）
+        if a.age == 3 && !a.stuck && a.ex.fireball == 0 && a.shooter.is_some() {
+            let up = if a.ex.trident.is_some() { 0.175 } else { 0.125 };
+            send_to(out, &a.viewers, &mob_sound("reappeared", [a.pos[0], a.pos[1] + up, a.pos[2]], arrow_type(a)));
         }
         let keep_stuck = a.ex.pickup.is_some() || a.ex.trident.is_some();
         if a.age > 1200 || (a.stuck && a.age > if keep_stuck { 1200 } else { 100 }) {
@@ -332,10 +334,13 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             }
             let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
             let mut inside = false;
+            // 当たった所 = 道すじが箱に入る点（BDS 1.26.70.3: 床なら床の高さちょうど。thrown::entry）
+            let mut enter = None;
             for bx in terrain.boxes(shared, b) {
                 let l = [p[0] - b[0] as f32, p[1] - b[1] as f32, p[2] - b[2] as f32];
                 if l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5] {
                     inside = true;
+                    enter = super::thrown::entry(a.pos, a.vel, b, *bx, t);
                     break;
                 }
             }
@@ -353,7 +358,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 }
                 hit_block = true;
                 hit_at = b;
-                stop = p;
+                stop = enter.unwrap_or(p);
                 break 'walk;
             }
         }
@@ -695,18 +700,28 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             a.pos = stop;
             a.vel = [0.0; 3];
             a.stuck = true;
+            let age_was = a.age;
             a.age = 0;
             // 刺さった振動（スカルクセンサー・ウォーデン）
             super::sculk::vibrate(a.dim, a.pos, a.shooter.map(|x| x.0), super::sculk::VKind::Projectile);
             send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, [0.0; 3], 0));
             let mv = arrow_move(a, 2);
             send_to(out, &a.viewers, &mv);
+            // 刺さった音（BDS 1.26.70.3: 矢 bow.hit・トライデント item.trident.hit_ground。どちらも物の種類つき）。
+            // 矢は震える（出来事 39・data 7）。出て 2 tick 以内に刺さったら reappeared もここで（物の真ん中）
+            let early = age_was <= 2 && a.shooter.is_some();
             if a.ex.trident.is_some() {
                 let p = a.pos;
-                send_to(out, &a.viewers, &mob_sound("item.trident.hit_ground", p, ""));
+                send_to(out, &a.viewers, &mob_sound("item.trident.hit_ground", p, "minecraft:thrown_trident"));
+                if early {
+                    send_to(out, &a.viewers, &mob_sound("reappeared", [p[0], p[1] + 0.175, p[2]], "minecraft:thrown_trident"));
+                }
             } else if a.ex.fireball == 0 {
-                // 矢が地面・壁に刺さった音（BDS 1.26.66）
-                send_to(out, &a.viewers, &mob_sound("bow.hit", stop, ""));
+                send_to(out, &a.viewers, &mob_sound("bow.hit", stop, "minecraft:arrow"));
+                send_to(out, &a.viewers, &pk::actor_event(a.rid, 39, 7));
+                if early {
+                    send_to(out, &a.viewers, &mob_sound("reappeared", [stop[0], stop[1] + 0.125, stop[2]], "minecraft:arrow"));
+                }
             }
             continue;
         }
@@ -757,7 +772,9 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             }
             continue;
         }
-        a.vel = [a.vel[0] * 0.99, a.vel[1] * 0.99 - 0.05, a.vel[2] * 0.99];
+        // 重さ: 矢 0.05・トライデント 0.1（thrown_trident.json の gravity。BDS 1.26.70.3 の tick ごとの位置と合う）
+        let g = if a.ex.trident.is_some() { 0.1 } else { 0.05 };
+        a.vel = [a.vel[0] * 0.99, a.vel[1] * 0.99 - g, a.vel[2] * 0.99];
         // 飛んでいる間も位置と速さを送る（クライアント任せだと、その場で止まって見えることがある）。2 tick に 1 回
         if a.age % 2 == 0 {
             let mv = arrow_move(a, 0);
@@ -924,7 +941,9 @@ pub fn player_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>
     for x in v.iter_mut() {
         *x += (rng.f32() - 0.5) * 0.0075 * 2.0;
     }
-    let from = [s.position[0] + dir[0] * 0.3, s.position[1] - 0.1, s.position[2] + dir[2] * 0.3];
+    // 出る所は目の 0.1 下（前へはずらさない）。音は足元 +0.9（BDS 1.26.70.3 で向き 3 通りを測った）
+    let from = [s.position[0], s.position[1] - 0.1, s.position[2]];
+    let body = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
     // 無限・クリエイティブの矢は拾えない
     let pickup = (matches!(s.game_mode, 0 | 2) && lvl(22) == 0).then(|| {
         let mut a = arrow.clone();
@@ -934,7 +953,7 @@ pub fn player_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>
     let ex = ArrowEx { punch: lvl(20), flame: lvl(21) > 0, pickup, creative: s.game_mode == 1, tip: arrow.meta, ..Default::default() };
     let rid = spawn_player_arrow(ents, sessions, shared, id, from, v, power >= 1.0, lvl(19), ex, out);
     let viewers = ents.mobs.arrows[&rid].viewers.clone();
-    send_to(out, &viewers, &mob_sound("bow", from, ""));
+    send_to(out, &viewers, &mob_sound("bow", body, ""));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -948,7 +967,8 @@ fn spawn_player_arrow(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, 
     }
     send_to(out, &a.viewers, &arrow_add(&a));
     // 出た時の音（BDS 1.26.66: 弓・クロスボウ・トライデントとも disappeared と実体の種類。2 tick 後の reappeared は tick_arrows）
-    send_to(out, &a.viewers, &mob_sound("disappeared", from, arrow_type(&a)));
+    // （音の位置は出た所の 1.0 上。BDS 1.26.70.3）
+    send_to(out, &a.viewers, &mob_sound("disappeared", [from[0], from[1] + 1.0, from[2]], arrow_type(&a)));
     ents.mobs.arrows.insert(rid, a);
     rid
 }
@@ -978,7 +998,10 @@ pub fn crossbow_load(s: &mut Session, shared: &Shared) -> bool {
     let mut tag = bow.nbt.clone().unwrap_or_default();
     let mut one = proj;
     one.count = 1;
-    tag.insert("chargedItem", Value::Compound(crate::game::inventory::stack_to_nbt(&one, 0, &shared.tables, &shared.blocks)));
+    // 込めた物に Slot は付かない（BDS 1.26.70.3）
+    let mut charged = crate::game::inventory::stack_to_nbt(&one, 0, &shared.tables, &shared.blocks);
+    charged.0.retain(|(k, _)| k != "Slot");
+    tag.insert("chargedItem", Value::Compound(charged));
     bow.nbt = Some(tag);
     s.inv.set(Inv::Main, slot, Some(bow));
     s.resend_slot(slot);
@@ -1012,12 +1035,13 @@ pub fn crossbow_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessio
     s.resend_slot(slot);
     s.events.push(crate::game::session::Event::Equipment);
     let (yaw, pitch, pos) = (s.yaw, s.pitch, s.position);
-    let from = [pos[0], pos[1] - 0.2, pos[2]];
+
     let offsets: &[f32] = if multishot { &[0.0, -10.0, 10.0] } else { &[0.0] };
     for (i, off) in offsets.iter().enumerate() {
         let dir = look_dir(yaw, pitch, *off);
         if firework {
-            super::firework::launch(ents, sessions, shared, Some(id), from, dir.map(|x| x * 1.6), proj.nbt.clone(), true, None, out, rng);
+            // 花火は目の高さから（BDS 1.26.70.3）
+            super::firework::launch_shot(ents, sessions, shared, id, pos, dir, proj.nbt.clone(), out, rng);
         } else {
             let pickup = (!creative && i == 0).then(|| proj.clone());
             let ex = ArrowEx { pierce, pickup, creative: creative && i == 0, tip: proj.meta, ..Default::default() };
@@ -1025,10 +1049,12 @@ pub fn crossbow_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessio
             for x in v.iter_mut() {
                 *x += (rng.f32() - 0.5) * 0.0075;
             }
-            spawn_player_arrow(ents, sessions, shared, id, [from[0] + dir[0] * 0.3, from[1], from[2] + dir[2] * 0.3], v, true, 0, ex, out);
+            // 矢は目の 0.1 下から（前へはずらさない。BDS 1.26.70.3）
+            spawn_player_arrow(ents, sessions, shared, id, [pos[0], pos[1] - 0.1, pos[2]], v, true, 0, ex, out);
         }
     }
-    out.broadcast(sessions, &mob_sound("crossbow.shoot", from, ""), None);
+    // 音は足元 +0.9
+    out.broadcast(sessions, &mob_sound("crossbow.shoot", [pos[0], pos[1] - 1.62 + 0.9, pos[2]], ""), None);
 }
 
 // ---- トライデント ----
@@ -1058,10 +1084,12 @@ pub fn throw_trident(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     }
     let t = Trident { loyalty: enchant::level(&thrown, 31), channeling: enchant::level(&thrown, 32) > 0, impaling: enchant::level(&thrown, 29), slot, item: thrown };
     let dir = look_dir(s.yaw, s.pitch, 0.0);
-    let from = [s.position[0] + dir[0] * 0.3, s.position[1] - 0.1, s.position[2] + dir[2] * 0.3];
+    // BDS 1.26.70.3: 目の 0.1 下から、速さ 4（thrown_trident.json の power 4。12/10 までは Java の 2.5 だった）。音は足元 +0.9
+    let from = [s.position[0], s.position[1] - 0.1, s.position[2]];
+    let body = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
     let ex = ArrowEx { trident: Some(t), creative, ..Default::default() };
-    spawn_player_arrow(ents, sessions, shared, id, from, dir.map(|x| x * 2.5), false, 0, ex, out);
-    out.broadcast(sessions, &mob_sound("item.trident.throw", from, ""), None);
+    spawn_player_arrow(ents, sessions, shared, id, from, dir.map(|x| x * 4.0), false, 0, ex, out);
+    out.broadcast(sessions, &mob_sound("item.trident.throw", body, ""), None);
 }
 
 

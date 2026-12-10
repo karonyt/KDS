@@ -15,8 +15,10 @@ pub struct Rocket {
     /// アイテムの tag（Fireworks の Explosions・Flight）
     tag: Option<Compound>,
     owner: Option<ConnId>,
-    /// まっすぐ飛ぶ（クロスボウ）
+    /// まっすぐ飛ぶ（クロスボウ・ディスペンサー）
     straight: bool,
+    /// クロスボウで撃った向き: 毎 tick 速さ × 1.05 + 向き × 0.03 で速くなる（BDS 1.26.70.3 の tick ごとの位置から）
+    accel: Option<[f32; 3]>,
     /// エリトラで飛んでいる人に付いている
     pub(crate) attached: Option<ConnId>,
     owner_rid: i64,
@@ -74,15 +76,37 @@ fn add_packet(r: &Rocket) -> Vec<u8> {
 /// 打ち上げる。vel が Some ならその速さ（クロスボウ）、None なら真上へ。
 #[allow(clippy::too_many_arguments)]
 pub fn launch(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, owner: Option<ConnId>, from: [f32; 3], vel: [f32; 3], tag: Option<Compound>, straight: bool, attached: Option<ConnId>, out: &mut Outbox, rng: &mut Rng) {
+    let rid = launch_quiet(ents, sessions, shared, owner, from, vel, tag, straight, attached, out, rng);
+    if let Some(r) = ents.mobs.rockets.get(&rid) {
+        send_to(out, &r.viewers, &mob_sound("launch", from, "minecraft:fireworks_rocket"));
+    }
+}
+
+/// 花火を出す（音は鳴らさない）。
+fn launch_quiet(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, owner: Option<ConnId>, from: [f32; 3], vel: [f32; 3], tag: Option<Compound>, straight: bool, attached: Option<ConnId>, out: &mut Outbox, rng: &mut Rng) -> u64 {
     let flight = tag.as_ref().and_then(|t| t.compound("Fireworks")).and_then(|f| f.int("Flight")).unwrap_or(1).clamp(0, 3) as u32;
     let life = (flight + 1) * 10 + rng.range(0, 5) as u32 + rng.range(0, 6) as u32;
     let rid = shared.next_entity_id();
     let viewers: HashSet<ConnId> = sessions.iter().filter(|(_, o)| o.state == State::InGame && o.wants_chunk((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4)).map(|(&i, _)| i).collect();
     let owner_rid = owner.and_then(|o| sessions.get(&o)).map(|s| s.runtime_id as i64).unwrap_or(-1);
-    let r = Rocket { rid, pos: from, vel, age: 0, life: if straight { life.max(20) } else { life }, tag, owner, straight, attached, owner_rid, viewers };
+    let r = Rocket { rid, pos: from, vel, age: 0, life: if straight { life.max(20) } else { life }, tag, owner, straight, attached, owner_rid, viewers, accel: None };
     send_to(out, &r.viewers, &add_packet(&r));
-    send_to(out, &r.viewers, &mob_sound("launch", from, "minecraft:fireworks_rocket"));
     ents.mobs.rockets.insert(rid, r);
+    rid
+}
+
+/// クロスボウで撃つ花火（BDS 1.26.70.3 で向き 3 通りを測った）: 目の高さから、向き × 0.03 のゆっくりした速さで出て、
+/// 毎 tick 速さ × 1.05 + 向き × 0.03 で速くなる。launch の音は 1 回動いたあとの位置で（種類なし）。
+/// 床・天井をかすめると滑る（爆発しない）。寿命は手で打ち上げるのと同じ。
+pub fn launch_shot(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, owner: ConnId, from: [f32; 3], dir: [f32; 3], tag: Option<Compound>, out: &mut Outbox, rng: &mut Rng) {
+    let mut v = dir.map(|x| x * 0.03);
+    for x in v.iter_mut() {
+        *x += (rng.f32() - 0.5) * 0.004;
+    }
+    let rid = launch_quiet(ents, sessions, shared, Some(owner), from, v, tag, true, None, out, rng);
+    if let Some(r) = ents.mobs.rockets.get_mut(&rid) {
+        r.accel = Some(dir);
+    }
 }
 
 /// お祝いの花火（襲撃に勝った村人。raid.rs）: 色をでたらめにした星 1 つ・Flight 0〜2 をまっすぐ上へ（モブの tick の中なので m に入れる）
@@ -102,7 +126,7 @@ pub(super) fn celebrate(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId
     let life = (flight as u32 + 1) * 10 + rng.range(0, 5) as u32 + rng.range(0, 6) as u32;
     let rid = shared.next_entity_id();
     let viewers: HashSet<ConnId> = sessions.iter().filter(|(_, o)| o.state == State::InGame && o.dim == 0 && o.wants_chunk_in(0, (from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4)).map(|(&i, _)| i).collect();
-    let r = Rocket { rid, pos: from, vel: [(rng.f32() - 0.5) * 0.002, 0.05, (rng.f32() - 0.5) * 0.002], age: 0, life, tag: Some(tag), owner: None, straight: false, attached: None, owner_rid: -1, viewers };
+    let r = Rocket { rid, pos: from, vel: [(rng.f32() - 0.5) * 0.002, 0.05, (rng.f32() - 0.5) * 0.002], age: 0, life, tag: Some(tag), owner: None, straight: false, attached: None, owner_rid: -1, accel: None, viewers };
     send_to(out, &r.viewers, &add_packet(&r));
     send_to(out, &r.viewers, &mob_sound("launch", from, "minecraft:fireworks_rocket"));
     m.rockets.insert(rid, r);
@@ -128,13 +152,25 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                 _ => r.life = r.age,
             }
         } else if r.straight {
-            // まっすぐ: 当たったら爆発
-            let next = [0, 1, 2].map(|i| r.pos[i] + r.vel[i]);
-            let b = [next[0].floor() as i32, next[1].floor() as i32, next[2].floor() as i32];
-            let hit_block = terrain.boxes(shared, b).iter().any(|bx| {
-                let l = [next[0] - b[0] as f32, next[1] - b[1] as f32, next[2] - b[2] as f32];
-                l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5]
-            });
+            // まっすぐ: 当たったら爆発（クロスボウの花火は速くなりながら飛び、床・天井では滑る）
+            if let Some(dir) = r.accel {
+                r.vel = [0, 1, 2].map(|i| r.vel[i] * 1.05 + dir[i] * 0.03);
+            }
+            let mut next = [0, 1, 2].map(|i| r.pos[i] + r.vel[i]);
+            let mut blocked = |next: [f32; 3]| {
+                let b = [next[0].floor() as i32, next[1].floor() as i32, next[2].floor() as i32];
+                terrain.boxes(shared, b).iter().any(|bx| {
+                    let l = [next[0] - b[0] as f32, next[1] - b[1] as f32, next[2] - b[2] as f32];
+                    l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5]
+                })
+            };
+            let mut hit_block = blocked(next);
+            if hit_block && r.accel.is_some() && !blocked([next[0], r.pos[1], next[2]]) {
+                // 床・天井: 縦の速さを消して滑る
+                next[1] = r.pos[1];
+                r.vel[1] = 0.0;
+                hit_block = false;
+            }
             let hit_body = sessions.iter().any(|(&id, s)| {
                 Some(id) != r.owner && s.state == State::InGame && !s.dead && (next[0] - s.position[0]).abs() < 0.5 && (next[2] - s.position[2]).abs() < 0.5 && next[1] > s.position[1] - 1.72 && next[1] < s.position[1] + 0.3
             }) || list.values().any(|mb| {
@@ -144,6 +180,9 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
             r.pos = next;
             if hit_block || hit_body {
                 r.life = r.age;
+            }
+            if r.accel.is_some() && r.age == 1 {
+                send_to(out, &r.viewers, &mob_sound("launch", r.pos, ""));
             }
         } else {
             r.vel = [r.vel[0] * 1.15, r.vel[1] + 0.04, r.vel[2] * 1.15];
