@@ -3175,6 +3175,12 @@ fn damage(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             // 殴られた直後の無敵（10 tick）で減らなくても BDS は success（12/8 BDS で続けて打って確かめた）
             let cooling = w.ents.mobs.list.get(&r).is_some_and(|m| m.dead.is_none() && m.age < m.immune_until && amount > 0);
             let dealt = w.ents.mobs.list.get_mut(&r).map(|m| m.hurt(amount as f32, &hit, w.out)).unwrap_or(0.0);
+            // 殴った人がクリエイティブなら、乗り物は 1 回で壊れて何も落とさない
+            if by_player.is_some_and(|(p, _)| w.sessions.get(&p).is_some_and(|s| s.game_mode == 1)) {
+                if let Some(m) = w.ents.mobs.list.get_mut(&r) {
+                    super::mobs::creative_break(m);
+                }
+            }
             // 防具立ては体力が減らない（揺れる・壊れる）が、BDS は success を返す（entity_attack で確かめた）
             if dealt > 0.0 || stand || cooling {
                 o.ok("commands.damage.success", sv![name]);

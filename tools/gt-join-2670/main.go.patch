@@ -297,7 +297,7 @@
  				fmt.Printf("[%s] ブロックエンティティ %v %s\n", name, p.Position, nbtTypes(p.NBTData))
  			} else {
  				fmt.Printf("[%s] ブロックエンティティ %v %v\n", name, p.Position, p.NBTData)
-@@ -1401,6 +1625,9 @@
+@@ -1401,9 +1625,30 @@
  			}
  			mmu.Unlock()
  		case *packet.SetActorData:
@@ -307,9 +307,37 @@
  			if mode == "mob" {
  				fmt.Printf("[%s] 状態 rid=%d flags=%v property=%v %v\n", name, p.EntityRuntimeID, p.EntityMetadata[0], p.EntityProperties.IntegerProperties, p.EntityProperties.FloatProperties)
  			}
-@@ -1416,14 +1643,34 @@
++			if os.Getenv("KARO_SHOW_DATA") != "" { // モブの状態の変化（アイテムをモブに使う突き合わせ用。tools/use-cmp/mobuse.py）
++				entMu.Lock()
++				ty := entSeen[p.EntityRuntimeID]
++				entMu.Unlock()
++				keys := make([]int, 0, len(p.EntityMetadata))
++				for k := range p.EntityMetadata {
++					keys = append(keys, int(k))
++				}
++				sort.Ints(keys)
++				fmt.Printf("[%s] データ %s rid=%d :", name, ty, p.EntityRuntimeID)
++				for _, k := range keys {
++					fmt.Printf(" %d=%v", k, p.EntityMetadata[uint32(k)])
++				}
++				if len(p.EntityProperties.IntegerProperties)+len(p.EntityProperties.FloatProperties) > 0 {
++					fmt.Printf(" 性質=%v %v", p.EntityProperties.IntegerProperties, p.EntityProperties.FloatProperties)
++				}
++				fmt.Println()
++			}
+ 		case *packet.AvailableActorIdentifiers:
+ 			fmt.Printf("[%s] エンティティの一覧 %dB\n", name, len(p.SerialisedEntityIdentifiers))
+ 			censusActors(p.SerialisedEntityIdentifiers)
+@@ -1415,15 +1660,41 @@
+ 			if mode == "mob" {
  				fmt.Printf("[%s] 手に持つ rid=%d id=%d\n", name, p.EntityRuntimeID, p.NewItem.Stack.NetworkID)
  			}
++			if os.Getenv("KARO_SHOW_DATA") != "" {
++				entMu.Lock()
++				ty := entSeen[p.EntityRuntimeID]
++				entMu.Unlock()
++				fmt.Printf("[%s] 持ち物 %s rid=%d slot=%d id=%d 数=%d\n", name, ty, p.EntityRuntimeID, p.InventorySlot, p.NewItem.Stack.NetworkID, p.NewItem.Stack.Count)
++			}
  		case *packet.LevelEvent:
 -			fmt.Printf("[%s] 出来事(場所) %d data=%d\n", name, p.EventType, p.EventData)
 +			fmt.Printf("[%s] 出来事(場所) %d data=%d %v%s\n", name, p.EventType, p.EventData, p.Position, tsNow())
@@ -344,7 +372,7 @@
  			for _, a := range p.Attributes {
  				switch a.Name {
  				case "minecraft:health":
-@@ -1444,7 +1691,7 @@
+@@ -1444,7 +1715,7 @@
  			}
  			cmu.Unlock()
  		case *packet.MobEffect:
@@ -353,7 +381,7 @@
  		case *packet.SetActorMotion:
  			fmt.Printf("[%s] ノックバック rid=%d %v\n", name, p.EntityRuntimeID, p.Velocity)
  		case *packet.Animate:
-@@ -1457,10 +1704,34 @@
+@@ -1457,10 +1728,34 @@
  			if !strings.Contains(p.EntityType, "zombie") {
  				fmt.Printf("[%s] 出た %s rid=%d\n", name, p.EntityType, p.EntityRuntimeID)
  			}
@@ -388,7 +416,7 @@
  			if strings.Contains(p.EntityType, ":") && !strings.HasPrefix(p.EntityType, "minecraft:") {
  				// 独自モブ: property と見た目の値（variant 2・scale 38・mark_variant 43・幅 53・高さ 54・skin_id 104・当たりの箱 118）
  				fmt.Printf("[%s] 独自モブ %s property int=%v float=%v variant=%v scale=%v mark=%v 幅=%v 高さ=%v skin=%v 箱=%v flags=%v\n", name, p.EntityType,
-@@ -1469,10 +1740,17 @@
+@@ -1469,10 +1764,17 @@
  			}
  		case *packet.RemoveActor:
  			fmt.Printf("[%s] 消えた %d\n", name, p.EntityUniqueID)
@@ -407,7 +435,7 @@
  		case *packet.TakeItemActor:
  			fmt.Printf("[%s] 拾った: 物=%d 人=%d\n", name, p.ItemEntityRuntimeID, p.TakerEntityRuntimeID)
  		case *packet.InventorySlot:
-@@ -1509,6 +1787,8 @@
+@@ -1509,6 +1811,8 @@
  			}
  		case *packet.ContainerOpen:
  			fmt.Printf("[%s] 入れ物を開いた: window=%d type=%d\n", name, p.WindowID, p.ContainerType)
@@ -416,7 +444,7 @@
  		case *packet.SetPlayerGameType:
  			fmt.Printf("[%s] ゲームモード: %d\n", name, p.GameType)
  		case *packet.SetTime:
-@@ -1523,6 +1803,32 @@
+@@ -1523,6 +1827,32 @@
  				fmt.Printf("[%s] 一覧: action=%d %s skin=%dx%d\n", name, e.ActionType, e.Username, e.Skin.SkinImageWidth, e.Skin.SkinImageHeight)
  			}
  		}
@@ -449,7 +477,7 @@
  		if lc, ok := pk.(*packet.LevelChunk); ok && counts["*packet.LevelChunk"] == 1 {
  			fmt.Printf("最初のチャンク %v sub=%d %dB\n", lc.Position, lc.SubChunkCount, len(lc.RawPayload))
  		}
-@@ -1557,3 +1863,11 @@
+@@ -1557,3 +1887,11 @@
  	_ = conn.WritePacket(&packet.ServerBoundLoadingScreen{Type: packet.LoadingScreenTypeStart})
  	_ = conn.WritePacket(&packet.ServerBoundLoadingScreen{Type: packet.LoadingScreenTypeEnd})
  }

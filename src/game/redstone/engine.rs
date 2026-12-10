@@ -974,6 +974,83 @@ impl Engine {
     }
 
     /// 中身の量から強さ
+    /// 棚: 信号を受けると powered_bit が立ち、同じ向きの通電した隣とつながる（3 つまで。powered_shelf_type = 0 単独・1 右端・2 中・
+    /// 3 左端。左右は正面から見た向き）。BDS 1.26.70.3 で測った決まり:
+    /// - 入るとき: 左右とも単独なら中になる。そうでなければ左（単独か 2 つ組の右端）へ付く。左が無理なら右（単独か 2 つ組の左端）へ。
+    /// - 切れるとき・隣が無くなったとき: 残った側が縮む（中 → 端・端 → 単独）。あとから付け直すことはない。
+    fn shelf(&mut self, t: &Table, w: &mut dyn World, p: P, r: u32, on: bool, pw: bool) {
+        let Some((_, f, _, _)) = shelf_info(w, p) else { return };
+        let (lp, rp) = shelf_sides(p, f);
+        if pw && !on {
+            let (l, rr) = (shelf_link(w, lp, f), shelf_link(w, rp, f));
+            let l_single = l.is_some_and(|x| x.1 == 0);
+            let r_single = rr.is_some_and(|x| x.1 == 0);
+            // 2 つ組の端か（3 つ組の端なら、その向こうは中）
+            let l_pair = l.is_some_and(|x| x.1 == 1) && shelf_link(w, shelf_sides(lp, f).0, f).is_some_and(|x| x.1 == 3);
+            let r_pair = rr.is_some_and(|x| x.1 == 3) && shelf_link(w, shelf_sides(rp, f).1, f).is_some_and(|x| x.1 == 1);
+            let ty = if l_single && r_single {
+                self.shelf_set(t, w, lp, l.unwrap().0, true, 3);
+                self.shelf_set(t, w, rp, rr.unwrap().0, true, 1);
+                2
+            } else if l_single || l_pair {
+                self.shelf_set(t, w, lp, l.unwrap().0, true, if l_single { 3 } else { 2 });
+                1
+            } else if r_single || r_pair {
+                self.shelf_set(t, w, rp, rr.unwrap().0, true, if r_single { 1 } else { 2 });
+                3
+            } else {
+                0
+            };
+            self.shelf_set(t, w, p, r, true, ty);
+            w.fx(Fx::Sound("activate", p, -1));
+        } else if !pw && on {
+            self.shelf_set(t, w, p, r, false, 0);
+            w.fx(Fx::Sound("deactivate", p, -1));
+            self.shelf_shrink(t, w, lp);
+            self.shelf_shrink(t, w, rp);
+        } else if on {
+            self.shelf_shrink(t, w, p);
+        }
+    }
+
+    /// つながる相手がいなくなった棚を縮める
+    fn shelf_shrink(&mut self, t: &Table, w: &mut dyn World, q: P) {
+        let Some((r, f, on, ty)) = shelf_info(w, q) else { return };
+        if !on || ty == 0 {
+            return;
+        }
+        let (lp, rp) = shelf_sides(q, f);
+        let has_l = shelf_link(w, lp, f).is_some_and(|x| matches!(x.1, 2 | 3));
+        let has_r = shelf_link(w, rp, f).is_some_and(|x| matches!(x.1, 1 | 2));
+        let want = match (ty, has_l, has_r) {
+            (1, true, _) => 1,
+            (3, _, true) => 3,
+            (2, true, true) => 2,
+            (2, true, false) => 1,
+            (2, false, true) => 3,
+            _ => 0,
+        };
+        self.shelf_set(t, w, q, r, true, want);
+    }
+
+    fn shelf_set(&mut self, t: &Table, w: &mut dyn World, q: P, r: u32, on: bool, ty: i32) {
+        let r2 = state::set(w.blocks(), r, &[("powered_bit", V::B(on)), ("powered_shelf_type", V::I(ty))]);
+        if r2 == r {
+            return;
+        }
+        self.put(t, w, q, r2);
+        // BDS は、変わった棚のブロックエンティティも送り直す
+        let mut be = w.be(q).unwrap_or_default();
+        if be.str("id") != Some("Shelf") {
+            be = Compound::new();
+            be.insert("id", Value::String("Shelf".into()));
+        }
+        be.insert("x", Value::Int(q[0]));
+        be.insert("y", Value::Int(q[1]));
+        be.insert("z", Value::Int(q[2]));
+        w.fx(Fx::Be(q, be));
+    }
+
     fn measure(&mut self, t: &Table, w: &mut dyn World, q: P, r: u32) -> Option<u8> {
         if t.flags(r) & MEASURABLE == 0 {
             return None;
@@ -1007,6 +1084,21 @@ impl Engine {
                     };
                     ((rot / 45).rem_euclid(8) + 1) as u8
                 }
+            }
+            // 棚: 物の入っている場所のビット（左 1・中 2・右 4。数は関係ない。BDS 1.26.70.3 で 8 通りを測った）
+            _ if n.ends_with("_shelf") => {
+                let Some(be) = w.be(q) else { return Some(0) };
+                let mut v = 0u8;
+                if let Some(Value::List(_, items)) = be.get("Items") {
+                    for (i, it) in items.iter().take(3).enumerate() {
+                        if let Value::Compound(c) = it {
+                            if c.int("Count").unwrap_or(0) > 0 && c.str("Name").is_some_and(|n| !n.is_empty()) {
+                                v |= 1 << i;
+                            }
+                        }
+                    }
+                }
+                v
             }
             // 書見台: 開いているページの位置（blocks/lectern.rs）
             "lectern" => {
@@ -1337,6 +1429,10 @@ impl Engine {
                     }
                 }
             }
+            K::Shelf { on } => {
+                let pw = self.power_at(t, w, p, None) > 0;
+                self.shelf(t, w, p, r, on, pw);
+            }
             K::Bell => {
                 let on = self.power_at(t, w, p, None) > 0;
                 if self.edge(p, on) == Some(true) {
@@ -1633,6 +1729,33 @@ fn disc_signal(name: &str) -> u8 {
         "" => 0,
         _ => 1,
     }
+}
+
+/// 棚なら（番号, 向き 0 南・1 西・2 北・3 東, 通電, powered_shelf_type）
+pub fn shelf_info(w: &mut dyn World, q: P) -> Option<(u32, usize, bool, i32)> {
+    let r = w.get(q);
+    let b = w.blocks();
+    if !state::short(b, r).ends_with("_shelf") {
+        return None;
+    }
+    let f = match state::get_s(b, r, "minecraft:cardinal_direction") {
+        Some("south") => 0,
+        Some("west") => 1,
+        Some("north") => 2,
+        _ => 3,
+    };
+    Some((r, f, state::get_i(b, r, "powered_bit").unwrap_or(0) != 0, state::get_i(b, r, "powered_shelf_type").unwrap_or(0)))
+}
+
+/// 正面から見た（左, 右）の隣（南向きなら左は西）
+pub fn shelf_sides(p: P, f: usize) -> (P, P) {
+    let d = [[-1, 0], [0, -1], [1, 0], [0, 1]][f & 3];
+    ([p[0] + d[0], p[1], p[2] + d[1]], [p[0] - d[0], p[1], p[2] - d[1]])
+}
+
+/// つながれる隣（同じ向きで通電している棚）の（番号, 型）
+fn shelf_link(w: &mut dyn World, q: P, f: usize) -> Option<(u32, i32)> {
+    shelf_info(w, q).filter(|x| x.1 == f && x.2).map(|x| (x.0, x.3))
 }
 
 fn container_slots(n: &str) -> usize {

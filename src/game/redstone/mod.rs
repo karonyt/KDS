@@ -470,7 +470,7 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
     for f in fx {
         match f {
             Fx::Sound(name, p, data) => {
-                let pkt = if name == "fizz" || name.starts_with("piston.") { sound_corner(name, p, data) } else { super::blocks::sound(name, p, data) };
+                let pkt = if name == "fizz" || name.starts_with("piston.") || matches!(name, "activate" | "deactivate") { sound_corner(name, p, data) } else { super::blocks::sound(name, p, data) };
                 out.broadcast(sessions, &pkt, None);
                 crate::script::host::world1::redstone_sound(shared, super::dim::current(), name, p, data);
             }

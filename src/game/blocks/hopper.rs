@@ -855,6 +855,10 @@ pub enum ReplaceErr {
 /// 入れ物の slot 番目を置き換える（/replaceitem block … slot.container）。開いている人へも送る。
 pub fn replace_slot(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, p: P, slot: i32, st: Option<Stack>, keep: bool) -> Result<(), ReplaceErr> {
     let c = Ctx::new(shared).ok_or(ReplaceErr::NoContainer)?;
+    // 棚（中身の持ち方が違う。blocks/touch.rs）
+    if c.name(c.get(p)).ends_with("_shelf") {
+        return super::touch::shelf_replace(&c, sessions, out, p, slot, st, keep);
+    }
     let mut acc = Acc::new(&c);
     let mut bw = shared.bw().lock().unwrap();
     let mut cont = acc.open(&mut bw, p).ok_or(ReplaceErr::NoContainer)?;
