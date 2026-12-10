@@ -53,6 +53,7 @@ pub mod npc;
 pub mod phantom;
 pub mod vdoor;
 pub mod bp_gear;
+pub mod build;
 pub mod door_break;
 pub mod ravager;
 pub mod zhunt;
@@ -279,6 +280,8 @@ pub struct Mob {
     pub carried: Option<u32>,
     /// 木の扉を壊せる（door_break.rs。1 ゾンビの仲間・2 襲撃のヴィンディケーター）
     pub door_break: u8,
+    /// 人が組み立てた（build.rs。アイアンゴーレムは人にやり返さない）
+    pub player_made: bool,
     /// 村人の種類（MarkVariant。0 平原・1 砂漠・2 ジャングル・3 サバンナ・4 雪・5 沼・6 タイガ。湧いた所のバイオームで決める）
     pub mark: i32,
     /// 2 つめの色（熱帯魚の模様の色。metadata 82・保存は Color2）
@@ -1013,6 +1016,7 @@ impl Mobs {
             captain: false,
             carried: None,
             door_break: 0,
+            player_made: false,
             mark: mark0,
             color2,
             hang: None,
@@ -1204,6 +1208,9 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
     }
     if m.door_break != 0 {
         c.insert("KaroBreakDoors", Value::Byte(m.door_break as i8));
+    }
+    if m.player_made {
+        c.insert("KaroPlayerMade", Value::Byte(1));
     }
     if m.convert_at > 0 {
         c.insert("KaroConvertIn", Value::Int(m.convert_at.saturating_sub(m.age) as i32));
@@ -1460,6 +1467,7 @@ impl Mobs {
         m.captain = c.int("KaroCaptain") == Some(1);
         m.carried = c.int("KaroCarried").map(|b| b as u32).filter(|b| shared.blocks.by_hash(*b).is_some());
         m.door_break = c.int("KaroBreakDoors").unwrap_or(0).clamp(0, 2) as u8;
+        m.player_made = c.int("KaroPlayerMade").unwrap_or(0) != 0;
         if let Some(t) = c.int("KaroConvertIn").filter(|&t| t > 0) {
             m.convert_at = m.age + t as u64;
         }
@@ -1864,8 +1872,8 @@ impl Mob {
         let had = aimed(self);
         ai::on_hurt(self, by, rng);
         // アイアンゴーレムは、自分を傷つけた人にやり返す（BDS 1.26.70.3: 矢でも雪玉でも mob.warning。12/10 までは村人を殴った人だけだった）。
-        // 人が作ったゴーレムはやり返さないが、KDS にはまだゴーレムを作る仕組みが無い
-        if let (true, Some(p)) = (self.def().id == "minecraft:iron_golem", by) {
+        // 人が作ったゴーレム（build.rs）は人にやり返さない
+        if let (true, Some(p)) = (self.def().id == "minecraft:iron_golem" && !self.player_made, by) {
             self.ai.x.owner = Some(p);
             self.ai.x.until = self.age + 600;
             self.ai.x.prey = None;
