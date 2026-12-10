@@ -326,9 +326,12 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                     let d = mb.def();
                     mb.dead.is_none() && mb.dim == a.dim && !a.ex.pierced.contains(r) && **r != a.owner && (a.ex.fireball < 6 || (d.id != super::wither::ID && mb.hang.is_none() && mb.stand.is_none())) && (p[0] - mb.pos[0]).abs() < d.width / 2.0 + 0.1 && (p[2] - mb.pos[2]).abs() < d.width / 2.0 + 0.1 && p[1] > mb.pos[1] - 0.1 && p[1] < mb.pos[1] + d.height
                 });
-                if let Some((&r, _)) = h {
+                if let Some((&r, mb)) = h {
                     hit = Some(Hit2::Mob(r));
-                    stop = p;
+                    // 当たった所 = 道すじが相手の箱に入る点（BDS 1.26.70.3: 正面が 5.65 のラクダに bow.hit が 5.65 ちょうど）
+                    let d = mb.def();
+                    let bx = [mb.pos[0] - d.width / 2.0, mb.pos[1], mb.pos[2] - d.width / 2.0, mb.pos[0] + d.width / 2.0, mb.pos[1] + d.height, mb.pos[2] + d.width / 2.0];
+                    stop = super::thrown::entry(a.pos, a.vel, [0, 0, 0], bx, 1.0).unwrap_or(p);
                     break 'walk;
                 }
             }
@@ -424,13 +427,14 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             d
         };
         let mut done = false;
+        let mut bounced = false;
         match hit {
             Some(Hit2::Mob(r)) if list.get(&r).is_some_and(|mb| mb.stand.is_some()) => {
                 // 防具立て: 撃った人が殴ったのと同じ（撃った人がいなければすぐ壊れる）。矢は消えて bow.hit の音（BDS）
                 let shooter = a.shooter.map(|(sh, _, _)| sessions.get(&sh).is_some_and(|s| s.game_mode == 1));
                 if let Some(mb) = list.get_mut(&r) {
                     super::armor_stand::shot(mb, shooter, out);
-                    send_to(out, &mb.viewers, &mob_sound("bow.hit", stop, ""));
+                    send_to(out, &mb.viewers, &mob_sound("bow.hit", stop, "minecraft:arrow"));
                 }
                 a.ex.pierced.push(r);
                 done = true;
@@ -482,9 +486,19 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 gone.push(a.rid);
                 continue;
             }
+            Some(Hit2::Mob(r)) if a.ex.fireball == 0 && list.get(&r).is_some_and(|mb| mb.def().id == "minecraft:enderman") => {
+                // エンダーマンには当たらない: 矢は通り抜け、エンダーマンは瞬間移動で逃げる（BDS 1.26.70.3。12/10 までは傷を受けていた）
+                if let Some(mb) = list.get_mut(&r) {
+                    mb.ai.tp_cd = 0;
+                    mb.immune_until = mb.immune_until.max(mb.age + 10);
+                }
+                a.ex.pierced.push(r);
+            }
             Some(Hit2::Mob(r)) => {
                 // 当たった音（BDS 1.26.66: 矢 bow.hit・トライデント item.trident.hit。12/8 gt-join cmb の音）
-                send_to(out, &a.viewers, &mob_sound(if a.ex.trident.is_some() { "item.trident.hit" } else { "bow.hit" }, stop, ""));
+                // 音の出どころは飛んできた物（BDS 1.26.70.3: ent = minecraft:arrow / minecraft:thrown_trident）
+                let (snd, who) = if a.ex.trident.is_some() { ("item.trident.hit", "minecraft:thrown_trident") } else { ("bow.hit", "minecraft:arrow") };
+                send_to(out, &a.viewers, &mob_sound(snd, stop, who));
                 if let Some(mb) = list.get_mut(&r) {
                     let wet = aquatic(&mb.def().id) || raining;
                     let mut dmg = arrow_dmg(a, wet);
@@ -492,20 +506,43 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                         dmg = super::dragon::part_damage(mb, dmg, Some(stop));
                     }
                     let looting = 0;
-                    let h = Hit { player: a.shooter.map(|(sh, _, _)| (sh, looting)), fire: false, from: Some(a.pos), kb: 0.25 * a.ex.punch as f32, cause: "projectile" };
+                    // 吹き飛ぶ向きは矢の飛ぶ向き（BDS 1.26.70.3: 拡散の斜めの矢でも、まっすぐ後ろへ飛ぶ）
+                    let dir = [a.vel[0], a.vel[2]];
+                    let h = Hit { player: a.shooter.map(|(sh, _, _)| (sh, looting)), fire: false, from: Some([mb.pos[0] - dir[0], mb.pos[1], mb.pos[2] - dir[1]]), kb: 0.0, cause: "projectile" };
                     let dealt = mb.hurt(dmg, &h, out);
+                    // 傷が入らなかった矢（傷を受けた直後の守りなど）は、跳ね返って落ちる（BDS 1.26.70.3: 拡散のクロスボウの 3 本が同時に当たると、
+                    // 傷と吹き飛びは 1 本ぶんで、残りの 2 本は 1.6 ブロック手前の床に落ちた。Java と同じ「速さ × −0.1」）
+                    if dealt <= 0.0 && a.ex.trident.is_none() && mb.dead.is_none() && mb.health > 0.0 {
+                        bounced = true;
+                    }
+                    // 衝撃（punch）: 0.64×段 がもう 1 回（I 0.84・II 1.48。12/10 までは 0.4+0.25×段 だった）
+                    if dealt > 0.0 && a.ex.punch > 0 {
+                        mb.knock(dir, 0.64 * a.ex.punch as f32);
+                    }
                     if dealt > 0.0 && a.ex.flame {
                         mb.fire_ticks = mb.fire_ticks.max(100);
                         mb.meta_dirty = true;
                     }
                     if dealt > 0.0 {
                         for (eid, amp, tk) in tipped_effects(a.ex.tip) {
-                            mb.add_effect(eid, amp, tk, true, out);
+                            if crate::game::effects::is_instant(eid) {
+                                // 即時ダメージは矢の傷のあと。守りが残っているので、矢の傷より大きい分だけ入る（BDS: 負傷 I の矢は上乗せなし・II は 12 との差）。
+                                // BDS は傷の出来事（data 14）を 2 回送り、吹き飛びも 2 回重ねる（矢と合わせて 0.4→0.6→0.7）
+                                let harm = (eid == crate::game::effects::INSTANT_DAMAGE) != mb.def().undead;
+                                let n = if harm { 2 } else { 1 };
+                                for _ in 0..n {
+                                    if mb.instant(eid, amp, 1.0, true, Some(&h), out) <= 0.0 && harm {
+                                        mb.bump("magic", dir, out);
+                                    }
+                                }
+                            } else {
+                                mb.add_effect(eid, amp, tk, true, out);
+                            }
                         }
                     }
                     if dealt > 0.0 {
                         if let Some((sh, _, _)) = a.shooter {
-                            ai::on_hurt(mb, Some(sh), rng);
+                            mb.anger(Some(sh), rng, out);
                         }
                     }
                     if let (Some(t), Some((sh, _, _))) = (&a.ex.trident, a.shooter) {
@@ -633,6 +670,11 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             None => {}
         }
         if hit.is_some() {
+            if bounced {
+                a.pos = stop;
+                a.vel = [-a.vel[0] * 0.1, -a.vel[1] * 0.1, -a.vel[2] * 0.1];
+                continue;
+            }
             if !done {
                 // 貫通: そのまま飛ぶ
                 a.pos = next;
@@ -892,7 +934,12 @@ fn give_back(s: &mut Session, shared: &Shared, st: Stack, slot: Option<u8>) -> b
 }
 
 fn terrain_rand(a: u64, b: u32) -> f32 {
+    // よく混ぜる（12/10 までは掛けて 1 回ずらすだけで、続けて撃つと会心の上乗せが 0.75 ずつ増える並びになっていた）
     let mut x = a.wrapping_mul(0x9e3779b97f4a7c15) ^ (b as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d049bb133111eb);
     x ^= x >> 31;
     (x >> 40) as f32 / (1u64 << 24) as f32
 }

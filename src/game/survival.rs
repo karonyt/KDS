@@ -548,8 +548,7 @@ impl Body {
         if self.age < self.spin_until {
             f |= 1 << 56;
         }
-        let (colour, ambient) = self.effects.colour();
-        pk::PlayerMeta { extra_flags: f, breathing: self.breathing || self.air >= self.max_air, air: self.air.clamp(-20, 32767) as i16, air_max: self.max_air as i16, effect_colour: colour, effect_ambient: ambient, flags2: if self.blocking { 1 << 7 } else { 0 }, ghost: self.spectator, seat: self.riding.map(|r| (r.1, r.2)), bed: self.sleeping, freeze: self.effects.freeze }
+        pk::PlayerMeta { extra_flags: f, breathing: self.breathing || self.air >= self.max_air, air: self.air.clamp(-20, 32767) as i16, air_max: self.max_air as i16, effect_bits: self.effects.visible(), effect_colour: self.effects.colour().0, effect_ambient: self.effects.colour().1, flags2: if self.blocking { 1 << 7 } else { 0 }, ghost: self.spectator, seat: self.riding.map(|r| (r.1, r.2)), bed: self.sleeping, freeze: self.effects.freeze }
     }
 }
 
@@ -1988,6 +1987,26 @@ pub fn set_on_fire(s: &mut Session, ticks: i32) {
     s.body.fire_ticks = s.body.fire_ticks.max(ticks);
 }
 
+/// スプラッシュポーションの即時回復・即時ダメージ（k = 効き目の割合。量は四捨五入）。
+pub fn instant_scaled(s: &mut Session, shared: &Shared, id: i32, amplifier: i32, k: f32) {
+    let lvl = (amplifier + 1).clamp(1, 30);
+    match id {
+        effects::INSTANT_HEALTH => {
+            let h = ((2i32 << lvl) as f32 * k).round();
+            if h > 0.0 {
+                heal(s, h, "Heal");
+            }
+        }
+        effects::INSTANT_DAMAGE => {
+            let d = ((3i32 << lvl) as f32 * k).round();
+            if d > 0.0 {
+                hurt(s, shared, d, Source::new("death.attack.magic", false, true, false));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn apply_instant(s: &mut Session, shared: &Shared, e: &Effect) {
     let lvl = e.level().clamp(1, 30);
     match e.id {
@@ -2194,7 +2213,7 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
             s.body.sent_meta = Some(m);
             let p = pk::set_actor_data_player_meta(s.runtime_id, s.client_tick, &m);
             // 空気だけ変わったなら自分だけ。フラグ・色が変わったら全員へ
-            let only_air = before.is_some_and(|b| b.extra_flags == m.extra_flags && b.effect_colour == m.effect_colour && b.effect_ambient == m.effect_ambient && b.breathing == m.breathing && b.flags2 == m.flags2 && b.ghost == m.ghost && b.bed == m.bed && b.freeze == m.freeze);
+            let only_air = before.is_some_and(|b| b.extra_flags == m.extra_flags && b.effect_bits == m.effect_bits && b.breathing == m.breathing && b.flags2 == m.flags2 && b.ghost == m.ghost && b.bed == m.bed && b.freeze == m.freeze);
             // 自分へはクライアントの tick で（古い tick だと自分の画面に当てない）、ほかの人へは 0
             s.queue(p);
             if !only_air {

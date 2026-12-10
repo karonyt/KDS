@@ -281,7 +281,17 @@ impl Effects {
         self.freeze != before
     }
 
-    /// 粒の色と「ビーコンの効果だけか」（metadata の EffectColor・EffectAmbience）。
+    /// 見える効果の並び（metadata 131 = VisibleMobEffects）。粒を出す効果を番号の小さい順に、1 つ 7 ビット（番号 × 2 + ビーコンの効果なら 1）で
+    /// 上から詰める。BDS 1.26.70.3: 速さ = 2・速さと毒 = 294・速さと力と毒 = 34086・粒なしの暗視は入らない・全部消すと 0。
+    /// 12/10 までは昔の 8・9 番（色・環境）を送っていた。今の BDS はそれを送らないので、実機では粒が出ていなかったはず（実機未確認）。
+    pub fn visible(&self) -> i64 {
+        let mut ids: Vec<(i32, bool)> = self.list.iter().filter(|e| e.particles && e.id > 0 && e.id < 64).map(|e| (e.id, e.ambient)).collect();
+        ids.sort();
+        ids.dedup_by_key(|x| x.0);
+        ids.iter().take(8).fold(0i64, |acc, &(id, amb)| (acc << 7) | ((id as i64) << 1) | amb as i64)
+    }
+
+    /// 粒の色と「ビーコンの効果だけか」（昔の metadata の EffectColor・EffectAmbience。今は Java 版のクライアントへ送るときだけ使う）。
     pub fn colour(&self) -> (i32, bool) {
         let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
         let mut ambient = true;

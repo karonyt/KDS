@@ -148,14 +148,13 @@ pub fn shot(m: &mut Mob, shooter: Option<bool>, out: &mut Outbox) {
     if m.dead.is_some() || m.health <= 0.0 {
         return;
     }
-    let death = match shooter {
-        Some(creative) => match struck(m, creative, out) {
-            Struck::Shook => return,
-            Struck::Broke => Death::Broke,
-            Struck::Creative => Death::Creative,
-        },
-        None => Death::Broke,
-    };
+    // BDS 1.26.70.3: サバイバルの人の矢でも 1 本で壊れる（出来事 1060・2017 と防具立てのアイテム。12/10 shoot.py。
+    // それまでは殴ったのと同じ「1 回めは揺れるだけ」にしていた）。クリエイティブの人の矢は落とさずに消す
+    let death = if shooter == Some(true) { Death::Creative } else { Death::Broke };
+    // 人の撃った矢は、当たった音（1061）も鳴る
+    if shooter.is_some() {
+        send_to(out, &m.viewers, &pk::level_event(1061, m.pos, 0));
+    }
     if super::dbg() {
         eprintln!("防具立て: {} に飛んできた物が当たって壊れる（{death:?}）", m.rid);
     }
