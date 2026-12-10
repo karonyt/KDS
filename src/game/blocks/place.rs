@@ -182,7 +182,8 @@ impl<'a> Ctx<'a> {
         }
         // 伸びたピストンの頭は支えになる（BDS 1.26.70.3: ろうそく・レール・カーペット・カカオを押し上げても壊れない。
         // 12/10 までは支えにならず、押した先で壊れていた）
-        self.name(rid).ends_with("piston_arm_collision")
+        // （上向きの頭の上の面だけ。横の面は支えにならない: 横に付いた松明・レバー・はしご・ボタンは落ちる）
+        face == 1 && self.name(rid).ends_with("piston_arm_collision") && super::state::get_i(&self.shared.blocks, rid, "facing_direction") == Some(1)
     }
     pub fn replaceable(&self, p: [i32; 3]) -> bool {
         if !crate::world::terrain_gen::y_in(p[1]) {
@@ -1172,7 +1173,8 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
             return true;
         }
         let s = c.get(side(p, opposite_face(f)));
-        return !c.is_air(s);
+        // ピストンの頭は支えにならない（BDS 1.26.70.3: 押し上げた石の横のはしご・ボタンは落ちた）
+        return !c.is_air(s) && !c.name(s).ends_with("piston_arm_collision");
     }
     if n == "frame" || n == "glow_frame" {
         // 掛けてあるブロック（facing_direction の向きの裏）が無くなると落ちる
@@ -1181,7 +1183,8 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     }
     if n.ends_with("_button") {
         let f = c.i(rid, "facing_direction").unwrap_or(1) as u8;
-        return !c.is_air(c.get(side(p, opposite_face(f.min(5)))));
+        let s = c.get(side(p, opposite_face(f.min(5))));
+        return !c.is_air(s) && !c.name(s).ends_with("piston_arm_collision");
     }
     if n == "lever" {
         let v = c.s(rid, "lever_direction").unwrap_or("up_north_south");
