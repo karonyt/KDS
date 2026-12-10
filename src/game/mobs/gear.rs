@@ -192,6 +192,77 @@ pub fn armor_packet(m: &Mob, t: &Tables) -> Option<Vec<u8>> {
 }
 
 /// 着ている物を見ている人へ送り直す
+/// 防具立てが手に持つ物（ディスペンサーから。BDS 1.26.70.3: 剣・つるはし・棒は持った。石・弓・トーテム・旗は落とした）
+fn hand_held(n: &str) -> bool {
+    HAND_HELD.contains(&n) || ["_sword", "_pickaxe", "_axe", "_shovel", "_hoe", "_spear"].iter().any(|x| n.ends_with(x))
+}
+
+// BDS 1.26.70.3 で防具立てに 1 つずつ: 持った = 剣・つるはし・斧・シャベル・クワ・槍・棒・骨・ブレイズロッド・ブリーズロッド・釣り竿・
+// ニンジン付きの棒・歪んだキノコ付きの棒・メイス・クロスボウ。落とした = 石・弓・トーテム・旗・望遠鏡・リード・竹・松明・羊毛
+const HAND_HELD: [&str; 9] = ["stick", "bone", "blaze_rod", "breeze_rod", "fishing_rod", "carrot_on_a_stick", "warped_fungus_on_a_stick", "mace", "crossbow"];
+
+/// ディスペンサーが前のモブ・防具立てに着せる・持たせる（その場所が空いているときだけ）。できたら true。
+/// BDS 1.26.70.3: 防具は素材ごとの armor.equip_*（頭は高さの 0.85・足は足元・ほかは真ん中。ent はそのモブ）・手に持たせる物は音なし
+pub fn dispense_onto(m: &mut Mob, one: Stack, t: &Tables, out: &mut Outbox) -> bool {
+    use super::armor_stand::{self as stand, Slot};
+    if m.dead.is_some() {
+        return false;
+    }
+    let name = t.name(one.id).to_string();
+    let n = name.trim_start_matches("minecraft:");
+    let slot = match stand::slot_of(&name, t.info(one.id)) {
+        Some(i) => Slot::Armor(i),
+        None if n == "shield" => Slot::Off,
+        None if hand_held(n) => Slot::Main,
+        None => return false,
+    };
+    if m.stand.is_some() {
+        return stand::replace(m, slot, Some(one), true, t, out).is_ok();
+    }
+    if !wears(m) {
+        return false;
+    }
+    let snd = stand::equip_sound(&name, t.info(one.id), slot);
+    match slot {
+        Slot::Armor(i) => {
+            if m.slot(i).is_some() {
+                return false;
+            }
+            m.set_slot(i, Some(one));
+            m.gear_mut().picked |= 1 << i;
+            refresh(m, t);
+            send(m, out, t);
+        }
+        Slot::Main => {
+            if m.equipment.is_some() {
+                return false;
+            }
+            m.set_slot(MAIN, Some(one));
+            m.gear_mut().picked |= 1 << MAIN;
+            super::send_to(out, &m.viewers, &crate::game::inventory::mob_equipment(m.rid, &m.equipment, 0, 0, t));
+        }
+        // モブの左手は持っていない（BDS はゾンビに盾を持たせる）
+        Slot::Off => return false,
+    }
+    m.persistent = true;
+    if let Some((snd, y)) = snd {
+        let (h, id) = (m.def().height * m.scale(), m.def().id.clone());
+        super::send_to(out, &m.viewers, &super::mob_sound(snd, [m.pos[0], m.pos[1] + h * y, m.pos[2]], &id));
+    }
+    true
+}
+
+/// ディスペンサーから着せられるモブか。BDS 1.26.70.3 で鉄のヘルメットを 1 回ずつ:
+/// 着た = ゾンビ・ハスク・ドラウンド・村人ゾンビ・ゾンビピグリン・スケルトン・ストレイ・沼地のスケルトン・ピグリン・ピグリンブルート・ウィッチ・エヴォーカー。
+/// 落とした = ウィザースケルトン・ピリジャー・ヴィンディケーター・エンダーマン・キツネ・アレイ・牛・豚・村人
+/// （定義の equip_item の有無とは合わない。1 回ずつなので、運で決まっている分があるかもしれない）
+fn wears(m: &Mob) -> bool {
+    matches!(
+        m.def().id.trim_start_matches("minecraft:"),
+        "zombie" | "husk" | "drowned" | "zombie_villager" | "zombie_villager_v2" | "zombie_pigman" | "skeleton" | "stray" | "bogged" | "piglin" | "piglin_brute" | "witch" | "evocation_illager"
+    )
+}
+
 pub fn send(m: &Mob, out: &mut Outbox, t: &Tables) {
     let pk = armor_packet(m, t).unwrap_or_else(|| crate::game::inventory::mob_armor(m.rid, &[], t));
     super::send_to(out, &m.viewers, &pk);

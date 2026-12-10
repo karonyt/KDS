@@ -305,7 +305,8 @@ pub fn equip_sound(name: &str, info: Option<&ItemInfo>, slot: Slot) -> Option<(&
             }
             let snd = if n == "elytra" {
                 "armor.equip_elytra"
-            } else if n.starts_with("leather_") {
+            } else if n.starts_with("leather_") || n == "turtle_helmet" {
+                // カメの甲羅は革の音（BDS 1.26.70.3 のディスペンサーで）
                 "armor.equip_leather"
             } else if n.starts_with("chainmail_") {
                 "armor.equip_chain"
@@ -317,6 +318,8 @@ pub fn equip_sound(name: &str, info: Option<&ItemInfo>, slot: Slot) -> Option<(&
                 "armor.equip_diamond"
             } else if n.starts_with("netherite_") {
                 "armor.equip_netherite"
+            } else if n.starts_with("copper_") {
+                "armor.equip_copper"
             } else {
                 "armor.equip_generic"
             };

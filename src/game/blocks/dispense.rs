@@ -44,8 +44,12 @@ enum Done {
     UsedQuiet,
     /// 何も使わず、煙だけ（相手のいないハサミ・ブラシ）
     Nothing,
-    /// 何も使わず、煙と block.click.fail（育てる物のない骨粉。data 1000・出す所で）
-    FailSmoke,
+    /// 何も使わず、煙と block.click.fail（出す所で。data は 育てる物のない骨粉 1000・火をつけられない火打石 -1）
+    FailSmoke(i32),
+    /// 1 個使った。カチッはその位置で（着せる・蝋を塗る: 前のブロックの角。BDS 1.26.70.3）
+    UsedAt([f32; 3]),
+    /// 耐久を減らした。カチッはその位置で（ハサミ: 前のブロックの真ん中）
+    WornAt(i32, [f32; 3]),
     /// 何もできなかった
     Fail,
     /// 落とす（ふつうの物）
@@ -147,14 +151,24 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
     let dir = DIRS[face as usize];
     let (shot, fail, dropped) = (matches!(done, Done::Shot | Done::ShotQuiet), matches!(done, Done::Fail), matches!(done, Done::Drop));
     // カチッの音の data: 落とすと空気のブロックの番号・バケツの入れ替えは 1000・使った/撃ったは -1・鳴らない物もある（BDS 1.26.70.3）
+    let click_at = match &done {
+        Done::UsedAt(q) | Done::WornAt(_, q) => Some(*q),
+        _ => None,
+    };
+    let done = match done {
+        Done::UsedAt(_) => Done::Used,
+        Done::WornAt(by, _) => Done::Worn(by),
+        d => d,
+    };
     let click: Option<i32> = match &done {
-        Done::Drop => Some(shared.air as i32),
+        // 落とすときの data は前のブロックの番号（空気 -604749536・石 -2144268767・大釜 1277015822）
+        Done::Drop => Some(c.get(front) as i32),
         // バケツを空けたとき（水・溶岩・粉雪・モブを出した）は 1000・すくったとき/瓶に水は -1
         Done::Swap(new) => Some(if shared.tables.name(new.id) == "minecraft:bucket" { 1000 } else { -1 }),
         Done::Used | Done::Shot | Done::Worn(_) => Some(-1),
         _ => None,
     };
-    let fail_smoke = matches!(done, Done::FailSmoke);
+    let fail_smoke = if let Done::FailSmoke(d) = &done { Some(*d) } else { None };
     match done {
         Done::Fail => {
             out.broadcast(sessions, &click_fail(&c, p), None);
@@ -175,7 +189,8 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
         Done::Used | Done::Shot | Done::ShotQuiet | Done::UsedQuiet => {
             take_one(&mut me.items, i);
         }
-        Done::Nothing | Done::FailSmoke => {}
+        Done::Nothing | Done::FailSmoke(_) => {}
+        Done::UsedAt(_) | Done::WornAt(..) => {}
         Done::Worn(by) => {
             let dur = shared.tables.info(st.id).map(|x| x.durability).unwrap_or(0);
             me.items[i] = crate::game::survival::damage_stack(st.clone(), by, dur);
@@ -210,10 +225,10 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
         out.broadcast(sessions, &pk::level_event(2000, mouth, smoke), None);
         // BDS は煙の次の tick に鳴る（ここでは同じ tick）
         if let Some(d) = click {
-            out.broadcast(sessions, &sound_data("block.click", mouth, d), None);
+            out.broadcast(sessions, &sound_data("block.click", click_at.unwrap_or(mouth), d), None);
         }
-        if fail_smoke {
-            out.broadcast(sessions, &sound_data("block.click.fail", mouth, 1000), None);
+        if let Some(d) = fail_smoke {
+            out.broadcast(sessions, &sound_data("block.click.fail", mouth, d), None);
         }
         if dropper && dropped {
             out.broadcast(sessions, &sound_at("block.click", [p[0] as f32, p[1] as f32, p[2] as f32]), None);
@@ -306,9 +321,7 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             if !crate::game::mobs::tnt::ignites(shared) {
                 return Done::Fail;
             }
-            if !c.replaceable(front) {
-                return Done::Drop;
-            }
+            // 前がふさがっていても出す（BDS 1.26.70.3: 前が石でも TNT が出て、石の上へ押し出された。12/10 までは落としていた）
             // 導火線の音は出す所で・TNT は面から 0.49 先のディスペンサーの真ん中の高さに出る
             // （BDS 1.26.70.3: y 120 の南向きで (x+0.5, 120.99, 0.49)。12/10 までは前のブロックの床の真ん中）
             let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2, at[2] + dir[2] * 0.7];
@@ -379,6 +392,15 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
                     }
                     None => Done::Drop,
                 },
+                // 蜜がいっぱいの巣からハチミツ入りの瓶（BDS 1.26.70.3: 巣が 0 に戻る・カチッ -1 だけ。5 未満なら瓶を落とす）
+                "glass_bottle" if matches!(fname.as_str(), "beehive" | "bee_nest") => {
+                    if state::get_i(&shared.blocks, fr, "honey_level").unwrap_or(0) >= 5 {
+                        tk.set(front, state::set(&shared.blocks, fr, &[("honey_level", V::I(0))]));
+                        make(shared, "honey_bottle", 0).map(Done::Swap).unwrap_or(Done::Used)
+                    } else {
+                        Done::Drop
+                    }
+                }
                 "glass_bottle" => {
                     let water = tk.liquid(front).is_some_and(|(r, _)| state::name(&shared.blocks, r).ends_with("water"));
                     match water.then(|| make(shared, "potion", 0)).flatten() {
@@ -388,11 +410,11 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
                     }
                 }
                 "bone_meal" => {
+                    // 粒は grow.rs の 2005 だけ（BDS 1.26.70.3。12/10 までは 1505 も送っていた）
                     if crate::game::ticking::grow::bone_meal(&mut tk, front) {
-                        tk.level_event(1505, front, 0);
                         Done::Used
                     } else {
-                        Done::FailSmoke
+                        Done::FailSmoke(1000)
                     }
                 }
                 _ => {
@@ -404,6 +426,16 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
                         tk.set(front, air);
                         crate::game::mobs::tnt::spawn_at_block(&mut tk.ents.mobs, shared, tk.sessions, tk.out, tk.rng, front, crate::game::mobs::tnt::FUSE);
                         Done::Worn(1)
+                    } else if fname == "candle" || fname.ends_with("_candle") || fname.ends_with("candle_cake") || fname == "campfire" || fname == "soul_campfire" {
+                        // ろうそく・焚き火に火をつける（BDS 1.26.70.3: ignite がそのブロックの角で鳴る。もうついていれば失敗）
+                        let lit = if fname.ends_with("campfire") { state::set(&shared.blocks, fr, &[("extinguished", V::B(false))]) } else { state::set(&shared.blocks, fr, &[("lit", V::B(true))]) };
+                        if lit != fr && tk.set(front, lit) {
+                            let corner = [front[0] as f32, front[1] as f32, front[2] as f32];
+                            tk.out.broadcast(tk.sessions, &sound_at("ignite", corner), None);
+                            Done::Worn(1)
+                        } else {
+                            Done::FailSmoke(-1)
+                        }
                     } else {
                         let before = tk.get(front);
                         crate::game::ticking::nature::start_fire(&mut tk, front);
@@ -411,7 +443,8 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
                             // 火をつけた音（ignite）は鳴らない（BDS 1.26.70.3: 煙とカチッだけ。12/10 までは鳴らしていた）
                             Done::Worn(1)
                         } else {
-                            Done::Fail
+                            // 火をつけられない（前が石・水など）: 煙と block.click.fail（data -1・出す所。12/10 まではブロックの角で煙なし）
+                            Done::FailSmoke(-1)
                         }
                     }
                 }
@@ -420,8 +453,9 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             r
         }
         _ if n.ends_with("shulker_box") => {
+            // 置けなければ煙だけ（BDS 1.26.70.3: 前が石だと何も出ない。12/10 までは落としていた）
             if !c.replaceable(front) {
-                return Done::Drop;
+                return Done::Nothing;
             }
             let rid = if st.block_rid != 0 { st.block_rid } else { t.item_block(&full, st.meta) };
             if rid == 0 {
@@ -449,6 +483,8 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
         "minecart" | "chest_minecart" | "hopper_minecart" | "tnt_minecart" | "command_block_minecart" => {
             let Some(spot) = crate::game::mobs::cart::place_spot(&mut ents.mobs, shared, front) else { return Done::Drop };
             let Some(def) = crate::game::mobs::tables().find(&full) else { return Done::Drop };
+            // 出る所は面から 0.625 先（BDS 1.26.70.3: 真ん中から 1.125。12/10 まではレールのブロックの真ん中）
+            let spot = [spot[0] + dir[0] * 0.125, spot[1], spot[2] + dir[2] * 0.125];
             ents.mobs.spawn(shared, def, spot, face_yaw(face), true);
             Done::Used
         }
@@ -456,10 +492,13 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             let chest = n.ends_with("_chest_boat");
             let wood = n.trim_end_matches("_chest_boat").trim_end_matches("_boat").trim_end_matches("_raft");
             let below = c.name(c.get([front[0], front[1] - 1, front[2]])).to_string();
+            // 出る所は真ん中から 1.5 先・前が水ならその上の段・下が水なら少し沈めて
+            // （BDS 1.26.70.3: 南向き y 120 で z = 面 + 1.0・知らせの高さ 121.375 / 121.3 = 足元 121.0 / 120.925。12/10 までは前のブロックの真ん中）
+            let (bx, bz) = (at[0] + dir[0] * 1.5, at[2] + dir[2] * 1.5);
             let spot = if fname.ends_with("water") {
-                [front[0] as f32 + 0.5, front[1] as f32 + 0.9, front[2] as f32 + 0.5]
+                [bx, front[1] as f32 + 1.0, bz]
             } else if c.is_air(fr) && below.ends_with("water") {
-                [front[0] as f32 + 0.5, front[1] as f32 - 0.1, front[2] as f32 + 0.5]
+                [bx, front[1] as f32 + 0.925, bz]
             } else {
                 return Done::Drop;
             };
@@ -485,21 +524,50 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
                 [at[0], at[1] + 0.5, at[2]]
             } else if dir[1] < 0.0 {
                 [at[0], at[1] - 0.5 - ht, at[2]]
+            } else if c.solid(front, 1) {
+                // 前がふさがっていれば、その上（BDS 1.26.70.3: 前が石で牛が y + 1 に出た）
+                [at[0] + dir[0] * k, front[1] as f32 + 1.0, at[2] + dir[2] * k]
             } else {
                 [at[0] + dir[0] * k, at[1], at[2] + dir[2] * k]
             };
             crate::game::mobs::summon(ents, shared, def, pos, face_yaw(face), None);
-            // 出た音は、出す所（前の面の外 0.7・0.2 下）の 目の高さ上（BDS: アレイ 120.3 + 0.51）
-            let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2 + ht * 0.85, at[2] + dir[2] * 0.7];
-            out.broadcast(sessions, &crate::game::mobs::mob_sound("spawn", mouth, &id), None);
+            // 出た音は、出す所（前の面の外 0.7・0.2 下）の 目の高さ上（BDS: アレイ 120.3 + 0.51）。
+            // 水の中へ出た魚は鳴らない（BDS 1.26.70.3: タラ・サケ。牛は水の中でも鳴る）
+            let fish = matches!(id.as_str(), "minecraft:cod" | "minecraft:salmon" | "minecraft:tropicalfish" | "minecraft:pufferfish");
+            if !(fish && fname.ends_with("water")) {
+                let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2 + ht * 0.85, at[2] + dir[2] * 0.7];
+                out.broadcast(sessions, &crate::game::mobs::mob_sound("spawn", mouth, &id), None);
+            }
             Done::Used
         }
         "shears" => {
             // 前の羊などの毛を刈る（刈れる物がいなければ何もしない。バニラも落とさない）
+            // 音は出す所で ent なし・カチッは前のブロックの真ん中（BDS 1.26.70.3: 羊・スノーゴーレム・ムーシュルーム・沼地のスケルトン・蜂の巣）
+            let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2, at[2] + dir[2] * 0.7];
+            // 蜜がいっぱいの巣: ハニカムを 3 つ落として 0 に戻す（音は block.beehive.shear）
+            if matches!(fname.as_str(), "beehive" | "bee_nest") {
+                if state::get_i(&shared.blocks, fr, "honey_level").unwrap_or(0) < 5 {
+                    return Done::Nothing;
+                }
+                super::put(c, sessions, out, front, state::set(&shared.blocks, fr, &[("honey_level", V::I(0))]));
+                if let Some(comb) = make(shared, "honeycomb", 0) {
+                    for _ in 0..3 {
+                        let q = [front[0] as f32 + 0.15 + rng.f32() * 0.7, front[1] as f32 + 0.5 + rng.f32() * 0.4, front[2] as f32 + 0.15 + rng.f32() * 0.7];
+                        let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+                        ents.spawn_item(shared, sessions, out, comb.clone(), q, v, 10);
+                    }
+                }
+                out.broadcast(sessions, &sound_at("block.beehive.shear", mouth), None);
+                return Done::WornAt(1, center(front));
+            }
             let ids = mobs_at(ents, front);
-            let hit = ids.into_iter().any(|rid| crate::game::mobs::life::shear(ents, sessions, shared, out, rng, rid));
+            let hit = ids.into_iter().any(|rid| {
+                crate::game::mobs::life::shear_mooshroom_at(ents, sessions, shared, out, rng, rid, Some(mouth))
+                    || crate::game::mobs::more::shear_bogged(ents, sessions, shared, out, rid, mouth)
+                    || crate::game::mobs::life::shear_at(ents, sessions, shared, out, rng, rid, Some(mouth))
+            });
             if hit {
-                Done::Worn(1)
+                Done::WornAt(1, center(front))
             } else {
                 // 相手がいなければ煙だけ（BDS 1.26.70.3: 物も音も出ない。12/10 までは block.click.fail）
                 Done::Nothing
@@ -522,12 +590,19 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             Done::Worn(16)
         }
         "saddle" => {
-            let ids = mobs_at(ents, front);
-            if ids.into_iter().any(|rid| ents.mobs.list.get_mut(&rid).is_some_and(|m| crate::game::mobs::life::saddle(m, out))) {
-                Done::Used
-            } else {
-                Done::Drop
+            // BDS 1.26.70.3: 豚は音が出す所で ent なし・ラクダは足元で ent つき。ストライダーには付けず落とす
+            let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2, at[2] + dir[2] * 0.7];
+            for rid in mobs_at(ents, front) {
+                let Some(m) = ents.mobs.list.get_mut(&rid) else { continue };
+                let id = m.def().id.clone();
+                if id == "minecraft:strider" || !crate::game::mobs::life::saddle_quiet(m) {
+                    continue;
+                }
+                let snd = if id == "minecraft:pig" { sound_at("saddle", mouth) } else { crate::game::mobs::mob_sound("saddle", m.pos, &id) };
+                out.broadcast(sessions, &snd, None);
+                return Done::Used;
             }
+            Done::Drop
         }
         _ if crate::game::mobs::ride::armor_points_of(&full) > 0.0 => {
             // 馬の鎧: 前の飼い慣らした馬（鎧なし）に着せる
@@ -539,15 +614,55 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             }
             Done::Drop
         }
-        _ => {
-            // 着る物: 前の人・防具立て
-            if let Some(slot) = crate::game::mobs::armor_stand::slot_of(&full, t.info(st.id)) {
-                if equip(sessions, shared, ents, out, front, slot, st) {
-                    out.broadcast(sessions, &super::sound("armor.equip_generic", front, -1), None);
+        // ハニカム: 前の銅に蝋を塗る（BDS 1.26.70.3: 2030 はブロックの中心・カチッは前のブロックの角。塗れなければ落とす）
+        "honeycomb" => {
+            let Some(w) = shared.world() else { return Done::Drop };
+            let mut q = Queue::default();
+            let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut q, 0);
+            let done = crate::game::ticking::copper::wax_at(&mut tk, front);
+            tk.flush();
+            if done {
+                Done::UsedAt([front[0] as f32, front[1] as f32, front[2] as f32])
+            } else {
+                Done::Drop
+            }
+        }
+        // 水入りの瓶: 前の土・粗い土・根付いた土を泥にする（BDS 1.26.70.3: 音 splash が出す所で・空の瓶が残る。草ブロック・石は落とす）
+        "potion" if st.meta == 0 && matches!(fname.as_str(), "dirt" | "coarse_dirt" | "dirt_with_roots" | "rooted_dirt") => {
+            let Some(mud) = state::of(&shared.blocks, "minecraft:mud", &[]) else { return Done::Drop };
+            super::put(c, sessions, out, front, mud);
+            let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2, at[2] + dir[2] * 0.7];
+            out.broadcast(sessions, &sound_data("splash", mouth, 8388607), None);
+            make(shared, "glass_bottle", 0).map(Done::Swap).unwrap_or(Done::Used)
+        }
+        // グロウストーン: 前のリスポーンアンカーにためる（BDS 1.26.70.3: 音はブロックの中心。いっぱいなら落とす）
+        "glowstone" if fname == "respawn_anchor" => {
+            let charge = state::get_i(&shared.blocks, fr, "respawn_anchor_charge").unwrap_or(0);
+            if charge >= 4 {
+                return Done::Drop;
+            }
+            super::put(c, sessions, out, front, state::set(&shared.blocks, fr, &[("respawn_anchor_charge", V::I(charge + 1))]));
+            out.broadcast(sessions, &crate::game::mobs::mob_sound("respawn_anchor.charge", center(front), ""), None);
+            Done::Used
+        }
+        // ハーネス: 前のハッピーガストに付ける（BDS 1.26.70.3: 音 armor.equip_generic もカチッも出す所で）
+        _ if n.ends_with("_harness") => {
+            let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2, at[2] + dir[2] * 0.7];
+            for rid in mobs_at(ents, front) {
+                if crate::game::mobs::more::harness(ents, shared, out, rid, st) {
+                    out.broadcast(sessions, &sound_at("armor.equip_generic", mouth), None);
                     return Done::Used;
                 }
             }
             Done::Drop
+        }
+        _ => {
+            // 着せる・持たせる: 前の人・防具立て・装備を受け取るモブ。カチッは前のブロックの角（BDS 1.26.70.3）
+            if equip(sessions, shared, ents, out, front, &full, st) {
+                Done::UsedAt([front[0] as f32, front[1] as f32, front[2] as f32])
+            } else {
+                Done::Drop
+            }
         }
     }
 }
@@ -587,14 +702,30 @@ fn face_yaw(face: u8) -> f32 {
     }
 }
 
-/// 前のブロックにいる人・防具立てに着せる（空いている場所だけ）
-fn equip(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &mut Entities, out: &mut Outbox, front: P, slot: usize, st: &Stack) -> bool {
-    let inside = |pos: [f32; 3]| {
-        (pos[0] - (front[0] as f32 + 0.5)).abs() < 0.8 && (pos[2] - (front[2] as f32 + 0.5)).abs() < 0.8 && pos[1] > front[1] as f32 - 1.8 && pos[1] < front[1] as f32 + 1.0
-    };
+/// 前のブロックにいる人・防具立て・装備を受け取るモブに着せる・持たせる（空いている場所だけ）
+fn equip(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &mut Entities, out: &mut Outbox, front: P, name: &str, st: &Stack) -> bool {
     let mut one = st.clone();
     one.count = 1;
     one.stack_id = 0;
+    if let Some(slot) = crate::game::mobs::armor_stand::slot_of(name, shared.tables.info(st.id)) {
+        if equip_player(sessions, shared, front, slot, &one, name) {
+            return true;
+        }
+    }
+    for rid in mobs_at(ents, front) {
+        let Some(m) = ents.mobs.list.get_mut(&rid) else { continue };
+        if crate::game::mobs::gear::dispense_onto(m, one.clone(), &shared.tables, out) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 前のブロックにいる人に着せる（空いている場所だけ）
+fn equip_player(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, front: P, slot: usize, one: &Stack, name: &str) -> bool {
+    let inside = |pos: [f32; 3]| {
+        (pos[0] - (front[0] as f32 + 0.5)).abs() < 0.8 && (pos[2] - (front[2] as f32 + 0.5)).abs() < 0.8 && pos[1] > front[1] as f32 - 1.8 && pos[1] < front[1] as f32 + 1.0
+    };
     let dim = crate::game::dim::current();
     let who = sessions
         .iter()
@@ -602,18 +733,15 @@ fn equip(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &mut En
         .map(|(&id, _)| id);
     if let Some(id) = who {
         let s = sessions.get_mut(&id).unwrap();
-        s.inv.set(crate::game::inventory::Inv::Armor, slot, Some(one));
+        s.inv.set(crate::game::inventory::Inv::Armor, slot, Some(one.clone()));
         s.send_inventory(shared);
         s.events.push(Event::Equipment);
-        return true;
-    }
-    let stand = ents.mobs.list.values_mut().find(|m| m.dim == dim && m.dead.is_none() && m.stand.as_ref().is_some_and(|x| x.armor[slot].is_none()) && inside(m.pos));
-    if let Some(m) = stand {
-        if let Some(x) = m.stand.as_mut() {
-            x.armor[slot] = Some(one);
+        // 着る音（素材ごと。高さは手で着るときと同じ）
+        if let Some((snd, _)) = crate::game::mobs::armor_stand::equip_sound(name, shared.tables.info(one.id), crate::game::mobs::armor_stand::Slot::Armor(slot)) {
+            let up = [1.52, 0.9, 0.9, 0.0][slot];
+            let at = [s.position[0], s.position[1] - 1.62 + up, s.position[2]];
+            s.events.push(Event::Broadcast(crate::game::mobs::mob_sound(snd, at, "minecraft:player")));
         }
-        m.persistent = true;
-        crate::game::mobs::armor_stand::show(m, &shared.tables, out);
         return true;
     }
     false
