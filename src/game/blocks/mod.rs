@@ -5,6 +5,7 @@
 //! 入れ物の中身はワールドのブロックエンティティ（KWF のチャンクの BlockEntity 記録）に書き、BDS と同じ形で LevelDB へ戻せる。
 
 pub mod brittle;
+pub mod brush;
 pub mod crafter;
 pub mod dispense;
 pub mod entity;
@@ -575,10 +576,24 @@ fn use_on<'s>(
     if debug() {
         eprintln!("置く: {} → {:?}", item_name, plan.sets.iter().map(|(p, r)| (*p, shared.world().map(|w| w.describe(*r)).unwrap_or_default(), state_dump(c, *r))).collect::<Vec<_>>());
     }
+    let placer = sessions.get(&id).map(|s| s.runtime_id as i64).unwrap_or(0);
     for (p, be) in &plan.bes {
         let s = c.shared;
         c.w.set_block_entity(*p, Some(be.clone()), &s.blocks, s.fallback_block);
-        out.broadcast(sessions, &block_actor_data(*p, &with_pos(be, *p)), None);
+        // 送る姿は BDS に合わせる（place::shown_on_place。保存した物とは別）
+        match place::shown_on_place(be, placer) {
+            Some((shown, true)) => out.broadcast(sessions, &block_actor_data(*p, &with_pos(&shown, *p)), None),
+            Some((shown, false)) => out.broadcast(sessions, &block_actor_data(*p, &shown), None),
+            None => {}
+        }
+    }
+    // 中身を保存せずに置くブロックの、最初の姿（ビーコン・鐘・焚き火・大釜・植木鉢・ジュークボックスなど）
+    if let Some(&(p0, r0)) = plan.sets.first() {
+        if plan.bes.iter().all(|(p, _)| *p != p0) {
+            for shown in place::first_shown(c.name(r0)) {
+                out.broadcast(sessions, &block_actor_data(p0, &with_pos(&shown, p0)), None);
+            }
+        }
     }
     // チェストは隣のチェストと組になる
     let (p0, r0) = plan.sets[0];
@@ -601,8 +616,12 @@ fn use_on<'s>(
         sound_at(name, at, d)
     } else if place::is_crop(c.name(r0)) || c.name(r0) == "cave_vines" {
         sound("place", pos, r0 as i32)
-    } else if c.name(r0) == "cocoa" {
+    } else if c.name(r0) == "cocoa" || c.name(r0) == "redstone_wire" || place::is_door(c.name(r0)) || c.name(r0).ends_with("standing_sign") {
+        // カカオ・レッドストーンの粉・扉・立て看板は、置いた所の角（BDS 1.26.70.3: 全アイテムを置いて比べた）
         sound_at("place", [p0[0] as f32, p0[1] as f32, p0[2] as f32], r0 as i32)
+    } else if matches!(c.name(r0), "candle" | "sea_pickle" | "snow_layer") || c.name(r0).ends_with("_candle") {
+        // ろうそく・シーピクルス・雪は item.use.on（BDS 1.26.70.3）
+        sound("item.use.on", p0, data)
     } else {
         sound("place", p0, data)
     };

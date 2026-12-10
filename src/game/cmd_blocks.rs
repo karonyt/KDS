@@ -383,6 +383,19 @@ pub fn setblock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         }
     }
     send_changes(w, &changes);
+    // 怪しげな砂・砂利は、空の表の付いたブロックエンティティも置く（BDS 1.26.70.3。blocks/brush.rs）
+    {
+        let n = state_name(w, new).trim_start_matches("minecraft:").to_string();
+        if crate::game::blocks::brush::is_brushable(&n) {
+            let be = crate::game::blocks::brush::placed_be(&n);
+            world.set_block_entity(p, Some(be.clone()), &shared.blocks, shared.fallback_block);
+            let mut shown = be;
+            shown.insert("x", Value::Int(p[0]));
+            shown.insert("y", Value::Int(p[1]));
+            shown.insert("z", Value::Int(p[2]));
+            w.broadcast(&crate::game::blocks::block_actor_data(p, &shown));
+        }
+    }
     // ストラクチャーブロックは置いたらすぐ中身を作って送る（BDS は BlockActorData と save への直しを送る。12/8 確かめた）
     if super::structure_block::is_name(state_name(w, new)) {
         super::structure_block::ensure(w.shared, w.sessions, w.out, p);

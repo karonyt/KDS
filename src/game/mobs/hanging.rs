@@ -105,8 +105,9 @@ pub enum Hang {
 }
 
 pub const CUSHION: &str = "minecraft:cushion";
-/// クッションの支えを見る間隔（BDS 1.26.70.3: 下のブロックを消すと 2 秒ほどで壊れた）
-const CUSHION_CHECK: u64 = 40;
+/// クッションの支えを見る間隔（BDS 1.26.70.3: 出てから 4.3〜6.0 秒で壊れた。下のブロックを消す時刻を変えても、出てからの時間はほぼ同じ
+/// = 出てから数える 100 tick ごとの見回り。12/10 の朝に「2 秒ほど」と見たのは、消すのが遅かっただけ）
+const CUSHION_CHECK: u64 = 100;
 /// Variant の順（BDS 1.26.70.3 で測った: 黒 0・赤 1・白 15 = 染料の番号）
 const CUSHION_COLORS: [&str; 16] = ["black", "red", "green", "brown", "blue", "purple", "cyan", "light_gray", "gray", "pink", "lime", "yellow", "light_blue", "magenta", "orange", "white"];
 
@@ -122,6 +123,28 @@ fn cushion_color(m: &Mob) -> &'static str {
 
 /// クッションの下に支えがあるか。BDS 1.26.70.3 で測った: 石・ガラス・葉・上付きハーフ・階段・柵・ソウルサンド・泥・ハチミツ・農地は残り、
 /// 下付きハーフ・雪・カーペット・ランタン・エンドポータルの枠・空気は壊れる（= 当たりの箱の上の面が足もとまで届いているか。1/16 のすき間は残る）
+/// クッションのいる所が、埋まると壊れるブロックか（見回りのときだけ見る）。
+/// BDS 1.26.70.3 で 535 種を測った（16×16 に召喚して 1 つずつ置いた。tools/use-cmp/cushin.py）: 6 面とも固い不透明のブロック
+/// （石・板・土・ソウルサンド・農地・土の道など 369 種）は壊れ、ガラス・葉・氷・グロウストーン・シーランタン・遮光ガラス・ビーコン・
+/// チェスト・シュルカーボックス・ハチミツブロック・草花など 165 種は残る。光を通すのに壊れるのは、バリア・銅の格子・スポナー・ピストン・
+/// スライムブロック・トライアルスポナー・保管庫。
+fn cushion_smothered(shared: &Shared, pos: [f32; 3]) -> bool {
+    let p = [pos[0].floor() as i32, (pos[1] + 0.01).floor() as i32, pos[2].floor() as i32];
+    let h = block(shared, p);
+    if h == shared.air {
+        return false;
+    }
+    let name = shared.blocks.by_hash(h).map(|b| b.name.trim_start_matches("minecraft:")).unwrap_or("");
+    if matches!(name, "glowstone" | "tinted_glass") {
+        return false;
+    }
+    let Some(props) = shared.tables.blocks.get(&h) else { return true };
+    if !props.solid.iter().all(|x| *x) {
+        return false;
+    }
+    props.diffuse.is_none() || matches!(name, "barrier" | "mob_spawner" | "piston" | "sticky_piston" | "slime" | "trial_spawner" | "vault") || name.ends_with("copper_grate")
+}
+
 fn cushion_supported(shared: &Shared, pos: [f32; 3]) -> bool {
     let p = [pos[0].floor() as i32, (pos[1] - 0.01).floor() as i32, pos[2].floor() as i32];
     let h = block(shared, p);
@@ -586,7 +609,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashM
     // クッションは出た tick にも見る（BDS: 支えの無い所に置く・召喚するとその場で壊れる）
     let due = |x: &Mob| match x.hang.as_deref() {
         // （出た次の tick = 見ている人に出してから。かけらと音が届くように）
-        Some(Hang::Cushion { .. }) => x.age == 2 || (now + x.rid) % CUSHION_CHECK == 0,
+        Some(Hang::Cushion { .. }) => x.age == 2 || x.age % CUSHION_CHECK == 0,
         Some(_) => (now + x.rid) % CHECK == 0,
         None => false,
     };
@@ -605,7 +628,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashM
                 let p = [x.pos[0].floor() as i32, x.pos[1].floor() as i32, x.pos[2].floor() as i32];
                 is_fence(shared, p) && (x.age < 200 || m.list.values().any(|o| o.knot == Some(rid)) || m.list.values().any(|o| o.knot_wait.is_some()))
             }
-            Hang::Cushion { .. } => cushion_supported(shared, x.pos),
+            Hang::Cushion { .. } => cushion_supported(shared, x.pos) && !(x.age > 2 && cushion_smothered(shared, x.pos)),
         };
         if !ok {
             let knot = matches!(x.hang.as_deref(), Some(Hang::Knot { .. }));

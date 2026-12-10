@@ -2017,19 +2017,80 @@ fn legacy_color_item(n: &str, data: u32) -> Option<String> {
     Some(format!("minecraft:{}_{base}", COLORS.get(data as usize)?))
 }
 
+/// コマンドでは作れないアイテム名か（アイテムの表に番号はあるが、BDS のコマンドが受け付けない名前。
+/// 二重ハーフ・ケーキに立てたろうそく・壁の看板・lit_furnace など。BDS 1.26.70.3 で測った一覧）
+fn not_command_item(name: &str) -> bool {
+    static L: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+    let l = L.get_or_init(|| include_str!("../../data/vanilla/1.26.66/not_command_items.txt").lines().filter(|l| !l.starts_with('#') && !l.is_empty()).collect());
+    l.contains(name.strip_prefix("minecraft:").unwrap_or(name))
+}
+
+/// 昔のアイテム名・データ値 → 今のアイテム（BDS 1.26.70.3 で測った表。stone 1 → granite・boat 3 → jungle_boat・
+/// spawn_egg 10 → chicken_spawn_egg・reeds → sugar_cane・stone_block_slab2 0 → red_sandstone_slab など）
+fn command_item_alias(name: &str, data: u32) -> Option<(&'static str, u32)> {
+    static T: std::sync::OnceLock<HashMap<(&'static str, u32), (&'static str, u32)>> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| {
+        include_str!("../../data/vanilla/1.26.66/command_item_aux.tsv")
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .filter_map(|l| {
+                let mut it = l.split('\t');
+                Some(((it.next()?, it.next()?.parse().ok()?), (it.next()?, it.next()?.parse().ok()?)))
+            })
+            .collect()
+    });
+    let short = name.strip_prefix("minecraft:").unwrap_or(name).to_ascii_lowercase();
+    t.get(&(short.as_str(), data)).copied()
+}
+
 fn make_stack(w: &W, name: &str, count: u8, data: u32, comps: Option<&str>) -> Result<Stack, (&'static str, Vec<String>)> {
     let mut n = item_name(name);
     let mut data = data;
-    if let Some(m) = legacy_color_item(&n, data).filter(|m| w.shared.tables.by_name(m).is_some()) {
+    if not_command_item(&n) {
+        return Err(("commands.give.item.notFound", sv![name]));
+    }
+    // 測った表にある組は、そのとおりに渡す
+    let mut aliased = false;
+    if let Some((m, d)) = command_item_alias(&n, data) {
+        let m = format!("minecraft:{m}");
+        if w.shared.tables.by_name(&m).is_some() {
+            n = m;
+            data = d;
+            aliased = true;
+        }
+    }
+    if aliased {
+    } else if let Some(m) = legacy_color_item(&n, data).filter(|m| w.shared.tables.by_name(m).is_some()) {
         n = m;
         data = 0;
+    }
+    // 今のブロックの表に無い昔の名前（fence・log・planks・leaves・coral・monster_egg・skull など）は、今の名前の物を渡す
+    // （BDS 1.26.70.3: replaceitem … fence → oak_fence の物。前は昔の名前のままの物を渡していて、置けなかった）
+    if !aliased && w.shared.blocks.default_of(&n).is_none() {
+        let (m, md) = super::mobs::defs::modern_name(&w.shared.tables, n.clone(), data);
+        if m != n && w.shared.tables.by_name(&m).is_some() {
+            n = m;
+            data = md;
+        } else if let Some(b) = crate::world::upgrade::legacy_meta(&n, data as u16).and_then(|st| w.shared.blocks.resolve(&n, st, crate::world::upgrade::legacy_version())) {
+            if b.name != n && w.shared.tables.by_name(&b.name).is_some() {
+                n = b.name.clone();
+                data = 0;
+            }
+        }
     }
     let Some(info) = w.shared.tables.by_name(&n) else { return Err(("commands.give.item.notFound", sv![name])) };
     let mut nbt = crate::proto::nbt::Compound::new();
     if let Some(c) = comps {
         components(c, &mut nbt).map_err(|_| ("commands.generic.componentError", vec![]))?;
     }
-    let block_rid = w.shared.tables.item_block(&n, data);
+    let mut block_rid = w.shared.tables.item_block(&n, data);
+    // きのこブロックは、コマンドで作った物は既定の状態（huge_mushroom_bits 0 = 全部の面が穴。BDS 1.26.70.3。
+    // クリエイティブの持ち物の物は 14 = 全部の面がかさ）
+    if n.ends_with("_mushroom_block") && data == 0 {
+        if let Some(b) = w.shared.blocks.default_of(&n) {
+            block_rid = b.network_hash;
+        }
+    }
     Ok(Stack { id: info.id, meta: data, count, block_rid, nbt: (!nbt.0.is_empty()).then_some(nbt), stack_id: 0 })
 }
 
