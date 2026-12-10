@@ -730,7 +730,8 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
     super::sculk::vibrate(t.dim, p, (t.owner != ConnId::MAX).then_some(t.owner), super::sculk::VKind::Projectile);
     // 当たった音（BDS 1.26.70.3: 瓶は land・ほかは undefined。どちらも投げた物の種類つき）。2 tick めなら reappeared も
     // （氷の玉は当たった音が無い）
-    if t.owner != NO_OWNER && t.kind != Kind::IceBall {
+    // ディスペンサーが出した物（持ち主なし・owner_rid も無し）も鳴る（BDS: 瓶の land。12/10 までは人が投げた物だけだった）
+    if (t.owner != NO_OWNER || t.owner_rid == u64::MAX) && t.kind != Kind::IceBall {
         let snd = if matches!(t.kind, Kind::XpBottle | Kind::Potion(..)) { "land" } else { "undefined" };
         send_to(out, &t.viewers, &mob_sound(snd, p, t.kind.entity()));
         if t.age == 2 {

@@ -409,7 +409,9 @@ pub fn take_source(tk: &mut Tk, pos: [i32; 3]) -> Option<Liq> {
 
 /// バケツから置く（水源。置けたら true）
 pub fn place_source(tk: &mut Tk, pos: [i32; 3], t: Liq) -> bool {
-    let l = L { t, depth: 8, falling: false, still: false };
+    // 置く源は「静かな」ほう（water・lava）。BDS 1.26.70.3: バケツ・ディスペンサーで置くと water／lava の番号が届く
+    // （12/10 までは flowing_water／flowing_lava の深さ 0 で置いていた）
+    let l = L { t, depth: 8, falling: false, still: true };
     let (a, l1) = tk.layers(pos);
     if a == UNLOADED {
         return false;

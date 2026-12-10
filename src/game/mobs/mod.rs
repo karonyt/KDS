@@ -2354,6 +2354,17 @@ pub fn summon_ex(ents: &mut Entities, shared: &Shared, def: usize, pos: [f32; 3]
     rid
 }
 
+/// スポーンエッグの名前（〜_spawn_egg の前の部分）→ モブの定義。モブの名前と違う卵が 2 つある
+/// （BDS 1.26.70.3: evoker → evocation_illager・tropical_fish → tropicalfish。12/10 まではこの 2 つの卵が使えなかった）
+pub fn egg_def(mob: &str) -> Option<usize> {
+    let m = match mob {
+        "evoker" => "evocation_illager",
+        "tropical_fish" => "tropicalfish",
+        m => m,
+    };
+    tables().find(m)
+}
+
 /// /summon の音の名前: 水の中なら spawn の代わりに ambient.in.water（BDS 1.26.66: 牛・イカ・エンダーマンを水の中に出して見た。
 /// 足か体の真ん中が水）
 pub fn summon_sound(shared: &Shared, m: &Mob) -> &'static str {

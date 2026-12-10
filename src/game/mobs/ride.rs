@@ -627,8 +627,12 @@ pub fn place_item(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     } else if let Some(mob) = n.strip_suffix("_spawn_egg") {
         // スポーンエッグ（クリックした面の外）
         let t = super::tables();
-        let Some(def) = t.find(mob) else { return false };
-        ents.mobs.spawn(shared, def, [side[0] as f32 + 0.5, side[1] as f32, side[2] as f32 + 0.5], yaw + 180.0, true);
+        let Some(def) = super::egg_def(mob) else { return false };
+        let at = [side[0] as f32 + 0.5, side[1] as f32, side[2] as f32 + 0.5];
+        ents.mobs.spawn(shared, def, at, yaw + 180.0, true);
+        // 出た音は目の高さ（BDS 1.26.70.3: アレイ +0.51・コウモリ +0.765・ゾンビ +1.615 = 高さ × 0.85。12/10 までは鳴らしていなかった）
+        let snd = super::mob_sound("spawn", [at[0], at[1] + t.defs[def].height * 0.85, at[2]], &t.defs[def].id);
+        out.broadcast(sessions, &snd, None);
         if s.game_mode != 1 {
             super::life::use_held(sessions, shared, id, None, out);
         }

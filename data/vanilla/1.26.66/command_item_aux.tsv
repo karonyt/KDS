@@ -458,3 +458,12 @@ spawn_egg	139	sniffer_spawn_egg	0
 spawn_egg	140	breeze_spawn_egg	0
 spawn_egg	142	armadillo_spawn_egg	0
 spawn_egg	144	bogged_spawn_egg	0
+chest_boat	0	oak_chest_boat	0
+chest_boat	1	spruce_chest_boat	0
+chest_boat	2	birch_chest_boat	0
+chest_boat	3	jungle_chest_boat	0
+chest_boat	4	acacia_chest_boat	0
+chest_boat	5	dark_oak_chest_boat	0
+chest_boat	6	mangrove_chest_boat	0
+chest_boat	7	bamboo_chest_raft	0
+chest_boat	8	cherry_chest_boat	0

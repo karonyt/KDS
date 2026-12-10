@@ -82,6 +82,20 @@ pub fn launch(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: 
     }
 }
 
+/// ディスペンサーから: クロスボウで撃った花火と同じに、向きへ 0.03 で出て加速する（BDS 1.26.70.3: 1 tick めの速さ 0.062・
+/// その後 +0.035 ずつ。12/10 までは 0.5 の一定の速さで出していた）。音 launch は ent なし。
+pub fn launch_dispensed(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, from: [f32; 3], dir: [f32; 3], tag: Option<Compound>, out: &mut Outbox, rng: &mut Rng) {
+    let mut v = dir.map(|x| x * 0.03);
+    for x in v.iter_mut() {
+        *x += (rng.f32() - 0.5) * 0.004;
+    }
+    let rid = launch_quiet(ents, sessions, shared, None, from, v, tag, true, None, out, rng);
+    if let Some(r) = ents.mobs.rockets.get_mut(&rid) {
+        r.accel = Some(dir);
+        send_to(out, &r.viewers, &mob_sound("launch", from, ""));
+    }
+}
+
 /// 花火を出す（音は鳴らさない）。
 fn launch_quiet(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, owner: Option<ConnId>, from: [f32; 3], vel: [f32; 3], tag: Option<Compound>, straight: bool, attached: Option<ConnId>, out: &mut Outbox, rng: &mut Rng) -> u64 {
     let flight = tag.as_ref().and_then(|t| t.compound("Fireworks")).and_then(|f| f.int("Flight")).unwrap_or(1).clamp(0, 3) as u32;

@@ -34,10 +34,18 @@ enum Done {
     Used,
     /// その場所の物を置き換えた（バケツ ⇔ 水入りバケツなど。1 個だけ使い、できた物をほかの場所へ入れる）
     Swap(Stack),
-    /// 耐久を 1 減らした
-    Worn,
+    /// 耐久を減らした（減らす量）
+    Worn(i32),
     /// 撃った（1 個使った）
     Shot,
+    /// 撃った（1 個使った）。カチッの音なし（雪玉・卵・ポーション・経験値の瓶。BDS 1.26.70.3）
+    ShotQuiet,
+    /// 1 個使った。カチッの音なし（シュルカーボックス・ファイヤーチャージ）
+    UsedQuiet,
+    /// 何も使わず、煙だけ（相手のいないハサミ・ブラシ）
+    Nothing,
+    /// 何も使わず、煙と block.click.fail（育てる物のない骨粉。data 1000・出す所で）
+    FailSmoke,
     /// 何もできなかった
     Fail,
     /// 落とす（ふつうの物）
@@ -58,8 +66,9 @@ fn sound_at(name: &str, pos: [f32; 3]) -> Vec<u8> {
 }
 
 /// 空・何もできない: ブロックの角に block.click.fail（BDS）
-fn click_fail(p: P) -> Vec<u8> {
-    sound_at("block.click.fail", [p[0] as f32, p[1] as f32, p[2] as f32])
+fn click_fail(c: &Ctx, p: P) -> Vec<u8> {
+    // data はディスペンサー自身のブロックの番号（BDS 1.26.70.3: 2091830699 = 南向き・triggered。12/10 までは -1）
+    sound_data("block.click.fail", [p[0] as f32, p[1] as f32, p[2] as f32], c.get(p) as i32)
 }
 
 fn center(p: P) -> [f32; 3] {
@@ -87,12 +96,12 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
         acc.open(&mut bw, p)
     };
     let Some(mut me) = me else {
-        out.broadcast(sessions, &click_fail(p), None);
+        out.broadcast(sessions, &click_fail(&c, p), None);
         return;
     };
     let full: Vec<usize> = (0..me.items.len()).filter(|&i| me.items[i].as_ref().is_some_and(|x| !x.is_empty())).collect();
     if full.is_empty() {
-        out.broadcast(sessions, &click_fail(p), None);
+        out.broadcast(sessions, &click_fail(&c, p), None);
         let mut bw = shared.bw().lock().unwrap();
         acc.close(&mut bw, sessions, out, me);
         return;
@@ -136,10 +145,19 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
         behaviour(&c, sessions, shared, out, ents, rng, p, face, front, &st)
     };
     let dir = DIRS[face as usize];
-    let (shot, fail, dropped) = (matches!(done, Done::Shot), matches!(done, Done::Fail), matches!(done, Done::Drop));
+    let (shot, fail, dropped) = (matches!(done, Done::Shot | Done::ShotQuiet), matches!(done, Done::Fail), matches!(done, Done::Drop));
+    // カチッの音の data: 落とすと空気のブロックの番号・バケツの入れ替えは 1000・使った/撃ったは -1・鳴らない物もある（BDS 1.26.70.3）
+    let click: Option<i32> = match &done {
+        Done::Drop => Some(shared.air as i32),
+        // バケツを空けたとき（水・溶岩・粉雪・モブを出した）は 1000・すくったとき/瓶に水は -1
+        Done::Swap(new) => Some(if shared.tables.name(new.id) == "minecraft:bucket" { 1000 } else { -1 }),
+        Done::Used | Done::Shot | Done::Worn(_) => Some(-1),
+        _ => None,
+    };
+    let fail_smoke = matches!(done, Done::FailSmoke);
     match done {
         Done::Fail => {
-            out.broadcast(sessions, &click_fail(p), None);
+            out.broadcast(sessions, &click_fail(&c, p), None);
         }
         Done::Drop => {
             let mut one = st.clone();
@@ -154,12 +172,13 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
             ents.spawn_item(shared, sessions, out, one, pos, v, 10);
             take_one(&mut me.items, i);
         }
-        Done::Used | Done::Shot => {
+        Done::Used | Done::Shot | Done::ShotQuiet | Done::UsedQuiet => {
             take_one(&mut me.items, i);
         }
-        Done::Worn => {
+        Done::Nothing | Done::FailSmoke => {}
+        Done::Worn(by) => {
             let dur = shared.tables.info(st.id).map(|x| x.durability).unwrap_or(0);
-            me.items[i] = crate::game::survival::damage_stack(st.clone(), 1, dur);
+            me.items[i] = crate::game::survival::damage_stack(st.clone(), by, dur);
             if me.items[i].is_none() {
                 out.broadcast(sessions, &super::sound("break", p, -1), None);
             }
@@ -190,8 +209,12 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
         }
         out.broadcast(sessions, &pk::level_event(2000, mouth, smoke), None);
         // BDS は煙の次の tick に鳴る（ここでは同じ tick）
-        // 落としたときの data は空気のブロックの番号・使った/撃ったときは -1（BDS 1.26.70.3: -604749536 と -1）
-        out.broadcast(sessions, &if dropped { sound_data("block.click", mouth, shared.air as i32) } else { sound_at("block.click", mouth) }, None);
+        if let Some(d) = click {
+            out.broadcast(sessions, &sound_data("block.click", mouth, d), None);
+        }
+        if fail_smoke {
+            out.broadcast(sessions, &sound_data("block.click.fail", mouth, 1000), None);
+        }
         if dropper && dropped {
             out.broadcast(sessions, &sound_at("block.click", [p[0] as f32, p[1] as f32, p[2] as f32]), None);
         }
@@ -215,7 +238,9 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
     let aim = |power: f32, spread: f32, rng: &mut Rng| -> [f32; 3] {
         let d = [dir[0], dir[1] + if face <= 1 { 0.0 } else { 0.1 }, dir[2]];
         let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        let g = |rng: &mut Rng| (rng.f32() - 0.5 + rng.f32() - 0.5) * 0.0075 * spread;
+        // ばらつきは正規分布 0.0075 × uncertainty（BDS 1.26.70.3 で 6〜8 発ずつ: 矢 16・ファイヤーチャージ 10・トライデント 1。
+        // 12/10 までは山形の乱数で、矢は 6 にしていた＝実際の 1/6 ほどのばらつきだった）
+        let g = |rng: &mut Rng| (-2.0 * rng.f32().max(1e-6).ln()).sqrt() * (std::f32::consts::TAU * rng.f32()).cos() * 0.0075 * spread;
         [(d[0] / l + g(rng)) * power, (d[1] / l + g(rng)) * power, (d[2] / l + g(rng)) * power]
     };
     let fr = c.get(front);
@@ -229,19 +254,36 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
         "arrow" => {
             let mut one = st.clone();
             one.count = 1;
-            let v = aim(1.1, 6.0, rng);
+            let v = aim(1.1, 16.0, rng);
             let ex = crate::game::mobs::arrows::ArrowEx { pickup: Some(one), ..Default::default() };
             crate::game::mobs::arrows::dispense(ents, sessions, shared, from, v, ex, out);
             Done::Shot
         }
-        "fire_charge" => {
-            let v = aim(0.8, 0.0, rng);
-            let ex = crate::game::mobs::arrows::ArrowEx { fireball: 2, ..Default::default() };
-            crate::game::mobs::arrows::dispense(ents, sessions, shared, from, v, ex, out);
-            out.broadcast(sessions, &pk::level_event(1009, at, 0), None);
-            Done::Used
+        "trident" => {
+            // トライデントも撃つ（統合版だけ。BDS 1.26.70.3: 速さ 4・出す所は矢と同じ・拾える）
+            let mut one = st.clone();
+            one.count = 1;
+            let v = aim(4.0, 1.0, rng);
+            let e = |k: i32| crate::game::enchant::level(&one, k);
+            let tr = crate::game::mobs::arrows::Trident { loyalty: 0, channeling: e(32) > 0, impaling: e(29), slot: 0, item: one.clone() };
+            let ex = crate::game::mobs::arrows::ArrowEx { trident: Some(tr), ..Default::default() };
+            let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2, at[2] + dir[2] * 0.7];
+            crate::game::mobs::arrows::dispense(ents, sessions, shared, mouth, v, ex, out);
+            Done::Shot
         }
-        "snowball" | "egg" | "brown_egg" | "blue_egg" | "splash_potion" | "lingering_potion" | "experience_bottle" | "wind_charge" => {
+        "fire_charge" => {
+            // 速さ 1.3・ばらつき 10・上向きの足しなし・出す所から（BDS 1.26.70.3 で 8 発: 前 1.03〜1.33・横と縦 ±0.2。12/10 までは 0.8 でまっすぐ）
+            let g = |rng: &mut Rng| (-2.0 * rng.f32().max(1e-6).ln()).sqrt() * (std::f32::consts::TAU * rng.f32()).cos() * 0.075;
+            let v = [(dir[0] + g(rng)) * 1.3, (dir[1] + g(rng)) * 1.3, (dir[2] + g(rng)) * 1.3];
+            let ex = crate::game::mobs::arrows::ArrowEx { fireball: 2, ..Default::default() };
+            let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2, at[2] + dir[2] * 0.7];
+            crate::game::mobs::arrows::dispense(ents, sessions, shared, mouth, v, ex, out);
+            // 撃った音は 1008（data 78642）を出す所で（BDS 1.26.70.3。12/10 までは 1009 をディスペンサーの真ん中で）
+            out.broadcast(sessions, &pk::level_event(1008, mouth, 78642), None);
+            Done::UsedQuiet
+        }
+        // 氷の玉（1.26.70）も雪玉と同じに撃つ（BDS 1.26.70.3: 速さ 1.5。12/10 までは落としていた）
+        "snowball" | "ice_ball" | "egg" | "brown_egg" | "blue_egg" | "splash_potion" | "lingering_potion" | "experience_bottle" | "wind_charge" => {
             // BDS 1.26.66: 出す所は前の面の外 0.7・0.2 下、速さは物の power（雪玉・卵・ウィンドチャージ 1.5、ポーション・瓶 0.5）で
             // ばらつきなし（ウィンドチャージだけ uncertainty_base 1）。撮った値と合わせた
             let Some(kind) = crate::game::mobs::thrown::Kind::of(&full, st.meta) else { return Done::Drop };
@@ -250,11 +292,13 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             let v = aim(power, spread, rng);
             let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2, at[2] + dir[2] * 0.7];
             crate::game::mobs::thrown::dispense(ents, sessions, shared, kind, mouth, v, out);
-            Done::Shot
+            // カチッは氷の玉とウィンドチャージで鳴る（矢・トライデントも鳴る。雪玉・卵・ポーション・瓶は鳴らない）
+            if matches!(n, "ice_ball" | "wind_charge") { Done::Shot } else { Done::ShotQuiet }
         }
         "firework_rocket" | "fireworks" => {
-            let v = [dir[0] * 0.5, dir[1] * 0.5, dir[2] * 0.5];
-            crate::game::mobs::firework::launch(ents, sessions, shared, None, from, v, st.nbt.clone(), true, None, out, rng);
+            // 出る所は前の面の外 0.125・ディスペンサーの真ん中の高さ（BDS 1.26.70.3: 1 tick 後に面から 0.187・y +0.5）
+            let p0 = [at[0] + dir[0] * 0.625, at[1] + dir[1] * 0.625, at[2] + dir[2] * 0.625];
+            crate::game::mobs::firework::launch_dispensed(ents, sessions, shared, p0, dir, st.nbt.clone(), out, rng);
             Done::Used
         }
         "tnt" => {
@@ -265,8 +309,50 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             if !c.replaceable(front) {
                 return Done::Drop;
             }
-            crate::game::mobs::tnt::spawn_at_block(&mut ents.mobs, shared, sessions, out, rng, front, crate::game::mobs::tnt::FUSE);
+            // 導火線の音は出す所で・TNT は面から 0.49 先のディスペンサーの真ん中の高さに出る
+            // （BDS 1.26.70.3: y 120 の南向きで (x+0.5, 120.99, 0.49)。12/10 までは前のブロックの床の真ん中）
+            let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2, at[2] + dir[2] * 0.7];
+            out.broadcast(sessions, &pk::level_event(1005, mouth, 0), None);
+            let pos = [at[0] + dir[0] * 0.99, at[1] + dir[1] * 0.99, at[2] + dir[2] * 0.99];
+            crate::game::mobs::tnt::spawn(&mut ents.mobs, shared, sessions, out, rng, pos, crate::game::mobs::tnt::FUSE, None);
             Done::Used
+        }
+        _ if crate::game::mobs::bucket::mob_of(n).is_some() => {
+            // 魚・ウーパールーパー・オタマジャクシのバケツ: 水を置いてモブを出す（BDS 1.26.70.3。12/10 までは落としていた）
+            let Some(w) = shared.world() else { return Done::Fail };
+            let placed = {
+                let mut q = Queue::default();
+                let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut q, 0);
+                let ok = liquid::place_source(&mut tk, front, Liq::Water);
+                tk.flush();
+                ok
+            };
+            if !placed {
+                return Done::Drop;
+            }
+            crate::game::mobs::bucket::release(ents, sessions, shared, out, n, st.nbt.as_ref(), front);
+            make(shared, "bucket", 0).map(Done::Swap).unwrap_or(Done::Used)
+        }
+        "powder_snow_bucket" => {
+            // 粉雪を置いて空のバケツに（BDS 1.26.70.3。12/10 までは落としていた）
+            if !c.replaceable(front) {
+                return Done::Drop;
+            }
+            let Some(rid) = state::of(&shared.blocks, "minecraft:powder_snow", &[]) else { return Done::Drop };
+            super::put(c, sessions, out, front, rid);
+            make(shared, "bucket", 0).map(Done::Swap).unwrap_or(Done::Used)
+        }
+        "sulfur_cube_bucket" => {
+            // 硫黄キューブ（1.26.70）を前のブロックの床の真ん中に出す（水は置かない・出た音なし。BDS 1.26.70.3）
+            if !c.replaceable(front) {
+                return Done::Drop;
+            }
+            let Some(def) = crate::game::mobs::tables().find("minecraft:sulfur_cube") else { return Done::Drop };
+            let rid = ents.mobs.spawn_ex(shared, def, [front[0] as f32 + 0.5, front[1] as f32, front[2] as f32 + 0.5], 0.0, true, Some("minecraft:entity_spawned"));
+            if let Some(m) = ents.mobs.list.get_mut(&rid) {
+                m.persistent = true;
+            }
+            make(shared, "bucket", 0).map(Done::Swap).unwrap_or(Done::Used)
         }
         "water_bucket" | "lava_bucket" | "bucket" | "bone_meal" | "flint_and_steel" | "glass_bottle" => {
             let Some(w) = shared.world() else { return Done::Fail };
@@ -285,15 +371,19 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
                     Some(l) => {
                         make(shared, if l == Liq::Water { "water_bucket" } else { "lava_bucket" }, 0).map(Done::Swap).unwrap_or(Done::Used)
                     }
+                    // 粉雪もすくう（BDS 1.26.70.3: 前の粉雪が消えて、カチッの data は -1）
+                    None if fname == "powder_snow" => {
+                        let air = tk.air();
+                        tk.set(front, air);
+                        make(shared, "powder_snow_bucket", 0).map(Done::Swap).unwrap_or(Done::Used)
+                    }
                     None => Done::Drop,
                 },
                 "glass_bottle" => {
                     let water = tk.liquid(front).is_some_and(|(r, _)| state::name(&shared.blocks, r).ends_with("water"));
                     match water.then(|| make(shared, "potion", 0)).flatten() {
-                        Some(s) => {
-                            tk.sound("bottle.fill", front);
-                            Done::Swap(s)
-                        }
+                        // 瓶に水を入れる音（bottle.fill）は鳴らない（BDS 1.26.70.3: 煙とカチッだけ。12/10 までは鳴らしていた）
+                        Some(s) => Done::Swap(s),
                         None => Done::Drop,
                     }
                 }
@@ -302,7 +392,7 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
                         tk.level_event(1505, front, 0);
                         Done::Used
                     } else {
-                        Done::Fail
+                        Done::FailSmoke
                     }
                 }
                 _ => {
@@ -313,13 +403,13 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
                         let air = tk.air();
                         tk.set(front, air);
                         crate::game::mobs::tnt::spawn_at_block(&mut tk.ents.mobs, shared, tk.sessions, tk.out, tk.rng, front, crate::game::mobs::tnt::FUSE);
-                        Done::Worn
+                        Done::Worn(1)
                     } else {
                         let before = tk.get(front);
                         crate::game::ticking::nature::start_fire(&mut tk, front);
                         if tk.get(front) != before {
-                            tk.sound("ignite", front);
-                            Done::Worn
+                            // 火をつけた音（ignite）は鳴らない（BDS 1.26.70.3: 煙とカチッだけ。12/10 までは鳴らしていた）
+                            Done::Worn(1)
                         } else {
                             Done::Fail
                         }
@@ -337,16 +427,24 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             if rid == 0 {
                 return Done::Drop;
             }
-            let rid = state::set(&shared.blocks, rid, &[("facing_direction", V::I(face as i32))]);
+            // 向きは、前の下が空いていればディスペンサーの向き・床があれば上（BDS 1.26.70.3: 床の上に南向きで出して facing 1）
+            let below = [front[0], front[1] - 1, front[2]];
+            let facing = if c.is_air(c.get(below)) { face } else { 1 };
+            let rid = state::set(&shared.blocks, rid, &[("facing_direction", V::I(facing as i32))]);
             super::put(c, sessions, out, front, rid);
             let mut be = crate::proto::nbt::Compound::new();
             be.insert("id", crate::proto::nbt::Value::String("ShulkerBox".into()));
-            be.insert("facing", crate::proto::nbt::Value::Byte(face as i8));
-            if let Some(items) = st.nbt.as_ref().and_then(|x| x.get("Items")) {
-                be.insert("Items", items.clone());
+            be.insert("facing", crate::proto::nbt::Value::Byte(facing as i8));
+            be.insert("Findable", crate::proto::nbt::Value::Byte(0));
+            be.insert("Items", st.nbt.as_ref().and_then(|x| x.get("Items")).cloned().unwrap_or(crate::proto::nbt::Value::List(10, vec![])));
+            let mut shown = be.clone();
+            shown.insert("BlockEntityVersion", crate::proto::nbt::Value::Int(0));
+            for (k, v) in [("x", front[0]), ("y", front[1]), ("z", front[2])] {
+                shown.insert(k, crate::proto::nbt::Value::Int(v));
             }
             c.w.set_block_entity(front, Some(be), &shared.blocks, shared.fallback_block);
-            Done::Used
+            out.broadcast(sessions, &super::block_actor_data(front, &shown), None);
+            Done::UsedQuiet
         }
         "minecart" | "chest_minecart" | "hopper_minecart" | "tnt_minecart" | "command_block_minecart" => {
             let Some(spot) = crate::game::mobs::cart::place_spot(&mut ents.mobs, shared, front) else { return Done::Drop };
@@ -372,18 +470,28 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             }
             Done::Used
         }
-        "armor_stand" => {
-            if !c.replaceable(front) {
-                return Done::Drop;
-            }
-            let Some(def) = crate::game::mobs::tables().find("minecraft:armor_stand") else { return Done::Drop };
-            ents.mobs.spawn(shared, def, [front[0] as f32 + 0.5, front[1] as f32, front[2] as f32 + 0.5], face_yaw(face), true);
-            Done::Used
-        }
+        // 防具立ては置かずに落とす（BDS 1.26.70.3。Java は置く。12/10 までは置いていた）
+        "armor_stand" => Done::Drop,
         _ if n.ends_with("_spawn_egg") => {
             let mob = n.trim_end_matches("_spawn_egg");
-            let Some(def) = crate::game::mobs::tables().find(mob) else { return Done::Drop };
-            crate::game::mobs::summon(ents, shared, def, [front[0] as f32 + 0.5, front[1] as f32, front[2] as f32 + 0.5], face_yaw(face), None);
+            let t = crate::game::mobs::tables();
+            let Some(def) = crate::game::mobs::egg_def(mob) else { return Done::Drop };
+            // 出る所は、体が前の面に接する所（面の真ん中から 幅の半分 だけ前。高さはディスペンサーの真ん中）。
+            // BDS 1.26.70.3: 南向きで z = 面 + 幅/2（アレイ 0.175・牛 0.45・ラクダ 0.85）・y + 0.5。12/10 までは前のブロックの床の真ん中
+            let (wd, ht, id) = (t.defs[def].width, t.defs[def].height, t.defs[def].id.clone());
+            // 上向きは上の面の上・下向きは下の面から体の高さぶん下（牛: y 122 の上向きで 123.0・y 124 の下向きで 122.7）
+            let k = 0.5 + wd / 2.0;
+            let pos = if dir[1] > 0.0 {
+                [at[0], at[1] + 0.5, at[2]]
+            } else if dir[1] < 0.0 {
+                [at[0], at[1] - 0.5 - ht, at[2]]
+            } else {
+                [at[0] + dir[0] * k, at[1], at[2] + dir[2] * k]
+            };
+            crate::game::mobs::summon(ents, shared, def, pos, face_yaw(face), None);
+            // 出た音は、出す所（前の面の外 0.7・0.2 下）の 目の高さ上（BDS: アレイ 120.3 + 0.51）
+            let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2 + ht * 0.85, at[2] + dir[2] * 0.7];
+            out.broadcast(sessions, &crate::game::mobs::mob_sound("spawn", mouth, &id), None);
             Done::Used
         }
         "shears" => {
@@ -391,10 +499,27 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             let ids = mobs_at(ents, front);
             let hit = ids.into_iter().any(|rid| crate::game::mobs::life::shear(ents, sessions, shared, out, rng, rid));
             if hit {
-                Done::Worn
+                Done::Worn(1)
             } else {
-                Done::Fail
+                // 相手がいなければ煙だけ（BDS 1.26.70.3: 物も音も出ない。12/10 までは block.click.fail）
+                Done::Nothing
             }
+        }
+        "brush" => {
+            // 前の大人のアルマジロをこすって甲羅のかけらを落とす（耐久 16。手でこするのと同じ）。いなければ煙だけ（BDS 1.26.70.3）
+            let hit = mobs_at(ents, front).into_iter().find(|rid| {
+                ents.mobs.list.get(rid).is_some_and(|m| m.def().special == crate::game::mobs::newmob::Special::Armadillo && !m.is_baby())
+            });
+            let Some(rid) = hit else { return Done::Nothing };
+            let pos = ents.mobs.list[&rid].center();
+            if let Some(info) = shared.tables.by_name("minecraft:armadillo_scute") {
+                let scute = Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
+                ents.spawn_item(shared, sessions, out, scute, pos, [0.0, 0.2, 0.0], 10);
+            }
+            // 音は出す所で鳴る（BDS 1.26.70.3: mob.armadillo.brush が煙と同じ位置・ent なし）
+            let mouth = [at[0] + dir[0] * 0.7, at[1] + dir[1] * 0.7 - 0.2, at[2] + dir[2] * 0.7];
+            out.broadcast(sessions, &sound_at("mob.armadillo.brush", mouth), None);
+            Done::Worn(16)
         }
         "saddle" => {
             let ids = mobs_at(ents, front);
