@@ -88,16 +88,21 @@ fn find(t: &mut Terrain, sh: &Shared, pos: [f32; 3]) -> Option<([i32; 3], u8, Ra
     None
 }
 
-/// レールの上の高さ（坂は端から端へ 1 上がる）
+/// レールの上にいるトロッコの位置の高さ（坂は端から端へ 1 上がる）。
+/// BDS 1.26.70.3: 平らなレール（ブロックの高さ 120）に置いたトロッコの位置は 120.5（12/10 まではブロックの高さそのままで、0.5 低かった）。
+/// 坂の途中の高さは測っていない（平らと同じだけ上げている）。
 pub fn rail_y(b: [i32; 3], shape: u8, x: f32, z: f32) -> f32 {
     let [e0, e1] = EXITS[shape as usize];
     let dy = e1[1] - e0[1];
     if dy == 0 {
-        return b[1] as f32;
+        return b[1] as f32 + RAIL_UP;
     }
     let t = if e0[0] != e1[0] { x - b[0] as f32 } else { z - b[2] as f32 }.clamp(0.0, 1.0);
-    b[1] as f32 + if dy > 0 { t } else { 1.0 - t }
+    b[1] as f32 + RAIL_UP + if dy > 0 { t } else { 1.0 - t }
 }
+
+/// レールのブロックの高さから、トロッコの位置までの高さ
+const RAIL_UP: f32 = 0.5;
 
 fn hyp(v: [f32; 2]) -> f32 {
     (v[0] * v[0] + v[1] * v[1]).sqrt()
@@ -607,12 +612,12 @@ mod tests {
     #[test]
     fn slopes() {
         // 東が高い坂（2）: 西の端 0・東の端 1
-        assert_eq!(rail_y([0, 10, 0], 2, 0.0, 0.5), 10.0);
-        assert_eq!(rail_y([0, 10, 0], 2, 1.0, 0.5), 11.0);
+        assert_eq!(rail_y([0, 10, 0], 2, 0.0, 0.5), 10.5);
+        assert_eq!(rail_y([0, 10, 0], 2, 1.0, 0.5), 11.5);
         // 北が高い坂（4）: 北の端（z 小）が高い
-        assert_eq!(rail_y([0, 10, 0], 4, 0.5, 0.0), 11.0);
-        assert_eq!(rail_y([0, 10, 0], 5, 0.5, 0.0), 10.0);
-        assert_eq!(rail_y([0, 10, 0], 0, 0.5, 0.3), 10.0);
+        assert_eq!(rail_y([0, 10, 0], 4, 0.5, 0.0), 11.5);
+        assert_eq!(rail_y([0, 10, 0], 5, 0.5, 0.0), 10.5);
+        assert_eq!(rail_y([0, 10, 0], 0, 0.5, 0.3), 10.5);
     }
 
     #[test]

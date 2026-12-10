@@ -428,7 +428,15 @@ pub fn attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
     if m.dead.is_some() || m.health <= 0.0 || m.stand.is_none() {
         return;
     }
-    let death = match struck(m, creative, out) {
+    let struck_now = struck(m, creative, out);
+    // 殴った武器は傷む（BDS 1.26.70.3: 鉄の剣で 1 回殴ると 1）
+    if let Some(a) = sessions.get_mut(&attacker).filter(|a| matches!(a.game_mode, 0 | 2)) {
+        let held = a.inv.held().cloned();
+        let info = held.as_ref().and_then(|h| shared.tables.info(h.id));
+        crate::game::survival::wear_on_hit(a, shared, held, info, serde_json::Value::Null);
+    }
+    let Some(m) = ents.mobs.list.get_mut(&target) else { return };
+    let death = match struck_now {
         Struck::Shook => {
             if super::dbg() {
                 eprintln!("防具立て: {who} が {target} を殴る（揺れる）");
