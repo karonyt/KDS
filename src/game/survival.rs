@@ -817,12 +817,15 @@ pub fn damage_stack(mut st: super::items::Stack, n: i32, durability: i32) -> Opt
 pub fn wear_on_hit(a: &mut Session, shared: &Shared, held: Option<super::items::Stack>, info: Option<&super::items::ItemInfo>, hit: serde_json::Value) {
     let (Some(h), Some(i)) = (held, info) else { return };
     let custom = !shared.tables.name(h.id).starts_with("minecraft:");
-    if i.durability <= 0 || (i.tool.is_none() && !custom) {
+    // トライデント・メイス・槍は道具の表に無いが、殴ると 1 傷む（BDS 1.26.70.3）
+    let weapon = i.name == "minecraft:trident" || i.name == "minecraft:mace" || i.name.ends_with("_spear");
+    if i.durability <= 0 || (i.tool.is_none() && !custom && !weapon) {
         return;
     }
     let mut n = match &i.tool {
         Some(t) if t.0 == "sword" => 1,
         Some(_) => 2,
+        None if weapon => 1,
         None => 2,
     };
     if custom && crate::script::events::item_dd_on() {

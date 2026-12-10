@@ -256,6 +256,14 @@ impl Tables {
                 durability: d.and_then(|d| d["durability"].as_i64()).filter(|&x| x > 0).unwrap_or(match e.name.as_str() {
                     "minecraft:trident" => 251,
                     "minecraft:mace" => 501,
+                    // 槍（1.26.x）: 同じ素材の剣と同じ（測っていない。素材の表から）
+                    "minecraft:wooden_spear" => 59,
+                    "minecraft:stone_spear" => 131,
+                    "minecraft:copper_spear" => 190,
+                    "minecraft:iron_spear" => 250,
+                    "minecraft:golden_spear" => 32,
+                    "minecraft:diamond_spear" => 1561,
+                    "minecraft:netherite_spear" => 2031,
                     "minecraft:shield" => 337,
                     "minecraft:fishing_rod" => 385,
                     "minecraft:carrot_on_a_stick" => 26,
@@ -269,11 +277,22 @@ impl Tables {
                 attack: d.and_then(|d| d["attack"].as_i64()).unwrap_or(match e.name.as_str() {
                     "minecraft:trident" => 8,
                     "minecraft:mace" => 5,
+                    // 槍で突く（BDS 1.26.70.3 でラクダを殴った値 − 1。12/10 tools/use-cmp/hit.py）
+                    "minecraft:wooden_spear" | "minecraft:golden_spear" => 1,
+                    "minecraft:stone_spear" | "minecraft:copper_spear" => 2,
+                    "minecraft:iron_spear" => 3,
+                    "minecraft:diamond_spear" => 4,
+                    "minecraft:netherite_spear" => 5,
                     _ => 0,
                 }) as i32,
                 armour: d.and_then(|d| d["armour"].as_str().map(|s| s.to_string())),
                 defence: d.and_then(|d| d["defence"].as_f64()).unwrap_or(0.0) as f32,
             };
+            // 耐久のある物は重ならない（トライデント・メイス・槍などは表に無く、64 まで重なっていた）
+            let mut info = info;
+            if info.durability > 0 {
+                info.max_count = 1;
+            }
             by_id.insert(info.id, items.len());
             by_name.insert(info.name.clone(), items.len());
             items.push(info);

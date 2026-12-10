@@ -217,6 +217,11 @@ pub struct X {
     pub flee_speed: f32,
     /// ピグリンが金を眺め終わる時（age。0 = 眺めていない。barter.rs）
     pub admire: u64,
+    /// 乗り物の丈夫さ（hull.rs）: 減った量（0 = 無傷の 40）・揺れの残り・揺れの向きが裏か・殴られた直後か
+    pub hull_lost: f32,
+    pub hull_shake: u8,
+    pub hull_flip: bool,
+    pub hull_new: bool,
     /// いろいろな時計（age）
     pub t1: u64,
     pub t2: u64,

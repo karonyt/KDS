@@ -19,6 +19,7 @@ pub mod lightning;
 pub mod ai;
 pub mod defs;
 pub mod barter;
+mod hull;
 pub mod bucket;
 pub mod life;
 pub mod path;
@@ -1710,6 +1711,11 @@ impl Mob {
         if self.stand.is_some() {
             return armor_stand::hurt(self, dmg, hit.cause, hit.player.is_some(), out);
         }
+        // ボート・トロッコを人が殴った: 丈夫さが減る（傷の出来事・吹き飛びは無い。hull.rs）
+        if d.vehicle.is_some() && hit.player.is_some() && hit.cause == "entity_attack" {
+            hull::hit(self, dmg);
+            return 0.0;
+        }
         let mut dmg = dmg;
         // ブリーズ（落下・投げ物）・丸まったアルマジロ（newmob.rs）
         if d.special != newmob::Special::None {
@@ -1754,7 +1760,14 @@ impl Mob {
             custom::hurt_note(self, hit);
         }
         // data は傷の種類（BDS は殴られたとき 2 = entity_attack。12/8 gt-join griefduel。ほかの種類は測っていないので 0 のまま）
-        send_to(out, &self.viewers, &pk::actor_event(self.rid, 2, if hit.cause == "entity_attack" { 2 } else { 0 }));
+        send_to(out, &self.viewers, &pk::actor_event(self.rid, 2, cause_id(hit.cause)));
+        // 減った体力を知らせる（BDS 1.26.70.3: 傷のたびに UpdateAttributes の minecraft:health。12/10 までは送っていなかった）
+        let max = self.max_hp();
+        send_to(out, &self.viewers, &pk::update_attributes(self.rid, &[pk::Attr { name: "minecraft:health", min: 0.0, max, value: self.health.max(0.0), default: max }], 0));
+        // 人に殴られた村人は怒る（出来事 22。BDS 1.26.70.3）
+        if hit.player.is_some() && hit.cause == "entity_attack" && d.id == "minecraft:villager_v2" {
+            send_to(out, &self.viewers, &pk::actor_event(self.rid, 22, 0));
+        }
         if let Some(f) = hit.from {
             let (mut vx, mut vz) = (self.pos[0] - f[0], self.pos[2] - f[2]);
             let l = (vx * vx + vz * vz).sqrt();
@@ -1763,15 +1776,52 @@ impl Mob {
                 vz /= l;
             }
             let k = (1.0 - more2::kb_resist(self).unwrap_or(d.kb_resist)).max(0.0);
-            // BDS 1.26.66 の測り（12/8 gt-join griefduel・griefduel-p）: 人が殴っても、ゾンビが殴っても、村人は 1 回 2.07 ブロック・高さ 1.15 まで飛ぶ。
-            // この体の動き（空気 0.91・地面 0.546・重力 0.08）でそうなるのは、横 0.27・上 0.4（横 0.4・上 0.36 だと 3.05 ブロック飛んでいた）
-            let force = 0.27 + hit.kb;
+            // BDS 1.26.70.3 で tick ごとの位置を測った（12/10 tools/use-cmp/hit.py）: 横 0.4・上 0.4 で飛び出し、
+            // 1 tick めは地面の摩擦（0.546）が効いて、そのあと空気（0.91）。横は 0.40→0.22→0.20→0.18、合わせて約 2.0 ブロック・高さ 1.15。
+            // 地面にいたかは変えない（体の動きが「動く前に地面にいたか」で摩擦を決める）。
+            // 12/10 までは横 0.27 で「空中にいる」ことにしていて、合計は同じでも出だしが遅かった。
+            let force = 0.4 + hit.kb;
             self.vel = [vx * force * k, 0.4 * k, vz * force * k];
-            self.on_ground = false;
             self.ai.stun = 10;
-            send_to(out, &self.viewers, &pk::set_actor_motion(self.rid, self.vel, 0));
+            // 速さの知らせ（SetActorMotion）は送らない。BDS は位置の知らせだけで飛ばして見せる（毎 tick 送っている）
         }
         left
+    }
+}
+
+/// 傷の出来事（2）の data = 傷の種類の番号（統合版の ActorDamageCause）。
+/// BDS で見たのは 殴る 2（12/8）と 日光で燃える 7（12/10 ゾンビ馬）。ほかは番号の表から。
+fn cause_id(cause: &str) -> i32 {
+    match cause {
+        "contact" | "cactus" | "sweet_berry" => 1,
+        "entity_attack" | "thorns_attack" => 2,
+        "projectile" => 3,
+        "suffocation" => 4,
+        "fall" => 5,
+        "fire" => 6,
+        "fire_tick" => 7,
+        "lava" => 8,
+        "drowning" => 9,
+        "block_explosion" => 10,
+        "entity_explosion" => 11,
+        "void" => 12,
+        "magic" => 14,
+        "wither" => 15,
+        "anvil" => 17,
+        "thorns" => 18,
+        "falling_block" => 19,
+        "magma" => 22,
+        "fireworks" => 23,
+        "lightning" => 24,
+        "freezing" => 27,
+        "stalactite" => 28,
+        "stalagmite" => 29,
+        "ram_attack" => 30,
+        "sonic_boom" => 31,
+        "campfire" => 32,
+        "soul_campfire" => 33,
+        "mace_smash" => 34,
+        _ => 0,
     }
 }
 
@@ -1807,7 +1857,10 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
     }
     let d = m.def();
     m.dead = Some(0);
-    send_to(out, &m.viewers, &pk::actor_event(m.rid, 3, 0));
+    // 乗り物は倒れる出来事を出さない（BDS 1.26.70.3: 壊れたら消えるだけ）
+    if d.vehicle.is_none() {
+        send_to(out, &m.viewers, &pk::actor_event(m.rid, 3, 0));
+    }
     // ウィザー: ボスバーを下ろして倒した音。ウィザーで死んだモブはウィザーローズ（wither.rs）
     if d.id == wither::ID {
         wither::died(m, sessions, out);
@@ -1832,7 +1885,9 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
         }
         if let Some(info) = shared.tables.by_name(&item) {
             let st = Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
-            ents.spawn_item(shared, sessions, out, st, m.center(), [0.0, 0.2, 0.0], 10);
+            // 出る所は位置の 0.125 上（地面のボートなら床 +0.5・トロッコなら +0.475）、横はでたらめに ±0.1（BDS 1.26.70.3 で 5 回見た）
+            let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+            ents.spawn_item(shared, sessions, out, st, [m.pos[0], m.pos[1] + 0.125, m.pos[2]], v, 10);
         }
         return;
     }
@@ -1948,8 +2003,12 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
         if critical {
             send_to(out, &m.viewers, &pk::animate(4, target, 55.0));
         }
-        // 怒る・逃げる
+        // 怒る・逃げる。殴られて相手を狙い始めたら mob.warning（BDS 1.26.70.3: ハスク・クモ・ハチ・アイアンゴーレム。目の高さ）
+        let had_target = m.ai.target.is_some();
         ai::on_hurt(m, Some(attacker), rng);
+        if !had_target && m.ai.target.is_some() && m.health > 0.0 {
+            send_to(out, &m.viewers, &mob_sound(if m.is_baby() { "mob.warning.baby" } else { "mob.warning" }, m.eye(), &d.id));
+        }
         // 村人の噂（小さい悪評）・近くのアイアンゴーレムが怒る・飼っているオオカミが一緒に戦う（tame.rs）
         tame::owner_attacked(attacker, target);
         vlife::on_player_hit(m, a);
@@ -1973,6 +2032,7 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     if spikes > 0.0 {
         survival::hurt(a, shared, spikes, survival::Source { key: "death.attack.thorns", armour: false, resistance: true, fire: false, attacker: Some(mob_name) });
     }
+    // （乗り物を殴っても武器は傷む。BDS 1.26.70.3: 鉄の剣でボート・トロッコを壊すと 1、木のシャベルで殴ると 2）
     if matches!(agm, 0 | 2) {
         survival::wear_on_hit(a, shared, held, info, hit);
     }
@@ -2563,7 +2623,16 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             // 動く前に地面にいたか（摩擦はこちらで決める。Java の travel と同じで、殴られて浮いた最初の tick は地面の摩擦が効く。
             // BDS で測ると、石の上で殴られたモブは滑るブロックの上より 0.6 倍ほどしか飛ばなかった: gt-join bpcap）
             let was_ground = mob.on_ground;
-            let r = if d.collide {
+            // ボート・トロッコの位置は、体の底より高い（hull.rs の base_offset）。体の箱は底から測る
+            let off = hull::base_offset(d);
+            if off > 0.0 {
+                hull::unbury(mob, terrain, shared, off);
+            }
+            let r = if d.collide && off > 0.0 {
+                let mut r = physics::move_box(terrain, shared, [mob.pos[0], mob.pos[1] - off, mob.pos[2]], d.width.min(1.0), d.height, mob.vel, &mut buf, mob.on_ground);
+                r.pos[1] += off;
+                r
+            } else if d.collide {
                 physics::move_box(terrain, shared, mob.pos, d.width.min(1.0), d.height, mob.vel, &mut buf, mob.on_ground)
             } else {
                 // 当たり判定なし（独自モブの physics.has_collision=false）: そのまま動く
@@ -2871,6 +2940,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     cloud::tick(&mut m, sessions, out);
     lightning::tick(&mut m, out);
     barter::tick(&mut m, shared, ents, sessions, out, &mut rng);
+    hull::tick(&mut m, out);
     effect_fx::tick(&mut m, shared, sessions, out, &mut rng);
     ph.push(("矢など", started.elapsed().as_micros()));
     // エンダードラゴン戦（エンドに人がいるときだけ）
