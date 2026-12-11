@@ -689,22 +689,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     // ブロックのアイテムは tile.<名>.name、スポーンエッグは item.spawn_egg.entity.<モブ>.name、ほかは item.<名>（.name は付かない）
     o.set(
         "item_lk_addon",
-        Function::new(ctx.clone(), |name: String| -> String {
-            if let Some(d) = crate::game::bp::item::get(&name).and_then(|x| x.display_name.clone()) {
-                return d;
-            }
-            if crate::script::shared().is_some_and(|sh| sh.blocks.default_of(&name).is_some()) {
-                return format!("tile.{name}.name");
-            }
-            if crate::game::addon_items::bare_item(&name) {
-                return format!("item.{name}.name");
-            }
-            match name.strip_suffix("_spawn_egg") {
-                Some(e) => format!("item.spawn_egg.entity.{e}.name"),
-                // 定義し直したバニラの物は名前空間を付けない（BDS: item.wind_charge）
-                None => format!("item.{}", name.strip_prefix("minecraft:").unwrap_or(&name)),
-            }
-        })?,
+        Function::new(ctx.clone(), |name: String| -> String { crate::game::addon_items::addon_lk(&name, crate::script::shared().is_some_and(|sh| sh.blocks.default_of(&name).is_some())) })?,
     )?;
     // パックが新しい形式で定義し直したバニラの物か（items.rs の Tables.replaced）。そうならバニラの表を使わずアドオンの物と同じに扱う
     o.set(

@@ -2113,10 +2113,11 @@ pub fn victim_text(key: &str, params: &[&str]) -> Vec<u8> {
 
 /// アイテムの英語の表示名（BDS の返事は en_US の名前。"minecraft:diamond_sword" → "Diamond Sword"。
 /// 表は持っていないので、名前の語を大文字で始めて並べる。多くはこれで BDS と同じ）
-pub fn item_label(id: &str) -> String {
+/// /give・/replaceitem の返事に出す名前。アドオンの物は翻訳キーのまま（BDS 1.26.70.3: item.mc:vinegar・item.karo:candy.name）
+pub fn item_label(w: &W, id: &str) -> String {
     let short = id.strip_prefix("minecraft:").unwrap_or(id);
     if id.contains(':') && !id.starts_with("minecraft:") {
-        return id.to_string();
+        return crate::game::addon_items::addon_lk(id, w.shared.blocks.default_of(id).is_some());
     }
     if let Some(v) = super::cmd_lang::en(&format!("item.{short}.name")).or_else(|| super::cmd_lang::en(&format!("tile.{short}.name"))) {
         return v.to_string();
@@ -2137,6 +2138,9 @@ pub fn item_label(id: &str) -> String {
 
 fn give(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(ts) = player_targets(w, ctx, a, o, false) else { return };
+    if a.peek().is_some_and(crate::game::addon_items::hidden_in_commands) {
+        return syntax(a, o);
+    }
     let Some(item) = a.next() else { return syntax(a, o) };
     let amount = a.int().unwrap_or(1);
     if !(1..=32767).contains(&amount) {
@@ -2149,7 +2153,7 @@ fn give(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         Err((k, p)) => return o.err(k, p),
     };
     let max = w.shared.tables.max_count(proto.id).max(1) as i32;
-    let shown = item_label(w.shared.tables.name(proto.id));
+    let shown = item_label(w, w.shared.tables.name(proto.id));
     for t in ts {
         let mut left = amount;
         let mut drops = vec![];
@@ -2330,6 +2334,9 @@ fn replaceitem(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 return syntax(a, o);
             }
             let keep = if a.eat("keep") { true } else { a.eat("destroy"); false };
+            if a.peek().is_some_and(crate::game::addon_items::hidden_in_commands) {
+                return syntax(a, o);
+            }
             let Some(item) = a.next() else { return syntax(a, o) };
             let amount = a.int().unwrap_or(1).clamp(1, 255);
             let data = a.int().unwrap_or(0).max(0) as u32;
@@ -2346,7 +2353,7 @@ fn replaceitem(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 }
             };
             let count = st.as_ref().map(|s| s.count).unwrap_or(0);
-            let shown = st.as_ref().map(|s| item_label(w.shared.tables.name(s.id))).unwrap_or_else(|| "Air".into());
+            let shown = st.as_ref().map(|s| item_label(w, w.shared.tables.name(s.id))).unwrap_or_else(|| "Air".into());
             use super::blocks::hopper::{replace_slot, ReplaceErr};
             return match replace_slot(w.sessions, w.shared, w.out, p, slot_id, st, keep) {
                 Ok(()) => o.ok("commands.replaceitem.success", sv![slot_type, slot_id, count, shown]),
@@ -2361,6 +2368,9 @@ fn replaceitem(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(all) = targets(w, ctx, a, o, false) else { return };
     let (Some(slot_type), Some(slot_id)) = (a.next(), a.int()) else { return syntax(a, o) };
     let keep = if a.eat("keep") { true } else { a.eat("destroy"); false };
+    if a.peek().is_some_and(crate::game::addon_items::hidden_in_commands) {
+        return syntax(a, o);
+    }
     let Some(item) = a.next() else { return syntax(a, o) };
     let amount = a.int().unwrap_or(1).clamp(1, 255);
     let data = a.int().unwrap_or(0).max(0) as u32;
@@ -2378,7 +2388,7 @@ fn replaceitem(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         }
     };
     let count = st.as_ref().map(|s| s.count).unwrap_or(1);
-    let shown = st.as_ref().map(|s| item_label(w.shared.tables.name(s.id))).unwrap_or_else(|| "Air".into());
+    let shown = st.as_ref().map(|s| item_label(w, w.shared.tables.name(s.id))).unwrap_or_else(|| "Air".into());
     let mut ts = vec![];
     for e in all {
         match e {

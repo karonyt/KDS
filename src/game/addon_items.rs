@@ -571,6 +571,29 @@ static BARE_ITEMS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::n
 pub fn bare_item(name: &str) -> bool {
     BARE_ITEMS.get().is_some_and(|s| s.contains(name))
 }
+static CMD_HIDDEN: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+/// コマンド（/give・/replaceitem）でアイテム名として受け付けない物か（名前空間の無い名前も見る）
+pub fn hidden_in_commands(name: &str) -> bool {
+    let Some(s) = CMD_HIDDEN.get() else { return false };
+    s.contains(name) || (!name.contains(':') && s.contains(&format!("minecraft:{name}")))
+}
+/// アドオンの物（と定義し直したバニラの物）の翻訳キー。BDS 1.26.70.3 の ItemStack.localizationKey と /give の返事に出る名前
+pub fn addon_lk(name: &str, is_block: bool) -> String {
+            if let Some(d) = crate::game::bp::item::get(name).and_then(|x| x.display_name.clone()) {
+                return d;
+            }
+            if is_block {
+                return format!("tile.{name}.name");
+            }
+            if bare_item(name) {
+                return format!("item.{name}.name");
+            }
+            match name.strip_suffix("_spawn_egg") {
+                Some(e) => format!("item.spawn_egg.entity.{e}.name"),
+                // 定義し直したバニラの物は名前空間を付けない（BDS: item.wind_charge）
+                None => format!("item.{}", name.strip_prefix("minecraft:").unwrap_or(name)),
+            }
+}
 pub static SCRIPT_META: std::sync::OnceLock<HashMap<String, ScriptMeta>> = std::sync::OnceLock::new();
 
 fn script_meta(j: &J) -> Option<ScriptMeta> {
@@ -604,6 +627,7 @@ pub fn build(packs: &[Pack], vanilla: Vec<ItemEntry>, blocks: &[super::addon_blo
     let mut meta = HashMap::new();
     let mut legacy_over = HashSet::new();
     let mut bare = HashSet::new();
+    let mut cmd_hidden = HashSet::new();
     for p in packs {
         for (path, j) in walk_json(&p.dir, "items") {
             let Some(name) = j["minecraft:item"]["description"]["identifier"].as_str() else { continue };
@@ -618,6 +642,12 @@ pub fn build(packs: &[Pack], vanilla: Vec<ItemEntry>, blocks: &[super::addon_blo
             }
             let fv = version_num(&j["format_version"]);
             let legacy = fv < ver(1, 16, 100);
+            // コマンドに出ない物（BDS 1.26.70.3 で /give を試した: menu_category が none の物は、版 1.21.50 以下だと
+            // is_hidden_in_commands が false でも構文の誤り・1.21.120 以上なら通る。間の版は手元に無く未確認なので 1.21.60 で分ける）
+            let mc = &j["minecraft:item"]["description"]["menu_category"];
+            if mc["is_hidden_in_commands"].as_bool() == Some(true) || (mc["category"].as_str() == Some("none") && fv < ver(1, 21, 60)) {
+                cmd_hidden.insert(name.to_string());
+            }
             if let Some(&i) = index.get(name) {
                 // 固定の番号のバニラを上書き（番号はそのまま）
                 if legacy {
@@ -658,6 +688,7 @@ pub fn build(packs: &[Pack], vanilla: Vec<ItemEntry>, blocks: &[super::addon_blo
     let _ = SCRIPT_META.set(meta);
     let _ = LEGACY_OVERRIDES.set(legacy_over);
     let _ = BARE_ITEMS.set(bare);
+    let _ = CMD_HIDDEN.set(cmd_hidden);
     // 上書きされなかったバニラのデータ定義アイテム
     let mut remap = HashMap::new();
     dyn_v.sort_by_key(|i| i.runtime_id);
