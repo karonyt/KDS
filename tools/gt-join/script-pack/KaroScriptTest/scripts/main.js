@@ -8,6 +8,11 @@ import { helper } from "./helper.js";
 const say = (p, s) => p.sendMessage("KT:" + s);
 let loadedAt = -1;
 
+// 受け取られない Promise の失敗: すぐ await される失敗は出さない・誰も受け取らない失敗だけ出す（BDS と同じ。サーバーの記録で見る）
+async function throwsEarly() { throw new Error("KT-early-awaited"); }
+system.run(async () => { const t = throwsEarly(); try { await t; } catch { } });
+system.run(() => { Promise.reject(new Error("KT-really-unhandled")); });
+
 system.beforeEvents.startup.subscribe((ev) => {
     ev.customCommandRegistry.registerCommand({ name: "karotest:form", description: "試験のフォーム", permissionLevel: CommandPermissionLevel.Any }, (origin) => {
         const p = origin.sourceEntity;
