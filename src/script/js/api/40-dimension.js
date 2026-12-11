@@ -420,7 +420,6 @@
         }
         // プレイヤーのまわり・/tickingarea のチャンクだけ true（BDS と同じ。前はいつも true）
         isChunkLoaded(l) { return N.cloaded(this._i, Number(l.x), Number(l.z)) === true; }
-        sendMessage(m) { for (const p of this.getPlayers()) p.sendMessage(m); }
         playSound(id, l, o) { N.sound(this._i, String(id), [l.x, l.y, l.z], o?.volume ?? 1, o?.pitch ?? 1, ""); }
         stopSound(id) { N.cmd("", this._i, `stopsound @a ${id}`); }
         stopAllSounds() { N.cmd("", this._i, "stopsound @a"); }

@@ -275,3 +275,10 @@
         if (name === "WorldBeforeEvents.playerGameModeChange") { const i = ["Survival", "Creative", "Adventure", "Spectator"].indexOf(ev.toGameMode); if (i >= 0 && ev.toGameMode !== MODES[a.to]) a.to = i === 3 ? 6 : i; }
         return JSON.stringify(a);
     };
+
+    // BDS 1.26.70.3 は world と system の一部の名前が実体の欄（Object.keys(world) = afterEvents・beforeEvents・seed、system = isEditorWorld）
+    {
+        const own = (o, names) => { for (const n of names) { let P = Object.getPrototypeOf(o), d; while (P && !(d = Object.getOwnPropertyDescriptor(P, n))) P = Object.getPrototypeOf(P); if (d?.get) Object.defineProperty(o, n, { get: d.get, set: d.set, enumerable: true, configurable: true }); } };
+        own(world, ["afterEvents", "beforeEvents", "seed"]);
+        own(system, ["isEditorWorld"]);
+    }
