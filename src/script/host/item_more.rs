@@ -71,6 +71,9 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                 }
                 tags = m.tags.clone();
                 compost = m.compost.unwrap_or(-1.0);
+            } else if !t.starts_with("minecraft:") {
+                // アドオンの物は、定義の minecraft:tags に書いたものだけ（防具でも is_armor は付かない）。スポーンエッグだけ minecraft:spawn_egg（BDS 1.26.70.3）
+                tags = if t.ends_with("_spawn_egg") { vec!["minecraft:spawn_egg".to_string()] } else { vec![] };
             } else {
                 tags = crate::script::shared().map(|sh| vanilla_tags(sh, &t)).unwrap_or_default();
                 if let Some(c) = crate::game::blocks::hopper::compost_chance(&t) {

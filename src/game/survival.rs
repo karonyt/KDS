@@ -2029,7 +2029,11 @@ fn start_effect(s: &mut Session, e: &Effect) {
             s.body.absorption = 4.0 * e.level() as f32;
             s.body.send_health = true;
         }
-        effects::SPEED | effects::SLOWNESS => s.body.send_move = true,
+        effects::SPEED | effects::SLOWNESS => {
+            // スクリプトが書いた速さは、効果が変わると消える（BDS: 0.1 × 効果 へ計算し直す）
+            s.body.effects.move_set = None;
+            s.body.send_move = true;
+        }
         _ => {}
     }
 }
@@ -2048,7 +2052,10 @@ fn end_effect(s: &mut Session, e: &Effect) {
             s.body.absorption = 0.0;
             s.body.send_health = true;
         }
-        effects::SPEED | effects::SLOWNESS => s.body.send_move = true,
+        effects::SPEED | effects::SLOWNESS => {
+            s.body.effects.move_set = None;
+            s.body.send_move = true;
+        }
         _ => {}
     }
 }
@@ -2091,6 +2098,42 @@ impl Session {
         for e in self.body.effects.list.clone() {
             self.remove_effect(e.id);
         }
+    }
+
+    // ---- スクリプトの経験値（Player.resetLevel・addLevels・addExperience）。BDS 1.26.70.3 で測った（tools/use-cmp/item-probe の player） ----
+    /// レベルも進み具合も 0 にする（前は /xp -<レベル>L で、進み具合の割合が残っていた → 鯖移動の読み込みで経験値が増え得た）。
+    pub fn script_reset_level(&mut self) {
+        self.body.xp_total = 0;
+        self.body.send_xp = true;
+    }
+
+    /// レベルを足す・引く。進み具合は割合のまま（四捨五入）。0 より下へ行くとレベルも進み具合も 0。
+    /// 例: (37, 50/175) −5 → (32, 37/130)・+2 → (39, 55/193)。(5, 3) −10 → (0, 0)
+    pub fn script_add_levels(&mut self, n: i32) {
+        let lvl = self.body.level().0;
+        let earned = (self.body.xp_total - super::xp::for_levels(lvl)).max(0);
+        let to = lvl as i64 + n as i64;
+        if to < 0 {
+            self.body.xp_total = 0;
+        } else {
+            let to = to.min(24791) as i32;
+            let need = super::xp::for_level(to);
+            let e = (earned as f32 / super::xp::for_level(lvl).max(1) as f32 * need as f32).round() as i32;
+            // 合計で持っているので「満タンで上がっていない」は表せない（1 少なくする）
+            self.body.xp_total = super::xp::for_levels(to).saturating_add(e.clamp(0, (need - 1).max(0)));
+        }
+        self.body.send_xp = true;
+    }
+
+    /// 経験値を足す。マイナスは今のレベルの中だけで減らす（レベルは下がらない。(37, 50) −100 → (37, 0)）。
+    pub fn script_add_experience(&mut self, n: i32) {
+        if n >= 0 {
+            self.body.xp_total = self.body.xp_total.saturating_add(n);
+        } else {
+            let floor = super::xp::for_levels(self.body.level().0);
+            self.body.xp_total = self.body.xp_total.saturating_add(n).max(floor);
+        }
+        self.body.send_xp = true;
     }
 
     /// 経験値を足す（マイナスで減らす）。

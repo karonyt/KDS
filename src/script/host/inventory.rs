@@ -685,6 +685,26 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
         })?,
     )?;
     o.set("item_lks", Function::new(ctx.clone(), || -> &'static str { include_str!("../../../data/vanilla/1.26.66/item_lockeys.json") })?)?;
+    // アドオンの物の localizationKey（BDS 1.26.70.3 で 10129 種を測った）: display_name があればその文字、
+    // ブロックのアイテムは tile.<名>.name、スポーンエッグは item.spawn_egg.entity.<モブ>.name、ほかは item.<名>（.name は付かない）
+    o.set(
+        "item_lk_addon",
+        Function::new(ctx.clone(), |name: String| -> String {
+            if let Some(d) = crate::game::bp::item::get(&name).and_then(|x| x.display_name.clone()) {
+                return d;
+            }
+            if crate::script::shared().is_some_and(|sh| sh.blocks.default_of(&name).is_some()) {
+                return format!("tile.{name}.name");
+            }
+            match name.strip_suffix("_spawn_egg") {
+                Some(e) => format!("item.spawn_egg.entity.{e}.name"),
+                None => format!("item.{name}"),
+            }
+        })?,
+    )?;
+    // BDS で測ったバニラの物の性質（1 件の JSON。表に無ければ空の文字）と、ポーションの効果の長さ
+    o.set("item_bds", Function::new(ctx.clone(), |name: String| -> String { crate::game::bds_items::row_json(&name).unwrap_or_default() })?)?;
+    o.set("potions_bds", Function::new(ctx.clone(), || -> String { crate::game::bds_items::potions_json() })?)?;
     // アイテムの性質 [最大数, 最大耐久(0 = なし), 防具の場所, 食べ物 [満腹, 隠し満腹度の係数, いつでも, 残る物] | null, 道具の種類, エンチャントの種類のビット, 防御, 左手に持てる(アドオン)]
     o.set(
         "item_info",

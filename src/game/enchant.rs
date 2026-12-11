@@ -25,6 +25,13 @@ pub mod cat {
     /// 耐久のある物ぜんぶ（ハサミ・火打石・盾・エリトラなども）
     pub const DURABLE: u32 = 8192;
     pub const MACE: u32 = 16384;
+    /// 槍（1.26.x。剣と同じ攻撃のエンチャントと「突進」）
+    pub const SPEAR: u32 = 32768;
+    /// 身に着けられるが防具でない物（エリトラ・くり抜いたカボチャ・頭）: 束縛の呪い・消滅の呪いだけ
+    pub const WEARABLE: u32 = 65536;
+    /// コンパス類: 消滅の呪いだけ
+    pub const COMPASS: u32 = 131072;
+    pub const SHEARS: u32 = 262144;
     pub const ARMOUR: u32 = HEAD | CHEST | LEGS | FEET;
     pub const DIGGER: u32 = AXE | PICKAXE | SHOVEL | HOE;
 }
@@ -81,14 +88,14 @@ pub static DEFS: &[Def] = &[
     def!(6, "respiration", 3, 2, HEAD, false, false, 0, |l| (10 * l, 10 * l + 30)),
     def!(7, "depth_strider", 3, 2, FEET, false, false, 2, |l| (10 * l, 10 * l + 15)),
     def!(8, "aqua_affinity", 1, 2, HEAD, false, false, 0, |_| (1, 41)),
-    def!(9, "sharpness", 5, 10, SWORD | AXE, false, false, 3, |l| (1 + (l - 1) * 11, 21 + (l - 1) * 11)),
-    def!(10, "smite", 5, 5, SWORD | AXE | MACE, false, false, 3, |l| (5 + (l - 1) * 8, 25 + (l - 1) * 8)),
-    def!(11, "bane_of_arthropods", 5, 5, SWORD | AXE | MACE, false, false, 3, |l| (5 + (l - 1) * 8, 25 + (l - 1) * 8)),
-    def!(12, "knockback", 2, 5, SWORD, false, false, 0, |l| (5 + (l - 1) * 20, 55 + (l - 1) * 20)),
-    def!(13, "fire_aspect", 2, 2, SWORD | MACE, false, false, 0, |l| (10 + (l - 1) * 20, 60 + (l - 1) * 20)),
-    def!(14, "looting", 3, 2, SWORD, false, false, 0, |l| (15 + (l - 1) * 9, 65 + (l - 1) * 9)),
-    def!(15, "efficiency", 5, 10, DIGGER, false, false, 0, |l| (1 + 10 * (l - 1), 51 + 10 * (l - 1))),
-    def!(16, "silk_touch", 1, 1, DIGGER, false, false, 4, |_| (15, 65)),
+    def!(9, "sharpness", 5, 10, SWORD | AXE | SPEAR, false, false, 3, |l| (1 + (l - 1) * 11, 21 + (l - 1) * 11)),
+    def!(10, "smite", 5, 5, SWORD | AXE | MACE | SPEAR, false, false, 3, |l| (5 + (l - 1) * 8, 25 + (l - 1) * 8)),
+    def!(11, "bane_of_arthropods", 5, 5, SWORD | AXE | MACE | SPEAR, false, false, 3, |l| (5 + (l - 1) * 8, 25 + (l - 1) * 8)),
+    def!(12, "knockback", 2, 5, SWORD | SPEAR, false, false, 0, |l| (5 + (l - 1) * 20, 55 + (l - 1) * 20)),
+    def!(13, "fire_aspect", 2, 2, SWORD | MACE | SPEAR, false, false, 0, |l| (10 + (l - 1) * 20, 60 + (l - 1) * 20)),
+    def!(14, "looting", 3, 2, SWORD | SPEAR, false, false, 0, |l| (15 + (l - 1) * 9, 65 + (l - 1) * 9)),
+    def!(15, "efficiency", 5, 10, DIGGER | SHEARS, false, false, 0, |l| (1 + 10 * (l - 1), 51 + 10 * (l - 1))),
+    def!(16, "silk_touch", 1, 1, DIGGER | SHEARS, false, false, 4, |_| (15, 65)),
     def!(17, "unbreaking", 3, 5, DURABLE, false, false, 0, |l| (5 + 8 * (l - 1), 55 + 8 * (l - 1))),
     def!(18, "fortune", 3, 2, DIGGER, false, false, 4, |l| (15 + (l - 1) * 9, 65 + (l - 1) * 9 + l)),
     def!(19, "power", 5, 10, BOW, false, false, 0, |l| (1 + (l - 1) * 10, 16 + (l - 1) * 10)),
@@ -99,8 +106,8 @@ pub static DEFS: &[Def] = &[
     def!(24, "lure", 3, 2, ROD, false, false, 0, |l| (15 + (l - 1) * 9, 65 + (l - 1) * 9)),
     def!(25, "frost_walker", 2, 2, FEET, true, false, 2, |l| (10 * l, 10 * l + 15)),
     def!(26, "mending", 1, 2, DURABLE, true, false, 5, |l| (25 * l, 25 * l + 50)),
-    def!(27, "binding", 1, 1, ARMOUR, true, true, 0, |_| (25, 50)),
-    def!(28, "vanishing", 1, 1, DURABLE | ARMOUR, true, true, 0, |_| (25, 50)),
+    def!(27, "binding", 1, 1, ARMOUR | WEARABLE, true, true, 0, |_| (25, 50)),
+    def!(28, "vanishing", 1, 1, DURABLE | ARMOUR | WEARABLE | COMPASS, true, true, 0, |_| (25, 50)),
     def!(29, "impaling", 5, 2, TRIDENT, false, false, 0, |l| (1 + (l - 1) * 8, 21 + (l - 1) * 8)),
     def!(30, "riptide", 3, 2, TRIDENT, false, false, 6, |l| (10 + l * 7, 50)),
     def!(31, "loyalty", 3, 5, TRIDENT, false, false, 6, |l| (5 + l * 7, 50)),
@@ -113,6 +120,8 @@ pub static DEFS: &[Def] = &[
     def!(38, "wind_burst", 3, 2, MACE, true, false, 0, |l| (15 + (l - 1) * 9, 65 + (l - 1) * 9)),
     def!(39, "density", 5, 5, MACE, false, false, 3, |l| (5 + (l - 1) * 8, 25 + (l - 1) * 8)),
     def!(40, "breach", 4, 5, MACE, false, false, 3, |l| (15 + (l - 1) * 9, 65 + (l - 1) * 9)),
+    // 突進（槍。1.26.x。番号は BDS 1.26.70.3 の EnchantmentTypes の並びから。費用は Java の値）
+    def!(41, "lunge", 3, 5, SPEAR, false, false, 0, |l| (5 + (l - 1) * 8, 25 + (l - 1) * 8)),
 ];
 
 pub fn def(id: i32) -> Option<&'static Def> {
@@ -167,10 +176,20 @@ pub fn category(t: &Tables, id: i16) -> u32 {
         "trident" => TRIDENT,
         "fishing_rod" => ROD,
         "mace" => MACE,
+        "shears" => SHEARS,
+        // 12/11 BDS 1.26.70.3 の canAddEnchantment で測った（tools/use-cmp/item-probe）
+        "turtle_helmet" => HEAD,
+        "elytra" | "carved_pumpkin" | "skeleton_skull" | "wither_skeleton_skull" | "zombie_head" | "player_head" | "creeper_head" | "dragon_head" | "piglin_head" => WEARABLE,
+        "compass" | "lodestone_compass" | "recovery_compass" => COMPASS,
+        _ if n.ends_with("_spear") => SPEAR,
         _ => 0,
     };
     if info.durability > 0 {
         c |= DURABLE;
+    }
+    // 狼の鎧にはエンチャントが付かない（BDS: enchantable の部品が無い）
+    if n == "wolf_armor" {
+        c = 0;
     }
     c
 }

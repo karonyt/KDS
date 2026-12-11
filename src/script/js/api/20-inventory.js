@@ -11,6 +11,14 @@
         if (i === undefined) { i = N.item_info(t); itemInfos.set(t, i); }
         return i;
     }
+    // BDS 1.26.70.3 で測ったバニラの物の性質（host/inventory.rs の item_bds・src/game/bds_items.rs）。表に無い物（アドオンの物など）は null
+    // [最大耐久(-1 なし), エンチャント可, 染められる, 食べ物の部品, クールダウン [組, tick] か 0, タグ, 重さ, 堆肥の確率, 付くエンチャント（, 区切り）]
+    const bdsRows = new Map();
+    function bdsItem(t) {
+        let r = bdsRows.get(t);
+        if (r === undefined) { const j = N.item_bds ? N.item_bds(t) : ""; r = j ? JSON.parse(j) : null; if (r) r[8] = new Set(r[8] ? r[8].split(",") : []); bdsRows.set(t, r); }
+        return r;
+    }
     let enchDefs = null; // 名前 → [番号, 名前, 最大, 道具のビット, 組]
     let enchById = null;
     function enchTable() {
@@ -22,7 +30,11 @@
     }
     // バニラの localizationKey は BDS 1.26.66 で全部撮った表（item.<名>.name と違うものだけ。ブロックは tile.…）
     let itemLks = null;
-    const itemLk = (t) => (itemLks ??= JSON.parse(N.item_lks()))[t] ?? `item.${t.replace(/^minecraft:/, "")}.name`;
+    const itemLkAddon = new Map();
+    const itemLk = (t) => {
+        if (!t.startsWith("minecraft:")) { let k = itemLkAddon.get(t); if (k === undefined) itemLkAddon.set(t, k = N.item_lk_addon(t)); return k; }
+        return (itemLks ??= JSON.parse(N.item_lks()))[t] ?? `item.${t.replace(/^minecraft:/, "")}.name`;
+    };
     // setEquipment に入る物（BDS 1.26.66 で撮った）: 防具はその場所だけ。頭はくり抜いたカボチャ・頭蓋骨も（カボチャは不可）、胸はエリトラも。
     // 左手は盾・矢・不死のトーテム・ロケット花火・地図（空の地図は不可）・オウムガイの殻と allow_off_hand のアドオンの物だけ
     const HEAD_OK = new Set(["minecraft:carved_pumpkin", "minecraft:skeleton_skull", "minecraft:wither_skeleton_skull", "minecraft:zombie_head", "minecraft:player_head", "minecraft:creeper_head", "minecraft:dragon_head", "minecraft:piglin_head"]);
@@ -83,7 +95,8 @@
             if (!it) { if (itemInfo(t) === null) return undefined; it = new ItemType(t); itemTypeCache.set(t, it); }
             return it;
         }
-        static getAll() { return N.item_all().map((t) => ItemTypes.get(t)); }
+        // バニラは BDS が一覧に出す物だけ（ブロックだけの名前 …_double_slab・…_wall_sign・air や教育版の物 458 種は出さない。12/11 BDS 1.26.70.3）
+        static getAll() { return N.item_all().filter((t) => !t.startsWith("minecraft:") || bdsItem(t) !== null).map((t) => ItemTypes.get(t)); }
     }
 
     // ---- エンティティの部品（持ち物・装備・体力） ----
@@ -177,7 +190,8 @@
         }
         setEquipment(slot, item) {
             const w = this._where(slot);
-            if (!w) return false;
+            // プレイヤーの Body は枠が無いが、外す（undefined）のは true（BDS 1.26.70.3）
+            if (!w) return item === undefined && slot === "Body" && this._e.typeId === "minecraft:player";
             // 入る物だけ（BDS 1.26.66 で撮った。入らない物は false で入れない）
             if (item && !equipOk(slot, item.typeId)) return false;
             return N.c_set(w[0], this._e._id, w[1], item ? item._to() : null);
@@ -221,7 +235,11 @@
             N.c_set(this._k, this._o, this._slot(slot), item ? item._to() : null);
         }
         addItem(item) {
-            const left = N.c_add(this._k, this._o, item._to());
+            // 持てる数より多い束（new ItemStack(id, 99)）は、持てる数だけ入って残りは消える（BDS 1.26.70.3: 土 99 → 64 が 1 枠・返り値なし。前は 64 + 35 に分けて入れていた）
+            let d = item._to();
+            const max = item.maxAmount;
+            if (item._d.n > max) { const c = JSON.parse(d); c.n = max; d = JSON.stringify(c); }
+            const left = N.c_add(this._k, this._o, d);
             if (left < 0) invalid("Container");
             if (left === 0) return undefined;
             const r = item.clone(); r._d.n = left; return r;
@@ -332,7 +350,8 @@
         }
         get maxAmount() { return this._d.max ?? 64; }
         get isStackable() { return this.maxAmount > 1; }
-        get weight() { return 0; }
+        // バンドルに入れるときの重さ（BDS: 64 ÷ 持てる数。バンドルは 4）
+        get weight() { const b = bdsItem(this._d.t); return b ? b[6] : Math.floor(64 / this.maxAmount); }
         get nameTag() { return this._d.name; }
         set nameTag(v) { if (v === undefined || v === null || v === "") delete this._d.name; else { v = String(v); if (v.length > 255) throw new KaroError(`Name tag length (${v.length}) is longer than maximum length (255).`); this._d.name = v; } }
         get lockMode() { return this._d.lock ?? "none"; }
@@ -368,6 +387,7 @@
             if (k === "karo:carry" && N.carry_on) { if (typeof v === "string") { const r = N.carry_in(this._to(), v); if (r) this._d = JSON.parse(r); } return; }
             if (this.maxAmount > 1) throw ierr("UnsupportedFunctionalityError", "Unsupported functionality: Cannot set dynamic properties on stackable items.");
             if (v === undefined || v === null) { if (this._d.dp) { delete this._d.dp[k]; if (!Object.keys(this._d.dp).length) delete this._d.dp; } return; }
+            if (typeof v === "string" && v.length > 32767) throw ierr("ArgumentOutOfBoundsError", `Unsupported or out of bounds value passed to function argument [0]: String length for dynamic property '${k}', Value: ${v.length}, Argument max: 32767`);
             if (typeof v === "object") { if (typeof v.x !== "number") throw new TypeError("dynamic property: unsupported value"); v = [v.x, v.y, v.z]; }
             (this._d.dp ??= {})[k] = v;
         }
@@ -416,7 +436,8 @@
             v = Math.floor(+v);
             if (v < 0) throw new KaroError(`Invalid damage value '${v}' set on item '${this._it._d.t}'. Damage values cannot be negative.`);
             if (!(v <= this.maxDurability)) throw new KaroError(`Invalid damage value '${v}' set on item '${this._it._d.t}'. Damage values cannot be greater than maxDurability.`); if (v) this._it._d.dmg = v; else delete this._it._d.dmg; }
-        get maxDurability() { return itemInfo(this._it._d.t)?.[1] ?? 0; }
+        // バニラは BDS の値（内側の「壊れる減り」は物によって 1 多い: 弓 385・盾 337 など。BDS のスクリプトは 384・336）
+        get maxDurability() { const b = bdsItem(this._it._d.t); return b ? b[0] : (itemInfo(this._it._d.t)?.[1] ?? 0); }
         get unbreakable() { return !!this._it._d.unb; }
         set unbreakable(v) { if (v) this._it._d.unb = true; else delete this._it._d.unb; }
         // 耐久のエンチャントのレベルから、使ったときに減る割合（%）
@@ -424,13 +445,17 @@
         // BDS 1.26.66 は投げる（Failed to get property 'damageRange'.）
         getDamageChanceRange() { throw new KaroError("Failed to get property 'damageRange'."); }
     }
+    // エンチャントの組（番号 → 0 身に着けて効く・1 持って効く・2 自分に効く）。書いていない番号は 1
+    const ENCH_ACT = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 25: 0, 36: 0, 37: 0, 12: 2, 15: 2, 19: 2, 20: 2, 22: 2, 24: 2, 26: 2, 27: 2, 28: 2, 30: 2, 31: 2, 32: 2, 33: 2, 34: 2, 35: 2 };
     class ItemEnchantableComponent extends ItemComponent {
         static get componentId() { return "minecraft:enchantable"; }
         get slots() { return []; }
         _list() { return this._it._d.ench ?? []; }
         _set(l) { if (l.length) this._it._d.ench = l; else delete this._it._d.ench; }
         _def(t) { const d = enchTable().get(enchName(t)); if (!d) throw new KaroError(`Invalid enchantment type '${enchName(t)}'`); return d; }
-        getEnchantments() { enchTable(); return this._list().filter(([id]) => enchById.has(id)).map(([id, lvl]) => ({ type: enchType(enchById.get(id)[1]), level: lvl })); }
+        // 並びは BDS と同じ: 3 つの組（身に着けて効く → 持って効く → 自分に効く）の順で、組の中は付けた順（12/11 BDS 1.26.70.3 で測った。
+        // 付けた順: 効率・耐久・幸運・修繕 → 読むと 耐久・幸運・効率・修繕）
+        getEnchantments() { enchTable(); return this._list().filter(([id]) => enchById.has(id)).map((e, i) => [ENCH_ACT[e[0]] ?? 1, i, e]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(([, , [id, lvl]]) => ({ type: enchType(enchById.get(id)[1]), level: lvl })); }
         getEnchantment(t) { const d = this._def(t); const e = this._list().find(([id]) => id === d[0]); return e ? { type: enchType(d[1]), level: e[1] } : undefined; }
         hasEnchantment(t) { const d = this._def(t); return this._list().some(([id]) => id === d[0]); }
         // BDS: type は EnchantmentType でないと TypeError。canAdd は最大より上のレベルで投げる
@@ -439,15 +464,30 @@
             this._arg(e);
             const d0 = enchTable().get(enchName(e?.type));
             if (d0 && e.level > d0[2]) throw ierr("EnchantmentLevelOutOfBoundsError", `When trying to create enchantment instance - Tyring to set enchantment level to ${e.level}, range for type ${d0[1]} is [0 - ${d0[2]}].`);
+            // 今のと両立しない組は false でなく投げる（BDS 1.26.70.3。addEnchantment と同じ文）
+            if (d0 && e.level >= 1 && this._fits(d0) && !this._mix(d0)) throw ierr("EnchantmentLevelOutOfBoundsError", `When trying to add enchantment instance - Tyring to set enchantment level to ${e.level}, range for type ${d0[1]} is [0 - ${d0[2]}].`);
             return this._can(e);
+        }
+        // その道具に付く種類か（バニラは BDS 1.26.70.3 で測った表。本・エンチャントの本は何でも。アドオンの物は種類のビット）
+        _fits(d) {
+            const t = this._it._d.t;
+            if (t === "minecraft:enchanted_book" || t === "minecraft:book") return true;
+            const b = bdsItem(t);
+            if (b) return b[8].has(d[1]);
+            return !!((itemInfo(t)?.[5] ?? 0) & d[3]);
+        }
+        // 今付いている物と両立するか（同じ組で違う種類は不可。激流 30 は召雷 32 とも不可・忠誠 31 と召雷は可）
+        _mix(d) {
+            return !this._list().some(([id]) => {
+                if (id === d[0]) return false;
+                if ((id === 30 && d[0] === 32) || (id === 32 && d[0] === 30)) return true;
+                return d[4] !== 0 && enchById.get(id)?.[4] === d[4];
+            });
         }
         _can(e) {
             const d = enchTable().get(enchName(e?.type));
             if (!d || !(e.level >= 1 && e.level <= d[2])) return false;
-            const cat = itemInfo(this._it._d.t)?.[5] ?? 0;
-            if (this._it._d.t !== "minecraft:enchanted_book" && !(cat & d[3])) return false;
-            // 両立しない組（同じ組で違う種類）
-            return !this._list().some(([id]) => id !== d[0] && d[4] !== 0 && enchById.get(id)?.[4] === d[4]);
+            return this._fits(d) && this._mix(d);
         }
         addEnchantment(e) {
             // BDS 1.26.66 で撮った順と文: 最大より上 → 道具に合わない → 今のと両立しない。レベル 0 は何もしない
@@ -455,8 +495,7 @@
             const d0 = this._def(e?.type);
             if (e.level > d0[2]) throw ierr("EnchantmentLevelOutOfBoundsError", `When trying to create enchantment instance - Tyring to set enchantment level to ${e.level}, range for type ${d0[1]} is [0 - ${d0[2]}].`);
             if (!(e.level >= 1)) return;
-            const cat = itemInfo(this._it._d.t)?.[5] ?? 0;
-            if (this._it._d.t !== "minecraft:enchanted_book" && !(cat & d0[3])) throw ierr("EnchantmentTypeNotCompatibleError", `Enchantment of type ${d0[1]} is not compatible with item.`);
+            if (!this._fits(d0)) throw ierr("EnchantmentTypeNotCompatibleError", `Enchantment of type ${d0[1]} is not compatible with item.`);
             if (!this._can(e)) throw ierr("EnchantmentLevelOutOfBoundsError", `When trying to add enchantment instance - Tyring to set enchantment level to ${e.level}, range for type ${d0[1]} is [0 - ${d0[2]}].`);
             const d = enchTable().get(enchName(e.type));
             this._set(this._list().filter(([id]) => id !== d[0]).concat([[d[0], e.level | 0]]));
@@ -471,7 +510,7 @@
         get nutrition() { return this._f[0]; }
         get saturationModifier() { return this._f[1]; }
         get canAlwaysEat() { return this._f[2]; }
-        get usingConvertsTo() { return this._f[3] ?? undefined; }
+        get usingConvertsTo() { return this._f[3] ?? ""; }
     }
     const DYE_DEFAULT = 0xa06540;
     class ItemDyeableComponent extends ItemComponent {
@@ -492,7 +531,7 @@
     const POTIONS = ["water", "mundane", "long_mundane", "thick", "awkward", "night_vision", "long_night_vision", "invisibility", "long_invisibility", "leaping", "long_leaping", "strong_leaping",
         "fire_resistance", "long_fire_resistance", "swiftness", "long_swiftness", "strong_swiftness", "slowness", "long_slowness", "water_breathing", "long_water_breathing", "healing", "strong_healing",
         "harming", "strong_harming", "poison", "long_poison", "strong_poison", "regeneration", "long_regeneration", "strong_regeneration", "strength", "long_strength", "strong_strength", "weakness",
-        "long_weakness", "wither", "turtle_master", "long_turtle_master", "strong_turtle_master", "slow_falling", "long_slow_falling", "strong_slowness", "wind_charged", "weaving", "oozing", "infested"];
+        "long_weakness", "wither", "turtle_master", "long_turtle_master", "strong_turtle_master", "slow_falling", "long_slow_falling", "strong_slowness", "wind_charged", "weaving", "oozing", "infested", "freezing", "long_freezing"];
     class ItemPotionComponent extends ItemComponent {
         static get componentId() { return "minecraft:potion"; }
         get potionEffectType() { const n = POTIONS[this._it._d.m ?? 0] ?? "water"; return { id: "minecraft:" + n.replace(/^(long|strong)_/, "") }; }
@@ -502,8 +541,10 @@
     const COOLDOWNS = { "minecraft:ender_pearl": ["ender_pearl", 20], "minecraft:chorus_fruit": ["chorusfruit", 20], "minecraft:goat_horn": ["goat_horn", 140], "minecraft:wind_charge": ["wind_charge", 10], "minecraft:shield": ["shield", 100] };
     class ItemCooldownComponent extends ItemComponent {
         static get componentId() { return "minecraft:cooldown"; }
-        get cooldownCategory() { return COOLDOWNS[this._it._d.t][0]; }
-        get cooldownTicks() { return COOLDOWNS[this._it._d.t][1]; }
+        // バニラは BDS の表（組の名前は minecraft: 付き: minecraft:ender_pearl・槍は minecraft:spear）
+        get _cd() { const b = bdsItem(this._it._d.t); return b && b[4] ? b[4] : COOLDOWNS[this._it._d.t]; }
+        get cooldownCategory() { return this._cd[0]; }
+        get cooldownTicks() { return this._cd[1]; }
         isCooldownCategory(c) { return c === this.cooldownCategory; }
         // getCooldownTicksRemaining・startCooldown は 63-item-more.js
     }
@@ -534,13 +575,15 @@
     }
     const DYEABLE = /^minecraft:(leather_(helmet|chestplate|leggings|boots)|leather_horse_armor|wolf_armor)$/;
     const ITEM_COMPONENTS = {
-        "minecraft:durability": (it) => ((itemInfo(it._d.t)?.[1] ?? 0) > 0 ? new ItemDurabilityComponent(it, "minecraft:durability") : undefined),
-        "minecraft:enchantable": (it) => ((itemInfo(it._d.t)?.[5] ?? 0) !== 0 || it._d.t === "minecraft:enchanted_book" ? new ItemEnchantableComponent(it, "minecraft:enchantable") : undefined),
-        "minecraft:food": (it) => (itemInfo(it._d.t)?.[3] ? new ItemFoodComponent(it, "minecraft:food") : undefined),
-        "minecraft:dyeable": (it) => (DYEABLE.test(it._d.t) ? new ItemDyeableComponent(it, "minecraft:dyeable") : undefined),
+        // バニラの物は、部品の有無も BDS 1.26.70.3 のとおり（食べ物の部品はリンゴだけ・染められるのは狼の鎧だけ・頭やコンパスにもエンチャントの部品）。
+        // 革の防具に dyeable を出していたときは、鯖移動の書き出しに dyeColor が入り、BDS の鯖で「missing_transfer_dyeable」で読み込めなくなる形だった
+        "minecraft:durability": (it) => { const b = bdsItem(it._d.t); return (b ? b[0] > 0 : (itemInfo(it._d.t)?.[1] ?? 0) > 0) ? new ItemDurabilityComponent(it, "minecraft:durability") : undefined; },
+        "minecraft:enchantable": (it) => { const b = bdsItem(it._d.t); return (b ? b[1] : ((itemInfo(it._d.t)?.[5] ?? 0) & ~8192) !== 0) ? new ItemEnchantableComponent(it, "minecraft:enchantable") : undefined; },
+        "minecraft:food": (it) => { const b = bdsItem(it._d.t); return (b ? b[3] && itemInfo(it._d.t)?.[3] : itemInfo(it._d.t)?.[3]) ? new ItemFoodComponent(it, "minecraft:food") : undefined; },
+        "minecraft:dyeable": (it) => { const b = bdsItem(it._d.t); return (b ? b[2] : DYEABLE.test(it._d.t)) ? new ItemDyeableComponent(it, "minecraft:dyeable") : undefined; },
         "minecraft:potion": (it) => (/^minecraft:(splash_|lingering_)?potion$/.test(it._d.t) ? new ItemPotionComponent(it, "minecraft:potion") : undefined),
         "minecraft:book": (it) => (/^minecraft:(writable|written)_book$/.test(it._d.t) ? new ItemBookComponent(it, "minecraft:book") : undefined),
-        "minecraft:cooldown": (it) => (COOLDOWNS[it._d.t] ? new ItemCooldownComponent(it, "minecraft:cooldown") : undefined),
+        "minecraft:cooldown": (it) => { const b = bdsItem(it._d.t); return (b ? b[4] : COOLDOWNS[it._d.t]) ? new ItemCooldownComponent(it, "minecraft:cooldown") : undefined; },
     };
 
     exportApi(S, {

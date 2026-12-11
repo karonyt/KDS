@@ -363,9 +363,12 @@
         set chatNameSuffix(v) { this._need(); (this._chat ??= {}).ns = String(v ?? ""); chatFmt(this); }
         get chatMessagePrefix() { return this._chat?.mp ?? ""; }
         set chatMessagePrefix(v) { this._need(); (this._chat ??= {}).mp = String(v ?? ""); chatFmt(this); }
-        addLevels(n) { N.cmd(this._id, -1, `xp ${n | 0}L @s`); return this.level; }
-        addExperience(n) { N.cmd(this._id, -1, `xp ${n | 0} @s`); return this.getTotalXp(); }
-        resetLevel() { const l = this.level; if (l > 0) N.cmd(this._id, -1, `xp -${l}L @s`); }
+        // 経験値（BDS 1.26.70.3 で測った。Rust は survival.rs の script_*）: 小数は切り捨て・±16777216 の外は投げる。
+        // resetLevel は進み具合も 0（前は /xp -<n>L で割合が残り、鯖移動の読み込み resetLevel → addLevels → addExperience(差) で、差がマイナスのときに経験値が増えた）
+        _xpArg(n) { n = Math.trunc(+n); if (!(n >= -16777216 && n <= 16777216)) throw ierr("ArgumentOutOfBoundsError", `Unsupported or out of bounds value passed to function argument [0]. Value: ${n}, Argument bounds: [-16777216, 16777216]`); return n; }
+        addLevels(n) { N.eset2(this._r(), "xp_levels", this._xpArg(n), ""); return this.level; }
+        addExperience(n) { N.eset2(this._r(), "xp_add", this._xpArg(n), ""); return this.getTotalXp(); }
+        resetLevel() { N.eset2(this._r(), "xp_reset", 0, ""); }
         // 使ったあとの待ち（分類ごと。サーバーの tick で数える。ClientStartItemCooldown で手の絵も）
         getItemCooldown(cat) { const e = this._cd?.get(String(cat)); return e === undefined ? 0 : Math.max(0, e - currentTick); }
         startItemCooldown(cat, ticks) {

@@ -123,8 +123,9 @@
     ITEM_COMPONENTS["minecraft:compostable"] = (it) => (itemMeta(it._d.t)[2] >= 0 ? new ItemCompostableComponent(it, "minecraft:compostable") : undefined);
 
     // ---- ポーション（Potions）。データ値の並びは 20-inventory.js の POTIONS（名前は vanilla-data の MinecraftPotionEffectTypes に合わせる） ----
+    let potionTicks = null; // 名前 → 効果の長さ（BDS 1.26.70.3 の Potions.getAllEffectTypes()）
     const potionId = (n) => "minecraft:" + n.replace("night_vision", "nightvision");
-    class PotionEffectType { constructor(id, m) { Object.defineProperty(this, "_id", { value: id }); Object.defineProperty(this, "_m", { value: m }); } get id() { return this._id; } get durationTicks() { return undefined; } }
+    class PotionEffectType { constructor(id, m) { Object.defineProperty(this, "_id", { value: id }); Object.defineProperty(this, "_m", { value: m }); } get id() { return this._id; } get durationTicks() { return (potionTicks ??= new Map(JSON.parse(N.potions_bds()))).get(this._id); } }
     class PotionDeliveryType { constructor(id, item) { Object.defineProperty(this, "_id", { value: id }); Object.defineProperty(this, "_i", { value: item }); } get id() { return this._id; } }
     const POTION_TYPES = new Map(POTIONS.map((n, i) => [potionId(n), new PotionEffectType(potionId(n), i)]));
     const DELIVERY = new Map([["Consume", "minecraft:potion"], ["ThrownSplash", "minecraft:splash_potion"], ["ThrownLingering", "minecraft:lingering_potion"]].map(([k, v]) => [k, new PotionDeliveryType(k, v)]));
@@ -192,8 +193,10 @@
     }
 
     // ---- タグ・独自コンポーネント・待ち（ItemStack / ItemCooldownComponent の残り） ----
-    ItemStack.prototype.getTags = function () { return itemMeta(this._d.t)[1].slice(); };
-    ItemStack.prototype.hasTag = function (t) { return itemMeta(this._d.t)[1].includes(String(t)); };
+    // バニラの物のタグは BDS 1.26.70.3 で測った表（79 種。前は 19 種しか持っていなかった）
+    const itemTags = (t) => bdsItem(t)?.[5] ?? itemMeta(t)[1];
+    ItemStack.prototype.getTags = function () { return itemTags(this._d.t).slice(); };
+    ItemStack.prototype.hasTag = function (t) { return itemTags(this._d.t).includes(String(t)); };
     {
         const gc0 = ItemStack.prototype.getComponent, hc0 = ItemStack.prototype.hasComponent, gcs0 = ItemStack.prototype.getComponents;
         ItemStack.prototype.getComponent = function (name) {

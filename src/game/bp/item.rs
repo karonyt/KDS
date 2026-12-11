@@ -37,6 +37,8 @@ pub struct ItemX {
     pub use_ticks: Option<u32>,
     /// minecraft:allow_off_hand（ScriptAPI の setEquipment(Offhand) が通すか。BDS 1.26.66 で撮った）
     pub off_hand: bool,
+    /// minecraft:display_name の value（ScriptAPI の localizationKey はこの文字そのもの。BDS 1.26.70.3 で測った）
+    pub display_name: Option<String>,
 }
 
 /// enchantable の slot → enchant.rs の cat のビット

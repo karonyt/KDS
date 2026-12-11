@@ -334,6 +334,12 @@ pub fn put_into(cont: &mut Cont, from: u8, st: &Stack, t: &Tables) -> bool {
 
 /// 堆肥にできる物の確率（バニラの表）
 pub fn compost_chance(name: &str) -> Option<f32> {
+    // バニラの物は BDS 1.26.70.3 で測った表（下の手書きの表は 18 種が違っていた: 背の高い草 65・シダ 50・草 50・草ブロック 30 など）
+    let full;
+    let key = if name.contains(':') { name } else { full = format!("minecraft:{name}"); &full };
+    if let Some(c) = crate::game::bds_items::compost(key) {
+        return c;
+    }
     let n = name.strip_prefix("minecraft:").unwrap_or(name);
     Some(match n {
         "wheat_seeds" | "beetroot_seeds" | "melon_seeds" | "pumpkin_seeds" | "torchflower_seeds" | "pitcher_pod" | "short_grass" | "kelp" | "sweet_berries" | "glow_berries" | "hanging_roots"

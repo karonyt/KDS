@@ -364,6 +364,10 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
     if let Some(b) = s.body.effects.move_base {
         mult *= (b / 0.1).max(0.0);
     }
+    // 値そのものを書いたとき（効果は掛からない）
+    if let Some(v) = s.body.effects.move_set {
+        mult = (v / 0.1).max(0.0);
+    }
     if below & bc::SOUL != 0 && soul > 0 {
         mult *= 1.0 + 0.45 * soul as f32;
     }
