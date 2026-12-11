@@ -124,6 +124,37 @@
                 this._b.dimension.spawnItem(r, this._b.center());
             }
         }
+        // クラフターの recipe_processing（BDS 1.26.70.3 で測った）。中身はブロックの入れ物（3）、止めたマスは BE の disabled_slots。
+        // getOutputItem はレシピの見当てをせず undefined（BDS で中身 1 個のとき undefined なのは確かめた。揃ったときの値は未確認）
+        const u32Err = (v) => new RangeError(`Unsupported or out of bounds value passed to function argument [0]. Value: ${v}, Argument bounds: [0, 4294967295.00]`);
+        class BlockRecipeProcessingComponent extends BlockComponent {
+            constructor(b) { super(b, "minecraft:recipe_processing"); }
+            static get componentId() { return "minecraft:recipe_processing"; }
+            get inputSlotCount() { return 9; }
+            _c() { return new Container(3, `${this._b._dim._i} ${this._b._x} ${this._b._y} ${this._b._z}`); }
+            _slot(i, fn) {
+                if (typeof i !== "number" || !(i >= 0) || i > 4294967295) throw u32Err(i);
+                if (i >= 9) throw new RangeError(`Unsupported or out of bounds value passed to function argument [0]: ${fn}, Value: ${i}, Argument bounds: [0, 9]`);
+                return Math.floor(i);
+            }
+            getInputItem(i) { return this._c().getItem(this._slot(i, "getInputItem")); }
+            setInputItem(i, item) { this._c().setItem(this._slot(i, "setInputItem"), item); }
+            getInputSlotEnabled(i) { const k = this._slot(i, "getInputSlotEnabled"); return ((Number(be(this._b)?.disabled_slots ?? 0) >> k) & 1) === 0; }
+            setInputSlotEnabled(i, on) {
+                const k = this._slot(i, "setInputSlotEnabled");
+                let bits = Number(be(this._b)?.disabled_slots ?? 0);
+                bits = on ? bits & ~(1 << k) : bits | (1 << k);
+                N.w1_be_set(this._b._dim._i, this._b._x, this._b._y, this._b._z, "crafter_disabled", String(bits));
+            }
+            getOutputItem() { return undefined; }
+        }
+        // 石切台の recipe_crafting。BDS 1.26.70.3 で誰も使っていないときは players [] ・getCraftingContext は undefined（使っている間の値は未確認）
+        class BlockRecipeCraftingComponent extends BlockComponent {
+            constructor(b) { super(b, "minecraft:recipe_crafting"); }
+            static get componentId() { return "minecraft:recipe_crafting"; }
+            get players() { return []; }
+            getCraftingContext(_player) { return undefined; }
+        }
         class BlockRecordPlayerComponent extends BlockComponent {
             constructor(b) { super(b, "minecraft:record_player"); }
             static get componentId() { return "minecraft:record_player"; }
@@ -329,6 +360,8 @@
         const COMP = {
             "minecraft:dynamic_properties": (b) => (N.bdp_cap(b.typeId) ? new BlockDynamicPropertiesComponent(b) : undefined),
             "minecraft:piston": (b) => (PISTON.test(b.typeId) ? new BlockPistonComponent(b) : undefined),
+            "minecraft:recipe_crafting": (b) => (b.typeId === "minecraft:stonecutter_block" ? new BlockRecipeCraftingComponent(b) : undefined),
+            "minecraft:recipe_processing": (b) => (b.typeId === "minecraft:crafter" ? new BlockRecipeProcessingComponent(b) : undefined),
             "minecraft:item_frame": (b) => (b.typeId === "minecraft:frame" || b.typeId === "minecraft:glow_frame" ? new BlockItemFrameComponent(b) : undefined),
             "minecraft:record_player": (b) => (b.typeId === "minecraft:jukebox" ? new BlockRecordPlayerComponent(b) : undefined),
             "minecraft:fluid_container": (b) => (/cauldron$/.test(b.typeId) ? new BlockFluidContainerComponent(b) : undefined),
@@ -360,7 +393,7 @@
             });
         }
         class FluidContainer { static get maxFillLevel() { return 6; } static get minFillLevel() { return 0; } }
-        exportApi(S, { BlockItemFrameComponent, BlockClimbablePropertiesComponent, BlockVibrationPropertiesComponent, BlockInstrumentComponent, BlockDynamicPropertiesComponent, BlockPistonComponent, BlockRecordPlayerComponent, BlockFluidContainerComponent, BlockRedstoneProducerComponent, BlockMovableComponent, BlockPrecipitationInteractionsComponent, BlockMapColorComponent, FluidContainer });
+        exportApi(S, { BlockRecipeCraftingComponent, BlockRecipeProcessingComponent, BlockItemFrameComponent, BlockClimbablePropertiesComponent, BlockVibrationPropertiesComponent, BlockInstrumentComponent, BlockDynamicPropertiesComponent, BlockPistonComponent, BlockRecordPlayerComponent, BlockFluidContainerComponent, BlockRedstoneProducerComponent, BlockMovableComponent, BlockPrecipitationInteractionsComponent, BlockMapColorComponent, FluidContainer });
 
         // ---- 独自コンポーネント（host の blockcomp と 99-world1-ev.js。ここは Block から見えるものだけ） ----
         class CustomComponentParameters { constructor(p) { Object.defineProperty(this, "_p", { value: p }); } get params() { return this._p; } }

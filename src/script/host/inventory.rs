@@ -228,6 +228,8 @@ enum Loc {
     Player(ConnId, Inv),
     Block(i32, [i32; 3]),
     MobHand(u64),
+    /// スクリプトだけから見える、ブロックエンティティの中の物（ビーコン・書見台・模様入りの本棚・ジュークボックス。be_slots）
+    BeSlots(i32, [i32; 3]),
     /// 乗り物・馬の持ち物（チェスト付きボート・トロッコ・馬・チェスト付きロバなど。mobs/ride.rs の inv）
     MobInv(u64),
 }
@@ -242,6 +244,10 @@ fn loc(w: &W, kind: i32, owner: &str) -> Option<Loc> {
             (v.len() == 4).then(|| Loc::Block(v[0], [v[1], v[2], v[3]]))
         }
         5 => Some(Loc::Player(player_conn(w, owner)?, Inv::Ui)),
+        8 => {
+            let v: Vec<i32> = owner.split(' ').filter_map(|x| x.parse().ok()).collect();
+            (v.len() == 4).then(|| Loc::BeSlots(v[0], [v[1], v[2], v[3]]))
+        }
         // エンダーチェスト（開いている間は窓の写しのほう。閉じるときに戻る）
         6 => {
             let cn = player_conn(w, owner)?;
@@ -277,6 +283,7 @@ fn read_all(w: &W, l: Loc) -> Option<Vec<Option<Stack>>> {
             Some(items)
         }
         Loc::MobHand(r) => Some(vec![w.ents.mobs.list.get(&r)?.equipment.clone()]),
+        Loc::BeSlots(dim, p) => be_slots::read(w, dim, p),
         Loc::MobInv(r) => {
             let m = w.ents.mobs.list.get(&r)?;
             let mut v: Vec<Option<Stack>> = m.inv.clone().unwrap_or_default().into_iter().map(|x| x.filter(|x| !x.is_empty())).collect();
@@ -336,6 +343,7 @@ fn write_one(w: &mut W, l: Loc, slot: usize, st: Option<Stack>) -> bool {
             }
             true
         }
+        Loc::BeSlots(dim, p) => be_slots::write(w, dim, p, slot, st),
         Loc::Block(dim, p) => {
             let _d = crate::game::dim::enter(dim);
             crate::game::blocks::hopper::replace_slot(w.sessions, w.shared, w.out, p, slot as i32, st, false).is_ok()
@@ -574,7 +582,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 Some(match l {
                     Loc::Player(cn, inv) => w.sessions.get(&cn)?.inv.slots(inv).len(),
                     Loc::MobHand(_) => 1,
-                    Loc::Block(..) | Loc::MobInv(_) => read_all(w, l)?.len(),
+                    Loc::Block(..) | Loc::MobInv(_) | Loc::BeSlots(..) => read_all(w, l)?.len(),
                 } as f64)
             })
             .flatten()
@@ -646,6 +654,12 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                     let (left, touched) = s.inv.add_first_fit(st, t);
                     s.pending_slots.extend(touched);
                     return Some(left.map(|x| x.count as f64).unwrap_or(0.0));
+                }
+                // ビーコン・模様入りの本棚は、BDS 1.26.70.3 の addItem が何でも「全部入った」と返す（中身は変わらない）
+                if let Loc::BeSlots(dim, p) = l {
+                    if be_slots::add_swallows(w, dim, p) {
+                        return Some(0.0);
+                    }
                 }
                 let mut items = read_all(w, l)?;
                 let max = w.shared.tables.max_count(st.id).max(1);
@@ -747,4 +761,124 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
         })?,
     )?;
     Ok(())
+}
+
+/// ビーコン・書見台・模様入りの本棚・ジュークボックスの inventory（BDS 1.26.70.3 で測った。tools/use-cmp/blockmisc）。
+/// ホッパーや窓の仕組み（blocks/hopper.rs）には入れず、スクリプトからだけ読み書きする。
+/// - ビーコン: 1 マス・いつも空（setItem は何もしない）
+/// - 書見台: 1 マス・本と本と羽ペン・記入済みの本だけ（book と hasBook）
+/// - 模様入りの本棚: 6 マス・本の類だけ（Items。BDS は books_stored の状態を変えない）
+/// - ジュークボックス: 1 マス・レコードだけ（RecordItem）
+mod be_slots {
+    use super::*;
+    use crate::proto::nbt::{Compound, Value as Nbt};
+
+    fn name_at(w: &W, p: [i32; 3]) -> Option<String> {
+        let rid = super::super::block::rid_at(w, crate::game::dim::current(), p)?;
+        w.shared.blocks.by_hash(rid).map(|b| b.name.clone())
+    }
+
+    pub fn add_swallows(w: &W, dim: i32, p: [i32; 3]) -> bool {
+        let _d = crate::game::dim::enter(dim);
+        matches!(name_at(w, p).as_deref(), Some("minecraft:beacon" | "minecraft:chiseled_bookshelf"))
+    }
+
+    fn stack_of(w: &W, c: Option<&Compound>) -> Option<Stack> {
+        c.and_then(|c| crate::game::inventory::stack_from_nbt(c, &w.shared.tables)).map(|(_, s)| s).filter(|s| !s.is_empty())
+    }
+
+    pub fn read(w: &W, dim: i32, p: [i32; 3]) -> Option<Vec<Option<Stack>>> {
+        let _d = crate::game::dim::enter(dim);
+        let sh = w.shared;
+        let be = sh.world()?.block_entity(p, &sh.blocks, sh.fallback_block).unwrap_or_default();
+        Some(match name_at(w, p)?.as_str() {
+            "minecraft:beacon" => vec![None],
+            "minecraft:lectern" => vec![stack_of(w, be.compound("book"))],
+            "minecraft:jukebox" => vec![stack_of(w, be.compound("RecordItem"))],
+            "minecraft:chiseled_bookshelf" => {
+                let mut v: Vec<Option<Stack>> = match be.get("Items") {
+                    Some(Nbt::List(_, l)) => l.iter().map(|x| if let Nbt::Compound(c) = x { stack_of(w, Some(c)) } else { None }).collect(),
+                    _ => vec![],
+                };
+                v.resize(6, None);
+                v
+            }
+            _ => return None,
+        })
+    }
+
+    fn nbt_of(w: &W, st: &Stack) -> Compound {
+        let mut one = st.clone();
+        one.count = 1;
+        let mut n = crate::game::inventory::stack_to_nbt(&one, 0, &w.shared.tables, &w.shared.blocks);
+        n.0.retain(|(k, _)| k != "Slot");
+        n
+    }
+
+    pub fn write(w: &mut W, dim: i32, p: [i32; 3], slot: usize, st: Option<Stack>) -> bool {
+        let _d = crate::game::dim::enter(dim);
+        let sh = w.shared;
+        let Some(name) = name_at(w, p) else { return false };
+        let Some(world) = sh.world() else { return false };
+        let mut be = world.block_entity(p, &sh.blocks, sh.fallback_block).unwrap_or_default();
+        let item_name = st.as_ref().map(|s| sh.tables.name(s.id).to_string());
+        match name.as_str() {
+            "minecraft:lectern" if slot == 0 => {
+                be.insert("id", Nbt::String("Lectern".into()));
+                match &st {
+                    Some(s) if crate::game::blocks::lectern::is_book(item_name.as_deref().unwrap_or("")) => {
+                        be.insert("hasBook", Nbt::Byte(1));
+                        be.insert("book", Nbt::Compound(nbt_of(w, s)));
+                        be.insert("page", Nbt::Int(0));
+                        be.insert("totalPages", Nbt::Int(crate::game::blocks::lectern::pages_of(s)));
+                    }
+                    Some(_) => return false,
+                    None => {
+                        be.0.retain(|(k, _)| k != "book" && k != "totalPages");
+                        be.insert("hasBook", Nbt::Byte(0));
+                        be.insert("page", Nbt::Int(0));
+                    }
+                }
+            }
+            "minecraft:jukebox" if slot == 0 => {
+                be.insert("id", Nbt::String("Jukebox".into()));
+                match &st {
+                    Some(s) if crate::game::blocks::jukebox::is_disc(item_name.as_deref().unwrap_or("")) => {
+                        be.insert("RecordItem", Nbt::Compound(crate::game::inventory::stack_to_nbt(s, 0, &sh.tables, &sh.blocks)));
+                    }
+                    Some(_) => return false,
+                    None => be.0.retain(|(k, _)| k != "RecordItem"),
+                }
+            }
+            "minecraft:chiseled_bookshelf" if slot < 6 => {
+                if st.is_some() && !matches!(item_name.as_deref(), Some("minecraft:book" | "minecraft:writable_book" | "minecraft:written_book" | "minecraft:enchanted_book" | "minecraft:knowledge_book")) {
+                    return false;
+                }
+                let Some(mut items) = read(w, dim, p) else { return false };
+                items[slot] = st;
+                be.insert("id", Nbt::String("ChiseledBookshelf".into()));
+                be.0.retain(|(k, _)| k != "Items");
+                let empty = || {
+                    let mut c = Compound::new();
+                    c.insert("Count", Nbt::Byte(0));
+                    c.insert("Damage", Nbt::Short(0));
+                    c.insert("Name", Nbt::String(String::new()));
+                    c.insert("WasPickedUp", Nbt::Byte(0));
+                    c
+                };
+                let l = items.iter().map(|s| Nbt::Compound(s.as_ref().map(|s| nbt_of(w, s)).unwrap_or_else(empty))).collect();
+                be.insert("BlockEntityVersion", Nbt::Int(0));
+                be.insert("Items", Nbt::List(10, l));
+            }
+            _ => return false,
+        }
+        world.set_block_entity(p, Some(be.clone()), &sh.blocks, sh.fallback_block);
+        let mut b = be;
+        b.insert("x", Nbt::Int(p[0]));
+        b.insert("y", Nbt::Int(p[1]));
+        b.insert("z", Nbt::Int(p[2]));
+        let pkt = crate::game::blocks::block_actor_data(p, &b);
+        w.out.broadcast(w.sessions, &pkt, None);
+        true
+    }
 }

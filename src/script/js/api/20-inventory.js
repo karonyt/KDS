@@ -219,7 +219,7 @@
     }
 
     // ---- 入れ物（kind: 0 持ち物・1 防具・2 左手・3 ブロック（owner "次元 x y z"）・4 モブの手・5 カーソル） ----
-    const FIXED_SIZE = [36, 4, 1, -1, 1, 1, 27, -1]; // 7 = 乗り物・馬の持ち物（大きさは物による）
+    const FIXED_SIZE = [36, 4, 1, -1, 1, 1, 27, -1, -1]; // 7 = 乗り物・馬の持ち物（大きさは物による）・8 = ビーコンなどのスクリプトだけの入れ物
     class Container {
         constructor(kind, owner) { this._k = kind; this._o = String(owner); this._n = FIXED_SIZE[kind]; }
         get isValid() { return N.c_size(this._k, this._o) >= 0; }

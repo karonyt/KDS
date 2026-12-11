@@ -108,7 +108,11 @@
         getComponent(name) {
             const n = blockId(name);
             if (n === "minecraft:inventory") {
-                const c = new Container(3, `${this._dim._i} ${this._x} ${this._y} ${this._z}`);
+                // ビーコン・書見台・模様入りの本棚・ジュークボックスはスクリプトだけの入れ物（8）。クラフターは BDS 1.26.70.3 では inventory が無く recipe_processing
+                const t = this.typeId;
+                if (t === "minecraft:crafter") return undefined;
+                const k = t === "minecraft:beacon" || t === "minecraft:lectern" || t === "minecraft:chiseled_bookshelf" || t === "minecraft:jukebox" ? 8 : 3;
+                const c = new Container(k, `${this._dim._i} ${this._x} ${this._y} ${this._z}`);
                 return c.isValid ? new BlockInventoryComponent(this, c) : undefined;
             }
             if (n === "minecraft:sign") return this.typeId.endsWith("_sign") ? new BlockSignComponent(this) : undefined;

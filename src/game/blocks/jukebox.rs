@@ -91,7 +91,7 @@ pub fn test_set(p: P, on: bool) {
 }
 
 /// レコードか
-pub(super) fn is_disc(name: &str) -> bool {
+pub fn is_disc(name: &str) -> bool {
     disc_of(name).is_some()
 }
 
