@@ -36,6 +36,13 @@ RENAME = {
 }
 
 
+def common_families(groups):
+    fams = [g["minecraft:type_family"].get("family", []) for g in groups.values() if "minecraft:type_family" in g]
+    if not fams:
+        return []
+    return [f for f in fams[0] if all(f in x for x in fams[1:])]
+
+
 def load(p):
     # BDS の一部（取引の表など）は BOM つきや UTF-16
     for enc in ("utf-8", "utf-8-sig", "utf-16"):
@@ -242,7 +249,8 @@ def mob(path):
         "category": desc.get("spawn_category", ""),
         "summonable": bool(desc.get("is_summonable", False)),
         "spawnable": bool(desc.get("is_spawnable", False)),
-        "families": comp(c, "minecraft:type_family").get("family", []),
+        # 出たときのかたまりで決まらない（職業を選ぶゾンビ村人など）ときは、家族を書いたかたまりすべてに共通の家族
+        "families": comp(c, "minecraft:type_family").get("family", []) or common_families(groups),
         "health": c["minecraft:health"].get("max", c["minecraft:health"].get("value", 10)),
         "speed": comp(c, "minecraft:movement").get("value", 0.25),
         "width": comp(c, "minecraft:collision_box").get("width", 0.6),

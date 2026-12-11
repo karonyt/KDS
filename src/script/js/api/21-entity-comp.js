@@ -408,7 +408,8 @@
         "minecraft:rideable": (e, c, id) => (own(c, id) ? new EntityRideableComponent(e, id) : undefined),
         "minecraft:tameable": (e, c, id) => (own(c, id) ? new EntityTameableComponent(e, id) : undefined),
         "minecraft:tamemount": (e, c, id) => (own(c, id) ? new EntityTameMountComponent(e, id) : undefined),
-        "minecraft:type_family": (e, c, id) => new EntityTypeFamilyComponent(e, id),
+        // 家族の無いもの（エンダークリスタルなど）には部品が無い（BDS 1.26.70.3）
+        "minecraft:type_family": (e, c, id) => (JSON.parse(N.einfo(e._r(), "families") || "[]").length ? new EntityTypeFamilyComponent(e, id) : undefined),
         "minecraft:item": (e, c, id) => (e.typeId === "minecraft:item" ? new EntityItemComponent(e, id) : undefined),
         "minecraft:onfire": (e, c, id) => (e._b(F.fire) ? new EntityOnFireComponent(e, id) : undefined),
         "minecraft:projectile": (e, c, id) => (own(c, id) || PROJ_TYPES.test(e.typeId) ? new EntityProjectileComponent(e, id) : undefined),
