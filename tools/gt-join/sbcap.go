@@ -29,11 +29,8 @@ type sbUpdate struct{ packet.StructureBlockUpdate }
 func (pk *sbUpdate) Marshal(io protocol.IO) {
 	io.BlockPos(&pk.Position)
 	io.String(&pk.StructureName)
-	has := pk.FilteredStructureName != ""
-	io.Bool(&has)
-	if has {
-		io.String(&pk.FilteredStructureName)
-	}
+	// 26.70 の gophertunnel は Optional[string] で持つ
+	protocol.OptionalFunc(io, &pk.FilteredStructureName, io.String)
 	io.String(&pk.DataField)
 	io.Bool(&pk.IncludePlayers)
 	io.Bool(&pk.ShowBoundingBox)
@@ -106,7 +103,7 @@ func sbSend(conn *minecraft.Conn, gd minecraft.GameData, line string) {
 		types := map[string]int32{"data": 0, "save": 1, "load": 2, "corner": 3, "invalid": 4, "export": 5}
 		rs, _ := strconv.Atoi(m["rs"])
 		_ = conn.WritePacket(&sbUpdate{packet.StructureBlockUpdate{
-			Position: sbPos(parts[1]), StructureName: m["name"], FilteredStructureName: m["name"], DataField: m["data"],
+			Position: sbPos(parts[1]), StructureName: m["name"], FilteredStructureName: protocol.Option(m["name"]), DataField: m["data"],
 			IncludePlayers: m["players"] == "1", ShowBoundingBox: m["bb"] != "0", StructureBlockType: types[m["type"]],
 			Settings: sbSettings(m), RedstoneSaveMode: uint8(rs), ShouldTrigger: m["trig"] == "1", Waterlogged: m["water"] == "1",
 		}})

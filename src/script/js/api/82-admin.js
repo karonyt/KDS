@@ -116,23 +116,23 @@
     // DisconnectedError.id（asyncPlayerJoin の persistentId）
     Object.defineProperty(AdminErr.DisconnectedError.prototype, "id", { get() { return this._id ?? this.data?.id ?? ""; }, configurable: true });
     const adm = (w) => JSON.parse(N.w1_adm(w));
+    const alName = (w) => String(typeof w === "string" ? w : (w?.name ?? "")).replace(/"/g, "");
     class AllowList {
         get enabled() { return !!adm("allow_list")[0]; }
         set enabled(v) { if (!!v !== this.enabled) throw new AdminErr.AllowListModificationError("allow-list can only be changed in server.properties"); }
-        add(name, ignoresPlayerLimit) {
-            const n = String(name).replace(/"/g, "");
-            if (this.contains(n)) return false;
+        // d.ts: 引数は 名前の文字・{ name?, xuid? }・Player。add/remove は戻り値なし（12/12。前は真偽値）。xuid だけでは KDS は探せない（未対応）
+        add(who, ignorePlayerLimit) {
+            const n = alName(who);
+            if (this.contains(n)) return;
             const [ok, m] = adm(`allow add "${n}"`);
             if (!ok) throw new AdminErr.AllowListModificationError(m || "Failed to add to the allow list");
-            return true;
         }
-        contains(name) { const n = String(name).toLowerCase(); return adm("allow_list")[1].some((x) => String(x).toLowerCase() === n); }
-        remove(name) {
-            const n = String(name).replace(/"/g, "");
-            if (!this.contains(n)) return false;
+        contains(who) { const n = alName(who).toLowerCase(); return adm("allow_list")[1].some((x) => String(x).toLowerCase() === n); }
+        remove(who) {
+            const n = alName(who);
+            if (!this.contains(n)) return;
             const [ok, m] = adm(`allow remove "${n}"`);
             if (!ok) throw new AdminErr.AllowListModificationError(m || "Failed to remove from the allow list");
-            return true;
         }
         reloadFile() { const [ok, m] = adm("allow reload"); if (!ok) throw new AdminErr.AllowListFileReloadError(m || "Failed to reload allowlist.json"); }
     }

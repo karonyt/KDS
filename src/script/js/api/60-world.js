@@ -49,6 +49,6 @@
         setTimeOfDay(t) { N.cmd("", 0, `time set ${t | 0}`); }
         getDefaultSpawnLocation() { return v3(N.spawn()); }
         // world.playSound は BDS 1.26.70 に無い（dimension.playSound を使う）。KDS だけにあると「あるか」の判定が変わるので置かない
-        playMusic(id) { N.cmd("", 0, `music play ${id}`); }
+        playMusic(id) { const s = String(id?.soundEventId ?? id); N.cmd("", 0, `music play ${s}`); return globalThis[Symbol.for("karo.mkSound")]?.(s, undefined, undefined); }
     }
     const world = new World();
