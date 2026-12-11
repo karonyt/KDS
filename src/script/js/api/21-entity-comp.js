@@ -94,7 +94,8 @@
             case "minecraft:variant": return ent._f(F.variant);
             case "minecraft:mark_variant": return ent._f(F.mark);
             case "minecraft:color": return own(compsOf(ent), id) || ent._f(F.color) ? ent._f(F.color) : num(c, 0);
-            case "minecraft:scale": return num(c, ent._f(F.scale) || 1);
+            // BDS は float で持つので 0.9 は 0.8999999761581421 になる（1.26.70.3）
+            case "minecraft:scale": return Math.fround(num(c, ent._f(F.scale) || 1));
             case "minecraft:skin_id": return num(c, ent._f(F.skin));
             case "minecraft:push_through": return num(c, 0);
         }
@@ -322,7 +323,7 @@
     class EntityTameableComponent extends EComp {
         static get componentId() { return "minecraft:tameable"; }
         get isTamed() { return this._e._b(F.tamed); }
-        get probability() { return this._c.probability ?? 1; }
+        get probability() { return Math.fround(this._c.probability ?? 1); }
         get getTameItems() { const t = this._c.tame_items; return (Array.isArray(t) ? t : t ? [t] : []).map((n) => { try { return new ItemStack(n); } catch { return undefined; } }).filter(Boolean); }
         get tamedToPlayerId() { return this.isTamed ? ownerOf(this._e) : undefined; }
         get tamedToPlayer() { const id = this.tamedToPlayerId; return id === undefined ? undefined : world.getEntity(id); }
