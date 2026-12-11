@@ -113,6 +113,16 @@ func main() {
 	}
 	defer conn.Close()
 	gd := conn.GameData()
+	// KARO_DUMP_ITEMS=<ファイル>: アイテムの番号と名前を書き出す（12/12。ItemRegistry は接続中に GameData へ入る）
+	if f := os.Getenv("KARO_DUMP_ITEMS"); f != "" {
+		m := map[int16]string{}
+		for _, it := range gd.Items {
+			m[it.RuntimeID] = it.Name
+		}
+		if b, err := encjson.Marshal(m); err == nil {
+			_ = os.WriteFile(f, b, 0o644)
+		}
+	}
 	fmt.Printf("ログイン完了 %v: 位置=%v ゲームモード=%d ワールド=%q アイテム=%d\n", time.Since(t).Round(time.Millisecond), gd.PlayerPosition, gd.PlayerGameMode, gd.WorldName, len(gd.Items))
 	// KARO_MAP_EARLY=番号: 入り直した実機と同じく、読み込み画面の間（SetLocalPlayerAsInitialized の前）に MapInfoRequest を送り、
 	// その地図の中身が届くかを出す（持ち物・額縁の地図はこの間に頼まれる）。
@@ -1811,6 +1821,12 @@ func main() {
 				}
 			}
 		case *packet.CreativeContent:
+			// KARO_DUMP_CREATIVE=<ファイル>: クリエイティブの一覧を JSON で書き出す（BDS と KDS の突き合わせ。12/12）
+			if f := os.Getenv("KARO_DUMP_CREATIVE"); f != "" {
+				if b, err := encjson.Marshal(p); err == nil {
+					_ = os.WriteFile(f, b, 0o644)
+				}
+			}
 			cmu.Lock()
 			for _, it := range p.Items {
 				if _, ok := creative[it.Item.NetworkID]; !ok {
