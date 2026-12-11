@@ -152,6 +152,8 @@ pub fn category(t: &Tables, id: i16) -> u32 {
     // 行動パックの enchantable（slot）
     if let Some((slot, _)) = crate::game::bp::item::get(&info.name).and_then(|x| x.enchant.as_ref()) {
         c |= crate::game::bp::item::enchant_bits(slot);
+        // enchantable を書いた物は耐久が無くても修繕・耐久力・消滅が付く（BDS 1.26.70.3: durability の無い mc:mod_boots・mod_sanctions_sword）
+        c |= DURABLE;
     }
     if let Some((tool, _)) = &info.tool {
         c |= match tool.as_str() {
