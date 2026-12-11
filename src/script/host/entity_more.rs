@@ -736,12 +736,28 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
         })?,
     )?;
     // 種類があるか・全部（EntityTypes）。モブの表と独自モブ
-    o.set("etype_ok", Function::new(ctx.clone(), |t: String| -> bool { t == "minecraft:player" || crate::game::mobs::tables().find(&t).is_some() })?)?;
+    // BDS 1.26.70 の EntityTypes.getAll には、KDS のモブの表に無い投げ物など 22 種も入り、絵画・リードの結び目は入らない（資源4 で比べた 12/12）
+    const EXTRA_TYPES: [&str; 22] = [
+        "minecraft:area_effect_cloud", "minecraft:arrow", "minecraft:breeze_wind_charge_projectile", "minecraft:dragon_fireball", "minecraft:egg",
+        "minecraft:ender_pearl", "minecraft:eye_of_ender_signal", "minecraft:fireball", "minecraft:fireworks_rocket", "minecraft:ice_ball",
+        "minecraft:lingering_potion", "minecraft:llama_spit", "minecraft:ominous_item_spawner", "minecraft:small_fireball", "minecraft:snowball",
+        "minecraft:splash_potion", "minecraft:thrown_trident", "minecraft:tnt", "minecraft:wind_charge_projectile", "minecraft:wither_skull",
+        "minecraft:wither_skull_dangerous", "minecraft:xp_bottle",
+    ];
+    const NOT_LISTED: [&str; 2] = ["minecraft:leash_knot", "minecraft:painting"];
+    o.set(
+        "etype_ok",
+        Function::new(ctx.clone(), |t: String| -> bool {
+            t == "minecraft:player" || EXTRA_TYPES.contains(&t.as_str()) || crate::game::mobs::tables().find(&t).is_some()
+        })?,
+    )?;
     o.set(
         "etype_all",
         Function::new(ctx.clone(), || -> String {
             let mut v: Vec<&str> = crate::game::mobs::tables().defs.iter().map(|d| d.id.as_str()).collect();
             v.push("minecraft:player");
+            v.extend(EXTRA_TYPES);
+            v.retain(|t| !NOT_LISTED.contains(t));
             v.sort_unstable();
             v.dedup();
             serde_json::to_string(&v).unwrap_or_default()
