@@ -1123,7 +1123,7 @@ fn flush_one(c: &Ctx, bw: &mut BlockWorld, key: [i32; 3]) {
     let size = entity::container_size(l.id);
     for (i, &q) in l.parts.iter().enumerate() {
         let mut be = c.w.block_entity(q, &s.blocks, s.fallback_block).unwrap_or_default();
-        be.insert("id", Value::String(l.id.into()));
+        be.insert("id", Value::String(entity::saved_id(l.id).into()));
         let end = ((i + 1) * size).min(l.items.len());
         be.insert("Items", entity::items_to_nbt(&l.items[i * size..end], &s.tables, &s.blocks));
         if let Some(sm) = &l.smelter {
@@ -1466,8 +1466,9 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
                 }
             }
         }
-        x if entity::container_size(x) > 0 => {
-            let size = entity::container_size(x);
+        x if entity::container_size(x) > 0 || x == "DataDriven" => {
+            // 独自ブロックの入れ物（DataDriven）は場所の数が BE に無いので、Slot の番号のまま全部
+            let size = if x == "DataDriven" { 256 } else { entity::container_size(x) };
             for it in entity::items_from_nbt(&be, size, &s.tables).into_iter().flatten() {
                 let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
                 let pos = [p[0] as f32 + 0.25 + rng.f32() * 0.5, p[1] as f32 + 0.25 + rng.f32() * 0.5, p[2] as f32 + 0.25 + rng.f32() * 0.5];
