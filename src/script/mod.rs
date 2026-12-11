@@ -482,10 +482,31 @@ fn report_err(ctx: &Ctx, what: &str, e: rquickjs::Error) {
     }
 }
 
+thread_local! {
+    /// 受け取り手の無いまま失敗した Promise（目印・文）。drain の終わりに出す
+    static UNHANDLED: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Promise の目印（オブジェクトの場所）。drain の終わりまでしか使わないので、場所が使い回されることはない
+fn promise_key(p: &rquickjs::Value) -> usize {
+    let raw = p.as_raw();
+    // SAFETY: Promise はオブジェクトなので u.ptr が有効な欄
+    unsafe { raw.u.ptr as usize }
+}
+
+fn report_unhandled() {
+    for (_, msg) in UNHANDLED.with(|u| std::mem::take(&mut *u.borrow_mut())) {
+        script_err("受け取られなかった Promise の失敗", &msg);
+    }
+}
+
 fn drain(ctx: &Ctx, what: &str) {
     loop {
         match ctx.drain_jobs() {
-            Ok(()) => break,
+            Ok(()) => {
+                report_unhandled();
+                break;
+            }
             Err(e) => {
                 let v = e.into_value(ctx).ok();
                 let msg = v
@@ -520,15 +541,21 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
         }
         hit
     })));
-    rt.set_host_promise_rejection_tracker(Some(Box::new(|ctx: Ctx<'_>, _p, reason, handled| {
-        if !handled {
-            let msg = reason
-                .as_exception()
-                .map(|ex| format!("{}\n{}", ex.message().unwrap_or_default(), ex.stack().unwrap_or_default()))
-                .or_else(|| ctx.json_stringify(reason.clone()).ok().flatten().map(|s| s.to_string().unwrap_or_default()))
-                .unwrap_or_default();
-            script_err("受け取られなかった Promise の失敗", &msg);
+    // 失敗した時点ではまだ受け取り手が無くても、同じ流れの中で await や then が付けば受け取られる（async 関数が最初の await の前に
+    // 投げ、呼んだ側がすぐ await する形など）。BDS（V8）はジョブを回し終えてもまだ受け取られていない物だけを出すので、ここでも
+    // いったん預かって、受け取られたら外し、drain の終わりに残った物だけを出す（12/11 MakeCountry の MIDI の準備で KDS だけ出ていた）
+    rt.set_host_promise_rejection_tracker(Some(Box::new(|ctx: Ctx<'_>, p, reason, handled| {
+        let key = promise_key(&p);
+        if handled {
+            UNHANDLED.with(|u| u.borrow_mut().retain(|(k, _)| *k != key));
+            return;
         }
+        let msg = reason
+            .as_exception()
+            .map(|ex| format!("{}\n{}", ex.message().unwrap_or_default(), ex.stack().unwrap_or_default()))
+            .or_else(|| ctx.json_stringify(reason.clone()).ok().flatten().map(|s| s.to_string().unwrap_or_default()))
+            .unwrap_or_default();
+        UNHANDLED.with(|u| u.borrow_mut().push((key, msg)));
     })));
     rt.set_loader(KaroResolver, KaroLoader { exports: module_exports() });
     let store = store::Store::load(world);
