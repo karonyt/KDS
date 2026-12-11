@@ -153,16 +153,17 @@
         static getDeliveryType(id) { return DELIVERY.get(String(id)); }
         static resolve(e, d) {
             const et = e instanceof PotionEffectType ? e : POTION_TYPES.get(fullId(e));
-            if (!et) throw new InvalidPotionEffectTypeError(`Invalid potion effect type '${e}'`);
+            if (!et) throw new InvalidPotionEffectTypeError(`PotionEffectType <${e}> does not exist. Prefer to use MinecraftPotionEffectTypes enum.`); // BDS 1.26.70.3 の文
             const dt = d instanceof PotionDeliveryType ? d : DELIVERY.get(String(d));
-            if (!dt) throw new InvalidPotionDeliveryTypeError(`Invalid potion delivery type '${d}'`);
+            if (!dt) throw new InvalidPotionDeliveryTypeError(`PotionDeliveryType <${d}> does not exist. Prefer to use MinecraftPotionDeliveryTypes enum.`);
             const it = new ItemStack(dt._i, 1);
             if (et._m) it._d.m = et._m;
             return it;
         }
     }
     // ItemPotionComponent も同じ物を返す（long_・strong_ を残す）
-    Object.defineProperty(ItemPotionComponent.prototype, "potionEffectType", { get() { return [...POTION_TYPES.values()][this._it._d.m ?? 0] ?? POTION_TYPES.get("minecraft:water"); }, configurable: true });
+    // 水のポーション（効果なし）は BDS 1.26.70.3 で読むと投げる（"Failed to get property 'potionEffectType'."）。ありふれた・濃厚・奇妙は未確認
+    Object.defineProperty(ItemPotionComponent.prototype, "potionEffectType", { get() { const m = this._it._d.m ?? 0; if (m === 0) throw new Error("Failed to get property 'potionEffectType'."); return [...POTION_TYPES.values()][m] ?? POTION_TYPES.get("minecraft:water"); }, configurable: true, enumerable: true });
     Object.defineProperty(ItemPotionComponent.prototype, "potionDeliveryType", { get() { for (const d of DELIVERY.values()) if (d._i === this._it._d.t) return d; return DELIVERY.get("Consume"); }, configurable: true });
 
     // ---- アイテムの中の入れ物（バンドル 64・シュルカーボックス 27）。その ItemStack の写しの中身を読み書きする（入れ物に戻すのは setItem） ----

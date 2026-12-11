@@ -54,7 +54,8 @@
         enums[mod] = {};
         // 数値の列挙は逆引き（値 → 名前）も持つ（BDS と同じ。TypeScript の数値の enum の形。12/11 BDS 1.26.70.3 で確かめた: MemoryTier[0] === "SuperLow"）
         for (const [name, vals] of Object.entries(d.e)) {
-            const o = { ...vals };
+            // BDS 1.26.70.3 は EnchantmentSlot が空（型定義には値があるが Object.keys も EnchantmentSlot.Sword も無い。12/11 ItemProbe）
+            const o = mod === "@minecraft/server" && name === "EnchantmentSlot" ? {} : { ...vals };
             for (const [k, v] of Object.entries(vals)) if (typeof v === "number" && !(String(v) in o)) o[String(v)] = k;
             enums[mod][name] = Object.freeze(o);
         }

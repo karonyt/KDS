@@ -83,7 +83,8 @@
     const enchType = (n) => { let t = enchTypeCache.get(n); if (!t) { t = new EnchantmentType(n); enchTypeCache.set(n, t); } return t; };
     class EnchantmentTypes {
         static get(id) { const n = enchName(id); return enchTable().has(n) ? enchType(n) : undefined; }
-        static getAll() { return [...enchTable().keys()].map(enchType); }
+        // BDS 1.26.70.3 は番号の大きい方から（lunge・breach・density … protection）
+        static getAll() { return [...enchTable().keys()].reverse().map(enchType); }
     }
 
     class ItemType {
@@ -326,11 +327,15 @@
     // ---- アイテム ----
     const LOCK = { none: "none", slot: "slot", inventory: "inventory" };
     const sortedJson = (v) => JSON.stringify(v, (k, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((kk) => [kk, x[kk]])) : x));
+    const LEGACY_ITEM_NAMES = {"banner_pattern":"creeper_banner_pattern","boat":"oak_boat","carpet":"white_carpet","chest_boat":"oak_chest_boat","concrete":"white_concrete","concrete_powder":"white_concrete_powder","coral":"tube_coral","coral_block":"tube_coral_block","coral_fan":"tube_coral_fan","coral_fan_dead":"dead_tube_coral_fan","double_plant":"sunflower","dye":"ink_sac","fence":"oak_fence","leaves":"oak_leaves","leaves2":"acacia_leaves","light_block":"light_block_0","log":"oak_log","log2":"acacia_log","monster_egg":"infested_stone","planks":"oak_planks","red_flower":"poppy","sapling":"oak_sapling","shulker_box":"white_shulker_box","skull":"skeleton_skull","stained_glass":"white_stained_glass","stained_glass_pane":"white_stained_glass_pane","stained_hardened_clay":"white_terracotta","stone_block_slab":"smooth_stone_slab","stone_block_slab2":"red_sandstone_slab","stone_block_slab3":"end_stone_brick_slab","stone_block_slab4":"mossy_stone_brick_slab","stonebrick":"stone_bricks","tallgrass":"short_grass","wood":"oak_wood","wooden_slab":"oak_slab","wool":"white_wool"};
     class ItemStack {
         constructor(type, amount = 1) {
             const t0 = typeof type === "string" ? type : type?.id;
             if (!t0) throw new TypeError("ItemStack: itemType");
-            const t = fullId(t0);
+            let t = fullId(t0);
+            // 古い名前は今の名前で作る（BDS 1.26.70.3 で測った 36 個。shulker_box → white_shulker_box・log → oak_log など。tools/use-cmp/item-probe の legacyNames）
+            const ln = t.startsWith("minecraft:") ? LEGACY_ITEM_NAMES[t.slice(10)] : undefined;
+            if (ln) t = "minecraft:" + ln;
             const info = itemInfo(t);
             if (info === null) throw new KaroError(`Invalid item identifier '${t0}'.`);
             amount = Math.floor(+amount);
@@ -453,7 +458,8 @@
     const ENCH_ACT = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 25: 0, 36: 0, 37: 0, 12: 2, 15: 2, 19: 2, 20: 2, 22: 2, 24: 2, 26: 2, 27: 2, 28: 2, 30: 2, 31: 2, 32: 2, 33: 2, 34: 2, 35: 2 };
     class ItemEnchantableComponent extends ItemComponent {
         static get componentId() { return "minecraft:enchantable"; }
-        get slots() { return []; }
+        // BDS 1.26.70.3 は EnchantmentSlot が空なので、中身が undefined の配列になる（道具・防具は 1 つ・本は 32）
+        get slots() { const t = this._it._d.t; return new Array(t === "minecraft:book" || t === "minecraft:enchanted_book" ? 32 : 1).fill(undefined); }
         _list() { return this._it._d.ench ?? []; }
         _set(l) { if (l.length) this._it._d.ench = l; else delete this._it._d.ench; }
         _def(t) { const d = enchTable().get(enchName(t)); if (!d) throw new KaroError(`Invalid enchantment type '${enchName(t)}'`); return d; }

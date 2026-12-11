@@ -119,8 +119,9 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                     }
                     crate::game::bundle::set_contents(&mut st, &v, t);
                 } else {
-                    if v.iter().flatten().any(|x| t.name(x.id).ends_with("shulker_box")) {
-                        return Some("!シュルカーボックスはシュルカーボックスに入らない".into());
+                    // BDS 1.26.70.3 の文（入れようとした物の名前）
+                    if let Some(x) = v.iter().flatten().find(|x| t.name(x.id).ends_with("shulker_box")) {
+                        return Some(format!("!The item '{}' cannot be stored inside a shulker box.", t.name(x.id)));
                     }
                     let n = st.nbt.get_or_insert_with(crate::proto::nbt::Compound::new);
                     n.0.retain(|(k, _)| k != "Items");
