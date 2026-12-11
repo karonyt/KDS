@@ -1,7 +1,16 @@
 import { world, system, ItemStack, ItemTypes, Potions, EnchantmentTypes } from "@minecraft/server";
+import * as MC from "@minecraft/server";
+import * as UI from "@minecraft/server-ui";
+// 書き出されている名前（クラスの static・prototype の各段・列挙の中身）。BDS に無い名前を KDS が持っていると、アドオンの「あるか」の判定が変わる
+const apiNames = (M) => { const o = {}; for (const k of Object.keys(M).sort()) { const v = M[k];
+    if (typeof v === "function") { const st = Object.getOwnPropertyNames(v).filter(n => !["length", "name", "prototype", "arguments", "caller"].includes(n)).sort();
+        const pr = v.prototype ? Object.getOwnPropertyNames(v.prototype).filter(n => n !== "constructor").sort() : [];
+        const base = v.prototype ? Object.getPrototypeOf(v.prototype)?.constructor?.name ?? null : null; o[k] = ["f", st, pr, base]; }
+    else if (v && typeof v === "object") o[k] = ["o", Object.keys(v).sort()]; else o[k] = [typeof v]; } return o; };
 const out = (tag, obj) => { const s = JSON.stringify(obj); for (let i = 0, n = 0; i < s.length; i += 1500, n++) console.warn(`IPROBE ${tag} ${n} ${s.slice(i, i + 1500)}`); console.warn(`IPROBE ${tag} end`); };
 const tryv = (f) => { try { return f(); } catch (e) { return "ERR:" + String(e?.message ?? e).slice(0, 60); } };
 system.runTimeout(() => {
+    out("api", tryv(() => ({ server: apiNames(MC), ui: apiNames(UI) })));
     out("potions", tryv(() => Potions.getAllEffectTypes().map(t => [t.id, t.durationTicks])));
     out("delivery", tryv(() => Potions.getAllDeliveryTypes().map(t => t.id)));
     out("ench", tryv(() => EnchantmentTypes.getAll().map(t => [t.id, t.maxLevel])));
@@ -154,7 +163,7 @@ world.afterEvents.playerSpawn.subscribe((ev) => {
             at(30, 111); R.xh = [p.addLevels(1), X()];
             at(2, 5); R.xi = [p.addExperience(-3), X(), p.addExperience(-3), X()];
             at(0, 0); R.xj = [p.addExperience(2.7), X(), tryv(() => p.addLevels(1.9)), X()];
-            at(0, 0); R.xk = [tryv(() => p.addLevels(24792)), X().slice(0, 1), tryv(() => p.addLevels(1)), p.level];
+            at(0, 0); R.xk = [tryv(() => p.addLevels(24792)), X(), tryv(() => p.addLevels(1)), p.level, tryv(() => p.addExperience(100000)), X(), tryv(() => p.addLevels(-1)), X()];
             at(0, 0); R.xl = [tryv(() => p.addExperience(16777217)), tryv(() => p.addExperience(-16777217)), tryv(() => p.addLevels(-16777217)), tryv(() => p.addLevels(16777217))];
             p.resetLevel(); p.addLevels(31); R.xp7 = [p.level, p.getTotalXp(), p.xpEarnedAtCurrentLevel, p.totalXpNeededForNextLevel]; p.resetLevel(); },
         () => {

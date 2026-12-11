@@ -48,7 +48,7 @@
         getDay() { return Math.floor(N.time() / 24000); }
         setTimeOfDay(t) { N.cmd("", 0, `time set ${t | 0}`); }
         getDefaultSpawnLocation() { return v3(N.spawn()); }
-        playSound(id, l, o) { dims[0].playSound(id, l, o); }
+        // world.playSound は BDS 1.26.70 に無い（dimension.playSound を使う）。KDS だけにあると「あるか」の判定が変わるので置かない
         playMusic(id) { N.cmd("", 0, `music play ${id}`); }
     }
     const world = new World();

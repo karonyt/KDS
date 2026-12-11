@@ -184,8 +184,8 @@
     }
     // EMITTED にあるが、まだゲームの側から出していないもの（購読したら「未実装」に数える）
     const A_NOT_YET = new Set([]);
-    // d.ts に無いが MakeCountry が使う（攻撃の前。cancel で止まる）
-    if (!("playerItemAttackEntity" in world._before)) world._before.playerItemAttackEntity = new Signal("WorldBeforeEvents", "playerItemAttackEntity");
+    // beforeEvents.playerItemAttackEntity は BDS 1.26.70 で無くなった（MakeCountry は無ければ entityHurt で代わりをする）。
+    // KDS だけにあると、アドオンが BDS と違う道を通るので置かない（12/11）
     // 購読を Rust へ知らせる（購読の無いイベントは Rust が JSON も作らない）
     {
         const sub0 = Signal.prototype.subscribe;

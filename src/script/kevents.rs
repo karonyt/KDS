@@ -735,11 +735,12 @@ pub fn scan(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &Ent
                 snap.riding = riding;
             }
             // 経験値・レベル
-            if b.xp_total != snap.xp || level != snap.level {
+            let xt = b.xp_total();
+            if xt != snap.xp || level != snap.level {
                 if !first && wants(K::XP) {
-                    evs.push((K::XP, json!({ "player": p(), "prevXp": snap.xp, "xp": b.xp_total, "prevLevel": snap.level, "level": level })));
+                    evs.push((K::XP, json!({ "player": p(), "prevXp": snap.xp, "xp": xt, "prevLevel": snap.level, "level": level })));
                 }
-                snap.xp = b.xp_total;
+                snap.xp = xt;
                 snap.level = level;
             }
             // 空腹

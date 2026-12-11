@@ -2030,7 +2030,7 @@ fn sync_body(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
     if (lv, prog) != jp.xp_sent {
         jp.xp_sent = (lv, prog);
         let mut w = pk!(data, "CLIENTBOUND_SET_EXPERIENCE");
-        w.f32(prog.clamp(0.0, 1.0)).varint(lv).varint(s.body.xp_total);
+        w.f32(prog.clamp(0.0, 1.0)).varint(lv).varint(s.body.xp_total());
         jp.send(w);
     }
     let _ = shared;

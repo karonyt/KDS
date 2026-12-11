@@ -331,8 +331,10 @@ pub struct Body {
     pub frame_pop: Option<([i32; 3], u64)>,
     pub effects: Effects,
     pub absorption: f32,
-    /// 経験値の合計
-    pub xp_total: i32,
+    /// 経験値: レベルと、そのレベルで得た分（BDS と同じ持ち方。合計だけで持つと「満タンでまだ上がっていない」
+    /// （スクリプトの addLevels で起きる）と、合計が i32 を超えるレベル（2 万台）を表せなかった）
+    pub xp_level: i32,
+    pub xp_earned: i32,
     /// この体の tick（無敵時間・食べる時間に使う）
     pub age: u64,
     immune_until: u64,
@@ -431,7 +433,8 @@ impl Default for Body {
             frame_pop: None,
             effects: Effects::default(),
             absorption: 0.0,
-            xp_total: 0,
+            xp_level: 0,
+            xp_earned: 0,
             age: 0,
             immune_until: 0,
             last_damage: 0.0,
@@ -501,7 +504,33 @@ impl Body {
         self.sent_meta = None;
     }
     pub fn level(&self) -> (i32, f32) {
-        super::xp::level_of(self.xp_total)
+        let need = super::xp::for_level(self.xp_level).max(1);
+        (self.xp_level, (self.xp_earned as f32 / need as f32).clamp(0.0, 1.0))
+    }
+    /// 経験値の合計（そのレベルまでの分 + 得た分）。大きいレベルでは i32 を超えるので f64
+    pub fn xp_total_f(&self) -> f64 {
+        super::xp::for_levels_f(self.xp_level) + self.xp_earned as f64
+    }
+    pub fn xp_total(&self) -> i32 {
+        self.xp_total_f().min(i32::MAX as f64) as i32
+    }
+    /// 合計から決め直す
+    pub fn set_xp_total(&mut self, total: i32) {
+        let (l, _) = super::xp::level_of(total.max(0));
+        self.xp_level = l;
+        self.xp_earned = (total.max(0) - super::xp::for_levels(l)).max(0);
+    }
+    /// 足す（オーブ・/xp・スクリプト）。満ちたらレベルを上げる（上限 24791）
+    pub fn gain_xp(&mut self, n: i32) {
+        self.xp_earned = self.xp_earned.saturating_add(n.max(0));
+        loop {
+            let need = super::xp::for_level(self.xp_level).max(1);
+            if self.xp_earned < need || self.xp_level >= 24791 {
+                break;
+            }
+            self.xp_earned -= need;
+            self.xp_level += 1;
+        }
     }
     /// 体力の最大（体力増強で増える）
     pub fn max_health(&self) -> f32 {
@@ -1030,7 +1059,8 @@ fn die(s: &mut Session, shared: &Shared, src: &Source) {
         }
         // player.json の experience_reward: Math.Min(query.player_level * 7, 100)
         xp = (s.body.level().0 * 7).min(100);
-        s.body.xp_total = 0;
+        s.body.xp_level = 0;
+        s.body.xp_earned = 0;
         s.body.send_xp = true;
     }
     let fx = s.body.effects.on_death();
@@ -2103,24 +2133,27 @@ impl Session {
     // ---- スクリプトの経験値（Player.resetLevel・addLevels・addExperience）。BDS 1.26.70.3 で測った（tools/use-cmp/item-probe の player） ----
     /// レベルも進み具合も 0 にする（前は /xp -<レベル>L で、進み具合の割合が残っていた → 鯖移動の読み込みで経験値が増え得た）。
     pub fn script_reset_level(&mut self) {
-        self.body.xp_total = 0;
+        self.body.xp_level = 0;
+        self.body.xp_earned = 0;
         self.body.send_xp = true;
     }
 
     /// レベルを足す・引く。進み具合は割合のまま（四捨五入）。0 より下へ行くとレベルも進み具合も 0。
     /// 例: (37, 50/175) −5 → (32, 37/130)・+2 → (39, 55/193)。(5, 3) −10 → (0, 0)
     pub fn script_add_levels(&mut self, n: i32) {
-        let lvl = self.body.level().0;
-        let earned = (self.body.xp_total - super::xp::for_levels(lvl)).max(0);
+        let lvl = self.body.xp_level;
+        let earned = self.body.xp_earned;
         let to = lvl as i64 + n as i64;
         if to < 0 {
-            self.body.xp_total = 0;
+            self.body.xp_level = 0;
+            self.body.xp_earned = 0;
         } else {
             let to = to.min(24791) as i32;
             let need = super::xp::for_level(to);
-            let e = (earned as f32 / super::xp::for_level(lvl).max(1) as f32 * need as f32).round() as i32;
-            // 合計で持っているので「満タンで上がっていない」は表せない（1 少なくする）
-            self.body.xp_total = super::xp::for_levels(to).saturating_add(e.clamp(0, (need - 1).max(0)));
+            // 割合のまま四捨五入。満タン（得た分 = 要る分）でもレベルは上がらない（BDS: (37, 174/175) −36 → (1, 9/9)）
+            let e = (earned as f64 / super::xp::for_level(lvl).max(1) as f64 * need as f64).round() as i32;
+            self.body.xp_level = to;
+            self.body.xp_earned = e.clamp(0, need.max(0));
         }
         self.body.send_xp = true;
     }
@@ -2128,17 +2161,21 @@ impl Session {
     /// 経験値を足す。マイナスは今のレベルの中だけで減らす（レベルは下がらない。(37, 50) −100 → (37, 0)）。
     pub fn script_add_experience(&mut self, n: i32) {
         if n >= 0 {
-            self.body.xp_total = self.body.xp_total.saturating_add(n);
+            self.body.gain_xp(n);
         } else {
-            let floor = super::xp::for_levels(self.body.level().0);
-            self.body.xp_total = self.body.xp_total.saturating_add(n).max(floor);
+            self.body.xp_earned = self.body.xp_earned.saturating_add(n).max(0);
         }
         self.body.send_xp = true;
     }
 
     /// 経験値を足す（マイナスで減らす）。
     pub fn add_experience(&mut self, n: i32) {
-        self.body.xp_total = self.body.xp_total.saturating_add(n).max(0);
+        if n >= 0 {
+            self.body.gain_xp(n);
+        } else {
+            let t = self.body.xp_total().saturating_add(n).max(0);
+            self.body.set_xp_total(t);
+        }
         self.body.send_xp = true;
     }
 
@@ -2146,7 +2183,8 @@ impl Session {
     pub fn add_levels(&mut self, n: i32) {
         let (lvl, prog) = self.body.level();
         let to = (lvl + n).clamp(0, 24791);
-        self.body.xp_total = super::xp::for_levels(to) + (super::xp::for_level(to) as f32 * prog) as i32;
+        self.body.xp_level = to;
+        self.body.xp_earned = (super::xp::for_level(to) as f32 * prog) as i32;
         self.body.send_xp = true;
     }
 
@@ -2335,7 +2373,8 @@ pub fn from_nbt(s: &mut Session, c: &Compound) {
         _ => 0.0,
     };
     // 四捨五入（12/8: 切り捨てで 29×0.4483=12.99→12 になり、BDS との往復で 1 ずつ減っていた）
-    b.xp_total = super::xp::for_levels(lvl) + (super::xp::for_level(lvl) as f32 * prog).round() as i32;
+    b.xp_level = lvl;
+    b.xp_earned = ((super::xp::for_level(lvl) as f32 * prog).round() as i32).clamp(0, super::xp::for_level(lvl).max(0));
     if let Some(a) = c.int("Air") {
         b.air = (a as i32).clamp(0, 300);
     }
