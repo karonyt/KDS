@@ -37,7 +37,7 @@ pub fn is_bundle(t: &Tables, id: i16) -> bool {
         return false;
     }
     t.bundle_ids
-        .get_or_init(|| t.items.iter().map(|i| i.id).filter(|&i| is_bundle_name(t.name(i))).collect())
+        .get_or_init(|| t.items.iter().map(|i| i.id).filter(|&i| is_bundle_name(t.name(i)) && !t.replaced.contains(&i)).collect())
         .contains(&id)
 }
 

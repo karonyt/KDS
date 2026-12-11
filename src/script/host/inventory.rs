@@ -696,12 +696,24 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
             if crate::script::shared().is_some_and(|sh| sh.blocks.default_of(&name).is_some()) {
                 return format!("tile.{name}.name");
             }
+            if crate::game::addon_items::bare_item(&name) {
+                return format!("item.{name}.name");
+            }
             match name.strip_suffix("_spawn_egg") {
                 Some(e) => format!("item.spawn_egg.entity.{e}.name"),
-                None => format!("item.{name}"),
+                // 定義し直したバニラの物は名前空間を付けない（BDS: item.wind_charge）
+                None => format!("item.{}", name.strip_prefix("minecraft:").unwrap_or(&name)),
             }
         })?,
     )?;
+    // パックが新しい形式で定義し直したバニラの物か（items.rs の Tables.replaced）。そうならバニラの表を使わずアドオンの物と同じに扱う
+    o.set(
+        "item_replaced",
+        Function::new(ctx.clone(), |name: String| -> bool {
+            crate::script::shared().is_some_and(|sh| sh.tables.by_name(&name).is_some_and(|i| sh.tables.replaced.contains(&i.id)))
+        })?,
+    )?;
+    o.set("item_legacy_over", Function::new(ctx.clone(), |name: String| -> bool { crate::game::addon_items::legacy_override(&name) })?)?;
     // BDS で測ったバニラの物の性質（1 件の JSON。表に無ければ空の文字）と、ポーションの効果の長さ
     o.set("item_bds", Function::new(ctx.clone(), |name: String| -> String { crate::game::bds_items::row_json(&name).unwrap_or_default() })?)?;
     o.set("potions_bds", Function::new(ctx.clone(), || -> String { crate::game::bds_items::potions_json() })?)?;
@@ -713,7 +725,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
             let t = &sh.tables;
             let Some(i) = t.by_name(&name) else { return Ok(Value::new_null(c.clone())) };
             let food = sh.body.foods.by_id.get(&i.id).map(|f| {
-                let m = if f.nutrition > 0 { f.saturation / (f.nutrition as f32 * 2.0) } else { 0.0 };
+                let m = f.modifier;
                 serde_json::json!([f.nutrition, m, f.can_always_eat, f.converts_to.map(|x| t.name(x).to_string())])
             });
             let j = serde_json::json!([
@@ -724,7 +736,11 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 i.tool.as_ref().map(|x| x.0.clone()),
                 crate::game::enchant::category(t, i.id),
                 i.defence,
-                crate::game::bp::item::get(&name).is_some_and(|x| x.off_hand)
+                crate::game::bp::item::get(&name).is_some_and(|x| x.off_hand),
+                // アドオンの物: minecraft:enchantable を書いたか（BDS は書いた物だけ部品を出す。耐久や防具だけでは出ない）
+                crate::game::bp::item::get(&name).is_some_and(|x| x.enchant.is_some()),
+                // アドオンの物の minecraft:cooldown（組の名前は名前空間が無ければ minecraft: を付ける・tick は切り捨て。BDS 1.26.70.3）
+                crate::game::bp::item::get(&name).and_then(|x| x.cooldown.as_ref()).map(|(c, t)| serde_json::json!([if c.contains(':') { c.clone() } else { format!("minecraft:{c}") }, t]))
             ]);
             c.json_parse(j.to_string())
         })?,

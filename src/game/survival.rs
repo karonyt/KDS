@@ -1345,8 +1345,10 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         s.events.push(Event::Equipment);
         return;
     }
+    // パックが新しい形式で定義し直したバニラの物は、バニラの使い方（投げる・釣る・弓など）をしない（BDS と同じ。名前を空にして下の分かれ道に当てない）
+    let vname = if shared.tables.replaced.contains(&held.id) { "" } else { shared.tables.name(held.id) };
     // 釣り竿: 投げる・巻く（mobs/fishing.rs）
-    if shared.tables.name(held.id) == "minecraft:fishing_rod" {
+    if vname == "minecraft:fishing_rod" {
         if s.body.age >= s.body.rod_ready {
             s.body.rod_ready = s.body.age + 4;
             s.events.push(Event::Fish);
@@ -1354,7 +1356,7 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         return;
     }
     // 投げる物: すぐ投げる（パールは 1 秒待つ）
-    if let Some(kind) = super::mobs::thrown::Kind::of(shared.tables.name(held.id), held.meta) {
+    if let Some(kind) = super::mobs::thrown::Kind::of(vname, held.meta) {
         if kind == super::mobs::thrown::Kind::Pearl {
             if s.body.age < s.body.pearl_ready {
                 return;
@@ -1374,9 +1376,9 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         s.events.push(Event::Throw(kind));
         return;
     }
-    let hname = shared.tables.name(held.id);
+    let hname_full = shared.tables.name(held.id);
     // 行動パックの throwable・shooter・cooldown（bp/item.rs）
-    if let Some(x) = crate::game::bp::item::get(hname) {
+    if let Some(x) = crate::game::bp::item::get(hname_full) {
         if crate::game::bp::item::cooling(s.runtime_id, x, s.body.age) {
             return;
         }
@@ -1413,6 +1415,7 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         }
     }
     // エンダーアイ: 要塞へ投げる（mobs/eye.rs。減らすのもそちら）
+    let hname = vname;
     if hname == "minecraft:ender_eye" {
         if s.body.age >= s.body.pearl_ready {
             s.body.pearl_ready = s.body.age + 4;
@@ -1495,7 +1498,7 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
     }
     let potion = hname == "minecraft:potion" || hname == "minecraft:ominous_bottle";
     // 弓: 引き始める（サバイバルでは矢が要る）
-    if shared.tables.name(held.id) == "minecraft:bow" {
+    if vname == "minecraft:bow" {
         if s.game_mode == 1 || has_arrow(s, shared) {
             s.body.using = Some((s.body.age, held.id));
             crate::script::events::item_use(crate::script::events::k::USE_START, s, shared, Some(&held), 72000);
@@ -1503,7 +1506,7 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         return;
     }
     let foods = &shared.body.foods;
-    let milk = foods.milk == Some(held.id);
+    let milk = !vname.is_empty() && foods.milk == Some(held.id);
     let Some(use_ticks) = foods.by_id.get(&held.id).map(|f| f.use_ticks).or((milk || potion).then_some(32)) else { return };
     if std::env::var_os("KARO_DEBUG").is_some() {
         eprintln!("食べる: {} ClickAir age={} using={:?}", s.identity.display_name, s.body.age, s.body.using);

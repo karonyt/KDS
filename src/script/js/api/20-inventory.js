@@ -14,9 +14,13 @@
     // BDS 1.26.70.3 で測ったバニラの物の性質（host/inventory.rs の item_bds・src/game/bds_items.rs）。表に無い物（アドオンの物など）は null
     // [最大耐久(-1 なし), エンチャント可, 染められる, 食べ物の部品, クールダウン [組, tick] か 0, タグ, 重さ, 堆肥の確率, 付くエンチャント（, 区切り）]
     const bdsRows = new Map();
+    // パックが新しい形式で定義し直したバニラの物（karoearth のバンドル・ウィンドチャージなど）。BDS ではバニラの部品が無くなる
+    const replacedItems = new Map();
+    function itemReplaced(t) { let r = replacedItems.get(t); if (r === undefined) replacedItems.set(t, r = !!(N.item_replaced && t.startsWith("minecraft:") && N.item_replaced(t))); return r; }
+    globalThis.__karoItemReplaced = itemReplaced;
     function bdsItem(t) {
         let r = bdsRows.get(t);
-        if (r === undefined) { const j = N.item_bds ? N.item_bds(t) : ""; r = j ? JSON.parse(j) : null; if (r) r[8] = new Set(r[8] ? r[8].split(",") : []); bdsRows.set(t, r); }
+        if (r === undefined) { const j = N.item_bds && !itemReplaced(t) ? N.item_bds(t) : ""; r = j ? JSON.parse(j) : null; if (r) { r[8] = new Set(r[8] ? r[8].split(",") : []); if (t === "minecraft:chorus_fruit" && N.item_legacy_over?.(t)) r[4] = null; } bdsRows.set(t, r); }
         return r;
     }
     let enchDefs = null; // 名前 → [番号, 名前, 最大, 道具のビット, 組]
@@ -32,7 +36,7 @@
     let itemLks = null;
     const itemLkAddon = new Map();
     const itemLk = (t) => {
-        if (!t.startsWith("minecraft:")) { let k = itemLkAddon.get(t); if (k === undefined) itemLkAddon.set(t, k = N.item_lk_addon(t)); return k; }
+        if (!t.startsWith("minecraft:") || itemReplaced(t)) { let k = itemLkAddon.get(t); if (k === undefined) itemLkAddon.set(t, k = N.item_lk_addon(t)); return k; }
         return (itemLks ??= JSON.parse(N.item_lks()))[t] ?? `item.${t.replace(/^minecraft:/, "")}.name`;
     };
     // setEquipment に入る物（BDS 1.26.66 で撮った）: 防具はその場所だけ。頭はくり抜いたカボチャ・頭蓋骨も（カボチャは不可）、胸はエリトラも。
@@ -96,7 +100,7 @@
             return it;
         }
         // バニラは BDS が一覧に出す物だけ（ブロックだけの名前 …_double_slab・…_wall_sign・air や教育版の物 458 種は出さない。12/11 BDS 1.26.70.3）
-        static getAll() { return N.item_all().filter((t) => !t.startsWith("minecraft:") || bdsItem(t) !== null).map((t) => ItemTypes.get(t)); }
+        static getAll() { return N.item_all().filter((t) => !t.startsWith("minecraft:") || bdsItem(t) !== null || itemReplaced(t)).map((t) => ItemTypes.get(t)); }
     }
 
     // ---- エンティティの部品（持ち物・装備・体力） ----
@@ -525,7 +529,8 @@
             const b = (x) => Math.max(0, Math.min(255, Math.round(x * 255)));
             this._it._d.color = (0xff << 24) | (b(v.red) << 16) | (b(v.green) << 8) | b(v.blue);
         }
-        get defaultColor() { return { red: ((DYE_DEFAULT >> 16) & 255) / 255, green: ((DYE_DEFAULT >> 8) & 255) / 255, blue: (DYE_DEFAULT & 255) / 255, alpha: 1 }; }
+        // 狼の鎧は既定の色を持たない（BDS 1.26.70.3: undefined）
+        get defaultColor() { if (this._it._d.t === "minecraft:wolf_armor") return undefined; return { red: ((DYE_DEFAULT >> 16) & 255) / 255, green: ((DYE_DEFAULT >> 8) & 255) / 255, blue: (DYE_DEFAULT & 255) / 255, alpha: 1 }; }
     }
     // ポーションのデータ値 → 効果（統合版の番号の順。long_・strong_ は同じ効果）
     const POTIONS = ["water", "mundane", "long_mundane", "thick", "awkward", "night_vision", "long_night_vision", "invisibility", "long_invisibility", "leaping", "long_leaping", "strong_leaping",
@@ -538,11 +543,14 @@
         get potionDeliveryType() { return { id: { "minecraft:splash_potion": "ThrownSplash", "minecraft:lingering_potion": "ThrownLingering" }[this._it._d.t] ?? "Consume" }; }
     }
     // 使ったあと待つ物（バニラ。独自アイテムの cooldown はまだ読まない）
+    // バニラの物の決まったクールダウン（パックが定義し直した物には無い）
+    // コーラスフルーツのクールダウンはバニラの定義ファイルにあり、古い形式で定義し直すと消える（パールは残る。BDS 1.26.70.3）
+    const vanillaCd = (t) => t.startsWith("minecraft:") && !itemReplaced(t) && !(t === "minecraft:chorus_fruit" && N.item_legacy_over?.(t)) ? COOLDOWNS[t] : undefined;
     const COOLDOWNS = { "minecraft:ender_pearl": ["ender_pearl", 20], "minecraft:chorus_fruit": ["chorusfruit", 20], "minecraft:goat_horn": ["goat_horn", 140], "minecraft:wind_charge": ["wind_charge", 10], "minecraft:shield": ["shield", 100] };
     class ItemCooldownComponent extends ItemComponent {
         static get componentId() { return "minecraft:cooldown"; }
         // バニラは BDS の表（組の名前は minecraft: 付き: minecraft:ender_pearl・槍は minecraft:spear）
-        get _cd() { const b = bdsItem(this._it._d.t); return b && b[4] ? b[4] : COOLDOWNS[this._it._d.t]; }
+        get _cd() { const t = this._it._d.t, b = bdsItem(t); return b && b[4] ? b[4] : vanillaCd(t) ?? itemInfo(t)?.[9]; }
         get cooldownCategory() { return this._cd[0]; }
         get cooldownTicks() { return this._cd[1]; }
         isCooldownCategory(c) { return c === this.cooldownCategory; }
@@ -578,12 +586,12 @@
         // バニラの物は、部品の有無も BDS 1.26.70.3 のとおり（食べ物の部品はリンゴだけ・染められるのは狼の鎧だけ・頭やコンパスにもエンチャントの部品）。
         // 革の防具に dyeable を出していたときは、鯖移動の書き出しに dyeColor が入り、BDS の鯖で「missing_transfer_dyeable」で読み込めなくなる形だった
         "minecraft:durability": (it) => { const b = bdsItem(it._d.t); return (b ? b[0] > 0 : (itemInfo(it._d.t)?.[1] ?? 0) > 0) ? new ItemDurabilityComponent(it, "minecraft:durability") : undefined; },
-        "minecraft:enchantable": (it) => { const b = bdsItem(it._d.t); return (b ? b[1] : ((itemInfo(it._d.t)?.[5] ?? 0) & ~8192) !== 0) ? new ItemEnchantableComponent(it, "minecraft:enchantable") : undefined; },
+        "minecraft:enchantable": (it) => { const b = bdsItem(it._d.t); return (b ? b[1] : itemInfo(it._d.t)?.[8]) ? new ItemEnchantableComponent(it, "minecraft:enchantable") : undefined; },
         "minecraft:food": (it) => { const b = bdsItem(it._d.t); return (b ? b[3] && itemInfo(it._d.t)?.[3] : itemInfo(it._d.t)?.[3]) ? new ItemFoodComponent(it, "minecraft:food") : undefined; },
         "minecraft:dyeable": (it) => { const b = bdsItem(it._d.t); return (b ? b[2] : DYEABLE.test(it._d.t)) ? new ItemDyeableComponent(it, "minecraft:dyeable") : undefined; },
         "minecraft:potion": (it) => (/^minecraft:(splash_|lingering_)?potion$/.test(it._d.t) ? new ItemPotionComponent(it, "minecraft:potion") : undefined),
         "minecraft:book": (it) => (/^minecraft:(writable|written)_book$/.test(it._d.t) ? new ItemBookComponent(it, "minecraft:book") : undefined),
-        "minecraft:cooldown": (it) => { const b = bdsItem(it._d.t); return (b ? b[4] : COOLDOWNS[it._d.t]) ? new ItemCooldownComponent(it, "minecraft:cooldown") : undefined; },
+        "minecraft:cooldown": (it) => { const b = bdsItem(it._d.t); return (b ? b[4] : vanillaCd(it._d.t) ?? itemInfo(it._d.t)?.[9]) ? new ItemCooldownComponent(it, "minecraft:cooldown") : undefined; },
     };
 
     exportApi(S, {
