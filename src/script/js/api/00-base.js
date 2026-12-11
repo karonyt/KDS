@@ -52,7 +52,12 @@
     const enums = {};
     for (const [mod, d] of Object.entries(API)) {
         enums[mod] = {};
-        for (const [name, vals] of Object.entries(d.e)) enums[mod][name] = Object.freeze({ ...vals });
+        // 数値の列挙は逆引き（値 → 名前）も持つ（BDS と同じ。TypeScript の数値の enum の形。12/11 BDS 1.26.70.3 で確かめた: MemoryTier[0] === "SuperLow"）
+        for (const [name, vals] of Object.entries(d.e)) {
+            const o = { ...vals };
+            for (const [k, v] of Object.entries(vals)) if (typeof v === "number" && !(String(v) in o)) o[String(v)] = k;
+            enums[mod][name] = Object.freeze(o);
+        }
     }
     const E = enums[S];
 

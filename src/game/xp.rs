@@ -21,6 +21,18 @@ pub fn for_levels(level: i32) -> i32 {
     }
 }
 
+/// level レベルまでに要る合計（f64。2 万台のレベルでは i32 を超える）
+pub fn for_levels_f(level: i32) -> f64 {
+    let l = level as f64;
+    if level <= 16 {
+        l * l + l * 6.0
+    } else if level <= 31 {
+        (l * l * 2.5 - 40.5 * l + 360.0).trunc()
+    } else {
+        (l * l * 4.5 - 162.5 * l + 2220.0).trunc()
+    }
+}
+
 /// level から次へ進むのに要る量。
 pub fn for_level(level: i32) -> i32 {
     if level <= 15 {

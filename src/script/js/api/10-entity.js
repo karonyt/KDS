@@ -290,7 +290,6 @@
         get inputPermissions() { return new PlayerInputPermissions(this); }
         get commandPermissionLevel() { return N.eget(this._id, "level") ?? 0; }
         get playerPermissionLevel() { return N.eget(this._id, "perm") ?? 1; }
-        isOp() { return (N.eget(this._id, "level") ?? 0) >= 1; }
         get clientSystemInfo() { return { platformType: N.eget(this._id, "platform") ?? "Desktop", locale: N.eget(this._id, "locale") ?? "en_US", maxRenderDistance: 32, memoryTier: 4 }; }
         get graphicsMode() { return "Simple"; }
         get isFlying() { return this._b(F.fly); }
@@ -579,10 +578,7 @@
         constructor(p) { this._p = p; }
         isPermissionCategoryEnabled(c) { return (this._p._f(F.locks) & (1 << c)) === 0; }
         setPermissionCategory(c, on) { const n = PERM_NAMES[c]; if (n) N.cmd(this._p._id, -1, `inputpermission set @s ${n} ${on ? "enabled" : "disabled"}`); }
-        get cameraEnabled() { return this.isPermissionCategoryEnabled(1); }
-        set cameraEnabled(v) { this.setPermissionCategory(1, !!v); }
-        get movementEnabled() { return this.isPermissionCategoryEnabled(2); }
-        set movementEnabled(v) { this.setPermissionCategory(2, !!v); }
+        // cameraEnabled・movementEnabled は BDS 1.26.70 に無い（setPermissionCategory を使う）
     }
     exportApi("@minecraft/server", { Camera, InputInfo, PlayerInputPermissions });
 

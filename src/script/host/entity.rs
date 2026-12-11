@@ -435,9 +435,9 @@ fn flag(w: &W, rid: u64, code: u32) -> f64 {
         11 => s.health as f64,
         12 => bd.max_health() as f64,
         13 => bd.level().0 as f64,
-        14 => bd.xp_total as f64,
+        14 => bd.xp_total_f(),
         // 今のレベルで得た分（合計 − そのレベルまでの分。割合から戻すと大きいレベルで 1 ずれた）
-        15 => (bd.xp_total - crate::game::xp::for_levels(bd.level().0)).max(0) as f64,
+        15 => bd.xp_earned as f64,
         16 => crate::game::xp::for_level(bd.level().0) as f64,
         17 => bd.food as f64,
         18 => s.dim as f64,
