@@ -148,6 +148,7 @@ pub struct Comps {
     pub explode: Option<(f32, f32, bool)>,
     /// tick_world の半径（チャンク。2〜6）。人がいなくてもまわりを動かす（ダンジョンのゲート・国のコア）
     pub tick_world: Option<i32>,
+    pub inventory: Option<(usize, String, bool, bool, bool, i32)>,
     /// 決まった欄に入らない部品（振る舞い・センサー・on_*・乗る/なつく/子供など。bp/entity.rs）
     pub x: crate::game::bp::entity::X,
 }
@@ -160,7 +161,7 @@ impl Comps {
         }
         ov!(
             health, movement, collision, scale, families, physics, pushable, kb_resist, fire_immune, attack, follow_range, loot, equipment, variant, mark_variant, skin_id,
-            sensors, timer, instant_despawn, burns, xp, hitboxes, can_fly, can_climb, stroll, look, target, melee, hurt_by, float, panic, ranged, shooter, explode, tick_world
+            sensors, timer, instant_despawn, burns, xp, hitboxes, can_fly, can_climb, stroll, look, target, melee, hurt_by, float, panic, ranged, shooter, explode, tick_world, inventory
         );
         self.x.overlay(&o.x);
     }
@@ -349,6 +350,17 @@ pub fn parse_comps(c: &J, props: crate::game::bp::filter::PropLookup) -> Comps {
             "movement" => o.movement = range(&v["value"]).map(|r| r.0).or(fl(&v["max"])),
             "collision_box" => o.collision = Some((fl(&v["width"]).unwrap_or(1.0), fl(&v["height"]).unwrap_or(1.0))),
             "scale" => o.scale = fl(&v["value"]),
+            // 既定は BDS の文書どおり（大きさ 5・container_type none）
+            "inventory" => {
+                o.inventory = Some((
+                    v["inventory_size"].as_u64().unwrap_or(5).min(256) as usize,
+                    v["container_type"].as_str().unwrap_or("none").to_string(),
+                    v["can_be_siphoned_from"].as_bool().unwrap_or(false),
+                    v["private"].as_bool().unwrap_or(false),
+                    v["restrict_to_owner"].as_bool().unwrap_or(false),
+                    v["additional_slots_per_strength"].as_i64().unwrap_or(0) as i32,
+                ))
+            }
             "type_family" => o.families = Some(v["family"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()),
             "physics" => o.physics = Some((v["has_gravity"].as_bool().unwrap_or(true), v["has_collision"].as_bool().unwrap_or(true))),
             "pushable" => o.pushable = Some(v["is_pushable"].as_bool().unwrap_or(true)),

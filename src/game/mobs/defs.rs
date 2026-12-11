@@ -125,6 +125,8 @@ pub struct MobDef {
     pub ranged: Option<(String, f32, f32, f32)>,
     /// (強さ, 導火線の秒, ブロックを壊すか)
     pub explode: Option<(f32, f32, bool)>,
+    /// 独自エンティティの minecraft:inventory（大きさ, container_type, 吸い出せる, private, restrict_to_owner, 強さごとの追加）
+    pub inventory: Option<(usize, String, bool, bool, bool, i32)>,
     pub swell: (f32, f32),
     pub teleport: bool,
     pub angry_speed: f32,
@@ -593,6 +595,7 @@ fn def_of(v: &Value) -> MobDef {
         ranged,
         explode,
         swell,
+        inventory: None,
         teleport,
         angry_speed: f(v, "angry_speed", f(v, "speed", 0.25)),
         loot: s(v, "loot"),

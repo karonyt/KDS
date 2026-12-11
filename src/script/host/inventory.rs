@@ -573,6 +573,21 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
             });
         })?,
     )?;
+    // 独自エンティティの minecraft:inventory の設定（[大きさ, container_type, 吸い出せる, private, restrict_to_owner, 強さごとの追加]。無ければ null）
+    o.set(
+        "ent_inv_meta",
+        Function::new(ctx.clone(), |c: Ctx<'js>, owner: String| -> Result<Value<'js>> {
+            let j = with_w(|w| match target(w, &owner)? {
+                Ent::Mob(r) => {
+                    let (n, t, s, p, ro, a) = w.ents.mobs.list.get(&r)?.def().inventory.clone()?;
+                    Some(serde_json::json!([n, t, s, p, ro, a]).to_string())
+                }
+                _ => None,
+            })
+            .flatten();
+            to_js(&c, j)
+        })?,
+    )?;
     // 入れ物の大きさ（無ければ -1）
     o.set(
         "c_size",
