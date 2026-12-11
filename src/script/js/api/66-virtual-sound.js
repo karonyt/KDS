@@ -113,4 +113,18 @@
     SoundInstance.prototype.setPitch = function (pitch) { sndNum(0, "pitch", pitch, 0.01, 10); sndNo("setPitch"); };
     SoundInstance.prototype.setVolume = function (volume) { sndNum(0, "volume", volume, 0, 10); sndNo("setVolume"); };
     for (const m of ["pause", "resume"]) SoundInstance.prototype[m] = function () { sndNo(m); };
+    // playSound / playMusic が返す SoundInstance を作る（10-entity・40-dimension・60-world から呼ぶ）。id は通し番号の文字。
+    // durationInfo は KDS が音の長さを持たないので undefined（BDS の値は未確認）
+    let sndSeq = 0;
+    globalThis[Symbol.for("karo.mkSound")] = (soundEventId, recipient, attachedEntity) => {
+        const o = Object.create(SoundInstance.prototype);
+        SND.set(o, { id: String(++sndSeq), soundEventId, recipient, attachedEntity, durationInfo: undefined });
+        return o;
+    };
+    // stop: 聞いている人がいなければ全員から止める
+    SoundInstance.prototype.stop = function () {
+        const d = SND.get(this); if (!d) return;
+        if (d.recipient) { if (d.recipient.isValid) d.recipient.stopSound(d.soundEventId); }
+        else (d.attachedEntity?.dimension ?? world.getDimension("overworld")).stopSound(d.soundEventId);
+    };
     exportApi(S, { VirtualContainer, VirtualContainerManager, VirtualContainerOpenError, SoundInstance, SoundDefinition, SoundDurationInfo });

@@ -424,7 +424,13 @@
         }
         // プレイヤーのまわり・/tickingarea のチャンクだけ true（BDS と同じ。前はいつも true）
         isChunkLoaded(l) { return N.cloaded(this._i, Number(l.x), Number(l.z)) === true; }
-        playSound(id, l, o) { N.sound(this._i, String(id), [l.x, l.y, l.z], o?.volume ?? 1, o?.pitch ?? 1, ""); }
+        // location は Entity でもよい（d.ts: Entity | Vector3）・SoundInstance を返す（12/12）
+        playSound(id, l, o) {
+            const ent = l && typeof l === "object" && "location" in l && !("x" in l) ? l : undefined;
+            const p = ent ? ent.location : l;
+            N.sound(this._i, String(id), [p.x, p.y, p.z], o?.volume ?? 1, o?.pitch ?? 1, "");
+            return globalThis[Symbol.for("karo.mkSound")]?.(String(id), undefined, ent);
+        }
         stopSound(id) { N.cmd("", this._i, `stopsound @a ${id}`); }
         stopAllSounds() { N.cmd("", this._i, "stopsound @a"); }
         spawnParticle(id, l, molang) { N.particle(this._i, String(id), l.x, l.y, l.z, "", molangJson(molang)); }

@@ -311,11 +311,13 @@
         playSound(id, o) {
             const l = o?.location;
             N.cmd(this._id, -1, `playsound ${id} @s ${l ? `${l.x} ${l.y} ${l.z}` : "~ ~ ~"} ${o?.volume ?? 1} ${o?.pitch ?? 1}`);
+            // d.ts は SoundInstance を返す（12/12）
+            return globalThis[Symbol.for("karo.mkSound")]?.(String(id), this, undefined);
         }
         spawnParticle(id, l, molang) { N.particle(this.dimension._i, String(id), l.x, l.y, l.z, this._id, molangJson(molang)); }
         stopSound(id) { N.cmd(this._id, -1, `stopsound @s ${id}`); }
         stopAllSounds() { N.cmd(this._id, -1, "stopsound @s"); }
-        playMusic(id, o) { N.cmd(this._id, -1, `music play ${id} ${o?.volume ?? 1} ${o?.fade ?? 0} ${o?.loop ? "loop" : "play_once"}`); }
+        playMusic(id, o) { N.cmd(this._id, -1, `music play ${id} ${o?.volume ?? 1} ${o?.fade ?? 0} ${o?.loop ? "loop" : "play_once"}`); return globalThis[Symbol.for("karo.mkSound")]?.(String(id?.soundEventId ?? id), this, undefined); }
         queueMusic(id, o) { N.cmd(this._id, -1, `music queue ${id} ${o?.volume ?? 1} ${o?.fade ?? 0} ${o?.loop ? "loop" : "play_once"}`); }
         stopMusic() { N.cmd(this._id, -1, "music stop"); }
         getSpawnPoint() { const j = NR.einfo2(this._r(), "spawn"); if (!j) return undefined; const [x, y, z, d] = JSON.parse(j); return { dimension: dims[d] ?? dims[0], x, y, z }; }

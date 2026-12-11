@@ -3,6 +3,8 @@
 package main
 
 import (
+	encjson "encoding/json"
+	"sort"
 	"bytes"
 	"context"
 	"fmt"
@@ -27,6 +29,28 @@ import (
 // KARO_CMDS の「#mark」で数え直す（受け取ったパケットの数と量）
 var countMark atomic.Bool
 var pkBytes = map[string]int{}
+
+// 流す命令（| 区切り）。長いときは KARO_CMDS_FILE のファイルから（環境変数は 128KB まで）
+// 出てきたエンティティ（runtime id → 種類）。!hit / !touch の相手を探す
+var entMu sync.Mutex
+var entSeen = map[uint64]string{}
+var entUID = map[int64]uint64{}
+
+// !look で決める向き（!use / !hold / !hit の入力に付ける。既定は前と同じ 向き 0・下へ 30 度）
+var lookYaw, lookPitch float32 = 0, 30
+
+func karoCmds() string {
+	if f := os.Getenv("KARO_CMDS_FILE"); f != "" {
+		if b, err := os.ReadFile(f); err == nil {
+			return strings.TrimSpace(string(b))
+		}
+	}
+	return os.Getenv("KARO_CMDS")
+}
+
+// 開いている入れ物（!close 用。-1 = 無し）
+var openWin int32 = -1
+var openType int32
 
 func main() {
 	addr := os.Args[1]
@@ -206,7 +230,7 @@ func main() {
 	if len(os.Args) > 4 && os.Args[4] == "fall" {
 		go func() {
 			time.Sleep(1500 * time.Millisecond)
-			for _, line := range strings.Split(os.Getenv("KARO_CMDS"), "|") {
+			for _, line := range strings.Split(karoCmds(), "|") {
 				if line != "" {
 					_ = conn.WritePacket(&packet.CommandRequest{CommandLine: line, CommandOrigin: protocol.CommandOrigin{Origin: protocol.CommandOriginPlayer}, Version: "latest"})
 					time.Sleep(300 * time.Millisecond)
@@ -372,6 +396,10 @@ func main() {
 	// 防具立てのパケットを全部書き出す（standcap.go）
 	if mode == "standcap" {
 		standCapture(conn, gd, cmd)
+	}
+	// 26.70 の SwapOffhand（swapoh.go）
+	if mode == "swapoh" {
+		swapOffhandTest(conn, gd, cmd)
 	}
 	// 選ぶ（ピック）の試験（pick.go）
 	if mode == "pick" {
@@ -843,6 +871,7 @@ func main() {
 	stackIDs := map[byte]int32{}
 	// 持ち物の場所 → サーバーが送ってきた物（KARO_HIT_SLOT）
 	slotItems := map[byte]protocol.ItemInstance{}
+	blockRIDs := map[protocol.BlockPos]uint32{} // UpdateBlock で知ったブロック（!use の BlockRuntimeID に入れる）
 	uiIDs := map[[2]byte]int32{} // 作業ブロックの場所（入れ物・場所）→ 番号
 	slotInfo := func(c byte, slot byte) protocol.StackRequestSlotInfo {
 		smu.Lock()
@@ -1177,11 +1206,270 @@ func main() {
 			if v := os.Getenv("KARO_CMD_GAP"); v != "" {
 				gap, _ = strconv.Atoi(v)
 			}
-			for i, line := range strings.Split(os.Getenv("KARO_CMDS"), "|") {
+			usePos := gd.PlayerPosition
+			useTick := uint64(9000)
+			airSlot := -1
+			for i, line := range strings.Split(karoCmds(), "|") {
 				// 「#mark」: ここから数え直す（受け取ったパケットの数と量。送らない）
 				if line == "#mark" {
 					countMark.Store(true)
 					fmt.Printf("[%s] ここから数える\n", name)
+					continue
+				}
+				// 「!at <x> <y> <z>」: 立っている所（目の高さ）を決める。「!use <ホットバーの場所> <x> <y> <z> [面]」: その場所の物
+				// （サーバーが送ってきたまま）を持って、ブロックを右クリックする（BDS に通る形: useblk.go と同じ欄）
+				// 「!sign <x> <y> <z> <front|back> <文字>」: 開いた看板に文字を書いて閉じる（本物のクライアントと同じ BlockActorData）
+				if strings.HasPrefix(line, "!sign ") {
+					f := strings.SplitN(line, " ", 6)
+					if len(f) == 6 {
+						x, _ := strconv.Atoi(f[1])
+						y, _ := strconv.Atoi(f[2])
+						z, _ := strconv.Atoi(f[3])
+						side := func(text string) map[string]any {
+							return map[string]any{"Text": text, "TextOwner": "", "SignTextColor": int32(-16777216), "IgnoreLighting": byte(0), "HideGlowOutline": byte(0), "PersistFormatting": byte(1), "FilteredText": ""}
+						}
+						front, back := "", ""
+						if f[4] == "back" {
+							back = f[5]
+						} else {
+							front = f[5]
+						}
+						_ = conn.WritePacket(&packet.BlockActorData{Position: protocol.BlockPos{int32(x), int32(y), int32(z)}, NBTData: map[string]any{
+							"id": "Sign", "x": int32(x), "y": int32(y), "z": int32(z), "IsWaxed": byte(0), "FrontText": side(front), "BackText": side(back),
+						}})
+						fmt.Printf("[%s] > %s\n", name, line)
+					}
+					time.Sleep(time.Duration(gap) * time.Millisecond)
+					continue
+				}
+				// 「!inv」: ホットバーの中身（サーバーが送ってきたまま）を出す
+				if strings.HasPrefix(line, "!track ") {
+					// 位置の台帳（ロードストーンコンパス）を問い合わせる: !track <番号>
+					var n int
+					fmt.Sscanf(strings.TrimPrefix(line, "!track "), "%d", &n)
+					_ = conn.WritePacket(&packet.PositionTrackingDBClientRequest{RequestAction: 0, TrackingID: int32(n)})
+					fmt.Printf("[%s] > %s\n", name, line)
+					continue
+				}
+				if strings.HasPrefix(line, "!look ") { // !look <yaw> <pitch>: これからの入力の向き（サーバーが視線で当たりを調べる物 = ブラシなど）
+					f := strings.Fields(line)
+					if len(f) >= 3 {
+						y, _ := strconv.ParseFloat(f[1], 32)
+						pi, _ := strconv.ParseFloat(f[2], 32)
+						lookYaw, lookPitch = float32(y), float32(pi)
+					}
+					continue
+				}
+				if strings.HasPrefix(line, "!hold ") { // !hold <回数>: 入力を 50ms おきに送り続ける（使い続ける・時間を進める）
+					f := strings.Fields(line)
+					n := 20
+					if len(f) >= 2 {
+						n, _ = strconv.Atoi(f[1])
+					}
+					for k := 0; k < n; k++ {
+						time.Sleep(50 * time.Millisecond)
+						useTick++
+						_ = conn.WritePacket(&packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)})
+					}
+					fmt.Printf("[%s] > %s\n", name, line)
+					continue
+				}
+				if strings.HasPrefix(line, "!hit ") || strings.HasPrefix(line, "!touch ") {
+					// !hit <ホットバー> <種類の一部>: いちばん新しく出たそのエンティティを殴る。!touch は触る（乗る・使う）
+					f := strings.Fields(line)
+					if len(f) >= 3 {
+						n, _ := strconv.Atoi(f[1])
+						entMu.Lock()
+						var rid uint64
+						for r, ty := range entSeen {
+							if strings.Contains(ty, f[2]) && r > rid {
+								rid = r
+							}
+						}
+						entMu.Unlock()
+						if rid == 0 {
+							fmt.Printf("[%s] > %s（相手がいない）\n", name, line)
+							continue
+						}
+						// 持ち替えは、その場所の物を添えて送る（空のまま送ると BDS は持ち替えを受け付けず、直後の 1 回めのクリックが捨てられる）
+						smu.Lock()
+						eq := slotItems[byte(n)]
+						smu.Unlock()
+						_ = conn.WritePacket(&packet.MobEquipment{EntityRuntimeID: gd.EntityRuntimeID, NewItem: eq, InventorySlot: byte(n), HotBarSlot: byte(n), WindowID: 0})
+						time.Sleep(200 * time.Millisecond)
+						smu.Lock()
+						held := slotItems[byte(n)]
+						smu.Unlock()
+						act := int32(protocol.UseItemOnEntityActionAttack)
+						if strings.HasPrefix(line, "!touch ") {
+							act = protocol.UseItemOnEntityActionInteract
+						} else {
+							_ = conn.WritePacket(&packet.Animate{ActionType: packet.AnimateActionSwingArm, EntityRuntimeID: gd.EntityRuntimeID})
+						}
+						_ = conn.WritePacket(&packet.InventoryTransaction{TransactionData: &protocol.UseItemOnEntityTransactionData{
+							TargetEntityRuntimeID: rid, ActionType: act, HotBarSlot: int32(n), HeldItem: held, Position: usePos, ClickedPosition: mgl32.Vec3{},
+						}})
+						// BDS は次の入力の tick で処理する
+						for k := 0; k < 4; k++ {
+							time.Sleep(50 * time.Millisecond)
+							useTick++
+							_ = conn.WritePacket(&packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)})
+						}
+						fmt.Printf("[%s] > %s（相手 rid=%d）\n", name, line, rid)
+					}
+					continue
+				}
+				if line == "!close" { // 開いている入れ物を閉じる（続けてクリックするときに前の画面が残らないように）
+					if w := atomic.SwapInt32(&openWin, -1); w >= 0 {
+						_ = conn.WritePacket(&packet.ContainerClose{WindowID: byte(w), ContainerType: byte(atomic.LoadInt32(&openType))})
+					}
+					continue
+				}
+				if line == "!inv" {
+					smu.Lock()
+					for k := byte(0); k < 36; k++ {
+						it := slotItems[k]
+						if it.Stack.NetworkID != 0 {
+							fmt.Printf("[%s] ホットバー %d: id=%d meta=%d 数=%d nbt=%v\n", name, k, it.Stack.NetworkID, it.Stack.MetadataValue, it.Stack.Count, it.Stack.NBTData)
+						}
+					}
+					smu.Unlock()
+					continue
+				}
+				if strings.HasPrefix(line, "!stay ") {
+					// !stay x y z <秒>: その場所へ /tp して、決めた秒数のあいだ毎 tick その位置を送り続ける（サーバーにそこへ地形を作らせる。12/12 地形の比べ）
+					f := strings.Fields(line)
+					if len(f) >= 5 {
+						x, _ := strconv.ParseFloat(f[1], 32)
+						y, _ := strconv.ParseFloat(f[2], 32)
+						z, _ := strconv.ParseFloat(f[3], 32)
+						secs, _ := strconv.Atoi(f[4])
+						_ = conn.WritePacket(&packet.CommandRequest{CommandLine: fmt.Sprintf("/tp @s %.2f %.2f %.2f", x, y, z), CommandOrigin: protocol.CommandOrigin{Origin: protocol.CommandOriginPlayer}, Version: "latest"})
+						time.Sleep(500 * time.Millisecond)
+						pos := mgl32.Vec3{float32(x), float32(y) + 1.62, float32(z)}
+						for i := 0; i < secs*20; i++ {
+							_ = conn.WritePacket(&packet.PlayerAuthInput{Position: pos, Tick: uint64(1000 + i)})
+							time.Sleep(50 * time.Millisecond)
+						}
+						fmt.Println("[stay] 終わり", f[1], f[2], f[3])
+					}
+					continue
+				}
+				if strings.HasPrefix(line, "!at ") {
+					f := strings.Fields(line)
+					if len(f) >= 4 {
+						x, _ := strconv.ParseFloat(f[1], 32)
+						y, _ := strconv.ParseFloat(f[2], 32)
+						z, _ := strconv.ParseFloat(f[3], 32)
+						usePos = mgl32.Vec3{float32(x), float32(y), float32(z)}
+					}
+					continue
+				}
+				if strings.HasPrefix(line, "!air ") || strings.HasPrefix(line, "!release ") {
+					// !air <ホットバー> [あとに送る入力の回数]: 何もない所へ使う（食べる・投げる・弓を引く）。同じ場所を続けて使うときは持ち替えを送らない。
+					// !release <ホットバー>: 使うのをやめる（弓を放つ）。
+					f := strings.Fields(line)
+					if len(f) >= 2 {
+						n, _ := strconv.Atoi(f[1])
+						hold := 4
+						if len(f) >= 3 {
+							hold, _ = strconv.Atoi(f[2])
+						}
+						if strings.HasPrefix(line, "!air ") && airSlot != n {
+							smu.Lock()
+							eq := slotItems[byte(n)]
+							smu.Unlock()
+							_ = conn.WritePacket(&packet.MobEquipment{EntityRuntimeID: gd.EntityRuntimeID, NewItem: eq, InventorySlot: byte(n), HotBarSlot: byte(n), WindowID: 0})
+							time.Sleep(200 * time.Millisecond)
+						}
+						airSlot = n
+						smu.Lock()
+						held := slotItems[byte(n)]
+						smu.Unlock()
+						useTick++
+						in := &packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+						if strings.HasPrefix(line, "!air ") {
+							in.InputData.Set(packet.InputFlagStartUsingItem)
+							_ = conn.WritePacket(in)
+							d := protocol.UseItemTransactionData{
+								TriggerType: protocol.TriggerTypePlayerInput, ClientPrediction: protocol.ClientPredictionSuccess,
+								ActionType: protocol.UseItemActionClickAir, BlockFace: -1, HotBarSlot: int32(n), HeldItem: held, Position: usePos,
+							}
+							_ = conn.WritePacket(&packet.InventoryTransaction{TransactionData: &d})
+						} else {
+							_ = conn.WritePacket(in)
+							d := protocol.ReleaseItemTransactionData{ActionType: protocol.ReleaseItemActionRelease, HotBarSlot: int32(n), HeldItem: held, HeadPosition: usePos}
+							_ = conn.WritePacket(&packet.InventoryTransaction{TransactionData: &d})
+							airSlot = -1
+						}
+						for k := 0; k < hold; k++ {
+							time.Sleep(50 * time.Millisecond)
+							useTick++
+							_ = conn.WritePacket(&packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)})
+						}
+						fmt.Printf("[%s] > %s（持つ物 id=%d meta=%d 数=%d）\n", name, line, held.Stack.NetworkID, held.Stack.MetadataValue, held.Stack.Count)
+					}
+					time.Sleep(time.Duration(gap) * time.Millisecond)
+					continue
+				}
+				if strings.HasPrefix(line, "!use ") || strings.HasPrefix(line, "!use2 ") {
+					f := strings.Fields(line)
+					if len(f) >= 5 {
+						n, _ := strconv.Atoi(f[1])
+						x, _ := strconv.Atoi(f[2])
+						y, _ := strconv.Atoi(f[3])
+						z, _ := strconv.Atoi(f[4])
+						face := 1
+						if len(f) >= 6 {
+							face, _ = strconv.Atoi(f[5])
+						}
+						// 面の中の当てる位置（7〜9 番めの引数。省くと面の真ん中）: !use 3 x y z 3 0.1 0.5 1
+						click := [6]mgl32.Vec3{{0.5, 0, 0.5}, {0.5, 1, 0.5}, {0.5, 0.5, 0}, {0.5, 0.5, 1}, {0, 0.5, 0.5}, {1, 0.5, 0.5}}[face%6]
+						if len(f) >= 9 {
+							cx, _ := strconv.ParseFloat(f[6], 32)
+							cy, _ := strconv.ParseFloat(f[7], 32)
+							cz, _ := strconv.ParseFloat(f[8], 32)
+							click = mgl32.Vec3{float32(cx), float32(cy), float32(cz)}
+						}
+						useTick++
+						_ = conn.WritePacket(&packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)})
+						// 持ち替えは、その場所の物を添えて送る（空のまま送ると BDS は持ち替えを受け付けず、直後の 1 回めのクリックが捨てられる）
+						smu.Lock()
+						eq := slotItems[byte(n)]
+						smu.Unlock()
+						_ = conn.WritePacket(&packet.MobEquipment{EntityRuntimeID: gd.EntityRuntimeID, NewItem: eq, InventorySlot: byte(n), HotBarSlot: byte(n), WindowID: 0})
+						time.Sleep(200 * time.Millisecond)
+						smu.Lock()
+						held := slotItems[byte(n)]
+						smu.Unlock()
+						bp := protocol.BlockPos{int32(x), int32(y), int32(z)}
+						smu.Lock()
+						rid := blockRIDs[bp]
+						smu.Unlock()
+						d := protocol.UseItemTransactionData{
+							TriggerType: protocol.TriggerTypePlayerInput, ClientPrediction: protocol.ClientPredictionSuccess,
+							ActionType: protocol.UseItemActionClickBlock, BlockPosition: bp, BlockFace: int32(face), BlockRuntimeID: rid,
+							HotBarSlot: int32(n), HeldItem: held, Position: usePos, ClickedPosition: click,
+						}
+						if strings.HasPrefix(line, "!use2 ") {
+							// 古い形: InventoryTransaction で送る
+							_ = conn.WritePacket(&packet.InventoryTransaction{TransactionData: &d})
+						} else {
+							// 本物のクライアントと同じ: PlayerAuthInput の中に入れる（PerformItemInteraction）
+							useTick++
+							pk := &packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+							pk.InputData.Set(packet.InputFlagPerformItemInteraction)
+							pk.ItemInteractionData = protocol.Option(d)
+							_ = conn.WritePacket(pk)
+						}
+						for k := 0; k < 4; k++ {
+							time.Sleep(50 * time.Millisecond)
+							useTick++
+							_ = conn.WritePacket(&packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)})
+						}
+						fmt.Printf("[%s] > %s（持つ物 id=%d meta=%d 数=%d）\n", name, line, held.Stack.NetworkID, held.Stack.MetadataValue, held.Stack.Count)
+					}
+					time.Sleep(time.Duration(gap) * time.Millisecond)
 					continue
 				}
 				fmt.Printf("[%s] > %s\n", name, line)
@@ -1326,6 +1614,18 @@ func main() {
 		}
 		switch p := pk.(type) {
 		case *packet.InventoryContent:
+			// 持ち物まるごとの知らせでも、手元の覚えを直す（enchant コマンドのあと BDS はこちらで知らせる。覚えが古いと殴りが捨てられる）
+			if p.WindowID == 0 {
+				smu.Lock()
+				for i, it := range p.Content {
+					stackIDs[byte(i)] = it.StackNetworkID
+					slotItems[byte(i)] = it
+				}
+				smu.Unlock()
+				if len(p.Content) > 0 && p.Content[0].Stack.NetworkID != 0 {
+					fmt.Printf("[%s] ホットバー 0: id=%d meta=%d 数=%d nbt=%v\n", name, p.Content[0].Stack.NetworkID, p.Content[0].Stack.MetadataValue, p.Content[0].Stack.Count, p.Content[0].Stack.NBTData)
+				}
+			}
 			if os.Getenv("KARO_HIT_SLOT") != "" && len(p.Content) > 0 && p.Content[0].Stack.NetworkID != 0 {
 				fmt.Printf("[%s] 中身 窓=%d 0番 %+v\n", name, p.WindowID, p.Content[0])
 			}
@@ -1351,9 +1651,13 @@ func main() {
 				fmt.Printf("[%s] かまど 窓=%d %d=%d\n", name, p.WindowID, p.Key, p.Value)
 			}
 		case *packet.LevelSoundEvent:
-			fmt.Printf("[%s] 音 %s %v\n", name, p.SoundType, p.Position)
+			if os.Getenv("KARO_SND_DATA") != "" { // 音の data（ブロックの番号など）と、だれの音かも出す
+				fmt.Printf("[%s] 音 %s %v data=%d ent=%q%s\n", name, p.SoundType, p.Position, p.ExtraData, p.EntityType, tsNow())
+			} else {
+				fmt.Printf("[%s] 音 %s %v%s\n", name, p.SoundType, p.Position, tsNow())
+			}
 		case *packet.BlockActorData:
-			if mode == "cb" {
+			if mode == "cb" || os.Getenv("KARO_NBT_TYPES") != "" { // 型つき
 				fmt.Printf("[%s] ブロックエンティティ %v %s\n", name, p.Position, nbtTypes(p.NBTData))
 			} else {
 				fmt.Printf("[%s] ブロックエンティティ %v %v\n", name, p.Position, p.NBTData)
@@ -1388,7 +1692,23 @@ func main() {
 			fmt.Printf("[%s] スコア %+v\n", name, p)
 		case *packet.SetDisplayObjective:
 			fmt.Printf("[%s] 表示 %s %s %q\n", name, p.DisplaySlot, p.ObjectiveName, p.DisplayName)
+		case *packet.MoveActorDelta:
+			if os.Getenv("KARO_ENT_FINE") != "" {
+				entMu.Lock()
+				ty := entSeen[p.EntityRuntimeID]
+				entMu.Unlock()
+				px, okx := p.PositionX.Value()
+				py, oky := p.PositionY.Value()
+				pz, okz := p.PositionZ.Value()
+				fmt.Printf("[%s] 細かく動いた(差分) %s 位置=[%.4f(%v) %.4f(%v) %.4f(%v)]%s\n", name, ty, px, okx, py, oky, pz, okz, tsNow())
+			}
 		case *packet.MoveActorAbsolute:
+			if os.Getenv("KARO_ENT_FINE") != "" {
+				entMu.Lock()
+				ty := entSeen[p.EntityRuntimeID]
+				entMu.Unlock()
+				fmt.Printf("[%s] 細かく動いた %s 位置=[%.4f %.4f %.4f]%s\n", name, ty, p.Position[0], p.Position[1], p.Position[2], tsNow())
+			}
 			mmu.Lock()
 			if m, ok := mobs[p.EntityRuntimeID]; ok {
 				m.pos = p.Position
@@ -1401,8 +1721,29 @@ func main() {
 			}
 			mmu.Unlock()
 		case *packet.SetActorData:
+			if os.Getenv("KARO_FZ") != "" {
+				fmt.Printf("[%s] FZ %s データ rid=%d %v\n", name, time.Now().Format("05.000"), p.EntityRuntimeID, p.EntityMetadata)
+			}
 			if mode == "mob" {
 				fmt.Printf("[%s] 状態 rid=%d flags=%v property=%v %v\n", name, p.EntityRuntimeID, p.EntityMetadata[0], p.EntityProperties.IntegerProperties, p.EntityProperties.FloatProperties)
+			}
+			if os.Getenv("KARO_SHOW_DATA") != "" { // モブの状態の変化（アイテムをモブに使う突き合わせ用。tools/use-cmp/mobuse.py）
+				entMu.Lock()
+				ty := entSeen[p.EntityRuntimeID]
+				entMu.Unlock()
+				keys := make([]int, 0, len(p.EntityMetadata))
+				for k := range p.EntityMetadata {
+					keys = append(keys, int(k))
+				}
+				sort.Ints(keys)
+				fmt.Printf("[%s] データ %s rid=%d :", name, ty, p.EntityRuntimeID)
+				for _, k := range keys {
+					fmt.Printf(" %d=%v", k, p.EntityMetadata[uint32(k)])
+				}
+				if len(p.EntityProperties.IntegerProperties)+len(p.EntityProperties.FloatProperties) > 0 {
+					fmt.Printf(" 性質=%v %v", p.EntityProperties.IntegerProperties, p.EntityProperties.FloatProperties)
+				}
+				fmt.Println()
 			}
 		case *packet.AvailableActorIdentifiers:
 			fmt.Printf("[%s] エンティティの一覧 %dB\n", name, len(p.SerialisedEntityIdentifiers))
@@ -1415,19 +1756,53 @@ func main() {
 			if mode == "mob" {
 				fmt.Printf("[%s] 手に持つ rid=%d id=%d\n", name, p.EntityRuntimeID, p.NewItem.Stack.NetworkID)
 			}
+			if os.Getenv("KARO_SHOW_DATA") != "" {
+				entMu.Lock()
+				ty := entSeen[p.EntityRuntimeID]
+				entMu.Unlock()
+				fmt.Printf("[%s] 持ち物 %s rid=%d slot=%d id=%d 数=%d\n", name, ty, p.EntityRuntimeID, p.InventorySlot, p.NewItem.Stack.NetworkID, p.NewItem.Stack.Count)
+			}
 		case *packet.LevelEvent:
-			fmt.Printf("[%s] 出来事(場所) %d data=%d\n", name, p.EventType, p.EventData)
+			fmt.Printf("[%s] 出来事(場所) %d data=%d %v%s\n", name, p.EventType, p.EventData, p.Position, tsNow())
 		case *packet.MovePlayer:
 			fmt.Printf("[%s] 動いた %T %v\n", name, p, p.Position)
 		case *packet.UpdateBlock:
-			fmt.Printf("[%s] ブロック: %v -> %d\n", name, p.Position, p.NewBlockRuntimeID)
+			if p.Layer == 0 {
+				smu.Lock()
+				blockRIDs[p.Position] = p.NewBlockRuntimeID
+				smu.Unlock()
+			}
+			fmt.Printf("[%s] ブロック: %v -> %d%s\n", name, p.Position, p.NewBlockRuntimeID, tsNow())
+		case *packet.PositionTrackingDBServerBroadcast:
+			fmt.Printf("[%s] 位置の台帳: action=%d id=%d %v%s\n", name, p.BroadcastAction, p.TrackingID, p.Payload, tsNow())
+		case *packet.UpdateSubChunkBlocks:
+			// 同じ tick に 2 か所以上変わるとこちらで届く（setblock のあとに置いたときの処理が続くブロックなど）
+			for _, e := range p.Blocks {
+				smu.Lock()
+				blockRIDs[e.BlockPos] = e.BlockRuntimeID
+				smu.Unlock()
+				fmt.Printf("[%s] ブロック: %v -> %d%s\n", name, e.BlockPos, e.BlockRuntimeID, tsNow())
+			}
 		case *packet.Text:
 			fmt.Printf("[%s] 文字(type=%d): %q %q %v\n", name, p.TextType, p.SourceName, p.Message, p.Parameters)
 		case *packet.UpdateAttributes:
+			if os.Getenv("KARO_FZ") != "" {
+				for _, a := range p.Attributes {
+					fmt.Printf("[%s] FZ %s 属性 rid=%d %s=%v\n", name, time.Now().Format("05.000"), p.EntityRuntimeID, a.Name, a.Value)
+				}
+			}
 			for _, a := range p.Attributes {
 				switch a.Name {
 				case "minecraft:health":
-					fmt.Printf("[%s] 体力 %v\n", name, a.Value)
+					// ほかのエンティティの体力は種類つきで出す（殴った相手の体力を見分ける）
+					entMu.Lock()
+					hty := entSeen[p.EntityRuntimeID]
+					entMu.Unlock()
+					if hty != "" && p.EntityRuntimeID != conn.GameData().EntityRuntimeID {
+						fmt.Printf("[%s] 体力(%s) %v\n", name, hty, a.Value)
+					} else {
+						fmt.Printf("[%s] 体力 %v\n", name, a.Value)
+					}
 				case "minecraft:movement", "minecraft:player.exhaustion":
 				default:
 					if mode == "body" || mode == "pvp" || mode == "idle" || mode == "cmd" || mode == "cb" {
@@ -1444,7 +1819,7 @@ func main() {
 			}
 			cmu.Unlock()
 		case *packet.MobEffect:
-			fmt.Printf("[%s] 効果 op=%d id=%d 強さ=%d 時間=%d\n", name, p.Operation, p.EffectType, p.Amplifier, p.Duration)
+			fmt.Printf("[%s] 効果 %s op=%d id=%d 強さ=%d 時間=%d rid=%d\n", name, time.Now().Format("05.000"), p.Operation, p.EffectType, p.Amplifier, p.Duration, p.EntityRuntimeID)
 		case *packet.SetActorMotion:
 			fmt.Printf("[%s] ノックバック rid=%d %v\n", name, p.EntityRuntimeID, p.Velocity)
 		case *packet.Animate:
@@ -1457,10 +1832,37 @@ func main() {
 			if !strings.Contains(p.EntityType, "zombie") {
 				fmt.Printf("[%s] 出た %s rid=%d\n", name, p.EntityType, p.EntityRuntimeID)
 			}
+			if os.Getenv("KARO_SHOW_BABY") != "" { // 子供の印（flags の 11 番目）と大きさ（38）
+				f, _ := p.EntityMetadata[0].(int64)
+				fmt.Printf("[%s] 出たB %s rid=%d baby=%v scale=%v\n", name, p.EntityType, p.EntityRuntimeID, f&(1<<11) != 0, p.EntityMetadata[38])
+			}
 			mmu.Lock()
 			mobs[p.EntityRuntimeID] = &mobInfo{ty: p.EntityType, pos: p.Position}
+			entMu.Lock()
+			entSeen[p.EntityRuntimeID] = p.EntityType
+			entUID[p.EntityUniqueID] = p.EntityRuntimeID
+			entMu.Unlock()
 			mmu.Unlock()
 			fmt.Printf("[%s] エンティティ %s rid=%d %.1f %.1f %.1f 属性 %v\n", name, p.EntityType, p.EntityRuntimeID, p.Position[0], p.Position[1], p.Position[2], p.Attributes)
+			if os.Getenv("KARO_ENT_FINE") != "" { // 細かい位置と速さ（投げ物の物理を比べる）
+				fmt.Printf("[%s] 細かく %s 位置=[%.4f %.4f %.4f] 速さ=[%.4f %.4f %.4f]\n", name, p.EntityType, p.Position[0], p.Position[1], p.Position[2], p.Velocity[0], p.Velocity[1], p.Velocity[2])
+			}
+			if os.Getenv("KARO_SHOW_META") != "" { // 全モブの見た目の値（BDS との突き合わせ用。tools/use-cmp/mobmeta.py）
+				keys := make([]int, 0, len(p.EntityMetadata))
+				for k := range p.EntityMetadata {
+					keys = append(keys, int(k))
+				}
+				sort.Ints(keys)
+				if os.Getenv("KARO_SHOW_YAW") != "" { // 置いた向きを確かめる
+					fmt.Printf("[%s] 向き %s rid=%d uid=%d 位置 %.3f %.3f %.3f yaw=%.1f head=%.1f body=%.1f pitch=%.1f\n", name, p.EntityType, p.EntityRuntimeID, p.EntityUniqueID, p.Position[0], p.Position[1], p.Position[2], p.Yaw, p.HeadYaw, p.BodyYaw, p.Pitch)
+				}
+				fmt.Printf("[%s] メタ %s %.0f %.0f %.0f :", name, p.EntityType, p.Position[0], p.Position[1], p.Position[2])
+				for _, k := range keys {
+					fmt.Printf(" %d=%v", k, p.EntityMetadata[uint32(k)])
+				}
+				fmt.Printf(" 型: 3=%T 43=%T 82=%T 122=%T 36=%T", p.EntityMetadata[3], p.EntityMetadata[43], p.EntityMetadata[82], p.EntityMetadata[122], p.EntityMetadata[36])
+				fmt.Printf("\n")
+			}
 			if strings.Contains(p.EntityType, ":") && !strings.HasPrefix(p.EntityType, "minecraft:") {
 				// 独自モブ: property と見た目の値（variant 2・scale 38・mark_variant 43・幅 53・高さ 54・skin_id 104・当たりの箱 118）
 				fmt.Printf("[%s] 独自モブ %s property int=%v float=%v variant=%v scale=%v mark=%v 幅=%v 高さ=%v skin=%v 箱=%v flags=%v\n", name, p.EntityType,
@@ -1469,10 +1871,17 @@ func main() {
 			}
 		case *packet.RemoveActor:
 			fmt.Printf("[%s] 消えた %d\n", name, p.EntityUniqueID)
+			entMu.Lock()
+			if r, ok := entUID[p.EntityUniqueID]; ok {
+				delete(entSeen, r)
+			}
+			entMu.Unlock()
+		case *packet.SetActorLink:
+			fmt.Printf("[%s] つながり type=%d 乗り物=%d 乗る人=%d\n", name, p.EntityLink.Type, p.EntityLink.RiddenEntityUniqueID, p.EntityLink.RiderEntityUniqueID)
 		case *packet.Respawn:
 			fmt.Printf("[%s] リスポーン state=%d %v\n", name, p.State, p.Position)
 		case *packet.AddItemActor:
-			fmt.Printf("[%s] 物が出た: id=%d 数=%d %v\n", name, p.Item.Stack.NetworkID, p.Item.Stack.Count, p.Position)
+			fmt.Printf("[%s] 物が出た: id=%d 数=%d %v 速さ=%v\n", name, p.Item.Stack.NetworkID, p.Item.Stack.Count, p.Position, p.Velocity)
 		case *packet.TakeItemActor:
 			fmt.Printf("[%s] 拾った: 物=%d 人=%d\n", name, p.ItemEntityRuntimeID, p.TakerEntityRuntimeID)
 		case *packet.InventorySlot:
@@ -1509,8 +1918,18 @@ func main() {
 			}
 		case *packet.ContainerOpen:
 			fmt.Printf("[%s] 入れ物を開いた: window=%d type=%d\n", name, p.WindowID, p.ContainerType)
+			atomic.StoreInt32(&openWin, int32(p.WindowID))
+			atomic.StoreInt32(&openType, int32(p.ContainerType))
 		case *packet.SetPlayerGameType:
 			fmt.Printf("[%s] ゲームモード: %d\n", name, p.GameType)
+		case *packet.CraftingData:
+			// KARO_DUMP_CRAFT=<ファイル>: 受け取ったレシピを JSON で書き出す（BDS と KDS のレシピの突き合わせ用。12/11）
+			if f := os.Getenv("KARO_DUMP_CRAFT"); f != "" {
+				if b, err := encjson.Marshal(p); err == nil {
+					_ = os.WriteFile(f, b, 0o644)
+				}
+				fmt.Printf("[%s] レシピ 形あり %d・形なし %d を書き出した\n", name, len(p.ShapedRecipes), len(p.ShapelessRecipes))
+			}
 		case *packet.SetTime:
 			fmt.Printf("[%s] 時刻: %d\n", name, p.Time)
 		case *packet.AddPlayer:
@@ -1521,6 +1940,32 @@ func main() {
 		case *packet.PlayerList:
 			for _, e := range p.Entries {
 				fmt.Printf("[%s] 一覧: action=%d %s skin=%dx%d\n", name, e.ActionType, e.Username, e.Skin.SkinImageWidth, e.Skin.SkinImageHeight)
+			}
+		}
+		// KARO_MOVE_LOG: ロードなしのサーバー移動を見るための記録（暗転・チャンクの数・次元・切断・読み込み画面）
+		if os.Getenv("KARO_MOVE_LOG") != "" {
+			switch p := pk.(type) {
+			case *packet.CameraInstruction:
+				_, fade := p.Fade.Value()
+				fmt.Printf("[%s] カメラ fade=%v%s\n", name, fade, tsNow())
+			case *packet.LevelChunk:
+				fmt.Printf("[%s] チャンク %v 次元=%d%s\n", name, p.Position, p.Dimension, tsNow())
+			case *packet.NetworkChunkPublisherUpdate:
+				fmt.Printf("[%s] チャンクの中心 %v 半径=%d%s\n", name, p.Position, p.Radius, tsNow())
+			case *packet.ChangeDimension:
+				fmt.Printf("[%s] 次元を変える %d %v%s\n", name, p.Dimension, p.Position, tsNow())
+			case *packet.StartGame:
+				fmt.Printf("[%s] StartGame%s\n", name, tsNow())
+			case *packet.Disconnect:
+				fmt.Printf("[%s] 切断 %s%s\n", name, p.Message, tsNow())
+			case *packet.Transfer:
+				fmt.Printf("[%s] Transfer %s:%d%s\n", name, p.Address, p.Port, tsNow())
+			case *packet.RemoveObjective:
+				fmt.Printf("[%s] スコアボードを消す %s%s\n", name, p.ObjectiveName, tsNow())
+			case *packet.BossEvent:
+				fmt.Printf("[%s] ボスバー uid=%d type=%d%s\n", name, p.BossEntityUniqueID, p.EventType, tsNow())
+			case *packet.PlayerList:
+				fmt.Printf("[%s] 一覧 %d 人%s\n", name, len(p.Entries), tsNow())
 			}
 		}
 		if lc, ok := pk.(*packet.LevelChunk); ok && counts["*packet.LevelChunk"] == 1 {
@@ -1556,4 +2001,12 @@ func breakPos() protocol.BlockPos {
 func sendLoadingScreenEnd(conn *minecraft.Conn) {
 	_ = conn.WritePacket(&packet.ServerBoundLoadingScreen{Type: packet.LoadingScreenTypeStart})
 	_ = conn.WritePacket(&packet.ServerBoundLoadingScreen{Type: packet.LoadingScreenTypeEnd})
+}
+
+// KARO_TS=1 のとき、行の終わりに時刻（分:秒.ミリ秒）を付ける
+func tsNow() string {
+	if os.Getenv("KARO_TS") == "" {
+		return ""
+	}
+	return " @" + time.Now().Format("04:05.000")
 }
