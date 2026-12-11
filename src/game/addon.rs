@@ -547,6 +547,12 @@ impl Addons {
                     t.add_item_block(id, 0, d.network_hash);
                 }
             }
+            // 新しい形式でバニラを定義し直した物（古い形式は props に入らない）
+            if name.starts_with("minecraft:") {
+                if let Some(id) = t.by_name(name).map(|i| i.id) {
+                    t.replaced.insert(id);
+                }
+            }
             if let (Some(f), Some(id)) = (&p.food, t.by_name(name).map(|i| i.id)) {
                 t.addon_foods.insert(id, (f.0, f.1, f.2, f.3.clone(), p.x.use_ticks.unwrap_or(32)));
             }

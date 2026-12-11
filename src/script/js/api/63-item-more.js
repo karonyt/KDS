@@ -202,18 +202,18 @@
         ItemStack.prototype.getComponent = function (name) {
             const n = String(name);
             if (!n.startsWith("minecraft:") && n.includes(":")) return own(itemMeta(this._d.t)[0], n) ? new ItemCustomComponentInstance(this, n) : undefined;
-            if (n === "minecraft:inventory" || n === "inventory") return /shulker_box|bundle$/.test(this._d.t) ? new ItemInventoryComponent(this, "minecraft:inventory") : undefined;
+            if (n === "minecraft:inventory" || n === "inventory") return (/shulker_box|bundle$/.test(this._d.t) && !globalThis.__karoItemReplaced?.(this._d.t)) ? new ItemInventoryComponent(this, "minecraft:inventory") : undefined;
             return gc0.call(this, name);
         };
         ItemStack.prototype.hasComponent = function (name) {
             const n = String(name);
             if (!n.startsWith("minecraft:") && n.includes(":")) return own(itemMeta(this._d.t)[0], n);
-            if (n === "minecraft:inventory" || n === "inventory") return /shulker_box|bundle$/.test(this._d.t);
+            if (n === "minecraft:inventory" || n === "inventory") return (/shulker_box|bundle$/.test(this._d.t) && !globalThis.__karoItemReplaced?.(this._d.t));
             return hc0.call(this, name);
         };
         ItemStack.prototype.getComponents = function () {
             const l = gcs0.call(this).concat(Object.keys(itemMeta(this._d.t)[0]).map((n) => new ItemCustomComponentInstance(this, n)));
-            if (/shulker_box|bundle$/.test(this._d.t)) l.push(new ItemInventoryComponent(this, "minecraft:inventory"));
+            if ((/shulker_box|bundle$/.test(this._d.t) && !globalThis.__karoItemReplaced?.(this._d.t))) l.push(new ItemInventoryComponent(this, "minecraft:inventory"));
             return l;
         };
     }

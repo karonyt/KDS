@@ -17,6 +17,8 @@ pub struct Food {
     pub nutrition: i32,
     /// 隠し満腹度 = nutrition × saturation_modifier × 2
     pub saturation: f32,
+    /// saturation_modifier（定義のまま。空腹度 0 の物でも ItemFoodComponent.saturationModifier に出す）
+    pub modifier: f32,
     pub can_always_eat: bool,
     /// 食べたあとに残る物（ボウル・瓶）
     pub converts_to: Option<i16>,
@@ -49,6 +51,10 @@ impl Foods {
                 eprintln!("食べ物: {name} がアイテムに無い");
                 continue;
             };
+            // パックが定義し直したバニラの物はバニラの食べ物ではない（定義に minecraft:food があれば下の addon_foods で入る）
+            if t.replaced.contains(&info.id) {
+                continue;
+            }
             let nutrition = f["nutrition"].as_i64().unwrap_or(0) as i32;
             let m = f["saturation_modifier"].as_f64().unwrap_or(0.6) as f32;
             let effects = f["effects"]
@@ -71,6 +77,7 @@ impl Foods {
                     use_ticks: f["use_ticks"].as_u64().unwrap_or(32) as u32,
                     nutrition,
                     saturation: nutrition as f32 * m * 2.0,
+                    modifier: m,
                     can_always_eat: f["can_always_eat"].as_bool().unwrap_or(false),
                     converts_to: f["converts_to"].as_str().and_then(|n| t.by_name(n)).map(|i| i.id),
                     effects,
@@ -86,6 +93,7 @@ impl Foods {
                     use_ticks: *ticks,
                     nutrition: *nutrition,
                     saturation: *nutrition as f32 * m * 2.0,
+                    modifier: *m,
                     can_always_eat: *always,
                     converts_to: conv.as_deref().and_then(|n| t.by_name(n)).map(|i| i.id),
                     effects: vec![],

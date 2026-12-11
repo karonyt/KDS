@@ -559,6 +559,18 @@ pub struct ScriptMeta {
     pub tags: Vec<String>,
     pub compost: Option<f64>,
 }
+/// 古い形式（1.16.100 より前）でパックが定義し直したバニラの物の名前
+static LEGACY_OVERRIDES: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+/// 古い形式でパックが定義し直したバニラの物か。BDS 1.26.70.3: コーラスフルーツは食べ物のままクールダウンが無くなる
+/// （クールダウンはバニラの定義ファイルの食べ物の部品に書いてあり、上書きで消える。パールは本体の決まりなので残る）
+pub fn legacy_override(name: &str) -> bool {
+    LEGACY_OVERRIDES.get().is_some_and(|s| s.contains(name))
+}
+/// components の無いアドオンの物（BDS は古い形と同じ扱いで、翻訳キーが item.<名前>.name になる。12/11 BDS 1.26.70.3）
+static BARE_ITEMS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+pub fn bare_item(name: &str) -> bool {
+    BARE_ITEMS.get().is_some_and(|s| s.contains(name))
+}
 pub static SCRIPT_META: std::sync::OnceLock<HashMap<String, ScriptMeta>> = std::sync::OnceLock::new();
 
 fn script_meta(j: &J) -> Option<ScriptMeta> {
@@ -572,7 +584,9 @@ fn script_meta(j: &J) -> Option<ScriptMeta> {
             cc.push((k.clone(), v.clone()));
         }
     }
-    let tags: Vec<String> = c["minecraft:tags"]["tags"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+    // minecraft:tags は 1.20.50 から（それより前の版の定義は BDS が読まない。12/11 BDS 1.26.70.3: 1.20.30 の剣 4 種はタグなし）
+    let tags_ok = version_num(&j["format_version"]) >= ver(1, 20, 50);
+    let tags: Vec<String> = c["minecraft:tags"]["tags"].as_array().filter(|_| tags_ok).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
     let compost = c["minecraft:compostable"]["composting_chance"].as_f64();
     (!cc.is_empty() || !tags.is_empty() || compost.is_some()).then_some(ScriptMeta { cc, tags, compost })
 }
@@ -588,6 +602,8 @@ pub fn build(packs: &[Pack], vanilla: Vec<ItemEntry>, blocks: &[super::addon_blo
     let mut next = first_dyn;
     let mut seen = HashSet::new();
     let mut meta = HashMap::new();
+    let mut legacy_over = HashSet::new();
+    let mut bare = HashSet::new();
     for p in packs {
         for (path, j) in walk_json(&p.dir, "items") {
             let Some(name) = j["minecraft:item"]["description"]["identifier"].as_str() else { continue };
@@ -605,6 +621,7 @@ pub fn build(packs: &[Pack], vanilla: Vec<ItemEntry>, blocks: &[super::addon_blo
             if let Some(&i) = index.get(name) {
                 // 固定の番号のバニラを上書き（番号はそのまま）
                 if legacy {
+                    legacy_over.insert(name.to_string());
                     items[i].data = convert_legacy(&j);
                     items[i].version = 0;
                 } else {
@@ -625,6 +642,7 @@ pub fn build(packs: &[Pack], vanilla: Vec<ItemEntry>, blocks: &[super::addon_blo
                 // components の無いもの（書き間違いで description の中に入ったものなど）: BDS は版 0・中身なしで登録する
                 // クリエイティブでは「アイテム」に並ぶ（古い版と同じ扱い）
                 items.push(ItemEntry { name: name.to_string(), runtime_id: next, component_based: false, version: 0, data: Compound::new() });
+                bare.insert(name.to_string());
                 props.insert(name.to_string(), Props { max_count: 64, durability: -1, ..Default::default() });
                 custom.push(name.to_string());
                 next += 1;
@@ -638,6 +656,8 @@ pub fn build(packs: &[Pack], vanilla: Vec<ItemEntry>, blocks: &[super::addon_blo
         }
     }
     let _ = SCRIPT_META.set(meta);
+    let _ = LEGACY_OVERRIDES.set(legacy_over);
+    let _ = BARE_ITEMS.set(bare);
     // 上書きされなかったバニラのデータ定義アイテム
     let mut remap = HashMap::new();
     dyn_v.sort_by_key(|i| i.runtime_id);

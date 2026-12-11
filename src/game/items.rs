@@ -179,6 +179,9 @@ pub struct Tables {
     /// アドオンの食べ物（minecraft:food）: 番号 → (満腹度, 隠し満腹度の倍率, いつでも食べられる, 食べたあとに残る物, 食べる tick)。
     /// food.rs の Foods::load が食べ物の表へ足す（12/11 まで読み捨てていて、アドオンの料理を食べてもサーバー側の満腹度が増えなかった）
     pub addon_foods: HashMap<i16, (i32, f32, bool, Option<String>, u32)>,
+    /// パックが新しい形式（1.16.100 以上）で定義し直したバニラの物。BDS ではバニラの動き（バンドルの入れ物・投げる・
+    /// クールダウン・食べ物など）が無くなり、定義に書いた部品だけになる（12/11 BDS 1.26.70.3 で karoearth パックのバンドル 17 種・ウィンドチャージを測った）
+    pub replaced: std::collections::HashSet<i16>,
     /// 醸造のレシピ（CraftingData の potion: 入れる瓶の番号・meta、材料の番号・meta → できる瓶の番号・meta）
     pub brewing: Vec<Brew>,
     /// 瓶の種類を変える醸造（potion_container: 瓶の番号・材料の番号 → できる瓶の番号。meta はそのまま）
@@ -399,7 +402,7 @@ impl Tables {
             };
             drop_fix.insert(crate::data::network_block_hash(name, &states), fix);
         }
-        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, recipes: HashMap::new(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), addon_foods: HashMap::new(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
+        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, recipes: HashMap::new(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), addon_foods: HashMap::new(), replaced: Default::default(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
         t.load_recipes(&v.recipes, remap);
         t.load_creative(creative);
         for c in t.creative.values() {
