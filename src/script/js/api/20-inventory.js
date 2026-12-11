@@ -156,9 +156,11 @@
     class EntityHealthComponent extends EntityAttributeComponent {
         constructor(e) { super(e, "minecraft:health"); }
         static get componentId() { return "minecraft:health"; }
-        _v() { const m = this._e._f(F.hpmax); return [this._e._f(F.hp), m, m, 0]; }
+        // 独自エンティティで minecraft:health を書いていないものは、BDS 1.26.70.3 では 20・上限は float の最大
+        get _noHp() { const t = this._e.typeId; return !t.startsWith("minecraft:") && compsOf(this._e)["minecraft:health"] === undefined; }
+        _v() { const m = this._e._f(F.hpmax); return [this._e._f(F.hp), m, this._noHp ? 3.4028234663852886e38 : m, 0]; }
         get currentValue() { return this._e._f(F.hp); }
-        get effectiveMax() { return this._e._f(F.hpmax); }
+        get effectiveMax() { return this._noHp ? 3.4028234663852886e38 : this._e._f(F.hpmax); }
         // BDS 1.26.66: 範囲 [effectiveMin, effectiveMax] の外は投げる（50 → bounds [0, 20]）
         setCurrentValue(v) {
             this._e._need();
