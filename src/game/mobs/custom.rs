@@ -748,7 +748,8 @@ pub fn build(e: &EntityDef, idx: u32, groups: &[u16]) -> MobDef {
     let brain = brain_of(&c);
     let (gravity, collide) = c.physics.unwrap_or((true, true));
     let (width, height) = c.collision.unwrap_or((0.6, 1.8));
-    let (init, max) = c.health.unwrap_or((10.0, 10.0));
+    // minecraft:health が無いときは 20（BDS 1.26.70.3。スクリプトの上限は float の最大）
+    let (init, max) = c.health.unwrap_or((20.0, 20.0));
     let category = if has("monster") {
         "monster".to_string()
     } else if !e.category.is_empty() {

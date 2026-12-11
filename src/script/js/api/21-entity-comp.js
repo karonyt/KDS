@@ -238,11 +238,18 @@
     }
     // 属性の部品（体力・速さ・満腹度など。20-inventory.js の EntityAttributeComponent を継ぐ）
     const MOVE_MAX = 3.4028234663852886e38;
+    // BDS 1.26.70.3 で測った movement の値（KDS の歩きの速さとは別に、スクリプトに見せる値だけ。tools/use-cmp/entcomp）
+    const MOVE_FIXED = { "minecraft:armadillo": 0.14, "minecraft:armor_stand": 0.7, "minecraft:creaking": 0.4, "minecraft:ravager": 0.4 };
+    // BDS で minecraft:movement・health・lava_movement・underwater_movement が無いもの（乗り物・置き物）
+    const NO_MOVE = /^minecraft:(boat|chest_boat|minecart|chest_minecart|command_block_minecart|hopper_minecart|tnt_minecart|cushion|ender_crystal|xp_orb)$/;
     let MoveErr;
     class EntityMovementComponent extends EntityAttributeComponent {
         static get componentId() { return "minecraft:movement"; }
         _v() {
-            const c = compsOf(this._e)["minecraft:movement"]; const d = num(c, this._e._f(F.speed));
+            const c = compsOf(this._e)["minecraft:movement"];
+            // 独自エンティティで minecraft:movement を書いていないものは、BDS 1.26.70.3 では 0.7（tools/use-cmp/entcomp）
+            const t = this._e.typeId;
+            const d = MOVE_FIXED[t] ?? (c === undefined && !t.startsWith("minecraft:") ? 0.7 : num(c, this._e._f(F.speed)));
             // プレイヤーは今の値（書き換えた値か、0.1 × 移動速度上昇・低下）。効果が付く／外れると書き換えた値は消える（BDS）
             const s = this._e._f(F.speedset);
             const v = s < 0 ? d : s;
@@ -387,11 +394,11 @@
         get container() { this._e._need(); return new Container(6, this._e._id); }
     }
     const ENT_COMP = {
-        "minecraft:health": (e, c, id) => (e.typeId === "minecraft:item" ? undefined : new EntityHealthComponent(e)),
-        "minecraft:movement": (e, c, id) => (e.typeId === "minecraft:item" || PROJ_TYPES.test(e.typeId) ? undefined : new EntityMovementComponent(e, id)),
+        "minecraft:health": (e, c, id) => (e.typeId === "minecraft:item" || NO_MOVE.test(e.typeId) ? undefined : new EntityHealthComponent(e)),
+        "minecraft:movement": (e, c, id) => (e.typeId === "minecraft:item" || PROJ_TYPES.test(e.typeId) || NO_MOVE.test(e.typeId) ? undefined : new EntityMovementComponent(e, id)),
         // BDS 1.26.66: json に書いていなくても、動くもの（プレイヤー・豚）は持っている（既定 0.02。12/8 ent-probe）
-        "minecraft:lava_movement": (e, c, id) => (own(c, id) || (e.typeId !== "minecraft:item" && !PROJ_TYPES.test(e.typeId)) ? new EntityLavaMovementComponent(e, id) : undefined),
-        "minecraft:underwater_movement": (e, c, id) => (own(c, id) || (e.typeId !== "minecraft:item" && !PROJ_TYPES.test(e.typeId)) ? new EntityUnderwaterMovementComponent(e, id) : undefined),
+        "minecraft:lava_movement": (e, c, id) => (own(c, id) || (e.typeId !== "minecraft:item" && !PROJ_TYPES.test(e.typeId) && !NO_MOVE.test(e.typeId)) ? new EntityLavaMovementComponent(e, id) : undefined),
+        "minecraft:underwater_movement": (e, c, id) => (own(c, id) || (e.typeId !== "minecraft:item" && !PROJ_TYPES.test(e.typeId) && !NO_MOVE.test(e.typeId)) ? new EntityUnderwaterMovementComponent(e, id) : undefined),
         "minecraft:player.hunger": (e, c, id, isP) => (isP ? new EntityHungerComponent(e, id) : undefined),
         // エンダーチェストの中身（プレイヤーだけ。サーバーが持つ 27 か所。Container の kind 6）
         "minecraft:ender_inventory": (e, c, id, isP) => (isP ? new EntityEnderInventoryComponent(e, id) : undefined),
