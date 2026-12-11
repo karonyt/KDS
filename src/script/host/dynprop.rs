@@ -52,6 +52,8 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     // ブロックの動的プロパティ（block_dyp.rs）。
     // bdp_cap(名前): その種類に dynamic_properties があるか（block_entity に dynamic_properties: true）
     o.set("bdp_cap", Function::new(ctx.clone(), |name: String| crate::game::addon_blocks::has_dynamic_properties(&name))?)?;
+    // bes_cap(名前): その種類に entity_storage があるか（block_entity に entity_storage。欄の名前は BDS 未確認）
+    o.set("bes_cap", Function::new(ctx.clone(), |name: String| crate::game::addon_blocks::has_entity_storage(&name))?)?;
     // bcomp_addon(名前): 独自ブロックの [movable の種類, 地図の色 [r, g, b] or null]（パックの minecraft:movable・minecraft:map_color）
     o.set(
         "bcomp_addon",

@@ -1,16 +1,24 @@
 // ScriptAPI の JS 側の一部（66-virtual-sound.js）。mod.rs の JS_PARTS の順に 1 つの関数 (function (N, API) { … }) の中へつないで動かす。
 // @minecraft/server 2.13.0-beta（BDS 1.26.70.3）で増えた VirtualContainer 系と SoundInstance 系の名前。
-// **実際の BDS では撮っていない**（名前と欄は api.json＝index.d.ts から。引数の形・失敗の文は推測）。
-// - VirtualContainer: 中身は JS の中だけに持つ入れ物（Container の読み書きはすべて使える）。
+// 形・投げる例外は 2.13.0-beta.1.26.70-stable の index.d.ts（/srv/bulk/work/sapi-dts/）の説明文に合わせた（12/11）。**実際の BDS では撮っていない**。
+// - VirtualContainer: 中身は JS の中だけに持つ入れ物（Container の読み書きはすべて使える）。create({ size, title? }) で作る。
 //   KDS には「スクリプトが作った入れ物を開く窓」（ContainerOpen と、窓の中の持ち物の操作の受け取り）が無いので、
-//   open() は VirtualContainerOpenError で断る（理由は、死んでいる・観戦中ならその理由、それ以外は PlayerNotReady。
-//   BDS には「窓が作れない」という理由が無く、どれが近いかは未確認）。見ている人がいないので getViewers() はいつも []、
-//   close() は何もしない、virtualContainerClose・virtualContainerItemChange は（窓から人が操作したときだけ出るので）出ない。
+//   open() は VirtualContainerOpenError で断る（理由は、死んでいる・寝ている・観戦中ならその理由、それ以外は PlayerNotReady。
+//   窓が作れないときに BDS がどの理由を使うかは未確認）。見ている人がいないので getViewers() はいつも []、
+//   close() は 0（閉じるよう頼んだ窓が無い）、virtualContainerClose・virtualContainerItemChange は（窓から人が操作したときだけ出るので）出ない。
 // - SoundInstance・SoundDefinition・SoundDurationInfo: 作れない入れ物のクラス（new は TypeError）。KDS は音の長さを持たない
 //   （world.soundDefinitionRegistry.getDefinitions() も BDS のバニラどおり []）ので、soundCompleted は出ない。
-//   playSound が SoundInstance を返すかは 2.13 の型で確かめていないので、playSound の返り値は今のまま（undefined）。
+//   d.ts では Dimension.playSound・Player.playSound・playMusic が SoundInstance を返す（playMusic は SoundInstance | undefined）が、KDS の今の
+//   playSound・playMusic は undefined を返す（既存の名前なので変えていない。差は報告に書いた）。そのため SoundInstance は今は誰も手にできない。
     const VirtualContainerOpenError = karoErrClass("VirtualContainerOpenError");
+    errField(VirtualContainerOpenError.prototype, "reason"); // 投げる前からクラスに reason の getter がある（ERR_REASON と同じ）
     const vcErr = (r, m) => new VirtualContainerOpenError(m ?? `Failed to open virtual container: ${r}`, { reason: r });
+    const utf8len = (str) => { let n = 0; for (const ch of String(str)) { const c = ch.codePointAt(0); n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; } return n; };
+    const vcPlayer = (p) => {
+        if (!(p instanceof Player)) throw new TypeError("Native type conversion failed.\nFunction argument [0] ('player') expected type: Player");
+        if (!p.isValid) throw new (EXPORT[S]?.InvalidEntityError ?? KaroError)("Failed to call function 'VirtualContainer' due to Entity being invalid (has the Entity been removed?).", { id: p.id, type: "minecraft:player" });
+        return p;
+    };
     const VC_STORE = new WeakMap(); // VirtualContainer → { title, items: [データ|null] }
     let vcSeq = 0;
     class VirtualContainer extends Container {
@@ -43,27 +51,37 @@
             const r = item.clone(); r._d.n = left; return r;
         }
         clearAll() { this._s().items.fill(null); }
-        close() { /* 見ている人がいないので何もしない */ }
+        // 閉じるよう頼んだ画面の数を返す（KDS は画面を出さないので、いつも 0）。player が無効なら InvalidEntityError
+        close(player) { if (player !== undefined) vcPlayer(player); return 0; }
         getViewers() { return []; }
         open(player) {
-            // 窓を出す仕組みが KDS に無い（未確認: BDS では死んでいる・観戦中・寝ている・別の画面を開いている人に対して理由つきで投げる）
-            let gm = "";
+            vcPlayer(player);
+            // 窓を出す仕組みが KDS に無い。d.ts の理由: ContainerScreenOpen・PlayerDead・PlayerNotReady・PlayerSleeping・PlayerSpectating・PreviousScreenClosing
+            let gm = "", dead = false, sleeping = false;
             try { gm = player.getGameMode(); } catch { /* 無効な人 */ }
+            try { dead = (player.getComponent("minecraft:health")?.currentValue ?? 1) <= 0; } catch { /* 体力が読めない */ }
+            try { sleeping = !!player.isSleeping; } catch { /* 読めない */ }
+            if (dead) throw vcErr("PlayerDead");
             if (gm === "Spectator") throw vcErr("PlayerSpectating");
+            if (sleeping) throw vcErr("PlayerSleeping");
             throw vcErr("PlayerNotReady", "Failed to open virtual container: KDS cannot show script-created container windows yet.");
         }
     }
     class VirtualContainerManager {
         constructor() { throw new TypeError("No constructor for native class 'VirtualContainerManager'."); }
-        // 引数の形は推測: create(title, size?) か create({ title, size })。大きさの既定は 27（チェスト）、1〜54
-        create(a, b) {
-            const o = a !== null && typeof a === "object" && !("rawtext" in a) ? a : { title: a, size: b };
-            const size = o.size === undefined ? 27 : Math.floor(+o.size);
-            if (!(size >= 1 && size <= 54)) throw new RangeError(`Unsupported or out of bounds value passed to function argument. Value: ${size}, Argument min: 1, Argument max: 54`);
+        // d.ts: create(options: VirtualContainerOptions)。size（1〜54・必須）と title（256 バイトまで・既定は空）。外は PropertyOutOfBoundsError
+        create(options) {
+            if (options === null || typeof options !== "object") throw new TypeError("Native type conversion failed.\nFunction argument [0] ('options') expected type: VirtualContainerOptions");
+            if (typeof options.size !== "number" || Number.isNaN(options.size)) throw new TypeError("Native type conversion failed.\nFunction argument [0] ('options') expected type: VirtualContainerOptions (size: number)");
+            if (options.title !== undefined && typeof options.title !== "string") throw new TypeError("Native type conversion failed.\nFunction argument [0] ('options') expected type: VirtualContainerOptions (title?: string)");
+            const size = Math.floor(options.size);
+            const title = options.title ?? "";
+            if (!(size >= 1 && size <= 54)) throw ierr("PropertyOutOfBoundsError", `Unsupported or out of bounds value set on Property: size, Value: ${size}, Property bounds: [1, 54]`);
+            if (utf8len(title) > 256) throw ierr("PropertyOutOfBoundsError", `Unsupported or out of bounds value set on Property: title, Value: ${utf8len(title)}, Property bounds: [0, 256]`);
             const c = Object.create(VirtualContainer.prototype);
             // transferItem が this._k / this._o で同じ入れ物かを比べるので、入れ物ごとに別の値を持たせる
             c._k = -1; c._o = `virtual:${++vcSeq}`; c._n = size;
-            VC_STORE.set(c, { title: o.title ?? "", items: new Array(size).fill(null) });
+            VC_STORE.set(c, { title, items: new Array(size).fill(null) });
             return c;
         }
     }
@@ -82,9 +100,17 @@
     const SoundDefinition = noCtor("SoundDefinition", ["durationInfo", "musicInfo", "soundEventId", "tags"]);
     const SoundDurationInfo = noCtor("SoundDurationInfo", ["duration", "isActive"]);
     SoundDurationInfo.prototype.getPlaybackPosition = function () { return SND.get(this)?.pos ?? 0; };
-    // stop は stopsound で止められる。音量・音程・一時停止・シークは KDS が送れない（BDS の振る舞いは未確認）
+    // stop は stopsound で止められる。音量・音程・一時停止・シークは KDS が送れない（BDS の振る舞いは未確認）。
+    // 引数の範囲は d.ts どおりに確かめる（範囲の外は ArgumentOutOfBoundsError）
     SoundInstance.prototype.stop = function () { const r = SND.get(this)?.recipient; if (r?.isValid) r.stopSound(this.soundEventId); };
-    for (const m of ["fade", "pause", "resume", "seekTo", "setPitch", "setVolume"]) {
-        SoundInstance.prototype[m] = function () { missing(`SoundInstance.${m}`); throw new KaroError(`SoundInstance.${m} is not supported by KDS yet.`); };
-    }
+    const sndNum = (i, n, v, lo, hi) => {
+        if (typeof v !== "number" || Number.isNaN(v)) throw new TypeError(`Native type conversion failed.\nFunction argument [${i}] ('${n}') expected type: number`);
+        if (v < lo || v > hi) throw argOut(i, v, lo, hi);
+    };
+    const sndNo = (m) => { missing(`SoundInstance.${m}`); throw new KaroError(`SoundInstance.${m} is not supported by KDS yet.`); };
+    SoundInstance.prototype.fade = function (duration, targetVolume) { sndNum(0, "duration", duration, 0, Infinity); sndNum(1, "targetVolume", targetVolume, 0, Infinity); sndNo("fade"); };
+    SoundInstance.prototype.seekTo = function (seconds) { sndNum(0, "seconds", seconds, 0, 107374184); sndNo("seekTo"); };
+    SoundInstance.prototype.setPitch = function (pitch) { sndNum(0, "pitch", pitch, 0.01, 10); sndNo("setPitch"); };
+    SoundInstance.prototype.setVolume = function (volume) { sndNum(0, "volume", volume, 0, 10); sndNo("setVolume"); };
+    for (const m of ["pause", "resume"]) SoundInstance.prototype[m] = function () { sndNo(m); };
     exportApi(S, { VirtualContainer, VirtualContainerManager, VirtualContainerOpenError, SoundInstance, SoundDefinition, SoundDurationInfo });
