@@ -457,22 +457,7 @@
         // その位置を箱に含む、地形生成でできた構造物（バニラの地形のワールドだけ）
         fn(Dimension, "getGeneratedStructures", function (l) { return R.w1_gen_structs(this._i, Math.floor(l.x), Math.floor(l.y), Math.floor(l.z)) ?? []; });
         fn(Dimension, "getBiome", function (l) { const b = biomeAt(this._i, l); if (!b) throw new errors.LocationInUnloadedChunkError("Location is in an unloaded chunk"); return b; });
-        fn(Dimension, "findClosestBiome", function (l, biome, o) {
-            const want = typeof biome === "string" ? BiomeTypes.get(biome) : biome;
-            if (!want) throw new KaroError(`Invalid biome '${biome}'`);
-            const max = Math.min(o?.boundingSize ? Math.max(o.boundingSize.x, o.boundingSize.z) / 2 : 1024, 2048);
-            const step = 16;
-            // 中心から外へ四角の輪で
-            for (let r = 0; r <= max; r += step) {
-                for (let dx = -r; dx <= r; dx += step) for (const dz of r === 0 ? [0] : [-r, r]) {
-                    for (const [x, z] of r === 0 ? [[0, 0]] : [[dx, dz], [dz, dx]]) {
-                        const p = { x: l.x + x, y: l.y, z: l.z + z };
-                        if (biomeAt(this._i, p)?.id === want.id) return { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) };
-                    }
-                }
-            }
-            return undefined;
-        });
+        // findClosestBiome は 1.26.70 の型に無く BDS 1.26.70.3 にも無い（あると「あるか」の判定が BDS と変わる）ので置かない
         fn(Dimension, "containsBiomes", function (volume, filter) {
             const [a, b] = volume._box ? volume._box() : [volume.from, volume.to];
             const st = 4;
@@ -697,7 +682,7 @@
         mkL("LootItem", "LootPoolEntry", { conditions: (j) => conds(j.conditions), functions: (j) => fns(j.functions), name: (j) => (j.name ? ItemTypes.get(j.name) ?? new ItemType(j.name) : undefined) });
         mkL("LootTableEntry", "LootPoolEntry", { lootTable: (j) => new LootTable(lpath(j.name ?? "")) });
         mkL("EmptyLootItem", "LootPoolEntry", {});
-        const LootTableReference = mkL("LootTableReference", null, { path: (j) => j.path ?? "" });
+        const LootTableReference = mkL("LootTableReference", "LootPoolEntry", { path: (j) => j.path ?? "" });
         mkL("LootPoolTiers", null, { bonusChance: (j) => num(j.bonus_chance), bonusRolls: (j) => num(j.bonus_rolls), initialRange: (j) => num(j.initial_range) });
         const ENTRY = { item: "LootItem", loot_table: "LootTableEntry", empty: "EmptyLootItem" };
         const LootPool = mkL("LootPool", null, {

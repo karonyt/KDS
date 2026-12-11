@@ -27,6 +27,9 @@
             },
         }[name];
     }
+    // reason を持つ例外（BDS 1.26.70.3 は投げる前からクラスに reason の getter がある）
+    const ERR_REASON = new Set(["CustomCommandError", "CustomComponentNameError", "NamespaceNameError", "TickingAreaError"]);
+    const errReason = (C) => { if (C && !Object.getOwnPropertyDescriptor(C.prototype, "reason")) errField(C.prototype, "reason"); };
     const CommandError = karoErrClass("CommandError");
     const CustomCommandError = karoErrClass("CustomCommandError");
     const NamespaceNameError = karoErrClass("NamespaceNameError");
@@ -278,3 +281,4 @@
     };
 
     exportApi(S, { CustomCommandRegistry, CommandError, CustomCommandError, NamespaceNameError, CommandResult, CustomCommandOrigin });
+    for (const n of ERR_REASON) errReason(EXPORT[S]?.[n]);

@@ -337,7 +337,6 @@
             this._scheme = CONTROL_SCHEMES[i];
             N.psend(this._id, "scheme", `[${i}]`);
         }
-        get partyInfo() { return undefined; }
         get locatorBar() { return (this._lb ??= new LocatorBar(this)); }
         getAimAssist() { return (this._aa ??= new PlayerAimAssist(this)); }
         // 見る人ごとのプロパティの上書き（BDS と同じく PlayerUpdateEntityOverrides をその人へだけ送る。host/entity_more.rs の epo。文言は dur-probe で撮った）
