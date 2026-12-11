@@ -201,8 +201,63 @@
             get tintedColor() { return this._b.getMapColor(); }
             get tintMethod() { const n = this._b.typeId; return n === "minecraft:water" ? "Water" : FOLIAGE.test(n) ? (n.includes("birch") ? "BirchFoliage" : n.includes("spruce") ? "EvergreenFoliage" : "DefaultFoliage") : GRASS.test(n) ? "Grass" : "None"; }
         }
+        // ---- ブロックの動的プロパティ（minecraft:dynamic_properties。Rust は script/block_dyp.rs）----
+        // BDS 1.26.70.3 で測った決まり（tools/use-cmp/blockdyp）: block_entity に dynamic_properties: true を書いた独自ブロックだけ。
+        // 大きさは 1 件 28・文字は 37 + UTF-8 のバイト数（キーの長さは数えない）で、パックごとに 1024 まで（超えると投げて前の値が残る）。
+        // 無いキーを消すと投げる。null は消す。値は数（有限）・文字・真偽・Vector3（x・y・z が数。ほかの欄は捨てる）。
+        const BDP_LIMIT = 1024;
+        const BDP_TYPE = "\u0000karo:type";
+        const utf8len = (str) => { let n = 0; for (const ch of str) { const c = ch.codePointAt(0); n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; } return n; };
+        const bdpSize = (v) => (typeof v === "string" ? 37 + utf8len(v) : 28);
+        class BlockDynamicPropertiesComponent extends BlockComponent {
+            constructor(b) { super(b, "minecraft:dynamic_properties"); }
+            static get componentId() { return "minecraft:dynamic_properties"; }
+            get isValid() { try { return this._b.isValid && !!N.bdp_cap(this._b.typeId); } catch { return false; } }
+            // 持ち主の名前（その位置にまだ dynamic_properties のあるブロックがあるか確かめ、途中で種類が変わっていたら古い値を捨てる）
+            _owner() {
+                const b = this._b; let t;
+                try { t = b.typeId; } catch { t = undefined; }
+                if (t === undefined || !N.bdp_cap(t)) throw new Error("Failed to find a block entity at that position.");
+                N.bdp_check(b._dim._i, b._x, b._y, b._z, t);
+                return `block:${b._dim._i}:${b._x}:${b._y}:${b._z}`;
+            }
+            _keys(o) { return N.dp_keys(o).filter((k) => k !== BDP_TYPE); }
+            get(key) {
+                if (typeof key !== "string") throw new TypeError("Native type conversion failed.\nFunction argument [0] ('key') in function 'BlockDynamicPropertiesComponent::get' expected type: string");
+                const o = this._owner();
+                return dpGet(o, key);
+            }
+            set(key, value) {
+                if (typeof key !== "string") throw new TypeError("Native type conversion failed.\nFunction argument [0] ('key') in function 'BlockDynamicPropertiesComponent::set' expected type: string");
+                const t = typeof value;
+                const vec = t === "object" && value !== null && !Array.isArray(value) && [value.x, value.y, value.z].every((n) => typeof n === "number" && Number.isFinite(n));
+                if (value !== undefined && value !== null && !(t === "string" || t === "boolean" || (t === "number" && Number.isFinite(value)) || vec)) {
+                    throw new TypeError("Native variant type conversion failed.\nFunction argument [1] ('value') in function 'BlockDynamicPropertiesComponent::set' expected type: boolean | number | string | Vector3");
+                }
+                const o = this._owner();
+                const b = this._b;
+                if (value === undefined || value === null) {
+                    if (dpGet(o, key) === undefined) throw new Error("Failed to remove metadata value: property was not found.");
+                    N.dp_set(o, key, undefined);
+                    if (this._keys(o).length === 0) N.bdp_mark(b._dim._i, b._x, b._y, b._z, null);
+                    return;
+                }
+                let total = bdpSize(value);
+                for (const k of this._keys(o)) if (k !== key) total += bdpSize(dpGet(o, k));
+                if (total > BDP_LIMIT) throw new Error("World metadata storage limit exceeded.");
+                if (vec) N.dp_set(o, key, [value.x, value.y, value.z]); else N.dp_set(o, key, value);
+                N.bdp_mark(b._dim._i, b._x, b._y, b._z, b.typeId);
+            }
+            totalByteCount() {
+                const o = this._owner();
+                let n = 0;
+                for (const k of this._keys(o)) n += bdpSize(dpGet(o, k));
+                return n;
+            }
+        }
         const PISTON = /^minecraft:(sticky_)?piston$/;
         const COMP = {
+            "minecraft:dynamic_properties": (b) => (N.bdp_cap(b.typeId) ? new BlockDynamicPropertiesComponent(b) : undefined),
             "minecraft:piston": (b) => (PISTON.test(b.typeId) ? new BlockPistonComponent(b) : undefined),
             "minecraft:record_player": (b) => (b.typeId === "minecraft:jukebox" ? new BlockRecordPlayerComponent(b) : undefined),
             "minecraft:fluid_container": (b) => (/cauldron$/.test(b.typeId) ? new BlockFluidContainerComponent(b) : undefined),
@@ -231,7 +286,7 @@
             });
         }
         class FluidContainer { static get maxFillLevel() { return 6; } static get minFillLevel() { return 0; } }
-        exportApi(S, { BlockPistonComponent, BlockRecordPlayerComponent, BlockFluidContainerComponent, BlockRedstoneProducerComponent, BlockMovableComponent, BlockPrecipitationInteractionsComponent, BlockMapColorComponent, FluidContainer });
+        exportApi(S, { BlockDynamicPropertiesComponent, BlockPistonComponent, BlockRecordPlayerComponent, BlockFluidContainerComponent, BlockRedstoneProducerComponent, BlockMovableComponent, BlockPrecipitationInteractionsComponent, BlockMapColorComponent, FluidContainer });
 
         // ---- 独自コンポーネント（host の blockcomp と 99-world1-ev.js。ここは Block から見えるものだけ） ----
         class CustomComponentParameters { constructor(p) { Object.defineProperty(this, "_p", { value: p }); } get params() { return this._p; } }

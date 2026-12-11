@@ -117,6 +117,14 @@ impl Store {
         }
     }
 
+    /// 全部のパックの持ち主の名前（重なりなし）
+    pub fn owners(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.packs.values().flat_map(|p| p.iter().filter(|(_, m)| !m.is_empty()).map(|(o, _)| o.clone())).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
     pub fn keys(&self, pack: &str, owner: &str) -> Vec<String> {
         self.packs.get(pack).and_then(|p| p.get(owner)).map(|m| m.keys().cloned().collect()).unwrap_or_default()
     }

@@ -22,12 +22,24 @@ pub fn be_id(n: &str) -> Option<&'static str> {
         "crafter" => "Crafter",
         "brewing_stand" => "BrewingStand",
         n if n.ends_with("shulker_box") => "ShulkerBox",
+        // 独自ブロックの入れ物（block_entity の container）
+        n if n.contains(':') => return custom_container_id(crate::game::addon_blocks::container_slots(n)?),
         _ => return None,
     })
 }
 
+/// 独自ブロックの入れ物の id（場所の数ごとに 1 つ。BlockContainer9 など）。BDS 1.26.70.3 は開くと窓の種類 37
+fn custom_container_id(n: u8) -> Option<&'static str> {
+    static IDS: std::sync::Mutex<Option<HashMap<u8, &'static str>>> = std::sync::Mutex::new(None);
+    let mut g = IDS.lock().unwrap();
+    Some(*g.get_or_insert_with(HashMap::new).entry(n).or_insert_with(|| Box::leak(format!("BlockContainer{n}").into_boxed_str())))
+}
+
 /// 入れ物の大きさ（入れ物でなければ 0）
 pub fn container_size(id: &str) -> usize {
+    if let Some(n) = id.strip_prefix("BlockContainer") {
+        return n.parse().unwrap_or(0);
+    }
     match id {
         "Chest" | "Barrel" | "ShulkerBox" => 27,
         "Furnace" | "BlastFurnace" | "Smoker" => 3,
@@ -41,6 +53,9 @@ pub fn container_size(id: &str) -> usize {
 
 /// ContainerOpen の種類（gophertunnel protocol/container.go の ContainerType）
 pub fn container_type(id: &str) -> u8 {
+    if id.starts_with("BlockContainer") {
+        return 37;
+    }
     match id {
         "Furnace" => 2,
         "BlastFurnace" => 27,

@@ -49,6 +49,52 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     o.set("dp_keys", Function::new(ctx.clone(), move |owner: String| st(|s| s.store.keys(&u, &owner)).unwrap_or_default())?)?;
     let u = uuid.clone();
     o.set("dp_bytes", Function::new(ctx.clone(), move |owner: String| st(|s| s.store.bytes(&u, &owner) as f64).unwrap_or(0.0))?)?;
+    // ブロックの動的プロパティ（block_dyp.rs）。
+    // bdp_cap(名前): その種類に dynamic_properties があるか（block_entity に dynamic_properties: true）
+    o.set("bdp_cap", Function::new(ctx.clone(), |name: String| crate::game::addon_blocks::has_dynamic_properties(&name))?)?;
+    // bdp_check(次元, x, y, z, 今の種類): 値を置いた後で違う種類になっていたら、このパックの分を捨てて false
+    let u = uuid.clone();
+    o.set(
+        "bdp_check",
+        Function::new(ctx.clone(), move |dim: i32, x: i32, y: i32, z: i32, ty: String| -> bool {
+            let owner = format!("block:{dim}:{x}:{y}:{z}");
+            let rec = st(|s| match s.store.get(&u, &owner, crate::script::block_dyp::TYPE_KEY) {
+                Some(Dv::S(t)) => Some(t.clone()),
+                _ => None,
+            })
+            .flatten();
+            let Some(rec) = rec else { return true };
+            let away = rec != ty
+                || with_w(|w| crate::script::block_dyp::changed_away(dim, [x, y, z], &rec, |r| w.shared.blocks.by_hash(r).map(|b| b.name.clone()))).unwrap_or(false);
+            if away {
+                st(|s| s.store.clear(&u, &owner));
+                if st(|s| s.store.owners().iter().all(|o| o != &owner)).unwrap_or(true) {
+                    crate::script::block_dyp::unwatch(dim, [x, y, z]);
+                }
+            }
+            !away
+        })?,
+    )?;
+    // bdp_mark(次元, x, y, z, 種類): 値を置いた。種類を覚えて見張る（空になったら null で外す）
+    let u = uuid.clone();
+    o.set(
+        "bdp_mark",
+        Function::new(ctx.clone(), move |dim: i32, x: i32, y: i32, z: i32, ty: Option<String>| {
+            let owner = format!("block:{dim}:{x}:{y}:{z}");
+            match ty {
+                Some(t) => {
+                    st(|s| s.store.set(&u, &owner, crate::script::block_dyp::TYPE_KEY, Some(Dv::S(t))));
+                    crate::script::block_dyp::watch(dim, [x, y, z]);
+                }
+                None => {
+                    st(|s| s.store.clear(&u, &owner));
+                    if st(|s| s.store.owners().iter().all(|o| o != &owner)).unwrap_or(true) {
+                        crate::script::block_dyp::unwatch(dim, [x, y, z]);
+                    }
+                }
+            }
+        })?,
+    )?;
     let u = uuid.clone();
     o.set("dp_clear", Function::new(ctx.clone(), move |owner: String| st(|s| s.store.clear(&u, &owner)))?)?;
 

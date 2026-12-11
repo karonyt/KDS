@@ -9,6 +9,7 @@
 //! - 作っていない API は「未実装: 名前」を 1 回だけ出し、回数を数える（KARO_SCRIPT_MISSING_DUMP=<ファイル> で止めるときに書く）。
 
 pub(crate) mod enhancer;
+pub mod block_dyp;
 pub mod events;
 pub mod host;
 pub mod kevents;
@@ -559,6 +560,7 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
     })));
     rt.set_loader(KaroResolver, KaroLoader { exports: module_exports() });
     let store = store::Store::load(world);
+    block_dyp::rebuild(store.owners().into_iter().filter(|o| o.starts_with("block:")));
     ST.with(|s| {
         *s.borrow_mut() = Some(St {
             store,

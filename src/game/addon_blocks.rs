@@ -740,9 +740,29 @@ fn convert_components(c: &J, fv: u64, nbt: &mut Compound, phys: &mut Phys, tags:
     }
 }
 
+/// block_entity に dynamic_properties: true を書いた独自ブロック（スクリプトの minecraft:dynamic_properties が付く。script/block_dyp.rs）
+static DYN_PROPS: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+static CONTAINERS: std::sync::Mutex<Option<std::collections::HashMap<String, u8>>> = std::sync::Mutex::new(None);
+/// 独自ブロックの入れ物の場所の数（入れ物でなければ None）
+pub fn container_slots(name: &str) -> Option<u8> {
+    CONTAINERS.lock().unwrap().as_ref()?.get(name).copied()
+}
+pub fn has_dynamic_properties(name: &str) -> bool {
+    DYN_PROPS.lock().unwrap().as_ref().is_some_and(|s| s.contains(name))
+}
+
 pub fn convert(name: &str, j: &J, pack: &Pack, id: i32) -> Result<Block, String> {
     let fv = version_num(&j["format_version"]);
     let b = &j["minecraft:block"];
+    // BDS 1.26.70.3: block_entity が dynamic_properties: true のときだけ付く（container だけの物には無い）
+    if b["components"]["minecraft:block_entity"]["dynamic_properties"].as_bool() == Some(true) {
+        DYN_PROPS.lock().unwrap().get_or_insert_with(Default::default).insert(name.to_string());
+    }
+    // block_entity の container（入れ物。開くと窓の種類 37・場所は slot_count。blocks/entity.rs の BlockContainer<数>）
+    if let Some(ct) = b["components"]["minecraft:block_entity"].get("container").filter(|c| c.is_object()) {
+        let n = ct["slot_count"].as_u64().unwrap_or(27).clamp(1, 255) as u8;
+        CONTAINERS.lock().unwrap().get_or_insert_with(Default::default).insert(name.to_string(), n);
+    }
     let d = &b["description"];
     let mut nbt = Compound::new();
     let mut comps = Compound::new();

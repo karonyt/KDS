@@ -190,6 +190,7 @@ const MAX_RECENT: usize = 1 << 16;
 type FxMap<K, V> = crate::game::redstone::kind::Map<K, V>;
 
 fn note_recent(inner: &mut Inner, dim: i32, p: [i32; 3], old: u32, new: u32) {
+    crate::script::block_dyp::note(dim, p, new);
     inner.seq += 1;
     let seq = inner.seq;
     inner.recent.push_back((seq, dim, p, old, new));
