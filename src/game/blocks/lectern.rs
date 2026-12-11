@@ -11,7 +11,7 @@ pub const CONTAINER_TYPE: u8 = 25;
 /// めくったときの信号の長さ（ゲーム tick）
 const PULSE: u64 = 2;
 
-fn is_book(name: &str) -> bool {
+pub fn is_book(name: &str) -> bool {
     matches!(name, "minecraft:writable_book" | "minecraft:written_book")
 }
 
@@ -36,7 +36,7 @@ fn book_of(be: &Compound, shared: &Shared) -> Option<Stack> {
 }
 
 /// 本のページ数（tag の pages）
-fn pages_of(st: &Stack) -> i32 {
+pub fn pages_of(st: &Stack) -> i32 {
     match st.nbt.as_ref().and_then(|t| t.get("pages")) {
         Some(Value::List(_, l)) => l.len() as i32,
         _ => 0,

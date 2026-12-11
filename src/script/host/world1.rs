@@ -461,6 +461,13 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                         }
                         be.insert("ItemRotation", Nbt::Float(0.0));
                     }
+                    // クラフターの止めたマス（disabled_slots のビット）
+                    "crafter_disabled" => {
+                        if be.str("id").is_none() {
+                            be.insert("id", Nbt::String("Crafter".into()));
+                        }
+                        be.insert("disabled_slots", Nbt::Short(v.as_deref().and_then(|s| s.parse::<i16>().ok()).unwrap_or(0) & 0x1ff));
+                    }
                     // 額縁の向き（度。45 刻み）
                     "frame_rot" => {
                         if be.str("id").is_none() {
