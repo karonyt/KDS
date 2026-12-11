@@ -99,6 +99,31 @@
         }
         const playing = new Set(); // ジュークボックスで鳴っているもの（位置）
         const posKey = (b) => `${b._dim._i},${b._x},${b._y},${b._z}`;
+        // 額縁（BDS 1.26.70.3 で測った。tools/use-cmp/blockmisc）: 入るのは 1 個・入れると向きは None・空で落としても何もしない
+        const FRAME_ROT = ["None", "Clockwise45", "Clockwise90", "Clockwise135", "Clockwise180", "Clockwise225", "Clockwise270", "Clockwise315"];
+        class BlockItemFrameComponent extends BlockComponent {
+            constructor(b) { super(b, "minecraft:item_frame"); }
+            static get componentId() { return "minecraft:item_frame"; }
+            _kind() { return this._b.typeId === "minecraft:glow_frame" ? "glow_frame" : "frame"; }
+            getFramedItem() { const r = be(this._b)?.Item; return r && r.Name ? new ItemStack(r.Name, 1) : undefined; }
+            setFramedItem(item) {
+                const it = item === undefined || item === null ? undefined : item instanceof ItemStack ? item : new ItemStack(typeof item === "string" ? item : item.id, 1);
+                N.w1_be_set(this._b._dim._i, this._b._x, this._b._y, this._b._z, this._kind(), it ? it._to() : null);
+            }
+            getRotation() { const d = Number(be(this._b)?.ItemRotation ?? 0); return FRAME_ROT[((Math.round(d / 45) % 8) + 8) % 8]; }
+            setRotation(r) {
+                if (typeof r !== "string") throw new TypeError("Invalid type passed to argument [0]. Expected type: ItemFrameRotation");
+                const i = FRAME_ROT.indexOf(r);
+                if (i < 0) throw new TypeError("Native type conversion failed.\nFunction argument [0] ('rotation') in function 'BlockItemFrameComponent::setRotation' expected type: ItemFrameRotation.");
+                N.w1_be_set(this._b._dim._i, this._b._x, this._b._y, this._b._z, "frame_rot", String(i * 45));
+            }
+            dropFramedItem() {
+                const r = this.getFramedItem();
+                if (!r) return;
+                this.setFramedItem(undefined);
+                this._b.dimension.spawnItem(r, this._b.center());
+            }
+        }
         class BlockRecordPlayerComponent extends BlockComponent {
             constructor(b) { super(b, "minecraft:record_player"); }
             static get componentId() { return "minecraft:record_player"; }
@@ -304,6 +329,7 @@
         const COMP = {
             "minecraft:dynamic_properties": (b) => (N.bdp_cap(b.typeId) ? new BlockDynamicPropertiesComponent(b) : undefined),
             "minecraft:piston": (b) => (PISTON.test(b.typeId) ? new BlockPistonComponent(b) : undefined),
+            "minecraft:item_frame": (b) => (b.typeId === "minecraft:frame" || b.typeId === "minecraft:glow_frame" ? new BlockItemFrameComponent(b) : undefined),
             "minecraft:record_player": (b) => (b.typeId === "minecraft:jukebox" ? new BlockRecordPlayerComponent(b) : undefined),
             "minecraft:fluid_container": (b) => (/cauldron$/.test(b.typeId) ? new BlockFluidContainerComponent(b) : undefined),
             "minecraft:redstone_producer": (b) => (PRODUCER.test(b.typeId) ? new BlockRedstoneProducerComponent(b) : undefined),
@@ -334,7 +360,7 @@
             });
         }
         class FluidContainer { static get maxFillLevel() { return 6; } static get minFillLevel() { return 0; } }
-        exportApi(S, { BlockClimbablePropertiesComponent, BlockVibrationPropertiesComponent, BlockInstrumentComponent, BlockDynamicPropertiesComponent, BlockPistonComponent, BlockRecordPlayerComponent, BlockFluidContainerComponent, BlockRedstoneProducerComponent, BlockMovableComponent, BlockPrecipitationInteractionsComponent, BlockMapColorComponent, FluidContainer });
+        exportApi(S, { BlockItemFrameComponent, BlockClimbablePropertiesComponent, BlockVibrationPropertiesComponent, BlockInstrumentComponent, BlockDynamicPropertiesComponent, BlockPistonComponent, BlockRecordPlayerComponent, BlockFluidContainerComponent, BlockRedstoneProducerComponent, BlockMovableComponent, BlockPrecipitationInteractionsComponent, BlockMapColorComponent, FluidContainer });
 
         // ---- 独自コンポーネント（host の blockcomp と 99-world1-ev.js。ここは Block から見えるものだけ） ----
         class CustomComponentParameters { constructor(p) { Object.defineProperty(this, "_p", { value: p }); } get params() { return this._p; } }

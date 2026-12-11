@@ -444,6 +444,30 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                             be.insert("CustomColor", Nbt::Int(c as u32 as i32));
                         }
                     }
+                    // 額縁の中身（BDS 1.26.70.3: 1 個だけ入る・入れると向きは 0 に戻る）。null で空
+                    "frame" | "glow_frame" => {
+                        be.insert("id", Nbt::String(if kind_ == "frame" { "ItemFrame" } else { "GlowItemFrame" }.into()));
+                        match v.as_deref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).and_then(|j| super::inventory::item_from_json(w, &j)) {
+                            Some(mut st) => {
+                                st.count = 1;
+                                let mut nbt = crate::game::inventory::stack_to_nbt(&st, 0, &sh.tables, &sh.blocks);
+                                nbt.0.retain(|(k, _)| k != "Slot");
+                                be.insert("Item", Nbt::Compound(nbt));
+                                be.insert("ItemDropChance", Nbt::Float(1.0));
+                            }
+                            None => {
+                                be.0.retain(|(k, _)| k != "Item");
+                            }
+                        }
+                        be.insert("ItemRotation", Nbt::Float(0.0));
+                    }
+                    // 額縁の向き（度。45 刻み）
+                    "frame_rot" => {
+                        if be.str("id").is_none() {
+                            return None;
+                        }
+                        be.insert("ItemRotation", Nbt::Float(v.as_deref().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0)));
+                    }
                     "potion" => {
                         if be.str("id").is_none() {
                             be.insert("id", Nbt::String("Cauldron".into()));
