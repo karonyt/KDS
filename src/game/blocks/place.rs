@@ -1032,7 +1032,7 @@ fn new_block_entity(_c: &Ctx, n: &str, _rid: u32, item_nbt: Option<&Compound>, f
     }
     let id = super::entity::be_id(n)?;
     let mut be = Compound::new();
-    be.insert("id", Value::String(id.into()));
+    be.insert("id", Value::String(super::entity::saved_id(id).into()));
     // シュルカーボックスは中身ごと（アイテムの tag の Items）
     if let Some(Value::List(_, items)) = item_nbt.and_then(|t| t.get("Items")) {
         be.insert("Items", Value::List(10, items.clone()));

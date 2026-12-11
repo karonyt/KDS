@@ -28,6 +28,15 @@ pub fn be_id(n: &str) -> Option<&'static str> {
     })
 }
 
+/// ワールドに書く id（独自ブロックの入れ物は BDS 1.26.70.3 と同じ DataDriven。中では BlockContainer<数> で区別する）
+pub fn saved_id(id: &str) -> &str {
+    if id.starts_with("BlockContainer") {
+        "DataDriven"
+    } else {
+        id
+    }
+}
+
 /// 独自ブロックの入れ物の id（場所の数ごとに 1 つ。BlockContainer9 など）。BDS 1.26.70.3 は開くと窓の種類 37
 fn custom_container_id(n: u8) -> Option<&'static str> {
     static IDS: std::sync::Mutex<Option<HashMap<u8, &'static str>>> = std::sync::Mutex::new(None);

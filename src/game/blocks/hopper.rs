@@ -223,7 +223,7 @@ impl<'a> Acc<'a> {
         let s = self.c.shared;
         for (i, &q) in cont.parts.iter().enumerate() {
             let mut be = self.be(q).cloned().unwrap_or_default();
-            be.insert("id", Value::String(cont.id.into()));
+            be.insert("id", Value::String(entity::saved_id(cont.id).into()));
             let end = ((i + 1) * size).min(cont.items.len());
             be.insert("Items", entity::items_to_nbt(&cont.items[i * size..end], &s.tables, &s.blocks));
             self.put_be(q, be);
