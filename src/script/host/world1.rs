@@ -376,6 +376,18 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
             .unwrap_or(-1.0)
         })?,
     )?;
+    // 生成の仕組み（気候の雑音）から、バイオームに一番近い地点を探す（Dimension.calculateClosestBiomeFromSeed 用）。
+    // 返すのは "[x,y,z]" か ""。雑音の種はこのワールドのものだけ（任意の種では計算できない）。バニラの地形のワールドだけ
+    o.set(
+        "w1_locate_biome",
+        Function::new(ctx.clone(), |dim: f64, name: String, x: f64, z: f64, radius: f64, step: f64| -> String {
+            let Some((_, want)) = crate::game::mobs::spawn::biome_id_of(&name) else { return String::new() };
+            match crate::worldgen::server::locate_biome(dim as i32, want, x.floor() as i32, z.floor() as i32, (radius as i32).clamp(16, 6400), (step as i32).clamp(4, 256)) {
+                Some(p) => format!("[{},{},{}]", p[0], p[1], p[2]),
+                None => String::new(),
+            }
+        })?,
+    )?;
     o.set("w1_biomes", Function::new(ctx.clone(), || -> &'static str { crate::game::bp::biome::script_json() })?)?;
     // ゲームルール（[名前, 値] の並び）
     o.set(

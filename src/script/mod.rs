@@ -68,17 +68,21 @@ const JS_PARTS: &[(&str, &str)] = &[
     ("63-world1.js", include_str!("js/api/63-world1.js")),
     ("64-clock.js", include_str!("js/api/64-clock.js")),
     ("65-player-new.js", include_str!("js/api/65-player-new.js")),
+    ("66-virtual-sound.js", include_str!("js/api/66-virtual-sound.js")),
     ("70-commands.js", include_str!("js/api/70-commands.js")),
     ("80-ui.js", include_str!("js/api/80-ui.js")),
     ("81-net.js", include_str!("js/api/81-net.js")),
     ("82-admin.js", include_str!("js/api/82-admin.js")),
     ("83-ui-dd.js", include_str!("js/api/83-ui-dd.js")),
+    ("84-sapi-misc.js", include_str!("js/api/84-sapi-misc.js")),
     ("85-gametest.js", include_str!("js/api/85-gametest.js")),
     ("89-s2-late.js", include_str!("js/api/89-s2-late.js")),
+    ("89-storage-poi.js", include_str!("js/api/89-storage-poi.js")),
     ("90-modules.js", include_str!("js/api/90-modules.js")),
     ("99-hooks.js", include_str!("js/api/99-hooks.js")),
     ("99-clock-tick.js", include_str!("js/api/99-clock-tick.js")),
     ("99-world1-ev.js", include_str!("js/api/99-world1-ev.js")),
+    ("99-sapi-ev.js", include_str!("js/api/99-sapi-ev.js")),
     ("99-karo.js", include_str!("js/api/99-karo.js")),
     ("99-prof.js", include_str!("js/api/99-prof.js")),
     ("99-early.js", include_str!("js/api/99-early.js")),
@@ -102,6 +106,8 @@ pub(crate) const EMITTED: &[&str] = &[
     "SystemBeforeEvents.startup",
     // 時計（js/api/64-clock.js が JS の中で出す）
     "WorldAfterEvents.worldClockOnTimeModified",
+    // 入れた（購読できる）が、KDS にはエンティティの upgrade を起こす仕組みがまだ無く、いまは出ない（BDS で何が upgrade かは未確認）
+    "WorldAfterEvents.entityUpgrade",
     "WorldAfterEvents.worldClockOnPaused",
     "WorldAfterEvents.worldClockOnResumed",
     "WorldAfterEvents.worldClockOnTimeMarker",
@@ -199,6 +205,12 @@ pub(crate) const EMITTED: &[&str] = &[
     "WorldAfterEvents.playerStartBreakingBlock",
     "WorldAfterEvents.playerCancelBreakingBlock",
     "WorldBeforeEvents.entityTamed",
+    // 2.13.0-beta の出来事。portalActivate は use_item.rs が出す。ほかは購読口だけ（出す元が無い。js/api/99-sapi-ev.js）
+    "WorldAfterEvents.portalActivate",
+    "WorldAfterEvents.soundCompleted",
+    "WorldAfterEvents.virtualContainerClose",
+    "WorldAfterEvents.virtualContainerItemChange",
+    "WorldBeforeEvents.worldClockOnRestart",
 ];
 
 /// ゲームからスクリプトへ渡す出来事（tick でまとめて渡す）
