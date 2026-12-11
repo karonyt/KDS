@@ -750,6 +750,12 @@ pub fn container_slots(name: &str) -> Option<u8> {
 pub fn has_dynamic_properties(name: &str) -> bool {
     DYN_PROPS.lock().unwrap().as_ref().is_some_and(|s| s.contains(name))
 }
+/// block_entity に entity_storage（真偽または欄を持つ物）を書いた独自ブロック（スクリプトの minecraft:entity_storage が付く）。
+/// 2.13.0-beta の index.d.ts は「block_entity で入れ物を有効にしたブロックに付く」とだけ書く。JSON の欄の名前（entity_storage）は BDS では未確認の推測
+static ENTITY_STORAGE: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+pub fn has_entity_storage(name: &str) -> bool {
+    ENTITY_STORAGE.lock().unwrap().as_ref().is_some_and(|s| s.contains(name))
+}
 
 pub fn convert(name: &str, j: &J, pack: &Pack, id: i32) -> Result<Block, String> {
     let fv = version_num(&j["format_version"]);
@@ -757,6 +763,9 @@ pub fn convert(name: &str, j: &J, pack: &Pack, id: i32) -> Result<Block, String>
     // BDS 1.26.70.3: block_entity が dynamic_properties: true のときだけ付く（container だけの物には無い）
     if b["components"]["minecraft:block_entity"]["dynamic_properties"].as_bool() == Some(true) {
         DYN_PROPS.lock().unwrap().get_or_insert_with(Default::default).insert(name.to_string());
+    }
+    if b["components"]["minecraft:block_entity"].get("entity_storage").is_some_and(|v| v.as_bool() != Some(false) && !v.is_null()) {
+        ENTITY_STORAGE.lock().unwrap().get_or_insert_with(Default::default).insert(name.to_string());
     }
     // block_entity の container（入れ物。開くと窓の種類 37・場所は slot_count。blocks/entity.rs の BlockContainer<数>）
     if let Some(ct) = b["components"]["minecraft:block_entity"].get("container").filter(|c| c.is_object()) {
