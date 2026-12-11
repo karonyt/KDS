@@ -21,6 +21,21 @@
     class ItemCustomComponentInstance extends ItemComponent {
         get customComponentParameters() { return ccParams(itemMeta(this._it._d.t)[0][this._id]); }
     }
+    // アドオンの物には BDS 1.26.70.3 でいつも block_dynamic_properties と block_entity_storage が付く（バニラの物には無い）。
+    // 置いたブロックへ値や生き物を持ち越す仕組み。KDS はブロックへは持ち越さず、値はその ItemStack の中だけで持つ
+    class ItemBlockDynamicPropertiesComponent extends ItemComponent {
+        static get componentId() { return "minecraft:block_dynamic_properties"; }
+        get _m() { return this._it._d.bdp ?? (this._it._d.bdp = {}); }
+        get(k) { return this._m[String(k)]; }
+        set(k, v) { if (v === undefined) delete this._m[String(k)]; else this._m[String(k)] = v; }
+        totalByteCount() { let n = 0; for (const [k, v] of Object.entries(this._m)) n += k.length + (typeof v === "string" ? v.length : typeof v === "object" ? 12 : 8); return n; }
+    }
+    class ItemBlockEntityStorageComponent extends ItemComponent {
+        static get componentId() { return "minecraft:block_entity_storage"; }
+        getEntities() { return []; }
+        release(id) { throw new Error(`No stored entity with id ${id}`); }
+    }
+    const addonItem = (t) => !t.startsWith("minecraft:");
     const ItemCustomComponentAlreadyRegisteredError = karoErrClass("ItemCustomComponentAlreadyRegisteredError");
     const ItemCustomComponentReloadNewComponentError = karoErrClass("ItemCustomComponentReloadNewComponentError");
     const ItemCustomComponentReloadNewEventError = karoErrClass("ItemCustomComponentReloadNewEventError");
@@ -202,18 +217,22 @@
         ItemStack.prototype.getComponent = function (name) {
             const n = String(name);
             if (!n.startsWith("minecraft:") && n.includes(":")) return own(itemMeta(this._d.t)[0], n) ? new ItemCustomComponentInstance(this, n) : undefined;
+            if (n === "minecraft:block_dynamic_properties" || n === "block_dynamic_properties") return addonItem(this._d.t) ? new ItemBlockDynamicPropertiesComponent(this, "minecraft:block_dynamic_properties") : undefined;
+            if (n === "minecraft:block_entity_storage" || n === "block_entity_storage") return addonItem(this._d.t) ? new ItemBlockEntityStorageComponent(this, "minecraft:block_entity_storage") : undefined;
             if (n === "minecraft:inventory" || n === "inventory") return (/shulker_box|bundle$/.test(this._d.t) && !globalThis.__karoItemReplaced?.(this._d.t)) ? new ItemInventoryComponent(this, "minecraft:inventory") : undefined;
             return gc0.call(this, name);
         };
         ItemStack.prototype.hasComponent = function (name) {
             const n = String(name);
             if (!n.startsWith("minecraft:") && n.includes(":")) return own(itemMeta(this._d.t)[0], n);
+            if (/^(minecraft:)?block_(dynamic_properties|entity_storage)$/.test(n)) return addonItem(this._d.t);
             if (n === "minecraft:inventory" || n === "inventory") return (/shulker_box|bundle$/.test(this._d.t) && !globalThis.__karoItemReplaced?.(this._d.t));
             return hc0.call(this, name);
         };
         ItemStack.prototype.getComponents = function () {
             const l = gcs0.call(this).concat(Object.keys(itemMeta(this._d.t)[0]).map((n) => new ItemCustomComponentInstance(this, n)));
             if ((/shulker_box|bundle$/.test(this._d.t) && !globalThis.__karoItemReplaced?.(this._d.t))) l.push(new ItemInventoryComponent(this, "minecraft:inventory"));
+            if (addonItem(this._d.t)) l.unshift(new ItemBlockDynamicPropertiesComponent(this, "minecraft:block_dynamic_properties"), new ItemBlockEntityStorageComponent(this, "minecraft:block_entity_storage"));
             return l;
         };
     }
@@ -227,7 +246,7 @@
 
     if (!EXPORT[S]?.CustomComponentParameters) exportApi(S, { CustomComponentParameters });
     exportApi(S, {
-        ItemInventoryComponent, ItemCustomComponentInstance, ItemComponentRegistry, ItemCompostableComponent, Potions, PotionEffectType, PotionDeliveryType,
+        ItemInventoryComponent, ItemBlockDynamicPropertiesComponent, ItemBlockEntityStorageComponent, ItemCustomComponentInstance, ItemComponentRegistry, ItemCompostableComponent, Potions, PotionEffectType, PotionDeliveryType,
         InvalidPotionEffectTypeError, InvalidPotionDeliveryTypeError, ItemCustomComponentAlreadyRegisteredError, ItemCustomComponentReloadNewComponentError,
         ItemCustomComponentReloadNewEventError, ItemCustomComponentReloadVersionError, ...ItemErr, ...ITEM_EV,
     });
