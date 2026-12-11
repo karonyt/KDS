@@ -464,6 +464,7 @@
             onEntityFallOn: "BlockComponentEntityFallOnEvent", onPlayerInteract: "BlockComponentPlayerInteractEvent", onPlayerBreak: "BlockComponentPlayerBreakEvent",
             onBreak: "BlockComponentBlockBreakEvent", onPlace: "BlockComponentOnPlaceEvent", beforeOnPlayerPlace: "BlockComponentPlayerPlaceBeforeEvent",
             onRedstoneUpdate: "BlockComponentRedstoneUpdateEvent", onBlockStateChange: "BlockComponentBlockStateChangeEvent",
+            onNamedTick: "BlockComponentNamedTickEvent", // 89-storage-poi.js の scheduleNamedTick が呼ぶ
         };
         exportApi(S, BCE);
         W1.bcFire = (perm, hk, v) => {

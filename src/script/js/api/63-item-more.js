@@ -67,14 +67,14 @@
     // イベントの引数のクラス（値は _v に持ち、読むだけの欄は getter。durabilityDamage・itemStack など書ける欄は setter も）
     const ITEM_EV = {};
     for (const [n, keys, rw] of [["ItemComponentUseEvent", ["itemStack", "source"]], ["ItemComponentUseOnEvent", ["source", "usedOnBlockPermutation", "block", "blockFace", "faceLocation", "itemStack"]],
-        ["ItemComponentCompleteUseEvent", ["itemStack", "source"]], ["ItemComponentConsumeEvent", ["itemStack", "source"]], ["ItemComponentHitEntityEvent", ["attackingEntity", "hadEffect", "hitEntity", "itemStack"]],
+        ["ItemComponentCompleteUseEvent", ["itemStack", "source"]], ["ItemComponentReleaseUseEvent", ["itemStack", "remainingUseDuration", "source"]], ["ItemComponentConsumeEvent", ["itemStack", "source"]], ["ItemComponentHitEntityEvent", ["attackingEntity", "hadEffect", "hitEntity", "itemStack"]],
         ["ItemComponentMineBlockEvent", ["block", "itemStack", "minedBlockPermutation", "source"]], ["ItemComponentBeforeDurabilityDamageEvent", ["attackingEntity", "hitEntity"], ["durabilityDamage", "itemStack"]]]) {
         const C = { [n]: class { constructor(v) { Object.defineProperty(this, "_v", { value: v }); } } }[n];
         for (const k of keys) Object.defineProperty(C.prototype, k, { get() { return this._v[k]; }, configurable: true });
         for (const k of rw ?? []) Object.defineProperty(C.prototype, k, { get() { return this._v[k]; }, set(x) { this._v[k] = x; }, configurable: true });
         ITEM_EV[n] = C;
     }
-    const CB_EV = { onUse: "ItemComponentUseEvent", onUseOn: "ItemComponentUseOnEvent", onCompleteUse: "ItemComponentCompleteUseEvent", onConsume: "ItemComponentConsumeEvent",
+    const CB_EV = { onUse: "ItemComponentUseEvent", onUseOn: "ItemComponentUseOnEvent", onCompleteUse: "ItemComponentCompleteUseEvent", onReleaseUse: "ItemComponentReleaseUseEvent", onConsume: "ItemComponentConsumeEvent",
         onHitEntity: "ItemComponentHitEntityEvent", onMineBlock: "ItemComponentMineBlockEvent", onBeforeDurabilityDamage: "ItemComponentBeforeDurabilityDamageEvent" };
     // そのアイテムの独自コンポーネントのうち、cb を持つものを呼ぶ
     function callCustom(item, cb, ev0) {
@@ -104,6 +104,8 @@
             callCustom(e.itemStack, "onCompleteUse", { itemStack: e.itemStack, source: e.source });
             if (e.itemStack && (itemInfo(e.itemStack.typeId)?.[3] || /potion|milk_bucket|ominous_bottle/.test(e.itemStack.typeId))) callCustom(e.itemStack, "onConsume", { itemStack: e.itemStack, source: e.source });
         });
+        // 弓などを離したとき。remainingUseDuration は itemReleaseUse の useDuration（BDS が itemReleaseUse に渡す残り tick と同じ数のつもり。未確認）
+        if (want("onReleaseUse")) W.itemReleaseUse.subscribe((e) => callCustom(e.itemStack, "onReleaseUse", { itemStack: e.itemStack, remainingUseDuration: e.useDuration, source: e.source }));
         if (want("onHitEntity")) W.entityHitEntity.subscribe((e) => {
             const a = e.damagingEntity;
             const it = a?.getComponent?.("minecraft:equippable")?.getEquipment?.("Mainhand");

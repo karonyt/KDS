@@ -79,7 +79,16 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
                     true
                 }
                 Some(_) => false,
-                None if light_portal(&mut tk, side(pos, face)) => true,
+                None if light_portal(&mut tk, side(pos, face)) => {
+                    // portalActivate（after）。BDS の出る条件・location は未確認（火をつけた所を渡す）
+                    let b = crate::script::host::world1::bit("WorldAfterEvents.portalActivate");
+                    if crate::script::events::wants(b) {
+                        let at = side(pos, face);
+                        let s = &tk.sessions[&id];
+                        crate::script::events::after(b, serde_json::json!({ "d": s.dim, "l": [at[0], at[1], at[2]], "player": crate::script::events::pdesc(s) }));
+                    }
+                    true
+                }
                 None => {
                     // 火が残れない所（支えも燃える物も無い）でも、空いていれば使ったことになる（BDS: 音と道具の傷みだけ）
                     let to = side(pos, face);
