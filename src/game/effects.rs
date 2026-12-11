@@ -180,6 +180,10 @@ pub struct Effects {
     pub list: Vec<Effect>,
     /// 速さの元（minecraft:movement の値。スクリプトの EntityMovementComponent.setCurrentValue）。None = 0.1（バニラ）
     pub move_base: Option<f32>,
+    /// プレイヤーの速さをスクリプトが書き換えた値（setCurrentValue）。効果を掛けずにこの値そのものになり、
+    /// 移動速度上昇・低下の効果が付く／外れると消えて「0.1 × 効果」へ戻る（BDS 1.26.70.3 で測った: 0.3 に書く → 0.3、
+    /// 移動速度上昇 II を付ける → 0.14、低下 I も → 0.119、0.5 に書く → 0.5、低下を外す → 0.14、上昇も外す → 0.1）
+    pub move_set: Option<f32>,
     /// 凍え（0〜FREEZE_FULL）。凍結の効果がある間 1 tick に 1 増え、切れると 2 ずつ減る。凍え切ると 40 tick ごとに 1.5 のダメージ
     pub freeze: u8,
 }
@@ -323,13 +327,17 @@ impl Effects {
     /// 移動の速さ（minecraft:movement、基本 0.1）。dragonfly の speed/slowness と同じ掛け方。
     pub fn movement(&self) -> f32 {
         let mut v = self.move_base.unwrap_or(0.1);
-        let s = self.level(SPEED);
-        if s > 0 {
-            v *= 1.0 + s as f32 * 0.2;
-        }
-        let sl = self.level(SLOWNESS);
-        if sl > 0 {
-            v *= (1.0 - sl as f32 * 0.15).max(0.00001);
+        if let Some(set) = self.move_set {
+            v = set;
+        } else {
+            let s = self.level(SPEED);
+            if s > 0 {
+                v *= 1.0 + s as f32 * 0.2;
+            }
+            let sl = self.level(SLOWNESS);
+            if sl > 0 {
+                v *= (1.0 - sl as f32 * 0.15).max(0.00001);
+            }
         }
         // 凍え: 凍え切ると半分（BDS 1.26.70: 0.1 が 1 tick に 0.05/140 ずつ減って 0.05 で止まる）
         if self.freeze > 0 {

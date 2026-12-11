@@ -78,6 +78,21 @@ impl Foods {
                 },
             );
         }
+        // アドオンの食べ物（minecraft:food）。効果は定義に無い（アドオンはスクリプトの itemCompleteUse で付ける）
+        for (&id, (nutrition, m, always, conv, ticks)) in &t.addon_foods {
+            by_id.insert(
+                id,
+                Food {
+                    use_ticks: *ticks,
+                    nutrition: *nutrition,
+                    saturation: *nutrition as f32 * m * 2.0,
+                    can_always_eat: *always,
+                    converts_to: conv.as_deref().and_then(|n| t.by_name(n)).map(|i| i.id),
+                    effects: vec![],
+                    remove_effects: vec![],
+                },
+            );
+        }
         let milk = t.by_name("minecraft:milk_bucket").map(|i| i.id);
         let bucket = t.by_name("minecraft:bucket").map(|i| i.id);
         Foods { by_id, milk, bucket }

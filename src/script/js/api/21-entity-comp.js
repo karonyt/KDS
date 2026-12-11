@@ -242,7 +242,8 @@
         static get componentId() { return "minecraft:movement"; }
         _v() {
             const c = compsOf(this._e)["minecraft:movement"]; const d = num(c, this._e._f(F.speed));
-            const s = this._e.typeId === "minecraft:player" ? (this._e._mv ?? -1) : this._e._f(F.speedset);
+            // プレイヤーは今の値（書き換えた値か、0.1 × 移動速度上昇・低下）。効果が付く／外れると書き換えた値は消える（BDS）
+            const s = this._e._f(F.speedset);
             const v = s < 0 ? d : s;
             return [Math.fround(v), Math.fround(d), MOVE_MAX, 0];
         }

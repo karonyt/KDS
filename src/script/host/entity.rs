@@ -436,10 +436,8 @@ fn flag(w: &W, rid: u64, code: u32) -> f64 {
         12 => bd.max_health() as f64,
         13 => bd.level().0 as f64,
         14 => bd.xp_total as f64,
-        15 => {
-            let (l, p) = bd.level();
-            (crate::game::xp::for_level(l) as f32 * p).floor() as f64
-        }
+        // 今のレベルで得た分（合計 − そのレベルまでの分。割合から戻すと大きいレベルで 1 ずれた）
+        15 => (bd.xp_total - crate::game::xp::for_levels(bd.level().0)).max(0) as f64,
         16 => crate::game::xp::for_level(bd.level().0) as f64,
         17 => bd.food as f64,
         18 => s.dim as f64,
@@ -453,7 +451,8 @@ fn flag(w: &W, rid: u64, code: u32) -> f64 {
         44 => b(s.input_flags & (1u128 << crate::proto::packets::input::JUMP_DOWN) != 0),
         45 => b(s.input_flags & (1u128 << crate::proto::packets::input::SNEAK_DOWN) != 0),
         46 => s.input_mode as f64,
-        43 => -1.0,
+        // 今の速さ（minecraft:movement の currentValue。書き換えた値か、0.1 × 効果）
+        43 => bd.effects.movement() as f64,
         30 => s.client.device_os as f64,
         31 => s.input_locks as f64,
         38 => bd.fire_ticks.max(0) as f64,
@@ -510,7 +509,9 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
         Function::new(ctx.clone(), |rid: f64| -> String {
             with_w(|w| {
                 let r = rid as u64;
-                let list = if let Some(m) = w.ents.mobs.list.get(&r) { m.effects.list.clone() } else { sess_by_rid(w, r).map(|(_, s)| s.body.effects.list.clone()).unwrap_or_default() };
+                let mut list = if let Some(m) = w.ents.mobs.list.get(&r) { m.effects.list.clone() } else { sess_by_rid(w, r).map(|(_, s)| s.body.effects.list.clone()).unwrap_or_default() };
+                // BDS は効果の番号の順（付けた順ではない。12/11 BDS 1.26.70.3: 採掘速度上昇 → 移動速度上昇 の順で付けても 移動速度上昇 が先）
+                list.sort_by_key(|e| e.id);
                 let v: Vec<serde_json::Value> = list.iter().map(|e| serde_json::json!([crate::script::events::effect_name(e.id), e.amplifier, e.ticks])).collect();
                 serde_json::Value::Array(v).to_string()
             })
@@ -806,6 +807,17 @@ fn set_field(w: &mut W, r: u64, field: &str, num: f64, text: String) -> bool {
                 true
             }
             // 速さ（minecraft:movement の setCurrentValue）。プレイヤーは値そのもの、モブは種類の速さに対する比で持つ（effects.move_base）
+            // 経験値（Player.resetLevel・addLevels・addExperience）
+            "xp_reset" | "xp_levels" | "xp_add" => {
+                let Some((c, _)) = sess_by_rid(w, r) else { return false };
+                let s = w.sessions.get_mut(&c).unwrap();
+                match field {
+                    "xp_reset" => s.script_reset_level(),
+                    "xp_levels" => s.script_add_levels(num as i32),
+                    _ => s.script_add_experience(num as i32),
+                }
+                true
+            }
             "movement" => {
                 let v = (num as f32).max(0.0);
                 if let Some(m) = w.ents.mobs.list.get_mut(&r) {
@@ -815,7 +827,7 @@ fn set_field(w: &mut W, r: u64, field: &str, num: f64, text: String) -> bool {
                 }
                 let Some((c, _)) = sess_by_rid(w, r) else { return false };
                 let s = w.sessions.get_mut(&c).unwrap();
-                s.body.effects.move_base = Some(v);
+                s.body.effects.move_set = Some(v);
                 let p = crate::game::survival::all_attributes(s);
                 s.queue(p);
                 true

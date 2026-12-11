@@ -176,6 +176,9 @@ pub struct Tables {
     item_blocks: HashMap<(i16, u32), u32>,
     /// 作業台として開く独自ブロック（名前）
     pub workbenches: std::collections::HashSet<String>,
+    /// アドオンの食べ物（minecraft:food）: 番号 → (満腹度, 隠し満腹度の倍率, いつでも食べられる, 食べたあとに残る物, 食べる tick)。
+    /// food.rs の Foods::load が食べ物の表へ足す（12/11 まで読み捨てていて、アドオンの料理を食べてもサーバー側の満腹度が増えなかった）
+    pub addon_foods: HashMap<i16, (i32, f32, bool, Option<String>, u32)>,
     /// 醸造のレシピ（CraftingData の potion: 入れる瓶の番号・meta、材料の番号・meta → できる瓶の番号・meta）
     pub brewing: Vec<Brew>,
     /// 瓶の種類を変える醸造（potion_container: 瓶の番号・材料の番号 → できる瓶の番号。meta はそのまま）
@@ -257,11 +260,13 @@ impl Tables {
                     "minecraft:trident" => 251,
                     "minecraft:mace" => 501,
                     // 槍（1.26.x）: 同じ素材の剣と同じ（測っていない。素材の表から）
-                    "minecraft:wooden_spear" => 59,
+                    // （12/11 BDS 1.26.70.3 のスクリプトの maxDurability: 木 60・石 130・銅 190・鉄 250・金 30・ダイヤ 1560・ネザライト 2030。
+                    //   ここの数は「減りがこの数になったら壊れる」なので +1。金は 32 だったので、減り 31 の槍を BDS の鯖へ持っていくと読み込めなかった）
+                    "minecraft:wooden_spear" => 61,
                     "minecraft:stone_spear" => 131,
-                    "minecraft:copper_spear" => 190,
-                    "minecraft:iron_spear" => 250,
-                    "minecraft:golden_spear" => 32,
+                    "minecraft:copper_spear" => 191,
+                    "minecraft:iron_spear" => 251,
+                    "minecraft:golden_spear" => 31,
                     "minecraft:diamond_spear" => 1561,
                     "minecraft:netherite_spear" => 2031,
                     "minecraft:shield" => 337,
@@ -285,8 +290,9 @@ impl Tables {
                     "minecraft:netherite_spear" => 5,
                     _ => 0,
                 }) as i32,
-                armour: d.and_then(|d| d["armour"].as_str().map(|s| s.to_string())),
-                defence: d.and_then(|d| d["defence"].as_f64()).unwrap_or(0.0) as f32,
+                // カメの甲羅は dragonfly の表に防具として無い（頭・防御 2。スクリプトの setEquipment(Head) が入らず、エンチャントも付かなかった）
+                armour: d.and_then(|d| d["armour"].as_str().map(|s| s.to_string())).or_else(|| (e.name == "minecraft:turtle_helmet").then(|| "head".to_string())),
+                defence: d.and_then(|d| d["defence"].as_f64()).unwrap_or(if e.name == "minecraft:turtle_helmet" { 2.0 } else { 0.0 }) as f32,
             };
             // 耐久のある物は重ならない（トライデント・メイス・槍などは表に無く、64 まで重なっていた）
             let mut info = info;
@@ -393,7 +399,7 @@ impl Tables {
             };
             drop_fix.insert(crate::data::network_block_hash(name, &states), fix);
         }
-        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, recipes: HashMap::new(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
+        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, recipes: HashMap::new(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), addon_foods: HashMap::new(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
         t.load_recipes(&v.recipes, remap);
         t.load_creative(creative);
         for c in t.creative.values() {

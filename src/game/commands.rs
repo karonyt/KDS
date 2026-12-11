@@ -2091,6 +2091,12 @@ fn make_stack(w: &W, name: &str, count: u8, data: u32, comps: Option<&str>) -> R
             block_rid = b.network_hash;
         }
     }
+    // 耐久のある物のデータ値は「減り」（BDS 1.26.70.3: give … diamond_pickaxe 1 100 → スクリプトの durability.damage が 100。
+    // 前は meta に入れたままで、減っていない物を渡していた）
+    if info.durability > 0 && data > 0 {
+        nbt.insert("Damage", crate::proto::nbt::Value::Int(data as i32));
+        data = 0;
+    }
     Ok(Stack { id: info.id, meta: data, count, block_rid, nbt: (!nbt.0.is_empty()).then_some(nbt), stack_id: 0 })
 }
 

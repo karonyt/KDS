@@ -2,6 +2,7 @@
 pub mod anticheat;
 pub mod auth;
 pub mod net_guard;
+pub mod bds_items;
 pub mod beacon;
 pub mod perf;
 pub mod blocks;

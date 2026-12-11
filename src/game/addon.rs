@@ -547,6 +547,9 @@ impl Addons {
                     t.add_item_block(id, 0, d.network_hash);
                 }
             }
+            if let (Some(f), Some(id)) = (&p.food, t.by_name(name).map(|i| i.id)) {
+                t.addon_foods.insert(id, (f.0, f.1, f.2, f.3.clone(), p.x.use_ticks.unwrap_or(32)));
+            }
             if let Some(info) = t.by_name_mut(name) {
                 info.max_count = p.max_count.max(1);
                 info.durability = p.durability;

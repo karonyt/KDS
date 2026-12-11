@@ -211,6 +211,7 @@ pub fn convert(j: &J) -> (Compound, Props) {
                 out.insert(k, val(Value::Short(damage as i16)));
             }
             "minecraft:display_name" => {
+                p.x.display_name = one(v).as_str().map(String::from);
                 out.insert(k, val(s(one(v).as_str().unwrap_or(""))));
             }
             "minecraft:rarity" => {
