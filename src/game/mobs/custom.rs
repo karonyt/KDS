@@ -799,6 +799,7 @@ pub fn build(e: &EntityDef, idx: u32, groups: &[u16]) -> MobDef {
         melee_speed: c.melee.as_ref().map(|m| m.speed).unwrap_or(1.0),
         ranged: c.ranged.map(|(lo, hi, r)| (c.shooter.clone().unwrap_or_else(|| "minecraft:arrow".into()), lo, hi, r)),
         explode: c.explode,
+        inventory: c.inventory.clone(),
         swell: (2.5, 6.0),
         teleport: false,
         angry_speed: c.movement.unwrap_or(0.0),

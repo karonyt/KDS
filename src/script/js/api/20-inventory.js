@@ -131,13 +131,15 @@
         constructor(e) { super(e, "minecraft:inventory"); }
         static get componentId() { return "minecraft:inventory"; }
         get _p() { return this._e.typeId === "minecraft:player"; }
+        // 独自エンティティはパックの minecraft:inventory の値（BDS 1.26.70.3 と同じ）
+        get _m() { if (this._p) return null; const j = N.ent_inv_meta(this._e._id); return j === null || j === undefined ? null : (typeof j === "string" ? JSON.parse(j) : j); }
         get container() { return new Container(this._p ? 0 : 7, this._e._id); }
         get inventorySize() { return this._p ? 36 : this.container.size; }
-        get additionalSlotsPerStrength() { return 0; }
-        get canBeSiphonedFrom() { return !this._p; }
-        get containerType() { const t = this._e.typeId.replace(/^minecraft:/, ""); return this._p ? "inventory" : ({ chest_minecart: "minecart_chest", hopper_minecart: "minecart_hopper" })[t] ?? (/horse|donkey|mule|llama/.test(t) ? "horse" : t); }
-        get private() { return false; }
-        get restrictToOwner() { return this._p; }
+        get additionalSlotsPerStrength() { return this._m?.[5] ?? 0; }
+        get canBeSiphonedFrom() { const m = this._m; return m ? m[2] : !this._p; }
+        get containerType() { const m = this._m; if (m) return m[1]; const t = this._e.typeId.replace(/^minecraft:/, ""); return this._p ? "inventory" : ({ chest_minecart: "minecart_chest", hopper_minecart: "minecart_hopper" })[t] ?? (/horse|donkey|mule|llama/.test(t) ? "horse" : t); }
+        get private() { return this._m?.[3] ?? false; }
+        get restrictToOwner() { const m = this._m; return m ? m[4] : this._p; }
     }
     // 属性の部品（体力・速さ・満腹度など）。子は _v() で [今, 既定, 最大, 最小] を返す
     class EntityAttributeComponent extends EntityComponent {

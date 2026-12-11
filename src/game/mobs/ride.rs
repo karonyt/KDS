@@ -106,7 +106,8 @@ pub fn inventory_size(m: &Mob) -> Option<usize> {
         "minecraft:hopper_minecart" => Some(5),
         "minecraft:horse" | "minecraft:skeleton_horse" | "minecraft:zombie_horse" => Some(2),
         "minecraft:donkey" | "minecraft:mule" | "minecraft:llama" | "minecraft:trader_llama" => Some(if m.chested { 16 } else { 1 }),
-        _ => None,
+        // 独自エンティティの minecraft:inventory（MakeCountry の工業機械のコアなど。中身は inv に持ち、スクリプトから読み書きする）
+        _ => m.def().inventory.as_ref().map(|i| i.0),
     }
 }
 
