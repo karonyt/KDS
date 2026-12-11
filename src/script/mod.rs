@@ -63,6 +63,7 @@ const JS_PARTS: &[(&str, &str)] = &[
     ("60-world.js", include_str!("js/api/60-world.js")),
     ("61-system.js", include_str!("js/api/61-system.js")),
     ("62-world-cd.js", include_str!("js/api/62-world-cd.js")),
+    ("62-blockcomp-data.js", include_str!("js/api/62-blockcomp-data.js")),
     ("63-item-more.js", include_str!("js/api/63-item-more.js")),
     ("63-world1.js", include_str!("js/api/63-world1.js")),
     ("64-clock.js", include_str!("js/api/64-clock.js")),

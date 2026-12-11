@@ -52,6 +52,22 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     // ブロックの動的プロパティ（block_dyp.rs）。
     // bdp_cap(名前): その種類に dynamic_properties があるか（block_entity に dynamic_properties: true）
     o.set("bdp_cap", Function::new(ctx.clone(), |name: String| crate::game::addon_blocks::has_dynamic_properties(&name))?)?;
+    // bcomp_addon(名前): 独自ブロックの [movable の種類, 地図の色 [r, g, b] or null]（パックの minecraft:movable・minecraft:map_color）
+    o.set(
+        "bcomp_addon",
+        Function::new(ctx.clone(), |name: String| -> Vec<Option<Vec<u8>>> {
+            use crate::game::bp::block::Movement as Mv;
+            let x = crate::game::bp::block::get(&name);
+            let mv = match x.and_then(|x| x.movement) {
+                Some(Mv::Immovable) => "Immovable",
+                Some(Mv::Popped) => "Popped",
+                Some(Mv::Push) => "Push",
+                None => "PushPull",
+            };
+            // [movable の種類の文字（UTF-8 のバイト）, 地図の色]
+            vec![Some(mv.as_bytes().to_vec()), x.and_then(|x| x.map_color).map(|c| c.to_vec())]
+        })?,
+    )?;
     // bdp_check(次元, x, y, z, 今の種類): 値を置いた後で違う種類になっていたら、このパックの分を捨てて false
     let u = uuid.clone();
     o.set(

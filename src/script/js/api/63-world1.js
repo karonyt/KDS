@@ -178,28 +178,71 @@
                 return undefined;
             }
         }
-        const IMMOVABLE = /^minecraft:(obsidian|crying_obsidian|bedrock|barrier|end_portal_frame|end_portal|end_gateway|portal|reinforced_deepslate|command_block|chain_command_block|repeating_command_block|structure_block|jigsaw|enchanting_table|ender_chest|respawn_anchor|beacon|spawner|lodestone)$/;
-        const POPPED = /(torch|_button|lever|_carpet|_sapling|flower|tulip|dandelion|poppy|_pressure_plate|redstone_wire|repeater|comparator|_door|_bed|cake|vine|ladder|lantern|sign|_banner|_head|_skull|pumpkin|melon|dragon_egg|flower_pot|scaffolding|cobweb|short_grass|tall_grass|fern|bush|snow_layer)/;
+        // climbable・instrument_sound・map_color・movable・precipitation_interactions・vibration_properties（BDS 1.26.70.3 は全ブロックに付く）。
+        // バニラは BDS で測った表（62-blockcomp-data.js）。独自ブロックは BDS の決まり: 登れない・振動 false・雨と雪は [true, false, true]・
+        // movable はパックの minecraft:movable（無ければ PushPull）・地図の色はパックの minecraft:map_color（無ければ透明な黒）。
+        const RGBA0 = Object.freeze({ red: 0, green: 0, blue: 0, alpha: 0 });
+        const ADDON_COMP = new Map();
+        const compOf = (id) => {
+            const v = bcompOf(id);
+            if (v) return v;
+            let a = ADDON_COMP.get(id);
+            if (!a) {
+                const [mvb, c] = N.bcomp_addon(id);
+                const mv = String.fromCharCode(...mvb);
+                const col = c ? [c[0] / 255, c[1] / 255, c[2] / 255, 1] : [0, 0, 0, 0];
+                a = [[false, false], [col, col, "None"], [false, false], [true, false, true], [mv, "None"]];
+                ADDON_COMP.set(id, a);
+            }
+            return a;
+        };
+        const rgbaOf = (a) => ({ red: a[0], green: a[1], blue: a[2], alpha: a[3] });
         class BlockMovableComponent extends BlockComponent {
             constructor(b) { super(b, "minecraft:movable"); }
             static get componentId() { return "minecraft:movable"; }
-            get movementType() { const n = this._b.typeId; return IMMOVABLE.test(n) ? "Immovable" : POPPED.test(n) ? "Popped" : "PushPull"; }
-            get stickyType() { const n = this._b.typeId; return n === "minecraft:slime" || n === "minecraft:honey_block" ? "Same" : "None"; }
+            get movementType() { return compOf(this._b.typeId)[4][0]; }
+            get stickyType() { return compOf(this._b.typeId)[4][1]; }
         }
         class BlockPrecipitationInteractionsComponent extends BlockComponent {
             constructor(b) { super(b, "minecraft:precipitation_interactions"); }
             static get componentId() { return "minecraft:precipitation_interactions"; }
-            accumulatesSnow() { const p = this._b.permutation; return p._d[2] && !p._d[4]; }
-            isSnowLoggable() { return /(short_grass|fern|_flower|tulip|dandelion|poppy|_sapling|dead_bush)/.test(this._b.typeId); }
-            obstructsRain() { const p = this._b.permutation; return !p._d[3] && infoOf(p)[3] > 0; }
+            accumulatesSnow() { return compOf(this._b.typeId)[3][0]; }
+            isSnowLoggable() { return compOf(this._b.typeId)[3][1]; }
+            obstructsRain() { return compOf(this._b.typeId)[3][2]; }
         }
-        const FOLIAGE = /(leaves|^minecraft:vine$)/, GRASS = /(grass|fern|sugar_cane)/;
         class BlockMapColorComponent extends BlockComponent {
             constructor(b) { super(b, "minecraft:map_color"); }
             static get componentId() { return "minecraft:map_color"; }
-            get color() { return this._b.getMapColor(); }
-            get tintedColor() { return this._b.getMapColor(); }
-            get tintMethod() { const n = this._b.typeId; return n === "minecraft:water" ? "Water" : FOLIAGE.test(n) ? (n.includes("birch") ? "BirchFoliage" : n.includes("spruce") ? "EvergreenFoliage" : "DefaultFoliage") : GRASS.test(n) ? "Grass" : "None"; }
+            get color() { return rgbaOf(compOf(this._b.typeId)[1][0]); }
+            get tintedColor() { return rgbaOf(compOf(this._b.typeId)[1][1]); }
+            get tintMethod() { return compOf(this._b.typeId)[1][2]; }
+        }
+        class BlockClimbablePropertiesComponent extends BlockComponent {
+            constructor(b) { super(b, "minecraft:climbable"); }
+            static get componentId() { return "minecraft:climbable"; }
+            get canClimb() { return compOf(this._b.typeId)[0][0]; }
+            get canHoldPositionWhileSneaking() { return compOf(this._b.typeId)[0][1]; }
+        }
+        class BlockVibrationPropertiesComponent extends BlockComponent {
+            constructor(b) { super(b, "minecraft:vibration_properties"); }
+            static get componentId() { return "minecraft:vibration_properties"; }
+            getCanDampenVibrations() { return compOf(this._b.typeId)[2][0]; }
+            getCanOccludeVibrations() { return compOf(this._b.typeId)[2][1]; }
+        }
+        // getInstrumentName(face): 面は Direction（BDS は数も受け取る）。頭の 6 種だけ鳴き声、ほかは note.none
+        const DIRS = ["Down", "Up", "North", "South", "West", "East"];
+        class BlockInstrumentComponent extends BlockComponent {
+            constructor(b) { super(b, "minecraft:instrument_sound"); }
+            static get componentId() { return "minecraft:instrument_sound"; }
+            getInstrumentName(face) {
+                if (arguments.length < 1) throw new TypeError("Incorrect number of arguments to function. Expected 1, received 0");
+                if (typeof face === "number" ? !(face >= 0 && face < 6) : !DIRS.includes(face)) {
+                    if (typeof face === "object") throw new TypeError("Invalid type passed to argument [0]. Expected type: Direction");
+                    throw new TypeError("Native type conversion failed.\nFunction argument [0] ('face') in function 'BlockInstrumentComponent::getInstrumentName' expected type: Direction");
+                }
+                return BCOMP_INSTR[this._b.typeId] ?? "note.none";
+            }
+            playInstrumentSound() {}
         }
         // ---- ブロックの動的プロパティ（minecraft:dynamic_properties。Rust は script/block_dyp.rs）----
         // BDS 1.26.70.3 で測った決まり（tools/use-cmp/blockdyp）: block_entity に dynamic_properties: true を書いた独自ブロックだけ。
@@ -256,15 +299,20 @@
             }
         }
         const PISTON = /^minecraft:(sticky_)?piston$/;
+        // BDS 1.26.70.3 で redstone_producer が付くもの（tools/use-cmp/blockcomp で全ブロックを測った。トーチ・ワイヤー・リピーター・コンパレーター・オブザーバー・的には付かない）
+        const PRODUCER = /^minecraft:(.*_button|.*_pressure_plate|lever|detector_rail|daylight_detector(_inverted)?|(waxed_)?((exposed|weathered|oxidized)_)?lightning_rod|(calibrated_)?sculk_sensor|jukebox|lectern|redstone_block|trapped_chest|tripwire_hook)$/;
         const COMP = {
             "minecraft:dynamic_properties": (b) => (N.bdp_cap(b.typeId) ? new BlockDynamicPropertiesComponent(b) : undefined),
             "minecraft:piston": (b) => (PISTON.test(b.typeId) ? new BlockPistonComponent(b) : undefined),
             "minecraft:record_player": (b) => (b.typeId === "minecraft:jukebox" ? new BlockRecordPlayerComponent(b) : undefined),
             "minecraft:fluid_container": (b) => (/cauldron$/.test(b.typeId) ? new BlockFluidContainerComponent(b) : undefined),
-            "minecraft:redstone_producer": (b) => (powerOf(b.permutation) !== undefined ? new BlockRedstoneProducerComponent(b) : undefined),
+            "minecraft:redstone_producer": (b) => (PRODUCER.test(b.typeId) ? new BlockRedstoneProducerComponent(b) : undefined),
             "minecraft:movable": (b) => new BlockMovableComponent(b),
             "minecraft:precipitation_interactions": (b) => new BlockPrecipitationInteractionsComponent(b),
-            "minecraft:map_color": (b) => (infoOf(b.permutation)[5] >= 0 ? new BlockMapColorComponent(b) : undefined),
+            "minecraft:map_color": (b) => new BlockMapColorComponent(b),
+            "minecraft:climbable": (b) => new BlockClimbablePropertiesComponent(b),
+            "minecraft:vibration_properties": (b) => new BlockVibrationPropertiesComponent(b),
+            "minecraft:instrument_sound": (b) => new BlockInstrumentComponent(b),
         };
         {
             const get0 = Block.prototype.getComponent;
@@ -286,7 +334,7 @@
             });
         }
         class FluidContainer { static get maxFillLevel() { return 6; } static get minFillLevel() { return 0; } }
-        exportApi(S, { BlockDynamicPropertiesComponent, BlockPistonComponent, BlockRecordPlayerComponent, BlockFluidContainerComponent, BlockRedstoneProducerComponent, BlockMovableComponent, BlockPrecipitationInteractionsComponent, BlockMapColorComponent, FluidContainer });
+        exportApi(S, { BlockClimbablePropertiesComponent, BlockVibrationPropertiesComponent, BlockInstrumentComponent, BlockDynamicPropertiesComponent, BlockPistonComponent, BlockRecordPlayerComponent, BlockFluidContainerComponent, BlockRedstoneProducerComponent, BlockMovableComponent, BlockPrecipitationInteractionsComponent, BlockMapColorComponent, FluidContainer });
 
         // ---- 独自コンポーネント（host の blockcomp と 99-world1-ev.js。ここは Block から見えるものだけ） ----
         class CustomComponentParameters { constructor(p) { Object.defineProperty(this, "_p", { value: p }); } get params() { return this._p; } }
@@ -300,7 +348,8 @@
             const hit = ccOf(b.permutation).find(([k]) => k === n);
             return hit ? new BlockCustomComponentInstance(b, hit[0], hit[1]) : null;
         }
-        function blockCustomComponents(b) { return ccOf(b.permutation).map(([k, v]) => new BlockCustomComponentInstance(b, k, v)); }
+        // パックの minecraft: の部品（redstone_consumer など）は、BDS 1.26.70.3 の getComponents に出ない
+        function blockCustomComponents(b) { return ccOf(b.permutation).filter(([k]) => !k.startsWith("minecraft:")).map(([k, v]) => new BlockCustomComponentInstance(b, k, v)); }
         exportApi(S, { CustomComponentParameters, BlockCustomComponentInstance });
 
         // ---- 独自ブロックのコンポーネントの登録（system.beforeEvents.startup の blockComponentRegistry） ----
