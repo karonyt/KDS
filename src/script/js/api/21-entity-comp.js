@@ -17,7 +17,7 @@
         for (const _ in d.g) { any = true; break; }
         if (!any) return d.c;
         const gk = NR.egroups(ent._r()) || vanillaGroups(ent, d);
-        if (!gk) return d.c;
+        if (!gk || gk === "\u0001") return d.c;
         const mm = (d._m ??= new Map());
         let m = mm.get(gk);
         if (!m) { m = { ...d.c }; for (const g of gk.split("\n")) if (d.g[g]) Object.assign(m, d.g[g]); mm.set(gk, m); }
@@ -384,7 +384,7 @@
         set(v) { this._e._need(); (this._e._proj ??= {})[n] = v; },
         configurable: true,
     });
-    const PROJ_TYPES = /arrow|trident|snowball|egg|ender_pearl|fireball|potion|wind_charge|fishing_hook|llama_spit|shulker_bullet|xp_bottle|wither_skull|dragon_fireball|thrown/;
+    const PROJ_TYPES = /arrow|trident|snowball|ice_ball|egg|ender_pearl|fireball|potion|wind_charge|fishing_hook|llama_spit|shulker_bullet|xp_bottle|wither_skull|dragon_fireball|thrown/;
 
     // ---- getComponent の表: 名前 → (ent, 今の部品, プレイヤーか) → 部品か undefined ----
     const has = (ent, c, id) => own(c, id);
@@ -424,7 +424,8 @@
         "minecraft:is_chested": flagOr(F.chested), "minecraft:is_illager_captain": flagOr(F.captain), "minecraft:is_ignited": flagOr(F.ignited),
         "minecraft:can_fly": (e, c, id, isP) => (isP ? e._b(F.fly) : own(c, id)),
         "minecraft:fire_immune": (e, c, id, isP) => own(c, id),
-        "minecraft:variant": (e, c, id, isP) => !isP && (own(c, id) || e._f(F.variant) !== 0),
+        // 定義（components/component_groups）があるものは、今の部品にあるときだけ（BDS 1.26.70: 色のグループを入れていない knw:pet_cat などは無い。12/12）
+        "minecraft:variant": (e, c, id, isP) => !isP && (own(c, id) || (!compDef(e.typeId) && e._f(F.variant) !== 0)),
         "minecraft:mark_variant": (e, c, id, isP) => !isP && (own(c, id) || e._f(F.mark) !== 0),
         "minecraft:color": (e, c, id, isP) => !isP && (own(c, id) || e._f(F.color) !== 0),
     };
