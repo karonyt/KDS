@@ -347,7 +347,7 @@
     }
     class EntityTypeFamilyComponent extends EComp {
         static get componentId() { return "minecraft:type_family"; }
-        getTypeFamilies() { return JSON.parse(N.einfo(this._e._r(), "families") || "[]"); }
+        getTypeFamilies() { const fx = FIXED_ENT_COMPS[this._e.typeId]; if (fx) return fx[1].slice(); return JSON.parse(N.einfo(this._e._r(), "families") || "[]"); }
         hasTypeFamily(f) { return this.getTypeFamilies().includes(String(f)); }
     }
     class EntityItemComponent extends EComp {
@@ -409,7 +409,7 @@
         "minecraft:tameable": (e, c, id) => (own(c, id) ? new EntityTameableComponent(e, id) : undefined),
         "minecraft:tamemount": (e, c, id) => (own(c, id) ? new EntityTameMountComponent(e, id) : undefined),
         // 家族の無いもの（エンダークリスタルなど）には部品が無い（BDS 1.26.70.3）
-        "minecraft:type_family": (e, c, id) => (JSON.parse(N.einfo(e._r(), "families") || "[]").length ? new EntityTypeFamilyComponent(e, id) : undefined),
+        "minecraft:type_family": (e, c, id) => (FIXED_ENT_COMPS[e.typeId]?.[1].length || JSON.parse(N.einfo(e._r(), "families") || "[]").length ? new EntityTypeFamilyComponent(e, id) : undefined),
         "minecraft:item": (e, c, id) => (e.typeId === "minecraft:item" ? new EntityItemComponent(e, id) : undefined),
         "minecraft:onfire": (e, c, id) => (e._b(F.fire) ? new EntityOnFireComponent(e, id) : undefined),
         "minecraft:projectile": (e, c, id) => (own(c, id) || PROJ_TYPES.test(e.typeId) ? new EntityProjectileComponent(e, id) : undefined),
@@ -435,8 +435,12 @@
     for (const id of ["minecraft:can_fly", "minecraft:fire_immune"]) { const f = ENT_COMP[id]; const C = MARKS[id]; ENT_COMP[id] = (e, c, i, isP) => (f(e, c, i, isP) ? new C(e, i) : undefined); }
 
     // Entity.getComponent の本体（持ち物・装備・カーソルは 20-inventory.js の component）
+    // BDS 1.26.70 で投げ物・TNT などが持つ部品と家族（資源4 で spawnEntity して測った 12/12）。ここにある種類は、この部品だけを返す
+    const FIXED_ENT_COMPS = {"minecraft:arrow":[["minecraft:projectile","minecraft:type_family"],["arrow","projectile"]],"minecraft:egg":[["minecraft:projectile","minecraft:type_family"],["egg","projectile"]],"minecraft:fireworks_rocket":[["minecraft:type_family"],["fireworks_rocket","projectile"]],"minecraft:ice_ball":[["minecraft:projectile","minecraft:type_family"],["ice_ball","projectile"]],"minecraft:snowball":[["minecraft:projectile","minecraft:type_family"],["projectile","snowball"]],"minecraft:splash_potion":[["minecraft:projectile","minecraft:type_family"],["projectile","splash_potion"]],"minecraft:tnt":[["minecraft:type_family"],["inanimate","tnt"]],"minecraft:wind_charge_projectile":[["minecraft:projectile","minecraft:type_family"],["projectile","wind_charge","wind_charge_projectile"]],"minecraft:xp_bottle":[["minecraft:projectile","minecraft:type_family"],["projectile","xp_bottle"]]};
     function entComponent(ent, name, quiet) {
         const n = name.includes(":") ? name : "minecraft:" + name;
+        const fx = FIXED_ENT_COMPS[ent.typeId];
+        if (fx && !fx[0].includes(n)) return undefined;
         const mk = ENT_COMP[n];
         if (!mk) {
             if (n === "minecraft:inventory" || n === "minecraft:equippable" || n === "minecraft:cursor_inventory") {

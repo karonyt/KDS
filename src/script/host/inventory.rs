@@ -579,7 +579,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
         Function::new(ctx.clone(), |c: Ctx<'js>, owner: String| -> Result<Value<'js>> {
             let j = with_w(|w| match target(w, &owner)? {
                 Ent::Mob(r) => {
-                    let (n, t, s, p, ro, a) = w.ents.mobs.list.get(&r)?.def().inventory.clone()?;
+                    let (n, t, s, p, ro, a) = crate::game::mobs::ride::script_inventory_meta(w.ents.mobs.list.get(&r)?)?;
                     Some(serde_json::json!([n, t, s, p, ro, a]).to_string())
                 }
                 _ => None,
