@@ -1124,6 +1124,10 @@ impl MobTables {
                 if count <= 0 {
                     return;
                 }
+                // 空気は物にならない（BDS 1.26.70.3 は何も落とさない。12/12 アドオンの「10 回に 1 回だけ出る」表の外れの欄で確かめた）
+                if name == "minecraft:air" {
+                    return;
+                }
                 let Some(info) = t.by_name(&name) else { return };
                 let max = info.max_count.max(1) as i32;
                 let block_rid = t.item_block(&name, meta);

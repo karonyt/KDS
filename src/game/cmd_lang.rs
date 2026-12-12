@@ -42,10 +42,8 @@ pub fn resolve_entity_keys(s: &str) -> String {
                 let key = &tail[..j + 5];
                 match en(key) {
                     Some(v) if !key[7..j].contains([' ', ',']) => out.push_str(v),
-                    _ => {
-                        out.push('%');
-                        out.push_str(key);
-                    }
+                    // 英語の無いもの（アドオンのモブなど）: BDS 1.26.70.3 は % を外したキーのまま返す（12/12 kill・damage で確かめた）
+                    _ => out.push_str(key),
                 }
                 rest = &tail[j + 5..];
             }
