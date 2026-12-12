@@ -25,6 +25,18 @@ pub struct Rocket {
     viewers: HashSet<ConnId>,
 }
 
+impl Rocket {
+    /// スクリプトの Entity から見たようす（花火は今は上の世界だけで飛ぶ）
+    pub fn view(&self) -> super::arrows::ProjView {
+        super::arrows::ProjView { pos: self.pos, vel: self.vel, dim: 0, ty: "minecraft:fireworks_rocket", owner_conn: self.owner, owner_mob: None }
+    }
+    /// 消す（kill・remove）: 次の tick に星なしで終わる（傷も音もない）
+    pub fn discard(&mut self) {
+        self.tag = None;
+        self.life = self.age;
+    }
+}
+
 fn explosions(tag: &Option<Compound>) -> usize {
     match tag.as_ref().and_then(|t| t.compound("Fireworks")).and_then(|f| f.get("Explosions")) {
         Some(Value::List(_, l)) => l.len(),

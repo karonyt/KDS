@@ -1176,6 +1176,10 @@ impl Mobs {
         if let Some(t) = self.tnt.get(&r).filter(|t| !t.gone) {
             return Some(ProjView { pos: t.pos, vel: t.vel, dim: t.dim, ty: "minecraft:tnt", owner_conn: None, owner_mob: None });
         }
+        // 花火のロケットも @e・getEntities・spawnEntity の返り値に入る
+        if let Some(k) = self.rockets.get(&r) {
+            return Some(k.view());
+        }
         None
     }
 
@@ -1185,6 +1189,7 @@ impl Mobs {
         v.extend(self.thrown.keys().copied());
         v.extend(self.hooks.keys().copied());
         v.extend(self.tnt.values().filter(|t| !t.gone).map(|t| t.rid));
+        v.extend(self.rockets.keys().copied());
         v
     }
 
@@ -1200,6 +1205,10 @@ impl Mobs {
         }
         if let Some(t) = self.tnt.get_mut(&r) {
             t.gone = true;
+            return true;
+        }
+        if let Some(k) = self.rockets.get_mut(&r) {
+            k.discard();
             return true;
         }
         false

@@ -10,7 +10,7 @@
 - サバイバル・満腹で 1 回だけ使う。食べ物は食べ始めない（いつでも食べられる物だけ始まる）。食べ終わり・弓を放つなどは `hold` の件で見る。
 - 件ごとに持つ場所を 2 と 3 で入れ替える（!air は同じ場所を続けて使うとき持ち替えを送らないため）。エンダーパールで飛ぶので毎回 tp で戻す。
 """
-import sys
+import os, sys
 
 X = 6100
 
@@ -26,10 +26,18 @@ def names(path, start, count):
         except ValueError:
             continue
         s = p[1].replace("minecraft:", "")
+        # AIR_ADDON=n: アドオンのアイテム（名前空間つき）だけを n 個おきに
+        if os.environ.get("AIR_ADDON"):
+            if n >= 256 and ":" in s:
+                out.append(s)
+            continue
         if n < 256 or ":" in s or s.endswith("command_block_minecart"):
             continue
         out.append(s)
-    return sorted(set(out))[start:start + count]
+    out = sorted(set(out))
+    if os.environ.get("AIR_ADDON"):
+        out = out[::int(os.environ["AIR_ADDON"])]
+    return out[start:start + count]
 
 
 def head(kind):
