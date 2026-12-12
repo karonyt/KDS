@@ -378,8 +378,17 @@ pub fn read_sub_chunk_request(r: &mut Reader) -> Result<(i32, [i32; 3], Vec<[i8;
 }
 
 pub fn network_chunk_publisher_update(pos: [i32; 3], radius_blocks: u32) -> Vec<u8> {
+    network_chunk_publisher_update_saved(pos, radius_blocks, &[])
+}
+
+/// SavedChunks つき。BDS 1.26.66 は client-side-chunk-generation-enabled=true のとき、
+/// 送ったチャンクの位置（チャンク座標そのまま）をここに 1 回ずつ並べる。false のときは常に 0 個（12/12 撮って確かめた）。
+pub fn network_chunk_publisher_update_saved(pos: [i32; 3], radius_blocks: u32, saved: &[(i32, i32)]) -> Vec<u8> {
     packet(id::NETWORK_CHUNK_PUBLISHER_UPDATE, |w| {
-        w.block_pos(pos).varu32(radius_blocks).u32(0);
+        w.block_pos(pos).varu32(radius_blocks).u32(saved.len() as u32);
+        for (x, z) in saved {
+            w.vari32(*x).vari32(*z);
+        }
     })
 }
 
@@ -987,9 +996,22 @@ pub mod ability {
 
 /// UpdateAbilities（基本の層 1 つ）。protocol/ability.go
 pub fn update_abilities(unique_id: i64, values: u32, player_perm: u8, command_perm: u8) -> Vec<u8> {
+    update_abilities_spectator(unique_id, values, None, player_perm, command_perm)
+}
+
+/// スペクテイターの層（type 2）。BDS 1.26.70.3: 決める能力 0x20f3f（建てる〜殴る・無敵・飛ぶ・飛べる・すぐ建てる・すり抜け）、
+/// 値は 無敵・飛んでいる・すり抜け だけ（飛べる MAY_FLY は false なので、ジャンプ 2 回で飛ぶのをやめられない）
+pub const SPECTATOR_LAYER_ABILITIES: u32 = 0x20f3f;
+pub const SPECTATOR_LAYER_VALUES: u32 = ability::INVULNERABLE | ability::FLYING | ability::NO_CLIP;
+
+/// UpdateAbilities。spectator があればスペクテイターの層を基本の層の前に（BDS と同じ並び）
+pub fn update_abilities_spectator(unique_id: i64, values: u32, spectator: Option<u32>, player_perm: u8, command_perm: u8) -> Vec<u8> {
     packet(id4::UPDATE_ABILITIES, |w| {
         w.i64(unique_id).u8(player_perm).u8(command_perm);
-        w.varu32(1); // layers
+        w.varu32(1 + spectator.is_some() as u32); // layers
+        if let Some(v) = spectator {
+            w.u16(2).u32(SPECTATOR_LAYER_ABILITIES).u32(v).f32(0.0).f32(0.0).f32(0.0);
+        }
         w.u16(1).u32(ability::ALL).u32(values).f32(0.05).f32(1.0).f32(0.1); // base: fly 0.05, vertical 1.0, walk 0.1
     })
 }
@@ -1072,21 +1094,40 @@ pub struct PlayerMeta {
     pub bed: Option<[i32; 3]>,
     /// 凍え（0〜140。FreezingEffectStrength（120）= 凍え ÷ 140。画面の霜と震え）
     pub freeze: u8,
+    /// 体の高さ（BoundingBoxHeight 54）。立つ 1.8・しゃがむ 1.49・泳ぐ/這う 0.6（12/13 BDS 1.26.70.3 で撮った）
+    pub height: f32,
 }
+
+/// 立っているときの体の高さ
+pub const PLAYER_HEIGHT: f32 = 1.8;
 
 impl Default for PlayerMeta {
     fn default() -> Self {
-        Self { extra_flags: 0, breathing: true, air: 300, air_max: 300, effect_bits: 0, effect_colour: 0, effect_ambient: false, flags2: 0, ghost: false, seat: None, bed: None, freeze: 0 }
+        Self { extra_flags: 0, breathing: true, air: 300, air_max: 300, effect_bits: 0, effect_colour: 0, effect_ambient: false, flags2: 0, ghost: false, seat: None, bed: None, freeze: 0, height: PLAYER_HEIGHT }
     }
 }
 
+/// 全部の形（AddPlayer・入った直後）。BDS 1.26.70.3 は体の大きさを CollisionBox（130）= [0.6, 1.8, 0] で送り、
+/// 幅・高さ（53・54）は送らない（高さが既定と違うときだけ 54）。
 pub fn write_player_metadata_with(w: &mut Writer, name: Option<&str>, m: &PlayerMeta) {
-    // フラグ: 名札 14・常に名札 15・登れる 19・息をしている 35・重力 49
-    let body: i64 = if m.ghost { 0 } else { (1 << 48) | (1 << 49) };
+    write_player_metadata_inner(w, name, m, true, m.height != PLAYER_HEIGHT);
+}
+
+/// 変わったときの形。BDS は幅（53）も CollisionBox も送らず、高さ（54）は変わったときだけ送る。
+/// 送るたびに高さを入れると、クライアントは体を立った大きさに戻す（12/13 資源4: しゃがんで 1.5 マスに入れない・
+/// 這って 1 マスを通れない・扉に重なれず弾かれる）
+pub fn write_player_metadata_update(w: &mut Writer, m: &PlayerMeta, send_height: bool) {
+    write_player_metadata_inner(w, None, m, false, send_height);
+}
+
+fn write_player_metadata_inner(w: &mut Writer, name: Option<&str>, m: &PlayerMeta, full: bool, send_height: bool) {
+    // フラグ: 名札 14・常に名札 15・登れる 19・息をしている 35・当たり 48・重力 49
+    // スペクテイターは当たり（48）だけ外す。重力（49）は BDS 1.26.70.3 も残す
+    let body: i64 = if m.ghost { 1 << 49 } else { (1 << 48) | (1 << 49) };
     let riding: i64 = if m.seat.is_some() { 1 << 2 } else { 0 };
     let flags: i64 = (1 << 14) | (1 << 15) | (1 << 19) | (if m.breathing { 1 << 35 } else { 0 }) | body | m.extra_flags | riding;
     let lock = m.seat.and_then(|s| s.1);
-    let n = 11 + name.is_some() as u32 + (m.flags2 != 0) as u32 + m.seat.is_some() as u32 + 2 * lock.is_some() as u32;
+    let n = 10 + name.is_some() as u32 + m.seat.is_some() as u32 + 2 * lock.is_some() as u32 + full as u32 + send_height as u32;
     // 型は varu32 のあとに同じ値の u8（legacy）。キーは小さい順。
     let ty = |w: &mut Writer, key: u32, t: u32| {
         w.varu32(key).varu32(t).u8(t as u8);
@@ -1108,10 +1149,10 @@ pub fn write_player_metadata_with(w: &mut Writer, name: Option<&str>, m: &Player
     w.block_pos(m.bed.unwrap_or([0, 0, 0])); // BedPosition
     ty(w, 42, 1);
     w.i16(m.air_max); // air supply max
-    ty(w, 53, 3);
-    w.f32(0.6); // width
-    ty(w, 54, 3);
-    w.f32(1.8); // height
+    if send_height {
+        ty(w, 54, 3);
+        w.f32(m.height); // BoundingBoxHeight
+    }
     if let Some((seat, _)) = m.seat {
         ty(w, 56, 8);
         w.vec3(seat); // 席の位置
@@ -1124,21 +1165,35 @@ pub fn write_player_metadata_with(w: &mut Writer, name: Option<&str>, m: &Player
     }
     ty(w, 81, 0);
     w.u8(1); // 名札を常に出す（BDS のプレイヤーと同じ）
-    if m.flags2 != 0 {
-        ty(w, 92, 7);
-        w.vari64(m.flags2); // flags（64 番以降）
-    }
+    // flags（64 番以降）。BDS 26.70.3 はいつも送る（89 HiddenWhenInvisible・109 PushTowardsClosestSpace が立っている）。
+    // 前は 0 のとき送らず、盾を下ろした（72 が消えた）ことがクライアントへ届かなかった
+    ty(w, 92, 7);
+    w.vari64(m.flags2 | (1 << 25) | (1 << 45));
     ty(w, 120, 3);
     w.f32(m.freeze as f32 / 140.0); // FreezingEffectStrength（BDS 1.26.70 で 1 tick に 1/140 ずつ増えるのを見た）
+    if full {
+        ty(w, 130, 8);
+        w.vec3([0.6, PLAYER_HEIGHT, 0.0]); // CollisionBox（幅・高さ・0）
+    }
     ty(w, 131, 7);
     w.vari64(m.effect_bits); // VisibleMobEffects（効果の粒。BDS 1.26.70.3 は 8・9 番を送らない）
 }
 
-/// SetActorData（状態つき）
+/// SetActorData（状態つき・全部の形。見えるようになった人・眠っている人）
 pub fn set_actor_data_player_meta(runtime_id: u64, tick: u64, m: &PlayerMeta) -> Vec<u8> {
     packet(id5::SET_ACTOR_DATA, |w| {
         w.varu64(runtime_id);
         write_player_metadata_with(w, None, m);
+        w.varu32(0).varu32(0); // entity properties
+        w.varu64(tick);
+    })
+}
+
+/// SetActorData（状態が変わった。高さ 54 は send_height のときだけ）
+pub fn set_actor_data_player_update(runtime_id: u64, tick: u64, m: &PlayerMeta, send_height: bool) -> Vec<u8> {
+    packet(id5::SET_ACTOR_DATA, |w| {
+        w.varu64(runtime_id);
+        write_player_metadata_update(w, m, send_height);
         w.varu32(0).varu32(0); // entity properties
         w.varu64(tick);
     })
@@ -1436,6 +1491,8 @@ pub mod input {
     pub const STOP_SNEAKING: u32 = 28;
     pub const START_SWIMMING: u32 = 29;
     pub const STOP_SWIMMING: u32 = 30;
+    pub const START_CRAWLING: u32 = 40;
+    pub const STOP_CRAWLING: u32 = 41;
     pub const START_GLIDING: u32 = 32;
     pub const STOP_GLIDING: u32 = 33;
     pub const PERFORM_ITEM_INTERACTION: u32 = 34;
@@ -1548,4 +1605,19 @@ pub fn set_last_hurt_by(actor_type: i32) -> Vec<u8> {
     packet(96, |w| {
         w.vari32(actor_type);
     })
+}
+
+#[cfg(test)]
+mod publisher_saved_tests {
+    /// BDS 1.26.66（client-side-chunk-generation-enabled=true）が送った NetworkChunkPublisherUpdate と同じバイト列になる（12/12 撮った）
+    #[test]
+    fn same_bytes_as_bds() {
+        let bds = "ce018280043780020f0000000c000e010e000a070e070a000c070a010e050c010a050e030c050a030c03";
+        let bds: Vec<u8> = (0..bds.len()).step_by(2).map(|i| u8::from_str_radix(&bds[i..i + 2], 16).unwrap()).collect();
+        let saved = [(6, 0), (7, -1), (7, 0), (5, -4), (7, -4), (5, 0), (6, -4), (5, -1), (7, -3), (6, -1), (5, -3), (7, -2), (6, -3), (5, -2), (6, -2)];
+        let ours = super::network_chunk_publisher_update_saved([103, 32769, -28], 256, &saved);
+        assert!(ours.ends_with(&bds), "{ours:02x?}");
+        // 印が無いときは 0 個（false の BDS と同じ形）
+        assert!(super::network_chunk_publisher_update([103, 32769, -28], 256).ends_with(&[0x80, 0x02, 0, 0, 0, 0]));
+    }
 }

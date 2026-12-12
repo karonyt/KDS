@@ -482,8 +482,8 @@ fn main() -> std::io::Result<()> {
     let mut departing: Vec<(ConnId, String, Instant)> = vec![];
     let mut pre_swept = Instant::now();
     let mut outbox = Outbox::new();
-    // Java 版の入口（KARO_JAVA_PORT を設定したときだけ。src/java）
-    let mut java = karo_server::java::JavaServer::start(&shared);
+    // Java 版の入口（KARO_JAVA_PORT・server.properties の java-port / java-enabled。src/java）
+    let mut java = karo_server::java::JavaServer::start(&shared, if matches!(net, Net::Direct(_)) { Some(port) } else { None });
     karo_server::game::perf::mem_mark("Java の入口");
     let started = Instant::now();
     let mut last_tick = 0u64;
@@ -493,6 +493,7 @@ fn main() -> std::io::Result<()> {
     let mut ps = PerfStats::default();
     // まとめの圧縮は別スレッドで（接続ごとに同じスレッドなので順番は変わらない）
     let mut encoder = Encoder::new();
+    karo_server::world::source::lock_stats::mark_main();
     loop {
         if STOP.load(std::sync::atomic::Ordering::SeqCst) || shared.ws.stop.load(std::sync::atomic::Ordering::SeqCst) {
             eprintln!("karo-server: 止める合図を受けた。保存して終わる");
@@ -965,6 +966,17 @@ fn main() -> std::io::Result<()> {
         while let Ok((id, at, p)) = res_rx.try_recv() {
             if sessions.get(&id).is_some_and(|s| at.is_none_or(|(dim, x, z)| s.wants_chunk_in(dim, x, z))) {
                 outbox.push(id, p);
+                if let (Some((dim, x, z)), Some(s)) = (at, sessions.get_mut(&id)) {
+                    s.chunk_delivered(&shared, dim, x, z);
+                }
+            }
+        }
+        // client-side-chunk-generation-enabled=true: 届けたチャンクを SavedChunks で知らせる（BDS と同じくチャンクのあと）
+        if shared.config.client_side_chunk_generation {
+            for (&id, s) in sessions.iter_mut() {
+                if let Some(p) = s.take_saved_publisher(&shared) {
+                    outbox.push(id, p);
+                }
             }
         }
         // 配る箱から各人の送る列へ（箱の Vec は空にして使い回す。いなくなった人の箱は捨てる）
@@ -1029,6 +1041,13 @@ fn main() -> std::io::Result<()> {
             let (raw, outb) = (karo_server::proto::batch::RAW_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed), karo_server::proto::batch::OUT_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed));
             let phases: Vec<String> = karo_server::game::perf::take_phase_sums().iter().filter(|p| p.1 / t >= 0.05).map(|(n, ms)| format!("{n} {:.2}", ms / t)).collect();
             eprintln!("重さ: 送った量 {:.2} MB/秒（圧縮前 {:.2} MB/秒）・tick の内訳 ms/tick: {}", outb as f64 / secs / 1e6, raw as f64 / secs / 1e6, phases.join("・"));
+            if karo_server::world::source::lock_stats::on() {
+                let v = karo_server::world::source::lock_stats::take();
+                let (wm, hm): (u64, u64) = v.iter().filter(|x| x.1).fold((0, 0), |a, x| (a.0 + x.3, a.1 + x.4));
+                let (wo, ho): (u64, u64) = v.iter().filter(|x| !x.1).fold((0, 0), |a, x| (a.0 + x.3, a.1 + x.4));
+                let top: Vec<String> = v.iter().take(8).map(|x| format!("{}{} {}回 待ち{:.1}ms 持ち{:.1}ms", x.0, if x.1 { "(本体)" } else { "" }, x.2, x.3 as f64 / 1000.0, x.4 as f64 / 1000.0)).collect();
+                eprintln!("重さ: ワールドの錠 10 秒で 本体 待ち {:.0} ms・持ち {:.0} ms／ほか 待ち {:.0} ms・持ち {:.0} ms・多い所 {}", wm as f64 / 1000.0, hm as f64 / 1000.0, wo as f64 / 1000.0, ho as f64 / 1000.0, top.join("・"));
+            }
             {
                 use std::sync::atomic::Ordering::Relaxed;
                 use karo_server::world::xray::{STAT_CHUNKS, STAT_HIDDEN, STAT_NS};

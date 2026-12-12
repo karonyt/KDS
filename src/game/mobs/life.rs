@@ -231,6 +231,15 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
         ("minecraft:trader_llama", _) | (_, "minecraft:trader_llama") => "minecraft:llama",
         _ => ta.id.as_str(),
     };
+    // 行動パックのモブ: breedable の breeds_with の baby_type（相手の種類が合うもの）・offspring の offspring_pairs（あれば優先）
+    let bp_child = ta.bpx.as_deref().and_then(|x| {
+        x.offspring
+            .as_ref()
+            .and_then(|o| o.iter().find(|p| p.0 == tb.id))
+            .map(|p| p.1.clone())
+            .or_else(|| x.breedable.as_ref().and_then(|b| b.with.iter().find(|w| (w.0 == tb.id || w.0.is_empty()) && !w.1.is_empty())).map(|w| w.1.clone()))
+    });
+    let child_id = bp_child.as_deref().unwrap_or(child_id);
     let Some(child_def) = super::tables().find(child_id) else { return };
     for x in [a, b] {
         if let Some(p) = m.list.get_mut(&x) {
@@ -260,6 +269,37 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
             let pc = if rng.next() % 2 == 0 { m.list[&a].color } else { m.list[&b].color };
             if let Some(c) = m.list.get_mut(&rid) {
                 c.color = pc;
+            }
+        }
+    }
+    // 行動パックの genetics: 子は親それぞれから 1 つずつ受け継ぐ（main は親 a・hidden は親 b から。mutation_rate で範囲の中から選び直す。
+    // どちらの親の値を main にするかは推測）
+    if let Some(gn) = super::tables().defs[child_def].bpx.as_deref().and_then(|x| x.genetics.clone()) {
+        let pg = |r: u64| m.list.get(&r).and_then(|x| x.bpx.as_ref()).map(|s| s.genes.clone()).unwrap_or_default();
+        let (ga, gb) = (pg(a), pg(b));
+        if ga.len() == gn.genes.len() && gb.len() == gn.genes.len() {
+            let genes: Vec<(i32, i32)> = gn
+                .genes
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let mut pick = |p: (i32, i32)| {
+                        let v = if rng.next() % 2 == 0 { p.0 } else { p.1 };
+                        if rng.f32() < gn.mutation { rng.range(g.range.0, g.range.1) } else { v }
+                    };
+                    (pick(ga[i]), pick(gb[i]))
+                })
+                .collect();
+            if let Some(cm) = m.list.get_mut(&rid) {
+                cm.bpx.get_or_insert_with(Default::default).genes = genes;
+            }
+        }
+    }
+    // trust: 繁殖させた人を信じる（BDS のキツネ。love_cause の人）
+    if super::tables().defs[child_def].bpx.as_deref().is_some_and(|x| x.flags & crate::game::bp::entity::flag::TRUST != 0) {
+        if let Some(rt) = cause.and_then(|c| sessions.get(&c)).map(|s| s.runtime_id as i64) {
+            if let Some(cm) = m.list.get_mut(&rid) {
+                cm.bpx.get_or_insert_with(Default::default).trusted.push(rt);
             }
         }
     }

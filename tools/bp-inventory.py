@@ -64,7 +64,11 @@ def karo_oracle():
     comps = (arms(xbody) | arms(fn_body(ae, "parse_comps")) | arms(fn_body(ent, "on_of"))) - read_only
     # k if k.starts_with("navigation.") のような前方一致の腕
     prefixes = set(re.findall(r'k if k\.starts_with\("([^"]+)"\)', xbody))
-    goals = arms(fn_body(ent, "goal_of"))
+    # goal_of の腕 + 先に渡す mv::parse（entity_move.rs の MoveKind）・life::parse（entity/life.rs）の腕。
+    # 戦い・狙い（fight.rs）は goal_of の腕で読む
+    mv = read(os.path.join(SRC, "bp", "entity_move.rs"))
+    lf = read(os.path.join(SRC, "bp", "entity", "life.rs"))
+    goals = arms(fn_body(ent, "goal_of")) | arms(fn_body(mv, "parse")) | arms(fn_body(lf, "parse"))
     tests = arms(fn_body(flt, "t_of"))
     queries = arms(fn_body(mol, "q_of"))
     maths = arms(fn_body(mol, "math_of"))

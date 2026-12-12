@@ -371,6 +371,95 @@ fn main() {
             eprintln!("{} チャンク {:?}（1 チャンク {:.1} ms）  RSS(最大) {} KB", n * n, el, el.as_secs_f64() * 1000.0 / (n * n) as f64, rss_kb());
             st.print("karo-server");
         }
+        "seam" => {
+            // チャンクの境目の段差を数える: seam <種> <cx> <cz> <n> [proto]
+            // 地面（is_terrain）の高さと葉のいちばん上を柱ごとに求め、となりの柱との差が 2 以上の組を、境目をまたぐ組とチャンクの中の組で分けて数える。
+            // proto を付けると地物の前（1 段目）だけを見る
+            let seed: i64 = a[2].parse().unwrap();
+            let (cx, cz, n): (i32, i32, i32) = (a[3].parse().unwrap(), a[4].parse().unwrap(), a[5].parse().unwrap());
+            let only_proto = a.get(6).map(|s| s == "proto").unwrap_or(false);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let w = (n * 16) as usize;
+            let mut ground = vec![0i32; w * w];
+            let mut leaf = vec![i32::MIN; w * w];
+            let mut cache = worldgen::pool::ProtoCache::new(64);
+            for i in 0..n {
+                for j in 0..n {
+                    let g = if only_proto {
+                        let p = ow.proto(cx + i, cz + j);
+                        worldgen::Generated { cx: cx + i, cz: cz + j, min_y: p.min_y, height: p.height, blocks: p.blocks.clone(), water_layer: vec![], biomes: vec![], heights: [0; 256], block_entities: vec![], entities: vec![] }
+                    } else {
+                        worldgen::pool::generate(&ow, &mut cache, cx + i, cz + j)
+                    };
+                    let h = g.height as usize;
+                    let mut nm: HashMap<u16, (bool, bool)> = HashMap::new();
+                    for x in 0..16usize {
+                        for z in 0..16usize {
+                            let base = (x * 16 + z) * h;
+                            let (mut gh, mut lh) = (i32::MIN, i32::MIN);
+                            for yi in (0..h).rev() {
+                                let b = g.blocks[base + yi];
+                                let (t, l) = *nm.entry(b).or_insert_with(|| {
+                                    let n = wb::to_bedrock(ow.reg.get(b)).0;
+                                    (is_terrain(&n), n.contains("leaves"))
+                                });
+                                if l && lh == i32::MIN {
+                                    lh = yi as i32 + g.min_y;
+                                }
+                                if t {
+                                    gh = yi as i32 + g.min_y;
+                                    break;
+                                }
+                            }
+                            let k = (i as usize * 16 + x) * w + j as usize * 16 + z;
+                            ground[k] = gh;
+                            leaf[k] = lh;
+                        }
+                    }
+                }
+            }
+            // [境目/中][差>=2 の数, 差>=3, 組の数, 葉が片側だけ]
+            let mut c = [[0u64; 4]; 2];
+            let mut worst: Vec<(i32, i32, i32, i32)> = vec![];
+            for x in 0..w {
+                for z in 0..w {
+                    for (dx, dz) in [(1usize, 0usize), (0, 1)] {
+                        let (x2, z2) = (x + dx, z + dz);
+                        if x2 >= w || z2 >= w {
+                            continue;
+                        }
+                        let edge = if dx == 1 { x2 % 16 == 0 } else { z2 % 16 == 0 };
+                        let (a1, a2) = (ground[x * w + z], ground[x2 * w + z2]);
+                        let d = (a1 - a2).abs();
+                        let e = &mut c[if edge { 0 } else { 1 }];
+                        e[2] += 1;
+                        if d >= 2 {
+                            e[0] += 1;
+                        }
+                        if d >= 3 {
+                            e[1] += 1;
+                            if edge && worst.len() < 20 {
+                                worst.push((cx * 16 + x as i32, cz * 16 + z as i32, a1, a2));
+                            }
+                        }
+                        let (l1, l2) = (leaf[x * w + z], leaf[x2 * w + z2]);
+                        if (l1 == i32::MIN) != (l2 == i32::MIN) {
+                            e[3] += 1;
+                            if edge && std::env::var("SEAM_LEAF").is_ok() && e[3] <= 15 {
+                                println!("  葉の境目 x={} z={} 葉 {} → {}（地面 {} → {}）", cx * 16 + x as i32, cz * 16 + z as i32, l1, l2, a1, a2);
+                            }
+                        }
+                    }
+                }
+            }
+            for (name, e) in [("境目", c[0]), ("中", c[1])] {
+                let r = |v: u64| v as f64 * 100.0 / e[2].max(1) as f64;
+                println!("{name}: 組 {}・差2以上 {} ({:.2}%)・差3以上 {} ({:.2}%)・葉が片側だけ {} ({:.2}%)", e[2], e[0], r(e[0]), e[1], r(e[1]), e[3], r(e[3]));
+            }
+            for (x, z, a1, a2) in worst {
+                println!("  境目の段差 x={x} z={z} 高さ {a1} → {a2}");
+            }
+        }
         "proto" => {
             let seed: i64 = a[2].parse().unwrap();
             let ow = worldgen::Overworld::new_dim(seed, dimk());

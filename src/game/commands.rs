@@ -2212,7 +2212,8 @@ fn clear(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         let mut removed = 0i32;
         let mut budget = if max < 0 { i32::MAX } else { max };
         let test = max == 0;
-        for v in [&mut s.inv.main, &mut s.inv.armor, &mut s.inv.offhand] {
+        // カーソルの物（UI の 0）も消す（BDS 26.70.3 の /clear は画面で掴んだ物も数えて消す。12/12 gt-join ohe）
+        for v in [&mut s.inv.main[..], &mut s.inv.armor[..], &mut s.inv.offhand[..], &mut s.inv.ui[..1]] {
             for slot in v.iter_mut() {
                 let Some(st) = slot else { continue };
                 if item.is_some_and(|i| i != st.id) || (data >= 0 && st.meta != data as u32) {
@@ -2553,6 +2554,16 @@ fn recipe(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             (false, false) => pc::unlocked_recipes(3, &names),
         };
         w.send(t, p);
+        // 解放済みの記録（保存される。recipe_unlock.rs）
+        if let Some(s) = w.sessions.get_mut(&t) {
+            match (give, all) {
+                (true, _) => s.recipes_done.extend(names.iter().cloned()),
+                (false, true) => s.recipes_done.clear(),
+                (false, false) => {
+                    s.recipes_done.remove(&r);
+                }
+            }
+        }
         match (give, all) {
             (true, true) => o.ok("commands.recipes.unlockedAllRecipes", sv![n]),
             (true, false) => o.ok("commands.recipes.unlockedRecipe", sv![n, r]),

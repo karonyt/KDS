@@ -117,6 +117,10 @@ pub struct Comps {
     /// physics: (重力, 当たり判定)
     pub physics: Option<(bool, bool)>,
     pub pushable: Option<bool>,
+    /// pushable の is_pushable_by_piston（ピストンはまだエンティティを動かさない。値だけ持つ）
+    pub piston_pushable: Option<bool>,
+    /// pushable_by_entity（1.26.30 からの書き方。あれば人・モブに押される）
+    pub pushable_by_entity: Option<bool>,
     pub kb_resist: Option<f32>,
     pub fire_immune: Option<bool>,
     pub attack: Option<f32>,
@@ -160,7 +164,7 @@ impl Comps {
             ($($f:ident),*) => { $( if o.$f.is_some() { self.$f = o.$f.clone(); } )* };
         }
         ov!(
-            health, movement, collision, scale, families, physics, pushable, kb_resist, fire_immune, attack, follow_range, loot, equipment, variant, mark_variant, skin_id,
+            health, movement, collision, scale, families, physics, pushable, piston_pushable, pushable_by_entity, kb_resist, fire_immune, attack, follow_range, loot, equipment, variant, mark_variant, skin_id,
             sensors, timer, instant_despawn, burns, xp, hitboxes, can_fly, can_climb, stroll, look, target, melee, hurt_by, float, panic, ranged, shooter, explode, tick_world, inventory
         );
         self.x.overlay(&o.x);
@@ -202,6 +206,14 @@ pub struct Ev {
     pub sound: Option<String>,
     /// emit_particle（粒の名前）
     pub particle: Option<String>,
+    /// set_home_position（今の位置を家に）
+    pub set_home: bool,
+    /// stop_movement（横を止める, 縦を止める）
+    pub stop_movement: Option<(bool, bool)>,
+    /// drop_item（0〜3 防具 頭・胴・脚・足 / 4 手 / 5 体）
+    pub drop_slot: Option<u8>,
+    /// execute_event_on_home_block（家のブロックへ送る出来事）
+    pub home_event: Option<String>,
 }
 
 pub struct EntityDef {
@@ -363,12 +375,22 @@ pub fn parse_comps(c: &J, props: crate::game::bp::filter::PropLookup) -> Comps {
             }
             "type_family" => o.families = Some(v["family"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()),
             "physics" => o.physics = Some((v["has_gravity"].as_bool().unwrap_or(true), v["has_collision"].as_bool().unwrap_or(true))),
-            "pushable" => o.pushable = Some(v["is_pushable"].as_bool().unwrap_or(true)),
+            "pushable" => {
+                o.pushable = Some(v["is_pushable"].as_bool().unwrap_or(true));
+                o.piston_pushable = Some(v["is_pushable_by_piston"].as_bool().unwrap_or(true));
+            }
+            "pushable_by_entity" => o.pushable_by_entity = Some(true),
             "knockback_resistance" => o.kb_resist = fl(&v["value"]),
             "fire_immune" => o.fire_immune = Some(v.as_bool().unwrap_or(true)),
             // 半径の既定は 2・2〜6（BDS の文書）
             "tick_world" => o.tick_world = Some(v["radius"].as_i64().unwrap_or(2).clamp(2, 6) as i32),
             "attack" => o.attack = range(&v["damage"]).map(|r| (r.0 + r.1) / 2.0),
+            // 古い形の傷（BDS のバニラでは attack と同じ値の control 用。attack が無いときだけ使う）
+            "attack_damage" => {
+                if o.attack.is_none() {
+                    o.attack = range(&v["value"]).map(|r| (r.0 + r.1) / 2.0)
+                }
+            }
             "follow_range" => o.follow_range = fl(&v["value"]),
             "loot" => o.loot = v["table"].as_str().map(String::from),
             "equipment" => o.equipment = v["table"].as_str().map(String::from),
@@ -583,6 +605,18 @@ fn parse_event(v: &J, props: &[PropDef], groups: &[(String, Comps)]) -> Ev {
     e.reset_target = v.get("reset_target").is_some();
     e.sound = v["play_sound"]["sound"].as_str().map(String::from);
     e.particle = v["emit_particle"]["particle"].as_str().map(String::from);
+    e.set_home = v.get("set_home_position").is_some();
+    // 推測: BDS の stop_movement は stop_horizontal_movement・stop_vertical_movement（既定はどちらも true）
+    e.stop_movement = v.get("stop_movement").map(|x| (x["stop_horizontal_movement"].as_bool().unwrap_or(true), x["stop_vertical_movement"].as_bool().unwrap_or(true)));
+    e.home_event = v["execute_event_on_home_block"]["event"].as_str().map(String::from);
+    e.drop_slot = v.get("drop_item").map(|x| match x["slot"].as_str().unwrap_or("slot.weapon.mainhand") {
+        "slot.armor.head" => 0,
+        "slot.armor.chest" => 1,
+        "slot.armor.legs" => 2,
+        "slot.armor.feet" => 3,
+        "slot.armor.body" => 5,
+        _ => 4,
+    });
     e
 }
 

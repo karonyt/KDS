@@ -371,6 +371,10 @@ func main() {
 	if len(os.Args) > 4 {
 		mode = os.Args[4]
 	}
+	// 体の大きさ・姿勢・能力・奈落（pbox.go）
+	if mode == "pbox" {
+		pboxTest(conn, gd, cmd)
+	}
 	// AvailableCommands のコマンド 1 つの形（cmdget.go）
 	if mode == "cmdget" || os.Getenv("KARO_CMDGET") != "" {
 		cmdgetHook(name)

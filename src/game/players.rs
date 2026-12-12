@@ -6,6 +6,35 @@ use crate::nethernet::server::ConnId;
 use crate::proto::packets::{self as pk, AddPlayer, ListEntry};
 use std::collections::HashMap;
 
+/// 位置を配る相手を先に絞るための、入っている人の持っているチャンクの四角（Session::view_box）。
+/// 12/12: 散らばった 200 人で、動いた人ごとに全員の Session を引いて wants_chunk_in を見ていた（200×200 回・Session が大きく遅い）
+struct Viewer {
+    id: ConnId,
+    dim: i32,
+    ox: i32,
+    oz: i32,
+    half: i32,
+    outside: bool,
+}
+
+impl Viewer {
+    /// このチャンクを持っているかもしれないか（false なら wants_chunk_in も必ず false）
+    fn may_have(&self, dim: i32, x: i32, z: i32) -> bool {
+        self.dim == dim && (self.outside || ((x - self.ox).abs() <= self.half && (z - self.oz).abs() <= self.half))
+    }
+}
+
+fn viewers(sessions: &HashMap<ConnId, Session>) -> Vec<Viewer> {
+    sessions
+        .iter()
+        .filter(|(_, o)| o.state == State::InGame)
+        .map(|(&id, o)| {
+            let (dim, ox, oz, half, outside) = o.view_box();
+            Viewer { id, dim, ox, oz, half, outside }
+        })
+        .collect()
+}
+
 pub struct Outbox {
     /// 接続ごとに送るパケット（まとめる前）。
     /// 送る人ごとに、パケットを長さ付きで並べた 1 本（batch::append）
@@ -111,12 +140,23 @@ pub fn process(
     }
     let ids: Vec<ConnId> = sessions.keys().copied().collect();
     let t_all = std::time::Instant::now();
+    // 見る人の四角（動いた以外の出来事のあとは作り直す: チャンクを送り直す・次元を移る・入る・抜ける）
+    let mut view: Vec<Viewer> = vec![];
+    let mut view_dirty = true;
     let mut cost: Vec<(&'static str, f32, u32)> = vec![];
     for id in ids {
         let events = std::mem::take(&mut sessions.get_mut(&id).unwrap().events);
         for ev in events {
             let t_ev = std::time::Instant::now();
             let ev_name = ev.name();
+            if matches!(ev, Event::Moved) {
+                if view_dirty {
+                    view = viewers(sessions);
+                    view_dirty = false;
+                }
+            } else {
+                view_dirty = true;
+            }
             let _cost = CostGuard { t: t_ev, name: ev_name, cost: &mut cost as *mut _ };
             let me = &sessions[&id];
             // この人の次元で処理する（ワールド・近くへ配るもの。src/game/dim.rs）
@@ -180,9 +220,9 @@ pub fn process(
                     // 毎回配るのは、この人のいるチャンクを持っている（見えている）人だけ。遠くの人へは下で 1 秒に 1 回
                     let p = pk::move_player(me.runtime_id, [me.position[0], me.position[1], me.position[2]], me.pitch, me.yaw, me.head_yaw, true, tick);
                     let (cx, cz) = ((me.position[0].floor() as i32) >> 4, (me.position[2].floor() as i32) >> 4);
-                    for (&other, o) in sessions.iter() {
-                        if other != id && o.state == State::InGame && o.wants_chunk_in(me.dim, cx, cz) {
-                            out.push(other, &p);
+                    for v in &view {
+                        if v.id != id && v.may_have(me.dim, cx, cz) && sessions.get(&v.id).is_some_and(|o| o.state == State::InGame && o.wants_chunk_in(me.dim, cx, cz)) {
+                            out.push(v.id, &p);
                         }
                     }
                 }
@@ -292,7 +332,7 @@ pub fn process(
                         if xp > 0 {
                             ents.orbs.spawn(shared, sessions, out, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], xp, rng);
                         }
-                        super::survival::exhaust(sessions.get_mut(&id).unwrap(), shared, 0.005);
+                        super::survival::exhaust(sessions.get_mut(&id).unwrap(), shared, crate::game::bp::entity::player_vals().ex.mine);
                         if std::env::var_os("KARO_DEBUG").is_some() {
                             eprintln!("壊す: {:?} {} → ドロップ {:?}", p, shared.blocks.by_hash(old).map(|b| b.name.as_str()).unwrap_or("?"), drops.iter().map(|d| (shared.tables.name(d.id).to_string(), d.count)).collect::<Vec<_>>());
                         }
@@ -473,6 +513,7 @@ pub fn process(
                     }
                     crate::script::events::used(me, shared);
                     super::survival::click_air(sessions.get_mut(&id).unwrap(), shared);
+                    super::mobs::ride::boost(ents, sessions, shared, id, out);
                 }
                 Event::Traded(villager, done) => {
                     super::mobs::traded(ents, sessions, shared, id, villager, &done, out, rng);
@@ -857,13 +898,18 @@ fn send_far_moves(sessions: &mut HashMap<ConnId, Session>, tick: u64, out: &mut 
         .filter(|(_, s)| s.state == State::InGame && (tick + s.runtime_id) % 20 == 0 && s.far_sent != s.position)
         .map(|(&i, _)| i)
         .collect();
+    if due.is_empty() {
+        return;
+    }
+    let view = viewers(sessions);
     for id in due {
         let me = &sessions[&id];
         let p = pk::move_player(me.runtime_id, me.position, me.pitch, me.yaw, me.head_yaw, true, tick);
         let (cx, cz) = ((me.position[0].floor() as i32) >> 4, (me.position[2].floor() as i32) >> 4);
-        for (&other, o) in sessions.iter() {
-            if other != id && o.state == State::InGame && o.dim == me.dim && !o.wants_chunk_in(me.dim, cx, cz) {
-                out.push(other, &p);
+        for v in &view {
+            // 四角の外なら持っていない（＝遠い）。四角の中なら今までどおり確かめる
+            if v.id != id && v.dim == me.dim && (!v.may_have(me.dim, cx, cz) || sessions.get(&v.id).is_some_and(|o| !o.wants_chunk_in(me.dim, cx, cz))) {
+                out.push(v.id, &p);
             }
         }
         let pos = me.position;

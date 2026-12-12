@@ -152,6 +152,8 @@ pub struct MobDef {
     pub custom: Option<u32>,
     pub gravity: bool,
     pub collide: bool,
+    /// 人・モブに押される（push.rs。バニラは push::NOT_PUSHABLE 以外・行動パックは pushable / pushable_by_entity）
+    pub pushable: bool,
     /// 飛ぶ（can_fly か重力なし。道を探さずまっすぐ）
     pub flies: bool,
     pub climbs: bool,
@@ -651,11 +653,13 @@ fn def_of(v: &Value) -> MobDef {
         vehicle,
         special: super::newmob::Special::of(&id),
         bpx: None,
+        pushable: true,
         families,
         id,
     };
     nether_end_fixes(&mut d);
     super::newmob::fix_def(&mut d);
+    d.pushable = !super::push::NOT_PUSHABLE.contains(&d.id.as_str());
     d
 }
 

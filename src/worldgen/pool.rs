@@ -57,11 +57,17 @@ fn proto_of(ow: &Overworld, cache: &mut ProtoCache, k: (i32, i32)) -> Arc<Proto>
 }
 
 /// チャンクを 1 つ仕上げる（1 つのスレッドの中で）
+/// 地物を置くときに見るまわりのチャンクの半径（5×5）。12/13: 3×3 だと、となりのチャンクの木を置き直すときに、そのまた外のチャンクの
+/// 葉や木が無いものとして決めるので、となりのチャンク自身を作ったときと木の有無が変わり、葉が境目でまっすぐ切れていた
+/// （森で多い。地形の高さはずれていない）。5×5 なら、となりの地物はそのまた外の地物まで見て、自身のときと同じに決まる
+pub const DECO_R: i32 = 2;
+
 pub fn generate(ow: &Overworld, cache: &mut ProtoCache, cx: i32, cz: i32) -> Generated {
     let center = proto_of(ow, cache, (cx, cz));
-    let mut around: Vec<Arc<Proto>> = Vec::with_capacity(9);
-    for dx in -1..=1 {
-        for dz in -1..=1 {
+    let r = DECO_R;
+    let mut around: Vec<Arc<Proto>> = Vec::with_capacity(((2 * r + 1) * (2 * r + 1)) as usize);
+    for dx in -r..=r {
+        for dz in -r..=r {
             if dx == 0 && dz == 0 {
                 around.push(center.clone());
             } else {
@@ -108,9 +114,10 @@ impl Shared {
     }
 
     pub fn generate(&self, cx: i32, cz: i32) -> Generated {
-        let mut around: Vec<Arc<Proto>> = Vec::with_capacity(9);
-        for dx in -1..=1 {
-            for dz in -1..=1 {
+        let r = DECO_R;
+        let mut around: Vec<Arc<Proto>> = Vec::with_capacity(((2 * r + 1) * (2 * r + 1)) as usize);
+        for dx in -r..=r {
+            for dz in -r..=r {
                 around.push(self.proto((cx + dx, cz + dz)));
             }
         }

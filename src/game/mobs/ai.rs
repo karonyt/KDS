@@ -647,10 +647,17 @@ fn enderman_extra(m: &mut Mob, c: &mut Ctx) {
     let hurt_recently = m.age < m.immune_until;
     if wet || far_target || hurt_recently || c.rng.next() % 600 == 0 {
         m.ai.tp_cd = 20;
+        random_tp(m, c, [16, 8, 16]);
+    }
+}
+
+/// 近くの立てる場所へ跳ぶ（エンダーマン・行動パックの minecraft:teleport）。half は箱の半分の大きさ
+pub fn random_tp(m: &mut Mob, c: &mut Ctx, half: [i32; 3]) -> bool {
+    {
         for _ in 0..8 {
-            let x = m.pos[0].floor() as i32 + c.rng.range(-16, 16);
-            let z = m.pos[2].floor() as i32 + c.rng.range(-16, 16);
-            let mut y = m.pos[1].floor() as i32 + c.rng.range(-8, 8);
+            let x = m.pos[0].floor() as i32 + c.rng.range(-half[0], half[0]);
+            let z = m.pos[2].floor() as i32 + c.rng.range(-half[2], half[2]);
+            let mut y = m.pos[1].floor() as i32 + c.rng.range(-half[1], half[1]);
             let mut ok = false;
             for _ in 0..16 {
                 if path::walkable(c.t, c.sh, [x, y, z], 3, true) {
@@ -667,10 +674,11 @@ fn enderman_extra(m: &mut Mob, c: &mut Ctx) {
                 m.ai.goal = None;
                 m.sent_pos = [f32::MAX; 3]; // 次に必ず送る
                 c.actions.push(Action::Teleported { mob: m.rid, from });
-                break;
+                return true;
             }
         }
     }
+    false
 }
 
 /// エンダーマンが持てるブロック（BDS の enderman.json の behavior.take_block の blocks）
@@ -861,7 +869,7 @@ pub(super) fn go_to(m: &mut Mob, c: &mut Ctx, to: [f32; 3], speed: f32) {
         let max_nodes = ((d.follow.min(32.0) * 16.0) as usize).clamp(64, 400);
         // 行動パックのモブは navigation の値で（扉を開ける・日向・水面・溶岩・避けるブロック）。壊すのは door_break.rs
         let nav = d.bpx.as_deref().and_then(|x| x.navx);
-        let doors = m.vl.is_some() || nav.is_some_and(|n| n.can_open_doors) || (chasing || m.ai.x.prey.is_some()) && super::door_break::can_break(m, c.sh).is_some();
+        let doors = m.vl.is_some() || nav.is_some_and(|n| n.can_open_doors) || d.bpx.as_deref().is_some_and(|x| x.door_goals().0.is_some() || x.open_door == Some(true)) || (chasing || m.ai.x.prey.is_some()) && super::door_break::can_break(m, c.sh).is_some();
         let opts = nav.map(|n| path::Opts::of(&n, c.sky >= 12 && n.avoid_sun));
         let nodes = path::with_opts(opts, || path::with_doors(doors, || path::find_nodes(c.t, c.sh, start, goal_b, d.height.ceil().clamp(1.0, 3.0) as i32, avoid, max_nodes)));
         m.ai.path = nodes.iter().map(|n| n.p).collect();
@@ -981,7 +989,12 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
         let v = (1.2 * 0.98 * s * s).max(0.02);
         m.vel = [dx / l3 * v, dy / l3 * v, dz / l3 * v];
         if l > 0.01 {
-            m.yaw = (-dx.atan2(dz)).to_degrees();
+            // 行動パックの movement.*（fly・hover など）の max_turn があれば 1 tick にその度まで
+            let to = (-dx.atan2(dz)).to_degrees();
+            m.yaw = match d.bpx.as_deref().and_then(|x| x.max_turn) {
+                Some(t) => rotlerp(m.yaw, to, t),
+                None => to,
+            };
         }
         let _ = (c, water);
         return;
@@ -995,7 +1008,9 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
         return;
     }
     // 向きを回す（1 tick に 90 度まで）→ 向いた方へ進む
-    m.yaw = rotlerp(m.yaw, (-dx.atan2(dz)).to_degrees(), 90.0);
+    // 行動パックのモブは movement.*（basic・amphibious など）の max_turn、無ければ 90 度
+    let turn = d.bpx.as_deref().and_then(|x| x.max_turn).unwrap_or(90.0);
+    m.yaw = rotlerp(m.yaw, (-dx.atan2(dz)).to_degrees(), turn);
     let (fx, fz) = (-m.yaw.to_radians().sin(), m.yaw.to_radians().cos());
     let s = d.speed * mult * super::more::zombie_baby_speed(m) * (m.effects.movement() / 0.1);
     let mut a = if m.on_ground && !water { 0.98 * s * s } else { 0.98 * s * 0.02 };

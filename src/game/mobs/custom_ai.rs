@@ -27,6 +27,14 @@ enum Op {
     Spawn { from: u64, entity: String, event: Option<String>, count: u32, baby: bool },
     /// 物を落とす
     Drop { from: u64, item: String },
+    /// 持っていた物をそのまま落とす（出来事の drop_item）
+    DropStack { from: u64, stack: Stack },
+    /// 戦利品の表から落とす（random_search_and_dig）
+    Loot { from: u64, table: String, at: [f32; 3] },
+    /// 骨の馬の罠が開く（skeleton_horse_trap）
+    Trap { rid: u64 },
+    /// 家のブロックに出来事（execute_event_on_home_block）
+    HomeEvent { rid: u64, event: String },
     /// 変わる
     Transform { rid: u64 },
     /// モブがモブを殴る（傷・効果）
@@ -59,6 +67,16 @@ thread_local! {
     static OPS: RefCell<Vec<Op>> = const { RefCell::new(Vec::new()) };
 }
 
+/// 出来事の drop_item（custom.rs から）。次の world_tick で落とす
+pub(super) fn drop_stack(from: u64, stack: Stack) {
+    op(Op::DropStack { from, stack });
+}
+
+/// 出来事の execute_event_on_home_block（custom.rs から）
+pub(super) fn home_event(rid: u64, event: &str) {
+    op(Op::HomeEvent { rid, event: event.to_string() });
+}
+
 fn op(o: Op) {
     OPS.with(|q| {
         let mut q = q.borrow_mut();
@@ -79,6 +97,11 @@ mod life;
 pub use life::heard;
 mod fight;
 pub use fight::owner_event;
+/// 残りの振る舞い（charge_held_item・send_event・scared・take_block・move_indoors/outdoors）
+mod extra;
+/// 残りの振る舞い その 2（槍・跳ぶ・隠れる・一緒に寝る・掘る・骨の馬の罠・ウィザー・ドラゴン）
+mod extra2;
+pub use extra2::death_ticks;
 
 /// 狙っている相手の位置（人は目・モブは足）と、人か
 fn target_of(m: &Mob, st: &St, c: &Ctx) -> Option<(Id, [f32; 3], [f32; 3], f32)> {
@@ -154,8 +177,35 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
 
 // ---- センサー ----
 
+/// spell_effects を効かせる（消す → 足す。heal は即時回復）
+pub(super) fn spell_effects(m: &mut Mob, sp: &crate::game::bp::entity::SpellFx) {
+    use crate::game::effects as fx;
+    for r in &sp.remove {
+        if let Some(id) = fx::id_of(r) {
+            m.effects.remove(id);
+        }
+    }
+    for (name, ticks, amp) in &sp.add {
+        let n = if name.trim_start_matches("minecraft:") == "heal" { "instant_health" } else { name.as_str() };
+        let Some(id) = fx::id_of(n) else { continue };
+        if id == fx::INSTANT_HEALTH {
+            m.health = (m.health + (4 << (*amp).clamp(0, 8)) as f32).min(m.def().health);
+        } else {
+            m.effects.add(fx::Effect { id, amplifier: *amp, ticks: *ticks, age: 0, particles: true, ambient: false });
+        }
+    }
+    m.meta_dirty = true;
+}
+
 fn sensors(m: &mut Mob, c: &mut Ctx, x: &X) {
     let age = m.age;
+    // spell_effects: 部品が付いた（変わった）ときに 1 度だけ効果を足す・消す（duration は秒。BDS のバニラ player.json の raid_omen 30 = 30 秒）
+    if m.bpx.as_ref().unwrap().spell_last != x.spell {
+        m.bpx.as_mut().unwrap().spell_last = x.spell.clone();
+        if let Some(sp) = &x.spell {
+            spell_effects(m, sp);
+        }
+    }
     // on_equipment_changed（手の物だけ。外した → 着けた の順）
     if let Some(slots) = &x.on_equip {
         let cur = m.equipment.as_ref().filter(|s| s.count > 0).map(|s| s.id as i32).unwrap_or(-1);
@@ -183,6 +233,14 @@ fn sensors(m: &mut Mob, c: &mut Ctx, x: &X) {
             w.damager = w.other.clone();
             custom::fire_on(m, On::Hurt, c.rng, &mut w);
             if matches!(by, Id::P(_)) {
+                // anger_level: 人に殴られたら angry_threshold + angry_boost 足す（ウォーデンで 100。BDS の式は推測）
+                if let (Some(a), Id::P(p), true) = (&x.anger, by, at + 1 == age) {
+                    let st = m.bpx.as_mut().unwrap();
+                    match st.anger.iter_mut().find(|q| q.0 == p) {
+                        Some(q) => q.1 = (q.1 + a.threshold + a.boost).min(a.max),
+                        None => st.anger.push((p, (a.threshold + a.boost).min(a.max))),
+                    }
+                }
                 custom::fire_on(m, On::HurtByPlayer, c.rng, &mut w);
             }
             // 怒る（angry）
@@ -202,6 +260,124 @@ fn sensors(m: &mut Mob, c: &mut Ctx, x: &X) {
             if custom::check(m, f, c.rng, &mut w) {
                 custom::fire_trig(m, t, c.rng, &mut w);
             }
+        }
+    }
+    // scheduler: 最短〜最長の秒を待って、filters の通る最初の出来事を起こし、また待つ
+    // （BDS の村人の予定に使われる。待ちの数え方・くり返しは BDS の文書とバニラの使い方からの推測）
+    if let Some((lo, hi, evs)) = &x.scheduler {
+        let at = m.bpx.as_ref().unwrap().sched_at;
+        if at == 0 || age >= at {
+            if at != 0 {
+                for t in evs {
+                    let mut w = wd!(c);
+                    if custom::fire_trig(m, t, c.rng, &mut w) {
+                        break;
+                    }
+                }
+            }
+            let wait = *lo + if hi > lo { (c.rng.f32() * (*hi - *lo) as f32) as u32 } else { 0 };
+            m.bpx.as_mut().unwrap().sched_at = age + wait.max(1) as u64;
+        }
+    }
+    // teleport: 水に濡れたら・相手が target_distance より遠いと 1 秒ごとに target_teleport_chance・決まった間ごと（明るさの代わりに昼夜で light/dark_teleport_chance を 1 秒ごと。推測）
+    if let Some(tp) = &x.teleport {
+        if age % 20 == 7 || age >= m.bpx.as_ref().unwrap().tp_at {
+            let e = m.pos;
+            let wet = c.t.is_water(c.sh, [e[0].floor() as i32, (e[1] + 0.5).floor() as i32, e[2].floor() as i32]);
+            let far = target_of(m, m.bpx.as_ref().unwrap(), c).is_some_and(|t| d2(t.1, m.pos).sqrt() > tp.target_distance);
+            let tp_at = m.bpx.as_ref().unwrap().tp_at;
+            let timed = tp.random && tp_at != 0 && age >= tp_at;
+            let lit = age % 20 == 7 && c.rng.f32() < if !(12542..23460).contains(&c.sh.time.load(std::sync::atomic::Ordering::Relaxed).rem_euclid(24000)) { tp.light_chance } else { tp.dark_chance };
+            if wet || timed || lit || (far && age % 20 == 7 && c.rng.f32() < tp.target_chance) {
+                super::ai::random_tp(m, c, tp.half);
+            }
+            if tp_at == 0 || age >= m.bpx.as_ref().unwrap().tp_at {
+                let (a, b) = tp.time;
+                m.bpx.as_mut().unwrap().tp_at = age + ((a + c.rng.f32() * (b - a).max(0.0)) * 20.0).max(20.0) as u64;
+            }
+        }
+    }
+    // pushable_by_entity: 体が重なったモブ・人から離れる向きに押される（Java の Entity.push と同じ 0.05。人の幅は 0.6。
+    // presets の filters は読まない）
+    if x.flags & crate::game::bp::entity::flag::PUSH_ENTITY != 0 && m.mount.is_none() {
+        let (me, dim, r, h) = (m.pos, m.dim, m.def().width * m.scale() / 2.0, m.def().height * m.scale());
+        let mut push = [0f32; 2];
+        let mut one = |p: [f32; 3], ph: f32, pr: f32| {
+            let (dx, dz) = (me[0] - p[0], me[2] - p[2]);
+            if dx.abs() >= r + pr || dz.abs() >= r + pr || p[1] > me[1] + h || p[1] + ph < me[1] {
+                return;
+            }
+            let d = dx.abs().max(dz.abs());
+            if d < 0.01 {
+                return;
+            }
+            let s = d.sqrt();
+            let f = (1.0 / s).min(1.0) * 0.05;
+            push[0] += dx / s * f;
+            push[1] += dz / s * f;
+        };
+        SNAPS.with(|s| {
+            for q in s.borrow().iter() {
+                if q.dim == dim && q.id != Id::M(m.rid) && !q.riding {
+                    one(q.pos, q.height, q.def.map(|d| d.width / 2.0).unwrap_or(0.3));
+                }
+            }
+        });
+        for p in c.players.iter() {
+            if p.dim == dim {
+                one(p.feet, 1.8, 0.3);
+            }
+        }
+        m.vel[0] += push[0];
+        m.vel[2] += push[1];
+    }
+    // genetics: はじめての tick に遺伝子を決めて（親から受け継いだものがあればそれ）、合う birth_event を起こす
+    if let Some(gn) = &x.genetics {
+        if !m.bpx.as_ref().unwrap().genes_done {
+            let mut genes = m.bpx.as_ref().unwrap().genes.clone();
+            if genes.len() != gn.genes.len() {
+                genes = gn.genes.iter().map(|g| (c.rng.range(g.range.0, g.range.1), c.rng.range(g.range.0, g.range.1))).collect();
+            }
+            {
+                let st = m.bpx.as_mut().unwrap();
+                st.genes = genes.clone();
+                st.genes_done = true;
+            }
+            for (g, (a, b)) in gn.genes.iter().zip(genes) {
+                if let Some(t) = g.event(a, b) {
+                    let mut w = wd!(c);
+                    custom::fire_trig(m, t, c.rng, &mut w);
+                }
+            }
+        }
+    }
+    // anger_level: anger_decrement_interval ごとに 1 下げる・いない人は忘れる・angry_threshold 以上のいちばん怒っている人を狙う
+    if let Some(a) = &x.anger {
+        let players = c.players;
+        let st = m.bpx.as_mut().unwrap();
+        if age % a.interval as u64 == 0 {
+            st.anger.retain_mut(|q| {
+                q.1 -= 1;
+                q.1 > 0 && players.iter().any(|p| p.id == q.0 && p.targetable)
+            });
+        }
+        let best = st.anger.iter().filter(|q| q.1 >= a.threshold).max_by_key(|q| q.1).map(|q| q.0);
+        match best {
+            Some(p) if m.ai.target != Some(p) => {
+                st.prey = None;
+                m.ai.target = Some(p);
+            }
+            None if a.remove_below && m.ai.target.is_some_and(|t| st.anger.iter().any(|q| q.0 == t)) => m.ai.target = None,
+            _ => {}
+        }
+    }
+    // heartbeat: interval 秒ごとに心臓の音（LevelSoundEvent heartbeat）
+    if let Some(e) = &x.heartbeat {
+        if age >= m.bpx.as_ref().unwrap().beat_at {
+            let mut w = wd!(c);
+            let sec = custom::eval(m, e, c.rng, &mut w).n().max(0.05);
+            m.bpx.as_mut().unwrap().beat_at = age + (sec * 20.0) as u64;
+            c.actions.push(Action::Sound { mob: m.rid, name: "heartbeat" });
         }
     }
     // hurt_on_condition（毎 tick）
@@ -239,6 +415,58 @@ fn sensors(m: &mut Mob, c: &mut Ctx, x: &X) {
                     }
                 }
                 None => {}
+            }
+        }
+    }
+    // celebrate_hunt: 祝っている間は sound_interval ごとに声・終わったら on_celebration_end_event
+    if let Some(cel) = &x.celebrate {
+        let st = m.bpx.as_mut().unwrap();
+        if st.celebrate_until > 0 {
+            if age >= st.celebrate_until {
+                st.celebrate_until = 0;
+                if let Some(t) = &cel.on_end {
+                    let mut w = wd!(c);
+                    custom::fire_trig(m, t, c.rng, &mut w);
+                }
+            } else if age >= st.celebrate_sound_at {
+                let (lo, hi) = cel.interval;
+                st.celebrate_sound_at = age + ((lo + c.rng.f32() * (hi - lo).max(0.0)) * 20.0).max(1.0) as u64;
+                c.actions.push(Action::Sound { mob: m.rid, name: cel.sound });
+            }
+        }
+    }
+    // group_size（20 tick ごとに半径の中で filters に合う相手を数える。自分も数える）
+    if let Some((r, f)) = &x.group_size {
+        if (c.tick + m.rid) % 20 == 0 {
+            let mut n = 1;
+            for o in nearby(m, c, *r) {
+                let mut w = wd!(c);
+                w.other = Some(o);
+                if custom::check(m, f, c.rng, &mut w) {
+                    n += 1;
+                }
+            }
+            m.bpx.as_mut().unwrap().group_count = n;
+        }
+    }
+    // game_event_movement_tracking: 動いた距離 1 ブロックごとに振動（地上 = 歩く・水 = 泳ぐ・宙 = 羽ばたく）。距離の 1 は推測
+    if let Some((walk, swim, flap)) = x.move_track {
+        let pos = m.pos;
+        let st = m.bpx.as_mut().unwrap();
+        if let Some(l) = st.track_last {
+            let d = ((pos[0] - l[0]).powi(2) + (pos[1] - l[1]).powi(2) + (pos[2] - l[2]).powi(2)).sqrt();
+            if d < 4.0 {
+                st.track_dist += d;
+            }
+        }
+        st.track_last = Some(pos);
+        if st.track_dist >= 1.0 {
+            st.track_dist = 0.0;
+            let water = c.t.is_water(c.sh, [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32]);
+            let emit = if water { swim } else if m.on_ground { walk } else { flap };
+            let damped = x.flags & crate::game::bp::entity::flag::DAMPER != 0;
+            if emit && !damped {
+                super::sculk::vibrate(m.dim, pos, None, super::sculk::VKind::Step);
             }
         }
     }
@@ -732,6 +960,8 @@ fn goals(m: &mut Mob, c: &mut Ctx, x: &X) {
             if g.is_side() {
                 custom_move::side(m, c, k, i);
             }
+        } else if matches!(g.kind, GoalKind::TakeBlock { .. }) {
+            extra::side(m, c, g);
         }
     }
     // 2. 動き（優先の順に、動けたものが動く）
@@ -969,7 +1199,8 @@ fn move_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize, running: bool) -> boo
                 m.ai.goal = None;
                 m.ai.path.clear();
             }
-            if dist <= *radius && see && m.ai.attack_cd == 0 {
+            if dist <= *radius && see && m.ai.attack_cd == 0 && d.bpx.as_deref().is_none_or(|x| extra::may_shoot(m, c, x)) {
+                extra::shot(m);
                 let iv = lo + c.rng.f32() * (hi - lo).max(0.0);
                 m.ai.attack_cd = (iv * 20.0).max(1.0) as u32;
                 let to = [feet[0], (feet[1] + eye[1]) / 2.0, feet[2]];
@@ -1416,6 +1647,16 @@ fn move_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize, running: bool) -> boo
         | GoalKind::SitOnBlock { .. }
         | GoalKind::MergeStone
         | GoalKind::WakeFriends => fight::move_goal(m, c, g, i, running),
+        GoalKind::ChargeHeld { .. } | GoalKind::SendEvent { .. } | GoalKind::Scared | GoalKind::MoveInOut { .. } => extra::move_goal(m, c, g, i, running),
+        GoalKind::TakeBlock { .. } | GoalKind::OpenDoor { .. } | GoalKind::RestrictOpenDoor | GoalKind::RunCrazy { .. } => false,
+        GoalKind::Kinetic { .. }
+        | GoalKind::JumpToBlock { .. }
+        | GoalKind::Hide { .. }
+        | GoalKind::PetSleep { .. }
+        | GoalKind::SearchDig(_)
+        | GoalKind::HorseTrap { .. }
+        | GoalKind::WitherRandom
+        | GoalKind::Dragon(_) => extra2::move_goal(m, c, g, i, running),
         GoalKind::Riding | GoalKind::Float | GoalKind::Other(_) => false,
         GoalKind::NearestTarget { .. } | GoalKind::HurtBy { .. } | GoalKind::OwnerHurtBy | GoalKind::OwnerHurtTarget | GoalKind::Defend { .. } | GoalKind::WhenPushed { .. } => false,
         GoalKind::LookAtPlayer { .. } | GoalKind::LookAround { .. } | GoalKind::LookAtTarget | GoalKind::LookAtEntity { .. } | GoalKind::TimerFlag { .. } => false,
@@ -1523,6 +1764,19 @@ pub fn world_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: 
         s.clear();
         if any {
             s.extend(m.list.values().filter(|x| x.dead.is_none() && !x.boss && x.hang.is_none()).map(Snap::of_mob));
+        }
+    });
+    // is_collidable のモブの箱（physics.rs の SOLIDS。人の立ち方はクライアントが決めるので、ここはモブだけ）
+    super::physics::SOLIDS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.clear();
+        if any {
+            s.extend(
+                m.list
+                    .values()
+                    .filter(|x| x.dead.is_none() && x.def().bpx.as_deref().is_some_and(|b| b.flags & crate::game::bp::entity::flag::COLLIDABLE != 0))
+                    .map(|x| (x.dim, x.rid, super::physics::aabb(x.pos, x.def().width * x.scale(), x.def().height * x.scale()))),
+            );
         }
     });
     LOVERS.with(|l| {
@@ -1718,6 +1972,60 @@ fn do_op(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut Hash
             let st = Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
             ents.spawn_item(shared, sessions, out, st, pos, [0.0, 0.2, 0.0], 10);
         }
+        Op::DropStack { from, stack } => {
+            let Some(src) = m.list.get(&from) else { return };
+            let pos = src.center();
+            // 手の物が見た目から消えたことを見ている人へ
+            send_to(out, &src.viewers, &crate::game::inventory::mob_equipment(from, &src.equipment, 0, 0, &shared.tables));
+            ents.spawn_item(shared, sessions, out, stack, pos, [0.0, 0.2, 0.0], 10);
+        }
+        Op::Loot { from, table, at } => {
+            let Some(src) = m.list.get(&from) else { return };
+            let _dim = crate::game::dim::enter(src.dim);
+            let ctx = defs::LootCtx { killed_by_player: false, looting: 0, on_fire: false, color: 0, difficulty: shared.body.difficulty(), luck: 0 };
+            for st in tables().roll(&table, &ctx, &shared.tables, rng) {
+                ents.spawn_item(shared, sessions, out, st, at, [0.0, 0.2, 0.0], 10);
+            }
+        }
+        Op::Trap { rid } => {
+            let Some(src) = m.list.get(&rid) else { return };
+            let (pos, yaw, dim, def) = (src.pos, src.yaw, src.dim, src.def);
+            let _dim = crate::game::dim::enter(dim);
+            super::lightning::strike(m, shared, sessions, out, pos, None);
+            let Some(skel) = tables().find("minecraft:skeleton") else { return };
+            let mut horses = vec![rid];
+            for _ in 0..3 {
+                let at = [pos[0] + rng.f32() * 4.0 - 2.0, pos[1], pos[2] + rng.f32() * 4.0 - 2.0];
+                horses.push(m.spawn_ex(shared, def, at, yaw, false, Some("minecraft:spring_trap")));
+            }
+            for h in horses {
+                let Some(hp) = m.list.get(&h).map(|x| x.pos) else { continue };
+                let r = m.spawn_ex(shared, skel, hp, yaw, false, Some("minecraft:entity_spawned"));
+                if let Some(x) = m.list.get_mut(&r) {
+                    x.mount = Some(h);
+                }
+            }
+            if let Some(x) = m.list.get_mut(&rid) {
+                let mut w = custom::Wd::sh(shared);
+                custom::fire_w(x, "minecraft:spring_trap", rng, &mut w);
+            }
+        }
+        Op::HomeEvent { rid, event } => {
+            let Some(src) = m.list.get(&rid) else { return };
+            let Some(h) = src.bpx.as_ref().and_then(|s| s.home) else { return };
+            let dim = src.dim;
+            let _dim = crate::game::dim::enter(dim);
+            let at = [h[0].floor() as i32, h[1].floor() as i32, h[2].floor() as i32];
+            let Some(w) = shared.world() else { return };
+            let b = w.block_at(at, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+            let name = shared.blocks.by_hash(b).map(|x| x.name.as_str()).unwrap_or("");
+            // 家のブロックが行動パックの独自ブロックなら、その出来事（ScriptAPI の custom_components は別の人）。
+            // クリーキングの心臓が受けたときの音・粒は BDS で確かめていないので出さない（BDS の中の決まった動き）
+            let _ = (b, &event);
+            if dbg() {
+                eprintln!("独自モブ: {rid} の家のブロック {name} {at:?} に {event}");
+            }
+        }
         Op::Transform { rid } => {
             let Some(x) = m.list.get(&rid) else { return };
             let Some(t) = x.def().bpx.as_ref().and_then(|b| b.transform.clone()) else { return };
@@ -1758,7 +2066,9 @@ fn do_op(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut Hash
                     }
                     if t.health <= 0.0 {
                         let rid = t.rid;
+                        let snap = Snap::of_mob(t);
                         kill(m, shared, ents, sessions, out, rng, rid);
+                        celebrate(m, shared, rng, by, snap);
                     }
                 }
             }
@@ -1982,6 +2292,32 @@ fn do_op(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut Hash
 }
 
 /// モブを倒す（傷で体力が 0 になったとき。ドロップ・経験値はふつうの死に方と同じ）
+/// celebrate_hunt: 倒した相手が celebration_targets に合えば祝い始める（broadcast なら半径の中の同じ種類も）
+fn celebrate(m: &mut Mobs, shared: &Shared, rng: &mut Rng, by: u64, victim: Snap) {
+    let Some(b) = m.list.get_mut(&by) else { return };
+    let Some(cel) = b.def().bpx.as_ref().and_then(|x| x.celebrate.clone()) else { return };
+    let mut w = Wd::sh(shared);
+    w.other = Some(victim);
+    if !custom::check(b, &cel.targets, rng, &mut w) {
+        return;
+    }
+    let (pos, id, dim) = (b.pos, b.def().id.clone(), b.dim);
+    let until = |x: &Mob| x.age + (cel.duration * 20.0) as u64;
+    let mut who = vec![by];
+    if cel.broadcast {
+        let r2 = cel.radius * cel.radius;
+        who.extend(m.list.values().filter(|x| x.rid != by && x.dead.is_none() && x.dim == dim && x.def().id == id && custom::d2(x.pos, pos) <= r2).map(|x| x.rid));
+    }
+    for r in who {
+        if let Some(x) = m.list.get_mut(&r) {
+            let u = until(x);
+            let st = x.bpx.get_or_insert_with(Default::default);
+            st.celebrate_until = u;
+            st.celebrate_sound_at = 0;
+        }
+    }
+}
+
 fn kill(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, rid: u64) {
     let Some(x) = m.list.get_mut(&rid) else { return };
     if x.dead.is_some() {
@@ -2020,7 +2356,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     let held = s.inv.held().cloned();
     let held_name = held.as_ref().map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
     let creative = s.game_mode == 1;
-    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name.clone() };
+    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name.clone(), sleeping: s.body.sleeping };
     // minecraft:npc: /dialogue change で場面が決まっていれば開く。
     // クリエイティブの人には開かない（BDS はクリエイティブで触っても NpcDialogue を送らなかった。クライアントが NPC の編集画面を出す）
     if bx.npc == Some(true) && creative {
@@ -2059,6 +2395,31 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
                 if it.use_item && !creative {
                     consume = true;
                 }
+                // equip_item_slot: equippable のその場所へ手の物を 1 つ着ける（鞍は Saddled の印、ほかは体の物 decor）
+                if let (Some(n), Some(h)) = (it.equip, held.as_ref()) {
+                    if let Some(sl) = bx.equippable.as_ref().and_then(|v| v.iter().find(|s| s.slot == n)) {
+                        let saddle = held_name == "minecraft:saddle";
+                        let empty = if saddle { !x.saddled } else { x.decor.is_none() };
+                        if empty && sl.accepted.iter().any(|a| *a == held_name) {
+                            if saddle {
+                                x.saddled = true;
+                                x.meta_dirty = true;
+                            } else {
+                                let mut one = h.clone();
+                                one.count = 1;
+                                one.stack_id = 0;
+                                x.decor = Some(one);
+                                send_to(out, &x.viewers, &super::ride::body_packet(x, &shared.tables));
+                            }
+                            x.persistent = true;
+                            consume = !creative;
+                            send_to(out, &x.viewers, &super::mob_sound("armor.equip_generic", x.center(), &x.def().id));
+                            if let Some(tr) = &sl.on_equip {
+                                custom::fire_trig(x, tr, rng, &mut w);
+                            }
+                        }
+                    }
+                }
                 if let Some(table) = &it.spawn_items {
                     let ctx = defs::LootCtx { killed_by_player: false, looting: 0, on_fire: false, color: 0, difficulty: shared.body.difficulty(), luck: 0 };
                     let pos = x.center();
@@ -2077,6 +2438,58 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         }
     }
     let x = ents.mobs.list.get_mut(&target).unwrap();
+    // trusting: trust_items を渡すと probability で信じる（trust_event・ハート、だめなら煙）
+    if !used {
+        if let Some((prob, items, ev)) = &bx.trusting {
+            let me = pv.rid as i64;
+            if items.iter().any(|i| *i == held_name) && !x.bpx.as_ref().is_some_and(|s| s.trusted.contains(&me)) {
+                consume = !creative;
+                used = true;
+                if rng.f32() < *prob {
+                    x.bpx.get_or_insert_with(Default::default).trusted.push(me);
+                    x.persistent = true;
+                    send_to(out, &x.viewers, &pk::actor_event(target, 7, 0));
+                    if let Some(t) = ev {
+                        let mut w = Wd::sh(shared);
+                        w.other = Some(Snap::of_player(&pv));
+                        custom::fire_trig(x, t, rng, &mut w);
+                    }
+                } else {
+                    send_to(out, &x.viewers, &pk::actor_event(target, 6, 0));
+                }
+            }
+        }
+    }
+    // giveable: 物を渡すと on_give（cooldown の間は受け取らない）
+    if !used {
+        if let Some(gs) = &bx.giveable {
+            if x.bpx.as_ref().is_none_or(|s| age >= s.give_at) {
+                if let Some((_, cd, on)) = gs.iter().find(|g| g.0.iter().any(|i| *i == held_name)) {
+                    x.bpx.get_or_insert_with(Default::default).give_at = age + *cd as u64;
+                    consume = !creative;
+                    used = true;
+                    if let Some(t) = on {
+                        let mut w = Wd::sh(shared);
+                        w.other = Some(Snap::of_player(&pv));
+                        custom::fire_trig(x, t, rng, &mut w);
+                    }
+                }
+            }
+        }
+    }
+    // bribeable: 物を受け取って覚える（BDS はイルカが宝へ案内する前に使う。案内の振る舞いは無いので受け取るだけ。ハートは推測）
+    if !used {
+        if let Some((items, cd)) = &bx.bribe {
+            if items.iter().any(|i| *i == held_name) && x.bpx.as_ref().is_none_or(|s| age >= s.give_at) {
+                let st = x.bpx.get_or_insert_with(Default::default);
+                st.give_at = age + *cd as u64;
+                st.bribed_at = age.max(1);
+                consume = !creative;
+                used = true;
+                send_to(out, &x.viewers, &pk::actor_event(target, 7, 0));
+            }
+        }
+    }
     // なつかせる（tameable）
     if !used && !x.tamed {
         if let Some(t) = &bx.tameable {

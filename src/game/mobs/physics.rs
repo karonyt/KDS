@@ -4,6 +4,14 @@
 
 use crate::game::session::Shared;
 use crate::game::survival::Kind;
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    /// 行動パックの is_collidable のモブの箱 (次元, runtime id, 箱)。ほかのモブはこの上に立ち、横はぶつかる（custom_ai::world_tick が毎 tick 作る）
+    pub static SOLIDS: RefCell<Vec<(i32, u64, [f32; 6])>> = const { RefCell::new(Vec::new()) };
+    /// 今動かしているモブ (次元, runtime id)。i32::MIN のときは SOLIDS を見ない（落ちるブロック・TNT）
+    pub static CUR: Cell<(i32, u64)> = const { Cell::new((i32::MIN, 0)) };
+}
 
 /// 1 tick の間のブロックの写し。
 #[derive(Default)]
@@ -158,6 +166,19 @@ fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], out: &mut Vec
                 }
             }
         }
+    }
+    let (dim, me) = CUR.with(|c| c.get());
+    if dim != i32::MIN {
+        SOLIDS.with(|s| {
+            for (d, r, o) in s.borrow().iter() {
+                if *d == dim && *r != me && o[0] < hi[0] && o[3] > lo[0] && o[1] < hi[1] && o[4] > lo[1] && o[2] < hi[2] && o[5] > lo[2] {
+                    // 重なっている相手は箱に入れない（中から抜け出せなくなる）
+                    if !(o[0] < b[3] && o[3] > b[0] && o[1] < b[4] && o[4] > b[1] && o[2] < b[5] && o[5] > b[2]) {
+                        out.push(*o);
+                    }
+                }
+            }
+        });
     }
 }
 

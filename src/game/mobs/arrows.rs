@@ -365,6 +365,16 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 break 'walk;
             }
         }
+        // 出た tick には当てない（BDS 1.26.70.3: 1.2 ブロック先のアイアンゴーレム・1.5 ブロック先の壁でも、当たって消える・刺さるのは
+        // 出た次の tick）。KDS は出た tick のうちに当てていたので、近くに当たると AddActor と RemoveActor（刺さりの位置）が
+        // 同じ送りにまとまり、クライアントに矢が空中に残った（12/12 資源4）。BDS と同じく、この tick は当たる所まで動くだけにして
+        // （BDS は出た tick に当たる所への MoveActorDelta）、次の tick にそこから当てる
+        if a.age == 1 && (hit.is_some() || hit_block) {
+            a.pos = stop;
+            let mv = arrow_move(a, 0);
+            send_to(out, &a.viewers, &mv);
+            continue;
+        }
         // スクリプトの projectileHitEntity / projectileHitBlock（購読しているときだけ）
         {
             use crate::script::events::{self as se, k};

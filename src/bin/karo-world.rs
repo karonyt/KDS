@@ -6,6 +6,7 @@
 //!   karo-world diff <db1> <db2> [例の数]  意味で比べる（ブロック・ブロックエンティティ・エンティティの数・プレイヤー・地図。BDS で開いた後の確かめ）
 //!   karo-world stat <world>
 //!   karo-world check <world>         壊れていないか（全チャンクの CRC・globals・状態の JSON・プレイヤーと地図の NBT・残った一時ファイル）
+//!   karo-world hollow <world>        地形の無いチャンク（ブロックエンティティだけ等。地形生成で作り直される）の数と位置
 //!   karo-world biomes <world> [y]    地上のチャンクのバイオーム（Data3D）を数える
 //!   karo-world reset <world> [種]    資源ワールドの作り直し: 地形・プレイヤー・スコアボードを捨て、新しい種で空の KWF にする。
 //!                                    level.dat（ゲームルール・出現地点）・パックの一覧・バイオームの番号・ゲームルールは残す。
@@ -556,6 +557,44 @@ fn biomes(world: &Path, y: i32) -> R<()> {
     Ok(())
 }
 
+/// 地上の「地形の無いチャンク」（source::ungenerated。地形生成があれば読むときに作り直される）を数えて位置・記録の種類・箱などを出す（12/13 資源4 (-25,110) がまるごと空気）
+fn hollow(world: &Path) -> R<()> {
+    let mut n = 0;
+    let mut all = 0;
+    for &(d, rx, rz) in &kwf::list_regions(world)? {
+        if d != 0 {
+            continue;
+        }
+        let mut r = Region::open(&kwf::region_path(world, d, rx, rz))?;
+        for (lx, lz) in r.present() {
+            let (cx, cz) = (rx * 32 + lx, rz * 32 + lz);
+            let pos = bedrock::ChunkPos { x: cx, z: cz, dim: 0 };
+            let Some(c) = r.read(pos)? else { continue };
+            all += 1;
+            if karo_server::world::source::ungenerated(&c) {
+                n += 1;
+                let tags: Vec<String> = c.entries.iter().map(|e| format!("{:#x}", e.tag)).collect();
+                // ブロックエンティティの id と位置（何が書いたかの手がかり）
+                let mut ids = vec![];
+                for e in &c.entries {
+                    if let (bedrock::TAG_BLOCK_ENTITY, kwf::Payload::Raw(v)) = (e.tag, &e.payload) {
+                        let mut rd = karo_server::proto::io::Reader::new(v);
+                        while let Ok(b) = karo_server::proto::nbt::read_compound(&mut rd, karo_server::proto::nbt::Enc::LittleEndian) {
+                            ids.push(format!("{}@{},{},{}", b.str("id").unwrap_or("?"), b.int("x").unwrap_or(0), b.int("y").unwrap_or(0), b.int("z").unwrap_or(0)));
+                            if ids.len() >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                println!("{cx} {cz}  x {}〜{} z {}〜{}  記録 {}  {}", cx * 16, cx * 16 + 15, cz * 16, cz * 16 + 15, tags.join(","), ids.join(" "));
+            }
+        }
+    }
+    println!("中身の無いチャンク {n} / {all}");
+    Ok(())
+}
+
 /// 要塞（エンドポータルの枠）を探して <ワールド>/strongholds.json に書く（エンダーアイが飛ぶ先。mobs/eye.rs）。
 /// 状態表に end_portal_frame があるリージョンだけ、チャンクを y -64〜100 で見る。近い枠（32 以内）を 1 つにまとめ、真ん中を書く。
 fn strongholds(world: &Path) -> R<()> {
@@ -800,6 +839,7 @@ fn main() -> R<()> {
         Some("check") => check(&p(2)),
         Some("savebench") => savebench(&p(2), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(1000), a.get(4).and_then(|v| v.parse().ok()).unwrap_or(3)),
         Some("strongholds") => strongholds(&p(2)),
+        Some("hollow") => hollow(&p(2)),
         Some("biomes") => biomes(&p(2), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(64)),
         Some("hash") => hash(&p(2)),
         Some("keys") => keys(&p(2)),

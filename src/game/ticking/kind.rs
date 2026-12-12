@@ -69,6 +69,8 @@ pub enum K {
     Dripstone,
     /// 大釜（雨・雪がたまる。cauldron.rs）
     Cauldron,
+    /// 濃い硫黄（1.26.70。上の水と下の熱で状態が変わり、蒸気を噴く。sulfur.rs）
+    Sulfur,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -267,6 +269,7 @@ fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
         "icicle" => return K::Icicle,
         "pointed_dripstone" => return K::Dripstone,
         "cauldron" => return K::Cauldron,
+        "potent_sulfur" => return K::Sulfur,
         _ => {}
     }
     if let Some(c) = n.strip_suffix("_concrete_powder") {
@@ -313,6 +316,8 @@ fn build(shared: &Shared) -> Kinds {
             K::Grass | K::Mycelium | K::Ice | K::Snow | K::Fire | K::Farmland | K::Vine | K::LitOre(_) => true,
             // つらら: 根元（attached_bit）でなければとける
             K::Icicle => true,
+            // 濃い硫黄: 生成された物・前から置いてあった物にも状態と予約を入れる
+            K::Sulfur => true,
             K::Cauldron => state::get_i(b, rid, "fill_level") != Some(6),
             // 下がっている鍾乳石: しずくが大釜にたまる
             K::Dripstone => state::get_i(b, rid, "hanging") == Some(1),

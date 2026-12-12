@@ -346,6 +346,8 @@ pub struct Session {
     sent_chunks: HashSet<(i32, i32)>,
     /// sent_chunks の写し（ビットの表）。ほかの人の動きを配るたびに全員分引くので、ハッシュより軽く
     sent_bits: ChunkBits,
+    /// client-side-chunk-generation-enabled=true のとき、送ったのにまだ SavedChunks で知らせていないチャンク
+    csg_saved: Vec<(i32, i32)>,
     center: (i32, i32),
     /// 読み出しのスレッドへ頼むチャンク
     pub chunk_requests: Vec<(i32, i32)>,
@@ -372,6 +374,10 @@ pub struct Session {
     pub pre: super::net_guard::PreGame,
     inv_opened: bool,
     spawn_sent: bool,
+    /// 解放したレシピ（recipe_unlock.rs。保存は recipe_unlocking.unlocked_recipes）
+    pub recipes_done: std::collections::HashSet<String>,
+    /// 解放を確かめ済みのアイテム（番号）
+    pub recipe_items_seen: std::collections::HashSet<i16>,
     pub inv: super::inventory::PlayerInventory,
     pub health: f32,
     pub dead: bool,
@@ -467,6 +473,7 @@ impl Session {
             chunk_radius: 8,
             sent_chunks: HashSet::new(),
             sent_bits: ChunkBits::default(),
+            csg_saved: vec![],
             center: (i32::MIN, i32::MIN),
             chunk_requests: vec![],
             sub_requests: vec![],
@@ -485,6 +492,8 @@ impl Session {
             counted: false,
             pre: Default::default(),
             inv_opened: false,
+            recipes_done: Default::default(),
+            recipe_items_seen: Default::default(),
             spawn_sent: false,
             inv: Default::default(),
             health: 20.0,
@@ -781,7 +790,10 @@ impl Session {
                     self.spawn_sent = true;
                     self.queue(pk::set_actor_data_player(self.runtime_id, self.client_tick));
                     self.queue(pk::set_health(20));
-                    self.queue(crate::data::bds_packet(199)); // UnlockedRecipes
+                    // UnlockedRecipes 型 1: いつも出す分＋その人が解放した分（recipe_unlock.rs）
+                    let init = super::recipe_unlock::initial(&shared.tables, &self.recipes_done);
+                    self.recipes_done.extend(init.iter().cloned());
+                    self.queue(crate::proto::packets_cmd::unlocked_recipes(1, &init));
                     self.queue(pk::play_status(play_status::PLAYER_SPAWN));
                     // BDS は入ったあと、自分の名札（名前）を SetActorData で 1 回送り、位置 [0 0 0] で LevelSoundEvent spawn も鳴らす（12/8 ロビーの比べ）
                     {
@@ -1268,6 +1280,19 @@ impl Session {
                 let nbt = r.bool().unwrap_or(false);
                 self.events.push(Event::PickEntity(uid as u64, nbt));
             }
+            (State::InGame, 27) => {
+                // ActorEvent: 食べている・飲んでいる（57 = EatingItem、data = アイテムの番号 << 16 | meta）。BDS 26.70.3 は
+                // クライアントから来たものを、本人を含む周りの全員へそのまま流す（12/12 gt-join ohe で撮った。BDS は自分では
+                // 食べている間に音も出来事も送らない）。クライアントは届いた 57 で食べる音と粒を出す
+                let rid = r.varu64()?;
+                let ev = r.u8()?;
+                let data = r.vari32()?;
+                if ev == 57 && rid == self.runtime_id && !self.dead {
+                    self.events.push(Event::Broadcast(pk::actor_event(self.runtime_id, 57, data)));
+                } else if std::env::var_os("KARO_DEBUG").is_some() {
+                    eprintln!("ActorEvent: {} rid={rid} ev={ev} data={data}", self.identity.display_name);
+                }
+            }
             (State::InGame, 36) => {
                 // PlayerAction（ブロックの操作が auth input ではなくこちらで来ることがある）
                 let _rid = r.varu64()?;
@@ -1356,8 +1381,37 @@ impl Session {
     }
 
     /// その次元のそのチャンクを持っているはずか。
+    /// 読み出しのスレッドから届いたチャンクを送った（client-side-chunk-generation-enabled=true なら SavedChunks に足す）
+    pub fn chunk_delivered(&mut self, shared: &Shared, dim: i32, x: i32, z: i32) {
+        if shared.config.client_side_chunk_generation && dim == self.dim {
+            self.csg_saved.push((x, z));
+        }
+    }
+
+    /// 送ったチャンクを並べた NetworkChunkPublisherUpdate（BDS 1.26.66 と同じ: true のときだけ・1 回ずつ・チャンクのあと）
+    pub fn take_saved_publisher(&mut self, shared: &Shared) -> Option<Vec<u8>> {
+        if !shared.config.client_side_chunk_generation || self.csg_saved.is_empty() {
+            return None;
+        }
+        let saved = std::mem::take(&mut self.csg_saved);
+        let pos = [self.position[0] as i32, self.position[1] as i32, self.position[2] as i32];
+        let r = (self.chunk_radius * 16) as u32;
+        let mut out = vec![];
+        for part in saved.chunks(9216) {
+            out.extend(pk::network_chunk_publisher_update_saved(pos, r, part));
+        }
+        Some(out)
+    }
+
     pub fn wants_chunk_in(&self, dim: i32, x: i32, z: i32) -> bool {
         self.dim == dim && self.sent_bits.has(x, z)
+    }
+
+    /// 持っているチャンクの四角（次元・中心 x・中心 z・半分の幅・四角の外にもあるか）。
+    /// この四角の外のチャンクは、四角の外の印が無ければ wants_chunk_in が必ず false（位置を配る相手を先に絞る。players.rs）
+    pub fn view_box(&self) -> (i32, i32, i32, i32, bool) {
+        let b = &self.sent_bits;
+        (self.dim, b.origin.0, b.origin.1, b.half, b.outside.is_some())
     }
 
     /// Java の人が持っているチャンクを、統合版の「送ったチャンク」と同じ所に写す（wants_chunk を使う所 — 矢・雷・花火・
@@ -1567,8 +1621,22 @@ impl Session {
         let (resp, dropped, traded) = self.inv.handle_at(&reqs, &shared.tables, self.game_mode == 1, &mut st, self.trading.as_ref());
         self.queue(resp);
         if std::mem::take(&mut self.inv.rejected) {
+            // 番号が合わなかった場所は、いったん空を送る（同じ物のままだとクライアントが番号を直さない）
+            use super::inventory::{inventory_slot, window, Inv};
+            let stale = std::mem::take(&mut *self.inv.stale.borrow_mut());
+            for (inv, slot) in stale {
+                let w = match inv {
+                    Inv::Main => window::INVENTORY,
+                    Inv::Offhand => window::OFFHAND,
+                    Inv::Armor => window::ARMOUR,
+                    _ => continue,
+                };
+                let slot = if inv == Inv::Offhand { 0 } else { slot };
+                self.queue(inventory_slot(w, slot as u32, &None, &shared.tables));
+            }
             self.send_inventory(shared);
         }
+        self.inv.stale.borrow_mut().clear();
         if !st.cursor.is_empty() {
             crate::script::events::cursor(self, shared, &st.cursor);
         }
@@ -1774,9 +1842,11 @@ impl Session {
         if (main.is_none() && off.is_none()) || !ok(main.as_ref()) || slot_locked(main.as_ref()) || slot_locked(off.as_ref()) {
             return;
         }
+        // 番号は付け直さない（BDS 26.70.3 は入れ替えた物の番号をそのまま使う。クライアントも同じ番号のまま入れ替えて
+        // 次の要求でその番号を指すので、付け直すと左手・手の物を画面から動かせなくなる。12/12 資源4 の左手の盾）
         let h = self.inv.held_slot as usize;
-        self.inv.set(Inv::Main, h, off);
-        self.inv.set(Inv::Offhand, 0, main);
+        self.inv.main[h] = off;
+        self.inv.offhand[0] = main;
         self.send_inventory(shared);
         self.events.push(Event::Equipment);
     }
@@ -1809,6 +1879,25 @@ impl Session {
         }
     }
 
+    /// 持ち物に新しく入った物で解放するレシピを送る（UnlockedRecipes 型 2。BDS と同じ）
+    pub fn check_recipe_unlocks(&mut self, shared: &Shared) {
+        let t = &shared.tables;
+        let mut new_items = vec![];
+        // 持ち物（ホットバーと中）だけ。BDS は左手に盾を入れたときは解放せず、ホットバーへ移したときに解放した（12/12 gt-join ohe）
+        for st in self.inv.main.iter().flatten() {
+            if !st.is_empty() && self.recipe_items_seen.insert(st.id) {
+                new_items.push(t.name(st.id).to_string());
+            }
+        }
+        if new_items.is_empty() {
+            return;
+        }
+        let got = super::recipe_unlock::unlock_for(t, new_items.into_iter(), &mut self.recipes_done);
+        if !got.is_empty() {
+            self.queue(crate::proto::packets_cmd::unlocked_recipes(2, &got));
+        }
+    }
+
     pub fn send_inventory(&mut self, shared: &Shared) {
         use super::inventory::{inventory_content, window};
         let t = &shared.tables;
@@ -1833,9 +1922,12 @@ impl Session {
     /// プレイヤーのデータを読む（<ワールド>/players/<xuid>.dat、BDS の player_server_* と同じ形の LittleEndian NBT）。
     pub fn load_data(&mut self, shared: &Shared) {
         let Some(path) = self.data_path(shared) else { return };
-        // まだ書いていない保存（抜けてすぐ入り直した人）を待つ
-        player_io::wait();
-        let b = match std::fs::read(&path) {
+        // まだ書いていない保存（抜けてすぐ入り直した人）があれば、その中身を使う（書き終わりは待たない）
+        let got = match player_io::pending_data(&path) {
+            Some(d) => Ok(d.as_ref().clone()),
+            None => std::fs::read(&path),
+        };
+        let b = match got {
             Ok(b) => b,
             Err(_) => {
                 // karo で初めて: BDS から取り込んだワールドなら BDS の記録（bds-players/）から始める
@@ -1853,6 +1945,7 @@ impl Session {
         self.bds_uid = c.int("UniqueID");
         self.inv.from_nbt(&c, &shared.tables);
         self.extra.from_nbt(&c);
+        self.recipes_done = super::recipe_unlock::from_nbt(&c);
         if let Some(crate::proto::nbt::Value::List(_, p)) = c.get("Pos") {
             if let [crate::proto::nbt::Value::Float(x), crate::proto::nbt::Value::Float(y), crate::proto::nbt::Value::Float(z)] = p.as_slice() {
                 self.position = [*x, *y, *z];
@@ -1920,6 +2013,7 @@ impl Session {
         // 飛んでいるか（BDS と同じ abilities.flying。本体の入れ替えのあとも飛んだまま）
         c.insert("abilities", Value::Compound(Compound(vec![("flying".into(), Value::Byte(self.body.flying as i8))])));
         self.extra.to_nbt(&mut c);
+        super::recipe_unlock::to_nbt(&self.recipes_done, &mut c);
         super::survival::to_nbt(self, &mut c);
         c.insert("DimensionId", Value::Int(self.dim));
         c.insert("identifier", Value::String("minecraft:player".into()));
@@ -2082,15 +2176,15 @@ impl Session {
         self.fall_distance = 0.0;
     }
 
-    fn send_abilities(&mut self) {
+    pub(crate) fn send_abilities(&mut self) {
         use pk::ability::*;
         let play = DOORS_AND_SWITCHES | OPEN_CONTAINERS | ATTACK_PLAYERS | ATTACK_MOBS;
         let mut values = match self.game_mode {
-            0 => BUILD | MINE | play,
             1 => BUILD | MINE | play | MAY_FLY | INSTANT_BUILD | INVULNERABLE,
             2 => play,
-            // スペクテイター: いつも飛んでいて、すり抜ける
-            _ => MAY_FLY | FLYING | INVULNERABLE | NO_CLIP,
+            // スペクテイター: 基本の層はサバイバルと同じで、上にスペクテイターの層（いつも飛んでいて、すり抜ける・飛べる は false）
+            // を重ねる（BDS 1.26.70.3。前は基本の層に MAY_FLY を入れていて、ジャンプ 2 回で飛ぶのをやめ、少しずつ浮いた）
+            _ => BUILD | MINE | play,
         };
         // 飛んでいたら飛んだまま（クリエイティブ ⇔ スペクテイターの切り替えで落とさない）
         match self.game_mode {
@@ -2107,7 +2201,8 @@ impl Session {
             Permission::Operator => values |= OPERATOR_COMMANDS | TELEPORT,
         }
         let command_perm = if self.permission == Permission::Operator { 1 } else { 0 };
-        self.queue(pk::update_abilities(self.runtime_id as i64, values, self.permission as u8, command_perm));
+        let spec = (self.game_mode == 6).then_some(pk::SPECTATOR_LAYER_VALUES);
+        self.queue(pk::update_abilities_spectator(self.runtime_id as i64, values, spec, self.permission as u8, command_perm));
     }
 
     pub fn set_permission(&mut self, p: Permission, allow_cheats: bool) {
@@ -2227,9 +2322,16 @@ impl Session {
         ));
         // 入ったとき・次元を変えたときは、近くをその場で送る（読み込み画面を早く抜ける）
         let first = self.state == State::Spawning || self.dim_changing.is_some();
+        // client-side-chunk-generation-enabled=true: 新しく送るチャンクを Publisher の SavedChunks で知らせる（BDS と同じ。下）
+        let csg = shared.config.client_side_chunk_generation;
+        let queued_before = self.chunk_requests.len();
+        let mut fresh: Vec<(i32, i32)> = vec![];
         for (n, (x, z)) in ring.into_iter().enumerate() {
             if !self.sent_chunks.insert((x, z)) {
                 continue;
+            }
+            if csg {
+                fresh.push((x, z));
             }
             // 出てすぐの近く（約 40 個）はその場で送り、残りは読み出しのスレッドに頼む
             if !shared.worlds.is_empty() && !(first && n < 40) {
@@ -2265,6 +2367,17 @@ impl Session {
                     eprintln!("チャンク {x},{z} を読めない: {e}");
                     self.queue(pk::level_chunk(x, z, d, 0, &empty_chunk_in(d)));
                 }
+            }
+        }
+        // BDS 1.26.66（true のとき）は、送ったチャンクを 1 回ずつ SavedChunks に並べた Publisher を、チャンクのあとに送る。
+        // 中身（LevelChunk）は false と同じだけ送る（gophertunnel で CompatibleWithClientSideChunkGen=true・
+        // server-build-radius-ratio=0.5 でも同じ数だった）。StartGame の印も false のまま（バイト列が同じ）。
+        // 読み出しのスレッドへ回したもの（chunk_requests）は、届けたときに main.rs が chunk_delivered で足す。
+        if csg {
+            let later: HashSet<(i32, i32)> = self.chunk_requests[queued_before.min(self.chunk_requests.len())..].iter().copied().collect();
+            self.csg_saved.extend(fresh.into_iter().filter(|c| !later.contains(c)));
+            if let Some(p) = self.take_saved_publisher(shared) {
+                self.queue(p);
             }
         }
         self.sent_bits.rebuild(&self.sent_chunks, (cx, cz), r + 2);
@@ -2414,20 +2527,27 @@ impl Event {
 
 /// プレイヤーのデータを書くスレッド（save_data が頼み、頼んだ順に書く）。
 pub mod player_io {
-    use std::path::PathBuf;
-    use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+
+    struct Pending {
+        /// まだ書いていない数
+        n: usize,
+        /// まだ書いていない保存の、いちばん新しい中身（ファイルごと。数, 中身）。読むときはこれを使い、書き終わりを待たない
+        latest: HashMap<PathBuf, (usize, Arc<Vec<u8>>)>,
+    }
 
     struct Io {
-        tx: Mutex<mpsc::Sender<(PathBuf, PathBuf, Vec<u8>)>>,
-        /// まだ書いていない数
-        pending: Mutex<usize>,
+        tx: Mutex<mpsc::Sender<(PathBuf, PathBuf, Arc<Vec<u8>>)>>,
+        pending: Mutex<Pending>,
         done: Condvar,
     }
 
     fn io() -> &'static Io {
         static IO: OnceLock<Io> = OnceLock::new();
         IO.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<(PathBuf, PathBuf, Vec<u8>)>();
+            let (tx, rx) = mpsc::channel::<(PathBuf, PathBuf, Arc<Vec<u8>>)>();
             std::thread::spawn(move || {
                 for (dir, path, data) in rx {
                     let _ = std::fs::create_dir_all(&dir);
@@ -2435,33 +2555,55 @@ pub mod player_io {
                         eprintln!("プレイヤーのデータを書けない {}: {e}", path.display());
                     }
                     let io = io();
-                    let mut n = io.pending.lock().unwrap();
-                    *n -= 1;
-                    if *n == 0 {
+                    let mut p = io.pending.lock().unwrap();
+                    p.n -= 1;
+                    if let Some(e) = p.latest.get_mut(&path) {
+                        e.0 -= 1;
+                        if e.0 == 0 {
+                            p.latest.remove(&path);
+                        }
+                    }
+                    if p.n == 0 {
                         io.done.notify_all();
                     }
                 }
             });
-            Io { tx: Mutex::new(tx), pending: Mutex::new(0), done: Condvar::new() }
+            Io { tx: Mutex::new(tx), pending: Mutex::new(Pending { n: 0, latest: HashMap::new() }), done: Condvar::new() }
         })
     }
 
     /// 書くのを頼む
     pub fn write(dir: PathBuf, path: PathBuf, data: Vec<u8>) {
         let io = io();
-        *io.pending.lock().unwrap() += 1;
+        let data = Arc::new(data);
+        {
+            let mut p = io.pending.lock().unwrap();
+            p.n += 1;
+            let e = p.latest.entry(path.clone()).or_insert((0, data.clone()));
+            e.0 += 1;
+            e.1 = data.clone();
+        }
         if io.tx.lock().unwrap().send((dir, path.clone(), data)).is_err() {
-            *io.pending.lock().unwrap() -= 1;
+            let mut p = io.pending.lock().unwrap();
+            p.n -= 1;
+            p.latest.remove(&path);
             eprintln!("プレイヤーのデータを書けない {}: 書くスレッドが無い", path.display());
         }
     }
 
-    /// 頼んだものを全部書き終わるまで待つ（読む前・止める前・入れ替えの前）
+    /// そのファイルの、まだ書いていない保存のうち最後に頼んだ中身（無ければ None。ファイルを読めばよい）。
+    /// 12/12: 前は読む前に全員分の書き終わりを待っていて、200 人の 1 分ごとの保存（1 人ずつ fsync）の最中に入った人がいると、
+    /// 本体のスレッドが数秒〜数十秒止まった（HDD・混んだ機械。散らばった 200 人の試験で 10 秒間 1 tick も回らなかった）
+    pub fn pending_data(path: &Path) -> Option<Arc<Vec<u8>>> {
+        io().pending.lock().unwrap().latest.get(path).map(|e| e.1.clone())
+    }
+
+    /// 頼んだものを全部書き終わるまで待つ（止める前・入れ替えの前）
     pub fn wait() {
         let io = io();
-        let mut n = io.pending.lock().unwrap();
-        while *n > 0 {
-            n = io.done.wait(n).unwrap();
+        let mut p = io.pending.lock().unwrap();
+        while p.n > 0 {
+            p = io.done.wait(p).unwrap();
         }
     }
 }

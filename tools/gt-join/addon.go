@@ -3,7 +3,7 @@ package main
 // 行動パックの部品（12/7、src/game/bp/・mobs/custom_ai.rs）の試験。試験用パック testdata/bppack を KARO_BP_DIRS に入れ、
 // ワールドの world_behavior_packs.json に a7d1c0e2-5b3f-4e8a-9c6d-1f2e3a4b5c6d を書いて起こす。
 //
-//	bpx: 1. t:guard が is_family の filters で t:prey を狙い（on_target_acquired → queue_command の say）、殴って倒す
+//	bpx: 1. t:guard が is_family の filters で t:prey を狙い（on_target_acquired → queue_command の say）、殴って倒す・celebrate_hunt で祝い終わりに say
 //	     2. t:ticker の timer → sequence の has_tag filters → 1 回目は tag、2 回目に say
 //	     3. /event で Molang の set_property（q.property + 2）を 2 回 → アニメーションコントローラーの移り変わり → on_entry の /say
 //	     4. t:pet に触る（interact の filters is_family player）→ say
@@ -26,6 +26,7 @@ package main
 //	    21. equipment: t:knight は鉄の剣（手）と鉄のかぶと（頭）で出る・ダイヤの剣とパンを拾う（持ち物へ。手は鉄の剣のまま）・棒は拾わない・
 //	        死ぬと slot_drop_chance 1.0 の剣とかぶとを落とす
 //	    22. navigation: can_open_doors の t:opener は扉を開けて部屋の中の人へ来る・t:blind は来ない
+//	    23. spell_effects: /effect で弱体化を付けた t:spell に /event t:cast（spell_effects の組を足す）→ 鈍化が付き弱体化が消える（has_mob_effect → say spell-ok）
 //	bpsamples: Mojang のサンプルの行動パックを読んだサーバーで、パックのモブを summon して出るか（BPX_SUMMON=id,id,...。飛び道具は消えてよい）
 
 import (
@@ -140,6 +141,9 @@ func bpx(g *gx) {
 	g.result(g.wait(6, func() bool { return g.said("guard-found") }), "on_target_acquired → queue_command（say guard-found）")
 	g.result(g.wait(12, func() bool { return len(g.findL("t:prey")) == 0 }), "t:guard が t:prey を殴って倒す（nearest_attackable_target の is_family・melee_box_attack）")
 	g.cmd("/kill @e[type=t:guard]")
+
+	// 1b. celebrate_hunt: t:prey（family prey）を倒した t:guard が祝い、1 秒で on_celebration_end_event
+	g.result(g.wait(15, func() bool { return g.said("guard-celebrated") }), "celebrate_hunt → 祝い終わりの出来事（say guard-celebrated）")
 
 	// 2. timer・sequence・has_tag
 	g.cmd(fmt.Sprintf("/summon t:ticker %d %d %d", x-3, y, z))
@@ -738,4 +742,17 @@ func bpGear(g *gx, x, y, z int) {
 	}
 	g.cmd(fmt.Sprintf("/tp @s %.1f %d %.1f", float32(x)+0.5, y, float32(z)+0.5))
 	g.stand(mgl32.Vec3{float32(x) + 0.5, float32(y), float32(z) + 0.5})
+
+	// 23. spell_effects
+	g.cmd(fmt.Sprintf("/summon t:spell %d %d %d", x+3, y, z+3))
+	g.wait(3, func() bool { return len(g.findL("t:spell")) == 1 })
+	g.cmd("/effect @e[type=t:spell] weakness 60 0 true")
+	g.sleep(1.5)
+	g.mu.Lock()
+	early := g.said("spell-ok")
+	g.mu.Unlock()
+	g.cmd("/event entity @e[type=t:spell] t:cast")
+	got := g.wait(4, func() bool { return g.said("spell-ok") })
+	g.result(!early && got, fmt.Sprintf("spell_effects: 組を足すと鈍化が付き弱体化が消える（前 %v・後 %v）", early, got))
+	g.cmd("/kill @e[type=t:spell]")
 }

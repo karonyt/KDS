@@ -195,6 +195,13 @@ pub fn load(packs: &[Pack]) -> Vec<Def> {
                 }
                 let priority = r["priority"].as_i64().unwrap_or(0) as i32;
                 let ul = unlock(&r["unlock"]);
+                // レシピ画面の解放（recipe_unlock.rs）
+                let names = ul.1.iter().flatten().filter_map(|x| match x {
+                    In::Name(n, _, _) => Some(n.clone()),
+                    In::Tag(t, _) => Some(format!("tag:{t}")),
+                    In::Empty => None,
+                });
+                super::recipe_unlock::register_addon(id, ul.0, names.collect());
                 let (shape, inputs, outs) = match kind {
                     "minecraft:recipe_shaped" => {
                         let pat: Vec<Vec<char>> = r["pattern"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(|s| s.chars().collect()).collect();

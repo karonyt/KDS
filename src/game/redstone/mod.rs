@@ -172,21 +172,19 @@ impl Glue {
 pub(crate) fn active_chunks(sessions: &HashMap<ConnId, Session>, shared: &Shared) -> kind::Set<(i32, i32)> {
     let r: i32 = shared.config.props.get("tick-distance").and_then(|v| v.parse().ok()).unwrap_or(4).clamp(2, 12);
     let d = super::dim::current();
-    // 毎 tick 作る（人数 × 約 50 チャンク）ので速いハッシュで
-    let mut set: kind::Set<(i32, i32)> = Default::default();
-    for s in sessions.values() {
-        if s.state != State::InGame || s.dim != d {
-            continue;
-        }
-        let (cx, cz) = ((s.position[0].floor() as i32) >> 4, (s.position[2].floor() as i32) >> 4);
-        for dx in -r..=r {
-            for dz in -r..=r {
-                if dx * dx + dz * dz <= r * r + 1 {
-                    set.insert((cx + dx, cz + dz));
-                }
-            }
-        }
+    // 12/12: 毎 tick 作り直していた（散らばった 200 人で 1 万チャンク・本体の約 3%）。人がチャンクをまたいだ分だけ足し引きする
+    thread_local! {
+        static NEAR: std::cell::RefCell<Vec<crate::game::regions::NearIndex>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let slot = super::dim::idx(d);
+    let mut set = NEAR.with(|n| {
+        let mut n = n.borrow_mut();
+        while n.len() <= slot {
+            n.push(Default::default());
+        }
+        n[slot].update(sessions, d, r, 1);
+        n[slot].set().clone()
+    });
     set.extend(shared.ws.ticking_in(d).iter().copied());
     set
 }
@@ -482,8 +480,11 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                 super::structure_block::redstone_signal(p, on);
             }
             Fx::Note(p, inst, pitch) => {
+                // BDS は BlockEvent（type = 楽器・data = 高さ。音符の粒）を先に送る
+                out.broadcast(sessions, &super::blocks::block_event(p, inst, pitch), None);
                 out.broadcast(sessions, &note_packet(p, inst, pitch), None);
             }
+            Fx::Head(p, inst, note) => head_note(sessions, out, p, inst, note),
             Fx::Bell(p) => {
                 let rid = shared.world().and_then(|w| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(0);
                 super::mobs::bell::ring(sessions, shared, out, super::dim::current(), p, rid, 255);
@@ -523,6 +524,7 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                     }
                 }
             }
+            Fx::Shove(from, dir, prog) => shove(sessions, out, ents, &from, dir, prog),
             Fx::Attach(p) => super::blocks::piston_attach(shared, p),
             Fx::Tnt(p) => {
                 // 火のついた TNT（動き・爆発は mobs/tnt.rs）。ブロックはエンジンが消してある
@@ -549,9 +551,16 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
 /// 音符ブロック: 音（楽器 << 8 | 高さ）と BlockEvent（音符の粒）
 fn note_packet(p: P, inst: i32, pitch: i32) -> Vec<u8> {
     crate::proto::packets::packet(123, |w| {
-        // 位置はブロックの角（BDS 1.26.70.3）
-        w.string("note").vec3([p[0] as f32, p[1] as f32, p[2] as f32]).vari32((inst << 8) | pitch).string(":").bool(false).bool(false).i64(-1).bool(false);
+        // 位置はブロックの角・だれの音かは空（BDS 1.26.70.3）
+        w.string("note").vec3([p[0] as f32, p[1] as f32, p[2] as f32]).vari32((inst << 8) | pitch).string("").bool(false).bool(false).i64(-1).bool(false);
     })
+}
+
+/// 上に頭のある音符ブロック（BDS 1.26.70.3）: BlockEvent（type = 楽器・data = 音符の値）と、
+/// 音 note（楽器 << 8 | 9。高さは音符の値によらず 9）
+fn head_note(sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: P, inst: i32, note: i32) {
+    out.broadcast(sessions, &super::blocks::block_event(p, inst, note), None);
+    out.broadcast(sessions, &note_packet(p, inst, 9), None);
 }
 
 /// ディスペンサー・ドロッパー（ふるまいは blocks/dispense.rs）
@@ -576,8 +585,15 @@ pub fn on_use(sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Ou
             be.insert("powered", Value::Byte(0));
         }
         c.w.set_block_entity(p, Some(be), &shared.blocks, shared.fallback_block);
-        if c.get(kind::side(p, 1)) == shared.air {
+        let above = c.get(kind::side(p, 1));
+        if let Some(h) = engine::head_above(state::short(&shared.blocks, above)) {
+            if let Some(inst) = h {
+                head_note(sessions, out, p, inst, note as i32);
+                crate::game::mobs::sculk::vibrate(crate::game::dim::current(), [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], None, crate::game::mobs::sculk::VKind::Note);
+            }
+        } else if above == shared.air {
             let inst = engine::instrument(state::short(&shared.blocks, c.get(kind::side(p, 0))));
+            out.broadcast(sessions, &super::blocks::block_event(p, inst, note as i32), None);
             out.broadcast(sessions, &note_packet(p, inst, note as i32), None);
             // 鳴った振動（アレイが好きになる・スカルクセンサー）
             crate::game::mobs::sculk::vibrate(crate::game::dim::current(), [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], None, crate::game::mobs::sculk::VKind::Note);
@@ -653,4 +669,82 @@ fn dbg_states(shared: &Shared, r: u32) -> String {
 /// 計測用: 数
 pub fn stats() -> engine::Stats {
     RS[0].lock().map(|g| g.e.stats.clone()).unwrap_or_default()
+}
+
+/// ピストンで動くブロックがエンティティを押す（BDS 1.26.70.3 で gt-join の cmd モード・KARO_ENT_FINE=1 で測った）:
+/// - 動くブロックの箱（元の位置 + 向き × 進み）に体の箱が重なっていれば、体の箱の後ろの端をブロックの前の面にそろえる
+///   （牛 1.5 → 1.95 → 2.45・落ちている物 1.5 → 1.625 → 2.125・人 1.5 → 1.8 → 2.3。上向きは足もとを上の面へ）。
+/// - 村人（pushable だけ）・NPC（pushable も pushable_by_block も無い）も押された。止めるのは pushable の
+///   is_pushable_by_piston: false だけにした（バニラには無い。推測: BDS もこれで止まる）。
+/// - 人: BDS は本人へ自分の MoveActorAbsolute を送る（位置だけ。クライアントは自分でも押されて動く）。
+///   本人がそこへ動かないときは CorrectPlayerMovePrediction で直す（karo は動きの検査が MovePlayer で直す）。
+/// - 縮むとき、頭の前にいたものは戻らない（粘着ピストンでも）。引かれるブロックの先にいるものは押す。
+fn shove(sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut Entities, from: &[P], dir: u8, prog: f32) {
+    let o = kind::side([0, 0, 0], dir);
+    let ax = (0..3).find(|&i| o[i] != 0).unwrap_or(1);
+    let sg = o[ax] as f32;
+    let d = super::dim::current();
+    // 動いているブロックの箱
+    let boxes: Vec<([f32; 3], [f32; 3])> = from
+        .iter()
+        .map(|q| {
+            let lo = [0, 1, 2].map(|i| q[i] as f32 + o[i] as f32 * prog);
+            (lo, lo.map(|v| v + 1.0))
+        })
+        .collect();
+    // 体の箱（下の角, 上の角）から、押した後の位置の差（向きの軸だけ）
+    let push = |lo: [f32; 3], hi: [f32; 3]| -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for (bl, bh) in &boxes {
+            if (0..3).all(|i| lo[i] < bh[i] - 1e-4 && hi[i] > bl[i] + 1e-4) {
+                let dv = if sg > 0.0 { bh[ax] - lo[ax] } else { bl[ax] - hi[ax] };
+                if best.is_none_or(|b| dv.abs() > b.abs()) {
+                    best = Some(dv);
+                }
+            }
+        }
+        best
+    };
+    for m in ents.mobs.list.values_mut() {
+        if m.dim != d || m.dead.is_some() || m.mount.is_some() {
+            continue;
+        }
+        let def = m.def();
+        if def.bpx.as_deref().is_some_and(|b| b.piston == Some(false)) {
+            continue;
+        }
+        let (w, h) = (def.width * m.scale() / 2.0, def.height * m.scale());
+        let lo = [m.pos[0] - w, m.pos[1], m.pos[2] - w];
+        let hi = [m.pos[0] + w, m.pos[1] + h, m.pos[2] + w];
+        if let Some(dv) = push(lo, hi) {
+            m.pos[ax] += dv;
+            m.ai.path.clear();
+            super::mobs::send_pos(m, out);
+        }
+    }
+    for e in ents.items.values_mut() {
+        if e.dim != d {
+            continue;
+        }
+        let lo = [e.pos[0] - 0.125, e.pos[1], e.pos[2] - 0.125];
+        let hi = [e.pos[0] + 0.125, e.pos[1] + 0.25, e.pos[2] + 0.125];
+        if let Some(dv) = push(lo, hi) {
+            e.pos[ax] += dv;
+            e.resend(sessions, out);
+        }
+    }
+    for s in sessions.values_mut() {
+        if s.state != State::InGame || s.dim != d || s.dead || s.game_mode == 6 || s.body.riding.is_some() {
+            continue;
+        }
+        let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
+        let lo = [f[0] - 0.3, f[1], f[2] - 0.3];
+        let hi = [f[0] + 0.3, f[1] + 1.8, f[2] + 0.3];
+        if let Some(dv) = push(lo, hi) {
+            s.position[ax] += dv;
+            let p = s.position;
+            s.queue(crate::proto::packets_cmd::move_actor_absolute(s.runtime_id, p, 1));
+            s.push_moved();
+        }
+    }
 }

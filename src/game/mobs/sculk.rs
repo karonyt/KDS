@@ -211,6 +211,31 @@ pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions:
         let _ = sensed;
         // 行動パックのモブ（investigate_suspicious_location・音符ブロックへ届ける。custom_ai/life.rs）
         super::custom_ai::heard(v.dim, v.pos, v.kind == VKind::Note, now);
+        // 行動パックの vibration_listener + anger_level（16 以内）: 起こした人へ default_annoyingness（投げ物は default_projectile_annoyingness）。
+        // nuisance_filter は人には通るものとして見ない（バニラは warden・inanimate を除くだけ）。音は on_increase_sounds の最初に合うもの
+        if let Some(p) = v.by {
+            for mb in m.list.values_mut() {
+                let Some(a) = mb.def().bpx.as_deref().filter(|x| x.flags & crate::game::bp::entity::flag::VIB != 0).and_then(|x| x.anger.clone()) else { continue };
+                if mb.dim != v.dim || mb.dead.is_some() || (0..3).map(|i| (mb.pos[i] - v.pos[i]).powi(2)).sum::<f32>() > 16.0 * 16.0 {
+                    continue;
+                }
+                let add = if v.kind == VKind::Projectile { a.projectile } else { a.default };
+                let st = mb.bpx.get_or_insert_with(Default::default);
+                let lv = match st.anger.iter_mut().find(|q| q.0 == p) {
+                    Some(q) => {
+                        q.1 = (q.1 + add).min(a.max);
+                        q.1
+                    }
+                    None => {
+                        st.anger.push((p, add.min(a.max)));
+                        add.min(a.max)
+                    }
+                };
+                if let Some((_, snd)) = a.sounds.iter().find(|s| lv >= s.0) {
+                    send_to(out, &mb.viewers, &mob_sound(snd, mb.eye(), &mb.def().id));
+                }
+            }
+        }
         // ウォーデン（16 以内）
         for mb in m.list.values_mut() {
             if mb.dim != v.dim || mb.dead.is_some() || mb.def().special != newmob::Special::Warden {

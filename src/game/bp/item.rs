@@ -21,6 +21,8 @@ pub struct ItemX {
     /// tick
     pub max_draw: u32,
     pub scale_by_draw: bool,
+    /// shooter の charge_on_draw（クロスボウのように引いて溜めておく物。モブの charge_held_item が溜める）
+    pub charge_on_draw: bool,
     /// (category, tick)
     pub cooldown: Option<(String, u32)>,
     /// digger の destroy_speeds（ブロック・速さ）と use_efficiency

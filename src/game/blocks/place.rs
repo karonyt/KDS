@@ -347,6 +347,9 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
                 _ => None,
             };
             next.map(|k| (c.set(clicked, &[("turtle_egg_count", V::S(k))]), "place", u.pos, true))
+        } else if matches!(cn, "leaf_litter" | "pink_petals" | "wildflowers") {
+            // 落ち葉・ピンクの花びら・野の花は 4 枚まで足す（growth 0〜3。12/12 資源4: 1 つしか置けない・落ち葉が重なった）
+            c.i(clicked, "growth").filter(|&k| k < 3).map(|k| (c.set(clicked, &[("growth", V::I(k + 1))]), "place", u.pos, false))
         } else if cn == "snow_layer" {
             c.i(clicked, "height").filter(|&k| k < 7).map(|k| (c.set(clicked, &[("height", V::I(k + 1))]), "place", u.pos, false))
         } else {
@@ -363,7 +366,9 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
     // 置く場所（当てたブロックが草などなら、そこを置き換える。面は上とみなす）
     // スイレン・カエルの卵は水を当てても水の上に置く（水を置き換えない）
     let on_water = matches!(n.as_str(), "waterlily" | "frog_spawn") && matches!(c.name(clicked), "water" | "flowing_water");
-    let (pos, face) = if c.replaceable(u.pos) && clicked != block && !on_water {
+    // 同じ物（4 枚そろった落ち葉など）は置き換えない（12/12 資源4: 落ち葉の上に落ち葉を使うと、変わらないまま無限に使えた）
+    let same = c.name(clicked) == n.as_str();
+    let (pos, face) = if c.replaceable(u.pos) && clicked != block && !on_water && !same {
         (u.pos, 1u8)
     } else {
         let mut s = side(u.pos, u.face);
@@ -392,6 +397,9 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
         rid = c.set(rid, &[("weirdo_direction", V::I(3 - dir as i32)), ("upside_down_bit", V::B(top_half))]);
     } else if is_slab(&n) {
         rid = c.set(rid, &[("minecraft:vertical_half", V::S(if top_half { "top" } else { "bottom" }))]);
+    } else if super::rail::is_rail_name(&n) {
+        // レール: 置く人の向きによらず南北。隣とのつながりは置いたあとに決める（rail.rs）
+        rid = c.set(rid, &[("rail_direction", V::I(super::rail::INITIAL_SHAPE))]);
     } else if has("pillar_axis") {
         let a = match face_axis(face) {
             'x' => "x",
@@ -1116,6 +1124,7 @@ fn needs_floor(n: &str) -> bool {
         || n == "carpet"
         || n.ends_with("pressure_plate")
         || n.ends_with("rail")
+        || n == "leaf_litter"
         || n.ends_with("standing_sign")
         || n == "standing_banner"
         || matches!(n, "redstone_wire" | "unpowered_repeater" | "powered_repeater" | "unpowered_comparator" | "powered_comparator" | "snow_layer" | "cake" | "flower_pot")

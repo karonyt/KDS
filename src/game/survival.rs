@@ -351,7 +351,11 @@ pub struct Body {
     pub breaking: Option<([i32; 3], u64, u64)>,
     /// 盾を使えるようになる時（age。斧で殴られると 5 秒）
     pub shield_ready: u64,
+    /// 盾を構えた・下ろした tick の次まで（旗 73 TransitionBlocking。BDS 26.70.3 は変わった tick だけ立てる）
+    pub block_transition_until: u64,
     pub swimming: bool,
+    /// 這っている（トラップドアの下など 1 マスの高さ。入力の StartCrawling・StopCrawling）
+    pub crawling: bool,
     pub flying: bool,
     pub gliding: bool,
     /// エリトラで飛んでいる tick（20 tick ごとに耐久を 1 減らす）
@@ -445,7 +449,9 @@ impl Default for Body {
             spectator: false,
             breaking: None,
             shield_ready: 0,
+            block_transition_until: 0,
             swimming: false,
+            crawling: false,
             flying: false,
             gliding: false,
             glide_ticks: 0,
@@ -492,6 +498,7 @@ impl Body {
         self.using = None;
         self.last_attacker = None;
         self.gliding = false;
+        self.crawling = false;
         self.glide_ticks = 0;
         self.spin_until = 0;
         self.infest = 0;
@@ -577,7 +584,21 @@ impl Body {
         if self.age < self.spin_until {
             f |= 1 << 56;
         }
-        pk::PlayerMeta { extra_flags: f, breathing: self.breathing || self.air >= self.max_air, air: self.air.clamp(-20, 32767) as i16, air_max: self.max_air as i16, effect_bits: self.effects.visible(), effect_colour: self.effects.colour().0, effect_ambient: self.effects.colour().1, flags2: if self.blocking { 1 << 7 } else { 0 }, ghost: self.spectator, seat: self.riding.map(|r| (r.1, r.2)), bed: self.sleeping, freeze: self.effects.freeze }
+        // 64 番以降: 72 盾で守る・73 構えの途中・114 這う（BDS 1.26.70.3）
+        let flags2 = (if self.blocking { 1 << 8 } else { 0 }) | (if self.age < self.block_transition_until { 1 << 9 } else { 0 }) | (if self.crawling { 1 << 50 } else { 0 });
+        pk::PlayerMeta { extra_flags: f, breathing: self.breathing || self.air >= self.max_air, air: self.air.clamp(-20, 32767) as i16, air_max: self.max_air as i16, effect_bits: self.effects.visible(), effect_colour: self.effects.colour().0, effect_ambient: self.effects.colour().1, flags2, ghost: self.spectator, seat: self.riding.map(|r| (r.1, r.2)), bed: self.sleeping, freeze: self.effects.freeze, height: self.height() }
+    }
+
+    /// 体の高さ（BDS 1.26.70.3 の BoundingBoxHeight: 泳ぐ・這う 0.6、しゃがむ 1.49、ほか 1.8）。
+    /// 滑空中はまだ撮っていないので立った高さのまま
+    pub fn height(&self) -> f32 {
+        if self.swimming || self.crawling {
+            0.6
+        } else if self.sneaking {
+            1.49
+        } else {
+            pk::PLAYER_HEIGHT
+        }
     }
 }
 
@@ -1106,12 +1127,24 @@ pub fn on_input(s: &mut Session, shared: &Shared, flags: u128, before: [f32; 3])
     let shield = shared.tables.shield_id;
     let holds = s.inv.offhand.first().and_then(|x| x.as_ref()).is_some_and(|x| x.id == shield) || s.inv.held().is_some_and(|x| x.id == shield);
     let b = &mut s.body;
-    b.blocking = b.sneaking && holds && b.age >= b.shield_ready && b.using.is_none();
+    // 盾を構える（旗 72 Blocking。前は 1 << 7 = 71 DescendThroughBlock を立てていて、実機で構えなかった）。BDS 26.70.3 はしゃがんだ
+    // その tick に 72 と 73（TransitionBlocking）を立て、次の tick に 73 を消す。下ろすときは 72 を消して 73 を 1 tick（12/12 gt-join ohe）
+    let now = b.sneaking && holds && b.age >= b.shield_ready && b.using.is_none();
+    if now != b.blocking {
+        b.block_transition_until = b.age + 2;
+    }
+    b.blocking = now;
     if has(input::START_SWIMMING) {
         b.swimming = true;
     }
     if has(input::STOP_SWIMMING) {
         b.swimming = false;
+    }
+    if has(input::START_CRAWLING) {
+        b.crawling = true;
+    }
+    if has(input::STOP_CRAWLING) {
+        b.crawling = false;
     }
     if has(input::START_GLIDING) && !b.gliding {
         // エリトラ（耐久が 2 以上残っている）を着ていなければ断る（クライアントの飛ぶ印を消す）。karo.beforeEvents.playerGlide で止めても同じ
@@ -1136,11 +1169,20 @@ pub fn on_input(s: &mut Session, shared: &Shared, flags: u128, before: [f32; 3])
     if has(input::STOP_SPIN_ATTACK) && b.spin_until > b.age {
         b.spin_until = b.age;
     }
-    if has(input::START_FLYING) {
-        b.flying = true;
-    }
-    if has(input::STOP_FLYING) {
-        b.flying = false;
+    if s.game_mode == 6 {
+        // スペクテイターは飛ぶのをやめられない。BDS 1.26.70.3 は StartFlying・StopFlying のたびに能力を送り直す
+        if has(input::START_FLYING) || has(input::STOP_FLYING) {
+            s.body.flying = true;
+            s.send_abilities();
+        }
+    } else {
+        let b = &mut s.body;
+        if has(input::START_FLYING) {
+            b.flying = true;
+        }
+        if has(input::STOP_FLYING) {
+            b.flying = false;
+        }
     }
     if s.dead || !takes_damage(s) {
         return;
@@ -1161,14 +1203,17 @@ pub fn on_input(s: &mut Session, shared: &Shared, flags: u128, before: [f32; 3])
     // テレポートなどの大きな動きは数えない
     if d > 0.0 && d < 2.0 && !s.body.flying {
         if s.body.swimming {
-            exhaust(s, shared, 0.01 * d);
+            exhaust(s, shared, crate::game::bp::entity::player_vals().ex.swim * d);
         } else if s.body.sprinting && (s.position[1] - before[1]).abs() < 1e-4 {
             // 走って地面を進んだ分だけ（跳んで空中にいる間は数えない。BDS 1.26.66: 走る 100 tick で 2.77・走って跳ぶと 2.04）
-            exhaust(s, shared, 0.1 * d);
+            exhaust(s, shared, crate::game::bp::entity::player_vals().ex.sprint * d);
+        } else if crate::game::bp::entity::player_vals().ex.walk > 0.0 && (s.position[1] - before[1]).abs() < 1e-4 {
+            // 歩く（バニラの player.json は 0）
+            exhaust(s, shared, crate::game::bp::entity::player_vals().ex.walk * d);
         }
     }
     if has(input::START_JUMPING) {
-        let p = if s.body.sprinting { 0.2 } else { 0.05 };
+        let p = if s.body.sprinting { crate::game::bp::entity::player_vals().ex.sprint_jump } else { crate::game::bp::entity::player_vals().ex.jump };
         exhaust(s, shared, p);
     }
 }
@@ -1782,7 +1827,8 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
     let feet = s.position[1] - 1.62;
     // 泳ぐ・滑空中は体が横になり、目は足元から 0.4（Java の Pose.SWIMMING の目の高さ）。位置（足元 +1.62）のままだと、
     // 深さ 1 の水を泳いでいても目が水の上に出て息ができた（12/12 資源4）
-    let eye = if s.body.swimming || s.body.gliding { feet + 0.4 } else { s.position[1] };
+    // 這うときも同じ（BDS 1.26.70.3: 頭の高さに石があっても這っていれば窒息しない）
+    let eye = if s.body.swimming || s.body.gliding || s.body.crawling { feet + 0.4 } else { s.position[1] };
     // 体の箱（幅 0.6・高さ 1.8）を少し広げて重なるブロック
     let (x0, x1) = ((x - 0.31).floor() as i32, (x + 0.31).floor() as i32);
     let (z0, z1) = ((z - 0.31).floor() as i32, (z + 0.31).floor() as i32);
@@ -2025,7 +2071,7 @@ fn regenerate(s: &mut Session, shared: &Shared, exhausts: bool) {
         return;
     }
     if heal(s, 1.0, "SelfHeal") > 0.0 && exhausts {
-        exhaust(s, shared, 6.0);
+        exhaust(s, shared, crate::game::bp::entity::player_vals().ex.heal);
     }
 }
 
@@ -2235,6 +2281,10 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
                 start_effect(s, &e);
             }
         }
+        // レシピの解放（持ち物に新しい物が入った。BDS は入ったすぐあとに送る）
+        if s.tick % 5 == 0 {
+            s.check_recipe_unlocks(shared);
+        }
         {
             // この人の次元で（環境のダメージ・空気など。src/game/dim.rs）
             let _dim = super::dim::enter(s.dim);
@@ -2279,13 +2329,8 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
         }
         // 使う時間が過ぎたら食べ終わる（BDS と同じ。もう一度使う合図は要らない）
         java_finish_use(s, shared);
-        // 食べている粒（4 tick ごと。dragonfly の EatAction）
-        if let Some((start, item)) = s.body.using {
-            if (s.body.age - start) % 4 == 3 && shared.body.foods.by_id.contains_key(&item) {
-                let meta = s.inv.held().map(|h| h.meta).unwrap_or(0) as i32;
-                to_all.push((id, pk::actor_event(s.runtime_id, 57, ((item as i32) << 16) | meta)));
-            }
-        }
+        // 食べている粒・音（ActorEvent 57）はサーバーからは送らない。BDS 26.70.3 と同じく、クライアントが送ってくる 57 を
+        // 本人を含む周りへ流す（session.rs の ActorEvent）。前は 4 tick ごとに本人以外へだけ送っていて、本人には何も届かなかった
         // 変わった値を送る
         if s.body.send_health {
             s.body.send_health = false;
@@ -2311,13 +2356,15 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
         let before = s.body.sent_meta;
         if before != Some(m) {
             s.body.sent_meta = Some(m);
-            let p = pk::set_actor_data_player_meta(s.runtime_id, s.client_tick, &m);
+            // 高さ（54）は変わったときだけ（BDS と同じ。毎回入れるとクライアントが体を立った大きさに戻す）
+            let send_height = before.map_or(pk::PLAYER_HEIGHT, |b| b.height) != m.height;
+            let p = pk::set_actor_data_player_update(s.runtime_id, s.client_tick, &m, send_height);
             // 空気だけ変わったなら自分だけ。フラグ・色が変わったら全員へ
-            let only_air = before.is_some_and(|b| b.extra_flags == m.extra_flags && b.effect_bits == m.effect_bits && b.breathing == m.breathing && b.flags2 == m.flags2 && b.ghost == m.ghost && b.bed == m.bed && b.freeze == m.freeze);
+            let only_air = before.is_some_and(|b| b.extra_flags == m.extra_flags && b.effect_bits == m.effect_bits && b.breathing == m.breathing && b.flags2 == m.flags2 && b.ghost == m.ghost && b.bed == m.bed && b.freeze == m.freeze && b.height == m.height);
             // 自分へはクライアントの tick で（古い tick だと自分の画面に当てない）、ほかの人へは 0
             s.queue(p);
             if !only_air {
-                to_all.push((id, pk::set_actor_data_player_meta(s.runtime_id, 0, &m)));
+                to_all.push((id, pk::set_actor_data_player_update(s.runtime_id, 0, &m, send_height)));
             }
         }
     }

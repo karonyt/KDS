@@ -132,6 +132,10 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
                     v.hide_until = x.age + HIDE_TICKS;
                     hid += 1;
                 }
+                // 行動パックのモブの behavior.hide（custom_ai/extra.rs）
+                if let Some(st) = x.bpx.as_mut() {
+                    st.alarm_at = x.age.max(1);
+                }
             }
         }
         m.bells.stats[1] += hid;

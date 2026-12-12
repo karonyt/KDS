@@ -563,13 +563,18 @@ pub fn noise_spawn() -> Option<(i32, i32)> {
 }
 
 pub fn generate_now(w: &crate::world::source::KwfWorld, blocks: &crate::data::Blocks, fallback: u32, x: i32, z: i32) -> bool {
-    let Some(s) = get() else { return false };
+    generate_now_dim(w, 0, blocks, fallback, x, z)
+}
+
+/// 次元つき（その次元を作っていなければ false）。まだ作っていないチャンクへ書き込む前にも使う（source.rs の set_blocks）
+pub fn generate_now_dim(w: &crate::world::source::KwfWorld, dim: i32, blocks: &crate::data::Blocks, fallback: u32, x: i32, z: i32) -> bool {
+    let Some(s) = get_dim(dim) else { return false };
     match s {
-        Server::Flat { subs, data3d } => w.install_generated(crate::world::bedrock::ChunkPos { x, z, dim: 0 }, subs.clone(), data3d.clone(), blocks, fallback),
+        Server::Flat { subs, data3d } => w.install_generated(crate::world::bedrock::ChunkPos { x, z, dim }, subs.clone(), data3d.clone(), blocks, fallback),
         Server::Vanilla { shared, .. } => {
             let g = shared.generate(x, z);
             let (subs, d3) = to_parts(s, &g);
-            let ok = w.install_generated(crate::world::bedrock::ChunkPos { x, z, dim: 0 }, subs, d3, blocks, fallback);
+            let ok = w.install_generated(crate::world::bedrock::ChunkPos { x, z, dim }, subs, d3, blocks, fallback);
             if ok {
                 install_bes(w, &g, blocks, fallback);
                 install_entities(w, &g, blocks, fallback);

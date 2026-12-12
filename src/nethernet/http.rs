@@ -158,6 +158,52 @@ pub struct OfferRequest {
     pub reply: Sender<Result<String, String>>,
 }
 
+/// 同じ TCP の番号で受ける、/v1/join 以外の相手（Java 版の handshake・Java 用 RP の HTTP など）の受け手。
+/// 渡したら受け手が自分のスレッドで扱う（ここの 128KB のスレッドで長く動かさない）
+pub type Foreign = Box<dyn Fn(TcpStream) + Send + Sync>;
+static FOREIGN: std::sync::OnceLock<Foreign> = std::sync::OnceLock::new();
+
+/// 同じ番号で /v1/join 以外も受ける（Geyser のように統合版と Java 版を 1 つの番号で）。2 度目は false
+pub fn set_foreign(f: Foreign) -> bool {
+    FOREIGN.set(f).is_ok()
+}
+
+pub fn foreign_set() -> bool {
+    FOREIGN.get().is_some()
+}
+
+/// 最初のバイトを覗いて /v1/join（NetherNet の合図）かを見分ける。決まるまで少し待つ（最大 5 秒）。
+/// "GET /v1/join"・"POST /v1/join" で始まれば true。それ以外（Java の handshake は長さの varint で始まる・ほかの HTTP）は false
+pub fn is_join_request(s: &TcpStream) -> bool {
+    const P: [&[u8]; 2] = [b"GET /v1/join", b"POST /v1/join"];
+    let start = Instant::now();
+    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut b = [0u8; 16];
+    let mut last = 0;
+    loop {
+        let n = match s.peek(&mut b) {
+            Ok(0) => return true,
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => last,
+            Err(_) => return true,
+        };
+        let got = &b[..n];
+        if P.iter().any(|p| got.len() >= p.len() && &got[..p.len()] == *p) {
+            return true;
+        }
+        if !P.iter().any(|p| p.starts_with(&got[..got.len().min(p.len())])) {
+            return false;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            return true;
+        }
+        if n == last {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        last = n;
+    }
+}
+
 pub fn spawn<F>(listener: TcpListener, status: Arc<RwLock<String>>, offers: F)
 where
     F: Fn(OfferRequest) -> bool + Send + Sync + Clone + 'static,
@@ -173,6 +219,14 @@ where
             let status = status.clone();
             let offers = offers.clone();
             let spawned = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+                // 同じ番号で Java 版なども受けるとき: /v1/join でなければ受け手へ渡す
+                if let Some(f) = FOREIGN.get() {
+                    if !is_join_request(&stream) {
+                        guard(|g| g.leave(peer));
+                        f(stream);
+                        return;
+                    }
+                }
                 let _ = handle(stream, peer, &status, &offers);
                 guard(|g| g.leave(peer));
             });
@@ -282,4 +336,29 @@ fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::R
     )?;
     s.write_all(body)?;
     s.flush()
+}
+
+#[cfg(test)]
+mod same_port_tests {
+    use super::is_join_request;
+    use std::io::Write;
+
+    fn first(bytes: &[u8]) -> bool {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        c.write_all(bytes).unwrap();
+        let (s, _) = l.accept().unwrap();
+        is_join_request(&s)
+    }
+
+    #[test]
+    fn tells_join_from_java_and_rp() {
+        assert!(first(b"GET /v1/join HTTP/1.1\r\n\r\n"));
+        assert!(first(b"POST /v1/join/123 HTTP/1.1\r\n"));
+        // Java の handshake（長さ・番号 0x00）
+        assert!(!first(&[0x10, 0x00, 0x89, 0x06, 0x09]));
+        // Java 用 RP の HTTP
+        assert!(!first(b"GET /karo-abc.zip HTTP/1.1\r\n"));
+        assert!(!first(b"HEAD /karo-abc.zip HTTP/1.1\r\n"));
+    }
 }

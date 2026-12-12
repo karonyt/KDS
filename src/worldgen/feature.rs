@@ -1784,24 +1784,72 @@ impl Features {
         }
     }
 
-    /// around: となりを含む 9 つ（dx -1..=1 の外側、dz の内側の順。4 番が真ん中）
+    /// around: まわり 5×5 のチャンクの 1 段目（dx -2..=2 の外側、dz の内側の順。12 番が真ん中）。
+    ///
+    /// 12/13 に作り方を変えた: 前は 3×3 を 1 つの場に並べ、9 つのチャンクの地物を順に置いていた。となりのチャンク K の地物は、
+    /// K を真ん中にして作ったときには K のさらに外のチャンクの地物（木・葉・洞窟の苔など）も見て決まるのに、ここではそれが無いので、
+    /// 木を置く・置かないが変わる。その違いがチャンク全体に広がり（5×5 にしても E の 930 ブロックが違った）、境目で葉がまっすぐ
+    /// 切れていた（境目をまたいで葉が片側だけの組が、中の 3 倍）。
+    /// いまは、チャンク K の地物を「K のまわり 3×3 の 1 段目だけ」の場で置き、その差分のうち真ん中 C に落ちた分を重ねる。
+    /// K の差分は、どのチャンクを真ん中にしても同じなので、境目の両側が必ず合う。重ねる順は x の小さい順・同じなら z の小さい順で、
+    /// 先に置いたものを後のものが上書きしない（ほかのチャンクの地物どうしは互いを見ない。重なると木が少し食い込むことがある）。
     pub fn finish(&self, ow: &Overworld, around: &[Arc<Proto>]) -> Generated {
-        let c = &around[4];
-        let mut reg = Region { ox: (c.cx - 1) * 16, oz: (c.cz - 1) * 16, min_y: c.min_y, h: c.height, tops: fresh_tops(around.len()), blocks: around.iter().map(|p| p.blocks.clone()).collect(), protos: around, f: self, ow, track: None, bes: vec![], far: Default::default(), ents: vec![] };
-        // x の小さい順・同じなら z の小さい順に（真ん中もその順の 4 番目）。どのチャンクを真ん中にしても、
-        // となりどうしの先後が同じになる（真ん中をいつも最後にすると、A を作るときは B が先、B を作るときは A が先になり、
-        // チャンクの境をまたぐ地物（ダンジョンなど）が片側だけ抜けた）
-        for (i, p) in around.iter().enumerate() {
-            self.decorate(&mut reg, p, i == 4);
-        }
-        let blocks = std::mem::take(&mut reg.blocks[4]);
+        assert_eq!(around.len(), 25, "around は 5×5");
+        let at = |dx: i32, dz: i32| &around[((dx + 2) * 5 + (dz + 2)) as usize];
+        let c = at(0, 0);
         let h = c.height as usize;
+        let mut blocks = c.blocks.clone();
+        // 地物が書いたかどうか（先に書いたものを残す）
+        let mut touched = vec![false; blocks.len()];
+        let mut bes: Vec<([i32; 3], super::structure::Be)> = vec![];
+        let mut ents: Vec<super::structure::Ent> = vec![];
+        for kx in -1..=1 {
+            for kz in -1..=1 {
+                // K = C + (kx, kz) のまわり 3×3
+                let local: Vec<Arc<Proto>> = (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))).map(|(dx, dz)| at(kx + dx, kz + dz).clone()).collect();
+                let k = &local[4];
+                // C は K から見て (-kx, -kz)
+                let cslot = ((1 - kx) * 3 + (1 - kz)) as usize;
+                let mut reg = Region { ox: (k.cx - 1) * 16, oz: (k.cz - 1) * 16, n: 3, center: cslot, min_y: c.min_y, h: c.height, tops: fresh_tops(9), blocks: local.iter().map(|p| p.blocks.clone()).collect(), protos: &local, f: self, ow, track: None, bes: vec![], far: Default::default(), ents: vec![] };
+                self.decorate(&mut reg, k, false);
+                let before = &c.blocks;
+                for (i, (&b, &o)) in reg.blocks[cslot].iter().zip(before.iter()).enumerate() {
+                    if b != o && !touched[i] {
+                        blocks[i] = b;
+                        touched[i] = true;
+                    }
+                }
+                for (p, be) in std::mem::take(&mut reg.bes) {
+                    if !bes.iter().any(|(q, _)| *q == p) {
+                        bes.push((p, be));
+                    }
+                }
+                ents.extend(std::mem::take(&mut reg.ents));
+            }
+        }
+        // 雪と氷（真ん中だけ。いちばん最後）
+        {
+            let local: Vec<Arc<Proto>> = (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))).map(|(dx, dz)| at(dx, dz).clone()).collect();
+            let mut bl: Vec<Vec<u16>> = local.iter().map(|p| p.blocks.clone()).collect();
+            bl[4] = blocks;
+            let mut reg = Region { ox: (c.cx - 1) * 16, oz: (c.cz - 1) * 16, n: 3, center: 4, min_y: c.min_y, h: c.height, tops: fresh_tops(9), blocks: bl, protos: &local, f: self, ow, track: None, bes: vec![], far: Default::default(), ents: vec![] };
+            if self.wants_freeze(c) {
+                self.freeze(&mut reg, c.cx * 16, c.cz * 16);
+            }
+            blocks = std::mem::take(&mut reg.blocks[4]);
+        }
         let mut heights = [0i16; 256];
         for (col, hv) in heights.iter_mut().enumerate() {
             let s = &blocks[col * h..(col + 1) * h];
             *hv = s.iter().rposition(|&b| b != AIR).map(|i| i as i32 + c.min_y + 1).unwrap_or(c.min_y) as i16;
         }
-        Generated { cx: c.cx, cz: c.cz, min_y: c.min_y, height: c.height, blocks, water_layer: vec![], biomes: block_biomes(c), heights, block_entities: std::mem::take(&mut reg.bes), entities: std::mem::take(&mut reg.ents) }
+        Generated { cx: c.cx, cz: c.cz, min_y: c.min_y, height: c.height, blocks, water_layer: vec![], biomes: block_biomes(c), heights, block_entities: bes, entities: ents }
+    }
+
+    /// このチャンクのバイオームに雪と氷（freeze_top_layer）があるか
+    fn wants_freeze(&self, p: &Proto) -> bool {
+        let here: Vec<u16> = p.chunk_qbiomes().collect();
+        self.steps.iter().flatten().any(|&pf| matches!(self.conf[self.placed[pf].conf], Conf::Freeze) && here.iter().any(|&bm| self.biome_has.get(bm as usize).is_some_and(|s| s.contains(&pf))))
     }
 
     fn decorate(&self, reg: &mut Region, p: &Proto, center: bool) {
@@ -4656,6 +4704,9 @@ fn tree_shape(height: i32, y: i32) -> f32 {
 struct Region<'a> {
     ox: i32,
     oz: i32,
+    /// 1 辺のチャンクの数（3 か 5）と、真ん中のスロットの番号
+    n: i32,
+    center: usize,
     min_y: i32,
     h: i32,
     blocks: Vec<Vec<u16>>,
@@ -4682,7 +4733,7 @@ fn fresh_tops(slots: usize) -> Vec<Vec<std::cell::Cell<i16>>> {
 
 impl super::structure::Level for Region<'_> {
     fn add_entity(&mut self, e: super::structure::Ent) {
-        if self.slot(e.pos[0].floor() as i32, e.pos[2].floor() as i32).is_some_and(|(s, _)| s == 4) {
+        if self.slot(e.pos[0].floor() as i32, e.pos[2].floor() as i32).is_some_and(|(s, _)| s == self.center) {
             self.ents.push(e);
         }
     }
@@ -4780,7 +4831,7 @@ impl super::structure::Level for Region<'_> {
         super::structure::Level::height(self, super::structure::Heightmap::WorldSurface, x, z)
     }
     fn add_be(&mut self, p: [i32; 3], be: super::structure::Be) {
-        if self.slot(p[0], p[2]).is_some_and(|(s, _)| s == 4) {
+        if self.slot(p[0], p[2]).is_some_and(|(s, _)| s == self.center) {
             self.bes.retain(|(q, _)| *q != p);
             self.bes.push((p, be));
         }
@@ -4824,10 +4875,11 @@ impl Region<'_> {
     }
     fn slot(&self, x: i32, z: i32) -> Option<(usize, usize)> {
         let (rx, rz) = (x - self.ox, z - self.oz);
-        if !(0..48).contains(&rx) || !(0..48).contains(&rz) {
+        let side = self.n * 16;
+        if !(0..side).contains(&rx) || !(0..side).contains(&rz) {
             return None;
         }
-        Some((((rx / 16) * 3 + rz / 16) as usize, ((rx % 16) * 16 + rz % 16) as usize))
+        Some((((rx / 16) * self.n + rz / 16) as usize, ((rx % 16) * 16 + rz % 16) as usize))
     }
     fn inside(&self, x: i32, z: i32) -> bool {
         self.slot(x, z).is_some()
@@ -4872,7 +4924,7 @@ impl Region<'_> {
     fn biome(&self, x: i32, y: i32, z: i32) -> u16 {
         let p = match self.slot(x, z) {
             Some((s, _)) => &self.protos[s],
-            None => &self.protos[4],
+            None => &self.protos[self.center],
         };
         p.jbiome(x, y, z)
     }
@@ -5015,7 +5067,7 @@ impl Features {
                     safe(w, xc, y, zc, chest[(i + 2) % 4]);
                     let seed = r.next_long();
                     w.bes.retain(|(q, _)| *q != [xc, y, zc]);
-                    if w.slot(xc, zc).is_some_and(|(s, _)| s == 4) {
+                    if w.slot(xc, zc).is_some_and(|(s, _)| s == w.center) {
                         w.bes.push(([xc, y, zc], super::structure::Be::Chest { loot: "loot_tables/chests/simple_dungeon.json", seed }));
                     }
                     break;
@@ -5025,7 +5077,7 @@ impl Features {
         safe(w, x, y, z, spawner);
         const MOBS: [&str; 4] = ["minecraft:skeleton", "minecraft:zombie", "minecraft:zombie", "minecraft:spider"];
         let mob = MOBS[r.next_int_bound(4) as usize];
-        if w.slot(x, z).is_some_and(|(s, _)| s == 4) && is_name(w, x, y, z, "minecraft:spawner") {
+        if w.slot(x, z).is_some_and(|(s, _)| s == w.center) && is_name(w, x, y, z, "minecraft:spawner") {
             w.bes.retain(|(q, _)| *q != [x, y, z]);
             w.bes.push(([x, y, z], super::structure::Be::Spawner { mob }));
         }

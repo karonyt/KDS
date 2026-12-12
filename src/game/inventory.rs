@@ -187,6 +187,9 @@ pub const HORSE_EQUIP: u8 = 27;
 pub struct PlayerInventory {
     /// 要求を断った（呼んだ側が持ち物を送り直す）
     pub rejected: bool,
+    /// 番号が合わなかった場所（送り直すとき、いったん空を送ってから中身を送る。同じ物を送り直しても
+    /// クライアントは番号を書き換えないらしく、12/12 資源4 で左手の盾が何度押しても同じ番号で断られ続けた）
+    pub stale: std::cell::RefCell<Vec<(Inv, usize)>>,
     /// 最後の要求で作った物（終わると CRAFT_RESULT は空にする。Java の窓の見本が読む: java/station.rs）
     pub last_created: Option<Stack>,
     /// 馬の持ち物を開いている（HorseEquip を opened の 0 番へ）
@@ -219,6 +222,7 @@ impl Default for PlayerInventory {
     fn default() -> Self {
         Self {
             rejected: false,
+            stale: Default::default(),
             last_created: None,
             horse: false,
             main: vec![None; 36],
@@ -289,23 +293,27 @@ fn read_slot(r: &mut Reader) -> Result<Slot> {
 }
 
 fn skip_descriptor_count(r: &mut Reader) -> Result<()> {
+    // 26.70: 型（varu32）＋昔の型（u8）＋中身＋数（u16）。型 0 = 空・1 = 名前と meta・2 = MoLang（式と版）・3 = タグ。
+    // 前は型のあとに文字列が来る形で読んでいて、レシピ本から作る要求（CraftRecipeAuto）がまるごと読めず、
+    // 返事を返さないまま捨てていた（12/12 実機: 作った物が閉じると消え、材料が戻る。ログは「パケット 147 を読めない」）
     let variant = r.varu32()?;
-    if variant == 0 {
-        r.vari32()?;
-    } else {
-        let kind = r.string()?;
-        match kind.as_str() {
-            "name" => {
-                r.string()?;
-                r.vari32()?;
-            }
-            _ => {
-                r.string()?;
-                r.vari32()?;
-            }
+    r.u8()?;
+    match variant {
+        0 => {}
+        1 => {
+            r.string()?;
+            r.vari32()?;
         }
+        2 => {
+            r.string()?;
+            r.i16()?;
+        }
+        3 => {
+            r.string()?;
+        }
+        x => return Err(crate::proto::io::DecodeError(format!("知らない材料の型 {x}"))),
     }
-    r.vari32()?;
+    r.u16()?;
     Ok(())
 }
 
@@ -782,6 +790,7 @@ impl PlayerInventory {
         let want = self.resolve(inv, s)?;
         let have = self.get_owned(inv, s.slot as usize, t).map(|x| x.stack_id).unwrap_or(0);
         if want != have {
+            self.stale.borrow_mut().push((inv, s.slot as usize));
             return Err(format!("番号が合わない {:?}/{}: クライアント {want} サーバー {have}", inv, s.slot));
         }
         Ok(inv)

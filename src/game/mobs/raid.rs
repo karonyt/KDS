@@ -274,8 +274,25 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             if bell.is_none() && !r.is_village(shared, c.0, c.1) {
                 continue;
             }
-            s.remove_effect(fx::BAD_OMEN);
-            s.add_effect(fx::RAID_OMEN, amp, OMEN_TICKS, true);
+            // 行動パックの player.json の spell_effects（raid_trigger の出来事で足す組）。無ければバニラと同じ 不吉な予感 → 襲撃の予感 30 秒
+            match &crate::game::bp::entity::player_vals().raid_spell {
+                Some(sp) => {
+                    for r in &sp.remove {
+                        if let Some(id) = fx::id_of(r) {
+                            s.remove_effect(id);
+                        }
+                    }
+                    for (name, ticks, a) in &sp.add {
+                        if let Some(id) = fx::id_of(name) {
+                            s.add_effect(id, if id == fx::RAID_OMEN { amp } else { *a }, *ticks, true);
+                        }
+                    }
+                }
+                None => {
+                    s.remove_effect(fx::BAD_OMEN);
+                    s.add_effect(fx::RAID_OMEN, amp, OMEN_TICKS, true);
+                }
+            }
             r.pending.push((id, bell.as_ref().map(|v| v.center()).unwrap_or(feet), amp + 1, now + OMEN_TICKS as u64, bell.is_some()));
             eprintln!("襲撃: {} が村に入った（強さ {}）→ 30 秒後に始まる {:?}（{}）", s.identity.display_name, amp + 1, feet, match &bell {
                 Some(v) => format!("鐘 {:?} の村・ベッド {}・仕事場 {}・範囲 {:?}〜{:?}", v.bell, v.beds, v.jobs, v.lo, v.hi),
@@ -283,6 +300,26 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             });
         }
         r.checked.retain(|k, _| seen.contains(k));
+    }
+    // 行動パックのモブの raid_trigger: 村（ベッドと仕事場のあるチャンク・鐘の村）に入ったら triggered_event（チャンクが変わったときだけ見る）
+    if now % 20 == 7 {
+        let ids: Vec<u64> = m.list.values().filter(|x| x.dead.is_none() && x.dim == 0 && x.def().bpx.as_ref().is_some_and(|b| b.raid_trigger.is_some())).map(|x| x.rid).collect();
+        for rid in ids {
+            let Some(x) = m.list.get(&rid) else { continue };
+            let (pos, c) = (x.pos, ((x.pos[0].floor() as i32) >> 4, (x.pos[2].floor() as i32) >> 4));
+            if x.bpx.as_ref().and_then(|s| s.raid_chunk) == Some(c) {
+                continue;
+            }
+            let inside = super::bell::village_at(&m.newworld.spots, 0, pos).is_some() || r.is_village(shared, c.0, c.1);
+            let Some(x) = m.list.get_mut(&rid) else { continue };
+            x.bpx.get_or_insert_with(Default::default).raid_chunk = Some(c);
+            if inside {
+                if let Some(t) = x.def().bpx.as_ref().and_then(|b| b.raid_trigger.clone()) {
+                    let mut w = super::custom::Wd::sh(shared);
+                    super::custom::fire_trig(x, &t, rng, &mut w);
+                }
+            }
+        }
     }
     // 襲撃の予感が切れた → 始まる
     if !r.pending.is_empty() {

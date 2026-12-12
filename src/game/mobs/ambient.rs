@@ -36,11 +36,18 @@ static TABLE: LazyLock<HashMap<String, Amb>> = LazyLock::new(|| {
 
 /// 鳴くモブか（乗り物・防具立て・結晶・独自モブは除く）
 fn has(d: &MobDef) -> bool {
+    // 独自モブは ambient_sound_interval を書いたときだけ（書いていない独自モブに BDS が付けるかは確かめていない）
+    if d.custom.is_some() {
+        return d.bpx.as_deref().is_some_and(|x| x.ambient.is_some());
+    }
     d.custom.is_none() && d.vehicle.is_none() && !matches!(d.id.as_str(), "minecraft:armor_stand" | "minecraft:ender_crystal" | "minecraft:tripod_camera" | "minecraft:xp_orb")
 }
 
 /// 頭が水に入ると名前が変わるモブ（mod.rs が水の出入りで metadata を送り直す）
 pub fn water_variant(d: &MobDef) -> bool {
+    if let Some(a) = d.bpx.as_deref().and_then(|x| x.ambient.as_ref()) {
+        return a.water.is_some();
+    }
     TABLE.get(&d.id).is_some_and(|a| a.water.is_some())
 }
 
@@ -55,6 +62,14 @@ pub fn meta_count(m: &Mob) -> u32 {
 /// (間・幅・名前)
 fn values(m: &Mob) -> (f32, f32, &str) {
     let d = m.def();
+    if let Some(a) = d.bpx.as_deref().and_then(|x| x.ambient.as_ref()) {
+        let name = match (&a.baby, &a.water) {
+            (Some(b), _) if m.is_baby() => b.as_str(),
+            (_, Some(w)) if m.head_wet => w.as_str(),
+            _ => a.event.as_str(),
+        };
+        return (a.value, a.range, name);
+    }
     if let Some(a) = TABLE.get(&d.id) {
         let name = match (&a.baby, &a.water) {
             (Some(b), _) if m.is_baby() => b.as_str(),

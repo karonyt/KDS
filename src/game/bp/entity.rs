@@ -203,8 +203,84 @@ pub enum GoalKind {
     /// silverfish_merge_with_stone・silverfish_wake_up_friends
     MergeStone,
     WakeFriends,
+    /// charge_held_item: 狙う相手がいてクロスボウを持ち、まだ溜まっていなければ溜める（items は弾。モブは減らさない）
+    ChargeHeld { items: Vec<String> },
+    /// send_event: 近くの filters に合う相手へ、溜め（cast_duration）のあと出来事を送る（エヴォーカーの wololo）
+    SendEvent { choices: Vec<EventChoice> },
+    /// scared: 雷雨のあいだ怖がって止まる（actor flag SCARED）
+    Scared,
+    /// take_block: 狙いが無いとき chance でまわりの blocks を 1 つ持ち上げる（mobGriefing）
+    TakeBlock { blocks: Vec<String>, chance: f32, xz: (i32, i32), y: (i32, i32) },
+    /// move_indoors・move_outdoors: 空の見えない所・見える所へ歩く（timeout_cooldown 秒おきに探す）
+    MoveInOut { indoors: bool, speed: f32, cooldown: f32 },
+    /// run_around_like_crazy: 飼われていない乗られた体が暴れて振り落とす（ride.rs の buck_at・tamemount の temper）
+    RunCrazy { speed: f32 },
+    /// use_kinetic_weapon: 槍（kinetic_weapon の物）を持って、離れて→突っ込んで→離れる
+    Kinetic { approach: f32, repo: (f32, f32), cool: (f32, f32), reach: f32, min_speed: f32, speed: f32 },
+    /// jump_to_block: cooldown_range おきに search_width・search_height の中のブロックへ跳ぶ（カエル・ヤギ）
+    JumpToBlock { cd: (f32, f32), max_v: f32, forbidden: Vec<String>, min_dist: f32, preferred: Vec<String>, pref_chance: f32, scale: f32, h: i32, w: i32 },
+    /// hide: 鐘が鳴った・襲撃のとき、近くの poi_type（bed）へ逃げて duration 秒いる
+    Hide { duration: f32, poi: String, speed: f32 },
+    /// open_door: 通る扉を開ける（close_door_after で閉める）。restrict_open_door: 夜は開けない
+    OpenDoor { close_after: bool },
+    RestrictOpenDoor,
+    /// pet_sleep_with_owner: 飼い主がベッドで寝ていれば、ベッドへ行って一緒に寝る
+    PetSleep { speed: f32, h: i32, radius: f32 },
+    /// random_search_and_dig（スニッファー）
+    SearchDig(Box<SearchDig>),
+    /// skeleton_horse_trap: within_radius に人が来たら雷と骨の騎手 4 組。duration 秒で消える
+    HorseTrap { radius: f32, duration: f32 },
+    /// wither_random_attack_pos_goal: 相手がいないとき、まわりのでたらめな所へ頭蓋骨を撃つ
+    WitherRandom,
+    /// dragon*（エンダードラゴンの動き。段階ごとに 1 つ）
+    Dragon(DragonPhase),
     /// 読むだけ（今は動かさない）
     Other(Sym),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragonPhase {
+    Holding,
+    Scanning,
+    Charge,
+    Landing,
+    Flaming,
+    Takeoff,
+    Death,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchDig {
+    pub speed: f32,
+    pub retries: u32,
+    pub blocks: Vec<String>,
+    pub radius: f32,
+    pub xz: i32,
+    pub y: i32,
+    pub cd: (f32, f32),
+    pub dig: (f32, f32),
+    pub table: String,
+    pub spawn_after: f32,
+    pub offset: f32,
+    pub on_search: Option<Trig>,
+    pub on_fail_search: Option<Trig>,
+    pub on_dig: Option<Trig>,
+    pub on_found: Option<Trig>,
+    pub on_fail_dig: Option<Trig>,
+    pub on_success: Option<Trig>,
+}
+
+/// send_event の候補（1 つ）
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventChoice {
+    pub weight: f32,
+    pub min: f32,
+    pub max: f32,
+    pub cast: f32,
+    pub cooldown: f32,
+    pub filters: F,
+    /// (遅れ 秒, 出来事)
+    pub seq: Vec<(f32, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -236,7 +312,7 @@ impl Goal {
     }
     /// 動きと関係なく裏で数える振る舞い
     pub fn is_side(&self) -> bool {
-        matches!(self.kind, GoalKind::TimerFlag { .. } | GoalKind::Float) || matches!(&self.kind, GoalKind::Move(k) if mv::is_side(k))
+        matches!(self.kind, GoalKind::TimerFlag { .. } | GoalKind::Float | GoalKind::TakeBlock { .. } | GoalKind::OpenDoor { .. } | GoalKind::RestrictOpenDoor | GoalKind::RunCrazy { .. }) || matches!(&self.kind, GoalKind::Move(k) if mv::is_side(k))
     }
 }
 
@@ -447,6 +523,87 @@ fn goal_of(name: &str, v: &J, props: PropLookup) -> Option<GoalKind> {
             strike: f_or(v, "strike_dist", 2.0),
         },
         "ocelot_sit_on_block" => GoalKind::SitOnBlock { speed },
+        "charge_held_item" => GoalKind::ChargeHeld { items: strs(&v["items"]).iter().map(|s| item_name(s)).collect() },
+        "send_event" => GoalKind::SendEvent {
+            choices: v["event_choices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| EventChoice {
+                    weight: f_or(c, "weight", 1.0),
+                    min: f_or(c, "min_activation_range", 0.0),
+                    max: f_or(c, "max_activation_range", 16.0),
+                    cast: f_or(c, "cast_duration", 0.0),
+                    cooldown: f_or(c, "cooldown_time", 0.0),
+                    filters: c.get("filters").map(|f| filter::parse(f, props)).unwrap_or_default(),
+                    seq: c["sequence"].as_array().into_iter().flatten().filter_map(|x| Some((f_or(x, "base_delay", 0.0), x["event"].as_str()?.to_string()))).collect(),
+                })
+                .filter(|c| !c.seq.is_empty())
+                .collect(),
+        },
+        "scared" => GoalKind::Scared,
+        "take_block" => {
+            let r = |k: &str, d: (f32, f32)| v.get(k).and_then(range).unwrap_or(d);
+            let (x0, x1) = r("xz_range", (-1.0, 1.0));
+            let (y0, y1) = r("y_range", (0.0, 1.0));
+            GoalKind::TakeBlock { blocks: strs(&v["blocks"]).iter().map(|s| item_name(s)).collect(), chance: f_or(v, "chance", 0.05), xz: (x0 as i32, x1 as i32), y: (y0 as i32, y1 as i32) }
+        }
+        "run_around_like_crazy" => GoalKind::RunCrazy { speed: f_or(v, "speed_multiplier", 1.0) },
+        "use_kinetic_weapon" => GoalKind::Kinetic {
+            approach: f_or(v, "approach_distance", 10.0),
+            repo: v.get("reposition_distance").and_then(range).unwrap_or((6.0, 7.0)),
+            cool: v.get("cooldown_distance").and_then(range).unwrap_or((9.0, 11.0)),
+            reach: f_or(v, "weapon_reach_multiplier", 0.5),
+            min_speed: f_or(v, "weapon_min_speed_multiplier", 0.2),
+            speed,
+        },
+        "jump_to_block" => {
+            let names = |k: &str| v[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().or(x["name"].as_str())).map(item_name).collect::<Vec<_>>();
+            GoalKind::JumpToBlock {
+                cd: v.get("cooldown_range").and_then(range).unwrap_or((5.0, 7.0)),
+                max_v: f_or(v, "max_velocity", 1.5),
+                forbidden: names("forbidden_blocks"),
+                min_dist: f_or(v, "minimum_distance", 2.0),
+                preferred: names("preferred_blocks"),
+                pref_chance: f_or(v, "preferred_blocks_chance", 1.0),
+                scale: f_or(v, "scale_factor", 0.7),
+                h: (f_or(v, "search_height", 10.0) as i32).clamp(1, 16),
+                w: (f_or(v, "search_width", 8.0) as i32).clamp(1, 16),
+            }
+        }
+        "hide" => GoalKind::Hide { duration: f_or(v, "duration", 1.0), poi: v["poi_type"].as_str().unwrap_or("bed").to_string(), speed },
+        "open_door" => GoalKind::OpenDoor { close_after: b_or(v, "close_door_after", true) },
+        "restrict_open_door" => GoalKind::RestrictOpenDoor,
+        "pet_sleep_with_owner" => GoalKind::PetSleep { speed, h: (f_or(v, "search_height", 1.0) as i32).clamp(1, 16), radius: f_or(v, "goal_radius", 1.0) },
+        "random_search_and_dig" => GoalKind::SearchDig(Box::new(SearchDig {
+            speed,
+            retries: v["find_valid_position_retries"].as_u64().unwrap_or(5).clamp(1, 32) as u32,
+            blocks: strs(&v["target_blocks"]).iter().map(|s| item_name(s)).collect(),
+            radius: f_or(v, "goal_radius", 1.5),
+            xz: (f_or(v, "search_range_xz", 20.0) as i32).clamp(1, 32),
+            y: (f_or(v, "search_range_y", 3.0) as i32).clamp(0, 16),
+            cd: v.get("cooldown_range").and_then(range).unwrap_or((0.0, 0.0)),
+            dig: v.get("digging_duration_range").and_then(range).unwrap_or((5.0, 10.0)),
+            table: v["item_table"].as_str().unwrap_or("").to_string(),
+            spawn_after: f_or(v, "spawn_item_after_seconds", 0.0),
+            offset: f_or(v, "spawn_item_pos_offset", 0.0),
+            on_search: ev("on_searching_start"),
+            on_fail_search: ev("on_fail_during_searching"),
+            on_dig: ev("on_digging_start"),
+            on_found: ev("on_item_found"),
+            on_fail_dig: ev("on_fail_during_digging"),
+            on_success: ev("on_success"),
+        })),
+        "skeleton_horse_trap" => GoalKind::HorseTrap { radius: f_or(v, "within_radius", 10.0), duration: f_or(v, "duration", 900.0) },
+        "wither_random_attack_pos_goal" => GoalKind::WitherRandom,
+        "dragonholdingpattern" => GoalKind::Dragon(DragonPhase::Holding),
+        "dragonscanning" => GoalKind::Dragon(DragonPhase::Scanning),
+        "dragonchargeplayer" => GoalKind::Dragon(DragonPhase::Charge),
+        "dragonlanding" => GoalKind::Dragon(DragonPhase::Landing),
+        "dragonflaming" => GoalKind::Dragon(DragonPhase::Flaming),
+        "dragontakeoff" => GoalKind::Dragon(DragonPhase::Takeoff),
+        "dragondeath" => GoalKind::Dragon(DragonPhase::Death),
+        "move_indoors" | "move_outdoors" => GoalKind::MoveInOut { indoors: name == "move_indoors", speed: f_or(v, "speed_multiplier", 0.8), cooldown: f_or(v, "timeout_cooldown", 8.0) },
         "silverfish_merge_with_stone" => GoalKind::MergeStone,
         "silverfish_wake_up_friends" => GoalKind::WakeFriends,
         _ => return None,
@@ -496,6 +653,17 @@ pub struct Interact {
     pub swing: bool,
     /// admire・barter（手の物を 1 つ渡す。behavior.admire_item・barter が見る）
     pub give: bool,
+    /// equip_item_slot（equippable のその番号の場所へ手の物を着ける）
+    pub equip: Option<u8>,
+}
+
+/// equippable の 1 つの場所
+#[derive(Clone, Debug, PartialEq)]
+pub struct EquipSlot {
+    pub slot: u8,
+    pub accepted: Vec<String>,
+    pub on_equip: Option<Trig>,
+    pub on_unequip: Option<Trig>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -661,6 +829,24 @@ pub mod flag {
     pub const REFLECT: u32 = 1 << 21;
     /// vibration_damper（自分の出来事が振動を出さない）
     pub const DAMPER: u32 = 1 << 22;
+    /// freezing_immune（凍結の効果を受けない）
+    pub const FREEZE_IMMUNE: u32 = 1 << 23;
+    /// freezing_vulnerable（凍えの傷が 5 倍。BDS のバニラではブレイズ・マグマキューブ・ストライダー）
+    pub const FREEZE_WEAK: u32 = 1 << 24;
+    /// transient（チャンクの記録へ保存しない）
+    pub const TRANSIENT: u32 = 1 << 25;
+    /// pushable_by_entity（近くのモブ・人に押される）
+    pub const PUSH_ENTITY: u32 = 1 << 26;
+    /// can_stand_on_powder_snow（粉雪に沈まない）
+    pub const ON_POWDER: u32 = 1 << 27;
+    /// trade_resupply（付いたときに取引を補充する）
+    pub const RESUPPLY: u32 = 1 << 28;
+    /// trust（信じる人＝繁殖させた人・trusting で懐いた人を defend_trusted_target で守る）
+    pub const TRUST: u32 = 1 << 29;
+    /// vibration_listener（振動を聞く。anger_level と合わせて怒る）
+    pub const VIB: u32 = 1 << 30;
+    /// is_collidable（ほかのモブがこの上に立てる・横はぶつかる。physics.rs の SOLIDS）
+    pub const COLLIDABLE: u32 = 1 << 31;
 }
 
 /// Comps の決まった欄に入らないもの（全部 Option = このかたまりには無い）
@@ -672,6 +858,8 @@ pub struct X {
     pub flags: u32,
     /// 持っている部品の名前（has_component の答え）
     pub comps: Vec<Sym>,
+    /// pushable の is_pushable_by_piston（Some(false) ならピストンで押されない。custom.rs が Comps から入れる）
+    pub piston: Option<bool>,
     pub attack_effect: Option<(String, f32)>,
     pub jump: Option<f32>,
     pub breath: Option<Breath>,
@@ -746,6 +934,189 @@ pub struct X {
     pub life: life::Comps,
     /// on_equipment_changed の (slot の番号, 着けた, 外した)
     pub on_equip: Option<Vec<(u8, Option<Trig>, Option<Trig>)>>,
+    /// movement.*（basic・amphibious・hover・fly・generic・skip・sway・glide・jump・dolphin）の max_turn（1 tick に回る度。既定 30 は推測）
+    pub max_turn: Option<f32>,
+    /// spell_effects（部品が付いたときに足す・消す効果。add は (効果, tick, 強さ)）
+    pub spell: Option<SpellFx>,
+    /// annotation.open_door（木の扉を開けて通る。vdoor.rs）
+    pub open_door: Option<bool>,
+    /// equip_item の (拾わない物, 防具を着るか)
+    pub equip: Option<(Vec<String>, bool)>,
+    /// exhaustion_values（minecraft:player だけ。survival.rs が player_vals で読む）
+    pub exhaustion: Option<Exhaustion>,
+    /// insomnia の days_until_insomnia（minecraft:player だけ。phantom.rs）
+    pub insomnia: Option<f32>,
+    /// raid_trigger の triggered_event（村に入ったら。raid.rs）
+    pub raid_trigger: Option<Trig>,
+    /// group_size の (半径, 数える相手の filters)
+    pub group_size: Option<(f32, F)>,
+    pub celebrate: Option<Celebrate>,
+    /// game_event_movement_tracking の (歩く, 泳ぐ, 羽ばたく)
+    pub move_track: Option<(bool, bool, bool)>,
+    /// mob_effect_immunity の効果の番号
+    pub effect_immune: Option<Vec<i32>>,
+    /// friction_modifier・bounciness・air_drag_modifier（AddActor の属性と体の動き）
+    pub friction_mod: Option<f32>,
+    pub bounce: Option<f32>,
+    pub air_drag: Option<f32>,
+    /// water_movement の drag_factor（既定 0.8）・lava_movement の value（既定 0.02）
+    pub water_drag: Option<f32>,
+    pub lava_speed: Option<f32>,
+    /// ambient_sound_interval
+    pub ambient: Option<Ambient>,
+    /// scheduler の (最短 tick, 最長 tick, 出来事の並び)
+    pub scheduler: Option<(u32, u32, Vec<Trig>)>,
+    pub teleport: Option<Teleport>,
+    pub equippable: Option<Vec<EquipSlot>>,
+    /// offspring の offspring_pairs（相手の種類 → 子の種類）
+    pub offspring: Option<Vec<(String, String)>>,
+    /// rail_movement（トロッコと同じにレールを走る。max_speed は読まない）
+    pub rail: Option<bool>,
+    /// rail_movement の max_speed（1 tick に動く上限。既定はトロッコの 0.4）
+    pub rail_max: Option<f32>,
+    /// rail_sensor の (on_activate, on_deactivate)
+    pub rail_sensor: Option<(Option<Trig>, Option<Trig>)>,
+    /// dash_action の (横, 縦, 間の tick, 水の中でも)
+    pub dash: Option<(f32, f32, u32, bool)>,
+    /// giveable の [(物, 間の tick, on_give)]
+    pub giveable: Option<Vec<(Vec<String>, u32, Option<Trig>)>>,
+    /// bribeable の (物, 間の tick)
+    pub bribe: Option<(Vec<String>, u32)>,
+    /// boostable の (速さの倍, tick, [(物, 減る耐久, 壊れたら替わる物)])
+    pub boost: Option<(f32, u32, Vec<(String, i32, Option<String>)>)>,
+    pub genetics: Option<Genetics>,
+    /// trusting の (確率, 物, trust_event)
+    pub trusting: Option<(f32, Vec<String>, Option<Trig>)>,
+    /// heartbeat の interval（秒。Molang）
+    pub heartbeat: Option<crate::game::bp::molang::Expr>,
+    pub anger: Option<AngerLevel>,
+}
+
+/// anger_level（人ごとの怒り）
+#[derive(Clone, Debug, PartialEq)]
+pub struct AngerLevel {
+    pub threshold: i32,
+    pub boost: i32,
+    pub interval: u32,
+    pub default: i32,
+    pub projectile: i32,
+    pub max: i32,
+    /// (この値以上なら, 音)。上から最初に合うもの
+    pub sounds: Vec<(i32, String)>,
+    pub remove_below: bool,
+    pub nuisance: F,
+}
+
+/// genetics（遺伝子ごとに main・hidden の 2 つの値）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Genetics {
+    pub mutation: f32,
+    pub genes: Vec<Gene>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gene {
+    pub range: (i32, i32),
+    /// (main_allele, hidden_allele, both_allele, birth_event)。範囲は (下, 上)
+    pub variants: Vec<(Option<(i32, i32)>, Option<(i32, i32)>, Option<(i32, i32)>, Option<Trig>)>,
+}
+
+impl Gene {
+    /// (main, hidden) に合う最初の birth_event
+    pub fn event(&self, main: i32, hidden: i32) -> Option<&Trig> {
+        let ok = |r: &Option<(i32, i32)>, v: i32| r.is_none_or(|r| (r.0..=r.1).contains(&v));
+        self.variants
+            .iter()
+            .find(|(m, h, b, _)| (m.is_some() || h.is_some() || b.is_some()) && ok(m, main) && ok(h, hidden) && ok(b, main) && ok(b, hidden))
+            .and_then(|v| v.3.as_ref())
+    }
+}
+
+/// minecraft:teleport（BDS の文書の既定値）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Teleport {
+    pub random: bool,
+    /// random_teleport_cube の半分（ブロック）
+    pub half: [i32; 3],
+    /// 跳ぶ間の秒（min・max_random_teleport_time）
+    pub time: (f32, f32),
+    pub target_distance: f32,
+    pub target_chance: f32,
+    pub light_chance: f32,
+    pub dark_chance: f32,
+}
+
+/// celebrate_hunt（狙った相手を倒したら祝う）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Celebrate {
+    pub targets: F,
+    pub broadcast: bool,
+    pub radius: f32,
+    pub duration: f32,
+    pub sound: &'static str,
+    pub interval: (f32, f32),
+    pub on_end: Option<Trig>,
+}
+
+/// spell_effects
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpellFx {
+    pub add: Vec<(String, i32, i32)>,
+    pub remove: Vec<String>,
+}
+
+/// exhaustion_values（BDS のバニラ player.json の値が既定）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Exhaustion {
+    pub heal: f32,
+    pub jump: f32,
+    pub sprint_jump: f32,
+    pub mine: f32,
+    pub attack: f32,
+    pub walk: f32,
+    pub sprint: f32,
+    pub swim: f32,
+}
+
+impl Default for Exhaustion {
+    fn default() -> Self {
+        Exhaustion { heal: 6.0, jump: 0.05, sprint_jump: 0.2, mine: 0.005, attack: 0.1, walk: 0.0, sprint: 0.1, swim: 0.01 }
+    }
+}
+
+/// minecraft:player の部品の値（行動パックが player.json を上書きしていればその値。無ければバニラ）
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerVals {
+    pub ex: Exhaustion,
+    /// ファントムが湧くまでの眠らない tick（days_until_insomnia × 24000）
+    pub insomnia_ticks: i32,
+    /// 村に入ったときの spell_effects（player.json の組にある spell_effects。raid.rs）
+    pub raid_spell: Option<SpellFx>,
+}
+
+pub fn player_vals() -> &'static PlayerVals {
+    static V: std::sync::OnceLock<PlayerVals> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let x = crate::game::addon::get().and_then(|a| a.entities.iter().find(|e| e.id == "minecraft:player")).map(|e| &e.base.x);
+        PlayerVals {
+            ex: x.and_then(|x| x.exhaustion).unwrap_or_default(),
+            insomnia_ticks: (x.and_then(|x| x.insomnia).unwrap_or(3.0) * 24000.0) as i32,
+            raid_spell: crate::game::addon::get()
+                .and_then(|a| a.entities.iter().find(|e| e.id == "minecraft:player"))
+                .and_then(|e| e.groups.iter().find_map(|g| g.1.x.spell.clone()).or_else(|| e.base.x.spell.clone())),
+        }
+    })
+}
+
+/// ambient_sound_interval（metadata 108〜110 でクライアントが鳴らす）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ambient {
+    pub value: f32,
+    pub range: f32,
+    pub event: String,
+    /// event_names のうち query.is_baby・query.head_is_in_water の名前（ほかの条件は読まない）
+    pub baby: Option<String>,
+    pub water: Option<String>,
 }
 
 /// navigation.*（BDS の既定値。walk のもの）
@@ -811,6 +1182,12 @@ pub struct TradeComp {
 }
 
 impl X {
+    /// open_door（close_door_after）・restrict_open_door があるか
+    pub fn door_goals(&self) -> (Option<bool>, bool) {
+        let open = self.goals.iter().find_map(|g| if let GoalKind::OpenDoor { close_after } = g.kind { Some(close_after) } else { None });
+        (open, self.goals.iter().any(|g| g.kind == GoalKind::RestrictOpenDoor))
+    }
+
     pub fn overlay(&mut self, o: &X) {
         macro_rules! ov {
             ($($f:ident),*) => { $( if o.$f.is_some() { self.$f = o.$f.clone(); } )* };
@@ -818,7 +1195,8 @@ impl X {
         ov!(
             attack_effect, jump, breath, underwater_speed, flying_speed, nav, hurt_on, env, interacts, despawn, nameable, rideable, tameable, breedable, ageable, color, color2, spawn,
             transform, projectile, shooter, area, mob_effect, boss, angry, healable, dot, drying, addrider, home, scale_by_age, input_ground, npc, item_control, attack_cd,
-            entity_sensor, target_sensor, block_sensor, buoyant, xp_expr, break_blocks, explode_lit, jump_strength, power_jump, navx, inventory, shareables, drop_chance, trade, on_equip
+            entity_sensor, target_sensor, block_sensor, buoyant, xp_expr, break_blocks, explode_lit, jump_strength, power_jump, navx, inventory, shareables, drop_chance, trade, on_equip, max_turn, spell, open_door, equip,
+            exhaustion, insomnia, raid_trigger, group_size, celebrate, move_track, effect_immune, friction_mod, bounce, air_drag, water_drag, lava_speed, ambient, scheduler, teleport, equippable, offspring, rail, rail_max, rail_sensor, dash, boost, giveable, bribe, genetics, trusting, heartbeat, anger
         );
         self.life.overlay(&o.life);
         for g in &o.goals {
@@ -878,6 +1256,152 @@ impl X {
             "cannot_be_attacked" => self.flags |= flag::NO_ATTACK,
             "reflect_projectiles" => self.flags |= flag::REFLECT,
             "vibration_damper" => self.flags |= flag::DAMPER,
+            "freezing_immune" => self.flags |= flag::FREEZE_IMMUNE,
+            "freezing_vulnerable" => self.flags |= flag::FREEZE_WEAK,
+            "transient" => self.flags |= flag::TRANSIENT,
+            "pushable_by_entity" => self.flags |= flag::PUSH_ENTITY,
+            // ピストンで押される（redstone/mod.rs の shove）。BDS 1.26.70.3 はこれの無い NPC も押したので、印は要らない
+            "pushable_by_block" => {}
+            "can_stand_on_powder_snow" => self.flags |= flag::ON_POWDER,
+            "trade_resupply" => self.flags |= flag::RESUPPLY,
+            "trust" => self.flags |= flag::TRUST,
+            "vibration_listener" => self.flags |= flag::VIB,
+            "is_collidable" => self.flags |= flag::COLLIDABLE,
+            "trusting" => self.trusting = Some((f_or(v, "probability", 1.0), strs(&v["trust_items"]).iter().map(|s| item_name(s)).collect(), v.get("trust_event").and_then(|e| trig(e, props)))),
+            "heartbeat" => self.heartbeat = crate::game::bp::molang::from_json(&v["interval"]).or_else(|| crate::game::bp::molang::from_json(&serde_json::json!(1.0))),
+            "anger_level" => {
+                // on_increase_sounds の condition は「query.anger_level(this) >= N」の形だけ読む（ほかは常に合う）
+                let sounds = v["on_increase_sounds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| {
+                        let c = s["condition"].as_str().unwrap_or("").replace(' ', "");
+                        let min = c.split(">=").nth(1).and_then(|n| n.parse::<f32>().ok()).unwrap_or(f32::MIN) as i32;
+                        Some((min, s["sound"].as_str()?.to_string()))
+                    })
+                    .collect();
+                self.anger = Some(AngerLevel {
+                    threshold: v["angry_threshold"].as_i64().unwrap_or(80) as i32,
+                    boost: v["angry_boost"].as_i64().unwrap_or(20) as i32,
+                    interval: ((f_or(v, "anger_decrement_interval", 1.0) * 20.0) as u32).max(1),
+                    default: v["default_annoyingness"].as_i64().unwrap_or(0) as i32,
+                    projectile: v["default_projectile_annoyingness"].as_i64().unwrap_or(0) as i32,
+                    max: v["max_anger"].as_i64().unwrap_or(100) as i32,
+                    sounds,
+                    remove_below: b_or(v, "remove_targets_below_angry_threshold", true),
+                    nuisance: v.get("nuisance_filter").map(|f| filter::parse(f, props)).unwrap_or_default(),
+                });
+            }
+            "mob_effect_immunity" => self.effect_immune = Some(strs(&v["mob_effects"]).iter().filter_map(|n| crate::game::effects::id_of(n.trim_start_matches("minecraft:"))).collect()),
+            "rail_movement" => {
+                self.rail = Some(true);
+                self.rail_max = v.get("max_speed").and_then(|x| x.as_f64()).map(|x| x as f32);
+            }
+            "dash_action" => self.dash = Some((f_or(v, "horizontal_momentum", 1.0), f_or(v, "vertical_momentum", 0.1), (f_or(v, "cooldown_time", 1.0) * 20.0) as u32, b_or(v, "can_dash_underwater", false))),
+            "giveable" => {
+                let t = match &v["triggers"] {
+                    J::Array(a) => a.clone(),
+                    J::Object(_) => vec![v["triggers"].clone()],
+                    _ => vec![],
+                };
+                self.giveable = Some(t.iter().map(|g| (strs(&g["items"]).iter().map(|s| item_name(s)).collect(), (f_or(g, "cooldown", 0.0) * 20.0) as u32, g.get("on_give").and_then(|e| trig(e, props)))).collect());
+            }
+            "genetics" => {
+                let rg = |j: &J| -> Option<(i32, i32)> {
+                    match j {
+                        J::Number(n) => n.as_i64().map(|n| (n as i32, n as i32)),
+                        J::Object(_) => Some((j["range_min"].as_i64().unwrap_or(0) as i32, j["range_max"].as_i64().unwrap_or(0) as i32)),
+                        _ => None,
+                    }
+                };
+                self.genetics = Some(Genetics {
+                    mutation: f_or(v, "mutation_rate", 0.03125),
+                    genes: v["genes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|g| Gene {
+                            range: rg(&g["allele_range"]).unwrap_or((0, 0)),
+                            variants: g["genetic_variants"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|x| (rg(&x["main_allele"]), rg(&x["hidden_allele"]), rg(&x["both_allele"]), x.get("birth_event").and_then(|e| trig(e, props))))
+                                .collect(),
+                        })
+                        .collect(),
+                });
+            }
+            "bribeable" => self.bribe = Some((strs(&v["bribe_items"]).iter().map(|s| item_name(s)).collect(), (f_or(v, "bribe_cooldown", 2.0) * 20.0) as u32)),
+            "boostable" => {
+                self.boost = Some((
+                    f_or(v, "speed_multiplier", 1.0),
+                    (f_or(v, "duration", 3.0) * 20.0) as u32,
+                    v["boost_items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|b| Some((item_name(b["item"].as_str()?), b["damage"].as_i64().unwrap_or(1) as i32, b["replace_item"].as_str().map(item_name))))
+                        .collect(),
+                ))
+            }
+            "rail_sensor" => self.rail_sensor = Some((v.get("on_activate").and_then(|t| trig(t, props)), v.get("on_deactivate").and_then(|t| trig(t, props)))),
+            "offspring" => {
+                self.offspring = Some(v["offspring_pairs"].as_object().map(|o| o.iter().filter_map(|(k, b)| Some((k.clone(), b.as_str()?.to_string()))).collect()).unwrap_or_default())
+            }
+            "equippable" => {
+                self.equippable = Some(
+                    v["slots"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|s| EquipSlot {
+                            slot: s["slot"].as_u64().unwrap_or(0) as u8,
+                            accepted: {
+                                let mut a: Vec<String> = strs(&s["accepted_items"]).iter().chain(s["item"].as_str().map(String::from).iter()).map(|n| item_name(n)).collect();
+                                a.dedup();
+                                a
+                            },
+                            on_equip: s.get("on_equip").and_then(|t| trig(t, props)),
+                            on_unequip: s.get("on_unequip").and_then(|t| trig(t, props)),
+                        })
+                        .collect(),
+                )
+            }
+            "teleport" => {
+                let cube = v["random_teleport_cube"].as_array().map(|a| [0, 1, 2].map(|i| a.get(i).and_then(|x| x.as_f64()).unwrap_or(32.0) as f32)).unwrap_or([32.0; 3]);
+                self.teleport = Some(Teleport {
+                    random: b_or(v, "random_teleports", true),
+                    half: cube.map(|c| (c / 2.0).max(1.0) as i32),
+                    time: (f_or(v, "min_random_teleport_time", 0.0), f_or(v, "max_random_teleport_time", 20.0)),
+                    target_distance: f_or(v, "target_distance", 16.0),
+                    target_chance: f_or(v, "target_teleport_chance", 1.0),
+                    light_chance: f_or(v, "light_teleport_chance", 0.01),
+                    dark_chance: f_or(v, "dark_teleport_chance", 0.01),
+                });
+            }
+            "scheduler" => {
+                let (a, b) = ((f_or(v, "min_delay_secs", 0.0) * 20.0) as u32, (f_or(v, "max_delay_secs", 0.0) * 20.0) as u32);
+                self.scheduler = Some((a, b.max(a), v["scheduled_events"].as_array().into_iter().flatten().filter_map(|e| trig(e, props)).collect()));
+            }
+            "friction_modifier" => self.friction_mod = Some(f_or(v, "value", 1.0)),
+            "bounciness" => self.bounce = Some(f_or(v, "value", 0.0)),
+            "air_drag_modifier" => self.air_drag = Some(f_or(v, "value", 1.0)),
+            "water_movement" => self.water_drag = Some(f_or(v, "drag_factor", 0.8)),
+            "lava_movement" => self.lava_speed = Some(f_or(v, "value", 0.02)),
+            "ambient_sound_interval" => {
+                let mut a = Ambient { value: f_or(v, "value", 8.0), range: f_or(v, "range", 16.0), event: v["event_name"].as_str().unwrap_or("ambient").to_string(), baby: None, water: None };
+                for e in v["event_names"].as_array().into_iter().flatten() {
+                    let (c, n) = (e["condition"].as_str().unwrap_or("").replace(' ', ""), e["event_name"].as_str().map(String::from));
+                    match c.trim_start_matches('!').replace("query.", "q.").as_str() {
+                        "q.is_baby" if !c.starts_with('!') => a.baby = n,
+                        "q.head_is_in_water" if !c.starts_with('!') => a.water = n,
+                        _ => {}
+                    }
+                }
+                self.ambient = Some(a);
+            }
             "on_equipment_changed" => {
                 self.on_equip = Some(
                     v["slots"]
@@ -966,6 +1490,7 @@ impl X {
                             spawn_items: i["spawn_items"]["table"].as_str().map(String::from),
                             swing: b_or(i, "swing", false),
                             give: b_or(i, "admire", false) || b_or(i, "barter", false),
+                            equip: i["equip_item_slot"].as_str().and_then(|s| s.parse().ok()).or_else(|| i["equip_item_slot"].as_u64().map(|n| n as u8)),
                         })
                         .collect(),
                 )
@@ -1252,6 +1777,55 @@ impl X {
             "admire_item" | "barter" | "is_pregnant" | "managed_wandering_trader" => {
                 self.life.parse(k, v);
             }
+            "movement.basic" | "movement.amphibious" | "movement.hover" | "movement.fly" | "movement.generic" | "movement.skip" | "movement.sway"
+            | "movement.glide" | "movement.jump" | "movement.dolphin" => self.max_turn = Some(f_or(v, "max_turn", 30.0)),
+            "spell_effects" => {
+                let add = v["add_effects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| Some((e["effect"].as_str()?.to_string(), (f_or(e, "duration", 0.0) * 20.0) as i32, e["amplifier"].as_i64().unwrap_or(0) as i32)))
+                    .collect();
+                let remove = match &v["remove_effects"] {
+                    J::String(s) => vec![s.clone()],
+                    x => strs(x),
+                };
+                self.spell = Some(SpellFx { add, remove });
+            }
+            "annotation.open_door" => self.open_door = Some(true),
+            "equip_item" => {
+                let ex = v["excluded_items"].as_array().into_iter().flatten().filter_map(|i| i["item"].as_str().or(i.as_str()).map(item_name)).collect();
+                self.equip = Some((ex, b_or(v, "can_wear_armor", true)));
+            }
+            "exhaustion_values" => {
+                let d = Exhaustion::default();
+                self.exhaustion = Some(Exhaustion {
+                    heal: f_or(v, "heal", d.heal),
+                    jump: f_or(v, "jump", d.jump),
+                    sprint_jump: f_or(v, "sprint_jump", d.sprint_jump),
+                    mine: f_or(v, "mine", d.mine),
+                    attack: f_or(v, "attack", d.attack),
+                    walk: f_or(v, "walk", d.walk),
+                    sprint: f_or(v, "sprint", d.sprint),
+                    swim: f_or(v, "swim", d.swim),
+                });
+            }
+            "raid_trigger" => self.raid_trigger = ev("triggered_event").or(Some(Trig { event: None, target: Subj::Me, filters: F::True })),
+            "group_size" => self.group_size = Some((f_or(v, "radius", 16.0), v.get("filters").map(|f| filter::parse(f, props)).unwrap_or_default())),
+            "celebrate_hunt" => {
+                let snd = v["celebrate_sound"].as_str().unwrap_or("celebrate");
+                self.celebrate = Some(Celebrate {
+                    targets: v.get("celebration_targets").map(|f| filter::parse(f, props)).unwrap_or_default(),
+                    broadcast: b_or(v, "broadcast", true),
+                    radius: f_or(v, "radius", 16.0),
+                    duration: f_or(v, "duration", 4.0),
+                    sound: Box::leak(snd.to_string().into_boxed_str()),
+                    interval: v.get("sound_interval").and_then(range).unwrap_or((0.0, 0.0)),
+                    on_end: ev("on_celebration_end_event"),
+                });
+            }
+            "game_event_movement_tracking" => self.move_track = Some((b_or(v, "emit_move", true), b_or(v, "emit_swim", true), b_or(v, "emit_flap", false))),
+            "insomnia" => self.insomnia = Some(f_or(v, "days_until_insomnia", 3.0)),
             "break_blocks" => self.break_blocks = Some(strs(&v["breakable_blocks"]).iter().map(|s| item_name(s)).collect()),
             // 読むだけのもの（READ_ONLY。サーバーで動かすことが無い・クライアントのもの・決まった欄で読むもの）
             k if READ_ONLY.contains(&k) => {}
@@ -1304,20 +1878,25 @@ fn nav_of(kind: &str, v: &J) -> Nav {
 }
 
 /// 読むだけの部品（効かない。サーバーで動かすことが無い・クライアントのもの・決まった欄で読むもの）。tools/bp-inventory.py もここを見る
+/// 12/12 に残した理由（バニラの BP にあり Earth で使っていないもの）:
+/// - karo の仕組みに無いもの: dimension_bound（karo のモブはポータルで次元を移らない＝全部が dimension_bound と同じ）。
+/// - クライアントが決めるもの: uses_legacy_friction・uses_uniform_air_drag・variable_max_auto_step・body_rotation_blocked・rotation_locked_to_vehicle・
+///   block_movement_slowdown_immunity・can_stand_on_brittle_ice（もろい氷の上のモブの体の動きは未実装）。
+/// - バニラのモブは Rust で直接書いていて、独自モブ向けの汎用化がまだのもの: genetics・trust・trusting・bribeable・giveable・
+///   dash_action・boostable・anger_level・heartbeat・vibration_listener・suspect_tracking ほか。
 pub const READ_ONLY: &[&str] = &[
-    "conditional_bandwidth_optimization", "is_hidden_when_invisible", "game_event_movement_tracking", "push_through", "pushable_by_entity",
-    "pushable_by_block", "ambient_sound_interval", "renders_when_invisible", "body_rotation_blocked", "movement_sound_distance_offset",
-    "uses_legacy_friction", "uses_uniform_air_drag", "variable_max_auto_step", "spawn_egg_interaction", "block_climber", "balloonable", "offspring",
-    "equip_item", "annotation.open_door", "annotation.break_door", "preferred_path", "apply_knockback_rules", "freezing_immune",
-    "freezing_vulnerable", "can_stand_on_powder_snow", "block_movement_slowdown_immunity", "mob_effect_immunity", "dimension_bound", "transient",
-    "trail", "item_hopper", "insomnia", "exhaustion_values", "group_size", "flocking", "genetics", "equippable", "trade_resupply", "trust",
-    "bribeable", "giveable", "celebrate_hunt", "raid_trigger", "can_join_raid", "dash_action", "boostable",
-    "out_of_control", "rail_movement", "rail_sensor", "free_camera_controlled", "underwater_mount_breathing", "rotation_locked_to_vehicle",
-    "vibration_listener", "suspect_tracking", "anger_level", "heartbeat", "sittable", "hide", "teleport", "grows_crop", "peek", "friction_modifier",
-    "bounciness", "air_drag_modifier", "water_movement", "lava_movement", "scheduler", "strength", "spell_effects", "is_collidable", "fall_damage",
-    "luck", "player.saturation", "player.exhaustion", "player.level", "player.experience", "default_look_angle", "interact_text", "custom_hit_test",
-    "movement.amphibious", "movement.basic", "movement.fly", "movement.generic", "movement.glide", "movement.hover", "movement.jump",
-    "movement.skip", "movement.sway", "movement.dolphin", "can_stand_on_brittle_ice", "not_pickable_from_inside", "rotation_axis_aligned",
+    "conditional_bandwidth_optimization", "is_hidden_when_invisible", "push_through",
+    "renders_when_invisible", "body_rotation_blocked", "movement_sound_distance_offset",
+    "uses_legacy_friction", "uses_uniform_air_drag", "variable_max_auto_step", "spawn_egg_interaction", "balloonable",
+    "annotation.break_door", "preferred_path", "apply_knockback_rules",
+    "block_movement_slowdown_immunity", "dimension_bound",
+    "trail", "item_hopper", "flocking",
+    "can_join_raid",
+    "out_of_control", "free_camera_controlled", "underwater_mount_breathing", "rotation_locked_to_vehicle",
+    "suspect_tracking", "sittable", "hide", "grows_crop", "peek",
+    "strength", "fall_damage",
+    "luck", "player.saturation", "player.exhaustion", "player.level", "player.experience", "default_look_angle", "interact_text", "block_climber",
+    "can_stand_on_brittle_ice", "not_pickable_from_inside", "rotation_axis_aligned",
     "body_rotation_always_follows_head", "conditional_bandwidth", "on_wake", "entity_armor_equipment_slot_mapping",
 ];
 
@@ -1375,6 +1954,60 @@ mod tests {
 
     /// 戦い・狙い・飼い主の部品（バニラの定義の引数の形）
     #[test]
+    fn parse_vanilla_parts() {
+        // バニラの行動パックの形（data/vanilla/1.26.66/bp/entities の zombie・sulfur_cube・blaze・fishing_hook・sheep から）
+        let j: J = serde_json::from_str(
+            r#"{"minecraft:mob_effect_immunity":{"mob_effects":["freezing","poison"]},"minecraft:freezing_immune":{},"minecraft:freezing_vulnerable":{},
+                "minecraft:transient":{},"minecraft:friction_modifier":{"value":0.3},"minecraft:bounciness":{"value":0.5},"minecraft:air_drag_modifier":{"value":0.01},
+                "minecraft:water_movement":{"drag_factor":0.9},"minecraft:lava_movement":{"value":0.32},"minecraft:pushable_by_entity":{},"minecraft:can_stand_on_powder_snow":{},"minecraft:trade_resupply":{},"minecraft:trust":{},"minecraft:vibration_listener":{},
+                "minecraft:trusting":{"probability":0.33,"trust_items":["salmon"],"trust_event":{"event":"x:trust"}},"minecraft:heartbeat":{"interval":"2.0 - math.clamp(query.anger_level / 80 * 1.5, 0, 1.5)"},
+                "minecraft:anger_level":{"angry_threshold":80,"angry_boost":20,"anger_decrement_interval":1.0,"default_annoyingness":35,"default_projectile_annoyingness":10,"max_anger":150,"on_increase_sounds":[{"condition":"query.anger_level(this) >= 40","sound":"listening_angry"},{"condition":"query.anger_level(this) >= 0","sound":"listening"}]},
+                "minecraft:dash_action":{"vertical_momentum":0.1,"cooldown_time":2,"horizontal_momentum":42},
+                "minecraft:boostable":{"speed_multiplier":1.35,"duration":3.0,"boost_items":[{"item":"carrotOnAStick","damage":2,"replace_item":"fishing_rod"}]},
+                "minecraft:giveable":{"triggers":{"cooldown":3.0,"items":["bamboo"],"on_give":{"event":"x:calm"}}},"minecraft:bribeable":{"bribe_items":["salmon"]},
+                "minecraft:genetics":{"mutation_rate":0.03125,"genes":[{"name":"g","allele_range":{"range_min":0,"range_max":15},"genetic_variants":[{"main_allele":0,"birth_event":{"event":"x:lazy"}},{"both_allele":{"range_min":4,"range_max":7},"birth_event":{"event":"x:weak"}}]}]},"minecraft:rail_movement":{},"minecraft:rail_sensor":{"on_activate":{"event":"x:on"}},
+                "minecraft:offspring":{"offspring_pairs":{"x:a":"x:b"}},
+                "minecraft:equippable":{"slots":[{"slot":0,"item":"saddle","accepted_items":["saddle"],"on_equip":{"event":"x:saddled"}}]},
+                "minecraft:teleport":{"random_teleports":true,"max_random_teleport_time":30,"random_teleport_cube":[32,32,32],"target_distance":16,"target_teleport_chance":0.05,"light_teleport_chance":0.05},
+                "minecraft:scheduler":{"max_delay_secs":10,"scheduled_events":[{"event":"x:a","filters":{"test":"hourly_clock_time","operator":"<","value":8000}},{"event":"x:b"}]},
+                "minecraft:ambient_sound_interval":{"event_name":"ambient","event_names":[{"condition":"query.is_baby","event_name":"ambient.baby"}],"range":16.0,"value":6.0}}"#,
+        )
+        .unwrap();
+        let mut x = X::default();
+        let props = |_: &str| None;
+        for (k, v) in j.as_object().unwrap() {
+            assert!(x.parse(k, v, &props), "{k}");
+        }
+        use crate::game::effects as fx;
+        assert_eq!(x.effect_immune.as_deref(), Some(&[fx::FREEZING, fx::POISON][..]));
+        assert_eq!(x.flags, flag::FREEZE_IMMUNE | flag::FREEZE_WEAK | flag::TRANSIENT | flag::PUSH_ENTITY | flag::ON_POWDER | flag::RESUPPLY | flag::TRUST | flag::VIB);
+        let an = x.anger.as_ref().unwrap();
+        assert_eq!((an.threshold, an.boost, an.interval, an.default, an.projectile, an.max), (80, 20, 20, 35, 10, 150));
+        assert_eq!(an.sounds, vec![(40, "listening_angry".to_string()), (0, "listening".to_string())]);
+        assert!(x.heartbeat.is_some() && x.trusting.as_ref().is_some_and(|t| t.0 == 0.33));
+        assert_eq!(x.dash, Some((42.0, 0.1, 40, false)));
+        let b = x.boost.as_ref().unwrap();
+        assert_eq!((b.0, b.1, b.2[0].1, b.2[0].2.as_deref()), (1.35, 60, 2, Some("minecraft:fishing_rod")));
+        assert_eq!(x.giveable.as_ref().unwrap()[0].1, 60);
+        let g = &x.genetics.as_ref().unwrap().genes[0];
+        assert_eq!((g.event(0, 9).and_then(|t| t.event.as_deref()), g.event(5, 6).and_then(|t| t.event.as_deref()), g.event(5, 2).is_none()), (Some("x:lazy"), Some("x:weak"), true));
+        assert_eq!(x.offspring.as_deref(), Some(&[("x:a".to_string(), "x:b".to_string())][..]));
+        assert_eq!((x.rail, x.rail_sensor.as_ref().and_then(|r| r.0.as_ref()).and_then(|t| t.event.as_deref())), (Some(true), Some("x:on")));
+        let eq = &x.equippable.as_ref().unwrap()[0];
+        assert_eq!((eq.slot, eq.accepted.as_slice(), eq.on_equip.as_ref().and_then(|t| t.event.as_deref())), (0, &["minecraft:saddle".to_string()][..], Some("x:saddled")));
+        let tp = x.teleport.as_ref().unwrap();
+        assert_eq!((tp.half, tp.time, tp.target_chance), ([16, 16, 16], (0.0, 30.0), 0.05));
+        let sc = x.scheduler.as_ref().unwrap();
+        assert_eq!((sc.0, sc.1, sc.2.len(), sc.2[1].event.as_deref()), (0, 200, 2, Some("x:b")));
+        assert_eq!((x.friction_mod, x.bounce, x.air_drag, x.water_drag, x.lava_speed), (Some(0.3), Some(0.5), Some(0.01), Some(0.9), Some(0.32)));
+        let a = x.ambient.as_ref().unwrap();
+        assert_eq!((a.value, a.range, a.event.as_str(), a.baby.as_deref(), a.water.as_deref()), (6.0, 16.0, "ambient", Some("ambient.baby"), None));
+        for k in ["freezing_immune", "transient", "teleport", "equippable", "offspring", "rail_movement", "rail_sensor", "can_stand_on_powder_snow", "scheduler", "pushable_by_entity", "bounciness", "mob_effect_immunity", "ambient_sound_interval", "lava_movement"] {
+            assert!(!READ_ONLY.contains(&k), "{k}");
+        }
+    }
+
+    #[test]
     fn parse_fight() {
         let j: J = serde_json::from_str(
             r#"{"minecraft:behavior.swell":{"priority":2,"start_distance":2.5,"stop_distance":6},
@@ -1409,6 +2042,71 @@ mod tests {
     }
 
     #[test]
+    fn parse_extra_goals() {
+        // バニラ 1.26.66 の pillager・evocation_illager・panda・enderman・villager から
+        let j: J = serde_json::from_str(
+            r#"{"minecraft:behavior.charge_held_item":{"items":["minecraft:arrow"],"priority":3},
+                "minecraft:behavior.send_event":{"event_choices":[{"cast_duration":3,"max_activation_range":16,"filters":{"all_of":[{"subject":"other","test":"is_family","value":"sheep"}]},"cooldown_time":5,"min_activation_range":0,"sequence":[{"base_delay":2,"event":"wololo","sound_event":"prepare.wololo"}],"weight":3}],"priority":3},
+                "minecraft:behavior.scared":{"priority":1},
+                "minecraft:behavior.take_block":{"priority":11,"xz_range":{"min":-2,"max":2},"y_range":{"min":0,"max":3},"chance":0.05,"blocks":["dirt","grass_block"]},
+                "minecraft:behavior.move_indoors":{"priority":6,"speed_multiplier":0.8,"timeout_cooldown":8},
+                "minecraft:behavior.move_outdoors":{"priority":2,"speed_multiplier":0.8,"timeout_cooldown":8}}"#,
+        )
+        .unwrap();
+        let mut x = X::default();
+        let props = |_: &str| None;
+        for (k, v) in j.as_object().unwrap() {
+            x.parse(k, v, &props);
+        }
+        let g = |n: &str| x.goals.iter().find(|g| g.name == sym(n)).map(|g| g.kind.clone()).unwrap();
+        assert_eq!(g("charge_held_item"), GoalKind::ChargeHeld { items: vec!["minecraft:arrow".into()] });
+        assert!(matches!(g("send_event"), GoalKind::SendEvent { choices } if choices.len() == 1 && choices[0].seq == vec![(2.0, "wololo".to_string())] && choices[0].cast == 3.0 && choices[0].max == 16.0 && choices[0].weight == 3.0));
+        assert_eq!(g("scared"), GoalKind::Scared);
+        assert!(matches!(g("take_block"), GoalKind::TakeBlock { blocks, xz: (-2, 2), y: (0, 3), .. } if blocks == ["minecraft:dirt", "minecraft:grass_block"]));
+        assert!(x.goals.iter().find(|g| g.name == sym("take_block")).unwrap().is_side());
+        assert_eq!(g("move_indoors"), GoalKind::MoveInOut { indoors: true, speed: 0.8, cooldown: 8.0 });
+        assert_eq!(g("move_outdoors"), GoalKind::MoveInOut { indoors: false, speed: 0.8, cooldown: 8.0 });
+    }
+
+    #[test]
+    fn parse_extra_goals2() {
+        // バニラ 1.26.66 の horse・zombie・frog・villager_v2・villager・cat・sniffer・skeleton_horse・wither・ender_dragon から
+        let j: J = serde_json::from_str(
+            r#"{"minecraft:behavior.run_around_like_crazy":{"priority":1,"speed_multiplier":1.2},
+                "minecraft:behavior.use_kinetic_weapon":{"approach_distance":10,"reposition_distance":{"min":6,"max":7},"cooldown_distance":{"min":9,"max":11},"weapon_reach_multiplier":0.5,"weapon_min_speed_multiplier":0.2,"hijack_mount_navigation":true,"track_target":true,"priority":6},
+                "minecraft:behavior.jump_to_block":{"cooldown_range":{"min":5,"max":7},"priority":10,"max_velocity":1,"forbidden_blocks":[{"name":"minecraft:water"}],"minimum_distance":1,"minimum_path_length":2,"preferred_blocks":[{"name":"minecraft:waterlily"}],"preferred_blocks_chance":0.5,"scale_factor":0.6,"search_height":4,"search_width":8},
+                "minecraft:behavior.hide":{"duration":30,"poi_type":"bed","priority":0,"speed_multiplier":0.8},
+                "minecraft:behavior.open_door":{"close_door_after":true,"priority":6},
+                "minecraft:behavior.restrict_open_door":{"priority":5},
+                "minecraft:behavior.pet_sleep_with_owner":{"priority":2,"speed_multiplier":1.2,"search_height":10,"goal_radius":1.0},
+                "minecraft:behavior.random_search_and_dig":{"priority":5,"speed_multiplier":1.25,"find_valid_position_retries":5,"target_blocks":["minecraft:dirt"],"goal_radius":2.0,"search_range_xz":20,"search_range_y":3,"cooldown_range":{"min":0.0,"max":0.0},"digging_duration_range":{"min":8.0,"max":10.0},"item_table":"loot_tables/gameplay/entities/sniffer_seeds.json","spawn_item_after_seconds":6.0,"spawn_item_pos_offset":2.25,"on_success":{"event":"on_search_and_digging_success","target":"self"}},
+                "minecraft:behavior.skeleton_horse_trap":{"within_radius":10.0,"duration":900.0,"priority":2},
+                "minecraft:behavior.wither_random_attack_pos_goal":{"priority":3},
+                "minecraft:behavior.dragonholdingpattern":{"priority":3},
+                "minecraft:behavior.dragondeath":{"priority":0}}"#,
+        )
+        .unwrap();
+        let mut x = X::default();
+        let props = |_: &str| None;
+        for (k, v) in j.as_object().unwrap() {
+            x.parse(k, v, &props);
+        }
+        let g = |n: &str| x.goals.iter().find(|g| g.name == sym(n)).map(|g| g.kind.clone()).unwrap();
+        assert_eq!(g("run_around_like_crazy"), GoalKind::RunCrazy { speed: 1.2 });
+        assert!(matches!(g("use_kinetic_weapon"), GoalKind::Kinetic { approach, repo: (6.0, 7.0), cool: (9.0, 11.0), .. } if approach == 10.0));
+        assert!(matches!(g("jump_to_block"), GoalKind::JumpToBlock { forbidden, preferred, h: 4, w: 8, .. } if forbidden == ["minecraft:water"] && preferred == ["minecraft:waterlily"]));
+        assert!(matches!(g("hide"), GoalKind::Hide { poi, .. } if poi == "bed"));
+        assert_eq!(x.door_goals(), (Some(true), true));
+        assert!(matches!(g("pet_sleep_with_owner"), GoalKind::PetSleep { h: 10, .. }));
+        assert!(matches!(g("random_search_and_dig"), GoalKind::SearchDig(s) if s.xz == 20 && s.dig == (8.0, 10.0) && s.on_success.is_some() && s.offset == 2.25));
+        assert!(matches!(g("skeleton_horse_trap"), GoalKind::HorseTrap { radius, duration } if radius == 10.0 && duration == 900.0));
+        assert_eq!(g("wither_random_attack_pos_goal"), GoalKind::WitherRandom);
+        assert_eq!(g("dragonholdingpattern"), GoalKind::Dragon(DragonPhase::Holding));
+        assert_eq!(g("dragondeath"), GoalKind::Dragon(DragonPhase::Death));
+        assert!(x.goals.iter().all(|g| !matches!(g.kind, GoalKind::Other(_))));
+    }
+
+    #[test]
     fn parse_gear_nav_trade() {
         let j: J = serde_json::from_str(
             r#"{"minecraft:navigation.walk":{"can_open_doors":true,"avoid_sun":true,"blocks_to_avoid":["minecraft:magma"]},
@@ -1438,5 +2136,55 @@ mod tests {
         assert!(x.goals.iter().any(|g| matches!(&g.kind, GoalKind::Pickup { range, excluded, .. } if *range == 6.0 && excluded == &["minecraft:stick".to_string()])));
         let t = x.trade.as_ref().unwrap();
         assert_eq!((t.table.as_str(), t.name.as_str(), t.economy, t.persist), ("trading/t.json", "Tess", false, true));
+    }
+
+    /// movement.* の max_turn・spell_effects・annotation.open_door・equip_item・player の exhaustion_values/insomnia（Earth と BDS のバニラの形）
+    #[test]
+    fn parse_move_spell_player() {
+        let j: J = serde_json::from_str(
+            r#"{"minecraft:movement.amphibious":{"max_turn":30},
+                "minecraft:spell_effects":{"add_effects":[{"effect":"raid_omen","duration":30,"display_on_screen_animation":true}],"remove_effects":"bad_omen"},
+                "minecraft:annotation.open_door":{},
+                "minecraft:equip_item":{"excluded_items":[{"item":"minecraft:banner:15"},{"tags":"q.any_tag('minecraft:horse_armor')"}],"can_wear_armor":false},
+                "minecraft:exhaustion_values":{"heal":6,"jump":0.05,"sprint_jump":0.2,"mine":0.005,"attack":0.1,"damage":0.1,"walk":0,"sprint":0.1,"swim":0.01},
+                "minecraft:insomnia":{"days_until_insomnia":3}}"#,
+        )
+        .unwrap();
+        let mut x = X::default();
+        let props = |_: &str| None;
+        for (k, v) in j.as_object().unwrap() {
+            assert!(x.parse(k, v, &props), "{k}");
+        }
+        assert_eq!(x.max_turn, Some(30.0));
+        assert_eq!(x.spell, Some(SpellFx { add: vec![("raid_omen".into(), 600, 0)], remove: vec!["bad_omen".into()] }));
+        assert_eq!(x.open_door, Some(true));
+        assert_eq!(x.equip, Some((vec!["minecraft:banner".to_string()], false)));
+        assert_eq!(x.exhaustion, Some(Exhaustion::default()));
+        assert_eq!(x.insomnia, Some(3.0));
+        let mut q = X::default();
+        let j2: J = serde_json::from_str(
+            r#"{"minecraft:raid_trigger":{"triggered_event":{"event":"minecraft:remove_raid_trigger","target":"self"}},
+                "minecraft:group_size":{"radius":32,"filters":{"test":"is_family","value":"piglin"}},
+                "minecraft:celebrate_hunt":{"celebration_targets":{"all_of":[{"test":"is_family","value":"hoglin"}]},"broadcast":true,"duration":10,"celebrate_sound":"celebrate","sound_interval":{"range_min":2.0,"range_max":5.0},"radius":16},
+                "minecraft:game_event_movement_tracking":{"emit_flap":true}}"#,
+        )
+        .unwrap();
+        for (k, v) in j2.as_object().unwrap() {
+            assert!(q.parse(k, v, &props), "{k}");
+        }
+        assert_eq!(q.raid_trigger.as_ref().and_then(|t| t.event.as_deref()), Some("minecraft:remove_raid_trigger"));
+        assert_eq!(q.group_size.as_ref().map(|g| g.0), Some(32.0));
+        let c = q.celebrate.as_ref().unwrap();
+        assert_eq!((c.duration, c.sound, c.interval, c.broadcast), (10.0, "celebrate", (2.0, 5.0), true));
+        assert_eq!(q.move_track, Some((true, true, true)));
+        // 値の無い movement.hover は既定（推測の 30）
+        let mut y = X::default();
+        y.parse("minecraft:movement.hover", &serde_json::json!({}), &props);
+        assert_eq!(y.max_turn, Some(30.0));
+        // 重ねる
+        let mut z = X::default();
+        z.parse("minecraft:movement.basic", &serde_json::json!({"max_turn": 180}), &props);
+        y.overlay(&z);
+        assert_eq!(y.max_turn, Some(180.0));
     }
 }

@@ -371,6 +371,7 @@ pub fn convert(j: &J) -> (Compound, Props) {
                 p.x.ammo = v["ammunition"].as_array().into_iter().flatten().filter_map(|a| a["item"].as_str().or_else(|| a["item"]["name"].as_str())).map(crate::game::bp::entity::item_name).collect();
                 p.x.max_draw = (f(&v["max_draw_duration"], 0.0) * 20.0) as u32;
                 p.x.scale_by_draw = b(&v["scale_power_by_draw_duration"], false);
+                p.x.charge_on_draw = b(&v["charge_on_draw"], false);
                 let am = v["ammunition"]
                     .as_array()
                     .into_iter()

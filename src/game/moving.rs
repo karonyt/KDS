@@ -257,6 +257,18 @@ fn route_in(map: &str, host: &str, port: u16) -> Option<String> {
 /// None = 入口の本体ではない（呼ぶ側が Transfer を送る）。Some(None) = 頼んだ。
 /// Some(Some(パケット)) = 名前で指したが移れない（理由を本人に送る。Transfer は送らない）
 pub fn try_transfer(s: &Session, shared: &Shared, conn: ConnId, host: &str, port: u16) -> Option<Option<Vec<u8>>> {
+    // Java 版の人: 入口は Java の中身を持たないので、ロードなしの移動はできない。本当のアドレスなら Java の Transfer で送る
+    if crate::java::is_java(conn) {
+        if port == 0 || matches!(route(shared, host, port), Some((_, true))) {
+            return Some(Some(pk::text_raw(super::session::lang_text(
+                &s.client.language_code,
+                "Java 版では、このサーバー移動は使えません",
+                "Java Edition players can't use this server move",
+            ))));
+        }
+        crate::java::request_transfer(conn, host, port);
+        return Some(None);
+    }
     let (name, by_name) = route(shared, host, port)?;
     match check(s, shared, &name) {
         Ok(()) => {

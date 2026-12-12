@@ -122,7 +122,7 @@ struct Moved {
 }
 
 /// レールの上を 1 tick 進める（b = 今のレール）。純粋な計算（地形は読むだけ）。
-fn rail_move(t: &mut Terrain, sh: &Shared, pos: [f32; 3], vel: [f32; 2], push: [f32; 2], riding: bool, b: [i32; 3], shape: u8, kind: Rail) -> Moved {
+fn rail_move(t: &mut Terrain, sh: &Shared, pos: [f32; 3], vel: [f32; 2], push: [f32; 2], riding: bool, b: [i32; 3], shape: u8, kind: Rail, max: f32) -> Moved {
     let mut v = vel;
     let old_y = rail_y(b, shape, pos[0], pos[2]);
     // 坂を下る向きへ
@@ -170,7 +170,7 @@ fn rail_move(t: &mut Terrain, sh: &Shared, pos: [f32; 3], vel: [f32; 2], push: [
     let p = [x0 + ddx * tt, b[1] as f32 + if e0[1] != e1[1] { 1.0 } else { 0.0 }, z0 + ddz * tt];
     // 動く
     let k = if riding { 0.75 } else { 1.0 };
-    let mv = [(v[0] * k).clamp(-MAX, MAX), (v[1] * k).clamp(-MAX, MAX)];
+    let mv = [(v[0] * k).clamp(-max, max), (v[1] * k).clamp(-max, max)];
     let mut np = [p[0] + mv[0], p[1], p[2] + mv[1]];
     // 出口を越えるなら、越えた分は出口の向きへ（曲がり角で線から外れない）
     let step = hyp(mv);
@@ -347,7 +347,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         };
         x.fall = 0.0;
         let push = std::mem::take(&mut x.cart_push);
-        let r = rail_move(t, shared, x.pos, [x.vel[0], x.vel[2]], push, x.rider.is_some(), b, shape, kind);
+        let r = rail_move(t, shared, x.pos, [x.vel[0], x.vel[2]], push, x.rider.is_some(), b, shape, kind, x.def().bpx.as_deref().and_then(|b| b.rail_max).unwrap_or(MAX));
         x.pos = r.pos;
         x.vel = [r.vel[0], 0.0, r.vel[1]];
         x.yaw = r.yaw;
@@ -356,6 +356,16 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         x.on_ground = r.on_rail;
         if r.vel != [0.0; 2] {
             moved.push(rid);
+        }
+        // 行動パックの rail_sensor: アクティベーターレールの電気が変わったら on_activate / on_deactivate
+        if let (Rail::Activator(on), Some((act, deact))) = (kind, x.def().bpx.as_deref().and_then(|b| b.rail_sensor.as_ref())) {
+            if x.cart_lock != on {
+                x.cart_lock = on;
+                if let Some(t) = if on { act } else { deact } {
+                    let mut w = super::custom::Wd::sh(shared);
+                    super::custom::fire_trig(x, t, rng, &mut w);
+                }
+            }
         }
         if let Rail::Activator(on) = kind {
             if hopper && x.cart_lock != on {

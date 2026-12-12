@@ -276,7 +276,13 @@
             const m = ENT_PROPS.get(this._id); const v = m?.get(k); m?.delete(k); return v;
         }
         triggerEvent(e) { this._need(); if (!N.eevent(this._r(), String(e)) && this.typeId === "minecraft:player") N.cmd(this._id, -1, `event entity @s ${e}`); }
-        playAnimation(a, o) { this._need(); N.cmd(this._id, -1, `playanimation @s ${a}${o?.nextState ? " " + o.nextState : ""}`); }
+        playAnimation(a, o) {
+            this._need();
+            // nextState・blendOutTime・stopExpression・controller を全部渡す（前は nextState だけで、stopExpression が落ちて
+            // ワイヤー機動装置の fly が止まらなかった）。空は playanimation 側で BDS の既定にする
+            const q = (v) => `"${String(v ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+            N.cmd(this._id, -1, `playanimation @s ${q(a)} ${q(o?.nextState)} ${Number(o?.blendOutTime ?? 0)} ${q(o?.stopExpression)} ${q(o?.controller)}`);
+        }
     }
 
     class Player extends Entity {
