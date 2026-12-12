@@ -120,7 +120,9 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
             with_w(|w| {
                 let m = w.ents.mobs.list.get(&(rid as u64))?;
                 let e = crate::game::mobs::custom::entity(m.def().custom?)?;
-                Some(m.groups.iter().filter_map(|&g| e.groups.get(g as usize).map(|x| x.0.as_str())).collect::<Vec<_>>().join("\n"))
+                let s = m.groups.iter().filter_map(|&g| e.groups.get(g as usize).map(|x| x.0.as_str())).collect::<Vec<_>>().join("\n");
+                // 独自モブでグループが 1 つも入っていないときは "\u{1}"（JS がバニラの推測に回さないように。12/12）
+                Some(if s.is_empty() { "\u{1}".to_string() } else { s })
             })
             .flatten()
             .unwrap_or_default()
