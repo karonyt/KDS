@@ -116,7 +116,40 @@ pub fn script_inventory_size(m: &Mob) -> Option<usize> {
     if can_chest(m) && !m.chested {
         return None;
     }
+    // 馬は飼いならす前は無い（BDS 1.26.70・資源4 で比べた 12/12。飼いならした後の値は未確認で 2 のまま）
+    if is_horse(m) && !m.tamed {
+        return None;
+    }
+    if let Some(v) = vanilla_script_inventory(m.def().id.as_str()) {
+        return Some(v.0);
+    }
     inventory_size(m)
+}
+
+fn is_horse(m: &Mob) -> bool {
+    matches!(m.def().id.as_str(), "minecraft:horse" | "minecraft:skeleton_horse" | "minecraft:zombie_horse")
+}
+
+/// BDS 1.26.70 で生まれたときから minecraft:inventory を持つバニラ（大きさ・種類・private）。12/12 に資源4 で測った
+pub fn vanilla_script_inventory(id: &str) -> Option<(usize, &'static str, bool)> {
+    Some(match id {
+        "minecraft:villager" | "minecraft:villager_v2" => (8, "none", true),
+        "minecraft:piglin" => (8, "none", false),
+        "minecraft:camel" | "minecraft:camel_husk" => (5, "horse", false),
+        "minecraft:allay" => (1, "none", false),
+        "minecraft:panda" => (1, "none", true),
+        "minecraft:command_block_minecart" => (1, "minecart_command_block", false),
+        _ => return None,
+    })
+}
+
+/// ScriptAPI の EntityInventoryComponent に見せる中身（大きさ・種類・飼い主だけ・private・読むだけ・追加の枠）
+pub fn script_inventory_meta(m: &Mob) -> Option<(usize, String, bool, bool, bool, i32)> {
+    script_inventory_size(m)?;
+    if let Some((n, t, p)) = vanilla_script_inventory(m.def().id.as_str()) {
+        return Some((n, t.to_string(), false, p, false, 0));
+    }
+    m.def().inventory.clone()
 }
 
 /// チェストを付けられる（ロバ・ラバ・ラマ）
