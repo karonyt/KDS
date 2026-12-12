@@ -100,6 +100,8 @@ pub struct St {
     pub dot_at: u64,
     /// 攻撃の間隔（attack_cooldown）の終わり
     pub attack_cd_until: u64,
+    /// on_equipment_changed: 前の tick の手の物の番号（-1 は空・None はまだ見ていない）
+    pub equip_had: Option<i32>,
     /// 乗せたモブを出した（addrider）
     pub rider_done: bool,
     /// 拾いに行く物の場所（bp_gear.rs が決める）
@@ -991,7 +993,10 @@ fn run(e: &EntityDef, ev: &Ev, m: &mut Mob, rng: &mut Rng, w: &mut Wd, depth: u3
     if let Some(v) = &ev.vibration {
         // ゲームの出来事の種類（移動・ブロックの音など）は 1 つにまとめる（スカルクセンサーが受ける）
         let _ = v;
-        super::sculk::vibrate(m.dim, m.pos, None, super::sculk::VKind::Step);
+        // vibration_damper は出さない
+        if m.def().bpx.as_deref().is_none_or(|x| x.flags & crate::game::bp::entity::flag::DAMPER == 0) {
+            super::sculk::vibrate(m.dim, m.pos, None, super::sculk::VKind::Step);
+        }
     }
     m.bpx = Some(st);
     for s in &ev.sequence {

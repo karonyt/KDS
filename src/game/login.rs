@@ -48,6 +48,7 @@ pub fn parse(req: &[u8], verifier: Option<&Verifier>) -> Result<(Identity, Clien
     let v: Value = serde_json::from_slice(chain_json).map_err(|e| format!("login: chain json: {e}"))?;
 
     let mut id = Identity::default();
+    let mut mid = String::new();
     if v.get("AuthenticationType").and_then(Value::as_u64) == Some(1) {
         return Err("ゲスト認証には対応していない".into());
     }
@@ -60,6 +61,8 @@ pub fn parse(req: &[u8], verifier: Option<&Verifier>) -> Result<(Identity, Clien
         id.xuid = c["xid"].as_str().unwrap_or("").into();
         id.uuid = c["leguuid"].as_str().unwrap_or("").into();
         id.public_key = c["cpk"].as_str().unwrap_or("").into();
+        // 新しい形では PlayFab の id はトークンの mid にある（client data の PlayFabId は空のことがある。12/12 実機で pfid が空だった）
+        mid = c["mid"].as_str().unwrap_or("").to_string();
         id.authenticated = verifier.is_some() && !id.xuid.is_empty();
         if id.uuid.is_empty() && !id.xuid.is_empty() {
             id.uuid = auth::uuid_from_xuid(&id.xuid);
@@ -97,6 +100,12 @@ pub fn parse(req: &[u8], verifier: Option<&Verifier>) -> Result<(Identity, Clien
         language_code: cd["LanguageCode"].as_str().unwrap_or("").into(),
         raw: cd,
     };
+    let mut client = client;
+    if !mid.is_empty() && client.raw["PlayFabId"].as_str().unwrap_or("").is_empty() {
+        if let Some(o) = client.raw.as_object_mut() {
+            o.insert("PlayFabId".into(), Value::String(mid));
+        }
+    }
     Ok((id, client))
 }
 

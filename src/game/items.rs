@@ -320,7 +320,13 @@ impl Tables {
                 light: b["light"].as_u64().unwrap_or(0) as u8,
                 diffuse: b["diffuse"].as_u64().map(|x| x as u8),
                 flame: b["flame"].as_array().map(|a| [a[0].as_i64().unwrap_or(0) as i32, a[1].as_i64().unwrap_or(0) as i32, a[2].as_i64().unwrap_or(0) as i32]),
-                replaceable: b["replaceable"].as_bool().unwrap_or(false),
+                // 表（dragonfly）に印が無いが、統合版で上に置くと置き換わる物（12/12 資源4: 落ち葉の上に置くと、画面では落ち葉が
+                // 置いた物に変わり、サーバーは上に置いていた）
+                replaceable: b["replaceable"].as_bool().unwrap_or(false)
+                    || matches!(
+                        b["name"].as_str().unwrap_or(""),
+                        "minecraft:leaf_litter" | "minecraft:short_dry_grass" | "minecraft:tall_dry_grass" | "minecraft:bush" | "minecraft:seagrass" | "minecraft:glow_lichen" | "minecraft:sculk_vein" | "minecraft:resin_clump" | "minecraft:crimson_roots" | "minecraft:warped_roots" | "minecraft:hanging_roots" | "minecraft:structure_void"
+                    ),
                 harvest: b["harvest"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0) as u8)).collect()).unwrap_or_default(),
                 effective: b["effective"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
                 drops: [drops("hand"), drops("silk"), drops("shears")],

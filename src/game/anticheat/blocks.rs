@@ -32,7 +32,9 @@ pub fn need_ticks(s: &Session, shared: &Shared, block: u32) -> f32 {
         return 0.0;
     }
     // 頭が水の中で、水中採掘が無い
-    let eye = [s.position[0].floor() as i32, s.position[1].floor() as i32, s.position[2].floor() as i32];
+    // 泳いでいるときは目が低い（足元 +0.4。survival.rs の look_around と同じ）
+    let ey = if s.body.swimming { s.position[1] - 1.62 + 0.4 } else { s.position[1] };
+    let eye = [s.position[0].floor() as i32, ey.floor() as i32, s.position[2].floor() as i32];
     let in_water = shared
         .world()
         .and_then(|w| w.block_at(eye, &shared.blocks, shared.air, shared.fallback_block))
@@ -147,7 +149,10 @@ pub fn may_use_on(s: &mut Session, shared: &Shared, pos: [i32; 3], face: u8, cli
     let Some(w) = shared.world() else { return true };
     let rid = w.block_at(pos, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
     let name = shared.blocks.by_hash(rid).map(|b| b.name.as_str()).unwrap_or("");
-    if (rid == shared.air || name == "minecraft:air" || name.ends_with("cave_air") || name.ends_with("void_air")) && !w.recently_changed(pos, 4096) {
+    // この tick にまだ置いていない設置（同じまとめで続けて来た）の先なら空気でもよい（12/12 資源4: ジャンプブリッジで、
+    // 直前に置いたブロックの横へ置くと「空気への設置」で断っていた。置く処理は tick の後半なので、そのときはまだ空気）
+    let pending = s.events.iter().any(|e| matches!(e, crate::game::session::Event::Block(crate::game::blocks::BlockEv::UseOn { pos: p, face: f, .. }) if crate::game::blocks::place::side(*p, *f) == pos));
+    if !pending && (rid == shared.air || name == "minecraft:air" || name.ends_with("cave_air") || name.ends_with("void_air")) && !w.recently_changed(pos, 4096) {
         flag(s, "空気への設置", format_args!("{:?} 面 {face}", pos));
         return !enforce;
     }

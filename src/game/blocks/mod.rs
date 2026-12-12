@@ -533,10 +533,11 @@ fn use_on<'s>(
     let ok = plan.as_ref().is_some_and(|pl| {
         pl.sets.iter().all(|(p, rid)| crate::game::players::may_edit(me, shared, *p) && (pl.ignore_bbox || !crate::game::players::player_inside(sessions, *p, *rid, shared)))
     });
+    let has_plan = plan.is_some();
+    let inside = plan.as_ref().map(|pl| pl.sets.iter().any(|(p, rid)| !pl.ignore_bbox && crate::game::players::player_inside(sessions, *p, *rid, shared))).unwrap_or(false);
     let Some(mut plan) = plan.filter(|_| ok) else {
-        if debug() {
-            eprintln!("置けない: {} {:?} face={face} {}", item_name, pos, c.name(block));
-        }
+        // 理由が分かるように、いつも出す（kds-log のときだけ表に出る）
+        eprintln!("置けない: {} {:?} face={face} {} 形={has_plan} 人と重なる={inside} 位置={:?}", item_name, pos, c.name(block), me.position);
         revert(c, out, id, &[pos, other, side(other, 1)]);
         resend_slot(sessions, shared, out, id, slot);
         return;
@@ -731,6 +732,21 @@ fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session
         if super::command_block::on_use(shared, sessions, id, p, w, out) {
             sessions.get_mut(&id).unwrap().container = Some(OpenRef { pos: p, window: w, ty: super::command_block::CONTAINER_TYPE });
         }
+        return true;
+    }
+    // ストラクチャーブロック: 中身を送ってから編集の画面を開く（ContainerOpen の種類 14 = StructureEditor）。
+    // 12/12 実機で、送らないと腕を振るだけで開かなかった（BDS がどう開かせているかは gt-join では見えず未確認）
+    if super::structure_block::is_name(n) {
+        if !super::structure_block::may_edit(&sessions[&id]) {
+            return false;
+        }
+        if let Some(be) = super::structure_block::ensure(shared, sessions, out, p) {
+            out.push(id, block_actor_data(p, &be));
+        }
+        close_container(c, bw, sessions, id, out, true);
+        let w = bw.window();
+        out.push(id, crate::proto::packets::container_open(w, 14, p, -1));
+        sessions.get_mut(&id).unwrap().container = Some(OpenRef { pos: p, window: w, ty: 14 });
         return true;
     }
     // リピーターの遅延・コンパレーターのモード・日照センサーの反転・音符ブロックの高さ（redstone/）
@@ -1334,6 +1350,13 @@ pub fn broken(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, p: [i32;
     // サバイバルで壊したのに表にドロップが無いもの（ボタン・壁の看板など）
     if drops.is_empty() && survival {
         drops.extend(self_drop(&c, old, false));
+    }
+    // クリエイティブでも中身の入ったシュルカーボックスは、中身ごと落とす（12/12 資源4 で落ちなかった。中身は removed_be で付ける）
+    if !survival && c.name(old).ends_with("shulker_box") {
+        let full = c.w.block_entity(p, &shared.blocks, shared.fallback_block).is_some_and(|be| matches!(be.get("Items"), Some(Value::List(_, l)) if !l.is_empty()));
+        if full {
+            drops.extend(self_drop(&c, old, false));
+        }
     }
     after_remove(&c, &mut bw, sessions, p, old, drops, out, ents, rng);
     let mut extra = vec![];

@@ -293,10 +293,9 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
                 return client;
             }
         }
-        if !c.movement.enforce() {
-            // 見るだけ: 古い位置でも受け入れる（戻さない）
-            return client;
-        }
+        // テレポートを受け取るまでは、見るだけの設定でも古い位置を受け入れない。受け入れると s.position が古い位置になり、
+        // 次の入力で「サーバーが動かした」と見て待つ先が古い位置にすり替わり、1 秒後に古い位置へ送り直していた
+        // （12/12 資源4: /tp のたびに元の場所へ戻された）
         return target;
     }
 

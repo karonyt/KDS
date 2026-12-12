@@ -1379,8 +1379,16 @@ impl PlayerInventory {
                         // 前の要求の番号を覚える（新しい 64 件まで。中身は apply の中で入れた）
                         self.change_order.push(req.id);
                         if self.change_order.len() > 64 {
+                            // 古い要求の記録は、その枠がまだ同じ物の所だけ残す。クライアントは触っていない枠（防具など）を
+                            // ずっと前の要求の番号で指してくる（12/12 実機: 64 件より前に着た胸当てを画面から外せなかった）
                             let old = self.change_order.remove(0);
-                            self.changes.remove(&old);
+                            if let Some(mut m) = self.changes.remove(&old) {
+                                m.retain(|&(inv, slot), id| self.get_owned(inv, slot as usize, t).map(|x| x.stack_id) == Some(*id));
+                                if !m.is_empty() {
+                                    self.changes.insert(old, m);
+                                    self.change_order.push(old);
+                                }
+                            }
                         }
                         dropped_all.extend(dropped);
                         w.u8(0).vari32(req.id);

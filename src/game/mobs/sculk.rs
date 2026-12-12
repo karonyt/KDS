@@ -209,6 +209,8 @@ pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions:
             }
         }
         let _ = sensed;
+        // 行動パックのモブ（investigate_suspicious_location・音符ブロックへ届ける。custom_ai/life.rs）
+        super::custom_ai::heard(v.dim, v.pos, v.kind == VKind::Note, now);
         // ウォーデン（16 以内）
         for mb in m.list.values_mut() {
             if mb.dim != v.dim || mb.dead.is_some() || mb.def().special != newmob::Special::Warden {

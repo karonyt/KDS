@@ -8,6 +8,11 @@ use super::filter::{self, PropLookup, Subj, F};
 use super::molang::{self, sym, Expr, Sym};
 use serde_json::Value as J;
 
+pub mod life;
+#[path = "entity_move.rs"]
+mod mv;
+pub use mv::MoveKind;
+
 fn fl(v: &J) -> Option<f32> {
     v.as_f64().map(|x| x as f32)
 }
@@ -164,6 +169,40 @@ pub enum GoalKind {
     Riding,
     /// float（水に浮く。体の動きが浮かすので何もしない）
     Float,
+    /// 暮らしの振る舞い（繁殖・食事・取引・村の仕事・物の受け渡し。life.rs・mobs/custom_ai/life.rs）
+    Life(life::Life),
+    /// 移動・水まわり・見回り（entity_move.rs・mobs/custom_move.rs）
+    Move(MoveKind),
+    /// ---- 戦い・狙い・飼い主（custom_ai.rs の fight の所） ----
+    /// target_when_pushed（押してきた相手を percent_chance % で狙う）
+    WhenPushed { types: Vec<EntType>, chance: f32 },
+    /// swell（start_distance 以内で導火線に火・stop_distance より離れると消える）
+    Swell { start: f32, stop: f32 },
+    /// stomp_turtle_egg（カメの卵へ行って踏む）
+    StompEgg { range: i32, height: i32, speed: f32, radius: f32, interval: u32 },
+    /// beg（好きな物を持った人を見つめる）
+    Beg { items: Vec<String>, dist: f32, time: (f32, f32) },
+    /// fire_at_target（溜めてから撃つ。projectile_def）
+    FireAt { def: String, range: (f32, f32), cooldown: f32, pre: f32, post: f32 },
+    /// move_around_target（相手の周りの離れた所へ）
+    MoveAround { range: (f32, f32), speed: f32 },
+    /// jump_around_target（相手の周りへ跳ぶ）
+    JumpAround { cooldown: f32 },
+    /// knockback_roar（周りを吹き飛ばす）
+    Roar { duration: f32, attack: f32, dmg: f32, h: f32, v: f32, range: f32, cooldown: f32, kb_filters: crate::game::bp::filter::F, dmg_filters: crate::game::bp::filter::F, on_end: Option<Trig> },
+    /// roar（相手を見つけて吠える間止まる）
+    Shout { duration: f32 },
+    /// sonic_boom（溜めてから見えない傷と吹き飛び）
+    SonicBoom { duration: f32, dmg: f32, h: f32, v: f32, cooldown: f32, speed: f32 },
+    /// guardian_attack（レーザー）
+    Beam { elder: bool },
+    /// stalk_and_pounce_on_target（忍び寄って飛びかかる）
+    Pounce { stalk: f32, max_stalk: f32, leap_h: f32, leap_d: f32, pounce: f32, strike: f32 },
+    /// ocelot_sit_on_block（チェスト・かまど・ベッドに座る）
+    SitOnBlock { speed: f32 },
+    /// silverfish_merge_with_stone・silverfish_wake_up_friends
+    MergeStone,
+    WakeFriends,
     /// 読むだけ（今は動かさない）
     Other(Sym),
 }
@@ -189,7 +228,7 @@ pub struct Goal {
 impl Goal {
     /// 狙う相手を決める振る舞い（動きとは別に動く）
     pub fn is_target(&self) -> bool {
-        matches!(self.kind, GoalKind::NearestTarget { .. } | GoalKind::HurtBy { .. } | GoalKind::OwnerHurtBy | GoalKind::OwnerHurtTarget | GoalKind::Defend { .. })
+        matches!(self.kind, GoalKind::NearestTarget { .. } | GoalKind::HurtBy { .. } | GoalKind::OwnerHurtBy | GoalKind::OwnerHurtTarget | GoalKind::Defend { .. } | GoalKind::WhenPushed { .. })
     }
     /// 見る向きだけの振る舞い（動きとは別に動く）
     pub fn is_look(&self) -> bool {
@@ -197,12 +236,15 @@ impl Goal {
     }
     /// 動きと関係なく裏で数える振る舞い
     pub fn is_side(&self) -> bool {
-        matches!(self.kind, GoalKind::TimerFlag { .. } | GoalKind::Float)
+        matches!(self.kind, GoalKind::TimerFlag { .. } | GoalKind::Float) || matches!(&self.kind, GoalKind::Move(k) if mv::is_side(k))
     }
 }
 
 fn goal_of(name: &str, v: &J, props: PropLookup) -> Option<GoalKind> {
     let speed = f_or(v, "speed_multiplier", 1.0);
+    if let Some(k) = mv::parse(name, v, props) {
+        return Some(k);
+    }
     let ev = |k: &str| v.get(k).and_then(|x| trig(x, props));
     Some(match name {
         "nearest_attackable_target" | "nearest_prioritized_attackable_target" => {
@@ -343,6 +385,70 @@ fn goal_of(name: &str, v: &J, props: PropLookup) -> Option<GoalKind> {
         },
         "mount_pathing" | "player_ride_tamed" | "controlled_by_player" | "find_mount" => GoalKind::Riding,
         "float" | "slime_float" => GoalKind::Float,
+        "admire_item" | "barter" | "celebrate" | "celebrate_survive" | "croak" | "drink_milk" | "drink_potion" | "drop_item_for" | "eat_carried_item" | "eat_mob" | "equip_item"
+        | "fertilize_farm_block" | "find_underwater_treasure" | "go_and_give_items_to_noteblock" | "go_and_give_items_to_owner" | "harvest_farm_block" | "inspect_bookshelf"
+        | "investigate_suspicious_location" | "lay_egg" | "nap" | "offer_flower" | "place_block" | "play" | "play_dead" | "raid_garden" | "receive_love" | "share_items" | "sleep"
+        | "snacking" | "sneeze" | "sniff" | "stay_near_noteblock" | "take_flower" | "trade_interest" | "trade_with_player" | "transport_items" | "work" | "work_composter" => {
+            return life::parse(name, v, props).map(GoalKind::Life)
+        }
+        // 一番多く傷を与えた相手 → 最後に殴った相手で代える
+        "wither_target_highest_damage" => GoalKind::HurtBy { types: vec![], alert_same_type: false },
+        "target_when_pushed" => GoalKind::WhenPushed { types: ent_types(&v["entity_types"], props, 2.0), chance: f_or(v, "percent_chance", 5.0) },
+        "swell" => GoalKind::Swell { start: f_or(v, "start_distance", 10.0), stop: f_or(v, "stop_distance", 2.0) },
+        "stomp_turtle_egg" => GoalKind::StompEgg {
+            range: (fl(&v["search_range"]).unwrap_or(0.0) as i32).clamp(1, 16),
+            height: (fl(&v["search_height"]).unwrap_or(1.0) as i32).clamp(1, 8),
+            speed,
+            radius: f_or(v, "goal_radius", 0.5),
+            interval: v["interval"].as_u64().unwrap_or(120).max(1) as u32,
+        },
+        "beg" => GoalKind::Beg {
+            items: v["items"].as_array().into_iter().flatten().filter_map(|i| i.as_str().or(i["name"].as_str()).or(i["item"].as_str())).map(item_name).collect(),
+            dist: f_or(v, "look_distance", 8.0),
+            time: v.get("look_time").and_then(range).unwrap_or((2.0, 4.0)),
+        },
+        "fire_at_target" => GoalKind::FireAt {
+            def: v["projectile_def"].as_str().unwrap_or("").to_string(),
+            range: v.get("attack_range").and_then(range).unwrap_or((0.0, 16.0)),
+            cooldown: f_or(v, "attack_cooldown", 0.5),
+            pre: f_or(v, "pre_shoot_delay", 0.75),
+            post: f_or(v, "post_shoot_delay", 0.2),
+        },
+        "move_around_target" => GoalKind::MoveAround { range: v.get("destination_position_range").and_then(range).unwrap_or((4.0, 8.0)), speed: f_or(v, "movement_speed", 1.2) },
+        "jump_around_target" => GoalKind::JumpAround { cooldown: f_or(v, "jump_cooldown_duration", 0.5) },
+        "knockback_roar" => GoalKind::Roar {
+            duration: f_or(v, "duration", 1.0),
+            attack: f_or(v, "attack_time", 0.5),
+            dmg: f_or(v, "knockback_damage", 6.0),
+            h: f_or(v, "knockback_horizontal_strength", 4.0),
+            v: f_or(v, "knockback_vertical_strength", 4.0),
+            range: f_or(v, "knockback_range", 4.0),
+            cooldown: f_or(v, "cooldown_time", 0.1),
+            kb_filters: v.get("knockback_filters").map(|f| filter::parse(f, props)).unwrap_or_default(),
+            dmg_filters: v.get("damage_filters").map(|f| filter::parse(f, props)).unwrap_or_default(),
+            on_end: ev("on_roar_end"),
+        },
+        "roar" => GoalKind::Shout { duration: f_or(v, "duration", 0.0) },
+        "sonic_boom" => GoalKind::SonicBoom {
+            duration: f_or(v, "duration", 3.0),
+            dmg: f_or(v, "attack_damage", 30.0),
+            h: f_or(v, "knockback_horizontal_strength", 2.5),
+            v: f_or(v, "knockback_vertical_strength", 0.5),
+            cooldown: f_or(v, "attack_cooldown", 5.0),
+            speed: f_or(v, "speed_multiplier", 1.0),
+        },
+        "guardian_attack" => GoalKind::Beam { elder: false },
+        "stalk_and_pounce_on_target" => GoalKind::Pounce {
+            stalk: f_or(v, "stalk_speed", 1.2),
+            max_stalk: f_or(v, "max_stalk_dist", 10.0),
+            leap_h: f_or(v, "leap_height", 0.65),
+            leap_d: f_or(v, "leap_distance", f_or(v, "leap_dist", 0.8)),
+            pounce: f_or(v, "pounce_max_dist", 5.0),
+            strike: f_or(v, "strike_dist", 2.0),
+        },
+        "ocelot_sit_on_block" => GoalKind::SitOnBlock { speed },
+        "silverfish_merge_with_stone" => GoalKind::MergeStone,
+        "silverfish_wake_up_friends" => GoalKind::WakeFriends,
         _ => return None,
     })
 }
@@ -388,6 +494,8 @@ pub struct Interact {
     pub transform_to: Option<String>,
     pub spawn_items: Option<String>,
     pub swing: bool,
+    /// admire・barter（手の物を 1 つ渡す。behavior.admire_item・barter が見る）
+    pub give: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -547,6 +655,12 @@ pub mod flag {
     pub const NAMEABLE: u32 = 8192;
     pub const DWELLER: u32 = 16384;
     pub const INSTANT_DESPAWN: u32 = 32768;
+    /// cannot_be_attacked（殴る・撃つの傷を受けない）
+    pub const NO_ATTACK: u32 = 1 << 20;
+    /// reflect_projectiles（飛び道具の傷を受けない）
+    pub const REFLECT: u32 = 1 << 21;
+    /// vibration_damper（自分の出来事が振動を出さない）
+    pub const DAMPER: u32 = 1 << 22;
 }
 
 /// Comps の決まった欄に入らないもの（全部 Option = このかたまりには無い）
@@ -628,6 +742,10 @@ pub struct X {
     pub drop_chance: Option<Vec<(u8, f32)>>,
     /// trade_table・economy_trade_table
     pub trade: Option<TradeComp>,
+    /// admire_item・barter など暮らしの部品（life.rs）
+    pub life: life::Comps,
+    /// on_equipment_changed の (slot の番号, 着けた, 外した)
+    pub on_equip: Option<Vec<(u8, Option<Trig>, Option<Trig>)>>,
 }
 
 /// navigation.*（BDS の既定値。walk のもの）
@@ -663,6 +781,9 @@ pub struct Share {
     pub priority: i32,
     pub stored: bool,
     pub pickup_limit: i32,
+    /// 拾ったら眺める・交換する（behavior.admire_item・barter）
+    pub admire: bool,
+    pub barter: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -697,8 +818,9 @@ impl X {
         ov!(
             attack_effect, jump, breath, underwater_speed, flying_speed, nav, hurt_on, env, interacts, despawn, nameable, rideable, tameable, breedable, ageable, color, color2, spawn,
             transform, projectile, shooter, area, mob_effect, boss, angry, healable, dot, drying, addrider, home, scale_by_age, input_ground, npc, item_control, attack_cd,
-            entity_sensor, target_sensor, block_sensor, buoyant, xp_expr, break_blocks, explode_lit, jump_strength, power_jump, navx, inventory, shareables, drop_chance, trade
+            entity_sensor, target_sensor, block_sensor, buoyant, xp_expr, break_blocks, explode_lit, jump_strength, power_jump, navx, inventory, shareables, drop_chance, trade, on_equip
         );
+        self.life.overlay(&o.life);
         for g in &o.goals {
             if let Some(x) = self.goals.iter_mut().find(|x| x.name == g.name) {
                 *x = g.clone();
@@ -753,6 +875,29 @@ impl X {
             "persistent" => self.flags |= flag::PERSISTENT,
             "leashable" | "leashable_to" => self.flags |= flag::LEASHABLE,
             "dweller" => self.flags |= flag::DWELLER,
+            "cannot_be_attacked" => self.flags |= flag::NO_ATTACK,
+            "reflect_projectiles" => self.flags |= flag::REFLECT,
+            "vibration_damper" => self.flags |= flag::DAMPER,
+            "on_equipment_changed" => {
+                self.on_equip = Some(
+                    v["slots"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|s| {
+                            let slot = match s["slot"].as_str().unwrap_or("") {
+                                "slot.weapon.offhand" => 1,
+                                "slot.armor.head" => 2,
+                                "slot.armor.chest" => 3,
+                                "slot.armor.legs" => 4,
+                                "slot.armor.feet" => 5,
+                                _ => 0,
+                            };
+                            (slot, s.get("on_equip").and_then(|x| trig(x, props)), s.get("on_unequip").and_then(|x| trig(x, props)))
+                        })
+                        .collect(),
+                )
+            }
             "attack" => {
                 if let Some(e) = v["effect_name"].as_str() {
                     self.attack_effect = Some((e.to_string(), f_or(v, "effect_duration", 0.0)));
@@ -820,6 +965,7 @@ impl X {
                             transform_to: i["transform_to_item"].as_str().map(|s| item_name(s.split(':').take(2).collect::<Vec<_>>().join(":").as_str())),
                             spawn_items: i["spawn_items"]["table"].as_str().map(String::from),
                             swing: b_or(i, "swing", false),
+                            give: b_or(i, "admire", false) || b_or(i, "barter", false),
                         })
                         .collect(),
                 )
@@ -1069,6 +1215,8 @@ impl X {
                             priority: x["priority"].as_i64().unwrap_or(0) as i32,
                             stored: b_or(x, "stored_in_inventory", false),
                             pickup_limit: x["pickup_limit"].as_i64().unwrap_or(-1) as i32,
+                            admire: b_or(x, "admire", false),
+                            barter: b_or(x, "barter", false),
                         })
                     })
                     .collect();
@@ -1100,6 +1248,9 @@ impl X {
                     persist: b_or(v, "persist_trades", false),
                     cured: if economy { r("cured_discount") } else { None },
                 });
+            }
+            "admire_item" | "barter" | "is_pregnant" | "managed_wandering_trader" => {
+                self.life.parse(k, v);
             }
             "break_blocks" => self.break_blocks = Some(strs(&v["breakable_blocks"]).iter().map(|s| item_name(s)).collect()),
             // 読むだけのもの（READ_ONLY。サーバーで動かすことが無い・クライアントのもの・決まった欄で読むもの）
@@ -1160,13 +1311,14 @@ pub const READ_ONLY: &[&str] = &[
     "equip_item", "annotation.open_door", "annotation.break_door", "preferred_path", "apply_knockback_rules", "freezing_immune",
     "freezing_vulnerable", "can_stand_on_powder_snow", "block_movement_slowdown_immunity", "mob_effect_immunity", "dimension_bound", "transient",
     "trail", "item_hopper", "insomnia", "exhaustion_values", "group_size", "flocking", "genetics", "equippable", "trade_resupply", "trust",
-    "bribeable", "giveable", "admire_item", "barter", "celebrate_hunt", "raid_trigger", "can_join_raid", "dash_action", "boostable",
+    "bribeable", "giveable", "celebrate_hunt", "raid_trigger", "can_join_raid", "dash_action", "boostable",
     "out_of_control", "rail_movement", "rail_sensor", "free_camera_controlled", "underwater_mount_breathing", "rotation_locked_to_vehicle",
     "vibration_listener", "suspect_tracking", "anger_level", "heartbeat", "sittable", "hide", "teleport", "grows_crop", "peek", "friction_modifier",
     "bounciness", "air_drag_modifier", "water_movement", "lava_movement", "scheduler", "strength", "spell_effects", "is_collidable", "fall_damage",
     "luck", "player.saturation", "player.exhaustion", "player.level", "player.experience", "default_look_angle", "interact_text", "custom_hit_test",
     "movement.amphibious", "movement.basic", "movement.fly", "movement.generic", "movement.glide", "movement.hover", "movement.jump",
-    "movement.skip", "movement.sway", "movement.dolphin", "conditional_bandwidth", "on_wake", "entity_armor_equipment_slot_mapping",
+    "movement.skip", "movement.sway", "movement.dolphin", "can_stand_on_brittle_ice", "not_pickable_from_inside", "rotation_axis_aligned",
+    "body_rotation_always_follows_head", "conditional_bandwidth", "on_wake", "entity_armor_equipment_slot_mapping",
 ];
 
 static UNKNOWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -1219,6 +1371,41 @@ mod tests {
         assert_eq!(x.goals[0].prio, 7);
         assert_eq!(item_name("apple"), "minecraft:apple");
         assert_eq!(item_name("minecraft:wool:3"), "minecraft:wool");
+    }
+
+    /// 戦い・狙い・飼い主の部品（バニラの定義の引数の形）
+    #[test]
+    fn parse_fight() {
+        let j: J = serde_json::from_str(
+            r#"{"minecraft:behavior.swell":{"priority":2,"start_distance":2.5,"stop_distance":6},
+                "minecraft:behavior.stomp_turtle_egg":{"goal_radius":1.14,"priority":4,"search_height":2,"interval":20,"search_range":10,"speed_multiplier":1},
+                "minecraft:behavior.beg":{"priority":9,"look_distance":8,"look_time":{"min":20,"max":40},"items":[{"name":"minecraft:bone"},"porkchop"]},
+                "minecraft:behavior.fire_at_target":{"post_shoot_delay":0.2,"attack_cooldown":0.5,"attack_range":{"min":0,"max":16},"pre_shoot_delay":0.75,"priority":2,"projectile_def":"minecraft:breeze_wind_charge_projectile"},
+                "minecraft:behavior.knockback_roar":{"priority":1,"duration":1,"attack_time":0.5,"knockback_damage":6,"knockback_horizontal_strength":3,"knockback_vertical_strength":3,"knockback_range":4,"knockback_filters":{"test":"is_family","subject":"other","operator":"!=","value":"ravager"},"on_roar_end":{"event":"minecraft:end_roar"}},
+                "minecraft:behavior.sonic_boom":{"duration":3,"speed_multiplier":1.2,"attack_damage":10,"attack_cooldown":2,"knockback_vertical_strength":0.5,"knockback_horizontal_strength":2.5,"priority":3},
+                "minecraft:behavior.target_when_pushed":{"entity_types":[{"filters":{"subject":"other","test":"is_family","value":"monster"}}],"percent_chance":5.0,"priority":1},
+                "minecraft:behavior.owner_hurt_by_target":{"priority":1},
+                "minecraft:cannot_be_attacked":{},"minecraft:vibration_damper":{},
+                "minecraft:on_equipment_changed":{"slots":[{"slot":"slot.weapon.mainhand","on_equip":"minecraft:on_block_absorbed","on_unequip":"minecraft:on_block_ejected"}]}}"#,
+        )
+        .unwrap();
+        let mut x = X::default();
+        let props = |_: &str| None;
+        for (k, v) in j.as_object().unwrap() {
+            x.parse(k, v, &props);
+        }
+        let g = |n: &str| x.goals.iter().find(|g| g.name == sym(n)).map(|g| g.kind.clone()).unwrap();
+        assert_eq!(g("swell"), GoalKind::Swell { start: 2.5, stop: 6.0 });
+        assert!(matches!(g("stomp_turtle_egg"), GoalKind::StompEgg { range: 10, height: 2, interval: 20, .. }));
+        assert!(matches!(g("beg"), GoalKind::Beg { items, time: (20.0, 40.0), .. } if items == ["minecraft:bone", "minecraft:porkchop"]));
+        assert!(matches!(g("fire_at_target"), GoalKind::FireAt { range: (0.0, 16.0), pre, .. } if pre == 0.75));
+        assert!(matches!(g("knockback_roar"), GoalKind::Roar { dmg, range, on_end: Some(_), .. } if dmg == 6.0 && range == 4.0));
+        assert!(matches!(g("sonic_boom"), GoalKind::SonicBoom { dmg, cooldown, .. } if dmg == 10.0 && cooldown == 2.0));
+        assert!(matches!(g("target_when_pushed"), GoalKind::WhenPushed { chance, .. } if chance == 5.0));
+        assert!(x.goals.iter().find(|g| g.name == sym("target_when_pushed")).unwrap().is_target());
+        assert_eq!(g("owner_hurt_by_target"), GoalKind::OwnerHurtBy);
+        assert_eq!(x.flags, flag::NO_ATTACK | flag::DAMPER);
+        assert_eq!(x.on_equip.as_ref().unwrap()[0].0, 0);
     }
 
     #[test]

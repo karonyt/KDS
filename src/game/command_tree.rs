@@ -192,7 +192,7 @@ pub fn packet_for(level: Option<u8>, allow_cheats: bool) -> Vec<u8> {
     crate::proto::batch::write_header(&mut w, 76);
     w.bytes(&t.body[t.head.clone()]);
     // BDS に無い独自のコマンド（引数なし・誰でも・チート不要）
-    let extra: &[(&str, &str)] = if level.is_some() && !all { &[("tps", "サーバーの TPS と 1 tick の重さを見る"), ("ping", "ping を測る（運営は全員）")] } else { &[] };
+    let extra: &[(&str, &str)] = if level.is_some() { &[("tps", "サーバーの TPS と 1 tick の重さを見る"), ("ping", "ping を測る（運営は全員）")] } else { &[] };
     w.varu32((keep.len() + extra.len()) as u32);
     for c in keep {
         w.bytes(&t.body[c.raw.clone()]);
@@ -323,7 +323,9 @@ fn with_custom(level: Option<u8>, allow_cheats: bool, custom: &CustomPacks) -> V
         w.string(n).varu32(2).u32(idx[0]).u32(idx[1]);
     }
     w.bytes(&t.body[t.chained_enums.clone()]);
-    let extra: &[(&str, &str)] = if level.is_some() && !all { &[("tps", "サーバーの TPS と 1 tick の重さを見る"), ("ping", "ping を測る（運営は全員）")] } else { &[] };
+    let extra0: &[(&str, &str)] = if level.is_some() { &[("tps", "サーバーの TPS と 1 tick の重さを見る"), ("ping", "ping を測る（運営は全員）")] } else { &[] };
+    // アドオンが同じ名前（makecountry:ping の別名 ping など）を持つなら、そちらを出して重ねない
+    let extra: Vec<&(&str, &str)> = extra0.iter().filter(|(n, _)| !cmds.iter().any(|c| c.name.split_once(':').map(|(_, b)| b).unwrap_or(&c.name) == *n)).collect();
     w.varu32((keep.len() + extra.len() + cmds.len()) as u32);
     for c in keep {
         w.bytes(&t.body[c.raw.clone()]);

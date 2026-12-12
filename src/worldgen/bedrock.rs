@@ -318,5 +318,14 @@ pub fn resolve_geyser(blocks: &crate::data::Blocks, j: &JState) -> Option<u32> {
         };
         c.insert(k.to_string(), val);
     }
-    blocks.find(bn, &c).map(|b| b.network_hash)
+    if let Some(b) = blocks.find(bn, &c) {
+        return Some(b.network_hash);
+    }
+    // Geyser の表より後の版で増えた状態（26.70 のリピーターの locked など）は、表にある状態が全部合う最初のもの（既定の値）にする
+    blocks
+        .states
+        .iter()
+        .filter(|s| s.name == *bn)
+        .find(|s| c.0.iter().all(|(k, v)| s.states.0.iter().any(|(a, x)| a == k && x == v)))
+        .map(|s| s.network_hash)
 }

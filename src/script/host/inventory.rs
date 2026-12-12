@@ -318,11 +318,14 @@ fn write_one(w: &mut W, l: Loc, slot: usize, st: Option<Stack>) -> bool {
                     let p = crate::game::inventory::inventory_slot(window::ARMOUR, slot as u32, &s.inv.armor[slot], t);
                     w.out.push(cn, p);
                     s.events.push(crate::game::session::Event::Equipment);
+                    s.pending_slots.push(crate::game::session::PENDING_ARMOR + slot);
                 }
                 Inv::Offhand => {
                     let p = crate::game::inventory::inventory_slot(window::OFFHAND, 0, &s.inv.offhand[0], t);
                     w.out.push(cn, p);
                     s.events.push(crate::game::session::Event::Equipment);
+                    // tick の境目にもう一度送る（12/12 資源4: 鯖移動で入れた左手の盾が画面に出なかった。サーバー側には入っていた）
+                    s.pending_slots.push(crate::game::session::PENDING_OFFHAND);
                 }
                 Inv::Ui => {
                     let p = crate::game::inventory::inventory_slot(window::UI, slot as u32, &s.inv.ui[slot], t);

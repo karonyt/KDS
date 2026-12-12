@@ -1,6 +1,6 @@
 //! @minecraft/server-net の http を本物の HTTP で出す（別スレッド 2 本・ureq）。返事は tick で Promise に返す。
 //! **既定ではどこにも出さない**（運営の決まり。本番の Core などへはまだ接続しない）。
-//! KARO_SCRIPT_NET_ALLOW=<host:port,host:port,...> に書いた宛先だけ通す。ほかは失敗（UriNotAllowedError）を返し「止めた: 宛先」を記録する。
+//! KARO_SCRIPT_NET_ALLOW=<host:port,host:port,...> に書いた宛先だけ通す（* なら全部通す。12/12 かろん「全部許可する設定を」）。ほかは失敗（UriNotAllowedError）を返し「止めた: 宛先」を記録する。
 //! 返事の status が負のときは失敗（JS の 81-net.js が例外にする）: -1 止めた（body は宛先）・-2 届かない（body は「番号\t文」。BDS の InternalHttpRequestError）。
 //! 試験用: KARO_SCRIPT_HTTP_TO=<http://host:port> で、すべての宛先の「scheme://host:port」をこれに置き換える（置き換えた後の宛先で許しを見る）。
 //!         KARO_SCRIPT_HTTP=off で、どこにも出さず status 0 を返す。
@@ -95,7 +95,12 @@ pub fn host_port(url: &str) -> String {
     }
 }
 
-/// 許す宛先の一覧（KARO_SCRIPT_NET_ALLOW）。空なら何も通さない
+/// 宛先を通すか（KARO_SCRIPT_NET_ALLOW に * があれば全部通す）
+pub fn allowed(list: &[String], hp: &str) -> bool {
+    list.iter().any(|a| a == "*" || a == hp)
+}
+
+/// 許す宛先の一覧（KARO_SCRIPT_NET_ALLOW）。空なら何も通さない・* なら全部通す
 pub fn allow_list() -> Vec<String> {
     std::env::var("KARO_SCRIPT_NET_ALLOW")
         .unwrap_or_default()
@@ -134,7 +139,7 @@ impl Http {
                     let Ok(r) = rx.lock().unwrap().recv() else { return };
                     let url = rewrite(&r.url, to.as_deref());
                     let hp = host_port(&url);
-                    if !allow.contains(&hp) {
+                    if !allowed(&allow, &hp) {
                         note_blocked("http", &hp, &format!("{} {}", r.method, r.url.split('?').next().unwrap_or("")));
                         if done.send(Done { pack: r.pack, id: r.id, status: BLOCKED, body: hp, headers: "[]".into() }).is_err() {
                             return;

@@ -41,6 +41,24 @@ impl Level {
     }
 }
 
+static KDS_LOG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// KDS 独自のログを出すか（0 = まだ読んでいない・1 = 出さない・2 = 出す）。server.properties を読んだあと refresh_kds_log で読み直す
+pub fn kds_log() -> bool {
+    match KDS_LOG.load(Ordering::Relaxed) {
+        0 => refresh_kds_log(),
+        v => v == 2,
+    }
+}
+pub fn refresh_kds_log() -> bool {
+    let on = std::env::var("KARO_KDS_LOG").map(|v| matches!(v.trim(), "true" | "1" | "on" | "yes")).unwrap_or(false);
+    KDS_LOG.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+/// この 1 行を出すか（オフでも、失敗・誤り・エラー・パニック・待ち受けの行は出す）
+pub fn kds_log_line(s: &str) -> bool {
+    kds_log() || ["失敗", "誤り", "エラー", "error", "Error", "panic", "待ち受け"].iter().any(|k| s.contains(k))
+}
+
 /// BDS の形でログを書くか（KARO_LOG_STYLE=karo のときだけ今までの形）
 pub fn bds() -> bool {
     static B: OnceLock<bool> = OnceLock::new();
