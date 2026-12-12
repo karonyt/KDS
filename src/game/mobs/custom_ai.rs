@@ -49,6 +49,10 @@ enum Op {
     SetBlock { at: [i32; 3], name: String },
     /// 爆発（導火線が尽きた）
     Explode { rid: u64 },
+    /// ブロックを置き換える（ハッシュ。force は mobGriefing を見ない・fx は壊れた絵を出すブロック）。fight.rs
+    SetHash { at: [i32; 3], hash: u32, force: bool, fx: Option<u32> },
+    /// knockback_roar: 人・モブを吹き飛ばす（相手, 傷を与えるか）。fight.rs
+    Push { mob: u64, players: Vec<(ConnId, bool)>, mobs: Vec<(u64, bool)>, dmg: f32, h: f32, v: f32 },
 }
 
 thread_local! {
@@ -69,6 +73,12 @@ macro_rules! wd {
         Wd { sh: Some($c.sh), t: Some(&mut *$c.t), players: $c.players, other: None, damager: None, cause: None, difficulty: $c.difficulty }
     };
 }
+
+/// 暮らしの振る舞い（繁殖・食事・取引・村の仕事・物の受け渡し）
+mod life;
+pub use life::heard;
+mod fight;
+pub use fight::owner_event;
 
 /// 狙っている相手の位置（人は目・モブは足）と、人か
 fn target_of(m: &Mob, st: &St, c: &Ctx) -> Option<(Id, [f32; 3], [f32; 3], f32)> {
@@ -146,6 +156,21 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
 
 fn sensors(m: &mut Mob, c: &mut Ctx, x: &X) {
     let age = m.age;
+    // on_equipment_changed（手の物だけ。外した → 着けた の順）
+    if let Some(slots) = &x.on_equip {
+        let cur = m.equipment.as_ref().filter(|s| s.count > 0).map(|s| s.id as i32).unwrap_or(-1);
+        let prev = m.bpx.as_ref().unwrap().equip_had;
+        m.bpx.as_mut().unwrap().equip_had = Some(cur);
+        if let Some(prev) = prev.filter(|p| *p != cur) {
+            for (slot, on, off) in slots.iter().filter(|s| s.0 == 0) {
+                let _ = slot;
+                for t in [off.as_ref().filter(|_| prev != -1), on.as_ref().filter(|_| cur != -1)].into_iter().flatten() {
+                    let mut w = wd!(c);
+                    custom::fire_trig(m, t, c.rng, &mut w);
+                }
+            }
+        }
+    }
     // 殴られた（on_hurt・on_hurt_by_player）
     let hurt = m.bpx.as_ref().and_then(|s| s.hurt_by).filter(|h| h.1 + 1 >= age);
     if let Some((by, at)) = hurt {
@@ -701,6 +726,14 @@ fn goals(m: &mut Mob, c: &mut Ctx, x: &X) {
             return; // 表が変わった（次の tick に）
         }
     }
+    // 裏で動く移動・水まわり（custom_move.rs）
+    for (i, g) in x.goals.iter().enumerate() {
+        if let GoalKind::Move(k) = &g.kind {
+            if g.is_side() {
+                custom_move::side(m, c, k, i);
+            }
+        }
+    }
     // 2. 動き（優先の順に、動けたものが動く）
     let prev = m.bpx.as_ref().unwrap().cur;
     let mut now = None;
@@ -756,6 +789,7 @@ fn goals(m: &mut Mob, c: &mut Ctx, x: &X) {
             m.ai.look_at = None;
         }
     }
+    custom_move::after(m, x);
 }
 
 /// 狙う相手を決める振る舞い。決めたら true（下の優先のものは試さない）
@@ -847,6 +881,7 @@ fn target_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize) -> bool {
             let _ = i;
             true
         }
+        GoalKind::WhenPushed { .. } => fight::target_goal(m, c, g),
         _ => false,
     }
 }
@@ -1362,8 +1397,27 @@ fn move_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize, running: bool) -> boo
             }
             _ => false,
         },
+        GoalKind::Life(l) => {
+            let Some(x) = d.bpx.as_deref() else { return false };
+            life::step(m, c, x, l, i, running)
+        }
+        GoalKind::Move(k) => custom_move::run(m, c, k, i, running),
+        GoalKind::Swell { .. }
+        | GoalKind::StompEgg { .. }
+        | GoalKind::Beg { .. }
+        | GoalKind::FireAt { .. }
+        | GoalKind::MoveAround { .. }
+        | GoalKind::JumpAround { .. }
+        | GoalKind::Roar { .. }
+        | GoalKind::Shout { .. }
+        | GoalKind::SonicBoom { .. }
+        | GoalKind::Beam { .. }
+        | GoalKind::Pounce { .. }
+        | GoalKind::SitOnBlock { .. }
+        | GoalKind::MergeStone
+        | GoalKind::WakeFriends => fight::move_goal(m, c, g, i, running),
         GoalKind::Riding | GoalKind::Float | GoalKind::Other(_) => false,
-        GoalKind::NearestTarget { .. } | GoalKind::HurtBy { .. } | GoalKind::OwnerHurtBy | GoalKind::OwnerHurtTarget | GoalKind::Defend { .. } => false,
+        GoalKind::NearestTarget { .. } | GoalKind::HurtBy { .. } | GoalKind::OwnerHurtBy | GoalKind::OwnerHurtTarget | GoalKind::Defend { .. } | GoalKind::WhenPushed { .. } => false,
         GoalKind::LookAtPlayer { .. } | GoalKind::LookAround { .. } | GoalKind::LookAtTarget | GoalKind::LookAtEntity { .. } | GoalKind::TimerFlag { .. } => false,
     }
 }
@@ -1503,6 +1557,7 @@ pub fn world_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: 
     for o in ops {
         do_op(m, shared, ents, sessions, out, rng, players, o);
     }
+    life::world(m, shared, ents, sessions, out, rng, players);
     // ボスバー・area_attack・mob_effect（その部品を持つモブだけ）
     let special: Vec<u64> = m.list.values().filter(|x| x.dead.is_none() && x.def().bpx.as_ref().is_some_and(|b| b.boss.is_some() || b.area.is_some() || b.mob_effect.is_some())).map(|x| x.rid).collect();
     for rid in special {
@@ -1878,6 +1933,43 @@ fn do_op(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut Hash
                 out.broadcast(sessions, &pk::update_block(at, b), None);
             }
         }
+        Op::Push { mob, players, mobs, dmg, h, v } => {
+            let Some(mb) = m.list.get(&mob) else { return };
+            let (from, name) = (mb.pos, super::newmob::entity_name(&mb.def().id));
+            for (id, hurt) in players {
+                let Some(s) = sessions.get_mut(&id) else { continue };
+                if hurt {
+                    let src = crate::game::survival::Source { key: "death.attack.mob", armour: true, resistance: true, fire: false, attacker: Some(name.clone()) };
+                    crate::game::survival::hurt(s, shared, dmg, src);
+                }
+                let (dx, dz) = (s.position[0] - from[0], s.position[2] - from[2]);
+                let l = (dx * dx + dz * dz).sqrt().max(1e-3);
+                // knockback_roar の強さ → 速さ（横 ×0.5・上 ×0.1。BDS で測っていない見込みの値）
+                let p = pk::set_actor_motion(s.runtime_id, [dx / l * h * 0.5, v * 0.1, dz / l * h * 0.5], s.client_tick);
+                out.broadcast(sessions, &p, None);
+            }
+            for (r, hurt) in mobs {
+                let Some(x) = m.list.get_mut(&r) else { continue };
+                let (dx, dz) = (x.pos[0] - from[0], x.pos[2] - from[2]);
+                let l = (dx * dx + dz * dz).sqrt().max(1e-3);
+                if hurt {
+                    x.hurt(dmg, &Hit { player: None, fire: false, from: Some(from), kb: 0.0, cause: "entity_attack" }, out);
+                }
+                x.vel = [dx / l * h * 0.5, v * 0.1, dz / l * h * 0.5];
+            }
+        }
+        Op::SetHash { at, hash, force, fx } => {
+            if !force && !shared.body.gamerules.bool("mobgriefing") {
+                return;
+            }
+            let Some(w) = shared.world() else { return };
+            if w.set_block(at, hash, &shared.blocks, shared.air, shared.fallback_block) {
+                out.broadcast(sessions, &pk::update_block(at, hash), None);
+                if let Some(old) = fx {
+                    out.broadcast(sessions, &pk::level_event(2001, [at[0] as f32 + 0.5, at[1] as f32 + 0.5, at[2] as f32 + 0.5], old as i32), None);
+                }
+            }
+        }
         Op::Explode { rid } => {
             let Some(x) = m.list.get(&rid) else { return };
             let (power, _, grief) = x.def().explode.unwrap_or((3.0, 1.5, true));
@@ -1958,6 +2050,12 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
                 }
                 custom::fire_trig(x, &Trig { filters: F::True, ..t.clone() }, rng, &mut w);
                 x.bpx.get_or_insert_with(Default::default).interact_at = age + it.cooldown as u64;
+                // admire・barter: 手の物を 1 つ渡す
+                if it.give {
+                    if let Some(h) = held.as_ref() {
+                        life::give(x, h, out, &shared.tables);
+                    }
+                }
                 if it.use_item && !creative {
                     consume = true;
                 }
@@ -2083,3 +2181,7 @@ pub fn player_launch(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
         eprintln!("行動パック: {id:?} が {def} を投げた 速さ {speed}");
     }
 }
+
+// 移動・水まわり・見回り（wd! の後ろに置く）
+#[path = "custom_move.rs"]
+mod custom_move;

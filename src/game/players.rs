@@ -273,7 +273,12 @@ pub fn process(
                     out.broadcast(sessions, &pk::update_block(p, now), None);
                     // ひびを消し、壊れる音と粒（LevelEvent 2001 = 壊れる粒、data はブロック）。壊した本人にも送る
                     out.broadcast(sessions, &pk::level_event(3601, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], 0), None);
-                    out.broadcast(sessions, &pk::level_event(2001, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], old as i32), None);
+                    // 火・魂の火は壊れる粒を出さず、消える音だけ（12/12 資源4: ブロックのように壊れて見えた。BDS は extinguish.fire の音）
+                    if matches!(shared.blocks.by_hash(old).map(|b| b.name.as_str()), Some("minecraft:fire" | "minecraft:soul_fire")) {
+                        out.broadcast(sessions, &crate::game::blocks::sound_at("extinguish.fire", [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], -1), None);
+                    } else {
+                        out.broadcast(sessions, &pk::level_event(2001, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], old as i32), None);
+                    }
                     let survival = me.game_mode == 0;
                     let mut drops = vec![];
                     if survival {
@@ -419,7 +424,7 @@ pub fn process(
                     }
                     let Some(w) = shared.world() else { continue };
                     let b = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-                    let ticks = break_ticks(me, shared, b);
+                    let ticks = super::anticheat::blocks::need_ticks(me, shared, b); // 水中・空中の ×5 も入れる（12/12 資源4: 水中でもひびが地上の速さで進み、掘れなかった）
                     if ticks > 0.0 {
                         out.broadcast(sessions, &pk::level_event(3600, c, (65535.0 / ticks) as i32), None);
                     }

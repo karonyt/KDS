@@ -343,6 +343,7 @@ mod tests {
 /// （例: KARO_WORLDGEN_THREADS → worldgen-threads=8）。環境変数があればそちらが勝つ。
 /// KARO_ROOT（server.properties の場所）と KARO_LOG_STYLE（読む前にログを始める）は環境変数だけ（12/8 かろん「環境変数で設定する系も server.properties から」）。
 pub const ENV_KEYS: &[&str] = &[
+    "KARO_KDS_LOG",
     "KARO_LOG_REPEAT",
     "KARO_EXTRA_PROTOCOLS",
     "KARO_ADVERTISE_PROTOCOL",
@@ -481,6 +482,7 @@ impl Config {
             unsafe { std::env::set_var(env, v) };
             done.push((key, env));
         }
+        crate::console::refresh_kds_log();
         done
     }
 }

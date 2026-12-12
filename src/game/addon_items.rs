@@ -484,6 +484,11 @@ pub fn convert(j: &J) -> (Compound, Props) {
     p.x.off_hand = allow_off_hand;
     ip.insert("allow_off_hand", byte(allow_off_hand));
     ip.insert("can_destroy_in_creative", byte(can_destroy));
+    if !can_destroy {
+        if let Some(n) = j["minecraft:item"]["description"]["identifier"].as_str() {
+            NO_CREATIVE_BREAK.lock().unwrap().get_or_insert_with(Default::default).insert(n.to_string());
+        }
+    }
     ip.insert("creative_category", Value::Int(0));
     ip.insert("creative_group", s(&p.group));
     ip.insert("damage", Value::Int(damage));
@@ -570,6 +575,15 @@ pub fn legacy_override(name: &str) -> bool {
 static BARE_ITEMS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
 pub fn bare_item(name: &str) -> bool {
     BARE_ITEMS.get().is_some_and(|s| s.contains(name))
+}
+static NO_CREATIVE_BREAK: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+/// クリエイティブでこれを持っているとブロックを壊せない（剣・トライデント・メイス・槍と、can_destroy_in_creative が false のアドオンの物。BDS と同じ）
+pub fn no_creative_break(name: &str) -> bool {
+    let s = name.trim_start_matches("minecraft:");
+    if !name.contains(':') || name.starts_with("minecraft:") {
+        return s.ends_with("_sword") || s.ends_with("_spear") || s == "trident" || s == "mace";
+    }
+    NO_CREATIVE_BREAK.lock().unwrap().as_ref().is_some_and(|x| x.contains(name))
 }
 static CMD_HIDDEN: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
 /// コマンド（/give・/replaceitem）でアイテム名として受け付けない物か（名前空間の無い名前も見る）

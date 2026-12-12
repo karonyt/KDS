@@ -110,7 +110,7 @@ pub(crate) mod ws {
     pub fn connect(pack: usize, url: &str) -> i64 {
         let url = rewrite(url);
         let hp = crate::script::net::host_port(&url);
-        if !crate::script::net::allow_list().contains(&hp) {
+        if !crate::script::net::allowed(&crate::script::net::allow_list(), &hp) {
             crate::script::net::note_blocked("ws", &hp, &format!("connect {}", url.split('?').next().unwrap_or("")));
             return -1;
         }

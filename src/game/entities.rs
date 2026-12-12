@@ -176,6 +176,49 @@ impl Entities {
                 }
             }
         }
+        // 火・魂の火・溶岩・サボテンで燃える/壊れる（12/12 資源4: 画面では消えるのにサーバーに残っていた）。
+        // 火とサボテンは 1 tick に 1 減る（体力 5）・溶岩はすぐ消える。ネザライトの物は火と溶岩で燃えない。マグマブロックでは消えない
+        if let Some(w) = shared.world() {
+            for e in self.items.values_mut() {
+                if gone.contains(&e.rid) {
+                    continue;
+                }
+                let _dim = super::dim::enter(e.dim);
+                let bot = e.pos[1] - ITEM_HALF;
+                let mut hit: Option<&str> = None;
+                for y in [bot + 0.01, e.pos[1]] {
+                    let q = [e.pos[0].floor() as i32, y.floor() as i32, e.pos[2].floor() as i32];
+                    let r = w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    match shared.blocks.by_hash(r).map(|b| b.name.as_str()) {
+                        Some("minecraft:lava" | "minecraft:flowing_lava") => hit = Some("lava"),
+                        Some("minecraft:fire" | "minecraft:soul_fire") if hit.is_none() => hit = Some("fire"),
+                        _ => {}
+                    }
+                }
+                // サボテンは横に触れても（当たり判定がブロックより 1/16 小さい）
+                if hit.is_none() {
+                    'c: for dx in [-0.13f32, 0.0, 0.13] {
+                        for dz in [-0.13f32, 0.0, 0.13] {
+                            let q = [(e.pos[0] + dx).floor() as i32, (bot + 0.01).floor() as i32, (e.pos[2] + dz).floor() as i32];
+                            let r = w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                            if shared.blocks.by_hash(r).is_some_and(|b| b.name == "minecraft:cactus") {
+                                hit = Some("cactus");
+                                break 'c;
+                            }
+                        }
+                    }
+                }
+                let Some(h) = hit else { continue };
+                let name = shared.tables.name(e.stack.id);
+                if h != "cactus" && (name.contains("netherite") || name == "minecraft:ancient_debris") {
+                    continue;
+                }
+                e.health -= if h == "lava" { 100.0 } else { 1.0 };
+                if e.health <= 0.0 {
+                    gone.push(e.rid);
+                }
+            }
+        }
         // 近くの同じ物を 1 つにまとめる（バニラと同じ。無いと爆発のあと落ちた物が何千個にもなり、
         // 動きの知らせでクライアントが重くなっていた。12/7 実機）
         self.merge_tick = self.merge_tick.wrapping_add(1);

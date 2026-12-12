@@ -686,6 +686,8 @@ pub enum Act {
     /// カエルが跳んだ・着いた（frog_jump）
     FrogJump([f32; 3]),
     FrogLand,
+    /// 独自モブ（custom_ai/fight.rs）: 人へ傷（死因・防具で減るか）と吹き飛び（横, 上）。sonic_boom・guardian_attack
+    Zap { target: ConnId, dmg: f32, key: &'static str, armour: bool, kb: [f32; 2], fx: bool },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -718,6 +720,27 @@ pub fn act(m: &mut Mobs, mob: u64, a: Act, shared: &Shared, ents: &mut Entities,
             }
         }
         Act::Wind(to) => thrown::mob_wind_charge(m, shared, sessions, mob, to, out),
+        Act::Zap { target, dmg, key, armour, kb, fx } => {
+            let Some(mb) = m.list.get(&mob) else { return };
+            let (from, viewers, name) = (mb.eye(), mb.viewers.clone(), entity_name(&mb.def().id));
+            let Some(s) = sessions.get_mut(&target) else { return };
+            let to = s.position;
+            if fx {
+                for i in 1..=6 {
+                    let k = i as f32 / 6.0;
+                    let p = [from[0] + (to[0] - from[0]) * k, from[1] + (to[1] - from[1]) * k, from[2] + (to[2] - from[2]) * k];
+                    send_to(out, &viewers, &pk::level_event(2026, p, 0));
+                }
+            }
+            let src = crate::game::survival::Source { key, armour, resistance: true, fire: false, attacker: Some(name) };
+            let dealt = crate::game::survival::hurt(s, shared, dmg, src);
+            if dealt > 0.0 && !s.dead && kb != [0.0; 2] {
+                let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
+                let l = (dx * dx + dz * dz).sqrt().max(1e-3);
+                let p = pk::set_actor_motion(s.runtime_id, [dx / l * kb[0], kb[1], dz / l * kb[0]], s.client_tick);
+                out.broadcast(sessions, &p, None);
+            }
+        }
         Act::Despawn => m.remove(shared, mob, out),
         Act::Sting(target) => {
             let Some(s) = sessions.get_mut(&target) else { return };
@@ -1603,4 +1626,9 @@ fn frog_jump(m: &mut Mob, c: &mut Ctx) -> bool {
     set_flag(m, F_JUMP_GOAL, true);
     c.actions.push(Action::New { mob: m.rid, act: Act::FrogJump(m.pos) });
     true
+}
+
+/// 死因に出す名前（%entity.<名前>.name）
+pub fn entity_name(id: &str) -> String {
+    format!("%entity.{}.name", id.strip_prefix("minecraft:").unwrap_or(id))
 }

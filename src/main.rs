@@ -1,3 +1,12 @@
+// KDS 独自のログを出すか（kds-log。lib.rs と同じ。既定は出さない）
+macro_rules! eprintln {
+    ($($t:tt)*) => {{
+        let __s = ::std::format!($($t)*);
+        if karo_server::console::kds_log_line(&__s) {
+            ::std::eprintln!("{}", __s);
+        }
+    }};
+}
 /// メモリの確保・解放を速くする（glibc の malloc より、細かい確保が多いときに軽い）
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -901,8 +910,15 @@ fn main() -> std::io::Result<()> {
                 }
             }
             for slot in std::mem::take(&mut s.pending_slots) {
+                use karo_server::game::inventory::{inventory_slot, window};
+                use karo_server::game::session::{PENDING_ARMOR, PENDING_OFFHAND};
                 if slot < 36 {
-                    outbox.push(id, karo_server::game::inventory::inventory_slot(0, slot as u32, &s.inv.main[slot], &shared.tables));
+                    outbox.push(id, inventory_slot(0, slot as u32, &s.inv.main[slot], &shared.tables));
+                } else if slot == PENDING_OFFHAND {
+                    outbox.push(id, inventory_slot(window::OFFHAND, 0, &s.inv.offhand[0], &shared.tables));
+                } else if (PENDING_ARMOR..PENDING_ARMOR + 4).contains(&slot) {
+                    let n = slot - PENDING_ARMOR;
+                    outbox.push(id, inventory_slot(window::ARMOUR, n as u32, &s.inv.armor[n], &shared.tables));
                 }
             }
             // バンドル: 番号を付ける・中身を送る（game/bundle.rs）

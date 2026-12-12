@@ -500,7 +500,7 @@ fn containers(shared: &Shared, pos: [f32; 3], copper: bool) -> Vec<[i32; 3]> {
 }
 
 /// 入れ物を開いて f で中を変える（変えたら true）
-fn with_container(shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], f: impl FnOnce(&mut Vec<Option<Stack>>) -> bool) -> bool {
+pub(super) fn with_container(shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], f: impl FnOnce(&mut Vec<Option<Stack>>) -> bool) -> bool {
     let Some(c) = crate::game::blocks::place::Ctx::new(shared) else { return false };
     let mut acc = crate::game::blocks::hopper::Acc::new(&c);
     let cont = {

@@ -620,6 +620,9 @@ pub fn place_item(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     } else if matches!(n, "minecart" | "chest_minecart" | "hopper_minecart" | "tnt_minecart" | "command_block_minecart") {
         // レールの上だけ（坂は高さを合わせる。cart.rs）
         let Some(at) = super::cart::place_spot(&mut ents.mobs, shared, pos) else { return false };
+        if occupied(&ents.mobs, at) {
+            return true;
+        }
         let def: &'static str = match n {
             "chest_minecart" => "minecraft:chest_minecart",
             "hopper_minecart" => "minecraft:hopper_minecart",
@@ -646,6 +649,10 @@ pub fn place_item(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
         // 防具立て（クリックした面の外。置いた人の方を向く・45 度刻み）
         let Some(def) = super::tables().find("minecraft:armor_stand") else { return false };
         let at = [side[0] as f32 + 0.5, side[1] as f32, side[2] as f32 + 0.5];
+        // その場所にもう防具立て・トロッコなどがあれば置かない（12/12 資源4: 長押しで 1 か所に何個も置けた）
+        if occupied(&ents.mobs, at) {
+            return true;
+        }
         let rid = ents.mobs.spawn(shared, def, at, super::armor_stand::place_yaw(yaw), true);
         out.broadcast(sessions, &crate::proto::packets::level_event(1063, at, 0), None);
         if super::dbg() {
@@ -1084,4 +1091,15 @@ pub fn mob_riders(m: &mut Mobs, out: &mut Outbox) {
             }
         }
     }
+}
+
+/// 置く所（足元の中心）の近くに、防具立て・トロッコ・ボートがもうあるか（長押しで同じ所へ何個も置かない）
+fn occupied(m: &super::Mobs, at: [f32; 3]) -> bool {
+    m.list.values().any(|x| {
+        x.dead.is_none()
+            && matches!(x.def().id.as_str(), "minecraft:armor_stand" | "minecraft:minecart" | "minecraft:chest_minecart" | "minecraft:hopper_minecart" | "minecraft:tnt_minecart" | "minecraft:command_block_minecart" | "minecraft:boat" | "minecraft:chest_boat")
+            && (x.pos[0] - at[0]).abs() < 0.5
+            && (x.pos[2] - at[2]).abs() < 0.5
+            && (x.pos[1] - at[1]).abs() < 1.0
+    })
 }

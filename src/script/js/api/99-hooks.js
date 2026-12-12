@@ -184,8 +184,9 @@
     }
     // EMITTED にあるが、まだゲームの側から出していないもの（購読したら「未実装」に数える）
     const A_NOT_YET = new Set([]);
-    // beforeEvents.playerItemAttackEntity は BDS 1.26.70 で無くなった（MakeCountry は無ければ entityHurt で代わりをする）。
-    // KDS だけにあると、アドオンが BDS と違う道を通るので置かない（12/11）
+    // beforeEvents.playerItemAttackEntity は BDS 1.26.70 で無くなったが、KDS 独自のイベントとして残す（12/12 かろん「独自イベントとして戻して」）。
+    // 攻撃の前に呼ばれ、cancel で止まる（Rust は players.rs の Attack → script/events.rs）
+    if (!("playerItemAttackEntity" in world._before)) world._before.playerItemAttackEntity = new Signal("WorldBeforeEvents", "playerItemAttackEntity");
     // 購読を Rust へ知らせる（購読の無いイベントは Rust が JSON も作らない）
     {
         const sub0 = Signal.prototype.subscribe;

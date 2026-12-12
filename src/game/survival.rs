@@ -1524,14 +1524,20 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         }
     }
     // 押し続けて 2 個目を食べ終わった（前に食べ終わってから、使う時間が過ぎている）
+    let always = milk || potion || foods.by_id.get(&held.id).is_some_and(|f| f.can_always_eat);
     if let Some((t, id)) = s.body.last_consume {
         if id == held.id && s.body.age + 4 >= t + use_ticks as u64 && s.body.age <= t + use_ticks as u64 + 8 {
+            // 満腹になったら、押し続けていても次は食べない（12/12 資源4: 満腹のあとも食べ物が減り続けた）
+            if !always && takes_damage(s) && s.body.food >= 20 {
+                s.body.last_consume = None;
+                s.resend_slot(s.inv.held_slot as usize);
+                return;
+            }
             consume(s, shared);
             s.body.last_consume = Some((s.body.age, held.id));
             return;
         }
     }
-    let always = milk || potion || foods.by_id.get(&held.id).is_some_and(|f| f.can_always_eat);
     if !always && takes_damage(s) && s.body.food >= 20 {
         s.resend_slot(s.inv.held_slot as usize);
         return;
@@ -1774,11 +1780,15 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
     let kinds = &shared.body.kinds;
     let (x, z) = (s.position[0], s.position[2]);
     let feet = s.position[1] - 1.62;
-    let eye = s.position[1];
+    // 泳ぐ・滑空中は体が横になり、目は足元から 0.4（Java の Pose.SWIMMING の目の高さ）。位置（足元 +1.62）のままだと、
+    // 深さ 1 の水を泳いでいても目が水の上に出て息ができた（12/12 資源4）
+    let eye = if s.body.swimming || s.body.gliding { feet + 0.4 } else { s.position[1] };
     // 体の箱（幅 0.6・高さ 1.8）を少し広げて重なるブロック
     let (x0, x1) = ((x - 0.31).floor() as i32, (x + 0.31).floor() as i32);
     let (z0, z1) = ((z - 0.31).floor() as i32, (z + 0.31).floor() as i32);
     let (y0, y1) = ((feet + 0.01).floor() as i32, (feet + 1.79).floor() as i32);
+    // 体の箱（半幅 0.3）がそのマスに重なるか（上の 0.31 の広げ分だけで入ったマスは除く）
+    let touches = |bx: i32, bz: i32| (x - 0.299) < (bx + 1) as f32 && (x + 0.299) > bx as f32 && (z - 0.299) < (bz + 1) as f32 && (z + 0.299) > bz as f32;
     for bx in x0..=x1 {
         for bz in z0..=z1 {
             for by in y0..=y1 {
@@ -1786,13 +1796,16 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
                 let Some(k) = kinds.get(&h) else { continue };
                 let inside = bx == x.floor() as i32 && bz == z.floor() as i32;
                 match *k {
-                    Kind::Lava => env.lava |= inside || by == y0,
+                    // 溶岩は体の箱がかかるマスなら（12/12 資源4: 流れた溶岩の端で燃えないかの指摘。前は足の高さだけ広く見ていた）
+                    Kind::Lava => env.lava |= touches(bx, bz),
                     Kind::Water(_) if by == y0 && inside => env.water_feet = true,
                     Kind::CauldronLava if by == y0 && inside => env.lava = true,
                     Kind::CauldronWater if by == y0 && inside => env.cauldron = Some([bx, by, bz]),
-                    Kind::Fire(d) | Kind::Campfire(d) if inside => env.fire = env.fire.max(d),
+                    // 火は体の箱（幅 0.6）がかかるマスなら燃える（12/12 資源4: ブロックの端に立つと燃えなかった）。焚き火は真ん中で踏んだときだけ
+                    Kind::Fire(d) if touches(bx, bz) => env.fire = env.fire.max(d),
+                    Kind::Campfire(d) if inside => env.fire = env.fire.max(d),
                     Kind::Cactus => env.cactus = true,
-                    Kind::SweetBerry(g) if inside && g > 0 => env.berry = true,
+                    Kind::SweetBerry(g) if touches(bx, bz) && g > 0 => env.berry = true,
                     _ => {}
                 }
             }
@@ -1818,7 +1831,10 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
     }
     // 足の下（マグマ）
     let below = get([x.floor() as i32, (feet - 0.05).floor() as i32, z.floor() as i32]);
-    env.magma_below = kinds.get(&below) == Some(&Kind::Magma) && (feet - feet.floor()) < 0.06;
+    // マグマは足の下で体の箱がかかるマスのどれか（12/12 資源4: ブロックの端に立つと効かなかった）
+    let by = (feet - 0.05).floor() as i32;
+    let on_magma = (x0..=x1).any(|bx| (z0..=z1).any(|bz| touches(bx, bz) && kinds.get(&get([bx, by, bz])) == Some(&Kind::Magma)));
+    env.magma_below = on_magma && (feet - feet.floor()) < 0.06;
     // 溶岩の大釜は縁に立っても燃える（BDS 1.26.70.3: 中に入れない幅の牛を上に出すと燃えて死んだ）
     if kinds.get(&below) == Some(&Kind::CauldronLava) && (feet - feet.floor()) < 0.06 {
         env.lava = true;

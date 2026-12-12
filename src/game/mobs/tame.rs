@@ -457,6 +457,18 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
     let hits = HITS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     let hurts = HURTS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     let anger = ANGER.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    // 独自モブ（行動パック）の owner_hurt_target・owner_hurt_by_target・defend_trusted_target（飼い主は runtime id。custom_ai/fight.rs）
+    if !hits.is_empty() || !hurts.is_empty() {
+        let ev: Vec<(i64, u64, bool)> = hits.iter().map(|x| (x, false)).chain(hurts.iter().map(|x| (x, true))).filter_map(|((c, t), hurt)| sessions.get(c).map(|s| (s.runtime_id as i64, *t, hurt))).collect();
+        for (owner, target, hurt) in ev {
+            let Some((tp, td)) = m.list.get(&target).filter(|t| t.dead.is_none() && t.owner != Some(owner)).map(|t| (t.pos, t.dim)) else { continue };
+            for x in m.list.values_mut() {
+                if x.tamed && x.owner == Some(owner) && x.dead.is_none() && x.dim == td && x.def().custom.is_some() && ai::dist2(x.pos, tp) < 32.0 * 32.0 {
+                    super::custom_ai::owner_event(x, target, tp, hurt);
+                }
+            }
+        }
+    }
     if !hits.is_empty() || !hurts.is_empty() {
         let keys: Vec<(i64, u64)> = hits.iter().chain(hurts.iter()).filter_map(|(c, t)| sessions.get(c).map(|s| (owner_key(s), *t))).collect();
         for (key, target) in keys {

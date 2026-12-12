@@ -26,20 +26,28 @@
             }
         }
         // 関数・getter（物そのものに付ける。prototype は内部も使うので替えない）
+        // もとの関数・getter は呼ぶたびに prototype から引く（12/12）。先に取っておくと、アドオンが後から
+        // World.prototype.sendMessage などを差し替えても、物に付けたこの関数が隠してしまう
+        // （MakeCountry の多言語化が world.sendMessage に効かず、チャットに game.ui.… のキーが出た）
+        const protoDesc = (obj, k) => {
+            let p = Object.getPrototypeOf(obj), d;
+            while (p && !(d = Object.getOwnPropertyDescriptor(p, k))) p = Object.getPrototypeOf(p);
+            return d;
+        };
         const guard = (obj, cls, fns, getters) => {
             if (!obj) return;
             for (const k of fns) {
-                const f = obj[k];
-                if (typeof f !== "function") continue;
-                Object.defineProperty(obj, k, { value: function (...a) { if (EARLY) throw rerr(`Native function [${cls}::${k}]`); return f.apply(this, a); }, writable: true, configurable: true });
+                if (typeof obj[k] !== "function") continue;
+                const own = Object.getOwnPropertyDescriptor(obj, k)?.value;
+                Object.defineProperty(obj, k, { value: function (...a) { if (EARLY) throw rerr(`Native function [${cls}::${k}]`); return (own ?? protoDesc(obj, k)?.value).apply(this, a); }, writable: true, configurable: true });
             }
             for (const k of getters) {
-                let p = obj, d;
-                while (p && !(d = Object.getOwnPropertyDescriptor(p, k))) p = Object.getPrototypeOf(p);
-                if (!d) continue;
+                const own = Object.getOwnPropertyDescriptor(obj, k);
+                if (!own && !protoDesc(obj, k)) continue;
+                const cur = () => own ?? protoDesc(obj, k);
                 Object.defineProperty(obj, k, {
-                    get() { if (EARLY) throw rerr(`Native property getter [${cls}::${k}]`); return d.get ? d.get.call(this) : d.value; },
-                    set: d.set ? function (v) { d.set.call(this, v); } : undefined,
+                    get() { if (EARLY) throw rerr(`Native property getter [${cls}::${k}]`); const d = cur(); return d?.get ? d.get.call(this) : d?.value; },
+                    set: (own ?? protoDesc(obj, k))?.set ? function (v) { cur()?.set?.call(this, v); } : undefined,
                     configurable: true,
                 });
             }

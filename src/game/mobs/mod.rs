@@ -543,12 +543,13 @@ impl Mob {
         let custom = d.custom.is_some();
         let villager = self.trade.is_some() || !d.professions.is_empty();
         // FlagsTwo（92）: 新しいモブの印・眠っている村人
-        let flags2 = if d.special != newmob::Special::None { self.ai.x.hi } else { 0 } | vlife::sleep_flags(self);
-        let has_flags2 = d.special != newmob::Special::None || villager;
+        // 行動パックのモブも（暮らしの振る舞いの印: 眠る・祝う・眺める・死んだふりなど。custom_ai/life.rs）
+        let flags2 = if d.special != newmob::Special::None || custom { self.ai.x.hi } else { 0 } | vlife::sleep_flags(self);
+        let has_flags2 = d.special != newmob::Special::None || villager || custom;
         let bed = vlife::bed_of(self);
         // ウィザー: 出てくる間の残り・3 つの頭の相手（wither.rs）。ガーディアン: レーザーの相手（guardian.rs）
         let wb = wither::meta(self);
-        let beam = (d.special == newmob::Special::Guardian).then(|| guardian::beam_target(self));
+        let beam = (d.special == newmob::Special::Guardian || (custom && self.ai.x.beam_uid != 0)).then(|| guardian::beam_target(self));
         let n = 9 + if self.stand.is_some() { armor_stand::META_KEYS } else { 0 } + self.name.is_some() as u32 + d.explode.is_some() as u32 + self.owner.is_some() as u32 + (self.leash.is_some() || self.knot.is_some()) as u32 + 3 * villager as u32
             + if custom { 2 + !d.hitboxes.is_empty() as u32 } else { 0 }
             + self.beam.is_some() as u32
@@ -1792,6 +1793,13 @@ impl Mob {
         // 馬の鎧（ride.rs）・ほかのモブの防具（gear.rs）
         dmg = ride::armor_reduce(self, dmg, hit.cause);
         dmg = gear::reduce(self, dmg, hit.cause);
+        // 独自モブの cannot_be_attacked（殴る・撃つ）・reflect_projectiles（飛び道具）
+        if let Some(x) = d.bpx.as_deref() {
+            use crate::game::bp::entity::flag;
+            if (x.flags & flag::NO_ATTACK != 0 && matches!(hit.cause, "entity_attack" | "projectile")) || (x.flags & flag::REFLECT != 0 && hit.cause == "projectile") {
+                return 0.0;
+            }
+        }
         if !d.sensors.is_empty() {
             let (mult, blocked) = custom::sense(self, hit);
             if blocked {
@@ -2773,7 +2781,11 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         } else {
             None
         };
-        let lava = physics::in_lava(terrain, shared, mob.pos) || matches!(cauldron, Some((_, true)));
+        // 溶岩は体の箱の四隅（足元）も見る（12/12 資源4: 流れた溶岩の端で効かないかの指摘）
+        let hw = d.width.min(1.0) * 0.5 - 0.01;
+        let lava = physics::in_lava(terrain, shared, mob.pos)
+            || [(-hw, -hw), (-hw, hw), (hw, -hw), (hw, hw)].iter().any(|&(dx, dz)| physics::in_lava(terrain, shared, [mob.pos[0] + dx, mob.pos[1] + 0.01, mob.pos[2] + dz]))
+            || matches!(cauldron, Some((_, true)));
         let idle = driven || mob.rail || ((mob.on_ground || !d.gravity) && mob.ai.goal.is_none() && mob.vel.iter().all(|v| v.abs() < 1e-3) && !water && mob.age % 20 != 0);
         if !idle {
             ai::steer(mob, &mut ai::Ctx { sh: shared, t: terrain, players, tick: now, rng: &mut rng, sky, difficulty, path_budget: &mut path_budget, actions: &mut actions }, water);
@@ -2889,6 +2901,26 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             mob.fire_ticks = mob.fire_ticks.max(300);
             if mob.hurt(4.0, &Hit { player: None, fire: true, from: None, kb: 0.0, cause: "lava" }, out) > 0.0 && mob.health <= 0.0 {
                 died.push(rid);
+            }
+        }
+        // 火・魂の火・火の点いた焚き火に触れたら燃える（12/12 資源4: モブが燃えなかった。プレイヤーは survival.rs の look_around）。
+        // 体の箱にかかるマスを足元と体の真ん中の高さで見る。ダメージは火 1・魂の火 2（無敵時間は hurt の側）
+        if !lava && !water && !d.fire_immune {
+            let hw = d.width.min(1.0) * 0.5 - 0.01;
+            let mut fire = 0.0f32;
+            for y in [mob.pos[1] + 0.01, mob.pos[1] + d.height * 0.5] {
+                for (dx, dz) in [(-hw, -hw), (-hw, hw), (hw, -hw), (hw, hw)] {
+                    let q = [(mob.pos[0] + dx).floor() as i32, y.floor() as i32, (mob.pos[2] + dz).floor() as i32];
+                    if let Some(crate::game::survival::Kind::Fire(f) | crate::game::survival::Kind::Campfire(f)) = shared.body.kinds.get(&terrain.block(shared, q)) {
+                        fire = fire.max(*f);
+                    }
+                }
+            }
+            if fire > 0.0 {
+                mob.fire_ticks = mob.fire_ticks.max(160);
+                if mob.hurt(fire, &Hit { player: None, fire: true, from: None, kb: 0.0, cause: "fire" }, out) > 0.0 && mob.health <= 0.0 {
+                    died.push(rid);
+                }
             }
         }
         if lava && d.families.iter().any(|f| f == "strider") {

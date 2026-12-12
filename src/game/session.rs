@@ -328,6 +328,11 @@ impl Shared {
     }
 }
 
+/// pending_slots の左手
+pub const PENDING_OFFHAND: usize = 1000;
+/// pending_slots の防具（+0〜3）
+pub const PENDING_ARMOR: usize = 1001;
+
 pub struct Session {
     pub state: State,
     pub codec: BatchCodec,
@@ -374,6 +379,7 @@ pub struct Session {
     fall_distance: f32,
     last_y: f32,
     /// 送り直す持ち物の場所
+    /// tick の境目に送り直す持ち物の場所（0〜35 は持ち物・PENDING_OFFHAND は左手・PENDING_ARMOR+n は防具）
     pub pending_slots: Vec<usize>,
     /// 保存してあった位置で入る
     pub loaded: bool,
@@ -909,7 +915,8 @@ impl Session {
                         }
                         // 13 = クリエイティブで壊す、26 = 壊したと予測（チート対策: 届く距離・壊す時間）
                         if a.action == 13 || a.action == 26 {
-                            if super::anticheat::blocks::may_break(self, shared, a.pos, a.action) {
+                            // クリエイティブで剣などを持っていると壊せない（BDS と同じ。12/12 実機で剣で壊せていた）
+                            if !self.creative_weapon(shared) && super::anticheat::blocks::may_break(self, shared, a.pos, a.action) {
                                 self.events.push(Event::Break(a.pos));
                             } else {
                                 self.refuse_break(shared, a.pos);
@@ -920,6 +927,11 @@ impl Session {
                         }
                         if (a.action == 0 || a.action == 27) && matches!(self.game_mode, 0 | 2) {
                             super::anticheat::blocks::start(self, a.pos);
+                        }
+                        // 火を叩いて消す: クライアントは火の下（横）のブロックを面つきで叩き始めたと送る。面の先が火なら消す
+                        // （12/12 資源4: 画面では消えたのにサーバーに火が残り、燃え広がっていた）
+                        if a.action == 0 || a.action == 13 {
+                            self.put_out_fire(shared, a.pos, a.face);
                         }
                         if a.action == 1 {
                             super::anticheat::blocks::stop(self);
@@ -933,7 +945,7 @@ impl Session {
                             }
                             if self.body.breaking.map(|b| b.0) != Some(a.pos) {
                                 let b = shared.world().and_then(|w| w.block_at(a.pos, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(shared.air);
-                                let t = super::players::break_ticks(self, shared, b);
+                                let t = super::anticheat::blocks::need_ticks(self, shared, b); // 水中・空中の ×5 込み（12/12 資源4）
                                 self.body.breaking = (b != shared.air && t > 0.0).then_some((a.pos, self.tick, t.ceil() as u64));
                                 self.events.push(Event::Crack(a.pos, true));
                             }
@@ -958,7 +970,7 @@ impl Session {
                         };
                         if due {
                             // サーバーが壊すときも届く距離などを確かめる（叩き始めて待つだけで遠くを壊させない）
-                            if super::anticheat::blocks::may_break(self, shared, p, 26) {
+                            if !self.creative_weapon(shared) && super::anticheat::blocks::may_break(self, shared, p, 26) {
                                 self.body.breaking = None;
                                 super::anticheat::blocks::stop(self);
                                 self.events.push(Event::Break(p));
@@ -1266,6 +1278,10 @@ impl Session {
                 if std::env::var_os("KARO_DEBUG").is_some() {
                     eprintln!("PlayerAction: {} action={action} {:?} face={face} mode={}", self.identity.display_name, pos, self.game_mode);
                 }
+                // 火を叩いて消す（auth input ではなくこちらで来る場合。0 = 叩き始め・13 = クリエイティブ）
+                if action == 0 || action == 13 {
+                    self.put_out_fire(shared, pos, face);
+                }
                 match action {
                     // 14 = 次元の変更が終わった（DimensionChangeDone）
                     14 => self.dim_changing = None,
@@ -1274,7 +1290,7 @@ impl Session {
                         eprintln!("リスポーン: {} PlayerAction 7（すぐ生き返る）", self.identity.display_name);
                     }
                     13 | 26 => {
-                        if super::anticheat::blocks::may_break(self, shared, pos, action) {
+                        if !self.creative_weapon(shared) && super::anticheat::blocks::may_break(self, shared, pos, action) {
                             self.events.push(Event::Break(pos));
                         } else {
                             self.refuse_break(shared, pos);
@@ -1510,7 +1526,7 @@ impl Session {
             }
             // 2 = 壊す
             2 => {
-                if super::anticheat::blocks::may_break(self, shared, u.pos, 2) {
+                if !self.creative_weapon(shared) && super::anticheat::blocks::may_break(self, shared, u.pos, 2) {
                     self.events.push(Event::Break(u.pos));
                 } else {
                     self.refuse_break(shared, u.pos);
@@ -1746,10 +1762,16 @@ impl Session {
             return;
         }
         let t = &shared.tables;
-        let ok = |s: Option<&super::items::Stack>| s.is_none_or(|s| crate::game::bp::item::get(t.name(s.id)).is_some_and(|x| x.off_hand));
+        // バニラの左手に置ける物（ScriptAPI の setEquipment と同じ表。BDS 1.26.66 で撮った）か、allow_off_hand のアドオンの物
+        // （12/12 資源4: 盾を手に持って F を押しても左手へ行かなかった。前はアドオンの表しか見ていなかった）
+        let ok = |s: Option<&super::items::Stack>| s.is_none_or(|s| off_hand_ok(t.name(s.id)));
         let main = self.inv.held().cloned();
         let off = self.inv.get(Inv::Offhand, 0).cloned();
-        if (main.is_none() && off.is_none()) || !ok(main.as_ref()) {
+        // その枠に固定された物（minecraft:item_lock = 1、ScriptAPI の ItemLockMode.slot）は動かさない（12/12 資源4: F でロックを無視して動いた）
+        let slot_locked = |s: Option<&super::items::Stack>| {
+            s.and_then(|s| s.nbt.as_ref()).and_then(|n| n.get("minecraft:item_lock")).is_some_and(|v| matches!(v, crate::proto::nbt::Value::Byte(1) | crate::proto::nbt::Value::Int(1)))
+        };
+        if (main.is_none() && off.is_none()) || !ok(main.as_ref()) || slot_locked(main.as_ref()) || slot_locked(off.as_ref()) {
             return;
         }
         let h = self.inv.held_slot as usize;
@@ -1757,6 +1779,34 @@ impl Session {
         self.inv.set(Inv::Offhand, 0, main);
         self.send_inventory(shared);
         self.events.push(Event::Equipment);
+    }
+
+    /// クリエイティブで剣・槍・トライデント・メイスなど壊せない物を持っているか（BDS と同じく壊さない。12/12 実機で剣で壊せていた。
+    /// 壊す道は PlayerAuthInput のブロック操作・時間で壊す分・PlayerAction・InventoryTransaction の 4 つあるので全部で見る）
+    pub fn creative_weapon(&self, shared: &Shared) -> bool {
+        self.game_mode == 1 && self.inv.held().is_some_and(|h| super::addon_items::no_creative_break(shared.tables.name(h.id)))
+    }
+
+    /// pos の face の先が火（魂の火も）なら Break として消す（may_edit・届く距離は Break の側で見る）
+    fn put_out_fire(&mut self, shared: &Shared, pos: [i32; 3], face: i32) {
+        let d = match face {
+            0 => [0, -1, 0],
+            1 => [0, 1, 0],
+            2 => [0, 0, -1],
+            3 => [0, 0, 1],
+            4 => [-1, 0, 0],
+            5 => [1, 0, 0],
+            _ => return,
+        };
+        let Some(w) = shared.world() else { return };
+        // 面の先と、叩いた所そのもの（12/12 資源4: 何度叩いても消えない火があった）
+        for q in [[pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]], pos] {
+            let r = w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+            if matches!(shared.blocks.by_hash(r).map(|b| b.name.as_str()), Some("minecraft:fire" | "minecraft:soul_fire")) {
+                self.events.push(Event::Break(q));
+                return;
+            }
+        }
     }
 
     pub fn send_inventory(&mut self, shared: &Shared) {
@@ -1927,6 +1977,26 @@ impl Session {
                 return;
             }
         }
+        // はちみつブロックの横をすべり落ちている（体の横 1/16 以内に、はちみつブロックの側面）: 落ちた距離は数え直し
+        // （Java の HoneyBlock.doSlideMovement。12/12 資源4: すべって減速してから着地しても落下ダメージを受けた）
+        if dy < 0.0 {
+            let fy = feet.floor() as i32;
+            let (px, pz) = (self.position[0], self.position[2]);
+            let near = |bx: i32, bz: i32| {
+                let dx = if px < bx as f32 { bx as f32 - px } else if px > (bx + 1) as f32 { px - (bx + 1) as f32 } else { 0.0 };
+                let dz = if pz < bz as f32 { bz as f32 - pz } else if pz > (bz + 1) as f32 { pz - (bz + 1) as f32 } else { 0.0 };
+                dx.max(dz) <= 0.3 + 1.0 / 16.0
+            };
+            for (ox, oz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                for by in [fy, (feet + 1.0).floor() as i32] {
+                    let (bx, bz) = (fx + ox, fz + oz);
+                    if near(bx, bz) && name(block([bx, by, bz])) == "minecraft:honey_block" {
+                        self.fall_distance = 0.0;
+                        return;
+                    }
+                }
+            }
+        }
         // 足元に立てる面があるか（体の幅 0.6 の下にある箱の上面）
         let mut ground = None;
         'outer: for x in [(self.position[0] - 0.3).floor() as i32, (self.position[0] + 0.3).floor() as i32] {
@@ -1965,7 +2035,7 @@ impl Session {
                 }
                 if self.fall_distance > 3.0 {
                     let n = name(h);
-                    let mul = if n == "minecraft:slime" { 0.0 } else if n.contains("hay_block") || n.contains("honey_block") { 0.2 } else if n.ends_with("_bed") || n == "minecraft:bed" { 0.5 } else { 1.0 };
+                    let mul = if n == "minecraft:slime" && !self.body.sneaking { 0.0 } else if n.contains("hay_block") || n.contains("honey_block") { 0.2 } else if n.ends_with("_bed") || n == "minecraft:bed" { 0.5 } else { 1.0 };
                     // 跳躍の効果の分だけ減る（dragonfly の fall）
                     let boost = self.body.effects.level(super::effects::JUMP_BOOST) as f32;
                     let dmg = ((self.fall_distance - 3.0 - boost) * mul).ceil();
@@ -2411,4 +2481,10 @@ fn fall_reset_blocks(shared: &Shared) -> &'static crate::game::redstone::kind::S
             .filter(|&h| shared.blocks.by_hash(h).is_some_and(|b| KEYS.iter().any(|k| b.name.contains(k))))
             .collect()
     })
+}
+
+/// 左手に置けるか（バニラは盾・矢・不死のトーテム・ロケット花火・地図・オウムガイの殻。アドオンは allow_off_hand）
+pub fn off_hand_ok(name: &str) -> bool {
+    matches!(name, "minecraft:shield" | "minecraft:arrow" | "minecraft:totem_of_undying" | "minecraft:firework_rocket" | "minecraft:filled_map" | "minecraft:nautilus_shell")
+        || crate::game::bp::item::get(name).is_some_and(|x| x.off_hand)
 }
