@@ -29,7 +29,7 @@
     const G_STATE = [[/baby/, (e) => e._b(F.baby)], [/adult/, (e) => !e._b(F.baby)], [/unsaddled/, (e) => !e._b(F.saddled)], [/saddled/, (e) => e._b(F.saddled)],
         [/wild|untamed/, (e) => !e._b(F.tamed)], [/tame/, (e) => e._b(F.tamed)], [/unchested/, (e) => !e._b(F.chested)], [/chested/, (e) => e._b(F.chested)],
         [/unsheared/, (e) => !e._b(F.sheared)], [/sheared/, (e) => e._b(F.sheared)]];
-    const G_SKIP = /angry|hostile|on_|transform|despawn|attack|panic|calm|charged|celebrat|convert|start_|stop_|look_|increased|_raid|leader|leaving|hunting|sitting|scared|ignited|explod|_on_|_wait/;
+    const G_SKIP = /angry|hostile|primed|instant_explode|on_|transform|despawn|attack|panic|calm|charged|celebrat|convert|start_|stop_|look_|increased|_raid|leader|leaving|hunting|sitting|scared|ignited|explod|_on_|_wait/;
     function vanillaGroups(ent, d) {
         let key = 0;
         for (let i = 0; i < G_STATE.length; i++) if (G_STATE[i][1](ent)) key |= 1 << i;
