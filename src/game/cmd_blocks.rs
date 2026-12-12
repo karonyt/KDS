@@ -27,6 +27,12 @@ pub fn read_block(a: &mut Args) -> Result<BlockSpec, Fail> {
     if digits(a) {
         return Err(("commands.generic.syntax", a.syntax_params()));
     }
+    if a.peek().is_some_and(|t| {
+        let n = t.split('[').next().unwrap_or("").to_ascii_lowercase();
+        crate::game::addon_blocks::hidden_in_commands(&n)
+    }) {
+        return Err(("commands.generic.syntax", a.syntax_params()));
+    }
     let Some(tok) = a.next() else { return Err(("commands.generic.syntax", a.syntax_params())) };
     let (name, attached) = match tok.find('[') {
         Some(i) => (tok[..i].to_string(), Some(tok[i..].to_string())),

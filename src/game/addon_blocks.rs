@@ -757,6 +757,12 @@ pub fn has_entity_storage(name: &str) -> bool {
     ENTITY_STORAGE.lock().unwrap().as_ref().is_some_and(|s| s.contains(name))
 }
 
+/// menu_category の is_hidden_in_commands が true の独自ブロック。BDS 1.26.70.3 では setblock・fill などの名前で構文の誤り（12/12 料理の置物 4140 個で確かめた）
+static CMD_HIDDEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+pub fn hidden_in_commands(name: &str) -> bool {
+    CMD_HIDDEN.lock().unwrap().as_ref().is_some_and(|s| s.contains(name))
+}
+
 pub fn convert(name: &str, j: &J, pack: &Pack, id: i32) -> Result<Block, String> {
     let fv = version_num(&j["format_version"]);
     let b = &j["minecraft:block"];
@@ -874,6 +880,9 @@ pub fn convert(name: &str, j: &J, pack: &Pack, id: i32) -> Result<Block, String>
     let category = mc["category"].as_str().unwrap_or("none").to_string();
     let group = ns_group(mc["group"].as_str().unwrap_or(""));
     let hidden = b_hidden(mc);
+    if hidden {
+        CMD_HIDDEN.lock().unwrap().get_or_insert_with(Default::default).insert(name.to_string());
+    }
     let x_tags = tags.clone();
     if !tags.is_empty() {
         nbt.insert("blockTags", list_s(tags));
