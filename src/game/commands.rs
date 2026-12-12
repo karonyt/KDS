@@ -1001,6 +1001,9 @@ fn teleport(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         return syntax(a, o);
     }
     victims.dedup();
+    // 座標へ送ったとき、BDS 1.26.70.3 は返事を 1 通にまとめて名前を並べる（12/12 tp @e[type=pig] ~ ~1 ~ で確かめた。行き先は全員同じ）
+    let mut coord_ok: Vec<String> = Vec::new();
+    let mut coord_to = [0.0f64; 3];
     for v in victims {
         let to = match (dest_pos, dest_ent) {
             // BDS は ±30000000 に収める（12/8 BDS で確かめた）
@@ -1034,9 +1037,15 @@ fn teleport(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 if let Ent::Player(id) = v {
                     w.send(id, victim_text("commands.tp.successVictim", &[&format!("{}, {}, {}", f2(to[0]), f2(to[1]), f2(to[2]))]));
                 }
-                o.ok("commands.tp.success.coordinates", sv![vn, f2(to[0]), f2(to[1]), f2(to[2])])
+                coord_ok.push(vn);
+                coord_to = to;
             }
         }
+    }
+    if !coord_ok.is_empty() {
+        let n = coord_ok.len() as u32;
+        o.ok("commands.tp.success.coordinates", sv![coord_ok.join(", "), f2(coord_to[0]), f2(coord_to[1]), f2(coord_to[2])]);
+        o.success += n - 1;
     }
 }
 
@@ -3181,6 +3190,9 @@ fn damage(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     if !a.done() {
         return syntax(a, o);
     }
+    // BDS 1.26.70.3 は相手が何体でも返事は 1 通で、名前を並べる。12/12 アドオンのモブ 6 体ずつで確かめた。
+    // 効いた物と効かなかった物が混ざったときの形は未確認（効いた物だけを success で返す）
+    let (mut okn, mut ngn) = (Vec::new(), Vec::new());
     for e in ts {
         let name = w.name(e);
         if let Ent::Mob(r) = e {
@@ -3199,14 +3211,14 @@ fn damage(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             }
             // 防具立ては体力が減らない（揺れる・壊れる）が、BDS は success を返す（entity_attack で確かめた）
             if dealt > 0.0 || stand || cooling {
-                o.ok("commands.damage.success", sv![name]);
+                okn.push(name);
             } else {
-                o.err("commands.damage.failed", sv![name]);
+                ngn.push(name);
             }
             continue;
         }
         let Ent::Player(id) = e else {
-            o.err("commands.damage.failed", sv![name]);
+            ngn.push(name);
             continue;
         };
         let s = w.sessions.get_mut(&id).unwrap();
@@ -3217,9 +3229,15 @@ fn damage(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             None => super::survival::Source::new(key, armour, true, fire),
         };
         if super::survival::hurt(s, w.shared, amount as f32, src) > 0.0 {
-            o.ok("commands.damage.success", sv![name]);
+            okn.push(name);
         } else {
-            o.err("commands.damage.failed", sv![name]);
+            ngn.push(name);
         }
+    }
+    if !okn.is_empty() {
+        o.ok("commands.damage.success", sv![okn.join(", ")]);
+        o.success += okn.len() as u32 - 1;
+    } else if !ngn.is_empty() {
+        o.err("commands.damage.failed", sv![ngn.join(", ")]);
     }
 }
