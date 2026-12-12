@@ -1171,6 +1171,12 @@ pub fn immune(m: &Mob, effect: i32) -> bool {
     if super::more2::immune(m, effect) {
         return true;
     }
+    // 行動パックのモブ: mob_effect_immunity・freezing_immune
+    if let Some(x) = m.def().bpx.as_deref() {
+        if x.effect_immune.as_ref().is_some_and(|v| v.contains(&effect)) || (effect == crate::game::effects::FREEZING && x.flags & crate::game::bp::entity::flag::FREEZE_IMMUNE != 0) {
+            return true;
+        }
+    }
     // 凍結が効かないもの（bp の mob_effect_immunity に freezing があるもの・freezing_immune だけのウィザー/エンダードラゴンなど。1.26.70）
     if effect == crate::game::effects::FREEZING {
         return matches!(

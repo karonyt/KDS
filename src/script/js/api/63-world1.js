@@ -719,16 +719,7 @@
         }
         exportApi(S, { BlockBoundingBoxUtils, CompoundBlockVolume });
 
-        // ---- 粒の変数（spawnParticle に渡す。いまは粒の見た目には使わない） ----
-        class MolangVariableMap {
-            constructor() { Object.defineProperty(this, "_m", { value: new Map() }); }
-            setColorRGB(n, c) { this._m.set(n, { r: c.red, g: c.green, b: c.blue }); }
-            setColorRGBA(n, c) { this._m.set(n, { r: c.red, g: c.green, b: c.blue, a: c.alpha }); }
-            setFloat(n, v) { this._m.set(n, +v); }
-            setSpeedAndDirection(n, speed, dir) { this._m.set(n, { speed, ...vec(dir) }); }
-            setVector3(n, v) { this._m.set(n, vec(v)); }
-        }
-        exportApi(S, { MolangVariableMap });
+        // MolangVariableMap は 40-dimension.js のもの（ここで作り直すと spawnParticle の変数が空で送られ、ワイヤーの鎖が出なかった）
 
         // ---- 構造物の残り ----
         const sname = (s) => (s instanceof Structure ? s.id : sid(s));

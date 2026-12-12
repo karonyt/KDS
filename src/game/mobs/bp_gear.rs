@@ -63,6 +63,10 @@ fn wants(m: &Mob, x: &X, sh: &Shareables, any: bool, to_hand: bool, excluded: &[
     if excluded.iter().any(|e| e == name) {
         return None;
     }
+    // equip_item の excluded_items（tags の Molang は読まない）
+    if x.equip.as_ref().is_some_and(|e| e.0.iter().any(|n| n == name)) {
+        return None;
+    }
     let share = sh.find(name);
     if share.is_none() && sh.all.is_none() && !any {
         return None;
@@ -83,6 +87,10 @@ fn wants(m: &Mob, x: &X, sh: &Shareables, any: bool, to_hand: bool, excluded: &[
     }
     let p = prio(name);
     let slot = super::gear::slot_of(s, t);
+    // equip_item の can_wear_armor: false なら防具の置き場へは付けない
+    if slot < super::gear::MAIN && x.equip.as_ref().is_some_and(|e| !e.1) {
+        return None;
+    }
     match m.slot(slot) {
         None => Some(Dest::Slot(slot)),
         Some(c) if p < prio(t.name(c.id)) => Some(Dest::Slot(slot)),

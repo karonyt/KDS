@@ -343,6 +343,7 @@ impl Tables {
                         }
                         a
                     })
+                    .chain(arm_boxes(b))
                     .collect(),
                 solid: {
                     let mut a = [false; 6];
@@ -822,4 +823,35 @@ mod drop_names {
         assert!(t.drops_with_right_tool(hash("minecraft:vine"), &mut rng).is_empty());
         assert_eq!(names(&t.drops_with_right_tool(hash("minecraft:web"), &mut rng)), vec![("minecraft:string".to_string(), 1)]);
     }
+}
+
+/// ピストンの頭（piston_arm_collision）の当たりの箱。表（dragonfly）には箱が無く、モブ・物が頭を抜けて落ちていた。
+/// BDS 1.26.70.3: 上向きのピストンの上の牛は頭の上（+1）に乗ったまま。形は板 4/16 と棒 4/16 角（Java と同じ形の推測）
+fn arm_boxes(b: &serde_json::Value) -> Vec<[f32; 6]> {
+    let n = b["name"].as_str().unwrap_or("");
+    if n != "minecraft:piston_arm_collision" && n != "minecraft:sticky_piston_arm_collision" {
+        return vec![];
+    }
+    let f = b["states"].as_array().into_iter().flatten().find(|x| x["k"] == "facing_direction").and_then(|x| x["v"].as_i64()).unwrap_or(1);
+    // 向き（facing_direction）→ 軸と正負: 0 下・1 上・2 +z・3 -z・4 +x・5 -x
+    let (ax, pos) = match f {
+        0 => (1, false),
+        1 => (1, true),
+        2 => (2, true),
+        3 => (2, false),
+        4 => (0, true),
+        _ => (0, false),
+    };
+    let mut plate = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let mut rod = [0.375, 0.375, 0.375, 0.625, 0.625, 0.625];
+    if pos {
+        plate[ax] = 0.75;
+        rod[ax] = 0.0;
+        rod[ax + 3] = 0.75;
+    } else {
+        plate[ax + 3] = 0.25;
+        rod[ax] = 0.25;
+        rod[ax + 3] = 1.0;
+    }
+    vec![plate, rod]
 }

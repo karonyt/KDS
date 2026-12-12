@@ -10,8 +10,12 @@
 
 use super::*;
 
-/// 3 日（tick）
+/// 3 日（tick）。行動パックの minecraft:player に insomnia があればその days_until_insomnia × 24000
 pub const INSOMNIA: i32 = 72000;
+
+fn insomnia() -> i32 {
+    crate::game::bp::entity::player_vals().insomnia_ticks
+}
 
 /// 試験用: 湧くか見る間隔（KARO_PHANTOM_TICKS）
 fn test_every() -> Option<u64> {
@@ -65,7 +69,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         }
         let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
         let tsr = s.body.since_rest;
-        if feet[1] < 63.0 || tsr < INSOMNIA {
+        if feet[1] < 63.0 || tsr < insomnia() {
             continue;
         }
         // 頭の上が空（いちばん上のブロックが足より下）
@@ -74,7 +78,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         if top as f32 >= feet[1] + 0.5 {
             continue;
         }
-        if rng.range(0, tsr.max(1)) < INSOMNIA {
+        if rng.range(0, tsr.max(1)) < insomnia() {
             continue;
         }
         let n = 1 + rng.range(0, difficulty);

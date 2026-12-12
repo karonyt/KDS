@@ -18,6 +18,7 @@ pub mod liquid;
 pub mod nature;
 pub mod save;
 pub mod scaffold;
+pub mod sulfur;
 pub mod tool_use;
 pub mod use_item;
 
@@ -392,10 +393,16 @@ impl Ticker {
         if speed > 0 && !near.is_empty() {
             let k = tk.k;
             let mut list = vec![];
-            for &(cx, cz) in &near {
+            let par = crate::game::regions::threads();
+            if par > 1 && near.len() >= 256 {
+                // 地域（リージョン）ごとに別のスレッドで引く（読むだけ。当たったブロックは下でこのスレッドが進める）
+                let groups = crate::game::regions::group_chunks(&near);
+                let seeds: Vec<u64> = groups.iter().map(|_| tk.rng.next()).collect();
+                w.sample_random_par(&groups, par, speed.min(4096) as u32, &seeds, &|r| k.get(r).random, &mut list, &shared.blocks, shared.fallback_block);
+            } else {
                 let rng2 = &mut *tk.rng;
                 let mut rnd = || rng2.next() as u32;
-                w.sample_random(cx, cz, speed.min(4096) as u32, &mut rnd, &|r| k.get(r).random, &mut list, &shared.blocks, shared.fallback_block);
+                w.sample_random_many(&near, speed.min(4096) as u32, &mut rnd, &|r| k.get(r).random, &mut list, &shared.blocks, shared.fallback_block);
             }
             n_random = list.len();
             for (p, rid) in list {
@@ -489,26 +496,20 @@ impl Ticker {
 
 /// プレイヤーの周りの tick-distance のチャンク（円）。
 fn near_chunks(sessions: &HashMap<ConnId, Session>, r: i32) -> Vec<(i32, i32)> {
-    // 最後に並べ替えるので、速いハッシュでも結果は同じ
-    let mut set: crate::game::redstone::kind::Set<(i32, i32)> = Default::default();
     let d = crate::game::dim::current();
-    for s in sessions.values() {
-        // 今の次元（このブロックの更新の次元）にいる人だけ
-        if s.state != State::InGame || s.dim != d {
-            continue;
-        }
-        let (cx, cz) = ((s.position[0].floor() as i32) >> 4, (s.position[2].floor() as i32) >> 4);
-        for dx in -r..=r {
-            for dz in -r..=r {
-                if dx * dx + dz * dz <= r * r {
-                    set.insert((cx + dx, cz + dz));
-                }
-            }
-        }
+    // 12/12: 毎 tick 全員のまわりを集めて並べ直していた（散らばった 200 人で 1 万チャンク）。人がチャンクをまたいだ分だけ足し引きする
+    thread_local! {
+        static NEAR: std::cell::RefCell<Vec<crate::game::regions::NearIndex>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let mut v: Vec<_> = set.into_iter().collect();
-    v.sort();
-    v
+    let slot = crate::game::dim::idx(d);
+    NEAR.with(|n| {
+        let mut n = n.borrow_mut();
+        while n.len() <= slot {
+            n.push(Default::default());
+        }
+        n[slot].update(sessions, d, r, 0);
+        n[slot].sorted().clone()
+    })
 }
 
 /// プレイヤーの近く＋/tickingarea のチャンク
@@ -538,6 +539,7 @@ fn scheduled(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Liquid { .. } => liquid::scheduled(tk, p, r),
         K::Fire | K::SoulFire => nature::fire_tick(tk, p, r),
         K::Cauldron => cauldron::rain_tick(tk, p, r),
+        K::Sulfur => sulfur::scheduled(tk, p, r),
         _ => {}
     }
 }
@@ -574,6 +576,7 @@ fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Icicle => nature::icicle_random(tk, p, rid),
         K::Dripstone => nature::dripstone_random(tk, p, rid),
         K::Cauldron => cauldron::arm(tk, p, rid),
+        K::Sulfur => sulfur::random(tk, p, rid),
         K::Liquid { t: kind::Liq::Lava, .. } => nature::lava_random(tk, p),
         // 銅の錆び（copper.rs）
         _ if tk.info(rid).random => copper::random_tick(tk, p, rid),
@@ -695,7 +698,7 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
     let ia = tk.info(a);
     let mut support = !ia.full && a != tk.k.air && a != UNLOADED;
     // コマンドで置いたばかりのブロック自身: 液体・落ちる物・粉だけ動かす（支えや育ち方の確かめはしない）
-    if q == changed && take_cmd_placed(tk.w.dim, q) && !matches!(ia.k, K::Liquid { .. } | K::Falling | K::Powder(_)) {
+    if q == changed && take_cmd_placed(tk.w.dim, q) && !matches!(ia.k, K::Liquid { .. } | K::Falling | K::Powder(_) | K::Sulfur) {
         if let Some((_, ..)) = tk.k.liq(b) {
             if tk.get(q) == a && tk.layers(q).1 == b {
                 liquid::neighbour(tk, q, b);
@@ -744,6 +747,8 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
             scaffold::neighbour(tk, q, a, changed);
             support = false;
         }
+        // 置いた時も（q == changed）。BDS は setblock で置いた硫黄もすぐ状態を決める
+        K::Sulfur => sulfur::neighbour(tk, q, a),
         _ => {}
     }
     if let Some((t, ..)) = tk.k.liq(b) {

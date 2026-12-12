@@ -114,7 +114,7 @@ pub fn attack(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, attacker
         survival::hurt(a, shared, thorns, Source { key: "death.attack.thorns", armour: false, resistance: true, fire: false, attacker: Some(tname) });
     }
     if dealt > 0.0 {
-        survival::exhaust(a, shared, 0.1);
+        survival::exhaust(a, shared, crate::game::bp::entity::player_vals().ex.attack);
     }
     if matches!(agm, 0 | 2) {
         survival::wear_on_hit(a, shared, held, info, hit);

@@ -155,7 +155,11 @@ pub(crate) fn on_log(msg: &str) -> bool {
             let port = p["port"].as_f64().or_else(|| p["port"].as_str().and_then(|x| x.parse().ok())).unwrap_or(19132.0) as u16;
             super::with_w(|w| {
                 if let Some((c, _)) = find(w, &name) {
-                    w.out.push(c, crate::proto::packets::transfer(&host, port));
+                    if crate::java::is_java(c) {
+                        crate::java::request_transfer(c, &host, port);
+                    } else {
+                        w.out.push(c, crate::proto::packets::transfer(&host, port));
+                    }
                 }
             });
         }

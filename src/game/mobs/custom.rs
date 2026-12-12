@@ -54,6 +54,14 @@ pub struct St {
     /// 振る舞いごとの次の時刻（age）など
     pub goal_t: Vec<u64>,
     pub goal_t2: Vec<u64>,
+    /// send_event の相手（モブ）と、送った sequence の印（custom_ai/extra.rs）
+    pub send_to: Option<u64>,
+    pub send_done: u32,
+    /// 鐘が鳴った時刻（age。behavior.hide）
+    pub alarm_at: u64,
+    /// dragon* の今の段階（DragonPhase の番号）と、その段階に入った時刻
+    pub dragon: u8,
+    pub dragon_at: u64,
     /// 触るの次にしてよい時（age）
     pub interact_at: u64,
     /// spawn_entity の次の時刻（age）。使い切ったら u64::MAX
@@ -73,6 +81,23 @@ pub struct St {
     pub had_target: bool,
     /// target_nearby_sensor の内側にいたか
     pub ts_inside: Option<bool>,
+    /// scheduler の次に見る時刻（age。0 = まだ決めていない）
+    pub sched_at: u64,
+    /// teleport の次に跳ぶ時刻（age）
+    pub tp_at: u64,
+    /// boostable の (終わりの age, 速さの倍)・dash_action の次に使える age
+    pub boost: (u64, f32),
+    pub dash_at: u64,
+    /// giveable・bribeable の次に受け取れる age・最後に bribe された age（0 = まだ）
+    pub give_at: u64,
+    pub bribed_at: u64,
+    /// genetics の (main, hidden)（遺伝子の順）と、birth_event を起こしたか
+    pub genes: Vec<(i32, i32)>,
+    pub genes_done: bool,
+    /// trust で信じる人（runtime id）・anger_level の人ごとの怒り・heartbeat の次の age
+    pub trusted: Vec<i64>,
+    pub anger: Vec<(crate::nethernet::server::ConnId, i32)>,
+    pub beat_at: u64,
     /// entity_sensor の前の答え
     pub es_prev: Vec<bool>,
     /// environment_sensor の前の答え（同じ出来事を毎 tick 起こさない）
@@ -102,6 +127,18 @@ pub struct St {
     pub attack_cd_until: u64,
     /// on_equipment_changed: 前の tick の手の物の番号（-1 は空・None はまだ見ていない）
     pub equip_had: Option<i32>,
+    /// 最後に効かせた spell_effects（部品が付いた・変わったときだけ効かせる）
+    pub spell_last: Option<crate::game::bp::entity::SpellFx>,
+    /// celebrate_hunt: 祝い終わる age（0 = 祝っていない）・次に声を出す age
+    pub celebrate_until: u64,
+    pub celebrate_sound_at: u64,
+    /// group_size で数えた近くの仲間（自分を含む）
+    pub group_count: i32,
+    /// game_event_movement_tracking: 前の位置と、振動を出すまでに進んだ距離
+    pub track_last: Option<[f32; 3]>,
+    pub track_dist: f32,
+    /// raid_trigger: 最後に見たチャンク
+    pub raid_chunk: Option<(i32, i32)>,
     /// 乗せたモブを出した（addrider）
     pub rider_done: bool,
     /// 拾いに行く物の場所（bp_gear.rs が決める）
@@ -455,6 +492,37 @@ impl FEnv for MEnv<'_, '_> {
                 b(me.target == Some(other.id))
             }
             T::HasSilkTouch | T::ActorHasItemWithEnchantmentInSlot | T::HasSameEquipmentInSlotAs => b(false),
+            T::HasDamagedEquipment => {
+                // 自分の物だけ見る（domain: hand・armor・any。value の名前の物が傷んでいるか）
+                if s.id != Id::M(self.m.rid) {
+                    return b(false);
+                }
+                let want = crate::game::bp::entity::item_name(text);
+                let dom = molang::sym_str(t.domain);
+                let mut items: Vec<&crate::game::items::Stack> = Vec::new();
+                if matches!(dom, "hand" | "any" | "") {
+                    items.extend(self.m.equipment.as_ref());
+                }
+                if matches!(dom, "armor" | "any" | "") {
+                    items.extend(self.m.gear.as_ref().into_iter().flat_map(|g| g.armor.iter().flatten()));
+                    items.extend(self.m.decor.as_ref());
+                }
+                let sh = self.w.sh?;
+                b(items.iter().any(|it| {
+                    let n = sh.tables.name(it.id);
+                    (n == want || n == text) && crate::game::enchant::damage(it) > 0
+                }))
+            }
+            T::WasLastHurtBy => b(self.st.hurt_by.is_some_and(|h| h.0 == s.id)),
+            // 独自モブはクリーキングの心臓に結ばれない
+            T::IsBoundToCreakingHeart => b(false),
+            T::HomeDistance => {
+                if s.id != Id::M(self.m.rid) {
+                    return None;
+                }
+                let h = self.st.home?;
+                n(d2(h, s.pos).sqrt())
+            }
             T::IsDaytime => {
                 let x = tod();
                 b(!(13000.0..23000.0).contains(&x))
@@ -712,13 +780,21 @@ impl Env for MEnv<'_, '_> {
             Q::CardinalFacing2d => n(((m.yaw.rem_euclid(360.0) + 45.0) / 90.0).floor().rem_euclid(4.0)),
             Q::ModifiedDistanceMoved => n(m.age as f32 * 0.1),
             Q::Scale => n(m.def().scale),
-            Q::AngerLevel => n(if st.angry_until > m.age { 80.0 } else { 0.0 }),
+            Q::AngerLevel => n(if m.def().bpx.as_deref().is_some_and(|x| x.anger.is_some()) {
+                st.anger.iter().map(|a| a.1).max().unwrap_or(0) as f32
+            } else if st.angry_until > m.age {
+                80.0
+            } else {
+                0.0
+            }),
             Q::ActorCount => n(SNAPS.with(|s| s.borrow().len()) as f32),
             Q::ServerMemoryTier => n(4.0),
             Q::Distance => n(self.nearest_player().map(|p| d2(p.pos, m.pos).sqrt()).unwrap_or(0.0)),
             Q::AllAnimationsFinished | Q::AnyAnimationFinished => bv(true),
             Q::AnimTime | Q::PlayerLevel | Q::InventorySlotCount | Q::CountItem | Q::TargetXRotation | Q::TargetYRotation | Q::Heightmap | Q::AboveTopSolid | Q::BlockProperty | Q::BlockState
             | Q::HasBlockProperty | Q::HasBlockState | Q::BlockNeighborHasAnyTag | Q::BlockHasAnyTag | Q::Unknown => n(0.0),
+            // query.noise は molang.rs の val が答える
+            Q::Noise => n(0.0),
         }
     }
     fn var(&mut self, sc: Scope, name: Sym) -> Option<V> {
@@ -764,6 +840,7 @@ pub fn build(e: &EntityDef, idx: u32, groups: &[u16]) -> MobDef {
     let mut bx = c.x.clone();
     // 振る舞いは優先の順（同じなら書いた順）
     bx.goals.sort_by_key(|g| g.prio);
+    bx.piston = c.piston_pushable;
     let ride = x.rideable.as_ref().map(|r| super::defs::RideDef {
         seat: r.seats.first().copied().unwrap_or([0.0, 1.0, 0.0]),
         control: if x.input_ground == Some(true) {
@@ -841,10 +918,12 @@ pub fn build(e: &EntityDef, idx: u32, groups: &[u16]) -> MobDef {
         ride,
         tame: x.tameable.as_ref().map(|t| (t.items.clone(), t.chance)),
         professions: vec![],
-        vehicle: None,
+        // rail_movement: トロッコと同じにレールを走る（cart.rs）
+        vehicle: (x.rail == Some(true)).then_some(super::defs::VehicleKind::Minecart),
         special: super::newmob::Special::None,
         families,
         bpx: Some(Box::new(bx)),
+        pushable: c.pushable.unwrap_or(false) || c.pushable_by_entity == Some(true),
     }
 }
 
@@ -977,6 +1056,37 @@ fn run(e: &EntityDef, ev: &Ev, m: &mut Mob, rng: &mut Rng, w: &mut Wd, depth: u3
         m.ai.target = None;
         st.prey = None;
     }
+    if ev.set_home {
+        st.home = Some(m.pos);
+    }
+    if let Some((h, v)) = ev.stop_movement {
+        if h {
+            m.vel[0] = 0.0;
+            m.vel[2] = 0.0;
+            m.ai.goal = None;
+            m.ai.path.clear();
+        }
+        if v {
+            m.vel[1] = 0.0;
+        }
+    }
+    if let Some(he) = &ev.home_event {
+        super::custom_ai::home_event(m.rid, he);
+    }
+    if let Some(slot) = ev.drop_slot {
+        let it = match slot {
+            4 => m.equipment.take(),
+            5 => m.decor.take(),
+            k => m.gear.as_mut().and_then(|g| g.armor[k as usize].take()),
+        };
+        if let Some(it) = it {
+            m.meta_dirty = true;
+            if slot == 5 {
+                m.ai.x.body_dirty = true;
+            }
+            super::custom_ai::drop_stack(m.rid, it);
+        }
+    }
     let me = Some(Id::M(m.rid));
     for (subj, cmds) in &ev.commands {
         let who = match subj {
@@ -1103,6 +1213,7 @@ pub fn refresh(m: &mut Mob, rng: &mut Rng) {
     let old_timer = m.def().timer.clone();
     let old_spawn = m.def().bpx.as_ref().and_then(|x| x.spawn.clone());
     let old_tr = m.def().bpx.as_ref().and_then(|x| x.transform.clone());
+    let old_rs = m.def().bpx.as_ref().is_some_and(|x| x.flags & flag::RESUPPLY != 0);
     m.stats = def_for(idx, &m.groups);
     let d = m.stats;
     m.health = m.health.min(d.health);
@@ -1121,6 +1232,12 @@ pub fn refresh(m: &mut Mob, rng: &mut Rng) {
         m.baby_ticks = i32::MAX / 2;
     } else if !baby && m.baby_ticks > 0 {
         m.baby_ticks = 0;
+    }
+    // trade_resupply が付いた: 取引を補充（村人の補充と同じ trade.rs の restock）
+    if flags & flag::RESUPPLY != 0 && !old_rs {
+        if let Some(t) = m.trade.as_mut() {
+            t.restock();
+        }
     }
     m.tamed = flags & flag::TAMED != 0;
     m.saddled = flags & flag::SADDLED != 0;
@@ -1384,6 +1501,13 @@ pub fn save(m: &Mob, c: &mut Compound) {
         if st.sitting {
             c.insert("Sitting", Value::Byte(1));
         }
+        if !st.trusted.is_empty() {
+            c.insert("KaroTrusted", Value::List(4, st.trusted.iter().map(|t| Value::Long(*t)).collect()));
+        }
+        // genetics（KaroGenes: main・hidden を交互に）
+        if !st.genes.is_empty() {
+            c.insert("KaroGenes", Value::List(3, st.genes.iter().flat_map(|g| [Value::Int(g.0), Value::Int(g.1)]).collect()));
+        }
     }
 }
 
@@ -1414,6 +1538,15 @@ pub fn load(m: &mut Mob, c: &Compound, rng: &mut Rng) {
     }
     if matches!(c.get("Sitting"), Some(Value::Byte(1))) {
         m.bpx.get_or_insert_with(Default::default).sitting = true;
+    }
+    if let Some(Value::List(_, l)) = c.get("KaroTrusted") {
+        m.bpx.get_or_insert_with(Default::default).trusted = l.iter().filter_map(|x| if let Value::Long(i) = x { Some(*i) } else { None }).collect();
+    }
+    if let Some(Value::List(_, l)) = c.get("KaroGenes") {
+        let v: Vec<i32> = l.iter().filter_map(|x| if let Value::Int(i) = x { Some(*i) } else { None }).collect();
+        let st = m.bpx.get_or_insert_with(Default::default);
+        st.genes = v.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0], c[1])).collect();
+        st.genes_done = true;
     }
     m.timer_at = None;
     refresh(m, rng);

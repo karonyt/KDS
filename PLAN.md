@@ -145,6 +145,50 @@ NetherNet ではゲームパケットの暗号化と 0xfe の見出しを使わ�
 
 先にやれる軽い手（地域に分けずに 200 人の余裕を増やす）: 本体の CPU の内訳（200 人・perf）は、プレイヤー 22%（うち見える人への位置の配りと wants_chunk_in が約 15%）・モブ 17%・ランダム tick など 12%・配る箱の写し 13%（直した）。
 
+### 散らばった 200 人（12/12、ブランチ perf200c）
+測り方: `tools/perf200/go.sh <本体> <名前> 300 [env]`（run.sh を MemoryMax=4G の scope で 1 本ずつ）。入口＋本体・新しいワールド（シード 12345・/dev/shm）・
+gt-load KARO_ACT=1 の 200 人を半径 3000 に散らす（Earth の国々の形。1 人ずつ足場・石を置いて壊す・60 秒ごとに 48 ブロック先へ・モブ 1 体）・
+view-distance 8・tick-distance 4（tools/perf200/server.properties）。中盤 25 秒の本体スレッドを perf、後半 75 秒の本体スレッドの CPU を /proc から。
+KARO_LOCK_STATS=1 でワールドの錠の待ち・持ちを呼んだ所ごとに 10 秒ごと出す（重さの行。数える費用で 1 割ほど重くなる）。
+karonsub2 はほかの担当のビルドで load 10〜25 のまま測ったので、tick の時間（壁時計）は ±20% ほどぶれる。比べるのは本体スレッドの CPU ms/tick を主にする。
+
+前（master 184370d）:
+- 保存先が HDD（/srv/bulk）だと、入ってくる途中で本体が 20 秒以上止まり（回った 0/秒）、入っていた 189 人が全員切れた。
+  入る人の load_data が「全員分の保存の書き終わり」を待っていて、1 分ごとの 200 人の保存（1 人ずつ fsync）と重なると止まる（gdb で player_io::wait）。
+- /dev/shm にして: 本体スレッドの CPU 12.3 ms/tick・tick 平均 37 ms（壁時計）・TPS 20.0。内訳（壁時計）ブロックの更新 19 ms・エンティティ 11〜14 ms。
+  perf（本体）: ランダム tick（sample_random 15%・チャンクの写し/リージョンを引く 13%）・毎 tick 1 万チャンクを集めて並べる（ticking と redstone で約 5%）・
+  モブの読み込み待ちのチャンクを毎 tick 数万回ワールドの錠を取って調べる（has_chunk 1 tick 7〜10 万回）・プレイヤーの位置の配り（全員×全員）。
+  ワールドの錠の待ちは本体で 1 tick 1〜2 ms（錠よりも CPU の量と、混んだ機械で順番が回ってこないことが大きい）。
+
+入れたもの（12/12）:
+- プレイヤーのデータを読むとき、まだ書いていない保存があればその中身を使い、全員分の書き終わりを待たない（session.rs player_io）。
+- ticking の近くのチャンク・redstone/ホッパーの active_chunks を、人がチャンクをまたいだ分だけ足し引きする（regions.rs NearIndex）。
+- モブ: 生成待ちのチャンクは 20 tick 調べ直さない・読み込んだチャンクの集まりを速いハッシュに（mobs/mod.rs の読み込みの所だけ）。
+- 動いた人の位置の配り・遠くの人への 1 秒ごとの配りは、相手の持っているチャンクの四角で先に絞る（players.rs Viewer・Session::view_box）。
+- ランダム tick: 錠を 256 チャンクごとに取る（sample_random_many）・生成待ちのチャンクは 20 区切り読みに行かない・チャンクの写しの数の上限 8192 → 32768
+  （大きさは KARO_CHUNK_CACHE_MB。Earth の地上で 200 人が散らばると約 210MB 要る見込み・未確認）。
+- 地域ごとの並べ: KARO_REGIONS=<n>（無ければ CPU の数・2〜4。0 で今までどおり 1 スレッド）。ランダム tick の抽選を、リージョン（32×32 チャンク）の組に分けて
+  n スレッドで引く（錠の中で写しの Arc を集め、錠の外で引く。当たったブロックを進めるのは本体のまま。組ごとに乱数の種を分けるので、引かれる位置は 1 本のときと変わる）。
+  スクリプトを呼ぶ段は並べていない（threads_scripted はスクリプトが動いていれば 1）。
+
+後（/dev/shm・同じ試験。l3/l4 = 上を全部入れたもの）:
+| | 本体の CPU ms/tick | tick 平均（壁時計） | ブロックの更新（壁時計） | エンティティ（壁時計） |
+|---|---|---|---|---|
+| 前 master | 12.3 | 37 ms | 19 ms | 11〜14 ms |
+| 後 KARO_REGIONS=0 | 10.1〜10.8 | 27〜34 ms | 16〜21 ms | 6〜7 ms |
+| 後 KARO_REGIONS=4 | 10.8〜11.0 | 23〜36 ms | 13〜22 ms | 5〜10 ms |
+- HDD の保存先（/srv/bulk・WDIR で指定）でも測り直した（l4・KARO_REGIONS 既定）: 200 人とも入り・失敗 0・本体の CPU 10.6 ms/tick・tick 平均 26〜40 ms。前の 20 秒以上の止まりと全員切断は起きなかった。
+- KARO_REGIONS=4 で本体の perf のうち抽選（SampleJob::sample）は 10% → 2.5% に減ったが、本体の CPU の合計は測りのぶれ（±1 ms）に埋もれて差が出ていない。
+  残る本体の重さ: 抽選の前の写し集め（sample_prep・cached・region で約 17%。1 万チャンクを毎 tick 引く）・モブ（mobs::tick・move_box で約 8%）・
+  ブロックの更新の残り（Ticker::step 4.5%）・プレイヤー（process・reshow_entering・anticheat で約 7%）。
+- 回帰: cargo test --release --lib 226 件 OK。reg.sh の写し（tools/perf200 の外・/srv/bulk/work/perf200c-run/reg.sh、新しいワールド）で surv・mob とも master と同じく OK・パニックなし。
+
+残り（地域に分けて並べる本体の続き）:
+- 写し集めを錠の外へ: ワールドの錠をリージョンごとに分ける（設計 4）。今は 1 つの Mutex の中で 1 万チャンクを引くので、並べても本体が先に集める。
+- モブ・落ちている物・ブロックの更新（予約 tick・隣の変化）を地域ごとの Entities・Outbox で回す（設計 3・5）。Mobs は地形の覚え・読み込んだチャンク・
+  湧きの数えを 1 つで持っているので、地域ごとに分けるには mobs の担当との相談が要る（static・thread_local 99 個のうち mobs/ に 30 個ほど）。
+- 届いたパケットの処理（handle_batch）を接続ごとに並べる: スクリプトが止まっていれば Session と Shared しか触らない作り（events::* は wants で早く返る）なので候補。
+
 ## 止めずに反映する（12/6 27ace69）
 - 入口 `karo-gate`（NetherNet・RakNet の ping・接続を持つ）と本体 `karo-server`（KARO_GATE=<ソケット>）に分けた。
 - 本体へ SIGUSR1 → 入っている人の引き継ぎ（圧縮の状態・番号・UUID・Login）を入口に預け、ほかの人と物をクライアントから消し、全部保存し、落ちている物を handoff-entities.nbt に書き、ディスク上の新しい本体へ exec（PID は同じ）。
@@ -292,6 +336,62 @@ filters: bool_property 1380・is_family 708・has_tag 55・has_damage 20・in_la
   Earth で使っていて効かないもの: ブロックの movable（4217）・map_color（250）・redstone_consumer（1）、アイテムの damage_absorption（4）、モブの spell_effects（2）ほか。
   バニラだけのもの: 出来事 set_home_position・drop_item・execute_event_on_home_block・stop_movement、filter was_last_hurt_by・has_damaged_equipment・home_distance・
   is_bound_to_creaking_heart、query noise・max_durability・remaining_durability、アイテム storage_item（バンドル）・kinetic_weapon・piercing_weapon ほか。
+
+- 12/12 読むだけだったモブの部品（Earth で使うもの）を効かせた（bp/entity.rs の X、gt-join bpx 23・単体試験 parse_move_spell_player）:
+  - movement.*（basic・amphibious・hover・fly・generic・skip・sway・glide・jump・dolphin）の max_turn: 歩く・飛ぶときの 1 tick に回る度（ai.rs。無いモブは今まで通り 90 度）。値の無いときの 30・「1 tick あたり」は推測（ディスクに BDS の説明が無い）。start_speed・speed_when_turning は読まない。
+  - spell_effects: 部品が付いた（変わった）ときに 1 度、remove_effects を消して add_effects を足す（duration は秒。バニラ player.json の raid_omen 30＝襲撃の予感 30 秒から）。heal は即時回復。読み込み直しでもう 1 度効く（未）。
+  - annotation.open_door: can_open_doors が無くても扉を開けて通る（vdoor.rs。意味は推測）。equip_item: excluded_items の物を拾わない・can_wear_armor false なら防具の置き場に付けない（bp_gear.rs。tags の Molang は読まない）。
+  - minecraft:player の exhaustion_values（heal・jump・sprint_jump・mine・attack・walk・sprint・swim）と insomnia（days_until_insomnia × 24000 でファントム）をパックの値で（bp::entity::player_vals）。damage は BDS で測って疲れないので使わない（survival.rs）。
+  - custom_hit_test は前から Comps で効いていた（READ_ONLY から外しただけ）。
+  - 12/12 追加（運営の指示で Earth で使わないものも）:
+    raid_trigger（行動パックのモブが村＝鐘の村か、ベッドと仕事場のあるチャンクに入ったら triggered_event。raid.rs）・
+    player の spell_effects（村に入ったとき player.json の組の spell_effects で消す/足す。無ければ前と同じ不吉な予感→襲撃の予感 30 秒）・
+    celebrate_hunt（celebration_targets に合う相手を殴り倒したら duration 秒祝う・sound_interval ごとに celebrate_sound・broadcast で半径の中の同じ種類も・終わりに on_celebration_end_event。gt-join bpx 1b）・
+    group_size（20 tick ごとに半径の中で filters に合う数を数える。St.group_count。使う側は BDS の組み込みの判断で、ディスクに無いので未）・
+    game_event_movement_tracking（1 ブロック動くごとに振動。地上 emit_move・水 emit_swim・宙 emit_flap。既定 true/true/false と距離 1 は推測。部品の無いモブは今まで通り出さない）。
+  - 読むだけのまま: conditional_bandwidth_optimization・is_hidden_when_invisible（送る量・見た目でクライアントが決める）・item_slot_to_bone_name（資源パックの geo の Molang）・
+    block_climber・player.*（人の動きと属性の既定はクライアントと survival.rs。値はバニラと同じ）・
+    push_through（バニラに使う例が無く、意味がディスクで確かめられない。推測で作ると Earth の bd_* の当たりが変わるので入れない）。
+    minecraft:piglin などバニラの上書きは karo の組み込みで動くので、その上書きの celebrate_hunt・group_size は効かない（組み込みのピグリンの祝いは未）。
+- 12/12 残りの振る舞い・出来事・filter（mobs/custom_ai/extra.rs）:
+  bp-inventory.py が goal_of の腕しか見ず、先に渡す entity_move.rs（MoveKind）・entity/life.rs（Life）の腕を「読むだけ」と数えていたのを直した（fight は goal_of の腕）。直したあと振る舞い 170 種のうち効かないのは 23 → 下で 6 つ減らして 17。
+  足したもの: charge_held_item（クロスボウを持ち相手がいると止まって溜める。CHARGING 43 → CHARGED 27・quick_charge を見る。ranged_attack は溜まっているときだけ撃つ。Earth の piglin）・
+  send_event（event_choices・filters・weight・cast_duration・sequence の base_delay で相手へ出来事・cooldown_time）・scared（雷雨で止まる・SCARED 68）・take_block（chance・xz/y_range・blocks・mobGriefing。裏で動く）・
+  move_indoors/outdoors（空が見えない所/見える所へ。timeout_cooldown）。出来事 set_home_position・stop_movement（stop_horizontal/vertical_movement は推測）・drop_item（slot）。
+  filter was_last_hurt_by・has_damaged_equipment（domain hand/armor/any）・home_distance・is_bound_to_creaking_heart（独自モブは常に false）。
+  12/12 夜 運営「Earth で使わない物も動くように」で残りも入れた（mobs/custom_ai/extra2.rs・ride.rs・vdoor.rs・mod.rs）: run_around_like_crazy（乗ると暴れる・temper）・
+  use_kinetic_weapon（槍の kinetic_weapon の数は data/vanilla/1.26.66/bp/items/*_spear.json）・jump_to_block・hide（鐘）・open_door/restrict_open_door（夜は開けない）・
+  pet_sleep_with_owner・random_search_and_dig・skeleton_horse_trap・wither_random_attack_pos_goal・dragon* 7 つ、出来事 execute_event_on_home_block（家のブロックへ送るだけ。
+  心臓の音・粒は未確認で出さない）、query noise（種 2345 の Simplex。推測）。charge_held_item は shooter の charge_on_draw の独自アイテムも溜め、items と弾が合うかを見る。
+  JSON に無い数（ドラゴンの回る速さ・確率・時間、槍の傷の式、骨の馬の罠の中身、ウィザーの撃つ間隔）は推測。振る舞い 170 種のうち効かないものは 0。
+  BDS と動きを比べていない（gt-join の試験は足していない。cargo test の読み込みの試験だけ）。
+- 12/12 バニラの BP にあって効かなかったモブの部品を独自モブにも（bp/entity.rs の X・mobs/more.rs・ambient.rs・mod.rs・custom_ai.rs・addon_entities.rs。単体試験 parse_vanilla_parts）:
+  mob_effect_immunity・freezing_immune（効果を受けない）・freezing_vulnerable（凍えの傷 5 倍。バニラはブレイズ・マグマキューブ・ストライダー）・transient（保存しない）・
+  ambient_sound_interval（metadata 108〜110。event_names は q.is_baby・q.head_is_in_water だけ）・attack_damage（attack が無いときの傷）・
+  friction_modifier・bounciness・air_drag_modifier・lava_movement（AddActor の属性の値）・water_movement の drag_factor（水の中の横の減り）・
+  scheduler（最短〜最長の秒ごとに filters の通る最初の出来事。くり返しは推測）・teleport（エンダーマンの跳び方を ai::random_tp に共通化。水・遠い相手・決まった間・
+  light/dark の確率は明るさの代わりに昼夜で＝推測）・pushable_by_entity（重なったモブ・人から 0.05 で押される。presets の filters は読まない）。
+  12/13: equippable（interact の equip_item_slot で手の物を着ける。鞍は Saddled、ほかは体の物 decor。on_equip を起こす。外すとき on_unequip は未）・
+  can_stand_on_powder_snow（粉雪に落ちたら上に乗せる）・offspring と breedable の baby_type（独自モブの子の種類。前は親と同じ種類だった）・
+  rail_movement（トロッコと同じにレールを走る。max_speed は読まない）・rail_sensor（アクティベーターレールで on_activate/on_deactivate）。
+  12/13 続き: dash_action（乗って跳ぶキーで飛び出す。オウムガイと同じ式 横×速さ/20）・boostable（乗っている間に手の物を使うと duration の間 speed_multiplier 倍・耐久を damage 減らし壊れたら replace_item）・
+  rail_movement の max_speed（cart.rs の 1 tick の上限）・trade_resupply（付いたときに取引を補充）・giveable（物を渡すと on_give・cooldown）・
+  bribeable（物を受け取って覚えるだけ。イルカの宝の案内が無いので使い道なし・ハートは推測）・
+  genetics（main・hidden の 2 値。湧いたとき範囲から選び、子は親 a/b から 1 つずつ・mutation_rate。main/hidden/both_allele に合う最初の birth_event。KaroGenes で保存。
+  受け継ぎ方の細部は推測）。on_unequip は未（karo に鞍・体の物を外す操作が無い。ハサミで鞍を外すのはバニラも未実装）。
+  12/13 その 3: trust（繁殖させた人・trusting で懐いた人を信じて defend_trusted_target で守る。KaroTrusted で保存）・trusting（trust_items を probability で）・
+  anger_level（人ごと。vibration_listener のモブは 16 以内の振動で default_annoyingness/投げ物は projectile の値・殴られたら threshold+boost（ウォーデンの 100 に合わせた推測）・
+  interval ごとに 1 下がる・threshold 以上を狙う・下がったら外す・on_increase_sounds は「>= N」の条件だけ読む・nuisance_filter は人には通るとして見ない・q.anger_level）・
+  heartbeat（interval の Molang 秒ごとに heartbeat の音）・is_collidable（ほかのモブがこの上に立ち横はぶつかる: physics.rs の SOLIDS。人はクライアントが決めるので未）。
+  12/13 その 4: pushable_by_block = ピストンがエンティティ（バニラ・独自モブ・落ちている物・人）を押す（redstone/mod.rs の shove）。BDS 1.26.70.3 で測った:
+  動き始めの tick に進み 0.5・次の tick に 1.0 のところへ体の箱の後ろの端をそろえる（牛 1.5→1.95→2.45・物 →1.625→2.125・人 →1.8→2.3・上向きも同じ）。
+  村人（pushable だけ）・NPC（どちらも無い）も押された → 止めるのは is_pushable_by_piston: false だけ（推測）。縮むとき頭の前の物は戻らない。
+  人には本人へ自分の MoveActorAbsolute（BDS と同じ）。引かれるブロックの先の物を押す・スライムで跳ねる・押されて壁に挟まる時は BDS と比べていない。
+  KDS で同じ並びを流して牛・人・NPC・上向き・粘着は BDS と同じ数字。ずれ: 村人は BDS 1.745→2.245（幅 0.49 相当）・KDS は幅 0.6 で 1.8→2.3（理由は未調査）。
+  ピストンの頭（piston_arm_collision）に当たりの箱が無く、上に乗った牛が頭を抜けて落ちていたので板と棒の箱を足した（items.rs arm_boxes。形は推測）。
+  friction_modifier・bounciness の体の動きは硫黄キューブ（more2.rs）と同じ式で、BDS とは比べていない（推測）。air_drag はサーバーの動きに入れていない。
+  残したもの（READ_ONLY の上に理由）: 次元移動が無い（dimension_bound）・クライアントのもの・
+  バニラ専用の Rust を独自モブ向けにまだ汎用化していないもの（genetics・trust・anger_level・dash_action ほか）。
 
 まだ（BDS と違うところ）: 乗り物・navigation・取引は BDS の動きと直接は比べていない（上の通り BDS が試験のクライアントに動きを見せなかった）。
 

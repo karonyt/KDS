@@ -35,6 +35,14 @@ pub struct Entities {
     merge_tick: u32,
 }
 
+impl ItemEntity {
+    /// サーバーが位置を変えた（ピストンで押された）: 全員へ送る
+    pub fn resend(&mut self, sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
+        self.sent_pos = self.pos;
+        broadcast(sessions, out, &move_actor_absolute(self.rid, self.pos, self.on_ground));
+    }
+}
+
 fn write_item_metadata(w: &mut Writer) {
     // flags（重力 49）・幅と高さ 0.25
     let ty = |w: &mut Writer, key: u32, t: u32| {

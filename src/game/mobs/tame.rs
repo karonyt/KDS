@@ -463,7 +463,8 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         for (owner, target, hurt) in ev {
             let Some((tp, td)) = m.list.get(&target).filter(|t| t.dead.is_none() && t.owner != Some(owner)).map(|t| (t.pos, t.dim)) else { continue };
             for x in m.list.values_mut() {
-                if x.tamed && x.owner == Some(owner) && x.dead.is_none() && x.dim == td && x.def().custom.is_some() && ai::dist2(x.pos, tp) < 32.0 * 32.0 {
+                let trusts = x.def().bpx.as_deref().is_some_and(|b| b.flags & crate::game::bp::entity::flag::TRUST != 0) && x.bpx.as_ref().is_some_and(|s| s.trusted.contains(&owner));
+                if ((x.tamed && x.owner == Some(owner)) || trusts) && x.dead.is_none() && x.dim == td && x.def().custom.is_some() && ai::dist2(x.pos, tp) < 32.0 * 32.0 {
                     super::custom_ai::owner_event(x, target, tp, hurt);
                 }
             }

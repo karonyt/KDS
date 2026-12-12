@@ -195,6 +195,8 @@ pub enum Q {
     AngerLevel,
     HadComponentGroup,
     PlayerLevel,
+    /// query.noise(x, z): 2 次元のノイズ（推測: Java の BIOME_INFO_NOISE と同じ、種 2345 の Simplex。地形の花の量に使う）
+    Noise,
     Unknown,
 }
 
@@ -202,6 +204,7 @@ fn q_of(name: &str) -> Q {
     use Q::*;
     match name {
         "property" => Property,
+        "noise" => Noise,
         "has_property" => HasProperty,
         "is_baby" => IsBaby,
         "is_adult" => IsAdult,
@@ -994,6 +997,11 @@ impl Expr {
                 for (i, e) in a.iter().take(4).enumerate() {
                     buf[i] = e.val(env);
                 }
+                if *q == Q::Noise {
+                    let x = if let Some(V::N(x)) = buf.first() { *x } else { 0.0 };
+                    let z = if let Some(V::N(z)) = buf.get(1) { *z } else { 0.0 };
+                    return V::N(noise2(x as f64, z as f64) as f32);
+                }
                 env.query(*q, &buf[..n])
             }
             Expr::Var(s, n) => env.var(*s, *n).unwrap_or(V::N(0.0)),
@@ -1194,4 +1202,10 @@ mod tests {
         assert!(parse("q.unknown_thing_xyz + 1").is_ok());
         assert!(parse("1 +").is_err());
     }
+}
+
+/// query.noise の Simplex（種 2345）。1 度だけ作る
+pub fn noise2(x: f64, z: f64) -> f64 {
+    static N: std::sync::OnceLock<crate::worldgen::end::Simplex> = std::sync::OnceLock::new();
+    N.get_or_init(|| crate::worldgen::end::Simplex::new(&mut crate::worldgen::rand::Legacy::new(2345))).get2(x, z)
 }

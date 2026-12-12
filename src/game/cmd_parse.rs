@@ -107,11 +107,13 @@ pub struct Args<'a> {
     pub line: &'a str,
     pub toks: Vec<Tok>,
     pub i: usize,
+    /// 1 つの語に 3 つより多く書いた座標の残り（/fill ~~~~~~ dirt の後ろの ~~~。BDS は続けて読む）
+    pub rest: Vec<Coord>,
 }
 
 impl<'a> Args<'a> {
     pub fn new(line: &'a str) -> Self {
-        Self { line, toks: tokenize(line), i: 0 }
+        Self { line, toks: tokenize(line), i: 0, rest: vec![] }
     }
     pub fn peek(&self) -> Option<&str> {
         self.toks.get(self.i).map(|t| t.s.as_str())
@@ -122,7 +124,7 @@ impl<'a> Args<'a> {
         Some(t)
     }
     pub fn done(&self) -> bool {
-        self.i >= self.toks.len()
+        self.rest.is_empty() && self.i >= self.toks.len()
     }
     pub fn left(&self) -> usize {
         self.toks.len().saturating_sub(self.i)
@@ -173,26 +175,35 @@ impl<'a> Args<'a> {
     /// 座標 3 つ（"~1~2~3" のように続けて書いてもよい）。読めなければ位置を戻して None。
     pub fn pos(&mut self) -> Option<[Coord; 3]> {
         let save = self.i;
-        let mut parts: Vec<Coord> = vec![];
+        let save_rest = self.rest.clone();
+        let mut parts: Vec<Coord> = std::mem::take(&mut self.rest);
         while parts.len() < 3 {
             let Some(t) = self.toks.get(self.i) else {
                 self.i = save;
+                self.rest = save_rest;
                 return None;
             };
             if t.quoted {
                 self.i = save;
+                self.rest = save_rest;
                 return None;
             }
             let Some(ps) = split_coords(&t.s) else {
                 self.i = save;
+                self.rest = save_rest;
                 return None;
             };
-            if parts.len() + ps.len() > 3 {
-                self.i = save;
-                return None;
-            }
             parts.extend(ps);
             self.i += 1;
+        }
+        // 3 つより多ければ、残りは次の座標へ（6 つまで。BDS の /fill ~~~~~~ dirt）
+        if parts.len() > 3 {
+            if parts.len() > 6 {
+                self.i = save;
+                self.rest = save_rest;
+                return None;
+            }
+            self.rest = parts.split_off(3);
         }
         let local = parts.iter().filter(|c| c.kind == CoordKind::Local).count();
         if local != 0 && local != 3 {

@@ -18,6 +18,7 @@ mod touch;
 pub mod spawner;
 pub mod replaced;
 pub mod place;
+pub mod rail;
 pub mod state;
 
 use super::entities::Entities;
@@ -627,6 +628,15 @@ fn use_on<'s>(
         sound("place", p0, data)
     };
     out.broadcast(sessions, &snd, None);
+    // レール: 隣のレールとつなぐ（自分と、つながった隣の形が変わる。rail.rs）
+    let mut placed = placed;
+    if rail::is_rail_name(c.name(r0)) && placed.contains(&p0) {
+        for (q, r) in rail::on_place(&mut RailCtx(c), p0, false) {
+            if put(c, sessions, out, q, r) && !placed.contains(&q) {
+                placed.push(q);
+            }
+        }
+    }
     for &p in &placed {
         update_around(c, bw.as_mut().unwrap(), sessions, p, out, ents, rng, 0);
     }
@@ -1972,5 +1982,17 @@ pub fn resend_frame(shared: &Shared, p: [i32; 3], out: &mut Outbox, id: ConnId) 
     out.push(id, pk::update_block(p, rid));
     if let Some(be) = c.w.block_entity(p, &shared.blocks, shared.fallback_block) {
         out.push(id, block_actor_data(p, &with_pos(&be, p)));
+    }
+}
+
+/// レールのつながりを決めるときの読み口（rail.rs）
+pub(crate) struct RailCtx<'a, 'b>(pub &'a Ctx<'b>);
+
+impl rail::Access for RailCtx<'_, '_> {
+    fn get(&mut self, p: [i32; 3]) -> u32 {
+        self.0.get(p)
+    }
+    fn blocks(&self) -> &crate::data::Blocks {
+        &self.0.shared.blocks
     }
 }

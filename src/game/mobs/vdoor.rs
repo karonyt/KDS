@@ -14,8 +14,22 @@ use std::sync::Mutex;
 /// 開けた扉（次元, 下の段の位置, 開けた村人, 開けた tick）
 static OPENED: Mutex<Vec<(i32, [i32; 3], u64, u64)>> = Mutex::new(Vec::new());
 /// 行動パックのモブで navigation の can_open_doors のもの（村人と同じく通る前に開ける）。壊すのは door_break.rs
-fn custom_opener(x: &Mob) -> bool {
-    x.def().custom.is_some() && x.def().bpx.as_deref().and_then(|b| b.navx).is_some_and(|n| n.can_open_doors)
+/// behavior.open_door のモブも開ける。restrict_open_door のモブは夜（13000〜23000）は開けない
+fn custom_opener(x: &Mob, time: i64) -> bool {
+    let Some(b) = x.def().bpx.as_deref() else { return false };
+    if x.def().custom.is_none() {
+        return false;
+    }
+    let (open, restrict) = b.door_goals();
+    if restrict && (13000..23000).contains(&time.rem_euclid(24000)) {
+        return false;
+    }
+    open.is_some() || b.open_door == Some(true) || b.navx.is_some_and(|n| n.can_open_doors)
+}
+
+/// 開けた扉を閉めるか（open_door の close_door_after が false なら閉めない）
+fn closes(x: &Mob) -> bool {
+    x.def().bpx.as_deref().and_then(|b| b.door_goals().0).unwrap_or(true)
 }
 
 fn door_parts(shared: &Shared, w: &crate::world::source::KwfWorld, p: [i32; 3]) -> Option<([i32; 3], u32, u32)> {
@@ -52,11 +66,12 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, 
     if now % 2 != 0 {
         return;
     }
+    let time = shared.time.load(std::sync::atomic::Ordering::Relaxed);
     // 開ける
     let walkers: Vec<(u64, i32, [f32; 3], Vec<[i32; 3]>)> = m
         .list
         .values()
-        .filter(|x| (x.vl.is_some() || custom_opener(x)) && x.dead.is_none() && !x.ai.path.is_empty())
+        .filter(|x| (x.vl.is_some() || custom_opener(x, time)) && x.dead.is_none() && !x.ai.path.is_empty())
         .map(|x| (x.rid, x.dim, x.pos, std::iter::once([x.pos[0].floor() as i32, (x.pos[1] + 0.01).floor() as i32, x.pos[2].floor() as i32]).chain(x.ai.path.iter().take(2).copied()).collect()))
         .collect();
     let mut opened = OPENED.lock().unwrap();
@@ -90,6 +105,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, 
     let mut keep = vec![];
     for (dim, lower, rid, at) in std::mem::take(&mut *opened) {
         let away = match m.list.get(&rid) {
+            Some(x) if x.dead.is_none() && !closes(x) => {
+                continue;
+            }
             Some(x) if x.dead.is_none() => (x.pos[0] - (lower[0] as f32 + 0.5)).powi(2) + (x.pos[2] - (lower[2] as f32 + 0.5)).powi(2) > 2.0 * 2.0,
             _ => true,
         };

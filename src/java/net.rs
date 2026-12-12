@@ -395,37 +395,77 @@ pub fn listen(port: u16, ctx: Arc<Ctx>) -> io::Result<SocketAddr> {
     std::thread::Builder::new().name("java-accept".into()).spawn(move || {
         for s in l.incoming() {
             let Ok(s) = s else { continue };
-            let ip = s.peer_addr().map(|a| a.ip().to_canonical()).unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-            let Some(ticket) = OpenTicket::take(ip) else {
-                // 多すぎる: 何も返さずに閉じる（スレッドを作らない）
-                static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let n = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if n.is_power_of_two() {
-                    eprintln!("java: つなぎすぎで閉じた {ip}（これまで {n} 本）");
-                }
-                continue;
-            };
-            let ctx = ctx.clone();
-            let id = ctx.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _ = std::thread::Builder::new().name("java-conn".into()).spawn(move || {
-                let _ticket = ticket;
-                // 何も送らない相手で peek が止まったままにならないように
-                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
-                // 同じ口で Java 用のリソースパックも配る（HTTP。rpack.rs）
-                if super::rpack::is_http(&s) {
-                    let _ = super::rpack::serve_http(s);
-                    return;
-                }
-                let addr = s.peer_addr().unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
-                let why = match conn(s, id, addr, &ctx) {
-                    Ok(()) => "閉じた".to_string(),
-                    Err(e) => e.to_string(),
-                };
-                let _ = ctx.to_main.send(ToMain::Closed(id, why));
-            });
+            accept(s, &ctx);
         }
     })?;
     Ok(addr)
+}
+
+/// 入口（karo-gate）から回ってきた接続の頭の「PROXY TCP4 本人の IP 入口の IP 本人の口 入口の口\r\n」（PROXY protocol v1）を読む。
+/// 中継として信じる相手（同じ機・私用の番地）から来て、頭が "PROXY " のときだけ。本人の番地を返す
+fn read_proxy_line(s: &TcpStream) -> Option<SocketAddr> {
+    let peer = s.peer_addr().ok()?;
+    if !crate::nethernet::http::is_proxy(peer.ip().to_canonical()) {
+        return None;
+    }
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut b = [0u8; 6];
+    if !matches!(s.peek(&mut b), Ok(6)) || &b != b"PROXY " {
+        return None;
+    }
+    let mut line = Vec::new();
+    let mut one = [0u8; 1];
+    let mut r = s;
+    while line.len() < 108 {
+        if r.read(&mut one).ok()? != 1 {
+            return None;
+        }
+        line.push(one[0]);
+        if line.ends_with(b"\r\n") {
+            break;
+        }
+    }
+    let t = String::from_utf8_lossy(&line);
+    let f: Vec<&str> = t.split_whitespace().collect();
+    if f.len() >= 6 {
+        let ip: std::net::IpAddr = f[2].parse().ok()?;
+        let port: u16 = f[4].parse().ok()?;
+        return Some(SocketAddr::new(ip, port));
+    }
+    None
+}
+
+/// 1 本の接続を受ける（自分の口・統合版と同じ番号の口（nethernet::http の受け手）・入口から回ってきたもの）。スレッドを起こして返る
+pub fn accept(s: TcpStream, ctx: &Arc<Ctx>) {
+    let ctx = ctx.clone();
+    let _ = std::thread::Builder::new().name("java-conn".into()).spawn(move || {
+        let real = read_proxy_line(&s);
+        let addr = real.or_else(|| s.peer_addr().ok()).unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
+        let ip = addr.ip().to_canonical();
+        let Some(ticket) = OpenTicket::take(ip) else {
+            // 多すぎる: 何も返さずに閉じる
+            static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                eprintln!("java: つなぎすぎで閉じた {ip}（これまで {n} 本）");
+            }
+            return;
+        };
+        let _ticket = ticket;
+        let id = ctx.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // 何も送らない相手で peek が止まったままにならないように
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        // 同じ口で Java 用のリソースパックも配る（HTTP。rpack.rs）
+        if super::rpack::is_http(&s) {
+            let _ = super::rpack::serve_http(s);
+            return;
+        }
+        let why = match conn(s, id, addr, &ctx) {
+            Ok(()) => "閉じた".to_string(),
+            Err(e) => e.to_string(),
+        };
+        let _ = ctx.to_main.send(ToMain::Closed(id, why));
+    });
 }
 
 fn pk(data: &JavaData, st: &str, name: &str) -> W {

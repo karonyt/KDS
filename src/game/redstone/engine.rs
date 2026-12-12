@@ -72,6 +72,8 @@ pub enum Fx {
     Dispense(P, u8, bool),
     /// 音符ブロック（楽器, 高さ）
     Note(P, i32, i32),
+    /// 上に頭のある音符ブロック（楽器, 音符の値）
+    Head(P, i32, i32),
     /// ピストンで壊れた（ドロップを出す。ブロックエンティティがあれば中身・模様もドロップへ。ワールドからはもう消してある）
     Drop(P, u32, Option<Compound>),
     /// ピストンで動かす・壊す前に、開いている画面を閉じて中身をワールドへ書く（ブロックエンティティを持つもの）
@@ -82,6 +84,9 @@ pub enum Fx {
     /// ピストンが動かし始めた位置。まわりの、支えの要る物を確かめ直す
     /// （BDS 1.26.70.3: 動く石の横に付いた松明は落ちる。12/10 までは宙に残っていた）
     Support(Vec<P>),
+    /// ピストンで動くブロック（元の位置）・向き・進み（0.5 / 1.0）。その先にいるエンティティ（モブ・落ちている物・人）を押し出す。
+    /// BDS 1.26.70.3 で測った: 動き始めの tick に 0.5・次の tick に 1.0 のところまで、体の箱の端をブロックの前の面にそろえる
+    Shove(Vec<P>, u8, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +161,8 @@ pub struct Engine {
     obs_pending: HashSet<P>,
     /// 受ける部品の前の信号（立ち上がりで動くもの）
     cons_pow: HashMap<P, bool>,
+    /// 口を動かし始めた tick（頭）
+    mouth_since: HashMap<P, u64>,
     /// ピストンの動き
     moves: HashMap<P, Move>,
     /// 動きの途中の moving_block → ピストン
@@ -1378,8 +1385,14 @@ impl Engine {
             K::Note => {
                 let on = self.power_at(t, w, p, None) > 0;
                 if self.edge(p, on) == Some(true) {
-                    // 上がふさがっていると鳴らない
-                    if w.get(side(p, 1)) == t.air {
+                    // 上に頭があればその声（プレイヤーの頭は鳴らない）。ほかは上がふさがっていると鳴らない
+                    let up = w.get(side(p, 1));
+                    if let Some(h) = head_above(state::short(w.blocks(), up)) {
+                        if let Some(inst) = h {
+                            let pitch = w.be(p).and_then(|b| b.int("note")).unwrap_or(0) as i32;
+                            w.fx(Fx::Head(p, inst, pitch));
+                        }
+                    } else if w.get(side(p, 1)) == t.air {
                         let below = w.get(side(p, 0));
                         let inst = instrument(state::short(w.blocks(), below));
                         let pitch = w.be(p).and_then(|b| b.int("note")).unwrap_or(0) as i32;
@@ -1396,6 +1409,16 @@ impl Engine {
                 }
             }
             K::Rail { .. } => self.rails(t, w, p),
+            K::PlainRail => {
+                // 普通のレール: 信号が変わったら T 字の向きを決め直す（blocks/rail.rs の on_power）
+                let on = self.power_at(t, w, p, None) > 0;
+                if self.edge(p, on).is_some() {
+                    let ch = crate::game::blocks::rail::on_power(&mut RsRail(w), p, on);
+                    for (q, r2) in ch {
+                        self.put(t, w, q, r2);
+                    }
+                }
+            }
             K::Hopper { locked } => {
                 let on = self.power_at(t, w, p, None) > 0;
                 if on != locked {
@@ -1443,7 +1466,38 @@ impl Engine {
                 }
             }
             K::Piston { sticky, face } => self.piston_power(t, w, p, sticky, face),
+            K::Skull => {
+                // BDS 1.26.70.3: 信号が入ると DoingAnimation=1・MouthTickCount=2、切れると 0 とそれまでの tick を
+                // BlockActorData で送り直す（口の動きはクライアントが描く）
+                let on = self.power_at(t, w, p, None) > 0;
+                if let Some(e) = self.edge(p, on) {
+                    let mut be = w.be(p).unwrap_or_default();
+                    if be.str("id") != Some("Skull") {
+                        be = Compound::new();
+                        be.insert("id", Value::String("Skull".into()));
+                        be.insert("SkullType", Value::Byte(-1));
+                        be.insert("Rotation", Value::Float(0.0));
+                    }
+                    let n = if e {
+                        self.mouth_since.insert(p, now);
+                        2
+                    } else {
+                        match self.mouth_since.remove(&p) {
+                            Some(s) => 2 + now.saturating_sub(s) as i32,
+                            None => be.int("MouthTickCount").unwrap_or(0) as i32,
+                        }
+                    };
+                    be.insert("DoingAnimation", Value::Byte(e as i8));
+                    be.insert("MouthTickCount", Value::Int(n));
+                    w.set_be(p, Some(be.clone()));
+                    be.insert("x", Value::Int(p[0]));
+                    be.insert("y", Value::Int(p[1]));
+                    be.insert("z", Value::Int(p[2]));
+                    w.fx(Fx::Be(p, be));
+                }
+            }
             _ => {
+                self.mouth_since.remove(&p);
                 self.cons_pow.remove(&p);
             }
         }
@@ -1836,6 +1890,20 @@ pub fn daylight_power(time: i64, inverted: bool) -> u8 {
 }
 
 /// 音符ブロックの楽器（下のブロック）
+/// 音符ブロックの上の頭（BDS 1.26.70.3 で測った楽器の番号）。頭でなければ None・プレイヤーの頭は Some(None)（鳴らない）
+pub fn head_above(n: &str) -> Option<Option<i32>> {
+    Some(match n {
+        "zombie_head" => Some(20),
+        "skeleton_skull" => Some(21),
+        "creeper_head" => Some(22),
+        "dragon_head" => Some(23),
+        "wither_skeleton_skull" => Some(24),
+        "piglin_head" => Some(25),
+        "player_head" => None,
+        _ => return None,
+    })
+}
+
 pub fn instrument(n: &str) -> i32 {
     match n {
         _ if n.ends_with("_planks") || n.ends_with("_log") || n.ends_with("_wood") || n.contains("stem") || n.ends_with("hyphae") || n == "noteblock" || n == "bookshelf" || n.ends_with("chest") || n == "crafting_table" => 4,
@@ -1861,4 +1929,16 @@ pub fn instrument(n: &str) -> i32 {
 #[allow(dead_code)]
 fn unused_flags() -> u16 {
     BREAKS | HAS_BE | HONEY | IMMOVABLE | LIQUID | SLIME
+}
+
+/// レールのつながりを決めるときの読み口（blocks/rail.rs）
+struct RsRail<'a>(&'a mut dyn World);
+
+impl crate::game::blocks::rail::Access for RsRail<'_> {
+    fn get(&mut self, p: P) -> u32 {
+        self.0.get(p)
+    }
+    fn blocks(&self) -> &crate::data::Blocks {
+        self.0.blocks()
+    }
 }

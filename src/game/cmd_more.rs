@@ -127,7 +127,8 @@ pub(crate) fn input_locks_pk(locks: u32) -> Vec<u8> {
 
 fn animate_pk(anim: &str, next: &str, stop: &str, controller: &str, blend: f32, rids: &[u64]) -> Vec<u8> {
     packet(ID_ANIMATE_ENTITY, |w| {
-        w.string(anim).string(next).string(stop).i32(0).string(controller).f32(blend);
+        // stop の式の版は 1（BDS 1.26.70.3）
+        w.string(anim).string(next).string(stop).i32(1).string(controller).f32(blend);
         w.varu32(rids.len() as u32);
         for &r in rids {
             w.varu64(r);
@@ -544,11 +545,14 @@ pub fn inputpermission(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
 
 pub fn playanimation(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(es) = targets(w, ctx, a, o, false) else { return };
-    let Some(anim) = a.next() else { return syntax(a, o) };
-    let next = a.next().unwrap_or_default();
+    let uq = |s: String| super::cmd_parse::unquote(&s);
+    let Some(anim) = a.next().map(uq) else { return syntax(a, o) };
+    // 省いたときは BDS 1.26.70.3 の既定（Player.playAnimation で撮った: next=default・stop=query.any_animation_finished・
+    // controller=__runtime_controller）。stop を空で送ると、繰り返すアニメーション（ワイヤー機動装置の fly）が止まらなかった
+    let next = a.next().map(uq).filter(|s| !s.is_empty()).unwrap_or_else(|| "default".into());
     let blend = a.float().unwrap_or(0.0);
-    let stop = a.next().map(|s| super::cmd_parse::unquote(&s)).unwrap_or_default();
-    let controller = a.next().unwrap_or_default();
+    let stop = a.next().map(uq).filter(|s| !s.is_empty()).unwrap_or_else(|| "query.any_animation_finished".into());
+    let controller = a.next().map(uq).filter(|s| !s.is_empty()).unwrap_or_else(|| "__runtime_controller".into());
     let rids: Vec<u64> = es.iter().map(|&e| w.unique_id(e) as u64).collect();
     let pk = animate_pk(&anim, &next, &stop, &controller, blend, &rids);
     w.broadcast(&pk);

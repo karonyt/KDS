@@ -82,6 +82,14 @@ pub fn java_id(uuid: &[u8; 16]) -> String {
     format!("java-{}", codec::uuid_hex(uuid))
 }
 
+/// Java 版の人をほかのサーバーへ移す頼み（transferPlayer・/transfer など。次の poll で Transfer パケットを送る）
+static TRANSFERS: std::sync::Mutex<Vec<(ConnId, String, u16)>> = std::sync::Mutex::new(Vec::new());
+
+/// Java 版の人を host:port へ移す（Java 1.20.5+ の Transfer。行き先は Java を受ける番号。KDS なら統合版と同じ番号で受けられる）
+pub fn request_transfer(conn: ConnId, host: &str, port: u16) {
+    TRANSFERS.lock().unwrap_or_else(|e| e.into_inner()).push((conn, host.to_string(), port));
+}
+
 pub(crate) fn registry_packets() -> &'static Vec<Vec<u8>> {
     static R: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     R.get_or_init(|| data::get().registry_packets())
@@ -205,9 +213,34 @@ pub struct JavaServer {
 }
 
 impl JavaServer {
-    /// KARO_JAVA_PORT が無い・0 なら None（何も起こさない）。
-    pub fn start(shared: &Arc<Shared>) -> Option<JavaServer> {
-        let port: u16 = std::env::var("KARO_JAVA_PORT").ok().and_then(|p| p.parse().ok()).filter(|&p| p != 0)?;
+    /// Java の口を決めて起こす。どれも無ければ None（何も起こさない）。
+    /// - KARO_JAVA_PORT=<番号>: その番号（前からの書き方。いちばん強い）
+    /// - server.properties の java-port=<番号>
+    /// - server.properties の java-enabled=true（番号を書かなければ server-port と同じ）
+    ///
+    /// `bedrock_tcp` は統合版の TCP（/v1/join）を自分で持っている番号（入口を通すときは None）。Java の番号がそれと同じなら、
+    /// 別に待ち受けずに同じ口で受ける（Geyser と同じ。最初のバイトで /v1/join と Java の handshake・RP の HTTP を見分ける）。
+    /// 入口（karo-gate）を通すときは、入口が同じ番号で受けて KARO_GATE_JAVA の本体の口へ回す（本体は KARO_JAVA_PORT で別の番号を持つ）
+    pub fn start(shared: &Arc<Shared>, bedrock_tcp: Option<u16>) -> Option<JavaServer> {
+        let props = &shared.config.props;
+        let prop = |k: &str| props.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let enabled = prop("java-enabled").map(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        let server_port: Option<u16> = prop("server-port").and_then(|v| v.parse().ok());
+        let port: u16 = match std::env::var("KARO_JAVA_PORT").ok().and_then(|p| p.parse::<u16>().ok()) {
+            Some(p) => Some(p),
+            None if enabled == Some(false) => None,
+            None => match prop("java-port").and_then(|v| v.parse::<u16>().ok()) {
+                Some(p) => Some(p),
+                None if enabled == Some(true) => bedrock_tcp.or(server_port),
+                None => None,
+            },
+        }
+        .filter(|&p| p != 0)?;
+        if bedrock_tcp.is_none() && Some(port) == server_port {
+            eprintln!("java: 入口（karo-gate）を通しているので、Java の口 {port} は入口が持つ。本体は KARO_JAVA_PORT で別の番号（例 127.0.0.1 だけに開けた番号）を持ち、入口に KARO_GATE_JAVA=127.0.0.1:<その番号> を渡す。Java は起こさない");
+            return None;
+        }
+        let shared_port = bedrock_tcp == Some(port);
         let data = data::init(&shared.blocks, &|h| shared.tables.blocks.get(&h).map(|p| p.light).unwrap_or(0));
         custom::init(shared);
         if std::env::var("KARO_JAVA_AUDIT").is_ok_and(|v| v == "1") {
@@ -225,7 +258,20 @@ impl JavaServer {
         let _ = registry_packets();
         let _ = config_tags_packet();
         let _ = rpack::get();
-        match net::listen(port, ctx) {
+        let listened = if shared_port {
+            let c = ctx.clone();
+            if crate::nethernet::http::set_foreign(Box::new(move |s| net::accept(s, &c))) {
+                Ok(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
+            } else {
+                Err(std::io::Error::other("同じ番号の受け手はもう決まっている"))
+            }
+        } else {
+            net::listen(port, ctx)
+        };
+        if shared_port {
+            eprintln!("java: 統合版と同じ番号 {port} で Java 版も受ける（TCP の最初のバイトで見分ける。UDP は統合版）");
+        }
+        match listened {
             Ok(a) => eprintln!("java: Java 版 {}（protocol {}）を TCP {a} で待ち受け中（{}）", data.version, data.protocol, if online_mode { "オンライン: Mojang の認証あり" } else { "オフライン: 認証なし（試験用）" }),
             Err(e) => {
                 eprintln!("java: TCP {port} で待てない: {e}");
@@ -238,6 +284,16 @@ impl JavaServer {
     /// 届いたもの（入った・パケット・切れた）を扱う。players::process より前に呼ぶ（入力を出来事にするため）。
     pub fn poll(&mut self, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut crate::game::entities::Entities, rng: &mut crate::game::items::Rng, tick: u64) {
         let t = std::time::Instant::now();
+        for (conn, host, port) in std::mem::take(&mut *TRANSFERS.lock().unwrap_or_else(|e| e.into_inner())) {
+            if let Some(jp) = self.players.get(&conn) {
+                let name = sessions.get(&conn).map(|s| s.identity.display_name.clone()).unwrap_or_default();
+                eprintln!("java: {name} を {host}:{port} へ移す（Transfer）");
+                let mut w = codec::W::packet(self.data.pid("play", "clientbound", "CLIENTBOUND_TRANSFER"));
+                w.string(&host);
+                w.varint(port as i32);
+                let _ = jp.tx.send(WCmd::Pkt(w.finish()));
+            }
+        }
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 ToMain::Ready(j) => self.joining.push(j),

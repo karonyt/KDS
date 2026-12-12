@@ -267,8 +267,8 @@ pub fn mount(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, id: C
     m.ai.target = None;
     m.meta_dirty = true;
     let d = m.def();
-    // 行動パックのモブ（input_ground_controlled）は暴れない（BDS: 懐かせるのは馬の tamemount だけ）
-    if d.ride.as_ref().is_some_and(|r| r.control == Control::Ground) && !m.tamed && d.custom.is_none() {
+    // 行動パックのモブ（input_ground_controlled）は behavior.run_around_like_crazy があるときだけ暴れる（BDS の馬は run_around_like_crazy と tamemount）
+    if d.ride.as_ref().is_some_and(|r| r.control == Control::Ground) && !m.tamed && (d.custom.is_none() || d.bpx.as_deref().is_some_and(|x| x.goals.iter().any(|g| matches!(g.kind, crate::game::bp::entity::GoalKind::RunCrazy { .. })))) {
         // 暴れる（2〜5 秒）
         if m.temper == 0 {
             m.temper = rng.range(1, 100);
@@ -472,6 +472,20 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             }
             x.jump_hold = jumping as u16;
         }
+        // 行動パックの dash_action: 跳ぶキーで向きへ飛び出す（オウムガイと同じ式: 横×速さ/20・1.8 まで）
+        if let Some((h, vy, cd, under)) = d.bpx.as_deref().and_then(|b| b.dash) {
+            let jumping = flags & ((1u128 << pk::input::JUMPING) | (1u128 << 3)) != 0;
+            let ready = x.bpx.as_ref().is_none_or(|s| x.age >= s.dash_at);
+            if jumping && x.jump_hold == 0 && ready && (under || !water) {
+                let a = yaw.to_radians();
+                let sp = (h * d.speed / 20.0).min(1.8);
+                x.vel = [-a.sin() * sp, vy, a.cos() * sp];
+                x.on_ground = false;
+                x.bpx.get_or_insert_with(Default::default).dash_at = x.age + cd as u64;
+                send_to(out, &x.viewers, &pk::set_actor_motion(rid, x.vel, 0));
+            }
+            x.jump_hold = jumping as u16;
+        }
         // クライアントが自分の位置を動かしてきたら、乗り物をそこへ（実機の予測）
         let moved: f32 = (0..3).map(|i| (cpos[i] - x.rider_seen[i]).powi(2)).sum();
         x.rider_seen = cpos;
@@ -546,7 +560,11 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
                 let up = flags & ((1u128 << pk::input::JUMPING) | (1u128 << 3)) != 0;
                 super::more2::ghast_drive(x, yaw, pitch, fwd, side, up);
             }
-            (Control::Item(item), _) if held.as_deref() == Some(item.as_str()) && x.saddled => walk(x, yaw, 1.0, 0.0, x.move_speed.unwrap_or(d.speed) * 0.9),
+            (Control::Item(item), _) if held.as_deref() == Some(item.as_str()) && x.saddled => {
+                // boostable の間は速い（行動パック）
+                let b = x.bpx.as_ref().filter(|s| x.age < s.boost.0).map_or(1.0, |s| s.boost.1);
+                walk(x, yaw, 1.0, 0.0, x.move_speed.unwrap_or(d.speed) * 0.9 * b)
+            }
             _ => {}
         }
     }
@@ -1102,4 +1120,32 @@ fn occupied(m: &super::Mobs, at: [f32; 3]) -> bool {
             && (x.pos[2] - at[2]).abs() < 0.5
             && (x.pos[1] - at[1]).abs() < 1.0
     })
+}
+
+/// 乗っている間に手の物を使った（ClickAir）: 行動パックの boostable の物なら速くする・耐久を減らす（壊れたら replace_item）
+pub fn boost(ents: &mut crate::game::entities::Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, out: &mut Outbox) {
+    let Some(s) = sessions.get(&id) else { return };
+    let Some((rid, _, _)) = s.body.riding else { return };
+    let Some(held) = s.inv.held().cloned() else { return };
+    let name = shared.tables.name(held.id).to_string();
+    let creative = s.game_mode == 1;
+    let slot = s.inv.held_slot as usize;
+    let Some(x) = ents.mobs.list.get_mut(&rid) else { return };
+    let Some((mul, ticks, items)) = x.def().bpx.as_deref().and_then(|b| b.boost.clone()) else { return };
+    let Some((_, dmg, repl)) = items.iter().find(|i| i.0 == name) else { return };
+    let st = x.bpx.get_or_insert_with(Default::default);
+    if x.age < st.boost.0 {
+        return;
+    }
+    st.boost = (x.age + ticks as u64, mul);
+    if creative {
+        return;
+    }
+    let dur = shared.tables.info(held.id).map(|i| i.durability).unwrap_or(0);
+    let next = if dur > 0 { crate::game::survival::damage_stack(held, *dmg, dur) } else { Some(held) };
+    let next = next.or_else(|| repl.as_deref().and_then(|r| shared.tables.by_name(r)).map(|i| crate::game::items::Stack { id: i.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 }));
+    let s = sessions.get_mut(&id).unwrap();
+    s.inv.set(crate::game::inventory::Inv::Main, slot, next);
+    let sl = s.inv.main[slot].clone();
+    out.push(id, crate::game::inventory::inventory_slot(0, slot as u32, &sl, &shared.tables));
 }

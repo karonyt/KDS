@@ -493,7 +493,9 @@ pub(super) fn entry(pos: [f32; 3], vel: [f32; 3], b: [i32; 3], bx: [f32; 6], k: 
             k0 = k0.max(k1.min(k2));
         }
     }
-    (k0 > 0.0 && k0 <= k).then(|| [pos[0] + vel[0] * k0, pos[1] + vel[1] * k0, pos[2] + vel[2] * k0])
+    // 始まりがちょうど面の上（出た tick に当たる所まで動いて、次の tick に当てる矢）も当たった所はそこ
+    let k0 = if k0 > -1e-3 { k0.max(0.0) } else { k0 };
+    (k0 >= 0.0 && k0 <= k).then(|| [pos[0] + vel[0] * k0, pos[1] + vel[1] * k0, pos[2] + vel[2] * k0])
 }
 
 enum HitWhat {
@@ -598,7 +600,13 @@ fn seen(t: &mut super::physics::Terrain, sh: &Shared, c: [f32; 3], feet: [f32; 3
     if all == 0 { 1.0 } else { hit as f32 / all as f32 }
 }
 
+/// 次の tick に送る RemoveActor（出た tick に当たった投げ物。見る人, 番号）
+static LATER: std::sync::Mutex<Vec<(HashSet<ConnId>, u64)>> = std::sync::Mutex::new(Vec::new());
+
 pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
+    for (v, rid) in std::mem::take(&mut *LATER.lock().unwrap()) {
+        send_to(out, &v, &pk::remove_actor(rid as i64));
+    }
     if m.thrown.is_empty() {
         return;
     }
@@ -694,7 +702,13 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
     for (rid, p, what) in landed {
         let Some(t) = m.thrown.remove(&rid) else { continue };
         crate::script::events::proj_gone(rid, t.kind.entity());
-        send_to(out, &t.viewers, &pk::remove_actor(rid as i64));
+        if t.age == 1 {
+            // 出た tick に当たった: 当たった粒・音はいま、RemoveActor は次の tick（BDS 1.26.70.3: 1 ブロック先の村人に雪玉 → 粒は出た tick、
+            // SetActorData と RemoveActor は次の tick）。同じ tick に AddActor と RemoveActor を送ると、クライアントに投げた物が空中に残った（12/12 資源4）
+            LATER.lock().unwrap().push((t.viewers.clone(), rid));
+        } else {
+            send_to(out, &t.viewers, &pk::remove_actor(rid as i64));
+        }
         let _dim = crate::game::dim::enter(t.dim);
         land(m, ents, shared, sessions, out, rng, &t, p, what);
     }

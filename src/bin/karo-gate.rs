@@ -6,6 +6,10 @@
 //!   本体を 2 つ以上: KARO_GATE_SERVERS="lobby=/run/karo/lobby.sock,earth=/run/karo/earth.sock"（最初が入口の行き先）。
 //!   本体が Move を送ると、その人を切らずに別の本体へ渡す（ロード画面なしのサーバー移動。src/game/moving.rs）
 //!
+//!   Java 版も同じ番号で: KARO_GATE_JAVA=127.0.0.1:<本体の KARO_JAVA_PORT>。TCP の最初のバイトが /v1/join でなければ（Java の handshake・
+//!   Java 用 RP の HTTP）、本体のその口へ中継する（頭に PROXY protocol v1 の 1 行を付けて本人の IP を渡す）。
+//!   Java の人は入口が中身を持たないので、本体の入れ替え（SIGUSR1）では切れる（入り直し）。
+//!
 //! 本体がいない間に届いたものは溜めておき（1 人 2000 個まで）、次の本体へ渡す。
 //! 本体が 120 秒戻らなければ、つながっている人を切る。
 
@@ -72,6 +76,33 @@ fn hand_over(c: &mut Core, id: ConnId, cn: &mut Conn) {
     }
 }
 
+/// Java の接続を本体の口へ中継する（両方向をそのまま写す）
+fn java_relay(c: std::net::TcpStream, to: std::net::SocketAddr) {
+    let Ok(mut b) = std::net::TcpStream::connect_timeout(&to, std::time::Duration::from_secs(3)) else {
+        return;
+    };
+    let _ = c.set_read_timeout(None);
+    let _ = c.set_nodelay(true);
+    let _ = b.set_nodelay(true);
+    let (Ok(peer), Ok(local)) = (c.peer_addr(), c.local_addr()) else { return };
+    let (pi, li) = (peer.ip().to_canonical(), local.ip().to_canonical());
+    let fam = if pi.is_ipv4() && li.is_ipv4() { "TCP4" } else { "TCP6" };
+    let li = if fam == "TCP6" && li.is_ipv4() { local.ip() } else { li };
+    let pi = if fam == "TCP6" && pi.is_ipv4() { peer.ip() } else { pi };
+    if b.write_all(format!("PROXY {fam} {pi} {li} {} {}\r\n", peer.port(), local.port()).as_bytes()).is_err() {
+        return;
+    }
+    let (Ok(mut c2), Ok(mut b2)) = (c.try_clone(), b.try_clone()) else { return };
+    let up = std::thread::spawn(move || {
+        let mut c = c;
+        let _ = std::io::copy(&mut c, &mut b);
+        let _ = b.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut b2, &mut c2);
+    let _ = c2.shutdown(std::net::Shutdown::Both);
+    let _ = up.join();
+}
+
 pub fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("KARO_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(39140);
     // 本体のソケット: KARO_GATE_SERVERS="名前=パス,名前=パス"（最初が、新しく入った人の行き先）。無ければ KARO_GATE の 1 つ
@@ -89,6 +120,13 @@ pub fn main() -> std::io::Result<()> {
         udp_port: std::env::var("KARO_UDP_PORT").ok().and_then(|p| p.parse().ok()),
         public_ip: std::env::var("KARO_PUBLIC_IP").ok().and_then(|p| p.parse().ok()),
     })?;
+    // Java 版を同じ番号で（本体の Java の口へ中継）
+    if let Some(to) = std::env::var("KARO_GATE_JAVA").ok().and_then(|v| v.trim().parse::<std::net::SocketAddr>().ok()) {
+        karo_server::nethernet::http::set_foreign(Box::new(move |c| {
+            let _ = std::thread::Builder::new().name("gate-java".into()).spawn(move || java_relay(c, to));
+        }));
+        eprintln!("karo-gate: Java 版も TCP {port} で受け、本体 {to} へ中継する");
+    }
     let mut slots: Vec<Slot> = vec![];
     for (name, sock) in &servers {
         let _ = std::fs::remove_file(sock);

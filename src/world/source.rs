@@ -7,8 +7,11 @@ use crate::proto::io::{Reader, Writer};
 use crate::proto::nbt::{self, Enc};
 use std::collections::HashMap;
 
-/// 展開したチャンクの写しの上限（数）。1 つ数 KB〜数十 KB（Earth の地上で約 21KB）
-const CACHE_CAP: usize = 8192;
+/// 展開したチャンクの写しの上限（数）。1 つ数 KB〜数十 KB（Earth の地上で約 21KB）。
+/// 12/12: 散らばった 200 人ではランダム tick の範囲だけで約 1 万チャンクあり、8192 では毎 tick 捨てては読み直していた
+/// （本体の約 1 割がリージョンから展開し直すこと）。数は 32768 まで、大きさは MB の上限（KARO_CHUNK_CACHE_MB）で抑える。
+/// Earth の地上で 200 人が散らばると 1 万 × 21KB ≈ 210MB 要る（128MB のままだと MB の上限で同じことが起きる）
+const CACHE_CAP: usize = 32768;
 /// 写しの上限（MB）の既定。KARO_CHUNK_CACHE_MB で変える。12/7: 数だけの上限では Earth の地上で 8192 × 21KB ≈ 170MB まで膨らむ
 /// （試験サーバーは MemoryMax 1G）。ランダム tick は毎 tick 近くのチャンクを触るので、小さすぎると展開し直しが増えて重い
 const CACHE_MB_DEFAULT: usize = 128;
@@ -106,6 +109,58 @@ struct OpenRegion {
     random: std::sync::Arc<Vec<bool>>,
 }
 
+/// ランダム tick を引くチャンク 1 つ分（錠の中で集め、錠の外で調べる。sample_random_par）
+struct SampleJob {
+    pos: ChunkPos,
+    chunk: std::sync::Arc<kwf::Chunk>,
+    rids: std::sync::Arc<Vec<u32>>,
+    random: std::sync::Arc<Vec<bool>>,
+    /// 前に調べた「受ける物があるサブチャンク」の印（変えていない写しのときだけ）
+    known: Option<u64>,
+    edited: bool,
+}
+
+impl SampleJob {
+    /// サブチャンクごとに per_sub 回引いて、受けるブロックを out へ。調べたサブチャンクの印を返す（known があればそれを使う）
+    fn sample(&self, per_sub: u32, rnd: &mut dyn FnMut() -> u32, out: &mut Vec<([i32; 3], u32)>) -> u64 {
+        let (cx, cz) = (self.pos.x, self.pos.z);
+        let wants = |s: u32| self.random.get(s as usize).copied().unwrap_or(false);
+        let mut mask = 0u64;
+        for e in &self.chunk.entries {
+            let (Some(sy), Payload::Sub { layers, .. }) = (e.sub, &e.payload) else { continue };
+            if e.tag != bedrock::TAG_SUBCHUNK {
+                continue;
+            }
+            let bit = 1u64 << ((sy as i32 + 32) & 63);
+            if let Some(m) = self.known {
+                if m & bit == 0 {
+                    continue;
+                }
+            }
+            let Some((h, words, pal)) = layers.first() else { continue };
+            // 受ける物が palette に 1 つも無いサブチャンクは丸ごと飛ばす（乱数も引かない。前と同じ）
+            if self.known.is_none() {
+                if !pal.iter().any(|&s| wants(s)) {
+                    continue;
+                }
+                mask |= bit;
+            }
+            for _ in 0..per_sub {
+                let v = rnd();
+                let (x, y, z) = ((v & 15) as i32, ((v >> 4) & 15) as i32, ((v >> 8) & 15) as i32);
+                let idx = ((x as usize) << 8) | ((z as usize) << 4) | y as usize;
+                let Some(&s) = pal.get(palette_index(h >> 1, words, idx)) else { continue };
+                if wants(s) {
+                    if let Some(&r) = self.rids.get(s as usize) {
+                        out.push(([cx * 16 + x, sy as i32 * 16 + y, cz * 16 + z], r));
+                    }
+                }
+            }
+        }
+        self.known.unwrap_or(mask)
+    }
+}
+
 /// 変えたチャンクの置き場（12/8）。中身は Arc で持つ: 保存は錠の中で Arc を写すだけ（前は全部を深く写していて、
 /// 2000 チャンクで錠を 80〜255 ms 握り、本体の tick が止まっていた）。書き換えは Arc::make_mut（保存が写しを持っていれば別に写す）。
 /// 保存し終えたときに「書いている間に変わっていないか」は、同じ Arc か（ptr_eq）で見る（前は中身を全部比べていた）。
@@ -168,7 +223,14 @@ struct Inner {
     /// ランダム tick を受けるブロックがあるサブチャンクの印（sample_random。ビット = サブチャンクの高さ + 32）。
     /// 写し（Arc）が同じ間だけ使う（Weak を持つので、同じ番地が別のチャンクに使い回されることはない）
     rmask: FxMap<ChunkPos, (std::sync::Weak<kwf::Chunk>, u64)>,
+    /// ランダム tick で引こうとして、まだ無かった（地形生成の途中の）チャンクと、そのときの区切り（epoch）。
+    /// MISSING_EPOCHS の間は読みに行かない（12/12: 散らばった 200 人では生成待ちのチャンクが数千あり、
+    /// 毎 tick リージョンの目次を引き直していた。本体の約 1 割）
+    missing: FxMap<ChunkPos, u64>,
 }
+
+/// 無かったチャンクを読み直すまでの区切りの数（ランダム tick は 1 tick に 1 つ進める）
+const MISSING_EPOCHS: u64 = 20;
 
 /// rmask の数の上限（超えたら全部捨てて作り直す）
 const RMASK_CAP: usize = 65_536;
@@ -207,6 +269,80 @@ pub struct KwfWorld {
     pub unknown_states: Arc<Mutex<HashMap<String, u64>>>,
     /// この見方の次元（0 地上・1 ネザー・2 エンド）
     pub dim: i32,
+}
+
+/// ワールドの錠の待ち・持った時間を数える（KARO_LOCK_STATS=1 のときだけ。12/12 散らばった 200 人の調べ）。
+/// 呼んだ所（ファイル:行）ごとに、回数・待った時間・持っていた時間（µs）を足す。lock_report で取り出して消す
+pub mod lock_stats {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    pub fn on() -> bool {
+        static V: OnceLock<bool> = OnceLock::new();
+        *V.get_or_init(|| std::env::var_os("KARO_LOCK_STATS").is_some())
+    }
+    type Tab = HashMap<(&'static str, u32, bool), (u64, u64, u64)>;
+    static T: Mutex<Option<Tab>> = Mutex::new(None);
+    thread_local! {
+        static MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    /// 本体のスレッドだと印を付ける（main から 1 回）
+    pub fn mark_main() {
+        MAIN.with(|m| m.set(true));
+    }
+    pub fn add(loc: &'static std::panic::Location<'static>, wait_us: u64, hold_us: u64) {
+        let main = MAIN.with(|m| m.get());
+        let mut g = T.lock().unwrap_or_else(|e| e.into_inner());
+        let e = g.get_or_insert_with(HashMap::new).entry((loc.file(), loc.line(), main)).or_default();
+        e.0 += 1;
+        e.1 += wait_us;
+        e.2 += hold_us;
+    }
+    /// 待ちと持ちの多い順に（場所, 本体か, 回数, 待った µs, 持った µs）
+    pub fn take() -> Vec<(String, bool, u64, u64, u64)> {
+        let t = T.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let mut v: Vec<_> = t.into_iter().map(|((f, l, m), (n, w, h))| (format!("{}:{l}", f.rsplit('/').next().unwrap_or(f)), m, n, w, h)).collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.3.max(x.4)));
+        v
+    }
+}
+
+/// 錠の見張りつきの持ち手（KARO_LOCK_STATS が無ければふつうの MutexGuard と同じ）
+struct Lk<'a> {
+    g: std::sync::MutexGuard<'a, Inner>,
+    t: Option<(std::time::Instant, u64, &'static std::panic::Location<'static>)>,
+}
+
+impl std::ops::Deref for Lk<'_> {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.g
+    }
+}
+impl std::ops::DerefMut for Lk<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        &mut self.g
+    }
+}
+impl Drop for Lk<'_> {
+    fn drop(&mut self) {
+        if let Some((t, w, loc)) = self.t {
+            lock_stats::add(loc, w, t.elapsed().as_micros() as u64);
+        }
+    }
+}
+
+impl KwfWorld {
+    #[track_caller]
+    fn lk(&self) -> Lk<'_> {
+        if !lock_stats::on() {
+            return Lk { g: self.inner.lock().unwrap(), t: None };
+        }
+        let loc = std::panic::Location::caller();
+        let t0 = std::time::Instant::now();
+        let g = self.inner.lock().unwrap();
+        let t1 = std::time::Instant::now();
+        Lk { g, t: Some((t1, (t1 - t0).as_micros() as u64, loc)) }
+    }
 }
 
 /// 次元の番号 → 次元ごとの配列の番号（src/game/dim.rs の idx）
@@ -343,7 +479,7 @@ impl KwfWorld {
             Raw(kwf::RawChunk),
         }
         let (got, rids) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lk();
             let inner = &mut *g;
             let got = if let Some(c) = inner.edited.get(&pos) {
                 Got::Own(c.clone())
@@ -415,7 +551,7 @@ impl KwfWorld {
     pub fn raw_chunk(&self, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> std::io::Result<Option<(kwf::Chunk, std::sync::Arc<Vec<u32>>)>> {
         let (rx, rz) = pos.region();
         let (c, rids) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lk();
             let inner = &mut *g;
             let c = match inner.edited.get(&pos).cloned() {
                 Some(c) => c,
@@ -607,7 +743,7 @@ impl KwfWorld {
             }
             packed.push((y, layers));
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         if inner.edited.contains_key(&pos) || inner.cache.contains_key(&pos) {
             return false;
@@ -658,7 +794,7 @@ impl KwfWorld {
 
     /// seq より後にこの次元で変わった位置を out へ。戻り値は新しい番号。控えがあふれて分からなければ None（全部忘れること）
     pub fn edits_since(&self, seq: u64, out: &mut Vec<[i32; 3]>) -> Option<u64> {
-        let g = self.inner.lock().unwrap();
+        let g = self.lk();
         if let Some(&(first, ..)) = g.recent.front() {
             if first > seq + 1 {
                 return None;
@@ -677,7 +813,7 @@ impl KwfWorld {
 
     /// edits_since と同じで、前と後のブロックも（新しい順）
     pub fn edits_since_with(&self, seq: u64, out: &mut Vec<([i32; 3], u32, u32)>) -> Option<u64> {
-        let g = self.inner.lock().unwrap();
+        let g = self.lk();
         if let Some(&(first, ..)) = g.recent.front() {
             if first > seq + 1 {
                 return None;
@@ -696,24 +832,24 @@ impl KwfWorld {
 
     /// 最近（新しい n 件の中で）この位置のブロックが変わったか（チート対策: 壊した直後の所へ置く）
     pub fn recently_changed(&self, p: [i32; 3], n: usize) -> bool {
-        let g = self.inner.lock().unwrap();
+        let g = self.lk();
         g.recent.iter().rev().take(n).any(|&(_, d, q, _, _)| d == self.dim && q == p)
     }
 
     /// 今の番号（覚えを作り直したあと、ここから追う）
     pub fn edit_seq(&self) -> u64 {
-        self.inner.lock().unwrap().seq
+        self.lk().seq
     }
 
     /// 区切りを進める（1 tick に 1 回。写しを捨てるときに、最近使ったかを見るため）
     pub fn next_epoch(&self) {
-        self.inner.lock().unwrap().epoch += 1;
+        self.lk().epoch += 1;
     }
 
     /// その位置のブロック（ネットワークのハッシュ）。
     pub fn block_at(&self, p: [i32; 3], blocks: &Blocks, air: u32, fallback: u32) -> Option<u32> {
         let pos = ChunkPos { x: p[0] >> 4, z: p[2] >> 4, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         self.touch(inner, pos, blocks, fallback);
         // 変えたチャンクは借りるだけ、変えていないチャンクは写しから（clone しない）
@@ -754,7 +890,8 @@ impl KwfWorld {
             return false;
         }
         let pos = ChunkPos { x: p[0] >> 4, z: p[2] >> 4, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
+        self.generate_missing(pos, blocks, fallback);
+        let mut g = self.lk();
         let inner = &mut *g;
         let (Some(state_nbt), Some(air_nbt)) = (inner.by_hash.get(&rid).cloned(), inner.by_hash.get(&air).cloned()) else {
             return false;
@@ -835,7 +972,7 @@ impl KwfWorld {
     /// 多くの位置の 2 つのレイヤーをまとめて読む（ロックは 1 回、チャンクは続く間は引き直さない）。
     /// 読めた数を返す（チャンクの無い位置は (空気, 空気) のまま）。
     pub fn layers_many(&self, ps: &[[i32; 3]], out: &mut [(u32, u32)], blocks: &Blocks, air: u32, fallback: u32) -> usize {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         let mut n = 0;
         // (チャンク, 変えていないチャンクの写し（変えたものは None）, 状態表の番号 → ハッシュ)
@@ -884,12 +1021,12 @@ impl KwfWorld {
 
     /// 溜まった変化を取り出す。
     pub fn take_changes(&self) -> Vec<Change> {
-        std::mem::take(&mut self.inner.lock().unwrap().changes[dim_idx(self.dim)])
+        std::mem::take(&mut self.lk().changes[dim_idx(self.dim)])
     }
 
     /// チャンクのその記録（サブチャンク以外の、読み解いていない記録）のバイト列。
     pub fn chunk_record(&self, pos: ChunkPos, tag: u8, blocks: &Blocks, fallback: u32) -> Option<Vec<u8>> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         let find = |c: &kwf::Chunk| {
             c.entries.iter().find_map(|e| match (&e.payload, e.sub) {
@@ -906,14 +1043,14 @@ impl KwfWorld {
 
     /// チャンクがあるか。
     pub fn has_chunk(&self, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         inner.edited.contains_key(&pos) || self.cached(inner, pos, blocks, fallback).is_some()
     }
 
     /// チャンクの記録を入れる・置き換える（None なら消す）。チャンクが無ければ false。
     pub fn set_chunk_record(&self, pos: ChunkPos, tag: u8, value: Option<Vec<u8>>, blocks: &Blocks, fallback: u32) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         if !inner.edited.contains_key(&pos) {
             let Some(c) = self.cached(inner, pos, blocks, fallback) else { return false };
@@ -943,12 +1080,29 @@ impl KwfWorld {
     /// want に当たるブロックが palette に 1 つも無いサブチャンクは飛ばす。
     #[allow(clippy::too_many_arguments)]
     pub fn sample_random(&self, cx: i32, cz: i32, per_sub: u32, rnd: &mut dyn FnMut() -> u32, want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
+        let mut g = self.lk();
+        self.sample_one(&mut g, cx, cz, per_sub, rnd, want, out, blocks, fallback);
+    }
+
+    /// sample_random をまとめて（チャンクの順に同じ乱数を引くので、1 つずつ呼んだのと同じ結果）。
+    /// 錠は SAMPLE_BATCH チャンクごとに取り直す（12/12: 散らばった 200 人で 1 tick に 1 万回錠を取っていた。
+    /// 長く持ちすぎると地形生成・チャンクを送るスレッドが待つので、区切って放す）
+    pub fn sample_random_many(&self, chunks: &[(i32, i32)], per_sub: u32, rnd: &mut dyn FnMut() -> u32, want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
+        const SAMPLE_BATCH: usize = 256;
+        for part in chunks.chunks(SAMPLE_BATCH) {
+            let mut g = self.lk();
+            for &(cx, cz) in part {
+                self.sample_one(&mut g, cx, cz, per_sub, rnd, want, out, blocks, fallback);
+            }
+        }
+    }
+
+    /// sample_one の前半: 錠の中で、チャンクの写し（Arc）と表を取り出す（チャンクが無ければ None）
+    fn sample_prep(&self, inner: &mut Inner, cx: i32, cz: i32, want: &dyn Fn(u32) -> bool, blocks: &Blocks, fallback: u32) -> Option<SampleJob> {
         let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
-        let inner = &mut *g;
         self.touch(inner, pos, blocks, fallback);
         let (rx, rz) = pos.region();
-        let Some(reg) = self.region(inner, (self.dim, rx, rz), blocks, fallback).ok().flatten() else { return };
+        let reg = self.region(inner, (self.dim, rx, rz), blocks, fallback).ok().flatten()?;
         // 状態表の番号ごとの want を前もって引いておく（毎 tick palette の 1 個ずつにハッシュを引かない）。
         // want はいつも同じ（ticking の「ランダム tick を受けるか」。表は起動時に決まる）なので、足りない分だけ足す
         if reg.random.len() < reg.rids.len() {
@@ -959,58 +1113,123 @@ impl KwfWorld {
             }
         }
         let (rids, random) = (reg.rids.clone(), reg.random.clone());
-        let arc: Option<Arc<kwf::Chunk>> = if inner.edited.contains_key(&pos) {
-            None
-        } else {
-            match self.cached(inner, pos, blocks, fallback) {
-                Some(c) => Some(c),
-                None => return,
-            }
-        };
-        // 写しのチャンクなら、前に調べた「受ける物があるサブチャンク」の印を使う（12/8: 200 人で本体の 9% が palette を毎 tick 調べ直すことだった）
-        let known = arc.as_ref().and_then(|a| inner.rmask.get(&pos).filter(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(a))).map(|&(_, m)| m));
-        let c: &kwf::Chunk = match &arc {
-            Some(a) => a,
-            None => &inner.edited[&pos],
-        };
-        let wants = |s: u32| random.get(s as usize).copied().unwrap_or(false);
-        let mut mask = 0u64;
-        for e in &c.entries {
-            let (Some(sy), Payload::Sub { layers, .. }) = (e.sub, &e.payload) else { continue };
-            if e.tag != bedrock::TAG_SUBCHUNK {
-                continue;
-            }
-            let bit = 1u64 << ((sy as i32 + 32) & 63);
-            if let Some(m) = known {
-                if m & bit == 0 {
-                    continue;
+        // 変えたチャンクは印を使わない（make_mut がその場で書き換えると、同じ番地のまま中身が変わる）
+        let (chunk, edited) = match inner.edited.get_arc(&pos) {
+            Some(a) => (a.clone(), true),
+            None => {
+                if inner.missing.get(&pos).is_some_and(|&e| inner.epoch < e + MISSING_EPOCHS) {
+                    return None;
                 }
-            }
-            let Some((h, words, pal)) = layers.first() else { continue };
-            // 受ける物が palette に 1 つも無いサブチャンクは丸ごと飛ばす（乱数も引かない。前と同じ）
-            if known.is_none() {
-                if !pal.iter().any(|&s| wants(s)) {
-                    continue;
-                }
-                mask |= bit;
-            }
-            for _ in 0..per_sub {
-                let v = rnd();
-                let (x, y, z) = ((v & 15) as i32, ((v >> 4) & 15) as i32, ((v >> 8) & 15) as i32);
-                let idx = ((x as usize) << 8) | ((z as usize) << 4) | y as usize;
-                let Some(&s) = pal.get(palette_index(h >> 1, words, idx)) else { continue };
-                if wants(s) {
-                    if let Some(&r) = rids.get(s as usize) {
-                        out.push(([cx * 16 + x, sy as i32 * 16 + y, cz * 16 + z], r));
+                match self.cached(inner, pos, blocks, fallback) {
+                    Some(c) => {
+                        inner.missing.remove(&pos);
+                        (c, false)
+                    }
+                    None => {
+                        if inner.missing.len() >= RMASK_CAP {
+                            let e = inner.epoch;
+                            inner.missing.retain(|_, v| e < *v + MISSING_EPOCHS);
+                        }
+                        let e = inner.epoch;
+                        inner.missing.insert(pos, e);
+                        return None;
                     }
                 }
             }
-        }
-        if let (Some(a), None) = (&arc, known) {
+        };
+        // 写しのチャンクなら、前に調べた「受ける物があるサブチャンク」の印を使う（12/8: 200 人で本体の 9% が palette を毎 tick 調べ直すことだった）
+        let known = if edited { None } else { inner.rmask.get(&pos).filter(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&chunk))).map(|&(_, m)| m) };
+        Some(SampleJob { pos, chunk, rids, random, known, edited })
+    }
+
+    /// sample_one の後半で作った印を覚える（錠の中で）
+    fn sample_done(inner: &mut Inner, job: &SampleJob, mask: u64) {
+        if !job.edited && job.known.is_none() {
             if inner.rmask.len() >= RMASK_CAP {
                 inner.rmask.clear();
             }
-            inner.rmask.insert(pos, (Arc::downgrade(a), mask));
+            inner.rmask.insert(job.pos, (Arc::downgrade(&job.chunk), mask));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_one(&self, inner: &mut Inner, cx: i32, cz: i32, per_sub: u32, rnd: &mut dyn FnMut() -> u32, want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
+        let Some(job) = self.sample_prep(inner, cx, cz, want, blocks, fallback) else { return };
+        let mask = job.sample(per_sub, rnd, out);
+        Self::sample_done(inner, &job, mask);
+    }
+
+    /// sample_random_many を、チャンクの組（groups）ごとに別のスレッドで（地域ごとの tick。src/game/regions.rs）。
+    /// 錠の中では写し（Arc）を集めるだけで、調べるのは錠の外。組ごとに seeds の乱数を使う（組の中の順は 1 本のときと同じ）。
+    /// 結果は組の順に out へ足す（スレッドの終わる順によらない）
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_random_par(&self, groups: &[Vec<(i32, i32)>], threads: usize, per_sub: u32, seeds: &[u64], want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
+        // 1) 錠の中で写しを集める（区切って放す）
+        let mut jobs: Vec<Vec<SampleJob>> = Vec::with_capacity(groups.len());
+        for g in groups {
+            let mut v = Vec::with_capacity(g.len());
+            for part in g.chunks(256) {
+                let mut lk = self.lk();
+                for &(cx, cz) in part {
+                    if let Some(j) = self.sample_prep(&mut lk, cx, cz, want, blocks, fallback) {
+                        v.push(j);
+                    }
+                }
+            }
+            jobs.push(v);
+        }
+        // 2) 錠の外で、組を threads 本に分けて調べる（組の大きさで釣り合わせる）
+        let n = threads.clamp(1, groups.len().max(1));
+        let mut lanes: Vec<Vec<usize>> = vec![vec![]; n];
+        let mut load = vec![0usize; n];
+        let mut order: Vec<usize> = (0..jobs.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(jobs[i].len()));
+        for i in order {
+            let k = (0..n).min_by_key(|&k| load[k]).unwrap_or(0);
+            load[k] += jobs[i].len();
+            lanes[k].push(i);
+        }
+        let mut results: Vec<(Vec<([i32; 3], u32)>, Vec<u64>)> = (0..jobs.len()).map(|_| (vec![], vec![])).collect();
+        {
+            let jobs = &jobs;
+            let run = |lane: &Vec<usize>| -> Vec<(usize, Vec<([i32; 3], u32)>, Vec<u64>)> {
+                lane.iter()
+                    .map(|&i| {
+                        let mut st = seeds.get(i).copied().unwrap_or(i as u64) | 1;
+                        let mut rnd = || {
+                            // xorshift64*
+                            st ^= st >> 12;
+                            st ^= st << 25;
+                            st ^= st >> 27;
+                            (st.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+                        };
+                        let mut o = vec![];
+                        let masks = jobs[i].iter().map(|j| j.sample(per_sub, &mut rnd, &mut o)).collect();
+                        (i, o, masks)
+                    })
+                    .collect()
+            };
+            let got: Vec<Vec<(usize, Vec<([i32; 3], u32)>, Vec<u64>)>> = if n == 1 {
+                vec![run(&lanes[0])]
+            } else {
+                std::thread::scope(|sc| {
+                    let hs: Vec<_> = lanes[1..].iter().map(|l| sc.spawn(move || run(l))).collect();
+                    let mut v = vec![run(&lanes[0])];
+                    v.extend(hs.into_iter().map(|h| h.join().unwrap_or_default()));
+                    v
+                })
+            };
+            for (i, o, m) in got.into_iter().flatten() {
+                results[i] = (o, m);
+            }
+        }
+        // 3) 印を覚えて、組の順に結果を出す
+        let mut lk = self.lk();
+        for (i, (o, masks)) in results.into_iter().enumerate() {
+            for (j, m) in jobs[i].iter().zip(masks) {
+                Self::sample_done(&mut lk, j, m);
+            }
+            out.extend(o);
         }
     }
 
@@ -1018,7 +1237,7 @@ impl KwfWorld {
     /// スカルクセンサー・トライアルスポナーなど、数の少ないブロックを見つけるため。mobs/spots.rs）。
     pub fn find_blocks(&self, cx: i32, cz: i32, want: &std::collections::HashSet<u32>, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
         let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         self.touch(inner, pos, blocks, fallback);
         let (rx, rz) = pos.region();
@@ -1057,7 +1276,7 @@ impl KwfWorld {
     /// その位置のブロックエンティティ（チャンクの BlockEntity 記録＝LittleEndian NBT の並びから x y z で探す）。
     pub fn block_entity(&self, p: [i32; 3], blocks: &Blocks, fallback: u32) -> Option<nbt::Compound> {
         let pos = ChunkPos { x: p[0] >> 4, z: p[2] >> 4, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         let shared_c;
         let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
@@ -1082,7 +1301,7 @@ impl KwfWorld {
     /// index_block_entities で位置ごとの範囲が取れる（読むのは要るものだけにできる）。
     pub fn block_entities_raw(&self, cx: i32, cz: i32, blocks: &Blocks, fallback: u32) -> Option<Vec<u8>> {
         let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         let shared_c;
         let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
@@ -1100,7 +1319,7 @@ impl KwfWorld {
     /// チャンクのブロックエンティティを全部（無ければ空）。
     pub fn block_entities_in(&self, cx: i32, cz: i32, blocks: &Blocks, fallback: u32) -> Vec<nbt::Compound> {
         let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         let shared_c;
         let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
@@ -1135,7 +1354,7 @@ impl KwfWorld {
         for (p, be) in items {
             by_chunk.entry(ChunkPos { x: p[0] >> 4, z: p[2] >> 4, dim: self.dim }).or_default().push((p, be));
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         let mut n = 0;
         for (pos, its) in by_chunk {
@@ -1206,7 +1425,7 @@ impl KwfWorld {
     /// チャンクが無ければ false。
     pub fn chunk_has_any(&self, cx: i32, cz: i32, rids: &std::collections::HashSet<u32>, blocks: &Blocks, fallback: u32) -> bool {
         let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         self.touch(inner, pos, blocks, fallback);
         let (rx, rz) = pos.region();
@@ -1232,7 +1451,7 @@ impl KwfWorld {
     /// チャンクの中の、そのどれかのブロックの位置を全部（palette に無いサブチャンクは飛ばす）。チャンクが無ければ空。
     pub fn find_block_positions(&self, cx: i32, cz: i32, rids: &std::collections::HashSet<u32>, blocks: &Blocks, fallback: u32) -> Vec<[i32; 3]> {
         let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         let (rx, rz) = pos.region();
         let Some(table) = self.region(inner, (self.dim, rx, rz), blocks, fallback).ok().flatten().map(|r| r.rids.clone()) else { return vec![] };
@@ -1274,7 +1493,7 @@ impl KwfWorld {
     /// チャンクが無ければ None。
     pub fn column_tops(&self, cx: i32, cz: i32, stops: &mut dyn FnMut(u32) -> bool, blocks: &Blocks, fallback: u32) -> Option<Box<[i16; 256]>> {
         let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         let c = self.chunk_arc(inner, pos, blocks, fallback)?;
         let (rx, rz) = pos.region();
@@ -1319,7 +1538,7 @@ impl KwfWorld {
     /// チャンクの、サブチャンクを持たない記録（tag）の中身（エンティティの 0x32 など）。チャンクか記録が無ければ None。
     pub fn raw_record(&self, x: i32, z: i32, tag: u8, blocks: &Blocks, fallback: u32) -> Option<Vec<u8>> {
         let pos = ChunkPos { x, z, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         let shared_c;
         let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
@@ -1337,7 +1556,7 @@ impl KwfWorld {
     /// 記録を入れる・置き換える（None か空なら消す）。チャンクが無ければ false。
     pub fn set_raw_record(&self, x: i32, z: i32, tag: u8, v: Option<Vec<u8>>, blocks: &Blocks, fallback: u32) -> bool {
         let pos = ChunkPos { x, z, dim: self.dim };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         let Some(mut c) = self.chunk(inner, pos, blocks, fallback) else { return false };
         let idx = c.entries.iter().position(|e| e.tag == tag && e.sub.is_none());
@@ -1365,7 +1584,7 @@ impl KwfWorld {
         let (sx, sy, sz) = ((max[0] - min[0] + 1) as usize, (max[1] - min[1] + 1) as usize, (max[2] - min[2] + 1) as usize);
         let mut out = vec![air; sx * sy * sz];
         let mut mapped: Vec<u32> = Vec::with_capacity(64);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lk();
         let inner = &mut *g;
         for cx in (min[0] >> 4)..=(max[0] >> 4) {
             for cz in (min[2] >> 4)..=(max[2] >> 4) {
@@ -1459,6 +1678,16 @@ impl KwfWorld {
         true
     }
 
+    /// まだ作っていないチャンクへ書き込む前に、地形を作って入れる（12/13 資源4 (-25,110): コマンドなどの書き込みが先に来ると
+    /// ensure_chunk が「出来上がり」の空のチャンクを作り、そのあと地形が作られず、まるごと空気になっていた）。
+    /// 地形生成を使っていない次元・作れなかったときは何もしない（ensure_chunk が今までどおり空のチャンクを作る）。ロックの外で呼ぶ
+    fn generate_missing(&self, pos: ChunkPos, blocks: &Blocks, fallback: u32) {
+        if self.has_chunk(pos, blocks, fallback) {
+            return;
+        }
+        crate::worldgen::server::generate_now_dim(self, pos.dim, blocks, fallback, pos.x, pos.z);
+    }
+
     pub fn set_blocks(&self, changes: &[([i32; 3], u32)], blocks: &Blocks, air: u32, fallback: u32) -> usize {
         let mut by_chunk: HashMap<(i32, i32), Vec<([i32; 3], u32)>> = HashMap::new();
         for &(p, rid) in changes {
@@ -1466,7 +1695,10 @@ impl KwfWorld {
                 by_chunk.entry((p[0] >> 4, p[2] >> 4)).or_default().push((p, rid));
             }
         }
-        let mut g = self.inner.lock().unwrap();
+        for &(cx, cz) in by_chunk.keys() {
+            self.generate_missing(ChunkPos { x: cx, z: cz, dim: self.dim }, blocks, fallback);
+        }
+        let mut g = self.lk();
         let inner = &mut *g;
         let Some(air_nbt) = inner.by_hash.get(&air).cloned() else { return 0 };
         let mut done = 0;
@@ -1580,7 +1812,7 @@ impl KwfWorld {
 
     /// ハッシュからブロックの名前と状態（ディスクの NBT を文字にしたもの）。
     pub fn describe(&self, h: u32) -> String {
-        let g = self.inner.lock().unwrap();
+        let g = self.lk();
         match g.by_hash.get(&h).and_then(|b| nbt::read_compound(&mut Reader::new(b), Enc::LittleEndian).ok()) {
             Some(c) => format!("{} {:?}", c.str("name").unwrap_or("?"), c.compound("states").map(|s| s.0.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>())),
             None => format!("不明 {h}"),
@@ -1589,7 +1821,7 @@ impl KwfWorld {
 
     /// 変えたチャンクの数。
     pub fn dirty(&self) -> usize {
-        self.inner.lock().unwrap().edited.len()
+        self.lk().edited.len()
     }
 
     /// 変えたチャンクをリージョンへ書く（リージョンごとに一時ファイル→fsync→名前の付け替え）。
@@ -1598,7 +1830,7 @@ impl KwfWorld {
     /// 書いている間に変わったチャンクは edited に残し（次の保存で書く）、状態表が増えたリージョンは前のファイルの見方のまま残す。
     /// メモリの見積もり（KARO_PERF_STATS）: 写しの数・写しのバイト・変えた/作ったチャンクの数・そのバイト・開いたリージョンの数
     pub fn mem_stats(&self) -> (usize, usize, usize, usize, usize) {
-        let g = self.inner.lock().unwrap();
+        let g = self.lk();
         let eb: usize = g.edited.values().map(chunk_bytes).sum();
         (g.cache.len(), g.cache.bytes, g.edited.len(), eb, g.regions.len())
     }
@@ -1611,7 +1843,7 @@ impl KwfWorld {
         let mut jobs: Vec<Job> = vec![];
         let t0 = std::time::Instant::now();
         {
-            let g = self.inner.lock().unwrap();
+            let g = self.lk();
             let mut by_region: HashMap<(i32, i32, i32), Vec<ChunkPos>> = HashMap::new();
             for p in g.edited.keys() {
                 by_region.entry((p.dim, p.region().0, p.region().1)).or_default().push(*p);
@@ -1674,7 +1906,7 @@ impl KwfWorld {
         let mut n = 0;
         let t1 = std::time::Instant::now();
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lk();
             let inner = &mut *g;
             for ((key, snap, chunks), region) in written {
                 let same = matches!(inner.regions.get(&key), Some(Some(o)) if o.region.states.list.len() == snap.states_len);
@@ -2173,6 +2405,10 @@ fn write_biomes(w: &mut Writer, data3d: Option<&[u8]>, n_subs: usize, biome: u32
 
 /// 地形の無いチャンク（BDS が生成の前に FinalizedState などだけを書いたもの）。サブチャンク・版・ブロックエンティティ・
 /// エンティティのどれも無い
+/// 12/13: ブロックエンティティ（0x31）・エンティティ（0x32）・版（0x2c）・出来上がり（0x36）だけで、地形（サブチャンク・Data3D・0x2d）が無いものも
+/// 作っていないものとして扱う。BDS から取り込んだワールドには、となりの地物が置いた箱などの記録だけのチャンクがあり
+/// （資源4 で 7241 個。BDS は読み込むときに作る）、これを出来上がりと見て、まるごと空気のチャンクになっていた（(-25,110) の要塞のそば）。
+/// 版と出来上がりだけの空のチャンク（ensure_chunk が作っていたもの）も同じ。
 pub fn ungenerated(c: &kwf::Chunk) -> bool {
-    !c.entries.iter().any(|e| e.sub.is_some() || matches!(e.tag, bedrock::TAG_VERSION | 0x76 | bedrock::TAG_SUBCHUNK | bedrock::TAG_BLOCK_ENTITY | 0x32 | bedrock::TAG_DATA3D | 0x2d))
+    !c.entries.iter().any(|e| e.sub.is_some() || matches!(e.tag, bedrock::TAG_SUBCHUNK | bedrock::TAG_DATA3D | 0x2d | 0x30))
 }

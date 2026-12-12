@@ -9,6 +9,10 @@ use std::sync::RwLock;
 const DEFAULT_PROPERTIES: &str = "\
 server-name=KaroServer
 server-port=19132
+# Java 版も受ける（Geyser と同じく統合版と同じ番号で: UDP は統合版、TCP は最初のバイトで Java と /v1/join を見分ける）
+# java-port を空か server-port と同じにすると同じ口、別の番号にすると Java だけ別の口。環境変数 KARO_JAVA_PORT がいちばん強い
+java-enabled=false
+java-port=
 # survival / creative / adventure
 gamemode=survival
 force-gamemode=false
@@ -27,6 +31,7 @@ level-seed=
 default-player-permission-level=member
 texturepack-required=false
 disable-player-interaction=false
+client-side-chunk-generation-enabled=false
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,6 +82,8 @@ pub struct Config {
     pub view_distance: i32,
     pub default_permission: Permission,
     pub disable_player_interaction: bool,
+    /// client-side-chunk-generation-enabled（BDS と同じ名前。true なら Publisher に SavedChunks を載せる）
+    pub client_side_chunk_generation: bool,
     pub level_seed: i64,
     /// xuid → 権限（permissions.json）
     pub permissions: RwLock<HashMap<String, Permission>>,
@@ -185,6 +192,7 @@ impl Config {
             view_distance: g("view-distance").parse().unwrap_or(32),
             default_permission: Permission::parse(&g("default-player-permission-level")).unwrap_or(Permission::Member),
             disable_player_interaction: b("disable-player-interaction"),
+            client_side_chunk_generation: b("client-side-chunk-generation-enabled"),
             level_seed: seed_from(&g("level-seed")),
             props,
             permissions: RwLock::new(HashMap::new()),
@@ -372,6 +380,7 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_EXPORT_PREPARE_ONLY",
     "KARO_FEATURE_ORDER",
     "KARO_GATE",
+    "KARO_GATE_JAVA",
     "KARO_GATE_SERVERS",
     "KARO_GATE_SERVER_COMMAND",
     "KARO_GATE_TRANSFER_MAP",
@@ -414,6 +423,7 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_PHANTOM_TICKS",
     "KARO_PORT",
     "KARO_PREGEN",
+    "KARO_PUSH_STATS",
     "KARO_PROTO_CACHE",
     "KARO_PUBLIC_IP",
     "KARO_RESTOCK_TICKS",
@@ -437,6 +447,8 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_SINCE_REST",
     "KARO_SKINS",
     "KARO_SKIN_CACHE",
+    "KARO_REGIONS",
+    "KARO_LOCK_STATS",
     "KARO_SKIN_TEST_XUIDS",
     "KARO_SKIN_TEXTURE_HOSTS",
     "KARO_SKIN_UPLOAD",

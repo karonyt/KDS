@@ -115,6 +115,8 @@ pub enum K {
     Note,
     Tnt,
     Rail { on: bool, activator: bool },
+    /// 普通のレール（信号で T 字の向きが変わる。blocks/rail.rs）
+    PlainRail,
     Hopper { locked: bool },
     Dispenser { on: bool, dropper: bool },
     CmdBlock,
@@ -122,6 +124,8 @@ pub enum K {
     /// 棚（信号で powered_bit。同じ向きの通電した隣とつながる）
     Shelf { on: bool },
     Bell,
+    /// 口が動く頭（エンダードラゴン・ピグリン。信号で BE の DoingAnimation）
+    Skull,
     Moving,
     /// 振動を感じている（sculk_sensor_phase = 1）スカルクセンサー。強さは mobs/sculk.rs の power_at
     Sculk,
@@ -140,7 +144,7 @@ impl K {
     pub fn is_consumer(self) -> bool {
         matches!(
             self,
-            K::Lamp { .. } | K::Piston { .. } | K::Door { .. } | K::Trapdoor { .. } | K::Gate { .. } | K::Note | K::Tnt | K::Rail { .. } | K::Hopper { .. } | K::Dispenser { .. } | K::CmdBlock | K::Bulb { .. } | K::Bell | K::Shelf { .. }
+            K::Lamp { .. } | K::Piston { .. } | K::Door { .. } | K::Trapdoor { .. } | K::Gate { .. } | K::Note | K::Tnt | K::Rail { .. } | K::PlainRail | K::Hopper { .. } | K::Dispenser { .. } | K::CmdBlock | K::Bulb { .. } | K::Bell | K::Shelf { .. } | K::Skull
         )
     }
     pub fn is_wire(self) -> bool {
@@ -330,6 +334,7 @@ impl Table {
                 _ if n.ends_with("fence_gate") => K::Gate { open: gi("open_bit") != 0 },
                 "noteblock" => K::Note,
                 "tnt" => K::Tnt,
+                "rail" => K::PlainRail,
                 "golden_rail" | "activator_rail" => K::Rail { on: gi("rail_data_bit") != 0, activator: n == "activator_rail" },
                 "hopper" => K::Hopper { locked: gi("toggle_bit") != 0 },
                 "dispenser" | "dropper" | "crafter" => K::Dispenser { on: gi("triggered_bit") != 0, dropper: n == "dropper" },
@@ -338,6 +343,7 @@ impl Table {
                 _ if n.ends_with("copper_bulb") => K::Bulb { lit: gi("lit") != 0, powered: gi("powered_bit") != 0 },
                 _ if n.ends_with("_shelf") => K::Shelf { on: gi("powered_bit") != 0 },
                 "bell" => K::Bell,
+                "dragon_head" | "piglin_head" => K::Skull,
                 _ => K::Other,
             };
             if k != K::Other {
@@ -386,7 +392,7 @@ impl Table {
             // 部品は信号を通さない（表に形の無い部品が「全面が固い」にならないように）
             if matches!(
                 k,
-                K::Wire { .. } | K::Torch { .. } | K::Repeater { .. } | K::Comparator { .. } | K::Lever { .. } | K::Button { .. } | K::PressurePlate { .. } | K::RsBlock | K::Observer { .. } | K::Daylight { .. } | K::Hook { .. } | K::PistonHead { .. } | K::Piston { .. } | K::Door { .. } | K::Trapdoor { .. } | K::Gate { .. } | K::Rail { .. } | K::Hopper { .. } | K::Bell | K::Moving
+                K::Wire { .. } | K::Torch { .. } | K::Repeater { .. } | K::Comparator { .. } | K::Lever { .. } | K::Button { .. } | K::PressurePlate { .. } | K::RsBlock | K::Observer { .. } | K::Daylight { .. } | K::Hook { .. } | K::PistonHead { .. } | K::Piston { .. } | K::Door { .. } | K::Trapdoor { .. } | K::Gate { .. } | K::Rail { .. } | K::PlainRail | K::Hopper { .. } | K::Bell | K::Moving
             ) {
                 f &= !CONDUCTOR;
             }

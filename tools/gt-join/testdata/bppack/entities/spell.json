@@ -1,0 +1,9 @@
+{"format_version":"1.21.40","minecraft:entity":{"description":{"identifier":"t:spell","is_spawnable":false,"is_summonable":true},
+ "component_groups":{"cast":{"minecraft:spell_effects":{"add_effects":[{"effect":"slowness","duration":30,"display_on_screen_animation":true}],"remove_effects":"weakness"}}},
+ "components":{"minecraft:health":{"value":10,"max":10},"minecraft:collision_box":{"width":0.6,"height":0.9},"minecraft:physics":{},"minecraft:persistent":{},
+  "minecraft:movement.basic":{"max_turn":20},
+  "minecraft:timer":{"looping":true,"time":1,"time_down_event":{"event":"t:check"}}},
+ "events":{
+  "t:cast":{"add":{"component_groups":["cast"]}},
+  "t:check":{"filters":{"all_of":[{"test":"has_mob_effect","subject":"self","value":"slowness"},{"test":"has_mob_effect","subject":"self","operator":"!=","value":"weakness"}]},
+   "queue_command":{"command":"say spell-ok"}}}}}
