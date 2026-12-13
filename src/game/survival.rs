@@ -2000,8 +2000,9 @@ fn tick_one(s: &mut Session, shared: &Shared) {
         s.body.env_age = age;
     }
     let env = s.body.env;
-    // 奈落: 世界の下（バニラは -64）より 64 下。地上の下限を下げたら、そのぶん下がる
-    if s.position[1] - 1.62 < (crate::world::terrain_gen::y_cur().0.min(-64) - 64) as f32 {
+    // 奈落: 世界の下限より下（地上なら -65 から）でダメージ（12/13 運営の指定。バニラは -104 だが、クライアントは -104 で
+    // 落ちるのが止まり、前の -128 では死ななかった）
+    if s.position[1] - 1.62 < crate::world::terrain_gen::y_cur().0 as f32 {
         hurt(s, shared, 4.0, Source::void());
     }
     if env.lava {

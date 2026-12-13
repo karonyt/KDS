@@ -518,6 +518,11 @@ impl KwfWorld {
                 &own_c
             }
         };
+        // 地形の記録が無いチャンク（BDS から取り込んだ箱などの記録だけ）は、無いものとして地形生成に作らせる（cached と同じ。
+        // 12/13 資源4 (-25,110): ここで空のまま送っていたので、ブロックの読み書きは直っても見た目は空っぽのままだった）
+        if ungenerated(c) && crate::worldgen::server::get_dim(pos.dim).is_some() {
+            return Ok(None);
+        }
         // ホッパーを探すため、チャンクを読んだら知らせる（watch.rs。次元ごと）
         super::watch::hop_loaded(pos.dim, pos.x, pos.z);
         // コマンドブロックなどの入ったチャンクを読んだら知らせる（watch.rs）
