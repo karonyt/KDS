@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptKEV",
+    "description": "karo-server の karo だけのイベント（globalThis.karo）の試験用（gt-join kev*）。/scriptevent ke:sub・ke:cancel・ke:rw で購読・取消・書き換え",
+    "uuid": "5f0c2a71-3b8e-4d6a-9e41-7c2d8b0a1e53",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "a4e7d1c9-62f3-4b08-8d5e-0f9b3c6a2e17", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

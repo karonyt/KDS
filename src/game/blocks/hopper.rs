@@ -99,6 +99,13 @@ fn static_id(id: &str) -> Option<&'static str> {
     })
 }
 
+impl Cont {
+    /// BlockWorld に読み込まれている（開いている人がいる・かまどなど）。中身はブロックエンティティではなくそちらが正
+    pub fn is_loaded(&self) -> bool {
+        self.key.is_some()
+    }
+}
+
 impl<'a> Acc<'a> {
     pub fn new(c: &'a Ctx<'a>) -> Self {
         Acc { c, bes: Map::default(), raw: Map::default(), dirty: vec![] }
@@ -141,13 +148,16 @@ impl<'a> Acc<'a> {
 
     /// ラージチェストの相手
     fn chest_pair(&mut self, p: P, rid: u32) -> Option<P> {
-        let be = self.be(p)?;
-        let q = [be.int("pairx")? as i32, p[1], be.int("pairz")? as i32];
-        if (q[0] - p[0]).abs() + (q[2] - p[2]).abs() != 1 || self.c.name(self.c.get(q)) != self.c.name(rid) {
-            return None;
+        // 決まりは super::pair_partner（BDS の片側だけの組も組にする）。読む所（自分・隣 4 つ・向いている先）を先に集める
+        let mut near: Vec<P> = vec![p, [p[0] + 1, p[1], p[2]], [p[0] - 1, p[1], p[2]], [p[0], p[1], p[2] + 1], [p[0], p[1], p[2] - 1]];
+        if let Some(be) = self.be(p) {
+            if let (Some(x), Some(z)) = (be.int("pairx"), be.int("pairz")) {
+                near.push([x as i32, p[1], z as i32]);
+            }
         }
-        let qb = self.be(q)?;
-        (qb.int("pairx") == Some(p[0] as i64) && qb.int("pairz") == Some(p[2] as i64)).then_some(q)
+        let bes: Map<P, Compound> = near.iter().filter_map(|&q| self.be(q).cloned().map(|b| (q, b))).collect();
+        let name = self.c.name(rid);
+        super::pair_partner(p, |q| self.c.name(self.c.get(q)) == name, |q| bes.get(&q).cloned())
     }
 
     /// 入れ物を開く（入れ物でなければ None）。かまど・醸造台は BlockWorld に読み込む（入れたら焼き始めるように）。
@@ -604,8 +614,8 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     }
     if !list.is_empty() {
         let active = crate::game::redstone::active_chunks(sessions, shared);
-        let mut bwg = shared.bw().lock().unwrap();
-        let bw = &mut *bwg;
+        // 錠は Option で持つ（karo の hopperItemMove の before で JS を呼ぶ間は外す: run）
+        let mut bwo = Some(shared.bw().lock().unwrap());
         let mut acc = Acc::new(&c);
         let mut cx = HopCtx { sessions, out, ents, rng, items_at: &items_at, carts_at: &carts_at, now, ripen: vec![], fed: vec![] };
         for p in list {
@@ -628,7 +638,7 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
                 continue;
             }
             g.runs += 1;
-            match run(&mut acc, bw, &mut cx, &g.rids, p) {
+            match run(&mut acc, &mut bwo, &mut cx, &g.rids, p) {
                 Run::Gone => g.remove(p),
                 Run::Moved => {
                     g.moves += 1;
@@ -697,7 +707,8 @@ fn cart_inv<'b>(cx: &'b mut HopCtx, q: P) -> Option<(u64, &'b mut Vec<Option<Sta
     Some((rid, inv))
 }
 
-fn run(acc: &mut Acc, bw: &mut BlockWorld, cx: &mut HopCtx, rids: &HashSet<u32>, p: P) -> Run {
+fn run<'a>(acc: &mut Acc<'a>, bwo: &mut Option<std::sync::MutexGuard<'a, BlockWorld>>, cx: &mut HopCtx, rids: &HashSet<u32>, p: P) -> Run {
+    use crate::script::kevents_cont as kc;
     let c = acc.c;
     let s = c.shared;
     let t = &s.tables;
@@ -712,18 +723,28 @@ fn run(acc: &mut Acc, bw: &mut BlockWorld, cx: &mut HopCtx, rids: &HashSet<u32>,
         f @ 0..=5 if f != 1 => f as u8,
         _ => 0,
     };
-    let Some(mut me) = acc.open(bw, p) else { return Run::Idle };
+    let Some(mut me) = acc.open(bwo.as_mut().unwrap(), p) else { return Run::Idle };
+    // karo の hopperItemMove（担当 B。src/script/kevents_cont.rs）: 購読があって範囲の中のときだけ。止めたらその動きをしない
+    let kh = kc::hop_at(p, rid);
     let mut moved = false;
     // 1) 前へ渡す
     if !me.is_empty() {
         let q = side(p, facing);
         let qr = c.get(q);
-        if let Some(mut dst) = acc.open(bw, q) {
+        if let Some(mut dst) = acc.open(bwo.as_mut().unwrap(), q) {
             // 空のホッパーへ渡したら、そのホッパーは 8 tick 待つ（BDS: 列の 1 段に 8 tick かかる）
             let was_empty = dst.id == "Hopper" && dst.is_empty();
             for i in 0..me.items.len() {
                 let Some(st) = me.items[i].clone().filter(|x| !x.is_empty()) else { continue };
+                let back = kh.as_ref().map(|_| dst.items.clone());
                 if put_into(&mut dst, opp(facing), &st, t) {
+                    if let (Some(h), Some(b)) = (&kh, back) {
+                        let k = kc::slot_diff(&b, &dst.items);
+                        if h.emit_locked(bwo, s, h.me(s, Some(i)), kc::at_block(s, h.dim(), q, qr, k), &st, 1) {
+                            dst.items = b;
+                            break;
+                        }
+                    }
                     take_one(&mut me.items, i);
                     moved = true;
                     if was_empty {
@@ -732,23 +753,32 @@ fn run(acc: &mut Acc, bw: &mut BlockWorld, cx: &mut HopCtx, rids: &HashSet<u32>,
                     break;
                 }
             }
-            acc.close(bw, cx.sessions, cx.out, dst);
+            acc.close(bwo.as_mut().unwrap(), cx.sessions, cx.out, dst);
         } else if c.name(qr) == "composter" {
             let lvl = state::get_i(&s.blocks, qr, "composter_fill_level").unwrap_or(0);
             if lvl < 7 {
                 if let Some(i) = (0..me.items.len()).find(|&i| me.items[i].as_ref().is_some_and(|x| compost_chance(t.name(x.id)).is_some())) {
-                    let st = take_one(&mut me.items, i).unwrap();
-                    moved = true;
-                    let ch = compost_chance(t.name(st.id)).unwrap_or(0.0);
-                    if lvl == 0 || cx.rng.f32() < ch {
-                        let nl = lvl + 1;
-                        super::put(c, cx.sessions, cx.out, q, state::set(&s.blocks, qr, &[("composter_fill_level", V::I(nl))]));
-                        cx.out.broadcast(cx.sessions, &super::sound("block.composter.fill_success", q, -1), None);
-                        if nl == 7 {
-                            cx.ripen.push((cx.now + 20, q));
+                    let stop = match &kh {
+                        Some(h) => {
+                            let st = me.items[i].clone().unwrap();
+                            h.emit_locked(bwo, s, h.me(s, Some(i)), kc::at_block(s, h.dim(), q, qr, None), &st, 1)
                         }
-                    } else {
-                        cx.out.broadcast(cx.sessions, &super::sound("block.composter.fill", q, -1), None);
+                        None => false,
+                    };
+                    if !stop {
+                        let st = take_one(&mut me.items, i).unwrap();
+                        moved = true;
+                        let ch = compost_chance(t.name(st.id)).unwrap_or(0.0);
+                        if lvl == 0 || cx.rng.f32() < ch {
+                            let nl = lvl + 1;
+                            super::put(c, cx.sessions, cx.out, q, state::set(&s.blocks, qr, &[("composter_fill_level", V::I(nl))]));
+                            cx.out.broadcast(cx.sessions, &super::sound("block.composter.fill_success", q, -1), None);
+                            if nl == 7 {
+                                cx.ripen.push((cx.now + 20, q));
+                            }
+                        } else {
+                            cx.out.broadcast(cx.sessions, &super::sound("block.composter.fill", q, -1), None);
+                        }
                     }
                 }
             }
@@ -756,19 +786,47 @@ fn run(acc: &mut Acc, bw: &mut BlockWorld, cx: &mut HopCtx, rids: &HashSet<u32>,
             // ジュークボックス: 空のときだけレコードを 1 枚入れる（入れたら鳴り始める。jukebox.rs）
             if let Some(i) = (0..me.items.len()).find(|&i| me.items[i].as_ref().is_some_and(|x| !x.is_empty() && super::jukebox::is_disc(t.name(x.id)))) {
                 let st = me.items[i].clone().unwrap();
-                if super::jukebox::hopper_put(acc, cx.sessions, cx.out, q, &st) {
+                // karo の hopperItemMove: 空のジュークボックスへ入れるときだけ（入っていれば入れない）
+                let stop = match &kh {
+                    Some(h) if super::jukebox::hopper_record(acc, q, false).is_none() => h.emit_locked(bwo, s, h.me(s, Some(i)), kc::at_block(s, h.dim(), q, qr, None), &st, 1),
+                    _ => false,
+                };
+                if !stop && super::jukebox::hopper_put(acc, cx.sessions, cx.out, q, &st) {
                     take_one(&mut me.items, i);
                     moved = true;
                 }
             }
-        } else if let Some((_, inv)) = cart_inv(cx, q) {
+        } else if let Some((crid, inv)) = cart_inv(cx, q) {
             let n = inv.len();
+            let back = kh.as_ref().map(|_| inv.clone());
+            let mut hit = None;
             for i in 0..me.items.len() {
                 let Some(st) = me.items[i].clone().filter(|x| !x.is_empty()) else { continue };
                 if insert_one(inv, &(0..n).collect::<Vec<_>>(), &st, t) {
+                    hit = Some((i, st));
+                    break;
+                }
+            }
+            if let Some((i, st)) = hit {
+                let mut ok = true;
+                if let (Some(h), Some(b)) = (&kh, back) {
+                    // JS には入れる前の中身を見せる
+                    let k = kc::slot_diff(&b, inv);
+                    let after = std::mem::replace(inv, b);
+                    let to = cx.ents.mobs.list.get(&crid).map(|m| kc::at_entity(m, k)).unwrap_or(serde_json::Value::Null);
+                    ok = !h.emit_locked(bwo, s, h.me(s, Some(i)), to, &st, 1)
+                        && match cart_inv(cx, q) {
+                            Some((_, inv)) => {
+                                *inv = after;
+                                true
+                            }
+                            // JS がトロッコを消した
+                            None => false,
+                        };
+                }
+                if ok {
                     take_one(&mut me.items, i);
                     moved = true;
-                    break;
                 }
             }
         }
@@ -777,24 +835,46 @@ fn run(acc: &mut Acc, bw: &mut BlockWorld, cx: &mut HopCtx, rids: &HashSet<u32>,
     let all: Vec<usize> = (0..me.items.len()).collect();
     let u = side(p, 1);
     let ur = c.get(u);
-    if let Some(mut src) = acc.open(bw, u) {
+    if let Some(mut src) = acc.open(bwo.as_mut().unwrap(), u) {
         for i in extract_slots(&src) {
             let Some(st) = src.items.get(i).cloned().flatten().filter(|x| !x.is_empty()) else { continue };
+            let back = kh.as_ref().map(|_| me.items.clone());
             if insert_one(&mut me.items, &all, &st, t) {
+                if let (Some(h), Some(b)) = (&kh, back) {
+                    let k = kc::slot_diff(&b, &me.items);
+                    if h.emit_locked(bwo, s, kc::at_block(s, h.dim(), u, ur, Some(i)), h.me(s, k), &st, 1) {
+                        me.items = b;
+                        break;
+                    }
+                }
                 take_one(&mut src.items, i);
                 moved = true;
                 break;
             }
         }
-        acc.close(bw, cx.sessions, cx.out, src);
+        acc.close(bwo.as_mut().unwrap(), cx.sessions, cx.out, src);
     } else if c.name(ur) == "composter" {
         if state::get_i(&s.blocks, ur, "composter_fill_level") == Some(8) {
             if let Some(info) = t.by_name("minecraft:bone_meal") {
                 let bm = Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
+                let back = kh.as_ref().map(|_| me.items.clone());
                 if insert_one(&mut me.items, &all, &bm, t) {
-                    moved = true;
-                    super::put(c, cx.sessions, cx.out, u, state::set(&s.blocks, ur, &[("composter_fill_level", V::I(0))]));
-                    cx.out.broadcast(cx.sessions, &super::sound("block.composter.empty", u, -1), None);
+                    let stop = match (&kh, back) {
+                        (Some(h), Some(b)) => {
+                            let k = kc::slot_diff(&b, &me.items);
+                            let stop = h.emit_locked(bwo, s, kc::at_block(s, h.dim(), u, ur, None), h.me(s, k), &bm, 1);
+                            if stop {
+                                me.items = b;
+                            }
+                            stop
+                        }
+                        _ => false,
+                    };
+                    if !stop {
+                        moved = true;
+                        super::put(c, cx.sessions, cx.out, u, state::set(&s.blocks, ur, &[("composter_fill_level", V::I(0))]));
+                        cx.out.broadcast(cx.sessions, &super::sound("block.composter.empty", u, -1), None);
+                    }
                 }
             }
         }
@@ -802,18 +882,40 @@ fn run(acc: &mut Acc, bw: &mut BlockWorld, cx: &mut HopCtx, rids: &HashSet<u32>,
         // 上のジュークボックス: 曲が終わったレコードだけ取る（再生中は取れない）。
         // 空いた場所があるときだけ（Java の JukeboxBlockEntity.canTakeItem）
         if let Some(k) = (0..me.items.len()).find(|&k| me.items[k].as_ref().is_none_or(|x| x.is_empty())) {
-            if let Some(mut rec) = super::jukebox::hopper_take(acc, cx.sessions, cx.out, u) {
+            // karo の hopperItemMove: 取れるレコードがあるときだけ
+            let stop = match (&kh, super::jukebox::hopper_record(acc, u, true)) {
+                (Some(h), Some(rec)) => h.emit_locked(bwo, s, kc::at_block(s, h.dim(), u, ur, None), h.me(s, Some(k)), &rec, 1),
+                _ => false,
+            };
+            if stop {
+                // 止めた: 取らない
+            } else if let Some(mut rec) = super::jukebox::hopper_take(acc, cx.sessions, cx.out, u) {
                 rec.stack_id = 0;
                 me.items[k] = Some(rec);
                 moved = true;
             }
         }
-    } else if let Some((_, inv)) = cart_inv(cx, u) {
+    } else if let Some((crid, inv)) = cart_inv(cx, u) {
         if let Some(k) = (0..inv.len()).find(|&k| inv[k].as_ref().is_some_and(|x| !x.is_empty())) {
             let st = inv[k].clone().unwrap();
+            let back = kh.as_ref().map(|_| me.items.clone());
             if insert_one(&mut me.items, &all, &st, t) {
-                take_one(inv, k);
-                moved = true;
+                if let (Some(h), Some(b)) = (&kh, back) {
+                    let to = h.me(s, kc::slot_diff(&b, &me.items));
+                    let from = cx.ents.mobs.list.get(&crid).map(|m| kc::at_entity(m, Some(k))).unwrap_or(serde_json::Value::Null);
+                    // 止めた・JS がトロッコを消した・その場所が変わった: 戻す
+                    let stop = h.emit_locked(bwo, s, from, to, &st, 1);
+                    match cart_inv(cx, u) {
+                        Some((_, inv)) if !stop && inv.get(k).cloned().flatten().is_some_and(|x| x.same_kind(&st)) => {
+                            take_one(inv, k);
+                            moved = true;
+                        }
+                        _ => me.items = b,
+                    }
+                } else if let Some((_, inv)) = cart_inv(cx, u) {
+                    take_one(inv, k);
+                    moved = true;
+                }
             }
         }
     } else if !(0..6).all(|f| c.solid_rid(ur, f)) {
@@ -825,14 +927,32 @@ fn run(acc: &mut Acc, bw: &mut BlockWorld, cx: &mut HopCtx, rids: &HashSet<u32>,
                 if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&z) || !(0.5..2.0).contains(&y) || e.stack.is_empty() {
                     continue;
                 }
+                let back = kh.as_ref().map(|_| me.items.clone());
                 let mut n = 0;
                 while e.stack.count > 0 && insert_one(&mut me.items, &all, &e.stack, t) {
                     e.stack.count -= 1;
                     n += 1;
                 }
                 if n > 0 {
+                    if let (Some(h), Some(b)) = (&kh, back) {
+                        // JS には吸う前の数を見せる
+                        e.stack.count += n;
+                        let mut one = e.stack.clone();
+                        one.count = n;
+                        let from = kc::at_item(erid, e.pos, e.dim);
+                        let to = h.me(s, kc::slot_diff(&b, &me.items));
+                        let stop = h.emit_locked(bwo, s, from, to, &one, n);
+                        // 止めた・JS が物を消した・減らした: 戻す
+                        match cx.ents.items.get_mut(&erid) {
+                            Some(e) if !stop && e.stack.count >= n => e.stack.count -= n,
+                            _ => {
+                                me.items = b;
+                                break;
+                            }
+                        }
+                    }
                     moved = true;
-                    if e.stack.count == 0 {
+                    if cx.ents.items.get(&erid).is_some_and(|e| e.stack.count == 0) {
                         cx.ents.items.remove(&erid);
                         cx.out.broadcast(cx.sessions, &crate::proto::packets::remove_actor(erid as i64), None);
                     }
@@ -841,7 +961,7 @@ fn run(acc: &mut Acc, bw: &mut BlockWorld, cx: &mut HopCtx, rids: &HashSet<u32>,
             }
         }
     }
-    acc.close(bw, cx.sessions, cx.out, me);
+    acc.close(bwo.as_mut().unwrap(), cx.sessions, cx.out, me);
     if moved {
         Run::Moved
     } else {

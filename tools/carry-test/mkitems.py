@@ -61,6 +61,8 @@ items = [
     item(16, 'writable_book', 1, 0, {'pages': LC(C(photoname=S(''), text=S('書きかけ')))}),  # 書ける本
     item(17, 'dirt', 10),                           # ふつうの品（karo:carry は付かない）
     item(18, 'potion', 1, 7),                       # 飲むポーション
+    # 大きい本（karo:carry の 1 つの上限 4096 字を越える → 運ばない・今まで通り落ちる。compare.py が「上限」と見る）
+    item(19, 'written_book', 1, 0, {'pages': LC(*[C(photoname=S(''), text=S(''.join(chr(0x3041 + (p * 7919 + k * 104729) % 83) for k in range(200)))) for p in range(50)]), 'author': S('karo'), 'title': S('大きい本'), 'generation': I(0), 'xuid': S('0')}),
 ]
 
 be = {'id': S('Chest'), 'x': I(0), 'y': I(0), 'z': I(0), 'Findable': B(0), 'Items': (9, (10, [i[1] for i in items]))}

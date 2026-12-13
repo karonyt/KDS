@@ -58,7 +58,13 @@ pub fn write_extra(w: &mut Writer, nbt: &Option<Compound>, shield: bool) {
     let rest = nbt.as_ref().map(|n| {
         // karo_dp（アイテムの動的プロパティ）はサーバーだけの物で、BDS も送らない。12/13 資源4: Earth から来た 5 万字を超える
         // karo_dp を送っていて、YUU 137509 が入る途中で固まった（PC・サーバー移動）
-        Compound(n.0.iter().filter(|(k, _)| k != "CanPlaceOn" && k != "CanDestroy" && k != "karo_dp" && k != super::bundle::CONTENT && k != super::bundle::WEIGHT).cloned().collect())
+        // BDS の品の DynamicProperties（取り込んだまま移っていない物）と、合わせたときに残した元の値（item_dp.rs）も同じく送らない
+        Compound(
+            n.0.iter()
+                .filter(|(k, _)| k != "CanPlaceOn" && k != "CanDestroy" && k != "karo_dp" && k != super::item_dp::BDS_KEY && k != super::item_dp::SHADOW_KEY && k != super::bundle::CONTENT && k != super::bundle::WEIGHT)
+                .cloned()
+                .collect(),
+        )
     });
     match &rest {
         Some(n) if !n.0.is_empty() => {
@@ -144,6 +150,19 @@ enum DropFix {
     TwoOakSlabs,
 }
 
+/// 幸運（fortune）の増え方（minecraft.wiki の Fortune・Java の loot table の apply_bonus と同じ式）
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fortune {
+    /// 鉱石: 2/(L+2) で 1 倍、残りは 2〜L+1 倍が同じ割合（ore_drops）
+    Ore,
+    /// 0〜L 個を足す（上限つき。0 = 上限なし）（uniform_bonus_count）
+    Uniform(u8),
+    /// 育ちきった作物: 種・作物を L 回 4/7 で 1 つずつ足す（binomial_with_bonus_count）
+    Crop,
+    /// 砂利: 火打石の出る割合 10%・14%・25%・100%
+    Gravel,
+}
+
 #[derive(Clone, Debug)]
 pub enum Descriptor {
     Any,
@@ -170,7 +189,11 @@ pub struct Tables {
     pub drop_table: Vec<Vec<Outcome>>,
     /// 落とす物の表（dragonfly）が BDS と違うブロックの直し（ブロックの番号 → 決まり）
     drop_fix: HashMap<u32, DropFix>,
+    /// 幸運（fortune）で増えるブロック（ブロックの番号 → 増え方）
+    fortune: HashMap<u32, Fortune>,
     pub recipes: HashMap<u32, Recipe>,
+    /// 中身を引き継ぐレシピの番号（BDS の user_data_shapeless: シュルカーボックス・バンドルの染め直し。craft_special.rs）
+    pub user_data_recipes: std::collections::HashSet<u32>,
     /// クリエイティブの番号 → アイテム
     pub creative: HashMap<u32, Stack>,
     pub shield_id: i16,
@@ -391,10 +414,28 @@ impl Tables {
             .collect();
         // 落とす物の表の直し
         let mut drop_fix = HashMap::new();
+        let mut fortune = HashMap::new();
         for b in df["blocks"].as_array().into_iter().flatten() {
             let name = b["name"].as_str().unwrap_or("");
             let states = states_from_json(&b["states"]);
             let int = |k: &str| states.int(k).unwrap_or(0) as u8;
+            let f = match name.trim_start_matches("minecraft:") {
+                "coal_ore" | "deepslate_coal_ore" | "diamond_ore" | "deepslate_diamond_ore" | "emerald_ore" | "deepslate_emerald_ore" | "lapis_ore" | "deepslate_lapis_ore"
+                | "quartz_ore" | "nether_gold_ore" | "copper_ore" | "deepslate_copper_ore" | "iron_ore" | "deepslate_iron_ore" | "gold_ore" | "deepslate_gold_ore"
+                | "amethyst_cluster" => Some(Fortune::Ore),
+                "redstone_ore" | "lit_redstone_ore" | "deepslate_redstone_ore" | "lit_deepslate_redstone_ore" => Some(Fortune::Uniform(0)),
+                "glowstone" => Some(Fortune::Uniform(4)),
+                "sea_lantern" => Some(Fortune::Uniform(5)),
+                "melon_block" => Some(Fortune::Uniform(9)),
+                "nether_wart" if int("age") >= 3 => Some(Fortune::Uniform(0)),
+                "wheat" | "carrots" | "potatoes" if int("growth") >= 7 => Some(Fortune::Crop),
+                "beetroot" if int("growth") >= 7 => Some(Fortune::Crop),
+                "gravel" => Some(Fortune::Gravel),
+                _ => None,
+            };
+            if let Some(f) = f {
+                fortune.insert(crate::data::network_block_hash(name, &states), f);
+            }
             let fix = match name.trim_start_matches("minecraft:") {
                 "reinforced_deepslate" => DropFix::Nothing,
                 "sweet_berry_bush" if int("growth") < 2 => DropFix::Nothing,
@@ -411,7 +452,7 @@ impl Tables {
             };
             drop_fix.insert(crate::data::network_block_hash(name, &states), fix);
         }
-        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, recipes: HashMap::new(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), addon_foods: HashMap::new(), replaced: Default::default(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
+        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, fortune, recipes: HashMap::new(), user_data_recipes: Default::default(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), addon_foods: HashMap::new(), replaced: Default::default(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
         t.load_recipes(&v.recipes, remap);
         t.load_creative(creative);
         for c in t.creative.values() {
@@ -455,6 +496,9 @@ impl Tables {
         for kind in ["shaped", "shapeless", "user_data_shapeless", "shaped_chemistry", "shapeless_chemistry"] {
             for x in r[kind].as_array().into_iter().flatten() {
                 let Some(nid) = x["RecipeNetworkID"].as_u64() else { continue };
+                if kind == "user_data_shapeless" {
+                    self.user_data_recipes.insert(nid as u32);
+                }
                 let shape = x["Width"].as_u64().map(|w| (w as u32, x["Height"].as_u64().unwrap_or(1) as u32));
                 self.recipes.insert(
                     nid as u32,
@@ -694,12 +738,57 @@ impl Tables {
             0
         };
         let xp = if silk { 0 } else { rng.range(p.xp[0], p.xp[1]) };
+        let lvl = if silk || which != 0 { 0 } else { held.map(|h| super::enchant::level(h, 18)).unwrap_or(0) };
         if let Some(out) = self.fixed_drops(hash, tool.as_ref().map(|(t, _)| t.as_str()), shears, silk, rng) {
-            return (out, xp);
+            return (self.apply_fortune(hash, lvl, out, rng), xp);
         }
         let Some(idx) = p.drops[which].or(p.drops[0]) else { return (vec![], 0) };
         let out = self.pick_drops(idx, rng);
-        (out, xp)
+        (self.apply_fortune(hash, lvl, out, rng), xp)
+    }
+
+    /// 幸運（fortune）で落とす数を増やす（シルクタッチ・ハサミのときは呼ばない＝lvl 0）。
+    /// 鉱石が石のまま落ちる（＝表の hand が鉱石そのもの）ときは増やさない
+    fn apply_fortune(&self, hash: u32, lvl: i32, mut out: Vec<Stack>, rng: &mut Rng) -> Vec<Stack> {
+        if lvl <= 0 {
+            return out;
+        }
+        let Some(f) = self.fortune.get(&hash).copied() else { return out };
+        if f == Fortune::Gravel {
+            let chance = [0.1, 0.14, 0.25, 1.0][lvl.clamp(0, 3) as usize];
+            let flint = rng.f32() < chance;
+            let name = if flint { "minecraft:flint" } else { "minecraft:gravel" };
+            if let Some(i) = self.by_name(name) {
+                return vec![Stack { id: i.id, meta: 0, count: 1, block_rid: self.item_block(name, 0), nbt: None, stack_id: 0 }];
+            }
+            return out;
+        }
+        for st in out.iter_mut() {
+            let name = self.name(st.id);
+            // 鉱石や作物のブロックそのものは増やさない（シルクタッチ相当の表）
+            if name.ends_with("_ore") || name == "minecraft:glowstone" || name == "minecraft:sea_lantern" || name == "minecraft:melon_block" {
+                continue;
+            }
+            let c = st.count as i32;
+            let n = match f {
+                Fortune::Ore => {
+                    let m = (rng.below(lvl + 2) - 1).max(0) + 1;
+                    c * m
+                }
+                Fortune::Uniform(max) => {
+                    let n = c + rng.range(0, lvl);
+                    if max > 0 { n.min(max as i32) } else { n }
+                }
+                // 小麦・ビートルートは種だけ・ニンジン・ジャガイモはそのもの（毒のジャガイモは増やさない）
+                Fortune::Crop if matches!(name, "minecraft:wheat_seeds" | "minecraft:beetroot_seeds" | "minecraft:carrot" | "minecraft:potato") => {
+                    c + (0..lvl).filter(|_| rng.f32() < 0.5714).count() as i32
+                }
+                Fortune::Crop => c,
+                Fortune::Gravel => c,
+            };
+            st.count = n.clamp(0, 64) as u8;
+        }
+        out
     }
 
     /// 表が BDS と違うブロックの落とす物（決まりが無い・表のままでよいときは None）

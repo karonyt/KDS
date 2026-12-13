@@ -107,7 +107,8 @@ pub fn inventory_size(m: &Mob) -> Option<usize> {
         "minecraft:horse" | "minecraft:skeleton_horse" | "minecraft:zombie_horse" => Some(2),
         "minecraft:donkey" | "minecraft:mule" | "minecraft:llama" | "minecraft:trader_llama" => Some(if m.chested { 16 } else { 1 }),
         // 独自エンティティの minecraft:inventory（MakeCountry の工業機械のコアなど。中身は inv に持ち、スクリプトから読み書きする）
-        _ => m.def().inventory.as_ref().map(|i| i.0),
+        // strength があれば additional_slots_per_strength × 強さ を足す（BDS のラマと同じ: 強さ 3 × 3 枠）
+        _ => m.def().inventory.as_ref().map(|i| i.0 + (i.5.max(0) * super::bp_parts::parts(m.def()).and_then(|p| p.strength).map_or(0, |s| s.0.max(0))) as usize),
     }
 }
 
@@ -421,7 +422,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         let (cpos, yaw, pitch, mv, held, flags) = (s.client_pos, s.yaw, s.pitch, s.move_vec, s.inv.held().map(|h| shared.tables.name(h.id).to_string()), s.input_flags);
         let water = {
             let p = m.list[&rid].pos;
-            super::physics::in_water(m.terrain_in(crate::game::dim::current()), shared, p, d.height.max(0.5))
+            let t = m.terrain_in(crate::game::dim::current());
+            // ボートは体の底（位置 − 0.375）で見る（浮いているボートの位置は水面の上なので、位置で見ると陸の速さになっていた）
+            super::physics::in_water(t, shared, p, d.height.max(0.5)) || (d.vehicle == Some(VehicleKind::Boat) && super::hull::water_top(t, shared, p).is_some())
         };
         let x = m.list.get_mut(&rid).unwrap();
         // 野生の馬が暴れる
@@ -688,6 +691,10 @@ pub fn place_item(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
         let t = super::tables();
         let Some(def) = super::egg_def(mob) else { return false };
         let at = [side[0] as f32 + 0.5, side[1] as f32, side[2] as f32 + 0.5];
+        // karo の entitySpawn（before）: 取消すると出さない（卵は減らない。script/kevents_dmg.rs）
+        if crate::script::kevents_dmg::spawn_before(def, at, s.dim, "SpawnEgg") {
+            return true;
+        }
         ents.mobs.spawn(shared, def, at, yaw + 180.0, true);
         // 出た音は目の高さ（BDS 1.26.70.3: アレイ +0.51・コウモリ +0.765・ゾンビ +1.615 = 高さ × 0.85。12/10 までは鳴らしていなかった）
         let snd = super::mob_sound("spawn", [at[0], at[1] + t.defs[def].height * 0.85, at[2]], &t.defs[def].id);
@@ -873,6 +880,10 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     if horse && !m.tamed {
         return false;
     }
+    // karo の containerOpen（担当 B。src/script/kevents_cont.rs）: 止めたら開かない
+    if crate::script::kevents_cont::entity_open_before(&sessions[&id], m) {
+        return true;
+    }
     let mut items = m.inv.clone().unwrap_or_default();
     items.resize(n, None);
     if horse {
@@ -897,6 +908,7 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     s.inv.horse = horse;
     s.entity_inv = Some((target, window));
     crate::script::events::entity_container(s, m, true);
+    crate::script::kevents_cont::entity_open_after(s, m);
     out.push(id, pk::container_open(window, ty, pos, target as i64));
     out.push(id, crate::game::inventory::inventory_content(window as u32, s.inv.opened.as_ref().unwrap(), &shared.tables));
     if super::dbg() {

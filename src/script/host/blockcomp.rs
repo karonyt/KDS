@@ -126,6 +126,12 @@ fn interval(rng: &mut crate::game::items::Rng, t: ([i32; 2], bool)) -> u64 {
     (if b > a { rng.range(a, b + 1) } else { a }) as u64
 }
 
+type ScanMemo = (HashSet<u32>, HashMap<(i32, i32, i32), (u64, Vec<([i32; 3], u32)>)>);
+thread_local! {
+    /// 探す種類と、チャンク → （探したときのチャンクの番号・見つけた位置と種類）
+    static SCAN_MEMO: std::cell::RefCell<ScanMemo> = std::cell::RefCell::new((HashSet::new(), HashMap::new()));
+}
+
 /// 毎 tick（script::tick の中、host::world1::tick から）
 pub(crate) fn tick(w: &mut W) {
     let any = WANT.with(|w| !w.borrow().is_empty());
@@ -156,14 +162,38 @@ pub(crate) fn tick(w: &mut W) {
             }
         }
         let mut found: HashMap<(i32, [i32; 3]), u32> = HashMap::new();
-        for &(d, cx, cz) in &chunks {
-            let Some(world) = sh.world_in(d) else { continue };
-            for p in world.find_block_positions(cx, cz, &rids, &sh.blocks, sh.fallback_block) {
-                if let Some(rid) = world.block_at(p, &sh.blocks, sh.air, sh.fallback_block) {
-                    found.insert((d, p), rid);
-                }
+        // チャンクごとの控え: チャンクの番号（world::source::chunk_gen）が同じなら探し直さない
+        // （12/13 Earth: 40 tick ごとに全員のまわり 9×9 チャンクを探し、そのたびにチャンクを展開し直して本体の 11%）
+        SCAN_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.0 != rids {
+                m.0 = rids.clone();
+                m.1.clear();
             }
-        }
+            m.1.retain(|k, _| chunks.contains(k));
+            for &(d, cx, cz) in &chunks {
+                let g = crate::world::source::chunk_gen(d, cx, cz);
+                if let Some((mg, list)) = m.1.get(&(d, cx, cz)) {
+                    if *mg == g {
+                        for &(p, rid) in list {
+                            found.insert((d, p), rid);
+                        }
+                        continue;
+                    }
+                }
+                let Some(world) = sh.world_in(d) else { continue };
+                let mut list = vec![];
+                for p in world.find_block_positions(cx, cz, &rids, &sh.blocks, sh.fallback_block) {
+                    if let Some(rid) = world.block_at(p, &sh.blocks, sh.air, sh.fallback_block) {
+                        found.insert((d, p), rid);
+                        list.push((p, rid));
+                    }
+                }
+                // 読む前の番号で覚える（読んでいる間に変わっていれば、次は探し直す）。まだ無いチャンクも空で覚える
+                // （作られたら install_generated が Edited に入れる＝番号が進む）
+                m.1.insert((d, cx, cz), (g, list));
+            }
+        });
         let fresh: Vec<((i32, [i32; 3]), u32)> = BC.with(|b| {
             let mut b = b.borrow_mut();
             b.last_scan = now;

@@ -1,0 +1,6 @@
+{
+  "format_version": 2,
+  "header": { "name": "KaroMemoCheck", "description": "試験だけ: スクリプトが毎 tick 入れ物を読み、変わったら書く（入れ物の読みの写しの確かめ）", "uuid": "7e3b9a20-5c41-4d2e-8f10-3a6b2c9d4e01", "version": [1, 0, 0], "min_engine_version": [1, 21, 0] },
+  "modules": [ { "type": "script", "language": "javascript", "entry": "scripts/main.js", "uuid": "7e3b9a20-5c41-4d2e-8f10-3a6b2c9d4e02", "version": [1, 0, 0] } ],
+  "dependencies": [ { "module_name": "@minecraft/server", "version": "beta" } ]
+}

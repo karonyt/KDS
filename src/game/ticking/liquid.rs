@@ -280,8 +280,10 @@ fn flow_into(tk: &mut Tk, b: L, src: [i32; 3], pos: [i32; 3], falling: bool) -> 
     if i.disp > 0 && tk.k.liq(l1).is_some() {
         return false;
     }
-    let removable = i.removable > 0 || existing == tk.air();
-    if !removable && !(i.disp > 0 && can_displace(i, b.t, new_depth, falling)) {
+    // 流れる水も入れる物（海のピクルス・トリップワイヤーなど）は、流されずに水を含む（BDS 1.26.70.3）
+    let displace = i.disp > 0 && can_displace(i, b.t, new_depth, falling);
+    let removable = (i.removable > 0 && !displace) || existing == tk.air();
+    if !removable && !displace {
         return false;
     }
     if removable && existing != tk.air() {

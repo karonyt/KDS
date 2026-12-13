@@ -163,6 +163,7 @@ pub fn mdesc(m: &Mob) -> J {
 
 /// ブロック（次元・位置・種類・状態）
 pub fn bdesc(shared: &Shared, dim: i32, p: [i32; 3], rid: u32) -> J {
+    let rid = super::host::view_rid(shared, rid);
     match shared.blocks.by_hash(rid) {
         Some(b) => json!({ "d": dim, "p": p, "r": rid, "t": b.name, "s": super::host::states_json(&b.states) }),
         None => json!({ "d": dim, "p": p, "r": shared.air, "t": "minecraft:air", "s": {} }),
@@ -315,6 +316,14 @@ mod bprof {
     }
 }
 
+/// before を呼ぶときのワールドの入口を、f の間だけ h に置き換える（コマンドの W の中から before を呼ぶとき。kevents_text.rs）
+pub(crate) fn with_frame<R>(h: Host, f: impl FnOnce() -> R) -> R {
+    let old = FRAME.with(|x| x.replace(Some(h)));
+    let r = f();
+    FRAME.with(|x| x.set(old));
+    r
+}
+
 pub(crate) fn cancelled(r: &Option<J>) -> bool {
     r.as_ref().is_some_and(|j| j["cancel"].as_bool() == Some(true))
 }
@@ -323,13 +332,13 @@ pub(crate) fn cancelled(r: &Option<J>) -> bool {
 
 /// 次の傷の相手を置く（モブの近接・飛び道具など。呼ぶ側が傷の直前に）
 pub fn damager(by: J, projectile: Option<J>) {
-    if wants_any(&[k::HURT, k::HURT_B, k::DIE]) {
+    if wants_any(&[k::HURT, k::HURT_B, k::DIE]) || super::kevents_dmg::wants_damage() {
         DAMAGER.with(|d| *d.borrow_mut() = Some((by, projectile)));
     }
 }
 
 /// BDS の EntityDamageCause（モブの Hit.cause は BDS の snake_case）
-fn camel(s: &str) -> String {
+pub(crate) fn camel(s: &str) -> String {
     let mut o = String::new();
     let mut up = false;
     for c in s.chars() {
@@ -377,6 +386,11 @@ pub fn cause_of_key(key: &str) -> &'static str {
         "kill" => "selfDestruct",
         _ => "none",
     }
+}
+
+/// 次の傷の相手を見る（取らない。karo の entityDamage: kevents_dmg.rs）
+pub(crate) fn peek_damager() -> Option<(J, Option<J>)> {
+    DAMAGER.with(|d| d.borrow().clone())
 }
 
 fn take_damager() -> Option<(J, Option<J>)> {
@@ -536,16 +550,18 @@ pub fn mob_melee(m: &Mob, s: &Session) {
     if wants(k::HIT_ENT) {
         after(k::HIT_ENT, json!({ "by": mdesc(m), "hit": pdesc(s) }));
     }
+    super::kevents_dmg::clear_hit();
     damager(mdesc(m), None);
 }
 
 pub fn clear_damager() {
     DAMAGER.with(|d| d.borrow_mut().take());
+    super::kevents_dmg::clear_hit();
 }
 
 /// プレイヤーが叩く（players.rs の Attack）: beforeEvents.playerItemAttackEntity（止めたら true）・afterEvents.entityHitEntity・傷の相手を置く
 pub fn attack(sessions: &HashMap<ConnId, Session>, shared: &Shared, ents: &Entities, id: ConnId, target: u64) -> bool {
-    if !wants_any(&[k::ATK_B, k::HIT_ENT, k::HURT, k::HURT_B, k::DIE]) {
+    if !wants_any(&[k::ATK_B, k::HIT_ENT, k::HURT, k::HURT_B, k::DIE]) && !super::kevents_dmg::wants_damage() {
         return false;
     }
     let Some(s) = sessions.get(&id) else { return false };

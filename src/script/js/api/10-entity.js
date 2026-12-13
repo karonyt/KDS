@@ -65,7 +65,12 @@
         // 種類は変わらないので一度聞いたら覚える
         get typeId() { let t = this._tc; if (t === undefined) { t = N.eget(this._id, "type"); if (t === undefined) return this._snap?.t ?? "minecraft:unknown"; this._tc = t; } return t; }
         get location() { if (this._snap && !this.isValid) return v3(this._snap.l); this._need("location", true); return v3(N.eget(this._id, "loc")); }
-        get dimension() { if (this._snap && !this.isValid) return dims[this._snap.d ?? 0]; this._need(); return dims[N.eget(this._id, "dim") ?? 0]; }
+        // 速い道: 覚えた rid の次元（ef の 18。isValid と同じ読み）が読めれば、それを返す（前は isValid と eget の 2 回）
+        get dimension() {
+            const r = this._rc;
+            if (r !== undefined) { const d = N.ef(r, 18); if (d === d) return dims[d]; }
+            if (this._snap && !this.isValid) return dims[this._snap.d ?? 0]; this._need(); return dims[N.eget(this._id, "dim") ?? 0];
+        }
         get nameTag() { return N.eget(this._id, "nametag") ?? this._snap?.n ?? ""; }
         set nameTag(v) { N.eset(this._id, "nametag", String(v ?? "")); }
         get localizationKey() { return `entity.${this.typeId.replace(/^minecraft:/, "")}.name`; }
@@ -213,6 +218,13 @@
         runCommand(cmd) { this._need(); const r = N.cmd(this._id, -1, String(cmd)); return { successCount: r }; }
         teleport(loc, opts) {
             this._need();
+            // 有限でない・世界の外（横 3000 万・高さ ±2 万）の行き先は断る（12/13 Earth: [-2147483648…] へ移してクライアントが落ちた）。
+            // BDS の例外の種類・文は確かめていない
+            if (![loc?.x, loc?.y, loc?.z].every(Number.isFinite)) throw new TypeError(`teleport: location is not finite: ${loc?.x}, ${loc?.y}, ${loc?.z}`);
+            if (Math.abs(loc.x) > 3e7 || Math.abs(loc.z) > 3e7 || Math.abs(loc.y) > 2e4) {
+                const C = EXPORT[S]?.LocationOutOfWorldBoundariesError ?? Error;
+                throw new C(`Location is outside of the world boundaries: ${loc.x}, ${loc.y}, ${loc.z}`);
+            }
             const d = opts?.dimension ? dimIndex(opts.dimension.id) : -1;
             let rot = null;
             if (opts?.rotation) rot = [opts.rotation.x, opts.rotation.y];
@@ -316,14 +328,18 @@
         setGameMode(m) { N.cmd(this._id, -1, `gamemode ${String(m ?? "survival").toLowerCase()} @s`); }
         playSound(id, o) {
             const l = o?.location;
-            N.cmd(this._id, -1, `playsound ${id} @s ${l ? `${l.x} ${l.y} ${l.z}` : "~ ~ ~"} ${o?.volume ?? 1} ${o?.pitch ?? 1}`);
-            // d.ts は SoundInstance を返す（12/12）
-            return globalThis[Symbol.for("karo.mkSound")]?.(String(id), this, undefined);
+            // d.ts は SoundInstance を返す（12/12）。PlaySound に Handle を付けて、あとで fade・setVolume などで動かせるようにする
+            const p = l ?? this.location, d = this.dimension._i;
+            return globalThis[Symbol.for("karo.mkSound")](String(id), this, undefined, { dim: d, players: [this._id] }, (h) => N.sound(d, String(id), [p.x, p.y, p.z], o?.volume ?? 1, o?.pitch ?? 1, this._id, h));
         }
         spawnParticle(id, l, molang) { N.particle(this.dimension._i, String(id), l.x, l.y, l.z, this._id, molangJson(molang)); }
         stopSound(id) { N.cmd(this._id, -1, `stopsound @s ${id}`); }
         stopAllSounds() { N.cmd(this._id, -1, "stopsound @s"); }
-        playMusic(id, o) { N.cmd(this._id, -1, `music play ${id} ${o?.volume ?? 1} ${o?.fade ?? 0} ${o?.loop ? "loop" : "play_once"}`); return globalThis[Symbol.for("karo.mkSound")]?.(String(id?.soundEventId ?? id), this, undefined); }
+        // /music play と同じく、その人の位置で PlaySound（音量は 0.01〜1）。Handle を付けて SoundInstance で動かせるようにする
+        playMusic(id, o) {
+            const s = String(id?.soundEventId ?? id), p = this.location, d = this.dimension._i, v = Math.min(1, Math.max(0.01, o?.volume ?? 1));
+            return globalThis[Symbol.for("karo.mkSound")](s, this, undefined, { dim: d, players: [this._id] }, (h) => N.sound(d, s, [p.x, p.y, p.z], v, 1, this._id, h));
+        }
         queueMusic(id, o) { N.cmd(this._id, -1, `music queue ${id} ${o?.volume ?? 1} ${o?.fade ?? 0} ${o?.loop ? "loop" : "play_once"}`); }
         stopMusic() { N.cmd(this._id, -1, "music stop"); }
         getSpawnPoint() { const j = NR.einfo2(this._r(), "spawn"); if (!j) return undefined; const [x, y, z, d] = JSON.parse(j); return { dimension: dims[d] ?? dims[0], x, y, z }; }

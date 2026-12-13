@@ -11,6 +11,7 @@
 pub mod copper;
 pub mod cauldron;
 pub mod fall;
+pub mod frost;
 pub mod grow;
 pub mod kind;
 pub mod light;
@@ -130,11 +131,14 @@ pub struct Tk<'a> {
     /// 送るそのほかのパケット（位置, パケット）
     extra: Vec<([i32; 3], Vec<u8>)>,
     pub n_set: usize,
+    /// karo.blockChange の原因（script/kevents_blocks.rs の番号。0 は出さない）と source（実体かブロック）
+    pub kc: u8,
+    pub ksrc: serde_json::Value,
 }
 
 impl<'a> Tk<'a> {
     pub fn new(sh: &'a Shared, w: &'a KwfWorld, sessions: &'a mut HashMap<ConnId, Session>, out: &'a mut Outbox, ents: &'a mut Entities, rng: &'a mut Rng, q: &'a mut Queue, now: u64) -> Self {
-        Self { sh, w, k: kind::kinds(sh), sessions, out, ents, rng, q, now, cache: HashMap::new(), sends: vec![], extra: vec![], n_set: 0 }
+        Self { sh, w, k: kind::kinds(sh), sessions, out, ents, rng, q, now, cache: HashMap::new(), sends: vec![], extra: vec![], n_set: 0, kc: 0, ksrc: serde_json::Value::Null }
     }
 
     pub fn layers(&mut self, p: [i32; 3]) -> (u32, u32) {
@@ -172,8 +176,25 @@ impl<'a> Tk<'a> {
 
     pub fn set_l(&mut self, p: [i32; 3], layer: u8, rid: u32) -> bool {
         let s = self.sh;
+        // karo.blockChange（購読と原因の絞りに当たるときだけ。止められたら変えない）
+        let mut kev = None;
+        if self.kc != 0 && crate::script::kevents_blocks::on(self.kc) {
+            use crate::script::kevents_blocks as kb;
+            let v = self.layers(p);
+            let old = if layer == 0 { v.0 } else { v.1 };
+            if old != UNLOADED {
+                match kb::pre(&s.blocks, crate::game::dim::current(), p, layer, old, rid, self.kc, &|| self.ksrc.clone()) {
+                    kb::Pre::Cancel => return false,
+                    kb::Pre::Go(j) => kev = Some(j),
+                    kb::Pre::Skip => {}
+                }
+            }
+        }
         if !self.w.set_block_layer(p, layer as usize, rid, &s.blocks, s.air, s.fallback_block) {
             return false;
+        }
+        if let Some(j) = kev {
+            crate::script::kevents_blocks::post(j, rid);
         }
         let mut v = self.layers(p);
         if layer == 0 {
@@ -387,23 +408,31 @@ impl Ticker {
         for (p, rid) in due {
             scheduled(&mut tk, p, rid);
         }
+        // 氷渡りの足もと（frost.rs）
+        tk.kc = 0;
+        frost::walkers(&mut tk);
         // 2. ランダム tick
         let speed = super::world_state::rule_int(&shared.body.gamerules, "randomtickspeed", 1);
         let mut n_random = 0;
         if speed > 0 && !near.is_empty() {
             let k = tk.k;
             let mut list = vec![];
-            let par = crate::game::regions::threads();
-            if par > 1 && near.len() >= 256 {
-                // 地域（リージョン）ごとに別のスレッドで引く（読むだけ。当たったブロックは下でこのスレッドが進める）
-                let groups = crate::game::regions::group_chunks(&near);
-                let seeds: Vec<u64> = groups.iter().map(|_| tk.rng.next()).collect();
-                w.sample_random_par(&groups, par, speed.min(4096) as u32, &seeds, &|r| k.get(r).random, &mut list, &shared.blocks, shared.fallback_block);
-            } else {
-                let rng2 = &mut *tk.rng;
-                let mut rnd = || rng2.next() as u32;
-                w.sample_random_many(&near, speed.min(4096) as u32, &mut rnd, &|r| k.get(r).random, &mut list, &shared.blocks, shared.fallback_block);
+            let par = if near.len() >= 256 { crate::game::regions::threads() } else { 1 };
+            let seeds: Vec<u64> = if par > 1 { (0..par).map(|_| tk.rng.next()).collect() } else { vec![] };
+            let rng2 = &mut *tk.rng;
+            let mut rnd = || rng2.next() as u32;
+            // 写しの控え（次元ごと。src/world/source.rs SampleMemo）。par > 1 なら near を par 本に分けて別のスレッドで引く
+            thread_local! {
+                static MEMO: std::cell::RefCell<Vec<crate::world::source::SampleMemo>> = const { std::cell::RefCell::new(Vec::new()) };
             }
+            let slot = crate::game::dim::idx(w.dim);
+            MEMO.with(|m| {
+                let mut m = m.borrow_mut();
+                while m.len() <= slot {
+                    m.push(Default::default());
+                }
+                w.sample_random_memo(&mut m[slot], &near, par, speed.min(4096) as u32, &mut rnd, &seeds, &|r| k.get(r).random, &mut list, &shared.blocks, shared.fallback_block);
+            });
             n_random = list.len();
             for (p, rid) in list {
                 random_tick(&mut tk, p, rid);
@@ -525,6 +554,21 @@ fn ticking_chunks(sessions: &HashMap<ConnId, Session>, shared: &Shared, r: i32) 
     v
 }
 
+use crate::script::kevents_blocks::{FIRE as KB_FIRE, FLUID as KB_FLUID};
+
+/// karo.blockChange の原因（予約・ランダム tick の種類から。script/kevents_blocks.rs）
+fn cause_of(k: K) -> u8 {
+    use crate::script::kevents_blocks as kb;
+    match k {
+        K::Liquid { .. } => kb::FLUID,
+        K::Fire | K::SoulFire => kb::FIRE,
+        K::Crop { .. } | K::Stem { .. } | K::Cane | K::Cactus | K::Bamboo | K::BambooSapling | K::Kelp | K::Wart | K::Cocoa | K::Berry | K::Sapling(_) | K::Grass | K::Mycelium | K::Vine => kb::GROW,
+        K::Leaves => kb::LEAF_DECAY,
+        K::Ice | K::FrostedIce | K::Snow => kb::MELT,
+        _ => kb::NONE,
+    }
+}
+
 /// 予約 tick（その位置のブロックが予約したときと同じなら動かす）。
 fn scheduled(tk: &mut Tk, p: [i32; 3], rid: u32) {
     let (a, b) = tk.layers(p);
@@ -535,11 +579,13 @@ fn scheduled(tk: &mut Tk, p: [i32; 3], rid: u32) {
     } else {
         return;
     };
+    tk.kc = cause_of(tk.info(r).k);
     match tk.info(r).k {
         K::Liquid { .. } => liquid::scheduled(tk, p, r),
         K::Fire | K::SoulFire => nature::fire_tick(tk, p, r),
         K::Cauldron => cauldron::rain_tick(tk, p, r),
         K::Sulfur => sulfur::scheduled(tk, p, r),
+        K::FrostedIce => frost::scheduled(tk, p, r),
         _ => {}
     }
 }
@@ -549,6 +595,11 @@ fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
     if tk.get(p) != rid {
         return;
     }
+    // 溶岩のランダム tick は周りに火をつける（Fire）
+    tk.kc = match tk.info(rid).k {
+        K::Liquid { .. } => KB_FIRE,
+        k => cause_of(k),
+    };
     match tk.info(rid).k {
         K::Crop { beet } => grow::crop_random(tk, p, rid, beet),
         K::Stem { melon } => grow::stem_random(tk, p, rid, melon),
@@ -565,6 +616,8 @@ fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Grass | K::Mycelium => nature::grass_random(tk, p, rid),
         K::Leaves => nature::leaves_random(tk, p, rid),
         K::Ice => nature::ice_random(tk, p),
+        // 予約を失った薄氷（読み込み直しなど）もいつかとける
+        K::FrostedIce => frost::scheduled(tk, p, rid),
         K::Snow => nature::snow_random(tk, p),
         K::Fire | K::SoulFire => nature::fire_tick(tk, p, rid),
         K::Farmland => nature::farmland_random(tk, p, rid),
@@ -591,6 +644,7 @@ fn neighbour_updates(tk: &mut Tk, batch: &[Change]) {
     }
     // その位置が変わった: 2 層目の水を動かす・消す・入れる（dragonfly の setBlock の液体の扱い）
     let trace = std::env::var_os("KARO_TICK_TRACE").is_some();
+    tk.kc = 0;
     for c in batch {
         if c.layer == 0 {
             if trace {
@@ -672,18 +726,38 @@ fn displace(tk: &mut Tk, c: &Change) {
 /// （BDS 1.26.70.3: 支えの無いレバー・洞窟のツタ・ボタンを setblock しても、隣が変わるまで残る。12/10 tools/use-cmp/touch.py）
 static CMD_PLACED: std::sync::Mutex<Option<HashSet<(i32, [i32; 3])>>> = std::sync::Mutex::new(None);
 
+/// そのうち、同じコマンドで 6 方向の隣が変わらなかった位置（静かな水が流れ出さない。neighbour の water の所）
+static CMD_ALONE: std::sync::Mutex<Option<HashSet<(i32, [i32; 3])>>> = std::sync::Mutex::new(None);
+
 pub fn mark_cmd_placed(dim: i32, ps: impl Iterator<Item = [i32; 3]>) {
+    let ps: Vec<[i32; 3]> = ps.collect();
+    let mine: HashSet<[i32; 3]> = ps.iter().copied().collect();
+    let alone = ps.iter().copied().filter(|p| !SIDES.iter().any(|d| mine.contains(&[p[0] + d[0], p[1] + d[1], p[2] + d[2]])));
+    {
+        let mut g = CMD_ALONE.lock().unwrap();
+        let set = g.get_or_insert_with(HashSet::new);
+        if set.len() > 200_000 {
+            set.clear();
+        }
+        set.extend(alone.map(|p| (dim, p)));
+    }
     let mut g = CMD_PLACED.lock().unwrap();
     let set = g.get_or_insert_with(HashSet::new);
     // 読み込まれていない所に置いた分が残り続けないように
     if set.len() > 200_000 {
         set.clear();
     }
-    set.extend(ps.map(|p| (dim, p)));
+    set.extend(ps.into_iter().map(|p| (dim, p)));
 }
+
+const SIDES: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
 fn take_cmd_placed(dim: i32, p: [i32; 3]) -> bool {
     CMD_PLACED.lock().unwrap().as_mut().is_some_and(|s| !s.is_empty() && s.remove(&(dim, p)))
+}
+
+fn take_cmd_alone(dim: i32, p: [i32; 3]) -> bool {
+    CMD_ALONE.lock().unwrap().as_mut().is_some_and(|s| !s.is_empty() && s.remove(&(dim, p)))
 }
 
 /// 隣が変わった（dragonfly の NeighbourUpdateTick）。
@@ -697,14 +771,29 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
     let (a, b) = tk.layers(q);
     let ia = tk.info(a);
     let mut support = !ia.full && a != tk.k.air && a != UNLOADED;
+    // 隣の変化で壊れる・形が変わるのは原因に入れない（液体・火だけ）
+    tk.kc = match ia.k {
+        K::Liquid { .. } => KB_FLUID,
+        K::Fire | K::SoulFire => KB_FIRE,
+        _ => 0,
+    };
     // コマンドで置いたばかりのブロック自身: 液体・落ちる物・粉だけ動かす（支えや育ち方の確かめはしない）
-    if q == changed && take_cmd_placed(tk.w.dim, q) && !matches!(ia.k, K::Liquid { .. } | K::Falling | K::Powder(_) | K::Sulfur) {
-        if let Some((_, ..)) = tk.k.liq(b) {
-            if tk.get(q) == a && tk.layers(q).1 == b {
-                liquid::neighbour(tk, q, b);
-            }
+    if q == changed && take_cmd_placed(tk.w.dim, q) {
+        // 静かな水（water）は、同じコマンドで隣が変わらなければ流れ出さない。あとで隣が変わったら流れる（BDS 1.26.70.3:
+        // setblock の water は宙に置いて 6 秒そのまま、隣に石を置くと流れ出した。flowing_water・lava は置いてすぐ流れた。
+        // fill で 2 つ並べた water は互いが隣の変化になって流れた。tools/eye-water/water.py）
+        let alone = take_cmd_alone(tk.w.dim, q);
+        if alone && matches!(ia.k, K::Liquid { t: kind::Liq::Water, still: true, .. }) {
+            return;
         }
-        return;
+        if !matches!(ia.k, K::Liquid { .. } | K::Falling | K::Powder(_) | K::Sulfur) {
+            if let Some((_, ..)) = tk.k.liq(b) {
+                if tk.get(q) == a && tk.layers(q).1 == b {
+                    liquid::neighbour(tk, q, b);
+                }
+            }
+            return;
+        }
     }
     match ia.k {
         K::Liquid { .. } => {
@@ -754,6 +843,7 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
     if let Some((t, ..)) = tk.k.liq(b) {
         if tk.get(q) == a && tk.layers(q).1 == b {
             let _ = t;
+            tk.kc = KB_FLUID;
             liquid::neighbour(tk, q, b);
         }
     }

@@ -1,0 +1,148 @@
+--- gt-join-2670/main.go	2026-12-12 22:50:28.430338205 +0900
++++ elytra-dur/gt/main.go	2026-12-13 16:58:16.742248110 +0900
+@@ -900,6 +900,7 @@
+ 		return protocol.StackRequestSlotInfo{Container: protocol.FullContainerName{ContainerID: c}, Slot: slot, StackNetworkID: id}
+ 	}
+ 	stationReq := int32(-5000)
++	moveReq := int32(-7001)
+ 	place := func(fromSlot byte, toC byte, toSlot byte, n byte) {
+ 		a := &protocol.PlaceStackRequestAction{}
+ 		a.Count, a.Source, a.Destination = n, slotInfo(protocol.ContainerHotBar, fromSlot), slotInfo(toC, toSlot)
+@@ -1275,6 +1276,57 @@
+ 					}
+ 					continue
+ 				}
++				if strings.HasPrefix(line, "!glide ") { // !glide <tick>: !at の所から滑空（前へ 1・下へ 0.3 /tick。ely.go と同じ）
++					f := strings.Fields(line)
++					n, _ := strconv.Atoi(f[1])
++					for k := 0; k <= n; k++ {
++						time.Sleep(50 * time.Millisecond)
++						useTick++
++						in := protocol.NewInputFlags(packet.InputFlagCount)
++						if k == 0 {
++							in.Set(packet.InputFlagStartGliding)
++						} else {
++							usePos[2] += 1.0
++							usePos[1] -= 0.3
++						}
++						_ = conn.WritePacket(&packet.PlayerAuthInput{Position: usePos, Tick: useTick, InputData: in})
++					}
++					fmt.Printf("[%s] > %s\n", name, line)
++					continue
++				}
++				if strings.HasPrefix(line, "!dig ") { // !dig x y z <tick> [面]: !at の所から掘る（StartBreak → tick 回 ContinueDestroy → PredictDestroy → StopBreak）
++					f := strings.Fields(line)
++					x, _ := strconv.Atoi(f[1])
++					y, _ := strconv.Atoi(f[2])
++					z, _ := strconv.Atoi(f[3])
++					n, _ := strconv.Atoi(f[4])
++					face := 2
++					if len(f) > 5 {
++						face, _ = strconv.Atoi(f[5])
++					}
++					bp := protocol.BlockPos{int32(x), int32(y), int32(z)}
++					// 目からブロックの中心へ向く
++					dx, dy, dz := float64(x)+0.5-float64(usePos[0]), float64(y)+0.5-float64(usePos[1]), float64(z)+0.5-float64(usePos[2])
++					yaw := float32(-math.Atan2(dx, dz) * 180 / math.Pi)
++					pitch := float32(-math.Atan2(dy, math.Hypot(dx, dz)) * 180 / math.Pi)
++					step := func(acts ...protocol.PlayerBlockAction) {
++						time.Sleep(50 * time.Millisecond)
++						useTick++
++						pk := &packet.PlayerAuthInput{Position: usePos, Pitch: pitch, Yaw: yaw, HeadYaw: yaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
++						if len(acts) > 0 {
++							pk.InputData.Set(packet.InputFlagPerformBlockActions)
++							pk.BlockActions = protocol.Option(acts)
++						}
++						_ = conn.WritePacket(pk)
++					}
++					step(protocol.PlayerBlockAction{Action: protocol.PlayerActionStartBreak, BlockPos: bp, Face: int32(face)})
++					for k := 0; k < n; k++ {
++						step(protocol.PlayerBlockAction{Action: protocol.PlayerActionContinueDestroyBlock, BlockPos: bp, Face: int32(face)})
++					}
++					step(protocol.PlayerBlockAction{Action: protocol.PlayerActionPredictDestroyBlock, BlockPos: bp, Face: int32(face)}, protocol.PlayerBlockAction{Action: protocol.PlayerActionStopBreak})
++					step()
++					continue
++				}
+ 				if strings.HasPrefix(line, "!hold ") { // !hold <回数>: 入力を 50ms おきに送り続ける（使い続ける・時間を進める）
+ 					f := strings.Fields(line)
+ 					n := 20
+@@ -1340,6 +1392,40 @@
+ 					}
+ 					continue
+ 				}
++				if line == "!open" { // 自分の持ち物の画面を開く（実機は開いてから動かす）
++					_ = conn.WritePacket(&packet.Interact{ActionType: packet.InteractActionOpenInventory, TargetEntityRuntimeID: conn.GameData().EntityRuntimeID})
++					continue
++				}
++				if line == "!shut" { // 持ち物の画面を閉じる
++					_ = conn.WritePacket(&packet.ContainerClose{WindowID: 0, ContainerType: 0xff})
++					continue
++				}
++				if strings.HasPrefix(line, "!move ") { // !move <元> <先> [数]: 持ち物の枠から枠へ Place（0〜8 ホットバー・9〜35 持ち物）
++					f := strings.Fields(line)
++					n := 1
++					if len(f) > 3 {
++						n, _ = strconv.Atoi(f[3])
++					}
++					// "a1" = 防具の枠 1（胸）
++					at := func(t string) protocol.StackRequestSlotInfo {
++						if strings.HasPrefix(t, "a") {
++							x, _ := strconv.Atoi(t[1:])
++							return slotInfo(protocol.ContainerArmor, byte(x))
++						}
++						x, _ := strconv.Atoi(t)
++						if x < 9 {
++							return slotInfo(protocol.ContainerHotBar, byte(x))
++						}
++						return slotInfo(protocol.ContainerInventory, byte(x))
++					}
++					a, b := f[1], f[2]
++					act := &protocol.PlaceStackRequestAction{}
++					act.Count, act.Source, act.Destination = byte(n), at(a), at(b)
++					moveReq -= 2 // BDS は奇数の負の番号でないと切る（expected a valid ItemStackRequestId）
++					_ = conn.WritePacket(&packet.ItemStackRequest{Requests: []protocol.ItemStackRequest{{RequestID: moveReq, Actions: []protocol.StackRequestAction{act}}}})
++					fmt.Printf("[%s] 動かす %s → %s ×%d\n", name, a, b, n)
++					continue
++				}
+ 				if line == "!inv" {
+ 					smu.Lock()
+ 					for k := byte(0); k < 36; k++ {
+@@ -1641,6 +1727,17 @@
+ 					fmt.Printf("[%s] ホットバー 0: id=%d meta=%d 数=%d nbt=%v\n", name, p.Content[0].Stack.NetworkID, p.Content[0].Stack.MetadataValue, p.Content[0].Stack.Count, p.Content[0].Stack.NBTData)
+ 				}
+ 			}
++			// 防具の窓（120）: 番号を覚え、胸の傷を出す（!move a1 …）
++			if p.WindowID == 120 {
++				smu.Lock()
++				for i, it := range p.Content {
++					uiIDs[[2]byte{protocol.ContainerArmor, byte(i)}] = it.StackNetworkID
++				}
++				smu.Unlock()
++				if len(p.Content) > 1 {
++					fmt.Printf("[%s] 防具の窓 胸 id=%d 番号=%d nbt=%v\n", name, p.Content[1].Stack.NetworkID, p.Content[1].StackNetworkID, p.Content[1].Stack.NBTData)
++				}
++			}
+ 			if os.Getenv("KARO_HIT_SLOT") != "" && len(p.Content) > 0 && p.Content[0].Stack.NetworkID != 0 {
+ 				fmt.Printf("[%s] 中身 窓=%d 0番 %+v\n", name, p.WindowID, p.Content[0])
+ 			}
+@@ -1913,6 +2010,11 @@
+ 				slotItems[byte(p.Slot)] = p.NewItem
+ 				smu.Unlock()
+ 			}
++			if p.WindowID == 120 {
++				smu.Lock()
++				uiIDs[[2]byte{protocol.ContainerArmor, byte(p.Slot)}] = p.NewItem.StackNetworkID
++				smu.Unlock()
++			}
+ 		case *packet.PlayerEnchantOptions:
+ 			for _, o := range p.Options {
+ 				fmt.Printf("[%s] エンチャントの候補 番号=%d 必要レベル=%d %q %+v\n", name, o.RecipeNetworkID, o.Cost, o.Name, o.Enchantments)
+@@ -1920,6 +2022,8 @@
+ 			if len(p.Options) > 0 {
+ 				enchOpt <- p.Options[len(p.Options)-1].RecipeNetworkID
+ 			}
++		case *packet.PacketViolationWarning:
++			fmt.Printf("[%s] 違反の知らせ: %+v\n", name, *p)
+ 		case *packet.ItemStackResponse:
+ 			for _, r := range p.Responses {
+ 				fmt.Printf("[%s] 持ち物の返事: 要求=%d 結果=%d %+v\n", name, r.RequestID, r.Status, r.ContainerInfo)

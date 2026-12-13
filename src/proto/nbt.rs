@@ -101,11 +101,79 @@ fn w_len(w: &mut Writer, e: Enc, n: usize) {
         }
     }
 }
+/// LittleEndian の文字列の長さは u16（65535 バイトまで）。12/13 Earth: 大きいバックパックの karo_dp（10 万字）を
+/// `as u16` で切り詰めて書き、プレイヤーの .dat が読めなくなった（#1537）。長い文字列の値は LONG_STR_KEY の
+/// Compound（中身は LONG_STR_CHUNK バイトまでの文字列の List）で書き、読むときに 1 本へ戻す（呼ぶ側からは見えない）。
+pub const LONG_STR_KEY: &str = "__karo_long_str";
+const LE_STR_MAX: usize = u16::MAX as usize;
+const LONG_STR_CHUNK: usize = 32767;
+
+fn is_long(e: Enc, v: &Value) -> bool {
+    matches!((e, v), (Enc::LittleEndian, Value::String(s)) if s.len() > LE_STR_MAX)
+}
+
+/// 書くときのタグ（LittleEndian の長い文字列は Compound で書く）
+fn wire_tag(e: Enc, v: &Value) -> u8 {
+    if is_long(e, v) { 10 } else { v.tag() }
+}
+
+/// 文字の切れ目で LONG_STR_CHUNK バイトまでに分ける
+fn split_chunks(s: &str) -> Vec<Value> {
+    let mut out = vec![];
+    let mut rest = s;
+    while !rest.is_empty() {
+        let mut n = rest.len().min(LONG_STR_CHUNK);
+        while !rest.is_char_boundary(n) {
+            n -= 1;
+        }
+        out.push(Value::String(rest[..n].to_string()));
+        rest = &rest[n..];
+    }
+    out
+}
+
+fn w_long_str(w: &mut Writer, e: Enc, s: &str) {
+    let chunks = split_chunks(s);
+    w.u8(9);
+    w_str(w, e, LONG_STR_KEY);
+    w.u8(8);
+    w_len(w, e, chunks.len());
+    for c in &chunks {
+        write_payload(w, e, c);
+    }
+    w.u8(0);
+}
+
+/// LONG_STR_KEY だけを持つ Compound（文字列の List）なら 1 本の文字列に戻す
+fn unwrap_long_str(c: &Compound) -> Option<String> {
+    match c.0.as_slice() {
+        [(k, Value::List(_, items))] if k == LONG_STR_KEY => {
+            let mut s = String::new();
+            for i in items {
+                match i {
+                    Value::String(x) => s.push_str(x),
+                    _ => return None,
+                }
+            }
+            Some(s)
+        }
+        _ => None,
+    }
+}
+
 fn w_str(w: &mut Writer, e: Enc, s: &str) {
     match e {
         Enc::LittleEndian => {
-            w.u16(s.len() as u16);
-            w.bytes(s.as_bytes());
+            // 名前など、値でない文字列が長すぎるとき（ふつうは無い）: 壊れた長さを書かず、文字の切れ目で切る
+            let mut n = s.len().min(LE_STR_MAX);
+            while !s.is_char_boundary(n) {
+                n -= 1;
+            }
+            if n < s.len() {
+                eprintln!("nbt: 名前が {} バイトで長すぎるので {} バイトに切った", s.len(), n);
+            }
+            w.u16(n as u16);
+            w.bytes(&s.as_bytes()[..n]);
         }
         Enc::Network => {
             w.string(s);
@@ -145,8 +213,21 @@ pub fn write_payload(w: &mut Writer, e: Enc, v: &Value) {
             w_len(w, e, b.len());
             w.bytes(b);
         }
+        Value::String(s) if is_long(e, v) => w_long_str(w, e, s),
         Value::String(s) => w_str(w, e, s),
         Value::List(t, items) => {
+            // 文字列の List に長い物が 1 つでもあれば、全部を LONG_STR_KEY の Compound で書く（List の型は 1 つ）
+            if e == Enc::LittleEndian && items.iter().any(|i| is_long(e, i)) {
+                w.u8(10);
+                w_len(w, e, items.len());
+                for i in items {
+                    match i {
+                        Value::String(s) => w_long_str(w, e, s),
+                        other => write_payload(w, e, other),
+                    }
+                }
+                return;
+            }
             let t = items.first().map(|i| i.tag()).unwrap_or(*t);
             w.u8(t);
             w_len(w, e, items.len());
@@ -156,7 +237,7 @@ pub fn write_payload(w: &mut Writer, e: Enc, v: &Value) {
         }
         Value::Compound(c) => {
             for (k, v) in &c.0 {
-                w.u8(v.tag());
+                w.u8(wire_tag(e, v));
                 w_str(w, e, k);
                 write_payload(w, e, v);
             }
@@ -179,7 +260,7 @@ pub fn write_payload(w: &mut Writer, e: Enc, v: &Value) {
 
 /// 名前つきの根（ふつうは名前 "" の Compound）を書く。
 pub fn write_root(w: &mut Writer, e: Enc, name: &str, v: &Value) {
-    w.u8(v.tag());
+    w.u8(wire_tag(e, v));
     w_str(w, e, name);
     write_payload(w, e, v);
 }
@@ -240,6 +321,10 @@ pub fn read_payload(r: &mut Reader, e: Enc, tag: u8, depth: usize) -> Result<Val
             for _ in 0..n {
                 items.push(read_payload(r, e, t, depth + 1)?);
             }
+            // 長い文字列を Compound で書いた List（w_long_str）→ 文字列の List に戻す
+            if t == 10 && !items.is_empty() && items.iter().all(|i| matches!(i, Value::String(_))) {
+                return Ok(Value::List(8, items));
+            }
             Value::List(t, items)
         }
         10 => {
@@ -253,7 +338,10 @@ pub fn read_payload(r: &mut Reader, e: Enc, tag: u8, depth: usize) -> Result<Val
                 let v = read_payload(r, e, t, depth + 1)?;
                 c.0.push((k, v));
             }
-            Value::Compound(c)
+            match unwrap_long_str(&c) {
+                Some(s) => Value::String(s),
+                None => Value::Compound(c),
+            }
         }
         11 => {
             let n = r_len(r, e)?;
@@ -302,6 +390,31 @@ pub fn read_compound(r: &mut Reader, e: Enc) -> Result<Compound> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 12/13 Earth #1537: 65535 バイトを超える文字列（大きいバックパックの karo_dp）を書いても読める・同じ値に戻る
+    #[test]
+    fn long_string_roundtrip() {
+        let long: String = "あいうえおabc\\\"".repeat(12000); // 約 22 万バイト・文字の切れ目が 32767 にそろわない
+        assert!(long.len() > 65535);
+        let mut inner = Compound::new();
+        inner.insert("karo_dp", Value::String(long.clone()));
+        inner.insert("short", Value::String("x".into()));
+        let mut c = Compound::new();
+        c.insert("tag", Value::Compound(inner));
+        c.insert("list", Value::List(8, vec![Value::String("a".into()), Value::String(long.clone()), Value::String(String::new())]));
+        c.insert("after", Value::Int(7));
+        let b = to_bytes(Enc::LittleEndian, &c);
+        let back = read_compound(&mut Reader::new(&b), Enc::LittleEndian).expect("読める");
+        assert_eq!(back, c);
+        // 短い文字列だけなら今までと同じバイト列
+        let mut d = Compound::new();
+        d.insert("s", Value::String("abc".into()));
+        let b = to_bytes(Enc::LittleEndian, &d);
+        assert_eq!(b, [10, 0, 0, 8, 1, 0, b's', 3, 0, b'a', b'b', b'c', 0]);
+        // Network はそのまま（varint の長さ）
+        let n = to_bytes(Enc::Network, &c);
+        assert_eq!(read_compound(&mut Reader::new(&n), Enc::Network).unwrap(), c);
+    }
     #[test]
     fn roundtrip() {
         let c = Compound::new()

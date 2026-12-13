@@ -250,8 +250,10 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
             continue;
         }
         if let Some(mb) = list.get_mut(&b.rid) {
-            mb.vel[0] += add[i][0];
-            mb.vel[2] += add[i][1];
+            // push_through: 押される強さを 1 − 値 に（bp_parts.rs）
+            let keep = super::bp_parts::push_keep(mb.def());
+            mb.vel[0] += add[i][0] * keep;
+            mb.vel[2] += add[i][1] * keep;
         }
     }
     st.us += t0.elapsed().as_micros();

@@ -401,12 +401,14 @@ fn block_name(shared: &Shared, p: [i32; 3]) -> Option<(u32, &str)> {
     Some((rid, state::short(&shared.blocks, rid)))
 }
 
-fn set_block(shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], rid: u32) {
-    if let Some(w) = shared.world() {
-        if w.set_block(p, rid, &shared.blocks, shared.air, shared.fallback_block) {
-            out.broadcast(sessions, &pk::update_block(p, rid), None);
-        }
+/// モブがブロックを変える（karo.blockChange の Mob。src はモブ）。before に止められたら None
+fn set_block(shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [i32; 3], rid: u32, src: &dyn Fn() -> serde_json::Value) -> Option<bool> {
+    let w = shared.world()?;
+    let ok = crate::script::kevents_blocks::guard(shared, crate::game::dim::current(), p, rid, crate::script::kevents_blocks::MOB, src, || w.set_block(p, rid, &shared.blocks, shared.air, shared.fallback_block))?;
+    if ok {
+        out.broadcast(sessions, &pk::update_block(p, rid), None);
     }
+    Some(ok)
 }
 
 fn feet(p: [f32; 3]) -> [i32; 3] {
@@ -586,7 +588,9 @@ fn fox_berries(mb: &mut Mob, shared: &Shared, sessions: &HashMap<ConnId, Session
             if let Some((rid, n)) = block_name(shared, b) {
                 let g = state::get_i(&shared.blocks, rid, "growth").unwrap_or(0);
                 if n == "sweet_berry_bush" && g >= 2 {
-                    set_block(shared, sessions, out, b, state::set(&shared.blocks, rid, &[("growth", V::I(1))]));
+                    if set_block(shared, sessions, out, b, state::set(&shared.blocks, rid, &[("growth", V::I(1))]), &|| crate::script::kevents_blocks::mob_src(mb)).is_none() {
+                        return;
+                    }
                     mb.equipment = stack_of(shared, "minecraft:sweet_berries");
                     send_to(out, &mb.viewers, &crate::game::inventory::mob_equipment(mb.rid, &mb.equipment, 0, 0, &shared.tables));
                 }
@@ -756,8 +760,9 @@ fn rabbit_tick(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &HashMap<ConnI
             if let Some((rid, "carrots")) = block_name(shared, b) {
                 let g = state::get_i(&shared.blocks, rid, "growth").unwrap_or(0);
                 let to = if g > 0 { state::set(&shared.blocks, rid, &[("growth", V::I(g - 1))]) } else { shared.air };
-                set_block(shared, sessions, out, b, to);
-                send_to(out, &mb.viewers, &pk::actor_event(mb.rid, 57, 0));
+                if set_block(shared, sessions, out, b, to, &|| crate::script::kevents_blocks::mob_src(mb)).is_some() {
+                    send_to(out, &mb.viewers, &pk::actor_event(mb.rid, 57, 0));
+                }
             }
         }
         return;
@@ -815,7 +820,9 @@ fn silverfish_merge(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &HashMap<
     let Some((_, n)) = block_name(shared, p) else { return };
     let Some(inf) = infested_of(n) else { return };
     let Some(b) = shared.blocks.default_of(&format!("minecraft:{inf}")).map(|b| b.network_hash) else { return };
-    set_block(shared, sessions, out, p, b);
+    if set_block(shared, sessions, out, p, b, &|| crate::script::kevents_blocks::mob_src(mb)).is_none() {
+        return;
+    }
     if let Ok(mut v) = GONE.lock() {
         v.push(rid);
     }
@@ -836,7 +843,9 @@ fn silverfish_wake(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Ses
                 }
                 let back = name.trim_start_matches("infested_");
                 let to = shared.blocks.default_of(&format!("minecraft:{back}")).map(|b| b.network_hash).unwrap_or(shared.air);
-                set_block(shared, sessions, out, p, if shared.body.gamerules.bool("mobgriefing") { shared.air } else { to });
+                if set_block(shared, sessions, out, p, if shared.body.gamerules.bool("mobgriefing") { shared.air } else { to }, &|| serde_json::Value::Null).is_none() {
+                    continue;
+                }
                 m.spawn_ex(shared, def, [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], 0.0, false, Some("minecraft:become_angry"));
                 n += 1;
                 if n >= 8 {
@@ -903,7 +912,7 @@ fn snow_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessi
             if let (Some((_, "air")), Some((_, below))) = (block_name(shared, f), block_name(shared, [f[0], f[1] - 1, f[2]])) {
                 if below != "air" && !below.contains("water") && !below.contains("snow_layer") && !below.contains("slab") {
                     if let Some(s) = shared.blocks.default_of("minecraft:snow_layer").map(|b| b.network_hash) {
-                        set_block(shared, sessions, out, f, s);
+                        set_block(shared, sessions, out, f, s, &|| crate::script::kevents_blocks::mob_src(mb));
                     }
                 }
             }

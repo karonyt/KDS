@@ -27,7 +27,9 @@ pub(crate) fn riders(sessions: &HashMap<ConnId, Session>) -> FastMap<u64, Vec<i3
 }
 
 /// SET_PASSENGERS: 見えている乗り物の乗る人が変わったら送る
-pub(crate) fn sync(sent: &mut FastMap<u64, Vec<i32>>, riders: &FastMap<u64, Vec<i32>>, tracked: &dyn Fn(u64) -> bool, data: &JavaData) -> Vec<W> {
+/// seats: 独自の乗り物の席（ents::seat_points の見えない item_display）の数。席があれば、乗る人を 1 人ずつ席へ乗せる（i 番目の人 → i 番目の席。
+/// 統合版の seats も乗った順に前から埋まる）。席より多い人は乗り物そのものへ
+pub(crate) fn sync(sent: &mut FastMap<u64, Vec<i32>>, riders: &FastMap<u64, Vec<i32>>, tracked: &dyn Fn(u64) -> bool, seats: &dyn Fn(u64) -> u8, data: &JavaData) -> Vec<W> {
     let mut out = vec![];
     let pk = |v: u64, list: &[i32]| {
         let mut w = W::packet(data.pid("play", "clientbound", "CLIENTBOUND_SET_PASSENGERS"));
@@ -42,7 +44,16 @@ pub(crate) fn sync(sent: &mut FastMap<u64, Vec<i32>>, riders: &FastMap<u64, Vec<
             continue;
         }
         if sent.get(v) != Some(list) {
-            out.push(pk(*v, list));
+            let n = seats(*v) as usize;
+            if n == 0 {
+                out.push(pk(*v, list));
+            } else {
+                let old = sent.get(v).map(|x| x.len()).unwrap_or(0);
+                for i in 0..n.min(list.len().max(old)) {
+                    out.push(pk(super::ents::seat_id(*v, i) as u64, list.get(i).map(std::slice::from_ref).unwrap_or(&[])));
+                }
+                out.push(pk(*v, list.get(n..).unwrap_or(&[])));
+            }
             sent.insert(*v, list.clone());
         }
     }
@@ -50,6 +61,9 @@ pub(crate) fn sync(sent: &mut FastMap<u64, Vec<i32>>, riders: &FastMap<u64, Vec<
     for v in gone {
         sent.remove(&v);
         if tracked(v) {
+            for i in 0..seats(v) as usize {
+                out.push(pk(super::ents::seat_id(v, i) as u64, &[]));
+            }
             out.push(pk(v, &[]));
         }
     }
@@ -74,7 +88,8 @@ pub(crate) fn input(s: &mut Session, f: u8) {
     }
 }
 
-/// MOVE_VEHICLE（26.3: PositionAndRotation = 位置 f64×3・yaw f32・pitch f32、地面 bool）
+/// MOVE_VEHICLE（26.3: PositionAndRotation = 位置 f64×3・yaw f32・pitch f32、地面 bool）。
+/// 位置・向きは Java の決め方のまま出来事にし、mod.rs の poll が ents::vehicle_from_java で統合版の決め方に戻す
 pub(crate) fn move_vehicle(s: &mut Session, r: &mut R) -> io::Result<()> {
     let pos = [r.f64()? as f32, r.f64()? as f32, r.f64()? as f32];
     let yaw = r.f32()?;

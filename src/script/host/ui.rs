@@ -69,6 +69,8 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
             with_w(|w| {
                 let Some(cctx) = cmd_ctx(w, &id, dim) else { return r#"[0,"invalid",[]]"#.to_string() };
                 let mut o = commands::Out::default();
+                // karo の commandRun の送り主（Entity.runCommand・Dimension.runCommand。src/script/kevents_text.rs）
+                crate::script::kevents_text::mark("Script");
                 commands::run_line(w, &cctx, &line, &mut o);
                 let err = o.msgs.iter().find(|m| !m.1);
                 if std::env::var_os("KARO_DEBUG").is_some() || (o.success == 0 && std::env::var_os("KARO_SCRIPT_CMDLOG").is_some()) {

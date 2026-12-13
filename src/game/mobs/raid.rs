@@ -340,7 +340,16 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         // 読み込まれた襲撃者を番号で戻す（1 秒に 1 回）
         if now % 20 == 9 {
             for raid in raids.iter_mut() {
-                for x in m.list.values() {
+                for x in m.list.values_mut() {
+                    // can_join_raid: 襲撃の中心から 96 ブロック以内に来た襲撃に属さないモブは、始まった襲撃に加わる（Java の Raider.aiStep の getRaidAt。
+                    // 1 秒に 1 回。バニラの略奪者・ヴィンディケーター・エヴォーカー・ウィッチ・ラヴェジャーと、部品を持つ独自モブ）
+                    if x.raid_id == 0 && x.dead.is_none() && x.dim == 0 && raid.end.is_none() && raid.wave > 0 && can_join(x) {
+                        let (dx, dy, dz) = (x.pos[0] - raid.center[0], x.pos[1] - raid.center[1], x.pos[2] - raid.center[2]);
+                        if dx * dx + dy * dy + dz * dz < 96.0 * 96.0 {
+                            x.raid_id = raid.id;
+                            x.persistent = true;
+                        }
+                    }
                     if x.raid_id == raid.id && x.dead.is_none() && !raid.raiders.contains(&x.rid) {
                         raid.raiders.push(x.rid);
                     }
@@ -794,5 +803,14 @@ fn celebrate(m: &mut Mobs, raid: &Raid, won: bool, shared: &Shared, sessions: &H
     }
     if super::dbg() {
         eprintln!("襲撃: お祝い（{}）花火 {n}", if won { "村人" } else { "襲撃者" });
+    }
+}
+
+/// can_join_raid を持つか（行動パックの部品。バニラは襲撃者 5 種）
+fn can_join(x: &super::Mob) -> bool {
+    let d = x.def();
+    match d.bpx.as_deref() {
+        Some(b) if d.custom.is_some() => b.parts.join_raid.is_some(),
+        _ => matches!(d.id.as_str(), "minecraft:pillager" | "minecraft:vindicator" | "minecraft:evocation_illager" | "minecraft:witch" | "minecraft:ravager"),
     }
 }

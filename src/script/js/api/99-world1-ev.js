@@ -19,15 +19,6 @@
         });
         const emit0 = g.__karo_emit;
         g.__karo_emit = function (name, json) {
-            // server-net の packetSend（tick の終わりにまとめて届く。読むだけで cancel は効かない）
-            if (name === "NetworkBeforeEvents.packetSend") {
-                const sig = NET_BEFORE.packetSend;
-                if (!sig._subs.length) return 0;
-                const a = JSON.parse(json);
-                const ev = new PacketSendBeforeEvent(a.pid, a.size, (a.to ?? []).map(E_));
-                sig._fire(ev, (o) => (!o?.monitoredPacketIds || o.monitoredPacketIds.includes(ev.packetId)) && !(o?.ignoredPacketIds ?? []).includes(ev.packetId));
-                return 0;
-            }
             const r = emit0(name, json);
             const W = world._after;
             // 爆発のあとに、壊れたブロックごとの blockExplode
@@ -56,7 +47,8 @@
         Signal.prototype.subscribe = function (cb, opts) {
             if (this._key === "WorldAfterEvents.blockExplode") N.ev_sub("WorldAfterEvents.explosion");
             if (this._key === "WorldAfterEvents.targetBlockHit") N.ev_sub("WorldAfterEvents.projectileHitBlock");
-            if (this._key === "NetworkBeforeEvents.packetSend") for (const n of W1.R.w1_pk_watch((opts?.monitoredPacketIds ?? []).map(String))) missing(`NetworkBeforeEvents.packetSend（${n}）`);
+            // packetSend は送る直前に before で届く（99-hooks.js）。表に無い名前は PacketId ではないので見張らない
+            if (this._key === "NetworkBeforeEvents.packetSend") W1.R.w1_pk_watch((opts?.monitoredPacketIds ?? []).map(String));
             return sub0.call(this, cb, opts);
         };
     

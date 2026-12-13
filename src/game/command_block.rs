@@ -286,6 +286,11 @@ fn text_object(json: &str) -> Vec<u8> {
     })
 }
 
+/// プレイヤーのコマンドを、ほかのオペレーターへ知らせる Text（commandblockoutput と同じ形。commands.rs の reply）
+pub fn notice_packet(speaker: &str, key: &str, params: &[String]) -> Vec<u8> {
+    text_object(&output_json(speaker, key, params))
+}
+
 /// commandblockoutput の文（BDS と同じ形。末尾に改行が付く）
 fn output_json(speaker: &str, key: &str, params: &[String]) -> String {
     let mut parts = vec![serde_json::json!({"text": "§7§o["}), serde_json::json!({"translate": speaker}), serde_json::json!({"text": ": "})];
@@ -804,6 +809,7 @@ fn exec_one(_c: &BCtx, g: &mut CbWorld, w: &mut W, p: [i32; 3], now: u64) -> boo
         };
         w.depth = 0;
         w.ran = 0;
+        crate::script::kevents_text::mark("CommandBlock");
         commands::run_line(w, &ctx, &before.command, &mut o);
     }
     let took = t0.elapsed();

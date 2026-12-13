@@ -238,7 +238,10 @@ impl Orbs {
                         && o.pos[1] + 0.25 > feet[1]
                         && o.pos[1] < feet[1] + 1.8;
                     if hit && s.body.can_pick_xp() {
-                        s.add_experience(o.value);
+                        let left = mend(s, shared, o.value);
+                        if left > 0 {
+                            s.add_experience(left);
+                        }
                         s.body.xp_picked();
                         gone.push(o.rid);
                     }
@@ -253,4 +256,65 @@ impl Orbs {
         }
         out.flush_broadcasts(sessions);
     }
+}
+
+/// 修繕（mending）: 経験値オーブを拾ったとき、修繕の付いた傷のある物（手・左手・防具）から 1 つを選び、1 点で耐久 2 を直す。
+/// 余った分だけ経験値になる（直した耐久の半分を切り捨てて経験値から引く。BDS 1.26.70.3 で確かめた）。
+fn mend(s: &mut Session, shared: &Shared, value: i32) -> i32 {
+    use super::inventory::Inv;
+    if value <= 0 {
+        return value;
+    }
+    let damaged = |st: &Option<super::items::Stack>| -> bool {
+        st.as_ref().is_some_and(|x| super::enchant::level(x, 26) > 0 && x.nbt.as_ref().and_then(|t| t.int("Damage")).unwrap_or(0) > 0)
+    };
+    // 0 = 手, 1 = 左手, 2.. = 防具
+    let mut cand: Vec<usize> = Vec::new();
+    let held = s.inv.held_slot as usize;
+    if s.inv.main.get(held).is_some_and(|x| damaged(x)) {
+        cand.push(0);
+    }
+    if s.inv.offhand.first().is_some_and(|x| damaged(x)) {
+        cand.push(1);
+    }
+    for (i, a) in s.inv.armor.iter().enumerate() {
+        if damaged(a) {
+            cand.push(2 + i);
+        }
+    }
+    if cand.is_empty() {
+        return value;
+    }
+    let pick = cand[(super::items::Rng::new().f32() * cand.len() as f32) as usize % cand.len()];
+    let slot: &mut Option<super::items::Stack> = match pick {
+        0 => &mut s.inv.main[held],
+        1 => &mut s.inv.offhand[0],
+        n => &mut s.inv.armor[n - 2],
+    };
+    let Some(st) = slot.as_mut() else { return value };
+    let mut tag = st.nbt.clone().unwrap_or_default();
+    let dmg = tag.int("Damage").unwrap_or(0) as i32;
+    let fix = (value * 2).min(dmg);
+    tag.insert("Damage", crate::proto::nbt::Value::Int(dmg - fix));
+    st.nbt = Some(tag);
+    let st = slot.clone();
+    match pick {
+        0 => {
+            s.inv.set(Inv::Main, held, st);
+            s.resend_slot(held);
+        }
+        1 => {
+            s.inv.set(Inv::Offhand, 0, st);
+            let p = super::inventory::inventory_content(super::inventory::window::OFFHAND, &s.inv.offhand, &shared.tables);
+            s.queue(p);
+        }
+        n => {
+            s.inv.set(Inv::Armor, n - 2, st);
+            let p = super::inventory::inventory_content(super::inventory::window::ARMOUR, &s.inv.armor, &shared.tables);
+            s.queue(p);
+        }
+    }
+    // 引く経験値は直した耐久の半分を切り捨て（BDS 1.26.70.3: Damage 1 の剣に 1 点 → 直って経験値も 1 入る。Damage 3 に 1 点 → Damage 1・経験値は入らない。
+    // Damage 100 に 1 点×2 → 96。12/13 tools/use-cmp/mend.py）
+    value - fix / 2
 }

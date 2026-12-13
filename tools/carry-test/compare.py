@@ -67,11 +67,22 @@ def colors(path):
 
 ta, tb = (sys.argv[6], sys.argv[7]) if len(sys.argv) > 7 else ('A', 'B')
 a, b = rd(sys.argv[1], ta), rd(sys.argv[2], tb)
+# アドオンが保存を断った品（karo に品の inventory 部品が無いシュルカー・バンドル。今の karo での本当の動き）
+refused = set()
+for line in open(sys.argv[1], encoding='utf-8', errors='replace'):
+    m = re.search(r'carrytest: ' + ta + r' (\d+) アドオンが断る (.*)$', line)
+    if m:
+        refused.add(int(m.group(1)))
+# karo:carry の上限で運ばない品（mkitems.py の 19 番）
+OVER = {19}
 ma, mb, mode = sys.argv[3], sys.argv[4], sys.argv[5]
 ok = True
 print(f'{ta}（送り元）{len(a)} 品・{tb}（行き先）{len(b)} 品（{mode}）')
 for i in sorted(a):
     na, ida = norm(a[i])
+    if i in refused:
+        print(f'  断る {i} {a[i]["t"]}: アドオンが保存を断る（移動そのものが断られる）')
+        continue
     if i not in b:
         print(f'  NG {i} {a[i]["t"]}: 行き先に無い'); ok = False; continue
     nb, idb = norm(b[i])
@@ -88,7 +99,10 @@ for i in sorted(a):
                 same = False; note += f' 地図 {x}→{y} の中身が違う'
             else:
                 note += f' 地図 {x}→{y} 中身も同じ'
-    if mode == 'on':
+    if mode == 'on' and i in OVER:
+        print(f'  {"NG（運んだ）" if same else "OK（上限で運ばない）"} {i} {a[i]["t"]}')
+        ok = ok and not same
+    elif mode == 'on':
         print(f'  {"OK" if same else "NG"} {i} {a[i]["t"]}{note}')
         if not same:
             ok = False

@@ -4,7 +4,18 @@
 // early は startup を出し終えたとき（か最初の tick）に終わる。中の部品（JS の内部）はもとのクラス・関数を使うので止まらない
     {
         let EARLY = true;
-        const end = () => { EARLY = false; };
+        // early が終わったら、物に付けた見張り（下の guard）を外す（prototype の関数がそのまま見える。BDS と同じ形）。
+        // 見張りは呼ぶたびに rest 引数・prototype をたどる getOwnPropertyDescriptor を作っていて、world.getPlayers などが毎回重かった。
+        // アドオンが上書きした物（値・getter が見張りでなくなった物）は外さない
+        const guards = [];
+        const end = () => {
+            if (!EARLY) return;
+            EARLY = false;
+            for (const [obj, k, fn, get] of guards.splice(0)) {
+                const d = Object.getOwnPropertyDescriptor(obj, k);
+                if (d && (fn ? d.value === fn : d.get === get)) delete obj[k];
+            }
+        };
         const em0 = g.__karo_emit;
         g.__karo_emit = function (name, json) { const r = em0(name, json); if (name === "startup") end(); return r; };
         const tk0 = g.__karo_tick;
@@ -39,17 +50,22 @@
             for (const k of fns) {
                 if (typeof obj[k] !== "function") continue;
                 const own = Object.getOwnPropertyDescriptor(obj, k)?.value;
-                Object.defineProperty(obj, k, { value: function (...a) { if (EARLY) throw rerr(`Native function [${cls}::${k}]`); return (own ?? protoDesc(obj, k)?.value).apply(this, a); }, writable: true, configurable: true });
+                const fn = function (...a) { if (EARLY) throw rerr(`Native function [${cls}::${k}]`); return (own ?? protoDesc(obj, k)?.value).apply(this, a); };
+                Object.defineProperty(obj, k, { value: fn, writable: true, configurable: true });
+                // 物そのものに元から付いていた関数は外すと消えるので、見張りのまま残す
+                if (own === undefined) guards.push([obj, k, fn, undefined]);
             }
             for (const k of getters) {
                 const own = Object.getOwnPropertyDescriptor(obj, k);
                 if (!own && !protoDesc(obj, k)) continue;
                 const cur = () => own ?? protoDesc(obj, k);
+                const get = function () { if (EARLY) throw rerr(`Native property getter [${cls}::${k}]`); const d = cur(); return d?.get ? d.get.call(this) : d?.value; };
                 Object.defineProperty(obj, k, {
-                    get() { if (EARLY) throw rerr(`Native property getter [${cls}::${k}]`); const d = cur(); return d?.get ? d.get.call(this) : d?.value; },
+                    get,
                     set: (own ?? protoDesc(obj, k))?.set ? function (v) { cur()?.set?.call(this, v); } : undefined,
                     configurable: true,
                 });
+                if (!own) guards.push([obj, k, undefined, get]);
             }
         };
         guard(world, "World",

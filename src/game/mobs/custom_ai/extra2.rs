@@ -190,6 +190,10 @@ pub(super) fn move_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize, running: b
             true
         }
         GoalKind::Hide { duration, poi, speed } => {
+            // minecraft:hide（隠れる間の印の部品。behavior.hide はこれがある時だけ動かす＝推測。バニラの村人は両方を持つ）
+            if d.bpx.as_deref().is_none_or(|x| x.parts.hide.is_none()) {
+                return false;
+            }
             let at = m.bpx.as_ref().unwrap().alarm_at;
             if at == 0 || age > at + (*duration * 20.0) as u64 {
                 return false;

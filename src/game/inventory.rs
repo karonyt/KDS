@@ -106,6 +106,12 @@ pub struct StationCtx {
     pub crafted: Vec<(u32, u8)>,
     /// カーソルに掴んだ（true）・カーソルから置いた（false）物。スクリプトの playerCursorItemGrab/Release
     pub cursor: Vec<(bool, Stack)>,
+    /// karo だけのイベント（E: 取引・エンチャント・金床・砥石・作業台・かまど・落とす。script/kevents_work.rs）。購読が無ければ None
+    pub kev: Option<Box<crate::script::kevents_work::ReqCtx>>,
+    // ==== F: 地図（jfx） ここから ====
+    /// 地図を写す人（写せない印の持ち主と比べる・mapCopy のイベント。script/kevents_maps.rs）
+    pub map_who: crate::script::kevents_maps::Who,
+    // ==== F ここまで ====
 }
 
 /// apply の中で場所を書き換える関数の形
@@ -161,6 +167,11 @@ pub fn check_ingredients(t: &Tables, r: &super::items::Recipe, times: u8, consum
         }
     }
     Ok(())
+}
+
+/// 束縛の呪い（27）が付いている（身に着けたらクリエイティブ以外では外せない。死ねば落ちる）
+pub fn bound(st: &Stack) -> bool {
+    super::enchant::level(st, 27) > 0
 }
 
 pub fn inv_of(container: u8) -> Option<Inv> {
@@ -277,6 +288,7 @@ pub enum Action {
     Other(u8),
 }
 
+#[derive(Clone)]
 pub struct Request {
     pub id: i32,
     pub actions: Vec<Action>,
@@ -518,6 +530,10 @@ struct Change {
     stack_id: i32,
     /// 名前（金床で付けた名前。BDS も返事に入れる）
     name: String,
+    /// 耐久の減り（NBT の Damage）。返事の DurabilityCorrection に入れる。クライアントはこの値をその枠の物の減りにする
+    /// （BDS 1.26.70.3 で撮った: 今の Damage そのもの・空になった枠は 0。12/13: いつも 0 を返していて、持ち物の中で動かすたびに
+    /// 道具・防具・エリトラが画面の上だけ新品に見えた。サーバーの値は減ったままで、入り直すと戻る）
+    damage: i32,
 }
 
 pub struct Outcome {
@@ -823,12 +839,13 @@ impl PlayerInventory {
         let setc = move |inv_: &mut PlayerInventory, container: u8, inv: Inv, slot: usize, s: Option<Stack>, changes: &mut Vec<Change>| {
             let count = s.as_ref().map(|s| s.count).unwrap_or(0);
             let name = s.as_ref().and_then(super::enchant::custom_name).unwrap_or_default();
+            let damage = s.as_ref().filter(|s| !s.is_empty()).map(super::enchant::damage).unwrap_or(0).clamp(0, i16::MAX as i32);
             let id = inv_.set_in(inv, slot, s, t);
             // 同じ要求の中で、あとの動きが負の番号（この要求）で指せるように
             inv_.changes.entry(rid).or_default().insert((inv, slot as u8), id);
             let dyn_id = if let Inv::Bundle(d) = inv { Some(d) } else { None };
             changes.retain(|c| !(c.container == container && c.dyn_id == dyn_id && c.slot == slot as u8));
-            changes.push(Change { container, dyn_id, slot: slot as u8, count, stack_id: id, name });
+            changes.push(Change { container, dyn_id, slot: slot as u8, count, stack_id: id, name, damage });
         };
         self.bundle_missing = false;
         for a in &req.actions {
@@ -837,7 +854,25 @@ impl PlayerInventory {
                     let ia = self.verify(src, t)?;
                     let ib = self.verify(dst, t)?;
                     let from = self.get_owned(ia, src.slot as usize, t).ok_or("取る物が無い")?;
+                    if ia == Inv::Armor && ib != Inv::Armor && !creative && bound(&from) {
+                        return Err("束縛の呪いの防具は外せない".into());
+                    }
                     let to = self.get_owned(ib, dst.slot as usize, t);
+                    // karo の before（E）が出来上がりを書き換えた: クライアントの見込みの数・置き先と合わなければ動かさない（残りは handle_at が持ち物へ）
+                    if src.container == cid::CREATED_OUTPUT && st.kev.as_ref().is_some_and(|k| k.rewrote) {
+                        let fits = to.as_ref().is_none_or(|to| to.same_kind(&from) && to.count as u16 + *count as u16 <= t.max_count(to.id) as u16);
+                        if from.count != *count || !fits {
+                            continue;
+                        }
+                    }
+                    // かまど・溶鉱炉・燻製器の出来上がりを取る（karo.beforeEvents.furnaceTake）
+                    if src.container == cid::FURNACE_RESULT && dst.container != cid::FURNACE_RESULT {
+                        if let Some(k) = st.kev.as_deref_mut() {
+                            let mut one = from.clone();
+                            one.count = (*count).min(from.count);
+                            crate::script::kevents_work::furnace_take(k, t, &one)?;
+                        }
+                    }
                     if *count == 0 || from.count < *count {
                         return Err(format!("{} 個は取れない（{} 個ある）", count, from.count));
                     }
@@ -866,6 +901,9 @@ impl PlayerInventory {
                     let ib = self.verify(dst, t)?;
                     let x = self.get_owned(ia, src.slot as usize, t);
                     let y = self.get_owned(ib, dst.slot as usize, t);
+                    if !creative && ((ia == Inv::Armor && x.as_ref().is_some_and(bound)) || (ib == Inv::Armor && y.as_ref().is_some_and(bound))) {
+                        return Err("束縛の呪いの防具は外せない".into());
+                    }
                     if src.container == cid::CURSOR || dst.container == cid::CURSOR {
                         let (c, o) = if src.container == cid::CURSOR { (&x, &y) } else { (&y, &x) };
                         if let Some(c) = c {
@@ -881,12 +919,22 @@ impl PlayerInventory {
                 Action::Drop { count, src, .. } => {
                     let ia = self.verify(src, t)?;
                     let from = self.get_owned(ia, src.slot as usize, t).ok_or("捨てる物が無い")?;
+                    if ia == Inv::Armor && !creative && bound(&from) {
+                        return Err("束縛の呪いの防具は外せない".into());
+                    }
+                    // karo の before（E）が出来上がりを書き換えた: 出来上がりを捨てるなら、見込みの数ではなく全部
+                    let count = &if src.container == cid::CREATED_OUTPUT && st.kev.as_ref().is_some_and(|k| k.rewrote) { from.count } else { *count };
                     if from.count < *count {
                         return Err("捨てる数が多い".into());
                     }
                     let mut d = from.clone();
                     d.count = *count;
                     d.stack_id = 0;
+                    // karo.beforeEvents.playerItemDrop（止めたら要求ごと断る＝持ち物に戻る）
+                    if let Some(k) = st.kev.as_deref_mut() {
+                        let slot = (ia == Inv::Main).then_some(src.slot);
+                        crate::script::kevents_work::drop_req(k, t, &d, slot)?;
+                    }
                     dropped.push(d);
                     let mut rest = from;
                     rest.count -= count;
@@ -940,11 +988,34 @@ impl PlayerInventory {
                     }
                     let mut s = o.sell.clone();
                     s.count = s.count.saturating_mul(times);
+                    // karo.beforeEvents.villagerTrade（止めたら断る・もらう物を書き換えられる）
+                    if let Some(k) = st.kev.as_deref_mut() {
+                        let inputs: Vec<Stack> = std::iter::once(&o.a)
+                            .chain(o.b.iter())
+                            .map(|w| {
+                                let mut x = w.clone();
+                                x.count = x.count.saturating_mul(times);
+                                x
+                            })
+                            .collect();
+                        if let Some(n) = crate::script::kevents_work::trade(k, t, &inputs, &s)? {
+                            s = n;
+                        }
+                    }
                     traded.push(((*recipe - crate::game::mobs::trade::NET_ID_BASE) as usize, times));
                     setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(s), changes);
                 }
                 Action::CraftRecipe { recipe, .. } if st.kind == station::ENCHANTMENT => {
-                    let s = self.enchant_table(t, creative, st, *recipe, changes, &setc)?;
+                    let input = st.kev.as_ref().and_then(|_| self.get(Inv::Ui, ui_slot::ENCHANTING_INPUT).cloned());
+                    let mut s = self.enchant_table(t, creative, st, *recipe, changes, &setc)?;
+                    // karo.beforeEvents.itemEnchant
+                    if st.kev.is_some() {
+                        let (cost, need, ench) = st.enchant.iter().position(|o| o.0 == *recipe).map(|i| (i as i32 + 1, st.enchant[i].1, st.enchant[i].2.clone())).unwrap_or_default();
+                        let k = st.kev.as_deref_mut().unwrap();
+                        if let Some(n) = crate::script::kevents_work::enchant(k, t, input.as_ref(), &s, &ench, cost, need)? {
+                            s = n;
+                        }
+                    }
                     special = true;
                     pending.push(s.clone());
                     setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(s), changes);
@@ -960,7 +1031,49 @@ impl PlayerInventory {
                         return Err("地図製作台を開いていない".into());
                     }
                     let kind = t.recipes[recipe].id.clone();
+                    // ==== F: 地図（jfx） ここから ====
+                    let clone_of = (kind == "cartography_clone").then(|| self.get(Inv::Ui, ui_slot::CARTOGRAPHY_INPUT).and_then(|m| super::maps::uuid_of(m))).flatten();
+                    if let Some(id) = clone_of {
+                        crate::script::kevents_maps::copy_before(&st.map_who, id, "cartography_table", (*times).max(1))?;
+                    }
+                    // ==== F ここまで ====
                     let out = self.cartography(t, &kind, (*times).max(1), changes, &setc)?;
+                    // ==== F: 地図（jfx） ここから ====
+                    if let Some(id) = clone_of {
+                        crate::script::kevents_maps::copied(&st.map_who, id, "cartography_table", out.count);
+                    }
+                    // ==== F ここまで ====
+                    special = true;
+                    pending.push(out.clone());
+                    setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(out), changes);
+                }
+                Action::CraftOptional { recipe, filter } if st.kind == station::CARTOGRAPHY => {
+                    // 地図製作台の名前の欄（統合版は製図台でも名前を付けられる。経験値は使わない）。
+                    // 材料もあれば、その multi（写す・広げる・固定・位置）を作ってから名前を付ける
+                    let name = req.filters.get(*filter as usize).cloned().unwrap_or_default();
+                    let kind = t.recipes.get(recipe).map(|r| r.id.clone()).filter(|k| k.starts_with("cartography_"));
+                    let has_add = self.get(Inv::Ui, ui_slot::CARTOGRAPHY_ADDITIONAL).is_some_and(|s| s.count > 0);
+                    let mut out = if let (Some(kind), true) = (kind, has_add) {
+                        let clone_of = (kind == "cartography_clone").then(|| self.get(Inv::Ui, ui_slot::CARTOGRAPHY_INPUT).and_then(|m| super::maps::uuid_of(m))).flatten();
+                        if let Some(id) = clone_of {
+                            crate::script::kevents_maps::copy_before(&st.map_who, id, "cartography_table", 1)?;
+                        }
+                        let out = self.cartography(t, &kind, 1, changes, &setc)?;
+                        if let Some(id) = clone_of {
+                            crate::script::kevents_maps::copied(&st.map_who, id, "cartography_table", out.count);
+                        }
+                        out
+                    } else {
+                        let input = self.get(Inv::Ui, ui_slot::CARTOGRAPHY_INPUT).cloned().ok_or("地図が無い")?;
+                        if !matches!(t.name(input.id), "minecraft:filled_map" | "minecraft:empty_map") {
+                            return Err("地図ではない".into());
+                        }
+                        setc(self, cid::CARTOGRAPHY_INPUT, Inv::Ui, ui_slot::CARTOGRAPHY_INPUT, None, changes);
+                        let mut out = input;
+                        out.stack_id = 0;
+                        out
+                    };
+                    super::enchant::set_name(&mut out, &name);
                     special = true;
                     pending.push(out.clone());
                     setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(out), changes);
@@ -972,7 +1085,13 @@ impl PlayerInventory {
                     let name = req.filters.get(*filter as usize).map(|x| x.as_str());
                     let input = self.get(Inv::Ui, ui_slot::ANVIL_INPUT).cloned().ok_or("金床に物が無い")?;
                     let material = self.get(Inv::Ui, ui_slot::ANVIL_MATERIAL).cloned();
-                    let (out, cost, used) = super::enchant::anvil(t, &input, material.as_ref(), name, creative)?;
+                    let (mut out, cost, used) = super::enchant::anvil(t, &input, material.as_ref(), name, creative)?;
+                    // karo.beforeEvents.anvilUse（結果・名前を書き換えられる）
+                    if let Some(k) = st.kev.as_deref_mut() {
+                        if let Some(n) = crate::script::kevents_work::anvil(k, t, &input, material.as_ref(), &out, name, cost)? {
+                            out = n;
+                        }
+                    }
                     if !creative && st.level < cost {
                         return Err(format!("レベルが足りない（{cost} 要る）"));
                     }
@@ -998,7 +1117,13 @@ impl PlayerInventory {
                     }
                     let a = self.get(Inv::Ui, ui_slot::GRINDSTONE_INPUT).cloned();
                     let b = self.get(Inv::Ui, ui_slot::GRINDSTONE_ADDITIONAL).cloned();
-                    let (out, xp) = super::enchant::grindstone(t, a.as_ref(), b.as_ref(), &mut super::items::Rng::new())?;
+                    let (mut out, mut xp) = super::enchant::grindstone(t, a.as_ref(), b.as_ref(), &mut super::items::Rng::new())?;
+                    // karo.beforeEvents.grindstoneUse（結果・経験値を書き換えられる）
+                    if let Some(k) = st.kev.as_deref_mut() {
+                        if let Some(n) = crate::script::kevents_work::grindstone(k, t, a.as_ref(), b.as_ref(), &out, &mut xp)? {
+                            out = n;
+                        }
+                    }
                     st.xp_out += xp;
                     special = true;
                     setc(self, cid::GRINDSTONE_INPUT, Inv::Ui, ui_slot::GRINDSTONE_INPUT, None, changes);
@@ -1008,7 +1133,7 @@ impl PlayerInventory {
                 }
                 Action::CraftRecipe { recipe, .. } if t.recipes.get(recipe).is_some_and(|r| r.id == "crafting_multi") => {
                     // 作業台の特別なレシピ（盾に旗の模様・旗の模様を写す）。材料はここで減らす
-                    let out = self.crafting_multi(t, changes, &setc)?;
+                    let out = self.crafting_multi(t, changes, &setc, &st.map_who)?;
                     special = true;
                     pending.push(out.clone());
                     setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(out), changes);
@@ -1033,6 +1158,17 @@ impl PlayerInventory {
                         let mut s = o.clone();
                         s.count = s.count.saturating_mul(times);
                         pending.push(s);
+                    }
+                    // シュルカーボックス・バンドルの染め直し（BDS の user_data_shapeless）: 中身を引き継ぐ
+                    if pending.len() == 1 && t.user_data_recipes.contains(recipe) {
+                        let grid: Vec<super::craft_special::Cell> = (28..=40).filter_map(|i| self.get(Inv::Ui, i).cloned().filter(|s| s.count > 0).map(|s| super::craft_special::bedrock_cell(i, s))).collect();
+                        super::craft_special::carry_user_data(t, &grid, &mut pending[0]);
+                    }
+                    // karo.beforeEvents.playerCraft（出来上がりが 1 つのレシピ。止めたら断る・書き換えられる）
+                    if let (Some(k), 1) = (st.kev.as_deref_mut(), pending.len()) {
+                        if let Some(n) = crate::script::kevents_work::craft(k, t, &r.id, &pending[0])? {
+                            pending[0] = n;
+                        }
                     }
                     if pending.len() == 1 {
                         let s = pending.remove(0);
@@ -1259,49 +1395,31 @@ impl PlayerInventory {
     /// 作業台の特別なレシピ（BDS の multi。どの UUID がどれかは確かめていないので、並べた物で決める）
     /// - 盾 + 旗 → 旗の色（Base）と模様（Patterns）の付いた盾（模様の付いた盾には付けない）
     /// - 模様のある旗 + 同じ色の無地の旗 → 模様を写した旗（元の旗は残す）
-    fn crafting_multi(&mut self, t: &Tables, changes: &mut Vec<Change>, setc: &SetC<'_>) -> std::result::Result<Stack, String> {
-        // 作業台の場所（2×2 は 28〜31、3×3 は 32〜40）
-        let grid: Vec<(usize, Stack)> = (28..=40).filter_map(|i| self.get(Inv::Ui, i).cloned().map(|s| (i, s))).collect();
-        let pats = |s: &Stack| match s.nbt.as_ref().and_then(|n| n.get("Patterns")) {
-            Some(Value::List(_, l)) if !l.is_empty() => Some(l.clone()),
-            _ => None,
-        };
-        let names: Vec<&str> = grid.iter().map(|(_, s)| t.name(s.id)).collect();
-        let take_one = |inv: &mut PlayerInventory, slot: usize, s: &Stack, changes: &mut Vec<Change>| {
-            let mut r = s.clone();
-            r.count -= 1;
-            setc(inv, cid::CRAFTING_INPUT, Inv::Ui, slot, Some(r), changes);
-        };
-        if grid.len() == 2 && names.contains(&"minecraft:shield") && names.contains(&"minecraft:banner") {
-            let (si, shield) = grid.iter().find(|(_, s)| t.name(s.id) == "minecraft:shield").cloned().unwrap();
-            let (bi, banner) = grid.iter().find(|(_, s)| t.name(s.id) == "minecraft:banner").cloned().unwrap();
-            if shield.nbt.as_ref().is_some_and(|n| n.get("Base").is_some()) {
-                return Err("模様の付いた盾".into());
+    fn crafting_multi(&mut self, t: &Tables, changes: &mut Vec<Change>, setc: &SetC<'_>, who: &crate::script::kevents_maps::Who) -> std::result::Result<Stack, String> {
+        // 作業台の場所（2×2 は 28〜31、3×3 は 32〜40）。中身の決まりは craft_special.rs（Java と同じ）
+        let grid: Vec<super::craft_special::Cell> = (28..=40).filter_map(|i| self.get(Inv::Ui, i).cloned().filter(|s| s.count > 0).map(|s| super::craft_special::bedrock_cell(i, s))).collect();
+        let sp = super::craft_special::find(t, &grid)?;
+        // ==== F: 地図（jfx） ここから ====
+        if let (Some(id), "map_clone") = (sp.map, sp.kind) {
+            crate::script::kevents_maps::copy_before(who, id, "crafting_table", sp.out.count)?;
+        }
+        // ==== F ここまで ====
+        if sp.out.count > t.max_count(sp.out.id) {
+            return Err("重ねられる数を越える".into());
+        }
+        for c in &grid {
+            if !sp.keep.contains(&c.slot) {
+                let mut r = c.st.clone();
+                r.count -= 1;
+                setc(self, cid::CRAFTING_INPUT, Inv::Ui, c.slot, Some(r), changes);
             }
-            let mut out = shield.clone();
-            out.count = 1;
-            out.stack_id = 0;
-            let mut tag = out.nbt.clone().unwrap_or_default();
-            tag.insert("Base", Value::Int(banner.meta as i32));
-            tag.insert("Patterns", Value::List(10, pats(&banner).unwrap_or_default()));
-            out.nbt = Some(tag);
-            take_one(self, si, &shield, changes);
-            take_one(self, bi, &banner, changes);
-            return Ok(out);
         }
-        if grid.len() == 2 && names.iter().all(|n| *n == "minecraft:banner") && grid[0].1.meta == grid[1].1.meta {
-            let (src, dst) = match (pats(&grid[0].1), pats(&grid[1].1)) {
-                (Some(_), None) => (&grid[0], &grid[1]),
-                (None, Some(_)) => (&grid[1], &grid[0]),
-                _ => return Err("模様のある旗と無地の旗を並べる".into()),
-            };
-            let mut out = src.1.clone();
-            out.count = 1;
-            out.stack_id = 0;
-            take_one(self, dst.0, &dst.1, changes);
-            return Ok(out);
+        // ==== F: 地図（jfx） ここから ====
+        if let (Some(id), "map_clone") = (sp.map, sp.kind) {
+            crate::script::kevents_maps::copied(who, id, "crafting_table", sp.out.count);
         }
-        Err("作業台の特別なレシピに合わない".into())
+        // ==== F ここまで ====
+        Ok(sp.out)
     }
 
     /// 機織り機: 旗に模様を 1 つ足す（tag.Patterns: Color・Pattern。色は 15 − 羊毛の色の番号）
@@ -1385,6 +1503,19 @@ impl PlayerInventory {
                 match self.apply(req, t, creative, &mut changes, &mut dropped, st, trade, &mut traded) {
                     Ok(()) => {
                         traded_all.extend(traded);
+                        // karo のイベント（E）: after を出す。書き換えた出来上がりの残りは持ち物へ（入らなければ足もと）
+                        if let Some(k) = st.kev.as_deref_mut() {
+                            if k.rewrote {
+                                if let Some(left) = self.ui[CRAFT_RESULT].take().filter(|x| !x.is_empty()) {
+                                    let mut left = left;
+                                    left.stack_id = 0;
+                                    if let (Some(rest), _) = self.add(left, t) {
+                                        dropped.push(rest);
+                                    }
+                                }
+                            }
+                            k.commit();
+                        }
                         // 前の要求の番号を覚える（新しい 64 件まで。中身は apply の中で入れた）
                         self.change_order.push(req.id);
                         if self.change_order.len() > 64 {
@@ -1424,12 +1555,15 @@ impl PlayerInventory {
                                     if c.stack_id > 0 {
                                         w.vari32(c.stack_id);
                                     }
-                                    w.string(&c.name).bool(false).vari32(0);
+                                    w.string(&c.name).bool(false).vari32(c.damage);
                                 }
                             }
                         }
                     }
                     Err(e) => {
+                        if let Some(k) = st.kev.as_deref_mut() {
+                            k.discard();
+                        }
                         eprintln!("持ち物: 要求 {} を断った: {e}（{:?}）", req.id, req.actions);
                         // 番号がずれたまま続けると、何をしても戻される。持ち物を丸ごと送り直してそろえる
                         self.rejected = true;
@@ -1485,6 +1619,10 @@ pub fn stack_from_nbt(c: &Compound, t: &Tables) -> Option<(u8, Stack)> {
         count: c.int("Count").unwrap_or(1).clamp(1, 255) as u8,
         block_rid,
         nbt: c.compound("tag").cloned().and_then(|mut n| {
+            // BDS の品の動的プロパティ（DynamicProperties）を karo_dp へ（item_dp.rs。12/13 Earth でバックパックの中身などが空に見えた）
+            if super::item_dp::adopt(&mut n) && n.0.is_empty() {
+                return None;
+            }
             // バンドルの中身を中の形へ（bundle.rs）
             if n.get(super::bundle::CONTENT).is_some() || n.get(super::bundle::ID).is_some() {
                 super::bundle::tag_from_save(&mut n, t);

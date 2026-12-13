@@ -68,7 +68,8 @@ pub fn strike(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sess
             let below = [b[0], b[1] - 1, b[2]];
             let here = w.block_at(b, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
             let under = w.block_at(below, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-            if here == shared.air && under != shared.air && w.set_block(b, fire, &shared.blocks, shared.air, shared.fallback_block) {
+            // karo.blockChange（Fire。雷の火。source なし）
+            if here == shared.air && under != shared.air && crate::script::kevents_blocks::guard(shared, crate::game::dim::current(), b, fire, crate::script::kevents_blocks::FIRE, &|| serde_json::Value::Null, || w.set_block(b, fire, &shared.blocks, shared.air, shared.fallback_block)) == Some(true) {
                 out.broadcast(sessions, &pk::update_block(b, fire), None);
             }
         }

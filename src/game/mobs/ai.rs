@@ -206,9 +206,16 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
             }
             // クモは nearest_attackable_target の attack_interval 5（秒）: 2 tick ごとの考えで 1/100 の見込み → 10 tick に 1 回なら 1/20（平均 10 秒）。
             // 12/8 BDS で 5 マス先に 8 回出して、最初の一撃は 1.8〜9.9 秒・3 回は 14 秒たっても来なかった（推定の平均 12 秒）。殴られて怒ったときは待たない
-            if m.ai.target.is_none() && hostile_now && !d.retaliate && (c.tick + m.rid) % 10 == 0 && !(d.brain == Brain::Spider && m.ai.angry_until <= m.age && c.rng.next() % 20 != 0) {
+            // 出てから 6 tick は狙わない（BDS 1.26.70.3: ゾンビ・ハスクは出て 0.3 秒で歩き出す。8 回とも同じ。12/13 測った）
+            let first_scan = d.brain == Brain::Melee && m.age == 6;
+            if m.ai.target.is_none() && hostile_now && !d.retaliate && (first_scan || (m.age > 6 && (c.tick + m.rid) % 10 == 0)) && !(d.brain == Brain::Spider && m.ai.angry_until <= m.age && c.rng.next() % 20 != 0) {
                 if let Some(p) = find_player(m, c, reach(d), d.must_see) {
                     m.ai.target = Some(p.id);
+                    // 狙ってすぐは殴らない（BDS 1.26.70.3: 出てすぐ届く所に人がいても、ゾンビ・ハスクは 0.3 秒で狙い 0.9〜1.05 秒で初めて殴る。
+                    // ウィザースケルトンは 0.9〜1.15 秒。12/13 測った。12/13 までは狙った tick に殴っていた）
+                    if d.brain == Brain::Melee {
+                        m.ai.attack_cd = m.ai.attack_cd.max(14);
+                    }
                 }
             }
             match (target, hostile_now) {
@@ -710,10 +717,14 @@ pub(super) fn frostbite_ranged_rid(rid: u64) -> bool {
 pub(super) fn chase_and_hit(m: &mut Mob, c: &mut Ctx, p: &PlayerView) {
     let d = m.def();
     m.ai.look_at = Some(p.eye);
-    let reach = d.width / 2.0 + 0.3 + 1.0;
+    // melee_box_attack の届く範囲: 自分の箱を横に 0.8（horizontal_reach の既定）広げて、相手（人の幅 0.6）の箱と重なるか。
+    // 丸ではなく四角（x と z を別々に比べる）。BDS 1.26.70.3 で鈍化 255 のモブを置いて測った（12/13）:
+    // アイアンゴーレム（幅 1.4）は正面 1.80 で当たり 1.82 で当たらない・斜め 1.7/1.7（2.4）で当たる、ゾグリン（幅 1.4・高さ 1.4）も 1.80/1.85、
+    // ウィザースケルトン（0.72）は 1.45/1.5、ゾンビ（0.6）は 1.35/1.42。12/13 までは丸く 幅/2 + 1.3 で、ゴーレムは 2.0 まで届いていた
+    let reach = d.width / 2.0 + 0.8 + 0.3;
     let h = hdist2(m.pos, p.feet).sqrt();
     let vy = p.feet[1] - m.pos[1];
-    if h <= reach && vy > -1.5 && vy < d.height.max(1.5) {
+    if (p.feet[0] - m.pos[0]).abs() <= reach && (p.feet[2] - m.pos[2]).abs() <= reach && vy > -1.5 && vy < d.height.max(1.5) {
         if m.ai.attack_cd == 0 && d.attack > 0.0 {
             m.ai.attack_cd = d.melee_cd;
             c.actions.push(Action::Melee { mob: m.rid, target: p.id, dmg: d.attack });
@@ -871,7 +882,8 @@ pub(super) fn go_to(m: &mut Mob, c: &mut Ctx, to: [f32; 3], speed: f32) {
         let nav = d.bpx.as_deref().and_then(|x| x.navx);
         let doors = m.vl.is_some() || nav.is_some_and(|n| n.can_open_doors) || d.bpx.as_deref().is_some_and(|x| x.door_goals().0.is_some() || x.open_door == Some(true)) || (chasing || m.ai.x.prey.is_some()) && super::door_break::can_break(m, c.sh).is_some();
         let opts = nav.map(|n| path::Opts::of(&n, c.sky >= 12 && n.avoid_sun));
-        let nodes = path::with_opts(opts, || path::with_doors(doors, || path::find_nodes(c.t, c.sh, start, goal_b, d.height.ceil().clamp(1.0, 3.0) as i32, avoid, max_nodes)));
+        let pref = d.bpx.as_deref().and_then(|x| x.parts.pref_path.as_ref());
+        let nodes = path::with_pref(pref, || path::with_opts(opts, || path::with_doors(doors, || path::find_nodes(c.t, c.sh, start, goal_b, d.height.ceil().clamp(1.0, 3.0) as i32, avoid, max_nodes))));
         m.ai.path = nodes.iter().map(|n| n.p).collect();
         m.ai.path_nocut = nodes.iter().map(|n| n.nocut).collect();
         m.ai.path_goal = Some(goal_b);

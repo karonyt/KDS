@@ -387,6 +387,10 @@ pub(crate) fn refresh(st: &mut State, s: &mut Session, shared: &Shared, data: &J
         let rejected = s.inv.rejected;
         s.inv.set(Inv::Ui, crate::game::inventory::CRAFT_RESULT, None);
         let mut ctx = StationCtx { kind, level: 10000, enchant: s.enchant_offer.clone(), ..Default::default() };
+        // ==== F: 地図（jfx） ここから ====
+        // 写せない地図は見本も出さない（イベントは出さない）
+        ctx.map_who = crate::script::kevents_maps::Who { preview: true, ..crate::script::kevents_maps::who(s, shared) };
+        // ==== F ここまで ====
         let rid = next_rid();
         let _ = s.inv.handle_at(&[request(acts, filters, rid)], &shared.tables, true, &mut ctx, s.trading.as_ref());
         st.out = s.inv.last_created.take().filter(|x| x.count > 0);

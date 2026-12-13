@@ -151,6 +151,10 @@ pub(crate) fn unlink(x: &mut super::mobs::Mob, out: &mut super::players::Outbox)
 
 fn summon_at(w: &mut W, ty: &str, pos: [f32; 3], ev: Option<&str>, name: Option<String>) -> Option<u64> {
     let def = super::mobs::tables().find(ty)?;
+    // karo の entitySpawn（before。script/kevents_dmg.rs）
+    if crate::script::kevents_dmg::spawn_before(def, pos, crate::game::dim::current(), "Command") {
+        return None;
+    }
     Some(super::mobs::summon_ex(w.ents, w.shared, def, pos, 0.0, name, ev))
 }
 

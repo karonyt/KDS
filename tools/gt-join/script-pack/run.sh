@@ -14,6 +14,7 @@ if [ "$WORLD" != keep ]; then
     ev) printf '[{"pack_id":"d18f166d-8e83-407c-a3f3-e47ad49bb679","version":[1,0,0]}]\n' > $W/world_behavior_packs.json;;
     ab) printf '[{"pack_id":"6958b3ee-bc99-4dc7-99b4-6cd93719aa15","version":[1,0,0]}]\n' > $W/world_behavior_packs.json;;
     w1) printf '[{"pack_id":"b3606399-7686-4e89-ab7f-487c8c034dcd","version":[1,0,0]}]\n' > $W/world_behavior_packs.json;;
+    pack:*) printf '[{"pack_id":"%s","version":[1,0,0]}]\n' "${WORLD#pack:}" > $W/world_behavior_packs.json;;
     earth) cp /srv/bulk/work/earth-bp/world_behavior_packs.json $W/world_behavior_packs.json;;
   esac
 fi

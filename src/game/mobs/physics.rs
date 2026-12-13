@@ -147,6 +147,11 @@ impl Terrain {
     }
 }
 
+thread_local! {
+    /// 今動かしているモブの段差（variable_max_auto_step。既定 0.6。mod.rs が move_box の前に入れる）
+    pub static STEP: std::cell::Cell<f32> = const { std::cell::Cell::new(0.6) };
+}
+
 /// 体の箱（足元の中心 pos・幅 w・高さ h）。
 pub fn aabb(pos: [f32; 3], w: f32, h: f32) -> [f32; 6] {
     let r = w / 2.0;
@@ -156,7 +161,7 @@ pub fn aabb(pos: [f32; 3], w: f32, h: f32) -> [f32; 6] {
 /// 体の箱のまわりのブロックの箱を集める（世界の座標）。
 fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], out: &mut Vec<[f32; 6]>) {
     out.clear();
-    let lo = [b[0].min(b[0] + d[0]) - 0.01, b[1].min(b[1] + d[1]) - 0.6, b[2].min(b[2] + d[2]) - 0.01];
+    let lo = [b[0].min(b[0] + d[0]) - 0.01, b[1].min(b[1] + d[1]) - STEP.with(|c| c.get()).max(0.6), b[2].min(b[2] + d[2]) - 0.01];
     let hi = [b[3].max(b[3] + d[0]) + 0.01, b[4].max(b[4] + d[1]) + 0.01, b[5].max(b[5] + d[2]) + 0.01];
     for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
         for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
@@ -227,8 +232,8 @@ pub fn move_box(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, d: 
     let (mut b, mut got) = try_move(b0, d, buf);
     let hit_h = (got[0] - d[0]).abs() > 1e-4 || (got[2] - d[2]).abs() > 1e-4;
     if hit_h && was_on_ground {
-        // 段差: 0.6 上げてから横、そのあと下ろす
-        let up = clip(1, &b0, buf, 0.6);
+        // 段差: 0.6（variable_max_auto_step なら STEP）上げてから横、そのあと下ろす
+        let up = clip(1, &b0, buf, STEP.with(|c| c.get()));
         let mut s = b0;
         shift(&mut s, 1, up);
         let dx = clip(0, &s, buf, d[0]);

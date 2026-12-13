@@ -1248,8 +1248,26 @@ pub fn set_player_game_type(mode: i32) -> Vec<u8> {
 }
 
 /// Interact の action（6 = 持ち物を開く）
-pub fn read_interact(r: &mut Reader) -> Result<u8> {
-    r.u8()
+/// Interact（action と相手の runtime id。4 = カーソルを合わせた（MouseOverEntity）は相手の番号を見る）
+pub fn read_interact(r: &mut Reader) -> Result<(u8, u64)> {
+    let a = r.u8()?;
+    let t = r.varu64().unwrap_or(0);
+    Ok((a, t))
+}
+
+/// 自分の SetActorData: 触るボタンの文字（100 InteractText）と 141（BDS 1.26.70.3: 触れる相手に合わせると 0、外れると 2。u8）。
+/// クライアントはこの文字が空だと相手に「触る」（InventoryTransaction の ItemUseOnEntity Interact）を送らない
+pub fn set_interact_text(runtime_id: u64, tick: u64, text: &str) -> Vec<u8> {
+    packet(id5::SET_ACTOR_DATA, |w| {
+        w.varu64(runtime_id);
+        w.varu32(2);
+        w.varu32(100).varu32(4).u8(4);
+        w.string(text);
+        w.varu32(141).varu32(0).u8(0);
+        w.u8(if text.is_empty() { 2 } else { 0 });
+        w.varu32(0).varu32(0); // entity properties
+        w.varu64(tick);
+    })
 }
 
 pub fn container_open(window: u8, ty: u8, pos: [i32; 3], unique_id: i64) -> Vec<u8> {

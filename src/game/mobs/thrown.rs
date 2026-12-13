@@ -501,8 +501,8 @@ pub(super) fn entry(pos: [f32; 3], vel: [f32; 3], b: [i32; 3], bx: [f32; 6], k: 
 enum HitWhat {
     Player(ConnId),
     Mob(u64),
-    /// 当たった面の向き（外向き）
-    Block([f32; 3]),
+    /// 当たった面の向き（外向き）と、当たったブロックの位置
+    Block([f32; 3], [i32; 3]),
 }
 
 /// 箱の面のうち、点 q がいちばん近い面の外向きの向き。
@@ -669,7 +669,7 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                         // 鐘に当たると鳴る
                         let rid = terrain.block(shared, b);
                         super::bell::projectile_hit(sessions, shared, out, t.dim, b, rid, t.vel);
-                        hit = Some((q, HitWhat::Block(face_of(q, b, *bx))));
+                        hit = Some((q, HitWhat::Block(face_of(q, b, *bx), b)));
                         break 'walk;
                     }
                 }
@@ -701,6 +701,9 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
     }
     for (rid, p, what) in landed {
         let Some(t) = m.thrown.remove(&rid) else { continue };
+        let _dim = crate::game::dim::enter(t.dim);
+        // karo の projectileHit（before。取消すると何も起きずに消える）と、正式の projectileHitEntity・projectileHitBlock（after）
+        let cancel = script_hit(m, shared, sessions, &t, p, &what);
         crate::script::events::proj_gone(rid, t.kind.entity());
         if t.age == 1 {
             // 出た tick に当たった: 当たった粒・音はいま、RemoveActor は次の tick（BDS 1.26.70.3: 1 ブロック先の村人に雪玉 → 粒は出た tick、
@@ -709,7 +712,9 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
         } else {
             send_to(out, &t.viewers, &pk::remove_actor(rid as i64));
         }
-        let _dim = crate::game::dim::enter(t.dim);
+        if cancel {
+            continue;
+        }
         land(m, ents, shared, sessions, out, rng, &t, p, what);
     }
     for rid in gone {
@@ -718,6 +723,38 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
             crate::script::events::proj_gone(rid, t.kind.entity());
         }
     }
+}
+
+/// 投げ物が当たる所のスクリプト: karo の projectileHit（before。取消なら true）と、正式の projectileHitEntity・projectileHitBlock（after）。
+/// 購読が無ければ何も作らない
+fn script_hit(m: &Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, t: &Thrown, p: [f32; 3], what: &HitWhat) -> bool {
+    use crate::script::events::{self as se, k};
+    let karo = crate::script::kevents_dmg::wants_projectile();
+    let official = se::wants_any(&[k::PROJ_ENT, k::PROJ_BLOCK]);
+    if !karo && !official {
+        return false;
+    }
+    let proj = serde_json::json!({ "id": t.rid.to_string(), "p": 0, "t": t.kind.entity(), "l": p, "d": t.dim });
+    let src = match sessions.get(&t.owner) {
+        Some(s) => se::pdesc(s),
+        None => m.list.get(&t.owner_rid).map(se::mdesc).unwrap_or(serde_json::Value::Null),
+    };
+    let ent = match what {
+        HitWhat::Player(id) => sessions.get(id).map(se::pdesc),
+        HitWhat::Mob(r) => m.list.get(r).map(se::mdesc),
+        HitWhat::Block(..) => None,
+    };
+    let blk = match what {
+        HitWhat::Block(_, b) => Some((se::bdesc_at(shared, *b), super::arrows::hit_face(t.vel))),
+        _ => None,
+    };
+    if karo && crate::script::kevents_dmg::projectile_before(proj.clone(), src.clone(), t.dim, p, t.vel, ent.clone(), blk.clone()) {
+        return true;
+    }
+    if official {
+        se::projectile_hit(proj, src, t.dim, p, t.vel, ent, blk);
+    }
+    false
 }
 
 /// LevelEvent 2009 の data: iconcrack（14）＋ 物の番号 << 16
@@ -771,12 +808,12 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                         mb.hurt(1.0, &Hit { player: by, fire: false, from: Some([mb.pos[0] - t.vel[0], mb.pos[1], mb.pos[2] - t.vel[2]]), kb: 0.0, cause: "wind_charge" }, out);
                     }
                 }
-                HitWhat::Block(_) => {}
+                HitWhat::Block(..) => {}
             }
             let (power, kb) = if breeze { (3.0, 0.6) } else { (1.2, 1.22) };
             // ブロックに当たったときは、当たった面から 0.25 離れた所で破裂
             // （BDS 1.26.70.3: 床なら 0.25 上・z 6.0 の壁の正面なら 5.75。12/10 までは壁でも 0.25 上にしていた。天井は測っていない）
-            let c = if let HitWhat::Block(n) = what { [p[0] + n[0] * 0.25, p[1] + n[1] * 0.25, p[2] + n[2] * 0.25] } else { p };
+            let c = if let HitWhat::Block(n, _) = what { [p[0] + n[0] * 0.25, p[1] + n[1] * 0.25, p[2] + n[2] * 0.25] } else { p };
             wind_burst(m, shared, sessions, out, c, t.dim, power, kb, breeze.then_some(t.owner_rid));
         }
         Kind::Snowball | Kind::IceBall | Kind::Egg(_) => {
@@ -805,7 +842,7 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                         }
                     }
                 }
-                HitWhat::Block(_) => {}
+                HitWhat::Block(..) => {}
             }
             if matches!(t.kind, Kind::Egg(_)) && rng.range(0, 7) == 0 {
                 if let Some(def) = tables().find("minecraft:chicken") {
@@ -830,13 +867,16 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                 }
             }
             if let Some(s) = sessions.get_mut(&t.owner) {
-                if !s.dead {
-                    // 行き先は、ブロックに当たる前の tick にパールがいた所（BDS 1.26.70.3。壁や床にめり込まない）。
-                    // 粒 2013 は当たった所・音の出来事 1032 は元いた所と行き先の目の高さ
-                    // モブに当たったときも同じ（1 tick 1.5 ブロックなので、5.65 で当たると行き先は 4.5）
-                    let to = if t.age > 1 { t.pos } else { p };
+                // karo の playerWarp（before で取消・行き先の書き換え、after。script/kevents_dmg.rs）
+                // 行き先は、ブロックに当たる前の tick にパールがいた所（BDS 1.26.70.3。壁や床にめり込まない）。
+                // 粒 2013 は当たった所・音の出来事 1032 は元いた所と行き先の目の高さ
+                // モブに当たったときも同じ（1 tick 1.5 ブロックなので、5.65 で当たると行き先は 4.5）
+                let mut to = if t.age > 1 { t.pos } else { p };
+                if !s.dead && !crate::script::kevents_dmg::warp_before(s, &mut to, "EnderPearl") {
                     let old = s.position;
+                    let from = [old[0], old[1] - 1.62, old[2]];
                     s.teleport([to[0], to[1] + 1.62, to[2]]);
+                    crate::script::kevents_dmg::warped(s, from, to, "EnderPearl");
                     if matches!(s.game_mode, 0 | 2) {
                         survival::hurt(s, shared, 5.0, survival::Source { key: "death.attack.fall", armour: false, resistance: true, fire: false, attacker: None });
                     }

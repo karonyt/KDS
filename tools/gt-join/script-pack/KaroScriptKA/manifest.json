@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptKA",
+    "description": "karo-server の karo だけのイベント A（ブロックの変化 blockChange）の試験用（gt-join kevblocks）",
+    "uuid": "010e01a6-dda2-4c96-85b4-97eb8db40136",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "7aa7aa2a-5428-489c-acaa-78603d737082", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

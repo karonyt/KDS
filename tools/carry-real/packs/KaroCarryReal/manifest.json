@@ -1,0 +1,6 @@
+{
+  "format_version": 2,
+  "header": { "name": "KaroCarryReal", "description": "試験だけ: 本物の MakeCountry の鯖移動で NBT 付きの品を運ぶ（本番に入れない）", "uuid": "6a1e3c2d-7b44-4f0a-8d61-2c9e5f7a3b01", "version": [1, 0, 0], "min_engine_version": [1, 21, 0] },
+  "modules": [ { "type": "script", "language": "javascript", "entry": "scripts/main.js", "uuid": "6a1e3c2d-7b44-4f0a-8d61-2c9e5f7a3b02", "version": [1, 0, 0] } ],
+  "dependencies": [ { "module_name": "@minecraft/server", "version": "beta" }, { "module_name": "@minecraft/server-net", "version": "beta" } ]
+}

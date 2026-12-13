@@ -526,7 +526,11 @@ impl Addons {
                     None => Some(own),
                 };
                 let h = crate::data::network_block_hash(&b.name, &st);
-                t.blocks.insert(h, b.props(&st, drop));
+                let mut p = b.props(&st, drop);
+                // タグ minecraft:is_<道具>_item_destructible: その道具が効く（道具の段の速さ・効率。クライアントもその速さで掘る）。
+                // 12/13 Earth: 効かないことにしていたので、ツルハシで掘るとクライアントが 2〜12 倍早く壊し終わり、「速すぎる破壊」で断って壊せなかった
+                p.effective = tool_kinds(&b.x.tags);
+                t.blocks.insert(h, p);
                 let c = b.custom_for(&st);
                 if !c.0.is_empty() {
                     self.block_custom.lock().unwrap().insert(h, c);
@@ -739,5 +743,21 @@ mod tests {
             "MEM 読む前 {r0}kB・読んだ後 {r1}kB・アイテム表をバイト列にした後 {r2}kB（{}kB）・BlockProperties を捨てた後 {r3}kB・全部捨てた後 {r4}kB",
             reg.len() / 1024
         );
+    }
+}
+
+/// 独自ブロックのタグから、速く掘れる道具の種類（pickaxe・axe・shovel・hoe・sword）
+fn tool_kinds(tags: &[String]) -> Vec<String> {
+    tags.iter().filter_map(|t| t.strip_prefix("minecraft:is_").and_then(|r| r.strip_suffix("_item_destructible"))).map(String::from).collect()
+}
+
+#[cfg(test)]
+mod tool_kind_tests {
+    #[test]
+    fn tags_to_tools() {
+        let t = |v: &[&str]| super::tool_kinds(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(t(&["minecraft:is_pickaxe_item_destructible", "furniture"]), vec!["pickaxe"]);
+        assert_eq!(t(&["minecraft:is_shovel_item_destructible", "minecraft:is_axe_item_destructible"]), vec!["shovel", "axe"]);
+        assert!(t(&["stone"]).is_empty());
     }
 }

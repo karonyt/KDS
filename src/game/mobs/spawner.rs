@@ -133,6 +133,10 @@ pub fn tick(m: &mut Mobs, sp: &Spots, st: &mut Spawners, shared: &Shared, sessio
                     continue;
                 }
             }
+            // karo の entitySpawn（before。script/kevents_dmg.rs）
+            if crate::script::kevents_dmg::spawn_before(def, at, d, "Spawner") {
+                continue;
+            }
             m.spawn(shared, def, at, rng.f32() * 360.0, false);
             spawned += 1;
             // 粒: 出した数だけ・位置はスポナーの角・data 257（BDS 1.26.70.3）

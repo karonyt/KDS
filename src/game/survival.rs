@@ -29,7 +29,7 @@ pub struct GameRuleValues {
 }
 
 /// 体まわりで使うゲームルールと BDS の既定値。
-pub const BODY_RULES: [(&str, RuleValue); 8] = [
+pub const BODY_RULES: [(&str, RuleValue); 9] = [
     ("keepinventory", RuleValue::Bool(false)),
     ("naturalregeneration", RuleValue::Bool(true)),
     ("falldamage", RuleValue::Bool(true)),
@@ -38,7 +38,12 @@ pub const BODY_RULES: [(&str, RuleValue); 8] = [
     ("showdeathmessages", RuleValue::Bool(true)),
     ("doimmediaterespawn", RuleValue::Bool(false)),
     ("pvp", RuleValue::Bool(true)),
+    // KDS だけのルール: ベッドで眠ったとき、ほかの人へ「〜がベッドで眠っています」を出すか（12/13 運営の要望。BDS には無い）
+    ("showbedmessages", RuleValue::Bool(true)),
 ];
+
+/// KDS だけのゲームルール（BDS に無い。GameRulesChanged で送らない）
+pub const KDS_ONLY_RULES: [&str; 1] = ["showbedmessages"];
 
 impl Default for GameRuleValues {
     fn default() -> Self {
@@ -122,6 +127,10 @@ impl GameRuleValues {
             .map(|(k, v)| (k.clone(), mine.iter().find(|(m, _)| m.eq_ignore_ascii_case(k)).map(|(_, x)| *x).unwrap_or(*v)))
             .collect();
         for (k, v) in &mine {
+            // KDS だけのルールはクライアントへ送らない
+            if KDS_ONLY_RULES.contains(&k.as_str()) {
+                continue;
+            }
             if !all.iter().any(|(a, _)| a.eq_ignore_ascii_case(k)) {
                 all.push((super::world_state::rule_canonical(k), *v));
             }
@@ -156,6 +165,8 @@ pub enum Kind {
     /// 火の付いた焚き火（ダメージ）
     Campfire(f32),
     Cactus,
+    /// ウィザーローズ（触れている間、衰弱 I を付け直す）
+    WitherRose,
     Magma,
     /// 甘いベリーの茂み（growth）
     SweetBerry(u8),
@@ -203,12 +214,15 @@ impl BodyShared {
             let st = |k: &str| b.states.int(k).unwrap_or(0);
             let k = match b.name.as_str() {
                 "minecraft:water" | "minecraft:flowing_water" => Kind::Water(st("liquid_depth") as u8),
+                // 泡の柱は水（12/13 水流エレベーター: 水と扱わず、表の当たり判定で「目が埋まった」として窒息していた）
+                "minecraft:bubble_column" => Kind::Water(0),
                 "minecraft:lava" | "minecraft:flowing_lava" => Kind::Lava,
                 "minecraft:fire" => Kind::Fire(1.0),
                 "minecraft:soul_fire" => Kind::Fire(2.0),
                 "minecraft:campfire" if st("extinguished") == 0 => Kind::Campfire(1.0),
                 "minecraft:soul_campfire" if st("extinguished") == 0 => Kind::Campfire(2.0),
                 "minecraft:cactus" => Kind::Cactus,
+                "minecraft:wither_rose" => Kind::WitherRose,
                 "minecraft:magma" => Kind::Magma,
                 "minecraft:cauldron" if st("fill_level") > 0 => match b.states.str("cauldron_liquid") {
                     Some("lava") => Kind::CauldronLava,
@@ -397,8 +411,12 @@ pub struct Body {
     started: bool,
     // 周りのブロックの覚え（動いたときか 20 tick ごとに見直す）
     env_key: [i32; 3],
+    /// 前の tick の横の位置（スイートベリーの「動いた」）
+    last_xz: [f32; 2],
     env_age: u64,
     env: Env,
+    /// 目がまるごとのブロックに入ったままの tick（窒息は 10 tick 続いてから）
+    in_wall: u32,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -410,6 +428,7 @@ struct Env {
     fire: f32,
     cactus: bool,
     berry: bool,
+    wither_rose: bool,
     magma_below: bool,
     /// 足が水の大釜の中（その位置）
     cauldron: Option<[i32; 3]>,
@@ -426,7 +445,7 @@ impl Default for Body {
             since_rest: 0,
             horn_ready: 0,
             food: 20,
-            saturation: 5.0,
+            saturation: crate::game::bp::entity::player_vals().saturation.0,
             exhaustion: 0.0,
             food_tick: 1,
             air: 300,
@@ -473,8 +492,10 @@ impl Default for Body {
             sent_meta: None,
             started: false,
             env_key: [i32::MIN; 3],
+            last_xz: [f32::NAN; 2],
             env_age: 0,
             env: Env::default(),
+            in_wall: 0,
         }
     }
 }
@@ -488,7 +509,7 @@ impl Body {
     /// 生き返ったとき（dragonfly の respawn: 体力・空腹・火・空気を戻す）。
     pub fn reset(&mut self) {
         self.food = 20;
-        self.saturation = 5.0;
+        self.saturation = crate::game::bp::entity::player_vals().saturation.0;
         self.exhaustion = 0.0;
         self.food_tick = 1;
         self.air = self.max_air;
@@ -605,8 +626,8 @@ impl Body {
 fn hunger_attrs(b: &Body) -> [pk::Attr<'static>; 3] {
     [
         pk::Attr { name: "minecraft:player.hunger", min: 0.0, max: 20.0, value: b.food as f32, default: 20.0 },
-        pk::Attr { name: "minecraft:player.saturation", min: 0.0, max: 20.0, value: b.saturation, default: 5.0 },
-        pk::Attr { name: "minecraft:player.exhaustion", min: 0.0, max: 5.0, value: b.exhaustion, default: 0.0 },
+        pk::Attr { name: "minecraft:player.saturation", min: 0.0, max: crate::game::bp::entity::player_vals().saturation.1, value: b.saturation, default: crate::game::bp::entity::player_vals().saturation.0 },
+        pk::Attr { name: "minecraft:player.exhaustion", min: 0.0, max: crate::game::bp::entity::player_vals().exhaustion.1, value: b.exhaustion, default: crate::game::bp::entity::player_vals().exhaustion.0 },
     ]
 }
 
@@ -621,8 +642,8 @@ fn health_attrs(s: &Session) -> [pk::Attr<'static>; 2] {
 fn xp_attrs(b: &Body) -> [pk::Attr<'static>; 2] {
     let (lvl, prog) = b.level();
     [
-        pk::Attr { name: "minecraft:player.level", min: 0.0, max: 24791.0, value: lvl as f32, default: 0.0 },
-        pk::Attr { name: "minecraft:player.experience", min: 0.0, max: 1.0, value: prog, default: 0.0 },
+        pk::Attr { name: "minecraft:player.level", min: 0.0, max: crate::game::bp::entity::player_vals().level.1, value: lvl as f32, default: crate::game::bp::entity::player_vals().level.0 },
+        pk::Attr { name: "minecraft:player.experience", min: 0.0, max: crate::game::bp::entity::player_vals().experience.1, value: prog, default: crate::game::bp::entity::player_vals().experience.0 },
     ]
 }
 
@@ -647,6 +668,23 @@ pub fn all_attributes(s: &Session) -> Vec<u8> {
         a("minecraft:air_drag_modifier", 0.0, 256.0, 1.0),
     ]);
     pk::update_attributes(s.runtime_id, &v, s.tick)
+}
+
+/// ウィザーローズに触れている: 衰弱 I（2 秒）を毎 tick 付け直す（BDS 1.26.70.3: 触れた tick に op=1 で 40 tick、そのあと毎 tick
+/// op=2 で残り 40 に戻す。離れると 2 秒で切れる。残り 40 の tick に傷が入るので、触れている間は無敵時間の 0.5 秒ごとに 1。
+/// tools/eye-water/contact.py）。強い・長い衰弱が付いていればそのまま
+fn wither_rose(s: &mut Session) {
+    const TICKS: i32 = 40;
+    if let Some(e) = s.body.effects.list.iter_mut().find(|e| e.id == effects::WITHER) {
+        if e.amplifier != 0 || e.ticks < 0 || e.ticks > TICKS {
+            return;
+        }
+        e.ticks = TICKS;
+        let e = e.clone();
+        s.queue(effects::mob_effect(s.runtime_id, 2, &e, s.client_tick));
+        return;
+    }
+    s.add_effect(effects::WITHER, 0, TICKS, true);
 }
 
 fn takes_damage(s: &Session) -> bool {
@@ -967,6 +1005,8 @@ fn hurt_inner(s: &mut Session, shared: &Shared, dmg: f32, src: Source) -> f32 {
         }
     }
     let total = total.max(0.0);
+    // karo の entityDamage（before）: 防具・耐性で減らした後の量を書き換え・取消（script/kevents_dmg.rs）
+    let Some(total) = crate::script::kevents_dmg::player_damage(s, dmg, total, src.key) else { return 0.0 };
     // 無敵時間 10 tick: その間は前より大きい分だけ効く
     let mut left = total;
     if s.body.age < s.body.immune_until {
@@ -1231,6 +1271,36 @@ fn elytra_ok(s: &Session, shared: &Shared) -> bool {
     dur - dmg >= 2
 }
 
+/// 滑空が続けられない状態か: 足元に立てる面がある（ゲームモードによらず）・足か目が水か溶岩の中・乗っている・飛んでいる・浮遊。
+fn glide_should_end(s: &Session, shared: &Shared) -> bool {
+    if s.body.riding.is_some() || s.body.flying || s.body.effects.has(effects::LEVITATION) {
+        return true;
+    }
+    let Some(w) = shared.world() else { return false };
+    let get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+    let feet = s.position[1] - 1.62;
+    let (x, z) = (s.position[0].floor() as i32, s.position[2].floor() as i32);
+    let kinds = &shared.body.kinds;
+    if [feet.floor() as i32, s.position[1].floor() as i32].iter().any(|&y| matches!(kinds.get(&get([x, y, z])), Some(Kind::Water(_) | Kind::Lava))) {
+        return true;
+    }
+    // 足元（体の幅 0.6 の下にある箱の上面が足から 0.06 以内）。session.rs の update_fall と同じ見方
+    for bx in [(s.position[0] - 0.3).floor() as i32, (s.position[0] + 0.3).floor() as i32] {
+        for bz in [(s.position[2] - 0.3).floor() as i32, (s.position[2] + 0.3).floor() as i32] {
+            for by in [(feet - 0.05).floor() as i32, feet.floor() as i32] {
+                for b in shared.tables.boxes(get([bx, by, bz]), shared.air) {
+                    let top = by as f32 + b[4];
+                    let overlap = s.position[0] + 0.3 > bx as f32 + b[0] && s.position[0] - 0.3 < bx as f32 + b[3] && s.position[2] + 0.3 > bz as f32 + b[2] && s.position[2] - 0.3 < bz as f32 + b[5];
+                    if overlap && (feet - top).abs() < 0.06 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// エリトラの飛行をやめさせる（クライアントにも飛ぶ印を消した状態を送り直す）。
 fn stop_gliding(s: &mut Session) {
     s.body.gliding = false;
@@ -1241,6 +1311,14 @@ fn stop_gliding(s: &mut Session) {
 /// エリトラで飛んでいる間の 1 tick: 脱いだら止める。サバイバルでは 1 秒に耐久 1（耐久力のエンチャントが効く）、残り 1 で止まる。
 fn tick_glide(s: &mut Session, shared: &Shared) {
     if !elytra_ok(s, shared) {
+        stop_gliding(s);
+        return;
+    }
+    // クライアントが StopGliding を送らずに滑空をやめる所（着地・水・溶岩・乗る・飛ぶ・浮遊）では、こちらでも終える。
+    // 前は着地（サバイバル・アドベンチャーだけ）と StopGliding でしか終えず、水に飛び込む・クリエイティブで降りるなどのあと
+    // 「滑空中」が残り、あとで走る・しゃがむなど体の印を送り直すたびに滑空の印も本人へ届いて、落ちているだけで
+    // 滑空に切り替わっていた（12/13 Earth「落ちると勝手に滑空」）
+    if glide_should_end(s, shared) {
         stop_gliding(s);
         return;
     }
@@ -1358,6 +1436,12 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         },
     };
     if let Some(slot) = armour_slot {
+        // 束縛の呪いの物を着ているなら着替えない（クリエイティブは外せる）
+        if s.game_mode != 1 && s.inv.armor[slot].as_ref().is_some_and(super::inventory::bound) {
+            // 画面が入れ替えを見込んでいるかもしれないので、今の中身を送り直す
+            s.send_inventory(shared);
+            return;
+        }
         let hs = s.inv.held_slot as usize;
         let old = s.inv.armor[slot].take();
         // 着る音（BDS 1.26.70.3 で全部の防具を測った: 素材ごとの armor.equip_*。頭は目の 0.1 下・胴と脚は足元 +0.9・靴は足元）
@@ -1497,6 +1581,14 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
             s.body.using = Some((s.body.age, held.id));
             let p = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
             s.events.push(Event::Broadcast(super::mobs::mob_sound("crossbow.loading.start", p, "")));
+        }
+        return;
+    }
+    // 槍: 構える（構えて走ると突進で当たる。spear.rs。放すまで続く）
+    if super::spear::kinetic(hname).is_some() {
+        if !s.body.using.is_some_and(|u| u.1 == held.id) {
+            s.body.using = Some((s.body.age, held.id));
+            crate::script::events::item_use(crate::script::events::k::USE_START, s, shared, Some(&held), 72000);
         }
         return;
     }
@@ -1689,7 +1781,7 @@ pub fn java_finish_use(s: &mut Session, shared: &Shared) {
 }
 
 /// コーラスフルーツ: まわり ±8 のどこかへ飛ぶ（16 回まで試す。Java 26.4 の決まり: 下が固い所まで下り、体の 2 マスが空いていること）。
-/// 音は元いた所と行き先の目の高さで teleport（BDS 1.26.70.3）。
+/// 音は元いた所と行き先の目の高さで teleport（BDS 1.26.70.3）。karo の playerWarp（ChorusFruit）を通す。
 fn chorus_teleport(s: &mut Session, shared: &Shared) {
     let Some(w) = shared.world() else { return };
     let get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
@@ -1713,7 +1805,13 @@ fn chorus_teleport(s: &mut Session, shared: &Shared) {
         if !found || !free(get([bx, y, bz])) || !free(get([bx, y + 1, bz])) {
             continue;
         }
-        s.teleport([x, y as f32 + 1.62, z]);
+        // karo の playerWarp（before で取消・行き先の書き換え、after。script/kevents_dmg.rs）
+        let mut to = [x, y as f32, z];
+        if crate::script::kevents_dmg::warp_before(s, &mut to, "ChorusFruit") {
+            return;
+        }
+        s.teleport([to[0], to[1] + 1.62, to[2]]);
+        crate::script::kevents_dmg::warped(s, feet, to, "ChorusFruit");
         let new = s.position;
         s.events.push(Event::Broadcast(super::mobs::mob_sound("teleport", old, "minecraft:player")));
         s.events.push(Event::Broadcast(super::mobs::mob_sound("teleport", new, "minecraft:player")));
@@ -1828,7 +1926,23 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
     // 泳ぐ・滑空中は体が横になり、目は足元から 0.4（Java の Pose.SWIMMING の目の高さ）。位置（足元 +1.62）のままだと、
     // 深さ 1 の水を泳いでいても目が水の上に出て息ができた（12/12 資源4）
     // 這うときも同じ（BDS 1.26.70.3: 頭の高さに石があっても這っていれば窒息しない）
-    let eye = if s.body.swimming || s.body.gliding || s.body.crawling { feet + 0.4 } else { s.position[1] };
+    // 頭がつかえて足もとが空いていれば這う姿勢になる（BDS 1.26.70.3 はサーバーが決める。這う合図を送らない bot でも、
+    // 足 +1.0 のマスに底から当たり判定がある＝石・下付きハーフ・階段・柵・ろうそくなどで、足のマスが空いていれば
+    // 息は足もと +0.4 で決まり、石でも窒息しなかった。上付きハーフ・ドア・はしご・看板・昆布では這わない）
+    let (bx, bz) = (x.floor() as i32, z.floor() as i32);
+    let fy = feet - feet.floor();
+    let (lx, lz) = (x - bx as f32, z - bz as f32);
+    let in_foot = |b: &[f32; 6]| b[0] < lx + 0.3 && b[3] > lx - 0.3 && b[2] < lz + 0.3 && b[5] > lz - 0.3;
+    let boxes = |r: u32| shared.tables.blocks.get(&r).map(|p| p.boxes.as_slice()).unwrap_or(&[]);
+    let feet_free = !boxes(get([bx, feet.floor() as i32, bz])).iter().any(|b| in_foot(b) && b[1] < fy + 0.6 && b[4] > fy);
+    let head_low = boxes(get([bx, (feet + 1.0).floor() as i32, bz])).iter().any(|b| in_foot(b) && b[1] <= 0.01);
+    let forced_crawl = feet_free && head_low;
+    let eye = if s.body.swimming || s.body.gliding || s.body.crawling || forced_crawl { feet + 0.4 } else { s.position[1] };
+    // 2 層目が水か（水を含んだブロック）
+    let wet_l1 = |p: [i32; 3]| {
+        let (_, l1) = w.layers_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or((shared.air, shared.air));
+        matches!(kinds.get(&l1), Some(Kind::Water(_)))
+    };
     // 体の箱（幅 0.6・高さ 1.8）を少し広げて重なるブロック
     let (x0, x1) = ((x - 0.31).floor() as i32, (x + 0.31).floor() as i32);
     let (z0, z1) = ((z - 0.31).floor() as i32, (z + 0.31).floor() as i32);
@@ -1849,9 +1963,12 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
                     Kind::CauldronWater if by == y0 && inside => env.cauldron = Some([bx, by, bz]),
                     // 火は体の箱（幅 0.6）がかかるマスなら燃える（12/12 資源4: ブロックの端に立つと燃えなかった）。焚き火は真ん中で踏んだときだけ
                     Kind::Fire(d) if touches(bx, bz) => env.fire = env.fire.max(d),
-                    Kind::Campfire(d) if inside => env.fire = env.fire.max(d),
+                    // 水を含んだ焚き火では燃えない（BDS 1.26.70.3: 水の中に置いた焚き火に入っても傷を受けなかった）
+                    Kind::Campfire(d) if inside && !wet_l1([bx, by, bz]) => env.fire = env.fire.max(d),
                     Kind::Cactus => env.cactus = true,
                     Kind::SweetBerry(g) if touches(bx, bz) && g > 0 => env.berry = true,
+                    // ウィザーローズは体の箱がかかるマスなら（足元でも顔の高さでも。BDS 1.26.70.3: 横に 0.05 かかると付き、0.1 離れると付かない）
+                    Kind::WitherRose if touches(bx, bz) => env.wither_rose = true,
                     _ => {}
                 }
             }
@@ -1859,21 +1976,36 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
     }
     // 目の高さ（溺れる・窒息）
     let ep = [x.floor() as i32, eye.floor() as i32, z.floor() as i32];
-    let eh = get(ep);
+    let (eh, eh2) = w.layers_at(ep, &shared.blocks, shared.air, shared.fallback_block).unwrap_or((shared.air, shared.air));
+    let ename = shared.blocks.by_hash(eh).map(|b| b.name.as_str()).unwrap_or("");
+    // dragonfly の insideOfWater: 水面の高さより目が下なら水の中（BDS 1.26.70.3 で測った: 深さ 4 の流れで目 0.5・深さ 2 で目 0.75 も水の中）
+    let under = |depth: u8| {
+        let d = if depth >= 8 { 1.0 } else { depth as f32 + 1.0 };
+        eye < (ep[1] + 1) as f32 - (d / 9.0 - 0.111_111_11)
+    };
     match kinds.get(&eh) {
-        Some(Kind::Water(depth)) => {
-            // dragonfly の insideOfWater: 水面の高さより目が下なら水の中
-            let d = if *depth >= 8 { 1.0 } else { *depth as f32 + 1.0 };
-            env.eye_water = eye < (ep[1] + 1) as f32 - (d / 9.0 - 0.111_111_11);
-        }
+        // 泡の柱の中は息ができる（水流エレベーターで溺れない。Java・統合版とも泡の柱で空気が戻る）
+        Some(Kind::Water(_)) if ename == "minecraft:bubble_column" => {}
+        Some(Kind::Water(depth)) => env.eye_water = under(*depth),
         _ => {
-            if let Some(p) = shared.tables.blocks.get(&eh) {
-                if p.diffuse.is_none() {
-                    let (lx, ly, lz) = (x - ep[0] as f32, eye - ep[1] as f32, z - ep[2] as f32);
-                    env.eye_solid = p.boxes.iter().any(|b| lx >= b[0] && lx <= b[3] && ly >= b[1] && ly <= b[4] && lz >= b[2] && lz <= b[5]);
-                }
+            if let Some(Kind::Water(depth)) = kinds.get(&eh2) {
+                // 水を含んだブロック（2 層目が水）は形にかかわらず水の中（BDS 1.26.70.3: 足のマスがふさがって這えないとき、
+                // 目が水入りのろうそく・階段・柵・ハーフ・ランタンなどに入ると息が減った。足もとが空いていれば上の這う姿勢で目が下がる）
+                env.eye_water = under(*depth);
+            } else if matches!(ename, "minecraft:kelp" | "minecraft:seagrass") {
+                // 昆布・海草は 2 層目が無くても水の中
+                env.eye_water = true;
             }
         }
+    }
+    // 窒息（BDS 1.26.70.3 で測った）: 這えず（足のマスがふさがっている）、足 +1.0 のマスが光を通さないまるごとのブロック
+    // （石・土など。ガラスは違う）のとき。目だけ埋まって足もとが空いていれば這って窒息しない。前は目のマスの当たり判定に
+    // 目が入れば足もとに関係なく傷を受けた（12/13 Earth「水に当たって窒息した」）
+    if !s.body.swimming && !s.body.crawling && !s.body.gliding && !forced_crawl {
+        let up_b = get([bx, (feet + 1.0).floor() as i32, bz]);
+        env.eye_solid = shared.tables.blocks.get(&up_b).is_some_and(|p| {
+            p.diffuse.is_none() && p.boxes.iter().any(|b| b[0] <= 0.0 && b[1] <= 0.0 && b[2] <= 0.0 && b[3] >= 1.0 && b[4] >= 1.0 && b[5] >= 1.0)
+        });
     }
     // 足の下（マグマ）
     let below = get([x.floor() as i32, (feet - 0.05).floor() as i32, z.floor() as i32]);
@@ -1887,7 +2019,9 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
     }
     // 焚き火は上に立っても燃える（足の下が焚き火）
     if let Some(Kind::Campfire(d)) = kinds.get(&below) {
-        env.fire = env.fire.max(*d);
+        if !wet_l1([x.floor() as i32, (feet - 0.05).floor() as i32, z.floor() as i32]) {
+            env.fire = env.fire.max(*d);
+        }
     }
     env
 }
@@ -2020,19 +2154,33 @@ fn tick_one(s: &mut Session, shared: &Shared) {
     if env.cactus {
         hurt(s, shared, 1.0, Source::new("death.attack.cactus", true, true, false));
     }
-    if env.magma_below && !s.body.sneaking {
+    // 氷渡り（25）の靴を履いているとマグマブロックで傷つかない
+    let frost = s.inv.armor[3].as_ref().is_some_and(|b| super::enchant::level(b, 25) > 0);
+    if env.magma_below && !s.body.sneaking && !frost {
         hurt(s, shared, 1.0, Source::new("death.attack.magma", true, true, true));
     }
-    if env.berry && moved {
+    // スイートベリーは前の tick から横に 0.003 以上動いたとき（Java の SweetBerryBushBlock と同じ。前は 1/8 マスの升目が
+    // 変わったときだけで、茂みの中で小さく動いても傷を受けなかった。BDS 1.26.70.3: 止まっていると 0・0.1 ずつ左右に動くと
+    // 0.5 秒ごとに 1。テレポートで入ったときは傷なし。tools/eye-water/contact.py）。1 tick に 2 マス以上はテレポートとみなす
+    let (dx, dz) = ((s.position[0] - s.body.last_xz[0]).abs(), (s.position[2] - s.body.last_xz[1]).abs());
+    s.body.last_xz = [s.position[0], s.position[2]];
+    let walked = (dx >= 0.003 || dz >= 0.003) && dx < 2.0 && dz < 2.0;
+    if env.berry && walked {
         hurt(s, shared, 1.0, Source::new("death.attack.sweetBerry", true, true, false));
     }
-    if env.eye_solid && s.game_mode != 6 {
+    if env.wither_rose {
+        wither_rose(s);
+    }
+    // 窒息（埋まり方は look_around）。BDS 1.26.70.3: 埋まって 5 tick 後に最初の傷
+    s.body.in_wall = if env.eye_solid { s.body.in_wall.saturating_add(1) } else { 0 };
+    if env.eye_solid && s.body.in_wall >= 6 && s.game_mode != 6 {
         if let Some(w) = shared.world() {
             let ep = [s.position[0].floor() as i32, s.position[1].floor() as i32, s.position[2].floor() as i32];
             let h = w.block_at(ep, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
             eprintln!("窒息: {} 目 {:?} ブロック {:?} {}", s.identity.display_name, s.position, ep, shared.blocks.by_hash(h).map(|b| b.name.as_str()).unwrap_or("?"));
         }
-        hurt(s, shared, 1.0, Source::new("death.attack.inWall", false, false, false));
+        // BDS: 埋まって 5 tick 後から 2 ずつ（無敵時間で 0.5 秒に 1 回。難易度で変わらない）
+        hurt(s, shared, 2.0, Source::new("death.attack.inWall", false, false, false));
     }
     // 燃える: 1 秒に 1。水に入ったら消える
     if s.body.fire_ticks > 0 {
@@ -2050,7 +2198,10 @@ fn tick_one(s: &mut Session, shared: &Shared) {
         }
     }
     // 空気（player.json の breathable: 15 秒・-1 秒で 2 ダメージ・3.75 秒で満タン）
-    let breathe = !env.eye_water || s.body.effects.has(effects::WATER_BREATHING) || s.body.effects.has(effects::CONDUIT_POWER) || s.body.effects.has(effects::BREATH_OF_THE_NAUTILUS);
+    // 埋まっている間も息が減る（BDS: 石に埋まると 1 tick に 1 ずつ）
+    let breathe = (!env.eye_water && !env.eye_solid) || s.body.effects.has(effects::WATER_BREATHING) || s.body.effects.has(effects::CONDUIT_POWER) || s.body.effects.has(effects::BREATH_OF_THE_NAUTILUS)
+        // underwater_mount_breathing の乗り物に乗っている（mobs/bp_parts.rs）
+        || s.body.riding.is_some_and(|r| crate::game::mobs::bp_parts::rider_breathes(r.0));
     s.body.breathing = breathe;
     if !breathe {
         let resp = s.inv.armor.first().and_then(|h| h.as_ref()).map(|h| enchantments(h).iter().find(|(id, _)| *id == 6).map(|e| e.1).unwrap_or(0)).unwrap_or(0);
@@ -2400,10 +2551,10 @@ pub fn to_nbt(s: &Session, c: &mut Compound) {
                 attr("minecraft:health", if dead { 20.0 } else { s.health }, 20.0, b.max_health()),
                 attr("minecraft:absorption", b.absorption, 0.0, 16.0),
                 attr("minecraft:player.hunger", if dead { 20.0 } else { b.food as f32 }, 20.0, 20.0),
-                attr("minecraft:player.saturation", if dead { 5.0 } else { b.saturation }, 5.0, 20.0),
-                attr("minecraft:player.exhaustion", b.exhaustion, 0.0, 5.0),
-                attr("minecraft:player.level", lvl as f32, 0.0, 24791.0),
-                attr("minecraft:player.experience", prog, 0.0, 1.0),
+                attr("minecraft:player.saturation", if dead { crate::game::bp::entity::player_vals().saturation.0 } else { b.saturation }, crate::game::bp::entity::player_vals().saturation.0, crate::game::bp::entity::player_vals().saturation.1),
+                attr("minecraft:player.exhaustion", b.exhaustion, crate::game::bp::entity::player_vals().exhaustion.0, crate::game::bp::entity::player_vals().exhaustion.1),
+                attr("minecraft:player.level", lvl as f32, crate::game::bp::entity::player_vals().level.0, crate::game::bp::entity::player_vals().level.1),
+                attr("minecraft:player.experience", prog, crate::game::bp::entity::player_vals().experience.0, crate::game::bp::entity::player_vals().experience.1),
                 attr("minecraft:movement", 0.1, 0.1, f32::MAX),
             ],
         ),

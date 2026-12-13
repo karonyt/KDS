@@ -244,6 +244,16 @@ impl MoveState {
     }
 }
 
+/// 入りたてで地形を待っている間（Java の人が PLAYER_LOADED を送るまで）: 縦（上がる・浮く）は見ない。
+/// 地形が届く前に落ちて、届いたブロックの上へ押し戻されるのを「飛ぶ(上昇)」にしない（統合版は読み込み画面の間は動かない）
+pub fn loading_grace(s: &mut Session) {
+    let st = &mut s.ac.mv;
+    st.grace_until = st.grace_until.max(s.tick + 20);
+    st.hover = 0;
+    st.drift = 0.0;
+    st.out_since = None;
+}
+
 /// 送られた位置を確かめ、受け入れる位置を返す（戻したときはサーバーの位置）。
 pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128, ctick: u64) -> [f32; 3] {
     let c = cfg();

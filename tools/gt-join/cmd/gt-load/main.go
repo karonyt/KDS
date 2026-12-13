@@ -64,6 +64,25 @@ var joined, failed, pkts, put, broke, moved atomic.Int64
 
 // 散らす半径（ブロック）と人数
 var spread = 150.0
+
+// KARO_CENTERS=<ファイル>: 1 行に "x z"。人 i は i 番目（余りで回す）の場所のまわりを歩く
+var centers = func() (out [][2]float64) {
+	f := os.Getenv("KARO_CENTERS")
+	if f == "" {
+		return nil
+	}
+	b, err := os.ReadFile(f)
+	if err != nil {
+		panic(err)
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		var x, z float64
+		if n, _ := fmt.Sscan(l, &x, &z); n == 2 {
+			out = append(out, [2]float64{x, z})
+		}
+	}
+	return
+}()
 var total = 1
 
 // 同時に入る途中の数（入る途中は表を読み解くので 1 人 100MB ほど使う。混んだ機械で入るのが遅れると、200 人が同時に入る途中になり bot が 5GB を超えた）。KARO_JOINS で変える
@@ -152,6 +171,19 @@ func bot(addr string, i int, dur time.Duration, cx, cz float64) {
 	r0 := spread * math.Sqrt((float64(i)+0.5)/float64(total))
 	a0 := float64(i) * 2.399
 	ox, oz := cx+r0*math.Cos(a0), cz+r0*math.Sin(a0)
+	wy := float32(80)
+	if len(centers) > 0 {
+		// KARO_CENTERS: 人ごとに別の場所（本物のワールドで散らす）。入ったら creative にして /tp で連れて行く
+		c := centers[i%len(centers)]
+		ox, oz = c[0]+float64((i/len(centers))*40), c[1]
+		wy = float32(envInt("KARO_Y", 100))
+		tpc := func() {
+			_ = conn.WritePacket(&packet.CommandRequest{CommandLine: "/gamemode creative", CommandOrigin: protocol.CommandOrigin{Origin: protocol.CommandOriginPlayer}, Version: "latest"})
+			_ = conn.WritePacket(&packet.CommandRequest{CommandLine: fmt.Sprintf("/tp @s %.1f %.0f %.1f", ox+20, wy, oz), CommandOrigin: protocol.CommandOrigin{Origin: protocol.CommandOriginPlayer}, Version: "latest"})
+		}
+		tpc()
+		go func() { time.Sleep(5 * time.Second); tpc() }()
+	}
 	ang := float64(i)
 	end := time.Now().Add(dur)
 	var tick uint64
@@ -162,7 +194,7 @@ func bot(addr string, i int, dur time.Duration, cx, cz float64) {
 			return
 		}
 		ang += 4.3 / 20 / 20
-		p := mgl32.Vec3{float32(ox + 20*math.Cos(ang)), 80, float32(oz + 20*math.Sin(ang))}
+		p := mgl32.Vec3{float32(ox + 20*math.Cos(ang)), wy, float32(oz + 20*math.Sin(ang))}
 		tick++
 		y := float32(ang*180/math.Pi) + 90
 		if err := conn.WritePacket(&packet.PlayerAuthInput{Position: p, Yaw: y, HeadYaw: y, Tick: tick, InputData: protocol.NewInputFlags(packet.InputFlagCount)}); err != nil {

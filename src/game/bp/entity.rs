@@ -9,6 +9,8 @@ use super::molang::{self, sym, Expr, Sym};
 use serde_json::Value as J;
 
 pub mod life;
+/// 12/13 まで読むだけだった部品（READ_ONLY から移したもの）
+pub mod parts;
 #[path = "entity_move.rs"]
 mod mv;
 pub use mv::MoveKind;
@@ -655,6 +657,8 @@ pub struct Interact {
     pub give: bool,
     /// equip_item_slot（equippable のその番号の場所へ手の物を着ける）
     pub equip: Option<u8>,
+    /// interact_text（触るボタンの文字）
+    pub text: String,
 }
 
 /// equippable の 1 つの場所
@@ -990,6 +994,8 @@ pub struct X {
     /// heartbeat の interval（秒。Molang）
     pub heartbeat: Option<crate::game::bp::molang::Expr>,
     pub anger: Option<AngerLevel>,
+    /// 12/13 まで READ_ONLY だった部品（parts.rs）
+    pub parts: parts::Parts,
 }
 
 /// anger_level（人ごとの怒り）
@@ -1092,6 +1098,11 @@ pub struct PlayerVals {
     pub insomnia_ticks: i32,
     /// 村に入ったときの spell_effects（player.json の組にある spell_effects。raid.rs）
     pub raid_spell: Option<SpellFx>,
+    /// player.saturation・player.level・player.experience・player.exhaustion の (はじめの値, 上限)
+    pub saturation: (f32, f32),
+    pub level: (f32, f32),
+    pub experience: (f32, f32),
+    pub exhaustion: (f32, f32),
 }
 
 pub fn player_vals() -> &'static PlayerVals {
@@ -1104,6 +1115,11 @@ pub fn player_vals() -> &'static PlayerVals {
             raid_spell: crate::game::addon::get()
                 .and_then(|a| a.entities.iter().find(|e| e.id == "minecraft:player"))
                 .and_then(|e| e.groups.iter().find_map(|g| g.1.x.spell.clone()).or_else(|| e.base.x.spell.clone())),
+            saturation: x.and_then(|x| x.parts.p_saturation).unwrap_or((5.0, 20.0)),
+            level: x.and_then(|x| x.parts.p_level).unwrap_or((0.0, 24791.0)),
+            experience: x.and_then(|x| x.parts.p_experience).unwrap_or((0.0, 1.0)),
+            // 上限は KDS が送ってきた 5（BDS の属性の上限。バニラの JSON の max 20 は使わない）。はじめの値だけ JSON から
+            exhaustion: (x.and_then(|x| x.parts.p_exhaustion).map_or(0.0, |v| v.0), 5.0),
         }
     })
 }
@@ -1199,6 +1215,7 @@ impl X {
             exhaustion, insomnia, raid_trigger, group_size, celebrate, move_track, effect_immune, friction_mod, bounce, air_drag, water_drag, lava_speed, ambient, scheduler, teleport, equippable, offspring, rail, rail_max, rail_sensor, dash, boost, giveable, bribe, genetics, trusting, heartbeat, anger
         );
         self.life.overlay(&o.life);
+        self.parts.overlay(&o.parts);
         for g in &o.goals {
             if let Some(x) = self.goals.iter_mut().find(|x| x.name == g.name) {
                 *x = g.clone();
@@ -1491,6 +1508,7 @@ impl X {
                             swing: b_or(i, "swing", false),
                             give: b_or(i, "admire", false) || b_or(i, "barter", false),
                             equip: i["equip_item_slot"].as_str().and_then(|s| s.parse().ok()).or_else(|| i["equip_item_slot"].as_u64().map(|n| n as u8)),
+                            text: i["interact_text"].as_str().unwrap_or("").to_string(),
                         })
                         .collect(),
                 )
@@ -1827,7 +1845,9 @@ impl X {
             "game_event_movement_tracking" => self.move_track = Some((b_or(v, "emit_move", true), b_or(v, "emit_swim", true), b_or(v, "emit_flap", false))),
             "insomnia" => self.insomnia = Some(f_or(v, "days_until_insomnia", 3.0)),
             "break_blocks" => self.break_blocks = Some(strs(&v["breakable_blocks"]).iter().map(|s| item_name(s)).collect()),
-            // 読むだけのもの（READ_ONLY。サーバーで動かすことが無い・クライアントのもの・決まった欄で読むもの）
+            // 12/13 まで読むだけだった部品（parts.rs）
+            k if self.parts.parse(k, v, props) => {}
+            // 読むだけのもの（READ_ONLY。クライアントだけで決まるもの）
             k if READ_ONLY.contains(&k) => {}
             _ => return false,
         }
@@ -1877,27 +1897,12 @@ fn nav_of(kind: &str, v: &J) -> Nav {
     }
 }
 
-/// 読むだけの部品（効かない。サーバーで動かすことが無い・クライアントのもの・決まった欄で読むもの）。tools/bp-inventory.py もここを見る
-/// 12/12 に残した理由（バニラの BP にあり Earth で使っていないもの）:
-/// - karo の仕組みに無いもの: dimension_bound（karo のモブはポータルで次元を移らない＝全部が dimension_bound と同じ）。
-/// - クライアントが決めるもの: uses_legacy_friction・uses_uniform_air_drag・variable_max_auto_step・body_rotation_blocked・rotation_locked_to_vehicle・
-///   block_movement_slowdown_immunity・can_stand_on_brittle_ice（もろい氷の上のモブの体の動きは未実装）。
-/// - バニラのモブは Rust で直接書いていて、独自モブ向けの汎用化がまだのもの: genetics・trust・trusting・bribeable・giveable・
-///   dash_action・boostable・anger_level・heartbeat・vibration_listener・suspect_tracking ほか。
+/// 読むだけの部品（効かない）。tools/bp-inventory.py もここを見る。12/13 に残りを parts.rs へ移し、残したのは次の 2 つ（理由は 1 行ずつ）:
 pub const READ_ONLY: &[&str] = &[
-    "conditional_bandwidth_optimization", "is_hidden_when_invisible", "push_through",
-    "renders_when_invisible", "body_rotation_blocked", "movement_sound_distance_offset",
-    "uses_legacy_friction", "uses_uniform_air_drag", "variable_max_auto_step", "spawn_egg_interaction", "balloonable",
-    "annotation.break_door", "preferred_path", "apply_knockback_rules",
-    "block_movement_slowdown_immunity", "dimension_bound",
-    "trail", "item_hopper", "flocking",
-    "can_join_raid",
-    "out_of_control", "free_camera_controlled", "underwater_mount_breathing", "rotation_locked_to_vehicle",
-    "suspect_tracking", "sittable", "hide", "grows_crop", "peek",
-    "strength", "fall_damage",
-    "luck", "player.saturation", "player.exhaustion", "player.level", "player.experience", "default_look_angle", "interact_text", "block_climber",
-    "can_stand_on_brittle_ice", "not_pickable_from_inside", "rotation_axis_aligned",
-    "body_rotation_always_follows_head", "conditional_bandwidth", "on_wake", "entity_armor_equipment_slot_mapping",
+    // 乗った人のクライアントが自分で乗り物を動かす（横・後ろの速さの倍はクライアントが使う。乗っていないハッピーガストの AddActor に印は無かった 12/13 BDS 実測。乗った時は未測定）
+    "free_camera_controlled",
+    // 風船は教育版のアイテムで、バニラ 1.26.66 の言語ファイルにも KDS のアイテムの表にも無く、付ける手段がない
+    "balloonable",
 ];
 
 static UNKNOWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -2005,6 +2010,45 @@ mod tests {
         for k in ["freezing_immune", "transient", "teleport", "equippable", "offspring", "rail_movement", "rail_sensor", "can_stand_on_powder_snow", "scheduler", "pushable_by_entity", "bounciness", "mob_effect_immunity", "ambient_sound_interval", "lava_movement"] {
             assert!(!READ_ONLY.contains(&k), "{k}");
         }
+    }
+
+    /// 12/13 に READ_ONLY から移した部品（バニラの書き方）
+    #[test]
+    fn parse_readonly_parts() {
+        let j: J = serde_json::from_str(
+            r#"{"minecraft:is_hidden_when_invisible":{},"minecraft:renders_when_invisible":{},"minecraft:body_rotation_blocked":{},
+                "minecraft:rotation_locked_to_vehicle":{},"minecraft:movement_sound_distance_offset":{"value":0.6},"minecraft:strength":{"value":2,"max":5},
+                "minecraft:variable_max_auto_step":{"base_value":1.0625,"jump_prevented_value":0.5625},"minecraft:push_through":{"value":1},
+                "minecraft:preferred_path":{"default_block_cost":3,"jump_cost":20,"max_fall_blocks":1,"preferred_path_blocks":[{"blocks":["grass_path"],"cost":0}]},
+                "minecraft:apply_knockback_rules":{"presets":[{"horizontal_power":0.52,"vertical_power":0.39,"vertical_velocity_cap":0.8}]},
+                "minecraft:block_movement_slowdown_immunity":{"blocks":["minecraft:web"]},"minecraft:grows_crop":{"charges":10,"chance":0.03},
+                "minecraft:peek":{"on_open":{"event":"minecraft:on_open"}},"minecraft:sittable":{"sit_event":{"event":"x:sit"}},
+                "minecraft:trail":{"block_type":"minecraft:frosted_ice","shape":"circle","extent":3,"offset":[0,-1,0],"placement_conditions":[{"y_offset":0,"block_types":[{"name":"minecraft:water","states":{"liquid_depth":0}}]}]},
+                "minecraft:annotation.break_door":{},"minecraft:conditional_bandwidth_optimization":{},"minecraft:free_camera_controlled":{}}"#,
+        )
+        .unwrap();
+        let mut x = X::default();
+        let props = |_: &str| None;
+        for (k, v) in j.as_object().unwrap() {
+            assert!(x.parse(k, v, &props), "{k}");
+        }
+        let p = &x.parts;
+        assert_eq!(p.flags2(), (1 << (89 - 64)) | (1 << (118 - 64)) | (1 << (119 - 64)) | (1 << (126 - 64)));
+        assert_eq!(p.move_sound_offset, Some(0.6));
+        assert_eq!(p.strength, Some((2, 5)));
+        assert_eq!(p.auto_step, Some((1.0625, 1.0625, 0.5625)));
+        assert_eq!(p.push_through, Some(1.0));
+        let pp = p.pref_path.as_ref().unwrap();
+        assert_eq!((pp.default_cost, pp.jump_cost, pp.max_fall, pp.blocks[0].0[0].as_str()), (3.0, 20.0, 1, "minecraft:grass_path"));
+        assert_eq!(p.knock.as_ref().unwrap()[0].cap, 0.8);
+        assert_eq!(p.slow_immune.as_deref(), Some(&["minecraft:web".to_string()][..]));
+        assert_eq!(p.grows_crop, Some((10, 0.03)));
+        let t = p.trail.as_ref().unwrap();
+        assert_eq!((t.extent, t.offset, t.conds[0].2), (3, [0, -1, 0], true));
+        assert_eq!(p.break_door, Some((240, 3)));
+        assert_eq!(p.bandwidth, Some((0.0, 0)));
+        assert!(p.sittable.as_ref().unwrap().0.is_some());
+        assert!(p.peek.as_ref().unwrap().0.is_some());
     }
 
     #[test]

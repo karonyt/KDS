@@ -438,3 +438,16 @@ BDS 1.26.70.3 で撮ったこと:
   信号で向きが変わるのは隣が 3 本以上（十字でも変わる。Java は 3 本だけ）。
 - 落とし穴: BDS のワールドを使い回すと 2 回目の結果が抜ける（level-name を変えて新しいワールドで流す）。KDS は石の陰の面を断るので、
   南に石を置く場面は東から置く（`at_e()`）。
+
+## dur/（12/13 耐久が動かすと新品に見える件）
+
+- `gt-join-2670-move.patch`: /srv/bulk/work/gt-join-2670/main.go に足した擬似コマンド。`!move <元> <先> [数]`（0〜8 ホットバー・9〜35 持ち物・`a1` は胸）・
+  `!open` / `!shut`（持ち物の画面）・`!glide <tick>`（!at の所から滑空）。防具の窓（120）の番号も覚える。
+  **BDS は ItemStackRequest の番号が奇数の負でないと切る**（expected a valid ItemStackRequestId）。
+- `cases.txt`（give の data 10 の斧・replaceitem の傷 100 のエリトラ・give の data 37 のツルハシを動かす）、`cases-glide.txt`（滑空して減らし外す）。
+  `runk.sh <karo-server> <印> [行動パックの置き場]`・`runb.sh <印>`（手元の BDS 1.26.70.3。ワールドは毎回 dur-<印> の新しい名前）。CASES=… で件を替える。
+- BDS の返事（ItemStackResponse）の DurabilityCorrection は、その枠の物の今の Damage（空になった枠は 0）。BDS は動かしても番号を変えない。
+- `cases-wear.txt`（12/13）: 掘ったときの耐久の減り。`!dig x y z <tick> [面]` で掘り、最後に `!move 0 9` の返事の DurabilityCorrection で今の傷を読む
+  （BDS は掘っても持ち物を送り直さないので、動かして返事で読む）。独自アイテムは `wearpack/KaroWearTest`（WBP に uuid を入れて読ませる）。
+  BDS 1.26.70.3: ダイヤのツルハシで石 10 → 10・耐久 III と効率 V で石 30 → 9・たいまつ（硬さ 0）はツルハシ・剣とも 0・剣でクモの巣 5 → 10・
+  シャベルで土 10 → 10・独自の digger つき（石 10）と damage つき（土 5）はどちらも 0。

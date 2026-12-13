@@ -301,9 +301,16 @@ impl JavaServer {
                     let conn = CONN_BASE + id;
                     if let (Some(jp), Some(s)) = (self.players.get_mut(&conn), sessions.get_mut(&conn)) {
                         let _dim = crate::game::dim::enter(s.dim);
+                        let ev0 = s.events.len();
                         if let Err(e) = play::handle(jp, s, shared, self.data, &p) {
                             let hex: String = if std::env::var("KARO_JAVA_DEBUG").is_ok_and(|v| v == "1") { p.iter().take(64).map(|b| format!("{b:02x}")).collect() } else { String::new() };
                             eprintln!("java: {} のパケット（番号 {}・{} バイト）を読めない: {e} {hex}", s.identity.display_name, p.first().copied().unwrap_or(0), p.len());
+                        }
+                        // MOVE_VEHICLE（ride.rs）の位置・向きは Java の決め方。乗り物の種類を見て統合版の決め方に戻す（ents::vehicle_from_java）
+                        for ev in s.events.iter_mut().skip(ev0) {
+                            if let crate::game::session::Event::VehicleMove(v, pos, yaw) = ev {
+                                (*pos, *yaw) = ents::vehicle_from_java(ents, *v, *pos, *yaw);
+                            }
                         }
                     }
                 }

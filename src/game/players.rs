@@ -50,7 +50,6 @@ impl Outbox {
     }
     /// p は Vec でも &[u8] でもよい（配るときは clone せずに参照で渡す）
     pub fn push(&mut self, to: ConnId, p: impl AsRef<[u8]>) {
-        crate::script::host::world1::pk_sent(crate::script::host::world1::PkTo::Conn(to), p.as_ref());
         super::moving::sent_conn(to, p.as_ref());
         crate::proto::batch::append(self.per_conn.entry(to).or_default(), p.as_ref());
     }
@@ -130,6 +129,8 @@ pub fn process(
     }
     // スクリプトの before イベントが読むワールドの入口（src/script/events.rs）
     crate::script::events::frame(sessions, shared, out, ents, rng, tick);
+    // 槍を構えて走っている人の突進の当たり（spear.rs）
+    super::spear::tick(sessions, shared, ents, out, rng);
     // 予約したボタン・燃えているかまど・開いている入れ物だけ進める
     for d in crate::game::dim::all() {
         let _dim = super::dim::enter(d);
@@ -187,11 +188,16 @@ pub fn process(
                                 out.push(other, pk::remove_actor(me.runtime_id as i64));
                             }
                             out.push(other, &my_add);
-                            // まだ「入った」を配っていない人（同じ回に入った・引き継いだ人）は、その人の番で送られる
-                            if !o.announced {
-                                continue;
-                            }
-                            out.push(id, list_pk(o));
+                        }
+                        // まだ「入った」を配っていない人（同じ回に入った・引き継いだ人）は、その人の番で送られる
+                        if other == id || !o.announced {
+                            continue;
+                        }
+                        // 一覧（肌つき）は次元に関係なく全員分（BDS 1.26.70.3 と同じ）。前は同じ次元の人の分だけで、
+                        // ネザー・エンドなど別の次元で入った人は、あとで同じ所へ来た人を一覧に持たず、
+                        // AddPlayer が来てもスティーブ（PlayerSkin も当てる相手がない）・見えないことがあった（12/13 Earth）
+                        out.push(id, list_pk(o));
+                        if o.dim == me.dim {
                             if me.resumed {
                                 out.push(id, pk::remove_actor(o.runtime_id as i64));
                             }
@@ -241,9 +247,17 @@ pub fn process(
                     let now = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
                     out.push(id, pk::update_block(p, now));
                 }
-                Event::Block(ev) => {
+                Event::Block(mut ev) => {
                     // スクリプト: playerInteractWithBlock（before で止める・after）。置くときの playerPlaceBlock は blocks/mod.rs
                     let mut after_use = None;
+                    // karo の signChange（看板の文字。止めたら元の文字を送り直す・書き換え。src/script/kevents_text.rs）
+                    let mut sign_after = None;
+                    if let super::blocks::BlockEv::SignEdit(p, data) = &mut ev {
+                        match crate::script::kevents_text::sign_before(sessions, shared, id, *p, data, out) {
+                            Err(()) => continue,
+                            Ok(a) => sign_after = a,
+                        }
+                    }
                     if let super::blocks::BlockEv::UseOn { pos, face, click, slot, first, .. } = &ev {
                         if crate::script::events::interact_block_before(me, shared, *pos, *face, *click, *first) {
                             super::blocks::revert_use(shared, out, id, *pos, *face);
@@ -261,6 +275,9 @@ pub fn process(
                     let unused = super::blocks::take_unused();
                     if let Some((pos, face, click, before, first)) = after_use.filter(|_| !unused) {
                         crate::script::events::interacted_block(&sessions[&id], shared, pos, face, click, before.as_ref(), first);
+                    }
+                    if let Some(a) = sign_after {
+                        crate::script::kevents_text::sign_after(sessions, shared, id, a);
                     }
                 }
                 Event::CommandBlock(u) => {
@@ -322,6 +339,7 @@ pub fn process(
                     }
                     let survival = me.game_mode == 0;
                     let mut drops = vec![];
+                    let by_silk = me.inv.held().and_then(|h| h.nbt.as_ref()).is_some_and(super::items::has_silk_touch);
                     if survival {
                         let held = me.inv.held().cloned();
                         let (d, mut xp) = shared.tables.drops_for(old, held.as_ref(), rng);
@@ -339,7 +357,7 @@ pub fn process(
                         }
                     }
                     // ブロックエンティティ・もう片方・支えの無くなったもの（src/game/blocks）
-                    super::blocks::broken(sessions, shared, p, old, survival, &mut drops, out, ents, rng);
+                    super::blocks::broken(sessions, shared, p, old, survival, Some((id, by_silk)), &mut drops, out, ents, rng);
                     for d in drops {
                         let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
                         let pos = [p[0] as f32 + 0.25 + rng.f32() * 0.5, p[1] as f32 + 0.25 + rng.f32() * 0.5, p[2] as f32 + 0.25 + rng.f32() * 0.5];
@@ -347,7 +365,7 @@ pub fn process(
                     }
                     if survival {
                         // 道具の耐久を減らす
-                        wear_held(sessions.get_mut(&id).unwrap(), shared, out, id);
+                        wear_held(sessions.get_mut(&id).unwrap(), shared, out, id, hard);
                     }
                     crate::script::events::broke(&sessions[&id], shared, p, old, held_before.as_ref());
                 }
@@ -495,6 +513,15 @@ pub fn process(
                         super::mobs::firework::launch(ents, sessions, shared, Some(id), p, [0.0; 3], tag, false, Some(id), out, rng);
                     }
                 },
+                Event::Hover(target) => {
+                    let text = super::mobs::interact_text(ents, sessions, shared, id, target, rng);
+                    let me = sessions.get_mut(&id).unwrap();
+                    if me.interact_text.as_deref() != Some(text.as_str()) {
+                        let p = pk::set_interact_text(me.runtime_id, me.client_tick, &text);
+                        me.queue(p);
+                        me.interact_text = Some(text);
+                    }
+                }
                 Event::Interact(target, click) => {
                     // スクリプト: playerInteractWithEntity（before で止める・after）
                     let held_before = crate::script::events::wants(crate::script::events::k::IWE).then(|| me.inv.held().cloned()).flatten();
@@ -571,6 +598,10 @@ pub fn process(
                             out.push(other, &p);
                         }
                     }
+                }
+                Event::BookEdit(r) => {
+                    // 本と羽ペン（karo の bookEdit を購読しているときだけここへ来る。src/script/kevents_text.rs）
+                    crate::script::kevents_text::book_edit(sessions, shared, id, *r);
                 }
                 Event::Command(line, origin) => {
                     super::commands::execute(sessions, shared, id, &line, &origin, out, ents, rng, tick);
@@ -708,24 +739,22 @@ pub(crate) fn player_inside(sessions: &HashMap<ConnId, Session>, p: [i32; 3], ri
     })
 }
 
-/// 手に持つ道具の耐久を 1 減らす（NBT の Damage）。壊れたら消す。
-pub(crate) fn wear_held(me: &mut Session, shared: &super::session::Shared, out: &mut Outbox, id: ConnId) {
+/// 掘った手の道具の耐久を減らす（NBT の Damage）。壊れたら消す。
+/// BDS 1.26.70.3 で測った（tools/use-cmp/dur/cases-wear.txt）: 道具 1・剣 2（クモの巣 5 個で 10）・硬さ 0 のブロック（たいまつ）は減らない・
+/// 耐久エンチャントは 1/(段+1) の確からしさ（III で石 30 個 → 9）・独自アイテム（durability と digger だけの物）は掘っても減らない
+pub(crate) fn wear_held(me: &mut Session, shared: &super::session::Shared, out: &mut Outbox, id: ConnId, hardness: f32) {
+    if hardness <= 0.0 {
+        return;
+    }
     let slot = me.inv.held_slot as usize;
     let Some(h) = me.inv.main[slot].clone() else { return };
     let Some(info) = shared.tables.info(h.id) else { return };
-    if info.durability <= 0 || info.tool.is_none() {
+    let Some((kind, _)) = &info.tool else { return };
+    if info.durability <= 0 {
         return;
     }
-    let mut h = h;
-    let mut tag = h.nbt.clone().unwrap_or_default();
-    let dmg = tag.int("Damage").unwrap_or(0) as i32 + 1;
-    let next = if dmg >= info.durability {
-        None
-    } else {
-        tag.insert("Damage", crate::proto::nbt::Value::Int(dmg));
-        h.nbt = Some(tag);
-        Some(h)
-    };
+    let n = if kind == "sword" { 2 } else { 1 };
+    let next = super::survival::damage_stack(h, n, info.durability);
     me.inv.set(inv::Inv::Main, slot, next);
     let sl = me.inv.main[slot].clone();
     out.push(id, inv::inventory_slot(0, slot as u32, &sl, &shared.tables));
@@ -735,7 +764,12 @@ pub(crate) fn wear_held(me: &mut Session, shared: &super::session::Shared, out: 
 pub(crate) fn break_ticks(me: &Session, shared: &super::session::Shared, block: u32) -> f32 {
     let t = &shared.tables;
     let Some(p) = t.blocks.get(&block) else { return 0.0 };
-    if p.hardness <= 0.0 {
+    // 硬さ −1（岩盤・バリア・destructible_by_mining: false の独自ブロック）はサバイバルでは壊れない
+    // （前は 0 と同じ「すぐ壊れる」扱いで、壊したと言ってくれば通していた）
+    if p.hardness < 0.0 {
+        return f32::INFINITY;
+    }
+    if p.hardness == 0.0 {
         return 0.0;
     }
     let held = me.inv.held();

@@ -157,7 +157,7 @@ impl Config {
                 ip = f[0].trim().parse().ok();
                 udp = first(f[2]);
                 if first(f[1]) != udp {
-                    eprintln!("karo-server: server-udp-ports の外と中の番号が違う（{v}）。karo は中の番号 {udp:?} を外にも知らせる");
+                    eprintln!("karo-server: server-udp-ports の外と中の番号が違う（{v}）。中の {udp:?} で受け、外の {:?} を知らせる", first(f[1]));
                 }
             } else {
                 eprintln!("karo-server: server-udp-ports の形が分からない（{v}）。使わない");
@@ -167,6 +167,18 @@ impl Config {
             }
         }
         (port, udp, ip)
+    }
+
+    /// server-udp-ports=<公開 IP>:<外>:<中> の「外」の最初の番号（外と中が同じなら None）
+    pub fn public_udp_from_props(&self) -> Option<u16> {
+        let v = self.props.get("server-udp-ports").map(|v| v.trim()).filter(|v| !v.is_empty())?;
+        let f: Vec<&str> = v.split(':').collect();
+        if f.len() != 3 {
+            return None;
+        }
+        let first = |r: &str| r.split('-').next().and_then(|x| x.trim().parse::<u16>().ok());
+        let (outer, inner) = (first(f[1])?, first(f[2])?);
+        (outer != inner).then_some(outer)
     }
 
     pub fn load(root: &Path) -> std::io::Result<Self> {
@@ -377,6 +389,7 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_DUMP_FULL",
     "KARO_ECHO",
     "KARO_ENH_ANY_XUID",
+    "KARO_ENT_FINE",
     "KARO_EXPORT_PREPARE_ONLY",
     "KARO_FEATURE_ORDER",
     "KARO_GATE",
@@ -423,9 +436,11 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_PHANTOM_TICKS",
     "KARO_PORT",
     "KARO_PREGEN",
+    "KARO_RECIPES_EARLY",
     "KARO_PUSH_STATS",
     "KARO_PROTO_CACHE",
     "KARO_PUBLIC_IP",
+    "KARO_PUBLIC_UDP_PORT",
     "KARO_RESTOCK_TICKS",
     "KARO_RS_DEBUG",
     "KARO_RS_STATS",

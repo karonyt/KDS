@@ -168,7 +168,7 @@
             Object.defineProperty(this, "packetSend", { value: new PacketSendBeforeEventSignal(), enumerable: true });
         }
     }
-    // 出来事（読むだけ。cancel は代入できるが効かない）
+    // 出来事（cancel = true でそのパケットを捨てる。packetReceive は受けたとき、packetSend は送る直前）
     class PacketReceivedBeforeEvent {
         constructor(id, size, sender) { this.cancel = false; Object.defineProperty(this, "packetId", { value: id, enumerable: true }); Object.defineProperty(this, "packetSize", { value: size, enumerable: true }); Object.defineProperty(this, "sender", { value: sender, enumerable: true }); }
     }

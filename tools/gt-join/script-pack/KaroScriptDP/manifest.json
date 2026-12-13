@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptDP",
+    "description": "karo-server の品の動的プロパティの試験用（gt-join itemdp）。動かす・持ち替え・入り直しで残るか",
+    "uuid": "3c0f7d2a-5b1e-4e8a-9d6c-7a2b1f4e8c01",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "3c0f7d2a-5b1e-4e8a-9d6c-7a2b1f4e8c02", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

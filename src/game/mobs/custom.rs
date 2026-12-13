@@ -98,6 +98,14 @@ pub struct St {
     pub trusted: Vec<i64>,
     pub anger: Vec<(crate::nethernet::server::ConnId, i32)>,
     pub beat_at: u64,
+    /// 12/13 の部品（custom_ai/parts.rs）: 眠っていたか（on_wake）・grows_crop で育てた数・peek の (開いている, 閉じる age)・
+    /// trail の前のマス・suspect_tracking の怪しい所・flocking の一匹狼か・hide で取った場所
+    pub p_asleep: bool,
+    pub p_crop: i32,
+    pub p_peek: (bool, u64),
+    pub p_trail: Option<[i32; 3]>,
+    pub p_suspect: Option<[f32; 3]>,
+    pub p_loner: Option<bool>,
     /// entity_sensor の前の答え
     pub es_prev: Vec<bool>,
     /// environment_sensor の前の答え（同じ出来事を毎 tick 起こさない）
@@ -178,6 +186,8 @@ pub struct Snap {
     pub target: Option<Id>,
     /// 人の runtime id（飼い主と比べる）
     pub uid: i64,
+    /// 体の向き（flocking・rotation_locked_to_vehicle）
+    pub yaw: f32,
 }
 
 const PLAYER_FAM: [&str; 2] = ["player", "mob"];
@@ -214,6 +224,7 @@ impl Snap {
             effects: m.effects.list.iter().map(|e| e.id).collect(),
             target: m.ai.target.map(Id::P).or(m.bpx.as_ref().and_then(|s| s.prey.map(Id::M))),
             uid: 0,
+            yaw: m.yaw,
         }
     }
     pub fn of_player(p: &PlayerView) -> Snap {
@@ -246,6 +257,7 @@ impl Snap {
             effects: vec![],
             target: None,
             uid: p.rid as i64,
+            yaw: p.yaw,
         }
     }
     pub fn is_family(&self, f: &str) -> bool {
@@ -1417,6 +1429,7 @@ fn player_stub() -> Snap {
         effects: vec![],
         target: None,
         uid: 0,
+        yaw: 0.0,
     }
 }
 

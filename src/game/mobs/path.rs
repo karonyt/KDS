@@ -51,6 +51,29 @@ impl Opts {
     }
 }
 
+thread_local! {
+    /// preferred_path（行動パック。ブロックごとの費用・跳ぶ費用・落ちてよい段数）
+    static PREF: std::cell::Cell<Option<&'static crate::game::bp::entity::parts::PrefPath>> = const { std::cell::Cell::new(None) };
+}
+
+/// preferred_path の費用で f を動かす（Bedrock の preferred_path: 道の下のブロックごとの cost、無いブロックは default_block_cost、
+/// 1 段登るごとに jump_cost、落ちるのは max_fall_blocks 段まで。費用の単位は距離 1 = 1 として足す＝推測）
+pub fn with_pref<R>(p: Option<&'static crate::game::bp::entity::parts::PrefPath>, f: impl FnOnce() -> R) -> R {
+    let prev = PREF.with(|d| d.replace(p));
+    let r = f();
+    PREF.with(|d| d.set(prev));
+    r
+}
+
+fn pref_cost(t: &mut Terrain, sh: &Shared, cur: [i32; 3], np: [i32; 3]) -> u32 {
+    let Some(p) = PREF.with(|d| d.get()) else { return 0 };
+    let below = t.block(sh, [np[0], np[1] - 1, np[2]]);
+    let name = sh.blocks.by_hash(below).map(|b| b.name.as_str()).unwrap_or("");
+    let c = p.blocks.iter().find(|(l, _)| l.iter().any(|n| n == name)).map(|x| x.1).unwrap_or(p.default_cost);
+    let j = if np[1] > cur[1] { p.jump_cost } else { 0.0 };
+    ((c + j).max(0.0) * 100.0) as u32
+}
+
 /// navigation の値で f を動かす
 pub fn with_opts<R>(o: Option<Opts>, f: impl FnOnce() -> R) -> R {
     let prev = OPTS.with(|d| d.replace(o));
@@ -262,8 +285,9 @@ impl Search<'_> {
                 }
             }
             Cell::Air => {
-                // 落ちる（3 段まで）
-                for dy in 1..=3 {
+                // 落ちる（3 段まで。preferred_path の max_fall_blocks があればその段数）
+                let fall = PREF.with(|d| d.get()).map_or(3, |p| p.max_fall.max(1));
+                for dy in 1..=fall {
                     let q = [np[0], np[1] - dy, np[2]];
                     match self.look(t, sh, q) {
                         c @ Cell::Open { .. } => return Some((q, c)),
@@ -341,7 +365,7 @@ pub fn find_nodes(t: &mut Terrain, sh: &Shared, start: [i32; 3], goal: [i32; 3],
             if closed.contains_key(&np) {
                 continue;
             }
-            let ng = g + (dist(cur, np) * 100.0) as u32 + malus;
+            let ng = g + (dist(cur, np) * 100.0) as u32 + malus + pref_cost(t, sh, cur, np);
             if came.get(&np).is_none_or(|x| ng < x.1) {
                 came.insert(np, (cur, ng, floor, nocut));
                 let hn = h(np);

@@ -32,6 +32,8 @@ pub struct BdsTree {
     mid: std::ops::Range<usize>,
     /// 列挙の名前（並びが番号）と、列挙の中身（数を除く）
     enum_names: Vec<String>,
+    /// 列挙の中身（values の番号）
+    enums: Vec<Vec<u32>>,
     enums_raw: std::ops::Range<usize>,
     /// チェーンの列挙（数も含む）
     chained_enums: std::ops::Range<usize>,
@@ -137,7 +139,7 @@ fn parse(body: Vec<u8>) -> crate::proto::io::Result<BdsTree> {
     }
     let soft_raw = soft_start..r.off;
     let constraints = r.off..body.len();
-    Ok(BdsTree { body, values, mid, enum_names, enums_raw, chained_enums, soft_count, soft_raw, constraints, head, tail, commands, by_name })
+    Ok(BdsTree { body, values, mid, enum_names, enums, enums_raw, chained_enums, soft_count, soft_raw, constraints, head, tail, commands, by_name })
 }
 
 static TREE: OnceLock<BdsTree> = OnceLock::new();
@@ -154,6 +156,12 @@ pub fn tree() -> &'static BdsTree {
 }
 
 impl BdsTree {
+    /// 列挙（名前で）の値の一覧。無い列挙なら空。
+    pub fn enum_values(&self, name: &str) -> Vec<&str> {
+        let Some(i) = self.enum_names.iter().position(|n| n == name) else { return vec![] };
+        self.enums[i].iter().filter_map(|&v| self.values.get(v as usize).map(|s| s.as_str())).collect()
+    }
+
     /// 名前か別名から引く。
     pub fn get(&self, name: &str) -> Option<&BdsCommand> {
         self.by_name.get(name).map(|&i| &self.commands[i])

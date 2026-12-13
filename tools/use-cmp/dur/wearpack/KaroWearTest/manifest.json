@@ -1,0 +1,29 @@
+{
+ "format_version": 2,
+ "header": {
+  "name": "KaroWearTest",
+  "description": "\u8010\u4e45\u306e\u6e1b\u308a\u65b9\u306e\u8a66\u9a13",
+  "uuid": "7c1e2f4a-9b3d-4e5f-8a6b-1d2c3e4f5a61",
+  "version": [
+   1,
+   0,
+   0
+  ],
+  "min_engine_version": [
+   1,
+   21,
+   90
+  ]
+ },
+ "modules": [
+  {
+   "type": "data",
+   "uuid": "7c1e2f4a-9b3d-4e5f-8a6b-1d2c3e4f5a62",
+   "version": [
+    1,
+    0,
+    0
+   ]
+  }
+ ]
+}

@@ -67,6 +67,14 @@ fn item_json_in<'a>(t: &crate::game::items::Tables, s: &'a Stack, mut raw_dp: Op
         j["m"] = s.meta.into();
     }
     let Some(nbt) = &s.nbt else { return j };
+    // BDS の品の動的プロパティが移っていない物（stack_from_nbt を通らずに来た物）: 写しで移してから見せる（item_dp.rs）
+    if nbt.get(crate::game::item_dp::BDS_KEY).is_some() {
+        let mut c = s.clone();
+        if let Some(n) = &mut c.nbt {
+            crate::game::item_dp::adopt(n);
+        }
+        return item_json_in(t, &c, None);
+    }
     let mut rest = Compound::new();
     for (k, v) in &nbt.0 {
         match k.as_str() {
@@ -135,6 +143,11 @@ fn item_json_in<'a>(t: &crate::game::items::Tables, s: &'a Stack, mut raw_dp: Op
         j["x"] = hex(&crate::proto::nbt::to_bytes(Enc::LittleEndian, &rest)).into();
     }
     j
+}
+
+/// item_from_json（ほかの host/*.rs から）
+pub(super) fn item_from_json_pub(w: &W, j: &serde_json::Value) -> Option<Stack> {
+    item_from_json(w, j)
 }
 
 /// JS の ItemStack の中身 → 持ち物の 1 つ
@@ -265,23 +278,104 @@ fn loc(w: &W, kind: i32, owner: &str) -> Option<Loc> {
     }
 }
 
-/// 入れ物の中身を全部（写し）。入れ物が無ければ None
+/// スクリプトが読んだ入れ物の中身の写し（位置 → 読む前に控えたチャンクの番号・入れ物の場所（ラージチェストは 2 つ）・中身）。
+/// tick をまたいで使う。チャンクが 1 つでも変わったら（ブロック・ブロックエンティティ・ホッパー・setblock・閉じたときの書き戻しは
+/// どれも world::source の Edited を通る＝chunk_gen が進む）使わない。開いている人がいる入れ物・かまどなど（BlockWorld に読み込まれた物）は
+/// 中身が BlockWorld にあるので覚えず、写しがあっても使う前に BlockWorld に無いことを確かめる。
+/// （12/13 Earth: アドオンが毎 tick 入れ物を 1 マスずつ読み、そのたびにチャンクのブロックエンティティを全部読み直していた）
+type Slots = std::rc::Rc<Vec<Option<Stack>>>;
+struct BlockMemo {
+    gens: Vec<(i32, i32, u64)>,
+    parts: Vec<[i32; 3]>,
+    items: Slots,
+}
+thread_local! {
+    static BLOCK_READ: std::cell::RefCell<HashMap<(i32, [i32; 3]), BlockMemo>> = std::cell::RefCell::new(HashMap::new());
+}
+/// 写しの数の上限（超えたら全部捨てる）
+const BLOCK_READ_CAP: usize = 4096;
+
+/// KARO_BLOCK_READ_MEMO=0 で写しを使わない（毎回読む。比べる・戻す用）
+fn block_memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("KARO_BLOCK_READ_MEMO").map(|v| v != "0").unwrap_or(true))
+}
+
+/// 入れ物の中身（読み込まれている入れ物か＝写しを覚えてよくないか、と入れ物の場所も返す）
+fn read_block_uncached(w: &W, dim: i32, p: [i32; 3]) -> (Option<Vec<Option<Stack>>>, bool, Vec<[i32; 3]>) {
+    let _d = crate::game::dim::enter(dim);
+    let Some(c) = crate::game::blocks::place::Ctx::new(w.shared) else { return (None, false, vec![]) };
+    let mut acc = crate::game::blocks::hopper::Acc::new(&c);
+    let mut bw = w.shared.bw().lock().unwrap();
+    let Some(cont) = acc.open(&mut bw, p) else { return (None, false, vec![]) };
+    let items = cont.items.clone();
+    let loaded = cont.is_loaded();
+    let parts = cont.parts.clone();
+    acc.close(&mut bw, &mut HashMap::new(), &mut crate::game::players::Outbox::new(), cont);
+    (Some(items), loaded, parts)
+}
+
+/// 入れ物の中身（写しがあればそれ。Rc なので 1 マスだけ読むときに全部を写さない）
+fn read_block(w: &W, dim: i32, p: [i32; 3]) -> Option<Slots> {
+    use crate::world::source::chunk_gen;
+    if !block_memo_on() {
+        return read_block_uncached(w, dim, p).0.map(std::rc::Rc::new);
+    }
+    let hit = BLOCK_READ.with(|c| {
+        let c = c.borrow();
+        let m = c.get(&(dim, p))?;
+        m.gens.iter().all(|&(cx, cz, g)| chunk_gen(dim, cx, cz) == g).then(|| (m.items.clone(), m.parts.clone()))
+    });
+    if let Some((v, parts)) = hit {
+        let _d = crate::game::dim::enter(dim);
+        let bw = w.shared.bw().lock().unwrap();
+        if parts.iter().all(|q| !bw.is_loaded_part(*q)) {
+            return Some(v);
+        }
+    }
+    // 読む前にチャンクの番号を控える（ラージチェストの相手は隣のチャンクにありうる）。読んでいる間に変わったら次は読み直す
+    let (cx, cz) = (p[0] >> 4, p[2] >> 4);
+    let pre: [(i32, i32, u64); 5] = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].map(|(dx, dz)| (cx + dx, cz + dz, chunk_gen(dim, cx + dx, cz + dz)));
+    let (v, loaded, parts) = read_block_uncached(w, dim, p);
+    let v = v.map(std::rc::Rc::new);
+    // 開いている人がいる・かまどなどは BlockWorld の中身が正で、プレイヤーの操作でチャンクを変えずに変わるので覚えない
+    if loaded || v.is_none() || parts.is_empty() {
+        return v;
+    }
+    let mut gens: Vec<(i32, i32, u64)> = vec![];
+    for q in &parts {
+        let k = (q[0] >> 4, q[2] >> 4);
+        let Some(&(_, _, g)) = pre.iter().find(|e| (e.0, e.1) == k) else { return v };
+        if !gens.iter().any(|e| (e.0, e.1) == k) {
+            gens.push((k.0, k.1, g));
+        }
+    }
+    BLOCK_READ.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= BLOCK_READ_CAP {
+            c.clear();
+        }
+        c.insert((dim, p), BlockMemo { gens, parts, items: v.clone()? });
+        Some(())
+    });
+    v
+}
+
+/// 中身を読むだけのとき（入れ物ブロックは写しをそのまま渡す）
+fn read_view(w: &W, l: Loc) -> Option<Slots> {
+    match l {
+        Loc::Block(dim, p) => read_block(w, dim, p),
+        _ => read_all(w, l).map(std::rc::Rc::new),
+    }
+}
+
 fn read_all(w: &W, l: Loc) -> Option<Vec<Option<Stack>>> {
     match l {
         Loc::Player(cn, inv) => {
             let s = w.sessions.get(&cn)?;
             Some(s.inv.slots(inv).iter().map(|x| x.clone().filter(|x| !x.is_empty())).collect())
         }
-        Loc::Block(dim, p) => {
-            let _d = crate::game::dim::enter(dim);
-            let c = crate::game::blocks::place::Ctx::new(w.shared)?;
-            let mut acc = crate::game::blocks::hopper::Acc::new(&c);
-            let mut bw = w.shared.bw().lock().unwrap();
-            let cont = acc.open(&mut bw, p)?;
-            let items = cont.items.clone();
-            acc.close(&mut bw, &mut HashMap::new(), &mut crate::game::players::Outbox::new(), cont);
-            Some(items)
-        }
+        Loc::Block(dim, p) => read_block(w, dim, p).map(|v| (*v).clone()),
         Loc::MobHand(r) => Some(vec![w.ents.mobs.list.get(&r)?.equipment.clone()]),
         Loc::BeSlots(dim, p) => be_slots::read(w, dim, p),
         Loc::MobInv(r) => {
@@ -297,6 +391,7 @@ fn read_one(w: &W, l: Loc, slot: usize) -> Option<Stack> {
     match l {
         Loc::Player(cn, inv) => w.sessions.get(&cn)?.inv.get(inv, slot).cloned(),
         Loc::MobHand(r) if slot == 0 => w.ents.mobs.list.get(&r)?.equipment.clone().filter(|s| !s.is_empty()),
+        Loc::Block(dim, p) => read_block(w, dim, p)?.get(slot).cloned().flatten(),
         _ => read_all(w, l)?.get(slot).cloned().flatten(),
     }
 }
@@ -383,10 +478,14 @@ fn to_js<'js>(c: &Ctx<'js>, j: Option<String>) -> Result<Value<'js>> {
 
 // ---- 鯖移動で運ぶ隠しの欄 karo:carry（KARO_ITEM_CARRY=on のときだけ） ----
 //
-// アドオン（MakeCountry の transfer.ts）は持ち物を typeId・数・名前・説明文・エンチャント・耐久・動的プロパティ・ポーションだけで
-// Core に保存する。aux（効能付きの矢・ヤギの角笛など）と、そのほかの NBT（染めた革・旗の模様・花火・壺・地図の番号など）は落ちる。
-// on のときは、表せない中身のある物にだけ動的プロパティ karo:carry を見せる（20-inventory.js）。アドオンはそれを dyp として保存し、
-// 行き先で setDynamicProperty で戻すので、そこで元の aux と NBT に戻す。中の地図は中身ごと運び、行き先の番号に付け替える（maps::carry_in）。
+// アドオン（MakeCountry の portable-item-codec.ts）は持ち物を typeId・数・名前・説明文・エンチャント・耐久・動的プロパティ・ポーション・
+// ロック・死んでも残る・置ける/壊せる・壊れない・染めの色（と、品の inventory 部品があれば中身）で Core に保存する。
+// aux（効能付きの矢・ヤギの角笛・怪しいシチューなど）と、そのほかの NBT（旗の模様・花火・壺・本・地図の番号など）は落ちる。
+// on のときは、それを持つ物にだけ動的プロパティ karo:carry を見せる（20-inventory.js）。アドオンはそれを dyp として保存し、
+// 行き先で setDynamicProperty で戻すので、そこで元の aux と NBT に戻す。
+// - 地図は絵を入れず札（出どころ・送り元の口と番号・形）だけ。行き先の karo が送り元の口から絵を取る（game/maps.rs の carry_in）。
+// - アドオンの上限（1 品 12 万字・全体 40 万字・超えると移動を断る）に触れないよう、1 つ CARRY_MAX_ONE 字・同じ tick に
+//   CARRY_MAX_TICK 字まで。超える物には付けない（今まで通り落ちる）。
 // 行き先が BDS だと、重ねられる物で setDynamicProperty が投げ、アドオンの預かりに回る（今と違う）ので、既定は off。
 
 /// KARO_ITEM_CARRY=on
@@ -395,14 +494,49 @@ pub(crate) fn carry_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("KARO_ITEM_CARRY").is_ok_and(|v| matches!(v.trim(), "on" | "1" | "true")))
 }
 
-/// アドオンが自分で保存する NBT の鍵（これだけの物には karo:carry を付けない）
+/// karo:carry 1 つの上限（字）
+const CARRY_MAX_ONE: usize = 4096;
+/// 同じ tick に出す karo:carry の合計の上限（字。アドオンは持ち物を 1 tick で読む。全体 40 万字の上限に余りを残す）
+const CARRY_MAX_TICK: usize = 24576;
+static CARRY_TICK: std::sync::Mutex<(u64, usize)> = std::sync::Mutex::new((u64::MAX, 0));
+
+/// アドオンが自分で保存する NBT の鍵（これだけの物には karo:carry を付けない。20-inventory.js の _carryNeed と同じ）
+/// 色（customColor）は入れない: 革の防具・花火の星などは染めの部品（Dyeable）を見せない（BDS 1.26.70.3 と同じ。見せるのは狼の鎧だけ）ので、
+/// アドオンの dyeColor は空になり、色は karo:carry でしか運べない（12/13 carry-real の試験: 入れていた 17bfc20 で革の色が落ちた）
+/// karo_dp_bds_old（item_dp.rs。合わせたときに隠れた元の BDS の値）は運ばない（戻すときにこの鯖の記録から使う）
+const CARRY_ADDON_KEYS: &[&str] = &["ench", "Damage", "karo_dp", crate::game::item_dp::SHADOW_KEY, "minecraft:item_lock", "minecraft:keep_on_death", "CanPlaceOn", "CanDestroy", "Unbreakable"];
+
+/// 中身の入れ物の鍵（シュルカーボックスの Items・バンドルの中身と重さ）
+const CARRY_CONTENT_KEYS: [&str; 3] = ["Items", crate::game::bundle::CONTENT, crate::game::bundle::WEIGHT];
+
+/// own_contents（スクリプトに中身＝ItemInventoryComponent を見せる物。シュルカーボックス・バンドル）なら中身を抜く。
+/// アドオンは中身を 1 つずつ自分で保存して戻す（MakeCountry の portable-item-codec の storage）ので、運ぶと同じものを 2 回持つ
+/// （12/13 carry-real: 地図入りのシュルカーで 1 品 12 万字を超え、移動そのものが止まった）
+fn carry_strip(s: &Stack, own_contents: bool) -> std::borrow::Cow<'_, Stack> {
+    if !own_contents || !s.nbt.as_ref().is_some_and(|n| n.0.iter().any(|(k, _)| CARRY_CONTENT_KEYS.contains(&k.as_str()))) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut x = s.clone();
+    if let Some(n) = &mut x.nbt {
+        n.0.retain(|(k, _)| !CARRY_CONTENT_KEYS.contains(&k.as_str()));
+        if n.0.is_empty() {
+            x.nbt = None;
+        }
+    }
+    std::borrow::Cow::Owned(x)
+}
+
+/// karo:carry が要るか（上限は見ない。getDynamicPropertyIds 用で、tick の上限を使わない）
+pub(crate) fn carry_need(s: &Stack, own_contents: bool) -> bool {
+    !carry_plain(&carry_strip(s, own_contents))
+}
+
 fn carry_plain(s: &Stack) -> bool {
     s.meta == 0
         && s.nbt.as_ref().is_none_or(|n| {
             n.0.iter().all(|(k, v)| match k.as_str() {
-                "ench" | "Damage" | "karo_dp" => true,
                 "display" => matches!(v, Nbt::Compound(d) if d.0.iter().all(|(k, _)| k == "Name" || k == "Lore")),
-                _ => false,
+                k => CARRY_ADDON_KEYS.contains(&k),
             })
         })
 }
@@ -450,21 +584,37 @@ fn remap_map_ids(v: &mut Nbt, map: &HashMap<i64, i64>) {
     }
 }
 
-/// 物 → karo:carry の文字（"k1:" + zlib + base64 の NBT {Name, Damage(aux), tag, maps: [{origin, data}]}）。要らない物は None
-pub(crate) fn carry_out(shared: &crate::game::session::Shared, s: &Stack) -> Option<String> {
+/// 物 → karo:carry の文字（"k2:" + zlib + base64 の NBT {Name, Damage(aux), tag, maps: [札]}）。要らない物・上限を越える物は None
+pub(crate) fn carry_out(shared: &crate::game::session::Shared, tick: u64, s: &Stack, own_contents: bool) -> Option<String> {
     use base64::Engine;
+    let stripped = carry_strip(s, own_contents);
+    let s: &Stack = &stripped;
     if carry_plain(s) {
         return None;
     }
     let mut c = Compound::new().with("Name", Nbt::String(shared.tables.name(s.id).to_string())).with("Damage", Nbt::Int(s.meta as i32));
     if let Some(n) = &s.nbt {
         let mut tag = n.clone();
-        tag.0.retain(|(k, _)| k != "karo_dp");
+        tag.0.retain(|(k, _)| k != "karo_dp" && k != crate::game::item_dp::SHADOW_KEY);
         let mut ids = vec![];
         walk_map_ids(&Nbt::Compound(tag.clone()), &mut ids);
         let maps: Vec<Nbt> = ids
             .into_iter()
-            .filter_map(|id| crate::game::maps::carry_out(shared, id).map(|(o, d)| Nbt::Compound(Compound::new().with("id", Nbt::Long(id)).with("origin", Nbt::String(o)).with("data", Nbt::Compound(d)))))
+            .filter_map(|id| {
+                let r = crate::game::maps::carry_out(shared, id)?;
+                let mut m = Compound::new()
+                    .with("id", Nbt::Long(id))
+                    .with("origin", Nbt::String(r.origin))
+                    .with("dim", Nbt::Int(r.dim))
+                    .with("scale", Nbt::Byte(r.scale as i8))
+                    .with("cx", Nbt::Int(r.cx))
+                    .with("cz", Nbt::Int(r.cz))
+                    .with("locked", Nbt::Byte(r.locked as i8));
+                if let Some(u) = r.src_url {
+                    m.insert("url", Nbt::String(u));
+                }
+                Some(Nbt::Compound(m))
+            })
             .collect();
         if !maps.is_empty() {
             c.insert("maps", Nbt::List(10, maps));
@@ -472,18 +622,35 @@ pub(crate) fn carry_out(shared: &crate::game::session::Shared, s: &Stack) -> Opt
         c.insert("tag", Nbt::Compound(tag));
     }
     let raw = crate::proto::nbt::to_bytes(Enc::LittleEndian, &c);
-    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
     std::io::Write::write_all(&mut z, &raw).ok()?;
-    Some(format!("k1:{}", base64::engine::general_purpose::STANDARD.encode(z.finish().ok()?)))
+    let out = format!("k2:{}", base64::engine::general_purpose::STANDARD.encode(z.finish().ok()?));
+    if out.len() > CARRY_MAX_ONE {
+        return None;
+    }
+    let mut b = CARRY_TICK.lock().unwrap();
+    if b.0 != tick {
+        *b = (tick, 0);
+    }
+    if b.1 + out.len() > CARRY_MAX_TICK {
+        return None;
+    }
+    b.1 += out.len();
+    Some(out)
 }
 
-/// karo:carry を物 cur に戻す。種類が違えば何もしない（None）。数はそのまま、アドオンが自分で戻した名前・説明文・エンチャント・耐久・
-/// 動的プロパティは cur のものを使い、ほか（aux と NBT）は運んできたものにする
+/// karo:carry を物 cur に戻す。種類が違えば何もしない（None）。数はそのまま、アドオンが自分で戻した欄（CARRY_ADDON_KEYS と
+/// 名前・説明文）は cur のものを使い、ほか（aux と NBT）は運んできたものにする
 pub(crate) fn carry_in(shared: &crate::game::session::Shared, cur: &Stack, text: &str) -> Option<Stack> {
     use base64::Engine;
-    let b = base64::engine::general_purpose::STANDARD.decode(text.strip_prefix("k1:")?).ok()?;
+    // k1: 前の形（地図の絵ごと。12/13 14:31〜 本番の ba610d5 が Core に残したもの）も受ける
+    let (k1, body) = match text.strip_prefix("k2:") {
+        Some(b) => (false, b),
+        None => (true, text.strip_prefix("k1:")?),
+    };
+    let b = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
     let mut raw = vec![];
-    std::io::Read::read_to_end(&mut std::io::Read::take(flate2::read::ZlibDecoder::new(&b[..]), 16 << 20), &mut raw).ok()?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(flate2::read::ZlibDecoder::new(&b[..]), if k1 { 16 << 20 } else { 1 << 20 }), &mut raw).ok()?;
     let c = crate::proto::nbt::read_compound(&mut crate::proto::io::Reader::new(&raw), Enc::LittleEndian).ok()?;
     let name = c.str("Name")?;
     if name != shared.tables.name(cur.id) {
@@ -491,13 +658,29 @@ pub(crate) fn carry_in(shared: &crate::game::session::Shared, cur: &Stack, text:
     }
     let meta = c.int("Damage").unwrap_or(0) as u32;
     let mut tag = c.compound("tag").cloned().unwrap_or_default();
-    // 地図: この鯖に入れて番号を付け替える
+    // 地図: この鯖の番号にする（絵は送り元の口から後で取る）
     let mut remap = HashMap::new();
     if let Some(Nbt::List(_, l)) = c.get("maps") {
         for m in l {
             let Nbt::Compound(m) = m else { continue };
-            let (Some(id), Some(o), Some(d)) = (m.int("id"), m.str("origin"), m.compound("data")) else { continue };
-            if let Some(n) = crate::game::maps::carry_in(shared, o, d) {
+            let (Some(id), Some(origin)) = (m.int("id"), m.str("origin")) else { continue };
+            if k1 {
+                if let Some(n) = m.compound("data").and_then(|d| crate::game::maps::carry_in_data(shared, origin, d)) {
+                    remap.insert(id, n);
+                }
+                continue;
+            }
+            let r = crate::game::maps::CarryRef {
+                origin: origin.to_string(),
+                src_id: id,
+                src_url: m.str("url").map(|s| s.to_string()),
+                dim: m.int("dim").unwrap_or(0) as i32,
+                scale: m.int("scale").unwrap_or(0).clamp(0, 4) as u8,
+                cx: m.int("cx").unwrap_or(0) as i32,
+                cz: m.int("cz").unwrap_or(0) as i32,
+                locked: m.int("locked").unwrap_or(0) != 0,
+            };
+            if let Some(n) = crate::game::maps::carry_in(shared, &r) {
                 remap.insert(id, n);
             }
         }
@@ -510,7 +693,7 @@ pub(crate) fn carry_in(shared: &crate::game::session::Shared, cur: &Stack, text:
     }
     // アドオンが戻した欄は cur から
     let curn = cur.nbt.clone().unwrap_or_default();
-    tag.0.retain(|(k, _)| !matches!(k.as_str(), "ench" | "Damage" | "karo_dp"));
+    tag.0.retain(|(k, _)| !CARRY_ADDON_KEYS.contains(&k.as_str()));
     let mut display = match tag.get("display") {
         Some(Nbt::Compound(d)) => d.clone(),
         _ => Compound::new(),
@@ -528,8 +711,16 @@ pub(crate) fn carry_in(shared: &crate::game::session::Shared, cur: &Stack, text:
         tag.insert("display", Nbt::Compound(display));
     }
     for (k, v) in &curn.0 {
-        if matches!(k.as_str(), "ench" | "Damage" | "karo_dp") {
+        if CARRY_ADDON_KEYS.contains(&k.as_str()) {
             tag.insert(k, v.clone());
+        }
+    }
+    // 中身を運ばなかった入れ物（carry_strip）: 中身は cur のまま（アドオンが自分で戻す）
+    if !tag.0.iter().any(|(k, _)| CARRY_CONTENT_KEYS.contains(&k.as_str())) {
+        for (k, v) in &curn.0 {
+            if CARRY_CONTENT_KEYS.contains(&k.as_str()) {
+                tag.insert(k, v.clone());
+            }
         }
     }
     let block_rid = shared.tables.item_block(name, meta);
@@ -542,9 +733,16 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     o.set("carry_on", carry_enabled())?;
     o.set(
         "carry_out",
-        Function::new(ctx.clone(), |json: String| -> Option<String> {
+        Function::new(ctx.clone(), |json: String, own_contents: rquickjs::function::Opt<bool>| -> Option<String> {
             let j = serde_json::from_str::<serde_json::Value>(&json).ok()?;
-            with_w(|w| carry_out(w.shared, &item_from_json(w, &j)?)).flatten()
+            with_w(|w| carry_out(w.shared, w.tick, &item_from_json(w, &j)?, own_contents.0.unwrap_or(false))).flatten()
+        })?,
+    )?;
+    o.set(
+        "carry_need",
+        Function::new(ctx.clone(), |json: String, own_contents: bool| -> bool {
+            let Ok(j) = serde_json::from_str::<serde_json::Value>(&json) else { return false };
+            with_w(|w| Some(carry_need(&item_from_json(w, &j)?, own_contents))).flatten().unwrap_or(false)
         })?,
     )?;
     o.set(
@@ -600,7 +798,8 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 Some(match l {
                     Loc::Player(cn, inv) => w.sessions.get(&cn)?.inv.slots(inv).len(),
                     Loc::MobHand(_) => 1,
-                    Loc::Block(..) | Loc::MobInv(_) | Loc::BeSlots(..) => read_all(w, l)?.len(),
+                    Loc::Block(dim, p) => read_block(w, dim, p)?.len(),
+                    Loc::MobInv(_) | Loc::BeSlots(..) => read_all(w, l)?.len(),
                 } as f64)
             })
             .flatten()
@@ -624,7 +823,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
         Function::new(ctx.clone(), |c: Ctx<'js>, kind: f64, owner: String| -> Result<Value<'js>> {
             let j = with_w(|w| {
                 let l = loc(w, kind as i32, &owner)?;
-                let v: Vec<serde_json::Value> = read_all(w, l)?.iter().map(|s| s.as_ref().map(|s| item_json(w, s)).unwrap_or(serde_json::Value::Null)).collect();
+                let v: Vec<serde_json::Value> = read_view(w, l)?.iter().map(|s| s.as_ref().map(|s| item_json(w, s)).unwrap_or(serde_json::Value::Null)).collect();
                 Some(serde_json::Value::Array(v).to_string())
             })
             .flatten();
@@ -639,7 +838,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 let l = loc(w, kind as i32, &owner)?;
                 Some(match l {
                     Loc::Player(cn, inv) => w.sessions.get(&cn)?.inv.slots(inv).iter().filter(|x| x.as_ref().is_none_or(|s| s.is_empty())).count(),
-                    _ => read_all(w, l)?.iter().filter(|x| x.is_none()).count(),
+                    _ => read_view(w, l)?.iter().filter(|x| x.is_none()).count(),
                 } as f64)
             })
             .flatten()
@@ -898,5 +1097,27 @@ mod be_slots {
         let pkt = crate::game::blocks::block_actor_data(p, &b);
         w.out.broadcast(w.sessions, &pkt, None);
         true
+    }
+}
+
+#[cfg(test)]
+mod item_dp_tests {
+    use super::*;
+    use crate::proto::nbt::{Compound, Value as Nbt};
+
+    /// stack_from_nbt を通らずに来た BDS の形の品も、スクリプトには dp として見せる（item_dp.rs）
+    #[test]
+    fn script_sees_bds_dynamic_properties() {
+        static T: std::sync::OnceLock<crate::game::items::Tables> = std::sync::OnceLock::new();
+        let t = T.get_or_init(|| crate::game::items::Tables::load(&crate::data::vanilla_items()));
+        let dp = Compound::new().with("362df8ab-0aa0-43ff-b4b7-2469abecb558", Nbt::Compound(Compound::new().with("bp:data:len", Nbt::Double(1.0)).with("bp:data_0", Nbt::String("[]".into()))));
+        let s = Stack { id: t.by_name("minecraft:diamond_sword").unwrap().id, meta: 0, count: 1, block_rid: 0, nbt: Some(Compound::new().with(crate::game::item_dp::BDS_KEY, Nbt::Compound(dp))), stack_id: 0 };
+        let j = item_json_t(t, &s);
+        assert_eq!(j["dp"], serde_json::json!({"bp:data:len": 1.0, "bp:data_0": "[]"}));
+        // 書き戻すと karo_dp だけになる（DynamicProperties は残らない）
+        let back = item_from_json_t(t, &j).unwrap();
+        let n = back.nbt.unwrap();
+        assert!(n.get(crate::game::item_dp::BDS_KEY).is_none());
+        assert!(n.str("karo_dp").is_some());
     }
 }

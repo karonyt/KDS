@@ -282,7 +282,8 @@ fn keep_on_ram(name: &str) -> bool {
 }
 
 /// 箱の中のブロックを壊して落とす（壊せる物だけ・ブロックエンティティは残す）。壊した数
-fn break_box(shared: &Shared, sessions: &HashMap<ConnId, Session>, ents: &mut Entities, min: [i32; 3], max: [i32; 3], out: &mut Outbox, rng: &mut Rng) -> usize {
+#[allow(clippy::too_many_arguments)]
+fn break_box(shared: &Shared, sessions: &HashMap<ConnId, Session>, ents: &mut Entities, min: [i32; 3], max: [i32; 3], out: &mut Outbox, rng: &mut Rng, src: &serde_json::Value) -> usize {
     let Some(w) = shared.world() else { return 0 };
     let (lo, hi) = crate::world::terrain_gen::y_range(crate::game::dim::current());
     let (min, max) = ([min[0], min[1].max(lo), min[2]], [max[0], max[1].min(hi - 1), max[2]]);
@@ -311,11 +312,19 @@ fn break_box(shared: &Shared, sessions: &HashMap<ConnId, Session>, ents: &mut En
             }
         }
     }
+    // karo.blockChange（Mob。source はウィザー）: 止められた所は壊さない
+    let mut kb_after = vec![];
+    if crate::script::kevents_blocks::on(crate::script::kevents_blocks::MOB) {
+        let mut l: Vec<([i32; 3], u32, u32)> = list.iter().map(|&(p, r)| (p, r, shared.air)).collect();
+        kb_after = crate::script::kevents_blocks::filter_list(shared, crate::game::dim::current(), &mut l, crate::script::kevents_blocks::MOB, &|| src.clone());
+        list = l.into_iter().map(|(p, r, _)| (p, r)).collect();
+    }
     if list.is_empty() {
         return 0;
     }
     let changes: Vec<([i32; 3], u32)> = list.iter().map(|(p, _)| (*p, shared.air)).collect();
     w.set_blocks(&changes, &shared.blocks, shared.air, shared.fallback_block);
+    crate::script::kevents_blocks::post_all(kb_after);
     for p in pk::update_sub_chunk_blocks(&changes) {
         out.broadcast(sessions, &p, None);
     }
@@ -585,8 +594,9 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
     mb.ai.x.wb = Some(h);
     if grief {
         let mut n = 0;
+        let src = if !boxes.is_empty() && crate::script::kevents_blocks::on(crate::script::kevents_blocks::MOB) { m.list.get(&rid).map(crate::script::kevents_blocks::mob_src).unwrap_or_default() } else { serde_json::Value::Null };
         for (lo, hi) in boxes {
-            n += break_box(shared, sessions, ents, lo, hi, out, rng);
+            n += break_box(shared, sessions, ents, lo, hi, out, rng, &src);
         }
         if n > 0 {
             out.broadcast(sessions, &mob_sound("break.block", mbpos, ID), None);
@@ -746,9 +756,12 @@ pub fn rose(mb: &Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMap<C
     let below = w.block_at([b[0], b[1] - 1, b[2]], &shared.blocks, shared.air, shared.fallback_block).and_then(|h| shared.blocks.by_hash(h)).map(|x| x.name.clone()).unwrap_or_default();
     let soil = matches!(below.trim_start_matches("minecraft:"), "grass_block" | "dirt" | "coarse_dirt" | "podzol" | "farmland" | "mycelium" | "rooted_dirt" | "moss_block" | "mud" | "muddy_mangrove_roots" | "netherrack" | "soul_sand" | "soul_soil" | "pale_moss_block");
     if shared.body.gamerules.bool("mobgriefing") && here == Some(shared.air) && soil {
-        w.set_block(b, rose, &shared.blocks, shared.air, shared.fallback_block);
-        out.broadcast(sessions, &pk::update_block(b, rose), None);
-        return;
+        // karo.blockChange（Mob。source は死んだモブ）。止められたら物で落とす
+        if let Some(ok) = crate::script::kevents_blocks::guard(shared, mb.dim, b, rose, crate::script::kevents_blocks::MOB, &|| crate::script::kevents_blocks::mob_src(mb), || w.set_block(b, rose, &shared.blocks, shared.air, shared.fallback_block)) {
+            let _ = ok;
+            out.broadcast(sessions, &pk::update_block(b, rose), None);
+            return;
+        }
     }
     if let Some(info) = shared.tables.by_name("minecraft:wither_rose") {
         let st = Stack { id: info.id, meta: 0, count: 1, block_rid: rose, nbt: None, stack_id: 0 };

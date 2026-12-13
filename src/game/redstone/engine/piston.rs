@@ -226,6 +226,13 @@ impl Engine {
             let Some((push, destroy)) = self.resolve(t, w, p, head, face, true) else { return };
             let blocks: Vec<(P, u32)> = push.iter().map(|&q| (q, w.get(q))).collect();
             let breaks: Vec<(P, u32)> = destroy.iter().map(|&q| (q, w.get(q))).collect();
+            // karo.blockChange（Piston）: 止められたら伸びない
+            if crate::script::kevents_blocks::on(crate::script::kevents_blocks::PISTON) {
+                let pr = w.get(p);
+                if !crate::script::kevents_blocks::piston(w.blocks(), p, pr, &blocks, &breaks, &|q| side(q, face)) {
+                    return;
+                }
+            }
             let be_ps = unload_bes(t, w, blocks.iter().chain(breaks.iter()));
             w.fx(Fx::Be(p, arm_be(p, 1, 0.0, 0.0, sticky, &push, &destroy)));
             // 頭はピストンの位置から出る
@@ -239,6 +246,13 @@ impl Engine {
                 if let Some((push, _)) = self.resolve(t, w, p, start, opp(face), false) {
                     // 引くときは頭の位置が空くので、頭までの 1 つは動かせる
                     blocks = push.iter().map(|&q| (q, w.get(q))).collect();
+                }
+                // karo.blockChange（Piston）: 止められたら引かずに縮む
+                if crate::script::kevents_blocks::on(crate::script::kevents_blocks::PISTON) {
+                    let pr = w.get(p);
+                    if !crate::script::kevents_blocks::piston(w.blocks(), p, pr, &blocks, &[], &|q| side(q, opp(face))) {
+                        blocks.clear();
+                    }
                 }
             }
             let attached: Vec<P> = blocks.iter().map(|(q, _)| *q).collect();
@@ -436,6 +450,21 @@ fn carry_bes(w: &mut dyn World, blocks: &[(P, u32)], d: u8) -> Vec<Option<Compou
             be.insert("forceunpair", Value::Byte(1));
             let pq = [px as i32, q[1], pz as i32];
             if !srcs.contains(&pq) {
+                if let Some(mut qb) = w.be(pq) {
+                    if qb.int("pairx") == Some(q[0] as i64) && qb.int("pairz") == Some(q[2] as i64) {
+                        qb.0.retain(|(k, _)| k != "pairx" && k != "pairz" && k != "pairlead");
+                        w.set_be(pq, Some(qb.clone()));
+                        w.fx(Fx::Be(pq, qb));
+                    }
+                }
+            }
+        }
+        // BDS の保存は片側だけ向いている組が多い（向いている側だけ pairx/pairz）: 動かないで自分を向いている隣のチェストも解く
+        if be.str("id") == Some("Chest") {
+            for pq in [[q[0] + 1, q[1], q[2]], [q[0] - 1, q[1], q[2]], [q[0], q[1], q[2] + 1], [q[0], q[1], q[2] - 1]] {
+                if srcs.contains(&pq) {
+                    continue;
+                }
                 if let Some(mut qb) = w.be(pq) {
                     if qb.int("pairx") == Some(q[0] as i64) && qb.int("pairz") == Some(q[2] as i64) {
                         qb.0.retain(|(k, _)| k != "pairx" && k != "pairz" && k != "pairlead");

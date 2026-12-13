@@ -19,7 +19,7 @@ pub mod lightning;
 pub mod ai;
 pub mod defs;
 pub mod barter;
-mod hull;
+pub mod hull;
 pub mod bucket;
 pub mod life;
 pub mod path;
@@ -38,6 +38,7 @@ pub mod villager;
 pub mod cart;
 pub mod raid;
 pub mod newmob;
+pub mod hive;
 pub mod sculk;
 pub mod spots;
 pub mod campfire;
@@ -69,6 +70,8 @@ pub mod more;
 pub mod more2;
 pub mod ambient;
 pub mod push;
+/// 12/13 まで読むだけだった部品の metadata・体の動き（bp/entity/parts.rs）
+pub mod bp_parts;
 
 use crate::game::entities::Entities;
 use crate::game::items::{Rng, Stack};
@@ -321,6 +324,9 @@ pub struct PlayerView {
     pub held: String,
     /// 寝ているベッド（頭の側。pet_sleep_with_owner）
     pub sleeping: Option<[i32; 3]>,
+    /// 透明化している・着ている防具の数（is_hidden_when_invisible で見つかりにくくなる。custom_ai.rs）
+    pub invisible: bool,
+    pub armor: u8,
 }
 
 /// AI が決めた、ほかを触る動き（あとでまとめて行う）。
@@ -438,8 +444,15 @@ pub fn dbg() -> bool {
 
 impl Mob {
     /// 体力の最大（個体ごとの値があればそれ。ウィザーは難しさで変わる。ほかは定義の値）
+    /// 体力の最大。体力増強 1 段で +4（BDS 1.26.70.3: 牛に health_boost 5 段で 10→30・1 段で 14。12/13 測った）
     pub fn max_hp(&self) -> f32 {
-        wither::max_hp(self)
+        wither::max_hp(self) + 4.0 * self.effects.level(crate::game::effects::HEALTH_BOOST) as f32
+    }
+    /// 体力増強が付いた・外れたあと: 体力を最大までに切り詰め、最大を知らせる（BDS は付いたとき 10/30・外れたとき 10/10 を送る）
+    fn max_hp_changed(&mut self, out: &mut Outbox) {
+        let max = self.max_hp();
+        self.health = self.health.min(max);
+        send_to(out, &self.viewers, &pk::update_attributes(self.rid, &[pk::Attr { name: "minecraft:health", min: 0.0, max, value: self.health.max(0.0), default: max }], 0));
     }
     pub fn def(&self) -> &'static MobDef {
         self.stats
@@ -552,8 +565,8 @@ impl Mob {
         let villager = self.trade.is_some() || !d.professions.is_empty();
         // FlagsTwo（92）: 新しいモブの印・眠っている村人
         // 行動パックのモブも（暮らしの振る舞いの印: 眠る・祝う・眺める・死んだふりなど。custom_ai/life.rs）
-        let flags2 = if d.special != newmob::Special::None || custom { self.ai.x.hi } else { 0 } | vlife::sleep_flags(self);
-        let has_flags2 = d.special != newmob::Special::None || villager || custom;
+        let flags2 = if d.special != newmob::Special::None || custom { self.ai.x.hi } else { 0 } | vlife::sleep_flags(self) | bp_parts::flags2(self);
+        let has_flags2 = d.special != newmob::Special::None || villager || custom || bp_parts::has_flags2(self);
         let bed = vlife::bed_of(self);
         // ウィザー: 出てくる間の残り・3 つの頭の相手（wither.rs）。ガーディアン: レーザーの相手（guardian.rs）
         let wb = wither::meta(self);
@@ -572,6 +585,7 @@ impl Mob {
             + (d.id == npc::ID) as u32
             + tame::meta_count(self)
             + ambient::meta_count(self)
+            + bp_parts::meta_count(self)
             + self.ai.jockey_seat.is_some() as u32;
         w.varu32(n);
         if d.id == npc::ID {
@@ -702,6 +716,7 @@ impl Mob {
         }
         tame::write_meta(self, w);
         ambient::write_meta(self, w);
+        bp_parts::write_meta(self, w);
         if let Some(seat) = self.ai.jockey_seat {
             // 乗っている席（RiderSeatPosition。人が乗るときの 56 と同じ。jockey.rs）
             ty(w, 56, 8);
@@ -741,7 +756,8 @@ impl Mob {
                 w.string("minecraft:underwater_movement").f32(0.0).f32(x.and_then(|x| x.underwater_speed).unwrap_or(0.02)).f32(f32::MAX);
                 w.string("minecraft:lava_movement").f32(0.0).f32(x.and_then(|x| x.lava_speed).unwrap_or(0.02)).f32(f32::MAX);
                 w.string("minecraft:absorption").f32(0.0).f32(0.0).f32(16.0);
-                w.string("minecraft:luck").f32(-1024.0).f32(0.0).f32(1024.0);
+                // luck（行動パックの部品の値。無ければ 0）
+                w.string("minecraft:luck").f32(-1024.0).f32(x.and_then(|x| x.parts.luck).unwrap_or(0.0)).f32(1024.0);
                 if jump {
                     w.string("minecraft:horse.jump_strength").f32(0.0).f32(self.jump_strength).f32(f32::MAX);
                 }
@@ -1580,7 +1596,11 @@ impl Mobs {
             if let Some(sk) = from_bds {
                 self.bds.taken_mob(sk);
             }
-            self.restore_one(shared, def, &c, [p[0], p[1], p[2]]);
+            let rid = self.restore_one(shared, def, &c, [p[0], p[1], p[2]]);
+            // BDS のときの動的プロパティ（取り込みで NBT に残っている。KDS で保存したものも bds_extra に持ち越す）→ スクリプトの store へ（値がまだ無いときだけ）
+            if let Some(dp) = c.compound("DynamicProperties").filter(|d| !d.0.is_empty()) {
+                crate::script::import_entity_bds_dps(rid.to_string(), dp.clone());
+            }
             n += 1;
         }
         // 読んだモブは記録に残したままにする（12/8）。前は記録から外していたので、30 秒ごとのチャンクの保存が「モブの居ない記録」を書き、
@@ -1684,6 +1704,9 @@ impl Mob {
         }
         send_to(out, &self.viewers, &fx::mob_effect(self.rid, if old.is_some() { 2 } else { 1 }, &e, 0));
         self.meta_dirty = true;
+        if id == fx::HEALTH_BOOST {
+            self.max_hp_changed(out);
+        }
         true
     }
     /// 即時回復・即時ダメージ（k = 効き目の割合。スプラッシュは離れるほど弱い）。
@@ -1750,6 +1773,9 @@ impl Mob {
         }
         send_to(out, &self.viewers, &crate::game::effects::mob_effect_remove(self.rid, id, 0));
         self.meta_dirty = true;
+        if id == crate::game::effects::HEALTH_BOOST {
+            self.max_hp_changed(out);
+        }
         true
     }
 
@@ -1766,6 +1792,7 @@ impl Mob {
     }
 
     fn hurt_inner(&mut self, dmg: f32, hit: &Hit, out: &mut Outbox) -> f32 {
+        let raw = dmg;
         let d = self.def();
         if self.dead.is_some() || dmg <= 0.0 || (hit.fire && d.fire_immune) {
             return 0.0;
@@ -1816,6 +1843,19 @@ impl Mob {
             }
             dmg *= mult;
         }
+        // 耐性の効果: 1 段で 20% 減り、5 段以上は傷が入らない（BDS 1.26.70.3: 牛に耐性 II で 4→2.4・V と 255 で 0。12/13 測った）。
+        // 人と同じく、奈落・窒息・溺れ・飢えには効かない（survival.rs の Source）
+        if !matches!(hit.cause, "void" | "suffocation" | "drowning" | "starve") {
+            let lvl = self.effects.level(crate::game::effects::RESISTANCE);
+            if lvl > 0 {
+                dmg *= (1.0 - 0.2 * lvl as f32).max(0.0);
+                if dmg <= 0.0 {
+                    return 0.0;
+                }
+            }
+        }
+        // karo の entityDamage（before）: 防具・damage_sensor の後の量を書き換え・取消（script/kevents_dmg.rs）
+        let Some(dmg) = crate::script::kevents_dmg::mob_damage(self, raw, dmg, hit.cause, hit.player.map(|p| p.0)) else { return 0.0 };
         let mut left = dmg;
         if self.age < self.immune_until {
             left -= self.last_damage;
@@ -2102,7 +2142,7 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     let lvl = |id: i32| ench.iter().find(|e| e.0 == id).map(|e| e.1).unwrap_or(0);
     // 攻撃力・鋭さ・聖なる力・虫特効・力・弱体化は combat.rs（BDS で測った式）
     let mut dmg = crate::game::combat::melee_damage(a, info, &ench, crate::game::combat::Target::Mob { undead: d.undead, arthropod: d.arthropod });
-    let critical = a.falling() && !a.body.sprinting && !a.body.flying && !fx.has(effects::SLOW_FALLING) && !fx.has(effects::BLINDNESS);
+    let critical = crate::game::spear::override_damage().is_none() && a.falling() && !a.body.sprinting && !a.body.flying && !fx.has(effects::SLOW_FALLING) && !fx.has(effects::BLINDNESS);
     if critical {
         dmg *= 1.5;
     }
@@ -2113,6 +2153,8 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     let hit = Hit { player: Some((attacker, lvl(14))), fire: false, from: Some(eye), kb: 0.0, cause: "entity_attack" };
     // ガーディアンのトゲは殴られる前に止まっていたか（殴られて飛ばされると動いてしまう）
     let still_spikes = guardian::thorns(m);
+    // karo の entityDamage の殴った物・クリティカル（script/kevents_dmg.rs）
+    crate::script::kevents_dmg::hit(target, || crate::script::events::idesc(shared, held.as_ref()), critical);
     let dealt = m.hurt(dmg, &hit, out);
     if a.game_mode == 1 {
         creative_break(m);
@@ -2161,6 +2203,34 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     // （乗り物を殴っても武器は傷む。BDS 1.26.70.3: 鉄の剣でボート・トロッコを壊すと 1、木のシャベルで殴ると 2）
     if matches!(agm, 0 | 2) {
         survival::wear_on_hit(a, shared, held, info, hit);
+    }
+}
+
+/// 触るボタンの文字（Interact の MouseOverEntity → 自分の SetActorData 100）。空なら触れない相手。
+/// 統合版のクライアントはこの文字が空のあいだ、相手に「触る」を送らない（12/13 Earth: ランク測定機・NPC に触れなかった。
+/// BDS 1.26.70.3 は NPC に合わせると action.interact.talk、外すと空を送る。KDS は Interact の 4 を読み捨てていた）。
+/// 独自・行動パックの interact / rideable は custom_ai::interact_text_of。そのほかのバニラの物は種類で決める（文字は推測）
+pub fn interact_text(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, rng: &mut Rng) -> String {
+    let Some(m) = ents.mobs.list.get(&target) else { return String::new() };
+    if m.dead.is_some() {
+        return String::new();
+    }
+    if let Some(t) = custom_ai::interact_text_of(ents, sessions, shared, id, target, rng) {
+        return t;
+    }
+    let Some(m) = ents.mobs.list.get(&target) else { return String::new() };
+    let d = m.def();
+    let held = sessions.get(&id).and_then(|s| s.inv.held()).is_some();
+    match d.id.as_str() {
+        "minecraft:npc" => "action.interact.talk".into(),
+        "minecraft:villager" | "minecraft:villager_v2" | "minecraft:wandering_trader" => "action.interact.trade".into(),
+        "minecraft:armor_stand" => "action.interact.armorstand.equip".into(),
+        _ if d.vehicle.is_some() && m.rider.is_none() => {
+            if d.id.contains("minecart") { "action.interact.ride.minecart".into() } else { "action.interact.ride.boat".into() }
+        }
+        // 手に物があれば何かに使えるかもしれない（餌・バケツ・ハサミ・名札・リードなど。触って何も起きなければそれでよい）
+        _ if held => "action.interact.use".into(),
+        _ => String::new(),
     }
 }
 
@@ -2451,7 +2521,11 @@ pub fn teleport(ents: &mut Entities, rid: u64, pos: [f32; 3], rot: Option<[f32; 
         m.ai.path.clear();
         // 別の次元へ（execute in ... tp）: 見ている人から消し、次の見える範囲の処理で出し直す
         let d = crate::game::dim::current();
-        if m.dim != d {
+        // dimension_bound: 次元を移らない（KDS のモブはゲートを通らないので、別の次元への /tp だけを止める＝その次元のまま同じ座標へ。推測）
+        let bound = bp_parts::parts(m.def()).and_then(|p| p.dim_bound).is_some();
+        if m.dim != d && bound {
+            send_to(out, &m.viewers, &m.move_packet(true));
+        } else if m.dim != d {
             m.dim = d;
             send_to(out, &m.viewers, &pk::remove_actor(rid as i64));
             m.viewers.clear();
@@ -2523,11 +2597,19 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             dim: s.dim,
             held: s.inv.held().map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default(),
             sleeping: s.body.sleeping,
+            invisible: s.body.effects.has(crate::game::effects::INVISIBILITY),
+            armor: s.inv.armor.iter().take(4).filter(|a| a.is_some()).count() as u8,
         })
         .collect();
     // 次元ごとのプレイヤー（モブが見る・狙うのは同じ次元の人だけ）
     let by_dim: [Vec<PlayerView>; crate::game::dim::SLOTS] = std::array::from_fn(|d| players.iter().filter(|p| crate::game::dim::idx(p.dim) == d).cloned().collect());
     let difficulty = shared.body.difficulty();
+    bp_parts::DIFF.store(difficulty.clamp(0, 3) as u8, std::sync::atomic::Ordering::Relaxed);
+    // underwater_mount_breathing: 乗っている人が水の中でも息ができる乗り物（survival.rs が見る）
+    if now % 10 == 0 {
+        let l: Vec<u64> = m.list.values().filter(|x| x.rider.is_some() && bp_parts::mount_breathing(x.def())).map(|x| x.rid).collect();
+        *bp_parts::BREATH_MOUNTS.lock().unwrap() = l;
+    }
     let time = shared.time.load(std::sync::atomic::Ordering::Relaxed);
     let raining = shared.ws.weather.lock().map(|w| w.rain).unwrap_or(false);
     let sky = spawn::sky_level(time, raining);
@@ -2609,6 +2691,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                             m.unready.remove(&(d, cx, cz));
                             m.loaded.insert((d, cx, cz));
                             m.load_chunk(shared, cx, cz);
+                            // karo の chunkLoad（script/kevents_dmg.rs）
+                            crate::script::kevents_dmg::chunk(true, d, cx, cz);
                         } else {
                             m.unready.insert((d, cx, cz), now);
                         }
@@ -2630,6 +2714,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 if !m.loaded.contains(&(d, c.0, c.1)) && chunk_ready(shared, c.0, c.1) {
                     m.loaded.insert((d, c.0, c.1));
                     m.load_chunk(shared, c.0, c.1);
+                    crate::script::kevents_dmg::chunk(true, d, c.0, c.1);
                 }
             }
         }
@@ -2644,6 +2729,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             m.loaded.remove(&(d, x, z));
             let _dim = crate::game::dim::enter(d);
             m.store_chunk(shared, x, z, true, out);
+            // karo の chunkUnload（script/kevents_dmg.rs）
+            crate::script::kevents_dmg::chunk(false, d, x, z);
         }
         lap[2] = t_load.elapsed().as_millis();
         // 奈落の下（コマンドで y=-1000 などへ飛ばされたもの。止まっていても消す）
@@ -2823,7 +2910,12 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             || matches!(cauldron, Some((_, true)));
         let idle = driven || mob.rail || ((mob.on_ground || !d.gravity) && mob.ai.goal.is_none() && mob.vel.iter().all(|v| v.abs() < 1e-3) && !water && mob.age % 20 != 0);
         if !idle {
+            let yaw0 = mob.yaw;
             ai::steer(mob, &mut ai::Ctx { sh: shared, t: terrain, players, tick: now, rng: &mut rng, sky, difficulty, path_budget: &mut path_budget, actions: &mut actions }, water);
+            // body_rotation_blocked・always_follows_head・rotation_axis_aligned（bp_parts.rs）
+            if d.custom.is_some() {
+                mob.yaw = bp_parts::body_yaw(mob, mob.yaw, yaw0);
+            }
             let before_y = mob.pos[1];
             // 動く前に地面にいたか（摩擦はこちらで決める。Java の travel と同じで、殴られて浮いた最初の tick は地面の摩擦が効く。
             // BDS で測ると、石の上で殴られたモブは滑るブロックの上より 0.6 倍ほどしか飛ばなかった: gt-join bpcap）
@@ -2834,17 +2926,30 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 hull::unbury(mob, terrain, shared, off);
             }
             physics::CUR.with(|c| c.set((mob.dim, rid)));
+            // クモの巣・粉雪・スイートベリーの中では遅くなる（Java の makeStuckInBlock: 巣 0.25/0.05・粉雪 0.9/1.5・ベリー 0.8/0.75。
+            // 動いたあと速さは 0）。行動パックの block_movement_slowdown_immunity のブロックでは遅くならない（bp_parts.rs）
+            let stuck = bp_parts::stuck(terrain, shared, mob.pos, d.width.min(1.0), d.height, d);
+            let mv = match stuck {
+                Some(k) => [mob.vel[0] * k[0], mob.vel[1] * k[1], mob.vel[2] * k[0]],
+                None => mob.vel,
+            };
+            physics::STEP.with(|c| c.set(bp_parts::step_height(mob)));
             let r = if d.collide && off > 0.0 {
-                let mut r = physics::move_box(terrain, shared, [mob.pos[0], mob.pos[1] - off, mob.pos[2]], d.width.min(1.0), d.height, mob.vel, &mut buf, mob.on_ground);
+                let mut r = physics::move_box(terrain, shared, [mob.pos[0], mob.pos[1] - off, mob.pos[2]], d.width.min(1.0), d.height, mv, &mut buf, mob.on_ground);
                 r.pos[1] += off;
                 r
             } else if d.collide {
-                physics::move_box(terrain, shared, mob.pos, d.width.min(1.0), d.height, mob.vel, &mut buf, mob.on_ground)
+                physics::move_box(terrain, shared, mob.pos, d.width.min(1.0), d.height, mv, &mut buf, mob.on_ground)
             } else {
                 // 当たり判定なし（独自モブの physics.has_collision=false）: そのまま動く
-                physics::Moved { pos: [mob.pos[0] + mob.vel[0], mob.pos[1] + mob.vel[1], mob.pos[2] + mob.vel[2]], on_ground: false, hit_wall: false }
+                physics::Moved { pos: [mob.pos[0] + mv[0], mob.pos[1] + mv[1], mob.pos[2] + mv[2]], on_ground: false, hit_wall: false }
             };
             physics::CUR.with(|c| c.set((i32::MIN, 0)));
+            if stuck.is_some() {
+                mob.vel = [0.0; 3];
+                mob.fall = 0.0;
+            }
+            physics::STEP.with(|c| c.set(0.6));
             // ぶつかったら跳ぶのは、道なしでまっすぐ向かっている時だけ（道を歩く時は道の段差で跳ぶ: ai::steer）
             if r.hit_wall && mob.on_ground && mob.ai.goal.is_some() && mob.ai.path.is_empty() && mob.ai.jump_cd == 0 && d.brain != Brain::Spider {
                 mob.vel[1] = 0.42;
@@ -2853,6 +2958,15 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 mob.vel[1] = 0.3; // 水の中で岸にぶつかったら上がる（Java の LivingEntity.travel）
             } else if r.hit_wall && d.brain == Brain::Spider && mob.ai.goal.is_some() {
                 mob.vel[1] = 0.2 / 0.98 + 0.08; // クモは壁を登る（このあと重力を引いて 1 tick に 0.2。BDS で測って 4 m/s）
+            }
+            // block_climber: はしご・ツタ・足場などの中では登り（ぶつかっている時）、落ちる速さは 0.15 まで（人と同じ値＝推測）
+            if bp_parts::parts(d).and_then(|p| p.block_climber).is_some() && bp_parts::in_climbable(terrain, shared, mob.pos) {
+                if r.hit_wall {
+                    mob.vel[1] = 0.2 / 0.98 + 0.08;
+                } else {
+                    mob.vel[1] = mob.vel[1].max(-0.15 / 0.98 + 0.08);
+                }
+                mob.fall = 0.0;
             }
             let landed = r.on_ground && !mob.on_ground;
             mob.pos = r.pos;
@@ -2895,8 +3009,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                         mob.fall = 0.0;
                     }
                 }
-                if mob.fall > 3.0 {
-                    let dmg = (mob.fall - 3.0).ceil();
+                // fall_damage: 落ちた傷の倍（bp_parts.rs）
+                if mob.fall > 3.0 && bp_parts::fall_mult(d) > 0.0 {
+                    let dmg = ((mob.fall - 3.0) * bp_parts::fall_mult(d)).ceil();
                     if mob.hurt(dmg, &Hit { player: None, fire: false, from: None, kb: 0.0, cause: "fall" }, out) > 0.0 && mob.health <= 0.0 {
                         died.push(rid);
                     }
@@ -2904,7 +3019,11 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 mob.fall = 0.0;
             }
             // 重力・抵抗
-            if water {
+            // ボートは水面に浮く（hull.rs。体の箱の真ん中で水を見る前の式だと、位置が水面より 0.6 下で止まっていた）
+            let boat_top = if d.vehicle == Some(defs::VehicleKind::Boat) { hull::water_top(terrain, shared, mob.pos) } else { None };
+            if let Some(top) = boat_top {
+                hull::float(mob, top);
+            } else if water {
                 mob.vel[1] = mob.vel[1] * 0.8 - 0.02;
                 // 浮く（behavior.float。Java の FloatGoal: 足から水面まで 0.4 より深い間だけ上へ）。
                 // BDS で測ると、牛は体の下 0.6〜0.9 を沈めて浮いている（前は体ごと水の上に出ていた）
@@ -2941,6 +3060,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                     if was_ground {
                         f = (f * (1.0 - 0.454 * fm).clamp(0.0, 0.98) / 0.546).clamp(0.0, 0.98);
                     }
+                }
+                // uses_uniform_air_drag: 宙では横も縦と同じ 0.98 で減る（推測）
+                if !was_ground && bp_parts::parts(d).and_then(|p| p.uniform_air_drag).is_some() {
+                    f = 0.98;
                 }
                 mob.vel[0] *= f;
                 mob.vel[2] *= f;
@@ -3043,11 +3166,19 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             if !ended.is_empty() {
                 mob.meta_dirty = true;
             }
+            if ended.iter().any(|e| e.id == crate::game::effects::HEALTH_BOOST) {
+                mob.max_hp_changed(out);
+            }
             if ap.heal > 0.0 && mob.health > 0.0 {
                 let h = crate::script::events::healing(|| crate::script::events::mdesc(mob), ap.heal, "Regeneration");
                 let old = mob.health;
                 mob.health = (mob.health + h).min(mob.max_hp());
                 crate::script::events::healed(|| crate::script::events::mdesc(mob), old, mob.health, "Regeneration");
+                // 増えた体力を知らせる（BDS 1.26.70.3: 再生で 1 増えるたびに UpdateAttributes。12/13 牛で測った）
+                if mob.health != old {
+                    let max = mob.max_hp();
+                    send_to(out, &mob.viewers, &pk::update_attributes(rid, &[pk::Attr { name: "minecraft:health", min: 0.0, max, value: mob.health, default: max }], 0));
+                }
             }
             for (dmg, _, keep_one) in ap.hurt {
                 let dmg = if keep_one { dmg.min(mob.health - 1.0) } else { dmg };
@@ -3077,7 +3208,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             send_to(out, &mob.viewers, &mob.meta_packet(now));
         }
         // 動き: 変わった所だけ MoveActorDelta で毎 tick（BDS と同じ）。32 ブロックより遠いモブは 2 tick に 1 回（帯域）
-        if mob.near2 <= 32.0 * 32.0 || (now + rid) % 2 == 0 {
+        // conditional_bandwidth_optimization: いちばん近い人が max_optimized_distance より遠い間は max_dropped_ticks まで送らない（既定 0 = いつも送る）
+        let skip = bp_parts::parts(mob.def()).and_then(|p| p.bandwidth).is_some_and(|(dist, drop)| dist > 0.0 && drop > 0 && mob.near2 > dist * dist && now < mob.sent_at + drop as u64);
+        if !skip && (mob.near2 <= 32.0 * 32.0 || (now + rid) % 2 == 0) {
             if let Some(p) = mob.delta_packet(now) {
                 // クライアントが動かしている乗り物は、その人へは送り返さない
                 let driver = mob.rider.filter(|_| mob.driven_at > 0).map(|r| r.0);
@@ -3354,9 +3487,11 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
             } else {
                 (0.0, crate::game::survival::hurt_zero(s, &src))
             };
-            send_to(out, &viewers, &pk::animate(1, mob, 0.0));
-            // BDS は殴るたびに LevelSoundEvent attack（音はモブの種類で決まる。12/8 gt-join griefconv）
-            send_to(out, &viewers, &mob_sound("attack", [pos[0], pos[1] + d.height * 0.85, pos[2]], &d.id));
+            // 腕を振る: BDS 1.26.70.3 は ActorEvent 4（ゾンビ・ウィザースケルトン・ゾグリン・ゴーレムで同じ。12/13 測った）。12/13 までは Animate 1 だった
+            send_to(out, &viewers, &pk::actor_event(mob, 4, 0));
+            // BDS は殴るたびに LevelSoundEvent attack（音はモブの種類で決まる。12/8 gt-join griefconv）。
+            // 高さは体の真ん中（BDS 1.26.70.3: ゾンビ +0.95・ゾグリン +0.7・ウィザースケルトン +1.206 = 2.01×1.2÷2。12/13 測った。前は目の高さ）
+            send_to(out, &viewers, &mob_sound("attack", [pos[0], pos[1] + d.height * d.scale / 2.0, pos[2]], &d.id));
             if dealt > 0.0 {
                 // 飼い主を殴ったモブを飼っているオオカミが狙う・洞窟グモの毒（tame.rs）
                 tame::owner_hurt(target, mob);
@@ -3368,6 +3503,8 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 // 0.4/0.4（BDS のゾンビ・ハスク・ヴィンディケーターで測った・griefduel-p とも同じ。combat.rs でネザライトの耐性も）・ホグリン/ゾグリンは放り上げる（more2::toss）
                 let kb = crate::game::combat::knockback([vx / l, vz / l], 0, false, crate::game::combat::kb_resist(s, shared));
                 let v = more2::toss(d, mb.is_baby(), kb, 0.0);
+                // apply_knockback_rules（このモブが殴った相手の飛び方。bp_parts.rs）
+                let v = bp_parts::knock_rule(d, [vx / l, vz / l], crate::game::combat::kb_resist(s, shared), s.body.swimming).unwrap_or(v);
                 let p = pk::set_actor_motion(s.runtime_id, v, 0);
                 out.broadcast(sessions, &p, None);
                 if mb.fire_ticks > 0 && d.undead {
@@ -3486,8 +3623,12 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 return;
             }
             let Some(dirt) = shared.blocks.default_of("minecraft:dirt").map(|b| b.network_hash) else { return };
-            if w.set_block(at, dirt, &shared.blocks, shared.air, shared.fallback_block) {
-                out.broadcast(sessions, &pk::update_block(at, dirt), None);
+            // karo.blockChange（Mob。止められたら食べない）
+            let Some(mb) = m.list.get(&mob) else { return };
+            match crate::script::kevents_blocks::guard(shared, mb.dim, at, dirt, crate::script::kevents_blocks::MOB, &|| crate::script::kevents_blocks::mob_src(mb), || w.set_block(at, dirt, &shared.blocks, shared.air, shared.fallback_block)) {
+                None => return,
+                Some(true) => out.broadcast(sessions, &pk::update_block(at, dirt), None),
+                Some(false) => {}
             }
             if let Some(mb) = m.list.get_mut(&mob) {
                 mb.sheared = false;
@@ -3505,11 +3646,14 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 return;
             }
             let cur = w.block_at(at, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+            // karo.blockChange（Mob。持ち上げる・置く）の source は先に作る（mb を握ったまま呼ぶので）
+            let ksrc = if crate::script::kevents_blocks::on(crate::script::kevents_blocks::MOB) { crate::script::kevents_blocks::mob_src(mb) } else { serde_json::Value::Null };
+            let kdim = mb.dim;
             if take {
                 if mb.carried.is_some() || !ai::ender_holdable(shared, cur) {
                     return;
                 }
-                if w.set_block(at, shared.air, &shared.blocks, shared.air, shared.fallback_block) {
+                if crate::script::kevents_blocks::guard(shared, kdim, at, shared.air, crate::script::kevents_blocks::MOB, &|| ksrc.clone(), || w.set_block(at, shared.air, &shared.blocks, shared.air, shared.fallback_block)) == Some(true) {
                     out.broadcast(sessions, &pk::update_block(at, shared.air), None);
                     mb.carried = Some(cur);
                     send_to(out, &mb.viewers, &crate::game::inventory::mob_equipment(mob, &carried_stack(shared, cur), 0, 0, &shared.tables));
@@ -3521,7 +3665,7 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 if cur != shared.air {
                     return;
                 }
-                if w.set_block(at, rid, &shared.blocks, shared.air, shared.fallback_block) {
+                if crate::script::kevents_blocks::guard(shared, kdim, at, rid, crate::script::kevents_blocks::MOB, &|| ksrc.clone(), || w.set_block(at, rid, &shared.blocks, shared.air, shared.fallback_block)) == Some(true) {
                     out.broadcast(sessions, &pk::update_block(at, rid), None);
                     mb.carried = None;
                     send_to(out, &mb.viewers, &crate::game::inventory::mob_equipment(mob, &None, 0, 0, &shared.tables));
@@ -3670,6 +3814,17 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
             _ => {}
         }
     }
+    // karo.blockChange（Explosion。正式の before のあとに 1 回。止めた位置は壊さない）
+    let mut kb_after = vec![];
+    if !broken.is_empty() && crate::script::kevents_blocks::on(crate::script::kevents_blocks::EXPLOSION) {
+        let src = source.and_then(|r| m.list.get(&r)).map(crate::script::events::mdesc).unwrap_or(serde_json::Value::Null);
+        let entries: Vec<([i32; 3], u32, u32)> = broken.iter().zip(olds.iter()).map(|(&b, &o)| (b, o, shared.air)).collect();
+        let r = crate::script::kevents_blocks::batch(&shared.blocks, dim, &entries, crate::script::kevents_blocks::EXPLOSION, &|| src.clone());
+        if !r.stop.is_empty() {
+            (broken, olds) = broken.iter().zip(olds.iter()).filter(|(b, _)| !r.stop.contains(*b)).map(|(&b, &o)| (b, o)).unzip();
+        }
+        kb_after = r.afters;
+    }
     // 煙と音は同じ次元の人へ（BDS 1.26.66 と同じ。12/7 gt-join tntcap で撮った）:
     // LevelEvent 2025（ParticlesExplosion。data = 強さ）→ LevelEventGeneric 2026（ParticlesBlockExplosion。
     // 中心・強さ・壊したブロックの一部の位置の NBT）→ LevelSoundEvent explode（actor なし）。
@@ -3813,6 +3968,7 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
     let Some(w) = shared.world() else { return };
     let changes: Vec<([i32; 3], u32)> = broken.iter().map(|&b| (b, shared.air)).collect();
     w.set_blocks(&changes, &shared.blocks, shared.air, shared.fallback_block);
+    crate::script::kevents_blocks::post_all(kb_after);
     let drops_on = shared.body.gamerules.bool("dotiledrops");
     // ブロックはサブチャンクごとにまとめて送る（BDS と同じ UpdateSubChunkBlocks）。
     // TNT の爆発（tnt::tick）は、同じ tick の爆発の分を溜めて終わりに 1 回で送る（send_boom_blocks）
@@ -4113,6 +4269,10 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             let time = shared.time.load(std::sync::atomic::Ordering::Relaxed);
             if slime::spawn_ok(x, y, z, light, swamp, time, rng) {
                 if let Some(def) = t.by_id.get("minecraft:slime").copied() {
+                    // karo の entitySpawn（before）: 取消すると湧かない（script/kevents_dmg.rs）
+                    if crate::script::kevents_dmg::spawn_before(def, here, crate::game::dim::current(), "Natural") {
+                        continue;
+                    }
                     let rid = m.spawn(shared, def, here, rng.f32() * 360.0, false);
                     if let Some(mb) = m.list.get_mut(&rid) {
                         mb.cave = !is_surface;
@@ -4151,6 +4311,9 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
                 }
             }
             if !ok {
+                continue;
+            }
+            if crate::script::kevents_dmg::spawn_before(def, [hx as f32 + 0.5, hy as f32, hz as f32 + 0.5], crate::game::dim::current(), "Natural") {
                 continue;
             }
             let rid = m.spawn(shared, def, [hx as f32 + 0.5, hy as f32, hz as f32 + 0.5], rng.f32() * 360.0, false);

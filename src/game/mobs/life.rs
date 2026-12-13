@@ -259,6 +259,10 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
         }
         return;
     }
+    // karo の entitySpawn（before）: 取消すると子は生まれない（親の恋は終わる。script/kevents_dmg.rs）
+    if crate::script::kevents_dmg::spawn_before(child_def, pos, crate::game::dim::current(), "Born") {
+        return;
+    }
     let rid = m.spawn(shared, child_def, pos, yaw, true);
     let dur = super::tables().defs[child_def].baby.as_ref().map(|x| x.duration).unwrap_or(1200);
     if let Some(c) = m.list.get_mut(&rid) {

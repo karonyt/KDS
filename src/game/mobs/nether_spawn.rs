@@ -244,6 +244,10 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
             let Some(q) = spot else { continue };
             // ストライダーは溶岩の面に立つ
             let fy = if floor == Floor::Lava { q[1] as f32 - 0.1 } else { q[1] as f32 };
+            // karo の entitySpawn（before。script/kevents_dmg.rs）
+            if crate::script::kevents_dmg::spawn_before(def, [q[0] as f32 + 0.5, fy, q[2] as f32 + 0.5], crate::game::dim::current(), "Natural") {
+                continue;
+            }
             let rid = m.spawn(shared, def, [q[0] as f32 + 0.5, fy, q[2] as f32 + 0.5], rng.f32() * 360.0, false);
             if let Some(mb) = m.list.get_mut(&rid) {
                 mb.cave = true;
@@ -322,6 +326,9 @@ pub fn end_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             let (hx, hz) = if i == 0 { (x, z) } else { (x + rng.range(-3, 3), z + rng.range(-3, 3)) };
             let terrain = &mut m.terrain_x[1];
             let Some(hy) = [0, 1, -1, 2, -2].into_iter().map(|dy| y + dy).find(|&yy| path::walkable(terrain, shared, [hx, yy, hz], 3, true)) else { continue };
+            if crate::script::kevents_dmg::spawn_before(def, [hx as f32 + 0.5, hy as f32, hz as f32 + 0.5], crate::game::dim::current(), "Natural") {
+                continue;
+            }
             let rid = m.spawn(shared, def, [hx as f32 + 0.5, hy as f32, hz as f32 + 0.5], rng.f32() * 360.0, false);
             if let Some(mb) = m.list.get_mut(&rid) {
                 mb.on_ground = true;

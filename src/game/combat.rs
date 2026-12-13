@@ -47,7 +47,7 @@ pub fn attack(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, attacker
     let fx = &a.body.effects;
     let mut dmg = melee_damage(a, info, &ench, Target::Player);
     let sharp = lvl(9);
-    let critical = a.falling() && !a.body.sprinting && !a.body.flying && !fx.has(effects::SLOW_FALLING) && !fx.has(effects::BLINDNESS);
+    let critical = super::spear::override_damage().is_none() && a.falling() && !a.body.sprinting && !a.body.flying && !fx.has(effects::SLOW_FALLING) && !fx.has(effects::BLINDNESS);
     if critical {
         dmg *= 1.5;
     }
@@ -62,6 +62,8 @@ pub fn attack(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, attacker
         return;
     }
     let smash = info.is_some_and(|i| i.name == "minecraft:mace") && sessions[&attacker].fall_distance() >= 1.5 && !sessions[&attacker].body.flying;
+    // karo の entityDamage の殴った物・クリティカル（script/kevents_dmg.rs）
+    crate::script::kevents_dmg::hit(target_rid, || crate::script::events::idesc(shared, held.as_ref()), critical);
     let t = sessions.get_mut(&tid).unwrap();
     let dealt = survival::with_breach(lvl(40), || survival::hurt(t, shared, dmg, Source::player(&aname)));
     if smash && dealt > 0.0 {
@@ -135,8 +137,11 @@ pub enum Target {
 /// - 弱体化: 1 段ごとに ×0.8 − 0.5（ダイヤ剣 8 → 5.9、素手 1 → 0.3）。0 より下げない
 pub fn melee_damage(a: &Session, info: Option<&super::items::ItemInfo>, ench: &[(i32, i32)], target: Target) -> f32 {
     let lvl = |id: i32| ench.iter().find(|e| e.0 == id).map(|e| e.1).unwrap_or(0);
-    let mut dmg = match info {
-        Some(i) if i.attack > 0 => i.attack as f32 + 1.0,
+    // 槍の突進（spear.rs）: 武器の攻撃力の代わりに速さで決まるダメージ。鋭さ・力などはそのまま足す
+    // （BDS 1.26.70.3: 鉄 16 → 鋭さ V で 22・力 II で 29.34。ふつうに殴るのと同じ足し方）
+    let mut dmg = match (super::spear::override_damage(), info) {
+        (Some(k), _) => k,
+        (None, Some(i)) if i.attack > 0 => i.attack as f32 + 1.0,
         _ => 1.0,
     };
     dmg += (1.25 * lvl(9) as f32).floor();

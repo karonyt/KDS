@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptKB",
+    "description": "karo-server の karo だけのイベント（容器・ホッパー）の試験用（gt-join kevcont）",
+    "uuid": "08abb50f-2f20-4728-b25a-18b3f0345897",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "ec3f9857-090e-450f-a891-3c3c67450df2", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

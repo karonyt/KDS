@@ -391,16 +391,63 @@ pub fn snow_random(tk: &mut Tk, p: [i32; 3]) {
 
 // ---- 耕地 ----
 
-fn hydrated(tk: &mut Tk, p: [i32; 3]) -> bool {
+/// 水があるか（BDS: 横 4 マス・同じ高さと 1 つ上の 9×2×9）。水源・流れる水（minecraft:flowing_water）・
+/// 水を含んだブロック（2 層目の水）・泡の柱を数える。まわりに読めないチャンクがあれば None（乾かさない）
+fn near_water(tk: &mut Tk, p: [i32; 3]) -> Option<bool> {
     let s = tk.sh;
-    let v = tk.w.read_box([p[0] - 4, p[1], p[2] - 4], [p[0] + 4, p[1] + 1, p[2] + 4], &s.blocks, s.air, s.fallback_block);
-    v.iter().any(|&r| matches!(tk.info(r).k, K::Liquid { t: Liq::Water, .. }))
+    let mut ps = Vec::with_capacity(162);
+    for dx in -4..=4 {
+        for dz in -4..=4 {
+            for dy in 0..=1 {
+                let q = [p[0] + dx, p[1] + dy, p[2] + dz];
+                if tk.w.y_ok(q[1]) {
+                    ps.push(q);
+                }
+            }
+        }
+    }
+    let mut out = vec![(s.air, s.air); ps.len()];
+    let n = tk.w.layers_many(&ps, &mut out, &s.blocks, s.air, s.fallback_block);
+    let water = |tk: &Tk, r: u32| matches!(tk.info(r).k, K::Liquid { t: Liq::Water, .. }) || (r != s.air && name(tk, r) == "bubble_column");
+    if out.iter().any(|&(a, b)| water(tk, a) || water(tk, b)) {
+        return Some(true);
+    }
+    (n == ps.len()).then_some(false)
+}
+
+/// 真上に雨が降っているか（地上の世界・降っている・空が見える・雨の降るバイオーム）
+fn rained_on(tk: &mut Tk, p: [i32; 3]) -> bool {
+    if crate::game::dim::current() != 0 || !tk.sh.ws.weather.lock().unwrap().rain {
+        return false;
+    }
+    let up = add(p, [0, 1, 0]);
+    if !light::sees_sky(tk, up) {
+        return false;
+    }
+    !crate::game::mobs::spawn::biome_tags_at(tk.sh, up).is_some_and(|t| t.iter().any(|x| matches!(x.as_str(), "frozen" | "desert" | "mesa" | "savanna" | "nether" | "the_end")))
+}
+
+/// 耕地を乾かさない作物（上にあれば水が無くても土に戻らない）
+fn keeps_farmland(tk: &Tk, r: u32) -> bool {
+    matches!(tk.info(r).k, K::Crop { .. } | K::Stem { .. }) || matches!(name(tk, r), "pitcher_crop" | "torchflower_crop")
 }
 
 pub fn farmland_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     let b = &tk.sh.blocks;
     let m = state::get_i(b, rid, "moisturized_amount").unwrap_or(0);
-    if hydrated(tk, p) {
+    let wet = match near_water(tk, p) {
+        Some(true) => true,
+        Some(false) => rained_on(tk, p),
+        // まわりのチャンクが読めない: 水があるか分からないので変えない
+        None => {
+            if rained_on(tk, p) && m != 7 {
+                let r = state::set(&tk.sh.blocks, rid, &[("moisturized_amount", V::I(7))]);
+                tk.set(p, r);
+            }
+            return;
+        }
+    };
+    if wet {
         if m != 7 {
             let r = state::set(&tk.sh.blocks, rid, &[("moisturized_amount", V::I(7))]);
             tk.set(p, r);
@@ -413,7 +460,7 @@ pub fn farmland_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
         return;
     }
     let above = tk.get(add(p, [0, 1, 0]));
-    if !matches!(tk.info(above).k, K::Crop { .. } | K::Stem { .. }) {
+    if above != UNLOADED && !keeps_farmland(tk, above) {
         tk.set(p, tk.k.dirt);
     }
 }

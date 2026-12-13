@@ -509,11 +509,24 @@ impl WorldState {
 
 /// 生き返る・初めて入る場所（目の高さ）。/spawnpoint → /setworldspawn → level.dat の出現地点（spawn）の順。
 pub fn spawn_point(spawn: [f32; 3], ws: &WorldState, extra: Option<&PlayerExtra>) -> [f32; 3] {
-    let p = extra.and_then(|e| e.spawn_point).or(*ws.world_spawn.lock().unwrap());
+    // 使えない値（BDS の「無し」= i32::MIN など）は飛ばす（12/13 Earth: 奈落で死んで (-2147483648, …) へ生き返り、その位置で保存されてクライアントが読み込み中に落ちた）
+    let p = extra.and_then(|e| e.spawn_point).filter(|p| sane_block(*p)).or(ws.world_spawn.lock().unwrap().filter(|p| sane_block(*p)));
     match p {
         Some(p) => [p[0] as f32 + 0.5, p[1] as f32 + 1.62, p[2] as f32 + 0.5],
         None => spawn,
     }
+}
+
+/// ブロックの位置として使えるか。BDS はプレイヤーの記録で「出現地点が無い」を SpawnX/Y/Z = i32::MIN、
+/// 「ベッドが無い」を SpawnBlockPositionX/Y/Z = i32::MIN（SpawnDimension 3）で持つ。それを本物の位置として読まない。
+pub fn sane_block(p: [i32; 3]) -> bool {
+    // unsigned_abs: i32::MIN.abs() は桁あふれ（デバッグでは panic、リリースでは i32::MIN のまま＝範囲内に見える）
+    p[0].unsigned_abs() <= 30_000_000 && p[2].unsigned_abs() <= 30_000_000 && (-20_000..=20_000).contains(&p[1])
+}
+
+/// プレイヤー・物の位置として使えるか（有限で、ワールドの端 3000 万の中・高さも常識の中）
+pub fn sane_pos(p: [f32; 3]) -> bool {
+    p.iter().all(|v| v.is_finite()) && p[0].abs() <= 30_000_000.0 && p[2].abs() <= 30_000_000.0 && (-20_000.0..=20_000.0).contains(&p[1])
 }
 
 // ---- プレイヤーごと ----
@@ -557,11 +570,18 @@ impl PlayerExtra {
             self.tags = l.iter().filter_map(|v| if let Value::String(s) = v { Some(s.clone()) } else { None }).collect();
         }
         if let (Some(x), Some(y), Some(z)) = (c.int("SpawnX"), c.int("SpawnY"), c.int("SpawnZ")) {
-            self.spawn_point = Some([x as i32, y as i32, z as i32]);
-            self.spawn_dim = c.int("KaroSpawnDimension").unwrap_or(0) as i32;
+            let p = [x as i32, y as i32, z as i32];
+            // BDS の「無し」（i32::MIN）は読まない（読むと死んだときにそこへ生き返る）
+            if sane_block(p) {
+                self.spawn_point = Some(p);
+                self.spawn_dim = c.int("KaroSpawnDimension").unwrap_or(0) as i32;
+            }
         }
         if let (Some(x), Some(y), Some(z)) = (c.int("SpawnBlockPositionX"), c.int("SpawnBlockPositionY"), c.int("SpawnBlockPositionZ")) {
-            self.bed = Some(([x as i32, y as i32, z as i32], c.int("SpawnDimension").unwrap_or(0) as i32));
+            let p = [x as i32, y as i32, z as i32];
+            if sane_block(p) {
+                self.bed = Some((p, c.int("SpawnDimension").unwrap_or(0) as i32));
+            }
         }
     }
 }
@@ -572,4 +592,58 @@ pub static SAVE_NUDGE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), s
 pub fn save_nudge() {
     *SAVE_NUDGE.0.lock().unwrap() = true;
     SAVE_NUDGE.1.notify_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BDS のプレイヤー記録の「出現地点・ベッドが無い」（i32::MIN）は読まない（12/13 Earth の (-2147483648, …)）
+    #[test]
+    fn bds_unset_spawn_is_none() {
+        let mut c = Compound::new();
+        for k in ["SpawnX", "SpawnY", "SpawnZ", "SpawnBlockPositionX", "SpawnBlockPositionY", "SpawnBlockPositionZ"] {
+            c.insert(k, Value::Int(i32::MIN));
+        }
+        c.insert("SpawnDimension", Value::Int(3));
+        let mut e = PlayerExtra::default();
+        e.from_nbt(&c);
+        assert_eq!(e.spawn_point, None);
+        assert_eq!(e.bed, None);
+        // 本物の値は読む
+        let mut c = Compound::new();
+        for (k, v) in [("SpawnX", 10), ("SpawnY", 64), ("SpawnZ", -20)] {
+            c.insert(k, Value::Int(v));
+        }
+        let mut e = PlayerExtra::default();
+        e.from_nbt(&c);
+        assert_eq!(e.spawn_point, Some([10, 64, -20]));
+    }
+
+    #[test]
+    fn spawn_point_skips_bad_values() {
+        let ws = WorldState::new(10);
+        let fallback = [1.5, 70.0, 2.5];
+        let e = PlayerExtra { spawn_point: Some([i32::MIN; 3]), ..Default::default() };
+        assert_eq!(spawn_point(fallback, &ws, Some(&e)), fallback);
+        *ws.world_spawn.lock().unwrap() = Some([i32::MIN; 3]);
+        assert_eq!(spawn_point(fallback, &ws, Some(&e)), fallback);
+        *ws.world_spawn.lock().unwrap() = Some([100, 65, 200]);
+        assert_eq!(spawn_point(fallback, &ws, Some(&e)), [100.5, 66.62, 200.5]);
+        let e = PlayerExtra { spawn_point: Some([5, 80, 6]), ..Default::default() };
+        assert_eq!(spawn_point(fallback, &ws, Some(&e)), [5.5, 81.62, 6.5]);
+    }
+
+    #[test]
+    fn sane_positions() {
+        assert!(sane_pos([0.0, 64.0, 0.0]));
+        assert!(sane_pos([-29_999_999.0, -64.0, 15011.8]));
+        assert!(!sane_pos([-2147483648.0; 3]));
+        assert!(!sane_pos([f32::NAN, 64.0, 0.0]));
+        assert!(!sane_pos([0.0, f32::NEG_INFINITY, 0.0]));
+        // x だけ・z だけ i32::MIN でも範囲外（abs の桁あふれで通らないこと）
+        assert!(!sane_block([i32::MIN, 64, 0]));
+        assert!(!sane_block([0, 64, i32::MIN]));
+        assert!(sane_block([-30_000_000, -64, 30_000_000]));
+    }
 }

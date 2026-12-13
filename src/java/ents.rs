@@ -57,6 +57,8 @@ pub(crate) struct Tracked {
     pub(crate) anim: super::ent_anim::Anim,
     /// 骨ごとの item_display の数（rig.rs。0 = 骨ごとに動かしていない）
     bones: u8,
+    /// 独自の乗り物の席（見えない item_display）の数（seat_points。0 = 席なし）
+    seats: u8,
     rig: super::rig::State,
     /// 前に動かしてから歩いた距離
     rig_moved: f32,
@@ -73,6 +75,8 @@ pub(crate) struct View {
     /// 自分: 眠る・最大体力・吸収
     self_sleep: Option<Option<[i32; 3]>>,
     self_hp: (f32, f32),
+    /// 自分に送ったスキンのパーツ（player_mode_customisation）
+    self_skin: Option<u8>,
 }
 
 /// 頭上の文字・物の見た目のエンティティの番号（本体の番号から作る。本体の番号は小さい数なので重ならない）
@@ -86,6 +90,57 @@ fn visual_id(rid: u64) -> i32 {
 fn bone_id(rid: u64, i: usize) -> i32 {
     0x4000_0000 | ((rid as i32 & 0x00ff_ffff) << 6) | (i as i32 & 63)
 }
+/// 独自の乗り物の席（見えない item_display。seat_points）の番号: 本体の番号 × 8 + 席
+pub(crate) fn seat_id(rid: u64, i: usize) -> i32 {
+    0x5000_0000 | ((rid as i32 & 0x00ff_ffff) << 3) | (i as i32 & 7)
+}
+
+/// 席の item_display を、統合版の人の目の高さに Java の人の目が来る所へ置くための上げ幅。
+/// - 統合版: 乗る人の位置（目）= 乗り物 + seats.position + 1.22（mobs/ride.rs の RIDER_EYE）→ 足 = 目 − 1.62。
+/// - Java: 乗る人の足 = 乗り物（ここでは席）の passenger の点 − 人の vehicle の点（26.3 の Avatar.DEFAULT_VEHICLE_ATTACHMENT = 0.6。
+///   Entity.positionRider）。item_display は大きさ 0 なので passenger の点は自分の位置。
+/// → 席 = 乗り物 + seats.position.y + 1.22 − 1.62 + 0.6
+const SEAT_UP: f32 = 1.22 - 1.62 + 0.6;
+
+/// 独自の乗り物（行動パックの minecraft:rideable）の席の、Java で席の item_display を置く点（seats.position を体の向きで回す）。
+/// Java で独自のモブに乗ると、乗る人はクライアントが「見せている種類（鉄のゴーレムなど）の当たり判定の上の真ん中」に置く。
+/// 統合版の席（汽車の 6 席など）とずれ、何人乗っても同じ点に重なるので、席ごとに見えない item_display を置いて、そこへ乗せる（ride::sync）。
+/// 席の向き: x = 左（Java の yaw の左 = (cos, sin)）・z = 前（(−sin, cos)）。バニラのモブ（馬・ボートなど）は Java のクライアントの席のままにする
+pub(crate) fn seat_points(m: &Mob, pos: [f32; 3], yaw: f32) -> Vec<[f32; 3]> {
+    let d = m.def();
+    if d.custom.is_none() {
+        return vec![];
+    }
+    let Some(r) = d.bpx.as_deref().and_then(|b| b.rideable.as_ref()) else { return vec![] };
+    let k = m.scale();
+    let (s, c) = yaw.to_radians().sin_cos();
+    r.seats
+        .iter()
+        .take(8)
+        .map(|p| {
+            let (x, y, z) = (p[0] * k, p[1] * k, p[2] * k);
+            [pos[0] + x * c - z * s, pos[1] + y + SEAT_UP, pos[2] + x * s + z * c]
+        })
+        .collect()
+}
+
+/// 見せている乗り物の席の数（ride::sync が SET_PASSENGERS を席へ向ける）
+pub(crate) fn seats_of(ents: &super::fast::FastMap<u64, Tracked>, v: u64) -> u8 {
+    ents.get(&v).map(|t| t.seats).unwrap_or(0)
+}
+
+fn add_seats(tx: &Sender<super::net::WCmd>, data: &JavaData, rid: u64, pts: &[[f32; 3]]) -> u8 {
+    let Some(vt) = jtype(data, "item_display") else { return 0 };
+    for (i, p) in pts.iter().enumerate() {
+        add_entity(tx, data, seat_id(rid, i), &uuid_tagged(rid, 0x60 | i as u8), vt, *p, [0, 0, 0], 0);
+        // 物を持たない item_display は見えない。動きは体の見た目（meta::visual）と同じく 3 tick でなめらかに
+        let mut vm = Meta::new(&data.entities[vt as usize]);
+        vm.int("pos_rot_interpolation_duration", 3);
+        send_meta(tx, data, seat_id(rid, i), &vm);
+    }
+    pts.len() as u8
+}
+
 /// 骨を動かす遠さ（見ている人からの距離。これより遠いと休みの姿勢のまま）
 const RIG_DIST: f32 = 24.0;
 
@@ -598,17 +653,20 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
             continue;
         }
         let Some(sub) = mob_sub(data, m, rp) else { continue };
-        let (pos, extra) = match m.hang.as_deref() {
+        let (mut pos, extra) = match m.hang.as_deref() {
             Some(crate::game::mobs::hanging::Hang::Painting { motive, dir }) => painting_place(m.pos, *motive, *dir),
             _ => (m.pos, 0),
         };
+        // ボート・トロッコは統合版と Java で位置と向きの決め方が違う（vehicle_to_java）
+        let (dy, dyaw) = vehicle_to_java(m);
+        pos[1] -= dy;
         seen.push(Seen {
             rid: m.rid,
             ty: sub.ty,
             pos,
-            yaw: m.yaw,
+            yaw: m.yaw - dyaw,
             pitch: m.pitch,
-            head: m.head_yaw,
+            head: m.head_yaw - dyaw,
             health: if m.dead.is_some() { 0.0 } else { m.health },
             item: None,
             equip: Eq::Mob(m),
@@ -694,6 +752,9 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                 }
                 for i in 0..t.bones as usize {
                     ids.push(bone_id(*r, i));
+                }
+                for i in 0..t.seats as usize {
+                    ids.push(seat_id(*r, i));
                 }
             }
         }
@@ -834,7 +895,11 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                 if leash != 0 && !label_only {
                     send_link(&tx, data, x.rid as i32, leash);
                 }
-                let mut t = Tracked { pos: x.pos, rot, health: x.health, equip: eh, item: ih, meta: mh, scale, label: 0, mounted: false, visual, height, ty: x.ty, leash, gone: false, anim: Default::default(), bones, rig: rig_state, rig_moved: 0.0 };
+                let seats = match &x.src {
+                    Src::Mob(m, _) if !label_only => add_seats(&tx, data, x.rid, &seat_points(m, x.pos, x.yaw)),
+                    _ => 0,
+                };
+                let mut t = Tracked { pos: x.pos, rot, health: x.health, equip: eh, item: ih, meta: mh, scale, label: 0, mounted: false, visual, height, ty: x.ty, leash, gone: false, anim: Default::default(), bones, seats, rig: rig_state, rig_moved: 0.0 };
                 set_label(&tx, data, &mut t, x.rid, is_player, lpos(x.pos), want_label.as_deref(), lh);
                 jp.ents.insert(x.rid, t);
             }
@@ -874,6 +939,11 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                         }
                         for i in 0..t.bones as usize {
                             move_entity(&tx, data, bone_id(x.rid, i), x.pos, x.yaw, 0.0, x.on_ground);
+                        }
+                        if let (true, Src::Mob(m, _)) = (t.seats > 0, &x.src) {
+                            for (i, p) in seat_points(m, x.pos, x.yaw).iter().enumerate().take(t.seats as usize) {
+                                move_entity(&tx, data, seat_id(x.rid, i), *p, 0.0, 0.0, false);
+                            }
                         }
                     }
                     if t.label != 0 && !t.mounted && t.pos != x.pos {
@@ -1046,6 +1116,14 @@ fn sync_self(jp: &mut JP, s: &Session, data: &JavaData) {
         }
         jp.ev.self_hp = hp;
     }
+    // スキンのパーツ（上着・袖・ズボン・帽子の層）。Java は自分のエンティティにもこの値が来ないと 0 とみなし、
+    // 三人称や持ち物の画面で外側の層を描かない（バニラは ClientInformation を受けて自分にも送る）。RESPAWN のあとも送り直す
+    if jp.ev.self_skin != Some(s.skin_parts) {
+        jp.ev.self_skin = Some(s.skin_parts);
+        let mut m = Meta::new(info);
+        m.byte("player_mode_customisation", s.skin_parts);
+        send_meta(&jp.tx, data, jp.rid as i32, &m);
+    }
 }
 
 /// 腕を振る（26.3 は SWING_ANIMATION: 番号・手 0 = 右・振り方 1 = whack・長さ 6 tick。ANIMATE には腕振りが無い）
@@ -1139,10 +1217,56 @@ pub(crate) fn add_mob_riders(riders: &mut super::fast::FastMap<u64, Vec<i32>>, e
             v.dedup();
         }
     }
+    // 並びを席の順に（操る人 → 2 人目 → ほか）。Java の SET_PASSENGERS は 1 人目を操る人として扱い、
+    // 2 人乗りのボート・ラクダでは 1 人目を前の席、2 人目を後ろの席に置く（クライアントが自分で置く）。
+    // 前は runtime id の順だったので、乗客の id が小さいと前後が入れ替わり、Java の乗客が操る人だと思い込んでいた
+    for (v, list) in riders.iter_mut() {
+        if list.len() < 2 {
+            continue;
+        }
+        if let Some(m) = ents.mobs.list.get(v) {
+            let (drv, pas) = (m.rider.map(|r| r.1 as i32), m.passenger.map(|r| r.1 as i32));
+            list.sort_by_key(|p| (if Some(*p) == drv { 0 } else if Some(*p) == pas { 1 } else { 2 }, *p));
+        }
+    }
+}
+
+/// 乗り物の、統合版の値 → Java の値の差（高さ・向き）。ゲームの中の値は統合版の決め方。
+/// - ボートの高さ: 統合版は体の底 + 0.375 を位置にする（mobs/hull.rs の base_offset。BDS 1.26.70.3 で測った値）。Java の位置は体の底。
+/// - トロッコの高さ:
+///   - レールの外: 統合版は体の底 + 0.35（同じく測った値）、Java は体の底。
+///   - レールの上: 統合版はレールのブロックの高さ + 0.5（mobs/cart.rs の RAIL_UP。BDS で測った値。坂は端から端へ + 1）。
+///     Java は + 0.0625（26.3 の server.jar の OldMinecartBehavior.getPos。moveAlongTrack の終わりに setPos でこの y にする。坂も同じく + 1）。差は 0.4375。
+///   Geyser はトロッコをいつも 0.35 で直している（VanillaEntities の minecart offset）。レールの上は BDS の値に合わせてここで 0.4375 にした。
+/// - ボートの向き: 統合版の向きは Java の向き + 90 度（Geyser の BoatEntity: Java → 統合版で yaw + 90、統合版 → Java の MOVE_VEHICLE で − 90）。
+/// - 馬・ロバ・ラバ・ブタ・ストライダー・ラクダ・ラマ・ハッピーガストは、統合版と Java で位置（足元）も向きも同じ（Geyser も直していない）。
+/// これを直さずに送ると、Java の画面でボート・トロッコが浮き、ボートが横を向いて、2 人乗りの前後の席が左右にずれる
+/// （乗る人の位置は Java のクライアントが乗り物の位置・向き・SET_PASSENGERS の並びから自分で決めるため、乗る人ごとずれる）。
+/// 返り値: （Java の y = 統合版の y − 1 つ目、Java の yaw = 統合版の yaw − 2 つ目）
+pub(crate) fn vehicle_to_java(m: &Mob) -> (f32, f32) {
+    use crate::game::mobs::defs::VehicleKind;
+    let d = m.def();
+    match d.vehicle {
+        Some(VehicleKind::Boat) => (crate::game::mobs::hull::base_offset(d), 90.0),
+        Some(VehicleKind::Minecart) if m.rail => (0.5 - 0.0625, 0.0),
+        _ => (crate::game::mobs::hull::base_offset(d), 0.0),
+    }
+}
+
+/// Java の人が動かした乗り物（MOVE_VEHICLE）の位置・向きを、統合版の決め方に戻す（vehicle_to_java の逆）
+pub(crate) fn vehicle_from_java(ents: &crate::game::entities::Entities, rid: u64, pos: [f32; 3], yaw: f32) -> ([f32; 3], f32) {
+    match ents.mobs.list.get(&rid) {
+        Some(m) => {
+            let (dy, dyaw) = vehicle_to_java(m);
+            ([pos[0], pos[1] + dy, pos[2]], yaw + dyaw)
+        }
+        None => (pos, yaw),
+    }
 }
 
 /// RESPAWN（死んだ・次元を移った）のあと: Java のクライアントは自分の属性・entity data を捨てるので、最大体力・吸収・攻撃の待ちを送り直させる
 pub(crate) fn reset_self(jp: &mut JP) {
     jp.ev.self_hp = (-1.0, -1.0);
     jp.ev.self_sleep = None;
+    jp.ev.self_skin = None;
 }

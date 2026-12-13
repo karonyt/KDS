@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptMC",
+    "description": "karo-server の地図の写し（karo.maps・mapCopy）の試験用（gt-join mapcopy）",
+    "uuid": "5c0e7d1a-3b8f-4e62-9a41-7f2d6b0c8e15",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "e2a94f60-1c7b-4d38-b5e9-0a6f3d8c2b71", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

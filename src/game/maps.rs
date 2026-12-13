@@ -126,6 +126,9 @@ struct MapData {
     marks: Vec<Mark>,
     /// ほかの karo から持ち物と一緒に来た地図の出どころ（"<ワールド ID>:<番号>"。karoOrigin として保存。BDS は読まない）
     origin: Option<String>,
+    /// 写せない印（マップアートを守る。karo.maps.setCopyLocked）。中は持ち主（スクリプトの Player.id。持ち主だけ写せる）。
+    /// karoNoCopy・karoNoCopyOwner として保存（BDS は読まない）
+    nocopy: Option<Option<String>>,
 }
 
 /// ブロックの位置に付いた印。BDS 1.26.66 の宝の地図（map_<id> の decorations）で確かめた形:
@@ -146,7 +149,7 @@ impl MapData {
     fn new(id: i64, dim: i32, scale: u8, x: i32, z: i32) -> Self {
         let size = 128i32 << scale;
         let c = |v: i32| (v + 64).div_euclid(size) * size + size / 2 - 64;
-        Self { id, parent: -1, dim, scale, cx: c(x), cz: c(z), locked: false, colors: vec![0; 128 * 128], tile_at: [0; 64], dirty: true, rev: 1, marks: vec![], origin: None }
+        Self { id, parent: -1, dim, scale, cx: c(x), cz: c(z), locked: false, colors: vec![0; 128 * 128], tile_at: [0; 64], dirty: true, rev: 1, marks: vec![], origin: None, nocopy: None }
     }
 
     /// ブロックの位置 pos に印を付ける（Java の MapItemSavedData.addTargetDecoration と同じ位置の決め方:
@@ -172,6 +175,12 @@ impl MapData {
         let mut c = self.to_nbt_bds();
         if let Some(o) = &self.origin {
             c.insert("karoOrigin", Value::String(o.clone()));
+        }
+        if let Some(owner) = &self.nocopy {
+            c.insert("karoNoCopy", Value::Byte(1));
+            if let Some(o) = owner {
+                c.insert("karoNoCopyOwner", Value::String(o.clone()));
+            }
         }
         c
     }
@@ -243,6 +252,9 @@ impl MapData {
             }
         }
         m.origin = c.str("karoOrigin").map(|s| s.to_string());
+        if c.int("karoNoCopy").unwrap_or(0) != 0 {
+            m.nocopy = Some(c.str("karoNoCopyOwner").map(|s| s.to_string()));
+        }
         m.dirty = false;
         Some(m)
     }
@@ -273,6 +285,74 @@ struct Store {
     world_id: Option<String>,
     /// ほかの karo から来た地図: 出どころ → この鯖の番号（maps/karo-origins.txt に 1 行 1 つ）。None はまだ読んでいない
     origins: Option<HashMap<String, i64>>,
+    /// 書く係（WRITER）に渡してまだ書き終わっていない地図（番号 → 件数）。save はこれを飛ばす（古い写しで新しい絵を消さない）
+    queued: HashMap<i64, u32>,
+}
+
+// ---- 書く係（鯖移動で来た地図の保存を tick の外へ） ----
+// 鯖移動で地図を多く持った人が来ると、行き先の読み込み（スクリプトの setDynamicProperty → carry_in）が地図 1 枚ごとに
+// map_<id>.dat と karo-origins.txt を書いて fsync を待ち、地図 50 枚で 17 秒止まった（12/13 carry-real の試験。HDD）。
+// 送り元の口から絵を取る fetch_into も、STORE を持ったまま書いていた。その 2 つは中身の写しだけ作って、ここで別のスレッドが書く。
+// 同じファイルは最後の写しだけを書く（まとめて書く）。止めるときと /save hold は save_forced が書き終わりを待ってから書く。
+
+/// 書く物（地図の番号・ファイル・中身）。番号の無いものは karo-origins.txt
+type Write = (Option<i64>, PathBuf, Vec<u8>);
+/// 渡してまだ書いていない件数
+static WRITE_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WRITER: LazyLock<Mutex<Option<std::sync::mpsc::Sender<Write>>>> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::channel::<Write>();
+    let ok = std::thread::Builder::new()
+        .name("map-writer".into())
+        .spawn(move || {
+            while let Ok(first) = rx.recv() {
+                // 今たまっている物をまとめる（同じファイルは最後の写しだけ）
+                let mut batch = vec![first];
+                while let Ok(x) = rx.try_recv() {
+                    batch.push(x);
+                }
+                let n = batch.len();
+                let mut ids: HashMap<i64, u32> = HashMap::new();
+                let mut last: HashMap<PathBuf, (usize, Vec<u8>)> = HashMap::new();
+                for (i, (id, p, d)) in batch.into_iter().enumerate() {
+                    if let Some(id) = id {
+                        *ids.entry(id).or_default() += 1;
+                    }
+                    last.insert(p, (i, d));
+                }
+                let mut files: Vec<(PathBuf, (usize, Vec<u8>))> = last.into_iter().collect();
+                files.sort_by_key(|(_, (i, _))| *i);
+                for (p, (_, d)) in files {
+                    if let Some(dir) = p.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    if let Err(e) = crate::config::write_atomic(&p, &d) {
+                        eprintln!("地図: {} を書けない: {e}", p.display());
+                    }
+                }
+                {
+                    let mut g = STORE.lock().unwrap();
+                    for (id, k) in ids {
+                        if let Some(c) = g.queued.get_mut(&id) {
+                            *c = c.saturating_sub(k);
+                            if *c == 0 {
+                                g.queued.remove(&id);
+                            }
+                        }
+                    }
+                }
+                WRITE_PENDING.fetch_sub(n, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+        .is_ok();
+    Mutex::new(ok.then_some(tx))
+});
+
+/// 書く係が渡した物を書き終えるまで待つ（長くても 30 秒）。STORE を持たずに呼ぶ
+fn wait_writer() {
+    let t = std::time::Instant::now();
+    while WRITE_PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 && t.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// globals の map_<id> の写し（0 まだ・1 写している・2 済み）
@@ -313,6 +393,18 @@ fn start_import(world_root: PathBuf, dir: PathBuf) {
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::default()));
+
+/// 書く係へ渡す（渡せたら true）
+fn send_write(w: Write) -> bool {
+    let g = WRITER.lock().unwrap();
+    let Some(tx) = g.as_ref() else { return false };
+    WRITE_PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if tx.send(w).is_err() {
+        WRITE_PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return false;
+    }
+    true
+}
 
 impl Store {
     fn init(&mut self, shared: &Shared) {
@@ -455,6 +547,30 @@ impl Store {
         id
     }
 
+    /// 地図 id の今の中身を書く係に渡す（ここでは待たない）。渡せなければその場で書く
+    fn queue_one(&mut self, id: i64) {
+        let Some(dir) = self.root.clone() else { return };
+        let Some(m) = self.maps.get_mut(&id) else { return };
+        let data = nbt::to_bytes(nbt::Enc::LittleEndian, &m.to_nbt());
+        m.dirty = false;
+        if !send_write((Some(id), dir.join(format!("map_{id}.dat")), data)) {
+            self.maps.get_mut(&id).unwrap().dirty = true;
+            self.save_one(id);
+            return;
+        }
+        *self.queued.entry(id).or_default() += 1;
+    }
+
+    /// karo-origins.txt を書く係に渡す。渡せなければその場で書く
+    fn queue_origins(&mut self) {
+        let Some(dir) = self.root.clone() else { return };
+        let mut l: Vec<String> = self.load_origins().iter().map(|(o, id)| format!("{o} {id}")).collect();
+        l.sort();
+        if !send_write((None, dir.join("karo-origins.txt"), (l.join("\n") + "\n").into_bytes())) {
+            self.save_origins();
+        }
+    }
+
     fn save_one(&mut self, id: i64) {
         let Some(dir) = self.root.clone() else { return };
         let Some(m) = self.maps.get_mut(&id) else { return };
@@ -469,7 +585,9 @@ impl Store {
     fn save(&mut self) -> usize {
         let Some(dir) = self.root.clone() else { return 0 };
         let mut n = 0;
-        for m in self.maps.values_mut().filter(|m| m.dirty) {
+        let queued = std::mem::take(&mut self.queued);
+        // 書く係に渡してまだの地図は飛ばす（その後の変わりは次の保存で書く）
+        for m in self.maps.values_mut().filter(|m| m.dirty && !queued.contains_key(&m.id)) {
             let _ = std::fs::create_dir_all(&dir);
             let data = nbt::to_bytes(nbt::Enc::LittleEndian, &m.to_nbt());
             match crate::config::write_atomic(&dir.join(format!("map_{}.dat", m.id)), &data) {
@@ -480,6 +598,7 @@ impl Store {
                 Err(e) => eprintln!("地図: map_{} を書けない: {e}", m.id),
             }
         }
+        self.queued = queued;
         n
     }
 
@@ -1349,6 +1468,8 @@ pub fn save(shared: &Shared) {
 
 /// /save hold の写しを作るとき（hold を見ない）
 pub fn save_forced(shared: &Shared) {
+    // 書く係に渡した物を先に書き終える（/save hold の写し・止めるときに残さない）
+    wait_writer();
     let mut g = STORE.lock().unwrap();
     g.init(shared);
     let n = g.save();
@@ -1409,73 +1530,240 @@ pub(crate) fn map_rgb(name: &str) -> Option<[u8; 3]> {
     (i != 0 && (i as usize) < BASE.len()).then(|| BASE[i as usize])
 }
 
-/// 鯖移動で持ち物と一緒に運ぶ地図（script/host/inventory.rs の karo:carry）: 出どころ（"<ワールド ID>:<番号>"）と中身（map_<id> の形）。
-/// ほかの karo から来た地図は、来たときの出どころをそのまま使う（Earth → ダンジョン → Earth で元の番号へ戻る）
-pub fn carry_out(shared: &Shared, id: i64) -> Option<(String, Compound)> {
+/// 鯖移動で持ち物と一緒に運ぶ地図の札（script/host/inventory.rs の karo:carry）。中身（絵）は入れない
+/// （アドオンの保存には 1 品 12 万字・全体 40 万字の上限がある）。行き先の karo が src の口（KARO_PEER_URL）から取る。
+pub struct CarryRef {
+    /// 出どころ（"<ワールド ID>:<番号>"。ほかの karo から来た地図は来たときの出どころのまま。Earth → ダンジョン → Earth で元の番号へ戻る）
+    pub origin: String,
+    /// 今いる鯖の番号と、その鯖の口（無ければ中身は取れず、形だけの白い地図になる）
+    pub src_id: i64,
+    pub src_url: Option<String>,
+    pub dim: i32,
+    pub scale: u8,
+    pub cx: i32,
+    pub cz: i32,
+    pub locked: bool,
+}
+
+/// この karo のほかの karo への口（KARO_PEER_URL、例 http://127.0.0.1:19134）と合言葉（KARO_PEER_TOKEN）。両方あるときだけ使う
+fn peer() -> Option<(String, String)> {
+    let u = std::env::var("KARO_PEER_URL").ok().filter(|v| !v.trim().is_empty())?;
+    let t = std::env::var("KARO_PEER_TOKEN").ok().filter(|v| !v.trim().is_empty())?;
+    Some((u.trim().trim_end_matches('/').to_string(), t.trim().to_string()))
+}
+
+pub fn carry_out(shared: &Shared, id: i64) -> Option<CarryRef> {
     let mut g = STORE.lock().unwrap();
     g.init(shared);
     let wid = g.world_id();
     let m = g.get(id)?;
-    let origin = m.origin.clone().unwrap_or_else(|| format!("{wid}:{id}"));
-    Some((origin, m.to_nbt_bds()))
+    Some(CarryRef {
+        origin: m.origin.clone().unwrap_or_else(|| format!("{wid}:{id}")),
+        src_id: id,
+        src_url: peer().map(|p| p.0),
+        dim: m.dim,
+        scale: m.scale,
+        cx: m.cx,
+        cz: m.cz,
+        locked: m.locked,
+    })
 }
 
-/// 運ばれてきた地図をこの鯖に入れ、この鯖での番号を返す。
-/// - 出どころがこの鯖: その番号（無くなっていれば、その番号で作り直す）
+/// 運ばれてきた地図の札をこの鯖の番号にする。
+/// - 出どころがこの鯖: その番号（無くなっていれば、その番号で形だけ作り直す）
 /// - 前にも来た出どころ: そのとき振った番号
-/// - 初めて: 新しい番号（ほかの鯖の番号とはぶつけない）
-/// 既にある地図には、運ばれてきた絵の描いてある所だけを重ねる（固定した地図は変えない。古い写しで新しい絵を消さない）
-pub fn carry_in(shared: &Shared, origin: &str, c: &Compound) -> Option<i64> {
+/// - 初めて: 新しい番号（ほかの鯖の番号とはぶつけない）で、形（次元・縮尺・中心・固定）だけの白い地図を作る
+/// 送り元の口があれば、別のスレッドで中身を取り、描いてある所を重ねる（後で埋まる。固定した地図は、白いときだけ埋める）
+pub fn carry_in(shared: &Shared, r: &CarryRef) -> Option<i64> {
     let mut g = STORE.lock().unwrap();
     g.init(shared);
     let wid = g.world_id();
-    let own = origin.strip_prefix(&format!("{wid}:")).and_then(|v| v.parse::<i64>().ok());
+    let own = r.origin.strip_prefix(&format!("{wid}:")).and_then(|v| v.parse::<i64>().ok());
     let known = match own {
         Some(id) => Some(id),
-        None => g.load_origins().get(origin).copied(),
+        None => g.load_origins().get(&r.origin).copied(),
     };
-    let incoming = MapData::from_nbt(c)?;
-    if let Some(id) = known {
-        if let Some(m) = g.get(id) {
-            if !m.locked {
-                let mut changed = false;
-                for (a, b) in m.colors.iter_mut().zip(&incoming.colors) {
-                    if *b != 0 && *a != *b {
-                        *a = *b;
-                        changed = true;
-                    }
-                }
-                if changed {
-                    m.rev += 1;
-                    m.dirty = true;
-                }
-            }
-            if m.dirty {
-                g.save_one(id);
-            }
-            return Some(id);
-        }
-    }
-    let id = match own {
+    let id = match known.filter(|&id| g.get(id).is_some()) {
         Some(id) => id,
         None => {
-            let id = g.next_id;
-            g.next_id += 1;
+            let id = match known {
+                Some(id) => id,
+                None => {
+                    let id = g.next_id;
+                    g.next_id += 1;
+                    id
+                }
+            };
+            let mut m = MapData::new(id, r.dim, r.scale.min(4), 0, 0);
+            (m.cx, m.cz, m.locked) = (r.cx, r.cz, r.locked);
+            m.origin = own.is_none().then(|| r.origin.clone());
+            g.next_id = g.next_id.max(id + 1);
+            g.missing.remove(&id);
+            g.maps.insert(id, m);
+            // 書く係へ（tick で fsync を待たない。番号を後で配り直さないことは next_id が持つ）
+            g.queue_one(id);
+            if own.is_none() {
+                g.load_origins().insert(r.origin.clone(), id);
+                g.queue_origins();
+            }
+            eprintln!("地図: ほかの鯖から来た地図 {} を地図 {id} にした", r.origin);
             id
         }
     };
-    let mut m = incoming;
-    m.id = id;
-    m.origin = own.is_none().then(|| origin.to_string());
-    m.dirty = true;
-    g.next_id = g.next_id.max(id + 1);
-    g.missing.remove(&id);
-    g.maps.insert(id, m);
-    g.save_one(id);
-    if own.is_none() {
-        g.load_origins().insert(origin.to_string(), id);
-        g.save_origins();
+    drop(g);
+    // 中身を取る（送り元がこの鯖なら要らない）
+    if let (Some(url), Some((me, token))) = (r.src_url.clone(), peer()) {
+        if url != me {
+            let src = r.src_id;
+            std::thread::spawn(move || fetch_into(&url, &token, src, id));
+        }
     }
-    eprintln!("地図: ほかの鯖から来た地図 {origin} を地図 {id} にした");
     Some(id)
 }
+
+/// 前の形（k1: 絵ごと運んだ地図。12/13 14:31〜 本番の ba610d5 が Core に残したもの）を受ける。
+/// 形（次元・縮尺・中心・固定）で carry_in と同じく番号を決め、運んできた絵を重ねる（固定した地図は白いときだけ）
+pub fn carry_in_data(shared: &Shared, origin: &str, data: &Compound) -> Option<i64> {
+    let incoming = MapData::from_nbt(data)?;
+    let r = CarryRef { origin: origin.to_string(), src_id: incoming.id, src_url: None, dim: incoming.dim, scale: incoming.scale, cx: incoming.cx, cz: incoming.cz, locked: incoming.locked };
+    let id = carry_in(shared, &r)?;
+    let mut g = STORE.lock().unwrap();
+    merge_into(&mut g, id, &incoming);
+    Some(id)
+}
+
+/// 地図 id に incoming の描いてある所を重ねる（固定した地図は白いときだけ）。変われば保存して送り直す
+fn merge_into(g: &mut Store, id: i64, incoming: &MapData) -> bool {
+    let Some(m) = g.maps.get_mut(&id) else { return false };
+    let blank = m.colors.iter().all(|&c| c == 0);
+    if m.locked && !blank {
+        return false;
+    }
+    let mut changed = false;
+    for (a, b) in m.colors.iter_mut().zip(&incoming.colors) {
+        if *b != 0 && *a != *b {
+            *a = *b;
+            changed = true;
+        }
+    }
+    if changed {
+        m.rev += 1;
+        m.dirty = true;
+        // 書く係へ（fetch_into のスレッドが STORE を持ったまま fsync を待たない）
+        g.queue_one(id);
+        g.resend = true;
+    }
+    changed
+}
+
+/// 送り元の karo の口から地図 src の中身を取り、この鯖の地図 id に重ねる
+fn fetch_into(url: &str, token: &str, src: i64, id: i64) {
+    let got = ureq::get(&format!("{url}/karo/map/{src}"))
+        .header("X-Karo-Token", token)
+        .header("User-Agent", "karo-server")
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .build()
+        .call()
+        .map_err(|e| e.to_string())
+        .and_then(|mut r| r.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| e.to_string()));
+    let c = match got.as_ref().ok().and_then(|b| nbt::read_compound(&mut crate::proto::io::Reader::new(b), nbt::Enc::LittleEndian).ok()) {
+        Some(c) => c,
+        None => {
+            eprintln!("地図: {url} の地図 {src} の中身を取れない（地図 {id} は白いまま）: {}", got.err().unwrap_or_else(|| "読めない".into()));
+            return;
+        }
+    };
+    let Some(incoming) = MapData::from_nbt(&c) else { return };
+    let mut g = STORE.lock().unwrap();
+    // もう頼んできた人へ送り直す（merge_into の resend）
+    if merge_into(&mut g, id, &incoming) {
+        eprintln!("地図: {url} の地図 {src} の中身を地図 {id} に入れた");
+    }
+}
+
+/// ほかの karo の口（nethernet/http.rs の GET /karo/map/<番号>）。合言葉が合えば地図の中身（map_<id> の形の NBT）
+pub fn peer_serve(id: i64, token: Option<&str>) -> Option<Vec<u8>> {
+    let (_, t) = peer()?;
+    if token != Some(t.as_str()) {
+        return None;
+    }
+    let g = STORE.lock().unwrap();
+    if let Some(m) = g.maps.get(&id) {
+        return Some(nbt::to_bytes(nbt::Enc::LittleEndian, &m.to_nbt_bds()));
+    }
+    let root = g.root.clone().or_else(|| std::env::var("KARO_WORLD").ok().map(|w| PathBuf::from(w).join("maps")))?;
+    drop(g);
+    std::fs::read(root.join(format!("map_{id}.dat"))).ok()
+}
+
+// ==== F: 地図（jfx） ここから ====
+// 地図を写せないようにする（マップアートを守る）。止めるのはサバイバルの道だけ: 作業台（描いた地図 + 白紙の地図）と製図台の写し。
+// クリエイティブの複製・コマンド（/give・/clone・ストラクチャー）は止めない（運営の決め 12/8）。
+// - server.properties の karo-map-copy=false（既定 true）: どの地図も写せない
+// - 1 枚ごとの印（karo.maps.setCopyLocked）: 印のある地図は写せない。持ち主を付ければ持ち主だけ写せる
+// - karo-map-copy-lock（既定 false）: 印を付けるときにその地図を固定する（固定しないと、元の場所を描き直して同じ絵を写せる）
+// 写そうとしたときは karo.beforeEvents.mapCopy（取消できる）・写したら karo.afterEvents.mapCopy（script/kevents_maps.rs）
+
+struct CopyCfg {
+    copy: bool,
+    lock: bool,
+}
+
+static COPY_CFG: std::sync::OnceLock<CopyCfg> = std::sync::OnceLock::new();
+
+fn copy_cfg(shared: &Shared) -> &'static CopyCfg {
+    COPY_CFG.get_or_init(|| {
+        let p = &shared.config.props;
+        let on = |k: &str, def: bool| p.get(k).map(|v| v.trim() == "true").unwrap_or(def);
+        CopyCfg { copy: on("karo-map-copy", true), lock: on("karo-map-copy-lock", false) }
+    })
+}
+
+/// 設定と地図の置き場を読んでおく（持ち物の要求は Shared を持たないので、要求の前に script/kevents_maps.rs の who が呼ぶ）
+pub fn prime(shared: &Shared) {
+    copy_cfg(shared);
+    STORE.lock().unwrap().init(shared);
+}
+
+/// 写せない理由（"server": karo-map-copy=false・"mark": 印があって持ち主ではない）。写せるなら None。先に prime
+pub fn copy_block_reason(id: i64, who: Option<&str>) -> Option<&'static str> {
+    if COPY_CFG.get().is_some_and(|c| !c.copy) {
+        return Some("server");
+    }
+    let mut g = STORE.lock().unwrap();
+    match &g.get(id)?.nocopy {
+        Some(Some(owner)) if who == Some(owner.as_str()) => None,
+        Some(_) => Some("mark"),
+        None => None,
+    }
+}
+
+/// 印（写せない・持ち主）。地図が無ければ None
+pub fn copy_lock_get(shared: &Shared, id: i64) -> Option<(bool, Option<String>)> {
+    let mut g = STORE.lock().unwrap();
+    g.init(shared);
+    let m = g.get(id)?;
+    Some((m.nocopy.is_some(), m.nocopy.clone().flatten()))
+}
+
+/// 印を付ける・外す。付けるとき karo-map-copy-lock なら地図を固定する。地図が無ければ false
+pub fn copy_lock_set(shared: &Shared, id: i64, on: bool, owner: Option<String>) -> bool {
+    let lock = copy_cfg(shared).lock;
+    let mut g = STORE.lock().unwrap();
+    g.init(shared);
+    let Some(m) = g.get(id) else { return false };
+    m.nocopy = on.then_some(owner);
+    if on && lock {
+        m.locked = true;
+    }
+    m.dirty = true;
+    g.save_one(id);
+    true
+}
+
+/// 物の地図の番号（描いた地図だけ）
+pub fn item_map_id(t: &Tables, s: &Stack) -> Option<i64> {
+    is_filled(t, s).then(|| uuid_of(s)).flatten()
+}
+// ==== F ここまで ====

@@ -375,6 +375,36 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             send_to(out, &a.viewers, &mv);
             continue;
         }
+        // karo の projectileHit（before）: 取消すると当たらず、その場で消える（傷・刺さる・効果なし。script/kevents_dmg.rs）
+        if (hit.is_some() || hit_block) && crate::script::kevents_dmg::wants_projectile() {
+            use crate::script::events as se;
+            let proj = serde_json::json!({ "id": a.rid.to_string(), "p": 0, "t": arrow_type(a), "l": stop, "d": a.dim });
+            let src = match a.shooter {
+                Some((sh, _, _)) => sessions.get(&sh).map(se::pdesc),
+                None => list.get(&a.owner).map(se::mdesc),
+            }
+            .unwrap_or(serde_json::Value::Null);
+            let ent = match hit {
+                Some(Hit2::Mob(r)) => list.get(&r).map(se::mdesc),
+                Some(Hit2::Player(id)) => sessions.get(&id).map(se::pdesc),
+                _ => None,
+            };
+            let blk = (ent.is_none() && hit_block).then(|| (se::bdesc_at(shared, hit_at), hit_face(a.vel)));
+            if crate::script::kevents_dmg::projectile_before(proj, src, a.dim, stop, a.vel, ent, blk) {
+                gone.push(a.rid);
+                continue;
+            }
+        }
+        // karo の entityDamage の isCritical（会心の矢。殴った物は無し）
+        if let Some(h) = &hit {
+            let victim = match h {
+                Hit2::Mob(r) => Some(*r),
+                Hit2::Player(id) => sessions.get(id).map(|s| s.runtime_id),
+            };
+            if let Some(v) = victim {
+                crate::script::kevents_dmg::hit(v, || serde_json::Value::Null, a.shooter.is_some_and(|x| x.1));
+            }
+        }
         // スクリプトの projectileHitEntity / projectileHitBlock（購読しているときだけ）
         {
             use crate::script::events::{self as se, k};
@@ -397,23 +427,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 Some(Hit2::Player(id)) => sessions.get(&id).map(se::pdesc),
                 _ => None,
             };
-            let blk = if ent.is_none() && hit_block {
-                let v = a.vel;
-                let (ax, ay, az) = (v[0].abs(), v[1].abs(), v[2].abs());
-                // 入ってきた向きの面（0 下・1 上・2 北・3 南・4 西・5 東）
-                let face = if ay >= ax && ay >= az {
-                    if v[1] < 0.0 { 1 } else { 0 }
-                } else if ax >= az {
-                    if v[0] > 0.0 { 4 } else { 5 }
-                } else if v[2] > 0.0 {
-                    2
-                } else {
-                    3
-                };
-                Some((se::bdesc_at(shared, hit_at), face))
-            } else {
-                None
-            };
+            let blk = if ent.is_none() && hit_block { Some((se::bdesc_at(shared, hit_at), hit_face(a.vel))) } else { None };
             se::projectile_hit(proj, src, a.dim, stop, a.vel, ent, blk);
             }
             }
@@ -1295,4 +1309,18 @@ pub fn spawn_plain(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, sha
     send_to(out, &a.viewers, &arrow_add(&a));
     ents.mobs.arrows.insert(rid, a);
     Some(rid)
+}
+
+/// 入ってきた向きの面（0 下・1 上・2 北・3 南・4 西・5 東）。projectileHitBlock の blockFace
+pub(crate) fn hit_face(v: [f32; 3]) -> i32 {
+    let (ax, ay, az) = (v[0].abs(), v[1].abs(), v[2].abs());
+    if ay >= ax && ay >= az {
+        if v[1] < 0.0 { 1 } else { 0 }
+    } else if ax >= az {
+        if v[0] > 0.0 { 4 } else { 5 }
+    } else if v[2] > 0.0 {
+        2
+    } else {
+        3
+    }
 }

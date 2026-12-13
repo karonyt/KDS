@@ -5,7 +5,9 @@
 //!   フォルダ（manifest.json を持つ）か .zip / .mcpack。
 //! - フォルダは起動のときに一度だけ zip にして <サーバー>/pack-cache/ に置く（中身が変わっていなければ作り直さない）。
 //! - 送るときはその zip から 128KB ずつ読む（メモリに全部は載せない）。
-//! - KARO_PACK_URL=https://… があれば、そこ（<URL>/<uuid>_<版>.zip）から取ってもらう（重い配信をサーバーから外す）。
+//! - KARO_PACK_URL=https://… があれば、そこ（<URL>/<pack-cache の zip の名前>。名前に中身の番号が入る）から取ってもらう（重い配信をサーバーから外す）。
+//!   置いてある（HEAD で 200・大きさが同じ）と確かめたパックだけ URL を付け、無いものは今までどおりサーバーから送る（12/13 資源4 は R2 の packs.karon.jp。
+//!   上げるのは karonsub2 の kds-packs-r2.py）。
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -149,11 +151,12 @@ impl Packs {
                 file,
                 size,
                 sha256,
-                url: url.as_ref().map(|u| format!("{}/{}_{}.zip", u.trim_end_matches('/'), id, ver)).unwrap_or_default(),
+                url: url.as_deref().map(|u| cdn_url(u, &zip_path, size)).unwrap_or_default(),
             });
         }
         if !out.list.is_empty() {
-            eprintln!("リソースパック: {} 個・{:.1}MB（{:?}）", out.list.len(), total as f64 / 1048576.0, t.elapsed());
+            let cdn = out.list.iter().filter(|p| !p.url.is_empty()).count();
+            eprintln!("リソースパック: {} 個・{:.1}MB・URL で配る {cdn} 個（{:?}）", out.list.len(), total as f64 / 1048576.0, t.elapsed());
         }
         out
     }
@@ -392,5 +395,23 @@ mod tests {
         let files = read_zip(&b).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(manifest_of(&files[0].1), Some(("00000000-0000-0000-0000-000000000001".into(), "1.2.3".into())));
+    }
+}
+
+/// CDN の住所（<URL>/<zip の名前>）。置いてあって大きさが同じときだけ返す（無いのに URL を渡すと、クライアントが取れずに入れない）
+fn cdn_url(base: &str, zip: &Path, size: u64) -> String {
+    let Some(name) = zip.file_name().and_then(|n| n.to_str()) else { return String::new() };
+    let u = format!("{}/{}", base.trim_end_matches('/'), name);
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(5))).build().into();
+    match agent.head(&u).call() {
+        Ok(r) if r.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) == Some(size) => u,
+        Ok(r) => {
+            eprintln!("リソースパック: {u} は大きさが違う（{:?}）。サーバーから送る", r.headers().get("content-length"));
+            String::new()
+        }
+        Err(e) => {
+            eprintln!("リソースパック: {u} が取れない（{e}）。サーバーから送る");
+            String::new()
+        }
     }
 }

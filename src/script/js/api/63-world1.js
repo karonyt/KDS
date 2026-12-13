@@ -382,7 +382,7 @@
                 if (mk) return mk(this);
                 const cc = blockCustomComponent(this, n);
                 if (cc !== null) return cc;
-                missing(`Block.getComponent(${n})`);
+                // BlockComponentTypeMap の id は全部 COMP にある。ここへ来るのはそのブロックが持たない部品か知らない id で、BDS 1.26.70 も undefined
                 return undefined;
             });
             fn(Block, "getComponents", function () {

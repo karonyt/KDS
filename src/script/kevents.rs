@@ -71,6 +71,68 @@ kev! {
     FISH_BITE => "KaroAfterEvents.fishBite",
     FISH_CATCH_B => "KaroBeforeEvents.fishCatch",
     FISH_CATCH => "KaroAfterEvents.fishCatch",
+
+    // ==== A: ブロックの変化（kev-blocks） ここから ====
+    // 出す所は kevents_blocks.rs（原因ごとの差し込みの一覧もそこ）
+    BLOCK_CHANGE => "KaroAfterEvents.blockChange",
+    BLOCK_CHANGE_B => "KaroBeforeEvents.blockChange",
+    // ==== A ここまで ====
+
+    // ==== B: 容器・ホッパー（kev-cont） ここから ====
+    // 出す所は src/script/kevents_cont.rs
+    CONT_OPEN_B => "KaroBeforeEvents.containerOpen",
+    CONT_OPEN => "KaroAfterEvents.containerOpen",
+    ITEM_MOVE_B => "KaroBeforeEvents.containerItemMove",
+    ITEM_MOVE => "KaroAfterEvents.containerItemMove",
+    HOP_MOVE_B => "KaroBeforeEvents.hopperItemMove",
+    HOP_MOVE => "KaroAfterEvents.hopperItemMove",
+    // ==== B ここまで ====
+
+    // ==== C: 傷・飛び道具・ワープ・湧き・チャンク（kev-dmg） ここから ====
+    DAMAGE_B => "KaroBeforeEvents.entityDamage",
+    PROJ_B => "KaroBeforeEvents.projectileHit",
+    WARP_B => "KaroBeforeEvents.playerWarp",
+    WARP => "KaroAfterEvents.playerWarp",
+    PORTAL_B => "KaroBeforeEvents.playerPortal",
+    SPAWN_B => "KaroBeforeEvents.entitySpawn",
+    CHUNK_LOAD => "KaroAfterEvents.chunkLoad",
+    CHUNK_UNLOAD => "KaroAfterEvents.chunkUnload",
+    // ==== C ここまで ====
+
+    // ==== D: 文字・コマンド（kev-text） ここから ====
+    SIGN_B => "KaroBeforeEvents.signChange",
+    SIGN => "KaroAfterEvents.signChange",
+    BOOK_B => "KaroBeforeEvents.bookEdit",
+    BOOK => "KaroAfterEvents.bookEdit",
+    CMD_B => "KaroBeforeEvents.commandRun",
+    CMD => "KaroAfterEvents.commandRun",
+    // ==== D ここまで ====
+
+    // ==== E: 作業台・取引・寝る・落とす（kev-work） ここから ====
+    // 出す所は kevents_work.rs（持ち物の要求は game/inventory.rs の apply・醸造は blocks/mod.rs・寝るは sleep.rs・Java は java/play.rs）
+    W_TRADE_B => "KaroBeforeEvents.villagerTrade",
+    W_TRADE => "KaroAfterEvents.villagerTrade",
+    W_ENCHANT_B => "KaroBeforeEvents.itemEnchant",
+    W_ENCHANT => "KaroAfterEvents.itemEnchant",
+    W_ANVIL_B => "KaroBeforeEvents.anvilUse",
+    W_ANVIL => "KaroAfterEvents.anvilUse",
+    W_GRIND_B => "KaroBeforeEvents.grindstoneUse",
+    W_GRIND => "KaroAfterEvents.grindstoneUse",
+    W_FURNACE_B => "KaroBeforeEvents.furnaceTake",
+    W_FURNACE => "KaroAfterEvents.furnaceTake",
+    W_BREW => "KaroAfterEvents.brewComplete",
+    W_CRAFT_B => "KaroBeforeEvents.playerCraft",
+    W_SLEEP_B => "KaroBeforeEvents.playerSleep",
+    W_SLEEP => "KaroAfterEvents.playerSleep",
+    W_WAKE => "KaroAfterEvents.playerWake",
+    W_DROP_B => "KaroBeforeEvents.playerItemDrop",
+    // ==== E ここまで ====
+
+    // ==== F: 地図（jfx） ここから ====
+    // 出す所は kevents_maps.rs（作業台・製図台で地図を写す。game/maps.rs の F の節）
+    MAP_COPY_B => "KaroBeforeEvents.mapCopy",
+    MAP_COPY => "KaroAfterEvents.mapCopy",
+    // ==== F ここまで ====
 }
 
 const WORDS: usize = 4;
@@ -79,6 +141,7 @@ thread_local! {
     /// 購読の印（256 個まで）
     static SUBS: Cell<[u64; WORDS]> = const { Cell::new([0; WORDS]) };
     static ST: RefCell<KState> = RefCell::new(KState::default());
+    static PROF: bool = std::env::var_os("KARO_KEVENTS_PROF").is_some();
 }
 
 /// そのイベントが購読されているか
@@ -249,6 +312,10 @@ struct KState {
     near: std::collections::HashSet<(u64, u32, u64)>,
     /// tickEnd の TPS（最後の 20 回の時刻）
     tick_times: std::collections::VecDeque<Instant>,
+    /// 前の scan の購読（新しく購読された物があれば、写しを取り直して最初の比べで出さない）
+    last_subs: [u64; WORDS],
+    /// KARO_KEVENTS_PROF=1: scan の時間（回数・合計 µs・最大）
+    prof: Option<(u64, u64, u64)>,
 }
 
 /// 範囲の登録（N.k_region_set）。json: {dimension, min, max} か {dimension, center, radius, height?}。空いていなければ上書き
@@ -367,6 +434,29 @@ pub(crate) fn region_at(dim: i32, p: [f64; 3]) -> Vec<String> {
         let s = s.borrow();
         regions_at(&s, dim, p).into_iter().map(|i| s.regions[i as usize].id.clone()).collect()
     })
+}
+
+/// 範囲が 1 つでも登録されているか（ブロックの変化などを範囲で絞る担当が先に見る）
+pub fn any_regions() -> bool {
+    ST.with(|s| !s.borrow().region_ids.is_empty())
+}
+
+/// 点が登録した範囲のどれかに入っているか
+pub fn region_hit(dim: i32, p: [f64; 3]) -> bool {
+    ST.with(|s| !regions_at(&s.borrow(), dim, p).is_empty())
+}
+
+/// 点が、名前で指定した範囲のどれかに入っているか（A: blockChange の regionIds の絞り）
+pub fn region_hit_named(dim: i32, p: [f64; 3], ids: &[String]) -> bool {
+    ST.with(|s| {
+        let s = s.borrow();
+        regions_at(&s, dim, p).into_iter().any(|i| ids.iter().any(|x| *x == s.regions[i as usize].id))
+    })
+}
+
+/// 点が入っている範囲の id（イベントの欄に入れるとき）
+pub fn region_ids_at(dim: i32, p: [f64; 3]) -> Vec<String> {
+    region_at(dim, p)
 }
 
 fn regions_at(s: &KState, dim: i32, p: [f64; 3]) -> Vec<u32> {
@@ -583,6 +673,18 @@ pub fn trample_before(s: &Session, shared: &Shared, pos: [i32; 3], fall: f32, ri
     wants(K::TRAMPLE_B) && cancelled(&before(K::TRAMPLE_B, json!({ "entity": pdesc(s), "block": bdesc(shared, s.dim, pos, rid), "fall": fall })))
 }
 
+/// 額縁から物を取る前（blocks::frame_punch。統合版の叩く・壊す、Java の叩く）。止めたら true
+pub fn frame_take_before(s: &Session, shared: &Shared, pos: [i32; 3], rid: u32, item: &crate::game::items::Stack) -> bool {
+    wants(K::FRAME_TAKE_B) && cancelled(&before(K::FRAME_TAKE_B, json!({ "player": pdesc(s), "block": bdesc(shared, s.dim, pos, rid), "item": idesc(shared, Some(item)) })))
+}
+
+/// 額縁から物を取った（落とした・クリエイティブで消した）
+pub fn frame_take_after(s: &Session, shared: &Shared, pos: [i32; 3], rid: u32, item: &crate::game::items::Stack) {
+    if wants(K::FRAME_TAKE) {
+        after(K::FRAME_TAKE, json!({ "player": pdesc(s), "block": bdesc(shared, s.dim, pos, rid), "item": idesc(shared, Some(item)) }));
+    }
+}
+
 /// tick の終わり（main.rs。その tick に本体が使った ms）
 pub fn tick_end(tick: u64, ms: f32) {
     if !active() {
@@ -659,9 +761,18 @@ pub fn scan(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &Ent
     let mut enter_b: Vec<(ConnId, u64, u32, [f32; 3], J)> = vec![];
     let regions_on = wants_any(&[K::REGION_IN, K::REGION_IN_B, K::REGION_OUT]);
     let near_on = wants_any(&[K::NEAR, K::FAR]);
+    let t0 = Instant::now();
     ST.with(|st| {
         let mut st = st.borrow_mut();
         let st = &mut *st;
+        // 新しく購読された物がある: 今の状態を写しに取り直す（購読した瞬間に「変わった」を出さない。入っている範囲は残す）
+        let subs = SUBS.with(|s| s.get());
+        if (0..WORDS).any(|i| subs[i] & !st.last_subs[i] != 0) {
+            for x in st.snaps.values_mut() {
+                x.init = false;
+            }
+        }
+        st.last_subs = subs;
         let mut seen: Vec<u64> = Vec::with_capacity(sessions.len());
         for (&cid, s) in sessions.iter() {
             if s.state != State::InGame {
@@ -830,6 +941,18 @@ pub fn scan(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &Ent
         }
         if near_on && st.watches.iter().any(|w| w.alive) {
             near_scan(st, sessions, ents, &mut evs);
+        }
+        // 費用を測る（KARO_KEVENTS_PROF=1。1200 回ごとに平均と最大）
+        if PROF.with(|p| *p) {
+            let us = t0.elapsed().as_micros() as u64;
+            let p = st.prof.get_or_insert((0, 0, 0));
+            p.0 += 1;
+            p.1 += us;
+            p.2 = p.2.max(us);
+            if p.0 >= 1200 {
+                eprintln!("kevents-prof: scan {} 回 平均 {:.1} µs 最大 {} µs（{} 人・範囲 {}・見張り {}）", p.0, p.1 as f64 / p.0 as f64, p.2, sessions.len(), st.region_ids.len(), st.watches.iter().filter(|w| w.alive).count());
+                *p = (0, 0, 0);
+            }
         }
     });
     // 2) before（範囲に入る）: 止められたら前の位置へ戻す

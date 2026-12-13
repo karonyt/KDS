@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptKE",
+    "description": "karo-server の karo だけのイベントの試験用（gt-join kevents）",
+    "uuid": "eb4823ea-e3a9-4c8e-91e4-d4d283945a9c",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "e4334f77-85fa-4a60-aa4d-b0500faf386c", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

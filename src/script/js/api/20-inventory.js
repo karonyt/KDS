@@ -147,7 +147,8 @@
         get defaultValue() { return this._v()[1]; }
         get effectiveMax() { return this._v()[2]; }
         get effectiveMin() { return this._v()[3]; }
-        setCurrentValue(v) { missing(`${this.constructor.name}.setCurrentValue`); return false; }
+        // 子（体力・速さ・満腹度など 7 つ）はみな自分の書き方を持つ。ここは属性の id（typeId）でそのまま書く（lava_movement と同じ口）
+        setCurrentValue(v) { v = +v; if (!(v >= this.effectiveMin && v <= this.effectiveMax)) return false; const ok = N.eset2(this._e._r(), "attr", v, this._t) === true; if (ok) (this._e._attr ??= {})[this._t] = v; return ok; }
         resetToDefaultValue() { this.setCurrentValue(this.defaultValue); }
         resetToMaxValue() { this.setCurrentValue(this.effectiveMax); }
         resetToMinValue() { this.setCurrentValue(this.effectiveMin); }
@@ -391,9 +392,12 @@
         isStackableWith(o) { return !!o && o instanceof ItemStack && this.isStackable && o._d.t === this._d.t && o._key() === this._key(); }
         // karo:carry（KARO_ITEM_CARRY=on のときだけ。host/inventory.rs）: アドオンの持ち物の保存（鯖移動）が落とす aux と NBT を、
         // 動的プロパティの形で一緒に運ぶ隠しの欄。表せない中身のある物にだけ見せ、戻すときは重ねられる物でも受ける
-        _carryNeed() { const d = this._d; return !!(d.m || d.x || d.book || d.color !== undefined || d.lock || d.keep || d.place || d.destroy || d.unb); }
+        // アドオンが自分で保存する欄（名前・説明文・エンチャント・耐久・ロック・死んでも残る・置ける/壊せる・壊れない・色）だけの物には付けない
+        // 色（color）は見る: 革の防具などは染めの部品を見せない（BDS と同じ）ので、アドオンは色を保存できない
+        _carryNeed() { const d = this._d; return !!(d.m || d.x || d.book || d.color !== undefined); }
         getDynamicProperty(k) {
-            if (k === "karo:carry" && N.carry_on) return this._carryNeed() ? (N.carry_out(this._to()) ?? undefined) : undefined;
+            // 中身を見せる入れ物（シュルカーボックス・バンドル）は中身を運ばない（アドオンが 1 つずつ保存する。host/inventory.rs の carry_strip）
+            if (k === "karo:carry" && N.carry_on) return this._carryNeed() ? (N.carry_out(this._to(), !!this.hasComponent("minecraft:inventory")) ?? undefined) : undefined;
             const v = this._d.dp?.[k]; return Array.isArray(v) ? { z: v[2], y: v[1], x: v[0] } : v;
         }
         setDynamicProperty(k, v) {
@@ -405,7 +409,8 @@
             (this._d.dp ??= {})[k] = v;
         }
         setDynamicProperties(o) { for (const [k, v] of Object.entries(o)) this.setDynamicProperty(k, v); }
-        getDynamicPropertyIds() { const l = Object.keys(this._d.dp ?? {}); if (N.carry_on && this._carryNeed()) l.push("karo:carry"); return l; }
+        // 中身だけの入れ物は運ぶ物が無いので見せない（carry_need は tick の上限を使わない）
+        getDynamicPropertyIds() { const l = Object.keys(this._d.dp ?? {}); if (N.carry_on && this._carryNeed() && (!this.hasComponent("minecraft:inventory") || N.carry_need(this._to(), true))) l.push("karo:carry"); return l; }
         getDynamicPropertyTotalByteCount() { return this._d.dp ? JSON.stringify(this._d.dp).length : 0; }
         clearDynamicProperties() { delete this._d.dp; }
         getCanDestroy() { return (this._d.destroy ?? []).slice(); }

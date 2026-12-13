@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptKC",
+    "description": "karo-server の karo だけのイベント（傷・飛び道具・ワープ・湧き・チャンク）の試験用（gt-join kevdmg）",
+    "uuid": "78177b36-a59a-46a9-af95-9399c5b61bc4",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "a24f750f-b1fe-4343-aa78-fecedc16d36f", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

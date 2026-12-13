@@ -51,6 +51,8 @@ pub struct Store {
     packs: HashMap<String, HashMap<String, BTreeMap<String, Dv>>>,
     /// xuid（無ければ "name:名前"）→ Entity.id
     player_ids: BTreeMap<String, String>,
+    /// BDS の記録の動的プロパティをもう取り込んだ人（xuid）。12/13: 取り込む前に KDS へ来た人（資源4）にも、無いキーだけ 1 回足す
+    bds_merged: std::collections::BTreeSet<String>,
     next_pid: i64,
     dirty: bool,
     saving: Option<std::thread::JoinHandle<()>>,
@@ -59,7 +61,7 @@ pub struct Store {
 impl Store {
     pub fn load(world: &Path) -> Store {
         let path = world.join("script").join("dynamic_properties.json");
-        let mut s = Store { path, packs: HashMap::new(), player_ids: BTreeMap::new(), next_pid: 1, dirty: false, saving: None };
+        let mut s = Store { path, packs: HashMap::new(), player_ids: BTreeMap::new(), bds_merged: Default::default(), next_pid: 1, dirty: false, saving: None };
         let Ok(b) = std::fs::read(&s.path) else { return s };
         let j: serde_json::Value = match serde_json::from_slice(&b) {
             Ok(j) => j,
@@ -69,6 +71,9 @@ impl Store {
                 return s;
             }
         };
+        if let Some(a) = j["bds_merged"].as_array() {
+            s.bds_merged = a.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+        }
         if let Some(o) = j["player_ids"].as_object() {
             for (k, v) in o {
                 if let Some(v) = v.as_str() {
@@ -151,11 +156,73 @@ impl Store {
         }
     }
 
+    /// この持ち主の値が 1 つでもあるか
+    pub fn has_owner(&self, owner: &str) -> bool {
+        self.packs.values().any(|m| m.contains_key(owner))
+    }
+
+    /// この人の id をもう決めてあるか（KDS で初めてか）
+    pub fn has_player(&self, key: &str) -> bool {
+        self.player_ids.contains_key(key)
+    }
+
+    /// BDS の UniqueID をそのまま id にする（BDS から来た人。アドオンが player.id で覚えた値とつながる）
+    pub fn set_player_id(&mut self, key: &str, id: String) -> String {
+        self.player_ids.insert(key.to_string(), id.clone());
+        self.dirty = true;
+        id
+    }
+
+    /// BDS の記録の動的プロパティをもう取り込んだか・取り込んだ印を付ける
+    pub fn bds_merged(&self, key: &str) -> bool {
+        self.bds_merged.contains(key)
+    }
+    pub fn mark_bds_merged(&mut self, key: &str) {
+        if self.bds_merged.insert(key.to_string()) {
+            self.dirty = true;
+        }
+    }
+
+    /// owner にまだ無いキーだけ BDS の値を足す。足した数
+    pub fn import_bds_missing(&mut self, owner: &str, c: &crate::proto::nbt::Compound) -> usize {
+        let mut n = 0;
+        for (pack, pv) in &c.0 {
+            let crate::proto::nbt::Value::Compound(kv) = pv else { continue };
+            for (k, x) in &kv.0 {
+                if self.get(pack, owner, k).is_some() {
+                    continue;
+                }
+                if let Some(v) = crate::world::bds_players::dp_json(x).as_ref().and_then(Dv::from_json) {
+                    self.set(pack, owner, k, Some(v));
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// BDS の DynamicProperties（パック → キー → 値の NBT）を持ち主 owner に入れる。入れた数
+    pub fn import_bds(&mut self, owner: &str, c: &crate::proto::nbt::Compound) -> usize {
+        let mut n = 0;
+        for (pack, pv) in &c.0 {
+            let crate::proto::nbt::Value::Compound(kv) = pv else { continue };
+            for (k, x) in &kv.0 {
+                if let Some(v) = crate::world::bds_players::dp_json(x).as_ref().and_then(Dv::from_json) {
+                    self.set(pack, owner, k, Some(v));
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// プレイヤーの Entity.id（BDS と同じ形: -(n << 32) + 1 の数字の文字）。初めての人には新しく作って保存する。
     pub fn player_id(&mut self, key: &str) -> String {
         if let Some(id) = self.player_ids.get(key) {
             return id.clone();
         }
+        // BDS から来た人は BDS の UniqueID（同じ -(n << 32) + 1 の形）を使うので、新しい人の番号はそれとぶつからない大きさから（12/13）
+        self.next_pid = self.next_pid.max(1 << 30);
         let id = (-(self.next_pid << 32) + 1).to_string();
         self.next_pid += 1;
         self.player_ids.insert(key.to_string(), id.clone());
@@ -190,7 +257,7 @@ impl Store {
             }
             packs.insert(uuid.clone(), serde_json::Value::Object(om));
         }
-        let j = serde_json::json!({ "version": 1, "next_pid": self.next_pid, "player_ids": self.player_ids, "packs": packs });
+        let j = serde_json::json!({ "version": 1, "next_pid": self.next_pid, "player_ids": self.player_ids, "bds_merged": self.bds_merged, "packs": packs });
         let body = j.to_string();
         let ms = t.elapsed();
         let path = self.path.clone();

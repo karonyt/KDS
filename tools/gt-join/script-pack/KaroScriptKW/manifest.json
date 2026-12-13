@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptKW",
+    "description": "karo-server の karo だけのイベント（作業台・取引・寝る・落とす）の試験用（gt-join kevwork）",
+    "uuid": "80ee2edf-4480-42af-a75a-fc56fcb3a020",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "9b2d6cd7-5e7f-4c16-83bd-48da94a79ef7", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

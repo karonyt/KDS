@@ -319,7 +319,13 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             let sp = side(u.pos, u.face);
             let sr = c.get(sp);
             if c.name(sr) == n && !c.replaceable(u.pos) {
+                // 隣のマスに同じハーフがあるとき: 置くはずの半分（当てた面・当てた高さ）が空いている側なら 2 枚に、同じ側なら置けない
+                // （12/13 前は当てた高さを見ずにいつも 2 枚にしていて、ハーフの横に当てるとフルブロックになった）
                 let top = c.s(sr, "minecraft:vertical_half") == Some("top");
+                let new_top = u.face == 0 || (u.click[1] > 0.5 && u.face != 1);
+                if new_top == top {
+                    return None;
+                }
                 let r = c.of(&dn, &[("minecraft:vertical_half", V::S(if top { "top" } else { "bottom" }))])?;
                 out.sets.push((sp, r));
                 return Some(out);
@@ -865,6 +871,8 @@ pub(super) fn shown_on_place(be: &Compound, placer: i64) -> Option<(Compound, bo
     c.insert("BlockEntityVersion", Value::Int(0));
     match id {
         "Furnace" | "BlastFurnace" | "Smoker" | "BrewingStand" | "Dispenser" | "Dropper" | "Hopper" => return None,
+        // 巣・養蜂箱も送らない（BDS 1.26.70.3 で置いて見た。中のハチの SaveData を配らない）
+        "Beehive" => return None,
         "Chest" | "Barrel" => {
             // 中身つきで置いた物（シュルカーボックスのような NBT つき）は、そのまま送る
             if matches!(be.get("Items"), Some(Value::List(_, l)) if !l.is_empty()) {
@@ -1037,6 +1045,11 @@ fn new_block_entity(_c: &Ctx, n: &str, _rid: u32, item_nbt: Option<&Compound>, f
     // 怪しげな砂・砂利は、空の表が付く（BDS 1.26.70.3。blocks/brush.rs）
     if super::brush::is_brushable(n) {
         return Some(super::brush::placed_be(n));
+    }
+    // 巣・養蜂箱: BDS 1.26.70.3 と同じ {BlockEntityVersion 0, ShouldSpawnBees 0b, id Beehive}。
+    // シルクタッチで取ったアイテムなら中のハチ（tag の Occupants）も戻す（時間が来たら出てくる。mobs/hive.rs）
+    if crate::game::mobs::hive::is_hive(n) {
+        return Some(crate::game::mobs::hive::new_be(item_nbt.and_then(|t| t.get("Occupants"))));
     }
     let id = super::entity::be_id(n)?;
     let mut be = Compound::new();

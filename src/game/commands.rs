@@ -99,6 +99,10 @@ pub struct Ctx {
 pub struct Out {
     pub msgs: Vec<(String, bool, Vec<String>)>,
     pub success: u32,
+    /// sendcommandfeedback が false でも成功の返事を出す（/tps・/ping。見るためのコマンドなので。12/13 Earth で /tps が何も出なかった）
+    pub always: bool,
+    /// ほかのオペレーターへの「[名前: …]」を出さない（KDS だけのコマンド /tps・/ping・/server）
+    pub quiet: bool,
 }
 
 impl Out {
@@ -256,6 +260,17 @@ impl W<'_> {
     pub fn send(&mut self, id: ConnId, p: Vec<u8>) {
         self.out.push(id, p);
     }
+    /// gamerule sendcommandfeedback
+    pub fn feedback(&self) -> bool {
+        self.shared.body.gamerules.bool("sendcommandfeedback")
+    }
+    /// コマンドの相手への知らせ（gameMode.changed・commands.give.successRecipient・commands.tp.successVictim・
+    /// commands.always.day.locked など）。BDS は sendcommandfeedback が false なら送らない（12/13 BDS 1.26.70.3 で確かめた）
+    pub fn send_feedback(&mut self, id: ConnId, p: Vec<u8>) {
+        if self.feedback() {
+            self.out.push(id, p);
+        }
+    }
     pub fn world_time(&self) -> i64 {
         self.shared.time.load(Ordering::Relaxed)
     }
@@ -401,19 +416,47 @@ pub fn execute(
     if visitor {
         o.err("commands.generic.unknown", sv![line.split_whitespace().next().unwrap_or("")]);
     } else {
+        crate::script::kevents_text::mark("Player");
         run_line(&mut w, &ctx, line, &mut o);
     }
     reply(&mut w, id, origin, o);
 }
 
-/// 返事を送る（sendCommandFeedback が false なら失敗だけ）。
+/// 返事を送る（12/13 BDS 1.26.70.3 で確かめた形）。
+/// - sendcommandfeedback は打ったあとの値で見る（false→true にした /gamerule の返事は出て、true→false は出ない）。
+/// - false なら成功の文は出さない（失敗・構文の誤り・権限なし・知らないコマンドは出る）。出す文が無ければ何も送らない。
+///   /list・/help・/tell（msg・w）は BDS も false で出す（o.always）。/tps・/ping も出す（運営の指示）。
+///   出力の型は true で alloutput、false で silent（BDS と同じ）。
+/// - true なら、成功の文を、打った人以外のオペレーターへ「§7§o[名前: 文]」（Text type 10）で知らせる。
 fn reply(w: &mut W, id: ConnId, origin: &CommandOrigin, o: Out) {
-    let feedback = w.shared.body.gamerules.bool("sendcommandfeedback");
-    let msgs: Vec<(String, bool, Vec<String>)> = o.msgs.into_iter().filter(|m| feedback || !m.1).collect();
+    let feedback = w.feedback();
+    let always = o.always;
+    if feedback && !o.quiet {
+        notify_operators(w, id, &o.msgs);
+    }
+    let msgs: Vec<(String, bool, Vec<String>)> = o.msgs.into_iter().filter(|m| feedback || always || !m.1).collect();
     if msgs.is_empty() && o.success > 0 {
         return;
     }
-    w.out.push(id, pc::command_output(origin, o.success, &msgs));
+    w.out.push(id, pc::command_output_typed(origin, if feedback { "alloutput" } else { "silent" }, o.success, &msgs));
+}
+
+/// BDS の「§7§o[名前: 文]」: 打った人以外の、オペレーターの人へ成功の文を 1 つずつ（12/13 BDS 1.26.70.3 で確かめた。失敗は送らない）
+fn notify_operators(w: &mut W, id: ConnId, msgs: &[(String, bool, Vec<String>)]) {
+    if !msgs.iter().any(|m| m.1) {
+        return;
+    }
+    let Some(name) = w.sessions.get(&id).map(|s| s.identity.display_name.clone()) else { return };
+    let to: Vec<ConnId> = w.players().into_iter().filter(|t| *t != id && w.sessions.get(t).is_some_and(|s| s.permission == Permission::Operator)).collect();
+    if to.is_empty() {
+        return;
+    }
+    for m in msgs.iter().filter(|m| m.1) {
+        let p = super::command_block::notice_packet(&name, &m.0, &m.2);
+        for t in &to {
+            w.out.push(*t, p.clone());
+        }
+    }
 }
 
 /// 1 行を実行する（execute・function からも呼ぶ）。
@@ -424,6 +467,14 @@ fn scriptevent_id_ok(rest: &str) -> bool {
 }
 
 pub fn run_line(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
+    // karo の commandRun（打つ前に止める・書き換える・打ったあと。src/script/kevents_text.rs）。購読が無ければ見るのはビットだけ
+    if crate::script::kevents_text::wants_cmd() {
+        return crate::script::kevents_text::command_run(w, ctx, line, o, run_line_plain);
+    }
+    run_line_plain(w, ctx, line, o);
+}
+
+fn run_line_plain(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
     let start = o.msgs.len();
     run_line_inner(w, ctx, line, o);
     not_found_as_syntax(line.trim().trim_start_matches('/'), &mut o.msgs[start..]);
@@ -452,6 +503,21 @@ fn not_found_as_syntax(line: &str, msgs: &mut [(String, bool, Vec<String>)]) {
     }
 }
 
+/// 見るためだけのコマンドの形か（/scoreboard の一覧・players test、/tag <対象> list、/time query、
+/// /gamerule の値を聞く形、/weather query、/tickingarea list）。
+fn is_query_form(name: &str, line: &str) -> bool {
+    let t: Vec<String> = line.split_whitespace().skip(1).map(|x| x.to_ascii_lowercase()).collect();
+    let at = |i: usize| t.get(i).map(String::as_str).unwrap_or("");
+    match name {
+        "scoreboard" => matches!((at(0), at(1)), ("objectives", "list") | ("players", "list") | ("players", "test")),
+        "tag" => at(1) == "list",
+        "time" | "weather" => at(0) == "query",
+        "gamerule" => t.len() <= 1,
+        "tickingarea" => at(0) == "list",
+        _ => false,
+    }
+}
+
 fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
     // その次元のワールドで動かす（src/game/dim.rs）
     let _dim = super::dim::enter(ctx.dim);
@@ -462,17 +528,23 @@ fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
     // BDS に無い、昔からの自前のコマンド
     match word.as_str() {
         "help" | "?" => {
+            // BDS は sendcommandfeedback が false でも /help を出す（12/13 BDS 1.26.70.3 で確かめた）
+            o.always |= w.depth == 0;
             let list: Vec<&str> = IMPLEMENTED.iter().copied().filter(|n| super::command_tree::tree().get(n).is_some_and(|c| c.level <= ctx.level)).collect();
             o.ok(&format!("/{}", list.join(", /")), vec![]);
             return;
         }
         "tps" => {
+            o.always = true;
+            o.quiet = true;
             let r = super::perf::report();
             let c = |t: f32| if t >= 19.5 { "§a" } else if t >= 15.0 { "§e" } else { "§c" };
             o.ok(&format!("TPS: {}{:.1}§r（5 秒）・{}{:.1}§r（1 分）／1 tick の重さ: 平均 {:.2} ms・最大 {:.2} ms（50 ms まで）", c(r.tps[0]), r.tps[0], c(r.tps[1]), r.tps[1], r.mspt, r.mspt_max), vec![]);
             return;
         }
         "ping" => {
+            o.always = true;
+            o.quiet = true;
             let Some(Ent::Player(me)) = ctx.executor else { return o.err("commands.generic.noTargetMatch", vec![]) };
             // 運営（gamedirectors 以上）は全員、ほかの人は自分だけ
             let targets: Vec<ConnId> = if ctx.level >= 1 { w.players() } else { vec![me] };
@@ -490,9 +562,12 @@ fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
         }
         // BDS の querytarget（コマンドの一覧には無いがコンソール・スクリプトから打てる。src/console.rs）
         "querytarget" if ctx.level >= 2 => return crate::console::querytarget(w, ctx, &mut a, o),
+        // オペレーター（段 1）は権限なし（12/13 BDS 1.26.70.3 で確かめた）
+        "querytarget" if ctx.level >= 1 => return o.err("commands.generic.error.permissions", sv!["querytarget"]),
         // ロード画面なしのサーバー移動（入口 karo-gate が本体を 2 つ以上持つとき。src/game/moving.rs）
         // 「/server」で一覧、「/server <名前>」で自分が移る。だれが打てるかは server.properties の gate-server-command
         "server" if super::moving::command_allowed(w.shared, ctx.level) => {
+            o.quiet = true;
             let ja = match ctx.executor {
                 Some(Ent::Player(id)) => w.sessions.get(&id).is_none_or(|s| s.client.language_code.starts_with("ja")),
                 _ => true,
@@ -522,7 +597,8 @@ fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
             }
             return;
         }
-        "spawn" => {
+        // パックが同じ名前の独自コマンド（MakeCountry の makecountry:spawn <国ID>）を登録していれば、そちらへ渡す（12/13 Earth で /spawn が国へ飛ばなかった）
+        "spawn" if !crate::script::custom_command_exists("spawn") => {
             if let Some(Ent::Player(id)) = ctx.executor {
                 let sp = spawn_of(w, Some(id));
                 w.move_to(Ent::Player(id), sp, None);
@@ -553,7 +629,11 @@ fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
         if crate::script::custom_command(w, ctx, &word, a.rest().unwrap_or(""), o).is_some() {
             return;
         }
-        // 知らないコマンドは BDS 1.26 では構文の誤り（["", その語, 後ろ]。12/8 BDS で確かめた）
+        // 知らないコマンドは BDS 1.26.70.3 では commands.generic.unknown（その語。12/13 BDS で確かめた。12/8 の 1.26.66 は構文の誤りだった）。
+        // execute の中は今も構文の誤り（cmd_execute.rs）
+        if w.depth == 0 {
+            return o.err("commands.generic.unknown", sv![word]);
+        }
         a.i = 0;
         return o.err("commands.generic.syntax", a.syntax_params());
     };
@@ -565,11 +645,23 @@ fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
         return o.err("commands.generic.too.many.requests", vec![]);
     }
     let name = c.name.as_str();
+    // 見るためだけの形（一覧・問い合わせ）は、sendcommandfeedback が false でも出す（運営の指示 12/13。BDS は出さない）
+    if w.depth == 0 && is_query_form(name, line) {
+        o.always = true;
+    }
     match name {
-        "list" => list(w, o),
+        // /list・/tell は BDS も sendcommandfeedback が false で出す（12/13 BDS 1.26.70.3 で確かめた。/list は運営の希望でもある）
+        "list" => {
+            // function の中では付けない（function の返事は commands.function.success だけ）
+            o.always |= w.depth == 0;
+            list(w, o)
+        }
         "me" => me(w, ctx, &mut a, o),
         "say" => say(w, ctx, &mut a, o),
-        "tell" => tell(w, ctx, &mut a, o),
+        "tell" => {
+            o.always |= w.depth == 0;
+            tell(w, ctx, &mut a, o)
+        }
         "tellraw" => tellraw(w, ctx, &mut a, o),
         "title" | "titleraw" => title(w, ctx, &mut a, o, name == "titleraw"),
         "gamemode" => gamemode(w, ctx, &mut a, o),
@@ -913,7 +1005,7 @@ fn gamemode(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         // 本人にも、ほかの人にも gameMode.changed を送る（BDS は自分あてでも送る。12/8 BDS で確かめた）
         // default は「サーバーの既定」と書く（12/8 BDS で確かめた）
         let label = if default { "%createWorldScreen.gameMode.serverDefault" } else { gamemode_label(mode) };
-        w.send(t, victim_text("gameMode.changed", &[label]));
+        w.send_feedback(t, victim_text("gameMode.changed", &[label]));
         if ctx.executor == Some(Ent::Player(t)) {
             o.ok("commands.gamemode.success.self", sv![label]);
         } else {
@@ -1029,13 +1121,13 @@ fn teleport(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             Some(e) if dest_pos.is_none() => {
                 let dn = w.name(e);
                 if let Ent::Player(id) = v {
-                    w.send(id, victim_text("commands.tp.successVictim", &[&dn]));
+                    w.send_feedback(id, victim_text("commands.tp.successVictim", &[&dn]));
                 }
                 o.ok("commands.tp.success", sv![vn, dn]);
             }
             _ => {
                 if let Ent::Player(id) = v {
-                    w.send(id, victim_text("commands.tp.successVictim", &[&format!("{}, {}, {}", f2(to[0]), f2(to[1]), f2(to[2]))]));
+                    w.send_feedback(id, victim_text("commands.tp.successVictim", &[&format!("{}, {}, {}", f2(to[0]), f2(to[1]), f2(to[2]))]));
                 }
                 coord_ok.push(vn);
                 coord_to = to;
@@ -1086,9 +1178,9 @@ fn time(w: &mut W, a: &mut Args, o: &mut Out) {
                 return o.ok("commands.time.clock.set", sv!["minecraft:overworld", n]);
             }
             let Some(m) = a.next() else { return syntax(a, o) };
+            // 知らない時刻の名前は BDS 1.26.70.3 では timemarker.failed（12/13 BDS で確かめた）
             let Some(v) = time_marker(&m) else {
-                a.i -= 1;
-                return syntax(a, o);
+                return o.err("commands.time.clock.timemarker.failed", sv![m, "minecraft:overworld"]);
             };
             let cur = now.rem_euclid(24000);
             let t = match a.next().as_deref() {
@@ -1127,7 +1219,7 @@ fn daylock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let key = if lock { "commands.always.day.locked" } else { "commands.always.day.unlocked" };
     match ctx.executor {
         Some(Ent::Player(id)) => {
-            w.send(id, victim_text(key, &[]));
+            w.send_feedback(id, victim_text(key, &[]));
             o.count();
         }
         _ => o.ok(key, vec![]),
@@ -1162,7 +1254,7 @@ fn op(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out, up: bool) {
         }
         s.set_permission(p, super::cmd_extra::cheats(&w.shared.config));
         o.ok(if up { "commands.op.success" } else { "commands.deop.success" }, sv![n]);
-        w.send(t, pk::text_translate(if up { "commands.op.message" } else { "commands.deop.message" }, &[]));
+        w.send_feedback(t, pk::text_translate(if up { "commands.op.message" } else { "commands.deop.message" }, &[]));
     }
 }
 
@@ -1960,6 +2052,10 @@ fn summon(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         None => ctx.pos,
     };
     let pos = [p[0] as f32, p[1] as f32, p[2] as f32];
+    // karo の entitySpawn（before）: 取消すると出さない（スクリプトの runCommand からは入れ子なので呼ばれない。script/kevents_dmg.rs）
+    if crate::script::kevents_dmg::spawn_before(def, pos, ctx.dim, "Command") {
+        return o.err("commands.summon.failed", vec![]);
+    }
     let rid = super::mobs::summon_ex(w.ents, w.shared, def, pos, yaw, name.map(|n| super::cmd_parse::unquote(&n)), event.as_deref());
     // BDS は /summon したモブごとに LevelSoundEvent spawn を送る（12/8 gt-join griefsnd。音があるのはウィザー・銅のゴーレムなど）
     // 水の中に出すと spawn の代わりに ambient.in.water（BDS 1.26.66。super::mobs::summon_sound）
@@ -2191,7 +2287,7 @@ fn give(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         // 本人への知らせは 36 枠ぶんまでの数（32767 個 → 2304。持ち物がいっぱいで足もとに落ちても数は変わらない。12/8 BDS で確かめた）
         let _ = dropped;
         let got = amount.min(36 * max);
-        w.send(t, victim_text("commands.give.successRecipient", &[&shown, &got.to_string()]));
+        w.send_feedback(t, victim_text("commands.give.successRecipient", &[&shown, &got.to_string()]));
     }
 }
 
@@ -2423,7 +2519,19 @@ fn replaceitem(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                     o.err("commands.generic.exception", vec![]);
                     continue;
                 };
-                let done = if m.stand.is_some() {
+                // entity_armor_equipment_slot_mapping: その防具の場所に置く物は体の防具（馬鎧・オオカミの鎧と同じ decor）として着せる
+                let body = matches!(slot, Slot::Armor(i) if super::mobs::bp_parts::parts(m.def()).and_then(|p| p.armor_slot).is_some_and(|n| n as usize == i as usize + 2));
+                let done = if body {
+                    if keep && m.decor.is_some() {
+                        Err(())
+                    } else {
+                        m.decor = st.clone();
+                        m.persistent = true;
+                        let pk = super::mobs::ride::body_packet(m, &w.shared.tables);
+                        super::mobs::send_to_viewers(m, w.out, &pk);
+                        Ok(())
+                    }
+                } else if m.stand.is_some() {
                     stand::replace(m, slot, st.clone(), keep, &w.shared.tables, w.out)
                 } else if slot == Slot::Main && !(keep && m.equipment.is_some()) {
                     m.equipment = st.clone();
@@ -2748,6 +2856,7 @@ pub fn run_function(w: &mut W, ctx: &Ctx, name: &str, o: &mut Out) -> bool {
             break;
         }
         w.ran += 1;
+        crate::script::kevents_text::mark("Function");
         run_line(w, ctx, l, &mut inner);
         n += 1;
     }
@@ -2877,6 +2986,7 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         let ctx = Ctx { executor, pos, rot, eyes: false, level: 2, name, dim };
         let mut o = Out::default();
         let _d = super::dim::enter(dim);
+        crate::script::kevents_text::mark("Entity");
         run_line(&mut w, &ctx, line.trim_start_matches('/'), &mut o);
     }
     if !tick_fns.is_empty() {

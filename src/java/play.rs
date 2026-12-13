@@ -138,6 +138,71 @@ pub(crate) fn return_grid(jp: &mut JP, s: &mut Session, shared: &Shared) {
     }
 }
 
+/// Java の作業台の特別な物（レシピの表に無い。BDS の multi・Java の special。決まりは game/craft_special.rs）
+fn special_cells(s: &Session, gw: usize) -> Vec<crate::game::craft_special::Cell> {
+    grid(s, gw).into_iter().enumerate().filter_map(|(i, x)| x.filter(|x| x.count > 0).map(|st| crate::game::craft_special::Cell { slot: i, x: i % gw, y: i / gw, st })).collect()
+}
+
+/// 見本（写せない地図なら出さない）
+fn craft_special_preview(s: &Session, shared: &Shared, gw: usize) -> Option<Stack> {
+    let sp = crate::game::craft_special::find(&shared.tables, &special_cells(s, gw)).ok()?;
+    // ==== F: 地図（jfx） ここから ====
+    if let (Some(id), "map_clone") = (sp.map, sp.kind) {
+        let w = crate::script::kevents_maps::who(s, shared);
+        if crate::game::maps::copy_block_reason(id, w.id.as_deref()).is_some() {
+            return None;
+        }
+    }
+    // ==== F ここまで ====
+    (sp.out.count <= shared.tables.max_count(sp.out.id)).then_some(sp.out)
+}
+
+/// 特別な物を作る（1 回。統合版の crafting_multi と同じ決まり）
+fn craft_take_special(jp: &mut JP, s: &mut Session, shared: &Shared, gw: usize, mode: i32) {
+    let t = &shared.tables;
+    let cells = special_cells(s, gw);
+    let Ok(sp) = crate::game::craft_special::find(t, &cells) else { return };
+    if sp.out.count > t.max_count(sp.out.id) {
+        return;
+    }
+    // ==== F: 地図（jfx） ここから ====
+    let w = crate::script::kevents_maps::who(s, shared);
+    if let (Some(id), "map_clone") = (sp.map, sp.kind) {
+        if crate::script::kevents_maps::copy_before(&w, id, "crafting_table", sp.out.count).is_err() {
+            kev_resync(jp);
+            return;
+        }
+    }
+    // ==== F ここまで ====
+    let out = sp.out.clone();
+    if mode == 0 {
+        match &mut jp.cursor {
+            None => jp.cursor = Some(out),
+            Some(c) if c.same_kind(&out) && c.count as u32 + out.count as u32 <= t.max_count(c.id).max(1) as u32 => c.count += out.count,
+            Some(_) => return,
+        }
+    } else {
+        let targets: Vec<(Inv, usize)> = (0..9).rev().chain((9..36).rev()).map(|i| (Inv::Main, i)).collect();
+        if let Some(rest) = move_into(s, shared, out, &targets) {
+            s.events.push(Event::Drop(vec![rest]));
+        }
+    }
+    for c in &cells {
+        if !sp.keep.contains(&c.slot) {
+            let at = grid_ui(gw, c.slot);
+            let mut st = c.st.clone();
+            st.count -= 1;
+            s.inv.set(Inv::Ui, at, (st.count > 0).then_some(st));
+        }
+    }
+    // ==== F: 地図（jfx） ここから ====
+    if let (Some(id), "map_clone") = (sp.map, sp.kind) {
+        crate::script::kevents_maps::copied(&w, id, "crafting_table", sp.out.count);
+    }
+    // ==== F ここまで ====
+    jp.craft_key = u64::MAX;
+}
+
 /// 出来上がりの場所を押した（mode 0: 手に取る・1: できるだけ作って持ち物へ）
 fn craft_take(jp: &mut JP, s: &mut Session, shared: &Shared, mode: i32) {
     let t = &shared.tables;
@@ -146,18 +211,40 @@ fn craft_take(jp: &mut JP, s: &mut Session, shared: &Shared, mode: i32) {
     let mut first: Option<String> = None;
     // スクリプトの itemCrafted（統合版の run_requests と同じく、作ったレシピと回数）
     let mut made: Option<(u32, u8)> = None;
+    // karo.beforeEvents.playerCraft で書き換えた出来上がり（1 回目に聞き、シフトで続けて作る間も同じ物）
+    let mut over: Option<Stack> = None;
     for _ in 0..times {
         let g = grid(s, gw);
-        let Some(r) = super::craft::find(t, super::data::get(), &g, gw) else { break };
+        let Some(r) = super::craft::find(t, super::data::get(), &g, gw) else {
+            // 表に無い特別な物（地図の写し・花火など。1 回ずつ）
+            if first.is_none() {
+                craft_take_special(jp, s, shared, gw, mode);
+            }
+            break;
+        };
+        let is_first = first.is_none();
         if first.get_or_insert_with(|| r.id.clone()) != &r.id {
             break;
+        }
+        if is_first {
+            match crate::script::kevents_work::craft_java(s, shared, &r.id, &r.outputs[0]) {
+                Ok(n) => over = n,
+                Err(()) => {
+                    kev_resync(jp);
+                    break;
+                }
+            }
         }
         let nid = match made {
             Some((nid, _)) => Some(nid),
             None => t.recipes.iter().find(|(_, x)| std::ptr::eq(*x, r)).map(|(&nid, _)| nid),
         };
-        let mut out = r.outputs[0].clone();
+        let mut out = over.clone().unwrap_or_else(|| r.outputs[0].clone());
         out.stack_id = 0;
+        // シュルカーボックス・バンドルの染め直し: 中身を引き継ぐ
+        if over.is_none() && nid.is_some_and(|n| t.user_data_recipes.contains(&n)) {
+            crate::game::craft_special::carry_user_data(t, &special_cells(s, gw), &mut out);
+        }
         if mode == 0 {
             match &mut jp.cursor {
                 None => jp.cursor = Some(out),
@@ -262,6 +349,8 @@ pub(crate) struct JP {
     craft_sent: Option<JI>,
     on_ground: bool,
     loaded_sent: bool,
+    /// 最初に動きが届いた tick（入りたての猶予の起点）
+    first_move_tick: u64,
     time_sent: u64,
     started: bool,
     perm_sent: Option<u8>,
@@ -356,6 +445,7 @@ pub(crate) fn join(js: &mut JavaServer, sessions: &mut HashMap<ConnId, Session>,
     s.load_data(shared);
     s.skin = java_skin();
     s.client.language_code = j.locale.clone();
+    s.skin_parts = j.skin_parts & 0x7f;
     // 統合版の人へ送る PlayerList/AddPlayer の BuildPlatform。0 は統合版の列挙に無く、受け取った統合版のクライアントが「invalid enum value」で切れる（12/7 実機）。Win10（7）として見せる
     s.client.device_os = 1; // 7（Win10）は「enum value is deprecated」で同じく切れた（12/7 実機）。実機の統合版が送ってくる 1 を使う
     s.client.game_version = format!("java {}", data.version);
@@ -417,6 +507,7 @@ pub(crate) fn join(js: &mut JavaServer, sessions: &mut HashMap<ConnId, Session>,
         craft_sent: None,
         on_ground: true,
         loaded_sent: false,
+        first_move_tick: 0,
         time_sent: 0,
         started: false,
         perm_sent: None,
@@ -665,6 +756,14 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
         if let Some(p) = pos.filter(|_| s.body.riding.is_none()) {
             if p.iter().all(|v| v.is_finite()) {
                 let eye = [p[0], p[1] + EYE, p[2]];
+                // 入りたては縦を見ない（loading_grace）: PLAYER_LOADED の前（最初の動きから 30 秒まで）と、最初の動きから 5 秒
+                // （PLAYER_LOADED を地形より先に送るクライアント（mineflayer など）が、足元の地形が届く前に落ちる分）
+                if jp.first_move_tick == 0 {
+                    jp.first_move_tick = s.tick.max(1);
+                }
+                if (!jp.loaded_sent && s.tick < jp.first_move_tick + 600) || s.tick < jp.first_move_tick + 100 {
+                    crate::game::anticheat::movement::loading_grace(s);
+                }
                 // チート対策: 統合版と同じ動きの検査（anticheat::movement。戻したらサーバーの位置 → sync がテレポートで送る）
                 let acc = crate::game::anticheat::movement::on_input(s, shared, eye, s.input_flags, s.tick);
                 moved |= acc != s.position;
@@ -744,7 +843,12 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
         }
         let title = if r.bool()? { Some(r.string()?) } else { None };
         if (0..9).contains(&slot) {
-            crate::game::books::java_edit(s, shared, slot as usize, pages, title);
+            // スクリプトが karo の bookEdit を見ているときは players.rs で（src/script/kevents_text.rs）
+            if crate::script::kevents_text::wants_book() {
+                s.events.push(Event::BookEdit(Box::new(crate::script::kevents_text::BookReq::Java(slot as usize, pages, title))));
+            } else {
+                crate::game::books::java_edit(s, shared, slot as usize, pages, title);
+            }
         }
     } else if is!("SERVERBOUND_RENAME_ITEM") {
         let name: String = r.string()?.chars().take(50).collect();
@@ -789,6 +893,12 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
         let v = r.u8()? as i8 as i32;
         jp.view = v.clamp(2, 16);
         jp.center = (i32::MIN, i32::MIN);
+        // 続き: チャットの表示（varint）・色（bool）・スキンのパーツ（u8）。設定を変えたら送り直す（自分は ents::sync_self、ほかの人は ents の見た目の控えが変わりを見る）
+        let _chat = r.varint();
+        let _colors = r.bool();
+        if let Ok(p) = r.u8() {
+            s.skin_parts = p & 0x7f;
+        }
     } else if is!("SERVERBOUND_SET_CARRIED_ITEM") {
         let slot = r.i16()?;
         if (0..9).contains(&slot) {
@@ -876,7 +986,30 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
             gui_out(jp, o);
         } else {
             let before = jp.cursor.clone();
+            // karo の containerItemMove（担当 B。src/script/kevents_cont.rs）: 止めたらクリックの前へ戻して送り直す
+            let ksnap = crate::script::kevents_cont::java_snap(s, &jp.cursor);
+            // karo.beforeEvents/afterEvents.furnaceTake（担当 E）: かまどの出来上がり（窓の 2）を押したら、押す前を写しておき、減ったら聞く
+            let smelt = jp.win.as_ref().is_some_and(|w| w.id as i32 == win && is_smelter_kind(w.kind)) && slot == 2 && mode != 4 && crate::script::kevents_work::wants_furnace();
+            let snap = smelt.then(|| (s.inv.main.clone(), s.inv.armor.clone(), s.inv.offhand.clone(), s.inv.opened.clone(), s.events.len()));
             click(jp, s, shared, data, win, slot, button, mode);
+            if ksnap.is_some_and(|k| crate::script::kevents_cont::java_check(s, shared, &mut jp.cursor, k)) {
+                jp.inv_raw.fill(u64::MAX);
+                jp.inv_sent.fill(Some((-1, 0, 0)));
+                jp.cursor_sent = Some((-1, 0, 0));
+                send_window_content(jp, s, shared, data);
+            } else if let Some((main, armor, offhand, opened, n)) = snap {
+                let had = opened.as_ref().and_then(|o| o.get(2).cloned().flatten()).filter(|x| !x.is_empty());
+                let now = s.inv.opened.as_ref().and_then(|o| o.get(2).cloned().flatten()).map(|x| x.count).unwrap_or(0);
+                if let Some(mut taken) = had.filter(|h| h.count > now) {
+                    taken.count -= now;
+                    if crate::script::kevents_work::furnace_take_java(s, shared, &taken) {
+                        (s.inv.main, s.inv.armor, s.inv.offhand, s.inv.opened) = (main, armor, offhand, opened);
+                        s.events.truncate(n);
+                        jp.cursor = before.clone();
+                        kev_resync(jp);
+                    }
+                }
+            }
             // スクリプトの playerInventoryItemChange 系（統合版の run_requests と同じく、掴んだ・置いた）
             if jp.cursor != before {
                 let mut moves = vec![];
@@ -913,7 +1046,7 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
         }
         if s.game_mode == 1 {
             if slot < 0 {
-                if let Some(st) = st {
+                if let Some(st) = st.filter(|st| !crate::script::kevents_work::drop_before(s, shared, st, None)) {
                     s.events.push(Event::Drop(vec![st]));
                 }
             } else if let Some((inv, i)) = inv_slot(slot as usize) {
@@ -1030,6 +1163,11 @@ fn player_action(jp: &mut JP, s: &mut Session, shared: &Shared, a: i32, pos: [i3
                 let n = if a == 4 { h.count } else { 1 };
                 let mut d = h.clone();
                 d.count = n;
+                // karo.beforeEvents.playerItemDrop（止めたら持ち物を送り直す）
+                if crate::script::kevents_work::drop_before(s, shared, &d, Some(slot)) {
+                    kev_resync(jp);
+                    return;
+                }
                 h.count -= n;
                 s.inv.set(Inv::Main, slot, (h.count > 0).then_some(h));
                 s.events.push(Event::Drop(vec![d]));
@@ -1212,6 +1350,17 @@ fn click(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaData, win: i3
     match mode {
         0 => {
             if slot == -999 {
+                // karo.beforeEvents.playerItemDrop（手の物を画面の外へ。止めたら手に残す）
+                if let Some(c) = jp.cursor.as_ref() {
+                    let mut d = c.clone();
+                    if button == 1 {
+                        d.count = 1;
+                    }
+                    if crate::script::kevents_work::drop_before(s, shared, &d, None) {
+                        kev_resync(jp);
+                        return;
+                    }
+                }
                 if let Some(mut c) = jp.cursor.take() {
                     if button == 1 && c.count > 1 {
                         let mut one = c.clone();
@@ -1337,6 +1486,11 @@ fn click(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaData, win: i3
                     let n = if button == 1 { h.count } else { 1 };
                     let mut d = h.clone();
                     d.count = n;
+                    // karo.beforeEvents.playerItemDrop（画面の中で Q。止めたら送り直す）
+                    if crate::script::kevents_work::drop_before(s, shared, &d, (at.0 == Inv::Main).then_some(at.1)) {
+                        kev_resync(jp);
+                        return;
+                    }
                     h.count -= n;
                     put(s, at, Some(h));
                     s.events.push(Event::Drop(vec![d]));
@@ -1505,6 +1659,13 @@ fn close_window(jp: &mut JP, s: &mut Session, shared: &Shared, win: i32) {
 }
 
 /// gui.rs（フォームのチェストの画面）の返したものを送る。閉じたら持ち物を送り直す（下の段を隠していた）
+/// karo のイベント（E）で止めた・書き換えた: 持ち物と手（カーソル）を送り直す（クライアントの見込みを戻す）
+fn kev_resync(jp: &mut JP) {
+    jp.inv_raw.fill(u64::MAX);
+    jp.inv_sent.fill(Some((-1, 0, 0)));
+    jp.cursor_sent = Some((-1, 0, 0));
+}
+
 fn gui_out(jp: &mut JP, o: super::gui::Out) {
     for w in o.pkts {
         jp.send(w);
@@ -1816,7 +1977,12 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
     }
     // サーバーが動かした（/tp・生き返る・ベッドなど）
     let dp = (0..3).map(|i| (s.position[i] - jp.known_pos[i]).abs()).fold(0.0f32, f32::max);
-    if dp > 0.01 {
+    if s.body.riding.is_some() {
+        // 乗っている間は送らない。Java のクライアントは乗り物の位置・向きと SET_PASSENGERS の並びから自分の席を決める（バニラも乗っている人へ
+        // PLAYER_POSITION を送らない）。ここの位置は統合版の席（目の高さ）なので、送ると Java の席とずれ、向きも s.yaw へ戻されていた。
+        // 降りたら、降りた位置との差でここが送る
+        jp.known_pos = s.position;
+    } else if dp > 0.01 {
         teleport(jp, data, s);
     }
     // ゲームモード・権限
@@ -1926,7 +2092,7 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
     // 乗っている人（SET_PASSENGERS。ride.rs）
     let me = s.runtime_id;
     let ents_seen = &jp.ents;
-    let out = super::ride::sync(&mut jp.passengers, &roster.riders, &|v| ents_seen.contains_key(&v) || v == me, data);
+    let out = super::ride::sync(&mut jp.passengers, &roster.riders, &|v| ents_seen.contains_key(&v) || v == me, &|v| super::ents::seats_of(ents_seen, v), data);
     for w in out {
         jp.send(w);
     }
@@ -2214,7 +2380,16 @@ fn sync_inventory(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
     if key != jp.craft_key {
         jp.craft_key = key;
         let g = grid(s, gw);
-        let res = super::craft::find(&shared.tables, super::data::get(), &g, gw).and_then(|r| jitem(data, shared, r.outputs.first()));
+        let res = super::craft::find(&shared.tables, super::data::get(), &g, gw).and_then(|r| {
+            let mut o = r.outputs.first()?.clone();
+            // シュルカーボックス・バンドルの染め直しは中身ごと見せる
+            if shared.tables.recipes.iter().any(|(n, x)| std::ptr::eq(x, r) && shared.tables.user_data_recipes.contains(n)) {
+                crate::game::craft_special::carry_user_data(&shared.tables, &special_cells(s, gw), &mut o);
+            }
+            jitem(data, shared, Some(&o))
+        });
+        // 表に無い特別な物（game/craft_special.rs）
+        let res = res.or_else(|| craft_special_preview(s, shared, gw).and_then(|o| jitem(data, shared, Some(&o))));
         let win = if gw == 3 { jp.win.as_ref().map(|w| w.id as i32).unwrap_or(0) } else { 0 };
         jp.craft_sent = res;
         jp.state_id = jp.state_id.wrapping_add(1);

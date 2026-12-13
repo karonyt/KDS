@@ -8,8 +8,8 @@
 //   close() は 0（閉じるよう頼んだ窓が無い）、virtualContainerClose・virtualContainerItemChange は（窓から人が操作したときだけ出るので）出ない。
 // - SoundInstance・SoundDefinition・SoundDurationInfo: 作れない入れ物のクラス（new は TypeError）。KDS は音の長さを持たない
 //   （world.soundDefinitionRegistry.getDefinitions() も BDS のバニラどおり []）ので、soundCompleted は出ない。
-//   d.ts では Dimension.playSound・Player.playSound・playMusic が SoundInstance を返す（playMusic は SoundInstance | undefined）が、KDS の今の
-//   playSound・playMusic は undefined を返す（既存の名前なので変えていない。差は報告に書いた）。そのため SoundInstance は今は誰も手にできない。
+//   Dimension.playSound・Player.playSound・playMusic が SoundInstance を返し、fade・seekTo・setPitch・setVolume・pause・resume・stop は
+//   PlaySound の Handle あてに ClientboundUpdateSoundData を送る（12/13）。
     const VirtualContainerOpenError = karoErrClass("VirtualContainerOpenError");
     errField(VirtualContainerOpenError.prototype, "reason"); // 投げる前からクラスに reason の getter がある（ERR_REASON と同じ）
     const vcErr = (r, m) => new VirtualContainerOpenError(m ?? `Failed to open virtual container: ${r}`, { reason: r });
@@ -100,31 +100,30 @@
     const SoundDefinition = noCtor("SoundDefinition", ["durationInfo", "musicInfo", "soundEventId", "tags"]);
     const SoundDurationInfo = noCtor("SoundDurationInfo", ["duration", "isActive"]);
     SoundDurationInfo.prototype.getPlaybackPosition = function () { return SND.get(this)?.pos ?? 0; };
-    // stop は stopsound で止められる。音量・音程・一時停止・シークは KDS が送れない（BDS の振る舞いは未確認）。
+    // 鳴っている音は PlaySound の Handle（SoundInstance の id）で ClientboundUpdateSoundData（348）を送って動かす（1.26.30 からのパケット）。
     // 引数の範囲は d.ts どおりに確かめる（範囲の外は ArgumentOutOfBoundsError）
-    SoundInstance.prototype.stop = function () { const r = SND.get(this)?.recipient; if (r?.isValid) r.stopSound(this.soundEventId); };
     const sndNum = (i, n, v, lo, hi) => {
         if (typeof v !== "number" || Number.isNaN(v)) throw new TypeError(`Native type conversion failed.\nFunction argument [${i}] ('${n}') expected type: number`);
         if (v < lo || v > hi) throw argOut(i, v, lo, hi);
     };
-    const sndNo = (m) => { missing(`SoundInstance.${m}`); throw new KaroError(`SoundInstance.${m} is not supported by KDS yet.`); };
-    SoundInstance.prototype.fade = function (duration, targetVolume) { sndNum(0, "duration", duration, 0, Infinity); sndNum(1, "targetVolume", targetVolume, 0, Infinity); sndNo("fade"); };
-    SoundInstance.prototype.seekTo = function (seconds) { sndNum(0, "seconds", seconds, 0, 107374184); sndNo("seekTo"); };
-    SoundInstance.prototype.setPitch = function (pitch) { sndNum(0, "pitch", pitch, 0.01, 10); sndNo("setPitch"); };
-    SoundInstance.prototype.setVolume = function (volume) { sndNum(0, "volume", volume, 0, 10); sndNo("setVolume"); };
-    for (const m of ["pause", "resume"]) SoundInstance.prototype[m] = function () { sndNo(m); };
-    // playSound / playMusic が返す SoundInstance を作る（10-entity・40-dimension・60-world から呼ぶ）。id は通し番号の文字。
+    // kind: 0 止める・1 音量・2 音程・3 だんだん・4 位置へ飛ぶ・5 一時停止・6 再開（packets_cmd.rs の update_sound_data）
+    const sndUpd = (o, kind, a = 0, b = 0) => { const d = SND.get(o); if (d?.h) N.sound_upd(d.to.dim, d.to.players, d.h, kind, a, b); };
+    SoundInstance.prototype.fade = function (duration, targetVolume) { sndNum(0, "duration", duration, 0, Infinity); sndNum(1, "targetVolume", targetVolume, 0, Infinity); sndUpd(this, 3, duration, targetVolume); };
+    SoundInstance.prototype.seekTo = function (seconds) { sndNum(0, "seconds", seconds, 0, 107374184); sndUpd(this, 4, seconds); };
+    SoundInstance.prototype.setPitch = function (pitch) { sndNum(0, "pitch", pitch, 0.01, 10); sndUpd(this, 2, pitch); };
+    SoundInstance.prototype.setVolume = function (volume) { sndNum(0, "volume", volume, 0, 10); sndUpd(this, 1, volume); };
+    SoundInstance.prototype.pause = function () { sndUpd(this, 5); };
+    SoundInstance.prototype.resume = function () { sndUpd(this, 6); };
+    SoundInstance.prototype.stop = function () { sndUpd(this, 0); };
+    // playSound / playMusic が返す SoundInstance を作る（10-entity・40-dimension・60-world から呼ぶ）。
+    // to: 送り先 { dim, players: [Entity.id…]（空ならその次元の全員） }・send(handle): PlaySound を Handle 付きで送る。id は Handle の文字。
     // durationInfo は KDS が音の長さを持たないので undefined（BDS の値は未確認）
     let sndSeq = 0;
-    globalThis[Symbol.for("karo.mkSound")] = (soundEventId, recipient, attachedEntity) => {
+    globalThis[Symbol.for("karo.mkSound")] = (soundEventId, recipient, attachedEntity, to, send) => {
+        const h = ++sndSeq;
+        send?.(h);
         const o = Object.create(SoundInstance.prototype);
-        SND.set(o, { id: String(++sndSeq), soundEventId, recipient, attachedEntity, durationInfo: undefined });
+        SND.set(o, { id: String(h), h, to: to ?? { dim: 0, players: [] }, soundEventId, recipient, attachedEntity, durationInfo: undefined });
         return o;
-    };
-    // stop: 聞いている人がいなければ全員から止める
-    SoundInstance.prototype.stop = function () {
-        const d = SND.get(this); if (!d) return;
-        if (d.recipient) { if (d.recipient.isValid) d.recipient.stopSound(d.soundEventId); }
-        else (d.attachedEntity?.dimension ?? world.getDimension("overworld")).stopSound(d.soundEventId);
     };
     exportApi(S, { VirtualContainer, VirtualContainerManager, VirtualContainerOpenError, SoundInstance, SoundDefinition, SoundDurationInfo });

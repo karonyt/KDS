@@ -27,11 +27,16 @@ pub fn read_command_request(r: &mut Reader) -> Result<(String, CommandOrigin)> {
 
 /// CommandOutput（type "alloutput"）。messages は (翻訳キー, 成功か, 引数)。
 pub fn command_output(o: &CommandOrigin, success_count: u32, messages: &[(String, bool, Vec<String>)]) -> Vec<u8> {
+    command_output_typed(o, "alloutput", success_count, messages)
+}
+
+/// 出力の型つき（BDS は sendcommandfeedback が false のとき silent。12/13 BDS 1.26.70.3 で確かめた）
+pub fn command_output_typed(o: &CommandOrigin, ty: &str, success_count: u32, messages: &[(String, bool, Vec<String>)]) -> Vec<u8> {
     packet(79, |w| {
         w.string(if o.origin.is_empty() { "player" } else { &o.origin });
         w.bytes(&o.uuid_raw);
         w.string(&o.request_id).i64(o.player_unique_id);
-        w.string("alloutput").u32(success_count);
+        w.string(ty).u32(success_count);
         w.varu32(messages.len() as u32);
         for (m, ok, params) in messages {
             w.string(m).bool(*ok).varu32(params.len() as u32);
@@ -87,6 +92,34 @@ pub fn play_sound(name: &str, pos: [f32; 3], volume: f32, pitch: f32) -> Vec<u8>
         w.block_pos([(pos[0] * 8.0) as i32, (pos[1] * 8.0) as i32, (pos[2] * 8.0) as i32]);
         w.f32(volume).f32(pitch).vari32(0).bool(false);
         w.bool(false).bool(false); // Handle・PlaybackPositionSeconds なし
+    })
+}
+
+/// PlaySound に Handle（ScriptAPI の SoundInstance。あとで ClientboundUpdateSoundData で動かす）を付けたもの
+pub fn play_sound_handle(name: &str, pos: [f32; 3], volume: f32, pitch: f32, handle: u64) -> Vec<u8> {
+    packet(86, |w| {
+        w.string(name);
+        w.block_pos([(pos[0] * 8.0) as i32, (pos[1] * 8.0) as i32, (pos[2] * 8.0) as i32]);
+        w.f32(volume).f32(pitch).vari32(0).bool(false);
+        w.bool(true).u64(handle).bool(false); // Handle あり・PlaybackPositionSeconds なし
+    })
+}
+
+/// ClientboundUpdateSoundData（348）: 鳴っている音（PlaySound の Handle）を動かす。
+/// kind: 0 止める・1 音量(a)・2 音程(a)・3 だんだん(a 秒で b の音量へ)・4 位置へ飛ぶ(a 秒)・5 一時停止・6 再開。
+/// 形は gophertunnel（1.26.30 から。#549 で型の前に variant の番号が要ると直った）: u64 Handle・varuint 番号・u8 型・値
+pub fn update_sound_data(handle: u64, kind: u8, a: f32, b: f32) -> Vec<u8> {
+    packet(348, |w| {
+        w.u64(handle).varu32(kind as u32).u8(kind);
+        match kind {
+            1 | 2 | 4 => {
+                w.f32(a);
+            }
+            3 => {
+                w.f32(a).f32(b);
+            }
+            _ => {}
+        }
     })
 }
 
@@ -208,4 +241,33 @@ pub fn move_actor_absolute(rid: u64, pos: [f32; 3], flags: u8) -> Vec<u8> {
     packet(18, |w| {
         w.varu64(rid).u8(flags).vec3(pos).u8(0).u8(0).u8(0);
     })
+}
+
+#[cfg(test)]
+mod sound_tests {
+    use super::*;
+
+    /// ClientboundUpdateSoundData の形（gophertunnel の Marshal と同じ並び）
+    #[test]
+    fn update_sound_data_bytes() {
+        // 見出し 348 = varuint [0xdc, 0x02]
+        let p = update_sound_data(7, 3, 1.5, 0.25);
+        assert_eq!(&p[..2], &[0xdc, 0x02]);
+        let mut want = vec![0xdc, 0x02];
+        want.extend_from_slice(&7u64.to_le_bytes());
+        want.extend_from_slice(&[3, 3]);
+        want.extend_from_slice(&1.5f32.to_le_bytes());
+        want.extend_from_slice(&0.25f32.to_le_bytes());
+        assert_eq!(p, want);
+        // 止める・一時停止は値なし
+        assert_eq!(update_sound_data(1, 5, 0.0, 0.0).len(), 2 + 8 + 2);
+    }
+
+    /// Handle 付きの PlaySound は Handle なしより 8 バイト長い（あり印 1 + u64）
+    #[test]
+    fn play_sound_handle_len() {
+        let a = play_sound("note.harp", [0.0; 3], 1.0, 1.0);
+        let b = play_sound_handle("note.harp", [0.0; 3], 1.0, 1.0, 9);
+        assert_eq!(b.len(), a.len() + 8);
+    }
 }

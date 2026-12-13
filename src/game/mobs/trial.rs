@@ -163,6 +163,14 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
                             break;
                         }
                     }
+                    // karo の entitySpawn（before）: 取消すると、その回は出さない（数えない。script/kevents_dmg.rs）
+                    let at = match (def, at) {
+                        (Some(def), Some(a)) if crate::script::kevents_dmg::spawn_before(def, a, d, "Spawner") => {
+                            s.next = now + 40;
+                            None
+                        }
+                        _ => at,
+                    };
                     if let (Some(def), Some(at)) = (def, at) {
                         let r = m.spawn(shared, def, at, rng.f32() * 360.0, true);
                         s.spawned.push(r);

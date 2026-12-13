@@ -164,7 +164,8 @@ fn objectives(w: &mut W, a: &mut Args, o: &mut Out) {
         Some("list") => {
             let sb = w.shared.ws.scoreboard.lock().unwrap();
             if sb.objectives.is_empty() {
-                return o.ok("commands.scoreboard.objectives.list.empty", vec![]);
+                // BDS は失敗の扱い（sendcommandfeedback が false でも出る。12/13 BDS 1.26.70.3 で確かめた）
+                return o.err("commands.scoreboard.objectives.list.empty", vec![]);
             }
             // BDS は頭に「§a%」を付け、成功数は目的の数（12/8 BDS で確かめた）
             o.ok("§a%commands.scoreboard.objectives.list.count", sv![sb.objectives.len()]);

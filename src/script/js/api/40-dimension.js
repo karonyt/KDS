@@ -54,7 +54,8 @@
             for (const [k, v] of Object.entries(states ?? {})) if (this._d[1][k] !== v) return false;
             return true;
         }
-        getItemStack(amount = 1) { return itemInfo(this._d[0]) === null ? undefined : new ItemStack(this._d[0], amount); }
+        // 空気・水・溶岩は undefined（BDS 1.26.70.3: Block.getItemStack・permutation.getItemStack とも。tools/eye-water/script-flow.sh）
+        getItemStack(amount = 1) { return this._d[3] || this._d[4] || itemInfo(this._d[0]) === null ? undefined : new ItemStack(this._d[0], amount); }
         // getTags・hasTag・setWaterlogged・光・構造物の一部などは 63-world1.js が足す
     }
     const permArg = (p) => (p instanceof BlockPermutation ? p : BlockPermutation.resolve(typeof p === "string" ? p : p?.id));
@@ -428,8 +429,7 @@
         playSound(id, l, o) {
             const ent = l && typeof l === "object" && "location" in l && !("x" in l) ? l : undefined;
             const p = ent ? ent.location : l;
-            N.sound(this._i, String(id), [p.x, p.y, p.z], o?.volume ?? 1, o?.pitch ?? 1, "");
-            return globalThis[Symbol.for("karo.mkSound")]?.(String(id), undefined, ent);
+            return globalThis[Symbol.for("karo.mkSound")](String(id), undefined, ent, { dim: this._i, players: [] }, (h) => N.sound(this._i, String(id), [p.x, p.y, p.z], o?.volume ?? 1, o?.pitch ?? 1, "", h));
         }
         stopSound(id) { N.cmd("", this._i, `stopsound @a ${id}`); }
         stopAllSounds() { N.cmd("", this._i, "stopsound @a"); }

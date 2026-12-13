@@ -183,8 +183,17 @@ karonsub2 はほかの担当のビルドで load 10〜25 のまま測ったの�
   ブロックの更新の残り（Ticker::step 4.5%）・プレイヤー（process・reshow_entering・anticheat で約 7%）。
 - 回帰: cargo test --release --lib 226 件 OK。reg.sh の写し（tools/perf200 の外・/srv/bulk/work/perf200c-run/reg.sh、新しいワールド）で surv・mob とも master と同じく OK・パニックなし。
 
+12/13 追記（写し集めを錠の外へ）: ランダム tick の写しを、近くのチャンクの並びと同じ並びの控え（source.rs SampleMemo）に持ち、
+書き換えた位置（Edited.1。set_block などで edited を触るたびに印）だけ捨てる。錠の中では印を受け取るのと、控えに無いチャンクを集めるだけ。
+KARO_REGIONS>1 なら控えを本数に分けて、錠の外で別のスレッドで引く（前の sample_random_par は消した）。変えたチャンクはその tick だけ持つ。
+| | 本体の CPU ms/tick | tick 平均（壁時計） |
+|---|---|---|
+| l4（12/12 の後）REGIONS=0 / 4 | 10.8 / 11.0 | 32〜35 ms |
+| l6（控え）REGIONS=0 / 4 | 10.0 / 9.2 | 28〜33 ms |
+perf（l6・REGIONS=4）: 写し集め（前の sample_prep・cached・region 約 17%）は sample_random_memo 6.7% に。引く本体（SampleJob::sample）は別スレッドへ。
+cargo test 226 件・reg.sh surv/mob OK。ワールドの錠そのものを分ける（設計 4）のはまだ（ランダム tick では要らなくなった。ほかの読み書きが錠を待つかは KARO_LOCK_STATS で見る）。
+
 残り（地域に分けて並べる本体の続き）:
-- 写し集めを錠の外へ: ワールドの錠をリージョンごとに分ける（設計 4）。今は 1 つの Mutex の中で 1 万チャンクを引くので、並べても本体が先に集める。
 - モブ・落ちている物・ブロックの更新（予約 tick・隣の変化）を地域ごとの Entities・Outbox で回す（設計 3・5）。Mobs は地形の覚え・読み込んだチャンク・
   湧きの数えを 1 つで持っているので、地域ごとに分けるには mobs の担当との相談が要る（static・thread_local 99 個のうち mobs/ に 30 個ほど）。
 - 届いたパケットの処理（handle_batch）を接続ごとに並べる: スクリプトが止まっていれば Session と Shared しか触らない作り（events::* は wants で早く返る）なので候補。
@@ -390,8 +399,40 @@ filters: bool_property 1380・is_family 708・has_tag 55・has_damage 20・in_la
   KDS で同じ並びを流して牛・人・NPC・上向き・粘着は BDS と同じ数字。ずれ: 村人は BDS 1.745→2.245（幅 0.49 相当）・KDS は幅 0.6 で 1.8→2.3（理由は未調査）。
   ピストンの頭（piston_arm_collision）に当たりの箱が無く、上に乗った牛が頭を抜けて落ちていたので板と棒の箱を足した（items.rs arm_boxes。形は推測）。
   friction_modifier・bounciness の体の動きは硫黄キューブ（more2.rs）と同じ式で、BDS とは比べていない（推測）。air_drag はサーバーの動きに入れていない。
-  残したもの（READ_ONLY の上に理由）: 次元移動が無い（dimension_bound）・クライアントのもの・
-  バニラ専用の Rust を独自モブ向けにまだ汎用化していないもの（genetics・trust・anger_level・dash_action ほか）。
+  12/13 その 5（運営「名前だけで済ませず Earth で使っていなくても実装」）: READ_ONLY の残り 45 個を bp/entity/parts.rs へ移して動かした
+  （mobs/bp_parts.rs = metadata・体の動き・傷、custom_ai/parts.rs = tick で動くもの、単体試験 parse_readonly_parts）。
+  - BDS 1.26.70.3 で全モブを summon して AddActor を撮った（mobmeta.py。/srv/bulk/work/bdsro/meta-bds.log）。クライアントのものに見えた部品の多くは
+    BDS が印・値を送っていた: is_hidden_when_invisible → FlagsTwo 89・renders_when_invisible → 119・body_rotation_blocked → 118・
+    body_rotation_always_follows_head → 124・rotation_axis_aligned → 120・rotation_locked_to_vehicle → 126・uses_legacy_friction → 127・
+    out_of_control → 96、movement_sound_distance_offset → 124 番（ストライダー 0.6・ウォーデン 0.55）、strength → 75/76（ラマ 2/5）、
+    fall_damage → 111、interact_text → 100。独自モブは部品から、バニラのモブは撮った表（bp_parts.rs の VANILLA。127 は部品の無い牛などにも立つ）で送る。
+    annotation.open_door → DoorOpener 81・annotation.break_door → DoorBreaker 79（難しさが足りる時）・is_collidable → 121 も足した。
+  - 体の動き: push_through（押される強さ×(1−値)。Java Beta の entityCollisionReduction と同じ扱い＝推測。Earth の bd_* 10 個は値 1 で押されなくなる）・
+    variable_max_auto_step（段差。乗られている時 controlled・can_jump false の時 jump_prevented）・uses_uniform_air_drag（宙の横の減りを 0.98＝推測）・
+    block_climber（はしご・ツタ・足場で登る・落ちる速さ 0.15 まで＝人の値）・クモの巣/粉雪/スイートベリーで遅くなる（Java の makeStuckInBlock の値。
+    前は KDS のモブは遅くならなかった）と block_movement_slowdown_immunity（バニラはクモ・洞窟グモ=巣・フロストバイト=粉雪・キツネ/ハチ=ベリー）。
+    body_rotation_* は体の向きそのものも止める・頭に合わせる・90 度にそろえる。
+  - 傷・戦い: fall_damage（落ちる傷の倍）・apply_knockback_rules（このモブが殴った人の飛び方。filter の無い組か最初の組＝推測。モブ→モブは未）・
+    is_hidden_when_invisible（透明化した相手を見つける距離 ×0.7×防具の割合・最低 0.1。Java の getVisibilityPercent。人は player.json の部品）。
+  - 道: preferred_path（ブロックごとの費用・jump_cost・max_fall_blocks を A* に足す。単位は推測）・annotation.break_door（break_time・min_difficulty で扉を壊す）。
+  - tick: on_wake（SLEEPING が消えた時）・default_look_angle・grows_crop（Java のハチと同じ 1/30≒0.03・10 回。作物の growth を 1 段）・
+    peek（Java のシュルカー: 1/40 で 20〜60 tick 開く・相手がいれば開いたまま）・trail（雪だるまの雪・硫黄キューブの凍った氷。circle・offset・
+    placement_conditions・place_only_on_block_position_change）・flocking（まとまる・離れる・同じ向き。力の大きさは推測）・
+    suspect_tracking（振動の所へ見に行く）・rotation_locked_to_vehicle（乗り物と同じ向き）・item_hopper（ホッパー付きトロッコと同じ hopper_tick）・
+    hide（behavior.hide は minecraft:hide がある時だけ＝推測）。
+  - 触る: sittable（座る/立つで sit_event・stand_event）・spawn_egg_interaction（同じ種類の卵で子供）・not_pickable_from_inside（体の中の人からは触れない）。
+  - そのほか: can_join_raid（襲撃の中心から 96 以内の、襲撃に属さないモブが加わる。Java の Raider.aiStep。バニラの襲撃者 5 種も）・
+    can_stand_on_brittle_ice（もろい氷を割らない）・underwater_mount_breathing（乗った人が溺れない。バニラのオウムガイも）・
+    dimension_bound（別の次元への /tp で次元を移らない＝推測。KDS のモブはもともとゲートを通らない）・luck（AddActor の属性の値）・
+    strength（inventory の additional_slots_per_strength × 強さを持ち物に足す）・conditional_bandwidth_optimization（default_values の距離より
+    遠い間は max_dropped_ticks まで動きを送らない。既定 0 = 今まで通り。conditional_values は読まない）・
+    entity_armor_equipment_slot_mapping（その防具の場所への /replaceitem を体の防具として着せる＝推測）・
+    player.saturation/level/experience（はじめの値と上限。exhaustion は上限を今まで通り 5、はじめの値だけ）。
+  - 残したもの（READ_ONLY・理由はコードに 1 行）: free_camera_controlled（乗った人のクライアントが動かす）・balloonable（風船のアイテムが無い）。
+  - BDS と動きを比べたのは AddActor の印と値だけ。体の動き・道・作物・群れ・襲撃への参加は BDS と比べていない。
+  - 確かめた: このブランチの KDS で同じ summon を流し（/srv/bulk/work/bdsro/meta-kds.log）、FlagsTwo の 89・118・119・124・126・127 と 124 番は
+    比べた 92 種すべてで BDS と同じ。違いはバニラのラマ・行商人のラマの Strength（BDS は 1〜3 の乱数・上限 5 を送る。KDS のバニラのラマは強さを持たない＝未）。
+    独自モブ（行動パック）の印は単体試験だけで、独自モブを BDS で撮ってはいない。
 
 まだ（BDS と違うところ）: 乗り物・navigation・取引は BDS の動きと直接は比べていない（上の通り BDS が試験のクライアントに動きを見せなかった）。
 
@@ -700,13 +741,18 @@ JS は QuickJS（rquickjs 0.15）で動かし、API の中身は Rust。重い�
 - `src/script/js/api/*.js` — API の形に合わせる JS の層。API ごとに 1 ファイル、つなぐ順の表は `mod.rs` の `JS_PARTS`（1 つの関数の中へつなぐので、ほかの部品の名前はそのまま見える）。`KARO_SCRIPT_JS_DIR=src/script/js/api` で作り直さずに試せる。
 - `src/script/js/api.json` — ディスク上の index.d.ts から作った名前の表（`tools/scriptapi-survey/api-data.mjs`）。作っていない名前はここから「未実装」の代わりを置き、呼ばれたら「未実装: 名前」を 1 回だけ書いて回数を数える（`KARO_SCRIPT_MISSING_DUMP=<ファイル>` で終わるときに書き出す）。
 - `src/script/store.rs`（動的プロパティ、ワールドの `script/dynamic_properties.json`）・`src/script/net.rs`（http。許した宛先だけ）。
-- 作っていない名前の一覧: `docs/scriptapi-missing.md`（`node tools/scriptapi-survey/missing-list.mjs --md` で作り直す。サーバーを起こさず js/api を node で動かして api.json と比べる。受け持ち 1/2 に分けてある）。
+- 作っていない名前の一覧: `docs/scriptapi-missing.md`（`node tools/scriptapi-survey/missing-list.mjs --md` で作り直す。1.26.70 で比べるときは d.ts の置き場（`/srv/bulk/work/sapi-dts` の展開を `server`・`server-ui`… の名前で並べたフォルダ）を引数に渡す。サーバーを起こさず js/api を node で動かして api.json と比べる。受け持ち 1/2 に分けてある）。
+- 手で書いた missing（12/13、ブランチ sapi-missing）: 残りは `event:` の 1 つだけ（entityUpgrade・soundCompleted・virtualContainerClose/ItemChange・worldClockOnRestart。理由は 99-hooks.js の 1 行）。
+  - SoundInstance の fade・seekTo・setPitch・setVolume・pause・resume・stop: playSound・playMusic が PlaySound に Handle（= SoundInstance.id）を付け、ClientboundUpdateSoundData（348、1.26.30 から。形は gophertunnel）で動かす。Player.playSound・playMusic・world.playMusic はコマンドを通さず PlaySound を直接送る。
+  - server-net の packetSend は**送る直前に before で呼び、cancel で送らない**（main.rs の送る前 → script::packet_send → host/world1.rs の pk_filter。同じ中身の配りは 1 件にまとめ recipients に並べる。1 tick 512 件まで）。前の「tick の終わりに読むだけ」はやめた。入室の途中（InGame 前）の送りは呼ばない。
+  - PacketId の表（host/world1.rs の PACKET_IDS）に 1.26.70 の d.ts の残り 22 個（89・176・348〜367）を足し、d.ts の PacketId は全部ある。
+  - EntityAttributeComponent.setCurrentValue の親は属性の id で書く（子 7 つは前から自分の書き方）。Block.getComponent の知らない id は BDS と同じく undefined（未実装に数えない）。
 - 受け持ち 1 のワールド側（12/7、`host/world1.rs`・`host/blockcomp.rs`・`js/api/63-world1.js`・`85-gametest.js`・`99-world1-ev.js`）: ブロックのタグ・光・水浸し・地図の色・ブロックのコンポーネント 9 種・BlockStates・構造物の編集と保存・ルートテーブル（Rust の表を振る。pools の中身は出さない）・GameRules・独自ブロックのコンポーネント（onTick・onRandomTick・踏む・触る・壊す・置く。onRedstoneUpdate・onBlockStateChange はまだ）・イベント 9 つ（gameRuleChange・weatherChange 前後・blockExplode・pistonActivate・pressurePlatePop・targetBlockHit・tripWireTrip・watchdogTerminate）・server-gametest（`/scriptevent gametest:run|runall|runset|list`。SimulatedPlayer は無い）・server-admin の dedicatedServer。試験は `gt-join … sw1`（`KaroScriptW1`、18 項目。run.sh の world は w1）。`KARO_SCRIPT_PROF=1` で N.* とイベントの時間を 1200 tick ごとに書く（`js/api/99-prof.js`）。
 - 調べた表: `docs/scriptapi-usage.md`（748 種・25,380 回。作り直しは `tools/scriptapi-survey/`）。
 - 試験: `gt-join … script`（試験用パック `tools/gt-join/script-pack/KaroScriptTest`、28 項目）・`script2`（起こし直して保存が残る）・`earth`（Earth の 5 パック）。偽の Core は `tools/gt-join/script-pack/fake-core.py`。
 - A/B（イベント・エンティティ、src/script/events.rs）: after は JSON で積んで tick の終わりに、before は FRAME（players::process の頭で置く）を借りてその場で呼び「読むだけ」（書く関数は BDS と同じ例外、文字・フォームは次の tick）で cancel・damage・爆発のブロックを返す。購読の無いイベントは Rust が JSON も作らない（SUBS のビット）。JS の中から起きた傷・消すなど（入れ子）では before は呼ばない。モブの tick の中の before からはモブの一覧が空に見える。Entity の印（isOnGround など）は `N.ef(rid, 番号)` で数だけ返す（Earth の 1 tick 平均 1.3〜1.8 → 0.5〜1.0 ms）。試験は `gt-join … scriptab`（`KaroScriptAB`、33 項目。run.sh の world は ab）。
 - 残りのイベント（events.rs の末尾、k::PLATE〜C_CLOSE）: buttonPush・leverAction（blocks/mod.rs）、pressurePlatePush（redstone/mod.rs。強さが上がった板と、その上の人・モブ・物）、entityHitBlock（session.rs の PlayerAction 0。クリエイティブは 13 だけのとき）、projectileHitEntity/Block（mobs/arrows.rs。矢・火の玉・トライデント。矢・投げた物・釣りの浮きは `Ent::Proj`（commands.rs）として Entity・@e・getEntities から触れる。mobs/arrows.rs の `ProjView`・`proj_*`。spawnEntity("minecraft:arrow") は止まった矢を出し、ProjectileComponent.owner の読み書き・shoot で飛ぶ。矢が当たる傷には damagingProjectile が付く。消えた飛び道具の動的プロパティは捨て、entityRemove を出す）、entityItemPickup の before（止められる）/after・entityItemDrop（entities.rs・players.rs）、playerInventoryItemChange（script::tick の初めに main の 36 枠を前の tick と比べる。購読しているときだけ。ignoreQuantityChange・allowedSlots・inventoryType で絞る）、playerCraftRecipe・entityTamed（d.ts に無いが MakeCountry が使う。StationCtx.crafted・mobs の life.rs/ride.rs）、blockContainerOpened/Closed（blocks/mod.rs）。Player.nameTag の書き込みはほかの人へ名札だけの SetActorData を送り、入り直し・出し直しの人へは送り直す（自分には見えない。BDS と同じ）。`world.primitiveShapesManager` は maxShapes 0 の空（浮かぶ文字はまだ描かない）。
-- さらに itemStopUse（survival.rs の release）・playerCursorItemGrab/Release（inventory.rs の Take/Place/Swap でカーソルが絡むもの、StationCtx.cursor）・playerEmote（session.rs の Emote。ほかの人へ見せるのはまだ）・server-net の packetReceive（**読むだけ**: monitoredPacketIds にある種類だけ、tick の終わりに届き cancel は効かない。名前の表は events.rs の PACKET_NAMES。monitoredPacketIds なしの購読は重いので受けず「未実装」に数える）。
+- さらに itemStopUse（survival.rs の release）・playerCursorItemGrab/Release（inventory.rs の Take/Place/Swap でカーソルが絡むもの、StationCtx.cursor）・playerEmote（session.rs の Emote。ほかの人へ見せるのはまだ）・server-net の packetReceive（受けたその場で before。cancel でそのパケットを捨てる。名前の表は events.rs の PACKET_NAMES と host/world1.rs の PACKET_IDS）。
 - JS の Entity の覚え（entCache）は 1 分ごとに、もういないもの（プレイヤー以外）を捨てる（拾われた物・消えた矢を覚え続けない）。
 - 試験: `gt-join … scriptev`（`KaroScriptEV`、26 項目。run.sh の world は ev）。ボタン・レバー・叩く・入れ物の開閉・感圧板・拾う（before/after）・落とす・カーソル・クラフト・飼い慣らし・エモート・packetReceive・スクリプトの矢（owner・shoot・動的プロパティ・remove）・牛に当てる矢（projectileHitEntity・damagingProjectile）・弓（itemStopUse・projectileHitBlock）を実際に起こす。`KARO_SECOND=evwatch` で 2 人目（Watcher）を入れ、名札があとから入った人にも・書き直しても見えるかを見る（2 項目）。
   回し方: `tools/gt-join/script-pack/run.sh <秒> <script|script2|earth> <script|earth|keep>`（W・R・SRC で場所を変える。R に server.properties と偽の `config/default/variables.json`、earth は R/development_behavior_packs に Earth のパックのビルド済みの写し）。

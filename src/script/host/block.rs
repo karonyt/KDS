@@ -30,6 +30,10 @@ fn default_rid(sh: &crate::game::session::Shared, name: &str) -> Option<u32> {
     })
 }
 
+/// KDS の表にあって BDS 1.26.70.3 の ScriptAPI に無いブロック（BlockTypes.getAll に無く、get は undefined・resolve は失敗した。
+/// tools/eye-water/script-flow.sh）
+const NOT_IN_BDS: &[&str] = &["minecraft:disc_press"];
+
 fn full_name(n: &str) -> String {
     if n.contains(':') { n.to_string() } else { format!("minecraft:{n}") }
 }
@@ -266,7 +270,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
         "block",
         Function::new(ctx.clone(), |c: Ctx<'js>, dim: f64, x: f64, y: f64, z: f64| -> Result<Value<'js>> {
             let j = with_w(|w| {
-                let rid = rid_at(w, dim as i32, [x as i32, y as i32, z as i32])?;
+                let rid = super::view_rid(w.shared, rid_at(w, dim as i32, [x as i32, y as i32, z as i32])?);
                 let b = w.shared.blocks.by_hash(rid)?;
                 Some(format!("{{\"t\":{},\"s\":{}}}", serde_json::to_string(&b.name).unwrap_or_default(), states_json_bds(&b.name, &b.states)))
             })
@@ -281,7 +285,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     o.set(
         "brid",
         Function::new(ctx.clone(), |dim: f64, x: f64, y: f64, z: f64| -> f64 {
-            with_w(|w| rid_at(w, dim as i32, [x.floor() as i32, y.floor() as i32, z.floor() as i32])).flatten().map(|r| r as f64).unwrap_or(-1.0)
+            with_w(|w| rid_at(w, dim as i32, [x.floor() as i32, y.floor() as i32, z.floor() as i32]).map(|r| super::view_rid(w.shared, r))).flatten().map(|r| r as f64).unwrap_or(-1.0)
         })?,
     )?;
     // そのブロックのチャンクが読み込まれているか（Dimension.isChunkLoaded・非プレイヤーの tryTeleport）。
@@ -321,6 +325,9 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
         // base（rid）があれば、その状態から変える（withState）。無い名前は -1、無い状態の名前は -2
         Function::new(ctx.clone(), |name: String, states: Option<Object<'js>>, base: rquickjs::function::Opt<f64>| -> f64 {
             let Some(sh) = crate::script::shared() else { return -1.0 };
+            if NOT_IN_BDS.contains(&full_name(&name).as_str()) {
+                return -1.0;
+            }
             let given = js_states(states.as_ref());
             let base = base.0.and_then(|r| sh.blocks.by_hash(r as u32)).map(|b| b.states.clone());
             match resolve_with(sh, &name, base.as_ref(), &given, 0) {
@@ -337,7 +344,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
             if let Some(sh) = crate::script::shared() {
                 let mut seen = std::collections::HashSet::new();
                 for s in &sh.blocks.states {
-                    if seen.insert(s.name.as_str()) {
+                    if seen.insert(s.name.as_str()) && !NOT_IN_BDS.contains(&s.name.as_str()) {
                         v.push(s.name.clone());
                     }
                 }
@@ -506,9 +513,14 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     // 音（その次元の全員へ。player が空でなければその人だけ）
     o.set(
         "sound",
-        Function::new(ctx.clone(), |dim: f64, name: String, at: Vec<f64>, vol: f64, pitch: f64, player: String| {
+        // handle（> 0）: SoundInstance の番号。PlaySound に付けて、あとで sound_upd で動かす
+        Function::new(ctx.clone(), |dim: f64, name: String, at: Vec<f64>, vol: f64, pitch: f64, player: String, handle: rquickjs::function::Opt<f64>| {
             with_w(|w| {
-                let pkt = crate::proto::packets_cmd::play_sound(&name, [at[0] as f32, at[1] as f32, at[2] as f32], vol as f32, pitch as f32);
+                let pos = [at[0] as f32, at[1] as f32, at[2] as f32];
+                let pkt = match handle.0.filter(|h| *h > 0.0) {
+                    Some(h) => crate::proto::packets_cmd::play_sound_handle(&name, pos, vol as f32, pitch as f32, h as u64),
+                    None => crate::proto::packets_cmd::play_sound(&name, pos, vol as f32, pitch as f32),
+                };
                 if !player.is_empty() {
                     if let Some(cn) = player_conn(w, &player) {
                         w.out.push(cn, pkt);
@@ -517,6 +529,26 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 }
                 let _d = crate::game::dim::enter(dim as i32);
                 w.out.broadcast(w.sessions, &pkt, None);
+            });
+        })?,
+    )?;
+    // 鳴っている音を動かす（SoundInstance の fade・seekTo・setPitch・setVolume・pause・resume・stop）。
+    // players が空ならその次元の全員へ（Dimension.playSound の音）
+    o.set(
+        "sound_upd",
+        Function::new(ctx.clone(), |dim: f64, players: Vec<String>, handle: f64, kind: f64, a: f64, b: f64| {
+            with_w(|w| {
+                let pkt = crate::proto::packets_cmd::update_sound_data(handle as u64, kind as u8, a as f32, b as f32);
+                if players.is_empty() {
+                    let _d = crate::game::dim::enter(dim as i32);
+                    w.out.broadcast(w.sessions, &pkt, None);
+                    return;
+                }
+                for p in &players {
+                    if let Some(cn) = player_conn(w, p) {
+                        w.out.push(cn, &pkt);
+                    }
+                }
             });
         })?,
     )?;

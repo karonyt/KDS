@@ -100,6 +100,10 @@ export interface TickEndEvent { readonly currentTick: number; readonly durationM
 
 // ---- ほかの担当 ----
 export interface FarmlandTrampleBeforeEvent extends KaroCancelable { readonly entity: Entity; readonly block: Block; readonly dimension: Dimension; readonly fallDistance: number }
+/** 額縁から物を取る（叩いて落とす・壊して落とす・クリエイティブで消す）。frameType は "minecraft:frame" か "minecraft:glow_frame" */
+export interface ItemFrameItemRemoveEvent { readonly player: Player; readonly block: Block; readonly dimension: Dimension; readonly itemStack: ItemStack; readonly frameType: string }
+/** cancel で物を額縁に残す（落とさない・消さない。額縁も壊れない） */
+export interface ItemFrameItemRemoveBeforeEvent extends ItemFrameItemRemoveEvent, KaroCancelable {}
 // 釣り（戦い）。hook は浮き（minecraft:fishing_hook）、location は浮きの位置
 export interface FishEvent { readonly player: Player; readonly hook: Entity; readonly dimension: Dimension; readonly location: Vector3 }
 export interface FishCatchEvent extends FishEvent {
@@ -112,6 +116,277 @@ export interface FishCatchEvent extends FishEvent {
 }
 /** cancel で物も経験値も渡さない。itemStack・experience を書き換えるとその物・量を渡す（undefined で物なし） */
 export interface FishCatchBeforeEvent extends FishEvent, KaroCancelable { itemStack?: ItemStack; readonly hookedEntity?: Entity; readonly lootTable?: "fish" | "junk" | "treasure"; experience: number }
+
+// ==== A: ブロックの変化（kev-blocks） ここから ====
+export type BlockChangeCause = "Piston" | "Explosion" | "Fluid" | "Fire" | "LeafDecay" | "Mob" | "Melt" | "Grow" | "Dispenser";
+export interface BlockChangeEntry {
+    /** 変わる位置（before は今のブロック・after は変わったあと） */
+    readonly block: Block;
+    readonly previousPermutation: import("@minecraft/server").BlockPermutation;
+    readonly newPermutation: import("@minecraft/server").BlockPermutation;
+    /** その位置の karo.regions の id */
+    readonly regionIds: string[];
+}
+export interface BlockChangeAfterEvent extends BlockChangeEntry {
+    readonly dimension: Dimension;
+    readonly cause: BlockChangeCause;
+    /** モブ（Entity）・ディスペンサーやピストン（Block）・骨粉のプレイヤー。無いこともある */
+    readonly source?: Entity | Block;
+    /** 水を含むブロックの水の層の変化 */
+    readonly isLiquidLayer: boolean;
+}
+export interface BlockChangeBeforeEvent extends BlockChangeAfterEvent, KaroCancelable {
+    /** 爆発・ピストンだけ: 1 回で変わる物全部。爆発は外した物だけを残す（ピストンは 1 つでも外すと止める） */
+    blocks?: BlockChangeEntry[];
+}
+export interface BlockChangeEventOptions {
+    causes?: BlockChangeCause[];
+    regionIds?: string[];
+}
+// ==== A ここまで ====
+
+// ==== B: 容器・ホッパー（kev-cont） ここから ====
+// karo.afterEvents / karo.beforeEvents の containerOpen・containerItemMove・hopperItemMove（docs/karo-events.md の「容器・ホッパー」）
+export interface ContainerOpenEvent {
+    readonly player: Player;
+    /** ブロックを開いたとき */
+    readonly block?: Block;
+    /** モブ（馬・トロッコ・ボート）の持ち物を開いたとき */
+    readonly entity?: Entity;
+    readonly dimension: Dimension;
+    /** ブロックかモブの typeId（"minecraft:chest"・"minecraft:crafting_table"・"minecraft:chest_minecart" など） */
+    readonly containerType: string;
+}
+export interface ContainerOpenBeforeEvent extends ContainerOpenEvent, KaroCancelable {}
+export interface ContainerOpenOptions { containerTypes?: string[] }
+export type KaroContainerSlotType = "container" | "ui" | "inventory" | "armor" | "offhand" | "cursor" | "bundle" | "drop" | "destroy" | "none";
+export interface KaroContainerSlot { readonly type: KaroContainerSlotType; readonly slot?: number }
+export interface ContainerItemMoveEvent {
+    readonly player: Player;
+    /** 動いた物（amount は動いた数） */
+    readonly itemStack: ItemStack;
+    readonly amount: number;
+    readonly from: KaroContainerSlot;
+    readonly to: KaroContainerSlot;
+    /** 開いている入れ物の typeId（開いていなければ undefined） */
+    readonly containerType?: string;
+    readonly block?: Block;
+    readonly entity?: Entity;
+    readonly dimension: Dimension;
+}
+export interface ContainerItemMoveBeforeEvent extends ContainerItemMoveEvent, KaroCancelable {}
+export interface ContainerItemMoveOptions {
+    containerTypes?: string[];
+    /** 持ち物の中だけの動き（container・ui に触れない）も出す。既定 false */
+    includePlayerInventory?: boolean;
+}
+export interface KaroHopperEnd {
+    readonly type: "block" | "entity" | "item" | "world" | "none";
+    readonly block?: Block;
+    /** トロッコ・落ちている物 */
+    readonly entity?: Entity;
+    readonly slot?: number;
+}
+export interface HopperItemMoveEvent {
+    /** ホッパー・ドロッパー・ディスペンサー */
+    readonly block: Block;
+    readonly dimension: Dimension;
+    readonly itemStack: ItemStack;
+    readonly from: KaroHopperEnd;
+    readonly to: KaroHopperEnd;
+    /** そのブロックが入っている karo.regions の id */
+    readonly regionIds: string[];
+}
+export interface HopperItemMoveBeforeEvent extends HopperItemMoveEvent, KaroCancelable {}
+/** regionIds を付けると Rust がその範囲の中のホッパーだけ見る（付けない購読が 1 つでもあると全部のホッパー） */
+export interface HopperItemMoveOptions { regionIds?: string[] }
+// ==== B ここまで ====
+
+// ==== C: 傷・飛び道具・ワープ・湧き・チャンク（kev-dmg） ここから ====
+export interface EntityDamageBeforeEvent extends KaroCancelable {
+    readonly entity: Entity;
+    /** 防具・耐性で減らした後の量（書き換え可。0 以下は取消と同じ） */
+    damage: number;
+    /** 減らす前の量（正式の entityHurt を通った量） */
+    readonly rawDamage: number;
+    readonly cause: string;
+    readonly damagingEntity?: Entity;
+    readonly damagingProjectile?: Entity;
+    /** 殴った手の物（プレイヤーの近接だけ。素手は undefined） */
+    readonly weapon?: ItemStack;
+    readonly isCritical: boolean;
+}
+export interface EntityDamageOptions { entityTypes?: string[]; causes?: string[] }
+export interface ProjectileHitBeforeEvent extends KaroCancelable {
+    readonly projectile: Entity;
+    readonly source?: Entity;
+    readonly dimension: Dimension;
+    readonly location: Vector3;
+    readonly hitVector: Vector3;
+    readonly hitEntity?: Entity;
+    readonly hitBlock?: Block;
+    readonly blockFace?: "Down" | "Up" | "North" | "South" | "West" | "East";
+}
+export type KaroWarpCause = "EnderPearl" | "ChorusFruit";
+export interface PlayerWarpEvent {
+    readonly player: Player;
+    readonly dimension: Dimension;
+    readonly fromLocation: Vector3;
+    readonly toLocation: Vector3;
+    readonly cause: KaroWarpCause;
+}
+export interface PlayerWarpBeforeEvent extends KaroCancelable {
+    readonly player: Player;
+    readonly dimension: Dimension;
+    readonly fromLocation: Vector3;
+    /** 足の位置（書き換え可） */
+    toLocation: Vector3;
+    readonly cause: KaroWarpCause;
+}
+export interface PlayerWarpOptions { causes?: KaroWarpCause[] }
+export interface PlayerPortalBeforeEvent extends KaroCancelable {
+    readonly player: Player;
+    readonly fromDimension: Dimension;
+    readonly toDimension: Dimension;
+    readonly portal: "Nether" | "End" | "EndGateway";
+}
+export type KaroSpawnCause = "Natural" | "Spawner" | "SpawnEgg" | "Born" | "Command";
+export interface EntitySpawnBeforeEvent extends KaroCancelable {
+    readonly typeId: string;
+    readonly location: Vector3;
+    readonly dimension: Dimension;
+    readonly cause: KaroSpawnCause;
+}
+export interface EntitySpawnBeforeOptions { entityTypes?: string[]; causes?: KaroSpawnCause[] }
+/** x・z はチャンク座標（ブロック座標 >> 4） */
+export interface ChunkEvent { readonly dimension: Dimension; readonly x: number; readonly z: number }
+// ==== C ここまで ====
+
+// ==== D: 文字・コマンド（kev-text） ここから ====
+/** 看板の文字（karo.beforeEvents.signChange・afterEvents.signChange） */
+export interface SignChangeEvent {
+    readonly player: Player;
+    readonly block: Block;
+    readonly dimension: Dimension;
+    readonly side: "Front" | "Back";
+    /** 書いた文字（改行は \n） */
+    readonly text: string;
+    readonly previousText: string;
+}
+export interface SignChangeBeforeEvent extends KaroCancelable {
+    readonly player: Player;
+    readonly block: Block;
+    readonly dimension: Dimension;
+    readonly side: "Front" | "Back";
+    /** 書き換えると、その文字で書く（256 バイトまで） */
+    text: string;
+    readonly previousText: string;
+}
+/** 本と羽ペン（karo.beforeEvents.bookEdit・afterEvents.bookEdit） */
+export interface BookEditEvent {
+    readonly player: Player;
+    /** 持ち物の場所 */
+    readonly slot: number;
+    /** 書いたあとの全ページ */
+    readonly pages: string[];
+    readonly previousPages: string[];
+    /** 署名して記入済みの本にした */
+    readonly isSigning: boolean;
+    readonly title?: string;
+    readonly author?: string;
+}
+export interface BookEditBeforeEvent extends KaroCancelable {
+    readonly player: Player;
+    readonly slot: number;
+    /** 書き換えると、そのページで書く（50 ページ・1 ページ 256 バイトまで） */
+    pages: string[];
+    readonly previousPages: string[];
+    readonly isSigning: boolean;
+    /** 署名の時だけ。書き換えると、その題で署名する（32 文字まで） */
+    title?: string;
+    readonly author?: string;
+}
+export type KaroCommandSourceType = "Player" | "CommandBlock" | "Function" | "Entity" | "Script" | "Server";
+/** どのコマンドでも打つ前（karo.beforeEvents.commandRun） */
+export interface CommandRunBeforeEvent extends KaroCancelable {
+    readonly sourceType: KaroCommandSourceType;
+    readonly source?: Entity;
+    readonly sourceBlock?: Block;
+    readonly dimension: Dimension;
+    /** 先頭の / なし。書き換えると、その行を打つ */
+    commandLine: string;
+}
+/** 打ったあと（karo.afterEvents.commandRun） */
+export interface CommandRunEvent {
+    readonly sourceType: KaroCommandSourceType;
+    readonly source?: Entity;
+    readonly sourceBlock?: Block;
+    readonly dimension: Dimension;
+    readonly commandLine: string;
+    readonly successCount: number;
+    /** 返事（翻訳キーと引数。RawMessage にそのまま渡せる） */
+    readonly outputs: { translate: string; with: string[]; success: boolean }[];
+}
+// ==== D ここまで ====
+
+// ==== E: 作業台・取引・寝る・落とす（kev-work） ここから ====
+// 取引: karo.beforeEvents.villagerTrade・karo.afterEvents.villagerTrade
+export interface VillagerTradeAfterEvent { readonly player: Player; readonly entity: Entity; readonly inputs: ItemStack[]; readonly result: ItemStack }
+/** result を書き換えるともらう物が変わる（undefined は cancel） */
+export interface VillagerTradeBeforeEvent extends KaroCancelable { readonly player: Player; readonly entity: Entity; readonly inputs: ItemStack[]; result: ItemStack | undefined }
+export interface KaroEnchantment { readonly type: { readonly id: string }; readonly level: number }
+export interface ItemEnchantAfterEvent {
+    readonly player: Player;
+    readonly block: Block;
+    readonly dimension: Dimension;
+    readonly itemStack?: ItemStack;
+    readonly result: ItemStack;
+    readonly enchantments: KaroEnchantment[];
+    /** 使うレベル（ラピスの数） */
+    readonly levelCost: number;
+    readonly requiredLevel: number;
+}
+export interface ItemEnchantBeforeEvent extends KaroCancelable, Omit<ItemEnchantAfterEvent, "result"> { result: ItemStack | undefined }
+export interface AnvilUseAfterEvent {
+    readonly player: Player;
+    readonly block: Block;
+    readonly dimension: Dimension;
+    readonly left: ItemStack;
+    readonly right?: ItemStack;
+    readonly result: ItemStack;
+    /** 名前付けの新しい名前 */
+    readonly name?: string;
+    readonly levelCost: number;
+}
+/** name を変えると結果の名前を付け直す（undefined・空で消す） */
+export interface AnvilUseBeforeEvent extends KaroCancelable, Omit<AnvilUseAfterEvent, "result" | "name"> { result: ItemStack | undefined; name?: string }
+export interface GrindstoneUseAfterEvent { readonly player: Player; readonly block: Block; readonly dimension: Dimension; readonly inputs: ItemStack[]; readonly result: ItemStack; readonly experience: number }
+export interface GrindstoneUseBeforeEvent extends KaroCancelable, Omit<GrindstoneUseAfterEvent, "result" | "experience"> { result: ItemStack | undefined; experience: number }
+/** experience は今は 0（karo はかまどの経験値をまだ渡していない） */
+export interface FurnaceTakeAfterEvent { readonly player: Player; readonly block: Block; readonly dimension: Dimension; readonly itemStack: ItemStack; readonly experience: number }
+export interface FurnaceTakeBeforeEvent extends KaroCancelable, FurnaceTakeAfterEvent {}
+export interface BrewCompleteAfterEvent { readonly block: Block; readonly dimension: Dimension; readonly items: ItemStack[] }
+/** after は正式の world.afterEvents.playerCraftRecipe */
+export interface PlayerCraftBeforeEvent extends KaroCancelable { readonly player: Player; readonly block?: Block; readonly dimension?: Dimension; readonly recipeId?: string; result: ItemStack | undefined }
+export interface PlayerSleepAfterEvent { readonly player: Player; readonly block: Block; readonly dimension: Dimension }
+export interface PlayerSleepBeforeEvent extends KaroCancelable, PlayerSleepAfterEvent {}
+export type PlayerWakeReason = "Morning" | "Left" | "Died" | "BedBroken";
+export interface PlayerWakeAfterEvent { readonly player: Player; readonly block: Block; readonly dimension: Dimension; readonly reason: PlayerWakeReason }
+/** cancel で持ち物に戻す */
+export interface PlayerItemDropBeforeEvent extends KaroCancelable { readonly player: Player; readonly itemStack: ItemStack; readonly slot?: number }
+// ==== E ここまで ====
+
+// ==== F: 地図（jfx） ここから ====
+export interface MapCopyAfterEvent { readonly player: Player; readonly mapId: number; readonly blockType: "crafting_table" | "cartography_table"; readonly count: number }
+/** blockedBy があればもう止まっている（"server": karo-map-copy=false・"mark": 写せない印で持ち主ではない） */
+export interface MapCopyBeforeEvent extends KaroCancelable, MapCopyAfterEvent { readonly blockedBy?: "server" | "mark" }
+export interface KaroMaps {
+    setCopyLocked(map: number | ItemStack, locked: boolean, options?: { owner?: Player | string }): boolean;
+    isCopyLocked(map: number | ItemStack): boolean;
+    getCopyOwner(map: number | ItemStack): string | undefined;
+    getMapId(itemStack: ItemStack): number | undefined;
+}
+// ==== F ここまで ====
 
 export interface KaroAfterEvents {
     readonly playerSneak: KaroSignal<PlayerSneakEvent>;
@@ -140,6 +415,7 @@ export interface KaroAfterEvents {
     readonly playerMoveVector: KaroSignal<PlayerMoveVectorEvent>;
     readonly playerBlockDig: KaroSignal<PlayerBlockDigEvent>;
     readonly tickEnd: KaroSignal<TickEndEvent>;
+    readonly itemFrameItemRemove: KaroSignal<ItemFrameItemRemoveEvent>;
     readonly fishCast: KaroSignal<FishEvent>;
     readonly fishBite: KaroSignal<FishEvent>;
     readonly fishCatch: KaroSignal<FishCatchEvent>;
@@ -150,6 +426,7 @@ export interface KaroBeforeEvents {
     readonly entityMount: KaroSignal<EntityMountBeforeEvent>;
     readonly regionEnter: KaroSignal<RegionEnterBeforeEvent, RegionOptions>;
     readonly farmlandTrample: KaroSignal<FarmlandTrampleBeforeEvent>;
+    readonly itemFrameItemRemove: KaroSignal<ItemFrameItemRemoveBeforeEvent>;
     readonly fishCatch: KaroSignal<FishCatchBeforeEvent>;
 }
 
@@ -180,6 +457,9 @@ export interface Karo {
     readonly beforeEvents: KaroBeforeEvents;
     readonly regions: KaroRegions;
     readonly nearby: KaroNearby;
+    // ==== F: 地図（jfx） ここから ====
+    readonly maps: KaroMaps;
+    // ==== F ここまで ====
     readonly inputButtons: readonly string[];
 }
 

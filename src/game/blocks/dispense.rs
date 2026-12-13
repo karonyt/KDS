@@ -113,6 +113,8 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
     let i = full[(rng.next() as usize) % full.len()];
     let st = me.items[i].clone().unwrap();
     let front = super::place::side(p, face);
+    // karo の hopperItemMove（担当 B。src/script/kevents_cont.rs）: 前の入れ物へ入れる・前へ落とす。止めたら何もしない（失敗の音）
+    let kh = crate::script::kevents_cont::hop_at(p, c.get(p));
     // 前の入れ物へ入れた（BDS は音も煙も出さない）
     let mut into = false;
     let done = if dropper && c.name(c.get(front)) == "jukebox" {
@@ -133,7 +135,16 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
         };
         match dst {
             Some(mut d) => {
-                let ok = put_into(&mut d, super::place::opposite_face(face), &st, &shared.tables);
+                let back = kh.as_ref().map(|_| d.items.clone());
+                let mut ok = put_into(&mut d, super::place::opposite_face(face), &st, &shared.tables);
+                if let (true, Some(h), Some(b)) = (ok, &kh, back) {
+                    use crate::script::kevents_cont as kc;
+                    let to = kc::at_block(shared, h.dim(), front, c.get(front), kc::slot_diff(&b, &d.items));
+                    if h.emit(shared, h.me(shared, Some(i)), to, &st, 1) {
+                        d.items = b;
+                        ok = false;
+                    }
+                }
                 let mut bw = shared.bw().lock().unwrap();
                 acc.close(&mut bw, sessions, out, d);
                 if ok {
@@ -147,6 +158,10 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
         }
     } else {
         behaviour(&c, sessions, shared, out, ents, rng, p, face, front, &st)
+    };
+    let done = match (done, &kh) {
+        (Done::Drop, Some(h)) if h.emit(shared, h.me(shared, Some(i)), crate::script::kevents_cont::at_world(), &st, 1) => Done::Fail,
+        (d, _) => d,
     };
     let dir = DIRS[face as usize];
     let (shot, fail, dropped) = (matches!(done, Done::Shot | Done::ShotQuiet), matches!(done, Done::Fail), matches!(done, Done::Drop));
@@ -371,6 +386,11 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             let Some(w) = shared.world() else { return Done::Fail };
             let mut q = Queue::default();
             let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut q, 0);
+            // karo.blockChange（Dispenser。source はディスペンサー）
+            if crate::script::kevents_blocks::on(crate::script::kevents_blocks::DISPENSER) {
+                tk.kc = crate::script::kevents_blocks::DISPENSER;
+                tk.ksrc = crate::script::kevents_blocks::blk(crate::game::dim::current(), p, c.get(p));
+            }
             let r = match n {
                 "water_bucket" | "lava_bucket" => {
                     let l = if n == "water_bucket" { Liq::Water } else { Liq::Lava };
@@ -465,7 +485,12 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             let below = [front[0], front[1] - 1, front[2]];
             let facing = if c.is_air(c.get(below)) { face } else { 1 };
             let rid = state::set(&shared.blocks, rid, &[("facing_direction", V::I(facing as i32))]);
-            super::put(c, sessions, out, front, rid);
+            let kb = crate::script::kevents_blocks::DISPENSER;
+            let dim = crate::game::dim::current();
+            if crate::script::kevents_blocks::guard(shared, dim, front, rid, kb, &|| crate::script::kevents_blocks::blk(dim, p, c.get(p)), || super::put(c, sessions, out, front, rid)).is_none() {
+                // 止められたら置けないときと同じ（煙だけ・箱は残す）
+                return Done::Nothing;
+            }
             let mut be = crate::proto::nbt::Compound::new();
             be.insert("id", crate::proto::nbt::Value::String("ShulkerBox".into()));
             be.insert("facing", crate::proto::nbt::Value::Byte(facing as i8));
@@ -530,6 +555,10 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             } else {
                 [at[0] + dir[0] * k, at[1], at[2] + dir[2] * k]
             };
+            // karo の entitySpawn（before）: 取消すると出さない（卵は減らない。script/kevents_dmg.rs）
+            if crate::script::kevents_dmg::spawn_before(def, pos, crate::game::dim::current(), "SpawnEgg") {
+                return Done::Fail;
+            }
             crate::game::mobs::summon(ents, shared, def, pos, face_yaw(face), None);
             // 出た音は、出す所（前の面の外 0.7・0.2 下）の 目の高さ上（BDS: アレイ 120.3 + 0.51）。
             // 水の中へ出た魚は鳴らない（BDS 1.26.70.3: タラ・サケ。牛は水の中でも鳴る）

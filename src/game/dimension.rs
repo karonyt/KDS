@@ -45,6 +45,11 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         let s = sessions.get_mut(&id).unwrap();
         if gateway {
             if !s.portal_wait_exit {
+                // karo の playerPortal（before）: 取消すると、一度出るまで飛ばない（script/kevents_dmg.rs）
+                if crate::script::kevents_dmg::portal_before(s, dim::END, "EndGateway") {
+                    s.portal_wait_exit = true;
+                    continue;
+                }
                 travel_gateway(sessions, shared, id, out);
             }
             continue;
@@ -58,6 +63,10 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
             continue;
         }
         if end {
+            if crate::script::kevents_dmg::portal_before(s, if d == dim::END { dim::OVERWORLD } else { dim::END }, "End") {
+                s.portal_wait_exit = true;
+                continue;
+            }
             travel_end(sessions, shared, id, out);
             continue;
         }
@@ -65,6 +74,10 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         let need = if s.game_mode == 1 { 1 } else { NETHER_WAIT };
         if s.portal_ticks >= need {
             s.portal_ticks = 0;
+            if crate::script::kevents_dmg::portal_before(s, if d == dim::NETHER { dim::OVERWORLD } else { dim::NETHER }, "Nether") {
+                s.portal_wait_exit = true;
+                continue;
+            }
             travel_nether(sessions, shared, id, out);
         }
     }

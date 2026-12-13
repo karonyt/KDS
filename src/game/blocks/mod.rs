@@ -88,6 +88,11 @@ pub struct BlockWorld {
 }
 
 impl BlockWorld {
+    /// その位置の入れ物が読み込まれている（開いている人がいる・かまどなど。中身はチャンクではなくこちらが正）
+    pub fn is_loaded_part(&self, p: [i32; 3]) -> bool {
+        self.part_of.contains_key(&p)
+    }
+
     /// その入れ物を読み込んでいる（だれかが開いている。中身はここが正）
     pub fn is_loaded(&self, p: [i32; 3]) -> bool {
         self.part_of.contains_key(&p)
@@ -323,7 +328,7 @@ fn resend_slot(sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut O
 }
 
 /// 触ってよいか（ビジター・スペクテイターは不可・届く距離）
-fn may_interact(me: &Session, p: [i32; 3]) -> bool {
+pub(crate) fn may_interact(me: &Session, p: [i32; 3]) -> bool {
     let d2: f32 = (0..3).map(|i| (p[i] as f32 + 0.5 - me.position[i]).powi(2)).sum();
     me.permission != crate::config::Permission::Visitor && me.game_mode != 6 && d2 <= 14.0 * 14.0 && (me.game_mode == 1 || me.health > 0.0)
 }
@@ -476,7 +481,14 @@ fn use_on<'s>(
             resend_slot(sessions, shared, out, id, slot);
             return;
         }
+        // karo の containerOpen（担当 B。src/script/kevents_cont.rs）: 止めたら開かない
+        let Some(kwas) = crate::script::kevents_cont::block_open_before(c, bw, sessions, id, pos, clicked) else {
+            revert(c, out, id, &[other]);
+            resend_slot(sessions, shared, out, id, slot);
+            return;
+        };
         if activate(c, bw.as_mut().unwrap(), sessions, id, pos, clicked, out) {
+            crate::script::kevents_cont::block_open_after(c, sessions, id, pos, clicked, kwas);
             // 置こうとしていた予測を取り消す
             revert(c, out, id, &[other]);
             resend_slot(sessions, shared, out, id, slot);
@@ -844,16 +856,54 @@ fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session
 
 // ---- 入れ物 ----
 
-/// チェストの組の相手（ブロックエンティティの pairx/pairz と、相手からも組になっているか）
+/// チェストの組の相手（ブロックエンティティの pairx/pairz）
 fn chest_pair(c: &Ctx, p: [i32; 3], rid: u32) -> Option<[i32; 3]> {
     let s = c.shared;
-    let be = c.w.block_entity(p, &s.blocks, s.fallback_block)?;
-    let q = [be.int("pairx")? as i32, p[1], be.int("pairz")? as i32];
-    if (q[0] - p[0]).abs() + (q[2] - p[2]).abs() != 1 || c.name(c.get(q)) != c.name(rid) {
-        return None;
+    let name = c.name(rid);
+    pair_partner(p, |q| c.name(c.get(q)) == name, |q| c.w.block_entity(q, &s.blocks, s.fallback_block))
+}
+
+/// ラージチェストの相手を、BDS と同じ決まりで探す。
+/// - BDS の保存では、組の片方（pairlead:1）だけが pairx/pairz を持ち、もう片方は何も持たない（forceunpair:1 だけのことも）ことが多い。
+///   BDS は読み込んだあと pairx/pairz を持つ側から組にし直し、両方に pairx/pairz を付けてクライアントへ送る（12/13 Earth の
+///   (7879〜7880, 71〜75, -3140〜-3135) のチェストの壁を BDS 1.26.70 で読み込んで確かめた）。クライアントも同じく組にする。
+///   前の KDS は「お互いに向いているときだけ」組にしていたので、片方だけ向いている組を 1 つずつのチェスト（27）として開き、
+///   ラージチェスト（54）と思っているクライアントの取る・置く要求が番号の違いで断られていた（12/13 Earth「チェストから取れない」）。
+/// - 決まり: 自分が向いている相手（隣・同じブロック）が、ほかのチェストを向いていなければ組。自分が誰も向いていなければ、
+///   隣で自分を向いているチェスト（同じブロック）と組（2 つあれば pairlead:1 の方、それでも決まらなければ組にしない）。
+/// same: その位置が同じ種類のチェストか。be_at: その位置のブロックエンティティ
+pub(crate) fn pair_partner(p: [i32; 3], same: impl Fn([i32; 3]) -> bool, be_at: impl Fn([i32; 3]) -> Option<Compound>) -> Option<[i32; 3]> {
+    let points = |be: &Compound| -> Option<[i32; 3]> { Some([be.int("pairx")? as i32, p[1], be.int("pairz")? as i32]) };
+    let adjacent = |q: [i32; 3]| (q[0] - p[0]).abs() + (q[2] - p[2]).abs() == 1;
+    let be = be_at(p)?;
+    if let Some(q) = points(&be) {
+        if !adjacent(q) || !same(q) {
+            return None;
+        }
+        // 相手がほかのチェストを向いていれば組にしない（向いていない・自分を向いているなら組）
+        return match be_at(q).as_ref().and_then(points) {
+            Some(r) if r != p => None,
+            _ => Some(q),
+        };
     }
-    let qb = c.w.block_entity(q, &s.blocks, s.fallback_block)?;
-    (qb.int("pairx") == Some(p[0] as i64) && qb.int("pairz") == Some(p[2] as i64)).then_some(q)
+    let mut found: Vec<([i32; 3], bool)> = vec![];
+    for q in [[p[0] + 1, p[1], p[2]], [p[0] - 1, p[1], p[2]], [p[0], p[1], p[2] + 1], [p[0], p[1], p[2] - 1]] {
+        if !same(q) {
+            continue;
+        }
+        if let Some(qb) = be_at(q) {
+            if points(&qb) == Some(p) {
+                found.push((q, qb.int("pairlead").unwrap_or(0) != 0));
+            }
+        }
+    }
+    match found.as_slice() {
+        [(q, _)] => Some(*q),
+        [..] => {
+            let leads: Vec<_> = found.iter().filter(|f| f.1).collect();
+            (leads.len() == 1).then(|| leads[0].0)
+        }
+    }
 }
 
 /// ラージチェストの並び（向きの右側にある方が先＝dragonfly の pair と同じ）
@@ -1352,9 +1402,22 @@ fn self_drop(c: &Ctx, rid: u32, detached: bool) -> Option<Stack> {
 }
 
 
+thread_local! {
+    /// いまプレイヤーが壊しているブロックの、壊した人とシルクタッチか（broken の間だけ。巣のミツバチ: removed_be）
+    static BREAKER: std::cell::Cell<Option<(ConnId, bool)>> = const { std::cell::Cell::new(None) };
+}
+
 /// ブロックを壊した（もう空気にしてある）あとの後始末。drops はプレイヤーの手で出るドロップ（変えてよい）。
+/// by = 壊した人と、シルクタッチの道具か（巣の中のミツバチをアイテムに入れるか・外に出して怒らせるか）。
 #[allow(clippy::too_many_arguments)]
-pub fn broken(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, p: [i32; 3], old: u32, survival: bool, drops: &mut Vec<Stack>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+pub fn broken(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, p: [i32; 3], old: u32, survival: bool, by: Option<(ConnId, bool)>, drops: &mut Vec<Stack>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+    BREAKER.with(|b| b.set(by));
+    broken_inner(sessions, shared, p, old, survival, drops, out, ents, rng);
+    BREAKER.with(|b| b.set(None));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn broken_inner(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, p: [i32; 3], old: u32, survival: bool, drops: &mut Vec<Stack>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
     let Some(c) = Ctx::new(shared) else { return };
     let mut bw = shared.bw().lock().unwrap();
     // サバイバルで壊したのに表にドロップが無いもの（ボタン・壁の看板など）
@@ -1454,6 +1517,29 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
                 }
             }
         }
+        "Beehive" => {
+            // BDS 1.26.70.3: シルクタッチで壊すと巣のアイテムの tag に {Occupants:[…]}（ハチごと持ち運べる）。
+            // ほかの壊れ方（シルクタッチなし・爆発・ピストン・コマンド）ではハチが外に出る。プレイヤーが壊したならその人に怒る
+            // （BDS は怒った音 mob.warning も鳴らす。KDS は前から鳴らしていない）
+            let (by, silk) = match BREAKER.with(|b| b.get()) {
+                Some((id, silk)) => (Some(id), silk),
+                None => (None, false),
+            };
+            if let Some(occ) = be.get("Occupants").filter(|v| matches!(v, Value::List(_, l) if !l.is_empty())) {
+                let mut kept = false;
+                if silk {
+                    if let Some(d) = drops.iter_mut().find(|d| matches!(s.tables.name(d.id), "minecraft:beehive" | "minecraft:bee_nest")) {
+                        let mut tag = d.nbt.clone().unwrap_or_default();
+                        tag.insert("Occupants", occ.clone());
+                        d.nbt = Some(tag);
+                        kept = true;
+                    }
+                }
+                if !kept {
+                    crate::game::mobs::hive::release_all(&mut ents.mobs, s, p, &be, by, rng);
+                }
+            }
+        }
         "Bed" => {
             let color = be.int("color").unwrap_or(0) as u32;
             for d in drops.iter_mut() {
@@ -1508,18 +1594,17 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
                 ents.spawn_item(s, sessions, out, it, pos, v, 10);
             }
             // ラージチェストの組を解く
+            // 自分を向いている隣のチェストから pairx/pairz を外す（BDS の保存は片側だけ向いていることが多いので、自分が向いていなくても見る）
             if x == "Chest" {
-                if let (Some(px), Some(pz)) = (be.int("pairx"), be.int("pairz")) {
-                    let q = [px as i32, p[1], pz as i32];
-                    let paired_back = c.w.block_entity(q, &s.blocks, s.fallback_block).is_some_and(|qb| qb.int("pairx") == Some(p[0] as i64) && qb.int("pairz") == Some(p[2] as i64));
-                    if paired_back {
-                        force_close_at(c, bw, sessions, q, out);
-                        if let Some(mut qb) = c.w.block_entity(q, &s.blocks, s.fallback_block) {
-                            qb.0.retain(|(k, _)| k != "pairx" && k != "pairz" && k != "pairlead");
-                            c.w.set_block_entity(q, Some(qb.clone()), &s.blocks, s.fallback_block);
-                            out.broadcast(sessions, &block_actor_data(q, &with_pos(&qb, q)), None);
-                        }
+                for q in [[p[0] + 1, p[1], p[2]], [p[0] - 1, p[1], p[2]], [p[0], p[1], p[2] + 1], [p[0], p[1], p[2] - 1]] {
+                    let Some(mut qb) = c.w.block_entity(q, &s.blocks, s.fallback_block) else { continue };
+                    if qb.int("pairx") != Some(p[0] as i64) || qb.int("pairz") != Some(p[2] as i64) {
+                        continue;
                     }
+                    force_close_at(c, bw, sessions, q, out);
+                    qb.0.retain(|(k, _)| k != "pairx" && k != "pairz" && k != "pairlead");
+                    c.w.set_block_entity(q, Some(qb.clone()), &s.blocks, s.fallback_block);
+                    out.broadcast(sessions, &block_actor_data(q, &with_pos(&qb, q)), None);
                 }
             }
         }
@@ -1797,6 +1882,11 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, now: u64, 
             }
             if done {
                 out.broadcast(sessions, &sound("potion.brewed", key, -1), None);
+                // karo.afterEvents.brewComplete（できた瓶）
+                if crate::script::kevents::wants(crate::script::kevents::K::W_BREW) {
+                    let made: Vec<Stack> = changed.iter().filter(|&&i| (1..4).contains(&i)).filter_map(|&i| l.items[i].clone()).collect();
+                    crate::script::kevents_work::brewed(shared, crate::game::dim::current(), key, c.get(key), &made);
+                }
             }
         }
     }
@@ -1958,6 +2048,14 @@ pub fn frame_punch(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id:
     let creative = me.game_mode == 1;
     let mut be = frame_be(&c, p, rid);
     let Some(item) = frame_item(&be, shared) else { return false };
+    // karo.beforeEvents.itemFrameItemRemove: 止めたら物を残す（叩いたあとの「壊す」も 6 tick は額縁を残すよう印を付ける）
+    if crate::script::kevents::frame_take_before(me, shared, p, rid, &item) {
+        resend_frame(shared, p, out, id);
+        if let Some(me) = sessions.get_mut(&id) {
+            me.body.frame_pop = Some((p, me.body.age));
+        }
+        return true;
+    }
     if !creative && rng.f32() <= float_of(&be, "ItemDropChance", 1.0) {
         let v = [(rng.f32() - 0.5) * 0.1, 0.1, (rng.f32() - 0.5) * 0.1];
         ents.spawn_item(shared, sessions, out, item.clone(), [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], v, 10);
@@ -1968,6 +2066,7 @@ pub fn frame_punch(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id:
     frame_write(&c, sessions, out, p, rid, be);
     if let Some(me) = sessions.get_mut(&id) {
         me.body.frame_pop = Some((p, me.body.age));
+        crate::script::kevents::frame_take_after(me, shared, p, rid, &item);
     }
     if debug() {
         eprintln!("額縁: {:?} の {} を落とした（クリエイティブ {creative}）", p, shared.tables.name(item.id));
@@ -1994,5 +2093,92 @@ impl rail::Access for RailCtx<'_, '_> {
     }
     fn blocks(&self) -> &crate::data::Blocks {
         &self.0.shared.blocks
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::pair_partner;
+    use crate::proto::nbt::{Compound, Value};
+    use std::collections::HashMap;
+
+    fn be(pair: Option<([i32; 3], bool)>, force_unpair: bool) -> Compound {
+        let mut b = Compound::new();
+        b.insert("id", Value::String("Chest".into()));
+        if let Some((q, lead)) = pair {
+            b.insert("pairx", Value::Int(q[0]));
+            b.insert("pairz", Value::Int(q[2]));
+            b.insert("pairlead", Value::Byte(lead as i8));
+        }
+        if force_unpair {
+            b.insert("forceunpair", Value::Byte(1));
+        }
+        b
+    }
+
+    fn run(w: &HashMap<[i32; 3], Compound>, p: [i32; 3]) -> Option<[i32; 3]> {
+        pair_partner(p, |q| w.contains_key(&q), |q| w.get(&q).cloned())
+    }
+
+    #[test]
+    fn mutual_pair() {
+        let (a, b) = ([0, 0, 0], [1, 0, 0]);
+        let w = HashMap::from([(a, be(Some((b, true)), false)), (b, be(Some((a, false)), false))]);
+        assert_eq!(run(&w, a), Some(b));
+        assert_eq!(run(&w, b), Some(a));
+    }
+
+    /// 12/13 Earth (7879/7880, 75, -3138): 向いているのは pairlead:1 の側だけ・相手は forceunpair:1 だけ。BDS は組にする
+    #[test]
+    fn one_sided_pair_from_bds() {
+        let (lead, other) = ([7879, 75, -3138], [7880, 75, -3138]);
+        let w = HashMap::from([(lead, be(Some((other, true)), false)), (other, be(None, true))]);
+        assert_eq!(run(&w, lead), Some(other));
+        assert_eq!(run(&w, other), Some(lead));
+    }
+
+    /// 壁のように並んだチェスト: x で組・z で組が隣り合っても、向いている相手どうしだけを組にする
+    #[test]
+    fn wall_of_chests() {
+        let mut w = HashMap::new();
+        // z = 0: 0↔1（0 だけ向く）、z = 1: 1→0（1 だけ向く）、z = 2: 組なし 2 つ
+        w.insert([0, 0, 0], be(Some(([1, 0, 0], true)), false));
+        w.insert([1, 0, 0], be(None, true));
+        w.insert([0, 0, 1], be(None, true));
+        w.insert([1, 0, 1], be(Some(([0, 0, 1], true)), false));
+        w.insert([0, 0, 2], be(None, false));
+        w.insert([1, 0, 2], be(None, false));
+        assert_eq!(run(&w, [1, 0, 0]), Some([0, 0, 0]));
+        assert_eq!(run(&w, [0, 0, 1]), Some([1, 0, 1]));
+        assert_eq!(run(&w, [0, 0, 2]), None);
+        assert_eq!(run(&w, [1, 0, 2]), None);
+    }
+
+    /// 相手がほかのチェストを向いていれば組にしない
+    #[test]
+    fn partner_points_elsewhere() {
+        let mut w = HashMap::new();
+        w.insert([0, 0, 0], be(Some(([1, 0, 0], true)), false));
+        w.insert([1, 0, 0], be(Some(([2, 0, 0], true)), false));
+        w.insert([2, 0, 0], be(None, false));
+        assert_eq!(run(&w, [0, 0, 0]), None);
+        assert_eq!(run(&w, [1, 0, 0]), Some([2, 0, 0]));
+        assert_eq!(run(&w, [2, 0, 0]), Some([1, 0, 0]));
+    }
+
+    /// 誰も向いていない所で 2 つから向かれたら pairlead:1 の方。決まらなければ組にしない。隣でない・違うブロックは組にしない
+    #[test]
+    fn ambiguous_and_invalid() {
+        let mut w = HashMap::new();
+        w.insert([1, 0, 0], be(None, false));
+        w.insert([0, 0, 0], be(Some(([1, 0, 0], true)), false));
+        w.insert([2, 0, 0], be(Some(([1, 0, 0], false)), false));
+        assert_eq!(run(&w, [1, 0, 0]), Some([0, 0, 0]));
+        w.insert([2, 0, 0], be(Some(([1, 0, 0], true)), false));
+        assert_eq!(run(&w, [1, 0, 0]), None);
+        let w = HashMap::from([([0, 0, 0], be(Some(([2, 0, 0], true)), false)), ([2, 0, 0], be(None, false))]);
+        assert_eq!(run(&w, [0, 0, 0]), None);
+        let w = HashMap::from([([0, 0, 0], be(Some(([1, 0, 0], true)), false))]);
+        assert_eq!(run(&w, [0, 0, 0]), None);
     }
 }

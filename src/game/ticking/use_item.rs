@@ -38,7 +38,13 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     let tick = me.tick;
     // 使った人の足元（BDS はバケツですくう音をここから鳴らす）
     let feet = [me.position[0], me.position[1] - 1.62, me.position[2]];
+    // 骨粉で育つのは karo.blockChange の Grow（source はプレイヤー）。ほかはプレイヤーが置く・壊すなので出さない
+    let ksrc = (item == "bone_meal" && crate::script::kevents_blocks::on(crate::script::kevents_blocks::GROW)).then(|| crate::script::events::pdesc(me));
     let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut q, tick);
+    if let Some(j) = ksrc {
+        tk.kc = crate::script::kevents_blocks::GROW;
+        tk.ksrc = j;
+    }
     let mut new_item: Option<&str> = None;
     let mut in_cauldron = None;
     let used = match item {

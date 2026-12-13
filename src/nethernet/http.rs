@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// 同時に開いておける TCP（全体・1 つの IP）。それ以上はすぐ閉じる（ゆっくり送る荒らしでスレッドを使い切らせない）
+/// ほかの karo への口（GET /karo/map/<番号>、合言葉は X-Karo-Token）。game/maps.rs の peer_serve を main が入れる
+pub static PEER_MAP: std::sync::OnceLock<fn(i64, Option<&str>) -> Option<Vec<u8>>> = std::sync::OnceLock::new();
+
 const MAX_OPEN: usize = 512;
 const MAX_OPEN_PER_IP: usize = 32;
 /// 1 行・見出し全部の長さ、見出しの数、1 つの要求にかけてよい時間
@@ -250,6 +253,7 @@ fn handle<F: Fn(OfferRequest) -> bool>(mut s: TcpStream, peer: IpAddr, status: &
     let mut headers = 0;
     // 数えるときの本人の IP（中継から来たら、中継が書いた IP）
     let mut client = peer;
+    let mut token: Option<String> = None;
     loop {
         let mut h = String::new();
         if read_line_limited(&mut r, &mut h, start)? == 0 || h == "\r\n" || h == "\n" {
@@ -260,7 +264,9 @@ fn handle<F: Fn(OfferRequest) -> bool>(mut s: TcpStream, peer: IpAddr, status: &
             return respond(&mut s, 400, "text/plain", b"too many headers");
         }
         if let Some((k, v)) = h.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
+            if k.trim().eq_ignore_ascii_case("x-karo-token") {
+                token = Some(v.trim().to_string());
+            } else if k.trim().eq_ignore_ascii_case("content-length") {
                 len = v.trim().parse().unwrap_or(0);
             } else if is_proxy(peer) && (k.trim().eq_ignore_ascii_case("x-real-ip") || k.trim().eq_ignore_ascii_case("x-forwarded-for")) {
                 // 中継が書いた本人の IP（X-Forwarded-For は「本人, 中継1, …」なので先頭）
@@ -312,6 +318,16 @@ fn handle<F: Fn(OfferRequest) -> bool>(mut s: TcpStream, peer: IpAddr, status: &
                 Ok(Ok(answer)) => respond(&mut s, 200, "application/sdp", answer.as_bytes()),
                 Ok(Err(code)) => respond(&mut s, 500, "text/plain", code.as_bytes()),
                 Err(_) => respond(&mut s, 502, "text/plain", b"Timed out waiting for answer"),
+            }
+        }
+        ("GET", p) if p.starts_with("/karo/map/") => {
+            let id = p["/karo/map/".len()..].parse::<i64>().ok();
+            match (id, PEER_MAP.get()) {
+                (Some(id), Some(f)) => match f(id, token.as_deref()) {
+                    Some(b) => respond(&mut s, 200, "application/octet-stream", &b),
+                    None => respond(&mut s, 404, "text/plain", b"not found"),
+                },
+                _ => respond(&mut s, 404, "text/plain", b"not found"),
             }
         }
         _ => respond(&mut s, 404, "text/plain", b"not found"),

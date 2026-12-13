@@ -18,6 +18,31 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
     o.set("k_region_at", Function::new(ctx.clone(), |d: i32, x: f64, y: f64, z: f64| kv::region_at(d, [x, y, z]))?)?;
     o.set("k_near_set", Function::new(ctx.clone(), |id: String, j: String| kv::near_set(&id, &j).err().unwrap_or_default())?)?;
     o.set("k_near_del", Function::new(ctx.clone(), |id: String| kv::near_del(&id))?)?;
+    // ==== F: 地図（jfx） ここから ====
+    // karo.maps（写せない印。game/maps.rs の F の節）。地図の番号は数（i64 を f64 で。地図の番号は 2^53 より小さい）
+    o.set(
+        "k_map_set",
+        Function::new(ctx.clone(), |id: f64, on: bool, owner: Option<String>| with_w(|w| crate::game::maps::copy_lock_set(w.shared, id as i64, on, owner)).unwrap_or(false))?,
+    )?;
+    o.set(
+        "k_map_get",
+        Function::new(ctx.clone(), |id: f64| -> Option<Vec<Option<String>>> {
+            let (on, owner) = with_w(|w| crate::game::maps::copy_lock_get(w.shared, id as i64)).flatten()?;
+            Some(vec![on.then(|| "1".to_string()), owner])
+        })?,
+    )?;
+    o.set(
+        "k_map_item",
+        Function::new(ctx.clone(), |json: String| -> Option<f64> {
+            let j = serde_json::from_str::<serde_json::Value>(&json).ok()?;
+            with_w(|w| crate::game::maps::item_map_id(&w.shared.tables, &super::inventory::item_from_json_pub(w, &j)?).map(|v| v as f64)).flatten()
+        })?,
+    )?;
+    // ==== F ここまで ====
+    // B（容器・ホッパー。src/script/kevents_cont.rs）: hopperItemMove の regionIds・containerItemMove の includePlayerInventory
+    o.set("k_cont_opts", Function::new(ctx.clone(), |j: String| super::super::kevents_cont::set_opts(&j))?)?;
+    // A: blockChange の options（causes・regionIds）の和
+    o.set("kb_opts", Function::new(ctx.clone(), |j: String| super::super::kevents_blocks::set_opts(&j))?)?;
     Ok(())
 }
 
@@ -26,7 +51,7 @@ pub(crate) fn item(t: &crate::game::items::Tables, s: &crate::game::items::Stack
     super::inventory::item_json_t(t, s)
 }
 
-/// JS から返った持ち物（ItemStack._to() の形）→ Stack
+/// JS から返った持ち物（ItemStack._to() の形）→ Stack。kevents_work（before で書き換えた結果）も使う
 pub(crate) fn item_from(t: &crate::game::items::Tables, j: &serde_json::Value) -> Option<crate::game::items::Stack> {
     super::inventory::item_from_json_t(t, j)
 }

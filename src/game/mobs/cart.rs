@@ -549,7 +549,8 @@ fn container_put(shared: &Shared, p: [i32; 3], mut be: crate::proto::nbt::Compou
 }
 
 /// ホッパー付きトロッコ: 上の入れ物 → 上に落ちている物 → 下のホッパーへ。
-fn hopper_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rid: u64) {
+/// ホッパー付きトロッコと、行動パックの item_hopper を持つモブ（custom_ai.rs の world_tick から。中身の大きさは inventory の大きさ）
+pub(super) fn hopper_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rid: u64) {
     // 開いている人がいる間は触らない（画面の中身と食い違わないように）
     if sessions.values().any(|s| s.entity_inv.is_some_and(|e| e.0 == rid)) {
         return;
@@ -557,8 +558,9 @@ fn hopper_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &Ha
     let Some(x) = m.list.get_mut(&rid) else { return };
     let _dim = crate::game::dim::enter(x.dim);
     let t = &shared.tables;
-    let inv = x.inv.get_or_insert_with(|| vec![None; 5]);
-    inv.resize(5, None);
+    let size = if x.def().id == "minecraft:hopper_minecart" { 5 } else { super::ride::inventory_size(x).unwrap_or(5).max(1) };
+    let inv = x.inv.get_or_insert_with(|| vec![None; size]);
+    inv.resize(size, None);
     let b = [x.pos[0].floor() as i32, (x.pos[1] + 0.0625).floor() as i32, x.pos[2].floor() as i32];
     let mut did = false;
     // 1) 上の入れ物から 1 個

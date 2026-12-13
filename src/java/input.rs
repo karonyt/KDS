@@ -264,7 +264,8 @@ pub(crate) fn dig_start(s: &mut Session, shared: &Shared, pos: [i32; 3], face: u
         blocks::stop(s);
         return Some(pos);
     }
-    s.body.breaking = Some((pos, s.tick, t.ceil() as u64));
+    // 壊れないブロック（硬さ −1。t が無限）は数えない
+    s.body.breaking = t.is_finite().then_some((pos, s.tick, t.ceil() as u64));
     s.events.push(Event::Crack(pos, true));
     None
 }

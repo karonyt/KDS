@@ -144,7 +144,6 @@ pub(crate) fn tick(w: &mut W) {
     use crate::script::events::{after, before, wants};
     super::blockcomp::tick(w);
     trip_wire(w);
-    pk_flush(w);
     // 前の tick に時間切れで止めた JS があれば watchdogTerminate（止めるのは JS の実行だけで、サーバーは止めない）
     if WATCHDOG.swap(false, std::sync::atomic::Ordering::Relaxed) {
         let b = bit("SystemBeforeEvents.watchdogTerminate");
@@ -1060,6 +1059,7 @@ pub(crate) const PACKET_IDS: &[(u32, &str)] = &[
     (86, "PlaySoundPacket"),
     (87, "StopSoundPacket"),
     (88, "SetTitlePacket"),
+    (89, "AddBehaviorTreePacket"),
     (90, "StructureBlockUpdatePacket"),
     (91, "ShowStoreOfferPacket"),
     (92, "PurchaseReceiptPacket"),
@@ -1137,6 +1137,7 @@ pub(crate) const PACKET_IDS: &[(u32, &str)] = &[
     (172, "UpdateSubChunkBlocksPacket"),
     (174, "SubChunkPacket"),
     (175, "SubChunkRequestPacket"),
+    (176, "PlayerStartItemCooldownPacket"),
     (177, "ScriptMessagePacket"),
     (178, "CodeBuilderSourcePacket"),
     (179, "TickingAreasLoadStatusPacket"),
@@ -1203,6 +1204,27 @@ pub(crate) const PACKET_IDS: &[(u32, &str)] = &[
     (345, "ClientboundAttributeLayerSyncPacket"),
     (346, "ServerStoreInfoPacket"),
     (347, "ServerPresenceInfoPacket"),
+    // 348〜367 は 1.26.70 の d.ts の PacketId にあるもの（番号は gophertunnel 1.26.70 の packet pool で確かめた。12/13）
+    (348, "ClientboundUpdateSoundDataPacket"),
+    (349, "SendPartyDestinationCookiePacket"),
+    (350, "PartyDestinationCookieResponsePacket"),
+    (351, "SetPlayerFurnaceOptionsPacket"),
+    (352, "RecordStartedPacket"),
+    (353, "ClientboundMatchmakingStatePacket"),
+    (354, "ServerboundStonecutterSetRecipePacket"),
+    (355, "ClientboundStonecutterSetRecipePacket"),
+    (356, "ServerboundMatchmakingCancelPacket"),
+    (357, "SetPassengerOfBlockPacket"),
+    (358, "ServerboundCursorItemDragPacket"),
+    (359, "ClientboundPlayAudioContentPacket"),
+    (360, "ServerboundRegisterAudioContentPacket"),
+    (361, "ChatPacket"),
+    (362, "ServerboundRequestOnlineMusicPlaybackPacket"),
+    (363, "ClientboundOnlineMusicPlaybackResponsePacket"),
+    (364, "PlayerToggleArmorVisibilityRequestPacket"),
+    (365, "ClientboundMusicPlaybackFailurePacket"),
+    (366, "VirtualContainerOpenPacket"),
+    (367, "VirtualContainerClosePacket"),
 ];
 
 pub(crate) fn pk_name(id: u32) -> &'static str {
@@ -1217,40 +1239,6 @@ pub(crate) fn pk_id(name: &str) -> Option<u32> {
 pub(crate) static PK_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 見張る番号（512 未満のビット）。monitoredPacketIds が無ければ全部
 static PK_OUT_IDS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-/// 送ったもの（宛先・番号・大きさ）。1 tick に 512 件まで
-static PK_SENT: std::sync::Mutex<Vec<(PkTo, u32, u32)>> = std::sync::Mutex::new(Vec::new());
-
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum PkTo {
-    Conn(u64),
-    Rid(u64),
-}
-
-/// Session::queue・Outbox::push から（p は見出しから始まるパケット 1 つ）
-#[inline]
-pub(crate) fn pk_sent(to: PkTo, p: &[u8]) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !PK_OUT.load(Relaxed) {
-        return;
-    }
-    // 見出しは varuint32 で、下 10 ビットが番号
-    let mut v = 0u32;
-    for (i, b) in p.iter().take(5).enumerate() {
-        v |= ((b & 0x7f) as u32) << (7 * i);
-        if b & 0x80 == 0 {
-            break;
-        }
-    }
-    let id = v & 0x3ff;
-    if id >= 512 || PK_OUT_IDS[(id / 64) as usize].load(Relaxed) & (1 << (id % 64)) == 0 {
-        return;
-    }
-    let mut g = PK_SENT.lock().unwrap();
-    if g.len() < 512 {
-        g.push((to, id, p.len() as u32));
-    }
-}
-
 /// packetSend.subscribe から。names が空なら全部
 pub(crate) fn pk_watch(names: &[String]) -> Vec<String> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1272,33 +1260,114 @@ pub(crate) fn pk_watch(names: &[String]) -> Vec<String> {
     bad
 }
 
-/// その tick に送ったものを packetSend へ（読むだけ。止められない）。同じ番号・大きさで宛先だけ違うものは 1 件にまとめる
-fn pk_flush(w: &mut W) {
-    use crate::script::events::{after, wants};
-    if !PK_OUT.load(std::sync::atomic::Ordering::Relaxed) {
+/// まとめ（batch::append の並び）を 1 つずつ: f(始まり, 終わり, 中身の始まり, 番号)
+fn pk_walk(body: &[u8], mut f: impl FnMut(usize, usize, usize, u32)) {
+    let mut i = 0;
+    while i < body.len() {
+        let st = i;
+        let mut n = 0usize;
+        let mut sh = 0;
+        loop {
+            let Some(&x) = body.get(i) else { return };
+            i += 1;
+            n |= ((x & 0x7f) as usize) << sh;
+            if x & 0x80 == 0 {
+                break;
+            }
+            sh += 7;
+            if sh > 28 {
+                return;
+            }
+        }
+        let p0 = i;
+        if p0 + n > body.len() {
+            return;
+        }
+        let mut v = 0u32;
+        for (k, b) in body[p0..p0 + n].iter().take(5).enumerate() {
+            v |= ((b & 0x7f) as u32) << (7 * k);
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        f(st, p0 + n, p0, v & 0x3ff);
+        i = p0 + n;
+    }
+}
+
+/// 送る直前の packetSend（main.rs が送る列を縮める前に script::packet_send から）。
+/// BDS と同じく送る前に呼び、cancel されたものは送らない。同じ中身を複数の人へ送るもの（配るもの）は 1 件にまとめて
+/// recipients に宛先を並べる（cancel はその全員の分を捨てる）。1 tick に 512 件まで（あふれた分は呼ばずに送る）
+pub(crate) fn pk_filter(w: &mut W) {
+    use crate::script::events::{before, cancelled, pdesc, wants};
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::Ordering::Relaxed;
+    if !PK_OUT.load(Relaxed) {
         return;
     }
-    let sent = std::mem::take(&mut *PK_SENT.lock().unwrap());
     let b = bit("NetworkBeforeEvents.packetSend");
-    if sent.is_empty() || !wants(b) {
+    if !wants(b) {
         return;
     }
-    let mut groups: Vec<(u32, u32, Vec<J>)> = vec![];
-    for (to, id, size) in sent {
-        let who = match to {
-            PkTo::Conn(c) => w.sessions.get(&c).map(crate::script::events::pdesc).unwrap_or_else(|| crate::script::events::conn_desc(c)),
-            PkTo::Rid(r) => match w.sessions.values().find(|s| s.runtime_id == r) {
-                Some(s) => crate::script::events::pdesc(s),
-                None => continue,
-            },
-        };
-        match groups.iter_mut().find(|g| g.0 == id && g.1 == size) {
-            Some(g) => g.2.push(who),
-            None => groups.push((id, size, vec![who])),
+    struct G {
+        id: u32,
+        h: u64,
+        size: usize,
+        at: Vec<(ConnId, usize, usize)>,
+    }
+    // 1) 集める（番号・中身・長さが同じものを 1 件に）
+    let mut gs: Vec<G> = vec![];
+    let mut descs: HashMap<ConnId, serde_json::Value> = HashMap::new();
+    for (&c, s) in w.sessions.iter() {
+        if c >= super::sim1::SIM_BASE || s.state != crate::game::session::State::InGame || s.out.is_empty() {
+            continue;
+        }
+        let mut any = false;
+        pk_walk(&s.out, |st, en, p0, id| {
+            if id >= 512 || PK_OUT_IDS[(id / 64) as usize].load(Relaxed) & (1 << (id % 64)) == 0 {
+                return;
+            }
+            let mut hs = std::collections::hash_map::DefaultHasher::new();
+            s.out[p0..en].hash(&mut hs);
+            let (h, size) = (hs.finish(), en - p0);
+            match gs.iter().position(|g| g.id == id && g.h == h && g.size == size) {
+                Some(i) => gs[i].at.push((c, st, en)),
+                None if gs.len() < 512 => gs.push(G { id, h, size, at: vec![(c, st, en)] }),
+                None => return,
+            }
+            any = true;
+        });
+        if any {
+            descs.insert(c, pdesc(s));
         }
     }
-    for (id, size, to) in groups {
-        after(b, json!({ "pid": pk_name(id), "size": size, "to": to }));
+    if gs.is_empty() {
+        return;
+    }
+    // 2) before を呼ぶ（JS 側は読むだけで動かす）
+    let mut cut: HashMap<ConnId, Vec<(usize, usize)>> = HashMap::new();
+    for g in &gs {
+        let to: Vec<serde_json::Value> = g.at.iter().filter_map(|(c, ..)| descs.get(c).cloned()).collect();
+        if cancelled(&before(b, json!({ "pid": pk_name(g.id), "size": g.size, "to": to }))) {
+            for &(c, st, en) in &g.at {
+                cut.entry(c).or_default().push((st, en));
+            }
+        }
+    }
+    // 3) cancel されたものを抜く（JS が呼ばれている間に足したものは後ろにあるので、位置は変わらない）
+    for (c, mut rs) in cut {
+        let Some(s) = w.sessions.get_mut(&c) else { continue };
+        rs.sort_unstable();
+        let mut o = Vec::with_capacity(s.out.len());
+        let mut i = 0;
+        for (st, en) in rs {
+            if st >= i && en <= s.out.len() {
+                o.extend_from_slice(&s.out[i..st]);
+                i = en;
+            }
+        }
+        o.extend_from_slice(&s.out[i..]);
+        s.out = o;
     }
 }
 
@@ -1408,3 +1477,25 @@ fn bedrock_feature(k: &str) -> String {
 /// 独自の次元として登録された名前（DimensionRegistry.registerCustomDimension。登録の順・全パックぶん）。
 /// 受け持ち 2 の次元の中身（番号 1000〜）はここを読んで作る
 pub(crate) static CUSTOM_DIMS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+mod pk_walk_tests {
+    use super::*;
+
+    /// まとめの中のパケットを、長さの印ごとの範囲と番号で 1 つずつ拾う（packetSend の cancel で抜く範囲）
+    #[test]
+    fn walks_batch() {
+        let mut body = vec![];
+        crate::proto::batch::append(&mut body, &crate::proto::packets_cmd::play_sound("a", [0.0; 3], 1.0, 1.0));
+        crate::proto::batch::append(&mut body, &crate::proto::packets_cmd::update_sound_data(1, 0, 0.0, 0.0));
+        let mut got = vec![];
+        pk_walk(&body, |st, en, p0, id| got.push((st, en, p0, id)));
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].3, 86);
+        assert_eq!(got[1].3, 348);
+        assert_eq!(got[0].0, 0);
+        assert_eq!(got[1].0, got[0].1);
+        assert_eq!(got[1].1, body.len());
+        assert_eq!(pk_name(348), "ClientboundUpdateSoundDataPacket");
+    }
+}

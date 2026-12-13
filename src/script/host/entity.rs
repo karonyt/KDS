@@ -302,6 +302,10 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     o.set(
         "tp",
         Function::new(ctx.clone(), |id: String, x: f64, y: f64, z: f64, dim: f64, yaw: f64, pitch: f64| {
+            // 有限でない・世界の外は動かさない（JS の teleport が先に例外にする。12/13 Earth）
+            if !crate::game::world_state::sane_pos([x as f32, y as f32, z as f32]) {
+                return;
+            }
             with_w(|w| {
                 let Some(e) = target(w, &id) else { return };
                 let d = if dim >= 0.0 { dim as i32 } else { w.dim_of(e) };

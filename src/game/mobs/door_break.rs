@@ -41,6 +41,11 @@ pub fn can_break(m: &Mob, shared: &Shared) -> Option<u64> {
     let (min, ticks) = match kind {
         1 => (3, 240),
         2 => (2, VIND_TICKS),
+        // 行動パックのモブの annotation.break_door（break_time 秒・min_difficulty。12/13）
+        _ if super::bp_parts::parts(d).and_then(|p| p.break_door).is_some() => {
+            let (t, min) = super::bp_parts::parts(d).and_then(|p| p.break_door).unwrap_or((240, 3));
+            (min as i32, t as u64)
+        }
         // 行動パックのモブの navigation の can_break_doors（annotation.break_door の既定: むずかしい・12 秒）
         _ if custom_breaker(m) => (3, 240),
         _ => return None,
@@ -153,6 +158,21 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, 
         if now >= at + ticks {
             // BDS の順: 1012 → 2021（下）→ 下を空気 → 2001（上）→ 上を空気
             let upper = [lower[0], lower[1] + 1, lower[2]];
+            // karo.blockChange（Mob。source は叩いたモブ）: 止められたら壊さずにやめる
+            let mut kb_after = vec![];
+            if crate::script::kevents_blocks::on(crate::script::kevents_blocks::MOB) {
+                let src = m.list.get(&rid).map(crate::script::kevents_blocks::mob_src).unwrap_or_default();
+                let mut l = vec![(lower, lo, shared.air)];
+                if super::path::is_wood_door(shared, up) {
+                    l.push((upper, up, shared.air));
+                }
+                let n = l.len();
+                kb_after = crate::script::kevents_blocks::filter_list(shared, dim, &mut l, crate::script::kevents_blocks::MOB, &|| src.clone());
+                if l.len() < n {
+                    stop(sessions, out, lower);
+                    continue;
+                }
+            }
             let ev = |id: i32, p: [i32; 3], data: i32, out: &mut Outbox| near(sessions, out, lower, &pk::level_event(id, center(p), data));
             ev(1012, lower, 0, out);
             ev(2021, lower, lo as i32, out);
@@ -161,6 +181,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, 
                 ev(2001, upper, up as i32, out);
                 crate::game::dimension::put_blocks(sessions, shared, dim, &[(upper, shared.air)], out);
             }
+            crate::script::kevents_blocks::post_all(kb_after);
             if dbg() {
                 eprintln!("扉を壊した {rid} {lower:?}");
             }

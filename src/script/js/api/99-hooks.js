@@ -196,9 +196,11 @@
                 const ids = opts?.monitoredPacketIds;
                 // 絞らないときは全部（ignoredPacketIds は除く。重いのは使う側の選んだこと）
                 const all = ids?.length ? ids : Object.values(enums[NET]?.PacketId ?? {}).filter((n) => !(opts?.ignoredPacketIds ?? []).includes(n));
-                for (const id of all) if (!N.net_watch(String(id)) && ids?.length) missing(`NetworkBeforeEvents.packetReceive（${id}）`);
+                // 表（events.rs・host/world1.rs の PACKET_IDS）は 1.26.70 の PacketId を全部持つ。表に無い名前は PacketId ではないので見張らない（BDS も届かない）
+                for (const id of all) N.net_watch(String(id));
             }
             const r = sub0.call(this, cb, opts);
+            // 残すもの（12/13）: entityUpgrade（KDS は実体の版の上げ直しをしない）・soundCompleted（音の長さはクライアントの音の素材にしかない）・virtualContainer の 2 つ（窓は 26.70 の VirtualContainerOpen が要り、1.26.66 のクライアントは持たない）・worldClockOnRestart（BDS でも出た例が撮れていない）
             if (A_NOT_YET.has(this._key) && !this._warned2) { this._warned2 = true; missing("event:" + this._key); }
             N.ev_sub(this._key);
             return r;
@@ -209,8 +211,8 @@
     // 文字・タイトル・フォームは次の tick へ回す。読むだけの関数（RO_OK）はそのまま。
     let roDepth = 0;
     const roLater = [];
-    const RO_OK = new Set(["w1_us", "w1_prof", "bprof", "block", "inv_get", "item_info", "vars", "sb", "log", "http", "bes_cap", "dp_get", "dp_set", "dp_keys", "dp_bytes", "dp_clear", "script_event", "cmd_register",
-        "players", "eget", "ef", "entities", "missing", "emitted", "time", "spawn", "ev_sub", "erid", "effects", "view_hit", "comp", "evel", "einfo", "brid", "cloaded", "perm", "query", "ematch", "perm_find", "block_all", "btop", "sign_get", "sign_info", "c_size", "c_get", "c_list", "c_empty", "item_all", "ench_defs"]);
+    const RO_OK = new Set(["w1_us", "w1_prof", "bprof", "block", "inv_get", "item_info", "item_replaced", "item_bds", "item_legacy_over", "item_lk_addon", "item_lks", "potions_bds", "vars", "sb", "log", "http", "bes_cap", "dp_get", "dp_set", "dp_keys", "dp_bytes", "dp_clear", "script_event", "cmd_register",
+        "players", "eget", "ef", "entities", "missing", "emitted", "time", "spawn", "ev_sub", "erid", "effects", "view_hit", "comp", "evel", "einfo", "brid", "cloaded", "perm", "query", "ematch", "perm_find", "block_all", "btop", "sign_get", "sign_info", "c_size", "c_get", "c_list", "c_empty", "item_all", "ench_defs", "carry_need"]);
     const RO_LATER = new Set(["msg", "title", "form", "close_forms"]);
     for (const k of Object.keys(N)) {
         const f = N[k];
@@ -243,6 +245,16 @@
             if (!sig._subs.length) return "";
             const a = JSON.parse(json);
             const ev = new PacketReceivedBeforeEvent(a.pid, a.size, pl(a));
+            roDepth++;
+            try { sig._fire(ev, (o) => (!o?.monitoredPacketIds || o.monitoredPacketIds.includes(ev.packetId)) && !(o?.ignoredPacketIds ?? []).includes(ev.packetId)); } finally { roDepth--; }
+            return ev.cancel ? '{"cancel":true}' : "";
+        }
+        // server-net の packetSend（送る直前。cancel でそのパケットを送らない。Rust は host/world1.rs の pk_filter）
+        if (name === "NetworkBeforeEvents.packetSend") {
+            const sig = NET_BEFORE.packetSend;
+            if (!sig._subs.length) return "";
+            const a = JSON.parse(json);
+            const ev = new PacketSendBeforeEvent(a.pid, a.size, (a.to ?? []).map((p) => E_(p)));
             roDepth++;
             try { sig._fire(ev, (o) => (!o?.monitoredPacketIds || o.monitoredPacketIds.includes(ev.packetId)) && !(o?.ignoredPacketIds ?? []).includes(ev.packetId)); } finally { roDepth--; }
             return ev.cancel ? '{"cancel":true}' : "";

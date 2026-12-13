@@ -60,7 +60,8 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     if shared.body.gamerules.bool("mobgriefing") {
         for m in ents.mobs.list.values() {
             let d = m.def();
-            if m.dim != 0 || d.vehicle.is_some() || matches!(d.id.as_str(), "minecraft:frostbite" | "minecraft:stray") {
+            // can_stand_on_brittle_ice（行動パック。バニラはフロストバイト・ストレイ）
+            if m.dim != 0 || d.vehicle.is_some() || matches!(d.id.as_str(), "minecraft:frostbite" | "minecraft:stray") || d.bpx.as_deref().is_some_and(|x| x.parts.brittle_ice.is_some()) {
                 continue;
             }
             on.push(below(m.pos));

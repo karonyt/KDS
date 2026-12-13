@@ -611,6 +611,10 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     if let Some(def) = super::tables().find("minecraft:villager_v2") {
         for (p, dim) in babies {
             let _d = crate::game::dim::enter(dim);
+            // karo の entitySpawn（before。script/kevents_dmg.rs）
+            if crate::script::kevents_dmg::spawn_before(def, p, dim, "Born") {
+                continue;
+            }
             let rid = m.spawn_ex(shared, def, p, rng.f32() * 360.0, true, Some("minecraft:entity_born"));
             let dur = super::tables().defs[def].baby.as_ref().map(|b| b.duration).unwrap_or(1200);
             if let Some(c) = m.list.get_mut(&rid) {
@@ -744,11 +748,32 @@ fn do_farm(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, o
     let _d = crate::game::dim::enter(x.dim);
     let Some(w) = shared.world() else { return };
     let Some(cur) = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block) else { return };
+    // karo.blockChange（Mob。source は村人）: 止められたら取らない・植えない（食べ物も動かさない）
+    let kb_on = crate::script::kevents_blocks::on(crate::script::kevents_blocks::MOB);
+    let ksrc = if kb_on { crate::script::kevents_blocks::mob_src(x) } else { serde_json::Value::Null };
+    let kdim = x.dim;
+    let mut kb_go = None;
+    let mut kb_check = |new: u32| -> bool {
+        if !kb_on {
+            return true;
+        }
+        match crate::script::kevents_blocks::pre(&shared.blocks, kdim, p, 0, cur, new, crate::script::kevents_blocks::MOB, &|| ksrc.clone()) {
+            crate::script::kevents_blocks::Pre::Cancel => false,
+            crate::script::kevents_blocks::Pre::Skip => true,
+            crate::script::kevents_blocks::Pre::Go(j) => {
+                kb_go = Some(j);
+                true
+            }
+        }
+    };
     let v = x.vl.as_mut().unwrap();
     let name = state::short(&shared.blocks, cur);
     let new = if harvest {
         let Some(((k, lo, hi), seed)) = crop(name) else { return };
         if state::get_i(&shared.blocks, cur, "growth") != Some(7) {
+            return;
+        }
+        if !kb_check(state::set(&shared.blocks, cur, &[("growth", V::I(0))])) {
             return;
         }
         v.food[k] += rng.range(lo as i32, hi as i32) as u16;
@@ -769,11 +794,17 @@ fn do_farm(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, o
         let opts = [(SEEDS, "minecraft:wheat"), (1, "minecraft:carrots"), (2, "minecraft:potatoes"), (BEET_SEEDS, "minecraft:beetroot")];
         let Some(&(k, block)) = opts.iter().filter(|(k, _)| v.food[*k] > 0).max_by_key(|(k, _)| v.food[*k]) else { return };
         let Some(rid2) = state::of(&shared.blocks, block, &[("growth", V::I(0))]) else { return };
+        if !kb_check(rid2) {
+            return;
+        }
         v.food[k] -= 1;
         m.village.stats[2] += 1;
         rid2
     };
     if w.set_block(p, new, &shared.blocks, shared.air, shared.fallback_block) {
+        if let Some(j) = kb_go {
+            crate::script::kevents_blocks::post(j, new);
+        }
         out.broadcast(sessions, &pk::update_block(p, new), None);
         x.ai.look_at = Some([p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5]);
         send_to(out, &x.viewers, &pk::animate(1, rid, 0.0));

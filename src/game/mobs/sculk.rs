@@ -211,6 +211,13 @@ pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions:
         let _ = sensed;
         // 行動パックのモブ（investigate_suspicious_location・音符ブロックへ届ける。custom_ai/life.rs）
         super::custom_ai::heard(v.dim, v.pos, v.kind == VKind::Note, now);
+        // 行動パックの suspect_tracking（vibration_listener の 16 以内）: 振動の所を怪しい所として覚える（custom_ai/parts.rs が見に行く）
+        for mb in m.list.values_mut() {
+            let ok = mb.def().bpx.as_deref().is_some_and(|x| x.flags & crate::game::bp::entity::flag::VIB != 0 && x.parts.suspect.is_some());
+            if ok && mb.dim == v.dim && mb.dead.is_none() && (0..3).map(|i| (mb.pos[i] - v.pos[i]).powi(2)).sum::<f32>() <= 16.0 * 16.0 {
+                mb.bpx.get_or_insert_with(Default::default).p_suspect = Some(v.pos);
+            }
+        }
         // 行動パックの vibration_listener + anger_level（16 以内）: 起こした人へ default_annoyingness（投げ物は default_projectile_annoyingness）。
         // nuisance_filter は人には通るものとして見ない（バニラは warden・inanimate を除くだけ）。音は on_increase_sounds の最初に合うもの
         if let Some(p) = v.by {

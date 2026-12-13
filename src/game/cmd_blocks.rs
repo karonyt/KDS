@@ -21,6 +21,18 @@ pub struct BlockSpec {
 type Fail = (&'static str, Vec<String>);
 
 /// ブロックの名前と、続く状態 [..] を読む。
+/// BDS のコマンドの Block の列挙に載っているか（バニラの名前だけを見る。独自ブロックはいつも true）。
+/// 載っていないバニラの名前（教育版のブロック・element_*・色つきの *_double_slab・古い内部用など）は、BDS では setblock・fill
+/// などで構文の誤り（BDS 1.26.70.3: KDS の表にあって列挙に無い 218 個がすべて commands.generic.syntax で、その名前を指した。
+/// 列挙にある 10 個は置けた。tools/eye-water/edu.py）
+pub fn vanilla_command_block(n: &str) -> bool {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    let full = if n.contains(':') { n.to_string() } else { format!("minecraft:{n}") };
+    let Some(short) = full.strip_prefix("minecraft:") else { return true };
+    let names = NAMES.get_or_init(|| super::command_tree::tree().enum_values("Block").into_iter().map(|v| v.trim_start_matches("minecraft:").to_string()).collect());
+    names.is_empty() || names.contains(short)
+}
+
 pub fn read_block(a: &mut Args) -> Result<BlockSpec, Fail> {
     // 数字の ID（`setblock ~ ~ ~ 35`）と、名前の後の数字の data 値（`wool 14`）は BDS 1.26.66 では構文エラー（その数字を指す）
     let digits = |a: &Args| a.peek().is_some_and(|t| !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit()));
@@ -29,7 +41,7 @@ pub fn read_block(a: &mut Args) -> Result<BlockSpec, Fail> {
     }
     if a.peek().is_some_and(|t| {
         let n = t.split('[').next().unwrap_or("").to_ascii_lowercase();
-        crate::game::addon_blocks::hidden_in_commands(&n)
+        crate::game::addon_blocks::hidden_in_commands(&n) || !vanilla_command_block(&n)
     }) {
         return Err(("commands.generic.syntax", a.syntax_params()));
     }

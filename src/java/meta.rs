@@ -262,8 +262,9 @@ pub fn player(m: &mut Meta, o: &Session) {
     m.byte("shared_flags", fl).pose(pose).byte("living_entity_flags", lf);
     m.effect_particles(pm.effect_colour, pm.effect_ambient);
     m.opt_block_pos("sleeping_pos", sleeping);
-    // 肌の重ね（帽子・上着など）を全部見せる
-    m.byte("player_mode_customisation", 0x7f);
+    // 肌の重ね（帽子・上着など）。Java の人はその人の設定、統合版の人は 0x7f（全部）。
+    // 送らないと Java は 0 とみなし、外側の層が出ない
+    m.byte("player_mode_customisation", o.skin_parts);
 }
 
 /// 統合版の村人の職業（villager.rs の番号）→ Java の villager_profession の番号（26.3）

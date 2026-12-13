@@ -150,6 +150,15 @@ pub(super) fn hopper_put(acc: &mut hopper::Acc, sessions: &HashMap<ConnId, Sessi
     true
 }
 
+/// 入っているレコード（ホッパーが karo の hopperItemMove の before を呼ぶ前に見る）。取れるのは曲が終わったときだけなので、take なら再生中は None
+pub(super) fn hopper_record(acc: &mut hopper::Acc, p: P, take: bool) -> Option<Stack> {
+    if take && playing(p) {
+        return None;
+    }
+    let s = acc.c.shared;
+    acc.be(p).filter(|b| b.str("id") == Some("Jukebox")).and_then(|b| record_of(b, s))
+}
+
 /// 下のホッパーがレコードを取る。再生中は取れない（曲が終わったレコードだけ）
 pub(super) fn hopper_take(acc: &mut hopper::Acc, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: P) -> Option<Stack> {
     if playing(p) {

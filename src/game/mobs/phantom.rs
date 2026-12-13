@@ -90,6 +90,10 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
     }
     let _dim = crate::game::dim::enter(0);
     for p in spawns {
+        // karo の entitySpawn（before。script/kevents_dmg.rs）
+        if crate::script::kevents_dmg::spawn_before(def, p, 0, "Natural") {
+            continue;
+        }
         m.spawn(shared, def, p, rng.f32() * 360.0, false);
     }
 }

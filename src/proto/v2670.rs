@@ -53,14 +53,27 @@ pub fn is_new(proto: i32) -> bool {
     proto != base() && new_protocols().contains(&proto)
 }
 
-/// サーバー一覧に出す protocol・版（KARO_ADVERTISE_PROTOCOL があればそれ。更新が配られたら新しい番号にする）
+/// サーバー一覧（RakNet の pong・GET /v1/join）に出す protocol・版。
+/// KARO_ADVERTISE_PROTOCOL があればそれ。無ければ、入れられるいちばん新しい protocol（今は 2259 = 1.26.70）。
+/// 12/13: 前は無いと表の版（2225 = 1.26.60 の番号）を出していて、ロビー（KARO_ADVERTISE_PROTOCOL=2259）以外の KDS は
+/// 「古いサーバー」に見えていた。PC はそのまま入るが、ゲーム機はロビーからの移動（Transfer）で入れなかった
 pub fn advertised() -> (i32, &'static str) {
     static V: OnceLock<(i32, String)> = OnceLock::new();
-    let (p, v) = V.get_or_init(|| match std::env::var("KARO_ADVERTISE_PROTOCOL").ok().and_then(|s| s.trim().parse::<i32>().ok()) {
-        Some(p) if p != base() => (p, std::env::var("KARO_ADVERTISE_VERSION").unwrap_or_else(|_| "1.26.70".into())),
-        _ => (base(), crate::data::vanilla().game_version.clone()),
+    let (p, v) = V.get_or_init(|| {
+        let env = std::env::var("KARO_ADVERTISE_PROTOCOL").ok().and_then(|s| s.trim().parse::<i32>().ok());
+        let p = env.unwrap_or_else(newest);
+        if p == base() {
+            (p, crate::data::vanilla().game_version.clone())
+        } else {
+            (p, std::env::var("KARO_ADVERTISE_VERSION").unwrap_or_else(|_| "1.26.70".into()))
+        }
     });
     (*p, v.as_str())
+}
+
+/// 入れられるいちばん新しい protocol
+pub fn newest() -> i32 {
+    new_protocols().iter().copied().max().unwrap_or_else(base).max(base())
 }
 
 const TEXT: u32 = 9;

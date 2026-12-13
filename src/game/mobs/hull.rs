@@ -81,7 +81,7 @@ pub(super) fn tick(m: &mut Mobs, out: &mut Outbox) {
 /// トロッコは 120.35。水に浮いたボートは水面のブロックの 1 つ上 ちょうど（120.0）。
 /// 12/10 までは体の底をそのまま位置にしていて、陸のボート・トロッコが BDS より 0.375・0.35 低かった
 /// （クライアントは位置からこの分を引いて描くので、地面にめり込んで見えていたはず。実機では未確認）。
-pub(super) fn base_offset(d: &defs::MobDef) -> f32 {
+pub fn base_offset(d: &defs::MobDef) -> f32 {
     match d.vehicle {
         Some(defs::VehicleKind::Boat) => 0.375,
         Some(defs::VehicleKind::Minecart) => 0.35,
@@ -98,4 +98,42 @@ pub(super) fn unbury(m: &mut Mob, t: &mut Terrain, sh: &Shared, off: f32) {
     if top > f32::MIN {
         m.pos[1] = b[1] as f32 + top + off;
     }
+}
+
+/// ボートが浮く高さ（位置の y）。体の底（位置 − 0.375）のマスから上へ続く水の、いちばん上の面。底が水の中でなければ None。
+/// BDS 1.26.70.3: 水面のブロック（上面 120）に浮いたボートの位置は 120.0（12/10 hit.py）。
+/// 12/13 までは、ほかのモブと同じ浮き方（位置 + 0.6 が水なら上へ）で、位置が 119.4 あたりで止まっていた
+/// （クライアントは位置から 0.375 引いて描くので、水面から 1 ブロック近く沈んで見えた。12/13 Earth「ボートが沈む」）。
+pub(super) fn water_top(t: &mut Terrain, sh: &Shared, pos: [f32; 3]) -> Option<f32> {
+    let (x, z) = (pos[0].floor() as i32, pos[2].floor() as i32);
+    let mut y = (pos[1] - 0.375).floor() as i32;
+    if !t.is_water(sh, [x, y, z]) {
+        return None;
+    }
+    // 深い所へ沈んだボートも水面まで上げる（上へ 64 マスまで）
+    for _ in 0..64 {
+        if !t.is_water(sh, [x, y + 1, z]) {
+            break;
+        }
+        y += 1;
+    }
+    Some((y + 1) as f32)
+}
+
+/// 水に浮くボートの上下（top = water_top）。沈んでいれば深さに合わせて上へ、水面より上なら落ちる。水面のそばで止める。
+pub(super) fn float(m: &mut Mob, top: f32) {
+    let dy = top - m.pos[1];
+    if dy > 0.0 {
+        m.vel[1] = m.vel[1] * 0.5 + (dy * 0.3).min(0.1);
+    } else {
+        m.vel[1] = (m.vel[1] - 0.04) * 0.5;
+    }
+    // 水面に着いた: ぴったり置いて止める（毎 tick 揺れて位置を送り続けない）
+    if dy.abs() < 0.03 && m.vel[1].abs() < 0.04 {
+        m.pos[1] = top;
+        m.vel[1] = 0.0;
+    }
+    // 水の上を滑る（横の抵抗。陸の 0.546 よりよく滑る。BDS とは比べていない）
+    m.vel[0] *= 0.9;
+    m.vel[2] *= 0.9;
 }

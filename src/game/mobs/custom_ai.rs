@@ -102,6 +102,8 @@ mod extra;
 /// 残りの振る舞い その 2（槍・跳ぶ・隠れる・一緒に寝る・掘る・骨の馬の罠・ウィザー・ドラゴン）
 mod extra2;
 pub use extra2::death_ticks;
+/// 12/13 まで読むだけだった部品のうち tick で動くもの（on_wake・grows_crop・peek・trail・flocking・suspect_tracking ほか）
+mod parts;
 
 /// 狙っている相手の位置（人は目・モブは足）と、人か
 fn target_of(m: &Mob, st: &St, c: &Ctx) -> Option<(Id, [f32; 3], [f32; 3], f32)> {
@@ -162,6 +164,7 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
     sensors(m, c, x);
     anim(m, c);
     timers(m, c, x);
+    parts::tick(m, c, x);
     // 表が変わっていれば次の tick で
     if !std::ptr::eq(m.def(), d) {
         return true;
@@ -189,7 +192,7 @@ pub(super) fn spell_effects(m: &mut Mob, sp: &crate::game::bp::entity::SpellFx) 
         let n = if name.trim_start_matches("minecraft:") == "heal" { "instant_health" } else { name.as_str() };
         let Some(id) = fx::id_of(n) else { continue };
         if id == fx::INSTANT_HEALTH {
-            m.health = (m.health + (4 << (*amp).clamp(0, 8)) as f32).min(m.def().health);
+            m.health = (m.health + (4 << (*amp).clamp(0, 8)) as f32).min(m.max_hp());
         } else {
             m.effects.add(fx::Effect { id, amplifier: *amp, ticks: *ticks, age: 0, particles: true, ambient: false });
         }
@@ -1046,8 +1049,10 @@ fn target_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize) -> bool {
                     continue;
                 }
                 let dd = d2(o.pos, m.pos);
+                // is_hidden_when_invisible: 透明化した相手は見つかる距離が 0.7 × 防具の割合（最低 0.1）。Java の getVisibilityPercent と同じ数（BDS は未確認）
+                let vis = parts::visibility(&o, c.players);
                 for t in types {
-                    if dd > t.max_dist * t.max_dist {
+                    if dd > t.max_dist * t.max_dist * vis * vis {
                         continue;
                     }
                     if best.is_some_and(|b| (t.priority, dd) >= (b.0, b.1)) {
@@ -1766,6 +1771,18 @@ pub fn world_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: 
             s.extend(m.list.values().filter(|x| x.dead.is_none() && !x.boss && x.hang.is_none()).map(Snap::of_mob));
         }
     });
+    // item_hopper: ホッパー付きトロッコと同じく 8 tick ごとに上の入れ物・落ちている物を持ち物へ、下のホッパーへ（cart.rs の hopper_tick）
+    if any {
+        let hops: Vec<u64> = m
+            .list
+            .values()
+            .filter(|x| x.dead.is_none() && x.age % 8 == 0 && x.def().custom.is_some() && x.def().bpx.as_deref().is_some_and(|b| b.parts.item_hopper.is_some()))
+            .map(|x| x.rid)
+            .collect();
+        for rid in hops {
+            super::cart::hopper_tick(m, shared, ents, sessions, out, rid);
+        }
+    }
     // is_collidable のモブの箱（physics.rs の SOLIDS。人の立ち方はクライアントが決めるので、ここはモブだけ）
     super::physics::SOLIDS.with(|s| {
         let mut s = s.borrow_mut();
@@ -2239,7 +2256,8 @@ fn do_op(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut Hash
                 return;
             }
             let (Some(w), Some(b)) = (shared.world(), shared.blocks.default_of(&name).map(|b| b.network_hash)) else { return };
-            if w.set_block(at, b, &shared.blocks, shared.air, shared.fallback_block) {
+            // karo.blockChange（Mob。アドオンのモブの eat_block。どのモブかは Op に無いので source なし）
+            if crate::script::kevents_blocks::guard(shared, crate::game::dim::current(), at, b, crate::script::kevents_blocks::MOB, &|| serde_json::Value::Null, || w.set_block(at, b, &shared.blocks, shared.air, shared.fallback_block)) == Some(true) {
                 out.broadcast(sessions, &pk::update_block(at, b), None);
             }
         }
@@ -2356,7 +2374,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     let held = s.inv.held().cloned();
     let held_name = held.as_ref().map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
     let creative = s.game_mode == 1;
-    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name.clone(), sleeping: s.body.sleeping };
+    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name.clone(), sleeping: s.body.sleeping, invisible: false, armor: 0 };
     // minecraft:npc: /dialogue change で場面が決まっていれば開く。
     // クリエイティブの人には開かない（BDS はクリエイティブで触っても NpcDialogue を送らなかった。クライアントが NPC の編集画面を出す）
     if bx.npc == Some(true) && creative {
@@ -2370,8 +2388,23 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             return true;
         }
     }
+    // not_pickable_from_inside: 体の中にいる人からは触れない（目が体の箱の中）
+    if bx.parts.not_pickable_inside.is_some() {
+        let d = x.def();
+        let (hw, h) = (d.width * x.scale() * 0.5, d.height * x.scale());
+        let e = s.position;
+        if (e[0] - x.pos[0]).abs() < hw && (e[2] - x.pos[2]).abs() < hw && e[1] >= x.pos[1] && e[1] < x.pos[1] + h {
+            return true;
+        }
+    }
     let mut used = false;
     let mut consume = false;
+    // spawn_egg_interaction: 同じ種類のスポーンエッグを使うと子供が出る（BDS・Java と同じ。消費はサバイバルだけ）
+    if bx.parts.spawn_egg.is_some() && held_name == format!("{}_spawn_egg", x.def().id) {
+        op(Op::Spawn { from: target, entity: x.def().id.clone(), event: None, count: 1, baby: true });
+        used = true;
+        consume = !creative;
+    }
     let x = ents.mobs.list.get_mut(&target).unwrap();
     let age = x.age;
     // interact（filters の通った最初のもの）
@@ -2553,12 +2586,20 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             }
         }
     }
-    // 座る（sittable。飼い主が手ぶらで触る）
-    if !used && x.tamed && x.owner == Some(pv.rid as i64) && held_name.is_empty() && bx.goals.iter().any(|g| matches!(g.kind, GoalKind::StaySitting)) {
+    // 座る（sittable。飼い主が手ぶらで触る。座ったら sit_event・立ったら stand_event）
+    if !used && x.tamed && x.owner == Some(pv.rid as i64) && held_name.is_empty() && (bx.parts.sittable.is_some() || bx.goals.iter().any(|g| matches!(g.kind, GoalKind::StaySitting))) {
         let st = x.bpx.get_or_insert_with(Default::default);
         st.sitting = !st.sitting;
+        let now_sit = st.sitting;
         let mut rng2 = Rng::new();
         custom::refresh(x, &mut rng2);
+        if let Some((sit, stand)) = &bx.parts.sittable {
+            if let Some(t) = if now_sit { sit } else { stand } {
+                let mut w = Wd::sh(shared);
+                w.other = Some(Snap::of_player(&pv));
+                custom::fire_trig(x, t, &mut rng2, &mut w);
+            }
+        }
         used = true;
     }
     if consume {
@@ -2598,3 +2639,35 @@ pub fn player_launch(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
 // 移動・水まわり・見回り（wd! の後ろに置く）
 #[path = "custom_move.rs"]
 mod custom_move;
+
+/// 触るボタンの文字（Interact の MouseOverEntity。mobs::interact_text から）。
+/// minecraft:npc は action.interact.talk（BDS 1.26.70.3 で確かめた）。interact は filters の通った最初のものの interact_text
+/// （無ければ action.interact.use＝推測）。rideable は interact_text（乗れる空きがあれば）。どれも無ければ None
+pub fn interact_text_of(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, rng: &mut Rng) -> Option<String> {
+    let x = ents.mobs.list.get(&target)?;
+    let bx = x.def().bpx.as_deref()?;
+    let s = sessions.get(&id)?;
+    if bx.npc == Some(true) {
+        return Some("action.interact.talk".into());
+    }
+    let held_name = s.inv.held().map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
+    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name, sleeping: s.body.sleeping, invisible: false, armor: 0 };
+    if let Some(list) = &bx.interacts {
+        let x = ents.mobs.list.get_mut(&target)?;
+        for it in list {
+            let Some(t) = &it.on else { continue };
+            let mut w = Wd::sh(shared);
+            w.other = Some(Snap::of_player(&pv));
+            if custom::check(x, &t.filters, rng, &mut w) {
+                return Some(if it.text.is_empty() { "action.interact.use".into() } else { it.text.clone() });
+            }
+        }
+    }
+    let x = ents.mobs.list.get(&target)?;
+    if let Some(r) = bx.rideable.as_ref() {
+        if !r.interact_text.is_empty() && x.rider.is_none() {
+            return Some(r.interact_text.clone());
+        }
+    }
+    None
+}

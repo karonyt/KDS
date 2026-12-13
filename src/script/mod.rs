@@ -13,6 +13,14 @@ pub mod block_dyp;
 pub mod events;
 pub mod host;
 pub mod kevents;
+pub mod kevents_cont;
+pub mod kevents_dmg;
+pub mod kevents_text;
+pub mod kevents_work;
+pub mod kevents_blocks;
+// ==== F: 地図（jfx） ここから ====
+pub mod kevents_maps;
+// ==== F ここまで ====
 pub mod net;
 pub(crate) mod share;
 pub mod store;
@@ -589,6 +597,7 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
             pack_uuids: packs.iter().map(|p| p.uuid.clone()).collect(),
         })
     });
+    drain_entity_dps();
     let mut out = vec![];
     let js = prelude();
     for (i, p) in packs.iter().enumerate() {
@@ -739,6 +748,15 @@ fn unwatch() {
 // ---- 毎 tick ----
 
 /// ゲームの tick ごと（main ループ）。出来事を渡し、system.run などの予定を進め、Promise を片付ける。
+/// 送る直前（main.rs が送る列を縮める前）。NetworkBeforeEvents.packetSend を BDS と同じく送る前に呼び、cancel を効かせる
+pub fn packet_send(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, tick: u64) {
+    if !active() || !host::world1::PK_OUT.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let _g = set_host(Host { sessions, shared, out, ents, rng, tick });
+    with_w(host::world1::pk_filter);
+}
+
 pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, tick: u64) {
     if !active() {
         return;
@@ -920,6 +938,33 @@ fn run_cmd_js(ctx: &Ctx, pack: &str, name: &str, source: Option<&str>, line: &st
 
 // ---- ゲームからの差し込み ----
 
+/// BDS から来たモブの動的プロパティ（NBT の DynamicProperties）。store にまだ値が無い持ち主だけ取り込む（12/13 Earth で消えていた）。
+/// スクリプトの用意より先にチャンクが読まれることがあるので、いったん溜めて、使えるようになったら入れる。
+static PENDING_ENTITY_DP: std::sync::Mutex<Vec<(String, crate::proto::nbt::Compound)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn import_entity_bds_dps(owner: String, dp: crate::proto::nbt::Compound) {
+    if let Ok(mut v) = PENDING_ENTITY_DP.lock() {
+        v.push((owner, dp));
+    }
+    drain_entity_dps();
+}
+
+fn drain_entity_dps() {
+    st(|st| {
+        let Ok(mut v) = PENDING_ENTITY_DP.lock() else { return };
+        let (mut owners, mut n) = (0, 0);
+        for (o, d) in v.drain(..) {
+            if !st.store.has_owner(&o) {
+                n += st.store.import_bds(&o, &d);
+                owners += 1;
+            }
+        }
+        if owners > 0 {
+            eprintln!("script: BDS のモブの動的プロパティ {n} 件（{owners} 体）を取り込んだ");
+        }
+    });
+}
+
 /// プレイヤーのスクリプトの id（入ったときに決めたもの。スクリプトが動いていなければ None。src/console.rs の listd）
 pub fn player_script_id(rid: u64) -> Option<String> {
     st(|s| s.id_of.get(&rid).cloned()).flatten()
@@ -929,7 +974,20 @@ pub fn player_script_id(rid: u64) -> Option<String> {
 fn player_id(s: &Session) -> String {
     let key = if s.identity.xuid.is_empty() { format!("name:{}", s.identity.display_name) } else { s.identity.xuid.clone() };
     st(|st| {
-        let id = st.store.player_id(&key);
+        // KDS で初めての人: BDS から来たなら BDS と同じ id（UniqueID）にし、BDS の記録の動的プロパティを取り込む（12/13 Earth で消えていた）
+        let fresh = !st.store.has_player(&key);
+        let id = match (fresh, s.bds_uid) {
+            (true, Some(u)) => st.store.set_player_id(&key, u.to_string()),
+            _ => st.store.player_id(&key),
+        };
+        if !st.store.bds_merged(&key) {
+            if let Some(dp) = &s.bds_dynprops {
+                // 初めての人は全部、取り込む前に KDS へ来ていた人（資源4 12/12〜）は無いキーだけ
+                let n = if fresh { st.store.import_bds(&id, dp) } else { st.store.import_bds_missing(&id, dp) };
+                eprintln!("{}: BDS の動的プロパティ {n} 件を取り込んだ（id {id}・{}）", s.identity.display_name, if fresh { "初めて" } else { "無いキーだけ" });
+            }
+            st.store.mark_bds_merged(&key);
+        }
         st.rid_of.insert(id.clone(), s.runtime_id);
         st.id_of.insert(s.runtime_id, id.clone());
         id

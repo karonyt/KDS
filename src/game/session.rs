@@ -20,6 +20,8 @@ pub fn game_version() -> &'static str {
 
 /// セッションからゲーム全体へ渡す出来事。
 pub enum Event {
+    /// 本と羽ペンに書く（karo.beforeEvents.bookEdit を購読しているときだけ。src/script/kevents_text.rs）
+    BookEdit(Box<crate::script::kevents_text::BookReq>),
     /// 畑に落ちた（畑の位置・落ちた高さ）。踏み荒らすかは players.rs で決める（スクリプトの karo.beforeEvents.farmlandTrample で止められる）
     Trample([i32; 3], f32),
     Joined,
@@ -74,6 +76,8 @@ pub enum Event {
     /// エンティティに触る（モブ: ハサミで毛を刈るなど）
     /// 触る（相手, 当たった所）
     Interact(u64, Option<[f32; 3]>),
+    /// 相手にカーソルを合わせた（Interact の MouseOverEntity。0 = 外れた）
+    Hover(u64),
     /// 村人との取引が通った（村人・(取引の番号, 回数)）
     Traded(u64, Vec<(usize, u8)>),
     /// 乗り物から降りる（しゃがむ・Interact の 3）
@@ -362,6 +366,9 @@ pub struct Session {
     pub yaw: f32,
     pub head_yaw: f32,
     pub skin: crate::proto::packets::Skin,
+    /// Java の「スキンのパーツ」（ClientInformation の displayed skin parts。1 マント・2 上着・4 左袖・8 右袖・0x10 左ズボン・0x20 右ズボン・0x40 帽子）。
+    /// Java の画面に人を出すとき、player_mode_customisation に入れる（0 だと外側の層が出ず下着のように見える）。統合版の人は 0x7f（全部）のまま
+    pub skin_parts: u8,
     /// この人の PlayerList（追加）のパケット（スキンを含み大きい。入った人へ全員分を送るので、作るのは 1 回）。スキンを変えたら作り直す
     pub list_pk: std::sync::OnceLock<Vec<u8>>,
     pub uuid: [u8; 16],
@@ -374,6 +381,8 @@ pub struct Session {
     pub pre: super::net_guard::PreGame,
     inv_opened: bool,
     spawn_sent: bool,
+    /// 入る流れの時刻（login・パックが済んだ・StartGame・チャンク半径・スポーン）。入ったときに 1 行で出す（12/13 ロード画面の長さを測る）
+    join_times: [Option<std::time::Instant>; 5],
     /// 解放したレシピ（recipe_unlock.rs。保存は recipe_unlocking.unlocked_recipes）
     pub recipes_done: std::collections::HashSet<String>,
     /// 解放を確かめ済みのアイテム（番号）
@@ -391,6 +400,13 @@ pub struct Session {
     pub loaded: bool,
     /// BDS のプレイヤーの UniqueID（BDS から取り込んだ人。飼っている動物の OwnerNew はこの数。tame.rs の owner_key）
     pub bds_uid: Option<i64>,
+    /// BDS のプレイヤーの記録の動的プロパティ（パック → キー → 値）。スクリプトで初めて見た人なら store へ取り込む（12/13 Earth で消えた）
+    pub bds_dynprops: Option<crate::proto::nbt::Compound>,
+    /// players/ の .dat があるのに読めなかった。空から始めると次の保存で上書きして中身が消える（12/13 Earth #1537）ので、
+    /// 入れずに切り、このセッションでは書かない
+    pub data_unreadable: bool,
+    /// 最後に送った触るボタンの文字（Interact の MouseOverEntity。同じなら送り直さない）
+    pub interact_text: Option<String>,
     pub tick: u64,
     /// クライアントの tick（PlayerAuthInput）。MobEffect・SetActorData はこれで送る（先の tick だとクライアントはその時まで当てない）
     pub client_tick: u64,
@@ -485,6 +501,7 @@ impl Session {
             yaw: 0.0,
             head_yaw: 0.0,
             skin: crate::proto::packets::Skin::blank(),
+            skin_parts: 0x7f,
             list_pk: std::sync::OnceLock::new(),
             uuid: [0; 16],
             game_mode: 0,
@@ -495,6 +512,7 @@ impl Session {
             recipes_done: Default::default(),
             recipe_items_seen: Default::default(),
             spawn_sent: false,
+            join_times: [None; 5],
             inv: Default::default(),
             health: 20.0,
             dead: false,
@@ -503,6 +521,9 @@ impl Session {
             pending_slots: vec![],
             loaded: false,
             bds_uid: None,
+            bds_dynprops: None,
+            data_unreadable: false,
+            interact_text: None,
             tick: 0,
             client_tick: 0,
             ping_wait: vec![],
@@ -541,7 +562,6 @@ impl Session {
     }
 
     pub fn queue(&mut self, p: Vec<u8>) {
-        crate::script::host::world1::pk_sent(crate::script::host::world1::PkTo::Rid(self.runtime_id), &p);
         super::moving::sent_rid(self.runtime_id, &p);
         crate::proto::batch::append(&mut self.out, &p);
     }
@@ -641,7 +661,9 @@ impl Session {
         }
         // 入ってからの返事は溜めておき、tick の境目に全員分まとめて圧縮して送る（main.rs の Encoder。圧縮は別スレッド）。
         // 入るまで（ログイン・読み込み）はすぐ送る
-        if self.state != State::InGame {
+        // ただし StartGame のあとのまとめ（約 13MB）は、本線で縮めると全員の tick が約 70ms 止まるので、
+        // ここでは縮めず tick の境目に Encoder（別スレッド）で縮めて送る（12/13 faster-join）
+        if self.state != State::InGame && !(self.state == State::Spawning && self.out.len() > BIG_JOIN_BATCH) {
             if let Some(b) = self.take_batch() {
                 sends.push(b);
             }
@@ -696,6 +718,7 @@ impl Session {
                     }
                     Ok((ident, client)) => {
                         eprintln!("login: {} xuid={} os={} ver={}", ident.display_name, ident.xuid, client.device_os, client.game_version);
+                        self.join_times[0] = Some(std::time::Instant::now());
                         shared.online.fetch_add(1, Ordering::SeqCst);
                         self.counted = true;
                         if shared.config.allow_list {
@@ -715,6 +738,11 @@ impl Session {
                         }
                         self.identity = ident;
                         self.client = client;
+                        if self.data_unreadable {
+                            let m = lang_text(&self.client.language_code, "プレイヤーのデータを読めませんでした。データを守るため入れません。運営に連絡してください", "Your player data could not be read. To protect it you cannot join. Please contact the staff");
+                            self.fail(m);
+                            return Ok(());
+                        }
                         self.queue(pk::play_status(play_status::LOGIN_SUCCESS));
                         let infos: Vec<pk::PackInfo> = shared.packs.list.iter().map(|p| pk::PackInfo { uuid: p.uuid, version: p.version.clone(), size: p.size, url: p.url.clone() }).collect();
                         self.queue(pk::resource_packs_info(shared.packs.required, &infos));
@@ -770,6 +798,7 @@ impl Session {
                     self.queue(pk::resource_pack_stack(shared.packs.required, &stack, game_version()))
                 }
                 (3, _) => {
+                    self.join_times[1] = Some(std::time::Instant::now());
                     // スクリプトの beforeEvents.asyncPlayerJoin が決めるまで待つ（決まったら main の tick で join_gate）
                     let pfid = self.client.raw["PlayFabId"].as_str().unwrap_or("").to_ascii_lowercase();
                     if !crate::script::host::admin::join::begin(self.runtime_id, &self.identity.display_name, &pfid) {
@@ -794,6 +823,7 @@ impl Session {
                 self.send_chunks(shared);
                 if self.state == State::Spawning && !self.spawn_sent {
                     self.spawn_sent = true;
+                    self.join_times[3] = Some(std::time::Instant::now());
                     self.queue(pk::set_actor_data_player(self.runtime_id, self.client_tick));
                     self.queue(pk::set_health(20));
                     // UnlockedRecipes 型 1: いつも出す分＋その人が解放した分（recipe_unlock.rs）
@@ -810,7 +840,18 @@ impl Session {
             }
             (State::Spawning, id::SET_LOCAL_PLAYER_AS_INITIALISED) => {
                 eprintln!("spawn: {} がワールドに入った", self.identity.display_name);
+                self.join_times[4] = Some(std::time::Instant::now());
+                if let [Some(a), Some(b), Some(c), Some(d), Some(e)] = self.join_times {
+                    let s = |x: std::time::Instant, y: std::time::Instant| y.duration_since(x).as_secs_f64();
+                    eprintln!(
+                        "入るまで: {} 計 {:.2}s（パック {:.2}s・スクリプト待ち {:.2}s・StartGame→チャンク半径 {:.2}s・チャンク→スポーン {:.2}s）",
+                        self.identity.display_name, s(a, e), s(a, b), s(b, c), s(c, d), s(d, e)
+                    );
+                }
                 self.state = State::InGame;
+                if !recipes_early() {
+                    self.queue(super::addon::crafting_packet());
+                }
                 // BDS の「Player Spawned: …」（bds_enhancer が system:on_spawn を打つ。src/console.rs）
                 crate::console::player_spawned(self);
                 if !self.loading_closed {
@@ -964,7 +1005,8 @@ impl Session {
                             if self.body.breaking.map(|b| b.0) != Some(a.pos) {
                                 let b = shared.world().and_then(|w| w.block_at(a.pos, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(shared.air);
                                 let t = super::anticheat::blocks::need_ticks(self, shared, b); // 水中・空中の ×5 込み（12/12 資源4）
-                                self.body.breaking = (b != shared.air && t > 0.0).then_some((a.pos, self.tick, t.ceil() as u64));
+                                // 壊れないブロック（硬さ −1 で t が無限）は数えない
+                                self.body.breaking = (b != shared.air && t > 0.0 && t.is_finite()).then_some((a.pos, self.tick, t.ceil() as u64));
                                 self.events.push(Event::Crack(a.pos, true));
                             }
                         }
@@ -1046,11 +1088,16 @@ impl Session {
                             let n = (count as u8).min(h.count).max(1);
                             let mut d = h.clone();
                             d.count = n;
-                            h.count -= n;
-                            self.inv.set(super::inventory::Inv::Main, slot, (h.count > 0).then_some(h));
-                            self.send_inventory(shared);
-                            self.events.push(Event::Drop(vec![d]));
-                            self.events.push(Event::Equipment);
+                            // karo.beforeEvents.playerItemDrop（止めたら持ち物を送り直して戻す）
+                            if crate::script::kevents_work::drop_before(self, shared, &d, Some(slot)) {
+                                self.send_inventory(shared);
+                            } else {
+                                h.count -= n;
+                                self.inv.set(super::inventory::Inv::Main, slot, (h.count > 0).then_some(h));
+                                self.send_inventory(shared);
+                                self.events.push(Event::Drop(vec![d]));
+                                self.events.push(Event::Equipment);
+                            }
                         }
                     }
                 }
@@ -1065,6 +1112,11 @@ impl Session {
             (State::Spawning | State::InGame, 312) => {
                 // ServerBoundLoadingScreen: type（1 始まり・2 終わり）・番号。終わったら次元の変更も終わり・入った直後の無敵も終わり
                 if r.vari32()? == 2 {
+                    if !self.loading_closed {
+                        if let (Some(a), Some(e)) = (self.join_times[0], self.join_times[4]) {
+                            eprintln!("入るまで: {} の読み込み画面が閉じた（ログインから {:.2}s・入ったあと {:.2}s）", self.identity.display_name, a.elapsed().as_secs_f64(), e.elapsed().as_secs_f64());
+                        }
+                    }
                     self.dim_changing = None;
                     self.join_loading = None;
                     self.loading_closed = true;
@@ -1072,7 +1124,11 @@ impl Session {
             }
             (State::InGame, pk::id5::INTERACT) => {
                 // 6 = 持ち物を開く。2 回送ると落ちるので 1 回だけ。3 = 乗り物から降りる
-                let action = pk::read_interact(r)?;
+                let (action, target) = pk::read_interact(r)?;
+                // 4 = 相手にカーソルを合わせた: 触るボタンの文字を決めて送る（players.rs → mobs::interact_text）
+                if action == 4 {
+                    self.events.push(Event::Hover(target));
+                }
                 if action == 3 && self.body.riding.is_some() {
                     self.events.push(Event::Dismount);
                 }
@@ -1116,7 +1172,12 @@ impl Session {
             (State::InGame, 97) => {
                 // BookEdit: 本と羽ペンに書く・署名する（books.rs）
                 let (slot, e) = super::books::read(r)?;
-                super::books::apply(self, shared, slot, e);
+                // スクリプトが karo の bookEdit を見ているときは players.rs で（before で止める・書き換える）
+                if crate::script::kevents_text::wants_book() {
+                    self.events.push(Event::BookEdit(Box::new(crate::script::kevents_text::BookReq::Edit(slot, e))));
+                } else {
+                    super::books::apply(self, shared, slot, e);
+                }
             }
             (State::InGame, 125) => {
                 // LecternUpdate: 書見台のページ（ページ・ページ数・位置）
@@ -1357,6 +1418,8 @@ impl Session {
             Ok(()) => {
                 self.start_game(shared);
                 self.state = State::Spawning;
+                // 縮めるのは呼んだ側（main.rs）の tick の境目の Encoder（別スレッド）に任せる
+                return None;
             }
             Err(m) => {
                 eprintln!("login: {} はスクリプト（asyncPlayerJoin）が断った: {m}", self.identity.display_name);
@@ -1586,6 +1649,8 @@ impl Session {
                 };
                 self.events.push(Event::Block(super::blocks::BlockEv::UseOn { pos: u.pos, face: u.face, click: u.click, held, slot, first: u.trigger != 2 }));
             }
+            // 3 = 突く（UseAsAttack。槍で突くとクライアントが送る。ランジは spear.rs）
+            3 => super::spear::use_as_attack(self, shared),
             // 2 = 壊す
             2 => {
                 if !self.creative_weapon(shared) && super::anticheat::blocks::may_break(self, shared, u.pos, 2) {
@@ -1611,6 +1676,10 @@ impl Session {
                     }
                 }
             }
+        // karo の containerItemMove（担当 B。src/script/kevents_cont.rs）: 止めた要求は除いて処理し、あとで失敗を返す
+        let kmv = crate::script::kevents_cont::moves_before(self, shared, reqs);
+        let kept = kmv.as_ref().and_then(|m| m.kept(reqs));
+        let reqs = kept.as_deref().unwrap_or(reqs);
         let held_before = self.inv.held().cloned();
         let worn_before = (self.inv.armor.clone(), self.inv.offhand.clone());
         let opened_before = self.inv.opened.clone();
@@ -1626,9 +1695,18 @@ impl Session {
         }
         let ench_before = self.inv.get(super::inventory::Inv::Ui, super::inventory::ui_slot::ENCHANTING_INPUT).cloned();
         let mut st = super::inventory::StationCtx { kind, level: self.body.level().0, enchant: self.enchant_offer.clone(), ..Default::default() };
+        // karo だけのイベント（E: 取引・エンチャント・金床・砥石・作業台・かまど・落とす）。購読が無ければ None
+        st.kev = crate::script::kevents_work::req_ctx(self, shared);
+        // ==== F: 地図（jfx） ここから ====
+        st.map_who = crate::script::kevents_maps::who(self, shared);
+        // ==== F ここまで ====
         let (resp, dropped, traded) = self.inv.handle_at(&reqs, &shared.tables, self.game_mode == 1, &mut st, self.trading.as_ref());
         self.queue(resp);
-        if std::mem::take(&mut self.inv.rejected) {
+        if let Some(m) = kmv {
+            crate::script::kevents_cont::moves_after(self, m);
+        }
+        // before で出来上がりを書き換えた: ItemStackResponse は種類を運ばないので丸ごと送り直す
+        if std::mem::take(&mut self.inv.rejected) || st.kev.as_ref().is_some_and(|k| k.resync) {
             // 番号が合わなかった場所は、いったん空を送る（同じ物のままだとクライアントが番号を直さない）
             use super::inventory::{inventory_slot, window, Inv};
             let stale = std::mem::take(&mut *self.inv.stale.borrow_mut());
@@ -1721,7 +1799,11 @@ impl Session {
         self.queue(bds_packet(302)); // TrimData
         self.send_inventory(shared);
         self.queue(pk::player_hot_bar(self.inv.held_slot as u32, 0, true));
-        self.queue(super::addon::crafting_packet()); // CraftingData（行動パックがあれば番号を付け替えたもの）
+        // CraftingData（行動パックがあれば番号を付け替えたもの）。12/13 運営の指定で、入り終わってから送る（読み込み画面を短くする。
+        // 入った直後の少しの間はレシピ本が空）。KARO_RECIPES_EARLY=1 なら前と同じく BDS の順でここで送る
+        if recipes_early() {
+            self.queue(super::addon::crafting_packet());
+        }
         self.queue(super::commands::packet(self.permission, super::cmd_extra::cheats(c)));
     }
 
@@ -1776,6 +1858,12 @@ impl Session {
         s.game_mode = shared.config.gamemode;
         s.identity = ident;
         s.load_data(shared);
+        if s.data_unreadable {
+            s.queue(pk::disconnect(0, lang_text(&client.language_code, "プレイヤーのデータを読めませんでした。データを守るため入れません。運営に連絡してください", "Your player data could not be read. To protect it you cannot join. Please contact the staff")));
+            s.close_reason = Some("プレイヤーのデータを読めない".into());
+            s.state = State::Closed;
+            return Some(s);
+        }
         s.skin = login::skin_from_client_data(&client.raw);
         s.list_pk = std::sync::OnceLock::new();
         s.client = client;
@@ -1947,17 +2035,40 @@ impl Session {
             }
         };
         let Ok(c) = crate::proto::nbt::read_compound(&mut Reader::new(&b), crate::proto::nbt::Enc::LittleEndian) else {
-            eprintln!("プレイヤーのデータを読めない: {}", path.display());
+            // 空から始めない: 次の保存で読めない .dat を空の記録で上書きし、持ち物・エンダーチェスト・位置が消える
+            // （12/13 Earth #1537: 18:31 の再起動で初参加あつかい・ロビーから・エンダーチェストが空）。写しを残して入れない
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let keep = path.with_extension(format!("dat.unreadable-{secs}"));
+            let _ = std::fs::write(&keep, &b);
+            eprintln!("プレイヤーのデータを読めない: {}（写し {}）。入れずに切る", path.display(), keep.display());
+            self.data_unreadable = true;
             return;
         };
         self.bds_uid = c.int("UniqueID");
+        self.bds_dynprops = c.compound("DynamicProperties").cloned();
+        // KDS の .dat には無い → BDS の記録（bds-players/）から（取り込む前に KDS へ来ていた人の分。script の bds_merged で 1 回だけ使う）
+        if self.bds_dynprops.is_none() {
+            if let Some(world) = shared.players_dir.parent() {
+                let ss = self.client.raw["SelfSignedId"].as_str().unwrap_or("").to_string();
+                if let Some(b) = crate::world::bds_players::find(world, &[&self.identity.uuid, &ss]) {
+                    if let Ok(bc) = crate::proto::nbt::read_compound(&mut Reader::new(&b), crate::proto::nbt::Enc::LittleEndian) {
+                        self.bds_dynprops = bc.compound("DynamicProperties").cloned();
+                    }
+                }
+            }
+        }
         self.inv.from_nbt(&c, &shared.tables);
         self.extra.from_nbt(&c);
         self.recipes_done = super::recipe_unlock::from_nbt(&c);
         if let Some(crate::proto::nbt::Value::List(_, p)) = c.get("Pos") {
             if let [crate::proto::nbt::Value::Float(x), crate::proto::nbt::Value::Float(y), crate::proto::nbt::Value::Float(z)] = p.as_slice() {
-                self.position = [*x, *y, *z];
-                self.loaded = true;
+                // 壊れた位置（(-2147483648, …)・NaN など）で保存されていたら使わず、出現地点から（クライアントが読み込み中に落ちる。12/13 Earth）
+                if super::world_state::sane_pos([*x, *y, *z]) {
+                    self.position = [*x, *y, *z];
+                    self.loaded = true;
+                } else {
+                    eprintln!("{}: 保存された位置 {:?} は使えないので出現地点から", self.identity.display_name, [*x, *y, *z]);
+                }
             }
         }
         // 次元（ワールドがあるときだけ。平らな地面にはネザー・エンドが無い）
@@ -2011,11 +2122,31 @@ impl Session {
         if self.state != State::InGame && self.state != State::Closed {
             return;
         }
+        if self.data_unreadable {
+            return;
+        }
         let Some(path) = self.data_path(shared) else { return };
         use crate::proto::nbt::{Compound, Value};
         let mut c = Compound::new();
         self.inv.to_nbt(&mut c, &shared.tables, &shared.blocks);
-        c.insert("Pos", Value::List(5, vec![Value::Float(self.position[0]), Value::Float(self.position[1]), Value::Float(self.position[2])]));
+        // 壊れた位置は書かない。前に保存した位置を残す（無ければ書かない＝次は出現地点から）。
+        // 12/13 Earth: (-2147483648, …) で保存され、入ろうとするとクライアントが読み込み中に落ちた
+        let pos = if super::world_state::sane_pos(self.position) {
+            Some(self.position)
+        } else {
+            let prev = std::fs::read(&path).ok().and_then(|b| crate::proto::nbt::read_compound(&mut Reader::new(&b), crate::proto::nbt::Enc::LittleEndian).ok()).and_then(|old| match old.get("Pos") {
+                Some(Value::List(_, p)) => match p.as_slice() {
+                    [Value::Float(x), Value::Float(y), Value::Float(z)] => Some([*x, *y, *z]).filter(|p| super::world_state::sane_pos(*p)),
+                    _ => None,
+                },
+                _ => None,
+            });
+            eprintln!("{}: 位置 {:?} が壊れているので書かない（前の位置 {prev:?} を残す）", self.identity.display_name, self.position);
+            prev
+        };
+        if let Some(pos) = pos {
+            c.insert("Pos", Value::List(5, vec![Value::Float(pos[0]), Value::Float(pos[1]), Value::Float(pos[2])]));
+        }
         c.insert("Rotation", Value::List(5, vec![Value::Float(self.yaw), Value::Float(self.pitch)]));
         c.insert("PlayerGameMode", Value::Int(self.game_mode));
         // 飛んでいるか（BDS と同じ abilities.flying。本体の入れ替えのあとも飛んだまま）
@@ -2247,6 +2378,11 @@ impl Session {
 
     /// 自分を動かす（MovePlayer の mode 1 = reset）。
     pub fn teleport(&mut self, pos: [f32; 3]) {
+        // 有限でない・世界の外は動かさない（12/13 Earth: (-2147483648, …) へ移してクライアントが落ちた）
+        if !super::world_state::sane_pos(pos) {
+            eprintln!("{}: 使えない位置 {pos:?} への移動を止めた", self.identity.display_name);
+            return;
+        }
         self.position = pos;
         self.fall_distance = 0.0;
         self.last_y = pos[1];
@@ -2262,6 +2398,7 @@ impl Session {
     }
 
     fn start_game(&mut self, _shared: &Shared) {
+        self.join_times[2] = Some(std::time::Instant::now());
         let c = &_shared.config;
         // 独自の次元があれば、その表を StartGame より前に（BDS と同じ順）
         let customs = super::dim::customs();
@@ -2358,7 +2495,10 @@ impl Session {
                         self.queue(p);
                         continue;
                     }
-                    Ok(None) if d == 0 && crate::worldgen::server::get().is_some() => {
+                    // まだ作っていないチャンクは、読み出しのスレッドに頼む（作ってから送る）。地上だけでなくネザー・エンドも
+                    // （12/13 資源4: `execute in the_end run tp` で着いた所のまわり 40 個を空のチャンクで送っていて、
+                    // その所は地形が作られないまま、クライアントには 7×7 チャンクほどの穴に見えていた）
+                    Ok(None) if crate::worldgen::server::get_dim(d).is_some() => {
                         self.chunk_requests.push((x, z));
                         continue;
                     }
@@ -2369,7 +2509,7 @@ impl Session {
             let pos = crate::world::bedrock::ChunkPos { x, z, dim: d };
             match w.network_chunk(pos, &shared.blocks, shared.air, shared.fallback_block) {
                 Ok(Some(c)) => self.queue(pk::level_chunk(x, z, d, c.sub_count, &c.payload)),
-                Ok(None) if d == 0 && crate::worldgen::server::get().is_some() => self.chunk_requests.push((x, z)),
+                Ok(None) if crate::worldgen::server::get_dim(d).is_some() => self.chunk_requests.push((x, z)),
                 Ok(None) => self.queue(pk::level_chunk(x, z, d, 0, &empty_chunk_in(d))),
                 Err(e) => {
                     eprintln!("チャンク {x},{z} を読めない: {e}");
@@ -2457,6 +2597,9 @@ mod chunk_bits_tests {
     }
 }
 
+/// これより大きい入る途中のまとめ（StartGame のあと）は、本線で縮めず Encoder（別スレッド）へ回す
+const BIG_JOIN_BATCH: usize = 1 << 20;
+
 /// 中身の無いチャンク（バイオームと border だけ）。
 pub fn empty_chunk() -> Vec<u8> {
     empty_chunk_in(0)
@@ -2517,6 +2660,7 @@ impl Event {
             Event::Fish => "Fish",
             Event::FramePunch { .. } => "FramePunch",
             Event::Interact { .. } => "Interact",
+            Event::Hover { .. } => "Hover",
             Event::Traded { .. } => "Traded",
             Event::Dismount { .. } => "Dismount",
             Event::EntityInv { .. } => "EntityInv",
@@ -2529,6 +2673,7 @@ impl Event {
             Event::SetTime { .. } => "SetTime",
             Event::DimChanged { .. } => "DimChanged",
             Event::UseAir => "UseAir",
+            Event::BookEdit { .. } => "BookEdit",
         }
     }
 }
@@ -2637,4 +2782,10 @@ fn fall_reset_blocks(shared: &Shared) -> &'static crate::game::redstone::kind::S
 pub fn off_hand_ok(name: &str) -> bool {
     matches!(name, "minecraft:shield" | "minecraft:arrow" | "minecraft:totem_of_undying" | "minecraft:firework_rocket" | "minecraft:filled_map" | "minecraft:nautilus_shell")
         || crate::game::bp::item::get(name).is_some_and(|x| x.off_hand)
+}
+
+/// レシピの表（CraftingData）を BDS と同じく入る途中で送るか（KARO_RECIPES_EARLY=1）。既定は入り終わってから
+fn recipes_early() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("KARO_RECIPES_EARLY").is_ok_and(|v| v == "1"))
 }

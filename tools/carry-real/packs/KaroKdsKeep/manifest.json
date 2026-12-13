@@ -1,0 +1,6 @@
+{
+  "format_version": 2,
+  "header": { "name": "KaroKdsKeep", "description": "試験だけ: bds_enhancer の代わりに checking の印を外す（本番に入れない）", "uuid": "5d0c1f7e-3a41-4b6e-9c55-6b1d2e8f7a11", "version": [1, 0, 0], "min_engine_version": [1, 21, 0] },
+  "modules": [ { "type": "script", "language": "javascript", "entry": "scripts/main.js", "uuid": "5d0c1f7e-3a41-4b6e-9c55-6b1d2e8f7a12", "version": [1, 0, 0] } ],
+  "dependencies": [ { "module_name": "@minecraft/server", "version": "beta" } ]
+}

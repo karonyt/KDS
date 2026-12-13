@@ -12,6 +12,8 @@ pub struct BreakState {
     pub started: u64,
     /// 数えた入力の数（クライアントの 1 tick = 1 つ。サーバーの tick より速く送って進めるのは数えない）
     pub inputs: u64,
+    /// 始めた時刻（サーバーが重くて tick が遅れても、経った時間ぶんの入力は数える）
+    pub at: Option<std::time::Instant>,
 }
 
 /// 届く距離（目からブロックのいちばん近い点まで）。BDS の pick range（サバイバル 5・クリエイティブ 12）× scalar
@@ -44,7 +46,11 @@ pub fn need_ticks(s: &Session, shared: &Shared, block: u32) -> f32 {
     if in_water && !aqua {
         t *= 5.0;
     }
-    if !super::movement::on_ground(s) && s.body.riding.is_none() {
+    // 空中は ×5。地面かは、動きの検査の見立てか、クライアントの「縦にぶつかっている」（VerticalCollision）のどちらか。
+    // 動きの検査はサーバーが当たり判定を知らない物（独自ブロック・乗れるエンティティなど）の上や、テレポートを受け取る前は
+    // 「空中」と見ることがあり、そのときクライアントは 1 倍で掘り終わるのに、ここでは 5 倍要るとして断っていた（推測。12/13）
+    let client_ground = s.input_flags & (1u128 << crate::proto::packets::input::VERTICAL_COLLISION) != 0;
+    if !super::movement::on_ground(s) && !client_ground && s.body.riding.is_none() {
         t *= 5.0;
     }
     t
@@ -53,7 +59,7 @@ pub fn need_ticks(s: &Session, shared: &Shared, block: u32) -> f32 {
 /// 壊し始めた（叩いた・長押しで次へ）
 pub fn start(s: &mut Session, pos: [i32; 3]) {
     if s.ac.bk.pos != Some(pos) {
-        s.ac.bk = BreakState { pos: Some(pos), progress: 0.0, started: s.tick, inputs: 0 };
+        s.ac.bk = BreakState { pos: Some(pos), progress: 0.0, started: s.tick, inputs: 0, at: Some(std::time::Instant::now()) };
     }
 }
 
@@ -67,7 +73,10 @@ pub fn stop(s: &mut Session) {
 /// （入力を速く送って早く壊す）は数えない。
 pub fn advance(s: &mut Session, shared: &Shared) {
     let Some(p) = s.ac.bk.pos else { return };
-    if s.ac.bk.inputs > s.tick.saturating_sub(s.ac.bk.started) + 4 {
+    // 上限は「サーバーの経った tick」と「経った時間 ÷ 50ms」の多いほう + 4。サーバーが重く 1 秒に 20 tick 回らないと、
+    // クライアントは時間どおりに壊し終わるのに進みが足りず「速すぎる破壊」で断っていた（12/13 Earth「ブロックが壊せない」の候補）
+    let real = s.ac.bk.at.map_or(0, |t| (t.elapsed().as_millis() / 50) as u64);
+    if s.ac.bk.inputs > s.tick.saturating_sub(s.ac.bk.started).max(real) + 4 {
         return;
     }
     s.ac.bk.inputs += 1;
@@ -122,7 +131,10 @@ pub fn may_break(s: &mut Session, shared: &Shared, pos: [i32; 3], action: i32) -
     }
     let (have, same) = (s.ac.bk.progress, s.ac.bk.pos == Some(pos));
     let lim = if c.strict { 0.85 } else { 0.7 };
-    if same && have >= lim {
+    // server_done と同じ 2 tick の遅れも許す。前は server_done が「壊れる頃」と見てサーバー自身が壊しに来たのに、
+    // ここで進み 0.7 未満を「速すぎる」と断っていた（壊す時間が 1〜3 tick ほどの速い掘り＝ダイヤ＋効率・採掘速度上昇などで、
+    // 石が壊れないままになる。12/13 試験鯖: ダイヤのツルハシ効率 V で石を 2 tick → 断られた）
+    if same && (have >= lim || have + 2.0 / need >= 1.0) {
         return true;
     }
     let name = shared.blocks.by_hash(b).map(|b| b.name.clone()).unwrap_or_default();

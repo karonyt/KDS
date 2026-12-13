@@ -29,16 +29,16 @@ pub fn breakable(n: &str) -> bool {
 }
 
 pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
-    let ravs: Vec<(i32, [f32; 3], f32, f32)> = m
+    let ravs: Vec<(i32, [f32; 3], f32, f32, u64)> = m
         .list
         .values()
         .filter(|x| x.dead.is_none() && x.def().id == "minecraft:ravager")
-        .map(|x| (x.dim, x.pos, x.def().width, x.def().height))
+        .map(|x| (x.dim, x.pos, x.def().width, x.def().height, x.rid))
         .collect();
     if ravs.is_empty() || !shared.body.gamerules.bool("mobgriefing") {
         return;
     }
-    for (dim, pos, w, h) in ravs {
+    for (dim, pos, w, h, rav) in ravs {
         let _d = crate::game::dim::enter(dim);
         let Some(world) = shared.world() else { continue };
         let r = w / 2.0;
@@ -57,11 +57,20 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                 }
             }
         }
+        // karo.blockChange（Mob）: 止められた所は壊さない
+        let mut kb_after = vec![];
+        if crate::script::kevents_blocks::on(crate::script::kevents_blocks::MOB) {
+            let src = m.list.get(&rav).map(crate::script::kevents_blocks::mob_src).unwrap_or_default();
+            let mut l: Vec<([i32; 3], u32, u32)> = broke.iter().map(|&(p, r)| (p, r, shared.air)).collect();
+            kb_after = crate::script::kevents_blocks::filter_list(shared, dim, &mut l, crate::script::kevents_blocks::MOB, &|| src.clone());
+            broke = l.into_iter().map(|(p, r, _)| (p, r)).collect();
+        }
         if broke.is_empty() {
             continue;
         }
         let list: Vec<([i32; 3], u32)> = broke.iter().map(|&(p, _)| (p, shared.air)).collect();
         crate::game::dimension::put_blocks(sessions, shared, dim, &list, out);
+        crate::script::kevents_blocks::post_all(kb_after);
         for (p, rid) in broke {
             let c = [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5];
             out.broadcast(sessions, &pk::level_event(2001, c, rid as i32), None);

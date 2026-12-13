@@ -104,6 +104,8 @@ pub struct Config {
     pub udp_port: Option<u16>,
     /// 外から見える IP（VPS など）。あれば UDP は 0.0.0.0 の 1 つだけ開き、候補にはこの IP を書く。
     pub public_ip: Option<IpAddr>,
+    /// 外に知らせる UDP の番号（VPS で番号を変えて中へ送るとき。例 Earth は外 30200 → 中 19134）。None なら中の番号をそのまま知らせる。
+    pub public_udp_port: Option<u16>,
 }
 
 pub struct NetherNetServer {
@@ -179,7 +181,7 @@ impl NetherNetServer {
         // ソケット → 候補に書くアドレス
         let advertise: HashMap<SocketAddr, SocketAddr> = sockets
             .keys()
-            .map(|&l| (l, cfg.public_ip.map(|ip| SocketAddr::new(ip, l.port())).unwrap_or(l)))
+            .map(|&l| (l, cfg.public_ip.map(|ip| SocketAddr::new(ip, cfg.public_udp_port.unwrap_or(l.port()))).unwrap_or(l)))
             .collect();
         let status = Arc::new(RwLock::new(String::new()));
         let tcp = http::tcp_listen(cfg.port).map_err(|e| std::io::Error::new(e.kind(), format!("TCP {} を待ち受けられない: {e}", cfg.port)))?;

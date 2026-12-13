@@ -110,6 +110,7 @@ struct OpenRegion {
 }
 
 /// ランダム tick を引くチャンク 1 つ分（錠の中で集め、錠の外で調べる。sample_random_par）
+#[derive(Clone)]
 struct SampleJob {
     pos: ChunkPos,
     chunk: std::sync::Arc<kwf::Chunk>,
@@ -161,11 +162,95 @@ impl SampleJob {
     }
 }
 
+/// ランダム tick の写しの控え（sample_random_memo。12/13: 散らばった 200 人で、1 万チャンクの写し・リージョン・印を
+/// 毎 tick 錠の中で引き直していた。本体の約 17%）。near と同じ並びで持つ（毎 tick ハッシュを引かない）。次元ごとに 1 つ
+#[derive(Default)]
+pub struct SampleMemo {
+    keys: Vec<(i32, i32)>,
+    slots: Vec<Slot>,
+    era: u64,
+    init: bool,
+    /// keys が並んでいるか（書き換えた位置を二分探索で探す）
+    sorted: bool,
+}
+
+#[derive(Default)]
+enum Slot {
+    #[default]
+    Empty,
+    /// 変えていないチャンクの写し（中身は変わらない。書き換えたら Edited.1 から捨てる）
+    Job(SampleJob),
+    /// 変えたチャンク（この tick だけ）
+    Edited(SampleJob),
+    /// 無かった（生成待ち）。区切りの番号
+    Retry(u64),
+}
+
+impl SampleMemo {
+    /// near に並びを合わせる（同じなら何もしない。両方並んでいれば突き合わせ、そうでなければ作り直す）
+    fn sync(&mut self, near: &[(i32, i32)]) {
+        if self.keys.as_slice() == near {
+            return;
+        }
+        let sorted = |v: &[(i32, i32)]| v.windows(2).all(|w| w[0] < w[1]);
+        let old_k = std::mem::take(&mut self.keys);
+        let mut old_s = std::mem::take(&mut self.slots);
+        let mut slots: Vec<Slot> = Vec::with_capacity(near.len());
+        if sorted(&old_k) && sorted(near) {
+            let mut i = 0;
+            for k in near {
+                while i < old_k.len() && old_k[i] < *k {
+                    i += 1;
+                }
+                if i < old_k.len() && old_k[i] == *k {
+                    slots.push(std::mem::take(&mut old_s[i]));
+                    i += 1;
+                } else {
+                    slots.push(Slot::Empty);
+                }
+            }
+        } else {
+            let mut at: FxMap<(i32, i32), usize> = Default::default();
+            for (i, k) in old_k.iter().enumerate() {
+                at.insert(*k, i);
+            }
+            for k in near {
+                slots.push(at.get(k).map(|&i| std::mem::take(&mut old_s[i])).unwrap_or_default());
+            }
+        }
+        self.sorted = sorted(near);
+        self.keys = near.to_vec();
+        self.slots = slots;
+    }
+
+    fn forget(&mut self, k: (i32, i32)) {
+        let i = if self.sorted { self.keys.binary_search(&k).ok() } else { self.keys.iter().position(|x| *x == k) };
+        if let Some(i) = i {
+            self.slots[i] = Slot::Empty;
+        }
+    }
+}
+
 /// 変えたチャンクの置き場（12/8）。中身は Arc で持つ: 保存は錠の中で Arc を写すだけ（前は全部を深く写していて、
 /// 2000 チャンクで錠を 80〜255 ms 握り、本体の tick が止まっていた）。書き換えは Arc::make_mut（保存が写しを持っていれば別に写す）。
 /// 保存し終えたときに「書いている間に変わっていないか」は、同じ Arc か（ptr_eq）で見る（前は中身を全部比べていた）。
+/// 2 つ目は、書き換えた位置の控え（ランダム tick の写しの控え SampleMemo が、その位置だけ捨てるため。12/13）。
+/// 溜まりすぎたら全部捨てて 3 つ目（番号）を進める（控えは番号が変わったら全部捨てる）
 #[derive(Default)]
-struct Edited(FxMap<ChunkPos, std::sync::Arc<kwf::Chunk>>);
+struct Edited(FxMap<ChunkPos, std::sync::Arc<kwf::Chunk>>, FxMap<ChunkPos, ()>, u64);
+
+/// Edited.1 の上限
+const DIRTY_CAP: usize = 1 << 16;
+
+impl Edited {
+    fn touch(&mut self, p: ChunkPos) {
+        if self.1.len() >= DIRTY_CAP {
+            self.1.clear();
+            self.2 += 1;
+        }
+        self.1.insert(p, ());
+    }
+}
 
 impl Edited {
     fn get(&self, p: &ChunkPos) -> Option<&kwf::Chunk> {
@@ -175,9 +260,13 @@ impl Edited {
         self.0.get(p)
     }
     fn get_mut(&mut self, p: &ChunkPos) -> Option<&mut kwf::Chunk> {
+        bump_chunk_gen(p.dim, p.x, p.z);
+        self.touch(*p);
         self.0.get_mut(p).map(std::sync::Arc::make_mut)
     }
     fn insert(&mut self, p: ChunkPos, c: kwf::Chunk) {
+        bump_chunk_gen(p.dim, p.x, p.z);
+        self.touch(p);
         self.0.insert(p, std::sync::Arc::new(c));
     }
     fn contains_key(&self, p: &ChunkPos) -> bool {
@@ -193,8 +282,33 @@ impl Edited {
         self.0.len()
     }
     fn remove(&mut self, p: &ChunkPos) {
+        bump_chunk_gen(p.dim, p.x, p.z);
+        self.touch(*p);
         self.0.remove(p);
     }
+}
+
+/// チャンクの中身を変えるたびに進む番号（チャンクの位置を 65536 の箱に割ったもの。別のチャンクと同じ箱になると余分に進むだけで、
+/// 進み忘れはない）。変えるのは Edited の get_mut・insert・remove だけ＝チャンクを変える道は全部ここを通る。
+/// スクリプトが入れ物を読むときの写し（script/host/inventory.rs）が、tick をまたいで使ってよいかを見る（12/13 Earth: 毎 tick 読み直していた）
+const CHUNK_GEN_SLOTS: usize = 1 << 16;
+static CHUNK_GEN: [std::sync::atomic::AtomicU64; CHUNK_GEN_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; CHUNK_GEN_SLOTS];
+
+#[inline]
+fn chunk_gen_slot(dim: i32, cx: i32, cz: i32) -> usize {
+    let h = (cx as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (cz as u32 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (dim as u32 as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+    ((h ^ (h >> 29)) as usize) & (CHUNK_GEN_SLOTS - 1)
+}
+
+#[inline]
+fn bump_chunk_gen(dim: i32, cx: i32, cz: i32) {
+    CHUNK_GEN[chunk_gen_slot(dim, cx, cz)].fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// そのチャンクの番号（chunk_gen が同じなら、その間にチャンクは変わっていない）
+#[inline]
+pub fn chunk_gen(dim: i32, cx: i32, cz: i32) -> u64 {
+    CHUNK_GEN[chunk_gen_slot(dim, cx, cz)].load(std::sync::atomic::Ordering::Acquire)
 }
 
 impl std::ops::Index<&ChunkPos> for Edited {
@@ -891,6 +1005,7 @@ impl KwfWorld {
     /// チャンクはその場で書き換える（写しを作り直さない）。palette の幅に収まるときは 1 か所のビットだけ変える。
     /// 変わったら changes に積む（ブロックの更新が取り出す）。
     pub fn set_block_layer(&self, p: [i32; 3], layer: usize, rid: u32, blocks: &Blocks, air: u32, fallback: u32) -> bool {
+        BE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if !self.y_ok(p[1]) || layer > 1 {
             return false;
         }
@@ -1102,6 +1217,116 @@ impl KwfWorld {
         }
     }
 
+    /// ランダム tick を、控え（SampleMemo）を使って引く（12/13）。控えは near の並びと同じ並びで写しを持ち、
+    /// 書き換えた位置（Edited.1）だけ捨てる。錠の中では、書き換えた位置を受け取るのと、控えに無いチャンクを集めるだけ。
+    /// threads > 1 なら near を threads 本に分けて、錠の外で別のスレッドで引く（seeds は本ごとの乱数の種。
+    /// threads が 1 なら rnd を使い、引く順は sample_random_many と同じ）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_random_memo(&self, memo: &mut SampleMemo, near: &[(i32, i32)], threads: usize, per_sub: u32, rnd: &mut dyn FnMut() -> u32, seeds: &[u64], want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
+        memo.sync(near);
+        // 1) 錠の中: 書き換えた位置を捨て、足りない写しを集める（区切って放す）
+        {
+            let mut g = self.lk();
+            let inner = &mut *g;
+            if memo.era != inner.edited.2 || !memo.init {
+                memo.era = inner.edited.2;
+                memo.init = true;
+                memo.slots.iter_mut().for_each(|s| *s = Slot::Empty);
+            }
+            let dim = self.dim;
+            let mut taken: Vec<(i32, i32)> = vec![];
+            inner.edited.1.retain(|p, _| {
+                if p.dim == dim {
+                    taken.push((p.x, p.z));
+                    false
+                } else {
+                    true
+                }
+            });
+            for k in taken {
+                memo.forget(k);
+            }
+        }
+        let mut need: Vec<usize> = vec![];
+        {
+            let e = self.lk().epoch;
+            for (i, s) in memo.slots.iter().enumerate() {
+                match s {
+                    Slot::Empty => need.push(i),
+                    Slot::Retry(t) if e >= t + MISSING_EPOCHS => need.push(i),
+                    _ => {}
+                }
+            }
+        }
+        for part in need.chunks(256) {
+            let mut g = self.lk();
+            let e = g.epoch;
+            for &i in part {
+                let (cx, cz) = memo.keys[i];
+                memo.slots[i] = match self.sample_prep(&mut g, cx, cz, want, blocks, fallback) {
+                    Some(j) if j.edited => Slot::Edited(j),
+                    Some(j) => Slot::Job(j),
+                    None => Slot::Retry(e),
+                };
+            }
+        }
+        // 2) 錠の外で引く。印（known）が無い写しは、引いたときの印を覚える
+        let run = |slots: &mut [Slot], rnd: &mut dyn FnMut() -> u32, o: &mut Vec<([i32; 3], u32)>| {
+            for s in slots.iter_mut() {
+                match s {
+                    Slot::Job(j) => {
+                        let m = j.sample(per_sub, rnd, o);
+                        if j.known.is_none() {
+                            j.known = Some(m);
+                        }
+                    }
+                    Slot::Edited(j) => {
+                        j.sample(per_sub, rnd, o);
+                        // 変えたチャンクは持ち続けない（持っていると、次の書き換えで make_mut が丸ごと写す）
+                        *s = Slot::Empty;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let n = threads.max(1).min(memo.slots.len().max(1));
+        if n <= 1 {
+            run(&mut memo.slots, rnd, out);
+            return;
+        }
+        let per = memo.slots.len().div_ceil(n);
+        let got: Vec<Vec<([i32; 3], u32)>> = std::thread::scope(|sc| {
+            let mut parts = memo.slots.chunks_mut(per).enumerate();
+            let (_, first) = parts.next().unwrap();
+            let hs: Vec<_> = parts
+                .map(|(i, part)| {
+                    let seed = seeds.get(i).copied().unwrap_or(i as u64);
+                    sc.spawn(move || {
+                        let mut st = seed | 1;
+                        let mut r = || {
+                            // xorshift64*
+                            st ^= st >> 12;
+                            st ^= st << 25;
+                            st ^= st >> 27;
+                            (st.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+                        };
+                        let mut o = vec![];
+                        run(part, &mut r, &mut o);
+                        o
+                    })
+                })
+                .collect();
+            let mut o0 = vec![];
+            run(first, rnd, &mut o0);
+            let mut v = vec![o0];
+            v.extend(hs.into_iter().map(|h| h.join().unwrap_or_default()));
+            v
+        });
+        for o in got {
+            out.extend(o);
+        }
+    }
+
     /// sample_one の前半: 錠の中で、チャンクの写し（Arc）と表を取り出す（チャンクが無ければ None）
     fn sample_prep(&self, inner: &mut Inner, cx: i32, cz: i32, want: &dyn Fn(u32) -> bool, blocks: &Blocks, fallback: u32) -> Option<SampleJob> {
         let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
@@ -1162,80 +1387,6 @@ impl KwfWorld {
         let Some(job) = self.sample_prep(inner, cx, cz, want, blocks, fallback) else { return };
         let mask = job.sample(per_sub, rnd, out);
         Self::sample_done(inner, &job, mask);
-    }
-
-    /// sample_random_many を、チャンクの組（groups）ごとに別のスレッドで（地域ごとの tick。src/game/regions.rs）。
-    /// 錠の中では写し（Arc）を集めるだけで、調べるのは錠の外。組ごとに seeds の乱数を使う（組の中の順は 1 本のときと同じ）。
-    /// 結果は組の順に out へ足す（スレッドの終わる順によらない）
-    #[allow(clippy::too_many_arguments)]
-    pub fn sample_random_par(&self, groups: &[Vec<(i32, i32)>], threads: usize, per_sub: u32, seeds: &[u64], want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
-        // 1) 錠の中で写しを集める（区切って放す）
-        let mut jobs: Vec<Vec<SampleJob>> = Vec::with_capacity(groups.len());
-        for g in groups {
-            let mut v = Vec::with_capacity(g.len());
-            for part in g.chunks(256) {
-                let mut lk = self.lk();
-                for &(cx, cz) in part {
-                    if let Some(j) = self.sample_prep(&mut lk, cx, cz, want, blocks, fallback) {
-                        v.push(j);
-                    }
-                }
-            }
-            jobs.push(v);
-        }
-        // 2) 錠の外で、組を threads 本に分けて調べる（組の大きさで釣り合わせる）
-        let n = threads.clamp(1, groups.len().max(1));
-        let mut lanes: Vec<Vec<usize>> = vec![vec![]; n];
-        let mut load = vec![0usize; n];
-        let mut order: Vec<usize> = (0..jobs.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(jobs[i].len()));
-        for i in order {
-            let k = (0..n).min_by_key(|&k| load[k]).unwrap_or(0);
-            load[k] += jobs[i].len();
-            lanes[k].push(i);
-        }
-        let mut results: Vec<(Vec<([i32; 3], u32)>, Vec<u64>)> = (0..jobs.len()).map(|_| (vec![], vec![])).collect();
-        {
-            let jobs = &jobs;
-            let run = |lane: &Vec<usize>| -> Vec<(usize, Vec<([i32; 3], u32)>, Vec<u64>)> {
-                lane.iter()
-                    .map(|&i| {
-                        let mut st = seeds.get(i).copied().unwrap_or(i as u64) | 1;
-                        let mut rnd = || {
-                            // xorshift64*
-                            st ^= st >> 12;
-                            st ^= st << 25;
-                            st ^= st >> 27;
-                            (st.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
-                        };
-                        let mut o = vec![];
-                        let masks = jobs[i].iter().map(|j| j.sample(per_sub, &mut rnd, &mut o)).collect();
-                        (i, o, masks)
-                    })
-                    .collect()
-            };
-            let got: Vec<Vec<(usize, Vec<([i32; 3], u32)>, Vec<u64>)>> = if n == 1 {
-                vec![run(&lanes[0])]
-            } else {
-                std::thread::scope(|sc| {
-                    let hs: Vec<_> = lanes[1..].iter().map(|l| sc.spawn(move || run(l))).collect();
-                    let mut v = vec![run(&lanes[0])];
-                    v.extend(hs.into_iter().map(|h| h.join().unwrap_or_default()));
-                    v
-                })
-            };
-            for (i, o, m) in got.into_iter().flatten() {
-                results[i] = (o, m);
-            }
-        }
-        // 3) 印を覚えて、組の順に結果を出す
-        let mut lk = self.lk();
-        for (i, (o, masks)) in results.into_iter().enumerate() {
-            for (j, m) in jobs[i].iter().zip(masks) {
-                Self::sample_done(&mut lk, j, m);
-            }
-            out.extend(o);
-        }
     }
 
     /// チャンクの中の、want に当たるブロックの位置を全部 out へ（palette に無いサブチャンクは飛ばす。
@@ -1355,6 +1506,7 @@ impl KwfWorld {
 
     /// ブロックエンティティをまとめて書く（チャンクごとに 1 回だけ読み直して書く。写しも作らない）。書けた数を返す。
     pub fn set_block_entities(&self, items: Vec<([i32; 3], Option<nbt::Compound>)>, blocks: &Blocks, fallback: u32) -> usize {
+        BE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut by_chunk: HashMap<ChunkPos, Vec<([i32; 3], Option<nbt::Compound>)>> = HashMap::new();
         for (p, be) in items {
             by_chunk.entry(ChunkPos { x: p[0] >> 4, z: p[2] >> 4, dim: self.dim }).or_default().push((p, be));
@@ -1960,6 +2112,10 @@ pub fn read_block_entities(b: &[u8]) -> Vec<nbt::Compound> {
 
 /// ブロックエンティティの生の並びを、読まずに区切る（位置 x y z と、その 1 つのバイトの範囲）。
 /// 壊れた所から後ろは区切らない（範囲の終わりが全体の長さに届かない）。
+/// ブロック・ブロックエンティティを書き換えるたびに増える番号（スクリプトが入れ物を読むときの写しを捨てる目印。
+/// 12/13 Earth: アドオンが入れ物を 1 マスずつ読むたびにチャンクのブロックエンティティを全部読み直し、tick が 55 ms になった）
+pub static BE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn index_block_entities(b: &[u8]) -> Vec<(Option<[i32; 3]>, std::ops::Range<usize>)> {
     let mut out = vec![];
     let mut i = 0usize;

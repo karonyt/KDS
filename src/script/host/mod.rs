@@ -88,6 +88,19 @@ pub(super) fn js_str<'js>(c: &Ctx<'js>, s: &str) -> Result<Value<'js>> {
     s.into_js(c)
 }
 
+/// ワールドから読んだ rid を ScriptAPI に見せる形へ（流れる水・溶岩は、同じ liquid_depth の water・lava に）。
+/// BDS 1.26.70.3: 流れている水（liquid_depth 1〜6）・溶岩も、setblock・setType で置いた flowing_water・flowing_lava も、
+/// Block.typeId・type・permutation・matches・getBlocks の includeTypes では minecraft:water・lava（flowing_* には合わない）。
+/// BlockPermutation.resolve("minecraft:flowing_water") と BlockTypes.get・getAll では flowing_* のまま
+/// （tools/eye-water/script-flow.sh）。
+pub(crate) fn view_rid(sh: &crate::game::session::Shared, rid: u32) -> u32 {
+    let k = crate::game::ticking::kind::kinds(sh);
+    match k.liq(rid) {
+        Some((t, depth, falling, false)) => k.liquid_rid(t, depth, falling, true),
+        _ => rid,
+    }
+}
+
 pub(super) fn states_json(c: &Compound) -> serde_json::Value {
     let mut m = serde_json::Map::new();
     for (k, v) in &c.0 {

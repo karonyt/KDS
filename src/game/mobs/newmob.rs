@@ -895,8 +895,6 @@ pub struct World {
     pub spawners: super::spawner::Spawners,
     /// ブロックの時計（カエルの卵が孵る・スニッファーの卵が割れる）: (次元, 位置) → tick
     due: HashMap<(i32, P), u64>,
-    /// 巣の中のミツバチ: (次元, 巣) → (蜜を持つ, 出てくる tick)
-    hives: HashMap<(i32, P), Vec<(bool, u64)>>,
     campfires: super::campfire::Campfires,
 }
 
@@ -933,7 +931,6 @@ fn blocks_tick(m: &mut Mobs, w: &mut World, shared: &Shared, sessions: &mut Hash
     let f = fast();
     let list: Vec<((i32, P), Kind)> = w.spots.at.iter().filter(|(_, k)| matches!(k, Kind::FrogSpawn | Kind::SnifferEgg | Kind::Hive)).map(|(a, b)| (*a, *b)).collect();
     w.due.retain(|k, _| w.spots.at.contains_key(k));
-    w.hives.retain(|k, v| w.spots.at.contains_key(k) || !v.is_empty());
     for ((d, p), k) in list {
         let _dim = crate::game::dim::enter(d);
         let Some(world) = shared.world() else { continue };
@@ -985,48 +982,8 @@ fn blocks_tick(m: &mut Mobs, w: &mut World, shared: &Shared, sessions: &mut Hash
                 }
             }
             Kind::Hive => {
-                let Some(v) = w.hives.get_mut(&(d, p)) else { continue };
-                // 夜と雨の間は出ない
-                if sky < 8 {
-                    continue;
-                }
-                let mut out_now = vec![];
-                v.retain(|&(nectar, at)| {
-                    if now >= at {
-                        out_now.push(nectar);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if out_now.is_empty() {
-                    continue;
-                }
-                let mut level = state::get_i(&shared.blocks, rid, "honey_level").unwrap_or(0);
-                // 巣の前（direction: 0 南・1 西・2 北・3 東）
-                let dir = state::get_i(&shared.blocks, rid, "direction").unwrap_or(0);
-                let front = match dir {
-                    1 => [p[0] - 1, p[1], p[2]],
-                    2 => [p[0], p[1], p[2] - 1],
-                    3 => [p[0] + 1, p[1], p[2]],
-                    _ => [p[0], p[1], p[2] + 1],
-                };
-                for nectar in out_now {
-                    if nectar {
-                        level = (level + 1).min(5);
-                    }
-                    if let Some(def) = tables().find("minecraft:bee") {
-                        let rid2 = m.spawn(shared, def, [front[0] as f32 + 0.5, front[1] as f32 + 0.2, front[2] as f32 + 0.5], rng.f32() * 360.0, true);
-                        if let Some(b) = m.list.get_mut(&rid2) {
-                            b.ai.x.home = Some(p);
-                            b.ai.x.cd = b.age + 200;
-                        }
-                    }
-                }
-                let r2 = state::set(&shared.blocks, rid, &[("honey_level", V::I(level))]);
-                if r2 != rid {
-                    put_block(shared, sessions, out, p, r2);
-                }
+                // 中のハチはブロックエンティティ（Occupants）に持つ（hive.rs）
+                super::hive::tick(m, shared, sessions, out, rng, p, rid, sky, 20);
             }
             _ => {}
         }
@@ -1126,7 +1083,13 @@ fn frog_tick(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashMap<Con
             let above = world.block_at([p[0], p[1] + 1, p[2]], &shared.blocks, shared.air, shared.fallback_block).unwrap_or(0);
             if state::short(&shared.blocks, b) == "water" && above == shared.air {
                 if let Some(r) = spawn_rid {
-                    put_block(shared, sessions, out, [p[0], p[1] + 1, p[2]], r);
+                    // karo.blockChange（Mob。source はカエル）: 止められたら産まない
+                    let q = [p[0], p[1] + 1, p[2]];
+                    let src = m.list.get(&rid).map(crate::script::kevents_blocks::mob_src);
+                    if crate::script::kevents_blocks::guard(shared, dim, q, r, crate::script::kevents_blocks::MOB, &|| src.clone().unwrap_or_default(), || true).is_none() {
+                        break;
+                    }
+                    put_block(shared, sessions, out, q, r);
                     out.broadcast(sessions, &mob_sound("lay_spawn", center(p), "minecraft:frog"), None);
                     m.list.get_mut(&rid).unwrap().ai.x.flag = false;
                 }
@@ -1388,14 +1351,10 @@ fn bee_tick(m: &mut Mobs, w: &mut World, rid: u64, shared: &Shared, out: &mut Ou
             mb.ai.x.spot = Some(c);
             if d2(c, pos) < 1.5 * 1.5 {
                 // 巣に入る
-                let back = age + if fast() { 100 } else if nectar { 2400 } else { 600 };
-                let list = w.hives.entry((dim, h)).or_default();
-                if list.len() < 3 {
-                    list.push((nectar, m.tick + (back - age)));
-                    m.remove(shared, rid, out);
-                    if dbg() {
-                        eprintln!("ミツバチ: {rid} が巣 {:?} に入った（蜜 {nectar}）", h);
-                    }
+                // BDS 1.26.70.3 の TicksLeftToStay（蜜なしで入ると 600 から減っていた）
+                let stay = if fast() { 100 } else if nectar { 2400 } else { 600 };
+                if super::hive::enter(m, shared, rid, h, stay, out) && dbg() {
+                    eprintln!("ミツバチ: {rid} が巣 {:?} に入った（蜜 {nectar}）", h);
                 }
             }
             return;
@@ -1506,17 +1465,8 @@ pub fn use_block(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, s
                         mb.ai.target = Some(id);
                     }
                 }
-                // 中にいる子も出てきて怒る
-                let inside = ents.mobs.newworld.hives.remove(&(dim, p)).unwrap_or_default();
-                if let Some(def) = tables().find("minecraft:bee") {
-                    for _ in inside {
-                        let r = ents.mobs.spawn(shared, def, [c[0], c[1] + 0.6, c[2]], rng.f32() * 360.0, true);
-                        if let Some(b) = ents.mobs.list.get_mut(&r) {
-                            b.ai.target = Some(id);
-                            b.ai.x.home = Some(p);
-                        }
-                    }
-                }
+                // 中にいる子も出てきて怒る（ブロックエンティティの Occupants から。hive.rs）
+                super::hive::release_from_block(&mut ents.mobs, shared, p, Some(id), rng);
             }
             true
         }

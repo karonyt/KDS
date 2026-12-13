@@ -467,6 +467,9 @@ func main() {
 		useBlkTest(conn, gd, name, give)
 	}
 	// ロケーターバー（locbar.go・tools/addon-run/lb-probe）
+	if mode == "sapimiss" {
+		sapimissTest(conn, gd, name)
+	}
 	if mode == "locbar" {
 		locbarTest(conn, gd, name)
 	}
@@ -502,6 +505,47 @@ func main() {
 	if mode == "s2probe" {
 		scriptS2Probe(conn, gd, name)
 	}
+	// karo だけのイベント（kevents*.go。試験パック script-pack/KaroScriptK*）
+	if mode == "kevents" {
+		kEventsTest(conn, gd, name)
+	}
+	// ==== A: kev-blocks ここから ====
+	if mode == "kevblocks" {
+		kevBlocksTest(conn, gd, name)
+	}
+	// ==== A ここまで ====
+
+	if mode == "itemdp" || mode == "itemdp2" {
+		itemDPTest(conn, gd, name, mode == "itemdp2")
+	}
+	if mode == "chesttake" {
+		chestTakeTest(conn, gd, name)
+	}
+	// ==== B: kev-cont ここから ====
+	if mode == "kevcont" {
+		kevContTest(conn, gd, name)
+	}
+	// ==== B ここまで ====
+
+	// ==== C: kev-dmg ここから ====
+	if mode == "kevdmg" {
+		kevDmgTest(conn, gd, name)
+	}
+	// ==== C ここまで ====
+
+	// ==== D: kev-text ここから ====
+	if mode == "kevtext" {
+		kevTextTest(conn, gd, name)
+	}
+	// ==== D ここまで ====
+
+	// ==== E: kev-work ここから ====
+	// 作業台・取引・エンチャント・金床・砥石・かまど・醸造・ベッド・落とす（kevwork.go・script-pack/KaroScriptKW）
+	if mode == "kevwork" {
+		kWorkTest(conn, gd, name)
+	}
+	// ==== E ここまで ====
+
 	// ScriptAPI の操作で起きるイベント・飛び道具・名札（scriptev.go）
 	if mode == "scriptev" {
 		scriptEVTest(conn, gd, name)
@@ -827,6 +871,10 @@ func main() {
 	if mode == "frame" {
 		go frameTest(conn, gd, name, cmd, hold, itemID)
 	}
+	// karo だけのイベント（kev.go。script-pack/KaroScriptKEV を入れたワールドで）
+	if mode == "kevframe" {
+		go kevFrameTest(conn, gd, name, cmd, hold, itemID)
+	}
 	if mode == "copper" {
 		go copperTest(conn, gd, name, cmd, hold, itemID)
 	}
@@ -938,10 +986,14 @@ func main() {
 		time.Sleep(400 * time.Millisecond)
 	}
 	// 地図・旗の試験（map.go）
-	if mode == "map" || mode == "banner" {
+	if mode == "map" || mode == "banner" || mode == "mapcopy" || mode == "craftmulti" {
 		tools := stationTools{cmd: cmd, hold: hold, useAir: useAir, move: move, itemID: itemID, openBlock: openBlock, place: place, takeOut: takeOut, slotInfo: slotInfo}
 		if mode == "map" {
 			go mapTest(conn, gd, name, tools)
+		} else if mode == "mapcopy" {
+			go mapCopyTest(conn, gd, name, tools)
+		} else if mode == "craftmulti" {
+			go craftMultiTest(conn, gd, name, tools)
 		} else {
 			go bannerTest(conn, gd, name, tools)
 		}

@@ -244,6 +244,8 @@ fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("KARO_PORT").ok().and_then(|p| p.parse().ok()).or(prop_port).unwrap_or(39140);
     let udp_port: Option<u16> = std::env::var("KARO_UDP_PORT").ok().and_then(|p| p.parse().ok()).or(prop_udp);
     let public_ip: Option<std::net::IpAddr> = std::env::var("KARO_PUBLIC_IP").ok().and_then(|p| p.parse().ok()).or(prop_ip);
+    // 外に知らせる UDP の番号（KARO_PUBLIC_UDP_PORT。無ければ server-udp-ports の外の番号）
+    let public_udp_port: Option<u16> = std::env::var("KARO_PUBLIC_UDP_PORT").ok().and_then(|p| p.parse().ok()).or_else(|| config.public_udp_from_props());
     karo_server::game::perf::mem_mark("設定");
     // BDS の起動の行（Starting Server・Version・Level Name など）
     let level_name = config.props.get("level-name").cloned().unwrap_or_else(|| "Bedrock level".into());
@@ -321,6 +323,7 @@ fn main() -> std::io::Result<()> {
             // KARO_UDP_PORT・KARO_PUBLIC_IP: VPS 経由で外から入れるとき（BDS の server-udp-ports=IP:UDP:TCP と同じ）
             udp_port,
             public_ip,
+            public_udp_port,
         })?),
     };
     // チャンクの読み出し（2 本）と、保存（1 本）のスレッド
@@ -458,6 +461,8 @@ fn main() -> std::io::Result<()> {
     karo_server::console::start_stdin();
     // 「Player connected」を出した人（抜けたときに「Player disconnected」を出す）
     let mut announced: std::collections::HashSet<ConnId> = std::collections::HashSet::new();
+    // ほかの karo への口（鯖移動で運んだ地図の絵を渡す。KARO_PEER_URL・KARO_PEER_TOKEN があるときだけ答える）
+    let _ = karo_server::nethernet::http::PEER_MAP.set(karo_server::game::maps::peer_serve);
     let handoff_ents = root.join("handoff-entities.nbt");
 
     let mut sessions: HashMap<ConnId, Session> = HashMap::new();
@@ -999,6 +1004,10 @@ fn main() -> std::io::Result<()> {
             }
             None => false,
         });
+        // 送る前の packetSend（ScriptAPI。購読が無ければすぐ戻る）
+        if tick_advanced {
+            karo_server::script::packet_send(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, tick);
+        }
         // 溜まったものを送る（コマンドなどで自分の箱に入れたものも）
         if tick_advanced {
             for (&id, s) in sessions.iter_mut() {

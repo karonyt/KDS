@@ -677,6 +677,49 @@ fn main() {
                 println!("確認NG: 同じ {ok}・違う {ng}・空気でない {solid}");
             }
         }
+        "emptycheck" => {
+            // emptycheck <ワールド> [数]（KARO_DIM）: 地形生成で作った（Data3D あり・BDS の 0x3f/0x40 なし）のに、サブチャンクが 1 つも無い
+            // （全部空気の）チャンクを、今の地形生成で作り直して、本当に全部空気か確かめる。空気でないものがあれば、穴として保存されている
+            use karo_server::world::kwf;
+            let root = std::path::Path::new(&a[2]);
+            let max: usize = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+            let seed = worldgen::server::seed_of(root).unwrap_or(0);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut cache = worldgen::pool::ProtoCache::new(256);
+            let (mut seen, mut empty_ok, mut holes) = (0usize, 0usize, vec![]);
+            let mut list = vec![];
+            for (dim, rx, rz) in kwf::list_regions(root).unwrap_or_default() {
+                if dim != dimk() {
+                    continue;
+                }
+                let Ok(mut r) = kwf::Region::open(&kwf::region_path(root, dim, rx, rz)) else { continue };
+                for (lx, lz) in r.present() {
+                    let (cx, cz) = (rx * 32 + lx, rz * 32 + lz);
+                    let Ok(Some(c)) = r.read(ChunkPos { x: cx, z: cz, dim }) else { continue };
+                    seen += 1;
+                    let has = |t: u8| c.entries.iter().any(|e| e.tag == t && e.sub.is_none());
+                    if has(bedrock::TAG_DATA3D) && !has(0x3f) && !has(0x40) && !c.entries.iter().any(|e| e.sub.is_some()) {
+                        list.push((cx, cz));
+                    }
+                }
+            }
+            // 近いものを続けて作ると 1 段目の写しが効く
+            list.sort_by_key(|&(x, z)| (z, x));
+            let n = list.len();
+            for &(cx, cz) in list.iter().take(max) {
+                let g = worldgen::pool::generate(&ow, &mut cache, cx, cz);
+                let solid = g.blocks.iter().filter(|&&b| b != worldgen::blocks::AIR).count();
+                if solid == 0 {
+                    empty_ok += 1;
+                } else {
+                    holes.push((cx, cz, solid));
+                }
+            }
+            println!("チャンク {seen}・作ったのに全部空気 {n}（見たのは {}）: 作り直しても空気 {empty_ok}・作り直すと地形がある {}", n.min(max), holes.len());
+            for (cx, cz, s) in holes.iter().take(30) {
+                println!("  穴: {cx},{cz}（x {}〜{} z {}〜{}）作り直すと空気でないブロック {s}", cx * 16, cx * 16 + 15, cz * 16, cz * 16 + 15);
+            }
+        }
         "flatcheck" => {
             // フラットの試験: <前のワールド> <後のワールド>。後にだけある地上のチャンクの柱が、level.dat の層どおりか
             use karo_server::world::kwf;

@@ -54,6 +54,8 @@ pub enum K {
     Mycelium,
     Leaves,
     Ice,
+    /// 薄氷（氷渡りで出来る。frost.rs）
+    FrostedIce,
     Snow,
     Fire,
     SoulFire,
@@ -134,6 +136,12 @@ fn displacer(n: &str) -> u8 {
     if n == "end_rod" || n == "lever" || n.starts_with("light_block") {
         return 2;
     }
+    // 流れる水も入る（BDS 1.26.70.3: 横から流れてきた水で水を含み、そのまま先へ流れた。tools/eye-water/flow.py）
+    if matches!(n, "seagrass" | "kelp" | "sea_pickle" | "unpowered_comparator" | "powered_comparator" | "unpowered_repeater" | "powered_repeater" | "tripwire_hook" | "trip_wire" | "big_dripleaf" | "small_dripleaf_block")
+        || (n.ends_with("_coral_fan") && !n.starts_with("dead_"))
+    {
+        return 2;
+    }
     if n.ends_with("_slab") && !n.contains("double_") {
         return 3;
     }
@@ -165,14 +173,38 @@ fn displacer(n: &str) -> u8 {
         || n.ends_with("_skull")
         || n.ends_with("_head")
         || n.ends_with("_stairs")
+        // BDS 1.26.70.3 で水の中に置いて水を含んだ物（12/13 tools/eye-water で全数を測った。前はこれらを置くと水が消えた）
+        || WATERLOGGABLE_MORE.contains(&n)
+        || n.ends_with("_button")
+        || n.ends_with("pressure_plate")
+        || n.ends_with("_shelf")
+        || n.ends_with("lightning_rod")
+        || n.ends_with("copper_chest")
+        || n.ends_with("anvil")
+        || n.ends_with("amethyst_bud")
     {
         return 1;
     }
     0
 }
 
+/// 水を含める物の追加分（BDS 1.26.70.3 の実測。ボタン・感圧板・棚・避雷針・銅のチェスト・金床・アメジストの芽は上の名前の形で）
+const WATERLOGGABLE_MORE: &[&str] = &[
+    "activator_rail", "amethyst_cluster", "bell", "big_dripleaf", "cactus", "calibrated_sculk_sensor", "cocoa", "daylight_detector",
+    "daylight_detector_inverted", "detector_rail", "dried_ghast", "end_portal_frame", "flower_pot", "frog_spawn", "glow_lichen", "golden_rail",
+    "grindstone", "hanging_roots", "heavy_core", "ice_crystal", "icicle", "leaf_litter", "mangrove_propagule", "pink_petals", "pointed_dripstone",
+    "powered_comparator", "rail", "resin_clump", "scaffolding", "sculk_sensor", "sculk_shrieker", "sculk_vein", "small_dripleaf_block",
+    "snow_layer", "standing_banner", "stonecutter_block", "straw_bed", "sulfur_spike", "trip_wire", "tripwire_hook", "turtle_egg",
+    "unpowered_comparator", "unpowered_repeater", "powered_repeater", "web", "wildflowers",
+];
+
 fn removable(n: &str) -> u8 {
+    // サンゴは流れる水で流される（生きた床のサンゴのファンは流れる水も入る物なので、流されずに水を含む。liquid::flow_into）
     if matches!(n, "fire" | "soul_fire" | "end_portal" | "portal" | "water" | "flowing_water" | "lava" | "flowing_lava") || (n.contains("coral") && !n.ends_with("_block")) {
+        return 1;
+    }
+    // 雪の層は流れる水で消える（BDS 1.26.70.3。落とし物は確かめていない）
+    if n == "snow_layer" {
         return 1;
     }
     const EXACT: &[&str] = &[
@@ -187,6 +219,8 @@ fn removable(n: &str) -> u8 {
         || n.ends_with("_sapling")
         || n.ends_with("_tulip")
         || n.ends_with("_carpet")
+        // レール・植木鉢・落ち葉・わらのベッドは流れる水で外れる（BDS 1.26.70.3。水の中に置けば水を含む。落とし物は確かめていない）
+        || matches!(n, "rail" | "golden_rail" | "detector_rail" | "activator_rail" | "flower_pot" | "leaf_litter" | "straw_bed")
         || n.starts_with("colored_torch")
         || n.ends_with("_skull")
         || (n.ends_with("_head") && !n.contains("piston"))
@@ -256,6 +290,7 @@ fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
         "grass_block" => return K::Grass,
         "mycelium" => return K::Mycelium,
         "ice" => return K::Ice,
+        "frosted_ice" => return K::FrostedIce,
         "snow_layer" => return K::Snow,
         "fire" => return K::Fire,
         "soul_fire" => return K::SoulFire,
@@ -313,7 +348,7 @@ fn build(shared: &Shared) -> Kinds {
         };
         info.random = match k {
             K::Crop { .. } | K::Stem { .. } | K::Cane | K::Cactus | K::Bamboo | K::BambooSapling | K::Kelp | K::Wart | K::Cocoa | K::Berry | K::Sapling(_) | K::Tendril { .. } => true,
-            K::Grass | K::Mycelium | K::Ice | K::Snow | K::Fire | K::Farmland | K::Vine | K::LitOre(_) => true,
+            K::Grass | K::Mycelium | K::Ice | K::FrostedIce | K::Snow | K::Fire | K::Farmland | K::Vine | K::LitOre(_) => true,
             // つらら: 根元（attached_bit）でなければとける
             K::Icicle => true,
             // 濃い硫黄: 生成された物・前から置いてあった物にも状態と予約を入れる

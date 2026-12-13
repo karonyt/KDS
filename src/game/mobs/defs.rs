@@ -697,6 +697,15 @@ fn nether_end_fixes(d: &mut MobDef) {
             d.speed = d.speed.max(0.3);
             d.melee_speed = 1.0;
         }
+        // ゾグリン: 人にも近づいて殴る（nearest_attackable_target はゾグリンとクリーパー以外すべて。表は hostile: false・attack 0 で、
+        // 12/13 までは人を狙わなかった。BDS 1.26.70.3 は人を殴る。傷は more.rs の zoglin_damage が 3〜8 に置き換える）
+        "minecraft:zoglin" => {
+            d.brain = Brain::Melee;
+            d.hostile = true;
+            if d.attack <= 0.0 {
+                d.attack = 3.0;
+            }
+        }
         // ガスト: 飛んで火の玉（大）を撃つ
         "minecraft:ghast" => {
             d.flies = true;

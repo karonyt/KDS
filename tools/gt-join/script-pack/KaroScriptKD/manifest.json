@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptKD",
+    "description": "karo-server の karo だけのイベントの試験用（gt-join kevtext: 看板・本・コマンド）",
+    "uuid": "d14d898e-43ab-4721-ac0b-e103bcdbf828",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "11939927-fa52-4404-a80d-46f5765295ec", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

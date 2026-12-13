@@ -119,6 +119,8 @@ pub fn main() -> std::io::Result<()> {
         allow_anonymous: std::env::var("KARO_ALLOW_ANON").is_ok(),
         udp_port: std::env::var("KARO_UDP_PORT").ok().and_then(|p| p.parse().ok()),
         public_ip: std::env::var("KARO_PUBLIC_IP").ok().and_then(|p| p.parse().ok()),
+        // 外の番号が中と違うとき（BDS の server-udp-ports=IP:外:中 の「外」）
+        public_udp_port: std::env::var("KARO_PUBLIC_UDP_PORT").ok().and_then(|p| p.parse().ok()),
     })?;
     // Java 版を同じ番号で（本体の Java の口へ中継）
     if let Some(to) = std::env::var("KARO_GATE_JAVA").ok().and_then(|v| v.trim().parse::<std::net::SocketAddr>().ok()) {

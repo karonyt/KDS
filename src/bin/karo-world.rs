@@ -519,6 +519,71 @@ fn block(world: &Path, x: i32, y: i32, z: i32) -> R<()> {
     Ok(())
 }
 
+/// チャンクの地図: chunkmap <ワールド> <次元> <cx0> <cz0> <cx1> <cz1>。1 文字ずつ（行が z・列が x）
+/// 「 」記録なし・「u」地形の記録なし（ungenerated）・「0」サブチャンクはあるが全部空気・「#」空気でないブロックあり
+/// KARO_CHUNKMAP_TAGS=1 で、チャンクごとの記録（タグ・サブチャンクの y・空気でない数）も出す
+fn chunkmap(world: &Path, dim: i32, c0: (i32, i32), c1: (i32, i32)) -> R<()> {
+    use karo_server::proto::io::Reader;
+    use karo_server::proto::nbt::{self, Enc};
+    let tags = std::env::var_os("KARO_CHUNKMAP_TAGS").is_some();
+    let mut regions: HashMap<(i32, i32), Option<Region>> = HashMap::new();
+    let mut lines = vec![];
+    let mut counts: std::collections::BTreeMap<char, usize> = Default::default();
+    for cz in c0.1..=c1.1 {
+        let mut line = format!("{cz:>6} ");
+        for cx in c0.0..=c1.0 {
+            let pos = ChunkPos { x: cx, z: cz, dim };
+            let r = regions.entry((cx >> 5, cz >> 5)).or_insert_with(|| Region::open(&kwf::region_path(world, dim, cx >> 5, cz >> 5)).ok());
+            let ch = match r {
+                None => ' ',
+                Some(r) => {
+                    let air: Vec<bool> = r.states.list.iter().map(|b| nbt::read_compound(&mut Reader::new(b), Enc::LittleEndian).ok().and_then(|c| c.str("name").map(|n| n.ends_with(":air"))).unwrap_or(false)).collect();
+                    match r.read(pos)? {
+                        None => ' ',
+                        Some(c) if karo_server::world::source::ungenerated(&c) => {
+                            if tags {
+                                println!("{cx} {cz} u {:?}", c.entries.iter().map(|e| format!("{:#x}", e.tag)).collect::<Vec<_>>());
+                            }
+                            'u'
+                        }
+                        Some(c) => {
+                            let mut solid = 0usize;
+                            let mut subs = vec![];
+                            for e in &c.entries {
+                                if let kwf::Payload::Sub { layers, y, .. } = &e.payload {
+                                    subs.push(y.unwrap_or(e.sub.unwrap_or(0)));
+                                    if let Some((h, words, pal)) = layers.first() {
+                                        let bits = *h >> 1;
+                                        for i in 0..4096 {
+                                            let pi = if bits == 0 { 0 } else { let per = 32 / bits as usize; ((words[i / per] >> ((i % per) * bits as usize)) & ((1u32 << bits) - 1)) as usize };
+                                            if !pal.get(pi).is_some_and(|&s| air.get(s as usize).copied().unwrap_or(false)) {
+                                                solid += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if tags {
+                                println!("{cx} {cz} 空気でない {solid} サブチャンク {subs:?} 記録 {:?}", c.entries.iter().filter(|e| e.sub.is_none()).map(|e| format!("{:#x}", e.tag)).collect::<Vec<_>>());
+                            }
+                            if solid > 0 { '#' } else { '0' }
+                        }
+                    }
+                }
+            };
+            *counts.entry(ch).or_default() += 1;
+            line.push(ch);
+        }
+        lines.push(line);
+    }
+    println!("       x {}〜{}", c0.0, c1.0);
+    for l in lines {
+        println!("{l}");
+    }
+    println!("数 {counts:?}");
+    Ok(())
+}
+
 /// 地上のチャンクの真ん中（y）のバイオーム（Data3D）を数え、バイオームごとに最初の 3 チャンクを出す（自然湧きの試験の場所探し）
 fn biomes(world: &Path, y: i32) -> R<()> {
     let blocks = karo_server::data::Blocks::load();
@@ -840,6 +905,10 @@ fn main() -> R<()> {
         Some("savebench") => savebench(&p(2), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(1000), a.get(4).and_then(|v| v.parse().ok()).unwrap_or(3)),
         Some("strongholds") => strongholds(&p(2)),
         Some("hollow") => hollow(&p(2)),
+        Some("chunkmap") => {
+            let n = |i: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+            chunkmap(&p(2), n(3), (n(4), n(5)), (n(6), n(7)))
+        }
         Some("biomes") => biomes(&p(2), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(64)),
         Some("hash") => hash(&p(2)),
         Some("keys") => keys(&p(2)),

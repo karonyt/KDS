@@ -72,9 +72,15 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             let x = m.list.get_mut(&g).unwrap();
             x.ai.goal = Some((feet, 1.0));
             x.ai.look_at = Some([feet[0], feet[1] + 1.6, feet[2]]);
-            if d2(feet, pos) <= 2.5 * 2.5 && x.ai.attack_cd == 0 {
+            // 届く範囲は melee_box_attack（ai.rs の chase_and_hit と同じ四角）: 幅 1.4 の半分 + 0.8 + 人の半分 0.3 = 1.8。
+            // BDS 1.26.70.3 で鈍化 255 のゴーレムを置いて測った（12/13）: 正面 1.80 で当たり 1.82・1.85・2.0 で当たらない・斜め 1.7/1.7 で当たる。
+            // 12/13 までは丸く 2.5 で、2 ブロック先から殴っていた
+            let vy = feet[1] - pos[1];
+            if (feet[0] - pos[0]).abs() <= 1.8 && (feet[2] - pos[2]).abs() <= 1.8 && vy > -1.5 && vy < 2.9 && x.ai.attack_cd == 0 {
                 x.ai.attack_cd = 20;
                 send_to(out, &x.viewers, &pk::actor_event(g, 4, 0));
+                // 殴る音（BDS 1.26.70.3: 体の真ん中 +1.45 で attack。12/13 測った。前は送っていなかった）
+                send_to(out, &x.viewers, &mob_sound("attack", [pos[0], pos[1] + 1.45, pos[2]], "minecraft:iron_golem"));
                 let dmg = difficulty_scale(7.5 + rng.f32() * 14.0, difficulty);
                 if let Some(s) = sessions.get_mut(&pid) {
                     let src = crate::game::survival::Source { key: "death.attack.mob", armour: true, resistance: true, fire: false, attacker: Some("%entity.iron_golem.name".into()) };

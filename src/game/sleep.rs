@@ -190,6 +190,10 @@ pub fn use_bed(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: 
         out.push(id, bed_text("tile.bed.notSafe"));
         return true;
     }
+    // karo.beforeEvents.playerSleep（止めたら眠らない。出現地点はもう決まっている＝統合版でも眠れなくても決まる）
+    if crate::script::kevents_work::sleep_before(&sessions[&id], shared, d, head, c.get(head)) {
+        return true;
+    }
     // 眠る: ベッドの上へ（PMMP と同じく +0.5, +0.5625, +0.5）、occupied_bit を立てる
     let me = sessions.get_mut(&id).unwrap();
     me.body.sleeping = Some(head);
@@ -200,7 +204,7 @@ pub fn use_bed(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: 
     set_occupied(c, sessions, out, head, true);
     // 「〜がベッドで眠っています。朝にするにはあと N 人」
     let (sleeping, _, need) = counts(sessions, shared, false);
-    if need > sleeping {
+    if need > sleeping && shared.body.gamerules.bool("showbedmessages") {
         let rest = (need - sleeping).to_string();
         for (&o, s) in sessions.iter() {
             if s.state == State::InGame && s.dim == dim::OVERWORLD && o != id {
@@ -209,6 +213,7 @@ pub fn use_bed(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: 
         }
     }
     eprintln!("眠る: {name} {:?}（{sleeping}/{need}）", head);
+    crate::script::kevents_work::slept(&sessions[&id], shared, d, head, c.get(head));
     true
 }
 
@@ -279,6 +284,9 @@ fn stand_spot(c: &Ctx, parts: &[[i32; 3]], top: f32) -> Option<[f32; 3]> {
 
 /// 生き返る次元と場所（目の高さ）。ベッド・アンカーが無ければ世界の出現地点（/spawnpoint）へ、知らせを出す。
 pub fn respawn_target(s: &mut Session, shared: &Shared) -> (i32, [f32; 3]) {
+    if s.extra.bed.is_some_and(|(p, d)| !super::world_state::sane_block(p) || !dim::known(d)) {
+        s.extra.bed = None;
+    }
     if let Some((bp, d)) = s.extra.bed {
         let _dim = dim::enter(d);
         if let Some(c) = Ctx::new(shared) {
@@ -313,12 +321,16 @@ pub fn respawn_target(s: &mut Session, shared: &Shared) -> (i32, [f32; 3]) {
         }
     }
     // /spawnpoint・setSpawnPoint で別の次元を決めていればそこ（無くなった独自の次元はオーバーワールド）
+    // 使えない出現地点（BDS の「無し」= i32::MIN など）は捨てて世界の出現地点へ（world_state::spawn_point も同じ所で飛ばす）
+    if s.extra.spawn_point.is_some_and(|p| !super::world_state::sane_block(p)) {
+        s.extra.spawn_point = None;
+    }
     let d = if s.extra.spawn_point.is_some() && dim::known(s.extra.spawn_dim) { s.extra.spawn_dim } else { dim::OVERWORLD };
     (d, super::world_state::spawn_point(shared.spawn, &shared.ws, Some(&s.extra)))
 }
 
-/// 起きた人の後始末（ベッドを空ける・起きる動き）
-fn woke(sessions: &HashMap<ConnId, Session>, shared: &Shared, id: ConnId, bed: [i32; 3], d: i32, out: &mut Outbox) {
+/// 起きた人の後始末（ベッドを空ける・起きる動き）。reason は karo.afterEvents.playerWake の理由
+fn woke(sessions: &HashMap<ConnId, Session>, shared: &Shared, id: ConnId, bed: [i32; 3], d: i32, out: &mut Outbox, reason: &str) {
     let _dim = dim::enter(d);
     if let Some(c) = Ctx::new(shared) {
         // わらのベッドは、起きると壊れる（BDS 1.26.70.3: 両方の場所にかけら 2021 → 空気 → 音 straw_bed.break_leave。頭の角から）
@@ -345,6 +357,7 @@ fn woke(sessions: &HashMap<ConnId, Session>, shared: &Shared, id: ConnId, bed: [
     if let Some(s) = sessions.get(&id) {
         out.broadcast(sessions, &pk::animate(3, s.runtime_id, 0.0), None);
         eprintln!("起きる: {}", s.identity.display_name);
+        crate::script::kevents_work::woke(s, shared, d, bed, reason);
     }
 }
 
@@ -366,12 +379,20 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     let mut gone = vec![];
     for (&id, &(bed, d)) in &sleepers {
         let Some(s) = sessions.get_mut(&id) else {
-            gone.push((id, bed, d));
+            gone.push((id, bed, d, "Left"));
             continue;
         };
         if s.state != State::InGame || s.dead || s.dim != d || s.body.sleeping != Some(bed) || !night {
+            // 理由（karo.afterEvents.playerWake）: 死んだ・次元を移った・自分で起きた（降りる・ほかの所へ動かされた）・朝（雨が止んだ）
+            let reason = if s.dead {
+                "Died"
+            } else if s.state != State::InGame || s.body.sleeping != Some(bed) || s.dim != d {
+                "Left"
+            } else {
+                "Morning"
+            };
             s.body.sleeping = None;
-            gone.push((id, bed, d));
+            gone.push((id, bed, d, reason));
             continue;
         }
         s.body.sleep_ticks += 1;
@@ -381,13 +402,13 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
             let ok = Ctx::new(shared).is_some_and(|c| is_bed(c.name(c.get(bed))));
             if !ok {
                 s.body.sleeping = None;
-                gone.push((id, bed, d));
+                gone.push((id, bed, d, "BedBroken"));
             }
         }
     }
-    for (id, bed, d) in gone {
+    for (id, bed, d, reason) in gone {
         with(|s| s.sleepers.remove(&id));
-        woke(sessions, shared, id, bed, d, out);
+        woke(sessions, shared, id, bed, d, out, reason);
     }
     // 夜を飛ばす: 5 秒以上眠っている人が必要な数に届いた（割合が 100 を超えると飛ばない）
     let pct = super::world_state::rule_int(&shared.body.gamerules, "playerssleepingpercentage", 100);
@@ -417,7 +438,7 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         if let Some(s) = sessions.get_mut(&id) {
             s.body.sleeping = None;
         }
-        woke(sessions, shared, id, bed, d, out);
+        woke(sessions, shared, id, bed, d, out, "Morning");
     }
 }
 
