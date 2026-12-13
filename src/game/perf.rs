@@ -58,9 +58,9 @@ pub fn latency_packet(v: i64) -> Vec<u8> {
     })
 }
 
-/// 返ってきた値が送ったものと同じか（そのまま・1000 倍・1/1000）
+/// 返ってきた値が送ったものと同じか（そのまま・1000 倍・100 万倍・1/1000。12/13 26.70 のクライアントは 100 万倍で返した）
 pub fn matches(sent: i64, got: i64) -> bool {
-    got == sent || got == sent.wrapping_mul(1000) || got.wrapping_mul(1000) == sent
+    got == sent || got == sent.wrapping_mul(1000) || got == sent.wrapping_mul(1_000_000) || got.wrapping_mul(1000) == sent
 }
 
 /// 1 回の処理を段階ごとに測り、重かった（25 ms 以上）ときだけ内訳をログに出す（1 秒に 1 回まで）。

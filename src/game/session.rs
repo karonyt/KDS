@@ -1264,6 +1264,8 @@ impl Session {
                     let ms = at.elapsed().as_secs_f32() * 1000.0;
                     self.ping_ms = Some(ms);
                     self.events.push(Event::PingResult(to, ms));
+                } else if !self.ping_wait.is_empty() {
+                    eprintln!("ping: {} の返事 {got} が送った値 {:?} と合わない", self.identity.display_name, self.ping_wait.iter().map(|w| w.0).collect::<Vec<_>>());
                 }
             }
             (State::InGame, 34) => {
