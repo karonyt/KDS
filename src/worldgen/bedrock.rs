@@ -109,7 +109,12 @@ pub fn to_bedrock(j: &JState) -> (String, Vec<(String, BVal)>) {
         }
         st.push(("multi_face_direction_bits".into(), BVal::I(bits)));
     }
-    if matches!(short, "brown_mushroom_block" | "red_mushroom_block" | "mushroom_stem") {
+    if short == "chorus_plant" {
+        for k in ["down", "up", "north", "south", "west", "east"] {
+            st.push((format!("minecraft:connection_{k}"), BVal::B(p(k) == Some("true"))));
+        }
+    }
+    if matches!(short, "brown_mushroom_block"| "red_mushroom_block" | "mushroom_stem") {
         // 上と横が皮（14 = 全面の皮、15 = 全面の柄、10 = 柄）
         let bits = if short == "mushroom_stem" { 10 } else { 14 };
         st.push(("huge_mushroom_bits".into(), BVal::I(bits)));

@@ -673,7 +673,7 @@ enum Conf {
     // ---- エンド ----
     EndSpike { obsidian: u16, bars: u16, bedrock: u16, fire: u16 },
     EndGateway { gateway: u16, bedrock: u16 },
-    Chorus { plant: u16, flower: u16, support: usize },
+    Chorus { plant: u16, flower: u16, support: usize, plants: Box<[u16; 64]> },
     EndIsland(u16),
     EndPlatform(u16),
     /// pointed_dripstone（1.21.11。26.x の speleothem と同じ）
@@ -1273,7 +1273,7 @@ impl Parser<'_> {
             })),
             "end_spike" => Conf::EndSpike { obsidian: self.reg.id("obsidian", &[]), bars: self.reg.id("iron_bars", &[]), bedrock: self.reg.id("bedrock", &[]), fire: self.reg.id("fire", &[("age", "0")]) },
             "end_gateway" => Conf::EndGateway { gateway: self.reg.id("end_gateway", &[]), bedrock: self.reg.id("bedrock", &[]) },
-            "chorus_plant" => Conf::Chorus { plant: self.reg.id("chorus_plant", &[]), flower: self.reg.id("chorus_flower", &[("age", "5")]), support: self.blocks_set(&Value::String("minecraft:end_stone".into())) },
+            "chorus_plant" => Conf::Chorus { plant: self.reg.id("chorus_plant", &[]), plants: Box::new(std::array::from_fn(|m| { let b = |i: usize| if m >> i & 1 == 1 { "true" } else { "false" }; self.reg.id("chorus_plant", &[("down", b(0)), ("up", b(1)), ("north", b(2)), ("south", b(3)), ("west", b(4)), ("east", b(5))]) })), flower: self.reg.id("chorus_flower", &[("age", "5")]), support: self.blocks_set(&Value::String("minecraft:end_stone".into())) },
             "end_island" => Conf::EndIsland(self.reg.id("end_stone", &[])),
             "end_platform" => Conf::EndPlatform(self.reg.id("obsidian", &[])),
             "pointed_dripstone" => Conf::Pointed {
@@ -2471,10 +2471,27 @@ impl Features {
                 }
                 true
             }
-            Conf::Chorus { plant, flower, support } => {
+            Conf::Chorus { plant, flower, support, plants } => {
                 if self.cls.air[w.get(x, y, z) as usize] && self.is(w, *support, x, y - 1, z) {
                     w.set(x, y, z, *plant);
                     self.chorus(w, r, *plant, *flower, (x, y, z), (x, y, z), 8, 0);
+                    // 統合版 26.70 の茎は 6 方向のつながりを状態で持つ（無いと玉が切れて見える）
+                    let is_plant = |b: u16| b == *plant || plants.contains(&b);
+                    for px in x - 8..=x + 8 {
+                        for pz in z - 8..=z + 8 {
+                            for py in y..y + 40 {
+                                if !is_plant(w.get(px, py, pz)) {
+                                    continue;
+                                }
+                                let c = |dx: i32, dy: i32, dz: i32| {
+                                    let b = w.get(px + dx, py + dy, pz + dz);
+                                    is_plant(b) || b == *flower || (dy < 0 && self.is(w, *support, px, py - 1, pz))
+                                };
+                                let m = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)].iter().enumerate().fold(0usize, |m, (i, &(dx, dy, dz))| if c(dx, dy, dz) { m | 1 << i } else { m });
+                                w.set(px, py, pz, plants[m]);
+                            }
+                        }
+                    }
                     true
                 } else {
                     false

@@ -1422,6 +1422,15 @@ pub fn derive(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
     if state::has(blocks, rid, "minecraft:corner") {
         return c.set(rid, &[("minecraft:corner", V::S(stairs_corner(c, p, rid)))]);
     }
+    // コーラスの茎: 26.70 から 6 方向のつながりが状態になった（茎・花へ、下はエンドストーンへも）
+    if n == "chorus_plant" {
+        let mut ch: Vec<(&str, V)> = vec![];
+        for (k, f) in [("minecraft:connection_down", 0u8), ("minecraft:connection_up", 1), ("minecraft:connection_north", 2), ("minecraft:connection_south", 3), ("minecraft:connection_west", 4), ("minecraft:connection_east", 5)] {
+            let sn = c.name(c.get(side(p, f)));
+            ch.push((k, V::B(sn == "chorus_plant" || sn == "chorus_flower" || (f == 0 && sn == "end_stone"))));
+        }
+        return c.set(rid, &ch);
+    }
     let fence = is_fence(n);
     let thin = !fence && is_thin(c, rid);
     if fence || thin {
