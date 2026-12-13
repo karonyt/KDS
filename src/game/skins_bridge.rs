@@ -122,6 +122,7 @@ pub fn on_player_skin(s: &mut Session, r: &mut Reader) -> Result<()> {
     }
     s.skin = skin;
     s.list_pk = std::sync::OnceLock::new();
+    crate::plugins::on_skin_change(s);
     pending().lock().unwrap().insert(s.uuid, Instant::now());
     Ok(())
 }

@@ -371,6 +371,60 @@ fn main() {
             eprintln!("{} チャンク {:?}（1 チャンク {:.1} ms）  RSS(最大) {} KB", n * n, el, el.as_secs_f64() * 1000.0 / (n * n) as f64, rss_kb());
             st.print("karo-server");
         }
+        "coral" => {
+            // karo-worldgen coral <種> <cx> <cz> <n>: サンゴの柱の長さ・水面までの近さ・サンゴの上の海草・水の層が要るのに無い物を数える
+            let seed: i64 = a[2].parse().unwrap();
+            let (cx, cz, n): (i32, i32, i32) = (a[3].parse().unwrap(), a[4].parse().unwrap(), a[5].parse().unwrap());
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut cache = worldgen::pool::ProtoCache::new(128);
+            let (mut blocks, mut runs, mut grass_on, mut near, mut fans, mut fans_dry) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut hist = [0u64; 24];
+            for i in 0..n {
+                for j in 0..n {
+                    let g = worldgen::pool::generate(&ow, &mut cache, cx + i, cz + j);
+                    let h = g.height as usize;
+                    let name = |b: u16| ow.reg.name(b).trim_start_matches("minecraft:").to_string();
+                    if std::env::var("CORAL_PER").is_ok() {
+                        let n = g.blocks.iter().filter(|&&b| { let s = ow.reg.name(b); s.ends_with("_coral_block") && !s.contains("dead") }).count();
+                        let f = g.blocks.iter().filter(|&&b| { let s = ow.reg.name(b); s.ends_with("_coral") || s.ends_with("_coral_fan") || s.ends_with("_coral_wall_fan") }).count();
+                        let sg = g.blocks.iter().filter(|&&b| ow.reg.name(b).contains("seagrass")).count();
+                        println!("per {} {} {n} {f} {sg}", cx + i, cz + j);
+                    }
+                    for c in 0..256 {
+                        let col = &g.blocks[c * h..(c + 1) * h];
+                        let mut run = 0usize;
+                        for yi in 0..=h {
+                            let nm = if yi < h { name(col[yi]) } else { String::new() };
+                            let is_block = nm.ends_with("_coral_block") && !nm.starts_with("dead");
+                            if is_block {
+                                blocks += 1;
+                                run += 1;
+                                // 上 3 つのうちに水が無い（水面のすぐ下）
+                                if (1..=3).any(|d| yi + d < h && name(col[yi + d]) == "air") {
+                                    near += 1;
+                                }
+                                if yi + 1 < h && name(col[yi + 1]).contains("seagrass") {
+                                    grass_on += 1;
+                                }
+                            } else if run > 0 {
+                                runs += 1;
+                                hist[run.min(23)] += 1;
+                                run = 0;
+                            }
+                            if yi < h && (nm.ends_with("_coral") || nm.ends_with("_coral_fan") || nm.ends_with("_coral_wall_fan") || nm == "sea_pickle") {
+                                fans += 1;
+                                let st = ow.reg.get(col[yi]);
+                                if !st.props.iter().any(|(k, v)| k == "waterlogged" && v == "true") {
+                                    fans_dry += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!("サンゴブロック {blocks}・柱 {runs}（平均 {:.2}）・長さの分布 {:?}", blocks as f64 / runs.max(1) as f64, &hist[1..]);
+            println!("水面から 3 以内のサンゴブロック {near}・サンゴブロックの上の海草 {grass_on}・サンゴ/扇/シーピクルス {fans}（waterlogged なし {fans_dry}）");
+        }
         "seam" => {
             // チャンクの境目の段差を数える: seam <種> <cx> <cz> <n> [proto]
             // 地面（is_terrain）の高さと葉のいちばん上を柱ごとに求め、となりの柱との差が 2 以上の組を、境目をまたぐ組とチャンクの中の組で分けて数える。

@@ -292,6 +292,7 @@ fn main() -> std::io::Result<()> {
     karo_server::game::perf::mem_mark("アンチチート");
     // スクリプト（ScriptAPI）。スクリプトのあるパックが無ければ何もしない（src/script）
     karo_server::script::init(&root, std::env::var("KARO_WORLD").ok().as_deref().map(std::path::Path::new), &shared);
+    karo_server::plugins::init(&root, &shared.config.props);
     karo_server::game::perf::mem_mark("スクリプト");
     // 待ち受けは読み込み（スクリプトも）が終わってから（途中で入ろうとした人が待たされて切れないように）
     // KARO_GATE=<ソケット> なら入口（karo-gate）を通す。無ければ自分で NetherNet を持つ。
@@ -824,6 +825,7 @@ fn main() -> std::io::Result<()> {
         // スクリプト（ScriptAPI。動いていなければ何もしない。src/script）
         for t in (ticked + 1).max(tick.saturating_sub(4))..=tick {
             karo_server::script::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
+            karo_server::plugins::tick(&sessions, &mut outbox);
         }
         lap.mark("スクリプト");
         // 標準入力のコマンド（BDS のコンソールと同じ。src/console.rs）

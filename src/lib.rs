@@ -16,6 +16,7 @@ pub mod java;
 pub mod game;
 pub mod nethernet;
 pub mod os;
+pub mod plugins;
 pub mod proto;
 pub mod raknet;
 pub mod script;

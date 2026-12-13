@@ -197,6 +197,8 @@ struct Cls {
     snowy: Vec<Option<u16>>,
     bedrock: Vec<bool>,
     kelp: Vec<bool>,
+    /// 水の流体を持つ（海草・背の高い海草・昆布・waterlogged=true）。Java の getFluidState が水源
+    wet: Vec<bool>,
     ice: Vec<bool>,
     nether_soil: Vec<bool>,
     /// 上の面で支えられる（isFaceSturdy の近似）
@@ -277,6 +279,10 @@ enum StateP {
 enum Hm {
     WorldSurface,
     OceanFloor,
+    /// *_WG: 地形ができたときの高さ（地物が置いたブロックを数えない。Java 26.3 は地物の間チャンクの状態が TERRAIN で、
+    /// ProtoChunk.setBlockState は TERRAIN の heightmapsAfter＝FINAL の 4 つしか更新しない）
+    WorldSurfaceWg,
+    OceanFloorWg,
     Motion,
     MotionNoLeaves,
 }
@@ -773,8 +779,10 @@ fn shuffle<T>(v: &mut [T], r: &mut Wg) {
 
 fn hm_of(s: &str) -> Hm {
     match s {
-        "WORLD_SURFACE" | "WORLD_SURFACE_WG" => Hm::WorldSurface,
-        "OCEAN_FLOOR" | "OCEAN_FLOOR_WG" => Hm::OceanFloor,
+        "WORLD_SURFACE" => Hm::WorldSurface,
+        "WORLD_SURFACE_WG" => Hm::WorldSurfaceWg,
+        "OCEAN_FLOOR" => Hm::OceanFloor,
+        "OCEAN_FLOOR_WG" => Hm::OceanFloorWg,
         "MOTION_BLOCKING_NO_LEAVES" => Hm::MotionNoLeaves,
         _ => Hm::Motion,
     }
@@ -1696,6 +1704,7 @@ impl Features {
             snowy: vec![None; n],
             bedrock: vec![false; n],
             kelp: vec![false; n],
+            wet: vec![false; n],
             ice: vec![false; n],
             nether_soil: vec![false; n],
         };
@@ -1714,9 +1723,13 @@ impl Features {
             c.sand[i] = t_sand.contains(nm);
             c.bedrock[i] = short == "bedrock";
             c.kelp[i] = short == "kelp" || short == "kelp_plant";
+            c.wet[i] = matches!(short, "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant") || s.props.iter().any(|(k, v)| k == "waterlogged" && v == "true");
             c.ice[i] = matches!(short, "ice" | "packed_ice" | "blue_ice" | "barrier");
             c.nether_soil[i] = matches!(short, "crimson_nylium" | "warped_nylium" | "mycelium" | "soul_soil");
-            let plant = t_flowers.contains(nm) || t_saplings.contains(nm) || nonblock_extra.contains(&nm) || t_repl.contains(nm);
+            // 小さいサンゴ・扇サンゴ（壁の扇も）は当たり判定が無く、動きを止めない（Java も同じ）。前は止めるものとして数えていたので、
+            // その上に海草が生えていた（12/13 運営の報告）
+            let small_coral = short.ends_with("_coral") || short.ends_with("_coral_fan") || short.ends_with("_coral_wall_fan");
+            let plant = t_flowers.contains(nm) || t_saplings.contains(nm) || nonblock_extra.contains(&nm) || t_repl.contains(nm) || small_coral;
             c.motion[i] = !c.air[i] && !c.water[i] && !c.lava[i] && !plant;
             let prop = |k: &str| s.props.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
             const THIN: &[&str] = &[
@@ -1733,7 +1746,8 @@ impl Features {
                 && !matches!(short, "farmland" | "dirt_path" | "soul_sand" | "mud" | "honey_block" | "cactus" | "composter" | "hopper" | "cauldron" | "lava_cauldron" | "water_cauldron" | "powder_snow_cauldron" | "end_portal_frame" | "enchanting_table" | "stonecutter" | "daylight_detector" | "lectern" | "grindstone" | "brewing_stand" | "conduit" | "dragon_egg" | "decorated_pot" | "sniffer_egg" | "big_dripleaf" | "small_dripleaf" | "hanging_roots" | "spore_blossom" | "trapdoor");
             c.falling[i] = matches!(short, "sand" | "red_sand" | "gravel" | "suspicious_sand" | "suspicious_gravel" | "anvil" | "chipped_anvil" | "damaged_anvil" | "dragon_egg" | "scaffolding") || short.ends_with("concrete_powder");
             c.survive[i] = match short {
-                "dead_bush" => Survive::DeadBush,
+                // 乾いた草（26.x）は枯れ木と同じく砂・テラコッタ・土の上だけ（前は Any で、水の上の空中に浮いていた）
+                "dead_bush" | "short_dry_grass" | "tall_dry_grass" => Survive::DeadBush,
                 "cactus" => Survive::Cactus,
                 "sugar_cane" => Survive::SugarCane,
                 "brown_mushroom" | "red_mushroom" => Survive::Mushroom,
@@ -2115,8 +2129,15 @@ impl Features {
                 if !self.survives(w, s, x, y, z) {
                     return false;
                 }
+                // 水に入れない植物（枯れ木など）を水の中に置かない（12/13 資源4 で浅い海の底に枯れ木が並んでいた）
+                if self.cls.water[w.get(x, y, z) as usize] && !self.cls.wet[s as usize] {
+                    return false;
+                }
                 if let Some(up) = self.cls.upper[s as usize] {
-                    if !self.cls.air[w.get(x, y + 1, z) as usize] {
+                    // SimpleBlockFeature（26.3）: 上が空気か、流体が同じで置き換えられるブロック（背の高い海草の上の水）。
+                    // 12/13: 前は空気だけにしていたので、背の高い海草（seagrass_* の simple_block）が 1 本も生えていなかった
+                    let above = w.get(x, y + 1, z);
+                    if !self.cls.air[above as usize] && !(self.cls.wet[s as usize] && above == super::blocks::WATER) {
                         return false;
                     }
                     w.set(x, y, z, s);
@@ -4947,6 +4968,13 @@ impl Region<'_> {
     }
     /// いちばん上の、条件に合うブロックの y+1
     fn height(&self, hm: &Hm, x: i32, z: i32) -> i32 {
+        // 12/13: 前は *_WG も置いたあとの高さを見ていたので、暖かい海のサンゴ（OCEAN_FLOOR_WG）が前のサンゴの上に積み重なり、
+        // 柱になって水面近くまで届いていた（Java 26.3 の同じ種・同じ所: サンゴブロック 5212・柱の長さ最大 6・水面から 3 以内 0）
+        match hm {
+            Hm::OceanFloorWg => return super::structure::Level::height(self, super::structure::Heightmap::OceanFloor, x, z),
+            Hm::WorldSurfaceWg => return super::structure::Level::height(self, super::structure::Heightmap::WorldSurface, x, z),
+            _ => {}
+        }
         let Some((s, c)) = self.slot(x, z) else { return self.min_y };
         let h = self.h as usize;
         let col = &self.blocks[s][c * h..(c + 1) * h];
@@ -4964,8 +4992,8 @@ impl Region<'_> {
         for i in (0..start).rev() {
             let b = col[i] as usize;
             let hit = match hm {
-                Hm::WorldSurface => !cl.air[b],
-                Hm::OceanFloor => cl.motion[b],
+                Hm::WorldSurface | Hm::WorldSurfaceWg => !cl.air[b],
+                Hm::OceanFloor | Hm::OceanFloorWg => cl.motion[b],
                 Hm::Motion => cl.motion[b] || cl.water[b] || cl.lava[b],
                 Hm::MotionNoLeaves => (cl.motion[b] || cl.water[b] || cl.lava[b]) && !cl.leaves[b],
             };

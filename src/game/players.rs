@@ -165,6 +165,7 @@ pub fn process(
                 Event::Joined => {
                     // スクリプト（playerJoin・playerSpawn。src/script）
                     crate::script::on_join(me);
+                    crate::plugins::on_join(me);
                     crate::script::events::bind_conn(id, me.runtime_id);
                     // 自分を全員（自分も含む）の一覧へ。ほかの人を自分へ。
                     let my_list = list_pk(me).clone();

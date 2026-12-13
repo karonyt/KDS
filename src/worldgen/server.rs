@@ -141,7 +141,18 @@ fn vanilla(seed: i64, kind: i32, blocks: &crate::data::Blocks, fallback: u32, ai
     if !missing.is_empty() {
         eprintln!("地形生成: 次元 {kind} で統合版に見つからないブロック {missing:?}");
     }
-    let in_water: Vec<bool> = ow.reg.list.iter().map(|j| matches!(j.name.as_str(), "minecraft:seagrass" | "minecraft:tall_seagrass" | "minecraft:kelp" | "minecraft:kelp_plant") || j.props.iter().any(|(k, v)| k == "waterlogged" && v == "true")).collect();
+    // 12/13: waterlogged を書いていない状態は Java の既定の状態。サンゴ（生きているもの・死んだもの）・サンゴの扇・壁のサンゴの扇・シーピクルスは
+    // 既定が waterlogged=true なので水の層を付ける（地物の random_block #corals・rotated #wall_corals は名前だけで、前は水が被っていなかった）
+    let default_wet = |n: &str| n.ends_with("_coral") || n.ends_with("_coral_fan") || n.ends_with("_coral_wall_fan") || n == "minecraft:sea_pickle";
+    let in_water: Vec<bool> = ow
+        .reg
+        .list
+        .iter()
+        .map(|j| match j.props.iter().find(|(k, _)| k == "waterlogged") {
+            Some((_, v)) => v == "true",
+            None => matches!(j.name.as_str(), "minecraft:seagrass" | "minecraft:tall_seagrass" | "minecraft:kelp" | "minecraft:kelp_plant") || default_wet(&j.name),
+        })
+        .collect();
     let water = hashes[super::blocks::WATER as usize];
     let biome_ids = super::bedrock::biome_ids(&ow.dim.biomes);
     // 1 段目の写しの数（1 つ約 245KB。12/7 160→48: 約 39MB→12MB。KARO_PROTO_CACHE で変えられる）

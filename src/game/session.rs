@@ -551,6 +551,12 @@ impl Session {
         if self.out.is_empty() {
             return None;
         }
+        // プラグインが送る粒の名前を書き換える（src/plugins。動いていなければすぐ戻る）
+        if crate::plugins::active() {
+            if let Some(b) = crate::plugins::rewrite_out(self, &self.out) {
+                self.out = b;
+            }
+        }
         let b = self.codec.encode_body(&self.out);
         self.out.clear();
         Some(b)

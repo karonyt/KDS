@@ -56,7 +56,9 @@ pub fn write_extra(w: &mut Writer, nbt: &Option<Compound>, shield: bool) {
     let (place_on, destroy) = (list("CanPlaceOn"), list("CanDestroy"));
     // バンドルの中身と重さは送らない（窓 125 で送る。bundle.rs）
     let rest = nbt.as_ref().map(|n| {
-        Compound(n.0.iter().filter(|(k, _)| k != "CanPlaceOn" && k != "CanDestroy" && k != super::bundle::CONTENT && k != super::bundle::WEIGHT).cloned().collect())
+        // karo_dp（アイテムの動的プロパティ）はサーバーだけの物で、BDS も送らない。12/13 資源4: Earth から来た 5 万字を超える
+        // karo_dp を送っていて、YUU 137509 が入る途中で固まった（PC・サーバー移動）
+        Compound(n.0.iter().filter(|(k, _)| k != "CanPlaceOn" && k != "CanDestroy" && k != "karo_dp" && k != super::bundle::CONTENT && k != super::bundle::WEIGHT).cloned().collect())
     });
     match &rest {
         Some(n) if !n.0.is_empty() => {
