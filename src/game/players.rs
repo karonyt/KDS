@@ -107,12 +107,26 @@ fn add_player_pk(s: &Session) -> Vec<u8> {
         username: &s.identity.display_name,
         runtime_id: s.runtime_id,
         unique_id: s.runtime_id as i64,
-        position: s.position,
+        // AddPlayer の位置は足元（BDS 1.26.70.3: AddPlayer y=71 のすぐあとに MovePlayer y=72.62。12/14 tp の bot で確認）。
+        // 前は目の高さをそのまま入れていて、止まっている人（MovePlayer が来ない）は 1.62 浮いたまま、
+        // テレポートしてきた人には周りの人が空中で固まって見えた（12/14 運営）
+        position: [s.position[0], s.position[1] - 1.62, s.position[2]],
         pitch: s.pitch,
         yaw: s.yaw,
         game_type: s.game_mode,
         build_platform: s.client.device_os as i32,
+        meta: s.body.meta(),
     })
+}
+
+/// AddPlayer のすぐあとに今の位置（目の高さ・地面の上）を MovePlayer で（BDS と同じ並び）
+fn after_add_pk(s: &Session) -> Vec<u8> {
+    pk::move_player(s.runtime_id, s.position, s.pitch, s.yaw, s.head_yaw, true, s.tick)
+}
+
+/// 出し直したときに乗っている物とのつながり（モブ・ボートなど。1 = 乗る人）
+fn riding_link_pk(s: &Session) -> Option<Vec<u8>> {
+    s.body.riding.map(|(rid, _, _)| pk::set_actor_link(rid as i64, s.runtime_id as i64, 1, false, true))
 }
 
 /// セッションに溜まった出来事を処理して、配るパケットを積む。
@@ -173,6 +187,8 @@ pub fn process(
                     // 自分を全員（自分も含む）の一覧へ。ほかの人を自分へ。
                     let my_list = list_pk(me).clone();
                     let my_add = add_player_pk(me);
+                    let my_mv = after_add_pk(me);
+                    let my_link = riding_link_pk(me);
                     let join_msg = pk::text_translate("§e%multiplayer.player.joined", &[me.identity.display_name.as_str()]);
                     for (&other, o) in sessions.iter() {
                         if o.state != State::InGame {
@@ -190,6 +206,10 @@ pub fn process(
                                 out.push(other, pk::remove_actor(me.runtime_id as i64));
                             }
                             out.push(other, &my_add);
+                            out.push(other, &my_mv);
+                            if let Some(l) = &my_link {
+                                out.push(other, l);
+                            }
                         }
                         // まだ「入った」を配っていない人（同じ回に入った・引き継いだ人）は、その人の番で送られる
                         if other == id || !o.announced {
@@ -204,6 +224,10 @@ pub fn process(
                                 out.push(id, pk::remove_actor(o.runtime_id as i64));
                             }
                             out.push(id, add_player_pk(o));
+                            out.push(id, after_add_pk(o));
+                            if let Some(l) = riding_link_pk(o) {
+                                out.push(id, l);
+                            }
                             for p in inv::equipment_all(o.runtime_id, &o.inv, &shared.tables) {
                                 out.push(id, p);
                             }
@@ -233,7 +257,9 @@ pub fn process(
                     let p = pk::move_player(me.runtime_id, [me.position[0], me.position[1], me.position[2]], me.pitch, me.yaw, me.head_yaw, true, tick);
                     let (cx, cz) = ((me.position[0].floor() as i32) >> 4, (me.position[2].floor() as i32) >> 4);
                     for v in &view {
-                        if v.id != id && v.may_have(me.dim, cx, cz) && sessions.get(&v.id).is_some_and(|o| o.state == State::InGame && o.wants_chunk_in(me.dim, cx, cz)) {
+                        // まだ AddPlayer を送っていない人（tp で範囲に入ったばかり・出し直しは 5 tick ごと）には送らない。
+                        // 前は出し直しより先に MovePlayer が届き、クライアントは知らない runtime id の位置を捨てていた（12/14 bot）
+                        if v.id != id && v.may_have(me.dim, cx, cz) && sessions.get(&v.id).is_some_and(|o| o.state == State::InGame && o.wants_chunk_in(me.dim, cx, cz) && o.near_players.as_ref().is_none_or(|n| n.binary_search(&me.runtime_id).is_ok())) {
                             out.push(v.id, &p);
                         }
                     }
@@ -443,10 +469,12 @@ pub fn process(
                     // 倒れた姿を消して、出し直す
                     let rm = pk::remove_actor(me.runtime_id as i64);
                     let add = add_player_pk(me);
+                    let mv = after_add_pk(me);
                     for (&other, o) in sessions.iter() {
                         if other != id && o.state == State::InGame && o.dim == me.dim {
                             out.push(other, rm.clone());
                             out.push(other, add.clone());
+                            out.push(other, &mv);
                         }
                     }
                 }
@@ -564,6 +592,7 @@ pub fn process(
                     super::survival::click_air(sessions.get_mut(&id).unwrap(), shared);
                     super::mobs::ride::boost(ents, sessions, shared, id, out);
                 }
+                Event::RideBoost => super::mobs::ride::boost(ents, sessions, shared, id, out),
                 Event::Traded(villager, done) => {
                     super::mobs::traded(ents, sessions, shared, id, villager, &done, out, rng);
                 }
@@ -647,6 +676,7 @@ pub fn process(
                     // 前の次元の人から自分を消し、新しい次元の人と見せ合う
                     let rm_me = pk::remove_actor(me.runtime_id as i64);
                     let add_me = add_player_pk(me);
+                    let mv_me = after_add_pk(me);
                     let eq_me = inv::equipment_all(me.runtime_id, &me.inv, &shared.tables);
                     for (&other, o) in sessions.iter() {
                         if other == id || o.state != State::InGame {
@@ -657,10 +687,18 @@ pub fn process(
                             out.push(id, pk::remove_actor(o.runtime_id as i64));
                         } else if o.dim == me.dim {
                             out.push(other, add_me.clone());
+                            out.push(other, &mv_me);
+                            if let Some(l) = riding_link_pk(me) {
+                                out.push(other, l);
+                            }
                             for p in &eq_me {
                                 out.push(other, &p);
                             }
                             out.push(id, add_player_pk(o));
+                            out.push(id, after_add_pk(o));
+                            if let Some(l) = riding_link_pk(o) {
+                                out.push(id, l);
+                            }
                             for p in inv::equipment_all(o.runtime_id, &o.inv, &shared.tables) {
                                 out.push(id, p);
                             }
@@ -766,14 +804,32 @@ fn denied(me: &Session, shared: &super::session::Shared, p: [i32; 3]) -> bool {
 
 /// 置くブロックにプレイヤーが重なるか（当たり判定のあるブロックだけ）。
 pub(crate) fn player_inside(sessions: &HashMap<ConnId, Session>, p: [i32; 3], rid: u32, shared: &super::session::Shared) -> bool {
+    player_inside_at(sessions, p, rid, shared, None)
+}
+
+/// 同じ。clicker = (置いた人, クリックしたときの目の位置)。置いた人は、今の位置とクリックしたときの位置の両方で重なるときだけ重なるとみる。
+/// 12/14 Earth: ジャンプブリッジ（跳びながら足元の先へ置く）で、まとめて届いた入力のあとの位置（もう前へ進んだ・着地した）で調べて
+/// 断り、そのあとの設置も「空気への設置」で続けて断っていた（推測。BDS は入力ごとに、その時の位置で置く）。
+/// 触れているだけ（足がちょうど上の面）は重ならない（0.01 の余裕。立っているブロックの横へ置くと、足の高さの誤差で断っていた）
+pub(crate) fn player_inside_at(sessions: &HashMap<ConnId, Session>, p: [i32; 3], rid: u32, shared: &super::session::Shared, clicker: Option<(ConnId, Option<[f32; 3]>)>) -> bool {
+    const E: f32 = 0.01;
     let boxes = shared.tables.boxes(rid, shared.air);
-    sessions.values().filter(|s| s.state == State::InGame && s.game_mode != 6).any(|s| {
-        let (x, y, z) = (s.position[0], s.position[1] - 1.62, s.position[2]);
+    let hits = |eye: [f32; 3]| {
+        let (x, y, z) = (eye[0], eye[1] - 1.62, eye[2]);
         boxes.iter().any(|b| {
             let (bx0, by0, bz0) = (p[0] as f32 + b[0], p[1] as f32 + b[1], p[2] as f32 + b[2]);
             let (bx1, by1, bz1) = (p[0] as f32 + b[3], p[1] as f32 + b[4], p[2] as f32 + b[5]);
-            x + 0.3 > bx0 && x - 0.3 < bx1 && y + 1.8 > by0 && y < by1 && z + 0.3 > bz0 && z - 0.3 < bz1
+            x + 0.3 - E > bx0 && x - 0.3 + E < bx1 && y + 1.8 - E > by0 && y + E < by1 && z + 0.3 - E > bz0 && z - 0.3 + E < bz1
         })
+    };
+    sessions.iter().filter(|(_, s)| s.state == State::InGame && s.game_mode != 6).any(|(cid, s)| {
+        if !hits(s.position) {
+            return false;
+        }
+        match clicker {
+            Some((me, Some(at))) if me == *cid && super::anticheat::dist3(at, s.position) < 3.0 => hits(at),
+            _ => true,
+        }
     })
 }
 
@@ -1036,6 +1092,10 @@ fn reshow_entering(sessions: &mut HashMap<ConnId, Session>, shared: &super::sess
             let me = &sessions[&id];
             // 範囲から出たときに消してあるので、戻ったときは AddPlayer だけ（BDS と同じ並び）
             out.push(v, add_player_pk(me));
+            out.push(v, after_add_pk(me));
+            if let Some(l) = riding_link_pk(me) {
+                out.push(v, l);
+            }
             if let Some(p) = super::block_seat::for_viewer(me) {
                 out.push(v, p);
             }

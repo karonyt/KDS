@@ -506,7 +506,7 @@ pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnI
             let inside = be.compound("item").and_then(|i| inv::stack_from_nbt(i, &shared.tables)).map(|(_, s)| s).filter(|s| !s.is_empty());
             let fits = held.filter(|h| !h.is_empty()).filter(|h| match &inside {
                 None => true,
-                Some(i) => i.id == h.id && i.meta == h.meta && i.nbt == h.nbt && i.count < shared.tables.max_count(h.id),
+                Some(i) => i.id == h.id && i.meta == h.meta && crate::proto::nbt::same_item_nbt(&i.nbt, &h.nbt) && i.count < shared.tables.max_count(h.id),
             });
             let (anim, snd) = match fits {
                 Some(h) => {

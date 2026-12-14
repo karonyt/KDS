@@ -26,6 +26,9 @@ pub const SOUL: u16 = 512;
 /// 当たり判定の表に箱は無いが、上の面に立てる（足場は上の面だけ当たる・粉雪は革のブーツで立てる）。
 /// 12/14 Earth: 足場の柱の上に立っている人を「足もとに何も無い」と見ていた（足場の上を歩くと、重力より上にいる tick を数えていた）
 pub const TOP: u16 = 1024;
+/// シュルカーボックス（開くとふたが 0.5 上がり、上に乗っている人を押し上げる。開いている間はふたの上が床）。
+/// 12/14 Earth: 上に立って開けると、押し上げられた所を「重力より上に浮いている」と見て戻していた（弾かれる）
+pub const LID: u16 = 2048;
 
 pub struct Info {
     pub cls: u16,
@@ -70,6 +73,9 @@ pub fn init(blocks: &crate::data::Blocks, shared: &crate::game::session::Shared)
         }
         if matches!(n, "soul_sand" | "soul_soil") {
             c |= SOUL;
+        }
+        if n.ends_with("shulker_box") {
+            c |= LID;
         }
         if boxes.is_empty() && matches!(n, "scaffolding" | "powder_snow") {
             c |= TOP;

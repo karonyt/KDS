@@ -238,6 +238,8 @@ pub struct Mob {
     pub rider_seen: [f32; 3],
     /// クライアントが最後に動かした（age。10 tick の間はサーバーが動かさない）
     pub driven_at: u64,
+    /// 釣り竿のブースト（バニラの豚・ストライダー: 終わりの age と速さの倍）
+    pub item_boost: (u64, f32),
     /// トロッコ: レールの上・前へ押す力
     pub rail: bool,
     pub cart_push: [f32; 2],
@@ -515,6 +517,14 @@ impl Mob {
         }
         if d.vehicle.is_some() && d.id != "minecraft:command_block_minecart" {
             f |= 1 << 37;
+        }
+        // 釣り竿で操られて進んでいる豚・ストライダー: 動いている 34（BDS 1.26.70.3 は乗って進む間だけ立てる）
+        if self.rider.is_some() && ride::server_driven(self) && self.vel[0].hypot(self.vel[2]) > 0.003 {
+            f |= 1 << 34;
+        }
+        // 釣り竿のブースト中は走る印 3（BDS 1.26.70.3）
+        if self.item_boost.0 > self.age {
+            f |= 1 << 3;
         }
         if d.custom.is_some() {
             if d.climbs {
@@ -1057,6 +1067,7 @@ impl Mobs {
             rider: None,
             rider_seen: [0.0; 3],
             driven_at: 0,
+            item_boost: (0, 1.0),
             rail: false,
             cart_push: [0.0; 2],
             variant,
@@ -2345,6 +2356,7 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     // karo の entityDamage の殴った物・クリティカル（script/kevents_dmg.rs）
     crate::script::kevents_dmg::hit(target, || crate::script::events::idesc(shared, held.as_ref()), critical);
     let dealt = m.hurt(dmg, &hit, out);
+    let (tpos, tground) = (m.pos, m.on_ground);
     if a.game_mode == 1 {
         creative_break(m);
     }
@@ -2377,11 +2389,16 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     let mob_name = format!("%entity.{}.name", d.id.trim_start_matches("minecraft:"));
     let agm = a.game_mode;
     let hit = if crate::script::events::item_dd_on() { crate::script::events::mdesc(m) } else { serde_json::Value::Null };
+    // メイスの落下攻撃: 音とまわりの吹き飛び（落ちた高さを戻す前に。combat.rs）
+    let smashed = dealt > 0.0 && held.as_ref().is_some_and(|h| shared.tables.name(h.id) == "minecraft:mace") && crate::game::combat::smash_bonus(&sessions[&attacker], 0) > 0.0;
+    if smashed {
+        crate::game::combat::smash_area(sessions, Some(&mut ents.mobs), shared, attacker, target, tpos, tground, out);
+    }
     let a = sessions.get_mut(&attacker).unwrap();
     if dealt > 0.0 {
         survival::exhaust(a, shared, crate::game::bp::entity::player_vals().ex.attack);
         // メイスの落下攻撃のあと（落ちた距離を戻す・ウィンドバースト。combat.rs）
-        if held.as_ref().is_some_and(|h| shared.tables.name(h.id) == "minecraft:mace") && crate::game::combat::smash_bonus(a, 0) > 0.0 {
+        if smashed {
             crate::game::combat::after_smash(a, lvl(38));
         }
     }
@@ -3477,7 +3494,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         if !skip && (mob.near2 <= 32.0 * 32.0 || (now + rid) % 2 == 0) {
             if let Some(p) = mob.delta_packet(now) {
                 // クライアントが動かしている乗り物は、その人へは送り返さない
-                let driver = mob.rider.filter(|_| mob.driven_at > 0).map(|r| r.0);
+                let driver = mob.rider.filter(|_| mob.driven_at > 0 && mob.age < mob.driven_at + 10).map(|r| r.0);
                 for &v in &mob.viewers {
                     if Some(v) != driver {
                         out.push(v, &p);
@@ -3618,6 +3635,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         let g = group(0);
         if !g.is_empty() {
             natural_spawn(&mut m, shared, &g, &by_dim[0], &mut rng, difficulty, sky, tick_dist);
+            // 海底神殿のガーディアン（nether_spawn.rs の monument_spawn）
+            nether_spawn::monument_spawn(&mut m, shared, &g, &by_dim[0], &mut rng, difficulty, tick_dist);
         }
         let g = group(1);
         if !g.is_empty() {

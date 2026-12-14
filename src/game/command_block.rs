@@ -378,9 +378,22 @@ fn mode_of_rid(c: &BCtx, rid: u32) -> Option<(Mode, u8, bool)> {
     Some((m, f, state::get_b(b, rid, "conditional_bit")))
 }
 
-fn chunk_loaded(sessions: &HashMap<ConnId, Session>, p: [i32; 3]) -> bool {
+/// そのチャンクが誰かの tick の範囲（server.properties の tick-distance。既定 4 チャンクの円）にあるか。
+/// BDS はプレイヤーから tick-distance の中のチャンクだけを動かす（コマンドブロックも）。
+/// 12/14 Earth: 前は見えている範囲（view-distance 10）なら動かしていた。ロビー（x≈95 z≈15016）のリピートの
+/// effect @a[r=1000]（毎 tick の MobEffect 2 個）・clone（毎 tick の UpdateBlock）が、BDS では止まっている
+/// 110 マス先（Karon8442 の家 x≈208）でも動き、近くの人へ送られ続けていた
+fn chunk_loaded(sessions: &HashMap<ConnId, Session>, shared: &Shared, p: [i32; 3]) -> bool {
     let (cx, cz) = (p[0] >> 4, p[2] >> 4);
-    sessions.values().any(|s| s.state == State::InGame && s.wants_chunk(cx, cz))
+    let r = shared.config.props.get("tick-distance").and_then(|v| v.parse::<i32>().ok()).unwrap_or(4).clamp(0, 12);
+    let d = super::dim::current();
+    sessions.values().any(|s| {
+        if s.state != State::InGame || s.dim != d || !s.wants_chunk(cx, cz) {
+            return false;
+        }
+        let (dx, dz) = (((s.position[0].floor() as i32) >> 4) - cx, ((s.position[2].floor() as i32) >> 4) - cz);
+        dx * dx + dz * dz <= r * r
+    })
 }
 
 impl CbWorld {
@@ -714,7 +727,7 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
                 g.schedule(p, now + 1);
                 continue;
             }
-            if !(chunk_loaded(w.sessions, p) || shared.ws.in_ticking_area((p[0] >> 4, p[2] >> 4))) {
+            if !(chunk_loaded(w.sessions, shared, p) || shared.ws.in_ticking_area((p[0] >> 4, p[2] >> 4))) {
                 // 誰も近くにいないチャンクは動かさない（1 秒ごとに見直す）
                 g.schedule(p, now + 20);
                 continue;

@@ -121,25 +121,83 @@ pub(crate) fn body_box(a: &Arrow) -> (f32, f32) {
     (0.125, if a.ex.trident.is_some() { 0.35 } else { 0.25 })
 }
 
+/// この tick の道すじ（pos → next）で最初に入るブロックの箱（道すじの割合・マス・入る点）
+fn sweep_hit(terrain: &mut super::physics::Terrain, shared: &Shared, pos: [f32; 3], vel: [f32; 3], next: [f32; 3]) -> Option<(f32, [i32; 3], [f32; 3])> {
+    let lo = [0, 1, 2].map(|i| pos[i].min(next[i]).floor() as i32);
+    let hi = [0, 1, 2].map(|i| pos[i].max(next[i]).floor() as i32);
+    let mut best: Option<(f32, [i32; 3], [f32; 3])> = None;
+    if (0..3).all(|i| hi[i] - lo[i] <= 8) {
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    let cb = [x, y, z];
+                    // 柵・板ガラス・鉄格子は隣とつながる腕も（BDS 1.26.70.3: 並べた板ガラスの下の面に、柱から外れた z 5.59 で刺さる）
+                    let conn = super::physics::conn_of(shared, terrain.block(shared, cb));
+                    let mut all: Vec<[f32; 6]> = terrain.boxes(shared, cb).to_vec();
+                    if !matches!(conn, super::physics::Conn::None) {
+                        all.extend(super::physics::arms(terrain, shared, cb, conn));
+                    }
+                    for bx in all.iter() {
+                        // 道すじと箱の交わり（入る時刻 ≦ 出る時刻。thrown::entry は入る側しか見ないので、ここで両方見る）
+                        let (mut k_in, mut k_out) = (0.0f32, 1.0f32);
+                        let mut miss = false;
+                        for i in 0..3 {
+                            let (lo, hi) = (cb[i] as f32 + bx[i], cb[i] as f32 + bx[i + 3]);
+                            if vel[i].abs() < 1e-6 {
+                                if pos[i] < lo || pos[i] > hi {
+                                    miss = true;
+                                }
+                            } else {
+                                let (k1, k2) = ((lo - pos[i]) / vel[i], (hi - pos[i]) / vel[i]);
+                                k_in = k_in.max(k1.min(k2));
+                                k_out = k_out.min(k1.max(k2));
+                            }
+                        }
+                        if !miss && k_in <= k_out && best.is_none_or(|bb| k_in < bb.0) {
+                            best = Some((k_in, cb, [0, 1, 2].map(|i| pos[i] + vel[i] * k_in)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
 /// 刺さったままでいられるか: 体の箱を 0.06 広げた所にブロックの当たりがある（Java の AbstractArrow.shouldFall と同じ考え）。
 /// 読めないチャンク（まだ読み込んでいない所）では外さない
 fn stuck_still(a: &Arrow, terrain: &mut super::physics::Terrain, shared: &Shared) -> bool {
+    stuck_still_n(a, terrain, shared, true)
+}
+
+fn stuck_still_n(a: &Arrow, terrain: &mut super::physics::Terrain, shared: &Shared, again: bool) -> bool {
     let (hw, h) = body_box(a);
     let e = 0.06;
     let lo = [a.pos[0] - hw - e, a.pos[1] - e, a.pos[2] - hw - e];
     let hi = [a.pos[0] + hw + e, a.pos[1] + h + e, a.pos[2] + hw + e];
     for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
-        for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
-            for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
-                let b = [x, y, z];
-                for bx in terrain.boxes(shared, b) {
-                    let (bl, bh) = ([x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2]], [x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]]);
-                    if (0..3).all(|i| lo[i] < bh[i] && hi[i] > bl[i]) {
-                        return true;
-                    }
+for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
+    for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
+        let b = [x, y, z];
+        // 柵・板ガラス・鉄格子の腕にも刺さる（sweep_hit と同じ箱で見る。前は腕に刺さった矢が次の tick に外れ、また刺さるのを繰り返して宙に止まって見えた）
+        let conn = super::physics::conn_of(shared, terrain.block(shared, b));
+        let mut all: Vec<[f32; 6]> = terrain.boxes(shared, b).to_vec();
+        if !matches!(conn, super::physics::Conn::None) {
+            all.extend(super::physics::arms(terrain, shared, b, conn));
+        }
+        for bx in all.iter() {
+            let (bl, bh) = ([x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2]], [x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]]);
+            if (0..3).all(|i| lo[i] < bh[i] && hi[i] > bl[i]) {
+                // 覚え（Terrain）が古くないか、10 tick ごとにワールドで確かめる（壊された支えを覚えが持ったままだと、刺さった物が宙に残る）
+                if again && a.age % 10 == 0 && shared.world().and_then(|w| w.block_at(b, &shared.blocks, shared.air, shared.fallback_block)).is_some_and(|r| r != terrain.block(shared, b)) {
+                    terrain.clear();
+                    return stuck_still_n(a, terrain, shared, false);
                 }
+                return true;
             }
         }
+    }
+}
     }
     // 何も無い: チャンクが読めていなければ外さない
     shared.world().is_some_and(|w| w.block_at([a.pos[0].floor() as i32, a.pos[1].floor() as i32, a.pos[2].floor() as i32], &shared.blocks, shared.air, shared.fallback_block).is_none())
@@ -208,7 +266,10 @@ pub(super) fn arrow_add(a: &Arrow) -> Vec<u8> {
         }
         ty(w, 0, 7);
         // 重力・当たり判定（48・49）、燃えている（0）
-        w.vari64((1 << 48) | gravity | burning as i64);
+        // エンチャントの光（52 = ENCHANTED）。BDS 1.26.70.3: 忠誠・串刺し・チャネリングのどれでも、投げたトライデントの AddActor に付く。
+        // 前は送っておらず、飛んでいる・刺さったトライデントが光らなかった
+        let glint = a.ex.trident.as_ref().is_some_and(|t| !crate::game::survival::enchantments(&t.item).is_empty());
+        w.vari64((1 << 48) | gravity | burning as i64 | ((glint as i64) << 52));
         ty(w, 5, 7);
         w.vari64(a.owner as i64); // 撃った者
         if blue {
@@ -399,6 +460,8 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
         let mut hit_block = false;
         let mut hit_at = [0; 3];
         let mut stop = next;
+        // この tick の道すじで最初に入るブロックの箱（道すじの割合・マス・入る点）
+        let mut sweep = sweep_hit(terrain, shared, a.pos, a.vel, next);
         // モブとの当たりは、飛ぶ物の箱（矢 0.25×0.25・トライデント 0.25×0.35）とモブの箱の重なり。
         // BDS 1.26.70.3: トラップドアに刺さったトライデントが閉じて落ちると、横に立つハスク（z 4.6・幅 0.6、トライデント z 5.0）に当たって 8 の傷。
         // 前は点 ±0.1 で見ていて、ふちのモブに当たらなかった（トラップドアトライデントの装置が効かない）
@@ -437,11 +500,21 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                     break 'walk;
                 }
             }
-            let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
+            let mut b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
             let mut inside = false;
             // 当たった所 = 道すじが箱に入る点（BDS 1.26.70.3: 床なら床の高さちょうど。thrown::entry）
             let mut enter = None;
-            for bx in terrain.boxes(shared, b) {
+            // 道すじが細い箱（フェンス・板ガラス・鉄格子の柱、トラップドア）のふちをかすめる所は 0.1 刻みの点では拾えないので、
+            // この tick の道すじと箱の交わりを先に求めておき、そこまで来たら当てる（BDS 1.26.70.3: 斜め下から撃った矢・トライデントが
+            // 上の段のフェンスの柱の下の面 y=3.00 に刺さる。KDS は柱を抜けて隣のマスの横の面に刺さっていた）
+            if let Some((k, sb, e)) = sweep {
+                if k <= t {
+                    b = sb;
+                    inside = true;
+                    enter = Some(e);
+                }
+            }
+            for bx in terrain.boxes(shared, b).iter().filter(|_| !inside) {
                 let l = [p[0] - b[0] as f32, p[1] - b[1] as f32, p[2] - b[2] as f32];
                 if l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5] {
                     inside = true;
@@ -456,6 +529,8 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 if real.is_some_and(|r| r != memo) {
                     eprintln!("矢: 地形の覚え違い {:?} 覚え={} 実際={}", b, shared.blocks.by_hash(memo).map(|x| x.name.as_str()).unwrap_or("?"), real.and_then(|r| shared.blocks.by_hash(r)).map(|x| x.name.as_str()).unwrap_or("?"));
                     terrain.clear();
+                    // 先に求めた交わりは古い覚えから出したもの: 読み直した覚えで求め直す
+                    sweep = sweep_hit(terrain, shared, a.pos, a.vel, next);
                     continue;
                 }
                 if crate::game::mobs::dbg() {

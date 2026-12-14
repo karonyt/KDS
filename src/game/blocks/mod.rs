@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, HashMap};
 pub enum BlockEv {
     /// ブロックに右クリック（触る・置く）。held はサーバーの持ち物（クリエイティブはクライアントの物）、slot は減らす場所
     /// first: 押した 1 回目（押し続けの繰り返しは false）
-    UseOn { pos: [i32; 3], face: u8, click: [f32; 3], held: Option<Stack>, slot: Option<u8>, first: bool },
+    UseOn { pos: [i32; 3], face: u8, click: [f32; 3], held: Option<Stack>, slot: Option<u8>, first: bool, at: Option<[f32; 3]> },
     /// 開いている入れ物の中身を動かした
     ContainerChanged,
     /// 入れ物を閉じた
@@ -265,6 +265,34 @@ fn sign_use(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i3
     true
 }
 
+/// 看板の編集画面を開かせた人と場所・時刻（BDS 1.26.70.3: 開いている看板をもう一度クリックしても開き直さない。
+/// 置いた直後の押し続けの繰り返し（trigger 2）が新しい看板に当たり、KDS は OpenSign をもう一度送って編集画面が二重に開いていた。
+/// 文字が届く（BlockActorData）か 3 秒で外す）
+static OPEN_SIGN: std::sync::Mutex<Option<HashMap<ConnId, ([i32; 3], std::time::Instant)>>> = std::sync::Mutex::new(None);
+
+fn sign_opened(id: ConnId, p: [i32; 3]) {
+    OPEN_SIGN.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, (p, std::time::Instant::now()));
+}
+
+fn sign_is_open(id: ConnId, p: [i32; 3]) -> bool {
+    let mut g = OPEN_SIGN.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    match m.get(&id) {
+        Some(&(q, t)) if t.elapsed().as_secs_f32() < 3.0 => q == p,
+        Some(_) => {
+            m.remove(&id);
+            false
+        }
+        None => false,
+    }
+}
+
+fn sign_closed(id: ConnId) {
+    if let Some(m) = OPEN_SIGN.lock().unwrap().as_mut() {
+        m.remove(&id);
+    }
+}
+
 fn open_sign(p: [i32; 3], front: bool) -> Vec<u8> {
     packet(303, |w| {
         w.block_pos(p).bool(front);
@@ -397,7 +425,7 @@ pub fn handle(
     let Some(c) = Ctx::new(shared) else { return };
     let mut bw = shared.bw().lock().unwrap();
     match ev {
-        BlockEv::UseOn { pos, face, click, held, slot, .. } => { let mut g = Some(bw); use_on(&c, &mut g, sessions, id, pos, face, click, held, slot, out, ents, rng) }
+        BlockEv::UseOn { pos, face, click, held, slot, at, .. } => { let mut g = Some(bw); use_on(&c, &mut g, sessions, id, pos, face, click, held, slot, at, out, ents, rng) }
         BlockEv::ContainerChanged => container_changed(&c, &mut bw, sessions, id, out),
         BlockEv::AnvilUsed => anvil_used(&c, sessions, id, out, rng),
         BlockEv::ContainerClosed => close_container(&c, &mut bw, sessions, id, out, false),
@@ -422,6 +450,7 @@ fn use_on<'s>(
     click: [f32; 3],
     held: Option<Stack>,
     slot: Option<u8>,
+    at: Option<[f32; 3]>,
     out: &mut Outbox,
     ents: &mut Entities,
     rng: &mut Rng,
@@ -624,10 +653,10 @@ fn use_on<'s>(
     let plan = place::plan(c, &u, block, h.meta, h.nbt.as_ref());
     let ok = plan.as_ref().is_some_and(|pl| {
         !me.ability_denied(crate::proto::packets::ability::BUILD)
-            && pl.sets.iter().all(|(p, rid)| crate::game::players::may_edit(me, shared, *p) && (pl.ignore_bbox || !crate::game::players::player_inside(sessions, *p, *rid, shared)))
+            && pl.sets.iter().all(|(p, rid)| crate::game::players::may_edit(me, shared, *p) && (pl.ignore_bbox || !crate::game::players::player_inside_at(sessions, *p, *rid, shared, Some((id, at)))))
     });
     let has_plan = plan.is_some();
-    let inside = plan.as_ref().map(|pl| pl.sets.iter().any(|(p, rid)| !pl.ignore_bbox && crate::game::players::player_inside(sessions, *p, *rid, shared))).unwrap_or(false);
+    let inside = plan.as_ref().map(|pl| pl.sets.iter().any(|(p, rid)| !pl.ignore_bbox && crate::game::players::player_inside_at(sessions, *p, *rid, shared, Some((id, at))))).unwrap_or(false);
     let Some(mut plan) = plan.filter(|_| ok) else {
         // 理由が分かるように、いつも出す（kds-log のときだけ表に出る）
         eprintln!("置けない: {} {:?} face={face} {} 形={has_plan} 人と重なる={inside} 位置={:?}", item_name, pos, c.name(block), me.position);
@@ -736,6 +765,7 @@ fn use_on<'s>(
         update_around(c, bw.as_mut().unwrap(), sessions, p, out, ents, rng, 0);
     }
     if let Some(sp) = plan.open_sign {
+        sign_opened(id, sp);
         out.push(id, open_sign(sp, true));
     }
     // 持ち物を減らす（サバイバル）
@@ -918,7 +948,16 @@ fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session
             out.broadcast(sessions, &sign_wax_fail(p), None);
             return true;
         }
+        // 開いている（置いた直後・編集中）看板は開き直さない。BDS はクリックを置く方へ回す（看板を持っていれば隣に置く）
+        if sign_is_open(id, p) {
+            return false;
+        }
         let front = sign_front(shared, rid, p, sessions[&id].position);
+        // BDS は開く前に看板のブロックエンティティを送る
+        if be.str("id").is_some() {
+            out.push(id, block_actor_data(p, &with_pos(&be, p)));
+        }
+        sign_opened(id, p);
         out.push(id, open_sign(p, front));
         return true;
     }
@@ -1458,6 +1497,7 @@ fn force_close_at(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, S
 // ---- 看板 ----
 
 fn sign_edit(c: &Ctx, sessions: &HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], data: &Compound, out: &mut Outbox) {
+    sign_closed(id);
     let Some(me) = sessions.get(&id) else { return };
     let rid = c.get(p);
     let n = c.name(rid);

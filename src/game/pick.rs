@@ -178,7 +178,7 @@ pub fn entity(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &s
 }
 
 fn same(a: &Stack, b: &Stack) -> bool {
-    a.id == b.id && a.meta == b.meta && (b.nbt.is_none() || a.nbt == b.nbt)
+    a.id == b.id && a.meta == b.meta && (b.nbt.is_none() || crate::proto::nbt::same_item_nbt(&a.nbt, &b.nbt))
 }
 
 /// 持ち替え（BDS と同じ順）

@@ -154,7 +154,8 @@ impl Engine {
             }
             let prev = side(cur, opp(d));
             let Mov::Yes(fp) = self.movable(t, w, prev, piston) else { break };
-            if !sticks(fc, fp) || push.contains(&prev) {
+            // 引けない物（彩釉テラコッタなど）は後ろから引きずられない（BDS 1.26.70.3: 下へ動くスライムの上の彩釉テラコッタは残る。EU 議会のドア）
+            if !sticks(fc, fp) || fp & NO_PULL != 0 || push.contains(&prev) {
                 break;
             }
             back.push(prev);
@@ -376,8 +377,15 @@ impl Engine {
                         if let K::Observer { on, .. } = t.kind(r) {
                             if on {
                                 self.task(now + 2, Task::ObsOff(dst));
-                            } else if self.obs_pending.insert(dst) {
-                                self.task((now + 2) | 1, Task::ObsOn(dst));
+                            } else if let K::Observer { face, .. } = t.kind(r) {
+                                // 着いた tick にすぐ光る（BDS 1.26.70.3: 着いたブロックと光った形が同じ tick に届く。
+                                // 2 tick 遅れると、EU 議会のドアの飛行装置で上と下の組の順がずれ、下の組が上の組を引きずり下ろしていた）
+                                self.obs_pending.remove(&dst);
+                                let r2 = state::set(w.blocks(), r, &[("powered_bit", V::B(true))]);
+                                self.put(t, w, dst, r2);
+                                self.task(now + 2, Task::ObsOff(dst));
+                                self.task(now + 1, Task::LampOn(side(dst, opp(face))));
+                                self.task(now + 1, Task::ObsPiston(side(dst, opp(face)), dst));
                             }
                         }
                         if let Some(mut be) = ent {

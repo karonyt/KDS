@@ -341,6 +341,10 @@ pub struct Body {
     pub pearl_ready: u64,
     /// 釣り竿を次に使える時（age。同じクリックが 2 通りで来ても 1 回だけ）
     pub rod_ready: u64,
+    /// クロスボウを引き始めたときのクライアントの tick（PlayerAuthInput の tick。サーバーが遅れていても引いた長さを正しく数える）
+    pub xbow_ctick: u64,
+    /// クロスボウを撃った時（age+1。同じクリックが InventoryTransaction と PlayerAuthInput の両方で来ても、撃ったすぐあとに引き始めない）
+    pub xbow_shot: u64,
     /// 額縁の物を叩き落とした（位置, age）。すぐあとの「壊す」で額縁ごと壊さない
     pub frame_pop: Option<([i32; 3], u64)>,
     pub effects: Effects,
@@ -456,6 +460,8 @@ impl Default for Body {
             fire_ticks: 0,
             pearl_ready: 0,
             rod_ready: 0,
+            xbow_ctick: 0,
+            xbow_shot: 0,
             frame_pop: None,
             effects: Effects::default(),
             absorption: 0.0,
@@ -1585,7 +1591,11 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
     }
     // クロスボウ: 込めてあれば撃つ。引いている途中の 2 回目なら、引き終わっていれば込める。なければ引き始める
     if hname == "minecraft:crossbow" {
+        if s.body.xbow_shot == s.body.age + 1 {
+            return;
+        }
         if super::mobs::arrows::charged(&held, &shared.tables).is_some() {
+            s.body.xbow_shot = s.body.age + 1;
             s.body.using = None;
             s.events.push(Event::CrossbowShoot);
             return;
@@ -1593,7 +1603,7 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         if let Some((start, id)) = s.body.using {
             if id == held.id {
                 s.body.using = None;
-                if s.body.age + 2 >= start + super::mobs::arrows::charge_ticks(&held) {
+                if xbow_drawn(s, start, &held) {
                     super::mobs::arrows::crossbow_load(s, shared);
                 }
                 return;
@@ -1601,6 +1611,7 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         }
         if s.game_mode == 1 || has_crossbow_ammo(s, shared) {
             s.body.using = Some((s.body.age, held.id));
+            s.body.xbow_ctick = s.client_tick;
             let p = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
             s.events.push(Event::Broadcast(super::mobs::mob_sound("crossbow.loading.start", p, "")));
         }
@@ -1740,7 +1751,7 @@ pub fn release(s: &mut Session, shared: &Shared, action: i32) {
         // クロスボウ: 引き終わってから放したら込める
         if shared.tables.name(id) == "minecraft:crossbow" {
             s.body.using = None;
-            if held_now && s.body.age + 2 >= start + s.inv.held().map(super::mobs::arrows::charge_ticks).unwrap_or(25) {
+            if held_now && s.inv.held().cloned().is_some_and(|h| xbow_drawn(s, start, &h)) {
                 super::mobs::arrows::crossbow_load(s, shared);
             }
             return;
@@ -2037,7 +2048,17 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
     let below = get([x.floor() as i32, (feet - 0.05).floor() as i32, z.floor() as i32]);
     // マグマは足の下で体の箱がかかるマスのどれか（12/12 資源4: ブロックの端に立つと効かなかった）
     let by = (feet - 0.05).floor() as i32;
-    let on_magma = (x0..=x1).any(|bx| (z0..=z1).any(|bz| touches(bx, bz) && kinds.get(&get([bx, by, bz])) == Some(&Kind::Magma)));
+    // BDS 1.26.70.3 で測った（tools/use-cmp/magma.txt）: 体の真ん中の下のマスで決まる（真ん中が石の上ならマグマに 0.29 かかっても効かず、
+    // 真ん中がマグマの上なら端でも効く）。真ん中の下が空いている（崖の縁にはみ出して立つ）ときは、体がかかっているマグマで効く
+    // （12/12 資源4 の「端で効かない」はこちら。前は体が少しでもかかると効いた 12/14 運営の報告）
+    let center = get([bx, by, bz]);
+    let on_magma = if kinds.get(&center) == Some(&Kind::Magma) {
+        true
+    } else if boxes(center).is_empty() {
+        (x0..=x1).any(|bx| (z0..=z1).any(|bz| touches(bx, bz) && kinds.get(&get([bx, by, bz])) == Some(&Kind::Magma)))
+    } else {
+        false
+    };
     env.magma_below = on_magma && (feet - feet.floor()) < 0.06;
     // 溶岩の大釜は縁に立っても燃える（BDS 1.26.70.3: 中に入れない幅の牛を上に出すと燃えて死んだ）
     if kinds.get(&below) == Some(&Kind::CauldronLava) && (feet - feet.floor()) < 0.06 {
@@ -2223,6 +2244,19 @@ fn tick_one(s: &mut Session, shared: &Shared) {
             }
         }
     }
+    // カメの甲羅をかぶっていて目が水の外: 水中呼吸 10 秒を付け直す（BDS 1.26.70.3 で測った: 水の外では毎 tick 時間 200 の
+    // MobEffect(付け直し) が届き、水に入ると付け直しが止まって 10 秒で切れる。前は何も付かなかった 12/14 運営の報告）
+    if !env.eye_water && !s.dead && s.inv.armor[0].as_ref().is_some_and(|h| shared.tables.name(h.id) == "minecraft:turtle_helmet") {
+        let rid = s.runtime_id;
+        let ct = s.client_tick;
+        if let Some(e) = s.body.effects.list.iter_mut().find(|e| e.id == effects::WATER_BREATHING && e.amplifier == 0 && e.ticks >= 0 && e.ticks < 200) {
+            e.ticks = 200;
+            let e = e.clone();
+            s.queue(effects::mob_effect(rid, 2, &e, ct));
+        } else if !s.body.effects.has(effects::WATER_BREATHING) {
+            s.add_effect(effects::WATER_BREATHING, 0, 200, false);
+        }
+    }
     // 空気（player.json の breathable: 15 秒・-1 秒で 2 ダメージ・3.75 秒で満タン）
     // 埋まっている間も息が減る（BDS: 石に埋まると 1 tick に 1 ずつ）
     let breathe = (!env.eye_water && !env.eye_solid) || s.body.effects.has(effects::WATER_BREATHING) || s.body.effects.has(effects::CONDUIT_POWER) || s.body.effects.has(effects::BREATH_OF_THE_NAUTILUS)
@@ -2298,8 +2332,11 @@ fn start_effect(s: &mut Session, e: &Effect) {
     match e.id {
         // 体力増強: 最大だけ増える（増えた分は空のハート。dragonfly と同じ）
         effects::HEALTH_BOOST => s.body.send_health = true,
+        // 衝撃吸収は足し算（BDS 1.26.70.3 で測った: 金のリンゴを続けて食べると 4→8→12→16、傷で 6 に減ってから食べると 10、
+        // 上限 16（属性の最大）。エンチャントされた金のリンゴ（IV）は 10 から 16。弱い段の付け直しは効かない）。前は 4×段に置き換えていた
         effects::ABSORPTION => {
-            s.body.absorption = 4.0 * e.level() as f32;
+            let cap = (4.0 * e.level() as f32).max(16.0);
+            s.body.absorption = (s.body.absorption + 4.0 * e.level() as f32).min(cap).max(s.body.absorption);
             s.body.send_health = true;
         }
         effects::SPEED | effects::SLOWNESS => {
@@ -2366,7 +2403,10 @@ impl Session {
                 return true;
             }
             self.queue(effects::mob_effect(self.runtime_id, 2, &new, self.client_tick));
-            end_effect(self, o);
+            // 衝撃吸収は強い段に変わっても今の黄色いハートに足す（BDS: 傷で残り 10 → エンチャントされた金のリンゴで 16）
+            if new.id != effects::ABSORPTION {
+                end_effect(self, o);
+            }
             start_effect(self, &new);
             return true;
         }
@@ -2495,10 +2535,12 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
         }
         // クロスボウを引いている音（BDS 1.26.66: 引き始め start・10 tick で middle・引き終わりで end。12/8 gt-join cmb の音）
         if let Some((start, item)) = s.body.using {
-            if let Some(held) = s.inv.held().filter(|h| h.id == item && shared.tables.name(h.id) == "minecraft:crossbow") {
+            if let Some(held) = s.inv.held().filter(|h| h.id == item && shared.tables.name(h.id) == "minecraft:crossbow").cloned() {
                 let n = s.body.age - start;
-                let full = super::mobs::arrows::charge_ticks(held);
-                let name = if n == 10 && full > 12 { Some("crossbow.loading.middle") } else if n == full { Some("crossbow.loading.end") } else { None };
+                let full = super::mobs::arrows::charge_ticks(&held);
+                // 引き終わった（サーバーの tick か、サーバーが遅れているときはクライアントの tick で）
+                let drawn = n >= full || (s.body.xbow_ctick > 0 && s.client_tick >= s.body.xbow_ctick + full);
+                let name = if drawn { Some("crossbow.loading.end") } else if n == 10 && full > 12 { Some("crossbow.loading.middle") } else { None };
                 if let Some(name) = name {
                     // 音は足元 +0.9（BDS 1.26.70.3）
                     let p = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
@@ -2506,6 +2548,12 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
                     let pkt = super::mobs::mob_sound(name, p, "");
                     s.queue(pkt.clone());
                     to_all.push((id, pkt));
+                }
+                // 引き終わったら、放すのを待たずに込める（統合版は押したままでも込めた見た目になり、放しても何もしない）。
+                // 前は放したときだけ込めていて、押したままだと込めた見た目にならず、サーバーが遅れていると放しても込められなかった
+                if drawn {
+                    s.body.using = None;
+                    super::mobs::arrows::crossbow_load(s, shared);
                 }
             }
         }
@@ -2541,6 +2589,11 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
             s.body.send_xp = false;
             let p = pk::update_attributes(s.runtime_id, &xp_attrs(&s.body), s.tick);
             s.queue(p);
+        }
+        // 走り始め・やめで移動の速さ（走りの修正つき）を送る（BDS 1.26.70.3 と同じ）。走っている間に送る速さにも修正を入れる
+        if s.body.effects.sprinting != s.body.sprinting {
+            s.body.effects.sprinting = s.body.sprinting;
+            s.body.send_move = true;
         }
         if s.body.send_move {
             s.body.send_move = false;
@@ -2649,6 +2702,12 @@ pub fn from_nbt(s: &mut Session, c: &Compound) {
 }
 
 /// クロスボウに込める物があるか（オフハンドの花火・矢、持ち物の矢）
+/// クロスボウを引き終わったか: サーバーの tick かクライアントの tick のどちらかで、引く時間（25・高速装填で短く）が過ぎた
+fn xbow_drawn(s: &Session, start: u64, held: &super::items::Stack) -> bool {
+    let full = super::mobs::arrows::charge_ticks(held);
+    s.body.age + 2 >= start + full || (s.body.xbow_ctick > 0 && s.client_tick + 2 >= s.body.xbow_ctick + full)
+}
+
 pub fn has_crossbow_ammo(s: &Session, shared: &Shared) -> bool {
     let fw = shared.tables.by_name("minecraft:firework_rocket").map(|i| i.id);
     has_arrow(s, shared) || s.inv.offhand.first().and_then(|x| x.as_ref()).is_some_and(|x| Some(x.id) == fw)

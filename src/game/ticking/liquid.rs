@@ -277,7 +277,7 @@ fn flow_into(tk: &mut Tk, b: L, src: [i32; 3], pos: [i32; 3], falling: bool) -> 
         return false;
     }
     let i = tk.info(existing);
-    if i.disp > 0 && tk.k.liq(l1).is_some() {
+    if i.disp > 0 && (tk.k.liq(l1).is_some() || tk.always_wet(existing)) {
         return false;
     }
     // 流れる水も入れる物（海のピクルス・トリップワイヤーなど）は、流されずに水を含む（BDS 1.26.70.3）
@@ -400,6 +400,10 @@ fn harden_lava(tk: &mut Tk, pos: [i32; 3], l: L, _by: Option<[i32; 3]>) -> bool 
 
 /// バケツで汲める液体（水源で落ちていない）を消して、その種類を返す。
 pub fn take_source(tk: &mut Tk, pos: [i32; 3]) -> Option<Liq> {
+    let (a, l1) = tk.layers(pos);
+    if l1 == tk.air() && tk.always_wet(a) {
+        return None;
+    }
     let (r, _) = tk.liquid(pos)?;
     let l = of(tk, r)?;
     if l.depth != 8 || l.falling {

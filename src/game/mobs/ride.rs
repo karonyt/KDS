@@ -369,6 +369,10 @@ pub fn client_move(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>,
     if m.rider.map(|r| r.0) != Some(id) {
         return;
     }
+    // 豚・ストライダー（釣り竿で操る）はサーバーが動かす。クライアントからの位置は受けない
+    if server_driven(m) {
+        return;
+    }
     // 大きく飛ぶ動きは受けない（1 回 10 ブロックまで）
     let d2: f32 = (0..3).map(|i| (m.pos[i] - pos[i]).powi(2)).sum();
     if d2 > 100.0 {
@@ -448,6 +452,12 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             // ボートは体の底（位置 − 0.375）で見る（浮いているボートの位置は水面の上なので、位置で見ると陸の速さになっていた）
             super::physics::in_water(t, shared, p, d.height.max(0.5)) || (d.vehicle == Some(VehicleKind::Boat) && super::hull::water_top(t, shared, p).is_some())
         };
+        let lava = matches!(d.ride.as_ref().map(|r| &r.control), Some(Control::Item(_))) && {
+            let p = m.list[&rid].pos;
+            let t = m.terrain_in(crate::game::dim::current());
+            // 溶岩の面で上下に揺れるので、足元の少し下も見る
+            super::physics::in_lava(t, shared, p) || super::physics::in_lava(t, shared, [p[0], p[1] - 0.5, p[2]])
+        };
         let x = m.list.get_mut(&rid).unwrap();
         // 野生の馬が暴れる
         if x.buck_at > 0 && x.age >= x.buck_at {
@@ -514,10 +524,16 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         // クライアントが自分の位置を動かしてきたら、乗り物をそこへ（実機の予測）
         let moved: f32 = (0..3).map(|i| (cpos[i] - x.rider_seen[i]).powi(2)).sum();
         x.rider_seen = cpos;
+        // 豚・ストライダーはサーバーが動かす（BDS 1.26.70.3: 乗った人の位置は豚に付いてくるだけ。
+        // それを「クライアントが動かした」と取ると、遅れた位置へ豚を戻し続けて少しも進まず、乗っている人へ豚の動きも送らなくなっていた）
+        let server_drive = matches!(r_control(d), Some(Control::Item(_)));
+        if server_drive {
+            x.driven_at = 0;
+        }
         if super::dbg() && x.age % 20 == 0 {
             eprintln!("乗る: {} {rid} 入力 {mv:?}・向き {yaw:.0}・人の位置の動き {moved:.4}・動かした時刻 {}", d.id, x.driven_at);
         }
-        if moved > 0.0001 && moved < 100.0 {
+        if !server_drive && moved > 0.0001 && moved < 100.0 {
             let o = rotate(x, drv_seat.unwrap_or_else(|| seat_local(x, 0)));
             x.pos = [cpos[0] - o[0], cpos[1] - o[1], cpos[2] - o[2]];
             x.vel = [0.0; 3];
@@ -526,6 +542,11 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         }
         if x.driven_at > 0 && x.age < x.driven_at + 10 {
             continue;
+        }
+        // 釣り竿のブーストが終わった: 速さの属性を元へ（走る印は flags が毎 tick 見る）
+        if x.item_boost.0 > 0 && x.age >= x.item_boost.0 {
+            x.item_boost = (0, 1.0);
+            send_to(out, &x.viewers, &boost_attr(x, false));
         }
         // サーバーが動かす
         let r = d.ride.as_ref().unwrap();
@@ -587,8 +608,13 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             }
             (Control::Item(item), _) if held.as_deref() == Some(item.as_str()) && x.saddled => {
                 // boostable の間は速い（行動パック）
-                let b = x.bpx.as_ref().filter(|s| x.age < s.boost.0).map_or(1.0, |s| s.boost.1);
-                walk(x, yaw, 1.0, 0.0, x.move_speed.unwrap_or(d.speed) * 0.9 * b)
+                let b = x.bpx.as_ref().filter(|s| x.age < s.boost.0).map_or(1.0, |s| s.boost.1) * if x.age < x.item_boost.0 { x.item_boost.1 } else { 1.0 };
+                // 体は乗った人の向きへ 1 tick 5 度まで回る（BDS 1.26.70.3: 90 度の向き替えに 20 tick ほど）
+                let turn = ((yaw - x.yaw + 540.0).rem_euclid(360.0) - 180.0).clamp(-5.0, 5.0);
+                let to = x.yaw + turn;
+                // 溶岩の上のストライダーは速い（BDS 1.26.70.3: movement 0.16 で 1 tick 0.1856）
+                let k = if lava { ITEM_RIDE_SPEED_LAVA } else { ITEM_RIDE_SPEED };
+                walk(x, to, 1.0, 0.0, x.move_speed.unwrap_or(d.speed) * k * b)
             }
             _ => {}
         }
@@ -596,6 +622,30 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
     for cid in off {
         dismount_in(m, sessions, cid, out);
     }
+}
+
+/// バニラの豚・ストライダーのブースト: boostable の 1.35（足す）と走りの 0.3（掛ける）で movement × 2.35 × 1.3（BDS 1.26.70.3: 豚 0.25 → 0.7638）
+const VANILLA_BOOST: f32 = 2.35 * 1.3;
+
+/// 釣り竿のブーストの間の速さの属性（終わったら元へ）
+fn boost_attr(x: &Mob, on: bool) -> Vec<u8> {
+    let base = x.move_speed.unwrap_or(x.def().speed);
+    let v = if on { base * x.item_boost.1 } else { base };
+    pk::update_attributes(x.rid, &[pk::Attr { name: "minecraft:movement", min: 0.0, max: f32::MAX, value: v, default: base }], 0)
+}
+
+/// 釣り竿で操るモブの 1 tick の進み ÷ movement（BDS 1.26.70.3 の豚: movement 0.25 で 1 tick 0.1377）
+const ITEM_RIDE_SPEED: f32 = 0.551;
+/// 溶岩の上のストライダー（BDS 1.26.70.3: movement 0.16 で 1 tick 0.1856）
+const ITEM_RIDE_SPEED_LAVA: f32 = 1.16;
+
+fn r_control(d: &super::defs::MobDef) -> Option<&Control> {
+    d.ride.as_ref().map(|r| &r.control)
+}
+
+/// サーバーが動かす乗り物（豚・ストライダー: item_controllable）
+pub fn server_driven(m: &Mob) -> bool {
+    matches!(r_control(m.def()), Some(Control::Item(_)))
 }
 
 /// 乗った人の向きへ歩く（馬・ブタ）。
@@ -1383,13 +1433,37 @@ pub fn boost(ents: &mut crate::game::entities::Entities, sessions: &mut HashMap<
     let creative = s.game_mode == 1;
     let slot = s.inv.held_slot as usize;
     let Some(x) = ents.mobs.list.get_mut(&rid) else { return };
-    let Some((mul, ticks, items)) = x.def().bpx.as_deref().and_then(|b| b.boost.clone()) else { return };
+    // バニラの豚・ストライダーは行動パックの boostable を持たないので、バニラの定義（bp/entities/pig.json・strider.json の saddled）から
+    let vanilla = || -> Option<(f32, u32, Vec<(String, i32, Option<String>)>)> {
+        let rod = Some("minecraft:fishing_rod".to_string());
+        match x.def().id.as_str() {
+            "minecraft:pig" if x.saddled => Some((VANILLA_BOOST, 60, vec![("minecraft:carrot_on_a_stick".into(), 2, rod)])),
+            "minecraft:strider" if x.saddled => Some((VANILLA_BOOST, 320, vec![("minecraft:warped_fungus_on_a_stick".into(), 1, rod)])),
+            _ => None,
+        }
+    };
+    let custom = x.def().bpx.as_deref().and_then(|b| b.boost.clone());
+    let is_custom = custom.is_some();
+    let Some((mul, ticks, items)) = custom.or_else(vanilla) else { return };
     let Some((_, dmg, repl)) = items.iter().find(|i| i.0 == name) else { return };
-    let st = x.bpx.get_or_insert_with(Default::default);
-    if x.age < st.boost.0 {
-        return;
+    if is_custom {
+        let st = x.bpx.get_or_insert_with(Default::default);
+        if x.age < st.boost.0 {
+            return;
+        }
+        st.boost = (x.age + ticks as u64, mul);
+    } else {
+        if x.age < x.item_boost.0 {
+            return;
+        }
+        x.item_boost = (x.age + ticks as u64, mul);
+        // BDS 1.26.70.3: 音 boost（体の高さ × 0.85）・速さの属性（0.25 → 0.7638）・走る印（flags 3）
+        let d = x.def();
+        let at = [x.pos[0], x.pos[1] + d.height * 0.85, x.pos[2]];
+        send_to(out, &x.viewers, &super::mob_sound("boost", at, &d.id));
+        send_to(out, &x.viewers, &boost_attr(x, true));
+        x.meta_dirty = true;
     }
-    st.boost = (x.age + ticks as u64, mul);
     if creative {
         return;
     }

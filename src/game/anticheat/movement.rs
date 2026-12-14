@@ -163,6 +163,10 @@ impl Env {
                     if bc::get(rid) & bc::TOP != 0 && (y as f32 + 1.0 - feet).abs() <= 0.1 {
                         return true;
                     }
+                    // シュルカーボックスのふた（開いている間は 0.5 上まで。開け閉めの途中も床とみる）
+                    if bc::get(rid) & bc::LID != 0 && feet >= y as f32 + 0.9 && feet <= y as f32 + 1.6 {
+                        return true;
+                    }
                     let Some(info) = bc::info(rid) else {
                         // 知らないブロックは丸ごと
                         if (y as f32 + 1.0 - feet).abs() <= 0.1 {

@@ -37,7 +37,13 @@ pub fn grass_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
         if tk.get(sp) != tk.k.dirt {
             continue;
         }
-        if light_at(tk, add(sp, [0, 1, 0])) < 4 {
+        let spu = add(sp, [0, 1, 0]);
+        // 上に水・溶岩がある土には広がらない（Java の canPropagate）
+        let su = tk.get(spu);
+        if su == UNLOADED || tk.liquid(spu).is_some() {
+            continue;
+        }
+        if light_at(tk, spu) < 4 {
             continue;
         }
         tk.set(sp, rid);

@@ -325,8 +325,13 @@ pub fn use_item(tk: &mut Tk, p: [i32; 3], item: &str, meta: u32, count: u8, dyed
         _ if water && brew.is_none() => {
             if let Some(d) = dye_color(item) {
                 let c = color.map_or(d, |c| mix(c, d));
-                put(tk, p, r, "water", lvl, Some((-1, kind, Some(c))));
                 ev(tk, p, 3508, lvl, c);
+                // 目盛りは変わらないので、そのままだとクライアントは水の色を描き直さない（何か動くまで前の色のまま。12/14）。
+                // BDS 1.26.70.3 も 1 目盛り下げた形 → 元の形の UpdateBlock を続けて送り、そのあとブロックエンティティを送る
+                let low = state::set(&tk.sh.blocks, r, &[("fill_level", V::I(lvl - 1))]);
+                tk.send_near(p, super::update_block(p, low, 0));
+                tk.send_near(p, super::update_block(p, r, 0));
+                put(tk, p, r, "water", lvl, Some((-1, kind, Some(c))));
                 Some(Used::Consume)
             } else if dyeable(item) && (color.is_some() || dyed) {
                 // 染めた水なら染まる（前の色は上書き）。ふつうの水なら色が落ちる

@@ -34,6 +34,12 @@ cases=[
  ("gate_open",[f"setblock {X} 120 0 oak_fence_gate [\"open_bit\"=true]",f"setblock {X} 122 0 dirt"],[f"setblock {X} 122 0 air destroy"]),
  ("wall",[f"setblock {X} 120 0 cobblestone_wall",f"setblock {X} 122 0 dirt"],[f"setblock {X} 122 0 air destroy"]),
  ("wall_line",[f"fill {X-2} 120 0 {X+2} 120 0 cobblestone_wall",f"setblock {X} 122 0 dirt"],[f"setblock {X} 122 0 air destroy"]),
+ ("rest_break",[f"fill {X-1} 120 -1 {X+1} 123 1 glass",f"fill {X} 121 0 {X} 123 0 air",f"setblock {X} 121 0 stone",f"setblock {X} 122 0 dirt"],[f"setblock {X} 122 0 air destroy"]+["say w"]*6+[f"setblock {X} 121 0 air"]),
+ ("rest_slab",[f"fill {X-1} 120 -1 {X+1} 123 1 glass",f"fill {X} 121 0 {X} 123 0 air",f"setblock {X} 121 0 smooth_stone_slab",f"setblock {X} 122 0 dirt"],[f"setblock {X} 122 0 air destroy"]+["say w"]*6+[f"setblock {X} 121 0 air"]),
+ ("rest_carpet",[f"fill {X-1} 120 -1 {X+1} 123 1 glass",f"fill {X} 121 0 {X} 123 0 air",f"setblock {X} 121 0 white_carpet",f"setblock {X} 122 0 dirt"],[f"setblock {X} 122 0 air destroy"]+["say w"]*6+[f"setblock {X} 121 0 air"]),
+ ("rest_snow",[f"fill {X-1} 120 -1 {X+1} 123 1 glass",f"fill {X} 121 0 {X} 123 0 air",f"setblock {X} 121 0 snow_layer [\"height\"=3]",f"setblock {X} 122 0 dirt"],[f"setblock {X} 122 0 air destroy"]+["say w"]*6+[f"setblock {X} 121 0 air"]),
+ ("rest_trapdoor",[f"fill {X-1} 120 -1 {X+1} 123 1 glass",f"fill {X} 121 0 {X} 123 0 air",f"setblock {X} 121 0 oak_trapdoor",f"setblock {X} 122 0 dirt"],[f"setblock {X} 122 0 air destroy"]+["say w"]*6+[f"setblock {X} 121 0 oak_trapdoor [\"open_bit\"=true]"]),
+ ("rest_piston",[f"fill {X-1} 120 -1 {X+1} 123 1 glass",f"fill {X} 121 0 {X} 123 0 air",f"setblock {X} 121 0 stone",f"setblock {X} 121 -1 sticky_piston [\"facing_direction\"=2]",f"setblock {X} 122 0 dirt",f"setblock {X} 121 1 air"],[f"setblock {X} 122 0 air destroy"]+["say w"]*6+[f"setblock {X} 121 -2 redstone_block","say w","say w",f"setblock {X} 121 -2 air"]),
  ("bury",[f"setblock {X} 120 0 dirt"],[f"setblock {X} 120 0 air destroy"]+["say w"]*6+[f"setblock {X} 120 0 stone"]),
  ("bury_corner",[f"fill {X-1} 120 -1 {X+1} 121 1 stone",f"setblock {X} 120 0 dirt",f"setblock {X} 121 0 air"],[f"setblock {X} 120 0 air destroy"]+["say w"]*6+[f"setblock {X} 120 0 stone"]),
 ]

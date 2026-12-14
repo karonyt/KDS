@@ -55,6 +55,10 @@ struct Conn {
     pending_bytes: usize,
     /// 送り待ちがあるのに 1 片も SCTP へ渡せなくなった時刻（読まない相手）
     stalled_since: Option<Instant>,
+    /// KARO_NET_TRACE: 1 秒ごとの送った UDP のバイト・受けた数
+    tr_sent: usize,
+    tr_recv: usize,
+    tr_at: Option<Instant>,
 }
 
 /// 1 人の送り待ちの上限。読まない（SCTP の窓を開けない）相手にメモリを積み続けない。
@@ -64,6 +68,21 @@ const MAX_PENDING_OUT: usize = 64 << 20;
 /// 止まるので MAX_PENDING_OUT には届かず、読まない相手が ICE の生存確認だけで席を持ち続けるのを防ぐ。
 /// BDS（RakNet）も ACK が来なければ 10 秒ほどで切る。スマホのアプリの切り替え・遅い回線にも余裕をみて 30 秒
 const STALL_LIMIT: Duration = Duration::from_secs(30);
+
+/// KARO_NET_TRACE=<ファイル> に 1 行足す（診断用。標準エラーは間引かれるのでファイルへ）
+fn trace_line(l: &str) {
+    use std::io::Write;
+    if let Some(p) = std::env::var_os("KARO_NET_TRACE") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{l}");
+        }
+    }
+}
+
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KARO_NET_TRACE").is_some())
+}
 
 impl Conn {
     fn flush(&mut self) {
@@ -296,6 +315,7 @@ impl NetherNetServer {
                     Receive { proto: Protocol::Udp, source: from, destination: dest, contents },
                 );
                 if let Some(c) = self.conns.values_mut().find(|c| c.rtc.accepts(&input)) {
+                    c.tr_recv += 1;
                     c.remote.get_or_insert(from);
                     let _ = c.rtc.handle_input(input);
                 }
@@ -372,7 +392,7 @@ impl NetherNetServer {
         eprintln!("nethernet: offer を受けた conn={id} networkID={}", o.network_id);
         self.conns.insert(
             id,
-            Conn { rtc, born: Instant::now(), peer: o.peer, reliable: None, reasm: Reassembler::default(), remote: None, announced: false, client_key, client_token, pending_out: VecDeque::new(), pending_bytes: 0, stalled_since: None },
+            Conn { rtc, born: Instant::now(), peer: o.peer, reliable: None, reasm: Reassembler::default(), remote: None, announced: false, client_key, client_token, pending_out: VecDeque::new(), pending_bytes: 0, stalled_since: None, tr_sent: 0, tr_recv: 0, tr_at: None },
         );
         let _ = o.reply.send(Ok(sdp));
     }
@@ -390,6 +410,14 @@ impl NetherNetServer {
                 continue;
             }
             c.flush();
+            if trace_on() && c.tr_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1)) {
+                if c.tr_at.is_some() {
+                    trace_line(&format!("{:?} conn={id} 送った {}KB 受けた {} 個 送り待ち {}KB", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(), c.tr_sent >> 10, c.tr_recv, c.pending_bytes >> 10));
+                }
+                c.tr_at = Some(now);
+                c.tr_sent = 0;
+                c.tr_recv = 0;
+            }
             if c.stalled_since.is_some_and(|t| now.duration_since(t) > STALL_LIMIT) {
                 eprintln!("nethernet: conn={id} が {} 秒受け取らないので切る（送り待ち {}KB）", STALL_LIMIT.as_secs(), c.pending_bytes >> 10);
                 c.pending_out.clear();
@@ -412,6 +440,7 @@ impl NetherNetServer {
                     Ok(Output::Transmit(t)) => {
                         let src = self.advertise.iter().find(|(_, a)| **a == t.source).map(|(l, _)| *l).unwrap_or(t.source);
                         if let Some(s) = self.sockets.get(&src) {
+                            c.tr_sent += t.contents.len();
                             let _ = s.send_to(&t.contents, t.destination);
                         }
                     }

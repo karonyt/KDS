@@ -1646,7 +1646,7 @@ pub fn stack_from_nbt(c: &Compound, t: &Tables) -> Option<(u8, Stack)> {
         meta: c.int("Damage").unwrap_or(0) as u32,
         count: c.int("Count").unwrap_or(1).clamp(1, 255) as u8,
         block_rid,
-        nbt: c.compound("tag").cloned().and_then(|mut n| {
+        nbt: c.compound("tag").cloned().filter(|n| !n.0.is_empty()).and_then(|mut n| {
             // BDS の品の動的プロパティ（DynamicProperties）を karo_dp へ（item_dp.rs。12/13 Earth でバックパックの中身などが空に見えた）
             if super::item_dp::adopt(&mut n) && n.0.is_empty() {
                 return None;

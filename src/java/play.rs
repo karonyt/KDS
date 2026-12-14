@@ -953,6 +953,7 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
         let target = super::dragon_parts::owner(&jp.ents, data, r.varint()? as u32 as u64);
         // 額縁（frames.rs）でなければ
         if !super::frames::attack(&jp.frames, s, target as i32) && !s.dead {
+            s.note_smash(shared);
             s.events.push(Event::Attack(target, None));
         }
     } else if is!("SERVERBOUND_INTERACT") {

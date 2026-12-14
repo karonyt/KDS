@@ -75,6 +75,22 @@ fn add_packet(h: &Hook) -> Vec<u8> {
     })
 }
 
+/// 浮きが生き物に当たる広さ（相手の箱をこれだけ広げる）
+const HOOK_MARGIN: f32 = 0.3;
+/// 巻いて引き寄せるときの上向きの速さ
+const PULL_UP: f32 = 0.32;
+
+/// 浮きがひっかけた相手（SetActorData の 6 = 相手の id。BDS 1.26.70.3 は当たった tick に送る。糸が相手につながって見える）
+fn hooked_data(hook: u64, target: i64) -> Vec<u8> {
+    packet(crate::proto::packets::id5::SET_ACTOR_DATA, |w| {
+        w.varu64(hook);
+        w.varu32(1);
+        w.varu32(6).varu32(7).u8(7).vari64(target);
+        w.varu32(0).varu32(0);
+        w.varu64(0);
+    })
+}
+
 fn is_rod(shared: &Shared, st: Option<&Stack>) -> bool {
     st.is_some_and(|s| shared.tables.name(s.id) == "minecraft:fishing_rod")
 }
@@ -164,25 +180,28 @@ fn reel(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &S
         None => true,
     };
     match h.state {
-        State::HookedMob(_) | State::HookedPlayer(_) if !pull => wear = 5,
+        // 生き物を巻くと耐久 3（BDS 1.26.70.3。Java は 5）
+        State::HookedMob(_) | State::HookedPlayer(_) if !pull => wear = 3,
         State::HookedMob(m) => {
             if let Some(mb) = ents.mobs.list.get_mut(&m) {
                 let d = [owner_pos[0] - mb.pos[0], owner_pos[1] - mb.pos[1], owner_pos[2] - mb.pos[2]];
-                mb.vel = [mb.vel[0] + d[0] * 0.1, mb.vel[1] + d[1] * 0.1, mb.vel[2] + d[2] * 0.1];
+                // 引く力 = 差 × 0.1、上へ 0.32（BDS 1.26.70.3: 7.1 ブロック先の地面の豚を巻くと、上へ 0.32・0.24・0.15… と動く。
+                // KDS は速さをそのまま最初の tick に動くので 0.32。前は差 × 0.1 だけで、ほとんど浮かなかった）
+                mb.vel = [mb.vel[0] + d[0] * 0.1, d[1] * 0.1 + PULL_UP, mb.vel[2] + d[2] * 0.1];
                 mb.on_ground = false;
                 let v = mb.vel;
                 send_to(out, &mb.viewers, &pk::set_actor_motion(mb.rid, v, 0));
             }
-            wear = 5;
+            wear = 3;
         }
         State::HookedPlayer(p) => {
             if let Some(o) = sessions.get_mut(&p) {
                 let d = [owner_pos[0] - o.position[0], owner_pos[1] - (o.position[1] - 1.62), owner_pos[2] - o.position[2]];
-                let v = d.map(|x| x * 0.1);
+                let v = [d[0] * 0.1, d[1] * 0.1 + PULL_UP, d[2] * 0.1];
                 let tick = o.client_tick;
                 o.queue(pk::set_actor_motion(o.runtime_id, v, tick));
             }
-            wear = 5;
+            wear = 3;
         }
         State::Ground => wear = 2,
         State::Bobbing if h.nibble > 0 => {
@@ -294,6 +313,8 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
     let mut events: Vec<(u64, Vec<u8>)> = vec![];
     // かかった浮き（スクリプトの karo.afterEvents.fishBite へ）
     let mut bites: Vec<(ConnId, u64, i32, [f32; 3])> = vec![];
+    // 浮きが生き物に当たった（持ち主, 相手, 浮きの速さ）: 0 の傷（赤くなる）とノックバック
+    let mut struck: Vec<(ConnId, State, [f32; 3])> = vec![];
     let Mobs { hooks, terrain, terrain_x, list, tick, .. } = m;
     let now = *tick;
     for h in hooks.values_mut() {
@@ -356,14 +377,15 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                             continue;
                         }
                         let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
-                        if (p[0] - f[0]).abs() < 0.4 && (p[2] - f[2]).abs() < 0.4 && p[1] > f[1] - 0.1 && p[1] < f[1] + 1.9 {
+                        // 相手の箱を 0.3 広げて見る（Java の ProjectileUtil と同じ。前は 0.1 で、ひっかけにくかった）
+                        if (p[0] - f[0]).abs() < 0.3 + HOOK_MARGIN && (p[2] - f[2]).abs() < 0.3 + HOOK_MARGIN && p[1] > f[1] - HOOK_MARGIN && p[1] < f[1] + 1.8 + HOOK_MARGIN {
                             stop = Some((p, State::HookedPlayer(id)));
                             break 'walk;
                         }
                     }
                     if let Some((&r, _)) = list.iter().find(|(_, mb)| {
                         let d = mb.def();
-                        mb.dead.is_none() && mb.dim == h.dim && (p[0] - mb.pos[0]).abs() < d.width / 2.0 + 0.1 && (p[2] - mb.pos[2]).abs() < d.width / 2.0 + 0.1 && p[1] > mb.pos[1] - 0.1 && p[1] < mb.pos[1] + d.height
+                        mb.dead.is_none() && mb.dim == h.dim && mb.hang.is_none() && (p[0] - mb.pos[0]).abs() < d.width / 2.0 + HOOK_MARGIN && (p[2] - mb.pos[2]).abs() < d.width / 2.0 + HOOK_MARGIN && p[1] > mb.pos[1] - HOOK_MARGIN && p[1] < mb.pos[1] + d.height + HOOK_MARGIN
                     }) {
                         stop = Some((p, State::HookedMob(r)));
                         break 'walk;
@@ -397,6 +419,15 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                 }
                 match stop {
                     Some((p, st)) => {
+                        if matches!(st, State::HookedMob(_) | State::HookedPlayer(_)) {
+                            struck.push((h.owner, st, h.vel));
+                            let target = match st {
+                                State::HookedMob(r) => r as i64,
+                                State::HookedPlayer(p) => sessions.get(&p).map(|s| s.runtime_id as i64).unwrap_or(-1),
+                                _ => -1,
+                            };
+                            events.push((h.rid, hooked_data(h.rid, target)));
+                        }
                         h.pos = p;
                         h.state = st;
                         h.vel = if st == State::Bobbing { [h.vel[0] * 0.3, h.vel[1] * 0.2, h.vel[2] * 0.3] } else { [0.0; 3] };
@@ -502,6 +533,28 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
     for (rid, p) in events {
         if let Some(h) = m.hooks.get(&rid) {
             send_to(out, &h.viewers, &p);
+        }
+    }
+    // ひっかけた相手: 傷 0 で赤くなって吹き飛ぶ（Java の FishingHook.onHitEntity は hurt(0)。統合版も同じく赤くなる）
+    for (owner, st, v) in struck {
+        let l = (v[0] * v[0] + v[2] * v[2]).sqrt().max(1e-3);
+        match st {
+            State::HookedMob(r) => {
+                if let Some(mb) = m.list.get_mut(&r) {
+                    let hit = crate::game::mobs::Hit { player: Some((owner, 0)), fire: false, from: Some([mb.pos[0] - v[0] / l, mb.pos[1], mb.pos[2] - v[2] / l]), kb: 0.0, cause: "projectile" };
+                    mb.flinch(&hit, out);
+                }
+            }
+            State::HookedPlayer(p) => {
+                let name = sessions.get(&owner).map(|s| s.identity.display_name.clone());
+                if let Some(s) = sessions.get_mut(&p) {
+                    let src = crate::game::survival::Source { key: "death.attack.thrown", armour: true, resistance: true, fire: false, attacker: name };
+                    crate::game::survival::hurt(s, shared, 0.0001, src);
+                    let pkt = pk::set_actor_motion(s.runtime_id, [v[0] / l * 0.4, 0.3, v[2] / l * 0.4], 0);
+                    out.broadcast(sessions, &pkt, None);
+                }
+            }
+            _ => {}
         }
     }
     for (owner, rid, dim, at) in bites {

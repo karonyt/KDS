@@ -61,12 +61,14 @@ pub fn attack(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, attacker
     if survival::try_block(t, shared, apos, dmg, axe) {
         return;
     }
-    let smash = info.is_some_and(|i| i.name == "minecraft:mace") && sessions[&attacker].fall_distance() >= 1.5 && !sessions[&attacker].body.flying;
+    let smash = info.is_some_and(|i| i.name == "minecraft:mace") && sessions[&attacker].smash_fd() >= 1.5 && !sessions[&attacker].body.flying;
     // karo の entityDamage の殴った物・クリティカル（script/kevents_dmg.rs）
     crate::script::kevents_dmg::hit(target_rid, || crate::script::events::idesc(shared, held.as_ref()), critical);
     let t = sessions.get_mut(&tid).unwrap();
     let dealt = survival::with_breach(lvl(40), || survival::hurt(t, shared, dmg, Source::player(&aname)));
+    let (tfeet, tground) = ([t.position[0], t.position[1] - 1.62, t.position[2]], t.fall_distance() == 0.0);
     if smash && dealt > 0.0 {
+        smash_area(sessions, None, shared, attacker, target_rid, tfeet, tground, out);
         if let Some(a) = sessions.get_mut(&attacker) {
             after_smash(a, lvl(38));
         }
@@ -170,7 +172,7 @@ pub fn melee_damage(a: &Session, info: Option<&super::items::ItemInfo>, ench: &[
 /// ※ BDS で測れていない（gophertunnel から落ちながら殴っても BDS は落下攻撃にしなかった）。minecraft.wiki の式（統合版も同じとある）:
 ///   最初の 3 ブロックは 1 ブロック 4、次の 5 ブロックは 2、それより先は 1。重撃（density）は 1 ブロックごとに 0.5×段
 pub fn smash_bonus(a: &Session, density: i32) -> f32 {
-    let fd = a.fall_distance();
+    let fd = a.smash_fd();
     if fd < 1.5 || a.body.flying {
         return 0.0;
     }
@@ -214,4 +216,64 @@ pub fn knockback(dir: [f32; 2], ench: i32, sprint: bool, r: f32) -> [f32; 3] {
 /// ノックバック耐性（ネザライトの防具 1 つにつき 0.1）
 pub fn kb_resist(s: &Session, shared: &Shared) -> f32 {
     s.inv.armor.iter().flatten().filter(|x| shared.tables.name(x.id).starts_with("minecraft:netherite_")).count() as f32 * 0.1
+}
+
+/// メイスの落下攻撃が当たったとき: 音と、当たった相手のまわり 3.5 ブロックの者を吹き飛ばす。
+/// ※ BDS で測れていない。Java の MaceItem（統合版も同じ動きとされる）:
+///   音 = 相手が地面にいれば mace.smash_ground（落ちた高さ 5 より上は mace.heavy_smash_ground）、空中なら mace.smash_air。
+///   吹き飛ばす力 = (3.5 − 距離) × 0.7 ×（5 より高く落ちていれば 2）×（1 − ノックバック耐性）、上へ 0.7。殴った人と相手は除く
+pub fn smash_area(sessions: &mut HashMap<ConnId, Session>, mobs: Option<&mut super::mobs::Mobs>, shared: &Shared, attacker: ConnId, target_rid: u64, center: [f32; 3], target_on_ground: bool, out: &mut Outbox) {
+    let Some(a) = sessions.get(&attacker) else { return };
+    let fd = a.smash_fd();
+    let (dim, arid, akey) = (a.dim, a.runtime_id, super::mobs::tame::owner_key(a));
+    let feet = [a.position[0], a.position[1] - 1.62, a.position[2]];
+    let snd = if !target_on_ground { "mace.smash_air" } else if fd > 5.0 { "mace.heavy_smash_ground" } else { "mace.smash_ground" };
+    out.broadcast(sessions, &super::mobs::mob_sound(snd, feet, "minecraft:player"), None);
+    let heavy = if fd > 5.0 { 2.0 } else { 1.0 };
+    let power = |d: f32, resist: f32| (3.5 - d) * 0.7 * heavy * (1.0 - resist);
+    let mut pkts = vec![];
+    for (&id, s) in sessions.iter_mut() {
+        if id == attacker || s.runtime_id == target_rid || s.state != State::InGame || s.dead || s.dim != dim || !matches!(s.game_mode, 0 | 2) {
+            continue;
+        }
+        let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
+        let v = [f[0] - center[0], f[1] - center[1], f[2] - center[2]];
+        let d = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if d > 3.5 || d < 1e-3 {
+            continue;
+        }
+        let p = power(d, kb_resist(s, shared));
+        if p <= 0.0 {
+            continue;
+        }
+        pkts.push(pk::set_actor_motion(s.runtime_id, [v[0] / d * p, 0.7, v[2] / d * p], 0));
+    }
+    for p in pkts {
+        out.broadcast(sessions, &p, None);
+    }
+    if let Some(m) = mobs {
+        for mb in m.list.values_mut() {
+            if mb.rid == target_rid || mb.rid == arid || mb.dim != dim || mb.dead.is_some() || mb.stand.is_some() || mb.hang.is_some() || mb.def().vehicle.is_some() {
+                continue;
+            }
+            // 殴った人が飼っている物は吹き飛ばさない（Java と同じ）
+            if mb.owner == Some(akey) {
+                continue;
+            }
+            let v = [mb.pos[0] - center[0], mb.pos[1] - center[1], mb.pos[2] - center[2]];
+            let d = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if d > 3.5 || d < 1e-3 {
+                continue;
+            }
+            let k = super::mobs::more2::kb_resist(mb).unwrap_or(mb.def().kb_resist);
+            let p = power(d, k);
+            if p <= 0.0 {
+                continue;
+            }
+            mb.vel = [mb.vel[0] + v[0] / d * p, mb.vel[1] + 0.7, mb.vel[2] + v[2] / d * p];
+            mb.on_ground = false;
+            let vel = mb.vel;
+            super::mobs::send_to_viewers(mb, out, &pk::set_actor_motion(mb.rid, vel, 0));
+        }
+    }
 }

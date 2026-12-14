@@ -2404,33 +2404,34 @@ pub fn encode_parts(c: &kwf::Chunk, rids: &[u32], air: u32, dim: i32, edge: Opti
         w.u8(9).u8(layers.len() as u8).i8(y);
         let mut any = false;
         for (li, (h, words, pal)) in layers.iter().enumerate() {
-            if li == 0 {
-                if let Some(Some((bits, words, pal))) = hidden.get(i) {
-                    w.u8((bits << 1) | 1);
-                    for x in words {
-                        w.u32(*x);
-                    }
-                    w.vari32(pal.len() as i32);
-                    for &p in pal {
-                        w.vari32(p as i32);
-                    }
-                    any |= pal.iter().any(|&p| p != air);
-                    continue;
-                }
-            }
             let bits = h >> 1;
-            w.u8((bits << 1) | 1);
-            for x in words {
-                w.u32(*x);
-            }
-            if bits != 0 {
-                w.vari32(pal.len() as i32);
-            }
             let prids: Vec<u32> = pal.iter().map(|&p| rids.get(p as usize).copied().unwrap_or(air)).collect();
-            for &r in &prids {
-                w.vari32(r as i32);
+            if let (0, Some(Some((hbits, hwords, hpal)))) = (li, hidden.get(i)) {
+                // アンチ X-ray で置き換えた層を送る。高さの地図は下の本物の層で数える
+                // （前はここで次へ飛ばしていて、置き換えたサブチャンクの 1 層目が高さの地図に入らず、
+                // クライアントが洞窟を空が見えるとみなして明るく描いていた）
+                w.u8((hbits << 1) | 1);
+                for x in hwords {
+                    w.u32(*x);
+                }
+                w.vari32(hpal.len() as i32);
+                for &p in hpal {
+                    w.vari32(p as i32);
+                }
+                any |= hpal.iter().any(|&p| p != air);
+            } else {
+                w.u8((bits << 1) | 1);
+                for x in words {
+                    w.u32(*x);
+                }
+                if bits != 0 {
+                    w.vari32(pal.len() as i32);
+                }
+                for &r in &prids {
+                    w.vari32(r as i32);
+                }
+                any |= prids.iter().any(|&r| r != air);
             }
-            any |= prids.iter().any(|&r| r != air);
             // 高さの地図: 列ごとに数えるブロックのいちばん上を探す（並びは x・z・y）
             if let (Some(class), Some(t)) = (class, tops.as_mut()) {
                 let cls: Vec<u8> = prids.iter().map(|&r| if r == air { 0 } else { class(r) }).collect();

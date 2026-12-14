@@ -819,49 +819,78 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// BDS の記録（globals.kwg 全部）を流し読みして、取り込むエンティティをチャンクごとに分ける。
+/// Earth の globals.kwg では数秒かかる（12/14: 最初に入った人のチャンクを読んだとき本線で 5 秒ほど止まり、その間に
+/// 届いた SubChunkRequest が上限を超えて捨てられ、まわりのチャンクが中身の来ないまま残っていた）。
+fn scan(root: &std::path::Path) -> Option<(Vec<String>, HashMap<(i32, i32, i32), Vec<(String, Compound)>>)> {
+    if !root.join("globals.kwg").exists() {
+        return None;
+    }
+    let t0 = std::time::Instant::now();
+    let taken: std::collections::HashSet<String> = std::fs::read_to_string(root.join(TAKEN_FILE)).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    let taken_list: Vec<String> = taken.iter().cloned().collect();
+    let Ok(mut g) = crate::world::kwf::GlobalsReader::open(root) else { return Some((taken_list, HashMap::new())) };
+    let mut actors: HashMap<Vec<u8>, Compound> = HashMap::new();
+    let mut digp: Vec<(Vec<u8>, Vec<u8>)> = vec![];
+    while let Ok(Some((k, v))) = g.next_entry() {
+        if k.len() == 19 && k.starts_with(b"actorprefix") {
+            if taken.contains(&hex(&k[11..])) {
+                continue;
+            }
+            if let Ok(c) = crate::proto::nbt::read_compound(&mut crate::proto::io::Reader::new(&v), crate::proto::nbt::Enc::LittleEndian) {
+                if c.str("identifier").is_some_and(|id| is_hang_id(id) || takes_bds(id)) {
+                    actors.insert(k[11..].to_vec(), c);
+                }
+            }
+        } else if k.starts_with(b"digp") && (k.len() == 12 || k.len() == 16) && !actors.is_empty() {
+            digp.push((k, v));
+        }
+    }
+    let mut pending: HashMap<(i32, i32, i32), Vec<(String, Compound)>> = HashMap::new();
+    let mut n = 0;
+    for (k, v) in digp {
+        let x = i32::from_le_bytes(k[4..8].try_into().unwrap());
+        let z = i32::from_le_bytes(k[8..12].try_into().unwrap());
+        let dim = if k.len() == 16 { i32::from_le_bytes(k[12..16].try_into().unwrap()) } else { 0 };
+        for sk in v.chunks_exact(8) {
+            if let Some(c) = actors.remove(sk) {
+                pending.entry((dim, x, z)).or_default().push((hex(sk), c));
+                n += 1;
+            }
+        }
+    }
+    if n > 0 || dbg() {
+        eprintln!("BDS のワールドのエンティティ {n} 個を見つけた（{:.1}s）", t0.elapsed().as_secs_f32());
+    }
+    Some((taken_list, pending))
+}
+
+type Scanned = Option<(Vec<String>, HashMap<(i32, i32, i32), Vec<(String, Compound)>>)>;
+static PRELOAD: std::sync::Mutex<Option<(std::path::PathBuf, std::thread::JoinHandle<Scanned>)>> = std::sync::Mutex::new(None);
+
+/// 起動のときに別のスレッドで読み始める（main.rs）。最初のチャンクを読むときに本線で数秒止まらないように
+pub fn preload(shared: &Shared) {
+    let Some(root) = world_root(shared) else { return };
+    let r = root.clone();
+    if let Ok(h) = std::thread::Builder::new().name("bds-actors".into()).spawn(move || scan(&r)) {
+        *PRELOAD.lock().unwrap() = Some((root, h));
+    }
+}
+
 impl Bds {
     fn load_all(&mut self, shared: &Shared) {
         self.loaded = true;
         let Some(root) = world_root(shared) else { return };
-        if !root.join("globals.kwg").exists() {
-            return;
-        }
-        let t0 = std::time::Instant::now();
-        let taken: std::collections::HashSet<String> = std::fs::read_to_string(root.join(TAKEN_FILE)).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        // 起動のときに読み始めたもの（preload）があればそれを待つ。無ければここで読む
+        let pre = PRELOAD.lock().unwrap().take().filter(|(r, _)| *r == root);
+        let got = match pre {
+            Some((_, h)) => h.join().ok().flatten(),
+            None => scan(&root),
+        };
+        let Some((taken, pending)) = got else { return };
         self.taken_written = taken.len();
-        self.taken = taken.iter().cloned().collect();
-        let Ok(mut g) = crate::world::kwf::GlobalsReader::open(&root) else { return };
-        let mut actors: HashMap<Vec<u8>, Compound> = HashMap::new();
-        let mut digp: Vec<(Vec<u8>, Vec<u8>)> = vec![];
-        while let Ok(Some((k, v))) = g.next_entry() {
-            if k.len() == 19 && k.starts_with(b"actorprefix") {
-                if taken.contains(&hex(&k[11..])) {
-                    continue;
-                }
-                if let Ok(c) = crate::proto::nbt::read_compound(&mut crate::proto::io::Reader::new(&v), crate::proto::nbt::Enc::LittleEndian) {
-                    if c.str("identifier").is_some_and(|id| is_hang_id(id) || takes_bds(id)) {
-                        actors.insert(k[11..].to_vec(), c);
-                    }
-                }
-            } else if k.starts_with(b"digp") && (k.len() == 12 || k.len() == 16) && !actors.is_empty() {
-                digp.push((k, v));
-            }
-        }
-        let mut n = 0;
-        for (k, v) in digp {
-            let x = i32::from_le_bytes(k[4..8].try_into().unwrap());
-            let z = i32::from_le_bytes(k[8..12].try_into().unwrap());
-            let dim = if k.len() == 16 { i32::from_le_bytes(k[12..16].try_into().unwrap()) } else { 0 };
-            for sk in v.chunks_exact(8) {
-                if let Some(c) = actors.remove(sk) {
-                    self.pending.entry((dim, x, z)).or_default().push((hex(sk), c));
-                    n += 1;
-                }
-            }
-        }
-        if n > 0 || dbg() {
-            eprintln!("BDS のワールドのエンティティ {n} 個を見つけた（{:.1}s）", t0.elapsed().as_secs_f32());
-        }
+        self.taken = taken;
+        self.pending = pending;
     }
 
     /// そのチャンクの BDS の絵画・結び目を出す。ほかのモブは NBT を返す（Mobs::load_chunk が 0x32 と同じく読み、

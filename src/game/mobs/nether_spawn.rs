@@ -364,3 +364,66 @@ mod tests {
         assert!(!tags_ok(&[("crimson_forest".into(), true)], &have));
     }
 }
+
+/// 海底神殿のガーディアン（地上の自然湧きとは別）。
+/// BDS の spawn_rules にガーディアンは無く、海底神殿の箱の中の水でだけ湧く（構造物の湧き。Java も monument の spawn_overrides:
+/// guardian 重み 1・群れ 2〜4）。地上の natural_spawn は水を水面でしか試さないので、深い神殿の中には湧かなかった。
+/// 試し方: 1 人ずつ（地上と同じ 10 tick に 1 回）、24〜44 ブロック・高さはプレイヤー ±16 の 1 か所。そこが水で、
+/// 海底神殿（minecraft:monument の始まりの箱）の中なら 2〜4 体。上限はプレイヤーのまわり 9×9 チャンクのガーディアン 16（Claude が決めた値）。
+/// 明るさは問わない。平和（難しさ 0）では湧かない。
+pub fn monument_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[PlayerView], rng: &mut Rng, difficulty: i32, tick_dist: i32) {
+    if difficulty == 0 || players.is_empty() || m.list.len() >= 200 {
+        return;
+    }
+    let t = tables();
+    let Some(&def) = t.by_id.get("minecraft:guardian") else { return };
+    for p in players {
+        let (pcx, pcz) = ((p.feet[0].floor() as i32) >> 4, (p.feet[2].floor() as i32) >> 4);
+        let ang = rng.f32() * std::f32::consts::TAU;
+        let dist = 24.0 + rng.f32() * 20.0;
+        let x = (p.feet[0] + ang.cos() * dist).floor() as i32;
+        let z = (p.feet[2] + ang.sin() * dist).floor() as i32;
+        let y = p.feet[1].floor() as i32 + rng.range(-16, 16);
+        if ((x >> 4) - pcx).abs() > tick_dist || ((z >> 4) - pcz).abs() > tick_dist {
+            continue;
+        }
+        // 先に軽いもの（水か）を見て、構造物の箱は水のときだけ引く
+        if !m.terrain.is_water(shared, [x, y, z]) {
+            continue;
+        }
+        if !crate::worldgen::server::structures_at(0, x, y, z).iter().any(|k| k == "minecraft:monument") {
+            continue;
+        }
+        let here = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
+        if all.iter().any(|q| (0..3).map(|i| (q.feet[i] - here[i]).powi(2)).sum::<f32>() < 24.0 * 24.0) {
+            continue;
+        }
+        let near = m.list.values().filter(|mb| mb.dim == 0 && mb.dead.is_none() && mb.def == def && {
+            let (cx, cz) = mb.chunk();
+            (cx - pcx).abs() <= 4 && (cz - pcz).abs() <= 4
+        }).count();
+        if near >= 16 {
+            continue;
+        }
+        let herd = rng.range(2, 4);
+        let mut n = 0;
+        for i in 0..herd {
+            let (hx, hz) = if i == 0 { (x, z) } else { (x + rng.range(-3, 3), z + rng.range(-3, 3)) };
+            let Some(hy) = [0, 1, -1, 2, -2].into_iter().map(|dy| y + dy).find(|&hy| m.terrain.is_water(shared, [hx, hy, hz])) else { continue };
+            let at = [hx as f32 + 0.5, hy as f32, hz as f32 + 0.5];
+            if crate::script::kevents_dmg::spawn_before(def, at, crate::game::dim::current(), "Natural") {
+                continue;
+            }
+            let rid = m.spawn(shared, def, at, rng.f32() * 360.0, false);
+            if let Some(mb) = m.list.get_mut(&rid) {
+                mb.cave = true;
+                mb.on_ground = false;
+            }
+            n += 1;
+        }
+        m.spawn_why[5] += 1;
+        if dbg() && n > 0 {
+            eprintln!("モブ: 海底神殿にガーディアンを {n} 体 湧かせた {:?}", [x, y, z]);
+        }
+    }
+}

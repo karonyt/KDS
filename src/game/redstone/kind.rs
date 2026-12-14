@@ -178,6 +178,8 @@ pub struct Table {
     pub air: u32,
     kinds: HashMap<u32, K>,
     flags: HashMap<u32, u16>,
+    /// 線が向く（形がつながる）種類以外のブロック: ジュークボックス・トラップチェスト・避雷針・スカルクセンサー・立てた鐘（BDS 1.26.70.3 で測った）
+    wire_link: std::collections::HashSet<u32>,
 }
 
 fn plate_kind(n: &str) -> Option<Plate> {
@@ -293,6 +295,7 @@ impl Table {
     pub fn build(blocks: &Blocks, tables: &Tables, air: u32) -> Table {
         let mut kinds = HashMap::new();
         let mut flags = HashMap::new();
+        let mut wire_link = std::collections::HashSet::new();
         for s in &blocks.states {
             let rid = s.network_hash;
             let n = s.name.strip_prefix("minecraft:").unwrap_or(&s.name);
@@ -468,16 +471,24 @@ impl Table {
             if n == "jukebox" {
                 f |= JUKEBOX;
             }
+            if matches!(n, "jukebox" | "trapped_chest" | "lightning_rod" | "sculk_sensor" | "calibrated_sculk_sensor") || (n == "bell" && gs("attachment") == "standing") {
+                wire_link.insert(rid);
+            }
             if f != 0 {
                 flags.insert(rid, f);
             }
         }
-        Table { air, kinds, flags }
+        Table { air, kinds, flags, wire_link }
     }
 
     #[inline]
     pub fn kind(&self, rid: u32) -> K {
         self.kinds.get(&rid).copied().unwrap_or(K::Other)
+    }
+    /// 線が向くブロック（種類で決まらない分）
+    #[inline]
+    pub fn wire_link(&self, rid: u32) -> bool {
+        self.wire_link.contains(&rid)
     }
     #[inline]
     pub fn flags(&self, rid: u32) -> u16 {

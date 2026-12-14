@@ -326,9 +326,8 @@ pub fn kelp_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
         return;
     }
     let Some(k) = of(tk, "kelp", &[("kelp_age", V::I(age + 1))]) else { return };
+    // BDS 1.26.70.3 は伸びた昆布の 1 層目だけを送る（2 層目の水は付けない。昆布は 2 層目が無くても水の中: Tk::liquid）
     tk.set(up, k);
-    let src = tk.k.liquid_rid(Liq::Water, 8, false, true);
-    tk.set_l(up, 1, src);
 }
 
 pub fn kelp_neighbour(tk: &mut Tk, p: [i32; 3], _changed: [i32; 3], _rid: u32) {
@@ -524,6 +523,15 @@ fn free(tk: &mut Tk, p: [i32; 3]) -> bool {
 
 /// 木を生やす（形は簡単なもの: 樫・白樺型の丸い葉、トウヒ型の円錐、ダークオーク型は 2×2 の苗木が要る）。生えたら true。
 pub fn grow_tree(tk: &mut Tk, p: [i32; 3], t: Tree) -> bool {
+    // バニラの地形生成のワールドでは、1 本の苗木は地形生成と同じ木の地物で生やす（Java 26.3 の TreeGrower）。
+    // 地物は幹とまわりの空きを確かめ、ふさがっていれば生えない（苗木のまま）。樫は 1 割で大きな樫（fancy_oak）。
+    // 12/14 Earth: 苗木の横に 2 段の固いブロックを置くと、BDS 1.26.70.3 ではふつうの樫が生えられず、大きな樫だけが育つ
+    // （大きな木を作るやり方）。KDS は空きを見ずにいつも小さな樫を生やしていた
+    if !matches!(t, Tree::DarkOak | Tree::PaleOak) {
+        if let Some(r) = grow_tree_feature(tk, p, t) {
+            return r;
+        }
+    }
     let (log_n, leaf_n) = t.blocks();
     let Some(log) = of(tk, log_n, &[("pillar_axis", V::S("y"))]) else { return false };
     let Some(leaf) = of(tk, leaf_n, &[("persistent_bit", V::B(false)), ("update_bit", V::B(false))]) else { return false };
@@ -732,8 +740,6 @@ pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
                 if tk.k.liq(r).is_some_and(|(t, d, f, _)| t == Liq::Water && d == 8 && !f) {
                     if let Some(k) = of(tk, "kelp", &[("kelp_age", V::I((age + 1).min(25)))]) {
                         tk.set(q, k);
-                        let src = tk.k.liquid_rid(Liq::Water, 8, false, true);
-                        tk.set_l(q, 1, src);
                         used = true;
                     }
                 }
@@ -851,6 +857,56 @@ fn bone_meal_feature(tk: &mut Tk, p: [i32; 3], rid: u32) -> Option<bool> {
         if wet {
             tk.set_l(q, 1, water);
         }
+    }
+    Some(true)
+}
+
+/// 木の地物で生やす。地物が使えない（バニラの地形生成でない・名前が無い）なら None、ふさがっていて生えなければ Some(false)
+fn grow_tree_feature(tk: &mut Tk, p: [i32; 3], t: Tree) -> Option<bool> {
+    if !crate::worldgen::server::get_dim(tk.w.dim).is_some_and(|s| matches!(s, crate::worldgen::server::Server::Vanilla { .. })) {
+        return None;
+    }
+    let kind = match t {
+        Tree::Oak if tk.f() < 0.1 => "minecraft:fancy_oak",
+        Tree::Oak => "minecraft:oak",
+        Tree::Birch => "minecraft:birch",
+        Tree::Spruce => "minecraft:spruce",
+        Tree::Jungle => "minecraft:jungle_tree_no_vine",
+        Tree::Acacia => "minecraft:acacia",
+        Tree::Cherry => "minecraft:cherry",
+        _ => return None,
+    };
+    // BDS 1.26.70.3 は、苗木の 1 つ上の高さのまわり 8 マスがふさがっていると、白樺・トウヒ・ジャングルは生えなかった
+    // （横に石 1 本でも 0/13。Java のトウヒは幹の下 2 段の横を見ないので生えてしまう）。
+    // 樫は Java の地物の確かめのまま（BDS でも横に 2 段の石で小さな樫が 4/13 生え、残りは大きな樫になった）
+    if t != Tree::Oak {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if (dx, dz) != (0, 0) && !free(tk, add(p, [dx, 1, dz])) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    let seed = tk.rng.next() as i64;
+    let air = tk.air();
+    let dim = tk.w.dim;
+    let out = {
+        // 苗木は空気として読ませる（Java も苗木を消してから置き、置けなければ戻す）
+        let mut read = |q: [i32; 3]| {
+            if q == p {
+                return Some(air);
+            }
+            let r = tk.get(q);
+            (r != UNLOADED).then_some(r)
+        };
+        crate::worldgen::server::place_live(dim, kind, p, seed, (8, 4, 32), false, &mut read)
+    }?;
+    if out.set.is_empty() {
+        return Some(false);
+    }
+    for (q, h, _) in out.set {
+        tk.set(q, h);
     }
     Some(true)
 }

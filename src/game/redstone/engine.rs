@@ -403,7 +403,7 @@ impl Engine {
             let q = side(p, f);
             let rq = self.rget(w, q);
             let kq = t.kind(rq);
-            let s = kq.is_wire() || connectable(kq, opp(f));
+            let s = kq.is_wire() || connectable(kq, opp(f)) || t.wire_link(rq);
             let up = !above_blocks && t.kind(self.rget(w, side(q, 1))).is_wire();
             let down = can_down && !(t.face_solid(rq, 1) && t.conductor(rq)) && t.kind(self.rget(w, side(q, 0))).is_wire();
             out[i] = (s, up, down);
@@ -1797,11 +1797,17 @@ pub fn shape_faces(l: &[bool; 4]) -> [bool; 4] {
 }
 
 /// 線が横からつながる部品か（f = 部品から線への面）
+/// 線がその隣（f = 隣から見た線の側）へ向くか。BDS 1.26.70.3 で、線の東に置いて形（redstone_east など）を測った:
+/// ピストンは押す面が線の側でなければ向く・レバーは線の側に付いていなければ向く・たいまつとボタンは床に立てたものだけ・
+/// 引っかけフックは向かない・コンパレーターは 4 方向・中継はつながる軸だけ・オブザーバーは出口だけ
 fn connectable(k: K, f: u8) -> bool {
     match k {
         K::Repeater { inp, .. } => f == inp || f == opp(inp),
         K::Observer { face, .. } => f == opp(face),
-        K::Comparator { .. } | K::Torch { .. } | K::Lever { .. } | K::Button { .. } | K::PressurePlate { .. } | K::RsBlock | K::Daylight { .. } | K::Hook { .. } | K::Target { .. } | K::Lectern { .. } | K::Sculk => true,
+        K::Piston { face, .. } => face != f,
+        K::Lever { att, .. } => att != f,
+        K::Torch { att, .. } | K::Button { att, .. } => att == 0,
+        K::Comparator { .. } | K::PressurePlate { .. } | K::RsBlock | K::Daylight { .. } | K::Target { .. } | K::Lectern { .. } | K::Sculk => true,
         _ => false,
     }
 }

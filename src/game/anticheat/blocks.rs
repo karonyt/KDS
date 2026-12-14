@@ -182,6 +182,11 @@ pub fn may_use_on(s: &mut Session, shared: &Shared, pos: [i32; 3], face: u8, cli
         flag(s, "空気への設置", format_args!("{:?} 面 {face}", pos));
         return !enforce;
     }
+    // 足場に足場を使う: 上の面なら柱のてっぺんに積む（blocks/place.rs）。てっぺんは頭より高く離れていることがあるので、
+    // 面の向き・壁越しは見ない（12/14 Earth: 頭より高い柱の足場に足場を使っても積み上がらなかった）
+    if name == "minecraft:scaffolding" && s.inv.held().is_some_and(|h| shared.tables.name(h.id) == "minecraft:scaffolding") {
+        return true;
+    }
     // 見えない面（裏の面）: 目が面の外側にいるか（1 ブロックの余裕）
     let eye = s.position;
     let (axis, sign, plane) = match face {

@@ -29,7 +29,7 @@ impl Stack {
     /// 数と番号以外が同じか（重ねられるか）。
     pub fn same_kind(&self, o: &Stack) -> bool {
         // block_rid 0 は「アイテムの既定のブロック」（BDS の保存・レシピ・落とし物で付かない）。BDS は名前と値で重ねる
-        self.id == o.id && self.meta == o.meta && (self.block_rid == o.block_rid || self.block_rid == 0 || o.block_rid == 0) && self.nbt == o.nbt
+        self.id == o.id && self.meta == o.meta && (self.block_rid == o.block_rid || self.block_rid == 0 || o.block_rid == 0) && nbt::same_item_nbt(&self.nbt, &o.nbt)
     }
 }
 

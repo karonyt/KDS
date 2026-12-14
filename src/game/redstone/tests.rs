@@ -1003,3 +1003,109 @@ fn observer_clock_survives_push() {
     assert!(h.w.log.iter().any(|(t, q, r)| *t >= t0 && *q == [12, Y, 4] && matches!(data().t.kind(*r), K::Observer { on: true, .. })));
     assert!(matches!(h.kind([12, Y, 4]), K::Observer { on: false, .. }));
 }
+
+/// 線の東に置いたブロックへ線が向くか（BDS 1.26.70.3 で測った表。true = 東西の線・false = 十字のまま）
+#[test]
+fn wire_points_to_neighbors_like_bds() {
+    let i = |v: i32| V::I(v);
+    let s = |v: &'static str| V::S(v);
+    let cases: Vec<(&str, Vec<(&str, V)>, bool)> = vec![
+        ("stone", vec![], false),
+        ("piston", vec![("facing_direction", i(5))], false),
+        ("piston", vec![("facing_direction", i(4))], true),
+        ("piston", vec![("facing_direction", i(1))], true),
+        ("piston", vec![("facing_direction", i(0))], true),
+        ("piston", vec![("facing_direction", i(2))], true),
+        ("sticky_piston", vec![("facing_direction", i(5))], false),
+        ("sticky_piston", vec![("facing_direction", i(3))], true),
+        ("unpowered_repeater", vec![("minecraft:cardinal_direction", s("east"))], true),
+        ("unpowered_repeater", vec![("minecraft:cardinal_direction", s("south"))], false),
+        ("unpowered_comparator", vec![("minecraft:cardinal_direction", s("south"))], true),
+        ("observer", vec![("minecraft:facing_direction", s("east"))], true),
+        ("observer", vec![("minecraft:facing_direction", s("west"))], false),
+        ("lever", vec![("lever_direction", s("east"))], false),
+        ("lever", vec![("lever_direction", s("west"))], true),
+        ("lever", vec![("lever_direction", s("north"))], true),
+        ("lever", vec![("lever_direction", s("up_east_west"))], true),
+        ("stone_button", vec![("facing_direction", i(1))], true),
+        ("stone_button", vec![("facing_direction", i(0))], false),
+        ("stone_button", vec![("facing_direction", i(4))], false),
+        ("stone_button", vec![("facing_direction", i(2))], false),
+        ("tripwire_hook", vec![("direction", i(1))], false),
+        ("redstone_torch", vec![("torch_facing_direction", s("top"))], true),
+        ("redstone_torch", vec![("torch_facing_direction", s("north"))], false),
+        ("redstone_torch", vec![("torch_facing_direction", s("east"))], false),
+        ("redstone_block", vec![], true),
+        ("target", vec![], true),
+        ("redstone_lamp", vec![], false),
+        ("dispenser", vec![], false),
+        ("noteblock", vec![], false),
+        ("hopper", vec![], false),
+        ("daylight_detector", vec![], true),
+        ("lectern", vec![], true),
+        ("sculk_sensor", vec![], true),
+        ("calibrated_sculk_sensor", vec![], true),
+        ("bell", vec![], true),
+        ("bell", vec![("attachment", s("side"))], false),
+        ("stone_pressure_plate", vec![], true),
+        ("detector_rail", vec![], true),
+        ("golden_rail", vec![], false),
+        ("jukebox", vec![], true),
+        ("trapped_chest", vec![], true),
+        ("chest", vec![], false),
+        ("lightning_rod", vec![], true),
+        ("copper_bulb", vec![], false),
+    ];
+    let mut bad = vec![];
+    for (n, st, want) in cases {
+        let mut h = H::new();
+        h.build(&[([10, Y, 0], wire())]);
+        h.put([11, Y, 0], b(n, &st));
+        h.run(4);
+        let r = h.get([10, Y, 0]);
+        let e = state::get_s(&data().blocks, r, "redstone_east");
+        let nn = state::get_s(&data().blocks, r, "redstone_north");
+        let got = e == Some("side") && nn == Some("none");
+        if got != want {
+            bad.push(format!("{n} {st:?}: {e:?}/{nn:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 本番 Earth の仕掛けを写して動かす（KARO_RS_DUMP=<karo-worldgen dump の出力> KARO_RS_PRESS=x,y,z[,x,y,z...]）
+#[test]
+#[ignore]
+fn replay_dump() {
+    let path = std::env::var("KARO_RS_DUMP").unwrap();
+    let mut h = H::new();
+    for l in std::fs::read_to_string(path).unwrap().lines() {
+        let v: Vec<&str> = l.split_whitespace().collect();
+        let Some(r) = l.rsplit('#').next().and_then(|x| x.trim().parse::<u32>().ok()) else { continue };
+        let p = [v[0].parse().unwrap(), v[1].parse().unwrap(), v[2].parse().unwrap()];
+        h.w.m.insert(p, r);
+    }
+    let name = |r: u32| {
+        let b = data().blocks.by_hash(r).unwrap();
+        format!("{} {:?}", b.name.trim_start_matches("minecraft:"), b.states.0)
+    };
+    let press: Vec<i32> = std::env::var("KARO_RS_PRESS").unwrap().split(',').map(|x| x.parse().unwrap()).collect();
+    for c in press.chunks(3) {
+        let p = [c[0], c[1], c[2]];
+        let r = h.get(p);
+        let pressed = state::set(&data().blocks, r, &[("button_pressed_bit", V::B(true))]);
+        let pressed = if pressed == r { state::set(&data().blocks, r, &[("button_pressed_bit", V::I(1))]) } else { pressed };
+        println!("押す {p:?} {} -> {}", name(r), name(pressed));
+        let t0 = h.now;
+        h.put(p, pressed);
+        h.run(30);
+        h.put(p, r);
+        h.run(500);
+        for (t, q, r) in &h.w.log {
+            if *t >= t0 {
+                println!("{:>4} {:?} {}", t - t0, q, name(*r));
+            }
+        }
+        h.w.log.clear();
+    }
+}

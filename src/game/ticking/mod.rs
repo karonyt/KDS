@@ -218,7 +218,18 @@ impl<'a> Tk<'a> {
         if self.k.liq(b).is_some() {
             return Some((b, 1));
         }
+        // 昆布・海草は 2 層目が無くても水源の中（BDS が作ったワールドの昆布は 2 層目が空。前はこれを「水の外」と見て、
+        // 隣が変わるたびに昆布を壊し、伸びた直後に水へ戻っていた。12/14 Earth の出現地点）
+        if b == self.k.air && a != UNLOADED && self.always_wet(a) {
+            return Some((self.k.liquid_rid(kind::Liq::Water, 8, false, true), 1));
+        }
         None
+    }
+
+    /// 2 層目が無くても水の中のブロック（昆布・海草）
+    pub fn always_wet(&self, a: u32) -> bool {
+        let i = self.info(a);
+        i.k == K::Kelp || (i.disp == 2 && crate::game::blocks::state::short(&self.sh.blocks, a) == "seagrass")
     }
 
     pub fn schedule(&mut self, p: [i32; 3], rid: u32, delay: u64) {
@@ -700,6 +711,10 @@ fn displace(tk: &mut Tk, c: &Change) {
             // 水を含むブロックが壊れた: 水を 1 層目へ
             tk.set_l(p, 0, b);
             tk.set_l(p, 1, air);
+        } else if b == air && c.old != air && c.old != UNLOADED && tk.always_wet(c.old) {
+            // 2 層目の無い昆布・海草が壊れた: 水源が残る（BDS 1.26.70.3: 切った昆布の上は kelp → water で送られた）
+            let w = tk.k.liquid_rid(kind::Liq::Water, 8, false, true);
+            tk.set_l(p, 0, w);
         }
         return;
     }
@@ -714,8 +729,8 @@ fn displace(tk: &mut Tk, c: &Change) {
         if b != air {
             tk.set_l(p, 1, air);
         }
-    } else if b == air {
-        // 水の中に置いた: 前の水を 2 層目へ
+    } else if b == air && !tk.always_wet(a) {
+        // 水の中に置いた（昆布・海草は 2 層目を付けない。BDS 1.26.70.3 は伸びた昆布の 1 層目だけを送る）: 前の水を 2 層目へ
         if let Some((t, depth, falling, _)) = tk.k.liq(c.old) {
             if liquid::can_displace(ia, t, depth, falling) {
                 tk.set_l(p, 1, c.old);

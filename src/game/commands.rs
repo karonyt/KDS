@@ -1117,7 +1117,10 @@ fn teleport(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             o.err("commands.tp.safeTeleportFail", sv![vn, format!("{}, {}, {}", f2(to[0]), f2(to[1]), f2(to[2]))]);
             continue;
         }
+        // 相手へ送るときは相手の次元へ（BDS は別の次元の相手へも次元ごと移す。12/14 運営の報告: 座標だけ移って次元が変わらなかった）
+        let _dim = dest_ent.filter(|_| dest_pos.is_none()).map(|e| super::dim::enter(w.dim_of(e)));
         w.move_to(v, to, r);
+        drop(_dim);
         match dest_ent {
             Some(e) if dest_pos.is_none() => {
                 let dn = w.name(e);

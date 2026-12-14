@@ -5,6 +5,8 @@
 //!   karo-worldgen bds <db> [最大チャンク数]         BDS のワールドの数（高さ・バイオーム・鉱石・洞窟）
 //!   karo-worldgen compare <種> <db> [最大チャンク数] BDS の仕上がったチャンクと同じ所を作って比べる
 //!   karo-worldgen map <種> <cx> <cz> <n> <out.ppm>  上から見た地図（バイオームの色と高さ）
+//!   karo-worldgen jigover <種> cx0 cz0 cx1 cz1 [刻み] [名前]  構造物の部品の箱どうしの重なり（含むものは除く）
+//!   karo-worldgen boxdump <種|bds:db> x0 y0 z0 x1 y1 z1   箱の中のブロック（空気・水以外）を 1 行ずつ（構造物の突き合わせ）
 //!   karo-worldgen findbiome <種> <バイオーム> [半径] [刻み] そのバイオームのあるチャンクを探す（洞窟のバイオームも）
 
 use karo_server::world::bedrock::{self, ChunkPos};
@@ -310,6 +312,76 @@ fn main() {
             println!("チャンク 1 つのあと: {}", st());
         }
         // rid <番号>...: 通信用のブロック番号（ハッシュ）から名前と状態を出す（BDS の UpdateBlock を読むとき）
+        "dump" => {
+            // dump <KWF ワールド> x0 y0 z0 x1 y1 z1: 空気でないブロックを 1 行ずつ（名前と状態）
+            let blocks = karo_server::data::Blocks::load();
+            let air = blocks.default_of("minecraft:air").map(|b| b.network_hash).unwrap_or(0);
+            let w = karo_server::world::source::KwfWorld::open(std::path::Path::new(&a[2]), &blocks).expect("world").in_dim(dimk());
+            let v: Vec<i32> = a[3..9].iter().map(|x| x.parse().unwrap()).collect();
+            for y in v[1]..=v[4] {
+                for z in v[2]..=v[5] {
+                    for x in v[0]..=v[3] {
+                        let Some((r0, r1)) = w.layers_at([x, y, z], &blocks, air, 0) else { continue };
+                        if r0 == air && (r1 == air || r1 == 0) { continue; }
+                        let d = |h: u32| blocks.by_hash(h).map(|s| format!("{} {:?}", s.name.trim_start_matches("minecraft:"), s.states.0)).unwrap_or(format!("?{h}"));
+                        let l1 = if r1 != air && r1 != 0 { format!(" | {}", d(r1)) } else { String::new() };
+                        println!("{x} {y} {z} {}{l1} #{r0}", d(r0));
+                    }
+                }
+            }
+        }
+        "bdsdump" => {
+            // bdsdump <BDS の db> x0 y0 z0 x1 y1 z1: BDS のワールドから箱の中の空気でないブロック（dump と同じ形）
+            let blocks = karo_server::data::Blocks::load();
+            let v: Vec<i32> = a[3..9].iter().map(|x| x.parse().unwrap()).collect();
+            let (cx0, cx1, cz0, cz1) = (v[0] >> 4, v[3] >> 4, v[2] >> 4, v[5] >> 4);
+            let inr = |k: &[u8]| -> bool {
+                if k.len() < 8 { return false; }
+                let x = i32::from_le_bytes(k[0..4].try_into().unwrap());
+                let z = i32::from_le_bytes(k[4..8].try_into().unwrap());
+                (cx0..=cx1).contains(&x) && (cz0..=cz1).contains(&z)
+            };
+            let mut pre: Vec<Vec<u8>> = vec![];
+            for cx in cx0..=cx1 { for cz in cz0..=cz1 { let mut b = cx.to_le_bytes().to_vec(); b.extend_from_slice(&cz.to_le_bytes()); pre.push(b); } }
+            let filt = DbFilter { file: Some(Box::new(move |sm: &[u8], lg: &[u8]| {
+                let cut = |k: &[u8]| k[..k.len().min(8)].to_vec();
+                pre.iter().any(|p| cut(sm).as_slice() <= p.as_slice() && p.as_slice() <= cut(lg).as_slice())
+            })) };
+            let mut out: Vec<([i32; 3], String, u32)> = vec![];
+            for r in DbIter::open(std::path::Path::new(&a[2]), filt).expect("db") {
+                let r = r.expect("rec");
+                if !inr(&r.key) { continue; }
+                let Some(k) = bedrock::parse_chunk_key(&r.key) else { continue };
+                if k.pos.dim != 0 || k.tag != bedrock::TAG_SUBCHUNK { continue; }
+                let Some(sy) = k.sub else { continue };
+                let Some(s) = bedrock::decode_subchunk(&r.value) else { continue };
+                let Some(l) = s.layers.first() else { continue };
+                let pal: Vec<(String, u32)> = l.palette.iter().map(|p| {
+                    let c = karo_server::proto::nbt::read_compound(&mut karo_server::proto::io::Reader::new(p), karo_server::proto::nbt::Enc::LittleEndian).ok();
+                    let Some(c) = c else { return ("?".into(), 0) };
+                    let n = c.str("name").unwrap_or("?").to_string();
+                    let st = match c.get("states") { Some(karo_server::proto::nbt::Value::Compound(x)) => x.clone(), _ => Default::default() };
+                    let ver = c.get("version").and_then(|v| if let karo_server::proto::nbt::Value::Int(i) = v { Some(*i) } else { None }).unwrap_or(0);
+                    let h = blocks.resolve(&n, &st, ver).map(|b| b.network_hash).unwrap_or(0);
+                    (n, h)
+                }).collect();
+                let bits = l.bits();
+                for i in 0..4096usize {
+                    let pi = if bits == 0 { 0 } else { let per = 32 / bits as usize; ((l.words[i / per] >> ((i % per) * bits as usize)) & ((1u32 << bits) - 1)) as usize };
+                    let (lx, ly, lz) = ((i >> 8) as i32, (i & 15) as i32, ((i >> 4) & 15) as i32);
+                    let p = [k.pos.x * 16 + lx, sy as i32 * 16 + ly, k.pos.z * 16 + lz];
+                    if p[0] < v[0] || p[0] > v[3] || p[1] < v[1] || p[1] > v[4] || p[2] < v[2] || p[2] > v[5] { continue; }
+                    let (n, h) = &pal[pi.min(pal.len() - 1)];
+                    if n == "minecraft:air" { continue; }
+                    out.push((p, n.clone(), *h));
+                }
+            }
+            out.sort_by_key(|(p, _, _)| (p[1], p[2], p[0]));
+            for (p, n, h) in out {
+                let d = blocks.by_hash(h).map(|s| format!("{} {:?}", s.name.trim_start_matches("minecraft:"), s.states.0)).unwrap_or(format!("{n} ?"));
+                println!("{} {} {} {d} #{h}", p[0], p[1], p[2]);
+            }
+        }
         "rid" => {
             let b = karo_server::data::Blocks::load();
             for h in &a[2..] {
@@ -370,6 +442,39 @@ fn main() {
             let el = t.elapsed();
             eprintln!("{} チャンク {:?}（1 チャンク {:.1} ms）  RSS(最大) {} KB", n * n, el, el.as_secs_f64() * 1000.0 / (n * n) as f64, rss_kb());
             st.print("karo-server");
+        }
+        "lavagrass" => {
+            // karo-worldgen lavagrass <種> <cx> <cz> <n>: 溶岩のすぐ上・すぐ下・横にある草ブロック・草花を数える
+            let seed: i64 = a[2].parse().unwrap();
+            let (cx, cz, n): (i32, i32, i32) = (a[3].parse().unwrap(), a[4].parse().unwrap(), a[5].parse().unwrap());
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut cache = worldgen::pool::ProtoCache::new(128);
+            let mut cnt: BTreeMap<String, u64> = BTreeMap::new();
+            for i in 0..n {
+                for j in 0..n {
+                    let g = worldgen::pool::generate(&ow, &mut cache, cx + i, cz + j);
+                    let h = g.height as usize;
+                    let nm = |b: u16| ow.reg.name(b).trim_start_matches("minecraft:");
+                    for c in 0..256 {
+                        let col = &g.blocks[c * h..(c + 1) * h];
+                        for yi in 1..h - 1 {
+                            let b = nm(col[yi]);
+                            if !(b == "grass_block" || b == "short_grass" || b == "tall_grass" || b == "fern" || b == "dirt") {
+                                continue;
+                            }
+                            let lava = |x: u16| nm(x).contains("lava");
+                            let k = if lava(col[yi - 1]) { "lava_below" } else if lava(col[yi + 1]) { "lava_above" } else { continue };
+                            *cnt.entry(format!("{b} {k}")).or_default() += 1;
+                            if std::env::var("LG_PER").is_ok() {
+                                println!("at {} {} {} {b} {k}", (cx + i) * 16 + (c / 16) as i32, yi as i32 + g.min_y, (cz + j) * 16 + (c % 16) as i32);
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, v) in cnt {
+                println!("{k}: {v}");
+            }
         }
         "coral" => {
             // karo-worldgen coral <種> <cx> <cz> <n>: サンゴの柱の長さ・水面までの近さ・サンゴの上の海草・水の層が要るのに無い物を数える
@@ -1366,6 +1471,71 @@ fn main() {
                         if n >= max {
                             return;
                         }
+                    }
+                }
+            }
+        }
+        "boxdump" => {
+            // 箱の中のブロック（空気・水以外）: boxdump <種|bds:db> x0 y0 z0 x1 y1 z1
+            let v: Vec<i32> = a[3..9].iter().map(|s| s.parse().unwrap()).collect();
+            let (cx0, cz0, cx1, cz1) = (v[0] >> 4, v[2] >> 4, v[3] >> 4, v[5] >> 4);
+            let mut chunks: BTreeMap<(i32, i32), BChunk> = BTreeMap::new();
+            if let Some(db) = a[2].strip_prefix("bds:") {
+                for (k, c) in read_bds(std::path::Path::new(db), 1_000_000, false) {
+                    if k.0 >= cx0 && k.0 <= cx1 && k.1 >= cz0 && k.1 <= cz1 {
+                        chunks.insert(k, c);
+                    }
+                }
+            } else {
+                let ow = worldgen::Overworld::new_dim(a[2].parse().unwrap(), dimk());
+                let mut cache = worldgen::pool::ProtoCache::new(256);
+                for x in cx0..=cx1 {
+                    for z in cz0..=cz1 {
+                        let g = worldgen::pool::generate(&ow, &mut cache, x, z);
+                        chunks.insert((x, z), to_bchunk(&ow, &g));
+                    }
+                }
+            }
+            for x in v[0]..=v[3] {
+                for z in v[2]..=v[5] {
+                    let Some(c) = chunks.get(&(x >> 4, z >> 4)) else { continue };
+                    for y in v[1]..=v[4] {
+                        let n = &c.names[c.col[(((x & 15) * 16 + (z & 15)) * 384 + y + 64) as usize] as usize];
+                        let n = n.trim_start_matches("minecraft:");
+                        if n != "air" && n != "water" && n != "flowing_water" {
+                            println!("{x} {y} {z} {n}");
+                        }
+                    }
+                }
+            }
+        }
+        "jigover" => {
+            // 構造物の部品どうしの箱の重なり（片方がもう片方を含むものは除く）: jigover <種> cx0 cz0 cx1 cz1 [刻み] [名前の一部]
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let v: Vec<i32> = a[3..7].iter().map(|x| x.parse().unwrap()).collect();
+            let stp: usize = a.get(7).and_then(|x| x.parse().ok()).unwrap_or(1);
+            let want = a.get(8).cloned().unwrap_or_default();
+            let mut seen = std::collections::HashSet::new();
+            for cx in (v[0]..=v[2]).step_by(stp) {
+                for cz in (v[1]..=v[3]).step_by(stp) {
+                    for st in ow.structures.starts_in_chunk(&ow.dim, cx, cz) {
+                        let key = ow.structures.key_of(&st).to_string();
+                        if !key.contains(&want) || !seen.insert((st.structure, st.chunk)) {
+                            continue;
+                        }
+                        let bbs: Vec<_> = st.pieces.iter().map(|p| p.core().bb).collect();
+                        let mut over = vec![];
+                        for i in 0..bbs.len() {
+                            for j in i + 1..bbs.len() {
+                                let (p, q) = (&bbs[i], &bbs[j]);
+                                let contains = |a: &karo_server::worldgen::structure::BB, b: &karo_server::worldgen::structure::BB| a.x0 <= b.x0 && a.y0 <= b.y0 && a.z0 <= b.z0 && a.x1 >= b.x1 && a.y1 >= b.y1 && a.z1 >= b.z1;
+                                if p.intersects(q) && !contains(p, q) && !contains(q, p) {
+                                    over.push((i, j));
+                                }
+                            }
+                        }
+                        println!("{key} {:?} 部品 {} 重なり {} {:?}", st.chunk, bbs.len(), over.len(), over.iter().take(3).map(|&(i, j)| (bbs[i], bbs[j])).collect::<Vec<_>>());
                     }
                 }
             }

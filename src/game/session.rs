@@ -103,6 +103,8 @@ pub enum Event {
     DimChanged(i32),
     /// 何もない所へ使う（スクリプトが itemUse を見ているときだけ。players.rs で before を通してから survival::click_air）
     UseAir,
+    /// 乗っている間に何もない所へ使った（スクリプトが itemUse を見ていないとき。釣り竿のブースト: mobs/ride.rs）
+    RideBoost,
     /// エンダーアイを投げる（mobs/eye.rs）
     EnderEye,
 }
@@ -402,6 +404,9 @@ pub struct Session {
     pub dead: bool,
     /// 落ちた高さ（地面に着いたら 3 を超えた分がダメージ）
     fall_distance: f32,
+    /// メイスで殴ったときの落ちた高さと時刻（tick）。殴るのは後の tick にまとめて処理するので、同じ送りの中で着地すると
+    /// 落ちた高さが 0 に戻って落下攻撃にならず、落下の傷も受けていた。受け取った時点の高さを覚えておく
+    pub smash_fall: (f32, u64),
     last_y: f32,
     /// 送り直す持ち物の場所
     /// tick の境目に送り直す持ち物の場所（0〜35 は持ち物・PENDING_OFFHAND は左手・PENDING_ARMOR+n は防具）
@@ -548,6 +553,7 @@ impl Session {
             health: 20.0,
             dead: false,
             fall_distance: 0.0,
+            smash_fall: (0.0, 0),
             last_y: f32::NAN,
             pending_slots: vec![],
             loaded: false,
@@ -845,7 +851,9 @@ impl Session {
             (State::Packs, id::CLIENT_CACHE_STATUS) => {}
             (State::Spawning | State::InGame, id::SUB_CHUNK_REQUEST) => {
                 let (dim, center, offs) = pk::read_sub_chunk_request(r)?;
-                if dim == self.dim && !offs.is_empty() && self.sub_requests.len() < 256 {
+                // 上限を超えた頼みは捨てると、クライアントは頼み直さないのでそのチャンクは中身が来ないまま残る。
+                // 1 tick に 1 チャンク 1 つずつ頼まれても足りるよう大きめに（前は 256 で、半径 10 の 317 個に足りなかった）
+                if dim == self.dim && !offs.is_empty() && self.sub_requests.len() < 4096 {
                     self.sub_requests.push((dim, center, offs));
                 }
             }
@@ -950,6 +958,12 @@ impl Session {
                     crate::script::kevents::input(self, self.input_flags, flags);
                     crate::script::events::buttons(self, self.input_flags, flags);
                     // 空振り（MissedSwing・その時だけ立つ印）: Animate が直前（100ms 以内）に来ていなければ playerSwingStart を出す
+                    // 空振りの音（BDS 1.26.70.3: MissedSwing を受けると attack.nodamage を本人にも周りにも送る。位置は目 +0.28。
+                    // 人が送ってくる LevelSoundEvent は使わない。前は鳴らしていなかった）
+                    if flags & (1u128 << pk::input::MISSED_SWING) != 0 && !self.dead && self.game_mode != 6 {
+                        let at = [self.position[0], self.position[1] + 0.28, self.position[2]];
+                        self.events.push(Event::Broadcast(super::mobs::mob_sound("attack.nodamage", at, "minecraft:player")));
+                    }
                     if flags & (1u128 << pk::input::MISSED_SWING) != 0 && self.swing_once(false) {
                         super::anticheat::combat::note_swing(self);
                         let src = if self.body.breaking.is_some() { "Mine" } else { "None" };
@@ -1135,7 +1149,10 @@ impl Session {
                     self.use_item(u, shared);
                 }
                 // 1 = 攻撃
-                pk::Transaction::OnEntity { target, action: 1, click, .. } => self.events.push(Event::Attack(target, click)),
+                pk::Transaction::OnEntity { target, action: 1, click, .. } => {
+                    self.note_smash(shared);
+                    self.events.push(Event::Attack(target, click))
+                }
                 // 0 = 触る
                 pk::Transaction::OnEntity { target, action: 0, click, .. } => {
                     if interact_log() {
@@ -1311,6 +1328,8 @@ impl Session {
                     self.events.push(Event::Respawned);
                 }
             }
+            // LevelSoundEvent（人から）: 読み捨てる（空振りの音は MissedSwing から出す。BDS も人の送る音は配らない）
+            (State::InGame, 123) => {}
             (State::InGame, 44) => {
                 // Animate（1 = 腕を振る）: チート対策（キルオーラ）とスクリプトの playerSwingStart
                 // 26.x の形: action u8・runtime id・data f32・Optional<string> 振った理由・hand u8（gophertunnel animate.go）。
@@ -1689,6 +1708,10 @@ impl Session {
             self.events.push(Event::UseAir);
         } else {
             super::survival::click_air(self, shared);
+            // 豚・ストライダーの釣り竿のブーストは乗り物の側（players.rs）で
+            if self.body.riding.is_some() {
+                self.events.push(Event::RideBoost);
+            }
         }
     }
 
@@ -1755,7 +1778,7 @@ impl Session {
                         (None, None)
                     }
                 };
-                self.events.push(Event::Block(super::blocks::BlockEv::UseOn { pos: u.pos, face: u.face, click: u.click, held, slot, first: u.trigger != 2 }));
+                self.events.push(Event::Block(super::blocks::BlockEv::UseOn { pos: u.pos, face: u.face, click: u.click, held, slot, first: u.trigger != 2, at: u.player_pos.iter().all(|v| v.is_finite()).then_some(u.player_pos) }));
             }
             // 3 = 突く（UseAsAttack。槍で突くとクライアントが送る。ランジは spear.rs）
             3 => super::spear::use_as_attack(self, shared),
@@ -2323,6 +2346,28 @@ impl Session {
                 return;
             }
         }
+        // クモの巣は体の箱（幅 0.6・高さ 1.8）が少しでもかかれば数え直す（Java の WebBlock.entityInside → makeStuckInBlock と同じ。
+        // 前は体の真ん中の列だけ見ていて、巣の端に引っかかってから着地すると落下の傷を受けた 12/14 運営の報告。BDS は bot の落下を
+        // 受け付けないので測れていない）
+        {
+            let (px, pz) = (self.position[0], self.position[2]);
+            let (x0, x1) = ((px - 0.3).floor() as i32, (px + 0.3 - 1e-4).floor() as i32);
+            let (z0, z1) = ((pz - 0.3).floor() as i32, (pz + 0.3 - 1e-4).floor() as i32);
+            let (y0, y1) = (feet.floor() as i32, (feet + 1.8 - 1e-4).floor() as i32);
+            for bx in x0..=x1 {
+                for bz in z0..=z1 {
+                    if bx == fx && bz == fz {
+                        continue;
+                    }
+                    for by in y0..=y1 {
+                        if name(block([bx, by, bz])) == "minecraft:web" {
+                            self.fall_distance = 0.0;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         // はちみつブロックの横をすべり落ちている（体の横 1/16 以内に、はちみつブロックの側面）: 落ちた距離は数え直し
         // （Java の HoneyBlock.doSlideMovement。12/12 資源4: すべって減速してから着地しても落下ダメージを受けた）
         if dy < 0.0 {
@@ -2379,7 +2424,9 @@ impl Session {
                     }
                     self.fall_distance = 0.0;
                 }
-                if self.fall_distance > 3.0 {
+                // メイスの落下攻撃を受け取った直後の着地は落下の傷を受けない（BDS・Java: 落下攻撃で落ちた距離が 0 になる）
+                let smashed = self.smash_fall.0 > 0.0 && self.tick <= self.smash_fall.1 + 2;
+                if self.fall_distance > 3.0 && !smashed {
                     let n = name(h);
                     let mul = if n == "minecraft:slime" && !self.body.sneaking { 0.0 } else if n.contains("hay_block") || n.contains("honey_block") { 0.2 } else if n.ends_with("_bed") || n == "minecraft:bed" { 0.5 } else { 1.0 };
                     // 跳躍の効果の分だけ減る（dragonfly の fall）
@@ -2426,6 +2473,23 @@ impl Session {
 
     pub fn reset_fall(&mut self) {
         self.fall_distance = 0.0;
+        self.smash_fall = (0.0, 0);
+    }
+
+    /// 殴るのを受け取った: メイスを持って 1.5 以上落ちていれば、その高さを覚える（smash_fall）
+    pub fn note_smash(&mut self, shared: &Shared) {
+        if self.fall_distance >= 1.5 && !self.body.flying && self.inv.held().is_some_and(|h| shared.tables.name(h.id) == "minecraft:mace") {
+            self.smash_fall = (self.fall_distance, self.tick);
+        }
+    }
+
+    /// メイスの落下攻撃に使う落ちた高さ（殴るのを受け取った時の高さ。2 tick 以内なら）
+    pub fn smash_fd(&self) -> f32 {
+        if self.smash_fall.0 > 0.0 && self.tick <= self.smash_fall.1 + 2 {
+            self.fall_distance.max(self.smash_fall.0)
+        } else {
+            self.fall_distance
+        }
     }
 
     pub(crate) fn send_abilities(&mut self) {
@@ -2816,6 +2880,7 @@ impl Event {
             Event::SetTime { .. } => "SetTime",
             Event::DimChanged { .. } => "DimChanged",
             Event::UseAir => "UseAir",
+            Event::RideBoost => "RideBoost",
             Event::BookEdit { .. } => "BookEdit",
         }
     }

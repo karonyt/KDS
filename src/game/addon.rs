@@ -527,6 +527,10 @@ impl Addons {
                 };
                 let h = crate::data::network_block_hash(&b.name, &st);
                 let mut p = b.props(&st, drop);
+                // シルクタッチで掘ると loot に関係なくブロックそのものを落とす（12/14 BDS 1.26.70.3 で測った: loot なし・空の loot・
+                // 土を落とす loot のどれも、シルクタッチのツルハシでは自分自身を 1 個。KaroEarth の鉱石は空の loot＋スクリプトの落とし物で、
+                // スクリプトはシルクタッチのとき何も出さないので、KDS では何も落ちなかった）
+                p.drops[1] = Some(own);
                 // タグ minecraft:is_<道具>_item_destructible: その道具が効く（道具の段の速さ・効率。クライアントもその速さで掘る）。
                 // 12/13 Earth: 効かないことにしていたので、ツルハシで掘るとクライアントが 2〜12 倍早く壊し終わり、「速すぎる破壊」で断って壊せなかった
                 p.effective = tool_kinds(&b.x.tags);

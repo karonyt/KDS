@@ -429,3 +429,47 @@ mod tests {
         }
     }
 }
+
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::List(_, x), Value::List(_, y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_value(p, q)),
+        (Value::Compound(x), Value::Compound(y)) => same_compound(x, y),
+        // 数は型が違っても値が同じなら同じ（BDS は Byte、KDS は Int で持つことがある）
+        (Value::Byte(_) | Value::Short(_) | Value::Int(_) | Value::Long(_), Value::Byte(_) | Value::Short(_) | Value::Int(_) | Value::Long(_)) => {
+            let n = |v: &Value| match v {
+                Value::Byte(v) => *v as i64,
+                Value::Short(v) => *v as i64,
+                Value::Int(v) => *v as i64,
+                Value::Long(v) => *v,
+                _ => 0,
+            };
+            n(a) == n(b)
+        }
+        _ => a == b,
+    }
+}
+
+/// キーの順番によらず比べる（BDS の保存はキーが並べ替えられている）。
+pub fn same_compound(a: &Compound, b: &Compound) -> bool {
+    a.0.len() == b.0.len() && a.0.iter().all(|(k, v)| b.get(k).is_some_and(|w| same_value(v, w)))
+}
+
+/// アイテムの NBT が同じか（重ねられるか）。無しと空の compound は同じ・空のリストは型によらず同じ・キーの順番は見ない。
+/// BDS の保存は tag: {} や空リストの型・キー順が KDS で作った物と違い、重ならなかった（12/14 サトウキビ・花火）。
+pub fn same_item_nbt(a: &Option<Compound>, b: &Option<Compound>) -> bool {
+    let empty = Compound::new();
+    same_compound(a.as_ref().unwrap_or(&empty), b.as_ref().unwrap_or(&empty))
+}
+
+#[cfg(test)]
+mod same_nbt_tests {
+    use super::*;
+    #[test]
+    fn bds_vs_kds() {
+        let kds = Some(Compound::new().with("Fireworks", Value::Compound(Compound::new().with("Explosions", Value::List(10, vec![])).with("Flight", Value::Byte(1)))));
+        let bds = Some(Compound::new().with("Fireworks", Value::Compound(Compound::new().with("Flight", Value::Byte(1)).with("Explosions", Value::List(1, vec![])))));
+        assert!(same_item_nbt(&kds, &bds));
+        assert!(same_item_nbt(&None, &Some(Compound::new())));
+        assert!(!same_item_nbt(&None, &kds));
+    }
+}

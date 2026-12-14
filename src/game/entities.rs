@@ -174,6 +174,16 @@ impl Entities {
                     }
                 }
             }
+            // 止まっている物も、足元の箱が無くなったら落ちる（乗っていたブロックを壊した・ピストンで動いた・水が引いた）。
+            // 前は止まった物は物理を眠らせたままで、足元が消えても空中に止まっていた（12/14 20:10 運営報告）。
+            // 読めないチャンク（None）は支えありとみなす（境目で落とさない）
+            if e.on_ground {
+                if let Some(w) = world {
+                    if !supported(shared, w, e.pos) {
+                        e.on_ground = false;
+                    }
+                }
+            }
             if !e.on_ground || e.vel.iter().any(|v| v.abs() > 1e-3) || wet.is_some_and(|(d, f)| d > 0.0 && f != [0.0; 3] || d > super::fluid_push::FLOAT_DEPTH) {
                 match wet {
                     Some((depth, f)) if depth > 0.0 => super::fluid_push::item_in_water(&mut e.vel, depth, f),
@@ -579,4 +589,26 @@ fn edge_shift(shared: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, pos: [f32;
         }
     }
     best.map(|(q, _)| q)
+}
+
+/// 物の足元の四角（±ITEM_HALF）の真下 0.02 以内に箱の上面があるか。読めないブロックは支えありとみなす。
+fn supported(shared: &Shared, w: &crate::world::source::KwfWorld, pos: [f32; 3]) -> bool {
+    let e2 = 0.001;
+    let (lo, hi) = ([pos[0] - ITEM_HALF + e2, pos[2] - ITEM_HALF + e2], [pos[0] + ITEM_HALF - e2, pos[2] + ITEM_HALF - e2]);
+    let bot = pos[1] - ITEM_HALF;
+    for by in [(bot - 0.02).floor() as i32, (bot + 0.02).floor() as i32] {
+        for bx in lo[0].floor() as i32..=hi[0].floor() as i32 {
+            for bz in lo[1].floor() as i32..=hi[1].floor() as i32 {
+                let Some(h) = w.block_at([bx, by, bz], &shared.blocks, shared.air, shared.fallback_block) else { return true };
+                for b in shared.tables.boxes(h, shared.air) {
+                    let (x0, x1, z0, z1) = (bx as f32 + b[0], bx as f32 + b[3], bz as f32 + b[2], bz as f32 + b[5]);
+                    let top = by as f32 + b[4];
+                    if lo[0] < x1 && hi[0] > x0 && lo[1] < z1 && hi[1] > z0 && (top - bot).abs() < 0.02 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }

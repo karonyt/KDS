@@ -186,6 +186,8 @@ pub struct Effects {
     pub move_set: Option<f32>,
     /// 凍え（0〜FREEZE_FULL）。凍結の効果がある間 1 tick に 1 増え、切れると 2 ずつ減る。凍え切ると 40 tick ごとに 1.5 のダメージ
     pub freeze: u8,
+    /// プレイヤーが走っている（移動の速さに走りの修正 ×1.3 を掛け、修正の並びにも入れる。モブは常に false）
+    pub sprinting: bool,
 }
 
 impl Effects {
@@ -329,6 +331,11 @@ impl Effects {
     /// スクリプトが速さを書いた間（move_set）は付けない
     pub fn movement_mods(&self) -> Vec<crate::proto::packets::AttrMod> {
         let mut v = vec![];
+        // 走っている間は「Sprinting speed boost」を先頭に付ける（BDS 1.26.70.3: 走り始め・効果の付け直しなど、走っている間に送る
+        // minecraft:movement には必ずこれが入る。無い値を送ると、クライアントは走りの修正を外して走りが止まる）
+        if self.sprinting {
+            v.push(crate::proto::packets::AttrMod { id: "d208fc00-42aa-4aad-9276-d5446530de43", name: "Sprinting speed boost", amount: 0.3 });
+        }
         if self.move_set.is_some() {
             return v;
         }
@@ -357,6 +364,10 @@ impl Effects {
             if sl > 0 {
                 v *= (1.0 - sl as f32 * 0.15).max(0.00001);
             }
+        }
+        // 走り: ×1.3（BDS 1.26.70.3: 0.13・上昇 I と 0.156）
+        if self.sprinting {
+            v *= 1.3;
         }
         // 凍え: 凍え切ると半分（BDS 1.26.70: 0.1 が 1 tick に 0.05/140 ずつ減って 0.05 で止まる）
         if self.freeze > 0 {

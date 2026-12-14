@@ -476,6 +476,8 @@ fn main() -> std::io::Result<()> {
 
     let mut sessions: HashMap<ConnId, Session> = HashMap::new();
     let mut ents = karo_server::game::entities::Entities::default();
+    // BDS から替えたワールドのエンティティ（globals.kwg の流し読み。数秒かかる）を別のスレッドで先に読む
+    karo_server::game::mobs::hanging::preload(&shared);
     let mut rng = karo_server::game::items::Rng::new();
     let mut tickers: [karo_server::game::ticking::Ticker; karo_server::game::dim::SLOTS] = Default::default();
     // 止めたときの落ちている物（ワールドのフォルダ。karo-world export も読む）と、入れ替え（exec）のときの引き継ぎ
