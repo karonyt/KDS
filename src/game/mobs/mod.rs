@@ -257,6 +257,9 @@ pub struct Mob {
     pub no_base: bool,
     /// 乗っているモブ（ラヴェジャーに乗る襲撃者。ride.rs の mob_riders）と、乗っている絵（SetActorLink）を送った人
     pub mount: Option<u64>,
+    /// 保存の UniqueID（読んだ記録のもの）と、まだ乗せていない乗り手の UniqueID・待った tick（ride::resolve_links が LinksTag の相手を探す）
+    pub src_uid: i64,
+    pub link_wait: Vec<(i64, u64)>,
     pub mount_sent: HashSet<ConnId>,
     /// 防具立て（着ている物・姿勢。手の物は equipment）
     pub stand: Option<Box<armor_stand::Stand>>,
@@ -427,6 +430,8 @@ pub struct Mobs {
     pub phantom_at: u64,
     /// 結び目の UniqueID（保存の LeasherID）→ runtime id
     pub knot_keys: HashMap<i64, u64>,
+    /// 保存の UniqueID → runtime id（LinksTag の乗り手を探す。ride::resolve_links）
+    pub uid_rid: HashMap<i64, u64>,
     /// 保存から読むとき、前と同じ番号（保存の UniqueID）で出す（spawn_ex が使って消す）。12/8: 再起動のたびに
     /// 番号が変わり、スクリプトの Entity.id と動的プロパティが外れていた（Earth のゲートのモンスターが使う）
     pub reuse_rid: Option<u64>,
@@ -448,7 +453,7 @@ pub struct Mobs {
 
 impl Default for Mobs {
     fn default() -> Self {
-        Self { load_more: false, list: Default::default(), arrows: HashMap::new(), shots_read: Default::default(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: Default::default(), unready: Default::default(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None, push: Default::default() }
+        Self { load_more: false, list: Default::default(), arrows: HashMap::new(), shots_read: Default::default(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: Default::default(), unready: Default::default(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), uid_rid: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None, push: Default::default() }
     }
 }
 
@@ -1077,6 +1082,8 @@ impl Mobs {
             beam: None,
             no_base: false,
             mount: None,
+            src_uid: 0,
+            link_wait: Vec::new(),
             mount_sent: HashSet::new(),
             stand: (d.brain == Brain::Stand).then(Default::default),
             gear: None,
@@ -1196,6 +1203,9 @@ impl Mobs {
             }
         }
         if let Some(mut m) = self.list.remove(&rid) {
+            if m.src_uid != 0 && self.uid_rid.get(&m.src_uid) == Some(&rid) {
+                self.uid_rid.remove(&m.src_uid);
+            }
             wither::gone(&mut m, out);
             send_to(out, &m.viewers, &pk::remove_actor(rid as i64));
             shared.ws.entity_tags.lock().unwrap().remove(&rid);
@@ -1205,11 +1215,18 @@ impl Mobs {
 
 // ---- 保存（チャンクの 0x32 記録） ----
 
+/// この乗り物に乗っているモブ（乗った順）
+fn riders_of<'a>(list: impl Iterator<Item = &'a Mob>, vehicle: u64) -> Vec<u64> {
+    let mut v: Vec<(u64, u64)> = list.filter(|x| x.mount == Some(vehicle) && x.dead.is_none() && x.persistent).map(|x| (x.ai.ride_order, x.rid)).collect();
+    v.sort_unstable();
+    v.into_iter().map(|x| x.1).collect()
+}
+
 fn f3(v: [f32; 3]) -> Value {
     Value::List(5, v.iter().map(|&x| Value::Float(x)).collect())
 }
 
-fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u64, i64>) -> Compound {
+fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u64, i64>, riders: &[u64]) -> Compound {
     if let Some(h) = m.hang.as_deref() {
         return hanging::save(m, h, tags);
     }
@@ -1245,6 +1262,16 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
     c.insert("IsTamed", Value::Byte(m.tamed as i8));
     if let Some(o) = m.owner {
         c.insert("OwnerNew", Value::Long(o));
+    }
+    // 乗っているモブ（BDS と同じ: 乗り物の LinksTag に乗り手の UniqueID。乗り手の記録には何も書かない）
+    if !riders.is_empty() {
+        let l = riders.iter().enumerate().map(|(i, &r)| {
+            let mut e = Compound::default();
+            e.insert("entityID", Value::Long(r as i64));
+            e.insert("linkID", Value::Int(i as i32));
+            Value::Compound(e)
+        });
+        c.insert("LinksTag", Value::List(10, l.collect()));
     }
     // 結び目につないでいる（BDS と同じ LeasherID = 結び目の UniqueID）
     if let Some(k) = m.knot.and_then(|k| knots.get(&k).copied()).or(m.knot_wait) {
@@ -1390,7 +1417,7 @@ fn karo_key(k: &str) -> bool {
         || matches!(
             k,
             "identifier" | "UniqueID" | "Pos" | "Rotation" | "Motion" | "OnGround" | "Fire" | "ActiveEffects" | "Persistent" | "Sheared" | "Color"
-                | "IsBaby" | "Age" | "InLove" | "BreedCooldown" | "Saddled" | "IsTamed" | "OwnerNew" | "LeasherID" | "Temper" | "Variant"
+                | "IsBaby" | "Age" | "InLove" | "BreedCooldown" | "Saddled" | "IsTamed" | "OwnerNew" | "LeasherID" | "LinksTag" | "Temper" | "Variant"
                 | "Offers" | "TradeExperience" | "TradeTier" | "Chested" | "ChestItems" | "CustomName" | "CustomNameVisible" | "Tags"
                 | "RawtextName" | "InterativeText" | "Actions"
                 | "Armor" | "Mainhand" | "Offhand" | "Pose" | "CanPickUpLoot" | "Sitting" | "properties"
@@ -1486,6 +1513,22 @@ impl Mobs {
         self.reuse_rid = None;
         let m = self.list.get_mut(&rid).unwrap();
         m.bds_extra = bds_extra_of(&c);
+        // 乗り物の LinksTag（乗り手の UniqueID）。乗り手がまだ読まれていないことがあるので ride::resolve_links が毎 tick 探す
+        if let Some(u) = c.int("UniqueID") {
+            m.src_uid = u;
+        }
+        if let Some(Value::List(_, l)) = c.get("LinksTag") {
+            for e in l {
+                if let Value::Compound(e) = e {
+                    if let Some(u) = e.int("entityID") {
+                        m.link_wait.push((u, 0));
+                    }
+                }
+            }
+        }
+        if m.src_uid != 0 {
+            self.uid_rid.insert(m.src_uid, rid);
+        }
         custom::load(m, &c, &mut self.rng);
         armor_stand::load(m, &c, &shared.tables);
         gear::load(m, &c, &shared.tables);
@@ -1771,7 +1814,7 @@ impl Mobs {
             // transient（行動パック）のモブは保存しない（BDS の fishing_hook と同じ）
             if m.dead.is_none() && m.persistent && !m.def().bpx.as_deref().is_some_and(|x| x.flags & crate::game::bp::entity::flag::TRANSIENT != 0) {
                 let tags = shared.ws.entity_tags.lock().unwrap().get(&rid).cloned().unwrap_or_default();
-                keep.push(mob_nbt(m, &tags, Some(shared), &knots));
+                keep.push(mob_nbt(m, &tags, Some(shared), &knots, &riders_of(self.list.values(), rid)));
             }
         }
         let mut wr = Writer::new();
@@ -3596,6 +3639,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     // 子供のゾンビの仲間のジョッキー（jockey.rs。乗る相手を探す・乗り物を狙う相手へ向かわせる）
     jockey::tick(&mut m, &players);
     // ボート・トロッコが、ふれたモブを乗せる（ride.rs）
+    ride::resolve_links(&mut m);
     ride::pull_in(&mut m);
     ride::mob_riders(&mut m, sessions, out);
     vdoor::tick(&mut m, shared, sessions, out);
@@ -4499,7 +4543,17 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
         let surface = rng.f32() < 0.5;
         let water = surface && m.terrain.is_water(shared, [x, top, z]);
         let mut y = if water {
-            top
+            // 水の中は水面だけでなく、水柱のどこでも（BDS 1.26.70.3 の海で、ドラウンドは水面から 9〜15 マス下の海底ちかくに湧いた。
+            // 光は水で 1 マスごとに減るので、昼でも深いところは明るさ 7 以下。水面だけを見ていた KDS は夜しか湧かなかった）
+            let mut floor = top;
+            while top - floor < 48 && m.terrain.is_water(shared, [x, floor - 1, z]) {
+                floor -= 1;
+            }
+            if top > floor {
+                rng.range(floor, top - 1)
+            } else {
+                top
+            }
         } else if surface {
             top + 1
         } else {

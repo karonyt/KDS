@@ -422,3 +422,36 @@ impl Wg {
         self.x.fork_positional()
     }
 }
+
+/// 統合版の構造物の置き方が使う乱数（Mersenne Twister 19937。std::mt19937 と同じ）。
+/// 村・前哨基地・古代都市・海底神殿・屋敷・難破船・海底遺跡・神殿の置き場所は BDS 1.26.70.3 の /locate 結果と一致を確かめた（2026-12-14）
+pub struct Mt19937 {
+    m: [u32; 624],
+    i: usize,
+}
+
+impl Mt19937 {
+    pub fn new(seed: u32) -> Self {
+        let mut m = [0u32; 624];
+        m[0] = seed;
+        for i in 1..624 {
+            m[i] = 1812433253u32.wrapping_mul(m[i - 1] ^ (m[i - 1] >> 30)).wrapping_add(i as u32);
+        }
+        Self { m, i: 624 }
+    }
+    pub fn next_u32(&mut self) -> u32 {
+        if self.i >= 624 {
+            for k in 0..624 {
+                let y = (self.m[k] & 0x8000_0000) | (self.m[(k + 1) % 624] & 0x7fff_ffff);
+                self.m[k] = self.m[(k + 397) % 624] ^ (y >> 1) ^ if y & 1 != 0 { 0x9908_b0df } else { 0 };
+            }
+            self.i = 0;
+        }
+        let mut y = self.m[self.i];
+        self.i += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c_5680;
+        y ^= (y << 15) & 0xefc6_0000;
+        y ^ (y >> 18)
+    }
+}

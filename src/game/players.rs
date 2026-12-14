@@ -225,13 +225,14 @@ pub fn process(
                             }
                             out.push(id, add_player_pk(o));
                             out.push(id, after_add_pk(o));
+                            // ブロックに乗っている人の見えない座席は、つながりより先に出す
+                            if let Some(p) = super::block_seat::for_viewer(o) {
+                                out.push(id, p);
+                            }
                             if let Some(l) = riding_link_pk(o) {
                                 out.push(id, l);
                             }
                             for p in inv::equipment_all(o.runtime_id, &o.inv, &shared.tables) {
-                                out.push(id, p);
-                            }
-                            if let Some(p) = super::block_seat::for_viewer(o) {
                                 out.push(id, p);
                             }
                             // 眠っている人は眠っている姿で（AddPlayer の状態は既定のまま）
@@ -758,6 +759,10 @@ pub fn left(sessions: &HashMap<ConnId, Session>, gone: &Session, out: &mut Outbo
     }
     for (&other, o) in sessions.iter() {
         if o.state == State::InGame {
+            if let Some(b) = &gone.block_seat {
+                // ブロックに乗っていた人の見えない座席も消す
+                out.push(other, pk::remove_actor(b.ent as i64));
+            }
             out.push(other, rm.clone());
             out.push(other, rl.clone());
             if let Some((add, skin)) = &readd {
@@ -1093,11 +1098,11 @@ fn reshow_entering(sessions: &mut HashMap<ConnId, Session>, shared: &super::sess
             // 範囲から出たときに消してあるので、戻ったときは AddPlayer だけ（BDS と同じ並び）
             out.push(v, add_player_pk(me));
             out.push(v, after_add_pk(me));
-            if let Some(l) = riding_link_pk(me) {
-                out.push(v, l);
-            }
             if let Some(p) = super::block_seat::for_viewer(me) {
                 out.push(v, p);
+            }
+            if let Some(l) = riding_link_pk(me) {
+                out.push(v, l);
             }
             for p in inv::equipment_all(me.runtime_id, &me.inv, &shared.tables) {
                 out.push(v, p);

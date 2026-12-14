@@ -419,7 +419,7 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
         Some(seen) => super::dist3(seen, s.position) > 0.01,
         None => !s.ac.mv.started,
     };
-    let exempt = s.game_mode == 1 || s.game_mode == 6 || s.dead || s.body.riding.is_some() || s.body.sleeping.is_some() || s.dim_changing.is_some();
+    let exempt = s.game_mode == 1 || s.game_mode == 6 || s.dead || s.body.riding.is_some() || s.block_seat.is_some() || s.body.sleeping.is_some() || s.dim_changing.is_some();
     if exempt {
         let st = &mut s.ac.mv;
         st.await_tp = None;
@@ -438,6 +438,7 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
             st.reset_at(client, tick);
             st.vh = 0.0;
             st.last_ctick = ctick;
+            s.fall_rebase(client[1]);
             return client;
         }
         // 受け取らない: 1 秒ごとに送り直す（本物のクライアントは受け取る）

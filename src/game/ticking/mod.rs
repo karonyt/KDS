@@ -813,8 +813,11 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
         }
     }
     match ia.k {
-        K::Liquid { .. } => {
+        K::Liquid { t, .. } => {
             liquid::neighbour(tk, q, a);
+            if t == kind::Liq::Lava {
+                nature::lava_neighbour(tk, q);
+            }
             support = false;
         }
         K::Falling => fall::neighbour(tk, q, a),

@@ -1168,7 +1168,8 @@ pub fn on_input(s: &mut Session, shared: &Shared, flags: u128, before: [f32; 3])
     if has(input::STOP_SPRINTING) || b.food <= 6 {
         b.sprinting = false;
     }
-    b.sneaking = has(input::SNEAKING);
+    // ブロックの座席に乗っている人が降りる合図（Interact LeaveVehicle）を送った直後は、しゃがんでいる扱い（アドオンはしゃがみで降ろす。session.rs）
+    b.sneaking = has(input::SNEAKING) || s.seat_sneak_until >= s.tick;
     // スクリプトの playerButtonInput は、ボタンの印（JumpDown・SneakDown）の変わり目で出す（events::buttons。統合版 session.rs・Java java/input.rs）
     if has(input::START_JUMPING) {
         crate::script::kevents::jump(s);

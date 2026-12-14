@@ -425,7 +425,8 @@ fn collide(m: &mut Mobs, carts: &[u64], moved: &[u64]) {
             }
             let (dx, dz) = (pb[0] - pa[0], pb[2] - pa[2]);
             let d = (dx * dx + dz * dz).sqrt();
-            if d >= 1.0 || (pb[1] - pa[1]).abs() > 0.7 {
+            // ほぼ同じ所（0.1 未満）に重ねたトロッコは押し合わない（BDS: 重ねトロッコ装置。モブどうしの押し合いと同じ）
+            if d >= 1.0 || d < 0.1 || (pb[1] - pa[1]).abs() > 0.7 {
                 continue;
             }
             let dir = if d > 1e-3 { [dx / d, dz / d] } else { [1.0, 0.0] };

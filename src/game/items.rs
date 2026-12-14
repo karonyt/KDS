@@ -147,6 +147,14 @@ enum DropFix {
     Web,
     /// 育ちきっていないピッチャー植物: さや 1 つ
     PitcherPod,
+    /// ハサミと シルクタッチ で数が決まっている物（名前・ハサミの数・シルクの数）。素手は表のまま
+    Plant(&'static str, u8, u8),
+    /// シルクタッチで別の物を落とす（感染した石は石・スカルク系・アメジストの芽は自分自身。素手は表のまま）
+    SilkAs(&'static str),
+    /// どの道具でも決まった物・数（シルクタッチを除く: シルクは表のまま）。ヒカリゴケ状のレジン塊は面の数・クリーキングハートはレジン塊 3
+    Always(&'static str, u8, bool),
+    /// 雪のブロック: シャベル以外では何も落ちない（BDS 1.26.70.3: 素手で何も）
+    NeedShovel,
     /// 化石化したオークのハーフブロック 2 枚重ね: オークのハーフブロック 2 つ
     TwoOakSlabs,
 }
@@ -446,7 +454,7 @@ impl Tables {
                 replaceable: b["replaceable"].as_bool().unwrap_or(false)
                     || matches!(
                         b["name"].as_str().unwrap_or(""),
-                        "minecraft:leaf_litter" | "minecraft:short_dry_grass" | "minecraft:tall_dry_grass" | "minecraft:bush" | "minecraft:seagrass" | "minecraft:glow_lichen" | "minecraft:sculk_vein" | "minecraft:resin_clump" | "minecraft:crimson_roots" | "minecraft:warped_roots" | "minecraft:hanging_roots" | "minecraft:structure_void"
+                        "minecraft:leaf_litter" | "minecraft:short_dry_grass" | "minecraft:tall_dry_grass" | "minecraft:bush" | "minecraft:seagrass" | "minecraft:glow_lichen" | "minecraft:sculk_vein" | "minecraft:resin_clump" | "minecraft:crimson_roots" | "minecraft:warped_roots"
                     ),
                 harvest: b["harvest"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0) as u8)).collect()).unwrap_or_default(),
                 effective: b["effective"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
@@ -554,6 +562,34 @@ impl Tables {
                 "melon_stem" => DropFix::Stem("minecraft:melon_seeds", int("growth")),
                 "pumpkin_stem" => DropFix::Stem("minecraft:pumpkin_seeds", int("growth")),
                 "twisting_vines" | "weeping_vines" => DropFix::Vines,
+                "tall_grass" => DropFix::Plant("minecraft:short_grass", 2, 0),
+                "large_fern" => DropFix::Plant("minecraft:fern", 2, 0),
+                "fern" => DropFix::Plant("minecraft:fern", 1, 0),
+                "short_dry_grass" => DropFix::Plant("minecraft:short_dry_grass", 1, 1),
+                "tall_dry_grass" => DropFix::Plant("minecraft:tall_dry_grass", 1, 1),
+                "deadbush" => DropFix::Plant("minecraft:deadbush", 1, 0),
+                "hanging_roots" => DropFix::Plant("minecraft:hanging_roots", 1, 1),
+                "bush" => DropFix::Plant("minecraft:bush", 1, 1),
+                "pale_hanging_moss" => DropFix::Plant("minecraft:pale_hanging_moss", 1, 1),
+                "seagrass" => DropFix::Plant("minecraft:seagrass", 1, 0),
+                "glow_lichen" => DropFix::Plant("minecraft:glow_lichen", (states.int("multi_face_direction_bits").unwrap_or(0) as u32).count_ones() as u8, 0),
+                "sculk_vein" => DropFix::Plant("minecraft:sculk_vein", 0, (states.int("multi_face_direction_bits").unwrap_or(0) as u32).count_ones() as u8),
+                "infested_stone" => DropFix::SilkAs("minecraft:stone"),
+                "infested_deepslate" => DropFix::SilkAs("minecraft:deepslate"),
+                "turtle_egg" => DropFix::SilkAs("minecraft:turtle_egg"),
+                "bee_nest" => DropFix::SilkAs("minecraft:bee_nest"),
+                "chiseled_bookshelf" => DropFix::SilkAs("minecraft:chiseled_bookshelf"),
+                "mushroom_stem" => DropFix::SilkAs("minecraft:mushroom_stem"),
+                "resin_clump" => DropFix::Always("minecraft:resin_clump", (states.int("multi_face_direction_bits").unwrap_or(0) as u32).count_ones() as u8, true),
+                "creaking_heart" => DropFix::Always("minecraft:resin_clump", 3, false),
+                "snow" => DropFix::NeedShovel,
+                "sculk" => DropFix::SilkAs("minecraft:sculk"),
+                "sculk_catalyst" => DropFix::SilkAs("minecraft:sculk_catalyst"),
+                "sculk_sensor" => DropFix::SilkAs("minecraft:sculk_sensor"),
+                "sculk_shrieker" => DropFix::SilkAs("minecraft:sculk_shrieker"),
+                "large_amethyst_bud" => DropFix::SilkAs("minecraft:large_amethyst_bud"),
+                "medium_amethyst_bud" => DropFix::SilkAs("minecraft:medium_amethyst_bud"),
+                "small_amethyst_bud" => DropFix::SilkAs("minecraft:small_amethyst_bud"),
                 "web" => DropFix::Web,
                 "pitcher_crop" if int("growth") < 4 => DropFix::PitcherPod,
                 "petrified_oak_double_slab" => DropFix::TwoOakSlabs,
@@ -841,7 +877,9 @@ impl Tables {
                 || (k == "shears" && shears)
                 || tool.as_ref().is_some_and(|(t, tier)| t == k && *tier >= *lv)
         });
-        if !harvest {
+        // シルクタッチで自分自身を落とす物は、道具の種類を問わない（スカルク・アメジストの芽。BDS 1.26.70.3 で測った）
+        let silk_any = silk && matches!(self.drop_fix.get(&hash), Some(DropFix::SilkAs(_) | DropFix::Plant(..)));
+        if !harvest && !silk_any {
             return (vec![], 0);
         }
         let which = if shears && p.harvest.iter().any(|(k, _)| k == "shears") && p.effective.iter().any(|e| e == "shears") {
@@ -921,10 +959,21 @@ impl Tables {
             DropFix::Mushroom(_) if silk => return None,
             DropFix::Mushroom(m) => mk(m, rng.range(-6, 2)),
             DropFix::Stem(seed, growth) => mk(seed, (0..3).filter(|_| rng.f32() < (growth as f32 + 1.0) / 15.0).count() as i32),
-            DropFix::Vines if shears || silk => return None,
+            DropFix::Plant(name, n, _) if shears => mk(name, n as i32),
+            DropFix::Plant(name, _, n) if silk => mk(name, n as i32),
+            DropFix::Plant(..) => return None,
+            DropFix::SilkAs(name) if silk => mk(name, 1),
+            DropFix::SilkAs(_) => return None,
+            DropFix::Always(name, n, with_silk) if with_silk || !silk => mk(name, n as i32),
+            DropFix::Always(..) => return None,
+            DropFix::NeedShovel if tool == Some("shovel") || silk => return None,
+            DropFix::NeedShovel => vec![],
+            // ハサミは素手と同じ 33%（BDS 1.26.70.3 で測った。シルクタッチだけ必ず落ちる）
+            DropFix::Vines if silk => return None,
             DropFix::Vines if rng.f32() < 0.33 => return None,
             DropFix::Vines => vec![],
-            DropFix::Web if shears || silk => mk("minecraft:web", 1),
+            // シルクタッチだけでは巣は落ちない（剣＋シルクは糸・シャベル＋シルクは何も。BDS 1.26.70.3）
+            DropFix::Web if shears => mk("minecraft:web", 1),
             DropFix::Web if tool == Some("sword") => mk("minecraft:string", 1),
             DropFix::Web => vec![],
             DropFix::PitcherPod => mk("minecraft:pitcher_pod", 1),
@@ -941,7 +990,8 @@ impl Tables {
             return vec![];
         }
         let web = self.drop_fix.get(&hash) == Some(&DropFix::Web);
-        if let Some(out) = self.fixed_drops(hash, web.then_some("sword"), false, false, rng) {
+        let tool = if web { Some("sword") } else if self.drop_fix.get(&hash) == Some(&DropFix::NeedShovel) { Some("shovel") } else { None };
+        if let Some(out) = self.fixed_drops(hash, tool, false, false, rng) {
             return out;
         }
         match p.drops[0] {
@@ -1017,6 +1067,25 @@ mod drop_names {
         assert_eq!(names(&t.drops_for(hash("minecraft:web"), Some(&tool("minecraft:iron_sword")), &mut rng).0), vec![("minecraft:string".to_string(), 1)]);
         assert!(t.drops_for(hash("minecraft:web"), None, &mut rng).0.is_empty());
         assert_eq!(names(&t.drops_for(hash("minecraft:web"), Some(&tool("minecraft:shears")), &mut rng).0), vec![("minecraft:web".to_string(), 1)]);
+        // ハサミ・シルクタッチの落とし物（BDS 1.26.70.3 を実際に壊して測った。12/14 tools/use-cmp/shears）
+        let silk = {
+            let mut st = tool("minecraft:diamond_pickaxe");
+            let mut c = Compound::new();
+            let mut e = Compound::new();
+            e.insert("id", Value::Short(16));
+            e.insert("lvl", Value::Short(1));
+            c.insert("ench", Value::List(10, vec![Value::Compound(e)]));
+            st.nbt = Some(c);
+            st
+        };
+        assert_eq!(names(&t.drops_for(hash("minecraft:tall_grass"), Some(&tool("minecraft:shears")), &mut rng).0), vec![("minecraft:short_grass".to_string(), 2)]);
+        assert_eq!(names(&t.drops_for(hash("minecraft:large_fern"), Some(&tool("minecraft:shears")), &mut rng).0), vec![("minecraft:fern".to_string(), 2)]);
+        assert!(t.drops_for(hash("minecraft:tall_grass"), Some(&silk), &mut rng).0.is_empty());
+        assert_eq!(names(&t.drops_for(hash("minecraft:tall_dry_grass"), Some(&silk), &mut rng).0), vec![("minecraft:tall_dry_grass".to_string(), 1)]);
+        assert_eq!(names(&t.drops_for(hash("minecraft:sculk"), Some(&silk), &mut rng).0), vec![("minecraft:sculk".to_string(), 1)]);
+        assert_eq!(names(&t.drops_for(hash("minecraft:infested_stone"), Some(&silk), &mut rng).0), vec![("minecraft:stone".to_string(), 1)]);
+        assert!(t.drops_for(hash("minecraft:web"), Some(&silk), &mut rng).0.is_empty());
+        assert!(t.drops_for(hash("minecraft:snow"), None, &mut rng).0.is_empty());
         // 実の無いスイートベリーは何も落とさない・育っていないピッチャー植物はさや
         assert!(t.drops_for(hash("minecraft:sweet_berry_bush"), None, &mut rng).0.is_empty());
         assert_eq!(names(&t.drops_for(hash("minecraft:pitcher_crop"), None, &mut rng).0), vec![("minecraft:pitcher_pod".to_string(), 1)]);

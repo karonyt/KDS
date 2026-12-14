@@ -151,6 +151,13 @@ pub fn may_break(s: &mut Session, shared: &Shared, pos: [i32; 3], action: i32) -
     if same && (have >= lim || have + 2.0 / need >= 1.0) {
         return true;
     }
+    // BDS 1.26.70.3 は壊す時間をほとんど見ない（12/14 実測: ネザライトのツルハシ効率 V で黒曜石＝本当は 43 tick を、
+    // 叩き始めて 3 入力ほど続ければ壊せる。採掘速度上昇があれば 2。KDS は 0.7 未満＝30 tick 未満を断っていた）。
+    // 効率・採掘速度上昇・水中・空中の数え方が 1 つでも本物のクライアントとずれると、クライアントは壊れて見えるのにサーバーは断る
+    // 「見た目だけ壊れる」になる（12/14 玄武岩製造機）。厳しい設定（strict）でなければ、同じ所を 3 入力以上叩いていれば通す。
+    if same && !c.strict && s.ac.bk.inputs >= 3 {
+        return true;
+    }
     let name = shared.blocks.by_hash(b).map(|b| b.name.clone()).unwrap_or_default();
     flag(
         s,
@@ -197,7 +204,11 @@ pub fn may_use_on(s: &mut Session, shared: &Shared, pos: [i32; 3], face: u8, cli
         4 => (0, -1.0, pos[0] as f32),
         _ => (0, 1.0, pos[0] as f32 + 1.0),
     };
-    if (eye[axis] - plane) * sign < -1.0 {
+    // 横の面（axis が縦でない）は、目が面の内側にいても受ける。ジャンプブリッジ・長押しの連続置き・置き補助（タッチ/コントローラー）は、
+    // 足元や前の空中のブロックの「向こう側の面」へ送ってくる（12/14 本番「ブロックが置いて見えて消える」。壁越しは下の line_blocked が見る）。
+    // 上下の面は今までどおり（目から 1 ブロックの余裕）
+    let margin = if axis == 1 { 1.0 } else { reach(s) + 1.0 };
+    if (eye[axis] - plane) * sign < -margin {
         flag(s, "見えない面への設置", format_args!("{:?} 面 {face}・目 {:?}", pos, eye.map(|v| (v * 10.0).round() / 10.0)));
         return !enforce;
     }

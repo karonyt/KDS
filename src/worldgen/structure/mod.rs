@@ -776,7 +776,7 @@ enum Freq {
 }
 
 enum Placement {
-    Random { spacing: i32, separation: i32, triangular: bool, salt: i32, frequency: f32, freq: Freq, exclusion: Option<(String, i32)> },
+    Random { spacing: i32, separation: i32, triangular: bool, salt: i32, mt: bool, frequency: f32, freq: Freq, exclusion: Option<(String, i32)> },
     Rings { distance: i32, count: i32, spread: i32, preferred: Vec<bool> },
 }
 
@@ -931,12 +931,25 @@ impl Structures {
             }
             let p = &v["placement"];
             let placement = match p["type"].as_str().unwrap_or("").trim_start_matches("minecraft:") {
-                "random_spread" => Placement::Random {
-                    spacing: p["spacing"].as_i64().unwrap_or(1) as i32,
-                    separation: p["separation"].as_i64().unwrap_or(0) as i32,
-                    triangular: p["spread_type"].as_str() == Some("triangular"),
+                "random_spread" => {
+                    // 統合版（BDS 1.26.70.3 の /locate と突き合わせた 2026-12-14）: 置き方の乱数は MT19937（データで置く跡地・試練の間・野営地だけ Java と同じ線形合同）。
+                    // 村と古代都市は三角の散らばり、前哨基地は 80/24 の三角（Java の 32/8 とは別物）。
+                    let name = k.trim_start_matches("minecraft:");
+                    let mt = !matches!(name, "trail_ruins" | "trial_chambers" | "abandoned_camp");
+                    let (sp, sep, tri) = match name {
+                        "pillager_outposts" if mt => (80, 24, true),
+                        "villages" | "ancient_cities" if mt => (p["spacing"].as_i64().unwrap_or(1) as i32, p["separation"].as_i64().unwrap_or(0) as i32, true),
+                        _ => (p["spacing"].as_i64().unwrap_or(1) as i32, p["separation"].as_i64().unwrap_or(0) as i32, p["spread_type"].as_str() == Some("triangular")),
+                    };
+                    // 統合版の前哨基地は Java の「5 つに 1 つ」の間引きに合わない（BDS で見つかった 5 か所が全部、間引きの前の候補の位置だった）ので間引かない
+                    let outpost_all = name == "pillager_outposts" && mt;
+                    Placement::Random {
+                    spacing: sp,
+                    separation: sep,
+                    triangular: tri,
+                    mt,
                     salt: p["salt"].as_i64().unwrap_or(0) as i32,
-                    frequency: p["frequency"].as_f64().unwrap_or(1.0) as f32,
+                    frequency: if outpost_all { 1.0 } else { p["frequency"].as_f64().unwrap_or(1.0) as f32 },
                     freq: match p["frequency_reduction_method"].as_str().unwrap_or("default") {
                         "legacy_type_1" => Freq::Legacy1,
                         "legacy_type_2" => Freq::Legacy2,
@@ -944,7 +957,8 @@ impl Structures {
                         _ => Freq::Default,
                     },
                     exclusion: p.get("exclusion_zone").and_then(|e| Some((e["other_set"].as_str()?.to_string(), e["chunk_count"].as_i64()? as i32))),
-                },
+                    }
+                }
                 "concentric_rings" => Placement::Rings {
                     distance: p["distance"].as_i64().unwrap_or(32) as i32,
                     count: p["count"].as_i64().unwrap_or(0) as i32,
@@ -977,11 +991,21 @@ impl Structures {
     }
 
     /// RandomSpreadStructurePlacement.getPotentialStructureChunk
-    fn potential(&self, spacing: i32, separation: i32, triangular: bool, salt: i32, cx: i32, cz: i32) -> (i32, i32) {
+    fn potential(&self, spacing: i32, separation: i32, triangular: bool, salt: i32, mt: bool, cx: i32, cz: i32) -> (i32, i32) {
         let gx = cx.div_euclid(spacing);
         let gz = cz.div_euclid(spacing);
-        let mut r = salted_rand(self.seed, gx, gz, salt);
         let limit = spacing - separation;
+        if mt {
+            // 統合版: MT19937 を (gx*341873128712 + gz*132897987541 + 種 + salt) の下位 32 ビットで起こし、1 つずつ 割った余り（三角なら 2 つの平均）
+            let s = (gx as i64).wrapping_mul(341873128712).wrapping_add((gz as i64).wrapping_mul(132897987541)).wrapping_add(self.seed).wrapping_add(salt as i64);
+            let mut r = crate::worldgen::rand::Mt19937::new(s as u32);
+            let lim = limit.max(1) as u32;
+            let mut ev = || if triangular { ((r.next_u32() % lim + r.next_u32() % lim) / 2) as i32 } else { (r.next_u32() % lim) as i32 };
+            let sx = ev();
+            let sz = ev();
+            return (gx * spacing + sx, gz * spacing + sz);
+        }
+        let mut r = salted_rand(self.seed, gx, gz, salt);
         let ev = |r: &mut Legacy| if triangular { (r.next_int(limit) + r.next_int(limit)) / 2 } else { r.next_int(limit) };
         let sx = ev(&mut r);
         let sz = ev(&mut r);
@@ -995,11 +1019,21 @@ impl Structures {
     /// もう別の地図が指している（Java の references が maxReferences 1 に達した）ので飛ばして探し続ける。
     /// 戻り値は (位置, 始まりのチャンク)
     pub fn locate_map(&self, dim: &Dimension, structure: &str, x: i32, z: i32, radius: i32, skip: &dyn Fn(i32, i32) -> bool) -> Option<([i32; 3], (i32, i32))> {
+        let si = self.structs.iter().position(|s| s.key == structure)?;
+        self.locate_any(dim, &[si], x, z, radius, skip, None).map(|(p, c, _)| (p, c))
+    }
+
+    /// 構造物の名前（minecraft:village_plains など）の番号。無ければ入れない
+    pub fn struct_ids(&self, keys: &[&str]) -> Vec<usize> {
+        keys.iter().filter_map(|k| self.structs.iter().position(|s| s.key == *k)).collect()
+    }
+
+    /// locate_map の元。sis のどれかの構造物を探す（/locate structure。村は 5 種類のどれでもよい）。戻り値は (位置, 始まりのチャンク, 始まり)
+    pub fn locate_any(&self, dim: &Dimension, sis: &[usize], x: i32, z: i32, radius: i32, skip: &dyn Fn(i32, i32) -> bool, deadline: Option<std::time::Instant>) -> Option<([i32; 3], (i32, i32), Arc<Start>)> {
         if self.off {
             return None;
         }
-        let Some(si) = self.structs.iter().position(|s| s.key == structure) else { return None };
-        let sets: Vec<usize> = (0..self.sets.len()).filter(|&i| self.sets[i].entries.iter().any(|e| e.0 == si) && matches!(self.sets[i].placement, Placement::Random { .. })).collect();
+        let sets: Vec<usize> = (0..self.sets.len()).filter(|&i| self.sets[i].entries.iter().any(|e| sis.contains(&e.0)) && matches!(self.sets[i].placement, Placement::Random { .. })).collect();
         if sets.is_empty() {
             return None;
         }
@@ -1008,41 +1042,67 @@ impl Structures {
             let (dx, dz) = ((p[0] - x) as f64, (p[2] - z) as f64);
             dx * dx + dz * dz
         };
-        let mut best: Option<(([i32; 3], (i32, i32)), f64)> = None;
-        for radius in 0..=radius {
+        let mut best: Option<(([i32; 3], (i32, i32), Arc<Start>), f64)> = None;
+        let max_rings = radius;
+        let mut stop_at: Option<i32> = None;
+        for radius in 0..=radius.max(100) {
             let mut found = false;
             for &set in &sets {
-                let Placement::Random { spacing, separation, triangular, salt, .. } = self.sets[set].placement else { continue };
-                let hit = 'ring: {
+                let Placement::Random { spacing, separation, triangular, salt, mt, .. } = self.sets[set].placement else { continue };
+                // 間隔の狭い組（埋もれた宝・坑道）は輪を細かく刻むので、輪の数を多くして同じ広さを探す
+                if spacing >= 8 && radius > max_rings {
+                    continue;
+                }
+                let hit = {
+                    let mut hit: Option<([i32; 3], (i32, i32), Arc<Start>)> = None;
                     for dx in -radius..=radius {
                         let xe = dx == -radius || dx == radius;
                         for dz in -radius..=radius {
                             if !(xe || dz == -radius || dz == radius) {
                                 continue;
                             }
-                            let (cx, cz) = self.potential(spacing, separation, triangular, salt, ox + spacing * dx, oz + spacing * dz);
-                            if skip(cx, cz) {
+                            let (cx, cz) = self.potential(spacing, separation, triangular, salt, mt, ox + spacing * dx, oz + spacing * dz);
+                            if skip(cx, cz) || deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                                continue;
+                            }
+                            if !self.is_structure_chunk(set, dim, cx, cz) {
+                                continue;
+                            }
+                            // 本物の始まり（部品まで作る。重い）の前に、始まりのチャンクの真ん中のバイオームで落とす
+                            let (mx, mz) = (cx * 16 + 8, cz * 16 + 8);
+                            let my = dim.ocean_floor_height(mx, mz) - 1;
+                            let b = biome_at(dim, mx, my, mz) as usize;
+                            // 地下の構造物（古代都市・試練の間）は地表のバイオームでは決まらない
+                            let underground = self.sets[set].key.contains("ancient") || self.sets[set].key.contains("trial");
+                            if !underground && !self.sets[set].entries.iter().any(|e| sis.contains(&e.0) && self.structs[e.0].biomes.get(b).copied().unwrap_or(false)) {
                                 continue;
                             }
                             if let Some(st) = self.start(set, dim, cx, cz) {
-                                if st.structure == si {
+                                if sis.contains(&st.structure) {
                                     let l = self.sets[set].locate;
-                                    break 'ring Some(([cx * 16 + l[0], l[1], cz * 16 + l[2]], (cx, cz)));
+                                    let pp = [cx * 16 + l[0], l[1], cz * 16 + l[2]];
+                                    if hit.as_ref().is_none_or(|h| dist(pp) < dist(h.0)) {
+                                        hit = Some((pp, (cx, cz), st));
+                                    }
                                 }
                             }
                         }
                     }
-                    None
+                    hit
                 };
                 if let Some(p) = hit {
                     found = true;
                     let d = dist(p.0);
-                    if best.is_none_or(|b| d < b.1) {
+                    if best.as_ref().is_none_or(|b| d < b.1) {
                         best = Some((p, d));
                     }
                 }
             }
-            if found {
+            // Java は見つかった輪で止めるが、BDS は本当にいちばん近いものを返す（輪の角の遠い所に別の組の近い所がある）ので、あと 2 輪見る
+            if found && stop_at.is_none() {
+                stop_at = Some(radius + 2);
+            }
+            if stop_at.is_some_and(|e| radius >= e) {
                 break;
             }
         }
@@ -1052,8 +1112,8 @@ impl Structures {
     /// isStructureChunk（置き方だけ。バイオームは見ない）
     fn is_structure_chunk(&self, set: usize, dim: &Dimension, cx: i32, cz: i32) -> bool {
         match &self.sets[set].placement {
-            Placement::Random { spacing, separation, triangular, salt, frequency, freq, exclusion } => {
-                if self.potential(*spacing, *separation, *triangular, *salt, cx, cz) != (cx, cz) {
+            Placement::Random { spacing, separation, triangular, salt, mt, frequency, freq, exclusion } => {
+                if self.potential(*spacing, *separation, *triangular, *salt, *mt, cx, cz) != (cx, cz) {
                     return false;
                 }
                 if *frequency < 1.0 && !freq_ok(*freq, self.seed, *salt, cx, cz, *frequency) {
@@ -1161,11 +1221,11 @@ impl Structures {
             if only.is_some_and(|w| !self.sets[set].entries.iter().any(|e| self.structs[e.0].key.contains(w))) {
                 continue;
             }
-            let Placement::Random { spacing, separation, triangular, salt, .. } = self.sets[set].placement else { continue };
+            let Placement::Random { spacing, separation, triangular, salt, mt, .. } = self.sets[set].placement else { continue };
             let mut seen = std::collections::HashSet::new();
             for gx in x0.div_euclid(spacing)..=x1.div_euclid(spacing) {
                 for gz in z0.div_euclid(spacing)..=z1.div_euclid(spacing) {
-                    let (cx, cz) = self.potential(spacing, separation, triangular, salt, gx * spacing, gz * spacing);
+                    let (cx, cz) = self.potential(spacing, separation, triangular, salt, mt, gx * spacing, gz * spacing);
                     if cx < x0 || cx > x1 || cz < z0 || cz > z1 || !seen.insert((cx, cz)) {
                         continue;
                     }
@@ -1328,12 +1388,12 @@ impl Structures {
         for (si, set) in self.sets.iter().enumerate() {
             let mut cands: Vec<(i32, i32)> = vec![];
             match &set.placement {
-                Placement::Random { spacing, separation, triangular, salt, .. } => {
+                Placement::Random { spacing, separation, triangular, salt, mt, .. } => {
                     let (g0, g1) = ((cx - 8).div_euclid(*spacing), (cx + 8).div_euclid(*spacing));
                     let (h0, h1) = ((cz - 8).div_euclid(*spacing), (cz + 8).div_euclid(*spacing));
                     for gx in g0..=g1 {
                         for gz in h0..=h1 {
-                            let p = self.potential(*spacing, *separation, *triangular, *salt, gx * spacing, gz * spacing);
+                            let p = self.potential(*spacing, *separation, *triangular, *salt, *mt, gx * spacing, gz * spacing);
                             if (p.0 - cx).abs() <= 8 && (p.1 - cz).abs() <= 8 {
                                 cands.push(p);
                             }

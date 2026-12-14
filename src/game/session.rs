@@ -426,9 +426,13 @@ pub struct Session {
     pub block_seat: Option<super::block_seat::Seat>,
     /// 降りた（テレポートなど、ここでは配れない所で降ろした）。次の tick で SetPassengerOfBlock を配る
     pub block_seat_left: bool,
+    /// ブロックの座席から降りる合図（LeaveVehicle）を受けた。この tick まではしゃがみ扱い
+    pub seat_sneak_until: u64,
     pub tick: u64,
     /// クライアントの tick（PlayerAuthInput）。MobEffect・SetActorData はこれで送る（先の tick だとクライアントはその時まで当てない）
     pub client_tick: u64,
+    /// ピストンに押した（軸・向き・押した先の座標・tick）。クライアントが押されずに来たら、その軸だけ押した先へ直す
+    pub shoved: Option<(usize, f32, f32, u64)>,
     /// ping を測っている（送った値・時刻・知らせる人）と、最後に測った ms
     pub ping_wait: Vec<(i64, std::time::Instant, crate::nethernet::server::ConnId)>,
     pub ping_ms: Option<f32>,
@@ -563,8 +567,10 @@ impl Session {
             interact_text: None,
             block_seat: None,
             block_seat_left: false,
+            seat_sneak_until: 0,
             tick: 0,
             client_tick: 0,
+            shoved: None,
             ping_wait: vec![],
             ping_ms: None,
             container: None,
@@ -923,6 +929,25 @@ impl Session {
                 let client_sent = h.position;
                 // チート対策: 送られた位置を確かめる（戻したらサーバーの位置。src/game/anticheat/movement.rs）
                 let (flags0, ctick0) = rest.as_ref().map(|x| (x.2, x.3)).unwrap_or((0, self.client_tick));
+                // ピストンに押されたのに、クライアントがまだ押される前の位置から来る: BDS 1.26.70.3 と同じく、入力が来るたびに
+                // CorrectPlayerMovePrediction（押した先・delta (0,-0.0784,0)・地面）で直す（gt-join-2670 で止まったボットを押して測った:
+                // MoveActorAbsolute 1〜2 回のあと、入力ごとに 1 つ・ボットが直らない間ずっと）。前は押した先を捨ててクライアントの位置を
+                // 受け入れていた（2.5 ブロック以内は受け入れる）ので、クライアントが自分で押されないと押されなかった。
+                // 押す向きの軸が押した先に届いたら終わり（歩いて先へ行った人は直さない）。2 秒たっても直らなければあきらめる
+                let mut h = h;
+                if let Some((ax, sg, tgt, t0)) = self.shoved {
+                    if self.tick > t0 + 40 || self.dead || self.body.riding.is_some() || self.dim_changing.is_some() {
+                        self.shoved = None;
+                    } else if (h.position[ax] - tgt) * sg < -0.02 {
+                        let mut fixed = h.position;
+                        fixed[ax] = tgt;
+                        self.queue(crate::proto::packets_cmd::correct_player_move(fixed, [0.0, -0.0784, 0.0], self.pitch, self.yaw, true, ctick0));
+                        self.position = fixed;
+                        h.position = fixed;
+                    } else {
+                        self.shoved = None;
+                    }
+                }
                 let accepted = super::anticheat::movement::on_input(self, shared, h.position, flags0, ctick0);
                 let h = pk::AuthInputHead { position: accepted, ..h };
                 // ブロックに乗っている間は座席に留める（クライアントの位置は使わない）
@@ -1213,8 +1238,13 @@ impl Session {
                 if action == 4 {
                     self.events.push(Event::Hover(target));
                 }
-                if action == 3 && self.body.riding.is_some() {
+                if action == 3 && self.body.riding.is_some() && self.block_seat.is_none() {
                     self.events.push(Event::Dismount);
+                }
+                if action == 3 && self.block_seat.is_some() {
+                    // クライアントは 1 回目のしゃがみで座席（見えない乗り物）から降りる。アドオンが見るしゃがみを同じ 1 回で立てる
+                    self.seat_sneak_until = self.tick + 8;
+                    self.body.sneaking = true;
                 }
                 if action == 6 && !self.inv_opened {
                     self.inv_opened = true;
@@ -2308,6 +2338,12 @@ impl Session {
         player_io::write(shared.players_dir.clone(), path, data);
     }
 
+    /// 動かされた位置を受け取った（チート対策の戻し・テレポートのあとの最初の入力）: ここからの高さの差を落ちた分に数えない。
+    /// 前は戻した位置（高い所）からクライアントの位置まで 1 tick で「落ちた」ことになり、戻されるたびに落下の高さが増えた
+    pub(crate) fn fall_rebase(&mut self, eye_y: f32) {
+        self.last_y = eye_y;
+    }
+
     /// 落下の高さを数え、着地したらダメージ（dragonfly の updateFallState と同じ考え）。
     pub(crate) fn update_fall(&mut self, shared: &Shared) {
         let y = self.position[1];
@@ -2389,15 +2425,22 @@ impl Session {
             }
         }
         // 足元に立てる面があるか（体の幅 0.6 の下にある箱の上面）
+        // 前の入力の足の高さ。この tick の間に面を通り抜けた（降りながら面の少し下で受け取った）ときも着地とみなす
+        // （階段を勢いよく降りると 1 tick で 0.4〜0.5 落ちる。着地の tick の足が面から 0.06 を超えてずれると、段ごとに数え直されず
+        // 落ちた高さが積み上がって、降りきったところで大きな傷を受けた）
+        let prev_feet = feet - dy;
         let mut ground = None;
+        let by_lo = (feet - 0.05).floor() as i32;
+        let by_hi = (if dy < 0.0 { ((prev_feet + 0.06).floor() as i32).min(feet.floor() as i32 + 1) } else { feet.floor() as i32 }).max(feet.floor() as i32);
         'outer: for x in [(self.position[0] - 0.3).floor() as i32, (self.position[0] + 0.3).floor() as i32] {
             for z in [(self.position[2] - 0.3).floor() as i32, (self.position[2] + 0.3).floor() as i32] {
-                for by in [(feet - 0.05).floor() as i32, feet.floor() as i32] {
+                for by in by_lo..=by_hi {
                     let h = block([x, by, z]);
                     for b in shared.tables.boxes(h, shared.air) {
                         let top = by as f32 + b[4];
                         let overlap = self.position[0] + 0.3 > x as f32 + b[0] && self.position[0] - 0.3 < x as f32 + b[3] && self.position[2] + 0.3 > z as f32 + b[2] && self.position[2] - 0.3 < z as f32 + b[5];
-                        if overlap && (feet - top).abs() < 0.06 {
+                        let crossed = dy < 0.0 && top > feet && top - feet <= 0.6 && top <= prev_feet + 0.06;
+                        if overlap && ((feet - top).abs() < 0.06 || crossed) {
                             ground = Some((h, [x, by, z]));
                             break 'outer;
                         }
@@ -2658,7 +2701,10 @@ impl Session {
         }
         ring.sort_by_key(|(x, z)| (x - cx).pow(2) + (z - cz).pow(2));
         // 範囲の外に出たものは、クライアントが自分で捨てる。こちらも忘れて、戻ってきたら送り直す。
-        let keep = (r + 2) * (r + 2);
+        // 12/14: 前は 2 チャンクの余裕（r+2）を持って覚えていた。クライアントは Publisher の半径の外をすぐ捨てるので、
+        // 半径のすぐ外へ出て戻ると「送ったつもり」のまま送られず、近くのチャンクが入り直すまで穴になっていた（Earth）。
+        // 送る範囲（下の ring）と同じ r で忘れる
+        let keep = r * r;
         self.sent_chunks.retain(|(x, z)| (x - cx).pow(2) + (z - cz).pow(2) <= keep);
         let sent = &self.sent_chunks;
         self.chunk_pending.retain(|c, _| sent.contains(c));

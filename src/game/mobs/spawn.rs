@@ -405,6 +405,17 @@ pub const NATURAL: &[&str] = &[
     "minecraft:husk",
     "minecraft:stray",
     "minecraft:witch",
+    // 海・川の水の中（spawn_rules の spawns_underwater。12/14 まで NATURAL に無く、ドラウンドは自然に 1 体も湧かなかった）
+    "minecraft:drowned",
+    // 水の動物（spawn_rules の water_animal / 海のイカ・イルカ・オウムガイ。12/14 まで NATURAL に無く自然には湧かなかった。
+    // BDS 1.26.70.3 の海ではタラ・サケ・熱帯魚・イルカ・オウムガイが湧いた）
+    "minecraft:cod",
+    "minecraft:salmon",
+    "minecraft:tropicalfish",
+    "minecraft:pufferfish",
+    "minecraft:squid",
+    "minecraft:dolphin",
+    "minecraft:nautilus",
     // 1.26.70: 氷の洞窟・凍った山のフロストバイト
     "minecraft:frostbite",
 ];

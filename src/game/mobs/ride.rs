@@ -36,7 +36,7 @@ use crate::proto::packets as pk;
 use std::collections::HashMap;
 
 /// プレイヤーの目から体の下までの分（席の位置に足す）
-const RIDER_EYE: f32 = 1.22;
+pub const RIDER_EYE: f32 = 1.22;
 
 /// 席（乗り物から見た差・向きの固定・向きを回す角度）。差はクライアントへ送る SetActorData 56 の値（プレイヤーの位置＝目の高さ）。
 /// i = 乗った順（0 = 操る人）。席は今の人数で選ぶ（defs::RideDef::seat_for。BDS 1.26.70.3 と同じ）。
@@ -670,6 +670,10 @@ fn walk(x: &mut Mob, yaw: f32, fwd: f32, side: f32, speed: f32) {
 pub fn follow(m: &Mobs, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
     for (&id, s) in sessions.iter_mut() {
         if let Some((rid, _, _)) = s.body.riding {
+            // ブロックに乗っている人の見えない座席は、モブではない（block_seat.rs）
+            if s.block_seat.as_ref().is_some_and(|b| b.ent == rid) {
+                continue;
+            }
             if !m.list.get(&rid).is_some_and(|x| rides(x, id)) {
                 s.body.riding = None;
                 out.push(id, pk::set_actor_link(rid as i64, s.runtime_id as i64, 0, false, true));
@@ -1474,4 +1478,35 @@ pub fn boost(ents: &mut crate::game::entities::Entities, sessions: &mut HashMap<
     s.inv.set(crate::game::inventory::Inv::Main, slot, next);
     let sl = s.inv.main[slot].clone();
     out.push(id, crate::game::inventory::inventory_slot(0, slot as u32, &sl, &shared.tables));
+}
+
+/// BDS の LinksTag（乗り物の記録に乗り手の UniqueID）を読んだ乗り物へ、乗り手を乗せる。乗り手の記録は別のチャンクで
+/// あとから読まれることがあるので、見つかるまで 400 tick 待つ（前は LinksTag を読まず、BDS から読んだ・KDS で保存した
+/// 乗り物の乗り手が全部降りていた。12/14 資源1）。席・つながりは mob_riders が送る。
+pub fn resolve_links(m: &mut Mobs) {
+    let waiting: Vec<u64> = m.list.values().filter(|v| !v.link_wait.is_empty()).map(|v| v.rid).collect();
+    for vid in waiting {
+        let Some(v) = m.list.get_mut(&vid) else { continue };
+        let mut wait = std::mem::take(&mut v.link_wait);
+        let dim = v.dim;
+        let mut keep = Vec::new();
+        for (uid, t) in wait.drain(..) {
+            let found = m.uid_rid.get(&uid).copied().filter(|&r| r != vid);
+            match found.and_then(|r| m.list.get_mut(&r)) {
+                Some(x) if x.dim == dim => {
+                    if x.mount.is_none() {
+                        x.mount = Some(vid);
+                        if super::dbg() {
+                            eprintln!("モブ: LinksTag で乗せた 乗り物 {vid} 乗り手 {} (保存の UniqueID {uid})", x.rid);
+                        }
+                    }
+                }
+                _ if t < 400 => keep.push((uid, t + 1)),
+                _ => {}
+            }
+        }
+        if let Some(v) = m.list.get_mut(&vid) {
+            v.link_wait = keep;
+        }
+    }
 }

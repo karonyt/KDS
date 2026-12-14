@@ -200,6 +200,11 @@ impl<'a> Ctx<'a> {
             return false;
         }
         let rid = self.get(p);
+        // 雪の層は、満たない（height 0〜6）あいだは置き換えられる（BDS 1.26.70.3: 石を雪の層の上面・横面に使うと雪の所に置く。
+        // 8 枚そろった height 7 は置き換えない。12/14: 前は上に置いて二段になり、画面だけ置き換わったまま壊しても落ちなかった）
+        if self.name(rid) == "snow_layer" {
+            return self.i(rid, "height").is_some_and(|h| h < 7);
+        }
         self.is_air(rid) || self.shared.tables.blocks.get(&rid).is_some_and(|b| b.replaceable)
     }
     /// 6 面とも固いか
@@ -391,6 +396,10 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
     let on_water = matches!(n.as_str(), "waterlily" | "frog_spawn") && matches!(c.name(clicked), "water" | "flowing_water");
     // 同じ物（4 枚そろった落ち葉など）は置き換えない（12/12 資源4: 落ち葉の上に落ち葉を使うと、変わらないまま無限に使えた）
     let same = c.name(clicked) == n.as_str();
+    // 火（fire）に使っても何も置かない（BDS 1.26.70.3: 石を火の上面・横面に使うと、手の物は減らず何も置かれない。魂の火は置き換わる）
+    if c.name(clicked) == "fire" {
+        return None;
+    }
     let (pos, face) = if c.replaceable(u.pos) && clicked != block && !on_water && !same {
         (u.pos, 1u8)
     } else {

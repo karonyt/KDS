@@ -1058,7 +1058,8 @@ fn player_decos(m: &MapData, viewer: u64, sessions: &HashMap<ConnId, Session>) -
     let s = (1i32 << m.scale) as f32;
     let mut ps: Vec<&Session> = sessions.values().filter(|p| p.state == State::InGame && p.dim == m.dim && !p.dead).collect();
     ps.sort_by_key(|p| (p.runtime_id != viewer, p.runtime_id));
-    let mut out = vec![];
+    // ブロックの位置の印（宝の地図の × など）が先、人の印があと（BDS 1.26.70.3 の探検家の地図を持ったときの並び。12/14 撮った）
+    let mut out = m.mark_decos();
     for p in ps {
         let fx = (p.position[0] - m.cx as f32) / s;
         let fz = (p.position[2] - m.cz as f32) / s;
@@ -1080,8 +1081,6 @@ fn player_decos(m: &MapData, viewer: u64, sessions: &HashMap<ConnId, Session>) -
         let rot = if inside { ((p.yaw.rem_euclid(360.0) * 16.0 / 360.0 + 0.5) as i32 & 15) as u8 } else { 0 };
         out.push(Deco { uid: p.runtime_id as i64, kind: if inside { 0 } else { 6 }, x: v(fx, rx), y: v(fz, rz), color, rot, pos: None });
     }
-    // ブロックの位置の印（宝の地図の × など）は人の印のあと
-    out.extend(m.mark_decos());
     out
 }
 
@@ -1129,17 +1128,37 @@ fn filled_item(t: &Tables, id: i64, scale: u8, players: bool) -> Option<Stack> {
 pub fn explorer_map(shared: &Shared, dim: i32, pos: [f32; 3], dest: &str) -> Option<Stack> {
     let (x, z) = (pos[0].floor() as i32, pos[2].floor() as i32);
     let dest = dest.trim_start_matches("minecraft:");
-    // 統合版の行き先の名前 → Java の構造物の名前
-    let (structure, radius, scale) = match dest {
-        "buriedtreasure" | "buried_treasure" | "on_treasure_maps" => ("minecraft:buried_treasure", 50, 1u8),
-        "monument" | "on_ocean_explorer_maps" => ("minecraft:monument", 100, 2),
-        "mansion" | "on_woodland_explorer_maps" => ("minecraft:mansion", 100, 2),
-        "jungle_temple" => ("minecraft:jungle_pyramid", 50, 2),
-        "desert_pyramid" => ("minecraft:desert_pyramid", 50, 2),
-        "warm_ocean_ruins" => ("minecraft:ocean_ruin_warm", 50, 2),
-        "trial_chambers" => ("minecraft:trial_chambers", 50, 2),
-        d => (d, 100, 2),
+    // 統合版の行き先の名前 → (Java の構造物の名前, 探す半径（チャンク）, アイテムの値 meta, 印の種類)。
+    // meta・印の種類は BDS 1.26.70.3 で /loot の exploration_map を全部の行き先で出して撮った（12/14）。
+    // meta がクライアントの名前（item.map.exploration.<行き先>.name）を決める。縮尺はどれも 2
+    let (structure, radius, meta, deco) = match dest {
+        "buriedtreasure" | "buried_treasure" | "on_treasure_maps" => ("minecraft:buried_treasure", 50, 5u32, KIND_TREASURE_X),
+        "monument" | "on_ocean_explorer_maps" => ("minecraft:monument", 100, 3, 15),
+        "mansion" | "on_woodland_explorer_maps" => ("minecraft:mansion", 100, 4, 14),
+        "village_snowy" => ("minecraft:village_snowy", 100, 7, 20),
+        "village_taiga" => ("minecraft:village_taiga", 100, 8, 21),
+        "village_plains" => ("minecraft:village_plains", 100, 9, 18),
+        "village_savanna" => ("minecraft:village_savanna", 100, 10, 19),
+        "village_desert" => ("minecraft:village_desert", 100, 11, 17),
+        "jungle_temple" => ("minecraft:jungle_pyramid", 50, 12, 22),
+        "swamp_hut" => ("minecraft:swamp_hut", 100, 13, 23),
+        "trial_chambers" => ("minecraft:trial_chambers", 50, 14, 24),
+        // 統合版だけの野営地（Java の構造物が無いので行き先は探せない。今いる所の地図）
+        "abandoned_camp_bamboo_jungle" => ("minecraft:abandoned_camp", 100, 15, 25),
+        "abandoned_camp_birch_forest" => ("minecraft:abandoned_camp", 100, 16, 25),
+        "abandoned_camp_cherry_grove" => ("minecraft:abandoned_camp", 100, 17, 25),
+        "abandoned_camp_dappled_forest" => ("minecraft:abandoned_camp", 100, 18, 25),
+        "abandoned_camp_extreme_hills_plus_trees" => ("minecraft:abandoned_camp", 100, 19, 25),
+        "abandoned_camp_flower_forest" => ("minecraft:abandoned_camp", 100, 20, 25),
+        "abandoned_camp_pale_garden" => ("minecraft:abandoned_camp", 100, 21, 25),
+        "abandoned_camp_swampland" => ("minecraft:abandoned_camp", 100, 22, 25),
+        "buried_ancient_city" => ("minecraft:ancient_city", 100, 23, 26),
+        "buried_mineshaft" => ("minecraft:mineshaft", 100, 24, 27),
+        "desert_pyramid" => ("minecraft:desert_pyramid", 50, 25, 28),
+        "warm_ocean_ruins" => ("minecraft:ocean_ruin_warm", 50, 26, 29),
+        d => (d, 100, 0, 25),
     };
+    let scale = 2u8;
     let structure = if structure.contains(':') { structure.to_string() } else { format!("minecraft:{structure}") };
     // skip_existing_chunks（Java の既定）: 別の地図がもう指している始まりは飛ばす。見つけた始まりは指したことを残す
     let mut g = STORE.lock().unwrap();
@@ -1168,11 +1187,11 @@ pub fn explorer_map(shared: &Shared, dim: i32, pos: [f32; 3], dest: &str) -> Opt
             m.tile_at = [0; 64];
             m.rev += 1;
             m.dirty = true;
-            // 行き先の印（統合版で確かめたのは宝の地図の × だけ。ほかの探検家の地図の印の種類はまだ確かめていないので付けない）
-            if structure == "minecraft:buried_treasure" {
-                m.add_mark(p, KIND_TREASURE_X, 8);
-            }
+            // 行き先の印（BDS は行き先ごとに種類が違う。meta と同じく撮った）。TrackedObjects の Block の位置も同じ所
+            m.add_mark(p, deco, 8);
         }
+        // 中心が移ったので、もう見ている人へ全体を送り直す
+        g.resend = true;
         g.save_one(id);
     };
     if cfg!(test) || std::env::var_os("KARO_MAP_LOCATE_SYNC").is_some() {
@@ -1180,18 +1199,10 @@ pub fn explorer_map(shared: &Shared, dim: i32, pos: [f32; 3], dest: &str) -> Opt
     } else {
         let _ = std::thread::Builder::new().name("map-locate".into()).spawn(finish);
     }
-    let mut st = filled_item(&shared.tables, id, scale, true)?;
-    let name = match dest {
-        "monument" => "Ocean Explorer Map",
-        "mansion" => "Woodland Explorer Map",
-        "swamp_hut" => "Swamp Explorer Map",
-        "trial_chambers" => "Trial Explorer Map",
-        "buried_treasure" | "buriedtreasure" => "Treasure Map",
-        d if d.starts_with("village_") => "Village Map",
-        _ => "Explorer Map",
-    };
-    super::enchant::set_name(&mut st, name);
-    Some(st)
+    // BDS の探検家の地図の tag は map_display_players と map_uuid だけ（map_name_index も名前も付かない。名前は meta からクライアントが決める）
+    let info = shared.tables.by_name("minecraft:filled_map")?;
+    let tag = Compound::new().with("map_display_players", Value::Byte(1)).with("map_uuid", Value::Long(id));
+    Some(Stack { id: info.id, meta, count: 1, block_rid: 0, nbt: Some(tag), stack_id: 0 })
 }
 
 /// 白紙の地図を使った（何もない所・ブロックへ）。描いた地図に替える。使ったら true。

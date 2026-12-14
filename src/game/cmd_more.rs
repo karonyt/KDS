@@ -1200,7 +1200,10 @@ pub fn loot(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 // 引数は直した道筋（loot_tables/….json。12/8 BDS で確かめた）
                 return o.err("commands.loot.failure.invalidLootTable", sv![path]);
             }
-            mobs.roll(&path, &lctx, &w.shared.tables, w.rng)
+            let mut v = mobs.roll(&path, &lctx, &w.shared.tables, w.rng);
+            // 宝の地図は行き先を探した地図にする（BDS の /loot は本物の探検家の地図を出す）
+            super::loot::resolve_maps(w.shared, &mut v, ctx.dim, [ctx.pos[0] as f32, ctx.pos[1] as f32, ctx.pos[2] as f32]);
+            v
         }
         Some("kill") => {
             let Some(es) = targets(w, ctx, a, o, false) else { return };

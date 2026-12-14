@@ -32,6 +32,8 @@ pub struct Seat {
     pub net: u64,
     /// 呼んだ行動パックの uuid（16 バイト・文字の並びのまま）
     pub pack: [u8; 16],
+    /// 見えない座席（半径 0 の雲）の番号。start が決める
+    pub ent: u64,
 }
 
 /// "a593bc2d-720a-…" → 16 バイト（読めなければ 0）
@@ -78,33 +80,70 @@ fn tell(sessions: &HashMap<ConnId, Session>, me: &Session, p: &[u8], out: &mut V
     }
 }
 
-/// 乗せる。送るパケット（宛先, 中身）を返す
-pub fn start(sessions: &mut HashMap<ConnId, Session>, id: ConnId, seat: Seat) -> Vec<(ConnId, Vec<u8>)> {
+/// 座席の番号（プレイヤーの番号から。モブの番号とぶつからない大きな値）
+fn seat_ent(runtime_id: u64) -> u64 {
+    (1u64 << 42) | runtime_id
+}
+
+/// 乗せる。送るパケット（宛先, 中身）を返す。
+/// 12/14 運営「357（SetPassengerOfBlock）では実機で乗れない」→ 見えない座席（半径 0 の雲）を出して SetActorLink で乗せる（トロッコと同じ乗り）。
+/// アドオンから見える状態（isPassengerOfBlock・降りたときの位置）は今までと同じ
+pub fn start(sessions: &mut HashMap<ConnId, Session>, id: ConnId, mut seat: Seat) -> Vec<(ConnId, Vec<u8>)> {
     let mut out = vec![];
     let Some(s) = sessions.get_mut(&id) else { return out };
+    // 前の座席が残っていたら先に降ろす
+    let mut old = vec![];
+    if let Some(prev) = s.block_seat.take() {
+        s.body.riding = None;
+        old.push((s.runtime_id, prev.ent));
+    }
+    seat.ent = seat_ent(s.runtime_id);
     s.position = seat.eye();
     s.yaw = seat.rotation;
     s.head_yaw = seat.rotation;
     s.reset_fall();
-    let p = packet(s.runtime_id as i64, Some(&seat));
+    // 席の位置の差 = 目の高さ（トロッコなどの席と同じ RIDER_EYE）。台は目の RIDER_EYE 下
+    let off = [0.0, super::mobs::ride::RIDER_EYE, 0.0];
+    let eye = seat.eye();
+    let ent_pos = [eye[0], eye[1] - off[1], eye[2]];
+    s.body.riding = Some((seat.ent, off, None));
+    s.body.riding_rot = None;
+    let uid = s.runtime_id as i64;
+    let ps = vec![
+        super::mobs::cloud::hidden_add_packet(seat.ent, ent_pos),
+        crate::proto::packets::set_actor_link(seat.ent as i64, uid, 1, false, true),
+    ];
     s.block_seat = Some(seat);
     s.block_seat_left = false;
     let s = &sessions[&id];
-    tell(sessions, s, &p, &mut out);
+    for p in &ps {
+        tell(sessions, s, p, &mut out);
+    }
     out
 }
 
-/// 降ろす（位置はそのまま＝床に埋まった所に残る。BDS と同じ）
+/// 降ろす（位置はそのまま＝座っていた位置に残る）。見えない座席を消す
 pub fn stop(sessions: &mut HashMap<ConnId, Session>, id: ConnId) -> Vec<(ConnId, Vec<u8>)> {
     let mut out = vec![];
     let Some(s) = sessions.get_mut(&id) else { return out };
-    if s.block_seat.take().is_none() && !s.block_seat_left {
+    let seat = s.block_seat.take();
+    if seat.is_none() && !s.block_seat_left {
         return out;
     }
     s.block_seat_left = false;
-    let p = packet(s.runtime_id as i64, None);
+    let ent = seat.map(|x| x.ent).unwrap_or_else(|| seat_ent(s.runtime_id));
+    if s.body.riding.is_some_and(|r| r.0 == ent) {
+        s.body.riding = None;
+        s.body.riding_rot = None;
+    }
+    let ps = [
+        crate::proto::packets::set_actor_link(ent as i64, s.runtime_id as i64, 0, true, true),
+        crate::proto::packets::remove_actor(ent as i64),
+    ];
     let s = &sessions[&id];
-    tell(sessions, s, &p, &mut out);
+    for p in &ps {
+        tell(sessions, s, p, &mut out);
+    }
     out
 }
 
@@ -132,7 +171,9 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, _shared: &super::session::S
     }
 }
 
-/// あとから見えるようになった人へ（AddPlayer のあと）
+/// あとから見えるようになった人へ（AddPlayer のあと。乗るつながりは players.rs の riding_link_pk が送る）
 pub fn for_viewer(s: &Session) -> Option<Vec<u8>> {
-    s.block_seat.as_ref().map(|st| packet(s.runtime_id as i64, Some(st)))
+    let st = s.block_seat.as_ref()?;
+    let eye = st.eye();
+    Some(super::mobs::cloud::hidden_add_packet(st.ent, [eye[0], eye[1] - super::mobs::ride::RIDER_EYE, eye[2]]))
 }

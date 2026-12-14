@@ -59,6 +59,7 @@ pub mod session;
 pub mod skins_bridge;
 pub mod respawn;
 pub mod block_seat;
+pub mod block_seat_types;
 pub mod sleep;
 pub mod spear;
 pub mod structures;

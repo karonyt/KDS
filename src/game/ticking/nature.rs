@@ -725,6 +725,10 @@ pub fn start_fire(tk: &mut Tk, p: [i32; 3]) {
 
 /// 火の隣が変わった（dragonfly の Fire.NeighbourUpdateTick）。置かれたばかりなら予約する。
 pub fn fire_neighbour(tk: &mut Tk, p: [i32; 3], changed: [i32; 3], rid: u32) {
+    // 黒曜石の枠の中に火が置かれたらネザーゲートを開く（BDS 1.26.70.3: setblock fire でも開いた。ディスペンサー・火の玉・コマンド）
+    if changed == p && tk.info(rid).k == K::Fire && tk.get(p) == rid && super::use_item::light_portal(tk, p) {
+        return;
+    }
     let below_p = add(p, [0, -1, 0]);
     let below = tk.get(below_p);
     let soul = tk.info(rid).k == K::SoulFire;
@@ -757,6 +761,19 @@ pub fn fire_neighbour(tk: &mut Tk, p: [i32; 3], changed: [i32; 3], rid: u32) {
     if changed == p || upd != rid {
         let d = fire_delay(tk);
         tk.schedule(p, upd, d);
+    }
+}
+
+/// 溶岩の隣が変わった: 真上の空気に半分の確率で火をつける（BDS 1.26.70.3: 溶岩の上の空気に燃える隣があると、
+/// 隣の更新のたびに約 50% で火が出た。オブザーバーに接した溶岩が「tick ごとに引火しやすい」ピグリントラップの着火装置の正体。
+/// randomtickspeed 0 では更新の無い溶岩は 20 秒で 1 度も火を出さなかった）
+pub fn lava_neighbour(tk: &mut Tk, p: [i32; 3]) {
+    if !fire_tick_on(tk) || tk.rand(2) != 0 {
+        return;
+    }
+    let pos = add(p, [0, 1, 0]);
+    if tk.get(pos) == tk.air() && FACES.iter().any(|&f| flame(tk, add(pos, f)).is_some_and(|f| f[2] != 0)) {
+        start_fire(tk, pos);
     }
 }
 

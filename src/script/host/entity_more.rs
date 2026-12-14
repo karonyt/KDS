@@ -392,8 +392,12 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                 let c = player_conn(w, &id)?;
                 let (dim, pos) = (dim as i32, [x.floor() as i32, y.floor() as i32, z.floor() as i32]);
                 let rid = super::block::rid_at(w, dim, pos);
-                let net = rid.map(|r| super::view_rid(w.shared, r) as u64).unwrap_or(0);
-                let seat = crate::game::block_seat::Seat { dim, pos, offset: [ox as f32, oy as f32, oz as f32], rotation: rot as f32, limit: lim as f32, emote: emote as u8, rid, net, pack: pack_uuid };
+                // BlockType: BDS 1.26.70.3 はブロックごとの 64 ビットの値（名前の表。実測 12/14）。表に無ければ 0
+                let net: u64 = rid
+                    .and_then(|r| w.shared.blocks.by_hash(super::view_rid(w.shared, r)))
+                    .and_then(|b| crate::game::block_seat_types::lookup(&b.name))
+                    .unwrap_or(0);
+                let seat = crate::game::block_seat::Seat { dim, pos, offset: [ox as f32, oy as f32, oz as f32], rotation: rot as f32, limit: lim as f32, emote: emote as u8, rid, net, pack: pack_uuid, ent: 0 };
                 for (to, p) in crate::game::block_seat::start(w.sessions, c, seat) {
                     w.send(to, p);
                 }

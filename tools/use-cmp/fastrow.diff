@@ -1,0 +1,42 @@
+1610a1611,1651
+> 				// 「!fastrow <ホットバー> <1 入力で壊す数> <入力の間隔 tick> <個数> x y z dx dz」: 速い連続破壊（インスタマイン）。
+> 				// 1 入力に 数個ぶん [StartBreak, PredictDestroyBlock] を詰めて送り、(x,y,z) から (dx,dz) ずつ進む
+> 				if strings.HasPrefix(line, "!fastrow ") {
+> 					f := strings.Fields(line)
+> 					if len(f) >= 10 {
+> 						vv := make([]int, 0, 9)
+> 						for _, q := range f[1:10] {
+> 							n, _ := strconv.Atoi(q)
+> 							vv = append(vv, n)
+> 						}
+> 						smu.Lock()
+> 						eq := slotItems[byte(vv[0])]
+> 						smu.Unlock()
+> 						_ = conn.WritePacket(&packet.MobEquipment{EntityRuntimeID: gd.EntityRuntimeID, NewItem: eq, InventorySlot: byte(vv[0]), HotBarSlot: byte(vv[0]), WindowID: 0})
+> 						time.Sleep(200 * time.Millisecond)
+> 						per, gapT, cnt := vv[1], vv[2], vv[3]
+> 						for i := 0; i < cnt; i += per {
+> 							useTick++
+> 							pk := &packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+> 							pk.InputData.Set(packet.InputFlagPerformBlockActions)
+> 							acts := []protocol.PlayerBlockAction{}
+> 							for j := i; j < i+per && j < cnt; j++ {
+> 								bp := protocol.BlockPos{int32(vv[4] + j*vv[7]), int32(vv[5]), int32(vv[6] + j*vv[8])}
+> 								acts = append(acts, protocol.PlayerBlockAction{Action: protocol.PlayerActionStartBreak, BlockPos: bp, Face: 1}, protocol.PlayerBlockAction{Action: protocol.PlayerActionPredictDestroyBlock, BlockPos: bp, Face: 1})
+> 							}
+> 							pk.BlockActions = protocol.Option(acts)
+> 							_ = conn.WritePacket(pk)
+> 							for k := 0; k < gapT; k++ {
+> 								time.Sleep(50 * time.Millisecond)
+> 								useTick++
+> 								_ = conn.WritePacket(&packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)})
+> 							}
+> 							if gapT == 0 {
+> 								time.Sleep(50 * time.Millisecond)
+> 							}
+> 						}
+> 						fmt.Printf("[%s] > %s\n", name, line)
+> 					}
+> 					time.Sleep(time.Duration(gap) * time.Millisecond)
+> 					continue
+> 				}

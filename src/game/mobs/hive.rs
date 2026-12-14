@@ -83,7 +83,7 @@ pub fn enter(m: &mut Mobs, shared: &Shared, rid: u64, h: P, stay: i64, out: &mut
         return false;
     }
     let tags = shared.ws.entity_tags.lock().unwrap().get(&rid).cloned().unwrap_or_default();
-    let mut save = super::mob_nbt(mb, &tags, Some(shared), &HashMap::new());
+    let mut save = super::mob_nbt(mb, &tags, Some(shared), &HashMap::new(), &[]);
     let mut props = save.compound("properties").cloned().unwrap_or_default();
     props.insert("minecraft:has_nectar", Value::Byte(mb.ai.x.flag as i8));
     save.insert("properties", Value::Compound(props));

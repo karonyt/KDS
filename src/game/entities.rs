@@ -119,7 +119,7 @@ impl Entities {
     }
 
     /// 次元を変えた人へ: 前の次元の物を消し、新しい次元の物を見せる（モブは mobs の見える範囲の処理が入れ替える）。
-    pub fn dim_changed(&self, shared: &Shared, id: ConnId, old: i32, new: i32, out: &mut Outbox) {
+    pub fn dim_changed(&mut self, shared: &Shared, id: ConnId, old: i32, new: i32, out: &mut Outbox) {
         for e in self.items.values().filter(|e| e.dim == old) {
             out.push(id, pk::remove_actor(e.rid as i64));
         }

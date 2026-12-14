@@ -79,6 +79,18 @@ pub static TABLES: &[(&str, &str)] = &[
     ("loot_tables/pots/trial_chambers/corridor.json", include_str!("../../data/vanilla/1.26.66/bp/loot_tables/pots/trial_chambers/corridor.json")),
 ];
 
+/// 宝の地図（defs.rs が行き先の印 karo_map_dest を付けた白紙の地図）を、行き先を探した地図に替える（箱・/loot の両方）。
+/// 替えられなければ印を外して白紙の地図のまま
+pub fn resolve_maps(shared: &Shared, got: &mut [Stack], dim: i32, p: [f32; 3]) {
+    for s in got.iter_mut() {
+        let Some(dest) = s.nbt.as_ref().and_then(|n| n.str("karo_map_dest")).map(String::from) else { continue };
+        match crate::game::maps::explorer_map(shared, dim, p, &dest) {
+            Some(m) => *s = m,
+            None => s.nbt = None,
+        }
+    }
+}
+
 /// 表を振って、空いている場所に散らす（LootTable.fill）
 pub fn fill(shared: &Shared, path: &str, seed: i64, items: &mut [Option<Stack>], p: [i32; 3]) {
     let mut rng = Rng::seeded(seed as u64 ^ 0x9e37_79b9_7f4a_7c15);
@@ -88,13 +100,7 @@ pub fn fill(shared: &Shared, path: &str, seed: i64, items: &mut [Option<Stack>],
     let tags = crate::game::mobs::spawn::biome_tags_at(shared, p);
     let mut got = crate::game::mobs::tables().roll_at(&path, &ctx, &shared.tables, &mut rng, tags);
     // 宝の地図（defs.rs が行き先の印を付けた白紙の地図）を、行き先を探した地図に替える。箱は地上にあるとする
-    for s in got.iter_mut() {
-        let Some(dest) = s.nbt.as_ref().and_then(|n| n.str("karo_map_dest")).map(String::from) else { continue };
-        match crate::game::maps::explorer_map(shared, 0, [p[0] as f32, p[1] as f32, p[2] as f32], &dest) {
-            Some(m) => *s = m,
-            None => s.nbt = None,
-        }
-    }
+    resolve_maps(shared, &mut got, 0, [p[0] as f32, p[1] as f32, p[2] as f32]);
     // 空いている場所（混ぜる）
     let mut slots: Vec<usize> = (0..items.len()).filter(|&i| items[i].as_ref().is_none_or(|s| s.is_empty())).collect();
     shuffle(&mut slots, &mut rng);

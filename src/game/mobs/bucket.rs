@@ -71,7 +71,7 @@ pub fn catch(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, share
     let Some(item) = bucket_of(&d.id) else { return false };
     let Some(info) = shared.tables.by_name(&format!("minecraft:{item}")) else { return false };
     let tags = shared.ws.entity_tags.lock().unwrap().get(&target).cloned().unwrap_or_default();
-    let mut c = super::mob_nbt(m, &tags, Some(shared), &HashMap::new());
+    let mut c = super::mob_nbt(m, &tags, Some(shared), &HashMap::new(), &[]);
     display(&mut c, &d.id, m.variant, m.mark, m.color, m.color2, m.is_baby());
     let at = [m.pos[0].floor(), m.pos[1].floor(), m.pos[2].floor()];
     let snd = mob_sound("bucket.fill.fish", at, "");

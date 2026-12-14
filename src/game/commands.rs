@@ -1561,10 +1561,70 @@ fn xp(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     }
 }
 
+/// /locate structure の名前 → (返事の名前, 探す構造物)。BDS は 2 通りの名前を受ける（確かめた 1.26.70.3）:
+/// 昔の名前（pillageroutpost など。minecraft: を付けると断られる）と、登録名（pillager_outpost など。minecraft: は付けても付けなくてもよい）。
+/// 大文字は断られる。地上にあるものだけ（ネザー・エンドの構造物は今は無い）
+fn locate_structure_group(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let (prefixed, bare) = match name.strip_prefix("minecraft:") {
+        Some(b) => (true, b),
+        None => (false, name),
+    };
+    // 昔の名前
+    let legacy = match bare {
+        "pillageroutpost" => Some("pillager_outpost"),
+        "ancientcity" => Some("ancient_city"),
+        "buriedtreasure" => Some("buried_treasure"),
+        "ruinedportal" => Some("ruined_portal"),
+        _ => None,
+    };
+    if legacy.is_some() && prefixed {
+        return None;
+    }
+    let canon = legacy.unwrap_or(bare);
+    Some(match canon {
+        "village" => ("village", &["minecraft:village_plains", "minecraft:village_desert", "minecraft:village_savanna", "minecraft:village_snowy", "minecraft:village_taiga"][..]),
+        "pillager_outpost" => ("pillager_outpost", &["minecraft:pillager_outpost"][..]),
+        "mansion" => ("mansion", &["minecraft:mansion"][..]),
+        "monument" => ("monument", &["minecraft:monument"][..]),
+        "stronghold" => ("stronghold", &["minecraft:stronghold"][..]),
+        "ancient_city" => ("ancient_city", &["minecraft:ancient_city"][..]),
+        "buried_treasure" => ("buried_treasure", &["minecraft:buried_treasure"][..]),
+        "mineshaft" => ("mineshaft", &["minecraft:mineshaft", "minecraft:mineshaft_mesa"][..]),
+        "ruined_portal" => ("ruined_portal", &["minecraft:ruined_portal", "minecraft:ruined_portal_desert", "minecraft:ruined_portal_jungle", "minecraft:ruined_portal_swamp", "minecraft:ruined_portal_mountain", "minecraft:ruined_portal_ocean"][..]),
+        "shipwreck" => ("shipwreck", &["minecraft:shipwreck", "minecraft:shipwreck_beached"][..]),
+        "ruins" => ("ruins", &["minecraft:ocean_ruin_cold", "minecraft:ocean_ruin_warm"][..]),
+        "temple" => ("temple", &["minecraft:desert_pyramid", "minecraft:jungle_pyramid", "minecraft:igloo", "minecraft:swamp_hut"][..]),
+        "trail_ruins" => ("trail_ruins", &["minecraft:trail_ruins"][..]),
+        "trial_chambers" => ("trial_chambers", &["minecraft:trial_chambers"][..]),
+        _ => return None,
+    })
+}
+
 fn locate(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
-    // 構造物はまだ分からない。バイオームは保存してあるチャンクの中だけを探す（mobs/spawn.rs の locate_biome）
+    // バイオームは保存してあるチャンクの中と生成の仕組みから探す（mobs/spawn.rs の locate_biome）。構造物は生成の仕組みから探す
     match a.next().as_deref() {
-        Some("structure") => o.err("commands.locate.structure.fail.nostructurefound", vec![]),
+        Some("structure") => {
+            let Some(name) = a.next() else { return syntax(a, o) };
+            let from = [ctx.pos[0].floor() as i32, ctx.pos[2].floor() as i32];
+            let found = locate_structure_group(&name).and_then(|(canon, keys)| {
+                // 見つかる所は近い（村で 2〜3 輪）。見つからない種類（バイオームが合わない）だけ全部の輪を探して遅いので 12 輪まで
+                crate::worldgen::server::locate_structure(ctx.dim, keys, from[0], from[1], 12, std::time::Duration::from_millis(std::env::var("KARO_LOCATE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10000))).map(|r| (canon, r))
+            });
+            match found {
+                Some((canon, (p, c, bb))) => {
+                    // BDS の返事: 始まりのチャンクの真ん中（+8）。坑道は角・要塞は部屋・ジグソー（跡地・試練の間）は始まりの箱の位置
+                    let (x, z) = match canon {
+                        "stronghold" => (p[0], p[2]),
+                        "mineshaft" => (c.0 * 16, c.1 * 16),
+                        "trail_ruins" | "trial_chambers" => (bb[0], bb[1]),
+                        _ => (c.0 * 16 + 8, c.1 * 16 + 8),
+                    };
+                    let d = (((x - from[0]) as f64).powi(2) + ((z - from[1]) as f64).powi(2)).sqrt().floor() as i64;
+                    o.ok("commands.locate.structure.success", sv![format!("minecraft:{canon}"), x, z, d]);
+                }
+                None => o.err("commands.locate.structure.fail.nostructurefound", vec![]),
+            }
+        }
         Some("biome") => {
             let name = a.next().unwrap_or_default();
             let from = [ctx.pos[0].floor() as i32, ctx.pos[2].floor() as i32];

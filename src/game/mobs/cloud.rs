@@ -191,3 +191,9 @@ pub(super) fn tick(m: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, out: &
         }
     }
 }
+
+/// 何も描かず・当たらない見えない台（ブロックに乗る座席。block_seat.rs）。半径 0 の雲を AddActor で出す
+pub fn hidden_add_packet(rid: u64, pos: [f32; 3]) -> Vec<u8> {
+    let c = Cloud { rid, pos, meta: 0, radius: 0.0, age: 0, duration: 0, reapply: 0, targets: HashMap::new(), viewers: HashSet::new(), sent_radius: 0.0, dim: 0, on_use: 0.0, particle: None, owner: None };
+    add_packet(&c)
+}

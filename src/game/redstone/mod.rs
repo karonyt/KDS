@@ -564,7 +564,7 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                     }
                 }
             }
-            Fx::Shove(from, dir, prog, head) => shove(sessions, out, ents, &from, dir, prog, head),
+            Fx::Shove(from, dir, prog, head) => shove(c, shared, sessions, out, ents, &from, dir, prog, head),
             Fx::Attach(p) => super::blocks::piston_attach(shared, p),
             Fx::Tnt(p) => {
                 // 火のついた TNT（動き・爆発は mobs/tnt.rs）。ブロックはエンジンが消してある
@@ -719,7 +719,7 @@ pub fn stats() -> engine::Stats {
 /// - 人: BDS は本人へ自分の MoveActorAbsolute を送る（位置だけ。クライアントは自分でも押されて動く）。
 ///   本人がそこへ動かないときは CorrectPlayerMovePrediction で直す（karo は動きの検査が MovePlayer で直す）。
 /// - 縮むとき、頭の前にいたものは戻らない（粘着ピストンでも）。引かれるブロックの先にいるものは押す。
-fn shove(sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut Entities, from: &[P], dir: u8, prog: f32, head_last: bool) {
+fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut Entities, from: &[P], dir: u8, prog: f32, head_last: bool) {
     let o = kind::side([0, 0, 0], dir);
     let ax = (0..3).find(|&i| o[i] != 0).unwrap_or(1);
     let sg = o[ax] as f32;
@@ -773,6 +773,40 @@ fn shove(sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut E
         let hi = [a.pos[0] + w, a.pos[1] + h, a.pos[2] + w];
         if let Some((dv, by_head)) = push_by(lo, hi) {
             a.pos[ax] += dv;
+            // 押した先がブロックなら、その手前で止まる（BDS 1.26.70.3: 先に石があると石の面にそろう・床へ押すと床の上。前は中へめり込んだ）
+            let (hw, h) = super::mobs::arrows::body_box(a);
+            let (mut blo, mut bhi) = ([a.pos[0] - hw, a.pos[1], a.pos[2] - hw], [a.pos[0] + hw, a.pos[1] + h, a.pos[2] + hw]);
+            let mut shift = 0.0f32;
+            for x in blo[0].floor() as i32..=bhi[0].floor() as i32 {
+                for y in blo[1].floor() as i32..=bhi[1].floor() as i32 {
+                    for z in blo[2].floor() as i32..=bhi[2].floor() as i32 {
+                        let rid = c.get([x, y, z]);
+                        if rid == shared.air {
+                            continue;
+                        }
+                        let cell = [x, y, z];
+                        let full = [[0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0]];
+                        let boxes: &[[f32; 6]] = shared.tables.blocks.get(&rid).map(|b| &b.boxes[..]).unwrap_or(&full);
+                        for bx in boxes {
+                            let (l, u) = ([0, 1, 2].map(|i| cell[i] as f32 + bx[i]), [0, 1, 2].map(|i| cell[i] as f32 + bx[i + 3]));
+                            if !(0..3).all(|i| blo[i] < u[i] - 1e-4 && bhi[i] > l[i] + 1e-4) {
+                                continue;
+                            }
+                            // 押す向きの先にあるブロックだけ（体の後ろの端より前から始まる箱）
+                            if sg > 0.0 && l[ax] >= blo[ax] - 1e-3 {
+                                shift = shift.min(l[ax] - bhi[ax]);
+                            } else if sg < 0.0 && u[ax] <= bhi[ax] + 1e-3 {
+                                shift = shift.max(u[ax] - blo[ax]);
+                            }
+                        }
+                    }
+                }
+            }
+            if shift != 0.0 {
+                a.pos[ax] += shift;
+                blo[ax] += shift;
+                bhi[ax] += shift;
+            }
             // 横（と下）へ頭に押された物は刺さったまま（BDS 1.26.70.3: 床のトライデント・矢は頭の先へ滑るだけで、頭が縮むときに刺さり直す音）。
             // 上へ押された物・動くブロックに押された物（刺さっていたブロックごと動いた）は外れて落ちる
             super::mobs::arrows::pushed(a, out, by_head && !(ax == 1 && sg > 0.0));
@@ -801,6 +835,7 @@ fn shove(sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut E
         if let Some(dv) = push(lo, hi) {
             s.position[ax] += dv;
             let p = s.position;
+            s.shoved = Some((ax, sg, p[ax], s.tick));
             s.queue(crate::proto::packets_cmd::move_actor_absolute(s.runtime_id, p, 1));
             s.push_moved();
         }

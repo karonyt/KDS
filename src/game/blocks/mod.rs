@@ -460,9 +460,7 @@ fn use_on<'s>(
     let clicked = c.get(pos);
     let other = side(pos, face);
     if c.is_air(clicked) || !may_interact(me, pos) {
-        if std::env::var_os("KARO_DEBUG").is_some() {
-            eprintln!("使えない: {} {:?} air={} pos={:?}", me.identity.display_name, pos, c.is_air(clicked), me.position);
-        }
+        eprintln!("使えない: {} {:?} air={} 距離2乗={:.1} 許可={:?} ゲームモード={} 位置={:?}", me.identity.display_name, pos, c.is_air(clicked), (0..3).map(|i| (pos[i] as f32 + 0.5 - me.position[i]).powi(2)).sum::<f32>(), me.permission, me.game_mode, me.position);
         mark_unused();
         revert(c, out, id, &revert_use_cells(pos, face));
         resend_slot(sessions, shared, out, id, slot);
@@ -1619,7 +1617,15 @@ fn broken_inner(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, p: [i3
         let tool = by.and_then(|id| sessions.get(&id)).and_then(|me| me.inv.held()).map(|h| shared.tables.name(h.id).to_string()).is_some_and(|n| {
             ["_sword", "_axe", "_pickaxe", "_shovel", "_hoe"].iter().any(|t| n.ends_with(t)) || matches!(n.as_str(), "minecraft:trident" | "minecraft:mace")
         });
-        if tool {
+        let silk = BREAKER.with(|b| b.get()).is_some_and(|(_, s)| s);
+        if tool && silk {
+            // シルクタッチなら割れずに壺ごと落ちる（BDS 1.26.70.3: ツルハシ＋シルクタッチ → decorated_pot 1）
+            if !drops.iter().any(|d| shared.tables.name(d.id) == "minecraft:decorated_pot") {
+                if let Some(info) = shared.tables.by_name("minecraft:decorated_pot") {
+                    drops.push(Stack { id: info.id, meta: 0, count: 1, block_rid: shared.tables.item_block("minecraft:decorated_pot", 0), nbt: None, stack_id: 0 });
+                }
+            }
+        } else if tool {
             let sherds: Vec<String> = match c.w.block_entity(p, &shared.blocks, shared.fallback_block).as_ref().and_then(|be| be.get("sherds")) {
                 Some(Value::List(_, l)) => l.iter().map(|v| if let Value::String(n) = v { n.clone() } else { String::new() }).collect(),
                 _ => vec![],

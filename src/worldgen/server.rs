@@ -51,6 +51,23 @@ pub fn locate_map(dim: i32, structure: &str, x: i32, z: i32, radius: i32, skip: 
     shared.ow.structures.locate_map(&shared.ow.dim, structure, x, z, radius, skip)
 }
 
+/// /locate structure: keys のどれかの構造物のうち、(x, z) にいちばん近いもの。
+/// 戻り値は (位置, 始まりのチャンク, 始まりの箱 [x0, z0, x1, z1])。要塞は輪の位置から（位置はポータルの部屋）
+pub fn locate_structure(dim: i32, keys: &[&str], x: i32, z: i32, radius: i32, budget: std::time::Duration) -> Option<([i32; 3], (i32, i32), [i32; 4])> {
+    let Some(Server::Vanilla { shared, .. }) = get_dim(dim) else { return None };
+    let st = &shared.ow.structures;
+    if keys.len() == 1 && keys[0] == "minecraft:stronghold" {
+        let d = |p: &[i32; 3]| ((p[0] - x) as f64).powi(2) + ((p[2] - z) as f64).powi(2);
+        let (p, c) = st.strongholds(&shared.ow.dim).into_iter().min_by(|a, b| d(&a.0).total_cmp(&d(&b.0)))?;
+        return Some((p, c, [p[0], p[2], p[0], p[2]]));
+    }
+    let ids = st.struct_ids(keys);
+    if ids.is_empty() {
+        return None;
+    }
+    st.locate_any(&shared.ow.dim, &ids, x, z, radius, &|_, _| false, Some(std::time::Instant::now() + budget)).map(|(p, c, s)| (p, c, [s.bb.x0, s.bb.z0, s.bb.x1, s.bb.z1]))
+}
+
 /// /locate biome: 生成の仕組み（気候の雑音）から探す。まだ作っていない所・洞窟のバイオームも見つかる（BDS と同じ）。
 /// want は統合版のバイオーム番号。(x, z) から四角の輪で外へ step ブロックおき、radius ブロックまで。
 pub fn locate_biome(dim: i32, want: u32, x: i32, z: i32, radius: i32, step: i32) -> Option<[i32; 3]> {

@@ -1381,7 +1381,8 @@ pub fn modern_name(t: &Tables, mut name: String, mut meta: u32) -> (String, u32)
         "totem" => Some("totem_of_undying".into()),
         "chain" => Some("iron_chain".into()),
         // 宝の地図（exploration_map の印が付く。白紙の地図に行き先を書いて返す）
-        "map" => Some("empty_map".into()),
+        // 地図の名前だけの項目（行き先なし）は BDS 1.26.70.3 では描いた地図（tag は map_uuid だけ・meta 0。12/14 /loot で撮った）。行き先つきは上の map_to で白紙の地図の印に替える
+        "map" => Some("filled_map".into()),
         "emptyMap" => Some("empty_map".into()),
         "turtle_shell_piece" => Some("turtle_scute".into()),
         // バケツは値で中身が決まっていた（取引の表の bucket:10 = 溶岩・bucket:5 = フグ入り など）

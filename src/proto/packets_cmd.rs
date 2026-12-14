@@ -236,6 +236,15 @@ pub fn unlocked_recipes(ty: u32, recipes: &[String]) -> Vec<u8> {
     })
 }
 
+/// CorrectPlayerMovePrediction（クライアントの位置をサーバーの位置へ直す。ピストンに押されたとき BDS が入力ごとに送る）。
+pub fn correct_player_move(pos: [f32; 3], delta: [f32; 3], pitch: f32, yaw: f32, on_ground: bool, tick: u64) -> Vec<u8> {
+    packet(161, |w| {
+        w.u8(0).vec3(pos).vec3(delta).f32(pitch).f32(yaw);
+        w.bool(false); // vehicle angular velocity なし
+        w.bool(on_ground).varu64(tick);
+    })
+}
+
 /// MoveActorAbsolute（落ちている物などを動かす。flags 1 = 地面、2 = teleport）。
 pub fn move_actor_absolute(rid: u64, pos: [f32; 3], flags: u8) -> Vec<u8> {
     packet(18, |w| {
