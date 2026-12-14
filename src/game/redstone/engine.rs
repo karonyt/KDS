@@ -86,7 +86,8 @@ pub enum Fx {
     Support(Vec<P>),
     /// ピストンで動くブロック（元の位置）・向き・進み（0.5 / 1.0）。その先にいるエンティティ（モブ・落ちている物・人）を押し出す。
     /// BDS 1.26.70.3 で測った: 動き始めの tick に 0.5・次の tick に 1.0 のところまで、体の箱の端をブロックの前の面にそろえる
-    Shove(Vec<P>, u8, f32),
+    /// 押す: 動くブロックの位置・向き・進み・最後の 1 つがピストンの頭か（頭に押された刺さった矢は横なら刺さったまま）
+    Shove(Vec<P>, u8, f32, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +110,8 @@ enum Task {
     Plate(P),
     /// 火のついた TNT
     Tnt(P),
+    /// 的ブロックの信号を切る
+    TargetOff(P),
 }
 
 /// ピストンの動き
@@ -173,6 +176,8 @@ pub struct Engine {
     plate_counts: HashMap<P, (u32, u32)>,
     /// 日照センサー
     pub daylight: HashSet<P>,
+    /// 当たった的ブロック（位置 → (強さ, 切れる tick)）
+    target_on: HashMap<P, (u8, u64)>,
     /// 1 tick の仕事
     work: usize,
     /// 上限を超えた（位置, 数）。外でログに出す
@@ -241,7 +246,8 @@ impl Engine {
         match k {
             K::RsBlock => 15,
             K::Lever { on: true, .. } | K::Button { on: true, .. } | K::Hook { on: true, .. } | K::Lectern { on: true } => 15,
-            K::PressurePlate { power, .. } | K::Daylight { power, .. } | K::Target { power } => power,
+            K::PressurePlate { power, .. } | K::Daylight { power, .. } => power,
+            K::Target { .. } => self.target_on.get(&q).map_or(0, |x| x.0),
             K::Sculk => crate::game::mobs::sculk::power_at(q),
             K::Torch { lit: true, att } if f != att => 15,
             K::Repeater { on: true, inp, .. } if f == opp(inp) => 15,
@@ -299,6 +305,16 @@ impl Engine {
         m
     }
 
+    /// 伝導体 x が持っている信号（強い信号・線からの弱い信号の大きい方）
+    fn held(&mut self, t: &Table, w: &mut dyn World, x: P) -> u8 {
+        let s = self.strong_into(t, w, x);
+        if s >= 15 {
+            s
+        } else {
+            s.max(self.weak_into(t, w, x))
+        }
+    }
+
     /// 位置 x に来ている信号（ScriptAPI の onRedstoneUpdate。src/script/host/blockcomp.rs）
     pub fn input_power(&mut self, t: &Table, w: &mut dyn World, x: P) -> u8 {
         self.power_at(t, w, x, None)
@@ -324,16 +340,17 @@ impl Engine {
                         0
                     }
                 }
-                _ if k.is_source() || k.is_capacitor() => self.out_toward(q, k, opp(f)),
-                _ if jukebox_on(t, r, q) => 15,
-                _ if t.conductor(r) => {
-                    let s = self.strong_into(t, w, q);
-                    if s >= 15 {
-                        s
+                // 的ブロックは信号の源で、伝導体でもある（BDS 1.26.70.3: 線・下のたいまつで付けたたいまつが消える）
+                _ if k.is_source() || k.is_capacitor() => {
+                    let o = self.out_toward(q, k, opp(f));
+                    if o < 15 && t.conductor(r) {
+                        o.max(self.held(t, w, q))
                     } else {
-                        s.max(self.weak_into(t, w, q))
+                        o
                     }
                 }
+                _ if jukebox_on(t, r, q) => 15,
+                _ if t.conductor(r) => self.held(t, w, q),
                 _ => 0,
             };
             m = m.max(v);
@@ -353,7 +370,14 @@ impl Engine {
             let k = t.kind(r);
             let v = match k {
                 K::Wire { .. } => 0,
-                _ if k.is_source() || k.is_capacitor() => self.out_toward(q, k, opp(f)),
+                _ if k.is_source() || k.is_capacitor() => {
+                    let o = self.out_toward(q, k, opp(f));
+                    if o < 15 && t.conductor(r) {
+                        o.max(self.strong_into(t, w, q))
+                    } else {
+                        o
+                    }
+                }
                 _ if jukebox_on(t, r, q) => 15,
                 _ if t.conductor(r) => self.strong_into(t, w, q),
                 _ => 0,
@@ -586,7 +610,27 @@ impl Engine {
             }
             Task::Plate(p) => self.plate_check(t, w, p),
             Task::Tnt(p) => w.fx(Fx::Explode(p)),
+            Task::TargetOff(p) => {
+                if self.target_on.get(&p).is_some_and(|x| x.1 <= now) {
+                    self.target_on.remove(&p);
+                    self.touch(now, p);
+                }
+            }
         }
+    }
+
+    /// 飛び道具が的ブロックに当たった: 強さ power を ticks の間出す（当たっている間に次が当たれば上書き）
+    pub fn target_hit(&mut self, t: &Table, w: &mut dyn World, p: P, power: u8, ticks: u64, now: u64) {
+        self.now = self.now.max(now);
+        if !matches!(t.kind(w.get(p)), K::Target { .. }) || power == 0 {
+            return;
+        }
+        let until = self.now + ticks;
+        let old = self.target_on.insert(p, (power, until));
+        if old.map(|x| x.0) != Some(power) {
+            self.touch(self.now, p);
+        }
+        self.task(until, Task::TargetOff(p));
     }
 
     fn shape_around(&mut self, t: &Table, w: &mut dyn World, p: P) {
@@ -952,12 +996,16 @@ impl Engine {
         let k = t.kind(r);
         match k {
             K::Wire { power } => power,
-            _ if k.is_source() || k.is_capacitor() => self.out_toward(q, k, opp(inp)),
-            _ if jukebox_on(t, r, q) => 15,
-            _ if t.conductor(r) => {
-                let s = self.strong_into(t, w, q);
-                s.max(self.weak_into(t, w, q))
+            _ if k.is_source() || k.is_capacitor() => {
+                let o = self.out_toward(q, k, opp(inp));
+                if o < 15 && t.conductor(r) {
+                    o.max(self.held(t, w, q))
+                } else {
+                    o
+                }
             }
+            _ if jukebox_on(t, r, q) => 15,
+            _ if t.conductor(r) => self.held(t, w, q),
             _ => 0,
         }
     }
@@ -1273,7 +1321,7 @@ impl Engine {
                 let rq = self.rget(w, q);
                 let kq = t.kind(rq);
                 let powered = if kq.is_source() || kq.is_capacitor() {
-                    self.out_toward(q, kq, opp(att)) > 0
+                    self.out_toward(q, kq, opp(att)) > 0 || (t.conductor(rq) && (self.strong_into(t, w, q) > 0 || self.weak_into(t, w, q) > 0))
                 } else if jukebox_on(t, rq, q) {
                     true
                 } else if t.conductor(rq) {

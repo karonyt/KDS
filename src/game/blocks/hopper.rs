@@ -182,7 +182,11 @@ impl<'a> Acc<'a> {
         // 記録の id が違う（作り直す前の古い記録など）ときもブロックの名前を正とする
         let id = self.be(p).and_then(|b| b.str("id")).and_then(static_id).filter(|x| *x == id).unwrap_or(id);
         let parts = match (id, self.chest_pair(p, rid)) {
-            ("Chest", Some(q)) => super::chest_order(self.c, p, q, rid),
+            ("Chest", Some(q)) => {
+                // 並びは開いている途中の書き換えも含めた記録で決める（super::chest_order_by）
+                let (ba, bb) = (self.be(p).cloned(), self.be(q).cloned());
+                super::chest_order_by(&self.c.shared.blocks, p, q, rid, ba.as_ref(), bb.as_ref())
+            }
             _ => vec![p],
         };
         let t = &self.c.shared.tables;
@@ -285,9 +289,14 @@ pub fn insert_slots(cont: &Cont, from: u8, st: &Stack, t: &Tables) -> Vec<usize>
 }
 
 /// そこから取ってよい場所（下の面から）
-pub fn extract_slots(cont: &Cont) -> Vec<usize> {
+pub fn extract_slots(cont: &Cont, t: &Tables) -> Vec<usize> {
     match cont.id {
-        id if entity::is_smelter(id) => vec![2],
+        // かまど類: 燃料の枠の空バケツ（溶岩バケツを燃やした残り）も取る。BDS 1.26.70.3 で測った決まり:
+        // 取るのは空バケツだけ（水バケツ・石炭・溶岩バケツは取らない）・燃料の枠が先、できた物があとの順
+        id if entity::is_smelter(id) => {
+            let bucket = cont.items.get(1).and_then(|x| x.as_ref()).is_some_and(|x| !x.is_empty() && t.name(x.id) == "minecraft:bucket");
+            if bucket { vec![1, 2] } else { vec![2] }
+        }
         "BrewingStand" => vec![1, 2, 3],
         _ => (0..cont.items.len()).collect(),
     }
@@ -581,7 +590,13 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
             continue;
         }
         let b = [e.pos[0].floor() as i32, e.pos[1].floor() as i32, e.pos[2].floor() as i32];
-        for q in [[b[0], b[1] - 1, b[2]], b] {
+        // 背の低いブロック（泥 14/16・ソウルサンド）の上に乗った物は真ん中が 2 つ上のマスになる。底（真ん中 − 0.125）の下のマスも見る
+        let bot = (e.pos[1] - crate::game::entities::ITEM_HALF).floor() as i32 - 1;
+        let qs = [[b[0], b[1] - 1, b[2]], b, [b[0], bot, b[2]]];
+        for (i, q) in qs.into_iter().enumerate() {
+            if qs[..i].contains(&q) {
+                continue;
+            }
             if g.st.contains_key(&q) {
                 items_at.entry(q).or_default().push(e.rid);
                 g.poke(q, now);
@@ -725,7 +740,7 @@ fn run<'a>(acc: &mut Acc<'a>, bwo: &mut Option<std::sync::MutexGuard<'a, BlockWo
     };
     let Some(mut me) = acc.open(bwo.as_mut().unwrap(), p) else { return Run::Idle };
     // karo の hopperItemMove（担当 B。src/script/kevents_cont.rs）: 購読があって範囲の中のときだけ。止めたらその動きをしない
-    let kh = kc::hop_at(p, rid);
+    let kh = kc::hop_at(s, p, rid, Some(c.get(side(p, facing))));
     let mut moved = false;
     // 1) 前へ渡す
     if !me.is_empty() {
@@ -836,7 +851,7 @@ fn run<'a>(acc: &mut Acc<'a>, bwo: &mut Option<std::sync::MutexGuard<'a, BlockWo
     let u = side(p, 1);
     let ur = c.get(u);
     if let Some(mut src) = acc.open(bwo.as_mut().unwrap(), u) {
-        for i in extract_slots(&src) {
+        for i in extract_slots(&src, t) {
             let Some(st) = src.items.get(i).cloned().flatten().filter(|x| !x.is_empty()) else { continue };
             let back = kh.as_ref().map(|_| me.items.clone());
             if insert_one(&mut me.items, &all, &st, t) {
@@ -918,13 +933,17 @@ fn run<'a>(acc: &mut Acc<'a>, bwo: &mut Option<std::sync::MutexGuard<'a, BlockWo
                 }
             }
         }
-    } else if !(0..6).all(|f| c.solid_rid(ur, f)) {
-        // 上の 1 ブロックに落ちている物を吸う（上が詰まったブロックなら吸わない）
+    } else if !{
+        let bx = s.tables.boxes(ur, s.air);
+        bx.len() == 1 && bx[0] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    } {
+        // 上の 1 ブロックに落ちている物を吸う（上が丸ごとの箱のブロックなら吸わない。泥・ソウルサンドなど背の低いブロックの上の物は吸う:
+        // Java の吸う範囲＝上の 1 マス＋漏斗。前は「6 面とも支えになる」で止めていて、泥越しのホッパーが動かなかった 12/14）
         if let Some(list) = cx.items_at.get(&p) {
             for &erid in list {
                 let Some(e) = cx.ents.items.get_mut(&erid) else { continue };
                 let (x, y, z) = (e.pos[0] - p[0] as f32, e.pos[1] - p[1] as f32, e.pos[2] - p[2] as f32);
-                if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&z) || !(0.5..2.0).contains(&y) || e.stack.is_empty() {
+                if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&z) || !(y - 0.125 < 2.0 && y + 0.125 > 0.6875) || e.stack.is_empty() {
                     continue;
                 }
                 let back = kh.as_ref().map(|_| me.items.clone());

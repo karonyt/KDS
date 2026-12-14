@@ -3,7 +3,7 @@
 //! 鳴らす: 触る（blocks/mod.rs の use_on）・レッドストーンの信号（redstone の Fx::Bell）。
 //! - その場で音（bell.hit）と、ブロックエンティティ Bell（Ringing・Direction・Ticks）を送る（クライアントが揺らす）。
 //! - 鳴った鐘は RUNG にためて、モブの tick（tick）で 1 回だけ見る（毎 tick 何かを探すのは、鳴った直後の鐘だけ）。
-//! - 村人: 32 ブロック以内の村人は家（ベッド）へ逃げ込み、30 秒そこにいる（BDS の villager_v2 の behavior.hide: duration 30・poi_type bed。
+//! - 村人: 32 ブロック以内の村人は起きて（眠っていれば）家（ベッド）へ逃げ込み、30 秒そこにいる（BDS の villager_v2 の behavior.hide: duration 30・poi_type bed。
 //!   範囲は Java の BellBlockEntity と同じ 32）。家が無ければ近くの空いたベッドへ。
 //! - 襲撃者（イリジャー・ウィッチ・ラヴェジャー・襲撃の番号つき）: 鳴らしたときに 48 ブロック以内にいれば、40 tick 後に
 //!   48 ブロック以内の襲撃者を 60 tick 光らせる（Java と同じ数）。統合版には発光の効果・フラグが無い（gophertunnel v1.63 の
@@ -132,6 +132,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
                     v.hide_until = x.age + HIDE_TICKS;
                     hid += 1;
                 }
+                // 眠っている村人は起きる（BDS 1.26.70.3: 夜に鳴らすと 32 以内の 4 体ともすぐ起き、ベッドの脇に立って寝直さない。
+                // 前は起こさず、鐘を鳴らしても眠ったままだった。12/14 運営の報告）。そのあと隠れる間はベッドの所にいる
+                super::vlife::wake(x);
                 // 行動パックのモブの behavior.hide（custom_ai/extra.rs）
                 if let Some(st) = x.bpx.as_mut() {
                     st.alarm_at = x.age.max(1);

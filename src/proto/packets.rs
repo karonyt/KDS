@@ -461,8 +461,37 @@ pub struct Skin {
     pub premium: bool,
     /// 肌の色（ARGB。persona のとき）。0 = 送らない（今までどおり 0）
     pub skin_colour: u32,
-    /// persona の部品（gametest の SimulatedPlayer.setSkin。プレイヤーから届いた分は読み捨てている）
+    /// persona の部品（gametest の SimulatedPlayer.setSkin・ログインの client data・PlayerSkin。BDS と同じくそのまま配る）
     pub persona_pieces: Vec<PersonaPiece>,
+    /// persona の部品の色（種類は送るときの名前 "hair" など・色 4 つは ARGB）
+    pub piece_tints: Vec<PieceTint>,
+    /// override appearance を false で送る（着せ替えでクライアントが false を送ってきたとき。BDS は届いた値をそのまま配る）
+    pub override_off: bool,
+}
+
+/// protocol/skin.go PersonaPieceTintColour
+#[derive(Default, Clone)]
+pub struct PieceTint {
+    pub kind: String,
+    pub colours: [u32; 4],
+}
+
+/// persona の部品の種類（protocol/skin.go PieceType の順。1 = skeleton）
+pub const PIECE_TYPES: [&str; 27] = [
+    "skeleton", "body", "skin", "bottom", "feet", "dress", "top", "highpants", "hands", "outerwear", "facialhair", "mouth", "eyes", "hair", "hood", "back", "faceaccessory", "head", "legs",
+    "leftleg", "rightleg", "arms", "leftarm", "rightarm", "capes", "classicskin", "emote",
+];
+
+/// ログインの名前（"persona_hair"・"persona_facial_hair"・"persona_hand"）を送るときの名前（"hair"・"facialhair"・"hands"）に
+pub fn piece_wire_name(login: &str) -> String {
+    let n: String = login.strip_prefix("persona_").unwrap_or(login).chars().filter(|c| *c != '_').collect::<String>().to_lowercase();
+    if n == "hand" { "hands".into() } else { n }
+}
+
+/// "persona_hair" などを番号に（分からなければ 0）
+pub fn piece_kind(login: &str) -> u32 {
+    let n = piece_wire_name(login);
+    PIECE_TYPES.iter().position(|t| *t == n).map(|i| i as u32 + 1).unwrap_or(0)
 }
 
 /// protocol/skin.go PersonaPiece（id・種類の番号・パックの uuid・既定か・商品の id）
@@ -531,18 +560,29 @@ fn write_skin(w: &mut Writer, s: &Skin) {
     for p in &s.persona_pieces {
         w.string(&p.id).u32(p.kind).uuid(p.pack).bool(p.default).string(&p.product);
     }
-    w.varu32(0); // piece tint colours
-    w.bool(s.premium).bool(s.persona).bool(false).bool(false).bool(true); // premium, persona, persona cape on classic, primary user, override appearance
+    w.varu32(s.piece_tints.len() as u32); // piece tint colours
+    for t in &s.piece_tints {
+        w.string(&t.kind);
+        for c in t.colours {
+            w.be_i32(c as i32);
+        }
+    }
+    w.bool(s.premium).bool(s.persona).bool(false).bool(false).bool(!s.override_off); // premium, persona, persona cape on classic, primary user, override appearance
     w.string("true"); // trusted（gophertunnel・BDS と同じ小文字）
     w.string(""); // profile hash
 }
 
 /// PlayerSkin（93）。protocol/packet/player_skin.go。肌を着替えた人を、ほかの人の画面で変える（src/game/skins_bridge.rs・src/java/skins.rs）
 pub fn player_skin(uuid: [u8; 16], s: &Skin) -> Vec<u8> {
+    player_skin_named(uuid, s, "", "")
+}
+
+/// PlayerSkin（93）を新しい名前・前の名前つきで（BDS は着替えた本人へ、届いた名前のまま送り返す）
+pub fn player_skin_named(uuid: [u8; 16], s: &Skin, new_name: &str, old_name: &str) -> Vec<u8> {
     packet(93, |w| {
         w.uuid(uuid);
         write_skin(w, s);
-        w.string("").string("");
+        w.string(new_name).string(old_name);
     })
 }
 
@@ -990,6 +1030,8 @@ pub mod ability {
     pub const INSTANT_BUILD: u32 = 1 << 11;
     /// 壁・床をすり抜ける（スペクテイター）
     pub const NO_CLIP: u32 = 1 << 17;
+    /// アドオンが外せる印（karo.abilities.set）: 建てる・壊す・扉とスイッチ・入れ物・人を殴る・モブを殴る
+    pub const KARO_DENIABLE: u32 = BUILD | MINE | DOORS_AND_SWITCHES | OPEN_CONTAINERS | ATTACK_PLAYERS | ATTACK_MOBS;
     /// AbilityCount - 1（全部の能力を「この層で決める」）
     pub const ALL: u32 = (1 << 20) - 1;
 }
@@ -1024,12 +1066,35 @@ pub struct Attr<'a> {
     pub default: f32,
 }
 
+/// 属性の修正（AttributeModifier）。id・名前・量・演算（2 = 掛ける）・相手（2）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttrMod {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub amount: f32,
+}
+
 /// UpdateAttributes。protocol/attribute.go
 pub fn update_attributes(runtime_id: u64, attrs: &[Attr], tick: u64) -> Vec<u8> {
+    update_attributes_mods(runtime_id, attrs, &[], tick)
+}
+
+/// UpdateAttributes。minecraft:movement には mods（速さの効果の修正）を付ける。
+/// BDS 1.26.70.3 は移動速度上昇・低下の修正を値と一緒に送る。付けないと、クライアントは走るときに
+/// 修正の無い元の値から走りの速さを計算し直すので、効果があっても走る速さが遅いままになる（12/14 ビーコン）
+pub fn update_attributes_mods(runtime_id: u64, attrs: &[Attr], mods: &[AttrMod], tick: u64) -> Vec<u8> {
     packet(id4::UPDATE_ATTRIBUTES, |w| {
         w.varu64(runtime_id).varu32(attrs.len() as u32);
         for a in attrs {
-            w.f32(a.min).f32(a.max).f32(a.value).f32(a.min).f32(a.max).f32(a.default).string(a.name).varu32(0);
+            w.f32(a.min).f32(a.max).f32(a.value).f32(a.min).f32(a.max).f32(a.default).string(a.name);
+            if a.name == "minecraft:movement" {
+                w.varu32(mods.len() as u32);
+                for m in mods {
+                    w.string(m.id).string(m.name).f32(m.amount).i32(2).i32(2).bool(false);
+                }
+            } else {
+                w.varu32(0);
+            }
         }
         w.varu64(tick);
     })
@@ -1090,6 +1155,8 @@ pub struct PlayerMeta {
     pub ghost: bool,
     /// 乗っている（席の位置・向きを固定する角度）。フラグ 2 = 乗っている、56 = 席の位置、57/58 = 向きの固定
     pub seat: Option<([f32; 3], Option<f32>)>,
+    /// 席の rotate_rider_by（59/60）
+    pub seat_rot: Option<f32>,
     /// 眠っているベッド（頭の側の位置）。PlayerFlags（26）の眠る（1 << 1）と BedPosition（28）
     pub bed: Option<[i32; 3]>,
     /// 凍え（0〜140。FreezingEffectStrength（120）= 凍え ÷ 140。画面の霜と震え）
@@ -1103,7 +1170,7 @@ pub const PLAYER_HEIGHT: f32 = 1.8;
 
 impl Default for PlayerMeta {
     fn default() -> Self {
-        Self { extra_flags: 0, breathing: true, air: 300, air_max: 300, effect_bits: 0, effect_colour: 0, effect_ambient: false, flags2: 0, ghost: false, seat: None, bed: None, freeze: 0, height: PLAYER_HEIGHT }
+        Self { extra_flags: 0, breathing: true, air: 300, air_max: 300, effect_bits: 0, effect_colour: 0, effect_ambient: false, flags2: 0, ghost: false, seat: None, seat_rot: None, bed: None, freeze: 0, height: PLAYER_HEIGHT }
     }
 }
 
@@ -1127,7 +1194,7 @@ fn write_player_metadata_inner(w: &mut Writer, name: Option<&str>, m: &PlayerMet
     let riding: i64 = if m.seat.is_some() { 1 << 2 } else { 0 };
     let flags: i64 = (1 << 14) | (1 << 15) | (1 << 19) | (if m.breathing { 1 << 35 } else { 0 }) | body | m.extra_flags | riding;
     let lock = m.seat.and_then(|s| s.1);
-    let n = 10 + name.is_some() as u32 + m.seat.is_some() as u32 + 2 * lock.is_some() as u32 + full as u32 + send_height as u32;
+    let n = 10 + name.is_some() as u32 + 5 * m.seat.is_some() as u32 + full as u32 + send_height as u32;
     // 型は varu32 のあとに同じ値の u8（legacy）。キーは小さい順。
     let ty = |w: &mut Writer, key: u32, t: u32| {
         w.varu32(key).varu32(t).u8(t as u8);
@@ -1153,15 +1220,19 @@ fn write_player_metadata_inner(w: &mut Writer, name: Option<&str>, m: &PlayerMet
         ty(w, 54, 3);
         w.f32(m.height); // BoundingBoxHeight
     }
+    // 席（BDS 1.26.70.3 で撮った 12/13）: 56 席の位置（seats.position + 目の高さ 1.22）・57 向きを固定するか・
+    // 58 固定の角度（lock_rider_rotation。無ければ 181）・59 向きを回すか・60 回す角度（rotate_rider_by。無ければ 0）
     if let Some((seat, _)) = m.seat {
         ty(w, 56, 8);
-        w.vec3(seat); // 席の位置
-    }
-    if let Some(deg) = lock {
+        w.vec3(seat);
         ty(w, 57, 0);
-        w.u8(1); // 向きを固定（ボート）
+        w.u8(lock.is_some() as u8);
         ty(w, 58, 3);
-        w.f32(deg);
+        w.f32(lock.unwrap_or(181.0));
+        ty(w, 59, 0);
+        w.u8(m.seat_rot.is_some() as u8);
+        ty(w, 60, 3);
+        w.f32(m.seat_rot.unwrap_or(0.0));
     }
     ty(w, 81, 0);
     w.u8(1); // 名札を常に出す（BDS のプレイヤーと同じ）

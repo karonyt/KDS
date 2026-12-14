@@ -15,6 +15,8 @@ pub struct ItemX {
     pub fuel: Option<f32>,
     pub place_entity: Option<String>,
     pub place_on: Vec<String>,
+    /// block_placer の use_on（クリックしたブロックがこのどれかのときだけ置く。空なら制限なし。BDS 1.26.70.3）
+    pub block_on: Vec<super::block::BF>,
     pub projectile: Option<String>,
     pub throw_power: Option<f32>,
     pub ammo: Vec<String>,
@@ -104,6 +106,16 @@ pub fn start_cooldown(who: u64, x: &ItemX, now: u64) {
             c.insert((who, cat.clone()), now + *d as u64);
         });
     }
+}
+
+/// digger の destroy_speeds がこのブロック（名前 full）に合えば、道具の種類（タグ minecraft:is_<種類>_item_destructible の <種類>。
+/// 名前で挙げてあるだけなら空の文字列）。合わなければ None
+pub fn dig_tool(x: &ItemX, full: &str) -> Option<String> {
+    let (b, _) = x.digger.iter().find(|(b, _)| super::block::matches(b, full))?;
+    Some(match b {
+        super::block::BF::Tags(_, t) => t.iter().find_map(|x| x.strip_prefix("minecraft:is_").and_then(|r| r.strip_suffix("_item_destructible"))).unwrap_or("").to_string(),
+        super::block::BF::Name(_) => String::new(),
+    })
 }
 
 /// digger の速さ（ブロックの名前 full）。合わなければ None。タグは bp/block.rs の has_tag（バニラは BDS の表）

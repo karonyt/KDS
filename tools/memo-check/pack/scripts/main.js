@@ -56,6 +56,8 @@ const steps = {
   280: () => run(`fill 15 ${Y} 4 16 ${Y} 4 air`),
 };
 system.runInterval(() => {
+  // 人が入ってから数える（ホッパーは人の近くでだけ動くので、入る時刻がずれると比べられない）
+  if (t === 0 && world.getAllPlayers().length === 0) return;
   t++;
   try { steps[t]?.(); } catch (e) { console.warn(`MEMOERR step ${t} ${e}`); }
   if (t < 40) return;

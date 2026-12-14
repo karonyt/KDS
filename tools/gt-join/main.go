@@ -458,6 +458,10 @@ func main() {
 	if mode == "cheat" {
 		go cheatTest(conn, gd, name, cmd, hold, itemID)
 	}
+	// 足場・はしごの上り下り（scaffold.go）
+	if mode == "scaffold" {
+		go scaffoldTest(conn, gd, name, cmd)
+	}
 	// ScriptAPI（script.go・src/script）
 	if mode == "script" || mode == "script2" || mode == "earth" {
 		scriptTest(conn, gd, mode, name)

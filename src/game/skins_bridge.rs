@@ -1,7 +1,8 @@
 //! 統合版の人のゲーム中の着せ替え（PlayerSkin）を、ほかの統合版の人へ配る。
 //!
 //! - クライアントが PlayerSkin を送ってきたら、その人の肌（Session.skin）を変え、PlayerList の作り置き（list_pk）を捨てる。
-//! - 配るのは少し待ってから（短い間に何度も変えたら最後の 1 回だけ）。PlayerSkin と PlayerList（追加）の両方を送る
+//! - 本人へはすぐ PlayerSkin を送り返す（BDS と同じ。送らないと本人の画面で変わらない）。
+//! - ほかの人へ配るのは少し待ってから（短い間に何度も変えたら最後の 1 回だけ）。PlayerSkin と PlayerList（追加）の両方を送る
 //!   （1.21.130 から、一覧に載っている人の肌は PlayerList から取られ、PlayerSkin だけでは変わらない）。
 //! - Java 版の人へ見せる肌（GeyserMC Global API の textures）は、ログインのときの client data から作るので、
 //!   ゲーム中の着せ替えは入り直すまで Java 側には出ない（Geyser と同じ。src/java/skins.rs）。
@@ -25,7 +26,7 @@ fn pending() -> &'static Mutex<HashMap<[u8; 16], Instant>> {
     P.get_or_init(Default::default)
 }
 
-/// protocol/skin.go Skin.Marshal の順で読む（persona の部品・色は読み捨てる。送るときも書かない）
+/// protocol/skin.go Skin.Marshal の順で読む（persona の部品・色も持って、BDS と同じくそのまま配る）
 pub fn read_skin(r: &mut Reader) -> Result<Skin> {
     use crate::proto::io::DecodeError;
     let too_big = || DecodeError("肌が大きすぎる".into());
@@ -58,27 +59,39 @@ pub fn read_skin(r: &mut Reader) -> Result<Skin> {
     s.cape_id = r.string()?;
     s.full_id = r.string()?;
     s.arm_size = r.u8()?;
-    let _colour = r.be_i32()?;
+    s.skin_colour = r.be_i32()? as u32;
     let pieces = r.varu32()?;
-    for _ in 0..pieces.min(1024) {
-        let _id = r.string()?;
-        let _ty = r.u32()?;
-        let _pack = r.uuid()?;
-        let _def = r.bool()?;
-        let _product = r.string()?;
+    if pieces > 1024 {
+        return Err(too_big());
+    }
+    for _ in 0..pieces {
+        let id = r.string()?;
+        let kind = r.u32()?;
+        let pack = r.uuid()?;
+        let default = r.bool()?;
+        let product = r.string()?;
+        s.persona_pieces.push(crate::proto::packets::PersonaPiece { id, kind, pack, default, product });
     }
     let tints = r.varu32()?;
-    for _ in 0..tints.min(1024) {
-        let _ty = r.string()?;
-        for _ in 0..4 {
-            let _c = r.be_i32()?;
+    if tints > 1024 {
+        return Err(too_big());
+    }
+    for _ in 0..tints {
+        let kind = r.string()?;
+        let mut colours = [0u32; 4];
+        for c in &mut colours {
+            *c = r.be_i32()? as u32;
         }
+        s.piece_tints.push(crate::proto::packets::PieceTint { kind, colours });
     }
     s.premium = r.bool()?;
     s.persona = r.bool()?;
     let _cape_on_classic = r.bool()?;
     let _primary = r.bool()?;
-    let _override = r.bool()?;
+    s.override_off = !r.bool()?;
+    // trusted（文字列）・profile hash。前は読まずに、続く新しい名前・前の名前の位置がずれていた
+    let _trusted = r.string()?;
+    let _profile = r.string()?;
     Ok(s)
 }
 
@@ -104,6 +117,8 @@ pub fn clone_skin(s: &Skin) -> Skin {
         premium: s.premium,
         skin_colour: s.skin_colour,
         persona_pieces: s.persona_pieces.clone(),
+        piece_tints: s.piece_tints.clone(),
+        override_off: s.override_off,
     }
 }
 
@@ -111,8 +126,8 @@ pub fn clone_skin(s: &Skin) -> Skin {
 pub fn on_player_skin(s: &mut Session, r: &mut Reader) -> Result<()> {
     let _uuid = r.uuid()?;
     let mut skin = read_skin(r)?;
-    let _new_name = r.string().unwrap_or_default();
-    let _old_name = r.string().unwrap_or_default();
+    let new_name = r.string().unwrap_or_default();
+    let old_name = r.string().unwrap_or_default();
     if skin.geometry.is_empty() {
         skin.geometry = b"{}".to_vec();
     }
@@ -120,6 +135,9 @@ pub fn on_player_skin(s: &mut Session, r: &mut Reader) -> Result<()> {
         eprintln!("skins: {} の着せ替えを読めない（大きさが合わない）", s.identity.display_name);
         return Ok(());
     }
+    // 本人へもすぐ送り返す（BDS 1.26.70.3 は着替えのたびに本人へ PlayerSkin を返す。返さないと本人の画面では
+    // 自分の見た目・腕の太さが変わらなかった。12/14 実機・bot で BDS と比べた。ほかの人へは今までどおり tick で）
+    s.queue(crate::proto::packets::player_skin_named(s.uuid, &skin, &new_name, &old_name));
     s.skin = skin;
     s.list_pk = std::sync::OnceLock::new();
     crate::plugins::on_skin_change(s);

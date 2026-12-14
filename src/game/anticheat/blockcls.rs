@@ -23,6 +23,9 @@ pub const ICE: u16 = 128;
 pub const PARTIAL: u16 = 256;
 /// ソウルサンド・ソウルソイル（ソウルスピード）
 pub const SOUL: u16 = 512;
+/// 当たり判定の表に箱は無いが、上の面に立てる（足場は上の面だけ当たる・粉雪は革のブーツで立てる）。
+/// 12/14 Earth: 足場の柱の上に立っている人を「足もとに何も無い」と見ていた（足場の上を歩くと、重力より上にいる tick を数えていた）
+pub const TOP: u16 = 1024;
 
 pub struct Info {
     pub cls: u16,
@@ -68,6 +71,9 @@ pub fn init(blocks: &crate::data::Blocks, shared: &crate::game::session::Shared)
         if matches!(n, "soul_sand" | "soul_soil") {
             c |= SOUL;
         }
+        if boxes.is_empty() && matches!(n, "scaffolding" | "powder_snow") {
+            c |= TOP;
+        }
         // 当たり判定の無い物は箱を持たない（引くたびに数えない）
         m.insert(st.network_hash, Info { cls: c, boxes });
     }
@@ -80,6 +86,12 @@ pub fn get(rid: u32) -> u16 {
         Some(i) => i.cls,
         None => SOLID | FULL,
     }
+}
+
+/// 試験用: 表を直に入れる（init の代わり。1 回だけ）
+#[cfg(test)]
+pub fn init_for_test(m: HashMap<u32, Info>) {
+    let _ = TABLE.set(m);
 }
 
 pub fn info(rid: u32) -> Option<&'static Info> {

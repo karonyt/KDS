@@ -40,6 +40,9 @@
     }
 
     const ENT_PROPS = new Map();
+    // 速い道（host/fast.rs）: rid で 1 回だけ Rust を呼ぶ。数は共有の Float64Array に書かれる。読めなければ前の道へ
+    // （古い本体で JS だけ差し替えて試すときは N.fbuf が無いので、速い道を使わない）
+    const FAST = N.fbuf !== undefined, FB = FAST ? new Float64Array(N.fbuf) : null;
     class Entity {
         constructor(id) { Object.defineProperty(this, "_id", { value: String(id) }); }
         get id() { return this._id; }
@@ -54,6 +57,9 @@
         }
         // BDS 1.26.66 の文: 関数は "Failed to call function 'hasTag' due to …"、読みは "Failed to get property 'location' due to …"
         _need(fn, prop) {
+            // 速い道: 覚えた rid の次元が読めれば生きている（isValid の getter を通さない。ほとんどの関数が最初に呼ぶ）
+            const r = this._rc;
+            if (r !== undefined) { const v = N.ef(r, 18); if (v === v) return; }
             if (this.isValid) return;
             const m = fn ? `Failed to ${prop ? "get property" : "call function"} '${fn}' due to Entity being invalid (has the Entity been removed?).` : `Failed to call function on invalid entity (${this._id})`;
             throw new InvalidEntityError(m, { id: this._id, type: this._tc ?? this._snap?.t ?? "" });
@@ -64,7 +70,11 @@
         _b(code) { return this._f(code) === 1; }
         // 種類は変わらないので一度聞いたら覚える
         get typeId() { let t = this._tc; if (t === undefined) { t = N.eget(this._id, "type"); if (t === undefined) return this._snap?.t ?? "minecraft:unknown"; this._tc = t; } return t; }
-        get location() { if (this._snap && !this.isValid) return v3(this._snap.l); this._need("location", true); return v3(N.eget(this._id, "loc")); }
+        get location() {
+            const r = this._rc;
+            if (FAST && r !== undefined && N.eloc(r) === 1) return { z: FB[2], y: FB[1], x: FB[0] };
+            if (this._snap && !this.isValid) return v3(this._snap.l); this._need("location", true); return v3(N.eget(this._id, "loc"));
+        }
         // 速い道: 覚えた rid の次元（ef の 18。isValid と同じ読み）が読めれば、それを返す（前は isValid と eget の 2 回）
         get dimension() {
             const r = this._rc;
@@ -204,11 +214,21 @@
         }
         getAABB() { const l = this.location; const w = this.typeId === "minecraft:player" ? 0.3 : 0.4; return { center: { x: l.x, y: l.y + 0.9, z: l.z }, extent: { x: w, y: 0.9, z: w } }; }
         getBlockStandingOn() { const l = this.location; return this.dimension.getBlock({ x: Math.floor(l.x), y: Math.floor(l.y - 0.01), z: Math.floor(l.z) }); }
-        hasTag(t) { this._need("hasTag"); return N.tag(this._id, 0, String(t)) === true; }
+        hasTag(t) {
+            const r = this._rc;
+            if (FAST && r !== undefined) { const v = N.htag(r, String(t)); if (v >= 0) return v === 1; }
+            if (this._snap?.g && !this.isValid) return this._snap.g.includes(String(t)); // 消えた後の写し（entityDie の deadEntity など。BDS は読める）
+            this._need("hasTag"); return N.tag(this._id, 0, String(t)) === true;
+        }
         // BDS 1.26.66: 255 字を超える名前は投げる
         addTag(t) { this._need("addTag"); t = String(t); if (t.length > 255) throw ierr("ArgumentOutOfBoundsError", `Unsupported or out of bounds value passed to function argument [0]: tag length, Value: ${t.length}, Argument max: 255`); return N.tag(this._id, 1, t) === true; }
         removeTag(t) { this._need("removeTag"); return N.tag(this._id, 2, String(t)) === true; }
-        getTags() { this._need("getTags"); return JSON.parse(N.eget(this._id, "tags") ?? "[]"); }
+        getTags() {
+            const r = this._rc;
+            if (FAST && r !== undefined) { const l = N.etags(r); if (l !== null && l !== undefined) return l; }
+            if (this._snap?.g && !this.isValid) return [...this._snap.g];
+            this._need("getTags"); return JSON.parse(N.eget(this._id, "tags") ?? "[]");
+        }
         getDynamicProperty(k) { return dpGet(this._id, k); }
         setDynamicProperty(k, v) { dpSet(this._id, k, v); }
         setDynamicProperties(o) { for (const [k, v] of Object.entries(o)) dpSet(this._id, k, v); }
@@ -258,7 +278,9 @@
         }
         kill() { this._need(); return N.ekill(this._r(), 0) === true; }
         remove() { this._need(); if (this.typeId === "minecraft:player") throw new KaroError("Cannot remove a player"); N.ekill(this._r(), 1); }
-        getComponent(name) { this._need("getComponent"); return entComponent(this, String(name)); }
+        getComponent(name) {
+            if (this._snap?.g && !this.isValid) { const n = String(name).replace(/^minecraft:/, ""); if (n === "health") return { typeId: "minecraft:health", entity: this, isValid: false, currentValue: this._snap.h ?? 0, defaultValue: this._snap.h ?? 0, effectiveMax: this._snap.h ?? 0, effectiveMin: 0 }; }
+            this._need("getComponent"); return entComponent(this, String(name)); }
         hasComponent(name) { this._need("hasComponent"); return entComponent(this, String(name), true) !== undefined; }
         getComponents() { this._need("getComponents"); return ENT_COMP_IDS.map((n) => entComponent(this, n, true)).filter(Boolean); }
         matches(o) { return filterEntity(this, o ?? {}); }
@@ -298,7 +320,14 @@
     }
 
     class Player extends Entity {
-        get name() { return N.eget(this._id, "name") ?? this._snap?.n ?? ""; }
+        // 名前は入っている間は変わらない。生きていれば（ef の 1 回だけで）覚えた名前を返す
+        get name() {
+            const r = this._rc;
+            if (r !== undefined && this._nm !== undefined) { const v = N.ef(r, 18); if (v === v) return this._nm; }
+            const n = N.eget(this._id, "name");
+            if (n !== undefined && this._rc !== undefined) this._nm = n;
+            return n ?? this._snap?.n ?? "";
+        }
         get typeId() { return "minecraft:player"; }
         get selectedSlotIndex() { return this._f(F.slot); }
         set selectedSlotIndex(v) { N.eset(this._id, "slot", v | 0); }

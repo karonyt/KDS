@@ -131,6 +131,8 @@ pub fn process(
     crate::script::events::frame(sessions, shared, out, ents, rng, tick);
     // 槍を構えて走っている人の突進の当たり（spear.rs）
     super::spear::tick(sessions, shared, ents, out, rng);
+    // ブロックに乗っている人: ブロックが変わった・テレポートした人を降ろす（block_seat.rs）
+    super::block_seat::tick(sessions, shared, out);
     // 予約したボタン・燃えているかまど・開いている入れ物だけ進める
     for d in crate::game::dim::all() {
         let _dim = super::dim::enter(d);
@@ -205,6 +207,9 @@ pub fn process(
                             for p in inv::equipment_all(o.runtime_id, &o.inv, &shared.tables) {
                                 out.push(id, p);
                             }
+                            if let Some(p) = super::block_seat::for_viewer(o) {
+                                out.push(id, p);
+                            }
                             // 眠っている人は眠っている姿で（AddPlayer の状態は既定のまま）
                             if o.body.sleeping.is_some() {
                                 out.push(id, pk::set_actor_data_player_meta(o.runtime_id, 0, &o.body.meta()));
@@ -261,6 +266,10 @@ pub fn process(
                     if let super::blocks::BlockEv::UseOn { pos, face, click, slot, first, .. } = &ev {
                         if crate::script::events::interact_block_before(me, shared, *pos, *face, *click, *first) {
                             super::blocks::revert_use(shared, out, id, *pos, *face);
+                            let pos = *pos;
+                            if let Some(me) = sessions.get_mut(&id) {
+                                super::anticheat::movement::note_cancel(me, pos, true);
+                            }
                             if let Some(slot) = *slot {
                                 sessions.get_mut(&id).unwrap().resend_slot(slot as usize);
                             }
@@ -306,6 +315,9 @@ pub fn process(
                     // スクリプトの beforeEvents.playerBreakBlock（止めたら元に戻す。src/script/events.rs）
                     if old != shared.air && crate::script::events::break_before(me, shared, p, old) {
                         out.push(id, pk::update_block(p, old));
+                        if let Some(me) = sessions.get_mut(&id) {
+                            super::anticheat::movement::note_cancel(me, p, false);
+                        }
                         continue;
                     }
                     let held_before = crate::script::events::wants(crate::script::events::k::BREAK).then(|| me.inv.held().cloned()).flatten();
@@ -318,6 +330,7 @@ pub fn process(
                     // 岩盤など壊せない物はクリエイティブだけ
                     let ok = old != shared.air
                         && may_edit(me, shared, p)
+                        && !me.ability_denied(crate::proto::packets::ability::MINE)
                         && (me.game_mode == 1 || hard >= 0.0)
                         && w.set_block(p, left, &shared.blocks, shared.air, shared.fallback_block);
                     let now = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
@@ -342,7 +355,8 @@ pub fn process(
                     let by_silk = me.inv.held().and_then(|h| h.nbt.as_ref()).is_some_and(super::items::has_silk_touch);
                     if survival {
                         let held = me.inv.held().cloned();
-                        let (d, mut xp) = shared.tables.drops_for(old, held.as_ref(), rng);
+                        let tool = held_tool(shared, held.as_ref(), old);
+                        let (d, mut xp) = shared.tables.drops_with_tool(old, held.as_ref(), tool, rng);
                         drops = d;
                         // モンスタースポナーは 15〜43（blocks/spawner.rs）
                         let silk = held.as_ref().and_then(|h| h.nbt.as_ref()).is_some_and(super::items::has_silk_touch);
@@ -513,8 +527,15 @@ pub fn process(
                         super::mobs::firework::launch(ents, sessions, shared, Some(id), p, [0.0; 3], tag, false, Some(id), out, rng);
                     }
                 },
+                Event::NpcRequest(b) => {
+                    let (npc, req, cmd, action, scene) = *b;
+                    super::mobs::npc::on_request(ents, sessions, id, npc, req, &cmd, action, &scene, out);
+                }
                 Event::Hover(target) => {
                     let text = super::mobs::interact_text(ents, sessions, shared, id, target, rng);
+                    if std::env::var("KARO_INTERACT_LOG").as_deref() == Ok("1") {
+                        eprintln!("触る記録: {target} に合わせた → ボタンの文字 {text:?}");
+                    }
                     let me = sessions.get_mut(&id).unwrap();
                     if me.interact_text.as_deref() != Some(text.as_str()) {
                         let p = pk::set_interact_text(me.runtime_id, me.client_tick, &text);
@@ -680,16 +701,33 @@ pub fn process(
 
 /// 抜けた人を全員から消す。
 pub fn left(sessions: &HashMap<ConnId, Session>, gone: &Session, out: &mut Outbox) {
-    if gone.state != State::InGame {
+    // 切られた人（/kick・二重ログイン・パケットの上限・読めないまとめ）は閉じる前に State::Closed になっている。
+    // 前は InGame の人だけを消していて、切られた人は体も一覧の項目もほかの人の画面に残っていた
+    // （入り直すと一覧の Add が無視され、前の項目のまま。12/14 bot で確認）。入ったことのある人（announced）は消す
+    if gone.state != State::InGame && !gone.announced {
         return;
     }
     let rm = pk::remove_actor(gone.runtime_id as i64);
     let rl = pk::player_list_remove(&[gone.uuid]);
+    // 同じ uuid の人がもう入り直している（落ちてすぐ入り直した二重ログイン。前の接続は 500ms 遅れて閉じる）:
+    // 前の接続の「一覧から外す」が新しい接続の項目まで消し、AddPlayer 済みの体がスティーブになっていた（12/14 Earth）。
+    // 外したあと、新しい接続の項目（肌つき）を入れ直す。一覧に載ったままの Add は統合版が無視するので、外してから入れる
+    let twin = sessions.values().find(|o| o.uuid == gone.uuid && o.state == State::InGame && o.announced);
+    let readd = twin.map(|t| (pk::player_list_add(&[list_entry(t)]), pk::player_skin(t.uuid, &t.skin)));
     let msg = pk::text_translate("§e%multiplayer.player.left", &[gone.identity.display_name.as_str()]);
+    if twin.is_some() {
+        eprintln!("二重ログイン: {} の前の接続を一覧から外し、今の接続を入れ直す", gone.identity.display_name);
+    }
     for (&other, o) in sessions.iter() {
         if o.state == State::InGame {
             out.push(other, rm.clone());
             out.push(other, rl.clone());
+            if let Some((add, skin)) = &readd {
+                out.push(other, add.clone());
+                if !crate::java::is_java(other) {
+                    out.push(other, skin.clone());
+                }
+            }
             out.push(other, msg.clone());
         }
     }
@@ -760,6 +798,48 @@ pub(crate) fn wear_held(me: &mut Session, shared: &super::session::Shared, out: 
     out.push(id, inv::inventory_slot(0, slot as u32, &sl, &shared.tables));
 }
 
+/// 持っている物の道具の種類と段（掘れるか・ドロップの判定）。バニラの道具は表のとおり。
+/// 行動パックの独自の道具（minecraft:digger だけで minecraft:tags の無い物。MakeCountry のオリハルコンのツルハシなど）は、
+/// destroy_speeds がこのブロックに合えば「正しい道具」（段は最上）。種類は合った条件のタグ（is_pickaxe_item_destructible → pickaxe）、
+/// 名前で挙げてあるだけならブロックが求める種類。12/13 Earth「オリハルコンのツールで掘ると落ちない」（前は種類なし＝素手扱いで、
+/// ツルハシの要る石・鉱石が何も落とさなかった）
+pub(crate) fn held_tool(shared: &super::session::Shared, held: Option<&super::items::Stack>, block: u32) -> Option<(String, u8)> {
+    let t = &shared.tables;
+    let h = held?;
+    if let Some(tool) = t.info(h.id).and_then(|i| i.tool.clone()) {
+        return Some(tool);
+    }
+    let x = crate::game::bp::item::get(t.name(h.id))?;
+    let kind = crate::game::bp::item::dig_tool(x, super::blocks::state::name(&shared.blocks, block))?;
+    let kind = if kind.is_empty() {
+        let p = t.blocks.get(&block)?;
+        p.harvest.iter().map(|(k, _)| k.clone()).find(|k| k != "hand").or_else(|| p.effective.first().cloned())?
+    } else {
+        kind
+    };
+    Some((kind, u8::MAX))
+}
+
+/// ハサミ・剣の、ブロックごとの掘る速さ（バニラの道具の段の速さを使わない物）。合わなければ None（ほかの決まりで数える）
+fn shear_sword_speed(item: &str, tool: Option<&str>, block: &str) -> Option<f32> {
+    let b = block.strip_prefix("minecraft:").unwrap_or(block);
+    if item == "minecraft:shears" {
+        return Some(if b == "web" || b.ends_with("leaves") || b.ends_with("leaves_flowered") {
+            15.0
+        } else if b.ends_with("wool") {
+            5.0
+        } else if b == "vine" || b == "glow_lichen" {
+            2.0
+        } else {
+            1.0
+        });
+    }
+    if tool == Some("sword") {
+        return Some(if b == "web" { 15.0 } else { 1.5 });
+    }
+    None
+}
+
 /// 壊れるまでの tick（硬さ・道具・効率・採掘速度上昇/低下）
 pub(crate) fn break_ticks(me: &Session, shared: &super::session::Shared, block: u32) -> f32 {
     let t = &shared.tables;
@@ -773,9 +853,11 @@ pub(crate) fn break_ticks(me: &Session, shared: &super::session::Shared, block: 
         return 0.0;
     }
     let held = me.inv.held();
-    let tool = held.and_then(|h| t.info(h.id)).and_then(|i| i.tool.clone());
+    let tool = held_tool(shared, held, block);
     let effective = tool.as_ref().is_some_and(|(k, _)| p.effective.iter().any(|e| e == k));
-    let can_harvest = p.harvest.iter().any(|(k, lv)| k == "hand" || tool.as_ref().is_some_and(|(tk, tier)| tk == k && tier >= lv));
+    // ツタは素手では落ちないが、壊す時間は素手でも 1.5 倍（BDS 1.26.70.3 で素手 3 tick で壊れる。×5 にすると 30 tick 要るとして断っていた）
+    let can_harvest = p.harvest.iter().any(|(k, lv)| k == "hand" || tool.as_ref().is_some_and(|(tk, tier)| tk == k && tier >= lv))
+        || (!p.harvest.is_empty() && p.harvest.iter().all(|(k, _)| k == "shears"));
     let mut speed = 1.0f32;
     // 行動パックのアイテムの digger（destroy_speeds。use_efficiency なら効率も足す）
     let dig = held.and_then(|h| crate::game::bp::item::get(t.name(h.id))).and_then(|x| {
@@ -799,6 +881,15 @@ pub(crate) fn break_ticks(me: &Session, shared: &super::session::Shared, block: 
         speed = sp.max(0.0001);
         let eff = held.map(super::survival::enchantments).unwrap_or_default().iter().find(|e| e.0 == 15).map(|e| e.1).unwrap_or(0);
         if eff > 0 {
+            speed += (eff * eff + 1) as f32;
+        }
+    } else if let Some(sp) = held.and_then(|h| shear_sword_speed(t.name(h.id), tool.as_ref().map(|x| x.0.as_str()), super::blocks::state::name(&shared.blocks, block))) {
+        // ハサミ・剣は段の速さ（ハサミは段 1 = 木と同じ 2）ではなく、ブロックごとの速さ（葉・クモの巣 15・羊毛 5 など）。
+        // 前は葉をハサミで 1 tick で壊すとクライアントは壊し終わるのに、ここで 3 tick 要るとして「速すぎる破壊」で断り、
+        // 葉が戻っていた（12/14 報告「ハサミで葉を壊すと表示だけ消える」）
+        speed = sp;
+        let eff = held.map(super::survival::enchantments).unwrap_or_default().iter().find(|e| e.0 == 15).map(|e| e.1).unwrap_or(0);
+        if eff > 0 && sp > 1.0 {
             speed += (eff * eff + 1) as f32;
         }
     } else if effective {
@@ -911,13 +1002,43 @@ fn reshow_entering(sessions: &mut HashMap<ConnId, Session>, shared: &super::sess
                 }
             }
         }
+        // before にあって now に無い人（見える範囲から出た）: BDS と同じく RemoveActor で消す（12/14 BDS 1.26.70.3 で確認。
+        // tp で遠くへ行くと BDS はすぐ RemoveActor を送り、戻ると AddPlayer）。前は消さず、クライアントがチャンクを捨てるときに
+        // 勝手に消していた。そのあと戻ってきた人の出し直しで肌が崩れる・スティーブになると運営から（12/14 Earth。原因の確定はまだ）
+        let mut gone: Vec<u64> = vec![];
+        // 入った直後（before が None）は、入ったときに同じ次元の全員へ AddPlayer を送ってあるので、同じ次元の全員を前の分とみなす
+        let first: Vec<u64>;
+        let b_list = match &before {
+            Some(b) => Some(b),
+            None => {
+                first = players.iter().filter(|p| p.0 != v && p.2 == o.dim).map(|p| p.1).collect();
+                Some(&first)
+            }
+        };
+        if let Some(b) = b_list {
+            let mut j = 0;
+            for &id in b {
+                while j < now.len() && now[j] < id {
+                    j += 1;
+                }
+                if j >= now.len() || now[j] != id {
+                    gone.push(id);
+                }
+            }
+        }
         let mut keep = before.unwrap_or_default();
         std::mem::swap(&mut keep, &mut now);
         o.near_players = Some(keep);
+        for rid in gone {
+            out.push(v, pk::remove_actor(rid as i64));
+        }
         for &id in &enter {
             let me = &sessions[&id];
-            out.push(v, pk::remove_actor(me.runtime_id as i64));
+            // 範囲から出たときに消してあるので、戻ったときは AddPlayer だけ（BDS と同じ並び）
             out.push(v, add_player_pk(me));
+            if let Some(p) = super::block_seat::for_viewer(me) {
+                out.push(v, p);
+            }
             for p in inv::equipment_all(me.runtime_id, &me.inv, &shared.tables) {
                 out.push(v, p);
             }
@@ -949,5 +1070,23 @@ fn send_far_moves(sessions: &mut HashMap<ConnId, Session>, tick: u64, out: &mut 
         }
         let pos = me.position;
         sessions.get_mut(&id).unwrap().far_sent = pos;
+    }
+}
+
+#[cfg(test)]
+mod shear_speed_tests {
+    use super::shear_sword_speed;
+
+    #[test]
+    fn shears_and_sword() {
+        let sh = "minecraft:shears";
+        assert_eq!(shear_sword_speed(sh, Some("shears"), "minecraft:oak_leaves"), Some(15.0));
+        assert_eq!(shear_sword_speed(sh, Some("shears"), "minecraft:azalea_leaves_flowered"), Some(15.0));
+        assert_eq!(shear_sword_speed(sh, Some("shears"), "minecraft:web"), Some(15.0));
+        assert_eq!(shear_sword_speed(sh, Some("shears"), "minecraft:white_wool"), Some(5.0));
+        assert_eq!(shear_sword_speed(sh, Some("shears"), "minecraft:vine"), Some(2.0));
+        assert_eq!(shear_sword_speed(sh, Some("shears"), "minecraft:dirt"), Some(1.0));
+        assert_eq!(shear_sword_speed("minecraft:iron_sword", Some("sword"), "minecraft:web"), Some(15.0));
+        assert_eq!(shear_sword_speed("minecraft:iron_pickaxe", Some("pickaxe"), "minecraft:stone"), None);
     }
 }

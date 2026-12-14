@@ -1,7 +1,7 @@
 //! 地図（白紙の地図 → 描いた地図）。
 //!
 //! - 白紙の地図（minecraft:empty_map。meta 2 は位置つき）を使う → 描いた地図（minecraft:filled_map）。
-//!   tag: map_uuid（Long）・map_name_index・map_scale・map_display_players・map_is_init。
+//!   tag: map_uuid（Long）・map_name_index（BDS 1.26.70.3 と同じ。縮尺 map_scale・位置の印 map_display_players は 0 でない時だけ。12/13 まで付けていた map_is_init と 0 の値は、持ち物を見る時に外す）。
 //!   中心はバニラと同じ升目（幅 128 × 2^縮尺 の升の真ん中）。
 //! - クライアントは手に持った地図の MapInfoRequest（68）を送る → ClientBoundMapItemData（67）で 128×128 の全体を返す。
 //!   形は gophertunnel v1.63 の client_bound_map_item_data.go（任意の欄は bool つき・画素は BE の ARGB）。
@@ -1094,15 +1094,32 @@ fn is_filled(t: &Tables, s: &Stack) -> bool {
     t.name(s.id) == "minecraft:filled_map"
 }
 
+/// 前の KDS が描いた地図に付けていた、BDS に無い tag を外した物（外す物が無ければ None）
+fn bds_tag(s: &Stack) -> Option<Stack> {
+    let tag = s.nbt.as_ref()?;
+    let zero = |k: &str| tag.get(k).is_some() && tag.int(k).unwrap_or(0) == 0;
+    if tag.get("map_is_init").is_none() && !zero("map_scale") && !zero("map_display_players") {
+        return None;
+    }
+    let mut n = s.clone();
+    let t = n.nbt.as_mut().unwrap();
+    let drop: Vec<String> = t.0.iter().map(|(k, _)| k.clone()).filter(|k| k == "map_is_init" || ((k == "map_scale" || k == "map_display_players") && tag.int(k).unwrap_or(0) == 0)).collect();
+    t.0.retain(|(k, _)| !drop.contains(k));
+    Some(n)
+}
+
 /// 描いた地図のアイテム
 fn filled_item(t: &Tables, id: i64, scale: u8, players: bool) -> Option<Stack> {
     let info = t.by_name("minecraft:filled_map")?;
-    let tag = Compound::new()
-        .with("map_uuid", Value::Long(id))
-        .with("map_name_index", Value::Int(id as i32))
-        .with("map_scale", Value::Int(scale as i32))
-        .with("map_display_players", Value::Byte(players as i8))
-        .with("map_is_init", Value::Byte(1));
+    // BDS 1.26.70.3 が白紙の地図から作る地図の tag は map_name_index と map_uuid だけ（12/13 gt-join mapcl で撮った）。
+    // 縮尺・位置の印は 0 でないときだけ足す（無ければ 0 として読む）。map_is_init は付けない
+    let mut tag = Compound::new().with("map_name_index", Value::Int(id as i32)).with("map_uuid", Value::Long(id));
+    if scale > 0 {
+        tag.insert("map_scale", Value::Int(scale as i32));
+    }
+    if players {
+        tag.insert("map_display_players", Value::Byte(1));
+    }
     Some(Stack { id: info.id, meta: if players { 2 } else { 0 }, count: 1, block_rid: 0, nbt: Some(tag), stack_id: 0 })
 }
 
@@ -1307,6 +1324,14 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         for i in 0..s.inv.slots(super::inventory::Inv::Main).len() {
             if i != slot && (tick + s.runtime_id) % 20 != 0 {
                 continue;
+            }
+            // 前の KDS が付けていた BDS に無い tag（map_is_init・0 の map_scale / map_display_players）を外す
+            if let Some(n) = s.inv.get(super::inventory::Inv::Main, i).filter(|h| is_filled(&shared.tables, h)).and_then(bds_tag) {
+                s.inv.set(super::inventory::Inv::Main, i, Some(n));
+                s.resend_slot(i);
+                if i == slot {
+                    s.events.push(Event::Equipment);
+                }
             }
             let Some(h) = s.inv.get(super::inventory::Inv::Main, i).filter(|h| is_filled(&shared.tables, h) && uuid_of(h).is_none()).cloned() else { continue };
             let tag = h.nbt.clone().unwrap_or_default();
@@ -1767,3 +1792,34 @@ pub fn item_map_id(t: &Tables, s: &Stack) -> Option<i64> {
     is_filled(t, s).then(|| uuid_of(s)).flatten()
 }
 // ==== F ここまで ====
+
+#[cfg(test)]
+mod bds_tag_tests {
+    use super::*;
+
+    /// 描いた地図の tag は BDS 1.26.70.3 と同じ（map_name_index・map_uuid だけ）。前の KDS の余分な tag は外す
+    #[test]
+    fn filled_map_tag_like_bds() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let it = filled_item(&t, 5, 0, false).expect("地図");
+        let mut keys: Vec<&str> = it.nbt.as_ref().unwrap().0.iter().map(|(k, _)| k.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, ["map_name_index", "map_uuid"]);
+        let big = filled_item(&t, 6, 2, true).expect("地図");
+        assert_eq!(big.nbt.as_ref().unwrap().int("map_scale"), Some(2));
+        assert_eq!(big.nbt.as_ref().unwrap().int("map_display_players"), Some(1));
+        assert!(bds_tag(&it).is_none());
+        // 前の KDS の形
+        let mut old = it.clone();
+        let tg = old.nbt.as_mut().unwrap();
+        tg.insert("map_scale", Value::Int(0));
+        tg.insert("map_display_players", Value::Byte(0));
+        tg.insert("map_is_init", Value::Byte(1));
+        tg.insert("display", Value::Compound(Compound::new().with("Name", Value::String("x".into()))));
+        let n = bds_tag(&old).expect("外す");
+        let mut keys: Vec<&str> = n.nbt.as_ref().unwrap().0.iter().map(|(k, _)| k.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, ["display", "map_name_index", "map_uuid"]);
+        assert!(bds_tag(&big).is_none());
+    }
+}

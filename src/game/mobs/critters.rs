@@ -271,18 +271,60 @@ static WAKE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// 石に潜って消えるシルバーフィッシュ
 static GONE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// 殴られて怒ったことを同じ種類の仲間へ広げる（ai::on_hurt から。ゾンビピグリンの minecraft:angry の broadcast_anger。r は箱を広げる幅）
+/// at は殴られた時の位置（測るのはそこから。tick でまとめる時には吹き飛んで高くなっていて、上 14 の仲間まで届いていた）
+pub fn broadcast_anger(from: u64, p: ConnId, r: f32, at: [f32; 3]) {
+    if let Ok(mut v) = ANGER.lock() {
+        if v.len() < 64 {
+            v.push((from, p, r));
+            if let Ok(mut a) = HIT_AT.lock() {
+                a.push((from, at));
+            }
+        }
+    }
+}
+
+/// broadcast_anger の殴られた時の位置
+static HIT_AT: Mutex<Vec<(u64, [f32; 3])>> = Mutex::new(Vec::new());
+
 /// まとめて行う（tame::tick から。モブを足す・消すのは一覧を回していない時に）
 pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
     let anger = ANGER.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    let hit_at = HIT_AT.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     for (from, p, r) in anger {
         let Some(f) = m.list.get(&from) else { continue };
-        let (fp, fd, fsp) = (f.pos, f.dim, f.def().special);
+        let fp = hit_at.iter().find(|x| x.0 == from).map(|x| x.1).unwrap_or(f.pos);
+        let (fd, fsp, fdef) = (f.dim, f.def().special, f.def());
+        // ゾンビピグリン（Special なし）は同じ種類なら子も怒る（子にも pig_zombie_angry が付く）
+        let same_id = fsp == Special::None;
         for t in m.list.values_mut() {
-            if t.rid == from || t.dim != fd || t.def().special != fsp || t.is_baby() || ai::dist2(t.pos, fp) > r * r {
+            if t.rid == from || t.dim != fd || t.dead.is_some() || t.health <= 0.0 {
+                continue;
+            }
+            if same_id {
+                // 殴られた者の当たりの箱を r だけ広げた箱に、当たりの箱が掛かる仲間（BDS 1.26.70.3 で測った: 横は中心の差 12 まで・13 から外、
+                // 上は足の差 13 まで・14 から外。斜め (12,12) も届くので球ではなく箱）
+                let td = t.def();
+                let (hw, thw) = (fdef.width / 2.0 + r, td.width / 2.0);
+                let reach = (t.pos[0] - fp[0]).abs() <= hw + thw
+                    && (t.pos[2] - fp[2]).abs() <= hw + thw
+                    && t.pos[1] <= fp[1] + fdef.height + r
+                    && t.pos[1] + td.height >= fp[1] - r;
+                if td.id != fdef.id || !reach {
+                    continue;
+                }
+            } else if ai::dist2(t.pos, fp) > r * r {
+                continue;
+            } else if t.def().special != fsp || t.is_baby() {
                 continue;
             }
             if fsp == Special::Panda && t.variant != 6 {
                 continue; // broadcast_filters: panda_aggressive
+            }
+            // 知らされて狙い始めたゾンビピグリンは mob.warning（BDS 1.26.70.3: 殴られた 1 体のまわりの全員が鳴らす）
+            if same_id && t.ai.target != Some(p) {
+                let id = &t.def().id;
+                send_to(out, &t.viewers, &mob_sound(if t.is_baby() { "mob.warning.baby" } else { "mob.warning" }, t.eye(), id));
             }
             t.ai.target = Some(p);
             t.ai.angry_until = if fsp == Special::Silverfish { u64::MAX } else { t.age + 500 };

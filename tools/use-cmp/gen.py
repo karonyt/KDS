@@ -14,7 +14,7 @@ for i,l in enumerate(cases):
         x=px
     else:
         x=x0+2*i; px=x
-        c+=[s.replace('{x}',str(x)) for s in setup.split('|')]
+        c+=[s.replace('{x-1}',str(x-1)).replace('{x+1}',str(x+1)).replace('{x}',str(x)) for s in setup.split('|')]
     slot=3
     if item!='-':
         c.append(f'{P} 2 {item}'); slot=2

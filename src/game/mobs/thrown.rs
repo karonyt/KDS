@@ -669,6 +669,10 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                         // 鐘に当たると鳴る
                         let rid = terrain.block(shared, b);
                         super::bell::projectile_hit(sessions, shared, out, t.dim, b, rid, t.vel);
+                        // 的ブロック: 8 tick の信号
+                        if crate::game::blocks::state::short(&shared.blocks, rid) == "target" {
+                            crate::game::redstone::target_hit(t.dim, b, q, false);
+                        }
                         hit = Some((q, HitWhat::Block(face_of(q, b, *bx), b)));
                         break 'walk;
                     }

@@ -213,7 +213,7 @@ impl Snap {
             on_ground: m.on_ground,
             on_fire: m.fire_ticks > 0,
             riding: m.mount.is_some(),
-            riders: m.rider.is_some() as i32 + m.passenger.is_some() as i32,
+            riders: m.rider_count() as i32,
             named: m.name.is_some(),
             persistent: m.persistent,
             moving: m.vel[0].abs() + m.vel[2].abs() > 0.003,
@@ -720,7 +720,7 @@ impl Env for MEnv<'_, '_> {
             Q::IsMoving => bv(m.vel[0].abs() + m.vel[2].abs() > 0.003),
             Q::IsRiding => bv(m.mount.is_some()),
             Q::HasRider => bv(m.rider.is_some()),
-            Q::RiderCount => n((m.rider.is_some() as i32 + m.passenger.is_some() as i32) as f32),
+            Q::RiderCount => n(m.rider_count() as f32),
             Q::IsLeashed => bv(m.leash.is_some() || m.knot.is_some()),
             Q::LifeTime => n(m.age as f32 / 20.0),
             Q::TimeOfDay => n((self.w.time().rem_euclid(24000)) as f32 / 24000.0),
@@ -863,6 +863,9 @@ pub fn build(e: &EntityDef, idx: u32, groups: &[u16]) -> MobDef {
             super::defs::Control::None
         },
         saddle: false,
+        seats: if r.seat_list.is_empty() { vec![super::defs::Seat { pos: [0.0, 1.0, 0.0], min: 0, max: r.seat_count as u8, lock: None, rotate: None, rotate_fam: None }] } else { r.seat_list.clone() },
+        seat_count: r.seat_count,
+        families: r.families.clone(),
     });
     let retaliate = brain == Brain::Melee && !c.target.as_ref().is_some_and(|t| t.players) && c.hurt_by == Some(true);
     MobDef {

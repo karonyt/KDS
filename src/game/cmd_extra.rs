@@ -121,6 +121,13 @@ pub(crate) fn mob_on_mob(w: &mut W, rider: u64, ride: u64) -> bool {
     }
     let mobs = &mut w.ents.mobs;
     let Some(v) = mobs.list.get(&ride).filter(|x| x.dead.is_none()).map(|x| x.dim) else { return false };
+    // rideable の乗り物は seat_count まで（人 + もう乗っているモブ。BDS 1.26.70.3: ボートに 3 体めは乗らない）
+    if let Some(seats) = mobs.list.get(&ride).and_then(|x| x.def().ride.as_ref().map(|r| (r.seat_count.max(1), x.rider_count()))) {
+        let mobs_on = mobs.list.values().filter(|x| x.mount == Some(ride) && x.rid != rider && x.dead.is_none()).count();
+        if seats.1 + mobs_on >= seats.0 {
+            return false;
+        }
+    }
     // 乗っている先をたどって輪にならない
     let mut cur = Some(ride);
     for _ in 0..8 {
@@ -139,11 +146,13 @@ pub(crate) fn mob_on_mob(w: &mut W, rider: u64, ride: u64) -> bool {
     true
 }
 
-/// 乗っているモブを降ろす（見えている人へ外す絵）
+/// 乗っているモブを降ろす（見えている人へ外す絵）。ボートなどの席に座っていたら BDS 1.26.70.3 の /ride stop_riding と同じ
+/// immediate なし・rider_initiated あり（12/14 に撮った）
 pub(crate) fn unlink(x: &mut super::mobs::Mob, out: &mut super::players::Outbox) {
+    let seated = x.ai.ride_seat.is_some();
     if let Some(v) = x.mount.take() {
         for &c in &x.mount_sent {
-            out.push(c, crate::proto::packets::set_actor_link(v as i64, x.rid as i64, 0, true, false));
+            out.push(c, crate::proto::packets::set_actor_link(v as i64, x.rid as i64, 0, !seated, seated));
         }
         x.mount_sent.clear();
     }
@@ -239,7 +248,7 @@ pub fn ride(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                         n += 1;
                     }
                 }
-                let people: Vec<_> = w.ents.mobs.list.get(&r).map(|m| m.rider.iter().map(|x| x.0).chain(m.passenger.iter().map(|x| x.0)).collect()).unwrap_or_default();
+                let people: Vec<_> = w.ents.mobs.list.get(&r).map(|m| m.people().map(|x| x.0).collect()).unwrap_or_default();
                 for id in people {
                     super::mobs::ride::dismount(w.ents, w.sessions, id, w.out);
                     n += 1;

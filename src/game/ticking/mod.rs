@@ -19,6 +19,7 @@ pub mod liquid;
 pub mod nature;
 pub mod save;
 pub mod scaffold;
+pub mod portal;
 pub mod sulfur;
 pub mod tool_use;
 pub mod use_item;
@@ -630,6 +631,7 @@ fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Dripstone => nature::dripstone_random(tk, p, rid),
         K::Cauldron => cauldron::arm(tk, p, rid),
         K::Sulfur => sulfur::random(tk, p, rid),
+        K::Portal => portal::random(tk, p),
         K::Liquid { t: kind::Liq::Lava, .. } => nature::lava_random(tk, p),
         // 銅の錆び（copper.rs）
         _ if tk.info(rid).random => copper::random_tick(tk, p, rid),

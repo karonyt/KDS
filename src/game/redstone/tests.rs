@@ -931,3 +931,75 @@ fn jukebox_playing_signal() {
     assert!(matches!(h.kind([700, Y, 701]), K::Lamp { lit: false }));
     assert!(!toggled(&mut h), "下のホッパーが動き出す");
 }
+
+/// 的ブロックは伝導体でもある: 線で信号を入れると、付けたたいまつが消える（BDS 1.26.70.3: tools/use-cmp/conduct.py）
+#[test]
+fn target_conducts_to_torch() {
+    let mut h = H::new();
+    h.build(&[([11, Y, 0], wire()), ([12, Y, 0], b("target", &[])), ([13, Y, 0], torch("west"))]);
+    assert!(matches!(h.kind([13, Y, 0]), K::Torch { lit: true, .. }));
+    h.put([10, Y, 0], rsb());
+    h.run(10);
+    assert!(matches!(h.kind([13, Y, 0]), K::Torch { lit: false, .. }));
+    h.put([10, Y, 0], data().air);
+    h.run(10);
+    assert!(matches!(h.kind([13, Y, 0]), K::Torch { lit: true, .. }));
+}
+
+/// 矢が当たった的ブロック: 20 tick だけ強さを出し、付けたたいまつが消える
+#[test]
+fn target_hit_pulse() {
+    let mut h = H::new();
+    h.build(&[([12, Y, 0], b("target", &[])), ([13, Y, 0], torch("west")), ([11, Y, 0], wire())]);
+    let now = h.now;
+    h.e.target_hit(&data().t, &mut h.w, [12, Y, 0], 15, 20, now);
+    h.run(6);
+    assert!(matches!(h.kind([13, Y, 0]), K::Torch { lit: false, .. }));
+    assert_eq!(h.wire([11, Y, 0]), 15);
+    h.run(24);
+    assert!(matches!(h.kind([13, Y, 0]), K::Torch { lit: true, .. }));
+    assert_eq!(h.wire([11, Y, 0]), 0);
+    // 強さは面の中心からの離れ
+    assert_eq!(super::target_power([0, 0, 0], [0.5, 1.0, 0.5]), 15);
+    assert_eq!(super::target_power([0, 0, 0], [0.85, 1.0, 0.5]), 8);
+    assert_eq!(super::target_power([0, 0, 0], [0.3, 1.0, 0.5]), 11);
+    assert_eq!(super::target_power([0, 0, 0], [1.0, 0.5, 0.99]), 4);
+}
+
+/// スライム・ハチミツは伝導体、グロウストーン・シーランタン・ジュークボックスは違う（BDS 1.26.70.3）
+#[test]
+fn conductor_table_bds() {
+    let t = &data().t;
+    for n in ["slime", "honey_block", "target", "barrier", "redstone_lamp", "packed_ice", "soul_sand", "mud", "noteblock"] {
+        assert!(t.conductor(b(n, &[])), "{n} は伝導体");
+    }
+    for n in ["glass", "glowstone", "sea_lantern", "jukebox", "ice", "observer"] {
+        assert!(!t.conductor(b(n, &[])), "{n} は伝導体でない");
+    }
+}
+
+/// 向かい合わせのオブザーバー（クロック）をピストンで押しても、押した先で回り続ける（BDS 1.26.70.3: tools/use-cmp/obsclock.py）。
+/// 前は光ったまま動かされた方が消えず、止まっていた
+#[test]
+fn observer_clock_survives_push() {
+    let obs = |f: &str| b("observer", &[("minecraft:facing_direction", V::S(f))]);
+    let mut h = H::new();
+    h.build(&[([10, Y, 0], b("sticky_piston", &[("facing_direction", V::I(4))]))]);
+    h.put([11, Y, 0], obs("east"));
+    h.put([12, Y, 0], obs("west"));
+    h.run(40);
+    h.put([9, Y, 0], rsb());
+    h.run(20);
+    let t0 = h.now;
+    h.run(40);
+    let ons = |h: &H, p: P| h.w.log.iter().filter(|(t, q, r)| *t >= t0 && *q == p && matches!(data().t.kind(*r), K::Observer { on: true, .. })).count();
+    assert!(ons(&h, [12, Y, 0]) >= 3 && ons(&h, [13, Y, 0]) >= 3, "押した先で回っていない: {} {}", ons(&h, [12, Y, 0]), ons(&h, [13, Y, 0]));
+    // ひとつだけ動かされたオブザーバーも 1 回光る
+    let mut h = H::new();
+    h.build(&[([10, Y, 4], b("sticky_piston", &[("facing_direction", V::I(4))])), ([11, Y, 4], obs("up"))]);
+    let t0 = h.now;
+    h.put([9, Y, 4], rsb());
+    h.run(20);
+    assert!(h.w.log.iter().any(|(t, q, r)| *t >= t0 && *q == [12, Y, 4] && matches!(data().t.kind(*r), K::Observer { on: true, .. })));
+    assert!(matches!(h.kind([12, Y, 4]), K::Observer { on: false, .. }));
+}

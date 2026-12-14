@@ -114,7 +114,7 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
     let st = me.items[i].clone().unwrap();
     let front = super::place::side(p, face);
     // karo の hopperItemMove（担当 B。src/script/kevents_cont.rs）: 前の入れ物へ入れる・前へ落とす。止めたら何もしない（失敗の音）
-    let kh = crate::script::kevents_cont::hop_at(p, c.get(p));
+    let kh = crate::script::kevents_cont::hop_at(shared, p, c.get(p), Some(c.get(front)));
     // 前の入れ物へ入れた（BDS は音も煙も出さない）
     let mut into = false;
     let done = if dropper && c.name(c.get(front)) == "jukebox" {
@@ -362,12 +362,24 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             make(shared, "bucket", 0).map(Done::Swap).unwrap_or(Done::Used)
         }
         "powder_snow_bucket" => {
-            // 粉雪を置いて空のバケツに（BDS 1.26.70.3。12/10 までは落としていた）
-            if !c.replaceable(front) {
+            // 粉雪を置いて空のバケツに（BDS 1.26.70.3。12/10 までは落としていた）。
+            // 前がネザーゲートのマスでも置く（BDS 1.26.70.3: 粉雪が入り、つながったゲートは同じ tick に全部消える。粒・音なし。
+            // 12/14 までは置けずにバケツを落としていた＝「ディスペンサーの粉雪でネザーゲートを壊せない」）
+            let portal = fname == "portal";
+            if !c.replaceable(front) && !portal {
                 return Done::Drop;
             }
             let Some(rid) = state::of(&shared.blocks, "minecraft:powder_snow", &[]) else { return Done::Drop };
-            super::put(c, sessions, out, front, rid);
+            if portal {
+                // 周りへ知らせてゲートを連鎖で消す（Tk の set は隣を調べ直す）
+                let Some(w) = shared.world() else { return Done::Fail };
+                let mut q = Queue::default();
+                let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut q, 0);
+                tk.set(front, rid);
+                tk.flush();
+            } else {
+                super::put(c, sessions, out, front, rid);
+            }
             make(shared, "bucket", 0).map(Done::Swap).unwrap_or(Done::Used)
         }
         "sulfur_cube_bucket" => {

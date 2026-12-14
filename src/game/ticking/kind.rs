@@ -73,6 +73,8 @@ pub enum K {
     Cauldron,
     /// 濃い硫黄（1.26.70。上の水と下の熱で状態が変わり、蒸気を噴く。sulfur.rs）
     Sulfur,
+    /// ネザーゲート（地上でゾンビピグリンが湧く。portal.rs）
+    Portal,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -305,6 +307,7 @@ fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
         "pointed_dripstone" => return K::Dripstone,
         "cauldron" => return K::Cauldron,
         "potent_sulfur" => return K::Sulfur,
+        "portal" => return K::Portal,
         _ => {}
     }
     if let Some(c) = n.strip_suffix("_concrete_powder") {
@@ -353,6 +356,8 @@ fn build(shared: &Shared) -> Kinds {
             K::Icicle => true,
             // 濃い硫黄: 生成された物・前から置いてあった物にも状態と予約を入れる
             K::Sulfur => true,
+            // ネザーゲート: 地上でゾンビピグリンが湧く
+            K::Portal => true,
             K::Cauldron => state::get_i(b, rid, "fill_level") != Some(6),
             // 下がっている鍾乳石: しずくが大釜にたまる
             K::Dripstone => state::get_i(b, rid, "hanging") == Some(1),

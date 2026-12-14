@@ -1,0 +1,7 @@
+# main.go の cmd モードの命令の並び（「!close」の前）に足す（12/14。book.go の bookEdit を呼ぶ）
+				if strings.HasPrefix(line, "!book ") { // 本と羽ペンに書く（book.go）
+					bookEdit(conn, line)
+					fmt.Printf("[%s] > %s\n", name, line)
+					time.Sleep(time.Duration(gap) * time.Millisecond)
+					continue
+				}

@@ -72,6 +72,7 @@ pub mod ambient;
 pub mod push;
 /// 12/13 まで読むだけだった部品の metadata・体の動き（bp/entity/parts.rs）
 pub mod bp_parts;
+pub mod shulker;
 
 use crate::game::entities::Entities;
 use crate::game::items::{Rng, Stack};
@@ -143,6 +144,12 @@ pub struct Ai {
     pub jockey_to: Option<(u64, [f32; 3], u64)>,
     /// 乗っている席（乗り物から見た 横・上・前後。ride.rs の mob_riders と、見た目の 56）
     pub jockey_seat: Option<[f32; 3]>,
+    /// rideable の乗り物（ボート・トロッコ・馬など）に乗っているモブの席: 見た目の 56（席の位置 + 乗る者の高さ）・
+    /// 57/58（向きの固定）・59/60（rotate_rider_by）。BDS 1.26.70.3 と同じ（ride.rs の mob_riders）
+    pub ride_seat: Option<([f32; 3], Option<f32>, Option<f32>)>,
+    /// 乗った順（ride.rs の mob_riders。0 = まだ数えていない）と、送ったつながりの型（1 = 1 人目・2 = ほか）
+    pub ride_order: u64,
+    pub ride_link: u8,
 }
 
 pub struct Mob {
@@ -166,6 +173,8 @@ pub struct Mob {
     /// 洞窟で湧いた（上限を地上と分けて数える）
     pub cave: bool,
     pub name: Option<String>,
+    /// minecraft:npc の名前（112）・台詞（100）・ボタン（41）。npc.rs
+    pub npc: Option<Box<npc::Npc>>,
     pub sheared: bool,
     pub color: i32,
     pub equipment: Option<Stack>,
@@ -189,6 +198,8 @@ pub struct Mob {
     near2: f32,
     pub(crate) meta_dirty: bool,
     sent_flags: i64,
+    /// 最後に知らせた狙う相手（SetActorData 6。sync_aim）
+    sent_aim: Option<ConnId>,
     /// ポーションの効果
     pub effects: crate::game::effects::Effects,
     /// 虫食いで出すシルバーフィッシュの数（effect_fx.rs が出す）
@@ -249,8 +260,12 @@ pub struct Mob {
     pub stand: Option<Box<armor_stand::Stand>>,
     /// ほかのモブの防具・拾った印（gear.rs。無ければ None）
     pub gear: Option<Box<gear::Gear>>,
-    /// 2 人目の乗る人（ボートの後ろの席。ride.rs）
-    pub passenger: Option<(ConnId, u64)>,
+    /// 2 人目からの乗る人（乗った順。席は defs::RideDef::seat_for。ride.rs）
+    pub passengers: Vec<(ConnId, u64)>,
+    /// 乗っているモブの数（Mob.mount がこの乗り物。ride.rs の mob_riders が毎 tick 数える）。席は人のあとに並ぶ
+    pub mob_riders: u8,
+    /// 乗っている者の並び（人 → モブ）の印。変わったら全員のつながりを送り直す（ride.rs の mob_riders）
+    pub link_roster: u64,
     /// 乗り物・馬の持ち物（チェスト付きボート 27・馬 2・ロバ/ラバ/ラマ 16。馬の 0 番は鞍。ride.rs）
     pub inv: Option<Vec<Option<Stack>>>,
     /// ロバ・ラバ・ラマにチェストを付けた
@@ -262,9 +277,10 @@ pub struct Mob {
     /// スクリプトが決めた移動の速さ（EntityMovementComponent.setCurrentValue。None は表の値 d.speed）
     pub move_speed: Option<f32>,
     pub jump_hold: u16,
-    /// 村人の仕事場のブロック・治した回数（値引き）。ゾンビ村人が治る時（age。0 = 治していない）。villager.rs
+    /// 村人の仕事場のブロック・治療の割引（BDS の LowTierCuredDiscount・HighTierCuredDiscount。0 か負。trade.rs の priced）。
+    /// ゾンビ村人が治る時（age。0 = 治していない）。villager.rs
     pub job_site: Option<[i32; 3]>,
-    pub cured: u8,
+    pub cure: [i32; 2],
     pub convert_at: u64,
     /// ラマのじゅうたん（馬の鎧は inv の 1 番。ride.rs の body_item）
     pub decor: Option<Stack>,
@@ -348,6 +364,8 @@ pub enum Action {
 pub struct Mobs {
     pub list: crate::game::redstone::kind::Map<u64, Mob>,
     pub arrows: HashMap<u64, Arrow>,
+    /// 記録の矢・トライデントを読み戻したチャンク (次元, x, z)（store_chunk が記録の分を今のもので置き換えてよい）
+    pub shots_read: HashSet<(i32, i32, i32)>,
     /// 投げた物（雪玉・卵・パール・ポーション・瓶）
     pub thrown: HashMap<u64, thrown::Thrown>,
     /// 飛んでいるエンダーアイと、要塞の場所（eye.rs）
@@ -428,7 +446,7 @@ pub struct Mobs {
 
 impl Default for Mobs {
     fn default() -> Self {
-        Self { load_more: false, list: Default::default(), arrows: HashMap::new(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: Default::default(), unready: Default::default(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None, push: Default::default() }
+        Self { load_more: false, list: Default::default(), arrows: HashMap::new(), shots_read: Default::default(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: Default::default(), unready: Default::default(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None, push: Default::default() }
     }
 }
 
@@ -443,6 +461,21 @@ pub fn dbg() -> bool {
 // ---- パケット ----
 
 impl Mob {
+    /// 乗っている人（乗った順: 操る人 → 2 人目 → …）
+    pub fn people(&self) -> impl Iterator<Item = (ConnId, u64)> + '_ {
+        self.rider.into_iter().chain(self.passengers.iter().copied())
+    }
+
+    /// 乗っている人の数
+    pub fn rider_count(&self) -> usize {
+        self.rider.is_some() as usize + self.passengers.len()
+    }
+
+    /// 席を使っている数（人 + 乗っているモブ）
+    pub fn seated(&self) -> usize {
+        self.rider_count() + self.mob_riders as usize
+    }
+
     /// 体力の最大（個体ごとの値があればそれ。ウィザーは難しさで変わる。ほかは定義の値）
     /// 体力の最大。体力増強 1 段で +4（BDS 1.26.70.3: 牛に health_boost 5 段で 10→30・1 段で 14。12/13 測った）
     pub fn max_hp(&self) -> f32 {
@@ -463,6 +496,11 @@ impl Mob {
     }
     pub fn eye(&self) -> [f32; 3] {
         let d = self.def();
+        // シュルカー: BDS は大きさを 0.6 × 1.8 と送るが、体は 1 × 1 のマス（目はその真ん中。1.53 だと上のブロックの中から見ていて、
+        // 天井のある罠では人が見えず撃たなかった）
+        if d.id == shulker::ID {
+            return [self.pos[0], self.pos[1] + 0.5, self.pos[2]];
+        }
         [self.pos[0], self.pos[1] + d.height * 0.85, self.pos[2]]
     }
     pub fn chunk(&self) -> (i32, i32) {
@@ -567,34 +605,47 @@ impl Mob {
         // 行動パックのモブも（暮らしの振る舞いの印: 眠る・祝う・眺める・死んだふりなど。custom_ai/life.rs）
         let flags2 = if d.special != newmob::Special::None || custom { self.ai.x.hi } else { 0 } | vlife::sleep_flags(self) | bp_parts::flags2(self);
         let has_flags2 = d.special != newmob::Special::None || villager || custom || bp_parts::has_flags2(self);
-        let bed = vlife::bed_of(self);
+        let sleeping = vlife::is_sleeping(self);
         // ウィザー: 出てくる間の残り・3 つの頭の相手（wither.rs）。ガーディアン: レーザーの相手（guardian.rs）
         let wb = wither::meta(self);
         let beam = (d.special == newmob::Special::Guardian || (custom && self.ai.x.beam_uid != 0)).then(|| guardian::beam_target(self));
         let n = 9 + if self.stand.is_some() { armor_stand::META_KEYS } else { 0 } + self.name.is_some() as u32 + d.explode.is_some() as u32 + self.owner.is_some() as u32 + (self.leash.is_some() || self.knot.is_some()) as u32 + 3 * villager as u32
-            + if custom { 2 + !d.hitboxes.is_empty() as u32 } else { 0 }
+            + if custom { 2 } else { 0 }
             + self.beam.is_some() as u32
             + has_flags2 as u32
-            + bed.is_some() as u32
             + (!custom && self.mark != 0) as u32
             + (self.color2 != 0) as u32
             + (d.id == "minecraft:goat") as u32
+            + (d.id == "minecraft:blaze") as u32
             + (self.def().brain == Brain::Enderman) as u32
             + if wb.is_some() { 5 } else { 0 }
             + beam.is_some() as u32
-            + (d.id == npc::ID) as u32
+            + 5 * (d.id == npc::ID) as u32
             + tame::meta_count(self)
             + ambient::meta_count(self)
             + bp_parts::meta_count(self)
-            + self.ai.jockey_seat.is_some() as u32;
+            + shulker::meta_count(self)
+            + self.ai.jockey_seat.is_some() as u32
+            + 5 * (self.ai.jockey_seat.is_none() && self.ai.ride_seat.is_some()) as u32;
         w.varu32(n);
         if d.id == npc::ID {
+            // BDS 1.26.70.3: 39 HasNPC（これが無いとクライアントは NPC と思わず、触っても編集画面を出さない）・40・41・100・112（npc.rs）
+            let n = self.npc.as_deref().cloned().unwrap_or_default();
+            ty(w, 39, 0);
+            w.u8(1);
             ty(w, 40, 4);
             w.string(npc::NPC_DATA);
+            ty(w, 41, 4);
+            w.string(&n.actions);
+            ty(w, 100, 4);
+            w.string(&n.interact);
+            ty(w, 112, 4);
+            w.string(&n.raw_name);
         }
         // 効果の粒（131 = VisibleMobEffects。BDS 1.26.70.3 は 8・9 番（色・環境）を送らない。effects::Effects::visible）
         ty(w, 131, 7);
         w.vari64(self.effects.visible());
+        shulker::write_meta(self, w);
         ty(w, 0, 7);
         w.vari64(self.flags());
         ty(w, 2, 2);
@@ -627,10 +678,12 @@ impl Mob {
         w.f32(if custom || !self.is_baby() { k * d.scale } else { k });
         ty(w, 42, 1);
         w.i16(300);
+        // 眠っている村人は当たりを小さく（BDS 1.26.70.3: 幅 1・高さ 0.3。vlife.rs）
+        let (bw, bh) = if sleeping { (vlife::SLEEP_W, vlife::SLEEP_H) } else { (d.width, d.height) };
         ty(w, 53, 3);
-        w.f32(d.width * k);
+        w.f32(bw * k);
         ty(w, 54, 3);
-        w.f32(d.height * k);
+        w.f32(bh * k);
         if let Some((_, fuse, _)) = d.explode {
             ty(w, 55, 2);
             w.vari32(if self.ai.fuse >= 0 { (fuse * 20.0) as i32 - self.ai.fuse } else { (fuse * 20.0) as i32 });
@@ -644,6 +697,11 @@ impl Mob {
             ty(w, 82, 0);
             w.u8(self.color2 as u8);
         }
+        if d.id == "minecraft:blaze" {
+            // 溜めている（BDS 1.26.70.3: 撃つ前 4 秒だけ 22 = 1・flags 27 番。12/14 撮った）
+            ty(w, 22, 0);
+            w.u8((self.ai.x.lo & (1 << 27) != 0) as u8);
+        }
         if d.id == "minecraft:goat" {
             // 角の数（BDS は大人 2。送らないとクライアントは角なしで描く）
             ty(w, 122, 2);
@@ -655,44 +713,16 @@ impl Mob {
             w.vari32(d.mark_variant);
             ty(w, 104, 2);
             w.vari32(d.skin_id);
-            if !d.hitboxes.is_empty() {
-                // custom_hit_test（当たりの箱。BDS と同じ {Hitboxes: [{MaxX..PivotZ}]}）
-                let boxes = d
-                    .hitboxes
-                    .iter()
-                    .map(|h| {
-                        let mut c = Compound::default();
-                        let p = h.pivot;
-                        for (k, v) in [
-                            ("MaxX", p[0] + h.w / 2.0),
-                            ("MaxY", p[1] + h.h / 2.0),
-                            ("MaxZ", p[2] + h.w / 2.0),
-                            ("MinX", p[0] - h.w / 2.0),
-                            ("MinY", p[1] - h.h / 2.0),
-                            ("MinZ", p[2] - h.w / 2.0),
-                            ("PivotX", p[0]),
-                            ("PivotY", p[1]),
-                            ("PivotZ", p[2]),
-                        ] {
-                            c.insert(k, Value::Float(v));
-                        }
-                        Value::Compound(c)
-                    })
-                    .collect();
-                ty(w, 118, 5);
-                nbt::write_root(w, Enc::Network, "", &Value::Compound(Compound::default().with("Hitboxes", Value::List(10, boxes))));
-            }
+            // custom_hit_test（当たりの箱 118）は送らない。12/14 Earth: BDS 1.26.70.3 と同じバイト列の 118 を送ると、実機は
+            // ハンターのゲートを狙えず（照準・右クリック・左クリックとも素通り）、ゲートに入れなかった。送らない版を実機で試すと触れた。
+            // クライアントの当たりは collision_box（53/54）になる。殴る判定はサーバーの anticheat/combat.rs が hitboxes で見続ける
         }
         if has_flags2 {
             // flags の 64 番から（FlagsTwo: 出てくる・潜る・ソニックブーム・ダッシュの待ち・村人が眠る 76 など）
             ty(w, 92, 7);
             w.vari64(flags2);
         }
-        if let Some(b) = bed {
-            // 眠っているベッド（BedPosition）
-            ty(w, 28, 6);
-            w.vari32(b[0]).vari32(b[1]).vari32(b[2]);
-        }
+        // 眠っている村人のベッド（BedPosition 28）は送らない（BDS 1.26.70.3 も送らない。旗 76 と当たりの大きさだけ）
         if let Some((inv, uids, aerial)) = wb {
             // InvulnerableTicks（48）・TargetA/B/C（49〜51。無しは -1）・AerialAttack（52。半分以下で 0）
             ty(w, 48, 2);
@@ -721,6 +751,18 @@ impl Mob {
             // 乗っている席（RiderSeatPosition。人が乗るときの 56 と同じ。jockey.rs）
             ty(w, 56, 8);
             w.vec3(seat);
+        } else if let Some((seat, lock, rot)) = self.ai.ride_seat {
+            // ボート・トロッコなどの席（ride.rs の mob_riders。BDS 1.26.70.3 と同じ 56〜60。人の席は packets.rs）
+            ty(w, 56, 8);
+            w.vec3(seat);
+            ty(w, 57, 0);
+            w.u8(lock.is_some() as u8);
+            ty(w, 58, 3);
+            w.f32(lock.unwrap_or(181.0));
+            ty(w, 59, 0);
+            w.u8(rot.is_some() as u8);
+            ty(w, 60, 3);
+            w.f32(rot.unwrap_or(0.0));
         }
         if let Some(st) = &self.stand {
             // 防具立て: StructuralIntegrity・HurtTime・HurtDirection・姿勢（PoseIndex）
@@ -774,7 +816,7 @@ impl Mob {
             self.write_meta(w);
             custom::write_props(self, w); // entity properties
             // 乗っている人（protocol/entity_link.go）
-            let links: Vec<(u64, u8)> = self.rider.map(|r| (r.1, 1)).into_iter().chain(self.passenger.map(|p| (p.1, 2))).collect();
+            let links: Vec<(u64, u8)> = self.rider.map(|r| (r.1, 1)).into_iter().chain(self.passengers.iter().map(|p| (p.1, 2))).collect();
             w.varu32(links.len() as u32);
             for (uid, ty) in links {
                 w.vari64(self.rid as i64).vari64(uid as i64).u8(ty).bool(true).bool(false).f32(0.0);
@@ -905,7 +947,7 @@ impl Mobs {
         let d: &'static MobDef = &tables().defs[def];
         let mut ai = Ai { fuse: -1, ..Default::default() };
         if let Some((_, lo, hi)) = d.lays {
-            ai.egg_in = self.rng.range(lo, hi) * 20;
+            ai.egg_in = self.rng.range(lo, hi) * if newmob::fast() { 1 } else { 20 } / if newmob::fast() { 3 } else { 1 };
         }
         // 装備の表は湧いたときだけ振る（読み込み・変身は event が None。gear.rs が保存から読む）
         let mut rolled = vec![];
@@ -989,9 +1031,11 @@ impl Mobs {
             sent_at: 0,
             near2: 0.0,
             meta_dirty: false,
+            npc: None,
             effects: Default::default(),
             infest: 0,
             sent_flags: 0,
+            sent_aim: None,
             stats: d,
             groups: vec![],
             props: d.custom.and_then(custom::entity).map(|e| e.default_props()).unwrap_or_default(),
@@ -1025,14 +1069,16 @@ impl Mobs {
             mount_sent: HashSet::new(),
             stand: (d.brain == Brain::Stand).then(Default::default),
             gear: None,
-            passenger: None,
+            passengers: Vec::new(),
+            mob_riders: 0,
+            link_roster: 0,
             inv: None,
             chested: false,
             jump_strength,
             move_speed: d.speed_range.map(|(lo, hi)| lo + self.rng.f32() * (hi - lo)),
             jump_hold: 0,
             job_site: None,
-            cured: 0,
+            cure: [0, 0],
             convert_at: 0,
             decor: None,
             bds_extra: None,
@@ -1091,8 +1137,14 @@ impl Mobs {
             let m = self.list.get_mut(&rid).unwrap();
             newmob::init(m, shared, event, &mut self.rng);
         }
-        if d.id == npc::ID && self.list[&rid].name.is_none() {
-            self.list.get_mut(&rid).unwrap().name = Some("NPC".into());
+        if d.id == npc::ID {
+            let m = self.list.get_mut(&rid).unwrap();
+            if m.name.is_none() {
+                m.name = Some("NPC".into());
+            }
+            if m.npc.is_none() {
+                m.npc = Some(Box::new(npc::Npc { raw_name: m.name.clone().unwrap_or_default(), ..Default::default() }));
+            }
         }
         // クッション（置く・/summon・読み直し。hanging.rs）。/summon は白（BDS 1.26.70.3: Variant 15）
         if d.id == hanging::CUSHION {
@@ -1214,12 +1266,14 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
         c.insert("TradeExperience", Value::Int(t.exp));
         c.insert("TradeTier", Value::Int(t.tier()));
     }
-    // 村人の仕事場・治した回数・ゾンビ村人の治る残り（karo の名前。BDS は読まない）
+    // 村人の仕事場・ゾンビ村人の治る残り（karo の名前。BDS は読まない）
     if let Some(j) = m.job_site {
         c.insert("KaroJobSite", Value::List(3, j.iter().map(|&x| Value::Int(x)).collect()));
     }
-    if m.cured > 0 {
-        c.insert("KaroCured", Value::Byte(m.cured as i8));
+    // 治療の割引は BDS の欄に書く（BDS 1.26.70.3 の村人と同じ。12/13 までは KaroCured に回数を書いていた）
+    if m.cure != [0, 0] {
+        c.insert("LowTierCuredDiscount", Value::Int(m.cure[0]));
+        c.insert("HighTierCuredDiscount", Value::Int(m.cure[1]));
     }
     vlife::save(m, &mut c);
     tame::save(m, &mut c);
@@ -1258,6 +1312,12 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
     if let Some(n) = &m.name {
         c.insert("CustomName", Value::String(n.clone()));
         c.insert("CustomNameVisible", Value::Byte(1));
+    }
+    // NPC（BDS 1.26.70.3 と同じ欄。InterativeText は BDS の綴り）
+    if let Some(n) = m.npc.as_deref() {
+        c.insert("RawtextName", Value::String(n.raw_name.clone()));
+        c.insert("InterativeText", Value::String(n.interact.clone()));
+        c.insert("Actions", Value::String(n.actions.clone()));
     }
     if !tags.is_empty() {
         c.insert("Tags", Value::List(8, tags.iter().map(|t| Value::String(t.clone())).collect()));
@@ -1300,6 +1360,19 @@ pub(crate) fn generic_baby(d: &MobDef) -> bool {
         && !matches!(d.id.as_str(), "minecraft:piglin" | "minecraft:zombie_villager")
 }
 
+/// 治療の割引を読む（BDS の LowTierCuredDiscount・HighTierCuredDiscount）。
+/// 12/13 までの KDS は治した回数を KaroCured に書き、BDS の欄は読んでいなかった（BDS から持ってきた村人の割引が消えていた）。
+/// 両方あるときは強いほう（各欄の小さいほう）。KaroCured は 1 回以上なら、BDS で 1 回治したときの値（-25・-20）に読み替える
+/// （BDS は何度治しても割引が増えない。trade.rs の CURE_CAP）。保存では BDS の欄だけを書き、KaroCured は消える
+fn cure_of(c: &Compound) -> [i32; 2] {
+    let mut v = [c.int("LowTierCuredDiscount").unwrap_or(0).clamp(i32::MIN as i64, 0) as i32, c.int("HighTierCuredDiscount").unwrap_or(0).clamp(i32::MIN as i64, 0) as i32];
+    if c.int("KaroCured").unwrap_or(0) > 0 {
+        v[0] = v[0].min(-trade::CURE_CAP[0]);
+        v[1] = v[1].min(-trade::CURE_CAP[1]);
+    }
+    v
+}
+
 /// karo が書く（書かないことに意味がある）欄。これ以外の読んだ欄は bds_extra に取っておく
 fn karo_key(k: &str) -> bool {
     k.starts_with("Karo")
@@ -1308,7 +1381,9 @@ fn karo_key(k: &str) -> bool {
             "identifier" | "UniqueID" | "Pos" | "Rotation" | "Motion" | "OnGround" | "Fire" | "ActiveEffects" | "Persistent" | "Sheared" | "Color"
                 | "IsBaby" | "Age" | "InLove" | "BreedCooldown" | "Saddled" | "IsTamed" | "OwnerNew" | "LeasherID" | "Temper" | "Variant"
                 | "Offers" | "TradeExperience" | "TradeTier" | "Chested" | "ChestItems" | "CustomName" | "CustomNameVisible" | "Tags"
+                | "RawtextName" | "InterativeText" | "Actions"
                 | "Armor" | "Mainhand" | "Offhand" | "Pose" | "CanPickUpLoot" | "Sitting" | "properties"
+                | "LowTierCuredDiscount" | "HighTierCuredDiscount"
         )
 }
 
@@ -1444,6 +1519,14 @@ impl Mobs {
             m.color = *col as i32;
         }
         m.name = c.str("CustomName").map(String::from);
+        if m.def().id == npc::ID {
+            let raw = c.str("RawtextName").map(String::from).or_else(|| m.name.clone()).unwrap_or_default();
+            m.npc = Some(Box::new(npc::Npc {
+                raw_name: raw,
+                interact: c.str("InterativeText").unwrap_or("").to_string(),
+                actions: c.str("Actions").unwrap_or("").to_string(),
+            }));
+        }
         if let Some(Value::Short(f)) = c.get("Fire") {
             m.fire_ticks = *f as i32;
         }
@@ -1488,7 +1571,7 @@ impl Mobs {
                 m.job_site = Some([v[0], v[1], v[2]]);
             }
         }
-        m.cured = c.int("KaroCured").unwrap_or(0).clamp(0, 255) as u8;
+        m.cure = cure_of(&c);
         vlife::load(m, &c);
         m.raid_id = c.int("KaroRaid").unwrap_or(0).max(0) as u32;
         m.captain = c.int("KaroCaptain") == Some(1);
@@ -1538,6 +1621,15 @@ impl Mobs {
         rid
     }
 
+    /// そのチャンクのエンティティの記録を読み終えたか（ScriptAPI の createTickingArea の待ち）。
+    /// まだなら次の tick に読みに行かせる（ふだんのティック領域の読み込みは 1 秒に 1 回）
+    pub fn chunk_entities_loaded(&mut self, dim: i32, cx: i32, cz: i32) -> bool {
+        let ok = self.loaded.contains(&(dim, cx, cz));
+        if !ok {
+            self.load_more = true;
+        }
+        ok
+    }
     /// そのチャンクの記録を読み、モブを出す。読めないもの・知らないもの（落ちている物など）はそのまま残す。
     fn load_chunk(&mut self, shared: &Shared, cx: i32, cz: i32) {
         // BDS のワールドにある絵画・結び目（globals の actorprefix。0x32 が無いチャンクにもある）
@@ -1549,6 +1641,8 @@ impl Mobs {
         LOAD_US[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         LOAD_US[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         let Some(w) = shared.world() else { return };
+        // このチャンクの記録の矢・トライデントは読み戻した（store_chunk が今のもので置き換えてよい）
+        self.shots_read.insert((crate::game::dim::current(), cx, cz));
         let raw = w.raw_record(cx, cz, TAG_ENTITY, &shared.blocks, shared.fallback_block);
         if raw.is_none() && bds.is_empty() {
             return;
@@ -1570,8 +1664,28 @@ impl Mobs {
                 crate::game::loot::unpack_compound(shared, &mut c, p);
             }
             let id = c.str("identifier").unwrap_or("").to_string();
+            // 刺さったトライデント・矢（arrows.rs）
+            if arrows::is_saved_id(&id) {
+                if arrows::restore(self, shared, &c).is_some() {
+                    n += 1;
+                }
+                if let Some(sk) = from_bds {
+                    self.bds.taken_mob(sk);
+                }
+                continue;
+            }
             // 前と同じ番号で出す（BDS から取り込んだものは負の大きな数なので、新しい番号になる）
             self.reuse_rid = c.int("UniqueID").filter(|&u| u > 0).map(|u| u as u64);
+            // もう出ている（同じ番号・同じ種類）なら読まない。12/14 Earth: スクリプトが mobs のまだ読んでいないチャンクに出したゲートを
+            // save_all が記録へ書き、あとでそのチャンクを読むと同じゲートがもう 1 体、新しい番号（動的プロパティ空）で出ていた
+            // （「中央台帳と接続されていません」の D 級ゲート 40827033 と 40827035）
+            if let Some(u) = self.reuse_rid {
+                if self.list.get(&u).is_some_and(|m| m.dim == crate::game::dim::current() && m.def().id == id) {
+                    self.reuse_rid = None;
+                    keep.push(c);
+                    continue;
+                }
+            }
             // 絵画・結び目（hanging.rs）
             if hanging::is_hang_id(&id) {
                 let got = hanging::load(self, shared, &c);
@@ -1617,18 +1731,29 @@ impl Mobs {
         let Some(w) = shared.world() else { return };
         let d = crate::game::dim::current();
         let ids: Vec<u64> = self.list.values().filter(|m| m.chunk() == (cx, cz) && m.dim == d && !m.boss).map(|m| m.rid).collect();
+        // 刺さったトライデント・拾える矢（arrows.rs。12/13 まで保存していなかった）
+        let shots: Vec<u64> = self.arrows.values().filter(|a| a.dim == d && arrows::arrow_chunk(a) == (cx, cz) && arrows::savable(a)).map(|a| a.rid).collect();
         let old = w.raw_record(cx, cz, TAG_ENTITY, &shared.blocks, shared.fallback_block);
         // モブがいなくて記録も無いチャンクは書かない（12/11: 何もいないチャンクにも空の記録を書いていて、
         // 8 人が一度に離れると 648 チャンクぶんで 2.8 秒止まった）
-        if ids.is_empty() && old.as_ref().is_none_or(|r| r.is_empty()) {
+        if ids.is_empty() && shots.is_empty() && old.as_ref().is_none_or(|r| r.is_empty()) {
             return;
         }
+        // 記録の矢・トライデントは、読み戻してあれば今のもので置き換える（読んでいないチャンクの分はそのまま）
+        let shots_read = self.shots_read.contains(&(d, cx, cz));
         let mut keep: Vec<Compound> = old
             .map(|r| crate::world::source::read_block_entities(&r))
             .unwrap_or_default()
             .into_iter()
-            .filter(|c| tables().find(c.str("identifier").unwrap_or("")).is_none())
+            .filter(|c| {
+                let id = c.str("identifier").unwrap_or("");
+                tables().find(id).is_none() && !(shots_read && arrows::is_saved_id(id))
+            })
             .collect();
+        for &rid in &shots {
+            let tags = shared.ws.entity_tags.lock().unwrap().get(&rid).cloned().unwrap_or_default();
+            keep.push(arrows::save_nbt(&self.arrows[&rid], shared, &tags));
+        }
         let knots = self.knot_key_map();
         for &rid in &ids {
             let m = &self.list[&rid];
@@ -1647,6 +1772,13 @@ impl Mobs {
             for rid in ids {
                 self.remove(shared, rid, out);
             }
+            // 書いた矢・トライデントは手放す（次に読み込んだとき記録から戻す）
+            for rid in shots {
+                if let Some(a) = self.arrows.remove(&rid) {
+                    send_to(out, &a.viewers, &pk::remove_actor(rid as i64));
+                }
+            }
+            self.shots_read.remove(&(d, cx, cz));
         }
     }
 
@@ -1658,7 +1790,13 @@ impl Mobs {
 
     pub fn save_all(&mut self, shared: &Shared) {
         let mut out = Outbox::new();
-        let chunks: HashSet<(i32, i32, i32)> = self.loaded.iter().copied().chain(self.list.values().map(|m| (m.dim, m.chunk().0, m.chunk().1))).collect();
+        let chunks: HashSet<(i32, i32, i32)> = self
+            .loaded
+            .iter()
+            .copied()
+            .chain(self.list.values().map(|m| (m.dim, m.chunk().0, m.chunk().1)))
+            .chain(self.arrows.values().filter(|a| arrows::savable(a)).map(|a| (a.dim, arrows::arrow_chunk(a).0, arrows::arrow_chunk(a).1)))
+            .collect();
         for (d, cx, cz) in chunks {
             let _dim = crate::game::dim::enter(d);
             self.store_chunk(shared, cx, cz, false, &mut out);
@@ -1868,6 +2006,9 @@ impl Mob {
         self.immune_until = self.age + 10;
         self.last_damage = self.last_damage.max(dmg);
         self.health -= left;
+        if d.id == shulker::ID {
+            shulker::hurt(self, false);
+        }
         // 虫食い: 10% で 1〜2 匹
         if self.effects.has(crate::game::effects::INFESTED) {
             let mut r = Rng::new();
@@ -1882,7 +2023,10 @@ impl Mob {
             custom::hurt_note(self, hit);
         }
         // data は傷の種類（BDS は殴られたとき 2 = entity_attack。12/8 gt-join griefduel。ほかの種類は測っていないので 0 のまま）
-        send_to(out, &self.viewers, &pk::actor_event(self.rid, 2, cause_id(hit.cause)));
+        // 倒れる傷では出さない（BDS 1.26.70.3: 殴る・/damage・落ちるで倒れたときは死んだ知らせ 3 だけ）
+        if self.health > 0.0 {
+            send_to(out, &self.viewers, &pk::actor_event(self.rid, 2, cause_id(hit.cause)));
+        }
         // 減った体力を知らせる（BDS 1.26.70.3: 傷のたびに UpdateAttributes の minecraft:health。12/10 までは送っていなかった）
         let max = self.max_hp();
         send_to(out, &self.viewers, &pk::update_attributes(self.rid, &[pk::Attr { name: "minecraft:health", min: 0.0, max, value: self.health.max(0.0), default: max }], 0));
@@ -1890,7 +2034,7 @@ impl Mob {
         if hit.player.is_some() && hit.cause == "entity_attack" && d.id == "minecraft:villager_v2" {
             send_to(out, &self.viewers, &pk::actor_event(self.rid, 22, 0));
         }
-        if let Some(f) = hit.from {
+        if let Some(f) = hit.from.filter(|_| d.id != shulker::ID) {
             // BDS 1.26.70.3 で tick ごとの位置を測った（12/10 tools/use-cmp/hit.py）: 横 0.4・上 0.4 で飛び出し、
             // 1 tick めは地面の摩擦（0.546）が効いて、そのあと空気（0.91）。横は 0.40→0.22→0.20→0.18、合わせて約 2.0 ブロック・高さ 1.15。
             // 地面にいたかは変えない（体の動きが「動く前に地面にいたか」で摩擦を決める）。
@@ -1936,9 +2080,15 @@ impl Mob {
     /// 傷つけられて怒る・逃げる（ai::on_hurt）。狙い始めたら mob.warning（BDS 1.26.70.3: ハスク・クモ・ハチ・アイアンゴーレム。目の高さ）。
     pub fn anger(&mut self, by: Option<ConnId>, rng: &mut Rng, out: &mut Outbox) {
         // アイアンゴーレムは、怒っている相手を別に覚えている（golem.rs）
-        let aimed = |m: &Mob| m.ai.target.is_some() || (m.def().id == "minecraft:iron_golem" && m.ai.x.owner.is_some() && m.ai.x.until > m.age);
+        let aimed = |m: &Mob| m.aim().is_some();
         let had = aimed(self);
         ai::on_hurt(self, by, rng);
+        // 人に倒されたモブは、どの種類でも倒した人を狙った形になる（BDS 1.26.70.3: ブタ・パンダ・オオカミなど、一撃で倒すと
+        // 死んだ知らせのあとに SetActorData 6 = 倒した人と mob.warning。落ちる・/damage で倒れたときは無い。牛・羊は殴られただけでは狙わない）
+        let d = self.def();
+        if let (Some(p), true) = (by, self.health <= 0.0 && !aimed(self) && self.stand.is_none() && self.hang.is_none() && d.vehicle.is_none() && d.id != npc::ID) {
+            self.ai.target = Some(p);
+        }
         // アイアンゴーレムは、自分を傷つけた人にやり返す（BDS 1.26.70.3: 矢でも雪玉でも mob.warning。12/10 までは村人を殴った人だけだった）。
         // 人が作ったゴーレム（build.rs）は人にやり返さない
         if let (true, Some(p)) = (self.def().id == "minecraft:iron_golem" && !self.player_made, by) {
@@ -1946,12 +2096,49 @@ impl Mob {
             self.ai.x.until = self.age + 600;
             self.ai.x.prey = None;
         }
-        if !had && aimed(self) && self.health > 0.0 && self.dead.is_none() {
+        // 倒れる一撃でも鳴らす（BDS 1.26.70.3: ゾンビピグリン・オオカミ・ゴーレム・ハチ・パンダ・ラマ・シロクマを一撃で倒すと、
+        // 死んだ知らせのあとに mob.warning が 1 回。反撃はしない）
+        if !had && aimed(self) && self.dead.is_none() {
             let id = self.def().id.clone();
             send_to(out, &self.viewers, &mob_sound(if self.is_baby() { "mob.warning.baby" } else { "mob.warning" }, self.eye(), &id));
         }
+        // 倒れたモブは tick で回らないので、ここで知らせる
+        self.sync_aim(out);
+    }
+    /// 狙っている人（アイアンゴーレムは怒っている相手を別に覚えている。golem.rs）
+    pub(crate) fn aim(&self) -> Option<ConnId> {
+        self.ai.target.or(if self.def().id == "minecraft:iron_golem" && self.ai.x.until > self.age { self.ai.x.owner } else { None })
+    }
+    /// 狙う人が変わったら SetActorData の Target（6）だけを送る（BDS 1.26.70.3: 狙うと 6 = 人の id、やめると 6 = 0。ほかの値は付けない）
+    fn sync_aim(&mut self, out: &mut Outbox) {
+        let aim = self.aim();
+        if aim == self.sent_aim || self.stand.is_some() || self.hang.is_some() {
+            return;
+        }
+        self.sent_aim = aim;
+        // ガーディアンのレーザーも 6 を使う（guardian.rs が送る）
+        if self.def().special == newmob::Special::Guardian || self.beam_uid_set() {
+            return;
+        }
+        let uid = aim.and_then(|p| AIM_RIDS.lock().ok().and_then(|r| r.iter().find(|x| x.0 == p).map(|x| x.1))).unwrap_or(0) as i64;
+        let p = packet(39, |w| {
+            w.varu64(self.rid);
+            w.varu32(1);
+            w.varu32(6).varu32(7).u8(7);
+            w.vari64(uid);
+            w.varu32(0);
+            w.varu32(0);
+            w.varu64(0);
+        });
+        send_to(out, &self.viewers, &p);
+    }
+    fn beam_uid_set(&self) -> bool {
+        self.def().custom.is_some() && self.ai.x.beam_uid != 0
     }
 }
+
+/// 人の接続 → runtime id（狙う相手の知らせ用。tick のはじめに作り直す）
+static AIM_RIDS: std::sync::Mutex<Vec<(ConnId, u64)>> = std::sync::Mutex::new(Vec::new());
 
 /// 傷の出来事（2）の data = 傷の種類の番号（統合版の ActorDamageCause）。
 /// BDS で見たのは 殴る 2（12/8）と 日光で燃える 7（12/10 ゾンビ馬）。ほかは番号の表から。
@@ -1986,6 +2173,8 @@ fn cause_id(cause: &str) -> i32 {
         "campfire" => 32,
         "soul_campfire" => 33,
         "mace_smash" => 34,
+        // /damage の種類なし（BDS 1.26.70.3: -1）
+        "none" => -1,
         _ => 0,
     }
 }
@@ -2112,7 +2301,7 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     use crate::game::effects;
     use crate::game::survival;
     let Some(a) = sessions.get(&attacker) else { return };
-    if a.dead || a.game_mode == 6 || a.permission == crate::config::Permission::Visitor {
+    if a.dead || a.game_mode == 6 || a.permission == crate::config::Permission::Visitor || a.ability_denied(crate::proto::packets::ability::ATTACK_MOBS) {
         return;
     }
     let Some(m) = ents.mobs.list.get_mut(&target) else { return };
@@ -2220,9 +2409,13 @@ pub fn interact_text(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, s
     }
     let Some(m) = ents.mobs.list.get(&target) else { return String::new() };
     let d = m.def();
-    let held = sessions.get(&id).and_then(|s| s.inv.held()).is_some();
+    let held_item = sessions.get(&id).and_then(|s| s.inv.held());
+    let held = held_item.is_some();
+    if let Some(t) = life::leash_text(m, id, held_item.is_some_and(|h| shared.tables.name(h.id) == "minecraft:lead")) {
+        return t.into();
+    }
     match d.id.as_str() {
-        "minecraft:npc" => "action.interact.talk".into(),
+        "minecraft:npc" => sessions.get(&id).map(npc::interact_text).unwrap_or("action.interact.talk").into(),
         "minecraft:villager" | "minecraft:villager_v2" | "minecraft:wandering_trader" => "action.interact.trade".into(),
         "minecraft:armor_stand" => "action.interact.armorstand.equip".into(),
         _ if d.vehicle.is_some() && m.rider.is_none() => {
@@ -2265,6 +2458,19 @@ pub fn player_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessi
         if !armor_stand::interact(ents, sessions, shared, id, target, click, out) {
             life::interact(ents, sessions, shared, id, target, out, rng);
         }
+        return;
+    }
+    // NPC: 会話・編集の画面（npc.rs。BDS 1.26.70.3 はクリエイティブでもサバイバルでも NpcDialogue open を送る）
+    if ents.mobs.list.get(&target).is_some_and(|m| m.def().id == npc::ID) {
+        npc::interact(ents, sessions, id, target, out);
+        return;
+    }
+    // 眠っている村人に触る: 起きるだけ（取引の画面は開かない。BDS 1.26.70.3。vlife.rs）
+    if ents.mobs.list.get_mut(&target).is_some_and(vlife::wake) {
+        return;
+    }
+    // リード（アレイ・馬なども、ほかの触り方より先。life.rs）
+    if life::leash_interact(ents, sessions, shared, id, target, out) {
         return;
     }
     if newmob::interact(ents, sessions, shared, id, target, out) {
@@ -2372,8 +2578,9 @@ fn open_trade(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
     }
     let window = shared.bw().lock().unwrap().window();
     // 値段はその人ごと（村の英雄の効果）
-    let view = st.view(m.cured, s.body.effects.level(crate::game::effects::VILLAGE_HERO), vlife::reputation(m, s));
-    let nbt = trade::offers_nbt(&view, true, &shared.tables, &shared.blocks);
+    let (hero, rep) = (s.body.effects.level(crate::game::effects::VILLAGE_HERO), vlife::reputation(m, s));
+    let view = st.view(m.cure, hero, rep);
+    let nbt = trade::client_offers_nbt(st, m.cure, hero, rep, &shared.tables, &shared.blocks);
     out.push(id, trade::update_trade(window, st.tier(), target as i64, s.runtime_id as i64, &name, &nbt));
     s.trading = Some(trade::OpenTrade { villager: target, window, offers: view, exp: st.exp });
     m.ai.goal = None;
@@ -2402,26 +2609,31 @@ pub fn traded(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
         }
     }
     let up = st.tier() > before;
-    m.meta_dirty = true;
-    if let Some(s) = sessions.get(&id) {
-        vlife::on_trade(m, s, done.iter().map(|d| d.1 as i32).sum());
+    // done が空 = 取引の要求を断った: 回数は変えず、画面（UpdateTrade）だけ送り直す。
+    // クライアントは押した時点で自分の画面の回数を進めてしまうので、送り直さないと「品は動かないのに回数だけ上限」に見える（12/14 運営の報告）
+    if !done.is_empty() {
+        m.meta_dirty = true;
+        if let Some(s) = sessions.get(&id) {
+            vlife::on_trade(m, s, done.iter().map(|d| d.1 as i32).sum());
+        }
+        send_to(out, &m.viewers, &pk::actor_event(villager, 23, 0)); // VillagerHappy
     }
-    send_to(out, &m.viewers, &pk::actor_event(villager, 23, 0)); // VillagerHappy
     let pos = m.center();
     let name = m.name.clone().unwrap_or_else(|| custom_trade(m.def()).map(|t| t.name.clone()).or_else(|| m.def().professions.iter().find(|p| p.variant == m.variant).map(|p| p.name.clone())).unwrap_or_default());
     let st = m.trade.as_ref().unwrap();
     let tier = st.tier();
     if dbg() {
-        eprintln!("取引: {villager} と {:?} が通った（村人の経験 {}・段 {tier}{}）", done, st.exp, if up { "・上がった" } else { "" });
+        eprintln!("取引: {villager} と {:?} が通った/送り直し（村人の経験 {}・段 {tier}{}）", done, st.exp, if up { "・上がった" } else { "" });
     }
     if up {
         // 段が上がった（BDS: 緑の粒と音）
         send_to(out, &m.viewers, &mob_sound("levelup", pos, &m.def().id));
     }
     if let Some(s) = sessions.get_mut(&id) {
-        let view = st.view(m.cured, s.body.effects.level(crate::game::effects::VILLAGE_HERO), vlife::reputation(m, s));
+        let (hero, rep) = (s.body.effects.level(crate::game::effects::VILLAGE_HERO), vlife::reputation(m, s));
+        let view = st.view(m.cure, hero, rep);
         if let Some(t) = s.trading.as_mut().filter(|t| t.villager == villager) {
-            let nbt = trade::offers_nbt(&view, true, &shared.tables, &shared.blocks);
+            let nbt = trade::client_offers_nbt(st, m.cure, hero, rep, &shared.tables, &shared.blocks);
             t.offers = view;
             t.exp = st.exp;
             out.push(id, trade::update_trade(t.window, tier, villager as i64, s.runtime_id as i64, &name, &nbt));
@@ -2442,6 +2654,10 @@ pub fn summon_ex(ents: &mut Entities, shared: &Shared, def: usize, pos: [f32; 3]
     let rid = ents.mobs.spawn_ex(shared, def, pos, yaw, true, Some(event.unwrap_or("minecraft:entity_spawned")));
     if let Some(m) = ents.mobs.list.get_mut(&rid) {
         if name.is_some() || m.def().id != npc::ID {
+            // NPC は 112（NameRawText）も同じ名前（BDS 1.26.70.3: /summon npc ... Bob → 4=Bob・112=Bob）
+            if let (Some(n), Some(x)) = (name.as_ref(), m.npc.as_deref_mut()) {
+                x.raw_name = n.clone();
+            }
             m.name = name;
         }
         // バニラの出来事: 飼い慣らす（馬・ロバなど。BDS の minecraft:on_tame）
@@ -2550,6 +2766,19 @@ fn difficulty_scale(dmg: f32, difficulty: i32) -> f32 {
     }
 }
 
+/// tick の間、モブは ents.mobs から取り出して動かしている（take）。そのままスクリプトの before（entityHurt など）を呼ぶと、
+/// JS からはどのモブも見えない（殴ったゾンビの isValid が false・getComponent が読めない。12/13 カスタムの盾が防げなかった）。
+/// f の間だけ取り出したものを ents.mobs へ戻す（入れ替えるだけ。f の中で m を使わないこと）。
+pub(crate) fn lend<R>(m: &mut Mobs, ents: &mut Entities, f: impl FnOnce() -> R) -> R {
+    if !crate::script::active() {
+        return f();
+    }
+    std::mem::swap(m, &mut ents.mobs);
+    let r = f();
+    std::mem::swap(m, &mut ents.mobs);
+    r
+}
+
 /// 1 tick 進める（Entities::tick から呼ぶ）。
 pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
     let started = std::time::Instant::now();
@@ -2602,6 +2831,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         })
         .collect();
     // 次元ごとのプレイヤー（モブが見る・狙うのは同じ次元の人だけ）
+    if let Ok(mut r) = AIM_RIDS.lock() {
+        r.clear();
+        r.extend(players.iter().map(|p| (p.id, p.rid)));
+    }
     let by_dim: [Vec<PlayerView>; crate::game::dim::SLOTS] = std::array::from_fn(|d| players.iter().filter(|p| crate::game::dim::idx(p.dim) == d).cloned().collect());
     let difficulty = shared.body.difficulty();
     bp_parts::DIFF.store(difficulty.clamp(0, 3) as u8, std::sync::atomic::Ordering::Relaxed);
@@ -2824,6 +3057,15 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             }
             continue;
         }
+        // 体力が 0 になったモブ（人の一撃で倒れたなど。人の攻撃は tick の外で入る）は、もう考えない・殴らない。
+        // 前は死ぬ判定（下の died）より先に think と殴るが動き、殴られて怒ったゾンビピグリン・オオカミ・ゴーレムなどが
+        // 倒れる tick に反撃していた（BDS 1.26.70.3 は倒れたモブは反撃しない）。倒れ始めたウィザーは wither.rs が動かす
+        if mob.health <= 0.0 && mob.def().id != wither::ID {
+            if !died.contains(&rid) {
+                died.push(rid);
+            }
+            continue;
+        }
         let c = mob.chunk();
         if !near_set.contains(&(mob.dim, c.0, c.1)) && !shared.ws.in_ticking_area_in(mob.dim, c) {
             continue; // 遠いモブは止める
@@ -2908,7 +3150,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         let lava = physics::in_lava(terrain, shared, mob.pos)
             || [(-hw, -hw), (-hw, hw), (hw, -hw), (hw, hw)].iter().any(|&(dx, dz)| physics::in_lava(terrain, shared, [mob.pos[0] + dx, mob.pos[1] + 0.01, mob.pos[2] + dz]))
             || matches!(cauldron, Some((_, true)));
-        let idle = driven || mob.rail || ((mob.on_ground || !d.gravity) && mob.ai.goal.is_none() && mob.vel.iter().all(|v| v.abs() < 1e-3) && !water && mob.age % 20 != 0);
+        // 眠っている村人は体を動かさない（ベッドの上 +0.6 に浮いたまま。vlife.rs の sleep_pose）
+        let idle = driven || mob.rail || vlife::is_sleeping(mob) || ((mob.on_ground || !d.gravity) && mob.ai.goal.is_none() && mob.vel.iter().all(|v| v.abs() < 1e-3) && !water && mob.age % 20 != 0);
         if !idle {
             let yaw0 = mob.yaw;
             ai::steer(mob, &mut ai::Ctx { sh: shared, t: terrain, players, tick: now, rng: &mut rng, sky, difficulty, path_budget: &mut path_budget, actions: &mut actions }, water);
@@ -2994,7 +3237,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 mob.fall += before_y - mob.pos[1];
             }
             // 乗り物は落ちても傷つかない（TNT 付きトロッコだけは落ちると爆発する: cart.rs）
-            if water || d.families.iter().any(|f| f == "chicken") || (matches!(d.brain, Brain::Vehicle | Brain::Stand) && d.id != "minecraft:tnt_minecart") {
+            if water || d.families.iter().any(|f| f == "chicken" || f == "blaze") || (matches!(d.brain, Brain::Vehicle | Brain::Stand) && d.id != "minecraft:tnt_minecart") {
                 mob.fall = 0.0;
             }
             if landed {
@@ -3023,6 +3266,13 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             let boat_top = if d.vehicle == Some(defs::VehicleKind::Boat) { hull::water_top(terrain, shared, mob.pos) } else { None };
             if let Some(top) = boat_top {
                 hull::float(mob, top);
+            } else if water && d.families.iter().any(|f| f == "axolotl") {
+                // ウーパールーパーは浮かない（BDS の axolotl.json に behavior.float が無い。水の中で沈んで底を歩く・泳ぐ）。
+                // 前は陸の動物と同じく水面へ浮き上がり、水中で浮きっぱなしだった（12/14 運営）。水中の重力は Java の 0.02/4 ほどでゆっくり沈む
+                mob.vel[1] = mob.vel[1] * 0.8 - 0.005;
+                let wd = d.bpx.as_deref().and_then(|x| x.water_drag).unwrap_or(0.8);
+                mob.vel[0] *= wd;
+                mob.vel[2] *= wd;
             } else if water {
                 mob.vel[1] = mob.vel[1] * 0.8 - 0.02;
                 // 浮く（behavior.float。Java の FloatGoal: 足から水面まで 0.4 より深い間だけ上へ）。
@@ -3046,6 +3296,19 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 mob.vel[1] = (mob.vel[1] - 0.08) * 0.98;
                 if d.families.iter().any(|f| f == "chicken") {
                     mob.vel[1] = mob.vel[1].max(-0.1); // ニワトリはゆっくり落ちる
+                }
+                // ブレイズ: ふだんはゆっくり降りる（落ちる速さ ×0.6）。狙う人の目が自分の目より上なら上がる（Java の Blaze.aiStep・customServerAiStep。
+                // BDS の blaze.json も physics（重力あり）・navigation.walk）。前は重力なしで、湧いた高さに浮いたまま降りなかった（12/14 運営）
+                if d.id == "minecraft:blaze" {
+                    if mob.vel[1] < 0.0 {
+                        mob.vel[1] *= 0.6;
+                    }
+                    let eye = mob.pos[1] + d.height * 0.85;
+                    if let Some(p) = mob.ai.target.and_then(|t| players.iter().find(|p| p.id == t)) {
+                        if p.eye[1] > eye + 0.5 {
+                            mob.vel[1] += (0.3 - mob.vel[1]) * 0.3;
+                        }
+                    }
                 }
                 // 地面の滑り（氷・スライム・行動パックの friction。bp/block.rs の slip）
                 mob.slip = if was_ground {
@@ -3197,6 +3460,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         if mob.health <= 0.0 && !died.contains(&rid) {
             died.push(rid);
         }
+        mob.sync_aim(out);
         // 送る（動いたときだけ・2 tick に 1 回）
         let flags = mob.flags();
         if flags != mob.sent_flags {
@@ -3302,6 +3566,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     raid::tick(&mut m, shared, ents, sessions, out, &mut rng, difficulty, &by_dim[0]);
     // アイアンゴーレム（golem.rs）・ファントム（phantom.rs）・ラヴェジャーに乗る襲撃者（ride.rs）
     golem::tick(&mut m, shared, sessions, out, &mut rng, &players, difficulty);
+    shulker::tick(&mut m, shared, out, &mut rng);
     zhunt::tick(&mut m, shared, out, &mut rng, difficulty);
     for a in llama::tick(&mut m) {
         do_action(&mut m, a, shared, ents, sessions, out, &mut rng, difficulty);
@@ -3313,7 +3578,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     phantom::tick(&mut m, shared, sessions, &mut rng, difficulty);
     // 子供のゾンビの仲間のジョッキー（jockey.rs。乗る相手を探す・乗り物を狙う相手へ向かわせる）
     jockey::tick(&mut m, &players);
-    ride::mob_riders(&mut m, out);
+    // ボート・トロッコが、ふれたモブを乗せる（ride.rs）
+    ride::pull_in(&mut m);
+    ride::mob_riders(&mut m, sessions, out);
     vdoor::tick(&mut m, shared, sessions, out);
     door_break::tick(&mut m, shared, sessions, out, &mut rng);
     ravager::tick(&mut m, shared, ents, sessions, out, &mut rng);
@@ -3419,6 +3686,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         mob.viewers.retain(|v| sessions.get(v).is_some_and(|s| s.state == State::InGame));
         mob.first_sounds.clear();
     }
+    // 矢・トライデント（あとから来た人・入り直した人・読み戻したもの）
+    arrows::show_arrows(&mut m, &players, sessions, now, out);
     ph.push(("見せる", started.elapsed().as_micros()));
     if started.elapsed().as_millis() >= 30 {
         let mut prev = 0;
@@ -3480,13 +3749,17 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 // スクリプトの entityHurt の damagingEntity・entityHitEntity
                 crate::script::events::mob_melee(mb, s);
             }
+            let (fire_ticks, baby) = (mb.fire_ticks, mb.is_baby());
             // attack 0（Earth のゴブリンなど。傷はスクリプトが付ける）も、BDS は体力を変えずに hurt と吹き飛ばしを出す
-            let (dealt, landed) = if dmg > 0.0 {
-                let x = crate::game::survival::hurt(s, shared, dmg, src);
-                (x, x > 0.0)
-            } else {
-                (0.0, crate::game::survival::hurt_zero(s, &src))
-            };
+            // beforeEvents.entityHurt の間は、取り出したモブを ents へ戻す（殴ったモブが JS から見える。lend）
+            let (dealt, landed) = lend(m, ents, || {
+                if dmg > 0.0 {
+                    let x = crate::game::survival::hurt(s, shared, dmg, src);
+                    (x, x > 0.0)
+                } else {
+                    (0.0, crate::game::survival::hurt_zero(s, &src))
+                }
+            });
             // 腕を振る: BDS 1.26.70.3 は ActorEvent 4（ゾンビ・ウィザースケルトン・ゾグリン・ゴーレムで同じ。12/13 測った）。12/13 までは Animate 1 だった
             send_to(out, &viewers, &pk::actor_event(mob, 4, 0));
             // BDS は殴るたびに LevelSoundEvent attack（音はモブの種類で決まる。12/8 gt-join griefconv）。
@@ -3502,12 +3775,12 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 let l = (vx * vx + vz * vz).sqrt().max(1e-3);
                 // 0.4/0.4（BDS のゾンビ・ハスク・ヴィンディケーターで測った・griefduel-p とも同じ。combat.rs でネザライトの耐性も）・ホグリン/ゾグリンは放り上げる（more2::toss）
                 let kb = crate::game::combat::knockback([vx / l, vz / l], 0, false, crate::game::combat::kb_resist(s, shared));
-                let v = more2::toss(d, mb.is_baby(), kb, 0.0);
+                let v = more2::toss(d, baby, kb, 0.0);
                 // apply_knockback_rules（このモブが殴った相手の飛び方。bp_parts.rs）
                 let v = bp_parts::knock_rule(d, [vx / l, vz / l], crate::game::combat::kb_resist(s, shared), s.body.swimming).unwrap_or(v);
                 let p = pk::set_actor_motion(s.runtime_id, v, 0);
                 out.broadcast(sessions, &p, None);
-                if mb.fire_ticks > 0 && d.undead {
+                if fire_ticks > 0 && d.undead {
                     let s = sessions.get_mut(&target).unwrap();
                     // 燃えているアンデッドに殴られると燃える。BDS（普通）は最後の一撃から 1.25 秒ほどで消え、火の傷は 1 回（12/8 BDS で撮った。ほかの難しさは未確認）
                     crate::game::survival::set_on_fire(s, 25);
@@ -3569,8 +3842,8 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 _ => 0,
             };
             let v = if fireball == 4 {
-                // シュルカーの弾: まず上へ少し・そこから追う
-                [v[0] * 0.2, 0.3, v[2] * 0.2]
+                // シュルカーの弾: 止まった所から、軸に沿って追う（arrows::shulker_steer）
+                [0.0; 3]
             } else if fireball == 5 {
                 // ラマの唾: power 1.5・少し上へ。山なりは横の距離 ×0.1（BDS 1.26.66 でオオカミへ吐いた唾の向きが約 −5° だったのに合わせた。
                 // Java の ×0.2 だと重力 0.06 でも小さい相手の上を越える）
@@ -3586,6 +3859,14 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
             let rid = shared.next_entity_id();
             let off = if fireball == 1 { 2.5 } else { 0.3 };
             let start = [from[0] + v[0] * off, from[1] + if fireball == 1 { v[1] * off } else { 0.0 }, from[2] + v[2] * off];
+            // シュルカーの弾は相手の向きへ横に 1 ブロック・足元から 0.69 の所に出る（BDS 1.26.70.3: (2996.5, 100, 6.5) のシュルカーが
+            // (3000.5, 101, 0.5) の人へ撃った弾は (2997.05, 100.69, 5.67) に出た）
+            let start = if fireball == 4 {
+                let h = horiz.max(1e-3);
+                [mb.pos[0] + dx / h, mb.pos[1] + 0.69, mb.pos[2] + dz / h]
+            } else {
+                start
+            };
             let homing = if fireball == 4 { mb.ai.target } else { None };
             let ex = arrows::ArrowEx { fireball, homing, tip: if fireball == 0 { arrows::mob_tip(&d.id) } else { 0 }, ..Default::default() };
             let a = Arrow { rid, pos: start, vel: v, owner: mob, owner_name: d.id.trim_start_matches("minecraft:").to_string(), age: 0, stuck: false, viewers: mb.viewers.clone(), shooter: None, ex, dim: mb.dim };
@@ -3593,7 +3874,8 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
             send_to(out, &a.viewers, &p);
             let sound = match fireball {
                 1 => "shoot",
-                2 => "blaze.shoot",
+                // ブレイズ: BDS 1.26.70.3 は shoot（12/14 撮った。blaze.shoot ではない）
+                2 => "shoot",
                 4 => "shulker.shoot",
                 5 => "spit",
                 _ => "bow",
@@ -4214,7 +4496,7 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             // 下へ 8 まで、立てる所を探す
             let mut found = false;
             for _ in 0..8 {
-                if path::walkable(&mut m.terrain, shared, [x, y, z], 2, true) {
+                if path::walkable(&mut m.terrain, shared, [x, y, z], 2, true) && spawn::floor_ok(&mut m.terrain, shared, [x, y - 1, z]) {
                     found = true;
                     break;
                 }
@@ -4224,7 +4506,7 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
                 m.spawn_why[2] += 1;
                 continue;
             }
-        } else if !path::walkable(&mut m.terrain, shared, [x, y, z], 2, true) {
+        } else if !path::walkable(&mut m.terrain, shared, [x, y, z], 2, true) || !spawn::floor_ok(&mut m.terrain, shared, [x, y - 1, z]) {
             m.spawn_why[2] += 1;
             continue;
         }
@@ -4303,7 +4585,7 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             let mut ok = false;
             for dy in [0, 1, -1, 2, -2] {
                 let q = [hx, y + dy, hz];
-                let fits = if water { m.terrain.is_water(shared, q) } else { path::walkable(&mut m.terrain, shared, q, 2, true) && !m.terrain.is_water(shared, q) && !m.terrain.is_water(shared, [q[0], q[1] + 1, q[2]]) };
+                let fits = if water { m.terrain.is_water(shared, q) } else { path::walkable(&mut m.terrain, shared, q, 2, true) && !m.terrain.is_water(shared, q) && !m.terrain.is_water(shared, [q[0], q[1] + 1, q[2]]) && spawn::floor_ok(&mut m.terrain, shared, [q[0], q[1] - 1, q[2]]) };
                 if fits {
                     hy = y + dy;
                     ok = true;
@@ -4354,6 +4636,28 @@ fn chunk_ready(shared: &Shared, cx: i32, cz: i32) -> bool {
 
 #[cfg(test)]
 mod generic_baby_tests {
+
+    #[test]
+    fn cure_fields_bds_and_old_karo() {
+        use super::{cure_of, karo_key};
+        use crate::proto::nbt::{Compound, Value};
+        // BDS から持ってきた村人（資源2 に多い形）: 欄をそのまま読む
+        let mut c = Compound::default();
+        c.insert("LowTierCuredDiscount", Value::Int(-25));
+        c.insert("HighTierCuredDiscount", Value::Int(0));
+        assert_eq!(cure_of(&c), [-25, 0]);
+        assert!(!karo_key("NearbyCuredDiscount") && karo_key("LowTierCuredDiscount") && karo_key("HighTierCuredDiscount"));
+        // 12/13 までの KDS が書いた KaroCured だけ: 1 回治したのと同じ
+        let mut k = Compound::default();
+        k.insert("KaroCured", Value::Byte(2));
+        assert_eq!(cure_of(&k), [-25, -20]);
+        // 両方: 強いほう
+        c.insert("KaroCured", Value::Byte(1));
+        assert_eq!(cure_of(&c), [-25, -20]);
+        // 何もない
+        assert_eq!(cure_of(&Compound::default()), [0, 0]);
+    }
+
     /// 定義の確率で子供になるモブ（コードで決めているモブが入っていないこと）
     #[test]
     fn who_gets_the_generic_baby_roll() {
@@ -4369,3 +4673,4 @@ mod generic_baby_tests {
         }
     }
 }
+

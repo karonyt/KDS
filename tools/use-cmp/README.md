@@ -414,6 +414,23 @@ KDS と違っていた所（直した）:
 直した所: 彩釉テラコッタ（引けない物）はスライムに付かない・動かした石の横の松明/レバー/はしご/ボタンが落ちる（前は宙に残った）・
 ピストンの頭は上の面だけ支えになる（ろうそく・レール・カーペットは残る／横の物は落ちる）。
 
+### ピストンで投げ物・落ちている物を押す（pistonent.py。12/14）
+
+    python3 tools/use-cmp/pistonent.py bds > cmds.txt     # KARO_TS=1 KARO_ENT_FINE=1 KARO_SND_DATA=1 で gt-join の cmd に流す（kds は待ちが長い）
+
+床に刺さったトライデント（ガラスの台から斜めに投げる）・矢（summon で落とす）・落ちている物（tp で真ん中へ）を、横向き（東へ）・上向きの
+ふつう/粘着ピストンで押して縮める。壁（石）に刺さったトライデントを、石ごと押す場面もある。位置（細かく動いた）と音を BDS と比べる。
+
+BDS 1.26.70.3:
+- 頭に押されると、箱の端が頭の面に来るまで動く（矢・トライデントは幅 0.25 の真ん中: 7000.625 → 7001.125。上向きは足元が 121.5 → 122.0。
+  落ちている物は位置が箱の真ん中なので 121.625 → 122.125）。粘着ピストンでも引き戻さない。
+- 横に押された刺さった物は刺さったまま。頭が縮むとき、その場で刺さり直す音（item.trident.hit_ground・bow.hit と震え 39）。
+- 上へ押された物は外れて落ち、頭の中で音なしに止まる。頭が縮むとまた落ちて、着いた所で刺さる音。
+- 壁に刺さったトライデントは、刺さっていた石が動くと外れて落ち（速さ 0 から）、床で item.trident.hit_ground。
+
+KDS は矢・トライデントを押していなかった（刺さったまま宙に残る）。違いの残り: 上へ押された物は頭の上（122.0）で止まる（BDS は 121.70 まで沈む）・
+ブロックに押される 1 tick め（BDS 7001.25・KDS 7001.625。着く所は同じ）・KDS は外れて落ちる間 SetActorMotion を送る。
+
 ## 体の大きさ・姿勢・能力・奈落（pbox、12/13）
 
 `tools/gt-join/pbox.go`（gt-join の `pbox` モード）。入って 14 秒（op 待ち）のあと、しゃがむ → 這う（頭に石・開いたトラップドア）→
@@ -451,3 +468,80 @@ BDS 1.26.70.3 で撮ったこと:
   （BDS は掘っても持ち物を送り直さないので、動かして返事で読む）。独自アイテムは `wearpack/KaroWearTest`（WBP に uuid を入れて読ませる）。
   BDS 1.26.70.3: ダイヤのツルハシで石 10 → 10・耐久 III と効率 V で石 30 → 9・たいまつ（硬さ 0）はツルハシ・剣とも 0・剣でクモの巣 5 → 10・
   シャベルで土 10 → 10・独自の digger つき（石 10）と damage つき（土 5）はどちらも 0。
+
+## 伝導体・的ブロック・オブザーバーのクロック（conduct.py・obsclock.py。12/14）
+
+    python3 tools/use-cmp/conduct.py gen blocknames.txt bds 0 300 > cmds.txt   # 300 個ずつ（1 回 11 分。KARO_CMD_GAP=100）
+    python3 tools/use-cmp/conduct.py res blocknames.txt 0 300 bds.log           # 名前 と 4 段のたいまつ（on/off/-）
+    python3 tools/use-cmp/conduct.py target bds > cmds.txt                      # 的ブロックに矢・雪玉を落とす（KARO_CMD_GAP=25）
+    python3 tools/use-cmp/conduct.py tres bds.log                               # 読むたびの「信号のある線の本数/付けたたいまつ」
+    python3 tools/use-cmp/obsclock.py gen bds > cmds.txt; obsclock.py res bds.log  # KDS は KARO_CMD_GAP=100・OBS_N=12（速く流すと命令を落とす）
+
+- 伝導体: ブロックの西に線、東に付けたたいまつ。線の先にレッドストーンブロック（弱い信号）→ 外す → 下にたいまつ（強い信号）。
+  「on off on off」= 通す・「on on on on」= 通さない・「-」= たいまつが付かず測れない。結果は data/vanilla/1.26.66/conductor.tsv。
+  BDS で通す: スライム・ハチミツ・的・バリア・スポナー・試練のスポナー・宝箱（vault）・マングローブの根・ランプ・音符ブロック・パックドアイス など。
+  通さない: ガラス（色つき・遮光も）・グロウストーン・シーランタン・ジュークボックス・氷・オブザーバー・銅の電球・階段（横に付けたとき）など。
+  ピストンは「on off on on」（ふつうの伝導体と違う。表に入れていない）。
+- 的ブロック: 上の面の中心から 0.05 ごとに 1 下がる（0.35 で 8・0.4 で 6・0.45 で 5・0.49 で 4。Java の式と違う）。矢は 1 秒ほど・雪玉は 0.4 秒ほど。
+  summon したトライデントは当たらず測れなかった。
+- 測り方の落とし穴: BDS の返事は命令から遅れて届く（say の印の後に前の返事が来る）。testforblock の命令と返事を順に組にして読む。
+- setblock で横に付けたたいまつを、BDS は葉・土の道・耕地・壁・柵など 448 個のブロックで落とすが、KDS は付けたままにする（支えの決まりのずれ。未対応）。
+
+## たいまつの支え（torchsup.py・torchsup-table.py。12/14）
+
+    python3 tools/use-cmp/torchsup.py gen blocknames.txt bds 0 300 > cmds.txt   # 300 個ずつ（BDS は KARO_CMD_GAP=50 で 1 回 10 分）
+    python3 tools/use-cmp/torchsup.py res blocknames.txt 0 300 bds.log > r.txt  # 名前・横 4 種・上 4 種（1 残る・0 落ちる）
+    python3 tools/use-cmp/torchsup-table.py r.txt > data/vanilla/1.26.66/torch_support.tsv
+
+- BDS の setblock は支えを見ない。置いたあとにたいまつの上へ石を置いて消し、見直させてから読む。
+- ソウルのたいまつは、BDS でこの見直しをしても支えの無い所から落ちなかった（ほかの 3 種は落ちる）。表はたいまつ・銅・レッドストーンの 3 種で決める。
+- 階段・棚は向きで横の面が違う。ハーフ・トラップドアなど向きや形で変わるものは「-」にして、面の固さ（place.rs の solid）で決める。
+- 付かない例: 葉・土の道・耕地・チェスト（横も上も）。壁・柵・ホッパーは上だけ付く。ガラス・ハチミツ・グロウストーンは付く。
+
+## 寝る村人（vsleep.py。12/14）
+
+ベッドを 4 向きに置いて村人を 1 体ずつ、夜にして眠らせ、最後の村人をクリックし、朝に起こす。BDS 1.26.70.3 で測ったこと:
+
+- 眠ると SetActorData で 53（幅）= 1・54（高さ）= 0.3・92 の 12 番（76 Sleeping）。BedPosition（28）は送らない。起きると 0.6・1.9 に戻る。
+- 位置: 頭の側のブロックの真ん中から足の側へ 0.625・高さ +0.6（villager_v2.json の sleep_y_offset）。体も頭も足の側を向く（yaw = 向き × 90 + 180）。
+  KDS は頭の側の真ん中 +0.5625・yaw = 向き × 90（反対向き）で、BedPosition も送っていた（「寝相が悪い」の原因）。
+- 起きると次の tick に、頭の側のブロックの横（南北のベッドなら東・東西のベッドなら南）の真ん中 +0.5 へ動き、そこから落ちる。
+- 眠っている村人を触ると起きるだけ（取引の画面は開かない。運営の確認）。KDS は約 10 秒（timeout_cooldown）は寝直さない。
+- 落とし穴: ガラスで狭く囲うと BDS の村人は眠らない（ベッドの上を歩き回るだけ）。`gamerule dodaylightcycle false` のまま `time set` で夜にしても眠らない
+  （時刻が進む中で 12000 を越える必要がある）。
+
+## 銅のゴーレム・像に斧（12/14。golemaxe.py・cases-statue.txt）
+
+- `golemaxe.py gen bds|kds` → `KARO_SHOW_DATA=1 KARO_SND_DATA=1` で流す → `golemaxe.py res <記録>` を diff。錆の段（summon の出来事
+  from_player_exposed など）× 斧・ハニカム・ハサミ・ツルハシ、手順ごと（STEP）に分けて出す。モブのゴーレムは c4f3343 で BDS と同じだった
+  （斧で 1 段・2032・耐久 1、蝋は 2030/2031、クリエイティブは減らない）。
+- `cases-statue.txt`（gen.py の形。`sed -i 's/!inv/!inv|!close/g'` して流す）: 像 8 種 × 斧・ハニカム・素手、酸化した像を 5 回続けて削る、
+  銅のチェスト 8 種 × 斧・ハニカム。BDS 1.26.70.3: 像は斧で 1 段削れ（2032）・蝋は取れ（2031）・ハニカムで塗れる（2030）。
+  錆も蝋も無い像を斧で削るとゴーレムに戻る。素手は Pose を 1 つ進める。銅のチェストは斧・ハニカムでも開くだけ。
+  c4f3343 の KDS は像に何も起きなかった（銅の表から像を外していた）。
+
+## 本と羽ペン（12/14。book.py）
+
+- gt-join-2670 の `!book <枠> replace|add <ページ> <文字>`・`delete <ページ>`・`swap <a> <b>`・`sign <題> <書いた人>`
+  （`tools/gt-join-2670/book.go` と `book-main.go.patch`。文字の `{あ*300}` は繰り返し、`\s` は空白、`\n` は改行）。
+- **BDS は本を開いてから（何もない所へ使って）でないと BookEdit を受け付けない**（開くと pages:[] を付けて送り直す）。
+  書き込みのあとは送り直さないので、中身は書見台に置かせる・ほかの送り直しで見る。
+- `book.py gen bds|kds` → 流す → `book.py res <記録>` を diff。測った決まりは `src/game/books.rs` の頭。
+
+## 止めた使用（12/14。ブランチ fix-interact-cancel）
+- スクリプトが beforeEvents.playerInteractWithBlock を止めたとき、BDS 1.26.70.3 は UpdateBlock を [押した所, 上, 下, 隣, 隣の上, 隣の下] の 6 つ送る（ドア・鉄のドア・トラップドア・柵のゲート・レバー・ボタン・チェスト・樽、素手と棒で同じ形）。音・BlockEvent は出ない。
+- KDS は押した所と隣の 2 つだけだったので、クライアントが先回りで開いたドアの残りの半分が開いて見えた。`blocks::revert_use_cells` で BDS と同じ 6 つにした。
+- 測り方: 何でも止める行動パック /srv/bulk/work/ic-pack/KaroCancelIWB（@minecraft/server 2.0.0）、BDS /srv/bulk/work/ic-bds、KDS /srv/bulk/work/ic-kds/go.sh、命令 /srv/bulk/work/ic-pack/cmds.txt。
+
+## 村人の取引（trade.py・gt-join-2670/trade.go。12/14）
+
+`!trade <件> <ホットバーA> <数A> [<ホットバーB> <数B>] [to N]`・`!trade auto <件> [to N]`: 取引の画面（UpdateTrade）の件を、
+材料の場所（TradeTwoIngredientOne/Two=47/48・4/5）へ Place → CraftRecipe{netId}・Consume・Take（出来上がり 50 → ホットバー）で送る。
+main.go には `case *packet.UpdateTrade: tradeSeen(name, p)` と、cmd の `!trade ` で `tradeDo(...)` を足す。`KARO_TRADE_NOCONSUME=1` で Consume を省く。
+BDS 1.26.70.3 で測ったこと: この形で通る（農民・2 回・uses 2/16）。BDS は取引のあと UpdateTrade を送り直さない。netId は CraftingData の続きの番号。
+
+## 鐘と村人（bell.py。12/14）
+
+ベッド 4・司書 4・鐘。夜に眠らせて鳴らす → 昼に 14 ブロック離して鳴らす。`KARO_SHOW_META=1 KARO_SHOW_DATA=1 KARO_ENT_FINE=1` で流す。
+BDS 1.26.70.3: 夜に鳴らすと眠っていた 4 体がすぐ起き（当たり 0.6×1.9 に戻る）、ベッドの脇に立ったまま 18 秒は寝直さない。
+昼に鳴らすと 10 秒ほどでそれぞれのベッドの上（y+0.5625）へ走り、しばらくして散る。

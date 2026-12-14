@@ -162,6 +162,16 @@ impl<'a> Ctx<'a> {
         }
         self.w.block_at(p, &s.blocks, s.air, s.fallback_block).unwrap_or(s.air)
     }
+    /// そのマスに水があるか（第 1 層の水・流れる水・海草などの水の中の植物、または第 2 層の水＝水を含むブロック）
+    pub fn has_water(&self, p: [i32; 3]) -> bool {
+        let s = self.shared;
+        if !crate::world::terrain_gen::y_in(p[1]) {
+            return false;
+        }
+        let Some((l0, l1)) = self.w.layers_at(p, &s.blocks, s.air, s.fallback_block) else { return false };
+        let water = |r: u32| matches!(self.name(r), "water" | "flowing_water");
+        water(l0) || water(l1) || matches!(self.name(l0), "seagrass" | "kelp" | "bubble_column")
+    }
     pub fn name(&self, rid: u32) -> &'a str {
         state::short(&self.shared.blocks, rid)
     }
@@ -278,6 +288,13 @@ pub fn block_for_item(shared: &Shared, item_name: &str, block_rid: u32) -> Optio
     }
     if block_rid != 0 {
         return Some(block_rid);
+    }
+    // 行動パックの block_placer（mc:rice_seed → mc:rice_crop など。block_rid の付いていない物）
+    if item_name.contains(':') && !item_name.starts_with("minecraft:") {
+        let r = shared.tables.item_block(item_name, 0);
+        if r != 0 {
+            return Some(r);
+        }
     }
     // ドア・ベッド・大釜など、アイテムとブロックが同じ名前のもの
     by(n)
@@ -581,6 +598,12 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
     } else if n.ends_with("fence_gate") {
         // BDS 1.26.70.3: 南を向いて置くと north（ほかの向きのあるブロックと同じで、手前を向く）
         rid = c.set(rid, &[("minecraft:cardinal_direction", V::S(dir.opposite().name())), ("open_bit", V::B(false))]);
+    } else if n == "crafter" {
+        // クラフター（BDS 1.26.70.3 で 294 場面を測った）: 前はディスペンサーと同じ（立つ位置で上/下、ほかは置いた人の方。
+        // 見下ろす角度・クリックした面は見ない）。後ろ半分は、横向きなら up、上/下向きなら置いた人の方（向いている方の逆）
+        let f = calculate_face(u, pos, dir);
+        let o = if f <= 1 { format!("{}_{}", FACE_NAMES[f as usize], dir.opposite().name()) } else { format!("{}_up", FACE_NAMES[f as usize]) };
+        rid = c.set(rid, &[("orientation", V::S(&o))]);
     } else if has("persistent_bit") {
         // 人が置いた葉は枯れない（BDS 1.26.70.3: 置いた葉は persistent_bit=1）
         rid = c.set(rid, &[("persistent_bit", V::B(true))]);
@@ -1063,6 +1086,14 @@ fn new_block_entity(_c: &Ctx, n: &str, _rid: u32, item_nbt: Option<&Compound>, f
     if id == "Chest" || id == "Barrel" || id == "ShulkerBox" {
         be.insert("Findable", Value::Byte(0));
     }
+    // 名前つきのアイテム（tag の display.Name）なら、入れ物に名前（CustomName）を付ける。壊すと名前つきで戻る（blocks/mod.rs の after_remove）
+    if super::entity::container_size(id) > 0 {
+        if let Some(Value::Compound(d)) = item_nbt.and_then(|t| t.get("display")) {
+            if let Some(name) = d.str("Name").filter(|n| !n.is_empty()) {
+                be.insert("CustomName", Value::String(name.to_string()));
+            }
+        }
+    }
     if id == "ShulkerBox" {
         // 当てた面の向きに開く
         be.insert("facing", Value::Byte(face as i8));
@@ -1127,6 +1158,32 @@ fn is_plant(n: &str) -> bool {
         )
 }
 
+/// たいまつ（ふつう・銅・レッドストーン）がそのブロックの上（top = true）・横に付くか。BDS 1.26.70.3 で 1 つずつ置いて、隣を変えて見直させて測った表
+/// （tools/use-cmp/torchsup.py → data/vanilla/1.26.66/torch_support.tsv。yes / no / - は表で決めない）。
+/// 向きで形が変わるもの（階段・ハーフ・トラップドアなど）・面ごとに違ったものは「-」で、面の固さで決める
+pub(crate) fn torch_support(n: &str, top: bool) -> Option<bool> {
+    type M = std::collections::HashMap<&'static str, (Option<bool>, Option<bool>)>;
+    static T: std::sync::OnceLock<M> = std::sync::OnceLock::new();
+    let v = |x: &str| match x {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    };
+    let e = T
+        .get_or_init(|| {
+            include_str!("../../../data/vanilla/1.26.66/torch_support.tsv")
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .filter_map(|l| {
+                    let mut it = l.split('\t');
+                    Some((it.next()?, (v(it.next()?), v(it.next()?))))
+                })
+                .collect()
+        })
+        .get(n)?;
+    if top { e.1 } else { e.0 }
+}
+
 pub(super) fn is_crop(n: &str) -> bool {
     matches!(n, "wheat" | "carrots" | "potatoes" | "beetroot" | "melon_stem" | "pumpkin_stem" | "torchflower_crop" | "pitcher_crop")
 }
@@ -1187,7 +1244,14 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
                 None => return true,
             },
         };
-        return c.solid(side(p, f), opposite_face(f));
+        // 支えの表（BDS 1.26.70.3 で測った。葉・土の道・耕地・壁や柵の横・チェストなどには付かない）。表に無い・向きで形が変わるものは面の固さで
+        // ハチミツブロックは当たり判定が少し小さいが、たいまつは付く（表にもある。de345ee）
+        let q = side(p, f);
+        let rq = c.get(q);
+        if let Some(ok) = torch_support(c.name(rq), f == 0) {
+            return ok;
+        }
+        return c.solid(q, opposite_face(f)) || c.name(rq) == "honey_block";
     }
     if n == "ladder" || n.ends_with("wall_sign") || n == "wall_banner" || ((n.ends_with("_skull") || n.ends_with("_head")) && c.i(rid, "facing_direction").unwrap_or(1) > 1) {
         let f = c.i(rid, "facing_direction").unwrap_or(2) as u8;
@@ -1283,10 +1347,11 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
         if !(SOIL.contains(&b) || b == "sand" || b == "red_sand" || b == "suspicious_sand") {
             return false;
         }
-        // 下のブロックの横に水
+        // 下のブロックの横に水（水を含むブロック＝第 2 層の水も。12/14 Earth「水の入ったハーフの横に植えられない」）。
+        // BDS 1.26.70.3: 水を含むハーフ・階段・柵・壁・海草・昆布・薄氷の横は置ける。氷・氷塊・青氷は置けない
         return [2u8, 3, 4, 5].iter().any(|&f| {
-            let w = c.name(c.get(side(below, f)));
-            w == "water" || w == "flowing_water"
+            let q = side(below, f);
+            c.has_water(q) || c.name(c.get(q)) == "frosted_ice"
         });
     }
     if is_plant(n) {
@@ -1573,4 +1638,21 @@ pub fn left_after(c: &Ctx, rid: u32) -> u32 {
         }
     }
     c.shared.air
+}
+
+#[cfg(test)]
+mod torch_tests {
+    use super::torch_support;
+
+    /// BDS 1.26.70.3 で測った表（tools/use-cmp/torchsup.py）
+    #[test]
+    fn torch_support_table() {
+        for (n, side, top) in [("stone", true, true), ("glass", true, true), ("honey_block", true, true), ("acacia_leaves", false, false), ("grass_path", false, false), ("farmland", false, false), ("cobblestone_wall", false, true), ("oak_fence", false, true), ("chest", false, false), ("hopper", false, true)] {
+            assert_eq!(torch_support(n, false), Some(side), "{n} の横");
+            assert_eq!(torch_support(n, true), Some(top), "{n} の上");
+        }
+        // 向きで形が変わるものは表で決めない
+        assert_eq!(torch_support("oak_stairs", false), None);
+        assert_eq!(torch_support("oak_slab", true), None);
+    }
 }

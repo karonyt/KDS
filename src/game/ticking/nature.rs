@@ -690,6 +690,10 @@ fn spread(tk: &mut Tk, to: [i32; 3], age: i32) {
     }
     let f = with_connections(tk, to, f);
     tk.set(to, f);
+    // 黒曜石の枠の中ならネザーゲートを開く（BDS 1.26.70.3: 延焼の火でも開いた）
+    if super::use_item::light_portal(tk, to) {
+        return;
+    }
     let d = fire_delay(tk);
     tk.schedule(to, f, d);
 }
@@ -705,6 +709,10 @@ pub fn start_fire(tk: &mut Tk, p: [i32; 3]) {
     }
     let f = with_connections(tk, p, tk.k.fire);
     tk.set(p, f);
+    // 黒曜石の枠の中ならネザーゲートを開く（溶岩からの着火・ディスペンサーの火打石など。火打石を手で使ったときは use_item.rs が先に開く）
+    if super::use_item::light_portal(tk, p) {
+        return;
+    }
     let d = fire_delay(tk);
     tk.schedule(p, f, d);
 }

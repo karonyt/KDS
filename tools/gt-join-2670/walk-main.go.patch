@@ -1,0 +1,27 @@
+--- /tmp/claude-1001/s/339146815771/scratchpad/main.go.orig	2026-12-14 14:57:19.090396760 +0900
++++ main.go	2026-12-14 14:57:19.126397156 +0900
+@@ -1379,6 +1379,24 @@
+ 					smu.Unlock()
+ 					continue
+ 				}
++				if strings.HasPrefix(line, "!walk ") {
++					// !walk dx dy dz <回数>: 1 tick ずつ usePos を動かして送る（12/14 取り消したドアの通り抜け）
++					f := strings.Fields(line)
++					if len(f) >= 5 {
++						dx, _ := strconv.ParseFloat(f[1], 32)
++						dy, _ := strconv.ParseFloat(f[2], 32)
++						dz, _ := strconv.ParseFloat(f[3], 32)
++						n, _ := strconv.Atoi(f[4])
++						for i := 0; i < n; i++ {
++							usePos = usePos.Add(mgl32.Vec3{float32(dx), float32(dy), float32(dz)})
++							useTick++
++							_ = conn.WritePacket(&packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)})
++							time.Sleep(50 * time.Millisecond)
++						}
++					}
++					fmt.Printf("[%s] > %s 位置 %v%s\n", name, line, usePos, tsNow())
++					continue
++				}
+ 				if strings.HasPrefix(line, "!stay ") {
+ 					// !stay x y z <秒>: その場所へ /tp して、決めた秒数のあいだ毎 tick その位置を送り続ける（サーバーにそこへ地形を作らせる。12/12 地形の比べ）
+ 					f := strings.Fields(line)

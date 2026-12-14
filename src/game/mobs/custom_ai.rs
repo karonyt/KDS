@@ -1412,7 +1412,7 @@ fn move_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize, running: bool) -> boo
                 m.bpx.as_mut().unwrap().mate = None;
                 return true;
             };
-            if d2(pp, m.pos) < 2.25 {
+            if d2(pp, m.pos) < 2.75 * 2.75 {
                 if m.rid < r {
                     op(Op::Breed { a: m.rid, b: r });
                 }
@@ -2655,10 +2655,17 @@ pub fn interact_text_of(ents: &mut Entities, sessions: &HashMap<ConnId, Session>
     if let Some(list) = &bx.interacts {
         let x = ents.mobs.list.get_mut(&target)?;
         for it in list {
-            let Some(t) = &it.on else { continue };
-            let mut w = Wd::sh(shared);
-            w.other = Some(Snap::of_player(&pv));
-            if custom::check(x, &t.filters, rng, &mut w) {
+            // on_interact の無い interact（ゲートの "minecraft:interact": {} など）は条件なしで触れる。
+            // 12/13 Earth でハンターのゲート（mc:gate_*）に触れなかった（4f59010 は on の無いものを飛ばしていた）
+            let ok = match &it.on {
+                None => true,
+                Some(t) => {
+                    let mut w = Wd::sh(shared);
+                    w.other = Some(Snap::of_player(&pv));
+                    custom::check(x, &t.filters, rng, &mut w)
+                }
+            };
+            if ok {
                 return Some(if it.text.is_empty() { "action.interact.use".into() } else { it.text.clone() });
             }
         }

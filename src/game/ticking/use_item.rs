@@ -357,7 +357,8 @@ pub(super) fn cauldron_result(sessions: &mut HashMap<ConnId, Session>, shared: &
 }
 
 /// 黒曜石の枠（中 2〜21 × 3〜21）の中なら、ネザーゲートで埋める（BDS と同じ大きさ）。
-fn light_portal(tk: &mut Tk, p: [i32; 3]) -> bool {
+/// 火打石・ファイヤーチャージのほか、延焼・溶岩からの着火で火が置かれたときも（nature.rs。BDS 1.26.70.3 は延焼の火でも開いた）。
+pub(crate) fn light_portal(tk: &mut Tk, p: [i32; 3]) -> bool {
     use crate::game::blocks::state::{self, V};
     let obs = |tk: &mut Tk, q: [i32; 3]| state::name(&tk.sh.blocks, tk.get(q)) == "minecraft:obsidian";
     let empty = |tk: &mut Tk, q: [i32; 3]| {
@@ -411,12 +412,16 @@ fn light_portal(tk: &mut Tk, p: [i32; 3]) -> bool {
             continue;
         }
         let Some(portal) = state::of(&tk.sh.blocks, "minecraft:portal", &[("portal_axis", V::S(axis))]) else { return false };
+        let mut placed = Vec::with_capacity((w * h) as usize);
         for y in 0..h {
             for k in 0..w {
                 tk.set(at(b, k0 + k, y), portal);
+                placed.push(at(b, k0 + k, y));
             }
         }
-        tk.sound("portal.trigger", p);
+        // 開いた瞬間に、ブロックごとにゾンビピグリンが湧くか試す（BDS 1.26.70.3。portal.rs）
+        super::portal::opened(tk, &placed);
+        // 音は出さない（BDS 1.26.70.3: 火打石では ignite だけ・延焼では何も鳴らない。12/14 までは portal.trigger を鳴らしていた）
         return true;
     }
     false

@@ -2573,3 +2573,28 @@ fn write_biomes(w: &mut Writer, data3d: Option<&[u8]>, n_subs: usize, biome: u32
 pub fn ungenerated(c: &kwf::Chunk) -> bool {
     !c.entries.iter().any(|e| e.sub.is_some() || matches!(e.tag, bedrock::TAG_SUBCHUNK | bedrock::TAG_DATA3D | 0x2d | 0x30))
 }
+
+#[cfg(test)]
+mod old_state_tests {
+    use super::*;
+    use crate::proto::nbt::Compound;
+
+    fn st(name: &str, states: Compound, version: i32) -> Vec<u8> {
+        let c = Compound::new().with("name", nbt::Value::String(name.into())).with("states", nbt::Value::Compound(states)).with("version", nbt::Value::Int(version));
+        nbt::to_bytes(Enc::LittleEndian, &c)
+    }
+
+    /// 12/14 ロビー (-48,114,97): 1.20.80 の quartz_block {chisel_type, pillar_axis}（version 18108419）が表に無いまま残り、
+    /// スクリプトの block.permutation が undefined になった（ワールドエディットの //set が止まった）
+    #[test]
+    fn old_quartz_chisel_type() {
+        let blocks = Blocks::load();
+        for (ct, want) in [("default", "minecraft:quartz_block"), ("lines", "minecraft:quartz_pillar"), ("smooth", "minecraft:smooth_quartz"), ("chiseled", "minecraft:chiseled_quartz_block")] {
+            let s = Compound::new().with("chisel_type", nbt::Value::String(ct.into())).with("pillar_axis", nbt::Value::String("y".into()));
+            let got = hash_of_state_nbt(&st("minecraft:quartz_block", s, 18108419), &blocks);
+            let (h, n) = got.expect("hash");
+            assert!(blocks.by_hash(h).is_some(), "{ct}: 表に無い {n} {h}");
+            assert_eq!(blocks.by_hash(h).unwrap().name, want, "{ct}");
+        }
+    }
+}

@@ -212,17 +212,23 @@ pub struct Offer {
     pub mult: f32,
 }
 
-/// 値段を付けた写し（需要・治療・村の英雄）。cured = 治した回数、hero = 村の英雄のレベル（0 = なし）。
-pub fn priced(o: &Offer, cured: u8, hero: i32, rep: i32) -> Offer {
+/// 治療の割引が効く上限（BDS の LowTierCuredDiscount・HighTierCuredDiscount の大きさ）。
+/// BDS 1.26.70.3: 治した村人は -25・-20、そばの村人は -25・0 になる。欄の値を -300・-30 にしても -25・-20 と同じ値段だった（何度治しても増えない）
+pub const CURE_CAP: [i32; 2] = [25, 20];
+
+/// 値段を付けた写し（需要・治療・村の英雄）。cure = 治療の割引（BDS の欄。0 か負）、hero = 村の英雄のレベル（0 = なし）。
+pub fn priced(o: &Offer, cure: [i32; 2], hero: i32, rep: i32) -> Offer {
     let base = o.a.count as i32;
     let mut p = base + ((base as f32 * o.mult * o.demand as f32).floor() as i32).max(0);
     if rep != 0 {
         p -= (rep as f32 * o.mult).floor() as i32;
     }
-    if cured > 0 {
-        let n = cured as i32;
-        let rep = (20 * n).min(100) * 5 + (25 * n).min(200);
-        p -= (rep as f32 * o.mult).floor() as i32;
+    // 治療の割引（BDS 1.26.70.3 で測った: 値段 -= floor((Low + High×5) × price multiplier)。どの段の取引にも同じく効く。
+    //   Low -25・High -20 → 倍率 0.05 で 6 下がる（18→12）。Low -25 だけ → 1。Low -10・High -8 → 2。下限 1 個）
+    if cure != [0, 0] {
+        let low = (-cure[0]).clamp(0, CURE_CAP[0]);
+        let high = (-cure[1]).clamp(0, CURE_CAP[1]);
+        p -= ((low + high * 5) as f32 * o.mult).floor() as i32;
     }
     if hero > 0 {
         let k = ((0.3 + 0.0625 * (hero - 1) as f32) * base as f32).floor() as i32;
@@ -257,8 +263,8 @@ impl TradeState {
         self.offers.iter().enumerate().filter(move |(_, o)| o.tier <= t)
     }
     /// 今の段までの、値段を付けた取引（その人に見せる・確かめる写し）
-    pub fn view(&self, cured: u8, hero: i32, rep: i32) -> Vec<(usize, Offer)> {
-        self.visible().map(|(i, o)| (i, priced(o, cured, hero, rep))).collect()
+    pub fn view(&self, cure: [i32; 2], hero: i32, rep: i32) -> Vec<(usize, Offer)> {
+        self.visible().map(|(i, o)| (i, priced(o, cure, hero, rep))).collect()
     }
     /// 補充（需要を更新して使った回数を 0 に）。使った取引があれば true。
     pub fn restock(&mut self) -> bool {
@@ -403,15 +409,32 @@ fn empty_nbt() -> Compound {
 
 /// Offers の NBT（UpdateTrade と保存で同じ形。BDS の Offers）。
 /// 保存は全部（元の値段と需要）、クライアントへは view（値段を付けた写し、需要は 0 で送る）。
-pub fn offers_nbt(list: &[(usize, Offer)], for_client: bool, t: &Tables, blocks: &crate::data::Blocks) -> Compound {
+/// 統合版の取引の窓に送る一覧（UpdateTrade）。BDS 1.26.70.3 と同じく:
+/// - 今の段より上の取引も全部送る（クライアントが鍵をかけて見せる。12/14 までは今の段までだった）
+/// - buyA の数は値段を付けた数、buyCountA は元の数（割引の表示＝元の数に線を引く。12/14 までは両方とも値段を付けた数）
+/// - B の無い取引は buyB を書かない
+///
+/// 取引できるのは今の段まで（OpenTrade.offers は TradeState::view のまま。inventory.rs の取引の確かめと Java の窓が使う）
+pub fn client_offers_nbt(st: &TradeState, cure: [i32; 2], hero: i32, rep: i32, t: &Tables, blocks: &crate::data::Blocks) -> Compound {
+    let all: Vec<(usize, Offer)> = st.offers.iter().enumerate().map(|(i, o)| (i, priced(o, cure, hero, rep))).collect();
+    let base: Vec<u8> = st.offers.iter().map(|o| o.a.count).collect();
+    offers_nbt(&all, Some(&base), t, blocks)
+}
+
+/// base = クライアントへ送るときの元の数（取引の番号ごと）。None は保存用
+fn offers_nbt(list: &[(usize, Offer)], base: Option<&[u8]>, t: &Tables, blocks: &crate::data::Blocks) -> Compound {
+    let for_client = base.is_some();
     let mut recipes = vec![];
     for (i, o) in list {
         let mut r = Compound::new();
         r.insert("buyA", Value::Compound(item_nbt(&o.a, t, blocks)));
-        r.insert("buyCountA", Value::Int(o.a.count as i32));
-        r.insert("buyB", Value::Compound(o.b.as_ref().map(|b| item_nbt(b, t, blocks)).unwrap_or_else(empty_nbt)));
+        r.insert("buyCountA", Value::Int(base.and_then(|b| b.get(*i)).copied().unwrap_or(o.a.count) as i32));
+        if !for_client || o.b.is_some() {
+            r.insert("buyB", Value::Compound(o.b.as_ref().map(|b| item_nbt(b, t, blocks)).unwrap_or_else(empty_nbt)));
+        }
         r.insert("buyCountB", Value::Int(o.b.as_ref().map(|b| b.count as i32).unwrap_or(0)));
-        r.insert("demand", Value::Int(if for_client { 0 } else { o.demand }));
+        // 需要はクライアントにもそのまま送る（BDS 1.26.70.3: 需要 10 の粘土 10 個 → buyA 14・buyCountA 10・demand 10。12/14 までは 0 を送っていた）
+        r.insert("demand", Value::Int(o.demand));
         r.insert("maxUses", Value::Int(o.max_uses));
         r.insert("netId", Value::Int((NET_ID_BASE + *i as u32) as i32));
         r.insert("priceMultiplierA", Value::Float(o.mult));
@@ -441,7 +464,7 @@ pub fn offers_nbt(list: &[(usize, Offer)], for_client: bool, t: &Tables, blocks:
 /// 保存用（全部・元の値段）
 pub fn offers_save_nbt(st: &TradeState, t: &Tables, blocks: &crate::data::Blocks) -> Compound {
     let all: Vec<(usize, Offer)> = st.offers.iter().cloned().enumerate().collect();
-    offers_nbt(&all, false, t, blocks)
+    offers_nbt(&all, None, t, blocks)
 }
 
 /// 保存した Offers から戻す。
@@ -452,6 +475,11 @@ pub fn offers_from_nbt(c: &Compound, t: &Tables) -> Vec<Offer> {
         let Value::Compound(r) = r else { continue };
         let stack = |k: &str, n: &str| -> Option<Stack> {
             let mut s = crate::game::inventory::stack_from_nbt(r.compound(k)?, t)?.1;
+            // BDS が保存した買い取りの品は Damage 32767（どの値でもよい印）。そのまま読むと meta 32767 を求め、
+            // 持ち物の物（meta 0）と合わず取引を必ず断っていた（12/14 Earth の村人。BDS から変換したもの）
+            if s.meta == 32767 || s.meta == u32::MAX {
+                s.meta = 0;
+            }
             if let Some(c) = r.int(n) {
                 s.count = c.clamp(1, 255) as u8;
             }
@@ -508,6 +536,31 @@ impl OpenTrade {
 mod tests {
     use super::*;
 
+    /// BDS が保存した Offers（buyA の Damage 32767・buyCountA は元の数・buyA の Count は需要込み）を読む（12/14）
+    #[test]
+    fn bds_offers_wildcard_damage() {
+        use crate::proto::nbt::{Compound, Value};
+        let t = crate::game::items::Tables::load(&crate::data::vanilla_items());
+        let item = |n: &str, c: i8, d: i16| Compound::new().with("Name", Value::String(n.into())).with("Count", Value::Byte(c)).with("Damage", Value::Short(d)).with("WasPickedUp", Value::Byte(0));
+        let r = Compound::new()
+            .with("buyA", Value::Compound(item("minecraft:paper", 30, 32767)))
+            .with("buyCountA", Value::Int(24))
+            .with("buyCountB", Value::Int(0))
+            .with("demand", Value::Int(5))
+            .with("maxUses", Value::Int(16))
+            .with("priceMultiplierA", Value::Float(0.05))
+            .with("rewardExp", Value::Byte(1))
+            .with("sell", Value::Compound(item("minecraft:emerald", 1, 0)))
+            .with("tier", Value::Int(0))
+            .with("traderExp", Value::Int(2))
+            .with("uses", Value::Int(3));
+        let c = Compound::new().with("Recipes", Value::List(10, vec![Value::Compound(r)]));
+        let o = offers_from_nbt(&c, &t);
+        assert_eq!(o.len(), 1);
+        assert_eq!((o[0].a.meta, o[0].a.count, o[0].uses, o[0].max_uses, o[0].demand, o[0].trader_exp, o[0].reward_exp), (0, 24, 3, 16, 5, 2, true));
+        assert!(o[0].b.is_none());
+    }
+
     #[test]
     fn tier_by_exp() {
         let mut s = TradeState::default();
@@ -529,20 +582,32 @@ mod tests {
     fn prices() {
         // 需要: 24 枚 × 0.05 × 需要 4 = +4
         let mut o = offer(24, 0.05);
-        assert_eq!(priced(&o, 0, 0, 0).a.count, 24);
+        assert_eq!(priced(&o, [0, 0], 0, 0).a.count, 24);
         o.demand = 4;
-        assert_eq!(priced(&o, 0, 0, 0).a.count, 28);
+        assert_eq!(priced(&o, [0, 0], 0, 0).a.count, 28);
         // 需要が負なら上げない
         o.demand = -10;
-        assert_eq!(priced(&o, 0, 0, 0).a.count, 24);
-        // 治療 1 回: 評判 125 × 0.05 = 6 下がる
+        assert_eq!(priced(&o, [0, 0], 0, 0).a.count, 24);
+        // 治した村人（-25・-20）: (25 + 100) × 0.05 = 6 下がる
         o.demand = 0;
-        assert_eq!(priced(&o, 1, 0, 0).a.count, 18);
+        assert_eq!(priced(&o, [-25, -20], 0, 0).a.count, 18);
         // 村の英雄 1: floor(0.3 × 24) = 7 下がる
-        assert_eq!(priced(&o, 0, 1, 0).a.count, 17);
+        assert_eq!(priced(&o, [0, 0], 1, 0).a.count, 17);
         // 1 より下にはしない
         let o = offer(1, 0.2);
-        assert_eq!(priced(&o, 3, 5, 0).a.count, 1);
+        assert_eq!(priced(&o, [-25, -20], 5, 0).a.count, 1);
+    }
+
+    #[test]
+    fn cure_prices_bds() {
+        // BDS 1.26.70.3 で測った値段（倍率 0.05。羊毛 18・染料 12・粘土 10・石 20）
+        let p = |n: u8, c: [i32; 2]| priced(&offer(n, 0.05), c, 0, 0).a.count;
+        assert_eq!((p(18, [-25, -20]), p(12, [-25, -20]), p(3, [-25, -20])), (12, 6, 1));
+        assert_eq!((p(10, [-25, 0]), p(20, [-25, 0])), (9, 19));
+        // 上限: -300 でも -25 と同じ・-30 でも -20 と同じ
+        assert_eq!(p(20, [-300, 0]), 19);
+        assert_eq!((p(18, [0, -30]), p(12, [0, -30])), (13, 7));
+        assert_eq!((p(18, [-10, -8]), p(12, [-10, -8]), p(2, [-10, -8])), (16, 10, 1));
     }
 
     #[test]
@@ -559,6 +624,40 @@ mod tests {
         s.offers[0].uses = 1;
         assert!(s.restock());
         assert_eq!(s.offers[0].demand, 16 + 1 - 15);
+    }
+
+    #[test]
+    fn client_list_all_tiers_and_base_count() {
+        // BDS 1.26.70.3: 段 0 の村人でも 4 段目まで全部送る。治した村人の粘土 10 → buyA 9・buyCountA 10。B が無ければ buyB なし
+        let t = Tables::load(&crate::data::vanilla_items());
+        let blocks = crate::data::Blocks::load();
+        let mut st = TradeState { offers: vec![offer(10, 0.05), offer(20, 0.05)], exp: 0, restocked: 0, need: vec![] };
+        st.offers[1].tier = 3;
+        assert_eq!(st.view([-25, 0], 0, 0).len(), 1);
+        let c = client_offers_nbt(&st, [-25, 0], 0, 0, &t, &blocks);
+        let Some(Value::List(_, l)) = c.get("Recipes") else { panic!() };
+        assert_eq!(l.len(), 2);
+        let got: Vec<(i64, i64, i64, bool)> = l
+            .iter()
+            .map(|r| {
+                let Value::Compound(r) = r else { panic!() };
+                let Some(Value::Compound(a)) = r.get("buyA") else { panic!() };
+                (a.int("Count").unwrap(), r.int("buyCountA").unwrap(), r.int("tier").unwrap(), r.get("buyB").is_some())
+            })
+            .collect();
+        assert_eq!(got, vec![(9, 10, 0, false), (19, 20, 3, false)]);
+        // 需要もそのまま送る（BDS: 需要 10 の粘土 10 → buyA 14・buyCountA 10・demand 10）
+        st.offers[0].demand = 10;
+        let c = client_offers_nbt(&st, [-25, 0], 0, 0, &t, &blocks);
+        let Some(Value::List(_, l)) = c.get("Recipes") else { panic!() };
+        let Value::Compound(r) = &l[0] else { panic!() };
+        let Some(Value::Compound(a)) = r.get("buyA") else { panic!() };
+        assert_eq!((a.int("Count"), r.int("buyCountA"), r.int("demand")), (Some(14), Some(10), Some(10)));
+        // 保存は元の数のまま（buyB も書く）
+        let s = offers_save_nbt(&st, &t, &blocks);
+        let Some(Value::List(_, l)) = s.get("Recipes") else { panic!() };
+        let Value::Compound(r) = &l[0] else { panic!() };
+        assert_eq!((r.int("buyCountA"), r.get("buyB").is_some()), (Some(10), true));
     }
 
     #[test]

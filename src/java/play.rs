@@ -437,7 +437,7 @@ pub(crate) fn join(js: &mut JavaServer, sessions: &mut HashMap<ConnId, Session>,
         reject("満員です");
         return;
     }
-    let mut s = Session::new(rid, crate::game::world_state::spawn_point(shared.spawn, &shared.ws, None));
+    let mut s = Session::new(rid, crate::game::respawn::first_join(shared));
     s.identity = crate::game::login::Identity { display_name: display.clone(), xuid: xid.clone(), uuid: codec::uuid_dashed(&j.uuid), public_key: String::new(), authenticated: j.online };
     s.uuid = j.uuid;
     s.permission = shared.config.permission_of(&xid);

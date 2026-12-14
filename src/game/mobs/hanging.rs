@@ -806,7 +806,8 @@ pub const TAKEN_FILE: &str = "bds-actors-taken.txt";
 
 /// BDS の actorprefix から取り込む種類（絵画・結び目のほか）: karo のモブの表にあるもの。落ちている物・経験値・プレイヤーは除く
 fn takes_bds(id: &str) -> bool {
-    !matches!(id, "minecraft:item" | "minecraft:xp_orb" | "minecraft:player") && super::tables().find(id).is_some()
+    // 刺さったトライデント・矢も（arrows.rs が読み戻す。12/13 まで BDS の記録に残したまま KDS では出していなかった）
+    super::arrows::is_saved_id(id) || (!matches!(id, "minecraft:item" | "minecraft:xp_orb" | "minecraft:player") && super::tables().find(id).is_some())
 }
 
 fn world_root(shared: &Shared) -> Option<std::path::PathBuf> {

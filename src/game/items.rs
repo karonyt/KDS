@@ -28,7 +28,8 @@ impl Stack {
     }
     /// 数と番号以外が同じか（重ねられるか）。
     pub fn same_kind(&self, o: &Stack) -> bool {
-        self.id == o.id && self.meta == o.meta && self.block_rid == o.block_rid && self.nbt == o.nbt
+        // block_rid 0 は「アイテムの既定のブロック」（BDS の保存・レシピ・落とし物で付かない）。BDS は名前と値で重ねる
+        self.id == o.id && self.meta == o.meta && (self.block_rid == o.block_rid || self.block_rid == 0 || o.block_rid == 0) && self.nbt == o.nbt
     }
 }
 
@@ -237,6 +238,101 @@ pub struct Brew {
     pub output: (i16, u32),
 }
 
+/// 面の固さ（下・上・北・南・西・東）を dragonfly の表から直す物。
+/// - 階段: 表は weirdo_direction 0〜2 の向きがずれ、角（minecraft:corner）の面も崩れていた。
+///   BDS 1.26.70.3 で測った（tools/use-cmp/torchsup.py。setblock の既定 weirdo 0 は東の面が固い）: 0 東・1 西・2 南・3 北が高い側（背の面）。
+///   none は背の面だけ、inner_left は背と時計回りの隣、inner_right は背と反時計回りの隣、outer は横の面なし。上下は upside_down_bit。
+/// - 棚（*_shelf）: 表に固い面が無かった。BDS は背の面（cardinal_direction の反対）だけ固い（既定 south → 北の面。上は固くない）。
+fn fix_solid(name: &str, states: &Compound) -> Option<[bool; 6]> {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    // 面の番号: 2 北・3 南・4 西・5 東。時計回り: 北→東→南→西
+    let cw = |f: usize| match f {
+        2 => 5,
+        5 => 3,
+        3 => 4,
+        _ => 2,
+    };
+    let ccw = |f: usize| match f {
+        2 => 4,
+        4 => 3,
+        3 => 5,
+        _ => 2,
+    };
+    if short.ends_with("_stairs") {
+        let w = match states.get("weirdo_direction")? {
+            Value::Int(v) => *v,
+            _ => return None,
+        };
+        let ud = matches!(states.get("upside_down_bit"), Some(Value::Byte(1)));
+        let corner = match states.get("minecraft:corner") {
+            Some(Value::String(v)) => v.as_str(),
+            _ => "none",
+        };
+        let back = match w {
+            0 => 5,
+            1 => 4,
+            2 => 3,
+            _ => 2,
+        };
+        let mut a = [false; 6];
+        a[if ud { 1 } else { 0 }] = true;
+        match corner {
+            "inner_left" => {
+                a[back] = true;
+                a[cw(back)] = true;
+            }
+            "inner_right" => {
+                a[back] = true;
+                a[ccw(back)] = true;
+            }
+            "outer_left" | "outer_right" => {}
+            _ => a[back] = true,
+        }
+        return Some(a);
+    }
+    if short.ends_with("_shelf") {
+        let back = match states.get("minecraft:cardinal_direction") {
+            Some(Value::String(v)) => match v.as_str() {
+                "north" => 3,
+                "south" => 2,
+                "west" => 5,
+                _ => 4,
+            },
+            _ => return None,
+        };
+        let mut a = [false; 6];
+        a[back] = true;
+        return Some(a);
+    }
+    None
+}
+
+#[cfg(test)]
+mod fix_solid_tests {
+    use super::*;
+
+    fn st(w: i32, ud: i8, corner: &str) -> Compound {
+        let mut c = Compound::new();
+        c.insert("weirdo_direction".to_string(), Value::Int(w));
+        c.insert("upside_down_bit".to_string(), Value::Byte(ud));
+        c.insert("minecraft:corner".to_string(), Value::String(corner.into()));
+        c
+    }
+
+    #[test]
+    fn stairs_and_shelf() {
+        // BDS 1.26.70.3: setblock の既定の階段は東の面と下の面が固い
+        assert_eq!(fix_solid("minecraft:oak_stairs", &st(0, 0, "none")), Some([true, false, false, false, false, true]));
+        assert_eq!(fix_solid("minecraft:oak_stairs", &st(3, 1, "none")), Some([false, true, true, false, false, false]));
+        assert_eq!(fix_solid("minecraft:oak_stairs", &st(3, 0, "inner_left")), Some([true, false, true, false, false, true]));
+        assert_eq!(fix_solid("minecraft:oak_stairs", &st(2, 0, "outer_right")), Some([true, false, false, false, false, false]));
+        let mut c = Compound::new();
+        c.insert("minecraft:cardinal_direction".to_string(), Value::String("south".into()));
+        assert_eq!(fix_solid("minecraft:oak_shelf", &c), Some([false, false, true, false, false, false]));
+        assert_eq!(fix_solid("minecraft:stone", &Compound::new()), None);
+    }
+}
+
 fn states_from_json(v: &serde_json::Value) -> Compound {
     let mut c = Compound::new();
     for s in v.as_array().into_iter().flatten() {
@@ -369,13 +465,26 @@ impl Tables {
                         a
                     })
                     .chain(arm_boxes(b))
+                    // 泥・ソウルサンドの当たりは 14/16（表 dragonfly は丸ごと。BDS 1.26.70.3: 泥・ソウルサンドの上の落とし物は真ん中が
+                    // +1.0 で止まり、下のホッパーに吸われる。丸ごとのままだと +1.125 で止まり、泥越しのホッパーが動かなかった 12/14）
+                    .map(|mut a| {
+                        if matches!(b["name"].as_str(), Some("minecraft:mud" | "minecraft:soul_sand")) && a == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0] {
+                            a[4] = 0.875;
+                        }
+                        // 塀の当たりは 1.5（柵と同じ。表は見た目の高さ 0.8125〜1 のままで、モブが塀＋カーペットを越えていた。
+                        // BDS 1.26.70.3: 丸石の塀の上にカーペットを敷いた囲いから牛・羊・ニワトリ・ゾンビとも出ない 12/14）
+                        if states.get("wall_post_bit").is_some() {
+                            a[4] = 1.5;
+                        }
+                        a
+                    })
                     .collect(),
                 solid: {
                     let mut a = [false; 6];
                     for (i, v) in a.iter_mut().enumerate() {
                         *v = b["solid"][i].as_bool().unwrap_or(false);
                     }
-                    a
+                    fix_solid(name, &states).unwrap_or(a)
                 },
             };
             // 26.70 で増えた状態（dragonfly の表には無い）: どちらの値にも同じ性質を付ける
@@ -717,8 +826,13 @@ impl Tables {
     }
 
     pub fn drops_for(&self, hash: u32, held: Option<&Stack>, rng: &mut Rng) -> (Vec<Stack>, i32) {
-        let Some(p) = self.blocks.get(&hash) else { return (vec![], 0) };
         let tool = held.and_then(|h| self.info(h.id)).and_then(|i| i.tool.clone());
+        self.drops_with_tool(hash, held, tool, rng)
+    }
+
+    /// 道具の種類と段を外から渡す（行動パックの独自の道具は digger から決める。players.rs の held_tool）
+    pub fn drops_with_tool(&self, hash: u32, held: Option<&Stack>, tool: Option<(String, u8)>, rng: &mut Rng) -> (Vec<Stack>, i32) {
+        let Some(p) = self.blocks.get(&hash) else { return (vec![], 0) };
         let shears = held.map(|h| self.name(h.id) == "minecraft:shears").unwrap_or(false);
         let silk = held.and_then(|h| h.nbt.as_ref()).is_some_and(has_silk_touch);
         // 掘れるか

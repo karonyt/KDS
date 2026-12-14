@@ -114,7 +114,8 @@ pub fn hop(m: &mut Mob, rng: &mut Rng) {
         (true, true) => (0.67, 2.0),
         (true, false) => (2.0, 6.0),
     };
-    m.vel[1] = if magma { 0.42 + 0.1 * m.variant as f32 } else { 0.42 };
+    // 跳ぶ強さ: BDS 1.26.70.3 で中サイズ（2）のマグマキューブは 0.52・スライムは 0.42（12/14 tick ごとに撮った。Java の 0.1×大きさではない）
+    m.vel[1] = if magma { 0.42 + 0.05 * m.variant as f32 } else { 0.42 };
     m.ai.jump_cd = ((lo + rng.f32() * (hi - lo)) * 20.0) as u32 + 4;
 }
 

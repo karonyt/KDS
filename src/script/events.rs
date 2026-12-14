@@ -161,6 +161,17 @@ pub fn mdesc(m: &Mob) -> J {
     json!({ "id": m.rid.to_string(), "p": 0, "t": m.def().id, "l": m.pos, "d": m.dim, "n": m.name })
 }
 
+/// モブの写しにタグと体力も入れる（entityDie・entityHurt・entityRemove 用）。
+/// KDS は after を tick の終わりに配るので、配る時点では死んだモブが消えていることがある。
+/// BDS では deadEntity の hasTag・getTags・体力が読めるので、写しから答える（10-entity.js・21-entity-comp.js）
+pub fn mdesc_full(m: &Mob) -> J {
+    let mut j = mdesc(m);
+    let tags = super::shared().and_then(|sh| sh.ws.entity_tags.lock().ok().map(|g| g.get(&m.rid).cloned().unwrap_or_default())).unwrap_or_default();
+    j["g"] = json!(tags);
+    j["h"] = json!(m.health.max(0.0));
+    j
+}
+
 /// ブロック（次元・位置・種類・状態）
 pub fn bdesc(shared: &Shared, dim: i32, p: [i32; 3], rid: u32) -> J {
     let rid = super::host::view_rid(shared, rid);
@@ -415,7 +426,7 @@ pub fn mob_hurt_before(m: &Mob, dmg: f32, cause: &'static str, player: Option<Co
     if !wants(k::HURT_B) {
         return Some(dmg);
     }
-    let r = before(k::HURT_B, json!({ "hurt": mdesc(m), "damage": dmg, "cause": cause, "by": by, "proj": proj }));
+    let r = before(k::HURT_B, json!({ "hurt": mdesc_full(m), "damage": dmg, "cause": cause, "by": by, "proj": proj }));
     if cancelled(&r) {
         DAMAGER.with(|d| d.borrow_mut().take());
         return None;
@@ -433,7 +444,7 @@ pub fn mob_hurt_after(m: &Mob, dealt: f32, cause: &'static str) {
         return;
     }
     let (by, proj) = d.unwrap_or((J::Null, None));
-    after(k::HURT, json!({ "hurt": mdesc(m), "damage": dealt, "cause": camel(cause), "by": by, "proj": proj }));
+    after(k::HURT, json!({ "hurt": mdesc_full(m), "damage": dealt, "cause": camel(cause), "by": by, "proj": proj }));
 }
 
 /// プレイヤーが傷つく前（survival::hurt）
@@ -477,7 +488,7 @@ pub fn mob_died(m: &Mob) {
         return;
     }
     let (cause, by) = last.unwrap_or(("none".into(), None));
-    after(k::DIE, json!({ "dead": mdesc(m), "cause": cause, "by": by }));
+    after(k::DIE, json!({ "dead": mdesc_full(m), "cause": cause, "by": by }));
 }
 
 /// プレイヤーが死んだ（players.rs の Died）
@@ -504,7 +515,7 @@ pub fn mob_spawned(m: &Mob, load: bool) {
 pub fn mob_removing(m: &Mob) {
     LAST.with(|l| l.borrow_mut().remove(&m.rid));
     if wants(k::REMOVE_B) {
-        before(k::REMOVE_B, json!({ "e": mdesc(m) }));
+        before(k::REMOVE_B, json!({ "e": mdesc_full(m) }));
     }
     if wants(k::REMOVE) {
         after(k::REMOVE, json!({ "id": m.rid.to_string(), "t": m.def().id }));
@@ -719,12 +730,16 @@ pub fn placed(s: &Session, shared: &Shared, pos: [i32; 3]) {
 }
 
 /// 置く前（playerPlaceBlock）。止めたら true
-pub fn place_before(s: &Session, shared: &Shared, pos: [i32; 3], face: u8, click: [f32; 3], rid: u32) -> bool {
+/// 置く前。止めたら Err(())、続けるなら Ok(置き換える物)（独自コンポーネントの beforeOnPlayerPlace が permutationToPlace を書き換えたとき）
+pub fn place_before(s: &Session, shared: &Shared, pos: [i32; 3], face: u8, click: [f32; 3], rid: u32) -> Result<Option<u32>, ()> {
     if !wants(k::PLACE_B) {
-        return false;
+        return Ok(None);
     }
     let r = before(k::PLACE_B, json!({ "player": pdesc(s), "block": bdesc_at(shared, pos), "face": face, "fl": click, "perm": bdesc(shared, s.dim, pos, rid) }));
-    cancelled(&r)
+    if cancelled(&r) {
+        return Err(());
+    }
+    Ok(r.as_ref().and_then(|j| j["place"].as_u64()).map(|x| x as u32).filter(|&x| x != rid && shared.blocks.by_hash(x).is_some()))
 }
 
 /// 使う前（itemUse）。止めたら true

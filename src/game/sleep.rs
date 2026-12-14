@@ -326,6 +326,12 @@ pub fn respawn_target(s: &mut Session, shared: &Shared) -> (i32, [f32; 3]) {
         s.extra.spawn_point = None;
     }
     let d = if s.extra.spawn_point.is_some() && dim::known(s.extra.spawn_dim) { s.extra.spawn_dim } else { dim::OVERWORLD };
+    // 世界の出現地点へ: gamerule spawnradius のまわりの安全な地面へ散らばる（BDS と同じ。0 なら出現地点そのまま。src/game/respawn.rs）
+    if s.extra.spawn_point.is_none() {
+        if let Some(p) = super::respawn::around_world_spawn(shared, &mut crate::game::items::Rng::new()) {
+            return (d, p);
+        }
+    }
     (d, super::world_state::spawn_point(shared.spawn, &shared.ws, Some(&s.extra)))
 }
 

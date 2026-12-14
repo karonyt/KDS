@@ -1004,3 +1004,20 @@ BDS 1.26.66 で確かめた（gt-join hangprobe。BDS は gt-join の物を使�
 - save hold: tick の中で書かず、保存のスレッドで書いてから query が一覧を出す（BDS と同じく、書き終わるまでは「前の保存が終わっていない」）。
 - karo-world check <world>: 全チャンクの CRC・globals・JSON・プレイヤーの NBT を確かめる。savebench: 保存の時間と錠を握る時間。
 - 残り: エンティティの UniqueID は export で付け直す（つなぎ・乗っている物の参照は結び目以外は切れる）。プレイヤーのファイルとチャンクは同時の原子的な保存ではない（1 分ごとに続けて書いて近づけている）。karo の中で変えたエンティティの動的プロパティは BDS へ戻らない（取り込んだときの値が戻る）。
+
+## 12/13 夜 Earth 60 人（perf-earth60）
+
+測り方: 本番 Earth の写し（13:35 以降に書かれたリージョン 159 個・1.3GB＋globals・script・players。mc-01 から読むだけで取った）に、
+本番の行動パック 5 つと KaroKdsKeep を入れた。gt-load の KARO_CENTERS で、書かれたリージョンの上位 60 個の中心に 1 人ずつ置き、y=100 で半径 20 の円を歩かせる。
+ワールドは tmpfs に置く（karonsub2 の HDD は他の担当で 100% になり、本体が fsync と錠で数十秒止まった）。作業場は /srv/bulk/work/earth60-run（go2.sh・one2.sh）。
+karonsub2 は 8 コアで、ほかの担当のビルドや試験と同時に動いているので、壁時計の値は揺れる。主に見るのは本体スレッドの CPU。
+
+| 本体 | 条件 | 入った人 | 本体スレッドの CPU（ms/tick） | tick 平均（ms） | 最大（ms） |
+|---|---|---|---|---|---|
+| 61530b3 | 既定（写し 128MB） | 56（失敗 4） | 31.6 | 44〜57 | 4652 |
+| 61530b3 | KARO_CHUNK_CACHE_MB=1024 | 60 | 18.6 | 39〜41 | 267 |
+| 8e42ff3（e346e4f・ede9957・c7e0acd 入り） | KARO_CHUNK_CACHE_MB=1024 | 60 | 17〜20（最後の 60 秒は 24.8） | 21〜34 | 500〜924 |
+
+- 既定の 61530b3: perf の 45% がチャンクの展開（inflate・decode_chunk）だった。写しの上限 128MB に、散らばった人のランダム tick の範囲（Earth のチャンクは 1 個約 50KB）が入りきらず、毎 tick 展開し直していた。1024MB にすると RSS は 0.9GB から 2.0GB になる。本番には 22:30 から drop-in（zz-kds-cache.conf）で入っている。
+- 8e42ff3 で残っているもの: SampleJob::sample 13%、JS 5.5%、block_at・layers_many・read_box がそれぞれ 1〜2.5%。
+- 入れ物の読みの写し（e346e4f）: tools/memo-check で、写しあり・なし・61530b3 の MEMO の行（38 行）が一致した（92a473b と 8e42ff3 の両方）。人の操作 8 項目も OK。

@@ -111,6 +111,7 @@ thread_local! {
 }
 
 pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<()> {
+    let pack_uuid = crate::game::block_seat::uuid_bytes(&_p.uuid);
     // 種類の部品の定義（JSON。無ければ ""）
     o.set("ecomp_def", Function::new(ctx.clone(), |t: String| -> String { comp_defs().get(&t).cloned().unwrap_or_default() })?)?;
     // 独自モブの今の component_groups（名前を改行でつなぐ。無ければ ""）
@@ -348,7 +349,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                     "riders" => {
                         let mut v = vec![];
                         if let Some(m) = m {
-                            for c in [m.rider.map(|x| x.0), m.passenger.map(|x| x.0)].into_iter().flatten() {
+                            for c in m.people().map(|x| x.0) {
                                 if let Some(id) = w.sessions.get(&c).and_then(|s| pid(s.runtime_id)) {
                                     v.push(serde_json::json!([id, 1]));
                                 }
@@ -376,6 +377,56 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
             })
             .flatten()
             .unwrap_or_default()
+        })?,
+    )?;
+    // ブロックに乗る（Entity.startPassengerOfBlock。プレイヤーだけ。src/game/block_seat.rs）。乗せたら true
+    o.set(
+        "seatStart",
+        // a = [次元, x, y, z, ox, oy, oz, rotation, rotationLimit, emote]
+        Function::new(ctx.clone(), move |id: String, a: Vec<f64>| -> bool {
+            if a.len() < 10 {
+                return false;
+            }
+            let (dim, x, y, z, ox, oy, oz, rot, lim, emote) = (a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]);
+            with_w(|w| {
+                let c = player_conn(w, &id)?;
+                let (dim, pos) = (dim as i32, [x.floor() as i32, y.floor() as i32, z.floor() as i32]);
+                let rid = super::block::rid_at(w, dim, pos);
+                let net = rid.map(|r| super::view_rid(w.shared, r) as u64).unwrap_or(0);
+                let seat = crate::game::block_seat::Seat { dim, pos, offset: [ox as f32, oy as f32, oz as f32], rotation: rot as f32, limit: lim as f32, emote: emote as u8, rid, net, pack: pack_uuid };
+                for (to, p) in crate::game::block_seat::start(w.sessions, c, seat) {
+                    w.send(to, p);
+                }
+                Some(true)
+            })
+            .flatten()
+            .unwrap_or(false)
+        })?,
+    )?;
+    o.set(
+        "seatStop",
+        Function::new(ctx.clone(), |id: String| -> bool {
+            with_w(|w| {
+                let c = player_conn(w, &id)?;
+                for (to, p) in crate::game::block_seat::stop(w.sessions, c) {
+                    w.send(to, p);
+                }
+                Some(true)
+            })
+            .flatten()
+            .unwrap_or(false)
+        })?,
+    )?;
+    // 乗っているか（プレイヤー）。プレイヤーでなければ -1
+    o.set(
+        "seatIs",
+        Function::new(ctx.clone(), |id: String| -> i32 {
+            with_w(|w| {
+                let c = player_conn(w, &id)?;
+                Some(w.sessions.get(&c)?.block_seat.is_some() as i32)
+            })
+            .flatten()
+            .unwrap_or(-1)
         })?,
     )?;
     // プレイヤーの空気（tick。-20〜最大）。EntityBreathableComponent.airSupply= 。書けたら true
@@ -496,7 +547,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                                 crate::game::cmd_extra::unlink(mb, w.out);
                             }
                         }
-                        let people: Vec<ConnId> = w.ents.mobs.list.get(&m).map(|x| x.rider.iter().map(|y| y.0).chain(x.passenger.iter().map(|y| y.0)).collect()).unwrap_or_default();
+                        let people: Vec<ConnId> = w.ents.mobs.list.get(&m).map(|x| x.people().map(|y| y.0).collect()).unwrap_or_default();
                         for c in people {
                             crate::game::mobs::ride::dismount(w.ents, w.sessions, c, w.out);
                         }

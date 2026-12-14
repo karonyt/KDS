@@ -50,6 +50,8 @@ pub struct MoveState {
     score: f32,
     /// 重力より上にいた tick の数
     hover: u32,
+    /// スクリプトが取り消して送り直したブロック（位置・tick）。予測で開いた/消えた間に通り抜けさせない
+    guards: Vec<([i32; 3], u64)>,
     /// 壁に入った（入る前の位置・tick）
     phase_pending: Option<([f32; 3], u64)>,
     /// サーバーが送った動き（水平・縦・いつまで）
@@ -157,6 +159,10 @@ impl Env {
             for z in z0.floor() as i32..=z1.floor() as i32 {
                 for y in (feet - 1.6).floor() as i32..=(feet + 0.1).floor() as i32 {
                     let Some(rid) = self.rid([x, y, z]) else { continue };
+                    // 足場・粉雪の上の面（箱は無いが立てる）
+                    if bc::get(rid) & bc::TOP != 0 && (y as f32 + 1.0 - feet).abs() <= 0.1 {
+                        return true;
+                    }
                     let Some(info) = bc::info(rid) else {
                         // 知らないブロックは丸ごと
                         if (y as f32 + 1.0 - feet).abs() <= 0.1 {
@@ -254,10 +260,148 @@ pub fn loading_grace(s: &mut Session) {
     st.out_since = None;
 }
 
+/// 取り消したブロックを覚えておく時間（tick）
+const GUARD_TICKS: u64 = 40;
+
+/// スクリプトの before が取り消した（playerInteractWithBlock・playerBreakBlock）。クライアントは予測でドアを開け／
+/// ブロックを消しているので、UpdateBlock が届くまでの間にそこを通れる。サーバー上の形（閉じたまま・残ったまま）で
+/// 当たりを見て、通り抜けた動きは戻す。ドアは上下で 1 つなので上下 1 マスも見る（当たりの無い所は数えない）
+pub fn note_cancel(s: &mut Session, pos: [i32; 3], with_vertical: bool) {
+    let tick = s.tick;
+    let g = &mut s.ac.mv.guards;
+    g.retain(|(_, t)| tick < t + GUARD_TICKS);
+    let mut add = |p: [i32; 3]| {
+        if let Some(e) = g.iter_mut().find(|(q, _)| *q == p) {
+            e.1 = tick;
+        } else if g.len() < 32 {
+            g.push((p, tick));
+        }
+    };
+    add(pos);
+    if with_vertical {
+        add([pos[0], pos[1] + 1, pos[2]]);
+        add([pos[0], pos[1] - 1, pos[2]]);
+    }
+}
+
+/// 体の箱（目の高さの位置から）が、取り消したブロックのサーバー上の当たり箱に入るか。
+/// 横は 0.05・下は 0.1・上は 0.05 縮めて見る（触れる・上に立つ・頭をこするは数えない）
+fn body_hits_guard(shared: &Shared, dim: i32, eye: [f32; 3], guards: &[([i32; 3], u64)]) -> Option<[i32; 3]> {
+    let w = shared.world_in(dim)?;
+    for (b, _) in guards {
+        let rid = w.block_at(*b, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+        let Some(info) = bc::info(rid) else { continue };
+        if body_in_boxes(eye, *b, &info.boxes) {
+            return Some(*b);
+        }
+    }
+    None
+}
+
+/// 体の箱がブロック b の当たり箱（0〜1 の相対）のどれかに入るか
+fn body_in_boxes(eye: [f32; 3], b: [i32; 3], boxes: &[[f32; 6]]) -> bool {
+    let feet = eye[1] - EYE;
+    let (x0, x1) = (eye[0] - HALF_W + 0.05, eye[0] + HALF_W - 0.05);
+    let (z0, z1) = (eye[2] - HALF_W + 0.05, eye[2] + HALF_W - 0.05);
+    let (y0, y1) = (feet + 0.1, feet + 1.8 - 0.05);
+    boxes.iter().any(|bx| {
+        let (bx0, by0, bz0) = (b[0] as f32 + bx[0], b[1] as f32 + bx[1], b[2] as f32 + bx[2]);
+        let (bx1, by1, bz1) = (b[0] as f32 + bx[3], b[1] as f32 + bx[4], b[2] as f32 + bx[5]);
+        x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0 && z0 < bz1 && z1 > bz0
+    })
+}
+
+/// from → to を 0.1 刻みで見て、途中で箱に入るか（from がもう中なら false）
+#[cfg(test)]
+fn sweep_hits(from: [f32; 3], to: [f32; 3], b: [i32; 3], boxes: &[[f32; 6]]) -> bool {
+    if body_in_boxes(from, b, boxes) {
+        return false;
+    }
+    let len = super::dist3(from, to);
+    let n = ((len / 0.1).ceil() as i32).max(1);
+    (1..=n).any(|i| {
+        let t = i as f32 / n as f32;
+        body_in_boxes([from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t], b, boxes)
+    })
+}
+
+#[cfg(test)]
+mod cancel_phase_tests {
+    use super::*;
+    const B: [i32; 3] = [0, 64, 0];
+    // 閉じたドア（北側の板）・閉じた下付き/上付きトラップドア・閉じたフェンスゲート（東西向き）・丸ごと
+    const DOOR: [[f32; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 1.0, 0.1875]];
+    const TD_LOW: [[f32; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 0.1875, 1.0]];
+    const TD_HIGH: [[f32; 6]; 1] = [[0.0, 0.8125, 0.0, 1.0, 1.0, 1.0]];
+    const TD_OPEN_SIDE: [[f32; 6]; 1] = [[0.0, 0.0, 0.8125, 1.0, 1.0, 1.0]];
+    const GATE: [[f32; 6]; 1] = [[0.0, 0.0, 0.375, 1.0, 1.5, 0.625]];
+    const FULL: [[f32; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+    fn eye(x: f32, feet: f32, z: f32) -> [f32; 3] {
+        [x, feet + EYE, z]
+    }
+
+    #[test]
+    fn walk_through_door_gate_trapdoor_side() {
+        // 南（z+）から北へ 1 tick ずつ歩いて、板をまたぐ
+        for bx in [&DOOR, &GATE, &TD_OPEN_SIDE] {
+            let mut hit = false;
+            let mut z = 1.8;
+            while z > -0.8 {
+                hit |= sweep_hits(eye(0.5, 64.0, z), eye(0.5, 64.0, z - 0.3), B, bx);
+                z -= 0.3;
+            }
+            assert!(hit, "{bx:?}");
+        }
+    }
+
+    #[test]
+    fn fall_through_trapdoor() {
+        // 上付き（上の段）・下付き（その段の床）を上から落ちて抜ける
+        assert!(sweep_hits(eye(0.5, 65.0, 0.5), eye(0.5, 64.3, 0.5), B, &TD_HIGH));
+        assert!(sweep_hits(eye(0.5, 64.3, 0.5), eye(0.5, 63.5, 0.5), B, &TD_LOW));
+        // 上がって抜ける（開けて下から上る）
+        assert!(sweep_hits(eye(0.5, 62.9, 0.5), eye(0.5, 63.4, 0.5), B, &TD_HIGH));
+    }
+
+    #[test]
+    fn no_false_positive() {
+        // 閉じたトラップドア・ハーフの上に立つ・上を歩く
+        assert!(!sweep_hits(eye(0.5, 64.1875, 0.5), eye(0.8, 64.1875, 0.5), B, &TD_LOW));
+        assert!(!sweep_hits(eye(0.5, 65.0, 0.5), eye(0.9, 65.0, 0.9), B, &FULL));
+        // 上付きトラップドアの下を歩く（頭をこする）
+        assert!(!sweep_hits(eye(0.5, 63.0, -0.5), eye(0.5, 63.0, 0.5), B, &TD_HIGH));
+        // ドアの手前で止まる・横に沿って歩く（触れるだけ）
+        assert!(!sweep_hits(eye(0.5, 64.0, 0.6), eye(0.5, 64.0, 0.49), B, &DOOR));
+        assert!(!sweep_hits(eye(-0.3, 64.0, 0.5), eye(1.3, 64.0, 0.5), B, &DOOR));
+        // 当たりの無い所（空気）
+        assert!(!sweep_hits(eye(0.5, 64.0, 1.5), eye(0.5, 64.0, -0.5), B, &[]));
+    }
+}
+
+/// 前の位置 → 送られた位置の間に、取り消したブロックの中を通ったか（前の位置がもう中なら見ない: 閉じ込めない）
+fn crossed_guard(shared: &Shared, dim: i32, from: [f32; 3], to: [f32; 3], guards: &[([i32; 3], u64)]) -> Option<[i32; 3]> {
+    if body_hits_guard(shared, dim, from, guards).is_some() {
+        return None;
+    }
+    let len = super::dist3(from, to);
+    if len > 12.0 {
+        return None;
+    }
+    let n = ((len / 0.1).ceil() as i32).max(1);
+    for i in 1..=n {
+        let t = i as f32 / n as f32;
+        let p = [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t];
+        if let Some(b) = body_hits_guard(shared, dim, p, guards) {
+            return Some(b);
+        }
+    }
+    None
+}
+
 /// 送られた位置を確かめ、受け入れる位置を返す（戻したときはサーバーの位置）。
 pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128, ctick: u64) -> [f32; 3] {
     let c = cfg();
-    if !(c.movement.on() || c.flight.on() || c.phase.on()) {
+    if !(c.movement.on() || c.flight.on() || c.phase.on() || c.cancel_phase.on()) {
         return client;
     }
     let tick = s.tick;
@@ -309,6 +453,17 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
         return target;
     }
 
+    // 取り消したドア・ブロックを通り抜けた（予測で開いた/消えた間）: 前の位置へ戻す
+    if c.cancel_phase.on() && !s.ac.mv.guards.is_empty() {
+        s.ac.mv.guards.retain(|(_, t)| tick < t + GUARD_TICKS);
+        let from = s.ac.mv.last;
+        if let Some(b) = crossed_guard(shared, s.dim, from, client, &s.ac.mv.guards) {
+            correct(s, c.cancel_phase, from, "取り消した所を通り抜け", format_args!("{b:?}: {:?} → {:?}", round(from), round(client)));
+            if c.cancel_phase.enforce() {
+                return from;
+            }
+        }
+    }
     let st_last = s.ac.mv.last;
     let k = if ctick > s.ac.mv.last_ctick && s.ac.mv.last_ctick > 0 { (ctick - s.ac.mv.last_ctick).clamp(1, 20) as f32 } else { 1.0 };
     s.ac.mv.last_ctick = ctick;
@@ -441,7 +596,9 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
         st.sim_vy = st.sim_vy.max(-0.1);
     }
     st.on_ground = ground_new;
-    if ground_new && !env.inside_full(client) {
+    // 戻す先（飛ぶ）: 立っている所に加えて、はしご・足場・つた・水の中も「支えのある所」として覚える。
+    // 12/14 Earth: 足場を上り下りしたり足場の橋を渡ったりしている間は地面と見ず、戻す先が最後に地面に立った所（下・横へ離れた所）のままだった
+    if (ground_new || climb || liquid) && !env.inside_full(client) {
         st.ground_pos = client;
     }
 
@@ -541,6 +698,7 @@ fn correct(s: &mut Session, mode: Mode, to: [f32; 3], kind: &'static str, detail
     flag(s, kind, detail);
     let tick = s.tick;
     if mode.enforce() {
+        crate::game::stall::corrected(&s.identity.display_name, kind);
         s.teleport(to);
         let st = &mut s.ac.mv;
         st.await_tp = Some((to, tick, tick));
@@ -568,4 +726,60 @@ pub fn after_input(s: &mut Session) {
 /// 足もとにいるか（壊す時間の空中 ×5 に使う）
 pub fn on_ground(s: &Session) -> bool {
     s.ac.mv.on_ground || !s.ac.mv.started
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AIR: u32 = 100;
+    const SCAFFOLD: u32 = 101;
+    const STONE: u32 = 102;
+
+    fn table() {
+        let mut m = std::collections::HashMap::new();
+        m.insert(AIR, bc::Info { cls: 0, boxes: vec![] });
+        m.insert(SCAFFOLD, bc::Info { cls: bc::CLIMB | bc::TOP, boxes: vec![] });
+        m.insert(STONE, bc::Info { cls: bc::SOLID | bc::FULL | bc::OPAQUE_FULL, boxes: vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]] });
+        bc::init_for_test(m);
+    }
+
+    /// x,z は -2..=2、y は 60..=99。床 y=70 は石、(0, 71..=85, 0) は足場の柱
+    fn world() -> Env {
+        table();
+        let min = [-2, 60, -2];
+        let size = [5usize, 40, 5];
+        let mut rids = vec![AIR; size[0] * size[1] * size[2]];
+        let mut set = |p: [i32; 3], r: u32| {
+            let d = [(p[0] - min[0]) as usize, (p[1] - min[1]) as usize, (p[2] - min[2]) as usize];
+            rids[(d[0] * size[2] + d[2]) * size[1] + d[1]] = r;
+        };
+        for x in -2..=2 {
+            for z in -2..=2 {
+                set([x, 70, z], STONE);
+            }
+        }
+        for y in 71..=85 {
+            set([0, y, 0], SCAFFOLD);
+        }
+        Env { min, size, rids, dim: 0 }
+    }
+
+    #[test]
+    fn scaffold_top_is_ground() {
+        let env = world();
+        // 柱の上（足 86.0。f32 の目 87.62 − 1.62 は 86.0000… になる）
+        assert!(env.on_ground([0.5, 86.0 + EYE, 0.5]));
+        // 柱の上の端（体の幅が少しかかる）
+        assert!(env.on_ground([1.25, 86.0 + EYE, 0.5]));
+        // 柱の中（上っている途中）は地面ではないが、登れるマス
+        assert!(!env.on_ground([0.5, 80.3 + EYE, 0.5]));
+        assert!(env.body_touches([0.5, 80.3 + EYE, 0.5], 0.15, 0.0, bc::CLIMB));
+        // 足場は壁ではない（中に入っても壁抜けにしない）
+        assert!(!env.inside_full([0.5, 80.3 + EYE, 0.5]));
+        // 柱の横の宙（足場に触れていない）は地面ではない
+        assert!(!env.on_ground([2.0, 86.0 + EYE, 2.0]));
+        // 石の床
+        assert!(env.on_ground([1.5, 71.0 + EYE, 1.5]));
+    }
 }

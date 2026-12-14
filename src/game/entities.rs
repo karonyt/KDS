@@ -145,24 +145,89 @@ impl Entities {
                 gone.push(e.rid);
                 continue;
             }
-            if !e.on_ground || e.vel.iter().any(|v| v.abs() > 1e-3) {
-                e.vel[1] -= 0.04;
+            // 水（流れに押される・浮く。src/game/fluid_push.rs）
+            let wet = world.and_then(|w| {
+                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                super::fluid_push::touching(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF)
+                    .then(|| super::fluid_push::push(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF))
+            });
+            // ブロックに埋まった物は一番近い空きへ押し出す（Java ItemEntity.moveTowardsClosestSpace と同じ: 西東北南上の
+            // 隣が丸ごとのブロックでない向きのうち、面までいちばん近い方へ 0.1〜0.3。下へは出さない）。
+            // 前は埋まったまま止まり、満タンの巣をディスペンサーで刈ったハニカムが巣の中に残っていた（12/14 運営報告）
+            if let Some(w) = world {
+                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                if super::fluid_push::box_hits(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF) {
+                    let f = 0.1 + ((e.rid.wrapping_mul(2654435761) >> 8) % 1000) as f32 / 1000.0 * 0.2;
+                    // 真ん中が空いていて端だけ掛かっている物は、いちばん近い横の境目まで寄せるだけ（BDS 1.26.70.3: 落ちた物の隣に
+                    // 石を置くと 0.04 だけ横へずれて止まる。飛ばさない）
+                    if let Some(q) = edge_shift(shared, &mut get, e.pos) {
+                        e.pos = q;
+                    } else if let Some((axis, sign)) = closest_space(shared, &mut get, e.pos) {
+                        // 出口（隣のマスに箱がちょうど出る位置 + 0.125）までの残りの 1/4 ずつ（BDS 1.26.70.3: 囲いの中で埋めた物は
+                        // 上へ 0.27・0.21・0.16・0.12… と 3/4 ずつ減って上に乗り、跳ねない）
+                        let b = (e.pos[axis] - sign * ITEM_HALF).floor(); // 抜け出そうとしているマス（後ろの端のマス）
+                        let exit = if sign > 0.0 { b + 1.0 + ITEM_HALF + 0.125 } else { b - ITEM_HALF - 0.125 };
+                        let step = ((exit - e.pos[axis]) * 0.25).abs().max(f * 0.2);
+                        e.vel = [e.vel[0] * 0.75, e.vel[1] * 0.75, e.vel[2] * 0.75];
+                        e.vel[axis] = sign * step + if axis == 1 { 0.04 } else { 0.0 };
+                        e.on_ground = false;
+                    }
+                }
+            }
+            if !e.on_ground || e.vel.iter().any(|v| v.abs() > 1e-3) || wet.is_some_and(|(d, f)| d > 0.0 && f != [0.0; 3] || d > super::fluid_push::FLOAT_DEPTH) {
+                match wet {
+                    Some((depth, f)) if depth > 0.0 => super::fluid_push::item_in_water(&mut e.vel, depth, f),
+                    _ => e.vel[1] -= 0.04,
+                }
                 let mut np = [e.pos[0] + e.vel[0], e.pos[1] + e.vel[1], e.pos[2] + e.vel[2]];
+                // 横の当たり判定（壁を抜けない。前は見ておらず、水路の終わりの壁を抜けていた）
+                if let Some(w) = world {
+                    let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    let bottom = e.pos[1] - ITEM_HALF;
+                    // もう埋まっている物（ピストンなど）は止めない
+                    let stuck = super::fluid_push::box_hits(shared, &mut get, e.pos, ITEM_HALF, bottom, 2.0 * ITEM_HALF);
+                    if !stuck && super::fluid_push::box_hits(shared, &mut get, [np[0], e.pos[1], e.pos[2]], ITEM_HALF, bottom, 2.0 * ITEM_HALF) {
+                        np[0] = e.pos[0];
+                        e.vel[0] = 0.0;
+                    }
+                    if !stuck && super::fluid_push::box_hits(shared, &mut get, [np[0], e.pos[1], np[2]], ITEM_HALF, bottom, 2.0 * ITEM_HALF) {
+                        np[2] = e.pos[2];
+                        e.vel[2] = 0.0;
+                    }
+                }
                 // 下の当たり判定（足元のブロックの箱の上面）。位置は物の真ん中（底 + ITEM_HALF。BDS と同じ）
                 e.on_ground = false;
                 if let Some(w) = world {
-                    let bx = np[0].floor() as i32;
-                    let bz = np[2].floor() as i32;
+                    // 物の足元の四角（±ITEM_HALF）に掛かる箱だけを見る。前は真ん中の列のブロックの一番高い箱を見ていて、
+                    // フェンスの柱の横（柱に当たっていない所）で 1.5 の高さの空中に止まり、柱に半分掛かった物は柱を抜けていた（12/14）
+                    let e2 = 0.001;
+                    let (lo, hi) = ([np[0] - ITEM_HALF + e2, np[2] - ITEM_HALF + e2], [np[0] + ITEM_HALF - e2, np[2] + ITEM_HALF - e2]);
                     let (bot, old_bot) = (np[1] - ITEM_HALF, e.pos[1] - ITEM_HALF);
+                    let mut land: Option<f32> = None;
                     for by in [bot.floor() as i32, bot.floor() as i32 - 1] {
-                        let h = w.block_at([bx, by, bz], &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-                        let top = shared.tables.boxes(h, shared.air).iter().map(|b| b[4]).fold(f32::MIN, f32::max);
-                        if top > f32::MIN && e.vel[1] <= 0.0 && bot < by as f32 + top && old_bot >= by as f32 + top - 0.6 {
-                            np[1] = by as f32 + top + ITEM_HALF;
-                            e.vel[1] = 0.0;
-                            e.on_ground = true;
+                        for bx in lo[0].floor() as i32..=hi[0].floor() as i32 {
+                            for bz in lo[1].floor() as i32..=hi[1].floor() as i32 {
+                                let h = w.block_at([bx, by, bz], &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                                for b in shared.tables.boxes(h, shared.air) {
+                                    let (x0, x1, z0, z1) = (bx as f32 + b[0], bx as f32 + b[3], bz as f32 + b[2], bz as f32 + b[5]);
+                                    if !(lo[0] < x1 && hi[0] > x0 && lo[1] < z1 && hi[1] > z0) {
+                                        continue;
+                                    }
+                                    let top = by as f32 + b[4];
+                                    if e.vel[1] <= 0.0 && bot < top && old_bot >= top - 0.6 && land.is_none_or(|l| top > l) {
+                                        land = Some(top);
+                                    }
+                                }
+                            }
+                        }
+                        if land.is_some() {
                             break;
                         }
+                    }
+                    if let Some(top) = land {
+                        np[1] = top + ITEM_HALF;
+                        e.vel[1] = 0.0;
+                        e.on_ground = true;
                     }
                 }
                 if np[1] < -128.0 {
@@ -170,7 +235,16 @@ impl Entities {
                     continue;
                 }
                 e.pos = np;
-                let f = if e.on_ground { 0.6 * 0.98 } else { 0.98 };
+                // 地面の摩擦（氷の上は滑る。BDS の氷の水路で確かめた）
+                let f = if e.on_ground {
+                    let under = world
+                        .and_then(|w| w.block_at([e.pos[0].floor() as i32, (e.pos[1] - ITEM_HALF - 0.01).floor() as i32, e.pos[2].floor() as i32], &shared.blocks, shared.air, shared.fallback_block))
+                        .map(|r| super::fluid_push::slipperiness(super::blocks::state::short(&shared.blocks, r)))
+                        .unwrap_or(0.6);
+                    under * 0.98
+                } else {
+                    0.98
+                };
                 e.vel[0] *= f;
                 e.vel[2] *= f;
                 e.vel[1] *= 0.98;
@@ -298,13 +372,15 @@ impl Entities {
                 }
             }
         }
+        // 拾う動き（TakeItemActor）は消す（RemoveActor）より先に送る。クライアントは知っている落ちた物にだけ、吸い込まれる動きと
+        // ポップ音（クライアントが鳴らす。BDS 1.26.70.3 も音は送らない）を出す。前は消してから送っていて、拾っても音が鳴らなかった（12/14 実機）
+        out.flush_broadcasts(sessions);
         for rid in gone {
             if let Some(e) = self.items.remove(&rid) {
                 let _dim = super::dim::enter(e.dim);
                 broadcast(sessions, out, &pk::remove_actor(rid as i64));
             }
         }
-        out.flush_broadcasts(sessions);
         self.orbs.tick(shared, sessions, out);
         super::mobs::tick(self, shared, sessions, out);
     }
@@ -453,4 +529,54 @@ impl Entities {
         }
         n
     }
+}
+
+/// 埋まった物の出口（Java ItemEntity.moveTowardsClosestSpace）: (軸, 向き)。周りが全部丸ごとのブロックなら上。
+fn closest_space(shared: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, pos: [f32; 3]) -> Option<(usize, f32)> {
+    let b = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+    let fr = [pos[0] - b[0] as f32, pos[1] - b[1] as f32, pos[2] - b[2] as f32];
+    let full = |r: u32| {
+        let bx = shared.tables.boxes(r, shared.air);
+        bx.len() == 1 && bx[0] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    };
+    let mut best = (1, 1.0f32, f32::MAX);
+    for (axis, sign) in [(0usize, -1.0f32), (0, 1.0), (2, -1.0), (2, 1.0), (1, 1.0)] {
+        let mut q = b;
+        q[axis] += sign as i32;
+        if full(get(q)) {
+            continue;
+        }
+        let d = if sign < 0.0 { fr[axis] } else { 1.0 - fr[axis] };
+        if d < best.2 {
+            best = (axis, sign, d);
+        }
+    }
+    Some((best.0, best.1))
+}
+
+/// 真ん中のブロックに当たらず、横の隣に掛かっているだけなら、掛かりが消えるいちばん近い位置（x か z を境目 ± ITEM_HALF へ）。
+fn edge_shift(shared: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, pos: [f32; 3]) -> Option<[f32; 3]> {
+    let b = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+    let own = get(b);
+    let inside = shared.tables.boxes(own, shared.air).iter().any(|x| {
+        (0..3).all(|i| pos[i] > b[i] as f32 + x[i] && pos[i] < b[i] as f32 + x[i + 3])
+    });
+    if inside {
+        return None;
+    }
+    let mut best: Option<([f32; 3], f32)> = None;
+    for axis in [0usize, 2] {
+        for edge in [b[axis] as f32 + ITEM_HALF, b[axis] as f32 + 1.0 - ITEM_HALF] {
+            let mut q = pos;
+            q[axis] = edge;
+            let d = (edge - pos[axis]).abs();
+            if best.is_some_and(|(_, bd)| bd <= d) {
+                continue;
+            }
+            if !super::fluid_push::box_hits(shared, get, q, ITEM_HALF, q[1] - ITEM_HALF, 2.0 * ITEM_HALF) {
+                best = Some((q, d));
+            }
+        }
+    }
+    best.map(|(q, _)| q)
 }

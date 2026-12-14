@@ -383,8 +383,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                         eprintln!("トロッコ: TNT 付き {rid} に火がついた {:?}", b);
                     }
                 }
-                eject.extend(x.rider.map(|r| r.0));
-                eject.extend(x.passenger.map(|r| r.0));
+                eject.extend(x.people().map(|r| r.0));
             }
         }
     }

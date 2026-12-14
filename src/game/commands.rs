@@ -44,8 +44,8 @@ fn level_of(perm: Permission) -> Option<u8> {
     match perm {
         Permission::Visitor => None,
         Permission::Member => Some(0),
-        // BDS のオペレーターは段 1（GameDirectors）。op・allowlist・reload などは打てない（12/8 BDS 1.26.66 で確かめた）
-        Permission::Operator => Some(1),
+        // BDS のオペレーターは op-permission-level の段（既定 1＝GameDirectors。op・allowlist・reload などは打てない。12/8 BDS 1.26.66 で確かめた）
+        Permission::Operator => Some(crate::config::op_level()),
     }
 }
 
@@ -561,7 +561,8 @@ fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
             return;
         }
         // BDS の querytarget（コマンドの一覧には無いがコンソール・スクリプトから打てる。src/console.rs）
-        "querytarget" if ctx.level >= 2 => return crate::console::querytarget(w, ctx, &mut a, o),
+        // op-permission-level=2 のオペレーターも権限なし（12/14 BDS 1.26.70.3 で確かめた）
+        "querytarget" if ctx.level >= 3 => return crate::console::querytarget(w, ctx, &mut a, o),
         // オペレーター（段 1）は権限なし（12/13 BDS 1.26.70.3 で確かめた）
         "querytarget" if ctx.level >= 1 => return o.err("commands.generic.error.permissions", sv!["querytarget"]),
         // ロード画面なしのサーバー移動（入口 karo-gate が本体を 2 つ以上持つとき。src/game/moving.rs）

@@ -35,14 +35,8 @@ pub fn is_llama(id: &str) -> bool {
 
 pub fn on_hurt(m: &mut Mob, by: Option<ConnId>, rng: &mut Rng) {
     let d = m.def();
-    // 眠っている村人は起きる（vlife.rs）
-    if let Some(v) = m.vl.as_mut() {
-        if v.sleeping {
-            v.sleeping = false;
-            m.pos[1] += 0.1;
-            m.meta_dirty = true;
-        }
-    }
+    // 眠っている村人は起きる（vlife.rs。立つ所へは次の tick に）
+    super::vlife::wake(m);
     if d.special != super::newmob::Special::None && super::newmob::on_hurt(m, by) {
         return;
     }
@@ -80,6 +74,15 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>, rng: &mut Rng) {
         _ => {
             if by.is_some() {
                 m.ai.target = by;
+            }
+            // ゾンビピグリン: 殴られて怒ると、まわりのゾンビピグリンも同じ人を狙う（minecraft:angry の broadcast_anger・
+            // broadcast_anger_when_dying false = 倒れる一撃では知らせない）。トラップタワーで使われる動き。
+            // 届く広さは表の broadcast_range 20 ではなく、BDS 1.26.70.3 で測ると当たりの箱を 12 広げた箱（critters.rs）
+            if let (Some(p), true) = (by, d.id == "minecraft:zombie_pigman") {
+                m.ai.angry_until = m.age + 500;
+                if m.health > 0.0 && m.dead.is_none() {
+                    super::critters::broadcast_anger(m.rid, p, 12.0, m.pos);
+                }
             }
         }
     }
@@ -140,10 +143,12 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
         return;
     }
     // 卵を産む
-    if let Some((item, lo, hi)) = &d.lays {
+    // 子供は産まない（BDS の chicken.json: spawn_entity は大人の成分だけ）・乗られている間も産まない（rider_count == 0）
+    if let Some((item, lo, hi)) = d.lays.as_ref().filter(|_| !m.is_baby() && m.rider.is_none()) {
         m.ai.egg_in -= 1;
         if m.ai.egg_in <= 0 {
-            m.ai.egg_in = c.rng.range(*lo, *hi) * 20;
+            // KARO_NEWMOB_FAST: 試験用に 1/60（5〜10 秒）
+            m.ai.egg_in = c.rng.range(*lo, *hi) * if super::newmob::fast() { 1 } else { 20 } / if super::newmob::fast() { 3 } else { 1 };
             c.actions.push(Action::Lay { mob: m.rid, item: item.clone() });
         }
     }
@@ -286,14 +291,45 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                         m.ai.goal = None;
                         m.ai.path.clear();
                     }
+                    // ブレイズ: 撃つ前 4 秒は溜める（flags 27 番・data 22 = 1・音 warn）→ 3 発を 6 tick おき → 3〜5 秒休む。
+                    // BDS 1.26.70.3 で撮った（12/14）: 溜め 46.80 秒→撃つ 50.75・50.85/51.15/51.45 の 3 発・次の溜めは 4 秒後。
+                    // 撃つ瞬間に印を下ろす。前は印を立てず 1 発ずつで、構えが見えなかった（12/14 運営）
+                    if d.id == "minecraft:blaze" {
+                        let want = if m.ai.x.st == 0 && m.ai.attack_cd > 0 && m.ai.attack_cd <= 80 && dist <= range { 1i64 << 27 } else { 0 };
+                        if m.ai.x.lo & (1 << 27) != want {
+                            if want != 0 {
+                                c.actions.push(Action::Sound { mob: m.rid, name: "warn" });
+                            }
+                            m.ai.x.lo = (m.ai.x.lo & !(1 << 27)) | want;
+                            m.meta_dirty = true;
+                        }
+                        if m.ai.x.st > 0 {
+                            if m.age >= m.ai.x.cd && see {
+                                m.ai.x.st -= 1;
+                                m.ai.x.cd = m.age + 6;
+                                c.actions.push(Action::Shoot { mob: m.rid, to: [p.feet[0], p.feet[1] + 1.0, p.feet[2]] });
+                            }
+                        }
+                    }
                     if dist <= range && see && m.ai.attack_cd == 0 {
                         let iv = lo + c.rng.f32() * (hi - lo).max(0.0);
                         let iv = if c.difficulty >= 3 { iv.min(2.0) } else { iv };
                         m.ai.attack_cd = (iv * 20.0) as u32;
+                        if d.id == "minecraft:blaze" {
+                            m.ai.x.st = 2;
+                            m.ai.x.cd = m.age + 6;
+                            // 3 発のあと休む 3〜5 秒＋溜め 4 秒
+                            m.ai.attack_cd += 80 + 12;
+                        }
                         c.actions.push(Action::Shoot { mob: m.rid, to: [p.feet[0], p.feet[1] + 1.0, p.feet[2]] });
                     }
                 }
                 None => {
+                    if m.ai.x.lo & (1 << 27) != 0 && d.id == "minecraft:blaze" {
+                        m.ai.x.lo &= !(1 << 27);
+                        m.ai.x.st = 0;
+                        m.meta_dirty = true;
+                    }
                     // 昼の日なたでは日陰へ（flee_sun の簡単なもの: 歩き回る）
                     idle_walk(m, c, 0.8);
                 }
@@ -1026,13 +1062,36 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
     let (fx, fz) = (-m.yaw.to_radians().sin(), m.yaw.to_radians().cos());
     let s = d.speed * mult * super::more::zombie_baby_speed(m) * (m.effects.movement() / 0.1);
     let mut a = if m.on_ground && !water { 0.98 * s * s } else { 0.98 * s * 0.02 };
+    // スライム・マグマキューブは跳んだ時だけ前へ出る（地面にいる間は止まる。Java の SlimeMoveControl）。
+    // 前は地面でも歩く力が掛かり、跳ばずに滑って寄ってきた（12/14 運営）
+    if super::slime::is_slime(m) {
+        // BDS 1.26.70.3 で tick ごとに撮った（12/14 中サイズのスライム・マグマキューブ。どちらも同じ）:
+        // 跳んだ tick に横 0.48、空中は毎 tick 0.26→0.18 くらいで進み続け、着いたら止まる（1 回で約 3.8 ブロック）。
+        // 空中の抵抗 0.91 に対して毎 tick 0.023 足すとこの形になる。
+        if m.on_ground {
+            if m.vel[1] > 0.0 {
+                m.vel[0] = fx * 0.48;
+                m.vel[2] = fz * 0.48;
+            }
+            a = 0.0;
+        } else {
+            a = 0.023;
+        }
+    }
     // 滑る地面では歩く力が弱い（Java: 0.546³ / 摩擦³）
     if m.on_ground && m.slip > 0.0 {
         a *= (0.546 / m.slip).powi(3);
     }
     m.vel[0] += fx * a;
     m.vel[2] += fz * a;
-    if water && c.t.is_water(c.sh, [m.pos[0].floor() as i32, (m.pos[1] + 0.6).floor() as i32, m.pos[2].floor() as i32]) {
+    let axolotl = d.families.iter().any(|f| f == "axolotl");
+    if water && axolotl {
+        // ウーパールーパーは水の中を上下にも泳ぐ（行き先の高さへ。水面へ浮き上がり続けない）
+        let ty = next[1] - m.pos[1];
+        if ty.abs() > 0.2 {
+            m.vel[1] += ty.signum() * 0.01;
+        }
+    } else if water && c.t.is_water(c.sh, [m.pos[0].floor() as i32, (m.pos[1] + 0.6).floor() as i32, m.pos[2].floor() as i32]) {
         m.vel[1] = m.vel[1].max(0.04);
     }
     // 次の点が高く、すぐ近くなら跳ぶ（Java: 高さの差 > 段差 0.6・横の距離² < max(1, 幅)）

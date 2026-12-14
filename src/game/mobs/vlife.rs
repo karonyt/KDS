@@ -6,7 +6,8 @@
 //! - 無職・ニート: 2000〜13000 歩き回る・13000〜14000 家へ・14000〜2000 眠る。子供: 0〜11000 遊ぶ・11000〜12000 家へ・12000〜 眠る。
 //! POI（ベッドの頭の側・鐘・仕事場のブロック）は spots.rs の一覧から選ぶ（毎 tick ワールドを探さない）。
 //! - 家: 48 ブロック以内の、ほかの村人が使っていないベッド（近い順）。壊れたら手放す。
-//! - 眠る: 家のベッドへ歩き、1.5 ブロックまで来たらベッドの上に寝る（フラグ Sleeping 76・BedPosition 28）。朝・殴られた・ベッドが壊れたら起きる。
+//! - 眠る: 家のベッドへ歩き、1.5 ブロックまで来たらベッドの上に寝る（フラグ Sleeping 76・当たり 幅 1 高さ 0.3。BedPosition 28 は送らない）。
+//!   朝・殴られた・触られた（取引の画面は開かない）・ベッドが壊れたら起きる。寝る位置・向き・起きた所は BDS 1.26.70.3 で測った（sleep_pose・stand_up）。
 //! - 集まる: 48 ブロック以内の鐘のまわり（無ければ歩き回る）。近く（3 ブロック）の村人と噂を分け合う。
 //! 繁殖（Java の VillagerMakeLove に近い形）: 大人で、食べ物 12 点（パン 4・ニンジン/ジャガイモ/ビートルート 1）を持ち、
 //!   48 ブロック以内に空いたベッドがあると、8 ブロック以内の同じ条件の村人と恋（ハート）→ 2 ブロックで子供（無職）。親は 12 点ずつ使い、5 分休む。
@@ -77,6 +78,10 @@ pub struct VLife {
     /// 家（ベッドの頭の側）
     pub home: Option<[i32; 3]>,
     pub sleeping: bool,
+    /// 眠ったベッド（頭の側, 向き）。起きたら次の tick に横へ立たせて消す（wake・tick）
+    pub slept_in: Option<([i32; 3], i32)>,
+    /// 起こされてから、また眠れるまで（age。behavior.sleep の timeout_cooldown 10 秒。夜に触られて起きた村人がすぐ寝直さない）
+    pub wake_cd: u64,
     /// その近くにいる所（位置, 半径, 速さ）。ai.rs の villager_think が使う
     pub anchor: Option<([f32; 3], f32, f32)>,
     pub food: [u16; 7],
@@ -218,6 +223,76 @@ pub fn reputation(m: &Mob, s: &Session) -> i32 {
     m.vl.as_ref().map(|v| v.reputation(&player_key(s))).unwrap_or(0)
 }
 
+/// 眠っている間の当たりの大きさ（villager_v2.json の behavior.sleep: sleep_collider_width 1・sleep_collider_height 0.3。
+/// BDS 1.26.70.3 は眠るときに SetActorData の 53・54 をこの値にし、起きると 0.6・1.9 へ戻す）
+pub const SLEEP_W: f32 = 1.0;
+pub const SLEEP_H: f32 = 0.3;
+/// 寝る高さ（sleep_y_offset 0.6。ベッドのブロックの底から）
+const SLEEP_Y: f32 = 0.6;
+
+/// ベッドの向き（direction 0 南・1 西・2 北・3 東）→ 足から頭への向き（x, z）
+fn bed_dir(dir: i32) -> [i32; 2] {
+    match dir & 3 {
+        0 => [0, 1],
+        1 => [-1, 0],
+        2 => [0, -1],
+        _ => [1, 0],
+    }
+}
+
+/// 寝る位置と向き（BDS 1.26.70.3 で 4 向きとも測った）: 頭の側のブロックの真ん中から足の側へ 0.625・高さ +0.6。
+/// 体も頭も足の側を向く（yaw = 向き × 90 + 180。南向きのベッドなら 180）。
+pub fn sleep_pose(h: [i32; 3], dir: i32) -> ([f32; 3], f32) {
+    let f = bed_dir(dir);
+    let pos = [h[0] as f32 + 0.5 - 0.625 * f[0] as f32, h[1] as f32 + SLEEP_Y, h[2] as f32 + 0.5 - 0.625 * f[1] as f32];
+    (pos, (((dir & 3) * 90 + 180) % 360) as f32)
+}
+
+/// 起きて立つ所（BDS 1.26.70.3: 頭の側のブロックの横 = 向きに直角で + の側（南北のベッドなら東・東西なら南）のブロックの真ん中、高さ +0.5。
+/// そこから落ちる）。ふさがっていたら反対の横・足の側の横・頭の先・足の先・斜めの順に、通れて下に立てる所を探す（ここは測っていない）。
+fn stand_up(t: &mut super::physics::Terrain, sh: &Shared, h: [i32; 3], dir: i32) -> Option<[f32; 3]> {
+    let f = bed_dir(dir);
+    let p = if f[0] == 0 { [1, 0] } else { [0, 1] };
+    let foot = [h[0] - f[0], h[1], h[2] - f[1]];
+    let at = |b: [i32; 3], d: [i32; 2]| [b[0] + d[0], b[1], b[2] + d[1]];
+    let neg = |d: [i32; 2]| [-d[0], -d[1]];
+    let add = |a: [i32; 2], b: [i32; 2]| [a[0] + b[0], a[1] + b[1]];
+    let cands = [
+        at(h, p),
+        at(h, neg(p)),
+        at(foot, p),
+        at(foot, neg(p)),
+        at(h, f),
+        at(foot, neg(f)),
+        at(h, add(p, f)),
+        at(h, add(neg(p), f)),
+        at(foot, add(p, neg(f))),
+        at(foot, add(neg(p), neg(f))),
+    ];
+    cands
+        .into_iter()
+        .find(|&c| t.passable(sh, c) && t.passable(sh, [c[0], c[1] + 1, c[2]]) && t.standable(sh, [c[0], c[1] - 1, c[2]]))
+        .map(|c| [c[0] as f32 + 0.5, c[1] as f32 + 0.5, c[2] as f32 + 0.5])
+}
+
+/// 眠っているか（体を動かさない・当たりを小さくする: mod.rs）
+pub fn is_sleeping(m: &Mob) -> bool {
+    m.vl.as_ref().is_some_and(|v| v.sleeping)
+}
+
+/// 起こす（朝・殴られた・触られた・ベッドが壊れた）。旗と当たりはすぐ戻し、立つ所へは次の tick に動かす（BDS も 1 tick あと）。
+/// 眠っていなければ false。
+pub fn wake(m: &mut Mob) -> bool {
+    let Some(v) = m.vl.as_mut() else { return false };
+    if !v.sleeping {
+        return false;
+    }
+    v.sleeping = false;
+    v.wake_cd = m.age + 200;
+    m.meta_dirty = true;
+    true
+}
+
 /// 眠る姿のフラグ（FlagsTwo の 76 - 64 = 12 番）
 pub fn sleep_flags(m: &Mob) -> i64 {
     if m.vl.as_ref().is_some_and(|v| v.sleeping) {
@@ -225,11 +300,6 @@ pub fn sleep_flags(m: &Mob) -> i64 {
     } else {
         0
     }
-}
-
-/// 眠っているベッド（BedPosition）
-pub fn bed_of(m: &Mob) -> Option<[i32; 3]> {
-    m.vl.as_ref().filter(|v| v.sleeping).and_then(|v| v.home)
 }
 
 // ---- 保存（karo の名前。BDS は読まない） ----
@@ -319,6 +389,24 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             }
         }
     }
+    // 起きた村人を、眠ったベッドの横に立たせる（wake の次の tick）
+    let up: Vec<u64> = m.list.values().filter(|x| x.vl.as_ref().is_some_and(|v| !v.sleeping && v.slept_in.is_some())).map(|x| x.rid).collect();
+    for rid in up {
+        let Some(x) = m.list.get_mut(&rid) else { continue };
+        let Some((h, dir)) = x.vl.as_mut().and_then(|v| v.slept_in.take()) else { continue };
+        let dim = x.dim;
+        let to = stand_up(m.terrain_in(dim), shared, h, dir);
+        let Some(x) = m.list.get_mut(&rid) else { continue };
+        match to {
+            Some(p) => x.pos = p,
+            None => x.pos[1] += 0.1,
+        }
+        x.vel = [0.0; 3];
+        x.on_ground = false;
+        if super::dbg() {
+            eprintln!("村人: {} が起きて {:?} に立った", rid, x.pos);
+        }
+    }
     if now % 20 != 13 {
         return;
     }
@@ -379,11 +467,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                 if k != Some(Kind::Bed) {
                     claimed.remove(&(sn.dim, h));
                     v.home = None;
-                    if v.sleeping {
-                        v.sleeping = false;
-                        x.pos[1] += 0.1;
-                        x.meta_dirty = true;
-                    }
+                    wake(x);
                     if super::dbg() {
                         eprintln!("村人: {} の家のベッド {h:?} が無くなった", sn.rid);
                     }
@@ -411,10 +495,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         let v = x.vl.as_mut().unwrap();
         // 起きる（朝・逃げている）
         if v.sleeping && (phase != Phase::Sleep || panic) {
-            v.sleeping = false;
-            x.pos[1] += 0.1;
-            x.meta_dirty = true;
-            x.on_ground = false;
+            wake(x);
             if super::dbg() {
                 eprintln!("村人: {} が起きた", sn.rid);
             }
@@ -437,13 +518,17 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             Phase::Sleep => {
                 if let Some(h) = v.home {
                     let bed = [h[0] as f32 + 0.5, h[1] as f32 + 0.5625, h[2] as f32 + 0.5];
-                    if !v.sleeping && hd2(sn.pos, bed) <= 1.5 * 1.5 && (sn.pos[1] - bed[1]).abs() < 2.0 {
-                        // 寝る: ベッドの上に横になる（足はベッドの足の側へ）
+                    if !v.sleeping && age >= v.wake_cd && hd2(sn.pos, bed) <= 1.5 * 1.5 && (sn.pos[1] - bed[1]).abs() < 2.0 {
+                        // 寝る: ベッドの上に横になる（頭は枕の側・体は足の側へ。sleep_pose）
                         v.sleeping = true;
                         let dir = shared.world_in(sn.dim).and_then(|w| w.block_at(h, &shared.blocks, shared.air, shared.fallback_block)).and_then(|r| state::get_i(&shared.blocks, r, "direction")).unwrap_or(0);
-                        x.pos = bed;
+                        v.slept_in = Some((h, dir));
+                        let (pos, yaw) = sleep_pose(h, dir);
+                        x.pos = pos;
                         x.vel = [0.0; 3];
-                        x.yaw = (dir * 90) as f32;
+                        x.yaw = yaw;
+                        x.head_yaw = yaw;
+                        x.pitch = 0.0;
                         x.ai.goal = None;
                         x.ai.path.clear();
                         x.on_ground = true;
@@ -863,6 +948,15 @@ pub fn stats(m: &Mobs) -> [u32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BDS 1.26.70.3 で測った寝る位置と向き（ベッドの頭の側 (x, 120, 0)、向き 0〜3）
+    #[test]
+    fn sleep_poses() {
+        assert_eq!(sleep_pose([0, 120, 0], 0), ([0.5, 120.6, -0.125], 180.0));
+        assert_eq!(sleep_pose([8, 120, 0], 1), ([9.125, 120.6, 0.5], 270.0));
+        assert_eq!(sleep_pose([16, 120, 0], 2), ([16.5, 120.6, 1.125], 0.0));
+        assert_eq!(sleep_pose([24, 120, 0], 3), ([23.875, 120.6, 0.5], 90.0));
+    }
 
     #[test]
     fn schedules() {

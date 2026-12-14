@@ -59,6 +59,8 @@ pub(crate) struct Tracked {
     bones: u8,
     /// 独自の乗り物の席（見えない item_display）の数（seat_points。0 = 席なし）
     seats: u8,
+    /// 位置を送り続けている席（人が乗っている席だけ動かす。空いた席は止めたままにし、乗ったときに今の位置へ送る）
+    seat_live: u8,
     rig: super::rig::State,
     /// 前に動かしてから歩いた距離
     rig_moved: f32,
@@ -122,6 +124,21 @@ pub(crate) fn seat_points(m: &Mob, pos: [f32; 3], yaw: f32) -> Vec<[f32; 3]> {
             [pos[0] + x * c - z * s, pos[1] + y + SEAT_UP, pos[2] + x * s + z * c]
         })
         .collect()
+}
+
+/// 席の並び（add_mob_riders）で空いている席の印
+pub(crate) const SEAT_EMPTY: i32 = -1;
+
+/// 人が乗っている席（ビット）。roster の並びは独自の乗り物なら「席の数だけの枠（空は SEAT_EMPTY）+ 席の無い人」
+fn occupied_seats(roster: &Roster, v: u64, n: u8) -> u8 {
+    let Some(list) = roster.riders.get(&v) else { return 0 };
+    let mut b = 0u8;
+    for (i, p) in list.iter().take(n.min(8) as usize).enumerate() {
+        if *p != SEAT_EMPTY {
+            b |= 1 << i;
+        }
+    }
+    b
 }
 
 /// 見せている乗り物の席の数（ride::sync が SET_PASSENGERS を席へ向ける）
@@ -899,7 +916,7 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                     Src::Mob(m, _) if !label_only => add_seats(&tx, data, x.rid, &seat_points(m, x.pos, x.yaw)),
                     _ => 0,
                 };
-                let mut t = Tracked { pos: x.pos, rot, health: x.health, equip: eh, item: ih, meta: mh, scale, label: 0, mounted: false, visual, height, ty: x.ty, leash, gone: false, anim: Default::default(), bones, seats, rig: rig_state, rig_moved: 0.0 };
+                let mut t = Tracked { pos: x.pos, rot, health: x.health, equip: eh, item: ih, meta: mh, scale, label: 0, mounted: false, visual, height, ty: x.ty, leash, gone: false, anim: Default::default(), bones, seats, seat_live: 0, rig: rig_state, rig_moved: 0.0 };
                 set_label(&tx, data, &mut t, x.rid, is_player, lpos(x.pos), want_label.as_deref(), lh);
                 jp.ents.insert(x.rid, t);
             }
@@ -940,9 +957,12 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                         for i in 0..t.bones as usize {
                             move_entity(&tx, data, bone_id(x.rid, i), x.pos, x.yaw, 0.0, x.on_ground);
                         }
-                        if let (true, Src::Mob(m, _)) = (t.seats > 0, &x.src) {
+                        // 席は人が乗っている所だけ（空いた席を毎 tick 動かすと、汽車 3 両で 1 人に 1 tick 18 個になる）
+                        if let (true, Src::Mob(m, _)) = (t.seat_live != 0, &x.src) {
                             for (i, p) in seat_points(m, x.pos, x.yaw).iter().enumerate().take(t.seats as usize) {
-                                move_entity(&tx, data, seat_id(x.rid, i), *p, 0.0, 0.0, false);
+                                if t.seat_live & (1 << i) != 0 {
+                                    move_entity(&tx, data, seat_id(x.rid, i), *p, 0.0, 0.0, false);
+                                }
                             }
                         }
                     }
@@ -950,6 +970,19 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                         move_entity(&tx, data, label_id(x.rid), lpos(x.pos), 0.0, 0.0, false);
                     }
                     t.pos = x.pos;
+                }
+                // 席に人が乗った: 止めていた席を今の位置へ（SET_PASSENGERS は ride::sync がこのあとに送る）
+                if let (true, Src::Mob(m, _)) = (t.seats > 0, &x.src) {
+                    let occ = occupied_seats(roster, x.rid, t.seats);
+                    let new = occ & !t.seat_live;
+                    if new != 0 {
+                        for (i, p) in seat_points(m, x.pos, x.yaw).iter().enumerate().take(t.seats as usize) {
+                            if new & (1 << i) != 0 {
+                                move_entity(&tx, data, seat_id(x.rid, i), *p, 0.0, 0.0, false);
+                            }
+                        }
+                    }
+                    t.seat_live = occ;
                 }
                 if t.leash != leash {
                     t.leash = leash;
@@ -1203,7 +1236,7 @@ pub(crate) fn observe(jp: &mut JP, data: &JavaData, id: u32, p: &[u8]) {
 }
 
 /// モブがモブに乗る（ジョッキー・ラヴェジャーの襲撃者。Mob.mount）を「乗り物 → 乗っている者」に足す（play::Roster。全員で 1 回）
-pub(crate) fn add_mob_riders(riders: &mut super::fast::FastMap<u64, Vec<i32>>, ents: &crate::game::entities::Entities) {
+pub(crate) fn add_mob_riders(riders: &mut super::fast::FastMap<u64, Vec<i32>>, ents: &crate::game::entities::Entities, sessions: &HashMap<ConnId, Session>) {
     let mut any = false;
     for m in ents.mobs.list.values() {
         if let Some(v) = m.mount {
@@ -1225,9 +1258,37 @@ pub(crate) fn add_mob_riders(riders: &mut super::fast::FastMap<u64, Vec<i32>>, e
             continue;
         }
         if let Some(m) = ents.mobs.list.get(v) {
-            let (drv, pas) = (m.rider.map(|r| r.1 as i32), m.passenger.map(|r| r.1 as i32));
-            list.sort_by_key(|p| (if Some(*p) == drv { 0 } else if Some(*p) == pas { 1 } else { 2 }, *p));
+            // 乗った順（操る人 → 2 人目 → 3 人目…。独自の乗り物の席も、この順に 0 番の席から割り当てる）
+            let order: Vec<i32> = m.people().map(|r| r.1 as i32).collect();
+            list.sort_by_key(|p| (order.iter().position(|x| x == p).unwrap_or(usize::MAX), *p));
         }
+    }
+    // 独自の乗り物（seat_points）: 並びを席の枠にする。i 番目 = rideable の i 番目の席に乗っている人（空は SEAT_EMPTY）、
+    // そのあとに席の分からない人（BDS で合う席が無く [0,0,0] に座った人・モブ）。統合版の人の席は乗ったときに決まり、
+    // 降りた人がいても変わらない（mobs/ride.rs）ので、人数の順ではなく Session.body.riding の席から決める
+    for (v, list) in riders.iter_mut() {
+        let Some(m) = ents.mobs.list.get(v) else { continue };
+        let n = seat_points(m, m.pos, m.yaw).len();
+        if n == 0 {
+            continue;
+        }
+        let mut slots = vec![SEAT_EMPTY; n];
+        let mut rest = vec![];
+        for &p in list.iter() {
+            let j = sessions
+                .values()
+                .find(|o| o.runtime_id as i32 == p)
+                .and_then(|o| o.body.riding)
+                .filter(|r| r.0 == *v)
+                .and_then(|r| crate::game::mobs::ride::seat_index(m, r.1))
+                .filter(|&j| j < n && slots[j] == SEAT_EMPTY);
+            match j {
+                Some(j) => slots[j] = p,
+                None => rest.push(p),
+            }
+        }
+        slots.extend(rest);
+        *list = slots;
     }
 }
 

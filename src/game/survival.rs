@@ -384,6 +384,8 @@ pub struct Body {
     pub infest: u8,
     /// 乗っている（乗り物の番号・席の位置・向きの固定）。mobs/ride.rs が決める
     pub riding: Option<(u64, [f32; 3], Option<f32>)>,
+    /// 乗っている席の rotate_rider_by（度。mobs/ride.rs が決める）
+    pub riding_rot: Option<f32>,
     /// 眠っているベッド（頭の側）と、眠ってからの tick（sleep.rs）
     pub sleeping: Option<[i32; 3]>,
     pub sleep_ticks: u32,
@@ -440,6 +442,7 @@ impl Default for Body {
             douse: None,
             enchant_seed: 0,
             riding: None,
+            riding_rot: None,
             sleeping: None,
             sleep_ticks: 0,
             since_rest: 0,
@@ -607,7 +610,7 @@ impl Body {
         }
         // 64 番以降: 72 盾で守る・73 構えの途中・114 這う（BDS 1.26.70.3）
         let flags2 = (if self.blocking { 1 << 8 } else { 0 }) | (if self.age < self.block_transition_until { 1 << 9 } else { 0 }) | (if self.crawling { 1 << 50 } else { 0 });
-        pk::PlayerMeta { extra_flags: f, breathing: self.breathing || self.air >= self.max_air, air: self.air.clamp(-20, 32767) as i16, air_max: self.max_air as i16, effect_bits: self.effects.visible(), effect_colour: self.effects.colour().0, effect_ambient: self.effects.colour().1, flags2, ghost: self.spectator, seat: self.riding.map(|r| (r.1, r.2)), bed: self.sleeping, freeze: self.effects.freeze, height: self.height() }
+        pk::PlayerMeta { extra_flags: f, breathing: self.breathing || self.air >= self.max_air, air: self.air.clamp(-20, 32767) as i16, air_max: self.max_air as i16, effect_bits: self.effects.visible(), effect_colour: self.effects.colour().0, effect_ambient: self.effects.colour().1, flags2, ghost: self.spectator, seat: self.riding.map(|r| (r.1, r.2)), seat_rot: self.riding.and(self.riding_rot), bed: self.sleeping, freeze: self.effects.freeze, height: self.height() }
     }
 
     /// 体の高さ（BDS 1.26.70.3 の BoundingBoxHeight: 泳ぐ・這う 0.6、しゃがむ 1.49、ほか 1.8）。
@@ -667,7 +670,7 @@ pub fn all_attributes(s: &Session) -> Vec<u8> {
         a("minecraft:bounciness", 0.0, 1.0, 0.0),
         a("minecraft:air_drag_modifier", 0.0, 256.0, 1.0),
     ]);
-    pk::update_attributes(s.runtime_id, &v, s.tick)
+    pk::update_attributes_mods(s.runtime_id, &v, &s.body.effects.movement_mods(), s.tick)
 }
 
 /// ウィザーローズに触れている: 衰弱 I（2 秒）を毎 tick 付け直す（BDS 1.26.70.3: 触れた tick に op=1 で 40 tick、そのあと毎 tick
@@ -1229,9 +1232,10 @@ pub fn on_input(s: &mut Session, shared: &Shared, flags: u128, before: [f32; 3])
     }
     let (dx, dz) = (s.position[0] - before[0], s.position[2] - before[2]);
     let d = (dx * dx + dz * dz).sqrt();
-    // エリトラで横の壁にぶつかった: 前の速さ ×10 − 3（dragonfly・Java の「運動エネルギー」）
+    // エリトラで横の壁にぶつかった: ぶつかって落ちた横の速さ ×10 − 3（Java・BDS の「運動エネルギー」）。
+    // 前は「前の速さ」をそのまま使っていたので、壁に沿って滑る（速さがほとんど落ちない）と、触れている間ずっと毎 tick 当たっていた
     if s.body.gliding && has(input::HORIZONTAL_COLLISION) {
-        let force = s.body.last_hspeed * 10.0 - 3.0;
+        let force = wall_force(s.body.last_hspeed, d);
         if force > 0.0 {
             let p = s.position;
             s.events.push(Event::Broadcast(super::mobs::mob_sound(if force > 4.0 { "fall.big" } else { "fall.small" }, p, "minecraft:player")));
@@ -1259,6 +1263,22 @@ pub fn on_input(s: &mut Session, shared: &Shared, flags: u128, before: [f32; 3])
 }
 
 // ---- エリトラ・激流 ----
+
+/// エリトラの壁の衝突の強さ: 前の tick の横の速さ − 今の横の速さ（落ちた分）×10 − 3。0 以下なら当たらない
+fn wall_force(before: f32, now: f32) -> f32 {
+    (before - now) * 10.0 - 3.0
+}
+
+#[cfg(test)]
+mod wall_tests {
+    #[test]
+    fn wall_force() {
+        // 壁に沿って滑る（1.5→1.45）: 当たらない
+        assert!(super::wall_force(1.5, 1.45) <= 0.0);
+        // 正面からぶつかって止まる（1.5→0）: 12
+        assert!((super::wall_force(1.5, 0.0) - 12.0).abs() < 1e-4);
+    }
+}
 
 /// 胸にエリトラを着ていて、耐久が 2 以上残っている（dragonfly の StartGliding）。
 fn elytra_ok(s: &Session, shared: &Shared) -> bool {
@@ -1423,6 +1443,8 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         return;
     }
     let Some(held) = s.inv.held().cloned() else { return };
+    // 本と羽ペンを開いた（books.rs: ページの無い本に pages = [] を付けて送り直す）
+    super::books::open(s, shared);
     // 防具を手で使うと着る（着ていた物と入れ替える）。BDS 1.26.66 は ClickAir で防具の欄へ移す（12/8 gt-join cmb で確かめた）
     let armour_slot = match shared.tables.info(held.id).and_then(|i| i.armour.as_deref()) {
         Some("head") => Some(0),
@@ -2003,7 +2025,11 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
     // 目が入れば足もとに関係なく傷を受けた（12/13 Earth「水に当たって窒息した」）
     if !s.body.swimming && !s.body.crawling && !s.body.gliding && !forced_crawl {
         let up_b = get([bx, (feet + 1.0).floor() as i32, bz]);
-        env.eye_solid = shared.tables.blocks.get(&up_b).is_some_and(|p| {
+        // 水・溶岩・泡の柱（表では当たり判定がまるごとの箱）は埋まりではない。12/13 23:18 Earth: 水流エレベーターで
+        // 「壁の中で窒息した」（742761c は目の水だけ直し、0886c1b の新しい埋まりの判定が泡の柱を石と同じに見ていた）
+        let liquid = matches!(kinds.get(&up_b), Some(Kind::Water(_)) | Some(Kind::Lava))
+            || shared.blocks.by_hash(up_b).is_some_and(|b| b.name == "minecraft:bubble_column");
+        env.eye_solid = !liquid && shared.tables.blocks.get(&up_b).is_some_and(|p| {
             p.diffuse.is_none() && p.boxes.iter().any(|b| b[0] <= 0.0 && b[1] <= 0.0 && b[2] <= 0.0 && b[3] >= 1.0 && b[4] >= 1.0 && b[5] >= 1.0)
         });
     }
@@ -2323,9 +2349,26 @@ impl Session {
         if crate::script::events::wants(crate::script::events::k::EFFECT) {
             crate::script::events::effect_added(crate::script::events::pdesc(self), new.id, new.amplifier, new.ticks);
         }
+        // 同じ効果の付け直し（ビーコンの 4 秒ごとなど）は「変える」(2) だけ送る。前は外す→付けるを送り、
+        // そのたびに移動の速さの属性も送り直して、走っている人の速さが 4 秒ごとに上がったり下がったりした（12/13 Earth のビーコン）。
+        // 強さが同じなら速さなどは変わらないので、start/end もしない（BDS も付け直しは MobEffect の modify）
         if let Some(o) = &old {
-            self.queue(effects::mob_effect_remove(self.runtime_id, o.id, self.client_tick));
+            if o.amplifier == new.amplifier {
+                self.queue(effects::mob_effect(self.runtime_id, 2, &new, self.client_tick));
+                // 衝撃吸収は付け直すと黄色いハートを満たし直す（金のリンゴをもう一度食べたとき）
+                if new.id == effects::ABSORPTION {
+                    start_effect(self, &new);
+                }
+                // BDS は速さの効果の付け直し（ビーコンの 4 秒ごと）でも移動の速さ（修正つき）を送り直す
+                if matches!(new.id, effects::SPEED | effects::SLOWNESS) {
+                    self.body.send_move = true;
+                }
+                return true;
+            }
+            self.queue(effects::mob_effect(self.runtime_id, 2, &new, self.client_tick));
             end_effect(self, o);
+            start_effect(self, &new);
+            return true;
         }
         self.queue(effects::mob_effect(self.runtime_id, 1, &new, self.client_tick));
         start_effect(self, &new);
@@ -2501,7 +2544,7 @@ pub fn tick_all(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
         }
         if s.body.send_move {
             s.body.send_move = false;
-            let p = pk::update_attributes(s.runtime_id, &[pk::Attr { name: "minecraft:movement", min: 0.0, max: f32::MAX, value: s.body.effects.movement(), default: 0.1 }], s.tick);
+            let p = pk::update_attributes_mods(s.runtime_id, &[pk::Attr { name: "minecraft:movement", min: 0.0, max: f32::MAX, value: s.body.effects.movement(), default: 0.1 }], &s.body.effects.movement_mods(), s.tick);
             s.queue(p);
         }
         let m = s.body.meta();

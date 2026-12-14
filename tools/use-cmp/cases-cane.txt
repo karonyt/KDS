@@ -1,0 +1,14 @@
+# 準備の {x-1}・{x+1} は隣の列（12/14 サトウキビの横の水。BDS 1.26.70.3: 水源・水を含むハーフ/階段/柵/壁・海草・昆布・薄氷は置ける、空気・乾いたハーフ・氷/氷塊/青氷は置けない）
+none ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone ; sugar_cane ; 0 ; 1
+source ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 water ; sugar_cane ; 0 ; 1
+slab_wl ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 water|setblock {x} 120 -1 oak_slab ; sugar_cane ; 0 ; 1
+slab_dry ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 oak_slab ; sugar_cane ; 0 ; 1
+stairs_wl ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 water|setblock {x} 120 -1 oak_stairs ; sugar_cane ; 0 ; 1
+fence_wl ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 water|setblock {x} 120 -1 oak_fence ; sugar_cane ; 0 ; 1
+wall_wl ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 water|setblock {x} 120 -1 cobblestone_wall ; sugar_cane ; 0 ; 1
+seagrass ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 water|setblock {x} 120 -1 seagrass ; sugar_cane ; 0 ; 1
+kelp ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 water|setblock {x} 120 -1 kelp ; sugar_cane ; 0 ; 1
+ice ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 ice ; sugar_cane ; 0 ; 1
+packed_ice ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 packed_ice ; sugar_cane ; 0 ; 1
+frosted_ice ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 frosted_ice ; sugar_cane ; 0 ; 1
+blue_ice ; setblock {x} 120 0 sand|setblock {x-1} 120 -1 stone|setblock {x+1} 120 -1 stone|setblock {x} 120 -2 stone|setblock {x} 119 -1 stone|setblock {x} 120 -1 blue_ice ; sugar_cane ; 0 ; 1

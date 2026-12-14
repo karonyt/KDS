@@ -27,8 +27,8 @@ pub(crate) fn riders(sessions: &HashMap<ConnId, Session>) -> FastMap<u64, Vec<i3
 }
 
 /// SET_PASSENGERS: 見えている乗り物の乗る人が変わったら送る
-/// seats: 独自の乗り物の席（ents::seat_points の見えない item_display）の数。席があれば、乗る人を 1 人ずつ席へ乗せる（i 番目の人 → i 番目の席。
-/// 統合版の seats も乗った順に前から埋まる）。席より多い人は乗り物そのものへ
+/// seats: 独自の乗り物の席（ents::seat_points の見えない item_display）の数。席があれば、並び（ents::add_mob_riders の席の枠）の
+/// i 番目の人を i 番目の席へ乗せる（空いた枠は ents::SEAT_EMPTY）。枠のあとの人（席の分からない人）は乗り物そのものへ
 pub(crate) fn sync(sent: &mut FastMap<u64, Vec<i32>>, riders: &FastMap<u64, Vec<i32>>, tracked: &dyn Fn(u64) -> bool, seats: &dyn Fn(u64) -> u8, data: &JavaData) -> Vec<W> {
     let mut out = vec![];
     let pk = |v: u64, list: &[i32]| {
@@ -48,11 +48,18 @@ pub(crate) fn sync(sent: &mut FastMap<u64, Vec<i32>>, riders: &FastMap<u64, Vec<
             if n == 0 {
                 out.push(pk(*v, list));
             } else {
-                let old = sent.get(v).map(|x| x.len()).unwrap_or(0);
-                for i in 0..n.min(list.len().max(old)) {
-                    out.push(pk(super::ents::seat_id(*v, i) as u64, list.get(i).map(std::slice::from_ref).unwrap_or(&[])));
+                let at = |l: Option<&Vec<i32>>, i: usize| l.and_then(|l| l.get(i).copied()).filter(|p| *p != super::ents::SEAT_EMPTY);
+                let old = sent.get(v);
+                for i in 0..n {
+                    let now = at(Some(list), i);
+                    if old.is_none() || at(old, i) != now {
+                        out.push(pk(super::ents::seat_id(*v, i) as u64, now.as_slice()));
+                    }
                 }
-                out.push(pk(*v, list.get(n..).unwrap_or(&[])));
+                let rest = |l: &Vec<i32>| l.get(n..).unwrap_or(&[]).to_vec();
+                if old.is_none_or(|o| rest(o) != rest(list)) {
+                    out.push(pk(*v, &rest(list)));
+                }
             }
             sent.insert(*v, list.clone());
         }

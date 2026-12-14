@@ -104,6 +104,11 @@ impl Lap {
             }
         }
     }
+    /// 遅い tick の 1 行（stall.rs。KARO_SLOW_TICK_MS 以上のとき）
+    pub fn slow(&self, tick: u64, players: usize, mobs: usize) {
+        let total = self.start.elapsed().as_secs_f32() * 1000.0;
+        crate::game::stall::slow_tick(tick, total, &self.parts, players, mobs);
+    }
     /// n: この回に進めた tick の数（遅れを取り戻すときは 2 以上）
     pub fn report(&self, tick: u64, n: u64) {
         let total = self.start.elapsed().as_secs_f32() * 1000.0;

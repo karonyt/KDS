@@ -3,7 +3,10 @@
 //! 確率は Java/dragonfly の block/oxidizable.go と同じ: ランダム tick ごとに 64/1125 で試し、マンハッタン距離 4 以内の
 //! 蝋の無い銅に自分より若いものがあればやめる。(より錆びた数+1)/(全部+1) の 2 乗（錆びていない段は ×0.75）で 1 段進む。
 //! 対象: ブロック・切り込み・階段・ハーフ（2 枚も）・ドア・トラップドア・電球・格子・模様入り・鎖・鉄格子・ランタン・避雷針。
-//! ブロックエンティティのある銅のチェスト・銅のゴーレムの像は変えない（未）。
+//! 銅のチェストは変えない（BDS 1.26.70.3 でも斧・ハニカムで開くだけ）。
+//! 銅のゴーレムの像（12/14 BDS 1.26.70.3 と cases-statue.txt で比べた）: 錆びない（ランダム tick では進めない）。
+//! 斧で 1 段削る（2032）・蝋を取る（2031）、ハニカムで蝋を塗る（2030）。ブロックエンティティ（Pose）はそのまま送り直す。
+//! 錆の無い・蝋の無い像を斧で削ると、像が消えて銅のゴーレムに戻る（2032・ゴーレムは錆なし）。素手で触ると Pose が 1 つ進む（0〜3）。
 //! 名前の付け方は BDS の 1.26 の表から: 段の前に exposed_/weathered_/oxidized_、蝋は waxed_、錆びていない銅ブロックだけ copper_block。
 
 use super::Tk;
@@ -17,8 +20,10 @@ use crate::nethernet::server::ConnId;
 use std::collections::HashMap;
 
 const STAGES: [&str; 4] = ["", "exposed_", "weathered_", "oxidized_"];
-/// 錆びない・ブロックエンティティのある銅
-const SKIP: [&str; 2] = ["copper_chest", "copper_golem_statue"];
+/// 錆びない・削れない銅（ブロックエンティティのある銅のチェスト）
+const SKIP: [&str; 1] = ["copper_chest"];
+/// 銅のゴーレムの像（削る・蝋はできるが、ランダム tick では錆びない）
+const STATUE: &str = "copper_golem_statue";
 
 /// 1 つの状態の、段の行き先（同じ状態のまま名前だけ変えたもの。無ければ None）
 #[derive(Clone, Copy, Debug)]
@@ -84,7 +89,11 @@ pub fn table(shared: &Shared) -> &'static HashMap<u32, Copper> {
 
 /// ランダム tick で錆びる状態か
 pub fn ages(shared: &Shared, rid: u32) -> bool {
-    table(shared).get(&rid).is_some_and(|c| !c.waxed && c.next.is_some())
+    table(shared).get(&rid).is_some_and(|c| !c.waxed && c.next.is_some()) && !is_statue(shared, rid)
+}
+
+fn is_statue(shared: &Shared, rid: u32) -> bool {
+    state::name(&shared.blocks, rid).ends_with(STATUE)
 }
 
 /// ドアのもう片方（上下）
@@ -116,7 +125,7 @@ fn change(tk: &mut Tk, p: [i32; 3], rid: u32, f: fn(&Copper) -> Option<u32>) -> 
 pub fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
     let t = table(tk.sh);
     let Some(me) = t.get(&rid).copied() else { return };
-    if me.waxed || me.next.is_none() {
+    if me.waxed || me.next.is_none() || is_statue(tk.sh, rid) {
         return;
     }
     // ドアは下の段だけが進める（上は下に合わせる）
@@ -233,12 +242,46 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     } else {
         (|c| c.prev, 2032)
     };
-    if f(&c).is_none() {
+    let statue = is_statue(shared, rid);
+    // 錆も蝋も無い像を斧で削る: 銅のゴーレムに戻る
+    let revive = statue && axe && !c.waxed && c.stage == 0;
+    if f(&c).is_none() && !revive {
         return false;
     }
     let me = &sessions[&id];
     if !crate::game::players::may_edit(me, shared, pos) {
         return false;
+    }
+    if revive {
+        let yaw = match state::get_s(&shared.blocks, rid, "minecraft:cardinal_direction").unwrap_or("south") {
+            "north" => 180.0,
+            "east" => -90.0,
+            "west" => 90.0,
+            _ => 0.0,
+        };
+        let mut q = super::Queue::default();
+        let tick = me.tick;
+        let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut q, tick);
+        let air = tk.air();
+        let ok = tk.set(pos, air);
+        if ok {
+            tk.level_event(2032, pos, 0);
+        }
+        tk.flush();
+        drop(tk);
+        if !ok {
+            return false;
+        }
+        w.set_block_entity(pos, None, &shared.blocks, shared.fallback_block);
+        if let Some(def) = crate::game::mobs::tables().find("minecraft:copper_golem") {
+            let at = [pos[0] as f32 + 0.5, pos[1] as f32, pos[2] as f32 + 0.5];
+            ents.mobs.spawn_ex(shared, def, at, yaw, true, Some("minecraft:from_serialized_entity"));
+        }
+        if crate::game::mobs::dbg() {
+            eprintln!("銅: 像 {pos:?} を削ってゴーレムに戻した（{item}）");
+        }
+        wear(sessions, shared, id, held, slot, true, out);
+        return true;
     }
     let mut q = super::Queue::default();
     let tick = me.tick;
@@ -252,13 +295,69 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     if !done {
         return false;
     }
+    // 像のブロックエンティティ（Pose）は変えずに送り直す（BDS も送る）
+    if statue {
+        let be = statue_be(shared, pos);
+        send_statue(sessions, out, pos, &be);
+    }
     if crate::game::mobs::dbg() {
         eprintln!("銅: {:?} {} → {}（{}）", pos, state::short(&shared.blocks, rid), state::short(&shared.blocks, f(&c).unwrap_or(0)), item);
     }
-    // サバイバル: 斧は耐久 1、ハニカムは 1 つ減る
-    let Some(slot) = slot else { return true };
+    wear(sessions, shared, id, held, slot, axe, out);
+    true
+}
+
+/// 像のブロックエンティティ（無ければ置いたときと同じもの。setblock・地形の像には無いことがある）
+fn statue_be(shared: &Shared, pos: [i32; 3]) -> crate::proto::nbt::Compound {
+    use crate::proto::nbt::{Compound, Value};
+    let w = shared.world();
+    let mut be = w.and_then(|w| w.block_entity(pos, &shared.blocks, shared.fallback_block)).unwrap_or_default();
+    if be.get("Actor").is_none() {
+        let mut actor = Compound::new();
+        actor.insert("ActorIdentifier", Value::String("minecraft:copper_golem<>".into()));
+        actor.insert("SaveData", Value::Compound(Compound::new()));
+        be.insert("Actor", Value::Compound(actor));
+    }
+    for (k, v) in [("BlockEntityVersion", 0), ("Pose", 0)] {
+        if be.get(k).is_none() {
+            be.insert(k, Value::Int(v));
+        }
+    }
+    be.insert("id", Value::String("CopperGolemStatue".into()));
+    if let Some(w) = w {
+        w.set_block_entity(pos, Some(be.clone()), &shared.blocks, shared.fallback_block);
+    }
+    be
+}
+
+/// 像のブロックエンティティを見ている人へ送る（位置つき）
+fn send_statue(sessions: &HashMap<ConnId, Session>, out: &mut Outbox, pos: [i32; 3], be: &crate::proto::nbt::Compound) {
+    use crate::proto::nbt::Value;
+    let mut shown = be.clone();
+    shown.insert("x", Value::Int(pos[0])).insert("y", Value::Int(pos[1])).insert("z", Value::Int(pos[2]));
+    out.broadcast(sessions, &crate::game::blocks::block_actor_data(pos, &shown), None);
+}
+
+/// 素手で像に触る: Pose を 1 つ進める（0〜3。BDS 1.26.70.3 は BlockActorData を送り直す）。進めたら true
+pub fn statue_touch(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, pos: [i32; 3], out: &mut Outbox) -> bool {
+    let Some(w) = shared.world() else { return false };
+    let rid = w.block_at(pos, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+    if !is_statue(shared, rid) || !crate::game::players::may_edit(&sessions[&id], shared, pos) {
+        return false;
+    }
+    let mut be = statue_be(shared, pos);
+    let pose = (be.int("Pose").unwrap_or(0) + 1).rem_euclid(4);
+    be.insert("Pose", crate::proto::nbt::Value::Int(pose as i32));
+    w.set_block_entity(pos, Some(be.clone()), &shared.blocks, shared.fallback_block);
+    send_statue(sessions, out, pos, &be);
+    true
+}
+
+/// サバイバル: 斧は耐久 1、ハニカムは 1 つ減る
+fn wear(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, held: &Stack, slot: Option<u8>, axe: bool, out: &mut Outbox) {
+    let Some(slot) = slot else { return };
     let s = sessions.get_mut(&id).unwrap();
-    let Some(cur) = s.inv.main[slot as usize].clone().filter(|c| c.id == held.id) else { return true };
+    let Some(cur) = s.inv.main[slot as usize].clone().filter(|c| c.id == held.id) else { return };
     let next = if axe {
         let dur = shared.tables.info(held.id).map(|i| i.durability).unwrap_or(0);
         if dur > 0 { crate::game::survival::damage_stack(cur, 1, dur) } else { Some(cur) }
@@ -278,7 +377,6 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
         }
         out.broadcast(sessions, &inv::mob_equipment(rid2, &held2, hs, 0, &shared.tables), Some(id));
     }
-    true
 }
 
 #[cfg(test)]
@@ -295,6 +393,10 @@ mod tests {
         assert_eq!(parse("minecraft:copper_ore"), None);
         assert_eq!(parse("minecraft:raw_copper_block"), None);
         assert_eq!(parse("minecraft:copper_chest"), None);
+        // 像は削る・蝋の表に入る（12/13 までは入っておらず、斧もハニカムも効かなかった）
+        assert_eq!(parse("minecraft:oxidized_copper_golem_statue"), Some(("copper_golem_statue".into(), 3, false)));
+        assert_eq!(parse("minecraft:waxed_copper_golem_statue"), Some(("copper_golem_statue".into(), 0, true)));
+        assert_eq!(full_name("copper_golem_statue", 2, true), "minecraft:waxed_weathered_copper_golem_statue");
         assert_eq!(full_name("copper", 0, false), "minecraft:copper_block");
         assert_eq!(full_name("copper", 0, true), "minecraft:waxed_copper");
         assert_eq!(full_name("copper", 1, true), "minecraft:waxed_exposed_copper");

@@ -165,7 +165,8 @@ pub fn book_edit(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: C
         }
         BookReq::Java(_, ps, title) => (ps.into_iter().take(books::MAX_PAGES).collect::<Vec<_>>(), title.map(|t| (t, me.identity.display_name.clone(), me.identity.xuid.clone()))),
     };
-    let mut sign = sign.map(|(t, a, x)| (t.chars().take(32).collect::<String>(), a, x));
+    // 題は切らない（BDS 1.26.70.3 は 40 字の題もそのまま。books.rs）
+    let mut sign = sign;
     let mut rewritten = false;
     if kv::wants(K::BOOK_B) {
         let r = kv::before(
@@ -184,7 +185,7 @@ pub fn book_edit(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: C
                 pages = ps;
             }
             if let (Some(s), Some(t)) = (sign.as_mut(), r["title"].as_str()) {
-                s.0 = t.chars().take(32).collect();
+                s.0 = t.to_string();
             }
         }
     }

@@ -77,6 +77,37 @@ static RS: LazyLock<[Mutex<Glue>; super::dim::SLOTS]> = LazyLock::new(|| {
     std::array::from_fn(|_| Mutex::new(Glue { e: Engine::new(), chunks: HashMap::new(), logged: HashMap::new(), loaded_file: false, time_sum: 0, time_max: 0, time_apply: 0, last: 0, late_send: vec![], cache: Default::default() }))
 });
 
+/// 飛び道具が当たった的ブロック（次元, 位置, 強さ, tick 数）。次の回路の tick で engine へ渡す
+static TARGET_HITS: Mutex<Vec<(i32, P, u8, u64)>> = Mutex::new(Vec::new());
+
+/// 飛び道具が的ブロックに当たった（mobs/arrows.rs・thrown.rs から）。hit = 当たった所（ブロックの面の上の位置）
+pub fn target_hit(dim: i32, p: P, hit: [f32; 3], arrow: bool) {
+    let power = target_power(p, hit);
+    // 矢は 20 tick・雪玉など投げた物は 8 tick（Java 26.4 の TargetBlock。BDS 1.26.70.3 で矢は 0.8〜1.6 秒・雪玉は 0.8 秒未満を確かめた。トライデントは未確認: conduct.py target）
+    let ticks = if arrow { 20 } else { 8 };
+    if let Ok(mut v) = TARGET_HITS.lock() {
+        if v.len() < 1000 {
+            v.push((dim, p, power, ticks));
+        }
+    }
+}
+
+/// 的の強さ: 当たった面の中心からの離れ（面の 2 軸の大きい方）d で決まる。BDS 1.26.70.3 で、上の面へ矢を落として測った表
+/// （中心 15・0.05 ごとに 1 下がり 0.35 で 8・0.4 で 6・0.45 で 5・0.49 で 4。Java の ⌈15 × (0.5 − d) / 0.5⌉ とは違う。tools/use-cmp/conduct.py target）。
+/// 当たった面は、中心からいちばん離れている軸（面の上の点なのでその軸は ±0.5）
+pub fn target_power(p: P, hit: [f32; 3]) -> u8 {
+    const T: [(f32, u8); 11] = [(0.0, 15), (0.05, 14), (0.1, 13), (0.15, 12), (0.2, 11), (0.25, 10), (0.3, 9), (0.35, 8), (0.4, 6), (0.45, 5), (0.49, 4)];
+    let l = [(hit[0] - p[0] as f32 - 0.5).abs(), (hit[1] - p[1] as f32 - 0.5).abs(), (hit[2] - p[2] as f32 - 0.5).abs()];
+    let d = if l[1] >= l[0] && l[1] >= l[2] {
+        l[0].max(l[2])
+    } else if l[0] >= l[2] {
+        l[1].max(l[2])
+    } else {
+        l[0].max(l[1])
+    };
+    T.iter().rev().find(|(x, _)| d + 0.001 >= *x).map_or(15, |x| x.1)
+}
+
 /// 続きの予約のファイル名（次元ごと）
 fn save_name(d: i32) -> String {
     match super::dim::idx(d) {
@@ -277,6 +308,15 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
                 }
                 g.e.changed(t, &mut w, p, o, n, now);
             }
+        }
+        // 飛び道具が当たった的ブロック
+        let hits: Vec<(P, u8, u64)> = TARGET_HITS.lock().map(|mut v| {
+            let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *v).into_iter().partition(|x| x.0 == d);
+            *v = rest;
+            mine.into_iter().map(|x| (x.1, x.2, x.3)).collect()
+        }).unwrap_or_default();
+        for (p, power, ticks) in hits {
+            g.e.target_hit(t, &mut w, p, power, ticks, now);
         }
         // 日照センサーの入ったチャンクを読んだ
         for (cx, cz) in watch::rs_take_loaded(d) {
@@ -524,7 +564,7 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                     }
                 }
             }
-            Fx::Shove(from, dir, prog) => shove(sessions, out, ents, &from, dir, prog),
+            Fx::Shove(from, dir, prog, head) => shove(sessions, out, ents, &from, dir, prog, head),
             Fx::Attach(p) => super::blocks::piston_attach(shared, p),
             Fx::Tnt(p) => {
                 // 火のついた TNT（動き・爆発は mobs/tnt.rs）。ブロックはエンジンが消してある
@@ -679,7 +719,7 @@ pub fn stats() -> engine::Stats {
 /// - 人: BDS は本人へ自分の MoveActorAbsolute を送る（位置だけ。クライアントは自分でも押されて動く）。
 ///   本人がそこへ動かないときは CorrectPlayerMovePrediction で直す（karo は動きの検査が MovePlayer で直す）。
 /// - 縮むとき、頭の前にいたものは戻らない（粘着ピストンでも）。引かれるブロックの先にいるものは押す。
-fn shove(sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut Entities, from: &[P], dir: u8, prog: f32) {
+fn shove(sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut Entities, from: &[P], dir: u8, prog: f32, head_last: bool) {
     let o = kind::side([0, 0, 0], dir);
     let ax = (0..3).find(|&i| o[i] != 0).unwrap_or(1);
     let sg = o[ax] as f32;
@@ -692,19 +732,20 @@ fn shove(sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut E
             (lo, lo.map(|v| v + 1.0))
         })
         .collect();
-    // 体の箱（下の角, 上の角）から、押した後の位置の差（向きの軸だけ）
-    let push = |lo: [f32; 3], hi: [f32; 3]| -> Option<f32> {
-        let mut best: Option<f32> = None;
-        for (bl, bh) in &boxes {
+    // 体の箱（下の角, 上の角）から、押した後の位置の差（向きの軸だけ）と、押したのがピストンの頭か
+    let push_by = |lo: [f32; 3], hi: [f32; 3]| -> Option<(f32, bool)> {
+        let mut best: Option<(f32, bool)> = None;
+        for (k, (bl, bh)) in boxes.iter().enumerate() {
             if (0..3).all(|i| lo[i] < bh[i] - 1e-4 && hi[i] > bl[i] + 1e-4) {
                 let dv = if sg > 0.0 { bh[ax] - lo[ax] } else { bl[ax] - hi[ax] };
-                if best.is_none_or(|b| dv.abs() > b.abs()) {
-                    best = Some(dv);
+                if best.is_none_or(|b| dv.abs() > b.0.abs()) {
+                    best = Some((dv, head_last && k + 1 == boxes.len()));
                 }
             }
         }
         best
     };
+    let push = |lo: [f32; 3], hi: [f32; 3]| push_by(lo, hi).map(|x| x.0);
     for m in ents.mobs.list.values_mut() {
         if m.dim != d || m.dead.is_some() || m.mount.is_some() {
             continue;
@@ -722,12 +763,29 @@ fn shove(sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut E
             super::mobs::send_pos(m, out);
         }
     }
+    // 矢・トライデント（刺さった物も。BDS 1.26.70.3: どちらも pushable_by_block。頭の箱の先へ押し出す）
+    for a in ents.mobs.arrows.values_mut() {
+        if a.dim != d || a.ex.fireball != 0 || a.ex.returning || a.age > 1_000_000 {
+            continue;
+        }
+        let (w, h) = super::mobs::arrows::body_box(a);
+        let lo = [a.pos[0] - w, a.pos[1], a.pos[2] - w];
+        let hi = [a.pos[0] + w, a.pos[1] + h, a.pos[2] + w];
+        if let Some((dv, by_head)) = push_by(lo, hi) {
+            a.pos[ax] += dv;
+            // 横（と下）へ頭に押された物は刺さったまま（BDS 1.26.70.3: 床のトライデント・矢は頭の先へ滑るだけで、頭が縮むときに刺さり直す音）。
+            // 上へ押された物・動くブロックに押された物（刺さっていたブロックごと動いた）は外れて落ちる
+            super::mobs::arrows::pushed(a, out, by_head && !(ax == 1 && sg > 0.0));
+        }
+    }
     for e in ents.items.values_mut() {
         if e.dim != d {
             continue;
         }
-        let lo = [e.pos[0] - 0.125, e.pos[1], e.pos[2] - 0.125];
-        let hi = [e.pos[0] + 0.125, e.pos[1] + 0.25, e.pos[2] + 0.125];
+        // 位置は箱の真ん中（entities::ITEM_HALF）。BDS 1.26.70.3: 上向きの頭に押されると 121.625・122.125（頭の上 + 0.125）
+        let hh = crate::game::entities::ITEM_HALF;
+        let lo = [e.pos[0] - 0.125, e.pos[1] - hh, e.pos[2] - 0.125];
+        let hi = [e.pos[0] + 0.125, e.pos[1] + hh, e.pos[2] + 0.125];
         if let Some(dv) = push(lo, hi) {
             e.pos[ax] += dv;
             e.resend(sessions, out);

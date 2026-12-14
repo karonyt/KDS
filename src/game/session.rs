@@ -7,7 +7,7 @@ use crate::proto::batch::{self, BatchCodec, COMPRESSION_FLATE};
 use crate::proto::io::{Reader, Writer};
 use crate::proto::packets::{self as pk, id, play_status};
 use crate::config::{Config, Permission};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 対応する版（data/vanilla/<版>/version.json から。差し替えはデータのフォルダで）。
@@ -78,6 +78,8 @@ pub enum Event {
     Interact(u64, Option<[f32; 3]>),
     /// 相手にカーソルを合わせた（Interact の MouseOverEntity。0 = 外れた）
     Hover(u64),
+    /// NPC の編集画面・会話の画面（NpcRequest: NPC・要求・文字・番号・場面。mobs/npc.rs）
+    NpcRequest(Box<(u64, u8, String, u8, String)>),
     /// 村人との取引が通った（村人・(取引の番号, 回数)）
     Traded(u64, Vec<(usize, u8)>),
     /// 乗り物から降りる（しゃがむ・Interact の 3）
@@ -248,7 +250,8 @@ impl Shared {
         }
         let top = match spawn_y.filter(|_| has_spawn) {
             Some(y) => y,
-            None => w.top_y(sx, sz, &self.blocks, self.air, self.fallback_block).unwrap_or(64),
+            // 当たり判定のある最初のブロック（草・花は通り抜ける。BDS 1.26.70.3 と同じ高さ。前は草の上＝1 マス宙だった）
+            None => super::respawn::ground_in(&w, self, sx, sz, None).map(|g| g.0 - 1).unwrap_or(64),
         };
         self.spawn = [sx as f32 + 0.5, top as f32 + 1.0 + 1.62, sz as f32 + 0.5];
         eprintln!("ワールド: {} 出現地点 {:?}", root.display(), self.spawn);
@@ -355,6 +358,10 @@ pub struct Session {
     center: (i32, i32),
     /// 読み出しのスレッドへ頼むチャンク
     pub chunk_requests: Vec<(i32, i32)>,
+    /// 送ったと記録した（sent_chunks に入れた）が、まだ届けていないチャンクと、頼んだ tick。
+    /// 12/14 Earth: 届かなかったチャンクが sent_chunks に残り、範囲の外へ出るまで送り直されず、入り直すまで表示されなかった。
+    /// 届けたら消す（chunk_delivered）。長く残ったもの・取りやめたものは頼み直す（retry_lost_chunks・chunk_lost）
+    chunk_pending: HashMap<(i32, i32), u64>,
     /// クライアントの SubChunkRequest（次元・中心・ずれ）。読み出しのスレッドで返す（subchunk.rs）
     pub sub_requests: Vec<(i32, [i32; 3], Vec<[i8; 3]>)>,
     unhandled: HashSet<u32>,
@@ -375,6 +382,9 @@ pub struct Session {
     /// 0 サバイバル・1 クリエイティブ・2 アドベンチャー・6 スペクテイター
     pub game_mode: i32,
     pub permission: Permission,
+    /// アドオンが外した能力の印（pk::ability の BUILD・MINE・扉・入れ物・攻撃。karo.abilities.set）。
+    /// send_abilities がゲームモード・権限の値から外す（ゲームモードを変えても残る。入り直すと 0）
+    pub ability_deny: u32,
     /// online を数えたか（抜けたときに引く）
     pub counted: bool,
     /// 入るまで（ログイン・パック・読み込み）の守り（src/game/net_guard.rs）
@@ -407,6 +417,10 @@ pub struct Session {
     pub data_unreadable: bool,
     /// 最後に送った触るボタンの文字（Interact の MouseOverEntity。同じなら送り直さない）
     pub interact_text: Option<String>,
+    /// ブロックに乗っている（ScriptAPI startPassengerOfBlock。src/game/block_seat.rs）
+    pub block_seat: Option<super::block_seat::Seat>,
+    /// 降りた（テレポートなど、ここでは配れない所で降ろした）。次の tick で SetPassengerOfBlock を配る
+    pub block_seat_left: bool,
     pub tick: u64,
     /// クライアントの tick（PlayerAuthInput）。MobEffect・SetActorData はこれで送る（先の tick だとクライアントはその時まで当てない）
     pub client_tick: u64,
@@ -464,6 +478,8 @@ pub struct Session {
     /// 動く入力（PlayerAuthInput の MoveVector。乗り物を動かす）・入力の印
     pub move_vec: [f32; 2],
     pub input_flags: u128,
+    /// 最後に playerSwingStart を出した時刻と経路（true = Animate・false = PlayerAuthInput の MissedSwing）。同じ空振りで両方来ても 1 回だけ出す
+    pub last_swing: Option<(std::time::Instant, bool)>,
     /// 最後の入力方式（PlayerAuthInput の InputMode: 1 キーボード 2 タッチ 3 ゲームパッド 4 VR。Java は 1）
     pub input_mode: u32,
     /// クライアントが送ってきた位置（サーバーが乗り物に合わせて position を変えても、こちらは変えない）
@@ -477,6 +493,19 @@ pub struct Session {
 }
 
 impl Session {
+    /// 空振り 1 回につき playerSwingStart を 1 回だけ: もう一方の経路が 100ms 以内に出していれば false（同じ経路の連打は毎回 true）
+    pub fn swing_once(&mut self, via_animate: bool) -> bool {
+        let now = std::time::Instant::now();
+        if let Some((t, v)) = self.last_swing {
+            if v != via_animate && now.duration_since(t) < std::time::Duration::from_millis(100) {
+                self.last_swing = None;
+                return false;
+            }
+        }
+        self.last_swing = Some((now, via_animate));
+        true
+    }
+
     pub fn new(runtime_id: u64, spawn: [f32; 3]) -> Self {
         Self {
             state: State::NetworkSettings,
@@ -492,6 +521,7 @@ impl Session {
             csg_saved: vec![],
             center: (i32::MIN, i32::MIN),
             chunk_requests: vec![],
+            chunk_pending: HashMap::new(),
             sub_requests: vec![],
             unhandled: HashSet::new(),
             close_reason: None,
@@ -506,6 +536,7 @@ impl Session {
             uuid: [0; 16],
             game_mode: 0,
             permission: Permission::Member,
+            ability_deny: 0,
             counted: false,
             pre: Default::default(),
             inv_opened: false,
@@ -524,6 +555,8 @@ impl Session {
             bds_dynprops: None,
             data_unreadable: false,
             interact_text: None,
+            block_seat: None,
+            block_seat_left: false,
             tick: 0,
             client_tick: 0,
             ping_wait: vec![],
@@ -553,6 +586,7 @@ impl Session {
             portal_wait_exit: false,
             move_vec: [0.0; 2],
             input_flags: 0,
+            last_swing: None,
             input_mode: 0,
             client_pos: spawn,
             trading: None,
@@ -883,6 +917,11 @@ impl Session {
                 let (flags0, ctick0) = rest.as_ref().map(|x| (x.2, x.3)).unwrap_or((0, self.client_tick));
                 let accepted = super::anticheat::movement::on_input(self, shared, h.position, flags0, ctick0);
                 let h = pk::AuthInputHead { position: accepted, ..h };
+                // ブロックに乗っている間は座席に留める（クライアントの位置は使わない）
+                let h = match &self.block_seat {
+                    Some(st) => pk::AuthInputHead { position: st.eye(), ..h },
+                    None => h,
+                };
                 let moved = h.position != self.position || h.yaw != self.yaw || h.pitch != self.pitch || h.head_yaw != self.head_yaw;
                 self.position = h.position;
                 self.pitch = h.pitch;
@@ -910,12 +949,21 @@ impl Session {
                     self.client_tick = ctick;
                     crate::script::kevents::input(self, self.input_flags, flags);
                     crate::script::events::buttons(self, self.input_flags, flags);
+                    // 空振り（MissedSwing・その時だけ立つ印）: Animate が直前（100ms 以内）に来ていなければ playerSwingStart を出す
+                    if flags & (1u128 << pk::input::MISSED_SWING) != 0 && self.swing_once(false) {
+                        super::anticheat::combat::note_swing(self);
+                        let src = if self.body.breaking.is_some() { "Mine" } else { "None" };
+                        crate::script::events::swing(self, shared, src);
+                    }
                     let swap = 1u128 << pk::input::SWAP_OFFHAND;
                     if flags & swap != 0 && self.input_flags & swap == 0 && self.codec.proto != 0 && crate::proto::v2670::is_new(self.codec.proto) {
                         self.swap_offhand(shared);
                     }
                     self.input_flags = flags;
-                    if self.body.riding.is_some() {
+                    if self.block_seat.is_some() {
+                        // ブロックに乗っている間は落ちない。しゃがんでも降りない（BDS と同じ）
+                        self.reset_fall();
+                    } else if self.body.riding.is_some() {
                         // 乗っている間は落ちない。しゃがむと降りる
                         self.reset_fall();
                         if flags & (1u128 << pk::input::START_SNEAKING) != 0 {
@@ -973,7 +1021,17 @@ impl Session {
                             crate::script::events::hit_block(self, shared, a.pos, a.face);
                         }
                         // 13 = クリエイティブで壊す、26 = 壊したと予測（チート対策: 届く距離・壊す時間）
-                        if a.action == 13 || a.action == 26 {
+                        if a.action == 26 && super::anticheat::blocks::late_predict(self, a.pos) {
+                            // サーバーが時間で先に壊した。BDS と同じく 1 回だけ扱う。
+                            // スクリプト・土地の権限で止められてブロックが残っているときは、もう一度送り直す。止めたときの送り直しは
+                            // この 26 より前に届くので、そのあとクライアントが自分で壊した表示が残っていた
+                            // （12/14「ハサミで葉を壊すと表示だけ消える」: 効率つきのハサミなどの即壊しは、叩き始めた tick にサーバーが時間で壊しに行き、
+                            // 他国の土地などで取り消し→送り直し→クライアントが壊したと予測→ここで捨てて、送り直さなかった）
+                            let b = shared.world().and_then(|w| w.block_at(a.pos, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(shared.air);
+                            if b != shared.air {
+                                self.queue(pk::update_block(a.pos, b));
+                            }
+                        } else if a.action == 13 || a.action == 26 {
                             // クリエイティブで剣などを持っていると壊せない（BDS と同じ。12/12 実機で剣で壊せていた）
                             if !self.creative_weapon(shared) && super::anticheat::blocks::may_break(self, shared, a.pos, a.action) {
                                 self.events.push(Event::Break(a.pos));
@@ -1033,6 +1091,7 @@ impl Session {
                             if !self.creative_weapon(shared) && super::anticheat::blocks::may_break(self, shared, p, 26) {
                                 self.body.breaking = None;
                                 super::anticheat::blocks::stop(self);
+                                self.ac.bk.done = Some((p, self.tick));
                                 self.events.push(Event::Break(p));
                             } else {
                                 self.refuse_break(shared, p);
@@ -1078,7 +1137,12 @@ impl Session {
                 // 1 = 攻撃
                 pk::Transaction::OnEntity { target, action: 1, click, .. } => self.events.push(Event::Attack(target, click)),
                 // 0 = 触る
-                pk::Transaction::OnEntity { target, action: 0, click, .. } => self.events.push(Event::Interact(target, click)),
+                pk::Transaction::OnEntity { target, action: 0, click, .. } => {
+                    if interact_log() {
+                        eprintln!("触る記録: {} が {target} に触った（UseItemOnEntity）", self.identity.display_name);
+                    }
+                    self.events.push(Event::Interact(target, click))
+                }
                 pk::Transaction::Release { action, .. } => super::survival::release(self, shared, action),
                 pk::Transaction::Drop { slot, count } => {
                     // 数と物はサーバーの持ち物から決める（クライアントの言う物は使わない）
@@ -1125,6 +1189,9 @@ impl Session {
             (State::InGame, pk::id5::INTERACT) => {
                 // 6 = 持ち物を開く。2 回送ると落ちるので 1 回だけ。3 = 乗り物から降りる
                 let (action, target) = pk::read_interact(r)?;
+                if interact_log() && action != 6 {
+                    eprintln!("触る記録: {} の Interact action={action} 相手={target}", self.identity.display_name);
+                }
                 // 4 = 相手にカーソルを合わせた: 触るボタンの文字を決めて送る（players.rs → mobs::interact_text）
                 if action == 4 {
                     self.events.push(Event::Hover(target));
@@ -1172,6 +1239,8 @@ impl Session {
             (State::InGame, 97) => {
                 // BookEdit: 本と羽ペンに書く・署名する（books.rs）
                 let (slot, e) = super::books::read(r)?;
+                // 長すぎる文字（BDS は読めない）は捨てる
+                let Some(e) = e else { return Ok(()) };
                 // スクリプトが karo の bookEdit を見ているときは players.rs で（before で止める・書き換える）
                 if crate::script::kevents_text::wants_book() {
                     self.events.push(Event::BookEdit(Box::new(crate::script::kevents_text::BookReq::Edit(slot, e))));
@@ -1244,10 +1313,30 @@ impl Session {
             }
             (State::InGame, 44) => {
                 // Animate（1 = 腕を振る）: チート対策（キルオーラ）とスクリプトの playerSwingStart
-                if r.vari32()? == 1 {
-                    super::anticheat::combat::note_swing(self);
-                    if crate::script::events::wants(crate::script::events::k::SWING) {
-                        let src = if self.body.breaking.is_some() { "Mine" } else { "None" };
+                // 26.x の形: action u8・runtime id・data f32・Optional<string> 振った理由・hand u8（gophertunnel animate.go）。
+                // 前は action を vari32 で読んでいて、1（0x01）が −1 になり空振りの playerSwingStart が一度も出ていなかった
+                if r.u8()? == 1 {
+                    let _ = r.varu64();
+                    let _ = r.f32();
+                    let reason = if r.remaining() > 0 && r.bool().unwrap_or(false) { r.string().ok() } else { None };
+                    let first = self.swing_once(true);
+                    if first {
+                        super::anticheat::combat::note_swing(self);
+                    }
+                    if first && crate::script::events::wants(crate::script::events::k::SWING) {
+                        let src = match reason.as_deref() {
+                            Some("attack") => "Attack",
+                            Some("mine") => "Mine",
+                            Some("build") => "Build",
+                            Some("interact") => "Interact",
+                            Some("useitem") => "UseItem",
+                            Some("throwitem") => "ThrowItem",
+                            Some("dropitem") => "DropItem",
+                            Some("event") => "Event",
+                            Some("none") => "None",
+                            _ if self.body.breaking.is_some() => "Mine",
+                            _ => "None",
+                        };
                         crate::script::events::swing(self, shared, src);
                     }
                 }
@@ -1266,12 +1355,10 @@ impl Session {
                 // NpcRequest: NPC・要求の種類・コマンド・ボタンの番号・場面（cmd_dialogue.rs）
                 let npc = r.varu64()?;
                 let req = r.u8()?;
-                let _cmd = r.string()?;
+                let cmd = r.string()?;
                 let action = r.u8()?;
                 let scene = r.string()?;
-                if let Some(p) = super::cmd_dialogue::on_request(self.runtime_id, &self.identity.display_name, npc, req, action, &scene) {
-                    self.queue(p);
-                }
+                self.events.push(Event::NpcRequest(Box::new((npc, req, cmd, action, scene))));
             }
             (State::InGame, 101) => {
                 // ModalFormResponse: フォームの番号・返事（Optional の文字）・閉じた理由（Optional の u8）。スクリプトのフォーム（src/script）
@@ -1454,8 +1541,46 @@ impl Session {
     /// その次元のそのチャンクを持っているはずか。
     /// 読み出しのスレッドから届いたチャンクを送った（client-side-chunk-generation-enabled=true なら SavedChunks に足す）
     pub fn chunk_delivered(&mut self, shared: &Shared, dim: i32, x: i32, z: i32) {
+        if dim == self.dim {
+            self.chunk_pending.remove(&(x, z));
+        }
         if shared.config.client_side_chunk_generation && dim == self.dim {
             self.csg_saved.push((x, z));
+        }
+    }
+
+    /// 読み出しのスレッドがチャンクを届けられなかった（地形生成の取りやめなど）。まだ範囲にあれば頼み直す
+    pub fn chunk_lost(&mut self, dim: i32, x: i32, z: i32) {
+        if dim == self.dim && self.chunk_pending.contains_key(&(x, z)) && self.sent_chunks.contains(&(x, z)) && !self.chunk_requests.contains(&(x, z)) {
+            self.chunk_requests.push((x, z));
+            self.chunk_pending.insert((x, z), self.tick);
+        }
+    }
+
+    /// 頼んでから CHUNK_RETRY_TICKS たっても届いていないチャンクを頼み直す（送り待ちで止めている間は頼みの列に残るので数えない）。
+    /// 範囲の外になったものは忘れる（戻ったら send_chunks が送り直す）
+    pub fn retry_lost_chunks(&mut self) {
+        const CHUNK_RETRY_TICKS: u64 = 200;
+        if self.chunk_pending.is_empty() || self.dim_changing.is_some() {
+            return;
+        }
+        let now = self.tick;
+        let waiting: HashSet<(i32, i32)> = self.chunk_requests.iter().copied().collect();
+        let sent = &self.sent_chunks;
+        self.chunk_pending.retain(|c, _| sent.contains(c));
+        let mut again = vec![];
+        for (c, at) in self.chunk_pending.iter_mut() {
+            if waiting.contains(c) {
+                *at = now;
+            } else if now.saturating_sub(*at) >= CHUNK_RETRY_TICKS {
+                *at = now;
+                again.push(*c);
+            }
+        }
+        if !again.is_empty() {
+            let (cx, cz) = self.center;
+            again.sort_by_key(|(x, z)| (x - cx).pow(2) + (z - cz).pow(2));
+            self.chunk_requests.extend(again);
         }
     }
 
@@ -1511,6 +1636,7 @@ impl Session {
         self.sent_chunks.clear();
         self.sent_bits.rebuild(&self.sent_chunks, (0, 0), 0);
         self.chunk_requests.clear();
+        self.chunk_pending.clear();
         self.sub_requests.clear();
         self.center = (i32::MIN, i32::MIN);
         self.send_chunks(shared);
@@ -1581,7 +1707,7 @@ impl Session {
     /// 置く・触るのを断った: 2 か所のブロックと手の物を送り直す
     fn refuse_use(&mut self, shared: &Shared, pos: [i32; 3], face: u8) {
         if let Some(w) = shared.world() {
-            for p in [pos, super::blocks::place::side(pos, face)] {
+            for p in super::blocks::revert_use_cells(pos, face) {
                 let b = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
                 self.queue(pk::update_block(p, b));
             }
@@ -1609,25 +1735,7 @@ impl Session {
                 }
                 let slot = self.inv.held_slot;
                 let server = self.inv.held().cloned();
-                // 白紙の地図: ブロックに向けて使っても地図になる（maps.rs）
-                if server.as_ref().is_some_and(|h| h.id == u.held.network_id) && super::maps::use_empty(self, shared) {
-                    return;
-                }
-                // 花火: ブロックの当たった所から打ち上げる
-                if let Some(h) = server.as_ref().filter(|h| h.id == u.held.network_id && self.game_mode != 6) {
-                    if shared.tables.name(h.id) == "minecraft:firework_rocket" {
-                        let at = [u.pos[0] as f32 + u.click[0], u.pos[1] as f32 + u.click[1], u.pos[2] as f32 + u.click[2]];
-                        let tag = h.nbt.clone();
-                        if self.game_mode != 1 {
-                            let mut h = h.clone();
-                            h.count -= 1;
-                            self.inv.set(super::inventory::Inv::Main, slot as usize, (h.count > 0).then_some(h));
-                            self.resend_slot(slot as usize);
-                        }
-                        self.events.push(Event::Firework(Some(at), tag));
-                        return;
-                    }
-                }
+                // 白紙の地図・花火は blocks/mod.rs の use_on で扱う（触れるブロックなら先に触る。BDS 1.26.70.3）
                 let (held, slot) = match server {
                     Some(h) if h.id == u.held.network_id => (Some(h), (self.game_mode != 1).then_some(slot)),
                     None if u.held.network_id == 0 => (None, None),
@@ -1747,8 +1855,13 @@ impl Session {
         if kind == super::inventory::station::ENCHANTMENT && (st.enchanted || self.inv.get(super::inventory::Inv::Ui, super::inventory::ui_slot::ENCHANTING_INPUT) != ench_before.as_ref()) {
             self.send_enchant_options(shared);
         }
-        if !traded.is_empty() {
+        // 取引の要求（netId は NET_ID_BASE から）を断ったときも、画面を送り直す（traded が空）
+        let trade_req = reqs.iter().flat_map(|q| q.actions.iter()).any(|a| matches!(a, super::inventory::Action::CraftRecipe { recipe, .. } | super::inventory::Action::AutoCraft { recipe, .. } if *recipe >= super::mobs::trade::NET_ID_BASE));
+        if !traded.is_empty() || trade_req {
             if let Some(t) = &self.trading {
+                if traded.is_empty() {
+                    eprintln!("取引: {} の取引の要求が通らなかった。画面を送り直す", self.identity.display_name);
+                }
                 self.events.push(Event::Traded(t.villager, traded));
             }
         }
@@ -2339,9 +2452,27 @@ impl Session {
             Permission::Member => {}
             Permission::Operator => values |= OPERATOR_COMMANDS | TELEPORT,
         }
-        let command_perm = if self.permission == Permission::Operator { 1 } else { 0 };
+        // アドオンが外した印（karo.abilities.set）。ゲームモードの値から外すだけなので、外すのをやめれば元に戻る
+        values &= !(self.ability_deny & pk::ability::KARO_DENIABLE);
+        let command_perm = if self.permission == Permission::Operator { crate::config::op_level() } else { 0 };
         let spec = (self.game_mode == 6).then_some(pk::SPECTATOR_LAYER_VALUES);
         self.queue(pk::update_abilities_spectator(self.runtime_id as i64, values, spec, self.permission as u8, command_perm));
+    }
+
+    /// アドオンが外した能力か（サーバー側の判定。pk::ability の印 1 つ）
+    pub fn ability_denied(&self, bit: u32) -> bool {
+        self.ability_deny & bit != 0
+    }
+
+    /// karo.abilities.set: 外す印を入れ替える。変わったときだけ UpdateAbilities を送る（true）
+    pub fn set_ability_deny(&mut self, deny: u32) -> bool {
+        let deny = deny & pk::ability::KARO_DENIABLE;
+        if deny == self.ability_deny {
+            return false;
+        }
+        self.ability_deny = deny;
+        self.send_abilities();
+        true
     }
 
     pub fn set_permission(&mut self, p: Permission, allow_cheats: bool) {
@@ -2386,6 +2517,10 @@ impl Session {
         self.position = pos;
         self.fall_distance = 0.0;
         self.last_y = pos[1];
+        // ブロックに乗っていたら降りる（BDS 1.26.70.3 もテレポートで降りた。配るのは block_seat::tick）
+        if self.block_seat.take().is_some() {
+            self.block_seat_left = true;
+        }
         self.queue(pk::move_player_mode(self.runtime_id, pos, self.pitch, self.yaw, self.yaw, 1, self.tick));
         self.push_moved();
     }
@@ -2461,6 +2596,8 @@ impl Session {
         // 範囲の外に出たものは、クライアントが自分で捨てる。こちらも忘れて、戻ってきたら送り直す。
         let keep = (r + 2) * (r + 2);
         self.sent_chunks.retain(|(x, z)| (x - cx).pow(2) + (z - cz).pow(2) <= keep);
+        let sent = &self.sent_chunks;
+        self.chunk_pending.retain(|c, _| sent.contains(c));
         self.queue(pk::network_chunk_publisher_update(
             [self.position[0] as i32, self.position[1] as i32, self.position[2] as i32],
             (r * 16) as u32,
@@ -2481,6 +2618,7 @@ impl Session {
             // 出てすぐの近く（約 40 個）はその場で送り、残りは読み出しのスレッドに頼む
             if !shared.worlds.is_empty() && !(first && n < 40) {
                 self.chunk_requests.push((x, z));
+                self.chunk_pending.insert((x, z), self.tick);
                 continue;
             }
             if let Some((payload, count)) = &flat {
@@ -2500,6 +2638,7 @@ impl Session {
                     // その所は地形が作られないまま、クライアントには 7×7 チャンクほどの穴に見えていた）
                     Ok(None) if crate::worldgen::server::get_dim(d).is_some() => {
                         self.chunk_requests.push((x, z));
+                        self.chunk_pending.insert((x, z), self.tick);
                         continue;
                     }
                     _ => {}
@@ -2509,7 +2648,10 @@ impl Session {
             let pos = crate::world::bedrock::ChunkPos { x, z, dim: d };
             match w.network_chunk(pos, &shared.blocks, shared.air, shared.fallback_block) {
                 Ok(Some(c)) => self.queue(pk::level_chunk(x, z, d, c.sub_count, &c.payload)),
-                Ok(None) if crate::worldgen::server::get_dim(d).is_some() => self.chunk_requests.push((x, z)),
+                Ok(None) if crate::worldgen::server::get_dim(d).is_some() => {
+                    self.chunk_requests.push((x, z));
+                    self.chunk_pending.insert((x, z), self.tick);
+                }
                 Ok(None) => self.queue(pk::level_chunk(x, z, d, 0, &empty_chunk_in(d))),
                 Err(e) => {
                     eprintln!("チャンク {x},{z} を読めない: {e}");
@@ -2661,6 +2803,7 @@ impl Event {
             Event::FramePunch { .. } => "FramePunch",
             Event::Interact { .. } => "Interact",
             Event::Hover { .. } => "Hover",
+            Event::NpcRequest { .. } => "NpcRequest",
             Event::Traded { .. } => "Traded",
             Event::Dismount { .. } => "Dismount",
             Event::EntityInv { .. } => "EntityInv",
@@ -2788,4 +2931,67 @@ pub fn off_hand_ok(name: &str) -> bool {
 fn recipes_early() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("KARO_RECIPES_EARLY").is_ok_and(|v| v == "1"))
+}
+
+/// KARO_INTERACT_LOG=1: 触る操作（Interact の 4 = カーソルを合わせた・UseItemOnEntity の触る）が届いたかをログに出す。
+/// 12/14 Earth でハンターのゲートに入れない件: gt-join では本番と同じパックで最後（スクリプトの返事）まで通るのに、
+/// 実機では出来事が来ていない。実機が何を送っているかを本番で見るため
+fn interact_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("KARO_INTERACT_LOG").as_deref() == Ok("1"))
+}
+
+#[cfg(test)]
+mod ability_deny_tests {
+    use super::*;
+    use crate::proto::packets::ability::*;
+
+    fn sent(s: &mut Session) -> Vec<u8> {
+        std::mem::take(&mut s.out)
+    }
+
+    /// サバイバルで建てる・壊すを外すと、アドベンチャー（BDS と同じ値）と同じバイト列。外すのをやめると元のサバイバル
+    #[test]
+    fn deny_matches_adventure_and_restores() {
+        let mut a = Session::new(7, [0.0; 3]);
+        a.game_mode = 2;
+        a.send_abilities();
+        let adv = sent(&mut a);
+
+        let mut s = Session::new(7, [0.0; 3]);
+        s.send_abilities();
+        let surv = sent(&mut s);
+        assert!(s.set_ability_deny(BUILD | MINE));
+        assert_eq!(sent(&mut s), adv);
+        // 同じ印なら送らない
+        assert!(!s.set_ability_deny(BUILD | MINE));
+        assert!(s.out.is_empty());
+        // ゲームモードを変えても残る（クリエイティブでも建てる・壊すが外れたまま、飛べる・すぐ建てるは残る）
+        s.set_game_mode(1);
+        let _ = sent(&mut s);
+        s.send_abilities();
+        let mut c = Session::new(7, [0.0; 3]);
+        c.game_mode = 1;
+        c.send_abilities();
+        assert_ne!(sent(&mut s), sent(&mut c));
+        s.set_game_mode(0);
+        let _ = sent(&mut s);
+        assert!(s.set_ability_deny(0));
+        assert_eq!(sent(&mut s), surv);
+        // 外せない印（飛ぶ・op）は無視
+        assert!(!s.set_ability_deny(MAY_FLY | OPERATOR_COMMANDS));
+    }
+
+    /// 基本の層の値（UpdateAbilities の中身を直に）
+    #[test]
+    fn deny_values_in_packet() {
+        let full = crate::proto::packets::update_abilities(7, BUILD | MINE | DOORS_AND_SWITCHES | OPEN_CONTAINERS | ATTACK_PLAYERS | ATTACK_MOBS, 1, 0);
+        let none = crate::proto::packets::update_abilities(7, ATTACK_PLAYERS | ATTACK_MOBS, 1, 0);
+        assert_eq!(full.len(), none.len());
+        let mut s = Session::new(7, [0.0; 3]);
+        s.set_ability_deny(BUILD | MINE | DOORS_AND_SWITCHES | OPEN_CONTAINERS);
+        let mut want = vec![];
+        crate::proto::batch::append(&mut want, &none);
+        assert_eq!(sent(&mut s), want);
+    }
 }

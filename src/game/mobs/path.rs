@@ -206,6 +206,11 @@ fn cell(t: &mut Terrain, sh: &Shared, p: [i32; 3], tall: i32, avoid_water: bool)
     }
     // 柵・塀の上には道を作らない（Java の FENCE）
     let below = [p[0], p[1] - 1, p[2]];
+    // 柵・塀の上に敷いたカーペット（低い物）も柵のまま（当たりは柵の 1.5 が上に出ている。BDS では越えない）。
+    // 前は足の所に低い物があると下を見ず、牧場の柵＋カーペットの上を道にして越えていた（12/14 運営）
+    if low > 0.0 && top(t, sh, below) > 1.0 {
+        return Cell::Blocked;
+    }
     if low == 0.0 && !water {
         let bt = top(t, sh, below);
         if bt > 1.0 {
@@ -274,13 +279,13 @@ impl Search<'_> {
                 if opts().is_some_and(|o| !o.jump) {
                     return None;
                 }
-                // 1 段登る（跳ぶ）: 頭の上が空いていて、上の所が立てる。登る高さは 1.125 まで
+                // 1 段登る（跳ぶ）: 頭の上が空いていて、上の所が立てる。登る高さは 1.0 まで（Java は 1.125。BDS 1.26.70.3 は石＋カーペット 1.0625 の囲いから牛・羊・ニワトリが出ない 12/14）
                 if !pass(t, sh, [cur[0], cur[1] + self.tall, cur[2]]) {
                     return None;
                 }
                 let up = [np[0], np[1] + 1, np[2]];
                 match self.look(t, sh, up) {
-                    c @ Cell::Open { floor, .. } if 1.0 + floor - cur_floor <= 1.125 => Some((up, c)),
+                    c @ Cell::Open { floor, .. } if 1.0 + floor - cur_floor <= 1.0 + 1e-3 => Some((up, c)),
                     _ => None,
                 }
             }

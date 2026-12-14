@@ -32,13 +32,20 @@ struct CamSet {
     pos: Option<[f32; 3]>,
     rot: Option<[f32; 2]>,
     facing: Option<[f32; 3]>,
+    view: Option<[f32; 2]>,
+    entity_offset: Option<[f32; 3]>,
     default: bool,
 }
 
+/// CameraInstruction の中身（1.26.66: Set・Clear・Fade・Target・RemoveTarget・FieldOfView・Spline・AttachToEntity・DetachFromEntity の順に「有る」印つき）
 enum Cam {
     Set(CamSet),
     Clear,
     Fade { time: Option<[f32; 3]>, colour: Option<[f32; 3]> },
+    /// fov_set・fov_clear（ease は名前の文字のまま送る）
+    Fov { fov: f32, time: f32, ease: &'static str, clear: bool },
+    Attach(i64),
+    Detach,
 }
 
 /// 画面を暗くして戻す（時間は 入る・そのまま・戻る の秒。サーバー移動の切り替え: src/game/moving.rs）
@@ -68,12 +75,17 @@ fn camera_pk(c: &Cam) -> Vec<u8> {
                 opt(w, s.facing, |w, p| {
                     w.f32(p[0]).f32(p[1]).f32(p[2]);
                 });
-                w.bool(false); // view offset
-                w.bool(false); // entity offset
+                opt(w, s.view, |w, r| {
+                    w.f32(r[0]).f32(r[1]);
+                });
+                opt(w, s.entity_offset, |w, p| {
+                    w.f32(p[0]).f32(p[1]).f32(p[2]);
+                });
                 opt(w, s.default.then_some(true), |w, b| {
                     w.bool(b);
                 });
-                w.bool(false); // ignore starting values
+                // BDS は default のとき「始めの値を無視する」も立てる（12/8 撮った）
+                w.bool(s.default);
             }
             _ => {
                 w.bool(false);
@@ -100,8 +112,32 @@ fn camera_pk(c: &Cam) -> Vec<u8> {
                 w.bool(false);
             }
         }
-        // Target・RemoveTarget・FieldOfView・Spline・AttachToEntity・DetachFromEntity
-        for _ in 0..6 {
+        // Target・RemoveTarget（コマンドからは出ない）
+        w.bool(false).bool(false);
+        // FieldOfView
+        match c {
+            Cam::Fov { fov, time, ease, clear } => {
+                w.bool(true).f32(*fov).f32(*time).string(ease).bool(*clear);
+            }
+            _ => {
+                w.bool(false);
+            }
+        }
+        // Spline
+        w.bool(false);
+        // AttachToEntity
+        match c {
+            Cam::Attach(uid) => {
+                w.bool(true).i64(*uid);
+            }
+            _ => {
+                w.bool(false);
+            }
+        }
+        // DetachFromEntity
+        if matches!(c, Cam::Detach) {
+            w.bool(true).bool(true);
+        } else {
             w.bool(false);
         }
     })
@@ -142,6 +178,43 @@ pub fn camera(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(ts) = player_targets(w, ctx, a, o, false) else { return };
     let cam = match a.next().as_deref() {
         Some("clear") => Cam::Clear,
+        // fov_set <値> [時間] [種類]・fov_clear [時間] [種類]（12/8 BDS 1.26.66 で撮った: 値はそのまま・時間は負なら 0・種類の既定 linear・知らない種類は構文の誤り）
+        Some(m @ ("fov_set" | "fov_clear")) => {
+            let clear = m == "fov_clear";
+            let fov = if clear {
+                0.0
+            } else {
+                match a.float() {
+                    Some(v) => v,
+                    None => return syntax(a, o),
+                }
+            };
+            let time = a.float().map(|t| t.max(0.0)).unwrap_or(0.0);
+            let ease = match a.peek() {
+                Some(n) => match EASES.iter().find(|x| **x == n) {
+                    Some(e) => {
+                        a.i += 1;
+                        *e
+                    }
+                    None => return syntax(a, o),
+                },
+                None => "linear",
+            };
+            Cam::Fov { fov, time, ease, clear }
+        }
+        Some("detach_from_entity") => Cam::Detach,
+        Some("attach_to_entity") => {
+            let Some(es) = targets(w, ctx, a, o, false) else { return };
+            let Some(&e) = es.first() else { return o.err("commands.generic.noTargetMatch", vec![]) };
+            Cam::Attach(w.unique_id(e))
+        }
+        // 名前のスプラインは行動パックの camera の定義が要る。BDS は定義が無いと wrongTargetCamera
+        Some("play_spline") => {
+            if a.next().is_none() {
+                return syntax(a, o);
+            }
+            return o.err("commands.generic.wrongTargetCamera", vec![]);
+        }
         Some("fade") => {
             let mut time = None;
             let mut colour = None;
@@ -207,14 +280,39 @@ pub fn camera(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                     None => {
                         a.i = save;
                         let Some(es) = targets(w, ctx, a, o, false) else { return };
-                        let Some(p) = es.first().and_then(|&e| w.feet(e)) else { return };
-                        s.facing = Some([p[0] as f32, p[1] as f32 + 1.62, p[2] as f32]);
+                        // 体の真ん中（プレイヤーは足 + 0.9。12/8 BDS で撮った）
+                        let Some(&e) = es.first() else { return };
+                        let c = match e {
+                            Ent::Mob(r) => w.ents.mobs.list.get(&r).map(|m| m.center()),
+                            _ => w.feet(e).map(|p| [p[0] as f32, p[1] as f32 + 0.9, p[2] as f32]),
+                        };
+                        let Some(c) = c else { return };
+                        s.facing = Some(c);
                     }
                 }
             }
+            if a.eat("view_offset") {
+                let (Some(x), Some(y)) = (a.float(), a.float()) else { return syntax(a, o) };
+                if ![x, y].iter().all(|v| (-64.0..=64.0).contains(v)) {
+                    return o.err("commands.camera.invalid.view.offset", vec![]);
+                }
+                s.view = Some([x, y]);
+            }
+            if a.eat("entity_offset") {
+                let (Some(x), Some(y), Some(z)) = (a.float(), a.float(), a.float()) else { return syntax(a, o) };
+                if ![x, y, z].iter().all(|v| (-64.0..=64.0).contains(v)) {
+                    return o.err("commands.camera.invalid.entity.offset", vec![]);
+                }
+                s.entity_offset = Some([x, y, z]);
+            }
             Cam::Set(s)
         }
-        _ => return o.err("commands.camera.invalid", vec![]),
+        // targetEntity・removeTarget は 1.26.66 の BDS では構文の誤り（試験的な機能）。知らない語も構文の誤り（12/8 撮った）
+        Some(_) => {
+            a.i -= 1;
+            return syntax(a, o);
+        }
+        None => return syntax(a, o),
     };
     let pk = camera_pk(&cam);
     let names = join_names(w, &ts.iter().map(|&i| Ent::Player(i)).collect::<Vec<_>>());
@@ -226,7 +324,7 @@ pub fn camera(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 match &cam {
                     Cam::Set(c) => s.camera_preset = Some(c.preset),
                     Cam::Clear => s.camera_preset = None,
-                    Cam::Fade { .. } => {}
+                    Cam::Fade { .. } | Cam::Fov { .. } | Cam::Attach(_) | Cam::Detach => {}
                 }
                 s.camera_seen = true;
                 let r = !scheme_ok(s.camera_preset, s.control_scheme);

@@ -202,6 +202,16 @@ fn measured_move(n: &str) -> Option<&'static str> {
     .copied()
 }
 
+/// 信号を通すか（BDS 1.26.70.3 で測った表。たいまつが付かず測れなかったものは表に無い）
+fn measured_conductor(n: &str) -> Option<bool> {
+    static T: std::sync::OnceLock<HashMap<&'static str, bool>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        include_str!("../../../data/vanilla/1.26.66/conductor.tsv").lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('\t')).map(|(a, b)| (a, b == "yes")).collect()
+    })
+    .get(n)
+    .copied()
+}
+
 /// 押せないブロック（統合版）
 fn immovable(n: &str) -> bool {
     matches!(
@@ -371,6 +381,14 @@ impl Table {
                         }
                     }
                     None => f |= SOLID_ALL | CONDUCTOR,
+                }
+            }
+            // 測った表（BDS 1.26.70.3 で、横の線・下のたいまつで信号を入れ、付けたたいまつが消えるかを全ブロックで見た。tools/use-cmp/conduct.py）
+            if let Some(c) = measured_conductor(n) {
+                if c {
+                    f |= CONDUCTOR;
+                } else {
+                    f &= !CONDUCTOR;
                 }
             }
             // 行動パックのブロックの redstone_conductivity（書いてあればそれに従う）

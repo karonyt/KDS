@@ -453,8 +453,12 @@
             const C = { [cn]: class extends BlockEvent {} }[cn];
             for (const m of Object.keys(mem)) {
                 if (m === "constructor") continue;
+                // permutationToPlace も書ける（BDS の BlockComponentPlayerPlaceBeforeEvent は read-write。
+                // 12/14 Earth: MakeCountry の段ボール箱が書き換えて「no setter for property」→置けなかった）
                 Object.defineProperty(C.prototype, m, m === "cancel"
                     ? { get() { return !!this._v.cancel; }, set(x) { this._v.cancel = !!x; }, configurable: true, enumerable: true }
+                    : m === "permutationToPlace"
+                    ? { get() { return this._v[m]; }, set(x) { if (!(x instanceof BlockPermutation)) throw new TypeError("permutationToPlace must be a BlockPermutation"); this._v[m] = x; }, configurable: true, enumerable: true }
                     : { get() { return this._v[m]; }, configurable: true, enumerable: true });
             }
             BCE[cn] = C;

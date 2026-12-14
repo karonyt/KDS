@@ -18,6 +18,29 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
     o.set("k_region_at", Function::new(ctx.clone(), |d: i32, x: f64, y: f64, z: f64| kv::region_at(d, [x, y, z]))?)?;
     o.set("k_near_set", Function::new(ctx.clone(), |id: String, j: String| kv::near_set(&id, &j).err().unwrap_or_default())?)?;
     o.set("k_near_del", Function::new(ctx.clone(), |id: String| kv::near_del(&id))?)?;
+    // karo.abilities（能力の印を外す。game/session.rs の ability_deny）。Player.id・外す印（pk::ability のビット）
+    // → 変えて送ったか。人がいなければ null。get は外している印（いなければ -1）
+    o.set(
+        "k_abil_set",
+        Function::new(ctx.clone(), |id: String, deny: u32| -> Option<bool> {
+            with_w(|w| {
+                let c = player_conn(w, &id)?;
+                Some(w.sessions.get_mut(&c)?.set_ability_deny(deny))
+            })
+            .flatten()
+        })?,
+    )?;
+    o.set(
+        "k_abil_get",
+        Function::new(ctx.clone(), |id: String| -> i64 {
+            with_w(|w| {
+                let c = player_conn(w, &id)?;
+                Some(w.sessions.get(&c)?.ability_deny as i64)
+            })
+            .flatten()
+            .unwrap_or(-1)
+        })?,
+    )?;
     // ==== F: 地図（jfx） ここから ====
     // karo.maps（写せない印。game/maps.rs の F の節）。地図の番号は数（i64 を f64 で。地図の番号は 2^53 より小さい）
     o.set(

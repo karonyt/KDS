@@ -55,15 +55,21 @@ impl Terrain {
                     None => {
                         self.memo.clear();
                         self.sky.clear();
+                        self.buf.clear();
                         self.seen = Some(w.edit_seq());
                     }
                 }
             }
             None => {
                 self.memo.clear();
+                self.buf.clear();
                 self.seen = Some(w.edit_seq());
             }
         }
+    }
+    /// 直前の sync で分かった、前の tick から変わったブロック（全部忘れたときは空）
+    pub fn edited(&self) -> &[[i32; 3]] {
+        &self.buf
     }
     pub fn clear_sky(&mut self) {
         self.sky.clear();
@@ -158,6 +164,73 @@ pub fn aabb(pos: [f32; 3], w: f32, h: f32) -> [f32; 6] {
     [pos[0] - r, pos[1], pos[2] - r, pos[0] + r, pos[1] + h, pos[2] + r]
 }
 
+/// 隣とのつながりで形が変わるブロック。表（dragonfly）の箱は、柵・板ガラス・鉄格子がどのつながりの状態でも柱だけ、
+/// 塀は見た目の高さ（0.75〜1）なので、モブの当たりでは腕と高さをここで足す（12/13 Earth: 幅 0.4 の鶏だけが柵の柱の間を抜けていた）
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Conn {
+    None,
+    /// 柵（木の柵か。木とネザーレンガはつながらない）
+    Fence(bool),
+    /// 板ガラス・鉄格子
+    Thin,
+    Gate,
+    Wall,
+}
+
+thread_local! {
+    static CONN: RefCell<std::collections::HashMap<u32, Conn>> = RefCell::new(std::collections::HashMap::new());
+}
+
+pub(crate) fn conn_of(sh: &Shared, h: u32) -> Conn {
+    if h == sh.air {
+        return Conn::None;
+    }
+    if let Some(c) = CONN.with(|m| m.borrow().get(&h).copied()) {
+        return c;
+    }
+    let has = |k: &str| crate::game::blocks::state::has(&sh.blocks, h, k);
+    let c = match sh.blocks.by_hash(h).map(|b| b.name.trim_start_matches("minecraft:")) {
+        None => Conn::None,
+        Some(n) if n.ends_with("_fence") || n == "fence" => Conn::Fence(n != "nether_brick_fence"),
+        Some(n) if n.ends_with("fence_gate") => Conn::Gate,
+        Some(_) if has("wall_post_bit") => Conn::Wall,
+        Some(n) if has("minecraft:connection_north") && !matches!(n, "fire" | "soul_fire" | "chorus_plant") => Conn::Thin,
+        Some(_) => Conn::None,
+    };
+    CONN.with(|m| m.borrow_mut().insert(h, c));
+    c
+}
+
+/// 柵・板ガラス・鉄格子の腕（0〜1 の座標）。つながるかは隣のブロックで決める（blocks/place.rs の derive と同じ決まり。
+/// 保存された connection_* の状態は古いことがあるので使わない）。柵は柱と同じ幅 0.25・高さ 1.5、板ガラスは幅 0.125・高さ 1
+pub(crate) fn arms(t: &mut Terrain, sh: &Shared, p: [i32; 3], conn: Conn) -> Vec<[f32; 6]> {
+    let (lo, hi, top) = match conn {
+        Conn::Fence(_) => (0.375, 0.625, 1.5),
+        Conn::Thin => (0.4375, 0.5625, 1.0),
+        _ => return vec![],
+    };
+    let mut v = vec![];
+    // (dx, dz, 隣の向かい合う面: 0 下 1 上 2 北 3 南 4 西 5 東, 腕の箱)
+    for (dx, dz, face, arm) in [
+        (0, -1, 3usize, [lo, 0.0, 0.0, hi, top, lo]),
+        (1, 0, 4, [hi, 0.0, lo, 1.0, top, hi]),
+        (0, 1, 2, [lo, 0.0, hi, hi, top, 1.0]),
+        (-1, 0, 5, [0.0, 0.0, lo, lo, top, hi]),
+    ] {
+        let nh = t.block(sh, [p[0] + dx, p[1], p[2] + dz]);
+        let nc = conn_of(sh, nh);
+        let solid = nh != sh.air && sh.tables.blocks.get(&nh).is_some_and(|b| b.solid[face]);
+        let on = match conn {
+            Conn::Fence(wooden) => matches!(nc, Conn::Fence(w) if w == wooden) || nc == Conn::Gate || solid,
+            _ => matches!(nc, Conn::Thin | Conn::Wall) || solid,
+        };
+        if on {
+            v.push(arm);
+        }
+    }
+    v
+}
+
 /// 体の箱のまわりのブロックの箱を集める（世界の座標）。
 fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], out: &mut Vec<[f32; 6]>) {
     out.clear();
@@ -166,8 +239,17 @@ fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], out: &mut Vec
     for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
         for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
             for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
+                let h = t.block(sh, [x, y, z]);
+                let conn = conn_of(sh, h);
                 for bx in t.boxes(sh, [x, y, z]) {
-                    out.push([x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]]);
+                    // 塀は当たりが 1.5 の高さ（表の箱は見た目の高さ 0.75〜1）
+                    let top = if conn == Conn::Wall { bx[4].max(1.5) } else { bx[4] };
+                    out.push([x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + top, z as f32 + bx[5]]);
+                }
+                if matches!(conn, Conn::Fence(_) | Conn::Thin) {
+                    for a in arms(t, sh, [x, y, z], conn) {
+                        out.push([x as f32 + a[0], y as f32 + a[1], z as f32 + a[2], x as f32 + a[3], y as f32 + a[4], z as f32 + a[5]]);
+                    }
                 }
             }
         }

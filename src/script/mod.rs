@@ -618,6 +618,8 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
                 report_err(&ctx, "js/api", e);
                 return false;
             }
+            // N はつないだ JS の引数で渡し終えた。アドオンから N（host/fast.rs の共有の fbuf など）に届かないよう外す
+            let _ = ctx.globals().remove("__karo_native");
             // 相対の道（./development_behavior_packs/…）のままだと、読み込みの道の組み立てで先頭の . が落ちて
             // /development_behavior_packs/… を探して失敗する（12/7 試験サーバー）。絶対の道にしてから渡す
             let abs = if p.entry.is_absolute() { p.entry.clone() } else { std::env::current_dir().map(|d| d.join(&p.entry)).unwrap_or_else(|_| p.entry.clone()) };
@@ -757,6 +759,25 @@ pub fn packet_send(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
     with_w(host::world1::pk_filter);
 }
 
+thread_local! {
+    /// この回（main の 1 周）の仕事を始めた時刻。runJob の持ち時間を余りから決める
+    static WORK_START: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+/// main の 1 周の初めに呼ぶ
+pub fn begin_work(at: Instant) {
+    WORK_START.with(|w| w.set(Some(at)));
+}
+/// runJob の持ち時間（ms）。前は毎 tick 4ms 決め打ちで、QuickJS は V8 より 1 桁遅いので
+/// ダンジョン 2 の起動後最初の入場（部屋 1940 個の下ごしらえ）が 16 秒かかった（12/14）。
+/// 1 tick 50ms のうち、この回でまだ使っていない分を 40ms まで使う（最小 4ms・最大 30ms）。
+fn job_budget_ms() -> f64 {
+    let used = WORK_START.with(|w| w.get()).map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(f64::MAX);
+    job_budget_from(used)
+}
+fn job_budget_from(used_ms: f64) -> f64 {
+    (40.0 - used_ms).clamp(4.0, 30.0)
+}
+
 pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, tick: u64) {
     if !active() {
         return;
@@ -800,7 +821,7 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
             p.ctx.with(|ctx| {
                 if let Ok(f) = ctx.globals().get::<_, Function>("__karo_tick") {
                     watch(Duration::from_secs(10));
-                    if let Err(e) = f.call::<_, i32>((tick as f64, 4.0)) {
+                    if let Err(e) = f.call::<_, i32>((tick as f64, job_budget_ms())) {
                         report_err(&ctx, &format!("{} の tick", p.name), e);
                     }
                     unwatch();
@@ -1084,8 +1105,9 @@ pub fn custom_command(w: &mut commands::W, ctx: &commands::Ctx, word: &str, rest
         }
         Some((first.0.clone(), first.1.0, first.1.1))
     })??;
+    // 段が足りなければ error.permissions（名前空間つきの名前。/get でも makecountry:get。12/14 BDS 1.26.70.3 で確かめた）
     if level > ctx.level {
-        o.err("commands.generic.unknown", vec![word]);
+        o.err("commands.generic.error.permissions", vec![full]);
         return Some(());
     }
     let source = match ctx.executor {
@@ -1207,4 +1229,15 @@ pub fn player_count() -> usize {
 #[allow(dead_code)]
 fn _state_check(s: &Session) -> bool {
     s.state == State::InGame
+}
+
+#[cfg(test)]
+mod job_budget_tests {
+    #[test]
+    fn job_budget_uses_slack() {
+        assert_eq!(super::job_budget_from(0.0), 30.0);
+        assert_eq!(super::job_budget_from(20.0), 20.0);
+        assert_eq!(super::job_budget_from(39.0), 4.0);
+        assert_eq!(super::job_budget_from(f64::MAX), 4.0);
+    }
 }

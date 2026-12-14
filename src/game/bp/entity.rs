@@ -705,6 +705,9 @@ pub struct Tameable {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rideable {
     pub seats: Vec<[f32; 3]>,
+    /// 席の全部（位置・min/max_rider_count・lock_rider_rotation・rotate_rider_by）
+    pub seat_list: Vec<crate::game::mobs::defs::Seat>,
+    pub seat_count: usize,
     pub families: Vec<String>,
     pub interact_text: String,
     pub pull_in: bool,
@@ -1535,13 +1538,29 @@ impl X {
                 })
             }
             "rideable" => {
-                let seats: Vec<[f32; 3]> = match &v["seats"] {
-                    J::Array(a) => a.iter().map(|s| s["position"].as_array().map(|p| [0, 1, 2].map(|i| p.get(i).and_then(fl).unwrap_or(0.0))).unwrap_or([0.0; 3])).collect(),
-                    J::Object(o) => vec![o.get("position").and_then(|p| p.as_array()).map(|p| [0, 1, 2].map(|i| p.get(i).and_then(fl).unwrap_or(0.0))).unwrap_or([0.0; 3])],
-                    _ => vec![[0.0, 1.0, 0.0]],
+                let list: Vec<&J> = match &v["seats"] {
+                    J::Array(a) => a.iter().collect(),
+                    o @ J::Object(_) => vec![o],
+                    _ => vec![],
                 };
+                // seat_count の既定は 1（BDS）。席の max_rider_count の既定は seat_count
+                let seat_count = v["seat_count"].as_u64().map(|n| n as usize).unwrap_or(1).max(1);
+                let seat_list: Vec<crate::game::mobs::defs::Seat> = list
+                    .iter()
+                    .map(|s| crate::game::mobs::defs::Seat {
+                        pos: s["position"].as_array().map(|p| [0, 1, 2].map(|i| p.get(i).and_then(fl).unwrap_or(0.0))).unwrap_or([0.0; 3]),
+                        min: s["min_rider_count"].as_u64().unwrap_or(0).min(255) as u8,
+                        max: s["max_rider_count"].as_u64().unwrap_or(seat_count as u64).min(255) as u8,
+                        lock: s.get("lock_rider_rotation").and_then(fl),
+                        rotate: s.get("rotate_rider_by").and_then(|r| fl(r).or_else(|| r.as_str().and_then(rotate_for_player))),
+                        rotate_fam: s.get("rotate_rider_by").and_then(|r| r.as_str()).and_then(rotate_by_family),
+                    })
+                    .collect();
+                let seats: Vec<[f32; 3]> = if seat_list.is_empty() { vec![[0.0, 1.0, 0.0]] } else { seat_list.iter().map(|s| s.pos).collect() };
                 self.rideable = Some(Rideable {
                     seats,
+                    seat_list,
+                    seat_count,
                     families: strs(&v["family_types"]),
                     interact_text: v["interact_text"].as_str().unwrap_or("").to_string(),
                     pull_in: b_or(v, "pull_in_entities", false),
@@ -1927,6 +1946,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interact_empty_object() {
+        // KaroEarthDungeon のゲート（mc:gate_*）は "minecraft:interact": {}（interactions なし）。BDS では触れる
+        let mut x = X::default();
+        let props = |_: &str| None;
+        assert!(x.parse("minecraft:interact", &serde_json::json!({}), &props));
+        let l = x.interacts.as_ref().unwrap();
+        assert_eq!(l.len(), 1);
+        assert!(l[0].on.is_none() && l[0].text.is_empty());
+    }
+
+    #[test]
     fn parse_parts() {
         let j: J = serde_json::from_str(
             r#"{"minecraft:behavior.avoid_mob_type":{"priority":2,"entity_types":[{"filters":{"test":"is_family","subject":"other","value":"player"},"max_dist":6,"walk_speed_multiplier":1.2,"sprint_speed_multiplier":1.5}]},
@@ -2230,5 +2260,39 @@ mod tests {
         z.parse("minecraft:movement.basic", &serde_json::json!({"max_turn": 180}), &props);
         y.overlay(&z);
         assert_eq!(y.max_turn, Some(180.0));
+    }
+}
+
+/// rotate_rider_by が Molang の式のとき、プレイヤーが乗ったときの値（バニラのボート:
+/// `query.has_any_family('blaze', …, 'player', …) ? -90 : 0`）。読めない式は None
+fn rotate_for_player(e: &str) -> Option<f32> {
+    if let Ok(x) = e.trim().parse::<f32>() {
+        return Some(x);
+    }
+    let (fams, a, b) = rotate_by_family(e)?;
+    Some(if fams.iter().any(|f| f == "player") { a } else { b })
+}
+
+/// rotate_rider_by の `query.has_any_family('a', 'b', …) ? x : y` を（仲間の名前・x・y）に。モブが乗ったときはその仲間で決める
+fn rotate_by_family(e: &str) -> Option<(Vec<String>, f32, f32)> {
+    let (cond, rest) = e.trim().split_once('?')?;
+    let (a, b) = rest.split_once(':')?;
+    let fams = cond.split_once("has_any_family(")?.1;
+    let list = fams.split(')').next()?.split(',').map(|f| f.trim().trim_matches(|c| c == '\'' || c == '"').to_string()).filter(|f| !f.is_empty()).collect();
+    let num = |x: &str| x.trim().trim_end_matches(';').trim().parse::<f32>().ok();
+    Some((list, num(a)?, num(b)?))
+}
+
+#[cfg(test)]
+mod rotate_tests {
+    #[test]
+    fn boat_rotate_rider_by() {
+        let e = "query.has_any_family('blaze', 'creeper', 'player', 'zombie') ? -90 : 0";
+        assert_eq!(super::rotate_for_player(e), Some(-90.0));
+        assert_eq!(super::rotate_for_player("query.has_any_family('zombie') ? -90 : 0"), Some(0.0));
+        assert_eq!(super::rotate_for_player("30"), Some(30.0));
+        let (f, a, b) = super::rotate_by_family(e).unwrap();
+        assert_eq!(f, ["blaze", "creeper", "player", "zombie"]);
+        assert_eq!((a, b), (-90.0, 0.0));
     }
 }

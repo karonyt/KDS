@@ -248,9 +248,9 @@
             // { containerTypes, includePlayerInventory }: 既定は入れ物・作業ブロックの場所に触れる動きだけ
             "KaroAfterEvents.containerItemMove": (ev) => (o) => kcType(ev, o) && (!!o?.includePlayerInventory || kcTouch(ev)),
             "KaroBeforeEvents.containerItemMove": (ev) => (o) => kcType(ev, o) && (!!o?.includePlayerInventory || kcTouch(ev)),
-            // { regionIds }: その範囲の中のホッパーだけ（Rust の側でも絞る）
-            "KaroAfterEvents.hopperItemMove": (ev) => (o) => !o?.regionIds || o.regionIds.some((r) => ev.regionIds.includes(String(r))),
-            "KaroBeforeEvents.hopperItemMove": (ev) => (o) => !o?.regionIds || o.regionIds.some((r) => ev.regionIds.includes(String(r))),
+            // { regionIds, toBlockTypes }: その範囲の中のホッパーだけ・行き先がその種類のブロックの動きだけ（Rust の側でも絞る）
+            "KaroAfterEvents.hopperItemMove": (ev) => (o) => (!o?.regionIds || o.regionIds.some((r) => ev.regionIds.includes(String(r)))) && hopTo(o, ev),
+            "KaroBeforeEvents.hopperItemMove": (ev) => (o) => (!o?.regionIds || o.regionIds.some((r) => ev.regionIds.includes(String(r)))) && hopTo(o, ev),
             // ==== B ここまで ====
 
             // ==== C: 傷・飛び道具・ワープ・湧き・チャンク（kev-dmg） ここから ====
@@ -278,6 +278,10 @@
             return { player: p, itemStack: I_(a.item), amount: a.n, from: kcSlot(a.from), to: kcSlot(a.to), block: b, entity: e, dimension: kcDim(b, e, p), containerType: a.block?.t ?? (e ? e.typeId : undefined) };
         };
         const kcAt = (x) => ({ type: x?.k ?? "none", block: B_(x?.b), entity: E_(x?.e), slot: x?.s ?? undefined });
+        // toBlockTypes の * は「何文字でも」（Rust の kevents_cont.rs の glob と同じ）
+        const globRe = new Map();
+        const glob = (pat, s) => { let r = globRe.get(pat); if (!r) globRe.set(pat, (r = new RegExp("^" + String(pat).split("*").map((x) => x.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$"))); return r.test(s); };
+        const hopTo = (o, ev) => { if (!o?.toBlockTypes) return true; if (ev.to?.type !== "block" || !ev.to.block) return false; const t = ev.to.block.typeId; return o.toBlockTypes.some((p) => glob(p, t)); };
         const kcHop = (a) => { const b = B_(a.block); return { block: b, dimension: b?.dimension, itemStack: I_(a.item), from: kcAt(a.from), to: kcAt(a.to), regionIds: a.regions ?? [] }; };
         const kcType = (ev, o) => !o?.containerTypes || o.containerTypes.includes(ev.containerType);
         const kcTouch = (ev) => ["container", "ui"].includes(ev.from.type) || ["container", "ui"].includes(ev.to.type);
@@ -313,7 +317,12 @@
                 const hs = [...KA.hopperItemMove._subs, ...KB.hopperItemMove._subs];
                 const ms = [...KA.containerItemMove._subs, ...KB.containerItemMove._subs];
                 const all = hs.length === 0 || hs.some((s) => !s.opts?.regionIds);
-                N.k_cont_opts(JSON.stringify({ hopperRegionIds: all ? null : [...new Set(hs.flatMap((s) => [...s.opts.regionIds].map(String)))], includePlayerInventory: ms.some((s) => !!s.opts?.includePlayerInventory) }));
+                const allTo = hs.length === 0 || hs.some((s) => !s.opts?.toBlockTypes);
+                N.k_cont_opts(JSON.stringify({
+                    hopperRegionIds: all ? null : [...new Set(hs.flatMap((s) => [...s.opts.regionIds].map(String)))],
+                    hopperToBlockTypes: allTo ? null : [...new Set(hs.flatMap((s) => [...s.opts.toBlockTypes].map(String)))],
+                    includePlayerInventory: ms.some((s) => !!s.opts?.includePlayerInventory),
+                }));
             };
             const sub1 = Signal.prototype.subscribe, unsub1 = Signal.prototype.unsubscribe;
             Signal.prototype.subscribe = function (cb, opts) { const r = sub1.call(this, cb, opts); if (keys.includes(this._key)) push(); return r; };
@@ -380,6 +389,27 @@
             remove(id) { nearIds.delete(String(id)); return N.k_near_del(String(id)); },
             getIds() { return [...nearIds]; },
         });
+        // ---- 能力の印（karo.abilities）: 権限の無い所で実機が先に予測しないように UpdateAbilities の印を外す ----
+        // set(player, { build, mine, doors, containers, attackPlayers, attackMobs }) の false が外す印（書かない・true は外さない）。
+        // ゲームモード・op の値から外すだけ（外すのをやめれば元の値）。サーバー側の判定（壊す・置く・扉・入れ物・殴る）も断る
+        const AB = Object.freeze({ build: 1, mine: 2, doors: 4, containers: 8, attackPlayers: 16, attackMobs: 32 });
+        const abPid = (p) => { if (!(p instanceof Player)) throw new TypeError("karo.abilities: player は Player"); return p.id; };
+        const abilities = Object.freeze({
+            set(player, o) {
+                let deny = 0;
+                for (const [k, bit] of Object.entries(AB)) if (o?.[k] === false) deny |= bit;
+                return N.k_abil_set(abPid(player), deny) ?? false;
+            },
+            reset(player) { return N.k_abil_set(abPid(player), 0) ?? false; },
+            // 今の印（外していれば false）。いなければ undefined
+            get(player) {
+                const d = N.k_abil_get(abPid(player));
+                if (d < 0) return undefined;
+                const r = {};
+                for (const [k, bit] of Object.entries(AB)) r[k] = (d & bit) === 0;
+                return r;
+            },
+        });
         // ==== F: 地図（jfx） ここから ====
         // ---- 地図（karo.maps）: 写せない印（マップアートを守る）。地図は番号か描いた地図の ItemStack ----
         const mapIdOf = (m) => {
@@ -406,6 +436,7 @@
             beforeEvents: Object.freeze(KB),
             regions,
             nearby,
+            abilities,
             // ==== F: 地図（jfx） ここから ====
             maps,
             // ==== F ここまで ====

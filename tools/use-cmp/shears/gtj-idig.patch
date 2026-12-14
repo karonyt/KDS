@@ -1,0 +1,63 @@
+--- a/main.go
++++ b/main.go
+@@ -1295,6 +1295,60 @@
+ 					fmt.Printf("[%s] > %s\n", name, line)
+ 					continue
+ 				}
++				if strings.HasPrefix(line, "!seq ") { // !seq <動き,…>: 1 tick ずつ入力を送る。動き = s:x:y:z（StartBreak）・p:x:y:z（PredictDestroy）・c:x:y:z（CrackNext 27）・e（StopBreak）・-（何もしない）。+ でつなぐと同じ tick
++					for _, tk := range strings.Split(strings.TrimPrefix(line, "!seq "), ",") {
++						var acts []protocol.PlayerBlockAction
++						for _, a := range strings.Split(tk, "+") {
++							f := strings.Split(a, ":")
++							if f[0] == "e" {
++								acts = append(acts, protocol.PlayerBlockAction{Action: protocol.PlayerActionStopBreak})
++								continue
++							}
++							if len(f) < 4 {
++								continue
++							}
++							x, _ := strconv.Atoi(f[1])
++							y, _ := strconv.Atoi(f[2])
++							z, _ := strconv.Atoi(f[3])
++							bp := protocol.BlockPos{int32(x), int32(y), int32(z)}
++							act := map[string]int32{"s": protocol.PlayerActionStartBreak, "p": protocol.PlayerActionPredictDestroyBlock}[f[0]]
++							if f[0] == "c" {
++								act = 27
++							}
++							acts = append(acts, protocol.PlayerBlockAction{Action: act, BlockPos: bp, Face: 2})
++						}
++						time.Sleep(50 * time.Millisecond)
++						useTick++
++						pk := &packet.PlayerAuthInput{Position: usePos, Pitch: 0, Yaw: 0, HeadYaw: 0, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
++						if len(acts) > 0 {
++							pk.InputData.Set(packet.InputFlagPerformBlockActions)
++							pk.BlockActions = protocol.Option(acts)
++						}
++						_ = conn.WritePacket(pk)
++					}
++					continue
++				}
++				if strings.HasPrefix(line, "!idig ") { // !idig x y z [面]: すぐ壊れる物の掘り方（1 つの入力に StartBreak・PredictDestroy・StopBreak）
++					f := strings.Fields(line)
++					x, _ := strconv.Atoi(f[1])
++					y, _ := strconv.Atoi(f[2])
++					z, _ := strconv.Atoi(f[3])
++					face := 2
++					if len(f) > 4 {
++						face, _ = strconv.Atoi(f[4])
++					}
++					bp := protocol.BlockPos{int32(x), int32(y), int32(z)}
++					dx, dy, dz := float64(x)+0.5-float64(usePos[0]), float64(y)+0.5-float64(usePos[1]), float64(z)+0.5-float64(usePos[2])
++					yaw := float32(-math.Atan2(dx, dz) * 180 / math.Pi)
++					pitch := float32(-math.Atan2(dy, math.Hypot(dx, dz)) * 180 / math.Pi)
++					time.Sleep(50 * time.Millisecond)
++					useTick++
++					pk := &packet.PlayerAuthInput{Position: usePos, Pitch: pitch, Yaw: yaw, HeadYaw: yaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
++					pk.InputData.Set(packet.InputFlagPerformBlockActions)
++					pk.BlockActions = protocol.Option([]protocol.PlayerBlockAction{{Action: protocol.PlayerActionStartBreak, BlockPos: bp, Face: int32(face)}, {Action: protocol.PlayerActionPredictDestroyBlock, BlockPos: bp, Face: int32(face)}, {Action: protocol.PlayerActionStopBreak}})
++					_ = conn.WritePacket(pk)
++					continue
++				}
+ 				if strings.HasPrefix(line, "!dig ") { // !dig x y z <tick> [面]: !at の所から掘る（StartBreak → tick 回 ContinueDestroy → PredictDestroy → StopBreak）
+ 					f := strings.Fields(line)
+ 					x, _ := strconv.Atoi(f[1])

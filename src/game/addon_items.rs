@@ -344,6 +344,15 @@ pub fn convert(j: &J) -> (Compound, Props) {
             "minecraft:block_placer" => {
                 let blk = v["block"].as_str().or_else(|| v["block"]["name"].as_str()).unwrap_or("").to_string();
                 p.block = Some(blk.clone());
+                p.x.block_on = v["use_on"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| match x {
+                        serde_json::Value::String(n) => Some(crate::game::bp::block::BF::Name(crate::game::bp::block::full(n))),
+                        _ => x["name"].as_str().map(|n| crate::game::bp::block::BF::Name(crate::game::bp::block::full(n))).or_else(|| x["tags"].as_str().map(crate::game::bp::block::tags_expr)),
+                    })
+                    .collect();
                 let on = v["use_on"].as_array().into_iter().flatten().map(block_desc).collect();
                 out.insert(
                     k,

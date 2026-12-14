@@ -32,6 +32,8 @@ type P = [i32; 3];
 struct Opts {
     /// hopperItemMove: この範囲の中のホッパーだけ（None なら全部）
     hop_regions: Option<Vec<String>>,
+    /// hopperItemMove: 行き先（to）がこの種類のブロックのときだけ（None なら全部）。`*` を含めば「何文字でも」（例 `mc:furniture_*_refrigerator`）
+    hop_to: Option<Vec<String>>,
     /// containerItemMove: 持ち物の中だけの動き（入れ物・作業ブロックの場所に触れない）も出す
     move_player: bool,
 }
@@ -40,12 +42,46 @@ thread_local! {
     static OPTS: RefCell<Opts> = RefCell::new(Opts::default());
 }
 
-/// N.k_cont_opts: `{ hopperRegionIds: null | [...], includePlayerInventory }`
+/// N.k_cont_opts: `{ hopperRegionIds: null | [...], hopperToBlockTypes: null | [...], includePlayerInventory }`
 pub(crate) fn set_opts(j: &str) {
     let j: J = serde_json::from_str(j).unwrap_or(J::Null);
-    let hop_regions = j["hopperRegionIds"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+    let list = |k: &str| j[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>());
+    let hop_regions = list("hopperRegionIds");
+    let hop_to = list("hopperToBlockTypes");
     let move_player = j["includePlayerInventory"].as_bool().unwrap_or(false);
-    OPTS.with(|o| *o.borrow_mut() = Opts { hop_regions, move_player });
+    OPTS.with(|o| *o.borrow_mut() = Opts { hop_regions, hop_to, move_player });
+}
+
+/// `*` を「何文字でも」とみなして比べる（`*` が無ければ同じ文字か）
+fn glob(pat: &str, s: &str) -> bool {
+    let Some((head, rest)) = pat.split_once('*') else { return pat == s };
+    if !s.starts_with(head) {
+        return false;
+    }
+    let mut t = &s[head.len()..];
+    let parts: Vec<&str> = rest.split('*').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if i == parts.len() - 1 {
+            return t.ends_with(part);
+        }
+        match t.find(part) {
+            Some(k) => t = &t[k + part.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+/// hopperToBlockTypes の中の種類か（指定が無ければ true）
+fn to_type_ok(name: &str) -> bool {
+    OPTS.with(|o| match &o.borrow().hop_to {
+        None => true,
+        Some(ts) => ts.iter().any(|t| glob(t, name)),
+    })
+}
+
+fn block_name(shared: &Shared, rid: u32) -> &str {
+    shared.blocks.by_hash(super::host::view_rid(shared, rid)).map(|b| b.name.as_str()).unwrap_or("minecraft:air")
 }
 
 /// before を呼び、止められなければ after も積む。止めたら true
@@ -71,7 +107,7 @@ fn blocked(c: &Ctx, p: P) -> bool {
 }
 
 /// 触ると画面が開くブロックか（blocks/mod.rs の activate の入れ物・作業ブロックの並びと同じ）
-fn opens(c: &Ctx, p: P, rid: u32) -> bool {
+pub(crate) fn opens(c: &Ctx, p: P, rid: u32) -> bool {
     let n = c.name(rid);
     match n {
         "anvil" | "chipped_anvil" | "damaged_anvil" | "enchanting_table" | "grindstone" | "smithing_table" | "stonecutter_block" | "loom" | "cartography_table" | "beacon" | "crafting_table" => true,
@@ -429,9 +465,13 @@ pub struct Hop {
     regions: Vec<String>,
 }
 
-/// その位置のホッパーの動きを出すか（購読と範囲で絞る。hopper.rs の run・dispense.rs の run の初めに 1 回）
-pub fn hop_at(p: P, rid: u32) -> Option<Hop> {
+/// その位置のホッパーの動きを出すか（購読・範囲・行き先の種類で絞る。hopper.rs の run・dispense.rs の run の初めに 1 回）。
+/// `fwd` は前のブロック（渡す先）。hopperToBlockTypes があれば、自分（吸う・取る先）も前も当たらないホッパーは何も作らない
+pub fn hop_at(shared: &Shared, p: P, rid: u32, fwd: Option<u32>) -> Option<Hop> {
     if !kv::wants_any(&[K::HOP_MOVE_B, K::HOP_MOVE]) {
+        return None;
+    }
+    if OPTS.with(|o| o.borrow().hop_to.is_some()) && !to_type_ok(block_name(shared, rid)) && !fwd.is_some_and(|f| to_type_ok(block_name(shared, f))) {
         return None;
     }
     let dim = crate::game::dim::current();
@@ -481,12 +521,22 @@ impl Hop {
         it.count = n;
         json!({ "block": bdesc(shared, self.dim, self.p, self.rid), "from": from, "to": to, "item": idesc(shared, Some(&it)), "regions": self.regions })
     }
+    /// 行き先が hopperToBlockTypes に当たるか（当たらなければ JSON を作らず JS も呼ばない）
+    fn to_ok(to: &J) -> bool {
+        OPTS.with(|o| o.borrow().hop_to.is_none()) || (to["k"] == "block" && to["b"]["t"].as_str().is_some_and(to_type_ok))
+    }
     /// 出す（錠を持っていない所から。dispense.rs）。止めたら true
     pub fn emit(&self, shared: &Shared, from: J, to: J, item: &Stack, n: u8) -> bool {
+        if !Self::to_ok(&to) {
+            return false;
+        }
         emit(K::HOP_MOVE_B, K::HOP_MOVE, self.ev(shared, from, to, item, n))
     }
     /// 出す（ブロックの錠を持っている所から。hopper.rs）。before の JS を呼ぶ間は錠を外す。止めたら true
     pub fn emit_locked<'a>(&self, bw: &mut Option<MutexGuard<'a, BlockWorld>>, shared: &'a Shared, from: J, to: J, item: &Stack, n: u8) -> bool {
+        if !Self::to_ok(&to) {
+            return false;
+        }
         let ev = self.ev(shared, from, to, item, n);
         if !kv::wants(K::HOP_MOVE_B) {
             return emit(K::HOP_MOVE_B, K::HOP_MOVE, ev);
@@ -495,5 +545,21 @@ impl Hop {
         let stop = emit(K::HOP_MOVE_B, K::HOP_MOVE, ev);
         *bw = Some(shared.bw().lock().unwrap());
         stop
+    }
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::glob;
+    #[test]
+    fn globs() {
+        assert!(glob("mc:furniture_*_refrigerator", "mc:furniture_white_refrigerator"));
+        assert!(!glob("mc:furniture_*_refrigerator", "mc:furniture_white_wine_rack"));
+        assert!(glob("mc:package_*", "mc:package_box"));
+        assert!(glob("minecraft:chest", "minecraft:chest"));
+        assert!(!glob("minecraft:chest", "minecraft:trapped_chest"));
+        assert!(glob("*chest", "minecraft:trapped_chest"));
+        assert!(glob("a*b*c", "a_x_b_y_c"));
+        assert!(!glob("a*b*c", "a_x_c_y_b"));
     }
 }

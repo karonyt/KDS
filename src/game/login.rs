@@ -126,7 +126,11 @@ pub fn skin_from_client_data(cd: &Value) -> crate::proto::packets::Skin {
         cape_height: u("CapeImageHeight"),
         cape_data: b64("CapeData"),
         geometry: b64("SkinGeometryData"),
-        geometry_engine_version: b"1.26.60".to_vec(),
+        // BDS 1.26.70.3 はクライアントの版をそのまま・空なら "0.0.0"（12/14 bot で比べた）
+        geometry_engine_version: match b64("SkinGeometryDataEngineVersion") {
+            v if v.is_empty() => b"0.0.0".to_vec(),
+            v => v,
+        },
         animation_data: b64("SkinAnimationData"),
         cape_id: cd["CapeId"].as_str().unwrap_or("").into(),
         full_id: cd["SkinId"].as_str().unwrap_or("").into(),
@@ -135,6 +139,26 @@ pub fn skin_from_client_data(cd: &Value) -> crate::proto::packets::Skin {
         premium: cd["PremiumSkin"].as_bool().unwrap_or(false),
         ..Default::default()
     };
+    // persona（キャラクタークリエイター）の部品・色・肌の色。前は読み捨てていて、persona=true なのに部品なしで配っていた（BDS は全部配る）
+    for p in cd["PersonaPieces"].as_array().into_iter().flatten().take(1024) {
+        s.persona_pieces.push(crate::proto::packets::PersonaPiece {
+            id: p["PieceId"].as_str().unwrap_or("").into(),
+            kind: crate::proto::packets::piece_kind(p["PieceType"].as_str().unwrap_or("")),
+            pack: parse_uuid(p["PackId"].as_str().unwrap_or("")),
+            default: p["IsDefault"].as_bool().unwrap_or(false),
+            product: p["ProductId"].as_str().unwrap_or("").into(),
+        });
+    }
+    for t in cd["PieceTintColors"].as_array().into_iter().flatten().take(1024) {
+        let mut colours = [0u32; 4];
+        for (i, c) in t["Colors"].as_array().into_iter().flatten().take(4).enumerate() {
+            colours[i] = hex_argb(c.as_str().unwrap_or(""));
+        }
+        s.piece_tints.push(crate::proto::packets::PieceTint { kind: crate::proto::packets::piece_wire_name(t["PieceType"].as_str().unwrap_or("")), colours });
+    }
+    if let Some(c) = cd["SkinColor"].as_str() {
+        s.skin_colour = hex_argb(c);
+    }
     if let Some(anims) = cd["AnimatedImageData"].as_array() {
         for a in anims {
             s.animations.push(SkinAnim {
@@ -154,6 +178,26 @@ pub fn skin_from_client_data(cd: &Value) -> crate::proto::packets::Skin {
         return Skin::blank();
     }
     s
+}
+
+/// "#ffb37b62"（ARGB）・"#b37b62"（RGB。不透明にする）・"#0" を、送るときの並び（protocol の BEARGB: 上から B・G・R・A）の数に
+fn hex_argb(s: &str) -> u32 {
+    let h = s.trim_start_matches('#');
+    let v = u32::from_str_radix(h, 16).unwrap_or(0);
+    let argb = if h.len() == 6 { 0xFF00_0000 | v } else { v };
+    let [a, r, g, b] = argb.to_be_bytes();
+    u32::from_be_bytes([b, g, r, a])
+}
+
+#[cfg(test)]
+mod colour_tests {
+    #[test]
+    fn hex_to_wire() {
+        // BDS 1.26.70.3 は "#ffb37b62" を R=179 G=123 B=98 A=255 として配る（gophertunnel の BEARGB で読んで）
+        assert_eq!(super::hex_argb("#ffb37b62"), 0x627bb3ff);
+        assert_eq!(super::hex_argb("#b37b62"), 0x627bb3ff);
+        assert_eq!(super::hex_argb("#0"), 0);
+    }
 }
 
 /// "xxxxxxxx-xxxx-..." を 16 バイトに。

@@ -62,6 +62,8 @@ pub struct Cfg {
     pub movement: Mode,
     pub flight: Mode,
     pub phase: Mode,
+    /// スクリプトが取り消したブロック（ドアを開ける・壊す）を、予測で開いた/消えた間に通り抜けるのを戻す
+    pub cancel_phase: Mode,
     pub block: Mode,
     pub attack: Mode,
     pub killaura: Mode,
@@ -116,6 +118,8 @@ impl Cfg {
             movement: m("karo-anticheat-movement", mv_base),
             flight: m("karo-anticheat-flight", mv_base),
             phase: m("karo-anticheat-phase", mv_base),
+            // 動きの検査が見るだけ（server-auth）でも戻す（領土の保護。取り消した所を通ったときだけ）
+            cancel_phase: m("karo-anticheat-cancel-phase", base),
             block: m("karo-anticheat-block", base),
             attack,
             killaura: m("karo-anticheat-killaura", if base == Mode::Off { Mode::Off } else { Mode::Observe }),

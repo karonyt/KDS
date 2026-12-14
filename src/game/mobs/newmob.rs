@@ -169,6 +169,8 @@ const F_SEARCHING: u32 = 113;
 /// モブごとの追加の状態（Ai の中）
 #[derive(Default, Clone)]
 pub struct X {
+    /// シュルカー（shulker.rs）
+    pub shk: super::shulker::State,
     /// 状態の番号（種類ごと）と、その終わり（age）
     pub st: u8,
     pub until: u64,
@@ -707,7 +709,7 @@ pub fn act(m: &mut Mobs, mob: u64, a: Act, shared: &Shared, ents: &mut Entities,
             }
             send_to(out, &viewers, &mob_sound("sonic_boom", from, "minecraft:warden"));
             let src = crate::game::survival::Source { key: "death.attack.sonicBoom", armour: false, resistance: true, fire: false, attacker: Some("%entity.warden.name".into()) };
-            let dealt = crate::game::survival::hurt(s, shared, 10.0, src);
+            let dealt = super::lend(m, ents, || crate::game::survival::hurt(s, shared, 10.0, src));
             if dealt > 0.0 && !s.dead {
                 let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
                 let l = (dx * dx + dz * dz).sqrt().max(1e-3);
@@ -733,7 +735,7 @@ pub fn act(m: &mut Mobs, mob: u64, a: Act, shared: &Shared, ents: &mut Entities,
                 }
             }
             let src = crate::game::survival::Source { key, armour, resistance: true, fire: false, attacker: Some(name) };
-            let dealt = crate::game::survival::hurt(s, shared, dmg, src);
+            let dealt = super::lend(m, ents, || crate::game::survival::hurt(s, shared, dmg, src));
             if dealt > 0.0 && !s.dead && kb != [0.0; 2] {
                 let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
                 let l = (dx * dx + dz * dz).sqrt().max(1e-3);

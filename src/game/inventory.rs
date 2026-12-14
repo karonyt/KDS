@@ -701,10 +701,15 @@ impl PlayerInventory {
     }
 
     /// 場所に入れる（番号を付け直す）。空なら None。
+    /// その場所にある物をその場で変えた（耐久が減った・数が減った = 入れる物の番号が今の物の番号と同じ）ときは、番号を変えない。
+    /// BDS 1.26.70.3 で撮った: ツルハシで 3 回掘ると InventorySlot は Damage 1・2・3 で番号はずっと同じ。
+    /// 12/14 実機「1 度使った道具をチェストに戻せない」: 前は傷むたびに新しい番号にしていて、手の物を自分で傷めて先読みする
+    /// クライアントは前の番号で動かしてきて「番号が合わない」で断られていた
     pub fn set(&mut self, inv: Inv, slot: usize, s: Option<Stack>) -> i32 {
         let slot = if inv == Inv::Offhand { 0 } else { slot };
+        let keep = s.as_ref().map(|s| s.stack_id).filter(|&id| id > 0 && self.get(inv, slot).is_some_and(|o| o.stack_id == id));
         let s = s.filter(|s| !s.is_empty()).map(|mut s| {
-            s.stack_id = self.new_id();
+            s.stack_id = keep.unwrap_or_else(|| self.new_id());
             s
         });
         let id = s.as_ref().map(|s| s.stack_id).unwrap_or(0);
@@ -941,7 +946,10 @@ impl PlayerInventory {
                     setc(self, src.container, ia, src.slot as usize, Some(rest), changes);
                 }
                 Action::Destroy { count, src } => {
-                    if !creative {
+                    // ビーコンの支払い: クライアントは BeaconPayment のあとに支払いの場所を Destroy(1) する（BDS 1.26.70.3。
+                    // Consume は BDS が断る）。サバイバルでも通す。前は断っていて、品が減らず効果も変わらなかった（12/14）
+                    let beacon_pay = st.beacon.is_some() && src.container == cid::BEACON_PAYMENT && *count == 1;
+                    if !creative && !beacon_pay {
                         return Err("消せるのはクリエイティブだけ".into());
                     }
                     let ia = self.verify(src, t)?;
@@ -975,7 +983,7 @@ impl PlayerInventory {
                     let s = pending.remove(0);
                     setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(s), changes);
                 }
-                Action::CraftRecipe { recipe, times } if trade.is_some_and(|tr| tr.find(*recipe).is_some()) => {
+                Action::CraftRecipe { recipe, times } | Action::AutoCraft { recipe, times } if trade.is_some_and(|tr| tr.find(*recipe).is_some()) => {
                     // 村人との取引（mobs/trade.rs）。番号は Offer の netId
                     let tr = trade.unwrap();
                     let o = tr.find(*recipe).unwrap();
@@ -1232,11 +1240,29 @@ impl PlayerInventory {
             }
         }
         // 取引なら、求められた材料を使ったか（種類ごとの合計。meta はアイテムの形の違いなので見ない物もある）
+        // Consume が足りない（来ない・数が違う）ときは、取引の材料の場所（UI の 4・5）に置かれた物から残りを減らす。
+        // ビーコンの支払いと同じ扱い。置いてある物でも足りなければ断る
         for (id, meta, n) in &wanted {
-            let got: u32 = consumed.iter().filter(|c| c.0 == *id && (c.1 == *meta || *meta == 0)).map(|c| c.2).sum();
-            if got < *n {
+            let any = *meta == 0 || *meta == 32767;
+            let got: u32 = consumed.iter().filter(|c| c.0 == *id && (c.1 == *meta || any)).map(|c| c.2).sum();
+            let mut need = n.saturating_sub(got);
+            for (slot, c) in [(4usize, 47u8), (5, 48)] {
+                if need == 0 {
+                    break;
+                }
+                let Some(x) = self.get(Inv::Ui, slot).cloned() else { continue };
+                if x.id != *id || (!any && x.meta != *meta) || x.count == 0 {
+                    continue;
+                }
+                let k = need.min(x.count as u32);
+                let mut rest = x;
+                rest.count -= k as u8;
+                need -= k;
+                setc(self, c, Inv::Ui, slot, Some(rest), changes);
+            }
+            if need > 0 {
                 traded.clear();
-                return Err(format!("取引の材料が足りない（{} が {got}/{n}）", t.name(*id)));
+                return Err(format!("取引の材料が足りない（{} が {}/{n}）", t.name(*id), n - need));
             }
         }
         if let Some(c) = crafted {
@@ -1612,7 +1638,9 @@ pub fn stack_from_nbt(c: &Compound, t: &Tables) -> Option<(u8, Stack)> {
     let block_rid = c
         .compound("Block")
         .and_then(|b| Some(crate::data::network_block_hash(b.str("name")?, &b.compound("states").cloned().unwrap_or_default())))
-        .unwrap_or(0);
+        // BDS は行動パックの block_placer のアイテム（作物の種など）を Block なしで保存する（12/14 Earth の bds-players で確認）。
+        // 0 のままだと置けず（block_for_item が名前で探して見つからない）、KDS で手に入れた物と重ならなかった
+        .unwrap_or_else(|| t.item_block(name, c.int("Damage").unwrap_or(0) as u32));
     let s = Stack {
         id: info.id,
         meta: c.int("Damage").unwrap_or(0) as u32,
@@ -1681,5 +1709,80 @@ impl PlayerInventory {
         load("Offhand", 1, self, Inv::Offhand);
         load("EnderChestInventory", 27, self, Inv::Ender);
         self.held_slot = c.int("SelectedInventorySlot").unwrap_or(0).clamp(0, 8) as u8;
+    }
+}
+
+#[cfg(test)]
+mod cartography_tests {
+    use super::*;
+    use crate::game::items::Tables;
+
+    fn slot(container: u8, slot: u8, stack_id: i32) -> Slot {
+        Slot { container, dyn_id: None, slot, stack_id }
+    }
+
+    /// 製図台: 名前の欄つきの要求（CraftRecipeOptional）で写す・名前だけ付ける。金床と取り違えて断らないこと
+    #[test]
+    fn cartography_optional() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let map = t.by_name("minecraft:filled_map").expect("地図").id;
+        let empty = t.by_name("minecraft:empty_map").expect("白紙").id;
+        let clone = *t.recipes.iter().find(|(_, r)| r.id == "cartography_clone").expect("写すレシピ").0;
+        let tag = || Some(crate::proto::nbt::Compound::new().with("map_uuid", Value::Long(7)).with("map_name_index", Value::Int(7)));
+        for (rid, with_add, want) in [(clone, true, 2u8), (0, false, 1u8), (clone, false, 1u8)] {
+            let mut inv = PlayerInventory::default();
+            let a = inv.set(Inv::Ui, ui_slot::CARTOGRAPHY_INPUT, Some(Stack { id: map, meta: 0, count: 1, block_rid: 0, nbt: tag(), stack_id: 0 }));
+            let b = if with_add { inv.set(Inv::Ui, ui_slot::CARTOGRAPHY_ADDITIONAL, Some(Stack { id: empty, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 })) } else { 0 };
+            let mut st = StationCtx { kind: station::CARTOGRAPHY, ..Default::default() };
+            let mut acts = vec![Action::CraftOptional { recipe: rid, filter: 0 }, Action::Consume { count: 1, src: slot(cid::CARTOGRAPHY_INPUT, 12, a) }];
+            if with_add {
+                acts.push(Action::Consume { count: 1, src: slot(cid::CARTOGRAPHY_ADDITIONAL, 13, b) });
+            }
+            acts.push(Action::Take { count: want, src: slot(cid::CREATED_OUTPUT, 50, -3), dst: slot(cid::CURSOR, 0, 0) });
+            let req = Request { id: -3, actions: acts, filters: vec!["なまえ".into()] };
+            let _ = inv.handle_at(&[req], &t, false, &mut st, None);
+            assert!(!inv.rejected, "断られた（{rid} {with_add}）");
+            let got = inv.get(Inv::Ui, 0).cloned().expect("カーソルに地図");
+            assert_eq!((t.name(got.id), got.count), ("minecraft:filled_map", want));
+            assert_eq!(uuid_of_test(&got), Some(7));
+            assert_eq!(crate::game::enchant::custom_name(&got).as_deref(), Some("なまえ"));
+            assert!(inv.get(Inv::Ui, ui_slot::CARTOGRAPHY_INPUT).is_none());
+        }
+    }
+
+    /// 村人の取引: Consume ありは通る・Consume が無くても材料の場所の物で通る・足りなければ断って回数を数えない（12/14）
+    #[test]
+    fn villager_trade() {
+        use crate::game::mobs::trade::{OpenTrade, Offer, NET_ID_BASE};
+        let t = Tables::load(&crate::data::vanilla_items());
+        let wheat = t.by_name("minecraft:wheat").expect("小麦").id;
+        let emerald = t.by_name("minecraft:emerald").expect("エメラルド").id;
+        let st_ = |id, count| Stack { id, meta: 0, count, block_rid: 0, nbt: None, stack_id: 0 };
+        let offer = Offer { a: st_(wheat, 20), b: None, sell: st_(emerald, 1), uses: 0, max_uses: 16, tier: 0, trader_exp: 2, reward_exp: true, demand: 0, mult: 0.05 };
+        let tr = OpenTrade { villager: 1, window: 2, offers: vec![(0, offer)], exp: 0 };
+        for (put, consume, ok) in [(20u8, true, true), (20, false, true), (19, false, false), (19, true, false)] {
+            let mut inv = PlayerInventory::default();
+            let a = inv.set(Inv::Ui, 4, Some(st_(wheat, put)));
+            let mut acts = vec![Action::CraftRecipe { recipe: NET_ID_BASE, times: 1 }];
+            if consume {
+                acts.push(Action::Consume { count: put, src: slot(47, 4, a) });
+            }
+            acts.push(Action::Take { count: 1, src: slot(cid::CREATED_OUTPUT, 50, -7), dst: slot(cid::HOTBAR, 8, 0) });
+            let req = Request { id: -7, actions: acts, filters: vec![] };
+            let (_, _, traded) = inv.handle_at(&[req], &t, false, &mut StationCtx::default(), Some(&tr));
+            assert_eq!(!inv.rejected, ok, "{put} {consume}");
+            assert_eq!(traded.len(), ok as usize);
+            if ok {
+                assert_eq!(inv.get(Inv::Main, 8).map(|x| (x.id, x.count)), Some((emerald, 1)));
+                assert!(inv.get(Inv::Ui, 4).is_none_or(|x| x.count == 0));
+            } else {
+                assert_eq!(inv.get(Inv::Ui, 4).map(|x| x.count), Some(put));
+                assert!(inv.get(Inv::Main, 8).is_none());
+            }
+        }
+    }
+
+    fn uuid_of_test(s: &Stack) -> Option<i64> {
+        crate::game::maps::uuid_of(s)
     }
 }

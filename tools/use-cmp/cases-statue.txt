@@ -1,0 +1,46 @@
+# 銅のゴーレムの像・銅のチェストに斧・ハニカム・素手（12/14）
+statue_plain_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 copper_golem_statue ; iron_axe ; 0 ; 1
+statue_plain_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 copper_golem_statue ; honeycomb ; 0 ; 1
+statue_plain_hand ; setblock {x} 120 0 glass | setblock {x} 120 0 copper_golem_statue ; - ; 0 ; 1
+statue_exposed_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 exposed_copper_golem_statue ; iron_axe ; 0 ; 1
+statue_exposed_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 exposed_copper_golem_statue ; honeycomb ; 0 ; 1
+statue_exposed_hand ; setblock {x} 120 0 glass | setblock {x} 120 0 exposed_copper_golem_statue ; - ; 0 ; 1
+statue_weathered_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 weathered_copper_golem_statue ; iron_axe ; 0 ; 1
+statue_weathered_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 weathered_copper_golem_statue ; honeycomb ; 0 ; 1
+statue_weathered_hand ; setblock {x} 120 0 glass | setblock {x} 120 0 weathered_copper_golem_statue ; - ; 0 ; 1
+statue_oxidized_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 oxidized_copper_golem_statue ; iron_axe ; 0 ; 1
+statue_oxidized_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 oxidized_copper_golem_statue ; honeycomb ; 0 ; 1
+statue_oxidized_hand ; setblock {x} 120 0 glass | setblock {x} 120 0 oxidized_copper_golem_statue ; - ; 0 ; 1
+statue_waxed_plain_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_copper_golem_statue ; iron_axe ; 0 ; 1
+statue_waxed_plain_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_copper_golem_statue ; honeycomb ; 0 ; 1
+statue_waxed_plain_hand ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_copper_golem_statue ; - ; 0 ; 1
+statue_waxed_exposed_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_exposed_copper_golem_statue ; iron_axe ; 0 ; 1
+statue_waxed_exposed_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_exposed_copper_golem_statue ; honeycomb ; 0 ; 1
+statue_waxed_exposed_hand ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_exposed_copper_golem_statue ; - ; 0 ; 1
+statue_waxed_weathered_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_weathered_copper_golem_statue ; iron_axe ; 0 ; 1
+statue_waxed_weathered_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_weathered_copper_golem_statue ; honeycomb ; 0 ; 1
+statue_waxed_weathered_hand ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_weathered_copper_golem_statue ; - ; 0 ; 1
+statue_waxed_oxidized_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_oxidized_copper_golem_statue ; iron_axe ; 0 ; 1
+statue_waxed_oxidized_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_oxidized_copper_golem_statue ; honeycomb ; 0 ; 1
+statue_waxed_oxidized_hand ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_oxidized_copper_golem_statue ; - ; 0 ; 1
+statue_ox_axe_seq1 ; setblock {x} 120 0 glass | setblock {x} 120 0 oxidized_copper_golem_statue ; iron_axe ; 0 ; 1
+statue_ox_axe_seq2 ; = ; iron_axe ; 0 ; 1
+statue_ox_axe_seq3 ; = ; iron_axe ; 0 ; 1
+statue_ox_axe_seq4 ; = ; iron_axe ; 0 ; 1
+statue_ox_axe_seq5 ; = ; iron_axe ; 0 ; 1
+chest_plain_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 copper_chest ; iron_axe ; 0 ; 1
+chest_plain_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 copper_chest ; honeycomb ; 0 ; 1
+chest_exposed_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 exposed_copper_chest ; iron_axe ; 0 ; 1
+chest_exposed_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 exposed_copper_chest ; honeycomb ; 0 ; 1
+chest_weathered_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 weathered_copper_chest ; iron_axe ; 0 ; 1
+chest_weathered_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 weathered_copper_chest ; honeycomb ; 0 ; 1
+chest_oxidized_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 oxidized_copper_chest ; iron_axe ; 0 ; 1
+chest_oxidized_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 oxidized_copper_chest ; honeycomb ; 0 ; 1
+chest_waxed_plain_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_copper_chest ; iron_axe ; 0 ; 1
+chest_waxed_plain_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_copper_chest ; honeycomb ; 0 ; 1
+chest_waxed_exposed_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_exposed_copper_chest ; iron_axe ; 0 ; 1
+chest_waxed_exposed_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_exposed_copper_chest ; honeycomb ; 0 ; 1
+chest_waxed_weathered_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_weathered_copper_chest ; iron_axe ; 0 ; 1
+chest_waxed_weathered_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_weathered_copper_chest ; honeycomb ; 0 ; 1
+chest_waxed_oxidized_iron_axe ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_oxidized_copper_chest ; iron_axe ; 0 ; 1
+chest_waxed_oxidized_honeycomb ; setblock {x} 120 0 glass | setblock {x} 120 0 waxed_oxidized_copper_chest ; honeycomb ; 0 ; 1

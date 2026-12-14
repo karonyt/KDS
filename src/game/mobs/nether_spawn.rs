@@ -128,7 +128,7 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
             }
             if terrain.passable(shared, [x, y, z]) && terrain.passable(shared, [x, y + 1, z]) {
                 let below = [x, y - 1, z];
-                if terrain.standable(shared, below) {
+                if terrain.standable(shared, below) && super::spawn::floor_ok(terrain, shared, below) {
                     floor = Some(Floor::Solid);
                     break;
                 }
@@ -234,7 +234,7 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
                 let q = [hx, y + dy, hz];
                 let ok = match floor {
                     Floor::Lava => terrain.passable(shared, q) && matches!(terrain.kind(shared, [q[0], q[1] - 1, q[2]]), Some(crate::game::survival::Kind::Lava)),
-                    Floor::Solid => path::walkable(terrain, shared, q, (d.height.ceil() as i32).clamp(1, 3), true),
+                    Floor::Solid => path::walkable(terrain, shared, q, (d.height.ceil() as i32).clamp(1, 3), true) && super::spawn::floor_ok(terrain, shared, [q[0], q[1] - 1, q[2]]),
                 };
                 if ok {
                     spot = Some(q);
@@ -305,7 +305,7 @@ pub fn end_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             if y < 1 {
                 break;
             }
-            if path::walkable(terrain, shared, [x, y, z], 3, true) {
+            if path::walkable(terrain, shared, [x, y, z], 3, true) && super::spawn::floor_ok(terrain, shared, [x, y - 1, z]) {
                 found = true;
                 break;
             }
@@ -325,7 +325,7 @@ pub fn end_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
         for i in 0..4 {
             let (hx, hz) = if i == 0 { (x, z) } else { (x + rng.range(-3, 3), z + rng.range(-3, 3)) };
             let terrain = &mut m.terrain_x[1];
-            let Some(hy) = [0, 1, -1, 2, -2].into_iter().map(|dy| y + dy).find(|&yy| path::walkable(terrain, shared, [hx, yy, hz], 3, true)) else { continue };
+            let Some(hy) = [0, 1, -1, 2, -2].into_iter().map(|dy| y + dy).find(|&yy| path::walkable(terrain, shared, [hx, yy, hz], 3, true) && super::spawn::floor_ok(terrain, shared, [hx, yy - 1, hz])) else { continue };
             if crate::script::kevents_dmg::spawn_before(def, [hx as f32 + 0.5, hy as f32, hz as f32 + 0.5], crate::game::dim::current(), "Natural") {
                 continue;
             }

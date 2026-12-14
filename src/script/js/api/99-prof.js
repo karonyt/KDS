@@ -1,7 +1,10 @@
 // ScriptAPI の JS 側の一部（99-prof.js）。KARO_SCRIPT_PROF=1 のときだけ、N.*（Rust の関数）の呼ばれた回数と時間、
 // イベントごとの JS の時間を数え、1200 tick ごとに「script-prof:」で多い順に書く。ふだんは何もしない（包まない）。
     if (N.w1_prof()) {
-        const now = N.w1_us;
+        // 時計は QuickJS の performance.now()（組み込みの C 関数。ms・µs まで）を µs にして使う。前は N.w1_us（Rust の関数）で、
+        // N を 1 回呼ぶたびに Rust をもう 2 回呼んでいた（20 人の試験で本体スレッドの 0.6%。本番の Earth も PROF を付けている）
+        const PERF = g.performance;
+        const now = PERF && typeof PERF.now === "function" ? () => PERF.now() * 1000 : N.w1_us;
         const P = new Map(), E = new Map();
         const stat = (m, k) => { let s = m.get(k); if (!s) m.set(k, (s = { n: 0, t: 0 })); return s; };
         for (const k of Object.keys(N)) {

@@ -303,8 +303,11 @@ pub fn upgrade(name: &str, states: &Compound, version: i32) -> Option<(String, C
             name = n.clone();
             changed = true;
         } else if let Some(f) = s.flattened.get(&old) {
+            // 名前が同じに戻る値（quartz_block の chisel_type=default → quartz_block）でも、状態を 1 つ消したので変わった
+            // （前は変わっていない扱いで読み替えが捨てられ、1.20.80 のロビーの石英ブロックが表に無いまま残っていた。12/14）
+            let before = props.0.len();
             let n = flat(f, &old, &mut props);
-            changed |= n != old;
+            changed |= n != old || props.0.len() != before;
             name = n;
         }
         if let Some(add) = s.added.get(&old) {
@@ -400,6 +403,15 @@ mod tests {
         assert_eq!((*k, v.as_str()), ("color", Some("red")));
         assert_eq!(to.get("\"blue\"").map(String::as_str), Some("minecraft:blue_wool"));
         assert!(aliases("minecraft:brick_slab").iter().any(|(k, a)| *k == "top_slot_bit" && matches!(a, Alias::Mirror(r, _) if r == "minecraft:vertical_half")));
+    }
+    /// 平らにして同じ名前に戻る値（quartz_block chisel_type=default）も読み替える（12/14 ロビー (-48,114,97)）
+    #[test]
+    fn flatten_to_same_name() {
+        let st = Compound::new().with("chisel_type", Value::String("default".into())).with("pillar_axis", Value::String("y".into()));
+        let (n, p) = upgrade("minecraft:quartz_block", &st, 18108419).unwrap();
+        assert_eq!(n, "minecraft:quartz_block");
+        assert!(p.get("chisel_type").is_none());
+        assert_eq!(p.get("pillar_axis"), Some(&Value::String("y".into())));
     }
     #[test]
     fn new_version_untouched() {

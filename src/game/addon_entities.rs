@@ -380,7 +380,8 @@ pub fn parse_comps(c: &J, props: crate::game::bp::filter::PropLookup) -> Comps {
                 o.piston_pushable = Some(v["is_pushable_by_piston"].as_bool().unwrap_or(true));
             }
             "pushable_by_entity" => o.pushable_by_entity = Some(true),
-            "knockback_resistance" => o.kb_resist = fl(&v["value"]),
+            // 数だけの形（"knockback_resistance": 10000）も BDS は受け付ける。1 を超える値は 1（まったく飛ばない）
+            "knockback_resistance" => o.kb_resist = fl(&v["value"]).or_else(|| fl(&v)).map(|r| r.clamp(0.0, 1.0)),
             "fire_immune" => o.fire_immune = Some(v.as_bool().unwrap_or(true)),
             // 半径の既定は 2・2〜6（BDS の文書）
             "tick_world" => o.tick_world = Some(v["radius"].as_i64().unwrap_or(2).clamp(2, 6) as i32),

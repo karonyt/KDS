@@ -29,7 +29,7 @@ pub fn attack(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, attacker
         return;
     }
     let (a, t) = (&sessions[&attacker], &sessions[&tid]);
-    if a.dead || t.dead || a.game_mode == 6 || a.permission == Permission::Visitor || !shared.body.gamerules.bool("pvp") {
+    if a.dead || t.dead || a.game_mode == 6 || a.permission == Permission::Visitor || a.ability_denied(crate::proto::packets::ability::ATTACK_PLAYERS) || !shared.body.gamerules.bool("pvp") {
         return;
     }
     let reach = if a.game_mode == 1 { 8.0 } else { 6.0 };

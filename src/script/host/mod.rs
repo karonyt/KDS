@@ -117,7 +117,22 @@ pub(super) fn states_json(c: &Compound) -> serde_json::Value {
 }
 
 /// server-admin の variables.json・secrets.json（config/<uuid>/ を先に、無ければ config/default/）
-pub(super) fn read_vars(pack: usize, secret: bool) -> serde_json::Map<String, serde_json::Value> {
+/// 前は呼ぶたびにファイルを 2 つ読んで JSON を読んでいた（Earth の MakeCountry は 1 tick に 7 回・1 回 10 µs）。
+/// 読んだものを 1 秒だけ使い回す（BDS は起動時に 1 回だけ読む。KDS はファイルを書き換えたら 1 秒で見える）
+pub(super) fn read_vars(pack: usize, secret: bool) -> std::rc::Rc<serde_json::Map<String, serde_json::Value>> {
+    thread_local! {
+        static VARS: std::cell::RefCell<std::collections::HashMap<(usize, bool), (std::time::Instant, std::rc::Rc<serde_json::Map<String, serde_json::Value>>)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let now = std::time::Instant::now();
+    if let Some(m) = VARS.with(|v| v.borrow().get(&(pack, secret)).filter(|(t, _)| now.duration_since(*t) < std::time::Duration::from_secs(1)).map(|(_, m)| m.clone())) {
+        return m;
+    }
+    let m = std::rc::Rc::new(read_vars_disk(pack, secret));
+    VARS.with(|v| v.borrow_mut().insert((pack, secret), (now, m.clone())));
+    m
+}
+
+fn read_vars_disk(pack: usize, secret: bool) -> serde_json::Map<String, serde_json::Value> {
     let (root, uuid) = st(|s| (s.root.clone(), s.pack_uuids.get(pack).cloned().unwrap_or_default())).unwrap_or_default();
     let file = if secret { "secrets.json" } else { "variables.json" };
     let mut out = serde_json::Map::new();
@@ -151,6 +166,7 @@ pub(crate) mod feature1;
 pub(crate) mod jigsaw1;
 pub mod sim1;
 mod dims;
+mod fast;
 
 /// パックの情報（register に渡す）
 pub(super) struct Pk {
@@ -182,6 +198,7 @@ const PARTS: &[(&str, Reg)] = &[
     ("jigsaw1", jigsaw1::register),
     ("sim1", sim1::register),
     ("dims", dims::register),
+    ("fast", fast::register),
 ];
 
 pub fn natives<'js>(ctx: &Ctx<'js>, pi: usize) -> Result<Object<'js>> {

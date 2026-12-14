@@ -21,7 +21,18 @@
                 const h = o.dimension.heightRange ?? { min: -64, max: 320 };
                 const area = { boundingBox: { max: { z: b.z, y: h.max, x: b.x }, min: { z: a.z, y: h.min, x: a.x } }, chunkCount: chunks, isFullyLoaded: false, identifier: id, dimension: o.dimension };
                 areas.set(id, area);
-                return new Promise((res) => system.runTimeout(() => { area.isFullyLoaded = true; res(); }, 1));
+                // 12/14: 前は 1 tick 後に必ず解いていた。エンティティの記録は 1 秒に 1 回しか読まないので、
+                // 解いた直後の getEntities が保存済みのもの（ダンジョンの帰還ゲート）を見つけられず 2 体目を出していた。
+                // 箱の中のチャンクを読み終えるまで待つ（最長 30 秒で解く。消されたら待たない）
+                return new Promise((res) => {
+                    let n = 0;
+                    const step = () => {
+                        n++;
+                        if (areas.get(id) !== area || n >= 600 || N.taloaded(o.dimension._i, a.x, a.z, b.x, b.z)) { area.isFullyLoaded = true; res(); return; }
+                        system.runTimeout(step, 1);
+                    };
+                    system.runTimeout(step, 1);
+                });
             }
             getAllTickingAreas() { return [...areas.values()]; }
             getTickingArea(id) { return areas.get(typeof id === "string" ? id : id?.identifier); }

@@ -508,11 +508,13 @@
 
     // ================= ブロックに乗る（Entity.*PassengerOfBlock） =================
     // d.ts: startPassengerOfBlock(blockPosition, offset, rotation, rotationLimit, emote)（emote は PassengerOfBlockEmoteType: Laying・Riding・Standing）。
-    // 乗っている印と、渡された値だけ持つ（KDS には「ブロックの座席」の保持が無いので、動かないように固定も姿勢の変更もしない。未確認: BDS は座席に固定して姿勢を変える）。
+    // プレイヤーはゲーム側（N.seatStart/seatStop/seatIs）で座らせる。プレイヤーでない物は印と値だけ持つ。
     // エンティティが無くなる・ブロックが空気になると降りた扱い。無効なエンティティは InvalidEntityError（_need）
     const onBlock = new Map(); // エンティティの id → { dim, x, y, z, offset, rotation, rotationLimit, emote }
     get89(Entity, "isPassengerOfBlock", function () {
         this._need("isPassengerOfBlock", true);
+        // プレイヤーはゲーム側の印（ブロックが変わる・テレポートで降りたのも分かる）
+        if (typeof N.seatIs === "function") { const k = N.seatIs(String(this._id)); if (k >= 0) return k === 1; }
         const r = onBlock.get(String(this._id));
         if (!r) return false;
         let ok = false;
@@ -526,6 +528,13 @@
         if (typeof rotationLimit !== "number") throw conv89(3, "rotationLimit", "number");
         if (!["Laying", "Riding", "Standing"].includes(emote)) throw conv89(4, "emote", "PassengerOfBlockEmoteType");
         this._need("startPassengerOfBlock");
+        // プレイヤー: ゲーム側で座らせる（SetPassengerOfBlock を配る・座席に留める。src/game/block_seat.rs）
+        const em = { Standing: 0, Riding: 1, Laying: 2 }[emote]; // BDS 1.26.70.3 の番号
+        if (typeof N.seatStart === "function" && N.seatStart(String(this._id), [this.dimension._i, blockPosition.x, blockPosition.y, blockPosition.z, offset.x, offset.y, offset.z, rotation, rotationLimit, em])) return;
         onBlock.set(String(this._id), { dim: this.dimension._i, x: Math.floor(blockPosition.x), y: Math.floor(blockPosition.y), z: Math.floor(blockPosition.z), offset: { ...offset }, rotation, rotationLimit, emote });
     });
-    meth89(Entity, "stopPassengerOfBlock", function () { this._need("stopPassengerOfBlock"); onBlock.delete(String(this._id)); });
+    meth89(Entity, "stopPassengerOfBlock", function () {
+        this._need("stopPassengerOfBlock");
+        if (typeof N.seatStop === "function") N.seatStop(String(this._id));
+        onBlock.delete(String(this._id));
+    });

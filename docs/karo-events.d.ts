@@ -199,7 +199,11 @@ export interface HopperItemMoveEvent {
 }
 export interface HopperItemMoveBeforeEvent extends HopperItemMoveEvent, KaroCancelable {}
 /** regionIds を付けると Rust がその範囲の中のホッパーだけ見る（付けない購読が 1 つでもあると全部のホッパー） */
-export interface HopperItemMoveOptions { regionIds?: string[] }
+export interface HopperItemMoveOptions {
+    regionIds?: string[];
+    /** 行き先（to）がこの種類のブロックの動きだけ（`*` は何文字でも。例 `mc:furniture_*_refrigerator`）。to がブロックでない動き（前へ落とす・トロッコ）は来ない */
+    toBlockTypes?: string[];
+}
 // ==== B ここまで ====
 
 // ==== C: 傷・飛び道具・ワープ・湧き・チャンク（kev-dmg） ここから ====
@@ -450,6 +454,24 @@ export interface KaroNearby {
     getIds(): string[];
 }
 
+/** karo.abilities の印。false が外す（書かない・true は外さない） */
+export interface KaroAbilityFlags {
+    build?: boolean;
+    mine?: boolean;
+    doors?: boolean;
+    containers?: boolean;
+    attackPlayers?: boolean;
+    attackMobs?: boolean;
+}
+
+/** 能力の印（UpdateAbilities）を外す。ゲームモード・op の値から外すだけで、reset で元に戻る。入り直すと外れる（全部 true） */
+export interface KaroAbilities {
+    /** 外す印を入れ替える（前の set は残らない）。変えて送ったら true */
+    set(player: Player, flags: KaroAbilityFlags): boolean;
+    reset(player: Player): boolean;
+    get(player: Player): Required<KaroAbilityFlags> | undefined;
+}
+
 export interface Karo {
     readonly isKaro: true;
     readonly version: number;
@@ -457,6 +479,7 @@ export interface Karo {
     readonly beforeEvents: KaroBeforeEvents;
     readonly regions: KaroRegions;
     readonly nearby: KaroNearby;
+    readonly abilities: KaroAbilities;
     // ==== F: 地図（jfx） ここから ====
     readonly maps: KaroMaps;
     // ==== F ここまで ====

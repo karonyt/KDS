@@ -14,6 +14,56 @@ use super::physics::Terrain;
 use crate::game::session::Shared;
 use serde_json::Value;
 
+/// 湧く床か（足元の下のブロック。自然に湧くときだけ。歩く道探しの path::walkable は変えない）。
+/// BDS 1.26.70.3 で暗い部屋（中 7×7×3）の床だけを変えて 10 分ずつ数えた（12/14。gtj2 の bot・tools なし）:
+/// 湧いた: 石・上付きハーフ・氷・氷塊・青氷・雪のブロック・雪（1 段。石の上）・ソウルサンド・ソウルソイル・耕地・泥・スライム・
+///   ハチミツブロック・オブザーバー・レッドストーンブロック・作業台・黒曜石。
+/// 湧かない: カーペット（コケも）・下付きハーフ・階段（逆さも）・ガラス（色付き・遮光・板ガラス）・葉（5 種）・バリア・岩盤・土の道・
+///   ホッパー・チェスト・足場・柵・塀・マングローブの根・銅の格子・エンチャントテーブル・トラップドア（下付き）。
+/// 光を通すか（diffuse）でも箱の高さでも分けられない（遮光ガラス・岩盤は不透明でも湧かない、スライムは透けても湧く、
+/// 耕地・泥は低くても湧くが土の道は湧かない）ので、
+/// 「上の面が固い」＋湧かない名前の表にする。カーペットは足のマスに箱があるので、もともと path::walkable で外れる
+pub fn floor_ok(t: &mut Terrain, sh: &Shared, below: [i32; 3]) -> bool {
+    let h = t.block(sh, below);
+    !no_floor(sh).contains(&h)
+}
+
+/// 湧かない床のブロック（状態ごとの番号）。上の面が固くないもの（下付きハーフ・葉・ハチミツ・チェストなど）と、湧かない名前（no_floor_name）
+fn no_floor(sh: &Shared) -> &'static std::collections::HashSet<u32> {
+    static S: std::sync::OnceLock<std::collections::HashSet<u32>> = std::sync::OnceLock::new();
+    S.get_or_init(|| no_floor_set(&sh.blocks, &sh.tables))
+}
+
+fn no_floor_set(blocks: &crate::data::Blocks, tables: &crate::game::items::Tables) -> std::collections::HashSet<u32> {
+    blocks
+        .states
+        .iter()
+        .filter(|st| {
+            let n = st.name.strip_prefix("minecraft:").unwrap_or(&st.name);
+            // 表に無いブロック（アドオンの独自ブロック）は今までどおり湧ける
+            let solid_top = tables.blocks.get(&st.network_hash).is_none_or(|b| b.solid[1]);
+            (st.name.starts_with("minecraft:") && !solid_top && !floor_anyway(n)) || no_floor_name(n)
+        })
+        .map(|st| st.network_hash)
+        .collect()
+}
+
+/// 上の面が固くない（表の solid）のに湧く床（BDS 1.26.70.3 で湧いた: ハチミツブロック）
+fn floor_anyway(n: &str) -> bool {
+    n == "honey_block"
+}
+
+/// 上の面が固くても湧かない床（短い名前。BDS 1.26.70.3 で試した物と、その仲間）
+pub fn no_floor_name(n: &str) -> bool {
+    n.contains("glass") // ガラス・色付き・遮光・板ガラス
+        || n.ends_with("leaves")
+        || n.ends_with("_stairs")
+        || n.contains("fence") // 柵・柵のゲート
+        || n.ends_with("_wall") // 塀
+        || n.contains("copper_grate") // 銅の格子（錆び・蝋引きも）
+        || matches!(n, "barrier" | "bedrock" | "grass_path" | "dirt_path" | "hopper" | "scaffolding" | "mangrove_roots")
+}
+
 /// biome_filter（has_biome_tag の木。all_of / any_of / none_of）
 #[derive(Clone, Debug)]
 pub enum BiomeFilter {
@@ -553,3 +603,38 @@ mod tests {
         assert_eq!(biome_in_data3d(&d, [0, -31, 0]), Some(21));
     }
 }
+
+#[cfg(test)]
+mod floor_tests {
+    /// 湧く床・湧かない床（BDS 1.26.70.3 で 12/14 に数えた結果）
+    #[test]
+    fn spawn_floors_like_bds() {
+        let blocks = crate::data::Blocks::load();
+        let tables = crate::game::items::Tables::load(&crate::data::vanilla_items());
+        let set = super::no_floor_set(&blocks, &tables);
+        // その名前の状態のうち、湧かない床になっている数と全部の数
+        let count = |n: &str| {
+            let all: Vec<u32> = blocks.states.iter().filter(|s| s.name == format!("minecraft:{n}")).map(|s| s.network_hash).collect();
+            assert!(!all.is_empty(), "{n} が無い");
+            (all.iter().filter(|h| set.contains(h)).count(), all.len())
+        };
+        for n in [
+            "stone", "ice", "packed_ice", "blue_ice", "snow", "soul_sand", "soul_soil", "farmland", "mud", "slime", "honey_block", "observer", "redstone_block", "crafting_table", "obsidian",
+            "grass_block", "dirt", "deepslate", "netherrack",
+        ] {
+            assert_eq!(count(n).0, 0, "{n} は湧く床");
+        }
+        for n in [
+            "white_carpet", "moss_carpet", "glass", "white_stained_glass", "tinted_glass", "glass_pane", "red_stained_glass_pane", "oak_leaves", "birch_leaves", "azalea_leaves",
+            "cherry_leaves", "mangrove_leaves", "oak_stairs", "stone_stairs", "barrier", "bedrock", "grass_path", "hopper", "chest", "scaffolding", "oak_fence",
+            "cobblestone_wall", "mangrove_roots", "copper_grate", "enchanting_table",
+        ] {
+            let (no, all) = count(n);
+            assert_eq!(no, all, "{n} は湧かない床（{no}/{all}）");
+        }
+        // ハーフは上付きだけ湧く
+        let (no, all) = count("smooth_stone_slab");
+        assert!(no > 0 && no < all, "ハーフ {no}/{all}");
+    }
+}
+

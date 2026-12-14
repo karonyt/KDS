@@ -194,8 +194,16 @@ impl Orbs {
                     }
                 }
             }
-            // 動く（落ちている物と同じ）
-            o.vel[1] -= 0.04;
+            // 動く（落ちている物と同じ。水の中なら流れに押されて浮く＝src/game/fluid_push.rs。オーブの BDS での測りはまだ）
+            let wet = world.and_then(|w| {
+                let mut get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                super::fluid_push::touching(shared, &mut get, o.pos, 0.125, o.pos[1], 0.25)
+                    .then(|| super::fluid_push::push(shared, &mut get, o.pos, 0.125, o.pos[1], 0.25))
+            });
+            match wet {
+                Some((depth, f)) if depth > 0.0 => super::fluid_push::item_in_water(&mut o.vel, depth, f),
+                _ => o.vel[1] -= 0.04,
+            }
             let mut np = [o.pos[0] + o.vel[0], o.pos[1] + o.vel[1], o.pos[2] + o.vel[2]];
             o.on_ground = false;
             if let Some(w) = world {
@@ -243,6 +251,8 @@ impl Orbs {
                             s.add_experience(left);
                         }
                         s.body.xp_picked();
+                        // 拾った音（LevelEvent 1051・オーブの所・data 0。BDS 1.26.70.3 で撮った: 消す前に送る。前は送らず無音だった 12/14 実機）
+                        out.broadcast_later(pk::level_event(1051, o.pos, 0));
                         gone.push(o.rid);
                     }
                 }

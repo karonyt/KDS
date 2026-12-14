@@ -390,7 +390,7 @@ fn flag(w: &W, rid: u64, code: u32) -> f64 {
             43 => m.move_speed.map_or(-1.0, |v| v as f64),
             27 => m.variant as f64,
             28 => m.mark as f64,
-            29 => b(m.rider.is_some() || m.passenger.is_some()),
+            29 => b(m.rider.is_some()),
             32 => b(m.sheared),
             33 => b(m.saddled),
             34 => b(m.chested),
@@ -709,9 +709,9 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                     }
                     "riders" => {
                         let Some(m) = w.ents.mobs.list.get(&r) else { return "[]".into() };
-                        let ids: Vec<String> = [m.rider.map(|x| x.0), m.passenger.map(|x| x.0)]
-                            .into_iter()
-                            .flatten()
+                        let ids: Vec<String> = m
+                            .people()
+                            .map(|x| x.0)
                             .filter_map(|c| w.sessions.get(&c).and_then(|s| st(|x| x.id_of.get(&s.runtime_id).cloned()).flatten()))
                             .collect();
                         serde_json::to_string(&ids).unwrap_or_default()

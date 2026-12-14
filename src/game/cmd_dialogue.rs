@@ -134,7 +134,19 @@ pub fn command(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             let Some(Ent::Mob(npc)) = npcs.first().copied() else { return o.err("commands.dialogue.noNpcComponent", vec![]) };
             let Some(ps) = player_targets(w, ctx, a, o, false) else { return };
             let tag = a.next().or_else(|| NPC_SCENE.lock().unwrap().as_ref().and_then(|m| m.get(&npc).cloned()));
-            let Some(tag) = tag.filter(|t| scene(t).is_some()) else { return o.err("commands.dialogue.invalidScene", vec![]) };
+            // 場面なし: その NPC 自身の画面（BDS 1.26.70.3: NpcDialogue open・空の文字、commands.dialogue.success [人の名前]）
+            let Some(tag) = tag else {
+                if w.type_id(Ent::Mob(npc)) != super::mobs::npc::ID {
+                    return o.err("commands.dialogue.invalidScene", vec![]);
+                }
+                for p in ps {
+                    w.send(p, super::mobs::npc::dialogue_pk(npc as i64, 0));
+                    let n = w.name(Ent::Player(p));
+                    o.ok("commands.dialogue.success", sv![n]);
+                }
+                return;
+            };
+            let Some(tag) = Some(tag).filter(|t| scene(t).is_some()) else { return o.err("commands.dialogue.invalidScene", vec![]) };
             for p in ps {
                 open_for(w, npc, p, &tag);
             }
@@ -181,8 +193,8 @@ pub fn open_packets(npc: u64, player_rt: u64, tag: &str) -> Option<[Vec<u8>; 2]>
     Some(packets(npc, tag, s))
 }
 
-/// NpcRequest（session.rs から）。返り値は閉じるパケット（ボタンを押したあと）
-pub fn on_request(player_rt: u64, player_name: &str, npc: u64, req: u8, action: u8, scene_name: &str) -> Option<Vec<u8>> {
+/// NpcRequest（npc.rs から）。場面が無ければ None（NPC 自身のボタンへ）。Some(Some) は閉じるパケット（ボタンを押したあと）
+pub fn on_request(player_rt: u64, player_name: &str, npc: u64, req: u8, action: u8, scene_name: &str) -> Option<Option<Vec<u8>>> {
     // 開いている画面の NPC・場面。開いていなくても、その NPC の今の場面と合えば通す
     // （BDS は画面を開いていない人の NpcRequest でも、/dialogue change で決めた場面のコマンドを流した）
     let open = OPEN.lock().unwrap().as_ref().and_then(|m| m.get(&player_rt).cloned()).filter(|o| o.0 == npc);
@@ -191,9 +203,9 @@ pub fn on_request(player_rt: u64, player_name: &str, npc: u64, req: u8, action: 
         None => scene_of(npc)?,
     };
     if !scene_name.is_empty() && scene_name != tag {
-        return None;
+        return Some(None);
     }
-    let s = scene(&tag)?;
+    let Some(s) = scene(&tag) else { return Some(None) };
     let who = if player_name.contains(' ') { format!("\"{player_name}\"") } else { player_name.to_string() };
     let run = |lines: &[String]| {
         for l in lines {
@@ -209,7 +221,7 @@ pub fn on_request(player_rt: u64, player_name: &str, npc: u64, req: u8, action: 
             if let Some(m) = OPEN.lock().unwrap().as_mut() {
                 m.remove(&player_rt);
             }
-            return Some(close_packet(npc));
+            return Some(Some(close_packet(npc)));
         }
         // ExecuteClosingCommands
         2 => {
@@ -222,7 +234,7 @@ pub fn on_request(player_rt: u64, player_name: &str, npc: u64, req: u8, action: 
         6 => run(&s.on_open),
         _ => {}
     }
-    None
+    Some(None)
 }
 
 #[cfg(test)]

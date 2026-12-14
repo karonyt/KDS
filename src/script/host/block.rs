@@ -301,6 +301,25 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
             .unwrap_or(false)
         })?,
     )?;
+    // 箱の中のチャンクのエンティティを読み終えたか（createTickingArea の Promise。BDS は読み込みが済んでから解く）
+    o.set(
+        "taloaded",
+        Function::new(ctx.clone(), |dim: f64, x0: f64, z0: f64, x1: f64, z1: f64| -> bool {
+            let d = dim as i32;
+            let (a, b) = (((x0.min(x1)).floor() as i32) >> 4, ((x0.max(x1)).floor() as i32) >> 4);
+            let (c, e) = (((z0.min(z1)).floor() as i32) >> 4, ((z0.max(z1)).floor() as i32) >> 4);
+            with_w(|w| {
+                let mut all = true;
+                for cx in a..=b {
+                    for cz in c..=e {
+                        all &= w.ents.mobs.chunk_entities_loaded(d, cx, cz);
+                    }
+                }
+                all
+            })
+            .unwrap_or(true)
+        })?,
+    )?;
     // rid → [名前, 状態, 固い, 空気, 液体, 水を含める(状態)]（JS が覚える）
     o.set(
         "perm",

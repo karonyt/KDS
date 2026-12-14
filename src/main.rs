@@ -351,7 +351,13 @@ fn main() -> std::io::Result<()> {
                     continue;
                 }
             };
-            let Some(w) = sh.world_in(dim) else { continue };
+            let Some(w) = sh.world_in(dim) else {
+                // 届けられない: 空の返事で session に知らせる（sent に残したままにしない）
+                if tx.send((id, Some((dim, x, z)), vec![])).is_err() {
+                    return;
+                }
+                continue;
+            };
             let pos = karo_server::world::bedrock::ChunkPos { x, z, dim };
             let sub_mode = karo_server::game::subchunk::enabled();
             let got = if sub_mode {
@@ -384,11 +390,14 @@ fn main() -> std::io::Result<()> {
                 *n >= 4
             };
             if matches!(got, Ok(None)) && !stuck && karo_server::worldgen::server::request_dim(&sh, dim, x, z, Box::new({
-                let again = again.clone();
+                let (again, lost) = (again.clone(), tx.clone());
                 move |made| {
-                    // 取りやめ（だれの近くでもなくなった）なら送り直さない。戻ってきたら session が頼み直す
+                    // 取りやめ（だれの近くでもなくなった）なら、空の返事で session に知らせる。まだ範囲にあれば頼み直す
+                    // （前は何もしなかったので、sent に残ったチャンクが範囲の外へ出るまで送られなかった）
                     if made {
                         let _ = again.send(Job::Chunk(id, dim, x, z));
+                    } else {
+                        let _ = lost.send((id, Some((dim, x, z)), vec![]));
                     }
                 }
             })) {
@@ -656,7 +665,7 @@ fn main() -> std::io::Result<()> {
                     // 入口を通した人の番号は、エンティティと別の範囲から（別の本体へ移っても番号がぶつからない: moving.rs）
                     // 入口が本体を 1 つしか持たないとき（ふつうの構成）は今までどおり
                     let rid = if karo_server::game::moving::multi() { karo_server::game::moving::PLAYER_BASE + id } else { shared.next_entity_id() };
-                    let mut s = Session::new(rid, karo_server::game::world_state::spawn_point(shared.spawn, &shared.ws, None));
+                    let mut s = Session::new(rid, karo_server::game::respawn::first_join(&shared));
                     karo_server::game::moving::bind(id, rid);
                     s.transport_key = net.client_key(id);
                     sessions.insert(id, s);
@@ -757,6 +766,7 @@ fn main() -> std::io::Result<()> {
             }
         }
         let work_start = Instant::now();
+        karo_server::script::begin_work(work_start);
         ps.packets_us += work_start.duration_since(busy_start).as_micros() as u64;
         let tick = (started.elapsed().as_millis() / 50) as u64;
         // 時刻を進める（20 tick = 1 秒）。ときどき全員へ合わせる
@@ -892,6 +902,7 @@ fn main() -> std::io::Result<()> {
         }
         lap.mark("保存");
         lap.report(tick, (tick - ticked).min(5));
+        lap.slow(tick, sessions.len(), ents.mobs.list.len());
         if perf_stats {
             lap.add_to_sums();
         }
@@ -952,6 +963,10 @@ fn main() -> std::io::Result<()> {
                 s.chunk_requests.clear();
                 continue;
             }
+            // 届かなかったチャンクを頼み直す（1 秒ごと。session.rs retry_lost_chunks）
+            if tick % 20 == 0 {
+                s.retry_lost_chunks();
+            }
             if s.chunk_requests.is_empty() || net.queued(id) > 1 << 20 {
                 continue;
             }
@@ -971,6 +986,12 @@ fn main() -> std::io::Result<()> {
             }
         }
         while let Ok((id, at, p)) = res_rx.try_recv() {
+            if p.is_empty() {
+                if let (Some((dim, x, z)), Some(s)) = (at, sessions.get_mut(&id)) {
+                    s.chunk_lost(dim, x, z);
+                }
+                continue;
+            }
             if sessions.get(&id).is_some_and(|s| at.is_none_or(|(dim, x, z)| s.wants_chunk_in(dim, x, z))) {
                 outbox.push(id, p);
                 if let (Some((dim, x, z)), Some(s)) = (at, sessions.get_mut(&id)) {
@@ -1025,6 +1046,14 @@ fn main() -> std::io::Result<()> {
         }
         encoder.drain(&mut net);
         net.flush();
+        if tick_advanced {
+            for (&id, s) in sessions.iter() {
+                karo_server::game::stall::watch(id, s, net.queued(id));
+            }
+            if tick % 200 == 0 {
+                karo_server::game::stall::retain(|id| sessions.contains_key(&id));
+            }
+        }
         let end = Instant::now();
         ps.send_us += end.duration_since(send_start).as_micros() as u64;
         ps.busy_us += end.duration_since(busy_start).as_micros() as u64;

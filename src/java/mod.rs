@@ -453,7 +453,7 @@ impl JavaServer {
         }
         let ids: Vec<ConnId> = self.players.keys().copied().collect();
         let mut roster = play::Roster::new(sessions);
-        ents::add_mob_riders(&mut roster.riders, ents);
+        ents::add_mob_riders(&mut roster.riders, ents, sessions);
         let mut sign_changed: Vec<[i32; 3]> = vec![];
         for id in ids {
             // メッセージ（統合版の Text・CommandOutput）だけ取り出し、残りは捨てる

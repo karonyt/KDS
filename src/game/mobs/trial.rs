@@ -22,8 +22,11 @@ struct Sp {
     next: u64,
     until: u64,
     ominous: bool,
-    eject: Vec<Stack>,
+    /// 人ごとに引いた物（1 回ぶんずつ）
+    eject: Vec<Vec<Stack>>,
     mob: Option<usize>,
+    /// 設定の名前（BDS の normal_config/ominous_config・KDS の生成の karo_config/karo_ominous_config）
+    cfg: (String, String),
 }
 
 #[derive(Default)]
@@ -60,8 +63,44 @@ fn mob_in(v: &nbt::Value) -> Option<usize> {
     }
 }
 
-/// c から r 以内の、サバイバル・アドベンチャーで生きている人
-fn near(sessions: &HashMap<ConnId, Session>, d: i32, c: [f32; 3], r: f32) -> Vec<ConnId> {
+/// スポナー p（中心 c）から to まで、視線を遮るブロックが無いか（Java/BDS の TrialSpawner.inLineOfSight: 中心から目/湧く所へ当たり判定で clip）。
+/// スポナー自身のマスと行き先のマスは見ない。0.25 刻み。
+fn sight(t: &mut super::physics::Terrain, sh: &Shared, p: P, c: [f32; 3], to: [f32; 3]) -> bool {
+    let d = [to[0] - c[0], to[1] - c[1], to[2] - c[2]];
+    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let n = ((l / 0.25).ceil() as i32).clamp(1, 160);
+    let end = [to[0].floor() as i32, to[1].floor() as i32, to[2].floor() as i32];
+    for i in 1..n {
+        let k = i as f32 / n as f32;
+        let q = [(c[0] + d[0] * k).floor() as i32, (c[1] + d[1] * k).floor() as i32, (c[2] + d[2] * k).floor() as i32];
+        if q == p || q == end {
+            continue;
+        }
+        if t.boxes(sh, q).iter().any(|x| x[4] - x[1] > 0.5 && x[3] - x[0] > 0.5) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 人を見つける（Java/BDS の PlayerDetector: 範囲 r 以内・サバイバル/アドベンチャーで生きている人・スポナーから目まで視線が通る人だけ）。
+/// 前は距離だけで、壁や床の向こう（となりの部屋・上下の階）の人でも起動していた（12/14 運営の報告）。
+fn near(t: &mut super::physics::Terrain, sh: &Shared, sessions: &HashMap<ConnId, Session>, d: i32, p: P, r: f32) -> Vec<ConnId> {
+    let c = center(p);
+    sessions
+        .iter()
+        .filter(|(_, s)| s.state == State::InGame && s.dim == d && !s.dead && matches!(s.game_mode, 0 | 2))
+        .filter(|(_, s)| {
+            let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
+            (0..3).map(|i| (f[i] - c[i]).powi(2)).sum::<f32>() <= r * r
+        })
+        .filter(|(_, s)| sight(t, sh, p, c, s.position))
+        .map(|(&id, _)| id)
+        .collect()
+}
+
+/// 保管庫の近くの人（4 以内。視線は見ない）
+fn near_vault(sessions: &HashMap<ConnId, Session>, d: i32, c: [f32; 3], r: f32) -> Vec<ConnId> {
     sessions
         .iter()
         .filter(|(_, s)| s.state == State::InGame && s.dim == d && !s.dead && matches!(s.game_mode, 0 | 2))
@@ -71,6 +110,41 @@ fn near(sessions: &HashMap<ConnId, Session>, d: i32, c: [f32; 3], r: f32) -> Vec
         })
         .map(|(&id, _)| id)
         .collect()
+}
+
+/// 設定（Java 26.3 の data/minecraft/trial_spawner/trial_chamber/*.json と同じ値。BDS は実行ファイルに持っている）:
+/// (出す数, 同時, 1 人ごとに足す数, 1 人ごとに足す同時, 出す間隔 tick)。書いていない所は Java の既定 6・2・2・1・40
+fn config(name: &str) -> (f32, f32, f32, f32, u64) {
+    let n = name.trim_start_matches("minecraft:").trim_start_matches("trial_chamber/");
+    let om = n.ends_with("/ominous");
+    let kind = n.split('/').next().unwrap_or("");
+    let mob = n.split('/').nth(1).unwrap_or("");
+    match kind {
+        "breeze" if om => (4.0, 2.0, 1.0, 0.5, 20),
+        "breeze" => (2.0, 1.0, 1.0, 0.5, 20),
+        "slow_ranged" => (6.0, 4.0, 2.0, 2.0, 160),
+        "small_melee" if mob == "baby_zombie" => (6.0, 2.0, 2.0, 0.5, 20),
+        "small_melee" | "melee" if om && mob != "zombie" && mob != "husk" => (12.0, 4.0, 2.0, 0.5, 20),
+        "melee" | "ranged" | "small_melee" => (6.0, 3.0, 2.0, 0.5, 20),
+        _ => (6.0, 2.0, 2.0, 1.0, 40),
+    }
+}
+
+/// BDS 時代のスポナーは normal_config/ominous_config（例 minecraft:trial_chamber/slow_ranged/skeleton/normal）と spawn_data.TypeId を持つ。
+/// KDS の生成は karo_config/karo_ominous_config
+fn cfg_of(be: &nbt::Compound) -> (String, String) {
+    let g = |k: &str| match be.get(k) {
+        Some(nbt::Value::String(x)) => x.clone(),
+        _ => String::new(),
+    };
+    let n = if g("normal_config").is_empty() { g("karo_config") } else { g("normal_config") };
+    let o = if g("ominous_config").is_empty() { g("karo_ominous_config") } else { g("ominous_config") };
+    (n, o)
+}
+
+/// Java の RandomSource.triangle（平均 a・幅 b）
+fn tri(rng: &mut Rng, a: f32, b: f32) -> f32 {
+    a + b * (rng.f32() - rng.f32())
 }
 
 /// 毎 tick（newmob::tick から）
@@ -89,7 +163,7 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
         let Some(rid) = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block) else { continue };
         let c = center(p);
         if k == Kind::Vault {
-            let ps = near(sessions, d, c, 4.0);
+            let ps = near_vault(sessions, d, c, 4.0);
             if now % 20 == 7 {
                 super::vault_show::show(shared, sessions, out, p, rid, &ps, rng, &mut tr.shown, d);
             }
@@ -103,16 +177,34 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
             s.phase = if st == 5 { 5 } else { 1 };
             s.until = now + if fast() { 200 } else { 36000 };
             s.ominous = state::get_i(&shared.blocks, rid, "ominous") == Some(1);
-            s.mob = w.block_entity(p, &shared.blocks, shared.fallback_block).and_then(|be| mob_in(&nbt::Value::Compound(be)));
+            let be = w.block_entity(p, &shared.blocks, shared.fallback_block);
+            s.cfg = be.as_ref().map(cfg_of).unwrap_or_default();
+            s.mob = be.and_then(|be| mob_in(&nbt::Value::Compound(be)));
         }
+        let cf = config(if s.ominous { &s.cfg.1 } else { &s.cfg.0 });
         if difficulty == 0 {
+            continue;
+        }
+        // BDS 1.26.70.3 / Java の canSpawnInLevel: domobspawning が false なら人を探さない・出している途中なら待ちへ戻す
+        // （12/14 BDS で確かめた: false の間は目の前に立っても起動せず、true にした直後に起動した）
+        if !shared.body.gamerules.bool("domobspawning") && matches!(s.phase, 1 | 2) {
+            if s.phase == 2 {
+                s.phase = 1;
+                s.players.clear();
+                s.done = 0;
+                s.total = 0;
+                let want = state::set(&shared.blocks, rid, &[("trial_spawner_state", V::I(1))]);
+                if want != rid {
+                    put(shared, sessions, out, p, want);
+                }
+            }
             continue;
         }
         let phase_before = s.phase;
         let ominous_before = s.ominous;
         match s.phase {
             1 => {
-                let ps = near(sessions, d, c, 14.0);
+                let ps = near(m.terrain_in(d), shared, sessions, d, p, 14.0);
                 // 中のモブを読み直す（スポーンエッグで変わる）。BDS どおり、モブの決まっていないトライアルスポナーは動かない
                 if !ps.is_empty() {
                     s.mob = w.block_entity(p, &shared.blocks, shared.fallback_block).and_then(|be| mob_in(&nbt::Value::Compound(be)));
@@ -132,34 +224,44 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
                     }
                     let n = ps.len() as u32;
                     s.players = ps;
-                    s.total = 6 + 2 * (n - 1);
+                    let cf = config(if s.ominous { &s.cfg.1 } else { &s.cfg.0 });
+                    s.total = (cf.0 + cf.2 * (n - 1) as f32).floor() as u32;
                     s.done = 0;
                     s.spawned.clear();
-                    s.next = now;
+                    // BDS 1.26.70.3 実測: 見つけたとき出来事 3611（data=人数）、最初の 1 体は 40 tick あと
+                    s.next = now + 40;
                     s.phase = 2;
+                    out.broadcast(sessions, &pk::level_event(3611, [p[0] as f32, p[1] as f32, p[2] as f32], n as i32), None);
                 }
             }
             2 => {
                 // 来た人を足す
-                for id in near(sessions, d, c, 14.0) {
+                for id in near(m.terrain_in(d), shared, sessions, d, p, 14.0) {
                     if !s.players.contains(&id) {
                         s.players.push(id);
-                        s.total += 2;
+                        s.total = (cf.0 + cf.2 * (s.players.len() - 1) as f32).floor() as u32;
                     }
                 }
                 s.spawned.retain(|r| m.list.get(r).is_some_and(|x| x.dead.is_none()));
-                let simul = 2 + s.players.len().saturating_sub(1);
+                let simul = (cf.1 + cf.3 * s.players.len().saturating_sub(1) as f32).floor() as usize;
                 if s.done >= s.total && s.spawned.is_empty() {
+                    // BDS 実測: 最後の 1 体が倒れるとすぐ open_shutter・40 tick で ejecting_reward・その 20 tick あとに 1 つめ
                     s.phase = 3;
                     s.until = now + 40;
+                    out.broadcast(sessions, &mob_sound("trial_spawner.open_shutter", [p[0] as f32, p[1] as f32, p[2] as f32], ""), None);
                 } else if s.done < s.total && s.spawned.len() < simul && now >= s.next {
                     let def = s.mob;
                     let t = m.terrain_in(d);
+                    // 湧く所（Java/BDS の TrialSpawner.spawnMob）: x・z は中心 ±spawn_range（4）の三角分布・高さは ±1・
+                    // 体が入る（2 段空き）・足もとに立てる・スポナーの中心から視線が通る所だけ。
+                    // 前は視線を見ず、壁の向こう（となりの通路・部屋）にも湧いていた（12/14 運営の報告）
                     let mut at = None;
                     for _ in 0..10 {
-                        let q = [p[0] + rng.range(-4, 4), p[1] + rng.range(-1, 1), p[2] + rng.range(-4, 4)];
-                        if path::walkable(t, shared, q, 2, true) {
-                            at = Some([q[0] as f32 + 0.5, q[1] as f32, q[2] as f32 + 0.5]);
+                        let x = c[0] + 4.0 * (rng.f32() - rng.f32());
+                        let z = c[2] + 4.0 * (rng.f32() - rng.f32());
+                        let q = [x.floor() as i32, p[1] + rng.range(-1, 1), z.floor() as i32];
+                        if path::walkable(t, shared, q, 2, true) && sight(t, shared, p, c, [x, q[1] as f32 + 0.5, z]) {
+                            at = Some([x, q[1] as f32, z]);
                             break;
                         }
                     }
@@ -174,10 +276,14 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
                     if let (Some(def), Some(at)) = (def, at) {
                         let r = m.spawn(shared, def, at, rng.f32() * 360.0, true);
                         s.spawned.push(r);
+                        if dbg() {
+                            eprintln!("トライアルスポナー: {:?} が湧かせた {:?}（{}/{}・tick {now}）", p, at, s.done + 1, s.total);
+                        }
                         s.done += 1;
-                        s.next = now + 40;
-                        out.broadcast(sessions, &pk::level_event(2004, at, 0), None);
-                        out.broadcast(sessions, &mob_sound("trial_spawner.spawn_mob", c, ""), None);
+                        s.next = now + cf.4;
+                        // BDS 実測: 出来事 3612 はスポナーの場所・音はモブの場所
+                        out.broadcast(sessions, &pk::level_event(3612, [p[0] as f32, p[1] as f32, p[2] as f32], 0), None);
+                        out.broadcast(sessions, &mob_sound("trial_spawner.spawn_mob", at, ""), None);
                     }
                 }
             }
@@ -189,26 +295,38 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
                 } else {
                     ("loot_tables/spawners/trial_chamber/key.json", "loot_tables/spawners/trial_chamber/consumables.json")
                 };
+                // 表は 1 回ごとに 1 つ選び（Java の ejectingLootTable）、人ごとに 1 回引く。1 回に出た物は同じ時にまとめて出す
+                let t = if rng.range(0, 9) < 3 { key } else { cons };
                 s.eject.clear();
                 for _ in 0..s.players.len().max(1) {
-                    let t = if rng.range(0, 9) < 3 { key } else { cons };
-                    s.eject.extend(tables().roll(t, &ctx, &shared.tables, rng));
+                    s.eject.push(tables().roll(t, &ctx, &shared.tables, rng));
                 }
                 s.phase = 4;
-                s.next = now;
+                s.next = now + 20;
             }
             4 => {
                 if now >= s.next {
-                    if let Some(st) = s.eject.pop() {
-                        ents.spawn_item(shared, sessions, out, st, [c[0], c[1] + 0.8, c[2]], [(rng.f32() - 0.5) * 0.1, 0.3, (rng.f32() - 0.5) * 0.1], 10);
-                        out.broadcast(sessions, &mob_sound("trial_spawner.eject_item", c, ""), None);
+                    if let Some(roll) = s.eject.pop() {
+                        // BDS 1.26.70.3 実測: 物は (x+0.5, y+1, z+0.5)・初速 横 ±0.05 ほど・上 0.19〜0.2（Java の triangle(0.2, 0.0345)）。
+                        // 出来事 3613 はスポナーの場所・音 trial_spawner.eject_item は物の場所。次は 30 tick あと
+                        let pos = [c[0], p[1] as f32 + 1.0, c[2]];
+                        out.broadcast(sessions, &pk::level_event(3613, [p[0] as f32, p[1] as f32, p[2] as f32], 0), None);
+                        for st in roll {
+                            let v = [tri(rng, 0.0, 0.034455), tri(rng, 0.2, 0.034455), tri(rng, 0.0, 0.034455)];
+                            if dbg() {
+                                eprintln!("トライアルスポナー: {:?} が出した {:?} 速さ {:?}（tick {now}）", p, pos, v);
+                            }
+                            ents.spawn_item(shared, sessions, out, st, pos, v, 10);
+                        }
+                        out.broadcast(sessions, &mob_sound("trial_spawner.eject_item", pos, ""), None);
                         s.next = now + 30;
+                    } else {
+                        // BDS 実測: 最後の物から 30 tick で close_shutter と cooldown
+                        out.broadcast(sessions, &mob_sound("trial_spawner.close_shutter", [p[0] as f32, p[1] as f32, p[2] as f32], ""), None);
+                        s.phase = 5;
+                        s.until = now + if fast() { 200 } else { 36000 };
+                        s.players.clear();
                     }
-                }
-                if s.eject.is_empty() {
-                    s.phase = 5;
-                    s.until = now + if fast() { 200 } else { 36000 };
-                    s.players.clear();
                 }
             }
             5 if now >= s.until => {
@@ -312,4 +430,17 @@ pub fn use_vault(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, s
     let now = ents.mobs.tick;
     ents.mobs.newworld.trial.vaults.insert((dim, p), (items, now + 20));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::config;
+    #[test]
+    fn trial_config_java() {
+        assert_eq!(config("minecraft:trial_chamber/breeze/normal"), (2.0, 1.0, 1.0, 0.5, 20));
+        assert_eq!(config("minecraft:trial_chamber/slow_ranged/skeleton/normal").4, 160);
+        assert_eq!(config("minecraft:trial_chamber/small_melee/cave_spider/ominous").0, 12.0);
+        assert_eq!(config("minecraft:trial_chamber/melee/zombie/ominous"), (6.0, 3.0, 2.0, 0.5, 20));
+        assert_eq!(config(""), (6.0, 2.0, 2.0, 1.0, 40));
+    }
 }

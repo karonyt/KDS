@@ -4,6 +4,16 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// オペレーターのコマンドの段（server.properties の op-permission-level。BDS と同じく既定 1＝GameDirectors）。
+/// BDS 1.26.70.3 で確かめた: 2 にすると UpdateAbilities のコマンドの権限が 2 になり、Admin の独自コマンド（makecountry:get）が一覧に出て打てる。
+/// 1 のままなら commands.generic.error.permissions。Earth は 2（12/14 KDS が読んでいなかったので /get が使えなかった）
+static OP_LEVEL: AtomicU8 = AtomicU8::new(1);
+
+pub fn op_level() -> u8 {
+    OP_LEVEL.load(Ordering::Relaxed)
+}
 
 /// BDS の server.properties の既定値（karo-server が読むもの）。
 const DEFAULT_PROPERTIES: &str = "\
@@ -210,6 +220,7 @@ impl Config {
             permissions: RwLock::new(HashMap::new()),
             allowlist: RwLock::new(vec![]),
         };
+        OP_LEVEL.store(c.props.get("op-permission-level").and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(1).min(4), Ordering::Relaxed);
         c.reload_lists()?;
         Ok(c)
     }

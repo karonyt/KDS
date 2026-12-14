@@ -14,6 +14,9 @@ pub struct BreakState {
     pub inputs: u64,
     /// 始めた時刻（サーバーが重くて tick が遅れても、経った時間ぶんの入力は数える）
     pub at: Option<std::time::Instant>,
+    /// サーバーが時間で壊した（壊そうとした）位置と tick。クライアントの「壊したと予測」（26）は 2 tick ほど遅れて届く。
+    /// スクリプトや国の権限で止められてブロックが残ると、その遅れた 26 が「叩いていない」速すぎる破壊に見えるので、ここで見分ける
+    pub done: Option<([i32; 3], u64)>,
 }
 
 /// 届く距離（目からブロックのいちばん近い点まで）。BDS の pick range（サバイバル 5・クリエイティブ 12）× scalar
@@ -58,9 +61,20 @@ pub fn need_ticks(s: &Session, shared: &Shared, block: u32) -> f32 {
 
 /// 壊し始めた（叩いた・長押しで次へ）
 pub fn start(s: &mut Session, pos: [i32; 3]) {
-    if s.ac.bk.pos != Some(pos) {
-        s.ac.bk = BreakState { pos: Some(pos), progress: 0.0, started: s.tick, inputs: 0, at: Some(std::time::Instant::now()) };
+    // サーバーが時間で壊した所を、あとの tick にもう一度叩き始めた（置き直した葉などを効率つきのハサミで即壊し）。
+    // その「壊したと予測」（26）は遅れて届いたものではないので、late_predict で捨てない。
+    // 前は同じ所を 10 tick 以内に壊し直すと 26 を捨て、サーバーの時間の破壊も 26 で取り消して、ブロックが残っていた（12/14）
+    if s.ac.bk.done.is_some_and(|(p, t)| p == pos && s.tick > t) {
+        s.ac.bk.done = None;
     }
+    if s.ac.bk.pos != Some(pos) {
+        s.ac.bk = BreakState { pos: Some(pos), progress: 0.0, started: s.tick, inputs: 0, at: Some(std::time::Instant::now()), done: s.ac.bk.done };
+    }
+}
+
+/// サーバーが時間で壊したあと、同じ所への遅れた「壊したと予測」（26）か（10 tick まで）
+pub fn late_predict(s: &Session, pos: [i32; 3]) -> bool {
+    s.ac.bk.done.is_some_and(|(p, t)| p == pos && s.tick <= t + 10)
 }
 
 pub fn stop(s: &mut Session) {

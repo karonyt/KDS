@@ -1,0 +1,4 @@
+{ "format_version": 2,
+  "header": { "name": "KaroCancel", "description": "KDS 試験: ドア・トラップドア・ゲートを開けるのと、羊毛を壊すのを常に取り消す", "uuid": "8a1c2e3f-1111-4c2d-9e00-00000000ca01", "version": [1,0,0], "min_engine_version": [1,21,120] },
+  "modules": [ { "type": "script", "language": "javascript", "uuid": "8a1c2e3f-1111-4c2d-9e00-00000000ca02", "version": [1,0,0], "entry": "scripts/main.js" } ],
+  "dependencies": [ { "module_name": "@minecraft/server", "version": "beta" } ] }

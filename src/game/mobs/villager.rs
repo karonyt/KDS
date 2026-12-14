@@ -288,11 +288,15 @@ fn find_site(spots: &super::spots::Spots, dim: i32, pos: [f32; 3], want: Option<
         .min_by(|a, b| super::spots::dist2(a.0, pos).total_cmp(&super::spots::dist2(b.0, pos)))
 }
 
-/// ゾンビ村人 → 村人（職業・名前・向きを保つ。治した回数 +1）
+/// 治したとき、そばの村人にも割引（LowTierCuredDiscount -25）が付く範囲（ブロック）。
+/// BDS 1.26.70.3: 横に 6・10・14 ブロック先の村人は付き、18・22・26・34・42 ブロック先は付かなかった。14〜18 の間と高さの向きは未確認なので 16 にした
+const NEAR_CURE_R: f32 = 16.0;
+
+/// ゾンビ村人 → 村人（職業・名前・向きを保つ。治療の割引: BDS 1.26.70.3 と同じく、治った村人は -25・-20、そばの村人は Low -25）
 fn convert(m: &mut Mobs, shared: &Shared, rid: u64, out: &mut Outbox) {
     let Some(z) = m.list.get(&rid) else { return };
     let Some(def) = super::tables().find("minecraft:villager_v2") else { return };
-    let (pos, yaw, variant, name, cured, mark) = (z.pos, z.yaw, z.variant, z.name.clone(), z.cured, z.mark);
+    let (pos, yaw, variant, name, cure, mark, dim) = (z.pos, z.yaw, z.variant, z.name.clone(), z.cure, z.mark, z.dim);
     let eye = z.eye();
     send_to(out, &z.viewers, &mob_sound("unfect", eye, "minecraft:zombie_villager_v2"));
     m.remove(shared, rid, out);
@@ -300,9 +304,18 @@ fn convert(m: &mut Mobs, shared: &Shared, rid: u64, out: &mut Outbox) {
     if let Some(v) = m.list.get_mut(&nid) {
         v.variant = variant;
         v.name = name;
-        v.cured = cured.saturating_add(1);
+        v.cure = [cure[0].min(-super::trade::CURE_CAP[0]), cure[1].min(-super::trade::CURE_CAP[1])];
         v.mark = mark;
         v.on_ground = true;
+    }
+    for (&r, v) in m.list.iter_mut() {
+        if r == nid || v.dim != dim || !matches!(v.def().id.as_str(), "minecraft:villager_v2" | "minecraft:villager") {
+            continue;
+        }
+        let d = [v.pos[0] - pos[0], v.pos[1] - pos[1], v.pos[2] - pos[2]];
+        if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= NEAR_CURE_R * NEAR_CURE_R {
+            v.cure[0] = v.cure[0].min(-super::trade::CURE_CAP[0]);
+        }
     }
     if super::dbg() {
         eprintln!("村人: ゾンビ村人 {rid} が村人 {nid} に治った（職業 {variant}）");

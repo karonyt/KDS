@@ -85,6 +85,12 @@ func cmdCapTest(conn *minecraft.Conn, name string) {
 		case *packet.PacketViolationWarning:
 			buf = append(buf, fmt.Sprintf("  ~ violation type=%d sev=%d pid=%d %q", p.Type, p.Severity, p.PacketID, p.ViolationContext))
 			fmt.Println("!! violation", p.Type, p.Severity, p.PacketID, p.ViolationContext, "cur=", cur)
+		case *rawCam:
+			buf = append(buf, "  ~ cam "+rawCamDesc(p.b))
+		case *packet.UpdateClientInputLocks:
+			buf = append(buf, fmt.Sprintf("  ~ locks %d", p.Locks))
+		case *packet.ClientBoundControlSchemeSet:
+			buf = append(buf, fmt.Sprintf("  ~ scheme %d", p.ControlScheme))
 		case *packet.Disconnect:
 			buf = append(buf, fmt.Sprintf("  ~ disconnect %d %q", p.Reason, p.Message))
 		case *packet.UpdateBlock:
@@ -161,4 +167,72 @@ func cmdCapTest(conn *minecraft.Conn, name string) {
 		fmt.Println("### 終わり")
 		os.Exit(0)
 	}()
+}
+
+// camDesc: CameraInstruction を 1 行に（Optional は有るものだけ）
+func camDesc(p *packet.CameraInstruction) string {
+	var out []string
+	if v, ok := p.Set.Value(); ok {
+		s := fmt.Sprintf("set preset=%d", v.Preset)
+		if e, ok := v.Ease.Value(); ok {
+			s += fmt.Sprintf(" ease=%d/%.3g", e.Type, e.Duration)
+		}
+		if x, ok := v.Position.Value(); ok {
+			s += fmt.Sprintf(" pos=%.4g,%.4g,%.4g", x[0], x[1], x[2])
+		}
+		if x, ok := v.Rotation.Value(); ok {
+			s += fmt.Sprintf(" rot=%.4g,%.4g", x[0], x[1])
+		}
+		if x, ok := v.Facing.Value(); ok {
+			s += fmt.Sprintf(" facing=%.4g,%.4g,%.4g", x[0], x[1], x[2])
+		}
+		if x, ok := v.ViewOffset.Value(); ok {
+			s += fmt.Sprintf(" view=%.4g,%.4g", x[0], x[1])
+		}
+		if x, ok := v.EntityOffset.Value(); ok {
+			s += fmt.Sprintf(" entoff=%.4g,%.4g,%.4g", x[0], x[1], x[2])
+		}
+		if x, ok := v.Default.Value(); ok {
+			s += fmt.Sprintf(" default=%v", x)
+		}
+		s += fmt.Sprintf(" ignoreStart=%v", v.IgnoreStartingValuesComponent)
+		out = append(out, s)
+	}
+	if v, ok := p.Clear.Value(); ok {
+		out = append(out, fmt.Sprintf("clear=%v", v))
+	}
+	if v, ok := p.Fade.Value(); ok {
+		s := "fade"
+		if t, ok := v.TimeData.Value(); ok {
+			s += fmt.Sprintf(" time=%.3g,%.3g,%.3g", t.FadeInDuration, t.WaitDuration, t.FadeOutDuration)
+		}
+		if c, ok := v.Colour.Value(); ok {
+			s += fmt.Sprintf(" rgb=%d,%d,%d,%d", c.R, c.G, c.B, c.A)
+		}
+		out = append(out, s)
+	}
+	if v, ok := p.Target.Value(); ok {
+		s := "target"
+		if c, ok := v.CenterOffset.Value(); ok {
+			s += fmt.Sprintf(" off=%.4g,%.4g,%.4g", c[0], c[1], c[2])
+		}
+		s += fmt.Sprintf(" uidset=%v", v.EntityUniqueID != 0)
+		out = append(out, s)
+	}
+	if v, ok := p.RemoveTarget.Value(); ok {
+		out = append(out, fmt.Sprintf("removeTarget=%v", v))
+	}
+	if v, ok := p.FieldOfView.Value(); ok {
+		out = append(out, fmt.Sprintf("fov=%.4g time=%.4g ease=%d clear=%v", v.FieldOfView, v.EaseTime, v.EaseType, v.Clear))
+	}
+	if _, ok := p.Spline.Value(); ok {
+		out = append(out, "spline")
+	}
+	if v, ok := p.AttachToEntity.Value(); ok {
+		out = append(out, fmt.Sprintf("attach uidset=%v", v != 0))
+	}
+	if v, ok := p.DetachFromEntity.Value(); ok {
+		out = append(out, fmt.Sprintf("detach=%v", v))
+	}
+	return strings.Join(out, " ")
 }

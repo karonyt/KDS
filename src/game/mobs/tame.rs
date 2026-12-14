@@ -339,9 +339,10 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>) -> bool {
     }
     m.ai.target = Some(p);
     m.ai.x.prey = None;
+    // broadcast_anger_when_dying: false（倒れる一撃では仲間に知らせない）
     if !m.tamed {
         m.ai.angry_until = m.age + 500; // minecraft:angry duration 25
-        if let Ok(mut v) = ANGER.lock() {
+        if let (true, Ok(mut v)) = (m.health > 0.0, ANGER.lock()) {
             if v.len() < 64 {
                 v.push((m.rid, m.pos, m.dim, p));
             }

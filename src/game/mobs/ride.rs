@@ -38,41 +38,49 @@ use std::collections::HashMap;
 /// プレイヤーの目から体の下までの分（席の位置に足す）
 const RIDER_EYE: f32 = 1.22;
 
-/// 席の位置（乗り物から見た差。クライアントへ送る SetActorData 56 の値。プレイヤーの位置＝目の高さ）。
-/// seat: 0 = 操る人、1 = 乗客（ボートの後ろ）
-pub fn seat_local(m: &Mob, seat: usize) -> [f32; 3] {
-    let d = m.def();
-    let mut s = d.ride.as_ref().map(|r| r.seat).unwrap_or([0.0, 1.0, 0.0]);
-    if d.id == "minecraft:boat" && m.passenger.is_some() {
-        s[0] = if seat == 0 { 0.2 } else { -0.6 };
-    } else if d.id == "minecraft:chest_boat" {
-        s[0] = 0.2;
-    } else if d.id == "minecraft:camel" && m.passenger.is_some() {
-        // ラクダの 2 人目は後ろ（rideable の seats: 前 0.5・後ろ −0.5）
-        s[2] = if seat == 0 { 0.5 } else { -0.5 };
-    }
+/// 席（乗り物から見た差・向きの固定・向きを回す角度）。差はクライアントへ送る SetActorData 56 の値（プレイヤーの位置＝目の高さ）。
+/// i = 乗った順（0 = 操る人）。席は今の人数で選ぶ（defs::RideDef::seat_for。BDS 1.26.70.3 と同じ）。
+/// 合う席が無ければ BDS と同じく [0, 0, 0]・固定なし（3 席の試験の 3 人目で見た）
+pub fn seat_info(m: &Mob, i: usize) -> ([f32; 3], Option<f32>, Option<f32>) {
+    let n = m.seated().max(i + 1);
+    let seat = m.def().ride.as_ref().and_then(|r| r.seat_for(i, n));
+    let s = seat.map(|s| s.pos).unwrap_or([0.0; 3]);
     let k = m.scale();
-    [s[0] * k, s[1] * k + RIDER_EYE, s[2] * k]
+    ([s[0] * k, s[1] * k + RIDER_EYE, s[2] * k], seat.and_then(|s| s.lock), seat.and_then(|s| s.rotate))
 }
 
-/// 席の、ワールドでの差（ボートは向きに合わせて回す。前 = 乗り物の向き）
-pub fn seat_world(m: &Mob, seat: usize) -> [f32; 3] {
-    let l = seat_local(m, seat);
-    if m.def().id == "minecraft:camel" {
-        // ラクダの席は前後（z）。向きに合わせて回す
-        let a = m.yaw.to_radians();
-        return [-a.sin() * l[2], l[1], a.cos() * l[2]];
-    }
-    if m.def().vehicle != Some(VehicleKind::Boat) || l[0] == 0.0 {
-        return l;
-    }
-    let a = m.yaw.to_radians();
-    [-a.sin() * l[0], l[1], a.cos() * l[0]]
+/// 乗ったときに決めた席（Session.body.riding の差）が rideable の何番目の席か（Java の席の見えない台。java/ents.rs）
+pub fn seat_index(m: &Mob, off: [f32; 3]) -> Option<usize> {
+    let k = m.scale();
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    m.def().ride.as_ref()?.seats.iter().position(|s| near(s.pos[0] * k, off[0]) && near(s.pos[1] * k + RIDER_EYE, off[1]) && near(s.pos[2] * k, off[2]))
 }
 
-/// 操る人の席（今の人数で）
-pub fn seat_offset(m: &Mob) -> [f32; 3] {
-    seat_world(m, 0)
+/// 席の位置（乗り物から見た差）
+pub fn seat_local(m: &Mob, i: usize) -> [f32; 3] {
+    seat_info(m, i).0
+}
+
+/// 乗り物から見た差（x = 左・z = 前）→ ワールドでの差。乗り物の向きで回す。
+/// BDS 1.26.70.3 で測った（12/13）: 向き 30 度の汽車の席 [-0.5, 0.85, 1.6] の人を BDS は乗り物 + [-1.233, 2.07, 1.136] に置く
+/// （x cos − z sin・x sin + z cos）。90 度で [-1.6, 2.07, -0.5]。向き 0 のボートの後ろの席 [-0.6, -0.2, 0] は + [-0.6, 1.02, 0]
+/// （前は x を前後へ回していた）
+pub fn rotate(m: &Mob, l: [f32; 3]) -> [f32; 3] {
+    let (s, c) = m.yaw.to_radians().sin_cos();
+    [l[0] * c - l[2] * s, l[1], l[0] * s + l[2] * c]
+}
+
+/// 席の、ワールドでの差（今の人数での i 番目の席）
+pub fn seat_world(m: &Mob, i: usize) -> [f32; 3] {
+    rotate(m, seat_local(m, i))
+}
+
+/// その人の席の、ワールドでの差（乗ったときに決めた席。降りた人がいても BDS は残った人の席を変えない）
+pub fn seat_of(m: &Mob, s: &Session) -> [f32; 3] {
+    match s.body.riding {
+        Some((v, off, _)) if v == m.rid => rotate(m, off),
+        _ => seat_world(m, 0),
+    }
 }
 
 /// 跳ぶ力（BDS の minecraft:horse.jump_strength。跳ばないモブは 0）
@@ -158,12 +166,12 @@ fn can_chest(m: &Mob) -> bool {
     matches!(m.def().id.as_str(), "minecraft:donkey" | "minecraft:mule" | "minecraft:llama" | "minecraft:trader_llama")
 }
 
-/// その人をこの乗り物から外す（席を空けるだけ。パケットは呼んだ側）。乗客は操る人に繰り上がる。
+/// その人をこの乗り物から外す（席を空けるだけ。パケットは呼んだ側）。次に乗った人が操る人に繰り上がる。
 pub fn forget_rider(m: &mut Mob, id: ConnId) {
-    if m.passenger.is_some_and(|p| p.0 == id) {
-        m.passenger = None;
+    if let Some(i) = m.passengers.iter().position(|p| p.0 == id) {
+        m.passengers.remove(i);
     } else if m.rider.is_some_and(|r| r.0 == id) {
-        m.rider = m.passenger.take();
+        m.rider = if m.passengers.is_empty() { None } else { Some(m.passengers.remove(0)) };
         m.driven_at = 0;
     }
     m.meta_dirty = true;
@@ -171,12 +179,39 @@ pub fn forget_rider(m: &mut Mob, id: ConnId) {
 
 /// その人が乗っているか（操る人・乗客）
 pub fn rides(m: &Mob, id: ConnId) -> bool {
-    m.rider.is_some_and(|r| r.0 == id) || m.passenger.is_some_and(|p| p.0 == id)
+    m.people().any(|r| r.0 == id)
 }
 
-/// 向きを固定する角度（ボートは前を向いて左右 90 度まで）
-fn rotation_lock(m: &Mob) -> Option<f32> {
-    (m.def().vehicle == Some(VehicleKind::Boat)).then_some(90.0)
+/// 乗っている人全員のつながり（SetActorLink）を見ている人へ送り直す。BDS 1.26.70.3（12/13 に撮った）は乗る人が増えた・
+/// 降りたとき、残った全員の分を乗った順に送る（1 人目 = type 1 操る人、ほか = type 2 乗客。immediate なし・rider_initiated あり）
+fn resend_links(m: &Mob, also: Option<ConnId>, out: &mut Outbox) {
+    let links: Vec<Vec<u8>> = m.people().enumerate().map(|(i, (_, uid))| link_packets(m, uid as i64, if i == 0 { 1 } else { 2 })).collect();
+    let mut to: Vec<ConnId> = m.viewers.iter().copied().collect();
+    if let Some(a) = also.filter(|a| !to.contains(a)) {
+        to.push(a);
+    }
+    for v in to {
+        for l in &links {
+            out.push(v, l.clone());
+        }
+    }
+}
+
+/// 乗っている全員の席を今の人数で決め直す（BDS: 乗る人が増えたときだけ。降りたときは決め直さない）
+fn reseat(m: &Mob, sessions: &mut HashMap<ConnId, Session>) {
+    let people: Vec<ConnId> = m.people().map(|p| p.0).collect();
+    for (i, c) in people.into_iter().enumerate() {
+        let (off, lock, rot) = seat_info(m, i);
+        if let Some(s) = sessions.get_mut(&c) {
+            s.body.riding = Some((m.rid, off, lock));
+            s.body.riding_rot = rot;
+        }
+    }
+}
+
+/// 乗れる種類か（rideable の family_types。空なら誰でも）
+fn family_ok(m: &Mob) -> bool {
+    m.def().ride.as_ref().is_none_or(|r| r.families.is_empty() || r.families.iter().any(|f| f == "player"))
 }
 
 fn link_packets(m: &Mob, rider_uid: i64, ty: u8) -> Vec<u8> {
@@ -187,7 +222,11 @@ fn link_packets(m: &Mob, rider_uid: i64, ty: u8) -> Vec<u8> {
 fn can_ride(m: &Mob) -> bool {
     let d = m.def();
     let Some(r) = d.ride.as_ref() else { return false };
-    if m.rider.is_some() || m.dead.is_some() || m.is_baby() {
+    if m.rider.is_some() || m.dead.is_some() || m.is_baby() || !family_ok(m) {
+        return false;
+    }
+    // モブで席が埋まっている（/ride でボートに乗せたゾンビ 2 体など）
+    if m.seated() >= r.seat_count.max(1) {
         return false;
     }
     // ハッピーガストはハーネス・オウムガイは飼っていること（more.rs）
@@ -208,7 +247,6 @@ pub fn mount(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, id: C
     if s.dead || s.body.riding.is_some() || s.body.sneaking || s.game_mode == 6 {
         return false;
     }
-    let uid = s.runtime_id as i64;
     // karo.beforeEvents.entityMount（止めたら乗らない）
     if crate::script::kevents::wants(crate::script::kevents::K::MOUNT_B) {
         if let Some(m) = ents.mobs.list.get(&target) {
@@ -218,36 +256,27 @@ pub fn mount(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, id: C
         }
     }
     let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
-    // ボートの 2 人目（後ろの席）
-    if m.rider.is_some() && m.passenger.is_none() && matches!(m.def().id.as_str(), "minecraft:boat" | "minecraft:camel") && m.dead.is_none() && !rides(m, id) {
+    // 2 人目から（rideable の seat_count まで。汽車 6・ハッピーガスト 4・ボート/ラクダ 2）。席は乗った順に今の人数で選び直す（reseat）
+    if m.rider.is_some() {
+        let seats = m.def().ride.as_ref().map_or(1, |r| r.seat_count);
+        if m.dead.is_some() || rides(m, id) || m.seated() >= seats || !family_ok(m) {
+            return false;
+        }
         let d2: f32 = (0..3).map(|i| (m.pos[i] - s.position[i]).powi(2)).sum();
         if d2 > 7.0 * 7.0 {
             return false;
         }
-        m.passenger = Some((id, s.runtime_id));
+        m.passengers.push((id, s.runtime_id));
         m.meta_dirty = true;
-        let link = link_packets(m, uid, 2);
-        let mut to: Vec<ConnId> = m.viewers.iter().copied().collect();
-        if !to.contains(&id) {
-            to.push(id);
-        }
-        for v in to {
-            out.push(v, link.clone());
-        }
-        let (front, back, w) = (seat_local(m, 0), seat_local(m, 1), seat_world(m, 1));
-        let lock = rotation_lock(m);
-        let (pos, driver) = (m.pos, m.rider.map(|r| r.0));
-        // 操る人は前の席へ
-        if let Some(dr) = driver.and_then(|c| sessions.get_mut(&c)) {
-            if let Some(r) = dr.body.riding.as_mut() {
-                r.1 = front;
-            }
-        }
+        resend_links(m, Some(id), out);
+        reseat(m, sessions);
+        let w = seat_of(m, &sessions[&id]);
+        let pos = m.pos;
+        let n = m.rider_count();
         let s = sessions.get_mut(&id).unwrap();
-        s.body.riding = Some((target, back, lock));
         s.position = [pos[0] + w[0], pos[1] + w[1], pos[2] + w[2]];
         if super::dbg() {
-            eprintln!("乗る: {} がボート {target} の後ろの席に乗った", s.identity.display_name);
+            eprintln!("乗る: {} が {target} の {n} 人目の席に乗った {:?}", s.identity.display_name, s.body.riding);
         }
         return true;
     }
@@ -276,20 +305,14 @@ pub fn mount(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, id: C
         }
         m.buck_at = m.age + rng.range(40, 100) as u64;
     }
-    let off = seat_local(m, 0);
-    let lock = rotation_lock(m);
-    let link = link_packets(m, uid, 1);
-    let mut to: Vec<ConnId> = m.viewers.iter().copied().collect();
-    if !to.contains(&id) {
-        to.push(id);
-    }
-    for v in to {
-        out.push(v, link.clone());
-    }
+    let (off, lock, rot) = seat_info(m, 0);
+    let w = rotate(m, off);
+    resend_links(m, Some(id), out);
     let pos = m.pos;
     let s = sessions.get_mut(&id).unwrap();
     s.body.riding = Some((target, off, lock));
-    s.position = [pos[0] + off[0], pos[1] + off[1], pos[2] + off[2]];
+    s.body.riding_rot = rot;
+    s.position = [pos[0] + w[0], pos[1] + w[1], pos[2] + w[2]];
     if super::dbg() {
         eprintln!("乗る: {} が {} {target} に乗った", s.identity.display_name, d.id);
     }
@@ -304,8 +327,10 @@ pub fn dismount(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, id
 pub fn dismount_in(mobs: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox) {
     let Some(s) = sessions.get_mut(&id) else { return };
     let Some((rid, _, _)) = s.body.riding.take() else { return };
+    s.body.riding_rot = None;
     let uid = s.runtime_id as i64;
-    let link = pk::set_actor_link(rid as i64, uid, 0, false, true);
+    // 外すつながりは immediate あり（BDS 1.26.70.3）
+    let link = pk::set_actor_link(rid as i64, uid, 0, true, true);
     out.push(id, link.clone());
     if let Some(m) = mobs.list.get_mut(&rid) {
         let was_driver = m.rider.is_some_and(|r| r.0 == id);
@@ -318,18 +343,9 @@ pub fn dismount_in(mobs: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, id:
                 out.push(v, link.clone());
             }
         }
-        // 残った人は前（1 人の席）へ。乗客だった人は操る人になる
-        if let Some((cid, cuid)) = m.rider {
-            let off = seat_local(m, 0);
-            if was_driver {
-                let up = pk::set_actor_link(rid as i64, cuid as i64, 1, false, false);
-                for &v in &m.viewers {
-                    out.push(v, up.clone());
-                }
-            }
-            if let Some(r) = sessions.get_mut(&cid).and_then(|o| o.body.riding.as_mut()) {
-                r.1 = off;
-            }
+        // 残った人のつながりを送り直す（次の人が type 1 = 操る人になる）。席は変えない（BDS は 56 を送り直さない）
+        if m.rider.is_some() {
+            resend_links(m, None, out);
         }
         let Some(s) = sessions.get_mut(&id) else { return };
         // 横（右側）へ降ろす。塞がっていても上へ
@@ -370,8 +386,8 @@ pub fn client_move(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>,
             out.push(v, p.clone());
         }
     }
-    let off = seat_offset(m);
     if let Some(s) = sessions.get_mut(&id) {
+        let off = seat_of(m, s);
         s.position = [pos[0] + off[0], pos[1] + off[1], pos[2] + off[2]];
     }
 }
@@ -389,22 +405,20 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         };
         let Some((cid, _)) = rider else { continue };
         if m.list[&rid].dead.is_some() {
-            off.push(cid);
-            if let Some(p) = m.list[&rid].passenger {
-                off.push(p.0);
-            }
+            off.extend(m.list[&rid].people().map(|p| p.0));
             continue;
         }
         // 乗客が抜けた・死んだ
-        if let Some((pid, puid)) = m.list[&rid].passenger {
+        let pas: Vec<(ConnId, u64)> = m.list[&rid].passengers.clone();
+        for (pid, puid) in pas {
             match sessions.get(&pid) {
                 Some(p) if p.state == State::InGame && !p.dead => {}
                 Some(_) => off.push(pid),
                 None => {
                     let x = m.list.get_mut(&rid).unwrap();
-                    x.passenger = None;
+                    x.passengers.retain(|p| p.0 != pid);
                     x.meta_dirty = true;
-                    send_to(out, &x.viewers, &pk::set_actor_link(rid as i64, puid as i64, 0, false, true));
+                    send_to(out, &x.viewers, &pk::set_actor_link(rid as i64, puid as i64, 0, true, true));
                 }
             }
         }
@@ -414,12 +428,20 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
                 off.push(cid);
             } else if let Some(x) = m.list.get_mut(&rid) {
                 let uid = x.rider.take().map(|r| r.1 as i64).unwrap_or(0);
+                // 次の人が操る人に
+                if !x.passengers.is_empty() {
+                    x.rider = Some(x.passengers.remove(0));
+                }
                 x.meta_dirty = true;
-                send_to(out, &x.viewers, &pk::set_actor_link(rid as i64, uid, 0, false, true));
+                send_to(out, &x.viewers, &pk::set_actor_link(rid as i64, uid, 0, true, true));
+                if x.rider.is_some() {
+                    resend_links(x, None, out);
+                }
             }
             continue;
         };
         let (cpos, yaw, pitch, mv, held, flags) = (s.client_pos, s.yaw, s.pitch, s.move_vec, s.inv.held().map(|h| shared.tables.name(h.id).to_string()), s.input_flags);
+        let drv_seat = s.body.riding.filter(|r| r.0 == rid).map(|r| r.1);
         let water = {
             let p = m.list[&rid].pos;
             let t = m.terrain_in(crate::game::dim::current());
@@ -496,7 +518,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             eprintln!("乗る: {} {rid} 入力 {mv:?}・向き {yaw:.0}・人の位置の動き {moved:.4}・動かした時刻 {}", d.id, x.driven_at);
         }
         if moved > 0.0001 && moved < 100.0 {
-            let o = seat_offset(x);
+            let o = rotate(x, drv_seat.unwrap_or_else(|| seat_local(x, 0)));
             x.pos = [cpos[0] - o[0], cpos[1] - o[1], cpos[2] - o[2]];
             x.vel = [0.0; 3];
             x.driven_at = x.age.max(1);
@@ -606,10 +628,10 @@ pub fn follow(m: &Mobs, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbo
     }
     for x in m.list.values() {
         let Some((cid, _)) = x.rider else { continue };
-        // 乗客はいつもサーバーが席へ置く
-        if let Some((pid, _)) = x.passenger {
+        // 乗客はいつもサーバーが席へ置く（乗ったときに決めた席）
+        for &(pid, _) in &x.passengers {
             if let Some(s) = sessions.get_mut(&pid) {
-                let o = seat_world(x, 1);
+                let o = seat_of(x, s);
                 s.position = [x.pos[0] + o[0], x.pos[1] + o[1], x.pos[2] + o[2]];
             }
         }
@@ -617,7 +639,7 @@ pub fn follow(m: &Mobs, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbo
             continue;
         }
         if let Some(s) = sessions.get_mut(&cid) {
-            let o = seat_offset(x);
+            let o = seat_of(x, s);
             s.position = [x.pos[0] + o[0], x.pos[1] + o[1], x.pos[2] + o[2]];
         }
     }
@@ -1078,26 +1100,239 @@ mod tests {
     }
 }
 
-/// モブに乗るモブ（襲撃のラヴェジャーに乗るピリジャー・ヴィンディケーター・エヴォーカー。raid.rs）。毎 tick、乗っているモブだけ。
-/// 乗っている方は乗り物の上（ラヴェジャーの席 2.1）に置き、乗り物が見えている人へ SetActorLink（1 = 乗る）を 1 回送る。
-/// 乗り物が死んだ・消えたら降りる（0 = 外す）。
-pub fn mob_riders(m: &mut Mobs, out: &mut Outbox) {
-    let riders: Vec<u64> = m.list.values().filter(|x| x.mount.is_some()).map(|x| x.rid).collect();
-    for r in riders {
+/// 乗る者の高さ（席の位置に足す分）。BDS 1.26.70.3 で全モブをボート・トロッコに /ride で乗せて測った（12/14）:
+/// 大人のゾンビ・スケルトン・イリジャー・ピグリンの仲間は −0.5（人の形で座る）、ほかと子供は 0。
+/// プレイヤーは +1.22（RIDER_EYE。位置が目の高さのため）
+pub fn rider_height(x: &Mob) -> f32 {
+    if x.is_baby() {
+        return 0.0;
+    }
+    match x.def().id.strip_prefix("minecraft:").unwrap_or("") {
+        "zombie" | "husk" | "drowned" | "frostbite" | "zombie_pigman" | "zombie_villager" | "zombie_villager_v2" | "skeleton" | "stray" | "bogged" | "parched" | "wither_skeleton"
+        | "pillager" | "vindicator" | "evocation_illager" | "illusioner" | "piglin" | "piglin_brute" => -0.5,
+        _ => 0.0,
+    }
+}
+
+/// モブの乗った順の通し番号（ride_order）
+static RIDE_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// モブに乗るモブ（襲撃のラヴェジャーに乗るピリジャー・ヴィンディケーター・エヴォーカー。raid.rs）と、/ride・スクリプトで
+/// ボート・トロッコ・馬などの rideable の乗り物に乗ったモブ。毎 tick、乗っているモブだけ。
+/// 乗っている方は乗り物の席に置き、乗り物が見えている人へ SetActorLink を 1 回送る。乗り物が死んだ・消えたら降りる（0 = 外す）。
+///
+/// rideable の乗り物（BDS 1.26.70.3 で測った 12/14）: 席は人と同じ選び方（defs::RideDef::seat_for）で、人のあとに乗った順。
+/// 見た目の 56 = 席の位置 × 大きさ + 乗る者の高さ（rider_height）、57/58 = lock_rider_rotation（無ければ 181）、
+/// 59/60 = rotate_rider_by（ボートの 2 人乗りの席は乗る者の仲間で −90 か 0）。位置 = 乗り物の位置 + 席（乗り物の向きで回す）。
+/// つながりは 1 人目 type 1・ほか type 2（immediate なし・rider_initiated あり）。乗る者のフラグ 2（乗っている）は BDS も立てない。
+/// 前は席を送らず、位置も乗り物の高さの 0.75 上だったので、ボートのゾンビが前の縁に沈んで見えた（12/14 Earth）。
+/// ボートに乗れないモブ（BDS 1.26.70.3: /ride でも乗らない。12/14 に撮った）
+pub fn boat_refuses(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:cod" | "minecraft:salmon" | "minecraft:pufferfish" | "minecraft:tropicalfish" | "minecraft:squid" | "minecraft:glow_squid" | "minecraft:dolphin" | "minecraft:nautilus" | "minecraft:zombie_nautilus" | "minecraft:warden" | "minecraft:creaking"
+    )
+}
+
+/// ボート・チェスト付きボート・トロッコが、ふれたモブを自分で乗せる（バニラの rideable の pull_in_entities: true）。
+/// BDS 1.26.70.3（12/14 に撮った）: 重なった・となりに来た牛/豚/ゾンビ/子供の牛はすぐ乗る・空きが無ければ乗らない・タラは乗らない・
+/// 止まっているトロッコにも乗る。ボートは passenger_max_width 1.375 より太いモブは乗せない。
+/// 人が漕いでいるボートは拾わない（Java の Boat と同じ。BDS では未確認）。乗せたあとの席・つながり・音は mob_riders。
+pub fn pull_in(m: &mut Mobs) {
+    const CELL: f32 = 4.0;
+    let vehicles: Vec<u64> = m
+        .list
+        .values()
+        .filter(|v| {
+            let d = v.def();
+            v.dead.is_none() && v.health > 0.0 && v.mount.is_none() && matches!(d.vehicle, Some(VehicleKind::Boat | VehicleKind::Minecart)) && d.ride.as_ref().is_some_and(|r| v.seated() < r.seat_count.max(1)) && !(d.vehicle == Some(VehicleKind::Boat) && v.rider.is_some())
+        })
+        .map(|v| v.rid)
+        .collect();
+    if vehicles.is_empty() {
+        return;
+    }
+    let cell = |dim: i32, x: f32, z: f32| (dim, (x / CELL).floor() as i32, (z / CELL).floor() as i32);
+    let mut grid: HashMap<(i32, i32, i32), Vec<u64>> = HashMap::new();
+    for x in m.list.values() {
+        let d = x.def();
+        // 出たばかり（その tick）のモブは次の tick から（AddActor より先につながりが届かないように）
+        if x.age < 2 || x.dead.is_some() || x.mount.is_some() || x.mob_riders > 0 || x.rider_count() > 0 || d.vehicle.is_some() || x.hang.is_some() || x.stand.is_some() || d.id == super::npc::ID || boat_refuses(&d.id) {
+            continue;
+        }
+        grid.entry(cell(x.dim, x.pos[0], x.pos[2])).or_default().push(x.rid);
+    }
+    if grid.is_empty() {
+        return;
+    }
+    for v in vehicles {
+        let (vp, dim, hw, vh, boat, free) = {
+            let vm = &m.list[&v];
+            let d = vm.def();
+            let k = vm.scale();
+            (vm.pos, vm.dim, d.width * k / 2.0, d.height * k, d.vehicle == Some(VehicleKind::Boat), d.ride.as_ref().unwrap().seat_count.max(1) - vm.seated())
+        };
+        let (_, cx, cz) = cell(dim, vp[0], vp[2]);
+        let mut took = 0;
+        'cells: for gx in cx - 1..=cx + 1 {
+            for gz in cz - 1..=cz + 1 {
+                let Some(list) = grid.get(&(dim, gx, gz)) else { continue };
+                for &r in list {
+                    if took >= free {
+                        break 'cells;
+                    }
+                    let Some(x) = m.list.get(&r) else { continue };
+                    if x.mount.is_some() {
+                        continue;
+                    }
+                    let k = x.scale();
+                    let (w, h) = (x.def().width * k, x.def().height * k);
+                    if boat && w > 1.375 {
+                        continue;
+                    }
+                    // ふれている（Java と同じく横に 0.2 広げた箱）
+                    let reach = hw + w / 2.0 + 0.2;
+                    if (x.pos[0] - vp[0]).abs() >= reach || (x.pos[2] - vp[2]).abs() >= reach || x.pos[1] >= vp[1] + vh || vp[1] >= x.pos[1] + h {
+                        continue;
+                    }
+                    let x = m.list.get_mut(&r).unwrap();
+                    x.mount = Some(v);
+                    took += 1;
+                }
+            }
+        }
+    }
+}
+
+pub fn mob_riders(m: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
+    // 1 回で見る: 降りたモブ（/ride stop_riding・cmd_extra::unlink は mount だけ外す）・乗っているモブ・前の tick にモブが乗っていた乗り物
+    let mut gone: Vec<u64> = Vec::new();
+    let mut riders: Vec<(u64, u64)> = Vec::new();
+    let mut had: Vec<u64> = Vec::new();
+    for x in m.list.values_mut() {
+        if x.mob_riders > 0 {
+            had.push(x.rid);
+        }
+        if x.mount.is_some() {
+            if x.ai.ride_order == 0 {
+                x.ai.ride_order = RIDE_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            riders.push((x.ai.ride_order, x.rid));
+        } else if x.ai.ride_seat.is_some() || x.ai.ride_order != 0 {
+            gone.push(x.rid);
+        }
+    }
+    if riders.is_empty() && gone.is_empty() && had.is_empty() {
+        return;
+    }
+    for r in gone {
+        let x = m.list.get_mut(&r).unwrap();
+        x.ai.ride_seat = None;
+        x.ai.ride_order = 0;
+        x.ai.ride_link = 0;
+        x.meta_dirty = true;
+    }
+    riders.sort_unstable();
+    // 乗り物ごとの、乗っているモブ（乗った順）。数が増えたら、乗っている人の席を今の人数で決め直す（BDS は増えたときだけ）
+    let mut by_vehicle: HashMap<u64, Vec<u64>> = HashMap::new();
+    for &(_, r) in &riders {
+        let x = &m.list[&r];
+        let v = x.mount.unwrap();
+        if x.dead.is_none() && m.list.get(&v).is_some_and(|v| v.dead.is_none() && v.health > 0.0) {
+            by_vehicle.entry(v).or_default().push(r);
+        }
+    }
+    for v in had.into_iter().chain(by_vehicle.keys().copied().collect::<Vec<_>>()) {
+        let Some(vm) = m.list.get_mut(&v) else { continue };
+        let mobs_on: &[u64] = by_vehicle.get(&v).map_or(&[], |l| l.as_slice());
+        let n = mobs_on.len().min(255) as u8;
+        if n != vm.mob_riders {
+            let more = n > vm.mob_riders;
+            vm.mob_riders = n;
+            // 乗った音（BDS 1.26.70.3: /ride でも自分で乗っても、乗り物の位置で mount）
+            if more && vm.def().vehicle.is_some() && vm.def().ride.as_ref().is_some_and(|d| !d.seats.is_empty()) {
+                send_to(out, &vm.viewers, &super::mob_sound("mount", vm.pos, &vm.def().id));
+            }
+            if more && vm.rider.is_some() {
+                reseat(vm, sessions);
+            }
+        }
+        // 並びが変わった（モブが乗った・降りた・人が乗り降りした）: 残った全員のつながりを、乗っている順に見ている人へ送り直す
+        // （BDS 1.26.70.3: 乗る者が増えた・減ったとき、1 人目 type 1・ほか type 2 を全員分。12/14 に撮った）
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        vm.people().for_each(|p| p.1.hash(&mut h));
+        mobs_on.hash(&mut h);
+        let key = h.finish();
+        if key == vm.link_roster {
+            continue;
+        }
+        vm.link_roster = key;
+        let np = vm.rider_count();
+        if vm.def().ride.as_ref().is_none_or(|d| d.seats.is_empty()) || n + np as u8 == 0 {
+            continue;
+        }
+        // ジョッキー（jockey.rs）・ラクダハスク（more.rs）は前のまま 1 体ずつ送る
+        let vm = &m.list[&v];
+        if mobs_on.iter().any(|r| m.list.get(r).is_some_and(|x| x.ai.jockey_seat.is_some() || super::more::seat(vm, x).is_some())) {
+            continue;
+        }
+        let viewers: Vec<ConnId> = vm.viewers.iter().copied().collect();
+        let mut pkts: Vec<Vec<u8>> = vm.people().enumerate().map(|(i, (_, uid))| link_packets(vm, uid as i64, if i == 0 { 1 } else { 2 })).collect();
+        for (k, &r) in mobs_on.iter().enumerate() {
+            let ty = if np + k == 0 { 1 } else { 2 };
+            pkts.push(pk::set_actor_link(v as i64, r as i64, ty, false, true));
+            if let Some(x) = m.list.get_mut(&r) {
+                x.ai.ride_link = ty;
+                x.mount_sent = viewers.iter().copied().filter(|c| x.viewers.contains(c)).collect();
+            }
+        }
+        for c in viewers {
+            for p in &pkts {
+                out.push(c, p.clone());
+            }
+        }
+    }
+    for (_, r) in riders {
         let Some(v) = m.list.get(&r).and_then(|x| x.mount) else { continue };
         // ラクダハスクの席（前後 2 つ。more.rs）
         let husk = m.list.get(&v).zip(m.list.get(&r)).and_then(|(a, b)| super::more::seat(a, b));
-        let seat = m.list.get(&v).filter(|x| x.dead.is_none() && x.health > 0.0).map(|x| (x.pos, x.yaw, x.viewers.clone(), x.def().height));
+        // rideable の席（ジョッキー・ラクダハスクは別）
+        let seat = match (m.list.get(&v), m.list.get(&r)) {
+            (Some(vm), Some(x)) if husk.is_none() && x.ai.jockey_seat.is_none() && vm.def().ride.as_ref().is_some_and(|d| !d.seats.is_empty()) => {
+                let k = by_vehicle.get(&v).and_then(|l| l.iter().position(|&a| a == r)).unwrap_or(0);
+                let i = vm.rider_count() + k;
+                let n = vm.seated().max(i + 1);
+                let d = vm.def().ride.as_ref().unwrap();
+                let st = d.seat_for(i, n);
+                let p = st.map_or([0.0; 3], |s| s.pos);
+                let sc = vm.scale();
+                let off = [p[0] * sc, p[1] * sc + rider_height(x), p[2] * sc];
+                Some((off, st.and_then(|s| s.lock), st.and_then(|s| s.rotate_for(&x.def().families)), if i == 0 { 1u8 } else { 2 }))
+            }
+            _ => None,
+        };
+        let vinfo = m.list.get(&v).filter(|x| x.dead.is_none() && x.health > 0.0).map(|x| (x.pos, x.yaw, x.viewers.clone(), x.def().height, rotate(x, seat.map_or([0.0; 3], |s| s.0))));
         let x = m.list.get_mut(&r).unwrap();
-        match seat {
-            Some((p, yaw, vviewers, h)) if x.dead.is_none() => {
-                // 席の高さ（ラヴェジャー 2.1。ほかは体の高さの 0.75）
-                let up = if h > 2.0 { 2.1 } else { h * 0.75 };
-                let (up, fwd) = husk.map(|s| (s.0[0], s.0[1])).unwrap_or((up, 0.0));
-                // ジョッキーの席（rideable の seats.position。jockey.rs）
-                let (up, fwd) = x.ai.jockey_seat.map(|s| (s[1], s[2])).unwrap_or((up, fwd));
-                let a = yaw.to_radians();
-                x.pos = [p[0] - a.sin() * fwd, p[1] + up, p[2] + a.cos() * fwd];
+        match vinfo {
+            Some((p, yaw, vviewers, h, world)) if x.dead.is_none() => {
+                let ty = if let Some((off, lock, rot, ty)) = seat {
+                    x.pos = [p[0] + world[0], p[1] + world[1], p[2] + world[2]];
+                    if x.ai.ride_seat != Some((off, lock, rot)) {
+                        x.ai.ride_seat = Some((off, lock, rot));
+                        x.meta_dirty = true;
+                    }
+                    ty
+                } else {
+                    // 席の高さ（ラヴェジャー 2.1。ほかは体の高さの 0.75）
+                    let up = if h > 2.0 { 2.1 } else { h * 0.75 };
+                    let (up, fwd) = husk.map(|s| (s.0[0], s.0[1])).unwrap_or((up, 0.0));
+                    // ジョッキーの席（rideable の seats.position。jockey.rs）
+                    let (up, fwd) = x.ai.jockey_seat.map(|s| (s[1], s[2])).unwrap_or((up, fwd));
+                    let a = yaw.to_radians();
+                    x.pos = [p[0] - a.sin() * fwd, p[1] + up, p[2] + a.cos() * fwd];
+                    husk.map_or(1, |s| s.1)
+                };
                 x.vel = [0.0; 3];
                 x.on_ground = true;
                 x.ai.goal = None;
@@ -1105,16 +1340,21 @@ pub fn mob_riders(m: &mut Mobs, out: &mut Outbox) {
                 if x.ai.look_at.is_none() {
                     x.yaw = yaw;
                 }
+                // 新しく見え始めた人へ（並びが変わったときの送り直しは上でまとめて）
+                x.ai.ride_link = ty;
+                let pkt = if seat.is_some() { pk::set_actor_link(v as i64, r as i64, ty, false, true) } else { pk::set_actor_link(v as i64, r as i64, ty, true, false) };
                 let new: Vec<ConnId> = x.viewers.iter().copied().filter(|c| vviewers.contains(c) && !x.mount_sent.contains(c)).collect();
                 for c in new {
-                    out.push(c, pk::set_actor_link(v as i64, r as i64, husk.map_or(1, |s| s.1), true, false));
+                    out.push(c, pkt.clone());
                     x.mount_sent.insert(c);
                 }
                 x.mount_sent.retain(|c| x.viewers.contains(c));
             }
             _ => {
+                // 乗り物が死んだ・消えた（BDS 1.26.70.3: immediate あり・rider_initiated あり）
+                let rideable = seat.is_some();
                 for &c in &x.mount_sent {
-                    out.push(c, pk::set_actor_link(v as i64, r as i64, 0, true, false));
+                    out.push(c, pk::set_actor_link(v as i64, r as i64, 0, true, rideable));
                 }
                 x.mount_sent.clear();
                 x.mount = None;

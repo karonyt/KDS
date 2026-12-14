@@ -236,7 +236,7 @@ impl Engine {
             let be_ps = unload_bes(t, w, blocks.iter().chain(breaks.iter()));
             w.fx(Fx::Be(p, arm_be(p, 1, 0.0, 0.0, sticky, &push, &destroy)));
             // 頭はピストンの位置から出る
-            w.fx(Fx::Shove(push.iter().copied().chain([p]).collect(), face, 0.5));
+            w.fx(Fx::Shove(push.iter().copied().chain([p]).collect(), face, 0.5, true));
             self.moves.insert(p, Move { extend: true, face, sticky, blocks, breaks, step: 0, bes: vec![], be_ps });
             self.task(now + 1, Task::Piston(p));
         } else if !powered && extended {
@@ -259,7 +259,7 @@ impl Engine {
             let be_ps = unload_bes(t, w, blocks.iter());
             w.fx(Fx::Be(p, arm_be(p, 3, 1.0, 1.0, sticky, &attached, &[])));
             if !attached.is_empty() {
-                w.fx(Fx::Shove(attached.clone(), opp(face), 0.5));
+                w.fx(Fx::Shove(attached.clone(), opp(face), 0.5, false));
             }
             self.moves.insert(p, Move { extend: false, face, sticky, blocks, breaks: vec![], step: 0, bes: vec![], be_ps });
             self.task(now + 1, Task::Piston(p));
@@ -292,7 +292,7 @@ impl Engine {
                     from.push(p);
                 }
                 if !from.is_empty() {
-                    w.fx(Fx::Shove(from, d, 1.0));
+                    w.fx(Fx::Shove(from, d, 1.0, m.extend));
                 }
                 // 動かす物に付いていた物（横の松明など）の支えを確かめ直す
                 w.fx(Fx::Support(m.blocks.iter().map(|(q, _)| *q).collect()));
@@ -370,6 +370,16 @@ impl Engine {
                             w.set_be(dst, None);
                         }
                         self.put(t, w, dst, r);
+                        // 動かされたオブザーバーは、着いた所で 1 回光る（BDS 1.26.70.3: 押す・引くどちらも。tools/use-cmp/obsclock.py）。
+                        // 光ったまま動かされたものは消す予約をし直す（元の所の予約は別のブロックに当たって消えていた。
+                        // 向かい合わせのクロックを押すと、光ったまま止まっていた）
+                        if let K::Observer { on, .. } = t.kind(r) {
+                            if on {
+                                self.task(now + 2, Task::ObsOff(dst));
+                            } else if self.obs_pending.insert(dst) {
+                                self.task((now + 2) | 1, Task::ObsOn(dst));
+                            }
+                        }
                         if let Some(mut be) = ent {
                             be.0.retain(|(k, _)| k != "forceunpair");
                             w.set_be(dst, Some(be.clone()));

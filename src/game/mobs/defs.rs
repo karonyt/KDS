@@ -71,6 +71,80 @@ pub struct RideDef {
     pub control: Control,
     /// 鞍が要る
     pub saddle: bool,
+    /// minecraft:rideable の seats（BDS 1.26.70.3 と同じ扱い。seat_for）
+    pub seats: Vec<Seat>,
+    /// seat_count（乗れる人数）
+    pub seat_count: usize,
+    /// family_types（乗れる種類。空なら何でも）
+    pub families: Vec<String>,
+}
+
+/// 席 1 つ（minecraft:rideable の seats の 1 つ）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seat {
+    pub pos: [f32; 3],
+    /// min_rider_count・max_rider_count（この席を使う人数。BDS の既定は 0・seat_count）
+    pub min: u8,
+    pub max: u8,
+    /// lock_rider_rotation（度。無ければ None = BDS の 181）
+    pub lock: Option<f32>,
+    /// rotate_rider_by（度。人に対して決まる値。Molang の式はプレイヤーとして計算した値）
+    pub rotate: Option<f32>,
+    /// rotate_rider_by が `query.has_any_family(…) ? a : b` のとき（仲間の名前・当たったときの値・外れたときの値）。
+    /// モブが乗ったときはその仲間で決める（バニラのボートの 2 人乗りの席: ブタは 0、ゾンビ・プレイヤーは −90）
+    pub rotate_fam: Option<(Vec<String>, f32, f32)>,
+}
+
+impl Seat {
+    /// 乗る者の仲間（type_family）で決まる rotate_rider_by
+    pub fn rotate_for(&self, families: &[String]) -> Option<f32> {
+        match &self.rotate_fam {
+            Some((fams, yes, no)) => Some(if families.iter().any(|f| fams.contains(f)) { *yes } else { *no }),
+            None => self.rotate,
+        }
+    }
+}
+
+impl RideDef {
+    /// 席 1 つだけの乗り物（mobs.json の seat）
+    pub fn single(seat: [f32; 3], control: Control, saddle: bool) -> Self {
+        RideDef { seat, control, saddle, seats: vec![Seat { pos: seat, min: 0, max: 1, lock: None, rotate: None, rotate_fam: None }], seat_count: 1, families: vec![] }
+    }
+
+    /// i 番目（乗った順・0 から）の人の席。n 人乗っているとき。
+    /// BDS 1.26.70.3 で測った（12/13）: min_rider_count ≤ n ≤ max_rider_count の席を書いた順に並べ、その i 番目。
+    /// 無ければ None（BDS は位置 [0,0,0]・向きの固定なしで乗せる。3 席の試験で 3 人目）
+    pub fn seat_for(&self, i: usize, n: usize) -> Option<&Seat> {
+        self.seats.iter().filter(|s| (s.min as usize) <= n && n <= s.max as usize).nth(i)
+    }
+}
+
+/// バニラの乗り物の席（BDS 1.26.70 の行動パックの minecraft:rideable。mobs.json には 1 つめの席しか無い）
+pub fn vanilla_seats(id: &str) -> Option<(usize, Vec<Seat>)> {
+    let s = |pos: [f32; 3], min: u8, max: u8, lock: Option<f32>, rotate: Option<f32>| Seat { pos, min, max, lock, rotate, rotate_fam: None };
+    // ボートの 2 人乗りの席の rotate_rider_by（`query.has_any_family(…) ? -90 : 0`）
+    let fam = |list: &[&str]| Some((list.iter().map(|x| x.to_string()).collect::<Vec<_>>(), -90.0, 0.0));
+    const BOAT_FAMS: [&str; 15] = ["blaze", "creeper", "enderman", "illager", "magmacube", "piglin", "player", "skeleton", "slime", "villager", "wandering_trader", "witch", "zombie", "zombie_pigman", "happy_ghast"];
+    Some(match id {
+        // 竹のいかだは高さが違う（[0, 0.1, 0]）が、KDS は木の種類（Variant）で分けていないので普通のボートの値
+        "minecraft:boat" => (
+            2,
+            vec![
+                s([0.0, -0.2, 0.0], 0, 1, Some(90.0), Some(-90.0)),
+                Seat { rotate_fam: fam(&BOAT_FAMS), ..s([0.2, -0.2, 0.0], 2, 2, Some(90.0), Some(-90.0)) },
+                Seat { rotate_fam: fam(&BOAT_FAMS), ..s([-0.6, -0.2, 0.0], 2, 2, Some(90.0), Some(-90.0)) },
+            ],
+        ),
+        // チェスト付きボートの式には happy_ghast が無い
+        "minecraft:chest_boat" => (1, vec![Seat { rotate_fam: fam(&BOAT_FAMS[..14]), ..s([0.2, -0.2, 0.0], 0, 1, Some(90.0), Some(-90.0)) }]),
+        "minecraft:camel" | "minecraft:camel_husk" => (2, vec![s([0.0, 1.905, 0.5], 0, 2, None, None), s([0.0, 1.905, -0.5], 1, 2, None, None)]),
+        "minecraft:happy_ghast" => (
+            4,
+            vec![s([0.0, 3.8, 1.7], 0, 4, None, None), s([-1.7, 3.8, 0.0], 1, 4, None, None), s([0.0, 3.8, -1.7], 2, 4, None, None), s([1.7, 3.8, 0.0], 3, 4, None, None)],
+        ),
+        "minecraft:cushion" => (1, vec![s([0.0, 0.0625, 0.0], 0, 1, None, Some(-90.0))]),
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -537,7 +611,12 @@ fn def_of(v: &Value) -> MobDef {
             x if x.starts_with("item:") => Control::Item(x[5..].to_string()),
             _ => Control::None,
         };
-        RideDef { seat, control, saddle: r.get("saddle").and_then(|x| x.as_bool()).unwrap_or(false) }
+        let mut rd = RideDef::single(seat, control, r.get("saddle").and_then(|x| x.as_bool()).unwrap_or(false));
+        if let Some((n, seats)) = v.get("id").and_then(|x| x.as_str()).and_then(vanilla_seats) {
+            rd.seat_count = n;
+            rd.seats = seats;
+        }
+        rd
     });
     let professions = v
         .get("trades")
@@ -706,6 +785,11 @@ fn nether_end_fixes(d: &mut MobDef) {
                 d.attack = 3.0;
             }
         }
+        // シュルカー: 落ちない・動かない（くっつく所とテレポートは shulker.rs）
+        "minecraft:shulker" => {
+            d.gravity = false;
+            d.must_see = true;
+        }
         // ガスト: 飛んで火の玉（大）を撃つ
         "minecraft:ghast" => {
             d.flies = true;
@@ -714,8 +798,7 @@ fn nether_end_fixes(d: &mut MobDef) {
         }
         // ブレイズ: 浮いて小さな火の玉（ranged_mode: 3〜5 秒・届く 48 だが狙うのは follow の 48 → 32 まで）
         "minecraft:blaze" => {
-            d.flies = true;
-            d.gravity = false;
+            // 重力あり・ゆっくり降りる（mod.rs）
             d.ranged = Some(("minecraft:small_fireball".into(), 3.0, 5.0, 16.0));
             d.brain = Brain::Ranged;
         }
@@ -827,7 +910,12 @@ impl MobTables {
                 d.loot = None;
                 d.families = vec!["cushion".into(), "inanimate".into(), "actor".into()];
                 d.category = String::new();
-                d.ride = Some(RideDef { seat: [0.0, 0.0625, 0.0], control: Control::None, saddle: false });
+                let mut rd = RideDef::single([0.0, 0.0625, 0.0], Control::None, false);
+                if let Some((n, seats)) = vanilla_seats("minecraft:cushion") {
+                    rd.seat_count = n;
+                    rd.seats = seats;
+                }
+                d.ride = Some(rd);
                 by_id.insert(d.id.clone(), defs.len());
                 defs.push(d);
             }
@@ -1414,5 +1502,41 @@ mod loot_names {
         }
         println!("読み替えている昔の名前: {old:?}");
         assert!(bad.is_empty(), "アイテム表に無い名前: {bad:?}");
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+
+    /// 席の選び方（BDS 1.26.70.3 で撮った 12/13 の並びと同じ）
+    #[test]
+    fn seat_for_like_bds() {
+        let (n, seats) = vanilla_seats("minecraft:boat").unwrap();
+        let mut b = RideDef::single([0.0, -0.2, 0.0], Control::Vehicle, false);
+        b.seat_count = n;
+        b.seats = seats;
+        // 1 人: 真ん中。2 人: 1 人目が前 0.2・2 人目が後ろ −0.6
+        assert_eq!(b.seat_for(0, 1).unwrap().pos, [0.0, -0.2, 0.0]);
+        assert_eq!(b.seat_for(0, 2).unwrap().pos, [0.2, -0.2, 0.0]);
+        assert_eq!(b.seat_for(1, 2).unwrap().pos, [-0.6, -0.2, 0.0]);
+        // 3 席（0〜1 人の席・2〜3 人の席 2 つ）: 3 人目は合う席が無い（BDS は [0,0,0]）
+        let s = |pos: [f32; 3], min, max| Seat { pos, min, max, lock: None, rotate: None, rotate_fam: None };
+        let mut r = RideDef::single([0.0; 3], Control::None, false);
+        r.seats = vec![s([0.0, 0.5, 0.0], 0, 1), s([0.4, 0.6, 0.3], 2, 3), s([-0.4, 0.7, -0.3], 2, 3)];
+        assert_eq!(r.seat_for(0, 2).unwrap().pos, [0.4, 0.6, 0.3]);
+        assert_eq!(r.seat_for(1, 2).unwrap().pos, [-0.4, 0.7, -0.3]);
+        assert!(r.seat_for(2, 3).is_none());
+    }
+
+    /// ボートの 2 人乗りの席の rotate_rider_by は乗る者の仲間で決まる（BDS 1.26.70.3: ゾンビ −90・ブタ 0。1 人の席は誰でも −90）
+    #[test]
+    fn boat_rotate_by_family() {
+        let (_, seats) = vanilla_seats("minecraft:boat").unwrap();
+        let f = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(seats[0].rotate_for(&f(&["pig", "mob"])), Some(-90.0));
+        assert_eq!(seats[1].rotate_for(&f(&["zombie", "undead", "monster", "mob"])), Some(-90.0));
+        assert_eq!(seats[1].rotate_for(&f(&["pig", "mob"])), Some(0.0));
+        assert_eq!(seats[2].rotate_for(&f(&["player"])), Some(-90.0));
     }
 }

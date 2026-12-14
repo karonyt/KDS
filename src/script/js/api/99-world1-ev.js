@@ -117,8 +117,11 @@
                 const ev = { block: b, dimension: b.dimension, face: ["Down", "Up", "North", "South", "West", "East"][a.face] ?? "Up", permutationToPlace: perm, player: E_(a.player), cancel: !!a.cancel };
                 roDepth++;
                 try { W1.bcFire(perm, "beforeOnPlayerPlace", ev); } finally { roDepth--; }
-                if (!!ev.cancel === !!a.cancel) return r;
+                const np = ev.permutationToPlace;
+                const swap = np !== perm && np && typeof np._r === "number" && np._r >= 0;
+                if (!!ev.cancel === !!a.cancel && !swap) return r;
                 a.cancel = !!ev.cancel;
+                if (swap) a.place = np._r;
                 return JSON.stringify(a);
             };
         }

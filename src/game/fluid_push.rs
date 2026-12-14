@@ -1,0 +1,244 @@
+//! 流れる水がエンティティを押す（落ちている物・経験値のオーブ。12/14 Earth「落ちた物が水流で流れない」）。
+//! 前の KDS は水を見ておらず、仕分け機・水流の回収路で物が止まっていた。
+//!
+//! 流れの向きはバニラ（Java の FlowingFluid.getFlow と同じ形。統合版も同じ向きになる）:
+//! 横の 4 マスの水の高さとの差を向きごとに足す。隣が水でなく通れるなら、その下の水の高さ − 8/9 と比べる（落ち口へ向かう）。
+//! 落ちる水（liquid_depth の 8 の位）は、横が固い面なら真下へ強く押す。最後に長さ 1 にする。
+//! 高さは 水源 8/9・流れ (8 − 段)/9（段 = liquid_depth の下 3 ビット）・落ちる水 8/9。
+//! 押す強さ・水の中の動き（浮き・抵抗）は BDS 1.26.70.3 で測った値（tools/use-cmp/waterflow.py）。
+
+use super::session::Shared;
+use super::survival::Kind;
+
+/// 1 マスの水の高さ（水でなければ None）。上も水なら 1（Java の getHeight と同じ）
+fn height(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, p: [i32; 3]) -> Option<f32> {
+    let d = match sh.body.kinds.get(&get(p)) {
+        Some(Kind::Water(d)) => *d,
+        _ => return None,
+    };
+    Some(own_height(d))
+}
+
+fn own_height(d: u8) -> f32 {
+    if d >= 8 {
+        8.0 / 9.0
+    } else {
+        (8 - (d & 7)) as f32 / 9.0
+    }
+}
+
+/// 上も水なら 1（水面の高さを見るとき）
+fn surface(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, p: [i32; 3]) -> Option<f32> {
+    let h = height(sh, get, p)?;
+    Some(if height(sh, get, [p[0], p[1] + 1, p[2]]).is_some() { 1.0 } else { h })
+}
+
+fn blocks_motion(sh: &Shared, r: u32) -> bool {
+    r != sh.air && sh.tables.blocks.get(&r).is_none_or(|b| !b.boxes.is_empty())
+}
+
+/// そのマスの水の流れの向き（長さ 1・水が無い/平らなら 0）
+pub fn flow(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, p: [i32; 3]) -> [f32; 3] {
+    let d = match sh.body.kinds.get(&get(p)) {
+        Some(Kind::Water(d)) => *d,
+        _ => return [0.0; 3],
+    };
+    let own = own_height(d);
+    let mut v = [0.0f32; 3];
+    const DIRS: [[i32; 2]; 4] = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+    for [dx, dz] in DIRS {
+        let q = [p[0] + dx, p[1], p[2] + dz];
+        let g = match height(sh, get, q) {
+            Some(h) => own - h,
+            None => {
+                let r = get(q);
+                // 隣が水でない固い物なら押さない。通れるなら、その下の水へ落ちていく
+                if blocks_motion(sh, r) || sh.body.kinds.get(&r).is_some_and(|k| matches!(k, Kind::Lava)) {
+                    0.0
+                } else {
+                    match height(sh, get, [q[0], q[1] - 1, q[2]]) {
+                        Some(h) => own - (h - 8.0 / 9.0),
+                        None => 0.0,
+                    }
+                }
+            }
+        };
+        v[0] += dx as f32 * g;
+        v[2] += dz as f32 * g;
+    }
+    if d >= 8 {
+        for [dx, dz] in DIRS {
+            let q = [p[0] + dx, p[1], p[2] + dz];
+            if blocks_motion(sh, get(q)) || blocks_motion(sh, get([q[0], q[1] + 1, q[2]])) {
+                v = norm(v);
+                v[1] -= 6.0;
+                break;
+            }
+        }
+    }
+    norm(v)
+}
+
+fn norm(v: [f32; 3]) -> [f32; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l < 1e-4 {
+        [0.0; 3]
+    } else {
+        [v[0] / l, v[1] / l, v[2] / l]
+    }
+}
+
+/// 体（下の端 min・幅の半分 half・高さ h）が水に入っている深さ（水面 − 体の下端。入っていなければ 0）と、押す向き（長さ 1）。
+/// Java の updateFluidHeightAndDoFluidPushing と同じく、体に触れる水のマスの流れを足して数で割る（浅い所は深さを掛ける）。
+pub fn push(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32; 3], half: f32, bottom: f32, h: f32) -> (f32, [f32; 3]) {
+    let e = 0.001;
+    let (x0, x1) = ((center[0] - half + e).floor() as i32, (center[0] + half - e).floor() as i32);
+    let (z0, z1) = ((center[2] - half + e).floor() as i32, (center[2] + half - e).floor() as i32);
+    let (y0, y1) = ((bottom + e).floor() as i32, (bottom + h - e).floor() as i32);
+    let mut depth = 0.0f32;
+    let mut sum = [0.0f32; 3];
+    let mut n = 0;
+    for x in x0..=x1 {
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                let Some(top) = surface(sh, get, [x, y, z]) else { continue };
+                let top = y as f32 + top;
+                if top < bottom {
+                    continue;
+                }
+                let dd = top - bottom;
+                depth = depth.max(dd);
+                let mut f = flow(sh, get, [x, y, z]);
+                if dd < 0.4 {
+                    f = [f[0] * dd, f[1] * dd, f[2] * dd];
+                }
+                sum = [sum[0] + f[0], sum[1] + f[1], sum[2] + f[2]];
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        sum = [sum[0] / n as f32, sum[1] / n as f32, sum[2] / n as f32];
+    }
+    (depth, norm(sum))
+}
+
+/// 体の下の端か真ん中が水のマスにあるか（安い下見。水が無ければ push を呼ばない）
+pub fn touching(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32; 3], _half: f32, bottom: f32, h: f32) -> bool {
+    let (x, z) = (center[0].floor() as i32, center[2].floor() as i32);
+    [bottom + 0.001, bottom + h * 0.5].iter().any(|y| matches!(sh.body.kinds.get(&get([x, y.floor() as i32, z])), Some(Kind::Water(_))))
+}
+
+/// これより深く沈んでいれば浮く（BDS の水路の底で、段 5（水の高さ 3/9）までは浮き、段 6（2/9）・段 7 では底を流れた）
+pub const FLOAT_DEPTH: f32 = 0.25;
+/// 浮く強さ（1 tick に足す上向きの速さ。BDS の水路で 1 tick ごとに約 0.001 ずつ上がる速さが増えた）
+pub const ITEM_BUOY: f32 = 0.001;
+/// 流れが押す強さ（1 tick に足す速さ。BDS の水路で 0.0140〜0.0142 と測れた）
+pub const ITEM_PUSH: f32 = 0.014;
+
+/// 落ちている物の、水の中の 1 tick（動かす前・前の tick の摩擦のあと）。深さ depth・流れの向き f（長さ 1）。
+/// 沈んでいれば水の抵抗 0.99 と浮き、浅ければふつうの重力。どちらでも流れに押される。
+/// BDS の水路（tools/use-cmp/waterflow.py）: 浮いている物の 1 tick の動き d は d' = 0.98 × 0.99 × d + 0.014、
+/// 底を流れる物は d' = 0.6 × 0.98 × d + 0.014（落ち着くと 0.034）
+pub fn item_in_water(vel: &mut [f32; 3], depth: f32, f: [f32; 3]) {
+    if depth > FLOAT_DEPTH {
+        vel[0] *= 0.99;
+        vel[2] *= 0.99;
+        if vel[1] < 0.06 {
+            vel[1] += ITEM_BUOY;
+        }
+    } else {
+        vel[1] -= 0.04;
+    }
+    add_push(vel, f, ITEM_PUSH);
+}
+
+/// 地面の滑りやすさ（落ちている物の摩擦 = これ × 0.98。BDS の氷の水路で 1 tick に 0.96 倍ずつ遅くなった）
+pub fn slipperiness(name: &str) -> f32 {
+    match name {
+        "ice" | "packed_ice" | "frosted_ice" => 0.98,
+        "blue_ice" => 0.989,
+        "slime" => 0.8,
+        _ => 0.6,
+    }
+}
+
+/// 押す（向き f は長さ 1。BDS では浅い所でも強さは同じだった＝段 7 の水でも 0.014）
+pub fn add_push(vel: &mut [f32; 3], f: [f32; 3], k: f32) {
+    for i in 0..3 {
+        vel[i] += f[i] * k;
+    }
+}
+
+/// 体の箱がブロックの当たりの箱に重なるか（横に動くときの壁）
+pub fn box_hits(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32; 3], half: f32, bottom: f32, h: f32) -> bool {
+    let e = 0.001;
+    let (lo, hi) = ([center[0] - half + e, bottom + e, center[2] - half + e], [center[0] + half - e, bottom + h - e, center[2] + half - e]);
+    for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
+        for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
+            for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
+                let r = get([x, y, z]);
+                if r == sh.air {
+                    continue;
+                }
+                for b in sh.tables.boxes(r, sh.air) {
+                    let (bl, bh) = ([x as f32 + b[0], y as f32 + b[1], z as f32 + b[2]], [x as f32 + b[3], y as f32 + b[4], z as f32 + b[5]]);
+                    if (0..3).all(|i| lo[i] < bh[i] && hi[i] > bl[i]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1 tick: 水の中の速さの変わり方 → 動く → 摩擦（entities.rs と同じ順）。戻り値は動いた量
+    fn step(v: &mut [f32; 3], depth: f32, f: [f32; 3], fr: f32) -> f32 {
+        item_in_water(v, depth, f);
+        let d = v[0];
+        v[0] *= fr;
+        d
+    }
+
+    #[test]
+    fn floating_item_matches_bds() {
+        // BDS 1.26.70.3 の水路（浮いている物）: 1 tick の動き 0.0635 → 0.0755 → 0.0869 → 0.0984 → 0.1091
+        // 0.0635 動いた直後（そのあとの摩擦 0.98 から）
+        let mut v = [0.0635 * 0.98, 0.0, 0.0];
+        let mut got = vec![];
+        let f = [1.0, 0.0, 0.0];
+        for _ in 0..4 {
+            got.push(step(&mut v, 0.5, f, 0.98));
+        }
+        for (g, b) in got.iter().zip([0.0755f32, 0.0869, 0.0984, 0.1091]) {
+            assert!((g - b).abs() < 0.0015, "{got:?}");
+        }
+    }
+
+    #[test]
+    fn item_on_floor_settles_like_bds() {
+        // 浅い水の底を流れる物は 1 tick 0.034 で落ち着く（BDS）
+        let mut v = [0.28, 0.0, 0.0];
+        let mut d = 0.0;
+        for _ in 0..60 {
+            d = step(&mut v, 0.2, [1.0, 0.0, 0.0], slipperiness("stone") * 0.98);
+            v[1] = 0.0;
+        }
+        assert!((d - 0.034).abs() < 0.001, "{d}");
+    }
+
+    #[test]
+    fn sinks_until_submerged() {
+        let mut v = [0.0; 3];
+        item_in_water(&mut v, 0.2, [0.0; 3]);
+        assert!(v[1] < -0.03);
+        let mut v = [0.0; 3];
+        item_in_water(&mut v, 0.3, [0.0; 3]);
+        assert!((v[1] - ITEM_BUOY).abs() < 1e-6);
+    }
+}

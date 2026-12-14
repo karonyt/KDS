@@ -138,8 +138,12 @@ fn cane_ok(tk: &mut Tk, p: [i32; 3]) -> bool {
         if !(soil(name(tk, b)) || matches!(name(tk, b), "sand" | "red_sand" | "suspicious_sand")) {
             return false;
         }
+        // 横に水（第 2 層の水も）・海草・昆布・薄氷（src/game/blocks/place.rs の can_stay と同じ。BDS 1.26.70.3 で置ける物）
         return HORIZ.iter().any(|&d| {
-            tk.liquid(add(below, d)).is_some_and(|(r, _)| matches!(tk.info(r).k, K::Liquid { t: Liq::Water, .. }))
+            let q = add(below, d);
+            let r = tk.get(q);
+            matches!(name(tk, r), "seagrass" | "kelp" | "bubble_column" | "frosted_ice")
+                || tk.liquid(q).is_some_and(|(r, _)| matches!(tk.info(r).k, K::Liquid { t: Liq::Water, .. }))
         });
     }
 }

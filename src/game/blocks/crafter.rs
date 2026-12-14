@@ -46,6 +46,9 @@ pub fn tag_has(tag: &str, name: &str) -> bool {
         "glass" => n == "glass" || n.ends_with("_glass"),
         "arrows" => n == "arrow",
         "boats" | "boat" => n.ends_with("_boat"),
+        "egg" => matches!(n, "egg" | "blue_egg" | "brown_egg"),
+        "metal_nuggets" => matches!(n, "iron_nugget" | "gold_nugget" | "copper_nugget"),
+        "mushrooms_for_stew" => matches!(n, "brown_mushroom" | "red_mushroom"),
         _ => false,
     }
 }
@@ -54,7 +57,14 @@ fn fits(d: &Descriptor, s: Option<&Stack>, t: &Tables) -> bool {
     match (d, s) {
         (Descriptor::Any, None) => true,
         (Descriptor::Any, Some(_)) | (_, None) => false,
-        (Descriptor::Item { name, meta }, Some(s)) => t.name(s.id) == name && meta.is_none_or(|m| m == s.meta || t.info(s.id).is_some_and(|i| i.durability > 0)),
+        (Descriptor::Item { name, meta }, Some(s)) => {
+            // CraftingData の名前は「名前:値」の形もある（minecraft:sand:0・minecraft:milk_bucket:0・minecraft:arrow:0 など。値は meta と同じ）
+            let (name, meta) = match name.rsplit_once(':').filter(|(n, v)| n.contains(':') && v.parse::<u32>().is_ok()) {
+                Some((n, v)) => (n, Some(v.parse::<u32>().unwrap())),
+                None => (name.as_str(), *meta),
+            };
+            t.name(s.id) == name && meta.is_none_or(|m| m == s.meta || t.info(s.id).is_some_and(|i| i.durability > 0))
+        }
         (Descriptor::Tag(tag), Some(s)) => tag_has(tag, t.name(s.id)),
         (Descriptor::Other, Some(_)) => false,
     }
@@ -126,10 +136,28 @@ fn shapeless(r: &Recipe, grid: &[Option<Stack>; 9], t: &Tables) -> bool {
     go(0, &need, &have, &mut used, t)
 }
 
-/// 3×3 から作れる物（作業台のレシピ）
+/// 3×3 から作れる物（作業台のレシピ。特別なレシピも）
 pub fn find(t: &Tables, grid: &[Option<Stack>; 9]) -> Option<Stack> {
+    plan(t, grid).map(|x| x.0)
+}
+
+/// 3×3 から作れる物と、写し元の場所（署名した本・模様の旗。中には残さず出来上がりのあとに出す）。
+/// 表のレシピに無ければ作業台の特別なレシピ（craft_special.rs。BDS の multi）も見る（BDS 1.26.70.3 のクラフターは本の写しも作る）
+pub fn plan(t: &Tables, grid: &[Option<Stack>; 9]) -> Option<(Stack, Vec<usize>)> {
     if grid.iter().all(|x| x.is_none()) {
         return None;
+    }
+    let cells: Vec<crate::game::craft_special::Cell> =
+        grid.iter().enumerate().filter_map(|(i, x)| x.clone().filter(|s| !s.is_empty()).map(|st| crate::game::craft_special::Cell { slot: i, x: i % 3, y: i / 3, st })).collect();
+    let special = crate::game::craft_special::find(t, &cells);
+    // 花火・花火の星は表のレシピ（paper_sulphur_*）にも当たるが、表の出来上がりは NBT（Flight・色）を持たない。
+    // 中身は特別なレシピの方で作る（BDS 1.26.70.3 のクラフター: 紙 + 火薬 → Fireworks{Explosions:[], Flight:1} が 3 本）
+    if let Ok(sp) = &special {
+        if sp.kind.starts_with("firework") {
+            let mut o = sp.out.clone();
+            o.stack_id = 0;
+            return Some((o, vec![]));
+        }
     }
     let mut ids: Vec<&u32> = t.recipes.keys().collect();
     ids.sort();
@@ -142,10 +170,31 @@ pub fn find(t: &Tables, grid: &[Option<Stack>; 9]) -> Option<Stack> {
         if ok {
             let mut o = r.outputs[0].clone();
             o.stack_id = 0;
-            return Some(o);
+            // シュルカーボックス・バンドルの染め直し（BDS の user_data_shapeless）: 中身を引き継ぐ
+            if t.user_data_recipes.contains(id) {
+                crate::game::craft_special::carry_user_data(t, &cells, &mut o);
+            }
+            return Some((o, vec![]));
         }
     }
-    None
+    match special {
+        // 革の防具を染めるのは Java の作業台だけ（統合版は大釜）
+        Ok(sp) if sp.kind != "armor_dye" && sp.out.count <= t.max_count(sp.out.id) => {
+            let mut o = sp.out;
+            o.stack_id = 0;
+            if sp.kind == "book_clone" {
+                // BDS 1.26.70.3 のクラフターは写しに表示名「§o§f<題>§r」を付ける（作業台では測っていない）
+                if let Some(tag) = o.nbt.as_mut() {
+                    let title = tag.str("title").unwrap_or("").to_string();
+                    let mut disp = tag.compound("display").cloned().unwrap_or_default();
+                    disp.insert("Name", Value::String(format!("§o§f{title}§r")));
+                    tag.insert("display", Value::Compound(disp));
+                }
+            }
+            Some((o, sp.keep))
+        }
+        _ => None,
+    }
 }
 
 /// 使ったあとに残る物
@@ -176,7 +225,7 @@ pub fn craft(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut
     for (i, g) in grid.iter_mut().enumerate() {
         *g = me.items.get(i).cloned().flatten().filter(|x| !x.is_empty());
     }
-    let Some(result) = find(t, &grid) else {
+    let Some((result, keep)) = plan(t, &grid) else {
         out.broadcast(sessions, &super::sound("crafter.fail", p, -1), None);
         let mut bw = shared.bw().lock().unwrap();
         acc.close(&mut bw, sessions, out, me);
@@ -185,7 +234,10 @@ pub fn craft(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut
     let mut outs = vec![result];
     for i in 0..9 {
         if let Some(s) = me.items[i].as_mut().filter(|x| !x.is_empty()) {
-            if let Some(r) = remainder(t, s) {
+            if keep.contains(&i) {
+                // 写し元（署名した本など）は作業台では残るが、クラフターは中に残さず出来上がりのあとに前へ出す（BDS 1.26.70.3）
+                outs.push(Stack { count: 1, stack_id: 0, ..s.clone() });
+            } else if let Some(r) = remainder(t, s) {
                 outs.push(r);
             }
             s.count -= 1;

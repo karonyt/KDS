@@ -75,6 +75,19 @@ karo.nearby.remove(id);
 - 範囲は足の位置で決める。調べるのは足のブロックが変わった時と範囲を足した・消した時だけ（チャンクごとの表で引く。256 チャンクより広い範囲は毎回調べる）。
 - 近くは、見張る種類のモブ（とプレイヤー）だけを毎 tick 比べる（見張りの数 × その種類の数 × 人数）。
 
+### 能力の印（karo.abilities）
+
+```js
+karo.abilities.set(player, { build: false, mine: false, doors: false, containers: false }); // false の印を外す
+karo.abilities.reset(player);   // 全部戻す
+karo.abilities.get(player);     // { build, mine, doors, containers, attackPlayers, attackMobs }（外していれば false）
+```
+
+- UpdateAbilities の基本の層の値から外すだけ（層・速さ・権限は BDS と同じ形のまま）。ゲームモード・op・飛行の値はそのままで、reset で元に戻る。
+- ゲームモードを変えても残る（送り直すたびに外す）。入り直すと全部戻る（アドオンが入ったときに付け直す）。
+- 実機は印の無い操作を予測しない（扉が一瞬開く・ブロックが一瞬消える、が起きない）。サーバーも同じ印で断る（壊す・置く・扉/スイッチ・入れ物・人/モブを殴る）。
+- 変わらない set は何も送らない。
+
 ### 入力（押した・離した）
 
 | 名前 | いつ | 欄 |
@@ -157,7 +170,7 @@ karo で出ている（src/script/events.rs の explosion_before・exploded、ho
 |---|---|---|---|---|---|
 | `containerOpen` | 入れ物・作業ブロックの画面を開く（チェスト・樽・シュルカー・かまど類・醸造台・ホッパー・ドロッパー・ディスペンサー・クラフター・エンダーチェスト・作業台・金床・エンチャント台・砥石・鍛冶台・石切台・機織り機・地図製作台・ビーコン・パックの作業台）、モブの持ち物（馬・ロバ・ラバ・ラマ・チェスト付きトロッコ・ホッパー付きトロッコ・チェスト付きボート）を開く | `player`・`block`（ブロックのとき）・`entity`（モブのとき）・`dimension`・`containerType`（ブロックかモブの typeId）。options `{ containerTypes }` | before: 開かない（画面を出さない。ふたも開かない） | 出る（同じ道） | 購読が無ければビットを見るだけ |
 | `containerItemMove` | 画面の中で物を動かした（どこから・どこへ・何を何個） | `player`・`itemStack`（動いた数）・`amount`・`from {type, slot}`・`to {type, slot}`・`containerType`・`block`/`entity`（開いている入れ物）・`dimension`。options `{ containerTypes, includePlayerInventory }` | before: 動かさない（統合版は要求を丸ごと断って持ち物を送り直す。Java はクリックの前へ戻して送り直す） | 出る（クリックの前後の差から） | 購読が無ければビットを見るだけ。持ち物の中だけの動きは `includePlayerInventory` の購読があるときだけ JSON を作る |
-| `hopperItemMove` | ホッパーが物を渡した・取った・吸った、ドロッパーが前の入れ物へ入れた・前へ落とした、ディスペンサーが前へ落とした（ふつうの物） | `block`（ホッパー・ドロッパー・ディスペンサー）・`dimension`・`itemStack`・`from`・`to`（`{ type, block?, entity?, slot? }`）・`regionIds`（そのブロックが入っている範囲）。options `{ regionIds }` | before: その動きをしない（ドロッパー・ディスペンサーは失敗の音） | ワールドの動きなので人に関係なく出る | **範囲で絞る**: どの購読も `regionIds` を付けていれば、Rust がその範囲の中のブロックだけ JSON を作って JS を呼ぶ。付けない購読が 1 つでもあれば全部のホッパー（重い） |
+| `hopperItemMove` | ホッパーが物を渡した・取った・吸った、ドロッパーが前の入れ物へ入れた・前へ落とした、ディスペンサーが前へ落とした（ふつうの物） | `block`（ホッパー・ドロッパー・ディスペンサー）・`dimension`・`itemStack`・`from`・`to`（`{ type, block?, entity?, slot? }`）・`regionIds`（そのブロックが入っている範囲）。options `{ regionIds, toBlockTypes }` | before: その動きをしない（ドロッパー・ディスペンサーは失敗の音） | ワールドの動きなので人に関係なく出る | **範囲で絞る**: どの購読も `regionIds` を付けていれば、Rust がその範囲の中のブロックだけ JSON を作って JS を呼ぶ。付けない購読が 1 つでもあれば全部のホッパー（重い）。**行き先の種類で絞る**: `toBlockTypes`（`*` は何文字でも）を付けると、行き先（to）がその種類のブロックの動きだけ。どの購読も付けていれば、Rust が当たらない動きの JSON を作らず JS も呼ばない（自分も前のブロックも当たらないホッパーは何も用意しない）。toBlockTypes を知らない古い KDS では、オプションが無視されて全部来る（購読の中でも種類を確かめること） |
 
 - `from.type`・`to.type`（containerItemMove）: `container`（開いている入れ物の場所。エンダーチェスト・モブの持ち物も）・`ui`（作業台・金床などの入れる場所と、持ち物の 2×2 のクラフト。統合版の UI の窓）・
   `inventory`（持ち物 0〜35。0〜8 がホットバー）・`armor`（0 頭〜3 足）・`offhand`・`cursor`（手で掴んでいる物）・`bundle`（バンドルの中）・`drop`（捨てた）・`destroy`（クリエイティブで消した）。

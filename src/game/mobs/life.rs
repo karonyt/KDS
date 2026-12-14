@@ -115,7 +115,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                 }
             }
             let Some((b, d2)) = best else { continue };
-            if d2 < 2.0 * 2.0 {
+            // 2.75 ブロックまで寄れば子ができる。BDS 1.26.70.3 で動けなくした（slowness 255）豚 2 頭で測ると、2.5 は生まれ 2.9 は生まれない（12/14）。
+            // 前は 2 で、体の幅が 1.9 のスニッファーは押し合って 2.4 で止まり、恋のまま子が生まれなかった（12/14 運営）
+            if d2 < 2.75 * 2.75 {
                 used.insert(a);
                 used.insert(b);
                 breed(m, shared, ents, sessions, out, rng, a, b);
@@ -178,8 +180,10 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
             let d2: f32 = (0..3).map(|i| (feet[i] - mb.pos[i]).powi(2)).sum();
             if d2 > 10.0 * 10.0 {
-                if unleash(mb, out) {
-                    let c = mb.center();
+                // 離れすぎて切れる（BDS 1.26.70.3: LeashDestroyed 1・音 lead.break・リードを落とす）
+                if unleash_why(mb, out, 1) {
+                    send_to(out, &mb.viewers, &mob_sound("lead.break", mb.center(), ""));
+                    let c = lead_drop_at(mb);
                     drop_lead(ents, shared, sessions, out, c);
                 }
             } else if d2 > 4.0 * 4.0 {
@@ -196,13 +200,77 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
 
 /// リードを外す。つないでいたら true（呼んだ側がリードを落とす）。
 pub fn unleash(mb: &mut Mob, out: &mut Outbox) -> bool {
+    unleash_why(mb, out, 0)
+}
+
+/// リードを外す（why: BDS 1.26.70.3 の LeashDestroyed の data。0 = 外した・死んだ・消えた、1 = 離れすぎて切れた）
+pub fn unleash_why(mb: &mut Mob, out: &mut Outbox, why: i32) -> bool {
     let player = mb.leash.take().is_some();
     let knot = mb.knot.take().is_some() | mb.knot_wait.take().is_some();
     if !player && !knot {
         return false;
     }
     mb.meta_dirty = true;
-    send_to(out, &mb.viewers, &pk::actor_event(mb.rid, 63, 0)); // LeashDestroyed
+    send_to(out, &mb.viewers, &pk::actor_event(mb.rid, 63, why)); // LeashDestroyed
+    true
+}
+
+/// リードを落とす所（BDS 1.26.70.3: モブの足元 + 1.125）
+pub fn lead_drop_at(mb: &Mob) -> [f32; 3] {
+    [mb.pos[0], mb.pos[1] + 1.125, mb.pos[2]]
+}
+
+/// リードでつなげるモブ（バニラの entities/*.json に minecraft:leashable がある 43 種。1.26.66）
+pub const LEASHABLE: [&str; 43] = [
+    "allay", "armadillo", "axolotl", "bee", "boat", "camel", "camel_husk", "cat", "chest_boat", "chicken", "copper_golem", "cow", "dolphin", "donkey", "fox", "frog", "glow_squid", "goat", "happy_ghast", "hoglin", "horse", "iron_golem", "llama", "mooshroom", "mule",
+    "nautilus", "ocelot", "parrot", "pig", "polar_bear", "rabbit", "sheep", "skeleton_horse", "sniffer", "snow_golem", "squid", "strider", "sulfur_cube", "trader_llama", "wolf", "zoglin", "zombie_horse", "zombie_nautilus",
+];
+
+pub fn leashable(m: &Mob) -> bool {
+    let d = m.def();
+    if d.custom.is_some() {
+        // 行動パックの独自モブは前のまま（動物の頭）
+        return d.brain == defs::Brain::Animal;
+    }
+    d.id.strip_prefix("minecraft:").is_some_and(|n| LEASHABLE.contains(&n))
+}
+
+/// 触る文字（リードを持って触れる相手は action.interact.leash、自分がつないでいる相手は unleash）
+pub fn leash_text(m: &Mob, id: ConnId, holding_lead: bool) -> Option<&'static str> {
+    if m.leash.is_some_and(|l| l.0 == id) {
+        return Some("action.interact.unleash");
+    }
+    (holding_lead && m.leash.is_none() && m.knot.is_none() && leashable(m)).then_some("action.interact.leash")
+}
+
+/// リードでつなぐ・外す（player_interact の先のほうで。BDS 1.26.70.3 ではアレイ・馬なども、ほかの触り方よりリードが先）。
+/// 外すのは素手でも何を持っていてもよい（音 lead.unleash・LeashDestroyed 0・リードを落とす）。つなぐと lead.leash・持っているリードが 1 減る。
+pub fn leash_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
+    let Some(s) = sessions.get(&id) else { return false };
+    let creative = s.game_mode == 1;
+    let player_uid = s.runtime_id as i64;
+    let lead = s.inv.held().is_some_and(|h| shared.tables.name(h.id) == "minecraft:lead");
+    let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
+    if m.dead.is_some() {
+        return false;
+    }
+    if m.leash.is_some_and(|l| l.0 == id) {
+        unleash(m, out);
+        send_to(out, &m.viewers, &mob_sound("lead.unleash", m.center(), ""));
+        let at = lead_drop_at(m);
+        if !creative {
+            drop_lead(ents, shared, sessions, out, at);
+        }
+        return true;
+    }
+    if !lead || m.leash.is_some() || m.knot.is_some() || !leashable(m) {
+        return false;
+    }
+    m.leash = Some((id, player_uid as u64));
+    m.persistent = true;
+    m.meta_dirty = true;
+    send_to(out, &m.viewers, &mob_sound("lead.leash", m.center(), ""));
+    use_held(sessions, shared, id, None, out);
     true
 }
 
@@ -309,9 +377,12 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
     }
     // 飼っている親の子は飼われて生まれる（entity_born → spawn_tame_baby。tame.rs）
     super::tame::born(m, rid, a, b);
-    if let Some(p) = m.list.get(&a) {
-        send_to(out, &p.viewers, &pk::actor_event(a, 21, 0));
-        send_to(out, &p.viewers, &mob_sound("ambient.baby", p.eye(), &p.def().id));
+    // 生まれた音: 子の目の高さで born（子の種類）。BDS 1.26.70.3 で撮った（牛: 出た所 +0.5525 = 高さ 1.3 × 子の大きさ 0.5 × 0.85）。
+    // 子は出たばかりで、まだだれにも見せていない（AddActor のあとに鳴らす = first_sounds）。前は親の ambient.baby で、生まれたのが分からなかった（12/14 実機）
+    if let Some(c) = m.list.get_mut(&rid) {
+        let h = c.def().height * c.scale();
+        let at = [c.pos[0], c.pos[1] + h * 0.85, c.pos[2]];
+        c.first_sounds.push(("born", at));
     }
     if super::dbg() {
         eprintln!("モブ: {} {a} と {b} から子 {child_id} {rid}（{} tick で大人）", ta.id, dur * 20);
@@ -496,26 +567,6 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         if let Some(s) = sessions.get(&id) {
             crate::script::events::name_tag(s, m, prev.as_deref());
         }
-        use_held(sessions, shared, id, None, out);
-        return true;
-    }
-    // リード（持っている人が同じなら外す）
-    if item == "minecraft:lead" || m.leash.is_some_and(|l| l.0 == id) {
-        if m.leash.is_some_and(|l| l.0 == id) {
-            unleash(m, out);
-            if !creative {
-                drop_lead(ents, shared, sessions, out, c);
-            }
-            return true;
-        }
-        // ボートにも付く（BDS 1.26.70.3: 乗らずにリードが付く）
-        if (d.brain != defs::Brain::Animal && d.vehicle != Some(defs::VehicleKind::Boat)) || m.leash.is_some() || m.knot.is_some() {
-            return false;
-        }
-        m.leash = Some((id, player_uid as u64));
-        m.persistent = true;
-        m.meta_dirty = true;
-        send_to(out, &m.viewers, &mob_sound("lead.leash", c, ""));
         use_held(sessions, shared, id, None, out);
         return true;
     }

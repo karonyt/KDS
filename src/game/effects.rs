@@ -324,6 +324,25 @@ impl Effects {
         self.list.iter().filter(|e| matches!(e.id, WIND_CHARGED | WEAVING | OOZING)).map(|e| (e.id, e.amplifier)).collect()
     }
 
+    /// 移動の速さの修正（UpdateAttributes の minecraft:movement に付ける）。BDS 1.26.70.3 で測った:
+    /// 上昇は MovementSpeed 0.2×レベル・低下は MovementSlowdown −0.15×レベル（どちらも演算 2・相手 2）。
+    /// スクリプトが速さを書いた間（move_set）は付けない
+    pub fn movement_mods(&self) -> Vec<crate::proto::packets::AttrMod> {
+        let mut v = vec![];
+        if self.move_set.is_some() {
+            return v;
+        }
+        let s = self.level(SPEED);
+        if s > 0 {
+            v.push(crate::proto::packets::AttrMod { id: "91aeaa56-376b-4498-935b-2f7f68070635", name: "MovementSpeed", amount: 0.2 * s as f32 });
+        }
+        let sl = self.level(SLOWNESS);
+        if sl > 0 {
+            v.push(crate::proto::packets::AttrMod { id: "7107de5e-7ce8-4030-940e-514c1f160890", name: "MovementSlowdown", amount: -0.15 * sl as f32 });
+        }
+        v
+    }
+
     /// 移動の速さ（minecraft:movement、基本 0.1）。dragonfly の speed/slowness と同じ掛け方。
     pub fn movement(&self) -> f32 {
         let mut v = self.move_base.unwrap_or(0.1);

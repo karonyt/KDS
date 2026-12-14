@@ -315,16 +315,54 @@ fn revert(c: &Ctx, out: &mut Outbox, id: ConnId, ps: &[[i32; 3]]) {
     }
 }
 
-/// クリックしたブロックと隣を送り直す（スクリプトが playerInteractWithBlock を止めたとき。players.rs）
+/// クリックしたブロックと隣を、それぞれ上下 1 マスずつ含めて送り直す（スクリプトが playerInteractWithBlock を止めたとき。players.rs）。
+/// クライアントはドアを上下 2 マスとも開いた形に先回りで変えるので、押したマスだけ戻すと残りの半分が開いて見えた（12/14）。
+/// BDS 1.26.70.3 も止めたときは [押した所, 上, 下, 隣, 隣の上, 隣の下] の順に 6 つ送る（tools/use-cmp/README.md「止めた使用」）
 pub fn revert_use(shared: &Shared, out: &mut Outbox, id: ConnId, pos: [i32; 3], face: u8) {
     let Some(c) = Ctx::new(shared) else { return };
-    revert(&c, out, id, &[pos, side(pos, face)]);
+    revert(&c, out, id, &revert_use_cells(pos, face));
+}
+
+pub(crate) fn revert_use_cells(pos: [i32; 3], face: u8) -> [[i32; 3]; 6] {
+    let o = side(pos, face);
+    let col = |p: [i32; 3]| [p, [p[0], p[1] + 1, p[2]], [p[0], p[1] - 1, p[2]]];
+    let (a, b) = (col(pos), col(o));
+    [a[0], a[1], a[2], b[0], b[1], b[2]]
+}
+
+#[cfg(test)]
+mod revert_use_tests {
+    #[test]
+    fn door_other_half_is_resent() {
+        // ドアの下（y=100）を西の面（face 4）から押した: BDS と同じ順に上の半分（y=101）も入る
+        assert_eq!(super::revert_use_cells([102, 100, 0], 4), [[102, 100, 0], [102, 101, 0], [102, 99, 0], [101, 100, 0], [101, 101, 0], [101, 99, 0]]);
+        // 上の半分を押したら下の半分も
+        assert!(super::revert_use_cells([102, 101, 0], 4).contains(&[102, 100, 0]));
+    }
 }
 
 fn resend_slot(sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, id: ConnId, slot: Option<u8>) {
     if let (Some(slot), Some(me)) = (slot, sessions.get(&id)) {
         out.push(id, inv::inventory_slot(0, slot as u32, &me.inv.main[slot as usize], &shared.tables));
     }
+}
+
+/// 扉・スイッチ（DoorsAndSwitches の印が要るもの。鉄の扉・鉄のトラップドアは手で開かないので入れない）
+pub(crate) fn is_door_or_switch(n: &str) -> bool {
+    ((n.ends_with("_door") || n == "wooden_door" || n == "trapdoor" || n.ends_with("_trapdoor")) && !n.starts_with("iron_"))
+        || n.ends_with("fence_gate")
+        || n == "lever"
+        || n.ends_with("button")
+}
+
+/// アドオンが外した印（karo.abilities.set）で、このブロックを触れないか（扉・スイッチ・入れ物）
+fn ability_blocked(c: &Ctx, me: &Session, pos: [i32; 3], rid: u32) -> bool {
+    use crate::proto::packets::ability::{DOORS_AND_SWITCHES, OPEN_CONTAINERS};
+    if me.ability_deny & (DOORS_AND_SWITCHES | OPEN_CONTAINERS) == 0 {
+        return false;
+    }
+    let n = c.name(rid);
+    (me.ability_denied(DOORS_AND_SWITCHES) && is_door_or_switch(n)) || (me.ability_denied(OPEN_CONTAINERS) && crate::script::kevents_cont::opens(c, pos, rid))
 }
 
 /// 触ってよいか（ビジター・スペクテイターは不可・届く距離）
@@ -397,7 +435,7 @@ fn use_on<'s>(
             eprintln!("使えない: {} {:?} air={} pos={:?}", me.identity.display_name, pos, c.is_air(clicked), me.position);
         }
         mark_unused();
-        revert(c, out, id, &[pos, other]);
+        revert(c, out, id, &revert_use_cells(pos, face));
         resend_slot(sessions, shared, out, id, slot);
         return;
     }
@@ -426,6 +464,11 @@ fn use_on<'s>(
         revert(c, out, id, &[other]);
         return;
     }
+    // 銅のゴーレムの像に素手で触る: 姿勢（Pose）を変える（src/game/ticking/copper.rs）
+    if held.is_none() && crate::game::ticking::copper::statue_touch(sessions, shared, id, pos, out) {
+        revert(c, out, id, &[other]);
+        return;
+    }
     // 銅: 斧で錆を削る・蝋を取る、ハニカムで蝋を塗る（ドアより先。src/game/ticking/copper.rs）
     if let Some(h) = held.as_ref() {
         if crate::game::ticking::copper::use_on(sessions, shared, id, pos, h, slot, out, ents, rng) {
@@ -446,8 +489,8 @@ fn use_on<'s>(
         }
     }
     let Some(me) = sessions.get(&id) else { return };
-    // 触る（スニーク中は手が空のときだけ）
-    if !me.body.sneaking || held.is_none() {
+    // 触る（スニーク中は手が空のときと、しゃがんでいても触る道具のとき。touch_first）
+    if !me.body.sneaking || held.as_ref().is_none_or(|h| touch_first(shared.tables.name(h.id))) {
         // ベッド・リスポーンアンカー（眠る・出現地点・爆発。src/game/sleep.rs）
         let done = match c.name(clicked) {
             "bed" | "straw_bed" => crate::game::sleep::use_bed(c, sessions, id, pos, clicked, ents, out),
@@ -481,6 +524,12 @@ fn use_on<'s>(
             resend_slot(sessions, shared, out, id, slot);
             return;
         }
+        // アドオンが外した印（karo.abilities.set）: 扉・スイッチ・入れ物は触らない（予測も印で止まっている）
+        if ability_blocked(c, &sessions[&id], pos, clicked) {
+            revert(c, out, id, &[pos, other]);
+            resend_slot(sessions, shared, out, id, slot);
+            return;
+        }
         // karo の containerOpen（担当 B。src/script/kevents_cont.rs）: 止めたら開かない
         let Some(kwas) = crate::script::kevents_cont::block_open_before(c, bw, sessions, id, pos, clicked) else {
             revert(c, out, id, &[other]);
@@ -500,6 +549,27 @@ fn use_on<'s>(
         revert(c, out, id, &[other]);
         return;
     };
+    // 白紙の地図: ブロックに向けて使っても地図になる（maps.rs）。触れるブロックなら上で先に触る（BDS 1.26.70.3。前は session.rs で触るより先に地図にしていた）
+    if shared.tables.name(h.id) == "minecraft:empty_map" {
+        if sessions.get_mut(&id).is_some_and(|s| crate::game::maps::use_empty(s, shared)) {
+            revert(c, out, id, &[other]);
+            return;
+        }
+    }
+    // 花火: ブロックの当たった所から打ち上げる（同じく触るのが先。前は session.rs で先に打ち上げていた）
+    if shared.tables.name(h.id) == "minecraft:firework_rocket" && sessions.get(&id).is_some_and(|s| s.game_mode != 6) {
+        let at = [pos[0] as f32 + click[0], pos[1] as f32 + click[1], pos[2] as f32 + click[2]];
+        if let Some(sl) = slot {
+            let s = sessions.get_mut(&id).unwrap();
+            let mut h2 = h.clone();
+            h2.count -= 1;
+            s.inv.set(Inv::Main, sl as usize, (h2.count > 0).then_some(h2));
+            s.resend_slot(sl as usize);
+        }
+        crate::game::mobs::firework::use_on_block(ents, sessions, shared, id, at, h.nbt.clone(), out, rng);
+        revert(c, out, id, &[other]);
+        return;
+    }
     // 釣り竿: ブロックへ向けて使っても投げる・巻く（mobs/fishing.rs。何もない所への使用と同じクリックなら 1 回だけ）
     if shared.tables.name(h.id) == "minecraft:fishing_rod" {
         let me = sessions.get_mut(&id).unwrap();
@@ -529,6 +599,15 @@ fn use_on<'s>(
         revert(c, out, id, &[other]);
         return;
     };
+    // 行動パックの block_placer の use_on: クリックしたブロックが合わなければ置かない（mc:rice_seed は耕地だけ。BDS 1.26.70.3）
+    if let Some(x) = crate::game::bp::item::get(&item_name).filter(|x| !x.block_on.is_empty()) {
+        let on = crate::game::bp::block::full(c.name(c.get(pos)));
+        if !x.block_on.iter().any(|f| crate::game::bp::block::matches(f, &on)) {
+            mark_unused();
+            revert(c, out, id, &[other]);
+            return;
+        }
+    }
     // コマンドブロックはオペレーターのクリエイティブだけ（BDS の advMode.notAllowed）
     if super::command_block::is_name(c.name(block)) && !super::command_block::may_edit(&sessions[&id]) {
         revert(c, out, id, &[pos, other]);
@@ -544,7 +623,8 @@ fn use_on<'s>(
     let u = UseOn { pos, face, click, yaw: me.yaw, pitch: me.pitch, eye: me.position };
     let plan = place::plan(c, &u, block, h.meta, h.nbt.as_ref());
     let ok = plan.as_ref().is_some_and(|pl| {
-        pl.sets.iter().all(|(p, rid)| crate::game::players::may_edit(me, shared, *p) && (pl.ignore_bbox || !crate::game::players::player_inside(sessions, *p, *rid, shared)))
+        !me.ability_denied(crate::proto::packets::ability::BUILD)
+            && pl.sets.iter().all(|(p, rid)| crate::game::players::may_edit(me, shared, *p) && (pl.ignore_bbox || !crate::game::players::player_inside(sessions, *p, *rid, shared)))
     });
     let has_plan = plan.is_some();
     let inside = plan.as_ref().map(|pl| pl.sets.iter().any(|(p, rid)| !pl.ignore_bbox && crate::game::players::player_inside(sessions, *p, *rid, shared))).unwrap_or(false);
@@ -563,9 +643,12 @@ fn use_on<'s>(
     if crate::script::events::wants(crate::script::events::k::PLACE_B) {
         let (p0, r0) = plan.sets[0];
         *bw = None;
-        let stop = crate::script::events::place_before(&sessions[&id], shared, p0, face, click, r0);
+        let res = crate::script::events::place_before(&sessions[&id], shared, p0, face, click, r0);
         *bw = Some(shared.bw().lock().unwrap());
-        if stop {
+        if let Ok(Some(nr)) = res {
+            plan.sets[0].1 = nr;
+        }
+        if res.is_err() {
             revert(c, out, id, &[pos, other, side(other, 1)]);
             resend_slot(sessions, shared, out, id, slot);
             return;
@@ -612,7 +695,7 @@ fn use_on<'s>(
     // チェストは隣のチェストと組になる
     let (p0, r0) = plan.sets[0];
     if matches!(c.name(r0), "chest" | "trapped_chest") || c.name(r0).ends_with("copper_chest") {
-        pair_chest(c, bw.as_mut().unwrap(), sessions, p0, r0, out, false);
+        pair_chest(c, bw.as_mut().unwrap(), sessions, p0, r0, out, &[]);
     }
     // 置いた音。種・グロウベリーは当てたブロックの中心・カカオは置いた所の角（BDS 1.26.70.3）
     // ブロックのアイテムは、アイテムとしての番号（向きを付ける前の既定の状態。BDS: はしご・たいまつ・グロウライケン）
@@ -678,6 +761,14 @@ fn use_on<'s>(
     if matches!(c.name(r0), "carved_pumpkin" | "lit_pumpkin") {
         crate::game::mobs::build::on_pumpkin_placed(ents, sessions, shared, p0, out);
     }
+}
+
+/// しゃがんでいても、手が空のときと同じく触るブロックを先に触る道具（BDS 1.26.70.3 で測った: 火打石・ハサミ・クワ・斧・ハニカム。
+/// レバー・柵のゲート・ディスペンサー・チェストで、しゃがんで使うと開く・切り替わる。シャベル・ファイヤーチャージ・バケツ・
+/// 瓶・骨粉・剣・食べ物・ブロックなどは、しゃがむと触らずに使う・置く。tools/use-cmp/README.md の「触るのが先か」）
+fn touch_first(item: &str) -> bool {
+    let n = item.strip_prefix("minecraft:").unwrap_or(item);
+    matches!(n, "flint_and_steel" | "shears" | "honeycomb") || n.ends_with("_hoe") || n.ends_with("_axe")
 }
 
 fn state_dump(c: &Ctx, rid: u32) -> String {
@@ -906,9 +997,43 @@ pub(crate) fn pair_partner(p: [i32; 3], same: impl Fn([i32; 3]) -> bool, be_at: 
     }
 }
 
-/// ラージチェストの並び（向きの右側にある方が先＝dragonfly の pair と同じ）
+/// ラージチェストの並び（先の方が 0〜26、後の方が 27〜53）。ブロックエンティティは世界の記録から読む
 fn chest_order(c: &Ctx, a: [i32; 3], b: [i32; 3], rid: u32) -> Vec<[i32; 3]> {
-    let facing = Dir::from_name(state::get_s(&c.shared.blocks, rid, "minecraft:cardinal_direction").unwrap_or("north")).unwrap_or(Dir::N);
+    let s = c.shared;
+    let ba = c.w.block_entity(a, &s.blocks, s.fallback_block);
+    let bb = c.w.block_entity(b, &s.blocks, s.fallback_block);
+    chest_order_by(&s.blocks, a, b, rid, ba.as_ref(), bb.as_ref())
+}
+
+/// 記録（pairlead・pairx/pairz）だけで a が先と決まれば Some(true)、b が先なら Some(false)、決まらなければ None
+pub(crate) fn a_first_by_record(a: [i32; 3], b: [i32; 3], ba: Option<&Compound>, bb: Option<&Compound>) -> Option<bool> {
+    let lead = |be: Option<&Compound>| be.and_then(|x| x.int("pairlead")).unwrap_or(0) != 0;
+    let points = |be: Option<&Compound>, to: [i32; 3]| be.is_some_and(|x| x.int("pairx") == Some(to[0] as i64) && x.int("pairz") == Some(to[2] as i64));
+    match (lead(ba), lead(bb)) {
+        (true, false) => return Some(true),
+        (false, true) => return Some(false),
+        _ => {}
+    }
+    match (points(ba, b), points(bb, a)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// ラージチェストの並びの決まり（BDS 1.26.70.3 と同じ）:
+/// - pairlead:1 の方が先（0〜26）。BDS は先に置いた方を pairlead:1 にし、開いたとき・スクリプトの 54 マスの入れ物・保存の
+///   どれでも pairlead:1 の方を前の 27 マスにする（12/14 BDS で 4 向き×置く順 2 通りを作って確かめた。向きでは決まらない）。
+/// - pairlead が決まらない（両方 0・両方 1・記録が無い）ときは、pairx/pairz を持つ方だけなら先（BDS の保存は pairlead:1 の側だけが
+///   pairx/pairz を持つことが多い）。それでも決まらなければ、向きの右側にある方が先（前の KDS の決まり）。
+/// 前の KDS は向きだけで決めていたので、BDS で作ったラージチェストの半分ほどで上下（左右のチェスト）が入れ替わって見えていた（12/14 Earth）。
+pub(crate) fn chest_order_by(blocks: &crate::data::Blocks, a: [i32; 3], b: [i32; 3], rid: u32, ba: Option<&Compound>, bb: Option<&Compound>) -> Vec<[i32; 3]> {
+    match a_first_by_record(a, b, ba, bb) {
+        Some(true) => return vec![a, b],
+        Some(false) => return vec![b, a],
+        None => {}
+    }
+    let facing = Dir::from_name(state::get_s(blocks, rid, "minecraft:cardinal_direction").unwrap_or("north")).unwrap_or(Dir::N);
     if side(a, facing.right().face()) == b {
         vec![b, a]
     } else {
@@ -1272,14 +1397,16 @@ pub fn pair_placed_chests(shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         let r = c.get(p);
         let n = c.name(r);
         if matches!(n, "chest" | "trapped_chest") || n.ends_with("copper_chest") {
-            pair_chest(&c, &mut bw, sessions, p, r, out, true);
+            pair_chest(&c, &mut bw, sessions, p, r, out, ps);
         }
     }
 }
 
 /// 置いたチェストを、隣の同じ向きのチェストと組にする（dragonfly の Chest.UseOnBlock）。
-/// low_lead: 座標の小さい方を pairlead にする（/setblock・/fill の BDS の結果。12/8 撮った: 北向き x=0 と 1 → 0、東向き z=4 と 5 → 4）
-fn pair_chest(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, p: [i32; 3], rid: u32, out: &mut Outbox, low_lead: bool) {
+/// pairlead（ラージチェストの前の 27 マス）は先にあった方（BDS 1.26.70.3。12/14 スクリプトで置く順を変えて 8 通り確かめた:
+/// 向きに関係なく先に置いた方が pairlead:1）。batch: 同じコマンドで一緒に置いた位置（/fill）。相手も一緒に置いたなら
+/// 座標の小さい方（/fill は小さい方から置く。12/8 撮った: 北向き x=0 と 1 → 0、東向き z=4 と 5 → 4）
+fn pair_chest(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, p: [i32; 3], rid: u32, out: &mut Outbox, batch: &[[i32; 3]]) {
     let s = c.shared;
     let facing = Dir::from_name(state::get_s(&s.blocks, rid, "minecraft:cardinal_direction").unwrap_or("north")).unwrap_or(Dir::N);
     for d in [facing.left(), facing.right()] {
@@ -1299,7 +1426,7 @@ fn pair_chest(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
         }
         // 相手を開いている人がいれば閉じてもらう（中身の並びが変わるので）
         force_close_at(c, bw, sessions, q, out);
-        let order = if low_lead { if (p[0], p[2]) < (q[0], q[2]) { vec![p, q] } else { vec![q, p] } } else { chest_order(c, p, q, rid) };
+        let order = if batch.contains(&q) && (p[0], p[2]) < (q[0], q[2]) { vec![p, q] } else { vec![q, p] };
         for (i, &(a, b)) in [(p, q), (q, p)].iter().enumerate() {
             let mut be = if i == 0 { c.w.block_entity(a, &s.blocks, s.fallback_block).unwrap_or_default() } else { qbe.clone() };
             be.insert("id", Value::String("Chest".into()));
@@ -1405,6 +1532,8 @@ fn self_drop(c: &Ctx, rid: u32, detached: bool) -> Option<Stack> {
 thread_local! {
     /// いまプレイヤーが壊しているブロックの、壊した人とシルクタッチか（broken の間だけ。巣のミツバチ: removed_be）
     static BREAKER: std::cell::Cell<Option<(ConnId, bool)>> = const { std::cell::Cell::new(None) };
+    /// クリエイティブのプレイヤーが壊している（broken の間だけ。ミツバチの入った巣は Occupants つきで落とす）
+    static CREATIVE_BREAK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// ブロックを壊した（もう空気にしてある）あとの後始末。drops はプレイヤーの手で出るドロップ（変えてよい）。
@@ -1412,8 +1541,10 @@ thread_local! {
 #[allow(clippy::too_many_arguments)]
 pub fn broken(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, p: [i32; 3], old: u32, survival: bool, by: Option<(ConnId, bool)>, drops: &mut Vec<Stack>, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
     BREAKER.with(|b| b.set(by));
+    CREATIVE_BREAK.with(|b| b.set(by.is_some() && !survival));
     broken_inner(sessions, shared, p, old, survival, drops, out, ents, rng);
     BREAKER.with(|b| b.set(None));
+    CREATIVE_BREAK.with(|b| b.set(false));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1424,11 +1555,42 @@ fn broken_inner(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, p: [i3
     if drops.is_empty() && survival {
         drops.extend(self_drop(&c, old, false));
     }
-    // クリエイティブでも中身の入ったシュルカーボックスは、中身ごと落とす（12/12 資源4 で落ちなかった。中身は removed_be で付ける）
-    if !survival && c.name(old).ends_with("shulker_box") {
-        let full = c.w.block_entity(p, &shared.blocks, shared.fallback_block).is_some_and(|be| matches!(be.get("Items"), Some(Value::List(_, l)) if !l.is_empty()));
+    // クリエイティブでも中身の入ったシュルカーボックス・ミツバチの入った巣は、それごと落とす（BDS 1.26.70.3。
+    // 空なら何も落とさない。中身・Occupants は removed_be で付ける）
+    let n = c.name(old);
+    if !survival && (n.ends_with("shulker_box") || matches!(n, "beehive" | "bee_nest")) {
+        // 開いている人がいれば閉じて、いまの中身をワールドへ書いてから見る（after_remove でも同じことをする）
+        force_close_at(&c, &mut bw, sessions, p, out);
+        let key = if n.ends_with("shulker_box") { "Items" } else { "Occupants" };
+        let full = c.w.block_entity(p, &shared.blocks, shared.fallback_block).is_some_and(|be| matches!(be.get(key), Some(Value::List(_, l)) if !l.is_empty()));
+        // self_drop はシュルカーボックスを知らない（None になり、13 日まで何も落ちていなかった）。ブロックと同じ名前のアイテムを作る
         if full {
-            drops.extend(self_drop(&c, old, false));
+            let t = &shared.tables;
+            let item = format!("minecraft:{}", c.name(old));
+            if let Some(info) = t.by_name(&item) {
+                drops.push(Stack { id: info.id, meta: 0, count: 1, block_rid: t.item_block(&item, 0), nbt: None, stack_id: 0 });
+            }
+        }
+    }
+    // 飾り壺を道具（剣・斧・ツルハシ・シャベル・クワ・トライデント・メイス）で壊すと割れて、陶片（無地はレンガ）4 つになる
+    // （BDS 1.26.70.3: ツルハシで壊すとレンガ 4 つ）
+    if survival && c.name(old) == "decorated_pot" {
+        let by = BREAKER.with(|b| b.get()).map(|(id, _)| id);
+        let tool = by.and_then(|id| sessions.get(&id)).and_then(|me| me.inv.held()).map(|h| shared.tables.name(h.id).to_string()).is_some_and(|n| {
+            ["_sword", "_axe", "_pickaxe", "_shovel", "_hoe"].iter().any(|t| n.ends_with(t)) || matches!(n.as_str(), "minecraft:trident" | "minecraft:mace")
+        });
+        if tool {
+            let sherds: Vec<String> = match c.w.block_entity(p, &shared.blocks, shared.fallback_block).as_ref().and_then(|be| be.get("sherds")) {
+                Some(Value::List(_, l)) => l.iter().map(|v| if let Value::String(n) = v { n.clone() } else { String::new() }).collect(),
+                _ => vec![],
+            };
+            drops.retain(|d| shared.tables.name(d.id) != "minecraft:decorated_pot");
+            for i in 0..4 {
+                let n = sherds.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| "minecraft:brick".into());
+                if let Some(info) = shared.tables.by_name(&n) {
+                    drops.push(Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 });
+                }
+            }
         }
     }
     after_remove(&c, &mut bw, sessions, p, old, drops, out, ents, rng);
@@ -1459,8 +1621,23 @@ fn after_remove(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Ses
     crate::game::loot::unpack_at(s, p);
     let Some(be) = c.w.block_entity(p, &s.blocks, s.fallback_block) else { return };
     c.w.set_block_entity(p, None, &s.blocks, s.fallback_block);
-    let _ = old;
     removed_be(c, bw, sessions, p, &be, drops, out, ents, rng);
+    // 名前（CustomName）は、そのブロック自身のアイテムの tag の display.Name へ（BDS 1.26.70.3: チェスト・樽・シュルカーで確かめた）
+    if let Some(name) = be.str("CustomName").filter(|n| !n.is_empty()) {
+        let own = format!("minecraft:{}", c.name(old));
+        for d in drops.iter_mut() {
+            if c.shared.tables.name(d.id) == own {
+                let mut tag = d.nbt.clone().unwrap_or_default();
+                let mut disp = match tag.get("display") {
+                    Some(Value::Compound(x)) => x.clone(),
+                    _ => Compound::new(),
+                };
+                disp.insert("Name", Value::String(name.to_string()));
+                tag.insert("display", Value::Compound(disp));
+                d.nbt = Some(tag);
+            }
+        }
+    }
 }
 
 // ---- ピストン（redstone/engine/piston.rs）----
@@ -1504,16 +1681,16 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
     let id = be.str("id").unwrap_or("").to_string();
     match id.as_str() {
         "ShulkerBox" => {
-            // 中身ごとアイテムに
-            if let Some(Value::List(_, l)) = be.get("Items") {
-                if !l.is_empty() {
-                    for d in drops.iter_mut() {
-                        if s.tables.name(d.id).ends_with("shulker_box") {
-                            let mut tag = d.nbt.clone().unwrap_or_default();
-                            tag.insert("Items", Value::List(10, l.clone()));
-                            d.nbt = Some(tag);
-                        }
-                    }
+            // 中身ごとアイテムに。空でも Items:[] を付ける（BDS 1.26.70.3: サバイバルで壊した空のシュルカーも、setblock で置いたものも Items:[]）
+            let l = match be.get("Items") {
+                Some(Value::List(_, l)) => l.clone(),
+                _ => vec![],
+            };
+            for d in drops.iter_mut() {
+                if s.tables.name(d.id).ends_with("shulker_box") {
+                    let mut tag = d.nbt.clone().unwrap_or_default();
+                    tag.insert("Items", Value::List(10, l.clone()));
+                    d.nbt = Some(tag);
                 }
             }
         }
@@ -1527,7 +1704,8 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
             };
             if let Some(occ) = be.get("Occupants").filter(|v| matches!(v, Value::List(_, l) if !l.is_empty())) {
                 let mut kept = false;
-                if silk {
+                // クリエイティブで壊しても、ハチは外に出ず巣のアイテムに入る（BDS 1.26.70.3）
+                if silk || CREATIVE_BREAK.with(|b| b.get()) {
                     if let Some(d) = drops.iter_mut().find(|d| matches!(s.tables.name(d.id), "minecraft:beehive" | "minecraft:bee_nest")) {
                         let mut tag = d.nbt.clone().unwrap_or_default();
                         tag.insert("Occupants", occ.clone());
@@ -1729,7 +1907,10 @@ fn check_one(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessio
             if !put(c, sessions, out, q, place::left_after(c, r)) {
                 return;
             }
-            out.broadcast(sessions, &pk::level_event(2001, [q[0] as f32 + 0.5, q[1] as f32 + 0.5, q[2] as f32 + 0.5], r as i32), None);
+            // 壊れた粒（ネザーゲートは出さない。BDS 1.26.70.3: 枠の中に水・粉雪が入って連鎖で消えたとき粒なし）
+            if c.name(r) != "portal" {
+                out.broadcast(sessions, &pk::level_event(2001, [q[0] as f32 + 0.5, q[1] as f32 + 0.5, q[2] as f32 + 0.5], r as i32), None);
+            }
             let (mut drops, _) = s.tables.drops_for(r, None, rng);
             // アメジストの塊: 支えを失うとかけら 2 つ（BDS 1.26.70.3 で見た）
             if c.name(r) == "amethyst_cluster" {
@@ -2152,6 +2333,40 @@ mod pair_tests {
         assert_eq!(run(&w, [0, 0, 1]), Some([1, 0, 1]));
         assert_eq!(run(&w, [0, 0, 2]), None);
         assert_eq!(run(&w, [1, 0, 2]), None);
+    }
+
+    /// 並び（前の 27 マスになる方）: BDS 1.26.70.3 で 4 向き×置く順 2 通りに作って保存した記録（12/14）。
+    /// どれも pairlead:1 の方が前。向き・座標の大小では決まらない（前の KDS は向きで決めていて 8 通りのうち 4 通りが逆だった）
+    #[test]
+    fn order_follows_pairlead_like_bds() {
+        use super::a_first_by_record;
+        // (p0, p1, p0 が pairlead) … BDS の保存のとおり（両方が pairx/pairz を持つ）
+        let cases = [
+            ([10, 100, 10], [11, 100, 10], true),  // north・p0 を先に置いた
+            ([16, 100, 10], [17, 100, 10], false), // north・p1 を先に
+            ([22, 100, 10], [22, 100, 11], true),  // east
+            ([28, 100, 10], [28, 100, 11], false),
+            ([34, 100, 10], [35, 100, 10], true), // south
+            ([40, 100, 10], [41, 100, 10], false),
+            ([46, 100, 10], [46, 100, 11], true), // west
+            ([52, 100, 10], [52, 100, 11], false),
+        ];
+        for (p0, p1, lead0) in cases {
+            let (b0, b1) = (be(Some((p1, lead0)), false), be(Some((p0, !lead0)), false));
+            assert_eq!(a_first_by_record(p0, p1, Some(&b0), Some(&b1)), Some(lead0), "{p0:?}");
+            assert_eq!(a_first_by_record(p1, p0, Some(&b1), Some(&b0)), Some(!lead0), "{p0:?}");
+        }
+        // 片方だけが向いている（BDS の保存・pairlead が無い記録）: 向いている方が前
+        let (a, b) = ([0, 0, 0], [1, 0, 0]);
+        let mut only = Compound::new();
+        only.insert("pairx", Value::Int(1));
+        only.insert("pairz", Value::Int(0));
+        assert_eq!(a_first_by_record(a, b, Some(&only), Some(&be(None, true))), Some(true));
+        assert_eq!(a_first_by_record(b, a, Some(&be(None, true)), Some(&only)), Some(false));
+        // 片方だけ pairlead:1（相手は forceunpair だけ）: pairlead の方
+        assert_eq!(a_first_by_record(b, a, Some(&be(None, true)), Some(&be(Some((b, true)), false))), Some(false));
+        // 何も決まらない: None（向きで決める）
+        assert_eq!(a_first_by_record(a, b, None, None), None);
     }
 
     /// 相手がほかのチェストを向いていれば組にしない
