@@ -647,7 +647,8 @@ pub fn add_player(a: &AddPlayer) -> Vec<u8> {
         w.vec3(a.position).vec3([0.0; 3]).f32(a.pitch).f32(a.yaw).f32(a.yaw);
         write_empty_item_instance(w);
         w.vari32(a.game_type);
-        write_player_metadata_with(w, Some(a.username), &a.meta);
+        let tag = crate::script::host::entity::custom_nametag(a.runtime_id);
+        write_player_metadata_with(w, Some(tag.as_deref().unwrap_or(a.username)), &a.meta);
         // entity properties: 行動パックが minecraft:player にプロパティを足していれば、同期するものを全部（BDS 1.26.66。12/8 pp-probe）
         match crate::script::host::entity_more::player_props_wire(a.runtime_id) {
             Some((ints, floats)) => {

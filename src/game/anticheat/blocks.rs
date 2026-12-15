@@ -19,6 +19,20 @@ pub struct BreakState {
     pub done: Option<([i32; 3], u64)>,
 }
 
+/// 壊す検査のログ（KARO_BREAKLOG=1 のとき。12/15 玄武岩のゴーストブロック: どこで・何 tick 目に断ったかを残す）
+pub fn blog(s: &Session, what: &str, pos: [i32; 3], extra: std::fmt::Arguments) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("KARO_BREAKLOG").is_some()) {
+        use std::io::Write;
+        // 標準エラーはサーバーのログに出ないことがあるので、KARO_BREAKLOG の値をファイル名として書き足す
+        let path = std::env::var("KARO_BREAKLOG").unwrap_or_default();
+        let path = if path.len() > 1 { path } else { "/tmp/karo-breaklog.txt".to_string() };
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "壊す検査: tick={} {what} {:?} 追跡={:?} 進み={:.2} 入力={} {extra}", s.tick, pos, s.ac.bk.pos, s.ac.bk.progress, s.ac.bk.inputs);
+        }
+    }
+}
+
 /// 届く距離（目からブロックのいちばん近い点まで）。BDS の pick range（サバイバル 5・クリエイティブ 12）× scalar
 pub fn reach(s: &Session) -> f32 {
     let base = if s.game_mode == 1 { 12.0 } else { 5.0 };
@@ -127,44 +141,16 @@ pub fn may_break(s: &mut Session, shared: &Shared, pos: [i32; 3], action: i32) -
     }
     let d = block_dist(s, pos);
     if d > reach(s) {
+        blog(s, "断る:届かない", pos, format_args!("{d:.1}"));
         flag(s, "届かない破壊", format_args!("{d:.1} ブロック（上限 {:.1}）{:?}", reach(s), pos));
         return !enforce;
     }
-    if s.game_mode != 0 || !c.break_time {
-        return true;
-    }
-    let Some(w) = shared.world() else { return true };
-    let b = w.block_at(pos, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-    if b == shared.air {
-        return true;
-    }
-    let need = need_ticks(s, shared, b);
-    // すぐ壊れる物（硬さ 0・急ぎで 1 tick）
-    if need <= 1.0 {
-        return true;
-    }
-    let (have, same) = (s.ac.bk.progress, s.ac.bk.pos == Some(pos));
-    let lim = if c.strict { 0.85 } else { 0.7 };
-    // server_done と同じ 2 tick の遅れも許す。前は server_done が「壊れる頃」と見てサーバー自身が壊しに来たのに、
-    // ここで進み 0.7 未満を「速すぎる」と断っていた（壊す時間が 1〜3 tick ほどの速い掘り＝ダイヤ＋効率・採掘速度上昇などで、
-    // 石が壊れないままになる。12/13 試験鯖: ダイヤのツルハシ効率 V で石を 2 tick → 断られた）
-    if same && (have >= lim || have + 2.0 / need >= 1.0) {
-        return true;
-    }
-    // BDS 1.26.70.3 は壊す時間をほとんど見ない（12/14 実測: ネザライトのツルハシ効率 V で黒曜石＝本当は 43 tick を、
-    // 叩き始めて 3 入力ほど続ければ壊せる。採掘速度上昇があれば 2。KDS は 0.7 未満＝30 tick 未満を断っていた）。
-    // 効率・採掘速度上昇・水中・空中の数え方が 1 つでも本物のクライアントとずれると、クライアントは壊れて見えるのにサーバーは断る
-    // 「見た目だけ壊れる」になる（12/14 玄武岩製造機）。厳しい設定（strict）でなければ、同じ所を 3 入力以上叩いていれば通す。
-    if same && !c.strict && s.ac.bk.inputs >= 3 {
-        return true;
-    }
-    let name = shared.blocks.by_hash(b).map(|b| b.name.clone()).unwrap_or_default();
-    flag(
-        s,
-        "速すぎる破壊",
-        format_args!("{name} {:?} 進み {:.0}%（要る {need:.0} tick・{}）", pos, if same { have * 100.0 } else { 0.0 }, if same { "同じ所" } else { "叩いていない" }),
-    );
-    !enforce
+    // 壊す速さ・間隔・同じ tick の複数個を理由にした拒否はしない（12/15 運営の方針）。
+    // BDS 1.26.70.3 は壊す時間をほとんど見ず（12/14 実測: 黒曜石を数入力で壊せる・採掘速度上昇 255 でも 1 入力で壊せる）、
+    // KDS が断ると、クライアントでは消えたのにサーバーに残る「ゴーストブロック」になった（効率 V＋採掘速度上昇で毎 tick 壊す玄武岩製造機）。
+    // 断るのは BDS も断る「届かない距離」と「クリエイティブでないのにクリエイティブの破壊」だけ。
+    let _ = (shared, c.break_time);
+    true
 }
 
 /// ブロックに使う（置く・触る）。受け入れるか。

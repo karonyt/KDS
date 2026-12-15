@@ -188,7 +188,7 @@ pub fn after_smash(a: &mut Session, wind: i32) {
             1 => 1.2,
             2 => 1.75,
             3 => 2.2,
-            n => 1.15 + 0.35 * n as f32,
+            n => 1.15 + 0.35 * n.min(10) as f32,
         };
         a.queue(pk::set_actor_motion(a.runtime_id, [0.0, v, 0.0], 0));
     }

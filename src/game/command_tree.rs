@@ -142,13 +142,55 @@ fn parse(body: Vec<u8>) -> crate::proto::io::Result<BdsTree> {
     Ok(BdsTree { body, values, mid, enum_names, enums, enums_raw, chained_enums, soft_count, soft_raw, constraints, head, tail, commands, by_name })
 }
 
+/// KDS だけのゲームルール（survival.rs の KDS_ONLY_RULES）の名前を、/gamerule の真偽値の枠の列挙「BoolGameRule」へ足す。
+/// 足さないと、クライアントが列挙に無い名前を構文エラーにして送らず、ゲーム内から操作できない（12/15）。
+/// 値の一覧の後ろへ名前を足し、列挙の末尾へ番号を足して、列挙より前を組み直す（コマンド以降はそのまま）。
+fn with_kds_rules(body: Vec<u8>) -> Vec<u8> {
+    let Ok(t) = parse(body.clone()) else { return body };
+    let Some(ei) = t.enum_names.iter().position(|n| n == "BoolGameRule") else { return body };
+    let mut values = t.values.clone();
+    let mut enums = t.enums.clone();
+    let mut changed = false;
+    for name in crate::game::survival::KDS_ONLY_RULES {
+        let vi = match values.iter().position(|v| v == name) {
+            Some(i) => i as u32,
+            None => {
+                values.push(name.to_string());
+                values.len() as u32 - 1
+            }
+        };
+        if !enums[ei].contains(&vi) {
+            enums[ei].push(vi);
+            changed = true;
+        }
+    }
+    if !changed {
+        return body;
+    }
+    let mut w = Writer::new();
+    w.varu32(values.len() as u32);
+    for v in &values {
+        w.string(v);
+    }
+    w.bytes(&body[t.mid.clone()]);
+    w.varu32(t.enum_names.len() as u32);
+    for (n, idx) in t.enum_names.iter().zip(&enums) {
+        w.string(n).varu32(idx.len() as u32);
+        for &i in idx {
+            w.u32(i);
+        }
+    }
+    w.bytes(&body[t.chained_enums.start..]);
+    w.into_inner()
+}
+
 static TREE: OnceLock<BdsTree> = OnceLock::new();
 static BUILT: OnceLock<Mutex<HashMap<(u8, bool), Vec<u8>>>> = OnceLock::new();
 
 /// BDS のコマンドの表（初めて呼んだときに 1 回だけ読む）。
 pub fn tree() -> &'static BdsTree {
     TREE.get_or_init(|| {
-        let body = crate::data::vanilla().bds[&76].to_vec();
+        let body = with_kds_rules(crate::data::vanilla().bds[&76].to_vec());
         let t = parse(body).expect("076_AvailableCommands.bin を読めない");
         eprintln!("karo-server: BDS のコマンド {} 個（実装済み {} 個を送る）", t.commands.len(), t.commands.iter().filter(|c| super::commands::implemented(&c.name)).count());
         t
@@ -397,5 +439,17 @@ mod tests {
         w.bytes(&t.body[t.soft_raw.clone()]);
         w.bytes(&t.body[t.constraints.clone()]);
         assert_eq!(w.into_inner(), t.body[t.tail.clone()]);
+    }
+}
+#[cfg(test)]
+mod kds_rule_tests {
+    #[test]
+    fn gamerule_enum_has_kds_rules() {
+        let t = super::tree();
+        let e = t.enum_values("BoolGameRule");
+        for r in crate::game::survival::KDS_ONLY_RULES {
+            assert!(e.contains(&r), "{r} が BoolGameRule に無い");
+        }
+        assert!(e.contains(&"keepInventory") || e.iter().any(|x| x.eq_ignore_ascii_case("keepinventory")));
     }
 }

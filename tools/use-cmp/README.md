@@ -558,3 +558,15 @@ BDS は押した先の石の面・床の上で止まる（東 7000.875・上 121
 - `fastbreak.py`（速い連続破壊。gt-join-2670 に `!fastrow` を足す `fastrow.diff` が要る）と `breakthr.py`（壊れる最短の入力数。`!break` を使う）。
   BDS 1.26.70.3 の実測: 1 入力に StartBreak+PredictDestroy を何組詰めても壊すのは最初の 1 組だけ（KDS は全部）・壊す時間はほとんど見ない
   （黒曜石を 3 入力で壊せる。KDS は 20〜30）・採掘速度上昇は 254/255 でも 0 入力で壊せる。KDS は 255 で 1 入力に 1 個ずつなら全部壊せる。
+
+## 職業ブロックを取る村人（12/15・jobsite-gen.py / jobsite-an.py）
+
+無職の村人 N 人（距離 2.5〜6.5）を、ドアとベッドのある囲いに入れ、職業ブロック（composter）を置く→待つ→壊す を R 回。gen.py の引数: `<say a の数> <村人数> <回数> <待ち> bed|nobed`。
+環境変数 REV=1 で出す順を逆に、PLACE=cmd で setblock 置き（KDS 用。BDS は !use で人が置く）。`jobsite-an.py <記録>` で村人ごとの Variant の変わり方（dt = 置いて/壊してからの秒）を出す。
+BDS 1.26.70.3: 村（ドア・ベッド）が無いと誰も就職しない。就くのは距離でなく **いちばん先に出した村人（rid が小さい）**。出す順を逆にしても同じ・毎回同じ・置いて 1〜3.5 秒。
+## 毎 tick 連続の速い破壊（12/15 玄武岩のゴースト）
+
+- `fastbreak2.py` + `fr2.diff`（gt-join-2670 に `!fr2 <スロット> <型> <1入力の数> <間隔> <個数> x y z dx dz` を足す。型 0〜6 = Start+Predict／Predict だけ／前を Predict+次を Start／Start+Predict+Stop／Start+Stop／面を変える／Crack）、`breakreach.py`（距離別）。
+  BDS は壊す時間を見て一部だけ通すが（1 入力 1 個でも時間しだい）、KDS は 12/15 から時間・間隔・同 tick の複数個を理由に断らない。岩盤（サバイバル）・アドベンチャーは両方断る・クリエイティブは両方壊れる。
+- ビルドの落とし穴: `CARGO_TARGET_DIR=… sudo systemd-run …` だと sudo が環境を落とし、作業ツリーの target/ に overflow-checks つきで作られて起動時に panic する。環境変数は `-- env HOME=… CARGO_TARGET_DIR=… CARGO_PROFILE_DEV_OVERFLOW_CHECKS=false … cargo build` の env の中に書く。
+- KARO_BREAKLOG=<ファイル> で壊す検査（操作・断る・送り直し・サーバーが時間で壊す）をファイルへ書く（標準エラーはログに出ない）。

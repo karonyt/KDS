@@ -516,7 +516,7 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                             h.until_hooked = rng.range(20, 80);
                         }
                     } else {
-                        h.until_lured = rng.range(100, 600) - h.lure * 100;
+                        h.until_lured = (rng.range(100, 600) - h.lure * 100).max(1); // オーバーエンチャントで 0 以下になると餌に寄らず止まる
                     }
                 }
             }

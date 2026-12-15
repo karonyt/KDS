@@ -65,7 +65,11 @@ pub fn locate_structure(dim: i32, keys: &[&str], x: i32, z: i32, radius: i32, bu
     if ids.is_empty() {
         return None;
     }
-    st.locate_any(&shared.ow.dim, &ids, x, z, radius, &|_, _| false, Some(std::time::Instant::now() + budget)).map(|(p, c, s)| (p, c, [s.bb.x0, s.bb.z0, s.bb.x1, s.bb.z1]))
+    st.locate_any(&shared.ow.dim, &ids, x, z, radius, &|_, _| false, Some(std::time::Instant::now() + budget)).map(|(p, c, s)| {
+        // 始まりの箱の代わりに最初の部品の箱（跡地・試練の間の /locate はこの真ん中を返す。BDS で 18 か所確かめた）
+        let b = s.pieces.first().map(|q| q.core().bb).unwrap_or(s.bb);
+        (p, c, [b.x0, b.z0, b.x1, b.z1])
+    })
 }
 
 /// /locate biome: 生成の仕組み（気候の雑音）から探す。まだ作っていない所・洞窟のバイオームも見つかる（BDS と同じ）。

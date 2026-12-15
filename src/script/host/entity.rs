@@ -1037,6 +1037,11 @@ pub(crate) fn resend_nametags(w: &mut W, to: Option<ConnId>) {
     }
 }
 
+/// スクリプトが変えた名札（AddPlayer に入れる。視界に入り直した人・出し直した人にも最新を見せる）
+pub(crate) fn custom_nametag(rid: u64) -> Option<String> {
+    NAMETAGS.try_with(|m| m.borrow().get(&rid).cloned()).ok().flatten()
+}
+
 /// 出た人の名札を忘れる
 pub(crate) fn forget_nametag(rid: u64) {
     let _ = NAMETAGS.try_with(|m| m.borrow_mut().remove(&rid));

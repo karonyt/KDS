@@ -192,8 +192,26 @@ pub(super) fn tick(m: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, out: &
     }
 }
 
-/// 何も描かず・当たらない見えない台（ブロックに乗る座席。block_seat.rs）。半径 0 の雲を AddActor で出す
+/// ブロックに乗る座席の台（block_seat.rs）。実機で乗り姿勢（足を前に出す）を取らせるため、乗り物として知られているもの（既定はトロッコ）を、
+/// 見えない印（フラグ 5）つきで出す。種類は環境変数 KARO_SEAT_ENT で変えられる（例 minecraft:area_effect_cloud・minecraft:boat）
 pub fn hidden_add_packet(rid: u64, pos: [f32; 3]) -> Vec<u8> {
-    let c = Cloud { rid, pos, meta: 0, radius: 0.0, age: 0, duration: 0, reapply: 0, targets: HashMap::new(), viewers: HashSet::new(), sent_radius: 0.0, dim: 0, on_use: 0.0, particle: None, owner: None };
-    add_packet(&c)
+    let ident = std::env::var("KARO_SEAT_ENT").unwrap_or_else(|_| "minecraft:minecart".to_string());
+    if ident == "minecraft:area_effect_cloud" {
+        let c = Cloud { rid, pos, meta: 0, radius: 0.0, age: 0, duration: 0, reapply: 0, targets: HashMap::new(), viewers: HashSet::new(), sent_radius: 0.0, dim: 0, on_use: 0.0, particle: None, owner: None };
+        return add_packet(&c);
+    }
+    packet(13, |w| {
+        w.vari64(rid as i64).varu64(rid).string(&ident);
+        w.vec3(pos).vec3([0.0; 3]).f32(0.0).f32(0.0).f32(0.0).f32(0.0);
+        w.varu32(0);
+        let ty = |w: &mut Writer, key: u32, t: u32| {
+            w.varu32(key).varu32(t).u8(t as u8);
+        };
+        w.varu32(1);
+        ty(w, 0, 7);
+        w.vari64(1 << 5); // INVISIBLE
+        w.varu32(0).varu32(0);
+        w.varu32(0);
+        w.bool(false);
+    })
 }

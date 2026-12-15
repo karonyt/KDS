@@ -610,11 +610,11 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
 /// BossEvent（74）。0 出す・2 消す。色 6（BDS のウィザーで撮った値）
 fn boss_event(uid: u64, ev: u8, title: &str, hp: f32) -> Vec<u8> {
     packet(74, |w| {
-        w.vari64(uid as i64).u8(ev).string(title).string(title).f32(hp).u8(6).u8(0);
+        w.vari64(uid as i64).u8(ev).string(title).string("").f32(hp).u8(6).u8(0);
     })
 }
 
-const TITLE: &str = "%entity.wither.name";
+const TITLE: &str = "entity.wither.name";
 
 /// ボスバー（55 以内の見えている人）
 fn bar(mb: &Mob, h: &mut Heads, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, hp: f32) {

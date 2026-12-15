@@ -1432,7 +1432,7 @@ pub fn riptide(s: &mut Session, shared: &Shared, send_motion: bool) -> bool {
     if send_motion {
         let (y, pt) = (s.yaw.to_radians(), s.pitch.to_radians());
         let dir = [-y.sin() * pt.cos(), -pt.sin(), y.cos() * pt.cos()];
-        let f = 3.0 * (1.0 + lvl as f32) / 4.0;
+        let f = 3.0 * (1.0 + lvl.min(5) as f32) / 4.0; // オーバーエンチャントは 5 段で頭打ち
         let v = dir.map(|x| x * f);
         s.queue(pk::set_actor_motion(s.runtime_id, v, s.client_tick));
     }

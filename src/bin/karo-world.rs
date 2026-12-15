@@ -78,6 +78,9 @@ fn reset(world: &Path, seed: Option<&str>) -> R<()> {
                 o.insert("scoreboard".into(), serde_json::json!({ "display": {}, "objectives": [] }));
                 o.insert("ticking_areas".into(), serde_json::json!([]));
                 o.insert("spawn".into(), serde_json::Value::Null);
+                // エンドの戦いの記録（倒した・ゲートウェイ・水晶・途中の体力）も捨てる。BDS のリセットは db ごと消すので DragonFight も消え、
+                // 新しい種のエンドで初めからやり直し（卵も出る）。残すと「倒した」ままで、リセット後にドラゴンが出なかった。
+                o.remove("end_fight");
             }
             karo_server::world::leveldb::write_synced(&world.join("karo-state.json"), serde_json::to_string_pretty(&j)?.as_bytes())?;
             kept.push("karo-state.json（ゲームルール・時刻）");

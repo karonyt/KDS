@@ -711,6 +711,21 @@ fn main() {
             }
             println!("次元ごとのチャンク数 {count:?}");
         }
+        "reghash" => {
+            // 地形生成が使うブロック全部が、BDS の表に（ハッシュで）あるか。無いと install_generated が false を返し、チャンクが入らない
+            let blocks = karo_server::data::Blocks::load();
+            let seed: i64 = a.get(2).and_then(|v| v.parse().ok()).unwrap_or(1);
+            let ow = worldgen::Overworld::new_dim(seed, dimk());
+            let mut bad = 0;
+            for j in ow.reg.list.iter() {
+                let h = worldgen::bedrock::resolve(&blocks, j).unwrap_or(0);
+                if h == 0 || blocks.by_hash(h).is_none() {
+                    bad += 1;
+                    println!("表に無い: {j:?} → {h}");
+                }
+            }
+            println!("登録 {} 個・表に無い {bad} 個", ow.reg.list.len());
+        }
         "gencheck" => {
             // バニラの試験: <前のワールド> <後のワールド> [数]。後にだけある地上のチャンクが、この場で作ったものと同じか
             use karo_server::world::kwf;
@@ -1473,6 +1488,34 @@ fn main() {
                         }
                     }
                 }
+            }
+        }
+        "wlocate" => {
+            // BDS の /locate と比べる: wlocate 種 構造物のキー(カンマ区切り) x1,z1 x2,z2 ...（結果は 始まりのチャンク）
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new(seed);
+            let keys: Vec<&str> = a[3].split(',').collect();
+            let ids = ow.structures.struct_ids(&keys);
+            for xz in &a[4..] {
+                let (x, z): (i32, i32) = { let mut it = xz.split(','); (it.next().unwrap().parse().unwrap(), it.next().unwrap().parse().unwrap()) };
+                let t = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                match ow.structures.locate_any(&ow.dim, &ids, x, z, 12, &|_, _| false, Some(t)) {
+                    Some((p, c, st)) => println!("{x},{z} {} {} chunk {} {} box {} {} {} {} piece0 {:?}", p[0], p[2], c.0, c.1, st.bb.x0, st.bb.z0, st.bb.x1, st.bb.z1, st.pieces.first().map(|q| q.core().bb)),
+                    None => println!("{x},{z} none"),
+                }
+            }
+        }
+        "chbio" => {
+            // チャンクの真ん中（海の底の 1 つ下）のバイオーム: chbio 種 cx,cz ...
+            let seed: i64 = a[2].parse().unwrap();
+            let ow = worldgen::Overworld::new(seed);
+            for xz in &a[3..] {
+                let (cx, cz): (i32, i32) = { let mut it = xz.split(','); (it.next().unwrap().parse().unwrap(), it.next().unwrap().parse().unwrap()) };
+                let off: Vec<i32> = std::env::var("CH_OFF").unwrap_or("8,8".into()).split(',').map(|v| v.parse().unwrap()).collect();
+                let (mx, mz) = (cx * 16 + off[0], cz * 16 + off[1]);
+                let my = std::env::var("CH_Y").ok().and_then(|v| v.parse().ok()).unwrap_or(ow.dim.ocean_floor_height(mx, mz) - 1);
+                let b = worldgen::structure::biome_at(&ow.dim, mx, my, mz) as usize;
+                println!("{cx},{cz} y={my} {}", ow.dim.biomes.names[b]);
             }
         }
         "boxdump" => {

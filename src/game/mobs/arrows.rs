@@ -394,7 +394,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 continue;
             }
             let lvl = a.ex.trident.as_ref().map(|t| t.loyalty).unwrap_or(1) as f32;
-            a.vel = [0, 1, 2].map(|i| a.vel[i] * 0.95 + to[i] / d * 0.05 * lvl * 3.0);
+            a.vel = [0, 1, 2].map(|i| a.vel[i] * 0.95 + to[i] / d * 0.05 * lvl.min(5.0) * 3.0);
             a.pos = [0, 1, 2].map(|i| a.pos[i] + a.vel[i]);
             a.stuck = false;
             let mv = arrow_move(a, 0);

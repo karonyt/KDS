@@ -357,7 +357,7 @@ pub struct Session {
     sent_bits: ChunkBits,
     /// client-side-chunk-generation-enabled=true のとき、送ったのにまだ SavedChunks で知らせていないチャンク
     csg_saved: Vec<(i32, i32)>,
-    center: (i32, i32),
+    pub center: (i32, i32),
     /// 読み出しのスレッドへ頼むチャンク
     pub chunk_requests: Vec<(i32, i32)>,
     /// 送ったと記録した（sent_chunks に入れた）が、まだ届けていないチャンクと、頼んだ tick。
@@ -895,6 +895,17 @@ impl Session {
                         "入るまで: {} 計 {:.2}s（パック {:.2}s・スクリプト待ち {:.2}s・StartGame→チャンク半径 {:.2}s・チャンク→スポーン {:.2}s）",
                         self.identity.display_name, s(a, e), s(a, b), s(b, c), s(c, d), s(d, e)
                     );
+                } else if let (Some(a), Some(e)) = (self.join_times[0], self.join_times[4]) {
+                    // 12/15 本番で「入るまで」の行が出ない入り方があった（段階が抜ける）。抜けた段階は ? にして合計だけは必ず出す
+                    let f = |x: Option<std::time::Instant>, y: Option<std::time::Instant>| match (x, y) {
+                        (Some(x), Some(y)) => format!("{:.2}s", y.duration_since(x).as_secs_f64()),
+                        _ => "?".to_string(),
+                    };
+                    let j = &self.join_times;
+                    eprintln!(
+                        "入るまで: {} 計 {:.2}s（段階が抜けた入り方・パック {}・スクリプト待ち {}・StartGame→チャンク半径 {}・チャンク→スポーン {}）",
+                        self.identity.display_name, e.duration_since(a).as_secs_f64(), f(j[0], j[1]), f(j[1], j[2]), f(j[2], j[3]), f(j[3], j[4])
+                    );
                 }
                 self.state = State::InGame;
                 if !recipes_early() {
@@ -1051,6 +1062,7 @@ impl Session {
                         }
                     }
                     for a in actions {
+                        super::anticheat::blocks::blog(self, "操作", a.pos, format_args!("action={} face={}", a.action, a.face));
                         // 0 = 叩いた: 額縁なら中の物を落とす（src/game/blocks の frame_punch）
                         if a.action == 0 && (super::blocks::is_frame_at(shared, a.pos) || super::blocks::lectern::has_book_at(shared, a.pos)) {
                             self.events.push(Event::FramePunch(a.pos));
@@ -1131,6 +1143,7 @@ impl Session {
                                 self.body.breaking = None;
                                 super::anticheat::blocks::stop(self);
                                 self.ac.bk.done = Some((p, self.tick));
+                                super::anticheat::blocks::blog(self, "サーバーが時間で壊す", p, format_args!(""));
                                 self.events.push(Event::Break(p));
                             } else {
                                 self.refuse_break(shared, p);
@@ -1347,6 +1360,7 @@ impl Session {
                     self.dead = false;
                     self.health = 20.0;
                     self.body.reset();
+                    self.clear_ride_state();
                     // ベッド・アンカー → /spawnpoint → 世界の出現地点（src/game/sleep.rs）。次元が違えば ChangeDimension の respawn
                     let (d, spawn) = super::sleep::respawn_target(self, shared);
                     if self.dim != d {
@@ -1747,6 +1761,7 @@ impl Session {
 
     /// 壊すのを断った: 本当のブロックを送り直す
     fn refuse_break(&mut self, shared: &Shared, pos: [i32; 3]) {
+        super::anticheat::blocks::blog(self, "送り直し(refuse_break)", pos, format_args!(""));
         if let Some(w) = shared.world() {
             let b = w.block_at(pos, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
             self.queue(pk::update_block(pos, b));
@@ -2377,7 +2392,15 @@ impl Session {
         let (fx, fz) = (self.position[0].floor() as i32, self.position[2].floor() as i32);
         // 水・溶岩・はしご・つた・クモの巣などに入ったら数え直し（名前で決まるので、当たる状態の表を 1 回だけ作って引く）
         for by in [feet.floor() as i32, (feet + 1.0).floor() as i32] {
-            if fall_reset_blocks(shared).contains(&block([fx, by, fz])) {
+            let at = [fx, by, fz];
+            if fall_reset_blocks(shared).contains(&block(at)) {
+                self.fall_distance = 0.0;
+                return;
+            }
+            // 水を含んだブロック（下付きハーフ・階段・チェスト等）は 2 層目が水。そのマスに足が入れば水の中（前は 1 層目しか見ず、
+            // 水を含めた下付きハーフに落ちると落下の傷を受けた）
+            let l1 = w.layers_at(at, &shared.blocks, shared.air, shared.fallback_block).map_or(shared.air, |l| l.1);
+            if l1 != shared.air && fall_reset_blocks(shared).contains(&l1) {
                 self.fall_distance = 0.0;
                 return;
             }
@@ -2593,12 +2616,29 @@ impl Session {
         self.dead = false;
         self.health = 20.0;
         self.body.reset();
+        self.clear_ride_state();
         let (d, spawn) = super::sleep::respawn_target(self, shared);
         if self.dim != d {
             self.change_dimension(shared, d, spawn, true);
         }
         self.queue(super::survival::all_attributes(self));
         self.teleport(spawn);
+    }
+
+    /// 生き返るとき、死ぬ前の「乗っている・座っている・ピストンに押された」状態を残さない。
+    /// ブロックの座席（見えない雲）に乗ったまま死ぬと body.riding・block_seat が残り、生き返ったあとも「乗っている」扱いで
+    /// 入力の位置が座席に固定される・動きの検査が外れる・押し戻しが続く、の元になる（12/15 ベッドの復活で動けない報告）。
+    /// 座席のパケット（SetActorLink 解除・RemoveActor）は block_seat_left で次の tick に配る
+    pub(crate) fn clear_ride_state(&mut self) {
+        if let Some(seat) = self.block_seat.take() {
+            self.block_seat_left = true;
+            if self.body.riding.is_some_and(|r| r.0 == seat.ent) {
+                self.body.riding = None;
+                self.body.riding_rot = None;
+            }
+        }
+        self.seat_sneak_until = 0;
+        self.shoved = None;
     }
 
     pub fn set_game_mode(&mut self, mode: i32) {

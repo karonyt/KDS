@@ -362,6 +362,7 @@ pub fn process(
                         && w.set_block(p, left, &shared.blocks, shared.air, shared.fallback_block);
                     let now = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
                     if !ok {
+                        super::anticheat::blocks::blog(me, "壊せない(Event::Break)", p, format_args!("old={old} may_edit={} denied={}", may_edit(me, shared, p), me.ability_denied(crate::proto::packets::ability::MINE)));
                         if std::env::var_os("KARO_DEBUG").is_some() {
                             eprintln!("壊せない: {:?} {} mode={} hard={hard} pos={:?} hp={} perm={:?} denied={}", p, shared.blocks.by_hash(old).map(|b| b.name.as_str()).unwrap_or("?"), me.game_mode, me.position, me.health, me.permission, denied(me, shared, p));
                         }

@@ -257,7 +257,25 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
         // 仕事場を探す（無職はどれでも、職業のある村人は同じ職業の物）
         let want = if variant == UNEMPLOYED { None } else { Some(variant) };
         let claimed = claimed.get_or_insert_with(|| m.list.values().filter_map(|y| y.job_site.map(|j| (y.dim, j))).collect());
-        let Some((site, v)) = find_site(&m.newworld.spots, dim, pos, want, |p| claimed.contains(&(dim, p))) else { continue };
+        let Some(_) = find_site(&m.newworld.spots, dim, pos, want, |p| claimed.contains(&(dim, p))) else { continue };
+        // BDS 1.26.70.3: 仕事場を取るのは「近い村人」ではなく、仕事場を取れる村人のうち出来た順（rid の小さい方）が先
+        // （ブロックを置く・壊すを繰り返しても毎回同じ村人。村人を並べ替えても出来た順のまま）。tools/use-cmp/jobsite-gen.py で比べた
+        let mut cands: Vec<(u64, [f32; 3], i32)> = m
+            .list
+            .values()
+            .filter(|y| y.dead.is_none() && y.dim == dim && y.job_site.is_none() && y.convert_at == 0 && is_villager(y.def()) && !y.is_baby() && y.variant != NITWIT)
+            .map(|y| (y.rid, y.pos, y.variant))
+            .collect();
+        cands.sort_by_key(|c| c.0);
+        let mut win = None;
+        for (crid, cpos, cvar) in cands {
+            let cw = if cvar == UNEMPLOYED { None } else { Some(cvar) };
+            if let Some(f) = find_site(&m.newworld.spots, dim, cpos, cw, |p| claimed.contains(&(dim, p))) {
+                win = Some((crid, f));
+                break;
+            }
+        }
+        let Some((rid, (site, v))) = win else { continue };
         claimed.insert((dim, site));
         let x = m.list.get_mut(&rid).unwrap();
         x.job_site = Some(site);

@@ -197,6 +197,12 @@ impl Net {
 
 /// 入口につなぐまで待つ。待っている間に止める合図（SIGTERM など）が来たら None（12/8: 入口が先に止まると、
 /// 本体が合図を受けても待ち続けて止まらなかった。systemctl stop が時間切れまで待たされる）
+/// 1 人 1 tick に読み出しへ頼むチャンクの数（既定 64）
+fn chunk_per_tick() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("KARO_CHUNK_PER_TICK").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (1..=4096).contains(n)).unwrap_or(64))
+}
+
 fn connect_gate(path: &str) -> Option<karo_server::gate::GateClient> {
     let mut n = 0;
     loop {
@@ -330,19 +336,22 @@ fn main() -> std::io::Result<()> {
     // 頼み・返事は (接続, 次元, x, z)
     // 頼みの Sub は SubChunkRequest（次元・中心・ずれ・送ってあるチャンク）。返事の位置が None なら送ったかを見ずに渡す
     enum Job {
-        Chunk(ConnId, i32, i32, i32),
+        /// 最後の bool: 地形を作り終えたあとの読み直しか（前は頼みが重なるだけで「作っても読めない」と数えていた）
+        Chunk(ConnId, i32, i32, i32, bool),
         Sub(ConnId, i32, [i32; 3], Vec<[i8; 3]>, std::collections::HashSet<(i32, i32)>),
     }
     let (req_tx, req_rx) = mpsc::channel::<Job>();
     let (res_tx, res_rx) = mpsc::channel::<(ConnId, Option<(i32, i32, i32)>, Vec<u8>)>();
     let req_rx = Arc::new(Mutex::new(req_rx));
     // 地上のまだ無いチャンクは地形生成（src/worldgen。use_world で始める）に頼み、できたら読み直す
-    for _ in 0..2 {
+    // 読み出しのスレッド数（既定 4。KARO_CHUNK_READERS で変える。12/15 Earth の描画距離 20 で 2 本が詰まった）
+    let readers: usize = std::env::var("KARO_CHUNK_READERS").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (1..=32).contains(n)).unwrap_or(4);
+    for _ in 0..readers {
         let (rx, tx, sh, again) = (req_rx.clone(), res_tx.clone(), shared.clone(), req_tx.clone());
         std::thread::spawn(move || loop {
             let Ok(job) = rx.lock().unwrap().recv() else { return };
-            let (id, dim, x, z) = match job {
-                Job::Chunk(id, dim, x, z) => (id, dim, x, z),
+            let (id, dim, x, z, after) = match job {
+                Job::Chunk(id, dim, x, z, after) => (id, dim, x, z, after),
                 Job::Sub(id, dim, center, offs, sent) => {
                     let p = karo_server::game::subchunk::answer(&sh, dim, center, &offs, &|x, z| sent.contains(&(x, z)));
                     if tx.send((id, None, p)).is_err() {
@@ -374,8 +383,11 @@ fn main() -> std::io::Result<()> {
             } else {
                 w.network_chunk(pos, &sh.blocks, sh.air, sh.fallback_block)
             };
-            // 作ってもまだ読めないチャンク（入れるのに失敗した）を、何度も作り直さない: 3 回で空のチャンクを送って知らせる
-            let stuck = matches!(got, Ok(None)) && {
+            // 作ってもまだ読めないチャンク（入れるのに失敗した）を、何度も作り直さない: 3 回で空のチャンクを送って知らせる。
+            // 数えるのは「作り終えたあとの読み直し」だけ。12/15 資源4: エリトラで進むと生成待ちの頼み（1 秒ごとの頼み直し・
+            // 同じチャンクの重なった頼み）が 4 つ重なり、まだ作っていないだけのチャンクを「作っても読めない」として
+            // 空で送り（届いた扱い）、そのチャンクは再起動まで穴（切り立った谷）のままだった（821 個）
+            let stuck = after && matches!(got, Ok(None)) && {
                 static TRIES: Mutex<Option<HashMap<(i32, i32, i32), u8>>> = Mutex::new(None);
                 let mut g = TRIES.lock().unwrap();
                 let m = g.get_or_insert_with(HashMap::new);
@@ -395,7 +407,7 @@ fn main() -> std::io::Result<()> {
                     // 取りやめ（だれの近くでもなくなった）なら、空の返事で session に知らせる。まだ範囲にあれば頼み直す
                     // （前は何もしなかったので、sent に残ったチャンクが範囲の外へ出るまで送られなかった）
                     if made {
-                        let _ = again.send(Job::Chunk(id, dim, x, z));
+                        let _ = again.send(Job::Chunk(id, dim, x, z, true));
                     } else {
                         let _ = lost.send((id, Some((dim, x, z)), vec![]));
                     }
@@ -958,8 +970,9 @@ fn main() -> std::io::Result<()> {
         if let Some(j) = java.as_mut() {
             j.tick(&mut sessions, &shared, &ents, &mut outbox, tick);
         }
-        // チャンクは 1 人 1 tick に 24 個まで。送り待ちが 1MB を超えている人（回線が細い・遠い）は待つ。
+        // チャンクは 1 人 1 tick に 24 個まで（KARO_CHUNK_PER_TICK で変える）。送り待ちが 1MB を超えている人（回線が細い・遠い）は待つ。
         // 待っている間に遠ざかったものは送らない。
+        let per_tick = chunk_per_tick();
         for (&id, s) in sessions.iter_mut() {
             if id >= karo_server::script::host::sim1::SIM_BASE {
                 s.chunk_requests.clear();
@@ -972,11 +985,16 @@ fn main() -> std::io::Result<()> {
             if s.chunk_requests.is_empty() || net.queued(id) > 1 << 20 {
                 continue;
             }
-            let n = s.chunk_requests.len().min(24);
+            // 頼みの列は、いまの中心に近い順に並べ直す（高速で動くと、古い位置のまわりの頼みが先に並んだままになる）
+            if s.chunk_requests.len() > per_tick {
+                let (cx, cz) = s.center;
+                s.chunk_requests.sort_by_key(|&(x, z)| (x - cx).pow(2) + (z - cz).pow(2));
+            }
+            let n = s.chunk_requests.len().min(per_tick);
             let take: Vec<(i32, i32)> = s.chunk_requests.drain(..n).collect();
             for (x, z) in take {
                 if s.wants_chunk_in(s.dim, x, z) {
-                    let _ = req_tx.send(Job::Chunk(id, s.dim, x, z));
+                    let _ = req_tx.send(Job::Chunk(id, s.dim, x, z, false));
                 }
             }
         }

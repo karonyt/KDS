@@ -1464,6 +1464,10 @@ fn toggledownfall(w: &mut W, o: &mut Out) {
 pub fn set_rule(w: &mut W, name: &str, v: RuleValue) {
     w.shared.body.gamerules.set(name, v);
     w.shared.ws.mark_dirty();
+    // KDS だけのルールはクライアントへ送らない（BDS に無い名前）
+    if super::survival::KDS_ONLY_RULES.contains(&name.to_ascii_lowercase().as_str()) {
+        return;
+    }
     let p = super::world_state::rule_packet(name, v);
     w.broadcast(&p);
 }
@@ -1616,7 +1620,7 @@ fn locate(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                     let (x, z) = match canon {
                         "stronghold" => (p[0], p[2]),
                         "mineshaft" => (c.0 * 16, c.1 * 16),
-                        "trail_ruins" | "trial_chambers" => (bb[0], bb[1]),
+                        "trail_ruins" | "trial_chambers" => (bb[0] + (bb[2] - bb[0] + 1) / 2, bb[1] + (bb[3] - bb[1] + 1) / 2),
                         _ => (c.0 * 16 + 8, c.1 * 16 + 8),
                     };
                     let d = (((x - from[0]) as f64).powi(2) + ((z - from[1]) as f64).powi(2)).sqrt().floor() as i64;
@@ -2440,10 +2444,23 @@ fn enchant(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             None => return o.err("commands.enchant.notFound", sv![e]),
         },
     };
-    let Some(&(ename, max)) = ENCHANTS.get(id) else { return o.err("commands.enchant.notFound", sv![id]) };
-    let lvl = a.int().unwrap_or(1);
+    let Some(&(ename, _)) = ENCHANTS.get(id) else { return o.err("commands.enchant.notFound", sv![id]) };
+    // 運営の要望（12/15）: BDS は定義の最大レベルを超えると断るが、KDS は超えて付けられる（オーバーエンチャント）。上限は NBT の lvl（i16）の 32767
+    let max = i16::MAX as i32;
+    // BDS 1.26.70.3: 数が i32 に入らないと num.invalid、数でないと構文エラー（前は黙って 1 になっていた）
+    let lvl = match a.peek().map(|t| t.to_string()) {
+        None => 1,
+        Some(t) => match t.parse::<i32>() {
+            Ok(v) => {
+                a.int();
+                v
+            }
+            Err(_) if t.parse::<i64>().is_ok() => return o.err("commands.generic.num.invalid", sv![t]),
+            Err(_) => return syntax(a, o),
+        },
+    };
     // BDS: 範囲外は num.tooBig／tooSmall と invalidLevel（%enchantment.* の名前）の 2 つ（12/8 BDS で確かめた）
-    if lvl < 1 || lvl > max as i32 {
+    if lvl < 1 || lvl > max {
         let _ = ename;
         if lvl < 1 {
             o.err("commands.generic.num.tooSmall", sv![lvl, 1]);

@@ -896,7 +896,20 @@ impl Structures {
                 "encapsulate" => Adapt::Encapsulate,
                 _ => Adapt::None,
             };
-            structs.push(Struct { key: k.clone(), kind, biomes: biome_set(&s["biomes"]), step, adapt, json: s.clone() });
+            let mut sbiomes = biome_set(&s["biomes"]);
+            // 統合版の埋もれた宝は石の岸（stony_shore）にもある（BDS の /locate 44 か所のうち 3 か所）
+            if k.ends_with("buried_treasure") {
+                if let Some(i) = dim.biomes.id_of("stony_shore") {
+                    sbiomes[i as usize] = true;
+                }
+            }
+            // 統合版のジャングルの神殿は竹ジャングルに建てない（BDS の /locate で竹ジャングルの 2 か所が飛ばされた）
+            if k.ends_with("jungle_pyramid") {
+                if let Some(i) = dim.biomes.id_of("bamboo_jungle") {
+                    sbiomes[i as usize] = false;
+                }
+            }
+            structs.push(Struct { key: k.clone(), kind, biomes: sbiomes, step, adapt, json: s.clone() });
         }
         // この次元にあるジグソーの構造物だけ、池と型を読む
         let jkeys: Vec<String> = structs.iter().filter(|s| s.kind == Kind::Jigsaw && !off && s.biomes.iter().any(|&b| b)).map(|s| s.key.clone()).collect();
@@ -938,17 +951,22 @@ impl Structures {
                     let mt = !matches!(name, "trail_ruins" | "trial_chambers" | "abandoned_camp");
                     let (sp, sep, tri) = match name {
                         "pillager_outposts" if mt => (80, 24, true),
+                        // 統合版の埋もれた宝は 4 チャンクごとの枠に 1 つの三角の散らし（塩 16842397）で、あとはバイオーム（浜）だけ。1% の抽選は無い（BDS の /locate 44 か所で確かめた 2026-12-15）
+                        "buried_treasures" | "buried_treasure" if mt => (4, 2, true),
+                        // 統合版の廃墟ポータルは Java と同じ 40/15 の線形（散らしは三角でない）で塩だけ違う 40552231（BDS 64 か所の置き場所から逆算した 2026-12-15）
+                        "ruined_portals" | "ruined_portal" if mt => (40, 15, false),
                         "villages" | "ancient_cities" if mt => (p["spacing"].as_i64().unwrap_or(1) as i32, p["separation"].as_i64().unwrap_or(0) as i32, true),
                         _ => (p["spacing"].as_i64().unwrap_or(1) as i32, p["separation"].as_i64().unwrap_or(0) as i32, p["spread_type"].as_str() == Some("triangular")),
                     };
                     // 統合版の前哨基地は Java の「5 つに 1 つ」の間引きに合わない（BDS で見つかった 5 か所が全部、間引きの前の候補の位置だった）ので間引かない
-                    let outpost_all = name == "pillager_outposts" && mt;
+                    let outpost_all = (name == "pillager_outposts" || name.starts_with("buried_treasure")) && mt;
+                    let bt = name.starts_with("buried_treasure") && mt;
                     Placement::Random {
                     spacing: sp,
                     separation: sep,
                     triangular: tri,
                     mt,
-                    salt: p["salt"].as_i64().unwrap_or(0) as i32,
+                    salt: if bt { 16842397 } else if name.starts_with("ruined_portal") && mt { 40552231 } else if matches!(name, "desert_pyramids" | "igloos" | "jungle_temples" | "swamp_huts") && mt { 14357617 /* 統合版は 4 種とも同じ置き場所（砂漠の神殿の塩）で、種類はバイオームで決まる（BDS の /locate 5 か所で確かめた） */ } else { p["salt"].as_i64().unwrap_or(0) as i32 },
                     frequency: if outpost_all { 1.0 } else { p["frequency"].as_f64().unwrap_or(1.0) as f32 },
                     freq: match p["frequency_reduction_method"].as_str().unwrap_or("default") {
                         "legacy_type_1" => Freq::Legacy1,
@@ -956,7 +974,8 @@ impl Structures {
                         "legacy_type_3" => Freq::Legacy3,
                         _ => Freq::Default,
                     },
-                    exclusion: p.get("exclusion_zone").and_then(|e| Some((e["other_set"].as_str()?.to_string(), e["chunk_count"].as_i64()? as i32))),
+                    // 統合版の前哨基地は村の近くにも建ち（BDS の 40 か所のうち 12 か所は村の枠から 10 チャンク以内）、1/5 の間引きも無い（バイオームが合う 28 か所が全部ある）
+                    exclusion: if outpost_all { None } else { p.get("exclusion_zone").and_then(|e| Some((e["other_set"].as_str()?.to_string(), e["chunk_count"].as_i64()? as i32))) },
                     }
                 }
                 "concentric_rings" => Placement::Rings {
@@ -1045,6 +1064,8 @@ impl Structures {
         let mut best: Option<(([i32; 3], (i32, i32), Arc<Start>), f64)> = None;
         let max_rings = radius;
         let mut stop_at: Option<i32> = None;
+        // BDS は Java と同じく、輪の中で最初に見つけた物を返し、その輪で止まる（BDS の /locate: 村 9/9・神殿 11/12・海底神殿 5/9・難破船 5/9。前の「いちばん近い物」は 神殿が 0/12 になる）
+        let first_mode = true;
         for radius in 0..=radius.max(100) {
             let mut found = false;
             for &set in &sets {
@@ -1081,7 +1102,7 @@ impl Structures {
                                 if sis.contains(&st.structure) {
                                     let l = self.sets[set].locate;
                                     let pp = [cx * 16 + l[0], l[1], cz * 16 + l[2]];
-                                    if hit.as_ref().is_none_or(|h| dist(pp) < dist(h.0)) {
+                                    if hit.is_none() || (spacing >= 8 && !first_mode && dist(pp) < dist(hit.as_ref().unwrap().0)) {
                                         hit = Some((pp, (cx, cz), st));
                                     }
                                 }
@@ -1100,7 +1121,7 @@ impl Structures {
             }
             // Java は見つかった輪で止めるが、BDS は本当にいちばん近いものを返す（輪の角の遠い所に別の組の近い所がある）ので、あと 2 輪見る
             if found && stop_at.is_none() {
-                stop_at = Some(radius + 2);
+                stop_at = Some(if first_mode { radius } else { radius + 2 });
             }
             if stop_at.is_some_and(|e| radius >= e) {
                 break;

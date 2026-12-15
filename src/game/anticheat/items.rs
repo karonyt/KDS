@@ -36,7 +36,8 @@ pub fn sanitize(s: &mut Session, shared: &Shared) -> bool {
             let mut fixed: Vec<(i32, i32)> = vec![];
             let mut bad = false;
             for (id, lvl) in list {
-                let max = crate::game::enchant::def(id).map(|d| d.max).unwrap_or(5);
+                // /enchant のオーバーエンチャントを許すので、上限は NBT の i16 の範囲（定義の最大レベルは見ない）
+                let max = if crate::game::enchant::def(id).is_some() { i16::MAX as i32 } else { 5 };
                 if !seen.insert(id) {
                     bad = true;
                     continue;

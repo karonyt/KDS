@@ -88,19 +88,6 @@ pub struct Orb {
     target: Option<ConnId>,
     /// 次元（src/game/dim.rs）
     pub dim: i32,
-    /// 見えている人（見える範囲に入った人へ AddActor・出た人へ RemoveActor。クライアントはチャンクを手放すと物を消すので、戻ってきた人へ出し直す）
-    viewers: std::collections::HashSet<ConnId>,
-}
-
-/// 見える範囲か（その人の描画距離のチャンク。同じ次元で）
-fn in_view(s: &Session, dim: i32, pos: [f32; 3]) -> bool {
-    if s.state != State::InGame || s.dim != dim {
-        return false;
-    }
-    let r = s.chunk_radius.clamp(2, 16) as i32;
-    let (cx, cz) = ((s.position[0].floor() as i32) >> 4, (s.position[2].floor() as i32) >> 4);
-    let (ox, oz) = ((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
-    (cx - ox).abs() <= r && (cz - oz).abs() <= r
 }
 
 #[derive(Default)]
@@ -148,29 +135,23 @@ impl Orbs {
         for v in split(amount) {
             let rid = shared.next_entity_id();
             let vel = [(rng.f32() * 0.2 - 0.1) * 2.0, rng.f32() * 0.4, (rng.f32() * 0.2 - 0.1) * 2.0];
-            let mut o = Orb { rid, pos, vel, value: v, age: 0, on_ground: false, sent_pos: pos, target: None, dim: super::dim::current(), viewers: Default::default() };
-            let add = add_actor(&o);
-            for (&id, s) in sessions.iter() {
-                if in_view(s, o.dim, o.pos) {
-                    o.viewers.insert(id);
-                    out.push(id, add.clone());
-                }
-            }
+            let o = Orb { rid, pos, vel, value: v, age: 0, on_ground: false, sent_pos: pos, target: None, dim: super::dim::current() };
+            broadcast(sessions, out, &add_actor(&o));
             self.list.insert(rid, o);
         }
     }
 
     /// その次元のオーブを見せる。
-    pub fn show_all(&self, _id: ConnId, _dim: i32, _out: &mut Outbox) {
-        // 見える範囲の出し入れは tick の中（10 tick に 1 回）でする
+    pub fn show_all(&self, id: ConnId, dim: i32, out: &mut Outbox) {
+        for o in self.list.values().filter(|o| o.dim == dim) {
+            out.push(id, add_actor(o));
+        }
     }
 
     /// その次元のオーブを消して見せる（次元を変えた人へ）。
-    pub fn hide_all(&mut self, id: ConnId, dim: i32, out: &mut Outbox) {
-        for o in self.list.values_mut().filter(|o| o.dim == dim) {
-            if o.viewers.remove(&id) {
-                out.push(id, pk::remove_actor(o.rid as i64));
-            }
+    pub fn hide_all(&self, id: ConnId, dim: i32, out: &mut Outbox) {
+        for o in self.list.values().filter(|o| o.dim == dim) {
+            out.push(id, pk::remove_actor(o.rid as i64));
         }
     }
 
@@ -251,26 +232,10 @@ impl Orbs {
                 o.vel[0] = 0.0;
                 o.vel[2] = 0.0;
             }
-            // 見える範囲の出し入れ（10 tick に 1 回）。範囲から出た人には消し、戻ってきた人には出し直す
-            if o.age % 10 == (o.rid % 10) as u32 {
-                let add = add_actor(o);
-                for (&id, s) in sessions.iter() {
-                    let see = in_view(s, o.dim, o.pos);
-                    if see && o.viewers.insert(id) {
-                        out.push(id, add.clone());
-                    } else if !see && o.viewers.remove(&id) {
-                        out.push(id, pk::remove_actor(o.rid as i64));
-                    }
-                }
-                o.viewers.retain(|v| sessions.contains_key(v));
-            }
             let moved: f32 = (0..3).map(|i| (o.pos[i] - o.sent_pos[i]).powi(2)).sum();
             if moved > 0.0025 {
                 o.sent_pos = o.pos;
-                let m = move_abs(o.rid, o.pos, o.on_ground);
-                for &id in &o.viewers {
-                    out.push(id, m.clone());
-                }
+                out.broadcast_later(move_abs(o.rid, o.pos, o.on_ground));
             }
             // 吸われる（体の箱 0.6×1.8 とオーブの箱 0.25 が重なる）。寄っている人だけでなく、重なった人なら誰でも（前は寄る相手を 1 秒に 1 回しか探さず、足元に出たオーブは拾えなかった）。
             // BDS 1.26.70.3 は 100 個を足元に出すと出した速さのまま拾う（2 tick に 1 個の間隔はない）
@@ -296,9 +261,8 @@ impl Orbs {
         }
         for rid in gone {
             if let Some(o) = self.list.remove(&rid) {
-                for &id in &o.viewers {
-                    out.push(id, pk::remove_actor(rid as i64));
-                }
+                let _dim = super::dim::enter(o.dim);
+                out.broadcast_later(pk::remove_actor(rid as i64));
             }
         }
         out.flush_broadcasts(sessions);

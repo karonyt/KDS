@@ -345,7 +345,8 @@ pub fn use_as_attack(s: &mut Session, shared: &Shared) {
         }
     }
     let yaw = s.yaw.to_radians();
-    let m = LUNGE_IMPULSE * lvl as f32;
+    // オーバーエンチャントでも押す力は 5 段までで頭打ち（255 段だと 1 tick に 117 ブロック飛んで不正検知・チャンク読みで固まる）
+    let m = LUNGE_IMPULSE * lvl.min(5) as f32;
     // 今の横の速さに足す（Java の apply_impulse は addDeltaMovement。走りながらの分は BDS で測っていない）。
     // 今の速さは前の tick からの動き（tick の LAST）。縦は送らない（地面に押しつける分はクライアントが持つ）
     let prev = LAST.with(|l| l.borrow().get(&s.runtime_id).copied()).unwrap_or(s.position);

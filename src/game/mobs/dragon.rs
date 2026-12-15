@@ -103,7 +103,7 @@ const DYING_TICKS: u32 = 200;
 /// BossEvent（74）。0 出す・2 消す・4 体力の割合。色 5 = 紫。
 fn boss_event(uid: u64, ev: u8, title: &str, hp: f32) -> Vec<u8> {
     packet(74, |w| {
-        w.vari64(uid as i64).u8(ev).string(title).string(title).f32(hp).u8(5).u8(0);
+        w.vari64(uid as i64).u8(ev).string(title).string("").f32(hp).u8(5).u8(0);
     })
 }
 
@@ -326,11 +326,25 @@ fn setup(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, out
     true
 }
 
+/// 柱の中心の岩盤（水晶の台）の高さ。柱の高さ ph は生成と同じ式なので正しい。
+/// 前は柱の列の「いちばん上のブロック」+1 に出していた: 檻（鉄格子）の柱は檻の上、檻なしの柱は火の上に浮き、
+/// チャンクがまだ読まれていないと None で水晶を出さなかった（初回の戦いで柱の上に水晶が無かった）。
+/// 読まれていれば実際の岩盤を探し（ph の前後）、無ければ ph。
+fn pillar_bedrock_y(shared: &Shared, px: i32, pz: i32, ph: i32) -> i32 {
+    if let (Some(w), Some(bedrock)) = (shared.world_in(dim::END), hash_of(shared, "minecraft:bedrock")) {
+        for y in (ph - 6..=ph + 6).rev() {
+            if w.block_at([px, y, pz], &shared.blocks, shared.air, shared.fallback_block) == Some(bedrock) {
+                return y;
+            }
+        }
+    }
+    ph
+}
+
 /// 戦いを始める（ドラゴンと残っている水晶を出す）。
 fn start(m: &mut Mobs, shared: &Shared) {
     let t = tables();
     let (Some(&dragon_def), Some(&crystal_def)) = (t.by_id.get(DRAGON), t.by_id.get(CRYSTAL)) else { return };
-    let Some(w) = shared.world_in(dim::END) else { return };
     let mut save = shared.ws.end_fight.lock().unwrap();
     let py = m.fight.portal_y;
     let rid = m.spawn(shared, dragon_def, [0.5, (py + 60).min(200) as f32, 0.5], 0.0, false);
@@ -342,11 +356,11 @@ fn start(m: &mut Mobs, shared: &Shared) {
     }
     m.fight.dragon = Some(rid);
     m.fight.crystals.clear();
-    for (i, &(px, pz, _, _)) in crate::world::terrain_gen::end_pillars().iter().enumerate() {
+    for (i, &(px, pz, _, ph)) in crate::world::terrain_gen::end_pillars().iter().enumerate() {
         if save.crystals & (1 << i) == 0 {
             continue;
         }
-        let Some(top) = w.top_y(px, pz, &shared.blocks, shared.air, shared.fallback_block) else { continue };
+        let top = pillar_bedrock_y(shared, px, pz, ph);
         let pos = [px as f32 + 0.5, top as f32 + 1.0, pz as f32 + 0.5];
         let c = m.spawn(shared, crystal_def, pos, 0.0, false);
         if let Some(x) = m.list.get_mut(&c) {
@@ -486,8 +500,8 @@ fn ritual_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
         podium(sessions, shared, py, false, out);
         Some([0, py + 40, 0])
     } else if t >= RITUAL_PILLARS_AT && (t - RITUAL_PILLARS_AT) % 20 == 0 && ((t - RITUAL_PILLARS_AT) / 20) < pillars.len() as u32 {
-        let (px, pz, _, _) = pillars[((t - RITUAL_PILLARS_AT) / 20) as usize];
-        let top = shared.world_in(dim::END).and_then(|w| w.top_y(px, pz, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(py + 40);
+        let (px, pz, _, ph) = pillars[((t - RITUAL_PILLARS_AT) / 20) as usize];
+        let top = pillar_bedrock_y(shared, px, pz, ph);
         // 柱の上に爆発の絵
         let c = [px as f32 + 0.5, top as f32 + 1.5, pz as f32 + 0.5];
         for (&id, s) in sessions.iter() {
@@ -839,7 +853,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     // ボスバー（見えている人へ）
     let hp = (d.health / d.def().health).clamp(0.0, 1.0);
     if now % 10 == 0 {
-        let title = "Ender Dragon";
+        let title = "entity.ender_dragon.name";
         for &v in &d.viewers {
             if m.fight.bar.insert(v) {
                 out.push(v, boss_event(drid, 0, title, hp));
@@ -853,7 +867,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         if (hp - m.fight.bar_hp).abs() > 0.001 {
             m.fight.bar_hp = hp;
             for &v in &m.fight.bar {
-                out.push(v, boss_event(drid, 4, title, hp));
+                out.push(v, boss_event(drid, 0, title, hp));
             }
         }
     }
@@ -873,7 +887,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
 fn finish(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
     let Some(drid) = m.fight.dragon.take() else { return };
     for v in m.fight.bar.drain() {
-        out.push(v, boss_event(drid, 2, "Ender Dragon", 0.0));
+        out.push(v, boss_event(drid, 2, "entity.ender_dragon.name", 0.0));
     }
     m.remove(shared, drid, out);
     // 残った水晶も消す（統合版も戦いが終わると柱の水晶は残るが、呼び直しが無いので片付ける）

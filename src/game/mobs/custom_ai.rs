@@ -1845,7 +1845,7 @@ pub fn world_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: 
                 if !st.boss_seen.contains(p) {
                     out.push(*p, boss_event(rid, 0, &title, hp));
                 } else if (st.boss_hp - hp).abs() > 0.001 {
-                    out.push(*p, boss_event(rid, 4, &title, hp));
+                    out.push(*p, boss_event(rid, 0, &title, hp));
                 }
             }
             for p in st.boss_seen.iter().filter(|p| !near.contains(p)) {
@@ -1871,7 +1871,7 @@ pub fn world_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: 
 /// 消えたモブのボスバーを消す（mod.rs の remove からは呼ばれないので、world_tick で見る）
 fn boss_event(uid: u64, ev: u8, title: &str, hp: f32) -> Vec<u8> {
     packet(74, |w| {
-        w.vari64(uid as i64).u8(ev).string(title).string(title).f32(hp).u8(5).u8(0);
+        w.vari64(uid as i64).u8(ev).string(title).string("").f32(hp).u8(5).u8(0);
     })
 }
 

@@ -1,0 +1,122 @@
+1610a1611,1731
+> 				// 「!fastrow <ホットバー> <1 入力で壊す数> <入力の間隔 tick> <個数> x y z dx dz」: 速い連続破壊（インスタマイン）。
+> 				// 1 入力に 数個ぶん [StartBreak, PredictDestroyBlock] を詰めて送り、(x,y,z) から (dx,dz) ずつ進む
+> 				if strings.HasPrefix(line, "!fastrow ") {
+> 					f := strings.Fields(line)
+> 					if len(f) >= 10 {
+> 						vv := make([]int, 0, 9)
+> 						for _, q := range f[1:10] {
+> 							n, _ := strconv.Atoi(q)
+> 							vv = append(vv, n)
+> 						}
+> 						smu.Lock()
+> 						eq := slotItems[byte(vv[0])]
+> 						smu.Unlock()
+> 						_ = conn.WritePacket(&packet.MobEquipment{EntityRuntimeID: gd.EntityRuntimeID, NewItem: eq, InventorySlot: byte(vv[0]), HotBarSlot: byte(vv[0]), WindowID: 0})
+> 						time.Sleep(200 * time.Millisecond)
+> 						per, gapT, cnt := vv[1], vv[2], vv[3]
+> 						for i := 0; i < cnt; i += per {
+> 							useTick++
+> 							pk := &packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+> 							pk.InputData.Set(packet.InputFlagPerformBlockActions)
+> 							acts := []protocol.PlayerBlockAction{}
+> 							for j := i; j < i+per && j < cnt; j++ {
+> 								bp := protocol.BlockPos{int32(vv[4] + j*vv[7]), int32(vv[5]), int32(vv[6] + j*vv[8])}
+> 								acts = append(acts, protocol.PlayerBlockAction{Action: protocol.PlayerActionStartBreak, BlockPos: bp, Face: 1}, protocol.PlayerBlockAction{Action: protocol.PlayerActionPredictDestroyBlock, BlockPos: bp, Face: 1})
+> 							}
+> 							pk.BlockActions = protocol.Option(acts)
+> 							_ = conn.WritePacket(pk)
+> 							for k := 0; k < gapT; k++ {
+> 								time.Sleep(50 * time.Millisecond)
+> 								useTick++
+> 								_ = conn.WritePacket(&packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)})
+> 							}
+> 							if gapT == 0 {
+> 								time.Sleep(50 * time.Millisecond)
+> 							}
+> 						}
+> 						fmt.Printf("[%s] > %s\n", name, line)
+> 					}
+> 					time.Sleep(time.Duration(gap) * time.Millisecond)
+> 					continue
+> 				}
+> 				// 「!fr2 <ホットバー> <型> <1入力の数> <入力の間隔 tick> <個数> x y z dx dz」: 毎 tick 連続の速い破壊（型で入力の形を変える）
+> 				// 型 0=[Start,Predict] 1=[Predict だけ] 2=[Predict 前のブロック, Start 次] 3=[Start,Predict,Stop] 4=[Start,Stop] ののち次の入力で Predict
+> 				// 5=[Start,Predict] で面を 0〜5 に変える 6=[Predict 前, Continue 次(18), Start 次]
+> 				if strings.HasPrefix(line, "!fr2 ") {
+> 					f := strings.Fields(line)
+> 					if len(f) >= 11 {
+> 						vv := make([]int, 0, 10)
+> 						for _, q := range f[1:11] {
+> 							n, _ := strconv.Atoi(q)
+> 							vv = append(vv, n)
+> 						}
+> 						smu.Lock()
+> 						eq := slotItems[byte(vv[0])]
+> 						smu.Unlock()
+> 						_ = conn.WritePacket(&packet.MobEquipment{EntityRuntimeID: gd.EntityRuntimeID, NewItem: eq, InventorySlot: byte(vv[0]), HotBarSlot: byte(vv[0]), WindowID: 0})
+> 						time.Sleep(200 * time.Millisecond)
+> 						mode, per, gapT, cnt := vv[1], vv[2], vv[3], vv[4]
+> 						pos := func(j int) protocol.BlockPos {
+> 							return protocol.BlockPos{int32(vv[5] + j*vv[8]), int32(vv[6]), int32(vv[7] + j*vv[9])}
+> 						}
+> 						fc := func(j int) int32 {
+> 							if mode == 5 {
+> 								return int32(j % 6)
+> 							}
+> 							return 1
+> 						}
+> 						act := func(a int32, j int) protocol.PlayerBlockAction {
+> 							return protocol.PlayerBlockAction{Action: a, BlockPos: pos(j), Face: fc(j)}
+> 						}
+> 						sendIn := func(acts []protocol.PlayerBlockAction) {
+> 							useTick++
+> 							pk := &packet.PlayerAuthInput{Position: usePos, Pitch: lookPitch, Yaw: lookYaw, HeadYaw: lookYaw, Tick: useTick, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+> 							if len(acts) > 0 {
+> 								pk.InputData.Set(packet.InputFlagPerformBlockActions)
+> 								pk.BlockActions = protocol.Option(acts)
+> 							}
+> 							_ = conn.WritePacket(pk)
+> 							time.Sleep(time.Duration(50*(gapT+1)) * time.Millisecond)
+> 						}
+> 						for i := 0; i < cnt; i += per {
+> 							acts := []protocol.PlayerBlockAction{}
+> 							for j := i; j < i+per && j < cnt; j++ {
+> 								switch mode {
+> 								case 1:
+> 									acts = append(acts, act(protocol.PlayerActionPredictDestroyBlock, j))
+> 								case 2:
+> 									if j > 0 {
+> 										acts = append(acts, act(protocol.PlayerActionPredictDestroyBlock, j-1))
+> 									}
+> 									acts = append(acts, act(protocol.PlayerActionStartBreak, j))
+> 								case 3:
+> 									acts = append(acts, act(protocol.PlayerActionStartBreak, j), act(protocol.PlayerActionPredictDestroyBlock, j), act(protocol.PlayerActionStopBreak, j))
+> 								case 4:
+> 									acts = append(acts, act(protocol.PlayerActionStartBreak, j), act(protocol.PlayerActionStopBreak, j))
+> 								case 6:
+> 									if j > 0 {
+> 										acts = append(acts, act(protocol.PlayerActionPredictDestroyBlock, j-1))
+> 									}
+> 									acts = append(acts, act(protocol.PlayerActionStartBreak, j), act(protocol.PlayerActionCrackBreak, j))
+> 								default:
+> 									acts = append(acts, act(protocol.PlayerActionStartBreak, j), act(protocol.PlayerActionPredictDestroyBlock, j))
+> 								}
+> 							}
+> 							sendIn(acts)
+> 							if mode == 4 {
+> 								pa := []protocol.PlayerBlockAction{}
+> 								for j := i; j < i+per && j < cnt; j++ {
+> 									pa = append(pa, act(protocol.PlayerActionPredictDestroyBlock, j))
+> 								}
+> 								sendIn(pa)
+> 							}
+> 						}
+> 						if mode == 2 || mode == 6 {
+> 							sendIn([]protocol.PlayerBlockAction{act(protocol.PlayerActionPredictDestroyBlock, cnt-1)})
+> 						}
+> 						fmt.Printf("[%s] > %s\n", name, line)
+> 					}
+> 					time.Sleep(time.Duration(gap) * time.Millisecond)
+> 					continue
+> 				}
