@@ -2,12 +2,15 @@
 //!
 //! - 始まり: エンドに初めて人が来たとき（倒したことが無いか、戦いの途中で止めたとき）。中央の島の 0,0 に出口ゲートの台（岩盤）を作り、
 //!   柱（terrain_gen::end_pillars）の上にエンドクリスタル、上空にドラゴンを出す。
-//! - ドラゴンの動き（Java/統合版の段階を簡単にしたもの。体の当たり判定・道探しはしない）:
-//!   回る（半径 40〜60・台の 15〜35 上の点を順に）→ ときどき人へ突っ込む（1/5）／台に降りる（1/(3+残りの水晶)）
-//!   → 止まる（12 秒か 25 の傷で）→ 飛び立つ → 回る。体に触れた人へ 10（難しさで変わる）とノックバック（1 秒に 1 回）。
+//! - ドラゴンの動き（BDS 1.26.70.3 の実測に合わせた。体の当たり判定・道探しはしない。12/15）:
+//!   出る所は (0, 台の面+64, 0)。回る（半径 40・30 度ごとの 12 個の節を時計回り・節の高さは台の面 +18〜+38・速さ 約 0.8/tick・
+//!   節の 10 ブロック手前で次へ・1/8 で向きが変わる）。節に着くたびに 1/(3+残りの水晶) で台へ降りる（BDS は平均 16 秒で降りる）。
+//!   ほかに人が輪の中にいるほど突っ込み 1/(2+d²/14.7)・火の玉 1/(2+d²/36)（d = 中心からの人の距離。BDS は d=30 で 300 秒に火の玉 7 回）。
+//!   降りたら台の柱の上（面+4.1）に止まる: 20 ブロック以内に人がいなければ 102 tick（5.1 秒）、いれば 268 tick ごとに吠えて 4 回（53.6 秒）。
+//!   飛び立つのは (-10, +24, 12) を通って輪の 60 度の節へ。体に触れた人へ 10（難しさで変わる）とノックバック（1 秒に 1 回）。
 //! - 水晶: 32 ブロック以内のいちばん近い水晶から 10 tick に 1 回復（光線 = 水晶の BlockTarget をドラゴンへ）。
 //!   壊れると爆発（6）、回復していた水晶ならドラゴンに 10。殴る・矢で壊れる（体力 1）。
-//! - 死ぬ: ActorEvent 37（死ぬ絵）→ 10 秒かけて上がりながら経験値（初めて 12000・2 回目から 500）→ 消える
+//! - 死ぬ: ActorEvent 3（死ぬ）→ 0.6 秒後に音 → 8〜11 秒に経験値（初めて 12000・2 回目から 500）→ 11.2 秒（224 tick）で消える（BDS の実測。台の上で死ぬと動かない）
 //!   → 出口ゲート（end_portal、入ると地上の出現地点へ。dimension.rs）・初めてならドラゴンの卵・エンドゲートウェイ 1 つ（20 まで）。
 //! - ボスバー（BossEvent 74）: ドラゴンが見えている人へ。
 //! - 残すもの（karo-state.json の end_fight）: 倒したか・戦いの途中か・ゲートウェイの数・残りの水晶・体力。
@@ -52,9 +55,12 @@ pub struct Fight {
     phase: Phase,
     phase_t: u32,
     goal: [f32; 3],
-    ang: f32,
+    /// 回る輪の今の節（0〜11。30 度ごと）
+    node: i32,
     dir: f32,
     perch_hp: f32,
+    /// 人が近くにいて長く居座る（実測の 4 回の吠え）
+    perch_aggr: bool,
     healer: Option<u64>,
     dying: u32,
     xp_left: i32,
@@ -79,9 +85,10 @@ impl Default for Fight {
             phase: Phase::Circle,
             phase_t: 0,
             goal: [0.0, 100.0, 0.0],
-            ang: 0.0,
-            dir: 1.0,
+            node: 0,
+            dir: -1.0,
             perch_hp: 0.0,
+            perch_aggr: false,
             healer: None,
             dying: 0,
             xp_left: 0,
@@ -97,8 +104,10 @@ impl Default for Fight {
 
 const DRAGON: &str = "minecraft:ender_dragon";
 const CRYSTAL: &str = "minecraft:ender_crystal";
-/// 死ぬ絵の長さ（tick）
-const DYING_TICKS: u32 = 200;
+/// 死ぬ絵の長さ（BDS の実測: /kill から 11.2 秒＝224 tick で消え、出口ゲートと卵が一度に出る）
+const DYING_TICKS: u32 = 224;
+/// 台に止まって人が近くにいるときの吠える間隔（tick・BDS の実測 13.4 秒）
+const PERCH_CYCLE: u32 = 268;
 
 /// BossEvent（74）。0 出す・2 消す・4 体力の割合。色 5 = 紫。
 fn boss_event(uid: u64, ev: u8, title: &str, hp: f32) -> Vec<u8> {
@@ -347,7 +356,7 @@ fn start(m: &mut Mobs, shared: &Shared) {
     let (Some(&dragon_def), Some(&crystal_def)) = (t.by_id.get(DRAGON), t.by_id.get(CRYSTAL)) else { return };
     let mut save = shared.ws.end_fight.lock().unwrap();
     let py = m.fight.portal_y;
-    let rid = m.spawn(shared, dragon_def, [0.5, (py + 60).min(200) as f32, 0.5], 0.0, false);
+    let rid = m.spawn(shared, dragon_def, [0.0, (py + 64).min(200) as f32, 0.0], 0.0, false);
     if let Some(d) = m.list.get_mut(&rid) {
         d.boss = true;
         if save.active && save.dragon_hp > 0.0 {
@@ -374,7 +383,8 @@ fn start(m: &mut Mobs, shared: &Shared) {
     let f = &mut m.fight;
     f.phase = Phase::Circle;
     f.phase_t = 0;
-    f.goal = [40.0, (py + 25) as f32, 0.0];
+    f.node = 0;
+    f.goal = [RING_R, (py + 28) as f32, 0.0];
     f.healer = None;
     eprintln!("エンド: ドラゴン {rid} を出した（体力 {}・水晶 {} 個）", m.list.get(&rid).map(|d| d.health).unwrap_or(0.0), m.fight.crystals.len());
 }
@@ -543,11 +553,24 @@ fn ritual_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
     eprintln!("エンド: 儀式でドラゴンを呼び直した");
 }
 
+/// 回る輪（BDS 1.26.70.3 の実測: 半径 約 40・節は 30 度ごとの 12 個・向きは上から見て時計回り（角度が減る）・
+/// 高さは出口ゲートの面の +17〜+40 ほど。1/8 で向きが変わる）
+const RING_R: f32 = 40.0;
+
+fn ring_goal(f: &Fight, rng: &mut Rng) -> [f32; 3] {
+    let a = f.node as f32 * std::f32::consts::TAU / 12.0;
+    [RING_R * a.cos(), f.portal_y as f32 + 18.0 + rng.f32() * 20.0, RING_R * a.sin()]
+}
+
 /// 次の回る点
 fn next_waypoint(f: &mut Fight, rng: &mut Rng) {
-    f.ang += f.dir * std::f32::consts::TAU / 10.0;
-    let r = 40.0 + rng.f32() * 20.0;
-    f.goal = [r * f.ang.cos(), f.portal_y as f32 + 15.0 + rng.f32() * 20.0, r * f.ang.sin()];
+    // Java と同じ: 1/8 で向きを変え、そのときは反対側（6 つ先）の節へ（BDS も輪の内側を横切る道を飛ぶ）
+    if rng.next() % 8 == 0 {
+        f.dir = -f.dir;
+        f.node += 6;
+    }
+    f.node = (f.node + f.dir as i32).rem_euclid(12);
+    f.goal = ring_goal(f, rng);
 }
 
 /// 毎 tick（mobs::tick から。エンドにいる人の写しを渡す）。
@@ -632,14 +655,16 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     let f = &mut m.fight;
     f.phase_t += 1;
     let py = f.portal_y as f32;
-    let perch = [0.5, py + 4.0, 0.5];
+    let perch = [-0.5, py + 4.1, 0.0];
     if d.health <= 0.0 && f.phase != Phase::Dying {
         f.phase = Phase::Dying;
         f.phase_t = 0;
         f.dying = 0;
         let first = !shared.ws.end_fight.lock().unwrap().killed;
         f.xp_left = if first { 12000 } else { 500 };
-        send_to(out, &d.viewers, &pk::actor_event(drid, 37, 0));
+        // 実測（BDS）: 死んだ瞬間に ActorEvent 3（死ぬ）、0.6 秒（12 tick）後に音 death。そのあと 8 秒は何も出ない
+        send_to(out, &d.viewers, &pk::actor_event(drid, 3, 0));
+
         eprintln!("エンド: ドラゴンが倒れた（初めて: {first}）");
     }
     let alive_crystals = f.crystals.len();
@@ -648,28 +673,28 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     let mut flame: Option<[f32; 3]> = None;
     match f.phase {
         Phase::Circle => {
-            speed = 0.6;
+            speed = 0.8;
             if dist(d.pos, f.goal) < 10.0 || f.phase_t > 400 {
                 next_waypoint(f, rng);
                 f.phase_t = 0;
                 let targets: Vec<&PlayerView> = players.iter().filter(|p| p.targetable && hdist(p.feet, [0.0, 0.0, 0.0]) < 150.0).collect();
+                // 実測（BDS）: 節に着くたびに 1/(3+残りの水晶) で着地へ。人が輪の中にいるほど火の玉・突っ込みが多い
+                let near = targets.iter().min_by(|a, b| hdist(a.feet, [0.0; 3]).total_cmp(&hdist(b.feet, [0.0; 3]))).copied();
                 let (fs, fp) = (force_strafe(), force_perch());
                 if fp || (!fs && rng.next() % (3 + alive_crystals as u64) == 0) {
                     f.phase = Phase::Land;
-                } else if !fs && !targets.is_empty() && rng.next() % 5 == 0 {
-                    let p = targets[(rng.next() % targets.len() as u64) as usize];
-                    f.phase = Phase::Charge(p.id);
-                } else if !targets.is_empty() && (rng.next() % 3 == 0 || force_strafe()) {
-                    let p = targets[(rng.next() % targets.len() as u64) as usize];
-                    f.phase = Phase::Strafe(p.id);
-                }
-                if rng.next() % 8 == 0 {
-                    f.dir = -f.dir;
+                } else if let Some(p) = near {
+                    let h2 = hdist(p.feet, [0.0; 3]).powi(2);
+                    if !fs && rng.f32() < 1.0 / (2.0 + h2 / 14.7) {
+                        f.phase = Phase::Charge(p.id);
+                    } else if fs || rng.f32() < 1.0 / (2.0 + h2 / 36.0) {
+                        f.phase = Phase::Strafe(p.id);
+                    }
                 }
             }
         }
         Phase::Charge(id) => {
-            speed = 0.9;
+            speed = 1.1;
             match players.iter().find(|p| p.id == id && p.targetable) {
                 Some(p) if f.phase_t < 140 && dist(d.pos, p.feet) > 3.0 => f.goal = [p.feet[0], p.feet[1] + 1.0, p.feet[2]],
                 _ => {
@@ -682,7 +707,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         }
         Phase::Strafe(id) => {
             // 人の上の方へ近づき、40 ブロック以内で 1 発撃って回るのへ戻る
-            speed = 0.6;
+            speed = 0.9;
             match players.iter().find(|p| p.id == id && p.targetable) {
                 Some(p) if f.phase_t < 300 => {
                     let body = [p.feet[0], p.feet[1] + 0.9, p.feet[2]];
@@ -702,14 +727,10 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             }
         }
         Phase::Land => {
-            speed = 0.5;
-            if hdist(d.pos, perch) > 4.0 {
-                f.goal = [perch[0], perch[1] + 12.0, perch[2]];
-            } else {
-                f.goal = perch;
-                speed = 0.3;
-            }
-            if dist(d.pos, perch) < 1.0 || f.phase_t > 600 {
+            // 実測（BDS）: 速さ 0.9 のまま台の上（出口ゲートの柱の上）へ入り、ほぼ止まらずに止まる
+            speed = 0.9;
+            f.goal = perch;
+            if dist(d.pos, perch) < 2.0 || f.phase_t > 600 {
                 f.phase = Phase::Perch;
                 f.phase_t = 0;
                 f.perch_hp = d.health;
@@ -724,34 +745,52 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             if let Some(p) = players.iter().filter(|p| p.targetable).min_by(|a, b| hdist(a.feet, perch).total_cmp(&hdist(b.feet, perch))) {
                 d.yaw = (-(p.feet[0] - perch[0]).atan2(p.feet[2] - perch[2])).to_degrees();
             }
-            // 息を吐く（2 秒と 7 秒。20 ブロック以内に人がいれば、頭の前の地面へ）
-            if (f.phase_t == 40 || f.phase_t == 140) && players.iter().any(|p| p.targetable && dist(p.feet, perch) < 20.0) {
+            let near = players.iter().any(|p| p.targetable && dist(p.feet, perch) < 20.0);
+            // 実測（BDS）: 20 ブロック以内に人がいなければ 102 tick（5.1 秒）で飛び立つ。人がいると 268 tick ごとに吠えて（2 秒）4 回（53.6 秒）居座る
+            let cycle = f.phase_t % PERCH_CYCLE;
+            if near && (cycle == 40 || cycle == 140) {
                 flame = Some(head_of(&d));
             }
-            if f.phase_t > 240 || f.perch_hp - d.health >= 25.0 {
+            let stay = if f.perch_aggr { PERCH_CYCLE * 4 } else { 102 };
+            if f.phase_t == 100 && near {
+                f.perch_aggr = true;
+            }
+            if f.phase_t >= stay || f.perch_hp - d.health >= 25.0 {
                 f.phase = Phase::Takeoff;
                 f.phase_t = 0;
-                f.goal = [perch[0], py + 30.0, perch[2]];
+                f.perch_aggr = false;
+                f.goal = [-10.0, py + 24.0, 12.0];
             }
         }
         Phase::Takeoff => {
-            speed = 0.4;
-            if dist(d.pos, f.goal) < 3.0 || f.phase_t > 200 {
+            // 実測（BDS）: 0.3 秒かけてゆっくり浮き、(-10, +22, 12) あたりを通って輪の 30 度の節へ（時計回り）
+            speed = if f.phase_t < 6 { 0.1 } else { 0.8 };
+            if dist(d.pos, f.goal) < 6.0 || f.phase_t > 120 {
                 f.phase = Phase::Circle;
                 f.phase_t = 0;
+                f.node = 2;
+                f.dir = -1.0;
                 next_waypoint(f, rng);
             }
         }
         Phase::Dying => {
             f.dying += 1;
-            d.vel = [0.0, 0.1, 0.0];
-            d.pos[1] += 0.1;
-            // 経験値: 150 tick から 5 tick ごとに 8%、終わりに残り
+            if f.dying == 12 {
+                send_to(out, &d.viewers, &mob_sound("death", d.pos, DRAGON));
+            }
+            // 実測（BDS）: 台に止まっているときに死ぬと動かない。飛んでいるときは台へ向かう（Java と同じ）
+            if hdist(d.pos, perch) > 2.0 {
+                speed = 0.5;
+                f.goal = perch;
+            } else {
+                d.vel = [0.0; 3];
+            }
+            // 経験値: 実測（BDS）は 8 秒〜11 秒（160〜224 tick）に 65 個ほど。160 tick から 5 tick ごとに 7%、終わりに残り。出る場所は体の少し上
             let total = if shared.ws.end_fight.lock().unwrap().killed { 500 } else { 12000 };
-            let drop = if f.dying >= DYING_TICKS { f.xp_left } else if f.dying > 150 && f.dying % 5 == 0 { (total * 8 / 100).min(f.xp_left) } else { 0 };
+            let drop = if f.dying >= DYING_TICKS { f.xp_left } else if f.dying >= 160 && f.dying % 5 == 0 { (total * 7 / 100).min(f.xp_left) } else { 0 };
             if drop > 0 {
                 f.xp_left -= drop;
-                ents.orbs.spawn(shared, sessions, out, [d.pos[0], d.pos[1] - 2.0, d.pos[2]], drop, rng);
+                ents.orbs.spawn(shared, sessions, out, [d.pos[0], d.pos[1] + 0.4, d.pos[2]], drop, rng);
             }
         }
     }

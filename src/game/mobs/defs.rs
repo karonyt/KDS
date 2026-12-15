@@ -285,7 +285,8 @@ enum Cond {
 #[derive(Clone, Debug)]
 enum Func {
     Count(i32, i32),
-    Looting(i32, i32),
+    /// looting_enchant: 1 レベルごとの加算の範囲・合計の上限（limit。0 = 上限なし）
+    Looting(i32, i32, i32),
     Smelt,
     ColorData,
     /// 耐久の傷みを最大の割合 (min, max) で（釣りのがらくた・宝）
@@ -461,7 +462,8 @@ fn parse_entry(e: &Value) -> Entry {
                                 }
                                 "looting_enchant" => {
                                     let (a, b) = range(fu.get("count").unwrap_or(&Value::Null));
-                                    Func::Looting(a, b)
+                                    let lim = fu.get("limit").and_then(|x| x.as_f64()).unwrap_or(0.0) as i32;
+                                    Func::Looting(a, b, lim)
                                 }
                                 "furnace_smelt" => Func::Smelt,
                                 "set_data" => {
@@ -1174,9 +1176,12 @@ impl MobTables {
                 for fu in funcs {
                     match *fu {
                         Func::Count(a, b) => count = rng.range(a, b.max(a)),
-                        Func::Looting(a, b) => {
+                        Func::Looting(a, b, lim) => {
                             if ctx.looting > 0 {
                                 count += rng.range(a, b.max(a)) * ctx.looting;
+                                if lim > 0 {
+                                    count = count.min(lim);
+                                }
                             }
                         }
                         Func::Smelt => {

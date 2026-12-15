@@ -713,6 +713,11 @@ pub fn start_fire(tk: &mut Tk, p: [i32; 3]) {
     if !(top_solid(tk, add(p, [0, -1, 0])) || neighbours_flammable(tk, p)) {
         return;
     }
+    place_lava_fire(tk, p);
+}
+
+/// 溶岩の火を置く（支えの確かめなし）
+fn place_lava_fire(tk: &mut Tk, p: [i32; 3]) {
     let f = with_connections(tk, p, tk.k.fire);
     tk.set(p, f);
     // 黒曜石の枠の中ならネザーゲートを開く（溶岩からの着火・ディスペンサーの火打石など。火打石を手で使ったときは use_item.rs が先に開く）
@@ -726,7 +731,7 @@ pub fn start_fire(tk: &mut Tk, p: [i32; 3]) {
 /// 火の隣が変わった（dragonfly の Fire.NeighbourUpdateTick）。置かれたばかりなら予約する。
 pub fn fire_neighbour(tk: &mut Tk, p: [i32; 3], changed: [i32; 3], rid: u32) {
     // 黒曜石の枠の中に火が置かれたらネザーゲートを開く（BDS 1.26.70.3: setblock fire でも開いた。ディスペンサー・火の玉・コマンド）
-    if changed == p && tk.info(rid).k == K::Fire && tk.get(p) == rid && super::use_item::light_portal(tk, p) {
+    if tk.info(rid).k == K::Fire && tk.get(p) == rid && super::use_item::light_portal(tk, p) {
         return;
     }
     let below_p = add(p, [0, -1, 0]);
@@ -768,7 +773,21 @@ pub fn fire_neighbour(tk: &mut Tk, p: [i32; 3], changed: [i32; 3], rid: u32) {
 /// 隣の更新のたびに約 50% で火が出た。オブザーバーに接した溶岩が「tick ごとに引火しやすい」ピグリントラップの着火装置の正体。
 /// randomtickspeed 0 では更新の無い溶岩は 20 秒で 1 度も火を出さなかった）
 pub fn lava_neighbour(tk: &mut Tk, p: [i32; 3]) {
-    if !fire_tick_on(tk) || tk.rand(2) != 0 {
+    if !fire_tick_on(tk) {
+        return;
+    }
+    // 溶岩の横の燃える物（木のボタンなど）の真上の空気にも、隣の更新のたびに約 75% 以上で火が出る（BDS は 24 回の更新で 23〜26 回）
+    // （BDS 1.26.70.3: 木・桜・竹・ペールオークのボタンの上に火が出た。12 回 × 2 の更新で 13 回前後。石のボタンは出ない）
+    for &f in &HORIZ {
+        let n = add(p, f);
+        if flame(tk, n).is_some_and(|fl| fl[2] != 0) && tk.rand(4) != 0 {
+            let up = add(n, [0, 1, 0]);
+            if tk.get(up) == tk.air() {
+                place_lava_fire(tk, up);
+            }
+        }
+    }
+    if tk.rand(2) != 0 {
         return;
     }
     let pos = add(p, [0, 1, 0]);

@@ -29,6 +29,8 @@ pub struct Trident {
 pub struct ArrowEx {
     pub punch: i32,
     pub flame: bool,
+    /// 撃った武器（弓・クロスボウ・トライデント）の略奪のレベル。倒したときのドロップ数に効く
+    pub looting: i32,
     /// 貫通（突き抜ける数）と、もう当たった相手
     pub pierce: i32,
     pub pierced: Vec<u64>,
@@ -715,7 +717,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                     if mb.boss {
                         dmg = super::dragon::part_damage(mb, dmg, Some(stop));
                     }
-                    let looting = 0;
+                    let looting = a.ex.looting;
                     // 吹き飛ぶ向きは矢の飛ぶ向き（BDS 1.26.70.3: 拡散の斜めの矢でも、まっすぐ後ろへ飛ぶ）
                     let dir = [a.vel[0], a.vel[2]];
                     let h = Hit { player: a.shooter.map(|(sh, _, _)| (sh, looting)), fire: false, from: Some([mb.pos[0] - dir[0], mb.pos[1], mb.pos[2] - dir[1]]), kb: 0.0, cause: "projectile" };
@@ -1220,7 +1222,7 @@ pub fn player_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>
         a.count = 1;
         a
     });
-    let ex = ArrowEx { punch: lvl(20), flame: lvl(21) > 0, pickup, creative: s.game_mode == 1, tip: arrow.meta, ..Default::default() };
+    let ex = ArrowEx { punch: lvl(20), flame: lvl(21) > 0, looting: lvl(14), pickup, creative: s.game_mode == 1, tip: arrow.meta, ..Default::default() };
     let rid = spawn_player_arrow(ents, sessions, shared, id, from, v, power >= 1.0, lvl(19), ex, out);
     let viewers = ents.mobs.arrows[&rid].viewers.clone();
     send_to(out, &viewers, &mob_sound("bow", body, ""));
@@ -1301,6 +1303,7 @@ pub fn crossbow_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessio
         bow.nbt = None;
     }
     let creative = s.game_mode == 1;
+    let bow_looting = enchant::level(&bow, 14);
     let dur = shared.tables.info(bow.id).map(|i| i.durability).unwrap_or(464);
     let after = if creative { Some(bow) } else { survival::damage_stack(bow, if firework { 3 } else { 1 }, dur) };
     s.inv.set(Inv::Main, slot, after);
@@ -1316,7 +1319,7 @@ pub fn crossbow_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessio
             super::firework::launch_shot(ents, sessions, shared, id, pos, dir, proj.nbt.clone(), out, rng);
         } else {
             let pickup = (!creative && i == 0).then(|| proj.clone());
-            let ex = ArrowEx { pierce, pickup, creative: creative && i == 0, tip: proj.meta, ..Default::default() };
+            let ex = ArrowEx { pierce, pickup, looting: bow_looting, creative: creative && i == 0, tip: proj.meta, ..Default::default() };
             let mut v = dir.map(|x| x * 3.15);
             for x in v.iter_mut() {
                 *x += (rng.f32() - 0.5) * 0.0075;
@@ -1354,12 +1357,13 @@ pub fn throw_trident(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
         s.resend_slot(slot as usize);
         s.events.push(crate::game::session::Event::Equipment);
     }
+    let thrown_for_looting = thrown.clone();
     let t = Trident { loyalty: enchant::level(&thrown, 31), channeling: enchant::level(&thrown, 32) > 0, impaling: enchant::level(&thrown, 29), slot, item: thrown };
     let dir = look_dir(s.yaw, s.pitch, 0.0);
     // BDS 1.26.70.3: 目の 0.1 下から、速さ 4（thrown_trident.json の power 4。12/10 までは Java の 2.5 だった）。音は足元 +0.9
     let from = [s.position[0], s.position[1] - 0.1, s.position[2]];
     let body = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
-    let ex = ArrowEx { trident: Some(t), creative, ..Default::default() };
+    let ex = ArrowEx { trident: Some(t), looting: enchant::level(&thrown_for_looting, 14), creative, ..Default::default() };
     spawn_player_arrow(ents, sessions, shared, id, from, dir.map(|x| x * 4.0), false, 0, ex, out);
     out.broadcast(sessions, &mob_sound("item.trident.throw", body, ""), None);
 }
@@ -1593,6 +1597,7 @@ pub(super) fn save_nbt(a: &Arrow, shared: &Shared, tags: &[String]) -> Compound 
     } else {
         c.insert("auxValue", Value::Byte(a.ex.tip as i8));
         c.insert("enchantFlame", Value::Byte(a.ex.flame as i8));
+        c.insert("karoLooting", Value::Short(a.ex.looting.clamp(0, i16::MAX as i32) as i16));
         c.insert("enchantInfinity", Value::Byte((a.ex.pickup.is_none() && !a.ex.creative && a.ex.owner_key != 0) as i8));
         c.insert("enchantPower", Value::Byte(a.shooter.map(|s| s.2).unwrap_or(0) as i8));
         c.insert("enchantPunch", Value::Byte(a.ex.punch as i8));
@@ -1647,6 +1652,7 @@ pub(super) fn restore(m: &mut Mobs, shared: &Shared, c: &Compound) -> Option<u64
     } else {
         ex.tip = c.int("auxValue").unwrap_or(0).max(0) as u32;
         ex.flame = c.int("enchantFlame").unwrap_or(0) != 0;
+        ex.looting = c.int("karoLooting").unwrap_or(0) as i32;
         ex.punch = c.int("enchantPunch").unwrap_or(0) as i32;
         // 拾える矢: プレイヤーが撃った・クリエイティブでない・無限でない（BDS の player_arrow）
         if player && !creative && c.int("enchantInfinity").unwrap_or(0) == 0 {

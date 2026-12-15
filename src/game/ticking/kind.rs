@@ -346,7 +346,8 @@ fn build(shared: &Shared) -> Kinds {
             light: props.map(|p| p.light).unwrap_or(0),
             diffuse: props.map(|p| p.diffuse.unwrap_or(15)).unwrap_or(15),
             replaceable: props.is_some_and(|p| p.replaceable),
-            flame: props.and_then(|p| p.flame),
+            // 木のボタンは、溶岩の隣で燃える（BDS 1.26.70.3 で測った: 木・桜・竹・ペールオーク。石のボタンは燃えない。表（dragonfly）に無い）
+            flame: props.and_then(|p| p.flame).or_else(|| matches!(n, "wooden_button" | "spruce_button" | "birch_button" | "jungle_button" | "acacia_button" | "dark_oak_button" | "mangrove_button" | "cherry_button" | "pale_oak_button" | "bamboo_button").then_some([0, 0, 1])),
             no_box: props.is_some_and(|p| p.boxes.is_empty()),
         };
         info.random = match k {

@@ -804,6 +804,10 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
             return;
         }
         if !matches!(ia.k, K::Liquid { .. } | K::Falling | K::Powder(_) | K::Sulfur) {
+            // コマンドで置いた火が黒曜石の枠の中ならネザーゲートを開く（BDS 1.26.70.3: setblock fire で開いた）
+            if matches!(ia.k, K::Fire) {
+                use_item::light_portal(tk, q);
+            }
             if let Some((_, ..)) = tk.k.liq(b) {
                 if tk.get(q) == a && tk.layers(q).1 == b {
                     liquid::neighbour(tk, q, b);
