@@ -113,6 +113,10 @@ pub struct Ai {
     pub next_think: u64,
     pub panic_until: u64,
     pub attack_cd: u32,
+    /// クロスボウの装填（ai.rs crossbow_tick）: 込めている tick 数（0 = 込めていない）・込め終わったか・持ち物を送り直すか
+    pub xb: u8,
+    pub xb_loaded: bool,
+    pub xb_send: bool,
     /// クリーパーの導火線（-1 = 付いていない）
     pub fuse: i32,
     /// 火打石で火を付けられた（離れても止まらない。BDS の creeper の interact・Java の Creeper.ignite）
@@ -632,6 +636,7 @@ impl Mob {
             + (self.color2 != 0) as u32
             + (d.id == "minecraft:goat") as u32
             + (d.id == "minecraft:blaze") as u32
+            + ai::crossbow_mob(d) as u32
             + (self.def().brain == Brain::Enderman) as u32
             + if wb.is_some() { 5 } else { 0 }
             + beam.is_some() as u32
@@ -724,6 +729,11 @@ impl Mob {
             // 溜めている（BDS 1.26.70.3: 撃つ前 4 秒だけ 22 = 1・flags 27 番。12/14 撮った）
             ty(w, 22, 0);
             w.u8((self.ai.x.lo & (1 << 27) != 0) as u8);
+        }
+        if ai::crossbow_mob(d) {
+            // クロスボウの装填の量（22・byte。BDS 1.26.70.3 のピリジャー: 込める 22 tick の間 5 ずつ増えて 127・込め終わると 0。12/17 撮った）
+            ty(w, 22, 0);
+            w.u8(if self.ai.xb > 0 { (self.ai.xb as u32 * 127 / 23).min(127) as u8 } else { 0 });
         }
         if d.id == "minecraft:goat" {
             // 角の数（BDS は大人 2。送らないとクライアントは角なしで描く）
@@ -983,6 +993,16 @@ impl Mobs {
         if d.id == "minecraft:frostbite" && event.is_some() && ai::frostbite_ranged_rid(rid) {
             if let Some(i) = shared.tables.by_name("minecraft:ice_ball") {
                 rolled.push(Stack { id: i.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 });
+            }
+        }
+        // ピグリンは半分が金の剣で近くを殴る（minecraft.wiki Piglin: 金の剣 45%・金の槍 5%・クロスボウ 50%。槍は剣にまとめた。
+        // 表は piglin_gear_ranged（クロスボウ）だけで、KDS のピグリンは全員がクロスボウを撃っていた。12/17 運営「装填速度が速すぎる」）
+        if d.id == "minecraft:piglin" && event.is_some() && ai::piglin_melee_rid(rid) {
+            if let (Some(x), Some(s)) = (shared.tables.by_name("minecraft:crossbow"), shared.tables.by_name("minecraft:golden_sword")) {
+                let (xid, sid) = (x.id, s.id);
+                for st in rolled.iter_mut().filter(|st| st.id == xid) {
+                    *st = Stack { id: sid, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
+                }
             }
         }
         let equipment = None;
@@ -3225,6 +3245,24 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         let mut ctx = ai::Ctx { sh: shared, t: terrain, players, tick: now, rng: &mut rng, sky, difficulty, path_budget: &mut path_budget, actions: &mut actions };
         let had_target = mob.ai.target.is_some();
         ai::think(mob, &mut ctx);
+        if std::mem::take(&mut mob.ai.xb_send) {
+            // クロスボウを込めた・撃った: 手の物を chargedItem つき／なしで送る（BDS 1.26.70.3 は込め終わりと撃つときに MobEquipment）
+            let st = mob.equipment.clone().map(|mut s| {
+                let mut tag = s.nbt.take().unwrap_or_default();
+                tag.0.retain(|(k, _)| k != "chargedItem");
+                if mob.ai.xb_loaded {
+                    if let Some(a) = shared.tables.by_name("minecraft:arrow") {
+                        let one = Stack { id: a.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
+                        let mut c = crate::game::inventory::stack_to_nbt(&one, 0, &shared.tables, &shared.blocks);
+                        c.0.retain(|(k, _)| k != "Slot");
+                        tag.insert("chargedItem", crate::proto::nbt::Value::Compound(c));
+                    }
+                }
+                s.nbt = (!tag.0.is_empty()).then_some(tag);
+                s
+            });
+            send_to(out, &mob.viewers, &crate::game::inventory::mob_equipment(mob.rid, &st, 0, 0, &shared.tables));
+        }
         // 狙う相手を見つけた: BDS は LevelSoundEvent mob.warning（子は mob.warning.baby。音があるのはシロクマだけ。12/8 gt-join griefsnd）
         if !had_target && mob.ai.target.is_some() {
             actions.push(Action::Sound { mob: rid, name: if mob.is_baby() { "mob.warning.baby" } else { "mob.warning" } });
@@ -3300,7 +3338,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             }
             physics::STEP.with(|c| c.set(0.6));
             // ぶつかったら跳ぶのは、道なしでまっすぐ向かっている時だけ（道を歩く時は道の段差で跳ぶ: ai::steer）
-            if r.hit_wall && mob.on_ground && mob.ai.goal.is_some() && mob.ai.path.is_empty() && mob.ai.jump_cd == 0 && d.brain != Brain::Spider {
+            // 追いかけていない時（歩き回り・村人の行き先）は跳ばない（12/17 運営「ゾンビピグリンと村人がずっとジャンプし続ける」）
+            if r.hit_wall && mob.on_ground && mob.ai.goal.is_some() && mob.ai.path.is_empty() && mob.ai.jump_cd == 0 && d.brain != Brain::Spider && (mob.ai.target.is_some() || mob.ai.x.prey.is_some()) {
                 mob.vel[1] = 0.42;
                 mob.ai.jump_cd = 10;
             } else if r.hit_wall && water && mob.ai.goal.is_some() {
@@ -3861,6 +3900,12 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         m.terrain.reads = 0;
         m.spawn_why = [0; 6];
     }
+    // tick の間 ents.mobs は空の仮置き。そこへ入った投げた物・落ちるブロックを本物へ移す（前は捨てていた。
+    // スノーゴーレムの雪玉は ents へ入るので、絵だけ出てサーバーでは飛ばず、敵に当たらなかった。12/17 運営「敵対モブに雪玉を打たない」）
+    let tmp = std::mem::take(&mut ents.mobs);
+    m.thrown.extend(tmp.thrown);
+    m.falling.extend(tmp.falling);
+    m.falling_landed.extend(tmp.falling_landed);
     ents.mobs = m;
 }
 

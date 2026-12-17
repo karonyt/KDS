@@ -40,11 +40,19 @@ pub fn merge(sh: &Shared, l: (u32, u32)) -> u32 {
     if matches!(sh.body.kinds.get(&l.0), Some(Kind::Water(_))) {
         return l.0;
     }
-    if matches!(sh.body.kinds.get(&l.1), Some(Kind::Water(_))) && !blocks_motion(sh, l.0) {
+    // 当たりの箱がある物（閉じたフェンスゲート・ハーフ・階段・柵など）も、丸ごとのブロックでなければ 2 層目の水を見る。
+    // 箱の外の水の部分は流れる（物の体は箱で止まるので、箱の中へは入らない）。前は当たりの箱があると水なしにしていて、
+    // 水を入れたフェンスゲートのマスだけ物が流れなかった（12/17 運営「フェンスゲートの当たり判定以外の水のある部分全てに水流の判定があるはず」）
+    if matches!(sh.body.kinds.get(&l.1), Some(Kind::Water(_))) && !full_cube(sh, l.0) {
         l.1
     } else {
         l.0
     }
+}
+
+/// 当たりの箱が 1 マス丸ごとか
+fn full_cube(sh: &Shared, r: u32) -> bool {
+    sh.tables.blocks.get(&r).is_some_and(|b| b.boxes.len() == 1 && b.boxes[0] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
 }
 
 fn blocks_motion(sh: &Shared, r: u32) -> bool {

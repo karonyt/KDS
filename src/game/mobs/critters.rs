@@ -917,7 +917,7 @@ fn snow_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessi
         }
     }
     let prey = m.list[&rid].ai.x.prey;
-    let tp = prey.and_then(|p| m.list.get(&p)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && ai::dist2(t.pos, pos) < 100.0).map(|t| [t.pos[0], t.pos[1] + t.def().height * 0.5, t.pos[2]]);
+    let tp = prey.and_then(|p| m.list.get(&p)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && ai::dist2(t.pos, pos) < 100.0).map(|t| [t.pos[0], t.pos[1] + t.def().height * 0.3, t.pos[2]]);
     let mb = m.list.get_mut(&rid).unwrap();
     mb.ai.x.spot = tp;
     if tp.is_none() {
@@ -929,8 +929,10 @@ fn snow_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessi
             mb.ai.x.cd = age + 20;
             let from = mb.eye();
             let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
-            let h = (dx * dx + dz * dz).sqrt();
-            let dy = to[1] - from[1] + h * 0.2;
+            // 上へ持ち上げない（前は 距離×0.2 上を狙い、体の真ん中から 0.8 ほど上を通って、クモ・クリーパーなど背の低い敵の上を越えていた。
+            // 12/17 運営「敵対モブに雪玉を打たない」。BDS 1.26.70.3 で撮ると、雪玉は下向きに出て敵の体の下のほうに当たる: 距離 4 でゾンビ 7・クモ 5・クリーパー 3 回。
+            // 狙う高さ「体の 3 割」は撮った数発から決めた近い値）
+            let dy = to[1] - from[1];
             let l = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
             let v = [dx / l * 1.6, dy / l * 1.6, dz / l * 1.6];
             let from = [from[0] + dx / l * 0.5, from[1], from[2] + dz / l * 0.5];

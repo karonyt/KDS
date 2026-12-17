@@ -2,7 +2,7 @@
 //! 速さ: BDS の movement の値 s と、振る舞いの speed_multiplier m から、1 tick の歩み = 1.2×0.98×(s×m)²
 //! （Java の歩くモブの式: 入力 s×m・加速 s×m・地面の摩擦 0.546 の釣り合い。ゾンビ 0.23 で約 1.2 ブロック/秒）。
 
-use super::defs::Brain;
+use super::defs::{Brain, MobDef};
 use super::{path, Action, Mob, PlayerView};
 use crate::game::items::Rng;
 use crate::game::session::Shared;
@@ -277,7 +277,10 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                 if let Some(p) = find_player(m, c, reach(d), d.must_see) {
                     m.ai.target = Some(p.id);
                     // 見つけてすぐには撃たない: BDS は狙ってから attack_interval（スケルトン 3 秒）たって 1 本目（12/8 BDS で撮った: 見つけて 3.0 秒）
-                    if m.ai.attack_cd == 0 {
+                    if crossbow_mob(d) {
+                        // BDS 1.26.70.3: ピリジャーは出て 5 tick で込め始め、1 本目は 2.6 秒（12/17 撮った）
+                        m.ai.attack_cd = m.ai.attack_cd.max(5);
+                    } else if m.ai.attack_cd == 0 {
                         let (_, lo, hi, _) = d.ranged.clone().unwrap_or_default();
                         let iv = lo + c.rng.f32() * (hi - lo).max(0.0);
                         let iv = if c.difficulty >= 3 { iv.min(2.0) } else { iv };
@@ -286,6 +289,12 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                 }
             }
             match target {
+                // 子どものピグリンは武器を持たず、襲わない（minecraft.wiki: Baby piglins never spawn with weapons）
+                Some(_) if d.id == "minecraft:piglin" && m.is_baby() => idle_walk(m, c, 1.0),
+                Some(p) if d.id == "minecraft:piglin" && !holds_crossbow(m, c.sh) => {
+                    // 金の剣のピグリン（BE の piglin は攻撃 5＋金の剣 4 = 普通 9。minecraft.wiki: 簡単 5.5・普通 9・難しい 13.5）
+                    chase_and_hit_dmg(m, c, &p, 5.0);
+                }
                 Some(p) => {
                     let (_, lo, hi, range) = d.ranged.clone().unwrap_or_default();
                     let dist = dist2(m.eye(), p.eye).sqrt();
@@ -317,7 +326,9 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                             }
                         }
                     }
-                    if dist <= range && see && m.ai.attack_cd == 0 {
+                    if crossbow_mob(d) {
+                        crossbow_tick(m, c, &p, dist <= range && see);
+                    } else if dist <= range && see && m.ai.attack_cd == 0 {
                         let iv = lo + c.rng.f32() * (hi - lo).max(0.0);
                         let iv = if c.difficulty >= 3 { iv.min(2.0) } else { iv };
                         m.ai.attack_cd = (iv * 20.0) as u32;
@@ -331,6 +342,12 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                     }
                 }
                 None => {
+                    // 相手がいなくなった: 込めている途中ならやめる（込め終わった矢は持ったまま）
+                    if m.ai.xb > 0 {
+                        m.ai.xb = 0;
+                        m.ai.x.lo &= !(XB_USING | XB_AIM);
+                        m.meta_dirty = true;
+                    }
                     if m.ai.x.lo & (1 << 27) != 0 && d.id == "minecraft:blaze" {
                         m.ai.x.lo &= !(1 << 27);
                         m.ai.x.st = 0;
@@ -762,6 +779,73 @@ pub(super) fn frostbite_ranged_rid(rid: u64) -> bool {
 }
 
 pub(super) fn chase_and_hit(m: &mut Mob, c: &mut Ctx, p: &PlayerView) {
+    let a = m.def().attack;
+    chase_and_hit_dmg(m, c, p, a);
+}
+
+/// クロスボウで撃つモブ（ピリジャー・クロスボウのピグリン。ピグリンは手の物で決まる: holds_crossbow）
+pub(super) fn crossbow_mob(d: &MobDef) -> bool {
+    matches!(d.id.as_str(), "minecraft:pillager" | "minecraft:piglin")
+}
+
+/// 手にクロスボウを持っているか
+pub(super) fn holds_crossbow(m: &Mob, sh: &Shared) -> bool {
+    m.equipment.as_ref().is_some_and(|e| sh.tables.name(e.id) == "minecraft:crossbow")
+}
+
+/// 剣のピグリンか（出たときに半分。番号から決めるので、出る前に手の物を決められる: mod.rs の spawn_ex）
+pub(super) fn piglin_melee_rid(rid: u64) -> bool {
+    (rid.wrapping_mul(0xd6e8_feb8_6659_fd93) >> 33) % 2 == 0
+}
+
+/// 印: 使っている（込めている間・4 番）・込めてある（27 番）・狙っている（42 番）。BDS 1.26.70.3 のピリジャーで撮った（12/17）
+const XB_USING: i64 = 1 << 4;
+const XB_CHARGED: i64 = 1 << 27;
+const XB_AIM: i64 = 1 << 42;
+/// 込めるのにかかる tick・込めてから撃つまでの tick・撃ってから込め始めるまでの tick（BDS: 22・21・3。1 回 46 tick = 2.3 秒）
+const XB_CHARGE: u8 = 22;
+const XB_HOLD: u32 = 21;
+const XB_GAP: u32 = 3;
+
+/// クロスボウの装填と発射（12/17 運営「ピグリンの装填速度が速すぎる」。前は込めずに 1 秒ごとに撃っていた）。
+/// BDS 1.26.70.3 のピリジャー: 撃つ → 3 tick → 込め始め（印 4・データ 22 が 0→127）→ 22 tick で込め終わり（手の物に chargedItem・印 27）
+/// → 7 tick で印 42 → 14 tick で撃つ（手の物から chargedItem を外す）。ピグリン（クロスボウ）も 2.3〜2.9 秒おきだった
+fn crossbow_tick(m: &mut Mob, c: &mut Ctx, p: &PlayerView, can_shoot: bool) {
+    if !m.ai.xb_loaded {
+        if m.ai.xb == 0 {
+            if m.ai.attack_cd == 0 {
+                m.ai.xb = 1;
+                m.ai.x.lo |= XB_USING;
+                m.meta_dirty = true;
+            }
+        } else {
+            m.ai.xb += 1;
+            m.meta_dirty = true;
+            if m.ai.xb >= XB_CHARGE {
+                m.ai.xb = 0;
+                m.ai.xb_loaded = true;
+                m.ai.xb_send = true;
+                m.ai.x.lo = (m.ai.x.lo & !XB_USING) | XB_CHARGED;
+                m.ai.attack_cd = XB_HOLD;
+            }
+        }
+        return;
+    }
+    if m.ai.attack_cd <= XB_HOLD - 7 && m.ai.x.lo & XB_AIM == 0 {
+        m.ai.x.lo |= XB_AIM;
+        m.meta_dirty = true;
+    }
+    if m.ai.attack_cd == 0 && can_shoot {
+        m.ai.xb_loaded = false;
+        m.ai.xb_send = true;
+        m.ai.x.lo &= !(XB_CHARGED | XB_AIM);
+        m.meta_dirty = true;
+        m.ai.attack_cd = XB_GAP;
+        c.actions.push(Action::Shoot { mob: m.rid, to: [p.feet[0], p.feet[1] + 1.0, p.feet[2]] });
+    }
+}
+
+pub(super) fn chase_and_hit_dmg(m: &mut Mob, c: &mut Ctx, p: &PlayerView, dmg: f32) {
     let d = m.def();
     m.ai.look_at = Some(p.eye);
     // melee_box_attack の届く範囲: 自分の箱を横に 0.8（horizontal_reach の既定）広げて、相手（人の幅 0.6）の箱と重なるか。
@@ -773,9 +857,9 @@ pub(super) fn chase_and_hit(m: &mut Mob, c: &mut Ctx, p: &PlayerView) {
     let h = hdist2(m.pos, p.feet).sqrt();
     let vy = p.feet[1] - m.pos[1];
     if (p.feet[0] - m.pos[0]).abs() <= reach && (p.feet[2] - m.pos[2]).abs() <= reach && vy > -1.5 && vy < d.height.max(1.5) {
-        if m.ai.attack_cd == 0 && d.attack > 0.0 {
+        if m.ai.attack_cd == 0 && dmg > 0.0 {
             m.ai.attack_cd = d.melee_cd;
-            c.actions.push(Action::Melee { mob: m.rid, target: p.id, dmg: d.attack });
+            c.actions.push(Action::Melee { mob: m.rid, target: p.id, dmg });
             // melee_box_attack の on_attack（独自モブ。攻撃の絵を出す property を数え上げるものなど）
             if let Some(e) = &d.on_attack {
                 m.pending.push(e.clone());
@@ -1010,6 +1094,11 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
         if m.ai.path_goal != Some(goal_b) {
             // まだ道を探していない行き先（life.rs などが goal だけ決めたもの）: 探す
             go_to(m, c, goal, mult);
+        }
+        if m.ai.path_goal != Some(goal_b) {
+            // この tick は道を探す数（path_budget）が尽きて探せなかった: 待つ。前は道なしで行き先へまっすぐ歩き、壁に当たるたびに跳んでいた
+            // （12/17 運営「ゾンビピグリンと村人がずっとジャンプし続ける」。モブの多い交易所・トラップで探す数が足りなくなる）
+            return;
         }
         if m.ai.path.is_empty() && m.ai.path_goal == Some(goal_b) && !climber {
             // 探したが道が無い（届かない・もう着いている）: やめる
