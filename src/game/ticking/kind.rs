@@ -347,7 +347,7 @@ fn build(shared: &Shared) -> Kinds {
             diffuse: props.map(|p| p.diffuse.unwrap_or(15)).unwrap_or(15),
             replaceable: props.is_some_and(|p| p.replaceable),
             // 木のボタンは、溶岩の隣で燃える（BDS 1.26.70.3 で測った: 木・桜・竹・ペールオーク。石のボタンは燃えない。表（dragonfly）に無い）
-            flame: props.and_then(|p| p.flame).or_else(|| matches!(n, "wooden_button" | "spruce_button" | "birch_button" | "jungle_button" | "acacia_button" | "dark_oak_button" | "mangrove_button" | "cherry_button" | "pale_oak_button" | "bamboo_button").then_some([0, 0, 1])),
+            flame: props.and_then(|p| p.flame).or_else(|| lava_only_flame(n)),
             no_box: props.is_some_and(|p| p.boxes.is_empty()),
         };
         info.random = match k {
@@ -405,4 +405,23 @@ fn build(shared: &Shared) -> Kinds {
     };
     eprintln!("ブロックの更新: 種類の表 {} 件", k.map.len());
     k
+}
+
+/// 表（dragonfly）に燃えやすさが無いが、バニラでは溶岩で火がつくブロック（12/17 運営 #1564「溶岩の横の作業台が燃えずネザーゲートが着火しない」）。
+/// minecraft.wiki Fire の Non-flammable blocks（溶岩で火がつく・燃え尽きない）: 作業台・製図台・矢細工台・鍛冶台・機織り機・ジュークボックス・
+/// 音符ブロック・日照センサー・トラップチェスト・模様入り本棚・オーバーワールドの木の感圧板と看板・旗・焚き火。
+/// Flammable blocks（燃え尽きる）のうち表に無いもの: 書見台（30・20）・ミツバチの巣と巣箱（5・20）。
+/// 木のボタンは BDS 1.26.70.3 で測った（木・桜・竹・ペールオーク。石のボタンは燃えない）。ネザーの木（真紅・歪んだ）は入れない
+fn lava_only_flame(n: &str) -> Option<[i32; 3]> {
+    let nether = n.starts_with("crimson_") || n.starts_with("warped_");
+    match n {
+        "lectern" => Some([30, 20, 1]),
+        "beehive" | "bee_nest" => Some([5, 20, 1]),
+        "crafting_table" | "cartography_table" | "fletching_table" | "smithing_table" | "loom" | "jukebox" | "noteblock" | "daylight_detector"
+        | "daylight_detector_inverted" | "trapped_chest" | "chiseled_bookshelf" | "standing_banner" | "wall_banner" | "campfire" | "soul_campfire"
+        | "wooden_pressure_plate" | "wall_sign" => Some([0, 0, 1]),
+        _ if !nether && (n.ends_with("_button") || n.ends_with("_pressure_plate") || n.ends_with("_wall_sign") || n.ends_with("_hanging_sign"))
+            && !n.contains("stone") && !n.contains("weighted") && !n.contains("blackstone") => Some([0, 0, 1]),
+        _ => None,
+    }
 }
