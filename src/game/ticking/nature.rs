@@ -711,6 +711,8 @@ pub fn start_fire(tk: &mut Tk, p: [i32; 3]) {
         return;
     }
     if !(top_solid(tk, add(p, [0, -1, 0])) || neighbours_flammable(tk, p)) {
+        // 支えの無い空中でも、黒曜石の枠の中ならネザーゲートは開く（運営の BDS 試験 12/15: 空中でも火がつくとゲートが開通した）
+        super::use_item::light_portal(tk, p);
         return;
     }
     place_lava_fire(tk, p);
@@ -776,14 +778,44 @@ pub fn lava_neighbour(tk: &mut Tk, p: [i32; 3]) {
     if !fire_tick_on(tk) {
         return;
     }
-    // 溶岩の横の燃える物（木のボタンなど）の真上の空気にも、隣の更新のたびに約 75% 以上で火が出る（BDS は 24 回の更新で 23〜26 回）
-    // （BDS 1.26.70.3: 木・桜・竹・ペールオークのボタンの上に火が出た。12 回 × 2 の更新で 13 回前後。石のボタンは出ない）
-    for &f in &HORIZ {
-        let n = add(p, f);
-        if flame(tk, n).is_some_and(|fl| fl[2] != 0) && tk.rand(4) != 0 {
-            let up = add(n, [0, 1, 0]);
-            if tk.get(up) == tk.air() {
-                place_lava_fire(tk, up);
+    // 運営の指定（12/15）: 『溶岩、木のボタン、空気』が水平に並ぶとき、溶岩の隣の更新のたびに、ボタンの溶岩と反対側と両脇の空気に火が着く。
+    // 黒曜石の枠の中の空気に火が着けば、ネザーゲートが開く（支えの無い空中でも開く。place_lava_fire が light_portal を呼ぶ）。
+    for &d in &HORIZ {
+        let b = add(p, d);
+        if !flame(tk, b).is_some_and(|fl| fl[2] != 0) {
+            continue;
+        }
+        let side = if d[0] != 0 { [0, 0, 1] } else { [1, 0, 0] };
+        for t in [add(b, d), add(b, side), add(b, [-side[0], 0, -side[2]])] {
+            if tk.get(t) == tk.air() && tk.rand(2) == 0 {
+                place_lava_fire(tk, t);
+            }
+        }
+    }
+    // 溶岩の斜め上の 1 段上のセル（y+1・±1）で、燃える物（木のボタンなど）に接する空気にも火が出る
+    // （BDS 1.26.70.3 の実測 12/15・運営の装置: 溶岩の 1 段上の斜めにある床の木のボタンの両脇に火が着いた。真上には出ない）。
+    // ボタンの真上の火は支えが無く一瞬で消える（300 回の更新で 180 回・ログには空気だけ）→ 枠の中なら着火だけ。
+    // 床の上のセル（ボタンの脇）は約 1/14 の更新で着き、残る。枠の中の空気も同じ（黒曜石の床が支え）。
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
+            let q = add(p, [dx, 1, dz]);
+            if tk.get(q) != tk.air() || !FACES.iter().any(|&f| flame(tk, add(q, f)).is_some_and(|fl| fl[2] != 0)) {
+                continue;
+            }
+            let below_flam = flame(tk, add(q, [0, -1, 0])).is_some_and(|fl| fl[2] != 0);
+            if below_flam {
+                if tk.rand(10) < 3 {
+                    super::use_item::light_portal(tk, q);
+                }
+            } else if tk.rand(14) == 0 {
+                if top_solid(tk, add(q, [0, -1, 0])) {
+                    place_lava_fire(tk, q);
+                } else {
+                    super::use_item::light_portal(tk, q);
+                }
             }
         }
     }

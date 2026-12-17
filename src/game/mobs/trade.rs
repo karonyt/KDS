@@ -509,7 +509,7 @@ pub fn offers_from_nbt(c: &Compound, t: &Tables) -> Vec<Offer> {
 #[allow(clippy::too_many_arguments)]
 pub fn update_trade(window: u8, tier: i32, villager: i64, player: i64, name: &str, offers: &Compound) -> Vec<u8> {
     packet(80, |w| {
-        w.u8(window).u8(15).vari32(0).vari32(tier).vari64(villager).vari64(player).string(name).bool(true).bool(false);
+        w.u8(window).u8(15).vari32(0).vari32(tier).vari64(villager).vari64(player).string(name).bool(true).bool(true);
         crate::proto::nbt::write_root(w, crate::proto::nbt::Enc::Network, "", &Value::Compound(offers.clone()));
     })
 }

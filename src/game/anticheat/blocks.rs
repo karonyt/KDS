@@ -16,7 +16,7 @@ pub struct BreakState {
     pub at: Option<std::time::Instant>,
     /// サーバーが時間で壊した（壊そうとした）位置と tick。クライアントの「壊したと予測」（26）は 2 tick ほど遅れて届く。
     /// スクリプトや国の権限で止められてブロックが残ると、その遅れた 26 が「叩いていない」速すぎる破壊に見えるので、ここで見分ける
-    pub done: Option<([i32; 3], u64)>,
+    pub done: Vec<([i32; 3], u64)>,
 }
 
 /// 壊す検査のログ（KARO_BREAKLOG=1 のとき。12/15 玄武岩のゴーストブロック: どこで・何 tick 目に断ったかを残す）
@@ -78,17 +78,23 @@ pub fn start(s: &mut Session, pos: [i32; 3]) {
     // サーバーが時間で壊した所を、あとの tick にもう一度叩き始めた（置き直した葉などを効率つきのハサミで即壊し）。
     // その「壊したと予測」（26）は遅れて届いたものではないので、late_predict で捨てない。
     // 前は同じ所を 10 tick 以内に壊し直すと 26 を捨て、サーバーの時間の破壊も 26 で取り消して、ブロックが残っていた（12/14）
-    if s.ac.bk.done.is_some_and(|(p, t)| p == pos && s.tick > t) {
-        s.ac.bk.done = None;
-    }
+    let tick = s.tick;
+    s.ac.bk.done.retain(|&(p, t)| !(p == pos && tick > t) && tick <= t + 10);
     if s.ac.bk.pos != Some(pos) {
-        s.ac.bk = BreakState { pos: Some(pos), progress: 0.0, started: s.tick, inputs: 0, at: Some(std::time::Instant::now()), done: s.ac.bk.done };
+        s.ac.bk = BreakState { pos: Some(pos), progress: 0.0, started: s.tick, inputs: 0, at: Some(std::time::Instant::now()), done: std::mem::take(&mut s.ac.bk.done) };
     }
 }
 
 /// サーバーが時間で壊したあと、同じ所への遅れた「壊したと予測」（26）か（10 tick まで）
 pub fn late_predict(s: &Session, pos: [i32; 3]) -> bool {
-    s.ac.bk.done.is_some_and(|(p, t)| p == pos && s.tick <= t + 10)
+    s.ac.bk.done.iter().any(|&(p, t)| p == pos && s.tick <= t + 10)
+}
+
+/// 別の所を壊している最中は、前の所の 26・送り直しで追跡を止めない
+pub fn stop_at(s: &mut Session, pos: [i32; 3]) {
+    if s.ac.bk.pos == Some(pos) {
+        stop(s);
+    }
 }
 
 pub fn stop(s: &mut Session) {
@@ -140,7 +146,10 @@ pub fn may_break(s: &mut Session, shared: &Shared, pos: [i32; 3], action: i32) -
         return !enforce;
     }
     let d = block_dist(s, pos);
-    if d > reach(s) {
+    // 壊したと言ってきた（26）ときは余裕を持たせる。掘りながら速く動くと、サーバーの見る位置が遅れて届かないことになり、
+    // クライアントだけ壊れた表示になる（ゴーストブロック。12/16 運営「速すぎるから」）
+    let slack = if action == 26 { 1.5 } else { 0.0 };
+    if d > reach(s) + slack {
         blog(s, "断る:届かない", pos, format_args!("{d:.1}"));
         flag(s, "届かない破壊", format_args!("{d:.1} ブロック（上限 {:.1}）{:?}", reach(s), pos));
         return !enforce;

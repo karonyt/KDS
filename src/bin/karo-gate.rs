@@ -20,7 +20,7 @@ use karo_server::nethernet::server::{Config, ConnId, NetEvent, NetherNetServer};
 use karo_server::raknet::offline::{Offline, OfflineHandler};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use karo_server::gate::{Listener, Stream};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -38,18 +38,73 @@ struct Conn {
 }
 
 struct Core {
-    w: BufWriter<UnixStream>,
+    w: BufWriter<Stream>,
     generation: u64,
 }
 
 /// 本体 1 つぶんの受け口（名前・ソケット・つながっている本体）
 struct Slot {
     name: String,
-    listener: UnixListener,
+    listener: Listener,
     core: Option<Core>,
     gone_at: Option<Instant>,
     /// 本体が知らせてきたアイテム・ブロックの一覧のハッシュ（同じものどうしだけ移れる）
     catalog: u64,
+}
+
+/// 待ち受け口の ConnId の枠（口の番号 << SHIFT | 口ごとの番号）。本体へは全体で一意の番号を渡す
+const SHIFT: u32 = 28;
+
+/// プレイヤーを受ける口（TCP+UDP の組）の集まり。口ごとに「入ってきた人の最初の行き先の本体」が決まる（entry）。
+/// 口を増やしても、移動は口の上の層（入口と本体のやり取り）なので、クライアントから見た接続は 1 本のまま
+struct Nets {
+    list: Vec<(NetherNetServer, usize)>,
+}
+
+impl Nets {
+    fn split(id: ConnId) -> (usize, ConnId) {
+        ((id >> SHIFT) as usize, id & ((1u64 << SHIFT) - 1))
+    }
+    fn send(&mut self, id: ConnId, data: &[u8]) {
+        let (n, l) = Self::split(id);
+        if let Some((s, _)) = self.list.get_mut(n) {
+            s.send(l, data);
+        }
+    }
+    fn disconnect(&mut self, id: ConnId) {
+        let (n, l) = Self::split(id);
+        if let Some((s, _)) = self.list.get_mut(n) {
+            s.disconnect(l);
+        }
+    }
+    fn client_identity(&self, id: ConnId) -> (Option<String>, Option<String>) {
+        let (n, l) = Self::split(id);
+        self.list.get(n).map(|(s, _)| s.client_identity(l)).unwrap_or((None, None))
+    }
+    fn queued(&self, id: ConnId) -> usize {
+        let (n, l) = Self::split(id);
+        self.list.get(n).map(|(s, _)| s.queued(l)).unwrap_or(0)
+    }
+    /// 全部の口から集める（口の番号つき・ConnId は全体の番号に直す）
+    fn poll(&mut self, total_wait: Duration) -> Vec<(usize, NetEvent)> {
+        let each = (total_wait / self.list.len().max(1) as u32).max(Duration::from_micros(500));
+        let mut out = vec![];
+        for (n, (s, _)) in self.list.iter_mut().enumerate() {
+            let g = |l: ConnId| ((n as u64) << SHIFT) | l;
+            for ev in s.poll(each) {
+                out.push((
+                    n,
+                    match ev {
+                        NetEvent::Connected(id, a) => NetEvent::Connected(g(id), a),
+                        NetEvent::Packet(id, d) => NetEvent::Packet(g(id), d),
+                        NetEvent::Disconnected(id, w) => NetEvent::Disconnected(g(id), w),
+                        o => o,
+                    },
+                ));
+            }
+        }
+        out
+    }
 }
 
 /// 本体の一覧を、動いている本体みんなへ知らせる
@@ -103,7 +158,17 @@ fn java_relay(c: std::net::TcpStream, to: std::net::SocketAddr) {
     let _ = up.join();
 }
 
+/// SIGUSR2: サーバーの身元の鍵を keys/server_identity_key.pem へ保存する（BDS の serveridentity save と同じ。入口はコンソールを持たないので合図で）。
+/// 入口は受け口ごとに NetherNet を持つが、保存したあとの起動では全部の受け口が同じ鍵ファイルを読む
+static SAVE_IDENTITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+extern "C" fn on_usr2(_: libc::c_int) {
+    SAVE_IDENTITY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn main() -> std::io::Result<()> {
+    unsafe {
+        libc::signal(libc::SIGUSR2, on_usr2 as *const () as libc::sighandler_t);
+    }
     let port: u16 = std::env::var("KARO_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(39140);
     // 本体のソケット: KARO_GATE_SERVERS="名前=パス,名前=パス"（最初が、新しく入った人の行き先）。無ければ KARO_GATE の 1 つ
     let servers: Vec<(String, String)> = match std::env::var("KARO_GATE_SERVERS") {
@@ -113,15 +178,39 @@ pub fn main() -> std::io::Result<()> {
     if servers.is_empty() {
         return Err(std::io::Error::other("KARO_GATE_SERVERS が読めない（名前=ソケット,名前=ソケット）"));
     }
-    let mut net = NetherNetServer::bind(Config {
-        port,
-        ips: vec![],
-        allow_anonymous: std::env::var("KARO_ALLOW_ANON").is_ok(),
-        udp_port: std::env::var("KARO_UDP_PORT").ok().and_then(|p| p.parse().ok()),
-        public_ip: std::env::var("KARO_PUBLIC_IP").ok().and_then(|p| p.parse().ok()),
-        // 外の番号が中と違うとき（BDS の server-udp-ports=IP:外:中 の「外」）
-        public_udp_port: std::env::var("KARO_PUBLIC_UDP_PORT").ok().and_then(|p| p.parse().ok()),
-    })?;
+    // 受け口: KARO_GATE_PORTS="本体の名前=TCP[/UDP[/外のUDP]],…"（その口から入った人の最初の行き先がその本体）。
+    // 無ければ KARO_PORT の 1 つ（行き先は最初の本体）
+    let mut ports: Vec<(usize, u16, Option<u16>, Option<u16>)> = vec![];
+    match std::env::var("KARO_GATE_PORTS") {
+        Ok(v) if !v.trim().is_empty() => {
+            for e in v.split(',').filter(|e| !e.trim().is_empty()) {
+                let (name, nums) = e.trim().split_once('=').ok_or_else(|| std::io::Error::other("KARO_GATE_PORTS は 名前=TCP[/UDP[/外のUDP]] の形"))?;
+                let entry = servers.iter().position(|(n, _)| n == name.trim()).ok_or_else(|| std::io::Error::other(format!("KARO_GATE_PORTS の本体がない: {name}")))?;
+                let mut it = nums.split('/').map(|x| x.trim().parse::<u16>().ok());
+                let tcp = it.next().flatten().ok_or_else(|| std::io::Error::other("KARO_GATE_PORTS の TCP の番号が読めない"))?;
+                ports.push((entry, tcp, it.next().flatten(), it.next().flatten()));
+            }
+        }
+        _ => ports.push((
+            0,
+            port,
+            std::env::var("KARO_UDP_PORT").ok().and_then(|p| p.parse().ok()),
+            std::env::var("KARO_PUBLIC_UDP_PORT").ok().and_then(|p| p.parse().ok()),
+        )),
+    }
+    let mut nets = Nets { list: vec![] };
+    for (entry, tcp, udp, public_udp) in &ports {
+        let net = NetherNetServer::bind(Config {
+            port: *tcp,
+            ips: vec![],
+            allow_anonymous: std::env::var("KARO_ALLOW_ANON").is_ok(),
+            udp_port: *udp,
+            public_ip: std::env::var("KARO_PUBLIC_IP").ok().and_then(|p| p.parse().ok()),
+            // 外の番号が中と違うとき（BDS の server-udp-ports=IP:外:中 の「外」）
+            public_udp_port: *public_udp,
+        })?;
+        nets.list.push((net, *entry));
+    }
     // Java 版を同じ番号で（本体の Java の口へ中継）
     if let Some(to) = std::env::var("KARO_GATE_JAVA").ok().and_then(|v| v.trim().parse::<std::net::SocketAddr>().ok()) {
         karo_server::nethernet::http::set_foreign(Box::new(move |c| {
@@ -131,17 +220,16 @@ pub fn main() -> std::io::Result<()> {
     }
     let mut slots: Vec<Slot> = vec![];
     for (name, sock) in &servers {
-        let _ = std::fs::remove_file(sock);
-        let listener = UnixListener::bind(sock)?;
+        let listener = Listener::bind(sock)?;
         listener.set_nonblocking(true)?;
         slots.push(Slot { name: name.clone(), listener, core: None, gone_at: Some(Instant::now()), catalog: 0 });
     }
     let names: Vec<String> = servers.iter().map(|(n, p)| format!("{n}={p}")).collect();
-    eprintln!("karo-gate: TCP/UDP {port} で待ち受け、本体は {} へ {:?}", names.join(", "), net.local_addrs());
+    eprintln!("karo-gate: 受け口 {} 個で待ち受け、本体は {} へ {:?}", nets.list.len(), names.join(", "), nets.list.iter().flat_map(|(n, _)| n.local_addrs()).collect::<Vec<_>>());
 
     let guid: i64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64;
     let raknet = OfflineHandler { server_guid: guid, max_mtu: 1400 };
-    let mut motd = format!("MCPE;KaroServer;0;0;0;100;{guid};karo-server;Survival;1;{port};{port};0;0;");
+    let mut motds: Vec<String> = ports.iter().map(|(_, tcp, udp, _)| format!("MCPE;KaroServer;0;0;0;100;{guid};karo-server;Survival;1;{tcp};{};0;0;", udp.unwrap_or(*tcp))).collect();
 
     let mut conns: HashMap<ConnId, Conn> = HashMap::new();
     let mut generation = 0u64;
@@ -149,10 +237,15 @@ pub fn main() -> std::io::Result<()> {
     let mut last_queued = Instant::now();
 
     loop {
+        if SAVE_IDENTITY.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let root = std::path::PathBuf::from(std::env::var("KARO_ROOT").unwrap_or_else(|_| ".".into()));
+            let (ok, msg) = karo_server::nethernet::identity::command(&root, "save");
+            eprintln!("karo-gate: serveridentity save: {} {}", if ok { "成功" } else { "失敗" }, msg);
+        }
         // 本体がつないできた
         for i in 0..slots.len() {
             match slots[i].listener.accept() {
-                Ok((s, _)) => {
+                Ok(s) => {
                     generation += 1;
                     let mut r = s.try_clone()?;
                     let t = tx.clone();
@@ -178,7 +271,7 @@ pub fn main() -> std::io::Result<()> {
                     }
                     for id in cut {
                         conns.remove(&id);
-                        net.disconnect(id);
+                        nets.disconnect(id);
                     }
                     let _ = c.w.flush();
                     // 「本体がつないだ」は tools/deploy-test.sh などが待っている文言
@@ -203,7 +296,7 @@ pub fn main() -> std::io::Result<()> {
             match f {
                 Ok((gate::SEND, id, b)) => {
                     if owns(&conns, id) {
-                        net.send(id, &b);
+                        nets.send(id, &b);
                     }
                 }
                 Ok((gate::DISCONNECT, id, _)) => {
@@ -217,7 +310,7 @@ pub fn main() -> std::io::Result<()> {
                             let _ = write_frame(&mut c.w, gate::CLOSED, id, "本体が切った".as_bytes());
                         }
                     }
-                    net.disconnect(id);
+                    nets.disconnect(id);
                 }
                 Ok((gate::STASH, id, b)) => {
                     if let Some(c) = conns.get_mut(&id).filter(|c| c.slot == i) {
@@ -225,17 +318,20 @@ pub fn main() -> std::io::Result<()> {
                     }
                 }
                 Ok((gate::STATUS, _, b)) => {
-                    // 外へ見せる状態（人数・MOTD）は最初の本体のもの
-                    if i != 0 {
-                        continue;
-                    }
+                    // 外へ見せる状態（人数・MOTD）は、その本体が行き先の口のもの
                     let s = String::from_utf8_lossy(&b);
                     let mut it = s.splitn(2, '\0');
-                    if let Some(j) = it.next() {
-                        *net.status.write().unwrap() = j.to_string();
-                    }
-                    if let Some(m) = it.next() {
-                        motd = m.to_string();
+                    let (j, m) = (it.next().map(|x| x.to_string()), it.next().map(|x| x.to_string()));
+                    for (n, (net, entry)) in nets.list.iter().enumerate() {
+                        if *entry != i {
+                            continue;
+                        }
+                        if let Some(j) = &j {
+                            *net.status.write().unwrap() = j.clone();
+                        }
+                        if let Some(m) = &m {
+                            motds[n] = m.clone();
+                        }
                     }
                 }
                 Ok((gate::INFO, _, b)) => {
@@ -254,7 +350,7 @@ pub fn main() -> std::io::Result<()> {
                     };
                     // 前のワールドの物を消す最後のバッチを送ってから渡す
                     if !last.is_empty() {
-                        net.send(id, last);
+                        nets.send(id, last);
                     }
                     // 行き先を知らなければ元の本体へ返す。行き先が今いなければ、戻るまで溜めて待つ（入れ替えのときと同じ）
                     let j = slots.iter().position(|s| s.name == target).unwrap_or(i);
@@ -289,26 +385,28 @@ pub fn main() -> std::io::Result<()> {
                 if !ids.is_empty() {
                     eprintln!("karo-gate: 本体（{}）が 120 秒戻らないので {} 人を切る", sl.name, ids.len());
                     for id in ids {
-                        net.disconnect(id);
+                        nets.disconnect(id);
                         conns.remove(&id);
                     }
                 }
             }
         }
         // プレイヤーから
-        for ev in net.poll(Duration::from_millis(5)) {
+        for (ni, ev) in nets.poll(Duration::from_millis(5)) {
             match ev {
                 NetEvent::Connected(id, addr) => {
-                    let key = net.client_identity(id).0;
-                    let cn = Conn { addr: addr.to_string(), key, stash: None, pending: vec![], pending_bytes: 0, told_queued: 0, slot: 0 };
-                    match slots[0].core.as_mut() {
+                    let key = nets.client_identity(id).0;
+                    // この口から入った人の最初の行き先
+                    let entry = nets.list[ni].1;
+                    let cn = Conn { addr: addr.to_string(), key, stash: None, pending: vec![], pending_bytes: 0, told_queued: 0, slot: entry };
+                    match slots[entry].core.as_mut() {
                         Some(c) => {
                             let body = format!("{}\0{}", cn.addr, cn.key.clone().unwrap_or_default());
                             let _ = write_frame(&mut c.w, gate::CONNECTED, id, body.as_bytes());
                             conns.insert(id, cn);
                         }
                         // 本体がいない間に来た人は入れない
-                        None => net.disconnect(id),
+                        None => nets.disconnect(id),
                     }
                 }
                 NetEvent::Packet(id, data) => {
@@ -334,8 +432,8 @@ pub fn main() -> std::io::Result<()> {
                     }
                 }
                 NetEvent::OtherUdp { local, from, data } => {
-                    if let Offline::Reply(r) | Offline::Opened { reply: r, .. } = raknet.handle(&data, from, &motd) {
-                        net.send_udp(local, from, &r);
+                    if let Offline::Reply(r) | Offline::Opened { reply: r, .. } = raknet.handle(&data, from, &motds[ni]) {
+                        nets.list[ni].0.send_udp(local, from, &r);
                     }
                 }
             }
@@ -345,7 +443,7 @@ pub fn main() -> std::io::Result<()> {
             last_queued = Instant::now();
             for (&id, cn) in conns.iter_mut() {
                 let Some(c) = slots[cn.slot].core.as_mut() else { continue };
-                let q = net.queued(id);
+                let q = nets.queued(id);
                 let r = q >> 18;
                 if r != cn.told_queued {
                     cn.told_queued = r;

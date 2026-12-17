@@ -33,6 +33,20 @@ fn surface(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, p: [i32; 3]) -> O
     Some(if height(sh, get, [p[0], p[1] + 1, p[2]]).is_some() { 1.0 } else { h })
 }
 
+/// 2 層のマスの水の見方: 1 層目が水でなく、通れる物（ボタン・看板など、当たりの箱が無い）で、2 層目が水なら 2 層目（水を含んだブロック）。
+/// 前は 1 層目しか見ておらず、ボタンに水を含ませた水源・水路の始まりが「水でない」ことになり、そこで物が流れず、
+/// 隣の水も流れの向きを誤っていた（12/16 運営「水流の始まりの水で流れない」。BDS では動く）
+pub fn merge(sh: &Shared, l: (u32, u32)) -> u32 {
+    if matches!(sh.body.kinds.get(&l.0), Some(Kind::Water(_))) {
+        return l.0;
+    }
+    if matches!(sh.body.kinds.get(&l.1), Some(Kind::Water(_))) && !blocks_motion(sh, l.0) {
+        l.1
+    } else {
+        l.0
+    }
+}
+
 fn blocks_motion(sh: &Shared, r: u32) -> bool {
     r != sh.air && sh.tables.blocks.get(&r).is_none_or(|b| !b.boxes.is_empty())
 }

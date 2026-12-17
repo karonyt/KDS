@@ -2276,7 +2276,16 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
     wither::rose(m, shared, ents, sessions, out);
     // 行商人のラマを放す・硫黄キューブが分かれる（more.rs）
     more::on_death(m);
-    let by_player = m.last_player_hit.filter(|(_, at, _)| m.age < at + 100);
+    // 倒した人（5 秒以内に傷を与えた人）。統合版:
+    // - その人がワールドのどこかに入っていれば人が倒したことになる（wiki Mob grinder: 動かされたトライデントの当たりは、何時間後でも・近くに
+    //   いなくても投げた人の当たり。経験値と人が倒したときの落とし物は、投げた人がワールドのどこかに読み込まれている間だけ）
+    // - ドロップ増加は、倒れたときにその人が手に持っている物のもの（何で倒しても効く。トライデントの罠は剣のドロップ増加で使う）。
+    //   12/16 まで、投げ物はその物（トライデント・弓）のドロップ増加で、トライデントの罠では効かなかった
+    let by_player = m.last_player_hit.filter(|(_, at, _)| m.age < at + 100).and_then(|(p, at, _)| {
+        let s = sessions.get(&p)?;
+        let looting = s.inv.held().map(|h| crate::game::enchant::level(h, 14)).unwrap_or(0);
+        Some((p, at, looting))
+    });
     if dbg() {
         eprintln!("モブ: {} {} が死んだ（プレイヤー {:?}）", d.id, m.rid, by_player.map(|x| x.0));
     }
@@ -2641,6 +2650,7 @@ fn open_trade(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
     let (hero, rep) = (s.body.effects.level(crate::game::effects::VILLAGE_HERO), vlife::reputation(m, s));
     let view = st.view(m.cure, hero, rep);
     let nbt = trade::client_offers_nbt(st, m.cure, hero, rep, &shared.tables, &shared.blocks);
+    out.push(id, m.meta_packet(0));
     out.push(id, trade::update_trade(window, st.tier(), target as i64, s.runtime_id as i64, &name, &nbt));
     s.trading = Some(trade::OpenTrade { villager: target, window, offers: view, exp: st.exp });
     m.ai.goal = None;
@@ -2672,6 +2682,7 @@ pub fn traded(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
     // done が空 = 取引の要求を断った: 回数は変えず、画面（UpdateTrade）だけ送り直す。
     // クライアントは押した時点で自分の画面の回数を進めてしまうので、送り直さないと「品は動かないのに回数だけ上限」に見える（12/14 運営の報告）
     if !done.is_empty() {
+        crate::console::log(crate::console::Level::Info, &format!("[取引] 村人 {villager} 経験 {} 段 {}→{} 必要 {:?} {:?}", st.exp, before, st.tier(), st.need, done));
         m.meta_dirty = true;
         if let Some(s) = sessions.get(&id) {
             vlife::on_trade(m, s, done.iter().map(|d| d.1 as i32).sum());
@@ -2689,6 +2700,12 @@ pub fn traded(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
         // 段が上がった（BDS: 緑の粒と音）
         send_to(out, &m.viewers, &mob_sound("levelup", pos, &m.def().id));
     }
+    // 経験と段（エンティティの 101〜103）を、画面の更新より先に届ける。後からだと取引画面のバーが古い数のまま（12/16 資源1）
+    if !done.is_empty() {
+        let p = m.meta_packet(0);
+        send_to(out, &m.viewers, &p);
+    }
+    let st = m.trade.as_ref().unwrap();
     if let Some(s) = sessions.get_mut(&id) {
         let (hero, rep) = (s.body.effects.level(crate::game::effects::VILLAGE_HERO), vlife::reputation(m, s));
         let view = st.view(m.cure, hero, rep);
@@ -3274,6 +3291,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             let landed = r.on_ground && !mob.on_ground;
             mob.pos = r.pos;
             mob.on_ground = r.on_ground;
+            // スライム・マグマキューブ: 地面を離れた・着地したら ClientEvent（跳ぶ音と粒。slime.rs）
+            if was_ground != mob.on_ground && slime::is_slime(mob) {
+                slime::client_event(mob, if mob.on_ground { 1 } else { 2 }, out);
+            }
             // 行動パックの can_stand_on_powder_snow: 粉雪の中へ落ちたら上に乗せる
             if mob.vel[1] <= 0.0 && d.bpx.as_deref().is_some_and(|x| x.flags & crate::game::bp::entity::flag::ON_POWDER != 0) {
                 let c = [mob.pos[0].floor() as i32, mob.pos[1].floor() as i32, mob.pos[2].floor() as i32];
@@ -3324,8 +3345,23 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             // 重力・抵抗
             // ボートは水面に浮く（hull.rs。体の箱の真ん中で水を見る前の式だと、位置が水面より 0.6 下で止まっていた）
             let boat_top = if d.vehicle == Some(defs::VehicleKind::Boat) { hull::water_top(terrain, shared, mob.pos) } else { None };
+            // 流れる水に押される（ゾンビピグリンなどが水流で流されない。12/16 運営）。落ちている物・経験値と同じ向き・強さ（fluid_push.rs。
+            // BDS の水路で測った 1 tick 0.014）。魚・イカ・イルカは自分で泳ぐ。ボートは hull.rs
+            if water && boat_top.is_none() && !ai::is_swimmer(d) {
+                let mut get = |p: [i32; 3]| terrain.block(shared, p);
+                let (depth, f) = crate::game::fluid_push::push(shared, &mut get, mob.pos, d.width / 2.0, mob.pos[1], d.height);
+                if depth > 0.0 && f != [0.0; 3] {
+                    crate::game::fluid_push::add_push(&mut mob.vel, f, crate::game::fluid_push::ITEM_PUSH);
+                }
+            }
             if let Some(top) = boat_top {
                 hull::float(mob, top);
+            } else if water && ai::is_swimmer(d) {
+                // 魚・イカ・イルカ: 浮かず沈まず、行き先へ泳ぐ（ai.rs の swim_move）
+                mob.vel[1] *= 0.8;
+                mob.vel[0] *= 0.8;
+                mob.vel[2] *= 0.8;
+                ai::swim_move(mob, ai::fish_speed(d));
             } else if water && d.families.iter().any(|f| f == "axolotl") {
                 // ウーパールーパーは浮かない（BDS の axolotl.json に behavior.float が無い。水の中で沈んで底を歩く・泳ぐ）。
                 // 前は陸の動物と同じく水面へ浮き上がり、水中で浮きっぱなしだった（12/14 運営）。水中の重力は Java の 0.02/4 ほどでゆっくり沈む
@@ -3337,13 +3373,17 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 mob.vel[1] = mob.vel[1] * 0.8 - 0.02;
                 // 浮く（behavior.float。Java の FloatGoal: 足から水面まで 0.4 より深い間だけ上へ）。
                 // BDS で測ると、牛は体の下 0.6〜0.9 を沈めて浮いている（前は体ごと水の上に出ていた）
-                if terrain.is_water(shared, [mob.pos[0].floor() as i32, (mob.pos[1] + 0.6).floor() as i32, mob.pos[2].floor() as i32]) {
+                if ai::floats(d) && terrain.is_water(shared, [mob.pos[0].floor() as i32, (mob.pos[1] + 0.6).floor() as i32, mob.pos[2].floor() as i32]) {
                     mob.vel[1] += 0.04;
                 }
                 // water_movement の drag_factor（既定 0.8）
                 let wd = d.bpx.as_deref().and_then(|x| x.water_drag).unwrap_or(0.8);
                 mob.vel[0] *= wd;
                 mob.vel[2] *= wd;
+                // ドラウンドは水の中を相手へ 3 次元で泳ぐ（前は歩く力の 0.02 だけで、海面をじりじり進むだけだった。12/16 資源4）
+                if d.families.iter().any(|f| f == "drowned") && mob.ai.goal.is_some() {
+                    ai::swim_move(mob, 0.09);
+                }
             } else if !d.gravity {
                 // 重力なし（飛ぶ独自モブ）: 空気の抵抗だけ
                 for v in mob.vel.iter_mut() {
@@ -3398,7 +3438,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 mob.vel[2] = 0.0;
             }
         }
-        if mob.ai.jump_cd > 0 {
+        // スライムの跳ぶ間隔は地面にいる間だけ数える（Java・BDS とも着いてから次まで待つ。空中でも数えると着いてすぐ跳び、倍近く速く寄ってきた。12/16 運営）
+        if mob.ai.jump_cd > 0 && (mob.on_ground || !slime::is_slime(mob)) {
             mob.ai.jump_cd -= 1;
         }
         // 燃える
@@ -4602,7 +4643,14 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
         let sky_l = spawn::sky_now(sky_raw, sky);
         // 敵は ブロックの光 0 のときだけ（1.18 からの Bedrock）
         let light = sky_l.max(block_l);
+        // 試練の間の中では敵が自然に湧かない（Java/統合版 1.21: 試練の間の部品の中は敵の自然湧きなし。湧くのはトライアルスポナーからだけ）。
+        // 移る前（BDS が作った）のチャンクは KDS の地形生成と構造物の場所が合うとは限らないので、ブロックで見る:
+        // トライアルスポナー・保管庫から 横 20・高さ 12 以内を試練の間とみなす（12/17 運営「チャンバー内なのに普通のモブが湧いてます」。範囲は Claude が決めた値）
+        let in_trial = m.newworld.spots.at.iter().any(|((d, q), k)| *d == 0 && matches!(k, spots::Kind::Spawner | spots::Kind::Vault) && (q[0] - x).abs() <= 20 && (q[2] - z).abs() <= 20 && (q[1] - y).abs() <= 12);
         let caps_ok = |pop: &str| -> bool {
+            if pop == "monster" && in_trial {
+                return false;
+            }
             let cap = match (pop, is_surface) {
                 ("monster", true) => 8,
                 ("monster", false) => 16,
@@ -4619,7 +4667,7 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
         let density = |def: usize| by_def.iter().find(|x| x.0 == (def, !is_surface)).map_or(0, |x| x.1);
         let biome = shared.world_in(0).and_then(|w| m.light[0].biome(shared, w, [x, y, z])).and_then(spawn::tags_of);
         // スライム（スライムチャンクの y<40・夜の沼。slime.rs）: 敵の上限だけ見る（明るさはスライムチャンクでは問わない）
-        if difficulty > 0 && !water && count_of("monster", !is_surface) < if is_surface { 8 } else { 16 } {
+        if difficulty > 0 && !water && !in_trial && count_of("monster", !is_surface) < if is_surface { 8 } else { 16 } {
             let swamp = biome.is_some_and(|b| b.iter().any(|t| t == "swamp" || t == "mangrove_swamp"));
             let time = shared.time.load(std::sync::atomic::Ordering::Relaxed);
             if slime::spawn_ok(x, y, z, light, swamp, time, rng) {
@@ -4658,7 +4706,7 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             let mut ok = false;
             for dy in [0, 1, -1, 2, -2] {
                 let q = [hx, y + dy, hz];
-                let fits = if water { m.terrain.is_water(shared, q) } else { path::walkable(&mut m.terrain, shared, q, 2, true) && !m.terrain.is_water(shared, q) && !m.terrain.is_water(shared, [q[0], q[1] + 1, q[2]]) && spawn::floor_ok(&mut m.terrain, shared, [q[0], q[1] - 1, q[2]]) };
+                let fits = if water { m.terrain.is_water(shared, q) && wet_volume(&mut m.terrain, shared, q) } else { path::walkable(&mut m.terrain, shared, q, 2, true) && !m.terrain.is_water(shared, q) && !m.terrain.is_water(shared, [q[0], q[1] + 1, q[2]]) && spawn::floor_ok(&mut m.terrain, shared, [q[0], q[1] - 1, q[2]]) };
                 if fits {
                     hy = y + dy;
                     ok = true;
@@ -4683,6 +4731,22 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             eprintln!("モブ: {} を {n} 体 湧かせた {:?} 地上 {is_surface} 水 {water} 明るさ 空 {sky_l} ブロック {block_l} バイオーム [{bname}]", t.defs[def].id, [x, y, z]);
         }
     }
+}
+
+/// 水のモブを湧かせる所の周り（3×3×3）に水が十分あるか。薄い水たまり・水を含んだ階段やハーフブロックの中・細い流れには湧かせない
+/// （12/16 運営「魚が水じゃない場所にスポーンする」）
+fn wet_volume(t: &mut Terrain, shared: &Shared, q: [i32; 3]) -> bool {
+    let mut n = 0;
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                if t.is_water(shared, [q[0] + dx, q[1] + dy, q[2] + dz]) {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n >= 14
 }
 
 /// チャンクがワールドにあるか（地形生成がまだなら false）。ワールドが無ければ true（読むものも無い）

@@ -828,15 +828,55 @@ fn skip_inventory_actions(r: &mut Reader) -> Result<()> {
 }
 
 fn skip_legacy_slots(r: &mut Reader) -> Result<()> {
+    read_legacy_slots(r).map(|_| ())
+}
+
+/// 取引（InventoryTransaction・PlayerAuthInput の中の使う）に付いてくる LegacyRequestID と LegacySetItemSlots。
+/// クライアントは、手で使う・着る・捨てるなどで自分の持ち物を先に変えたとき、変えた枠（入れ物, 枠）をここで知らせ、
+/// そのあとの ItemStackRequest でその枠を「この番号（負の偶数）」で指してくる（サーバーの番号でも、前の要求の番号でもない）。
+/// BDS 1.26.70.3 で撮った（12/17）: 胸当てを手で使って着たあと、防具の枠を legacy の番号で指した Take は通る。
+/// 枠の一覧に無い枠・一覧の無い取引の番号は通らない（49）。同じ物を入れ直しても番号は有効のまま。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Legacy {
+    pub id: i32,
+    /// (入れ物 = ItemStackRequest と同じ番号, 枠)
+    pub slots: Vec<(u8, u8)>,
+}
+
+impl Legacy {
+    /// legacy の番号は負の偶数（-2, -4, …。gophertunnel の hasLegacy と同じ）
+    pub fn is_legacy_id(id: i32) -> bool {
+        id < -1 && id & 1 == 0
+    }
+    /// 覚える中身があるか
+    pub fn any(&self) -> bool {
+        Self::is_legacy_id(self.id) && !self.slots.is_empty()
+    }
+}
+
+fn read_legacy_slots(r: &mut Reader) -> Result<Vec<(u8, u8)>> {
     let n = r.varu32()?;
     if n > 64 {
         return Err(DecodeError("legacy slots が多すぎる".into()));
     }
+    let mut out = vec![];
     for _ in 0..n {
-        r.u8()?;
-        r.byte_slice()?;
+        let c = r.u8()?;
+        for &sl in r.byte_slice()? {
+            // 持ち物 36 + 防具 4 + 左手 1 を越える数は覚えない（読むのは最後まで読む）
+            if out.len() < 64 {
+                out.push((c, sl));
+            }
+        }
     }
-    Ok(())
+    Ok(out)
+}
+
+/// LegacyRequestID と（あれば）LegacySetItemSlots を読む
+fn read_legacy(r: &mut Reader) -> Result<Legacy> {
+    let id = r.vari32()?;
+    let slots = if r.bool()? { read_legacy_slots(r)? } else { vec![] };
+    Ok(Legacy { id, slots })
 }
 
 pub struct UseItem {
@@ -892,15 +932,19 @@ pub enum Transaction {
     Drop { slot: u32, count: u16 },
     /// ReleaseItem（action 0 = やめる、1 = 食べ終わる・飲み終わる）
     Release { action: i32, hotbar: i32 },
+    /// InventoryMismatch: クライアントが「持ち物がサーバーとずれた」と言ってきた（中身なし）。持ち物を送り直す
+    Mismatch,
     Other,
 }
 
 /// InventoryTransaction を読む（packet/inventory_transaction.go・protocol/inventory.go）。
-pub fn read_transaction(r: &mut Reader) -> Result<Transaction> {
-    let _legacy = r.vari32()?;
-    if r.bool()? {
-        skip_legacy_slots(r)?;
-    }
+/// 2 つ目は LegacyRequestID とその枠（Legacy。持ち物の番号合わせに使う: game/inventory.rs の note_legacy）
+pub fn read_transaction(r: &mut Reader) -> Result<(Transaction, Legacy)> {
+    let legacy = read_legacy(r)?;
+    Ok((read_transaction_body(r)?, legacy))
+}
+
+fn read_transaction_body(r: &mut Reader) -> Result<Transaction> {
     let t = r.varu32()?;
     if t == 0 {
         // NormalTransaction（統合版の Q で捨てる。持ち物を開かずに捨てるとこれで来る。12/7 実機で出なかった）
@@ -946,6 +990,7 @@ pub fn read_transaction(r: &mut Reader) -> Result<Transaction> {
             let hotbar = r.vari32()?;
             Transaction::Release { action, hotbar }
         }
+        1 => Transaction::Mismatch,
         _ => Transaction::Other,
     })
 }
@@ -959,7 +1004,8 @@ pub struct BlockAction {
 /// PlayerAuthInput の残り（頭のあと）から、ブロックの操作を読む。
 /// 返す: (ブロックの操作, 使う, 入力フラグ, クライアントの tick)
 /// 4 つ目の真偽: ItemStackRequest が続く（r はその頭で止めてある。inventory::read_requests_n(r, 1) で読む）
-pub fn read_auth_input_block_actions(r: &mut Reader) -> Result<(Vec<BlockAction>, Option<UseItem>, u128, u64, bool, u32)> {
+/// legacy: 使う（ItemInteractionData）に付いていた LegacyRequestID とその枠を入れて返す（無ければ触らない）
+pub fn read_auth_input_block_actions(r: &mut Reader, legacy: &mut Legacy) -> Result<(Vec<BlockAction>, Option<UseItem>, u128, u64, bool, u32)> {
     let n = r.varu32()?;
     if n > 256 {
         return Err(DecodeError("input flags が多すぎる".into()));
@@ -980,14 +1026,12 @@ pub fn read_auth_input_block_actions(r: &mut Reader) -> Result<(Vec<BlockAction>
     r.vec3()?; // delta
     let mut use_item = None;
     if r.bool()? {
-        let _legacy = r.vari32()?;
-        if r.bool()? {
-            skip_legacy_slots(r)?;
-        }
+        let l = read_legacy(r)?;
         skip_inventory_actions(r)?;
         use_item = Some(read_use_item(r)?);
         r.u8()?;
         r.u8()?;
+        *legacy = l;
     }
     if r.bool()? {
         // ItemStackRequest が入っているとき（Q で捨てる・道具が減るなど）は、ここで止めて呼び手が読む。
@@ -1008,6 +1052,23 @@ pub fn read_auth_input_block_actions(r: &mut Reader) -> Result<(Vec<BlockAction>
         }
     }
     Ok((out, use_item, flags, tick, false, input_mode))
+}
+
+/// PlayerAuthInput の ItemStackRequest（持ち物の操作）を読んだあとに続く、ブロックの操作（壊し始め・壊したと予測 26 など）。
+/// 前は持ち物の操作を読んだところで止めて、続くブロックの操作を捨てていた。掘って道具が減る入力には持ち物の操作が入るので、
+/// 速く掘ると「壊したと予測」を捨てて、クライアントだけ壊れた表示でサーバーにブロックが残った（12/16 Earth ゴーストブロック）
+pub fn read_trailing_block_actions(r: &mut Reader) -> Vec<BlockAction> {
+    let mut out = vec![];
+    let Ok(true) = r.bool() else { return out };
+    let Ok(n) = r.varu32() else { return out };
+    if n > 64 {
+        return out;
+    }
+    for _ in 0..n {
+        let (Ok(action), Ok(pos), Ok(face)) = (r.vari32(), r.block_pos(), r.vari32()) else { break };
+        out.push(BlockAction { action, pos, face });
+    }
+    out
 }
 
 // ---- 入室時の状態（能力・値・持ち物） ----

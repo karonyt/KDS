@@ -321,7 +321,7 @@ pub fn sulfur_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities,
         // 人に蹴られる（pushable_by_entity の ball: 1 以内・蹴る速さ 0.3×・最大 0.5・上へ 0.3×）
         if age % 2 == 0 {
             for s in sessions.values() {
-                if s.state != State::InGame || s.dead || s.dim != dim || s.game_mode == 3 {
+                if s.state != State::InGame || s.dead || s.dim != dim || matches!(s.game_mode, 3 | 4 | 6) {
                     continue;
                 }
                 let f = [s.position[0], s.position[1] - 1.62, s.position[2]];

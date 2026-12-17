@@ -119,6 +119,21 @@ pub fn hop(m: &mut Mob, rng: &mut Rng) {
     m.ai.jump_cd = ((lo + rng.f32() * (hi - lo)) * 20.0) as u32 + 4;
 }
 
+/// 跳んだ・着地した知らせ（SetActorData の 24 ClientEvent・byte）。クライアントはこれで跳ぶ音（squish）と粒を出す。
+/// BDS 1.26.70.3（12/17 撮影・平らな世界のスライム 3・マグマキューブ 2）: 地面を離れた tick に 2、着地した tick に 1 を、その 1 つだけ送る。
+/// 前の KDS は送っておらず、跳んでも音と粒が出なかった
+pub fn client_event(m: &Mob, ev: u8, out: &mut crate::game::players::Outbox) {
+    let p = crate::proto::packets::packet(39, |w| {
+        w.varu64(m.rid);
+        w.varu32(1);
+        w.varu32(24).varu32(0).u8(0);
+        w.u8(ev);
+        w.varu32(0).varu32(0);
+        w.varu64(0);
+    });
+    super::send_to(out, &m.viewers, &p);
+}
+
 /// 死んだら分かれる: (表の番号, 大きさ, 位置) の一覧（呼ぶ側が出す）
 pub fn split(m: &Mob, rng: &mut Rng) -> Vec<(usize, i32, [f32; 3])> {
     if !is_slime(m) || m.variant <= 1 {

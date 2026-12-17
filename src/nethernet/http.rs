@@ -240,6 +240,33 @@ where
     });
 }
 
+/// 入口（karo-gate）につないだ本体が、ほかの karo へ地図の絵を渡す口だけを別のポートで持つ（KARO_PEER_BIND=IP:ポート）。
+/// 入口がサーバーの TCP の番号を持つので、本体の TCP（KARO_PEER_URL）はその番号では答えられない。
+/// 答えるのは GET /karo/map/<番号>（合言葉つき）だけ。入る口（/v1/join）には答えない
+pub fn serve_peer_only(bind: std::net::SocketAddr) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let l = std::net::TcpListener::bind(bind)?;
+    static OPEN: AtomicUsize = AtomicUsize::new(0);
+    std::thread::Builder::new().name("karo-peer".into()).spawn(move || {
+        for s in l.incoming().flatten() {
+            if OPEN.fetch_add(1, Ordering::Relaxed) >= 32 {
+                OPEN.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
+            let ok = std::thread::Builder::new().spawn(move || {
+                let peer = s.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+                let st = RwLock::new(String::new());
+                let _ = handle(s, peer, &st, &|_| false);
+                OPEN.fetch_sub(1, Ordering::Relaxed);
+            });
+            if ok.is_err() {
+                OPEN.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    })?;
+    Ok(())
+}
+
 fn handle<F: Fn(OfferRequest) -> bool>(mut s: TcpStream, peer: IpAddr, status: &RwLock<String>, offers: &F) -> std::io::Result<()> {
     let start = Instant::now();
     s.set_read_timeout(Some(Duration::from_secs(5)))?;

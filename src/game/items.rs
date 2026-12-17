@@ -31,6 +31,23 @@ impl Stack {
         // block_rid 0 は「アイテムの既定のブロック」（BDS の保存・レシピ・落とし物で付かない）。BDS は名前と値で重ねる
         self.id == o.id && self.meta == o.meta && (self.block_rid == o.block_rid || self.block_rid == 0 || o.block_rid == 0) && nbt::same_item_nbt(&self.nbt, &o.nbt)
     }
+    /// クライアントから見て同じ物か（数も見る）。クライアントへ送らない NBT（server_only_key）は比べない。
+    /// 枠の番号を付け直すかどうかに使う（inventory.rs の set）: クライアントは届いた物が今の物と同じなら枠の番号を書き換えないので、
+    /// クライアントに見えない所だけが違う物（アイテムの動的プロパティだけを書き換えた物）に新しい番号を付けると、サーバーだけ番号が進む
+    pub fn same_to_client(&self, o: &Stack) -> bool {
+        if self.count != o.count || self.id != o.id || self.meta != o.meta || !(self.block_rid == o.block_rid || self.block_rid == 0 || o.block_rid == 0) {
+            return false;
+        }
+        let empty = Compound::new();
+        nbt::same_compound_except(self.nbt.as_ref().unwrap_or(&empty), o.nbt.as_ref().unwrap_or(&empty), server_only_key)
+    }
+}
+
+/// クライアントへ送らない（サーバーだけが持つ）アイテムの NBT のキー。write_extra はこれを落として送る:
+/// karo_dp（アイテムの動的プロパティ）・BDS の品の DynamicProperties と合わせたときに残した元の値（item_dp.rs）・
+/// バンドルの中身と重さ（窓 125 で送る。bundle.rs）
+pub fn server_only_key(k: &str) -> bool {
+    k == "karo_dp" || k == super::item_dp::BDS_KEY || k == super::item_dp::SHADOW_KEY || k == super::bundle::CONTENT || k == super::bundle::WEIGHT
 }
 
 /// ItemInstance・Item の後ろにつく「付け足し」（NBT など）を読む。
@@ -62,7 +79,7 @@ pub fn write_extra(w: &mut Writer, nbt: &Option<Compound>, shield: bool) {
         // BDS の品の DynamicProperties（取り込んだまま移っていない物）と、合わせたときに残した元の値（item_dp.rs）も同じく送らない
         Compound(
             n.0.iter()
-                .filter(|(k, _)| k != "CanPlaceOn" && k != "CanDestroy" && k != "karo_dp" && k != super::item_dp::BDS_KEY && k != super::item_dp::SHADOW_KEY && k != super::bundle::CONTENT && k != super::bundle::WEIGHT)
+                .filter(|(k, _)| k != "CanPlaceOn" && k != "CanDestroy" && !server_only_key(k))
                 .cloned()
                 .collect(),
         )
@@ -495,6 +512,33 @@ impl Tables {
                     fix_solid(name, &states).unwrap_or(a)
                 },
             };
+            // シュルカーボックスは表（dragonfly）に当たりの箱が無く、投げた物・落ちた物がすり抜けていた（12/17 運営）。閉じた箱は丸ごと 1 マス
+            let mut p = p;
+            if p.boxes.is_empty() && name.ends_with("shulker_box") {
+                p.boxes = vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+            }
+            // 表（dragonfly）と BDS 1.26.70.3 の当たりが違う物（12/17。平らなワールドでブロックの真上と端から石を落とし、止まった高さを測った）
+            match name {
+                // 足場: 表は空。BDS は真ん中・端とも 1.0 で止まる（上の板。Java の足場の上に立つときの当たりと同じ形）
+                "minecraft:scaffolding" if p.boxes.is_empty() => p.boxes = vec![[0.0, 0.875, 0.0, 1.0, 1.0, 1.0]],
+                // 雪の層: 表は Java と同じ (height)×0.125（1 層目は空）。BDS は見た目どおり (height+1)×0.125（0 で 0.125・1 で 0.25・7 で 1.0）
+                "minecraft:snow_layer" => {
+                    if let Some(Value::Int(h)) = states.get("height") {
+                        p.boxes = vec![[0.0, 0.0, 0.0, 1.0, (*h + 1) as f32 * 0.125, 1.0]];
+                    }
+                }
+                // 空のコンポスターの底: 表は 0.1875（1 段目と同じ）。BDS は 0.125（1 段目 0.1875・満杯 0.9375 は表と同じ）
+                "minecraft:composter" if matches!(states.get("composter_fill_level"), Some(Value::Int(0))) => {
+                    for b in p.boxes.iter_mut() {
+                        if b[0] > 0.0 && b[4] > 0.18 && b[4] < 0.19 {
+                            b[4] = 0.125;
+                        }
+                    }
+                }
+                // 醸造台: 表は台（0.125）と棒（1.0）。BDS は真ん中の棒の 0.875 にだけ当たり、台の上（端から 0.2・0.1）は床まで落ちる
+                "minecraft:brewing_stand" => p.boxes = vec![[0.4375, 0.0, 0.4375, 0.5625, 0.875, 0.5625]],
+                _ => {}
+            }
             // 26.70 で増えた状態（dragonfly の表には無い）: どちらの値にも同じ性質を付ける
             match crate::data::added_state(name).filter(|k| states.get(k).is_none()) {
                 Some(k) => {

@@ -257,7 +257,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
         // 仕事場を探す（無職はどれでも、職業のある村人は同じ職業の物）
         let want = if variant == UNEMPLOYED { None } else { Some(variant) };
         let claimed = claimed.get_or_insert_with(|| m.list.values().filter_map(|y| y.job_site.map(|j| (y.dim, j))).collect());
-        let Some(_) = find_site(&m.newworld.spots, dim, pos, want, |p| claimed.contains(&(dim, p))) else { continue };
+        let Some(_) = reachable_site(m, shared, dim, pos, want, claimed) else { continue };
         // BDS 1.26.70.3: 仕事場を取るのは「近い村人」ではなく、仕事場を取れる村人のうち出来た順（rid の小さい方）が先
         // （ブロックを置く・壊すを繰り返しても毎回同じ村人。村人を並べ替えても出来た順のまま）。tools/use-cmp/jobsite-gen.py で比べた
         let mut cands: Vec<(u64, [f32; 3], i32)> = m
@@ -270,7 +270,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
         let mut win = None;
         for (crid, cpos, cvar) in cands {
             let cw = if cvar == UNEMPLOYED { None } else { Some(cvar) };
-            if let Some(f) = find_site(&m.newworld.spots, dim, cpos, cw, |p| claimed.contains(&(dim, p))) {
+            if let Some(f) = reachable_site(m, shared, dim, cpos, cw, claimed) {
                 win = Some((crid, f));
                 break;
             }
@@ -294,6 +294,30 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
             eprintln!("村人: {rid} が仕事場 {site:?} で職業 {v} に就いた");
         }
     }
+}
+
+/// 近い順の仕事場のうち、その村人が歩いてそばまで行ける最初のもの。壁・柵の向こうの仕事場は取らない
+/// （12/16 運営「仕事場を置き直すと毎回別の村人が就職する」。別の部屋の村人が 12 ブロック以内なら壁越しに取れていた）
+fn reachable_site(m: &mut Mobs, shared: &Shared, dim: i32, pos: [f32; 3], want: Option<i32>, claimed: &HashSet<(i32, [i32; 3])>) -> Option<([i32; 3], i32)> {
+    let mut v: Vec<([i32; 3], i32)> = m
+        .newworld
+        .spots
+        .near_f(dim, pos, SEARCH_R as f32 + 0.5, SEARCH_DY as f32 + 0.5, |k| matches!(k, super::spots::Kind::Job(v) if want.is_none_or(|w| w == v)))
+        .into_iter()
+        .filter(|(p, _)| !claimed.contains(&(dim, *p)))
+        .filter_map(|(p, k)| if let super::spots::Kind::Job(v) = k { Some((p, v)) } else { None })
+        .collect();
+    v.sort_by(|a, b| super::spots::dist2(a.0, pos).total_cmp(&super::spots::dist2(b.0, pos)));
+    let start = [pos[0].floor() as i32, (pos[1] + 0.01).floor() as i32, pos[2].floor() as i32];
+    for (p, k) in v.into_iter().take(4) {
+        let route = super::path::find(m.terrain_in(dim), shared, start, p, 2, true, 600);
+        let end = route.last().copied().unwrap_or(start);
+        let (dx, dy, dz) = ((end[0] - p[0]) as f32, (end[1] - p[1]) as f32, (end[2] - p[2]) as f32);
+        if dx * dx + dy * dy + dz * dz <= 5.0 {
+            return Some((p, k));
+        }
+    }
+    None
 }
 
 /// 近くの仕事場を探す（近い順。want があればその職業のものだけ）。spots.rs の一覧から。

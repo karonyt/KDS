@@ -477,6 +477,11 @@ pub fn choose(
         if !caps_ok(&r.population) {
             continue;
         }
+        // 水の動物（魚・イカ・イルカ）は水のマスでしか湧かせない。熱帯魚などの「地下」の条件（ラッシュ洞窟）が水のない地下のマスに当たって、
+        // 陸に魚が湧いていた（12/16 運営「熱帯魚が水じゃない場所にスポーンする」）
+        if !spot.water && r.population == "water_animal" {
+            continue;
+        }
         for c in &r.conds {
             let place_ok = if spot.water { c.water } else { (spot.surface && c.surface) || (!spot.surface && c.underground) };
             if !place_ok || c.weight == 0 {

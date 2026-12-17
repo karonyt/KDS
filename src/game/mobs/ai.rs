@@ -172,6 +172,12 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
         m.ai.goal = None;
         m.ai.path.clear();
     }
+    // 魚・イカ・イルカ: 水の中をうろうろ泳ぐ（前は泳ぐ処理が無く、水に入ると浮いたまま動かなかった。12/16 資源4）
+    if is_swimmer(d) && m.ai.target.is_none() {
+        swim_goal(m, c);
+        face(m);
+        return;
+    }
     // ジョッキー（jockey.rs）: 乗る相手へ向かう（find_mount は priority 1。人を狙うより先）
     if let Some((_, to, _)) = m.ai.jockey_to.filter(|_| m.mount.is_none()) {
         m.ai.look_at = Some(to);
@@ -410,6 +416,11 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                 // 食べ物を持った人に付いて行く
             } else if m.ai.follow.is_some() || m.leash.is_some() || m.knot.is_some() {
                 // 親・リードへ（life.rs が goal を決める）
+            } else if d.id == "minecraft:iron_golem" && m.ai.goal.is_some() && (m.ai.x.prey.is_some() || m.ai.x.owner.is_some()) {
+                // アイアンゴーレムが敵・怒っている人へ向かう（golem.rs が goal を置く）: 道を探して歩く。
+                // 前は道なしでまっすぐ向かい、壁や段にぶつかってその場で跳ね続け、近くのスライムにも着けなかった（12/16 運営）
+                let (to, sp) = m.ai.goal.unwrap();
+                go_to(m, c, to, sp);
             } else {
                 look_near(m, c);
                 idle_walk(m, c, 0.6);
@@ -757,7 +768,8 @@ pub(super) fn chase_and_hit(m: &mut Mob, c: &mut Ctx, p: &PlayerView) {
     // 丸ではなく四角（x と z を別々に比べる）。BDS 1.26.70.3 で鈍化 255 のモブを置いて測った（12/13）:
     // アイアンゴーレム（幅 1.4）は正面 1.80 で当たり 1.82 で当たらない・斜め 1.7/1.7（2.4）で当たる、ゾグリン（幅 1.4・高さ 1.4）も 1.80/1.85、
     // ウィザースケルトン（0.72）は 1.45/1.5、ゾンビ（0.6）は 1.35/1.42。12/13 までは丸く 幅/2 + 1.3 で、ゴーレムは 2.0 まで届いていた
-    let reach = d.width / 2.0 + 0.8 + 0.3;
+    // スライム・マグマキューブは area_attack（damage_range 0.15・BDS slime.json）: 体に触れたときだけ。0.8 も広げると離れた所から連続で殴っていた（12/16 運営）
+    let reach = if super::slime::is_slime(m) { d.width / 2.0 + 0.15 + 0.3 } else { d.width / 2.0 + 0.8 + 0.3 };
     let h = hdist2(m.pos, p.feet).sqrt();
     let vy = p.feet[1] - m.pos[1];
     if (p.feet[0] - m.pos[0]).abs() <= reach && (p.feet[2] - m.pos[2]).abs() <= reach && vy > -1.5 && vy < d.height.max(1.5) {
@@ -967,6 +979,10 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
     if m.ai.stun > 0 {
         return;
     }
+    // 魚・イカ・イルカは水の中では 3 次元で泳ぐ（swim_move。道は探さない）
+    if water && is_swimmer(d) {
+        return;
+    }
     let Some((goal, mult)) = m.ai.goal else { return };
     let reach = waypoint_reach(d.width);
     // クモ（Java の WallClimberNavigation）: 道が行き先まで届かなくても、道の終わりから行き先へまっすぐ向かい、壁は登る
@@ -1091,7 +1107,7 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
         if ty.abs() > 0.2 {
             m.vel[1] += ty.signum() * 0.01;
         }
-    } else if water && c.t.is_water(c.sh, [m.pos[0].floor() as i32, (m.pos[1] + 0.6).floor() as i32, m.pos[2].floor() as i32]) {
+    } else if water && floats(d) && c.t.is_water(c.sh, [m.pos[0].floor() as i32, (m.pos[1] + 0.6).floor() as i32, m.pos[2].floor() as i32]) {
         m.vel[1] = m.vel[1].max(0.04);
     }
     // 次の点が高く、すぐ近くなら跳ぶ（Java: 高さの差 > 段差 0.6・横の距離² < max(1, 幅)）
@@ -1100,4 +1116,70 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
         m.vel[1] = 0.42;
         m.ai.jump_cd = 10;
     }
+}
+
+/// 水の中で浮くか（BDS の定義 data/vanilla/1.26.66/bp/entities で behavior.float を持つ 49 種類。ゾンビ・スケルトン・ゾンビピグリン・
+/// アイアンゴーレムなどは持たないので沈んで底を歩く。12/16 運営「泳げない系のモブが沈んでいかない」）。行動パックの独自モブは今までどおり浮く
+pub(super) fn floats(d: &super::defs::MobDef) -> bool {
+    if d.custom.is_some() || d.vehicle.is_some() {
+        return true;
+    }
+    matches!(
+        d.id.strip_prefix("minecraft:").unwrap_or(&d.id),
+        "allay" | "armadillo" | "bat" | "bee" | "blaze" | "breeze" | "camel" | "camel_husk" | "cat" | "cave_spider" | "chicken" | "cow" | "creaking" | "creeper"
+            | "donkey" | "enderman" | "endermite" | "evocation_illager" | "evoker" | "fox" | "ghast" | "goat" | "happy_ghast" | "horse" | "llama" | "mooshroom" | "mule"
+            | "ocelot" | "panda" | "parrot" | "pig" | "pillager" | "polar_bear" | "rabbit" | "ravager" | "sheep" | "silverfish" | "sniffer" | "spider"
+            | "trader_llama" | "vex" | "villager" | "villager_v2" | "vindicator" | "wandering_trader" | "warden" | "witch" | "wither" | "wolf" | "zombie_horse"
+    )
+}
+
+/// 水の中を泳ぐだけの生き物（魚・イカ・イルカ）。ウーパールーパー・ガーディアン・オウムガイ・カメは別に動く
+pub(super) fn is_swimmer(d: &super::defs::MobDef) -> bool {
+    d.custom.is_none()
+        && !d.hostile
+        && (d.families.iter().any(|f| f == "fish") || matches!(d.id.as_str(), "minecraft:squid" | "minecraft:glow_squid" | "minecraft:dolphin" | "minecraft:tadpole"))
+}
+
+/// 泳ぐ先を決める: 水の中の近い所（横 8・縦 4）。着いたか 8 秒たてば選び直す。水の外にいる間は何もしない（魚は跳ねるだけ）
+fn swim_goal(m: &mut Mob, c: &mut Ctx) {
+    if !c.t.is_water(c.sh, [m.pos[0].floor() as i32, (m.pos[1] + 0.2).floor() as i32, m.pos[2].floor() as i32]) {
+        m.ai.goal = None;
+        return;
+    }
+    let reached = m.ai.goal.is_some_and(|(g, _)| dist2(g, m.pos) < 0.6 * 0.6);
+    if m.ai.goal.is_some() && !reached && (m.age + m.rid) % 160 != 0 {
+        return;
+    }
+    for _ in 0..10 {
+        let p = [m.pos[0].floor() as i32 + c.rng.range(-8, 8), m.pos[1].floor() as i32 + c.rng.range(-4, 4), m.pos[2].floor() as i32 + c.rng.range(-8, 8)];
+        // 行き先とその上が水（水面から出ない）
+        if c.t.is_water(c.sh, p) && c.t.is_water(c.sh, [p[0], p[1] + 1, p[2]]) {
+            m.ai.goal = Some(([p[0] as f32 + 0.5, p[1] as f32 + 0.3, p[2] as f32 + 0.5], 1.0));
+            return;
+        }
+    }
+    m.ai.goal = None;
+}
+
+/// 泳ぐ: 行き先へ速さを向け直す（水の中の物理は mod.rs）
+pub(super) fn swim_move(m: &mut Mob, sp: f32) {
+    let Some((g, _)) = m.ai.goal else {
+        return;
+    };
+    let (dx, dy, dz) = (g[0] - m.pos[0], g[1] - m.pos[1], g[2] - m.pos[2]);
+    let l = (dx * dx + dy * dy + dz * dz).sqrt();
+    if l < 0.3 {
+        return;
+    }
+    for (i, dv) in [dx, dy, dz].into_iter().enumerate() {
+        m.vel[i] += (dv / l * sp - m.vel[i]) * 0.2;
+    }
+    let ty = (-dx.atan2(dz)).to_degrees();
+    m.yaw = rotlerp(m.yaw, ty, 12.0);
+    m.head_yaw = m.yaw;
+}
+
+/// 魚などの泳ぐ速さ（1 tick）
+pub(super) fn fish_speed(d: &super::defs::MobDef) -> f32 {
+    (d.speed * 0.7).clamp(0.04, 0.16)
 }

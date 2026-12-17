@@ -479,11 +479,19 @@ fn main() -> std::io::Result<()> {
     }
     // BDS の「Server started.」。ここから標準入力のコマンドを受ける
     karo_server::console::started(matches!(net, Net::Direct(_)).then_some(port));
+    karo_server::console::log(karo_server::console::Level::Info, &format!("[karo] アイテム・ブロックの一覧のハッシュ {:016x}（入口につないだ本体どうしで同じなら、ロード画面なしで移れる）", shared.catalog));
     karo_server::console::start_stdin();
     // 「Player connected」を出した人（抜けたときに「Player disconnected」を出す）
     let mut announced: std::collections::HashSet<ConnId> = std::collections::HashSet::new();
     // ほかの karo への口（鯖移動で運んだ地図の絵を渡す。KARO_PEER_URL・KARO_PEER_TOKEN があるときだけ答える）
     let _ = karo_server::nethernet::http::PEER_MAP.set(karo_server::game::maps::peer_serve);
+    // 入口（KARO_GATE）につないだ本体は TCP の番号を持たないので、地図の絵を渡す口だけ別のポートで開く
+    if let Some(a) = std::env::var("KARO_PEER_BIND").ok().and_then(|v| v.trim().parse::<std::net::SocketAddr>().ok()) {
+        match karo_server::nethernet::http::serve_peer_only(a) {
+            Ok(()) => eprintln!("karo-server: ほかの karo への口を {a} で開いた"),
+            Err(e) => eprintln!("karo-server: ほかの karo への口 {a} を開けない: {e}"),
+        }
+    }
     let handoff_ents = root.join("handoff-entities.nbt");
 
     let mut sessions: HashMap<ConnId, Session> = HashMap::new();
@@ -570,6 +578,16 @@ fn main() -> std::io::Result<()> {
                     j.before_exec(&mut sessions, &shared);
                 }
                 encoder.finish(&mut net);
+                // 入れ替えの前に、入っている人へ知らせる（数秒、動きが止まる・入れ替えのあとは自動でつながる）
+                for (&id, s) in sessions.iter_mut() {
+                    if s.state == State::InGame {
+                        s.queue(karo_server::proto::packets::text_raw("§e[サーバー] 更新のため、数秒だけ動きが止まります。切断はされません。"));
+                        if let Some(b) = s.take_batch() {
+                            net.send(id, &b);
+                        }
+                    }
+                }
+                net.flush();
                 // 止めるときと同じく、モブ（絵画・防具立て・村人など）と予約の tick もチャンクへ書く。
                 // 書いていなかったので、入れ替えのたびに読み込み中のチャンクのモブ・絵画が消えていた（12/7 実機）
                 for (d, t) in tickers.iter_mut().enumerate().filter(|(d, _)| karo_server::game::dim::slot_used(*d)) {
@@ -943,17 +961,20 @@ fn main() -> std::io::Result<()> {
                 }
             }
             for slot in std::mem::take(&mut s.pending_slots) {
-                use karo_server::game::inventory::{inventory_slot, window};
+                use karo_server::game::inventory::{inventory_content, inventory_slot, window};
                 use karo_server::game::session::{PENDING_ARMOR, PENDING_OFFHAND};
                 if slot < 36 {
                     outbox.push(id, inventory_slot(0, slot as u32, &s.inv.main[slot], &shared.tables));
                 } else if slot == PENDING_OFFHAND {
-                    outbox.push(id, inventory_slot(window::OFFHAND, 0, &s.inv.offhand[0], &shared.tables));
+                    // 左手は InventoryContent(119)（クライアントは左手の InventorySlot を無視する。BDS と同じ送り方）
+                    outbox.push(id, inventory_content(window::OFFHAND, &s.inv.offhand, &shared.tables));
                 } else if (PENDING_ARMOR..PENDING_ARMOR + 4).contains(&slot) {
                     let n = slot - PENDING_ARMOR;
                     outbox.push(id, inventory_slot(window::ARMOUR, n as u32, &s.inv.armor[n], &shared.tables));
                 }
             }
+            // この tick に替えた枠の覚えを忘れる（送り直しはここまでで済んだ。inventory.rs の set）
+            s.inv.end_tick();
             // バンドル: 番号を付ける・中身を送る（game/bundle.rs）
             let win = s.container.as_ref().map(|c| c.window as u32);
             for p in s.inv.bundle_sync(&shared.tables, win) {
@@ -1072,6 +1093,7 @@ fn main() -> std::io::Result<()> {
             }
             if tick % 200 == 0 {
                 karo_server::game::stall::retain(|id| sessions.contains_key(&id));
+                karo_server::game::stall::retain_sent(|rid| sessions.values().any(|s| s.runtime_id == rid));
             }
         }
         let end = Instant::now();

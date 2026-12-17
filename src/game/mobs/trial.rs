@@ -99,6 +99,21 @@ fn near(t: &mut super::physics::Terrain, sh: &Shared, sessions: &HashMap<ConnId,
         .collect()
 }
 
+/// 近くの人の不吉な予感を試練の予感（段×15 分）に変える。試練の予感の人が 1 人でもいれば true
+fn omen(sessions: &mut HashMap<ConnId, Session>, ps: &[ConnId]) -> bool {
+    let mut any = false;
+    for id in ps {
+        let Some(pl) = sessions.get_mut(id) else { continue };
+        if let Some(e) = pl.body.effects.list.iter().find(|e| e.id == fx::BAD_OMEN).cloned() {
+            pl.body.effects.remove(fx::BAD_OMEN);
+            pl.queue(fx::mob_effect_remove(pl.runtime_id, fx::BAD_OMEN, 0));
+            pl.add_effect(fx::TRIAL_OMEN, 0, 18000 * (e.amplifier + 1), true);
+        }
+        any |= pl.body.effects.has(fx::TRIAL_OMEN);
+    }
+    any
+}
+
 /// 保管庫の近くの人（4 以内。視線は見ない）
 fn near_vault(sessions: &HashMap<ConnId, Session>, d: i32, c: [f32; 3], r: f32) -> Vec<ConnId> {
     sessions
@@ -209,19 +224,13 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
                 if !ps.is_empty() {
                     s.mob = w.block_entity(p, &shared.blocks, shared.fallback_block).and_then(|be| mob_in(&nbt::Value::Compound(be)));
                 }
+                // 不吉な予感 → 試練の予感（段×15 分）。試練の予感の人がいれば不吉。
+                // 前はモブの決まったスポナーが待っている間しか変えず、片付けたあと（クールダウン中）の部屋や
+                // 戦っている最中に瓶を飲んでも試練の予感が付かなかった（12/17 運営）。待ち・戦闘中のどちらでも変える（Java の findPlayersInRange と同じ）
+                if omen(sessions, &ps) {
+                    s.ominous = true;
+                }
                 if !ps.is_empty() && s.mob.is_some() {
-                    // 不吉な予感 → 試練の予感（段×15 分）。試練の予感の人がいれば不吉
-                    for id in &ps {
-                        let Some(pl) = sessions.get_mut(id) else { continue };
-                        if let Some(e) = pl.body.effects.list.iter().find(|e| e.id == fx::BAD_OMEN).cloned() {
-                            pl.body.effects.remove(fx::BAD_OMEN);
-                            pl.queue(fx::mob_effect_remove(pl.runtime_id, fx::BAD_OMEN, 0));
-                            pl.add_effect(fx::TRIAL_OMEN, 0, 18000 * (e.amplifier + 1), true);
-                        }
-                        if pl.body.effects.has(fx::TRIAL_OMEN) {
-                            s.ominous = true;
-                        }
-                    }
                     let n = ps.len() as u32;
                     s.players = ps;
                     let cf = config(if s.ominous { &s.cfg.1 } else { &s.cfg.0 });
@@ -236,10 +245,26 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
             }
             2 => {
                 // 来た人を足す
-                for id in near(m.terrain_in(d), shared, sessions, d, p, 14.0) {
-                    if !s.players.contains(&id) {
-                        s.players.push(id);
+                let ps = near(m.terrain_in(d), shared, sessions, d, p, 14.0);
+                for id in &ps {
+                    if !s.players.contains(id) {
+                        s.players.push(*id);
                         s.total = (cf.0 + cf.2 * (s.players.len() - 1) as f32).floor() as u32;
+                    }
+                }
+                // 戦闘中に不吉な予感・試練の予感の人が来たら、その場で不吉に切り替えてやり直す（Java の applyOminous →
+                // resetAfterBecomingOminous: 出ているモブを消し、出した数を 0 に戻す）
+                if omen(sessions, &ps) && !s.ominous {
+                    s.ominous = true;
+                    for r in std::mem::take(&mut s.spawned) {
+                        m.remove(shared, r, out);
+                    }
+                    let cf = config(&s.cfg.1);
+                    s.done = 0;
+                    s.total = (cf.0 + cf.2 * (s.players.len().max(1) - 1) as f32).floor() as u32;
+                    s.next = now + 40;
+                    if dbg() {
+                        eprintln!("トライアルスポナー: {:?} が戦闘中に不吉になった（出していたモブを消してやり直し）", p);
                     }
                 }
                 s.spawned.retain(|r| m.list.get(r).is_some_and(|x| x.dead.is_none()));
@@ -332,6 +357,17 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
             5 if now >= s.until => {
                 s.phase = 1;
                 s.ominous = false;
+            }
+            5 => {
+                // クールダウン中でも、試練の予感の人が来たら不吉になって待ちへ戻る（Java 1.21: 片付けた試練の間を不吉でやり直せる）
+                if !s.ominous {
+                    let ps = near(m.terrain_in(d), shared, sessions, d, p, 14.0);
+                    if omen(sessions, &ps) {
+                        s.ominous = true;
+                        s.phase = 1;
+                        s.players.clear();
+                    }
+                }
             }
             _ => {}
         }

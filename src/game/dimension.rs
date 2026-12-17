@@ -260,7 +260,9 @@ pub fn build_portal(sessions: &HashMap<ConnId, Session>, shared: &Shared, d: i32
                 if !ok {
                     continue;
                 }
-                let score = (y - t[1]).abs() * 4 + (x0 - t[0]).abs() + (z - t[2]).abs();
+                // 目標にいちばん近い所（距離の 2 乗。Java・Bedrock と同じ）。前は高さのずれを 4 倍にして横 10 ブロックまで離しており、
+                // ネザー側のゲートが目標から横に離れて建ち、帰りの ×8 で元と別のゲートが「いちばん近い」になった（12/16 運営「行きと帰りで違うゲートが出る」）
+                let score = (y - t[1]).pow(2) + (x0 + 1 - t[0]).pow(2) + (z - t[2]).pow(2);
                 if spot.is_none_or(|s| score < s.0) {
                     spot = Some((score, [x0, y, z]));
                 }

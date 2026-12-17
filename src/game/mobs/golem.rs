@@ -91,6 +91,16 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             }
             continue;
         }
+        // 怒りが終わった（時間切れ・相手が離れた）: 狙いを捨てる。前は goal が残ったまま、歩き回りもせずその場に居続けた（12/16 運営）
+        {
+            let x = m.list.get_mut(&g).unwrap();
+            if x.ai.x.owner.is_some() {
+                x.ai.x.owner = None;
+                x.ai.goal = None;
+                x.ai.path.clear();
+            }
+        }
+        let x = m.list.get(&g).unwrap();
         // 2. 敵のモブ
         let prey = x.ai.x.prey.and_then(|r| m.list.get(&r)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && d2(t.pos, pos) <= (RANGE * 1.5).powi(2)).map(|t| (t.rid, t.pos, t.def().width));
         let prey = prey.or_else(|| {

@@ -210,7 +210,7 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
     }
     // 人がモブを押す（人は押さない: クライアントが自分で避ける）
     for s in sessions.values() {
-        if s.state != State::InGame || s.dead || s.game_mode == 3 || s.body.riding.is_some() {
+        if s.state != State::InGame || s.dead || matches!(s.game_mode, 3 | 4 | 6) || s.body.riding.is_some() {
             continue;
         }
         let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];

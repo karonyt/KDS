@@ -28,12 +28,99 @@
 
 use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
+
+/// 入口と本体をつなぐ口。パス（Unix ソケット・同じ機）か、`tcp:IP:ポート`（ほかの機の本体。12/16）
+#[cfg(unix)]
+pub enum Stream {
+    Unix(UnixStream),
+    Tcp(std::net::TcpStream),
+}
+#[cfg(unix)]
+impl Stream {
+    pub fn connect(spec: &str) -> io::Result<Self> {
+        match spec.strip_prefix("tcp:") {
+            Some(a) => {
+                let s = std::net::TcpStream::connect(a)?;
+                let _ = s.set_nodelay(true);
+                Ok(Stream::Tcp(s))
+            }
+            None => Ok(Stream::Unix(UnixStream::connect(spec)?)),
+        }
+    }
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(match self {
+            Stream::Unix(s) => Stream::Unix(s.try_clone()?),
+            Stream::Tcp(s) => Stream::Tcp(s.try_clone()?),
+        })
+    }
+}
+#[cfg(unix)]
+impl Read for Stream {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Unix(s) => s.read(b),
+            Stream::Tcp(s) => s.read(b),
+        }
+    }
+}
+#[cfg(unix)]
+impl Write for Stream {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            Stream::Unix(s) => s.write(b),
+            Stream::Tcp(s) => s.write(b),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Stream::Unix(s) => s.flush(),
+            Stream::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+/// 入口が本体を待つ口（Unix ソケットか TCP）
+#[cfg(unix)]
+pub enum Listener {
+    Unix(UnixListener),
+    Tcp(std::net::TcpListener),
+}
+#[cfg(unix)]
+impl Listener {
+    /// `tcp:IP:ポート` か Unix ソケットのパスで待つ
+    pub fn bind(spec: &str) -> io::Result<Self> {
+        match spec.strip_prefix("tcp:") {
+            Some(a) => Ok(Listener::Tcp(std::net::TcpListener::bind(a)?)),
+            None => {
+                let _ = std::fs::remove_file(spec);
+                Ok(Listener::Unix(UnixListener::bind(spec)?))
+            }
+        }
+    }
+    pub fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        match self {
+            Listener::Unix(l) => l.set_nonblocking(on),
+            Listener::Tcp(l) => l.set_nonblocking(on),
+        }
+    }
+    pub fn accept(&self) -> io::Result<Stream> {
+        match self {
+            Listener::Unix(l) => l.accept().map(|(s, _)| Stream::Unix(s)),
+            Listener::Tcp(l) => l.accept().map(|(s, _)| {
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_nodelay(true);
+                Stream::Tcp(s)
+            }),
+        }
+    }
+}
+
 /// Windows 版は入口（karo-gate）を持たない。つなごうとするとエラーになる
 #[cfg(not(unix))]
-pub struct UnixStream;
+pub struct Stream;
 #[cfg(not(unix))]
-impl UnixStream {
+impl Stream {
     fn connect(_: &str) -> io::Result<Self> {
         Err(io::Error::other("Windows では入口（karo-gate）は使えない"))
     }
@@ -42,13 +129,13 @@ impl UnixStream {
     }
 }
 #[cfg(not(unix))]
-impl Read for UnixStream {
+impl Read for Stream {
     fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
         Ok(0)
     }
 }
 #[cfg(not(unix))]
-impl Write for UnixStream {
+impl Write for Stream {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         Ok(b.len())
     }
@@ -145,13 +232,13 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<(u8, u64, Vec<u8>)> {
 
 /// 本体の側: 入口につないで、届いた枠を別スレッドで読む。
 pub struct GateClient {
-    w: io::BufWriter<UnixStream>,
+    w: io::BufWriter<Stream>,
     pub rx: mpsc::Receiver<(u8, u64, Vec<u8>)>,
 }
 
 impl GateClient {
     pub fn connect(path: &str) -> io::Result<Self> {
-        let s = UnixStream::connect(path)?;
+        let s = Stream::connect(path)?;
         let mut r = s.try_clone()?;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || loop {

@@ -84,7 +84,6 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
         return;
     }
     let t = tables();
-    let nether_brick = shared.blocks.default_of("minecraft:nether_brick").map(|b| b.network_hash);
     for p in players {
         let (pcx, pcz) = ((p.feet[0].floor() as i32) >> 4, (p.feet[2].floor() as i32) >> 4);
         // 9×9 チャンクの中の数（ネザーのモブだけ）
@@ -147,8 +146,9 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
             m.spawn_why[3] += 1;
             continue;
         }
-        let below = terrain.block(shared, [x, y - 1, z]);
-        let fortress = floor == Floor::Solid && Some(below) == nether_brick;
+        // 要塞の範囲（12/16）: 前は「足元がネザーレンガ」で、人が置いたレンガでも湧き、KDS に移る前の要塞のトラップ（足元が別のブロック）では湧かなかった。
+        // BDS と同じく、要塞の範囲の中の立てる所で湧く。範囲は 移る前のワールドの要塞（fortress-areas.txt）と、KDS の地形生成が作った要塞の部品の箱
+        let fortress = floor == Floor::Solid && in_fortress(shared, x, y, z);
         let tall4 = (2..4).all(|dy| terrain.passable(shared, [x, y + dy, z]));
         // バイオーム: チャンクの Data3D（本当のバイオーム）、無ければ区画の割り当て
         let real = shared.world().and_then(|w| m.light[1].biome(shared, w, [x, y, z])).and_then(|id| spawn::tags_of(id).map(|t| (id, t)));
@@ -426,4 +426,47 @@ pub fn monument_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all
             eprintln!("モブ: 海底神殿にガーディアンを {n} 体 湧かせた {:?}", [x, y, z]);
         }
     }
+}
+
+/// KDS に移る前のワールドの要塞の範囲（<ワールド>/fortress-areas.txt。karonsub2 で移る前の LevelDB の
+/// ネザーレンガ・柵・階段の塊から作った。「A cx cz 下y 上y」= 要塞のあるチャンクと高さ、「C cx cz」= 移る前からあるネザーのチャンク）
+struct OldFortress {
+    areas: HashMap<(i32, i32), (i32, i32)>,
+    old: std::collections::HashSet<(i32, i32)>,
+}
+
+static OLD_FORTRESS: std::sync::OnceLock<Option<OldFortress>> = std::sync::OnceLock::new();
+
+fn load_old_fortress(shared: &Shared) -> Option<OldFortress> {
+    let path = shared.players_dir.parent()?.join("fortress-areas.txt");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut o = OldFortress { areas: HashMap::new(), old: Default::default() };
+    for l in text.lines() {
+        let v: Vec<&str> = l.split_whitespace().collect();
+        let n = |i: usize| v.get(i).and_then(|x| x.parse::<i32>().ok());
+        match (v.first().copied(), n(1), n(2)) {
+            (Some("A"), Some(x), Some(z)) => {
+                if let (Some(a), Some(b)) = (n(3), n(4)) {
+                    o.areas.insert((x, z), (a, b));
+                }
+            }
+            (Some("C"), Some(x), Some(z)) => {
+                o.old.insert((x, z));
+            }
+            _ => {}
+        }
+    }
+    crate::console::log(crate::console::Level::Info, &format!("[karo] ネザー要塞: 移る前の要塞 {} チャンク・移る前のネザー {} チャンク（{}）", o.areas.len(), o.old.len(), path.display()));
+    Some(o)
+}
+
+/// 要塞の湧きの範囲か。移る前からあるチャンクは移る前の要塞の範囲、KDS が作ったチャンクは地形生成の要塞の部品
+fn in_fortress(shared: &Shared, x: i32, y: i32, z: i32) -> bool {
+    let c = (x >> 4, z >> 4);
+    if let Some(o) = OLD_FORTRESS.get_or_init(|| load_old_fortress(shared)) {
+        if o.old.contains(&c) {
+            return o.areas.get(&c).is_some_and(|&(a, b)| y >= a && y <= b);
+        }
+    }
+    crate::worldgen::server::fortress_piece_at(x, y, z)
 }

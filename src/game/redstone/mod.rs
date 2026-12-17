@@ -809,6 +809,16 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
             }
             // 横（と下）へ頭に押された物は刺さったまま（BDS 1.26.70.3: 床のトライデント・矢は頭の先へ滑るだけで、頭が縮むときに刺さり直す音）。
             // 上へ押された物・動くブロックに押された物（刺さっていたブロックごと動いた）は外れて落ちる
+            // 横へ押されている間は、押される向きへ先を向けて水平に寝る（BDS: ピストンで押し続けたトライデントはこの向き。12/16 運営の画像。
+            // 縦に立ったり、投げたときの向きのまま 4 方向どれでも同じ向きだったりしない）。上下は今までどおり
+            if ax != 1 {
+                let (dx, dz) = if ax == 0 { (sg, 0.0f32) } else { (0.0f32, sg) };
+                // 向きは 1 tick に差の 2 割ずつ寄っていく（Java の飛び道具の lerpRotation と同じ。BDS でも「ちょっとずつ変わる」。12/16 運営）
+                let to = dx.atan2(dz).to_degrees();
+                let [p0, y0] = a.ex.rot.unwrap_or([0.0, to]);
+                let dy = (to - y0 + 540.0).rem_euclid(360.0) - 180.0;
+                a.ex.rot = Some([p0 + (0.0 - p0) * 0.2, y0 + dy * 0.2]);
+            }
             super::mobs::arrows::pushed(a, out, by_head && !(ax == 1 && sg > 0.0));
         }
     }

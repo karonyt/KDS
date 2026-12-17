@@ -1720,8 +1720,13 @@ impl Engine {
         }
         for (at, list) in &self.tasks {
             for task in list {
-                if let Task::Tnt(p) = task {
-                    s += &format!("tnt {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now));
+                match task {
+                    Task::Tnt(p) => s += &format!("tnt {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
+                    // オブザーバーの光る予約・戻す予約。保存しないと、光った状態で保存されたオブザーバーが戻らず、
+                    // 入れ替え・再起動のあと反応しなくなる（12/16 運営）
+                    Task::ObsOn(p) => s += &format!("obson {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
+                    Task::ObsOff(p) => s += &format!("obsoff {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
+                    _ => {}
                 }
             }
         }
@@ -1753,6 +1758,11 @@ impl Engine {
                     self.comp_out.insert(p, v.min(15) as u8);
                 }
                 "tnt" => self.task(now + v, Task::Tnt(p)),
+                "obson" => {
+                    self.obs_pending.insert(p);
+                    self.task(now + v, Task::ObsOn(p));
+                }
+                "obsoff" => self.task(now + v, Task::ObsOff(p)),
                 "day" => {
                     self.daylight.insert(p);
                 }

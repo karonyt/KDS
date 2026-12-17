@@ -16,7 +16,7 @@
 //! クライアントに残っている前のワールドの物は、送ったパケットを見て覚えておき（track）、移る前に消す:
 //! エンティティ（AddPlayer 12・AddActor 13・AddItemActor 15・AddPainting 22 ↔ RemoveActor 14）・ボスバー（BossEvent 74）。
 //! プレイヤー一覧・スコアボードの表示・自分の効果・タイトル・音・霧・HUD・入力ロック・カメラは depart が戻す。
-//! チャンクは行き先が全部送り直すので上書きされる。
+//! チャンクは、移る前に遠くを中心にした範囲を送って（depart）クライアントに捨てさせ、行き先が送り直す。
 
 use super::players::Outbox;
 use super::session::{Session, Shared, State};
@@ -238,8 +238,11 @@ pub fn route(shared: &Shared, host: &str, port: u16) -> Option<(String, bool)> {
     }
     // server.properties の gate-transfer-map は、起動のときに環境変数へ入る（config.rs の ENV_KEYS）
     let _ = shared;
-    let map = std::env::var("KARO_GATE_TRANSFER_MAP").ok()?;
-    route_in(&map, host, port).map(|n| (n, false))
+    // 作業フォルダの gate-transfer-map（1 行に ホスト:ポート=名前,… を何行でも）があれば、それも見る。毎回読むので、書き換えれば再起動なしで効く
+    // （環境変数の KARO_GATE_TRANSFER_MAP は起動のときに決まる。12/16 アドオンの Earth の宛先 19133 を入れ忘れて、Earth への移動がロードありになった）
+    let file = std::fs::read_to_string("gate-transfer-map").unwrap_or_default().replace('\n', ",");
+    let env = std::env::var("KARO_GATE_TRANSFER_MAP").unwrap_or_default();
+    route_in(&format!("{env},{file}"), host, port).map(|n| (n, false))
 }
 
 fn route_in(map: &str, host: &str, port: u16) -> Option<String> {
@@ -329,7 +332,8 @@ pub fn depart(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     }
     for b in seen.bosses {
         s.queue(pk::packet(74, |w| {
-            w.vari64(b).u8(2);
+            // ほかの「消す」と同じく全部の項目を書く（短い形はクライアントが読めず「Block」で切れるおそれ）
+            w.vari64(b).u8(2).string("").string("").f32(0.0).u8(0).u8(0);
         }));
     }
     for a in seen.actors {
@@ -338,6 +342,11 @@ pub fn depart(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
         }
     }
     s.queue(pk::player_list_remove(&uuids));
+    // 前のワールドのチャンクをクライアントから外す: 遠くを中心にした小さな範囲を送ると、クライアントは範囲の外のチャンクをすべて捨てる。
+    // ChangeDimension を送らないので、行き先が送らないチャンク（まだ作っていない所・空の所）に前のワールドの地形が残っていた（12/16 運営の指摘）。
+    // 行き先は入ったときに今の位置の範囲を送り直す
+    let far = [s.position[0].floor() as i32 + 2_000_000, s.position[1].floor() as i32, s.position[2].floor() as i32];
+    s.queue(pk::network_chunk_publisher_update(far, 16));
     {
         let sb = shared.ws.scoreboard.lock().unwrap();
         let mut done: Vec<&str> = vec![];

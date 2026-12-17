@@ -7,7 +7,7 @@
 //! - パワードレール（golden_rail）: 電気が来ていれば 0.06 ずつ速く、止まっていれば壁と反対へ 0.02 押し出す。来ていなければ半分にして止める。
 //! - ディテクターレール: 上にトロッコがいる間 rail_data_bit = 信号 15（redstone の感圧板と同じ仕組み。トロッコだけを数える）。
 //! - アクティベーターレール（電気あり）: 乗っている人を降ろす・ホッパー付きを止める（電気なしで戻す）・TNT 付きに火をつける（80 tick）。
-//! - レールが途切れたら外れて、ふつうの体の動き（重さ・地面の摩擦）。行き止まりが壁なら止まる。
+//! - レールが途切れたら外れて、ふつうの体の動き（重さ・地面の摩擦）。まっすぐの行き止まりが不透明な壁なら跳ね返り、透明なら止まる。
 //! - ぶつかる: トロッコどうしは速さを入れ替える。速いトロッコはモブを押しのける。人が歩いて当たると押される。
 //!
 //! 付きのトロッコ:
@@ -113,6 +113,12 @@ fn solid(t: &mut Terrain, sh: &Shared, p: [i32; 3]) -> bool {
     rail_of(sh, h).is_none() && !t.boxes(sh, p).is_empty()
 }
 
+/// 光を通さない固いブロックか（跳ね返る壁。ガラスなど透明な物は止まるだけ）。diffuse が無い・15 なら不透明（blocks/place.rs の opaque と同じ）
+fn opaque(t: &mut Terrain, sh: &Shared, p: [i32; 3]) -> bool {
+    let h = t.block(sh, p);
+    solid(t, sh, p) && sh.tables.blocks.get(&h).map(|b| b.diffuse.unwrap_or(15) == 15).unwrap_or(true)
+}
+
 /// 動きの結果
 struct Moved {
     pos: [f32; 3],
@@ -199,6 +205,21 @@ fn rail_move(t: &mut Terrain, sh: &Shared, pos: [f32; 3], vel: [f32; 2], push: [
         let wall = [nb[0], (np[1] + 0.0625).floor() as i32, nb[1]];
         if solid(t, sh, wall) {
             let yaw = rail_yaw(dx, dz);
+            // 坂（上り・下り）とカーブの先が壁なら、そのまま壁の中へ入る（minecraft.wiki「Minecart」: 上り・下り・カーブで前にブロックが
+            // 置かれていると、トロッコはそのブロックを抜ける。統合版の「トロッコをブロックに埋める」はこれ）。まっすぐ平らなレールの端だけ止まる。
+            // 前は全部止めて押し戻していた（12/17 運営「斜めのレールで体で押し込むと弾かれて埋められない」）。
+            // 高さはレールの端の高さ（上りなら +1.5）のまま。そのあとはレールの外の体の動き（重なっているブロックには当たらない）で埋まる
+            if shape >= 2 {
+                let f = if riding { 0.997 } else { 0.96 };
+                return Moved { pos: [np[0], rail_y(b, shape, np[0], np[2]), np[2]], vel: [v[0] * f, v[1] * f], on_rail: false, yaw };
+            }
+            // まっすぐ平らなレールの端: 不透明で固いブロックなら跳ね返る（向きを逆に）・透明なブロックなら止まる
+            // （minecraft.wiki「Minecart」Collision: "A minecart that reaches the end of a rail up against an opaque solid block bounces back,
+            // but if the block is transparent then it stops."。12/17 運営）。跳ね返りの速さは書いていないので、ふつうの摩擦だけ掛ける（Claude の判断）
+            if opaque(t, sh, wall) {
+                let f = if riding { 0.997 } else { 0.96 };
+                return Moved { pos: [p[0], old_y, p[2]], vel: [-v[0] * f, -v[1] * f], on_rail: true, yaw };
+            }
             return Moved { pos: [p[0], old_y, p[2]], vel: [0.0; 2], on_rail: true, yaw };
         }
     }

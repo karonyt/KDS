@@ -1844,8 +1844,12 @@ pub fn world_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: 
             for p in &near {
                 if !st.boss_seen.contains(p) {
                     out.push(*p, boss_event(rid, 0, &title, hp));
-                } else if (st.boss_hp - hp).abs() > 0.001 {
+                } else if (st.boss_hp - hp).abs() > 0.001 || age % 20 == 0 {
+                    // 割合が変わったときと 1 秒ごとに、0（出す）を今の割合で送り直す（BDS と同じ）。ボスの姿より先に届くとバーが出ないため。
+                    // 4（割合だけ）の短い形は使わない: 1.26.70 は全部の項目を読むので「Block」で切れる
                     out.push(*p, boss_event(rid, 0, &title, hp));
+                    // 出ているバーの割合は 0 の送り直しでは変わらない。4 は全部の項目を書いた形で送る
+                    out.push(*p, boss_event(rid, 4, &title, hp));
                 }
             }
             for p in st.boss_seen.iter().filter(|p| !near.contains(p)) {

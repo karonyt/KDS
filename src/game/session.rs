@@ -103,6 +103,9 @@ pub enum Event {
     DimChanged(i32),
     /// 何もない所へ使う（スクリプトが itemUse を見ているときだけ。players.rs で before を通してから survival::click_air）
     UseAir,
+    /// legacy の取引（LegacyRequestID, 変えたと言ってきた枠）を処理し終えた印。この取引が積んだ出来事（UseAir など）の
+    /// あとに積み、players.rs が順番どおりに来たところで、枠の今の番号を覚える（inventory.rs の note_legacy）
+    LegacySlots(i32, Vec<(u8, u8)>),
     /// 乗っている間に何もない所へ使った（スクリプトが itemUse を見ていないとき。釣り竿のブースト: mobs/ride.rs）
     RideBoost,
     /// エンダーアイを投げる（mobs/eye.rs）
@@ -207,6 +210,7 @@ impl Shared {
         let ws = super::world_state::WorldState::new(config.max_players);
         let body = super::survival::BodyShared::new(&blocks, &tables, config.difficulty);
         let catalog = Self::catalog_of(&item_registry, &blocks, block_entries.len());
+        eprintln!("karo-server: アイテム・ブロックの一覧のハッシュ {catalog:016x}（入口につないだ本体どうしで同じなら、ロード画面なしで移れる）");
         Self { verifier, blocks, item_registry, creative_content, block_entries, air, flat, worlds: vec![], fallback_block, spawn: [0.5, -60.0 + 1.62, 0.5], level_name: config.server_name.clone(), level_spawn: None, config, online: AtomicUsize::new(0), time: std::sync::atomic::AtomicI64::new(6000), tables, players_dir: std::path::PathBuf::from("players"), next_eid: std::sync::atomic::AtomicU64::new(1), body, bws: Default::default(), ws, catalog, packs: Default::default() }
     }
 
@@ -448,6 +452,10 @@ pub struct Session {
     pub login_raw: Vec<u8>,
     /// 前の本体から引き継いだ（入ったメッセージを出さない）
     pub resumed: bool,
+    /// InventoryMismatch への送り直しを次にしてよい tick（続けて来ても 1 秒に 1 回まで）
+    pub mismatch_sync_at: u64,
+    /// 入れ替えで引き継いだ人の、スクリプトへの「入った」をまだ渡していない（起動直後はアドオンのデータの読み込み中。players.rs）
+    pub late_join: bool,
     /// 別の本体（別のワールド）から移ってきた（入口のロードなし移動: moving.rs）
     pub moved_in: bool,
     /// 「入った」をほかの人へ配った（Joined を処理した）
@@ -583,6 +591,8 @@ impl Session {
             body: Default::default(),
             login_raw: vec![],
             resumed: false,
+            mismatch_sync_at: 0,
+            late_join: false,
             moved_in: false,
             announced: false,
             input_locks: 0,
@@ -622,6 +632,9 @@ impl Session {
             if let Some(b) = crate::plugins::rewrite_out(self, &self.out) {
                 self.out = b;
             }
+        }
+        if self.state == State::InGame {
+            super::stall::sent_batch(self.runtime_id, &self.out);
         }
         let b = self.codec.encode_body(&self.out);
         self.out.clear();
@@ -936,7 +949,8 @@ impl Session {
                     }
                 }
                 let h = if self.dim_changing.is_some() { pk::AuthInputHead { position: self.position, ..h } } else { h };
-                let rest = pk::read_auth_input_block_actions(r);
+                let mut legacy = pk::Legacy::default();
+                let rest = pk::read_auth_input_block_actions(r, &mut legacy);
                 let client_sent = h.position;
                 // チート対策: 送られた位置を確かめる（戻したらサーバーの位置。src/game/anticheat/movement.rs）
                 let (flags0, ctick0) = rest.as_ref().map(|x| (x.2, x.3)).unwrap_or((0, self.client_tick));
@@ -982,10 +996,17 @@ impl Session {
                     crate::script::events::input_mode(self, x.5);
                     self.input_mode = x.5;
                 }
-                let rest = rest.map(|(a, u, f, t, _, _)| (a, u, f, t));
+                let mut rest = rest.map(|(a, u, f, t, _, _)| (a, u, f, t));
                 if has_req {
                     match super::inventory::read_requests_n(r, 1) {
-                        Ok(reqs) => self.run_requests(&reqs, shared),
+                        Ok(reqs) => {
+                            self.run_requests(&reqs, shared);
+                            // 続くブロックの操作も読む（捨てると壊したと予測 26 が届かず、ブロックが残る）
+                            let extra = pk::read_trailing_block_actions(r);
+                            if let Ok(x) = rest.as_mut() {
+                                x.0 = extra;
+                            }
+                        }
                         Err(e) => eprintln!("持ち物: {} の PlayerAuthInput の ItemStackRequest が読めない: {e:?}", self.identity.display_name),
                     }
                 }
@@ -1061,6 +1082,17 @@ impl Session {
                             crate::script::kevents::dig(self, shared, a.pos, a.face, a.action);
                         }
                     }
+                    // 壊す操作の位置を覚える（あとで実際のブロックを送り直す）
+                    {
+                        let t = self.tick;
+                        for a in actions.iter().filter(|a| matches!(a.action, 0 | 13 | 26 | 27)) {
+                            if let Some(e) = self.body.touched.iter_mut().find(|e| e.0 == a.pos) {
+                                e.1 = t;
+                            } else if self.body.touched.len() < 64 {
+                                self.body.touched.push((a.pos, t));
+                            }
+                        }
+                    }
                     for a in actions {
                         super::anticheat::blocks::blog(self, "操作", a.pos, format_args!("action={} face={}", a.action, a.face));
                         // 0 = 叩いた: 額縁なら中の物を落とす（src/game/blocks の frame_punch）
@@ -1079,10 +1111,20 @@ impl Session {
                             // （12/14「ハサミで葉を壊すと表示だけ消える」: 効率つきのハサミなどの即壊しは、叩き始めた tick にサーバーが時間で壊しに行き、
                             // 他国の土地などで取り消し→送り直し→クライアントが壊したと予測→ここで捨てて、送り直さなかった）
                             let b = shared.world().and_then(|w| w.block_at(a.pos, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(shared.air);
-                            if b != shared.air {
+                            // 残っていれば壊し直す（速く掘ると、時間で壊したあとの「壊した」で、ブロックが残ったままクライアントだけ消えていた）
+                            if b != shared.air && !self.creative_weapon(shared) && super::anticheat::blocks::may_break(self, shared, a.pos, a.action) {
+                                self.events.push(Event::Break(a.pos));
+                            } else if b != shared.air {
                                 self.queue(pk::update_block(a.pos, b));
                             }
                         } else if a.action == 13 || a.action == 26 {
+                            if a.action == 26 {
+                                let t = self.tick;
+                                self.body.last26.retain(|e| t <= e.1 + 40 && e.0 != a.pos);
+                                if self.body.last26.len() < 16 {
+                                    self.body.last26.push((a.pos, t));
+                                }
+                            }
                             // クリエイティブで剣などを持っていると壊せない（BDS と同じ。12/12 実機で剣で壊せていた）
                             if !self.creative_weapon(shared) && super::anticheat::blocks::may_break(self, shared, a.pos, a.action) {
                                 self.events.push(Event::Break(a.pos));
@@ -1090,7 +1132,7 @@ impl Session {
                                 self.refuse_break(shared, a.pos);
                             }
                             if a.action == 26 {
-                                super::anticheat::blocks::stop(self);
+                                super::anticheat::blocks::stop_at(self, a.pos);
                             }
                         }
                         if (a.action == 0 || a.action == 27) && matches!(self.game_mode, 0 | 2) {
@@ -1129,20 +1171,55 @@ impl Session {
                             self.body.breaking = None;
                         }
                     }
+                    // 左手の盾が「持っていないのに見える」「外れない」と食い違ったまま残る（12/16 運営）。
+                    // 5 秒ごとに、サーバーが持っている左手を周りの人の見た目へ送り直す（同じなら何も変わらない）。
+                    // 本人の画面へは送らない: 前は InventorySlot(119) を送っていたが、クライアントは左手の InventorySlot を無視するので
+                    // 効いていなかった（12/16 Earth のログ: 送り続けても同じ番号で断り続けた）。食い違いの元（スクリプトが左手を書いたときに
+                    // InventorySlot で送っていた・同じ物の入れ直しで番号だけ変えていた）は 12/17 に直した。本人の画面は、要求を断ったときに
+                    // blank_slots → send_inventory でそろえる。周期で InventoryContent を送ると、動かしている最中の先読みを巻き戻す
+                    if self.tick % 100 == 37 {
+                        self.events.push(Event::Equipment);
+                    }
+                    // 速く壊したとき、クライアントの表示とサーバーのブロックが食い違ったまま残る（ゴーストブロック。12/16 運営）。
+                    // 最後に触ってから 8 tick たった所は、サーバーの実際のブロックを送り直して揃える（同じなら何も変わらない）
+                    if !self.body.touched.is_empty() {
+                        let t = self.tick;
+                        // 今壊している最中の所は送り直さない（ひびが戻らないように）。壊し終わってから 8 tick 後に
+                        let active = [self.body.breaking.map(|b| b.0), self.ac.bk.pos];
+                        for e in self.body.touched.iter_mut().filter(|e| active.contains(&Some(e.0))) {
+                            e.1 = t;
+                        }
+                        let due: Vec<[i32; 3]> = self.body.touched.iter().filter(|e| t >= e.1 + 8).map(|e| e.0).collect();
+                        if !due.is_empty() {
+                            self.body.touched.retain(|e| t < e.1 + 8);
+                            for p in due {
+                                if let Some(b) = shared.world().and_then(|w| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block)) {
+                                    // 壊したと言ってきたのに、サーバーにはブロックが残っている（ゴーストブロックの調べ。12/16）
+                                    if b != shared.air && self.body.last26.iter().any(|e| e.0 == p && t <= e.1 + 40) {
+                                        eprintln!("[壊す] ゴースト候補 {} {:?} {} 進み={:.2} 入力={} 追跡={:?} breaking={:?} tick={}", self.identity.display_name, p, shared.blocks.by_hash(b).map(|x| x.name.as_str()).unwrap_or("?"), self.ac.bk.progress, self.ac.bk.inputs, self.ac.bk.pos, self.body.breaking, t);
+                                        // 同じ内容の更新はクライアントが変化なしとして無視し、壊した予測の表示が残ることがある。いったん空気を送ってから本物を送る
+                                        self.queue(pk::update_block(p, shared.air));
+                                    }
+                                    self.queue(pk::update_block(p, b));
+                                }
+                            }
+                        }
+                    }
                     // 時間が来たらサーバーが壊す（2 tick の遅れは許す）
                     if let Some((p, start, need)) = self.body.breaking {
                         let ac = super::anticheat::cfg();
-                        let due = if ac.block.on() && ac.break_time && self.ac.bk.pos == Some(p) {
-                            super::anticheat::blocks::server_done(self, shared)
-                        } else {
-                            self.tick + 2 >= start + need
-                        };
+                        // 入力の数えの進みが足りなくても、叩き始めて必要な時間がたてば壊す。速く掘ると入力の数えが頭打ちになり、
+                        // いつまでも壊れず（壊している最中なので送り直しもされず）クライアントだけ消えて見えるゴーストブロックになっていた（12/16 運営）
+                        let due = self.tick + 2 >= start + need
+                            || (ac.block.on() && ac.break_time && self.ac.bk.pos == Some(p) && super::anticheat::blocks::server_done(self, shared));
                         if due {
                             // サーバーが壊すときも届く距離などを確かめる（叩き始めて待つだけで遠くを壊させない）
                             if !self.creative_weapon(shared) && super::anticheat::blocks::may_break(self, shared, p, 26) {
                                 self.body.breaking = None;
                                 super::anticheat::blocks::stop(self);
-                                self.ac.bk.done = Some((p, self.tick));
+                                let t = self.tick;
+                                self.ac.bk.done.retain(|&(q, u)| q != p && t <= u + 10);
+                                self.ac.bk.done.push((p, t));
                                 super::anticheat::blocks::blog(self, "サーバーが時間で壊す", p, format_args!(""));
                                 self.events.push(Event::Break(p));
                             } else {
@@ -1157,6 +1234,8 @@ impl Session {
                         self.use_item(u, shared);
                     }
                 }
+                // 使う（ItemInteractionData）に付いていた legacy の番号: 上の処理が積んだ出来事のあとで枠の番号を覚える
+                self.push_legacy(legacy);
                 if moved {
                     self.push_moved();
                 }
@@ -1167,61 +1246,75 @@ impl Session {
                 }
                 super::anticheat::movement::after_input(self);
             }
-            (State::InGame, pk::id3::INVENTORY_TRANSACTION) => match {
-                let t = pk::read_transaction(r)?;
-                if std::env::var_os("KARO_DEBUG").is_some() {
-                    eprintln!("取引: {} {}", self.identity.display_name, match &t {
-                        pk::Transaction::UseItem(u) => format!("UseItem action={} {:?}", u.action, u.pos),
-                        pk::Transaction::Release { action, .. } => format!("Release action={action}"),
-                        pk::Transaction::OnEntity { target, action, .. } => format!("OnEntity {target} action={action}"),
-                        _ => "その他".into(),
-                    });
-                }
-                t
-            } {
-                pk::Transaction::UseItem(u) => {
-                    // 1 = 何もない所へ使う（食べる・飲む）
-                    if u.action == 1 {
-                        self.click_air_or_defer(shared);
+            (State::InGame, pk::id3::INVENTORY_TRANSACTION) => {
+                let (t, legacy) = pk::read_transaction(r)?;
+                match {
+                    if std::env::var_os("KARO_DEBUG").is_some() {
+                        eprintln!("取引: {} {}", self.identity.display_name, match &t {
+                            pk::Transaction::UseItem(u) => format!("UseItem action={} {:?}", u.action, u.pos),
+                            pk::Transaction::Release { action, .. } => format!("Release action={action}"),
+                            pk::Transaction::Mismatch => "Mismatch".into(),
+                            pk::Transaction::OnEntity { target, action, .. } => format!("OnEntity {target} action={action}"),
+                            _ => "その他".into(),
+                        });
                     }
-                    self.use_item(u, shared);
-                }
-                // 1 = 攻撃
-                pk::Transaction::OnEntity { target, action: 1, click, .. } => {
-                    self.note_smash(shared);
-                    self.events.push(Event::Attack(target, click))
-                }
-                // 0 = 触る
-                pk::Transaction::OnEntity { target, action: 0, click, .. } => {
-                    if interact_log() {
-                        eprintln!("触る記録: {} が {target} に触った（UseItemOnEntity）", self.identity.display_name);
+                    t
+                } {
+                    pk::Transaction::UseItem(u) => {
+                        // 1 = 何もない所へ使う（食べる・飲む）
+                        if u.action == 1 {
+                            self.click_air_or_defer(shared);
+                        }
+                        self.use_item(u, shared);
                     }
-                    self.events.push(Event::Interact(target, click))
-                }
-                pk::Transaction::Release { action, .. } => super::survival::release(self, shared, action),
-                pk::Transaction::Drop { slot, count } => {
-                    // 数と物はサーバーの持ち物から決める（クライアントの言う物は使わない）
-                    let slot = slot as usize;
-                    if !self.dead && slot < 36 {
-                        if let Some(mut h) = self.inv.get(super::inventory::Inv::Main, slot).cloned() {
-                            let n = (count as u8).min(h.count).max(1);
-                            let mut d = h.clone();
-                            d.count = n;
-                            // karo.beforeEvents.playerItemDrop（止めたら持ち物を送り直して戻す）
-                            if crate::script::kevents_work::drop_before(self, shared, &d, Some(slot)) {
-                                self.send_inventory(shared);
-                            } else {
-                                h.count -= n;
-                                self.inv.set(super::inventory::Inv::Main, slot, (h.count > 0).then_some(h));
-                                self.send_inventory(shared);
-                                self.events.push(Event::Drop(vec![d]));
-                                self.events.push(Event::Equipment);
+                    // 1 = 攻撃
+                    pk::Transaction::OnEntity { target, action: 1, click, .. } => {
+                        self.note_smash(shared);
+                        self.events.push(Event::Attack(target, click))
+                    }
+                    // 0 = 触る
+                    pk::Transaction::OnEntity { target, action: 0, click, .. } => {
+                        if interact_log() {
+                            eprintln!("触る記録: {} が {target} に触った（UseItemOnEntity）", self.identity.display_name);
+                        }
+                        self.events.push(Event::Interact(target, click))
+                    }
+                    pk::Transaction::Release { action, .. } => super::survival::release(self, shared, action),
+                    // クライアントが「持ち物がサーバーとずれた」と言ってきた: 全部の窓を「空 → 本物」で送り直す（PocketMine-MP も
+                    // ここで全部を同期し直す）。前は読み捨てていた。続けて来ても 1 秒に 1 回まで
+                    pk::Transaction::Mismatch => {
+                        if self.tick >= self.mismatch_sync_at {
+                            self.mismatch_sync_at = self.tick + 20;
+                            eprintln!("持ち物: {} のクライアントが持ち物のずれを知らせてきた（InventoryMismatch）。全部の窓を送り直す", self.identity.display_name);
+                            self.resync_inventory(shared);
+                        }
+                    }
+                    pk::Transaction::Drop { slot, count } => {
+                        // 数と物はサーバーの持ち物から決める（クライアントの言う物は使わない）
+                        let slot = slot as usize;
+                        if !self.dead && slot < 36 {
+                            if let Some(mut h) = self.inv.get(super::inventory::Inv::Main, slot).cloned() {
+                                let n = (count as u8).min(h.count).max(1);
+                                let mut d = h.clone();
+                                d.count = n;
+                                // karo.beforeEvents.playerItemDrop（止めたら持ち物を送り直して戻す）
+                                if crate::script::kevents_work::drop_before(self, shared, &d, Some(slot)) {
+                                    self.send_inventory(shared);
+                                } else {
+                                    h.count -= n;
+                                    self.inv.set(super::inventory::Inv::Main, slot, (h.count > 0).then_some(h));
+                                    self.send_inventory(shared);
+                                    self.events.push(Event::Drop(vec![d]));
+                                    self.events.push(Event::Equipment);
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+                // legacy の番号: この取引が積んだ出来事のあとで枠の番号を覚える（防具を手で着たあと、クライアントはその枠をこの番号で指す）
+                self.push_legacy(legacy);
+            }
             (_, 156) => {
                 // PacketViolationWarning: クライアントが「このパケットはおかしい」と言ってきた
                 let (t, sev, pid) = (r.vari32()?, r.vari32()?, r.vari32()?);
@@ -1746,6 +1839,51 @@ impl Session {
         }));
     }
 
+    /// legacy の取引を読み終えた: 番号と枠があれば、出来事の列の最後に印を積む（players.rs が note_legacy を呼ぶ）。
+    /// すぐ覚えないのは、着る処理（click_air）がスクリプトの itemUse のために players.rs へ回っていることがあるから
+    /// （回す前に覚えると、着る前の番号を覚えてしまう）。
+    fn push_legacy(&mut self, legacy: pk::Legacy) {
+        if legacy.any() {
+            // 防具・左手の枠が入っている取引（手で着る）は多くないので、いつも 1 行残す（本物のクライアントが何を一覧に入れるかを
+            // 本番のログで確かめられるように）。ほか（ブロックを置く・食べるなど手の枠だけ）は KARO_DEBUG のときだけ
+            let worn = legacy.slots.iter().any(|&(c, _)| c == super::inventory::cid::ARMOR || c == super::inventory::cid::OFFHAND);
+            if worn || std::env::var_os("KARO_DEBUG").is_some() {
+                eprintln!("取引: {} legacy {} 枠 {:?}", self.identity.display_name, legacy.id, legacy.slots);
+            }
+            self.events.push(Event::LegacySlots(legacy.id, legacy.slots));
+        }
+    }
+
+    /// 番号が合わなかった枠を、いったん空で送る（このあと本物を送る: send_inventory）。
+    /// クライアントは「同じ物」の更新では防具・左手・UI の枠の番号を書き換えない（PocketMine-MP の InventoryManager も同じ回避を
+    /// している）。空を挟むと中身が変わるので、次の本物で番号ごと入れ直す。
+    /// 左手は InventorySlot をクライアントが無視するので InventoryContent で送る（BDS 1.26.70.3 も左手は必ず InventoryContent(119)。
+    /// 12/16 Earth: 前は InventorySlot(119, 0, 空) を送っていて効かず、9 秒で 8 回同じ番号で断り続けた）
+    pub fn blank_slots(&mut self, slots: &[(super::inventory::Inv, usize)], shared: &Shared) {
+        use super::inventory::{inventory_content, inventory_slot, window, Inv};
+        let t = &shared.tables;
+        let mut done: Vec<(Inv, usize)> = vec![];
+        for &(inv, slot) in slots {
+            let slot = if inv == Inv::Offhand { 0 } else { slot };
+            if done.contains(&(inv, slot)) {
+                continue;
+            }
+            done.push((inv, slot));
+            match inv {
+                Inv::Main if slot < self.inv.main.len() => self.queue(inventory_slot(window::INVENTORY, slot as u32, &None, t)),
+                Inv::Armor if slot < self.inv.armor.len() => {
+                    // 防具は 1 枠ずつ: 空 → 本物（このあとの InventoryContent(120) でも同じ中身が届く）
+                    self.queue(inventory_slot(window::ARMOUR, slot as u32, &None, t));
+                    let real = inventory_slot(window::ARMOUR, slot as u32, &self.inv.armor[slot], t);
+                    self.queue(real);
+                }
+                Inv::Offhand => self.queue(inventory_content(window::OFFHAND, &[None], t)),
+                Inv::Ui if slot < self.inv.ui.len() => self.queue(inventory_slot(window::UI, slot as u32, &None, t)),
+                _ => {}
+            }
+        }
+    }
+
     /// 何もない所へ使う。スクリプトが itemUse を見ているときは players.rs へ回す（beforeEvents.itemUse で止められるように。src/script/events.rs）
     pub fn click_air_or_defer(&mut self, shared: &Shared) {
         if crate::script::events::defer_use() {
@@ -1764,12 +1902,19 @@ impl Session {
         super::anticheat::blocks::blog(self, "送り直し(refuse_break)", pos, format_args!(""));
         if let Some(w) = shared.world() {
             let b = w.block_at(pos, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+            // 壊したと予測した表示が同じ内容の更新で直らないことがあるので、ブロックが残っているときはいったん空気を送ってから本物を送る
+            if b != shared.air {
+                self.queue(pk::update_block(pos, shared.air));
+            }
             self.queue(pk::update_block(pos, b));
         }
-        if let Some((old, _, _)) = self.body.breaking.take() {
-            self.events.push(Event::Crack(old, false));
+        // 別のブロックを壊している最中なら、その追跡は止めない（素早く次々壊すとき、前の所の送り直しで今の所が止まっていた）
+        if self.body.breaking.is_some_and(|b| b.0 == pos) {
+            if let Some((old, _, _)) = self.body.breaking.take() {
+                self.events.push(Event::Crack(old, false));
+            }
         }
-        super::anticheat::blocks::stop(self);
+        super::anticheat::blocks::stop_at(self, pos);
     }
 
     /// 置く・触るのを断った: 2 か所のブロックと手の物を送り直す
@@ -1884,18 +2029,8 @@ impl Session {
         // before で出来上がりを書き換えた: ItemStackResponse は種類を運ばないので丸ごと送り直す
         if std::mem::take(&mut self.inv.rejected) || st.kev.as_ref().is_some_and(|k| k.resync) {
             // 番号が合わなかった場所は、いったん空を送る（同じ物のままだとクライアントが番号を直さない）
-            use super::inventory::{inventory_slot, window, Inv};
             let stale = std::mem::take(&mut *self.inv.stale.borrow_mut());
-            for (inv, slot) in stale {
-                let w = match inv {
-                    Inv::Main => window::INVENTORY,
-                    Inv::Offhand => window::OFFHAND,
-                    Inv::Armor => window::ARMOUR,
-                    _ => continue,
-                };
-                let slot = if inv == Inv::Offhand { 0 } else { slot };
-                self.queue(inventory_slot(w, slot as u32, &None, &shared.tables));
-            }
+            self.blank_slots(&stale, shared);
             self.send_inventory(shared);
         }
         self.inv.stale.borrow_mut().clear();
@@ -2066,7 +2201,11 @@ impl Session {
             s.queue(p);
         }
         s.queue(super::survival::all_attributes(&s));
-        s.send_inventory(shared);
+        // 前の本体が付けた番号を覚えたままのクライアントに、この本体の番号を取り直させる: 全部の窓を「空 → 本物」で送る。
+        // クライアントは「同じ物」の InventoryContent では枠の番号を書き換えない（持ち物本体も同じ。12/16 22:01 Earth の入れ替えの直後:
+        // 「番号が合わない Main/3: クライアント 87 サーバー 5」が続いた = クライアントは前の本体の番号のまま）。手で着た防具は legacy の
+        // 番号で覚えていて、その表もこの本体には無い。PocketMine-MP（InventoryManager）も持ち物の同期は「空 → 本物」で送っている
+        s.resync_inventory(shared);
         s.queue(pk::player_hot_bar(s.inv.held_slot as u32, 0, true));
         s.queue(super::commands::packet(s.permission, super::cmd_extra::cheats(&shared.config)));
         let pos = s.position;
@@ -2173,6 +2312,26 @@ impl Session {
         if !got.is_empty() {
             self.queue(crate::proto::packets_cmd::unlocked_recipes(2, &got));
         }
+    }
+
+    /// 全部の窓を「空 → 本物」で送り直す（クライアントに枠の番号ごと入れ直させる。クライアントは同じ物の更新では番号を書き換えない）。
+    /// 窓ごとに、空のすぐあとへ本物を続ける（PocketMine-MP の同期と同じ並び）。全部の空を先に送ると、空と本物が別のまとまりに
+    /// 分かれたとき、その間だけ装備が無いことになる（エリトラで飛んでいる最中の入れ替えなど）
+    pub fn resync_inventory(&mut self, shared: &Shared) {
+        use super::inventory::{inventory_content, window};
+        let t = &shared.tables;
+        let ps = [
+            (window::INVENTORY, self.inv.main.len(), inventory_content(window::INVENTORY, &self.inv.main, t)),
+            (window::OFFHAND, self.inv.offhand.len(), inventory_content(window::OFFHAND, &self.inv.offhand, t)),
+            (window::ARMOUR, self.inv.armor.len(), inventory_content(window::ARMOUR, &self.inv.armor, t)),
+            (window::UI, self.inv.ui.len(), inventory_content(window::UI, &self.inv.ui, t)),
+        ];
+        for (w, n, real) in ps {
+            self.queue(inventory_content(w, &vec![None; n], t));
+            self.queue(real);
+        }
+        // バンドルの中身も次の tick に送り直す
+        self.inv.bundle_resend_all = true;
     }
 
     pub fn send_inventory(&mut self, shared: &Shared) {
@@ -2966,6 +3125,7 @@ impl Event {
             Event::SetTime { .. } => "SetTime",
             Event::DimChanged { .. } => "DimChanged",
             Event::UseAir => "UseAir",
+            Event::LegacySlots { .. } => "LegacySlots",
             Event::RideBoost => "RideBoost",
             Event::BookEdit { .. } => "BookEdit",
         }

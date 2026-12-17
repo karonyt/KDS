@@ -367,6 +367,10 @@ pub struct Body {
     pub spectator: bool,
     /// 壊している途中（位置・始めた tick・要る tick）。長押しで続けて壊すとき、クライアントは「壊した」を送らないのでサーバーが壊す
     pub breaking: Option<([i32; 3], u64, u64)>,
+    /// 最近叩いた・壊したブロックと tick。少しあとにサーバーの実際のブロックを送り直す（ゴーストブロックの安全網。12/16）
+    pub touched: Vec<([i32; 3], u64)>,
+    /// 最近「壊したと予測」(26) を送ってきた所と tick（送り直したとき、まだブロックが残っていたら記録する。ゴーストブロックの調べ用）
+    pub last26: Vec<([i32; 3], u64)>,
     /// 盾を使えるようになる時（age。斧で殴られると 5 秒）
     pub shield_ready: u64,
     /// 盾を構えた・下ろした tick の次まで（旗 73 TransitionBlocking。BDS 26.70.3 は変わった tick だけ立てる）
@@ -476,6 +480,8 @@ impl Default for Body {
             blocking: false,
             spectator: false,
             breaking: None,
+            touched: Vec::new(),
+            last26: Vec::new(),
             shield_ready: 0,
             block_transition_until: 0,
             swimming: false,
@@ -1499,7 +1505,15 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         s.events.push(Event::Broadcast(super::mobs::mob_sound(snd, at, "minecraft:player")));
         s.inv.set(super::inventory::Inv::Armor, slot, Some(held));
         s.inv.set(super::inventory::Inv::Main, hs, old);
-        s.send_inventory(shared);
+        // 変えた 2 枠だけを送る。BDS 1.26.70.3（12/17 に撮った）は、着た枠を InventorySlot(120, 枠) で送る（クライアントの見込みどおり
+        // なら、これだけ。全部の窓の InventoryContent は取引を断ったときだけ）。前は InventoryContent を 4 つ送っていたが、
+        // 見込みと同じ物なのでクライアントは防具の枠の番号を取り直さず、legacy の番号で指してきた（その番号は note_legacy で受ける）
+        {
+            use super::inventory::{inventory_slot, window};
+            let (a, m) = (inventory_slot(window::ARMOUR, slot as u32, &s.inv.armor[slot], &shared.tables), inventory_slot(window::INVENTORY, hs as u32, &s.inv.main[hs], &shared.tables));
+            s.queue(a);
+            s.queue(m);
+        }
         s.events.push(Event::Equipment);
         return;
     }

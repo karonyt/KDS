@@ -17,6 +17,8 @@ pub struct ItemEntity {
     pub pickup_delay: u32,
     pub age: u32,
     pub on_ground: bool,
+    /// 最後にいた水のマス（新しい水のマスに入ったら、慣性を捨てて水の流れだけで動く。12/16 運営「新しい水に入ると慣性が無視されるように」）
+    water_cell: Option<[i32; 3]>,
     sent_pos: [f32; 3],
     /// 次元（src/game/dim.rs）
     pub dim: i32,
@@ -104,7 +106,7 @@ impl Entities {
         let rid = shared.next_entity_id();
         let mut s = stack;
         s.stack_id = 0;
-        let e = ItemEntity { rid, pos, vel, stack: s, pickup_delay, age: 0, on_ground: false, sent_pos: pos, dim: super::dim::current(), health: 5.0 };
+        let e = ItemEntity { rid, pos, vel, stack: s, pickup_delay, age: 0, on_ground: false, water_cell: None, sent_pos: pos, dim: super::dim::current(), health: 5.0 };
         broadcast(sessions, out, &add_item_actor(&e, &shared.tables));
         self.items.insert(rid, e);
     }
@@ -147,7 +149,8 @@ impl Entities {
             }
             // 水（流れに押される・浮く。src/game/fluid_push.rs）
             let wet = world.and_then(|w| {
-                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                // 2 層目の水（ボタンなどに水を含ませた水源）も水として見る（fluid_push::merge）
+                let mut get = |q: [i32; 3]| super::fluid_push::merge(shared, w.layers_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or((shared.air, shared.air)));
                 super::fluid_push::touching(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF)
                     .then(|| super::fluid_push::push(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF))
             });
@@ -186,8 +189,22 @@ impl Entities {
             }
             if !e.on_ground || e.vel.iter().any(|v| v.abs() > 1e-3) || wet.is_some_and(|(d, f)| d > 0.0 && f != [0.0; 3] || d > super::fluid_push::FLOAT_DEPTH) {
                 match wet {
-                    Some((depth, f)) if depth > 0.0 => super::fluid_push::item_in_water(&mut e.vel, depth, f),
-                    _ => e.vel[1] -= 0.04,
+                    Some((depth, f)) if depth > 0.0 => {
+                        // 新しい水のマスに入ったら、前の水で付いた横の速さ（押す力・慣性）を捨てる（そのマスの水の流れだけで動く。流れが 0 のマスでは捨てず維持する。12/16 運営）
+                        let cell = [e.pos[0].floor() as i32, e.pos[1].floor() as i32, e.pos[2].floor() as i32];
+                        if e.water_cell != Some(cell) {
+                            if e.water_cell.is_some() && f != [0.0; 3] {
+                                e.vel[0] = 0.0;
+                                e.vel[2] = 0.0;
+                            }
+                            e.water_cell = Some(cell);
+                        }
+                        super::fluid_push::item_in_water(&mut e.vel, depth, f)
+                    }
+                    _ => {
+                        e.water_cell = None;
+                        e.vel[1] -= 0.04
+                    }
                 }
                 let mut np = [e.pos[0] + e.vel[0], e.pos[1] + e.vel[1], e.pos[2] + e.vel[2]];
                 // 横の当たり判定（壁を抜けない。前は見ておらず、水路の終わりの壁を抜けていた）
@@ -214,7 +231,9 @@ impl Entities {
                     let (lo, hi) = ([np[0] - ITEM_HALF + e2, np[2] - ITEM_HALF + e2], [np[0] + ITEM_HALF - e2, np[2] + ITEM_HALF - e2]);
                     let (bot, old_bot) = (np[1] - ITEM_HALF, e.pos[1] - ITEM_HALF);
                     let mut land: Option<f32> = None;
-                    for by in [bot.floor() as i32, bot.floor() as i32 - 1] {
+                    // 前の底のマスから今の底の 1 つ下まで見る。速く落ちると 1 tick で薄い箱（雪 1 層・カーペット・感圧板・コンポスターの底）の
+                    // マスを飛び越え、その下のブロックで止まっていた（12/17 KDS で測った。BDS はカーペット 0.0625・雪 0.125 で止まる）
+                    for by in ((bot.floor() as i32 - 1)..=(old_bot.floor() as i32).max(bot.floor() as i32)).rev() {
                         for bx in lo[0].floor() as i32..=hi[0].floor() as i32 {
                             for bz in lo[1].floor() as i32..=hi[1].floor() as i32 {
                                 let h = w.block_at([bx, by, bz], &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
@@ -224,14 +243,13 @@ impl Entities {
                                         continue;
                                     }
                                     let top = by as f32 + b[4];
-                                    if e.vel[1] <= 0.0 && bot < top && old_bot >= top - 0.6 && land.is_none_or(|l| top > l) {
+                                    // 前から見ていた 2 マスは今までどおり 0.6 の余裕。飛び越えたマスは、前の tick に上面より上にいたときだけ
+                                    let tol = if by >= bot.floor() as i32 - 1 && by <= bot.floor() as i32 { 0.6 } else { 0.001 };
+                                    if e.vel[1] <= 0.0 && bot < top && old_bot >= top - tol && land.is_none_or(|l| top > l) {
                                         land = Some(top);
                                     }
                                 }
                             }
-                        }
-                        if land.is_some() {
-                            break;
                         }
                     }
                     if let Some(top) = land {

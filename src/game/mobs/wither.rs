@@ -633,11 +633,12 @@ fn bar(mb: &Mob, h: &mut Heads, sessions: &HashMap<ConnId, Session>, out: &mut O
         h.bar.remove(&v);
         out.push(v, boss_event(mb.rid, 2, title, 0.0));
     }
-    // BDS は割合が変わっても 4 は送らず、1 秒ごとに 0（出す）を今の割合で送り直す
-    if (hp - h.bar_hp).abs() > 0.001 && mb.age % 20 == 0 || (hp - h.bar_hp).abs() > 0.05 {
+    // 0（出す）の送り直しだけではバーの割合が変わらないので、4 も全部の項目を書いた形で送る
+    if mb.age % 20 == 0 || (hp - h.bar_hp).abs() > 0.05 {
         h.bar_hp = hp;
         for &v in &h.bar {
             out.push(v, boss_event(mb.rid, 0, title, hp));
+            out.push(v, boss_event(mb.rid, 4, title, hp));
         }
     }
 }

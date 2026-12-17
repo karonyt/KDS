@@ -406,17 +406,31 @@ fn write_one(w: &mut W, l: Loc, slot: usize, st: Option<Stack>) -> bool {
             if slot >= s.inv.slots(inv).len() {
                 return false;
             }
-            s.inv.set(inv, slot, st);
+            // 別の物に入れ替えた（前も後も物があり、番号が変わった）か。同じ物の入れ直しは set が番号を保つ
+            let before = s.inv.get(inv, slot).map(|x| x.stack_id);
+            let after = s.inv.set(inv, slot, st);
+            let replaced = after != 0 && before.is_some_and(|b| b != after);
             match inv {
                 Inv::Main => s.pending_slots.push(slot),
                 Inv::Armor => {
+                    // 入れ替えたときは、いったん空を送る（クライアントが「同じ物」と見ると番号を取り直さない）
+                    if replaced {
+                        w.out.push(cn, crate::game::inventory::inventory_slot(window::ARMOUR, slot as u32, &None, t));
+                    }
                     let p = crate::game::inventory::inventory_slot(window::ARMOUR, slot as u32, &s.inv.armor[slot], t);
                     w.out.push(cn, p);
                     s.events.push(crate::game::session::Event::Equipment);
                     s.pending_slots.push(crate::game::session::PENDING_ARMOR + slot);
                 }
                 Inv::Offhand => {
-                    let p = crate::game::inventory::inventory_slot(window::OFFHAND, 0, &s.inv.offhand[0], t);
+                    // 左手は InventoryContent(119) で送る。クライアントは左手の InventorySlot を無視する（BDS 1.26.70.3 も
+                    // /replaceitem の左手を InventoryContent(119) で送る。12/17 に撮った。PocketMine-MP も同じ回避をしている）。
+                    // 前は InventorySlot(119, 0) で送っていて、鯖移動の復元などでスクリプトが左手を書くたびに、サーバーだけ中身と
+                    // 番号が進んだ（12/12 資源4「左手の盾が画面に出ない」・12/16 Earth「左手が外せない」）
+                    if replaced {
+                        w.out.push(cn, crate::game::inventory::inventory_content(window::OFFHAND, &[None], t));
+                    }
+                    let p = crate::game::inventory::inventory_content(window::OFFHAND, &s.inv.offhand, t);
                     w.out.push(cn, p);
                     s.events.push(crate::game::session::Event::Equipment);
                     // tick の境目にもう一度送る（12/12 資源4: 鯖移動で入れた左手の盾が画面に出なかった。サーバー側には入っていた）

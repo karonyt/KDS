@@ -219,6 +219,16 @@ pub struct PlayerInventory {
     /// 前の要求で変えた場所（要求の番号 → (入れ物, 場所) → 新しい番号）。クライアントは負の番号で前の要求を指す
     changes: HashMap<i32, HashMap<(Inv, u8), i32>>,
     change_order: Vec<i32>,
+    /// legacy の取引（手で使う・着る・捨てる。InventoryTransaction と PlayerAuthInput の使う）でクライアントが「変えた」と
+    /// 言ってきた枠 → (LegacyRequestID, 取引を処理し終えたときのサーバーの番号)。クライアントはその枠を、次にサーバーの番号を
+    /// 受け取るまで LegacyRequestID（負の偶数）で指してくる（note_legacy・resolve）。枠ごとに新しいものだけ持つ
+    legacy: HashMap<(Inv, u8), (i32, i32)>,
+    /// この tick に set で空にした・別の物に替えた枠の、tick の頭にあった物（番号つき）。同じ tick のうちに同じ物が戻ってきたら
+    /// 番号を戻す（set）。tick の境目に end_tick で忘れる。
+    /// アドオンの鯖移動は、着いた先で持ち物を全部消してから保存を入れ直す（clearAll → setItem）。前はこのとき全部の枠が新しい番号に
+    /// なり、tick の境目に送るのは最後の中身だけなので、クライアントには「同じ物で番号だけ違う」更新が届いて番号が書き換わらず、
+    /// 動かそうとすると枠ごとに 1 回ずつ断られていた（12/16 Earth: 「番号が合わない Main/35: クライアント 36 サーバー 256」）
+    replaced: Vec<((Inv, usize), Stack)>,
     /// 中身が変わったバンドル（番号）。呼んだ側が窓 125 で送る
     pub bundle_dirty: Vec<u32>,
     /// 次の bundle_sync で、全部のバンドルの中身を送る（入ったとき・送り直したとき）
@@ -247,6 +257,8 @@ impl Default for PlayerInventory {
             next_id: 1,
             changes: HashMap::new(),
             change_order: vec![],
+            legacy: HashMap::new(),
+            replaced: vec![],
             bundle_dirty: vec![],
             bundle_resend_all: false,
             bundle_missing: false,
@@ -608,7 +620,8 @@ impl PlayerInventory {
             let Some(b) = self.slots_mut(inv).and_then(|v| v.get_mut(i)).and_then(|s| s.as_mut()) else { continue };
             if bundle::ensure_id(b) {
                 let b = b.clone();
-                out.push(inventory_slot(win, i as u32, &Some(b), t));
+                // 左手は InventoryContent で送る（クライアントは左手の InventorySlot を無視する）
+                out.push(if inv == Inv::Offhand { inventory_content(win, &[Some(b)], t) } else { inventory_slot(win, i as u32, &Some(b), t) });
             }
             let Some(b) = self.slots(inv)[i].clone() else { continue };
             let id = bundle::id_of(&b).unwrap_or(0);
@@ -705,10 +718,38 @@ impl PlayerInventory {
     /// BDS 1.26.70.3 で撮った: ツルハシで 3 回掘ると InventorySlot は Damage 1・2・3 で番号はずっと同じ。
     /// 12/14 実機「1 度使った道具をチェストに戻せない」: 前は傷むたびに新しい番号にしていて、手の物を自分で傷めて先読みする
     /// クライアントは前の番号で動かしてきて「番号が合わない」で断られていた
+    ///
+    /// 中身が今の物と、クライアントから見て同じ（種類・値・数・送る NBT）物を入れ直したときも、番号を変えない（スクリプトの
+    /// setItem・setEquipment、/replaceitem）。BDS 1.26.70.3 で撮った（12/17）: 同じ物を /replaceitem で左手・胴・ホットバーへ 2 回入れると、2 回目も
+    /// 同じ番号で送ってくる。クライアントは「同じ物」の更新では防具・左手の番号を書き換えないので、ここで付け直すと
+    /// サーバーだけ番号が進み、画面から外せなくなる（12/16 Earth: 左手が「クライアント 27 サーバー 100」で何度押しても断られた）
+    ///
+    /// いったん空にして（別の物に替えて）から、同じ tick のうちに元と同じ物を入れたときも、元の番号に戻す（replaced）。
     pub fn set(&mut self, inv: Inv, slot: usize, s: Option<Stack>) -> i32 {
         let slot = if inv == Inv::Offhand { 0 } else { slot };
-        let keep = s.as_ref().map(|s| s.stack_id).filter(|&id| id > 0 && self.get(inv, slot).is_some_and(|o| o.stack_id == id));
-        let s = s.filter(|s| !s.is_empty()).map(|mut s| {
+        let s = s.filter(|s| !s.is_empty());
+        // 「同じ物」はクライアントから見て同じかで決める（送らない NBT = アイテムの動的プロパティなどは見ない。items.rs same_to_client）
+        let same = |n: &Stack, o: &Stack| n.same_to_client(o);
+        let cur = self.get(inv, slot);
+        let mut keep = match (&s, cur) {
+            (Some(n), Some(o)) if o.stack_id > 0 && (n.stack_id == o.stack_id || same(n, o)) => Some(o.stack_id),
+            _ => None,
+        };
+        let own = matches!(inv, Inv::Main | Inv::Armor | Inv::Offhand);
+        if keep.is_none() && own {
+            // この tick の頭にあった物を覚える（最初の 1 回だけ。クライアントが最後に知っているのはそれ）
+            if let Some(o) = cur.filter(|o| o.stack_id > 0) {
+                if !self.replaced.iter().any(|(k, _)| *k == (inv, slot)) {
+                    self.replaced.push(((inv, slot), o.clone()));
+                }
+            }
+            // 同じ tick のうちに同じ物が戻ってきた: 元の番号に戻す（ほかの枠でその番号が生きていなければ）
+            if let Some(n) = &s {
+                let back = self.replaced.iter().find(|(k, o)| *k == (inv, slot) && same(n, o)).map(|(_, o)| o.stack_id);
+                keep = back.filter(|&id| !self.id_in_use(id));
+            }
+        }
+        let s = s.map(|mut s| {
             s.stack_id = keep.unwrap_or_else(|| self.new_id());
             s
         });
@@ -719,6 +760,17 @@ impl PlayerInventory {
             }
         }
         id
+    }
+
+    /// その番号の物が、どこかの枠にあるか
+    fn id_in_use(&self, id: i32) -> bool {
+        let has = |v: &Vec<Option<Stack>>| v.iter().flatten().any(|x| x.stack_id == id);
+        has(&self.main) || has(&self.armor) || has(&self.offhand) || has(&self.ui) || self.opened.as_ref().is_some_and(has)
+    }
+
+    /// tick の境目（main.rs が送り直す枠を送ったあと）: この tick に替えた枠の覚えを忘れる
+    pub fn end_tick(&mut self) {
+        self.replaced.clear();
     }
 
     /// 持ち物に入れる（同じ物に重ね、余りを空きへ）。入らなかった分を返す。
@@ -781,16 +833,53 @@ impl PlayerInventory {
         (if s.count > 0 { Some(s) } else { None }, touched)
     }
 
+    /// legacy の表の鍵（左手は入れ物 34 の枠 1 で来る。中では 0 番）
+    fn legacy_key(inv: Inv, slot: u8) -> (Inv, u8) {
+        (inv, if inv == Inv::Offhand { 0 } else { slot })
+    }
+
+    /// legacy の取引を処理し終えた: クライアントが変えたと言ってきた枠（入れ物, 枠）の、今のサーバーの番号を覚える。
+    /// BDS 1.26.70.3 で撮った（12/17。tools/gt-join-2670 の legacy）:
+    ///  - 胸当てを手で使って着る（LegacyRequestID -2・枠 {6,[1]}）→ そのあと Take の出どころを「6/1 番号 -2」で指すと通る
+    ///  - 一覧にあれば、取引で変わっていない枠（頭 6/0）も同じ番号で通る。一覧の無い取引の番号は通らない（49）
+    ///  - 着たあと同じ物を /replaceitem しても（番号が変わらないので）通る。別の legacy の取引を挟んでも通る
+    /// 前は LegacyRequestID を読み捨てていて、手で着た防具を画面から外そうとすると「前の要求 -N の Armor/1 が見つからない」で
+    /// 何度でも断っていた（12/16 Earth: 2 時間半で 54 回・全部が負の偶数）。
+    pub fn note_legacy(&mut self, id: i32, slots: &[(u8, u8)]) {
+        if !crate::proto::packets::Legacy::is_legacy_id(id) {
+            return;
+        }
+        for &(container, slot) in slots {
+            // 自分の持ち物だけ（開いている入れ物・UI・バンドルの中は、要求の番号で足りる）
+            let Some(inv) = inv_of(container).filter(|i| matches!(i, Inv::Main | Inv::Armor | Inv::Offhand)) else { continue };
+            let (inv, slot) = Self::legacy_key(inv, slot);
+            if slot as usize >= self.slots(inv).len() {
+                continue;
+            }
+            let have = self.get(inv, slot as usize).map(|x| x.stack_id).unwrap_or(0);
+            self.legacy.insert((inv, slot), (id, have));
+        }
+    }
+
     /// クライアントの番号（負なら前の要求で変わったもの）を、今の番号にする。
+    /// 負の奇数は前の ItemStackRequest の番号（changes）、負の偶数は legacy の取引の番号（legacy）。
     fn resolve(&self, inv: Inv, s: &Slot) -> std::result::Result<i32, String> {
         if s.stack_id >= 0 {
             return Ok(s.stack_id);
         }
-        self.changes
-            .get(&s.stack_id)
-            .and_then(|m| m.get(&(inv, s.slot)))
-            .copied()
-            .ok_or_else(|| format!("前の要求 {} の {:?}/{} が見つからない", s.stack_id, inv, s.slot))
+        if let Some(id) = self.changes.get(&s.stack_id).and_then(|m| m.get(&(inv, s.slot))).copied() {
+            return Ok(id);
+        }
+        if let Some(&(lid, id)) = self.legacy.get(&Self::legacy_key(inv, s.slot)) {
+            if lid == s.stack_id {
+                // 本番で、この道が使われていることを確かめられるように（手で着た防具を外すとき。多くない）
+                if inv != Inv::Main {
+                    eprintln!("持ち物: legacy の番号 {} で {:?}/{} を受けた（サーバーの番号 {id}）", s.stack_id, inv, s.slot);
+                }
+                return Ok(id);
+            }
+        }
+        Err(format!("前の要求 {} の {:?}/{} が見つからない", s.stack_id, inv, s.slot))
     }
 
     fn verify(&self, s: &Slot, t: &Tables) -> std::result::Result<Inv, String> {
@@ -808,7 +897,15 @@ impl PlayerInventory {
         if inv == Inv::Opened && self.opened.is_none() {
             return Err("入れ物を開いていない".into());
         }
-        let want = self.resolve(inv, s)?;
+        let want = match self.resolve(inv, s) {
+            Ok(w) => w,
+            Err(e) => {
+                // クライアントはこの枠を、サーバーの知らない番号で覚えている。送り直すとき、いったん空を送って番号を取り直させる
+                // （前はここで stale に入れず、同じ物を送り直すだけだったので、クライアントの番号が直らず何度でも断っていた）
+                self.stale.borrow_mut().push((inv, s.slot as usize));
+                return Err(e);
+            }
+        };
         let have = self.get_owned(inv, s.slot as usize, t).map(|x| x.stack_id).unwrap_or(0);
         if want != have {
             self.stale.borrow_mut().push((inv, s.slot as usize));
@@ -1784,5 +1881,161 @@ mod cartography_tests {
 
     fn uuid_of_test(s: &Stack) -> Option<i64> {
         crate::game::maps::uuid_of(s)
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+    use crate::game::items::Tables;
+
+    fn slot(container: u8, slot: u8, stack_id: i32) -> Slot {
+        Slot { container, dyn_id: None, slot, stack_id }
+    }
+    fn st(id: i16, count: u8) -> Stack {
+        Stack { id, meta: 0, count, block_rid: 0, nbt: None, stack_id: 0 }
+    }
+
+    /// 手で着た防具（legacy の取引）を、legacy の番号で指して外せる（BDS 1.26.70.3 と同じ。12/17）。
+    /// 一覧に無い枠・別の番号は通らない。通らなかった枠は stale に入る（送り直しで空を挟む）
+    #[test]
+    fn legacy_id_resolves_listed_slots() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let chest = t.by_name("minecraft:iron_chestplate").expect("胸当て").id;
+        let helm = t.by_name("minecraft:iron_helmet").expect("かぶと").id;
+        let mut inv = PlayerInventory::default();
+        let a = inv.set(Inv::Armor, 1, Some(st(chest, 1)));
+        inv.set(Inv::Armor, 0, Some(st(helm, 1)));
+        // 取引 -926 が「防具 1 と ホットバー 0 を変えた」と言ってきた
+        inv.note_legacy(-926, &[(cid::ARMOR, 1), (cid::HOTBAR, 0)]);
+        // Swap: カーソル（空）と胴（legacy の番号）。12/16 Earth のログと同じ形
+        let take = |id: i32, sid: i32, c: u8, s: u8| Request { id, actions: vec![Action::Take { count: 1, src: slot(c, s, sid), dst: slot(cid::CURSOR, 0, 0) }], filters: vec![] };
+        let _ = inv.handle(&[take(-213, -926, cid::ARMOR, 1)], &t, false, None);
+        assert!(!inv.rejected, "legacy の番号で外せない");
+        assert!(inv.get(Inv::Armor, 1).is_none());
+        assert_eq!(inv.get(Inv::Ui, 0).map(|x| x.id), Some(chest));
+        assert_ne!(a, 0);
+        // 一覧に無い頭は、同じ番号では外せない（BDS は 49）
+        let _ = inv.handle(&[take(-215, -926, cid::ARMOR, 0)], &t, false, None);
+        assert!(std::mem::take(&mut inv.rejected));
+        assert_eq!(std::mem::take(&mut *inv.stale.borrow_mut()), vec![(Inv::Armor, 0)]);
+        assert_eq!(inv.get(Inv::Armor, 0).map(|x| x.id), Some(helm));
+        // 番号が奇数（ItemStackRequest の番号）・0・-1 は legacy として覚えない
+        inv.note_legacy(-927, &[(cid::ARMOR, 0)]);
+        inv.note_legacy(0, &[(cid::ARMOR, 0)]);
+        let _ = inv.handle(&[take(-217, -927, cid::ARMOR, 0)], &t, false, None);
+        assert!(std::mem::take(&mut inv.rejected));
+    }
+
+    /// 枠の中身が変わったあとは、古い legacy の番号では通らない（番号が合わない → stale）。同じ物の入れ直しでは通る
+    #[test]
+    fn legacy_id_follows_slot_changes() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let chest = t.by_name("minecraft:iron_chestplate").expect("胸当て").id;
+        let dia = t.by_name("minecraft:diamond_chestplate").expect("ダイヤ").id;
+        let shield = t.by_name("minecraft:shield").expect("盾").id;
+        let take = |id: i32, sid: i32, c: u8, s: u8| Request { id, actions: vec![Action::Take { count: 1, src: slot(c, s, sid), dst: slot(cid::CURSOR, 0, 0) }], filters: vec![] };
+        let mut inv = PlayerInventory::default();
+        inv.set(Inv::Armor, 1, Some(st(chest, 1)));
+        inv.set(Inv::Offhand, 0, Some(st(shield, 1)));
+        // 左手は入れ物 34 の枠 1 で来る
+        inv.note_legacy(-10, &[(cid::ARMOR, 1), (cid::OFFHAND, 1)]);
+        // 同じ物を入れ直す（スクリプト・/replaceitem）: 番号は変わらないので、legacy の番号のまま通る
+        inv.set(Inv::Armor, 1, Some(st(chest, 1)));
+        inv.set(Inv::Offhand, 0, Some(st(shield, 1)));
+        let _ = inv.handle(&[take(-1, -10, cid::OFFHAND, 1)], &t, false, None);
+        assert!(!inv.rejected, "左手を legacy の番号で外せない");
+        assert_eq!(inv.get(Inv::Ui, 0).map(|x| x.id), Some(shield));
+        // 別の物に入れ替えたら、古い legacy の番号では通らない
+        inv.set(Inv::Armor, 1, Some(st(dia, 1)));
+        inv.ui[0] = None;
+        let _ = inv.handle(&[take(-3, -10, cid::ARMOR, 1)], &t, false, None);
+        assert!(std::mem::take(&mut inv.rejected));
+        assert_eq!(std::mem::take(&mut *inv.stale.borrow_mut()), vec![(Inv::Armor, 1)]);
+        assert_eq!(inv.get(Inv::Armor, 1).map(|x| x.id), Some(dia));
+    }
+
+    /// 同じ物の入れ直しは番号を変えない（BDS 1.26.70.3: /replaceitem を 2 回しても同じ番号）。数・種類・NBT が違えば新しい番号
+    #[test]
+    fn set_keeps_id_for_identical_item() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let shield = t.by_name("minecraft:shield").expect("盾").id;
+        let dirt = t.by_name("minecraft:dirt").expect("土").id;
+        let mut inv = PlayerInventory::default();
+        for (which, n) in [(Inv::Offhand, 0usize), (Inv::Armor, 1), (Inv::Main, 2)] {
+            let a = inv.set(which, n, Some(st(shield, 1)));
+            let b = inv.set(which, n, Some(st(shield, 1)));
+            assert_eq!(a, b, "{which:?} 同じ物で番号が変わった");
+            // NBT のキー順・空の compound は同じ物
+            let c = inv.set(which, n, Some(Stack { nbt: Some(Compound::new()), ..st(shield, 1) }));
+            assert_eq!(a, c);
+            let named = Stack { nbt: Some(Compound::new().with("Damage", Value::Int(3))), ..st(shield, 1) };
+            let d = inv.set(which, n, Some(named.clone()));
+            assert_ne!(a, d, "{which:?} 違う物なのに番号が同じ");
+            assert_eq!(inv.set(which, n, Some(named)), d);
+        }
+        // 消してから同じ tick のうちに同じ物を入れ直す（アドオンの鯖移動: clearAll → setItem）: 元の番号に戻る
+        for (which, n) in [(Inv::Offhand, 0usize), (Inv::Armor, 1), (Inv::Main, 2)] {
+            inv.end_tick();
+            let a = inv.set(which, n, Some(st(shield, 1)));
+            inv.end_tick();
+            assert_eq!(inv.set(which, n, None), 0);
+            assert_eq!(inv.set(which, n, Some(st(shield, 1))), a, "{which:?} 消して入れ直したら番号が変わった");
+            // 別の物を挟んでも、tick の頭にあった物が戻れば元の番号
+            assert_ne!(inv.set(which, n, Some(st(dirt, 1))), a);
+            assert_eq!(inv.set(which, n, Some(st(shield, 1))), a);
+            // tick をまたいだら（空がクライアントに届いているので）新しい番号
+            inv.set(which, n, None);
+            inv.end_tick();
+            assert_ne!(inv.set(which, n, Some(st(shield, 1))), a);
+        }
+        // 元の番号がほかの枠で生きているときは使い回さない
+        inv.end_tick();
+        let a = inv.set(Inv::Main, 20, Some(st(shield, 1)));
+        inv.end_tick();
+        inv.set(Inv::Main, 20, None);
+        inv.main[21] = Some(Stack { stack_id: a, ..st(shield, 1) });
+        assert_ne!(inv.set(Inv::Main, 20, Some(st(shield, 1))), a);
+        inv.end_tick();
+        let a = inv.set(Inv::Main, 5, Some(st(dirt, 3)));
+        assert_eq!(inv.set(Inv::Main, 5, Some(st(dirt, 3))), a);
+        assert_ne!(inv.set(Inv::Main, 5, Some(st(dirt, 4))), a);
+        assert_eq!(inv.set(Inv::Main, 5, None), 0);
+        assert_ne!(inv.set(Inv::Main, 5, Some(st(dirt, 4))), 0);
+    }
+
+    /// クライアントへ送らない NBT（アイテムの動的プロパティ = karo_dp など）だけが違う物の入れ直しは、番号を変えない。
+    /// クライアントから見ると「同じ物」なので、番号を付け直すとサーバーだけ番号が進む（スクリプトが装備の動的プロパティを
+    /// 書き換えて setEquipment し直すたびにずれる）。入る物は新しい方
+    #[test]
+    fn set_keeps_id_when_only_server_side_nbt_differs() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let shield = t.by_name("minecraft:shield").expect("盾").id;
+        let dp = |n: i32| Compound::new().with("karo_dp", Value::Compound(Compound::new().with("x", Value::Int(n))));
+        let mut inv = PlayerInventory::default();
+        for (which, n) in [(Inv::Offhand, 0usize), (Inv::Armor, 1), (Inv::Main, 2)] {
+            let a = inv.set(which, n, Some(st(shield, 1)));
+            // 動的プロパティが付いた・値が変わった・消えた: どれも番号は同じ
+            assert_eq!(inv.set(which, n, Some(Stack { nbt: Some(dp(1)), ..st(shield, 1) })), a, "{which:?}");
+            assert_eq!(inv.get(which, n).and_then(|x| x.nbt.clone()), Some(dp(1)), "入る物は新しい方");
+            assert_eq!(inv.set(which, n, Some(Stack { nbt: Some(dp(2)), ..st(shield, 1) })), a);
+            assert_eq!(inv.get(which, n).and_then(|x| x.nbt.clone()), Some(dp(2)));
+            assert_eq!(inv.set(which, n, Some(st(shield, 1))), a);
+            // 見える所（Damage）も違えば新しい番号。そこから動的プロパティだけ変えても同じ番号
+            let worn = |d: i32| Stack { nbt: Some(dp(d).with("Damage", Value::Int(3))), ..st(shield, 1) };
+            let b = inv.set(which, n, Some(worn(1)));
+            assert_ne!(b, a, "{which:?} 見える所が違うのに番号が同じ");
+            assert_eq!(inv.set(which, n, Some(worn(2))), b);
+            // 消して同じ tick のうちに、動的プロパティだけ違う物を入れ直しても元の番号
+            inv.end_tick();
+            inv.set(which, n, None);
+            assert_eq!(inv.set(which, n, Some(worn(9))), b);
+        }
+        // same_to_client: 数が違えば別の物・送らないキーだけの NBT は「NBT なし」と同じ
+        let a = st(shield, 1);
+        assert!(a.same_to_client(&Stack { nbt: Some(dp(5)), ..st(shield, 1) }));
+        assert!(!a.same_to_client(&st(shield, 2)));
+        assert!(!a.same_to_client(&Stack { nbt: Some(Compound::new().with("Damage", Value::Int(1))), ..st(shield, 1) }));
+        assert!(a.same_to_client(&Stack { nbt: Some(Compound::new().with(crate::game::item_dp::BDS_KEY, Value::Compound(Compound::new()))), ..st(shield, 1) }));
     }
 }

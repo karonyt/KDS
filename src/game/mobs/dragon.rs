@@ -903,10 +903,11 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             m.fight.bar.remove(&v);
             out.push(v, boss_event(drid, 2, title, 0.0));
         }
-        if (hp - m.fight.bar_hp).abs() > 0.001 {
+        if (hp - m.fight.bar_hp).abs() > 0.001 || now % 20 == 0 {
             m.fight.bar_hp = hp;
             for &v in &m.fight.bar {
                 out.push(v, boss_event(drid, 0, title, hp));
+                out.push(v, boss_event(drid, 4, title, hp));
             }
         }
     }

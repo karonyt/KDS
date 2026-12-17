@@ -108,7 +108,10 @@ impl Packs {
     pub fn load(server_root: &Path, world_root: Option<&Path>, required: bool) -> Self {
         let mut out = Packs { list: vec![], required };
         let Some(world_root) = world_root else { return out };
-        let Ok(text) = std::fs::read(world_root.join("world_resource_packs.json")) else { return out };
+        // KARO_RP_LIST=<world_resource_packs.json と同じ形のファイル>: 配るリソースパックの一覧をワールドのものでなくこれにする
+        // （入口につないだ本体どうしで、入るときに配るパックをそろえる。KARO_BP_LIST と対）
+        let list = std::env::var("KARO_RP_LIST").ok().filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| world_root.join("world_resource_packs.json"));
+        let Ok(text) = std::fs::read(&list) else { return out };
         let Ok(want) = serde_json::from_slice::<serde_json::Value>(&text) else {
             eprintln!("リソースパック: world_resource_packs.json を読めない");
             return out;

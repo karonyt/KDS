@@ -237,11 +237,22 @@ pub fn molang_version(mev: u64) -> i32 {
 }
 
 /// フォルダを readdir の順・深さ優先で歩き、.json を (相対パス, 中身) で返す（BDS と同じ順）。
+fn sort_names() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("KARO_BP_SORT").as_deref() == Ok("1"))
+}
+
 pub fn walk_json(root: &Path, sub: &str) -> Vec<(PathBuf, J)> {
     let mut out = vec![];
     fn rec(d: &Path, out: &mut Vec<(PathBuf, J)>) {
         let Ok(rd) = std::fs::read_dir(d) else { return };
-        for e in rd.flatten() {
+        let mut ents: Vec<_> = rd.flatten().collect();
+        // KARO_BP_SORT=1: ファイル名の順に読む。ふつうは readdir の順（BDS と同じ）だが、それは機（ファイルシステム）ごとに違うので、
+        // 入口につなぐ本体どうしでブロック・アイテムの番号（= 一覧のハッシュ）をそろえるときだけ指定する
+        if sort_names() {
+            ents.sort_by_key(|e| e.file_name());
+        }
+        for e in ents {
             let p = e.path();
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() || (ft.is_symlink() && p.is_dir()) {
@@ -271,9 +282,21 @@ fn manifest(dir: &Path) -> Option<(String, String, String, u64)> {
     Some((h["uuid"].as_str()?.to_ascii_lowercase(), v, name, version_num(&h["min_engine_version"])))
 }
 
-/// world_behavior_packs.json の順に、置き場所からパックを探す。
+/// world_behavior_packs.json の順に、置き場所からパックを探す。スクリプト・ストラクチャーが使う（KARO_BP_LIST は見ない）。
 pub fn find_packs(server_root: &Path, world: &Path) -> Vec<Pack> {
-    let Some(want) = std::fs::read(world.join("world_behavior_packs.json")).ok().and_then(|b| parse_json(&b)) else { return vec![] };
+    find_packs_in(server_root, &world.join("world_behavior_packs.json"))
+}
+
+/// 定義（アイテム・ブロック・モブ）を読むパックの一覧。KARO_BP_LIST=<world_behavior_packs.json と同じ形のファイル> があればそれ、無ければワールドの。
+/// 入口につないだ本体どうしで、アイテム・ブロックの一覧（catalog）をそろえてロード画面なしで移れるようにする（全部の本体が同じ一覧を持つ）。
+/// **スクリプトは見ない**（スクリプトは find_packs = そのワールド自身の一覧。12/16 これを共有して Earth 専用のコマンドが全サーバーで使えてしまった）
+pub fn find_packs_defs(server_root: &Path, world: &Path) -> Vec<Pack> {
+    let list = std::env::var("KARO_BP_LIST").ok().filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| world.join("world_behavior_packs.json"));
+    find_packs_in(server_root, &list)
+}
+
+fn find_packs_in(server_root: &Path, list: &Path) -> Vec<Pack> {
+    let Some(want) = std::fs::read(list).ok().and_then(|b| parse_json(&b)) else { return vec![] };
     let mut dirs = vec![server_root.join("behavior_packs"), server_root.join("development_behavior_packs")];
     if let Ok(extra) = std::env::var("KARO_BP_DIRS") {
         dirs.extend(extra.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
@@ -352,7 +375,7 @@ pub fn comp(kv: Vec<(&str, Value)>) -> Value {
 
 fn load(server_root: &Path, world: &Path) -> Option<Addons> {
     let t = std::time::Instant::now();
-    let packs = find_packs(server_root, world);
+    let packs = find_packs_defs(server_root, world);
     if packs.is_empty() {
         return None;
     }

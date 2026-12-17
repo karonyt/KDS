@@ -423,6 +423,87 @@ fn keys(db: &Path) -> R<()> {
 }
 
 /// キーが前置き（文字。chunk:tag と書けばチャンクのその tag）で始まる記録を、NBT として読めれば中身を出す。
+/// ネザーの要塞のブロック（ネザーレンガ・柵・階段）をチャンクごとに数える（12/16 KDS に移る前のワールドの要塞の範囲を作るため）。
+/// out: 「cx cz レンガ 柵 階段 最小y 最大y」の行。out.chunks: ネザーにあるチャンクの全部（「cx cz」）
+fn fortress_scan(db: &Path, out: &Path) -> R<()> {
+    use karo_server::proto::io::Reader;
+    use karo_server::proto::nbt::{self, Enc, Value};
+    use std::io::Write;
+    let mut per: std::collections::BTreeMap<(i32, i32), [i32; 5]> = Default::default();
+    let mut chunks: std::collections::BTreeSet<(i32, i32)> = Default::default();
+    for r in DbIter::open(db, filter_for(db))? {
+        let r = r?;
+        let Some(k) = bedrock::parse_chunk_key(&r.key) else { continue };
+        if k.pos.dim != 1 {
+            continue;
+        }
+        chunks.insert((k.pos.x, k.pos.z));
+        if k.tag != bedrock::TAG_SUBCHUNK {
+            continue;
+        }
+        let Some(sc) = bedrock::decode_subchunk(&r.value) else { continue };
+        let sy = sc.y.map(|y| y as i32).or(k.sub.map(|y| y as i32)).unwrap_or(0);
+        let Some(l) = sc.layers.first() else { continue };
+        let kinds: Vec<Option<usize>> = l
+            .palette
+            .iter()
+            .map(|pb| {
+                let mut rd = Reader::new(pb);
+                let name = match nbt::read_root(&mut rd, Enc::LittleEndian) {
+                    Ok((_, Value::Compound(c))) => match c.get("name") {
+                        Some(Value::String(n)) => n.clone(),
+                        _ => String::new(),
+                    },
+                    _ => String::new(),
+                };
+                match name.as_str() {
+                    "minecraft:nether_brick" => Some(0),
+                    "minecraft:nether_brick_fence" => Some(1),
+                    "minecraft:nether_brick_stairs" => Some(2),
+                    _ => None,
+                }
+            })
+            .collect();
+        if kinds.iter().all(|x| x.is_none()) {
+            continue;
+        }
+        let bits = l.bits() as usize;
+        if bits == 0 {
+            // 1 種類だけのサブチャンク（全部その種類）
+            if let Some(Some(kd)) = kinds.first() {
+                let e = per.entry((k.pos.x, k.pos.z)).or_insert([0, 0, 0, i32::MAX, i32::MIN]);
+                e[*kd] += 4096;
+                e[3] = e[3].min(sy * 16);
+                e[4] = e[4].max(sy * 16 + 15);
+            }
+            continue;
+        }
+        let per_word = 32 / bits;
+        let mask = (1u32 << bits) - 1;
+        for i in 0..4096usize {
+            let w = l.words.get(i / per_word).copied().unwrap_or(0);
+            let v = ((w >> ((i % per_word) * bits)) & mask) as usize;
+            if let Some(Some(kd)) = kinds.get(v) {
+                let y = sy * 16 + (i & 15) as i32;
+                let e = per.entry((k.pos.x, k.pos.z)).or_insert([0, 0, 0, i32::MAX, i32::MIN]);
+                e[*kd] += 1;
+                e[3] = e[3].min(y);
+                e[4] = e[4].max(y);
+            }
+        }
+    }
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out)?);
+    for ((x, z), e) in &per {
+        writeln!(f, "{x} {z} {} {} {} {} {}", e[0], e[1], e[2], e[3], e[4])?;
+    }
+    let mut g = std::io::BufWriter::new(std::fs::File::create(out.with_extension("chunks"))?);
+    for (x, z) in &chunks {
+        writeln!(g, "{x} {z}")?;
+    }
+    eprintln!("ネザーのチャンク {}・要塞のブロックのあるチャンク {}", chunks.len(), per.len());
+    Ok(())
+}
+
 fn dump(db: &Path, prefix: &str, max: usize) -> R<()> {
     use karo_server::proto::io::Reader;
     use karo_server::proto::nbt::{self, Enc};
@@ -516,8 +597,20 @@ fn block(world: &Path, x: i32, y: i32, z: i32) -> R<()> {
     let stone = blocks.default_of("minecraft:stone").unwrap().network_hash;
     let w = karo_server::world::source::KwfWorld::open(world, &blocks)?;
     match w.block_at([x, y, z], &blocks, air, stone) {
-        Some(h) => println!("{x} {y} {z}: {}", w.describe(h)),
+        Some(h) => {
+            println!("{x} {y} {z}: {}", w.describe(h));
+            if let Some(b) = blocks.by_hash(h) {
+                let st: Vec<String> = b.states.0.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
+                println!("  状態: {}", st.join(", "));
+            }
+        }
         None => println!("{x} {y} {z}: チャンクが無い"),
+    }
+    if let Some((_, l1)) = w.layers_at([x, y, z], &blocks, air, stone) {
+        if let Some(b) = blocks.by_hash(l1) {
+            let st: Vec<String> = b.states.0.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
+            println!("  2 層目: {} [{}]", b.name, st.join(", "));
+        }
     }
     Ok(())
 }
@@ -932,6 +1025,7 @@ fn main() -> R<()> {
         }
         Some("dump") => dump(&p(2), a.get(3).map(String::as_str).unwrap_or(""), a.get(4).and_then(|v| v.parse().ok()).unwrap_or(5)),
         Some("unknown") => unknown(&p(2)),
+        Some("fortress-scan") => fortress_scan(&p(2), &p(3)),
         Some("block") => {
             let n = |i: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
             block(&p(2), n(3), n(4), n(5))

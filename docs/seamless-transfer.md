@@ -17,6 +17,11 @@ KARO_GATE=/run/karo/lobby.sock KARO_WORLD=... karo-server
 KARO_GATE=/run/karo/earth.sock KARO_WORLD=... karo-server
 ```
 
+入口の受け口（TCP と UDP の組）は `KARO_GATE_PORTS="lobby=19147/19147/31150,earth=19134/19134/30200"`（`本体の名前=TCP[/UDP[/外のUDP]]`）で増やせる。
+その口から入った人の最初の行き先がその本体になる（無ければ `KARO_PORT` の 1 つ・行き先は最初の本体）。ほかの機の本体は
+`KARO_GATE_SERVERS="shigen3=tcp:100.x.x.x:39137"`・本体側 `KARO_GATE=tcp:100.x.x.x:39137`（TCP には認証が無い。Tailscale のアドレスだけで待ち受ける）。
+Java 版の中継（`KARO_GATE_JAVA`）は口を増やしても 1 つだけ。
+
 `KARO_GATE_SERVERS` が無ければ今までどおり（本体は `KARO_GATE` の 1 つ）。本体ごとの入れ替え（SIGUSR1）もそのまま使える。
 
 ## 移し方

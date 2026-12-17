@@ -1,0 +1,31 @@
+--- main.go.orig
++++ main.go
+@@ -90,7 +90,17 @@
+ 			n, _ := strconv.Atoi(x)
+ 			want[uint32(n)] = true
+ 		}
++		all := d == "all"
+ 		dialer.PacketFunc = func(h packet.Header, payload []byte, src, dst net.Addr) {
++			if all {
++				// 全部: 番号・向き（src が自分なら送り）・長さ・頭 48 バイト
++				n := len(payload)
++				if n > 48 {
++					n = 48
++				}
++				fmt.Printf("PK %d src=%.24s len=%d %x\n", h.PacketID, src.String(), len(payload), payload[:n])
++				return
++			}
+ 			if want[h.PacketID] {
+ 				fmt.Printf("RAW %d %s %x\n", h.PacketID, src, payload)
+ 			}
+@@ -415,6 +425,10 @@
+ 	if mode == "ohe" {
+ 		oheTest(conn, gd, name, cmd)
+ 	}
++	// 防具・左手が外せない件（legacy.go）
++	if mode == "legacy" {
++		legacyTest(conn, gd, name, cmd)
++	}
+ 	// sendcommandfeedback（cfb.go）
+ 	if mode == "cfb" {
+ 		cfbTest(conn, name, cmd)

@@ -445,6 +445,20 @@ fn same_value(a: &Value, b: &Value) -> bool {
             };
             n(a) == n(b)
         }
+        // 小数も型（Float・Double）が違っても値が同じなら同じ。整数と小数でも 1 と 1.0 は同じ（サーバーごとに作った品が重ならなかった。12/16 ガラムマサラ）
+        (Value::Byte(_) | Value::Short(_) | Value::Int(_) | Value::Long(_) | Value::Float(_) | Value::Double(_), Value::Byte(_) | Value::Short(_) | Value::Int(_) | Value::Long(_) | Value::Float(_) | Value::Double(_)) => {
+            let n = |v: &Value| match v {
+                Value::Byte(v) => *v as f64,
+                Value::Short(v) => *v as f64,
+                Value::Int(v) => *v as f64,
+                Value::Long(v) => *v as f64,
+                Value::Float(v) => *v as f64,
+                Value::Double(v) => *v,
+                _ => f64::NAN,
+            };
+            let (x, y) = (n(a), n(b));
+            x == y || (x as f32 == y as f32)
+        }
         _ => a == b,
     }
 }
@@ -452,6 +466,12 @@ fn same_value(a: &Value, b: &Value) -> bool {
 /// キーの順番によらず比べる（BDS の保存はキーが並べ替えられている）。
 pub fn same_compound(a: &Compound, b: &Compound) -> bool {
     a.0.len() == b.0.len() && a.0.iter().all(|(k, v)| b.get(k).is_some_and(|w| same_value(v, w)))
+}
+
+/// same_compound と同じだが、skip が true を返すキー（いちばん上の段だけ）は無いものとして比べる。
+pub fn same_compound_except(a: &Compound, b: &Compound, skip: impl Fn(&str) -> bool) -> bool {
+    let n = |c: &Compound| c.0.iter().filter(|(k, _)| !skip(k)).count();
+    n(a) == n(b) && a.0.iter().filter(|(k, _)| !skip(k)).all(|(k, v)| b.get(k).is_some_and(|w| same_value(v, w)))
 }
 
 /// アイテムの NBT が同じか（重ねられるか）。無しと空の compound は同じ・空のリストは型によらず同じ・キーの順番は見ない。

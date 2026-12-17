@@ -130,6 +130,15 @@ fn riding_link_pk(s: &Session) -> Option<Vec<u8>> {
 }
 
 /// セッションに溜まった出来事を処理して、配るパケットを積む。
+/// 入れ替えで引き継いだ人の「入った」をスクリプトへ渡すまでの、起動からの秒数（Earth の core-mirror の読み込みは約 12 秒）
+const LATE_JOIN_SECS: f32 = 25.0;
+
+/// この本体が動き始めてからの秒数（最初に呼ばれた時から数える）
+fn uptime_secs() -> f32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
+}
+
 pub fn process(
     sessions: &mut HashMap<ConnId, Session>,
     shared: &super::session::Shared,
@@ -140,6 +149,17 @@ pub fn process(
 ) {
     for s in sessions.values_mut() {
         s.tick = tick;
+    }
+    // 入れ替えで引き継いだ人の「入った」は、起動から LATE_JOIN_SECS 秒たってからスクリプトへ渡す
+    if uptime_secs() >= LATE_JOIN_SECS {
+        for s in sessions.values() {
+            if s.late_join {
+                crate::script::on_join(s);
+            }
+        }
+        for s in sessions.values_mut() {
+            s.late_join = false;
+        }
     }
     // スクリプトの before イベントが読むワールドの入口（src/script/events.rs）
     crate::script::events::frame(sessions, shared, out, ents, rng, tick);
@@ -180,8 +200,16 @@ pub fn process(
             let _dim = super::dim::enter(me.dim);
             match ev {
                 Event::Joined => {
-                    // スクリプト（playerJoin・playerSpawn。src/script）
-                    crate::script::on_join(me);
+                    // スクリプト（playerJoin・playerSpawn。src/script）。入れ替え直後に引き継いだ人は、アドオン（Earth の core-mirror）が
+                    // Core のデータを読み終わるまで待つ。待たずに渡すと「サーバのデータを読み込み中です」で切断された（12/16 運営）
+                    if me.resumed && uptime_secs() < LATE_JOIN_SECS {
+                        if let Some(m) = sessions.get_mut(&id) {
+                            m.late_join = true;
+                        }
+                    } else {
+                        crate::script::on_join(me);
+                    }
+                    let me = &sessions[&id];
                     crate::plugins::on_join(me);
                     crate::script::events::bind_conn(id, me.runtime_id);
                     // 自分を全員（自分も含む）の一覧へ。ほかの人を自分へ。
@@ -341,7 +369,8 @@ pub fn process(
                     let me = &sessions[&id];
                     // スクリプトの beforeEvents.playerBreakBlock（止めたら元に戻す。src/script/events.rs）
                     if old != shared.air && crate::script::events::break_before(me, shared, p, old) {
-                        out.push(id, pk::update_block(p, old));
+                        eprintln!("[壊す] スクリプトが止めた {} {:?}", me.identity.display_name, p);
+                        super::blocks::resend_frame(shared, p, out, id);
                         if let Some(me) = sessions.get_mut(&id) {
                             super::anticheat::movement::note_cancel(me, p, false);
                         }
@@ -362,11 +391,12 @@ pub fn process(
                         && w.set_block(p, left, &shared.blocks, shared.air, shared.fallback_block);
                     let now = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
                     if !ok {
+                        eprintln!("[壊す] 壊せない {} {:?} old={old} 許可={} 能力で禁止={} モード={} 硬さ={hard}", me.identity.display_name, p, may_edit(me, shared, p), me.ability_denied(crate::proto::packets::ability::MINE), me.game_mode);
                         super::anticheat::blocks::blog(me, "壊せない(Event::Break)", p, format_args!("old={old} may_edit={} denied={}", may_edit(me, shared, p), me.ability_denied(crate::proto::packets::ability::MINE)));
                         if std::env::var_os("KARO_DEBUG").is_some() {
                             eprintln!("壊せない: {:?} {} mode={} hard={hard} pos={:?} hp={} perm={:?} denied={}", p, shared.blocks.by_hash(old).map(|b| b.name.as_str()).unwrap_or("?"), me.game_mode, me.position, me.health, me.permission, denied(me, shared, p));
                         }
-                        out.push(id, pk::update_block(p, now));
+                        super::blocks::resend_frame(shared, p, out, id);
                         continue;
                     }
                     out.broadcast(sessions, &pk::update_block(p, now), None);
@@ -410,6 +440,11 @@ pub fn process(
                         wear_held(sessions.get_mut(&id).unwrap(), shared, out, id, hard);
                     }
                     crate::script::events::broke(&sessions[&id], shared, p, old, held_before.as_ref());
+                    // 安全策（12/15 ゴーストブロック）: 壊したあとのイベント・スクリプトで位置のブロックが入れ替わっていたら、壊した本人へ本当の状態を送り直す
+                    let after = shared.world().and_then(|w| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(shared.air);
+                    if after != now {
+                        super::blocks::resend_frame(shared, p, out, id);
+                    }
                 }
                 Event::Drop(stacks) => {
                     let (pos, yaw, pitch) = (me.position, me.yaw, me.pitch);
@@ -593,6 +628,21 @@ pub fn process(
                     crate::script::events::used(me, shared);
                     super::survival::click_air(sessions.get_mut(&id).unwrap(), shared);
                     super::mobs::ride::boost(ents, sessions, shared, id, out);
+                }
+                Event::LegacySlots(lid, slots) => {
+                    // legacy の取引が積んだ出来事（上の UseAir など）は処理し終えた: 枠の今の番号を覚える
+                    let s = sessions.get_mut(&id).unwrap();
+                    s.inv.note_legacy(lid, &slots);
+                    // 一覧にある防具・左手の枠は、クライアントが見込みで変えた枠。今の中身を tick の境目に送る（着られなかった =
+                    // スクリプトが itemUse を止めた・束縛の呪い・死んでいる、のときに、クライアントだけ着たままにしない。
+                    // 着られたときは click_air がもう送っていて、同じ物がもう 1 回届くだけ。PocketMine-MP も一覧の枠は必ず送り直す）
+                    for &(c, n) in &slots {
+                        match c {
+                            super::inventory::cid::ARMOR if (n as usize) < s.inv.armor.len() => s.pending_slots.push(super::session::PENDING_ARMOR + n as usize),
+                            super::inventory::cid::OFFHAND => s.pending_slots.push(super::session::PENDING_OFFHAND),
+                            _ => {}
+                        }
+                    }
                 }
                 Event::RideBoost => super::mobs::ride::boost(ents, sessions, shared, id, out),
                 Event::Traded(villager, done) => {

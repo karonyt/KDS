@@ -116,6 +116,16 @@ pub fn structures_at(dim: i32, x: i32, y: i32, z: i32) -> Vec<String> {
         .collect()
 }
 
+/// その場所が、この地形生成が作ったネザー要塞の部品の箱の中か（Java の getStructureWithPieceAt(NETHER_FORTRESS)。要塞の湧きに使う）
+pub fn fortress_piece_at(x: i32, y: i32, z: i32) -> bool {
+    let Some(Server::Vanilla { shared, .. }) = get_dim(1) else { return false };
+    let st = &shared.ow.structures;
+    st.starts_in_chunk(&shared.ow.dim, x.div_euclid(16), z.div_euclid(16))
+        .iter()
+        .filter(|s| s.bb.inside(x, y, z) && st.key_of(s).ends_with("fortress"))
+        .any(|s| s.pieces.iter().any(|p| p.core().bb.inside(x, y, z)))
+}
+
 /// 次元ごと（0 地上・1 ネザー・2 エンド）
 pub fn get_dim(dim: i32) -> Option<&'static Server> {
     if dim == 0 {

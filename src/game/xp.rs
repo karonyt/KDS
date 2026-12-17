@@ -63,6 +63,8 @@ pub fn level_of(total: i32) -> (i32, f32) {
     (lvl, ((total - for_levels(lvl)) as f32 / need as f32).clamp(0.0, 1.0))
 }
 
+/// オーブの箱の幅の半分（水の判定と同じ 0.25 角。位置は箱の下の端）
+const XP_HALF: f32 = 0.125;
 /// オーブの大きさの分け方（dragonfly の orbSplitSizes）。
 const SPLIT: [i32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1];
 
@@ -196,7 +198,7 @@ impl Orbs {
             }
             // 動く（落ちている物と同じ。水の中なら流れに押されて浮く＝src/game/fluid_push.rs。オーブの BDS での測りはまだ）
             let wet = world.and_then(|w| {
-                let mut get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                let mut get = |p: [i32; 3]| super::fluid_push::merge(shared, w.layers_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or((shared.air, shared.air)));
                 super::fluid_push::touching(shared, &mut get, o.pos, 0.125, o.pos[1], 0.25)
                     .then(|| super::fluid_push::push(shared, &mut get, o.pos, 0.125, o.pos[1], 0.25))
             });
@@ -206,6 +208,26 @@ impl Orbs {
             }
             let mut np = [o.pos[0] + o.vel[0], o.pos[1] + o.vel[1], o.pos[2] + o.vel[2]];
             o.on_ground = false;
+            // 横と上の当たり判定（壁・天井を抜けない）。前は下（床）しか見ておらず、人へ寄るときに壁を抜けていた（12/17 運営「経験値オーブが壁を貫通する」）。
+            // もう埋まっているオーブ（ピストン・置かれたブロック）は止めない（落ちている物と同じ）
+            if let Some(w) = world {
+                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                let hits = |get: &mut dyn FnMut([i32; 3]) -> u32, c: [f32; 3]| super::fluid_push::box_hits(shared, &mut |q| get(q), c, XP_HALF, c[1], 2.0 * XP_HALF);
+                if !hits(&mut get, o.pos) {
+                    if hits(&mut get, [np[0], o.pos[1], o.pos[2]]) {
+                        np[0] = o.pos[0];
+                        o.vel[0] = 0.0;
+                    }
+                    if hits(&mut get, [np[0], o.pos[1], np[2]]) {
+                        np[2] = o.pos[2];
+                        o.vel[2] = 0.0;
+                    }
+                    if o.vel[1] > 0.0 && hits(&mut get, [np[0], np[1], np[2]]) {
+                        np[1] = o.pos[1];
+                        o.vel[1] = 0.0;
+                    }
+                }
+            }
             if let Some(w) = world {
                 let (bx, bz) = (np[0].floor() as i32, np[2].floor() as i32);
                 for by in [np[1].floor() as i32, np[1].floor() as i32 - 1] {
@@ -236,6 +258,10 @@ impl Orbs {
             if moved > 0.0025 {
                 o.sent_pos = o.pos;
                 out.broadcast_later(move_abs(o.rid, o.pos, o.on_ground));
+                // クライアントは経験値オーブを自分でも動かす（水の流れは入らない）。流されている間は速さも送る
+                if wet.is_some_and(|(d, _)| d > 0.0) {
+                    out.broadcast_later(crate::proto::packets::set_actor_motion(o.rid, o.vel, 0));
+                }
             }
             // 吸われる（体の箱 0.6×1.8 とオーブの箱 0.25 が重なる）。寄っている人だけでなく、重なった人なら誰でも（前は寄る相手を 1 秒に 1 回しか探さず、足元に出たオーブは拾えなかった）。
             // BDS 1.26.70.3 は 100 個を足元に出すと出した速さのまま拾う（2 tick に 1 個の間隔はない）

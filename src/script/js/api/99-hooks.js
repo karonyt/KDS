@@ -212,7 +212,9 @@
     let roDepth = 0;
     const roLater = [];
     const RO_OK = new Set(["w1_us", "w1_prof", "bprof", "block", "inv_get", "item_info", "item_replaced", "item_bds", "item_legacy_over", "item_lk_addon", "item_lks", "potions_bds", "vars", "sb", "log", "http", "bes_cap", "dp_get", "dp_set", "dp_keys", "dp_bytes", "dp_clear", "script_event", "cmd_register",
-        "players", "eget", "ef", "entities", "missing", "emitted", "time", "spawn", "ev_sub", "erid", "effects", "view_hit", "comp", "evel", "einfo", "brid", "cloaded", "perm", "query", "ematch", "perm_find", "block_all", "btop", "sign_get", "sign_info", "c_size", "c_get", "c_list", "c_empty", "item_all", "ench_defs", "carry_need", "eloc", "htag", "etags"]);
+        "players", "eget", "ef", "entities", "missing", "emitted", "time", "spawn", "ev_sub", "erid", "effects", "view_hit", "comp", "evel", "einfo", "brid", "cloaded", "perm", "query", "ematch", "perm_find", "block_all", "btop", "sign_get", "sign_info", "c_size", "c_get", "c_list", "c_empty", "item_all", "ench_defs", "carry_need", "eloc", "htag", "etags",
+        // 飛び道具の撃った者（EntityProjectileComponent.owner）は読むだけ。BDS も before の中で読める。外していた間、ハンターの体力・盾・モンスターの処理が毎回例外で止まっていた（12/17）
+        "proj_owner"]);
     const RO_LATER = new Set(["msg", "title", "form", "close_forms"]);
     for (const k of Object.keys(N)) {
         const f = N[k];
