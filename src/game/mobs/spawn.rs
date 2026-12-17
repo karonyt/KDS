@@ -262,9 +262,11 @@ fn biome_tags() -> &'static std::collections::HashMap<u32, Vec<String>> {
 }
 
 /// その場所のバイオームのタグ（分からなければ None = ASSUMED_TAGS）
-/// 雨が降らない所か（ワールドが雨でも、乾いたバイオーム・雪になる寒いバイオームでは雨に当たらない。ticking/nature.rs の rained_on と同じタグ）
+/// 雨も雪も降らない乾いたバイオームか（日光で燃えるモブが雨の間も燃える所）。
+/// BDS 1.26.70.3 で撮った（12/17・雨・昼・空が見える所）: 砂漠・サバンナ・メサは燃えた。草原と雪原（ice_plains）は燃えず、雪原は晴れにすると燃えた
+/// （雪も雨と同じく燃えるのを止める。ticking/nature.rs の rained_on は雪の所も「雨に当たらない」に入れるが、燃えるのには使えない）
 pub fn no_rain_at(sh: &Shared, p: [i32; 3]) -> bool {
-    biome_tags_at(sh, p).is_some_and(|t| t.iter().any(|x| matches!(x.as_str(), "frozen" | "desert" | "mesa" | "savanna" | "nether" | "the_end")))
+    biome_tags_at(sh, p).is_some_and(|t| t.iter().any(|x| matches!(x.as_str(), "desert" | "mesa" | "savanna")))
 }
 
 pub fn biome_tags_at(sh: &Shared, p: [i32; 3]) -> Option<&'static [String]> {

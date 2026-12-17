@@ -3486,8 +3486,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         if water {
             mob.fire_ticks = 0;
         } else if d.burns && sky >= 12 && mob.age % 20 == 5 && (!raining || spawn::no_rain_at(shared, [mob.pos[0].floor() as i32, mob.pos[1].floor() as i32 + 1, mob.pos[2].floor() as i32])) {
-            // 雨の間は燃えないが、雨の降らないバイオーム（砂漠・メサ・サバンナ・雪の降る寒い所）では雨の間も燃える
-            // （minecraft.wiki Rain: "No rain occurs in dry biomes such as deserts and savannas"・"Mobs on fire are quenched on contact with rain"。
+            // 雨（雪も）の間は燃えないが、雨の降らない乾いたバイオーム（砂漠・メサ・サバンナ）では雨の間も燃える
+            // （minecraft.wiki Rain: "No rain occurs in dry biomes such as deserts and savannas"。BDS 1.26.70.3 で撮って確かめた: spawn::no_rain_at。
             //  12/16 運営: 資源5 で昼の外でもモブが燃えない。KDS はワールドの雨だけを見て、雨の間はどこでも燃やしていなかった）
             let e = mob.eye();
             let (x, y, z) = (e[0].floor() as i32, e[1].floor() as i32, e[2].floor() as i32);
