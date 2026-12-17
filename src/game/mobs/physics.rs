@@ -18,6 +18,8 @@ thread_local! {
 pub struct Terrain {
     /// 読んだブロックの覚え（tick をまたいで持つ。変わった所だけ sync で忘れる）
     memo: crate::game::redstone::kind::Map<[i32; 3], u32>,
+    /// 1 層目が水でないマスの「中が水か」（昆布・海草・2 層目が水）の覚え。memo と一緒に忘れる
+    wet: crate::game::redstone::kind::Map<[i32; 3], bool>,
     /// 列ごとの「空をさえぎるいちばん上のブロック」の y（日光・空の光）。ときどき消す
     sky: crate::game::redstone::kind::Map<(i32, i32), i32>,
     pub reads: u64,
@@ -31,6 +33,7 @@ const FULL: [[f32; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
 impl Terrain {
     pub fn clear(&mut self) {
         self.memo.clear();
+        self.wet.clear();
         self.seen = None;
     }
 
@@ -48,12 +51,14 @@ impl Terrain {
                     Some(n) => {
                         for p in self.buf.iter() {
                             self.memo.remove(p);
+                            self.wet.remove(p);
                             self.sky.remove(&(p[0], p[2]));
                         }
                         self.seen = Some(n);
                     }
                     None => {
                         self.memo.clear();
+                        self.wet.clear();
                         self.sky.clear();
                         self.buf.clear();
                         self.seen = Some(w.edit_seq());
@@ -62,6 +67,7 @@ impl Terrain {
             }
             None => {
                 self.memo.clear();
+                self.wet.clear();
                 self.buf.clear();
                 self.seen = Some(w.edit_seq());
             }
@@ -102,8 +108,23 @@ impl Terrain {
         let h = self.block(sh, p);
         sh.body.kinds.get(&h).copied()
     }
+    /// 水の中のマス。1 層目が水のほか、昆布・海草（2 層目が無くても水の中）と、2 層目が水のブロック（水を含んだ階段・サンゴなど）も水。
+    /// 前は 1 層目しか見ず、昆布・海草の生えた海の底を陸と見て、クモなど陸の敵が海の底に湧いて浮いてきた（12/16 運営: 資源4 の海の真ん中にクモ）
     pub fn is_water(&mut self, sh: &Shared, p: [i32; 3]) -> bool {
-        matches!(self.kind(sh, p), Some(Kind::Water(_)))
+        let h = self.block(sh, p);
+        if matches!(sh.body.kinds.get(&h), Some(Kind::Water(_))) {
+            return true;
+        }
+        if h == sh.air {
+            return false;
+        }
+        if let Some(&v) = self.wet.get(&p) {
+            return v;
+        }
+        let v = sh.blocks.by_hash(h).is_some_and(|b| matches!(b.name.as_str(), "minecraft:kelp" | "minecraft:seagrass"))
+            || sh.world().and_then(|w| w.layers_at(p, &sh.blocks, sh.air, sh.fallback_block)).is_some_and(|(_, l1)| matches!(sh.body.kinds.get(&l1), Some(Kind::Water(_))));
+        self.wet.insert(p, v);
+        v
     }
     /// 体が通れる（箱が無く、溶岩・火でない）。
     pub fn passable(&mut self, sh: &Shared, p: [i32; 3]) -> bool {
@@ -123,7 +144,8 @@ impl Terrain {
         if let Some(w) = sh.world() {
             // チャンクの 256 列をまとめて（サブチャンクの palette から。1 列ずつ上から block_at で下りると数百回読むので）
             let air = sh.air;
-            let mut stops = |h: u32| h != air && sh.tables.blocks.get(&h).is_none_or(|b| b.diffuse.is_none_or(|d| d > 0));
+            // 昆布・海草は表では光を通す（diffuse 0）が、中は水なので水と同じに止める（海面まで伸びた昆布の列で、空が海の底まで抜けていた）
+            let mut stops = |h: u32| h != air && (sh.tables.blocks.get(&h).is_none_or(|b| b.diffuse.is_none_or(|d| d > 0)) || sh.blocks.by_hash(h).is_some_and(|b| matches!(b.name.as_str(), "minecraft:kelp" | "minecraft:seagrass")));
             if let Some(tops) = w.column_tops(x >> 4, z >> 4, &mut stops, &sh.blocks, sh.fallback_block) {
                 let (bx, bz) = (x & !15, z & !15);
                 for (i, &t) in tops.iter().enumerate() {

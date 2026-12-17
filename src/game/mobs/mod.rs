@@ -694,7 +694,15 @@ impl Mob {
         ty(w, 42, 1);
         w.i16(300);
         // 眠っている村人は当たりを小さく（BDS 1.26.70.3: 幅 1・高さ 0.3。vlife.rs）
-        let (bw, bh) = if sleeping { (vlife::SLEEP_W, vlife::SLEEP_H) } else { (d.width, d.height) };
+        let (mut bw, mut bh) = if sleeping { (vlife::SLEEP_W, vlife::SLEEP_H) } else { (d.width, d.height) };
+        // 体の箱がほとんど無く（幅 0.2 未満）、当たりの箱（custom_hit_test）だけで触らせる独自モブは、クライアントへ送る大きさを当たりの箱に合わせる。
+        // 当たりの箱そのもの（118）は送らない（下の custom の所）ので、送らないとクライアントは 0.01 の箱でしか狙えない
+        // （12/16 運営: HUB のペットを撫でられない・一瞬撫でれた。ペットは collision_box 0.01・custom_hit_test 0.7×0.8）。
+        // ゲート（体の箱 1〜2）は変えない
+        if custom && !sleeping && bw < 0.2 && !d.hitboxes.is_empty() {
+            bw = d.hitboxes.iter().map(|b| b.w).fold(bw, f32::max);
+            bh = d.hitboxes.iter().map(|b| b.pivot[1] + b.h * 0.5).fold(bh, f32::max);
+        }
         ty(w, 53, 3);
         w.f32(bw * k);
         ty(w, 54, 3);
@@ -3477,7 +3485,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         }
         if water {
             mob.fire_ticks = 0;
-        } else if d.burns && sky >= 12 && !raining && mob.age % 20 == 5 {
+        } else if d.burns && sky >= 12 && mob.age % 20 == 5 && (!raining || spawn::no_rain_at(shared, [mob.pos[0].floor() as i32, mob.pos[1].floor() as i32 + 1, mob.pos[2].floor() as i32])) {
+            // 雨の間は燃えないが、雨の降らないバイオーム（砂漠・メサ・サバンナ・雪の降る寒い所）では雨の間も燃える
+            // （minecraft.wiki Rain: "No rain occurs in dry biomes such as deserts and savannas"・"Mobs on fire are quenched on contact with rain"。
+            //  12/16 運営: 資源5 で昼の外でもモブが燃えない。KDS はワールドの雨だけを見て、雨の間はどこでも燃やしていなかった）
             let e = mob.eye();
             let (x, y, z) = (e[0].floor() as i32, e[1].floor() as i32, e[2].floor() as i32);
             // 頭に何かかぶっていれば燃えず、かぶり物が傷む（gear.rs）

@@ -262,6 +262,11 @@ fn biome_tags() -> &'static std::collections::HashMap<u32, Vec<String>> {
 }
 
 /// その場所のバイオームのタグ（分からなければ None = ASSUMED_TAGS）
+/// 雨が降らない所か（ワールドが雨でも、乾いたバイオーム・雪になる寒いバイオームでは雨に当たらない。ticking/nature.rs の rained_on と同じタグ）
+pub fn no_rain_at(sh: &Shared, p: [i32; 3]) -> bool {
+    biome_tags_at(sh, p).is_some_and(|t| t.iter().any(|x| matches!(x.as_str(), "frozen" | "desert" | "mesa" | "savanna" | "nether" | "the_end")))
+}
+
 pub fn biome_tags_at(sh: &Shared, p: [i32; 3]) -> Option<&'static [String]> {
     let id = biome_at(sh, p)?;
     tags_of(id)
