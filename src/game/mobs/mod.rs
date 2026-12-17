@@ -1789,7 +1789,10 @@ impl Mobs {
     }
 
     /// そのチャンクにいる、残すモブを記録へ書く（記録にある知らない物はそのまま）。remove なら手放す。
-    fn store_chunk(&mut self, shared: &Shared, cx: i32, cz: i32, remove: bool, out: &mut Outbox) {
+    /// `read`: このチャンクの記録をいま読み込んである（記録のモブは self.list に出ている）。
+    /// 読み込んでいないチャンクを書くとき（残すモブが歩いて入った・save_all）は、記録にしかいないモブを捨てない。
+    /// 12/17 #1561: 読み込んでいないのに「知っている種類」を全部捨てて書き直し、Earth の防具立て 3 体が記録から消えていた。
+    fn store_chunk(&mut self, shared: &Shared, cx: i32, cz: i32, remove: bool, read: bool, out: &mut Outbox) {
         let Some(w) = shared.world() else { return };
         let d = crate::game::dim::current();
         let ids: Vec<u64> = self.list.values().filter(|m| m.chunk() == (cx, cz) && m.dim == d && !m.boss).map(|m| m.rid).collect();
@@ -1803,13 +1806,25 @@ impl Mobs {
         }
         // 記録の矢・トライデントは、読み戻してあれば今のもので置き換える（読んでいないチャンクの分はそのまま）
         let shots_read = self.shots_read.contains(&(d, cx, cz));
+        let live: HashSet<u64> = if read { HashSet::new() } else { self.list.keys().copied().collect() };
         let mut keep: Vec<Compound> = old
             .map(|r| crate::world::source::read_block_entities(&r))
             .unwrap_or_default()
             .into_iter()
             .filter(|c| {
                 let id = c.str("identifier").unwrap_or("");
-                tables().find(id).is_none() && !(shots_read && arrows::is_saved_id(id))
+                if shots_read && arrows::is_saved_id(id) {
+                    return false;
+                }
+                if tables().find(id).is_none() {
+                    return true;
+                }
+                // 読み込んである: 記録のモブはいま手元にいる分で書き直す
+                if read {
+                    return false;
+                }
+                // 読み込んでいない: 記録にしかいないモブは残す。手元に同じ番号がいれば、そちらを正とする（二重にしない）
+                !c.int("UniqueID").is_some_and(|u| u > 0 && live.contains(&(u as u64)))
             })
             .collect();
         for &rid in &shots {
@@ -1861,7 +1876,8 @@ impl Mobs {
             .collect();
         for (d, cx, cz) in chunks {
             let _dim = crate::game::dim::enter(d);
-            self.store_chunk(shared, cx, cz, false, &mut out);
+            let read = self.loaded.contains(&(d, cx, cz));
+            self.store_chunk(shared, cx, cz, false, read, &mut out);
         }
         self.bds.write_taken(shared);
     }
@@ -3046,7 +3062,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             }
             m.loaded.remove(&(d, x, z));
             let _dim = crate::game::dim::enter(d);
-            m.store_chunk(shared, x, z, true, out);
+            m.store_chunk(shared, x, z, true, true, out);
             // karo の chunkUnload（script/kevents_dmg.rs）
             crate::script::kevents_dmg::chunk(false, d, x, z);
         }
@@ -3065,9 +3081,14 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 continue;
             }
             let c = x.chunk();
+            // まだ読み込み済みのチャンク（手放しが持ち時間で次の tick へ回った）は、手放しに任せる。
+            // ここで書いて手放すと、次の tick の手放しが空のまま書き直してモブが記録から消えた（12/17 #1561）
+            if x.persistent && m.loaded.contains(&(x.dim, c.0, c.1)) {
+                continue;
+            }
             let _dim = crate::game::dim::enter(x.dim);
             if x.persistent {
-                m.store_chunk(shared, c.0, c.1, true, out);
+                m.store_chunk(shared, c.0, c.1, true, false, out);
             } else {
                 m.remove(shared, rid, out);
             }
