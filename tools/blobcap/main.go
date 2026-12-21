@@ -114,6 +114,10 @@ func main() {
 		fmt.Println("NG spawn:", err)
 		os.Exit(1)
 	}
+	_ = conn.WritePacket(&packet.RequestChunkRadius{ChunkRadius: 20, MaxChunkRadius: 20})
+	t0 := time.Now()
+	marks := map[int]time.Duration{}
+	subDone := 0
 	var mu sync.Mutex
 	got := map[uint64][]byte{} // 受け取った blob
 	// BLOB_DUMP=ファイル: 区切りごとに「位置 中身」（キャッシュなら blob＋中身を組み立てた物）。前の送り方と突き合わせる
@@ -141,6 +145,11 @@ func main() {
 			switch p := pk.(type) {
 			case *packet.LevelChunk:
 				st["LevelChunk"]++
+				for _, m := range []int{50, 200, 500, 800, 1000, 1200} {
+					if st["LevelChunk"] == m {
+						marks[m] = time.Since(t0)
+					}
+				}
 				if p.CacheEnabled {
 					st["LevelChunk.cache"]++
 					st["LevelChunk.blobs"] += len(p.BlobHashes)
@@ -163,6 +172,12 @@ func main() {
 				}
 			case *packet.SubChunk:
 				st["SubChunk"]++
+				subDone = st["SubChunk"]
+				for _, m := range []int{50, 200, 500, 800, 1000, 1200} {
+					if st["SubChunk"] == m {
+						marks[-m] = time.Since(t0)
+					}
+				}
 				if p.CacheEnabled {
 					st["SubChunk.cache"]++
 				}
@@ -253,6 +268,10 @@ func main() {
 	if dumpF != nil {
 		dumpF.Close()
 	}
+	for _, m := range []int{50, 200, 500, 800, 1000, 1200} {
+		fmt.Printf("チャンク %d 個: 枠 %v・中身 %v\n", m, marks[m].Round(10*time.Millisecond), marks[-m].Round(10*time.Millisecond))
+	}
+	fmt.Println("中身まで届いた数", subDone)
 	fmt.Println(example)
 	fmt.Printf("数: %v\n", st)
 	fmt.Printf("blob: 番号 %d・受け取り %d・届かない %d・xxhash が合わない %d\n", len(want), len(got), missing, bad)
