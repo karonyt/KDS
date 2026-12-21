@@ -303,6 +303,19 @@ pub fn fade_packet() -> Vec<u8> {
     super::cmd_more::camera_fade_pk([0.25, 0.8, 0.5])
 }
 
+/// 本体の入れ替え（SIGUSR1）の前に、その人へ出したボスバー（BossEvent 0 のまま消していない物）を消すパケット。
+/// 新しい本体は出したボスバーを覚えていないので、残すとクライアントに前の本体のバーが残り、出し直した分と 2 本重なる（#1578）。
+/// 覚えた物は忘れる（入れ替えのあと、新しい本体が bind し直す）
+pub fn detach_boss_packets(conn: ConnId) -> Vec<Vec<u8>> {
+    let seen = T.lock().unwrap().as_mut().and_then(|t| t.by_conn.get_mut(&conn).map(std::mem::take)).unwrap_or_default();
+    seen.bosses
+        .into_iter()
+        .map(|b| pk::packet(74, |w| {
+            w.vari64(b).u8(2).string("").string("").f32(0.0).u8(0).u8(0);
+        }))
+        .collect()
+}
+
 /// 暗くしてから入れ替えるまでの待ち
 pub const FADE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -342,6 +355,14 @@ pub fn depart(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
         }
     }
     s.queue(pk::player_list_remove(&uuids));
+    // karo.display でその人にだけ出していたスコアの表示（仮の目的）
+    for p in crate::script::kdisplay::depart_packets(s.runtime_id) {
+        s.queue(p);
+    }
+    // 浮かぶ文字（TextPrimitive）も。行き先の本体は番号を別に数えるので、残すと前のサーバーの文字が消えない（12/21）
+    for p in crate::script::host::shape_clear_packets() {
+        s.queue(p);
+    }
     // 前のワールドのチャンクをクライアントから外す: 遠くを中心にした小さな範囲を送ると、クライアントは範囲の外のチャンクをすべて捨てる。
     // ChangeDimension を送らないので、行き先が送らないチャンク（まだ作っていない所・空の所）に前のワールドの地形が残っていた（12/16 運営の指摘）。
     // 行き先は入ったときに今の位置の範囲を送り直す

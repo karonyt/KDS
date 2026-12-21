@@ -331,7 +331,9 @@ pub fn dismount_in(mobs: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, id:
     let uid = s.runtime_id as i64;
     // 外すつながりは immediate あり（BDS 1.26.70.3）
     let link = pk::set_actor_link(rid as i64, uid, 0, true, true);
-    out.push(id, link.clone());
+    // 本人へは自分の列で送る（下の teleport も自分の列で、Outbox より先に届く）。前は Outbox で送っていて、
+    // 「横へ動かす」が「降りた」より先に届き、乗ったままのクライアントが乗り物ごと空中へ動かした（12/21 Earth: 豚・牛を乗せたボート）
+    s.queue(link.clone());
     if let Some(m) = mobs.list.get_mut(&rid) {
         let was_driver = m.rider.is_some_and(|r| r.0 == id);
         forget_rider(m, id);
@@ -356,6 +358,15 @@ pub fn dismount_in(mobs: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, id:
         if m.def().id == super::hanging::CUSHION {
             p = [m.pos[0], m.pos[1] + 0.274 + 1.62, m.pos[2]];
         }
+        // ボート: BDS 1.26.70.3 は降りた人を動かさない（MovePlayer を送らない。12/21 boat-1218 land-b）。
+        // サーバーの位置も変えない（乗っていた位置 = クライアントの見ている位置。変えると次の入力との差で不正の検査が戻していた: land-k2 13.66）
+        if m.def().vehicle == Some(super::defs::VehicleKind::Boat) {
+            s.place_quiet(s.position);
+            if super::dbg() {
+                eprintln!("降りる: {} が {} {rid} から降りた（動かさない）", s.identity.display_name, m.def().id);
+            }
+            return;
+        }
         s.teleport(p);
         if super::dbg() {
             eprintln!("降りる: {} が {} {rid} から降りた {:?}", s.identity.display_name, m.def().id, p);
@@ -369,8 +380,8 @@ pub fn client_move(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>,
     if m.rider.map(|r| r.0) != Some(id) {
         return;
     }
-    // 豚・ストライダー（釣り竿で操る）はサーバーが動かす。クライアントからの位置は受けない
-    if server_driven(m) {
+    // 豚・ストライダー（釣り竿で操る）とトロッコはサーバーが動かす。クライアントからの位置は受けない
+    if !client_drives(m.def()) {
         return;
     }
     // 大きく飛ぶ動きは受けない（1 回 10 ブロックまで）
@@ -400,6 +411,8 @@ pub fn client_move(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>,
 pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
     let ids: Vec<u64> = m.list.values().filter(|x| x.rider.is_some()).map(|x| x.rid).collect();
     let mut off = vec![];
+    // 乗り物を予測しているクライアントの人の位置（乗り物 + 席）
+    let mut eyes: Vec<(ConnId, [f32; 3])> = vec![];
     for rid in ids {
         // 乗り物の次元で動かす（地形・配る先。src/game/dim.rs）
         let _dim = crate::game::dim::enter(m.list[&rid].dim);
@@ -445,6 +458,8 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             continue;
         };
         let (cpos, yaw, pitch, mv, held, flags) = (s.client_pos, s.yaw, s.pitch, s.move_vec, s.inv.held().map(|h| shared.tables.name(h.id).to_string()), s.input_flags);
+        // クライアントが乗り物を予測している: cpos は乗り物の位置そのもの（session.rs の PlayerAuthInput）
+        let predicted = s.vehicle_predicted;
         let drv_seat = s.body.riding.filter(|r| r.0 == rid).map(|r| r.1);
         let water = {
             let p = m.list[&rid].pos;
@@ -526,16 +541,30 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         x.rider_seen = cpos;
         // 豚・ストライダーはサーバーが動かす（BDS 1.26.70.3: 乗った人の位置は豚に付いてくるだけ。
         // それを「クライアントが動かした」と取ると、遅れた位置へ豚を戻し続けて少しも進まず、乗っている人へ豚の動きも送らなくなっていた）
-        let server_drive = matches!(r_control(d), Some(Control::Item(_)));
+        // トロッコもサーバーが動かす（#1588 12/20 資源2: 人が乗ったトロッコが止まったり動いたりし、前へ押せず、パワードレールで速くならない）。
+        // 乗った人のクライアントは、サーバーが送ったトロッコの動きに付いて自分の位置を送ってくる。それを「クライアントが動かした」と取り、
+        // 毎回トロッコを遅れた位置へ戻して速さを 0 にし、10 tick はレールの動き（cart.rs）も押す入力も止め、本人へ動きを送るのもやめていた。
+        // トロッコの動きはサーバーが決める（minecraft.wiki「Minecart」: 乗った人は前へ押すだけ・速さはレールと坂とパワードレール）
+        let server_drive = !client_drives(d);
         if server_drive {
             x.driven_at = 0;
+            // 乗り物を予測しているクライアント（印 ClientPredictedVehicle）でも、人の位置は 乗り物 + 席 にする
+            if predicted && d.vehicle == Some(VehicleKind::Minecart) {
+                let o = rotate(x, drv_seat.unwrap_or_else(|| seat_local(x, 0)));
+                eyes.push((cid, [x.pos[0] + o[0], x.pos[1] + o[1], x.pos[2] + o[2]]));
+            }
         }
         if super::dbg() && x.age % 20 == 0 {
             eprintln!("乗る: {} {rid} 入力 {mv:?}・向き {yaw:.0}・人の位置の動き {moved:.4}・動かした時刻 {}", d.id, x.driven_at);
         }
         if !server_drive && moved > 0.0001 && moved < 100.0 {
             let o = rotate(x, drv_seat.unwrap_or_else(|| seat_local(x, 0)));
-            x.pos = [cpos[0] - o[0], cpos[1] - o[1], cpos[2] - o[2]];
+            if predicted {
+                x.pos = cpos;
+                eyes.push((cid, [cpos[0] + o[0], cpos[1] + o[1], cpos[2] + o[2]]));
+            } else {
+                x.pos = [cpos[0] - o[0], cpos[1] - o[1], cpos[2] - o[2]];
+            }
             x.vel = [0.0; 3];
             x.driven_at = x.age.max(1);
             continue;
@@ -619,6 +648,11 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             _ => {}
         }
     }
+    for (cid, p) in eyes {
+        if let Some(s) = sessions.get_mut(&cid) {
+            s.position = p;
+        }
+    }
     for cid in off {
         dismount_in(m, sessions, cid, out);
     }
@@ -641,6 +675,12 @@ const ITEM_RIDE_SPEED_LAVA: f32 = 1.16;
 
 fn r_control(d: &super::defs::MobDef) -> Option<&Control> {
     d.ride.as_ref().map(|r| &r.control)
+}
+
+/// クライアントが送る位置を乗り物の位置として受けるか（ボート・馬など）。
+/// 豚・ストライダー（item_controllable）とトロッコ（レールの上はサーバーが動かす・#1588）は受けない
+fn client_drives(d: &super::defs::MobDef) -> bool {
+    !matches!(r_control(d), Some(Control::Item(_))) && d.vehicle != Some(VehicleKind::Minecart)
 }
 
 /// サーバーが動かす乗り物（豚・ストライダー: item_controllable）
@@ -967,12 +1007,13 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     }
     m.inv = Some(items.clone());
     m.persistent = true;
-    // 馬 12・チェスト付きトロッコ 10・ホッパー付きトロッコ 11・チェスト付きボート 34（protocol/container.go）
+    // 窓の種類: 馬の仲間 12・ホッパー付きトロッコ 8（ホッパー）・チェスト付きトロッコ/チェスト付きボート 0（ふつうの入れ物）。
+    // BDS 1.26.70.3 で開いて測った（12/18 #1574。tools の boatprobe）。前は protocol の MINECART_CHEST 10・MINECART_HOPPER 11・
+    // CHEST_BOAT 34 を送っていて、本物のクライアントは画面を開かなかった（偽クライアントは種類を見ないので開けた）
     let ty = match m.def().id.as_str() {
         _ if horse => 12,
-        "minecraft:chest_minecart" => 10,
-        "minecraft:hopper_minecart" => 11,
-        _ => 34,
+        "minecraft:hopper_minecart" => 8,
+        _ => 0,
     };
     let pos = [m.pos[0].floor() as i32, m.pos[1].floor() as i32, m.pos[2].floor() as i32];
     let window = shared.bw().lock().unwrap().window();
@@ -1146,6 +1187,19 @@ mod tests {
         assert_eq!(armor_points_of("minecraft:iron_horse_armor"), 5.0);
     }
 
+    /// #1588: トロッコ・豚・ストライダーは乗った人の送る位置で動かさない。ボート・馬は受ける
+    #[test]
+    fn who_follows_client_position() {
+        let t = super::super::defs::MobTables::load();
+        let d = |n: &str| &t.defs[t.find(n).unwrap()];
+        for n in ["minecart", "chest_minecart", "hopper_minecart", "tnt_minecart", "pig", "strider"] {
+            assert!(!client_drives(d(n)), "{n} はサーバーが動かす");
+        }
+        for n in ["boat", "horse"] {
+            assert!(client_drives(d(n)), "{n} はクライアントの位置を受ける");
+        }
+    }
+
     #[test]
     fn boat_variants() {
         assert_eq!(boat_variant("oak"), 0);
@@ -1191,7 +1245,8 @@ pub fn boat_refuses(id: &str) -> bool {
 /// ボート・チェスト付きボート・トロッコが、ふれたモブを自分で乗せる（バニラの rideable の pull_in_entities: true）。
 /// BDS 1.26.70.3（12/14 に撮った）: 重なった・となりに来た牛/豚/ゾンビ/子供の牛はすぐ乗る・空きが無ければ乗らない・タラは乗らない・
 /// 止まっているトロッコにも乗る。ボートは passenger_max_width 1.375 より太いモブは乗せない。
-/// 人が漕いでいるボートは拾わない（Java の Boat と同じ。BDS では未確認）。乗せたあとの席・つながり・音は mob_riders。
+/// 人が漕いでいるボートも拾う（BDS 1.26.70.3 で測った: 人が乗ったボートに豚を重ねると乗り、人が前 0.2・豚が後ろ −0.6。
+/// 12/20 boat-1218 bseat2.log。minecraft.wiki「Riding」も Bedrock は拾うと書く。前は Java と同じく拾わなかった）。乗せたあとの席・つながり・音は mob_riders。
 pub fn pull_in(m: &mut Mobs) {
     const CELL: f32 = 4.0;
     let vehicles: Vec<u64> = m
@@ -1199,7 +1254,7 @@ pub fn pull_in(m: &mut Mobs) {
         .values()
         .filter(|v| {
             let d = v.def();
-            v.dead.is_none() && v.health > 0.0 && v.mount.is_none() && matches!(d.vehicle, Some(VehicleKind::Boat | VehicleKind::Minecart)) && d.ride.as_ref().is_some_and(|r| v.seated() < r.seat_count.max(1)) && !(d.vehicle == Some(VehicleKind::Boat) && v.rider.is_some())
+            v.dead.is_none() && v.health > 0.0 && v.mount.is_none() && matches!(d.vehicle, Some(VehicleKind::Boat | VehicleKind::Minecart)) && d.ride.as_ref().is_some_and(|r| v.seated() < r.seat_count.max(1))
         })
         .map(|v| v.rid)
         .collect();

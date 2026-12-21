@@ -129,6 +129,8 @@ pub enum K {
     Moving,
     /// 振動を感じている（sculk_sensor_phase = 1）スカルクセンサー。強さは mobs/sculk.rs の power_at
     Sculk,
+    /// 大きなドリップリーフの葉（big_dripleaf_head = 1）。信号を受けている間は傾かず、傾いていれば戻る（ticking/dripleaf.rs）
+    Dripleaf,
 }
 
 impl K {
@@ -144,7 +146,7 @@ impl K {
     pub fn is_consumer(self) -> bool {
         matches!(
             self,
-            K::Lamp { .. } | K::Piston { .. } | K::Door { .. } | K::Trapdoor { .. } | K::Gate { .. } | K::Note | K::Tnt | K::Rail { .. } | K::PlainRail | K::Hopper { .. } | K::Dispenser { .. } | K::CmdBlock | K::Bulb { .. } | K::Bell | K::Shelf { .. } | K::Skull
+            K::Lamp { .. } | K::Piston { .. } | K::Door { .. } | K::Trapdoor { .. } | K::Gate { .. } | K::Note | K::Tnt | K::Rail { .. } | K::PlainRail | K::Hopper { .. } | K::Dispenser { .. } | K::CmdBlock | K::Bulb { .. } | K::Bell | K::Shelf { .. } | K::Skull | K::Dripleaf
         )
     }
     pub fn is_wire(self) -> bool {
@@ -289,6 +291,7 @@ fn measurable(n: &str) -> bool {
         || n.ends_with("_shelf")
         || n.ends_with("copper_chest")
         || n.ends_with("candle_cake")
+        || n.ends_with("copper_bulb")
 }
 
 impl Table {
@@ -356,6 +359,7 @@ impl Table {
                 _ if n.ends_with("copper_bulb") => K::Bulb { lit: gi("lit") != 0, powered: gi("powered_bit") != 0 },
                 _ if n.ends_with("_shelf") => K::Shelf { on: gi("powered_bit") != 0 },
                 "bell" => K::Bell,
+                "big_dripleaf" if gi("big_dripleaf_head") != 0 => K::Dripleaf,
                 "dragon_head" | "piglin_head" => K::Skull,
                 _ => K::Other,
             };

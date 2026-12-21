@@ -4,7 +4,7 @@
 //! - ブロックの JSON の名前空間つきのコンポーネント（"ns:comp": {…}）と、古い形の "minecraft:custom_components": ["ns:comp"] を、
 //!   addon_blocks.rs が Phys.custom に持つ。状態ごとの permutations も重ねる（同じ名前は後のものが勝つ）。
 //! - onTick（minecraft:tick の interval_range・looping）と onRandomTick: プレイヤーのまわりの tick-distance のチャンクを 40 tick ごとに
-//!   find_block_positions で探して位置を覚え、予定の tick に出す。ランダム tick はバニラと同じ割合（randomTickSpeed / 4096 / tick）。
+//!   find_block_positions で探して位置を覚え、予定の tick に出す。ランダム tick はバニラと同じ割合（randomTickSpeed × 2.5 / 4096 / tick。ticking/mod.rs RANDOM_TICK_X256）。
 //! - onStepOn・onStepOff・onEntityFallOn: プレイヤーの足の下のブロックを毎 tick 見る（独自のコンポーネントのあるブロックだけ）。
 //! - JS が登録したコンポーネントの名前だけを見る（`want`）。登録が無ければ何もしない。
 
@@ -224,7 +224,7 @@ pub(crate) fn tick(w: &mut W) {
                         _ => 0,
                     };
                 }
-                if i.bits & 2 != 0 && speed > 0 && (rng.range(0, 4096) as u32) < speed {
+                if i.bits & 2 != 0 && speed > 0 && (rng.range(0, 4096 * 256 - 1) as u32) < speed.min(4096) * crate::game::ticking::RANDOM_TICK_X256 {
                     fire.push((d, p, v.0, true));
                 }
             }

@@ -77,6 +77,11 @@ static RS: LazyLock<[Mutex<Glue>; super::dim::SLOTS]> = LazyLock::new(|| {
     std::array::from_fn(|_| Mutex::new(Glue { e: Engine::new(), chunks: HashMap::new(), logged: HashMap::new(), loaded_file: false, time_sum: 0, time_max: 0, time_apply: 0, last: 0, late_send: vec![], cache: Default::default() }))
 });
 
+/// 受ける部品（大きなドリップリーフ）が、いま信号を受けているか（ticking/dripleaf.rs から）。回路の tick の最中なら受けていないとみなす
+pub fn consumer_powered(dim: i32, p: P) -> bool {
+    RS[super::dim::idx(dim)].try_lock().map(|g| g.e.is_powered(p)).unwrap_or(false)
+}
+
 /// 飛び道具が当たった的ブロック（次元, 位置, 強さ, tick 数）。次の回路の tick で engine へ渡す
 static TARGET_HITS: Mutex<Vec<(i32, P, u8, u64)>> = Mutex::new(Vec::new());
 
@@ -549,8 +554,13 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                     // 中身を撒く・シュルカーボックスの中身や旗の模様をドロップへ
                     super::blocks::piston_broken_be(sessions, shared, p, &be, &mut drops, out, ents, rng);
                 }
+                // 出る位置と勢い: BDS 1.26.70.3 はマスの中の 0.15〜0.85 のどこか（3 軸とも）に、横 ±0.1・上 0.2 の勢いで出す
+                // （#1594 Earth のサトウキビの回収機を写して測った: x 0.16〜0.82・y 0.44〜0.59、勢い x −0.09〜0.06・y 0.2。
+                // ticket-ops/incident-1594-cane）。前の KDS はマスの真ん中に上 0.1 だけで出していた
                 for st in drops {
-                    ents.spawn_item(shared, sessions, out, st, [p[0] as f32 + 0.5, p[1] as f32 + 0.3, p[2] as f32 + 0.5], [0.0, 0.1, 0.0], 10);
+                    let pos = [0, 1, 2].map(|i| p[i] as f32 + 0.15 + rng.f32() * 0.7);
+                    let v = [rng.f32() * 0.2 - 0.1, 0.2, rng.f32() * 0.2 - 0.1];
+                    ents.spawn_item(shared, sessions, out, st, pos, v, 10);
                 }
             }
             Fx::Unload(ps) => super::blocks::piston_detach(sessions, shared, &ps, out),

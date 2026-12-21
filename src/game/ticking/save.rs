@@ -19,9 +19,9 @@ pub struct Foreign {
     pub state: Compound,
 }
 
-/// 予約を動かすブロックか（液体・火）
+/// 予約を動かすブロックか（液体・火・ドリップリーフの傾き）
 pub fn handled(k: &Kinds, rid: u32) -> bool {
-    matches!(k.get(rid).k, K::Liquid { .. } | K::Fire | K::SoulFire)
+    matches!(k.get(rid).k, K::Liquid { .. } | K::Fire | K::SoulFire | K::Dripleaf)
 }
 
 /// 読む: (扱うもの (位置, ブロック, 残り tick), 扱わないもの)

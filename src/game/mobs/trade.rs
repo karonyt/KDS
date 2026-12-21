@@ -189,6 +189,15 @@ impl TradeTable {
         Self { tiers }
     }
 
+    /// 1 段目（novice）の取引で受け取る物（wants。choice の中も）に name があるか。
+    /// まだ取引の画面を開いていない（取引を作っていない）村人の behavior.trade_interest で使う（ai.rs の villager_think。#1545）
+    pub fn first_tier_wants(&self, name: &str) -> bool {
+        fn has(d: &ItemDef, name: &str) -> bool {
+            d.name == name || d.choice.iter().any(|c| has(c, name))
+        }
+        self.tiers.first().is_some_and(|t| t.groups.iter().any(|g| g.trades.iter().any(|tr| tr.wants.iter().any(|w| has(w, name)))))
+    }
+
     /// 段ごとに要る経験（表の total_exp_required）
     pub fn needs(&self) -> Vec<i32> {
         self.tiers.iter().map(|t| t.need).collect()

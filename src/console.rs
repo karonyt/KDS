@@ -54,9 +54,10 @@ pub fn refresh_kds_log() -> bool {
     KDS_LOG.store(if on { 2 } else { 1 }, Ordering::Relaxed);
     on
 }
-/// この 1 行を出すか（オフでも、失敗・誤り・エラー・パニック・待ち受けの行は出す）
+/// この 1 行を出すか（オフでも、失敗・誤り・エラー・パニック・待ち受け・ログイン（login: と入る前に切った理由）の行は出す。
+/// 12/18 #1570: 特定の人だけ入れない件で、ロビーにも Earth にも断った理由が残っていなかった）
 pub fn kds_log_line(s: &str) -> bool {
-    kds_log() || ["失敗", "誤り", "エラー", "error", "Error", "panic", "待ち受け"].iter().any(|k| s.contains(k))
+    kds_log() || ["失敗", "誤り", "エラー", "error", "Error", "panic", "待ち受け", "login: ", "入る前に切った", "閉じる conn=", "nethernet: ", "固まる前に送ったもの", "同時に固まった"].iter().any(|k| s.contains(k))
 }
 
 /// BDS の形でログを書くか（KARO_LOG_STYLE=karo のときだけ今までの形）
@@ -92,6 +93,168 @@ pub fn stamp() -> String {
 /// 1 件を BDS の形で書く（msg に改行があればそのまま。BDS も複数行の 1 件をそのまま出す）
 pub fn log(level: Level, msg: &str) {
     write_out(&format!("[{} {}] {msg}\n", stamp(), level.tag()));
+    // ファイルには karo 自身の診断（[karo] の行）を入れない（BDS のログと同じ中身にする）。誤り・パニックだけは入れる
+    if !msg.starts_with("[karo]") || level != Level::Info {
+        logfile::write(level, msg);
+    }
+}
+
+/// 12/19 ログのファイル（BDS＋endstone の logs/latest.log と同じ形）。
+///
+/// KDS は標準出力（tmux の画面）にしか書いていなかったので、12/13 に Earth を KDS へ替えてから、ログのファイルを読む道具
+/// （日報の「遊んだ人」・新規・端末・カジノ・アンケート）が全部 0 になっていた。BDS の頃と同じ形・同じ置き場で書く:
+/// - `logs/latest.log` に `[HH:MM:SS] [Server/INFO]: 文`（警告は WARNING、誤りは ERROR。複数行は 1 行ずつ頭を付ける）
+/// - 入った・抜けたは endstone と同じ `名前 joined the game` / `名前 left the game` も書く（画面には出さない）
+/// - 日付が変わったら、前の日の分を `YYYY-MM-DD-N.log.gz` にする（N は空いている番号）。入れ替えで 2 つの本体が
+///   同時に書いても、片方だけがまとめる（logs/.latest.lock の flock の中で、latest.log の最後に書いた日を見る）
+/// - KARO_LOG_FILE で置き場を変えられる（`off` で書かない）。BDS の形のとき（KARO_LOG_STYLE が karo でない）だけ
+pub mod logfile {
+    use super::Level;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    struct State {
+        path: PathBuf,
+        file: Option<std::fs::File>,
+        day: (i32, i32, i32),
+        off: bool,
+    }
+    static S: Mutex<Option<State>> = Mutex::new(None);
+
+    fn local(secs: i64) -> (i32, i32, i32, i32, i32, i32) {
+        crate::os::local_time(secs)
+    }
+    fn now_secs() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    }
+
+    /// 1 件を書く文字（`[HH:MM:SS] [Server/INFO]: 文` を行ごとに。末尾の空の行は書かない）
+    pub fn format(h: i32, mi: i32, se: i32, level: Level, msg: &str) -> String {
+        let tag = match level {
+            Level::Info => "INFO",
+            Level::Warn => "WARNING",
+            Level::Error => "ERROR",
+        };
+        let mut out = String::new();
+        for line in msg.trim_end_matches(['\n', '\r']).split('\n') {
+            out.push_str(&format!("[{h:02}:{mi:02}:{se:02}] [Server/{tag}]: {}\n", line.trim_end_matches('\r')));
+        }
+        out
+    }
+
+    /// 前の日の latest.log をまとめる（同じ日なら何もしない）。lock の中で呼ぶ
+    pub fn rotate(path: &Path, today: (i32, i32, i32)) {
+        let Ok(meta) = std::fs::metadata(path) else { return };
+        if meta.len() == 0 {
+            return;
+        }
+        let mt = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let (y, m, d, ..) = local(mt);
+        if (y, m, d) == today {
+            return;
+        }
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let mut n = 1;
+        let base = loop {
+            let b = dir.join(format!("{y:04}-{m:02}-{d:02}-{n}.log"));
+            let gz = dir.join(format!("{y:04}-{m:02}-{d:02}-{n}.log.gz"));
+            if !b.exists() && !gz.exists() {
+                break b;
+            }
+            n += 1;
+        };
+        if std::fs::rename(path, &base).is_err() {
+            return;
+        }
+        // 縮めるのは別のスレッドで（本線を止めない）。縮め終わってから元を消す
+        let _ = std::thread::Builder::new().name("karo-logzip".into()).spawn(move || {
+            let gz = base.with_extension("log.gz");
+            let tmp = base.with_extension("log.gz.tmp");
+            let ok = (|| -> std::io::Result<()> {
+                let mut r = std::fs::File::open(&base)?;
+                let mut e = flate2::write::GzEncoder::new(std::fs::File::create(&tmp)?, flate2::Compression::default());
+                std::io::copy(&mut r, &mut e)?;
+                e.finish()?.sync_all()?;
+                std::fs::rename(&tmp, &gz)
+            })();
+            if ok.is_ok() {
+                let _ = std::fs::remove_file(&base);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        });
+    }
+
+    fn open(st: &mut State, today: (i32, i32, i32)) {
+        let dir = st.path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        let _ = std::fs::create_dir_all(&dir);
+        // 入れ替えの間は 2 つの本体が書くので、まとめるのは flock の中で 1 つだけ
+        let lock = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(".latest.lock")).ok();
+        #[cfg(unix)]
+        if let Some(l) = &lock {
+            use std::os::fd::AsRawFd;
+            // SAFETY: 開いている fd に flock するだけ。閉じると外れる
+            unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_EX) };
+        }
+        rotate(&st.path, today);
+        st.file = std::fs::OpenOptions::new().create(true).append(true).open(&st.path).ok();
+        st.day = today;
+        drop(lock);
+    }
+
+    pub fn write(level: Level, msg: &str) {
+        let mut g = S.lock().unwrap_or_else(|e| e.into_inner());
+        let st = g.get_or_insert_with(|| {
+            let v = std::env::var("KARO_LOG_FILE").unwrap_or_default();
+            let off = !super::bds() || matches!(v.trim(), "off" | "0" | "false" | "no");
+            State { path: PathBuf::from(if v.trim().is_empty() || off { "logs/latest.log" } else { v.trim() }), file: None, day: (0, 0, 0), off }
+        });
+        if st.off {
+            return;
+        }
+        let (y, m, d, h, mi, se) = local(now_secs());
+        if st.file.is_none() || st.day != (y, m, d) {
+            open(st, (y, m, d));
+        }
+        if let Some(f) = st.file.as_mut() {
+            let _ = f.write_all(format(h, mi, se, level, msg).as_bytes());
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn lines_look_like_endstone() {
+            assert_eq!(format(7, 7, 0, Level::Warn, "[Scripting] [devicelog] {\"a\":1}\n"), "[07:07:00] [Server/WARNING]: [Scripting] [devicelog] {\"a\":1}\n");
+            assert_eq!(format(23, 5, 34, Level::Info, "a\nb"), "[23:05:34] [Server/INFO]: a\n[23:05:34] [Server/INFO]: b\n");
+        }
+        #[test]
+        fn rotates_old_day_only() {
+            let dir = std::env::temp_dir().join(format!("karo-logrot-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("latest.log");
+            std::fs::write(&p, "x\n").unwrap();
+            let (y, m, d, ..) = local(now_secs());
+            rotate(&p, (y, m, d));
+            assert!(p.exists(), "今日の分はまとめない");
+            std::fs::write(dir.join(format!("{y:04}-{m:02}-{d:02}-1.log.gz")), "").unwrap();
+            rotate(&p, (y + 1, m, d));
+            assert!(!p.exists());
+            let moved = dir.join(format!("{y:04}-{m:02}-{d:02}-2.log"));
+            let gz = dir.join(format!("{y:04}-{m:02}-{d:02}-2.log.gz"));
+            for _ in 0..100 {
+                if gz.exists() && !moved.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(gz.exists() && !moved.exists(), "空いている番号 2 へ移して縮める");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 /// 時刻の付かない行（「Quit correctly」）
@@ -306,11 +469,14 @@ pub fn player_connected(s: &Session) {
 /// ワールドに入った（BDS の「Player Spawned: 名前 xuid: 数字, pfid: X」。bds_enhancer が system:on_spawn を打つ）
 pub fn player_spawned(s: &Session) {
     event(&format!("Player Spawned: {} xuid: {}, pfid: {}", s.identity.display_name, s.identity.xuid, pfid(s)));
+    // endstone の行（ファイルだけ。日報などがこれを数える）
+    logfile::write(Level::Info, &format!("{} joined the game", s.identity.display_name));
 }
 
 /// 抜けた（BDS の「Player disconnected: 名前, xuid: 数字, pfid: X」）
 pub fn player_disconnected(s: &Session) {
     event(&format!("Player disconnected: {}, xuid: {}, pfid: {}", s.identity.display_name, s.identity.xuid, pfid(s)));
+    logfile::write(Level::Info, &format!("{} left the game", s.identity.display_name));
 }
 
 // ---- 標準入力 ----
@@ -385,6 +551,18 @@ pub fn run(w: &mut W, line: &str) {
         }
         "listd" => {
             log(Level::Info, &listd(w));
+            return;
+        }
+        // コマンドを隠す・段を変える（src/game/cmd_perms.rs。ゲーム内の /karocmd と同じ）
+        "karocmd" => {
+            let rest = line.trim_start_matches('/')[word.len()..].trim();
+            let (ok, lines, changed) = crate::game::cmd_perms::karocmd(rest);
+            for l in lines {
+                log(if ok { Level::Info } else { Level::Warn }, &l);
+            }
+            if changed {
+                commands::resend_commands(w);
+            }
             return;
         }
         _ => {}

@@ -17,9 +17,11 @@ thread_local! {
 #[derive(Default)]
 pub struct Terrain {
     /// 読んだブロックの覚え（tick をまたいで持つ。変わった所だけ sync で忘れる）
-    memo: crate::game::redstone::kind::Map<[i32; 3], u32>,
+    pub(super) memo: crate::game::redstone::kind::Map<[i32; 3], u32>,
     /// 1 層目が水でないマスの「中が水か」（昆布・海草・2 層目が水）の覚え。memo と一緒に忘れる
     wet: crate::game::redstone::kind::Map<[i32; 3], bool>,
+    /// 水の流れを見るときのマス（2 層目の水も合わせた fluid_push::merge）の覚え。memo と一緒に忘れる
+    fl: crate::game::redstone::kind::Map<[i32; 3], u32>,
     /// 列ごとの「空をさえぎるいちばん上のブロック」の y（日光・空の光）。ときどき消す
     sky: crate::game::redstone::kind::Map<(i32, i32), i32>,
     pub reads: u64,
@@ -34,6 +36,7 @@ impl Terrain {
     pub fn clear(&mut self) {
         self.memo.clear();
         self.wet.clear();
+        self.fl.clear();
         self.seen = None;
     }
 
@@ -52,6 +55,7 @@ impl Terrain {
                         for p in self.buf.iter() {
                             self.memo.remove(p);
                             self.wet.remove(p);
+                            self.fl.remove(p);
                             self.sky.remove(&(p[0], p[2]));
                         }
                         self.seen = Some(n);
@@ -59,6 +63,7 @@ impl Terrain {
                     None => {
                         self.memo.clear();
                         self.wet.clear();
+                        self.fl.clear();
                         self.sky.clear();
                         self.buf.clear();
                         self.seen = Some(w.edit_seq());
@@ -68,6 +73,7 @@ impl Terrain {
             None => {
                 self.memo.clear();
                 self.wet.clear();
+                self.fl.clear();
                 self.buf.clear();
                 self.seen = Some(w.edit_seq());
             }
@@ -92,6 +98,25 @@ impl Terrain {
         };
         self.memo.insert(p, h);
         h
+    }
+    /// 水の流れを見るときのマス: 1 層目が水ならそれ、でなければ 2 層目の水（水を含んだブロック・泡の柱の中の水。fluid_push::merge）。
+    /// 落ちている物（entities.rs）・経験値（xp.rs）と同じ見方。モブは前は 1 層目だけ見ていて、泡の柱・水を含んだリピーターの水が
+    /// 流れに入らず、泡の柱の中のゾンビピグリンが、隣の 1 段低い水（水を含んだリピーター）の方へ押されなかった
+    /// （BDS 1.26.70.3: 資源2 の処理層で、柱の中のモブはトラップドアの側 z -3222.3 へ寄る。12/18 #1566）
+    pub fn fluid(&mut self, sh: &Shared, p: [i32; 3]) -> u32 {
+        let h = self.block(sh, p);
+        if h == sh.air || matches!(sh.body.kinds.get(&h), Some(Kind::Water(_))) {
+            return h;
+        }
+        if let Some(&v) = self.fl.get(&p) {
+            return v;
+        }
+        let v = match sh.world().and_then(|w| w.layers_at(p, &sh.blocks, sh.air, sh.fallback_block)) {
+            Some(l) => crate::game::fluid_push::merge(sh, l),
+            None => h,
+        };
+        self.fl.insert(p, v);
+        v
     }
     /// 当たり判定の箱（0〜1 の座標）。
     pub fn boxes<'a>(&mut self, sh: &'a Shared, p: [i32; 3]) -> &'a [[f32; 6]] {
@@ -131,8 +156,15 @@ impl Terrain {
         self.boxes(sh, p).is_empty() && !matches!(self.kind(sh, p), Some(Kind::Lava | Kind::Fire(_) | Kind::Campfire(_) | Kind::Cactus | Kind::SweetBerry(_)))
     }
     /// 上に立てる（箱の上面が 0.5 より上で、危なくない）。
+    /// 足場の上は道にしない（Java の道探しは CollisionContext.empty で足場の当たりが空＝OPEN になり、上に立つ点にならない）。
+    /// 前は上の板（上面 1.0）を 1 マスの段差として道にし、跳んで乗って足場づたいに歩いた（12/20 #1610 資源1: ガラスで囲った村人が
+    /// 足場を登って逃げた・#1388）
     pub fn standable(&mut self, sh: &Shared, p: [i32; 3]) -> bool {
-        let top = self.boxes(sh, p).iter().map(|b| b[4]).fold(0.0f32, f32::max);
+        let bxs = self.boxes(sh, p);
+        if is_scaffold_box(bxs) && is_scaffold(sh, self.block(sh, p)) {
+            return false;
+        }
+        let top = bxs.iter().map(|b| b[4]).fold(0.0f32, f32::max);
         top >= 0.5 && !matches!(self.kind(sh, p), Some(Kind::Magma | Kind::Cactus | Kind::Campfire(_)))
     }
     /// 空をさえぎる、いちばん上のブロックの y（無ければ -65）。光の通るブロック（diffuse が 0）は数えない。
@@ -263,7 +295,12 @@ fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], out: &mut Vec
             for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
                 let h = t.block(sh, [x, y, z]);
                 let conn = conn_of(sh, h);
-                for bx in t.boxes(sh, [x, y, z]) {
+                // 足場の上の板は、体の下の面がその上（板の上面より上）にあるときだけ当たる（下・中・横からは素通り）
+                let bxs = t.boxes(sh, [x, y, z]);
+                if is_scaffold_box(bxs) && is_scaffold(sh, h) && !scaffold_collides(b[1], y) {
+                    continue;
+                }
+                for bx in bxs {
                     // 塀は当たりが 1.5 の高さ（表の箱は見た目の高さ 0.75〜1）
                     let top = if conn == Conn::Wall { bx[4].max(1.5) } else { bx[4] };
                     out.push([x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + top, z as f32 + bx[5]]);
@@ -291,6 +328,25 @@ fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], out: &mut Vec
     }
 }
 
+/// 足場の当たりの形（上の板 1 枚。items.rs で BDS の実測に合わせた形）か。名前を引く前の安い絞り込み
+fn is_scaffold_box(b: &[[f32; 6]]) -> bool {
+    b.len() == 1 && b[0] == [0.0, 0.875, 0.0, 1.0, 1.0, 1.0]
+}
+
+/// 足場（scaffolding）か
+pub(crate) fn is_scaffold(sh: &Shared, h: u32) -> bool {
+    sh.blocks.by_hash(h).is_some_and(|b| b.name == "minecraft:scaffolding")
+}
+
+/// 足場（y のマス）の上の板が、体の下の面 bottom の体に当たるか。
+/// Java ScaffoldingBlock.getCollisionShape: context.isAbove(Shapes.block(), pos, true)（体の足が y+1 − 1e-5 より上）のときだけ
+/// 上の板（STABLE_SHAPE）、それ以外は空（下から・中・横からは通り抜ける）。minecraft.wiki「Scaffolding」: 中ではプレイヤーもモブも遅くなる
+/// （中に入れる）。BDS 1.26.70.3 でも上から落とした石は 1.0 で止まる（12/17 items.rs）。
+/// しゃがんで降りる（isDescending）のはプレイヤーだけでモブには無い
+pub(crate) fn scaffold_collides(bottom: f32, y: i32) -> bool {
+    bottom > (y + 1) as f32 - 1e-3
+}
+
 /// 1 つの軸で、ぶつかるまでの移動量に縮める。
 fn clip(axis: usize, b: &[f32; 6], boxes: &[[f32; 6]], mut d: f32) -> f32 {
     let (a1, a2) = ((axis + 1) % 3, (axis + 2) % 3);
@@ -302,6 +358,15 @@ fn clip(axis: usize, b: &[f32; 6], boxes: &[[f32; 6]], mut d: f32) -> f32 {
             d = d.min(o[axis] - b[axis + 3]);
         } else if d < 0.0 && b[axis] >= o[axis + 3] - 1e-4 {
             d = d.max(o[axis + 3] - b[axis]);
+        } else {
+            // もう埋まっている箱: 外へは動けるが、中へ（箱の真ん中の側へ）は動けない（minecraft.wiki「Entity」。前は埋まった箱を見ず、
+            // 壁に少し埋まった大きいモブがそのまま壁の中・向こう側へ歩けた。#1578 12/20 ゲートで敵が壁を貫通）
+            let (bc, oc) = ((b[axis] + b[axis + 3]) / 2.0, (o[axis] + o[axis + 3]) / 2.0);
+            if d > 0.0 && bc < oc {
+                d = 0.0;
+            } else if d < 0.0 && bc > oc {
+                d = 0.0;
+            }
         }
     }
     d
@@ -357,6 +422,66 @@ pub fn move_box(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, d: 
     Moved { pos: [(b[0] + b[3]) / 2.0, b[1], (b[2] + b[5]) / 2.0], on_ground, hit_wall }
 }
 
+/// 体がブロックの箱に埋まっているときの押し出し先（無ければ None）。
+/// BDS 1.26.70.3 で測った（12/20 #1545。幅 1.61・高さ 1.68 の動かないモブ。/srv/bulk/work/wedge-1545）:
+/// - 横のブロックに 0.305 掛かる所へ出す・あとから横にブロックを置く → その軸だけ 0.305 外へ（掛かりがちょうど 0 になる所）。
+///   腰の高さのブロックでも同じ
+/// - 足元の真ん中に 1 マスのブロックを置く → 上へ 1.0（ブロックの上に乗る）
+/// - 両側のブロックに掛かっている（幅 1 の隙間）→ 片方からだけ出て、もう片方には埋まったまま止まる（上へは出ない）
+/// ここでは ±x・±z・上 のうち、埋まっている箱を全部抜けるのにいちばん短く（1 マスまで）、抜けた先が空いている向きへ動かす
+/// （上は体の真ん中の真下に箱があるときだけ）。
+/// 抜けた先が空いていなければ動かさない（両側の隙間は BDS と違ってそのまま。行ったり来たりさせない）。
+/// minecraft.wiki「Entity」の「固いブロックが体に入ってきたときは、外へは動けるが中へは動けない」は move_box の側
+pub fn unstick(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32) -> Option<[f32; 3]> {
+    const E: f32 = 1e-3;
+    let hits = |t: &mut Terrain, b: [f32; 6], out: &mut Vec<[f32; 6]>| {
+        out.clear();
+        for x in (b[0] + E).floor() as i32..=(b[3] - E).floor() as i32 {
+            for z in (b[2] + E).floor() as i32..=(b[5] - E).floor() as i32 {
+                for y in (b[1] + E).floor() as i32..=(b[4] - E).floor() as i32 {
+                    // 足場は中に入れる（埋まった扱いにしない。前は中のモブを板の上へ 1.0 押し上げ、足場の柱を昇らせていた 12/20 運営）
+                    let bxs = t.boxes(sh, [x, y, z]);
+                    if is_scaffold_box(bxs) && is_scaffold(sh, t.block(sh, [x, y, z])) {
+                        continue;
+                    }
+                    for bx in bxs {
+                        let o = [x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]];
+                        if (0..3).all(|i| b[i] < o[i + 3] - E && b[i + 3] > o[i] + E) {
+                            out.push(o);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let b = aabb(pos, w, h);
+    let mut over = Vec::new();
+    hits(t, b, &mut over);
+    if over.is_empty() {
+        return None;
+    }
+    let mut best: Option<([f32; 3], f32)> = None;
+    let mut tmp = Vec::new();
+    for (axis, sign) in [(0usize, -1.0f32), (0, 1.0), (2, -1.0), (2, 1.0), (1, 1.0)] {
+        let need = over.iter().map(|o| if sign > 0.0 { o[axis + 3] - b[axis] } else { b[axis + 3] - o[axis] }).fold(0.0f32, f32::max);
+        if need > 1.0 + E || best.is_some_and(|x| x.1 <= need) {
+            continue;
+        }
+        // 上へは、体の真ん中の真下に埋まっている箱があるときだけ（その上に乗る）。端だけ掛かった箱の上へは出さない
+        // （BDS: 両側にブロックを置いた所では、上へは出ず埋まったまま止まった）
+        if axis == 1 && !over.iter().any(|o| pos[0] > o[0] && pos[0] < o[3] && pos[2] > o[2] && pos[2] < o[5]) {
+            continue;
+        }
+        let mut q = pos;
+        q[axis] += sign * (need + 1e-4);
+        hits(t, aabb(q, w, h), &mut tmp);
+        if tmp.is_empty() {
+            best = Some((q, need));
+        }
+    }
+    best.map(|x| x.0)
+}
+
 /// 体が水に入っているか（足元か腰）。
 pub fn in_water(t: &mut Terrain, sh: &Shared, pos: [f32; 3], h: f32) -> bool {
     let x = pos[0].floor() as i32;
@@ -366,4 +491,150 @@ pub fn in_water(t: &mut Terrain, sh: &Shared, pos: [f32; 3], h: f32) -> bool {
 
 pub fn in_lava(t: &mut Terrain, sh: &Shared, pos: [f32; 3]) -> bool {
     matches!(t.kind(sh, [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32]), Some(Kind::Lava))
+}
+
+/// 泡の柱に押される（#1566 資源2 のピグリントラップ: ソウルサンドの泡でゾンビピグリンを処理層のトライデントの下まで持ち上げる）。
+/// 体の箱が触れている泡の柱のマスごとに、上向き（ソウルサンド）は速さを 0.06 ずつ足して 0.7 まで・下向き（マグマ）は 0.03 ずつ引いて -0.3 まで。
+/// 柱のいちばん上（真上が空気）は、上向き 0.1 ずつ 1.8 まで・下向き -0.9 まで（Java の BubbleColumnBlock.entityInside → Entity.onInsideBubbleColumn・
+/// onAboveBubbleCol と同じ式）。統合版の速さは minecraft.wiki「Bubble Column」: 上向き 約 14 ブロック/秒・下向き 約 6 ブロック/秒
+/// （1 tick 0.7・0.3。水の抵抗のあとに足すので、次の tick はこの速さで動く）。押したら true
+pub fn bubble_push(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, vel: &mut [f32; 3]) -> bool {
+    bubble_push_with(&mut |p| t.block(sh, p), sh, pos, w, h, vel)
+}
+
+/// bubble_push のブロックの読み方を選べる形（落ちている物は Terrain を持たない: entities.rs）
+pub fn bubble_push_with(get: &mut impl FnMut([i32; 3]) -> u32, sh: &Shared, pos: [f32; 3], w: f32, h: f32, vel: &mut [f32; 3]) -> bool {
+    let r = w / 2.0 - 0.001;
+    let lo = [(pos[0] - r).floor() as i32, (pos[1] + 0.001).floor() as i32, (pos[2] - r).floor() as i32];
+    let hi = [(pos[0] + r).floor() as i32, (pos[1] + h - 0.001).floor() as i32, (pos[2] + r).floor() as i32];
+    let mut hit = false;
+    for y in lo[1]..=hi[1] {
+        for x in lo[0]..=hi[0] {
+            for z in lo[2]..=hi[2] {
+                let b = get([x, y, z]);
+                let Some(s) = sh.blocks.by_hash(b).filter(|s| s.name == "minecraft:bubble_column") else { continue };
+                let down = s.states.get("drag_down").is_some_and(|v| matches!(v, crate::proto::nbt::Value::Byte(1)));
+                let surface = get([x, y + 1, z]) == sh.air;
+                vel[1] = match (down, surface) {
+                    (false, false) => (vel[1] + 0.06).min(0.7),
+                    (false, true) => (vel[1] + 0.1).min(1.8),
+                    (true, false) => (vel[1] - 0.03).max(-0.3),
+                    (true, true) => (vel[1] - 0.03).max(-0.9),
+                };
+                hit = true;
+            }
+        }
+    }
+    hit
+}
+
+#[cfg(test)]
+mod scaffold_tests {
+    use super::scaffold_collides;
+
+    /// 上に立っている・上から落ちてくる体には板が当たる。中・下・横（足が上面より下）の体には当たらない
+    #[test]
+    fn top_only() {
+        assert!(scaffold_collides(65.0, 64));
+        assert!(scaffold_collides(65.4, 64));
+        assert!(scaffold_collides(64.9995, 64));
+        // 中にいる（足が板より下）: 素通り（前は埋まった扱いで板の上へ押し上げていた）
+        assert!(!scaffold_collides(64.0, 64));
+        assert!(!scaffold_collides(64.9, 64));
+        // 横から歩いて来た（足が同じ高さ）
+        assert!(!scaffold_collides(64.0, 64));
+        // 下のマスにいる
+        assert!(!scaffold_collides(63.0, 64));
+    }
+}
+
+/// 足場とモブ（#1610 資源1: ガラスで囲った村人が足場を登って逃げた・#1388 モブが足場を乗り越える）。
+/// 本物の Shared（バニラの表）の上で、Terrain の覚えにブロックを並べて試す
+#[cfg(test)]
+mod scaffold_mob_tests {
+    use super::*;
+    use crate::game::blocks::state;
+
+    fn shared() -> Shared {
+        let _ = crate::data::vanilla();
+        let cfg = crate::config::Config::load(std::path::Path::new("")).unwrap();
+        Shared::new(None, cfg)
+    }
+
+    /// y=199 に石の床。足場を置く所を渡す（ほかは y=200 より上を空気で埋める）
+    fn terrain(sh: &Shared, scaffolds: &[[i32; 3]]) -> Terrain {
+        let stone = state::of(&sh.blocks, "minecraft:stone", &[]).unwrap();
+        let scaf = state::of(&sh.blocks, "minecraft:scaffolding", &[]).unwrap();
+        let mut t = Terrain::default();
+        for x in -4..=8 {
+            for z in -4..=4 {
+                t.memo.insert([x, 199, z], stone);
+                for y in 200..=206 {
+                    t.memo.insert([x, y, z], sh.air);
+                }
+            }
+        }
+        for p in scaffolds {
+            t.memo.insert(*p, scaf);
+        }
+        t
+    }
+
+    #[test]
+    fn scaffolding_is_not_a_step_ladder_or_floor() {
+        let sh = shared();
+        // x=2 に足場の柱（2 段）
+        let mut t = terrain(&sh, &[[2, 200, 0], [2, 201, 0]]);
+        let mut buf = vec![];
+        let (w, h) = (0.6, 1.95); // 村人
+        // 1) 上の板は「立てる床」ではない（道探しで 1 マスの段差として乗らない）
+        assert!(!t.standable(&sh, [2, 200, 0]));
+        assert!(!t.standable(&sh, [2, 201, 0]));
+        assert!(t.standable(&sh, [0, 199, 0]));
+        assert!(!super::super::path::walkable(&mut t, &sh, [2, 202, 0], 2, false));
+        assert!(!super::super::path::walkable(&mut t, &sh, [2, 201, 0], 2, false));
+        // 道: 足場の向こう (4,200,0) へ、足場の上を通る道を作らない（通るなら足場の上 y=202 の点が入る）
+        let route = super::super::path::find(&mut t, &sh, [0, 200, 0], [4, 200, 0], 2, false, 2000);
+        assert!(route.iter().all(|p| p[1] == 200), "足場の上を道にした: {route:?}");
+        // 2) 横から歩いてぶつかっても登らない（段差 0.6 で上がらない・ぶつかって止まる・高さはそのまま）
+        let mut pos = [0.5f32, 200.0, 0.5];
+        for _ in 0..60 {
+            let m = move_box(&mut t, &sh, pos, w, h, [0.1, -0.08, 0.0], &mut buf, true);
+            pos = m.pos;
+        }
+        assert!((pos[1] - 200.0).abs() < 1e-3, "足場で高さが変わった: {pos:?}");
+        // 3) 中に入ったモブは埋まった扱いにしない（前は板の上へ 1.0 押し上げていた＝はしごのように昇った）
+        assert_eq!(unstick(&mut t, &sh, [2.5, 200.0, 0.5], w, h), None);
+        assert_eq!(unstick(&mut t, &sh, [2.5, 201.0, 0.5], w, h), None);
+        // 4) 上から落ちてきたら板の上（202.0）で止まる（BDS 1.26.70.3: 上から落とした石は 1.0 で止まる）
+        let m = move_box(&mut t, &sh, [2.5, 202.3, 0.5], w, h, [0.0, -0.5, 0.0], &mut buf, false);
+        assert!((m.pos[1] - 202.0).abs() < 1e-3 && m.on_ground, "上に立てない: {:?}", m.pos);
+    }
+}
+
+#[cfg(test)]
+mod embedded_clip_tests {
+    use super::*;
+
+    /// 幅 1 の壁（x 0〜1）に 0.3 埋まったモブ（x 0.7〜2.7）: 壁の方へは何 tick 押しても進まない・離れる方へは動ける（#1578）
+    #[test]
+    fn embedded_cannot_go_deeper_or_through() {
+        let wall = [[0.0, 0.0, 0.0, 1.0, 3.0, 1.0], [0.0, 0.0, 1.0, 1.0, 3.0, 2.0], [0.0, 0.0, -1.0, 1.0, 3.0, 0.0]];
+        let mut b = [0.7f32, 0.0, 0.0, 2.7, 2.0, 1.0];
+        for _ in 0..20 {
+            let dx = clip(0, &b, &wall, -0.3);
+            shift(&mut b, 0, dx);
+        }
+        assert!((b[0] - 0.7).abs() < 1e-5, "壁の中へ進んだ: {:?}", b);
+        assert!((clip(0, &b, &wall, 0.3) - 0.3).abs() < 1e-6);
+        // 壁の向こう側（真ん中が壁の真ん中より左）に埋まっていれば、左へは出られる・右へは入れない
+        let c = [-1.7f32, 0.0, 0.0, 0.3, 2.0, 1.0];
+        assert!((clip(0, &c, &wall, -0.3) + 0.3).abs() < 1e-6);
+        assert_eq!(clip(0, &c, &wall, 0.3), 0.0);
+        // 埋まっていない箱は今まで通り手前で止まる
+        let e = [1.0f32, 0.0, 0.0, 2.0, 2.0, 1.0];
+        assert_eq!(clip(0, &e, &wall, -0.5), 0.0);
+        let f = [1.2f32, 0.0, 0.0, 2.2, 2.0, 1.0];
+        assert!((clip(0, &f, &wall, -0.5) + 0.2).abs() < 1e-5);
+    }
 }

@@ -198,6 +198,8 @@ pub const HORSE_EQUIP: u8 = 27;
 pub struct PlayerInventory {
     /// 要求を断った（呼んだ側が持ち物を送り直す）
     pub rejected: bool,
+    /// 要求は通ったが、サーバーがクライアントの見込みと違う所へ物を入れた（呼んだ側が持ち物を送り直す。after のイベントは出す）
+    pub resync: bool,
     /// 番号が合わなかった場所（送り直すとき、いったん空を送ってから中身を送る。同じ物を送り直しても
     /// クライアントは番号を書き換えないらしく、12/12 資源4 で左手の盾が何度押しても同じ番号で断られ続けた）
     pub stale: std::cell::RefCell<Vec<(Inv, usize)>>,
@@ -243,6 +245,7 @@ impl Default for PlayerInventory {
     fn default() -> Self {
         Self {
             rejected: false,
+            resync: false,
             stale: Default::default(),
             last_created: None,
             horse: false,
@@ -936,6 +939,8 @@ impl PlayerInventory {
         let mut wanted: Vec<(i16, u32, u32)> = vec![];
         // ふつうのクラフト（作業台・石切台・パックの作業台）で作ったレシピと回数（材料をあとで確かめる）
         let mut crafted: Option<(u32, u8)> = None;
+        // ふつうのクラフト（下の CraftRecipe・AutoCraft の最後の腕）。出来上がりの取り残しを持ち物へ戻す対象
+        let mut plain_craft = false;
         let mut cursor_moves: Vec<(bool, Stack)> = vec![];
         let rid = req.id;
         let setc = move |inv_: &mut PlayerInventory, container: u8, inv: Inv, slot: usize, s: Option<Stack>, changes: &mut Vec<Change>| {
@@ -1259,6 +1264,7 @@ impl PlayerInventory {
                     }
                     let times = (*times).max(1);
                     crafted = Some((*recipe, times));
+                    plain_craft = true;
                     for o in &r.outputs {
                         let mut s = o.clone();
                         s.count = s.count.saturating_mul(times);
@@ -1325,15 +1331,24 @@ impl PlayerInventory {
             }
         }
         // クラフトなら、使った材料がレシピの材料か・数が足りるか（クリエイティブは見ない）
+        let mut ingredients_ok = true;
         if let (Some((recipe, times)), false) = (crafted, creative) {
             // 実機の Consume の形を確かめるまでは記録だけ（KARO_STRICT_CRAFT=1 で断る）
             if let Err(e) = check_ingredients(t, &t.recipes[&recipe], times, &consumed) {
+                ingredients_ok = false;
                 // チート対策の持ち物が enforce なら断る（KARO_STRICT_CRAFT=1 でも）
                 if std::env::var_os("KARO_STRICT_CRAFT").is_some() || crate::game::anticheat::items::strict_craft() {
                     eprintln!("不正: クラフトの偽装（断った）: {e}");
                     return Err(e);
                 }
                 eprintln!("クラフト: 材料が合わない（通した）: {e}");
+            }
+            // 材料を多く使った（レシピ×回数より多い Consume）。サーバーの回数とクライアントの回数がずれると、多く減って出来上がりは少なくなる（#1605 の調べ用）
+            let r = &t.recipes[&recipe];
+            let need: u32 = r.inputs.iter().filter(|(d, _)| !matches!(d, super::items::Descriptor::Any)).map(|(_, c)| (*c).max(1)).sum::<u32>() * times as u32;
+            let got: u32 = consumed.iter().map(|c| c.2).sum();
+            if got > need {
+                eprintln!("クラフト: 材料が多い（{} ×{times}: {got}/{need}）: {:?}", r.id, req.actions);
             }
         }
         // 取引なら、求められた材料を使ったか（種類ごとの合計。meta はアイテムの形の違いなので見ない物もある）
@@ -1360,6 +1375,27 @@ impl PlayerInventory {
             if need > 0 {
                 traded.clear();
                 return Err(format!("取引の材料が足りない（{} が {}/{n}）", t.name(*id), n - need));
+            }
+        }
+        // ふつうのクラフトで、出来上がり（CRAFT_RESULT）が取り切られずに残った: 持ち物へ入れる（入らない分は足もと）。
+        // 前は要求の終わりに黙って捨てていて、材料は Consume どおり全部減るのに出来上がりは置いた分だけになり、残りが消えた
+        // （12/20 #1605: Earth で魔法石 D 1218 個を C にして、C は 87 個しか残らなかった。PocketMine は取り残しのある要求を断る
+        // 「Not all of the previous created item was taken」。dragonfly は捨てる）。材料が足りていたときだけ（増やせないように）
+        if plain_craft && !creative && ingredients_ok && !st.kev.as_ref().is_some_and(|k| k.rewrote) {
+            if let Some(mut left) = self.ui[CRAFT_RESULT].take().filter(|x| !x.is_empty()) {
+                eprintln!("クラフト: 出来上がりの残り {} ×{} を持ち物へ戻す（要求 {rid}: {:?}）", t.name(left.id), left.count, req.actions);
+                left.stack_id = 0;
+                if let (Some(mut rest), _) = self.add(left, t) {
+                    // 足もとへは重ねられる数ずつ（出来上がりは 64 を越えることがある: 1 個のレシピ ×times）
+                    let max = t.max_count(rest.id).max(1);
+                    while rest.count > 0 {
+                        let mut one = rest.clone();
+                        one.count = rest.count.min(max);
+                        rest.count -= one.count;
+                        dropped.push(one);
+                    }
+                }
+                self.resync = true;
             }
         }
         if let Some(c) = crafted {
@@ -1713,7 +1749,8 @@ pub fn stack_to_nbt(s: &Stack, slot: u8, t: &Tables, blocks: &crate::data::Block
     c.insert("Name", Value::String(t.name(s.id).to_string()));
     c.insert("Slot", Value::Byte(slot as i8));
     c.insert("WasPickedUp", Value::Byte(0));
-    if s.block_rid != 0 {
+    // block_placer で別のブロックを置くだけの物（mc:sesame など）には Block を付けない（BDS 1.26.70.3・#1598。items.rs の PLACER_ONLY）
+    if s.block_rid != 0 && !super::items::is_placer_only(t.name(s.id)) {
         if let Some(b) = blocks.by_hash(s.block_rid) {
             let mut bc = Compound::new();
             bc.insert("name", Value::String(b.name.clone()));
@@ -2037,5 +2074,90 @@ mod legacy_tests {
         assert!(!a.same_to_client(&st(shield, 2)));
         assert!(!a.same_to_client(&Stack { nbt: Some(Compound::new().with("Damage", Value::Int(1))), ..st(shield, 1) }));
         assert!(a.same_to_client(&Stack { nbt: Some(Compound::new().with(crate::game::item_dp::BDS_KEY, Value::Compound(Compound::new()))), ..st(shield, 1) }));
+    }
+}
+
+#[cfg(test)]
+mod craft_leftover_tests {
+    use super::*;
+    use crate::game::items::{Descriptor, Tables};
+
+    fn slot(container: u8, slot: u8, stack_id: i32) -> Slot {
+        Slot { container, dyn_id: None, slot, stack_id }
+    }
+
+    /// 9 個 → 1 個のレシピ（鉄インゴット 9 → 鉄ブロック）
+    fn nine_to_one(t: &Tables) -> (u32, i16, i16) {
+        let (rid, r) = t
+            .recipes
+            .iter()
+            .find(|(_, r)| r.outputs.len() == 1 && t.name(r.outputs[0].id) == "minecraft:iron_block" && r.inputs.iter().map(|(_, c)| (*c).max(1)).sum::<u32>() == 9)
+            .expect("鉄ブロックのレシピ");
+        assert!(r.inputs.iter().all(|(d, _)| matches!(d, Descriptor::Item { name, .. } if name.starts_with("minecraft:iron_ingot"))));
+        let ingot = t.by_name("minecraft:iron_ingot").expect("鉄インゴット").id;
+        (*rid, ingot, r.outputs[0].id)
+    }
+
+    fn total(inv: &PlayerInventory, id: i16) -> u32 {
+        inv.main.iter().flatten().filter(|s| s.id == id).map(|s| s.count as u32).sum()
+    }
+
+    /// 格子の 9 枠に 64 個ずつ置いて 64 回作り、クライアントが出来上がりを 23 個しか置かなかった:
+    /// 前は残りの 41 個を捨てていた（#1605）。今は持ち物へ入れる
+    #[test]
+    fn leftover_goes_to_inventory() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let (rid, ingot, block) = nine_to_one(&t);
+        let mut inv = PlayerInventory::default();
+        let mut acts = vec![Action::CraftRecipe { recipe: rid, times: 64 }];
+        for i in 32u8..=40 {
+            let id = inv.set(Inv::Ui, i as usize, Some(Stack { id: ingot, meta: 0, count: 64, block_rid: 0, nbt: None, stack_id: 0 }));
+            acts.push(Action::Consume { count: 64, src: slot(cid::CRAFTING_INPUT, i, id) });
+        }
+        acts.push(Action::Place { count: 23, src: slot(cid::CREATED_OUTPUT, 50, -5), dst: slot(cid::HOTBAR, 0, 0) });
+        let req = Request { id: -5, actions: acts, filters: vec![] };
+        let (_, dropped, _) = inv.handle_at(&[req], &t, false, &mut StationCtx::default(), None);
+        assert!(!inv.rejected);
+        assert!(inv.resync, "送り直す");
+        assert!(dropped.is_empty());
+        assert_eq!(total(&inv, block), 64);
+        assert!((32..=40).all(|i| inv.get(Inv::Ui, i).is_none_or(|x| x.count == 0)));
+        assert!(inv.get(Inv::Ui, CRAFT_RESULT).is_none());
+    }
+
+    /// 取り切ったときは何もしない（送り直さない）
+    #[test]
+    fn taken_all_no_resync() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let (rid, ingot, block) = nine_to_one(&t);
+        let mut inv = PlayerInventory::default();
+        let mut acts = vec![Action::CraftRecipe { recipe: rid, times: 2 }];
+        for i in 32u8..=40 {
+            let id = inv.set(Inv::Ui, i as usize, Some(Stack { id: ingot, meta: 0, count: 2, block_rid: 0, nbt: None, stack_id: 0 }));
+            acts.push(Action::Consume { count: 2, src: slot(cid::CRAFTING_INPUT, i, id) });
+        }
+        acts.push(Action::Place { count: 2, src: slot(cid::CREATED_OUTPUT, 50, -9), dst: slot(cid::HOTBAR, 3, 0) });
+        let req = Request { id: -9, actions: acts, filters: vec![] };
+        let _ = inv.handle_at(&[req], &t, false, &mut StationCtx::default(), None);
+        assert!(!inv.rejected && !inv.resync);
+        assert_eq!(total(&inv, block), 2);
+    }
+
+    /// 材料が足りない（回数だけ大きい）要求では、取り残しを持ち物へ入れない（増やせないように）
+    #[test]
+    fn short_ingredients_no_dupe() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let (rid, ingot, block) = nine_to_one(&t);
+        let mut inv = PlayerInventory::default();
+        let mut acts = vec![Action::CraftRecipe { recipe: rid, times: 64 }];
+        for i in 32u8..=40 {
+            let id = inv.set(Inv::Ui, i as usize, Some(Stack { id: ingot, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 }));
+            acts.push(Action::Consume { count: 1, src: slot(cid::CRAFTING_INPUT, i, id) });
+        }
+        acts.push(Action::Place { count: 1, src: slot(cid::CREATED_OUTPUT, 50, -11), dst: slot(cid::HOTBAR, 0, 0) });
+        let req = Request { id: -11, actions: acts, filters: vec![] };
+        let _ = inv.handle_at(&[req], &t, false, &mut StationCtx::default(), None);
+        assert!(!inv.resync);
+        assert!(total(&inv, block) <= 1);
     }
 }

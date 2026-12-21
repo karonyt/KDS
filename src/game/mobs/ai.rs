@@ -46,6 +46,12 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>, rng: &mut Rng) {
         Brain::Animal if by.is_some() && is_llama(&d.id) => {
             m.ai.target = by;
             m.ai.angry_until = m.age + 80; // BP の minecraft:angry duration 4
+            // 唾は殴られてから約 2 秒後に 1 回（BDS 1.26.70.3 で 5 回殴って測った: どれも 2.0〜3.0 秒後に 1 回だけ。
+            // wiki の Llama「fire rate 2 seconds」）。12/19 #1588: 前は殴られた tick にすぐ吐き（2 秒後にもう 1 回）、
+            // 「殴ると同時に唾が飛んでくる」と言われた。続けて殴られても待ちは延ばさない（2 秒ごとに吐く）
+            if m.ai.attack_cd == 0 {
+                m.ai.attack_cd = 40;
+            }
             m.ai.goal = None;
             m.ai.path.clear();
         }
@@ -108,9 +114,15 @@ pub(super) fn find_player<'p>(m: &Mob, c: &mut Ctx<'p>, range: f32, must_see: bo
     let eye = m.eye();
     let players = c.players;
     let mut best: Option<(&PlayerView, f32)> = None;
+    // ドラウンドは相手が水の中か夜のときだけ狙う（drowned.json の nearest_attackable_target: in_water か is_daytime == false。
+    // wiki Drowned: 昼は水の外の人を無視し、水に入ったときだけ襲う）。モブ相手は zhunt.rs
+    let drowned_day = m.def().id == "minecraft:drowned" && super::zhunt::is_day(c.sh);
     for p in players.iter().filter(|p| p.targetable) {
         let d2 = dist2(eye, p.eye);
         if d2 > range * range || best.is_some_and(|b| b.1 <= d2) {
+            continue;
+        }
+        if drowned_day && !c.t.is_water(c.sh, [p.feet[0].floor() as i32, (p.feet[1] + 0.1).floor() as i32, p.feet[2].floor() as i32]) {
             continue;
         }
         if must_see && !sees(c, eye, p.eye) {
@@ -201,6 +213,11 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
         m.ai.goal = None;
         m.ai.path.clear();
     }
+    // ファントム: 目印のまわりを回り、10〜20 秒ごとに急降下して 1 回殴る（phantom.rs）
+    if d.flies && d.id == "minecraft:phantom" {
+        super::phantom::think(m, c, target);
+        return;
+    }
     match d.brain {
         Brain::Melee | Brain::Spider | Brain::Enderman => {
             let hostile_now = match d.brain {
@@ -254,6 +271,32 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                         };
                         m.ai.attack_cd = ((lo + c.rng.f32() * (hi - lo)) * 20.0) as u32;
                         c.actions.push(Action::Shoot { mob: m.rid, to: [p.feet[0], p.feet[1] + 1.0, p.feet[2]] });
+                    }
+                }
+                // トライデントを持って湧いたドラウンド（6.25%）は、5 マスより遠いと投げ、3 マスより近いと殴る（target_nearby_sensor の
+                // inside 3・outside 5。間は前のまま）。投げる間隔は 1〜3 秒・10 マスまで（drowned.json の ranged_mode: ranged_attack の
+                // attack_interval 1〜3・attack_range 0〜10・shooter thrown_trident）。遠ければ近づく
+                (Some(p), true) if drowned_thrower(m, c.sh) && {
+                    let dist = dist2(m.eye(), p.eye).sqrt();
+                    if dist > 5.0 {
+                        m.ai.x.props2[0] = 0;
+                    } else if dist < 3.0 {
+                        m.ai.x.props2[0] = 1;
+                    }
+                    m.ai.x.props2[0] == 0
+                } => {
+                    let dist = dist2(m.eye(), p.eye).sqrt();
+                    m.ai.look_at = Some(p.eye);
+                    let clear = sees(c, m.eye(), p.eye);
+                    if dist > 10.0 || !clear {
+                        go_to(m, c, p.feet, 1.0);
+                    } else {
+                        m.ai.goal = None;
+                        m.ai.path.clear();
+                        if m.ai.attack_cd == 0 {
+                            m.ai.attack_cd = ((1.0 + c.rng.f32() * 2.0) * 20.0) as u32;
+                            c.actions.push(Action::Shoot { mob: m.rid, to: [p.feet[0], p.feet[1] + 1.0, p.feet[2]] });
+                        }
                     }
                 }
                 (Some(p), true) => chase_and_hit(m, c, &p),
@@ -326,7 +369,32 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                             }
                         }
                     }
-                    if crossbow_mob(d) {
+                    // ガスト: 狙って 1 秒で溜め（口を開ける flags 27 番・声 warn）→ 2 秒で撃つ → 1 秒休む（BDS の ghast.json の ranged_attack
+                    // charge_charged_trigger 1・charge_shoot_trigger 2。Java の Ghast も 10 tick で声と顔・20 tick で撃ち −40 から数え直す）。
+                    // 見えない間は溜めが減る。前は溜めずに 1 秒おきに撃ち、声も顔の変化もなかった（12/18 運営）
+                    if d.id == "minecraft:ghast" {
+                        if dist <= range && see && m.ai.attack_cd == 0 {
+                            m.ai.x.cd += 1;
+                            if m.ai.x.cd == 20 {
+                                c.actions.push(Action::Sound { mob: m.rid, name: "warn" });
+                                m.ai.x.lo |= 1 << 27;
+                                m.meta_dirty = true;
+                            }
+                            if m.ai.x.cd >= 40 {
+                                m.ai.x.cd = 0;
+                                m.ai.attack_cd = 20;
+                                m.ai.x.lo &= !(1 << 27);
+                                m.meta_dirty = true;
+                                c.actions.push(Action::Shoot { mob: m.rid, to: [p.feet[0], p.feet[1] + 1.0, p.feet[2]] });
+                            }
+                        } else if m.ai.x.cd > 0 {
+                            m.ai.x.cd -= 1;
+                            if m.ai.x.cd < 20 && m.ai.x.lo & (1 << 27) != 0 {
+                                m.ai.x.lo &= !(1 << 27);
+                                m.meta_dirty = true;
+                            }
+                        }
+                    } else if crossbow_mob(d) {
                         crossbow_tick(m, c, &p, dist <= range && see);
                     } else if dist <= range && see && m.ai.attack_cd == 0 {
                         let iv = lo + c.rng.f32() * (hi - lo).max(0.0);
@@ -346,6 +414,11 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                     if m.ai.xb > 0 {
                         m.ai.xb = 0;
                         m.ai.x.lo &= !(XB_USING | XB_AIM);
+                        m.meta_dirty = true;
+                    }
+                    if m.ai.x.lo & (1 << 27) != 0 && d.id == "minecraft:ghast" {
+                        m.ai.x.lo &= !(1 << 27);
+                        m.ai.x.cd = 0;
                         m.meta_dirty = true;
                     }
                     if m.ai.x.lo & (1 << 27) != 0 && d.id == "minecraft:blaze" {
@@ -492,6 +565,76 @@ fn villager_think(m: &mut Mob, c: &mut Ctx) -> bool {
                 go_to(m, c, pt, d.panic.max(0.6) * 1.2);
             }
         }
+        return true;
+    }
+    // 取引に使う物（エメラルドや買い取る品）を持った人が 6 ブロック以内にいると、立ち止まって見つめる。
+    // BDS 1.26.70.3 の villager_v2.json: 職業ごとの behavior.trade_interest（priority 5・within_radius 6・interest_time 45・cooldown 2）。
+    // 仕事（work 7）・家へ（move_indoors 6）より先。前はバニラの村人には無く、エメラルドを持っても反応しなかった（#1545）
+    // 取引をまだ作っていない（だれも取引の画面を開いていない）村人は、職業の取引の表の 1 段目の wants で見る
+    // （KDS は取引を画面を開いたときに作る。BDS 1.26.70.3 の実測: 出したばかりの司書でも、エメラルドを持って近づくと立ち止まって見つめた）
+    let table = if m.trade.is_none() && super::villager::employed(m.variant) {
+        m.def().professions.iter().find(|p| p.variant == m.variant).and_then(|p| super::tables().trades.get(&p.table))
+    } else {
+        None
+    };
+    if !m.is_baby() && m.mount.is_none() && (m.trade.is_some() || table.is_some()) {
+        {
+            let t = m.trade.as_deref();
+            let e = m.eye();
+            let wanted = |held: &str| -> bool {
+                match t {
+                    Some(t) => {
+                        let Some(id) = c.sh.tables.by_name(held).map(|i| i.id) else { return false };
+                        t.visible().any(|(_, o)| o.a.id == id || o.b.as_ref().is_some_and(|b| b.id == id))
+                    }
+                    None => table.is_some_and(|tb| tb.first_tier_wants(held)),
+                }
+            };
+            let who = if m.age >= v.interest_cd {
+                c.players.iter().filter(|p| !p.held.is_empty() && dist2(e, p.eye) < 6.0 * 6.0 && wanted(&p.held)).min_by(|a, b| dist2(e, a.eye).total_cmp(&dist2(e, b.eye))).map(|p| p.eye)
+            } else {
+                None
+            };
+            let age = m.age;
+            let v = m.vl.as_mut().unwrap();
+            match who {
+                Some(eye) => {
+                    if v.interest_since == 0 {
+                        v.interest_since = age.max(1);
+                    }
+                    if age < v.interest_since + 45 * 20 {
+                        m.ai.goal = None;
+                        m.ai.path.clear();
+                        m.ai.look_at = Some(eye);
+                        m.ai.look_until = 0;
+                        m.ai.look_player = None;
+                        return true;
+                    }
+                    // 45 秒見つめた: 2 秒休む
+                    v.interest_since = 0;
+                    v.interest_cd = age + 2 * 20;
+                }
+                None => {
+                    if v.interest_since != 0 {
+                        v.interest_since = 0;
+                        v.interest_cd = age + 2 * 20;
+                        m.ai.look_at = None;
+                    }
+                }
+            }
+        }
+    }
+    let Some(v) = m.vl.as_ref() else { return false };
+    if v.anchor.is_none() && v.stroll {
+        // 仕事の合間（vlife.rs の Phase::Work）: random_stroll（BDS villager_v2.json: priority 11・speed_multiplier 0.6・
+        // interval は既定の 120 = 1 tick に 1/120）で歩き、止まっている間は近くの人を見る（look_at_player）
+        if m.ai.mate.is_some() {
+            return true;
+        }
+        if m.ai.goal.is_none() {
+            look_near(m, c);
+        }
+        wander(m, c, 0.6);
         return true;
     }
     let Some((to, r, speed)) = v.anchor else { return false };
@@ -773,6 +916,24 @@ pub(super) fn frostbite_ranged(m: &Mob) -> bool {
     frostbite_ranged_rid(m.rid)
 }
 
+/// ドラウンドがトライデントを投げる型か（湧いたときに 25/400 = 1/16 = 6.25%。drowned.json の entity_spawned の randomize:
+/// 大人 9500 のうち as_ranged_adult 25・as_adult 375、子供 425 のうち as_ranged_baby 25・as_baby 375 ... どれも 25:375。
+/// wiki Drowned も「トライデントを持って湧く 6.25%」）。番号から決めるので、保存をまたいでも同じ個体は同じ（出る前に手の物を決められる）
+pub(super) fn drowned_ranged_rid(rid: u64) -> bool {
+    (rid.wrapping_mul(0xa24b_aed4_963e_e407) >> 40) % 16 == 0
+}
+
+/// 投げる型で、いま手にトライデントを持っているか（拾った物では投げない。wiki: In Bedrock Edition a drowned that picks up a trident only uses melee）
+pub(super) fn drowned_thrower(m: &Mob, sh: &Shared) -> bool {
+    m.def().id == "minecraft:drowned" && drowned_ranged_rid(m.rid) && m.equipment.as_ref().is_some_and(|e| sh.tables.name(e.id) == "minecraft:trident")
+}
+
+/// ドラウンドの泳ぐ姿（統合版の SWIMMING 印 57）を出すか。wiki Drowned (Bedrock): 水の中で、相手が上下にいる・足場のない所を
+/// 追うときは泳ぎの動き。同じ高さを地面に足がついて歩くときは歩く
+pub(super) fn drowned_swims(in_water: bool, has_goal: bool, on_ground: bool, dy: f32) -> bool {
+    in_water && has_goal && (!on_ground || dy.abs() > 1.0)
+}
+
 /// 同じ決め方を番号から（出る前に手の物を決める: mod.rs の spawn_ex）
 pub(super) fn frostbite_ranged_rid(rid: u64) -> bool {
     (rid.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) % 4 == 0
@@ -890,8 +1051,19 @@ pub(super) fn wander(m: &mut Mob, c: &mut Ctx, speed: f32) {
     if c.rng.next() % 120 != 0 {
         return;
     }
-    if let Some(pt) = random_spot(m, c, 10, 7) {
+    let (r, ry) = stroll_dist(&m.def().id);
+    if let Some(pt) = random_spot(m, c, r, ry) {
         go_to(m, c, pt, speed);
+    }
+}
+
+/// random_stroll の xz_dist・y_dist が既定（10・7）と違うモブ（BDS 1.26.66 の vanilla の entities を調べた）。
+/// ウサギは 2・1: 前は 10・7 で遠くまで跳ね続けた（12/18 #1545 資源2「ウサギが無駄に飛び跳ねている」。BDS 1.26.70.3 で
+/// 人から 17 離したウサギは 30 秒で 2 回・7 ブロック、KDS は 14 回・54 ブロック跳ねていた）
+fn stroll_dist(id: &str) -> (i32, i32) {
+    match id {
+        "minecraft:rabbit" => (2, 1),
+        _ => (10, 7),
     }
 }
 
@@ -973,7 +1145,10 @@ fn waypoint_reach(width: f32) -> f32 {
 /// そこへ向かう（道を探す）。追いかけている時は 4〜10 tick ごと（遠いと延ばす）に道を探し直す（Java の MeleeAttackGoal）。
 pub(super) fn go_to(m: &mut Mob, c: &mut Ctx, to: [f32; 3], speed: f32) {
     let d = m.def();
-    let goal_b = [to[0].floor() as i32, (to[1] + 0.01).floor() as i32, to[2].floor() as i32];
+    // 道の点は体の幅のマスの四角の角（幅 1 なら今までどおり floor。path::node_of）
+    let (bw, bh) = super::body_box(d);
+    let wide = path::wide_of(bw);
+    let goal_b = path::node_of(to, wide);
     m.ai.goal = Some((to, speed));
     if d.flies {
         // 飛ぶもの: 道を探さずまっすぐ
@@ -1000,7 +1175,7 @@ pub(super) fn go_to(m: &mut Mob, c: &mut Ctx, to: [f32; 3], speed: f32) {
     };
     if need && *c.path_budget > 0 {
         *c.path_budget -= 1;
-        let mut start = [m.pos[0].floor() as i32, (m.pos[1] + 0.01).floor() as i32, m.pos[2].floor() as i32];
+        let mut start = path::node_of(m.pos, wide);
         // 水面に浮いている（足が水のブロックの上）: 水のブロックから探す（空の所からは道が作れず、岸へ向かえなかった）
         if !c.t.is_water(c.sh, start) && c.t.is_water(c.sh, [start[0], start[1] - 1, start[2]]) {
             start[1] -= 1;
@@ -1015,7 +1190,7 @@ pub(super) fn go_to(m: &mut Mob, c: &mut Ctx, to: [f32; 3], speed: f32) {
         let doors = m.vl.is_some() || nav.is_some_and(|n| n.can_open_doors) || d.bpx.as_deref().is_some_and(|x| x.door_goals().0.is_some() || x.open_door == Some(true)) || (chasing || m.ai.x.prey.is_some()) && super::door_break::can_break(m, c.sh).is_some();
         let opts = nav.map(|n| path::Opts::of(&n, c.sky >= 12 && n.avoid_sun));
         let pref = d.bpx.as_deref().and_then(|x| x.parts.pref_path.as_ref());
-        let nodes = path::with_pref(pref, || path::with_opts(opts, || path::with_doors(doors, || path::find_nodes(c.t, c.sh, start, goal_b, d.height.ceil().clamp(1.0, 3.0) as i32, avoid, max_nodes))));
+        let nodes = path::with_pref(pref, || path::with_opts(opts, || path::with_doors(doors, || path::with_wide(wide, || path::find_nodes(c.t, c.sh, start, goal_b, bh.ceil().clamp(1.0, 3.0) as i32, avoid, max_nodes)))));
         m.ai.path = nodes.iter().map(|n| n.p).collect();
         m.ai.path_nocut = nodes.iter().map(|n| n.nocut).collect();
         m.ai.path_goal = Some(goal_b);
@@ -1026,9 +1201,9 @@ pub(super) fn go_to(m: &mut Mob, c: &mut Ctx, to: [f32; 3], speed: f32) {
 }
 
 /// 次の次の点へ向かってよいか（Java の PathNavigation.shouldTargetNextNodeInDirection）
-fn target_next_in_direction(pos: [f32; 3], next: [i32; 3], after: [i32; 3]) -> bool {
-    let n = [next[0] as f32 + 0.5, next[1] as f32, next[2] as f32 + 0.5];
-    let a = [after[0] as f32 + 0.5, after[1] as f32, after[2] as f32 + 0.5];
+fn target_next_in_direction(pos: [f32; 3], next: [i32; 3], after: [i32; 3], wide: i32) -> bool {
+    let n = path::center_of(next, wide);
+    let a = path::center_of(after, wide);
     if dist2(pos, n) >= 4.0 {
         return false;
     }
@@ -1068,15 +1243,17 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
         return;
     }
     let Some((goal, mult)) = m.ai.goal else { return };
-    let reach = waypoint_reach(d.width);
+    let (bw, _) = super::body_box(d);
+    let wide = path::wide_of(bw);
+    let reach = waypoint_reach(bw);
     // クモ（Java の WallClimberNavigation）: 道が行き先まで届かなくても、道の終わりから行き先へまっすぐ向かい、壁は登る
     let climber = d.brain == Brain::Spider && m.ai.target.is_none() && !((m.pos[0] - goal[0]).abs() < reach && (m.pos[2] - goal[2]).abs() < reach && (m.pos[1] - goal[1]).abs() < 1.0);
     // 道の次の点（1 tick に 1 つまで進める）
     if let Some(&w) = m.ai.path.first() {
-        let wp = [w[0] as f32 + 0.5, w[1] as f32, w[2] as f32 + 0.5];
+        let wp = path::center_of(w, wide);
         let at = (m.pos[0] - wp[0]).abs() < reach && (m.pos[2] - wp[2]).abs() < reach && (m.pos[1] - wp[1]).abs() < 1.0;
         let nocut = m.ai.path_nocut.len() == m.ai.path.len() && m.ai.path_nocut[0];
-        let cut = !nocut && m.ai.path.len() >= 2 && target_next_in_direction(m.pos, w, m.ai.path[1]);
+        let cut = !nocut && m.ai.path.len() >= 2 && target_next_in_direction(m.pos, w, m.ai.path[1], wide);
         if at || cut {
             m.ai.path.remove(0);
             if m.ai.path_nocut.len() == m.ai.path.len() + 1 {
@@ -1090,7 +1267,7 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
             }
         }
     } else if !d.flies && m.ai.target.is_none() {
-        let goal_b = [goal[0].floor() as i32, (goal[1] + 0.01).floor() as i32, goal[2].floor() as i32];
+        let goal_b = path::node_of(goal, wide);
         if m.ai.path_goal != Some(goal_b) {
             // まだ道を探していない行き先（life.rs などが goal だけ決めたもの）: 探す
             go_to(m, c, goal, mult);
@@ -1125,7 +1302,7 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
         }
     }
     let next = match m.ai.path.first() {
-        Some(w) => [w[0] as f32 + 0.5, w[1] as f32, w[2] as f32 + 0.5],
+        Some(w) => path::center_of(*w, wide),
         None => goal,
     };
     let (dx, dz) = (next[0] - m.pos[0], next[2] - m.pos[2]);
@@ -1271,4 +1448,47 @@ pub(super) fn swim_move(m: &mut Mob, sp: f32) {
 /// 魚などの泳ぐ速さ（1 tick）
 pub(super) fn fish_speed(d: &super::defs::MobDef) -> f32 {
     (d.speed * 0.7).clamp(0.04, 0.16)
+}
+
+#[cfg(test)]
+mod drowned_tests {
+    use super::*;
+
+    /// トライデントを投げる型は 1/16（6.25%。drowned.json の 25:375 と wiki Drowned）
+    #[test]
+    fn ranged_share_is_one_in_sixteen() {
+        let n = (1..=64_000u64).filter(|&rid| drowned_ranged_rid(rid)).count();
+        assert!((3600..=4400).contains(&n), "{n} / 64000");
+    }
+
+    /// 投げる型の表: トライデントが必ず 1 本・オウムガイの殻は 8%。近接の表にトライデントは無い
+    #[test]
+    fn ranged_table_rolls_trident() {
+        let t = super::super::tables();
+        let items = crate::game::items::Tables::load(&crate::data::vanilla_items());
+        let ctx = super::super::defs::LootCtx { killed_by_player: false, looting: 0, on_fire: false, color: 0, difficulty: 2, luck: 0 };
+        let mut rng = Rng::seeded(7);
+        let (mut shells, mut rods) = (0, 0);
+        for _ in 0..4000 {
+            let r = t.roll("loot_tables/entities/drowned_ranged_equipment.json", &ctx, &items, &mut rng);
+            assert_eq!(r.iter().filter(|s| items.name(s.id) == "minecraft:trident").count(), 1);
+            shells += r.iter().filter(|s| items.name(s.id) == "minecraft:nautilus_shell").count();
+            let m = t.roll("loot_tables/entities/drowned_equipment.json", &ctx, &items, &mut rng);
+            assert!(m.iter().all(|s| items.name(s.id) != "minecraft:trident"));
+            rods += m.iter().filter(|s| items.name(s.id) == "minecraft:fishing_rod").count();
+        }
+        assert!((220..=420).contains(&shells), "殻 {shells}/4000");
+        assert!((90..=210).contains(&rods), "釣り竿 {rods}/4000");
+    }
+
+    /// 泳ぐ姿: 水の中で行き先があり、足が地面に着いていないか、上下に 1 マスより離れているとき
+    #[test]
+    fn swim_pose() {
+        assert!(drowned_swims(true, true, false, 0.0));
+        assert!(drowned_swims(true, true, true, 3.0));
+        assert!(drowned_swims(true, true, true, -2.0));
+        assert!(!drowned_swims(true, true, true, 0.3));
+        assert!(!drowned_swims(true, false, false, 5.0));
+        assert!(!drowned_swims(false, true, false, 5.0));
+    }
 }

@@ -11,6 +11,12 @@
 //!   karo-world reset <world> [種]    資源ワールドの作り直し: 地形・プレイヤー・スコアボードを捨て、新しい種で空の KWF にする。
 //!                                    level.dat（ゲームルール・出現地点）・パックの一覧・バイオームの番号・ゲームルールは残す。
 //!                                    前のワールドは <world>.prev-reset に 1 世代だけ残す。サーバーを止めてから使う。種を省くと乱数。
+//!   karo-world subset <db> <out-db> <次元> <cx0> <cz0> <cx1> <cz1>   その次元のチャンクの範囲（両端を含む）と、チャンク以外の記録だけを
+//!                                    新しい LevelDB に写す（BDS と KDS を同じ一部の地形で比べる試験用。ほかのチャンクは捨てる）
+//!   karo-world subset-multi <db> <次元> <計画> <出す所>   計画の 1 行「名前 cx0 cz0 cx1 cz1」ごとに <出す所>/<名前>/db を作る（同じ名前の行は
+//!                                    1 つの db にまとめる）。1 回読むだけで全部に分ける。チャンク以外は BDS が開くのに要る小さな記録だけ写す
+//!                                    （エンティティ・プレイヤー・地図・村は捨てる。12/19 要塞の湧き場所を BDS で数えるため）
+//!   karo-world rawtag <db> <次元> <tag> [cx,cz ...] [数]   チャンクのその tag の記録を 16 進で（KDS の知らない tag を見る）
 //! KARO_ONLY_PRESENT=1 のときは、手元にある .ldb だけを読む（一部だけ写した試験用）。
 
 use karo_server::world::bedrock::{self, ChunkKey, ChunkPos};
@@ -504,6 +510,133 @@ fn fortress_scan(db: &Path, out: &Path) -> R<()> {
     Ok(())
 }
 
+/// subset: 一部のチャンクとチャンク以外の記録だけを新しい LevelDB へ（12/18 ネザー要塞の湧きを BDS と KDS で比べるため）
+fn subset(db: &Path, out: &Path, dim: i32, c0: (i32, i32), c1: (i32, i32)) -> R<()> {
+    let mut w = DbWriter::create(out)?;
+    let (mut nc, mut ng) = (0u64, 0u64);
+    for r in DbIter::open(db, filter_for(db))? {
+        let r = r?;
+        match bedrock::parse_chunk_key(&r.key) {
+            Some(k) => {
+                if k.pos.dim != dim || k.pos.x < c0.0 || k.pos.x > c1.0 || k.pos.z < c0.1 || k.pos.z > c1.1 {
+                    continue;
+                }
+                nc += 1;
+            }
+            None => ng += 1,
+        }
+        w.add(&r.key, &r.value)?;
+    }
+    w.finish()?;
+    eprintln!("subset: チャンクの記録 {nc}・ほか {ng}");
+    Ok(())
+}
+
+/// チャンクの形（x z [次元] tag [サブ]）をしたキーなら (x, z, 次元, tag)。parse_chunk_key が知らない tag も拾う
+fn chunk_shaped(k: &[u8]) -> Option<(i32, i32, i32, u8)> {
+    let i32_at = |o: usize| i32::from_le_bytes(k[o..o + 4].try_into().unwrap());
+    match k.len() {
+        9 | 10 => Some((i32_at(0), i32_at(4), 0, k[8])),
+        13 | 14 => {
+            let d = i32_at(8);
+            (d == 1 || d == 2).then(|| (i32_at(0), i32_at(4), d, k[12]))
+        }
+        _ => None,
+    }
+}
+
+/// rawtag（12/19）: チャンクの形のキーで、その次元・tag の記録の中身を 16 進で全部出す（KDS の知らない tag 0x41 などを見る）。
+/// チャンクを「cx,cz」で並べればそれだけ、無ければ頭から max 件。出力「cx cz 長さ 16進」
+fn rawtag(db: &Path, dim: i32, tag: u8, want: &[(i32, i32)], max: usize) -> R<()> {
+    let mut n = 0;
+    for r in DbIter::open(db, filter_for(db))? {
+        let r = r?;
+        let Some((x, z, d, t)) = chunk_shaped(&r.key) else { continue };
+        if d != dim || t != tag || (!want.is_empty() && !want.contains(&(x, z))) {
+            continue;
+        }
+        let h: String = r.value.iter().map(|b| format!("{b:02x}")).collect();
+        println!("{x} {z} {} {h}", r.value.len());
+        n += 1;
+        if n >= max {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// subset-multi（12/19）: 要塞ごとの小さな LevelDB を 1 回の読みで作る
+fn subset_multi(db: &Path, dim: i32, plan: &Path, out: &Path) -> R<()> {
+    // 名前 → 範囲（チャンク）
+    let mut names: Vec<String> = vec![];
+    let mut rects: Vec<(usize, i32, i32, i32, i32)> = vec![];
+    for l in std::fs::read_to_string(plan)?.lines() {
+        let v: Vec<&str> = l.split_whitespace().collect();
+        if v.len() < 5 || v[0].starts_with('#') {
+            continue;
+        }
+        let n = |i: usize| v[i].parse::<i32>().map_err(|e| format!("計画の数が読めない {l}: {e}"));
+        let idx = match names.iter().position(|x| x == v[0]) {
+            Some(i) => i,
+            None => {
+                names.push(v[0].to_string());
+                names.len() - 1
+            }
+        };
+        rects.push((idx, n(1)?.min(n(3)?), n(2)?.min(n(4)?), n(1)?.max(n(3)?), n(2)?.max(n(4)?)));
+    }
+    let mut ws: Vec<DbWriter> = names.iter().map(|n| DbWriter::create(&out.join(n).join("db"))).collect::<Result<_, _>>()?;
+    // BDS が開くのに要る小さな記録だけ（チャンクの記録が指す LevelChunkMetaDataDictionary・バイオームの番号など）
+    const KEEP: &[&[u8]] = &[b"LevelChunkMetaDataDictionary", b"BiomeData", b"BiomeIdsTable", b"DimensionNameIdTable", b"Nether", b"Overworld", b"TheEnd", b"AutonomousEntities"];
+    let mut counts = vec![0u64; names.len()];
+    let mut hit: Vec<usize> = vec![];
+    let mut odd: std::collections::BTreeMap<u8, u64> = Default::default();
+    for r in DbIter::open(db, filter_for(db))? {
+        let r = r?;
+        hit.clear();
+        match bedrock::parse_chunk_key(&r.key) {
+            Some(k) => {
+                if k.pos.dim != dim {
+                    continue;
+                }
+                for &(i, x0, z0, x1, z1) in &rects {
+                    if k.pos.x >= x0 && k.pos.x <= x1 && k.pos.z >= z0 && k.pos.z <= z1 && !hit.contains(&i) {
+                        hit.push(i);
+                    }
+                }
+            }
+            None => {
+                if KEEP.contains(&r.key.as_slice()) {
+                    hit.extend(0..names.len());
+                } else if let Some((x, z, d, tag)) = chunk_shaped(&r.key) {
+                    // チャンクの形をしたキーで、KDS の知らない tag（12/19: これを捨てた写しでは、BDS が要塞の多くのチャンクで
+                    // 要塞のモブを湧かせなかった。全部写した写しでは湧いた）。範囲に入れば写す
+                    if d == dim {
+                        *odd.entry(tag).or_default() += 1;
+                        for &(i, x0, z0, x1, z1) in &rects {
+                            if x >= x0 && x <= x1 && z >= z0 && z <= z1 && !hit.contains(&i) {
+                                hit.push(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for &i in &hit {
+            ws[i].add(&r.key, &r.value)?;
+            counts[i] += 1;
+        }
+    }
+    for (t, n) in &odd {
+        eprintln!("subset-multi: KDS の知らない tag 0x{t:02x} の記録 {n}（この次元の全部。範囲の分だけ写した）");
+    }
+    for (w, (n, c)) in ws.into_iter().zip(names.iter().zip(&counts)) {
+        w.finish()?;
+        eprintln!("subset-multi: {n} 記録 {c}");
+    }
+    Ok(())
+}
+
 fn dump(db: &Path, prefix: &str, max: usize) -> R<()> {
     use karo_server::proto::io::Reader;
     use karo_server::proto::nbt::{self, Enc};
@@ -596,6 +729,11 @@ fn block(world: &Path, x: i32, y: i32, z: i32) -> R<()> {
     let air = blocks.default_of("minecraft:air").unwrap().network_hash;
     let stone = blocks.default_of("minecraft:stone").unwrap().network_hash;
     let w = karo_server::world::source::KwfWorld::open(world, &blocks)?;
+    // KARO_DIM=1 でネザー（12/19）
+    let w = match std::env::var("KARO_DIM").ok().and_then(|v| v.parse::<i32>().ok()) {
+        Some(d) if d != 0 => w.in_dim(d),
+        _ => w,
+    };
     match w.block_at([x, y, z], &blocks, air, stone) {
         Some(h) => {
             println!("{x} {y} {z}: {}", w.describe(h));
@@ -610,6 +748,35 @@ fn block(world: &Path, x: i32, y: i32, z: i32) -> R<()> {
         if let Some(b) = blocks.by_hash(l1) {
             let st: Vec<String> = b.states.0.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
             println!("  2 層目: {} [{}]", b.name, st.join(", "));
+        }
+    }
+    Ok(())
+}
+
+/// 箱の中の空気でないブロックを 1 行ずつ: boxdump <ワールド> x0 y0 z0 x1 y1 z1（「x y z 名前 [状態] | 2 層目」）。
+/// 本番の装置の形を写して試験ワールドを作るため（#1566）
+fn boxdump(world: &Path, a: [i32; 3], b: [i32; 3]) -> R<()> {
+    let blocks = karo_server::data::Blocks::load();
+    let air = blocks.default_of("minecraft:air").unwrap().network_hash;
+    let stone = blocks.default_of("minecraft:stone").unwrap().network_hash;
+    let w = karo_server::world::source::KwfWorld::open(world, &blocks)?;
+    let st = |h: u32| match blocks.by_hash(h) {
+        Some(b) => {
+            let st: Vec<String> = b.states.0.iter().map(|(k, v)| format!("{k}={}", karo_server::world::bds_export::nbt_text(v))).collect();
+            format!("{} [{}]", b.name.trim_start_matches("minecraft:"), st.join(","))
+        }
+        None => format!("?{h}"),
+    };
+    for x in a[0].min(b[0])..=a[0].max(b[0]) {
+        for z in a[2].min(b[2])..=a[2].max(b[2]) {
+            for y in a[1].min(b[1])..=a[1].max(b[1]) {
+                let Some((l0, l1)) = w.layers_at([x, y, z], &blocks, air, stone) else { continue };
+                if l0 == air && l1 == air {
+                    continue;
+                }
+                let two = if l1 != air { format!(" | {}", st(l1)) } else { String::new() };
+                println!("{x} {y} {z} {}{two}", st(l0));
+            }
         }
     }
     Ok(())
@@ -681,6 +848,20 @@ fn chunkmap(world: &Path, dim: i32, c0: (i32, i32), c1: (i32, i32)) -> R<()> {
 }
 
 /// 地上のチャンクの真ん中（y）のバイオーム（Data3D）を数え、バイオームごとに最初の 3 チャンクを出す（自然湧きの試験の場所探し）
+/// biome-at <ワールド> <次元> x y z [x y z ...]: その場所のバイオームの番号（チャンクの Data3D。12/19 要塞の湧きとバイオームを見るため）
+fn biome_at(world: &Path, dim: i32, pts: &[i32]) -> R<()> {
+    let blocks = karo_server::data::Blocks::load();
+    let stone = blocks.default_of("minecraft:stone").unwrap().network_hash;
+    let w = karo_server::world::source::KwfWorld::open(world, &blocks)?;
+    let w = if dim != 0 { w.in_dim(dim) } else { w };
+    for p in pts.chunks(3) {
+        let [x, y, z] = [p[0], p[1], p[2]];
+        let b = w.raw_record(x >> 4, z >> 4, bedrock::TAG_DATA3D, &blocks, stone).and_then(|raw| karo_server::game::mobs::spawn::biome_in_data3d(&raw, [x, y, z]));
+        println!("{x} {y} {z} {}", b.map(|v| v.to_string()).unwrap_or("-".into()));
+    }
+    Ok(())
+}
+
 fn biomes(world: &Path, y: i32) -> R<()> {
     let blocks = karo_server::data::Blocks::load();
     let stone = blocks.default_of("minecraft:stone").unwrap().network_hash;
@@ -1026,9 +1207,27 @@ fn main() -> R<()> {
         Some("dump") => dump(&p(2), a.get(3).map(String::as_str).unwrap_or(""), a.get(4).and_then(|v| v.parse().ok()).unwrap_or(5)),
         Some("unknown") => unknown(&p(2)),
         Some("fortress-scan") => fortress_scan(&p(2), &p(3)),
+        Some("biome-at") => {
+            let v: Vec<i32> = a[4..].iter().filter_map(|x| x.parse().ok()).collect();
+            biome_at(&p(2), a.get(3).and_then(|x| x.parse().ok()).unwrap_or(0), &v)
+        }
+        Some("rawtag") => {
+            let want: Vec<(i32, i32)> = a.iter().skip(5).filter_map(|v| v.split_once(',')).filter_map(|(x, z)| Some((x.parse().ok()?, z.parse().ok()?))).collect();
+            let max = a.iter().skip(5).find(|v| !v.contains(',')).and_then(|v| v.parse().ok()).unwrap_or(if want.is_empty() { 5 } else { usize::MAX });
+            rawtag(&p(2), a[3].parse().unwrap_or(1), u8::from_str_radix(a[4].trim_start_matches("0x"), 16).unwrap_or(0x41), &want, max)
+        }
+        Some("subset-multi") => subset_multi(&p(2), a.get(3).and_then(|x| x.parse().ok()).unwrap_or(1), &p(4), &p(5)),
+        Some("subset") => {
+            let n = |i: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+            subset(&p(2), &p(3), n(4), (n(5), n(6)), (n(7), n(8)))
+        }
         Some("block") => {
             let n = |i: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
             block(&p(2), n(3), n(4), n(5))
+        }
+        Some("boxdump") => {
+            let n = |i: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+            boxdump(&p(2), [n(3), n(4), n(5)], [n(6), n(7), n(8)])
         }
         Some("names") => {
             // 標準入力の「-> 数字」（ブロックのハッシュ）を名前と状態に直す（gt-join の rs モードの出力を読むため）

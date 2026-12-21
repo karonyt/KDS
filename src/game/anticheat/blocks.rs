@@ -40,8 +40,12 @@ pub fn reach(s: &Session) -> f32 {
 }
 
 fn block_dist(s: &Session, p: [i32; 3]) -> f32 {
+    block_dist_from(s.position, p)
+}
+
+fn block_dist_from(eye: [f32; 3], p: [i32; 3]) -> f32 {
     let min = [p[0] as f32, p[1] as f32, p[2] as f32];
-    dist_to_aabb(s.position, min, [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0])
+    dist_to_aabb(eye, min, [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0])
 }
 
 /// 壊すのにかかる tick（道具・効率・採掘速度上昇/低下・水中・空中。バニラと同じ ×5）
@@ -169,7 +173,14 @@ pub fn may_use_on(s: &mut Session, shared: &Shared, pos: [i32; 3], face: u8, cli
         return true;
     }
     let enforce = c.block.enforce();
-    let d = block_dist(s, pos);
+    // 目の位置。体が横になっている（泳ぐ・這う・滑空・頭がつかえて這わされる）ときの本当の目は足もと +0.4 で、
+    // 届く位置（足もと +1.62）とは違う。どちらかの目から見えればよい（前より厳しくはしない）。
+    // 12/19 #1588: 高さ 1 のすきまで這っていると、+1.62 の目は天井の中にあり、前の床や行き止まりの壁へ置くと
+    // 線が天井を通って「壁越しの設置」で断っていた。BDS 1.26.70.3 は同じ操作で置けた（tools: ticket-ops/incident-1588/swimdrop）。
+    // 目の高さの出典: https://minecraft.wiki/w/Player （eye height 0.4 m when swimming, crawling, or gliding）
+    let low = crate::game::survival::low_pose(s, shared);
+    let eyes: Vec<[f32; 3]> = if low { vec![s.position, [s.position[0], s.position[1] - 1.62 + 0.4, s.position[2]]] } else { vec![s.position] };
+    let d = eyes.iter().map(|&e| block_dist_from(e, pos)).fold(f32::MAX, f32::min);
     if d > reach(s) {
         flag(s, "届かない設置", format_args!("{d:.1} ブロック（上限 {:.1}）{:?}", reach(s), pos));
         return !enforce;
@@ -190,7 +201,6 @@ pub fn may_use_on(s: &mut Session, shared: &Shared, pos: [i32; 3], face: u8, cli
         return true;
     }
     // 見えない面（裏の面）: 目が面の外側にいるか（1 ブロックの余裕）
-    let eye = s.position;
     let (axis, sign, plane) = match face {
         0 => (1, -1.0, pos[1] as f32),
         1 => (1, 1.0, pos[1] as f32 + 1.0),
@@ -203,7 +213,8 @@ pub fn may_use_on(s: &mut Session, shared: &Shared, pos: [i32; 3], face: u8, cli
     // 足元や前の空中のブロックの「向こう側の面」へ送ってくる（12/14 本番「ブロックが置いて見えて消える」。壁越しは下の line_blocked が見る）。
     // 上下の面は今までどおり（目から 1 ブロックの余裕）
     let margin = if axis == 1 { 1.0 } else { reach(s) + 1.0 };
-    if (eye[axis] - plane) * sign < -margin {
+    if eyes.iter().all(|e| (e[axis] - plane) * sign < -margin) {
+        let eye = s.position;
         flag(s, "見えない面への設置", format_args!("{:?} 面 {face}・目 {:?}", pos, eye.map(|v| (v * 10.0).round() / 10.0)));
         return !enforce;
     }
@@ -212,8 +223,18 @@ pub fn may_use_on(s: &mut Session, shared: &Shared, pos: [i32; 3], face: u8, cli
     let mut at = if ok_click { [pos[0] as f32 + click[0], pos[1] as f32 + click[1], pos[2] as f32 + click[2]] } else { [pos[0] as f32 + 0.5, pos[1] as f32 + 0.5, pos[2] as f32 + 0.5] };
     at[axis] = plane;
     let side = crate::game::blocks::place::side(pos, face);
-    let eye_b = [eye[0].floor() as i32, eye[1].floor() as i32, eye[2].floor() as i32];
-    if let Some(b) = line_blocked(shared, eye, at, 0.15, &[pos, side, eye_b]) {
+    let mut blocked = None;
+    for &eye in &eyes {
+        let eye_b = [eye[0].floor() as i32, eye[1].floor() as i32, eye[2].floor() as i32];
+        match line_blocked(shared, eye, at, 0.15, &[pos, side, eye_b]) {
+            None => {
+                blocked = None;
+                break;
+            }
+            Some(b) => blocked = blocked.or(Some(b)),
+        }
+    }
+    if let Some(b) = blocked {
         flag(s, "壁越しの設置", format_args!("{:?} 面 {face}（間に {:?}）", pos, b));
         return !enforce;
     }

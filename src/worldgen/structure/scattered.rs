@@ -132,9 +132,9 @@ pub fn generate(t: Ty, g: &Gen) -> Option<(Vec<Box<dyn Piece>>, [i32; 3])> {
             Some((one(SPiece::new(BB::make(x0, 64, z0, d, 7, 7, 9), d, K::SwampHut, g)), stub))
         }
         Ty::BuriedTreasure => {
-            // onTopOfChunkCenter(OCEAN_FLOOR_WG)。宝箱は (9, 90, 9) から下へ探す
+            // onTopOfChunkCenter(OCEAN_FLOOR_WG)。宝箱は統合版ではチャンクの (8, 8)（BDS 1.26.70.3 の /locate と箱の位置 22 か所。Java は (9, 9)）
             let stub = [x0 + 8, g.dim.base_height_hm(x0 + 8, z0 + 8, true) - 1, z0 + 8];
-            let (x, z) = (x0 + 9, z0 + 9);
+            let (x, z) = (x0 + 8, z0 + 8);
             let p = SPiece { core: Core::new(BB::new(x, 90, z, x, 90, z), None, 0), k: K::Buried, seed: g.seed, fseed: g.fseed };
             Some((one(p), stub))
         }
@@ -764,35 +764,18 @@ fn fence_shape(p: &mut Put, x: i32, y: i32, z: i32) {
 // ---- 埋もれた宝 ----
 
 fn buried(p: &mut Put, r: &mut Wg) {
+    // 統合版（BDS 1.26.70.3 で埋もれた宝 22 か所の柱を写した。12/18 #1557）: 箱はいちばん上の固いブロック（海の底。海草・雪の層は数えない）から
+    // 3 か 4 下（半々）に、そこのブロック（石・砂・砂岩・安山岩など何でも）を置き換えて置く。まわりは変えない。
+    // 前は Java の置き方（上から下へ見て、下が石・砂岩になった所に置き、横と上の空気・水を砂で埋める）で、
+    // 石の岸では箱が地表に出て、砂のかたまりが積まれていた（#1557 資源3・4「宝の地図の宝が変な感じで出ていた」）
     let (x, z) = (p.c.bb.x0, p.c.bb.z0);
     if !p.chunk.inside(x, p.chunk.y0, z) {
         return;
     }
-    let liquid = |lv: &dyn Level, b: u16| lv.is_liquid(b);
-    let min_y = p.chunk.y0 - 1;
-    let mut y = p.lv.height(Heightmap::OceanFloor, x, z);
-    let sand = p.raw(SAND);
-    while y > min_y {
-        let cur = p.lv.get(x, y, z);
-        let below = p.lv.get(x, y - 1, z);
-        let bn = p.lv.reg().name(below);
-        if matches!(bn, "minecraft:sandstone" | "minecraft:stone" | "minecraft:andesite" | "minecraft:granite" | "minecraft:diorite") {
-            let soft = if !p.lv.is_air(cur) && !liquid(&*p.lv, cur) { cur } else { sand };
-            // Direction.values(): 下・上・北・南・西・東
-            for (dx, dy, dz, up) in [(0, -1, 0, false), (0, 1, 0, true), (0, 0, -1, false), (0, 0, 1, false), (-1, 0, 0, false), (1, 0, 0, false)] {
-                let (rx, ry, rz) = (x + dx, y + dy, z + dz);
-                let rs = p.lv.get(rx, ry, rz);
-                if p.lv.is_air(rs) || liquid(&*p.lv, rs) {
-                    let rb = p.lv.get(rx, ry - 1, rz);
-                    let v = if (p.lv.is_air(rb) || liquid(&*p.lv, rb)) && !up { below } else { soft };
-                    if p.chunk.inside(rx, ry, rz) {
-                        p.lv.set(rx, ry, rz, v);
-                    }
-                }
-            }
-            p.chest_at(r, [x, y, z], "loot_tables/chests/buriedtreasure.json", None);
-            return;
-        }
-        y -= 1;
+    let floor = p.lv.height(Heightmap::OceanFloor, x, z) - 1;
+    let y = floor - 3 - r.next_int_bound(2);
+    if y <= p.chunk.y0 {
+        return;
     }
+    p.chest_at(r, [x, y, z], "loot_tables/chests/buriedtreasure.json", None);
 }

@@ -374,6 +374,7 @@ mod tests {
 /// （例: KARO_WORLDGEN_THREADS → worldgen-threads=8）。環境変数があればそちらが勝つ。
 /// KARO_ROOT（server.properties の場所）と KARO_LOG_STYLE（読む前にログを始める）は環境変数だけ（12/8 かろん「環境変数で設定する系も server.properties から」）。
 pub const ENV_KEYS: &[&str] = &[
+    "KARO_COMMANDS_FILE",
     "KARO_KDS_LOG",
     "KARO_LOG_REPEAT",
     "KARO_EXTRA_PROTOCOLS",
@@ -441,6 +442,7 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_MAP_LOCATE_SYNC",
     "KARO_MEM_TRACE",
     "KARO_MOB_STATS",
+    "KARO_MOB_HEAVY_MS",
     "KARO_NET_PER_IP",
     "KARO_NEWMOB_FAST",
     "KARO_OFFLINE",
@@ -488,6 +490,7 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_STRUCTURES",
     "KARO_TICK_WORLD",
     "KARO_SUBCHUNK",
+    "KARO_BLOBCACHE",
     "KARO_TEST_CRASH_IN_SAVE",
     "KARO_TICK_STATS",
     "KARO_TICK_TRACE",
@@ -505,6 +508,10 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_WORLDGEN_THREADS",
 ];
 
+/// server.properties から入れた環境変数の名前（カンマ区切り）。入れ替えのあとの本体がこれを見て、前の分を消してから読み直す
+/// （KARO_ で始めない: ENV_KEYS の検査と server.properties のキーにならないように）
+pub const PROPS_ENV_MARK: &str = "KDS_PROPS_ENV";
+
 /// KARO_WORLDGEN_THREADS → worldgen-threads
 pub fn prop_key_of(env: &str) -> String {
     env.trim_start_matches("KARO_").to_ascii_lowercase().replace('_', "-")
@@ -514,17 +521,31 @@ impl Config {
     /// server.properties に書いた KDS の設定を、環境変数として入れる（起動のはじめ、スレッドを作る前に呼ぶ）。
     /// 環境変数が既にあれば変えない。返すのは入れたものの (キー, 環境変数)
     pub fn apply_env_from_props(&self) -> Vec<(String, &'static str)> {
+        // 前の本体が server.properties から入れたもの（SIGUSR1 の入れ替えで環境ごと引き継がれる）は消してから読み直す。
+        // 12/21 Earth で world-max-y を消して入れ替えても、前の本体が入れた KARO_WORLD_MAX_Y=495 が残って効かなかった。
+        if let Ok(prev) = std::env::var(PROPS_ENV_MARK) {
+            for k in prev.split(',').filter(|k| ENV_KEYS.contains(k)) {
+                // SAFETY: main の最初（ほかのスレッドを起こす前）だけで呼ぶ
+                unsafe { std::env::remove_var(k) };
+            }
+        }
         let mut done = vec![];
         for &env in ENV_KEYS {
             let key = prop_key_of(env);
             let Some(v) = self.props.get(&key) else { continue };
-            if std::env::var_os(env).is_some() {
+            // 高さは server.properties をいつも優先する（unit では決めていない）。印を付けない前の本体（12/21 4:33 の 067ac2c5）が
+            // 入れた KARO_WORLD_MAX_Y=319 が入れ替えで残り、495 にできなかったため
+            let height = matches!(env, "KARO_WORLD_MIN_Y" | "KARO_WORLD_MAX_Y");
+            if std::env::var_os(env).is_some() && !height {
                 continue;
             }
             // SAFETY: main の最初（ほかのスレッドを起こす前）だけで呼ぶ
             unsafe { std::env::set_var(env, v) };
             done.push((key, env));
         }
+        let mark: Vec<&str> = done.iter().map(|d| d.1).collect();
+        // SAFETY: 同上
+        unsafe { std::env::set_var(PROPS_ENV_MARK, mark.join(",")) };
         crate::console::refresh_kds_log();
         done
     }

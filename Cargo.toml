@@ -12,13 +12,14 @@ libc = "0.2"
 base64 = "0.23.1"
 # zlib-rs: miniz_oxide より速い（小さいまとめの圧縮が多い。12/7 測定）
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
-getrandom = "0.4.3"
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
 if-addrs = "0.15.0"
 md-5 = "0.10"
 p384 = "0.14"
-rsa = { version = "0.9", features = ["sha2"] }
+# 0.10 で Marvin 攻撃（RUSTSEC-2023-0071）が直った。PKCS#1 v1.5 は pkcs1v15 の機能が要る（Java の鍵の受け渡し・RS256）
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 serde = "1"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 sha2 = "0.10"
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 ureq = "3.6.0"

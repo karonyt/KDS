@@ -19,7 +19,7 @@ if (k) {
 
 | 名前 | いつ | 欄 | cancel・書き換え |
 |---|---|---|---|
-| `karo.beforeEvents.fishCatch` | かかっている間に巻いて獲物が決まった所（物が飛ぶ前）。生き物を引っかけて巻いたときも | `player`・`hook`（浮き）・`dimension`・`location`（浮きの位置）・`itemStack`（写し。生き物のときは無し）・`hookedEntity`（引き寄せる生き物）・`lootTable`（`"fish"`・`"junk"`・`"treasure"`。生き物のときは無し）・`experience`（1〜6） | `cancel`: 物も経験値も渡さない（生き物は引き寄せない）。竿の耐久はいつもどおり減る。`itemStack` を変えるとその物を渡す（`undefined` で物なし）、`experience` を変えるとその量（0 で無し） |
+| `karo.beforeEvents.fishCatch` | かかっている間に巻いて獲物が決まった所（物が飛ぶ前）。生き物を引っかけて巻いたときも | `player`・`hook`（浮き）・`dimension`・`location`（浮きの位置）・`isInWater`（浮きが水に浮いているか。物が釣れるときはいつも true）・`itemStack`（写し。生き物のときは無し）・`hookedEntity`（引き寄せる生き物）・`lootTable`（`"fish"`・`"junk"`・`"treasure"`。生き物のときは無し）・`experience`（1〜6） | `cancel`: 物も経験値も渡さない（生き物は引き寄せない）。竿の耐久はいつもどおり減る。`itemStack` を変えるとその物を渡す（`undefined` で物なし）、`experience` を変えるとその量（0 で無し） |
 | `karo.afterEvents.fishCatch` | 上で取り消されなかったとき（次の区切りで届く） | 上と同じ（書き換えたあとの値） | — |
 | `karo.afterEvents.fishCast` | 竿を投げて浮きが出た | `player`・`hook`・`dimension`・`location`（投げた所） | — |
 | `karo.afterEvents.fishBite` | 浮きが沈んだ（ActorEvent 13 と同じ時） | `player`・`hook`・`dimension`・`location` | — |

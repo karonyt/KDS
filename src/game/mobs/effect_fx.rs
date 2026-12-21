@@ -66,13 +66,14 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
         .filter(|(_, s)| s.state == State::InGame && !s.dead && s.body.age < s.body.spin_until)
         .map(|(&id, s)| (id, s.identity.display_name.clone(), [s.position[0], s.position[1] - 1.62, s.position[2]], s.dim))
         .collect();
-    if !spinners.is_empty() && shared.body.gamerules.bool("pvp") {
+    // 当たってよいかは人ごと（combat::pvp_allowed。ダンジョンはハンター PvP のタグ 12/20 #1547）
+    if !spinners.is_empty() {
         for (id, name, feet, dim) in spinners {
             let victims: Vec<ConnId> = sessions
                 .iter()
                 .filter(|(o, t)| {
                     let tf = [t.position[0], t.position[1] - 1.62, t.position[2]];
-                    **o != id && t.state == State::InGame && !t.dead && matches!(t.game_mode, 0 | 2) && t.dim == dim && (tf[0] - feet[0]).abs() <= 1.6 && (tf[2] - feet[2]).abs() <= 1.6 && tf[1] <= feet[1] + 2.8 && tf[1] + 1.8 >= feet[1] - 1.0
+                    **o != id && sessions.get(&id).is_some_and(|a| crate::game::combat::pvp_allowed(shared, a, t)) && t.state == State::InGame && !t.dead && matches!(t.game_mode, 0 | 2) && t.dim == dim && (tf[0] - feet[0]).abs() <= 1.6 && (tf[2] - feet[2]).abs() <= 1.6 && tf[1] <= feet[1] + 2.8 && tf[1] + 1.8 >= feet[1] - 1.0
                 })
                 .map(|(&o, _)| o)
                 .filter(|o| sessions.get(&id).is_some_and(|s| !s.body.spin_hit.contains(&sessions[o].runtime_id)))

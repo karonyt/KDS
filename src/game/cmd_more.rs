@@ -1064,6 +1064,7 @@ pub fn load_at(w: &mut W, name: &str, to: [i32; 3], op: &LoadOpts) -> Result<(),
     for (p, b2) in &layer2 {
         world.set_block_layer(*p, 1, *b2, blocks, air, fb);
     }
+    super::cmd_blocks::reshape_changes(w, &mut changes);
     super::cmd_blocks::send_changes(w, &changes);
     for (p, be) in bes {
         world.set_block_entity(p, Some(be.clone()), blocks, fb);

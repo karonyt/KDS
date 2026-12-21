@@ -75,6 +75,7 @@ pub fn per_tick(m: &mut Mob, out: &mut Outbox) {
             send_to(out, &m.viewers, &pk::actor_event(m.rid, 21, 0));
         }
         if m.love == 0 {
+            m.mate_t = 0;
             m.ai.mate = None;
             m.ai.goal = None;
             m.meta_dirty = true;
@@ -114,14 +115,26 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                     best = Some((b, d2));
                 }
             }
-            let Some((b, d2)) = best else { continue };
-            // 2.75 ブロックまで寄れば子ができる。BDS 1.26.70.3 で動けなくした（slowness 255）豚 2 頭で測ると、2.5 は生まれ 2.9 は生まれない（12/14）。
+            let Some((b, d2)) = best else {
+                if let Some(x) = m.list.get_mut(&a) {
+                    x.mate_t = 0;
+                }
+                continue;
+            };
+            // 相手が決まってから 60 tick たち、2.75 ブロックまで寄っていれば子ができる（Java の BreedGoal: loveTime が 60 で
+            // 距離² < 9）。BDS 1.26.70.3 で隣の豚 2 頭に続けて餌をやると、2 頭目から約 3 秒後に子が出た（12/18）。
+            // 前はすぐ生まれ、寄って見つめ合う間が無く繁殖したか分かりにくかった（12/18 #1545 資源2）。
+            // 距離: BDS で動けなくした（slowness 255）豚 2 頭で測ると、2.5 は生まれ 2.9 は生まれない（12/14）。
             // 前は 2 で、体の幅が 1.9 のスニッファーは押し合って 2.4 で止まり、恋のまま子が生まれなかった（12/14 運営）
-            if d2 < 2.75 * 2.75 {
+            let t = m.list.get_mut(&a).map(|x| {
+                x.mate_t += 1;
+                x.mate_t
+            }).unwrap_or(0);
+            if d2 < 2.75 * 2.75 && t >= 60 {
                 used.insert(a);
                 used.insert(b);
                 breed(m, shared, ents, sessions, out, rng, a, b);
-            } else if (now + a) % 10 == 0 {
+            } else if d2 >= 2.75 * 2.75 && (now + a) % 10 == 0 {
                 let pb = m.list[&b].pos;
                 let pa2 = m.list[&a].pos;
                 for (x, to) in [(a, pb), (b, pa2)] {
@@ -164,38 +177,138 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             }
         }
     }
-    // リード: 持っている人へ引く（4 ブロックより離れたら歩く、10 ブロックで切れる）
-    if now % 5 == 0 {
-        let leashed: Vec<u64> = m.list.values().filter(|x| x.leash.is_some()).map(|x| x.rid).collect();
-        for rid in leashed {
-            let mb = m.list.get_mut(&rid).unwrap();
-            let (holder, _) = mb.leash.unwrap();
-            let Some(s) = sessions.get(&holder).filter(|s| !s.dead) else {
-                if unleash(mb, out) {
-                    let c = mb.center();
-                    drop_lead(ents, shared, sessions, out, c);
-                }
-                continue;
-            };
-            let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
-            let d2: f32 = (0..3).map(|i| (feet[i] - mb.pos[i]).powi(2)).sum();
-            if d2 > 10.0 * 10.0 {
-                // 離れすぎて切れる（BDS 1.26.70.3: LeashDestroyed 1・音 lead.break・リードを落とす）
-                if unleash_why(mb, out, 1) {
-                    send_to(out, &mb.viewers, &mob_sound("lead.break", mb.center(), ""));
-                    let c = lead_drop_at(mb);
-                    drop_lead(ents, shared, sessions, out, c);
-                }
-            } else if d2 > 4.0 * 4.0 {
-                let (dx, dz) = (feet[0] - mb.pos[0], feet[2] - mb.pos[2]);
-                let l = (dx * dx + dz * dz).sqrt().max(0.01);
-                // 引っぱる（歩くより強く）
-                mb.vel[0] = dx / l * 0.25;
-                mb.vel[2] = dz / l * 0.25;
-                mb.ai.goal = Some((feet, 1.2));
+    // リード: 持っている人へ引く（4 ブロックより離れたら歩く、12 ブロックで切れる）。
+    // ボートは毎 tick（pull_vehicle）、ほかは 5 tick ごと
+    let leashed: Vec<u64> = m.list.values().filter(|x| x.leash.is_some() && (now % 5 == 0 || x.def().vehicle.is_some())).map(|x| x.rid).collect();
+    for rid in leashed {
+        let mb = m.list.get_mut(&rid).unwrap();
+        let (holder, _) = mb.leash.unwrap();
+        let Some(s) = sessions.get(&holder).filter(|s| !s.dead) else {
+            if unleash(mb, out) {
+                let c = mb.center();
+                drop_lead(ents, shared, sessions, out, c);
             }
+            continue;
+        };
+        let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
+        // 切れる長さは体の箱の真ん中どうしで 12（ハッピーガスト 16）。BDS 1.21.90 から（前は足もとどうしで 10）
+        // 出典: minecraft.wiki「Lead」・Bedrock 1.21.90 の更新内容（"leash break distance 12 blocks … measured from the center of collision boxes"）
+        let hc = [feet[0], feet[1] + 0.9, feet[2]];
+        let mc = box_center(mb);
+        let d = [hc[0] - mc[0], hc[1] - mc[1], hc[2] - mc[2]];
+        let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if dist > break_distance(mb) {
+            // 離れすぎて切れる（BDS 1.26.70.3: LeashDestroyed 1・音 lead.break・リードを落とす）
+            if unleash_why(mb, out, 1) {
+                send_to(out, &mb.viewers, &mob_sound("lead.break", mb.center(), ""));
+                let c = lead_drop_at(mb);
+                drop_lead(ents, shared, sessions, out, c);
+            }
+            continue;
+        }
+        if mb.def().vehicle.is_some() {
+            pull_vehicle(mb, d, dist);
+            continue;
+        }
+        let d2: f32 = (0..3).map(|i| (feet[i] - mb.pos[i]).powi(2)).sum();
+        if d2 > 4.0 * 4.0 {
+            let (dx, dz) = (feet[0] - mb.pos[0], feet[2] - mb.pos[2]);
+            let l = (dx * dx + dz * dz).sqrt().max(0.01);
+            // 引っぱる（歩くより強く）
+            mb.vel[0] = dx / l * 0.25;
+            mb.vel[2] = dz / l * 0.25;
+            mb.ai.goal = Some((feet, 1.2));
         }
     }
+}
+
+/// 体の箱の真ん中（ボート・トロッコは位置が底より高い: hull.rs の base_offset）
+fn box_center(mb: &Mob) -> [f32; 3] {
+    let d = mb.def();
+    let k = mb.scale();
+    [mb.pos[0], mb.pos[1] - super::hull::base_offset(d) + d.height * k / 2.0, mb.pos[2]]
+}
+
+/// リードが切れる長さ（minecraft.wiki「Lead」: 12、ハッピーガストは 16）
+fn break_distance(mb: &Mob) -> f32 {
+    if mb.def().id == "minecraft:happy_ghast" { 16.0 } else { 12.0 }
+}
+
+/// ボートをリードで引くときに張る長さ（体の真ん中どうし）。BDS 1.26.70.3 で測った（12/20 boat-1218 bl-*.log）:
+/// 平らな地面で人が 1 秒に 0.9 ブロック歩くと、ボートは横に 4.7〜4.8 ブロック後ろ（真ん中どうしで約 5.1）を付いてくる。
+/// 歩き出してもボートが動き出すのは同じくらい離れてから（行動パックの boat.json の leashable は soft 2・hard 4）
+pub(super) const BOAT_TAUT: f32 = 5.0;
+/// ここより離れて、ボートが壁で止まっているなら持ち上げる。BDS: 1 段の段差で止まったボートは、人が 7.2 ブロック離れた所から
+/// 1 tick に約 0.018 ずつ浮き、2.75 秒で 1 段上がって越えた（bl-step.log）。wiki「Lead」の「リードでボートを水から引き上げられる（1.21.90）」も同じ動き
+pub(super) const BOAT_LIFT: f32 = 7.2;
+/// 1 tick に引ける速さの上限（BDS: 段差を越えた直後に 1 tick 3 ブロックほど跳ねて追いつく。KDS は 1 に抑える）
+const BOAT_PULL_MAX: f32 = 1.0;
+
+/// 空中でボートを支えるリードのばね（BDS 1.26.70.3 で測った。12/21 boat-1218 bl-up.log・bl-hang.log）。
+/// 人がガラスを積んで真上へ 1 秒に約 1.7 ブロック上ると、ボートは地面を離れて付いてきた。
+/// 人が 1 ブロック上がるたびに、次の tick から 1 tick に +0.22・0.21・0.18・0.15・0.11・0.07・0.02 と上がり、
+/// 少し行き過ぎて（真ん中どうし 4.31）から −0.02〜−0.03 で戻り、真ん中どうし約 4.45〜4.5 で宙に止まった
+/// （止まっている間は 1 tick ごとに ±0.007 揺れるだけで落ちない）。
+/// 式は v' = (v − G)·DAMP + K·(d − L)·(人への向き)（d > L のときだけ）で、測った上がり方に合わせた
+/// （上がり方の差は 1 tick に 0.01 ほど・止まる長さは 4.47）。行動パックの boat.json の leashable は
+/// soft_distance 2・hard_distance 4（ばねの式は書かれていない）。wiki「Lead」にも式は無い
+const SPRING_L: f32 = 4.3;
+const SPRING_K: f32 = 0.15;
+const SPRING_G: f32 = 0.04;
+const SPRING_DAMP: f32 = 0.6;
+
+/// リードで引かれたボート（乗り物）。前は牛などと同じく 5 tick ごとに 0.25 の速さと歩く行き先を入れるだけで、
+/// 1 段の段差・岸で止まったまま、引き続けると 10 ブロックで切れた（12/20 運営「ボートがリードで引けない（すぐ何かにスタックする）」）。
+/// 宙へは持ち上がらず、人が上へ行くと 1 tick に 0.02 ずつしか浮かずに落ちて、切れていた（12/21 運営「ボートをリードで引っ張ったとき空中に浮いてくれない」）。
+/// 人が直に乗っているボートは引かない（minecraft.wiki「Lead」: "Boats are unaffected by leads if a player is a direct passenger"）
+pub(super) fn pull_vehicle(mb: &mut Mob, d: [f32; 3], dist: f32) {
+    let prev = mb.leash_prev;
+    mb.leash_prev = mb.pos;
+    mb.ai.goal = None;
+    mb.ai.path.clear();
+    mb.vel = pull_vel(mb.pos, prev, mb.vel, mb.rider_count() > 0, mb.on_ground, d, dist);
+}
+
+/// pull_vehicle の速さ（d: 乗り物の真ん中から持っている人の真ん中へ・dist: その長さ・prev: 前の tick の位置）
+fn pull_vel(pos: [f32; 3], prev: [f32; 3], mut vel: [f32; 3], ridden: bool, on_ground: bool, d: [f32; 3], dist: f32) -> [f32; 3] {
+    if ridden {
+        return vel;
+    }
+    // 宙に浮いている・人が上にいて持ち上がる: ばね（前の tick に実際に動いた分を勢いにする）
+    if dist > 0.01 {
+        let moved = [pos[0] - prev[0], pos[1] - prev[1], pos[2] - prev[2]];
+        let pull = SPRING_K * (dist - SPRING_L).max(0.0);
+        let vy = (moved[1] - SPRING_G) * SPRING_DAMP + pull * d[1] / dist;
+        // 地面からは、人が斜め上（30 度より上）にいて持ち上げる力が重さに勝つときだけ離れる
+        // （平らな地面で引くときは、人の真ん中がボートの真ん中より 0.7 ほど高いだけ。そこは下の地面の引き方）
+        if !on_ground || (vy > 0.0 && d[1] > dist * 0.5) {
+            let mut v = [0.0; 3];
+            for i in [0, 2] {
+                v[i] = moved[i] * SPRING_DAMP + pull * d[i] / dist;
+            }
+            v[1] = vy;
+            for x in v.iter_mut() {
+                *x = x.clamp(-BOAT_PULL_MAX, BOAT_PULL_MAX);
+            }
+            // 宙のボートは止まって見えても落ちる（moved が 0 のままにしない）
+            return v;
+        }
+    }
+    if dist <= BOAT_TAUT {
+        return vel;
+    }
+    let blocked = (pos[0] - prev[0]).abs() + (pos[2] - prev[2]).abs() < 0.01;
+    let h = (d[0] * d[0] + d[2] * d[2]).sqrt();
+    if h > 0.01 {
+        let sp = (dist - BOAT_TAUT).min(BOAT_PULL_MAX);
+        vel[0] = d[0] / h * sp;
+        vel[2] = d[2] / h * sp;
+    }
+    // 壁（段差・岸）で止まっていて、持っている人が下にいないなら持ち上げる
+    if dist > BOAT_LIFT && blocked && d[1] > -1.0 {
+        vel[1] = vel[1].max(0.02);
+    }
+    vel
 }
 
 /// リードを外す。つないでいたら true（呼んだ側がリードを落とす）。
@@ -312,6 +425,7 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
     for x in [a, b] {
         if let Some(p) = m.list.get_mut(&x) {
             p.love = 0;
+            p.mate_t = 0;
             p.love_cause = None;
             p.breed_cd = BREED_COOLDOWN;
             p.ai.mate = None;
@@ -541,7 +655,6 @@ pub fn saddle_quiet(m: &mut Mob) -> bool {
 pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox, rng: &mut Rng) -> bool {
     let Some(s) = sessions.get(&id) else { return false };
     let creative = s.game_mode == 1;
-    let sneaking = s.body.sneaking;
     let player_uid = s.runtime_id as i64;
     let Some(h) = s.inv.held().cloned() else {
         return false;
@@ -685,7 +798,8 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     }
     // 大人に餌 → 恋をする
     if let Some(br) = d.breed.as_ref() {
-        if br.items.iter().any(|i| *i == item) && !sneaking {
+        // しゃがんでいても食べさせられる（BDS 1.26.70.3 で しゃがんだまま牛に小麦を使うと恋をした。12/18 #1545）
+        if br.items.iter().any(|i| *i == item) {
             if m.love > 0 || m.breed_cd > 0 || (br.tame && !m.tamed) {
                 return false;
             }
@@ -695,6 +809,8 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             m.meta_dirty = true;
             send_to(out, &m.viewers, &pk::actor_event(target, 21, 0));
             send_to(out, &m.viewers, &pk::actor_event(target, 57, ((h.id as i32) << 16) | h.meta as i32));
+            // 食べさせた人の腕を振る（BDS 1.26.70.3 は餌やりのあと Animate 1 を本人にも送る。前は送らず、手が動かなかった。12/18 #1545）
+            out.broadcast(sessions, &pk::animate(1, player_uid as u64, 0.0), None);
             if super::dbg() {
                 eprintln!("モブ: {} {target} が恋をした", d.id);
             }
@@ -710,6 +826,64 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// リードで引くボート（BDS 1.26.70.3 で測った形: 5 までは引かない・張ったら人の方へ・7.2 より離れて壁で止まっていたら持ち上げる）
+    #[test]
+    fn boat_pull() {
+        let z = [0.0; 3];
+        // たるんでいる: 変えない
+        assert_eq!(pull_vel(z, z, z, false, true, [4.0, 1.0, 0.0], 4.1), z);
+        // 張った（動いている）: 人の方へ・持ち上げない
+        let v = pull_vel([1.0, 0.0, 0.0], z, z, false, true, [6.0, 1.0, 0.0], 6.1);
+        assert!(v[0] > 0.9 && v[0] <= 1.0 && v[2] == 0.0 && v[1] == 0.0, "{v:?}");
+        // 段差で止まった（前の tick と同じ所）・7.2 より遠い: 持ち上げる
+        let v = pull_vel(z, z, [0.0, -0.06, 0.0], false, true, [7.4, 1.6, 0.0], 7.6);
+        assert!(v[1] > 0.0 && v[0] > 0.0, "{v:?}");
+        // 人が直に乗っている: 引かない（wiki Lead）
+        assert_eq!(pull_vel(z, z, z, true, false, [9.0, 0.0, 0.0], 9.0), z);
+        // 人が下（崖の下）: 持ち上げない
+        let v = pull_vel(z, z, z, false, true, [7.0, -3.0, 0.0], 7.7);
+        assert_eq!(v[1], 0.0);
+    }
+
+    /// 人が真上へ上がる: 地面を離れて宙に付いてくる・真ん中どうし約 4.47 で宙に止まる（BDS 1.26.70.3 の bl-up.log）
+    #[test]
+    fn boat_lift_into_air() {
+        // 人が 1.2 横・上にいる。ボートの真ん中から人の真ん中までの高さ dy
+        let geo = |by: f32, hy: f32| {
+            let d = [1.2, hy - by, 0.0];
+            (d, (d[0] * d[0] + d[1] * d[1]).sqrt())
+        };
+        // 地面のボート・人の真ん中が 5 上: 浮き上がる
+        let (d, dist) = geo(100.23, 105.4);
+        let v = pull_vel([0.0, 100.375, 0.0], [0.0, 100.375, 0.0], [0.0; 3], false, true, d, dist);
+        assert!(v[1] > 0.05, "{v:?}");
+        // 宙で動かす: 人が 1 段上がるたびに +0.2 ほどで追い、落ちずに止まる
+        let mut y = 100.23f32;
+        let mut prev = y;
+        let mut hy = 105.4f32;
+        let mut first = vec![];
+        for t in 0..400 {
+            if t % 40 == 0 && t > 0 && hy < 112.0 {
+                hy += 1.0;
+            }
+            let (d, dist) = geo(y, hy);
+            let v = pull_vel([1.3, y, 0.0], [1.3, prev, 0.0], [0.0; 3], false, false, d, dist);
+            prev = y;
+            y += v[1];
+            if (41..48).contains(&t) {
+                first.push(v[1]);
+            }
+        }
+        let (_, dist) = geo(y, hy);
+        assert!((4.4..4.55).contains(&dist), "止まる長さ {dist}");
+        // 1 段上がった直後に強く上がる（BDS は次の tick から +0.22）
+        assert!(first.iter().cloned().fold(0.0, f32::max) > 0.15, "{first:?}");
+        // 宙で止まっている: 1 tick に動くのは 0.01 未満
+        let (d, dist) = geo(y, hy);
+        let v = pull_vel([1.3, y, 0.0], [1.3, prev, 0.0], [0.0; 3], false, false, d, dist);
+        assert!(v[1].abs() < 0.01, "{v:?}");
+    }
 
     #[test]
     fn dyes() {

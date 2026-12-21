@@ -20,6 +20,8 @@
 //!   20 分ごとに 大 -10・小 -20・取引 -2。集まる時間に分け合う（大 -10・小 -20・取引 -20 して渡す）。
 //!   値段 -= floor(評判 × price_multiplier)（悪評なら上がる。trade.rs の priced）。
 //! アイアンゴーレム: 10 ブロック以内で 3 体以上の村人が逃げていて、16 ブロック以内にゴーレムがいなければ 1 体出す（30 秒に 1 回まで）。
+//! 村のアイアンゴーレム・猫（village_spawns。12/19 #1545）: 統合版の村の決まり（ベッド 20・村人 10・75% が働いた → ゴーレム、
+//!   持ち主のいるベッド 4 つに猫 1 匹・5 匹まで）。出典は village_spawns の上。
 //!
 //! 軽さ: 20 tick に 1 回、村人だけを見る（POI は spots の一覧から・ブロックを読むのは農民の畑だけ 10 秒に 1 回）。
 
@@ -73,6 +75,10 @@ pub enum Phase {
     Play,
 }
 
+/// behavior.work の active_time（仕事場で働く tick）と goal_cooldown（次に仕事場へ向かうまでの tick）。BDS 1.26.70.3 の villager_v2.json
+const WORK_ACTIVE: u64 = 250;
+const WORK_COOLDOWN: u64 = 200;
+
 #[derive(Clone, Debug, Default)]
 pub struct VLife {
     /// 家（ベッドの頭の側）
@@ -94,6 +100,21 @@ pub struct VLife {
     farm_at: u64,
     decay_at: u64,
     claim_at: u64,
+    /// 仕事場で働いた時刻（age）+ 24000。村のゴーレムの条件（統合版: 1 日以内に働いた村人が 75% 以上）
+    pub worked_until: u64,
+    /// 眠る時間に家のベッドへ向かい始めた age（0 = まだ）と、着けるかを次に見直す age（#1545 寝ない村人）
+    sleep_since: u64,
+    home_check_at: u64,
+    /// 取引に使う物を持った人を見つめ始めた age と、次に見つめられる age（behavior.trade_interest。ai.rs の villager_think）
+    pub interest_since: u64,
+    pub interest_cd: u64,
+    /// 最後に取引を補充した仕事の時間（絶対の日 × 2 + 午後なら 1。-1 = まだ）。#1545 補充されない
+    pub resupplied: i64,
+    /// 仕事場で働き終わる age（0 = 働いていない）と、次に仕事場へ戻る age（behavior.work の active_time 250・goal_cooldown 200）
+    work_until: u64,
+    work_cd: u64,
+    /// 仕事の合間に歩き回る（ai.rs の villager_think が random_stroll のように歩かせる）
+    pub stroll: bool,
 }
 
 impl VLife {
@@ -309,6 +330,9 @@ pub fn save(m: &Mob, c: &mut Compound) {
     if let Some(h) = v.home {
         c.insert("KaroHome", Value::List(3, h.iter().map(|&x| Value::Int(x)).collect()));
     }
+    if v.worked_until > m.age {
+        c.insert("KaroWorked", Value::Int((v.worked_until - m.age).min(24000) as i32));
+    }
     if v.food.iter().any(|&n| n > 0) {
         c.insert("KaroFood", Value::List(3, v.food.iter().map(|&n| Value::Int(n as i32)).collect()));
     }
@@ -329,6 +353,7 @@ pub fn save(m: &Mob, c: &mut Compound) {
 }
 
 pub fn load(m: &mut Mob, c: &Compound) {
+    let age = m.age;
     let Some(v) = m.vl.as_mut() else { return };
     let ints = |k: &str| -> Vec<i32> {
         match c.get(k) {
@@ -339,6 +364,9 @@ pub fn load(m: &mut Mob, c: &Compound) {
     let h = ints("KaroHome");
     if h.len() == 3 {
         v.home = Some([h[0], h[1], h[2]]);
+    }
+    if let Some(Value::Int(t)) = c.get("KaroWorked") {
+        v.worked_until = age + (*t).clamp(0, 24000) as u64;
     }
     for (i, n) in ints("KaroFood").into_iter().take(7).enumerate() {
         v.food[i] = n.clamp(0, 9999) as u16;
@@ -369,6 +397,8 @@ struct Snap {
     baby: bool,
     adult_ok: bool,
     points: i32,
+    /// トロッコ・ボートなどに乗っている（Mob.mount）
+    riding: bool,
 }
 
 /// 毎 tick（mod.rs の tick から。重い所は 20 tick に 1 回）
@@ -424,6 +454,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                 baby: x.is_baby(),
                 adult_ok: !x.is_baby() && x.breed_cd == 0 && x.love == 0 && x.ai.mate.is_none() && !v.sleeping,
                 points: v.food_points(),
+                riding: x.mount.is_some(),
             }
         })
         .collect();
@@ -446,6 +477,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     let mut babies: Vec<([f32; 3], i32)> = vec![];
     let mut farm: Vec<(u64, [i32; 3], bool)> = vec![];
     let mut scan: Vec<(u64, [i32; 3])> = vec![];
+    // 家のベッドを探す・いまの家に着けるか見直す（道を探すので、ループのあとでまとめて。#1545）
+    let mut bed_req: Vec<(u64, [f32; 3], i32, Option<[i32; 3]>)> = vec![];
+    let mut resupply: Vec<u64> = vec![];
     let spots = std::mem::take(&mut m.newworld.spots);
     for sn in &snaps {
         let Some(x) = m.list.get_mut(&sn.rid) else { continue };
@@ -476,25 +510,16 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         }
         let v = x.vl.as_mut().unwrap();
         // 家を探す（48 以内の空いたベッド、近い順）
-        if v.home.is_none() && age >= v.claim_at {
+        // 歩いて行けないベッドは取らない（ループのあとの bed_req。#1545 資源1 の閉じた個室のベッドを取って一生寝ない）。
+        // 乗り物に乗っている間は探さない（道を探せない。wiki Villager「乗り物に乗っている村人は道を探さない」）
+        if v.home.is_none() && age >= v.claim_at && !sn.riding {
             v.claim_at = age + 200;
-            let best = spots
-                .near_f(sn.dim, sn.pos, POI_R, 8.0, |k| k == Kind::Bed)
-                .into_iter()
-                .filter(|(p, _)| !claimed.contains(&(sn.dim, *p)))
-                .min_by(|a, b| super::spots::dist2(a.0, sn.pos).total_cmp(&super::spots::dist2(b.0, sn.pos)));
-            if let Some((p, _)) = best {
-                v.home = Some(p);
-                claimed.insert((sn.dim, p));
-                x.persistent = true;
-                if super::dbg() {
-                    eprintln!("村人: {} が家のベッド {p:?} を決めた", sn.rid);
-                }
-            }
+            bed_req.push((sn.rid, sn.pos, sn.dim, None));
         }
         let v = x.vl.as_mut().unwrap();
         // 起きる（朝・逃げている）
-        if v.sleeping && (phase != Phase::Sleep || panic) {
+        // 乗り物に乗せられた村人も起きる（統合版の behavior.sleep は乗り物の上では動かない。#1545 トロッコの上で寝ていた）
+        if v.sleeping && (phase != Phase::Sleep || panic || sn.riding) {
             wake(x);
             if super::dbg() {
                 eprintln!("村人: {} が起きた", sn.rid);
@@ -514,11 +539,28 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             continue;
         }
         v.anchor = None;
+        v.stroll = false;
+        if phase != Phase::Sleep {
+            v.sleep_since = 0;
+        }
+        if phase != Phase::Work {
+            v.work_until = 0;
+            v.work_cd = 0;
+        }
         match phase {
             Phase::Sleep => {
                 if let Some(h) = v.home {
                     let bed = [h[0] as f32 + 0.5, h[1] as f32 + 0.5625, h[2] as f32 + 0.5];
-                    if !v.sleeping && age >= v.wake_cd && hd2(sn.pos, bed) <= 1.5 * 1.5 && (sn.pos[1] - bed[1]).abs() < 2.0 {
+                    if !v.sleeping && v.sleep_since == 0 {
+                        v.sleep_since = age.max(1);
+                    }
+                    // 30 秒たっても眠れない: いまの家に歩いて行けるかを 30 秒に 1 回見直す（行けなければ手放して、行けるベッドを探し直す）
+                    if !v.sleeping && !sn.riding && age >= v.sleep_since + 600 && age >= v.home_check_at {
+                        v.home_check_at = age + 600;
+                        bed_req.push((sn.rid, sn.pos, sn.dim, Some(h)));
+                    }
+                    // 乗り物の上では寝ない（#1545: トロッコに乗った村人がベッドの横を通ると、乗ったまま寝ていた）
+                    if !v.sleeping && !sn.riding && age >= v.wake_cd && hd2(sn.pos, bed) <= 1.5 * 1.5 && (sn.pos[1] - bed[1]).abs() < 2.0 {
                         // 寝る: ベッドの上に横になる（頭は枕の側・体は足の側へ。sleep_pose）
                         v.sleeping = true;
                         let dir = shared.world_in(sn.dim).and_then(|w| w.block_at(h, &shared.blocks, shared.air, shared.fallback_block)).and_then(|r| state::get_i(&shared.blocks, r, "direction")).unwrap_or(0);
@@ -550,7 +592,54 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             }
             Phase::Work => {
                 if let Some(site) = job {
-                    v.anchor = Some((center(site), 2.5, 0.6));
+                    // 仕事場に着いた（村のゴーレムの「1 日以内に働いた」）
+                    if hd2(sn.pos, center(site)) <= 3.0 * 3.0 && (sn.pos[1] - site[1] as f32).abs() < 2.5 {
+                        v.worked_until = age + 24000;
+                    }
+                    // 取引の補充: 仕事の時間ごとに、仕事場に着いたら 1 回（1 日 2 回）。
+                    // BDS 1.26.70.3 の villager_v2.json: behavior.work / work_composter の on_arrival → minecraft:resupply_trades（trade_resupply を足す）。
+                    // schedule_gather / home / bed / wander で trade_resupply を外す → 仕事の時間（0〜8000・10000〜11000）に 1 回ずつ。
+                    // 着いた = 仕事場の横 8 マス（足の高さ）か、その下の段の 9 マス（minecraft.wiki Trading / Villager「job site block を reach」）。
+                    // 前は「2000〜9000 の間・モブの age で 6000 tick ごと」で、age は読み込みで 0 から・間引きで遅れるので、人がいる間にほとんど補充されなかった（#1545）
+                    let tod = time.rem_euclid(24000);
+                    let period = time.div_euclid(24000) * 2 + (tod >= 10000) as i64 + 1;
+                    let foot = [sn.pos[0].floor() as i32, (sn.pos[1] + 0.01).floor() as i32, sn.pos[2].floor() as i32];
+                    let (dx, dy, dz) = (foot[0] - site[0], foot[1] - site[1], foot[2] - site[2]);
+                    let reached = dx.abs() <= 1 && dz.abs() <= 1 && (dy == -1 || (dy == 0 && (dx, dz) != (0, 0)));
+                    if v.resupplied != period {
+                        // 仕事場の横まで行く（前は 2.5 で止まり、横まで来ないことがあった）
+                        v.anchor = Some((center(site), 1.2, 0.5));
+                        if reached {
+                            v.resupplied = period;
+                            v.work_until = age + WORK_ACTIVE;
+                            // 家のベッドが無い村人は補充しない（minecraft.wiki Trading「In Bedrock Edition, villagers need to be linked to a bed
+                            // to restock their trades」。BDS 1.26.70.3 の実測: ベッドなしの農民は午後・次の朝とも補充せず、ベッドありは午後に着いてすぐ補充）
+                            if v.home.is_some() {
+                                resupply.push(sn.rid);
+                            }
+                        }
+                    } else if age < v.work_cd {
+                        // 仕事の合間: 仕事場を離れて歩き回る（下の説明）
+                        v.stroll = true;
+                    } else {
+                        // 仕事場で働く → 休んで歩き回る を繰り返す。
+                        // BDS 1.26.70.3 の villager_v2.json: behavior.work（priority 7・active_time 250・goal_cooldown 200・speed_multiplier 0.5）。
+                        // 働く 250 tick のあと 200 tick は work が動かず、下の順位の random_stroll（priority 11・speed 0.6）と look_at_player が動く。
+                        // minecraft.wiki Villager「Working」: Employed villagers spend most of their day standing next to their job site blocks.
+                        // From time to time, they "gather supplies" by wandering a short distance away, then returning.
+                        // 前は仕事の時間じゅう仕事場の 2.5 マス以内に立ったままで、村人 50 体の試験で 30 秒に動くのが BDS 40〜50 体・KDS 15〜28 体だった（#1545）
+                        v.anchor = Some((center(site), 2.5, 0.5));
+                        if hd2(sn.pos, center(site)) <= 3.0 * 3.0 && (sn.pos[1] - site[1] as f32).abs() < 2.5 {
+                            if v.work_until == 0 {
+                                v.work_until = age + WORK_ACTIVE;
+                            } else if age >= v.work_until {
+                                v.work_until = 0;
+                                v.work_cd = age + WORK_COOLDOWN;
+                                v.anchor = None;
+                                v.stroll = true;
+                            }
+                        }
+                    }
                     // 農民の畑
                     if sn.variant == 1 && !sn.baby && griefing {
                         match v.task {
@@ -578,9 +667,15 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                 let bell = spots.near_f(sn.dim, sn.pos, POI_R, 16.0, |k| k == Kind::Bell).into_iter().min_by(|a, b| super::spots::dist2(a.0, sn.pos).total_cmp(&super::spots::dist2(b.0, sn.pos)));
                 if let Some((b, _)) = bell {
                     v.anchor = Some((center(b), 4.0, 0.5));
+                } else {
+                    // 鐘が無い: 探して歩き回る（minecraft.wiki Villager「If a villager isn't close enough to detect a bell, it wanders randomly」）
+                    v.stroll = true;
                 }
             }
-            Phase::Wander | Phase::Play => {}
+            // 無職・ニトウィットの歩き回る時間: random_stroll（BDS villager_v2.json priority 11・interval 既定 120）で歩く。
+            // 前はふつうの立ち止まり（4 回に 1 回だけ 1/120 を引く = 1/480）で、BDS の 4 分の 1 しか歩かなかった（#1545）
+            Phase::Wander => v.stroll = true,
+            Phase::Play => {}
         }
         // 小麦 3 つでパン（農民系だけ。shareables の craft_into）
         if v.food[WHEAT] >= 3 {
@@ -692,6 +787,79 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             }
         }
     }
+    // 家のベッド: 歩いて行けるものだけ取る・いまの家に行けなければ手放す（#1545）。
+    // 統合版の村人は道を探せるベッドだけを取り、行けないベッドは手放して別のベッドを探す（minecraft.wiki Villager「Sleeping」・Village mechanics「Beds」）。
+    // 道探しは 1 回 600 ノードまで・20 tick に合わせて 8 回まで（重さを抑える。村人 50 体を一度に出した直後、
+    // 1 体 4 回まで × 8 体だと 1 tick 平均が 20 秒ほど 0.5ms → 1.9ms に上がった。残りは次の番（claim_at・home_check_at）で）
+    let mut finds = 0usize;
+    let t0 = std::time::Instant::now();
+    for (rid, pos, dim, cur) in bed_req {
+        // 回数（8）に加えて 1 回の呼び出しで 2ms まで
+        if finds >= 8 || (finds > 0 && t0.elapsed().as_micros() > 2000) {
+            if cur.is_none() {
+                if let Some(v) = m.list.get_mut(&rid).and_then(|x| x.vl.as_mut()) {
+                    v.claim_at = 0; // 次の 20 tick で探し直す
+                }
+            }
+            continue;
+        }
+        let _d = crate::game::dim::enter(dim);
+        let start = [pos[0].floor() as i32, (pos[1] + 0.01).floor() as i32, pos[2].floor() as i32];
+        let mut can_reach = |m: &mut Mobs, p: [i32; 3]| {
+            finds += 1;
+            let route = super::path::find(m.terrain_in(dim), shared, start, p, 2, true, 600);
+            let end = route.last().copied().unwrap_or(start);
+            // 寝られるのはベッドの頭の真ん中から水平 1.5 以内（上の Phase::Sleep）。道の終わりの真ん中がそこまで来るか
+            let (dx, dz) = ((end[0] - p[0]) as f32, (end[2] - p[2]) as f32);
+            dx * dx + dz * dz <= 1.5 * 1.5 + 0.01 && (end[1] - p[1]).abs() <= 1
+        };
+        match cur {
+            Some(h) => {
+                if !can_reach(m, h) {
+                    claimed.remove(&(dim, h));
+                    if let Some(v) = m.list.get_mut(&rid).and_then(|x| x.vl.as_mut()) {
+                        v.home = None;
+                        v.claim_at = 0;
+                        v.sleep_since = 0;
+                    }
+                    if super::dbg() {
+                        eprintln!("村人: {rid} は家のベッド {h:?} へ行けないので手放した");
+                    }
+                }
+            }
+            None => {
+                let mut beds: Vec<[i32; 3]> = spots.near_f(dim, pos, POI_R, 8.0, |k| k == Kind::Bed).into_iter().map(|x| x.0).filter(|p| !claimed.contains(&(dim, *p))).collect();
+                beds.sort_by(|a, b| super::spots::dist2(*a, pos).total_cmp(&super::spots::dist2(*b, pos)));
+                let found = beds.into_iter().take(4).find(|&p| can_reach(m, p));
+                if let Some(p) = found {
+                    claimed.insert((dim, p));
+                    if let Some(x) = m.list.get_mut(&rid) {
+                        x.persistent = true;
+                        if let Some(v) = x.vl.as_mut() {
+                            v.home = Some(p);
+                        }
+                    }
+                    if super::dbg() {
+                        eprintln!("村人: {rid} が家のベッド {p:?} を決めた");
+                    }
+                }
+            }
+        }
+    }
+    // 取引の補充（仕事場に着いた村人。上の Phase::Work）
+    for rid in resupply {
+        let Some(x) = m.list.get_mut(&rid) else { continue };
+        let age = x.age;
+        if let Some(t) = x.trade.as_mut() {
+            // BDS 1.26.70.3 は補充のときに ActorEvent を送らない（実測: 補充の前後で 23 VillagerHappy は来なかった）
+            if t.restock() {
+                t.restocked = age;
+                if super::dbg() {
+                    eprintln!("村人: {rid} が仕事場に着いて取引を補充した");
+                }
+            }
+        }
+    }
     m.newworld.spots = spots;
     if let Some(def) = super::tables().find("minecraft:villager_v2") {
         for (p, dim) in babies {
@@ -729,6 +897,8 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     if now >= m.village.golem_at {
         golem(m, shared, rng, now);
     }
+    // 村のアイアンゴーレム・猫（統合版の村の決まり）
+    village_spawns(m, shared, rng, now);
 }
 
 /// a の噂と食べ物の余りを b へ分ける
@@ -940,6 +1110,181 @@ fn golem(m: &mut Mobs, shared: &Shared, rng: &mut Rng, now: u64) {
     }
 }
 
+// ---- 村（統合版）: アイアンゴーレムと猫 ----
+//
+// 統合版の村は、村人が手に入れた POI（ベッド・仕事場・鐘）から作られる。村人のいる村の数え方（出典 2026-12-19 に読んだ）:
+// - https://minecraft.wiki/w/Village_mechanics （Bedrock Edition）: 村は村人が初めのベッドを手に入れたときにできる。
+//   はじめの範囲は POI のまわり 64×24×64、中心は範囲の真ん中。仕事場だけの建物は村にならない。
+// - https://minecraft.wiki/w/Iron_Golem （Spawning・Bedrock）: ベッド 20 以上・村人 10 以上・村人（ニートを除く）の 75% 以上が
+//   この 24000 tick に仕事場へ行った・全員がベッドにつながっている・中心が人の近く。村の中心の 17×13×17（横 ±8・縦 ±6）の、
+//   上の詰まった（立てる）ブロックの上に出る。条件を満たす tick ごとに 1/700。村人が 10 人増えるごとにもう 1 体。
+// - https://minecraft.wiki/w/Cat （Bedrock）: 持ち主のいるベッド 4 つに 1 匹（ベッド 20 以上で 5 匹まで）。村の中の猫は
+//   子供・迷い込み・飼い猫もすべて数える。足りなければ中心の 17×13×17 に 1 匹。間隔は wiki に書いていない。
+// BDS 1.26.70.3 で測った（12/19。ベッド 20・仕事場 10・村人 10、/srv/bulk/work/vr-bds の vtown1/vtown2）:
+// - 猫: 60 秒（1200 tick）ちょうどの刻みで 1 匹ずつ、2 匹で止まる（村人 10 人が持つベッド 10 → 10/4 = 2。持ち主のいないベッドは数えない）。
+// - ゴーレム: 出てから消すと、次まで平均 38 秒（13 回。1/700/tick の 35 秒に合う）。ベッド 20 のうち持ち主は 10 でも出る
+//   （ゴーレムのベッドの数は持ち主のいないベッドも数える）。
+// KDS は村を記録しないので、20 tick ごとに村人の家（ベッド）を横 32・縦 12 でつないで村とみなす（group_villages）。
+
+/// 村の見立て（家のベッドの位置から）
+#[derive(Clone, Debug, PartialEq)]
+pub struct VillageBox {
+    pub dim: i32,
+    pub lo: [i32; 3],
+    pub hi: [i32; 3],
+    /// 持ち主のいるベッド
+    pub owned: usize,
+}
+
+impl VillageBox {
+    /// 村の範囲（家の箱を横 32・縦 12 広げる = はじめの 64×24×64）
+    pub fn contains(&self, dim: i32, p: [f32; 3]) -> bool {
+        dim == self.dim
+            && p[0] >= (self.lo[0] - 32) as f32
+            && p[0] < (self.hi[0] + 33) as f32
+            && p[2] >= (self.lo[2] - 32) as f32
+            && p[2] < (self.hi[2] + 33) as f32
+            && p[1] >= (self.lo[1] - 12) as f32
+            && p[1] < (self.hi[1] + 13) as f32
+    }
+    pub fn center(&self) -> [i32; 3] {
+        [(self.lo[0] + self.hi[0]).div_euclid(2), (self.lo[1] + self.hi[1]).div_euclid(2), (self.lo[2] + self.hi[2]).div_euclid(2)]
+    }
+}
+
+/// 家のベッド（次元, 位置）を村にまとめる。横 32・縦 12 以内の家どうしを同じ村につなぐ（つながりをたどる。
+/// 統合版の村は POI を囲む範囲を広げながら近くの POI を取り込むので、端から端まで 32 より広い村も 1 つになる。推測）。
+pub fn group_villages(homes: &[(i32, [i32; 3])]) -> Vec<VillageBox> {
+    let n = homes.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    for i in 0..n {
+        for j in i + 1..n {
+            let (a, b) = (homes[i], homes[j]);
+            if a.0 == b.0 && (a.1[0] - b.1[0]).abs() <= 32 && (a.1[2] - b.1[2]).abs() <= 32 && (a.1[1] - b.1[1]).abs() <= 12 {
+                let (ra, rb) = (root(&mut parent, i), root(&mut parent, j));
+                if ra != rb {
+                    parent[rb.max(ra)] = rb.min(ra);
+                }
+            }
+        }
+    }
+    let mut out: Vec<VillageBox> = vec![];
+    let mut idx: HashMap<usize, usize> = HashMap::new();
+    for i in 0..n {
+        let r = root(&mut parent, i);
+        let (dim, h) = homes[i];
+        match idx.get(&r) {
+            Some(&k) => {
+                let v = &mut out[k];
+                for k in 0..3 {
+                    v.lo[k] = v.lo[k].min(h[k]);
+                    v.hi[k] = v.hi[k].max(h[k]);
+                }
+                v.owned += 1;
+            }
+            None => {
+                idx.insert(r, out.len());
+                out.push(VillageBox { dim, lo: h, hi: h, owned: 1 });
+            }
+        }
+    }
+    out
+}
+
+/// 統合版のゴーレムの条件（ベッド・村人・ベッドにつながった村人・ニート以外・その内 1 日以内に働いた）を満たすか。満たせば何体までか。
+pub fn golem_cap(beds: usize, villagers: usize, linked: usize, workers: usize, worked: usize) -> usize {
+    if beds < 20 || villagers < 10 || linked < villagers || worked * 4 < workers * 3 {
+        return 0;
+    }
+    1 + (villagers - 10) / 10
+}
+
+/// 猫の数の上限（持ち主のいるベッド 4 つに 1 匹・5 匹まで）
+pub fn cat_quota(owned_beds: usize) -> usize {
+    (owned_beds / 4).min(5)
+}
+
+fn village_spawns(m: &mut Mobs, shared: &Shared, rng: &mut Rng, now: u64) {
+    let mut homes: Vec<(u64, i32, [i32; 3])> = m.list.values().filter(|x| x.dead.is_none() && x.health > 0.0).filter_map(|x| x.vl.as_ref().and_then(|v| v.home).map(|h| (x.rid, x.dim, h))).collect();
+    if homes.is_empty() {
+        return;
+    }
+    homes.sort_by_key(|t| t.0);
+    let hl: Vec<(i32, [i32; 3])> = homes.iter().map(|t| (t.1, t.2)).collect();
+    let villages = group_villages(&hl);
+    let nitwit_or_baby = |x: &Mob| x.is_baby() || x.variant == super::villager::NITWIT;
+    for v in villages {
+        let c = v.center();
+        let cf = [c[0] as f32 + 0.5, c[1] as f32, c[2] as f32 + 0.5];
+        let r = ((v.hi[0] - v.lo[0]).max(v.hi[2] - v.lo[2]) as f32) * 0.75 + 48.0;
+        let beds = m.newworld.spots.near_f(v.dim, cf, r, (v.hi[1] - v.lo[1]) as f32 / 2.0 + 13.0, |k| k == Kind::Bed).into_iter().filter(|(p, _)| v.contains(v.dim, center(*p))).count().max(v.owned);
+        let (mut villagers, mut linked, mut workers, mut worked, mut golems, mut cats) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        for x in m.list.values() {
+            if x.dead.is_some() || x.health <= 0.0 || !v.contains(x.dim, x.pos) {
+                continue;
+            }
+            if let Some(l) = x.vl.as_ref() {
+                villagers += 1;
+                linked += l.home.is_some() as usize;
+                if !nitwit_or_baby(x) {
+                    workers += 1;
+                    worked += (l.worked_until > x.age) as usize;
+                }
+            } else if x.def().id == "minecraft:iron_golem" {
+                golems += 1;
+            } else if x.def().id == "minecraft:cat" {
+                cats += 1;
+            }
+        }
+        // 人の近く（シミュレーション距離。KDS は人のまわりのモブしか動かないので、村人が動いていれば近い）
+        let cap = golem_cap(beds, villagers, linked, workers, worked);
+        // 1 tick に 1/700 → 20 tick に 20/700
+        if golems < cap && rng.below(700) < 20 {
+            if let Some(at) = village_spot(m, shared, rng, v.dim, c) {
+                if let Some(def) = super::tables().find("minecraft:iron_golem") {
+                    let _d = crate::game::dim::enter(v.dim);
+                    let rid = m.spawn(shared, def, at, rng.f32() * 360.0, true);
+                    eprintln!("村: {:?} の村（ベッド {beds}・村人 {villagers}・働いた {worked}/{workers}）にアイアンゴーレム {rid} {at:?}", c);
+                }
+            }
+        }
+        let quota = cat_quota(v.owned);
+        // 猫は 1200 tick ごと（BDS 1.26.70.3 で測った: どの村も同じ刻み・村ができてすぐには出ない）
+        if cats < quota && villagers >= 1 && now % 1200 == 1200 - 7 {
+            if let Some(at) = village_spot(m, shared, rng, v.dim, c) {
+                if let Some(def) = super::tables().find("minecraft:cat") {
+                    let _d = crate::game::dim::enter(v.dim);
+                    let rid = m.spawn(shared, def, at, rng.f32() * 360.0, true);
+                    eprintln!("村: {:?} の村（持ち主のいるベッド {}・猫 {cats}）に猫 {rid} {at:?}", c, v.owned);
+                }
+            }
+        }
+    }
+}
+
+/// 村の中心の 17×13×17 から、立てる所（上 3 ブロック空き・足元が立てる）を 10 回まで探す
+fn village_spot(m: &mut Mobs, shared: &Shared, rng: &mut Rng, dim: i32, c: [i32; 3]) -> Option<[f32; 3]> {
+    let _d = crate::game::dim::enter(dim);
+    for _ in 0..10 {
+        let x = c[0] + rng.range(-8, 8);
+        let z = c[2] + rng.range(-8, 8);
+        for dy in (-6..=6).rev() {
+            let q = [x, c[1] + dy, z];
+            if super::path::walkable(m.terrain_in(dim), shared, q, 3, true) {
+                return Some([q[0] as f32 + 0.5, q[1] as f32, q[2] as f32 + 0.5]);
+            }
+        }
+    }
+    None
+}
+
 /// 試験用: 産まれた・取った・植えた・眠ったの数
 pub fn stats(m: &Mobs) -> [u32; 4] {
     m.village.stats
@@ -981,6 +1326,29 @@ mod tests {
         v.decay();
         assert_eq!(v.reputation("a"), -180);
         assert_eq!(v.reputation("b"), 0);
+    }
+
+    #[test]
+    fn village_rules() {
+        // 近い家は 1 つの村、どの家からも 32 より離れた家は別の村
+        let v = group_villages(&[(0, [0, 64, 0]), (0, [10, 64, 5]), (0, [43, 64, 0]), (0, [5, 64, 3])]);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1].owned, 1);
+        assert_eq!((v[0].owned, v[0].lo, v[0].hi), (3, [0, 64, 0], [10, 64, 5]));
+        assert!(v[0].contains(0, [42.0, 64.0, 0.0]) && !v[0].contains(0, [43.0, 64.0, 0.0]) && !v[0].contains(0, [0.0, 77.0, 0.0]));
+        // 32 ずつ並んだ家はつながって 1 つの村（端から端まで 64）。別の次元・高さ 13 は別
+        let v = group_villages(&[(0, [0, 64, 0]), (0, [64, 64, 0]), (0, [32, 64, 0]), (-1, [0, 64, 0]), (0, [0, 77, 0])]);
+        assert_eq!(v.len(), 3);
+        assert_eq!((v[0].owned, v[0].lo, v[0].hi), (3, [0, 64, 0], [64, 64, 0]));
+        // ゴーレム: ベッド 20・村人 10・全員ベッド・75% 働いた
+        assert_eq!(golem_cap(20, 10, 10, 8, 6), 1);
+        assert_eq!(golem_cap(19, 10, 10, 8, 6), 0);
+        assert_eq!(golem_cap(20, 9, 9, 8, 8), 0);
+        assert_eq!(golem_cap(20, 10, 9, 8, 8), 0);
+        assert_eq!(golem_cap(20, 10, 10, 8, 5), 0);
+        assert_eq!(golem_cap(40, 25, 25, 20, 20), 2);
+        // 猫: 持ち主のいるベッド 4 つに 1 匹・5 匹まで
+        assert_eq!((cat_quota(3), cat_quota(4), cat_quota(19), cat_quota(40)), (0, 1, 4, 5));
     }
 
     #[test]

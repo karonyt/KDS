@@ -437,13 +437,19 @@ impl FEnv for MEnv<'_, '_> {
         match t.t {
             T::IsFamily => b(s.is_family(text)),
             T::HasComponent => b(s.has_comp(t.val.s())),
-            T::HasTag => {
-                let sh = self.w.sh?;
-                b(match s.id {
-                    Id::M(r) => sh.ws.entity_tags.lock().ok().is_some_and(|g| g.get(&r).is_some_and(|v| v.iter().any(|x| x == text))),
-                    Id::P(_) => false,
-                })
-            }
+            // 人のタグはここでは見えないので「持っていない」。前は先に Shared を求めて、無いと（damage_sensor の sense は Shared なしで呼ぶ）
+            // テストごと「分からない」＝偽になり、カジノの台・ディーラーの「adminmode でない人の傷は止める」が効かず、
+            // 遊ぶたびに殴られて体力が減り、倒れて消えていた（12/21 Earth のカジノ: BDS 87 体のうち 39 体が消えた・残りも体力が減っていた）
+            T::HasTag => b(match s.id {
+                Id::M(r) => {
+                    let sh: &Shared = match self.w.sh {
+                        Some(x) => x,
+                        None => crate::script::shared()?,
+                    };
+                    sh.ws.entity_tags.lock().ok().is_some_and(|g| g.get(&r).is_some_and(|v| v.iter().any(|x| x == text)))
+                }
+                Id::P(_) => false,
+            }),
             T::HasEquipment | T::HasEquipmentTag => {
                 let h = self.held_of(&s);
                 let want = crate::game::bp::entity::item_name(text);
@@ -1349,12 +1355,39 @@ pub fn run_pending(m: &mut Mob, rng: &mut Rng, w: &mut Wd) {
     }
 }
 
+/// damage_sensor が、その原因のダメージを条件なしで止めるか（出来事・filters のあるものは見ない。出来事は起こさない）。
+/// 釣り竿で巻くとき（fishing.rs）に使う: BDS 1.26.70.3 では、`{"on_damage": {}, "deals_damage": false}` を持つ独自モブは
+/// 浮きが付いても巻いて引かれない（12/21 #1576 のゲートで測った）
+pub fn sensor_blocks(d: &super::defs::MobDef, cause: &str) -> bool {
+    for s in &d.sensors {
+        if s.cause.as_deref().is_some_and(|c| c != cause && cause_alias(c) != cause) {
+            continue;
+        }
+        if !s.filters.is_true() || s.event.is_some() || s.script {
+            continue;
+        }
+        if let Some((eq, what)) = &s.only {
+            if (what == cause) != *eq {
+                continue;
+            }
+        }
+        if !s.deals {
+            return true;
+        }
+    }
+    false
+}
+
 /// damage_sensor: (かける倍率, 止めるか)。出来事は溜めておき、次の tick に起こす。
 /// other・damager は殴った相手（人なら Snap::of_player、モブなら写し）
 pub fn sense(m: &mut Mob, hit: &super::Hit) -> (f32, bool) {
+    sense_with(m, hit, crate::script::active())
+}
+
+/// script_on: スクリプトが動いているか（試験で動いている場合を試すため分けた）
+fn sense_with(m: &mut Mob, hit: &super::Hit, script_on: bool) -> (f32, bool) {
     let d = m.def();
     let cause = hit.cause;
-    let script_on = crate::script::active();
     let damager: Option<Snap> = hit.player.map(|(p, _)| Snap { id: Id::P(p), pos: hit.from.unwrap_or(m.pos), ..player_stub() });
     let mut st = st_take(m);
     st.last_cause = cause_static(cause);
@@ -1362,7 +1395,7 @@ pub fn sense(m: &mut Mob, hit: &super::Hit) -> (f32, bool) {
     let mut blocked = false;
     // 自分への出来事は、傷の前にすぐ起こす（BDS と同じ。倒れる傷でも起きる）
     let mut now: Vec<String> = vec![];
-    let mut w = Wd { other: damager.clone(), damager, cause: Some(cause_static(cause)), ..Wd::none() };
+    let mut w = Wd { sh: crate::script::shared(), other: damager.clone(), damager, cause: Some(cause_static(cause)), ..Wd::none() };
     let mut rng = Rng::new();
     for s in &d.sensors {
         if s.cause.as_deref().is_some_and(|c| c != cause && cause_alias(c) != cause) {
@@ -1601,6 +1634,36 @@ pub fn check(m: &mut Mob, f: &F, rng: &mut Rng, w: &mut Wd) -> bool {
 mod tests {
     use super::*;
 
+    /// Earth のカジノの台・ディーラー（KaroEarthBehavior karoearth/entities/earth/slot.json の damage_sensor そのまま）。
+    /// 「adminmode タグの無い相手からの傷は止める」「殴る以外の傷は止める」。人が殴っても体力が減らないこと（12/21 カジノの台が消えた）
+    #[test]
+    fn casino_sensor_blocks_player_hits() {
+        let _ = crate::data::vanilla();
+        let cfg = crate::config::Config::load(std::path::Path::new("")).unwrap();
+        let sh = Shared::new(None, cfg);
+        let j: serde_json::Value = serde_json::from_str(
+            r#"{"minecraft:entity":{"description":{"identifier":"mc:slot"},"components":{
+              "minecraft:health":{"value":1000,"max":1000},"minecraft:physics":{"has_gravity":true},"minecraft:knockback_resistance":{"value":1},
+              "minecraft:damage_sensor":{"triggers":[
+                {"on_damage":{"filters":{"all_of":[{"test":"has_tag","subject":"other","operator":"!=","value":"adminmode"}]}},"deals_damage":false},
+                {"on_damage":{"filters":{"all_of":[{"test":"has_damage","subject":"self","operator":"!=","value":"attack"}]}},"deals_damage":false}]}}}}"#,
+        )
+        .unwrap();
+        let def: &'static MobDef = Box::leak(Box::new(build(&crate::game::addon_entities::parse_entity(&j).unwrap(), 0, &[])));
+        let base = super::super::tables().find("minecraft:pig").unwrap();
+        let mut mobs = super::super::Mobs::default();
+        let rid = mobs.spawn(&sh, base, [0.5, 64.0, 0.5], 0.0, true);
+        let m = mobs.list.get_mut(&rid).unwrap();
+        m.stats = def;
+        m.health = 1000.0;
+        // スクリプトが動いているとき（本番）: 人が殴っても・落ちても止める
+        let hit = super::super::Hit { player: Some((Default::default(), 0)), fire: false, from: Some([0.5, 64.0, -1.0]), kb: 0.0, cause: "entity_attack" };
+        assert!(sense_with(m, &hit, true).1, "人が殴った傷を止めなかった");
+        let fall = super::super::Hit { player: None, fire: false, from: None, kb: 0.0, cause: "fall" };
+        assert!(sense_with(m, &fall, true).1, "落下の傷を止めなかった");
+        // adminmode の人は通す（BDS の条件）。KDS はここで人のタグを見られないので止める側に倒れる（運営は /kill で消す）
+    }
+
     #[test]
     fn brain_mapping() {
         let j: serde_json::Value = serde_json::from_str(
@@ -1624,6 +1687,31 @@ mod tests {
         let x = a.bpx.as_ref().unwrap();
         assert!(x.goals.windows(2).all(|w| w[0].prio <= w[1].prio));
         assert_eq!(x.goals.len(), 3);
+    }
+
+    /// #1576: ゲート（KaroEarthBehavior の mc:gate_c の部品）は、damage_sensor で飛び道具を止め、吹き飛びにくさ 1。
+    /// 釣り竿で引かれない（fishing.rs の can_pull）。filters・出来事つきのセンサーや、ほかの原因だけのセンサーは止めない扱い
+    #[test]
+    fn rod_blocked_by_gate_parts() {
+        let parse = |c: &str| {
+            let j: serde_json::Value = serde_json::from_str(&format!(r#"{{"minecraft:entity":{{"description":{{"identifier":"t:g"}},"components":{{{c}}}}}}}"#)).unwrap();
+            build(&crate::game::addon_entities::parse_entity(&j).unwrap(), 0, &[])
+        };
+        let gate = parse(
+            r#""minecraft:collision_box":{"width":2,"height":2},"minecraft:health":{"value":8000,"max":8000},
+               "minecraft:damage_sensor":{"triggers":[{"on_damage":{},"deals_damage":false}]},"minecraft:knockback_resistance":10000,"minecraft:physics":{}"#,
+        );
+        assert!(sensor_blocks(&gate, "projectile"));
+        assert!(gate.kb_resist >= 1.0);
+        let plain = parse(r#""minecraft:collision_box":{"width":0.9,"height":0.9},"minecraft:physics":{},"minecraft:movement":{"value":0.25}"#);
+        assert!(!sensor_blocks(&plain, "projectile"));
+        assert!(plain.kb_resist < 1.0);
+        let fall_only = parse(r#""minecraft:damage_sensor":{"triggers":[{"cause":"fall","deals_damage":false}]}"#);
+        assert!(!sensor_blocks(&fall_only, "projectile"));
+        let proj = parse(r#""minecraft:damage_sensor":{"triggers":{"cause":"projectile","deals_damage":false}}"#);
+        assert!(sensor_blocks(&proj, "projectile"));
+        let filtered = parse(r#""minecraft:damage_sensor":{"triggers":[{"on_damage":{"filters":{"test":"is_family","subject":"other","value":"player"}},"deals_damage":false}]}"#);
+        assert!(!sensor_blocks(&filtered, "projectile"));
     }
 }
 

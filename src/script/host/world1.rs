@@ -642,6 +642,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
         "w1_shape",
         Function::new(ctx.clone(), |json: String| {
             let Ok(sh) = serde_json::from_str::<J>(&json) else { return };
+            note_shape(&sh);
             let pkt = shape_packet(&sh);
             with_w(|w| match sh["to"].as_array() {
                 Some(to) if !to.is_empty() => {
@@ -1405,6 +1406,40 @@ fn uuid_str(u: [u8; 16]) -> String {
 
 // ---- PrimitiveShapesManager（浮かぶ文字。PrimitiveShapes 328 で送る。消すのは種類なしで同じ番号） ----
 
+/// 出している図形の番号（w1_shape で送った物。rm で外す）。本体の入れ替え（SIGUSR1）・アドオンの読み直しのあとの
+/// 新しい本体はこれを覚えておらず、JS の番号も 1 から数え直すので、前に出した図形がクライアントに残り続けていた
+/// （12/21 運営「入れ替えのときに TextPrimitive の表示が消えない」）。入れ替えとロード画面なしの移動の前に全部消す。
+static SHAPES_SENT: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn note_shape(sh: &J) {
+    let Some(id) = sh["id"].as_u64() else { return };
+    let mut s = SHAPES_SENT.lock().unwrap_or_else(|e| e.into_inner());
+    if sh["rm"].as_bool() == Some(true) {
+        s.remove(&id);
+    } else {
+        s.insert(id);
+    }
+}
+
+/// 出している図形を全部消す PrimitiveShapes（1 つのパケットに並べる。種類なしで同じ番号＝消す）。無ければ空
+pub fn shape_clear_packets() -> Vec<Vec<u8>> {
+    let ids: Vec<u64> = SHAPES_SENT.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    ids.chunks(256)
+        .map(|c| {
+            crate::proto::packets::packet(328, |w| {
+                w.varu32(c.len() as u32);
+                for &id in c {
+                    w.varu64(id);
+                    for _ in 0..9 {
+                        w.bool(false);
+                    }
+                    w.varu32(0);
+                }
+            })
+        })
+        .collect()
+}
+
 /// 1 つの図形を書く（sh は JS の TextPrimitive を写したもの。rm なら消す）
 fn shape_packet(sh: &J) -> Vec<u8> {
     let f = |v: &J| v.as_f64().unwrap_or(0.0) as f32;
@@ -1483,6 +1518,25 @@ mod pk_walk_tests {
     use super::*;
 
     /// まとめの中のパケットを、長さの印ごとの範囲と番号で 1 つずつ拾う（packetSend の cancel で抜く範囲）
+    /// 入れ替えの前に消す図形: 出した物だけ・消した物は外す・1 つのパケットに並べて、rm の 1 つと同じ形
+    #[test]
+    fn clears_sent_shapes() {
+        let j = |s: &str| serde_json::from_str::<J>(s).unwrap();
+        note_shape(&j(r#"{"id":900001,"text":"a","l":[0,0,0]}"#));
+        note_shape(&j(r#"{"id":900002,"text":"b","l":[0,0,0]}"#));
+        note_shape(&j(r#"{"id":900002,"rm":true}"#));
+        let ps = shape_clear_packets();
+        let all: Vec<u8> = ps.concat();
+        let one = shape_packet(&j(r#"{"id":900001,"rm":true}"#));
+        // 消すパケットの中身（頭・数のあと）は rm の 1 つと同じ並び
+        let tail_one = &one[one.len() - 13..];
+        assert!(all.windows(tail_one.len()).any(|w| w == tail_one), "900001 を消す形が入っていない");
+        let other = shape_packet(&j(r#"{"id":900002,"rm":true}"#));
+        let tail_other = &other[other.len() - 13..];
+        assert!(!all.windows(tail_other.len()).any(|w| w == tail_other), "消した 900002 まで入っている");
+        note_shape(&j(r#"{"id":900001,"rm":true}"#));
+    }
+
     #[test]
     fn walks_batch() {
         let mut body = vec![];

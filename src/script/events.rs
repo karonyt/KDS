@@ -469,6 +469,36 @@ pub fn player_hurt_before(s: &Session, dmg: f32, key: &str) -> Option<f32> {
     Some(r.and_then(|j| j["damage"].as_f64()).map(|d| d as f32).unwrap_or(dmg))
 }
 
+/// JS の中（applyDamage）からプレイヤーを傷つけるときの beforeEvents.entityHurt。
+/// BDS 1.26.70 は script の applyDamage でも beforeEvents.entityHurt を同期で出す。アドオンのハンター HP はここで取り消して
+/// ハンター HP へ振り替える（solo-leveling/hunter/health.ts。自分の差し込み 0.01 は replayingHits で見分けている）。
+/// KDS は入れ子の before を出さなかったので、スキル（magic の applyDamage）の傷がそのままハートに入って即死していた（12/19 #1576）。
+/// 入れ子では、ほかのパックの文脈へは入れない（同じ Runtime を使っている）ので、いま動いているパックだけに出す。
+/// 返り値: None = 出さなかった / Some(None) = 取り消された / Some(Some(量))
+pub fn player_hurt_before_nested(ctx: &rquickjs::Ctx, hurt: J, dmg: f32, cause: &str, by: J) -> Option<Option<f32>> {
+    if !wants(k::HURT_B) || FRAME.with(|f| f.get()).is_none() || !super::engine_busy() {
+        return None;
+    }
+    let name = EMITTED[first() + k::HURT_B];
+    let f: rquickjs::Function = ctx.globals().get("__karo_before").ok()?;
+    let ev = json!({ "hurt": hurt, "damage": dmg, "cause": cause, "by": by, "proj": J::Null });
+    let r: String = match f.call((name, ev.to_string())) {
+        Ok(s) => s,
+        Err(e) => {
+            super::report_err(ctx, name, e);
+            return None;
+        }
+    };
+    if r.is_empty() {
+        return Some(Some(dmg));
+    }
+    let j: J = serde_json::from_str(&r).ok()?;
+    if j["cancel"].as_bool() == Some(true) {
+        return Some(None);
+    }
+    Some(Some(j["damage"].as_f64().map(|d| d as f32).unwrap_or(dmg)))
+}
+
 pub fn player_hurt_after(s: &Session, dealt: f32, key: &str) {
     let d = DAMAGER.with(|d| d.borrow_mut().take());
     if dealt > 0.0 && wants(k::HEALTH) {
@@ -797,7 +827,10 @@ pub fn item_use(bit: usize, s: &Session, shared: &Shared, item: Option<&crate::g
 
 /// ホットバーの選択を変えた（MobEquipment）
 pub fn slot_changed(s: &Session, shared: &Shared, prev: u8, now: u8) {
-    if wants(k::SLOT) && prev != now {
+    // まだスクリプトにいない人（入ったばかり・本体の入れ替えで入り直す途中）の持ち替えは出さない。
+    // 出すと player が undefined になる（12/20 入れ替えのたびに Earth のアドオンが「cannot read property 'id' of undefined」を 6 件出していた）。
+    // BDS も、スクリプトに現れる前の人の持ち替えは出さない
+    if wants(k::SLOT) && prev != now && st(|x| x.id_of.contains_key(&s.runtime_id)).unwrap_or(false) {
         after(k::SLOT, json!({ "player": pdesc(s), "prev": prev, "now": now, "item": idesc(shared, s.inv.main.get(now as usize).and_then(|x| x.as_ref())) }));
     }
 }
@@ -811,6 +844,12 @@ pub fn swing(s: &Session, shared: &Shared, source: &str) {
 
 /// ボタンの入力（ジャンプ・しゃがむ）。button: Jump / Sneak
 pub fn button_input(s: &Session, button: &str, pressed: bool) {
+    // スクリプトにまだ出ていない人（入った直後・サーバー移動の引き継ぎ直後）は出さない。
+    // 出すと player が undefined になり、アドオンの event.player.id で TypeError になっていた（12/19 Earth で 15 回）。
+    // BDS も、ワールドに出る前の人のボタン入力はイベントにしない（推測。出ていない人の Player は作れない）
+    if !st(|x| x.id_of.contains_key(&s.runtime_id)).unwrap_or(false) {
+        return;
+    }
     if wants(k::BUTTON_IN) {
         after(k::BUTTON_IN, json!({ "player": pdesc(s), "button": button, "state": if pressed { "Pressed" } else { "Released" } }));
     }
@@ -1017,6 +1056,29 @@ pub fn proj_gone(rid: u64, ty: &str) {
     if wants(k::REMOVE) {
         after(k::REMOVE, json!({ "id": id, "t": ty }));
     }
+}
+
+/// モブ以外の物（落ちた物・釣りの浮き）が出た: entitySpawn（cause "Spawned"）。
+/// BDS はどの実体でも entitySpawn を出す（index.d.ts: "This event fires when an entity is spawned."）。
+/// 12/20 まで KDS はモブだけで、落ちた物と浮きでは出ていなかった。MakeCountry の特殊釣り（domain/fishing/player-fishing-after-event.ts）は
+/// 浮きの entitySpawn（持ち主）・浮きの beforeEvents.entityRemove・釣れた物の entitySpawn で釣果を見つけて差し替えるので、
+/// KDS ではバニラの魚のままだった（チケット #1602）。
+pub fn other_spawned(rid: u64, ty: &str, pos: [f32; 3], dim: i32) {
+    if wants(k::SPAWN) {
+        after(k::SPAWN, json!({ "e": { "id": rid.to_string(), "p": 0, "t": ty, "l": pos, "d": dim }, "cause": "Spawned" }));
+    }
+}
+
+/// 釣りの浮きが消える（巻いた・持ち替えた・離れた）: beforeEvents.entityRemove（その場で。写しつき）→ afterEvents.entityRemove。
+/// 浮きは ents.mobs.hooks から外したあとに呼ぶので、JS の removedEntity は写し（種類・位置・次元）で答える。
+pub fn hook_gone(rid: u64, pos: [f32; 3], dim: i32) {
+    if !active() {
+        return;
+    }
+    if wants(k::REMOVE_B) {
+        before(k::REMOVE_B, json!({ "e": { "id": rid.to_string(), "p": 0, "t": "minecraft:fishing_hook", "l": pos, "d": dim } }));
+    }
+    proj_gone(rid, "minecraft:fishing_hook");
 }
 
 /// 使うのをやめた（survival.rs の release）

@@ -285,6 +285,13 @@ pub fn on_request(
     out: &mut crate::game::players::Outbox,
 ) {
     let Some(s) = sessions.get(&id) else { return };
+    // スクリプトが開いた会話の画面（karo.display.npcDialogue。src/script/kdisplay.rs）
+    if let Some(ps) = crate::script::kdisplay::npc_request(s.runtime_id, npc, req, action) {
+        for p in ps {
+            out.push(id, p);
+        }
+        return;
+    }
     // /dialogue の場面（行動パックの dialogue/）が開いている・決まっている NPC のボタン・開いた・閉じた は cmd_dialogue
     if matches!(req, 1 | 2 | 6) {
         if let Some(r) = crate::game::cmd_dialogue::on_request(s.runtime_id, &s.identity.display_name, npc, req, action, scene) {

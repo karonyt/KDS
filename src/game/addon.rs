@@ -576,6 +576,10 @@ impl Addons {
                 if let (Some(info), Some(d)) = (t.by_name(name), blocks.default_of(blk)) {
                     let id = info.id;
                     t.add_item_block(id, 0, d.network_hash);
+                    // 別の名前のブロックを置くだけの物（作物の種・実など）は、保存・送る形に Block を付けない（#1598。items.rs）
+                    if crate::game::bp::block::full(blk) != *name {
+                        super::items::add_placer_only(name);
+                    }
                 }
             }
             // 新しい形式でバニラを定義し直した物（古い形式は props に入らない）

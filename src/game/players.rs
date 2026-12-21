@@ -59,18 +59,23 @@ impl Outbox {
     }
     pub fn flush_broadcasts(&mut self, sessions: &HashMap<ConnId, Session>) {
         for (d, p) in std::mem::take(&mut self.later) {
+            let at = chunk_of(&p);
             for (&id, s) in sessions.iter() {
-                if s.state == State::InGame && s.dim == d {
+                if s.state == State::InGame && s.dim == d && at.is_none_or(|(x, z)| s.wants_chunk_in(d, x, z)) {
                     self.push(id, &p);
                 }
             }
         }
     }
-    /// 今の次元（src/game/dim.rs）にいる全員へ（except を除く）。ブロック・音・エンティティの動きなど場所のあるもの
+    /// 今の次元（src/game/dim.rs）にいる全員へ（except を除く）。ブロック・音・エンティティの動きなど場所のあるもの。
+    /// ブロックの場所を持つパケット（chunk_of）は、そのチャンクを持っている人だけへ（12/21 クライアントのラグ。前は同じ次元の
+    /// 全員へ送っていて、遠くの回路・畑のブロックの更新を全員が受け取っていた。持っていないチャンクの更新はクライアントが捨てる。
+    /// 送る範囲に入ったチャンクは送る前から持っている扱いなので、読み出し中の更新も届く）
     pub fn broadcast(&mut self, sessions: &HashMap<ConnId, Session>, p: &[u8], except: Option<ConnId>) {
         let d = super::dim::current();
+        let at = chunk_of(p);
         for (&id, s) in sessions.iter() {
-            if s.state == State::InGame && s.dim == d && Some(id) != except {
+            if s.state == State::InGame && s.dim == d && Some(id) != except && at.is_none_or(|(x, z)| s.wants_chunk_in(d, x, z)) {
                 self.push(id, p);
             }
         }
@@ -82,6 +87,102 @@ impl Outbox {
                 self.push(id, p);
             }
         }
+    }
+}
+
+/// 見る人（接続）・見られる人（runtime id）ごとに、最後に送った装備 3 つ（手・左手・防具）の xxhash（Event::Equipment）
+static EQUIP_SENT: std::sync::Mutex<Option<HashMap<(ConnId, u64), [u64; 3]>>> = std::sync::Mutex::new(None);
+
+/// 見えなくなった・抜けた人の分を捨てる（本体の回りから）。出し直し（reshow）で装備を送ったときも、その組を忘れる
+pub fn equip_forget(alive: impl Fn(ConnId, u64) -> bool) {
+    if let Some(m) = EQUIP_SENT.lock().unwrap().as_mut() {
+        m.retain(|&(c, r), _| alive(c, r));
+    }
+}
+
+/// 場所が決まっているパケットのチャンク（broadcast で、そのチャンクを持っている人だけへ送るため）。
+/// ブロックの更新（21・110・172）・ブロックの動き（26）・ブロックエンティティ（56）・粒子の LevelEvent（25。2000 以上。
+/// 1000 台の音には遠くでも聞こえる物があるので絞らない）・粒子（118）・音（123。全体に聞こえる物は絞らない）。ほかは None（今までどおり全員へ）
+pub(crate) fn chunk_of(p: &[u8]) -> Option<(i32, i32)> {
+    let mut r = crate::proto::io::Reader::new(p);
+    let id = crate::proto::batch::read_header(&mut r).ok()?;
+    match id {
+        21 | 26 | 56 | 110 => {
+            let b = r.block_pos().ok()?;
+            Some((b[0] >> 4, b[2] >> 4))
+        }
+        172 => {
+            // 位置はサブチャンクの角（ブロックの座標。packets.rs update_sub_chunk_blocks）
+            let b = r.block_pos().ok()?;
+            Some((b[0] >> 4, b[2] >> 4))
+        }
+        25 => {
+            let t = r.vari32().ok()?;
+            if t < 2000 {
+                return None;
+            }
+            let x = r.f32().ok()?;
+            let _y = r.f32().ok()?;
+            let z = r.f32().ok()?;
+            if !x.is_finite() || !z.is_finite() {
+                return None;
+            }
+            Some(((x.floor() as i32) >> 4, (z.floor() as i32) >> 4))
+        }
+        118 => {
+            // SpawnParticleEffect: 次元（u8）・エンティティ（varint64）・位置（アドオンの spawnParticle。12/21 Earth で 10 分 16 万回）
+            r.u8().ok()?;
+            r.vari64().ok()?;
+            let x = r.f32().ok()?;
+            let _y = r.f32().ok()?;
+            let z = r.f32().ok()?;
+            if !x.is_finite() || !z.is_finite() {
+                return None;
+            }
+            Some(((x.floor() as i32) >> 4, (z.floor() as i32) >> 4))
+        }
+        123 => {
+            // LevelSoundEvent: 名前・位置・extra・エンティティ・子ども・全体に聞こえる（DisableRelativeVolume。ウィザーなど）
+            r.string().ok()?;
+            let x = r.f32().ok()?;
+            let _y = r.f32().ok()?;
+            let z = r.f32().ok()?;
+            r.vari32().ok()?;
+            r.string().ok()?;
+            r.bool().ok()?;
+            if r.bool().ok()? || !x.is_finite() || !z.is_finite() {
+                return None;
+            }
+            Some(((x.floor() as i32) >> 4, (z.floor() as i32) >> 4))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod chunk_of_tests {
+    use super::chunk_of;
+    #[test]
+    fn positions() {
+        assert_eq!(chunk_of(&crate::proto::packets::update_block([-17, 64, 33], 5)), Some((-2, 2)));
+        let le = crate::proto::packets::packet(25, |w| {
+            w.vari32(2001).f32(-0.5).f32(70.0).f32(16.0).vari32(0);
+        });
+        assert_eq!(chunk_of(&le), Some((-1, 1)));
+        let snd = crate::proto::packets::packet(25, |w| {
+            w.vari32(1023).f32(0.0).f32(0.0).f32(0.0).vari32(0);
+        });
+        assert_eq!(chunk_of(&snd), None);
+        assert_eq!(chunk_of(&crate::game::blocks::sound("random.click", [40, 5, -1], 0)), Some((2, -1)));
+        let global = crate::proto::packets::packet(123, |w| {
+            w.string("mob.wither.spawn").vec3([0.0, 0.0, 0.0]).vari32(-1).string("").bool(false).bool(true).i64(-1).bool(false);
+        });
+        assert_eq!(chunk_of(&global), None);
+        assert_eq!(chunk_of(&crate::proto::packets_cmd::spawn_particle(0, [-33.0, 5.0, 100.0], "x")), Some((-3, 6)));
+        assert_eq!(chunk_of(&crate::proto::packets_cmd::spawn_particle_molang(1, [16.0, 5.0, -0.5], "x", "[]")), Some((1, -1)));
+        assert_eq!(chunk_of(&crate::proto::packets::packet(9, |w| {
+            w.u8(1);
+        })), None);
     }
 }
 
@@ -132,9 +233,15 @@ fn riding_link_pk(s: &Session) -> Option<Vec<u8>> {
 /// セッションに溜まった出来事を処理して、配るパケットを積む。
 /// 入れ替えで引き継いだ人の「入った」をスクリプトへ渡すまでの、起動からの秒数（Earth の core-mirror の読み込みは約 12 秒）
 const LATE_JOIN_SECS: f32 = 25.0;
+/// 入った・別のサーバーから移ってきた人が傷を受けない秒数（survival.rs）。アドオン（SoloLeveling）がハンター HP と
+/// ダンジョンの部屋を付け直すのは入ってから約 4.4 秒後で、その前に敵に殴られるとバニラの体力 20 で死んだ
+/// （12/19 12:05:17 #1587 ダンジョン 2。入って 0.6 秒後に mc:sl_mob_319 に倒された。resume は 12:05:21）。
+pub(crate) const JOIN_GUARD_SECS: f32 = 10.0;
+/// 入れ替えで引き継いだ人が傷を受けない、起動からの秒数（アドオンがハンター HP などを読み直すまで。survival.rs）
+pub(crate) const SWAP_GUARD_SECS: f32 = LATE_JOIN_SECS + 5.0;
 
 /// この本体が動き始めてからの秒数（最初に呼ばれた時から数える）
-fn uptime_secs() -> f32 {
+pub(crate) fn uptime_secs() -> f32 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
 }
@@ -203,6 +310,8 @@ pub fn process(
                     // スクリプト（playerJoin・playerSpawn。src/script）。入れ替え直後に引き継いだ人は、アドオン（Earth の core-mirror）が
                     // Core のデータを読み終わるまで待つ。待たずに渡すと「サーバのデータを読み込み中です」で切断された（12/16 運営）
                     if me.resumed && uptime_secs() < LATE_JOIN_SECS {
+                        // 出来事（playerJoin・playerSpawn）は待たせるが、スクリプトからは今から見えるようにする（#1577）
+                        crate::script::register_player(me);
                         if let Some(m) = sessions.get_mut(&id) {
                             m.late_join = true;
                         }
@@ -381,13 +490,20 @@ pub fn process(
                     // 水の中の植物（昆布・海草）を壊したら水が残る
                     let left = match shared.blocks.by_hash(old).map(|b| b.name.as_str()) {
                         Some("minecraft:kelp" | "minecraft:seagrass") => super::blocks::state::of(&shared.blocks, "minecraft:water", &[("liquid_depth", super::blocks::state::V::I(0))]).unwrap_or(shared.air),
+                        // 氷・薄氷: 真下が固い物か液体なら水源が残る（blocks/ice.rs・wiki Ice / Frosted Ice）
+                        Some("minecraft:ice" | "minecraft:frosted_ice") => {
+                            let silk = me.inv.held().and_then(|h| h.nbt.as_ref()).is_some_and(super::items::has_silk_touch);
+                            let below = w.layers_at([p[0], p[1] - 1, p[2]], &shared.blocks, shared.air, shared.fallback_block).unwrap_or((shared.air, shared.air));
+                            super::blocks::ice::water_left(shared, old, below, silk, me.game_mode == 0 || me.game_mode == 2, super::dim::current()).unwrap_or(shared.air)
+                        }
                         _ => shared.air,
                     };
                     // 岩盤など壊せない物はクリエイティブだけ
                     let ok = old != shared.air
-                        && may_edit(me, shared, p)
+                        && (may_edit(me, shared, p) || adventure_may_break(me, shared, p, old))
                         && !me.ability_denied(crate::proto::packets::ability::MINE)
-                        && (me.game_mode == 1 || hard >= 0.0)
+                        // 火・魂の火は表の硬さが -1（壊せない扱い）だが、叩けば誰でも消せる（BDS 1.26.70.3・wiki Fire。12/19 火が消せない件）
+                        && (me.game_mode == 1 || hard >= 0.0 || matches!(shared.blocks.by_hash(old).map(|b| b.name.as_str()), Some("minecraft:fire" | "minecraft:soul_fire")))
                         && w.set_block(p, left, &shared.blocks, shared.air, shared.fallback_block);
                     let now = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
                     if !ok {
@@ -416,6 +532,10 @@ pub fn process(
                         let tool = held_tool(shared, held.as_ref(), old);
                         let (d, mut xp) = shared.tables.drops_with_tool(old, held.as_ref(), tool, rng);
                         drops = d;
+                        // karo.beforeEvents.blockDrops: そのブロック自身のドロップと経験値を書き換え・取り消し（src/script/kevents_drops.rs）
+                        if crate::script::kevents_drops::wanted() {
+                            crate::script::kevents_drops::block_drops(me, shared, p, old, held.as_ref(), &mut drops, &mut xp);
+                        }
                         // モンスタースポナーは 15〜43（blocks/spawner.rs）
                         let silk = held.as_ref().and_then(|h| h.nbt.as_ref()).is_some_and(super::items::has_silk_touch);
                         xp += super::blocks::spawner::break_xp(shared.blocks.by_hash(old).map(|b| b.name.as_str()).unwrap_or(""), silk, rng);
@@ -596,13 +716,19 @@ pub fn process(
                     let (npc, req, cmd, action, scene) = *b;
                     super::mobs::npc::on_request(ents, sessions, id, npc, req, &cmd, action, &scene, out);
                 }
-                Event::Hover(target) => {
-                    let text = super::mobs::interact_text(ents, sessions, shared, id, target, rng);
-                    if std::env::var("KARO_INTERACT_LOG").as_deref() == Ok("1") {
-                        eprintln!("触る記録: {target} に合わせた → ボタンの文字 {text:?}");
+                Event::Hover(_) | Event::Pick => {
+                    // 名指し（0 以外）はそのまま。0（本物のクライアントはいつも 0）と向きの変化は、サーバーが視線の先を選ぶ（mobs::pick_entity）
+                    let named = me.hover_client;
+                    let target = if named != 0 { named } else { super::mobs::pick_entity(ents, sessions, id) };
+                    if let Some(m) = sessions.get_mut(&id) {
+                        m.pick_target = target;
                     }
+                    let text = super::mobs::interact_text(ents, sessions, shared, id, target, rng);
                     let me = sessions.get_mut(&id).unwrap();
                     if me.interact_text.as_deref() != Some(text.as_str()) {
+                        if std::env::var("KARO_INTERACT_LOG").as_deref() == Ok("1") {
+                            eprintln!("触る記録: {target} に合わせた（名指し {named}）→ ボタンの文字 {text:?}");
+                        }
                         let p = pk::set_interact_text(me.runtime_id, me.client_tick, &text);
                         me.queue(p);
                         me.interact_text = Some(text);
@@ -651,6 +777,12 @@ pub fn process(
                 Event::Dismount => {
                     super::mobs::ride::dismount(ents, sessions, id, out);
                 }
+                Event::DismountTp(to) => {
+                    super::mobs::ride::dismount(ents, sessions, id, out);
+                    if let Some(t) = sessions.get_mut(&id) {
+                        t.teleport(to);
+                    }
+                }
                 Event::Trample(p, fall) => {
                     // 畑に落ちた: Java と同じく「落ちた高さ − 0.5」の確率で土に。スクリプトが karo.beforeEvents.farmlandTrample で止めたら残す
                     let Some(w) = shared.world() else { continue };
@@ -669,8 +801,16 @@ pub fn process(
                 Event::EntityInv(closed) => {
                     super::mobs::ride::inventory_changed(ents, sessions, shared, id, closed, out);
                 }
-                Event::MountInv => {
-                    super::mobs::ride::open_ridden_inventory(ents, sessions, shared, id, out);
+                Event::MountInv(own) => {
+                    if !super::mobs::ride::open_ridden_inventory(ents, sessions, shared, id, out) && own {
+                        // 統合版: 持ち物の無い乗り物（ボート・ブタ・飼っていない馬など）では自分の持ち物を開く（前と同じ）
+                        let s = sessions.get_mut(&id).unwrap();
+                        if !s.inv_opened {
+                            s.inv_opened = true;
+                            let p = s.position;
+                            out.push(id, pk::container_open(0, 0xff, [p[0] as i32, p[1] as i32, p[2] as i32], s.runtime_id as i64));
+                        }
+                    }
                 }
                 Event::VehicleMove(rid, pos, yaw) => {
                     // チート対策: 乗り物の瞬間移動（1 回に 10 ブロック以上）は受け取らず、元の位置を送り直す
@@ -690,13 +830,39 @@ pub fn process(
                     super::mobs::ride::client_move(ents, sessions, id, rid, pos, yaw, out);
                 }
                 Event::Equipment => {
-                    for p in inv::equipment_all(me.runtime_id, &me.inv, &shared.tables) {
-                        out.broadcast(sessions, &p, Some(id));
+                    // 姿が見えている人（near_players。入った直後でまだ数えていない人も）にだけ送る。見えていない人は、
+                    // 見える所へ来たとき reshow_entering が装備ごと出し直す。
+                    // 12/21 クライアントのラグ: 前は同じ次元の全員へ送っていて、5 秒ごとの送り直し（session.rs tick % 100 == 37）と
+                    // スクリプトの装備の書き換えで、Earth 30 人のとき 1 人あたり毎秒 MobEquipment 約 28・MobArmorEquipment 約 13 が届いていた
+                    let rid = me.runtime_id;
+                    let pks = inv::equipment_all(rid, &me.inv, &shared.tables);
+                    // 同じ相手へ前に送った中身と同じなら送らない（アドオンの書き直し・5 秒ごとの送り直しで同じ物が続いていた）。
+                    // ずれの保険として 60 秒に 1 回（5 秒ごとの送り直しの 12 回に 1 回）は必ず送る
+                    let hs = pks.each_ref().map(|p| super::blobcache::xxh64(p));
+                    let force = (me.tick / 100) % 12 == 0;
+                    let mut g = EQUIP_SENT.lock().unwrap();
+                    let sent = g.get_or_insert_with(HashMap::new);
+                    for (&other, o) in sessions.iter() {
+                        if other == id || o.state != State::InGame || o.dim != me.dim {
+                            continue;
+                        }
+                        if o.near_players.as_ref().is_some_and(|v| v.binary_search(&rid).is_err()) {
+                            continue;
+                        }
+                        let last = sent.entry((other, rid)).or_insert([0; 3]);
+                        for (i, p) in pks.iter().enumerate() {
+                            if force || last[i] != hs[i] {
+                                out.push(other, p);
+                                last[i] = hs[i];
+                            }
+                        }
                     }
                 }
                 Event::Broadcast(p) => {
+                    // 場所のあるもの（音など）はそのチャンクを持っている人だけへ（chunk_of。12/21）
+                    let at = chunk_of(&p);
                     for (&other, o) in sessions.iter() {
-                        if o.state == State::InGame && o.dim == me.dim {
+                        if o.state == State::InGame && o.dim == me.dim && at.is_none_or(|(x, z)| o.wants_chunk_in(me.dim, x, z)) {
                             out.push(other, &p);
                         }
                     }
@@ -789,6 +955,48 @@ pub fn process(
     }
 }
 
+/// その人の画面の手の中の物（カーソル・作業の枠）を持ち物へ戻し、入らない分を足もとへ落とす（抜ける・入れ替え・止めるとき。Session::return_ui_items）
+pub fn return_ui_items(sessions: &mut HashMap<ConnId, Session>, shared: &super::session::Shared, id: ConnId, out: &mut Outbox, ents: &mut super::entities::Entities) {
+    let Some(s) = sessions.get_mut(&id) else { return };
+    // 切られた人（/kick など）は Closed になっている。保存（save_data）と同じく InGame と Closed
+    if s.state != State::InGame && s.state != State::Closed {
+        return;
+    }
+    let rest = s.return_ui_items(shared);
+    if rest.is_empty() {
+        return;
+    }
+    let (pos, dim) = (s.position, s.dim);
+    let _dim = super::dim::enter(dim);
+    for st in rest {
+        eprintln!("{}: 持ち物に入らない分を足もとへ落とす（{} ×{}）", sessions[&id].identity.display_name, shared.tables.name(st.id), st.count);
+        ents.spawn_item(shared, sessions, out, st, [pos[0], pos[1] - 1.3, pos[2]], [0.0, 0.1, 0.0], 40);
+    }
+}
+
+/// 本体の入れ替え・止める前に、全員の開いている画面を閉じる: 入れ物は書き出して閉じ（blocks::close_all_open）、
+/// 持ち物・取引・モブの持ち物の画面にも閉じる合図を送り、手の中の物を持ち物へ戻す（バニラは止めるとき入っている人を切り、
+/// 切られた人の入れ物は閉じられ、カーソルの物は持ち物に戻る）。送るものは out に入る（呼んだ側が送る）
+pub fn close_screens_all(sessions: &mut HashMap<ConnId, Session>, shared: &super::session::Shared, out: &mut Outbox, ents: &mut super::entities::Entities) {
+    super::blocks::close_all_open(sessions, shared, out);
+    let ids: Vec<ConnId> = sessions.iter().filter(|(_, s)| s.state == State::InGame).map(|(&id, _)| id).collect();
+    for id in ids {
+        if let Some(s) = sessions.get_mut(&id) {
+            if let Some(t) = s.trading.take() {
+                out.push(id, pk::container_close(t.window, 0, true));
+            }
+            if let Some((_, w)) = s.entity_inv {
+                out.push(id, pk::container_close(w, 0, true));
+            }
+            if s.inv_opened {
+                s.inv_opened = false;
+                out.push(id, pk::container_close(0, 0xff, true));
+            }
+        }
+        return_ui_items(sessions, shared, id, out, ents);
+    }
+}
+
 /// 抜けた人を全員から消す。
 pub fn left(sessions: &HashMap<ConnId, Session>, gone: &Session, out: &mut Outbox) {
     // 切られた人（/kick・二重ログイン・パケットの上限・読めないまとめ）は閉じる前に State::Closed になっている。
@@ -829,8 +1037,47 @@ pub fn left(sessions: &HashMap<ConnId, Session>, gone: &Session, out: &mut Outbo
 
 /// 変えてよいか（権限・ゲームモード・届く距離・拒否/許可ブロック）。
 pub(crate) fn may_edit(me: &Session, shared: &super::session::Shared, p: [i32; 3]) -> bool {
+    may_edit_as(me, shared, p, false)
+}
+
+/// may_edit と同じ。adventure なら、アドベンチャーモードも通す（壊す・置くの許可を別に確かめた所から）
+fn may_edit_as(me: &Session, shared: &super::session::Shared, p: [i32; 3], adventure: bool) -> bool {
     let d2: f32 = (0..3).map(|i| (p[i] as f32 + 0.5 - me.position[i]).powi(2)).sum();
-    me.permission != crate::config::Permission::Visitor && matches!(me.game_mode, 0 | 1) && d2 <= 14.0 * 14.0 && (me.game_mode == 1 || me.health > 0.0) && !denied(me, shared, p)
+    me.permission != crate::config::Permission::Visitor && (matches!(me.game_mode, 0 | 1) || (adventure && me.game_mode == 2)) && d2 <= 14.0 * 14.0 && (me.game_mode == 1 || me.health > 0.0) && !denied(me, shared, p)
+}
+
+/// アドベンチャーモードで壊してよいか: 手に持つ物の CanDestroy（can_destroy・ItemStack.setCanDestroy）にそのブロックがある
+/// （wiki Adventure mode「can only break blocks if the tool has the can_destroy component」。BDS と同じく名前で見る。
+/// 名前空間の無い書き方は minecraft: として読む）。12/20 まで may_edit がアドベンチャーを断っていて、
+/// ダンジョンでマナ採掘ツルハシ（CanDestroy にマナ鉱石）で掘っても、クライアントだけ壊れてサーバーで戻されていた
+pub(crate) fn adventure_may_break(me: &Session, shared: &super::session::Shared, p: [i32; 3], old: u32) -> bool {
+    if me.game_mode != 2 {
+        return false;
+    }
+    let Some(name) = shared.blocks.by_hash(old).map(|b| b.name.as_str()) else { return false };
+    let Some(crate::proto::nbt::Value::List(_, l)) = me.inv.held().and_then(|h| h.nbt.as_ref()).and_then(|n| n.get("CanDestroy")) else { return false };
+    let listed = l.iter().any(|v| matches!(v, crate::proto::nbt::Value::String(x) if can_destroy_matches(x, name)));
+    listed && may_edit_as(me, shared, p, true)
+}
+
+/// アドベンチャーモードで置いてよいか: 手の物の CanPlaceOn（can_place_on・ItemStack.setCanPlaceOn）に、
+/// クリックしたブロック clicked がある（wiki Adventure mode「can place blocks only on blocks listed in can_place_on」。
+/// 名前の比べ方は CanDestroy と同じ）。p は置く先（距離・拒否ブロックを見る）
+pub(crate) fn adventure_may_place(me: &Session, shared: &super::session::Shared, p: [i32; 3], clicked: u32, held: &crate::game::items::Stack) -> bool {
+    if me.game_mode != 2 {
+        return false;
+    }
+    let Some(name) = shared.blocks.by_hash(clicked).map(|b| b.name.as_str()) else { return false };
+    let Some(crate::proto::nbt::Value::List(_, l)) = held.nbt.as_ref().and_then(|n| n.get("CanPlaceOn")) else { return false };
+    let listed = l.iter().any(|v| matches!(v, crate::proto::nbt::Value::String(x) if can_destroy_matches(x, name)));
+    listed && may_edit_as(me, shared, p, true)
+}
+
+/// CanDestroy の 1 つがブロックの名前に合うか。名前空間の無い書き方（"stone"）は、名前空間を除いた名前で比べる
+/// （アドオンの getCanDestroy が独自ブロックを名前空間なしで返すことがある。block-permissions.ts）
+fn can_destroy_matches(entry: &str, block: &str) -> bool {
+    let e = entry.trim();
+    if e.contains(':') { e == block } else { block.split_once(':').map_or(block, |x| x.1) == e }
 }
 
 /// 拒否ブロック（deny）の上の列か。下へ見て、先に見つかったのが deny なら不可・allow なら可（BDS と同じ）。
@@ -959,6 +1206,10 @@ pub(crate) fn break_ticks(me: &Session, shared: &super::session::Shared, block: 
     // 硬さ −1（岩盤・バリア・destructible_by_mining: false の独自ブロック）はサバイバルでは壊れない
     // （前は 0 と同じ「すぐ壊れる」扱いで、壊したと言ってくれば通していた）
     if p.hardness < 0.0 {
+        // 火・魂の火は表の硬さが -1 でも、叩けばすぐ消える（BDS 1.26.70.3）
+        if matches!(shared.blocks.by_hash(block).map(|b| b.name.as_str()), Some("minecraft:fire" | "minecraft:soul_fire")) {
+            return 0.0;
+        }
         return f32::INFINITY;
     }
     if p.hardness == 0.0 {
@@ -1204,5 +1455,20 @@ mod shear_speed_tests {
         assert_eq!(shear_sword_speed(sh, Some("shears"), "minecraft:dirt"), Some(1.0));
         assert_eq!(shear_sword_speed("minecraft:iron_sword", Some("sword"), "minecraft:web"), Some(15.0));
         assert_eq!(shear_sword_speed("minecraft:iron_pickaxe", Some("pickaxe"), "minecraft:stone"), None);
+    }
+}
+
+#[cfg(test)]
+mod can_destroy_tests {
+    use super::can_destroy_matches;
+
+    #[test]
+    fn names_match_like_bds() {
+        assert!(can_destroy_matches("mc:mana_ore", "mc:mana_ore"));
+        assert!(!can_destroy_matches("mc:mana_ore", "mc:arcane_ore"));
+        assert!(can_destroy_matches("stone", "minecraft:stone"));
+        assert!(can_destroy_matches("minecraft:stone", "minecraft:stone"));
+        assert!(can_destroy_matches("mana_ore", "mc:mana_ore"));
+        assert!(!can_destroy_matches("mana", "mc:mana_ore"));
     }
 }

@@ -796,7 +796,7 @@ pub fn load(m: &mut Mobs, shared: &Shared, c: &Compound) -> Option<u64> {
 #[derive(Default)]
 pub struct Bds {
     loaded: bool,
-    pending: HashMap<(i32, i32, i32), Vec<(String, Compound)>>,
+    pending: HashMap<(i32, i32, i32), Packed>,
     /// 取り込んだ StorageKey（16 進）。止めるとき・保存のときに bds-actors-taken.txt へ
     taken: Vec<String>,
     taken_written: usize,
@@ -807,7 +807,8 @@ pub const TAKEN_FILE: &str = "bds-actors-taken.txt";
 /// BDS の actorprefix から取り込む種類（絵画・結び目のほか）: karo のモブの表にあるもの。落ちている物・経験値・プレイヤーは除く
 fn takes_bds(id: &str) -> bool {
     // 刺さったトライデント・矢も（arrows.rs が読み戻す。12/13 まで BDS の記録に残したまま KDS では出していなかった）
-    super::arrows::is_saved_id(id) || (!matches!(id, "minecraft:item" | "minecraft:xp_orb" | "minecraft:player") && super::tables().find(id).is_some())
+    // 落とし物（minecraft:item）も（load_chunk が Entities::items へ出す。12/18 #1577 まで BDS の記録の落とし物は出していなかった）
+    id == super::ITEM_ID || super::arrows::is_saved_id(id) || (!matches!(id, "minecraft:xp_orb" | "minecraft:player") && super::tables().find(id).is_some())
 }
 
 fn world_root(shared: &Shared) -> Option<std::path::PathBuf> {
@@ -819,53 +820,135 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// まだ取り込んでいない BDS のエンティティ 1 チャンク分。NBT は広げずに、生のバイトを deflate で縮めて持つ（読むときに広げる）。
+/// 12/20: 資源3 の globals.kwg には BDS の落とし物（minecraft:item）が 120 万個あり、#1577（12/18）から全部を Compound に
+/// 広げて持っていたので、人がいなくても起動だけで 5〜6 GB になっていた（生の NBT は 1.1 GB、縮めると 1 割ほど）。
+/// 1 件の形: StorageKey 8 バイト・NBT の長さ u32 LE・NBT（リトルエンディアン）
+#[derive(Default)]
+pub struct Packed {
+    segs: Vec<Vec<u8>>,
+    raw: Vec<u8>,
+}
+
+impl Packed {
+    fn push(&mut self, sk: &[u8], nbt: &[u8]) {
+        self.raw.extend_from_slice(sk);
+        self.raw.extend_from_slice(&(nbt.len() as u32).to_le_bytes());
+        self.raw.extend_from_slice(nbt);
+    }
+    /// 溜めた生のバイトを縮めて segs へ
+    fn seal(&mut self) {
+        if self.raw.is_empty() {
+            return;
+        }
+        use std::io::Write;
+        let mut e = flate2::write::DeflateEncoder::new(Vec::with_capacity(self.raw.len() / 4), flate2::Compression::fast());
+        let _ = e.write_all(&self.raw);
+        let mut z = e.finish().unwrap_or_default();
+        z.shrink_to_fit();
+        self.segs.push(z);
+        self.raw = Vec::new();
+    }
+    /// (StorageKey の 16 進, NBT) に広げる。読めないものは飛ばす
+    fn unpack(self) -> Vec<(String, Compound)> {
+        use std::io::Read;
+        let mut out = vec![];
+        for z in self.segs.iter().map(|v| v.as_slice()).chain(std::iter::once(&[][..])) {
+            let mut b = vec![];
+            if z.is_empty() {
+                b.extend_from_slice(&self.raw);
+            } else if flate2::read::DeflateDecoder::new(z).read_to_end(&mut b).is_err() {
+                continue;
+            }
+            let mut i = 0;
+            while i + 12 <= b.len() {
+                let sk = &b[i..i + 8];
+                let n = u32::from_le_bytes(b[i + 8..i + 12].try_into().unwrap()) as usize;
+                let Some(nbt) = b.get(i + 12..i + 12 + n) else { break };
+                if let Ok(c) = crate::proto::nbt::read_compound(&mut crate::proto::io::Reader::new(nbt), crate::proto::nbt::Enc::LittleEndian) {
+                    out.push((hex(sk), c));
+                }
+                i += 12 + n;
+            }
+        }
+        out
+    }
+}
+
+/// まとめて縮めるまでに溜める生のバイト（全チャンクの合計）
+const PACK_FLUSH: usize = 32 << 20;
+
 /// BDS の記録（globals.kwg 全部）を流し読みして、取り込むエンティティをチャンクごとに分ける。
 /// Earth の globals.kwg では数秒かかる（12/14: 最初に入った人のチャンクを読んだとき本線で 5 秒ほど止まり、その間に
 /// 届いた SubChunkRequest が上限を超えて捨てられ、まわりのチャンクが中身の来ないまま残っていた）。
-fn scan(root: &std::path::Path) -> Option<(Vec<String>, HashMap<(i32, i32, i32), Vec<(String, Compound)>>)> {
+/// 2 回読む: 1 回目は digp（StorageKey → チャンク）だけ、2 回目でエンティティを見て、そのチャンクの Packed へ縮めて入れる
+/// （12/20: 前は 1 回で読み、エンティティを全部 Compound で持ってから digp で分けていた）。
+fn scan(root: &std::path::Path) -> Option<(Vec<String>, HashMap<(i32, i32, i32), Packed>)> {
     if !root.join("globals.kwg").exists() {
         return None;
     }
     let t0 = std::time::Instant::now();
     let taken: std::collections::HashSet<String> = std::fs::read_to_string(root.join(TAKEN_FILE)).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     let taken_list: Vec<String> = taken.iter().cloned().collect();
-    let Ok(mut g) = crate::world::kwf::GlobalsReader::open(root) else { return Some((taken_list, HashMap::new())) };
-    let mut actors: HashMap<Vec<u8>, Compound> = HashMap::new();
-    let mut digp: Vec<(Vec<u8>, Vec<u8>)> = vec![];
-    while let Ok(Some((k, v))) = g.next_entry() {
-        if k.len() == 19 && k.starts_with(b"actorprefix") {
-            if taken.contains(&hex(&k[11..])) {
-                continue;
-            }
-            if let Ok(c) = crate::proto::nbt::read_compound(&mut crate::proto::io::Reader::new(&v), crate::proto::nbt::Enc::LittleEndian) {
-                if c.str("identifier").is_some_and(|id| is_hang_id(id) || takes_bds(id)) {
-                    actors.insert(k[11..].to_vec(), c);
+    // 1 回目: StorageKey → (次元, チャンク x, z)。同じ鍵が二つの digp にあれば先のもの（前と同じ）
+    let mut owner: HashMap<[u8; 8], (i32, i32, i32)> = HashMap::new();
+    {
+        let Ok(mut g) = crate::world::kwf::GlobalsReader::open(root) else { return Some((taken_list, HashMap::new())) };
+        while let Ok(Some((k, v))) = g.next_entry() {
+            if k.starts_with(b"digp") && (k.len() == 12 || k.len() == 16) {
+                let x = i32::from_le_bytes(k[4..8].try_into().unwrap());
+                let z = i32::from_le_bytes(k[8..12].try_into().unwrap());
+                let dim = if k.len() == 16 { i32::from_le_bytes(k[12..16].try_into().unwrap()) } else { 0 };
+                for sk in v.chunks_exact(8) {
+                    owner.entry(sk.try_into().unwrap()).or_insert((dim, x, z));
                 }
             }
-        } else if k.starts_with(b"digp") && (k.len() == 12 || k.len() == 16) && !actors.is_empty() {
-            digp.push((k, v));
         }
     }
-    let mut pending: HashMap<(i32, i32, i32), Vec<(String, Compound)>> = HashMap::new();
+    let mut pending: HashMap<(i32, i32, i32), Packed> = HashMap::new();
     let mut n = 0;
-    for (k, v) in digp {
-        let x = i32::from_le_bytes(k[4..8].try_into().unwrap());
-        let z = i32::from_le_bytes(k[8..12].try_into().unwrap());
-        let dim = if k.len() == 16 { i32::from_le_bytes(k[12..16].try_into().unwrap()) } else { 0 };
-        for sk in v.chunks_exact(8) {
-            if let Some(c) = actors.remove(sk) {
-                pending.entry((dim, x, z)).or_default().push((hex(sk), c));
-                n += 1;
+    if !owner.is_empty() {
+        let Ok(mut g) = crate::world::kwf::GlobalsReader::open(root) else { return Some((taken_list, HashMap::new())) };
+        let mut held = 0usize;
+        while let Ok(Some((k, v))) = g.next_entry() {
+            if k.len() != 19 || !k.starts_with(b"actorprefix") {
+                continue;
+            }
+            let sk = &k[11..];
+            let Some(&pos) = owner.get(sk) else { continue };
+            if taken.contains(&hex(sk)) {
+                continue;
+            }
+            let Ok(c) = crate::proto::nbt::read_compound(&mut crate::proto::io::Reader::new(&v), crate::proto::nbt::Enc::LittleEndian) else { continue };
+            if !c.str("identifier").is_some_and(|id| is_hang_id(id) || takes_bds(id)) {
+                continue;
+            }
+            pending.entry(pos).or_default().push(sk, &v);
+            n += 1;
+            held += 12 + v.len();
+            if held >= PACK_FLUSH {
+                // 大きく溜まったチャンクだけ縮める（小さいものまで毎回縮めると、deflate を何十万回も作り直して遅い）。
+                // それでも半分より減らなければ全部
+                pending.values_mut().filter(|p| p.raw.len() >= 16 << 10).for_each(Packed::seal);
+                held = pending.values().map(|p| p.raw.len()).sum();
+                if held >= PACK_FLUSH / 2 {
+                    pending.values_mut().for_each(Packed::seal);
+                    held = 0;
+                }
             }
         }
+        pending.values_mut().for_each(Packed::seal);
     }
+    drop(owner);
+    pending.shrink_to_fit();
     if n > 0 || dbg() {
-        eprintln!("BDS のワールドのエンティティ {n} 個を見つけた（{:.1}s）", t0.elapsed().as_secs_f32());
+        let z: usize = pending.values().map(|p| p.segs.iter().map(Vec::len).sum::<usize>()).sum();
+        eprintln!("BDS のワールドのエンティティ {n} 個を見つけた（{} チャンク・縮めて {} MB・{:.1}s）", pending.len(), z >> 20, t0.elapsed().as_secs_f32());
     }
     Some((taken_list, pending))
 }
 
-type Scanned = Option<(Vec<String>, HashMap<(i32, i32, i32), Vec<(String, Compound)>>)>;
+type Scanned = Option<(Vec<String>, HashMap<(i32, i32, i32), Packed>)>;
 static PRELOAD: std::sync::Mutex<Option<(std::path::PathBuf, std::thread::JoinHandle<Scanned>)>> = std::sync::Mutex::new(None);
 
 /// 起動のときに別のスレッドで読み始める（main.rs）。最初のチャンクを読むときに本線で数秒止まらないように
@@ -902,7 +985,7 @@ impl Bds {
         let dim = crate::game::dim::current();
         let Some(list) = m.bds.pending.remove(&(dim, cx, cz)) else { return vec![] };
         let mut rest = vec![];
-        for (sk, c) in list {
+        for (sk, c) in list.unpack() {
             if c.str("identifier").is_some_and(is_hang_id) {
                 if load(m, shared, &c).is_some() {
                     m.bds.taken.push(sk);
@@ -945,5 +1028,49 @@ pub fn flush_taken() {
         if g.is_none() {
             *g = Some((path, s));
         }
+    }
+}
+
+#[cfg(test)]
+mod bds_pack_tests {
+    use super::*;
+
+    #[test]
+    fn packed_round_trip() {
+        let mut c = Compound::default();
+        c.insert("identifier", crate::proto::nbt::Value::String("minecraft:item".into()));
+        let nbt = crate::proto::nbt::to_bytes(crate::proto::nbt::Enc::LittleEndian, &c);
+        let mut p = Packed::default();
+        for i in 0..1000u64 {
+            p.push(&i.to_le_bytes(), &nbt);
+            if i == 600 {
+                p.seal();
+            }
+        }
+        let out = p.unpack();
+        assert_eq!(out.len(), 1000);
+        assert_eq!(out[0].0, hex(&0u64.to_le_bytes()));
+        assert_eq!(out[999].0, hex(&999u64.to_le_bytes()));
+        assert!(out.iter().all(|(_, c)| c.str("identifier") == Some("minecraft:item")));
+    }
+
+    /// KARO_TEST_WORLD=<KWF のワールド> cargo test --release bds_scan_world -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bds_scan_world() {
+        let root = std::path::PathBuf::from(std::env::var("KARO_TEST_WORLD").unwrap());
+        let (_, pending) = scan(&root).unwrap();
+        let z: usize = pending.values().map(|p| p.segs.iter().map(Vec::len).sum::<usize>() + p.raw.len()).sum();
+        let mut n = 0;
+        let mut ids: HashMap<String, usize> = HashMap::new();
+        for (_, p) in pending {
+            for (_, c) in p.unpack() {
+                n += 1;
+                *ids.entry(c.str("identifier").unwrap_or("?").to_string()).or_default() += 1;
+            }
+        }
+        let mut v: Vec<_> = ids.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        println!("広げ直した {n} 個・縮めて {} MB・{:?}", z >> 20, &v[..v.len().min(8)]);
     }
 }

@@ -105,7 +105,8 @@ export interface ItemFrameItemRemoveEvent { readonly player: Player; readonly bl
 /** cancel で物を額縁に残す（落とさない・消さない。額縁も壊れない） */
 export interface ItemFrameItemRemoveBeforeEvent extends ItemFrameItemRemoveEvent, KaroCancelable {}
 // 釣り（戦い）。hook は浮き（minecraft:fishing_hook）、location は浮きの位置
-export interface FishEvent { readonly player: Player; readonly hook: Entity; readonly dimension: Dimension; readonly location: Vector3 }
+// isInWater: 浮きが水に浮いているか（fishCast は false・fishBite は true・物が釣れる fishCatch はいつも true）
+export interface FishEvent { readonly player: Player; readonly hook: Entity; readonly dimension: Dimension; readonly location: Vector3; readonly isInWater: boolean }
 export interface FishCatchEvent extends FishEvent {
     /** 獲れる物（写し）。生き物を引いたときは undefined */
     readonly itemStack?: ItemStack;
@@ -392,6 +393,27 @@ export interface KaroMaps {
 }
 // ==== F ここまで ====
 
+/** 壊したブロックのドロップ（karo.afterEvents.blockDrops）。そのブロック自身のドロップだけ（中身・支えを失った物は入らない） */
+export interface BlockDropsEvent {
+    readonly player: Player;
+    readonly block: Block;
+    readonly dimension: Dimension;
+    readonly brokenBlockPermutation: import("@minecraft/server").BlockPermutation;
+    /** 壊した道具（素手は undefined） */
+    readonly itemStack?: ItemStack;
+    readonly drops: ItemStack[];
+    readonly experience: number;
+}
+/** before: drops（空で物なし・64 個まで）と experience を書き換えられる。cancel で物も経験値も出さない */
+export interface BlockDropsBeforeEvent extends KaroCancelable {
+    readonly player: Player;
+    readonly block: Block;
+    readonly dimension: Dimension;
+    readonly brokenBlockPermutation: import("@minecraft/server").BlockPermutation;
+    readonly itemStack?: ItemStack;
+    drops: ItemStack[];
+    experience: number;
+}
 export interface KaroAfterEvents {
     readonly playerSneak: KaroSignal<PlayerSneakEvent>;
     readonly playerSprint: KaroSignal<PlayerSprintEvent>;
@@ -423,6 +445,7 @@ export interface KaroAfterEvents {
     readonly fishCast: KaroSignal<FishEvent>;
     readonly fishBite: KaroSignal<FishEvent>;
     readonly fishCatch: KaroSignal<FishCatchEvent>;
+    readonly blockDrops: KaroSignal<BlockDropsEvent>;
 }
 
 export interface KaroBeforeEvents {
@@ -432,6 +455,7 @@ export interface KaroBeforeEvents {
     readonly farmlandTrample: KaroSignal<FarmlandTrampleBeforeEvent>;
     readonly itemFrameItemRemove: KaroSignal<ItemFrameItemRemoveBeforeEvent>;
     readonly fishCatch: KaroSignal<FishCatchBeforeEvent>;
+    readonly blockDrops: KaroSignal<BlockDropsBeforeEvent>;
 }
 
 export type KaroRegion =

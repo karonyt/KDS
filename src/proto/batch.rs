@@ -109,7 +109,7 @@ impl BatchCodec {
                         .read_to_end(&mut out)
                         .map_err(|e| DecodeError(format!("batch: 展開できない: {e}")))?;
                     if out.len() > max {
-                        return Err(DecodeError("batch: 展開すると大きすぎる".into()));
+                        return Err(DecodeError(format!("batch: 展開すると大きすぎる（{} バイトより大きい・圧縮 {} バイト）", max, rest.len())));
                     }
                     out.into()
                 }
@@ -133,6 +133,7 @@ impl BatchCodec {
 /// まとめの中身（長さ付きで並べたもの）にパケットを 1 つ足す。
 /// パケットごとに Vec を作らず、送る人ごとの 1 本の列へ直接書く（全員へ配る動きが多いので）。
 pub fn append(body: &mut Vec<u8>, p: &[u8]) {
+    count_sent(p);
     let mut n = p.len() as u32;
     while n >= 0x80 {
         body.push((n as u8) | 0x80);
@@ -140,6 +141,33 @@ pub fn append(body: &mut Vec<u8>, p: &[u8]) {
     }
     body.push(n as u8);
     body.extend_from_slice(p);
+}
+
+/// 送ったパケットの種類ごとの数とバイト（圧縮前。10 分ごとに sent_report でログへ。12/21 クライアントのラグの的を決めるため）
+static SENT_N: [std::sync::atomic::AtomicU64; 1024] = [const { std::sync::atomic::AtomicU64::new(0) }; 1024];
+static SENT_B: [std::sync::atomic::AtomicU64; 1024] = [const { std::sync::atomic::AtomicU64::new(0) }; 1024];
+
+#[inline]
+fn count_sent(p: &[u8]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // 見出しは varint（下の 10 ビットが ID）
+    let id = match p {
+        [a, ..] if a & 0x80 == 0 => *a as usize,
+        [a, b, ..] => ((*a & 0x7f) as usize | ((*b as usize & 0x7f) << 7)) & 0x3ff,
+        _ => return,
+    };
+    SENT_N[id].fetch_add(1, Relaxed);
+    SENT_B[id].fetch_add(p.len() as u64, Relaxed);
+}
+
+/// 送った量の多い種類から top 個（ID, 数, バイト）と合計バイト。数え直す（0 に戻す）
+pub fn sent_report(top: usize) -> (Vec<(usize, u64, u64)>, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut v: Vec<(usize, u64, u64)> = (0..1024).map(|i| (i, SENT_N[i].swap(0, Relaxed), SENT_B[i].swap(0, Relaxed))).filter(|x| x.1 > 0).collect();
+    let total = v.iter().map(|x| x.2).sum();
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v.truncate(top);
+    (v, total)
 }
 
 /// パケットの見出し（ID と sub-client）。

@@ -13,6 +13,35 @@ thread_local! {
     static DOORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 行動パックのモブの navigation の値（with_opts の間だけ。None = バニラのまま）
     static OPTS: std::cell::Cell<Option<Opts>> = const { std::cell::Cell::new(None) };
+    /// 体の幅のマス数（with_wide の間だけ。1 = 今までどおり 1 列）
+    static WIDE: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
+}
+
+/// 体の幅のマス数（Java の WalkNodeEvaluator の entityWidth = floor(幅 + 1)）。1 マスより広いモブは、道の点（足元のマス）から
+/// +x・+z へこの数のマスの四角が体の高さまで空いている所だけを通る（Java の getBlockPathTypes が足場の四角を全部見るのと同じ）。
+/// 重さのため 4 まで（幅 3 以上のボス級。それより広いものも 4 列で見る）
+pub fn wide_of(width: f32) -> i32 {
+    ((width + 1.0).floor() as i32).clamp(1, 4)
+}
+
+/// 体の真ん中の位置 → 道の点（足元のマス）。幅 1 のモブは今までどおり floor
+pub fn node_of(pos: [f32; 3], wide: i32) -> [i32; 3] {
+    let o = (wide - 1) as f32 * 0.5;
+    [(pos[0] - o).floor() as i32, (pos[1] + 0.01).floor() as i32, (pos[2] - o).floor() as i32]
+}
+
+/// 道の点 → 体の真ん中を置く位置（Java の Path.getEntityPosAtNode: 点 + (int)(幅 + 1) × 0.5。幅 1 なら +0.5）
+pub fn center_of(p: [i32; 3], wide: i32) -> [f32; 3] {
+    let o = wide as f32 * 0.5;
+    [p[0] as f32 + o, p[1] as f32, p[2] as f32 + o]
+}
+
+/// 体の幅 wide のモブとして f の中の道を探す（ai.rs の go_to・golem.rs）
+pub fn with_wide<R>(wide: i32, f: impl FnOnce() -> R) -> R {
+    let prev = WIDE.with(|d| d.replace(wide.max(1)));
+    let r = f();
+    WIDE.with(|d| d.set(prev));
+    r
 }
 
 /// 行動パックのモブの navigation.*（BDS の名前）で道の探し方を変える
@@ -193,6 +222,28 @@ fn cell(t: &mut Terrain, sh: &Shared, p: [i32; 3], tall: i32, avoid_water: bool)
             return Cell::Blocked;
         }
     }
+    // 1 マスより広い体: 足場の四角の残りのマスも、体の高さまで空いている（足の高さは床の低い物 0.6 までなら乗れる）。
+    // 前は幅を見ず、幅 1.6 の墓守（アドオンの大きいモンスター）やゴーレムが幅 1 の隙間を道にして入り込み、
+    // 体の半分が両側のブロックに埋まったまま殴ってきた（12/20 #1545「ロードストーンと建造物に挟まれて連撃」）
+    let wide = WIDE.with(|w| w.get());
+    if wide > 1 {
+        for ix in 0..wide {
+            for iz in 0..wide {
+                if ix == 0 && iz == 0 {
+                    continue;
+                }
+                let q = [p[0] + ix, p[1], p[2] + iz];
+                if !pass(t, sh, q) && top(t, sh, q) > low.max(0.0) + 0.6 {
+                    return Cell::Blocked;
+                }
+                for dy in 1..need {
+                    if !pass(t, sh, [q[0], q[1] + dy, q[2]]) {
+                        return Cell::Blocked;
+                    }
+                }
+            }
+        }
+    }
     use crate::game::survival::Kind;
     let water = matches!(t.kind(sh, p), Some(Kind::Water(_)));
     if water && avoid_water {
@@ -333,6 +384,10 @@ pub fn find_nodes(t: &mut Terrain, sh: &Shared, start: [i32; 3], goal: [i32; 3],
     came.insert(start, (start, 0, start_floor, false));
     open.push(Reverse((h(start), start)));
     let mut best = (h(start), 0u32, start);
+    // 行き先が立てない所（仕事場のブロック・ベッドなど）: 隣（上下 1 段まで）に着いたら終わる。
+    // 前は着けない行き先を max_nodes まで調べ尽くしてから一番近い所を返していた（結果はほぼ同じで、村人 50 体を出した直後に
+    // 1 tick 3〜5ms かかった。#1545）
+    let goal_open = matches!(sx.look(t, sh, goal), Cell::Open { .. });
     let mut n = 0;
     while let Some(Reverse((_, cur))) = open.pop() {
         if closed.insert(cur, ()).is_some() {
@@ -340,6 +395,10 @@ pub fn find_nodes(t: &mut Terrain, sh: &Shared, start: [i32; 3], goal: [i32; 3],
         }
         if cur == goal {
             best = (0, 0, cur);
+            break;
+        }
+        if !goal_open && cur != start && (cur[0] - goal[0]).abs() <= 1 && (cur[2] - goal[2]).abs() <= 1 && (cur[1] - goal[1]).abs() <= 1 {
+            best = (h(cur), came[&cur].1, cur);
             break;
         }
         n += 1;

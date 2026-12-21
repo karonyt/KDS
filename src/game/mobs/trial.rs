@@ -42,6 +42,26 @@ fn fast() -> bool {
     std::env::var_os("KARO_NEWMOB_FAST").is_some()
 }
 
+/// クールダウン（30 分。出典: https://minecraft.wiki/w/Trial_Spawner の Cooldown「30 minutes … decreases even if the trial spawner is unloaded」）
+const COOLDOWN_TICKS: u64 = 36000;
+/// クールダウンの終わる時刻（UNIX ミリ秒）を入れる実体の鍵。読み込まれていない間も時間が進む（wiki と同じ）
+const COOLDOWN_KEY: &str = "karo_cooldown_until_ms";
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// 読み込んだときの状態（段・不吉・クールダウンの残り tick）。st はブロックの trial_spawner_state。
+/// クールダウン（5）で終わる時刻が残っていれば続きから。時刻が無い（BDS から来た・この直しの前に入った）か過ぎていれば、
+/// クールダウンは終わったとして待ち（1）・不吉でない に戻す（wiki: クールダウンが終わると普通のスポナーに戻る）
+fn resume(st: i32, ominous: bool, until_ms: Option<i64>, now_ms: i64) -> (u8, bool, u64) {
+    match (st, until_ms) {
+        (5, Some(u)) if u > now_ms => (5, ominous, ((u - now_ms) / 50).max(1) as u64),
+        (5, _) => (1, false, 0),
+        _ => (1, ominous, 0),
+    }
+}
+
 fn center(p: P) -> [f32; 3] {
     [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5]
 }
@@ -189,10 +209,17 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
         let s = tr.sp.entry((d, p)).or_default();
         if first {
             let st = state::get_i(&shared.blocks, rid, "trial_spawner_state").unwrap_or(1);
-            s.phase = if st == 5 { 5 } else { 1 };
-            s.until = now + if fast() { 200 } else { 36000 };
-            s.ominous = state::get_i(&shared.blocks, rid, "ominous") == Some(1);
             let be = w.block_entity(p, &shared.blocks, shared.fallback_block);
+            // クールダウンの終わりは時刻で持つ（下の COOLDOWN_KEY）。前はチャンクを読み直すたびに 30 分を数え直し、
+            // 人が離れて戻るとずっとクールダウンのまま・不吉のクールダウンなら不吉な予感も試練の予感に変わらなかった（12/20 運営）
+            let until_ms = be.as_ref().and_then(|b| match b.get(COOLDOWN_KEY) {
+                Some(nbt::Value::Long(x)) => Some(*x),
+                _ => None,
+            });
+            let (phase, ominous, left) = resume(st, state::get_i(&shared.blocks, rid, "ominous") == Some(1), until_ms, now_ms());
+            s.phase = phase;
+            s.ominous = ominous;
+            s.until = now + left;
             s.cfg = be.as_ref().map(cfg_of).unwrap_or_default();
             s.mob = be.and_then(|be| mob_in(&nbt::Value::Compound(be)));
         }
@@ -349,8 +376,15 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
                         // BDS 実測: 最後の物から 30 tick で close_shutter と cooldown
                         out.broadcast(sessions, &mob_sound("trial_spawner.close_shutter", [p[0] as f32, p[1] as f32, p[2] as f32], ""), None);
                         s.phase = 5;
-                        s.until = now + if fast() { 200 } else { 36000 };
+                        let len = if fast() { 200 } else { COOLDOWN_TICKS };
+                        s.until = now + len;
                         s.players.clear();
+                        // 終わる時刻を実体に書く（読み直しても続きから数える。Java/BDS の cooldown_ends_at と同じ役目）
+                        if let Some(w) = shared.world() {
+                            let mut be = w.block_entity(p, &shared.blocks, shared.fallback_block).unwrap_or_default();
+                            be.insert(COOLDOWN_KEY, nbt::Value::Long(now_ms() + len as i64 * 50));
+                            w.set_block_entity(p, Some(be), &shared.blocks, shared.fallback_block);
+                        }
                     }
                 }
             }
@@ -478,5 +512,25 @@ mod tests {
         assert_eq!(config("minecraft:trial_chamber/small_melee/cave_spider/ominous").0, 12.0);
         assert_eq!(config("minecraft:trial_chamber/melee/zombie/ominous"), (6.0, 3.0, 2.0, 0.5, 20));
         assert_eq!(config(""), (6.0, 2.0, 2.0, 1.0, 40));
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    /// クールダウン中に読み直しても、残りから数える（前は毎回 30 分に戻った）
+    #[test]
+    fn cooldown_continues_after_reload() {
+        assert_eq!(resume(5, true, Some(10_000 + 60_000), 10_000), (5, true, 1200));
+    }
+
+    /// 時刻が過ぎた・時刻が無い（BDS から来た物）クールダウンは、待ち・不吉でないに戻る（不吉な予感が試練の予感に変わる）
+    #[test]
+    fn finished_or_unknown_cooldown_resets() {
+        assert_eq!(resume(5, true, Some(5_000), 10_000), (1, false, 0));
+        assert_eq!(resume(5, true, None, 10_000), (1, false, 0));
+        assert_eq!(resume(1, false, None, 10_000), (1, false, 0));
+        assert_eq!(resume(2, true, None, 10_000).0, 1);
     }
 }

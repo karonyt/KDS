@@ -289,6 +289,8 @@ pub struct Stash {
     pub moved: bool,
     /// 移る前にいた次元（クライアントが今いると思っている次元）
     pub dim: i32,
+    /// クライアントのキャッシュ（blob）が有効（ClientCacheStatus は入るときにしか来ないので引き継ぐ。12/21 に後ろへ足した）
+    pub blob_cache: bool,
 }
 
 const STASH_MAGIC: &[u8; 4] = b"KST1";
@@ -311,6 +313,7 @@ impl Stash {
         b.extend_from_slice(&self.proto.to_le_bytes());
         b.push(self.moved as u8);
         b.extend_from_slice(&self.dim.to_le_bytes());
+        b.push(self.blob_cache as u8);
         b
     }
 
@@ -337,7 +340,8 @@ impl Stash {
         let proto = take(&mut o, 4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
         let moved = take(&mut o, 1).is_some_and(|b| b[0] != 0);
         let dim = take(&mut o, 4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-        Some(Self { compression, threshold, runtime_id, uuid, chunk_radius, login, transport_key: (!key.is_empty()).then_some(key), catalog, proto, moved, dim })
+        let blob_cache = take(&mut o, 1).is_some_and(|b| b[0] != 0);
+        Some(Self { compression, threshold, runtime_id, uuid, chunk_radius, login, transport_key: (!key.is_empty()).then_some(key), catalog, proto, moved, dim, blob_cache })
     }
 }
 
@@ -347,14 +351,14 @@ mod tests {
 
     #[test]
     fn stash_round_trip() {
-        let s = Stash { compression: true, threshold: 256, runtime_id: 42, uuid: [7; 16], chunk_radius: 12, login: vec![1, 2, 3], transport_key: Some("k".into()), catalog: 5, proto: 2259, moved: true, dim: 1 };
+        let s = Stash { compression: true, threshold: 256, runtime_id: 42, uuid: [7; 16], chunk_radius: 12, login: vec![1, 2, 3], transport_key: Some("k".into()), catalog: 5, proto: 2259, moved: true, dim: 1, blob_cache: true };
         let d = Stash::decode(&s.encode()).unwrap();
         assert_eq!((d.runtime_id, d.chunk_radius, d.login, d.transport_key, d.proto), (42, 12, vec![1, 2, 3], Some("k".into()), 2259));
-        assert_eq!((d.moved, d.dim), (true, 1));
-        // 古い形（後ろの 5 バイトが無い）も読める
+        assert_eq!((d.moved, d.dim, d.blob_cache), (true, 1, true));
+        // 古い形（後ろの 6 バイトが無い）も読める
         let e = s.encode();
-        let old = Stash::decode(&e[..e.len() - 5]).unwrap();
-        assert_eq!((old.moved, old.dim, old.proto), (false, 0, 2259));
+        let old = Stash::decode(&e[..e.len() - 6]).unwrap();
+        assert_eq!((old.moved, old.dim, old.proto, old.blob_cache), (false, 0, 2259, false));
     }
 
     #[test]

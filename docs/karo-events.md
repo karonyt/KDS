@@ -120,7 +120,7 @@ karo.abilities.get(player);     // { build, mine, doors, containers, attackPlaye
 |---|---|---|---|
 | `farmlandTrample`（before） | 畑に落ちて土に変わる直前（落ちた高さ − 0.5 の確率。Java と同じ） | `entity`（今はプレイヤーだけ）・`block`・`dimension`・`fallDistance` | 畑を残す（落下ダメージは受ける） |
 | `itemFrameItemRemove`（before・after） | 額縁から物を取る（叩いて落とす・入った額縁を壊そうとして物だけ落とす・クリエイティブで消す。統合版・Java とも） | `player`・`block`（額縁）・`dimension`・`itemStack`（入っていた物の写し）・`frameType`（`minecraft:frame`・`minecraft:glow_frame`） | before: 物を残す（落とさない・消さない。額縁も壊れない） |
-| `fishCast`（after） | 竿を投げて浮きが出た（戦いの担当） | `player`・`hook`（浮き）・`dimension`・`location`（浮きの位置） | — |
+| `fishCast`（after） | 竿を投げて浮きが出た（戦いの担当） | `player`・`hook`（浮き）・`dimension`・`location`（浮きの位置）・`isInWater`（浮きが水に浮いているか） | — |
 | `fishBite`（after） | 浮きが沈んだ（ActorEvent 13 と同じ時） | 同じ | — |
 | `fishCatch`（before・after） | かかっている間に巻いて獲物が決まった所・生き物を引っかけて巻いた所 | 同じに `itemStack`（写し。生き物のときは無し）・`hookedEntity`・`lootTable`（`fish`・`junk`・`treasure`）・`experience` | before: 物も経験値も渡さない（生き物は引かない。竿は減る）。`itemStack`・`experience` を書き換えるとその物・量を渡す。使い方は `docs/karo-events-fish.md` |
 
@@ -265,6 +265,15 @@ karo で出ている（src/script/events.rs の explosion_before・exploded、ho
 <!-- ==== E ここまで ==== -->
 
 <!-- ==== F: 地図（jfx） ここから ==== -->
+### 壊したブロックのドロップ（`src/script/kevents_drops.rs`）
+| 名前 | いつ | 欄 | before で cancel |
+|---|---|---|---|
+| `blockDrops`（before・after） | サバイバルのプレイヤーがブロックを壊し、そのブロック自身のドロップ（道具・幸運・シルクタッチを当てた後）が決まった時。物を出す前 | `player`・`block`（壊した位置）・`dimension`・`brokenBlockPermutation`・`itemStack`（壊した道具。素手は undefined）・`drops`（ItemStack の配列。**before で書き換え可**、空で物なし、64 個まで）・`experience`（**書き換え可**） | 物も経験値も出さない（ブロックは壊れる） |
+
+- チェストなどの中身・上に乗っていた物（支えを失った物）は `drops` に入らない。爆発・ピストン・コマンド（`setblock … destroy`・`loot`）では出ない。
+- `entitySpawn` と違い、壊した物のドロップだけを確実に見分けられる（近くで捨てた物と混ざらない）。
+- 例（2 倍）: `karo.beforeEvents.blockDrops.subscribe((ev) => { ev.drops = ev.drops.flatMap((d) => [d, d.clone()]); });`
+
 ### 地図を写す・マップアートの守り方（担当 F。`src/script/kevents_maps.rs`・`src/game/maps.rs` の F の節）
 
 | 名前 | いつ | 欄 | 取消 | Java |

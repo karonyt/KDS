@@ -38,8 +38,9 @@
         };
         // ==== A ここまで ====
         // Rust の JSON → イベント（E_・B_・I_ は 99-hooks.js）
-        const fishEv = (a) => ({ player: pl(a), hook: E_(a.hook), dimension: dims[a.d] ?? dims[0], location: { x: a.l[0], y: a.l[1], z: a.l[2] } });
+        const fishEv = (a) => ({ player: pl(a), hook: E_(a.hook), dimension: dims[a.d] ?? dims[0], location: { x: a.l[0], y: a.l[1], z: a.l[2] }, isInWater: !!a.w });
         const fishCatchEv = (a) => Object.assign(fishEv(a), { itemStack: I_(a.item), hookedEntity: E_(a.hooked), lootTable: a.table ?? undefined, experience: a.xp });
+        const blockDropsEv = (a) => { const b = B_(a.block); return { player: pl(a), block: b, dimension: b?.dimension, brokenBlockPermutation: P_({ r: a.block?.r }), itemStack: I_(a.item), drops: (a.drops ?? []).map((d) => I_(d)).filter((d) => d), experience: a.xp }; };
         const K_EVENTS = {
             // ---- 体の状態（変わった時だけ）。a.f は欄の名前（isSneaking など）----
             "KaroAfterEvents.playerSneak": (a) => ({ player: pl(a), isSneaking: !!a.on }),
@@ -147,6 +148,9 @@
             "KaroBeforeEvents.playerItemDrop": (a) => ({ player: pl(a), itemStack: I_(a.item), slot: a.slot ?? undefined }),
             // ==== E ここまで ====
 
+            // 壊したブロックのドロップ（kevents_drops.rs）。drops は ItemStack の配列
+            "KaroBeforeEvents.blockDrops": (a) => blockDropsEv(a),
+            "KaroAfterEvents.blockDrops": (a) => blockDropsEv(a),
             // ==== F: 地図（jfx） ここから ====
             // 地図を写す（作業台・製図台）。blockedBy は写せない理由（"server": karo-map-copy=false・"mark": 写せない印）。あれば cancel は意味が無い
             "KaroBeforeEvents.mapCopy": (a) => ({ player: pl(a), mapId: a.map, blockType: a.block, count: a.count, blockedBy: a.blockedBy ?? undefined }),
@@ -186,6 +190,11 @@
             "KaroBeforeEvents.grindstoneUse": (ev, a) => { wOut(ev, a); a.xp = Math.max(0, Math.floor(+ev.experience) || 0); },
             // ==== E ここまで ====
 
+            // 壊したブロックのドロップ: drops（ItemStack の配列。空で物なし）と experience
+            "KaroBeforeEvents.blockDrops": (ev, a) => {
+                if (Array.isArray(ev.drops)) a.drops = ev.drops.filter((d) => d instanceof ItemStack).map((d) => JSON.parse(d._to()));
+                if (typeof ev.experience === "number" && isFinite(ev.experience)) a.xp = Math.max(0, Math.floor(ev.experience));
+            },
             // 釣り: 獲れる物（undefined で物なし）と経験値
             "KaroBeforeEvents.fishCatch": (ev, a) => {
                 a.item = ev.itemStack instanceof ItemStack ? JSON.parse(ev.itemStack._to()) : null;
@@ -432,15 +441,20 @@
         g.karo = Object.freeze({
             isKaro: true,
             version: 1,
-            afterEvents: Object.freeze(KA),
+            // karo.display の返事のイベント（99-karo-display.js）も karo.afterEvents に入れる
+            afterEvents: Object.freeze({ ...KA, ...(g.__karo_display_ev ?? {}) }),
             beforeEvents: Object.freeze(KB),
             regions,
             nearby,
             abilities,
+            // その人にだけ見せる表示（99-karo-display.js・src/script/kdisplay.rs）
+            display: g.__karo_display,
             // ==== F: 地図（jfx） ここから ====
             maps,
             // ==== F ここまで ====
             // playerInput の pressed・released に入る名前（InputData の印。Java は届く分だけ）
             inputButtons: Object.freeze([...INPUTS]),
         });
+        delete g.__karo_display;
+        delete g.__karo_display_ev;
     }

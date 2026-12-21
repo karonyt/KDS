@@ -24,6 +24,29 @@ fn kind(id: &str) -> Option<(f32, f32, bool, bool)> {
     })
 }
 
+/// モブに傷つけられたら、そのモブに仕返しする種類（自分からはモブを狙わない）。
+/// ゾンビピグリン: BDS 1.26.70.3 でスノーゴーレムの雪玉（傷 0）が当たると mob.warning を鳴らしてゴーレムへ寄り、殴って倒した
+/// （tools/use-cmp/wallzp/genlure2.py。zombie_pigman.json の hurt_by_target・angry 25 秒）。前の KDS はゴーレムの雪玉に持ち主が無く、
+/// 当たっても怒らずに吹き飛んで離れていった（#1566 ピグリントラップでスノーゴーレム・ボタンの所まで来ない）
+fn revenge_kind(id: &str) -> bool {
+    id == "minecraft:zombie_pigman"
+}
+
+/// 怒っている長さ（zombie_pigman.json の minecraft:angry duration 25 秒）
+const REVENGE_TICKS: u64 = 500;
+
+/// モブ（by）の投げた物・攻撃が当たった（thrown.rs）。仕返しする種類なら、そのモブを狙う
+pub fn revenge(m: &mut Mob, by: u64, out: &mut Outbox) {
+    if by == m.rid || m.dead.is_some() || m.ai.target.is_some() || !revenge_kind(&m.def().id) {
+        return;
+    }
+    if m.ai.x.prey != Some(by) {
+        send_to(out, &m.viewers, &mob_sound(if m.is_baby() { "mob.warning.baby" } else { "mob.warning" }, m.eye(), &m.def().id));
+    }
+    m.ai.x.prey = Some(by);
+    m.ai.x.until = m.age + REVENGE_TICKS;
+}
+
 fn d2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
 }
@@ -44,14 +67,19 @@ fn prey_kind(t: &Mob) -> Option<bool> {
     None
 }
 
-fn is_day(shared: &Shared) -> bool {
+pub(super) fn is_day(shared: &Shared) -> bool {
     let t = shared.time.load(std::sync::atomic::Ordering::Relaxed).rem_euclid(24000);
     !(12542..23460).contains(&t)
 }
 
 pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, difficulty: i32) {
     let now = m.tick;
-    let hunters: Vec<u64> = m.list.values().filter(|x| x.dead.is_none() && x.ai.target.is_none() && kind(&x.def().id).is_some()).map(|x| x.rid).collect();
+    let hunters: Vec<u64> = m
+        .list
+        .values()
+        .filter(|x| x.dead.is_none() && x.ai.target.is_none() && (kind(&x.def().id).is_some() || x.ai.x.prey.is_some() && revenge_kind(&x.def().id)))
+        .map(|x| x.rid)
+        .collect();
     if hunters.is_empty() {
         return;
     }
@@ -59,12 +87,15 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, diff
     for h in hunters {
         let Some(x) = m.list.get(&h) else { continue };
         let (pos, dim, eye) = (x.pos, x.dim, x.eye());
-        let (radius, keep, see_villager, drowned) = kind(&x.def().id).unwrap();
+        let hunt = kind(&x.def().id);
+        // 仕返しだけの種類は探さない。怒りが切れたらやめる
+        let (radius, keep, see_villager, drowned) = hunt.unwrap_or((0.0, 35.0, false, false));
+        let calm = hunt.is_none() && x.age > x.ai.x.until;
         // 1. 今の相手がまだ狙えるか（max_dist まで）
-        let cur = x.ai.x.prey.and_then(|r| m.list.get(&r)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && d2(t.pos, pos) <= keep * keep).map(|t| t.rid);
+        let cur = x.ai.x.prey.filter(|_| !calm).and_then(|r| m.list.get(&r)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && d2(t.pos, pos) <= keep * keep).map(|t| t.rid);
         let mut prey = cur;
         // 2. 探す（10 tick に 1 回。reselect_targets: 狙っていても、もっと近い相手がいれば乗り換える。乗り換えのたびに mob.warning）
-        if (now + h) % 10 == 0 {
+        if hunt.is_some() && (now + h) % 10 == 0 {
             let mut best: Option<(f32, u64, [f32; 3], bool)> = None;
             for t in m.list.values() {
                 if t.dim != dim || t.dead.is_some() || t.rid == h {

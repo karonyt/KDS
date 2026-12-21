@@ -1,6 +1,7 @@
 //! 入るまで（ログイン・リソースパック・読み込み）の守り。入ってからは anticheat/packets.rs が数と大きさを見る。
 //!
-//! - まとめの大きさ: 展開して 4MB まで（ログインはスキンつきで数百 KB〜2MB ほど）。届いたままの大きさも同じ。
+//! - まとめの大きさ: 届いたままで 4MB、展開して 16MB まで（入ってからと同じ）。
+//!   12/18 #1570: スキンの大きい人のログインが展開して 4MB を超え、ロビーにも Earth にも入れなかった（理由が出ず terracotta に見えた）。
 //! - まとめの数: 入るまでに 1 秒 60 個（ため 300）。パックを取る人は 1 つずつ頼むので、ふつうは 1 秒に数十。
 //! - ログインまで（NetworkSettings・Login）は合わせて 16 個まで。
 //! - パックの部分: 同じ部分は 2 回まで、全部で（部分の数 × 2 + 64）回まで。
@@ -9,7 +10,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-pub const PRE_MAX_DECOMPRESSED: usize = 4 << 20;
+pub const PRE_MAX_DECOMPRESSED: usize = crate::proto::batch::MAX_DECOMPRESSED;
+/// 届いたまま（圧縮のまま）の大きさの上限
+pub const PRE_MAX_RAW: usize = 4 << 20;
 const RATE: f32 = 60.0;
 const BURST: f32 = 300.0;
 const LOGIN_BATCHES: u32 = 16;
@@ -40,7 +43,7 @@ impl PreGame {
     pub fn on_batch(&mut self, logging_in: bool, raw_len: usize) -> Option<&'static str> {
         let now = Instant::now();
         self.last = now;
-        if raw_len > PRE_MAX_DECOMPRESSED {
+        if raw_len > PRE_MAX_RAW {
             return Some("入る前のまとめが大きすぎる");
         }
         if logging_in {
@@ -74,8 +77,9 @@ impl PreGame {
     }
 
     /// 入るのを待ちすぎた・黙りすぎた
-    pub fn expired(&self, now: Instant) -> Option<&'static str> {
-        if now.duration_since(self.last) > PRE_IDLE {
+    /// in_packs: パックの段（URL のパックを取っている間はクライアントが黙るので、黙っている時間は見ない）
+    pub fn expired(&self, now: Instant, in_packs: bool) -> Option<&'static str> {
+        if !in_packs && now.duration_since(self.last) > PRE_IDLE {
             Some("入る途中で応答がない")
         } else if now.duration_since(self.born) > PRE_TOTAL {
             Some("入るまでに時間がかかりすぎた")
@@ -96,7 +100,7 @@ mod tests {
         }
         assert!(p.on_batch(true, 100).is_some());
         let mut p = PreGame::default();
-        assert!(p.on_batch(false, PRE_MAX_DECOMPRESSED + 1).is_some());
+        assert!(p.on_batch(false, PRE_MAX_RAW + 1).is_some());
         let mut n = 0;
         while p.on_batch(false, 10).is_none() {
             n += 1;

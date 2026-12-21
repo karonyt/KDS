@@ -467,6 +467,9 @@ for f in sorted(os.listdir(os.path.join(bp, "entities"))):
 # ドロップ表（参照をたどる）
 tables = {}
 todo = [v for m in mobs.values() for k in ("loot", "equipment", "shear", "sheared_loot") if (v := m.get(k))]
+# 湧くときに別の component_group で決まる装備の表（entity の components には出ない）:
+# ドラウンドの投げる型（as_ranged_*）の drowned_ranged_equipment.json（トライデント。mobs/mod.rs の spawn_ex が使う）
+todo.append("loot_tables/entities/drowned_ranged_equipment.json")
 while todo:
     p = todo.pop()
     if p in tables:

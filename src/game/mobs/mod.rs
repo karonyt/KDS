@@ -32,6 +32,7 @@ pub mod trade;
 pub mod effect_fx;
 pub mod dragon;
 pub mod nether_spawn;
+pub mod outpost_spawn;
 pub mod light;
 pub mod armor_stand;
 pub mod villager;
@@ -90,6 +91,9 @@ use arrows::arrow_add;
 
 /// チャンクのエンティティの記録（Bedrock の古い形。LittleEndian NBT が並ぶ）。
 pub const TAG_ENTITY: u8 = 0x32;
+/// 落とし物の identifier（BDS の記録と同じ）
+pub const ITEM_ID: &str = "minecraft:item";
+type ItemMap = HashMap<u64, crate::game::entities::ItemEntity>;
 
 pub fn tables() -> &'static MobTables {
     static T: std::sync::OnceLock<MobTables> = std::sync::OnceLock::new();
@@ -154,6 +158,8 @@ pub struct Ai {
     /// 乗った順（ride.rs の mob_riders。0 = まだ数えていない）と、送ったつながりの型（1 = 1 人目・2 = ほか）
     pub ride_order: u64,
     pub ride_link: u8,
+    /// ファントムの回る・急降下の状態（phantom.rs）
+    pub phantom: Option<Box<phantom::Fly>>,
 }
 
 pub struct Mob {
@@ -226,6 +232,8 @@ pub struct Mob {
     /// 恋の残り tick・次に繁殖できるまでの tick・餌をくれた人
     pub love: i32,
     pub breed_cd: i32,
+    /// 相手が決まってからの tick（60 で子ができる。life.rs）
+    pub mate_t: i32,
     pub love_cause: Option<ConnId>,
     /// 親（子供が付いて行く）
     pub parent: Option<u64>,
@@ -253,6 +261,8 @@ pub struct Mob {
     pub trade: Option<Box<trade::TradeState>>,
     /// リードを持っている人（接続・runtime id）
     pub leash: Option<(ConnId, u64)>,
+    /// リードで引かれている乗り物の、前の tick の位置（動けずに止まっているかを見る。life.rs の pull_vehicle）
+    pub leash_prev: [f32; 3],
     /// エンダードラゴン戦のドラゴン・水晶（動きは dragon.rs。ふつうの tick・手放し・保存から外す）
     pub boss: bool,
     /// エンドクリスタルの光線の先（BlockTarget 47）
@@ -453,11 +463,13 @@ pub struct Mobs {
     pub boom_max_res: Option<f32>,
     /// 押し合い（push.rs）
     pub push: push::Push,
+    /// チャンクの記録から読んだ落とし物（minecraft:item）。mobs::tick が Entities::items へ出す（entities.rs restore_item）
+    found_items: Vec<(i32, Compound)>,
 }
 
 impl Default for Mobs {
     fn default() -> Self {
-        Self { load_more: false, list: Default::default(), arrows: HashMap::new(), shots_read: Default::default(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: Default::default(), unready: Default::default(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), uid_rid: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None, push: Default::default() }
+        Self { load_more: false, list: Default::default(), arrows: HashMap::new(), shots_read: Default::default(), thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: Default::default(), unready: Default::default(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), uid_rid: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None, push: Default::default(), found_items: vec![] }
     }
 }
 
@@ -470,6 +482,9 @@ pub fn dbg() -> bool {
 }
 
 // ---- パケット ----
+
+/// BDS 1.26.70.3 がボートに送る BuoyancyData（121）。そのままの文字列
+const BOAT_BUOYANCY: &str = r#"{"apply_gravity":true,"base_buoyancy":1.0,"big_wave_probability":0.02999999932944775,"big_wave_speed":10.0,"can_auto_step_from_liquid":false,"drag_down_on_buoyancy_removed":0.0,"liquid_blocks":["minecraft:water","minecraft:flowing_water"],"movement_type":"waves"}"#;
 
 impl Mob {
     /// 乗っている人（乗った順: 操る人 → 2 人目 → …）
@@ -622,8 +637,11 @@ impl Mob {
         let villager = self.trade.is_some() || !d.professions.is_empty();
         // FlagsTwo（92）: 新しいモブの印・眠っている村人
         // 行動パックのモブも（暮らしの振る舞いの印: 眠る・祝う・眺める・死んだふりなど。custom_ai/life.rs）
-        let flags2 = if d.special != newmob::Special::None || custom { self.ai.x.hi } else { 0 } | vlife::sleep_flags(self) | bp_parts::flags2(self);
-        let has_flags2 = d.special != newmob::Special::None || villager || custom || bp_parts::has_flags2(self);
+        // ボートは Collidable（121 = FlagsTwo の 57）: 人が上に立てる・すり抜けない。BDS 1.26.70.3 の boat は 92 = 1<<57（12/21 boat-1218 meta-b）。
+        // 無いと実機はすり抜けて、人に押されて横へ動いた（12/21 かろん）
+        let boat = d.vehicle == Some(defs::VehicleKind::Boat);
+        let flags2 = if d.special != newmob::Special::None || custom { self.ai.x.hi } else { 0 } | vlife::sleep_flags(self) | bp_parts::flags2(self) | ((boat as i64) << 57);
+        let has_flags2 = d.special != newmob::Special::None || villager || custom || bp_parts::has_flags2(self) || boat;
         let sleeping = vlife::is_sleeping(self);
         // ウィザー: 出てくる間の残り・3 つの頭の相手（wither.rs）。ガーディアン: レーザーの相手（guardian.rs）
         let wb = wither::meta(self);
@@ -635,7 +653,7 @@ impl Mob {
             + (!custom && self.mark != 0) as u32
             + (self.color2 != 0) as u32
             + (d.id == "minecraft:goat") as u32
-            + (d.id == "minecraft:blaze") as u32
+            + (d.id == "minecraft:blaze" || d.id == "minecraft:ghast") as u32
             + ai::crossbow_mob(d) as u32
             + (self.def().brain == Brain::Enderman) as u32
             + if wb.is_some() { 5 } else { 0 }
@@ -646,8 +664,17 @@ impl Mob {
             + bp_parts::meta_count(self)
             + shulker::meta_count(self)
             + self.ai.jockey_seat.is_some() as u32
-            + 5 * (self.ai.jockey_seat.is_none() && self.ai.ride_seat.is_some()) as u32;
+            + 5 * (self.ai.jockey_seat.is_none() && self.ai.ride_seat.is_some()) as u32
+            + 2 * (d.vehicle == Some(defs::VehicleKind::Boat)) as u32;
         w.varu32(n);
+        if d.vehicle == Some(defs::VehicleKind::Boat) {
+            // 水に浮く（IsBuoyant 119・BuoyancyData 121。BDS 1.26.70.3 の boat と同じ値: 12/21 boat-1218 meta-b）。
+            // 乗っている間はクライアントがボートを動かす。これが無いとクライアントは浮かせず、乗った瞬間に沈み、降りると上がっていた（12/21 かろん）
+            ty(w, 119, 0);
+            w.u8(1);
+            ty(w, 121, 4);
+            w.string(BOAT_BUOYANCY);
+        }
         if d.id == npc::ID {
             // BDS 1.26.70.3: 39 HasNPC（これが無いとクライアントは NPC と思わず、触っても編集画面を出さない）・40・41・100・112（npc.rs）
             let n = self.npc.as_deref().cloned().unwrap_or_default();
@@ -725,7 +752,7 @@ impl Mob {
             ty(w, 82, 0);
             w.u8(self.color2 as u8);
         }
-        if d.id == "minecraft:blaze" {
+        if d.id == "minecraft:blaze" || d.id == "minecraft:ghast" {
             // 溜めている（BDS 1.26.70.3: 撃つ前 4 秒だけ 22 = 1・flags 27 番。12/14 撮った）
             ty(w, 22, 0);
             w.u8((self.ai.x.lo & (1 << 27) != 0) as u8);
@@ -985,6 +1012,11 @@ impl Mobs {
         // 装備の表は湧いたときだけ振る（読み込み・変身は event が None。gear.rs が保存から読む）
         let mut rolled = vec![];
         if let (Some(t), Some(_)) = (&d.equipment, event) {
+            // ドラウンドの投げる型（6.25%。ai.rs の drowned_ranged_rid）は、行動パックの ranged_equipment の表 drowned_ranged_equipment.json
+            // （トライデント 1 本 + 8% で オウムガイの殻）を振る。前は近接の表（釣り竿 3.75%・殻 8%）だけで、トライデントのドラウンドは
+            // 1 体も湧かなかった（12/20 運営「トライデントを持ったドラウンドがスポーンしない」）。ゾンビの変身（event なし）・拾った物は別
+            let ranged_drowned = d.id == "minecraft:drowned" && event.is_some_and(|e| e.ends_with("entity_spawned")) && ai::drowned_ranged_rid(rid);
+            let t = if ranged_drowned { "loot_tables/entities/drowned_ranged_equipment.json" } else { t.as_str() };
             let ctx = defs::LootCtx { killed_by_player: false, looting: 0, on_fire: false, color: 0, difficulty: shared.body.difficulty(), luck: 0 };
             rolled = tables().roll(t, &ctx, &shared.tables, &mut self.rng);
         }
@@ -1090,6 +1122,7 @@ impl Mobs {
             baby_ticks: baby0,
             love: 0,
             breed_cd: 0,
+            mate_t: 0,
             love_cause: None,
             parent: None,
             saddled: false,
@@ -1106,6 +1139,7 @@ impl Mobs {
             variant,
             trade: None,
             leash: None,
+            leash_prev: [0.0; 3],
             boss: false,
             beam: None,
             no_base: false,
@@ -1712,7 +1746,18 @@ impl Mobs {
         }
         ok
     }
-    /// そのチャンクの記録を読み、モブを出す。読めないもの・知らないもの（落ちている物など）はそのまま残す。
+    /// その次元・チャンクのエンティティを動かすか（人から tick-distance の中・/tickingarea の中）。落とし物の年齢と動きに使う。
+    /// ワールドの無い次元（KARO_WORLD=none）は保存できないので、前と同じくいつも動かす。
+    pub fn ticks_chunk(&self, shared: &Shared, dim: i32, c: (i32, i32)) -> bool {
+        shared.world_in(dim).is_none() || self.near_set.contains(&(dim, c.0, c.1)) || shared.ws.in_ticking_area_in(dim, c)
+    }
+
+    /// そのチャンクのエンティティを読み込んであるか（読み込んでいない所の落とし物は記録へ書いて手放す）
+    pub fn chunk_loaded(&self, dim: i32, c: (i32, i32)) -> bool {
+        self.loaded.contains(&(dim, c.0, c.1))
+    }
+
+    /// そのチャンクの記録を読み、モブを出す。落とし物（minecraft:item）は found_items へ（mobs::tick が出す）。読めないもの・知らないものはそのまま残す。
     fn load_chunk(&mut self, shared: &Shared, cx: i32, cz: i32) {
         // BDS のワールドにある絵画・結び目（globals の actorprefix。0x32 が無いチャンクにもある）
         let t0 = std::time::Instant::now();
@@ -1746,6 +1791,14 @@ impl Mobs {
                 crate::game::loot::unpack_compound(shared, &mut c, p);
             }
             let id = c.str("identifier").unwrap_or("").to_string();
+            // 落とし物（entities.rs の item_nbt。BDS の記録の minecraft:item も同じ形）
+            if id == ITEM_ID {
+                self.found_items.push((crate::game::dim::current(), c));
+                if let Some(sk) = from_bds {
+                    self.bds.taken_mob(sk);
+                }
+                continue;
+            }
             // 刺さったトライデント・矢（arrows.rs）
             if arrows::is_saved_id(&id) {
                 if arrows::restore(self, shared, &c).is_some() {
@@ -1812,17 +1865,22 @@ impl Mobs {
     /// `read`: このチャンクの記録をいま読み込んである（記録のモブは self.list に出ている）。
     /// 読み込んでいないチャンクを書くとき（残すモブが歩いて入った・save_all）は、記録にしかいないモブを捨てない。
     /// 12/17 #1561: 読み込んでいないのに「知っている種類」を全部捨てて書き直し、Earth の防具立て 3 体が記録から消えていた。
-    fn store_chunk(&mut self, shared: &Shared, cx: i32, cz: i32, remove: bool, read: bool, out: &mut Outbox) {
-        let Some(w) = shared.world() else { return };
+    ///
+    /// 落とし物（items）も同じ記録に書く（minecraft:item。Minecraft Wiki「Bedrock Edition level format/Entity format」の
+    /// Item entity: Age・Health・Item・OwnerID と共通の identifier・Pos・Motion・UniqueID）。返すのは書いた落とし物の番号
+    /// （remove のとき、呼ぶ側が Entities::items から外して RemoveActor を送る）。
+    fn store_chunk(&mut self, shared: &Shared, cx: i32, cz: i32, remove: bool, read: bool, items: &ItemMap, out: &mut Outbox) -> Vec<u64> {
+        let Some(w) = shared.world() else { return vec![] };
         let d = crate::game::dim::current();
+        let item_ids: Vec<u64> = items.values().filter(|e| e.dim == d && crate::game::entities::item_chunk(e) == (cx, cz)).map(|e| e.rid).collect();
         let ids: Vec<u64> = self.list.values().filter(|m| m.chunk() == (cx, cz) && m.dim == d && !m.boss).map(|m| m.rid).collect();
         // 刺さったトライデント・拾える矢（arrows.rs。12/13 まで保存していなかった）
         let shots: Vec<u64> = self.arrows.values().filter(|a| a.dim == d && arrows::arrow_chunk(a) == (cx, cz) && arrows::savable(a)).map(|a| a.rid).collect();
         let old = w.raw_record(cx, cz, TAG_ENTITY, &shared.blocks, shared.fallback_block);
         // モブがいなくて記録も無いチャンクは書かない（12/11: 何もいないチャンクにも空の記録を書いていて、
         // 8 人が一度に離れると 648 チャンクぶんで 2.8 秒止まった）
-        if ids.is_empty() && shots.is_empty() && old.as_ref().is_none_or(|r| r.is_empty()) {
-            return;
+        if ids.is_empty() && shots.is_empty() && item_ids.is_empty() && old.as_ref().is_none_or(|r| r.is_empty()) {
+            return vec![];
         }
         // 記録の矢・トライデントは、読み戻してあれば今のもので置き換える（読んでいないチャンクの分はそのまま）
         let shots_read = self.shots_read.contains(&(d, cx, cz));
@@ -1835,6 +1893,10 @@ impl Mobs {
                 let id = c.str("identifier").unwrap_or("");
                 if shots_read && arrows::is_saved_id(id) {
                     return false;
+                }
+                // 落とし物: 読み込んであれば記録の分は手元に出ている（今のもので書き直す）。読んでいなければ、手元に同じ番号が無いものは残す
+                if id == ITEM_ID {
+                    return !read && !c.int("UniqueID").is_some_and(|u| u > 0 && items.get(&(u as u64)).is_some_and(|e| e.dim == d));
                 }
                 if tables().find(id).is_none() {
                     return true;
@@ -1851,6 +1913,9 @@ impl Mobs {
             let tags = shared.ws.entity_tags.lock().unwrap().get(&rid).cloned().unwrap_or_default();
             keep.push(arrows::save_nbt(&self.arrows[&rid], shared, &tags));
         }
+        for &rid in &item_ids {
+            keep.push(crate::game::entities::item_nbt(&items[&rid], shared));
+        }
         let knots = self.knot_key_map();
         for &rid in &ids {
             let m = &self.list[&rid];
@@ -1864,7 +1929,15 @@ impl Mobs {
         for c in &keep {
             nbt::write_root(&mut wr, Enc::LittleEndian, "", &Value::Compound(c.clone()));
         }
-        w.set_raw_record(cx, cz, TAG_ENTITY, Some(wr.into_inner()), &shared.blocks, shared.fallback_block);
+        // 書けなかった（チャンクが読めない・地形がまだ無い BDS の記録だけのチャンク）ときは手放さない。
+        // 前は書けたかを見ずに手放していて、書けなかったチャンクのモブ・落とし物は記録にもメモリにも残らず消えた（#1388）。
+        // 手元に持ったままなら、次の秒の stray の手放しでもう一度書く
+        if !w.set_raw_record(cx, cz, TAG_ENTITY, Some(wr.into_inner()), &shared.blocks, shared.fallback_block) {
+            if remove && store_fail_first(d, cx, cz) {
+                eprintln!("モブ: チャンク {cx},{cz}（次元 {d}）の記録を書けないので、モブ {} 体・落とし物 {} 個を手放さずに持つ", ids.len(), item_ids.len());
+            }
+            return vec![];
+        }
         if remove {
             for rid in ids {
                 self.remove(shared, rid, out);
@@ -1877,6 +1950,7 @@ impl Mobs {
             }
             self.shots_read.remove(&(d, cx, cz));
         }
+        item_ids
     }
 
     /// 全部を記録へ書く（止めるとき・ときどき）。
@@ -1885,7 +1959,8 @@ impl Mobs {
         self.list.values().filter_map(|m| match m.hang.as_deref() { Some(hanging::Hang::Knot { key }) => Some((m.rid, *key)), _ => None }).collect()
     }
 
-    pub fn save_all(&mut self, shared: &Shared) {
+    /// 落とし物（items）も、いる所のチャンクの記録へ書く（止める・入れ替え・1 分ごと）。
+    pub fn save_all(&mut self, shared: &Shared, items: &ItemMap) {
         let mut out = Outbox::new();
         let chunks: HashSet<(i32, i32, i32)> = self
             .loaded
@@ -1893,11 +1968,12 @@ impl Mobs {
             .copied()
             .chain(self.list.values().map(|m| (m.dim, m.chunk().0, m.chunk().1)))
             .chain(self.arrows.values().filter(|a| arrows::savable(a)).map(|a| (a.dim, arrows::arrow_chunk(a).0, arrows::arrow_chunk(a).1)))
+            .chain(items.values().map(|e| (e.dim, crate::game::entities::item_chunk(e).0, crate::game::entities::item_chunk(e).1)))
             .collect();
         for (d, cx, cz) in chunks {
             let _dim = crate::game::dim::enter(d);
             let read = self.loaded.contains(&(d, cx, cz));
-            self.store_chunk(shared, cx, cz, false, read, &mut out);
+            self.store_chunk(shared, cx, cz, false, read, items, &mut out);
         }
         self.bds.write_taken(shared);
     }
@@ -2531,6 +2607,9 @@ pub fn interact_text(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, s
         "minecraft:npc" => sessions.get(&id).map(npc::interact_text).unwrap_or("action.interact.talk").into(),
         "minecraft:villager" | "minecraft:villager_v2" | "minecraft:wandering_trader" => "action.interact.trade".into(),
         "minecraft:armor_stand" => "action.interact.armorstand.equip".into(),
+        // チェスト付き・ホッパー付きトロッコは箱を開く（BDS 1.26.70.3 に Interact 4 で名指しすると action.interact.opencontainer。
+        // チェスト付きボートは action.interact.ride.boat で、下の乗り物と同じ。12/18 gt-join の !hover で撮った）
+        "minecraft:chest_minecart" | "minecraft:hopper_minecart" => "action.interact.opencontainer".into(),
         _ if d.vehicle.is_some() && m.rider.is_none() => {
             if d.id.contains("minecart") { "action.interact.ride.minecart".into() } else { "action.interact.ride.boat".into() }
         }
@@ -2538,6 +2617,54 @@ pub fn interact_text(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, s
         _ if held => "action.interact.use".into(),
         _ => String::new(),
     }
+}
+
+/// 視線の先のエンティティ（触るボタンの文字を決める相手）。0 = 無し。
+/// 統合版 1.26.70 以降の本物のクライアントは、Interact 4（InteractUpdate）の相手をいつも 0 で送ってくる（12/18 Earth の
+/// 触る記録: 11 人・数百件がすべて 0）。BDS 1.26.70.3 は名指しの相手に文字を返し、0 には空を返すだけなので（gt-join の
+/// !hover で確かめた）、KDS では誰にも文字が付かず、クライアントは独自エンティティ（行動パックの minecraft:interact）に
+/// 触る（ItemUseOnEntity の Interact）を送らなかった（#1576/#1578 ダンジョンの帰還ゲート mc:gate_exit）。
+/// そこで目の位置から向き（Session::pick_angles）へ線を引き、当たる箱（体の箱と custom_hit_test。anticheat/combat.rs の
+/// target_box）のいちばん近いものを選ぶ。届く距離は 6（クリエイティブの届く距離。実際に触れるかはクライアントが自分で決める）。
+/// 乗っている物（箱の中に目がある）は選ばない。
+/// 目が箱の中にある相手（ray_aabb が 0 を返す）も選ぶ。前は 0 を外していて、帰還ゲート mc:gate_exit（custom_hit_test 2×2・高さ 2）の
+/// 中に立つと（目の高さ 1.62 が箱に入る）ボタンの文字が付かず、触れなかった（12/19 #1591 ダンジョン3 入口 124931.5,-47,177155.5 の
+/// ゲートの 0.3〜0.8 ブロック内で 3 回入り直して出られなかった。クライアントは箱の中からでも相手を選んでいて、画面に「叩く」が出ていた）。
+/// 箱の中の相手が複数あるときは、中心がいちばん近いものにする
+pub fn pick_entity(ents: &Entities, sessions: &HashMap<ConnId, Session>, id: ConnId) -> u64 {
+    const REACH: f32 = 6.0;
+    let Some(s) = sessions.get(&id) else { return 0 };
+    if s.dead || s.game_mode == 6 {
+        return 0;
+    }
+    let eye = s.position;
+    let (pitch, yaw) = s.pick_angles();
+    let dir = crate::game::anticheat::look_dir(yaw, pitch);
+    let mut best = (0u64, REACH);
+    let mut inside = (0u64, f32::MAX);
+    for (&rid, m) in ents.mobs.list.iter() {
+        if m.dim != s.dim || m.dead.is_some() {
+            continue;
+        }
+        let (dx, dz) = (m.pos[0] - eye[0], m.pos[2] - eye[2]);
+        // 箱の大きなもの（Earth のゲートは高さ 36・幅 10 ほど）も入るよう、横 24 以内を見る
+        if dx * dx + dz * dz > 24.0 * 24.0 || m.people().any(|x| x.0 == id) {
+            continue;
+        }
+        let Some((min, max, _)) = crate::game::anticheat::combat::target_box(sessions, ents, rid) else { continue };
+        if let Some(t) = crate::game::anticheat::ray_aabb(eye, dir, min, max) {
+            if t <= 0.0 {
+                let c = [(min[0] + max[0]) / 2.0 - eye[0], (min[1] + max[1]) / 2.0 - eye[1], (min[2] + max[2]) / 2.0 - eye[2]];
+                let d2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+                if d2 < inside.1 {
+                    inside = (rid, d2);
+                }
+            } else if t < best.1 {
+                best = (rid, t);
+            }
+        }
+    }
+    if inside.0 != 0 { inside.0 } else { best.0 }
 }
 
 /// プレイヤーがモブに触る（life.rs: 毛刈り・乳しぼり・染める・名札・リード・鞍・餌 → trade.rs: 村人と取引 → ride.rs: 乗る）。
@@ -2731,7 +2858,7 @@ pub fn traded(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
         if let Some(s) = sessions.get(&id) {
             vlife::on_trade(m, s, done.iter().map(|d| d.1 as i32).sum());
         }
-        send_to(out, &m.viewers, &pk::actor_event(villager, 23, 0)); // VillagerHappy
+        // 取引のたびの ActorEvent 23（VillagerHappy）は送らない: BDS 1.26.70.3 は取引で送らなかった（実測: 農民と 2〜3 回取引して 0 回）
     }
     let pos = m.center();
     let name = m.name.clone().unwrap_or_else(|| custom_trade(m.def()).map(|t| t.name.clone()).or_else(|| m.def().professions.iter().find(|p| p.variant == m.variant).map(|p| p.name.clone())).unwrap_or_default());
@@ -2836,6 +2963,20 @@ pub fn creative_break(m: &mut Mob) {
         m.health = 0.0;
         m.no_drop = true;
     }
+}
+
+/// ブロックと当たる体の幅・高さ（collision_box × minecraft:scale）。
+/// BDS 1.26.70.3 で測った（12/20 #1545。tools なし: /srv/bulk/work/wedge-1545）: 幅 1.331・scale 1.21 の独自モブ（アドオンの墓守）を
+/// ブロックに 0.305 掛かる所へ出すと、ちょうど半幅 0.805（= 1.331 × 1.21 ÷ 2）の位置まで押し出された。
+/// 前は幅を 1.0 で切り（1a73640d から）、scale も掛けていなかったので、幅 1.6 の墓守が幅 1 の隙間（祭壇のロードストーンと横の石の間）に
+/// 入り込み、体の半分が両側のブロックに埋まったまま殴ってきた。
+/// 乗り物（ボート・トロッコ）は今までどおり（人が動かす・レールに乗る物で、幅 1 の水路・線路を通す）
+pub(crate) fn body_box(d: &defs::MobDef) -> (f32, f32) {
+    if d.vehicle.is_some() {
+        return (d.width.min(1.0), d.height);
+    }
+    let s = if d.scale > 0.0 { d.scale } else { 1.0 };
+    (d.width * s, d.height * s)
 }
 
 /// サーバーが位置を変えた（ピストンで押された）: 見ている人へ MoveActorAbsolute（BDS も差分でなくこれ）
@@ -3082,7 +3223,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             }
             m.loaded.remove(&(d, x, z));
             let _dim = crate::game::dim::enter(d);
-            m.store_chunk(shared, x, z, true, true, out);
+            let gone = m.store_chunk(shared, x, z, true, true, &ents.items, out);
+            ents.forget_items(sessions, out, &gone);
             // karo の chunkUnload（script/kevents_dmg.rs）
             crate::script::kevents_dmg::chunk(false, d, x, z);
         }
@@ -3108,11 +3250,33 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             }
             let _dim = crate::game::dim::enter(x.dim);
             if x.persistent {
-                m.store_chunk(shared, c.0, c.1, true, false, out);
+                let gone = m.store_chunk(shared, c.0, c.1, true, false, &ents.items, out);
+                ents.forget_items(sessions, out, &gone);
             } else {
                 m.remove(shared, rid, out);
             }
         }
+        // 読み込んでいないチャンクにある落とし物（読み込んである所から飛んで出た・入れ替えで引き継いだ・コマンドで遠くに出した）は、
+        // モブの残すものと同じく、見える距離の外なら記録へ書いて手放す（BDS と同じく、読み込まれていない所では年齢が進まず、次に読み込んだとき戻る）
+        let mut stray_items: Vec<(i32, (i32, i32))> = ents
+            .items
+            .values()
+            .filter(|e| shared.world_in(e.dim).is_some())
+            .map(|e| (e.dim, crate::game::entities::item_chunk(e)))
+            .filter(|&(d, c)| !m.loaded.contains(&(d, c.0, c.1)) && !near(d, c, keep_dist))
+            .collect();
+        stray_items.sort_unstable();
+        stray_items.dedup();
+        for (d, c) in stray_items {
+            let _dim = crate::game::dim::enter(d);
+            let gone = m.store_chunk(shared, c.0, c.1, true, false, &ents.items, out);
+            ents.forget_items(sessions, out, &gone);
+        }
+    }
+    // 記録から読んだ落とし物を出す（同じ番号がもう出ていれば出さない。入れ替えで引き継いだ物と二重にしない）
+    for (d, c) in std::mem::take(&mut m.found_items) {
+        let _dim = crate::game::dim::enter(d);
+        ents.restore_item(shared, sessions, out, &c);
     }
     if t_load.elapsed().as_millis() >= 25 {
         let us = |i: usize| LOAD_US[i].swap(0, std::sync::atomic::Ordering::Relaxed) / 1000;
@@ -3131,7 +3295,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     // 1 分ごとに記録へ書く（プレイヤーの保存と同じ区切り。止めたときも main から save_all）。
     // 12/8: 5 分では、落ちたときに飼い慣らし・取引・名づけが最大 5 分ぶん戻っていた
     if now % 1200 == 0 {
-        m.save_all(shared);
+        m.save_all(shared, &ents.items);
     }
     // ピースフルでは敵は消える
     if difficulty == 0 {
@@ -3144,7 +3308,13 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     let mut ph: Vec<(&str, u128)> = vec![("前", started.elapsed().as_micros())];
     // 動かす
     let mut actions: Vec<Action> = vec![];
-    let ids: Vec<u64> = m.list.keys().copied().collect();
+    let mut ids: Vec<u64> = m.list.keys().copied().collect();
+    // 道を探す数（path_budget）は 1 tick に 4 体まで。m.list は毎 tick 同じ順に回るので、前は後ろの順のモブに番が回らず、
+    // 道を待ったまま立ち止まり続けた（#1545 資源1 の村人 52 体がほとんど動かない）。始める所を毎 tick ずらして、全部のモブに順に番を回す
+    if !ids.is_empty() {
+        let k = (m.tick as usize) % ids.len();
+        ids.rotate_left(k);
+    }
     let mut active = 0;
     let mut path_budget = 4usize;
     let mut gone = vec![];
@@ -3215,7 +3385,11 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             && !mob.rail
             && !mob.meta_dirty
             && !armor_stand::shaking(mob)
-            && mob.health > 0.0;
+            && mob.health > 0.0
+            // 水の中のモブは間引かない（流れに押されて動くので、間引くと 2 倍・4 倍遅く流れる。BDS 1.26.70.3 は人から 30 離れた
+            // 水路のゾンビピグリンも 1 tick に 0.07 ずつ流れた。12/18 #1566 資源1 の水流に乗らない・ボタンまで来ない。
+            // tools/use-cmp/wallzp/genzp.py。前の KDS は 1 tick おきで 0.035 だった）
+            && !physics::in_water(terrain, shared, mob.pos, mob.def().height);
         if calm {
             let nearest = mob.near2;
             let every = if nearest > 48.0 * 48.0 { 4 } else if nearest > 24.0 * 24.0 { 2 } else { 1 };
@@ -3269,6 +3443,11 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         }
         // 体の動き
         let water = physics::in_water(terrain, shared, mob.pos, d.height);
+        // ドラウンドの泳ぐ姿（SWIMMING 印 57）。前は印を一度も立てず、泳ぐ速さは出ても立ったまま動いて「泳がない」ように見えた（12/20 運営）
+        if d.id == "minecraft:drowned" {
+            let dy = mob.ai.goal.map(|(g, _)| g[1] - mob.pos[1]).unwrap_or(0.0);
+            newmob::set_flag(mob, 57, ai::drowned_swims(water, mob.ai.goal.is_some(), mob.on_ground, dy));
+        }
         if water != mob.head_wet && ambient::water_variant(d) {
             mob.head_wet = water;
             mob.meta_dirty = true;
@@ -3312,21 +3491,50 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             if off > 0.0 {
                 hull::unbury(mob, terrain, shared, off);
             }
+            // 流れる水に押される（ゾンビピグリンなどが水流で流されない。12/16 運営）。落ちている物・経験値と同じ向き・強さ（fluid_push.rs。
+            // BDS の水路で測った 1 tick 0.014）。魚・イカ・イルカは自分で泳ぐ。ボートは hull.rs。
+            // 押すのは動く前（Java の baseTick の流れの押し → travel の move → 水の抵抗 0.8 の順）。前は動いたあとに足していて、
+            // 1 tick に 0.056 しか流れなかった（BDS 1.26.70.3: 1 段の水路のゾンビピグリンは 1 tick に 0.067〜0.07。12/18 #1566）
+            // 押すのは体の箱が水に触れていれば（Java の updateFluidHeightAndDoFluidPushing も箱の重なり）。前は体の真ん中の列（in_water）
+            // だけ見ていて、水源の隣のボタン（水なし）のマスに真ん中が乗ったゾンビピグリンが、半分水に浸かっていても流れず止まっていた
+            // （12/18 #1566 資源2 2503.7,67,-3227.5。BDS 1.26.70.3 では 8 秒で全部が泡の柱へ流れた）
+            let touch = water || {
+                let hw = d.width.min(1.0) / 2.0 - 0.001;
+                let ys = [mob.pos[1] + 0.001, mob.pos[1] + d.height * 0.5];
+                [(-hw, -hw), (-hw, hw), (hw, -hw), (hw, hw)].iter().any(|&(dx, dz)| {
+                    ys.iter().any(|&y| matches!(shared.body.kinds.get(&terrain.fluid(shared, [(mob.pos[0] + dx).floor() as i32, y.floor() as i32, (mob.pos[2] + dz).floor() as i32])), Some(crate::game::survival::Kind::Water(_))))
+                })
+            };
+            if touch && !(d.vehicle == Some(defs::VehicleKind::Boat) && hull::water_top(terrain, shared, mob.pos).is_some()) && !ai::is_swimmer(d) {
+                // 2 層目の水（泡の柱・水を含んだブロック）も流れに入れる（Terrain::fluid。12/18 #1566）
+                let mut get = |p: [i32; 3]| terrain.fluid(shared, p);
+                let (depth, f) = crate::game::fluid_push::push(shared, &mut get, mob.pos, d.width / 2.0, mob.pos[1], d.height);
+                if depth > 0.0 && f != [0.0; 3] {
+                    crate::game::fluid_push::add_push(&mut mob.vel, f, crate::game::fluid_push::ITEM_PUSH);
+                }
+            }
             physics::CUR.with(|c| c.set((mob.dim, rid)));
             // クモの巣・粉雪・スイートベリーの中では遅くなる（Java の makeStuckInBlock: 巣 0.25/0.05・粉雪 0.9/1.5・ベリー 0.8/0.75。
             // 動いたあと速さは 0）。行動パックの block_movement_slowdown_immunity のブロックでは遅くならない（bp_parts.rs）
-            let stuck = bp_parts::stuck(terrain, shared, mob.pos, d.width.min(1.0), d.height, d);
+            let (bw, bh) = body_box(d);
+            // 体がブロックに少し埋まっていたら、1 軸だけ押し出す（BDS と同じ。physics::unstick）。乗り物・当たり判定なしは除く
+            if d.collide && off == 0.0 && d.vehicle.is_none() {
+                if let Some(p) = physics::unstick(terrain, shared, mob.pos, bw, bh) {
+                    mob.pos = p;
+                }
+            }
+            let stuck = bp_parts::stuck(terrain, shared, mob.pos, bw, bh, d);
             let mv = match stuck {
                 Some(k) => [mob.vel[0] * k[0], mob.vel[1] * k[1], mob.vel[2] * k[0]],
                 None => mob.vel,
             };
             physics::STEP.with(|c| c.set(bp_parts::step_height(mob)));
             let r = if d.collide && off > 0.0 {
-                let mut r = physics::move_box(terrain, shared, [mob.pos[0], mob.pos[1] - off, mob.pos[2]], d.width.min(1.0), d.height, mv, &mut buf, mob.on_ground);
+                let mut r = physics::move_box(terrain, shared, [mob.pos[0], mob.pos[1] - off, mob.pos[2]], bw, bh, mv, &mut buf, mob.on_ground);
                 r.pos[1] += off;
                 r
             } else if d.collide {
-                physics::move_box(terrain, shared, mob.pos, d.width.min(1.0), d.height, mv, &mut buf, mob.on_ground)
+                physics::move_box(terrain, shared, mob.pos, bw, bh, mv, &mut buf, mob.on_ground)
             } else {
                 // 当たり判定なし（独自モブの physics.has_collision=false）: そのまま動く
                 physics::Moved { pos: [mob.pos[0] + mv[0], mob.pos[1] + mv[1], mob.pos[2] + mv[2]], on_ground: false, hit_wall: false }
@@ -3342,8 +3550,15 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             if r.hit_wall && mob.on_ground && mob.ai.goal.is_some() && mob.ai.path.is_empty() && mob.ai.jump_cd == 0 && d.brain != Brain::Spider && (mob.ai.target.is_some() || mob.ai.x.prey.is_some()) {
                 mob.vel[1] = 0.42;
                 mob.ai.jump_cd = 10;
-            } else if r.hit_wall && water && mob.ai.goal.is_some() {
-                mob.vel[1] = 0.3; // 水の中で岸にぶつかったら上がる（Java の LivingEntity.travel）
+            } else if r.hit_wall && water && mob.ai.goal.is_some() && {
+                // 水の中で岸にぶつかったら上がる（Java の LivingEntity.travel）。上がれるのは、0.6 上へずらした体が
+                // ぶつからない（岸を越えられる）時だけ（Java の isFree）。前は高い壁でも毎回 0.3 跳び、ガラスで囲った水流の中で
+                // ゾンビピグリンが跳ね続けて浮いていた（12/17 #1566 seam93・ika）
+                let mut get = |p: [i32; 3]| terrain.block(shared, p);
+                let to = [r.pos[0] + mob.vel[0], r.pos[1] + mob.vel[1].max(0.0) + 0.6, r.pos[2] + mob.vel[2]];
+                !crate::game::fluid_push::box_hits(shared, &mut get, to, bw / 2.0, to[1], bh)
+            } {
+                mob.vel[1] = 0.3;
             } else if r.hit_wall && d.brain == Brain::Spider && mob.ai.goal.is_some() {
                 mob.vel[1] = 0.2 / 0.98 + 0.08; // クモは壁を登る（このあと重力を引いて 1 tick に 0.2。BDS で測って 4 m/s）
             }
@@ -3355,6 +3570,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                     mob.vel[1] = mob.vel[1].max(-0.15 / 0.98 + 0.08);
                 }
                 mob.fall = 0.0;
+            }
+            // ファントム: 横の壁にぶつかったら急降下をやめて向きを変える（phantom.rs の glide）
+            if let Some(f) = mob.ai.phantom.as_mut() {
+                f.wall = r.hit_wall;
             }
             let landed = r.on_ground && !mob.on_ground;
             mob.pos = r.pos;
@@ -3413,15 +3632,6 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             // 重力・抵抗
             // ボートは水面に浮く（hull.rs。体の箱の真ん中で水を見る前の式だと、位置が水面より 0.6 下で止まっていた）
             let boat_top = if d.vehicle == Some(defs::VehicleKind::Boat) { hull::water_top(terrain, shared, mob.pos) } else { None };
-            // 流れる水に押される（ゾンビピグリンなどが水流で流されない。12/16 運営）。落ちている物・経験値と同じ向き・強さ（fluid_push.rs。
-            // BDS の水路で測った 1 tick 0.014）。魚・イカ・イルカは自分で泳ぐ。ボートは hull.rs
-            if water && boat_top.is_none() && !ai::is_swimmer(d) {
-                let mut get = |p: [i32; 3]| terrain.block(shared, p);
-                let (depth, f) = crate::game::fluid_push::push(shared, &mut get, mob.pos, d.width / 2.0, mob.pos[1], d.height);
-                if depth > 0.0 && f != [0.0; 3] {
-                    crate::game::fluid_push::add_push(&mut mob.vel, f, crate::game::fluid_push::ITEM_PUSH);
-                }
-            }
             if let Some(top) = boat_top {
                 hull::float(mob, top);
             } else if water && ai::is_swimmer(d) {
@@ -3451,6 +3661,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 // ドラウンドは水の中を相手へ 3 次元で泳ぐ（前は歩く力の 0.02 だけで、海面をじりじり進むだけだった。12/16 資源4）
                 if d.families.iter().any(|f| f == "drowned") && mob.ai.goal.is_some() {
                     ai::swim_move(mob, 0.09);
+                }
+                // 泡の柱（ソウルサンド・マグマ）に押される。前は押す処理が無く、泡の柱は表の丸ごとの箱で壁だった（12/18 #1566）
+                if d.collide {
+                    physics::bubble_push(terrain, shared, mob.pos, d.width.min(1.0), d.height, &mut mob.vel);
                 }
             } else if !d.gravity {
                 // 重力なし（飛ぶ独自モブ）: 空気の抵抗だけ
@@ -3793,6 +4007,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             natural_spawn(&mut m, shared, &g, &by_dim[0], &mut rng, difficulty, sky, tick_dist);
             // 海底神殿のガーディアン（nether_spawn.rs の monument_spawn）
             nether_spawn::monument_spawn(&mut m, shared, &g, &by_dim[0], &mut rng, difficulty, tick_dist);
+            // 前哨基地の略奪者（outpost_spawn.rs。表 outpost-spots.txt のある鯖だけ）
+            outpost_spawn::spawn(&mut m, shared, &g, &by_dim[0], &mut rng, difficulty, tick_dist);
         }
         let g = group(1);
         if !g.is_empty() {
@@ -3864,7 +4080,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     // 矢・トライデント（あとから来た人・入り直した人・読み戻したもの）
     arrows::show_arrows(&mut m, &players, sessions, now, out);
     ph.push(("見せる", started.elapsed().as_micros()));
-    if started.elapsed().as_millis() >= 30 {
+    // KARO_MOB_HEAVY_MS: 重い tick と見なす ms（既定 30。試験で内訳を見るとき下げる）
+    static HEAVY_MS: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    if started.elapsed().as_millis() >= *HEAVY_MS.get_or_init(|| std::env::var("KARO_MOB_HEAVY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(30)) {
         let mut prev = 0;
         let parts: Vec<String> = ph.iter().map(|(n, t)| { let d = t - prev; prev = *t; format!("{n} {:.1}", d as f32 / 1000.0) }).collect();
         let cpu = (crate::game::perf::thread_cpu_us() - cpu0) as f32 / 1000.0;
@@ -3997,6 +4215,8 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                     raid::evoker_cast(m, shared, sessions, mob, to, out, rng);
                     return;
                 }
+                // ドラウンド（投げる型）は手のトライデントを投げる（下の矢と同じ道。持っているのは出たときの 1 本で、投げても減らない）
+                _ if d.id == "minecraft:drowned" => {}
                 // フロストバイト（投げる型）は氷の玉
                 _ if d.id == "minecraft:frostbite" => {
                     thrown::mob_throw(m, shared, sessions, mob, to, thrown::Kind::IceBall, "ice_ball.throw", out);
@@ -4049,7 +4269,18 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 start
             };
             let homing = if fireball == 4 { mb.ai.target } else { None };
-            let ex = arrows::ArrowEx { fireball, homing, tip: if fireball == 0 { arrows::mob_tip(&d.id) } else { 0 }, ..Default::default() };
+            // ドラウンドのトライデント: 投げたあとは持ち主に戻らず（忠誠なし）、誰も拾えず、1 分（1200 tick）で消える
+            // （wiki Drowned: thrown tridents cannot be picked up。Java の ThrownTrident も pickup DISALLOWED で 1200 tick）
+            let trident = (d.id == "minecraft:drowned")
+                .then(|| mb.equipment.clone().filter(|e| shared.tables.name(e.id) == "minecraft:trident"))
+                .flatten()
+                .map(|mut item| {
+                    item.count = 1;
+                    let e = |k: i32| crate::game::enchant::level(&item, k);
+                    arrows::Trident { loyalty: 0, channeling: e(32) > 0, impaling: e(29), slot: 0, item: item.clone() }
+                });
+            let mob_thrown = trident.is_some();
+            let ex = arrows::ArrowEx { fireball, homing, trident, mob_thrown, tip: if fireball == 0 && !mob_thrown { arrows::mob_tip(&d.id) } else { 0 }, ..Default::default() };
             let a = Arrow { rid, pos: start, vel: v, owner: mob, owner_name: d.id.trim_start_matches("minecraft:").to_string(), age: 0, stuck: false, viewers: mb.viewers.clone(), shooter: None, ex, dim: mb.dim };
             let p = arrow_add(&a);
             send_to(out, &a.viewers, &p);
@@ -4059,6 +4290,7 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 2 => "shoot",
                 4 => "shulker.shoot",
                 5 => "spit",
+                _ if mob_thrown => "item.trident.throw",
                 _ => "bow",
             };
             send_to(out, &mb.viewers, &mob_sound(sound, from, &d.id));
@@ -4307,8 +4539,10 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
         let fx = pk::level_event(2025, c, power.round() as i32);
         let blk = explosion_particles(c, power, &broken, rng);
         let snd = mob_sound("explode", c, "");
+        // 爆発のあるチャンクを持っている人だけへ（12/21。前は同じ次元の全員へ送っていて、TNT・クリーパーの装置の分を全員が受け取っていた）
+        let (cx, cz) = (floor_i(c[0]) >> 4, floor_i(c[2]) >> 4);
         for (&id, s) in sessions.iter() {
-            if s.state == State::InGame && s.dim == dim {
+            if s.state == State::InGame && s.wants_chunk_in(dim, cx, cz) {
                 out.push(id, fx.clone());
                 out.push(id, blk.clone());
                 out.push(id, snd.clone());
@@ -4840,6 +5074,12 @@ fn scopeguard_us(t: std::time::Instant) -> UsGuard {
 /// 読み込みの内訳（マイクロ秒の合計。重かったときに記録へ出して 0 に戻す）: BDS の絵画など・宝の表・チャンクがあるかの調べ
 static LOAD_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// 書けなかったチャンクを 1 回だけ知らせる（stray が毎秒書き直すので）
+fn store_fail_first(d: i32, cx: i32, cz: i32) -> bool {
+    static SEEN: std::sync::Mutex<Option<HashSet<(i32, i32, i32)>>> = std::sync::Mutex::new(None);
+    SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((d, cx, cz))
+}
+
 fn chunk_ready(shared: &Shared, cx: i32, cz: i32) -> bool {
     let Some(w) = shared.world() else { return true };
     let t = std::time::Instant::now();
@@ -4888,3 +5128,14 @@ mod generic_baby_tests {
     }
 }
 
+
+#[cfg(test)]
+mod store_fail_tests {
+    /// #1388: 書けなかったチャンクは 1 回だけ知らせる（毎秒の書き直しで同じ行を出さない）
+    #[test]
+    fn store_fail_reports_once_per_chunk() {
+        assert!(super::store_fail_first(0, 8488, 8217));
+        assert!(!super::store_fail_first(0, 8488, 8217));
+        assert!(super::store_fail_first(1, 8488, 8217));
+    }
+}

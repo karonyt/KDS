@@ -846,8 +846,16 @@ func main() {
 		go fishTest(conn, gd, name, cmd, hold, useAir, itemID)
 	}
 	// karo だけの釣りイベント（fishev.go。script-pack/KaroScriptFish を入れたワールドで）
+	// karo.display（kdisp.go。script-pack/KaroScriptDisp を入れたワールドで）
+	if mode == "kdisp" {
+		go kdispTest(conn, gd, name, cmd)
+	}
 	if mode == "fishev" {
 		go fishEvTest(conn, gd, name, cmd, hold, useAir, itemID)
+	}
+	// karo.beforeEvents/afterEvents.blockDrops（kevdrops.go。script-pack/KaroScriptDrops を入れたワールドで）
+	if mode == "kevdrops" {
+		go kevDropsTest(conn, gd, name, cmd, hold)
 	}
 	if mode == "hangprobe" {
 		go hangProbe(conn, gd, name)

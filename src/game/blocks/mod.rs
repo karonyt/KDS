@@ -10,6 +10,7 @@ pub mod crafter;
 pub mod dispense;
 pub mod entity;
 pub mod hopper;
+pub mod ice;
 pub mod jukebox;
 pub mod speleothem;
 pub mod lectern;
@@ -131,9 +132,14 @@ pub fn sound_at(name: &str, at: [f32; 3], data: i32) -> Vec<u8> {
 }
 
 pub fn block_actor_data(p: [i32; 3], be: &Compound) -> Vec<u8> {
+    let mut v = Value::Compound(be.clone());
+    // block_placer だけの物（作物など）の Block を外す（前に保存した物も。#1598。items.rs）
+    crate::game::items::strip_placer_block(&mut v);
+    // 入っている品の動的プロパティは送らない（items.rs strip_dp_for_client）
+    let v = crate::game::items::strip_dp_for_client(&v);
     packet(56, |w| {
         w.block_pos(p);
-        nbt::write_root(w, Enc::Network, "", &Value::Compound(be.clone()));
+        nbt::write_root(w, Enc::Network, "", &v);
     })
 }
 
@@ -642,7 +648,9 @@ fn use_on<'s>(
         return;
     }
     let me = &sessions[&id];
-    if !crate::game::players::may_edit(me, shared, other) && !crate::game::players::may_edit(me, shared, pos) {
+    // アドベンチャーモード: 手の物の CanPlaceOn にクリックしたブロックがあれば置ける（players::adventure_may_place）
+    let edit = |q: [i32; 3]| crate::game::players::may_edit(me, shared, q) || crate::game::players::adventure_may_place(me, shared, q, clicked, &h);
+    if !edit(other) && !edit(pos) {
         revert(c, out, id, &[pos, other]);
         resend_slot(sessions, shared, out, id, slot);
         return;
@@ -651,7 +659,7 @@ fn use_on<'s>(
     let plan = place::plan(c, &u, block, h.meta, h.nbt.as_ref());
     let ok = plan.as_ref().is_some_and(|pl| {
         !me.ability_denied(crate::proto::packets::ability::BUILD)
-            && pl.sets.iter().all(|(p, rid)| crate::game::players::may_edit(me, shared, *p) && (pl.ignore_bbox || !crate::game::players::player_inside_at(sessions, *p, *rid, shared, Some((id, at)))))
+            && pl.sets.iter().all(|(p, rid)| edit(*p) && (pl.ignore_bbox || !crate::game::players::player_inside_at(sessions, *p, *rid, shared, Some((id, at)))))
     });
     let has_plan = plan.is_some();
     let inside = plan.as_ref().map(|pl| pl.sets.iter().any(|(p, rid)| !pl.ignore_bbox && crate::game::players::player_inside_at(sessions, *p, *rid, shared, Some((id, at))))).unwrap_or(false);
@@ -701,9 +709,14 @@ fn use_on<'s>(
         eprintln!("置く: {} → {:?}", item_name, plan.sets.iter().map(|(p, r)| (*p, shared.world().map(|w| w.describe(*r)).unwrap_or_default(), state_dump(c, *r))).collect::<Vec<_>>());
     }
     let placer = sessions.get(&id).map(|s| s.runtime_id as i64).unwrap_or(0);
+    // 見た目の実体のブロック（エンダーチェスト・鐘・焚き火など。world/source.rs の SHOWN_BE）は保存するが、送る姿は下の first_shown（BDS の測り）
+    let shown_kind = plan.sets.first().is_some_and(|&(_, r0)| crate::world::source::shown_be_id(&format!("minecraft:{}", c.name(r0))).is_some());
     for (p, be) in &plan.bes {
         let s = c.shared;
         c.w.set_block_entity(*p, Some(be.clone()), &s.blocks, s.fallback_block);
+        if shown_kind && plan.sets.first().is_some_and(|&(p0, _)| p0 == *p) {
+            continue;
+        }
         // 送る姿は BDS に合わせる（place::shown_on_place。保存した物とは別）
         match place::shown_on_place(be, placer) {
             Some((shown, true)) => out.broadcast(sessions, &block_actor_data(*p, &with_pos(&shown, *p)), None),
@@ -713,7 +726,7 @@ fn use_on<'s>(
     }
     // 中身を保存せずに置くブロックの、最初の姿（ビーコン・鐘・焚き火・大釜・植木鉢・ジュークボックスなど）
     if let Some(&(p0, r0)) = plan.sets.first() {
-        if plan.bes.iter().all(|(p, _)| *p != p0) {
+        if shown_kind || plan.bes.iter().all(|(p, _)| *p != p0) {
             for shown in place::first_shown(c.name(r0)) {
                 out.broadcast(sessions, &block_actor_data(p0, &with_pos(&shown, p0)), None);
             }
@@ -1267,6 +1280,19 @@ fn close_container(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, 
         open_anim(c, sessions, &parts, be_id, false, out);
         flush_one(c, bw, key);
         unload_if_idle(c, bw, key);
+    }
+}
+
+/// 開いている入れ物（チェスト・樽・シュルカーボックス・かまどなど）を全員ぶん、こちらから閉じる（中身を書き出し・ふたを閉じ・ContainerClose を送る）。
+/// 本体の入れ替え（SIGUSR1）と止めるときに使う。BDS には入れ替えが無く、止めるときは入っている人を切る＝入れ物は閉じられる。
+/// 入れ替えでは閉じずに次の本体へ移っていて、クライアントの画面だけが開いたまま残っていた（12/19 #1589）
+pub fn close_all_open(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox) {
+    let open: Vec<(ConnId, i32)> = sessions.iter().filter(|(_, s)| s.container.is_some()).map(|(&id, s)| (id, s.dim)).collect();
+    for (id, dim) in open {
+        let _dim = super::dim::enter(dim);
+        let Some(c) = Ctx::new(shared) else { continue };
+        let mut bw = shared.bw().lock().unwrap();
+        close_container(&c, &mut bw, sessions, id, out, true);
     }
 }
 
@@ -1918,6 +1944,40 @@ pub fn speleothem_hit(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
     true
 }
 
+/// 支えを失って壊れたブロックの落とし物の出る位置と勢い。
+/// BDS 1.26.70.3（#1594 Earth のサトウキビの回収機を写して測った。ticket-ops/incident-1594-cane/runs/b-lev）:
+/// ピストンで壊れた物と同じく、マスの中の 0.15〜0.85 のどこかに、横 ±0.1・上 0.2 の勢いで出る。ただし見えるのは 1 tick 動いたあと
+/// （3 段目の物は y 77.48〜77.83・上 0.1568＝(0.2−0.04)×0.98、天井（78）に当たる物は 77.875・上 0）。ピストンで壊れた 2 段目の物は動く前の値（76.33〜76.95・上 0.2）。
+/// 前の KDS はマスの真ん中 +0.3 に上 0.2 で出し、天井の下でも 77.3 から上へ飛んでいた。
+fn support_drop_spawn(c: &Ctx, q: [i32; 3], rng: &mut Rng) -> ([f32; 3], [f32; 3]) {
+    let mut pos = [0, 1, 2].map(|i| q[i] as f32 + 0.15 + rng.f32() * 0.7);
+    let mut v = [rng.f32() * 0.2 - 0.1, 0.2, rng.f32() * 0.2 - 0.1];
+    // 1 tick 分の動き（上の当たり: 真上のマスの箱の下面で止める。横は同じマスの中なので見ない）
+    let half = crate::game::entities::ITEM_HALF;
+    let up = [q[0], q[1] + 1, q[2]];
+    let ceil = c
+        .shared
+        .tables
+        .boxes(c.get(up), c.shared.air)
+        .iter()
+        .filter(|b| pos[0] - half < up[0] as f32 + b[3] && pos[0] + half > up[0] as f32 + b[0] && pos[2] - half < up[2] as f32 + b[5] && pos[2] + half > up[2] as f32 + b[2])
+        .map(|b| up[1] as f32 + b[1])
+        .fold(f32::MAX, f32::min);
+    let ny = pos[1] + v[1];
+    if ny + half > ceil {
+        pos[1] = ceil - half;
+        v[1] = 0.0;
+    } else {
+        pos[1] = ny;
+        v[1] = (v[1] - 0.04) * 0.98;
+    }
+    pos[0] += v[0];
+    pos[2] += v[2];
+    v[0] *= 0.98;
+    v[2] *= 0.98;
+    (pos, v)
+}
+
 /// その位置の支えと形を確かめる（ブロックの更新＝src/game/ticking の隣の知らせから。update_around の 1 か所分）。
 pub fn support_check(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, q: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
     let Some(c) = Ctx::new(shared) else { return };
@@ -1969,8 +2029,8 @@ fn check_one(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessio
             }
             after_remove(c, bw, sessions, q, r, &mut drops, out, ents, rng);
             for d in drops {
-                let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
-                ents.spawn_item(s, sessions, out, d, [q[0] as f32 + 0.5, q[1] as f32 + 0.3, q[2] as f32 + 0.5], v, 10);
+                let (pos, v) = support_drop_spawn(c, q, rng);
+                ents.spawn_item(s, sessions, out, d, pos, v, 10);
             }
             if let Some(o) = place::other_half(c, q, r) {
                 if put(c, sessions, out, o, s.air) {

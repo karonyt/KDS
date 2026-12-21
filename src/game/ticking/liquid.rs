@@ -95,7 +95,17 @@ pub fn scheduled(tk: &mut Tk, p: [i32; 3], r: u32) {
     let Some(l) = of(tk, r) else { return };
     match l.t {
         Liq::Water => {
-            if l.depth == 7 {
+            // 無限水源: 水源でない水（横へ流れる水・落ちる水のどちらも）が、横の水源 2 つ以上、または横の水源 1 つと
+            // 真上の水源に接し、下が固いか水源なら水源になる。
+            // minecraft.wiki Water「Source blocks」: "A water source block is created from a flowing block that is horizontally
+            // adjacent to two or more other source blocks, and sitting on top of a solid block or another water source block."
+            // "A water source block can also be created from a flowing block that is adjacent to one source block horizontally
+            // and one vertically above the flowing block."
+            // BDS 1.26.70.3 で確かめた（ticket-ops/incident-1588/water/t1）: 海の中のブロックを壊した穴（上から落ちる水・横に水源 4 つ）
+            // → 水源。横 1＋上の水源・下は固い → 水源。横 1＋上は落ちる水 → 落ちる水のまま。上の水源だけ（海の床の穴）→ 落ちる水のまま。
+            // 横 2・下が空気 → 流れのまま。前は dragonfly のまま深さ 7（横へ流れる水）だけを見ていたので、上から水が落ちてきた穴
+            // （海の中で壊したブロックの跡）が落ちる水のまま残った（#1588）。
+            if !l.source() {
                 let mut count = 0;
                 for d in HORIZ {
                     if let Some((nr, _)) = tk.liquid(add(p, d)) {
@@ -104,9 +114,18 @@ pub fn scheduled(tk: &mut Tk, p: [i32; 3], r: u32) {
                         }
                     }
                 }
+                if count >= 1 {
+                    if let Some((nr, _)) = tk.liquid(add(p, [0, 1, 0])) {
+                        if of(tk, nr).is_some_and(|x| x.t == Liq::Water && x.source()) {
+                            count += 1;
+                        }
+                    }
+                }
                 if count >= 2 && !can_flow_into(tk, l, add(p, [0, -1, 0]), true) {
-                    // 無限水源
-                    set_liquid(tk, p, Some(L { t: Liq::Water, depth: 8, falling: false, still: true }));
+                    let s = L { t: Liq::Water, depth: 8, falling: false, still: true };
+                    set_liquid(tk, p, Some(s));
+                    tick_liquid(tk, s, p);
+                    return;
                 }
             }
             tick_liquid(tk, l, p);
@@ -117,6 +136,11 @@ pub fn scheduled(tk: &mut Tk, p: [i32; 3], r: u32) {
             }
         }
     }
+}
+
+/// 2 層目の無い昆布・海草の予約 tick: そのマスの水源として流れる（mod.rs の scheduled から）
+pub fn wet_plant(tk: &mut Tk, p: [i32; 3]) {
+    tick_liquid(tk, L { t: Liq::Water, depth: 8, falling: false, still: true }, p);
 }
 
 fn source_around(tk: &mut Tk, b: L, pos: [i32; 3]) -> bool {

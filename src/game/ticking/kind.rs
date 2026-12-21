@@ -75,6 +75,8 @@ pub enum K {
     Sulfur,
     /// ネザーゲート（地上でゾンビピグリンが湧く。portal.rs）
     Portal,
+    /// 大きなドリップリーフの葉（big_dripleaf_head = 1。傾く。dripleaf.rs）
+    Dripleaf,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -308,6 +310,7 @@ fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
         "cauldron" => return K::Cauldron,
         "potent_sulfur" => return K::Sulfur,
         "portal" => return K::Portal,
+        "big_dripleaf" if gi("big_dripleaf_head") != 0 => return K::Dripleaf,
         _ => {}
     }
     if let Some(c) = n.strip_suffix("_concrete_powder") {

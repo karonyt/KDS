@@ -122,11 +122,15 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
         // 人が操っている乗り物はクライアントが動かす（ride.rs）
         let driven = mb.rider.is_some() && mb.driven_at > 0 && mb.age < mb.driven_at + 10;
         let k = mb.scale();
+        // 箱は体の底から（ボート・トロッコの位置は底より 0.375・0.35 高い: hull.rs の base_offset）。
+        // 12/21 まで位置をそのまま底にしていて、ボートの上に立った人の足が箱の中にあると見て、ボートを押し続けて人が落ちた
+        let off = super::hull::base_offset(d);
+        let bpos = [mb.pos[0], mb.pos[1] - off, mb.pos[2]];
         bodies.push(Body {
             rid: mb.rid,
             dim: mb.dim,
-            pos: mb.pos,
-            prev: st.prev.get(&mb.rid).copied().unwrap_or(mb.pos),
+            pos: bpos,
+            prev: st.prev.get(&mb.rid).copied().unwrap_or(bpos),
             hw: (d.width * k * 0.5).min(4.0),
             h: d.height * k,
             kind,
@@ -228,7 +232,7 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
                     st.pairs += 1;
                     let reach = b.hw + 0.3 + PLAYER_SLACK;
                     let (px, pz) = (b.prev[0] - feet[0], b.prev[2] - feet[2]);
-                    if px.abs() >= reach || pz.abs() >= reach || feet[1] >= b.pos[1] + b.h || b.pos[1] >= feet[1] + 1.8 {
+                    if px.abs() >= reach || pz.abs() >= reach || feet[1] >= b.pos[1] + b.h - 0.05 || b.pos[1] >= feet[1] + 1.8 {
                         continue;
                     }
                     let (dx, dz) = (b.pos[0] - feet[0], b.pos[2] - feet[2]);

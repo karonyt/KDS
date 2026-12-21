@@ -262,6 +262,58 @@ fn block_name(w: &W, h: u32) -> String {
     w.shared.blocks.by_hash(h).map(|b| b.name.trim_start_matches("minecraft:").to_string()).unwrap_or_else(|| "unknown".into())
 }
 
+/// コマンド（setblock・fill・clone・structure load）で置いたあと、置いた所と 6 方向の隣の「つながりで決まる形」
+/// （塀・板ガラス・鉄格子・柵・柵のゲートの塀の中）を計算し直し、changes に足す。BDS 1.26.70.3 は fill・setblock・clone・
+/// structure load のどれでも、置いた鉄格子・塀と隣を計算し直す（fill で並べた鉄格子がつながり、structure load で置いた 1 本も
+/// 両隣とつながった。12/18 ゲートの墓室の鉄格子がつながらない件。前の KDS は書いたまま＝表の既定のつながりなし）。
+/// 上の物で下の塀の形が決まるので、高い所から順に計算する
+pub fn reshape_changes(w: &W, changes: &mut Vec<([i32; 3], u32)>) {
+    use crate::game::blocks::place;
+    let shared = w.shared;
+    let Some(c) = place::Ctx::new(shared) else { return };
+    if changes.is_empty() || changes.len() > 200_000 {
+        return;
+    }
+    let mut ps: Vec<[i32; 3]> = Vec::with_capacity(changes.len() * 2);
+    for &(p, _) in changes.iter() {
+        ps.push(p);
+        for f in 0..6u8 {
+            ps.push(place::side(p, f));
+        }
+    }
+    ps.sort_by(|a, b| b[1].cmp(&a[1]).then(a[0].cmp(&b[0])).then(a[2].cmp(&b[2])));
+    ps.dedup();
+    let mut idx: std::collections::HashMap<[i32; 3], usize> = changes.iter().enumerate().map(|(i, (p, _))| (*p, i)).collect();
+    for _ in 0..2 {
+        let mut any = false;
+        for &p in &ps {
+            let r = c.get(p);
+            if c.is_air(r) || !place::shape_by_neighbours(&c, r) {
+                continue;
+            }
+            let d = place::derive(&c, p, r);
+            if d == r {
+                continue;
+            }
+            if !c.w.set_block(p, d, &shared.blocks, shared.air, shared.fallback_block) {
+                continue;
+            }
+            any = true;
+            crate::game::ticking::mark_cmd_reshaped(c.w.dim, std::iter::once(p));
+            match idx.get(&p) {
+                Some(&i) => changes[i].1 = d,
+                None => {
+                    idx.insert(p, changes.len());
+                    changes.push((p, d));
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+}
+
 /// 変えたブロックを、そのチャンクを持っている人へ送る。
 pub fn send_changes(w: &mut W, changes: &[([i32; 3], u32)]) {
     if changes.is_empty() {
@@ -443,6 +495,7 @@ pub fn setblock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             }
         }
     }
+    reshape_changes(w, &mut changes);
     send_changes(w, &changes);
     for q in bed_parts {
         let mut be = crate::proto::nbt::Compound::new();
@@ -598,6 +651,7 @@ pub fn fill(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             }
         }
     }
+    reshape_changes(w, &mut changes);
     send_changes(w, &changes);
     pair_chests(w, &changes);
     // 1 つも変わらなければ同じ文の失敗（12/8 BDS で確かめた）
@@ -673,6 +727,7 @@ pub fn clone(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     }
     world.set_blocks(&changes, blocks, air, fb);
     crate::game::ticking::mark_cmd_placed(world.dim, changes.iter().map(|c| c.0));
+    reshape_changes(w, &mut changes);
     send_changes(w, &changes);
     for (sp, mut be) in src_bes {
         let q = [dst[0] + sp[0] - min[0], dst[1] + sp[1] - min[1], dst[2] + sp[2] - min[2]];

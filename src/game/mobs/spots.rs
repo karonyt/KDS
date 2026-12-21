@@ -84,6 +84,12 @@ impl Spots {
         crate::world::watch::vib_track(self.want.clone());
     }
 
+    /// 試験用: そのチャンクを調べ終わったことにする
+    #[cfg(test)]
+    pub fn mark_scanned(&mut self, dim: i32, cx: i32, cz: i32) {
+        self.scanned.insert((dim, cx, cz));
+    }
+
     pub fn kind_of(&self, rid: u32) -> Option<Kind> {
         self.kinds.get(&rid).copied()
     }

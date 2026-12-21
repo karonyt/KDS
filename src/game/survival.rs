@@ -401,6 +401,10 @@ pub struct Body {
     pub since_rest: i32,
     /// ヤギの角笛を次に吹ける age（7 秒の待ち）
     pub horn_ready: u64,
+    /// コーラスフルーツをまた食べられる age（食べるたびに 20 tick）
+    pub chorus_ready: u64,
+    /// 槍で次に突ける age（統合版の使用のクールダウン。カテゴリ minecraft:spear は全部の槍で共通。spear.rs）
+    pub spear_ready: u64,
     breathing: bool,
     /// 食べている（始めた tick, アイテム番号）
     pub using: Option<(u64, i16)>,
@@ -455,6 +459,8 @@ impl Default for Body {
             sleep_ticks: 0,
             since_rest: 0,
             horn_ready: 0,
+            chorus_ready: 0,
+            spear_ready: 0,
             food: 20,
             saturation: crate::game::bp::entity::player_vals().saturation.0,
             exhaustion: 0.0,
@@ -950,6 +956,12 @@ pub fn wear_on_hit(a: &mut Session, shared: &Shared, held: Option<super::items::
 
 /// ダメージを受ける。与えた量を返す（0 なら効かなかった）。スクリプトの entityHurt（before・after）を通す（src/script/events.rs）
 pub fn hurt(s: &mut Session, shared: &Shared, dmg: f32, src: Source) -> f32 {
+    hurt_raw(s, shared, dmg, dmg, src)
+}
+
+/// hurt と同じ。raw は beforeEvents.entityHurt で書き換えられる前の量（防具の傷みはこちらで数える。
+/// script の applyDamage は入れ子の before で先に書き換えてから来るので、元の量を別に渡す。script/host/entity.rs の edmg）
+pub fn hurt_raw(s: &mut Session, shared: &Shared, dmg: f32, raw: f32, src: Source) -> f32 {
     // 入った直後の読み込み画面の間は傷を受けない（BDS と同じ。/kill は通す）
     if s.join_loading() && dmg < f32::MAX / 8.0 {
         crate::script::events::clear_damager();
@@ -959,12 +971,21 @@ pub fn hurt(s: &mut Session, shared: &Shared, dmg: f32, src: Source) -> f32 {
         crate::script::events::clear_damager();
         return 0.0;
     }
+    // 入れ替えで引き継いだ人は、起動から SWAP_GUARD_SECS 秒は傷を受けない（/kill は通す）。新しい本体ではアドオンが
+    // ハンター HP やダンジョンの部屋を読み直すまで数秒かかり、その間はバニラの体力 20 で殴られて死んだ
+    // （12/18 21:55 #1577・12/19 00:07 ダンジョン鯖 1。どちらも入れ替えから 5〜10 秒後）
+    // ふつうに入った人・別のサーバーから移ってきた人も、入ってから JOIN_GUARD_SECS 秒は同じ（12/19 #1587）。
+    let join_guard = s.join_guard_until.is_some_and(|t| std::time::Instant::now() < t);
+    if ((s.resumed || s.late_join) && super::players::uptime_secs() < super::players::SWAP_GUARD_SECS || join_guard) && dmg < f32::MAX / 8.0 {
+        crate::script::events::clear_damager();
+        return 0.0;
+    }
     if !crate::script::active() {
-        return hurt_inner(s, shared, dmg, src);
+        return hurt_inner(s, shared, dmg, raw, src);
     }
     let key = src.key;
     let Some(dmg) = crate::script::events::player_hurt_before(s, dmg, key) else { return 0.0 };
-    let dealt = hurt_inner(s, shared, dmg, src);
+    let dealt = hurt_inner(s, shared, dmg, raw, src);
     crate::script::events::player_hurt_after(s, dealt, key);
     dealt
 }
@@ -998,7 +1019,7 @@ pub fn hurt_zero(s: &mut Session, src: &Source) -> bool {
     true
 }
 
-fn hurt_inner(s: &mut Session, shared: &Shared, dmg: f32, src: Source) -> f32 {
+fn hurt_inner(s: &mut Session, shared: &Shared, dmg: f32, raw: f32, src: Source) -> f32 {
     if s.dead || !takes_damage(s) || dmg <= 0.0 {
         return 0.0;
     }
@@ -1048,9 +1069,7 @@ fn hurt_inner(s: &mut Session, shared: &Shared, dmg: f32, src: Source) -> f32 {
         s.body.last_attacker = Some((a.clone(), s.body.age));
     }
     // 傷を受けても疲れは増えない（BDS 1.26.66: /damage 4・メイスで殴られても exhaustion は動かない。Java は 0.1）
-    if src.armour {
-        wear_armour(s, shared, dmg);
-    }
+    // 防具の傷みは下（死んだかが決まってから）
     send_hurt_by(s, &src);
     s.body.hurt_cause = src.cause();
     s.events.push(Event::Hurt);
@@ -1061,6 +1080,16 @@ fn hurt_inner(s: &mut Session, shared: &Shared, dmg: f32, src: Source) -> f32 {
     // /kill（とても大きな傷）と奈落ではトーテムは効かない
     if s.health <= 0.0 && (dmg >= f32::MAX / 8.0 || !use_totem(s, shared, &src)) {
         die(s, shared, &src);
+        // 死ぬ傷では防具は傷まない。前は死ぬ前に傷めていたので、ハンターの大きな傷（数千）で着ている 4 点が 1 回で壊れ、
+        // keepInventory で生き返ると防具だけ無くなっていた（12/19 #1595）。
+        return total;
+    }
+    // 防具の傷み: 書き換え前の量（raw）÷4 の切り捨て・最低 1・上限なし。生き残ったとき（トーテムで助かったときを含む）だけ。
+    // BDS 1.26.70.3 で測った（tools/armor-wear/。ダイヤ 8→2・耐性で 0 にした 800→200・独自防具 10000→4 点とも壊れる・
+    // 死ぬ 80/800/10000 は 0・トーテムで助かった 800 は 200・before で 40→2 にしても 10・12→15 にしても 3・magic は 0）。
+    // minecraft.wiki「Armor」の Durability: 防具で防げる傷は、4 につき 1（切り捨て・最低 1）各防具の耐久を減らす。
+    if src.armour {
+        wear_armour(s, shared, raw);
     }
     total
 }
@@ -1708,6 +1737,13 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
             return;
         }
     }
+    // コーラスフルーツは食べてから 1 秒は次を食べ始められない（持ち物の中の分も全部。https://minecraft.wiki/w/Chorus_Fruit）
+    if hname == "minecraft:chorus_fruit" && s.body.age < s.body.chorus_ready {
+        s.body.using = None;
+        s.body.last_consume = None;
+        s.resend_slot(s.inv.held_slot as usize);
+        return;
+    }
     // 押し続けて 2 個目を食べ終わった（前に食べ終わってから、使う時間が過ぎている）
     let always = milk || potion || foods.by_id.get(&held.id).is_some_and(|f| f.can_always_eat);
     if let Some((t, id)) = s.body.last_consume {
@@ -1828,43 +1864,97 @@ pub fn java_finish_use(s: &mut Session, shared: &Shared) {
     }
 }
 
-/// コーラスフルーツ: まわり ±8 のどこかへ飛ぶ（16 回まで試す。Java 26.4 の決まり: 下が固い所まで下り、体の 2 マスが空いていること）。
-/// 音は元いた所と行き先の目の高さで teleport（BDS 1.26.70.3）。karo の playerWarp（ChorusFruit）を通す。
-fn chorus_teleport(s: &mut Session, shared: &Shared) {
-    let Some(w) = shared.world() else { return };
-    let get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-    let solid_top = |r: u32| r != shared.air && shared.tables.blocks.get(&r).map(|b| b.solid[1]).unwrap_or(true);
-    let free = |r: u32| r == shared.air || (!shared.body.kinds.contains_key(&r) && shared.tables.blocks.get(&r).is_some_and(|b| !b.solid.iter().any(|x| *x)));
-    let old = s.position;
-    let feet = [old[0], old[1] - 1.62, old[2]];
+/// コーラスフルーツのコーラス待ち（tick）。バニラの chorus_fruit は minecraft:food の cooldown_time 20・cooldown_type chorusfruit
+/// （data/vanilla/1.26.66/bp/items/chorus_fruit.json）。出典: https://minecraft.wiki/w/Chorus_Fruit （使うたびに 1 秒の待ち・持ち物の中の分も全部）
+const CHORUS_COOLDOWN: u64 = 20;
+
+/// コーラスフルーツの行き先を決める（外に副作用なし。試験できるように分けてある）。
+/// 出典: https://minecraft.wiki/w/Chorus_Fruit ・Java の LivingEntity.randomTeleport（エンダーマンと同じ決め方）:
+/// まわり ±8 の x・y・z を 16 回まで試す。y は ±8 を整数で振って世界の高さに収める。そこから下が動きを止める物（当たり箱がある）まで下り、
+/// その足の位置に体（幅 0.6・高さ 1.8）の箱を置いて、ブロックの当たり箱と重ならず、水・溶岩に触れないときだけ飛ぶ。
+/// x・z は小数のまま（ブロックの真ん中ではない）なので、箱の幅ぶんの隣のブロックも調べる。
+/// boxes_at: ブロックの当たり箱（0〜1 の座標） / liquid_at: 水か溶岩か / range: 次元の高さ（下端, 上端の次）
+fn chorus_spot(
+    feet: [f32; 3],
+    rnd: &mut dyn FnMut() -> f32,
+    boxes_at: &dyn Fn([i32; 3]) -> Vec<[f32; 6]>,
+    liquid_at: &dyn Fn([i32; 3]) -> bool,
+    range: (i32, i32),
+) -> Option<[f32; 3]> {
+    let (lo, hi) = range;
     for _ in 0..16 {
-        let x = feet[0] + (s.body.rng.f32() - 0.5) * 16.0;
-        let z = feet[2] + (s.body.rng.f32() - 0.5) * 16.0;
-        let mut y = feet[1].floor() as i32 + (s.body.rng.f32() * 16.0) as i32 - 8;
+        let x = feet[0] + (rnd() - 0.5) * 16.0;
+        let z = feet[2] + (rnd() - 0.5) * 16.0;
+        let mut y = (feet[1].floor() as i32 + (rnd() * 16.0) as i32 - 8).clamp(lo, hi - 1);
         let (bx, bz) = (x.floor() as i32, z.floor() as i32);
-        let mut found = false;
-        while crate::world::terrain_gen::y_in(y - 1) {
-            if solid_top(get([bx, y - 1, bz])) {
-                found = true;
-                break;
-            }
+        while y > lo && boxes_at([bx, y - 1, bz]).is_empty() {
             y -= 1;
         }
-        if !found || !free(get([bx, y, bz])) || !free(get([bx, y + 1, bz])) {
+        // 立てる物の上で、液体の中ではない（床が世界の底の外なら立てない）
+        if boxes_at([bx, y - 1, bz]).is_empty() || y + 2 > hi {
             continue;
         }
-        // karo の playerWarp（before で取消・行き先の書き換え、after。script/kevents_dmg.rs）
-        let mut to = [x, y as f32, z];
-        if crate::script::kevents_dmg::warp_before(s, &mut to, "ChorusFruit") {
-            return;
+        let (x0, x1, z0, z1) = (x - 0.3, x + 0.3, z - 0.3, z + 0.3);
+        let (y0, y1) = (y as f32, y as f32 + 1.8);
+        let mut ok = true;
+        'cells: for cx in x0.floor() as i32..=x1.floor() as i32 {
+            for cz in z0.floor() as i32..=z1.floor() as i32 {
+                for cy in y..=(y1.floor() as i32) {
+                    if liquid_at([cx, cy, cz]) {
+                        ok = false;
+                        break 'cells;
+                    }
+                    for b in boxes_at([cx, cy, cz]) {
+                        let hit = x0 < cx as f32 + b[3] && x1 > cx as f32 + b[0] && z0 < cz as f32 + b[5] && z1 > cz as f32 + b[2] && y0 < cy as f32 + b[4] && y1 > cy as f32 + b[1];
+                        if hit {
+                            ok = false;
+                            break 'cells;
+                        }
+                    }
+                }
+            }
         }
-        s.teleport([to[0], to[1] + 1.62, to[2]]);
-        crate::script::kevents_dmg::warped(s, feet, to, "ChorusFruit");
-        let new = s.position;
-        s.events.push(Event::Broadcast(super::mobs::mob_sound("teleport", old, "minecraft:player")));
-        s.events.push(Event::Broadcast(super::mobs::mob_sound("teleport", new, "minecraft:player")));
+        if ok {
+            return Some([x, y as f32, z]);
+        }
+    }
+    None
+}
+
+/// コーラスフルーツ: まわり ±8 のどこかへ飛ぶ（16 回まで。行き先の決め方は chorus_spot）。
+/// 音は元いた所と行き先の目の高さで teleport（BDS 1.26.70.3）。karo の playerWarp（ChorusFruit）を通す。
+/// 乗り物に乗っていたら先に降りる（Java 16w21a: 乗っている物から離れて飛ぶ）。落下の高さは teleport が 0 に戻す。
+fn chorus_teleport(s: &mut Session, shared: &Shared) {
+    // 食べるたびに 1 秒の待ち（飛べなくても始まる。クライアントの手の絵も PlayerStartItemCooldown で待たせる）
+    s.body.chorus_ready = s.body.age + CHORUS_COOLDOWN;
+    s.queue(crate::proto::packets::packet(176, |w| {
+        w.string("chorusfruit").vari32(CHORUS_COOLDOWN as i32);
+    }));
+    let Some(w) = shared.world() else { return };
+    let get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+    let boxes_at = |p: [i32; 3]| shared.tables.boxes(get(p), shared.air);
+    let liquid_at = |p: [i32; 3]| {
+        let h = get(p);
+        h != shared.air && shared.blocks.by_hash(h).is_some_and(|b| matches!(b.name.as_str(), "minecraft:water" | "minecraft:flowing_water" | "minecraft:lava" | "minecraft:flowing_lava"))
+    };
+    let old = s.position;
+    let feet = [old[0], old[1] - 1.62, old[2]];
+    let spot = chorus_spot(feet, &mut || s.body.rng.f32(), &boxes_at, &liquid_at, crate::world::terrain_gen::y_cur());
+    let Some(mut to) = spot else { return };
+    // karo の playerWarp（before で取消・行き先の書き換え、after。script/kevents_dmg.rs）
+    if crate::script::kevents_dmg::warp_before(s, &mut to, "ChorusFruit") {
         return;
     }
+    let dest = [to[0], to[1] + 1.62, to[2]];
+    if s.body.riding.is_some() && s.block_seat.is_none() {
+        // 乗り物から降ろして（降りた所へ移されるので）、そのあとで行き先へ
+        s.events.push(Event::DismountTp(dest));
+    }
+    s.teleport(dest);
+    crate::script::kevents_dmg::warped(s, feet, to, "ChorusFruit");
+    let new = s.position;
+    s.events.push(Event::Broadcast(super::mobs::mob_sound("teleport", old, "minecraft:player")));
+    s.events.push(Event::Broadcast(super::mobs::mob_sound("teleport", new, "minecraft:player")));
 }
 
 /// 怪しげなシチューの効果（meta 0〜12 → 効果の番号・tick）。BDS 1.26.70.3 で 1 つずつ食べて測った（13 以上は効果なし）。
@@ -1963,6 +2053,37 @@ fn consume(s: &mut Session, shared: &Shared) {
 
 // ---- 毎 tick ----
 
+/// 頭がつかえて足もとが空いている（サーバーが這う姿勢にする所。look_around の説明を参照）。
+fn forced_crawl(s: &Session, shared: &Shared, get: &dyn Fn([i32; 3]) -> u32) -> bool {
+    let (x, z) = (s.position[0], s.position[2]);
+    let feet = s.position[1] - 1.62;
+    let (bx, bz) = (x.floor() as i32, z.floor() as i32);
+    let fy = feet - feet.floor();
+    let (lx, lz) = (x - bx as f32, z - bz as f32);
+    let in_foot = |b: &[f32; 6]| b[0] < lx + 0.3 && b[3] > lx - 0.3 && b[2] < lz + 0.3 && b[5] > lz - 0.3;
+    let boxes = |r: u32| shared.tables.blocks.get(&r).map(|p| p.boxes.as_slice()).unwrap_or(&[]);
+    let feet_free = !boxes(get([bx, feet.floor() as i32, bz])).iter().any(|b| in_foot(b) && b[1] < fy + 0.6 && b[4] > fy);
+    let head_low = boxes(get([bx, (feet + 1.0).floor() as i32, bz])).iter().any(|b| in_foot(b) && b[1] <= 0.01);
+    feet_free && head_low
+}
+
+/// 体が横になっている（泳ぐ・這う・エリトラで滑空・頭がつかえて這わされる）。このときの体は高さ 0.6・目は足もと +0.4。
+/// 出典: https://minecraft.wiki/w/Player （Hitbox: Gliding, swimming, or crawling 0.6×0.6・Trivia: eye height 0.4 m when swimming, crawling, or gliding）
+pub fn low_pose(s: &Session, shared: &Shared) -> bool {
+    if s.body.swimming || s.body.crawling || s.body.gliding {
+        return true;
+    }
+    let Some(w) = shared.world() else { return false };
+    let get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+    forced_crawl(s, shared, &get)
+}
+
+/// 本当の目の高さ（位置はいつも足もと +1.62 で届くので、体が横になっているときは足もと +0.4 に直す）
+pub fn eye_pos(s: &Session, shared: &Shared) -> [f32; 3] {
+    let p = s.position;
+    if low_pose(s, shared) { [p[0], p[1] - 1.62 + 0.4, p[2]] } else { p }
+}
+
 /// 周りのブロックを見る（体の箱に重なるブロック・目の高さ・足の下）。
 fn look_around(s: &Session, shared: &Shared) -> Env {
     let mut env = Env::default();
@@ -1978,13 +2099,8 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
     // 足 +1.0 のマスに底から当たり判定がある＝石・下付きハーフ・階段・柵・ろうそくなどで、足のマスが空いていれば
     // 息は足もと +0.4 で決まり、石でも窒息しなかった。上付きハーフ・ドア・はしご・看板・昆布では這わない）
     let (bx, bz) = (x.floor() as i32, z.floor() as i32);
-    let fy = feet - feet.floor();
-    let (lx, lz) = (x - bx as f32, z - bz as f32);
-    let in_foot = |b: &[f32; 6]| b[0] < lx + 0.3 && b[3] > lx - 0.3 && b[2] < lz + 0.3 && b[5] > lz - 0.3;
     let boxes = |r: u32| shared.tables.blocks.get(&r).map(|p| p.boxes.as_slice()).unwrap_or(&[]);
-    let feet_free = !boxes(get([bx, feet.floor() as i32, bz])).iter().any(|b| in_foot(b) && b[1] < fy + 0.6 && b[4] > fy);
-    let head_low = boxes(get([bx, (feet + 1.0).floor() as i32, bz])).iter().any(|b| in_foot(b) && b[1] <= 0.01);
-    let forced_crawl = feet_free && head_low;
+    let forced_crawl = forced_crawl(s, shared, &get);
     let eye = if s.body.swimming || s.body.gliding || s.body.crawling || forced_crawl { feet + 0.4 } else { s.position[1] };
     // 2 層目が水か（水を含んだブロック）
     let wet_l1 = |p: [i32; 3]| {
@@ -2862,4 +2978,69 @@ fn bp_shoot(s: &mut Session, shared: &Shared, x: &crate::game::bp::item::ItemX, 
     }
     crate::game::bp::item::start_cooldown(s.runtime_id, x, s.body.age);
     s.events.push(Event::BpShoot(def, power));
+}
+
+#[cfg(test)]
+mod chorus_tests {
+    use super::chorus_spot;
+
+    const FULL: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+
+    fn floor_world(p: [i32; 3]) -> Vec<[f32; 6]> {
+        // y=63 以下が石、y=64 以上は空気
+        if p[1] <= 63 { vec![FULL] } else { vec![] }
+    }
+
+    fn seq(v: Vec<f32>) -> impl FnMut() -> f32 {
+        let mut i = 0;
+        move || {
+            let r = v[i % v.len()];
+            i += 1;
+            r
+        }
+    }
+
+    #[test]
+    fn 平らな地面へ飛び小数の位置のまま() {
+        let mut r = seq(vec![0.75, 0.25, 0.5]);
+        let p = chorus_spot([0.0, 64.0, 0.0], &mut r, &floor_world, &|_| false, (-64, 320)).unwrap();
+        assert_eq!(p, [4.0, 64.0, -4.0]);
+    }
+
+    #[test]
+    fn 空中から地面まで下りる() {
+        // y 乱数 0.999 → +7 → 71。下の地面 64 まで下りる
+        let mut r = seq(vec![0.5, 0.5, 0.999]);
+        let p = chorus_spot([0.0, 64.0, 0.0], &mut r, &floor_world, &|_| false, (-64, 320)).unwrap();
+        assert_eq!(p[1], 64.0);
+    }
+
+    #[test]
+    fn 壁にめり込む位置は選ばない() {
+        // x=3.9 の右の x=4 に高い壁。幅 0.6 の体は 4.2 まで出るのでだめ。16 回ともそこなら失敗
+        let w = |p: [i32; 3]| if p[0] == 4 && p[1] >= 64 { vec![FULL] } else { floor_world(p) };
+        let mut r = seq(vec![0.74375, 0.5, 0.5]);
+        assert!(chorus_spot([0.0, 64.0, 0.0], &mut r, &w, &|_| false, (-64, 320)).is_none());
+        // x=3.5 なら体は 3.2〜3.8 で壁に触れない
+        let mut r = seq(vec![0.71875, 0.5, 0.5]);
+        assert!(chorus_spot([0.0, 64.0, 0.0], &mut r, &w, &|_| false, (-64, 320)).is_some());
+    }
+
+    #[test]
+    fn 柵のように上面が固くなくても立てる物の上に着く() {
+        // 当たり箱が高さ 1.5 の柵の上（y=64）は体が重なるので飛ばない
+        let w = |p: [i32; 3]| if p[1] == 64 { vec![[0.375, 0.0, 0.375, 0.625, 1.5, 0.625]] } else { floor_world(p) };
+        // x・z とも 0.5（柱の真上）
+        let mut r = seq(vec![0.53125, 0.53125, 0.5]);
+        assert!(chorus_spot([0.0, 64.0, 0.0], &mut r, &w, &|_| false, (-64, 320)).is_none());
+    }
+
+    #[test]
+    fn 水の中や世界の外には飛ばない() {
+        let mut r = seq(vec![0.5, 0.5, 0.5]);
+        assert!(chorus_spot([0.0, 64.0, 0.0], &mut r, &floor_world, &|p| p[1] == 64, (-64, 320)).is_none());
+        // 天井ぎりぎり（上端の次が 65 なら y=64 は頭が出る）
+        let mut r = seq(vec![0.5, 0.5, 0.5]);
+        assert!(chorus_spot([0.0, 64.0, 0.0], &mut r, &floor_world, &|_| false, (-64, 65)).is_none());
+    }
 }

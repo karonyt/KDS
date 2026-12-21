@@ -1,0 +1,5 @@
+--- main.go（モードの分かれ目。phantomcap の前に足す）
++	if mode == "fortcap" {
++		fortcap(conn, gd, name, secs)
++	}
+ 	if mode == "phantomcap" {

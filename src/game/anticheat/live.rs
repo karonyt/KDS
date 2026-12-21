@@ -18,7 +18,10 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &Ent
         for m in ents.mobs.list.values() {
             let d = m.def();
             if d.id.contains("boat") || d.id.contains("minecart") || d.id == "minecraft:shulker" {
-                l.push((m.dim, m.pos, d.width / 2.0, d.height));
+                // ボート・トロッコの位置は体の底より 0.375・0.35 高い（hull.rs の base_offset）。箱は底から測る。
+                // 12/21 まで位置をそのまま底にしていて、上面を 0.375 高く見て、ボートの上に立った人を「飛ぶ」で戻していた
+                let off = crate::game::mobs::hull::base_offset(d);
+                l.push((m.dim, [m.pos[0], m.pos[1] - off, m.pos[2]], d.width / 2.0, d.height));
             }
         }
         if let Ok(mut g) = super::movement::SOLID_ENTS.write() {

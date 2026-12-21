@@ -804,6 +804,21 @@ fn dropper_fires_4_ticks_after_triggered() {
     assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Dispense(..))), "triggered の 4 tick 後に出す");
 }
 
+#[test]
+fn dispenser_fires_3_ticks_after_triggered() {
+    // BDS 1.26.70.3（#1594 サトウキビの回収機。ticket-ops/incident-1594-cane/runs/b-lev）: triggered_bit が立った 3 tick 後に骨粉を使う
+    let mut h = H::new();
+    h.build(&[([10, Y, 0], b("dispenser", &[("facing_direction", V::I(1))]))]);
+    let t0 = h.now;
+    h.put([10, Y, -1], rsb());
+    h.run(4);
+    let trig = h.first([10, Y, 0], t0, |k| matches!(k, K::Dispenser { on: true, .. })).expect("triggered_bit が立つ");
+    h.run(trig - 2);
+    assert!(!h.w.fx.iter().any(|f| matches!(f, Fx::Dispense(..))), "triggered の 2 tick 後ではまだ");
+    h.run(1);
+    assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Dispense(..))), "triggered の 3 tick 後に出す");
+}
+
 fn chest_be(p: P, items: i32, pair: Option<P>) -> Compound {
     let mut be = Compound::new();
     be.insert("id", Value::String("Chest".into()));
@@ -1108,4 +1123,242 @@ fn replay_dump() {
         }
         h.w.log.clear();
     }
+}
+
+/// 観察者クロックが光る直前に近くから人がいなくなっても（チャンクが動かなくなる）、また人が来たら回り続ける
+/// （BDS は動いていないチャンクの予約 tick を止めておき、動き出したら続ける。12/18 #1521 Earth のクレーンゲームが止まったまま）。
+/// どの tick で離れても止まらないことを、クロックの 1 周（6 tick）の全部の位置で確かめる
+#[test]
+fn observer_clock_survives_inactive_chunk() {
+    for k in 0..8u64 {
+        let mut h = H::new();
+        h.build(&[([10, Y, 10], lamp()), ([11, Y, 10], b("observer", &[("minecraft:facing_direction", V::S("east"))]))]);
+        h.put([12, Y, 10], b("observer", &[("minecraft:facing_direction", V::S("west"))]));
+        h.run(30 + k);
+        h.w.inactive = true;
+        h.run(100);
+        h.w.inactive = false;
+        let t0 = h.now;
+        h.run(40);
+        let ons = h.w.log.iter().filter(|(t, p, r)| *t > t0 && (*p == [11, Y, 10] || *p == [12, Y, 10]) && matches!(data().t.kind(*r), K::Observer { on: true, .. })).count();
+        assert!(ons >= 4, "{k} tick 目に離れたらクロックが止まった（戻ってから光った回数 {ons}）");
+    }
+}
+
+/// 保存（入れ替え・再起動）した tick がどこでも、観察者で動くピストンのクロックが読み直したあとも回る（予約を全部保存する。12/18 #1521）
+#[test]
+fn observer_piston_clock_survives_save_at_any_tick() {
+    // 観察者（8、西の 7 を見る）の真後ろの粘着ピストン（9）。7 に石を置いてから k tick 後に保存して読み直し、ピストンが伸びるか
+    for k in 0..6u64 {
+        let mut h = H::new();
+        let sp = b("sticky_piston", &[("facing_direction", V::I(4))]);
+        h.build(&[([9, Y, 16], sp), ([10, Y, 16], data().stone), ([8, Y, 16], b("observer", &[("minecraft:facing_direction", V::S("west"))]))]);
+        h.put([7, Y, 16], data().stone);
+        h.run(k);
+        let s = h.e.save_text(&data().t, &mut h.w);
+        let mut e2 = Engine::new();
+        e2.load_text(&s, h.now);
+        h.e = e2;
+        h.run(20);
+        let head = h.w.log.iter().any(|(_, p, r)| *p == [10, Y, 16] && matches!(data().t.kind(*r), K::PistonHead { .. }));
+        assert!(head, "{k} tick 目に保存すると、観察者の後ろのピストンが伸びない\n{s}");
+    }
+}
+
+#[test]
+fn comparator_reads_copper_bulb_through_block() {
+    // #1521 Earth のクレーンゲーム: ボタンで切り替える銅の電球を、コンクリート越しのコンパレーターが読む。
+    // 電球が回路の中で切り替わったら、コンパレーターも切り替わる（光っていれば 15）
+    let mut h = H::new();
+    let comp = b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("west"))]);
+    let bulb = b("oxidized_copper_bulb", &[]);
+    let stone = b("white_concrete", &[]);
+    h.build(&[([9, Y, 0], bulb), ([10, Y, 0], stone), ([11, Y, 0], comp), ([12, Y, 0], wire())]);
+    assert!(matches!(h.kind([11, Y, 0]), K::Comparator { on: false, .. }));
+    // 電球に信号 → 光る → コンパレーターが点く
+    h.put([9, Y, 1], rsb());
+    h.run(10);
+    assert!(matches!(h.kind([9, Y, 0]), K::Bulb { lit: true, .. }));
+    assert!(matches!(h.kind([11, Y, 0]), K::Comparator { on: true, .. }));
+    assert_eq!(h.wire([12, Y, 0]), 15);
+    // 信号を外しても光ったまま（コンパレーターも点いたまま）
+    h.put([9, Y, 1], data().air);
+    h.run(10);
+    assert!(matches!(h.kind([11, Y, 0]), K::Comparator { on: true, .. }));
+    // もう一度信号 → 消える → コンパレーターも消える
+    h.put([9, Y, 1], rsb());
+    h.run(10);
+    assert!(matches!(h.kind([9, Y, 0]), K::Bulb { lit: false, .. }));
+    assert!(matches!(h.kind([11, Y, 0]), K::Comparator { on: false, .. }));
+    assert_eq!(h.wire([12, Y, 0]), 0);
+}
+
+#[test]
+fn two_pistons_same_block_no_dupe() {
+    // #1521: 東へ押すピストンと上へ押すピストンが、同じブロックを同じ tick に押す。
+    // BDS 1.26.70.3（/srv/bulk/work/crane-1521 の twopiston）: ブロックはどちらか一方へだけ動き、もう片方は伸びない。
+    // 前の KDS は東と上の両方に同じブロックができた（棚・石・彩釉テラコッタとも）
+    for blk in [data().stone, b("white_glazed_terracotta", &[("facing_direction", V::I(2))]), b("pale_oak_shelf", &[])] {
+        let mut h = H::new();
+        h.build(&[([10, Y, 0], b("piston", &[("facing_direction", V::I(4))])), ([11, Y - 1, 0], b("piston", &[("facing_direction", V::I(1))])), ([11, Y, 0], blk)]);
+        // 赤石ブロックは東へ押すピストンの下・上へ押すピストンの西（両方に同時に入る）
+        h.put([10, Y - 1, 0], rsb());
+        h.run(20);
+        let east = h.get([12, Y, 0]) == blk;
+        let up = h.get([11, Y + 1, 0]) == blk;
+        assert!(east ^ up, "どちらか一方だけへ動く（東 {east}・上 {up}）");
+    }
+}
+
+#[test]
+fn piston_skips_block_removed_before_move() {
+    // 伸びると決めた tick（段 0）の直後に押すブロックが壊されたら、行き先に作り直さない（人が壊した物と 2 つに増えない）
+    let mut h = H::new();
+    h.build(&[([11, Y, 20], b("piston", &[("facing_direction", V::I(4))])), ([12, Y, 20], data().stone)]);
+    h.put([10, Y, 20], rsb());
+    // 段 0 になるまで回す（State 1 の BlockActorData が出る）
+    let state1 = |h: &H| h.w.fx.iter().any(|f| matches!(f, Fx::Be(p, be) if *p == [11, Y, 20] && matches!(be.get("State"), Some(Value::Byte(1)))));
+    for _ in 0..10 {
+        h.run(1);
+        if state1(&h) {
+            break;
+        }
+    }
+    assert!(state1(&h), "段 0（State 1）になった");
+    assert_ne!(h.get([13, Y, 20]), data().stone);
+    h.put([12, Y, 20], data().air);
+    h.run(10);
+    assert_ne!(h.get([13, Y, 20]), data().stone, "壊した石が行き先に出てこない");
+    assert_ne!(h.get([12, Y, 20]), data().stone);
+}
+
+#[test]
+fn comparator_unknown_strength_uses_block_entity() {
+    // #1593 資源1 の金ブロックの装置: 全部を止めたクラフターを読むコンパレーター（強さ 9・点いている）を横に、
+    // 石越しにクラフター（9 か所が埋まった）を読むコンパレーター。BDS から移したワールドでは、横のコンパレーターの強さを
+    // KDS が覚えておらず（comp_out に無い）15 とみなして「後ろ 9 < 横 15」で点かなかった。
+    // BDS 1.26.70.3 は横 9・後ろ 9 で点き、クラフターが作った（ticket-ops/incident-1593-crafter）。
+    let mut h = H::new();
+    let crafter = |trig: bool| b("crafter", &[("orientation", V::S("north_up")), ("triggered_bit", V::B(trig))]);
+    let slots = |n: usize| -> Compound {
+        let mut c = Compound::default();
+        c.insert("id", Value::String("Crafter".into()));
+        let items: Vec<Value> = (0..n)
+            .map(|i| {
+                let mut it = Compound::default();
+                it.insert("Name", Value::String("minecraft:gold_ingot".into()));
+                it.insert("Count", Value::Byte(1));
+                it.insert("Slot", Value::Byte(i as i8));
+                Value::Compound(it)
+            })
+            .collect();
+        c.insert("Items", Value::List(10, items));
+        c
+    };
+    // 基準: 全部を止めた空のクラフター → 南向きに出すコンパレーター（点いている・記録の強さ 9）
+    let mut base = slots(0);
+    base.insert("disabled_slots", Value::Short(511));
+    let lit_comp = b("powered_comparator", &[("minecraft:cardinal_direction", V::S("north")), ("output_lit_bit", V::B(true))]);
+    let mut cbe = Compound::default();
+    cbe.insert("id", Value::String("Comparator".into()));
+    cbe.insert("OutputSignal", Value::Int(9));
+    // 読むコンパレーター（東から入り西へ出す）・石・9 か所が埋まったクラフター
+    let comp = b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("east"))]);
+    // 読み込んだときの形（エンジンを通さずに置く）
+    for (p, r) in [([10, Y, 0], crafter(false)), ([10, Y, 1], lit_comp), ([10, Y, 2], comp), ([11, Y, 2], b("smooth_stone", &[])), ([12, Y, 2], crafter(false)), ([9, Y, 2], wire())] {
+        h.w.m.insert(p, r);
+    }
+    h.w.bes.insert([10, Y, 0], base);
+    h.w.bes.insert([10, Y, 1], cbe);
+    h.w.bes.insert([12, Y, 2], slots(9));
+    // ホッパーが 9 か所目を入れた（中身だけ変わった）
+    let r = h.get([12, Y, 2]);
+    h.e.changed(&data().t, &mut h.w, [12, Y, 2], r, r, h.now);
+    h.run(10);
+    assert!(matches!(h.kind([10, Y, 2]), K::Comparator { on: true, .. }), "後ろ 9・横 9 で点く");
+    assert_eq!(h.wire([9, Y, 2]), 9);
+}
+
+/// 大きなドリップリーフ: 葉（head 1）だけが信号を受ける部品。信号が入ると傾きが none に戻り（tilt_up の音）、受けている間は is_powered
+#[test]
+fn big_dripleaf_power_resets_tilt() {
+    let leaf = |tilt: &str| b("big_dripleaf", &[("big_dripleaf_head", V::B(true)), ("big_dripleaf_tilt", V::S(tilt)), ("minecraft:cardinal_direction", V::S("south"))]);
+    let stem = b("big_dripleaf", &[("big_dripleaf_head", V::B(false)), ("big_dripleaf_tilt", V::S("none")), ("minecraft:cardinal_direction", V::S("south"))]);
+    let t = &data().t;
+    assert_eq!(t.kind(leaf("partial_tilt")), K::Dripleaf);
+    // 茎は信号を受けても何も起きない
+    assert_ne!(t.kind(stem), K::Dripleaf);
+    let mut h = H::new();
+    h.build(&[([12, Y, 0], leaf("partial_tilt"))]);
+    assert_eq!(state::get_s(&data().blocks, h.get([12, Y, 0]), "big_dripleaf_tilt"), Some("partial_tilt"));
+    assert!(!h.e.is_powered([12, Y, 0]));
+    h.put([11, Y, 0], rsb());
+    h.run(10);
+    assert_eq!(state::get_s(&data().blocks, h.get([12, Y, 0]), "big_dripleaf_tilt"), Some("none"));
+    assert!(h.e.is_powered([12, Y, 0]));
+    assert!(h.w.fx.iter().any(|f| matches!(f, Fx::Sound("tilt_up.big_dripleaf", ..))));
+    // 信号が切れれば、受けていない
+    h.put([11, Y, 0], data().air);
+    h.run(10);
+    assert!(!h.e.is_powered([12, Y, 0]));
+}
+
+#[test]
+fn observer_wire_block_piston_same_as_direct() {
+    // #1594 の現場の形: 観察者（南向き・出力は北）→ 北の粉（丸石の上）→ 丸石の南隣（観察者の真下）のピストン（南へ押す）。
+    // BDS 1.26.70.3（ticket-ops/incident-1594-cane/runs/b-lev）: 観察者が入って 2 tick 後にピストンが前のサトウキビを壊す（真後ろのピストンと同じ）
+    let mut h = H::new();
+    let pist = b("piston", &[("facing_direction", V::I(2))]); // 2 = 南（+z）。現場のピストンと同じ
+    h.build(&[
+        ([10, Y, 10], pist),
+        ([10, Y + 1, 10], b("observer", &[("minecraft:facing_direction", V::S("south"))])),
+        ([10, Y, 9], data().stone),
+        ([10, Y + 1, 9], wire()),
+    ]);
+    let t0 = h.now;
+    h.put([10, Y + 1, 11], data().stone);
+    h.run(20);
+    let on = h.first([10, Y + 1, 10], t0, |k| matches!(k, K::Observer { on: true, .. })).expect("観察者が入る");
+    let head = (8..=12)
+        .flat_map(|x| (8..=12).map(move |z| [x, Y, z]))
+        .filter_map(|q| h.first(q, t0, |k| matches!(k, K::PistonHead { .. })))
+        .min()
+        .expect("伸びる");
+    assert_eq!(head, on + 2, "頭は観察者の 2 tick 後（観察者が入った次の eval で粉とピストン）");
+}
+
+#[test]
+fn subtract_comparator_clock_first_pulse_is_2_ticks() {
+    // #1594 Earth のサトウキビの回収機の引き算クロック（レバー → 引き算のコンパレーター → 粉で横へ戻す → 粉の点 → 丸石 → ディスペンサー）。
+    // BDS 1.26.70.3（ticket-ops/incident-1594-cane/runs/b-lev）: コンパレーターが点いた tick に triggered、2 tick 後に切れ、以後 2 tick ごと。
+    // 前の KDS は強さだけの変化を次の eval に回していたので、最初だけ 4 tick 入ったままだった
+    let mut h = H::new();
+    let st = data().stone;
+    let comp = b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("south")), ("output_subtract_bit", V::B(true))]);
+    h.build(&[
+        ([12, Y, 10], comp),
+        ([12, Y, 9], wire()),
+        ([12, Y, 8], wire()),
+        ([13, Y, 9], wire()),
+        ([13, Y, 10], wire()),
+        ([11, Y, 8], st),
+        ([10, Y, 8], st),
+        ([11, Y + 1, 8], wire()),
+        ([10, Y + 1, 8], st),
+        ([10, Y + 2, 8], st),
+        ([10, Y + 1, 9], b("dispenser", &[("facing_direction", V::I(3))])),
+    ]);
+    let t0 = h.now;
+    h.put([12, Y, 11], rsb());
+    h.run(30);
+    let on = h.first([12, Y, 10], t0, |k| matches!(k, K::Comparator { on: true, .. })).expect("コンパレーターが点く");
+    let ds: Vec<(u64, bool)> = h
+        .w
+        .log
+        .iter()
+        .filter(|e| e.0 >= t0 && e.1 == [10, Y + 1, 9])
+        .filter_map(|e| if let K::Dispenser { on, .. } = data().t.kind(e.2) { Some((e.0 - t0, on)) } else { None })
+        .collect();
+    let want: Vec<(u64, bool)> = (0..8).map(|i| (on + 2 * i, i % 2 == 0)).collect();
+    assert_eq!(ds[..8], want[..], "{ds:?}");
 }

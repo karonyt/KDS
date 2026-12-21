@@ -18,7 +18,7 @@ const SPKI_P384_PREFIX_LEN: usize = 23;
 
 #[derive(Default)]
 struct Keys {
-    rsa: HashMap<String, rsa::RsaPublicKey>,
+    rsa: HashMap<String, rsa::PublicKey>,
     fetched: Option<Instant>,
 }
 
@@ -89,8 +89,7 @@ impl Verifier {
                 continue;
             }
             let (Some(kid), Some(n), Some(e)) = (k["kid"].as_str(), k["n"].as_str(), k["e"].as_str()) else { continue };
-            let key = rsa::RsaPublicKey::new(rsa::BigUint::from_bytes_be(&b64url(n)?), rsa::BigUint::from_bytes_be(&b64url(e)?))
-                .map_err(|e| format!("RSA 鍵: {e}"))?;
+            let key = rsa_public_key(&b64url(n)?, &b64url(e)?)?;
             rsa_keys.insert(kid.to_string(), key);
         }
         let n = rsa_keys.len();
@@ -111,8 +110,6 @@ impl Verifier {
 
     /// OIDC の ID トークンを確かめて、中身を返す。
     pub fn verify_oidc(&self, tok: &str) -> Result<Value, String> {
-        use rsa::pkcs1v15::{Signature, VerifyingKey};
-        use rsa::signature::Verifier as _;
         let j = split_jwt(tok)?;
         if j.header["alg"] != "RS256" {
             return Err(format!("alg が RS256 でない: {}", j.header["alg"]));
@@ -131,10 +128,7 @@ impl Verifier {
                 self.keys.read().unwrap().rsa.get(&kid).cloned().ok_or(format!("知らない kid: {kid}"))?
             }
         };
-        let sig = Signature::try_from(j.signature.as_slice()).map_err(|e| format!("署名の形: {e}"))?;
-        VerifyingKey::<sha2::Sha256>::new(key)
-            .verify(j.signing_input.as_bytes(), &sig)
-            .map_err(|_| "認証サービスの署名が合わない".to_string())?;
+        verify_rs256(key, j.signing_input.as_bytes(), &j.signature)?;
         if j.claims["iss"] != ISSUER {
             return Err(format!("iss が違う: {}", j.claims["iss"]));
         }
@@ -149,6 +143,21 @@ impl Verifier {
         check_times(&j.claims)?;
         Ok(j.claims)
     }
+}
+
+/// JWK の n・e（大きい方が先のバイト列）から RSA の公開鍵を作る。
+/// 公開の値なので、一定時間でない読み方（vartime）でよい。
+fn rsa_public_key(n: &[u8], e: &[u8]) -> Result<rsa::PublicKey, String> {
+    rsa::PublicKey::new(rsa::BoxedUint::from_be_slice_vartime(n), rsa::BoxedUint::from_be_slice_vartime(e)).map_err(|e| format!("RSA 鍵: {e}"))
+}
+
+/// RS256（PKCS#1 v1.5 ＋ SHA-256）の署名を確かめる。
+/// rsa 0.10 は sha2 0.11 を使うので、ハッシュは rsa が出している rsa::sha2 を使う（このクレートの sha2 0.10 とは型が違う）。
+fn verify_rs256(key: rsa::PublicKey, msg: &[u8], sig: &[u8]) -> Result<(), String> {
+    use rsa::pkcs1v15::{Signature, VerifyingKey};
+    use rsa::signature::Verifier as _;
+    let sig = Signature::try_from(sig).map_err(|e| format!("署名の形: {e}"))?;
+    VerifyingKey::<rsa::sha2::Sha256>::new(key).verify(msg, &sig).map_err(|_| "認証サービスの署名が合わない".to_string())
 }
 
 /// base64 の SPKI（P-384）から公開鍵を作る。
@@ -184,4 +193,34 @@ pub fn uuid_from_xuid(xuid: &str) -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     let x: String = b.iter().map(|v| format!("{v:02x}")).collect();
     format!("{}-{}-{}-{}-{}", &x[0..8], &x[8..12], &x[12..16], &x[16..20], &x[20..32])
+}
+
+#[cfg(test)]
+mod rsa_tests {
+    use super::*;
+    use rsa::signature::Signer as _;
+    use rsa::traits::PublicKeyParts as _;
+
+    /// rsa 0.10 へ上げたときの試験: n・e のバイト列から鍵を作り、RS256 の署名が通る／書き換えると通らない
+    #[test]
+    fn rs256_roundtrip() {
+        let k = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
+        let pubk = rsa_public_key(&k.as_public_key().n_bytes(), &k.as_public_key().e_bytes()).unwrap();
+        let msg = b"eyJhbGciOiJSUzI1NiJ9.eyJ4bmFtZSI6InRlc3QifQ";
+        let sig: rsa::pkcs1v15::Signature = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(k).sign(msg);
+        let sig = Box::<[u8]>::from(sig);
+        assert!(verify_rs256(pubk.clone(), msg, &sig).is_ok());
+        assert!(verify_rs256(pubk.clone(), b"eyJhbGciOiJSUzI1NiJ9.eyJ4bmFtZSI6ImV2aWwifQ", &sig).is_err());
+        let mut bad = sig.to_vec();
+        bad[10] ^= 1;
+        assert!(verify_rs256(pubk, msg, &bad).is_err());
+    }
+
+    /// 本物の認証サービスの公開鍵を取って読めるか（ネットが要るので普段は飛ばす）
+    #[test]
+    #[ignore]
+    fn jwks_live() {
+        let n = Verifier::default().refresh().unwrap();
+        assert!(n > 0);
+    }
 }

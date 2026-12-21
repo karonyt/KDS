@@ -101,18 +101,61 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             }
         }
         let x = m.list.get(&g).unwrap();
-        // 2. 敵のモブ
-        let prey = x.ai.x.prey.and_then(|r| m.list.get(&r)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && d2(t.pos, pos) <= (RANGE * 1.5).powi(2)).map(|t| (t.rid, t.pos, t.def().width));
-        let prey = prey.or_else(|| {
-            m.list
+        // 2. 敵のモブ（BDS の iron_golem.json: nearest_attackable_target は must_see・must_reach。12/19 #1545 資源1:
+        //    床下に閉じ込めたゾンビ（見えない・行けない）をいちばん近い敵として選び続け、そばのスライムを殴りに行かなかった。
+        //    BDS 1.26.70.3 は同じ形（床下 7 段の石の中のゾンビ・10 ブロック先の大きいスライム）でスライムを 15 秒で倒した）
+        let gid = x.rid;
+        let eye = [pos[0], pos[1] + GOLEM_EYE, pos[2]];
+        // 今の相手: 生きていて 24 以内なら続ける。ただし見えない間が 3 秒（must_see_forget_duration の既定）続いたら・
+        // 道が尽きて止まったまま届かない所にいるなら捨てる
+        let cur = x.ai.x.prey.and_then(|r| m.list.get(&r)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && d2(t.pos, pos) <= (RANGE * 1.5).powi(2)).map(|t| (t.rid, t.pos, t.def().width, t.def().height));
+        let mut keep = None;
+        if let Some((r, tp, tw, th)) = cur {
+            let seen = more::clear_line(m.terrain_in(dim), shared, eye, [tp[0], tp[1] + th * 0.5, tp[2]]);
+            let x = m.list.get_mut(&g).unwrap();
+            if seen {
+                x.ai.x.cd2 = 0;
+            } else if x.ai.x.cd2 == 0 {
+                x.ai.x.cd2 = age + 60;
+            }
+            let lost = x.ai.x.cd2 != 0 && age >= x.ai.x.cd2;
+            let stalled = x.ai.goal.is_none() && x.ai.path.is_empty() && d2(tp, pos) > (1.4 / 2.0 + tw / 2.0 + 1.5).powi(2);
+            if !lost && !(stalled && !reachable(m, shared, dim, pos, tp, tw)) {
+                keep = Some((r, tp, tw));
+            } else if dbg() {
+                eprintln!("ゴーレム {gid}: 相手 {r} を捨てた（見えない {lost}・止まって届かない {stalled}）");
+            }
+        }
+        let prey = keep.or_else(|| {
+            // 近い順に、見えて（目から相手の体の真ん中へ）・歩いて届く最初の敵。道を探すのは近い 4 体まで
+            let mut c: Vec<(u64, [f32; 3], f32, f32, bool)> = m
+                .list
                 .values()
-                .filter(|t| t.dim == dim && t.dead.is_none() && !t.boss && t.raid_id == 0 && t.def().category == "monster" && t.def().id != "minecraft:creeper" && d2(t.pos, pos) <= RANGE * RANGE)
-                .min_by(|a, b| d2(a.pos, pos).total_cmp(&d2(b.pos, pos)))
-                .map(|t| (t.rid, t.pos, t.def().width))
-                .or_else(|| {
-                    // 襲撃者も狙う（村を守る）
-                    m.list.values().filter(|t| t.dim == dim && t.dead.is_none() && t.raid_id != 0 && d2(t.pos, pos) <= RANGE * RANGE).min_by(|a, b| d2(a.pos, pos).total_cmp(&d2(b.pos, pos))).map(|t| (t.rid, t.pos, t.def().width))
-                })
+                .filter(|t| t.dim == dim && t.dead.is_none() && t.health > 0.0 && !t.boss && t.raid_id == 0 && t.def().category == "monster" && t.def().id != "minecraft:creeper" && d2(t.pos, pos) <= RANGE * RANGE)
+                .map(|t| (t.rid, t.pos, t.def().width, t.def().height, false))
+                .collect();
+            if c.is_empty() {
+                // 襲撃者も狙う（村を守る）
+                c = m.list.values().filter(|t| t.dim == dim && t.dead.is_none() && t.raid_id != 0 && d2(t.pos, pos) <= RANGE * RANGE).map(|t| (t.rid, t.pos, t.def().width, t.def().height, true)).collect();
+            }
+            c.sort_by(|a, b| d2(a.1, pos).total_cmp(&d2(b.1, pos)));
+            let mut tried = 0;
+            for (r, tp, tw, th, _) in c {
+                if !more::clear_line(m.terrain_in(dim), shared, eye, [tp[0], tp[1] + th * 0.5, tp[2]]) {
+                    continue;
+                }
+                if tried >= 4 {
+                    break;
+                }
+                tried += 1;
+                if reachable(m, shared, dim, pos, tp, tw) {
+                    if let Some(x) = m.list.get_mut(&g) {
+                        x.ai.x.cd2 = 0;
+                    }
+                    return Some((r, tp, tw));
+                }
+            }
+            None
         });
         let x = m.list.get_mut(&g).unwrap();
         match prey {
@@ -161,6 +204,24 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             }
         }
     }
+}
+
+/// 目の高さ（体の高さ 2.9 × 0.85。iron_golem.json の collision_box）
+const GOLEM_EYE: f32 = 2.465;
+
+/// 歩いて殴れる所まで行けるか（must_reach）: 道の終わりが、殴れる広さ（幅の半分 + 相手の幅の半分 + 1）+ 0.5 の中で、
+/// 高さの差が 3 より小さい（統合版のゴーレムは 3 ブロック以上上の相手を殴れない: minecraft.wiki「Iron Golem」）。
+/// 道は体の高さ 3 マス（2.9）で探す（ai.rs の go_to と同じ）
+fn reachable(m: &mut Mobs, shared: &Shared, dim: i32, from: [f32; 3], to: [f32; 3], tw: f32) -> bool {
+    // 体の幅 1.4 は 2 マス（ai.rs の go_to と同じ道の点・path::wide_of）
+    let wide = path::wide_of(1.4);
+    let start = path::node_of(from, wide);
+    let goal = path::node_of(to, wide);
+    let route = path::with_wide(wide, || path::find(m.terrain_in(dim), shared, start, goal, 3, true, 400));
+    let end = route.last().map(|&e| path::center_of(e, wide)).unwrap_or(from);
+    let r = 1.4 / 2.0 + tw / 2.0 + 1.0 + 0.5;
+    let (dx, dz, dy) = (end[0] - to[0], end[2] - to[2], to[1] - end[1]);
+    dx * dx + dz * dz <= r * r && dy < 3.0 && dy > -3.0
 }
 
 /// 花の確率の分母（試験用に KARO_GOLEM_FLOWER=1 で毎回）

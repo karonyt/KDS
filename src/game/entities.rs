@@ -1,5 +1,11 @@
 //! 落ちている物（アイテムのエンティティ）。落ちる・止まる・拾われる・消える。
 //! 数値は dragonfly の entity/item.go（重力 0.04・空気抵抗 0.02・拾えるまで 0.5 秒/捨てた物は 2 秒・5 分で消える）。
+//!
+//! 残し方（12/18 #1577）: Minecraft Wiki「Item (entity)」の Despawning: "Items despawn after 6000 game ticks (5 minutes) of being
+//! in a loaded, entity-ticking chunk." "The 5-minute timer is paused when the chunk is unloaded or no longer processing entities."
+//! なので、年齢と動きはエンティティを動かすチャンク（mobs の near_set・/tickingarea。Mobs::ticks_chunk）の中だけで進め、
+//! チャンクを手放すときはモブと同じチャンクの記録（0x32）へ minecraft:item として書き、読み込んだとき戻す（mobs/mod.rs store_chunk・load_chunk）。
+//! 前はメモリの一覧だけで持ち、人のいない所でも 5 分で消え、止めて起こすと（handoff-entities.nbt が無いと）消えていた。
 
 use super::items::{Stack, Tables};
 use super::players::Outbox;
@@ -17,13 +23,16 @@ pub struct ItemEntity {
     pub pickup_delay: u32,
     pub age: u32,
     pub on_ground: bool,
-    /// 最後にいた水のマス（新しい水のマスに入ったら、慣性を捨てて水の流れだけで動く。12/16 運営「新しい水に入ると慣性が無視されるように」）
-    water_cell: Option<[i32; 3]>,
     sent_pos: [f32; 3],
     /// 次元（src/game/dim.rs）
     pub dim: i32,
     /// 体力（爆発で減り、0 で消える。BDS と同じ 5）
     pub health: f32,
+    /// この物を出してある人（AddItemActor を送った相手）。動き・拾う・消すはこの人たちにだけ送る。
+    /// 12/21 クライアントのラグ: 前は同じ次元の全員へ出して動きも送っていて、Earth で 1 人あたり毎秒 MoveActorAbsolute 約 250 が届いていた。
+    /// そのチャンクを持っている人（wants_chunk_in）にだけ出す（持っていないチャンクの物は画面に出ないので見た目は変わらない）。
+    /// 10 tick ごとに見直す（show_items）
+    pub viewers: std::collections::HashSet<ConnId>,
 }
 
 #[derive(Default)]
@@ -35,14 +44,81 @@ pub struct Entities {
     pub mobs: super::mobs::Mobs,
     /// 落ちている物をまとめる間隔の数え
     merge_tick: u32,
+    /// 落ちている物を出す・消す見直しの数え（show_items）
+    vis_tick: u64,
+}
+
+/// 落とし物のいるチャンク
+pub fn item_chunk(e: &ItemEntity) -> (i32, i32) {
+    ((e.pos[0].floor() as i32) >> 4, (e.pos[2].floor() as i32) >> 4)
+}
+
+/// チャンクの記録に書く形（BDS の minecraft:item と同じ。Minecraft Wiki「Bedrock Edition level format/Entity format」の Item entity:
+/// Age(Short)・Health(Short)・Item・OwnerID(Long) と共通の identifier・Pos・Motion・Rotation・UniqueID。bds_export.rs の ground_entity と同じ欄）。
+/// PickupDelay は KDS が読み戻すために足す（BDS は知らない欄を読み飛ばす）。
+pub fn item_nbt(e: &ItemEntity, shared: &Shared) -> crate::proto::nbt::Compound {
+    use crate::proto::nbt::{Compound, Value};
+    let f3 = |v: [f32; 3]| Value::List(5, v.iter().map(|x| Value::Float(*x)).collect());
+    let mut it = super::inventory::stack_to_nbt(&e.stack, 0, &shared.tables, &shared.blocks);
+    it.0.retain(|(n, _)| n != "Slot");
+    let mut c = Compound::new();
+    c.insert("Age", Value::Short(e.age.min(i16::MAX as u32) as i16));
+    c.insert("Health", Value::Short(e.health.round().clamp(0.0, 5.0) as i16));
+    c.insert("Item", Value::Compound(it));
+    c.insert("Motion", f3(e.vel));
+    c.insert("OwnerID", Value::Long(-1));
+    c.insert("OwnerNew", Value::Long(-1));
+    c.insert("PickupDelay", Value::Short(e.pickup_delay.min(i16::MAX as u32) as i16));
+    c.insert("Pos", f3(e.pos));
+    c.insert("Rotation", Value::List(5, vec![Value::Float(0.0), Value::Float(0.0)]));
+    c.insert("Tags", Value::List(8, vec![]));
+    c.insert("UniqueID", Value::Long(e.rid as i64));
+    c.insert("definitions", Value::List(8, vec![]));
+    c.insert("identifier", Value::String(super::mobs::ITEM_ID.into()));
+    c
+}
+
+fn nbt_f3(c: &crate::proto::nbt::Compound, k: &str) -> Option<[f32; 3]> {
+    use crate::proto::nbt::Value;
+    match c.get(k) {
+        Some(Value::List(_, l)) if l.len() == 3 => {
+            let g = |i: usize| match l[i] {
+                Value::Float(x) => x,
+                Value::Double(x) => x as f32,
+                _ => 0.0,
+            };
+            Some([g(0), g(1), g(2)])
+        }
+        _ => None,
+    }
 }
 
 impl ItemEntity {
     /// サーバーが位置を変えた（ピストンで押された）: 全員へ送る
-    pub fn resend(&mut self, sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
+    pub fn resend(&mut self, _sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
         self.sent_pos = self.pos;
-        broadcast(sessions, out, &move_actor_absolute(self.rid, self.pos, self.on_ground));
+        to_viewers(out, &self.viewers, &move_actor_absolute(self.rid, self.pos, self.on_ground));
     }
+
+    /// 出してある人へ（動き・拾う・数・消す）
+    pub fn send_viewers(&self, out: &mut Outbox, p: &[u8]) {
+        to_viewers(out, &self.viewers, p);
+    }
+}
+
+fn to_viewers(out: &mut Outbox, viewers: &std::collections::HashSet<ConnId>, p: &[u8]) {
+    for &v in viewers {
+        out.push(v, p);
+    }
+}
+
+/// その人に落ちている物を出すか: 物のチャンクを持っている（送ってある）人
+fn item_visible(s: &Session, e: &ItemEntity) -> bool {
+    let (cx, cz) = item_chunk(e);
+    s.state == super::session::State::InGame && s.wants_chunk_in(e.dim, cx, cz)
+}
+
+impl ItemEntity {
 }
 
 fn write_item_metadata(w: &mut Writer) {
@@ -93,49 +169,125 @@ fn move_actor_absolute(rid: u64, pos: [f32; 3], on_ground: bool) -> Vec<u8> {
 }
 
 /// 今の次元（src/game/dim.rs）にいる人へ
-fn broadcast(sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: &[u8]) {
-    out.broadcast(sessions, p, None);
-}
 
 impl Entities {
     /// 物を出す（pickup_delay は tick）。pos は物の真ん中（底から ITEM_HALF 上。BDS と同じ）。
     pub fn spawn_item(&mut self, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, stack: Stack, pos: [f32; 3], vel: [f32; 3], pickup_delay: u32) {
-        if stack.is_empty() {
-            return;
+        // スクリプトの entitySpawn（新しく出た物だけ。記録・引き継ぎから戻す物は出さない）。釣った魚もここを通る（#1602）
+        if let Some(rid) = self.spawn_item_as(shared, sessions, out, stack, pos, vel, pickup_delay, None) {
+            crate::script::events::other_spawned(rid, "minecraft:item", pos, super::dim::current());
         }
-        let rid = shared.next_entity_id();
-        let mut s = stack;
-        s.stack_id = 0;
-        let e = ItemEntity { rid, pos, vel, stack: s, pickup_delay, age: 0, on_ground: false, water_cell: None, sent_pos: pos, dim: super::dim::current(), health: 5.0 };
-        broadcast(sessions, out, &add_item_actor(&e, &shared.tables));
-        self.items.insert(rid, e);
     }
 
-    /// 入ってきた人に、その人の次元（今の次元）にある物を見せる。
-    pub fn show_all(&self, shared: &Shared, id: ConnId, out: &mut Outbox) {
-        let d = super::dim::current();
-        for e in self.items.values().filter(|e| e.dim == d) {
-            out.push(id, add_item_actor(e, &shared.tables));
+    /// 番号を決めて出す（記録・引き継ぎから戻すとき。いま使われていない、JS の数で表せる番号だけ使う）。出した番号を返す
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_item_as(&mut self, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, stack: Stack, pos: [f32; 3], vel: [f32; 3], pickup_delay: u32, reuse: Option<u64>) -> Option<u64> {
+        if stack.is_empty() {
+            return None;
         }
+        let rid = match reuse {
+            Some(u) if u > 0 && u < (1 << 53) && !self.items.contains_key(&u) && !self.mobs.list.contains_key(&u) => {
+                shared.bump_entity_id(u);
+                u
+            }
+            _ => shared.next_entity_id(),
+        };
+        let mut s = stack;
+        s.stack_id = 0;
+        let mut e = ItemEntity { rid, pos, vel, stack: s, pickup_delay, age: 0, on_ground: false, sent_pos: pos, dim: super::dim::current(), health: 5.0, viewers: Default::default() };
+        let add = add_item_actor(&e, &shared.tables);
+        for (&id, o) in sessions.iter() {
+            if item_visible(o, &e) {
+                out.push(id, &add);
+                e.viewers.insert(id);
+            }
+        }
+        self.items.insert(rid, e);
+        Some(rid)
+    }
+
+    /// チャンクの記録の minecraft:item を 1 つ出す（今の次元。mobs::tick から）。同じ番号の物がこの次元にもう出ていれば出さない
+    /// （入れ替えで引き継いだ物が、あとで読んだチャンクの記録にもある）。
+    pub fn restore_item(&mut self, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, c: &crate::proto::nbt::Compound) -> bool {
+        let d = super::dim::current();
+        let uid = c.int("UniqueID").filter(|&u| u > 0).map(|u| u as u64);
+        let Some(it) = c.compound("Item") else { return false };
+        let Some((_, st)) = super::inventory::stack_from_nbt(it, &shared.tables) else { return false };
+        // 同じ番号の同じ種類の物がこの次元にもう出ていれば、それが本人（引き継いだ物・記録へ書いたあとも手元にいた物）
+        if uid.is_some_and(|u| self.items.get(&u).is_some_and(|e| e.dim == d && e.stack.same_kind(&st))) {
+            return false;
+        }
+        let Some(pos) = nbt_f3(c, "Pos") else { return false };
+        let vel = nbt_f3(c, "Motion").unwrap_or([0.0; 3]);
+        let delay = c.int("PickupDelay").unwrap_or(0).max(0) as u32;
+        let Some(rid) = self.spawn_item_as(shared, sessions, out, st, pos, vel, delay, uid) else { return false };
+        if let Some(e) = self.items.get_mut(&rid) {
+            e.age = c.int("Age").unwrap_or(0).max(0) as u32;
+            if let Some(h) = c.int("Health").filter(|&h| h > 0) {
+                e.health = h as f32;
+            }
+        }
+        true
+    }
+
+    /// 記録へ書いた落とし物を手放す（見ている人から消す）
+    pub fn forget_items(&mut self, _sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rids: &[u64]) {
+        for rid in rids {
+            if let Some(e) = self.items.remove(rid) {
+                e.send_viewers(out, &pk::remove_actor(*rid as i64));
+            }
+        }
+    }
+
+    /// 入ってきた人に、その人の次元（今の次元）にある物を見せる。落ちている物は、チャンクが届いてから show_items が出す
+    pub fn show_all(&self, _shared: &Shared, id: ConnId, out: &mut Outbox) {
+        let d = super::dim::current();
         self.orbs.show_all(id, d, out);
     }
 
+    /// 落ちている物を出す・消す（10 tick ごとに 1 回ずつ、物ごとにずらす。新しく出た物は spawn で出してある）
+    fn show_items(&mut self, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
+        self.vis_tick = self.vis_tick.wrapping_add(1);
+        let t = self.vis_tick;
+        for e in self.items.values_mut() {
+            if (t + e.rid) % 10 != 0 {
+                continue;
+            }
+            e.viewers.retain(|v| sessions.get(v).is_some_and(|s| s.state == super::session::State::InGame));
+            for (&id, o) in sessions.iter() {
+                let see = item_visible(o, e);
+                if see && !e.viewers.contains(&id) {
+                    out.push(id, add_item_actor(e, &shared.tables));
+                    e.viewers.insert(id);
+                } else if !see && e.viewers.remove(&id) {
+                    out.push(id, pk::remove_actor(e.rid as i64));
+                }
+            }
+        }
+    }
+
     /// 次元を変えた人へ: 前の次元の物を消し、新しい次元の物を見せる（モブは mobs の見える範囲の処理が入れ替える）。
-    pub fn dim_changed(&self, shared: &Shared, id: ConnId, old: i32, new: i32, out: &mut Outbox) {
-        for e in self.items.values().filter(|e| e.dim == old) {
-            out.push(id, pk::remove_actor(e.rid as i64));
+    pub fn dim_changed(&mut self, _shared: &Shared, id: ConnId, old: i32, new: i32, out: &mut Outbox) {
+        // 前の次元で出してあった物を消す（新しい次元の物はチャンクが届いてから show_items が出す）
+        for e in self.items.values_mut() {
+            if e.viewers.remove(&id) {
+                out.push(id, pk::remove_actor(e.rid as i64));
+            }
         }
         self.orbs.hide_all(id, old, out);
-        for e in self.items.values().filter(|e| e.dim == new) {
-            out.push(id, add_item_actor(e, &shared.tables));
-        }
         self.orbs.show_all(id, new, out);
     }
 
     /// 1 tick 進める。
     pub fn tick(&mut self, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
         let mut gone = vec![];
+        // エンティティを動かさないチャンク（人から tick-distance の外。見える距離の中なので手放してはいない）の物は、年齢も動きも止める
+        // （Minecraft Wiki Item (entity): "The 5-minute timer is paused when the chunk is unloaded or no longer processing entities."）
+        let frozen: std::collections::HashSet<u64> = self.items.values().filter(|e| !self.mobs.ticks_chunk(shared, e.dim, item_chunk(e))).map(|e| e.rid).collect();
         for e in self.items.values_mut() {
+            if frozen.contains(&e.rid) {
+                continue;
+            }
             // 物の次元で動かす（src/game/dim.rs）
             let _dim = super::dim::enter(e.dim);
             let world = shared.world();
@@ -148,6 +300,8 @@ impl Entities {
                 continue;
             }
             // 水（流れに押される・浮く。src/game/fluid_push.rs）
+            // 埋まった物を横へ押し出している tick（下の着地で、もう重なっているブロックの上へは乗せない）
+            let mut side_push = false;
             let wet = world.and_then(|w| {
                 // 2 層目の水（ボタンなどに水を含ませた水源）も水として見る（fluid_push::merge）
                 let mut get = |q: [i32; 3]| super::fluid_push::merge(shared, w.layers_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or((shared.air, shared.air)));
@@ -158,7 +312,11 @@ impl Entities {
             // 隣が丸ごとのブロックでない向きのうち、面までいちばん近い方へ 0.1〜0.3。下へは出さない）。
             // 前は埋まったまま止まり、満タンの巣をディスペンサーで刈ったハニカムが巣の中に残っていた（12/14 運営報告）
             if let Some(w) = world {
-                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                // ピストンの頭（piston_arm_collision）は押し出しの相手にしない（下の is_arm を参照）
+                let mut get = |q: [i32; 3]| {
+                    let r = w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    if is_arm(shared, r) { shared.air } else { r }
+                };
                 if super::fluid_push::box_hits(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF) {
                     let f = 0.1 + ((e.rid.wrapping_mul(2654435761) >> 8) % 1000) as f32 / 1000.0 * 0.2;
                     // 真ん中が空いていて端だけ掛かっている物は、いちばん近い横の境目まで寄せるだけ（BDS 1.26.70.3: 落ちた物の隣に
@@ -166,6 +324,7 @@ impl Entities {
                     if let Some(q) = edge_shift(shared, &mut get, e.pos) {
                         e.pos = q;
                     } else if let Some((axis, sign)) = closest_space(shared, &mut get, e.pos) {
+                        side_push = axis != 1;
                         // 出口（隣のマスに箱がちょうど出る位置 + 0.125）までの残りの 1/4 ずつ（BDS 1.26.70.3: 囲いの中で埋めた物は
                         // 上へ 0.27・0.21・0.16・0.12… と 3/4 ずつ減って上に乗り、跳ねない）
                         let b = (e.pos[axis] - sign * ITEM_HALF).floor(); // 抜け出そうとしているマス（後ろの端のマス）
@@ -190,21 +349,20 @@ impl Entities {
             if !e.on_ground || e.vel.iter().any(|v| v.abs() > 1e-3) || wet.is_some_and(|(d, f)| d > 0.0 && f != [0.0; 3] || d > super::fluid_push::FLOAT_DEPTH) {
                 match wet {
                     Some((depth, f)) if depth > 0.0 => {
-                        // 新しい水のマスに入ったら、前の水で付いた横の速さ（押す力・慣性）を捨てる（そのマスの水の流れだけで動く。流れが 0 のマスでは捨てず維持する。12/16 運営）
-                        let cell = [e.pos[0].floor() as i32, e.pos[1].floor() as i32, e.pos[2].floor() as i32];
-                        if e.water_cell != Some(cell) {
-                            if e.water_cell.is_some() && f != [0.0; 3] {
-                                e.vel[0] = 0.0;
-                                e.vel[2] = 0.0;
-                            }
-                            e.water_cell = Some(cell);
+                        // マスが変わっても横の速さはそのまま（水路で速くなり、水から出ても勢いのまま飛ぶ）。
+                        // BDS 1.26.70.3 で測った（ticket-ops/incident-1588/water/t2）: 長さ 5 の水路で 1 tick の動きが 0.045 → 0.229 と
+                        // マスをまたいでも増え続け、段の端から 0.28 の勢いで出て 7 ブロック先に落ちた。12/16 に試しで入れた
+                        // 「新しい水のマスに入ったら横の速さを捨てる」（f20b9dcc）は、マスごとに 0 に戻るので水路で 0.14 までしか速くならず、
+                        // 段の端の落ちる水のマスでも 0 になって真下へ落ちていた（#1588「水流のアイテムが空中に出ると慣性なしで真下に落ちる」）
+                        super::fluid_push::item_in_water(&mut e.vel, depth, f);
+                        // 泡の柱（ソウルサンドで上・マグマで下）に押される（mobs/physics.rs の bubble_push と同じ式。泡の柱は
+                        // 表では丸ごとの箱で、前は物が柱の上に乗って止まっていた。12/18 #1566 で箱を外したので、押しも入れる）
+                        if let Some(w) = world {
+                            let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                            super::mobs::physics::bubble_push_with(&mut get, shared, [e.pos[0], e.pos[1] - ITEM_HALF, e.pos[2]], 2.0 * ITEM_HALF, 2.0 * ITEM_HALF, &mut e.vel);
                         }
-                        super::fluid_push::item_in_water(&mut e.vel, depth, f)
                     }
-                    _ => {
-                        e.water_cell = None;
-                        e.vel[1] -= 0.04
-                    }
+                    _ => e.vel[1] -= 0.04,
                 }
                 let mut np = [e.pos[0] + e.vel[0], e.pos[1] + e.vel[1], e.pos[2] + e.vel[2]];
                 // 横の当たり判定（壁を抜けない。前は見ておらず、水路の終わりの壁を抜けていた）
@@ -222,6 +380,43 @@ impl Entities {
                         e.vel[2] = 0.0;
                     }
                 }
+                // 上の当たり判定（頭の上のブロックの箱の下面で止める）。12/19 #1588: 前は上へは見ておらず、上向きの速さ（壊した
+                // ブロックの落とし物・下向きのドロッパー・ディスペンサーは上へ 0.2）で天井や出したドロッパーの中へ入り、埋まった物の
+                // 押し出し（周りが丸ごとのブロックなら上）で石の柱を地上まで上っていた（Earth: 天井のシュルカーボックスを壊すと
+                // 上の地面に出た・下向きのドロッパーの物が上に出た）。BDS 1.26.70.3 は天井で止まって下へ落ちる（tools: ticket-ops/incident-1588/swimdrop）
+                if e.vel[1] > 0.0 {
+                    if let Some(w) = world {
+                        let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                        let stuck = super::fluid_push::box_hits(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF);
+                        if !stuck {
+                            let e2 = 0.001;
+                            let (lo, hi) = ([np[0] - ITEM_HALF + e2, np[2] - ITEM_HALF + e2], [np[0] + ITEM_HALF - e2, np[2] + ITEM_HALF - e2]);
+                            let (top, old_top) = (np[1] + ITEM_HALF, e.pos[1] + ITEM_HALF);
+                            let mut ceil: Option<f32> = None;
+                            for by in (old_top.floor() as i32)..=(top.floor() as i32) {
+                                for bx in lo[0].floor() as i32..=hi[0].floor() as i32 {
+                                    for bz in lo[1].floor() as i32..=hi[1].floor() as i32 {
+                                        let h = get([bx, by, bz]);
+                                        for b in shared.tables.boxes(h, shared.air) {
+                                            let (x0, x1, z0, z1) = (bx as f32 + b[0], bx as f32 + b[3], bz as f32 + b[2], bz as f32 + b[5]);
+                                            if !(lo[0] < x1 && hi[0] > x0 && lo[1] < z1 && hi[1] > z0) {
+                                                continue;
+                                            }
+                                            let under = by as f32 + b[1];
+                                            if top > under && old_top <= under + e2 && ceil.is_none_or(|c| under < c) {
+                                                ceil = Some(under);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(c) = ceil {
+                                np[1] = c - ITEM_HALF;
+                                e.vel[1] = 0.0;
+                            }
+                        }
+                    }
+                }
                 // 下の当たり判定（足元のブロックの箱の上面）。位置は物の真ん中（底 + ITEM_HALF。BDS と同じ）
                 e.on_ground = false;
                 if let Some(w) = world {
@@ -237,14 +432,21 @@ impl Entities {
                         for bx in lo[0].floor() as i32..=hi[0].floor() as i32 {
                             for bz in lo[1].floor() as i32..=hi[1].floor() as i32 {
                                 let h = w.block_at([bx, by, bz], &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                                let arm = is_arm(shared, h);
                                 for b in shared.tables.boxes(h, shared.air) {
                                     let (x0, x1, z0, z1) = (bx as f32 + b[0], bx as f32 + b[3], bz as f32 + b[2], bz as f32 + b[5]);
                                     if !(lo[0] < x1 && hi[0] > x0 && lo[1] < z1 && hi[1] > z0) {
                                         continue;
                                     }
+                                    // 前の tick にもう頭の箱の中にいた物・横へ押し出している物がもう重なっている箱は、その上へ乗せない（抜けて落ちる）。
+                                    // 前は 0.6 の余裕で、ガラスに押し込まれた物がガラスの上（3 段目）へ乗せられていた（#1594）
+                                    if (arm || side_push) && already_inside(e.pos, [bx as f32 + b[0], by as f32 + b[1], bz as f32 + b[2]], [x1, by as f32 + b[4], z1]) {
+                                        continue;
+                                    }
                                     let top = by as f32 + b[4];
                                     // 前から見ていた 2 マスは今までどおり 0.6 の余裕。飛び越えたマスは、前の tick に上面より上にいたときだけ
-                                    let tol = if by >= bot.floor() as i32 - 1 && by <= bot.floor() as i32 { 0.6 } else { 0.001 };
+                                    // 頭の箱と、横へ押し出している物は 0.6 の余裕を使わない（横から頭の板へ入った物を頭の上へ持ち上げていた。#1594）
+                                    let tol = if !(arm || side_push) && by >= bot.floor() as i32 - 1 && by <= bot.floor() as i32 { 0.6 } else { 0.001 };
                                     if e.vel[1] <= 0.0 && bot < top && old_bot >= top - tol && land.is_none_or(|l| top > l) {
                                         land = Some(top);
                                     }
@@ -282,7 +484,7 @@ impl Entities {
                 let moved: f32 = (0..3).map(|i| (e.pos[i] - e.sent_pos[i]).powi(2)).sum();
                 if moved > 0.0025 || (e.on_ground && moved > 0.0) {
                     e.sent_pos = e.pos;
-                    broadcast(sessions, out, &move_actor_absolute(e.rid, e.pos, e.on_ground));
+                    to_viewers(out, &e.viewers, &move_actor_absolute(e.rid, e.pos, e.on_ground));
                 }
             }
         }
@@ -290,7 +492,7 @@ impl Entities {
         // 火とサボテンは 1 tick に 1 減る（体力 5）・溶岩はすぐ消える。ネザライトの物は火と溶岩で燃えない。マグマブロックでは消えない
         if let Some(w) = shared.world() {
             for e in self.items.values_mut() {
-                if gone.contains(&e.rid) {
+                if gone.contains(&e.rid) || frozen.contains(&e.rid) {
                     continue;
                 }
                 let _dim = super::dim::enter(e.dim);
@@ -299,6 +501,11 @@ impl Entities {
                 for y in [bot + 0.01, e.pos[1]] {
                     let q = [e.pos[0].floor() as i32, y.floor() as i32, e.pos[2].floor() as i32];
                     let r = w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    // 溶岩の入った大釜も溶岩と同じ（wiki Cauldron「Entities in a lava cauldron take damage as if in lava」・
+                    // Java LavaCauldronBlock.entityInside。12/20 まで見ておらず、大釜に投げ入れた物が消えなかった）
+                    if matches!(shared.body.kinds.get(&r), Some(super::survival::Kind::CauldronLava)) {
+                        hit = Some("lava");
+                    }
                     match shared.blocks.by_hash(r).map(|b| b.name.as_str()) {
                         Some("minecraft:lava" | "minecraft:flowing_lava") => hit = Some("lava"),
                         Some("minecraft:fire" | "minecraft:soul_fire") if hit.is_none() => hit = Some("fire"),
@@ -333,7 +540,7 @@ impl Entities {
         // 動きの知らせでクライアントが重くなっていた。12/7 実機）
         self.merge_tick = self.merge_tick.wrapping_add(1);
         if self.merge_tick % 10 == 0 && self.items.len() > 1 {
-            self.merge_items(shared, sessions, out, &mut gone);
+            self.merge_items(shared, sessions, out, &mut gone, &frozen);
         }
         // スクリプトの beforeEvents.entityItemPickup（購読しているときだけ。止められた組は今回は拾わない）
         let mut blocked: Vec<(ConnId, u64)> = vec![];
@@ -392,8 +599,8 @@ impl Entities {
                         crate::script::events::picked_up(s, shared, &got);
                     }
                 }
-                // 拾う動き（全員に見せる。借用の都合であとで送る）
-                out.broadcast_later(take_item_actor(e.rid, s.runtime_id));
+                // 拾う動き（出してある人に見せる）
+                to_viewers(out, &e.viewers, &take_item_actor(e.rid, s.runtime_id));
                 match rest {
                     Some(r) => e.stack = r,
                     None => gone.push(e.rid),
@@ -405,10 +612,10 @@ impl Entities {
         out.flush_broadcasts(sessions);
         for rid in gone {
             if let Some(e) = self.items.remove(&rid) {
-                let _dim = super::dim::enter(e.dim);
-                broadcast(sessions, out, &pk::remove_actor(rid as i64));
+                e.send_viewers(out, &pk::remove_actor(rid as i64));
             }
         }
+        self.show_items(shared, sessions, out);
         self.orbs.tick(shared, sessions, out);
         super::mobs::tick(self, shared, sessions, out);
     }
@@ -419,11 +626,13 @@ impl Entities {
 
 impl Entities {
     /// 今いるエンティティの番号（入れ替える前に、クライアントから消すため）。
-    /// 近くの同じ物をまとめる: 横 0.5・縦 0.5 以内、同じ種類、合わせて最大数以内。数の多い方へ寄せ、
+    /// 近くの同じ物をまとめる: 横 0.75 未満（物の箱 0.25 を横に 0.5 広げた箱と重なる。minecraft.wiki Item (entity) Merging）・縦 0.5 以内、
+    /// （12/18 #1569 ネザーで掘ると重い・拾いきれない: 前は横 0.5 で、BDS 1.26.70.3 で 2 列 21 個ずつ並べたネザーラックを壊すと
+    /// BDS は 42 個が 28 個に、KDS は 34 個にしかまとまらなかった）同じ種類、合わせて最大数以内。数の多い方へ寄せ、
     /// 少ない方は消す（RemoveActor）。残った方の数は ActorEvent 69（UpdateStackSize）で知らせる。
-    fn merge_items(&mut self, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, gone: &mut Vec<u64>) {
+    fn merge_items(&mut self, shared: &Shared, _sessions: &HashMap<ConnId, Session>, out: &mut Outbox, gone: &mut Vec<u64>, frozen: &std::collections::HashSet<u64>) {
         let mut cells: HashMap<(i32, i32, i32, i32), Vec<u64>> = HashMap::new();
-        let mut ids: Vec<u64> = self.items.keys().copied().filter(|r| !gone.contains(r)).collect();
+        let mut ids: Vec<u64> = self.items.keys().copied().filter(|r| !gone.contains(r) && !frozen.contains(r)).collect();
         ids.sort_unstable();
         for &rid in &ids {
             let e = &self.items[&rid];
@@ -445,7 +654,7 @@ impl Entities {
                                 continue;
                             }
                             let (a, b) = (&self.items[&rid], &self.items[&other]);
-                            if (a.pos[0] - b.pos[0]).abs() > 0.5 || (a.pos[1] - b.pos[1]).abs() > 0.5 || (a.pos[2] - b.pos[2]).abs() > 0.5 || !a.stack.same_kind(&b.stack) {
+                            if (a.pos[0] - b.pos[0]).abs() >= 0.75 || (a.pos[1] - b.pos[1]).abs() > 0.5 || (a.pos[2] - b.pos[2]).abs() >= 0.75 || !a.stack.same_kind(&b.stack) {
                                 continue;
                             }
                             let max = shared.tables.info(a.stack.id).map(|i| i.max_count).unwrap_or(64) as u32;
@@ -460,8 +669,7 @@ impl Entities {
                             k.stack.count = total as _;
                             k.age = k.age.min(d_age);
                             k.pickup_delay = k.pickup_delay.max(d_delay);
-                            let _dim = super::dim::enter(k.dim);
-                            broadcast(sessions, out, &crate::proto::packets::actor_event(keep, 69, total as i32));
+                            k.send_viewers(out, &crate::proto::packets::actor_event(keep, 69, total as i32));
                             dead.insert(drop);
                         }
                     }
@@ -470,8 +678,7 @@ impl Entities {
         }
         for rid in dead {
             if let Some(e) = self.items.remove(&rid) {
-                let _dim = super::dim::enter(e.dim);
-                broadcast(sessions, out, &crate::proto::packets::remove_actor(rid as i64));
+                e.send_viewers(out, &crate::proto::packets::remove_actor(rid as i64));
             }
         }
     }
@@ -482,12 +689,14 @@ impl Entities {
         self.items.keys().chain(self.orbs.list.keys()).chain(m.list.keys()).chain(m.arrows.keys()).chain(m.thrown.keys()).chain(m.hooks.keys()).chain(m.rockets.keys()).chain(m.tnt.keys()).chain(m.clouds.keys()).copied().collect()
     }
 
-    /// ファイルへ書く（LittleEndian NBT。Entities: [{Kind, Pos, Motion, Item | Value, Age}]）。
-    pub fn handoff_save(&self, path: &std::path::Path, shared: &Shared) -> std::io::Result<usize> {
+    /// ファイルへ書く（LittleEndian NBT。Entities: [{Kind, Pos, Motion, Item | Value, Age, UniqueID}]）。
+    /// `items`: 落とし物も書くか。ワールドのある次元の落とし物はチャンクの記録（save_all）にもあるので、止めるときは書かない
+    /// （karo-world export が記録と両方から出して二重になる）。入れ替え（exec）では書き、次の本体は同じ番号で出す（記録から読んだ同じ番号は出さない）。
+    pub fn handoff_save(&self, path: &std::path::Path, shared: &Shared, items: bool) -> std::io::Result<usize> {
         use crate::proto::nbt::{Compound, Value};
         let f3 = |v: [f32; 3]| Value::List(5, v.iter().map(|x| Value::Float(*x)).collect());
         let mut list = vec![];
-        for e in self.items.values() {
+        for e in self.items.values().filter(|e| items || shared.world_in(e.dim).is_none()) {
             let mut c = Compound::new();
             c.insert("Kind", Value::String("item".into()));
             c.insert("Pos", f3(e.pos));
@@ -496,6 +705,7 @@ impl Entities {
             c.insert("Age", Value::Int(e.age as i32));
             c.insert("PickupDelay", Value::Int(e.pickup_delay as i32));
             c.insert("DimensionId", Value::Int(e.dim));
+            c.insert("UniqueID", Value::Long(e.rid as i64));
             list.push(Value::Compound(c));
         }
         for o in self.orbs.list.values() {
@@ -541,11 +751,14 @@ impl Entities {
                         let Some(Value::Compound(it)) = c.get("Item") else { continue };
                         let Some((_, st)) = super::inventory::stack_from_nbt(it, &shared.tables) else { continue };
                         let delay = c.int("PickupDelay").unwrap_or(0).max(0) as u32;
-                        self.spawn_item(shared, &sessions, &mut out, st, f3(c.get("Pos")), f3(c.get("Motion")), delay);
-                        if let Some(e) = self.items.values_mut().max_by_key(|e| e.rid) {
-                            e.age = c.int("Age").unwrap_or(0).max(0) as u32;
+                        // 前の本体と同じ番号で出す（記録にも同じ番号で書いてあるので、チャンクを読んだとき二重に出さない）
+                        let uid = c.int("UniqueID").filter(|&u| u > 0).map(|u| u as u64);
+                        if let Some(rid) = self.spawn_item_as(shared, &sessions, &mut out, st, f3(c.get("Pos")), f3(c.get("Motion")), delay, uid) {
+                            if let Some(e) = self.items.get_mut(&rid) {
+                                e.age = c.int("Age").unwrap_or(0).max(0) as u32;
+                            }
+                            n += 1;
                         }
-                        n += 1;
                     }
                     Some(Value::String(k)) if k == "orb" => {
                         self.orbs.spawn(shared, &sessions, &mut out, f3(c.get("Pos")), c.int("Value").unwrap_or(1) as i32, &mut rng);
@@ -582,6 +795,23 @@ fn closest_space(shared: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, pos: [f
     Some((best.0, best.1))
 }
 
+/// ピストンの頭（piston_arm_collision）か。#1594（12/21）: サトウキビの回収機（ピストンが 2 段目を押し、前がガラス・上が天井）で、
+/// 刈った物が 3 段目（頭の上）に溜まった。頭が伸びると物は頭の先（ガラスの中）へ押され、北（頭のマス）へ戻る途中で
+/// (1) 頭の箱に重なると埋まった物の押し出しで上（3 段目）へ出され、(2) 下の当たり判定の 0.6 の余裕で頭の上に乗せられていた。
+/// クロックで頭が 8 tick ごとに伸びるので、縮んだ間に落ち切れず、また頭の上へ戻されていた。
+/// BDS 1.26.70.3 は、ガラスに押された物が頭のマスへ戻ってそのまま下へ落ちる（ticket-ops/incident-1594-cane/NOTES.txt の 2）。
+/// 頭の箱は、もう重なっている物を押し出さず、上にも乗せない（新しく上から落ちてきた物は今までどおり頭の上に乗る）。
+fn is_arm(shared: &Shared, r: u32) -> bool {
+    shared.blocks.by_hash(r).is_some_and(|b| matches!(b.name.as_str(), "minecraft:piston_arm_collision" | "minecraft:sticky_piston_arm_collision"))
+}
+
+/// 前の位置（真ん中）の物の箱が、箱 lo〜hi にもう重なっていたか（当たり判定は、重なっていない所から入るのだけを止める）。
+fn already_inside(pos: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> bool {
+    let e = 0.001;
+    let (a, b) = ([pos[0] - ITEM_HALF + e, pos[1] - ITEM_HALF + e, pos[2] - ITEM_HALF + e], [pos[0] + ITEM_HALF - e, pos[1] + ITEM_HALF - e, pos[2] + ITEM_HALF - e]);
+    (0..3).all(|i| a[i] < hi[i] && b[i] > lo[i])
+}
+
 /// 真ん中のブロックに当たらず、横の隣に掛かっているだけなら、掛かりが消えるいちばん近い位置（x か z を境目 ± ITEM_HALF へ）。
 fn edge_shift(shared: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, pos: [f32; 3]) -> Option<[f32; 3]> {
     let b = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
@@ -603,6 +833,22 @@ fn edge_shift(shared: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, pos: [f32;
             }
             if !super::fluid_push::box_hits(shared, get, q, ITEM_HALF, q[1] - ITEM_HALF, 2.0 * ITEM_HALF) {
                 best = Some((q, d));
+            }
+        }
+    }
+    // 角（横と前の 2 つのブロックに掛かっている）: x と z の両方を境目へ寄せる。#1594（12/21）: ガラス（前）と丸石（横）の角に
+    // 掛かった物は、片方ずつ寄せても掛かりが消えず、上への押し出しで頭の上（3 段目）へ出されていた
+    if best.is_none() {
+        for ex in [b[0] as f32 + ITEM_HALF, b[0] as f32 + 1.0 - ITEM_HALF] {
+            for ez in [b[2] as f32 + ITEM_HALF, b[2] as f32 + 1.0 - ITEM_HALF] {
+                let q = [ex, pos[1], ez];
+                let d = ((ex - pos[0]).powi(2) + (ez - pos[2]).powi(2)).sqrt();
+                if best.is_some_and(|(_, bd)| bd <= d) {
+                    continue;
+                }
+                if !super::fluid_push::box_hits(shared, get, q, ITEM_HALF, q[1] - ITEM_HALF, 2.0 * ITEM_HALF) {
+                    best = Some((q, d));
+                }
             }
         }
     }
@@ -629,4 +875,21 @@ fn supported(shared: &Shared, w: &crate::world::source::KwfWorld, pos: [f32; 3])
         }
     }
     false
+}
+
+#[cfg(test)]
+mod arm_inside_tests {
+    use super::*;
+
+    /// #1594: 頭の板（南向きのピストン: z 0.75〜1.0・高さ 0〜1）にもう重なっている物は「中にいた」、上に乗っている物・横の物は違う
+    #[test]
+    fn already_inside_head_plate() {
+        let (lo, hi) = ([-501.0, 76.0, -4103.25], [-500.0, 77.0, -4103.0]);
+        // ガラスから頭のマスへ戻ってきた物（底 76.6・z -4103.04）: 重なっている → 頭の上へ乗せない
+        assert!(already_inside([-500.5, 76.725, -4103.04], lo, hi));
+        // 頭の上に乗っている物（底 77.0）: 重なっていない → 今までどおり乗る
+        assert!(!already_inside([-500.5, 77.125, -4103.1], lo, hi));
+        // 頭の前（ガラスの中・z -4102.875）: 重なっていない
+        assert!(!already_inside([-500.5, 76.6, -4102.875], lo, hi));
+    }
 }

@@ -938,7 +938,7 @@ fn snow_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessi
             let from = [from[0] + dx / l * 0.5, from[1], from[2] + dz / l * 0.5];
             send_to(out, &mb.viewers, &mob_sound("shoot", mb.center(), "minecraft:snow_golem"));
             let _g = crate::game::dim::enter(dim);
-            thrown::dispense(ents, sessions, shared, thrown::Kind::Snowball, from, v, out);
+            thrown::dispense_by(ents, sessions, shared, thrown::Kind::Snowball, from, v, rid, out);
         }
     }
     let mb = m.list.get_mut(&rid).unwrap();

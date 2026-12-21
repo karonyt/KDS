@@ -22,6 +22,37 @@ fn dist_to_box(eye: [f32; 3], target_eye: [f32; 3]) -> f32 {
     (0..3).map(|i| (eye[i] - c[i]).powi(2)).sum::<f32>().sqrt()
 }
 
+/// 人が人に傷を付けてよいか（殴る・人が撃った飛び道具）。
+/// - 既定: gamerule pvp。
+/// - KARO_PVP_REQUIRE_TAG=<タグ> を置いた鯖（12/20 #1547 かろん決定: ダンジョン 5 台に karoearth:hunter_pvp_on）では、
+///   両方がそのタグを持っているときだけ。gamerule pvp より先に見る（ゲートのダンジョン 1〜3 は level.dat の pvp=0 のため）。
+/// 当たってよくない人には、飛び道具はすり抜ける（arrows.rs・thrown.rs。かろん「攻撃当たらない時はプレイヤーすり抜けてね」）。
+pub fn pvp_allowed(shared: &Shared, a: &Session, t: &Session) -> bool {
+    match pvp_tag(&PVP_TAG) {
+        Some(tag) => a.extra.tags.iter().any(|x| x == tag) && t.extra.tags.iter().any(|x| x == tag),
+        None => shared.body.gamerules.bool("pvp"),
+    }
+}
+
+/// 環境変数 KARO_PVP_REQUIRE_TAG、無ければ作業フォルダの karo-pvp-require-tag.txt（1 行目）。
+/// ファイルも見るのは、本体の入れ替え（USR1・exec）では環境変数が前の本体のままで、unit に足しても再起動まで効かないため
+fn pvp_tag(cell: &'static std::sync::OnceLock<Option<String>>) -> &'static Option<String> {
+    cell.get_or_init(|| {
+        std::env::var("KARO_PVP_REQUIRE_TAG")
+            .ok()
+            .or_else(|| std::fs::read_to_string("karo-pvp-require-tag.txt").ok().and_then(|s| s.lines().next().map(str::to_string)))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+static PVP_TAG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// 撃った人がもういない・分からないとき（タグの鯖では当てない）
+pub fn pvp_allowed_unknown(shared: &Shared) -> bool {
+    pvp_tag(&PVP_TAG).is_none() && shared.body.gamerules.bool("pvp")
+}
+
 /// attacker が runtime id = target の人を殴る。
 pub fn attack(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, attacker: ConnId, target_rid: u64, out: &mut Outbox) {
     let Some(tid) = sessions.iter().find(|(_, s)| s.runtime_id == target_rid && s.state == State::InGame).map(|(&id, _)| id) else { return };
@@ -29,7 +60,7 @@ pub fn attack(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, attacker
         return;
     }
     let (a, t) = (&sessions[&attacker], &sessions[&tid]);
-    if a.dead || t.dead || a.game_mode == 6 || a.permission == Permission::Visitor || a.ability_denied(crate::proto::packets::ability::ATTACK_PLAYERS) || !shared.body.gamerules.bool("pvp") {
+    if a.dead || t.dead || a.game_mode == 6 || a.permission == Permission::Visitor || a.ability_denied(crate::proto::packets::ability::ATTACK_PLAYERS) || !pvp_allowed(shared, a, t) {
         return;
     }
     let reach = if a.game_mode == 1 { 8.0 } else { 6.0 };

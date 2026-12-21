@@ -122,8 +122,9 @@ struct SampleJob {
 }
 
 impl SampleJob {
-    /// サブチャンクごとに per_sub 回引いて、受けるブロックを out へ。調べたサブチャンクの印を返す（known があればそれを使う）
-    fn sample(&self, per_sub: u32, rnd: &mut dyn FnMut() -> u32, out: &mut Vec<([i32; 3], u32)>) -> u64 {
+    /// サブチャンクごとに per_sub_x256 / 256 回（端数は確率で 1 回足す）引いて、受けるブロックを out へ。
+    /// 調べたサブチャンクの印を返す（known があればそれを使う）
+    fn sample(&self, per_sub_x256: u32, rnd: &mut dyn FnMut() -> u32, out: &mut Vec<([i32; 3], u32)>) -> u64 {
         let (cx, cz) = (self.pos.x, self.pos.z);
         let wants = |s: u32| self.random.get(s as usize).copied().unwrap_or(false);
         let mut mask = 0u64;
@@ -146,9 +147,22 @@ impl SampleJob {
                 }
                 mask |= bit;
             }
-            for _ in 0..per_sub {
-                let v = rnd();
-                let (x, y, z) = ((v & 15) as i32, ((v >> 4) & 15) as i32, ((v >> 8) & 15) as i32);
+            // 回数は 1/256 単位（ticking/mod.rs RANDOM_TICK_X256。統合版は randomtickspeed 1 で約 2.5 回）。端数は乱数で 1 回足す。
+            // 1 つの乱数（32 bit）から位置を 2 つ（12 bit ずつ）取る（回数が 2.5 倍になった分、乱数を引く回数を減らす）。
+            // 初めの乱数の上の 8 bit は端数の判定に使う
+            let mut v = rnd();
+            let frac = per_sub_x256 & 255;
+            let n = (per_sub_x256 >> 8) + u32::from(frac != 0 && (v >> 24) < frac);
+            let mut left = 2;
+            for _ in 0..n {
+                if left == 0 {
+                    v = rnd();
+                    left = 2;
+                }
+                let q = v & 0xfff;
+                v >>= 12;
+                left -= 1;
+                let (x, y, z) = ((q & 15) as i32, ((q >> 4) & 15) as i32, ((q >> 8) & 15) as i32);
                 let idx = ((x as usize) << 8) | ((z as usize) << 4) | y as usize;
                 let Some(&s) = pal.get(palette_index(h >> 1, words, idx)) else { continue };
                 if wants(s) {
@@ -508,6 +522,7 @@ impl KwfWorld {
         if !root.join("kwf.json").exists() {
             return Err(std::io::Error::other(format!("{} は KWF でない", root.display())));
         }
+        init_wet(blocks);
         // 前の保存の入れ替えの途中で落ちていたら終わらせる（kwf::commit_regions）
         if let Some(m) = kwf::recover(root)? {
             eprintln!("ワールド: {m}");
@@ -654,7 +669,10 @@ impl KwfWorld {
                 None => false,
             }
         };
-        Ok(Some(encode_parts(c, &rids, air, pos.dim, Some(&mut edge), class)))
+        let mut parts = encode_parts(c, &rids, air, pos.dim, Some(&mut edge), class);
+        // 実体（ブロックエンティティ）が無いと見えない・開かないブロック（エンダーチェスト）に、見た目の実体を足して送る
+        parts.block_entities.extend(missing_shown_bes(c, &rids, blocks, pos));
+        Ok(Some(parts))
     }
 
     /// 読むだけのとき: 写し（cache）のチャンクは clone せずに借りる（変えたチャンクだけ写す）
@@ -1196,23 +1214,23 @@ impl KwfWorld {
     }
 
     /// ランダム tick の位置を選ぶ（dragonfly の tickBlocksRandomly と同じ選び方）。
-    /// サブチャンクごとに per_sub 回ランダムな位置を引き、want が true のブロックなら (位置, ブロック) を out へ。
+    /// サブチャンクごとに per_sub_x256 / 256 回ランダムな位置を引き、want が true のブロックなら (位置, ブロック) を out へ。
     /// want に当たるブロックが palette に 1 つも無いサブチャンクは飛ばす。
     #[allow(clippy::too_many_arguments)]
-    pub fn sample_random(&self, cx: i32, cz: i32, per_sub: u32, rnd: &mut dyn FnMut() -> u32, want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
+    pub fn sample_random(&self, cx: i32, cz: i32, per_sub_x256: u32, rnd: &mut dyn FnMut() -> u32, want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
         let mut g = self.lk();
-        self.sample_one(&mut g, cx, cz, per_sub, rnd, want, out, blocks, fallback);
+        self.sample_one(&mut g, cx, cz, per_sub_x256, rnd, want, out, blocks, fallback);
     }
 
     /// sample_random をまとめて（チャンクの順に同じ乱数を引くので、1 つずつ呼んだのと同じ結果）。
     /// 錠は SAMPLE_BATCH チャンクごとに取り直す（12/12: 散らばった 200 人で 1 tick に 1 万回錠を取っていた。
     /// 長く持ちすぎると地形生成・チャンクを送るスレッドが待つので、区切って放す）
-    pub fn sample_random_many(&self, chunks: &[(i32, i32)], per_sub: u32, rnd: &mut dyn FnMut() -> u32, want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
+    pub fn sample_random_many(&self, chunks: &[(i32, i32)], per_sub_x256: u32, rnd: &mut dyn FnMut() -> u32, want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
         const SAMPLE_BATCH: usize = 256;
         for part in chunks.chunks(SAMPLE_BATCH) {
             let mut g = self.lk();
             for &(cx, cz) in part {
-                self.sample_one(&mut g, cx, cz, per_sub, rnd, want, out, blocks, fallback);
+                self.sample_one(&mut g, cx, cz, per_sub_x256, rnd, want, out, blocks, fallback);
             }
         }
     }
@@ -1222,7 +1240,7 @@ impl KwfWorld {
     /// threads > 1 なら near を threads 本に分けて、錠の外で別のスレッドで引く（seeds は本ごとの乱数の種。
     /// threads が 1 なら rnd を使い、引く順は sample_random_many と同じ）。
     #[allow(clippy::too_many_arguments)]
-    pub fn sample_random_memo(&self, memo: &mut SampleMemo, near: &[(i32, i32)], threads: usize, per_sub: u32, rnd: &mut dyn FnMut() -> u32, seeds: &[u64], want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
+    pub fn sample_random_memo(&self, memo: &mut SampleMemo, near: &[(i32, i32)], threads: usize, per_sub_x256: u32, rnd: &mut dyn FnMut() -> u32, seeds: &[u64], want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
         memo.sync(near);
         // 1) 錠の中: 書き換えた位置を捨て、足りない写しを集める（区切って放す）
         {
@@ -1275,13 +1293,13 @@ impl KwfWorld {
             for s in slots.iter_mut() {
                 match s {
                     Slot::Job(j) => {
-                        let m = j.sample(per_sub, rnd, o);
+                        let m = j.sample(per_sub_x256, rnd, o);
                         if j.known.is_none() {
                             j.known = Some(m);
                         }
                     }
                     Slot::Edited(j) => {
-                        j.sample(per_sub, rnd, o);
+                        j.sample(per_sub_x256, rnd, o);
                         // 変えたチャンクは持ち続けない（持っていると、次の書き換えで make_mut が丸ごと写す）
                         *s = Slot::Empty;
                     }
@@ -1383,9 +1401,9 @@ impl KwfWorld {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sample_one(&self, inner: &mut Inner, cx: i32, cz: i32, per_sub: u32, rnd: &mut dyn FnMut() -> u32, want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
+    fn sample_one(&self, inner: &mut Inner, cx: i32, cz: i32, per_sub_x256: u32, rnd: &mut dyn FnMut() -> u32, want: &dyn Fn(u32) -> bool, out: &mut Vec<([i32; 3], u32)>, blocks: &Blocks, fallback: u32) {
         let Some(job) = self.sample_prep(inner, cx, cz, want, blocks, fallback) else { return };
-        let mask = job.sample(per_sub, rnd, out);
+        let mask = job.sample(per_sub_x256, rnd, out);
         Self::sample_done(inner, &job, mask);
     }
 
@@ -2349,6 +2367,200 @@ pub struct NetParts {
 /// ブロックの数え方: bit0 = 光の高さの地図に数える・bit1 = 描画の高さの地図に数える
 pub type TopClass<'a> = &'a dyn Fn(u32) -> u8;
 
+/// 実体が無いと実機で見えない（透明）・開けないブロック。BDS は置いたときに実体を作って保存する（BDS 1.26.70.3 の setblock で撮った
+/// {id EnderChest}。blocks/place.rs の first_shown・new_block_entity）。KDS は 12/20 まで置いたときに送るだけで保存しておらず、
+/// チャンクを送り直すと実体が無くなり、エンダーチェストが透明で開かなくなった（12/20 運営「エンチェスが時々透明になる。開けもしない」）
+pub const SHOWN_BE: &[(&str, &str)] = &[
+    ("minecraft:ender_chest", "EnderChest"),
+    ("minecraft:bell", "Bell"),
+    // 12/20 かろん「それらも直しておいて」: 置いたときに見た目だけ送り保存していなかった物（blocks/place.rs の first_shown）を全部
+    ("minecraft:beacon", "Beacon"),
+    ("minecraft:campfire", "Campfire"),
+    ("minecraft:soul_campfire", "Campfire"),
+    ("minecraft:cauldron", "Cauldron"),
+    ("minecraft:chiseled_bookshelf", "ChiseledBookshelf"),
+    ("minecraft:conduit", "Conduit"),
+    ("minecraft:decorated_pot", "DecoratedPot"),
+    ("minecraft:enchanting_table", "EnchantTable"),
+    ("minecraft:flower_pot", "FlowerPot"),
+    ("minecraft:lectern", "Lectern"),
+    ("minecraft:lodestone", "Lodestone"),
+    ("minecraft:jukebox", "Jukebox"),
+    ("minecraft:mob_spawner", "MobSpawner"),
+    ("minecraft:piston", "PistonArm"),
+    ("minecraft:sticky_piston", "PistonArm"),
+];
+
+/// SHOWN_BE のブロックの名前 → 実体の id（棚 *_shelf は種類が多いので名前の終わりで見る）
+pub fn shown_be_id(name: &str) -> Option<&'static str> {
+    if name.strip_prefix("minecraft:").is_some_and(|r| !r.contains(':') && r.ends_with("_shelf")) {
+        return Some("Shelf");
+    }
+    SHOWN_BE.iter().find(|(n, _)| *n == name).map(|(_, id)| *id)
+}
+
+/// 保存する・送るときの実体の既定の中身（blocks/place.rs の first_shown の最後の姿。BDS 1.26.70.3 で測った細かい値つき）。
+/// name は "minecraft:" つきでもなしでもよい
+pub fn shown_be_compound(name: &str) -> Option<nbt::Compound> {
+    let full = if name.contains(':') { name.to_string() } else { format!("minecraft:{name}") };
+    let id = shown_be_id(&full)?;
+    let mut c = crate::game::blocks::place::first_shown(full.trim_start_matches("minecraft:")).pop().unwrap_or_default();
+    c.0.retain(|(k, _)| k != "BlockEntityVersion");
+    c.insert("id", nbt::Value::String(id.into()));
+    if c.get("isMovable").is_none() {
+        c.insert("isMovable", nbt::Value::Byte(1));
+    }
+    Some(c)
+}
+
+/// 送るときの見た目の実体（ネットワークの NBT）。name はブロックの名前
+pub fn shown_be_nbt(name: &str, p: [i32; 3]) -> Vec<u8> {
+    let mut c = shown_be_compound(name).unwrap_or_default();
+    c.insert("BlockEntityVersion", nbt::Value::Int(0));
+    c.insert("x", nbt::Value::Int(p[0]));
+    c.insert("y", nbt::Value::Int(p[1]));
+    c.insert("z", nbt::Value::Int(p[2]));
+    let mut w = Writer::new();
+    nbt::write_root(&mut w, Enc::Network, "", &nbt::Value::Compound(c));
+    w.into_inner()
+}
+
+/// チャンクの中の SHOWN_BE のブロックのうち、保存した実体が無い所の見た目の実体（y・ネットワークの NBT）。
+/// パレットに入っていないサブチャンクは中を見ない（ほとんどのチャンクは何もしない）
+pub fn missing_shown_bes(c: &kwf::Chunk, rids: &[u32], blocks: &Blocks, pos: ChunkPos) -> Vec<(i32, Vec<u8>)> {
+    let want = |pal_i: u32| -> Option<&str> { rids.get(pal_i as usize).and_then(|&r| blocks.by_hash(r)).filter(|b| shown_be_id(&b.name).is_some()).map(|b| b.name.as_str()) };
+    let mut found: Vec<([i32; 3], &str)> = vec![];
+    for e in &c.entries {
+        let (Some(sy), Payload::Sub { layers, .. }) = (e.sub, &e.payload) else { continue };
+        if e.tag != bedrock::TAG_SUBCHUNK {
+            continue;
+        }
+        let Some((h, words, pal)) = layers.first() else { continue };
+        let ids: Vec<Option<&str>> = pal.iter().map(|&p| want(p)).collect();
+        if ids.iter().all(Option::is_none) {
+            continue;
+        }
+        let bits = (h >> 1) as usize;
+        for i in 0..4096usize {
+            let v = if bits == 0 {
+                0
+            } else {
+                let per = 32 / bits;
+                let word = words.get(i / per).copied().unwrap_or(0);
+                ((word >> ((i % per) * bits) as u32) & ((1u32 << bits) - 1)) as usize
+            };
+            if let Some(Some(id)) = ids.get(v) {
+                let (x, z, y) = ((i >> 8) as i32, ((i >> 4) & 15) as i32, (i & 15) as i32);
+                found.push(([pos.x * 16 + x, sy as i8 as i32 * 16 + y, pos.z * 16 + z], id));
+            }
+        }
+    }
+    if found.is_empty() {
+        return vec![];
+    }
+    let have: std::collections::HashSet<[i32; 3]> = c
+        .entries
+        .iter()
+        .filter_map(|e| match (e.tag, &e.payload) {
+            (bedrock::TAG_BLOCK_ENTITY, Payload::Raw(v)) => Some(index_block_entities(v)),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|(p, _)| p)
+        .collect();
+    found.into_iter().filter(|(p, _)| !have.contains(p)).map(|(p, name)| (p[1], shown_be_nbt(name, p))).collect()
+}
+
+/// いつも水の中のブロック（昆布・海草）の network hash と、水源の network hash（KwfWorld::open で作る）
+static WET: std::sync::OnceLock<(std::collections::HashSet<u32>, u32)> = std::sync::OnceLock::new();
+
+pub fn init_wet(blocks: &Blocks) {
+    WET.get_or_init(|| {
+        let set = blocks.states.iter().filter(|s| matches!(s.name.as_str(), "minecraft:kelp" | "minecraft:seagrass")).map(|s| s.network_hash).collect();
+        let water = blocks.default_of("minecraft:water").map(|s| s.network_hash).unwrap_or(0);
+        (set, water)
+    });
+}
+
+/// 層の 4096 マスの network hash（並びは x・z・y）
+fn layer_cells(h: u8, words: &[u32], prids: &[u32], air: u32) -> Vec<u32> {
+    let bits = (h >> 1) as usize;
+    if bits == 0 {
+        return vec![prids.first().copied().unwrap_or(air); 4096];
+    }
+    let per = 32 / bits;
+    let mask = (1u32 << bits) - 1;
+    (0..4096).map(|i| {
+        let word = words.get(i / per).copied().unwrap_or(0);
+        let v = (word >> ((i % per) * bits) as u32) & mask;
+        prids.get(v as usize).copied().unwrap_or(air)
+    }).collect()
+}
+
+/// 昆布・海草の 2 層目の水: 1 層目が昆布・海草で 2 層目が空のマスに水源を入れた 2 層目（入れる所が無ければ None）。
+/// 統合版のクライアントは、2 層目に水の無い昆布を水の外として描き（水中にボタンを置いたときの空気の膜の見え方）、泳げない。
+/// サーバーはこのマスを水源として扱っている（ticking::Tk::liquid の always_wet・息の判定）ので、送る形をそれに合わせる。
+/// BDS が保存した昆布は 2 層目に水源を持つ（12/21 Earth の 8178〜8190,-684〜-672: BDS のころの昆布 39 マスは全部 water、
+/// 空だったのは KDS で伸びた 14 マスだけ）。12/14〜12/21 の KDS は伸びた昆布の 2 層目を空のまま保存していた。
+fn wet_layer(layers: &[(u8, Vec<u32>, Vec<u32>)], rids: &[u32], air: u32) -> Option<Vec<u32>> {
+    let (set, water) = WET.get()?;
+    let (h0, w0, p0) = layers.first()?;
+    let prids0: Vec<u32> = p0.iter().map(|&p| rids.get(p as usize).copied().unwrap_or(air)).collect();
+    if !prids0.iter().any(|r| set.contains(r)) {
+        return None;
+    }
+    let l0 = layer_cells(*h0, w0, &prids0, air);
+    let mut l1 = match layers.get(1) {
+        Some((h1, w1, p1)) => {
+            let prids1: Vec<u32> = p1.iter().map(|&p| rids.get(p as usize).copied().unwrap_or(air)).collect();
+            layer_cells(*h1, w1, &prids1, air)
+        }
+        None => vec![air; 4096],
+    };
+    let mut changed = false;
+    for (a, b) in l0.iter().zip(l1.iter_mut()) {
+        if *b == air && set.contains(a) {
+            *b = *water;
+            changed = true;
+        }
+    }
+    changed.then_some(l1)
+}
+
+/// 層を palette つきで書く（network の形: 頭 (bits<<1)|1・語・palette の数・palette）
+fn write_layer(w: &mut Writer, cells: &[u32]) {
+    let mut pal: Vec<u32> = vec![];
+    let mut idx: Vec<u32> = Vec::with_capacity(cells.len());
+    let mut map: HashMap<u32, u32> = HashMap::new();
+    for &r in cells {
+        let i = *map.entry(r).or_insert_with(|| {
+            pal.push(r);
+            (pal.len() - 1) as u32
+        });
+        idx.push(i);
+    }
+    if pal.len() == 1 {
+        w.u8(1);
+        w.vari32(pal[0] as i32);
+        return;
+    }
+    let need = 32 - ((pal.len() - 1) as u32).leading_zeros();
+    let bits = [1u32, 2, 3, 4, 5, 6, 8, 16].into_iter().find(|&b| b >= need).unwrap_or(16);
+    let per = (32 / bits) as usize;
+    w.u8(((bits << 1) | 1) as u8);
+    for chunk in idx.chunks(per) {
+        let mut x = 0u32;
+        for (j, &v) in chunk.iter().enumerate() {
+            x |= v << (j as u32 * bits);
+        }
+        w.u32(x);
+    }
+    w.vari32(pal.len() as i32);
+    for &p in &pal {
+        w.vari32(p as i32);
+    }
+}
+
 pub fn encode_parts(c: &kwf::Chunk, rids: &[u32], air: u32, dim: i32, edge: Option<&mut dyn FnMut(i32, i32, i32) -> bool>, class: Option<TopClass>) -> NetParts {
     // 次元の高さ: 地上 -64〜319（24 個）・ネザー 0〜127（8 個）・エンド 0〜255（16 個）
     let (lo, hi) = super::terrain_gen::y_range(dim);
@@ -2401,12 +2613,18 @@ pub fn encode_parts(c: &kwf::Chunk, rids: &[u32], air: u32, dim: i32, edge: Opti
         let y = (i as i32 + min_sub) as i8;
         let Some(kwf::Entry { payload: Payload::Sub { layers, .. }, .. }) = s else { continue };
         let mut w = Writer::new();
-        w.u8(9).u8(layers.len() as u8).i8(y);
+        // いつも水の中のブロック（昆布・海草）で 2 層目が空のマスには、送るときに水源を入れる（wet_layer）
+        let wet1 = wet_layer(layers, rids, air);
+        let n_layers = if wet1.is_some() { layers.len().max(2) } else { layers.len() };
+        w.u8(9).u8(n_layers as u8).i8(y);
         let mut any = false;
         for (li, (h, words, pal)) in layers.iter().enumerate() {
             let bits = h >> 1;
             let prids: Vec<u32> = pal.iter().map(|&p| rids.get(p as usize).copied().unwrap_or(air)).collect();
-            if let (0, Some(Some((hbits, hwords, hpal)))) = (li, hidden.get(i)) {
+            if let (1, Some(cells)) = (li, wet1.as_ref()) {
+                write_layer(&mut w, cells);
+                any = true;
+            } else if let (0, Some(Some((hbits, hwords, hpal)))) = (li, hidden.get(i)) {
                 // アンチ X-ray で置き換えた層を送る。高さの地図は下の本物の層で数える
                 // （前はここで次へ飛ばしていて、置き換えたサブチャンクの 1 層目が高さの地図に入らず、
                 // クライアントが洞窟を空が見えるとみなして明るく描いていた）
@@ -2469,6 +2687,9 @@ pub fn encode_parts(c: &kwf::Chunk, rids: &[u32], air: u32, dim: i32, edge: Opti
                 }
             }
         }
+        if let (1, Some(cells)) = (layers.len(), wet1.as_ref()) {
+            write_layer(&mut w, cells);
+        }
         if any {
             out[i] = Some(w.into_inner());
         }
@@ -2481,7 +2702,11 @@ pub fn encode_parts(c: &kwf::Chunk, rids: &[u32], air: u32, dim: i32, edge: Opti
         let mut r = Reader::new(be);
         while r.remaining() > 0 {
             match nbt::read_root(&mut r, Enc::LittleEndian) {
-                Ok((name, v)) => {
+                Ok((name, mut v)) => {
+                    // 前に保存した棚・額縁などの物に付いている Block を外す（block_placer だけの物。#1598）
+                    crate::game::items::strip_placer_block(&mut v);
+                    // 入っている品の動的プロパティは送らない（items.rs strip_dp_for_client。12/21 数秒固まる）
+                    let v = crate::game::items::strip_dp_for_client(&v);
                     let y = match &v {
                         nbt::Value::Compound(c) => c.int("y").unwrap_or(0) as i32,
                         _ => 0,
@@ -2499,6 +2724,70 @@ pub fn encode_parts(c: &kwf::Chunk, rids: &[u32], air: u32, dim: i32, edge: Opti
 
 /// Data3D（高さ 512 バイト + バイオームの並び）から、ネットワークのバイオーム n 個（次元の高さの分）を書く。
 /// 無ければ biome 1 色（地上は平原、ネザー・エンドはその次元のバイオーム）。
+/// バイオームの区切り 1 つ（4096 マス・パレット）を、使っている値だけのパレットと最小のビット数で書き直す（ネットワークの形）。
+/// 1 色なら bits 0。並びは BDS のパレットの形（1 語に 32/bits 個、余りは詰めない）
+fn canon_biome_section(bits: u8, raw: &[u8], pal: &[u32]) -> Vec<u8> {
+    let mut vals = [0u32; 4096];
+    if bits > 0 {
+        let per = 32 / bits as usize;
+        let mask = if bits >= 32 { u32::MAX } else { (1u32 << bits) - 1 };
+        for (i, v) in vals.iter_mut().enumerate() {
+            let wi = i / per;
+            let sh = (i % per) * bits as usize;
+            let word = raw.get(wi * 4..wi * 4 + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+            let k = ((word >> sh) & mask) as usize;
+            *v = *pal.get(k).unwrap_or(&pal[0]);
+        }
+    } else {
+        vals = [pal[0]; 4096];
+    }
+    let mut used: Vec<u32> = Vec::with_capacity(4);
+    for &v in vals.iter() {
+        if !used.contains(&v) {
+            used.push(v);
+            if used.len() > 256 {
+                break;
+            }
+        }
+    }
+    let mut w = Writer::new();
+    if used.len() == 1 {
+        w.u8(1).vari32(used[0] as i32);
+        return w.into_inner();
+    }
+    let Some(nb) = [1u8, 2, 3, 4, 5, 6, 8, 16].into_iter().find(|&b| (1usize << b) >= used.len()) else {
+        // 値が多すぎる（ふつうは無い）: 元のまま
+        let mut w = Writer::new();
+        w.u8((bits << 1) | 1).bytes(raw);
+        if bits != 0 {
+            w.vari32(pal.len() as i32);
+        }
+        for &v in pal {
+            w.vari32(v as i32);
+        }
+        return w.into_inner();
+    };
+    let index_of = |v: u32| used.iter().position(|&u| u == v).unwrap() as u32;
+    w.u8((nb << 1) | 1);
+    let per = 32 / nb as usize;
+    for wi in 0..bedrock::word_count(nb) {
+        let mut word = 0u32;
+        for j in 0..per {
+            let i = wi * per + j;
+            if i >= 4096 {
+                break;
+            }
+            word |= index_of(vals[i]) << (j * nb as usize);
+        }
+        w.bytes(&word.to_le_bytes());
+    }
+    w.vari32(used.len() as i32);
+    for &u in &used {
+        w.vari32(u as i32);
+    }
+    w.into_inner()
+}
+
 fn write_biomes(w: &mut Writer, data3d: Option<&[u8]>, n_subs: usize, biome: u32) {
     let mut written = 0;
     if let Some(d) = data3d.filter(|d| d.len() > 512) {
@@ -2516,10 +2805,7 @@ fn write_biomes(w: &mut Writer, data3d: Option<&[u8]>, n_subs: usize, biome: u32
                 written += 1;
                 continue;
             }
-            let mut one = Writer::new();
-            one.u8((bits << 1) | 1);
             let Ok(raw) = r.take(bedrock::word_count(bits) * 4) else { break };
-            one.bytes(raw);
             let n = if bits == 0 {
                 1
             } else {
@@ -2528,27 +2814,25 @@ fn write_biomes(w: &mut Writer, data3d: Option<&[u8]>, n_subs: usize, biome: u32
                     Err(_) => break,
                 }
             };
-            if bits != 0 {
-                one.vari32(n as i32);
-            }
-            let mut ok = true;
+            let mut pal = Vec::with_capacity(n);
             for _ in 0..n {
                 match r.u32() {
-                    Ok(v) => {
-                        one.vari32(v as i32);
-                    }
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
+                    Ok(v) => pal.push(v),
+                    Err(_) => break,
                 }
             }
-            if !ok {
+            if pal.len() != n || pal.is_empty() {
                 break;
             }
-            let b = one.into_inner();
-            // 同じ区切りが続いても、ディスクに書いてあるとおりに送る（BDS と同じ。0x7f の所だけ 0xff）
-            w.bytes(&b);
+            // 12/21 クライアントのラグ: 使っている値だけで詰め直し、前の区切りと同じなら 0xff（前と同じ）にする。中身（4096 マスのバイオーム）は同じ。
+            // Earth（BDS から取り込んだ物）は 2 色のパレットで 1 色しか使っていない区切りが大半で、LevelChunk が平均 13.4 KB → 4.7 KB
+            // （4 リージョン 4096 チャンクで測った。examples/kwf_netsize.rs）
+            let b = canon_biome_section(bits, raw, &pal);
+            if last.as_ref() == Some(&b) {
+                w.u8(0xff);
+            } else {
+                w.bytes(&b);
+            }
             last = Some(b);
             written += 1;
         }
@@ -2597,5 +2881,296 @@ mod old_state_tests {
             assert!(blocks.by_hash(h).is_some(), "{ct}: 表に無い {n} {h}");
             assert_eq!(blocks.by_hash(h).unwrap().name, want, "{ct}");
         }
+    }
+}
+
+#[cfg(test)]
+mod shown_be_tests {
+    use super::*;
+
+    /// 置いたときに見た目だけ送っていたブロックは全部、既定の中身（first_shown と同じ細かい値）で保存・補う（12/20 かろん「それらも直しておいて」）
+    #[test]
+    fn all_first_shown_blocks_are_covered() {
+        let names = [
+            "ender_chest", "bell", "beacon", "campfire", "soul_campfire", "cauldron", "chiseled_bookshelf", "conduit", "decorated_pot",
+            "enchanting_table", "flower_pot", "lectern", "lodestone", "jukebox", "mob_spawner", "piston", "sticky_piston", "oak_shelf", "pale_oak_shelf",
+        ];
+        for n in names {
+            let shown = crate::game::blocks::place::first_shown(n);
+            assert!(!shown.is_empty(), "{n} は first_shown に無い");
+            let want = shown.last().unwrap();
+            let c = shown_be_compound(n).unwrap_or_else(|| panic!("{n} を保存しない"));
+            assert_eq!(c.str("id"), want.str("id"), "{n}");
+            // 細かい値は first_shown と同じ（BlockEntityVersion は送るときだけ）
+            for (k, v) in &want.0 {
+                if k == "BlockEntityVersion" {
+                    continue;
+                }
+                assert_eq!(c.get(k), Some(v), "{n} の {k}");
+            }
+            assert!(c.get("BlockEntityVersion").is_none(), "{n}");
+            assert_eq!(c.get("isMovable").is_some(), true, "{n}");
+        }
+        // first_shown の無いブロック・独自ブロックの棚の名前は対象外
+        assert!(shown_be_compound("stone").is_none());
+        assert!(shown_be_id("minecraft:mc:oak_shelf").is_none());
+        // ピストンは落ち着いた形（State 0・動かせる）。粘着は Sticky 1
+        let sp = shown_be_compound("sticky_piston").unwrap();
+        assert_eq!((sp.get("State"), sp.get("Sticky"), sp.get("isMovable")), (Some(&nbt::Value::Byte(0)), Some(&nbt::Value::Byte(1)), Some(&nbt::Value::Byte(1))));
+        // ジュークボックスは最後の姿（FinishedRecording 1）
+        assert_eq!(shown_be_compound("jukebox").unwrap().get("FinishedRecording"), Some(&nbt::Value::Byte(1)));
+    }
+
+    /// 置いたときに保存する既定の中身をリージョンに書いて読み直すと、実体がそのまま残り、送るときに足す物は無い（置く → 読み直す）
+    #[test]
+    fn saved_shown_be_survives_reload() {
+        let blocks = Blocks::load();
+        let stone = blocks.default_of("minecraft:stone").expect("stone").network_hash;
+        let d = std::env::temp_dir().join(format!("karo-shownbe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for name in ["bell", "beacon", "campfire", "cauldron", "chiseled_bookshelf", "conduit", "decorated_pot", "enchanting_table", "flower_pot", "lectern", "lodestone", "jukebox", "mob_spawner", "piston", "sticky_piston"] {
+            let Some(b) = blocks.default_of(&format!("minecraft:{name}")) else { panic!("{name}") };
+            let rids = vec![stone, b.network_hash];
+            let mut words = vec![0u32; 4096 / 32];
+            words[0] |= 1; // (x0,z0,y0) のサブチャンク y=-1 → 位置 (0,-16,0)
+            let mut be = shown_be_compound(name).unwrap();
+            be.insert("x", nbt::Value::Int(0));
+            be.insert("y", nbt::Value::Int(-16));
+            be.insert("z", nbt::Value::Int(0));
+            let want = be.clone();
+            let c = chunk(vec![0, 1], words, 1, Some(nbt::to_bytes(Enc::LittleEndian, &be)));
+            let pos = ChunkPos { x: 0, z: 0, dim: 0 };
+            let path = kwf::region_path(&d, 0, pos.region().0, pos.region().1);
+            Region::empty(&path).unwrap().snapshot().unwrap().write(&path, &[(pos, &c)]).unwrap();
+            let back = Region::open(&path).unwrap().read(pos).unwrap().unwrap();
+            assert!(missing_shown_bes(&back, &rids, &blocks, pos).is_empty(), "{name}: 読み直したら実体が無い");
+            let raw = back.entries.iter().find_map(|e| match (e.tag, &e.payload) { (bedrock::TAG_BLOCK_ENTITY, Payload::Raw(v)) => Some(v.clone()), _ => None }).unwrap();
+            let (_, root) = nbt::read_root(&mut Reader::new(&raw), Enc::LittleEndian).unwrap();
+            let nbt::Value::Compound(got) = root else { panic!() };
+            assert_eq!(got, want, "{name}");
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 保存の無い焚き火・植木鉢・ピストン・棚にも、チャンクを送るときに既定の中身で足す。保存のある物は触らない
+    #[test]
+    fn missing_bes_for_other_shown_blocks() {
+        let blocks = Blocks::load();
+        let stone = blocks.default_of("minecraft:stone").expect("stone").network_hash;
+        for (name, id) in [("minecraft:campfire", "Campfire"), ("minecraft:flower_pot", "FlowerPot"), ("minecraft:piston", "PistonArm"), ("minecraft:lectern", "Lectern"), ("minecraft:mob_spawner", "MobSpawner")] {
+            let Some(b) = blocks.default_of(name) else { continue };
+            let rids = vec![stone, b.network_hash];
+            let mut words = vec![0u32; 4096 / 32];
+            words[0] |= 1;
+            let pos = ChunkPos { x: 0, z: 0, dim: 0 };
+            let got = missing_shown_bes(&chunk(vec![0, 1], words.clone(), 1, None), &rids, &blocks, pos);
+            assert_eq!(got.len(), 1, "{name}");
+            let (_, root) = nbt::read_root(&mut Reader::new(&got[0].1), Enc::Network).unwrap();
+            let nbt::Value::Compound(c) = root else { panic!() };
+            assert_eq!(c.str("id"), Some(id), "{name}");
+            assert_eq!(c.int("BlockEntityVersion"), Some(0), "{name}");
+            // 保存した実体（本の入った書見台など）があれば足さない
+            let saved = nbt::Compound::new().with("id", nbt::Value::String(id.into())).with("x", nbt::Value::Int(0)).with("y", nbt::Value::Int(-16)).with("z", nbt::Value::Int(0));
+            assert!(missing_shown_bes(&chunk(vec![0, 1], words, 1, Some(nbt::to_bytes(Enc::LittleEndian, &saved))), &rids, &blocks, pos).is_empty(), "{name}");
+        }
+    }
+
+    fn chunk(rids_pal: Vec<u32>, words: Vec<u32>, bits: u8, bes: Option<Vec<u8>>) -> kwf::Chunk {
+        let mut entries = vec![kwf::Entry { tag: bedrock::TAG_SUBCHUNK, sub: Some(-1), payload: Payload::Sub { version: 9, y: Some(-1), layers: vec![(bits << 1, words, rids_pal)] } }];
+        if let Some(b) = bes {
+            entries.push(kwf::Entry { tag: bedrock::TAG_BLOCK_ENTITY, sub: None, payload: Payload::Raw(b) });
+        }
+        kwf::Chunk { entries }
+    }
+
+    /// 保存の無いエンダーチェストに見た目の実体を足す。保存のある所・ほかのブロックには足さない（12/20 透明で開かない）
+    #[test]
+    fn ender_chest_without_be_gets_shown_be() {
+        let blocks = Blocks::load();
+        let ender = blocks.default_of("minecraft:ender_chest").expect("ender").network_hash;
+        let stone = blocks.default_of("minecraft:stone").expect("stone").network_hash;
+        let rids = vec![stone, ender];
+        // 1 ビット: 位置 (x1,z2,y3) と (x0,z0,y0) がエンダーチェスト
+        let mut words = vec![0u32; 4096 / 32];
+        for i in [(1usize << 8) | (2 << 4) | 3, 0] {
+            words[i / 32] |= 1 << (i % 32);
+        }
+        let pos = ChunkPos { x: 2, z: -1, dim: 0 };
+        let got = missing_shown_bes(&chunk(vec![0, 1], words.clone(), 1, None), &rids, &blocks, pos);
+        assert_eq!(got.len(), 2);
+        let ys: Vec<i32> = got.iter().map(|(y, _)| *y).collect();
+        assert!(ys.contains(&-13) && ys.contains(&-16), "{ys:?}");
+        // 保存した実体のある所（32,-16,-16）には足さない
+        let saved = nbt::Compound::new()
+            .with("id", nbt::Value::String("EnderChest".into()))
+            .with("x", nbt::Value::Int(32))
+            .with("y", nbt::Value::Int(-16))
+            .with("z", nbt::Value::Int(-16));
+        let got = missing_shown_bes(&chunk(vec![0, 1], words, 1, Some(nbt::to_bytes(Enc::LittleEndian, &saved))), &rids, &blocks, pos);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, -13);
+        // エンダーチェストの無いサブチャンクは何もしない
+        assert!(missing_shown_bes(&chunk(vec![0], vec![], 0, None), &rids, &blocks, pos).is_empty());
+        // 大きい座標（資源1 135821,83,131487 のチャンク。#1388・#1610）でも位置が合う
+        let far = ChunkPos { x: 8488, z: 8217, dim: 0 };
+        let mut w1 = vec![0u32; 4096 / 32];
+        let i = (13usize << 8) | (15 << 4) | 3;
+        w1[i / 32] |= 1 << (i % 32);
+        let got = missing_shown_bes(&chunk(vec![0, 1], w1, 1, None), &rids, &blocks, far);
+        assert_eq!(got.len(), 1);
+        let (_, root) = nbt::read_root(&mut Reader::new(&got[0].1), Enc::Network).unwrap();
+        let nbt::Value::Compound(c) = root else { panic!() };
+        assert_eq!((c.int("x"), c.int("y"), c.int("z")), (Some(135821), Some(-13), Some(131487)));
+    }
+}
+
+#[cfg(test)]
+mod wet_layer_tests {
+    use super::*;
+
+    fn read_layer(r: &mut Reader, air: u32) -> Vec<u32> {
+        let h = r.u8().unwrap();
+        let bits = (h >> 1) as usize;
+        if bits == 0 {
+            let v = r.vari32().unwrap() as u32;
+            return vec![v; 4096];
+        }
+        let per = 32 / bits;
+        let n = 4096usize.div_ceil(per);
+        let words: Vec<u32> = (0..n).map(|_| r.u32().unwrap()).collect();
+        let len = r.vari32().unwrap() as usize;
+        let pal: Vec<u32> = (0..len).map(|_| r.vari32().unwrap() as u32).collect();
+        layer_cells(h, &words, &pal, air)
+    }
+
+    /// 2 層目が空の昆布には送るときに水源が入り、水の入っている昆布・ほかのブロックは変わらない（12/21 Earth の昆布）
+    #[test]
+    fn kelp_without_water_is_sent_wet() {
+        let blocks = Blocks::load();
+        init_wet(&blocks);
+        let air = blocks.default_of("minecraft:air").unwrap().network_hash;
+        let kelp = blocks.default_of("minecraft:kelp").unwrap().network_hash;
+        let stone = blocks.default_of("minecraft:stone").unwrap().network_hash;
+        let water = blocks.default_of("minecraft:water").unwrap().network_hash;
+        // 区域の番号表: 0 空気・1 昆布・2 石・3 水
+        let rids = vec![air, kelp, stone, water];
+        let mut cells0 = vec![0u32; 4096];
+        cells0[5] = 1;
+        cells0[6] = 1;
+        cells0[7] = 2;
+        // 1 層目: 2 bits・16 個/語
+        let words0: Vec<u32> = cells0.chunks(16).map(|c| c.iter().enumerate().fold(0u32, |x, (j, &v)| x | (v << (j * 2)))).collect();
+        let l0 = ((2u8) << 1, words0, vec![0u32, 1, 2]);
+        // 1 層だけ（2 層目なし）
+        let wet = wet_layer(std::slice::from_ref(&l0), &rids, air).expect("昆布に水が入る");
+        assert_eq!(wet[5], water);
+        assert_eq!(wet[6], water);
+        assert_eq!(wet[7], air, "石には入れない");
+        assert_eq!(wet.iter().filter(|&&r| r == water).count(), 2);
+        // 2 層目にすでに水がある昆布は変えない（入れる所が無ければ None）
+        let mut cells1 = vec![0u32; 4096];
+        cells1[5] = 1;
+        cells1[6] = 1;
+        let words1: Vec<u32> = cells1.chunks(32).map(|c| c.iter().enumerate().fold(0u32, |x, (j, &v)| x | (v << j))).collect();
+        let l1 = ((1u8) << 1, words1, vec![0u32, 3]);
+        assert!(wet_layer(&[l0.clone(), l1], &rids, air).is_none());
+        // 書いた層を読み戻すと同じ
+        let mut w = Writer::new();
+        write_layer(&mut w, &wet);
+        let b = w.into_inner();
+        let mut r = Reader::new(&b);
+        assert_eq!(read_layer(&mut r, air), wet);
+        // 昆布の無いサブチャンクは触らない
+        let plain = ((2u8) << 1, vec![0u32; 256], vec![0u32, 2]);
+        assert!(wet_layer(&[plain], &rids, air).is_none());
+    }
+}
+
+#[cfg(test)]
+mod biome_canon_tests {
+    use super::*;
+
+    /// ネットワークの形のバイオーム（区切りの並び）を 4096 マスずつに戻す
+    fn decode_net(b: &[u8], n: usize) -> Vec<Vec<u32>> {
+        let mut r = Reader::new(b);
+        let mut out: Vec<Vec<u32>> = vec![];
+        for _ in 0..n {
+            let h = r.u8().unwrap();
+            if h == 0xff {
+                let l = out.last().unwrap().clone();
+                out.push(l);
+                continue;
+            }
+            let bits = h >> 1;
+            let raw = r.take(bedrock::word_count(bits) * 4).unwrap().to_vec();
+            let n = if bits == 0 { 1 } else { r.vari32().unwrap() as usize };
+            let pal: Vec<u32> = (0..n).map(|_| r.vari32().unwrap() as u32).collect();
+            let mut v = vec![0u32; 4096];
+            if bits > 0 {
+                let per = 32 / bits as usize;
+                for (i, x) in v.iter_mut().enumerate() {
+                    let word = u32::from_le_bytes(raw[(i / per) * 4..(i / per) * 4 + 4].try_into().unwrap());
+                    *x = pal[((word >> ((i % per) * bits as usize)) & ((1 << bits) - 1)) as usize];
+                }
+            } else {
+                v = vec![pal[0]; 4096];
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    /// ディスクの形（高さ 512 バイト＋区切り）を作る
+    fn disk(sections: &[(u8, Vec<u32>, Vec<u32>)]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.bytes(&[0u8; 512]);
+        for (bits, idx, pal) in sections {
+            w.u8(bits << 1);
+            if *bits > 0 {
+                let per = 32 / *bits as usize;
+                for wi in 0..bedrock::word_count(*bits) {
+                    let mut word = 0u32;
+                    for j in 0..per {
+                        let i = wi * per + j;
+                        if i < 4096 {
+                            word |= idx[i] << (j * *bits as usize);
+                        }
+                    }
+                    w.bytes(&word.to_le_bytes());
+                }
+                w.bytes(&(pal.len() as u32).to_le_bytes());
+            }
+            for p in pal {
+                w.bytes(&p.to_le_bytes());
+            }
+        }
+        w.into_inner()
+    }
+
+    #[test]
+    fn canon_keeps_the_same_biomes() {
+        let mut seed = 12345u32;
+        let mut rnd = |m: u32| {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            (seed >> 8) % m
+        };
+        // 2 色のパレットで 1 色だけ・同じ区切りが続く・3 色・17 色・bits 0
+        let one = (1u8, vec![0u32; 4096], vec![7u32, 9]);
+        let three = (2u8, (0..4096).map(|_| rnd(3)).collect::<Vec<_>>(), vec![1u32, 2, 3, 4]);
+        let many = (5u8, (0..4096).map(|_| rnd(17)).collect::<Vec<_>>(), (0..32u32).collect::<Vec<_>>());
+        let zero = (0u8, vec![], vec![42u32]);
+        let secs = vec![one.clone(), one.clone(), three.clone(), many, zero, one, three];
+        let d = disk(&secs);
+        let mut w = Writer::new();
+        write_biomes(&mut w, Some(&d), 9, 1);
+        let got = decode_net(&w.into_inner(), 9);
+        for (k, (bits, idx, pal)) in secs.iter().enumerate() {
+            let want: Vec<u32> = if *bits == 0 { vec![pal[0]; 4096] } else { idx.iter().map(|&i| pal[i as usize]).collect() };
+            assert_eq!(got[k], want, "区切り {k}");
+        }
+        // 残りは最後の区切りと同じ（0xff）
+        assert_eq!(got[7], got[6]);
+        assert_eq!(got[8], got[6]);
     }
 }

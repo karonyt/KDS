@@ -7,6 +7,13 @@
 //! - metadata: 64 Peek（閉 0・ときどき覗く 30・狙う 100）・65 AttachFace（くっつく向き 0〜5）・66 Attached 1・67 AttachedPos。
 //!   覗くのは Java の ShulkerPeekGoal と同じく相手がいない時 1/40 で 30、20〜60 tick で閉じる。開く・閉じる音 shulker.open/close。
 //! - テレポート: 今の所から ±8 の空気のマスで、くっつける面のある所（5 回試す）。音 teleport は元の所。
+//!   その面から開いたときの箱（自分のマス＋面の反対側の 1 マス）が空気でほかのシュルカーがいないこと
+//!   （Java の Shulker.canStayAt の getProgressAabb）。12/18 #1568「ガラスの中・ボタンの上へテレポートする」は
+//!   これが無く、開けない 1 マスの隙間にも行っていた。BDS 1.26.70.3 で測った（tools/use-cmp/shulkertp）:
+//!   石の箱に 1 マスの穴 40 と縦 2 マスの穴 4 を作って付く面を外すと、20 回のうち行った 8 回はどれも縦 2 マスの穴だった。
+//!   移り先のマス・開く 1 マスとも空気（minecraft:air）だけ。ボタン・感圧板・松明・カーペット・雪・草なども不可（12/18 運営の指示）。
+//!   付ける面が無くなったら、行けるまで毎 tick 試す（4 秒で半分ほどが動いた。前は 20 tick おき）。
+//!   今いる所に留まるのは面があれば良い（開く場所が無くても動かない。BDS で上をガラスにしても留まった）。
 //!   体力が半分を切る傷で 1/4（Java の Shulker.hurt）・付ける面が無くなった時。
 //! - 弾がシュルカーに当たる: 傷 4 と浮遊。開いていればテレポートし、元の所に同じ色のシュルカーが出る（複製）。
 //!   近く（±8 の箱）のシュルカーの数 n で (n-1)/5 の確率で出ない（Java の hitByShulkerBullet）。BDS で 2 体並べると
@@ -37,6 +44,37 @@ pub struct State {
     pub bullet: bool,
     /// 付ける面が無くてテレポートに失敗した: 次に試す age
     pub retry: u64,
+    /// 今の開き具合（0〜1）。peek（目当て）へ 1 tick 0.05 ずつ寄る（当たりの箱の大きさ。proj_box）
+    pub cur: f32,
+}
+
+/// 開き具合 → 箱が面の反対側へ伸びる長さ（Java の Shulker.getPhysicalPeek: 0.5 − sin((0.5 + p)π) × 0.5）。
+/// BDS 1.26.70.3 で測った（12/18 #1545 shulkerproj-run b2）: 覗き 30 の壁のシュルカーにトライデントが z 1.206（= 1 + 0.206）、
+/// 開き始めて 2 tick（0.1）の矢が z 1.024（= 1 + 0.0245）、狙って開いた（100）シュルカーに z 1.9999 で当たった
+pub fn physical_peek(p: f32) -> f32 {
+    0.5 - (std::f32::consts::PI * (0.5 + p)).sin() * 0.5
+}
+
+/// 矢・トライデントが当たる箱（ワールドの座標 [x0, y0, z0, x1, y1, z1]）: くっついたマスの 1 × 1 × 1 と、開いた分だけ
+/// 面の反対側へ伸ばした所（Java の Shulker.makeBoundingBox / getProgressAabb）。BDS 1.26.70.3 で測った（12/18 #1545）:
+/// 天井のシュルカー（閉）の横の面 z 1.0 に矢が当たり、開いたシュルカーには下のマス（y 153.38）でトライデントが当たる。
+/// metadata の大きさ 0.6 × 1.8（足元から上へ 1.8）は当たりには使われない。前は 0.6 × 1.8 で見ていて、天井のシュルカーでは
+/// 箱が天井のブロックの中まで伸び、そこで当たったトライデントがブロックの中から刺さって宙（天井）に止まり、拾えなかった
+pub fn proj_box(m: &Mob) -> [f32; 6] {
+    let s = &m.ai.x.shk;
+    let at = s.at.unwrap_or([m.pos[0].floor() as i32, m.pos[1].floor() as i32, m.pos[2].floor() as i32]);
+    let mut b = [at[0] as f32, at[1] as f32, at[2] as f32, at[0] as f32 + 1.0, at[1] as f32 + 1.0, at[2] as f32 + 1.0];
+    let e = physical_peek(s.cur.clamp(0.0, 1.0));
+    let d = DIRS[(s.face as usize).min(5)];
+    for i in 0..3 {
+        // 面のある向き d の反対へ伸びる
+        if d[i] > 0 {
+            b[i] -= e;
+        } else if d[i] < 0 {
+            b[i + 3] += e;
+        }
+    }
+    b
 }
 
 /// そのブロックの面にくっつけるか（BDS 1.26.70.3 で試した: 丸ごとの固いブロックのうち、下の表の物は付かない）
@@ -72,6 +110,24 @@ fn find_face(t: &mut Terrain, sh: &Shared, p: [i32; 3]) -> Option<u8> {
     }).map(|i| i as u8)
 }
 
+/// テレポート先で付ける向き: 面があり、開いたときの箱（面の反対側の 1 マス）が空気で、シュルカーもいない
+/// （Java の Shulker.findAttachableSurface → canStayAt）
+fn find_face_open(t: &mut Terrain, sh: &Shared, p: [i32; 3], taken: &[[i32; 3]]) -> Option<u8> {
+    (0..6).find(|&i| {
+        let d = DIRS[i];
+        if !attachable(sh, t.block(sh, [p[0] + d[0], p[1] + d[1], p[2] + d[2]])) {
+            return false;
+        }
+        let f = [p[0] - d[0], p[1] - d[1], p[2] - d[2]];
+        !taken.contains(&f) && room(t, sh, f)
+    }).map(|i| i as u8)
+}
+
+/// 開くための 1 マス f も空気だけ（12/18 運営: 移り先・開く 1 マスとも minecraft:air のみ。ボタン・感圧板・松明・カーペット・雪・草なども不可）
+fn room(t: &mut Terrain, sh: &Shared, f: [i32; 3]) -> bool {
+    free(t, sh, f)
+}
+
 fn can_stay(t: &mut Terrain, sh: &Shared, p: [i32; 3], face: u8) -> bool {
     let d = DIRS[face as usize];
     let r = t.block(sh, [p[0] + d[0], p[1] + d[1], p[2] + d[2]]);
@@ -79,17 +135,18 @@ fn can_stay(t: &mut Terrain, sh: &Shared, p: [i32; 3], face: u8) -> bool {
 }
 
 /// ±8 のどこかへ（Java の teleportSomewhere: 5 回）
-fn teleport(mb: &mut Mob, t: &mut Terrain, sh: &Shared, rng: &mut Rng, out: &mut Outbox) -> bool {
+fn teleport(mb: &mut Mob, t: &mut Terrain, sh: &Shared, taken: &[[i32; 3]], rng: &mut Rng, out: &mut Outbox) -> bool {
     let Some(at) = mb.ai.x.shk.at else { return false };
     for _ in 0..5 {
         let p = [at[0] + rng.range(-8, 8), at[1] + rng.range(-8, 8), at[2] + rng.range(-8, 8)];
-        if !free(t, sh, p) {
+        if !free(t, sh, p) || taken.contains(&p) {
             continue;
         }
-        let Some(face) = find_face(t, sh, p) else { continue };
+        let Some(face) = find_face_open(t, sh, p, taken) else { continue };
         send_to(out, &mb.viewers, &mob_sound("teleport", mb.pos, ID));
         set_at(mb, p, face);
         mb.ai.x.shk.peek = 0;
+        mb.ai.x.shk.cur = 0.0;
         mb.ai.target = None;
         mb.meta_dirty = true;
         return true;
@@ -127,11 +184,14 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
         return;
     }
     let mut dupes: Vec<([i32; 3], i32, i32, i32, u64)> = vec![];
+    // シュルカーのいるマス（テレポート先・開く場所に選ばない。Java の isPositionBlocked と noCollision のシュルカー）
+    let mut taken: Vec<(i32, [i32; 3])> = rids.iter().filter_map(|r| m.list.get(r)).filter_map(|x| x.ai.x.shk.at.map(|a| (x.dim, a))).collect();
     for rid in rids {
         let Some(mb) = m.list.get_mut(&rid) else { continue };
         let dim = mb.dim;
         let t = if dim == 0 { &mut m.terrain } else { &mut m.terrain_x[crate::game::dim::idx(dim).max(1) - 1] };
         let age = mb.age;
+        let tk: Vec<[i32; 3]> = taken.iter().filter(|(d, a)| *d == dim && Some(*a) != mb.ai.x.shk.at).map(|x| x.1).collect();
         // くっつくマスを決める・動かない（浮遊・吹き飛びでずれても戻す）
         let at = match mb.ai.x.shk.at {
             Some(a) => a,
@@ -150,10 +210,10 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
         // 傷でテレポート（1/4）・弾で複製
         let mut moved = false;
         if std::mem::take(&mut mb.ai.x.shk.hurt_tp) && rng.below(4) == 0 {
-            moved = teleport(mb, t, shared, rng, out);
+            moved = teleport(mb, t, shared, &tk, rng, out);
             mb.ai.x.shk.bullet = false;
         }
-        if std::mem::take(&mut mb.ai.x.shk.bullet) && !moved && mb.ai.x.shk.peek > 0 && teleport(mb, t, shared, rng, out) {
+        if std::mem::take(&mut mb.ai.x.shk.bullet) && !moved && mb.ai.x.shk.peek > 0 && teleport(mb, t, shared, &tk, rng, out) {
             dupes.push((at, mb.variant, mb.color, dim, rid));
             moved = true;
         }
@@ -162,8 +222,14 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
             if let Some(f) = find_face(t, shared, at) {
                 mb.ai.x.shk.face = f;
                 mb.meta_dirty = true;
-            } else if age >= mb.ai.x.shk.retry && !teleport(mb, t, shared, rng, out) {
-                mb.ai.x.shk.retry = age + 20;
+            } else if age >= mb.ai.x.shk.retry && !teleport(mb, t, shared, &tk, rng, out) {
+                mb.ai.x.shk.retry = age + 1;
+            }
+        }
+        if moved || mb.ai.x.shk.at != Some(at) {
+            let old = Some(at);
+            if let (Some(n), Some(e)) = (mb.ai.x.shk.at, taken.iter_mut().find(|(d, a)| *d == dim && Some(*a) == old)) {
+                e.1 = n;
             }
         }
         // 覗く（Peek）
@@ -180,6 +246,10 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
         } else {
             0
         };
+        // 開き具合は目当てへ 1 tick 0.05 ずつ（Java の Shulker.updatePeekAmount。BDS で開き始めて 2 tick の箱が 0.0245 伸びていた）
+        let goal = peek as f32 / 100.0;
+        let c = mb.ai.x.shk.cur;
+        mb.ai.x.shk.cur = if c < goal { (c + 0.05).min(goal) } else { (c - 0.05).max(goal) };
         if peek != old {
             mb.ai.x.shk.peek = peek;
             mb.meta_dirty = true;
@@ -228,6 +298,23 @@ pub fn write_meta(m: &Mob, w: &mut Writer) {
 
 #[cfg(test)]
 mod tests {
+    /// 移り先・開く 1 マスは空気だけ（12/18 運営: ボタン・感圧板などのマスも不可）
+    #[test]
+    fn room_air_only() {
+        let src = include_str!("shulker.rs");
+        assert!(src.contains("fn room(t: &mut Terrain, sh: &Shared, f: [i32; 3]) -> bool {\n    free(t, sh, f)\n}"));
+    }
+
+    /// 開いた分の箱の伸び（BDS 1.26.70.3 で測った 12/18 #1545: 覗き 30 → 0.206・開き始め 2 tick（0.1）→ 0.0245・狙う 100 → 1.0）
+    #[test]
+    fn physical_peek_bds() {
+        let p = super::physical_peek;
+        assert!(p(0.0).abs() < 1e-6);
+        assert!((p(0.3) - 0.2061).abs() < 1e-3);
+        assert!((p(0.1) - 0.0245).abs() < 1e-3);
+        assert!((p(1.0) - 1.0).abs() < 1e-6);
+    }
+
     #[test]
     fn table_sorted() {
         let mut v = super::NOT_ATTACH.to_vec();

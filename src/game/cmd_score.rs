@@ -55,6 +55,29 @@ pub fn join_packets(sessions: &HashMap<ConnId, Session>, shared: &Shared) -> Vec
     out
 }
 
+/// その枠の全員共通の表示（setdisplay と点）。枠に何も無ければ空。
+/// karo.display がその人だけの上書きを外したとき、共通の表示を送り直すのに使う（src/script/kdisplay.rs）
+pub fn slot_packets(sessions: &HashMap<ConnId, Session>, shared: &Shared, slot: &str) -> Vec<Vec<u8>> {
+    let mut sb = shared.ws.scoreboard.lock().unwrap();
+    let Some((obj, sort)) = sb.display.get(slot).cloned() else { return vec![] };
+    let Some(o) = sb.objective(&obj).cloned() else { return vec![] };
+    let mut out = vec![pc::set_display_objective(slot, &o.name, &o.display, &o.criteria, sort)];
+    let scores: Vec<(String, i32)> = o.scores.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    if !scores.is_empty() {
+        out.push(score_packet(sessions, &mut sb, &o.name, &scores));
+    }
+    out
+}
+
+/// 枠の表示を全員へ。karo.display でその枠をその人だけ上書きしている人には送らない
+fn broadcast_slot(w: &mut W, slot: &str, p: &[u8]) {
+    for (&id, s) in w.sessions.iter() {
+        if s.state == State::InGame && !crate::script::kdisplay::board_overridden(s.runtime_id, slot) {
+            w.out.push(id, p.to_vec());
+        }
+    }
+}
+
 /// 点が変わったら、表示中なら全員へ送る。
 pub fn changed(w: &mut W, obj: &str, keys: &[String]) {
     w.shared.ws.mark_dirty();
@@ -196,9 +219,11 @@ fn objectives(w: &mut W, a: &mut Args, o: &mut Out) {
                 if let Some((name, _)) = old {
                     // 消すと全部の表示から外れるので、ほかの場所に出ていれば出し直す
                     w.broadcast(&pc::remove_objective(&name));
-                    let again = join_packets(w.sessions, w.shared);
-                    for p in again {
-                        w.broadcast(&p);
+                    let slots: Vec<String> = w.shared.ws.scoreboard.lock().unwrap().display.keys().cloned().collect();
+                    for sl in slots {
+                        for p in slot_packets(w.sessions, w.shared, &sl) {
+                            broadcast_slot(w, &sl, &p);
+                        }
                     }
                 }
                 return o.ok("commands.scoreboard.objectives.setdisplay.successCleared", sv![slot]);
@@ -211,9 +236,9 @@ fn objectives(w: &mut W, a: &mut Args, o: &mut Out) {
             let sp = score_packet(w.sessions, &mut sb, &obj, &scores);
             drop(sb);
             w.shared.ws.mark_dirty();
-            w.broadcast(&pc::set_display_objective(&slot, &x.name, &x.display, &x.criteria, sort));
+            broadcast_slot(w, &slot, &pc::set_display_objective(&slot, &x.name, &x.display, &x.criteria, sort));
             if !scores.is_empty() {
-                w.broadcast(&sp);
+                broadcast_slot(w, &slot, &sp);
             }
             o.ok("commands.scoreboard.objectives.setdisplay.successSet", sv![slot, obj]);
         }

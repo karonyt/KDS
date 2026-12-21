@@ -421,6 +421,41 @@ fn main() {
                 }
             }
         }
+        "fortress-try" => {
+            // karo-worldgen fortress-try <種> cx0 cz0 cx1 cz1: その範囲のどのチャンクを始まりにしても要塞を作ってみて、部品の箱を出す
+            // （12/19 BDS の要塞の部品が Java の作り方と同じかを確かめるため。始まりの場所を決める計算は通さない）
+            let seed: i64 = a[2].parse().unwrap();
+            let n = |i: usize| a[i].parse::<i32>().unwrap();
+            for cx in n(3)..=n(5) {
+                for cz in n(4)..=n(6) {
+                    let ps = worldgen::structure::fortress::generate(seed, cx, cz);
+                    let v: Vec<String> = ps.iter().map(|p| { let b = p.core().bb; format!("{},{},{},{},{},{}", b.x0, b.y0, b.z0, b.x1, b.y1, b.z1) }).collect();
+                    println!("{cx} {cz} {}", v.join(" "));
+                }
+            }
+        }
+        "fortresses" => {
+            // karo-worldgen fortresses <種> cx0 cz0 cx1 cz1: ネザーのその範囲に始まりのある要塞と部品の箱（12/18 BDS の要塞と比べる）
+            let seed: i64 = a[2].parse().unwrap();
+            let n = |i: usize| a[i].parse::<i32>().unwrap();
+            let ow = worldgen::Overworld::new_dim(seed, 1);
+            let st = &ow.structures;
+            let mut seen = std::collections::HashSet::new();
+            for cx in n(3)..=n(5) {
+                for cz in n(4)..=n(6) {
+                    for s in st.starts_in_chunk(&ow.dim, cx, cz) {
+                        if !st.key_of(&s).ends_with("fortress") || !seen.insert((s.bb.x0, s.bb.y0, s.bb.z0)) {
+                            continue;
+                        }
+                        println!("要塞 {:?} 部品 {}", [s.bb.x0, s.bb.y0, s.bb.z0, s.bb.x1, s.bb.y1, s.bb.z1], s.pieces.len());
+                        for p in &s.pieces {
+                            let b = p.core().bb;
+                            println!("  {} {} {} {} {} {}", b.x0, b.y0, b.z0, b.x1, b.y1, b.z1);
+                        }
+                    }
+                }
+            }
+        }
         "gen" => {
             let seed: i64 = a[2].parse().unwrap();
             let cx: i32 = a[3].parse().unwrap();
@@ -1502,6 +1537,85 @@ fn main() {
                 match ow.structures.locate_any(&ow.dim, &ids, x, z, 12, &|_, _| false, Some(t)) {
                     Some((p, c, st)) => println!("{x},{z} {} {} chunk {} {} box {} {} {} {} piece0 {:?}", p[0], p[2], c.0, c.1, st.bb.x0, st.bb.z0, st.bb.x1, st.bb.z1, st.pieces.first().map(|q| q.core().bb)),
                     None => println!("{x},{z} none"),
+                }
+            }
+        }
+        "surfcheck" => {
+            // 独自バイオームの地表の確かめ（BDS と KDS を書き出した LevelDB で同じに数える）: surfcheck <db>
+            // 柱のいちばん上の固いブロック（草花・葉・雪の層などは飛ばす）が独自の地表（mc:mineral_moss など）の柱について、
+            // 上から 0〜3 段目の名前・地表の上の物、全体の目印のブロックの数を出す
+            let chunks = read_bds(std::path::Path::new(&a[2]), 1_000_000, false);
+            let soft = |n: &str| {
+                ["leaves", "short_grass", "tall_grass", "fern", "bush", "crop", "litter", "snow_layer", "seagrass", "flower", "_log", "kelp", "vine", "sapling", "dandelion", "poppy", "tulip"]
+                    .iter()
+                    .any(|k| n.contains(k))
+                    || n == "air"
+                    || n.contains("water")
+            };
+            let custom_top = ["mc:mineral_moss", "mc:froststone", "mc:salt_crust", "mc:jade_slate", "mc:chalk_stone", "mc:ochre_stone", "mc:sulfur_stone", "mc:graphite_schist", "mc:mineral_slate", "mc:cobalt_shale"];
+            let marks = ["mc:borax_crystal_block", "mc:fluorite_block", "mc:jade_block", "mc:ochre_block", "mc:fluorite_mosaic"];
+            let mut depth: Vec<HashMap<String, u64>> = vec![HashMap::new(); 4];
+            let mut above: HashMap<String, u64> = HashMap::new();
+            let mut mark: HashMap<String, u64> = HashMap::new();
+            let (mut cols, mut ccols) = (0u64, 0u64);
+            for c in chunks.values() {
+                for xz in 0..256usize {
+                    cols += 1;
+                    let at = |y: usize| c.names[c.col[xz * 384 + y] as usize].as_str();
+                    for y in 0..384 {
+                        if marks.contains(&at(y)) {
+                            *mark.entry(at(y).to_string()).or_default() += 1;
+                        }
+                    }
+                    let Some(top) = (0..384).rev().find(|&y| !soft(at(y).trim_start_matches("minecraft:"))) else { continue };
+                    if !custom_top.contains(&at(top)) {
+                        continue;
+                    }
+                    ccols += 1;
+                    for (d, m) in depth.iter_mut().enumerate() {
+                        if top >= d {
+                            *m.entry(at(top - d).to_string()).or_default() += 1;
+                        }
+                    }
+                    if top + 1 < 384 {
+                        *above.entry(at(top + 1).to_string()).or_default() += 1;
+                    }
+                }
+            }
+            let show = |m: &HashMap<String, u64>| {
+                let mut v: Vec<_> = m.iter().collect();
+                v.sort_by(|a, b| b.1.cmp(a.1));
+                v.iter().take(10).map(|(k, n)| format!("{k}:{n}")).collect::<Vec<_>>().join(" ")
+            };
+            println!("柱 {cols}・独自の地表の柱 {ccols}");
+            for (d, m) in depth.iter().enumerate() {
+                let ores: u64 = m.iter().filter(|(k, _)| k.ends_with("_ore")).map(|(_, n)| n).sum();
+                println!("  {d} 段下: 鉱石 {ores}  {}", show(m));
+            }
+            println!("  地表の上: {}", show(&above));
+            println!("目印のブロック（全体）: {}", show(&mark));
+        }
+        "maplocate" => {
+            // 探検家の地図・宝の地図の行き先を、地図と同じ名前の読み替えで探す: maplocate 種 x z [行き先 ...]（既定は全部）
+            let seed: i64 = a[2].parse().unwrap();
+            let (x, z): (i32, i32) = (a[3].parse().unwrap(), a[4].parse().unwrap());
+            let ow = worldgen::Overworld::new(seed);
+            let all = [
+                "buriedtreasure", "monument", "mansion", "village_snowy", "village_taiga", "village_plains", "village_savanna", "village_desert", "jungle_temple", "swamp_hut",
+                "trial_chambers", "abandoned_camp_bamboo_jungle", "abandoned_camp_birch_forest", "abandoned_camp_cherry_grove", "abandoned_camp_dappled_forest",
+                "abandoned_camp_extreme_hills_plus_trees", "abandoned_camp_flower_forest", "abandoned_camp_pale_garden", "abandoned_camp_swampland", "buried_ancient_city",
+                "buried_mineshaft", "desert_pyramid", "warm_ocean_ruins",
+            ];
+            let dests: Vec<&str> = if a.len() > 5 { a[5..].iter().map(|s| s.as_str()).collect() } else { all.to_vec() };
+            for d in dests {
+                let (st, radius, meta, deco) = karo_server::game::maps::explorer_dest(d);
+                let keys = karo_server::game::maps::map_keys(st);
+                let ids = ow.structures.struct_ids(&keys);
+                let t = Instant::now();
+                let found = if ids.is_empty() { None } else { ow.structures.locate_any(&ow.dim, &ids, x, z, radius, &|_, _| false, Some(Instant::now() + std::time::Duration::from_secs(120))) };
+                match found {
+                    Some((p, c, s)) => println!("{d:<42} {keys:?} meta {meta} 印 {deco}: [{}, {}, {}] chunk {} {} ({} ms) {}", p[0], p[1], p[2], c.0, c.1, t.elapsed().as_millis(), ow.structures.key_of(&s)),
+                    None => println!("{d:<42} {keys:?} meta {meta} 印 {deco}: 見つからない（表にある名前 {} 個, {} ms）", ids.len(), t.elapsed().as_millis()),
                 }
             }
         }

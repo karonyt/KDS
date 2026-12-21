@@ -768,7 +768,7 @@ fn nether_end_fixes(d: &mut MobDef) {
             }
             d.xp = (2, 2);
         }
-        // ファントム: 飛んで人へ急降下して噛む（swoop_attack を「まっすぐ飛んで殴る」にした。phantom.rs が湧かせる）
+        // ファントム: 飛ぶ・回る・急降下は phantom.rs の think（circle_around_anchor・swoop_attack・movement.glide）。湧かせるのも phantom.rs
         "minecraft:phantom" => {
             d.brain = Brain::Melee;
             d.hostile = true;

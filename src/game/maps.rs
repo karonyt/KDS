@@ -129,6 +129,9 @@ struct MapData {
     /// 写せない印（マップアートを守る。karo.maps.setCopyLocked）。中は持ち主（スクリプトの Player.id。持ち主だけ写せる）。
     /// karoNoCopy・karoNoCopyOwner として保存（BDS は読まない）
     nocopy: Option<Option<String>>,
+    /// 遠くても人の印を出す（BDS の unlimitedTracking。探検家の地図・宝の地図は 1。BDS 1.26 の資源1 の宝の地図 map_-10007273732583 などで確かめた）。
+    /// 地図の外 320 画素より遠い人は、ふつうの地図では出さず、これが立っていれば小さい印（統合版の種類 13 = player_off_limits）を縁に出す
+    unlimited: bool,
 }
 
 /// ブロックの位置に付いた印。BDS 1.26.66 の宝の地図（map_<id> の decorations）で確かめた形:
@@ -144,12 +147,76 @@ struct Mark {
 
 /// 印の種類: 宝の地図の × （統合版 4。Java では red_x）
 pub const KIND_TREASURE_X: u8 = 4;
+/// 印の種類: 地図のずっと外の人（統合版 13。Java では player_off_limits）
+pub const KIND_OFF_LIMITS: u8 = 13;
+
+/// 探検家の地図の下書き（Java の MapItem.renderBiomePreviewMap と同じ決め方）。water は画素ごとの水の印（r*128 + c）。
+/// minecraft.wiki の Explorer Map: 「陸と水の輪郭を描き、水はオレンジの縞、陸は白紙のまま。地図の範囲に入るとふつうの地図のように描かれる」。
+/// BDS 1.26 の宝の地図（資源1 の map_-10007273732583 など。世界から写したもの）の画素も、オレンジ 4 段と茶色 2 段だけで同じ形だった。
+/// 色: 水 = オレンジ（MapColor 15）、水に面した陸 = 茶色（26）。明るさは shade の段（0 LOW・1 NORMAL・2 HIGH・3 LOWEST）
+pub fn outline(water: &[bool]) -> Vec<u32> {
+    const ORANGE: u8 = 15;
+    const BROWN: u8 = 26;
+    let at = |r: i32, c: i32| -> bool { (0..128).contains(&r) && (0..128).contains(&c) && water[(r * 128 + c) as usize] };
+    let mut out = vec![0u32; 128 * 128];
+    for r in 1..127i32 {
+        for c in 1..127i32 {
+            let mut k = 0;
+            for dr in -1..=1 {
+                for dc in -1..=1 {
+                    if (dr != 0 || dc != 0) && at(r + dr, c + dc) {
+                        k += 1;
+                    }
+                }
+            }
+            let mut level = 3u8;
+            let colour = if at(r, c) {
+                if k > 7 && c % 2 == 0 {
+                    level = match (r + ((c as f32).sin() * 7.0) as i32) / 8 % 5 {
+                        0 | 4 => 0,
+                        1 | 3 => 1,
+                        _ => 2,
+                    };
+                    ORANGE
+                } else if k > 7 {
+                    0
+                } else {
+                    if k > 5 {
+                        level = 1;
+                    } else if k > 1 {
+                        level = 0;
+                    }
+                    ORANGE
+                }
+            } else if k > 0 {
+                level = if k > 3 { 1 } else { 3 };
+                BROWN
+            } else {
+                0
+            };
+            if colour != 0 {
+                out[(r * 128 + c) as usize] = shade(colour, level, &[]);
+            }
+        }
+    }
+    out
+}
+
+/// 地図 m の下書き（地形生成が無い・ネザーなどは None）
+fn outline_for(dim: i32, scale: u8, cx: i32, cz: i32) -> Option<Vec<u32>> {
+    let s = 1i32 << scale;
+    let water = crate::worldgen::server::map_water(dim, cx - 64 * s, cz - 64 * s, s)?;
+    Some(outline(&water))
+}
+
+/// 下書きを付けた（付けている）地図（同じ地図を何度も描かない）
+static OUTLINED: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 impl MapData {
     fn new(id: i64, dim: i32, scale: u8, x: i32, z: i32) -> Self {
         let size = 128i32 << scale;
         let c = |v: i32| (v + 64).div_euclid(size) * size + size / 2 - 64;
-        Self { id, parent: -1, dim, scale, cx: c(x), cz: c(z), locked: false, colors: vec![0; 128 * 128], tile_at: [0; 64], dirty: true, rev: 1, marks: vec![], origin: None, nocopy: None }
+        Self { id, parent: -1, dim, scale, cx: c(x), cz: c(z), locked: false, colors: vec![0; 128 * 128], tile_at: [0; 64], dirty: true, rev: 1, marks: vec![], origin: None, nocopy: None, unlimited: false }
     }
 
     /// ブロックの位置 pos に印を付ける（Java の MapItemSavedData.addTargetDecoration と同じ位置の決め方:
@@ -215,7 +282,7 @@ impl MapData {
             .with("mapLocked", Value::Byte(self.locked as i8))
             .with("parentMapId", Value::Long(self.parent))
             .with("scale", Value::Byte(self.scale as i8))
-            .with("unlimitedTracking", Value::Byte(0))
+            .with("unlimitedTracking", Value::Byte(self.unlimited as i8))
             .with("width", Value::Short(128))
             .with("xCenter", Value::Int(self.cx))
             .with("zCenter", Value::Int(self.cz))
@@ -251,6 +318,8 @@ impl MapData {
                 });
             }
         }
+        // 前の KDS が作った探検家の地図は 0 で保存していた。行き先の印（ブロックの位置の印）は探検家の地図にしか付かないので、印があれば立てる
+        m.unlimited = c.int("unlimitedTracking").unwrap_or(0) != 0 || !m.marks.is_empty();
         m.origin = c.str("karoOrigin").map(|s| s.to_string());
         if c.int("karoNoCopy").unwrap_or(0) != 0 {
             m.nocopy = Some(c.str("karoNoCopyOwner").map(|s| s.to_string()));
@@ -1064,7 +1133,8 @@ fn player_decos(m: &MapData, viewer: u64, sessions: &HashMap<ConnId, Session>) -
         let fx = (p.position[0] - m.cx as f32) / s;
         let fz = (p.position[2] - m.cz as f32) / s;
         let (rx, rz) = (fx.round(), fz.round());
-        if rx.abs() >= 320.0 || rz.abs() >= 320.0 {
+        let far = rx.abs() >= 320.0 || rz.abs() >= 320.0;
+        if far && !m.unlimited {
             continue;
         }
         let inside = (-64.0..=63.0).contains(&rx) && (-64.0..=63.0).contains(&rz);
@@ -1079,7 +1149,9 @@ fn player_decos(m: &MapData, viewer: u64, sessions: &HashMap<ConnId, Session>) -
         };
         let color = if p.runtime_id == viewer { 0xffff_ffff } else { OTHERS[(p.runtime_id % OTHERS.len() as u64) as usize] };
         let rot = if inside { ((p.yaw.rem_euclid(360.0) * 16.0 / 360.0 + 0.5) as i32 & 15) as u8 } else { 0 };
-        out.push(Deco { uid: p.runtime_id as i64, kind: if inside { 0 } else { 6 }, x: v(fx, rx), y: v(fz, rz), color, rot, pos: None });
+        // 地図の外: 近ければ縁の丸（6）、遠い（探検家の地図だけ）は小さい丸（統合版 13 = player_off_limits。minecraft.wiki の Map の印の表）
+        let kind = if inside { 0 } else if far { KIND_OFF_LIMITS } else { 6 };
+        out.push(Deco { uid: p.runtime_id as i64, kind, x: v(fx, rx), y: v(fz, rz), color, rot, pos: None });
     }
     out
 }
@@ -1122,16 +1194,12 @@ fn filled_item(t: &Tables, id: i64, scale: u8, players: bool) -> Option<Stack> {
     Some(Stack { id: info.id, meta: if players { 2 } else { 0 }, count: 1, block_rid: 0, nbt: Some(tag), stack_id: 0 })
 }
 
-/// 探検家の地図・宝の地図（trade.rs の exploration_map・箱の中身の exploration_map）。
-/// 行き先の構造物を地形生成で探して（埋もれた宝は 50 チャンク・ほかは 100 チャンクの輪まで）、そこを中心にした地図にする。
-/// 見つからない・地形生成が無いときは、pos のまわりの地図。行き先の印（赤い ×）はまだ付けない。
-pub fn explorer_map(shared: &Shared, dim: i32, pos: [f32; 3], dest: &str) -> Option<Stack> {
-    let (x, z) = (pos[0].floor() as i32, pos[2].floor() as i32);
+/// 地図の行き先の名前（統合版）→ (探す構造物の名前, 探す半径（チャンク）, アイテムの値 meta, 印の種類)。
+/// meta・印の種類は BDS 1.26.70.3 で /loot の exploration_map を全部の行き先で出して撮った（12/14）。
+/// meta がクライアントの名前（item.map.exploration.<行き先>.name）を決める
+pub fn explorer_dest(dest: &str) -> (&str, i32, u32, u8) {
     let dest = dest.trim_start_matches("minecraft:");
-    // 統合版の行き先の名前 → (Java の構造物の名前, 探す半径（チャンク）, アイテムの値 meta, 印の種類)。
-    // meta・印の種類は BDS 1.26.70.3 で /loot の exploration_map を全部の行き先で出して撮った（12/14）。
-    // meta がクライアントの名前（item.map.exploration.<行き先>.name）を決める。縮尺はどれも 2
-    let (structure, radius, meta, deco) = match dest {
+    match dest {
         "buriedtreasure" | "buried_treasure" | "on_treasure_maps" => ("minecraft:buried_treasure", 50, 5u32, KIND_TREASURE_X),
         "monument" | "on_ocean_explorer_maps" => ("minecraft:monument", 100, 3, 15),
         "mansion" | "on_woodland_explorer_maps" => ("minecraft:mansion", 100, 4, 14),
@@ -1143,21 +1211,32 @@ pub fn explorer_map(shared: &Shared, dim: i32, pos: [f32; 3], dest: &str) -> Opt
         "jungle_temple" => ("minecraft:jungle_pyramid", 50, 12, 22),
         "swamp_hut" => ("minecraft:swamp_hut", 100, 13, 23),
         "trial_chambers" => ("minecraft:trial_chambers", 50, 14, 24),
-        // 統合版だけの野営地（Java の構造物が無いので行き先は探せない。今いる所の地図）
-        "abandoned_camp_bamboo_jungle" => ("minecraft:abandoned_camp", 100, 15, 25),
-        "abandoned_camp_birch_forest" => ("minecraft:abandoned_camp", 100, 16, 25),
-        "abandoned_camp_cherry_grove" => ("minecraft:abandoned_camp", 100, 17, 25),
-        "abandoned_camp_dappled_forest" => ("minecraft:abandoned_camp", 100, 18, 25),
-        "abandoned_camp_extreme_hills_plus_trees" => ("minecraft:abandoned_camp", 100, 19, 25),
-        "abandoned_camp_flower_forest" => ("minecraft:abandoned_camp", 100, 20, 25),
-        "abandoned_camp_pale_garden" => ("minecraft:abandoned_camp", 100, 21, 25),
-        "abandoned_camp_swampland" => ("minecraft:abandoned_camp", 100, 22, 25),
+        // 統合版だけの野営地。地形生成の表では野営地はバイオームごとの構造物（abandoned_camp_<Java のバイオーム名>）なので、
+        // 行き先の統合版のバイオーム名をその名前に読み替えて探す（前は無い名前 minecraft:abandoned_camp を探していて、
+        // 印の無い今いる所の地図になっていた。12/17 #1557 廃キャンプの地図に目的地が無い）
+        "abandoned_camp_bamboo_jungle" => ("minecraft:abandoned_camp_bamboo_jungle", 100, 15, 25),
+        "abandoned_camp_birch_forest" => ("minecraft:abandoned_camp_birch_forest", 100, 16, 25),
+        "abandoned_camp_cherry_grove" => ("minecraft:abandoned_camp_cherry_grove", 100, 17, 25),
+        "abandoned_camp_dappled_forest" => ("minecraft:abandoned_camp_dappled_forest", 100, 18, 25),
+        "abandoned_camp_extreme_hills_plus_trees" => ("minecraft:abandoned_camp_windswept_forest", 100, 19, 25),
+        "abandoned_camp_flower_forest" => ("minecraft:abandoned_camp_flower_forest", 100, 20, 25),
+        "abandoned_camp_pale_garden" => ("minecraft:abandoned_camp_pale_garden", 100, 21, 25),
+        "abandoned_camp_swampland" => ("minecraft:abandoned_camp_swamp", 100, 22, 25),
         "buried_ancient_city" => ("minecraft:ancient_city", 100, 23, 26),
         "buried_mineshaft" => ("minecraft:mineshaft", 100, 24, 27),
         "desert_pyramid" => ("minecraft:desert_pyramid", 50, 25, 28),
         "warm_ocean_ruins" => ("minecraft:ocean_ruin_warm", 50, 26, 29),
         d => (d, 100, 0, 25),
-    };
+    }
+}
+
+/// 探検家の地図・宝の地図（trade.rs の exploration_map・箱の中身の exploration_map）。
+/// 行き先の構造物を地形生成で探して（埋もれた宝は 50 チャンク・ほかは 100 チャンクの輪まで）、そこを中心にした地図にする。
+/// 見つからない・地形生成が無いときは、pos のまわりの地図。行き先の印（赤い ×）はまだ付けない。
+pub fn explorer_map(shared: &Shared, dim: i32, pos: [f32; 3], dest: &str) -> Option<Stack> {
+    let (x, z) = (pos[0].floor() as i32, pos[2].floor() as i32);
+    let (structure, radius, meta, deco) = explorer_dest(dest);
+    // 縮尺はどれも 2
     let scale = 2u8;
     let structure = if structure.contains(':') { structure.to_string() } else { format!("minecraft:{structure}") };
     // skip_existing_chunks（Java の既定）: 別の地図がもう指している始まりは飛ばす。見つけた始まりは指したことを残す
@@ -1168,22 +1247,34 @@ pub fn explorer_map(shared: &Shared, dim: i32, pos: [f32; 3], dest: &str) -> Opt
     // 行き先を探すのは重い（1 回 0.6〜2.6 秒。12/11 資源ワールドの予行で、箱を読んだ tick が止まった）。
     // 先に今いる所を中心にした地図を渡し、探すのは別のスレッドで。見つかったら中心を移して印を付ける
     // （見つからなければそのまま = 前と同じ）。試験（cfg(test)）と KARO_MAP_LOCATE_SYNC=1 ではその場で探す
-    let id = STORE.lock().unwrap().create(dim, scale, x, z);
+    let id = {
+        let mut g = STORE.lock().unwrap();
+        let id = g.create(dim, scale, x, z);
+        if let Some(m) = g.maps.get_mut(&id) {
+            m.unlimited = true;
+        }
+        id
+    };
+    OUTLINED.lock().unwrap().insert(id);
     let finish = move || {
         let t = std::time::Instant::now();
-        let found = crate::worldgen::server::locate_map(dim, &structure, x, z, radius, &|cx, cz| used.contains(&(dim, cx, cz)));
+        let keys = map_keys(&structure);
+        let found = crate::worldgen::server::locate_map(dim, &keys, x, z, radius, &|cx, cz| used.contains(&(dim, cx, cz)));
         let Some((p, (cx, cz))) = found else {
             eprintln!("地図: map_{id} の行き先（{structure}）は見つからなかった（{} ms）。今いる所の地図のまま", t.elapsed().as_millis());
             return;
         };
         eprintln!("地図: map_{id} の行き先 {structure} [{}, {}]（{} ms）", p[0], p[2], t.elapsed().as_millis());
+        // 陸と水の下書き（重いので、ロックの外で）
+        let fresh = MapData::new(id, dim, scale, p[0], p[2]);
+        let drawn = outline_for(dim, scale, fresh.cx, fresh.cz);
         let mut g = STORE.lock().unwrap();
         g.add_ref(&structure, dim, cx, cz);
         if let Some(m) = g.maps.get_mut(&id) {
-            let fresh = MapData::new(id, dim, scale, p[0], p[2]);
             m.cx = fresh.cx;
             m.cz = fresh.cz;
-            m.colors = fresh.colors;
+            m.colors = drawn.unwrap_or(fresh.colors);
+            m.unlimited = true;
             m.tile_at = [0; 64];
             m.rev += 1;
             m.dirty = true;
@@ -1203,6 +1294,14 @@ pub fn explorer_map(shared: &Shared, dim: i32, pos: [f32; 3], dest: &str) -> Opt
     let info = shared.tables.by_name("minecraft:filled_map")?;
     let tag = Compound::new().with("map_display_players", Value::Byte(1)).with("map_uuid", Value::Long(id));
     Some(Stack { id: info.id, meta, count: 1, block_rid: 0, nbt: Some(tag), stack_id: 0 })
+}
+
+/// 地図の行き先の名前 → 探す構造物の名前（地形生成の表の名前）。白樺の森の野営地は、白樺の森の 2 種類（ふつう・巨木）のどちらでもよい
+pub fn map_keys(structure: &str) -> Vec<&str> {
+    match structure {
+        "minecraft:abandoned_camp_birch_forest" => vec![structure, "minecraft:abandoned_camp_old_growth_birch_forest"],
+        _ => vec![structure],
+    }
 }
 
 /// 白紙の地図を使った（何もない所・ブロックへ）。描いた地図に替える。使ったら true。
@@ -1404,6 +1503,33 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     if holders.is_empty() && tick % 1200 != 0 {
         return;
     }
+    // 前の KDS が作った探検家の地図（行き先の印があり、真っ白のまま）: 陸と水の下書きを付ける（重いので別のスレッドで。1 枚 1 回）
+    for h in &holders {
+        let id = h.1;
+        let Some(m) = st.get(id) else { continue };
+        if m.marks.is_empty() || m.locked || m.colors.iter().any(|&c| c != 0) || !OUTLINED.lock().unwrap().insert(id) {
+            continue;
+        }
+        let (dim, scale, cx, cz) = (m.dim, m.scale, m.cx, m.cz);
+        let _ = std::thread::Builder::new().name("map-outline".into()).spawn(move || {
+            let Some(c) = outline_for(dim, scale, cx, cz) else { return };
+            let mut g = STORE.lock().unwrap();
+            if let Some(m) = g.maps.get_mut(&id) {
+                // 描けた所（色のある画素）は残す
+                for (d, v) in m.colors.iter_mut().zip(c) {
+                    if *d == 0 {
+                        *d = v;
+                    }
+                }
+                m.unlimited = true;
+                m.rev += 1;
+                m.dirty = true;
+            }
+            g.resend = true;
+            g.save_one(id);
+            eprintln!("地図: 探検家の地図 map_{id} に陸と水の下書きを付けた");
+        });
+    }
     // 描く（1 人 1 区画・全体で TILES_PER_TICK まで。人の順は tick ごとに回す）
     let mut changed: Vec<(i64, usize)> = vec![];
     let mut budget = TILES_PER_TICK;
@@ -1546,6 +1672,46 @@ mod tests {
         assert_eq!(colour_by_name("deepslate_iron_ore"), 59);
         assert_eq!(colour_by_name("stone_bricks"), 11);
         assert_eq!(colour_by_name("pink_tulip"), 7);
+    }
+
+    #[test]
+    fn outline_like_java() {
+        // 左半分が水・右半分が陸: 水の真ん中はオレンジ（縞の列は奇数の列が空く）、境の陸は茶色、遠い陸は白紙
+        let water: Vec<bool> = (0..128 * 128).map(|i| i % 128 < 64).collect();
+        let c = outline(&water);
+        let orange = |l| shade(15, l, &[]);
+        let brown = |l| shade(26, l, &[]);
+        // 縁（0 と 127）は描かない
+        assert_eq!(c[0], 0);
+        assert_eq!(c[127 * 128 + 5], 0);
+        // 水の中: 偶数の列は縞（オレンジのどれか）、奇数の列は空き
+        assert!([orange(0), orange(1), orange(2)].contains(&c[10 * 128 + 10]));
+        assert_eq!(c[10 * 128 + 11], 0);
+        // 境の水（陸に面する）: まわり 5 マスが水 → LOW
+        assert_eq!(c[10 * 128 + 63], orange(0));
+        // 境の陸: まわり 3 マスが水 → LOWEST の茶色
+        assert_eq!(c[10 * 128 + 64], brown(3));
+        // 陸の奥は白紙
+        assert_eq!(c[10 * 128 + 100], 0);
+        // BDS の宝の地図の色と同じ（オレンジ 216,127,51 の段・茶色 102,76,51 の段）
+        assert_eq!(orange(1) & 0xffffff, 0x2c6dba);
+        assert_eq!(brown(3) & 0xffffff, 0x1b2836);
+    }
+
+    #[test]
+    fn far_player_on_explorer_map() {
+        let mut m = MapData::new(7, 0, 2, 0, 0);
+        assert!(!m.unlimited);
+        let nbt = m.to_nbt_bds();
+        assert_eq!(nbt.int("unlimitedTracking"), Some(0));
+        m.unlimited = true;
+        m.add_mark([10, 64, 10], KIND_TREASURE_X, 8);
+        let back = MapData::from_nbt(&m.to_nbt_bds()).unwrap();
+        assert!(back.unlimited);
+        // 前の KDS の探検家の地図（unlimitedTracking 0 で保存・行き先の印あり）も遠くの人を出す
+        let mut old = m.to_nbt_bds();
+        old.insert("unlimitedTracking", Value::Byte(0));
+        assert!(MapData::from_nbt(&old).unwrap().unlimited);
     }
 
     #[test]

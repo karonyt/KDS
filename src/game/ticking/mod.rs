@@ -3,12 +3,13 @@
 //! 軽さの決まり（PLAN.md）: ワールドを毎 tick 全部は見ない。
 //! - 隣の変化: ワールドが記録した「変わった位置」（source.rs の changes）だけを見る。1 tick の上限つき。
 //! - 予約 tick: 位置・ブロック・時刻のキュー。1 tick の上限つき（大きな水の流れは次の tick へ回す）。
-//! - ランダム tick: プレイヤーの周りの tick-distance チャンクの中だけ、サブチャンクごとに randomtickspeed 個。
+//! - ランダム tick: プレイヤーの周りの tick-distance チャンクの中だけ、サブチャンクごとに randomtickspeed × 2.5 個（RANDOM_TICK_X256）。
 //!   育つブロックが palette に無いサブチャンクは飛ばす。
 //! 変わったブロックは、そのチャンクを持っている人にだけ UpdateBlock を送る。
 //! 予約はチャンクの PendingTicks 記録（0x33、BDS と同じ形）に書く（save.rs）。
 
 pub mod copper;
+pub mod dripleaf;
 pub mod cauldron;
 pub mod fall;
 pub mod frost;
@@ -33,6 +34,14 @@ use crate::world::source::{Change, KwfWorld};
 use kind::{Info, Kinds, K};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
+
+/// ランダム tick の数: サブチャンク（16×16×16）ごと・1 tick ごとに、randomtickspeed 1 あたり何個引くか（1/256 単位）。
+/// minecraft.wiki「Tick」#Random tick・「Random Tick」: Java 版は random_tick_speed がそのまま個数（既定 3）、統合版は
+/// randomTickSpeed（既定 1）が「相対の速さで、個数そのものではない」とだけあり、個数は書かれていない。
+/// そこで BDS 1.26.70.3 で実測した（12/20・/srv/bulk/work/rtick。グロウストーンの下の氷が 1 回のランダム tick で溶けるのを数えた）:
+/// 1 ブロック 1 tick あたり randomtickspeed × 約 2.5 / 4096（速さ 1・50・100 で同じ。チャンクの距離 0〜4・高さ -50〜250・
+/// サブチャンクの中の数（16 個〜588 個）で変わらない）。前の KDS は × 1 で、作物・サトウキビ・氷などが BDS の 2.1〜2.6 倍遅かった。
+pub const RANDOM_TICK_X256: u32 = 640;
 
 /// 1 tick に動かす予約 tick の上限（超えた分は次の tick へ）。
 const SCHED_CAP: usize = 1024;
@@ -423,6 +432,8 @@ impl Ticker {
         // 氷渡りの足もと（frost.rs）
         tk.kc = 0;
         frost::walkers(&mut tk);
+        // 大きなドリップリーフの傾き始め（乗った人・モブ・飛び道具）
+        dripleaf::walkers(&mut tk);
         // 2. ランダム tick
         let speed = super::world_state::rule_int(&shared.body.gamerules, "randomtickspeed", 1);
         let mut n_random = 0;
@@ -443,7 +454,7 @@ impl Ticker {
                 while m.len() <= slot {
                     m.push(Default::default());
                 }
-                w.sample_random_memo(&mut m[slot], &near, par, speed.min(4096) as u32, &mut rnd, &seeds, &|r| k.get(r).random, &mut list, &shared.blocks, shared.fallback_block);
+                w.sample_random_memo(&mut m[slot], &near, par, speed.min(4096) as u32 * RANDOM_TICK_X256, &mut rnd, &seeds, &|r| k.get(r).random, &mut list, &shared.blocks, shared.fallback_block);
             });
             n_random = list.len();
             for (p, rid) in list {
@@ -592,12 +603,19 @@ fn scheduled(tk: &mut Tk, p: [i32; 3], rid: u32) {
         return;
     };
     tk.kc = cause_of(tk.info(r).k);
+    // 2 層目の無い昆布・海草は水源として隣へ流れる（wet_plant_neighbour が予約した tick）
+    if r == a && b == tk.k.air && tk.always_wet(a) {
+        tk.kc = KB_FLUID;
+        liquid::wet_plant(tk, p);
+        return;
+    }
     match tk.info(r).k {
         K::Liquid { .. } => liquid::scheduled(tk, p, r),
         K::Fire | K::SoulFire => nature::fire_tick(tk, p, r),
         K::Cauldron => cauldron::rain_tick(tk, p, r),
         K::Sulfur => sulfur::scheduled(tk, p, r),
         K::FrostedIce => frost::scheduled(tk, p, r),
+        K::Dripleaf => dripleaf::scheduled(tk, p, r),
         _ => {}
     }
 }
@@ -658,6 +676,19 @@ fn neighbour_updates(tk: &mut Tk, batch: &[Change]) {
     // その位置が変わった: 2 層目の水を動かす・消す・入れる（dragonfly の setBlock の液体の扱い）
     let trace = std::env::var_os("KARO_TICK_TRACE").is_some();
     tk.kc = 0;
+    // コマンドの後で形を計算し直した塀・鉄格子など（cmd_blocks::reshape_changes）のうち、この組に入っている物
+    BATCH_RESHAPED.with(|r| {
+        let mut r = r.borrow_mut();
+        r.clear();
+        let mut g = CMD_RESHAPED.lock().unwrap();
+        if let Some(set) = g.as_mut().filter(|s| !s.is_empty()) {
+            for c in batch {
+                if set.remove(&(tk.w.dim, c.pos)) {
+                    r.insert(c.pos);
+                }
+            }
+        }
+    });
     for c in batch {
         if c.layer == 0 {
             if trace {
@@ -729,8 +760,17 @@ fn displace(tk: &mut Tk, c: &Change) {
         if b != air {
             tk.set_l(p, 1, air);
         }
-    } else if b == air && !tk.always_wet(a) {
-        // 水の中に置いた（昆布・海草は 2 層目を付けない。BDS 1.26.70.3 は伸びた昆布の 1 層目だけを送る）: 前の水を 2 層目へ
+    } else if b == air && tk.always_wet(a) {
+        // 昆布・海草（いつも水の中）を水の中に置いた・伸びた: 2 層目に水源を入れる。サーバーはこのマスを前から水源と見ている
+        // （Tk::liquid）が、2 層目が空のままだと統合版のクライアントは水の外として描き（水中にボタンを置いたときの空気の膜）、
+        // 泳げない（12/21 Earth 8182,-677 の運営の報告）。BDS のころの昆布は 2 層目に水源を持っていた（同じ場所の記録 39 マス）。
+        // 12/14 の f7e4bf04 は、BDS が伸びた昆布の UpdateBlock を 1 層目だけ送ることから 2 層目を外していたが、保存は水入り。
+        if tk.k.liq(c.old).is_some_and(|(t, ..)| t == kind::Liq::Water) {
+            let w = tk.k.liquid_rid(kind::Liq::Water, 8, false, true);
+            tk.set_l(p, 1, w);
+        }
+    } else if b == air {
+        // 水の中に置いた: 前の水を 2 層目へ
         if let Some((t, depth, falling, _)) = tk.k.liq(c.old) {
             if liquid::can_displace(ia, t, depth, falling) {
                 tk.set_l(p, 1, c.old);
@@ -769,6 +809,25 @@ pub fn mark_cmd_placed(dim: i32, ps: impl Iterator<Item = [i32; 3]>) {
 
 const SIDES: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
+/// コマンドのあとで形を計算し直した位置（cmd_blocks::reshape_changes。塀・鉄格子・板ガラス・柵）。
+/// コマンドで置いたブロック自身は確かめないが、そのせいで隣の塀などの形が変わったときは、その変化を隣の変化として受け取る
+/// （BDS 1.26.70.3: 3 つ並べた塀の真ん中の上に setblock した足場は、下の塀が tall に変わったのを受けて stability_check が 1 になった。
+/// tools/use-cmp/wallzp/genwall2.py の top_scaffolding。前は塀を tick で直していたので、その変化が別の組で届いていた）
+static CMD_RESHAPED: std::sync::Mutex<Option<HashSet<(i32, [i32; 3])>>> = std::sync::Mutex::new(None);
+
+thread_local! {
+    static BATCH_RESHAPED: std::cell::RefCell<HashSet<[i32; 3]>> = std::cell::RefCell::new(HashSet::new());
+}
+
+pub fn mark_cmd_reshaped(dim: i32, ps: impl Iterator<Item = [i32; 3]>) {
+    let mut g = CMD_RESHAPED.lock().unwrap();
+    let set = g.get_or_insert_with(HashSet::new);
+    if set.len() > 200_000 {
+        set.clear();
+    }
+    set.extend(ps.map(|p| (dim, p)));
+}
+
 fn take_cmd_placed(dim: i32, p: [i32; 3]) -> bool {
     CMD_PLACED.lock().unwrap().as_mut().is_some_and(|s| !s.is_empty() && s.remove(&(dim, p)))
 }
@@ -796,6 +855,13 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
     };
     // コマンドで置いたばかりのブロック自身: 液体・落ちる物・粉だけ動かす（支えや育ち方の確かめはしない）
     if q == changed && take_cmd_placed(tk.w.dim, q) {
+        if let Some(n) = BATCH_RESHAPED.with(|r| {
+            let r = r.borrow();
+            FACES.iter().map(|f| add(q, *f)).find(|n| r.contains(n))
+        }) {
+            take_cmd_alone(tk.w.dim, q);
+            return neighbour(tk, q, n);
+        }
         // 静かな水（water）は、同じコマンドで隣が変わらなければ流れ出さない。あとで隣が変わったら流れる（BDS 1.26.70.3:
         // setblock の water は宙に置いて 6 秒そのまま、隣に石を置くと流れ出した。flowing_water・lava は置いてすぐ流れた。
         // fill で 2 つ並べた water は互いが隣の変化になって流れた。tools/eye-water/water.py）
@@ -863,6 +929,12 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
         // 置いた時も（q == changed）。BDS は setblock で置いた硫黄もすぐ状態を決める
         K::Sulfur => sulfur::neighbour(tk, q, a),
         _ => {}
+    }
+    // 2 層目の無い昆布・海草（BDS が作った海のもの）も水源として隣へ流れる。
+    // BDS 1.26.70.3 で確かめた（ticket-ops/incident-1588/water/t1 gen3）: 水の中に setblock した昆布 2 本・海草 2 本の間のガラスを
+    // 空気にすると、間は水源になった。KDS は昆布・海草を「水の中」と見るだけで流れを出さず、間が空気のまま残った（#1588 の調べで見つけた）
+    if b == tk.k.air && tk.always_wet(a) && tk.get(q) == a {
+        tk.schedule(q, a, liquid::delay(kind::Liq::Water));
     }
     if let Some((t, ..)) = tk.k.liq(b) {
         if tk.get(q) == a && tk.layers(q).1 == b {

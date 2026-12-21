@@ -91,6 +91,16 @@ fn hooked_data(hook: u64, target: i64) -> Vec<u8> {
     })
 }
 
+/// 巻いて引き寄せられるか。BDS 1.26.70.3 で測った（12/21 #1576。ゲートと同じ部品の独自モブで 1 つずつ外して比べた）:
+/// - knockback_resistance が 1 以上（10000・{"value": 1.0}）なら、浮きが付いても巻いて動かない
+/// - damage_sensor の `{"on_damage": {}, "deals_damage": false}`（条件なしで止める）があっても動かない
+/// - どちらも無い独自モブ（physics・movement だけ）は、バニラのブタと同じく上へ浮いて引かれる
+/// 1 より小さい吹き飛びにくさで弱くなるかは測っていない（そのまま引く）
+fn can_pull(mb: &Mob) -> bool {
+    let d = mb.def();
+    super::more2::kb_resist(mb).unwrap_or(d.kb_resist) < 1.0 && !super::custom::sensor_blocks(d, "projectile")
+}
+
 fn is_rod(shared: &Shared, st: Option<&Stack>) -> bool {
     st.is_some_and(|s| shared.tables.name(s.id) == "minecraft:fishing_rod")
 }
@@ -156,13 +166,25 @@ pub fn use_rod(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sha
         eprintln!("釣り: {} が投げた rid={rid} 入れ食い {} 宝釣り {} ジャングル {jungle}", s.identity.display_name, h.lure, h.luck);
     }
     script_cast(s, rid, h.dim, from);
+    let dim = h.dim;
     ents.mobs.hooks.insert(rid, h);
+    // スクリプトの entitySpawn（BDS は浮きでも出す。MakeCountry の特殊釣りは、ここで浮きの持ち主を覚える。#1602）
+    crate::script::events::other_spawned(rid, "minecraft:fishing_hook", from, dim);
 }
 
 /// 巻き取る（浮きを消し、かかっていれば釣れる）
 fn reel(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, rid: u64, out: &mut Outbox, rng: &mut Rng) {
     let Some(h) = ents.mobs.hooks.remove(&rid) else { return };
     send_to(out, &h.viewers, &pk::remove_actor(rid as i64));
+    reel_hook(ents, sessions, shared, &h, out, rng);
+    // スクリプトの entityRemove（before・after）。釣れた物（entitySpawn）より後: 釣れた物は浮きの所に出て持ち主へ飛ぶ
+    // （https://minecraft.wiki/w/Fishing の Catching fish）。Java の FishingHook.retrieve も物を出してから浮きを消す（BDS の順は未確認。
+    // MakeCountry はどちらの順でも拾える）。
+    // MakeCountry の特殊釣りは、消えた浮きの近く（5 ブロック）に出た物を釣果として差し替える（#1602）
+    crate::script::events::hook_gone(h.rid, h.pos, h.dim);
+}
+
+fn reel_hook(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, h: &Hook, out: &mut Outbox, rng: &mut Rng) {
     let Some(s) = sessions.get(&h.owner) else { return };
     let owner_pos = [s.position[0], s.position[1] - 1.62, s.position[2]];
     let mut wear = 0;
@@ -175,7 +197,7 @@ fn reel(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &S
     let pull = match hooked {
         Some(j) => {
             let (mut none, mut xp) = (None, 0);
-            script_catch(s, shared, h.rid, h.dim, h.pos, &mut none, &mut xp, Some(j), None)
+            script_catch(s, shared, h.rid, h.dim, h.pos, h.state == State::Bobbing, &mut none, &mut xp, Some(j), None)
         }
         None => true,
     };
@@ -183,7 +205,8 @@ fn reel(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &S
         // 生き物を巻くと耐久 3（BDS 1.26.70.3。Java は 5）
         State::HookedMob(_) | State::HookedPlayer(_) if !pull => wear = 3,
         State::HookedMob(m) => {
-            if let Some(mb) = ents.mobs.list.get_mut(&m) {
+            // 引かれないもの（吹き飛びにくさ 1 以上・飛び道具のダメージを止める damage_sensor。#1576 のゲート）は動かさない（耐久は減る）
+            if let Some(mb) = ents.mobs.list.get_mut(&m).filter(|mb| can_pull(mb)) {
                 let d = [owner_pos[0] - mb.pos[0], owner_pos[1] - mb.pos[1], owner_pos[2] - mb.pos[2]];
                 // 引く力 = 差 × 0.1、上へ 0.32（BDS 1.26.70.3: 7.1 ブロック先の地面の豚を巻くと、上へ 0.32・0.24・0.15… と動く。
                 // KDS は速さをそのまま最初の tick に動くので 0.32。前は差 × 0.1 だけで、ほとんど浮かなかった）
@@ -206,7 +229,7 @@ fn reel(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &S
         State::Ground => wear = 2,
         State::Bobbing if h.nibble > 0 => {
             wear = 1;
-            catch(ents, sessions, shared, &h, owner_pos, out, rng);
+            catch(ents, sessions, shared, h, owner_pos, out, rng);
         }
         _ => {}
     }
@@ -247,7 +270,7 @@ fn catch(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &
     if script_catch_wanted() {
         if let Some(s) = sessions.get(&h.owner) {
             let mut first = if drops.is_empty() { None } else { Some(drops.remove(0)) };
-            if !script_catch(s, shared, h.rid, h.dim, h.pos, &mut first, &mut xp, None, Some(kind)) {
+            if !script_catch(s, shared, h.rid, h.dim, h.pos, true, &mut first, &mut xp, None, Some(kind)) {
                 return;
             }
             if let Some(f) = first {
@@ -300,6 +323,7 @@ fn wear_rod(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId
 fn remove(m: &mut Mobs, rid: u64, out: &mut Outbox) {
     if let Some(h) = m.hooks.remove(&rid) {
         send_to(out, &h.viewers, &pk::remove_actor(rid as i64));
+        crate::script::events::hook_gone(h.rid, h.pos, h.dim);
     }
 }
 
@@ -540,7 +564,8 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
         let l = (v[0] * v[0] + v[2] * v[2]).sqrt().max(1e-3);
         match st {
             State::HookedMob(r) => {
-                if let Some(mb) = m.list.get_mut(&r) {
+                // damage_sensor で飛び道具のダメージを止めるもの（#1576 のゲート）は、BDS 1.26.70.3 では当たっても飛ばない（12/21 測った）
+                if let Some(mb) = m.list.get_mut(&r).filter(|mb| !super::custom::sensor_blocks(mb.def(), "projectile")) {
                     let hit = crate::game::mobs::Hit { player: Some((owner, 0)), fire: false, from: Some([mb.pos[0] - v[0] / l, mb.pos[1], mb.pos[2] - v[2] / l]), kb: 0.0, cause: "projectile" };
                     mb.flinch(&hit, out);
                 }
@@ -573,21 +598,22 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
 // ---- karo だけのスクリプトのイベント（karo.afterEvents.fishCast・fishBite・karo.beforeEvents / afterEvents.fishCatch）----
 // 番号と入口は src/script/kevents.rs（K::FISH_*）、JS の組み立ては js/api/99-karo.js。購読が無ければ JSON も作らない。
 
-fn fish_json(s: &Session, hook: u64, dim: i32, at: [f32; 3]) -> J {
-    json!({ "player": crate::script::events::pdesc(s), "hook": { "id": hook.to_string(), "p": 0, "t": "minecraft:fishing_hook", "l": at, "d": dim }, "d": dim, "l": at })
+/// `w`: 浮きが水に浮いているか（State::Bobbing。JS の isInWater）。物が釣れるのは浮いているときだけ
+fn fish_json(s: &Session, hook: u64, dim: i32, at: [f32; 3], w: bool) -> J {
+    json!({ "player": crate::script::events::pdesc(s), "hook": { "id": hook.to_string(), "p": 0, "t": "minecraft:fishing_hook", "l": at, "d": dim }, "d": dim, "l": at, "w": w })
 }
 
 /// 投げた
 fn script_cast(s: &Session, hook: u64, dim: i32, at: [f32; 3]) {
     if kev::wants(K::FISH_CAST) {
-        kev::after(K::FISH_CAST, fish_json(s, hook, dim, at));
+        kev::after(K::FISH_CAST, fish_json(s, hook, dim, at, false));
     }
 }
 
 /// かかった（浮きが沈んだ）
 fn script_bite(s: &Session, hook: u64, dim: i32, at: [f32; 3]) {
     if kev::wants(K::FISH_BITE) {
-        kev::after(K::FISH_BITE, fish_json(s, hook, dim, at));
+        kev::after(K::FISH_BITE, fish_json(s, hook, dim, at, true));
     }
 }
 
@@ -598,8 +624,8 @@ fn script_catch_wanted() -> bool {
 /// 釣り上げる前と後。`item`・`xp` は before で書き換えられる。取り消されたら false（何も渡さない）。
 /// `hooked` は引き寄せる生き物（物は無し）、`table` は fish・junk・treasure
 #[allow(clippy::too_many_arguments)]
-fn script_catch(s: &Session, shared: &Shared, hook: u64, dim: i32, at: [f32; 3], item: &mut Option<Stack>, xp: &mut i32, hooked: Option<J>, table: Option<&str>) -> bool {
-    let mut j = fish_json(s, hook, dim, at);
+fn script_catch(s: &Session, shared: &Shared, hook: u64, dim: i32, at: [f32; 3], in_water: bool, item: &mut Option<Stack>, xp: &mut i32, hooked: Option<J>, table: Option<&str>) -> bool {
+    let mut j = fish_json(s, hook, dim, at, in_water);
     j["item"] = crate::script::events::idesc(shared, item.as_ref());
     j["xp"] = json!(*xp);
     j["hooked"] = hooked.unwrap_or(J::Null);

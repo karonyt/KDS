@@ -65,6 +65,8 @@ pub fn level_of(total: i32) -> (i32, f32) {
 
 /// オーブの箱の幅の半分（水の判定と同じ 0.25 角。位置は箱の下の端）
 const XP_HALF: f32 = 0.125;
+/// 経験値を拾う範囲の、体の箱から横への広がり（BDS 1.26.70.3: 人の真ん中から 1.775 は拾い 1.925 は拾わない＝1.35〜1.5。間を取る）
+const PICK_REACH: f32 = 1.425;
 /// オーブの大きさの分け方（dragonfly の orbSplitSizes）。
 const SPLIT: [i32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1];
 
@@ -246,7 +248,18 @@ impl Orbs {
                 continue;
             }
             o.pos = np;
-            let f = if o.on_ground { 0.6 * 0.98 } else { 0.98 };
+            // 地面の摩擦は足元のブロックの滑りやすさ × 0.98（落ちている物 entities.rs と同じ。Java の ExperienceOrb.tick も足元の friction × 0.98）。
+            // 前は常に 0.6 で氷の上でも滑らず、水の入っていないボタン（水止め）のマスを勢いで越えられずに止まっていた
+            // （12/17 #1547 資源1 -152734 160 -215362/-215360: 氷の水路の真ん中の両脇が乾いたボタン）
+            let f = if o.on_ground {
+                world
+                    .and_then(|w| w.block_at([o.pos[0].floor() as i32, (o.pos[1] - 0.01).floor() as i32, o.pos[2].floor() as i32], &shared.blocks, shared.air, shared.fallback_block))
+                    .map(|r| super::fluid_push::slipperiness(super::blocks::state::short(&shared.blocks, r)))
+                    .unwrap_or(0.6)
+                    * 0.98
+            } else {
+                0.98
+            };
             o.vel[0] *= f;
             o.vel[2] *= f;
             o.vel[1] *= 0.98;
@@ -265,12 +278,15 @@ impl Orbs {
             }
             // 吸われる（体の箱 0.6×1.8 とオーブの箱 0.25 が重なる）。寄っている人だけでなく、重なった人なら誰でも（前は寄る相手を 1 秒に 1 回しか探さず、足元に出たオーブは拾えなかった）。
             // BDS 1.26.70.3 は 100 個を足元に出すと出した速さのまま拾う（2 tick に 1 個の間隔はない）
+            // 拾える範囲は体の箱を横に PICK_REACH・上下に 0.5 広げた所（壁 1 枚越しでも拾える）。BDS 1.26.70.3 で測った: ガラス・石 1 枚の向こうで
+            // 壁に止まったオーブ（人の真ん中から横 1.625・1.70・1.775）は拾い、1.925・2.025・2 枚の壁の向こう（2.4 より遠い）は拾わない。
+            // 前は体の箱に重なった物だけで、壁の向こうのオーブを拾えなかった（12/17 #1560 seam93「壁越しの回収が少ない」。0ddf6a39 でオーブが壁を抜けなくなってから）
             let picker = sessions.iter().filter(|(_, s)| alive(s)).find(|(_, s)| {
                 let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
-                (o.pos[0] - feet[0]).abs() < 0.3 + 0.125
-                    && (o.pos[2] - feet[2]).abs() < 0.3 + 0.125
-                    && o.pos[1] + 0.25 > feet[1]
-                    && o.pos[1] < feet[1] + 1.8
+                (o.pos[0] - feet[0]).abs() < 0.3 + XP_HALF + PICK_REACH
+                    && (o.pos[2] - feet[2]).abs() < 0.3 + XP_HALF + PICK_REACH
+                    && o.pos[1] + 2.0 * XP_HALF > feet[1] - 0.5
+                    && o.pos[1] < feet[1] + 1.8 + 0.5
             }).map(|(&id, _)| id);
             if let Some(tid) = picker {
                 if let Some(s) = sessions.get_mut(&tid) {

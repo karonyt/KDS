@@ -185,7 +185,39 @@ fn with_kds_rules(body: Vec<u8>) -> Vec<u8> {
 }
 
 static TREE: OnceLock<BdsTree> = OnceLock::new();
-static BUILT: OnceLock<Mutex<HashMap<(u8, bool), Vec<u8>>>> = OnceLock::new();
+static BUILT: OnceLock<Mutex<HashMap<(u8, bool, u64), Vec<u8>>>> = OnceLock::new();
+
+/// 1 コマンドを書く。運営の設定（cmd_perms）で段を変えていれば、段の文字だけ書き換える
+fn write_cmd(w: &mut Writer, t: &BdsTree, c: &BdsCommand) {
+    let raw = &t.body[c.raw.clone()];
+    let Some(l) = super::cmd_perms::level_override(&c.name) else {
+        w.bytes(raw);
+        return;
+    };
+    let mut r = Reader::new(raw);
+    let (Ok(name), Ok(desc), Ok(flags), Ok(_)) = (r.string(), r.string(), r.u16(), r.string()) else {
+        w.bytes(raw);
+        return;
+    };
+    w.string(&name).string(&desc).u16(flags).string(level_name(l));
+    w.bytes(&raw[r.off..]);
+}
+
+/// 送る段（運営の設定で変えていればそれ）
+pub fn level_of_cmd(c: &BdsCommand) -> u8 {
+    super::cmd_perms::level_override(&c.name).unwrap_or(c.level)
+}
+
+/// 送る BDS のコマンド（隠したものを除き、段は変えたもので絞る）
+fn kept(level: Option<u8>, allow_cheats: bool) -> Vec<&'static BdsCommand> {
+    let all = lobby_all();
+    tree()
+        .commands
+        .iter()
+        .filter(|c| !super::cmd_perms::is_hidden(&c.name))
+        .filter(|c| all || (level.is_some_and(|l| level_of_cmd(c) <= l) && (allow_cheats || c.not_cheat()) && super::commands::implemented(&c.name)))
+        .collect()
+}
 
 /// BDS のコマンドの表（初めて呼んだときに 1 回だけ読む）。
 pub fn tree() -> &'static BdsTree {
@@ -218,7 +250,8 @@ fn lobby_all() -> bool {
 
 /// その権限（0〜4）とチートの設定で使える、実装済みのコマンドだけの AvailableCommands（作ったら使い回す）。
 pub fn packet_for(level: Option<u8>, allow_cheats: bool) -> Vec<u8> {
-    let key = if lobby_all() { (99, true) } else { (level.map(|l| l + 1).unwrap_or(0), allow_cheats) };
+    let g = super::cmd_perms::generation();
+    let key = if lobby_all() { (99, true, g) } else { (level.map(|l| l + 1).unwrap_or(0), allow_cheats, g) };
     let cache = BUILT.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(p) = cache.lock().unwrap().get(&key) {
         return p.clone();
@@ -231,27 +264,23 @@ pub fn packet_for(level: Option<u8>, allow_cheats: bool) -> Vec<u8> {
             return p;
         }
     }
-    let all = lobby_all();
     let t = tree();
-    let keep: Vec<&BdsCommand> = t
-        .commands
-        .iter()
-        .filter(|c| all || (level.is_some_and(|l| c.level <= l) && (allow_cheats || c.not_cheat()) && super::commands::implemented(&c.name)))
-        .collect();
+    let keep = kept(level, allow_cheats);
     let mut w = Writer::new();
     crate::proto::batch::write_header(&mut w, 76);
     w.bytes(&t.body[t.head.clone()]);
     // BDS に無い独自のコマンド（引数なし・誰でも・チート不要）
     let extra: &[(&str, &str)] = if level.is_some() { &[("tps", "サーバーの TPS と 1 tick の重さを見る"), ("ping", "ping を測る（運営は全員）")] } else { &[] };
-    w.varu32((keep.len() + extra.len()) as u32);
+    w.varu32((keep.len() + extra.len() + 1) as u32);
     for c in keep {
-        w.bytes(&t.body[c.raw.clone()]);
+        write_cmd(&mut w, t, c);
     }
     for (name, desc) in extra {
         w.string(name).string(desc).u16(0x80).string("any").u32(u32::MAX).varu32(0);
         // 引数なしの形 1 つ
         w.varu32(1).bool(false).varu32(0);
     }
+    write_karocmd(&mut w);
     w.bytes(&t.body[t.tail.clone()]);
     let p = w.into_inner();
     cache.lock().unwrap().insert(key, p.clone());
@@ -331,14 +360,19 @@ fn param_type(t: &BdsTree, p: &CustomParam, soft: &[(&String, &Vec<String>)]) ->
     }
 }
 
+/// /karocmd（運営がコマンドを隠す・段を変える。gamedirectors＝オペレーター。引数は文字 3 つ、後ろ 2 つは省ける）
+fn write_karocmd(w: &mut Writer) {
+    w.string("karocmd").string("コマンドを隠す・使える段を変える（運営）").u16(0x80).string("gamedirectors").u32(u32::MAX).varu32(0);
+    w.varu32(1).bool(false).varu32(3);
+    w.string("action").u32(0x100038).bool(false).u8(0);
+    w.string("command").u32(0x100038).bool(true).u8(0);
+    w.string("level").u32(0x100038).bool(true).u8(0);
+}
+
 fn with_custom(level: Option<u8>, allow_cheats: bool, custom: &CustomPacks) -> Vec<u8> {
     let all = lobby_all();
     let t = tree();
-    let keep: Vec<&BdsCommand> = t
-        .commands
-        .iter()
-        .filter(|c| all || (level.is_some_and(|l| c.level <= l) && (allow_cheats || c.not_cheat()) && super::commands::implemented(&c.name)))
-        .collect();
+    let keep = kept(level, allow_cheats);
     let cmds: Vec<&CustomCmd> = custom.values().flat_map(|p| p.0.iter()).filter(|c| all || (level.is_some_and(|l| c.level <= l) && (allow_cheats || !c.cheats))).collect();
     let soft: Vec<(&String, &Vec<String>)> = custom.values().flat_map(|p| p.1.iter().map(|(n, v)| (n, v))).collect();
     // 値と別名の列挙を足す
@@ -376,10 +410,11 @@ fn with_custom(level: Option<u8>, allow_cheats: bool, custom: &CustomPacks) -> V
     let extra0: &[(&str, &str)] = if level.is_some() { &[("tps", "サーバーの TPS と 1 tick の重さを見る"), ("ping", "ping を測る（運営は全員）")] } else { &[] };
     // アドオンが同じ名前（makecountry:ping の別名 ping など）を持つなら、そちらを出して重ねない
     let extra: Vec<&(&str, &str)> = extra0.iter().filter(|(n, _)| !cmds.iter().any(|c| c.name.split_once(':').map(|(_, b)| b).unwrap_or(&c.name) == *n)).collect();
-    w.varu32((keep.len() + extra.len() + cmds.len()) as u32);
+    w.varu32((keep.len() + extra.len() + cmds.len() + 1) as u32);
     for c in keep {
-        w.bytes(&t.body[c.raw.clone()]);
+        write_cmd(&mut w, t, c);
     }
+    write_karocmd(&mut w);
     for (name, desc) in extra {
         w.string(name).string(desc).u16(0x80).string("any").u32(u32::MAX).varu32(0);
         w.varu32(1).bool(false).varu32(0);

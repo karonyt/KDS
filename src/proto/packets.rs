@@ -307,11 +307,19 @@ pub fn level_chunk(x: i32, z: i32, dimension: i32, sub_chunk_count: u32, payload
 /// 要求方式の LevelChunk（中身はバイオームと縁だけ。サブチャンクはクライアントが SubChunkRequest で頼む）。
 /// BDS 1.26.66 と同じ: 数 0・上限 limit（中身のあるいちばん上のサブチャンクの次）
 pub fn level_chunk_request(x: i32, z: i32, dimension: i32, limit: i32, payload: &[u8]) -> Vec<u8> {
+    level_chunk_request_blobs(x, z, dimension, limit, &[], payload)
+}
+
+/// キャッシュつき（blobcache.rs）。blobs が空でなければキャッシュ有効の印を立てる
+pub fn level_chunk_request_blobs(x: i32, z: i32, dimension: i32, limit: i32, blobs: &[u64], payload: &[u8]) -> Vec<u8> {
     packet(id::LEVEL_CHUNK, |w| {
         w.vari32(x).vari32(z).vari32(dimension).varu32(0);
         w.bool(true).vari32(limit); // sub chunk limit
-        w.bool(false); // cache enabled
-        w.varu32(0); // blob hashes
+        w.bool(!blobs.is_empty()); // cache enabled
+        w.varu32(blobs.len() as u32); // blob hashes
+        for &h in blobs {
+            w.u64(h);
+        }
         w.byte_slice(payload);
         w.bool(false); // client biome update
     })
@@ -325,11 +333,17 @@ pub struct SubEntry {
     pub payload: Option<Vec<u8>>,
     pub hm: (u8, Option<[[i8; 16]; 16]>),
     pub rhm: (u8, Option<[[i8; 16]; 16]>),
+    /// キャッシュで送るときの地形の番号（中身はブロックエンティティだけになる）
+    pub blob: Option<u64>,
 }
 
 pub fn sub_chunk(dimension: i32, pos: [i32; 3], entries: &[SubEntry]) -> Vec<u8> {
+    sub_chunk_c(false, dimension, pos, entries)
+}
+
+pub fn sub_chunk_c(cache: bool, dimension: i32, pos: [i32; 3], entries: &[SubEntry]) -> Vec<u8> {
     packet(id::SUB_CHUNK, |w| {
-        w.bool(false); // cache enabled
+        w.bool(cache); // cache enabled
         w.vari32(dimension).i32(pos[0]).i32(pos[1]).i32(pos[2]); // SubChunkPos は固定 4 バイト
         w.varu32(entries.len() as u32);
         for e in entries {
@@ -360,7 +374,14 @@ pub fn sub_chunk(dimension: i32, pos: [i32; 3], entries: &[SubEntry]) -> Vec<u8>
                     }
                 }
             }
-            w.bool(false); // blob hash
+            match e.blob {
+                Some(h) => {
+                    w.bool(true).u64(h);
+                }
+                None => {
+                    w.bool(false);
+                }
+            }
         }
     })
 }
@@ -1005,7 +1026,8 @@ pub struct BlockAction {
 /// 返す: (ブロックの操作, 使う, 入力フラグ, クライアントの tick)
 /// 4 つ目の真偽: ItemStackRequest が続く（r はその頭で止めてある。inventory::read_requests_n(r, 1) で読む）
 /// legacy: 使う（ItemInteractionData）に付いていた LegacyRequestID とその枠を入れて返す（無ければ触らない）
-pub fn read_auth_input_block_actions(r: &mut Reader, legacy: &mut Legacy) -> Result<(Vec<BlockAction>, Option<UseItem>, u128, u64, bool, u32)> {
+/// interact: (InteractionModel 0 = タッチ・1 = 照準・2 = クラシック, InteractPitch, InteractYaw) を入れて返す
+pub fn read_auth_input_block_actions(r: &mut Reader, legacy: &mut Legacy, interact: &mut (i32, f32, f32)) -> Result<(Vec<BlockAction>, Option<UseItem>, u128, u64, bool, u32)> {
     let n = r.varu32()?;
     if n > 256 {
         return Err(DecodeError("input flags が多すぎる".into()));
@@ -1019,9 +1041,10 @@ pub fn read_auth_input_block_actions(r: &mut Reader, legacy: &mut Legacy) -> Res
     }
     let input_mode = r.varu32()?;
     r.varu32()?; // play mode
-    r.vari32()?; // interaction model
-    r.f32()?;
-    r.f32()?;
+    let model = r.vari32()?; // interaction model
+    let ip = r.f32()?;
+    let iy = r.f32()?;
+    *interact = (model, ip, iy);
     let tick = r.varu64()?;
     r.vec3()?; // delta
     let mut use_item = None;
@@ -1656,6 +1679,8 @@ pub mod input {
     pub const START_SPIN_ATTACK: u32 = 56;
     pub const STOP_SPIN_ATTACK: u32 = 57;
     pub const JUMPING: u32 = 6;
+    /// 乗り物をクライアントが予測して動かしている（この間の PlayerAuthInput の位置は乗り物の位置）
+    pub const CLIENT_PREDICTED_VEHICLE: u32 = 45;
     pub const JUMP_DOWN: u32 = 3;
     pub const SNEAK_DOWN: u32 = 9;
     pub const SPRINT_DOWN: u32 = 4;
@@ -1731,14 +1756,17 @@ pub fn change_dimension(dim: i32, pos: [f32; 3], respawn: bool, loading_screen: 
 /// BDS 1.26.66 で撮った値: 高さ −64〜（幅 384）・生成 5（void）・番号 1000〜・登録したパックの UUID・既定のバイオーム
 /// minecraft:ocean・雲の高さ 128・雲なし（並びは gophertunnel protocol/world.go の DimensionDefinition）。
 ///
-/// overworld = Some((下端, 上端の次)): 地上の高さを変えたとき（server.properties の world-min-y・world-max-y）は、
-/// minecraft:overworld の行も入れる（生成 1・番号 0・パックなし・平原・雲 192 で雲あり）。Geyser が Java の高さの違うワールドを
-/// 見せるのに同じことをしている。**26.70 の実機が番号 0 の行を受けるかは未確認**（gophertunnel の注記は「0〜2 は上書きできない」）。
-pub fn dimension_data(list: &[(i32, &str, [u8; 16])], overworld: Option<(i32, i32)>) -> Vec<u8> {
+/// overworld = Some((下端, 上端の次, パックの UUID)): 地上の高さを変えたとき（server.properties の world-min-y・world-max-y）は、
+/// minecraft:overworld の行も入れる。値は Geyser（GeyserSession#connect）と同じ: 生成 5（void）・種類 3・送っているパックの UUID・
+/// 既定のバイオーム ""・雲 192 で雲あり。
+/// 12/21 Earth で種類 0・生成 1・パックなし・"minecraft:plains" を送ったら、26.71 の実機が Spawning で切れた（Ladder・
+/// InitialConnection-65）。Geyser 71a89248「Extended overworld height crashing 26.20 clients on join」が種類 0 → 3 で直した同じ落ち方
+/// （gophertunnel の注記も「0〜2 は上書きできない」）。パックの UUID は 5da8f379、バイオーム "" は 4c345fbe で Geyser が足したもの。
+pub fn dimension_data(list: &[(i32, &str, [u8; 16])], overworld: Option<(i32, i32, [u8; 16])>) -> Vec<u8> {
     packet(180, |w| {
         w.varu32(list.len() as u32 + overworld.is_some() as u32);
-        if let Some((lo, hi)) = overworld {
-            w.string("minecraft:overworld").vari32(lo).vari32(hi - lo).vari32(1).vari32(0).uuid([0; 16]).string("minecraft:plains").vari32(192).bool(true);
+        if let Some((lo, hi, pack)) = overworld {
+            w.string("minecraft:overworld").vari32(lo).vari32(hi - lo).vari32(5).vari32(3).uuid(pack).string("").vari32(192).bool(true);
         }
         for (id, name, pack) in list {
             w.string(name).vari32(-64).vari32(384).vari32(5).vari32(*id).uuid(*pack).string("minecraft:ocean").vari32(128).bool(false);
@@ -1772,5 +1800,20 @@ mod publisher_saved_tests {
         assert!(ours.ends_with(&bds), "{ours:02x?}");
         // 印が無いときは 0 個（false の BDS と同じ形）
         assert!(super::network_chunk_publisher_update([103, 32769, -28], 256).ends_with(&[0x80, 0x02, 0, 0, 0, 0]));
+    }
+}
+
+#[cfg(test)]
+mod dimension_data_tests {
+    /// 地上の高さを変えたときの minecraft:overworld の行が Geyser（GeyserSession#connect）と同じ値:
+    /// 生成 5・種類 3（0 だと 26.20 以降の実機が入る途中で落ちる）・パックの UUID・既定のバイオーム ""・雲 192・雲あり
+    #[test]
+    fn overworld_row_like_geyser() {
+        let pack = [7u8; 16];
+        let p = super::dimension_data(&[], Some((-64, 496, pack)));
+        let mut w = crate::proto::io::Writer::new();
+        w.varu32(1).string("minecraft:overworld").vari32(-64).vari32(560).vari32(5).vari32(3).uuid(pack).string("").vari32(192).bool(true);
+        let want = w.into_inner();
+        assert!(p.ends_with(&want), "{p:02x?}");
     }
 }

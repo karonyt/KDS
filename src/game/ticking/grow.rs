@@ -62,12 +62,19 @@ fn growth_chance(tk: &mut Tk, p: [i32; 3], rid: u32) -> f32 {
     if points <= 0.0 {
         return 0.0;
     }
-    1.0 / (25.0 / points + 1.0)
+    // 25/点 は切り捨てる（minecraft.wiki「Tutorial:Crop farming」Growth rate: 1/(floor(25/speedLevel)+1)。
+    // BDS 1.26.70.3 で実測（12/20・/srv/bulk/work/crop-alt）: 1 回のランダム tick で育つ割合は、湿った畑の真ん中で
+    // 小麦だけ 0.169（=1/6）・小麦とニンジンを 1 列ずつ交互 0.345（=1/3。切り捨てないと 1/3.5=0.286）。違う作物は「同じ」に数えない）
+    1.0 / ((25.0 / points).floor() + 1.0)
 }
+
+/// 育つのは明るさ 9 から（minecraft.wiki「Wheat Seeds」「Carrot」「Potato」「Beetroot Seeds」: 統合版は内部の明るさ 9 で育つ。
+/// BDS 1.26.70.3 で実測 12/20・/srv/bulk/work/rtick gen-light.py: 閉じた筒の小麦は明るさ 9 で育ち、8 では 30 秒（速さ 50）で 1 段も育たない）
+const CROP_LIGHT: u8 = 9;
 
 pub fn crop_random(tk: &mut Tk, p: [i32; 3], rid: u32, beet: bool) {
     let g = gi(tk, rid, "growth");
-    if g >= 7 || light::light(tk, p) < 8 {
+    if g >= 7 || light::light(tk, p) < CROP_LIGHT {
         return;
     }
     if beet && tk.rand(3) == 0 {
@@ -81,7 +88,8 @@ pub fn crop_random(tk: &mut Tk, p: [i32; 3], rid: u32, beet: bool) {
 
 pub fn stem_random(tk: &mut Tk, p: [i32; 3], rid: u32, melon: bool) {
     let c = growth_chance(tk, p, rid);
-    if tk.f() > c || light::light(tk, p) < 8 {
+    // 茎も明るさ 9 から（minecraft.wiki「Melon Seeds」「Pumpkin Seeds」: 統合版は内部の明るさ 9）
+    if tk.f() > c || light::light(tk, p) < CROP_LIGHT {
         return;
     }
     let g = gi(tk, rid, "growth");
@@ -326,7 +334,7 @@ pub fn kelp_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
         return;
     }
     let Some(k) = of(tk, "kelp", &[("kelp_age", V::I(age + 1))]) else { return };
-    // BDS 1.26.70.3 は伸びた昆布の 1 層目だけを送る（2 層目の水は付けない。昆布は 2 層目が無くても水の中: Tk::liquid）
+    // 2 層目の水源は、置いたときの処理（mod.rs の changed: 昆布・海草）が入れる（無いとクライアントが水の外として描く。12/21）
     tk.set(up, k);
 }
 
@@ -491,7 +499,8 @@ pub fn tendril_neighbour(tk: &mut Tk, p: [i32; 3], rid: u32, up: bool) {
 // ---- 苗木と木 ----
 
 pub fn sapling_random(tk: &mut Tk, p: [i32; 3], rid: u32, t: Tree) {
-    if light::light(tk, p) >= 8 && tk.rand(7) == 0 {
+    // 上のブロックの明るさ 9 から（minecraft.wiki「Sapling」。BDS では確かめていない）
+    if light::light(tk, add(p, [0, 1, 0])) >= 9 && tk.rand(7) == 0 {
         sapling_grow(tk, p, rid, t);
     }
 }
@@ -656,6 +665,8 @@ pub fn grow_tree(tk: &mut Tk, p: [i32; 3], t: Tree) -> bool {
 pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
     let rid = tk.get(p);
     let used = match tk.info(rid).k {
+        _ if name(tk, rid) == "big_dripleaf" => dripleaf_bone_meal(tk, p, rid),
+        _ if name(tk, rid) == "small_dripleaf_block" => small_dripleaf_bone_meal(tk, p, rid),
         K::Crop { beet: false } | K::Stem { .. } => {
             let g = gi(tk, rid, "growth");
             if g >= 7 {
@@ -797,6 +808,84 @@ pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
         tk.send_near(p, crate::proto::packets::level_event(2005, [p[0] as f32, p[1] as f32, p[2] as f32], 0));
     }
     used
+}
+
+/// 大きなドリップリーフ（葉・茎）に骨粉: いちばん上の葉の上が空気か水なら、1 つ伸びる（葉が茎になり、その上に同じ向きの葉）。
+/// minecraft.wiki「Big Dripleaf」: Using bone meal on a big dripleaf makes it grow 1 block taller（上が空気・水以外なら伸びない）
+fn dripleaf_bone_meal(tk: &mut Tk, p: [i32; 3], rid: u32) -> bool {
+    let mut top = p;
+    let mut tr = rid;
+    loop {
+        let up = add(top, [0, 1, 0]);
+        let r = tk.get(up);
+        if name(tk, r) != "big_dripleaf" {
+            break;
+        }
+        top = up;
+        tr = r;
+        if top[1] - p[1] > 64 {
+            return false;
+        }
+    }
+    let above = add(top, [0, 1, 0]);
+    let ar = tk.get(above);
+    if above[1] >= crate::world::terrain_gen::y_cur().1 || !dripleaf_open(tk, ar) {
+        return false;
+    }
+    let facing = state::get_s(&tk.sh.blocks, tr, "minecraft:cardinal_direction").unwrap_or("south").to_string();
+    let (Some(leaf), Some(stem)) = (
+        of(tk, "big_dripleaf", &[("big_dripleaf_head", V::B(true)), ("big_dripleaf_tilt", V::S("none")), ("minecraft:cardinal_direction", V::S(&facing))]),
+        of(tk, "big_dripleaf", &[("big_dripleaf_head", V::B(false)), ("big_dripleaf_tilt", V::S("none")), ("minecraft:cardinal_direction", V::S(&facing))]),
+    ) else {
+        return false;
+    };
+    // 先に新しい葉（茎は上に葉が無いと壊れる）、そのあと今の葉を茎に
+    tk.set(above, leaf);
+    tk.set(top, stem);
+    true
+}
+
+/// 骨粉で葉を伸ばせるマス（空気か水。BDS・Java とも「空気・水以外が上にあると伸びない」）
+fn dripleaf_open(tk: &Tk, r: u32) -> bool {
+    r == tk.air() || (r != UNLOADED && matches!(tk.k.liq(r), Some((Liq::Water, ..))))
+}
+
+/// 小さなドリップリーフ（上下どちらの半分でも）に骨粉: 高さ 2〜5 の大きなドリップリーフになる（小さいのは無くなる）。
+/// minecraft.wiki「Small Dripleaf」: causes it to grow into a big dripleaf, from two to five blocks tall。上がふさがっていれば、通れる所までの高さ。
+/// 地面が大きなドリップリーフを植えられない物（ペールの苔など）なら育たない（育てても支えが無く壊れるので）
+fn small_dripleaf_bone_meal(tk: &mut Tk, p: [i32; 3], rid: u32) -> bool {
+    let base = if gi(tk, rid, "upper_block_bit") == 1 { add(p, [0, -1, 0]) } else { p };
+    let br = tk.get(base);
+    if name(tk, br) != "small_dripleaf_block" {
+        return false;
+    }
+    let below = tk.get(add(base, [0, -1, 0]));
+    if !crate::game::blocks::place::big_dripleaf_base(name(tk, below)) {
+        return false;
+    }
+    let want = 2 + tk.rand(4) as i32;
+    let mut h = 1;
+    while h < want {
+        let q = add(base, [0, h, 0]);
+        // 1 つ上は自分の上の半分
+        let r = tk.get(q);
+        let mine = h == 1 && name(tk, r) == "small_dripleaf_block";
+        if q[1] >= crate::world::terrain_gen::y_cur().1 || !(mine || dripleaf_open(tk, r)) {
+            break;
+        }
+        h += 1;
+    }
+    if h < 2 {
+        return false;
+    }
+    let facing = state::get_s(&tk.sh.blocks, br, "minecraft:cardinal_direction").unwrap_or("south").to_string();
+    let mk = |tk: &Tk, head: bool| of(tk, "big_dripleaf", &[("big_dripleaf_head", V::B(head)), ("big_dripleaf_tilt", V::S("none")), ("minecraft:cardinal_direction", V::S(&facing))]);
+    let (Some(leaf), Some(stem)) = (mk(tk, true), mk(tk, false)) else { return false };
+    // 上から書く（茎は上に葉が無いと壊れる）
+    for i in (0..h).rev() {
+        tk.set(add(base, [0, i, 0]), if i == h - 1 { leaf } else { stem });
+    }
+    true
 }
 
 /// 地形生成の地物を呼ぶ骨粉（26.3: GrassBlock・NyliumBlock・BonemealableFeaturePlacerBlock（苔）・MushroomBlock・NetherFungusBlock）。

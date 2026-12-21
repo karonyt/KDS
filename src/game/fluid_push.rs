@@ -145,10 +145,27 @@ pub fn push(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32; 3]
     (depth, norm(sum))
 }
 
-/// 体の下の端か真ん中が水のマスにあるか（安い下見。水が無ければ push を呼ばない）
-pub fn touching(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32; 3], _half: f32, bottom: f32, h: f32) -> bool {
-    let (x, z) = (center[0].floor() as i32, center[2].floor() as i32);
-    [bottom + 0.001, bottom + h * 0.5].iter().any(|y| matches!(sh.body.kinds.get(&get([x, y.floor() as i32, z])), Some(Kind::Water(_))))
+/// 体の箱（push と同じ 0.001 内側）が掛かるマスのどれかが水か（安い下見。水が無ければ push を呼ばない）。
+/// 前は真ん中の列（下の端と真ん中の高さ）しか見ておらず、真ん中が水の外へ出た物は、箱の端がまだ水に掛かっていても押されなかった。
+/// 12/19 #1593 資源1 46746,67,-17987: 水路（段 7）の終わりに上付きハーフがあり、その下を抜けて 1 段下の水へ落ちる回収路で、
+/// 物の真ん中がハーフの下（水なし）に入った所で押しが止まり、箱の端 0.06 が水路の床の草に乗ったまま止まって詰まっていた。
+/// BDS 1.26.70.3 は同じ形（本番の区域から写した）で、物がハーフの下を抜けて下の水へ落ちる（ticket-ops/incident-1593-1594）。
+/// Java の Entity.updateFluidHeightAndDoFluidPushing も体の箱（0.001 内側）に掛かる全部のマスの水を見る
+pub fn touching(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32; 3], half: f32, bottom: f32, h: f32) -> bool {
+    let e = 0.001;
+    let (x0, x1) = ((center[0] - half + e).floor() as i32, (center[0] + half - e).floor() as i32);
+    let (z0, z1) = ((center[2] - half + e).floor() as i32, (center[2] + half - e).floor() as i32);
+    let (y0, y1) = ((bottom + e).floor() as i32, (bottom + h - e).floor() as i32);
+    for x in x0..=x1 {
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                if matches!(sh.body.kinds.get(&get([x, y, z])), Some(Kind::Water(_))) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// これより深く沈んでいれば浮く（BDS の水路の底で、段 5（水の高さ 3/9）までは浮き、段 6（2/9）・段 7 では底を流れた）

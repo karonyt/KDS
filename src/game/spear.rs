@@ -308,6 +308,45 @@ mod tests {
         assert_eq!(damage(&iron, v(0.1886, 0.0784), f(0.1886)), Some(7.0));
         assert!(kinetic("minecraft:trident").is_none());
     }
+
+    #[test]
+    fn jab_cooldown_matches_vanilla_items() {
+        // 表の数が data/vanilla の minecraft:cooldown（秒 × 20）と同じで、どの槍もカテゴリ spear
+        for n in ["wooden", "stone", "copper", "golden", "iron", "diamond", "netherite"] {
+            let path = format!("{}/data/vanilla/1.26.66/bp/items/{n}_spear.json", env!("CARGO_MANIFEST_DIR"));
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let c = &v["minecraft:item"]["components"]["minecraft:cooldown"];
+            assert_eq!(c["category"], "spear", "{n}");
+            assert_eq!(c["type"], "attack", "{n}");
+            let ticks = (c["duration"].as_f64().unwrap() * 20.0).round() as u32;
+            assert_eq!(jab_cooldown(&format!("minecraft:{n}_spear")), Some(ticks), "{n}");
+        }
+        assert_eq!(jab_cooldown("minecraft:iron_spear"), Some(19));
+        assert!(jab_cooldown("minecraft:trident").is_none());
+    }
+}
+
+/// 槍の突き（jab）の使用のクールダウンのカテゴリ。全部の槍で共通（持ち替えても待ちは続く）
+pub const SPEAR_COOLDOWN_CATEGORY: &str = "minecraft:spear";
+
+/// 槍の突きの使用のクールダウン（tick）。data/vanilla/1.26.66/bp/items/*_spear.json の
+/// "minecraft:cooldown": {"category": "spear", "duration": 秒, "type": "attack"} × 20。
+/// 出典: https://minecraft.wiki/w/Spear （Bedrock Edition の use cooldown: 木 13・石 15・銅 17・金 19・鉄 19・ダイヤ 21・
+/// ネザライト 23 game ticks。"they instead have a use cooldown like that of an ender pearl"・
+/// "The use cooldown triggers for all spear tiers in the inventory"）、https://minecraft.wiki/w/Lunge
+/// （"The speed at which the user can lunge is dependent on the attack speed of the weapon"）。
+/// BDS 1.26.70.3（12/19 #1521）: 鉄の槍＋ランジ III を 100ms おきに 60 回突くと、突進は 7 回（約 1 秒おき）。
+/// 突くたびにサーバーが PlayerStartItemCooldown("minecraft:spear", 19) を送り、待ちの間の突きは捨てる
+pub fn jab_cooldown(name: &str) -> Option<u32> {
+    Some(match name.strip_prefix("minecraft:")? {
+        "wooden_spear" => 13,
+        "stone_spear" => 15,
+        "copper_spear" => 17,
+        "golden_spear" | "iron_spear" => 19,
+        "diamond_spear" => 21,
+        "netherite_spear" => 23,
+        _ => return None,
+    })
 }
 
 /// ランジ（lunge。エンチャント番号 41）の飛び出し: 1 段 0.458（見ている向きの水平。上下を見ても同じ）
@@ -322,9 +361,17 @@ pub const LUNGE_IMPULSE: f32 = 0.458;
 pub fn use_as_attack(s: &mut Session, shared: &Shared) {
     let slot = s.inv.held_slot as usize;
     let Some(h) = s.inv.main.get(slot).cloned().flatten() else { return };
-    if kinetic(shared.tables.name(h.id)).is_none() {
+    let Some(cd) = jab_cooldown(shared.tables.name(h.id)) else { return };
+    // 突きの使用のクールダウン（#1521: 連打で突進が毎回出て、空腹があるかぎり飛び続けられた）。
+    // 待ちの間の突きは何もしない（突進も出ない）。突くたびに（ランジが無くても・空腹で突進が出なくても）待ちを始め、
+    // クライアントへ PlayerStartItemCooldown（176・カテゴリ minecraft:spear）を送る。BDS 1.26.70.3 と同じ（12/19 測った）
+    if s.body.age < s.body.spear_ready {
         return;
     }
+    s.body.spear_ready = s.body.age + cd as u64;
+    s.queue(crate::proto::packets::packet(176, |w| {
+        w.string(SPEAR_COOLDOWN_CATEGORY).vari32(cd as i32);
+    }));
     let lvl = crate::game::enchant::level(&h, 41);
     if lvl <= 0 || s.dead {
         return;

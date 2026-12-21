@@ -353,7 +353,8 @@ fn main() -> std::io::Result<()> {
             let (id, dim, x, z, after) = match job {
                 Job::Chunk(id, dim, x, z, after) => (id, dim, x, z, after),
                 Job::Sub(id, dim, center, offs, sent) => {
-                    let p = karo_server::game::subchunk::answer(&sh, dim, center, &offs, &|x, z| sent.contains(&(x, z)));
+                    let cache = karo_server::game::blobcache::is_on(id).then_some(id);
+                    let p = karo_server::game::subchunk::answer(&sh, dim, center, &offs, &|x, z| sent.contains(&(x, z)), cache);
                     if tx.send((id, None, p)).is_err() {
                         return;
                     }
@@ -370,7 +371,7 @@ fn main() -> std::io::Result<()> {
             let pos = karo_server::world::bedrock::ChunkPos { x, z, dim };
             let sub_mode = karo_server::game::subchunk::enabled();
             let got = if sub_mode {
-                match karo_server::game::subchunk::level_chunk(&sh, dim, x, z) {
+                match karo_server::game::subchunk::level_chunk(&sh, dim, x, z, karo_server::game::blobcache::is_on(id).then_some(id)) {
                     Ok(Some(p)) => {
                         if tx.send((id, Some((dim, x, z)), p)).is_err() {
                             return;
@@ -536,6 +537,8 @@ fn main() -> std::io::Result<()> {
             eprintln!("karo-server: 止める合図を受けた。保存して終わる");
             karo_server::console::stopping();
             karo_server::script::shutdown(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, last_tick);
+            // 開いている入れ物を閉じて書き出し、カーソル・作業の枠の物を持ち物へ戻す（バニラも止めるときは入っている人を切り、入れ物は閉じられる。12/19 #1589）
+            players::close_screens_all(&mut sessions, &shared, &mut outbox, &mut ents);
             if let Some(j) = java.as_mut() {
                 j.shutdown("サーバーを止めます");
             }
@@ -561,9 +564,10 @@ fn main() -> std::io::Result<()> {
                 let _dim = karo_server::game::dim::enter(karo_server::game::dim::of_slot(d));
                 karo_server::game::ticking::flush_all(t, &shared);
             }
-            ents.mobs.save_all(&shared); // モブをチャンクの記録へ
-            // 落ちている物・経験値も残す（次に起きたときに読む。karo-world export は BDS のエンティティにする）
-            if let Err(e) = ents.handoff_save(ground_ents.as_ref().unwrap_or(&handoff_ents), &shared) {
+            ents.mobs.save_all(&shared, &ents.items); // モブと落ちている物をチャンクの記録へ
+            // 経験値（とワールドの無い次元の落ちている物）も残す（次に起きたときに読む。karo-world export は BDS のエンティティにする）。
+            // 落ちている物はチャンクの記録にあるので書かない（12/18 #1577）
+            if let Err(e) = ents.handoff_save(ground_ents.as_ref().unwrap_or(&handoff_ents), &shared, false) {
                 eprintln!("karo-server: 落ちている物を書けない: {e}");
             }
             shared.ws.save_hold.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -578,6 +582,18 @@ fn main() -> std::io::Result<()> {
                     j.before_exec(&mut sessions, &shared);
                 }
                 encoder.finish(&mut net);
+                // 開いている入れ物を閉じて書き出し、画面の手の中（カーソル・作業の枠）の物を持ち物へ戻す。BDS には入れ替えが無いので、
+                // 止めるときと同じに揃える。閉じずに exec していて、カーソルに持った物が持ち物からも入れ物からも消えた
+                // （12/19 12:54 Earth #1589: 樽へ移す途中の投票チケット 64 枚。UI の窓はプレイヤーのデータに書かない）。
+                // 閉じる合図（ContainerClose）も送る: 次の本体は開いた画面を知らないので、クライアントの画面だけが開いたまま残っていた
+                players::close_screens_all(&mut sessions, &shared, &mut outbox, &mut ents);
+                outbox.flush_broadcasts(&sessions);
+                for (id, body) in outbox.per_conn.iter_mut() {
+                    if let Some(s) = sessions.get_mut(id) {
+                        s.out.extend_from_slice(body);
+                    }
+                    body.clear();
+                }
                 // 入れ替えの前に、入っている人へ知らせる（数秒、動きが止まる・入れ替えのあとは自動でつながる）
                 for (&id, s) in sessions.iter_mut() {
                     if s.state == State::InGame {
@@ -594,7 +610,7 @@ fn main() -> std::io::Result<()> {
                     let _dim = karo_server::game::dim::enter(karo_server::game::dim::of_slot(d));
                     karo_server::game::ticking::flush_all(t, &shared);
                 }
-                ents.mobs.save_all(&shared);
+                ents.mobs.save_all(&shared, &ents.items);
                 detach_and_exec(&mut net, &mut sessions, &shared, &ents, &handoff_ents);
             } else {
                 eprintln!("karo-server: 入れ替え（SIGUSR1）は入口を通しているときだけ。KARO_GATE が無いので何もしない");
@@ -608,11 +624,15 @@ fn main() -> std::io::Result<()> {
                 if s.state == State::InGame || s.state == State::Closed || id >= karo_server::script::host::sim1::SIM_BASE {
                     continue;
                 }
-                if let Some(why) = s.pre.expired(now) {
-                    eprintln!("閉じる conn={id}: {why}");
+                // 12/19 #1590: パックを URL（packs.karon.jp）から取っている間、クライアントは何も送らない。
+                // 回線の遅い人が 60 秒の PRE_IDLE で切られ、理由の無い Terracotta になっていた。パックの段は PRE_TOTAL だけで見る
+                if let Some(why) = s.pre.expired(now, s.state == State::Packs) {
+                    eprintln!("閉じる conn={id}: {why}（{:?}）", s.state);
+                    // 理由を送ってから閉じる（送らずに閉じると本人には Terracotta としか出ない）
+                    s.queue(karo_server::proto::packets::disconnect(0, "入る途中で応答がなくなりました。もう一度入り直してください。"));
                     s.close_reason = Some(why.into());
                     s.state = State::Closed;
-                    closing.push((id, now));
+                    closing.push((id, now + Duration::from_millis(500)));
                 }
             }
         }
@@ -646,6 +666,50 @@ fn main() -> std::io::Result<()> {
             let ev = match ev {
                 Ev::Net(e) => e,
                 Ev::Resume(id, st) => {
+                    // この本体に同じ人の前の接続がまだ残っている（ダンジョンでアプリを落とす→すぐ入り直す→入口の最初の本体から
+                    // ここへ移ってきた。入口が前の接続の切断に気づくのは十数秒あと）: ふつうのログインの二重ログインと同じく、
+                    // 前の接続を「別の場所でログイン」で切り、先に保存してから読む（resume の load_data は保存待ちの中身を使う）。
+                    // 前は前の接続が残ったまま読み、まだ書いていない .dat（ワールドの初期地点）や古い位置で出て、アドオンの
+                    // 「抜けた所から続ける」が入口へ送っていた。前の接続が切れたときにはスクリプトの id も消え、新しい接続の
+                    // Player が無効になった（12/18 21:43 ダンジョン1 #1576。手元の再現: tools/move-test の a→b で SIGKILL → 入り直し）。
+                    // BDS 1.26.70.3: 同じ人が入り直すと前の接続を loggedinOtherLocation で切り、最後の位置で出る（playerSpawn の時点で）
+                    if let Ok((ident, _)) = karo_server::game::login::parse(&st.login, None) {
+                        let key = |xuid: &str, name: &str| if xuid.is_empty() { format!("name:{}", name.to_lowercase()) } else { xuid.to_string() };
+                        let me = key(&ident.xuid, &ident.display_name);
+                        let dups: Vec<ConnId> = sessions
+                            .iter()
+                            .filter(|(o, x)| **o != id && x.state != State::NetworkSettings && x.state != State::Login && key(&x.identity.xuid, &x.identity.display_name) == me)
+                            .map(|(o, _)| *o)
+                            .collect();
+                        for d in dups {
+                            eprintln!("二重ログイン: {} の前の接続 conn={d} を切る（移ってきた接続 conn={id}）", ident.display_name);
+                            if let Some(old) = sessions.get_mut(&d) {
+                                let k = old.kick("disconnectionScreen.loggedinOtherLocation");
+                                old.queue(k);
+                                if let Some(b) = old.take_batch() {
+                                    net.send(d, &b);
+                                }
+                            }
+                            // 抜けた後始末（NetEvent::Disconnected と同じ。スクリプトの playerLeave を新しい人の playerJoin より先に）
+                            karo_server::script::on_leave(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, d, last_tick);
+                            players::return_ui_items(&mut sessions, &shared, d, &mut outbox, &mut ents);
+                            karo_server::game::moving::unbind(d);
+                            departing.retain(|x| x.0 != d);
+                            closing.retain(|c| c.0 != d);
+                            if let Some(s) = sessions.remove(&d) {
+                                if announced.remove(&d) {
+                                    karo_server::console::player_disconnected(&s);
+                                }
+                                karo_server::script::host::admin::join::forget(s.runtime_id);
+                                s.save_data(&shared);
+                                if s.counted {
+                                    shared.online.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                players::left(&sessions, &s, &mut outbox);
+                            }
+                            net.disconnect(d);
+                        }
+                    }
                     match Session::resume(st, &shared) {
                         Some(s) => {
                             karo_server::game::moving::bind(id, s.runtime_id);
@@ -664,6 +728,10 @@ fn main() -> std::io::Result<()> {
                 }
                 Ev::GateLost => {
                     eprintln!("karo-server: 入口との接続が切れた。つながっていた {} 人のデータを保存して、つなぎ直す", sessions.len());
+                    let ids: Vec<ConnId> = sessions.keys().copied().collect();
+                    for id in ids {
+                        players::return_ui_items(&mut sessions, &shared, id, &mut outbox, &mut ents);
+                    }
                     for (id, s) in sessions.iter() {
                         if announced.remove(id) {
                             karo_server::console::player_disconnected(s);
@@ -688,6 +756,9 @@ fn main() -> std::io::Result<()> {
                         eprintln!("karo-server: 入口につなぎ直した");
                     }
                     net.info(shared.catalog);
+                    // 状態（GET /v1/join の中身・MOTD）も送り直す。人の出入りが無い本体は送らないままになり、入口を起動し直したあと
+                    // その口が空の中身を返して、ログイン鯖の /serverready が「落ちている」と答えた（12/18 16:23 の入口の再起動のあと、ダンジョン1・資源5）
+                    set_status(&mut net, 0);
                     continue;
                 }
             };
@@ -704,6 +775,8 @@ fn main() -> std::io::Result<()> {
                 }
                 NetEvent::Disconnected(id, why) => {
                     karo_server::script::on_leave(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, id, last_tick);
+                    // カーソル・作業の枠の物を持ち物へ戻してから保存する（BDS 1.26.70.3 と同じ。12/19 #1589）
+                    players::return_ui_items(&mut sessions, &shared, id, &mut outbox, &mut ents);
                     karo_server::game::moving::unbind(id);
                     departing.retain(|d| d.0 != id);
                     if let Some(s) = sessions.remove(&id) {
@@ -908,6 +981,8 @@ fn main() -> std::io::Result<()> {
                     None => continue,
                 }
                 karo_server::script::on_leave(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, id, last_tick);
+                // 持ち物はワールドごと: 手の中の物はこのワールドの持ち物へ戻してから移す
+                players::return_ui_items(&mut sessions, &shared, id, &mut outbox, &mut ents);
                 let Some((stash, last)) = karo_server::game::moving::depart(&mut sessions, &shared, id, &mut outbox, &mut ents.mobs) else { continue };
                 let Some(s) = sessions.remove(&id) else { continue };
                 eprintln!("移動 conn={id} {} → {target}", s.identity.display_name);
@@ -1019,6 +1094,27 @@ fn main() -> std::io::Result<()> {
                 }
             }
         }
+        // クライアントのキャッシュ（blobcache.rs）: 有効な人を読み出しのスレッドへ知らせ、頼まれた blob を返す
+        for (&id, s) in sessions.iter_mut() {
+            if s.blob_cache != karo_server::game::blobcache::is_on(id) {
+                karo_server::game::blobcache::set(id, s.blob_cache);
+            }
+            for (miss, hit) in std::mem::take(&mut s.blob_status) {
+                let (p, lost) = karo_server::game::blobcache::respond(id, &miss, &hit);
+                if lost > 0 {
+                    eprintln!("キャッシュ: {} に頼まれた blob {lost} 個を覚えていない（頼み {} 個）", s.identity.display_name, miss.len());
+                }
+                outbox.push(id, p);
+            }
+        }
+        if tick % 200 == 0 {
+            karo_server::game::blobcache::retain(|id| sessions.contains_key(&id));
+            let rids: std::collections::HashSet<u64> = sessions.values().map(|s| s.runtime_id).collect();
+            karo_server::game::players::equip_forget(|c, r| sessions.contains_key(&c) && rids.contains(&r));
+        }
+        if tick % 12000 == 0 && tick > 0 {
+            karo_server::game::stall::log_sent_stats();
+        }
         // SubChunkRequest（要求方式。送ってあるチャンクだけ返す）
         for (&id, s) in sessions.iter_mut() {
             for (dim, center, offs) in std::mem::take(&mut s.sub_requests) {
@@ -1078,7 +1174,21 @@ fn main() -> std::io::Result<()> {
                     s.out.clear();
                     continue;
                 }
+                // 見る人ごとの見え方（karo.view。src/game/view.rs。上書きが無ければすぐ戻る）
+                if s.state == State::InGame {
+                    karo_server::game::view::filter(s);
+                }
                 if !s.out.is_empty() {
+                    // プラグインが送る粒の名前を書き換える（plugins::rewrite_out。take_batch と同じ。12/19: 毎 tick の送りが通っていなかった）
+                    if karo_server::plugins::active() {
+                        if let Some(b) = karo_server::plugins::rewrite_out(s, &s.out) {
+                            s.out = b;
+                        }
+                    }
+                    // 固まる前に送ったものの記録（stall.rs。12/19: ここが take_batch を通らないので、記録が空のままだった）
+                    if s.state == State::InGame {
+                        karo_server::game::stall::sent_batch(s.runtime_id, &s.out);
+                    }
                     // 次の tick も同じくらい溜まるので、同じ大きさで用意しておく（伸ばし直しを減らす）
                     let cap = s.out.len().min(64 * 1024);
                     encoder.encode(id, s.codec, std::mem::replace(&mut s.out, Vec::with_capacity(cap)));
@@ -1091,7 +1201,13 @@ fn main() -> std::io::Result<()> {
             for (&id, s) in sessions.iter() {
                 karo_server::game::stall::watch(id, s, net.queued(id));
             }
+            karo_server::game::stall::mass_check();
             if tick % 200 == 0 {
+                // karo.view: いなくなった見る人・相手の上書きを忘れる
+                karo_server::game::view::retain(
+                    |rid| sessions.values().any(|s| s.runtime_id == rid && s.state == State::InGame),
+                    |rid| sessions.values().any(|s| s.runtime_id == rid) || ents.mobs.list.get(&rid).is_some_and(|m| m.dead.is_none()) || ents.items.contains_key(&rid) || ents.mobs.proj(rid).is_some(),
+                );
                 karo_server::game::stall::retain(|id| sessions.contains_key(&id));
                 karo_server::game::stall::retain_sent(|rid| sessions.values().any(|s| s.runtime_id == rid));
             }
@@ -1257,6 +1373,17 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
             continue;
         };
         net.stash(id, &st);
+        // karo.display のボスバー（仮の slime）・仮の目的・仮の NPC と、ほかのボスバーも消す。新しい本体は覚えていないので、
+        // 残すとアドオンが出し直した分と 2 本重なる（#1578 12/20 ゲートの「この階の討伐」）。
+        // 12/21 運営「ボスバーが出ている状態で入れ替えるとボスバーが増殖する」: 前はボス（エンティティ）を RemoveActor で
+        // 消したあとにバーを消していて、クライアントは消えたエンティティのバーの「消す」を受け付けず、入れ替えのたびに 1 本ずつ残った。
+        // バーを先に消す（ロード画面なしの移動 moving::depart と同じ順）
+        for p in karo_server::script::kdisplay::detach_packets(s.runtime_id) {
+            s.queue(p);
+        }
+        for p in karo_server::game::moving::detach_boss_packets(id) {
+            s.queue(p);
+        }
         // 次の本体が出し直すので、ほかの人・落ちている物を消しておく
         for &(rid, uuid) in &others {
             if rid != s.runtime_id {
@@ -1266,6 +1393,10 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
         }
         for &rid in &ids {
             s.queue(karo_server::proto::packets::remove_actor(rid as i64));
+        }
+        // PrimitiveShapesManager の浮かぶ文字（TextPrimitive）。新しい本体は番号を 1 から数え直すので、残すと消せなくなる（12/21）
+        for p in karo_server::script::host::shape_clear_packets() {
+            s.queue(p);
         }
         if let Some(b) = s.take_batch() {
             net.send(id, &b);
@@ -1277,9 +1408,11 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
     }
     karo_server::game::session::player_io::wait();
     karo_server::game::blocks::flush_all(shared);
+    // 動的プロパティ（敵のハンター HP・級・ゲートの ID など）も書き終えてから exec する（script::save_now）
+    karo_server::script::save_now();
     shared.ws.save_hold.store(false, std::sync::atomic::Ordering::SeqCst);
     save_world(shared);
-    match ents.handoff_save(handoff_ents, shared) {
+    match ents.handoff_save(handoff_ents, shared, true) {
         Ok(n) => eprintln!("karo-server: 落ちている物など {n} 個を次の本体へ"),
         Err(e) => eprintln!("karo-server: 落ちている物を書けない: {e}"),
     }

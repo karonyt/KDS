@@ -230,21 +230,15 @@ impl W<'_> {
             Ent::Item(r) => {
                 if let Some(i) = self.ents.items.get_mut(&r) {
                     if i.dim != d {
-                        // 前の次元の人から消し、新しい次元の人へ出し直す
-                        let rm = pk::remove_actor(r as i64);
-                        {
-                            let _old = super::dim::enter(i.dim);
-                            self.out.broadcast(self.sessions, &rm, None);
-                        }
+                        // 前の次元で出してあった人から消す（新しい次元の人へは、チャンクを持っている人に 10 tick 以内に出す: entities::show_items）
+                        i.send_viewers(self.out, &pk::remove_actor(r as i64));
+                        i.viewers.clear();
                         i.dim = d;
-                        i.pos = [feet[0] as f32, feet[1] as f32, feet[2] as f32];
-                        let add = super::entities::add_item_actor(i, &self.shared.tables);
-                        self.out.broadcast(self.sessions, &add, None);
                     }
                     i.pos = [feet[0] as f32, feet[1] as f32, feet[2] as f32];
                     i.on_ground = false;
                     let p = pc::move_actor_absolute(r, i.pos, 2);
-                    self.out.broadcast(self.sessions, &p, None);
+                    i.send_viewers(self.out, &p);
                 }
             }
             Ent::Mob(r) => super::mobs::teleport(self.ents, r, [feet[0] as f32, feet[1] as f32, feet[2] as f32], rot, self.out),
@@ -413,13 +407,47 @@ pub fn execute(
     let visitor = me.permission == Permission::Visitor;
     let mut o = Out::default();
     let mut w = W { sessions, shared, ents, out, rng, tick, depth: 0, ran: 0 };
+    let first = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
     if visitor {
         o.err("commands.generic.unknown", sv![line.split_whitespace().next().unwrap_or("")]);
+    } else if first == "karocmd" {
+        // 運営のコマンドの設定（src/game/cmd_perms.rs）。オペレーターだけ（op-permission-level の段に関わらず）
+        o.always = true;
+        o.quiet = true;
+        if w.sessions.get(&id).is_none_or(|s| s.permission != Permission::Operator) {
+            o.err("commands.generic.unknown", sv![first]);
+        } else {
+            let (ok, lines, changed) = super::cmd_perms::karocmd(line[first.len()..].trim());
+            for l in lines {
+                if ok {
+                    o.ok(&l, vec![]);
+                } else {
+                    o.err(&l, vec![]);
+                }
+            }
+            if changed {
+                resend_commands(&mut w);
+            }
+        }
+    } else if super::cmd_perms::is_hidden(&first) {
+        // 運営が隠したコマンド: 知らないコマンドと同じ返事（プレイヤーが直接打ったときだけ）
+        o.err("commands.generic.unknown", sv![first]);
     } else {
         crate::script::kevents_text::mark("Player");
         run_line(&mut w, &ctx, line, &mut o);
     }
     reply(&mut w, id, origin, o);
+}
+
+/// 居る全員へコマンドの形（AvailableCommands）を送り直す（/karocmd で変えたあと）
+pub fn resend_commands(w: &mut W) {
+    let cheats = super::cmd_extra::cheats(&w.shared.config);
+    for id in w.players() {
+        if let Some(s) = w.sessions.get(&id) {
+            let p = packet(s.permission, cheats);
+            w.out.push(id, p);
+        }
+    }
 }
 
 /// 返事を送る（12/13 BDS 1.26.70.3 で確かめた形）。
@@ -525,12 +553,22 @@ fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
     let mut a = Args::new(line);
     let Some(word) = a.next() else { return };
     let word = word.to_ascii_lowercase();
+    // 運営が段を変えたコマンド（src/game/cmd_perms.rs）は、下の早い道（scriptevent など）より先に段を確かめる
+    if let Some(c) = super::command_tree::tree().get(&word).filter(|c| implemented(&c.name)) {
+        if super::cmd_perms::level_override(&c.name).is_some_and(|l| l > ctx.level) {
+            return o.err("commands.generic.error.permissions", sv![c.name]);
+        }
+    }
     // BDS に無い、昔からの自前のコマンド
     match word.as_str() {
         "help" | "?" => {
             // BDS は sendcommandfeedback が false でも /help を出す（12/13 BDS 1.26.70.3 で確かめた）
             o.always |= w.depth == 0;
-            let list: Vec<&str> = IMPLEMENTED.iter().copied().filter(|n| super::command_tree::tree().get(n).is_some_and(|c| c.level <= ctx.level)).collect();
+            let list: Vec<&str> = IMPLEMENTED
+                .iter()
+                .copied()
+                .filter(|n| super::command_tree::tree().get(n).is_some_and(|c| super::command_tree::level_of_cmd(c) <= ctx.level && !(w.depth == 0 && super::cmd_perms::is_hidden(&c.name))))
+                .collect();
             o.ok(&format!("/{}", list.join(", /")), vec![]);
             return;
         }
@@ -619,14 +657,15 @@ fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
     }
     let tree = super::command_tree::tree();
     // 段が足りないコマンドは error.permissions（12/8 BDS で確かめた）
-    if let Some(c) = tree.get(&word).filter(|c| implemented(&c.name) && c.level > ctx.level) {
+    let lv = super::command_tree::level_of_cmd;
+    if let Some(c) = tree.get(&word).filter(|c| implemented(&c.name) && lv(c) > ctx.level) {
         // 引数が要るコマンドを引数なしで打つと、段より先に構文の誤り（transfer。12/8 BDS で確かめた）
         if a.done() && matches!(c.name.as_str(), "transfer") {
             return syntax(&a, o);
         }
         return o.err("commands.generic.error.permissions", sv![c.name]);
     }
-    let Some(c) = tree.get(&word).filter(|c| implemented(&c.name) && c.level <= ctx.level) else {
+    let Some(c) = tree.get(&word).filter(|c| implemented(&c.name) && lv(c) <= ctx.level) else {
         if crate::script::custom_command(w, ctx, &word, a.rest().unwrap_or(""), o).is_some() {
             return;
         }
@@ -1655,7 +1694,7 @@ pub fn save_now(w: &mut W) -> Result<(), String> {
     crate::game::maps::save(w.shared);
     crate::game::lodestone::save(w.shared);
     // 動いているモブもチャンクの記録へ写す（/save hold の写しから karo-world export で BDS へ戻すため）
-    w.ents.mobs.save_all(w.shared);
+    w.ents.mobs.save_all(w.shared, &w.ents.items);
     if let Some(world) = w.shared.world() {
         world.save().map_err(|e| e.to_string())?;
     }
@@ -1670,7 +1709,7 @@ fn hold_prepare(w: &mut W) {
     }
     w.shared.ws.mark_dirty();
     crate::game::blocks::flush_all(w.shared);
-    w.ents.mobs.save_all(w.shared);
+    w.ents.mobs.save_all(w.shared, &w.ents.items);
 }
 
 /// 写すファイルの一覧（<ワールドのフォルダ名>/<相対パス>、長さ）。書きかけの一時ファイルは入れない
@@ -1939,7 +1978,36 @@ fn music(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
 // ---- 持ち物・エンティティ ----
 
 fn kill(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
-    let Some(ts) = targets(w, ctx, a, o, true) else { return };
+    // 運営の指示（12/18）: 位置・数の引数が無い @e の /kill は、どの次元から打っても全部の次元の物に効かせる
+    // （BDS の @e は実行者の次元だけ。オーバーワールドやコンソールから kill @e[type=item] を打ってもネザーの落とし物が消えなかった）。
+    // ほかのコマンドの @e は BDS どおり実行者の次元だけ（アドオンが次元ごとに打つ命令を変えないため）
+    let every_dim = match a.peek().map(|t| selector::parse(t)) {
+        Some(Ok(Target::Sel('e', s))) => {
+            s.x.is_none() && s.y.is_none() && s.z.is_none() && s.r.is_none() && s.rm.is_none() && s.dx.is_none() && s.dy.is_none() && s.dz.is_none() && s.c.is_none()
+        }
+        _ => false,
+    };
+    let ts = if every_dim {
+        let Ok(t) = selector::parse(&a.next().unwrap()) else { return };
+        let mut v: Vec<Ent> = vec![];
+        for d in super::dim::all() {
+            let mut c = ctx.clone();
+            c.dim = d;
+            for e in selector::select(w, &c, &t) {
+                if !v.contains(&e) {
+                    v.push(e);
+                }
+            }
+        }
+        if v.is_empty() {
+            o.err("commands.generic.noTargetMatch", vec![]);
+            return;
+        }
+        v
+    } else {
+        let Some(ts) = targets(w, ctx, a, o, true) else { return };
+        ts
+    };
     let mut done = vec![];
     for e in ts {
         let n = w.name(e);

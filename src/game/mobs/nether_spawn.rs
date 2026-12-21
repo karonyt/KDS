@@ -6,8 +6,9 @@
 //!   Data3D の無いチャンク（このサーバーの地形生成 terrain_gen.rs はバイオームを 1 つしか持たない）だけ、64×64 ブロックの区画ごとに
 //!   ネザーの荒地 40%・真紅の森 20%・歪んだ森 15%・ソウルサンドの谷 15%・玄武岩の三角州 10% を決める（タグは BDS の biomes/*.json）。
 //! - 明るさ: light.rs のブロックの光（ネザーに空の光は無い）。
-//! - ネザー要塞: 足元がネザーレンガなら要塞の湧き（Java の fortress spawns: ブレイズ 10・ゾンビピグリン 5・ウィザースケルトン 8・スケルトン 2・マグマキューブ 3）。
-//!   要塞そのものはまだ作らない（変換したワールドの要塞・プレイヤーが建てたネザーレンガの上で湧く）。
+//! - ネザー要塞（12/19 統合版の「構造物の湧き」に）: 要塞の湧き場所（部品の箱をチャンクで切った真ん中の列）でだけ、
+//!   チャンクごとに 1 tick 11/2000 の割合で試す（fortress_spawn）。場所は KDS の地形生成の要塞の部品と、移る前のワールドは
+//!   BDS で数えた湧き場所の表（<ワールド>/fortress-spots.txt）。表の無い移る前のチャンクだけ前の「要塞の範囲の中」の湧き（in_fortress）。
 //! - ストライダーは溶岩の上の空気に、ほかは立てるブロックの上に湧く。ガストは上に 4 段の空気が要る。
 //! - 上限: プレイヤーのまわり 9×9 チャンクのネザーで 敵 16・動物（ストライダー・ホグリン）8。全体の上限 200 は地上と共通。
 //!
@@ -27,13 +28,19 @@ const NETHER_MOBS: &[&str] = &[
     "minecraft:skeleton",
 ];
 
-/// ネザー要塞の湧き（名前・重み・群れ）
-const FORTRESS: &[(&str, u32, (i32, i32))] = &[
-    ("minecraft:blaze", 10, (2, 3)),
-    ("minecraft:zombie_pigman", 5, (4, 4)),
-    ("minecraft:wither_skeleton", 8, (1, 2)),
-    ("minecraft:skeleton", 2, (2, 4)),
-    ("minecraft:magma_cube", 3, (2, 4)),
+/// ネザー要塞の湧き（名前・重み・群れ・足元がネザーレンガのときだけ）。12/19 BDS 1.26.70.3 で資源1 の古い要塞を 10 分ずつ数えた:
+/// - ウィザースケルトントラップ（湧き場所の床が石のハーフブロック）: 群れ ブレイズ 47・スケルトン 49・ウィザースケルトン 39（2〜3 体）、
+///   ゾンビピグリン・マグマキューブは 0（ソウルサンドの谷と真紅の森）。
+/// - 手つかずの要塞（床が全部ネザーレンガ・真紅の森）: 群れ ブレイズ 93・ウィザースケルトン 74・ゾンビピグリン 72（1 体）・スケルトン 70・マグマキューブ 13。
+/// minecraft.wiki Nether_Fortress の統合版の表（ブレイズ 10・ウィザースケルトン 8・ゾンビピグリン 5・マグマキューブ 3・スケルトン 2）とは
+/// スケルトンとゾンビピグリンが合わないので、数えた値に合わせた。ゾンビピグリンとマグマキューブがトラップで 0 なのは、
+/// 足元がネザーレンガのときだけ湧くとした（推測。2 つの数え方の違いは床だけ）。マグマキューブは 2×2 の空きも見る（1 マスの穴に出ない）。
+const FORTRESS: &[(&str, u32, (i32, i32), bool)] = &[
+    ("minecraft:blaze", 10, (2, 3), false),
+    ("minecraft:skeleton", 10, (2, 3), false),
+    ("minecraft:wither_skeleton", 8, (2, 3), false),
+    ("minecraft:zombie_pigman", 8, (1, 1), true),
+    ("minecraft:magma_cube", 3, (2, 3), true),
 ];
 
 /// ネザーのバイオーム（BDS の名前）とタグ
@@ -85,6 +92,7 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
     }
     let t = tables();
     for p in players {
+        fortress_spawn(m, shared, p, all, rng, difficulty, tick_dist);
         let (pcx, pcz) = ((p.feet[0].floor() as i32) >> 4, (p.feet[2].floor() as i32) >> 4);
         // 9×9 チャンクの中の数（ネザーのモブだけ）
         let (mut monsters, mut animals) = (0, 0);
@@ -147,7 +155,7 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
             continue;
         }
         // 要塞の範囲（12/16）: 前は「足元がネザーレンガ」で、人が置いたレンガでも湧き、KDS に移る前の要塞のトラップ（足元が別のブロック）では湧かなかった。
-        // BDS と同じく、要塞の範囲の中の立てる所で湧く。範囲は 移る前のワールドの要塞（fortress-areas.txt）と、KDS の地形生成が作った要塞の部品の箱
+        // 12/19: 要塞のモブは fortress_spawn（湧き場所の列）で湧く。ここで要塞の湧きにするのは、湧き場所の表の無い移る前のチャンクだけ（前の範囲の判定）
         let fortress = floor == Floor::Solid && in_fortress(shared, x, y, z);
         let tall4 = (2..4).all(|dy| terrain.passable(shared, [x, y + dy, z]));
         // バイオーム: チャンクの Data3D（本当のバイオーム）、無ければ区画の割り当て
@@ -170,7 +178,7 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
         let mut cands: Vec<(usize, u32, (i32, i32))> = vec![];
         if fortress {
             if cap_ok("monster") && difficulty > 0 && light_at(shared) <= 11 {
-                for &(name, w, herd) in FORTRESS {
+                for &(name, w, herd, _) in FORTRESS {
                     if let Some(&idx) = t.by_id.get(name) {
                         cands.push((idx, w, herd));
                     }
@@ -357,6 +365,14 @@ mod tests {
         assert_eq!(biome_at(0, 0), biome_at(63, 63));
     }
     #[test]
+    fn spots_file() {
+        let o = parse_spots("S -20789 -28196 59 68\nS -20791 -28179 59 68\nD -1300 -1760\n# x\n");
+        assert_eq!(o.by_chunk.get(&(-1300, -1763)), Some(&vec![[-20789, -28196, 59, 68]]));
+        assert_eq!(o.by_chunk.get(&(-1300, -1762)), Some(&vec![[-20791, -28179, 59, 68]]));
+        assert!(o.surveyed.contains(&(-1300, -1760)) && o.surveyed.contains(&(-1300, -1763)));
+        assert_eq!(o.surveyed.len(), 3);
+    }
+    #[test]
     fn tags_match_any_and_negation() {
         let have = |t: &str| BIOMES[3].1.contains(&t);
         assert!(tags_ok(&[("any:soulsand_valley".into(), true)], &have));
@@ -460,13 +476,176 @@ fn load_old_fortress(shared: &Shared) -> Option<OldFortress> {
     Some(o)
 }
 
-/// 要塞の湧きの範囲か。移る前からあるチャンクは移る前の要塞の範囲、KDS が作ったチャンクは地形生成の要塞の部品
+/// 要塞の湧きの範囲か（前の判定。12/19 からは、湧き場所の表 fortress-spots.txt で数えていない、移る前からあるチャンクだけ）。
+/// KDS が作ったチャンクと表のあるチャンクは fortress_spawn が湧かせるので false
 fn in_fortress(shared: &Shared, x: i32, y: i32, z: i32) -> bool {
     let c = (x >> 4, z >> 4);
     if let Some(o) = OLD_FORTRESS.get_or_init(|| load_old_fortress(shared)) {
-        if o.old.contains(&c) {
+        if o.old.contains(&c) && !old_spots(shared).is_some_and(|s| s.surveyed.contains(&c)) {
             return o.areas.get(&c).is_some_and(|&(a, b)| y >= a && y <= b);
         }
     }
-    crate::worldgen::server::fortress_piece_at(x, y, z)
+    false
+}
+
+/// 移る前のワールドの要塞の湧き場所（<ワールド>/fortress-spots.txt。12/19）。BDS で古いワールドを動かし、
+/// 要塞のモブがブロックの北西の角（x・z が整数）に湧いた所を数えて作る（tools/fortress-spots.py）。
+/// 「S x z 下y 上y」= 湧き場所の列、「D cx cz」= 数えたチャンク（湧き場所が 0 のチャンクも書く）
+struct OldSpots {
+    by_chunk: HashMap<(i32, i32), Vec<[i32; 4]>>,
+    surveyed: std::collections::HashSet<(i32, i32)>,
+}
+
+static OLD_SPOTS: std::sync::OnceLock<Option<OldSpots>> = std::sync::OnceLock::new();
+
+fn old_spots(shared: &Shared) -> Option<&'static OldSpots> {
+    OLD_SPOTS
+        .get_or_init(|| {
+            let path = shared.players_dir.parent()?.join("fortress-spots.txt");
+            let text = std::fs::read_to_string(&path).ok()?;
+            let o = parse_spots(&text);
+            crate::console::log(crate::console::Level::Info, &format!("[karo] ネザー要塞: 移る前の湧き場所 {} 列・数えたチャンク {}（{}）", o.by_chunk.values().map(Vec::len).sum::<usize>(), o.surveyed.len(), path.display()));
+            Some(o)
+        })
+        .as_ref()
+}
+
+fn parse_spots(text: &str) -> OldSpots {
+    let mut o = OldSpots { by_chunk: HashMap::new(), surveyed: Default::default() };
+    for l in text.lines() {
+        let v: Vec<i32> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+        match (l.split_whitespace().next(), v.as_slice()) {
+            (Some("S"), &[x, z, a, b]) => {
+                o.by_chunk.entry((x >> 4, z >> 4)).or_default().push([x, z, a.min(b), a.max(b)]);
+                o.surveyed.insert((x >> 4, z >> 4));
+            }
+            (Some("D"), &[cx, cz]) => {
+                o.surveyed.insert((cx, cz));
+            }
+            _ => {}
+        }
+    }
+    o
+}
+
+/// そのチャンクの要塞の湧き場所。移る前のチャンクで表に無いものは None（前の範囲の判定 in_fortress に任せる）
+fn spots_in_chunk(shared: &Shared, c: (i32, i32)) -> Option<Vec<[i32; 4]>> {
+    if let Some(s) = old_spots(shared) {
+        if s.surveyed.contains(&c) {
+            return Some(s.by_chunk.get(&c).cloned().unwrap_or_default());
+        }
+    }
+    if OLD_FORTRESS.get_or_init(|| load_old_fortress(shared)).as_ref().is_some_and(|o| o.old.contains(&c)) {
+        return None;
+    }
+    Some(crate::worldgen::server::fortress_spots_in_chunk(c.0, c.1))
+}
+
+/// 統合版のネザー要塞の湧き（構造物の湧き。12/19）。
+/// - 統合版の湧きは、チャンクごとに 1 tick 11/2000 の割合で試し、湧き場所のあるチャンクでは構造物の湧きも試す
+///   （minecraft.wiki Mob_spawning の Bedrock: "There is a 11⁄2000 chance of the mob spawning algorithm attempting to run per chunk, per tick"・
+///   "Whenever a successful cluster spawn attempt occurs within a chunk that contains a hard-coded spawn spot ..."）。
+///   ここでは、プレイヤーのまわりのチャンクごとに（いちばん近い人の番で）、10 tick に 1 回、1−(1−11/4000)^10 の割合で 1 回試す
+///   （チャンクの湧きがうまくいく割合を、BDS で数えた約半分とした）。
+/// - 場所: チャンクの湧き場所の列から 1 つ。列の上から下へ、最初に湧ける所（足元が湧ける床・2 段の空き）。モブはブロックの北西の角に立つ
+///   （BDS で x・z が整数の位置に湧いた。minecraft.wiki Nether_Fortress "structure spawns occur in the northwest corner of blocks"）。
+/// - 距離: いちばん近い人から 24〜44 ブロック（シミュレーション距離 4。5 以上は 24〜128。Mob_spawning の Bedrock）。
+/// - 数: 湧き場所のチャンクのまわり 9×9 チャンクの敵が 17 未満（"The population control caps are effectively 1 higher for structure spawn attempts"）。
+/// - 明るさはブロックの光 11 以下（前の要塞の湧きと同じ）。平和では湧かない。群れは同じ場所に 2〜3 体（BDS で数えた）。
+fn fortress_spawn(m: &mut Mobs, shared: &Shared, p: &PlayerView, all: &[PlayerView], rng: &mut Rng, difficulty: i32, tick_dist: i32) {
+    if difficulty == 0 || m.list.len() >= 200 {
+        return;
+    }
+    let reach = if tick_dist <= 4 { 44.0f32 } else { 128.0 };
+    let r = ((reach as i32 + 15) >> 4).min(tick_dist);
+    let (pcx, pcz) = ((p.feet[0].floor() as i32) >> 4, (p.feet[2].floor() as i32) >> 4);
+    // 10 tick に 1 回呼ばれる: その間に 1 tick の割合が 1 回でも当たる割合。
+    // 1 tick の割合は 11/2000 の半分: 統合版は「チャンクの湧きがうまくいったとき」だけ構造物の湧きも試す。12/19 BDS 1.26.70.3 で、
+    // 湧き場所のある 4 チャンクで 620 秒に群れ 135（11/2000 なら 273 回試す → 約 49%）。11/2000 のままの KDS は 544 秒に 198 群れ（1.8 倍）だった
+    let chance = 1.0 - (1.0f32 - 11.0 / 4000.0).powi(10);
+    let d2 = |q: &PlayerView, c: [f32; 3]| (0..3).map(|i| (q.feet[i] - c[i]).powi(2)).sum::<f32>();
+    for cx in pcx - r..=pcx + r {
+        for cz in pcz - r..=pcz + r {
+            if rng.f32() >= chance {
+                continue;
+            }
+            // チャンクはいちばん近い人の番で試す（何人いても 1 チャンク 1 回）
+            let mid = [cx as f32 * 16.0 + 8.0, p.feet[1], cz as f32 * 16.0 + 8.0];
+            let mine = d2(p, mid);
+            if all.iter().any(|q| q.id != p.id && { let o = d2(q, mid); o < mine || (o == mine && q.id < p.id) }) {
+                continue;
+            }
+            let Some(spots) = spots_in_chunk(shared, (cx, cz)) else { continue };
+            if spots.is_empty() {
+                continue;
+            }
+            let [x, z, y0, y1] = spots[(rng.next() % spots.len() as u64) as usize];
+            let terrain = &mut m.terrain_x[0];
+            let mut found = None;
+            let mut y = y1.min(127);
+            while y >= y0.max(1) {
+                if terrain.passable(shared, [x, y, z]) && terrain.passable(shared, [x, y + 1, z]) {
+                    let below = [x, y - 1, z];
+                    if terrain.standable(shared, below) && super::spawn::floor_ok(terrain, shared, below) {
+                        found = Some(y);
+                        break;
+                    }
+                }
+                y -= 1;
+            }
+            let Some(y) = found else { continue };
+            let at = [x as f32, y as f32, z as f32];
+            let near = all.iter().map(|q| d2(q, at)).fold(f32::MAX, f32::min);
+            if near < 24.0 * 24.0 || near > reach * reach {
+                continue;
+            }
+            let monsters = m
+                .list
+                .values()
+                .filter(|mb| mb.dim == crate::game::dim::NETHER && mb.dead.is_none() && mb.def().category == "monster" && {
+                    let (mx, mz) = mb.chunk();
+                    (mx - cx).abs() <= 4 && (mz - cz).abs() <= 4
+                })
+                .count();
+            if monsters >= 17 {
+                continue;
+            }
+            let light = shared.world().map(|w| m.light[1].at(shared, w, [x, y, z]).1).unwrap_or(0);
+            if light > 11 {
+                continue;
+            }
+            let t = tables();
+            let terrain = &mut m.terrain_x[0];
+            let brick = matches!(shared.blocks.by_hash(terrain.block(shared, [x, y - 1, z])).map(|b| b.name.as_str()), Some("minecraft:nether_brick"));
+            let list: Vec<_> = FORTRESS.iter().filter(|f| brick || !f.3).collect();
+            let total: u32 = list.iter().map(|f| f.1).sum();
+            let mut pick = (rng.next() % total.max(1) as u64) as u32;
+            let &&(name, _, herd, _) = list.iter().find(|f| if pick < f.1 { true } else { pick -= f.1; false }).unwrap_or(&list[0]);
+            let Some(&def) = t.by_id.get(name) else { continue };
+            let d = &t.defs[def];
+            let tall = (d.height.ceil() as i32).clamp(1, 3);
+            // 北西の角に立つので、幅が 1 を超えるもの（マグマキューブ）は角のまわり 2×2 の列が空いていること
+            let cells: &[(i32, i32)] = if d.width > 1.0 { &[(0, 0), (-1, 0), (0, -1), (-1, -1)] } else { &[(0, 0)] };
+            if !cells.iter().all(|&(dx, dz)| path::walkable(terrain, shared, [x + dx, y, z + dz], tall, true)) {
+                continue;
+            }
+            let herd = rng.range(herd.0, herd.1);
+            let mut n = 0;
+            for _ in 0..herd {
+                if crate::script::kevents_dmg::spawn_before(def, at, crate::game::dim::current(), "Natural") {
+                    continue;
+                }
+                let rid = m.spawn(shared, def, at, rng.f32() * 360.0, false);
+                if let Some(mb) = m.list.get_mut(&rid) {
+                    mb.cave = true;
+                    mb.on_ground = true;
+                }
+                n += 1;
+            }
+            m.spawn_why[5] += 1;
+            if dbg() && n > 0 {
+                eprintln!("モブ: ネザー要塞の湧き場所 {:?} に {} を {n} 体", [x, y, z], d.id);
+            }
+        }
+    }
 }

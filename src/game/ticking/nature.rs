@@ -153,12 +153,31 @@ pub fn leaves_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
 
 // ---- 氷・雪 ----
 
-/// 氷: 隣のブロックの光が 11 より明るいと溶けて水源に（dragonfly の Ice.RandomTick）
+/// 氷: 上下左右前後どれかのマスのブロックの光が 11 より明るいと溶ける（空の光は数えない＝日光では溶けない）。
+/// 溶けると真下が何であっても水源になる。ネザーでは水にならず消えるだけ（minecraft.wiki Ice「Creating water」2026-12-20）。
+/// 前は氷のマス自身の光が 12 より上（たいまつが隣にあるときだけ）にしていて、たいまつから 2 マスの氷が溶けなかった。
 pub fn ice_random(tk: &mut Tk, p: [i32; 3]) {
-    if light::block(tk, p) > 12 {
-        let w = tk.k.liquid_rid(Liq::Water, 8, false, true);
-        tk.set(p, w);
+    // light::block は光るブロックからの距離で減らす近似なので、隣のマスの光は氷のマスの光 +1 まで。先にそれで切る
+    if light::block(tk, p) < 11 || !ice_melts(tk, p) {
+        return;
     }
+    let to = if crate::game::dim::current() == 1 { tk.air() } else { tk.k.liquid_rid(Liq::Water, 8, false, true) };
+    tk.set(p, to);
+}
+
+/// 隣のどれかのマス（光を通さないブロックの中は 0）のブロックの光が 11 より上か
+fn ice_melts(tk: &mut Tk, p: [i32; 3]) -> bool {
+    for f in FACES {
+        let q = add(p, f);
+        let r = tk.get(q);
+        if r == UNLOADED || (r != tk.air() && tk.info(r).diffuse >= 15) {
+            continue;
+        }
+        if light::block(tk, q) > 11 {
+            return true;
+        }
+    }
+    false
 }
 
 /// つらら（根元でないもの）: ネザー・ブロックの光が 4 より明るい・1〜2 つ下がマグマブロック、でとける。

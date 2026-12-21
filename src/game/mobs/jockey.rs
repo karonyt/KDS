@@ -94,7 +94,8 @@ pub fn tick(m: &mut Mobs, players: &[PlayerView]) {
             if vm.ai.target.is_some() || vm.rider.is_some() || vm.dead.is_some() || hd2(vm.pos, to) < 1.0 {
                 continue;
             }
-            let goal_b = [to[0].floor() as i32, (to[1] + 0.01).floor() as i32, to[2].floor() as i32];
+            // ai::go_to と同じ道の点（体の幅のマスの四角の角）
+            let goal_b = super::path::node_of(to, super::path::wide_of(super::body_box(vm.def()).0));
             if vm.ai.path_goal != Some(goal_b) && vm.age >= vm.ai.path_at + 10 {
                 // 前の行き先（歩き回り・動く前の相手）への道を捨てる → ai::steer が探し直す
                 vm.ai.path.clear();

@@ -39,6 +39,8 @@ pub struct ArrowEx {
     /// クリエイティブで撃った・投げた（クリエイティブの人が触れると消える。物は渡さない。サバイバルの人は拾えない）
     pub creative: bool,
     pub trident: Option<Trident>,
+    /// モブ（ドラウンド）が投げたトライデント: 拾えず、時間（1200 tick）で消える
+    pub mob_thrown: bool,
     /// 忠誠で戻っている途中
     pub returning: bool,
     /// 火の玉（1 = ガストの大きい火の玉: 当たると爆発 1・2 = ブレイズの小さい火の玉: 5 と火・3 = ドラゴンの火の玉: 当たった所にドラゴンの息の雲・
@@ -146,6 +148,16 @@ pub(crate) fn trident_margin(a: &Arrow) -> f32 {
         Some(t) if t >= 6 => 0.3,
         Some(t) => 0.3 * (t - 2) as f32 / 4.0,
     }
+}
+
+/// 飛び道具が当たるモブの箱（ワールドの座標 [x0, y0, z0, x1, y1, z1]）。ふつうは足元から幅 × 高さ（metadata の大きさ）。
+/// シュルカーだけは、くっついたマスと開いた分（shulker::proj_box。BDS 1.26.70.3 は 0.6 × 1.8 ではなくこの箱で当てる）
+pub(crate) fn mob_box(mb: &super::Mob) -> [f32; 6] {
+    if mb.def().id == super::shulker::ID {
+        return super::shulker::proj_box(mb);
+    }
+    let d = mb.def();
+    [mb.pos[0] - d.width / 2.0, mb.pos[1], mb.pos[2] - d.width / 2.0, mb.pos[0] + d.width / 2.0, mb.pos[1] + d.height, mb.pos[2] + d.width / 2.0]
 }
 
 pub(crate) fn body_box(a: &Arrow) -> (f32, f32) {
@@ -441,7 +453,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
         // サバイバルで投げたトライデントは時間では消えない（Java の ThrownTrident: 拾える物は tickDespawn しない。
         // 統合版も地面に刺さったまま残る）。12/13 Earth「投げたトライデントが 1 分で消える」。奈落へ落ちたものは下の y で消える
         // /kill は age を 2_000_000 にする（proj_remove）。時間では消えないトライデントも、これだけは消す（12/16 運営「thrown_trident が kill で消えない」）
-        let forever = a.ex.trident.is_some() && !a.ex.creative;
+        let forever = a.ex.trident.is_some() && !a.ex.creative && !a.ex.mob_thrown;
         if a.pos[1] < -128.0 || a.age >= 2_000_000 || (!forever && (a.age > 1200 || (a.stuck && a.age > if keep_stuck { 1200 } else { 100 }))) {
             gone.push(a.rid);
             continue;
@@ -527,16 +539,15 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             let m = trident_margin(a);
             let (phw, ph) = (m, m);
             let hit = list.iter().find(|(r, mb)| {
-                let d = mb.def();
                 mb.dead.is_none()
                     && mb.dim == a.dim
                     && **r != a.owner
                     && mb.hang.is_none()
                     && mb.stand.is_none()
-                    && (a.pos[0] - mb.pos[0]).abs() < d.width / 2.0 + phw
-                    && (a.pos[2] - mb.pos[2]).abs() < d.width / 2.0 + phw
-                    && a.pos[1] + ph > mb.pos[1]
-                    && a.pos[1] - ph < mb.pos[1] + d.height
+                    && {
+                        let b = mob_box(mb);
+                        a.pos[0] > b[0] - phw && a.pos[0] < b[3] + phw && a.pos[2] > b[2] - phw && a.pos[2] < b[5] + phw && a.pos[1] + ph > b[1] && a.pos[1] - ph < b[4]
+                    }
             });
             if a.age % 20 == 0 {
                 let near = list.iter().filter(|(_, mb)| mb.dim == a.dim && mb.dead.is_none()).map(|(r, mb)| (*r, mb.def().id.clone(), mb.pos, ((mb.pos[0] - a.pos[0]).powi(2) + (mb.pos[2] - a.pos[2]).powi(2)).sqrt())).filter(|x| x.3 < 3.0).min_by(|x, y| x.3.total_cmp(&y.3));
@@ -569,7 +580,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 continue;
             }
             // 刺さった物を拾う（サバイバルのプレイヤーが 1 ブロック以内）。忠誠つきでも、持ち主が居なければ誰でも拾える
-            if a.age > 10 && (a.ex.pickup.is_some() || (a.ex.trident.is_some() && !owner_here)) {
+            if a.age > 10 && !a.ex.mob_thrown && (a.ex.pickup.is_some() || (a.ex.trident.is_some() && !owner_here)) {
                 let taker = sessions.iter().find(|(_, s)| {
                     s.state == State::InGame && !s.dead && matches!(s.game_mode, 0 | 2) && (s.position[0] - a.pos[0]).abs() < 1.3 && (s.position[2] - a.pos[2]).abs() < 1.3 && a.pos[1] > s.position[1] - 2.7 && a.pos[1] < s.position[1] + 0.8
                 });
@@ -622,6 +633,16 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 if a.shooter.is_some_and(|(sh, _, _)| sh == id) && a.age < 5 {
                     continue;
                 }
+                // 人が撃った物は、当たってよくない人（pvp・ダンジョンのハンター PvP）をすり抜ける（12/20 #1547）
+                if let Some((sh, _, _)) = a.shooter.filter(|(sh, _, _)| *sh != id) {
+                    let ok = match sessions.get(&sh) {
+                        Some(o) => crate::game::combat::pvp_allowed(shared, o, s),
+                        None => crate::game::combat::pvp_allowed_unknown(shared),
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
                 let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
                 // プレイヤーの箱は幅 0.6・高さ 1.8。トライデントは箱 + 余白、ほかは前のまま（横 0.4・上下 0.1）
                 let (pw, py) = tri.map(|m| (0.3 + m, m)).unwrap_or((0.4, 0.1));
@@ -635,15 +656,24 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             if !spent && (a.shooter.is_some() || a.ex.dispensed || a.ex.fireball == 5 || a.ex.fireball == 4 || a.ex.fireball >= 6) {
                 let h = list.iter().find(|(r, mb)| {
                     let d = mb.def();
-                    mb.dead.is_none() && mb.dim == a.dim && !a.ex.pierced.contains(r) && **r != a.owner && (a.ex.fireball < 6 || (d.id != super::wither::ID && mb.hang.is_none() && mb.stand.is_none())) && (p[0] - mb.pos[0]).abs() < d.width / 2.0 + phw && (p[2] - mb.pos[2]).abs() < d.width / 2.0 + phw && p[1] + ph > mb.pos[1] && p[1] - if tri.is_some() { ph } else { 0.0 } < mb.pos[1] + d.height
+                    mb.dead.is_none() && mb.dim == a.dim && !a.ex.pierced.contains(r) && **r != a.owner && (a.ex.fireball < 6 || (d.id != super::wither::ID && mb.hang.is_none() && mb.stand.is_none())) && {
+                        let b = mob_box(mb);
+                        p[0] > b[0] - phw && p[0] < b[3] + phw && p[2] > b[2] - phw && p[2] < b[5] + phw && p[1] + ph > b[1] && p[1] - if tri.is_some() { ph } else { 0.0 } < b[4]
+                    }
                 });
                 if let Some((&r, mb)) = h {
-                    hit = Some(Hit2::Mob(r));
                     // 当たった所 = 道すじが相手の箱に入る点（BDS 1.26.70.3: 正面が 5.65 のラクダに bow.hit が 5.65 ちょうど）
-                    let d = mb.def();
-                    let bx = [mb.pos[0] - d.width / 2.0, mb.pos[1], mb.pos[2] - d.width / 2.0, mb.pos[0] + d.width / 2.0, mb.pos[1] + d.height, mb.pos[2] + d.width / 2.0];
-                    stop = super::thrown::entry(a.pos, a.vel, [0, 0, 0], bx, 1.0).unwrap_or(p);
-                    break 'walk;
+                    let bx = mob_box(mb);
+                    let e = super::thrown::entry(a.pos, a.vel, [0, 0, 0], bx, 1.0);
+                    // 道すじがモブより先にブロックに入るなら、ブロックに当たる（下のブロックの調べへ）。前はモブを先に見ていて、
+                    // 天井・壁に付いたシュルカーのそば（余白つきの箱）で当たると、当たった所が天井のブロックの中になり、
+                    // 跳ね返ったトライデントがブロックの中から刺さって天井に止まった（12/18 #1545 Earth: 拾えない・宙に浮いて見える）
+                    let km = e.map(|q| (0..3).map(|i| (q[i] - a.pos[i]).powi(2)).sum::<f32>().sqrt() / speed.max(1e-6)).unwrap_or(t);
+                    if !sweep.is_some_and(|(kb, _, _)| kb < km) {
+                        hit = Some(Hit2::Mob(r));
+                        stop = e.unwrap_or(p);
+                        break 'walk;
+                    }
                 }
             }
             let mut b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
@@ -1041,7 +1071,12 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 // トライデントは跳ね返って落ちる（忠誠なら戻る）。ブロックに触れるまで次の相手に当たらない
                 a.ex.spent = true;
                 a.pos = stop;
-                a.vel = [-a.vel[0] * 0.01, -0.1, -a.vel[2] * 0.01];
+                // 縦は今の速さ × −0.1（BDS 1.26.70.3 で測った 12/18 #1545: 上向き 2.37 で天井のシュルカーに当たると −0.237、
+                // 横向き 0.85 でアイアンゴーレムに当たると −0.085。Java の ThrownTrident.onHitEntity の multiply(-0.01, -0.1, -0.01) と同じ）。
+                // 前は −0.1 に決め打ちしていた。BDS は当たった tick のうちに空気の抵抗（0.99）と重さ（0.1）を 1 回かけ、次の tick に
+                // その速さで動く（天井のシュルカー: 当たった 153.379 → 153.093 → 152.710）。横は −0.01 倍のまま
+                // （BDS は当たった相手の箱から押し出されるように 0.1 ほど外へ流れ、0.3〜0.4 遠くに落ちる。その押し出しは未実装）
+                a.vel = [-a.vel[0] * 0.01 * 0.99, -a.vel[1] * 0.1 * 0.99 - 0.1, -a.vel[2] * 0.01 * 0.99];
                 if a.ex.trident.as_ref().is_some_and(|t| t.loyalty > 0) {
                     a.ex.returning = true;
                 }
@@ -1081,6 +1116,10 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             // 的ブロック: 矢・トライデントは 20 tick の信号（火の玉などは下で消える。8 tick）
             if crate::game::blocks::state::short(&shared.blocks, rid) == "target" {
                 crate::game::redstone::target_hit(a.dim, hit_at, stop, a.ex.fireball == 0);
+            }
+            // 大きなドリップリーフの葉は、飛び道具が当たるとすぐ傾く（ticking/dripleaf.rs）
+            if crate::game::blocks::state::short(&shared.blocks, rid) == "big_dripleaf" {
+                crate::game::ticking::dripleaf::projectile_hit(a.dim, hit_at);
             }
         }
         if hit_block && a.ex.fireball > 0 {

@@ -24,6 +24,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 const EYE: f32 = 1.62;
+/// 戻す先がこれより遠ければ、ひとつ前に受け入れた位置へ戻す（ブロック）
+const FAR_BACK: f32 = 6.0;
 const HALF_W: f32 = 0.3;
 
 #[derive(Default)]
@@ -65,6 +67,9 @@ pub struct MoveState {
     /// 外れの理由（ログ用。いちばん大きいもの）
     why: &'static str,
     why_val: f32,
+    /// 続きから入った（Session::resume）人が、サーバーの位置へ来たと分かるまで待つ（最後に MovePlayer を送り直した tick）。
+    /// 待っている間はクライアントの位置を受け入れない（チート対策の設定に関係なく）。12/19 #1601
+    resume_wait: Option<u64>,
 }
 
 /// サーバーがプレイヤーへ送った動き（SetActorMotion）。pk::set_actor_motion から呼ばれる
@@ -402,9 +407,44 @@ fn crossed_guard(shared: &Shared, dim: i32, from: [f32; 3], to: [f32; 3], guards
     None
 }
 
+/// 続きから入った人（入口の別の本体から移ってきた・二重ログインで前の接続を切って入れ直した・入れ替えで引き継いだ）は、
+/// クライアントがサーバーの位置（MovePlayer）へ来たと分かるまで、送られた位置を受け入れない（Session::resume が呼ぶ）。
+///
+/// 12/19 #1601 ダンジョン1: スマホで Earth に入った同じ人を、入口がすぐダンジョンへ渡した（Earth の StartGame から 1 秒もたたずに）。
+/// クライアントは移った先の MovePlayer をすぐには当てず、Earth の位置のまま入力を送ってきた。下の await_tp は「見るだけ」の設定
+/// （server-authoritative-movement=server-auth・strict でない＝本番の全台）だと 100 tick（5 秒）で待つのをやめてクライアントの位置を
+/// 受け入れるので、ダンジョンのワールドに Earth の高さの人ができ、アドオンの enforceFloorQuotas（高さだけで階を決める）が
+/// 「上の階にいる」と見て 1 階の上り階段の下へ移した（そこで倒された）。手元の再現（入口＋本体 2 つ・MovePlayer を 8 秒当てない
+/// クライアント）でも、入って 101 tick 目にスクリプトの location.y が前の本体の高さになり、高さで階を決める試験のパックが戻した。
+/// BDS 1.26.70.3 は移動のたびに入り直す（StartGame から）ので、入った直後のスクリプトの位置はいつも保存された位置。前のワールドの位置を
+/// 受け入れる道はない。続きからの人は、MovePlayer を 1 秒ごとに送り直し、来るまで待つ（あきらめない）
+pub fn await_resume(s: &mut Session) {
+    s.ac.mv.resume_wait = Some(s.tick);
+}
+
 /// 送られた位置を確かめ、受け入れる位置を返す（戻したときはサーバーの位置）。
 pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128, ctick: u64) -> [f32; 3] {
     let c = cfg();
+    // 続きから入った人がまだ前の位置にいる（上の await_resume）: サーバーの位置のまま。来たら、そこから数え直す
+    if let Some(sent) = s.ac.mv.resume_wait {
+        let tick = s.tick;
+        let target = s.position;
+        if s.dim_changing.is_none() && client.iter().all(|v| v.is_finite()) && super::dist3(client, target) <= 2.5 + c.acceptance {
+            let st = &mut s.ac.mv;
+            st.resume_wait = None;
+            st.await_tp = None;
+            st.reset_at(client, tick);
+            st.vh = 0.0;
+            st.last_ctick = ctick;
+            s.fall_rebase(client[1]);
+            return client;
+        }
+        if s.dim_changing.is_none() && tick.saturating_sub(sent) >= 20 {
+            s.ac.mv.resume_wait = Some(tick);
+            s.queue(crate::proto::packets::move_player_mode(s.runtime_id, target, s.pitch, s.yaw, s.yaw, 1, s.tick));
+        }
+        return target;
+    }
     if !(c.movement.on() || c.flight.on() || c.phase.on() || c.cancel_phase.on()) {
         return client;
     }
@@ -423,6 +463,14 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
     if exempt {
         let st = &mut s.ac.mv;
         st.await_tp = None;
+        st.reset_at(client, tick);
+        st.last_ctick = ctick;
+        return client;
+    }
+    // 足もとのチャンクがまだクライアントに届いていない（地形を作っている・読み出している途中）: クライアントは届くまで
+    // 宙で止まる・届いた地形の上へ押し戻されるので、落ちない・壁の中・速さを数えない（12/18 #1545 資源3: 新しい地形をよく作る）
+    if !moved_by_server && s.ac.mv.await_tp.is_none() && s.chunk_waiting((client[0].floor() as i32) >> 4, (client[2].floor() as i32) >> 4) {
+        let st = &mut s.ac.mv;
         st.reset_at(client, tick);
         st.last_ctick = ctick;
         return client;
@@ -702,6 +750,10 @@ fn round(p: [f32; 3]) -> [f32; 3] {
 fn correct(s: &mut Session, mode: Mode, to: [f32; 3], kind: &'static str, detail: std::fmt::Arguments) {
     flag(s, kind, detail);
     let tick = s.tick;
+    // 戻す先が遠い（最後に地面にいた所・ずれが小さかった最後の所が何秒も前の所のまま）ときは、ひとつ前に受け入れた位置へ戻す。
+    // BDS（server-auth-with-rewind）はサーバーで動かした今の位置へ直すだけで、何秒も前の所へは戻さない。
+    // 12/18 #1545 資源3: 山を下りている途中に山頂付近へ戻された（下りで地面のない tick が続くと、戻す先が山頂のまま残る）
+    let to = if super::dist3(to, s.position) > FAR_BACK && s.ac.mv.started { s.position } else { to };
     if mode.enforce() {
         crate::game::stall::corrected(&s.identity.display_name, kind);
         s.teleport(to);

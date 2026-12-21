@@ -987,7 +987,11 @@ impl Structures {
                 _ => continue,
             };
             let lo = &p["locate_offset"];
-            let locate = [0, 1, 2].map(|i| lo[i].as_i64().unwrap_or(0) as i32);
+            let mut locate = [0, 1, 2].map(|i| lo[i].as_i64().unwrap_or(0) as i32);
+            // 統合版の埋もれた宝の /locate・地図の印はチャンクの (8, 8)＝宝箱の位置（BDS 1.26.70.3 で 25 か所。Java は (9, 9)）
+            if k.trim_start_matches("minecraft:").starts_with("buried_treasure") {
+                locate = [8, locate[1], 8];
+            }
             sets.push(Set { key: k.clone(), placement, entries, locate });
         }
         // 地上だけ: ネザー・エンドは今は要塞などの組を持たない（バイオームの番号が別なので上の判定で落ちる）
@@ -1516,6 +1520,12 @@ fn java_round(v: f64) -> i64 {
 pub fn biome_at(dim: &Dimension, x: i32, y: i32, z: i32) -> u16 {
     let mut ctx = Ctx::new(&dim.graph, 1 << 28, 1 << 28, dim.min_y, dim.noise_height);
     biome_q(dim, &mut ctx, x >> 2, y >> 2, z >> 2)
+}
+
+/// 点ごとのバイオーム（同じ Ctx を使い回す。探検家の地図の下書き maps.rs 用）
+pub fn biomes_at(dim: &Dimension, y: i32, pts: &[(i32, i32)]) -> Vec<u16> {
+    let mut ctx = Ctx::new(&dim.graph, 1 << 28, 1 << 28, dim.min_y, dim.noise_height);
+    pts.iter().map(|&(x, z)| biome_q(dim, &mut ctx, x >> 2, y >> 2, z >> 2)).collect()
 }
 
 fn biome_q(dim: &Dimension, ctx: &mut Ctx, qx: i32, qy: i32, qz: i32) -> u16 {

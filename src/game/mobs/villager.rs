@@ -68,7 +68,6 @@ const BECOME: &[(&str, i32)] = &[
 /// 仕事場を探す広さ（Java の AcquirePoi は 48。BDS でも 20 ブロック先の堆肥箱を取った。前は 12 で届かなかった）
 const SEARCH_R: i32 = 48;
 const SEARCH_DY: i32 = 16;
-const RESTOCK_EVERY: u64 = 6000;
 
 /// 仕事場のブロックの名前（minecraft: あり・なし）→ 職業
 pub fn job_of_block(name: &str) -> Option<i32> {
@@ -193,8 +192,6 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
         return;
     }
     let slot = (now / 20) % 5;
-    let time = shared.time.load(std::sync::atomic::Ordering::Relaxed).rem_euclid(24000);
-    let work = (2000..=9000).contains(&time);
     let due: Vec<u64> = m
         .list
         .values()
@@ -237,21 +234,8 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
                 if super::dbg() {
                     eprintln!("村人: {rid} が仕事場 {site:?} を失った（{}）", if traded { "職業はそのまま" } else { "無職へ" });
                 }
-            } else if work {
-                // 補充
-                let age = x.age;
-                // KARO_RESTOCK_TICKS: 試験用に間隔を短くする
-                let every = std::env::var("KARO_RESTOCK_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(RESTOCK_EVERY);
-                if let Some(t) = x.trade.as_mut() {
-                    if age >= t.restocked + every && t.restock() {
-                        t.restocked = age;
-                        send_to(out, &x.viewers, &pk::actor_event(rid, 23, 0)); // VillagerHappy
-                        if super::dbg() {
-                            eprintln!("村人: {rid} が取引を補充した");
-                        }
-                    }
-                }
             }
+            // 取引の補充は vlife.rs（仕事の時間に仕事場に着いたら。BDS の behavior.work の on_arrival）
             continue;
         }
         // 仕事場を探す（無職はどれでも、職業のある村人は同じ職業の物）

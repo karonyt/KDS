@@ -45,10 +45,33 @@ pub fn get() -> Option<&'static Server> {
     SERVER.get()
 }
 
-/// 地図の行き先の構造物を探す（findNearestMapStructure。structure は minecraft:buried_treasure など。radius はチャンクの輪の数）
-pub fn locate_map(dim: i32, structure: &str, x: i32, z: i32, radius: i32, skip: &dyn Fn(i32, i32) -> bool) -> Option<([i32; 3], (i32, i32))> {
+/// 地図の行き先の構造物を探す（findNearestMapStructure。keys は minecraft:buried_treasure など。どれか 1 つでよい。radius はチャンクの輪の数）
+pub fn locate_map(dim: i32, keys: &[&str], x: i32, z: i32, radius: i32, skip: &dyn Fn(i32, i32) -> bool) -> Option<([i32; 3], (i32, i32))> {
     let Some(Server::Vanilla { shared, .. }) = get_dim(dim) else { return None };
-    shared.ow.structures.locate_map(&shared.ow.dim, structure, x, z, radius, skip)
+    let st = &shared.ow.structures;
+    let ids = st.struct_ids(keys);
+    if ids.is_empty() {
+        eprintln!("地図: 行き先の構造物 {keys:?} が地形生成の表に無い");
+        return None;
+    }
+    st.locate_any(&shared.ow.dim, &ids, x, z, radius, skip, None).map(|(p, c, _)| (p, c))
+}
+
+/// 探検家の地図の下書き（Java の MapItem.renderBiomePreviewMap）: 地図の画素ごとに、水の印のバイオーム
+/// （バイオームの印 #water_on_map_outlines = 海・川・沼・マングローブの沼）か。
+/// 画素 (列 c, 行 r) は (x0 + c*step, 0, z0 + r*step) のバイオーム（Java と同じく y = 0）。並びは r*128 + c。
+pub fn map_water(dim: i32, x0: i32, z0: i32, step: i32) -> Option<Vec<bool>> {
+    let Some(Server::Vanilla { shared, .. }) = get_dim(dim) else { return None };
+    let d = &shared.ow.dim;
+    let pts: Vec<(i32, i32)> = (0..128).flat_map(|r| (0..128).map(move |c| (x0 + c * step, z0 + r * step))).collect();
+    let ids = super::structure::biomes_at(d, 0, &pts);
+    Some(ids.iter().map(|&b| d.biomes.names.get(b as usize).is_some_and(|n| water_on_map(n))).collect())
+}
+
+/// バイオームの印 #water_on_map_outlines（Java: #is_ocean・#is_river・swamp・mangrove_swamp）
+pub fn water_on_map(name: &str) -> bool {
+    let n = name.trim_start_matches("minecraft:");
+    n.contains("ocean") || n.contains("river") || n == "swamp" || n == "mangrove_swamp"
 }
 
 /// /locate structure: keys のどれかの構造物のうち、(x, z) にいちばん近いもの。
@@ -116,14 +139,61 @@ pub fn structures_at(dim: i32, x: i32, y: i32, z: i32) -> Vec<String> {
         .collect()
 }
 
-/// その場所が、この地形生成が作ったネザー要塞の部品の箱の中か（Java の getStructureWithPieceAt(NETHER_FORTRESS)。要塞の湧きに使う）
-pub fn fortress_piece_at(x: i32, y: i32, z: i32) -> bool {
-    let Some(Server::Vanilla { shared, .. }) = get_dim(1) else { return false };
+/// このチャンクにある、地形生成が作ったネザー要塞の湧き場所（x, z, 下の y, 上の y）。
+/// 統合版の要塞の湧き（構造物の湧き）は、要塞の部品の箱をチャンクで切った箱ごとに 1 列: x・z は切った箱の真ん中
+/// （(小 + 大) / 2 を 0 の方へ切り捨て）、高さは箱の下から上。12/19 BDS 1.26.70.3 で、資源1 の古い要塞の 6 か所の湧き場所が
+/// 19 マスの橋の箱をチャンクで切った真ん中と合った（推測の形。BDS の要塞の部品そのものは読めないので、6 か所で確かめただけ）。
+/// 出典: minecraft.wiki Mob_spawning（Bedrock: "Structure spawn attempts occur at specific relative X and Z coordinates"）・
+/// Nether_Fortress（Bedrock: 湧く所は 4〜11 マスおきの列・"structure spawns occur in the northwest corner of blocks"）
+pub fn fortress_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
+    let Some(Server::Vanilla { shared, .. }) = get_dim(1) else { return vec![] };
     let st = &shared.ow.structures;
-    st.starts_in_chunk(&shared.ow.dim, x.div_euclid(16), z.div_euclid(16))
-        .iter()
-        .filter(|s| s.bb.inside(x, y, z) && st.key_of(s).ends_with("fortress"))
-        .any(|s| s.pieces.iter().any(|p| p.core().bb.inside(x, y, z)))
+    let (bx0, bz0, bx1, bz1) = (cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15);
+    let mut out = vec![];
+    for s in st.starts_in_chunk(&shared.ow.dim, cx, cz) {
+        if !st.key_of(&s).ends_with("fortress") {
+            continue;
+        }
+        for p in &s.pieces {
+            let b = p.core().bb;
+            let (x0, x1, z0, z1) = (b.x0.max(bx0), b.x1.min(bx1), b.z0.max(bz0), b.z1.min(bz1));
+            if x0 > x1 || z0 > z1 {
+                continue;
+            }
+            let spot = [(x0 + x1) / 2, (z0 + z1) / 2, b.y0, b.y1];
+            if !out.contains(&spot) {
+                out.push(spot);
+            }
+        }
+    }
+    out
+}
+
+/// このチャンクにある、地形生成が作った前哨基地の湧き場所（x, z, 下の y, 上の y。12/20）。
+/// 統合版は前哨基地の部品の箱をチャンクで切った箱ごとに 1 列（移る前の BDS ワールドの tag 0x77 の部品の箱で確かめた形。
+/// 塔の箱を 4 つに切った真ん中が wiki Pillager_Outpost の「8 ブロック東・南・南東の 4 列」と合う）。高さは箱の下から 18 ブロック上まで
+pub fn outpost_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
+    let Some(Server::Vanilla { shared, .. }) = get_dim(0) else { return vec![] };
+    let st = &shared.ow.structures;
+    let (bx0, bz0, bx1, bz1) = (cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15);
+    let mut out = vec![];
+    for s in st.starts_in_chunk(&shared.ow.dim, cx, cz) {
+        if !st.key_of(&s).ends_with("pillager_outpost") {
+            continue;
+        }
+        for p in &s.pieces {
+            let b = p.core().bb;
+            let (x0, x1, z0, z1) = (b.x0.max(bx0), b.x1.min(bx1), b.z0.max(bz0), b.z1.min(bz1));
+            if x0 > x1 || z0 > z1 {
+                continue;
+            }
+            let spot = [(x0 + x1) / 2, (z0 + z1) / 2, b.y0, b.y1.max(b.y0 + 18)];
+            if !out.contains(&spot) {
+                out.push(spot);
+            }
+        }
+    }
+    out
 }
 
 /// 次元ごと（0 地上・1 ネザー・2 エンド）
@@ -421,7 +491,13 @@ pub fn to_parts(s: &Server, g: &Generated) -> (Subs, Vec<u8>) {
         }
     }
     if let Some(f) = feats {
-        f.apply(g, &mut subs, &|x, z, yi| cbio(x, z, biome_ids[g.biomes[(x * 16 + z) * h + yi.min(h - 1)] as usize]));
+        // 独自バイオームの地表（top・mid に塗った所）は、生成ルールの鉱石も目印も触らない（painted）。
+        // BDS 1.26.70.3（MakeCountry・種 1）で独自の地表の柱 8614 本を数えた（karo-worldgen surfcheck）: 地表の鉱石 0・1〜2 段下 12・36、
+        // 目印（mc:borax_crystal_block など）は全体で 1 個。前の KDS は同じ種の 14352 本で 1〜2 段下 70・116、目印 29 個。
+        // 直したあとは 4・32（どれもバニラの鉱石）・目印 0。作物も BDS は独自の地表の上に 0（/place feature なら目印は置ける）。
+        // 前は塗ったあとに鉱石を当てていたので、may_replace にある mineral_moss などが鉱石になって地表に出ていた（12/18 #1547 資源4）
+        let painted = |x: usize, z: usize, yi: usize| over.get(x * 16 + z).is_some_and(|o| o.iter().any(|(yy, _)| *yy == yi));
+        f.apply(g, &mut subs, &|x, z, yi| cbio(x, z, biome_ids[g.biomes[(x * 16 + z) * h + yi.min(h - 1)] as usize]), &painted);
     }
     // Data3D: 高さ 256 個（i16）+ サブチャンクごとのバイオーム
     let mut d = Vec::with_capacity(512 + n_subs * 600);

@@ -57,6 +57,13 @@ impl Engine {
         if !crate::world::terrain_gen::y_in(q[1]) || q == piston {
             return Mov::No;
         }
+        // ほかのピストンがこの tick に動かすと決めた（段 0 の）ブロック・行き先・頭の所は、次の tick に moving_block になる。
+        // 押すものにも、押し込む先にも使わない（前は 2 つのピストンが同じブロックを同じ tick に押すと、両方の行き先に
+        // 同じブロックができて増えた・同じ所へ押し込むと片方が消えた。BDS 1.26.70.3 では片方だけが動き、もう片方は伸びない。
+        // #1521 Earth のクレーンゲームで棚が増えた・彩釉テラコッタが 1 つ減った）
+        if self.claimed(q, piston) {
+            return Mov::No;
+        }
         let r = w.get(q);
         if r == t.air {
             return Mov::Air;
@@ -86,6 +93,17 @@ impl Engine {
             _ => {}
         }
         Mov::Yes(f)
+    }
+
+    /// q を、ほかのピストン（me 以外）の段 0 の動きが使うか（動かすブロック・その行き先・伸びる頭の所・壊すブロック）
+    fn claimed(&self, q: P, me: P) -> bool {
+        self.moves.iter().any(|(&pp, m)| {
+            if pp == me || m.step != 0 {
+                return false;
+            }
+            let d = if m.extend { m.face } else { opp(m.face) };
+            (m.extend && side(pp, m.face) == q) || m.blocks.iter().any(|&(b, _)| b == q || side(b, d) == q) || m.breaks.iter().any(|&(b, _)| b == q)
+        })
     }
 
     /// 動かすブロックの組み立て（Java の PistonStructureResolver と同じ考え方）
@@ -276,6 +294,18 @@ impl Engine {
         let head = side(p, m.face);
         match m.step {
             1 => {
+                // 決めた tick のあとに、元の所のブロックが壊された・別のブロックに置き換えられたもの（人が壊した・コマンドなど）は動かさない。
+                // 前は決めたときのブロックを行き先に作り直したので、動き出す直前に壊すと、拾った物と行き先の物の 2 つに増えた
+                // （#1521 で、押し出される棚を壊すと同じ所にまた出てきた）。
+                // 同じブロックで状態だけ変わったもの（クロックで光った・消えたオブザーバーなど）は、これまでどおり決めたときの形で動かす
+                let mut kept = Vec::with_capacity(m.blocks.len());
+                for &(q, r) in &m.blocks {
+                    let c = w.get(q);
+                    if c == r || state::short(w.blocks(), c) == state::short(w.blocks(), r) {
+                        kept.push((q, r));
+                    }
+                }
+                m.blocks = kept;
                 for &(q, r) in &m.breaks {
                     if w.get(q) == r {
                         // 壊れるもの（看板・頭・飾り壺など）のブロックエンティティは Drop で後始末（中身・模様をドロップへ）

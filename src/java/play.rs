@@ -813,7 +813,7 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
             2 => s.body.sprinting = false,
             0 => s.body.sleeping = None,
             // 乗っている間の持ち物キー（OPEN_INVENTORY）: 馬・ロバ・ラバ・ラマ・チェスト付きボートの持ち物を開く（ride.rs）
-            5 if s.body.riding.is_some() && !s.dead => s.events.push(Event::MountInv),
+            5 if s.body.riding.is_some() && !s.dead => s.events.push(Event::MountInv(false)),
             // エリトラで飛び始めた（input.rs）
             6 => super::input::fall_flying(&mut jp.inp, s, shared),
             _ => {}

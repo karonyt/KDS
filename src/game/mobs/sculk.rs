@@ -167,7 +167,7 @@ pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions:
             }
         }
         for (d, below, id) in stepped_on {
-            shriek(sc, shared, sessions, out, d, below, Some(id), now);
+            shriek(sc, shared, sessions, out, d, below, Some(id), now, difficulty);
         }
         if now % 200 == 0 {
             sc.steps.retain(|id, _| sessions.contains_key(id));
@@ -204,7 +204,7 @@ pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions:
             // 8 以内のシュリーカーが叫ぶ（人のしたことだけ）
             if v.by.is_some() {
                 for (q, _) in sp.near(v.dim, center(p), 8.0, &[Kind::Shrieker]) {
-                    shriek(sc, shared, sessions, out, v.dim, q, v.by, now);
+                    shriek(sc, shared, sessions, out, v.dim, q, v.by, now, difficulty);
                 }
             }
         }
@@ -367,7 +367,7 @@ pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions:
 
 /// シュリーカーが叫ぶ（人ごとの警告の段を上げる・暗闇）
 #[allow(clippy::too_many_arguments)]
-fn shriek(sc: &mut Sculk, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, dim: i32, p: P, by: Option<ConnId>, now: u64) {
+fn shriek(sc: &mut Sculk, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, dim: i32, p: P, by: Option<ConnId>, now: u64, difficulty: i32) {
     if sc.shrieking.contains_key(&(dim, p)) {
         return;
     }
@@ -394,7 +394,9 @@ fn shriek(sc: &mut Sculk, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
     let c = center(p);
     out.broadcast(sessions, &mob_sound("block.sculk_shrieker.shriek", c, ""), None);
     sc.shrieking.insert((dim, p), (now + 90, Some(name.clone())));
-    if can_summon {
+    // ピースフルでは暗闇を付けない（Java の SculkShriekerBlockEntity.canRespond は can_summon かつ難易度がピースフルでないこと。
+    // 統合版も MCPE-162033「ピースフルではシュリーカーの暗闇が出ない」。12/18 #1545 資源3（ピースフル）で暗闇が付いていた）
+    if can_summon && difficulty > 0 {
         for s in sessions.values_mut() {
             if s.state == State::InGame && s.dim == dim && !s.dead && (0..3).map(|i| (s.position[i] - c[i]).powi(2)).sum::<f32>() < 40.0 * 40.0 {
                 s.add_effect(fx::DARKNESS, 0, 260, true);

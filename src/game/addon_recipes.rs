@@ -112,9 +112,16 @@ fn ingredient(v: &J) -> Option<In> {
     }
     match v["data"].as_i64() {
         Some(d) => Some(In::Name(format!("{n}:{d}"), d as i32, count)),
+        // 種類ごとに分かれる前の名前（minecraft:planks）を data なしで書いた材料は、同じ名前のタグとして読む（今の板材はどれも minecraft:planks のタグを持つ）。
+        // 前は名前のまま送り、クライアントは手持ちの板材で作らせたが、サーバーの照合（inventory.rs）が oak_planks などと名前が違うと弾き、
+        // 作った物が材料に戻っていた（12/17 #1565 Earth の MakeCountry の米びつ mc:rice_bin・材料 "minecraft:planks"）
+        None if LEGACY_AS_TAG.contains(&n.as_str()) => Some(In::Tag(n, count)),
         None => Some(In::Name(n, 32767, count)),
     }
 }
+
+/// data なしで書かれたら、タグとして読む古い名前
+const LEGACY_AS_TAG: &[&str] = &["minecraft:planks"];
 
 fn unlock(v: &J) -> (i32, Option<Vec<In>>) {
     match v {
@@ -473,6 +480,17 @@ fn desc_of(i: &In) -> (Descriptor, u32) {
 #[cfg(test)]
 mod brew_tests {
     use super::*;
+
+    #[test]
+    fn legacy_planks_is_tag() {
+        // 12/17 #1565 米びつ: data なしの minecraft:planks はタグ、data 付きは名前のまま
+        let j: J = serde_json::from_str(r#"{"item":"minecraft:planks"}"#).unwrap();
+        assert!(matches!(ingredient(&j), Some(In::Tag(t, 1)) if t == "minecraft:planks"));
+        let j: J = serde_json::from_str(r#"{"item":"minecraft:planks","data":2}"#).unwrap();
+        assert!(matches!(ingredient(&j), Some(In::Name(n, 2, 1)) if n == "minecraft:planks:2"));
+        let j: J = serde_json::from_str(r#"{"item":"minecraft:oak_planks"}"#).unwrap();
+        assert!(matches!(ingredient(&j), Some(In::Name(n, 32767, 1)) if n == "minecraft:oak_planks"));
+    }
 
     #[test]
     fn potion_types() {

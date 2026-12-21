@@ -324,13 +324,18 @@ pub const NO_OWNER: ConnId = u64::MAX;
 
 /// ディスペンサーが撃つ（雪玉・卵・ポーション・経験値の瓶・ウィンドチャージ）
 pub fn dispense(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, kind: Kind, from: [f32; 3], vel: [f32; 3], out: &mut Outbox) {
+    dispense_by(ents, sessions, shared, kind, from, vel, u64::MAX, out);
+}
+
+/// モブが投げる（スノーゴーレムの雪玉）。owner_rid に投げたモブ（当たったモブの仕返しの相手。zhunt::revenge）
+pub fn dispense_by(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &Shared, kind: Kind, from: [f32; 3], vel: [f32; 3], owner_rid: u64, out: &mut Outbox) {
     let rid = shared.next_entity_id();
     let viewers: HashSet<ConnId> = sessions
         .iter()
         .filter(|(_, o)| o.state == State::InGame && o.wants_chunk((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4))
         .map(|(&i, _)| i)
         .collect();
-    let t = Thrown::new(rid, kind, from, vel, NO_OWNER, u64::MAX, viewers, crate::game::dim::current());
+    let t = Thrown::new(rid, kind, from, vel, NO_OWNER, owner_rid, viewers, crate::game::dim::current());
     send_to(out, &t.viewers, &add_packet(&t));
     ents.mobs.thrown.insert(rid, t);
 }
@@ -632,6 +637,16 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                     if s.state != State::InGame || s.dead || s.game_mode == 6 || (id == t.owner && t.age < 5) || s.dim != t.dim {
                         continue;
                     }
+                    // 人が投げた物は、当たってよくない人をすり抜ける（12/20 #1547。arrows.rs と同じ）
+                    if t.owner != ConnId::MAX && id != t.owner {
+                        let ok = match sessions.get(&t.owner) {
+                            Some(o) => crate::game::combat::pvp_allowed(shared, o, s),
+                            None => crate::game::combat::pvp_allowed_unknown(shared),
+                        };
+                        if !ok {
+                            continue;
+                        }
+                    }
                     let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
                     if (p[0] - f[0]).abs() < 0.4 && (p[2] - f[2]).abs() < 0.4 && p[1] > f[1] - 0.1 && p[1] < f[1] + 1.9 {
                         hit = Some((p, HitWhat::Player(id)));
@@ -672,6 +687,10 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                         // 的ブロック: 8 tick の信号
                         if crate::game::blocks::state::short(&shared.blocks, rid) == "target" {
                             crate::game::redstone::target_hit(t.dim, b, q, false);
+                        }
+                        // 大きなドリップリーフの葉は、飛び道具が当たるとすぐ傾く（ticking/dripleaf.rs）
+                        if crate::game::blocks::state::short(&shared.blocks, rid) == "big_dripleaf" {
+                            crate::game::ticking::dripleaf::projectile_hit(t.dim, b);
                         }
                         hit = Some((q, HitWhat::Block(face_of(q, b, *bx), b)));
                         break 'walk;
@@ -843,6 +862,9 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                         let touched = if dmg > 0.0 { mb.hurt(dmg, &h, out) > 0.0 } else { mb.flinch(&h, out) };
                         if touched && t.owner != NO_OWNER {
                             mb.anger(Some(t.owner), rng, out);
+                        } else if touched && t.owner_rid != u64::MAX {
+                            // モブが投げた雪玉（スノーゴーレム）: ゾンビピグリンは投げたモブに仕返しする（zhunt::revenge）
+                            super::zhunt::revenge(mb, t.owner_rid, out);
                         }
                     }
                 }

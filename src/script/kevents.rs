@@ -133,6 +133,10 @@ kev! {
     MAP_COPY_B => "KaroBeforeEvents.mapCopy",
     MAP_COPY => "KaroAfterEvents.mapCopy",
     // ==== F ここまで ====
+
+    // ---- 壊したブロックのドロップ（kevents_drops.rs。game/players.rs の Event::Break から）----
+    DROPS_B => "KaroBeforeEvents.blockDrops",
+    DROPS => "KaroAfterEvents.blockDrops",
 }
 
 const WORDS: usize = 4;

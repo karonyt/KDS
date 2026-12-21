@@ -20,6 +20,9 @@ pub mod kevents_work;
 pub mod kevents_blocks;
 // ==== F: 地図（jfx） ここから ====
 pub mod kevents_maps;
+pub mod kevents_drops;
+/// karo.display（その人にだけ見せる表示。js/api/99-karo-display.js）
+pub mod kdisplay;
 // ==== F ここまで ====
 pub mod net;
 pub(crate) mod share;
@@ -91,7 +94,9 @@ const JS_PARTS: &[(&str, &str)] = &[
     ("99-clock-tick.js", include_str!("js/api/99-clock-tick.js")),
     ("99-world1-ev.js", include_str!("js/api/99-world1-ev.js")),
     ("99-sapi-ev.js", include_str!("js/api/99-sapi-ev.js")),
+    ("99-karo-display.js", include_str!("js/api/99-karo-display.js")),
     ("99-karo.js", include_str!("js/api/99-karo.js")),
+    ("99-karo-view.js", include_str!("js/api/99-karo-view.js")),
     ("99-prof.js", include_str!("js/api/99-prof.js")),
     ("99-early.js", include_str!("js/api/99-early.js")),
 ];
@@ -490,7 +495,12 @@ fn script_err(what: &str, msg: &str) {
     }
 }
 
-fn report_err(ctx: &Ctx, what: &str, e: rquickjs::Error) {
+/// いま JS が動いている（入れ子）か
+pub(crate) fn engine_busy() -> bool {
+    ENGINE.with(|e| e.try_borrow_mut().is_err())
+}
+
+pub(crate) fn report_err(ctx: &Ctx, what: &str, e: rquickjs::Error) {
     if let rquickjs::Error::Exception = e {
         let v = ctx.catch();
         let msg = if let Some(ex) = v.as_exception() {
@@ -791,6 +801,8 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     with_w(host::entity_more::flush_props);
     // ゲームルール・天気の変化（受け持ち 1。before を呼ぶので ENGINE を借りる前）
     with_w(host::world1::tick);
+    // karo.display のボスバー（仮のエンティティを人について行かせる・出し直す）
+    with_w(kdisplay::tick);
     ENGINE.with(|e| {
         let Ok(mut g) = e.try_borrow_mut() else { return };
         let Some(eng) = g.as_mut() else { return };
@@ -1016,6 +1028,17 @@ fn player_id(s: &Session) -> String {
     .unwrap_or_default()
 }
 
+/// 入れ替えで引き継いだ人を、playerJoin・playerSpawn を待たせている間もスクリプトから見えるようにする（world.getPlayers・
+/// 出来事の player・entityHurt など）。12/18 21:55 ダンジョン3 #1577: 入れ替えの直後 25 秒（players.rs の LATE_JOIN_SECS）は
+/// id が無く、出来事の player が undefined になってアドオンの entityHurt（ハンター HP へ移す）が失敗し、素のハートが削れて死んだ。
+/// BDS には入れ替えが無いが、スクリプトの読み直し（/reload）では、いる人は getPlayers に最初から見え、playerJoin・playerSpawn は来ない
+pub fn register_player(s: &Session) {
+    if !active() {
+        return;
+    }
+    let _ = player_id(s);
+}
+
 /// 入った（players.rs の Joined）。playerJoin と最初の playerSpawn を出す。
 pub fn on_join(s: &Session) {
     if !active() {
@@ -1163,16 +1186,30 @@ pub fn on_leave(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
         });
     }
     st(|st| {
-        st.rid_of.remove(&id);
+        // 同じ人の新しい接続がもう同じ id を持っていれば、そちらは残す（二重ログインの前の接続が遅れて抜けたとき。
+        // 前は新しい人の id まで消し、Player が無効になった。12/18 #1576）
+        if st.rid_of.get(&id) == Some(&rid) {
+            st.rid_of.remove(&id);
+        }
         st.id_of.remove(&rid);
         host::entity::forget_nametag(rid);
+        crate::game::view::forget_player(rid);
         host::entity_more::player_props_forget(rid);
         st.forms.retain(|_, f| f.1 != rid);
         st.queue.push(Ev::Leave { id, name });
     });
+    // karo.display の物（ボスバー・その人だけのスコア・会話・設定画面）
+    kdisplay::forget(rid);
 }
 
 /// 止める前（main の STOP）。system.beforeEvents.shutdown を出して保存する。
+/// 動的プロパティを今すぐ書き終える（本体の入れ替え: main.rs の detach_and_exec）。30 秒ごとの書き出しを待たずに exec すると、
+/// その間に変わった値が消えた。消えたダンジョンの敵は、アドオンが種類の元の級（A・B）で設定し直し、E 級の部屋に
+/// HP 77 万の B 級が出て A 級の魔法石を落とした（12/18 22:49 の入れ替え・#1576）
+pub fn save_now() {
+    st(|s| s.store.save_if_dirty(true));
+}
+
 pub fn shutdown(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, tick: u64) {
     if !active() {
         return;

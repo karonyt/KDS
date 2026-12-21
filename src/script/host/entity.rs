@@ -547,7 +547,38 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
     // 傷を与える（applyDamage）: 量・cause（EntityDamageCause）・相手の Entity.id（無ければ ""）。効いたら true
     o.set(
         "edmg",
-        Function::new(ctx.clone(), |rid: f64, amount: f64, cause: String, by: String| -> bool {
+        Function::new(ctx.clone(), |c: Ctx<'js>, rid: f64, amount: f64, cause: String, by: String| -> bool {
+            // プレイヤーなら、先に beforeEvents.entityHurt（JS の中からでも出す。events::player_hurt_before_nested）
+            // 防具の傷みは書き換える前の量で数える（BDS 1.26.70.3。#1595）
+            let raw = amount as f32;
+            let mut amount = amount;
+            let pre = with_w(|w| {
+                let r = rid as u64;
+                if w.ents.mobs.list.contains_key(&r) || !(amount > 0.0) {
+                    return None;
+                }
+                let (_, s) = sess_by_rid(w, r)?;
+                let by_rid = (!by.is_empty()).then(|| rid_of(&by)).flatten();
+                let by_desc = by_rid.and_then(|b| {
+                    if let Some(m) = w.ents.mobs.list.get(&b) {
+                        Some(crate::script::events::mdesc(m))
+                    } else {
+                        sess_by_rid(w, b).map(|(_, s)| crate::script::events::pdesc(s))
+                    }
+                });
+                Some((crate::script::events::pdesc(s), by_desc))
+            })
+            .flatten();
+            if let Some((hurt, by_desc)) = pre {
+                match crate::script::events::player_hurt_before_nested(&c, hurt, amount as f32, &cause, by_desc.unwrap_or(serde_json::Value::Null)) {
+                    Some(None) => return false,
+                    Some(Some(d)) => amount = d as f64,
+                    None => {}
+                }
+                if !(amount > 0.0) {
+                    return false;
+                }
+            }
             with_w(|w| {
                 let r = rid as u64;
                 let by_rid = (!by.is_empty()).then(|| rid_of(&by)).flatten();
@@ -578,7 +609,7 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                 let key = death_key(&cause);
                 let src = crate::game::survival::Source { key, armour: matches!(cause.as_str(), "entityAttack" | "projectile" | "entityExplosion" | "blockExplosion"), resistance: true, fire: matches!(cause.as_str(), "fire" | "fireTick" | "lava"), attacker: by_name };
                 let s = w.sessions.get_mut(&c).unwrap();
-                crate::game::survival::hurt(s, w.shared, amount as f32, src) > 0.0
+                crate::game::survival::hurt_raw(s, w.shared, amount as f32, raw, src) > 0.0
             })
             .unwrap_or(false)
         })?,

@@ -476,14 +476,24 @@ fn json_text(s: &str) -> String {
     serde_json::json!({ "text": s }).to_string()
 }
 
+/// 鍵の返事（共有の鍵・確かめの値）を秘密鍵で解く。
+/// RUSTSEC-2023-0071（Marvin 攻撃）は rsa 0.10 で直った（一定時間の計算・目くらまし・暗黙の拒否）。
+/// 0.10 の PKCS#1 v1.5 は詰め物が壊れていてもエラーにせず決まった偽の値を返す（暗黙の拒否）ので、
+/// 呼び出し側で「確かめの値が送った物と同じか・鍵が 16 バイトか」を必ず見る。
+fn rsa_decrypt_pair(key: &rsa::PrivateKey, secret_enc: &[u8], token_enc: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let secret = key.pkcs1v15_decrypt(secret_enc).map_err(|e| io::Error::other(format!("鍵を解けない: {e}")))?;
+    let tok = key.pkcs1v15_decrypt(token_enc).map_err(|e| io::Error::other(format!("確かめの値を解けない: {e}")))?;
+    Ok((secret, tok))
+}
+
 /// オンラインのときの鍵（初めて使うときに作る）
-fn rsa_key() -> &'static (rsa::RsaPrivateKey, Vec<u8>) {
-    static K: OnceLock<(rsa::RsaPrivateKey, Vec<u8>)> = OnceLock::new();
+fn rsa_key() -> &'static (rsa::PrivateKey, Vec<u8>) {
+    static K: OnceLock<(rsa::PrivateKey, Vec<u8>)> = OnceLock::new();
     K.get_or_init(|| {
         use rsa::pkcs8::EncodePublicKey;
-        let mut rng = rsa::rand_core::OsRng;
-        let k = rsa::RsaPrivateKey::new(&mut rng, 1024).expect("RSA の鍵を作れない");
-        let der = rsa::RsaPublicKey::from(&k).to_public_key_der().expect("公開鍵").as_bytes().to_vec();
+        // 1024 ビットは本家の Java 版サーバーと同じ（rsa 0.10 の下限も 1024）
+        let k = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).expect("RSA の鍵を作れない");
+        let der = k.as_public_key().to_public_key_der().expect("公開鍵").as_bytes().to_vec();
         (k, der)
     })
 }
@@ -606,8 +616,7 @@ fn conn(s: TcpStream, id: u64, addr: SocketAddr, ctx: &Ctx) -> io::Result<()> {
         }
         let secret_enc = rd.byte_array()?.to_vec();
         let token_enc = rd.byte_array()?.to_vec();
-        let secret = key.decrypt(rsa::Pkcs1v15Encrypt, &secret_enc).map_err(|e| io::Error::other(format!("鍵を解けない: {e}")))?;
-        let tok = key.decrypt(rsa::Pkcs1v15Encrypt, &token_enc).map_err(|e| io::Error::other(format!("確かめの値を解けない: {e}")))?;
+        let (secret, tok) = rsa_decrypt_pair(key, &secret_enc, &token_enc)?;
         if tok != token || secret.len() != 16 {
             return Err(io::Error::other("確かめの値が違う"));
         }
@@ -787,5 +796,29 @@ trait ReadI8 {
 impl ReadI8 for R<'_> {
     fn i8_or(&mut self, d: i32) -> i32 {
         self.u8().map(|b| b as i8 as i32).unwrap_or(d)
+    }
+}
+
+#[cfg(test)]
+mod rsa_tests {
+    /// rsa 0.10 へ上げたときの試験: クライアントと同じく公開鍵（DER）で包んだ物が解ける。
+    /// 壊れた物はエラーでなく偽の値（暗黙の拒否）になり、確かめの値と一致しない
+    #[test]
+    fn key_response_roundtrip() {
+        use rsa::pkcs8::DecodePublicKey;
+        let (key, der) = super::rsa_key();
+        let pubk = rsa::PublicKey::from_public_key_der(der).unwrap();
+        let secret = [7u8; 16];
+        let token = [1u8, 2, 3, 4];
+        let se = pubk.pkcs1v15_encrypt(&secret).unwrap();
+        let te = pubk.pkcs1v15_encrypt(&token).unwrap();
+        let (s, t) = super::rsa_decrypt_pair(key, &se, &te).unwrap();
+        assert_eq!(s, secret);
+        assert_eq!(t, token);
+        let mut bad = te.clone();
+        bad[5] ^= 0x55;
+        if let Ok((_, t2)) = super::rsa_decrypt_pair(key, &se, &bad) {
+            assert_ne!(t2, token);
+        }
     }
 }

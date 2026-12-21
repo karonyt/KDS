@@ -238,7 +238,25 @@ impl Engine {
 
     fn kind(&mut self, t: &Table, w: &mut dyn World, p: P) -> K {
         let r = self.rget(w, p);
-        t.kind(r)
+        let k = t.kind(r);
+        self.comp_known(w, p, k);
+        k
+    }
+
+    /// 点いているのに強さを覚えていないコンパレーター（comp_out に無い）の強さを決める。
+    /// BDS から移したワールドや、強さが変わらないので KDS が一度も計算していないコンパレーター（例: 全部を止めたクラフターを
+    /// 読む「9 の基準」）は comp_out に無く、前は点いていれば 15 とみなしていた。#1593 資源1 の金ブロックの装置では、
+    /// 基準 9 を横から受けるコンパレーターが「後ろ 9 < 横 15」で点かず、クラフターが作らなかった
+    /// （BDS 1.26.70.3 は読み込んだときに計算し直し、横 9 で点いて作った。ticket-ops/incident-1593-crafter）。
+    /// ここでは記録（ブロックエンティティの OutputSignal。BDS が書いた強さ）を使い、次の eval で計算し直す。
+    fn comp_known(&mut self, w: &mut dyn World, q: P, k: K) {
+        if let K::Comparator { on: true, .. } = k {
+            if !self.comp_out.contains_key(&q) {
+                let v = w.be(q).and_then(|b| b.int("OutputSignal")).filter(|v| (1..=15).contains(v)).unwrap_or(15) as u8;
+                self.comp_out.insert(q, v);
+                self.caps_next.insert(q);
+            }
+        }
     }
 
     /// q の部品が面 f の向こう（隣）へ出す信号（線を除く）
@@ -330,6 +348,7 @@ impl Engine {
             let q = side(x, f);
             let r = self.rget(w, q);
             let k = t.kind(r);
+            self.comp_known(w, q, k);
             let v = match k {
                 K::Wire { power } => {
                     if f == 1 {
@@ -368,6 +387,7 @@ impl Engine {
             let q = side(p, f);
             let r = self.rget(w, q);
             let k = t.kind(r);
+            self.comp_known(w, q, k);
             let v = match k {
                 K::Wire { .. } => 0,
                 _ if k.is_source() || k.is_capacitor() => {
@@ -486,7 +506,12 @@ impl Engine {
         let src = |k: K| k.is_source() && !k.is_capacitor();
         if src(ko) || src(kn) {
             let e = self.pview.entry(p).or_insert_with(|| (old, VecDeque::new()));
-            e.1.push_back((now, new));
+            // 観察者の出力は次の eval（1 tick 後）から回路に見える。BDS 1.26.70.3（#1594 サトウキビの回収機。
+            // ticket-ops/incident-1594-cane/runs/b-lev）: 観察者が入った次の tick に、粉と丸石を通したピストンが動き始める
+            // （真後ろのピストンと同じ。observer_drives_piston_next_tick_and_retracts_after_4）。観察者は奇数の tick に入る/切れるので、
+            // ほかの源と同じ 2 tick の遅れでは T+3 の eval まで見えず、粉を通すと BDS より 2 tick 遅かった
+            let obs = matches!(ko, K::Observer { .. }) && matches!(kn, K::Observer { .. });
+            e.1.push_back((if obs { now.saturating_sub(1) } else { now }, new));
         } else if !internal {
             self.touch(now + 2, p);
         }
@@ -542,12 +567,20 @@ impl Engine {
                 }
             }
             Task::ObsOn(p) => {
+                // 近くに誰もいない（動いていないチャンク）: 捨てずに 1 秒あとに見直す。BDS は動いていないチャンクの予約 tick を
+                // 止めておき、また動き出したら続ける。前はここで予約を捨てていたので、観察者クロックが光る直前に人が離れると、
+                // クロックが止まったまま残った（部品を置くなど隣を変えるまで動かない。12/18 #1521 Earth のクレーンゲーム）
+                if !w.active(p) {
+                    if matches!(t.kind(w.get(p)), K::Observer { on: false, .. }) {
+                        self.task(now + 20, Task::ObsOn(p));
+                    } else {
+                        self.obs_pending.remove(&p);
+                    }
+                    return;
+                }
                 self.obs_pending.remove(&p);
                 let r = w.get(p);
                 if let K::Observer { on: false, .. } = t.kind(r) {
-                    if !w.active(p) {
-                        return;
-                    }
                     let r2 = state::set(w.blocks(), r, &[("powered_bit", V::B(true))]);
                     self.put(t, w, p, r2);
                     self.task(now + 2, Task::ObsOff(p));
@@ -817,6 +850,8 @@ impl Engine {
         seeds2.clear();
         // c) キャパシタ（全部の新しい値を決めてから書く）
         let mut plan: Vec<(P, u32, u32)> = vec![];
+        // 強さだけ変わったコンパレーター（点いたまま 15→2 など）
+        let mut strength: Vec<P> = vec![];
         let mut caps: Vec<P> = caps.into_iter().collect();
         caps.sort_unstable();
         for p in caps {
@@ -833,8 +868,11 @@ impl Engine {
             }
             self.stats.caps += 1;
             self.work += 1;
+            let before = self.comp_out.get(&p).copied();
             if let Some(r2) = self.cap_eval(t, w, p) {
                 plan.push((p, w.get(p), r2));
+            } else if self.comp_out.get(&p).copied() != before && matches!(t.kind(w.get(p)), K::Comparator { .. }) {
+                strength.push(p);
             }
         }
         for &(p, old, new) in &plan {
@@ -857,6 +895,23 @@ impl Engine {
             };
             for f in fronts {
                 let q = side(p, f);
+                if t.conductor(w.get(q)) {
+                    self.affected(t, w, q, &mut seeds2, &mut c2, &mut cons);
+                }
+            }
+            c2.remove(&p);
+            caps_later.extend(c2);
+        }
+        // 強さだけ変わったコンパレーターも、点いた/消えたときと同じ eval で先の線へ伝える。
+        // BDS 1.26.70.3（#1594 サトウキビの回収機の引き算クロック。ticket-ops/incident-1594-cane/runs/b-lev）: レバーを入れて
+        // コンパレーターが点いた tick に先のディスペンサーが triggered、次の eval（2 tick 後）に切れ、以後 2 tick ごと。
+        // 前は次の eval に回していた（caps_touch_front）ので、最初の 1 回だけ 4 tick 入ったままになり、骨粉の tick がずれた
+        for p in strength {
+            let k = t.kind(w.get(p));
+            let mut c2 = HashSet::default();
+            self.affected(t, w, p, &mut seeds2, &mut c2, &mut cons);
+            if let K::Comparator { inp, .. } = k {
+                let q = side(p, opp(inp));
                 if t.conductor(w.get(q)) {
                     self.affected(t, w, q, &mut seeds2, &mut c2, &mut cons);
                 }
@@ -994,6 +1049,7 @@ impl Engine {
         let q = side(p, inp);
         let r = self.rget(w, q);
         let k = t.kind(r);
+        self.comp_known(w, q, k);
         match k {
             K::Wire { power } => power,
             _ if k.is_source() || k.is_capacitor() => {
@@ -1128,6 +1184,15 @@ impl Engine {
                 }
             }
             "respawn_anchor" => [0u8, 3, 7, 11, 15][gi("respawn_anchor_charge").clamp(0, 4) as usize],
+            // 銅の電球: 光っていれば 15（minecraft.wiki Copper Bulb・BDS 1.26.70.3 の #1521 クレーンゲームで、
+            // コンクリート越しに電球を読むコンパレーターが電球の切り替えで消える／点くのを確かめた）
+            _ if n.ends_with("copper_bulb") => {
+                if gi("lit") != 0 {
+                    15
+                } else {
+                    0
+                }
+            }
             "beehive" | "bee_nest" => gi("honey_level").clamp(0, 5) as u8,
             // 額縁: 物があれば回した向き（0〜7）+ 1
             "frame" | "glow_frame" => {
@@ -1286,6 +1351,7 @@ impl Engine {
                 (fixed != r).then_some(fixed)
             }
             K::Comparator { on, inp, sub } => {
+                self.comp_known(w, p, k);
                 let back = self.comparator_back(t, w, p, inp);
                 let side_v = self.side_input(t, w, p, inp, false);
                 let o = if sub {
@@ -1295,7 +1361,6 @@ impl Engine {
                 } else {
                     0
                 };
-                let prev = self.comp_out.get(&p).copied().unwrap_or(if on { 15 } else { 0 });
                 if o == 0 {
                     self.comp_out.remove(&p);
                 } else {
@@ -1307,10 +1372,7 @@ impl Engine {
                     let r2 = state::rename(w.blocks(), r, name).unwrap_or(r);
                     return Some(state::set(w.blocks(), r2, &[("output_lit_bit", V::B(lit))]));
                 }
-                if o != prev {
-                    // 強さだけ変わった: 状態は同じでも先へ伝える
-                    self.caps_touch_front(t, w, p, inp);
-                }
+                // 強さだけ変わったときは eval の c) が同じ eval で先へ伝える
                 None
             }
             K::Torch { lit, att } => {
@@ -1320,6 +1382,7 @@ impl Engine {
                 let q = side(p, att);
                 let rq = self.rget(w, q);
                 let kq = t.kind(rq);
+                self.comp_known(w, q, kq);
                 let powered = if kq.is_source() || kq.is_capacitor() {
                     self.out_toward(q, kq, opp(att)) > 0 || (t.conductor(rq) && (self.strong_into(t, w, q) > 0 || self.weak_into(t, w, q) > 0))
                 } else if jukebox_on(t, rq, q) {
@@ -1356,14 +1419,12 @@ impl Engine {
         state::rename(w.blocks(), r, name).unwrap_or(r)
     }
 
-    /// コンパレーターの強さだけが変わったとき、先の線と部品を見直す
-    fn caps_touch_front(&mut self, t: &Table, w: &mut dyn World, p: P, inp: u8) {
-        let q = side(p, opp(inp));
-        self.touch_at.entry(self.now + 2).or_default().push(q);
-        let _ = (t, w);
-    }
-
     // ---- 受ける部品 ----
+
+    /// 受ける部品が信号を受けているか（最後に見たとき。ticking/dripleaf.rs から）
+    pub fn is_powered(&self, p: P) -> bool {
+        self.cons_pow.get(&p).copied().unwrap_or(false)
+    }
 
     fn edge(&mut self, p: P, powered: bool) -> Option<bool> {
         let prev = self.cons_pow.get(&p).copied().unwrap_or(false);
@@ -1480,10 +1541,12 @@ impl Engine {
                     let r2 = state::set(w.blocks(), r, &[("triggered_bit", V::B(pw))]);
                     self.put(t, w, p, r2);
                     if pw {
-                        // BDS: triggered_bit が立ってから 4 tick 後に出す（12/8 撮影）
-                        let _ = dropper;
+                        // BDS: ドロッパーは triggered_bit が立ってから 4 tick 後に出す（12/8 撮影）。
+                        // ディスペンサーは 3 tick 後（12/21 BDS 1.26.70.3 #1594 サトウキビの回収機で撮った。triggered_bit=1 の
+                        // ブロック更新が 0・4・8…tick、骨粉の LevelEvent 2005 が 3・11・15・23・27 tick。ticket-ops/incident-1594-cane/runs/b-lev）。
+                        // 前は 4 tick で、骨粉で伸びるのが観察者の切れと同じ tick になり、刈り取り機が止まったり周期が 8 tick になったりした
                         let now = self.now;
-                        self.task(now + 4, Task::Fire(p));
+                        self.task(now + if dropper { 4 } else { 3 }, Task::Fire(p));
                     }
                 }
             }
@@ -1500,6 +1563,10 @@ impl Engine {
                     self.put(t, w, p, r2);
                     if nl != lit {
                         w.fx(Fx::Sound(if nl { "copper_bulb.turn_on" } else { "copper_bulb.turn_off" }, p, 0));
+                        // 光り方が変わった: 電球を読むコンパレーター（隣・固いブロック越し）を見直す。
+                        // put は回路の中の変化なので touch しない（前はここで誰も見直さず、コンパレーターが止まったままだった）
+                        let now = self.now;
+                        self.touch(now + 2, p);
                     }
                 }
             }
@@ -1511,6 +1578,17 @@ impl Engine {
                 let on = self.power_at(t, w, p, None) > 0;
                 if self.edge(p, on) == Some(true) {
                     w.fx(Fx::Bell(p));
+                }
+            }
+            // 大きなドリップリーフ: 信号を受けている間は傾かない。傾いていれば元に戻る（Java の BigDripleafBlock.neighborChanged。
+            // minecraft.wiki「Big Dripleaf」: Powering the leaf prevents it from tilting）。傾き始めの判定は ticking/dripleaf.rs が is_powered で見る
+            K::Dripleaf => {
+                let on = self.power_at(t, w, p, None) > 0;
+                self.edge(p, on);
+                if on && state::get_s(w.blocks(), r, "big_dripleaf_tilt").is_some_and(|x| x != "none") {
+                    let r2 = state::set(w.blocks(), r, &[("big_dripleaf_tilt", V::S("none"))]);
+                    self.put(t, w, p, r2);
+                    w.fx(Fx::Sound("tilt_up.big_dripleaf", p, -1));
                 }
             }
             K::Piston { sticky, face } => self.piston_power(t, w, p, sticky, face),
@@ -1726,12 +1804,23 @@ impl Engine {
                     // 入れ替え・再起動のあと反応しなくなる（12/16 運営）
                     Task::ObsOn(p) => s += &format!("obson {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
                     Task::ObsOff(p) => s += &format!("obsoff {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
+                    // 観察者の後ろのピストン・ランプ・ディスペンサーが出す・感圧板の見直し・的ブロックの切れ。保存しないと、
+                    // 保存した時（入れ替え・再起動）にちょうど予約のあった装置が止まったまま残る（12/18 #1521）
+                    Task::ObsPiston(p, o) => s += &format!("obspiston {} {} {} {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now), o[0], o[1], o[2]),
+                    Task::LampOn(p) => s += &format!("lampon {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
+                    Task::LampOffFront(p) => s += &format!("lampofffront {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
+                    Task::Fire(p) => s += &format!("fire {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
+                    Task::Plate(p) => s += &format!("plate {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
+                    Task::Shape(p) => s += &format!("shape {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
                     _ => {}
                 }
             }
         }
         for p in &self.daylight {
             s += &format!("day {} {} {} 0\n", p[0], p[1], p[2]);
+        }
+        for (p, (pw, until)) in &self.target_on {
+            s += &format!("target {} {} {} {} {}\n", p[0], p[1], p[2], until.saturating_sub(now), pw);
         }
         s
     }
@@ -1740,13 +1829,23 @@ impl Engine {
         self.now = now;
         for line in s.lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() != 5 {
+            if f.len() < 5 {
                 continue;
             }
-            let n = |i: usize| f[i].parse::<i64>().unwrap_or(0);
+            let n = |i: usize| f.get(i).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
             let p = [n(1) as i32, n(2) as i32, n(3) as i32];
             let v = n(4).max(0) as u64;
             match f[0] {
+                "obspiston" if f.len() == 8 => self.task(now + v, Task::ObsPiston(p, [n(5) as i32, n(6) as i32, n(7) as i32])),
+                "lampon" => self.task(now + v, Task::LampOn(p)),
+                "lampofffront" => self.task(now + v, Task::LampOffFront(p)),
+                "fire" => self.task(now + v, Task::Fire(p)),
+                "plate" => self.task(now + v, Task::Plate(p)),
+                "shape" => self.task(now + v, Task::Shape(p)),
+                "target" if f.len() == 6 => {
+                    self.target_on.insert(p, (n(5).clamp(0, 15) as u8, now + v));
+                    self.task(now + v, Task::TargetOff(p));
+                }
                 "rep" => {
                     self.rep_due.insert(p, now + v);
                 }

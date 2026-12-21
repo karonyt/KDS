@@ -461,7 +461,9 @@ pub fn tick(sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
     for r in reqs {
         let pkt = crate::proto::packets_cmd::spawn_particle(r.dim as u8, r.pos, &r.name);
         for (&id, s) in sessions {
-            if s.state == State::InGame && s.dim == r.dim && (r.player.is_empty() || s.identity.display_name == r.player) {
+            // そのチャンクを持っている人だけ（12/21。前は同じ次元の全員）
+            let (cx, cz) = ((r.pos[0].floor() as i32) >> 4, (r.pos[2].floor() as i32) >> 4);
+            if s.state == State::InGame && s.wants_chunk_in(r.dim, cx, cz) && (r.player.is_empty() || s.identity.display_name == r.player) {
                 out.push(id, &pkt);
             }
         }

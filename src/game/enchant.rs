@@ -225,7 +225,9 @@ pub fn enchant_value(t: &Tables, id: i16) -> i32 {
             _ => 0,
         };
     }
-    if c & (SWORD | DIGGER) != 0 {
+    // 槍も剣・道具と同じ素材の値（minecraft.wiki Spear: 木 15・石 5・銅 13・鉄 14・金 22・ダイヤ 10・ネザライト 15。
+    // 12/18 #1545「エンチャ台で槍にエンチャントできない」: 前は槍の素材の値が 0 で、テーブルが候補を出さなかった）
+    if c & (SWORD | DIGGER | SPEAR) != 0 {
         return match n.split('_').next().unwrap_or("") {
             "wooden" => 15,
             "stone" => 5,
@@ -329,9 +331,7 @@ pub fn table_options(t: &Tables, item: &Stack, seed: u32, bookshelves: i32) -> O
     let book = t.name(item.id) == "minecraft:book";
     let cat = category(t, item.id);
     let mk = |r: &mut Rng, lvl: i32| -> Vec<(i32, i32)> {
-        let bonus = (r.f32() + r.f32() - 1.0) * 0.15;
-        let mut cost = lvl + 1 + r.below(value / 4 + 1) + r.below(value / 4 + 1);
-        cost = ((cost as f32 + cost as f32 * bonus).round() as i32).max(1);
+        let cost = bedrock_cost(r, lvl, value);
         let mut avail: Vec<(i32, i32)> = vec![];
         for d in DEFS {
             if d.treasure || (!book && d.items & cat == 0) {
@@ -345,36 +345,7 @@ pub fn table_options(t: &Tables, item: &Stack, seed: u32, bookshelves: i32) -> O
                 }
             }
         }
-        let mut out = vec![];
-        let pick = |r: &mut Rng, avail: &mut Vec<(i32, i32)>| -> Option<(i32, i32)> {
-            let total: i32 = avail.iter().map(|e| def(e.0).map(|d| d.weight).unwrap_or(1)).sum();
-            if total <= 0 {
-                return None;
-            }
-            let mut x = r.below(total);
-            for i in 0..avail.len() {
-                x -= def(avail[i].0).map(|d| d.weight).unwrap_or(1);
-                if x < 0 {
-                    return Some(avail.remove(i));
-                }
-            }
-            None
-        };
-        let Some(first) = pick(r, &mut avail) else { return out };
-        out.push(first);
-        while r.below(50) <= cost {
-            let last = out.last().unwrap().0;
-            avail.retain(|e| compatible(last, e.0) && e.0 != last);
-            let Some(e) = pick(r, &mut avail) else { break };
-            out.push(e);
-            cost /= 2;
-        }
-        // 本は 2 つ以上選ばれたら 1 つ落とす（Java の EnchantmentHelper と同じ）
-        if book && out.len() > 1 {
-            let i = r.below(out.len() as i32) as usize;
-            out.remove(i);
-        }
-        out
+        select(r, avail, cost)
     };
     let o0 = mk(&mut r, costs[0]);
     let o1 = mk(&mut r, costs[1]);
@@ -385,15 +356,51 @@ pub fn table_options(t: &Tables, item: &Stack, seed: u32, bookshelves: i32) -> O
     Some([(costs[0], o0), (costs[1], o1), (costs[2], o2)])
 }
 
+/// エンチャントの費用（統合版: 一様な乱数 1 つで ×0.85〜1.15、0.5 を足して切り捨て。minecraft.wiki「Enchanting mechanics」Enchantment cost）
+fn bedrock_cost(r: &mut Rng, lvl: i32, value: i32) -> i32 {
+    let base = lvl + 1 + r.below(value / 4 + 1) + r.below(value / 4 + 1);
+    ((base as f32 * (0.85 + 0.3 * r.f32()) + 0.5).floor() as i32).max(1)
+}
+
+/// 候補から選ぶ（統合版。minecraft.wiki「Enchanting mechanics」Selection）:
+/// 重みで 1 つ選んで候補から外し、選んだ物と両立しなければ足さずに飛ばす → (費用+1)/50 で続ける → 費用を ⌊4×費用/5⌋+1 にして繰り返す。
+/// Java は費用を半分にし、本は 2 つ以上なら 1 つ落とすが、統合版はどちらも無い。
+/// 12/18 #1545「本をエンチャントすると確定で 1 つしか付かない」: 前は Java の形で、本はほぼ 1 つになっていた。
+fn select(r: &mut Rng, mut avail: Vec<(i32, i32)>, mut cost: i32) -> Vec<(i32, i32)> {
+    let mut out: Vec<(i32, i32)> = vec![];
+    loop {
+        let total: i32 = avail.iter().map(|e| def(e.0).map(|d| d.weight).unwrap_or(1)).sum();
+        if total <= 0 {
+            break;
+        }
+        let mut x = r.below(total);
+        let mut picked = None;
+        for i in 0..avail.len() {
+            x -= def(avail[i].0).map(|d| d.weight).unwrap_or(1);
+            if x < 0 {
+                picked = Some(avail.remove(i));
+                break;
+            }
+        }
+        let Some(e) = picked else { break };
+        if out.iter().all(|o| compatible(o.0, e.0) && o.0 != e.0) {
+            out.push(e);
+        }
+        if avail.is_empty() || r.below(50) > cost {
+            break;
+        }
+        cost = cost * 4 / 5 + 1;
+    }
+    out
+}
+
 /// 決まったレベルで付ける（ドロップ表の enchant_with_levels: 釣りの宝の弓・釣り竿・本）。
 /// 選び方はテーブルと同じ（Java の EnchantmentHelper.selectEnchantment）。treasure なら宝（修繕・呪いなど）も出る。本はエンチャントの本になる。
 pub fn enchant_with_levels(t: &Tables, item: &Stack, levels: i32, treasure: bool, r: &mut Rng) -> Stack {
     let value = enchant_value(t, item.id).max(1);
     let book = t.name(item.id) == "minecraft:book";
     let cat = category(t, item.id);
-    let bonus = (r.f32() + r.f32() - 1.0) * 0.15;
-    let mut cost = levels.max(1) + 1 + r.below(value / 4 + 1) + r.below(value / 4 + 1);
-    cost = ((cost as f32 + cost as f32 * bonus).round() as i32).max(1);
+    let cost = bedrock_cost(r, levels.max(1), value);
     let mut avail: Vec<(i32, i32)> = vec![];
     for d in DEFS {
         if (d.treasure && !treasure) || (!book && d.items & cat == 0) {
@@ -407,31 +414,7 @@ pub fn enchant_with_levels(t: &Tables, item: &Stack, levels: i32, treasure: bool
             }
         }
     }
-    let pick = |r: &mut Rng, avail: &mut Vec<(i32, i32)>| -> Option<(i32, i32)> {
-        let total: i32 = avail.iter().map(|e| def(e.0).map(|d| d.weight).unwrap_or(1)).sum();
-        if total <= 0 {
-            return None;
-        }
-        let mut x = r.below(total);
-        for i in 0..avail.len() {
-            x -= def(avail[i].0).map(|d| d.weight).unwrap_or(1);
-            if x < 0 {
-                return Some(avail.remove(i));
-            }
-        }
-        None
-    };
-    let mut out = vec![];
-    if let Some(first) = pick(r, &mut avail) {
-        out.push(first);
-        while r.below(50) <= cost {
-            let last = out.last().unwrap().0;
-            avail.retain(|e| compatible(last, e.0) && e.0 != last);
-            let Some(e) = pick(r, &mut avail) else { break };
-            out.push(e);
-            cost /= 2;
-        }
-    }
+    let out = select(r, avail, cost);
     if out.is_empty() {
         return item.clone();
     }

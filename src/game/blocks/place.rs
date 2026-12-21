@@ -613,6 +613,12 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
         let f = calculate_face(u, pos, dir);
         let o = if f <= 1 { format!("{}_{}", FACE_NAMES[f as usize], dir.opposite().name()) } else { format!("{}_up", FACE_NAMES[f as usize]) };
         rid = c.set(rid, &[("orientation", V::S(&o))]);
+    } else if n == "big_dripleaf" {
+        // 大きなドリップリーフ: 置いたのは葉（head 1・傾きなし）。葉・茎の上に積むときは、下と同じ向き（Java の getStateForPlacement）。
+        // 下の葉は、このあとの見直し（derive）で茎になる
+        let below = c.get(side(pos, 0));
+        let facing = if c.name(below) == "big_dripleaf" { c.s(below, "minecraft:cardinal_direction").unwrap_or("south").to_string() } else { dir.opposite().name().to_string() };
+        rid = c.set(rid, &[("big_dripleaf_head", V::B(true)), ("big_dripleaf_tilt", V::S("none")), ("minecraft:cardinal_direction", V::S(&facing))]);
     } else if has("persistent_bit") {
         // 人が置いた葉は枯れない（BDS 1.26.70.3: 置いた葉は persistent_bit=1）
         rid = c.set(rid, &[("persistent_bit", V::B(true))]);
@@ -853,6 +859,15 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
     if matches!(n.as_str(), "kelp" | "seagrass") && !matches!(c.name(c.get(pos)), "water" | "flowing_water") {
         return None;
     }
+    // 昆布は水源か落ちる水の中だけ（横へ流れる水には置けない）。minecraft.wiki Kelp: "Kelp can be placed only in water source
+    // blocks or downward-flowing water, not horizontally flowing water." BDS 1.26.70.3 でも横へ流れる水（liquid_depth 3）の
+    // 底に置こうとすると置けず、水のまま送り直された（ticket-ops/incident-1588/water/t5 の FLOW。#1588 の昆布の調べで見つけた）
+    if n == "kelp" {
+        let d = state::get_i(&c.shared.blocks, c.get(pos), "liquid_depth").unwrap_or(0);
+        if (1..8).contains(&d) {
+            return None;
+        }
+    }
     // サンゴの扇: 向きは置いた人の向きの軸（南北 = 1）。水に触れていなければ、置いたときから死んだサンゴ（BDS 1.26.70.3）
     let mut rid = rid;
     if n.ends_with("_coral_fan") && has("coral_fan_direction") {
@@ -945,7 +960,7 @@ pub(super) fn shown_on_place(be: &Compound, placer: i64) -> Option<(Compound, bo
 
 /// 中身を保存せずに置くブロックで、BDS が置いたときに送るブロックエンティティ（BDS 1.26.70.3 を型つきで測った）。
 /// クライアントの見た目のための最初の姿で、KDS は保存しない（中身ができたときに、それぞれの処理が保存する）。
-pub(super) fn first_shown(n: &str) -> Vec<Compound> {
+pub(crate) fn first_shown(n: &str) -> Vec<Compound> {
     let base = |id: &str| {
         let mut c = Compound::new();
         c.insert("BlockEntityVersion", Value::Int(0));
@@ -1083,6 +1098,12 @@ fn new_block_entity(_c: &Ctx, n: &str, _rid: u32, item_nbt: Option<&Compound>, f
     if crate::game::mobs::hive::is_hive(n) {
         return Some(crate::game::mobs::hive::new_be(item_nbt.and_then(|t| t.get("Occupants"))));
     }
+    // エンダーチェスト: BDS は実体 {id EnderChest} を保存する。保存しないとチャンクを送り直したときに透明で開かなくなる
+    // （12/20。world/source.rs の SHOWN_BE は保存の無い古い物を送るときに補う）
+    if let Some(be) = crate::world::source::shown_be_compound(n) {
+        // 細かい値（鐘の Direction・Ringing・Ticks など）も BDS の既定のとおり保存する（first_shown と同じ中身）
+        return Some(be);
+    }
     let id = super::entity::be_id(n)?;
     let mut be = Compound::new();
     be.insert("id", Value::String(super::entity::saved_id(id).into()));
@@ -1154,6 +1175,11 @@ fn hinge_side(c: &Ctx, p: [i32; 3]) -> (i32, bool) {
 const SOIL: &[&str] = &[
     "grass_block", "dirt", "coarse_dirt", "podzol", "mycelium", "rooted_dirt", "moss_block", "pale_moss_block", "farmland", "mud", "muddy_mangrove_roots", "dirt_with_roots",
 ];
+
+/// 大きなドリップリーフを植えられる地面（粘土・土の仲間。ペールの苔は不可）
+pub fn big_dripleaf_base(n: &str) -> bool {
+    n == "clay" || (n != "pale_moss_block" && SOIL.contains(&n))
+}
 
 fn is_plant(n: &str) -> bool {
     n.ends_with("_sapling")
@@ -1373,15 +1399,22 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
         let b = c.name(c.get(below));
         return SOIL.contains(&b) || b.ends_with("_nylium") || b == "soul_soil";
     }
-    // 大きなドリップリーフ: 同じ物の上か、粘土・土の仲間
+    // 大きなドリップリーフ: 同じ物（葉・茎）の上か、粘土・土の仲間（minecraft.wiki「Big Dripleaf」: 統合版は 1.18.10 から粘土・土・
+    // 粗い土・耕地・草ブロック・苔・菌糸・ポドゾル・根のある土。ペールの苔は 1.21.60 から不可）。
+    // 茎（big_dripleaf_head 0）は上に葉か茎が無いと壊れる（「どこを壊しても植物ぜんたいが崩れる」。Java の BigDripleafStemBlock.canSurvive）
     if n == "big_dripleaf" {
-        let b = c.name(c.get(below));
-        return b == "big_dripleaf" || b == "clay" || SOIL.contains(&b);
+        if c.i(rid, "big_dripleaf_head") == Some(0) && c.name(c.get(side(p, 1))) != "big_dripleaf" {
+            return false;
+        }
+        return c.name(c.get(below)) == "big_dripleaf" || big_dripleaf_base(c.name(c.get(below)));
     }
-    // コーラス: 花はエンドストーンか茎の上、茎はそれに加えて横に茎
-    if n == "chorus_flower" || n == "chorus_plant" {
-        let b = c.name(c.get(below));
-        return b == "end_stone" || b == "chorus_plant" || (n == "chorus_plant" && [2u8, 3, 4, 5].iter().any(|&f| c.name(c.get(side(p, f))) == "chorus_plant"));
+    // コーラス（chorus_survives。12/20 まで茎は横に茎があれば何でも支えにしていて、根元を壊しても枝分かれから上が残った）
+    if n == "chorus_plant" || n == "chorus_flower" {
+        let at = |q: [i32; 3]| {
+            let r = c.get(q);
+            if c.is_air(r) { "air" } else { c.name(r) }
+        };
+        return chorus_survives(n == "chorus_flower", p, &at);
     }
     // 垂れ根: 上に固い面
     if n == "hanging_roots" {
@@ -1494,12 +1527,23 @@ fn is_thin(c: &Ctx, rid: u32) -> bool {
     state::has(&c.shared.blocks, rid, "minecraft:connection_north") && !is_fence(n) && !matches!(n, "fire" | "soul_fire" | "chorus_plant")
 }
 
+/// 隣のブロックでつながりが決まる物（塀・板ガラス・鉄格子・柵・柵のゲート）。コマンドで置いたあとに計算し直す物（cmd_blocks::reshape_changes）
+pub fn shape_by_neighbours(c: &Ctx, rid: u32) -> bool {
+    let n = c.name(rid);
+    is_wall(c, rid) || is_fence(n) || is_thin(c, rid) || n.ends_with("fence_gate")
+}
+
 /// 柵・板ガラス・塀・階段・柵のゲートの、隣で決まる状態を計算し直す。
 pub fn derive(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
     let blocks = &c.shared.blocks;
     let n = c.name(rid);
     if super::speleothem::is(n) {
         return super::speleothem::derive(c, p, rid);
+    }
+    // 大きなドリップリーフ: 上にも葉・茎があれば、自分は茎（head 0・傾きなし。向きはそのまま）
+    // （Java の BigDripleafBlock.updateShape。Bedrock では big_dripleaf_head = false が茎）
+    if n == "big_dripleaf" && c.i(rid, "big_dripleaf_head") == Some(1) && c.name(c.get(side(p, 1))) == "big_dripleaf" {
+        return c.set(rid, &[("big_dripleaf_head", V::B(false)), ("big_dripleaf_tilt", V::S("none"))]);
     }
     // ペールの垂れ苔: 下に同じ苔が無いものが先っぽ
     if n == "pale_hanging_moss" {
@@ -1528,7 +1572,12 @@ pub fn derive(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
             let sb = c.get(sp);
             let sn = c.name(sb);
             let on = if fence {
-                (is_fence(sn) && (sn != "nether_brick_fence") == wooden) || c.solid_rid(sb, opposite_face(f)) || sn.ends_with("fence_gate")
+                // 柵のゲートは、横に並んだ向き（ゲートの向きと直角の側）にだけつながる（BDS 1.26.70.3 #1573 12/19 測定:
+                // 北向きのゲートは東西の柵とつながり、南北の柵とはつながらない。前は向きを見ずにつないでいた）。
+                // 開いたトラップドアは板の寄った側だけ固い面（items.rs fix_solid）。閉じたもの・ドアにはつながらない
+                let gate = sn.ends_with("fence_gate")
+                    && Dir::from_name(c.s(sb, "minecraft:cardinal_direction").unwrap_or("north")).is_some_and(|gf| face_axis(gf.face()) != face_axis(f));
+                (is_fence(sn) && (sn != "nether_brick_fence") == wooden) || c.solid_rid(sb, opposite_face(f)) || gate
             } else {
                 is_thin(c, sb) || is_wall(c, sb) || c.solid_rid(sb, opposite_face(f))
             };
@@ -1549,11 +1598,71 @@ pub fn derive(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
     rid
 }
 
-/// 塀のつながりと柱（dragonfly の Wall.calculateConnections・calculatePost）。
+/// 塀の上の物が、下の塀にどう効くか（BDS 1.26.70.3 で測った。tools: scratchpad wallzp/genwall*.py）
+enum WallAbove {
+    /// 何も効かない（空気・上付きハーフ・下がる鍾乳石など、下の面がマスの底に無い物）
+    None,
+    /// 細い物（松明・ランタン・柵・板ガラス・鉄格子・鎖・エンドロッド・避雷針・植木鉢・立て看板・ろうそく・頭）: 柱を立て、腕は低いまま
+    Post,
+    /// 上の塀: その塀の腕がある向きだけ高く、上の塀に柱があれば柱を立てる
+    Wall(u32),
+    /// 開いたトラップドア: 寄っている側の腕だけ高い
+    Trapdoor(u32),
+    /// ほかの物（石・感圧板・カーペット・下付きハーフ・チェスト・醸造台・吊り看板なども）: つながった腕を全部高く
+    Full,
+}
+
+fn wall_above(c: &Ctx, above: u32) -> WallAbove {
+    if c.is_air(above) {
+        return WallAbove::None;
+    }
+    let n = c.name(above);
+    if is_wall(c, above) {
+        return WallAbove::Wall(above);
+    }
+    if n.ends_with("torch")
+        || n.ends_with("lantern")
+        || is_fence(n)
+        || is_thin(c, above)
+        || n.ends_with("chain")
+        || n == "end_rod"
+        || n.ends_with("lightning_rod")
+        || n == "flower_pot"
+        || n.ends_with("standing_sign")
+        || n.ends_with("candle")
+        || n.ends_with("_skull")
+        || n == "skull"
+    {
+        return WallAbove::Post;
+    }
+    if n.ends_with("trapdoor") {
+        if c.i(above, "open_bit") == Some(1) {
+            return WallAbove::Trapdoor(above);
+        }
+        // 閉じて上に寄ったトラップドアは底に触れない（BDS 未測定。上付きハーフと同じ扱い）
+        return if c.i(above, "upside_down_bit") == Some(1) { WallAbove::None } else { WallAbove::Full };
+    }
+    // 上付きハーフ・下がった鍾乳石は短いまま（BDS 1.26.70.3）。水・溶岩・火なども底を持たない
+    if (n.ends_with("_slab") && c.s(above, "minecraft:vertical_half") == Some("top"))
+        || (n == "pointed_dripstone" && c.i(above, "hanging") == Some(1))
+        || (n.ends_with("hanging_sign") && c.i(above, "hanging") == Some(1))
+        || matches!(n, "water" | "flowing_water" | "lava" | "flowing_lava" | "fire" | "soul_fire" | "light_block" | "structure_void" | "vine" | "hanging_roots" | "cave_vines" | "cave_vines_head_with_berries" | "cave_vines_body_with_berries" | "weeping_vines" | "pale_hanging_moss" | "spore_blossom")
+        || n.starts_with("light_block")
+    {
+        return WallAbove::None;
+    }
+    WallAbove::Full
+}
+
+/// 塀のつながりと柱。BDS 1.26.70.3 で測った形（12/18 #1573。前は dragonfly の calculateConnections で、
+/// 上の塀の腕の向きを左右・前後で取り違えていた＝2 段に積んだ塀の端で、下の塀の腕が低いまま上とつながらなかった）:
+/// - 腕: 隣が塀・板ガラスの仲間・固い面・向きの合う柵のゲートならつながる。上の物しだいで高い（tall）か低い（short）
+///   （WallAbove）。上の塀なら、その塀に腕がある向きだけ高い。感圧板・カーペット・醸造台・下付きハーフの下も高い
+/// - 柱: 上の塀に柱がある・上が細い物（松明・柵など）・開いたトラップドアの向きの側がつながっている、のどれかなら立てる。
+///   ほかは、つながりが 1 つ以下・角・T 字・十字なら立て、まっすぐ（向かい合う 2 つだけ）なら立てない
 fn wall_state(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
-    let above_p = side(p, 1);
-    let above = c.get(above_p);
-    let boxes = c.shared.tables.boxes(above, c.shared.air);
+    let above = c.get(side(p, 1));
+    let kind = wall_above(c, above);
     let mut conn = [0u8; 4]; // north east south west: 0 none 1 short 2 tall
     for (i, f) in [2u8, 5, 3, 4].into_iter().enumerate() {
         let sb = c.get(side(p, f));
@@ -1567,48 +1676,42 @@ fn wall_state(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
                 on = face_axis(gf.face()) != face_axis(f);
             }
         }
-        if on {
-            conn[i] = 1;
-            for b in &boxes {
-                if b[1] != 0.0 {
-                    continue;
-                }
-                let xo = b[0] < 0.75 && b[3] > 0.25;
-                let zo = b[2] < 0.75 && b[5] > 0.25;
-                let tall = match f {
-                    2 => xo && b[5] > 0.75,
-                    5 => b[0] < 0.25 && zo,
-                    3 => xo && b[2] < 0.25,
-                    _ => b[3] > 0.75 && zo,
-                };
-                if tall {
-                    conn[i] = 2;
-                    break;
-                }
-            }
+        if !on {
+            continue;
         }
-    }
-    let an = c.name(above);
-    let mut post = false;
-    if an.ends_with("lantern") {
-        post = c.i(above, "hanging") != Some(1);
-    } else if an.ends_with("standing_sign") {
-        post = true;
-    } else if c.s(above, "torch_facing_direction") == Some("top") {
-        post = true;
-    } else if is_wall(c, above) {
-        post = c.i(above, "wall_post_bit") == Some(1);
-    } else if an.ends_with("trapdoor") && c.i(above, "open_bit") == Some(1) {
-        // 開いたトラップドアの向き（direction = |向き-3|）
-        let facing = Dir::from_i(3 - c.i(above, "direction").unwrap_or(0));
-        let idx = match facing {
-            Dir::N => 0,
-            Dir::E => 1,
-            Dir::S => 2,
-            Dir::W => 3,
+        let key = ["wall_connection_type_north", "wall_connection_type_east", "wall_connection_type_south", "wall_connection_type_west"][i];
+        let tall = match kind {
+            WallAbove::None | WallAbove::Post => false,
+            WallAbove::Full => true,
+            WallAbove::Wall(a) => c.s(a, key).is_some_and(|v| v != "none"),
+            WallAbove::Trapdoor(a) => {
+                // 開いたトラップドアの板が、この向きの縁に寄っているか（表の当たりの箱。direction 0 は西の縁＝西の腕が高い BDS 1.26.70.3）
+                c.shared.tables.boxes(a, c.shared.air).iter().any(|b| match f {
+                    2 => b[2] <= 0.0 && b[5] < 0.5,
+                    3 => b[5] >= 1.0 && b[2] > 0.5,
+                    4 => b[0] <= 0.0 && b[3] < 0.5,
+                    _ => b[3] >= 1.0 && b[0] > 0.5,
+                })
+            }
         };
-        post = conn[idx] != 0;
+        conn[i] = if tall { 2 } else { 1 };
     }
+    let mut post = match kind {
+        WallAbove::Post => true,
+        WallAbove::Wall(a) => c.i(a, "wall_post_bit") == Some(1),
+        WallAbove::Trapdoor(a) => {
+            // 開いたトラップドアの向き（direction = |向き-3|）の側がつながっていれば柱
+            let facing = Dir::from_i(3 - c.i(a, "direction").unwrap_or(0));
+            let idx = match facing {
+                Dir::N => 0,
+                Dir::E => 1,
+                Dir::S => 2,
+                Dir::W => 3,
+            };
+            conn[idx] != 0
+        }
+        _ => false,
+    };
     if !post {
         let count = conn.iter().filter(|&&x| x != 0).count();
         if count < 2 {
@@ -1647,6 +1750,103 @@ pub fn left_after(c: &Ctx, rid: u32) -> u32 {
         }
     }
     c.shared.air
+}
+
+/// コーラスの茎・花が残れるか（at は位置の短い名前。空気は "air"）。
+/// 茎（Java ChorusPlantBlock.canSurvive。wiki Chorus Plant「根元を壊すと上の茎・花が全部壊れる」）:
+/// - 上と下の両方が空気でないときは、横に茎があれば残れない
+/// - 横の茎は、その下が茎かエンドストーンのときだけ支えになる（横の茎どうしで支え合って宙に残らない）
+/// - それ以外は下が茎かエンドストーン
+/// 花（Java ChorusFlowerBlock.canSurvive）: 下が茎かエンドストーン。下が空気なら、横のちょうど 1 つが茎で、ほかの横は空気
+fn chorus_survives<'n>(flower: bool, p: [i32; 3], at: &dyn Fn([i32; 3]) -> &'n str) -> bool {
+    let b = at(side(p, 0));
+    let sides = [2u8, 3, 4, 5];
+    if flower {
+        if b == "chorus_plant" || b == "end_stone" {
+            return true;
+        }
+        if b != "air" {
+            return false;
+        }
+        let mut found = false;
+        for f in sides {
+            match at(side(p, f)) {
+                "chorus_plant" if found => return false,
+                "chorus_plant" => found = true,
+                "air" => {}
+                _ => return false,
+            }
+        }
+        return found;
+    }
+    let both = at(side(p, 1)) != "air" && b != "air";
+    for f in sides {
+        let q = side(p, f);
+        if at(q) == "chorus_plant" {
+            if both {
+                return false;
+            }
+            let u = at(side(q, 0));
+            if u == "chorus_plant" || u == "end_stone" {
+                return true;
+            }
+        }
+    }
+    b == "chorus_plant" || b == "end_stone"
+}
+
+#[cfg(test)]
+mod chorus_tests {
+    use super::chorus_survives;
+    use std::collections::HashMap;
+
+    fn check(blocks: &[([i32; 3], &'static str)], p: [i32; 3]) -> bool {
+        let m: HashMap<[i32; 3], &'static str> = blocks.iter().copied().collect();
+        let flower = m.get(&p) == Some(&"chorus_flower");
+        chorus_survives(flower, p, &|q| m.get(&q).copied().unwrap_or("air"))
+    }
+
+    #[test]
+    fn plant_on_end_stone_and_stack() {
+        let w = [([0, 0, 0], "end_stone"), ([0, 1, 0], "chorus_plant"), ([0, 2, 0], "chorus_plant"), ([0, 3, 0], "chorus_flower")];
+        assert!(check(&w, [0, 1, 0]));
+        assert!(check(&w, [0, 2, 0]));
+        assert!(check(&w, [0, 3, 0]));
+        // 根元を壊すと 1 段目は残れない（上へ順に崩れる）
+        let w2 = [([0, 1, 0], "chorus_plant"), ([0, 2, 0], "chorus_plant")];
+        assert!(!check(&w2, [0, 1, 0]));
+    }
+
+    #[test]
+    fn branch_needs_supported_neighbour() {
+        // 幹 (0,1..3,0)、3 段目から横へ枝 (1,3,0)、その上 (1,4,0)
+        let mut w = vec![([0, 0, 0], "end_stone"), ([0, 1, 0], "chorus_plant"), ([0, 2, 0], "chorus_plant"), ([0, 3, 0], "chorus_plant"), ([1, 3, 0], "chorus_plant"), ([1, 4, 0], "chorus_plant")];
+        assert!(check(&w, [1, 3, 0]), "下が茎の幹の横の枝は残る");
+        assert!(check(&w, [1, 4, 0]));
+        // 幹の 2 段目が無くなった: 3 段目は下が空気・横の枝の下も空気 → 残れない
+        w.retain(|(p, _)| *p != [0, 2, 0]);
+        assert!(!check(&w, [0, 3, 0]), "幹と枝が支え合って宙に残らない");
+        assert!(!check(&w, [1, 3, 0]));
+    }
+
+    #[test]
+    fn plant_with_both_ends_filled_and_side_plant_breaks() {
+        let w = [([0, 0, 0], "chorus_plant"), ([0, 1, 0], "chorus_plant"), ([0, 2, 0], "chorus_plant"), ([1, 1, 0], "chorus_plant"), ([1, 0, 0], "end_stone"), ([0, -1, 0], "end_stone")];
+        assert!(!check(&w, [0, 1, 0]));
+    }
+
+    #[test]
+    fn flower_rules() {
+        let w = [([0, 0, 0], "end_stone"), ([0, 1, 0], "chorus_flower")];
+        assert!(check(&w, [0, 1, 0]));
+        // 横に伸びた花: 下が空気・横にちょうど 1 つ茎
+        let w = [([0, 1, 0], "chorus_plant"), ([1, 1, 0], "chorus_flower")];
+        assert!(check(&w, [1, 1, 0]));
+        let w = [([0, 1, 0], "chorus_plant"), ([2, 1, 0], "chorus_plant"), ([1, 1, 0], "chorus_flower")];
+        assert!(!check(&w, [1, 1, 0]), "横に茎が 2 つ");
+        let w = [([1, 1, 0], "chorus_flower")];
+        assert!(!check(&w, [1, 1, 0]));
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,5 @@
+{ "format_version": 2,
+  "header": { "name": "KaroArmorTest", "description": "KDS 試験 #1595: 大きな傷で防具がどれだけ傷むか", "uuid": "8a1c2e3f-1595-4c2d-9e00-00000000a001", "version": [1,0,0], "min_engine_version": [1,21,120] },
+  "modules": [ { "type": "data", "uuid": "8a1c2e3f-1595-4c2d-9e00-00000000a003", "version": [1,0,0] },
+               { "type": "script", "language": "javascript", "uuid": "8a1c2e3f-1595-4c2d-9e00-00000000a002", "version": [1,0,0], "entry": "scripts/main.js" } ],
+  "dependencies": [ { "module_name": "@minecraft/server", "version": "beta" } ] }

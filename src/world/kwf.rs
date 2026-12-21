@@ -896,3 +896,32 @@ pub fn create_new(root: &Path, level_name: &str, seed: i64, game_type: i32, diff
 pub fn is_world(root: &Path) -> bool {
     root.join("kwf.json").is_file()
 }
+
+#[cfg(test)]
+mod far_coord_tests {
+    use super::*;
+
+    /// 大きい座標（資源1 の 135821,83,131487 = チャンク 8488,8217・リージョン 265,256、2^13・2^17 の境目の前後、負の側）で、
+    /// ブロックエンティティ（0x31）とモブ（0x32）の入ったチャンクがリージョンへ書いて読み直しても同じ（12/20 #1388・#1610）
+    #[test]
+    fn far_chunk_round_trip() {
+        let d = std::env::temp_dir().join(format!("karo-far-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for (cx, cz) in [(8488, 8217), (8191, 8192), (8192, 8191), (-8193, -8192), (1 << 17, (1 << 17) + 1), (-(1 << 21), 1 << 21)] {
+            let pos = ChunkPos { x: cx, z: cz, dim: 0 };
+            let c = Chunk {
+                entries: vec![
+                    Entry { tag: 0x2f, sub: Some(5), payload: Payload::Sub { version: 9, y: Some(5), layers: vec![(2, vec![7; 128], vec![0, 3])] } },
+                    Entry { tag: 0x31, sub: None, payload: Payload::Raw(format!("be {cx} {cz}").into_bytes()) },
+                    Entry { tag: 0x32, sub: None, payload: Payload::Raw(format!("mob {cx} {cz}").into_bytes()) },
+                ],
+            };
+            let path = region_path(&d, 0, pos.region().0, pos.region().1);
+            Region::empty(&path).unwrap().snapshot().unwrap().write(&path, &[(pos, &c)]).unwrap();
+            let mut r = Region::open(&path).unwrap();
+            assert_eq!(r.read(pos).unwrap().as_ref(), Some(&c), "{cx},{cz}");
+            assert_eq!(r.present(), vec![(cx & 31, cz & 31)], "{cx},{cz}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+}

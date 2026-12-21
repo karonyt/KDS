@@ -56,12 +56,16 @@ pub struct Store {
     next_pid: i64,
     dirty: bool,
     saving: Option<std::thread::JoinHandle<()>>,
+    /// キーごとに組み立てた JSON（"キー":値）。変わったキーだけ保存のときに作り直す（12/21: Earth は 14.6 MB で、
+    /// 30 秒ごとに本体のスレッドで全部を組み立てて 50〜90 ms 止まっていた。変わるのはワールドの持ち主（13 MB・5 万キー）など少し）
+    frag: HashMap<(String, String), HashMap<String, std::sync::Arc<String>>>,
+    stale: std::collections::HashSet<(String, String, String)>,
 }
 
 impl Store {
     pub fn load(world: &Path) -> Store {
         let path = world.join("script").join("dynamic_properties.json");
-        let mut s = Store { path, packs: HashMap::new(), player_ids: BTreeMap::new(), bds_merged: Default::default(), next_pid: 1, dirty: false, saving: None };
+        let mut s = Store { path, packs: HashMap::new(), player_ids: BTreeMap::new(), bds_merged: Default::default(), next_pid: 1, dirty: false, saving: None, frag: HashMap::new(), stale: Default::default() };
         let Ok(b) = std::fs::read(&s.path) else { return s };
         let j: serde_json::Value = match serde_json::from_slice(&b) {
             Ok(j) => j,
@@ -98,7 +102,38 @@ impl Store {
             }
         }
         eprintln!("script: 動的プロパティ {n} 件・プレイヤーの id {} 人を読んだ（{}）", s.player_ids.len(), s.path.display());
+        // 保存の組み立てを先に済ませる（最初の保存で全部を組み立てて止まらないように。起きるときに済ませる）
+        for (u, owners) in &s.packs {
+            for (o, kv) in owners {
+                if !kv.is_empty() {
+                    let f = kv.iter().map(|(k, v)| (k.clone(), std::sync::Arc::new(pair(k, v)))).collect();
+                    s.frag.insert((u.clone(), o.clone()), f);
+                }
+            }
+        }
         s
+    }
+
+    /// 変わったキーの JSON を組み立て直す
+    fn build_frags(&mut self) {
+        for (pack, owner, key) in std::mem::take(&mut self.stale) {
+            let v = self.packs.get(&pack).and_then(|p| p.get(&owner)).and_then(|kv| kv.get(&key));
+            let ok = (pack, owner);
+            match v {
+                Some(v) => {
+                    let f = self.frag.entry(ok).or_default();
+                    f.insert(key.clone(), std::sync::Arc::new(pair(&key, v)));
+                }
+                None => {
+                    if let Some(f) = self.frag.get_mut(&ok) {
+                        f.remove(&key);
+                        if f.is_empty() {
+                            self.frag.remove(&ok);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn get(&self, pack: &str, owner: &str, key: &str) -> Option<&Dv> {
@@ -107,18 +142,20 @@ impl Store {
 
     pub fn set(&mut self, pack: &str, owner: &str, key: &str, v: Option<Dv>) {
         let m = self.packs.entry(pack.to_string()).or_default().entry(owner.to_string()).or_default();
-        match v {
+        let changed = match v {
             Some(v) => {
                 if m.get(key) != Some(&v) {
                     m.insert(key.to_string(), v);
-                    self.dirty = true;
+                    true
+                } else {
+                    false
                 }
             }
-            None => {
-                if m.remove(key).is_some() {
-                    self.dirty = true;
-                }
-            }
+            None => m.remove(key).is_some(),
+        };
+        if changed {
+            self.dirty = true;
+            self.stale.insert((pack.to_string(), owner.to_string(), key.to_string()));
         }
     }
 
@@ -140,10 +177,11 @@ impl Store {
 
     /// 持ち主の分を全部のパックから捨てる（消えたエンティティ）
     pub fn remove_owner(&mut self, owner: &str) {
-        for p in self.packs.values_mut() {
+        for (uuid, p) in self.packs.iter_mut() {
             if p.remove(owner).is_some_and(|m| !m.is_empty()) {
                 self.dirty = true;
             }
+            self.frag.remove(&(uuid.clone(), owner.to_string()));
         }
     }
 
@@ -152,6 +190,7 @@ impl Store {
             if !m.is_empty() {
                 m.clear();
                 self.dirty = true;
+                self.frag.remove(&(pack.to_string(), owner.to_string()));
             }
         }
     }
@@ -245,23 +284,26 @@ impl Store {
         }
         self.dirty = false;
         let t = std::time::Instant::now();
-        let mut packs = serde_json::Map::new();
-        for (uuid, owners) in &self.packs {
-            let mut om = serde_json::Map::new();
-            for (owner, kv) in owners {
-                if kv.is_empty() {
-                    continue;
-                }
-                let m: serde_json::Map<String, serde_json::Value> = kv.iter().map(|(k, v)| (k.clone(), v.to_json())).collect();
-                om.insert(owner.clone(), serde_json::Value::Object(m));
+        // 変わった持ち主だけ組み立て直す（読んだときに全部済ませてある）
+        self.build_frags();
+        // パックごとに（持ち主の名前, 組み立てたキーの並び）。文字列は Arc で渡すだけ（つなぐのは書くスレッド）
+        let mut parts: Vec<Part> = self.packs.keys().map(|u| (u.clone(), vec![])).collect();
+        parts.sort_by(|a, b| a.0.cmp(&b.0));
+        for ((uuid, owner), f) in &self.frag {
+            if let Ok(i) = parts.binary_search_by(|p| p.0.as_str().cmp(uuid)) {
+                parts[i].1.push((owner.clone(), f.values().cloned().collect()));
             }
-            packs.insert(uuid.clone(), serde_json::Value::Object(om));
         }
-        let j = serde_json::json!({ "version": 1, "next_pid": self.next_pid, "player_ids": self.player_ids, "bds_merged": self.bds_merged, "packs": packs });
-        let body = j.to_string();
+        let head = format!(
+            "{{\"version\":1,\"next_pid\":{},\"player_ids\":{},\"bds_merged\":{},\"packs\":",
+            self.next_pid,
+            serde_json::to_string(&self.player_ids).unwrap_or_else(|_| "{}".into()),
+            serde_json::to_string(&self.bds_merged).unwrap_or_else(|_| "[]".into())
+        );
         let ms = t.elapsed();
         let path = self.path.clone();
         let h = std::thread::spawn(move || {
+            let body = join_parts(head, parts);
             if let Some(d) = path.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
@@ -283,9 +325,61 @@ impl Store {
     }
 }
 
+/// パック（uuid）・その持ち主ごとの組み立てたキー（"キー":値）
+type Part = (String, Vec<(String, Vec<std::sync::Arc<String>>)>);
+
+/// "キー":値
+fn pair(k: &str, v: &Dv) -> String {
+    let mut s = serde_json::to_string(k).unwrap_or_default();
+    s.push(':');
+    s.push_str(&v.to_json().to_string());
+    s
+}
+
+/// 保存する JSON をつなぐ（書くスレッドで）
+fn join_parts(head: String, parts: Vec<Part>) -> String {
+    let total: usize = head.len() + parts.iter().map(|(u, o)| u.len() + 8 + o.iter().map(|(n, f)| n.len() + 8 + f.iter().map(|x| x.len() + 1).sum::<usize>()).sum::<usize>()).sum::<usize>() + 8;
+    let mut b = String::with_capacity(total);
+    b.push_str(&head);
+    b.push('{');
+    for (i, (uuid, owners)) in parts.iter().enumerate() {
+        if i > 0 {
+            b.push(',');
+        }
+        b.push_str(&serde_json::to_string(uuid).unwrap_or_default());
+        b.push_str(":{");
+        for (j, (owner, f)) in owners.iter().enumerate() {
+            if j > 0 {
+                b.push(',');
+            }
+            b.push_str(&serde_json::to_string(owner).unwrap_or_default());
+            b.push_str(":{");
+            for (n, x) in f.iter().enumerate() {
+                if n > 0 {
+                    b.push(',');
+                }
+                b.push_str(x);
+            }
+            b.push('}');
+        }
+        b.push('}');
+    }
+    b.push_str("}}");
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Store {
+        /// 今の中身を書いて、書いた JSON を返す
+        fn to_body(&mut self) -> String {
+            self.dirty = true;
+            self.save_if_dirty(true);
+            std::fs::read_to_string(&self.path).unwrap()
+        }
+    }
     #[test]
     fn roundtrip() {
         let dir = std::env::temp_dir().join(format!("karo-store-{}", std::process::id()));
@@ -296,7 +390,6 @@ mod tests {
         s.set("p", "", "c", Some(Dv::N(1.5)));
         s.set("q", "", "a", Some(Dv::B(true)));
         let id = s.player_id("123");
-        assert_eq!(id, "-4294967295");
         assert_eq!(s.player_id("123"), id);
         s.save_if_dirty(true);
         let t = Store::load(&dir);
@@ -304,7 +397,43 @@ mod tests {
         assert_eq!(t.get("p", "-4294967295", "b"), Some(&Dv::V([1.0, 2.0, 3.0])));
         assert_eq!(t.get("q", "", "a"), Some(&Dv::B(true)));
         assert_eq!(t.get("p", "", "c"), Some(&Dv::N(1.5)));
-        assert_eq!(t.player_ids.get("123").map(String::as_str), Some("-4294967295"));
+        assert_eq!(t.player_ids.get("123"), Some(&id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 変わった持ち主だけ組み立て直しても、全部を読み直すと今の中身と同じ（値の変更・消す・持ち主ごと消す・空にする）
+    #[test]
+    fn incremental_save() {
+        let dir = std::env::temp_dir().join(format!("karo-store-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Store::load(&dir);
+        for o in 0..20 {
+            for k in 0..5 {
+                s.set("p", &format!("o{o}"), &format!("k{k}"), Some(Dv::N((o * 10 + k) as f64)));
+                s.set("q\"x", &format!("o{o}"), "a\"b", Some(Dv::S(format!("v{o}\n"))));
+            }
+        }
+        s.save_if_dirty(true);
+        s.set("p", "o3", "k1", Some(Dv::S("changed".into())));
+        s.set("p", "o4", "k2", None);
+        s.remove_owner("o5");
+        s.clear("q\"x", "o6");
+        s.set("p", "new", "z", Some(Dv::B(true)));
+        s.save_if_dirty(true);
+        let t = Store::load(&dir);
+        assert_eq!(t.get("p", "o3", "k1"), Some(&Dv::S("changed".into())));
+        assert_eq!(t.get("p", "o3", "k0"), Some(&Dv::N(30.0)));
+        assert_eq!(t.get("p", "o4", "k2"), None);
+        assert_eq!(t.get("p", "o4", "k3"), Some(&Dv::N(43.0)));
+        assert!(!t.has_owner("o5"));
+        assert_eq!(t.get("q\"x", "o6", "a\"b"), None);
+        assert_eq!(t.get("q\"x", "o7", "a\"b"), Some(&Dv::S("v7\n".into())));
+        assert_eq!(t.get("p", "new", "z"), Some(&Dv::B(true)));
+        // 全部を一度に組み立てた物と同じ中身
+        let mut fresh = Store::load(&dir);
+        let a: serde_json::Value = serde_json::from_str(&s.to_body()).unwrap();
+        let b: serde_json::Value = serde_json::from_str(&fresh.to_body()).unwrap();
+        assert_eq!(a, b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

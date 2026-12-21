@@ -1748,6 +1748,8 @@ impl Features {
             c.survive[i] = match short {
                 // 乾いた草（26.x）は枯れ木と同じく砂・テラコッタ・土の上だけ（前は Any で、水の上の空中に浮いていた）
                 "dead_bush" | "short_dry_grass" | "tall_dry_grass" => Survive::DeadBush,
+                // 赤い低木（26.x の紅葉の森）は土の仲間の上だけ・水に入れない（統合版 red_shrub.block.json の bush_block と liquid_detection。
+                // 前は Any で、川の中や水の上に生えていた。12/18 #1547 資源4 -286,63,-2527。乾いた草と同じ抜け）。一覧は下の Plant
                 "cactus" => Survive::Cactus,
                 "sugar_cane" => Survive::SugarCane,
                 "brown_mushroom" | "red_mushroom" => Survive::Mushroom,
@@ -1756,7 +1758,7 @@ impl Features {
                 "snow" => Survive::Snow,
                 "cactus_flower" => Survive::OnSolid,
                 "crimson_roots" | "warped_roots" | "nether_sprouts" | "crimson_fungus" | "warped_fungus" => Survive::Nether,
-                _ if t_saplings.contains(nm) || t_flowers.contains(nm) || matches!(short, "short_grass" | "fern" | "tall_grass" | "large_fern" | "sweet_berry_bush" | "bush" | "firefly_bush" | "leaf_litter" | "pumpkin" | "melon") => Survive::Plant,
+                _ if t_saplings.contains(nm) || t_flowers.contains(nm) || matches!(short, "short_grass" | "fern" | "tall_grass" | "large_fern" | "sweet_berry_bush" | "bush" | "firefly_bush" | "red_shrub" | "leaf_litter" | "pumpkin" | "melon") => Survive::Plant,
                 _ => Survive::Any,
             };
             if s.props.iter().any(|(k, v)| k == "half" && v == "lower") {
@@ -4263,6 +4265,9 @@ impl Features {
         let height = t.base + r.next_int_bound(t.ra + 1) + r.next_int_bound(t.rb + 1);
         let fh = match t.fk {
             FolK::Spruce => (height - t.extra.sample(r)).max(4),
+            // MegaPineFoliagePlacer.foliageHeight は crown_height（大きいトウヒ 13〜17・大きいマツ 3〜7）。
+            // 前は height の欄（無いので 3）にしていて、葉が上の 4 段だけの平たい円盤になっていた（12/17 #1557 トウヒの大木）
+            FolK::MegaPine => t.extra.sample(r),
             _ => t.fheight.sample(r),
         };
         let k = height - fh;
@@ -4670,11 +4675,11 @@ impl Features {
                 }
             }
             FolK::MegaPine => {
-                let crown = t.extra.sample(r).max(1);
+                // MegaPineFoliagePlacer.createFoliage: 半径は 上からの段 / 葉の高さ × 3.5 だけ広がる（crown_height は葉の高さで使い済み）
                 let mut m = 0;
                 for n in pos.1 - fh + offset..=pos.1 + offset {
                     let o = pos.1 - n;
-                    let p = rad + (o as f32 / fh.max(1) as f32 * crown as f32).floor() as i32;
+                    let p = rad + (o as f32 / fh.max(1) as f32 * 3.5).floor() as i32;
                     let q = if o > 0 && p == m && (n & 1) == 0 { p + 1 } else { p };
                     self.row(w, r, t, (pos.0, n, pos.2), q, 0, dbl);
                     m = p;

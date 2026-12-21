@@ -7,7 +7,8 @@
 //! - 波: 難しさで 3/5/7 回、強さ 2 以上なら最後にもう 1 回。中身は Java の表（ピリジャー・ヴィンディケーター・エヴォーカー・ウィッチ・ラヴェジャー）。
 //!   村の中心から 24〜32 ブロック離れた地面に湧き、プレイヤーを狙い（いまの AI の型）、いなければ近くの村人へ歩いて殴る。
 //! - ボスバー（BossEvent 74・赤）: 中心から 96 ブロック以内の人へ。残りの体力の割合、波の合間は溜まっていく。
-//! - 勝ち: 最後の波を倒す → 近くの人に村の英雄（強さ = 強さ-1、40 分）。負け: 始めにいた村人が全員死ぬ・40 分たつ。
+//! - 勝ち: 最後の波を倒す → 近くの人に村の英雄（強さ = 強さ-1、40 分）。負け: 始めにいた村人が全員死ぬ・40 分たつ・
+//!   村が無くなる（中心のまわりのベッドが 0。village_gone。12/19 #1545）。
 //! - パトロール: 10〜11 分に 1 回、夜に 1/5 で、地上のだれかから 24〜48 ブロック離れた所（村でない）に 2〜5 体。先頭が隊長。
 //!
 //! - 隊長: 波ごとに先頭の 1 体（ピリジャーかヴィンディケーター）・パトロールの先頭。頭に不吉な旗（MobArmorEquipment の頭。banner の Type 1）。
@@ -189,6 +190,20 @@ impl Raids {
     }
 }
 
+/// 村が無くなったか: 中心のまわり（横 80・縦 ±64。襲撃を始めるときの is_village の 5×5 チャンクより広く）にベッドが 1 つも無い。
+/// 統合版: 村に数えられなくなる（持ち主のいるベッド・鐘・仕事場のブロックがすべて壊された）と襲撃は「Raid - Defeat」で終わる
+/// （https://minecraft.wiki/w/Raid の Defeat。2026-12-19 に読んだ）。仕事場だけの建物は統合版では村にならない
+/// （https://minecraft.wiki/w/Village_mechanics）ので、ベッドが 0 なら無くなったとみなす（推測。BDS では未確かめ）。
+/// 中心のチャンクをまだ調べていない（spots に無い）ときは分からないので false。
+pub fn village_gone(spots: &super::spots::Spots, c: [f32; 3]) -> bool {
+    use super::spots::Kind;
+    let cb = [c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32];
+    if spots.known(0, cb).is_none() {
+        return false;
+    }
+    spots.near_f(0, c, 80.0, 64.0, |k| k == Kind::Bed).is_empty()
+}
+
 /// 村人の数（中心から 64 ブロック・地上）
 fn villagers_near(m: &Mobs, c: [f32; 3]) -> Vec<(u64, [f32; 3])> {
     m.list
@@ -198,13 +213,47 @@ fn villagers_near(m: &Mobs, c: [f32; 3]) -> Vec<(u64, [f32; 3])> {
         .collect()
 }
 
-/// 地面の上（その列のいちばん上のブロックの 1 つ上）。水・溶岩なら None
-fn ground(shared: &Shared, x: i32, z: i32) -> Option<[f32; 3]> {
+/// 襲撃者・パトロールが立てない床（minecraft.wiki「Raid」統合版: 湧く床は「葉と足場以外のブロック（上に空きがあること）」。
+/// レッドストーンの部品・柵・ベッドのような変わった物でもよい）
+fn raid_floor_bad(shared: &Shared, h: u32) -> bool {
+    let n = crate::game::blocks::state::short(&shared.blocks, h);
+    n.ends_with("leaves") || n == "scaffolding"
+}
+
+/// 襲撃の波の湧く所: その列で、村の中心の高さ ±16 の中（minecraft.wiki「Raid」統合版: 村の中心の 128×32×128 の中・地上でも地下でもよい）の、
+/// 上から見ていちばん高い「下が立てる床（葉・足場でない）・体の 2 マスが空き・水や溶岩でない」所。無ければ None。
+/// 前は列のいちばん上のブロックの上に置いていて、木の葉の上にも湧き、地下の村でも地上に湧いていた（12/19 #1545 資源1 の襲撃者トラップ）
+fn wave_spot(m: &mut Mobs, shared: &Shared, x: i32, z: i32, cy: i32) -> Option<[f32; 3]> {
+    let t = m.terrain_in(0);
+    for y in ((cy - 16)..=(cy + 16)).rev() {
+        let below = [x, y - 1, z];
+        if !t.passable(shared, [x, y, z]) || !t.passable(shared, [x, y + 1, z]) || t.is_water(shared, [x, y, z]) || t.is_water(shared, [x, y + 1, z]) {
+            continue;
+        }
+        if !t.standable(shared, below) || t.is_water(shared, below) {
+            continue;
+        }
+        let h = t.block(shared, below);
+        if raid_floor_bad(shared, h) {
+            continue;
+        }
+        return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
+    }
+    None
+}
+
+/// パトロールの湧く所（地上: その列のいちばん上のブロックの 1 つ上）。水・溶岩・自然に湧かない床（葉・ガラスなど。spawn::floor_ok）・
+/// 体の 2 マスがふさがっている所なら None（BDS の spawn_rules/pillager_patrol.json は spawns_on_surface。湧く床の決まりはほかのモブと同じ）
+fn ground(m: &mut Mobs, shared: &Shared, x: i32, z: i32) -> Option<[f32; 3]> {
     let w = shared.world_in(0)?;
     let y = w.top_y(x, z, &shared.blocks, shared.air, shared.fallback_block)?;
     let top = w.block_at([x, y, z], &shared.blocks, shared.air, shared.fallback_block)?;
     let n = crate::game::blocks::state::short(&shared.blocks, top);
     if n.contains("water") || n.contains("lava") {
+        return None;
+    }
+    let t = m.terrain_in(0);
+    if !t.standable(shared, [x, y, z]) || !super::spawn::floor_ok(t, shared, [x, y, z]) || !t.passable(shared, [x, y + 1, z]) || !t.passable(shared, [x, y + 2, z]) {
         return None;
     }
     Some([x as f32 + 0.5, (y + 1) as f32, z as f32 + 0.5])
@@ -493,10 +542,11 @@ fn tick_one(m: &mut Mobs, raid: &mut Raid, shared: &Shared, sessions: &mut HashM
     // 1 秒に 1 回: 村人を狙う・負けの判定
     if now % 20 == 11 {
         let vil = villagers_near(m, raid.center);
-        if (raid.villagers_at_start > 0 && vil.is_empty()) || raid.age > RAID_TIMEOUT {
+        let gone = village_gone(&m.newworld.spots, raid.center);
+        if (raid.villagers_at_start > 0 && vil.is_empty()) || raid.age > RAID_TIMEOUT || gone {
             set_bar(raid, sessions, out, "Raid - Defeat", 0.0);
             raid.end = Some((false, 200));
-            eprintln!("襲撃: 負け（村人 {}・{} tick）", vil.len(), raid.age);
+            eprintln!("襲撃: 負け（村人 {}・{} tick・村が無くなった {gone}）", vil.len(), raid.age);
             return true;
         }
         let mut hits: Vec<(u64, f32, [f32; 3])> = vec![];
@@ -544,11 +594,11 @@ fn spawn_wave(m: &mut Mobs, raid: &mut Raid, shared: &Shared, rng: &mut Rng, dif
     let idx = if raid.wave > normal { normal } else { raid.wave }.clamp(1, 7) as usize;
     let c = raid.center;
     let mut at = None;
-    for _ in 0..10 {
+    for _ in 0..20 {
         let a = rng.f32() * std::f32::consts::TAU;
         let d = 24.0 + rng.f32() * 8.0;
         let (x, z) = ((c[0] + a.cos() * d).floor() as i32, (c[2] + a.sin() * d).floor() as i32);
-        if let Some(p) = ground(shared, x, z) {
+        if let Some(p) = wave_spot(m, shared, x, z, c[1].floor() as i32) {
             at = Some(p);
             break;
         }
@@ -568,7 +618,9 @@ fn spawn_wave(m: &mut Mobs, raid: &mut Raid, shared: &Shared, rng: &mut Rng, dif
             };
         }
         for _ in 0..n {
-            let p = [at[0] + rng.f32() * 4.0 - 2.0, at[1], at[2] + rng.f32() * 4.0 - 2.0];
+            // まとまって湧く: 見つけた所のまわり ±2 の列で、同じ決まりの所（無ければ見つけた所）
+            let (bx, bz) = (at[0].floor() as i32 + rng.range(-2, 2), at[2].floor() as i32 + rng.range(-2, 2));
+            let p = wave_spot(m, shared, bx, bz, at[1].floor() as i32).filter(|q| (q[1] - at[1]).abs() <= 2.0).unwrap_or(at);
             let yaw = (c[2] - p[2]).atan2(c[0] - p[0]).to_degrees() - 90.0;
             let rid = m.spawn(shared, def, p, yaw, true);
             if let Some(x) = m.list.get_mut(&rid) {
@@ -634,11 +686,12 @@ pub fn patrol(m: &mut Mobs, r: &mut Raids, shared: &Shared, rng: &mut Rng, diffi
     if r.is_village(shared, x >> 4, z >> 4) {
         return 0;
     }
-    let Some(at) = ground(shared, x, z) else { return 0 };
+    let Some(at) = ground(m, shared, x, z) else { return 0 };
     let Some(def) = def_index("minecraft:pillager") else { return 0 };
     let n = (difficulty + 1 + rng.range(0, 1)).clamp(2, 5);
     for i in 0..n {
-        let q = [at[0] + rng.f32() * 4.0 - 2.0, at[1], at[2] + rng.f32() * 4.0 - 2.0];
+        let (bx, bz) = (at[0].floor() as i32 + rng.range(-2, 2), at[2].floor() as i32 + rng.range(-2, 2));
+        let q = ground(m, shared, bx, bz).filter(|q| (q[1] - at[1]).abs() <= 2.0).unwrap_or(at);
         let rid = m.spawn(shared, def, q, rng.f32() * 360.0, false);
         if i == 0 {
             r.captains.insert(rid);
@@ -764,6 +817,33 @@ pub fn fang_at(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Ses
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn village_gone_rules() {
+        use crate::game::mobs::spots::{Kind, Spots};
+        let c = [8.5, 64.0, 8.5];
+        let mut sp = Spots::default();
+        // 中心のチャンクを調べていない → 分からないので終わらせない
+        assert!(!village_gone(&sp, c));
+        sp.mark_scanned(0, 0, 0);
+        // 調べた・ベッドが無い → 村が無い
+        assert!(village_gone(&sp, c));
+        // 仕事場と鐘だけ → 村が無い（統合版は仕事場だけでは村にならない）
+        sp.at.insert((0, [10, 64, 10]), Kind::Job(1));
+        sp.at.insert((0, [12, 64, 10]), Kind::Bell);
+        assert!(village_gone(&sp, c));
+        // 横 80・縦 64 の外のベッドは数えない（ネザーのベッドも）
+        sp.at.insert((0, [100, 64, 8]), Kind::Bed);
+        sp.at.insert((0, [8, 140, 8]), Kind::Bed);
+        sp.at.insert((-1, [8, 64, 8]), Kind::Bed);
+        assert!(village_gone(&sp, c));
+        // 中のベッドが 1 つでもあれば続く
+        sp.at.insert((0, [60, 30, 40]), Kind::Bed);
+        assert!(!village_gone(&sp, c));
+        // そのベッドを壊す → 終わる
+        sp.at.remove(&(0, [60, 30, 40]));
+        assert!(village_gone(&sp, c));
+    }
 
     #[test]
     fn wave_table() {

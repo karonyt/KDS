@@ -50,6 +50,35 @@ pub fn server_only_key(k: &str) -> bool {
     k == "karo_dp" || k == super::item_dp::BDS_KEY || k == super::item_dp::SHADOW_KEY || k == super::bundle::CONTENT || k == super::bundle::WEIGHT
 }
 
+/// 入れ子の品（シュルカーボックスの tag.Items[].tag など）からも、サーバーだけの NBT を落とす。
+/// 12/19 Earth #0116: 白いシュルカーボックスにバックパック 24 個（中身は各 karo_dp）を入れた人の品が 1.8 MB になり、
+/// 上の段の karo_dp しか落としていなかったため丸ごと送っていた。その人は入る途中（ワールドを生成中）で止まり続けた。
+pub fn strip_server_only(v: &Value) -> Value {
+    match v {
+        Value::Compound(c) => Value::Compound(Compound(
+            c.0.iter().filter(|(k, _)| !server_only_key(k)).map(|(k, v)| (k.clone(), strip_server_only(v))).collect(),
+        )),
+        Value::List(t, l) if *t == 10 => Value::List(*t, l.iter().map(strip_server_only).collect()),
+        _ => v.clone(),
+    }
+}
+
+/// ブロックエンティティ（チェスト・樽・シュルカーボックスなどの Items）をクライアントへ送るときに、入っている品の
+/// 動的プロパティ（karo_dp・BDS の DynamicProperties・合わせたときの元の値）を落とす。品のパケット（write_extra）と同じ決まり。
+/// 12/21 Earth: 地形（SubChunk）とブロックの更新（BlockActorData）では落としておらず、バックパックの入った箱のあるチャンクは
+/// 1 つの SubChunk が 0.6 MB を超え、受け取ったクライアントが数秒固まっていた（BDS も箱の Items は送るが、品の動的プロパティは送らない）。
+/// バンドルの中身は残す（箱の中の品の見た目に要るかもしれないので、BDS と比べるまで変えない）。
+pub fn strip_dp_for_client(v: &Value) -> Value {
+    fn dp_key(k: &str) -> bool {
+        k == "karo_dp" || k == super::item_dp::BDS_KEY || k == super::item_dp::SHADOW_KEY
+    }
+    match v {
+        Value::Compound(c) => Value::Compound(Compound(c.0.iter().filter(|(k, _)| !dp_key(k)).map(|(k, v)| (k.clone(), strip_dp_for_client(v))).collect())),
+        Value::List(t, l) if *t == 10 => Value::List(*t, l.iter().map(strip_dp_for_client).collect()),
+        _ => v.clone(),
+    }
+}
+
 /// ItemInstance・Item の後ろにつく「付け足し」（NBT など）を読む。
 pub fn parse_extra(b: &[u8]) -> Option<Compound> {
     let mut r = Reader::new(b);
@@ -80,7 +109,7 @@ pub fn write_extra(w: &mut Writer, nbt: &Option<Compound>, shield: bool) {
         Compound(
             n.0.iter()
                 .filter(|(k, _)| k != "CanPlaceOn" && k != "CanDestroy" && !server_only_key(k))
-                .cloned()
+                .map(|(k, v)| (k.clone(), strip_server_only(v)))
                 .collect(),
         )
     });
@@ -268,6 +297,7 @@ pub struct Brew {
 ///   BDS 1.26.70.3 で測った（tools/use-cmp/torchsup.py。setblock の既定 weirdo 0 は東の面が固い）: 0 東・1 西・2 南・3 北が高い側（背の面）。
 ///   none は背の面だけ、inner_left は背と時計回りの隣、inner_right は背と反時計回りの隣、outer は横の面なし。上下は upside_down_bit。
 /// - 棚（*_shelf）: 表に固い面が無かった。BDS は背の面（cardinal_direction の反対）だけ固い（既定 south → 北の面。上は固くない）。
+/// - 開いたトラップドア: 表は固い面の向きが板の位置とずれていた（鉄は固い面なし）。板の寄っている側だけ固い（#1573）。
 fn fix_solid(name: &str, states: &Compound) -> Option<[bool; 6]> {
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
     // 面の番号: 2 北・3 南・4 西・5 東。時計回り: 北→東→南→西
@@ -315,6 +345,25 @@ fn fix_solid(name: &str, states: &Compound) -> Option<[bool; 6]> {
         }
         return Some(a);
     }
+    // 開いたトラップドア: 板が寄っている側の面だけが固い（#1573 12/19）。
+    // 表（dragonfly）は当たりの箱と固い面の向きが食い違っていた（direction 0 の箱は西の縁なのに東の面・1 は南・3 は西が固い。
+    // 鉄のトラップドアは固い面なし）。そのため Earth 632,81,-5405 で、西寄りに開いた（direction 0）トラップドアの東隣の柵が
+    // 西へつながり、腕が何段も出た。
+    // direction は 0 西・1 東・2 北・3 南の縁（minecraft.wiki Trapdoor の Bedrock の block states）。
+    // BDS 1.26.70.3 で測った（tools/use-cmp/fence1573）: 柵は、開いた板が自分の側に寄っているトラップドア（木・鉄とも）にだけつながる。
+    // 閉じたトラップドア（上下とも）・離れた側に寄った板・ドア（開き閉め・4 向き）にはつながらない。閉じたものは表のまま
+    if short.ends_with("trapdoor") && matches!(states.get("open_bit"), Some(Value::Byte(1))) {
+        let face = match states.get("direction")? {
+            Value::Int(0) => 4,
+            Value::Int(1) => 5,
+            Value::Int(2) => 2,
+            Value::Int(3) => 3,
+            _ => return None,
+        };
+        let mut a = [false; 6];
+        a[face] = true;
+        return Some(a);
+    }
     if short.ends_with("_shelf") {
         let back = match states.get("minecraft:cardinal_direction") {
             Some(Value::String(v)) => match v.as_str() {
@@ -355,6 +404,24 @@ mod fix_solid_tests {
         c.insert("minecraft:cardinal_direction".to_string(), Value::String("south".into()));
         assert_eq!(fix_solid("minecraft:oak_shelf", &c), Some([false, false, true, false, false, false]));
         assert_eq!(fix_solid("minecraft:stone", &Compound::new()), None);
+    }
+
+    #[test]
+    fn open_trapdoor_panel_side() {
+        // #1573: direction 0 西・1 東・2 北・3 南の縁に板が寄る（BDS 1.26.70.3 でその面に柵がつながる）
+        let td = |d: i32, open: i8| {
+            let mut c = Compound::new();
+            c.insert("direction".to_string(), Value::Int(d));
+            c.insert("open_bit".to_string(), Value::Byte(open));
+            c.insert("upside_down_bit".to_string(), Value::Byte(0));
+            c
+        };
+        assert_eq!(fix_solid("minecraft:spruce_trapdoor", &td(0, 1)), Some([false, false, false, false, true, false]));
+        assert_eq!(fix_solid("minecraft:spruce_trapdoor", &td(1, 1)), Some([false, false, false, false, false, true]));
+        assert_eq!(fix_solid("minecraft:iron_trapdoor", &td(2, 1)), Some([false, false, true, false, false, false]));
+        assert_eq!(fix_solid("minecraft:trapdoor", &td(3, 1)), Some([false, false, false, true, false, false]));
+        // 閉じたものは表のまま
+        assert_eq!(fix_solid("minecraft:spruce_trapdoor", &td(0, 0)), None);
     }
 }
 
@@ -535,6 +602,13 @@ impl Tables {
                         }
                     }
                 }
+                // 泡の柱: 表（dragonfly）は丸ごとの箱・全面固い。中身は水（2 層目も水）で、モブ・投げた物・落ちた物は中へ入る。
+                // 丸ごとの箱のままだと、モブの当たりでは壁・天井になり、水流で運ばれたゾンビピグリンが泡の柱の手前（-3223.3）で止まり、
+                // 柱の中のモブも持ち上がらなかった（12/18 #1566 資源2 2501,-3219 のピグリントラップ。BDS 1.26.70.3 では柱に入って天井まで上がる）
+                "minecraft:bubble_column" => {
+                    p.boxes.clear();
+                    p.solid = [false; 6];
+                }
                 // 醸造台: 表は台（0.125）と棒（1.0）。BDS は真ん中の棒の 0.875 にだけ当たり、台の上（端から 0.2・0.1）は床まで落ちる
                 "minecraft:brewing_stand" => p.boxes = vec![[0.4375, 0.0, 0.4375, 0.5625, 0.875, 0.5625]],
                 _ => {}
@@ -616,6 +690,9 @@ impl Tables {
                 "bush" => DropFix::Plant("minecraft:bush", 1, 1),
                 "pale_hanging_moss" => DropFix::Plant("minecraft:pale_hanging_moss", 1, 1),
                 "seagrass" => DropFix::Plant("minecraft:seagrass", 1, 0),
+                // 小さなドリップリーフ: ハサミだけが自分を落とす（下半分だけ。上半分は 0 で、2 つ落ちない）
+                // minecraft.wiki「Small Dripleaf」: Shears are the only tool that drops the block itself
+                "small_dripleaf_block" => DropFix::Plant("minecraft:small_dripleaf_block", if int("upper_block_bit") == 1 { 0 } else { 1 }, 0),
                 "glow_lichen" => DropFix::Plant("minecraft:glow_lichen", (states.int("multi_face_direction_bits").unwrap_or(0) as u32).count_ones() as u8, 0),
                 "sculk_vein" => DropFix::Plant("minecraft:sculk_vein", 0, (states.int("multi_face_direction_bits").unwrap_or(0) as u32).count_ones() as u8),
                 "infested_stone" => DropFix::SilkAs("minecraft:stone"),
@@ -644,6 +721,25 @@ impl Tables {
         let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, fortune, recipes: HashMap::new(), user_data_recipes: Default::default(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), addon_foods: HashMap::new(), replaced: Default::default(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
         t.load_recipes(&v.recipes, remap);
         t.load_creative(creative);
+        // クリエイティブの一覧の見本のうち、BDS が /give・落とし物・ブロックを選ぶ（ピック）で使わない状態の物は、BDS の使う状態に直す。
+        // BDS 1.26.70.3 で全部のブロックのアイテム（1042 種）を give して測ると、違ったのはこの 4 つだけ（一覧は見本の向き:
+        // ドロッパー・ディスペンサーは facing_direction 3、ピストンは 1。BDS が渡すのは facing_direction 0）。
+        // 12/19 #1588・#1545「ドロッパーが重ねられない」: KDS は一覧の向きで渡していたので、BDS のころに手に入れた物（保存の Block が向き 0）と
+        // 統合版の中では別の物になり、重ならなかった（tools: ticket-ops/incident-1588/swimdrop）
+        for (name, states) in [
+            ("minecraft:dropper", &[("facing_direction", Value::Int(0)), ("triggered_bit", Value::Byte(0))][..]),
+            ("minecraft:dispenser", &[("facing_direction", Value::Int(0)), ("triggered_bit", Value::Byte(0))][..]),
+            ("minecraft:piston", &[("facing_direction", Value::Int(0))][..]),
+            ("minecraft:sticky_piston", &[("facing_direction", Value::Int(0))][..]),
+        ] {
+            if let Some(&i) = t.by_name.get(name) {
+                let mut c = Compound::new();
+                for (k, v) in states {
+                    c.insert(*k, v.clone());
+                }
+                t.item_blocks.insert((t.items[i].id, 0), crate::data::network_block_hash(name, &c));
+            }
+        }
         for c in t.creative.values() {
             if c.block_rid != 0 {
                 t.item_blocks.entry((c.id, c.meta)).or_insert(c.block_rid);
@@ -1063,6 +1159,51 @@ impl Tables {
     }
 }
 
+/// #1598「トマトなどの作物を棚に飾ると、芽・葉（植えたときのブロック）の形で見える」:
+/// 行動パックの minecraft:block_placer で、自分と別の名前のブロックを置くアイテム（mc:sesame → mc:sesame_crop など）。
+/// これらはブロックのアイテムではないので、保存・送る形（Items の 1 つ）に Block を付けない。
+/// - Minecraft Wiki「Bedrock Edition level format/Item format」: Block は "(May not exist) What block is placed when placing a block item."
+/// - BDS 1.26.70.3 で測った（ticket-ops/incident-1598・12/19）: block_placer の物を棚に置くと Items の物は Name・Count・Damage・WasPickedUp だけ。
+///   石は Block 付き・小麦の種は Block なし。KDS は Block {name: mc:sesame_crop} を付けていて、クライアントは棚の上をそのブロックの形で描いた
+///   （同じ Items を持つ額縁なども同じ）。replace_block_item（アイテムとブロックが同じ名前）の物は対象外
+static PLACER_ONLY: std::sync::RwLock<std::collections::BTreeSet<String>> = std::sync::RwLock::new(std::collections::BTreeSet::new());
+
+/// 行動パックを読んだときに足す（addon.rs）
+pub fn add_placer_only(name: &str) {
+    PLACER_ONLY.write().unwrap().insert(name.to_string());
+}
+
+pub fn is_placer_only(name: &str) -> bool {
+    PLACER_ONLY.read().unwrap().contains(name)
+}
+
+/// NBT の中の物（Name を持つ Compound）から、block_placer だけの物の Block を外す（入れ物の中・入れ子も見る）。
+/// 前に保存した物（Block 付き）をクライアントへ送るとき用。外したら true
+pub fn strip_placer_block(v: &mut Value) -> bool {
+    let set = PLACER_ONLY.read().unwrap();
+    if set.is_empty() {
+        return false;
+    }
+    fn walk(v: &mut Value, set: &std::collections::BTreeSet<String>) -> bool {
+        match v {
+            Value::Compound(c) => {
+                let mut hit = false;
+                if c.str("Name").is_some_and(|n| set.contains(n)) && c.get("Block").is_some() {
+                    c.0.retain(|(k, _)| k != "Block");
+                    hit = true;
+                }
+                for (_, x) in c.0.iter_mut() {
+                    hit |= walk(x, set);
+                }
+                hit
+            }
+            Value::List(_, l) => l.iter_mut().fold(false, |h, x| walk(x, set) | h),
+            _ => false,
+        }
+    }
+    walk(v, &set)
+}
+
 /// エンチャントにシルクタッチ（id 16）があるか。
 pub fn has_silk_touch(nbt: &Compound) -> bool {
     match nbt.get("ench") {
@@ -1090,6 +1231,52 @@ mod drop_names {
             }
         }
         assert!(bad.is_empty(), "アイテム表に無い名前: {bad:?}");
+    }
+    /// #1598: 棚の Items の中の block_placer だけの物から Block を外す（石の Block・空の枠はそのまま）
+    #[test]
+    fn strip_placer_block_shelf() {
+        add_placer_only("mc:test_sesame_1598");
+        let item = |name: &str, blk: Option<&str>| {
+            let mut c = Compound::new();
+            c.insert("Count", Value::Byte(1));
+            c.insert("Name", Value::String(name.into()));
+            if let Some(b) = blk {
+                c.insert("Block", Value::Compound(Compound::new().with("name", Value::String(b.into()))));
+            }
+            Value::Compound(c)
+        };
+        let mut be = Compound::new();
+        be.insert("id", Value::String("Shelf".into()));
+        be.insert("Items", Value::List(10, vec![item("mc:test_sesame_1598", Some("mc:test_sesame_crop")), item("minecraft:stone", Some("minecraft:stone")), item("", None)]));
+        let mut v = Value::Compound(be);
+        assert!(strip_placer_block(&mut v));
+        let Value::Compound(be) = &v else { panic!() };
+        let Some(Value::List(_, l)) = be.get("Items") else { panic!() };
+        let has_block = |i: usize| matches!(&l[i], Value::Compound(c) if c.get("Block").is_some());
+        assert!(!has_block(0));
+        assert!(has_block(1));
+        assert!(!strip_placer_block(&mut v));
+    }
+    /// 1588: ドロッパー・ディスペンサー・ピストンのアイテムのブロックは向き 0（BDS 1.26.70.3 の /give・ピックで測った番号）。
+    /// クリエイティブの一覧の物（見本の向き）はそのまま
+    #[test]
+    fn item_block_dropper_facing_zero() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        assert_eq!(t.item_block("minecraft:dropper", 0), 894753366);
+        assert_eq!(t.item_block("minecraft:dispenser", 0) as i32, crate::data::network_block_hash("minecraft:dispenser", &{
+            let mut c = Compound::new();
+            c.insert("facing_direction", Value::Int(0));
+            c.insert("triggered_bit", Value::Byte(0));
+            c
+        }) as i32);
+        let b = crate::data::Blocks::load();
+        for n in ["minecraft:dropper", "minecraft:dispenser", "minecraft:piston", "minecraft:sticky_piston"] {
+            let st = b.by_hash(t.item_block(n, 0)).expect(n);
+            assert_eq!(st.name, n);
+            assert_eq!(st.states.int("facing_direction"), Some(0), "{n}");
+        }
+        let dropper = t.by_name("minecraft:dropper").unwrap().id;
+        assert!(t.creative.values().any(|c| c.id == dropper && c.block_rid as i32 == -1277280225));
     }
     #[test]
     fn drops_that_differ_from_the_table() {
@@ -1172,4 +1359,44 @@ fn arm_boxes(b: &serde_json::Value) -> Vec<[f32; 6]> {
         rod[ax + 3] = 1.0;
     }
     vec![plate, rod]
+}
+
+#[cfg(test)]
+mod nested_dp_tests {
+    use super::*;
+    use crate::proto::io::Writer;
+
+    /// #0116: シュルカーボックスの中の品の karo_dp も送らない
+    #[test]
+    fn nested_karo_dp_not_sent() {
+        let big = "x".repeat(100_000);
+        let inner = Compound::new()
+            .with("Name", Value::String("mc:backpack".into()))
+            .with("tag", Value::Compound(Compound::new().with("karo_dp", Value::String(big.clone())).with("display", Value::Compound(Compound::new()))));
+        let items = Value::List(10, (0..24).map(|_| Value::Compound(inner.clone())).collect());
+        let top = Compound::new().with("Items", items).with("karo_dp", Value::String(big));
+        let mut w = Writer::new();
+        write_extra(&mut w, &Some(top), false);
+        let out = w.into_inner();
+        assert!(out.len() < 5_000, "送る大きさ {}", out.len());
+        assert!(!out.windows(7).any(|x| x == b"karo_dp"));
+        assert!(out.windows(11).any(|x| x == b"mc:backpack"));
+    }
+
+    /// 12/21: 箱（ブロックエンティティ）の Items の品の動的プロパティは送らない。品の名前・数・ほかの tag は残す
+    #[test]
+    fn block_entity_items_dp_not_sent() {
+        let big = "x".repeat(100_000);
+        let inner = Compound::new()
+            .with("Name", Value::String("mc:backpack".into()))
+            .with("Count", Value::Byte(1))
+            .with("tag", Value::Compound(Compound::new().with("karo_dp", Value::String(big.clone())).with(super::super::item_dp::BDS_KEY, Value::String(big.clone())).with("display", Value::Compound(Compound::new().with("Name", Value::String("かばん".into()))))));
+        let be = Value::Compound(Compound::new().with("id", Value::String("Chest".into())).with("Items", Value::List(10, (0..24).map(|_| Value::Compound(inner.clone())).collect())));
+        let Value::Compound(c) = strip_dp_for_client(&be) else { panic!("箱が Compound でない") };
+        let out = crate::proto::nbt::to_bytes(crate::proto::nbt::Enc::Network, &c);
+        assert!(out.len() < 5_000, "送る大きさ {}", out.len());
+        assert!(!out.windows(7).any(|x| x == b"karo_dp"));
+        assert!(out.windows(11).any(|x| x == b"mc:backpack"));
+        assert!("かばん".as_bytes().len() > 0 && out.windows("かばん".len()).any(|x| x == "かばん".as_bytes()));
+    }
 }

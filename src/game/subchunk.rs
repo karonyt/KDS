@@ -48,11 +48,21 @@ pub fn class(sh: &Shared, rid: u32) -> u8 {
     if liquid { 1 } else { 3 }
 }
 
-/// LevelChunk（要求方式）。チャンクが無ければ None
-pub fn level_chunk(sh: &Shared, dim: i32, x: i32, z: i32) -> std::io::Result<Option<Vec<u8>>> {
+/// LevelChunk（要求方式）。チャンクが無ければ None。
+/// cache: クライアントのキャッシュ（blobcache.rs）で送る相手。BDS と同じく、バイオームを blob 1 つにして中身は縁の 1 バイトだけ
+pub fn level_chunk(sh: &Shared, dim: i32, x: i32, z: i32, cache: Option<u64>) -> std::io::Result<Option<Vec<u8>>> {
     let Some(w) = sh.world_in(dim) else { return Ok(None) };
     let pos = ChunkPos { x, z, dim };
-    Ok(w.network_parts(pos, &sh.blocks, sh.air, sh.fallback_block, None)?.map(|p| pk::level_chunk_request(x, z, dim, p.count as i32, &p.biomes)))
+    Ok(w.network_parts(pos, &sh.blocks, sh.air, sh.fallback_block, None)?.map(|p| match cache {
+        // biomes の最後の 1 バイトは縁（border blocks の数 0）
+        Some(conn) if p.biomes.len() > 1 => {
+            let (bio, border) = p.biomes.split_at(p.biomes.len() - 1);
+            let h = super::blobcache::xxh64(bio);
+            super::blobcache::put(conn, vec![(h, bio.to_vec())]);
+            pk::level_chunk_request_blobs(x, z, dim, p.count as i32, &[h], border)
+        }
+        _ => pk::level_chunk_request(x, z, dim, p.count as i32, &p.biomes),
+    }))
 }
 
 /// 列ごとの上（y+1）から、サブチャンク base のところの高さの地図（-1 下・16 上）と種類
@@ -78,14 +88,16 @@ fn height_map(tops: &[i32; 256], base: i32) -> (u8, Option<[[i8; 16]; 16]>) {
 }
 
 /// SubChunkRequest の返事。sent(x, z) はそのチャンクを LevelChunk で送ってあるか
-pub fn answer(sh: &Shared, dim: i32, center: [i32; 3], offs: &[[i8; 3]], sent: &dyn Fn(i32, i32) -> bool) -> Vec<u8> {
+/// cache: クライアントのキャッシュで送る相手。成功の区切りは地形を blob にして、中身はブロックエンティティだけ（BDS と同じ）
+pub fn answer(sh: &Shared, dim: i32, center: [i32; 3], offs: &[[i8; 3]], sent: &dyn Fn(i32, i32) -> bool, cache: Option<u64>) -> Vec<u8> {
     let w = sh.world_in(dim);
     let cls = |r: u32| class(sh, r);
     let mut parts: HashMap<(i32, i32), Option<NetParts>> = HashMap::new();
     let mut out = Vec::with_capacity(offs.len());
+    let mut blobs: Vec<(u64, Vec<u8>)> = vec![];
     for &o in offs {
         let (cx, sy, cz) = (center[0] + o[0] as i32, center[1] + o[1] as i32, center[2] + o[2] as i32);
-        let none = |result| SubEntry { offset: o, result, payload: None, hm: (0, None), rhm: (0, None) };
+        let none = |result| SubEntry { offset: o, result, payload: None, hm: (0, None), rhm: (0, None), blob: None };
         let Some(w) = w.as_ref() else {
             out.push(none(3));
             continue;
@@ -110,27 +122,39 @@ pub fn answer(sh: &Shared, dim: i32, center: [i32; 3], offs: &[[i8; 3]], sent: &
         let rhm_full = height_map(&tops[1], base);
         let rhm = if rhm_full == hm && hm.0 == 1 { (4, None) } else { rhm_full };
         let bes: Vec<&Vec<u8>> = p.block_entities.iter().filter(|(y, _)| y.div_euclid(16) == sy).map(|(_, b)| b).collect();
-        let (result, payload) = match &p.subs[i as usize] {
-            Some(b) => {
-                let mut v = b.clone();
-                for be in &bes {
-                    v.extend_from_slice(be);
-                }
-                (1, Some(v))
-            }
+        // 地形（区切り）。空気だけでブロックエンティティがあるときは空気 1 種の区切り
+        let terrain = match &p.subs[i as usize] {
+            Some(b) => Some(b.clone()),
             None if !bes.is_empty() => {
                 let mut v = vec![9u8, 1, sy as i8 as u8, 1];
                 let mut ww = crate::proto::io::Writer::new();
                 ww.vari32(sh.air as i32);
                 v.extend_from_slice(&ww.into_inner());
-                for be in &bes {
-                    v.extend_from_slice(be);
-                }
-                (1, Some(v))
+                Some(v)
             }
-            None => (6, None),
+            None => None,
         };
-        out.push(SubEntry { offset: o, result, payload, hm, rhm });
+        let Some(mut terrain) = terrain else {
+            out.push(SubEntry { offset: o, result: 6, payload: None, hm, rhm, blob: None });
+            continue;
+        };
+        let (payload, blob) = match cache {
+            Some(_) => {
+                let h = super::blobcache::xxh64(&terrain);
+                blobs.push((h, terrain));
+                (bes.iter().flat_map(|b| b.iter().copied()).collect(), Some(h))
+            }
+            None => {
+                for be in &bes {
+                    terrain.extend_from_slice(be);
+                }
+                (terrain, None)
+            }
+        };
+        out.push(SubEntry { offset: o, result: 1, payload: Some(payload), hm, rhm, blob });
     }
-    pk::sub_chunk(dim, center, &out)
+    if let Some(conn) = cache {
+        super::blobcache::put(conn, blobs);
+    }
+    pk::sub_chunk_c(cache.is_some(), dim, center, &out)
 }

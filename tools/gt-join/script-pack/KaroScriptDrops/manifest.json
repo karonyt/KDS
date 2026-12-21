@@ -1,0 +1,16 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "KaroScriptDrops",
+    "description": "karo-server の karo.beforeEvents/afterEvents.blockDrops の試験用（gt-join kevdrops）",
+    "uuid": "4434f67d-ffb2-423e-b4ab-3633d8affed3",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 120]
+  },
+  "modules": [
+    { "type": "script", "language": "javascript", "uuid": "adeafcde-30c5-4c39-a11b-4383a470087e", "version": [1, 0, 0], "entry": "scripts/main.js" }
+  ],
+  "dependencies": [
+    { "module_name": "@minecraft/server", "version": "beta" }
+  ]
+}

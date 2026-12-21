@@ -7,6 +7,8 @@
 //! - 鉱石のかたまりは、斜めの線に沿って玉を並べた形。隣のチャンクから始まったかたまりの、こちらへはみ出した分も置く
 //!   （隣のチャンクの乱数を同じ並びで引き直す。条件を見る場所だけ、こちらのチャンクのいちばん近い柱で代える）。
 //! - y が q.heightmap の物は、空気でないいちばん上のすぐ上。下のブロックが may_attach_to の bottom で、そこが空気なら置く。
+//! - 独自バイオームの地表（custom_biome の top・mid）に塗った所は、鉱石が置き換えず、その上にも置かない（BDS では地表を
+//!   地物のあとに塗るように見える: 地表と下 2 段に鉱石が無く、地表の上の目印・作物も無い。server.rs の painted）。
 
 use super::server::Subs;
 use super::Generated;
@@ -238,7 +240,8 @@ impl PackFeat {
     }
 
     /// 仕上げたチャンクに当てる。biome(x, z, y の番号) はそこの統合版のバイオームの番号
-    pub fn apply(&self, g: &Generated, subs: &mut Subs, biome: &dyn Fn(usize, usize, usize) -> u32) {
+    /// painted(x, z, y の番号) は独自バイオームの地表に塗った所（鉱石は置き換えず、その上には置かない）
+    pub fn apply(&self, g: &Generated, subs: &mut Subs, biome: &dyn Fn(usize, usize, usize) -> u32, painted: &dyn Fn(usize, usize, usize) -> bool) {
         let h = g.height as usize;
         let min_sub = g.min_y >> 4;
         let mut at: Vec<Option<usize>> = vec![None; h / 16];
@@ -296,6 +299,9 @@ impl PackFeat {
                                     if !(0..16).contains(&bx) || !(0..16).contains(&bz) || yy < 0 || yy >= h as i32 {
                                         return;
                                     }
+                                    if painted(bx as usize, bz as usize, yy as usize) {
+                                        return;
+                                    }
                                     let Some(si) = at[yy as usize / 16] else { return };
                                     let i = ((bx as usize) << 8) | ((bz as usize) << 4) | (yy as usize & 15);
                                     let cur = subs[si].1[i];
@@ -320,7 +326,7 @@ impl PackFeat {
                                     here = air;
                                 }
                                 let free = if replace.is_empty() { here == air } else { replace.binary_search(&here).is_ok() };
-                                if !free || (!bottom.is_empty() && bottom.binary_search(&cell(subs, yi - 1)).is_err()) {
+                                if !free || painted(cx, cz, yi - 1) || (!bottom.is_empty() && bottom.binary_search(&cell(subs, yi - 1)).is_err()) {
                                     continue;
                                 }
                                 let si = match at[yi / 16] {

@@ -161,12 +161,16 @@ pub(crate) mod events;
 pub(crate) mod entity_more;
 mod item_more;
 pub(crate) mod world1;
+/// 入れ替え・移動の前に、出している図形（TextPrimitive）を消すパケット
+pub use world1::shape_clear_packets;
 pub(crate) mod blockcomp;
 pub(crate) mod feature1;
 pub(crate) mod jigsaw1;
 pub mod sim1;
 mod dims;
 mod fast;
+/// 見る人ごとの見え方（karo.view。host/view.rs）
+mod view;
 
 /// パックの情報（register に渡す）
 pub(super) struct Pk {
@@ -199,6 +203,10 @@ const PARTS: &[(&str, Reg)] = &[
     ("sim1", sim1::register),
     ("dims", dims::register),
     ("fast", fast::register),
+    // karo.display（src/script/kdisplay.rs）
+    ("kdisplay", super::kdisplay::register),
+    // karo.view（src/script/host/view.rs）
+    ("view", view::register),
 ];
 
 pub fn natives<'js>(ctx: &Ctx<'js>, pi: usize) -> Result<Object<'js>> {

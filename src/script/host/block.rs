@@ -308,11 +308,19 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
             let d = dim as i32;
             let (a, b) = (((x0.min(x1)).floor() as i32) >> 4, ((x0.max(x1)).floor() as i32) >> 4);
             let (c, e) = (((z0.min(z1)).floor() as i32) >> 4, ((z0.max(z1)).floor() as i32) >> 4);
+            // 12/18: まだ作っていないチャンク（ワールドに無い）は読むエンティティが無いので、読み終えた扱いにする。
+            // KDS は人のいないティック領域のチャンクを作らないので、前は 600 tick の上限まで待ち、
+            // ダンジョンの生成が 1 区画ごとに 30 秒止まっていた（E 級 121 区画で 1 時間）。ブロックを書くときに地形は作られる。
             with_w(|w| {
+                let world = w.shared.world_in(d);
                 let mut all = true;
                 for cx in a..=b {
                     for cz in c..=e {
-                        all &= w.ents.mobs.chunk_entities_loaded(d, cx, cz);
+                        if w.ents.mobs.chunk_entities_loaded(d, cx, cz) {
+                            continue;
+                        }
+                        let missing = world.is_some_and(|wd| !wd.has_chunk(crate::world::bedrock::ChunkPos { x: cx, z: cz, dim: d }, &w.shared.blocks, w.shared.fallback_block));
+                        all &= missing;
                     }
                 }
                 all

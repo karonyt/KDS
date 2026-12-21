@@ -48,7 +48,7 @@ pub fn note_swing(s: &mut Session) {
 
 /// 相手の箱（足の位置・半分の幅・高さ）と次元
 /// 殴られる側の箱（下の角, 上の角, 次元）。行動パックのモブの custom_hit_test（当たりの箱。Earth のゲートは高さ 36 まで）も含める
-fn target_box(sessions: &HashMap<ConnId, Session>, ents: &crate::game::entities::Entities, target: u64) -> Option<([f32; 3], [f32; 3], i32)> {
+pub(crate) fn target_box(sessions: &HashMap<ConnId, Session>, ents: &crate::game::entities::Entities, target: u64) -> Option<([f32; 3], [f32; 3], i32)> {
     if let Some(t) = sessions.values().find(|s| s.runtime_id == target) {
         let f = [t.position[0], t.position[1] - 1.62, t.position[2]];
         return Some(([f[0] - 0.3, f[1], f[2] - 0.3], [f[0] + 0.3, f[1] + 1.8, f[2] + 0.3], t.dim));
