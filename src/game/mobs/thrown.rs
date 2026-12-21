@@ -640,7 +640,7 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                     // 人が投げた物は、当たってよくない人をすり抜ける（12/20 #1547。arrows.rs と同じ）
                     if t.owner != ConnId::MAX && id != t.owner {
                         let ok = match sessions.get(&t.owner) {
-                            Some(o) => crate::game::combat::pvp_allowed(shared, o, s),
+                            Some(o) => crate::game::combat::pvp_allowed_by(shared, o, s, "projectile"),
                             None => crate::game::combat::pvp_allowed_unknown(shared),
                         };
                         if !ok {

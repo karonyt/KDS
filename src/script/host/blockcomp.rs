@@ -65,8 +65,24 @@ fn info_of(rid: u32) -> Option<std::rc::Rc<Info>> {
     }
 }
 
+/// onPlayerInteract を持つと登録されたコンポーネントの名前（ゲームの tick のスレッドから読む）
+static INTERACT: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+
+/// rid のブロックが onPlayerInteract を登録したコンポーネントを持つか。BDS ではそういうブロックは「触れる」ブロックで、
+/// 素手でも使えば onPlayerInteract が出て、手の物は置かない（茶の木 mc:tea_bush の新芽を摘む。前は素手だと「何も起きなかった」扱いで出なかった）
+pub(crate) fn interacts(rid: u32) -> bool {
+    let g = INTERACT.lock().unwrap();
+    let Some(names) = g.as_ref().filter(|n| !n.is_empty()) else { return false };
+    let Some(a) = crate::game::addon::get() else { return false };
+    let m = a.block_custom.lock().unwrap();
+    m.get(&rid).is_some_and(|(comps, _)| comps.iter().any(|(n, _)| names.contains(n)))
+}
+
 /// JS の registerCustomComponent（name・出来事のビット）
 fn register_name(name: String, bits: u8) {
+    if bits & 32 != 0 {
+        INTERACT.lock().unwrap().get_or_insert_with(HashSet::new).insert(name.clone());
+    }
     WANT.with(|w| *w.borrow_mut().entry(name).or_insert(0) |= bits);
     INFO.with(|m| m.borrow_mut().clear());
     BC.with(|b| b.borrow_mut().scan_built = false);

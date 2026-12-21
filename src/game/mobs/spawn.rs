@@ -423,6 +423,8 @@ pub const NATURAL: &[&str] = &[
     "minecraft:squid",
     "minecraft:dolphin",
     "minecraft:nautilus",
+    // 繁茂した洞窟の池（粘土の上の水）。12/21 まで NATURAL に無く、自然には 1 体も湧かなかった（運営「繁茂の洞窟にウーパールーパーがスポーンしない」）
+    "minecraft:axolotl",
     // 1.26.70: 氷の洞窟・凍った山のフロストバイト
     "minecraft:frostbite",
 ];
@@ -459,6 +461,18 @@ pub struct Spot<'a> {
     pub player_dist: f32,
 }
 
+/// 条件 c がその場所の種類に合うか。
+/// - spawns_underwater の付いた条件は水のマスだけ。spawns_on_surface と一緒に書かれた物（イルカ・イカ・オウムガイ・ドラウンド）は
+///   「水面の水の中」の意味で、陸の地表には湧かない（BDS と同じ。前は浜・島にイルカやイカが湧いた）
+/// - 水のマスは、地上の水（海・川）なら spawns_on_surface の条件、洞窟の水なら spawns_underground の条件（どちらも無いガーディアンはどこでも）
+pub fn place_ok(c: &Cond, water: bool, surface: bool) -> bool {
+    if water {
+        c.water && ((surface && c.surface) || (!surface && c.underground) || (!c.surface && !c.underground))
+    } else {
+        !c.water && ((surface && c.surface) || (!surface && c.underground))
+    }
+}
+
 /// 湧く場所でのモブ選び（重みで）。返すのは (表の番号, 群れの数)。
 /// caps_ok は population の上限、density は表の番号 → まわりの同じ種類の数（地上・洞窟は Spot に合わせて呼ぶ側が分ける）。
 pub fn choose(
@@ -490,17 +504,14 @@ pub fn choose(
             continue;
         }
         for c in &r.conds {
-            // spawns_underwater の付いた条件は水のマスだけ。spawns_on_surface と一緒に書かれた物（イルカ・イカ・オウムガイ・ドラウンド。
-            // population は animal / monster）は「水面の水の中」の意味で、陸の地表には湧かない（BDS と同じ）。
-            // 前は陸の地表で spawns_on_surface だけを見て通し、海のバイオームの浜・島にイルカやイカが湧いていた（12/21 運営のスクショ・12/17 イカが地上）
-            let place_ok = if spot.water { c.water } else { !c.water && ((spot.surface && c.surface) || (!spot.surface && c.underground)) };
-            if !place_ok || c.weight == 0 {
+            if !place_ok(c, spot.water, spot.surface) || c.weight == 0 {
                 continue;
             }
             if c.light.is_some_and(|(lo, hi)| spot.light < lo || spot.light > hi) || c.difficulty.is_some_and(|(lo, hi)| spot.difficulty < lo || spot.difficulty > hi) {
                 continue;
             }
-            if !spot.water && !c.on.is_empty() && !c.on.iter().any(|b| b == below_name) {
+            // 下のブロック（spawns_on_block_filter）。水のマスでも見る: ウーパールーパーは水の底の粘土の上だけ
+            if !c.on.is_empty() && !c.on.iter().any(|b| b == below_name) {
                 continue;
             }
             if c.not_on.iter().any(|b| b == below_name) {
@@ -554,6 +565,28 @@ mod tests {
         let n = BiomeFilter::parse(&serde_json::json!({"none_of": [{"test": "has_biome_tag", "value": "ocean"}]}));
         assert!(n.eval(&tags(&["plains"])));
         assert!(!n.eval(&tags(&["ocean"])));
+    }
+
+    #[test]
+    fn axolotl_cave_water() {
+        let j: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/data/vanilla/1.26.66/bp/spawn_rules/axolotl.json")).unwrap()).unwrap();
+        let (id, r) = Rules::from_bp(&j).unwrap();
+        assert_eq!(id, "minecraft:axolotl");
+        assert!(NATURAL.contains(&"minecraft:axolotl"));
+        let c = &r.conds[0];
+        assert_eq!(c.on, vec!["minecraft:clay".to_string()]);
+        // 洞窟の水だけ（地上の水・洞窟の陸・地上の陸では湧かない）
+        assert!(place_ok(c, true, false));
+        assert!(!place_ok(c, true, true));
+        assert!(!place_ok(c, false, false));
+        assert!(!place_ok(c, false, true));
+        // タラ（地上の水）は洞窟の水には湧かない・ガーディアン（どちらも無い）は両方
+        let j: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/data/vanilla/1.26.66/bp/spawn_rules/cod.json")).unwrap()).unwrap();
+        let c = &Rules::from_bp(&j).unwrap().1.conds[0];
+        assert!(place_ok(c, true, true) && !place_ok(c, true, false));
+        let j: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/data/vanilla/1.26.66/bp/spawn_rules/guardian.json")).unwrap()).unwrap();
+        let c = &Rules::from_bp(&j).unwrap().1.conds[0];
+        assert!(place_ok(c, true, true) && place_ok(c, true, false));
     }
 
     #[test]

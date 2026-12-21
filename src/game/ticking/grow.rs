@@ -319,6 +319,53 @@ pub fn bamboo_neighbour(tk: &mut Tk, p: [i32; 3]) {
 
 // ---- 昆布 ----
 
+/// 芽生えたアメジストの芽の次の段（小→中→大→結晶。結晶は育たない）
+fn bud_next(n: &str) -> Option<&'static str> {
+    Some(match n {
+        "small_amethyst_bud" => "medium_amethyst_bud",
+        "medium_amethyst_bud" => "large_amethyst_bud",
+        "large_amethyst_bud" => "amethyst_cluster",
+        _ => return None,
+    })
+}
+
+/// 芽の向き（block_face）と、芽生えたアメジストから見たその面の向き。並びは FACE_NAMES と同じ
+const BUD_DIRS: [[i32; 3]; 6] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
+
+/// 芽生えたアメジストのランダム tick（minecraft.wiki「Budding Amethyst」: ランダム tick ごとに 1/5 で 6 面から 1 つ選ぶ。
+/// そこが空気か水源なら小さな芽（水源なら水を含む）、その面に付いた同じ向きの芽なら次の段へ。
+/// 芽の block_face は、芽生えたアメジストから芽へ向かう向き（上に付けば up）。
+/// 前は芽生えたアメジストがランダム tick を受けておらず、芽が生えも育ちもしなかった（12/21 かろん報告）
+pub fn budding_random(tk: &mut Tk, p: [i32; 3], _rid: u32) {
+    if tk.rand(5) != 0 {
+        return;
+    }
+    let d = tk.rand(6) as usize;
+    let face = crate::game::blocks::place::FACE_NAMES[d];
+    let q = add(p, BUD_DIRS[d]);
+    let (a, _) = tk.layers(q);
+    if a == UNLOADED {
+        return;
+    }
+    let water = matches!(tk.k.liq(a), Some((Liq::Water, 8, false, _)));
+    if a == tk.air() || water {
+        let Some(b) = of(tk, "small_amethyst_bud", &[("minecraft:block_face", V::S(face))]) else { return };
+        if tk.set(q, b) && water {
+            let w = tk.k.liquid_rid(Liq::Water, 8, false, true);
+            tk.set_l(q, 1, w);
+        }
+        return;
+    }
+    let Some(n) = bud_next(name(tk, a)) else { return };
+    if state::get_s(&tk.sh.blocks, a, "minecraft:block_face") != Some(face) {
+        return;
+    }
+    if let Some(b) = of(tk, n, &[("minecraft:block_face", V::S(face))]) {
+        // 水を含んだ芽は 2 層目の水がそのまま残る
+        tk.set(q, b);
+    }
+}
+
 pub fn kelp_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     let age = gi(tk, rid, "kelp_age");
     if tk.rand(100) >= 15 || age >= 25 {
@@ -955,6 +1002,39 @@ fn grow_tree_feature(tk: &mut Tk, p: [i32; 3], t: Tree) -> Option<bool> {
     if !crate::worldgen::server::get_dim(tk.w.dim).is_some_and(|s| matches!(s, crate::worldgen::server::Server::Vanilla { .. })) {
         return None;
     }
+    // 2×2 の苗木（トウヒ・ジャングル）: 大きな木（Java 26.3 の TreeGrower。トウヒは mega_spruce と mega_pine が半々・ジャングルは mega_jungle_tree）。
+    // 苗木から見て北西・北・西・自分の角の順に 2×2 を探し、見つかれば北西の角に置く（4 本の苗木は空気として読ませる）。
+    // 置けなければ苗木のまま（1 本の木にはしない）。前は 2×2 を見ずに、いつも 1 本ずつの木にしていた（#1621 資源3）
+    if matches!(t, Tree::Spruce | Tree::Jungle) {
+        if let Some(c) = two_by_two(tk, p) {
+            let kind = match t {
+                Tree::Spruce if tk.f() < 0.5 => "minecraft:mega_spruce",
+                Tree::Spruce => "minecraft:mega_pine",
+                _ => "minecraft:mega_jungle_tree",
+            };
+            let saps = [c, add(c, [1, 0, 0]), add(c, [0, 0, 1]), add(c, [1, 0, 1])];
+            let seed = tk.rng.next() as i64;
+            let air = tk.air();
+            let dim = tk.w.dim;
+            let out = {
+                let mut read = |q: [i32; 3]| {
+                    if saps.contains(&q) {
+                        return Some(air);
+                    }
+                    let r = tk.get(q);
+                    (r != UNLOADED).then_some(r)
+                };
+                crate::worldgen::server::place_live(dim, kind, c, seed, (8, 4, 40), false, &mut read)
+            }?;
+            if out.set.is_empty() {
+                return Some(false);
+            }
+            for (q, h, _) in out.set {
+                tk.set(q, h);
+            }
+            return Some(true);
+        }
+    }
     let kind = match t {
         Tree::Oak if tk.f() < 0.1 => "minecraft:fancy_oak",
         Tree::Oak => "minecraft:oak",
@@ -1000,6 +1080,24 @@ fn grow_tree_feature(tk: &mut Tk, p: [i32; 3], t: Tree) -> Option<bool> {
     Some(true)
 }
 
+/// p の苗木を含む同じ苗木の 2×2 の北西の角（Java の TreeGrower と同じく、(0,0)・(0,-1)・(-1,0)・(-1,-1) の順に見る）
+fn two_by_two(tk: &mut Tk, p: [i32; 3]) -> Option<[i32; 3]> {
+    let sap = tk.get(p);
+    let me = name(tk, sap).to_string();
+    for dx in [0, -1] {
+        for dz in [0, -1] {
+            let c = add(p, [dx, 0, dz]);
+            if [[0, 0, 0], [1, 0, 0], [0, 0, 1], [1, 0, 1]].iter().all(|d| {
+                let r = tk.get(add(c, *d));
+                r != UNLOADED && name(tk, r) == me
+            }) {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
 fn grow_tree_possible_wide(tk: &mut Tk, p: [i32; 3], sap: u32) -> bool {
     for dx in [-1, 0] {
         for dz in [-1, 0] {
@@ -1013,4 +1111,25 @@ fn grow_tree_possible_wide(tk: &mut Tk, p: [i32; 3], sap: u32) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod amethyst_tests {
+    use super::*;
+
+    /// 芽は小→中→大→結晶。どの段も block_face を 6 向きとも持つ（向きを合わせて置ける）
+    #[test]
+    fn bud_stages_and_faces() {
+        assert_eq!(bud_next("small_amethyst_bud"), Some("medium_amethyst_bud"));
+        assert_eq!(bud_next("medium_amethyst_bud"), Some("large_amethyst_bud"));
+        assert_eq!(bud_next("large_amethyst_bud"), Some("amethyst_cluster"));
+        assert_eq!(bud_next("amethyst_cluster"), None);
+        let b = crate::data::Blocks::load();
+        for n in ["small_amethyst_bud", "medium_amethyst_bud", "large_amethyst_bud", "amethyst_cluster"] {
+            for f in crate::game::blocks::place::FACE_NAMES {
+                let r = state::of(&b, &format!("minecraft:{n}"), &[("minecraft:block_face", V::S(f))]).unwrap_or_else(|| panic!("{n} {f}"));
+                assert_eq!(state::get_s(&b, r, "minecraft:block_face"), Some(f), "{n} {f}");
+            }
+        }
+    }
 }

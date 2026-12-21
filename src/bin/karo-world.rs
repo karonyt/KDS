@@ -16,6 +16,7 @@
 //!   karo-world subset-multi <db> <次元> <計画> <出す所>   計画の 1 行「名前 cx0 cz0 cx1 cz1」ごとに <出す所>/<名前>/db を作る（同じ名前の行は
 //!                                    1 つの db にまとめる）。1 回読むだけで全部に分ける。チャンク以外は BDS が開くのに要る小さな記録だけ写す
 //!                                    （エンティティ・プレイヤー・地図・村は捨てる。12/19 要塞の湧き場所を BDS で数えるため）
+//!   karo-world bes <world> <cx> <cz>   チャンクのブロックエンティティ（KWF）
 //!   karo-world rawtag <db> <次元> <tag> [cx,cz ...] [数]   チャンクのその tag の記録を 16 進で（KDS の知らない tag を見る）
 //! KARO_ONLY_PRESENT=1 のときは、手元にある .ldb だけを読む（一部だけ写した試験用）。
 
@@ -1224,6 +1225,17 @@ fn main() -> R<()> {
         Some("block") => {
             let n = |i: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
             block(&p(2), n(3), n(4), n(5))
+        }
+        Some("bes") => {
+            // チャンクのブロックエンティティを全部（KWF）: bes <world> <cx> <cz>
+            let n = |i: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let blocks = karo_server::data::Blocks::load();
+            let stone = blocks.default_of("minecraft:stone").unwrap().network_hash;
+            let w = karo_server::world::source::KwfWorld::open(&p(2), &blocks)?;
+            for c in w.block_entities_in(n(3), n(4), &blocks, stone) {
+                println!("{}", karo_server::world::bds_export::nbt_text(&karo_server::proto::nbt::Value::Compound(c)));
+            }
+            Ok(())
         }
         Some("boxdump") => {
             let n = |i: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);

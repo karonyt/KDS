@@ -533,11 +533,26 @@ pub fn player_died(s: &Session, key: &str) {
 
 // ---- モブが出る・消える ----
 
+thread_local! {
+    /// 次に出るモブの entitySpawn の cause（繁殖の子は "Born"。born_scope で立てる）
+    static SPAWN_CAUSE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// f の間に出たモブの entitySpawn（after）の cause を "Born" にする（繁殖の子。BDS の EntityInitializationCause.Born）。
+/// 前は繁殖の子も "Spawned" で、アドオンの繁殖の数え方（ストーリー・デイリークエスト）が進まなかった
+pub fn born_scope<R>(f: impl FnOnce() -> R) -> R {
+    let prev = SPAWN_CAUSE.with(|c| c.replace(Some("Born")));
+    let r = f();
+    SPAWN_CAUSE.with(|c| c.set(prev));
+    r
+}
+
 /// 出た（Mobs::spawn_ex）。load は読み込み（チャンク・引き継ぎ）
 pub fn mob_spawned(m: &Mob, load: bool) {
     let bit = if load { k::LOAD } else { k::SPAWN };
     if wants(bit) {
-        after(bit, json!({ "e": mdesc(m), "cause": if load { "Loaded" } else { "Spawned" } }));
+        let cause = if load { "Loaded" } else { SPAWN_CAUSE.with(|c| c.get()).unwrap_or("Spawned") };
+        after(bit, json!({ "e": mdesc(m), "cause": cause }));
     }
 }
 
@@ -1308,4 +1323,17 @@ pub fn item_durability_before(shared: &Shared, item: &crate::game::items::Stack,
         }
         cur
     })
+}
+
+#[cfg(test)]
+mod born_cause_tests {
+    use super::*;
+
+    #[test]
+    fn born_scope_sets_and_restores() {
+        assert_eq!(SPAWN_CAUSE.with(|c| c.get()), None);
+        let inner = born_scope(|| SPAWN_CAUSE.with(|c| c.get()));
+        assert_eq!(inner, Some("Born"));
+        assert_eq!(SPAWN_CAUSE.with(|c| c.get()), None);
+    }
 }

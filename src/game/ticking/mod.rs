@@ -659,6 +659,7 @@ fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Icicle => nature::icicle_random(tk, p, rid),
         K::Dripstone => nature::dripstone_random(tk, p, rid),
         K::Cauldron => cauldron::arm(tk, p, rid),
+        K::Budding => grow::budding_random(tk, p, rid),
         K::Sulfur => sulfur::random(tk, p, rid),
         K::Portal => portal::random(tk, p),
         K::Liquid { t: kind::Liq::Lava, .. } => nature::lava_random(tk, p),

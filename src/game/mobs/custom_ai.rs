@@ -2240,7 +2240,7 @@ fn do_op(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut Hash
             let (baby, ev) = br.with.iter().find(|w| w.0 == id || w.0.is_empty()).map(|w| (if w.1.is_empty() { id.clone() } else { w.1.clone() }, w.2.clone())).unwrap_or((id.clone(), None));
             let Some(def) = tables().find(&baby) else { return };
             let _dim = crate::game::dim::enter(dim);
-            let r = m.spawn_ex(shared, def, pos, yaw, false, Some(ev.as_deref().unwrap_or("minecraft:entity_born")));
+            let r = crate::script::events::born_scope(|| m.spawn_ex(shared, def, pos, yaw, false, Some(ev.as_deref().unwrap_or("minecraft:entity_born"))));
             if let Some(x) = m.list.get_mut(&r) {
                 x.parent = Some(a);
                 x.persistent = true;

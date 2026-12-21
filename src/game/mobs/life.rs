@@ -350,7 +350,8 @@ pub fn leashable(m: &Mob) -> bool {
 
 /// 触る文字（リードを持って触れる相手は action.interact.leash、自分がつないでいる相手は unleash）
 pub fn leash_text(m: &Mob, id: ConnId, holding_lead: bool) -> Option<&'static str> {
-    if m.leash.is_some_and(|l| l.0 == id) {
+    // 柵に結んだモブも、触ると外れる（minecraft.wiki「Lead」: "A lead is broken by pressing the use item control on the leashed mob again"）
+    if m.leash.is_some_and(|l| l.0 == id) || m.knot.is_some() {
         return Some("action.interact.unleash");
     }
     (holding_lead && m.leash.is_none() && m.knot.is_none() && leashable(m)).then_some("action.interact.leash")
@@ -376,7 +377,24 @@ pub fn leash_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessio
         }
         return true;
     }
-    if !lead || m.leash.is_some() || m.knot.is_some() || !leashable(m) {
+    // 柵の結び目につないだモブ: 触ると外れてリードを落とす（前は何も起きず、結び目を殴るしか外す方法が無かった。
+    // 結び目が小さくて当てにくく「外れない」と言われた。12/21 資源2）。結び目と同じく、柵の所で編集できる人だけ
+    if let Some(k) = m.knot {
+        let at_knot = ents.mobs.list.get(&k).map(|o| [o.pos[0].floor() as i32, o.pos[1].floor() as i32, o.pos[2].floor() as i32]);
+        let s = &sessions[&id];
+        if at_knot.is_some_and(|p| !crate::game::players::may_edit(s, shared, p)) {
+            return false;
+        }
+        let m = ents.mobs.list.get_mut(&target).unwrap();
+        unleash(m, out);
+        send_to(out, &m.viewers, &mob_sound("lead.unleash", m.center(), ""));
+        let at = lead_drop_at(m);
+        if !creative {
+            drop_lead(ents, shared, sessions, out, at);
+        }
+        return true;
+    }
+    if !lead || m.leash.is_some() || !leashable(m) {
         return false;
     }
     m.leash = Some((id, player_uid as u64));
@@ -445,7 +463,7 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
     if crate::script::kevents_dmg::spawn_before(child_def, pos, crate::game::dim::current(), "Born") {
         return;
     }
-    let rid = m.spawn(shared, child_def, pos, yaw, true);
+    let rid = crate::script::events::born_scope(|| m.spawn(shared, child_def, pos, yaw, true));
     let dur = super::tables().defs[child_def].baby.as_ref().map(|x| x.duration).unwrap_or(1200);
     if let Some(c) = m.list.get_mut(&rid) {
         c.baby_ticks = (dur * 20).max(1);
@@ -664,6 +682,10 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     if item == "minecraft:water_bucket" && super::bucket::catch(ents, sessions, shared, id, target, out) {
         return true;
     }
+    // 空のバケツで大人の硫黄キューブをすくう（bucket.rs。小さいのはすくえない。BDS 1.26.70.3）
+    if item == "minecraft:bucket" && super::bucket::catch_dry(ents, sessions, shared, id, target, out) {
+        return true;
+    }
     let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
     if m.dead.is_some() {
         return false;
@@ -826,6 +848,26 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 柵に結んだモブも「外す」の文字が出る（触ると外れる。minecraft.wiki「Lead」）・自分でつないだモブも同じ・つないでいないモブはリードを持てば「つなぐ」
+    #[test]
+    fn knot_tied_mob_can_unleash() {
+        let _ = crate::data::vanilla();
+        let cfg = crate::config::Config::load(std::path::Path::new("")).unwrap();
+        let sh = Shared::new(None, cfg);
+        let mut mobs = Mobs::default();
+        let cow = mobs.spawn(&sh, super::super::tables().find("minecraft:cow").unwrap(), [0.5, 64.0, 0.5], 0.0, true);
+        let me: ConnId = Default::default();
+        let m = mobs.list.get_mut(&cow).unwrap();
+        assert_eq!(leash_text(m, me, true), Some("action.interact.leash"));
+        assert_eq!(leash_text(m, me, false), None);
+        m.knot = Some(12345);
+        assert_eq!(leash_text(m, me, false), Some("action.interact.unleash"));
+        assert_eq!(leash_text(m, me, true), Some("action.interact.unleash"));
+        m.knot = None;
+        m.leash = Some((me, 7));
+        assert_eq!(leash_text(m, me, false), Some("action.interact.unleash"));
+    }
 
     /// リードで引くボート（BDS 1.26.70.3 で測った形: 5 までは引かない・張ったら人の方へ・7.2 より離れて壁で止まっていたら持ち上げる）
     #[test]

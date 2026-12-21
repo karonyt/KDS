@@ -77,6 +77,8 @@ pub enum K {
     Portal,
     /// 大きなドリップリーフの葉（big_dripleaf_head = 1。傾く。dripleaf.rs）
     Dripleaf,
+    /// 芽生えたアメジスト（まわりにアメジストの芽が生えて育つ。grow.rs budding_random）
+    Budding,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -309,6 +311,7 @@ fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
         "pointed_dripstone" => return K::Dripstone,
         "cauldron" => return K::Cauldron,
         "potent_sulfur" => return K::Sulfur,
+        "budding_amethyst" => return K::Budding,
         "portal" => return K::Portal,
         "big_dripleaf" if gi("big_dripleaf_head") != 0 => return K::Dripleaf,
         _ => {}
@@ -362,6 +365,8 @@ fn build(shared: &Shared) -> Kinds {
             K::Sulfur => true,
             // ネザーゲート: 地上でゾンビピグリンが湧く
             K::Portal => true,
+            // 芽生えたアメジスト: 芽が生えて育つ（前はランダム tick を受けず、芽が生えなかった。12/21）
+            K::Budding => true,
             K::Cauldron => state::get_i(b, rid, "fill_level") != Some(6),
             // 下がっている鍾乳石: しずくが大釜にたまる
             K::Dripstone => state::get_i(b, rid, "hanging") == Some(1),

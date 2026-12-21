@@ -219,7 +219,16 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
         // 仕事場がまだあるか
         if let Some(site) = job_site {
             let h = m.terrain_in(dim).block(shared, site);
-            let still = shared.blocks.by_hash(h).and_then(|b| job_of_block(&b.name));
+            let mut still = shared.blocks.by_hash(h).and_then(|b| job_of_block(&b.name));
+            if still != Some(variant) {
+                // 覚えを通さずワールドから読み直す。チャンクを読めないときは分からないので外さない（家のベッドと同じ。vlife.rs）
+                // （#1610 資源1: 同じチャンクの書見台 20 台を一度に失い、司書 19 人が出来た順に別の書見台を取り直した）
+                match shared.world().map(|w| w.block_at(site, &shared.blocks, shared.air, shared.fallback_block)) {
+                    Some(None) => continue,
+                    Some(Some(h2)) => still = shared.blocks.by_hash(h2).and_then(|b| job_of_block(&b.name)),
+                    None => {}
+                }
+            }
             let x = m.list.get_mut(&rid).unwrap();
             if still != Some(x.variant) {
                 x.job_site = None;
@@ -261,6 +270,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
         }
         let Some((rid, (site, v))) = win else { continue };
         claimed.insert((dim, site));
+        // 歩いて行くのは仕事場の横（真ん中へ行かせると書見台の上・堆肥箱の中に入る。vlife.rs の work_spot）
+        let from = m.list.get(&rid).map(|x| x.pos).unwrap_or(pos);
+        let spot = super::vlife::work_spot(m.terrain_in(dim), shared, site, from);
         let x = m.list.get_mut(&rid).unwrap();
         x.job_site = Some(site);
         x.persistent = true;
@@ -271,9 +283,10 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
         }
         // 仕事場へ顔を向けて歩く
         let to = [site[0] as f32 + 0.5, site[1] as f32, site[2] as f32 + 0.5];
-        x.ai.goal = Some((to, 0.6));
+        x.ai.goal = spot.map(|p| (p, 0.6));
         x.ai.look_at = Some(to);
-        send_to(out, &x.viewers, &pk::actor_event(rid, 23, 0)); // VillagerHappy
+        // 緑のキラキラ（BDS 1.26.70.3 は ActorEvent 23 ではなく、LevelEvent 2009 の data 41 を村人と仕事場に 5 つずつ。vlife.rs の claim_particles）
+        super::vlife::claim_particles(out, &x.viewers, x.pos, site, rid ^ now);
         if super::dbg() {
             eprintln!("村人: {rid} が仕事場 {site:?} で職業 {v} に就いた");
         }

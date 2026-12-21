@@ -1278,6 +1278,21 @@ mod drop_names {
         let dropper = t.by_name("minecraft:dropper").unwrap().id;
         assert!(t.creative.values().any(|c| c.id == dropper && c.block_rid as i32 == -1277280225));
     }
+    /// 砂利: 幸運 III なら必ず火打石（BDS・wiki: 10%・14%・25%・100%）
+    #[test]
+    fn gravel_fortune_flint() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let b = crate::data::Blocks::load();
+        let mut rng = Rng(11);
+        let g = b.default_of("minecraft:gravel").unwrap().network_hash;
+        let mut sh = Stack { id: t.by_name("minecraft:netherite_shovel").unwrap().id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
+        crate::game::enchant::set_list(&mut sh, &[(18, 3)]);
+        for _ in 0..200 {
+            let d = t.drops_for(g, Some(&sh), &mut rng).0;
+            assert_eq!(d.iter().map(|s| t.name(s.id)).collect::<Vec<_>>(), vec!["minecraft:flint"]);
+        }
+    }
+
     #[test]
     fn drops_that_differ_from_the_table() {
         let t = Tables::load(&crate::data::vanilla_items());

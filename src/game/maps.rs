@@ -318,6 +318,8 @@ impl MapData {
                 });
             }
         }
+        // 行き先の印がある地図は探検家の地図（遠い人も縁の小さい丸で出す。前は読み直すと落ちていた）
+        m.unlimited = !m.marks.is_empty();
         // 前の KDS が作った探検家の地図は 0 で保存していた。行き先の印（ブロックの位置の印）は探検家の地図にしか付かないので、印があれば立てる
         m.unlimited = c.int("unlimitedTracking").unwrap_or(0) != 0 || !m.marks.is_empty();
         m.origin = c.str("karoOrigin").map(|s| s.to_string());
@@ -1842,6 +1844,12 @@ fn merge_into(g: &mut Store, id: i64, incoming: &MapData) -> bool {
         return false;
     }
     let mut changed = false;
+    // 行き先の印（探検家の地図の × など）も運ぶ。前は絵だけを重ねていて、ほかの鯖へ持っていくと印が消えていた
+    if m.marks.is_empty() && !incoming.marks.is_empty() {
+        m.marks = incoming.marks.clone();
+        m.unlimited = true;
+        changed = true;
+    }
     for (a, b) in m.colors.iter_mut().zip(&incoming.colors) {
         if *b != 0 && *a != *b {
             *a = *b;

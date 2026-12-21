@@ -387,11 +387,7 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             if !c.replaceable(front) {
                 return Done::Drop;
             }
-            let Some(def) = crate::game::mobs::tables().find("minecraft:sulfur_cube") else { return Done::Drop };
-            let rid = ents.mobs.spawn_ex(shared, def, [front[0] as f32 + 0.5, front[1] as f32, front[2] as f32 + 0.5], 0.0, true, Some("minecraft:entity_spawned"));
-            if let Some(m) = ents.mobs.list.get_mut(&rid) {
-                m.persistent = true;
-            }
+            crate::game::mobs::bucket::release_dry(ents, shared, n, st.nbt.as_ref(), front);
             make(shared, "bucket", 0).map(Done::Swap).unwrap_or(Done::Used)
         }
         "water_bucket" | "lava_bucket" | "bucket" | "bone_meal" | "flint_and_steel" | "glass_bottle" => {

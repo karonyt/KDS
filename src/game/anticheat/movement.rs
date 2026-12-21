@@ -259,6 +259,31 @@ impl MoveState {
     }
 }
 
+impl MoveState {
+    /// ピストンが動かすブロックに押された（redstone::shove）。押された分を「サーバーが送った動き」と同じに扱い、
+    /// 上がりすぎ・速すぎ・浮くとして数えない。#1581 Earth -7295,66,3755 のスライムとピストンの昇降機
+    /// （磨かれた玄武岩の床で 40 ブロックほど上がる）: 押し上げられるたびに縦 0.5〜1.0 を「飛ぶ(上昇)」に数え、
+    /// 貯まると下の受け入れた位置へ戻していた（乗っている人には床をすり抜けて落ちたように見える）
+    fn note_push(&mut self, ax: usize, dv: f32, tick: u64) {
+        if ax == 1 {
+            if dv > 0.0 {
+                self.imp_v = self.imp_v.max(dv * 1.3 + 0.2);
+            }
+        } else {
+            self.imp_h = self.imp_h.max(dv.abs() * 1.3 + 0.3);
+        }
+        // 昇降機は 1 回押すと次まで 2〜4 tick。続けて押される間は切れないように少し長めに
+        self.imp_until = self.imp_until.max(tick + 20);
+        self.hover = 0;
+    }
+}
+
+/// ピストンに押された（redstone::shove から）。ax は押した向きの軸、dv は動かした量
+pub fn note_shove(s: &mut Session, ax: usize, dv: f32) {
+    let tick = s.tick;
+    s.ac.mv.note_push(ax, dv, tick);
+}
+
 /// 入りたてで地形を待っている間（Java の人が PLAYER_LOADED を送るまで）: 縦（上がる・浮く）は見ない。
 /// 地形が届く前に落ちて、届いたブロックの上へ押し戻されるのを「飛ぶ(上昇)」にしない（統合版は読み込み画面の間は動かない）
 pub fn loading_grace(s: &mut Session) {
@@ -820,6 +845,23 @@ mod tests {
             set([0, y, 0], SCAFFOLD);
         }
         Env { min, size, rids, dim: 0 }
+    }
+
+    #[test]
+    fn piston_push_counts_as_impulse() {
+        let mut st = MoveState::default();
+        st.hover = 7;
+        // 上へ 1.0 押された: 縦は 1.0 より多く上がれる・水平は変えない
+        st.note_push(1, 1.0, 100);
+        assert!(st.imp_v >= 1.0 && st.imp_h == 0.0 && st.imp_until >= 110 && st.hover == 0);
+        // 下へ押されても上がれる量は増やさない
+        let mut d = MoveState::default();
+        d.note_push(1, -1.0, 100);
+        assert_eq!(d.imp_v, 0.0);
+        // 横へ押された（西向き = 負）: 水平だけ
+        let mut h = MoveState::default();
+        h.note_push(0, -0.5, 100);
+        assert!(h.imp_h >= 0.5 && h.imp_v == 0.0);
     }
 
     #[test]

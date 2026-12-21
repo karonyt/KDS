@@ -12,7 +12,7 @@
 //! - 村の英雄の効果: 値段 -= max(1, floor((0.3 + 0.0625×(レベル-1)) × 元))。
 //! - 1 より下・64 より上にはしない。クライアントへは計算した値（demand 0）を送り、確かめもその値で行う（OpenTrade）。
 //!
-//! - 噂の評判（vlife.rs）: 値段 -= floor(評判 × price_multiplier)（悪評は負なので上がる）。
+//! - 噂の評判（vlife.rs）: 値段 -= floor(max(0, 評判) × price_multiplier)（統合版は悪評で値上がりしない）。評判は画面を開いたときの値で、開いている間は変えない。
 //!
 //! 品の functions（表のまま）: enchant_with_levels（道具・防具。enchant.rs の enchant_with_levels）・
 //! enchant_book_for_trading（エンチャントの本。費用 = base_cost + 0〜base_random_cost + レベル×per_level_cost + 0〜レベル×per_level_random_cost、宝は 2 倍、64 まで → 1 つ目のエメラルドの数）・
@@ -229,7 +229,8 @@ pub const CURE_CAP: [i32; 2] = [25, 20];
 pub fn priced(o: &Offer, cure: [i32; 2], hero: i32, rep: i32) -> Offer {
     let base = o.a.count as i32;
     let mut p = base + ((base as f32 * o.mult * o.demand as f32).floor() as i32).max(0);
-    if rep != 0 {
+    // 統合版は悪い評判で値上がりしない（minecraft.wiki Trading: 式の max(0, r)。値上がりは Java だけ）
+    if rep > 0 {
         p -= (rep as f32 * o.mult).floor() as i32;
     }
     // 治療の割引（BDS 1.26.70.3 で測った: 値段 -= floor((Low + High×5) × price multiplier)。どの段の取引にも同じく効く。
@@ -532,6 +533,9 @@ pub struct OpenTrade {
     pub offers: Vec<(usize, Offer)>,
     /// 村人の経験（Java の取引の窓の段と目盛り）
     pub exp: i32,
+    /// 開いたときの評判（噂）。画面を開いている間は値段をこれで決める（取引で増える評判は、次に開いたときから値段に効く。
+    /// 前は取引のたびに評判を読み直して送り直し、取引の途中で値段が下がっていた。12/21 運営の報告「残り 2 回ほどで少し安くなる」）
+    pub rep: i32,
 }
 
 impl OpenTrade {
@@ -602,6 +606,9 @@ mod tests {
         assert_eq!(priced(&o, [-25, -20], 0, 0).a.count, 18);
         // 村の英雄 1: floor(0.3 × 24) = 7 下がる
         assert_eq!(priced(&o, [0, 0], 1, 0).a.count, 17);
+        // 評判: 良い評判 20 × 0.05 = 1 下がる。悪い評判では上がらない（統合版）
+        assert_eq!(priced(&o, [0, 0], 0, 20).a.count, 23);
+        assert_eq!(priced(&o, [0, 0], 0, -100).a.count, 24);
         // 1 より下にはしない
         let o = offer(1, 0.2);
         assert_eq!(priced(&o, [-25, -20], 5, 0).a.count, 1);

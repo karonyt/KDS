@@ -28,10 +28,73 @@ fn dist_to_box(eye: [f32; 3], target_eye: [f32; 3]) -> f32 {
 ///   両方がそのタグを持っているときだけ。gamerule pvp より先に見る（ゲートのダンジョン 1〜3 は level.dat の pvp=0 のため）。
 /// 当たってよくない人には、飛び道具はすり抜ける（arrows.rs・thrown.rs。かろん「攻撃当たらない時はプレイヤーすり抜けてね」）。
 pub fn pvp_allowed(shared: &Shared, a: &Session, t: &Session) -> bool {
-    match pvp_tag(&PVP_TAG) {
+    pvp_allowed_by(shared, a, t, "entity_attack")
+}
+
+/// pvp_allowed の、傷の原因つき（人が撃った矢・投げた物は "projectile"）。
+/// 行動パックの player.json の damage_sensor で止められる傷も、当たってよくない傷として扱う（player_sensor_blocks）
+pub fn pvp_allowed_by(shared: &Shared, a: &Session, t: &Session, cause: &str) -> bool {
+    let rule = match pvp_tag(&PVP_TAG) {
         Some(tag) => a.extra.tags.iter().any(|x| x == tag) && t.extra.tags.iter().any(|x| x == tag),
         None => shared.body.gamerules.bool("pvp"),
+    };
+    rule && !player_sensor_blocks(&t.extra.tags, &a.extra.tags, cause)
+}
+
+/// 行動パックの minecraft:player の damage_sensor（base の components）が、人 a（tags_other）から人 t（tags_self）への
+/// 原因 cause の傷を止めるか。Earth の karoearth / KaroEarthDungeon の player.json は
+/// 「other が mc_notp を持つ → deals_damage: false」（ボス戦・イベントの参加者に付く）と、attack で other が namahage / yoyaku。
+/// 12/21 まで KDS は人の damage_sensor を見ておらず、Earth のボス戦で PvP ができていた（かろん報告）。
+/// 見る test は has_tag（self・other）・has_damage・is_family（player）だけ。ほかの test のある trigger は合わない扱い（傷は通す）
+fn player_sensor_blocks(tags_self: &[String], tags_other: &[String], cause: &str) -> bool {
+    let Some(sensors) = crate::game::addon::get().and_then(|a| a.entities.iter().find(|e| e.id == "minecraft:player")).and_then(|e| e.base.sensors.as_ref()) else {
+        return false;
+    };
+    sensor_list_blocks(sensors, tags_self, tags_other, cause)
+}
+
+fn sensor_list_blocks(sensors: &[crate::game::addon_entities::Sensor], tags_self: &[String], tags_other: &[String], cause: &str) -> bool {
+    use crate::game::bp::filter::{FEnv, Subj, Test, Val, T};
+    struct E<'a> {
+        me: &'a [String],
+        other: &'a [String],
+        cause: &'a str,
     }
+    impl FEnv for E<'_> {
+        fn get(&mut self, t: &Test) -> Option<Val> {
+            let text = crate::game::bp::molang::sym_str(t.val.s());
+            let tags = match t.subj {
+                Subj::Me => self.me,
+                Subj::Other | Subj::Damager => self.other,
+                _ => return None,
+            };
+            match t.t {
+                T::HasTag => Some(Val::B(tags.iter().any(|x| x == text))),
+                T::IsFamily => Some(Val::B(text == "player")),
+                T::HasDamage if t.subj == Subj::Me => Some(Val::B(text == self.cause || alias(text) == self.cause)),
+                _ => None,
+            }
+        }
+    }
+    fn alias(s: &str) -> &str {
+        match s {
+            "attack" => "entity_attack",
+            "fire_tick" => "fire",
+            "block_explosion" => "entity_explosion",
+            x => x,
+        }
+    }
+    for s in sensors {
+        if s.cause.as_deref().is_some_and(|c| c != cause && alias(c) != cause) {
+            continue;
+        }
+        if !s.filters.is_true() && !s.filters.eval(&mut E { me: tags_self, other: tags_other, cause }) {
+            continue;
+        }
+        // 合った最初の trigger で決まる（BDS と同じ）
+        return !s.deals;
+    }
+    false
 }
 
 /// 環境変数 KARO_PVP_REQUIRE_TAG、無ければ作業フォルダの karo-pvp-require-tag.txt（1 行目）。
@@ -306,5 +369,54 @@ pub fn smash_area(sessions: &mut HashMap<ConnId, Session>, mobs: Option<&mut sup
             let vel = mb.vel;
             super::mobs::send_to_viewers(mb, out, &pk::set_actor_motion(mb.rid, vel, 0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::addon_entities::Sensor;
+
+    /// Earth の karoearth / KaroEarthDungeon の player.json の damage_sensor（12/21 本番から写した）
+    fn earth_sensors() -> Vec<Sensor> {
+        let j: serde_json::Value = serde_json::from_str(
+            r#"[{"on_damage":{"filters":{"all_of":[{"test":"has_tag","subject":"other","operator":"==","value":"mc_notp"}]}},"deals_damage":false},
+                {"on_damage":{"filters":{"all_of":[{"test":"has_damage","subject":"self","operator":"==","value":"attack"},{"test":"has_tag","subject":"other","operator":"==","value":"namahage"}]}},"deals_damage":false},
+                {"on_damage":{"filters":{"all_of":[{"test":"has_damage","subject":"self","operator":"==","value":"attack"},{"test":"has_tag","subject":"other","operator":"==","value":"yoyaku"}]}},"deals_damage":false}]"#,
+        )
+        .unwrap();
+        let props = |_: &str| None;
+        j.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| Sensor {
+                cause: None,
+                deals: x["deals_damage"].as_bool().unwrap_or(true),
+                multiplier: 1.0,
+                event: None,
+                only: None,
+                script: true,
+                filters: crate::game::bp::filter::parse(&x["on_damage"]["filters"], &props),
+                target: crate::game::bp::filter::Subj::Me,
+                side_effects: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn player_damage_sensor_mc_notp() {
+        let s = earth_sensors();
+        let t = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // 殴った人が mc_notp → 止める（殴る・撃つどちらも）
+        assert!(sensor_list_blocks(&s, &t(&[]), &t(&["mc_notp"]), "entity_attack"));
+        assert!(sensor_list_blocks(&s, &t(&[]), &t(&["x", "mc_notp"]), "projectile"));
+        // 殴られた人だけが mc_notp → 通す（BDS の player.json は other を見る）
+        assert!(!sensor_list_blocks(&s, &t(&["mc_notp"]), &t(&[]), "entity_attack"));
+        // namahage・yoyaku は殴るときだけ
+        assert!(sensor_list_blocks(&s, &t(&[]), &t(&["namahage"]), "entity_attack"));
+        assert!(!sensor_list_blocks(&s, &t(&[]), &t(&["namahage"]), "projectile"));
+        assert!(sensor_list_blocks(&s, &t(&[]), &t(&["yoyaku"]), "entity_attack"));
+        // タグ無し → 通す
+        assert!(!sensor_list_blocks(&s, &t(&[]), &t(&["hunter"]), "entity_attack"));
     }
 }

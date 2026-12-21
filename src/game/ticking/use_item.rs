@@ -222,12 +222,8 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
         crate::game::mobs::bucket::release(ents, sessions, shared, out, item, held.nbt.as_ref(), at);
     }
     if let Some(at) = cube_at {
-        if let Some(def) = crate::game::mobs::tables().find("minecraft:sulfur_cube") {
-            let rid = ents.mobs.spawn_ex(shared, def, [at[0] as f32 + 0.5, at[1] as f32, at[2] as f32 + 0.5], 0.0, true, Some("minecraft:entity_spawned"));
-            if let Some(m) = ents.mobs.list.get_mut(&rid) {
-                m.persistent = true;
-            }
-        }
+        // すくった硫黄キューブなら、その記録（大きさ・吸い込んだブロック）で戻す
+        crate::game::mobs::bucket::release_dry(ents, shared, item, held.nbt.as_ref(), at);
     }
     if let Some(u) = in_cauldron {
         cauldron_result(sessions, shared, id, slot, u, out, ents);

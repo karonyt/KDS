@@ -82,6 +82,11 @@ fn shaped(r: &Recipe, grid: &[Option<Stack>; 9], t: &Tables) -> bool {
         return false;
     }
     let (r0, c0) = (filled.iter().map(|x| x.0).min().unwrap(), filled.iter().map(|x| x.1).min().unwrap());
+    // レシピの形が 3×3 からはみ出す置き方は合わない（前ははみ出た欄を見ずに通していた: 右下に金の粒 1 つで 3×3 の金インゴットになり、
+    // 作れない形でも吐き出していた。#1560 資源1）
+    if r0 + h > 3 || c0 + w > 3 {
+        return false;
+    }
     for mirror in [false, true] {
         let mut ok = true;
         'g: for row in 0..3 {
@@ -315,4 +320,37 @@ pub fn toggle(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     c.w.set_block_entity(p, Some(be.clone()), &shared.blocks, shared.fallback_block);
     out.broadcast(sessions, &super::block_actor_data(p, &super::with_pos(&be, p)), None);
     out.broadcast(sessions, &super::sound("crafter.disable_slot", p, -1), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn st(t: &Tables, n: &str) -> Option<Stack> {
+        Some(Stack { id: t.by_name(n).unwrap().id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 })
+    }
+
+    /// #1560: 右下に金の粒 1 つでは何も作らない（3×3 のレシピがはみ出す）。9 つなら金インゴット。棒は右の列の下 2 つでも作れる
+    #[test]
+    fn shaped_must_fit_grid() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        assert!(!t.recipes.is_empty());
+        let mut g: [Option<Stack>; 9] = Default::default();
+        g[8] = st(&t, "minecraft:gold_nugget");
+        assert!(find(&t, &g).is_none());
+        for i in [0, 2, 4, 6] {
+            let mut g: [Option<Stack>; 9] = Default::default();
+            g[i] = st(&t, "minecraft:gold_nugget");
+            assert!(find(&t, &g).is_none(), "{i}");
+        }
+        let g: [Option<Stack>; 9] = std::array::from_fn(|_| st(&t, "minecraft:gold_nugget"));
+        assert_eq!(find(&t, &g).map(|s| t.name(s.id).to_string()).as_deref(), Some("minecraft:gold_ingot"));
+        let mut g: [Option<Stack>; 9] = Default::default();
+        g[5] = st(&t, "minecraft:oak_planks");
+        g[8] = st(&t, "minecraft:oak_planks");
+        assert_eq!(find(&t, &g).map(|s| t.name(s.id).to_string()).as_deref(), Some("minecraft:stick"));
+        let mut g: [Option<Stack>; 9] = Default::default();
+        g[8] = st(&t, "minecraft:oak_planks");
+        assert_ne!(find(&t, &g).map(|s| t.name(s.id).to_string()).as_deref(), Some("minecraft:stick"));
+    }
 }

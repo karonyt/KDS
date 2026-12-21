@@ -576,6 +576,13 @@ fn use_on<'s>(
             resend_slot(sessions, shared, out, id, slot);
             return;
         }
+        // 独自ブロックの onPlayerInteract（スクリプトが登録したもの）: 入れ物などを開いたあと（上の activate）で、触ったことにして置かない。
+        // 前は開くより先にここで返していて、段ボールなど入れ物つきの独自ブロックが開けなかった（12/22 0:03〜0:4x）。after の playerInteractWithBlock が onPlayerInteract を出す
+        if crate::script::host::blockcomp::interacts(clicked) {
+            revert(c, out, id, &[other]);
+            resend_slot(sessions, shared, out, id, slot);
+            return;
+        }
     }
     let Some(h) = held else {
         mark_unused();

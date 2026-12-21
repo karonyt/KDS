@@ -856,6 +856,8 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
             s.position[ax] += dv;
             let p = s.position;
             s.shoved = Some((ax, sg, p[ax], s.tick));
+            // チート対策に押された分を伝える（昇降機で押し上げられて「飛ぶ」と戻されていた #1581）
+            crate::game::anticheat::movement::note_shove(s, ax, dv);
             s.queue(crate::proto::packets_cmd::move_actor_absolute(s.runtime_id, p, 1));
             s.push_moved();
         }

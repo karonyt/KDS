@@ -61,20 +61,52 @@ fn display(c: &mut Compound, id: &str, variant: i32, mark: i32, color: i32, colo
     }
 }
 
+/// 空のバケツですくうモブ（水を使わない）→ 入れるバケツ。BDS 1.26.70.3 で測った（12/21）:
+/// 大人の硫黄キューブ（Size 2）だけ。小さい硫黄キューブには何も起きない。音は bucket.fill.land_animal（モブのいたブロックの角）、
+/// アイテムの tag はモブの記録（Size・Variant・Mainhand の吸い込んだブロック・性質など）。
+const DRY: [(&str, &str); 1] = [("minecraft:sulfur_cube", "sulfur_cube_bucket")];
+
+/// 空のバケツで入れるバケツ（minecraft: なし）
+pub fn dry_bucket_of(mob: &str) -> Option<&'static str> {
+    DRY.iter().find(|k| k.0 == mob).map(|k| k.1)
+}
+
+/// 空のバケツで出すバケツ（minecraft: なし）→ 中のモブ
+pub fn dry_mob_of(item: &str) -> Option<&'static str> {
+    DRY.iter().find(|k| k.1 == item).map(|k| k.0)
+}
+
 /// 水入りバケツでモブをすくう。すくえたら true（手の物は入れ替え済み）。
 pub fn catch(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
+    catch_with(ents, sessions, shared, id, target, out, false)
+}
+
+/// 空のバケツでモブ（大人の硫黄キューブ）をすくう。すくえたら true（手の物は入れ替え済み）。
+pub fn catch_dry(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
+    catch_with(ents, sessions, shared, id, target, out, true)
+}
+
+fn catch_with(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox, dry: bool) -> bool {
     let Some(m) = ents.mobs.list.get(&target) else { return false };
     if m.dead.is_some() {
         return false;
     }
     let d = m.def();
-    let Some(item) = bucket_of(&d.id) else { return false };
+    let item = if dry {
+        if m.is_baby() {
+            return false;
+        }
+        dry_bucket_of(&d.id)
+    } else {
+        bucket_of(&d.id)
+    };
+    let Some(item) = item else { return false };
     let Some(info) = shared.tables.by_name(&format!("minecraft:{item}")) else { return false };
     let tags = shared.ws.entity_tags.lock().unwrap().get(&target).cloned().unwrap_or_default();
     let mut c = super::mob_nbt(m, &tags, Some(shared), &HashMap::new(), &[]);
     display(&mut c, &d.id, m.variant, m.mark, m.color, m.color2, m.is_baby());
     let at = [m.pos[0].floor(), m.pos[1].floor(), m.pos[2].floor()];
-    let snd = mob_sound("bucket.fill.fish", at, "");
+    let snd = mob_sound(if dry { "bucket.fill.land_animal" } else { "bucket.fill.fish" }, at, "");
     let mut to: Vec<ConnId> = m.viewers.iter().copied().collect();
     if !to.contains(&id) {
         to.push(id);
@@ -86,6 +118,22 @@ pub fn catch(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, share
     let st = Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: Some(c), stack_id: 0 };
     super::life::use_held(sessions, shared, id, Some(st), out);
     true
+}
+
+/// 空のバケツで出すモブ（硫黄キューブ）を at の床の真ん中に出す。tag に記録があればそのモブ（大きさ・吸い込んだブロックも戻る）、無ければ新しく。
+/// 出た音は鳴らさない（BDS 1.26.70.3。使った人の bucket.empty.land_animal は呼ぶ側）
+pub fn release_dry(ents: &mut Entities, shared: &Shared, item: &str, tag: Option<&Compound>, at: [i32; 3]) {
+    let Some(mob) = dry_mob_of(item) else { return };
+    let Some(def) = super::tables().find(mob) else { return };
+    let pos = [at[0] as f32 + 0.5, at[1] as f32, at[2] as f32 + 0.5];
+    let rid = match tag.filter(|c| c.str("identifier") == Some(mob)) {
+        Some(c) => ents.mobs.restore_one(shared, def, c, pos),
+        None => ents.mobs.spawn_ex(shared, def, pos, 0.0, true, Some("minecraft:entity_spawned")),
+    };
+    if let Some(m) = ents.mobs.list.get_mut(&rid) {
+        m.pos = pos;
+        m.persistent = true;
+    }
 }
 
 /// バケツを空けた所（水はもう置いてある）へ中のモブを出す。tag に記録があればそのモブ、無ければ新しく。
@@ -119,6 +167,11 @@ mod tests {
         assert_eq!(bucket_of("minecraft:tropicalfish"), Some("tropical_fish_bucket"));
         assert_eq!(mob_of("axolotl_bucket"), Some("minecraft:axolotl"));
         assert_eq!(mob_of("water_bucket"), None);
+        // 硫黄キューブは空のバケツで（水入りの表には無い。置いても水は出ない）
+        assert_eq!(dry_bucket_of("minecraft:sulfur_cube"), Some("sulfur_cube_bucket"));
+        assert_eq!(dry_mob_of("sulfur_cube_bucket"), Some("minecraft:sulfur_cube"));
+        assert_eq!(bucket_of("minecraft:sulfur_cube"), None);
+        assert_eq!(mob_of("sulfur_cube_bucket"), None);
         // BDS: Color 7・Color2 2 の Kob → item.tropicalBodyKobMulti.name・Gray・Magenta
         let mut c = Compound::default();
         display(&mut c, "minecraft:tropicalfish", 0, 0, 7, 2, false);

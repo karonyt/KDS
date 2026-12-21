@@ -2314,6 +2314,34 @@ impl Mob {
 /// 人の接続 → runtime id（狙う相手の知らせ用。tick のはじめに作り直す）
 static AIM_RIDS: std::sync::Mutex<Vec<(ConnId, u64)>> = std::sync::Mutex::new(Vec::new());
 
+/// モブがサボテンで傷を受けるか。BDS 1.26.70.3 で測った（12/21。サボテンの上にブロックを置いてからサボテンを置き、ニワトリを入れた）:
+/// - 乗っている面が サボテンの上 +0（サボテンの真上・感圧板・雪 1〜4 層）・+0.0625（カーペット）・+0.125（空のコンポスター）・
+///   +0.1875（中身 1 のコンポスター）なら傷を受け、+0.3125（大釜・中身 2）・+0.375（日照センサー）・+0.4375（中身 3）なら受けない
+/// - なので「足もと −0.2 のマス」（Java の getOnPos と同じ 0.2）で見る。体の箱がかかるマス（横から触れる）も傷
+/// （上にブロックを置くと BDS ではサボテンが壊れるが、先に置いたブロックの下にサボテンを置くと残る＝アルマジロ式の装置）
+fn cactus_touch(terrain: &mut Terrain, shared: &Shared, pos: [f32; 3], width: f32, height: f32) -> bool {
+    let mut is = |q: [i32; 3]| matches!(shared.body.kinds.get(&terrain.block(shared, q)), Some(crate::game::survival::Kind::Cactus));
+    let under = [pos[0].floor() as i32, (pos[1] - 0.2).floor() as i32, pos[2].floor() as i32];
+    if is(under) {
+        return true;
+    }
+    cactus_cells(pos, width, height).into_iter().any(&mut is)
+}
+
+/// 体の箱（半幅 width/2・高さ height）がかかるマス（箱を 0.001 だけ縮める。サボテンの当たり判定は横に 1/16 細いので、押し付けられると隣のマスに入る）
+fn cactus_cells(pos: [f32; 3], width: f32, height: f32) -> Vec<[i32; 3]> {
+    let hw = width * 0.5 - 0.001;
+    let mut v = vec![];
+    for x in (pos[0] - hw).floor() as i32..=(pos[0] + hw).floor() as i32 {
+        for z in (pos[2] - hw).floor() as i32..=(pos[2] + hw).floor() as i32 {
+            for y in (pos[1] + 0.001).floor() as i32..=(pos[1] + height - 0.001).floor() as i32 {
+                v.push([x, y, z]);
+            }
+        }
+    }
+    v
+}
+
 /// 傷の出来事（2）の data = 傷の種類の番号（統合版の ActorDamageCause）。
 /// BDS で見たのは 殴る 2（12/8）と 日光で燃える 7（12/10 ゾンビ馬）。ほかは番号の表から。
 fn cause_id(cause: &str) -> i32 {
@@ -2823,7 +2851,7 @@ fn open_trade(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
     let nbt = trade::client_offers_nbt(st, m.cure, hero, rep, &shared.tables, &shared.blocks);
     out.push(id, m.meta_packet(0));
     out.push(id, trade::update_trade(window, st.tier(), target as i64, s.runtime_id as i64, &name, &nbt));
-    s.trading = Some(trade::OpenTrade { villager: target, window, offers: view, exp: st.exp });
+    s.trading = Some(trade::OpenTrade { villager: target, window, offers: view, exp: st.exp, rep });
     m.ai.goal = None;
     m.ai.look_at = Some(s.position);
     if dbg() {
@@ -2878,9 +2906,11 @@ pub fn traded(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
     }
     let st = m.trade.as_ref().unwrap();
     if let Some(s) = sessions.get_mut(&id) {
-        let (hero, rep) = (s.body.effects.level(crate::game::effects::VILLAGE_HERO), vlife::reputation(m, s));
-        let view = st.view(m.cure, hero, rep);
+        let hero = s.body.effects.level(crate::game::effects::VILLAGE_HERO);
         if let Some(t) = s.trading.as_mut().filter(|t| t.villager == villager) {
+            // 評判は開いたときの値のまま（取引の途中で値段を変えない）
+            let rep = t.rep;
+            let view = st.view(m.cure, hero, rep);
             let nbt = trade::client_offers_nbt(st, m.cure, hero, rep, &shared.tables, &shared.blocks);
             t.offers = view;
             t.exp = st.exp;
@@ -3752,6 +3782,11 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 }
             }
         }
+        // サボテン: 体の箱がかかるマスか、足もと −0.2 のマス（乗っているブロック）がサボテンなら 1（無敵時間は hurt の側）。
+        // 前はモブがサボテンで傷を受けなかった（12/21 かろん: サボテンの上のコンポスターに入れたアルマジロが傷を受けない）
+        if !lava && cactus_touch(terrain, shared, mob.pos, d.width.min(1.0), d.height) && mob.hurt(1.0, &Hit { player: None, fire: false, from: None, kb: 0.0, cause: "contact" }, out) > 0.0 && mob.health <= 0.0 && !died.contains(&rid) {
+            died.push(rid);
+        }
         if lava && d.families.iter().any(|f| f == "strider") {
             // ストライダーは溶岩に浮く（溶岩の面を歩く代わり）
             mob.vel[1] = mob.vel[1].max(0.06);
@@ -4024,6 +4059,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     }
     ph.push(("湧く", started.elapsed().as_micros()));
     // 見せる・隠す（新しいモブはすぐ、ほかは 10 tick に 1 回）
+    // 今 tick に見せた（人, 結び目）。結び目につないだモブは、結び目より先に見せると紐が出ない（クライアントはつなぐ先を
+    // 知らないまま。モブと結び目は見せる tick が番号でずれるので、ほとんど毎回モブが先になる）。結び目を見せたあとで送り直す
+    let mut knots_shown: Vec<(ConnId, u64)> = vec![];
     for mob in m.list.values_mut() {
         if mob.age > 1 && (now + mob.rid) % 10 != 0 && mob.dead.is_none() {
             continue;
@@ -4039,6 +4077,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             if see && !mob.viewers.contains(&p.id) {
                 mob.viewers.insert(p.id);
                 out.push(p.id, mob.add_packet());
+                if matches!(mob.hang.as_deref(), Some(hanging::Hang::Knot { .. })) {
+                    knots_shown.push((p.id, mob.rid));
+                }
                 // BDS は名札のあるモブに AddActor のあと SetActorData で名札をもう 1 回送る（ロビー。12/8）
                 if mob.name.as_deref().is_some_and(|n| !n.is_empty()) {
                     out.push(p.id, mob.meta_packet(now));
@@ -4076,6 +4117,16 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         }
         mob.viewers.retain(|v| sessions.get(v).is_some_and(|s| s.state == State::InGame));
         mob.first_sounds.clear();
+    }
+    if !knots_shown.is_empty() {
+        for mob in m.list.values() {
+            let Some(k) = mob.knot else { continue };
+            for &(c, _) in knots_shown.iter().filter(|x| x.1 == k) {
+                if mob.viewers.contains(&c) {
+                    out.push(c, mob.meta_packet(now));
+                }
+            }
+        }
     }
     // 矢・トライデント（あとから来た人・入り直した人・読み戻したもの）
     arrows::show_arrows(&mut m, &players, sessions, now, out);
@@ -4893,7 +4944,10 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
         let top = m.terrain.sky_top(shared, x, z);
         // 地上か、プレイヤーの高さの ±16 の洞窟。地上がいちばん上が水なら水の中
         let surface = rng.f32() < 0.5;
-        let water = surface && m.terrain.is_water(shared, [x, top, z]);
+        let mut water = surface && m.terrain.is_water(shared, [x, top, z]);
+        // 洞窟の水（繁茂した洞窟の池など。spawns_underground と spawns_underwater の両方の条件＝ウーパールーパー・熱帯魚・
+        // 鍾乳洞のドラウンド）。前は洞窟で水のマスに当たると捨てていて、繁茂した洞窟にウーパールーパーが 1 体も湧かなかった（12/21 運営）
+        let mut cave_water = false;
         let mut y = if water {
             // 水の中は水面だけでなく、水柱のどこでも（BDS 1.26.70.3 の海で、ドラウンドは水面から 9〜15 マス下の海底ちかくに湧いた。
             // 光は水で 1 マスごとに減るので、昼でも深いところは明るさ 7 以下。水面だけを見ていた KDS は夜しか湧かなかった）
@@ -4918,9 +4972,20 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
                 m.spawn_why[2] += 1;
                 continue;
             }
-            // 下へ 8 まで、立てる所を探す
+            // 下へ 8 まで、立てる所を探す。水に当たったら、その水の底のマス（下のブロックが粘土か、などを spawn_rules で見る）
             let mut found = false;
             for _ in 0..8 {
+                if m.terrain.is_water(shared, [x, y, z]) {
+                    for _ in 0..8 {
+                        if !m.terrain.is_water(shared, [x, y - 1, z]) {
+                            break;
+                        }
+                        y -= 1;
+                    }
+                    found = true;
+                    cave_water = true;
+                    break;
+                }
                 if path::walkable(&mut m.terrain, shared, [x, y, z], 2, true) && spawn::floor_ok(&mut m.terrain, shared, [x, y - 1, z]) {
                     found = true;
                     break;
@@ -4935,6 +5000,9 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             m.spawn_why[2] += 1;
             continue;
         }
+        if cave_water {
+            water = true;
+        }
         // 陸のモブの場所が水の中（海の底の洞窟扱い・水面）なら湧かせない（12/7 実機: 海の上にクモ。底で湧いて浮いていた）
         if !water && (m.terrain.is_water(shared, [x, y, z]) || m.terrain.is_water(shared, [x, y + 1, z])) {
             m.spawn_why[2] += 1;
@@ -4946,7 +5014,7 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             m.spawn_why[3] += 1;
             continue;
         }
-        let is_surface = water || y > top;
+        let is_surface = (water && !cave_water) || y > top;
         let (sky_raw, block_l) = match shared.world_in(0) {
             Some(w) => m.light[0].at(shared, w, [x, y, z]),
             None => (if y > top { 15 } else { 0 }, 0),
@@ -5017,7 +5085,7 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             let mut ok = false;
             for dy in [0, 1, -1, 2, -2] {
                 let q = [hx, y + dy, hz];
-                let fits = if water { m.terrain.is_water(shared, q) && wet_volume(&mut m.terrain, shared, q) } else { path::walkable(&mut m.terrain, shared, q, 2, true) && !m.terrain.is_water(shared, q) && !m.terrain.is_water(shared, [q[0], q[1] + 1, q[2]]) && spawn::floor_ok(&mut m.terrain, shared, [q[0], q[1] - 1, q[2]]) };
+                let fits = if water { m.terrain.is_water(shared, q) && wet_volume(&mut m.terrain, shared, q, if cave_water { 8 } else { 14 }) } else { path::walkable(&mut m.terrain, shared, q, 2, true) && !m.terrain.is_water(shared, q) && !m.terrain.is_water(shared, [q[0], q[1] + 1, q[2]]) && spawn::floor_ok(&mut m.terrain, shared, [q[0], q[1] - 1, q[2]]) };
                 if fits {
                     hy = y + dy;
                     ok = true;
@@ -5046,7 +5114,8 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
 
 /// 水のモブを湧かせる所の周り（3×3×3）に水が十分あるか。薄い水たまり・水を含んだ階段やハーフブロックの中・細い流れには湧かせない
 /// （12/16 運営「魚が水じゃない場所にスポーンする」）
-fn wet_volume(t: &mut Terrain, shared: &Shared, q: [i32; 3]) -> bool {
+/// 洞窟の水（min 8）は浅い池が多いので、水の底で横 3×3 ほどの水があればよい（繁茂した洞窟の池は深さ 1〜2）
+fn wet_volume(t: &mut Terrain, shared: &Shared, q: [i32; 3], min: i32) -> bool {
     let mut n = 0;
     for dx in -1..=1 {
         for dy in -1..=1 {
@@ -5057,7 +5126,7 @@ fn wet_volume(t: &mut Terrain, shared: &Shared, q: [i32; 3]) -> bool {
             }
         }
     }
-    n >= 14
+    n >= min
 }
 
 /// チャンクがワールドにあるか（地形生成がまだなら false）。ワールドが無ければ true（読むものも無い）
@@ -5137,5 +5206,28 @@ mod store_fail_tests {
         assert!(super::store_fail_first(0, 8488, 8217));
         assert!(!super::store_fail_first(0, 8488, 8217));
         assert!(super::store_fail_first(1, 8488, 8217));
+    }
+}
+
+#[cfg(test)]
+mod cactus_tests {
+    use super::cactus_cells;
+    /// 足もと −0.2 のマス: 空のコンポスター（+0.125）・中身 1（+0.1875）はサボテンのマス、中身 2（+0.3125）は上のマス（BDS 1.26.70.3 の実測と同じ分かれ目）
+    #[test]
+    fn cactus_under_threshold() {
+        let under = |y: f32| (y - 0.2).floor() as i32;
+        assert_eq!(under(121.0), 120);
+        assert_eq!(under(121.125), 120);
+        assert_eq!(under(121.1875), 120);
+        assert_eq!(under(121.3125), 121);
+        assert_eq!(under(121.375), 121);
+    }
+    /// 体の箱がかかるマス: 真ん中のニワトリ（幅 0.4）は 1 列・押し付けて隣のマスに 0.05 入れば隣も
+    #[test]
+    fn cactus_cells_box() {
+        let c = cactus_cells([0.5, 121.125, 0.5], 0.4, 0.7);
+        assert_eq!(c, vec![[0, 121, 0]]);
+        let c = cactus_cells([1.25, 64.0, 0.5], 0.6, 1.0);
+        assert!(c.contains(&[0, 64, 0]) && c.contains(&[1, 64, 0]) && !c.iter().any(|q| q[1] == 63 || q[1] == 65));
     }
 }

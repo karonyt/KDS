@@ -415,7 +415,7 @@
         // 出来事: onTick・onRandomTick・onStepOn・onStepOff・onEntityFallOn は Rust（host/blockcomp.rs）が "karo:blockcomp" で出す。
         // onPlayerInteract・onPlayerBreak・onBreak・onPlace・beforeOnPlayerPlace は、ゲームのイベント（playerInteractWithBlock など）を Rust に出させて 99-world1-ev.js で配る。
         // onRedstoneUpdate（redstone_consumer を持つブロックの、来ている強さが変わって min_power 以上のとき）・onBlockStateChange（同じブロックで状態だけ変わった）も Rust が出す。
-        const BC_BITS = { onTick: 1, onRandomTick: 2, onStepOn: 4, onStepOff: 4, onEntityFallOn: 4, onRedstoneUpdate: 8, onBlockStateChange: 16 };
+        const BC_BITS = { onTick: 1, onRandomTick: 2, onStepOn: 4, onStepOff: 4, onEntityFallOn: 4, onRedstoneUpdate: 8, onBlockStateChange: 16, onPlayerInteract: 32 };
         const BC_EV = {
             onPlayerInteract: ["WorldAfterEvents.playerInteractWithBlock"],
             onPlayerBreak: ["WorldAfterEvents.playerBreakBlock"],

@@ -636,7 +636,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 // 人が撃った物は、当たってよくない人（pvp・ダンジョンのハンター PvP）をすり抜ける（12/20 #1547）
                 if let Some((sh, _, _)) = a.shooter.filter(|(sh, _, _)| *sh != id) {
                     let ok = match sessions.get(&sh) {
-                        Some(o) => crate::game::combat::pvp_allowed(shared, o, s),
+                        Some(o) => crate::game::combat::pvp_allowed_by(shared, o, s, "projectile"),
                         None => crate::game::combat::pvp_allowed_unknown(shared),
                     };
                     if !ok {
