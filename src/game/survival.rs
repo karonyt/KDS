@@ -1500,8 +1500,10 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         },
     };
     if let Some(slot) = armour_slot {
-        // 束縛の呪いの物を着ているなら着替えない（クリエイティブは外せる）
-        if s.game_mode != 1 && s.inv.armor[slot].as_ref().is_some_and(super::inventory::bound) {
+        // 束縛の呪いの物を着ているなら着替えない（クリエイティブは外せる）。その枠に固定された物（item_lock slot）も、
+        // 手の物・着ている物のどちらでも動かさない（12/21 #1613: アドオンが鯖を移る前に固定した物を、使って着替えられた）
+        let slot_locked = |x: Option<&super::items::Stack>| x.is_some_and(|x| super::inventory::lock_of(x) == 1);
+        if (s.game_mode != 1 && s.inv.armor[slot].as_ref().is_some_and(super::inventory::bound)) || slot_locked(Some(&held)) || slot_locked(s.inv.armor[slot].as_ref()) {
             // 画面が入れ替えを見込んでいるかもしれないので、今の中身を送り直す
             s.send_inventory(shared);
             return;

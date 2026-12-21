@@ -75,7 +75,8 @@ pub fn generate(ow: &Overworld, cache: &mut ProtoCache, cx: i32, cz: i32) -> Gen
             }
         }
     }
-    ow.features.finish(ow, &around)
+    let cache = std::cell::RefCell::new(cache);
+    ow.features.finish(ow, &around, Some(&|k| proto_of(ow, &mut cache.borrow_mut(), k)))
 }
 
 /// 共有の写し（スレッドどうしで使う）
@@ -121,7 +122,7 @@ impl Shared {
                 around.push(self.proto((cx + dx, cz + dz)));
             }
         }
-        self.ow.features.finish(&self.ow, &around)
+        self.ow.features.finish(&self.ow, &around, Some(&|k| self.proto(k)))
     }
 }
 

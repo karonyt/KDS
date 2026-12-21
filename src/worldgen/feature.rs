@@ -1809,7 +1809,8 @@ impl Features {
     /// いまは、チャンク K の地物を「K のまわり 3×3 の 1 段目だけ」の場で置き、その差分のうち真ん中 C に落ちた分を重ねる。
     /// K の差分は、どのチャンクを真ん中にしても同じなので、境目の両側が必ず合う。重ねる順は x の小さい順・同じなら z の小さい順で、
     /// 先に置いたものを後のものが上書きしない（ほかのチャンクの地物どうしは互いを見ない。重なると木が少し食い込むことがある）。
-    pub fn finish(&self, ow: &Overworld, around: &[Arc<Proto>]) -> Generated {
+    /// fetch: 5×5 の外の地形が要るときに取る所（共有の写し）。None ならその場で作る
+    pub fn finish(&self, ow: &Overworld, around: &[Arc<Proto>], fetch: Option<&dyn Fn((i32, i32)) -> Arc<Proto>>) -> Generated {
         assert_eq!(around.len(), 25, "around は 5×5");
         let at = |dx: i32, dz: i32| &around[((dx + 2) * 5 + (dz + 2)) as usize];
         let c = at(0, 0);
@@ -1819,6 +1820,8 @@ impl Features {
         let mut touched = vec![false; blocks.len()];
         let mut bes: Vec<([i32; 3], super::structure::Be)> = vec![];
         let mut ents: Vec<super::structure::Ent> = vec![];
+        // 3×3 の外の地形（far_proto）は、手元の 5×5 にあればそれを使う（12/21: 毎回作り直していて、1 チャンクに 1 段目を 4 回ほど余分に作っていた）
+        let near: HashMap<(i32, i32), Arc<Proto>> = around.iter().map(|p| ((p.cx, p.cz), p.clone())).collect();
         for kx in -1..=1 {
             for kz in -1..=1 {
                 // K = C + (kx, kz) のまわり 3×3
@@ -1826,7 +1829,7 @@ impl Features {
                 let k = &local[4];
                 // C は K から見て (-kx, -kz)
                 let cslot = ((1 - kx) * 3 + (1 - kz)) as usize;
-                let mut reg = Region { ox: (k.cx - 1) * 16, oz: (k.cz - 1) * 16, n: 3, center: cslot, min_y: c.min_y, h: c.height, tops: fresh_tops(9), blocks: local.iter().map(|p| p.blocks.clone()).collect(), protos: &local, f: self, ow, track: None, bes: vec![], far: Default::default(), ents: vec![] };
+                let mut reg = Region { ox: (k.cx - 1) * 16, oz: (k.cz - 1) * 16, n: 3, center: cslot, min_y: c.min_y, h: c.height, tops: fresh_tops(9), blocks: local.iter().map(|p| p.blocks.clone()).collect(), protos: &local, f: self, ow, track: None, bes: vec![], far: std::cell::RefCell::new(near.clone()), fetch, ents: vec![] };
                 self.decorate(&mut reg, k, false);
                 let before = &c.blocks;
                 for (i, (&b, &o)) in reg.blocks[cslot].iter().zip(before.iter()).enumerate() {
@@ -1848,7 +1851,7 @@ impl Features {
             let local: Vec<Arc<Proto>> = (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))).map(|(dx, dz)| at(dx, dz).clone()).collect();
             let mut bl: Vec<Vec<u16>> = local.iter().map(|p| p.blocks.clone()).collect();
             bl[4] = blocks;
-            let mut reg = Region { ox: (c.cx - 1) * 16, oz: (c.cz - 1) * 16, n: 3, center: 4, min_y: c.min_y, h: c.height, tops: fresh_tops(9), blocks: bl, protos: &local, f: self, ow, track: None, bes: vec![], far: Default::default(), ents: vec![] };
+            let mut reg = Region { ox: (c.cx - 1) * 16, oz: (c.cz - 1) * 16, n: 3, center: 4, min_y: c.min_y, h: c.height, tops: fresh_tops(9), blocks: bl, protos: &local, f: self, ow, track: None, bes: vec![], far: std::cell::RefCell::new(near.clone()), fetch, ents: vec![] };
             if self.wants_freeze(c) {
                 self.freeze(&mut reg, c.cx * 16, c.cz * 16);
             }
@@ -4762,6 +4765,8 @@ struct Region<'a> {
     bes: Vec<([i32; 3], super::structure::Be)>,
     /// 3×3 の外の地形（構造物が get_far・height_far で読んだときだけ作る）
     far: std::cell::RefCell<HashMap<(i32, i32), Arc<Proto>>>,
+    /// far に無い地形を取る所（作るスレッドの共有の写し）。無ければその場で作る
+    fetch: Option<&'a dyn Fn((i32, i32)) -> Arc<Proto>>,
     /// 構造物のエンティティ（真ん中のチャンクの分だけ）
     ents: Vec<super::structure::Ent>,
     /// 柱ごとの「いちばん上の空気でないブロックの番号 + 1」の控え（-1 = まだ調べていない）。height が毎回 64 ブロック上から
@@ -4914,7 +4919,15 @@ impl Region<'_> {
     /// 3×3 の外のチャンクの地形（作って覚える）
     fn far_proto(&self, x: i32, z: i32) -> Arc<Proto> {
         let k = (x.div_euclid(16), z.div_euclid(16));
-        self.far.borrow_mut().entry(k).or_insert_with(|| Arc::new(self.ow.proto(k.0, k.1))).clone()
+        if let Some(p) = self.far.borrow().get(&k) {
+            return p.clone();
+        }
+        let p = match self.fetch {
+            Some(f) => f(k),
+            None => Arc::new(self.ow.proto(k.0, k.1)),
+        };
+        self.far.borrow_mut().insert(k, p.clone());
+        p
     }
     fn slot(&self, x: i32, z: i32) -> Option<(usize, usize)> {
         let (rx, rz) = (x - self.ox, z - self.oz);

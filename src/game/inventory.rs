@@ -174,6 +174,31 @@ pub fn bound(st: &Stack) -> bool {
     super::enchant::level(st, 27) > 0
 }
 
+/// minecraft:item_lock（ScriptAPI の ItemLockMode）: 0 なし・1 slot（その枠から動かせない）・2 inventory（持ち物の外へ出せない）
+pub fn lock_of(st: &Stack) -> u8 {
+    match st.nbt.as_ref().and_then(|n| n.get("minecraft:item_lock")) {
+        Some(crate::proto::nbt::Value::Byte(b)) => (*b as u8).min(2),
+        Some(crate::proto::nbt::Value::Int(i)) => (*i).clamp(0, 2) as u8,
+        _ => 0,
+    }
+}
+
+/// 持ち物の中（持ち物・防具・左手・カーソル）。lock_in_inventory の物が動ける所
+fn in_player(inv: Inv, container: u8) -> bool {
+    matches!(inv, Inv::Main | Inv::Armor | Inv::Offhand) || container == cid::CURSOR
+}
+
+/// ロックされた物を (ia, ca) から (ib, cb) へ動かしてよいか。BDS と同じく、slot はその枠から動かさない・inventory は持ち物の外へ出さない
+/// （12/21 #1613・#1618: KDS は見ていなかった。アドオンは鯖を移る前に全部を slot にして元のロックを枠ごとに覚えるので、
+/// その間に動かせた物は、移った先で slot のまま残った）
+fn lock_move_ok(st: &Stack, ib: Inv, cb: u8) -> std::result::Result<(), String> {
+    match lock_of(st) {
+        1 => Err("その枠に固定された物は動かせない".into()),
+        2 if !in_player(ib, cb) => Err("持ち物に固定された物は持ち物の外へ出せない".into()),
+        _ => Ok(()),
+    }
+}
+
 pub fn inv_of(container: u8) -> Option<Inv> {
     use cid::*;
     Some(match container {
@@ -964,6 +989,9 @@ impl PlayerInventory {
                     if ia == Inv::Armor && ib != Inv::Armor && !creative && bound(&from) {
                         return Err("束縛の呪いの防具は外せない".into());
                     }
+                    if !(ia == ib && src.container == dst.container && src.slot == dst.slot) {
+                        lock_move_ok(&from, ib, dst.container)?;
+                    }
                     let to = self.get_owned(ib, dst.slot as usize, t);
                     // karo の before（E）が出来上がりを書き換えた: クライアントの見込みの数・置き先と合わなければ動かさない（残りは handle_at が持ち物へ）
                     if src.container == cid::CREATED_OUTPUT && st.kev.as_ref().is_some_and(|k| k.rewrote) {
@@ -1011,6 +1039,12 @@ impl PlayerInventory {
                     if !creative && ((ia == Inv::Armor && x.as_ref().is_some_and(bound)) || (ib == Inv::Armor && y.as_ref().is_some_and(bound))) {
                         return Err("束縛の呪いの防具は外せない".into());
                     }
+                    if let Some(x) = &x {
+                        lock_move_ok(x, ib, dst.container)?;
+                    }
+                    if let Some(y) = &y {
+                        lock_move_ok(y, ia, src.container)?;
+                    }
                     if src.container == cid::CURSOR || dst.container == cid::CURSOR {
                         let (c, o) = if src.container == cid::CURSOR { (&x, &y) } else { (&y, &x) };
                         if let Some(c) = c {
@@ -1026,6 +1060,9 @@ impl PlayerInventory {
                 Action::Drop { count, src, .. } => {
                     let ia = self.verify(src, t)?;
                     let from = self.get_owned(ia, src.slot as usize, t).ok_or("捨てる物が無い")?;
+                    if lock_of(&from) != 0 {
+                        return Err("固定された物は捨てられない".into());
+                    }
                     if ia == Inv::Armor && !creative && bound(&from) {
                         return Err("束縛の呪いの防具は外せない".into());
                     }
@@ -1067,6 +1104,9 @@ impl PlayerInventory {
                     // クラフトで材料を使う
                     let ia = self.verify(src, t)?;
                     let from = self.get_owned(ia, src.slot as usize, t).ok_or("使う材料が無い")?;
+                    if lock_of(&from) != 0 {
+                        return Err("固定された物は材料にできない".into());
+                    }
                     if from.count < *count {
                         return Err("材料が足りない".into());
                     }
@@ -1962,6 +2002,43 @@ mod legacy_tests {
         inv.note_legacy(0, &[(cid::ARMOR, 0)]);
         let _ = inv.handle(&[take(-217, -927, cid::ARMOR, 0)], &t, false, None);
         assert!(std::mem::take(&mut inv.rejected));
+    }
+
+    /// item_lock: slot（1）はその枠から動かせない・捨てられない。inventory（2）は持ち物の中なら動かせるが捨てられない（BDS と同じ。12/21 #1613）
+    #[test]
+    fn item_lock_blocks_moves() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let ely = t.by_name("minecraft:elytra").expect("エリトラ").id;
+        let locked = |m: i8| {
+            let mut x = st(ely, 1);
+            x.nbt = Some(Compound::new().with("minecraft:item_lock", Value::Byte(m)));
+            x
+        };
+        let mut inv = PlayerInventory::default();
+        let a = inv.set(Inv::Armor, 1, Some(locked(1)));
+        let take = |id: i32, sid: i32, c: u8, s: u8, dc: u8, ds: u8| Request { id, actions: vec![Action::Take { count: 1, src: slot(c, s, sid), dst: slot(dc, ds, 0) }], filters: vec![] };
+        // slot: 胸から持ち物へ外せない
+        let _ = inv.handle(&[take(-3, a, cid::ARMOR, 1, cid::INVENTORY, 9)], &t, false, None);
+        assert!(std::mem::take(&mut inv.rejected), "slot の物を外せた");
+        assert_eq!(inv.get(Inv::Armor, 1).map(|x| x.id), Some(ely));
+        // slot: 捨てられない
+        let drop = |id: i32, sid: i32| Request { id, actions: vec![Action::Drop { count: 1, src: slot(cid::ARMOR, 1, sid), randomly: false }], filters: vec![] };
+        let _ = inv.handle(&[drop(-5, a)], &t, false, None);
+        assert!(std::mem::take(&mut inv.rejected), "slot の物を捨てられた");
+        // inventory: 持ち物の中へは動かせる
+        let b = inv.set(Inv::Armor, 1, Some(locked(2)));
+        let _ = inv.handle(&[take(-7, b, cid::ARMOR, 1, cid::INVENTORY, 9)], &t, false, None);
+        assert!(!std::mem::take(&mut inv.rejected), "inventory の物を持ち物の中で動かせない");
+        assert_eq!(inv.get(Inv::Main, 9).map(|x| x.id), Some(ely));
+        // inventory: 捨てられない
+        let c = inv.get(Inv::Main, 9).map(|x| x.stack_id).unwrap();
+        let dropm = Request { id: -9, actions: vec![Action::Drop { count: 1, src: slot(cid::INVENTORY, 9, c), randomly: false }], filters: vec![] };
+        let _ = inv.handle(&[dropm], &t, false, None);
+        assert!(std::mem::take(&mut inv.rejected), "inventory の物を捨てられた");
+        // ロックなしはそのまま動く
+        let d = inv.set(Inv::Main, 9, Some(st(ely, 1)));
+        let _ = inv.handle(&[take(-11, d, cid::INVENTORY, 9, cid::ARMOR, 1)], &t, false, None);
+        assert!(!std::mem::take(&mut inv.rejected));
     }
 
     /// 枠の中身が変わったあとは、古い legacy の番号では通らない（番号が合わない → stale）。同じ物の入れ直しでは通る

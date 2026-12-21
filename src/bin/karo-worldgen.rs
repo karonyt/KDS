@@ -467,15 +467,41 @@ fn main() {
             let names = bedrock_biome_names();
             let mut st = Stats::default();
             let t = Instant::now();
-            let mut cache = worldgen::pool::ProtoCache::new(64);
+            let mut digest = std::collections::hash_map::DefaultHasher::new();
+            let mut cache = worldgen::pool::ProtoCache::new(std::env::var("WG_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(64));
             for i in 0..n {
                 for j in 0..n {
                     let g = worldgen::pool::generate(&ow, &mut cache, cx + i, cz + j);
+                    {
+                        use std::hash::{Hash, Hasher};
+                        g.blocks.hash(&mut digest);
+                        g.biomes.hash(&mut digest);
+                        g.heights.hash(&mut digest);
+                        g.water_layer.hash(&mut digest);
+                    }
                     st.add(&to_bchunk(&ow, &g), &|id| names.get(&id).cloned().unwrap_or(id.to_string()));
                 }
             }
             let el = t.elapsed();
             eprintln!("{} チャンク {:?}（1 チャンク {:.1} ms）  RSS(最大) {} KB", n * n, el, el.as_secs_f64() * 1000.0 / (n * n) as f64, rss_kb());
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                let pr = &worldgen::terrain::PROF;
+                let (b, r, s, c) = (pr[0].load(Relaxed), pr[1].load(Relaxed), pr[2].load(Relaxed), pr[3].load(Relaxed));
+                let tot = el.as_micros() as u64;
+                eprintln!(
+                    "1 段目 {c} 回（{:.2} 回/チャンク）: バイオーム {} ms・岩と流体 {} ms・地表 {} ms・残り（地物・数え） {} ms",
+                    c as f64 / (n * n) as f64,
+                    b / 1000,
+                    r / 1000,
+                    s / 1000,
+                    tot.saturating_sub(b + r + s) / 1000
+                );
+            }
+            eprintln!("中身のハッシュ {:016x}", std::hash::Hasher::finish(&digest));
+            if std::env::var("WG_NOSTATS").is_ok() {
+                return;
+            }
             st.print("karo-server");
         }
         "lavagrass" => {

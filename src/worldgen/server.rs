@@ -258,8 +258,9 @@ fn vanilla(seed: i64, kind: i32, blocks: &crate::data::Blocks, fallback: u32, ai
     let biome_ids = super::bedrock::biome_ids(&ow.dim.biomes);
     // 1 段目の写しの数（1 つ約 245KB。12/7 160→48: 約 39MB→12MB。KARO_PROTO_CACHE で変えられる）
     // 12/11: スレッドが多いと 48 では足りず、同じ 1 段目を何度も作り直していた（7 スレッドで毎秒 28 個 → 160 で 58 個）。
-    // 1 つ作るのにまわり 9 つを使うので、スレッド 1 本につき 24 個ぶん持つ（7 スレッドで 168 個・約 41MB）
-    let cap = std::env::var("KARO_PROTO_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or((threads * 24).max(48));
+    // 12/13 から 1 つ作るのにまわり 5×5（25 個）を使うので、スレッド 1 本につき 40 個ぶん持つ（10 スレッドで 400 個・約 100MB）。
+    // 12/21: 24 個ぶんでは足りず、1 チャンクに 1 段目を 4〜9 回作っていた（karo-worldgen gen の「1 段目」）
+    let cap = std::env::var("KARO_PROTO_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or((threads * 40).max(100));
     let shared = Arc::new(Shared::new(ow, cap));
     let pool = Pool::start(shared.clone(), threads, kind);
     let custom = if kind == 0 { custom_of(seed, &shared.ow, blocks) } else { None };

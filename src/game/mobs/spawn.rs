@@ -490,7 +490,10 @@ pub fn choose(
             continue;
         }
         for c in &r.conds {
-            let place_ok = if spot.water { c.water } else { (spot.surface && c.surface) || (!spot.surface && c.underground) };
+            // spawns_underwater の付いた条件は水のマスだけ。spawns_on_surface と一緒に書かれた物（イルカ・イカ・オウムガイ・ドラウンド。
+            // population は animal / monster）は「水面の水の中」の意味で、陸の地表には湧かない（BDS と同じ）。
+            // 前は陸の地表で spawns_on_surface だけを見て通し、海のバイオームの浜・島にイルカやイカが湧いていた（12/21 運営のスクショ・12/17 イカが地上）
+            let place_ok = if spot.water { c.water } else { !c.water && ((spot.surface && c.surface) || (!spot.surface && c.underground)) };
             if !place_ok || c.weight == 0 {
                 continue;
             }
