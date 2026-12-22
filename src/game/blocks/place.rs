@@ -663,6 +663,10 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             }
         };
         rid = c.set(rid, &[("attachment", V::S(att)), ("direction", V::I(bd(d)))]);
+    } else if n == "tripwire_hook" && face >= 2 {
+        // トリップワイヤーフック: 向きはクリックした面で決まる（BDS 1.26.70.3 12/23・gt-ops/OpRe: 4 面 × 視線 6 向きの 24 通りとも、
+        // 南 0・西 1・北 2・東 3）。前は視線で決め、壁の正面を向いていないと支えの確かめで断っていた
+        rid = c.set(rid, &[("direction", V::I(Dir::from_face(face).horizontal()))]);
     } else if has("direction") {
         rid = c.set(rid, &[("direction", V::I(dir.opposite().horizontal()))]);
     } else if has("facing_direction") {

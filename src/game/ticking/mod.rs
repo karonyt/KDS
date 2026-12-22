@@ -769,6 +769,7 @@ fn neighbour_updates(tk: &mut Tk, batch: &[Change]) {
         tk.cache.entry(q).or_insert((a, b));
         neighbour(tk, q, changed);
     }
+    drop_marks(tk.w.dim, batch.iter().map(|c| c.pos));
 }
 
 /// 昆布・海草・泡の柱を、水ごと空にした位置（displace が水を戻さないように）
@@ -911,6 +912,24 @@ pub fn mark_script_placed(dim: i32, p: [i32; 3]) {
     set.insert((dim, p));
 }
 
+/// 変化を片付けた位置の「コマンド・スクリプトが置いた」印を消す。空気・石など動かない物は neighbour まで来ないので印が残り、
+/// あとで人がそこへバケツで入れた水・溶岩が「置いただけの静かな液体」と扱われて流れなかった（BDS 1.26.70.3 12/23・gt-ops/OpRg:
+/// setType("air")・/setblock air・スクリプトが置いた石を掘った所の 3 通りとも、水 37 マス・溶岩 13 マスに広がる）
+fn drop_marks(dim: i32, ps: impl Iterator<Item = [i32; 3]> + Clone) {
+    for m in [&CMD_PLACED, &CMD_ALONE, &SCRIPT_ALONE] {
+        if let Some(s) = m.lock().unwrap().as_mut().filter(|s| !s.is_empty()) {
+            for p in ps.clone() {
+                s.remove(&(dim, p));
+            }
+        }
+    }
+    if let Some(s) = SCRIPT_PLACED.lock().unwrap().as_mut().filter(|s| !s.is_empty()) {
+        for p in ps {
+            s.remove(&(dim, p));
+        }
+    }
+}
+
 const SIDES: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
 /// コマンドのあとで形を計算し直した位置（cmd_blocks::reshape_changes。塀・鉄格子・板ガラス・柵）。
@@ -1021,6 +1040,14 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], mut changed: [i32; 3]) {
             // 向きの決まっていないたいまつは、置いたときに向きが決まる
             if crate::game::blocks::state::get_s(&tk.sh.blocks, a, "torch_facing_direction") == Some("unknown") {
                 tk.support(q, changed);
+            } else if script.is_some() {
+                // スクリプトで置いた柵・塀・板ガラス・格子・柵のゲートは、置いた時点で隣とつながる（BDS 1.26.70.3 12/23・bp/KaroSup。
+                // 支えの要らない物なので、壊れることはない。コマンドの分は cmd_blocks::reshape_changes）
+                let n = crate::game::blocks::state::short(&tk.sh.blocks, a);
+                let has = |k| crate::game::blocks::state::has(&tk.sh.blocks, a, k);
+                if n == "fence" || n.ends_with("_fence") || n.ends_with("fence_gate") || has("wall_post_bit") || has("minecraft:connection_north") && !matches!(n, "fire" | "soul_fire" | "chorus_plant") {
+                    tk.support(q, changed);
+                }
             }
             return;
         }
