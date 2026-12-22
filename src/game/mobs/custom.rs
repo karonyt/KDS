@@ -934,7 +934,7 @@ pub fn build(e: &EntityDef, idx: u32, groups: &[u16]) -> MobDef {
         timer: c.timer.clone(),
         despawn_now: c.instant_despawn == Some(true),
         breed: x.breedable.as_ref().map(|b| super::defs::Breed { items: b.items.clone(), with: b.with.iter().map(|w| w.0.clone()).collect(), tame: b.require_tame }),
-        baby: x.ageable.as_ref().map(|a| super::defs::BabyDef { scale: x.scale_by_age.map(|s| s.0).unwrap_or(0.5), duration: a.duration as i32, feed: a.feed.clone() }),
+        baby: x.ageable.as_ref().map(|a| super::defs::BabyDef { size: None, scale: x.scale_by_age.map(|s| s.0).unwrap_or(0.5), duration: a.duration as i32, feed: a.feed.clone() }),
         tempt: None,
         ride,
         tame: x.tameable.as_ref().map(|t| (t.items.clone(), t.chance)),

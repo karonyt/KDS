@@ -19,7 +19,7 @@
                 if (this.chunkCount + chunks > MAX_TA) throw TAE(`Adding '${id}' pushes the ticking chunks over the limit of '${MAX_TA}'.`, "OverChunkLimit");
                 N.cmd("", o.dimension._i, `tickingarea add ${a.x} ${a.y} ${a.z} ${b.x} ${b.y} ${b.z} "${id}"`);
                 const h = o.dimension.heightRange ?? { min: -64, max: 320 };
-                const area = { boundingBox: { max: { z: b.z, y: h.max, x: b.x }, min: { z: a.z, y: h.min, x: a.x } }, chunkCount: chunks, isFullyLoaded: false, identifier: id, dimension: o.dimension };
+                const area = { boundingBox: { max: { z: (b.z >> 4) * 16 + 15, y: h.max, x: (b.x >> 4) * 16 + 15 }, min: { z: (a.z >> 4) * 16, y: h.min, x: (a.x >> 4) * 16 } } /* チャンクごとに広がる（BDS） */, chunkCount: chunks, isFullyLoaded: false, identifier: id, dimension: o.dimension };
                 areas.set(id, area);
                 // 12/14: 前は 1 tick 後に必ず解いていた。エンティティの記録は 1 秒に 1 回しか読まないので、
                 // 解いた直後の getEntities が保存済みのもの（ダンジョンの帰還ゲート）を見つけられず 2 体目を出していた。

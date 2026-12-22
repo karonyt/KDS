@@ -456,8 +456,15 @@ impl Entities {
                     }
                     if let Some(top) = land {
                         np[1] = top + ITEM_HALF;
-                        e.vel[1] = 0.0;
-                        e.on_ground = true;
+                        // スライム・ベッドの上では跳ねる（BDS 1.26.70.3 で毎 tick の位置を測った 12/22）
+                        let back = if e.vel[1] < -0.15 {
+                            let under = [np[0].floor() as i32, (top - 0.05).floor() as i32, np[2].floor() as i32];
+                            super::mobs::land_block(shared, w.block_at(under, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air)).1
+                        } else {
+                            0.0
+                        };
+                        e.vel[1] = -e.vel[1] * back;
+                        e.on_ground = back == 0.0;
                     }
                 }
                 if np[1] < -128.0 {

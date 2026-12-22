@@ -54,6 +54,8 @@ pub struct MoveState {
     hover: u32,
     /// スクリプトが取り消して送り直したブロック（位置・tick）。予測で開いた/消えた間に通り抜けさせない
     guards: Vec<([i32; 3], u64)>,
+    /// 受け入れた位置の跡（サーバーの tick・位置）。取り消しを知る前に同じ束で届いた動きを、あとから見るため
+    trail: std::collections::VecDeque<(u64, [f32; 3])>,
     /// 壁に入った（入る前の位置・tick）
     phase_pending: Option<([f32; 3], u64)>,
     /// サーバーが送った動き（水平・縦・いつまで）
@@ -253,6 +255,7 @@ impl MoveState {
         self.score = 0.0;
         self.hover = 0;
         self.phase_pending = None;
+        self.trail.clear();
         self.sim_vy = 0.0;
         self.grace_until = tick + 20;
         self.started = true;
@@ -300,7 +303,7 @@ const GUARD_TICKS: u64 = 40;
 /// スクリプトの before が取り消した（playerInteractWithBlock・playerBreakBlock）。クライアントは予測でドアを開け／
 /// ブロックを消しているので、UpdateBlock が届くまでの間にそこを通れる。サーバー上の形（閉じたまま・残ったまま）で
 /// 当たりを見て、通り抜けた動きは戻す。ドアは上下で 1 つなので上下 1 マスも見る（当たりの無い所は数えない）
-pub fn note_cancel(s: &mut Session, pos: [i32; 3], with_vertical: bool) {
+pub fn note_cancel(s: &mut Session, shared: &Shared, pos: [i32; 3], with_vertical: bool) {
     let tick = s.tick;
     let g = &mut s.ac.mv.guards;
     g.retain(|(_, t)| tick < t + GUARD_TICKS);
@@ -316,6 +319,21 @@ pub fn note_cancel(s: &mut Session, pos: [i32; 3], with_vertical: bool) {
         add([pos[0], pos[1] + 1, pos[2]]);
         add([pos[0], pos[1] - 1, pos[2]]);
     }
+    // 通信が詰まると、触った知らせと通り抜けた動きが同じ tick にまとめて届き、動きのほうを先に受け入れている。直前の跡を見直して戻す
+    let Some(c) = super::CFG.get() else { return };
+    if !c.cancel_phase.on() || !s.ac.mv.started || s.ac.mv.await_tp.is_some() || matches!(s.game_mode, 1 | 6) || s.dead || s.body.riding.is_some() || s.dim_changing.is_some() {
+        return;
+    }
+    let trail: Vec<[f32; 3]> = s.ac.mv.trail.iter().map(|x| x.1).collect();
+    if let Some(from) = trail_crossed(&trail, |a, b| crossed_guard(shared, s.dim, a, b, &s.ac.mv.guards).is_some()) {
+        let now = s.position;
+        correct(s, c.cancel_phase, from, "取り消した所を通り抜け", format_args!("{pos:?}: {:?} → {:?}（まとめて届いた）", round(from), round(now)));
+    }
+}
+
+/// 跡のうち、取り消した所を最初に横切る直前の位置
+fn trail_crossed(trail: &[[f32; 3]], crossed: impl Fn([f32; 3], [f32; 3]) -> bool) -> Option<[f32; 3]> {
+    trail.windows(2).find(|w| crossed(w[0], w[1])).map(|w| w[0])
 }
 
 /// 体の箱（目の高さの位置から）が、取り消したブロックのサーバー上の当たり箱に入るか。
@@ -505,7 +523,17 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
         st.await_tp = Some((s.position, tick, tick));
     }
     if let Some((target, since, sent)) = s.ac.mv.await_tp {
-        if super::dist3(client, target) <= 2.5 + c.acceptance {
+        // 取り消したドアの向こう側から送られた位置は、戻し先の近くでも「戻った」と見ない。
+        // 前は戻し先から 3 ブロック以内なら受け入れていたので、戻した直後の次の動き（まだ戻しが届いていない・もうドアを越えている）が
+        // そのまま通り、断られたドアを連打すると通り抜けられた（12/22 Earth の動画）
+        let behind = c.cancel_phase.enforce() && !s.ac.mv.guards.is_empty() && crossed_guard(shared, s.dim, target, client, &s.ac.mv.guards).is_some();
+        if behind {
+            // 戻るまで覚えておく
+            for g in s.ac.mv.guards.iter_mut() {
+                g.1 = tick;
+            }
+        }
+        if !behind && super::dist3(client, target) <= 2.5 + c.acceptance {
             let st = &mut s.ac.mv;
             st.await_tp = None;
             st.reset_at(client, tick);
@@ -518,10 +546,11 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
         if tick.saturating_sub(sent) >= 20 {
             s.ac.mv.await_tp = Some((target, since, tick));
             s.queue(crate::proto::packets::move_player_mode(s.runtime_id, target, s.pitch, s.yaw, s.yaw, 1, s.tick));
-            if tick.saturating_sub(since) >= 100 && tick.saturating_sub(since) % 100 < 20 && !c.movement.enforce() {
-                // 見るだけの設定: 待ち続けず、クライアントの位置を受け入れる
+            if !behind && tick.saturating_sub(since) >= 100 && tick.saturating_sub(since) % 100 < 20 && !c.movement.enforce() {
+                // 見るだけの設定: 待ち続けず、クライアントの位置を受け入れる（待っていた位置との高さの差は落ちた分ではない）
                 s.ac.mv.await_tp = None;
                 s.ac.mv.reset_at(client, tick);
+                s.fall_rebase(client[1]);
                 return client;
             }
         }
@@ -802,6 +831,14 @@ pub fn after_input(s: &mut Session) {
     s.ac.mv.server_seen = Some(p);
     if s.ac.mv.await_tp.is_none() {
         s.ac.mv.last = p;
+    }
+    let tick = s.tick;
+    let t = &mut s.ac.mv.trail;
+    if t.back().is_none_or(|x| x.0 != tick || x.1 != p) {
+        t.push_back((tick, p));
+        while t.len() > 24 || t.front().is_some_and(|x| x.0 + 4 < tick) {
+            t.pop_front();
+        }
     }
 }
 

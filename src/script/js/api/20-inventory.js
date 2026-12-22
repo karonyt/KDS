@@ -66,14 +66,18 @@
     const enchName = (t) => String(typeof t === "string" ? t : t?.id ?? "").replace(/^minecraft:/, "");
     // BDS 1.26.66 と同じ名前・文のエラー（karoErrClass は 70-commands.js。呼ぶときには定義済み）
     const IErrs = {};
-    const ierr = (name, msg) => new (IErrs[name] ??= karoErrClass(name))(msg);
-    const argOut = (i, v, lo, hi) => ierr("ArgumentOutOfBoundsError", `Unsupported or out of bounds value passed to function argument [${i}]. Value: ${v}, Argument bounds: [${lo}, ${hi}]`);
+    // InvalidArgumentError は type を持つ（BDS 1.26.70.3: 型違い InvalidType・列挙に無い値 UnsupportedValue・ほか Unspecified）
+    const ierr = (name, msg) => new (IErrs[name] ??= karoErrClass(name))(msg, name === "InvalidArgumentError" ? { type: /^Invalid type/.test(msg) ? "InvalidType" : /supported values/.test(msg) ? "UnsupportedValue" : "Unspecified" } : undefined);
+    // BDS の数の書き方: int32 に入らない数は小数 2 桁
+    const numFmt = (v) => (typeof v === "number" && Number.isInteger(v) && Math.abs(v) > 2147483648 ? v.toFixed(2) : v);
+    const u8len = (s) => { let n = 0; for (const c of s) { const p = c.codePointAt(0); n += p < 0x80 ? 1 : p < 0x800 ? 2 : p < 0x10000 ? 3 : 4; } return n; };
+    const argOut = (i, v, lo, hi) => ierr("ArgumentOutOfBoundsError", `Unsupported or out of bounds value passed to function argument [${i}]. Value: ${numFmt(v)}, Argument bounds: [${numFmt(lo)}, ${numFmt(hi)}]`);
 
     class EnchantmentType {
         constructor(id) {
             const n = enchName(id);
             const d = enchTable().get(n);
-            if (!d) throw new KaroError(`Invalid enchantment type '${id}'`);
+            if (!d) throw new KaroError("Unknown enchantment type ID.");
             Object.defineProperty(this, "_d", { value: d });
         }
         get id() { return this._d[1]; }
@@ -160,7 +164,7 @@
         // 独自エンティティで minecraft:health を書いていないものは、BDS 1.26.70.3 では 20・上限は float の最大
         get _noHp() { const t = this._e.typeId; return !t.startsWith("minecraft:") && compsOf(this._e)["minecraft:health"] === undefined; }
         _v() { const m = this._e._f(F.hpmax); return [this._e._f(F.hp), m, this._noHp ? 3.4028234663852886e38 : m, 0]; }
-        get currentValue() { return this._e._f(F.hp); }
+        get currentValue() { return Math.max(0, this._e._f(F.hp)); }
         get effectiveMax() { return this._noHp ? 3.4028234663852886e38 : this._e._f(F.hpmax); }
         // BDS 1.26.66: 範囲 [effectiveMin, effectiveMax] の外は投げる（50 → bounds [0, 20]）
         setCurrentValue(v) {
@@ -199,6 +203,7 @@
             return new Container(w[0], this._e._id).getItem(w[1]);
         }
         setEquipment(slot, item) {
+            item ??= undefined;
             const w = this._where(slot);
             // プレイヤーの Body は枠が無いが、外す（undefined）のは true（BDS 1.26.70.3）
             if (!w) return item === undefined && slot === "Body" && this._e.typeId === "minecraft:player";
@@ -334,8 +339,10 @@
     const sortedJson = (v) => JSON.stringify(v, (k, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((kk) => [kk, x[kk]])) : x));
     const LEGACY_ITEM_NAMES = {"banner_pattern":"creeper_banner_pattern","boat":"oak_boat","carpet":"white_carpet","chest_boat":"oak_chest_boat","concrete":"white_concrete","concrete_powder":"white_concrete_powder","coral":"tube_coral","coral_block":"tube_coral_block","coral_fan":"tube_coral_fan","coral_fan_dead":"dead_tube_coral_fan","double_plant":"sunflower","dye":"ink_sac","fence":"oak_fence","leaves":"oak_leaves","leaves2":"acacia_leaves","light_block":"light_block_0","log":"oak_log","log2":"acacia_log","monster_egg":"infested_stone","planks":"oak_planks","red_flower":"poppy","sapling":"oak_sapling","shulker_box":"white_shulker_box","skull":"skeleton_skull","stained_glass":"white_stained_glass","stained_glass_pane":"white_stained_glass_pane","stained_hardened_clay":"white_terracotta","stone_block_slab":"smooth_stone_slab","stone_block_slab2":"red_sandstone_slab","stone_block_slab3":"end_stone_brick_slab","stone_block_slab4":"mossy_stone_brick_slab","stonebrick":"stone_bricks","tallgrass":"short_grass","wood":"oak_wood","wooden_slab":"oak_slab","wool":"white_wool"};
     class ItemStack {
-        constructor(type, amount = 1) {
+        constructor(type, amount) {
+            amount ??= 1;
             const t0 = typeof type === "string" ? type : type?.id;
+            if (t0 === "") throw new KaroError("Invalid item identifier ''.");
             if (!t0) throw new TypeError("ItemStack: itemType");
             let t = fullId(t0);
             // 古い名前は今の名前で作る（BDS 1.26.70.3 で測った 36 個。shulker_box → white_shulker_box・log → oak_log など。tools/use-cmp/item-probe の legacyNames）
@@ -405,13 +412,15 @@
             if (this.maxAmount > 1) throw ierr("UnsupportedFunctionalityError", "Unsupported functionality: Cannot set dynamic properties on stackable items.");
             if (v === undefined || v === null) { if (this._d.dp) { delete this._d.dp[k]; if (!Object.keys(this._d.dp).length) delete this._d.dp; } return; }
             if (typeof v === "string" && v.length > 32767) throw ierr("ArgumentOutOfBoundsError", `Unsupported or out of bounds value passed to function argument [0]: String length for dynamic property '${k}', Value: ${v.length}, Argument max: 32767`);
-            if (typeof v === "object") { if (typeof v.x !== "number") throw new TypeError("dynamic property: unsupported value"); v = [v.x, v.y, v.z]; }
+            if (typeof v === "function" || typeof v === "bigint" || typeof v === "symbol") throw new TypeError("Native variant type conversion failed."); // 前は入ってしまい、あとの JSON が壊れた
+            if (typeof v === "object") { if (typeof v.x !== "number") throw new TypeError("Native variant type conversion failed."); v = [v.x, v.y, v.z]; }
             (this._d.dp ??= {})[k] = v;
         }
-        setDynamicProperties(o) { for (const [k, v] of Object.entries(o)) this.setDynamicProperty(k, v); }
+        setDynamicProperties(o) { dpAll(o); for (const [k, v] of Object.entries(o)) this.setDynamicProperty(k, v); }
         // 中身だけの入れ物は運ぶ物が無いので見せない（carry_need は tick の上限を使わない）
         getDynamicPropertyIds() { const l = Object.keys(this._d.dp ?? {}); if (N.carry_on && this._carryNeed() && (!this.hasComponent("minecraft:inventory") || N.carry_need(this._to(), true))) l.push("karo:carry"); return l; }
-        getDynamicPropertyTotalByteCount() { return this._d.dp ? JSON.stringify(this._d.dp).length : 0; }
+        // 数え方は store.rs の bytes と同じ（BDS 1.26.70.3）
+        getDynamicPropertyTotalByteCount() { let n = 0; for (const [k, v] of Object.entries(this._d.dp ?? {})) n += u8len(k) + 1 + (typeof v === "string" ? u8len(v) + 1 : typeof v === "boolean" ? 1 : typeof v === "number" ? 8 : 12); return n; }
         clearDynamicProperties() { delete this._d.dp; }
         getCanDestroy() { return (this._d.destroy ?? []).slice(); }
         getCanPlaceOn() { return (this._d.place ?? []).slice(); }
@@ -459,10 +468,16 @@
         get unbreakable() { return !!this._it._d.unb; }
         set unbreakable(v) { if (v) this._it._d.unb = true; else delete this._it._d.unb; }
         // 耐久のエンチャントのレベルから、使ったときに減る割合（%）
-        getDamageChance(unbreaking = 0) { if (!(unbreaking >= 0 && unbreaking <= 3)) throw argOut(0, unbreaking, 0, 3); return 100 / ((unbreaking | 0) + 1); }
-        // BDS 1.26.66 は投げる（Failed to get property 'damageRange'.）
-        getDamageChanceRange() { throw new KaroError("Failed to get property 'damageRange'."); }
+        getDamageChance(unbreaking = 0) { if (!(unbreaking >= 0 && unbreaking <= 3)) throw argOut(0, unbreaking, 0, 3);
+            // 最小 + (最大 - 最小) / (レベル + 1)。防具は 60〜100（BDS 1.26.70.3 12/22）
+            const [lo, hi] = this._range() ?? (ARMOR_WEAR.test(this._it._d.t) ? [60, 100] : [0, 100]); return Math.trunc(lo + (hi - lo) / ((unbreaking | 0) + 1)); }
+        // 定義に damage_chance を持つ物（槍・釣り竿・オオカミの防具・歪んだキノコ付きの棒）。アドオンの物は 1/(lvl+1) のまま（運営の判断待ち）
+        _range() { const t = this._it._d.t; if (/^minecraft:.*_spear$/.test(t)) return [0, 100]; if (FULL_WEAR.has(t)) return [100, 100]; return undefined; }
+        // 定義に無いバニラの物は投げる（BDS。Failed to get property 'damageRange'.）
+        getDamageChanceRange() { const r = this._range(); if (r) return { max: r[1], min: r[0] }; throw new KaroError("Failed to get property 'damageRange'."); }
     }
+    const ARMOR_WEAR = /^minecraft:.*_(helmet|chestplate|leggings|boots)$/;
+    const FULL_WEAR = new Set(["minecraft:fishing_rod", "minecraft:warped_fungus_on_a_stick", "minecraft:wolf_armor"]);
     // エンチャントの組（番号 → 0 身に着けて効く・1 持って効く・2 自分に効く）。書いていない番号は 1
     const ENCH_ACT = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 25: 0, 36: 0, 37: 0, 12: 2, 15: 2, 19: 2, 20: 2, 22: 2, 24: 2, 26: 2, 27: 2, 28: 2, 30: 2, 31: 2, 32: 2, 33: 2, 34: 2, 35: 2 };
     class ItemEnchantableComponent extends ItemComponent {
@@ -471,14 +486,14 @@
         get slots() { const t = this._it._d.t; return new Array(t === "minecraft:book" || t === "minecraft:enchanted_book" ? 32 : 1).fill(undefined); }
         _list() { return this._it._d.ench ?? []; }
         _set(l) { if (l.length) this._it._d.ench = l; else delete this._it._d.ench; }
-        _def(t) { const d = enchTable().get(enchName(t)); if (!d) throw new KaroError(`Invalid enchantment type '${enchName(t)}'`); return d; }
+        _def(t) { const d = enchTable().get(enchName(t)); if (!d) throw ierr("EnchantmentTypeUnknownIdError", "Unknown enchantment type ID."); return d; }
         // 並びは BDS と同じ: 3 つの組（身に着けて効く → 持って効く → 自分に効く）の順で、組の中は付けた順（12/11 BDS 1.26.70.3 で測った。
         // 付けた順: 効率・耐久・幸運・修繕 → 読むと 耐久・幸運・効率・修繕）
         getEnchantments() { enchTable(); return this._list().filter(([id]) => enchById.has(id)).map((e, i) => [ENCH_ACT[e[0]] ?? 1, i, e]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(([, , [id, lvl]]) => ({ type: enchType(enchById.get(id)[1]), level: lvl })); }
         getEnchantment(t) { const d = this._def(t); const e = this._list().find(([id]) => id === d[0]); return e ? { type: enchType(d[1]), level: e[1] } : undefined; }
         hasEnchantment(t) { const d = this._def(t); return this._list().some(([id]) => id === d[0]); }
         // BDS: type は EnchantmentType でないと TypeError。canAdd は最大より上のレベルで投げる
-        _arg(e) { if (typeof e?.type === "string") throw new TypeError(`Native type conversion failed. Interface property ['type'] expected type: EnchantmentType (failed parsing interface to Function argument [0]).`); }
+        _arg(e) { if (typeof e?.type === "string") throw new TypeError("Native type conversion failed.\nInterface property ['type'] in interface 'Enchantment' expected type: EnchantmentType.\nFailed parsing interface to Function argument [0] ('enchantment')."); }
         canAddEnchantment(e) {
             this._arg(e);
             const d0 = enchTable().get(enchName(e?.type));
@@ -517,9 +532,13 @@
             if (!this._fits(d0)) throw ierr("EnchantmentTypeNotCompatibleError", `Enchantment of type ${d0[1]} is not compatible with item.`);
             if (!this._can(e)) throw ierr("EnchantmentLevelOutOfBoundsError", `When trying to add enchantment instance - Tyring to set enchantment level to ${e.level}, range for type ${d0[1]} is [0 - ${d0[2]}].`);
             const d = enchTable().get(enchName(e.type));
+            // もう付いている種類は高い方が残る（BDS 1.26.70.3: ダメージ増加 3 に 2 を足しても 3）
+            const had = this._list().find(([id]) => id === d[0]);
+            if (had && had[1] >= (e.level | 0)) return;
             this._set(this._list().filter(([id]) => id !== d[0]).concat([[d[0], e.level | 0]]));
         }
-        addEnchantments(l) { for (const e of l) this.addEnchantment(e); }
+        // 1 つでも付けられなければ、どれも付けずに投げる（BDS 1.26.70.3）
+        addEnchantments(l) { const old = this._list(); try { for (const e of l) this.addEnchantment(e); } catch (x) { this._set(old); throw x; } }
         removeEnchantment(t) { const d = this._def(t); this._set(this._list().filter(([id]) => id !== d[0])); }
         removeAllEnchantments() { this._set([]); }
     }
@@ -574,6 +593,13 @@
     // 本（_d.book = {pages, author, title, generation}）
     const pageText = (c) => (typeof c === "string" ? c : rawJson(c));
     const pageRaw = (t) => { if (t === undefined) return undefined; if (t.startsWith('{"rawtext"')) { try { return JSON.parse(t); } catch {} } return { rawtext: [{ text: t }] }; };
+    const isRawPage = (t) => typeof t === "string" && t.startsWith('{"rawtext"');
+    let BookErr, BookPageErr;
+    const bookMax = () => new (BookErr ??= karoErrClass("BookError"))("Failed to set book contents as the amount of pages exceeds the maximum of 50.", { reason: "ExceedsMaxPages" });
+    const pageIn = (c, i) => {
+        if (typeof c === "string" && c.length > 256) throw new (BookPageErr ??= karoErrClass("BookPageContentError"))("Failed to set book contents as the provided text exceeds the maximum page length of 256.", { reason: "ExceedsMaxPageLength", pageIndex: i });
+        return pageText(c);
+    };
     class ItemBookComponent extends ItemComponent {
         static get componentId() { return "minecraft:book"; }
         get _b() { return (this._it._d.book ??= {}); }
@@ -582,14 +608,16 @@
         get title() { return this._it._d.book?.title; }
         get isSigned() { return this._it._d.t === "minecraft:written_book"; }
         get pageCount() { return this._it._d.book?.pages?.length ?? 0; }
-        get contents() { return (this._it._d.book?.pages ?? []).slice(); }
-        get rawContents() { return this.contents.map(pageRaw); }
-        getPageContent(i) { return this._it._d.book?.pages?.[i]; }
-        getRawPageContent(i) { return pageRaw(this.getPageContent(i)); }
-        setPageContent(i, c) { if (i < 0 || i >= 50) throw new RangeError("page index"); const p = this._p; while (p.length <= i) p.push(""); p[i] = pageText(c); }
-        insertPage(i, c) { if (i < 0 || i > this._p.length || this._p.length >= 50) throw new RangeError("page index"); this._p.splice(i, 0, pageText(c)); }
-        removePage(i) { if (i < 0 || i >= this._p.length) throw new RangeError("page index"); this._p.splice(i, 1); }
-        setContents(l) { if (l.length > 50) throw new RangeError("too many pages"); this._b.pages = l.map(pageText); }
+        get contents() { return (this._it._d.book?.pages ?? []).map((t) => (isRawPage(t) ? undefined : t)); }
+        get rawContents() { return (this._it._d.book?.pages ?? []).map((t) => (isRawPage(t) ? pageRaw(t) : undefined)); }
+        // 普通の文は getPageContent・rawtext のページは getRawPageContent だけが返す（BDS 1.26.70.3。contents・rawContents も同じ）
+        getPageContent(i) { const t = this._it._d.book?.pages?.[Math.trunc(i)]; return isRawPage(t) ? undefined : t; }
+        getRawPageContent(i) { const t = this._it._d.book?.pages?.[Math.trunc(i)]; return isRawPage(t) ? pageRaw(t) : undefined; }
+        // 負のページは何もしない・先のページは空で埋める・50 を超えると BookError（BDS 1.26.70.3）
+        setPageContent(i, c) { i = Math.trunc(i); if (!(i >= 0)) return; if (i >= 50) throw bookMax(); const t = pageIn(c, i), p = this._p; while (p.length <= i) p.push(""); p[i] = t; }
+        insertPage(i, c) { i = Math.trunc(i); if (!(i >= 0)) return; const p = this._p; if (i >= 50 || p.length >= 50) throw bookMax(); const t = pageIn(c, i); while (p.length < i) p.push(""); p.splice(i, 0, t); }
+        removePage(i) { i = Math.trunc(i); if (i >= 0 && i < this._p.length) this._p.splice(i, 1); }
+        setContents(l) { if (l.length > 50) throw bookMax(); this._b.pages = l.map(pageIn); }
         signBook(title, author) {
             if (this.isSigned) throw new KaroError("Book is already signed");
             Object.assign(this._b, { title: String(title), author: String(author), generation: 0 });

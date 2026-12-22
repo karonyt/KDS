@@ -58,7 +58,7 @@ pub(crate) fn fits(t: &Tables, data: &'static JavaData, d: &Descriptor, st: Opti
         (Descriptor::Tag(tag), Some(s)) => {
             let n = t.name(s.id);
             match tag.as_str() {
-                "minecraft:mushrooms_for_stew" => n == "minecraft:red_mushroom" || n == "minecraft:brown_mushroom",
+                "minecraft:mushrooms_for_stew" => n == "minecraft:shelf_mushroom" || n == "minecraft:red_mushroom" || n == "minecraft:brown_mushroom",
                 "minecraft:metal_nuggets" => n == "minecraft:iron_nugget" || n == "minecraft:gold_nugget" || n == "minecraft:copper_nugget",
                 _ => data.item_of(n, s.meta).is_some_and(|j| tag_items(data, tag).contains(&j)),
             }

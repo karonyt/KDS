@@ -19,8 +19,8 @@ impl Dv {
         match self {
             Dv::B(_) => 1,
             Dv::N(_) => 8,
-            Dv::S(s) => s.len(),
-            Dv::V(_) => 24,
+            Dv::S(s) => s.len() + 1,
+            Dv::V(_) => 12,
         }
     }
     fn to_json(&self) -> serde_json::Value {
@@ -171,8 +171,9 @@ impl Store {
         self.packs.get(pack).and_then(|p| p.get(owner)).map(|m| m.keys().cloned().collect()).unwrap_or_default()
     }
 
+    /// 大きさの数え方（BDS 1.26.70.3）: 名前の長さ + 1、値は 数 8・真偽 1・文字は長さ + 1・位置 12
     pub fn bytes(&self, pack: &str, owner: &str) -> usize {
-        self.packs.get(pack).and_then(|p| p.get(owner)).map(|m| m.iter().map(|(k, v)| k.len() + v.bytes()).sum()).unwrap_or(0)
+        self.packs.get(pack).and_then(|p| p.get(owner)).map(|m| m.iter().map(|(k, v)| k.len() + 1 + v.bytes()).sum()).unwrap_or(0)
     }
 
     /// 持ち主の分を全部のパックから捨てる（消えたエンティティ）

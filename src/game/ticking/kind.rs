@@ -60,6 +60,10 @@ pub enum K {
     Fire,
     SoulFire,
     Farmland,
+    /// 土の道（上に固い物が来たら土に）
+    Path,
+    /// 生きたサンゴ（水が無いと死んだサンゴに。true = ブロック）
+    Coral(bool),
     /// 光っているレッドストーン鉱石（中身は消えたときのブロック）
     LitOre(u32),
     Vine,
@@ -77,6 +81,21 @@ pub enum K {
     Portal,
     /// 大きなドリップリーフの葉（big_dripleaf_head = 1。傾く。dripleaf.rs）
     Dripleaf,
+    /// キノコ（広がる）・コーラスの花・ナイリウム・目玉の花・カメの卵・乾いたガスト・マングローブの芽・乾いたスポンジ（plants.rs）
+    Mushroom,
+    /// ピッチャーの作物（grow.rs）
+    Pitcher,
+    ChorusFlower,
+    Nylium,
+    Eyeblossom,
+    Turtle,
+    Ghast,
+    Propagule,
+    Sponge,
+    /// 泡の柱（bubble.rs）
+    Bubble,
+    /// きしむ心臓（plants.rs）
+    Heart,
     /// 芽生えたアメジスト（まわりにアメジストの芽が生えて育つ。grow.rs budding_random）
     Budding,
 }
@@ -102,9 +121,11 @@ pub struct Info {
     pub flame: Option<[i32; 3]>,
     /// 当たり判定が無い（砂がすり抜ける）
     pub no_box: bool,
+    /// 上に置くと草・菌糸・ナイリウムが枯れる
+    pub smother: bool,
 }
 
-const NONE: Info = Info { k: K::None, disp: 0, removable: 0, random: false, full: true, light: 0, diffuse: 15, replaceable: false, flame: None, no_box: false };
+const NONE: Info = Info { k: K::None, disp: 0, removable: 0, random: false, full: true, light: 0, diffuse: 15, replaceable: false, flame: None, no_box: false, smother: true };
 
 pub struct Kinds {
     pub map: crate::game::redstone::kind::Map<u32, Info>,
@@ -143,8 +164,9 @@ fn displacer(n: &str) -> u8 {
         return 2;
     }
     // 流れる水も入る（BDS 1.26.70.3: 横から流れてきた水で水を含み、そのまま先へ流れた。tools/eye-water/flow.py）
-    if matches!(n, "seagrass" | "kelp" | "sea_pickle" | "unpowered_comparator" | "powered_comparator" | "unpowered_repeater" | "powered_repeater" | "tripwire_hook" | "trip_wire" | "big_dripleaf" | "small_dripleaf_block")
-        || (n.ends_with("_coral_fan") && !n.starts_with("dead_"))
+    if matches!(n, "bubble_column" | "seagrass" | "kelp" | "sea_pickle" | "unpowered_comparator" | "powered_comparator" | "unpowered_repeater" | "powered_repeater" | "tripwire_hook" | "trip_wire" | "big_dripleaf" | "small_dripleaf_block")
+        // 生きた壁のサンゴのファンも流されない（BDS 1.26.70.3。12/22 par-loot）
+        || ((n.ends_with("_coral_fan") || n.ends_with("_coral_wall_fan")) && !n.starts_with("dead_"))
     {
         return 2;
     }
@@ -204,13 +226,20 @@ const WATERLOGGABLE_MORE: &[&str] = &[
     "unpowered_comparator", "unpowered_repeater", "powered_repeater", "web", "wildflowers",
 ];
 
+/// 上にあると下の草・菌糸・ナイリウムが枯れるか（表に無い物＝アドオンの物は、光を通さない物だけ）
+fn smothers(n: &str, diffuse: u8) -> bool {
+    static T: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+    let keep = T.get_or_init(|| include_str!("../../../data/vanilla/1.26.70/grass_survives.tsv").lines().filter(|l| !l.starts_with('#')).collect());
+    if n.contains(':') { diffuse >= 15 } else { !keep.contains(n) }
+}
+
 fn removable(n: &str) -> u8 {
     // サンゴは流れる水で流される（生きた床のサンゴのファンは流れる水も入る物なので、流されずに水を含む。liquid::flow_into）
     if matches!(n, "fire" | "soul_fire" | "end_portal" | "portal" | "water" | "flowing_water" | "lava" | "flowing_lava") || (n.contains("coral") && !n.ends_with("_block")) {
         return 1;
     }
-    // 雪の層は流れる水で消える（BDS 1.26.70.3。落とし物は確かめていない）
-    if n == "snow_layer" {
+    // 流れる水で消えて何も落とさない（BDS 1.26.70.3 で横から水を流した。12/22 par-loot）
+    if matches!(n, "snow_layer" | "powder_snow" | "straw_bed" | "chorus_flower") {
         return 1;
     }
     const EXACT: &[&str] = &[
@@ -220,13 +249,15 @@ fn removable(n: &str) -> u8 {
         "cornflower", "lily_of_the_valley", "wither_rose", "torchflower", "closed_eyeblossom", "open_eyeblossom", "pink_petals", "wildflowers", "short_grass",
         "fern", "deadbush", "bush", "firefly_bush", "nether_sprouts", "crimson_roots", "warped_roots", "nether_wart", "redstone_wire", "sea_pickle",
         "shelf_mushroom", "spore_blossom", "trip_wire", "reeds", "vine", "waterlily", "sweet_berry_bush", "brown_mushroom", "red_mushroom", "cactus_flower",
+        // 12/22 par-loot（BDS 1.26.70.3 で横から水を流した）
+        "azalea", "flowering_azalea", "crimson_fungus", "warped_fungus", "red_shrub", "twisting_vines", "chorus_plant",
     ];
     if EXACT.contains(&n)
         || n.ends_with("_sapling")
         || n.ends_with("_tulip")
         || n.ends_with("_carpet")
-        // レール・植木鉢・落ち葉・わらのベッドは流れる水で外れる（BDS 1.26.70.3。水の中に置けば水を含む。落とし物は確かめていない）
-        || matches!(n, "rail" | "golden_rail" | "detector_rail" | "activator_rail" | "flower_pot" | "leaf_litter" | "straw_bed")
+        // レール・植木鉢・落ち葉は流れる水で外れて自分を落とす（BDS 1.26.70.3。水の中に置けば水を含む）
+        || matches!(n, "rail" | "golden_rail" | "detector_rail" | "activator_rail" | "flower_pot" | "leaf_litter")
         || n.starts_with("colored_torch")
         || n.ends_with("_skull")
         || (n.ends_with("_head") && !n.contains("piston"))
@@ -268,6 +299,10 @@ impl Tree {
     }
 }
 
+fn gi_of(b: &crate::data::Blocks, rid: u32, k: &str) -> i32 {
+    state::get_i(b, rid, k).unwrap_or(0)
+}
+
 fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
     let b = &shared.blocks;
     let gi = |k: &str| state::get_i(b, rid, k).unwrap_or(0);
@@ -301,6 +336,8 @@ fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
         "fire" => return K::Fire,
         "soul_fire" => return K::SoulFire,
         "farmland" => return K::Farmland,
+        "grass_path" => return K::Path,
+        _ if !n.starts_with("dead_") && n.contains("_coral") && ["brain", "bubble", "fire", "horn", "tube"].iter().any(|c| n.starts_with(c)) => return K::Coral(n.ends_with("_block")),
         "lit_redstone_ore" | "lit_deepslate_redstone_ore" => {
             if let Some(s) = b.default_of(&format!("minecraft:{}", n.trim_start_matches("lit_"))) {
                 return K::LitOre(s.network_hash);
@@ -313,6 +350,17 @@ fn kind_of(shared: &Shared, n: &str, rid: u32) -> K {
         "potent_sulfur" => return K::Sulfur,
         "budding_amethyst" => return K::Budding,
         "portal" => return K::Portal,
+        "brown_mushroom" | "red_mushroom" => return K::Mushroom,
+        "chorus_flower" => return K::ChorusFlower,
+        "crimson_nylium" | "warped_nylium" => return K::Nylium,
+        "open_eyeblossom" | "closed_eyeblossom" => return K::Eyeblossom,
+        "turtle_egg" => return K::Turtle,
+        "dried_ghast" => return K::Ghast,
+        "mangrove_propagule" => return K::Propagule,
+        "pitcher_crop" => return K::Pitcher,
+        "sponge" => return K::Sponge,
+        "creaking_heart" => return K::Heart,
+        "bubble_column" => return K::Bubble,
         "big_dripleaf" if gi("big_dripleaf_head") != 0 => return K::Dripleaf,
         _ => {}
     }
@@ -348,13 +396,15 @@ fn build(shared: &Shared) -> Kinds {
             disp: displacer(n),
             removable: removable(n),
             random: false,
-            full: props.map(|p| p.solid.iter().all(|x| *x)).unwrap_or(true),
+            // 6 面とも固くても、下が無くなると落ちる物は支えを見る（ツツジ・コーラスの花。12/22 まで浮いて残った）
+            full: props.map(|p| p.solid.iter().all(|x| *x)).unwrap_or(true) && !matches!(n, "azalea" | "flowering_azalea" | "chorus_flower"),
             light: props.map(|p| p.light).unwrap_or(0),
             diffuse: props.map(|p| p.diffuse.unwrap_or(15)).unwrap_or(15),
             replaceable: props.is_some_and(|p| p.replaceable),
             // 木のボタンは、溶岩の隣で燃える（BDS 1.26.70.3 で測った: 木・桜・竹・ペールオーク。石のボタンは燃えない。表（dragonfly）に無い）
             flame: props.and_then(|p| p.flame).or_else(|| lava_only_flame(n)),
             no_box: props.is_some_and(|p| p.boxes.is_empty()),
+            smother: smothers(n, props.map(|p| p.diffuse.unwrap_or(15)).unwrap_or(15)),
         };
         info.random = match k {
             K::Crop { .. } | K::Stem { .. } | K::Cane | K::Cactus | K::Bamboo | K::BambooSapling | K::Kelp | K::Wart | K::Cocoa | K::Berry | K::Sapling(_) | K::Tendril { .. } => true,
@@ -367,6 +417,11 @@ fn build(shared: &Shared) -> Kinds {
             K::Portal => true,
             // 芽生えたアメジスト: 芽が生えて育つ（前はランダム tick を受けず、芽が生えなかった。12/21）
             K::Budding => true,
+            K::Heart | K::Mushroom | K::Nylium | K::Eyeblossom | K::Turtle => true,
+            K::ChorusFlower => gi_of(b, rid, "age") < 5,
+            K::Ghast => true,
+            K::Pitcher => gi_of(b, rid, "growth") < 4 && gi_of(b, rid, "upper_block_bit") == 0,
+            K::Propagule => gi_of(b, rid, "hanging") == 0 || gi_of(b, rid, "propagule_stage") < 4,
             K::Cauldron => state::get_i(b, rid, "fill_level") != Some(6),
             // 下がっている鍾乳石: しずくが大釜にたまる
             K::Dripstone => state::get_i(b, rid, "hanging") == Some(1),
@@ -380,8 +435,9 @@ fn build(shared: &Shared) -> Kinds {
             info.diffuse = 0;
             info.replaceable = true;
             info.no_box = true;
+            info.smother = false;
         }
-        if info.k != K::None || info.random || info.disp != 0 || info.removable != 0 || !info.full || info.light > 0 || info.diffuse != 15 || info.replaceable || info.flame.is_some() {
+        if info.k != K::None || info.random || info.disp != 0 || info.removable != 0 || !info.full || info.light > 0 || info.diffuse != 15 || info.replaceable || info.flame.is_some() || !info.smother {
             map.insert(rid, info);
         }
     }
@@ -425,6 +481,9 @@ fn lava_only_flame(n: &str) -> Option<[i32; 3]> {
     match n {
         "lectern" => Some([30, 20, 1]),
         "beehive" | "bee_nest" => Some([5, 20, 1]),
+        // 棚・ペールモス（BDS 1.26.70.3 で火打石の火が上に残る 12/22。数は minecraft.wiki Fire）
+        "pale_moss_block" | "pale_moss_carpet" | "pale_hanging_moss" => Some([5, 100, 1]),
+        _ if !nether && n.ends_with("_shelf") => Some([30, 20, 1]),
         "crafting_table" | "cartography_table" | "fletching_table" | "smithing_table" | "loom" | "jukebox" | "noteblock" | "daylight_detector"
         | "daylight_detector_inverted" | "trapped_chest" | "chiseled_bookshelf" | "standing_banner" | "wall_banner" | "campfire" | "soul_campfire"
         | "wooden_pressure_plate" | "wall_sign" => Some([0, 0, 1]),

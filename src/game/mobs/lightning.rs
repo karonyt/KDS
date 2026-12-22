@@ -9,6 +9,20 @@ pub struct Bolt {
     pub rid: u64,
     pub age: u32,
     viewers: HashSet<ConnId>,
+    /// 落ちた避雷針（次元, 位置）
+    rod: Option<(i32, [i32; 3])>,
+}
+
+/// 避雷針の powered_bit を変える
+fn set_rod(shared: &Shared, p: [i32; 3], on: bool) -> bool {
+    use crate::game::blocks::state;
+    let Some(w) = shared.world() else { return false };
+    let Some(r) = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block) else { return false };
+    if !state::short(&shared.blocks, r).ends_with("lightning_rod") {
+        return false;
+    }
+    let to = state::set(&shared.blocks, r, &[("powered_bit", state::V::B(on))]);
+    to != r && w.set_block(p, to, &shared.blocks, shared.air, shared.fallback_block)
 }
 
 fn add_packet(rid: u64, p: [f32; 3]) -> Vec<u8> {
@@ -28,6 +42,8 @@ pub fn strike(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sess
     let rid = shared.next_entity_id();
     let viewers: HashSet<ConnId> = sessions.iter().filter(|(_, o)| o.state == State::InGame && o.wants_chunk((p[0].floor() as i32) >> 4, (p[2].floor() as i32) >> 4)).map(|(&i, _)| i).collect();
     send_to(out, &viewers, &add_packet(rid, p));
+    // BDS 1.26.70.3 12/22: 雷も afterEvents.entitySpawn に出る（/summon・自然の雷とも。前は知らせていなかった）
+    crate::script::events::other_spawned(rid, "minecraft:lightning_bolt", p, crate::game::dim::current());
     out.broadcast(sessions, &mob_sound("thunder", p, "minecraft:lightning_bolt"), None);
     out.broadcast(sessions, &mob_sound("explode", p, "minecraft:lightning_bolt"), None);
     let inside = |q: [f32; 3], h: f32| (q[0] - p[0]).abs() <= 3.0 && (q[2] - p[2]).abs() <= 3.0 && q[1] + h >= p[1] - 0.5 && q[1] <= p[1] + 6.0;
@@ -46,13 +62,38 @@ pub fn strike(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sess
             survival::set_on_fire(s, 160);
         }
     }
+    let mut turn: Vec<(u64, u64, &'static str)> = vec![];
+    let peaceful = shared.body.difficulty() == 0;
     for mb in m.list.values_mut() {
-        if mb.dead.is_some() || !inside(mb.pos, mb.def().height) {
+        if mb.dead.is_some() || !inside(mb.pos, mb.size().1) {
             continue;
         }
         // 銅のゴーレム: 傷まず、錆が 1 段取れる（damage_sensor。more.rs）
         if mb.def().special == super::newmob::Special::CopperGolem {
             super::more::struck(mb);
+            continue;
+        }
+        // 雷で変わるモブ（傷は受けない。entities の damage_sensor）: ブタ → ゾンビピグリン・村人 → ウィッチ（どちらも 0.5 秒後・ピースフルを除く）、
+        // クリーパーは帯電、ムーシュルームは赤 ⇔ 茶。12/22 まで KDS はどれも変わらず、傷だけ受けていた
+        let id = mb.def().id.as_str();
+        let into = match id {
+            "minecraft:pig" if !peaceful => Some("minecraft:zombie_pigman"),
+            "minecraft:villager_v2" if !peaceful => Some("minecraft:witch"),
+            _ => None,
+        };
+        if let Some(to) = into {
+            turn.push((mb.rid, m.tick + 10, to));
+            continue;
+        }
+        if id == "minecraft:creeper" {
+            mb.charged = true;
+            mb.meta_dirty = true;
+            continue;
+        }
+        if id == "minecraft:mooshroom" {
+            mb.variant = (mb.variant == 0) as i32;
+            mb.meta_dirty = true;
+            send_to(out, &mb.viewers, &mob_sound("convert_mooshroom", mb.pos, "minecraft:mooshroom"));
             continue;
         }
         mb.hurt(5.0, &Hit { player: by.map(|b| (b, 0)), fire: false, from: None, kb: 0.0, cause: "lightning" }, out);
@@ -61,28 +102,77 @@ pub fn strike(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sess
             mb.meta_dirty = true;
         }
     }
-    // ノーマル以上で、足元が空気なら火を付ける
+    TURN.lock().unwrap().extend(turn);
+    // ノーマル以上で doFireTick がオンなら、足元と、まわり 3×3×3 のでたらめな 4 マスに火を付ける（置くのは ticking/storm.rs の fires）。
+    // BDS 1.26.70.3 12/22・bp/KaroLgt・KaroLgu: 中心は必ず・ほかは平均 1.09 か所（0〜4）で上下の段にもつく。延焼オフ・イージー以下は 0
     if shared.body.difficulty() >= 2 && shared.body.gamerules.bool("dofiretick") {
-        if let (Some(w), Some(fire)) = (shared.world(), shared.blocks.default_of("minecraft:fire").map(|b| b.network_hash)) {
-            let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
-            let below = [b[0], b[1] - 1, b[2]];
-            let here = w.block_at(b, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-            let under = w.block_at(below, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-            // karo.blockChange（Fire。雷の火。source なし）
-            if here == shared.air && under != shared.air && crate::script::kevents_blocks::guard(shared, crate::game::dim::current(), b, fire, crate::script::kevents_blocks::FIRE, &|| serde_json::Value::Null, || w.set_block(b, fire, &shared.blocks, shared.air, shared.fallback_block)) == Some(true) {
-                out.broadcast(sessions, &pk::update_block(b, fire), None);
-            }
+        let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
+        let mut f = FIRES.lock().unwrap();
+        let d = crate::game::dim::current();
+        f.push((d, b));
+        for _ in 0..4 {
+            f.push((d, [b[0] + m.rng.range(-1, 1), b[1] + m.rng.range(-1, 1), b[2] + m.rng.range(-1, 1)]));
         }
     }
-    // 当たったブロック（足元の下）が銅なら錆が落ちる（ticking/copper.rs）
     let hit = [p[0].floor() as i32, (p[1] - 0.5).floor() as i32, p[2].floor() as i32];
-    crate::game::ticking::copper::lightning(shared, sessions, out, hit, &mut m.rng);
-    m.bolts.push(Bolt { rid, age: 0, viewers });
+    // 避雷針に落ちると 8 tick 点いて、レッドストーンの信号を出す（BDS 1.26.70.3 12/22・bp/Tickrs）
+    let at = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
+    let rod = [at, hit].into_iter().find(|q| set_rod(shared, *q, true));
+    // 錆が落ちるのは当たった避雷針、無ければ足元のブロック
+    crate::game::ticking::copper::lightning(shared, sessions, out, rod.unwrap_or(hit), &mut m.rng);
+    m.bolts.push(Bolt { rid, age: 0, viewers, rod: rod.map(|q| (crate::game::dim::current(), q)) });
 }
 
-pub(super) fn tick(m: &mut Mobs, out: &mut Outbox) {
+/// 雷でつける火（次元・マス）。次のブロックの tick で置く
+pub static FIRES: std::sync::Mutex<Vec<(i32, [i32; 3])>> = std::sync::Mutex::new(Vec::new());
+
+/// 雷に打たれて変わる途中のモブ（番号・変わる tick・変わる先）
+static TURN: std::sync::Mutex<Vec<(u64, u64, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+fn turn_tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
+    let due: Vec<(u64, u64, &'static str)> = {
+        let mut t = TURN.lock().unwrap();
+        if t.is_empty() {
+            return;
+        }
+        let now = m.tick;
+        let d = t.iter().filter(|x| x.1 <= now).copied().collect();
+        t.retain(|x| x.1 > now);
+        d
+    };
+    for (rid, _, into) in due {
+        let Some(def) = super::tables().find(into) else { continue };
+        let Some(x) = m.list.get(&rid).filter(|x| x.dead.is_none()) else { continue };
+        let (pos, yaw, dim, name, baby, keep, viewers) = (x.pos, x.yaw, x.dim, x.name.clone(), x.is_baby(), x.persistent, x.viewers.clone());
+        if into == "minecraft:zombie_pigman" {
+            send_to(out, &viewers, &mob_sound("death", pos, "minecraft:pig"));
+        }
+        let _dim = crate::game::dim::enter(dim);
+        m.remove(shared, rid, out);
+        // 出たときの装備（ゾンビピグリンの金の剣）も付ける
+        let nid = m.spawn_ex(shared, def, pos, yaw, keep, Some("minecraft:from_lightning"));
+        if let Some(z) = m.list.get_mut(&nid) {
+            z.dim = dim;
+            z.name = name;
+            z.on_ground = true;
+            if baby && into == "minecraft:zombie_pigman" {
+                z.baby_ticks = i32::MAX / 2;
+            }
+            z.meta_dirty = true;
+        }
+    }
+}
+
+pub(super) fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
+    turn_tick(m, shared, out);
     for b in m.bolts.iter_mut() {
         b.age += 1;
+        if b.age == 8 {
+            if let Some((d, q)) = b.rod.take() {
+                let _d = crate::game::dim::enter(d);
+                set_rod(shared, q, false);
+            }
+        }
         if b.age == 20 {
             send_to(out, &b.viewers, &pk::remove_actor(b.rid as i64));
         }

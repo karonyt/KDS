@@ -204,6 +204,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     }
     // 使われている仕事場（次元ごと。探すときだけ作る）
     let mut claimed: Option<HashSet<(i32, [i32; 3])>> = None;
+    let mut moves = 0;
     for rid in due {
         let Some(x) = m.list.get(&rid) else { continue };
         let (dim, convert_at, age, baby, variant, job_site, pos) = (x.dim, x.convert_at, x.age, x.is_baby(), x.variant, x.job_site, x.pos);
@@ -250,6 +251,12 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                 }
             }
             // 取引の補充は vlife.rs（仕事の時間に仕事場に着いたら。BDS の behavior.work の on_arrival）
+            // 30 秒に 1 回、いまの仕事場へ歩いて行けるか見直す（道探しは 1 回の呼び出しで 3 人まで）
+            let x = &m.list[&rid];
+            if moves < 3 && (now / 100 + rid / 5) % 6 == 0 && x.variant == variant && x.mount.is_none() && !super::vlife::is_sleeping(x) && !super::vlife::job_reached([pos[0].floor() as i32, (pos[1] + 0.01).floor() as i32, pos[2].floor() as i32], site).0 {
+                moves += 1;
+                move_to_reachable(m, shared, rid);
+            }
             continue;
         }
         // 寝ている村人は仕事場を取らず、起きてすぐ取る（BDS 1.26.70.3: 寝ている横に堆肥箱を置いて 24 秒は無職のまま、起きて 0.6 秒で農民。12/22）
@@ -328,15 +335,57 @@ fn reachable_site(m: &mut Mobs, shared: &Shared, dim: i32, pos: [f32; 3], want: 
         .collect();
     v.sort_by(|a, b| super::spots::dist2(a.0, pos).total_cmp(&super::spots::dist2(b.0, pos)));
     let start = [pos[0].floor() as i32, (pos[1] + 0.01).floor() as i32, pos[2].floor() as i32];
-    for (p, k) in v.into_iter().take(4) {
-        let route = super::path::find(m.terrain_in(dim), shared, start, p, 2, true, 600);
-        let end = route.last().copied().unwrap_or(start);
-        let (dx, dy, dz) = ((end[0] - p[0]) as f32, (end[1] - p[1]) as f32, (end[2] - p[2]) as f32);
-        if dx * dx + dy * dy + dz * dz <= 5.0 {
-            return Some((p, k));
-        }
+    v.into_iter().take(4).find(|&(p, _)| can_reach(m, shared, dim, start, p))
+}
+
+/// start から歩いて、仕事場 p の隣（横 1 マス・高さ 2 段まで。天井の仕事場も）へ行けるか。
+/// 前は「道の終わりから距離 √5 以内」で、壁 1 枚の向こう（横に 2 マス）の隣の部屋の仕事場も取れた。#1545 資源1 の取引所では
+/// 司書が 1 部屋ずつずれて隣の書見台を取り、自分の書見台は空いたまま・押し出された司書は仕事場なしで、どちらも補充されなかった（12/23）
+fn can_reach(m: &mut Mobs, shared: &Shared, dim: i32, start: [i32; 3], p: [i32; 3]) -> bool {
+    let next_to = |c: [i32; 3]| (c[0] - p[0]).abs() <= 1 && (c[2] - p[2]).abs() <= 1 && (c[1] - p[1]).abs() <= 2;
+    if next_to(start) {
+        return true;
     }
-    None
+    super::path::find(m.terrain_in(dim), shared, start, p, 2, true, 600).last().is_some_and(|&e| next_to(e))
+}
+
+/// 前の版で壁の向こうの仕事場を取ってしまった村人（取引済みも）を、歩いて行ける同じ職業の仕事場へ移す。
+/// 移る先は、空いているか、持ち主がそこへ行けない仕事場だけ。無ければ今のまま（一度に手放すと #1610 のように並びが入れ替わる）
+fn move_to_reachable(m: &mut Mobs, shared: &Shared, rid: u64) {
+    let Some(x) = m.list.get(&rid) else { return };
+    let (dim, pos, variant, Some(site)) = (x.dim, x.pos, x.variant, x.job_site) else { return };
+    let foot = |p: [f32; 3]| [p[0].floor() as i32, (p[1] + 0.01).floor() as i32, p[2].floor() as i32];
+    if can_reach(m, shared, dim, foot(pos), site) {
+        return;
+    }
+    let owners: std::collections::HashMap<[i32; 3], u64> = m.list.values().filter(|y| y.dim == dim).filter_map(|y| y.job_site.map(|j| (j, y.rid))).collect();
+    let mut v: Vec<[i32; 3]> = m.newworld.spots.near_f(dim, pos, 16.5, SEARCH_DY as f32 + 0.5, |k| k == super::spots::Kind::Job(variant)).into_iter().map(|x| x.0).filter(|p| *p != site).collect();
+    v.sort_by(|a, b| super::spots::dist2(*a, pos).total_cmp(&super::spots::dist2(*b, pos)));
+    for p in v.into_iter().take(4) {
+        if !can_reach(m, shared, dim, foot(pos), p) {
+            continue;
+        }
+        if let Some(&o) = owners.get(&p) {
+            let Some(y) = m.list.get(&o) else { continue };
+            // 寝ている・乗っている持ち主は、行けるか分からないので取らない
+            if y.dead.is_some() || y.mount.is_some() || super::vlife::is_sleeping(y) {
+                continue;
+            }
+            let op = foot(y.pos);
+            if can_reach(m, shared, dim, op, p) {
+                continue;
+            }
+            let give = can_reach(m, shared, dim, op, site).then_some(site);
+            if let Some(y) = m.list.get_mut(&o) {
+                y.job_site = give;
+            }
+        }
+        if let Some(x) = m.list.get_mut(&rid) {
+            x.job_site = Some(p);
+        }
+        eprintln!("村人: {rid} の仕事場を、行けない {site:?} から行ける {p:?} へ移した");
+        return;
+    }
 }
 
 /// 近くの仕事場を探す（近い順。want があればその職業のものだけ）。spots.rs の一覧から。

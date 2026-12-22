@@ -259,6 +259,8 @@ impl Effects {
                     }
                 }
                 HUNGER => out.exhaust += 0.005 * lvl as f32,
+                // 満腹: 続く間、毎 tick 満腹度を段の分だけ足す（BDS 1.26.70.3: スクリプトの 5 tick・段 0 で 5 → 10。隠し満腹度は 0 のまま）
+                SATURATION => out.saturate = Some((lvl, 0.0)),
                 _ => {}
             }
             e.age += 1;
@@ -273,8 +275,13 @@ impl Effects {
     /// 凍えを 1 tick 進める（燃えている間は増えない）。変わったら true。凍え切っていて 40 tick の区切りならダメージを out に入れる。
     /// BDS 1.26.70.3 で測った（12/9）: 強さ 0 で 140 tick かけて凍え切り、そのあと 40 tick ごとに 1.5。解ける速さは未確認（粉雪と同じ 2 にした）
     pub fn tick_freeze(&mut self, on_fire: bool, tick: u64, out: &mut Applied) -> bool {
+        self.tick_freeze_in(false, on_fire, tick, out)
+    }
+    /// snow: 粉雪に入っている（凍え方は同じで、傷は 1。BDS 1.26.70.3 の模擬プレイヤーで測った 12/22: 169 tick めから 40 tick ごと）
+    pub fn tick_freeze_in(&mut self, snow: bool, on_fire: bool, tick: u64, out: &mut Applied) -> bool {
         let before = self.freeze;
-        if self.has(FREEZING) {
+        let fx = self.has(FREEZING);
+        if fx || snow {
             if !on_fire && self.freeze < FREEZE_FULL {
                 self.freeze += 1;
             }
@@ -282,7 +289,7 @@ impl Effects {
             self.freeze = self.freeze.saturating_sub(2);
         }
         if self.freeze >= FREEZE_FULL && tick % 40 == 0 {
-            out.hurt.push((1.5, "death.attack.freeze", true));
+            out.hurt.push((if fx { 1.5 } else { 1.0 }, "death.attack.freeze", true));
         }
         self.freeze != before
     }

@@ -761,7 +761,7 @@ fn piston_breaks_and_moves_like_bds() {
     for n in ["lantern", "powder_snow", "anvil"] {
         assert!(fl(n) & (BREAKS | IMMOVABLE) == 0, "{n} は動く");
     }
-    assert!(fl("bed") & IMMOVABLE != 0 && fl("bed") & BREAKS == 0, "ベッドは動かない");
+    assert!(fl("bed") & IMMOVABLE == 0 && fl("bed") & BREAKS != 0, "ベッドは壊れる（BDS 1.26.70.3）");
 }
 
 #[test]
@@ -1361,4 +1361,59 @@ fn subtract_comparator_clock_first_pulse_is_2_ticks() {
         .collect();
     let want: Vec<(u64, bool)> = (0..8).map(|i| (on + 2 * i, i % 2 == 0)).collect();
     assert_eq!(ds[..8], want[..], "{ds:?}");
+}
+
+#[test]
+fn moved_observer_powers_through_slime() {
+    // #1610: 下向きの粘着ピストン → スライム → オブザーバー（顔は下・出力は上のスライム）。伸びて着いたオブザーバーが光っている間、
+    // スライムの横のリピーターが点く。縮んだときはスライムの横の粉が 15 になる。
+    // 前は、着いたときの「消えた形」が 2 tick 遅れで見える列をふさいで、光った形が回路から一度も見えなかった
+    for start in [0u64, 1] {
+        let mut h = H::new();
+        h.build(&[
+            ([10, Y + 6, 10], b("sticky_piston", &[("facing_direction", V::I(0))])),
+            ([10, Y + 5, 10], b("slime", &[])),
+            ([10, Y + 4, 10], b("observer", &[("minecraft:facing_direction", V::S("down"))])),
+            ([11, Y + 3, 10], b("obsidian", &[])),
+            ([11, Y + 4, 10], rep("west", 1)),
+            ([9, Y + 4, 10], b("obsidian", &[])),
+            ([9, Y + 5, 10], wire()),
+        ]);
+        h.run(start);
+        let lit = |k: K| matches!(k, K::Observer { on: true, .. });
+        let rep_on = |k: K| matches!(k, K::Repeater { on: true, .. });
+        let w15 = |k: K| matches!(k, K::Wire { power: 15 });
+        let t0 = h.now;
+        h.put([10, Y + 7, 10], rsb());
+        h.run(20);
+        let on = h.first([10, Y + 3, 10], t0, lit).expect("伸びて着いたら光る");
+        assert_eq!(h.first([11, Y + 4, 10], t0, rep_on), Some(on + 1), "スライムの横のリピーター");
+        assert!(!rep_on(h.kind([11, Y + 4, 10])), "リピーターは切れる");
+        let t1 = h.now;
+        h.put([10, Y + 7, 10], data().air);
+        h.run(20);
+        let on = h.first([10, Y + 4, 10], t1, lit).expect("縮んで着いたら光る");
+        assert_eq!(h.first([9, Y + 5, 10], t1, w15), Some(on + 1), "スライムの横の粉");
+        assert_eq!(h.wire([9, Y + 5, 10]), 0);
+    }
+}
+
+#[test]
+fn moved_observer_powers_wire_and_block_behind() {
+    // 横へ押されて着いたオブザーバー（出力は西）の真後ろの粉・石を通したランプにも届く（BDS 1.26.70.3。#1610）
+    for via_stone in [false, true] {
+        let mut h = H::new();
+        h.build(&[
+            ([15, Y, 11], b("piston", &[("facing_direction", V::I(2))])), // 2 = 南（+z）
+            ([15, Y, 12], b("observer", &[("minecraft:facing_direction", V::S("east"))])),
+            ([14, Y, 13], if via_stone { data().stone } else { wire() }),
+            ([13, Y, 13], if via_stone { lamp() } else { wire() }),
+        ]);
+        let t0 = h.now;
+        h.put([15, Y, 10], rsb());
+        h.run(20);
+        let on = h.first([15, Y, 13], t0, |k| matches!(k, K::Observer { on: true, .. })).expect("着いたら光る");
+        let hit = if via_stone { h.first([13, Y, 13], t0, lit) } else { h.first([14, Y, 13], t0, |k| matches!(k, K::Wire { power: 15 })) };
+        assert_eq!(hit, Some(on + 1), "石を通す: {via_stone}");
+    }
 }

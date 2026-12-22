@@ -374,7 +374,8 @@
         ntName(eventName);
         if (typeof tickDelay !== "number" || Number.isNaN(tickDelay)) throw conv89(1, "tickDelay", "number");
         if (eventName.length > 31) throw new KaroError("The event name must be 31 characters or less"); // 未確認: BDS の文
-        if (tickDelay < 1) throw new KaroError("tickDelay must be at least 1"); // 未確認: BDS の文
+        if (!eventName) throw new KaroError("The scheduled event name is invalid.");
+        if (!(tickDelay >= 1 && tickDelay <= 4294967295)) throw argOut(1, tickDelay, 1, 4294967295);
         blockOk89(this);
         const k = ntKey(this), l = namedTicks.get(k) ?? [];
         l.push({ name: eventName, at: system.currentTick + Math.floor(tickDelay) });
@@ -399,20 +400,21 @@
 
     // ================= 箱の近い順・遠い順の点 =================
     // getClosest(count, location): 箱の中のブロック位置のうち location に近い順に count 個（getFarthest は遠い順）。
-    // 距離はブロックの中心（+0.5）から測り、同じ距離は x・y・z の順に先に出る方（どちらも未確認）。count は 0 以上の整数（外は ArgumentOutOfBoundsError）。
+    // 距離は升の角（整数の位置）から測る（BDS 1.26.70.3）。同じ距離の並びは BDS と違うことがある。count は 0 以上の整数（外は ArgumentOutOfBoundsError）。
     // 全部を 1 回なめるので、大きな箱（数百万マス）は重い
     function* volPositions89(vol) {
         if (vol instanceof ListBlockVolume) { for (const p of vol._s.values()) yield p; return; }
         const [a, b] = vol._box();
-        for (let x = a.x; x <= b.x; x++) for (let y = a.y; y <= b.y; y++) for (let z = a.z; z <= b.z; z++) yield { x, y, z };
+        for (let y = a.y; y <= b.y; y++) for (let z = a.z; z <= b.z; z++) for (let x = a.x; x <= b.x; x++) yield { x, y, z };
     }
     function volNearest89(vol, count, l, far) {
-        if (!Number.isInteger(count) || count < 0) throw argOut(0, count, 0, vol.getCapacity());
+        if (!(count >= 0 && count <= 4294967295)) throw argOut(0, count, 0, 4294967295);
+        count = Math.trunc(count);
+        if (count === 0) throw ierr("ArgumentOutOfBoundsError", "Unsupported or out of bounds value passed to function argument [0]: count, Value: 0, Argument bounds: [1, 4294967295.00]");
         vec89(l, 1, "location");
         const top = []; // [{p, d}] を近い（遠い）順に最大 count 個
-        if (count === 0) return [];
         for (const p of volPositions89(vol)) {
-            const d = (p.x + 0.5 - l.x) ** 2 + (p.y + 0.5 - l.y) ** 2 + (p.z + 0.5 - l.z) ** 2;
+            const d = (p.x - l.x) ** 2 + (p.y - l.y) ** 2 + (p.z - l.z) ** 2;
             if (top.length === count && (far ? d <= top[count - 1].d : d >= top[count - 1].d)) continue;
             let lo = 0, hi = top.length;
             while (lo < hi) { const m = (lo + hi) >> 1; if (far ? top[m].d >= d : top[m].d <= d) lo = m + 1; else hi = m; }
@@ -431,8 +433,8 @@
     const CLONE_CAP = 1 << 20;
     meth89(Dimension, "cloneBlocks", function (beginLocation, endLocation, destination, cloneMode, filter) {
         vec89(beginLocation, 0, "beginLocation"); vec89(endLocation, 1, "endLocation"); vec89(destination, 2, "destination");
-        const mode = cloneMode === "Copy" ? 0 : cloneMode === "ForceCopy" ? 1 : cloneMode === "Move" ? 2 : cloneMode;
-        if (mode !== 0 && mode !== 1 && mode !== 2) throw conv89(3, "cloneMode", "CloneMode");
+        const mode = cloneMode === "Copy" ? 0 : cloneMode === "ForceCopy" ? 1 : cloneMode === "Move" ? 2 : typeof cloneMode === "number" ? Math.trunc(cloneMode) : cloneMode; // 列挙に無い数は断らない（BDS）
+        if (typeof mode !== "number") throw conv89(3, "cloneMode", "CloneMode");
         const a = { x: Math.floor(Math.min(beginLocation.x, endLocation.x)), y: Math.floor(Math.min(beginLocation.y, endLocation.y)), z: Math.floor(Math.min(beginLocation.z, endLocation.z)) };
         const b = { x: Math.floor(Math.max(beginLocation.x, endLocation.x)), y: Math.floor(Math.max(beginLocation.y, endLocation.y)), z: Math.floor(Math.max(beginLocation.z, endLocation.z)) };
         const d = { x: Math.floor(destination.x), y: Math.floor(destination.y), z: Math.floor(destination.z) };

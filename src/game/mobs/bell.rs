@@ -177,7 +177,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
                     continue;
                 }
                 let d = x.def();
-                let h = d.height * x.scale();
+                let h = x.size().1;
                 for k in 0..3 {
                     let a = (now as f32 * 0.7 + k as f32 * 2.1).sin();
                     let b = (now as f32 * 0.7 + k as f32 * 2.1).cos();

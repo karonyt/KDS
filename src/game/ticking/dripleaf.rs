@@ -180,7 +180,7 @@ mod tests {
         assert!(t.boxes(big(false, "none"), 0).is_empty());
     }
 
-    /// 大きなドリップリーフは茎・葉のどちらも自分を落とす。小さなドリップリーフはハサミの下半分だけ（上半分・素手・つるはしは何も落とさない）
+    /// 大きなドリップリーフは茎・葉のどちらも自分を落とす。小さなドリップリーフはハサミだけ（素手・つるはしは何も落とさない）
     #[test]
     fn drops() {
         let t = crate::game::items::Tables::load(&crate::data::vanilla_items());
@@ -196,7 +196,8 @@ mod tests {
         let lower = t.drops_for(small(false), shears.as_ref(), &mut rng).0;
         assert_eq!(lower.len(), 1);
         assert_eq!(t.name(lower[0].id), "minecraft:small_dripleaf_block");
-        assert!(t.drops_for(small(true), shears.as_ref(), &mut rng).0.is_empty());
+        // 上半分をハサミで壊しても 1 つ（下半分は落とさずに消えるので、合わせて 1 つ。12/22）
+        assert_eq!(t.drops_for(small(true), shears.as_ref(), &mut rng).0.len(), 1);
         assert!(t.drops_for(small(false), None, &mut rng).0.is_empty());
     }
 

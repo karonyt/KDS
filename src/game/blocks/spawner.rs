@@ -86,12 +86,15 @@ pub(super) fn use_egg(c: &Ctx, sessions: &HashMap<ConnId, Session>, id: ConnId, 
     true
 }
 
-/// 壊したときの経験値（サバイバル・シルクタッチでないとき。Java の SpawnerBlock: 15 + 0〜14 + 0〜14）
-pub fn break_xp(name: &str, silk: bool, rng: &mut Rng) -> i32 {
-    if name != "minecraft:mob_spawner" || silk {
-        return 0;
+/// 表（BlockProps.xp）に入らない、壊したときの経験値（サバイバル）。BDS 1.26.70.3 で模擬プレイヤーに壊させた（12/22 par-loot）:
+/// - モンスタースポナー: 15 + 0〜14 + 0〜14（Java の SpawnerBlock）。ツルハシのときだけ（素手は 0）、シルクタッチでも出る
+/// - 自然に生えたクリーキングハート: 20〜24。道具・シルクタッチを問わない
+pub fn break_xp(name: &str, natural: bool, pickaxe: bool, rng: &mut Rng) -> i32 {
+    match name {
+        "minecraft:mob_spawner" if pickaxe => 15 + rng.range(0, 14) + rng.range(0, 14),
+        "minecraft:creaking_heart" if natural => rng.range(20, 24),
+        _ => 0,
     }
-    15 + rng.range(0, 14) + rng.range(0, 14)
 }
 
 #[cfg(test)]
@@ -102,10 +105,10 @@ mod tests {
     fn xp_range() {
         let mut r = Rng::new();
         for _ in 0..500 {
-            let x = break_xp("minecraft:mob_spawner", false, &mut r);
+            let x = break_xp("minecraft:mob_spawner", false, true, &mut r);
             assert!((15..=43).contains(&x));
         }
-        assert_eq!(break_xp("minecraft:mob_spawner", true, &mut r), 0);
-        assert_eq!(break_xp("minecraft:stone", false, &mut r), 0);
+        assert_eq!(break_xp("minecraft:mob_spawner", false, false, &mut r), 0);
+        assert_eq!(break_xp("minecraft:stone", false, true, &mut r), 0);
     }
 }

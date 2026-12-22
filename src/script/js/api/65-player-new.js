@@ -19,11 +19,12 @@
             if (typeof id !== "string" || !/^[^:\s]+:[^:\s]+$/.test(id)) throw new FogSettingsError("Failed to modify fog settings due to an invalid fog identifier.");
             const st = this._get();
             if (st.length >= 16) throw new FogSettingsError("Failed to modify fog settings because the limit of 16 fog settings has been reached.");
-            st.push([tag ?? "untagged", id]);
+            st.push([String(tag ?? "untagged"), id]);
             this._put(st);
             return st.length - 1;
         }
         pop(tag) {
+            tag ??= undefined;
             const st = this._get();
             const i = tag === undefined ? st.length - 1 : st.map((f) => f[0]).lastIndexOf(tag);
             if (i < 0) return undefined;
@@ -32,6 +33,7 @@
             return f[1];
         }
         remove(tag) {
+            tag ??= undefined;
             const st = this._get();
             const left = tag === undefined ? [] : st.filter((f) => f[0] !== tag);
             if (left.length === st.length) return false;
@@ -41,7 +43,7 @@
         setStack(ids, tag) {
             if (ids.length > 16) throw new FogSettingsError("Failed to modify fog settings because the limit of 16 fog settings has been reached.");
             for (const id of ids) if (typeof id !== "string" || !/^[^:\s]+:[^:\s]+$/.test(id)) throw new FogSettingsError("Failed to modify fog settings due to an invalid fog identifier.");
-            this._put(ids.map((id) => [tag ?? "untagged", id]));
+            this._put(ids.map((id) => [String(tag ?? "untagged"), id]));
         }
     }
     const fogOf = new WeakMap();

@@ -12,35 +12,68 @@ fn name<'a>(tk: &Tk<'a>, rid: u32) -> &'a str {
 
 // ---- 草・菌糸 ----
 
-/// dragonfly の spreadDirt（minY = -3）: 上が暗ければ土に戻り、明るければ周りの土へ広がる。
+/// 上にあると草・菌糸・ナイリウムが枯れる物か（BDS 1.26.70.3 で全ブロックを草とナイリウムの上に置いて測った。12/22・bp/Tickgr）
+fn smothers(tk: &mut Tk, up: [i32; 3]) -> bool {
+    let r = tk.get(up);
+    if r == UNLOADED || r == tk.air() {
+        return false;
+    }
+    tk.info(r).smother
+}
+
+/// ナイリウム: ふさがれるとネザーラックに戻る（広がらない）
+pub fn nylium_random(tk: &mut Tk, p: [i32; 3]) {
+    if smothers(tk, add(p, [0, 1, 0])) {
+        if let Some(r) = state::of(&tk.sh.blocks, "minecraft:netherrack", &[]) {
+            tk.set(p, r);
+        }
+    }
+}
+
+/// 草・菌糸: 上がふさがれば土に戻り（明るさだけでは戻らない。BDS: 真っ暗な部屋の草は残った）、明るければ周りの土へ広がる。
+/// 草は今の明るさ 9 から（夜の野外では広がらない）。菌糸は夜も広がる（BDS 1.26.70.3 12/22）
 pub fn grass_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     let up = add(p, [0, 1, 0]);
-    // 土に戻るのは、上が光を通さないブロックでふさがれたときだけ（光は近似で、横から入る空の光を数えないため。
-    // 明るさだけで決めると、張り出しの下の草が次々に土になる。書見台・足場のような形の物の下も変えない）
-    let ur = tk.get(up);
-    if ur != UNLOADED && ur != tk.air() && tk.info(ur).diffuse >= 15 && tk.info(ur).full {
+    if smothers(tk, up) {
         if std::env::var_os("KARO_TICK_TRACE").is_some() {
+            let ur = tk.get(up);
             eprintln!("ブロックの更新: 草の上 {:?} = {}", up, name(tk, ur));
         }
         tk.set(p, tk.k.dirt);
         return;
     }
-    let above_light = light_at(tk, up);
-    if above_light < 9 {
-        return;
-    }
+    // 広がる先の土が無ければ明るさは要らない。先に土を探す（草原の草はほとんどがここで終わる。12/23: 明るさを先に見ていて、
+    // 夜は動いている草の全部で周りの明かりを探し、ブロックの更新が 0.6 → 2.6 ms/tick になっていた。結果は同じ）
     let mut n = tk.rng.next() as u32;
-    for _ in 0..4 {
+    let mut to: [Option<[i32; 3]>; 4] = [None; 4];
+    for t in &mut to {
         let (x, y, z) = ((n % 3) as i32, ((n >> 2) % 5) as i32, ((n >> 5) % 3) as i32);
         n >>= 7;
         let sp = add(p, [x - 1, y - 3, z - 1]);
+        // 草のすぐ下の土はいつも候補に当たるので、上がふさがった土はここで外す
+        if tk.get(sp) == tk.k.dirt {
+            let spu = add(sp, [0, 1, 0]);
+            if tk.get(spu) != UNLOADED && tk.liquid(spu).is_none() && !smothers(tk, spu) {
+                *t = Some(sp);
+            }
+        }
+    }
+    if to.iter().all(|t| t.is_none()) {
+        return;
+    }
+    let grass = tk.info(rid).k == K::Grass;
+    let above_light = if grass { light::now(tk, up) } else { light_at(tk, up) };
+    if above_light < 9 {
+        return;
+    }
+    for sp in to.into_iter().flatten() {
         if tk.get(sp) != tk.k.dirt {
             continue;
         }
         let spu = add(sp, [0, 1, 0]);
         // 上に水・溶岩がある土には広がらない（Java の canPropagate）
         let su = tk.get(spu);
-        if su == UNLOADED || tk.liquid(spu).is_some() {
+        if su == UNLOADED || tk.liquid(spu).is_some() || smothers(tk, spu) {
             continue;
         }
         if light_at(tk, spu) < 4 {
@@ -56,7 +89,7 @@ fn light_at(tk: &mut Tk, p: [i32; 3]) -> u8 {
     if r != tk.air() && (r == UNLOADED || tk.info(r).diffuse >= 15) {
         return 0;
     }
-    light::light(tk, p)
+    light::light_side(tk, p)
 }
 
 // ---- 葉 ----
@@ -351,7 +384,9 @@ fn speleothem_grow(tk: &mut Tk, p: [i32; 3], rid: u32, name: &str) {
 pub fn dripstone_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     speleothem_grow(tk, p, rid, "pointed_dripstone");
     let r = tk.rng.f32();
-    if r > 0.17578125 {
+    // 泥の乾きは水より速い（BDS 1.26.70.3 12/22・bp/Tickmd: 162 本・randomtickspeed 20 で 100/200/450 tick に 69/110/149 本が粘土。
+    // 水と同じ 0.176 の KDS は 38/58/91 本で、割合にして 2.6 倍）
+    if r > 0.46 {
         return;
     }
     let hang = |tk: &mut Tk, q: [i32; 3]| {
@@ -365,10 +400,13 @@ pub fn dripstone_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     let top = [p[0], p[1] + 2, p[2]];
     let tr = tk.get(top);
     if tr != UNLOADED && state::short(&tk.sh.blocks, tr) == "mud" {
-        // 泥の下に下げると、泥が粘土になる（水と同じ確率）
+        // 泥の下に下げると、泥が粘土になる
         if let Some(clay) = tk.sh.blocks.default_of("minecraft:clay").map(|s| s.network_hash) {
             tk.set(top, clay);
         }
+        return;
+    }
+    if r > 0.17578125 {
         return;
     }
     let Some((lr, _)) = tk.liquid(top) else { return };
@@ -407,10 +445,13 @@ pub fn dripstone_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     }
 }
 
-/// 積もった雪: ブロックの光が 11 より明るいと消える
+/// 積もった雪: ブロックの光が 11 より明るいと 1 段ずつ溶ける（BDS 1.26.70.3 12/22: 4 段の雪の途中の 3・2・1 段を見た）
 pub fn snow_random(tk: &mut Tk, p: [i32; 3]) {
     if light::block(tk, p) > 11 {
-        tk.set(p, tk.air());
+        let rid = tk.get(p);
+        let h = state::get_i(&tk.sh.blocks, rid, "height").unwrap_or(0);
+        let to = if h > 0 { state::set(&tk.sh.blocks, rid, &[("height", V::I(h - 1))]) } else { tk.air() };
+        tk.set(p, to);
     }
 }
 
@@ -441,7 +482,7 @@ fn near_water(tk: &mut Tk, p: [i32; 3]) -> Option<bool> {
 }
 
 /// 真上に雨が降っているか（地上の世界・降っている・空が見える・雨の降るバイオーム）
-fn rained_on(tk: &mut Tk, p: [i32; 3]) -> bool {
+pub(super) fn rained_on(tk: &mut Tk, p: [i32; 3]) -> bool {
     if crate::game::dim::current() != 0 || !tk.sh.ws.weather.lock().unwrap().rain {
         return false;
     }
@@ -498,38 +539,151 @@ pub fn farmland_neighbour(tk: &mut Tk, p: [i32; 3]) {
     }
 }
 
-// ---- つた ----
+// ---- サンゴ ----
 
-/// つた: 下へ伸びる（dragonfly の Vines.RandomTick の下向きの部分。横・上へ広がるのはまだ）
-pub fn vine_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
-    if tk.f() > 0.25 {
+/// 自分か 6 つの隣に水があるか（読めないマスは「ある」にして、チャンクの端で勝手に死なせない）
+fn coral_wet(tk: &mut Tk, p: [i32; 3]) -> bool {
+    let wet = |tk: &mut Tk, q: [i32; 3]| {
+        let (a, b) = tk.layers(q);
+        a == UNLOADED || [a, b].iter().any(|&r| matches!(tk.info(r).k, K::Liquid { t: super::kind::Liq::Water, .. }))
+    };
+    wet(tk, p) || super::FACES.iter().any(|f| wet(tk, add(p, *f)))
+}
+
+/// サンゴブロック: 水が無ければ死ぬ予約をする
+pub fn coral_dry(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    if !coral_wet(tk, p) {
+        let d = 40 + tk.rand(21) as u64;
+        tk.schedule(p, rid, d);
+    }
+}
+
+/// 水が無ければ、同じ形の死んだサンゴに
+pub fn coral_dies(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    if coral_wet(tk, p) {
         return;
     }
-    if tk.rand(6) != 0 {
-        return; // dragonfly は 6 面から 1 つ選ぶ。下を選んだときだけ
+    let b = &tk.sh.blocks;
+    let Some(s) = b.by_hash(rid) else { return };
+    let dead = format!("minecraft:dead_{}", s.name.trim_start_matches("minecraft:"));
+    let st = s.states.clone();
+    if let Some(r) = b.states.iter().find(|x| x.name == dead && x.states == st).map(|x| x.network_hash) {
+        tk.set(p, r);
+    }
+}
+
+// ---- つた ----
+
+/// つたの向き（vine_direction_bits: 1 南・2 西・4 北・8 東）
+const VINE: [([i32; 3], i32); 4] = [([0, 0, 1], 1), ([-1, 0, 0], 2), ([0, 0, -1], 4), ([1, 0, 0], 8)];
+
+/// その面につたが付けるか（下の面・横の面が固い）
+fn vine_hold(tk: &mut Tk, q: [i32; 3], from: [i32; 3]) -> bool {
+    let r = tk.get(q);
+    if r == tk.air() || r == UNLOADED {
+        return false;
+    }
+    let face = FACES.iter().position(|f| *f == [-from[0], -from[1], -from[2]]).unwrap_or(0);
+    tk.sh.tables.blocks.get(&r).map(|b| b.solid[face]).unwrap_or(true)
+}
+
+fn vine_bits(tk: &Tk, r: u32) -> i32 {
+    state::get_i(&tk.sh.blocks, r, "vine_direction_bits").unwrap_or(0)
+}
+
+fn put_vine(tk: &mut Tk, p: [i32; 3], bits: i32) {
+    if let Some(r) = state::of(&tk.sh.blocks, "minecraft:vine", &[("vine_direction_bits", V::I(bits))]) {
+        tk.set(p, r);
+    }
+}
+
+/// つた: 1/4 で 6 方向から 1 つ選び、横・上・下へ広がる（Java 26.4 の VineBlock.randomTick。横と上は 9×3×9 につたが 5 つ未満のとき）。
+/// BDS 1.26.70.3（12/22・bp/Ticknt2day）: 壁に付いた 1 つが横にも伸びた（randomtickspeed 100・700 tick で 1 → 7、壁なし 2 → 18）。
+/// 前の KDS は下へ伸びるだけで、壁いっぱいに広がらなかった
+pub fn vine_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    if tk.rand(4) != 0 {
+        return;
+    }
+    let bits = vine_bits(tk, rid);
+    let d = tk.rand(6) as usize;
+    let room = |tk: &mut Tk| {
+        let mut n = 0;
+        for dx in -4..=4 {
+            for dy in -1..=1 {
+                for dz in -4..=4 {
+                    let r = tk.get(add(p, [dx, dy, dz]));
+                    if r != tk.air() && tk.info(r).k == K::Vine {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n < 5
+    };
+    if d < 4 && bits & VINE[d].1 == 0 {
+        if !room(tk) {
+            return;
+        }
+        let (dir, bit) = VINE[d];
+        let q = add(p, dir);
+        let qr = tk.get(q);
+        if qr != tk.air() {
+            if vine_hold(tk, q, dir) {
+                put_vine(tk, p, bits | bit);
+            }
+            return;
+        }
+        // 横隣（右回り・左回り）
+        let side = [VINE[(d + 1) % 4], VINE[(d + 3) % 4]];
+        for (sd, sb) in side {
+            if bits & sb != 0 && vine_hold(tk, add(q, sd), sd) {
+                return put_vine(tk, q, sb);
+            }
+        }
+        let (od, ob) = VINE[(d + 2) % 4];
+        for (sd, sb) in side {
+            let c = add(q, sd);
+            if bits & sb != 0 && tk.get(c) == tk.air() && vine_hold(tk, add(p, sd), od) {
+                return put_vine(tk, c, ob);
+            }
+        }
+        return;
+    }
+    if d == 4 && p[1] + 1 < crate::world::terrain_gen::y_cur().1 {
+        let up = add(p, [0, 1, 0]);
+        if tk.get(up) == tk.air() {
+            if !room(tk) {
+                return;
+            }
+            let mut nb = 0;
+            for (hd, hb) in VINE {
+                if bits & hb != 0 && tk.rand(2) == 0 && vine_hold(tk, add(up, hd), hd) {
+                    nb |= hb;
+                }
+            }
+            if nb != 0 {
+                put_vine(tk, up, nb);
+            }
+            return;
+        }
     }
     let below = add(p, [0, -1, 0]);
     let br = tk.get(below);
-    let b = &tk.sh.blocks;
-    let bits = state::get_i(b, rid, "vine_direction_bits").unwrap_or(0);
-    let (cur, is_vine) = if br == tk.air() {
-        (0, false)
-    } else if name(tk, br) == "vine" {
-        (state::get_i(b, br, "vine_direction_bits").unwrap_or(0), true)
+    let cur = if br == tk.air() {
+        0
+    } else if br != UNLOADED && tk.info(br).k == K::Vine {
+        vine_bits(tk, br)
     } else {
         return;
     };
-    let _ = is_vine;
     let mut nb = cur;
-    for k in 0..4 {
-        if tk.rand(2) == 0 && bits & (1 << k) != 0 && cur & (1 << k) == 0 {
-            nb |= 1 << k;
+    for (_, hb) in VINE {
+        if tk.rand(2) == 0 && bits & hb != 0 {
+            nb |= hb;
         }
     }
     if nb != cur {
-        if let Some(r) = state::of(&tk.sh.blocks, "minecraft:vine", &[("vine_direction_bits", V::I(nb))]) {
-            tk.set(below, r);
-        }
+        put_vine(tk, below, nb);
     }
 }
 
@@ -729,7 +883,10 @@ pub fn start_fire(tk: &mut Tk, p: [i32; 3]) {
     if !(r == tk.air() || matches!(name(tk, r), "short_grass" | "fern")) {
         return;
     }
-    if !(top_solid(tk, add(p, [0, -1, 0])) || neighbours_flammable(tk, p)) {
+    // 耕地・土の道・銅のゴーレムの像の上には火が残らない（BDS 1.26.70.3 の火打石 12/22）
+    let under = tk.get(add(p, [0, -1, 0]));
+    let bare = matches!(name(tk, under), n if matches!(n, "farmland" | "grass_path") || n.ends_with("copper_golem_statue"));
+    if !(!bare && top_solid(tk, add(p, [0, -1, 0])) || neighbours_flammable(tk, p)) {
         // 支えの無い空中でも、黒曜石の枠の中ならネザーゲートは開く（運営の BDS 試験 12/15: 空中でも火がつくとゲートが開通した）
         super::use_item::light_portal(tk, p);
         return;
@@ -739,8 +896,14 @@ pub fn start_fire(tk: &mut Tk, p: [i32; 3]) {
 
 /// 溶岩の火を置く（支えの確かめなし）
 fn place_lava_fire(tk: &mut Tk, p: [i32; 3]) {
-    let f = with_connections(tk, p, tk.k.fire);
+    // ソウルサンド・ソウルソイルの上は青い火（BDS 1.26.70.3: ソウルソイルに火打石で soul_fire）
+    let below = tk.get(add(p, [0, -1, 0]));
+    let soul = matches!(name(tk, below), "soul_sand" | "soul_soil").then(|| state::of(&tk.sh.blocks, "minecraft:soul_fire", &[("age", V::I(0))])).flatten();
+    let f = soul.unwrap_or_else(|| with_connections(tk, p, tk.k.fire));
     tk.set(p, f);
+    if soul.is_some() {
+        return;
+    }
     // 黒曜石の枠の中ならネザーゲートを開く（溶岩からの着火・ディスペンサーの火打石など。火打石を手で使ったときは use_item.rs が先に開く）
     if super::use_item::light_portal(tk, p) {
         return;
@@ -759,7 +922,7 @@ pub fn fire_neighbour(tk: &mut Tk, p: [i32; 3], changed: [i32; 3], rid: u32) {
     let below = tk.get(below_p);
     let soul = tk.info(rid).k == K::SoulFire;
     let bi = tk.info(below);
-    if (below == tk.air() || bi.diffuse != 15) && (!neighbours_flammable(tk, p) || soul) {
+    if !fire_floor(tk, below) && (!neighbours_flammable(tk, p) || soul) {
         tk.set(p, tk.air());
         return;
     }
@@ -788,6 +951,30 @@ pub fn fire_neighbour(tk: &mut Tk, p: [i32; 3], changed: [i32; 3], rid: u32) {
         let d = fire_delay(tk);
         tk.schedule(p, upd, d);
     }
+}
+
+/// 火が乗っていられる床か: 上の面が固い（BDS 1.26.70.3 12/22・bp/Tickmx: ガラスの上は残り、下付きハーフの上は残らない。
+/// 前は光を通さないブロックだけで、ガラスの上の火は隣が変わると消えた）
+fn fire_floor(tk: &Tk, below: u32) -> bool {
+    below != tk.air() && (below == UNLOADED || tk.sh.tables.blocks.get(&below).map(|b| b.solid[1]).unwrap_or(true))
+}
+
+/// コマンド・スクリプトが置いた火: 魂の砂・土の上なら魂の火に、ほかは燃え方の予約を入れる
+pub fn fire_placed(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let below = tk.get(add(p, [0, -1, 0]));
+    if matches!(name(tk, below), "soul_sand" | "soul_soil") {
+        if let Some(sf) = state::of(&tk.sh.blocks, "minecraft:soul_fire", &[("age", V::I(fire_age(tk, rid)))]) {
+            tk.set(p, sf);
+        }
+        return;
+    }
+    // 燃える物も固い上面も無い所・魂の土でない所の魂の火は、置いた tick に消える（BDS 1.26.70.3 12/22・bp/Tickmx）
+    if !fire_floor(tk, below) && !neighbours_flammable(tk, p) {
+        tk.set(p, tk.air());
+        return;
+    }
+    let d = fire_delay(tk);
+    tk.schedule(p, rid, d);
 }
 
 /// 溶岩の隣が変わった: 真上の空気に半分の確率で火をつける（BDS 1.26.70.3: 溶岩の上の空気に燃える隣があると、

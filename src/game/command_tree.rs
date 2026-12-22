@@ -3,6 +3,7 @@
 //! 権限（any/gamedirectors/admin/host/owner）とチート（flags の 0x80 = チートでなくても使える）で絞る。
 
 use crate::proto::io::{Reader, Writer};
+use super::cmd_syntax::{Kind, Param};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -13,6 +14,8 @@ pub struct BdsCommand {
     pub level: u8,
     pub flags: u16,
     pub aliases: Vec<String>,
+    /// 並び（オーバーロード）ごとの欄（型の番号・省けるか）
+    pub overloads: Vec<Vec<(u32, bool)>>,
     /// パケットの中のこのコマンドの部分（そのまま写す）
     raw: std::ops::Range<usize>,
 }
@@ -48,6 +51,10 @@ pub struct BdsTree {
     pub commands: Vec<BdsCommand>,
     /// 名前・別名 → commands の番号
     by_name: HashMap<String, usize>,
+    /// 数の単位（xp 5L の l、schedule の t・s・d）
+    suffixes: Vec<String>,
+    /// コマンドごとの並び（cmd_syntax.rs で確かめる形。初めて使うときに作る）
+    shapes: OnceLock<Vec<Vec<Vec<Param>>>>,
 }
 
 fn level_of(s: &str) -> u8 {
@@ -71,8 +78,9 @@ fn parse(body: Vec<u8>) -> crate::proto::io::Result<BdsTree> {
     for _ in 0..r.varu32()? {
         r.string()?; // チェーンの値
     }
+    let mut suffixes = vec![];
     for _ in 0..r.varu32()? {
-        r.string()?; // suffix
+        suffixes.push(r.string()?);
     }
     let mid = mid_start..r.off;
     let mut enums: Vec<Vec<u32>> = vec![];
@@ -112,21 +120,24 @@ fn parse(body: Vec<u8>) -> crate::proto::io::Result<BdsTree> {
         for _ in 0..r.varu32()? {
             r.u32()?;
         }
+        let mut overloads = vec![];
         for _ in 0..r.varu32()? {
             r.bool()?;
+            let mut ps = vec![];
             for _ in 0..r.varu32()? {
                 r.string()?;
-                r.u32()?;
-                r.bool()?;
+                let t = r.u32()?;
+                ps.push((t, r.bool()?));
                 r.u8()?;
             }
+            overloads.push(ps);
         }
         let aliases: Vec<String> = enums.get(alias as usize).map(|e| e.iter().filter_map(|&i| values.get(i as usize).cloned()).collect()).unwrap_or_default();
         by_name.insert(name.clone(), commands.len());
         for a in &aliases {
             by_name.entry(a.clone()).or_insert(commands.len());
         }
-        commands.push(BdsCommand { name, level, flags, aliases, raw: start..r.off });
+        commands.push(BdsCommand { name, level, flags, aliases, overloads, raw: start..r.off });
     }
     let tail = r.off..body.len();
     let soft_count = r.varu32()?;
@@ -139,7 +150,7 @@ fn parse(body: Vec<u8>) -> crate::proto::io::Result<BdsTree> {
     }
     let soft_raw = soft_start..r.off;
     let constraints = r.off..body.len();
-    Ok(BdsTree { body, values, mid, enum_names, enums, enums_raw, chained_enums, soft_count, soft_raw, constraints, head, tail, commands, by_name })
+    Ok(BdsTree { body, values, mid, enum_names, enums, enums_raw, chained_enums, soft_count, soft_raw, constraints, head, tail, commands, by_name, suffixes, shapes: OnceLock::new() })
 }
 
 /// KDS だけのゲームルール（survival.rs の KDS_ONLY_RULES）の名前を、/gamerule の真偽値の枠の列挙「BoolGameRule」へ足す。
@@ -234,6 +245,75 @@ impl BdsTree {
     pub fn enum_values(&self, name: &str) -> Vec<&str> {
         let Some(i) = self.enum_names.iter().position(|n| n == name) else { return vec![] };
         self.enums[i].iter().filter_map(|&v| self.values.get(v as usize).map(|s| s.as_str())).collect()
+    }
+
+    /// 欄の型（AvailableCommands の番号。0x200000 列挙・0x4000000 動的な列挙・0x1000000 単位つきの数）
+    fn kind(&self, t: u32) -> Kind {
+        let i = (t & 0xffff) as usize;
+        if t & 0x4000000 != 0 {
+            return Kind::Name;
+        }
+        if t & 0x1000000 != 0 {
+            return Kind::Suffixed(self.suffixes.get(i).cloned().unwrap_or_default());
+        }
+        if t & 0x200000 != 0 {
+            // パックが足せる名前（アイテム・ブロック・実体・効果など）は、語であることだけを見る（無い名前は各コマンドが断る）
+            let open = ["Item", "Block", "EntityType", "Effect", "Enchant", "Biome", "features", "featuresTest", "featureRules", "featureRulesTest", "CommandName"];
+            let v = self.enums.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            if v.is_empty() || self.enum_names.get(i).is_some_and(|n| open.contains(&n.as_str())) {
+                return Kind::Name;
+            }
+            return Kind::Words(v.iter().filter_map(|&x| self.values.get(x as usize)).map(|x| x.to_ascii_lowercase()).collect());
+        }
+        match i {
+            0 => Kind::Chain,
+            17 => Kind::Path,
+            1 => Kind::Int,
+            3 => Kind::Float,
+            4 => Kind::Rot,
+            5 => Kind::WildInt,
+            6 => Kind::Operator,
+            7 => Kind::Compare,
+            8 => Kind::Selector,
+            10 => Kind::WildSelector,
+            23 => Kind::Range,
+            64 | 65 => Kind::Pos,
+            68 | 70 => Kind::Rest,
+            74 => Kind::Json,
+            84 => Kind::States,
+            90 => Kind::Command,
+            _ => Kind::Name,
+        }
+    }
+
+    /// 行の形を BDS の並びで確かめる。合わなければ、読めなかった語の位置。知らないコマンドは見ない。
+    /// 形は合うが 32 ビットに入らない整数があれば、その数
+    pub fn check(&self, line: &str) -> Result<Option<String>, usize> {
+        super::cmd_syntax::BIG.with(|b| b.take());
+        self.check_at(line, 0, 0).map(|_| super::cmd_syntax::BIG.with(|b| b.take()))
+    }
+
+    fn check_at(&self, line: &str, at: usize, depth: u32) -> Result<(), usize> {
+        let b = line.as_bytes();
+        let mut at = super::cmd_syntax::skip_ws(b, at);
+        if b.get(at) == Some(&b'/') {
+            at += 1;
+        }
+        let mut end = at;
+        while end < b.len() && !b[end].is_ascii_whitespace() {
+            end += 1;
+        }
+        let Some(&n) = self.by_name.get(&line[at..end].to_ascii_lowercase()) else { return Ok(()) };
+        let shapes = self.shapes.get_or_init(|| self.commands.iter().map(|c| c.overloads.iter().map(|o| o.iter().map(|&(t, optional)| Param { kind: self.kind(t), optional }).collect()).collect()).collect());
+        self.chain_at(line, end, &shapes[n], depth)
+    }
+
+    fn chain_at(&self, line: &str, at: usize, ovs: &[Vec<Param>], depth: u32) -> Result<(), usize> {
+        // 入れ子が深い行は確かめない
+        if depth > 64 {
+            return Ok(());
+        }
+        super::cmd_syntax::any(line, at, ovs, &|i| self.chain_at(line, i, ovs, depth + 1), &|i| self.check_at(line, i, depth + 1))
     }
 
     /// 名前か別名から引く。

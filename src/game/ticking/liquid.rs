@@ -81,10 +81,32 @@ fn side_closed(tk: &mut Tk, pos: [i32; 3], side: [i32; 3]) -> bool {
     false
 }
 
+/// 固まる・凍るかだけ見る（流れる予約はしない）
+pub fn settle(tk: &mut Tk, p: [i32; 3], r: u32) -> bool {
+    let Some(l) = of(tk, r) else { return false };
+    if l.t == Liq::Lava { harden_lava(tk, p, l, None) } else { freeze(tk, p) }
+}
+
+/// 青氷に横から触れた水は、もろい氷になる（minecraft.wiki「Brittle Ice」: When water touches a block of blue ice horizontally,
+/// the water is replaced with brittle ice。BDS 1.26.70.3 12/22・bp/Tickfl: 流れてきた水が、着いてすぐ変わった）
+fn freeze(tk: &mut Tk, p: [i32; 3]) -> bool {
+    if tk.k.liq(tk.get(p)).is_none() {
+        return false;
+    }
+    let near = HORIZ.iter().any(|&d| {
+        let r = tk.get(add(p, d));
+        crate::game::blocks::state::short(&tk.sh.blocks, r) == "blue_ice"
+    });
+    near && crate::game::blocks::state::of(&tk.sh.blocks, "minecraft:brittle_ice", &[]).is_some_and(|b| tk.set(p, b))
+}
+
 /// 隣が変わった: 予約する（溶岩は先に固まるか見る）
 pub fn neighbour(tk: &mut Tk, p: [i32; 3], r: u32) {
     let Some(l) = of(tk, r) else { return };
     if l.t == Liq::Lava && harden_lava(tk, p, l, None) {
+        return;
+    }
+    if l.t == Liq::Water && freeze(tk, p) {
         return;
     }
     tk.schedule(p, r, delay(l.t));
@@ -276,7 +298,12 @@ fn can_flow_into(tk: &mut Tk, b: L, pos: [i32; 3], sideways: bool) -> bool {
     if i.disp > 0 {
         return can_displace(i, b.t, b.depth - b.decay(), !sideways);
     }
-    false
+    melts(tk, b.t, r)
+}
+
+/// 溶岩は粉雪のマスへ流れ込む（BDS 1.26.70.3 12/22・bp/Ticknt2day: 粉雪 6 個が全部溶岩に変わった。水は確かめていない）
+fn melts(tk: &Tk, t: Liq, r: u32) -> bool {
+    t == Liq::Lava && crate::game::blocks::state::short(&tk.sh.blocks, r) == "powder_snow"
 }
 
 /// 流れ込む（dragonfly の flowInto）。
@@ -300,13 +327,18 @@ fn flow_into(tk: &mut Tk, b: L, src: [i32; 3], pos: [i32; 3], falling: bool) -> 
         harden(tk, pos, el, src);
         return false;
     }
+    // 水を含んだブロックが壊れた直後（水がまだ 2 層目にある 1 tick）: ここへ流れ込むと水源が流れる水に変わり、水がなくなっていた
+    // （12/22・bp/Tickfl の水入りのはしご: 2 回に 1 回、420 tick 後に水が 1 つも残らなかった。BDS は水源が残る）
+    if existing == tk.air() && tk.k.liq(l1).is_some() {
+        return false;
+    }
     let i = tk.info(existing);
     if i.disp > 0 && (tk.k.liq(l1).is_some() || tk.always_wet(existing)) {
         return false;
     }
     // 流れる水も入れる物（海のピクルス・トリップワイヤーなど）は、流されずに水を含む（BDS 1.26.70.3）
     let displace = i.disp > 0 && can_displace(i, b.t, new_depth, falling);
-    let removable = (i.removable > 0 && !displace) || existing == tk.air();
+    let removable = (i.removable > 0 && !displace) || existing == tk.air() || melts(tk, b.t, existing);
     if !removable && !displace {
         return false;
     }
@@ -407,7 +439,9 @@ fn harden_lava(tk: &mut Tk, pos: [i32; 3], l: L, _by: Option<[i32; 3]>) -> bool 
             }
             continue;
         }
-        if matches!(tk.info(r).k, K::Liquid { t: Liq::Water, .. }) {
+        // 水を含んだブロックも水（BDS 1.26.70.3 12/22: 水入りのハーフの横の溶岩源は黒曜石になった）
+        let wet = tk.liquid(add(pos, f)).is_some_and(|(x, _)| matches!(tk.info(x).k, K::Liquid { t: Liq::Water, .. }));
+        if wet {
             to = Some(if l.source() { tk.k.obsidian } else { tk.k.cobblestone });
             break;
         }
@@ -425,6 +459,13 @@ fn harden_lava(tk: &mut Tk, pos: [i32; 3], l: L, _by: Option<[i32; 3]>) -> bool 
 /// バケツで汲める液体（水源で落ちていない）を消して、その種類を返す。
 pub fn take_source(tk: &mut Tk, pos: [i32; 3]) -> Option<Liq> {
     let (a, l1) = tk.layers(pos);
+    // 泡の柱はマスごと空く
+    if tk.info(a).k == K::Bubble {
+        super::mark_dried(tk.w.dim, pos);
+        tk.set_l(pos, 1, tk.air());
+        tk.set(pos, tk.air());
+        return Some(Liq::Water);
+    }
     if l1 == tk.air() && tk.always_wet(a) {
         return None;
     }

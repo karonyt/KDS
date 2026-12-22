@@ -714,8 +714,8 @@ fn mobs_at(ents: &Entities, front: P) -> Vec<u64> {
         .values()
         .filter(|m| m.dim == dim && m.dead.is_none())
         .filter(|m| {
-            let d = m.def();
-            let (w, h) = (d.width * m.scale() * 0.5, d.height * m.scale());
+            let (w, h) = m.size();
+            let w = w * 0.5;
             m.pos[0] + w > lo[0] && m.pos[0] - w < hi[0] && m.pos[2] + w > lo[2] && m.pos[2] - w < hi[2] && m.pos[1] + h > lo[1] && m.pos[1] < hi[1]
         })
         .map(|m| {

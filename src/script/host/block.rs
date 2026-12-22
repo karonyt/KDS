@@ -75,6 +75,11 @@ pub(super) fn set_rid(w: &mut W, dim: i32, p: [i32; 3], rid: u32) -> bool {
     if !world.set_block(p, rid, &sh.blocks, sh.air, sh.fallback_block) {
         return false;
     }
+    if rid == sh.air {
+        super::blockcomp::broken(dim, p, old);
+    }
+    crate::game::ticking::mark_script_placed(dim, p);
+    crate::game::mobs::sculk::quiet(dim, p);
     send_changes(w, &[(p, rid)]);
     true
 }
@@ -363,6 +368,9 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
             }
         })?,
     )?;
+    // BDS 1.26.70.3 の性質の表・初期の状態（40-dimension.js が 1 回だけ読む）
+    o.set("block_props", Function::new(ctx.clone(), || include_str!("../../../data/vanilla/1.26.70/block_props.tsv"))?)?;
+    o.set("block_defaults", Function::new(ctx.clone(), || include_str!("../../../data/vanilla/1.26.70/block_defaults.tsv"))?)?;
     // 名前の一覧（BlockTypes.getAll）
     o.set(
         "block_all",
@@ -704,8 +712,10 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     // 爆発
     o.set(
         "explode",
-        Function::new(ctx.clone(), |dim: f64, x: f64, y: f64, z: f64, power: f64, breaks: bool, source: String| {
-            with_w(|w| {
+        Function::new(ctx.clone(), |c: Ctx<'js>, dim: f64, at: Vec<f64>, power: f64, breaks: bool, source: String| -> bool {
+            let &[x, y, z] = &at[..] else { return false };
+            let _ = crate::script::events::take_explosion_cancelled();
+            crate::script::events::nested(&c, || with_w(|w| {
                 let _d = crate::game::dim::enter(dim as i32);
                 let src = match target(w, &source) {
                     Some(Ent::Mob(r)) => Some(r),
@@ -715,7 +725,8 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 let diff = w.shared.body.difficulty();
                 crate::game::mobs::explode(&mut m, w.shared, w.ents, w.sessions, w.out, w.rng, [x as f32, y as f32, z as f32], power as f32, breaks, diff, src);
                 w.ents.mobs = m;
-            });
+            }));
+            !crate::script::events::take_explosion_cancelled()
         })?,
     )?;
     // 天気（0 晴れ・1 雨・2 雷雨）

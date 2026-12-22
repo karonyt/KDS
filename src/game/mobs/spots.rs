@@ -27,6 +27,8 @@ pub enum Kind {
     Bell,
     /// 仕事場のブロック（職業 = Variant）
     Job(i32),
+    /// カメの卵（ひびが進んで孵る。newmob.rs）
+    TurtleEgg,
     /// ジュークボックス（オウムが踊る。tame.rs）
     Jukebox,
     /// 焚き火（食べ物を焼く。campfire.rs）
@@ -45,6 +47,7 @@ impl Kind {
             "vault" => Kind::Vault,
             "frog_spawn" => Kind::FrogSpawn,
             "sniffer_egg" => Kind::SnifferEgg,
+            "turtle_egg" => Kind::TurtleEgg,
             "bee_nest" | "beehive" => Kind::Hive,
             "bell" => Kind::Bell,
             "jukebox" => Kind::Jukebox,

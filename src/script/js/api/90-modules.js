@@ -1,5 +1,10 @@
 // ScriptAPI の JS 側の一部（90-modules.js）。mod.rs の JS_PARTS の順に 1 つの関数 (function (N, API) { … }) の中へつないで動かす。
 // ほかの部品の const / class / function はそのまま見える。
+    // JSON.stringify で出る中身（BDS 1.26.70.3。前は KDS の中の欄 _rc・_dim などが出ていた）。キーの並びでは見えないようにする
+    for (const [C, ks] of [[Entity, ["id", "typeId"]], [Block, ["x", "z", "y"]], [Dimension, ["id"]], [BlockPermutation, ["localizationKey"]],
+        [EntityComponent, ["typeId"]], [World, ["seed"]]]) {
+        Object.defineProperty(C.prototype, "toJSON", { value() { const o = {}; for (const k of ks) o[k] = this[k]; return o; }, enumerable: false, configurable: true, writable: true });
+    }
     // ---- モジュールを組む（作っていない名前は「未実装」を置く） ----
     const handmade = {
         [S]: { Entity, Player, World, System, Dimension, Block, ItemStack, Container, ContainerSlot, ScreenDisplay, Scoreboard, ScoreboardObjective, ScoreboardIdentity, EntityComponent, EntityInventoryComponent, EntityHealthComponent, EntityEquippableComponent, CustomCommandRegistry },
@@ -66,6 +71,12 @@
                         configurable: true,
                     });
                 }
+            }
+            // BDS 1.26.70.3 の prototype のメンバーは全部 enumerable（for in で名前が出る。12/22 に全クラスで確かめた）
+            for (const m of Object.keys(members)) {
+                if (m === "constructor") continue;
+                const d = Object.getOwnPropertyDescriptor(C.prototype, m);
+                if (d && !d.enumerable && d.configurable) { d.enumerable = true; Object.defineProperty(C.prototype, m, d); }
             }
             M[name] = C;
             return C;

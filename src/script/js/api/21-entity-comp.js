@@ -6,7 +6,7 @@
     const NO_COMPS = Object.freeze({});
     function compDef(t) {
         let d = compDefs.get(t);
-        if (d === undefined) { const j = NR.ecomp_def(t); d = j ? JSON.parse(j) : null; compDefs.set(t, d); }
+        if (d === undefined) { const j = NR.ecomp_def(t); d = j ? JSON.parse(j) : null; if (d && COMP_ADD[t]) Object.assign(d.c, COMP_ADD[t]); compDefs.set(t, d); }
         return d;
     }
     // 今の部品（base に今の component_groups を重ねたもの。groups の組ごとに覚える）
@@ -29,7 +29,7 @@
     const G_STATE = [[/baby/, (e) => e._b(F.baby)], [/adult/, (e) => !e._b(F.baby)], [/unsaddled/, (e) => !e._b(F.saddled)], [/saddled/, (e) => e._b(F.saddled)],
         [/wild|untamed/, (e) => !e._b(F.tamed)], [/tame/, (e) => e._b(F.tamed)], [/unchested/, (e) => !e._b(F.chested)], [/chested/, (e) => e._b(F.chested)],
         [/unsheared/, (e) => !e._b(F.sheared)], [/sheared/, (e) => e._b(F.sheared)]];
-    const G_SKIP = /angry|hostile|primed|instant_explode|on_|transform|despawn|attack|panic|calm|charged|celebrat|convert|start_|stop_|look_|increased|_raid|leader|leaving|hunting|sitting|scared|ignited|explod|_on_|_wait/;
+    const G_SKIP = /angry|hostile|primed|instant_explode|on_|transform|despawn|attack|panic|calm|charged|celebrat|convert|start_|stop_|look_|increased|_raid|leader|leaving|hunting|sitting|scared|ignited|explod|_on_|_wait|sulfur_cube_(?!ai|medium$|medium_without|small)|angry|hostile|primed|instant_explode|on_|transform|despawn|attack|panic|calm|charged|celebrat|convert|start_|stop_|look_|increased|_raid|leader|leaving|hunting|sitting|scared|ignited|explod|_on_|_wait|jockey|_rider|stunned|in_powder_snow|countdown|captain/; //;
     function vanillaGroups(ent, d) {
         let key = 0;
         for (let i = 0; i < G_STATE.length; i++) if (G_STATE[i][1](ent)) key |= 1 << i;
@@ -83,7 +83,7 @@
         } }[cls];
         if (rw) Object.defineProperty(C.prototype, "value", {
             get() { if (this._e._sets?.[full] !== undefined) return this._e._sets[full]; return entValue(this._e, full, this._c); },
-            set(v) { this._e._need(); (this._e._sets ??= {})[full] = +v; },
+            set(v) { this._e._need(); (this._e._sets ??= {})[full] = id === "color" || id === "color2" ? Math.trunc(+v) : +v; },
             configurable: true,
         });
         VALUES[full] = C;
@@ -96,7 +96,7 @@
             case "minecraft:color": return own(compsOf(ent), id) || ent._f(F.color) ? ent._f(F.color) : num(c, 0);
             // BDS は float で持つので 0.9 は 0.8999999761581421 になる（1.26.70.3）
             case "minecraft:scale": return Math.fround(num(c, ent._f(F.scale) || 1));
-            case "minecraft:skin_id": return num(c, ent._f(F.skin));
+            case "minecraft:skin_id": return ent._f(F.skin);
             case "minecraft:push_through": return num(c, 0);
         }
         return num(c, 0);
@@ -161,7 +161,7 @@
         get _p() { return this._e.typeId === "minecraft:player" ? JSON.parse(NR.einfo2(this._e._r(), "air") || "null") : null; }
         get airSupply() { const p = this._p; return p ? p[0] / 20 : this._own ?? this.totalSupply; }
         // プレイヤーは本当の空気（秒 × 20 tick）を書く。ほかのモブは空気を持たないので覚えるだけ（BDS 2.8.0 は読むと undefined・書いた値が残る）
-        set airSupply(v) { if (this._e.typeId === "minecraft:player") N.pair(this._e._id, +v * 20); else this._own = +v; }
+        set airSupply(v) { v = Math.trunc(+v); /* 秒は整数（BDS） */ if (this._e.typeId === "minecraft:player") N.pair(this._e._id, +v * 20); else this._own = +v; }
         get breathesAir() { return this._c.breathes_air ?? true; }
         get breathesLava() { return this._c.breathes_lava ?? true; }
         get breathesSolids() { return this._c.breathes_solids ?? false; }
@@ -169,18 +169,22 @@
         get canBreathe() { const p = this._p; return p ? p[0] >= p[1] : true; }
         get generatesBubbles() { return this._c.generates_bubbles ?? true; }
         get inhaleTime() { return this._c.inhale_time ?? 0; }
-        get suffocateTime() { return this._c.suffocate_time ?? -20; }
-        get totalSupply() { return this._c.total_supply ?? 15; }
+        get suffocateTime() { return this._c.suffocate_time ?? this._c.suffocateTime ?? -20; }
+        // アレイ・ハチの定義は totalSupply・suffocateTime の綴り（BDS は 15/0・0/-1 と読む）
+        get totalSupply() { return this._c.total_supply ?? this._c.totalSupply ?? 15; }
         getBreatheBlocks() { return (this._c.breathe_blocks ?? []).map((n) => { try { return BlockPermutation.resolve(n); } catch { return undefined; } }).filter(Boolean); }
         getNonBreatheBlocks() { return (this._c.non_breathe_blocks ?? []).map((n) => { try { return BlockPermutation.resolve(n); } catch { return undefined; } }).filter(Boolean); }
     }
+    const LEASH_D = { happy_ghast: [4, 14, 10], nautilus: [4, 14, 10], zombie_nautilus: [4, 14, 10], zombie_horse: [4, 14, 10], boat: [2, 12, 4], chest_boat: [2, 12, 4], dolphin: [4, 10, 6] };
     class EntityLeashableComponent extends EComp {
         static get componentId() { return "minecraft:leashable"; }
+        // バニラの物の距離 [やわらかい・最大・かたい]（BDS 1.26.70.3 の値 12/22）
+        get _ld() { return LEASH_D[this._e.typeId.replace(/^minecraft:/, "")] ?? [4, 12, 7]; }
         get _h() { const j = NR.einfo2(this._e._r(), "leash"); return j ? JSON.parse(j) : null; }
-        get canBeStolen() { return !!this._c.can_be_stolen; }
-        get hardDistance() { return this._c.hard_distance ?? 6; }
-        get maxDistance() { return this._c.max_distance ?? 10; }
-        get softDistance() { return this._c.soft_distance ?? 4; }
+        get canBeStolen() { return this._c.can_be_stolen ?? true; }
+        get hardDistance() { return this._c.hard_distance ?? this._ld[2]; }
+        get maxDistance() { return this._c.max_distance ?? this._ld[1]; }
+        get softDistance() { return this._c.soft_distance ?? this._ld[0]; }
         get isLeashed() { return this._h !== null; }
         get leashHolder() { const h = this._h; return h ? entityOf(h[0], h[1] ? "player" : "entity") : undefined; }
         get leashHolderEntityId() { return this._h?.[0]; }
@@ -219,7 +223,12 @@
         ["canPathOverWater", "can_path_over_water", false], ["canSink", "can_sink", true], ["canSwim", "can_swim", false], ["canWalk", "can_walk", true], ["canWalkInLava", "can_walk_in_lava", false],
         ["isAmphibious", "is_amphibious", false]];
     class EntityNavigationComponent extends EComp {}
-    for (const [n, k, d] of NAV_KEYS) Object.defineProperty(EntityNavigationComponent.prototype, n, { get() { return this._c[k] ?? d; }, configurable: true });
+    for (const [n, k, d] of NAV_KEYS) Object.defineProperty(EntityNavigationComponent.prototype, n, { get() {
+        // BDS 1.26.70.3 は中の印が 1 つずれていて、canFloat は can_path_over_water（イルカのように can_breach の物は false）、canPathOverWater は can_path_over_lava を返す（42 種で測った）
+        if (n === "canFloat") return !!this._c.can_path_over_water && !this._c.can_breach;
+        if (n === "canPathOverWater") return !!this._c.can_path_over_lava;
+        return this._c[k] ?? d;
+    }, configurable: true });
     const NAVS = {};
     for (const [cls, id] of [["EntityNavigationClimbComponent", "climb"], ["EntityNavigationFloatComponent", "float"], ["EntityNavigationFlyComponent", "fly"],
         ["EntityNavigationGenericComponent", "generic"], ["EntityNavigationHoverComponent", "hover"], ["EntityNavigationWalkComponent", "walk"]]) {
@@ -228,7 +237,7 @@
     }
     class EntityNpcComponent extends EComp {
         static get componentId() { return "minecraft:npc"; }
-        get _s() { return (this._e._npc ??= { defaultScene: "", name: "", skinIndex: this._c.npc_data?.skin_list ? 0 : 0 }); }
+        get _s() { return (this._e._npc ??= { defaultScene: "", name: "NPC", skinIndex: -1 }); }
         get defaultScene() { return this._s.defaultScene; }
         set defaultScene(v) { this._s.defaultScene = String(v); }
         get name() { return this._s.name; }
@@ -242,6 +251,8 @@
     const MOVE_FIXED = { "minecraft:armadillo": 0.14, "minecraft:armor_stand": 0.7, "minecraft:creaking": 0.4, "minecraft:ravager": 0.4 };
     // BDS で minecraft:movement・health・lava_movement・underwater_movement が無いもの（乗り物・置き物）
     const NO_MOVE = /^minecraft:(boat|chest_boat|minecart|chest_minecart|command_block_minecart|hopper_minecart|tnt_minecart|cushion|ender_crystal|xp_orb)$/;
+    // 個体・大きさ・子供で変わるもの（mobs/life.rs の shown_speed）
+    const SPEED_OF = /^minecraft:(horse|donkey|mule|skeleton_horse|zombie_horse|slime|magma_cube|sulfur_cube|wither|frostbite|piglin)$/;
     let MoveErr;
     class EntityMovementComponent extends EntityAttributeComponent {
         static get componentId() { return "minecraft:movement"; }
@@ -249,11 +260,11 @@
             const c = compsOf(this._e)["minecraft:movement"];
             // 独自エンティティで minecraft:movement を書いていないものは、BDS 1.26.70.3 では 0.7（tools/use-cmp/entcomp）
             const t = this._e.typeId;
-            const d = MOVE_FIXED[t] ?? (c === undefined && !t.startsWith("minecraft:") ? 0.7 : num(c, this._e._f(F.speed)));
+            const d = MOVE_FIXED[t] ?? (c === undefined && !t.startsWith("minecraft:") ? 0.7 : SPEED_OF.test(t) ? this._e._f(F.speed) : num(c, this._e._f(F.speed)));
             // プレイヤーは今の値（書き換えた値か、0.1 × 移動速度上昇・低下）。効果が付く／外れると書き換えた値は消える（BDS）
             const s = this._e._f(F.speedset);
             const v = s < 0 ? d : s;
-            return [Math.fround(v), Math.fround(d), MOVE_MAX, 0];
+            return [Math.fround(v), Math.fround(d), t === "minecraft:shulker" ? 0 : MOVE_MAX, 0];
         }
         get currentValue() { return this._v()[0]; }
         // 速さを変える（Earth の馬のレベル: MakeCountry features/horse）。BDS 1.26.66: 0 未満は ArgumentOutOfBoundsError、上は f32 の最大（dur-probe で撮った）
@@ -276,7 +287,7 @@
     }
     class EntityUnderwaterMovementComponent extends EntityAttributeComponent {
         static get componentId() { return "minecraft:underwater_movement"; }
-        _v() { const d = num(compsOf(this._e)["minecraft:underwater_movement"], 0.02); const v = this._e._attr?.["minecraft:underwater_movement"] ?? d; return [v, d, Math.max(v, d), 0]; }
+        _v() { const d = this._e.typeId === "minecraft:zombie_nautilus" ? 0.1 : num(compsOf(this._e)["minecraft:underwater_movement"], 0.02); const v = this._e._attr?.["minecraft:underwater_movement"] ?? d; return [v, d, Math.max(v, d), 0]; }
         get currentValue() { return this._v()[0]; }
         setCurrentValue(v) { if (!(v >= 0)) return false; const ok = N.eset2(this._e._r(), "attr", +v, "minecraft:underwater_movement") === true; if (ok) (this._e._attr ??= {})["minecraft:underwater_movement"] = +v; return ok; }
     }
@@ -322,7 +333,12 @@
         getRiders() { return JSON.parse(NR.einfo2(this._e._r(), "riders") || "[]").map(([id, pl]) => entityOf(id, pl ? "player" : "entity")); }
         getFamilyTypes() { return (this._c.family_types ?? []).slice(); }
         getSeats() { const s = this._c.seats; return (Array.isArray(s) ? s : s ? [s] : []).map((d) => new Seat(d)); }
-        addRider(r) { this._e._need(); return N.eride(r._id, this._e._r(), 0) === true; }
+        addRider(r) {
+            this._e._need();
+            // family_types に合わないモブは乗せない（BDS 1.26.70.3: 馬にゾンビ・豚に牛は false）
+            const fam = this.getFamilyTypes();
+            if (fam.length && r instanceof Entity) { const tf = r.getComponent("minecraft:type_family"); if (!fam.some((f) => tf?.hasTypeFamily(f))) return false; }
+            return N.eride(r._id, this._e._r(), 0) === true; }
         ejectRider(r) { this._e._need(); N.eride(r._id, this._e._r(), 1); }
         ejectRiders() { this._e._need(); N.eride("", this._e._r(), 2); }
     }
@@ -361,8 +377,11 @@
     // 飛び道具: owner・shoot はサーバーの矢などに効く。ほかの値は定義（projectile 部品）を読み、書いた値はその物の間だけ覚える（飛び方には効かない）
     const PROJ_KEYS = [["airInertia", "inertia", 0.99], ["catchFireOnHurt", "catch_fire", false], ["critParticlesOnProjectileHurt", "crit_particle_on_hurt", false],
         ["destroyOnProjectileHurt", "destroy_on_hurt", false], ["gravity", "gravity", 0.05], ["hitEntitySound", "hit_sound", undefined], ["hitGroundSound", "hit_ground_sound", undefined],
-        ["hitParticle", "particle", undefined], ["lightningStrikeOnHit", "lightning", false], ["liquidInertia", "liquid_inertia", 0.6], ["onFireTime", "on_fire_time", 0],
+        ["hitParticle", "particle", "iconcrack"], ["lightningStrikeOnHit", "lightning", false], ["liquidInertia", "liquid_inertia", 0.6], ["onFireTime", "on_fire_time", 5],
         ["shouldBounceOnHit", "should_bounce", false], ["stopOnHit", "stop_on_hurt", false]];
+    // 定義に書いていない音（BDS 1.26.70.3 の値）
+    const LAND = { hitEntitySound: "land", hitGroundSound: "land" };
+    const PROJ_SND = { "minecraft:arrow": { hitGroundSound: "bow.hit" }, "minecraft:splash_potion": LAND, "minecraft:lingering_potion": LAND, "minecraft:xp_bottle": LAND };
     class EntityProjectileComponent extends EComp {
         static get componentId() { return "minecraft:projectile"; }
         get owner() {
@@ -380,8 +399,8 @@
         }
     }
     for (const [n, k, d] of PROJ_KEYS) Object.defineProperty(EntityProjectileComponent.prototype, n, {
-        get() { const s = this._e._proj; if (s && n in s) return s[n]; const v = this._c[k]; return v === undefined ? d : typeof d === "number" ? num(v, d) : typeof d === "boolean" ? !!v : v; },
-        set(v) { this._e._need(); (this._e._proj ??= {})[n] = v; },
+        get() { const s = this._e._proj; if (s && n in s) return s[n]; const v = PROJ_SND[this._e.typeId]?.[n] ?? this._c[k]; return v === undefined ? d : typeof d === "number" ? num(v, d) : typeof d === "boolean" ? !!v : v; },
+        set(v) { this._e._need(); (this._e._proj ??= {})[n] = v ?? undefined; },
         configurable: true,
     });
     const PROJ_TYPES = /arrow|trident|snowball|ice_ball|egg|ender_pearl|fireball|potion|wind_charge|fishing_hook|llama_spit|shulker_bullet|xp_bottle|wither_skull|dragon_fireball|thrown/;
@@ -420,8 +439,8 @@
         "minecraft:leashable": (e, c, id) => (own(c, id) ? new EntityLeashableComponent(e, id) : undefined),
         "minecraft:strength": (e, c, id) => (own(c, id) ? new EntityStrengthComponent(e, id) : undefined),
         "minecraft:npc": (e, c, id) => (own(c, id) ? new EntityNpcComponent(e, id) : undefined),
-        "minecraft:is_baby": flagOr(F.baby), "minecraft:is_tamed": flagOr(F.tamed), "minecraft:is_sheared": flagOr(F.sheared), "minecraft:is_saddled": flagOr(F.saddled),
-        "minecraft:is_chested": flagOr(F.chested), "minecraft:is_illager_captain": flagOr(F.captain), "minecraft:is_ignited": flagOr(F.ignited),
+        "minecraft:is_baby": flagOr(F.baby), "minecraft:is_charged": flagOr(F.charged), "minecraft:is_tamed": flagOr(F.tamed), "minecraft:is_sheared": flagOr(F.sheared), "minecraft:is_saddled": flagOr(F.saddled),
+        "minecraft:is_chested": flagOr(F.chested), "minecraft:is_illager_captain": (e) => e._b(F.captain), "minecraft:is_ignited": flagOr(F.ignited),
         "minecraft:can_fly": (e, c, id, isP) => (isP ? e._b(F.fly) : own(c, id)),
         "minecraft:fire_immune": (e, c, id, isP) => own(c, id),
         // 定義（components/component_groups）があるものは、今の部品にあるときだけ（BDS 1.26.70: 色のグループを入れていない knw:pet_cat などは無い。12/12）
@@ -438,6 +457,17 @@
     // Entity.getComponent の本体（持ち物・装備・カーソルは 20-inventory.js の component）
     // BDS 1.26.70 で投げ物・TNT などが持つ部品と家族（資源4 で spawnEntity して測った 12/12）。ここにある種類は、この部品だけを返す
     const FIXED_ENT_COMPS = {"minecraft:arrow":[["minecraft:projectile","minecraft:type_family"],["arrow","projectile"]],"minecraft:egg":[["minecraft:projectile","minecraft:type_family"],["egg","projectile"]],"minecraft:fireworks_rocket":[["minecraft:type_family"],["fireworks_rocket","projectile"]],"minecraft:ice_ball":[["minecraft:projectile","minecraft:type_family"],["ice_ball","projectile"]],"minecraft:snowball":[["minecraft:projectile","minecraft:type_family"],["projectile","snowball"]],"minecraft:splash_potion":[["minecraft:projectile","minecraft:type_family"],["projectile","splash_potion"]],"minecraft:tnt":[["minecraft:type_family"],["inanimate","tnt"]],"minecraft:wind_charge_projectile":[["minecraft:projectile","minecraft:type_family"],["projectile","wind_charge","wind_charge_projectile"]],"minecraft:xp_bottle":[["minecraft:projectile","minecraft:type_family"],["projectile","xp_bottle"]]};
+    // 組（component_groups）を名前で選ぶと余分に出る部品（BDS 1.26.70.3 で 115 種の大人と子供を比べた 12/22）: [いつも, 子供のとき, 大人のとき]
+    const COMP_HIDE = {
+        spider: ["addrider"], ravager: ["addrider is_stunned"], strider: ["", "rideable tamemount"], zombie_horse: ["addrider", "rideable tamemount leashable"],
+        camel: ["", "inventory"], ocelot: ["", "rideable"], trader_llama: ["", "rideable tamemount"], drowned: ["", "is_shaking"], frostbite: ["", "is_shaking"], husk: ["", "is_shaking"], zombie: ["", "is_shaking"],
+        skeleton: ["is_shaking"], zombie_villager: ["is_shaking mark_variant skin_id"], zombie_villager_v2: ["is_shaking mark_variant"], villager: ["mark_variant skin_id"], bee: ["mark_variant"],
+        creaking: ["fire_immune"], wolf: ["variant"], goat: ["variant"], sulfur_cube: ["leashable"], donkey: ["", "rideable tamemount"], horse: ["", "rideable tamemount"],
+        mule: ["", "rideable tamemount"], skeleton_horse: ["", "rideable tamemount"], llama: ["", "rideable tamemount"], pig: ["", "rideable"], piglin: ["", "variant"],
+    };
+    for (const k of Object.keys(COMP_HIDE)) COMP_HIDE["minecraft:" + k] = COMP_HIDE[k].map((x) => new Set(x.split(" ").filter(Boolean).map((n) => "minecraft:" + n)));
+    // 逆に足りない部品
+    const COMP_ADD = { "minecraft:camel_husk": { "minecraft:leashable": {} }, "minecraft:zombie_nautilus": { "minecraft:tameable": { probability: 0.33 } } };
     function entComponent(ent, name, quiet) {
         const n = name.includes(":") ? name : "minecraft:" + name;
         const fx = FIXED_ENT_COMPS[ent.typeId];
@@ -454,6 +484,9 @@
             return undefined;
         }
         if (ent._r() < 0) return undefined;
+        const hd = COMP_HIDE[ent.typeId];
+        if (hd && (hd[0].has(n) || (hd[1]?.size && hd[1].has(n) && ent._b(F.baby)) || (hd[2]?.size && hd[2].has(n) && !ent._b(F.baby)))) return undefined;
+        if (n === "minecraft:rideable" && ent.typeId === "minecraft:nautilus" && !ent._b(F.tamed)) return undefined;
         return mk(ent, compsOf(ent), n, ent.typeId === "minecraft:player");
     }
     const ENT_COMP_IDS = Object.keys(ENT_COMP).concat(["minecraft:inventory", "minecraft:equippable", "minecraft:cursor_inventory"]);

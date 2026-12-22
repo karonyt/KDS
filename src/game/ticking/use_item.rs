@@ -79,6 +79,8 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
             } else {
                 None
             };
+            // 火のついた焚き火に火打石: 何も変わらないが道具は傷む（BDS 1.26.70.3 12/22）
+            let relit = item == "flint_and_steel" && lit == Some(r) && (n == "campfire" || n == "soul_campfire");
             let done = match lit {
                 Some(nr) if nr != r => {
                     tk.set(pos, nr);
@@ -127,7 +129,7 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
                     tk.send_near(pos, crate::game::blocks::block_actor_data(pos, &be));
                 }
             }
-            done
+            done || relit
         }
         "glass_bottle" => {
             // 水（源でも流れでも）に向けると水入り瓶（potion の 0）。水は減らない（BDS・Java と同じ）

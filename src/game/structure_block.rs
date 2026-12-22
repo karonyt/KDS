@@ -309,12 +309,12 @@ fn do_save(w: &W, u: &Update, size: [i32; 3]) -> bool {
     }
     let name = super::structures::full_name(&u.name);
     let min = origin(u);
-    let Some(s) = super::cmd_more::capture_area(w, min, size, !u.st.ignore_blocks) else { return false };
+    let Some(s) = super::cmd_more::capture_area(w, min, size, !u.st.ignore_blocks, !u.st.ignore_entities) else { return false };
     let air = w.shared.air;
     if s.blocks.iter().all(|b| b.is_none_or(|h| h == air)) && s.entities.is_empty() {
         return false;
     }
-    match super::cmd_more::save_area(w, &name, min, size, !u.st.ignore_blocks) {
+    match super::cmd_more::save_area(w, &name, min, size, !u.st.ignore_blocks, !u.st.ignore_entities) {
         Ok(()) => {
             eprintln!("ストラクチャーブロック: {:?} から {name} を保存（{:?} 大きさ {:?}）", u.pos, min, size);
             true
@@ -434,7 +434,7 @@ pub fn template_request(w: &mut W, id: ConnId, q: TemplateRequest) {
         1 => {
             let min = [0, 1, 2].map(|i| q.pos[i] + q.st.offset[i]);
             let size = clamp_size(q.st.size);
-            let c = super::cmd_more::capture_area(w, min, size, !q.st.ignore_blocks).and_then(|s| template_nbt(&super::structures::encode(&s, min, w.shared)));
+            let c = super::cmd_more::capture_area(w, min, size, !q.st.ignore_blocks, !q.st.ignore_entities).and_then(|s| template_nbt(&super::structures::encode(&s, min, w.shared)));
             (c, 1)
         }
         2 => (saved(), 1),

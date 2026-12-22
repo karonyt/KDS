@@ -81,7 +81,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
                 send_to(out, &x.viewers, &pk::actor_event(g, 4, 0));
                 // 殴る音（BDS 1.26.70.3: 体の真ん中 +1.45 で attack。12/13 測った。前は送っていなかった）
                 send_to(out, &x.viewers, &mob_sound("attack", [pos[0], pos[1] + 1.45, pos[2]], "minecraft:iron_golem"));
-                let dmg = difficulty_scale(7.5 + rng.f32() * 14.0, difficulty);
+                let dmg = difficulty_scale(rng.range(7, 21) as f32, difficulty);
                 if let Some(s) = sessions.get_mut(&pid) {
                     let src = crate::game::survival::Source { key: "death.attack.mob", armour: true, resistance: true, fire: false, attacker: Some("%entity.iron_golem.name".into()) };
                     if crate::game::survival::hurt(s, shared, dmg, src) > 0.0 {
@@ -170,10 +170,11 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
                 if d2(tp, pos) <= reach * reach && x.ai.attack_cd == 0 {
                     x.ai.attack_cd = 20;
                     send_to(out, &x.viewers, &pk::actor_event(g, 4, 0));
-                    let dmg = 7.5 + rng.f32() * 14.0;
+                    // 7〜21 の整数（bp の attack damage 7〜21。BDS 1.26.70.3: 7・8・9…21 だけ 12/22）
+                    let dmg = rng.range(7, 21) as f32;
+                    let dealt = mobfight::strike(m, g, r, dmg, "entity_attack", difficulty, out, rng);
                     if let Some(t) = m.list.get_mut(&r) {
-                        let h = Hit { player: None, fire: false, from: Some(pos), kb: 0.0, cause: "entity_attack" };
-                        if t.hurt(dmg, &h, out) > 0.0 {
+                        if dealt > 0.0 {
                             t.vel[1] = 0.4;
                         }
                         if dbg() {

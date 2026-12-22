@@ -43,11 +43,15 @@ pub struct Pickup {
 #[derive(Clone, Debug, Default)]
 pub struct Gear {
     pub armor: [Option<Stack>; 4],
+    /// 左手（/replaceitem entity … slot.weapon.offhand と BDS の記録から。防具立ては armor_stand.rs）
+    pub off: Option<Stack>,
     /// 拾った物（死んだら必ず落とす）: 0〜3 防具・4 手
     pub picked: u8,
     pub can_pick: bool,
     /// 防具の防御点（ItemInfo.defence の合計。refresh で付け直す）
     pub pts: f32,
+    /// 防具の丈夫さの合計（ダイヤ 2・ネザライト 3。人と同じ＝survival::toughness）
+    pub tough: f32,
 }
 
 const SLOTS: [&str; 5] = ["slot.armor.head", "slot.armor.chest", "slot.armor.legs", "slot.armor.feet", "slot.weapon.mainhand"];
@@ -246,7 +250,7 @@ pub fn dispense_onto(m: &mut Mob, one: Stack, t: &Tables, out: &mut Outbox) -> b
     }
     m.persistent = true;
     if let Some((snd, y)) = snd {
-        let (h, id) = (m.def().height * m.scale(), m.def().id.clone());
+        let (h, id) = (m.size().1, m.def().id.clone());
         super::send_to(out, &m.viewers, &super::mob_sound(snd, [m.pos[0], m.pos[1] + h * y, m.pos[2]], &id));
     }
     true
@@ -268,10 +272,17 @@ pub fn send(m: &Mob, out: &mut Outbox, t: &Tables) {
     super::send_to(out, &m.viewers, &pk);
 }
 
+/// 左手の物を見ている人へ
+pub fn send_off(m: &Mob, out: &mut Outbox, t: &Tables) {
+    let off = m.gear.as_ref().map(|g| g.off.clone()).unwrap_or_default();
+    super::send_to(out, &m.viewers, &crate::game::inventory::mob_equipment(m.rid, &off, 1, 0, t));
+}
+
 /// 着ている物が変わったら呼ぶ（防御点を数え直す）
 pub fn refresh(m: &mut Mob, t: &Tables) {
     if let Some(g) = m.gear.as_mut() {
         g.pts = g.armor.iter().flatten().filter_map(|a| t.info(a.id)).map(|i| i.defence).sum();
+        g.tough = g.armor.iter().flatten().map(|a| crate::game::survival::toughness(t.name(a.id))).sum();
     }
 }
 
@@ -279,8 +290,15 @@ pub fn refresh(m: &mut Mob, t: &Tables) {
 /// BDS 1.26.66 で、裸のゾンビに /damage 5 entity_attack が 4 回でなく 5 回かかるので確かめた（20 − 4 × 4.92 > 0）
 fn base_points(m: &Mob) -> f32 {
     let d = m.def();
-    if d.families.iter().any(|f| f == "zombie") || matches!(d.id.as_str(), "minecraft:zombie_villager" | "minecraft:zombie_villager_v2" | "minecraft:zombie_pigman") {
+    if d.families.iter().any(|f| f == "zombie") || matches!(d.id.as_str(), "minecraft:zombie_villager" | "minecraft:zombie_villager_v2" | "minecraft:zombie_pigman" | "minecraft:evocation_illager") {
+        // エヴォーカーも 3 の傷が 2.94（BDS 1.26.70.3 12/22）
         2.0
+    } else if d.id == "minecraft:shulker" {
+        // BDS 1.26.70.3 で 3 の傷が 0.78（12/22）
+        20.0
+    } else if d.id == "minecraft:magma_cube" {
+        // 大きさ 1・2・4 で 3・6・12（BDS で 3 の傷が 2.46・1.74）
+        3.0 * m.variant.clamp(1, 4) as f32
     } else {
         0.0
     }
@@ -289,10 +307,15 @@ fn base_points(m: &Mob) -> f32 {
 /// 防具でダメージを減らす（落下・火・魔法などは減らさない。ride.rs と同じ）
 pub fn reduce(m: &Mob, dmg: f32, cause: &str) -> f32 {
     let pts = m.gear.as_ref().map(|g| g.pts).unwrap_or(0.0) + base_points(m);
-    if pts <= 0.0 || matches!(cause, "fall" | "fire_tick" | "magic" | "starve" | "drowning" | "void" | "suffocation" | "wither" | "freezing") {
+    if pts <= 0.0 || matches!(cause, "fall" | "fire_tick" | "magic" | "starve" | "drowning" | "void" | "suffocation" | "wither" | "freezing" | "stalagmite" | "sonic_boom" | "override" | "self_destruct" | "fly_into_wall") {
         return dmg;
     }
-    let r = super::ride::armor_formula(dmg, pts);
+    // BDS 1.26.70.3（12/22、ダイヤの防具 4 点のゾンビ）: 6 → 1.56・9 → 2.61 ＝ 防御 20（生まれつきの 2 を足しても 20 まで）・丈夫さ 8。
+    // メイスのブリーチも効く（6 が III で 4.26・IV で 5.16 ＝ 1 段で減る割合が 15 ポイント下がる）。式は survival.rs の armour_reduction と同じ
+    let tough = m.gear.as_ref().map(|g| g.tough).unwrap_or(0.0);
+    let pts = pts.min(20.0);
+    let cut = 0.04 * (pts * 0.2).max(pts - dmg / (2.0 + tough / 4.0)) - 0.15 * crate::game::survival::breach() as f32;
+    let r = dmg * (1.0 - cut.max(0.0));
     if super::dbg() {
         eprintln!("モブ: 防具 {} {} 点 {cause} {dmg} → {r}（体力 {}）", m.def().id, pts, m.health);
     }
@@ -458,6 +481,9 @@ pub fn save(m: &Mob, c: &mut crate::proto::nbt::Compound, t: &Tables, blocks: &c
         c.insert("Mainhand", super::armor_stand::item_list(std::slice::from_ref(&m.equipment), t, blocks));
     }
     let g = m.gear.as_ref();
+    if let Some(g) = g.filter(|g| g.off.is_some()) {
+        c.insert("Offhand", super::armor_stand::item_list(std::slice::from_ref(&g.off), t, blocks));
+    }
     if g.is_some_and(|g| g.can_pick) {
         c.insert("CanPickUpLoot", crate::proto::nbt::Value::Byte(1));
     }
@@ -478,6 +504,9 @@ pub fn load(m: &mut Mob, c: &crate::proto::nbt::Compound, t: &Tables) {
     }
     if let Some(h) = super::armor_stand::read_list(c, "Mainhand", t).into_iter().next().flatten() {
         m.equipment = Some(h);
+    }
+    if let Some(h) = super::armor_stand::read_list(c, "Offhand", t).into_iter().next().flatten() {
+        m.gear_mut().off = Some(h);
     }
     if c.int("CanPickUpLoot") == Some(1) {
         m.gear_mut().can_pick = true;

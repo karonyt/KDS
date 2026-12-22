@@ -9,7 +9,7 @@
 - spawn_rules/*.json: 湧く条件（地上/地下・明るさ・難しさ・重み・群れ・足元のブロック・バイオームのタグ・密度の上限）。
 サーバーは起動時にこれだけを読む（生の JSON は持ち続けない）。
 """
-import json, os, re, sys
+import json, os, re, struct, sys
 
 d = sys.argv[1]
 bp = os.path.join(d, "bp")
@@ -537,46 +537,82 @@ for f in sorted(os.listdir(os.path.join(bp, "spawn_rules"))):
             "density": [dl.get("surface", -1), dl.get("underground", -1)],
             "y": [c["minecraft:height_filter"].get("min", -64), c["minecraft:height_filter"].get("max", 320)] if "minecraft:height_filter" in c else None,
         })
-    rules[ident] = {"population": s["description"].get("population_control", ""), "conditions": conds}
+    # raw: 元の JSON そのまま（地上で自然に湧くモブは spawn.rs がこちらを読む。上の tags の平たい形では biome_filter の木を表しきれない）
+    rules[ident] = {"population": s["description"].get("population_control", ""), "conditions": conds, "raw": s}
 
 # 取引の表（村人の職業ごと。trading/economy_trades/*.json そのまま）
-def tr(w, wq, g, gq, xp, uses):
-    return {"wants": [{"item": w, "quantity": wq, "price_multiplier": 0.05}], "gives": [{"item": g, "quantity": gq}], "trader_exp": xp, "max_uses": uses, "reward_exp": True}
+# butcher・cleric・stone_mason の表は MCB という二進の形（BDS 1.26.70.3）。12/22 に中身を JSON の形へ読み直した
+# （前は Minecraft Wiki から手で書いた表で、組（num_to_select）と choice が無く、肉屋の新米が 4 つの取引を全部持つ・
+# 石工のテラコッタが白だけ、などの違いがあった）。
+def mcb_trades(b):
+    """取引の表の MCB: 段の数・段ごとに [組の数・組ごとに (選ぶ数 i32・取引の数・取引…)・要る経験 i32]。
+    取引 = 材料の数・材料ごとに choice の数と品・売る物も同じ・村人の経験 i32・最大の回数 i32・経験値を出すか u8・1 i32。
+    品 = 最小 i32・最大 i32・名前・functions の数・2・0・0・price_multiplier f32"""
+    p = b.index(b"tiers") + 5
+
+    def i32():
+        nonlocal p
+        p += 4
+        return struct.unpack_from("<i", b, p - 4)[0]
+
+    def u8():
+        nonlocal p
+        p += 1
+        return b[p - 1]
+
+    def item():
+        nonlocal p
+        lo, hi, n = i32(), i32(), u8()
+        name = b[p:p + n].decode()
+        p += n
+        assert (u8(), u8(), i32(), i32()) == (0, 2, 0, 0), name
+        p += 4
+        o = {"item": RENAME.get(name.replace("muttonraw", "muttonRaw"), name), "quantity": lo if lo == hi else {"min": lo, "max": hi}}
+        m = round(struct.unpack_from("<f", b, p - 4)[0], 4)
+        if m:
+            o["price_multiplier"] = m
+        return o
+
+    def items():
+        r = []
+        for _ in range(u8()):
+            c = [item() for _ in range(u8())]
+            if len(c) == 1:
+                r.append(c[0])
+            else:
+                m = c[0].get("price_multiplier")
+                r.append({"choice": c, **({"price_multiplier": m} if m else {})})
+        return r
+
+    out = []
+    for _ in range(u8()):
+        groups = []
+        for _ in range(u8()):
+            sel = i32()
+            ts = []
+            for _ in range(u8()):
+                w, g = items(), items()
+                xp, uses = i32(), i32()
+                ts.append({"wants": w, "gives": g, "trader_exp": xp, "max_uses": uses, "reward_exp": bool(u8())})
+                assert i32() == 1
+            groups.append({"num_to_select": len(ts) if sel < 0 else sel, "trades": ts})
+        out.append({"groups": groups, "total_exp_required": i32()})
+    assert p == len(b), (p, len(b))
+    return {"tiers": out}
 
 
-def tiers(*ts):
-    return {"tiers": [{"total_exp_required": need, "groups": [{"num_to_select": len(g), "trades": g}]} for need, g in zip((0, 10, 70, 150, 250), ts)]}
+def load_trades(path):
+    try:
+        b = open(path, "rb").read()
+    except FileNotFoundError:
+        return None
+    return mcb_trades(b) if b[:4] == b"\x7fMCB" else load(path)
 
 
-E = "minecraft:emerald"
-# BDS の butcher・cleric・stone_mason の表は MCB という二進の形で読めないので、バニラの値（Minecraft Wiki の Bedrock の表）で代える
-FALLBACK_TRADES = {
-    "trading/economy_trades/butcher_trades.json": tiers(
-        [tr("minecraft:chicken", 14, E, 1, 2, 16), tr("minecraft:porkchop", 7, E, 1, 2, 16), tr("minecraft:rabbit", 4, E, 1, 2, 16), tr(E, 1, "minecraft:rabbit_stew", 1, 1, 12)],
-        [tr("minecraft:coal", 15, E, 1, 10, 16), tr(E, 1, "minecraft:cooked_porkchop", 5, 5, 16), tr(E, 1, "minecraft:cooked_chicken", 8, 5, 16)],
-        [tr("minecraft:mutton", 7, E, 1, 20, 16), tr("minecraft:beef", 10, E, 1, 20, 16)],
-        [tr("minecraft:dried_kelp_block", 10, E, 1, 30, 12)],
-        [tr("minecraft:sweet_berries", 10, E, 1, 30, 12)],
-    ),
-    "trading/economy_trades/cleric_trades.json": tiers(
-        [tr("minecraft:rotten_flesh", 32, E, 1, 2, 16), tr(E, 1, "minecraft:redstone", 2, 1, 12)],
-        [tr("minecraft:gold_ingot", 3, E, 1, 10, 12), tr(E, 1, "minecraft:lapis_lazuli", 1, 5, 12)],
-        [tr("minecraft:rabbit_foot", 2, E, 1, 20, 12), tr(E, 4, "minecraft:glowstone", 1, 10, 12)],
-        [tr("minecraft:turtle_scute", 4, E, 1, 30, 12), tr("minecraft:glass_bottle", 9, E, 1, 30, 12), tr(E, 5, "minecraft:ender_pearl", 1, 15, 12)],
-        [tr("minecraft:nether_wart", 22, E, 1, 30, 12), tr(E, 3, "minecraft:experience_bottle", 1, 30, 12)],
-    ),
-    "trading/economy_trades/stone_mason_trades.json": tiers(
-        [tr("minecraft:clay_ball", 10, E, 1, 2, 16), tr(E, 1, "minecraft:brick", 10, 1, 16)],
-        [tr("minecraft:stone", 20, E, 1, 10, 16), tr(E, 1, "minecraft:chiseled_stone_bricks", 4, 5, 16)],
-        [tr("minecraft:granite", 16, E, 1, 20, 16), tr("minecraft:andesite", 16, E, 1, 20, 16), tr("minecraft:diorite", 16, E, 1, 20, 16), tr(E, 1, "minecraft:polished_andesite", 4, 10, 16), tr(E, 1, "minecraft:dripstone_block", 4, 10, 16)],
-        [tr("minecraft:quartz", 12, E, 1, 30, 12), tr(E, 1, "minecraft:white_terracotta", 1, 15, 12), tr(E, 1, "minecraft:white_glazed_terracotta", 1, 15, 12)],
-        [tr(E, 1, "minecraft:quartz_pillar", 1, 30, 12), tr(E, 1, "minecraft:quartz_block", 1, 30, 12)],
-    ),
-}
 trades = {}
 for m in mobs.values():
     for t in m.get("trades", []):
-        j = load(os.path.join(bp, t["table"])) or FALLBACK_TRADES.get(t["table"])
+        j = load_trades(os.path.join(bp, t["table"]))
         if j:
             trades[t["table"]] = j
         else:

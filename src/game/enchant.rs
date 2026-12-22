@@ -77,6 +77,8 @@ macro_rules! def {
 
 use cat::*;
 
+/// 珍しさ（串刺し 5・忠誠 10・防具貫通 2）と「費用の上の限りを見ない」のは、BDS 1.26.70.3 の enchant_with_levels を
+/// 9 種 × 4 レベルで 1215 個ずつ出した分布に合わせた（12/22 par-craft KaroCrF。Java の値と上の限りでは防具・本・トライデント・メイスが合わない）。
 /// 統合版の番号の順（commands.rs の ENCHANTS と同じ）
 pub static DEFS: &[Def] = &[
     def!(0, "protection", 4, 10, ARMOUR, false, false, 1, |l| (1 + (l - 1) * 11, 12 + (l - 1) * 11)),
@@ -108,9 +110,9 @@ pub static DEFS: &[Def] = &[
     def!(26, "mending", 1, 2, DURABLE, true, false, 5, |l| (25 * l, 25 * l + 50)),
     def!(27, "binding", 1, 1, ARMOUR | WEARABLE, true, true, 0, |_| (25, 50)),
     def!(28, "vanishing", 1, 1, DURABLE | ARMOUR | WEARABLE | COMPASS, true, true, 0, |_| (25, 50)),
-    def!(29, "impaling", 5, 2, TRIDENT, false, false, 0, |l| (1 + (l - 1) * 8, 21 + (l - 1) * 8)),
+    def!(29, "impaling", 5, 5, TRIDENT, false, false, 0, |l| (1 + (l - 1) * 8, 21 + (l - 1) * 8)),
     def!(30, "riptide", 3, 2, TRIDENT, false, false, 6, |l| (10 + l * 7, 50)),
-    def!(31, "loyalty", 3, 5, TRIDENT, false, false, 6, |l| (5 + l * 7, 50)),
+    def!(31, "loyalty", 3, 10, TRIDENT, false, false, 6, |l| (5 + l * 7, 50)),
     def!(32, "channeling", 1, 1, TRIDENT, false, false, 0, |_| (25, 50)),
     def!(33, "multishot", 1, 2, CROSSBOW, false, false, 7, |_| (20, 50)),
     def!(34, "piercing", 4, 10, CROSSBOW, false, false, 7, |l| (1 + (l - 1) * 10, 50)),
@@ -119,7 +121,7 @@ pub static DEFS: &[Def] = &[
     def!(37, "swift_sneak", 3, 1, LEGS, true, false, 0, |l| (25 * l, 25 * l + 50)),
     def!(38, "wind_burst", 3, 2, MACE, true, false, 0, |l| (15 + (l - 1) * 9, 65 + (l - 1) * 9)),
     def!(39, "density", 5, 5, MACE, false, false, 3, |l| (5 + (l - 1) * 8, 25 + (l - 1) * 8)),
-    def!(40, "breach", 4, 5, MACE, false, false, 3, |l| (15 + (l - 1) * 9, 65 + (l - 1) * 9)),
+    def!(40, "breach", 4, 2, MACE, false, false, 3, |l| (15 + (l - 1) * 9, 65 + (l - 1) * 9)),
     // 突進（槍。1.26.x。番号は BDS 1.26.70.3 の EnchantmentTypes の並びから。費用は Java の値）
     def!(41, "lunge", 3, 5, SPEAR, false, false, 0, |l| (5 + (l - 1) * 8, 25 + (l - 1) * 8)),
 ];
@@ -209,8 +211,9 @@ pub fn enchant_value(t: &Tables, id: i16) -> i32 {
     if c & (BOW | CROSSBOW | TRIDENT | ROD) != 0 {
         return 1;
     }
+    // 1.26.70.3 のドロップの分布から（レベル 1・8・17・30 で 1215 個ずつ。8〜11 で合い、Java の 15 では合わない）
     if c & MACE != 0 {
-        return 15;
+        return 10;
     }
     if c & ARMOUR != 0 {
         return match n.split('_').next().unwrap_or("") {
@@ -338,8 +341,9 @@ pub fn table_options(t: &Tables, item: &Stack, seed: u32, bookshelves: i32) -> O
                 continue;
             }
             for l in (1..=d.max).rev() {
-                let (lo, hi) = d.cost(l);
-                if cost >= lo && cost <= hi {
+                // 上の限りは見ない（cost の 2 つ目は Java の値。BDS は最小だけで一番高いレベルを選ぶ）
+                let lo = d.cost(l).0;
+                if cost >= lo {
                     avail.push((d.id, l));
                     break;
                 }
@@ -397,18 +401,23 @@ fn select(r: &mut Rng, mut avail: Vec<(i32, i32)>, mut cost: i32) -> Vec<(i32, i
 /// 決まったレベルで付ける（ドロップ表の enchant_with_levels: 釣りの宝の弓・釣り竿・本）。
 /// 選び方はテーブルと同じ（Java の EnchantmentHelper.selectEnchantment）。treasure なら宝（修繕・呪いなど）も出る。本はエンチャントの本になる。
 pub fn enchant_with_levels(t: &Tables, item: &Stack, levels: i32, treasure: bool, r: &mut Rng) -> Stack {
-    let value = enchant_value(t, item.id).max(1);
+    // エンチャントのしやすさが 0 の物（エリトラなど）には付かない（BDS で確かめた）
+    let value = enchant_value(t, item.id);
+    if value <= 0 {
+        return item.clone();
+    }
     let book = t.name(item.id) == "minecraft:book";
     let cat = category(t, item.id);
     let cost = bedrock_cost(r, levels.max(1), value);
     let mut avail: Vec<(i32, i32)> = vec![];
     for d in DEFS {
-        if (d.treasure && !treasure) || (!book && d.items & cat == 0) {
+        // ソウルスピード・スニーク速度上昇・ウィンドバーストは宝でも出ない（BDS の本 1215 冊に 0。専用の表の specific_enchants だけ）
+        if (d.treasure && !treasure) || matches!(d.id, 36 | 37 | 38) || (!book && d.items & cat == 0) {
             continue;
         }
         for l in (1..=d.max).rev() {
-            let (lo, hi) = d.cost(l);
-            if cost >= lo && cost <= hi {
+            let lo = d.cost(l).0;
+            if cost >= lo {
                 avail.push((d.id, l));
                 break;
             }
@@ -438,6 +447,11 @@ pub fn apply_table(t: &Tables, item: &Stack, ench: &[(i32, i32)]) -> Stack {
 
 // ---- 金床（dragonfly の session/handler_anvil.go） ----
 
+/// 修理の計算に使う最大耐久（BDS 1.26.70.3: 弓 2 つ 345+307 → 222。前は 385 で計算して 221）
+pub fn max_durability(t: &Tables, id: i16) -> i32 {
+    super::bds_items::max_durability(t.name(id)).unwrap_or_else(|| t.info(id).map(|i| i.durability).unwrap_or(-1))
+}
+
 /// 直す材料（道具の素材）
 pub fn repair_material(t: &Tables, item: i16, material: i16) -> bool {
     // 行動パックの repairable（自分自身は合わせる方で扱う）
@@ -450,6 +464,7 @@ pub fn repair_material(t: &Tables, item: i16, material: i16) -> bool {
         _ if n == "elytra" => &["phantom_membrane"],
         _ if n == "turtle_helmet" => &["turtle_scute", "scute"],
         _ if n == "shield" => &["oak_planks", "spruce_planks", "birch_planks", "jungle_planks", "acacia_planks", "dark_oak_planks", "mangrove_planks", "cherry_planks", "bamboo_planks", "crimson_planks", "warped_planks", "pale_oak_planks", "planks"],
+        _ if n == "wolf_armor" => &["armadillo_scute"], // BDS 1.26.70.3: 1 個で 1/4（57 → 41）
         _ if n == "mace" => &["breeze_rod"],
         "wooden" => &["oak_planks", "spruce_planks", "birch_planks", "jungle_planks", "acacia_planks", "dark_oak_planks", "mangrove_planks", "cherry_planks", "bamboo_planks", "crimson_planks", "warped_planks", "pale_oak_planks", "planks"],
         "stone" => &["cobblestone", "cobbled_deepslate", "blackstone"],
@@ -461,13 +476,14 @@ pub fn repair_material(t: &Tables, item: i16, material: i16) -> bool {
         "copper" => &["copper_ingot"],
         _ => &[],
     };
-    want.contains(&m)
+    // 板で直す物は、どの木の板でも（ポプラが抜けていた）
+    want.contains(&m) || (want.first() == Some(&"oak_planks") && m.ends_with("_planks"))
 }
 
 /// 金床の結果: (できた物, 経験値のレベル, 材料を使う数（0 = 全部）)。Err は作れない。
 pub fn anvil(t: &Tables, input: &Stack, material: Option<&Stack>, rename: Option<&str>, creative: bool) -> Result<(Stack, i32, u8), String> {
     let mut result = input.clone();
-    let durability = t.info(input.id).map(|i| i.durability).unwrap_or(-1);
+    let durability = max_durability(t, input.id);
     let mut anvil_cost = repair_cost(input);
     if let Some(m) = material {
         anvil_cost += repair_cost(m);
@@ -501,7 +517,13 @@ pub fn anvil(t: &Tables, input: &Stack, material: Option<&Stack>, rename: Option
                     action += 2;
                 }
             }
-            let in_book = t.name(input.id) == "minecraft:enchanted_book";
+            // ただの本 + エンチャントの本 = エンチャントの本（BDS 1.26.70.3: 本 + 鋭さ 1 の本 → 費用 1）
+            if book && t.name(input.id) == "minecraft:book" {
+                if let Some(b) = t.by_name("minecraft:enchanted_book") {
+                    result.id = b.id;
+                }
+            }
+            let in_book = matches!(t.name(input.id), "minecraft:enchanted_book" | "minecraft:book");
             let cat = category(t, input.id);
             let mut ench = list(&result);
             let (mut ok_any, mut bad_any) = (false, false);
@@ -509,9 +531,10 @@ pub fn anvil(t: &Tables, input: &Stack, material: Option<&Stack>, rename: Option
                 let Some(d) = def(id) else { continue };
                 let mut compat = in_book || d.items & cat != 0;
                 for (other, _) in list(input) {
+                    // 両立しない分は費用にも入れない。それしか無ければ何もできない（BDS 1.26.70.3: 聖なる力 3 の剣 + 鋭さ 3 の本は作れず、
+                    // 鋭さ 3・ドロップ増加 1 の本なら費用 2 でドロップ増加だけ付く。前は 1 レベルで本だけ消えた）
                     if other != id && !compatible(id, other) {
                         compat = false;
-                        action += 1;
                     }
                 }
                 if !compat {
@@ -539,7 +562,7 @@ pub fn anvil(t: &Tables, input: &Stack, material: Option<&Stack>, rename: Option
                     action = 40;
                 }
             }
-            if !durable && bad_any && !ok_any {
+            if (book || !durable) && bad_any && !ok_any {
                 return Err("付けられるエンチャントが無い".into());
             }
             set_list(&mut result, &ench);
@@ -583,6 +606,10 @@ pub fn grindstone(t: &Tables, a: Option<&Stack>, b: Option<&Stack>, rng: &mut Rn
         (Some(x), None) | (None, Some(x)) => (x, None),
         (None, None) => return Err("何も入っていない".into()),
     };
+    // 1 つだけなら、エンチャントか前の費用のある物だけ（minecraft.wiki「Grindstone」: 統合版は、ただの物は受け付けない）
+    if second.is_none() && list(first).is_empty() && repair_cost(first) == 0 {
+        return Err("外すエンチャントが無い".into());
+    }
     if first.count > 1 || second.is_some_and(|s| s.count > 1) {
         return Err("1 個ずつ".into());
     }
@@ -592,7 +619,7 @@ pub fn grindstone(t: &Tables, a: Option<&Stack>, b: Option<&Stack>, rng: &mut Rn
         if s.id != first.id || s.meta != first.meta {
             return Err("違う物".into());
         }
-        let durability = t.info(first.id).map(|i| i.durability).unwrap_or(-1);
+        let durability = max_durability(t, first.id);
         if durability <= 0 {
             return Err("耐久の無い物".into());
         }

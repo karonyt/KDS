@@ -24,6 +24,7 @@ pub mod cmd_lang;
 pub mod structure_block;
 pub mod cmd_parse;
 pub mod cmd_score;
+pub mod cmd_syntax;
 pub mod combat;
 pub mod dim;
 pub mod dimension;

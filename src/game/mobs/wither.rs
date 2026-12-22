@@ -333,7 +333,7 @@ fn break_box(shared: &Shared, sessions: &HashMap<ConnId, Session>, ents: &mut En
         let c = [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5];
         out.broadcast(sessions, &pk::level_event(2001, c, *h as i32), None);
         if drops_on {
-            for st in shared.tables.drops_explosion(*h, rng) {
+            for st in shared.tables.drops_explosion(*h, shared.blocks.by_hash(*h).map(|x| x.name.as_str()).unwrap_or(""), None, rng) {
                 ents.spawn_item(shared, sessions, out, st, c, [0.0, 0.1, 0.0], 10);
             }
         }

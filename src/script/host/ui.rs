@@ -65,13 +65,14 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     // runCommand: [成功の数, 最初の失敗のキー, その引数]
     o.set(
         "run_cmd",
-        Function::new(ctx.clone(), |id: String, dim: f64, line: String| -> String {
+        Function::new(ctx.clone(), |c: Ctx<'js>, id: String, dim: f64, line: String| -> String {
             with_w(|w| {
                 let Some(cctx) = cmd_ctx(w, &id, dim) else { return r#"[0,"invalid",[]]"#.to_string() };
                 let mut o = commands::Out::default();
                 // karo の commandRun の送り主（Entity.runCommand・Dimension.runCommand。src/script/kevents_text.rs）
                 crate::script::kevents_text::mark("Script");
-                commands::run_line(w, &cctx, &line, &mut o);
+                // /damage・/effect・/gamemode・/kill の before も呼び出しの中で出す（BDS 1.26.70.3。events::nested）
+                crate::script::events::nested(&c, || commands::run_line(w, &cctx, &line, &mut o));
                 let err = o.msgs.iter().find(|m| !m.1);
                 if std::env::var_os("KARO_DEBUG").is_some() || (o.success == 0 && std::env::var_os("KARO_SCRIPT_CMDLOG").is_some()) {
                     eprintln!("script: runCommand /{line} → {} {:?}", o.success, o.msgs.iter().map(|m| &m.0).collect::<Vec<_>>());

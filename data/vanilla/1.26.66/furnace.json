@@ -1347,6 +1347,50 @@
 ]
 },
 {
+"id": "minecraft:furnace_log",
+"in": "minecraft:poplar_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_poplar_log",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:poplar_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
+"id": "minecraft:furnace_log",
+"in": "minecraft:stripped_poplar_wood",
+"in_meta": -1,
+"out": "minecraft:charcoal",
+"out_meta": 0,
+"count": 1,
+"tags": [
+"furnace"
+]
+},
+{
 "id": "minecraft:furnace_log_mangrove",
 "in": "minecraft:mangrove_log",
 "in_meta": -1,

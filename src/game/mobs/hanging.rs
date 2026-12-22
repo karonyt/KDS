@@ -624,9 +624,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashM
                 let area = area_of(x.pos, *dir, mo.w, mo.h);
                 fits(m, shared, dim, &area, *dir, Some(rid))
             }
-            Hang::Knot { .. } => {
+            Hang::Knot { key } => {
                 let p = [x.pos[0].floor() as i32, x.pos[1].floor() as i32, x.pos[2].floor() as i32];
-                is_fence(shared, p) && (x.age < 200 || m.list.values().any(|o| o.knot == Some(rid)) || m.list.values().any(|o| o.knot_wait.is_some()))
+                is_fence(shared, p) && (x.age < 200 || m.list.values().any(|o| o.knot == Some(rid) || o.knot_wait == Some(*key)) || !m.around_loaded(dim, x.chunk()))
             }
             Hang::Cushion { .. } => cushion_supported(shared, x.pos) && !(x.age > 2 && cushion_smothered(shared, x.pos)),
         };
@@ -650,20 +650,23 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashM
         let waiting: Vec<(u64, i64)> = m.list.values().filter_map(|x| x.knot_wait.map(|k| (x.rid, k))).collect();
         for (rid, key) in waiting {
             let found = m.knot_keys.get(&key).copied().filter(|k| m.list.get(k).is_some_and(|o| o.dead.is_none()));
+            let around = m.around_loaded(m.list[&rid].dim, m.list[&rid].chunk());
             let x = m.list.get_mut(&rid).unwrap();
             if let Some(k) = found {
                 x.knot = Some(k);
                 x.knot_wait = None;
                 x.meta_dirty = true;
-            } else if x.age > 400 {
-                // 結び目が来ない: リードを落とす
+            } else if x.age > 400 && around {
+                // まわりを全部読んでも結び目が来ない: リードを落とす
                 x.knot_wait = None;
                 let c = x.center();
                 super::life::drop_lead(ents, shared, sessions, out, c);
             }
         }
     }
-    // 結び目へ引く（4 より離れたら歩く、10 で切れる）
+    // 結び目へ引く（4 より離れたら歩く。切れる長さは人が持つときと同じ: life::break_distance）。
+    // ハッピーガストは 8 まで好きに漂い、上へも引く（BDS 1.26.70.3 12/22: エンドで 200 秒、4 体とも結び目から 7.8〜8.1 まで・切れない。
+    // 前は 4 より離れると横だけ引き、真上へは止まらずに 10 で切れていた。資源3「リードが勝手に切れる」）
     if now % 5 == 0 {
         let tied: Vec<(u64, u64)> = m.list.values().filter_map(|x| x.knot.map(|k| (x.rid, k))).collect();
         for (rid, k) in tied {
@@ -677,17 +680,23 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashM
                 continue;
             };
             let d2: f32 = (0..3).map(|i| (kp[i] - x.pos[i]).powi(2)).sum();
-            if d2 > 10.0 * 10.0 {
+            let flies = x.def().flies;
+            let slack = if x.def().id == "minecraft:happy_ghast" { 8.0f32 } else { 4.0 };
+            if super::life::knot_span(x, kp) > super::life::break_distance(x) {
                 let c = x.center();
                 if super::life::unleash(x, out) {
                     super::life::drop_lead(ents, shared, sessions, out, c);
                 }
-            } else if d2 > 4.0 * 4.0 {
-                let (dx, dz) = (kp[0] - x.pos[0], kp[2] - x.pos[2]);
-                let l = (dx * dx + dz * dz).sqrt().max(0.01);
+            } else if d2 > slack * slack && x.rider.is_none() {
+                let (dx, dy, dz) = (kp[0] - x.pos[0], if flies { kp[1] - x.pos[1] } else { 0.0 }, kp[2] - x.pos[2]);
+                let l = (dx * dx + dy * dy + dz * dz).sqrt().max(0.01);
                 x.vel[0] = dx / l * 0.25;
                 x.vel[2] = dz / l * 0.25;
-                x.ai.goal = Some(([kp[0], x.pos[1], kp[2]], 1.2));
+                if flies {
+                    x.vel[1] = dy / l * 0.25;
+                }
+                // 飛ぶものは引き戻すだけ（行き先にすると結び目まで飛んでいく）
+                x.ai.goal = (!flies).then_some(([kp[0], x.pos[1], kp[2]], 1.2));
             }
         }
     }
@@ -735,6 +744,16 @@ fn floats(c: &Compound, k: &str) -> Option<Vec<f32>> {
     match c.get(k) {
         Some(Value::List(_, l)) => Some(l.iter().filter_map(|v| if let Value::Float(f) = v { Some(*f) } else { None }).collect()),
         _ => None,
+    }
+}
+
+/// 構造物で回したとき: 絵の向きの欄を yaw に合わせる
+pub fn turn(c: &mut Compound, yaw: f32) {
+    if c.str("identifier") == Some("minecraft:painting") {
+        if let Some(d) = (0..4u8).find(|&d| (bds_rot(d) - yaw).rem_euclid(360.0) < 1.0 || (bds_rot(d) - yaw).rem_euclid(360.0) > 359.0) {
+            c.insert("Direction", Value::Byte(d as i8));
+            c.insert("Dir", Value::Byte(bds_dir(d) as i8));
+        }
     }
 }
 

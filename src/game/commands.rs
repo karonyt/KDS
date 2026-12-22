@@ -89,7 +89,7 @@ pub struct Ctx {
     pub pos: [f64; 3],
     /// [yaw, pitch]
     pub rot: [f32; 2],
-    /// anchored eyes
+    /// anchored eyes（目の高さは pos に足してある。cmd_execute.rs）
     pub eyes: bool,
     /// 権限の段（0 any 〜 4 owner）
     pub level: u8,
@@ -143,8 +143,9 @@ impl W<'_> {
     pub fn feet(&self, e: Ent) -> Option<[f64; 3]> {
         match e {
             Ent::Player(id) => self.sessions.get(&id).filter(|s| s.state == State::InGame).map(|s| [s.position[0] as f64, s.position[1] as f64 - 1.62, s.position[2] as f64]),
-            Ent::Item(r) => self.ents.items.get(&r).map(|i| [i.pos[0] as f64, i.pos[1] as f64, i.pos[2] as f64]),
-            Ent::Mob(r) => self.ents.mobs.list.get(&r).map(|m| [m.pos[0] as f64, m.pos[1] as f64, m.pos[2] as f64]),
+            // 物・ボート・トロッコは、中の位置が箱の底より上（通信の位置）。BDS の location・コマンドの位置は箱の底（12/22）
+            Ent::Item(r) => self.ents.items.get(&r).map(|i| [i.pos[0] as f64, (i.pos[1] - super::entities::ITEM_HALF) as f64, i.pos[2] as f64]),
+            Ent::Mob(r) => self.ents.mobs.list.get(&r).map(|m| [m.pos[0] as f64, (m.pos[1] - m.base_off()) as f64, m.pos[2] as f64]),
             Ent::Proj(r) => self.ents.mobs.proj(r).map(|p| [p.pos[0] as f64, p.pos[1] as f64, p.pos[2] as f64]),
         }
     }
@@ -160,18 +161,43 @@ impl W<'_> {
     pub fn rot(&self, e: Ent) -> [f32; 2] {
         match e {
             Ent::Player(id) => self.sessions.get(&id).map(|s| [s.yaw, s.pitch]).unwrap_or_default(),
-            Ent::Item(_) | Ent::Proj(_) => [0.0, 0.0],
+            Ent::Item(_) => [0.0, 0.0],
+            // 矢・トライデント（BDS 1.26.70.3: 北へ投げて刺さったトライデントの getRotation は x −2.4・y −179.6。前はいつも 0）
+            Ent::Proj(r) => self.ents.mobs.arrows.get(&r).map(|a| super::mobs::arrows::arrow_rot(a)).map(|[p, y]| [y, p]).unwrap_or_default(),
             Ent::Mob(r) => self.ents.mobs.list.get(&r).map(|m| [m.yaw, m.pitch]).unwrap_or_default(),
         }
     }
     pub fn name(&self, e: Ent) -> String {
         match e {
             Ent::Player(id) => self.sessions.get(&id).map(|s| s.identity.display_name.clone()).unwrap_or_default(),
-            Ent::Item(r) => self.ents.items.get(&r).map(|i| self.shared.tables.name(i.stack.id).trim_start_matches("minecraft:").to_string()).unwrap_or_else(|| "item".into()),
+            // 落ちている物は、その物の英語の名前（12/22 BDS 1.26.70.3: "Raw Porkchop"・"Minecart with Chest"）
+            Ent::Item(r) => self.ents.items.get(&r).map(|i| item_label(self, self.shared.tables.name(i.stack.id), i.stack.meta)).unwrap_or_else(|| "item".into()),
             // 名札があれば名札、無ければ翻訳キー（クライアントの言語で出る）
             Ent::Mob(r) => self.ents.mobs.list.get(&r).map(|m| m.name.clone().unwrap_or_else(|| format!("%entity.{}.name", m.def().id.trim_start_matches("minecraft:")))).unwrap_or_default(),
             Ent::Proj(r) => self.ents.mobs.proj(r).map(|p| format!("%entity.{}.name", p.ty.trim_start_matches("minecraft:"))).unwrap_or_default(),
         }
+    }
+    /// そのチャンクを読み込んでいるか（だれかが持っているチャンクと /tickingarea）。BDS のコマンドは読み込んでいない所のブロックに触れない
+    pub fn loaded(&self, dim: i32, cx: i32, cz: i32) -> bool {
+        self.shared.ws.ticking_in(dim).contains(&(cx, cz)) || self.sessions.values().any(|s| s.state == State::InGame && s.wants_chunk_in(dim, cx, cz))
+    }
+    /// 今の次元の箱のチャンクを全部読み込んでいるか
+    pub fn loaded_box(&self, min: [i32; 3], max: [i32; 3]) -> bool {
+        let d = super::dim::current();
+        // 広すぎる箱は、読み込んでいる数を超える（数えずに返す）
+        if ((max[0] >> 4) as i64 - (min[0] >> 4) as i64 + 1) * ((max[2] >> 4) as i64 - (min[2] >> 4) as i64 + 1) > 40_000 {
+            return false;
+        }
+        (min[0] >> 4..=max[0] >> 4).all(|x| (min[2] >> 4..=max[2] >> 4).all(|z| self.loaded(d, x, z)))
+    }
+    /// 体の箱の幅と高さ（セレクタの dx・dy・dz）
+    pub fn body_size(&self, e: Ent) -> (f64, f64) {
+        let (w, h) = match e {
+            Ent::Player(_) => (0.6, 1.8),
+            Ent::Item(_) | Ent::Proj(_) => (0.25, 0.25),
+            Ent::Mob(r) => self.ents.mobs.list.get(&r).map(|m| super::mobs::body_box(m)).unwrap_or((0.6, 1.8)),
+        };
+        (w as f64, h as f64)
     }
     pub fn type_id(&self, e: Ent) -> &'static str {
         match e {
@@ -240,13 +266,16 @@ impl W<'_> {
                         i.viewers.clear();
                         i.dim = d;
                     }
-                    i.pos = [feet[0] as f32, feet[1] as f32, feet[2] as f32];
+                    i.pos = [feet[0] as f32, feet[1] as f32 + super::entities::ITEM_HALF, feet[2] as f32];
                     i.on_ground = false;
                     let p = pc::move_actor_absolute(r, i.pos, 2);
                     i.send_viewers(self.out, &p);
                 }
             }
-            Ent::Mob(r) => super::mobs::teleport(self.ents, r, [feet[0] as f32, feet[1] as f32, feet[2] as f32], rot, self.out),
+            Ent::Mob(r) => {
+                let up = self.ents.mobs.list.get(&r).map_or(0.0, |m| m.base_off());
+                super::mobs::teleport(self.ents, r, [feet[0] as f32, feet[1] as f32 + up, feet[2] as f32], rot, self.out)
+            }
             Ent::Proj(r) => {
                 self.ents.mobs.proj_move(r, [feet[0] as f32, feet[1] as f32, feet[2] as f32]);
             }
@@ -287,7 +316,7 @@ pub fn resolve(ctx: &Ctx, c: &[Coord; 3], center: bool) -> [f64; 3] {
         let fw = [f2 * f4, f5, f3 * f4];
         let up = [f2 * f6, f7, f3 * f6];
         let left = [-(fw[1] * up[2] - fw[2] * up[1]), -(fw[2] * up[0] - fw[0] * up[2]), -(fw[0] * up[1] - fw[1] * up[0])];
-        let o = [ctx.pos[0], ctx.pos[1] + if ctx.eyes { 1.62 } else { 0.0 }, ctx.pos[2]];
+        let o = [ctx.pos[0], ctx.pos[1], ctx.pos[2]];
         return [0, 1, 2].map(|i| o[i] + fw[i] * c[2].v + up[i] * c[1].v + left[i] * c[0].v);
     }
     [0, 1, 2].map(|i| match c[i].kind {
@@ -310,6 +339,20 @@ pub fn syntax(a: &Args, o: &mut Out) {
     o.err("commands.generic.syntax", a.syntax_params());
 }
 
+/// セレクタの読みの誤り [前, 語, 後] を、行全体の [前 10 文字, 語, 後 10 文字] に直す（直前に読んだ語がそのセレクタ）
+pub fn selector_params(a: &Args, key: &str, p: Vec<String>) -> Vec<String> {
+    if key != "commands.generic.syntax" || p.len() != 3 {
+        return p;
+    }
+    let Some(t) = a.toks.get(a.i.wrapping_sub(1)) else { return p };
+    let at = t.start + p[0].len();
+    let end = at + p[1].len();
+    if a.line.get(at..end) != Some(p[1].as_str()) {
+        return p;
+    }
+    vec![super::cmd_parse::syntax_before(&a.line[..at]), p[1].clone(), super::cmd_parse::syntax_after(&a.line[end..])]
+}
+
 /// 対象を読む（無ければ default）。合うものが無ければ「合う対象がいない」を返して None。
 pub fn targets(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out, default_self: bool) -> Option<Vec<Ent>> {
     let t = match a.peek() {
@@ -317,17 +360,8 @@ pub fn targets(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out, default_self: bo
             let tok = a.next().unwrap();
             match selector::parse(&tok) {
                 Ok(t) => t,
-                Err((k, mut p)) => {
-                    // セレクタの中の [前, 語, 後] を行全体の位置に直す（BDS の「at "…>>語<<…"」の文のため）
-                    if k == "commands.generic.syntax" && p.len() == 3 && !p[1].is_empty() {
-                        if let Some(t) = a.toks.get(a.i.wrapping_sub(1)) {
-                            let at = t.start + p[0].len();
-                            let end = at + p[1].len();
-                            if end <= a.line.len() && a.line.get(at..end) == Some(p[1].as_str()) {
-                                p = vec![a.line[..at].to_string(), p[1].clone(), a.line[end..].to_string()];
-                            }
-                        }
-                    }
+                Err((k, p)) => {
+                    let p = selector_params(a, k, p);
                     o.err(k, p);
                     return None;
                 }
@@ -349,9 +383,17 @@ pub fn targets(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out, default_self: bo
 
 /// プレイヤーだけの対象。
 pub fn player_targets(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out, default_self: bool) -> Option<Vec<ConnId>> {
+    // @s（省いたときも）は、送り主が人でなければ「合う対象がいない」。ほかの書き方で人がいなければ targetNotPlayer（12/22 BDS）
+    let me = a.peek().is_none_or(|t| t.to_ascii_lowercase().starts_with("@s"));
     let v = targets(w, ctx, a, o, default_self)?;
+    if me && !matches!(v[0], Ent::Player(_)) {
+        o.err("commands.generic.noTargetMatch", vec![]);
+        return None;
+    }
+    // 人でない物が 1 つでも混じれば何もしない（12/22 BDS: tellraw @e・gamemode creative @e・tell @e・spawnpoint @e）
+    let n = v.len();
     let ps: Vec<ConnId> = v.into_iter().filter_map(|e| if let Ent::Player(i) = e { Some(i) } else { None }).collect();
-    if ps.is_empty() {
+    if ps.len() < n {
         o.err("commands.generic.targetNotPlayer", vec![]);
         return None;
     }
@@ -550,6 +592,11 @@ fn is_query_form(name: &str, line: &str) -> bool {
     }
 }
 
+thread_local! {
+    /// 次に読む行は、外側の execute と一緒に形を確かめてある（cmd_execute.rs の run）
+    pub static CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
     // その次元のワールドで動かす（src/game/dim.rs）
     let _dim = super::dim::enter(ctx.dim);
@@ -689,6 +736,15 @@ fn run_line_inner(w: &mut W, ctx: &Ctx, line: &str, o: &mut Out) {
         return o.err("commands.generic.too.many.requests", vec![]);
     }
     let name = c.name.as_str();
+    // 行の全部を先に読む（BDS と同じ。合わなければ何もしない。execute の run の後ろも、外側でまとめて見る。12/22）
+    if !CHECKED.with(|c| c.replace(false)) {
+        match tree.check(line) {
+            Err(at) => return o.err("commands.generic.syntax", super::cmd_syntax::params_at(line, at)),
+            // 32 ビットに入らない数
+            Ok(Some(n)) => return o.err("commands.generic.num.invalid", sv![n]),
+            Ok(None) => {}
+        }
+    }
     // 見るためだけの形（一覧・問い合わせ）は、sendcommandfeedback が false でも出す（運営の指示 12/13。BDS は出さない）
     if w.depth == 0 && is_query_form(name, line) {
         o.always = true;
@@ -821,7 +877,7 @@ fn speaker(w: &W, ctx: &Ctx) -> String {
 }
 
 fn me(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
-    let Some(msg) = a.rest() else { return syntax(a, o) };
+    let Some(msg) = a.rest() else { return o.err("commands.generic.invalidMessage", vec![]) };
     let msg = expand_selectors(w, ctx, msg);
     // BDS: Text type 1（chat）・発言者なし・「* 名前 本文」（12/8 BDS で確かめた）
     let p = pc::text_with_source(1, "", &format!("* {} {msg}", speaker(w, ctx)));
@@ -830,8 +886,11 @@ fn me(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
 }
 
 fn say(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
-    let Some(msg) = a.rest() else { return syntax(a, o) };
-    let msg = expand_selectors(w, ctx, msg);
+    let msg = a.rest().map(|m| expand_selectors(w, ctx, m)).unwrap_or_default();
+    // 空の文・だれにも合わないセレクタだけの文（12/22 BDS: say @e[type=cow]）
+    if msg.trim().is_empty() {
+        return o.err("commands.generic.invalidMessage", vec![]);
+    }
     // BDS: Text type 8（announcement）・発言者つき・「[名前] 本文」（12/8 BDS で確かめた）
     let who = speaker(w, ctx);
     let p = pc::text_with_source(8, &who, &format!("[{who}] {msg}"));
@@ -841,7 +900,7 @@ fn say(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
 
 fn tell(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(ts) = player_targets(w, ctx, a, o, false) else { return };
-    let Some(msg) = a.rest() else { return syntax(a, o) };
+    let Some(msg) = a.rest() else { return o.err("commands.generic.invalidMessage", vec![]) };
     let msg = expand_selectors(w, ctx, msg);
     let from = speaker(w, ctx);
     // BDS: 相手へ Text type 7（whisper・発言者つき）、打った人へは返事 message.display.outgoing。自分あても通る（12/8 BDS で確かめた）
@@ -855,8 +914,15 @@ fn tell(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
 /// rawtext の JSON を、セレクタとスコアを文字にした JSON にする（翻訳はクライアント）。
 pub fn rawtext(w: &mut W, ctx: &Ctx, json: &str, recipient: Option<Ent>) -> Result<String, (&'static str, Vec<String>)> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| ("commands.generic.json.invalid", sv![e]))?;
+    if v.as_object().is_some_and(|m| m.is_empty()) {
+        return Err(("commands.tellraw.error.noData", vec![]));
+    }
     let mut r = resolve_raw(w, ctx, &v, recipient)?;
     with_as_rawtext(&mut r);
+    // 中身が空なら null（12/22 BDS）
+    if r["rawtext"].as_array().is_some_and(|x| x.is_empty()) {
+        r["rawtext"] = serde_json::Value::Null;
+    }
     Ok(r.to_string())
 }
 
@@ -878,7 +944,10 @@ fn resolve_raw(w: &mut W, ctx: &Ctx, v: &serde_json::Value, recipient: Option<En
                 }
                 Err(_) => String::new(),
             };
-            out.push(json!({"text": names}));
+            // だれにも合わないセレクタ・点の無い score は書かない（12/22 BDS）
+            if !names.is_empty() {
+                out.push(json!({"text": names}));
+            }
         } else if let Some(sc) = obj.get("score") {
             let Some(sc) = sc.as_object() else { return Err(("commands.tellraw.error.scoreNotObject", vec![])) };
             let Some(name) = sc.get("name").and_then(|n| n.as_str()) else { return Err(("commands.tellraw.error.scoreNameNotString", vec![])) };
@@ -895,7 +964,10 @@ fn resolve_raw(w: &mut W, ctx: &Ctx, v: &serde_json::Value, recipient: Option<En
             };
             let sb = w.shared.ws.scoreboard.lock().unwrap();
             let text = keys.iter().filter_map(|k| sb.objective(obj_name).and_then(|o| o.scores.get(k))).map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
-            out.push(json!({"text": text}));
+            drop(sb);
+            if !text.is_empty() {
+                out.push(json!({"text": text}));
+            }
         } else if let Some(t) = obj.get("translate") {
             let Some(t) = t.as_str() else { return Err(("commands.tellraw.error.translateNotString", vec![])) };
             let mut e = json!({"translate": t});
@@ -993,7 +1065,8 @@ fn title(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out, raw: bool) {
         }
         return o.ok(key, sv![names]);
     }
-    let Some(text) = a.rest() else { return syntax(a, o) };
+    // 文が空なら invalidMessage（12/22 BDS。say・me・tell も）
+    let Some(text) = a.rest() else { return if raw { syntax(a, o) } else { o.err("commands.generic.invalidMessage", vec![]) } };
     for t in ts {
         let p = if raw {
             match rawtext(w, ctx, text, Some(Ent::Player(t))) {
@@ -1034,6 +1107,9 @@ fn gamemode(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(m) = a.next() else { return syntax(a, o) };
     // 知らないモードは構文の誤り（12/8 BDS で確かめた）
     let Some(mut mode) = gamemode_of(&m) else {
+        if m.parse::<i32>().is_ok() {
+            return o.err("commands.gamemode.fail.invalid", sv![m]);
+        }
         a.i -= 1;
         return syntax(a, o);
     };
@@ -1085,7 +1161,12 @@ fn teleport(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let mut victims: Vec<Ent>;
     let mut dest_pos: Option<[f64; 3]> = None;
     let mut dest_ent: Option<Ent> = None;
-    if let Some(p) = a.pos() {
+    if a.peek().is_some_and(|t| super::cmd_parse::split_coords(t).is_some()) {
+        // 数で始まれば座標（人の名前とは読まない。12/22 BDS: tp 0 100 は構文の誤り）
+        let Some(p) = a.pos() else {
+            a.i = a.toks.len();
+            return syntax(a, o);
+        };
         let Some(e) = ctx.executor else { return o.err("commands.generic.invalidcontext", vec![]) };
         victims = vec![e];
         dest_pos = Some(resolve(ctx, &p, true));
@@ -1138,6 +1219,8 @@ fn teleport(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     }
     victims.dedup();
     // 座標へ送ったとき、BDS 1.26.70.3 は返事を 1 通にまとめて名前を並べる（12/12 tp @e[type=pig] ~ ~1 ~ で確かめた。行き先は全員同じ）
+    // 相手へ送ったときも同じで、成功数は送った数 + 1（12/22 BDS: tp @e[type=armor_stand] @s → [A, B Alice]・3）
+    let mut ent_ok: Vec<String> = Vec::new();
     let mut coord_ok: Vec<String> = Vec::new();
     let mut coord_to = [0.0f64; 3];
     for v in victims {
@@ -1170,7 +1253,7 @@ fn teleport(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 if let Ent::Player(id) = v {
                     w.send_feedback(id, victim_text("commands.tp.successVictim", &[&dn]));
                 }
-                o.ok("commands.tp.success", sv![vn, dn]);
+                ent_ok.push(vn);
             }
             _ => {
                 if let Ent::Player(id) = v {
@@ -1180,6 +1263,11 @@ fn teleport(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 coord_to = to;
             }
         }
+    }
+    if let (false, Some(e)) = (ent_ok.is_empty(), dest_ent) {
+        let dn = w.name(e);
+        o.ok("commands.tp.success", sv![ent_ok.join(", "), dn]);
+        o.success += ent_ok.len() as u32;
     }
     if !coord_ok.is_empty() {
         let n = coord_ok.len() as u32;
@@ -1219,7 +1307,7 @@ fn time(w: &mut W, a: &mut Args, o: &mut Out) {
             let day = now.div_euclid(24000) * 24000;
             if let Some(n) = a.int() {
                 if n < 0 {
-                    return o.err("commands.generic.num.tooSmall", sv![n, 0]);
+                    return o.err("commands.time.clock.num.tooSmall", sv![0]);
                 }
                 set_time(w, n as i64);
                 return o.ok("commands.time.clock.set", sv!["minecraft:overworld", n]);
@@ -1233,8 +1321,8 @@ fn time(w: &mut W, a: &mut Args, o: &mut Out) {
             let t = match a.next().as_deref() {
                 Some("previous") => day + v - if v > cur { 24000 } else { 0 },
                 Some("stay") => day + v,
-                // 既定は次に来るその時刻
-                _ => day + v + if v <= cur { 24000 } else { 0 },
+                // 既定は次に来るその時刻。今がちょうどその時刻なら動かない（12/22 BDS: 47000 で time set sunrise → 47000）
+                _ => day + v + if v < cur { 24000 } else { 0 },
             };
             set_time(w, t);
             o.ok("commands.time.clock.set", sv!["minecraft:overworld", t]);
@@ -1260,7 +1348,7 @@ fn daylock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let lock = a.boolean().unwrap_or(true);
     set_rule(w, "dodaylightcycle", RuleValue::Bool(!lock));
     if lock {
-        set_time(w, w.world_time().div_euclid(24000) * 24000 + 5000);
+        set_time(w, w.world_time().div_euclid(24000) * 24000 + 6000); // 12/22 BDS 1.26.70.3: 6000（wiki は 5000）
     }
     // BDS は返事を出さず、打った人へ知らせ（Text type 10）だけ送る（12/8 BDS で確かめた）
     let key = if lock { "commands.always.day.locked" } else { "commands.always.day.unlocked" };
@@ -1276,6 +1364,10 @@ fn daylock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
 fn difficulty(w: &mut W, a: &mut Args, o: &mut Out) {
     let Some(s) = a.next() else { return syntax(a, o) };
     let Some(d) = crate::config::difficulty_from(&s) else {
+        // 範囲の外の数は parameter.invalid（12/22 BDS）
+        if s.parse::<i32>().is_ok() {
+            return o.err("commands.generic.parameter.invalid", sv![s]);
+        }
         a.i -= 1;
         return syntax(a, o);
     };
@@ -1348,7 +1440,9 @@ fn kick(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(tok) = a.peek().map(|s| s.to_string()) else { return syntax(a, o) };
     // BDS は noTargetMatch のあとに kick.not.found（12/8 BDS で確かめた）
     let Some(ts) = player_targets(w, ctx, a, o, false) else {
-        return o.err("commands.kick.not.found", sv![tok]);
+        // セレクタの name= があれば、その名前だけを書く（12/22 BDS: kick @a[name=x] → x）
+        let who = tok.split_once("name=").map(|(_, r)| r.split([',', ']']).next().unwrap_or("").trim_matches('"').to_string()).filter(|_| tok.starts_with('@')).unwrap_or(tok);
+        return o.err("commands.kick.not.found", sv![who]);
     };
     let reason = a.rest().map(|s| s.to_string());
     for t in ts {
@@ -1420,6 +1514,9 @@ fn setworldspawn(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         None if a.done() => block_of(ctx.pos),
         None => return syntax(a, o),
     };
+    // 高さはワールドの中に収める（12/22 BDS: 500 → 319）
+    let (ylo, yhi) = crate::world::terrain_gen::y_cur();
+    let p = [p[0], p[1].clamp(ylo, yhi - 1), p[2]];
     *w.shared.ws.world_spawn.lock().unwrap() = Some(p);
     w.shared.ws.mark_dirty();
     let pkt = pk::set_spawn_position(1, p, 0, p);
@@ -1481,7 +1578,10 @@ fn weather(w: &mut W, a: &mut Args, o: &mut Out) {
         return o.ok("commands.weather.query", sv![format!("%commands.weather.query.{s}")]);
     }
     let dur = match a.int() {
-        Some(d) => d.clamp(1, 1_000_000),
+        // 0 はエラーにならない（12/22 BDS）
+        Some(0) => 6000 + w.rng.range(0, 12000),
+        Some(d) if !ranged(d, 1, 1_000_000, o) => return,
+        Some(d) => d,
         None => 6000 + w.rng.range(0, 12000),
     };
     match t.as_str() {
@@ -1561,7 +1661,19 @@ fn gamerule(w: &mut W, a: &mut Args, o: &mut Out) {
         (RuleValue::Bool(_), "true") => RuleValue::Bool(true),
         (RuleValue::Bool(_), "false") => RuleValue::Bool(false),
         (RuleValue::Int(_), s) => match s.parse::<i32>() {
-            Ok(i) => RuleValue::Int(i),
+            Ok(i) => {
+                // 値の範囲（12/22 BDS）
+                let hi = match key.as_str() {
+                    "randomtickspeed" => 4096,
+                    "functioncommandlimit" => 10_000,
+                    "spawnradius" => 128,
+                    _ => i32::MAX,
+                };
+                if matches!(key.as_str(), "randomtickspeed" | "functioncommandlimit" | "spawnradius") && !ranged(i, 0, hi, o) {
+                    return;
+                }
+                RuleValue::Int(i)
+            }
             Err(_) => {
                 a.i -= 1;
                 return syntax(a, o);
@@ -1583,6 +1695,10 @@ fn xp(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         Some(n) => (n, true),
         None => (tok.as_str(), false),
     };
+    // 数だが i32 に入らない（12/22 BDS）
+    if num.parse::<i32>().is_err() && num.parse::<f64>().is_ok_and(|v| v.abs() > i32::MAX as f64) && !num.contains(['.', 'e', 'E']) {
+        return o.err("commands.generic.num.invalid", sv![num]);
+    }
     let Ok(n) = num.parse::<i32>() else {
         a.i -= 1;
         return syntax(a, o);
@@ -1679,6 +1795,11 @@ fn locate(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 Some((full, p)) => {
                     let d = (((p[0] - from[0]) as f64).powi(2) + ((p[2] - from[1]) as f64).powi(2)).sqrt().round() as i64;
                     o.ok("commands.locate.biome.success", sv![full, p[0], p[1], p[2], d]);
+                }
+                // minecraft: の無い名前・知らない名前は構文の誤り（12/22 BDS）
+                None if !name.contains(':') => {
+                    a.i -= 1;
+                    syntax(a, o)
                 }
                 None => o.err("commands.locate.biome.fail", sv![name]),
             }
@@ -1787,12 +1908,7 @@ fn save(w: &mut W, a: &mut Args, o: &mut Out) {
 
 fn playsound(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(sound) = a.next() else { return syntax(a, o) };
-    let ts = if a.done() { ctx.executor.and_then(|e| if let Ent::Player(i) = e { Some(vec![i]) } else { None }).unwrap_or_default() } else {
-        match player_targets(w, ctx, a, o, true) {
-            Some(t) => t,
-            None => return,
-        }
-    };
+    let Some(ts) = player_targets(w, ctx, a, o, true) else { return };
     let pos = a.pos().map(|c| resolve(ctx, &c, false));
     let volume = a.float().unwrap_or(1.0);
     let pitch = a.float().unwrap_or(1.0);
@@ -1818,6 +1934,11 @@ fn playsound(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         w.send(t, pc::play_sound(&sound, at.map(|v| v as f32), vol, pitch));
         n += 1;
         heard = w.name(Ent::Player(t));
+    }
+    // だれにも聞こえなければ playsound.failed（12/22 BDS）
+    if n == 0 {
+        o.msgs.retain(|m| m.0 != "commands.playsound.playerTooFar");
+        return o.err("commands.playsound.failed", vec![]);
     }
     // 1 人なら success.single（音・名前）、2 人以上は success.multiple（音・人数）（12/8 BDS で確かめた）
     if n == 1 {
@@ -1861,8 +1982,11 @@ fn camerashake(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     match a.next().as_deref() {
         Some("add") => {
             let Some(ts) = player_targets(w, ctx, a, o, false) else { return };
-            let intensity = a.float().unwrap_or(0.5).clamp(0.0, 4.0);
-            let secs = a.float().unwrap_or(1.0).max(0.0);
+            let intensity = a.float().unwrap_or(0.5);
+            let secs = a.float().unwrap_or(1.0);
+            if !ranged_f(intensity, 0.0, 4.0, o) || !ranged_f(secs, 0.01, f32::MAX, o) {
+                return;
+            }
             let ty = if a.eat("rotational") { 1 } else { a.eat("positional"); 0 };
             let names = join_names(w, &ts.iter().map(|&i| Ent::Player(i)).collect::<Vec<_>>());
             for t in ts {
@@ -1948,6 +2072,16 @@ fn hud(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     o.ok("commands.hud.success", vec![]);
 }
 
+/// 小数の範囲（tooSmall/tooBig [書いた数 端]・小数 2 桁。12/22 BDS）
+fn ranged_f(v: f32, lo: f32, hi: f32, o: &mut Out) -> bool {
+    if v < lo {
+        o.err("commands.generic.num.tooSmall", sv![format!("{v:.2}"), format!("{lo:.2}")]);
+    } else if v > hi {
+        o.err("commands.generic.num.tooBig", sv![format!("{v:.2}"), format!("{hi:.2}")]);
+    }
+    (lo..=hi).contains(&v)
+}
+
 fn music(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     // 統合版の /music は音楽の再生キュー。ここでは PlaySound・StopSound で近いことをする
     let ts: Vec<ConnId> = match ctx.executor {
@@ -1957,7 +2091,11 @@ fn music(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     match a.next().as_deref() {
         Some(m @ ("play" | "queue")) => {
             let Some(track) = a.next() else { return o.err("commands.music.failure.emptyTrackName", vec![]) };
-            let vol = a.float().unwrap_or(1.0).clamp(0.01, 1.0);
+            let vol = a.float().unwrap_or(1.0);
+            let fade = a.float().unwrap_or(0.0);
+            if !ranged_f(vol, 0.01, 1.0, o) || !ranged_f(fade, 0.0, 10.0, o) {
+                return;
+            }
             for t in ts {
                 if let Some(p) = w.feet(Ent::Player(t)) {
                     w.send(t, pc::play_sound(&track, p.map(|v| v as f32), vol, 1.0));
@@ -1966,6 +2104,9 @@ fn music(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             o.ok(if m == "play" { "commands.music.success.playAction" } else { "commands.music.success.queueAction" }, sv![track]);
         }
         Some("stop") => {
+            if a.float().is_some_and(|f| !ranged_f(f, 0.0, 10.0, o)) {
+                return;
+            }
             for t in ts {
                 w.send(t, pc::stop_sound("", true));
             }
@@ -1973,6 +2114,10 @@ fn music(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         }
         Some("volume") => {
             let Some(v) = a.float() else { return syntax(a, o) };
+            // 0 はよい（12/22 BDS）
+            if v != 0.0 && !ranged_f(v, 0.01, 1.0, o) {
+                return;
+            }
             o.ok("commands.music.success.volumeAction", sv![format!("{v:.2}")]);
         }
         _ => syntax(a, o),
@@ -2061,6 +2206,19 @@ fn kill(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
 /// /summon <種類> [位置] [yRot xRot] [出来事] [名前] ・ /summon <種類> <名前> [位置]（facing は向きだけ無視）
 fn summon(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(ty) = a.next() else { return syntax(a, o) };
+    // 読み込んでいない所には出せない（12/22 BDS: 雷・TNT・防具立ても failed）
+    {
+        let at = a.i;
+        if a.peek().is_some_and(|t| super::cmd_parse::split_coords(t).is_none()) {
+            a.next();
+        }
+        let p = a.pos().map(|c| resolve(ctx, &c, true)).unwrap_or(ctx.pos);
+        a.i = at;
+        let b = block_of(p);
+        if !w.loaded(ctx.dim, b[0] >> 4, b[2] >> 4) {
+            return o.err("commands.summon.failed", vec![]);
+        }
+    }
     // 雷・花火はモブではない（mobs/lightning.rs・mobs/firework.rs）
     let short = ty.trim_start_matches("minecraft:");
     if short == "lightning_bolt" || short == "fireworks_rocket" {
@@ -2069,6 +2227,7 @@ fn summon(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             None => ctx.pos,
         };
         let pos = [p[0] as f32, p[1] as f32, p[2] as f32];
+        let _dim = super::dim::enter(ctx.dim);
         if short == "lightning_bolt" {
             let mut m = std::mem::take(&mut w.ents.mobs);
             super::mobs::lightning::strike(&mut m, w.shared, w.sessions, w.out, pos, None);
@@ -2088,7 +2247,7 @@ fn summon(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         let pos = [p[0] as f32, p[1] as f32, p[2] as f32];
         let _dim = super::dim::enter(ctx.dim);
         let mut m = std::mem::take(&mut w.ents.mobs);
-        super::mobs::tnt::spawn(&mut m, w.shared, w.sessions, w.out, w.rng, pos, super::mobs::tnt::FUSE, None);
+        super::mobs::tnt::spawn(&mut m, w.shared, w.sessions, w.out, w.rng, pos, super::mobs::tnt::FUSE, None); // /summon・spawnEntity も火をつけた時と同じに跳ね上がる（BDS 1.26.70.3 12/23・bp/KaroRgB: 高さ 14 から 14.16→14.28→14.35→14.38）
         w.ents.mobs = m;
         return o.ok("commands.summon.success", vec![]);
     }
@@ -2142,6 +2301,7 @@ fn summon(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     // 別名の villager・zombie_villager は通る。12/8 BDS 1.26.66 で確かめた）
     let full = if ty.contains(':') { ty.to_ascii_lowercase() } else { format!("minecraft:{}", ty.to_ascii_lowercase()) };
     if !super::mobs::tables().defs[def].summonable && super::mobs::tables().defs[def].id == full {
+        a.i = 1;
         return syntax(a, o);
     }
     let mut name = None;
@@ -2200,8 +2360,12 @@ fn summon(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     // BDS は /summon したモブごとに LevelSoundEvent spawn を送る（12/8 gt-join griefsnd。音があるのはウィザー・銅のゴーレムなど）
     // 水の中に出すと spawn の代わりに ambient.in.water（BDS 1.26.66。super::mobs::summon_sound）
     if let Some(m) = w.ents.mobs.list.get(&rid) {
-        let pk = super::mobs::mob_sound(super::mobs::summon_sound(w.shared, m), m.center(), &m.def().id);
-        w.out.broadcast(w.sessions, &pk, None);
+        // 出たときのイベントを書いた /summon は spawn を鳴らさない・高さは目の所（体の高さ × 0.85）。12/22 BDS で 20 通り見た
+        let snd = super::mobs::summon_sound(w.shared, m);
+        if snd != "spawn" || event.is_none() {
+            let pk = super::mobs::mob_sound(snd, [m.pos[0], m.pos[1] + m.def().height * 0.85, m.pos[2]], &m.def().id);
+            w.out.broadcast(w.sessions, &pk, None);
+        }
         // コウモリはすぐ飛び立つ: takeoff（足の高さ。BDS で spawn の 1 tick 後）
         if m.def().id == "minecraft:bat" {
             w.out.broadcast(w.sessions, &super::mobs::mob_sound("takeoff", m.pos, &m.def().id), None);
@@ -2215,29 +2379,40 @@ fn item_name(s: &str) -> String {
 }
 
 /// give/replaceitem の components（can_place_on・can_destroy・item_lock・keep_on_death）を NBT にする。
-fn components(json: &str, nbt: &mut crate::proto::nbt::Compound) -> Result<(), ()> {
+/// 誤りの文は BDS 1.26.70.3 のまま（12/22）
+fn components(w: &W, json: &str, nbt: &mut crate::proto::nbt::Compound) -> Result<(), String> {
     use crate::proto::nbt::Value;
-    let v: serde_json::Value = serde_json::from_str(json).map_err(|_| ())?;
-    let obj = v.as_object().ok_or(())?;
+    let none = || "No data was provided.".to_string();
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|_| none())?;
+    let obj = v.as_object().filter(|o| !o.is_empty()).ok_or_else(none)?;
     for (k, c) in obj {
+        let bad = || format!("Component '{k}' could not be updated.");
+        if !matches!(k.strip_prefix("minecraft:").unwrap_or(k), "can_place_on" | "can_destroy" | "item_lock" | "keep_on_death") {
+            return Err(format!("Component '{k}' is not a supported component."));
+        }
+        if !c.is_object() {
+            return Err(format!("Component '{k}' was not an object."));
+        }
         match k.as_str() {
             "minecraft:can_place_on" | "can_place_on" | "minecraft:can_destroy" | "can_destroy" => {
-                let blocks = c["blocks"].as_array().ok_or(())?;
-                let l = blocks.iter().filter_map(|b| b.as_str()).map(|b| Value::String(item_name(b))).collect();
-                nbt.insert(if k.contains("place") { "CanPlaceOn" } else { "CanDestroy" }, Value::List(8, l));
+                let blocks: Vec<String> = c["blocks"].as_array().ok_or_else(bad)?.iter().filter_map(|b| b.as_str()).map(item_name).collect();
+                if blocks.is_empty() || blocks.iter().any(|b| w.shared.blocks.default_of(b).is_none()) {
+                    return Err(bad());
+                }
+                nbt.insert(if k.contains("place") { "CanPlaceOn" } else { "CanDestroy" }, Value::List(8, blocks.into_iter().map(Value::String).collect()));
             }
             "minecraft:item_lock" | "item_lock" => {
                 let m = match c["mode"].as_str() {
                     Some("lock_in_slot") => 1,
                     Some("lock_in_inventory") => 2,
-                    _ => return Err(()),
+                    _ => return Err(bad()),
                 };
                 nbt.insert("minecraft:item_lock", Value::Byte(m));
             }
             "minecraft:keep_on_death" | "keep_on_death" => {
                 nbt.insert("minecraft:keep_on_death", Value::Byte(1));
             }
-            _ => return Err(()),
+            _ => return Err(format!("Component '{k}' is not a supported component.")),
         }
     }
     Ok(())
@@ -2288,11 +2463,11 @@ fn command_item_alias(name: &str, data: u32) -> Option<(&'static str, u32)> {
     t.get(&(short.as_str(), data)).copied()
 }
 
-fn make_stack(w: &W, name: &str, count: u8, data: u32, comps: Option<&str>) -> Result<Stack, (&'static str, Vec<String>)> {
+fn make_stack(w: &W, name: &str, count: u8, data: u32, comps: Option<&str>) -> Result<Stack, (String, Vec<String>)> {
     let mut n = item_name(name);
     let mut data = data;
     if not_command_item(&n) {
-        return Err(("commands.give.item.notFound", sv![name]));
+        return Err(("commands.give.item.notFound".into(), sv![name]));
     }
     // 測った表にある組は、そのとおりに渡す
     let mut aliased = false;
@@ -2323,10 +2498,10 @@ fn make_stack(w: &W, name: &str, count: u8, data: u32, comps: Option<&str>) -> R
             }
         }
     }
-    let Some(info) = w.shared.tables.by_name(&n) else { return Err(("commands.give.item.notFound", sv![name])) };
+    let Some(info) = w.shared.tables.by_name(&n) else { return Err(("commands.give.item.notFound".into(), sv![name])) };
     let mut nbt = crate::proto::nbt::Compound::new();
     if let Some(c) = comps {
-        components(c, &mut nbt).map_err(|_| ("commands.generic.componentError", vec![]))?;
+        components(w, c, &mut nbt).map_err(|e| (e, vec![]))?;
     }
     let mut block_rid = w.shared.tables.item_block(&n, data);
     // きのこブロックは、コマンドで作った物は既定の状態（huge_mushroom_bits 0 = 全部の面が穴。BDS 1.26.70.3。
@@ -2356,13 +2531,44 @@ pub fn victim_text(key: &str, params: &[&str]) -> Vec<u8> {
     pc::text_object(10, &format!("{j}\n"))
 }
 
+fn lock_keys() -> &'static HashMap<String, String> {
+    static T: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    T.get_or_init(|| serde_json::from_str(include_str!("../../data/vanilla/1.26.66/item_lockeys.json")).unwrap_or_default())
+}
+
 /// アイテムの英語の表示名（BDS の返事は en_US の名前。"minecraft:diamond_sword" → "Diamond Sword"。
 /// 表は持っていないので、名前の語を大文字で始めて並べる。多くはこれで BDS と同じ）
 /// /give・/replaceitem の返事に出す名前。アドオンの物は翻訳キーのまま（BDS 1.26.70.3: item.mc:vinegar・item.karo:candy.name）
-pub fn item_label(w: &W, id: &str) -> String {
+/// data で名前が変わる物（ベッド・旗・ポーション）は data も見る（12/22 BDS: bed 14 → Red Bed・banner 4 → Blue Banner・potion 5 → Potion of Night Vision）
+pub fn item_label(w: &W, id: &str, data: u32) -> String {
     let short = id.strip_prefix("minecraft:").unwrap_or(id);
     if id.contains(':') && !id.starts_with("minecraft:") {
         return crate::game::addon_items::addon_lk(id, w.shared.blocks.default_of(id).is_some());
+    }
+    const COLORS: [&str; 16] = ["white", "orange", "magenta", "lightBlue", "yellow", "lime", "pink", "gray", "silver", "cyan", "purple", "blue", "brown", "green", "red", "black"];
+    const POTIONS: [&str; 47] = [
+        "emptyPotion", "mundane", "mundane", "thick", "awkward", "nightVision", "nightVision", "invisibility", "invisibility", "jump", "jump", "jump", "fireResistance", "fireResistance", "moveSpeed", "moveSpeed",
+        "moveSpeed", "moveSlowdown", "moveSlowdown", "waterBreathing", "waterBreathing", "heal", "heal", "harm", "harm", "poison", "poison", "poison", "regeneration", "regeneration", "regeneration",
+        "damageBoost", "damageBoost", "damageBoost", "weakness", "weakness", "wither", "turtleMaster", "turtleMaster", "turtleMaster", "slowFalling", "slowFalling", "moveSlowdown", "windCharged", "weaving",
+        "oozing", "infested",
+    ];
+    let of = |k: String| crate::console::en(&k).map(String::from);
+    let potion = |tail: &str| POTIONS.get(data as usize).and_then(|p| of(format!("potion.{p}.{tail}")));
+    let by_data = match short {
+        "bed" => COLORS.get(data as usize).and_then(|c| of(format!("item.bed.{c}.name"))),
+        "banner" => 15usize.checked_sub(data as usize).and_then(|i| of(format!("item.banner.{}.name", COLORS[i]))),
+        "potion" => potion("name"),
+        "splash_potion" => potion("splash.name"),
+        "lingering_potion" => potion("linger.name"),
+        "spawn_egg" => Some("item.spawn_egg.name".into()),
+        _ => None,
+    };
+    if let Some(v) = by_data {
+        return v;
+    }
+    // 翻訳キーが名前と違う物（ScriptAPI の localizationKey の表）
+    if let Some(v) = lock_keys().get(id).and_then(|k| crate::console::en(k)) {
+        return v.to_string();
     }
     if let Some(v) = super::cmd_lang::en(&format!("item.{short}.name")).or_else(|| super::cmd_lang::en(&format!("tile.{short}.name"))) {
         return v.to_string();
@@ -2381,6 +2587,22 @@ pub fn item_label(w: &W, id: &str) -> String {
         .join(" ")
 }
 
+/// give・replaceitem の data（0〜32767。外は num.tooSmall・num.tooBig。12/22 BDS）。書いていなければ 0
+fn item_data(a: &mut Args, o: &mut Out) -> Option<u32> {
+    let d = a.int().unwrap_or(0);
+    ranged(d, 0, 32767, o).then_some(d as u32)
+}
+
+/// 数が lo〜hi か。外なら num.tooSmall・num.tooBig を返す
+fn ranged(v: i32, lo: i32, hi: i32, o: &mut Out) -> bool {
+    if v < lo {
+        o.err("commands.generic.num.tooSmall", sv![v, lo]);
+    } else if v > hi {
+        o.err("commands.generic.num.tooBig", sv![v, hi]);
+    }
+    (lo..=hi).contains(&v)
+}
+
 fn give(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(ts) = player_targets(w, ctx, a, o, false) else { return };
     if a.peek().is_some_and(crate::game::addon_items::hidden_in_commands) {
@@ -2391,16 +2613,17 @@ fn give(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     if !(1..=32767).contains(&amount) {
         return o.err(if amount < 1 { "commands.generic.num.tooSmall" } else { "commands.generic.num.tooBig" }, sv![amount, if amount < 1 { 1 } else { 32767 }]);
     }
-    let data = a.int().unwrap_or(0).max(0) as u32;
+    let Some(data) = item_data(a, o) else { return };
     let comps = a.rest();
     let proto = match make_stack(w, &item, 1, data, comps) {
         Ok(s) => s,
-        Err((k, p)) => return o.err(k, p),
+        Err((k, p)) => return o.err(&k, p),
     };
     let max = w.shared.tables.max_count(proto.id).max(1) as i32;
-    let shown = item_label(w, w.shared.tables.name(proto.id));
+    let shown = item_label(w, w.shared.tables.name(proto.id), proto.meta);
     for t in ts {
-        let mut left = amount;
+        // 渡すのは 36 枠ぶんまで（12/22 BDS: 32767 個で持ち物は 2304 個・足もとには落ちない。前は残り 3 万個を 476 個の落とし物にしていた）
+        let mut left = amount.min(36 * max);
         let mut drops = vec![];
         {
             let s = w.sessions.get_mut(&t).unwrap();
@@ -2418,14 +2641,12 @@ fn give(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         }
         // 入りきらない分は足もとに落とす
         let pos = w.feet(Ent::Player(t)).unwrap_or_default().map(|v| v as f32);
-        let dropped: i32 = drops.iter().map(|d| d.count as i32).sum();
         for d in drops {
             w.ents.spawn_item(w.shared, w.sessions, w.out, d, [pos[0], pos[1] + 0.5, pos[2]], [0.0; 3], 0);
         }
         let n = w.name(Ent::Player(t));
         o.ok("commands.give.success", sv![shown, amount, n]);
         // 本人への知らせは 36 枠ぶんまでの数（32767 個 → 2304。持ち物がいっぱいで足もとに落ちても数は変わらない。12/8 BDS で確かめた）
-        let _ = dropped;
         let got = amount.min(36 * max);
         w.send_feedback(t, victim_text("commands.give.successRecipient", &[&shown, &got.to_string()]));
     }
@@ -2442,6 +2663,10 @@ fn clear(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     };
     let data = a.int().unwrap_or(-1);
     let max = a.int().unwrap_or(-1);
+    // どちらも -1 から（12/22 BDS）
+    if !ranged(data, -1, i32::MAX, o) || !ranged(max, -1, i32::MAX, o) {
+        return;
+    }
     for t in ts {
         let s = w.sessions.get_mut(&t).unwrap();
         let n = s.identity.display_name.clone();
@@ -2507,16 +2732,20 @@ const ENCHANT_KEYS: &[&str] = &[
 
 fn enchant(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     use crate::proto::nbt::{Compound, Value};
-    let Some(ts) = player_targets(w, ctx, a, o, false) else { return };
+    let Some(ts) = targets(w, ctx, a, o, false) else { return };
     let Some(e) = a.next() else { return syntax(a, o) };
     let id = match e.parse::<usize>() {
         Ok(i) => i,
-        Err(_) => match ENCHANTS.iter().position(|x| x.0 == e.trim_start_matches("minecraft:")) {
+        Err(_) => match ENCHANTS.iter().position(|x| x.0 == e) {
             Some(i) => i,
-            None => return o.err("commands.enchant.notFound", sv![e]),
+            // 知らない名前・minecraft: 付きは構文の誤り（12/22 BDS）
+            None => {
+                a.i -= 1;
+                return syntax(a, o);
+            }
         },
     };
-    let Some(&(ename, _)) = ENCHANTS.get(id) else { return o.err("commands.enchant.notFound", sv![id]) };
+    let Some(&(ename, _)) = ENCHANTS.get(id) else { return o.err("commands.enchant.notFound", sv![id as u8]) };
     // 運営の要望（12/15）: BDS は定義の最大レベルを超えると断るが、KDS は超えて付けられる（オーバーエンチャント）。上限は NBT の lvl（i16）の 32767
     let max = i16::MAX as i32;
     // BDS 1.26.70.3: 数が i32 に入らないと num.invalid、数でないと構文エラー（前は黙って 1 になっていた）
@@ -2541,28 +2770,46 @@ fn enchant(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         }
         return o.err("commands.enchant.invalidLevel", sv![format!("%enchantment.{}", ENCHANT_KEYS.get(id).unwrap_or(&"")), lvl]);
     }
+    // モブの手の物にも付く。何も持たない相手は名前をまとめて先に返す。落ちている物などは何も言わない（12/22 BDS）
+    let mut hands: Vec<(Ent, String, Stack)> = vec![];
+    let mut empty: Vec<String> = vec![];
     for t in ts {
-        let s = w.sessions.get_mut(&t).unwrap();
-        let n = s.identity.display_name.clone();
-        let slot = s.inv.held_slot as usize;
-        let Some(mut held) = s.inv.main[slot].clone() else {
-            o.err("commands.enchant.noItem", sv![n]);
-            continue;
+        let n = w.name(t);
+        let held = match t {
+            Ent::Player(id) => w.sessions.get(&id).and_then(|s| s.inv.main[s.inv.held_slot as usize].clone()),
+            Ent::Mob(r) => w.ents.mobs.list.get(&r).and_then(|m| m.equipment.clone()),
+            _ => continue,
         };
+        match held {
+            Some(h) => hands.push((t, n, h)),
+            None => empty.push(n),
+        }
+    }
+    if !empty.is_empty() {
+        o.err("commands.enchant.noItem", sv![empty.join(", ")]);
+    }
+    let book = w.shared.tables.by_name("minecraft:book").map(|i| i.id);
+    let ebook = w.shared.tables.by_name("minecraft:enchanted_book").map(|i| i.id);
+    for (t, n, mut held) in hands {
         // 付けられない道具・もう付いているものは cantEnchant [相手の名前]（12/8 BDS で確かめた: 剣に protection → ["Cmd"]）。
-        // 両立しない組は cantCombine（BDS 1.26.66。12/8 gt-join cmb で確かめた）
-        {
+            {
             let cat = super::enchant::category(&w.shared.tables, held.id);
-            let fits = super::enchant::def(id as i32).is_none_or(|d| d.items & cat != 0);
+            // 本はエンチャントの本 1 冊になる（何冊持っていても。12/22 BDS）
+            let is_book = Some(held.id) == book || Some(held.id) == ebook;
+            let fits = is_book || super::enchant::def(id as i32).is_none_or(|d| d.items & cat != 0);
             let have = super::enchant::list(&held);
             if !fits || have.iter().any(|&(e, _)| e == id as i32) {
                 o.err("commands.enchant.cantEnchant", sv![n]);
                 continue;
             }
-            if let Some(&(other, _)) = have.iter().find(|e| e.0 != id as i32 && !super::enchant::compatible(e.0, id as i32)) {
-                let on = ENCHANTS.get(other as usize).map(|x| x.0).unwrap_or("?");
-                o.err("commands.enchant.cantCombine", sv![ename, on]);
+            // 両立しない組も cantEnchant（12/22 BDS 1.26.70.3。1.26.66 では cantCombine だった）
+            if have.iter().any(|e| e.0 != id as i32 && !super::enchant::compatible(e.0, id as i32)) {
+                o.err("commands.enchant.cantEnchant", sv![n]);
                 continue;
+            }
+            if let (true, Some(eb)) = (Some(held.id) == book, ebook) {
+                held.id = eb;
+                held.count = 1;
             }
         }
         let mut nbt = held.nbt.clone().unwrap_or_default();
@@ -2574,15 +2821,27 @@ fn enchant(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         list.push(Value::Compound(Compound::new().with("id", Value::Short(id as i16)).with("lvl", Value::Short(lvl as i16))));
         nbt.insert("ench", Value::List(10, list));
         held.nbt = Some(nbt);
-        s.inv.set(super::inventory::Inv::Main, slot, Some(held));
-        s.send_inventory(w.shared);
-        s.events.push(super::session::Event::Equipment);
+        match t {
+            Ent::Player(pid) => {
+                let Some(s) = w.sessions.get_mut(&pid) else { continue };
+                let slot = s.inv.held_slot as usize;
+                s.inv.set(super::inventory::Inv::Main, slot, Some(held));
+                s.send_inventory(w.shared);
+                s.events.push(super::session::Event::Equipment);
+            }
+            Ent::Mob(r) => {
+                let Some(m) = w.ents.mobs.list.get_mut(&r) else { continue };
+                m.equipment = Some(held);
+                let pk = super::inventory::mob_equipment(m.rid, &m.equipment, 0, 0, &w.shared.tables);
+                super::mobs::send_to_viewers(m, w.out, &pk);
+            }
+            _ => {}
+        }
         o.ok("commands.enchant.success", sv![n]);
     }
 }
 
 fn replaceitem(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
-    use super::inventory::Inv;
     match a.next().as_deref() {
         Some("block") => {
             // 入れ物のブロック（チェスト・ホッパーなど。blocks/hopper.rs の replace_slot）
@@ -2592,33 +2851,14 @@ fn replaceitem(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             if slot_type != "slot.container" {
                 return syntax(a, o);
             }
-            let keep = if a.eat("keep") { true } else { a.eat("destroy"); false };
-            if a.peek().is_some_and(crate::game::addon_items::hidden_in_commands) {
-                return syntax(a, o);
-            }
-            let Some(item) = a.next() else { return syntax(a, o) };
-            let amount = a.int().unwrap_or(1).clamp(1, 255);
-            let data = a.int().unwrap_or(0).max(0) as u32;
-            let comps = a.rest();
-            let st = if item == "air" || item == "minecraft:air" {
-                None
-            } else {
-                match make_stack(w, &item, amount as u8, data, comps) {
-                    Ok(mut s) => {
-                        s.count = (amount as u8).min(w.shared.tables.max_count(s.id).max(1));
-                        Some(s)
-                    }
-                    Err((k, p)) => return o.err(k, p),
-                }
-            };
-            let count = st.as_ref().map(|s| s.count).unwrap_or(0);
-            let shown = st.as_ref().map(|s| item_label(w, w.shared.tables.name(s.id))).unwrap_or_else(|| "Air".into());
+            let Some((keep, st, count, shown)) = replace_item(w, a, o) else { return };
             use super::blocks::hopper::{replace_slot, ReplaceErr};
             return match replace_slot(w.sessions, w.shared, w.out, p, slot_id, st, keep) {
                 Ok(()) => o.ok("commands.replaceitem.success", sv![slot_type, slot_id, count, shown]),
                 Err(ReplaceErr::NoContainer) => o.err("commands.replaceitem.noContainer", sv![format!("Pos({},{},{})", p[0], p[1], p[2])]),
                 Err(ReplaceErr::BadSlot(n)) => o.err("commands.replaceitem.badSlotNumber", sv![slot_id, 0, n.saturating_sub(1)]),
-                Err(ReplaceErr::Keep) => o.err("commands.replaceitem.failed", sv![slot_type, slot_id, count, shown]),
+                // 埋まっているときの場所の名前は none（12/22 BDS）
+                Err(ReplaceErr::Keep) => o.err("commands.replaceitem.failed", sv!["none", slot_id, count, shown]),
             };
         }
         Some("entity") => {}
@@ -2626,129 +2866,179 @@ fn replaceitem(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     }
     let Some(all) = targets(w, ctx, a, o, false) else { return };
     let (Some(slot_type), Some(slot_id)) = (a.next(), a.int()) else { return syntax(a, o) };
-    let keep = if a.eat("keep") { true } else { a.eat("destroy"); false };
-    if a.peek().is_some_and(crate::game::addon_items::hidden_in_commands) {
-        return syntax(a, o);
+    let Some((keep, st, amount, shown)) = replace_item(w, a, o) else { return };
+    // 返事は、できた相手の名前をまとめて最後に 1 つ（失敗はその前に 1 人ずつ。12/22 BDS 1.26.70.3:
+    // replaceitem entity @e slot.weapon.mainhand 0 apple → [slot.weapon.mainhand 0 Alice, A, Z 1 Apple]・成功数 3）
+    let mut done: Vec<String> = vec![];
+    for e in all {
+        let name = w.name(e);
+        let r = match e {
+            Ent::Player(t) => replace_player(w, t, &slot_type, slot_id, st.clone(), keep),
+            Ent::Mob(r) => replace_mob(w, r, &slot_type, st.clone(), keep),
+            // 落ちている物・飛び道具は、手だけ成功と返す（何も起きない）。ほかの場所は何も言わない（12/22 BDS）
+            _ if slot_type == "slot.weapon.mainhand" => Ok(()),
+            _ => continue,
+        };
+        match r {
+            Ok(()) => done.push(name),
+            Err(ReplaceFail::Filled) => o.err("commands.replaceitem.failed", sv![slot_type, slot_id, amount, shown]),
+            Err(ReplaceFail::Slot(n)) => o.err("commands.replaceitem.badSlotNumber", sv![slot_id, 0, n]),
+            Err(ReplaceFail::Place) => o.err("commands.generic.exception", vec![]),
+        }
     }
-    let Some(item) = a.next() else { return syntax(a, o) };
-    let amount = a.int().unwrap_or(1).clamp(1, 255);
+    if !done.is_empty() {
+        o.ok("commands.replaceitem.success.entity", sv![slot_type, slot_id, done.join(", "), amount, shown]);
+        o.success += done.len() as u32 - 1;
+    }
+}
+
+enum ReplaceFail {
+    /// keep で、もう何かある
+    Filled,
+    /// 番号が範囲の外（最後の番号）
+    Slot(i32),
+    /// その相手に無い場所
+    Place,
+}
+
+/// [keep|destroy] <物> [数 1〜64] [data] [components] を読む。返すのは (keep か, 物（空気は None）, 書いた数, 返事の名前)
+fn replace_item(w: &W, a: &mut Args, o: &mut Out) -> Option<(bool, Option<Stack>, i32, String)> {
+    let keep = if a.eat("keep") {
+        true
+    } else {
+        a.eat("destroy");
+        false
+    };
+    if a.peek().is_none_or(crate::game::addon_items::hidden_in_commands) {
+        syntax(a, o);
+        return None;
+    }
+    let item = a.next()?;
+    // 知らない名前は、その語を指す構文の誤り（後ろを読む前に）
+    if item_name(&item) != "minecraft:air" && w.shared.tables.by_name(&item_name(&item)).is_none() {
+        a.i -= 1;
+        syntax(a, o);
+        return None;
+    }
+    let amount = a.int().unwrap_or(1);
+    if !ranged(amount, 1, 64, o) {
+        return None;
+    }
+    // data は範囲を見ない（12/22 BDS: -1・32768 も成功）
     let data = a.int().unwrap_or(0).max(0) as u32;
     let comps = a.rest();
-    // air = 外す（BDS は成功で「1 Air」と返す）
-    let st = if item == "air" || item == "minecraft:air" {
-        None
-    } else {
-        match make_stack(w, &item, amount as u8, data, comps) {
-            Ok(mut s) => {
-                s.count = (amount as u8).min(w.shared.tables.max_count(s.id).max(1));
-                Some(s)
-            }
-            Err((k, p)) => return o.err(k, p),
+    if item_name(&item) == "minecraft:air" {
+        return Some((keep, None, amount, "Air".into()));
+    }
+    match make_stack(w, &item, amount as u8, data, comps) {
+        Ok(mut s) => {
+            // 返事は書いた数のまま、渡すのは重ねられる数まで（12/22 BDS: diamond_sword 5 → 返事 5・持ち物は 1）
+            s.count = (amount as u8).min(w.shared.tables.max_count(s.id).max(1));
+            let shown = item_label(w, w.shared.tables.name(s.id), s.meta);
+            Some((keep, Some(s), amount, shown))
         }
+        Err((k, p)) => {
+            o.err(&k, p);
+            None
+        }
+    }
+}
+
+fn replace_player(w: &mut W, id: ConnId, slot_type: &str, slot_id: i32, st: Option<Stack>, keep: bool) -> Result<(), ReplaceFail> {
+    use super::inventory::Inv;
+    let Some(s) = w.sessions.get_mut(&id) else { return Err(ReplaceFail::Place) };
+    // 手・左手・防具の 1 か所だけの場所は、番号を見ない（12/22 BDS）
+    let (inv, idx, last) = match slot_type {
+        "slot.weapon.mainhand" => (Inv::Main, s.inv.held_slot as i32, None),
+        "slot.weapon.offhand" => (Inv::Offhand, 0, None),
+        "slot.armor.head" => (Inv::Armor, 0, None),
+        "slot.armor.chest" => (Inv::Armor, 1, None),
+        "slot.armor.legs" => (Inv::Armor, 2, None),
+        "slot.armor.feet" => (Inv::Armor, 3, None),
+        // 人の体の場所には何も着かないが、BDS は成功と返す
+        "slot.armor.body" => return Ok(()),
+        "slot.hotbar" => (Inv::Main, slot_id, Some(8)),
+        "slot.inventory" => (Inv::Main, 9 + slot_id, Some(26)),
+        "slot.enderchest" => (Inv::Ender, slot_id, Some(26)),
+        _ => return Err(ReplaceFail::Place),
     };
-    let count = st.as_ref().map(|s| s.count).unwrap_or(1);
-    let shown = st.as_ref().map(|s| item_label(w, w.shared.tables.name(s.id))).unwrap_or_else(|| "Air".into());
-    let mut ts = vec![];
-    for e in all {
-        match e {
-            Ent::Player(t) => ts.push(t),
-            // モブ（BDS 1.26.66 で見た形）: 防具立ては頭・胴・脚・足・右手・左手（番号は見ない）。
-            // それ以外の場所（slot.armor・slot.hotbar など）は generic.exception、keep で埋まっていれば failed。
-            // ほかのモブは右手と頭・胴・脚・足（gear.rs）
-            Ent::Mob(r) => {
-                use super::mobs::armor_stand::{self as stand, Slot};
-                let name = w.name(Ent::Mob(r));
-                let Some(m) = w.ents.mobs.list.get_mut(&r) else { continue };
-                let slot = match slot_type.as_str() {
-                    "slot.armor.head" => Some(Slot::Armor(0)),
-                    "slot.armor.chest" => Some(Slot::Armor(1)),
-                    "slot.armor.legs" => Some(Slot::Armor(2)),
-                    "slot.armor.feet" => Some(Slot::Armor(3)),
-                    "slot.weapon.mainhand" => Some(Slot::Main),
-                    "slot.weapon.offhand" => Some(Slot::Off),
-                    _ => None,
-                };
-                let Some(slot) = slot else {
-                    o.err("commands.generic.exception", vec![]);
-                    continue;
-                };
-                // entity_armor_equipment_slot_mapping: その防具の場所に置く物は体の防具（馬鎧・オオカミの鎧と同じ decor）として着せる
-                let body = matches!(slot, Slot::Armor(i) if super::mobs::bp_parts::parts(m.def()).and_then(|p| p.armor_slot).is_some_and(|n| n as usize == i as usize + 2));
-                let done = if body {
-                    if keep && m.decor.is_some() {
-                        Err(())
-                    } else {
-                        m.decor = st.clone();
-                        m.persistent = true;
-                        let pk = super::mobs::ride::body_packet(m, &w.shared.tables);
-                        super::mobs::send_to_viewers(m, w.out, &pk);
-                        Ok(())
-                    }
-                } else if m.stand.is_some() {
-                    stand::replace(m, slot, st.clone(), keep, &w.shared.tables, w.out)
-                } else if slot == Slot::Main && !(keep && m.equipment.is_some()) {
-                    m.equipment = st.clone();
-                    m.persistent = true;
-                    let pk = super::inventory::mob_equipment(m.rid, &m.equipment, 0, 0, &w.shared.tables);
-                    super::mobs::send_to_viewers(m, w.out, &pk);
-                    Ok(())
-                } else if let Slot::Armor(i) = slot {
-                    // ほかのモブの防具（gear.rs）。落とす確率はその場所のふつうの値（拾った印は消す。Java の /item replace と同じ）
-                    let i = i as usize;
-                    if keep && m.slot(i).is_some() {
-                        Err(())
-                    } else {
-                        m.set_slot(i, st.clone());
-                        m.gear_mut().picked &= !(1 << i);
-                        super::mobs::gear::refresh(m, &w.shared.tables);
-                        m.persistent = true;
-                        super::mobs::gear::send(m, w.out, &w.shared.tables);
-                        Ok(())
-                    }
-                } else {
-                    Err(())
-                };
-                match done {
-                    Ok(()) => o.ok("commands.replaceitem.success.entity", sv![slot_type, slot_id, name, count, shown]),
-                    Err(()) => o.err("commands.replaceitem.failed", sv![slot_type, slot_id, amount, shown]),
-                }
+    if let Some(n) = last.filter(|n| !(0..=*n).contains(&slot_id)) {
+        return Err(ReplaceFail::Slot(n));
+    }
+    let i = idx as usize;
+    // エンダーチェストを開いている間は、窓に写したほうが正
+    let inv = if inv == Inv::Ender && s.inv.ender_open { Inv::Opened } else { inv };
+    // keep で埋まっていれば replaceitem.failed（12/8 BDS で確かめた）
+    if keep && s.inv.get(inv, i).is_some() {
+        return Err(ReplaceFail::Filled);
+    }
+    s.inv.set(inv, i, st);
+    s.send_inventory(w.shared);
+    s.events.push(super::session::Event::Equipment);
+    Ok(())
+}
+
+fn replace_mob(w: &mut W, r: u64, slot_type: &str, st: Option<Stack>, keep: bool) -> Result<(), ReplaceFail> {
+    use super::mobs::armor_stand::{self as stand, Slot};
+    let Some(m) = w.ents.mobs.list.get_mut(&r) else { return Err(ReplaceFail::Place) };
+    // モブ（BDS で見た形）: 頭・胴・脚・足・右手・左手（番号は見ない）。それ以外の場所（slot.armor・slot.hotbar など）は generic.exception
+    let slot = match slot_type {
+        "slot.armor.head" => Slot::Armor(0),
+        "slot.armor.chest" => Slot::Armor(1),
+        "slot.armor.legs" => Slot::Armor(2),
+        "slot.armor.feet" => Slot::Armor(3),
+        "slot.weapon.mainhand" => Slot::Main,
+        "slot.weapon.offhand" => Slot::Off,
+        _ => return Err(ReplaceFail::Place),
+    };
+    // entity_armor_equipment_slot_mapping: その防具の場所に置く物は体の防具（馬鎧・オオカミの鎧と同じ decor）として着せる
+    if matches!(slot, Slot::Armor(i) if super::mobs::bp_parts::parts(m.def()).and_then(|p| p.armor_slot).is_some_and(|n| n as usize == i as usize + 2)) {
+        if keep && m.decor.is_some() {
+            return Err(ReplaceFail::Filled);
+        }
+        m.decor = st;
+        m.meta_dirty = true; // ハーネスの印（mobs/mod.rs GHAST_DRIVE）
+        m.persistent = true;
+        let pk = super::mobs::ride::body_packet(m, &w.shared.tables);
+        super::mobs::send_to_viewers(m, w.out, &pk);
+        return Ok(());
+    }
+    if m.stand.is_some() {
+        return stand::replace(m, slot, st, keep, &w.shared.tables, w.out).map_err(|_| ReplaceFail::Filled);
+    }
+    match slot {
+        Slot::Main => {
+            if keep && m.equipment.is_some() {
+                return Err(ReplaceFail::Filled);
             }
-            _ => o.err("commands.replaceitem.failed", sv![slot_type, slot_id, amount, shown]),
+            m.equipment = st;
+            m.persistent = true;
+            let pk = super::inventory::mob_equipment(m.rid, &m.equipment, 0, 0, &w.shared.tables);
+            super::mobs::send_to_viewers(m, w.out, &pk);
+        }
+        // ほかのモブの防具（gear.rs）。落とす確率はその場所のふつうの値（拾った印は消す。Java の /item replace と同じ）
+        Slot::Armor(i) => {
+            let i = i as usize;
+            if keep && m.slot(i).is_some() {
+                return Err(ReplaceFail::Filled);
+            }
+            m.set_slot(i, st);
+            m.gear_mut().picked &= !(1 << i);
+            super::mobs::gear::refresh(m, &w.shared.tables);
+            m.persistent = true;
+            super::mobs::gear::send(m, w.out, &w.shared.tables);
+        }
+        // 左手（12/22 BDS: ゾンビの左手にも持たせられる）
+        Slot::Off => {
+            if keep && m.gear.as_ref().is_some_and(|g| g.off.is_some()) {
+                return Err(ReplaceFail::Filled);
+            }
+            m.gear_mut().off = st;
+            m.persistent = true;
+            super::mobs::gear::send_off(m, w.out, &w.shared.tables);
         }
     }
-    for t in ts {
-        let s = w.sessions.get_mut(&t).unwrap();
-        let n = s.identity.display_name.clone();
-        let (inv, idx, range) = match slot_type.as_str() {
-            "slot.weapon.mainhand" => (Inv::Main, s.inv.held_slot as i32, 0..=0),
-            "slot.weapon.offhand" => (Inv::Offhand, 0, 0..=0),
-            "slot.armor.head" => (Inv::Armor, 0, 0..=0),
-            "slot.armor.chest" => (Inv::Armor, 1, 0..=0),
-            "slot.armor.legs" => (Inv::Armor, 2, 0..=0),
-            "slot.armor.feet" => (Inv::Armor, 3, 0..=0),
-            "slot.armor" => (Inv::Armor, slot_id, 0..=3),
-            "slot.hotbar" => (Inv::Main, slot_id, 0..=8),
-            "slot.inventory" => (Inv::Main, 9 + slot_id, 0..=26),
-            _ => {
-                o.err("commands.replaceitem.failed", sv![slot_type, slot_id, amount, shown]);
-                continue;
-            }
-        };
-        let fixed = matches!(slot_type.as_str(), "slot.weapon.mainhand" | "slot.weapon.offhand" | "slot.armor.head" | "slot.armor.chest" | "slot.armor.legs" | "slot.armor.feet");
-        if !range.contains(&if fixed { 0 } else { slot_id }) || (fixed && slot_id != 0) {
-            o.err("commands.replaceitem.badSlotNumber", sv![slot_id, range.start(), range.end()]);
-            continue;
-        }
-        // keep で埋まっていれば replaceitem.failed（12/8 BDS で確かめた）
-        if keep && s.inv.get(inv, idx as usize).is_some() {
-            o.err("commands.replaceitem.failed", sv![slot_type, slot_id, amount, shown]);
-            continue;
-        }
-        s.inv.set(inv, idx as usize, st.clone());
-        s.send_inventory(w.shared);
-        s.events.push(super::session::Event::Equipment);
-        o.ok("commands.replaceitem.success.entity", sv![slot_type, slot_id, n, count, shown]);
-    }
+    Ok(())
 }
 
 fn spreadplayers(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
@@ -2756,6 +3046,10 @@ fn spreadplayers(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let cx = if xc.kind == CoordKind::Rel { ctx.pos[0] + xc.v } else { xc.v };
     let cz = if zc.kind == CoordKind::Rel { ctx.pos[2] + zc.v } else { zc.v };
     let (Some(dist), Some(range)) = (a.float(), a.float()) else { return syntax(a, o) };
+    // 間は 0 以上、広さは間 + 1 以上（12/22 BDS）
+    if !ranged_f(dist, 0.0, f32::MAX, o) || !ranged_f(range, dist + 1.0, f32::MAX, o) {
+        return;
+    }
     let Some(ts) = targets(w, ctx, a, o, false) else { return };
     let max_h = a.rot().map(|c| if c.kind == CoordKind::Rel { ctx.pos[1] + c.v } else { c.v });
     if range < dist + 1.0 && ts.len() > 1 {
@@ -2800,7 +3094,7 @@ fn recipe(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         Some("take") => false,
         _ => return syntax(a, o),
     };
-    let Some(ts) = player_targets(w, ctx, a, o, false) else { return };
+    let Some(ts) = player_targets(w, ctx, a, o, false) else { return o.err("commands.generic.player.notFound", vec![]) };
     let Some(r) = a.next() else { return syntax(a, o) };
     let all = r == "*";
     if !all && !w.shared.tables.recipes.values().any(|x| x.id == r) {
@@ -3031,6 +3325,10 @@ fn schedule(w: &mut W, a: &mut Args, o: &mut Out) {
         Some("delay") => {}
         Some("clear") => {
             let Some(f) = a.next() else { return syntax(a, o) };
+            // 無い関数は、予約より先に断る（12/22 BDS）
+            if !functions(w.shared).contains_key(f.as_str()) {
+                return o.err("commands.function.functionNameNotFound", sv![f]);
+            }
             let mut s = SCHEDULE.lock().unwrap();
             let b = s.len();
             s.retain(|x| x.1 != f);
@@ -3040,6 +3338,20 @@ fn schedule(w: &mut W, a: &mut Args, o: &mut Out) {
         // on_area_loaded add <場所…> <function>: 関数が無ければ functionNameNotFound（12/8 BDS で確かめた）。
         // karo はワールドをいつでも読めるので、次の tick に動かす（BDS は場所が読み込まれたら）
         Some("on_area_loaded") => {
+            if a.eat("clear") {
+                // KDS は場所を待たずに次の tick に動かすので、待っている予約は無い
+                let area = a.eat("tickingarea").then(|| a.next().unwrap_or_default());
+                if area.is_none() {
+                    a.eat("function");
+                }
+                let f = a.next();
+                return match (&area, &f) {
+                    (_, Some(f)) if !functions(w.shared).contains_key(f.as_str()) => o.err("commands.function.functionNameNotFound", sv![f]),
+                    (Some(n), _) => o.err("commands.schedule.tickingarea.clear.failure", sv![n]),
+                    (None, Some(f)) => o.err("commands.schedule.clear.failure", sv![f]),
+                    _ => syntax(a, o),
+                };
+            }
             if !a.eat("add") {
                 return syntax(a, o);
             }
@@ -3066,11 +3378,11 @@ fn schedule(w: &mut W, a: &mut Args, o: &mut Out) {
                 _ => (t.as_str(), 1),
             };
             let Ok(n) = num.parse::<i64>() else { return syntax(a, o) };
-            if n < 0 {
-                return o.err("commands.schedule.delay.negativeTime", vec![]);
-            }
             if !functions(w.shared).contains_key(f.as_str()) {
                 return o.err("commands.function.functionNameNotFound", sv![f]);
+            }
+            if n < 0 {
+                return o.err("commands.schedule.delay.negativeTime", vec![]);
             }
             let ticks = (n * mul) as u64;
             let mut s = SCHEDULE.lock().unwrap();
@@ -3082,6 +3394,10 @@ fn schedule(w: &mut W, a: &mut Args, o: &mut Out) {
         }
         Some("clear") => {
             let Some(f) = a.next() else { return syntax(a, o) };
+            // 無い関数は、予約より先に断る（12/22 BDS）
+            if !functions(w.shared).contains_key(f.as_str()) {
+                return o.err("commands.function.functionNameNotFound", sv![f]);
+            }
             let mut s = SCHEDULE.lock().unwrap();
             let b = s.len();
             s.retain(|x| x.1 != f);
@@ -3232,12 +3548,17 @@ fn effect(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(what) = a.next() else { return syntax(a, o) };
     if what == "clear" {
         let one = match a.next() {
-            Some(n) => match super::effects::id_of(&n) {
+            Some(n) => match super::effects::id_of(&n).filter(|_| !n.contains(':')) {
                 Some(id) => Some(id),
-                None => return o.err("commands.effect.notFound", sv![n]),
+                None => {
+                    a.i -= 1;
+                    return syntax(a, o);
+                }
             },
             None => None,
         };
+        // 全部消した相手は、最後に名前をまとめて返す（12/22 BDS: [A, Z]・2）
+        let mut all_ok: Vec<String> = vec![];
         for e in ts {
             let name = w.name(e);
             if let Ent::Mob(r) = e {
@@ -3253,15 +3574,13 @@ fn effect(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 match (one, any) {
                     (Some(x), true) => o.ok("commands.effect.success.removed", sv![format!("%{}", effect_key(x)), name]),
                     (Some(x), false) => o.err("commands.effect.failure.notActive", sv![format!("%{}", effect_key(x)), name]),
-                    (None, true) => o.ok("commands.effect.success.removed.all", sv![name]),
+                    (None, true) => all_ok.push(name),
                     (None, false) => o.err("commands.effect.failure.notActive.all", sv![name]),
                 }
                 continue;
             }
-            let Ent::Player(id) = e else {
-                o.err("commands.effect.failure.notAMob", sv![name]);
-                continue;
-            };
+            // 落ちている物などは、消すときは何も言わない（12/22 BDS）
+            let Ent::Player(id) = e else { continue };
             let s = w.sessions.get_mut(&id).unwrap();
             match one {
                 Some(eid) => {
@@ -3276,14 +3595,22 @@ fn effect(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                         o.err("commands.effect.failure.notActive.all", sv![name]);
                     } else {
                         s.clear_effects();
-                        o.ok("commands.effect.success.removed.all", sv![name]);
+                        all_ok.push(name);
                     }
                 }
             }
         }
+        if !all_ok.is_empty() {
+            o.ok("commands.effect.success.removed.all", sv![all_ok.join(", ")]);
+            o.success += all_ok.len() as u32 - 1;
+        }
         return;
     }
-    let Some(eid) = super::effects::id_of(&what) else { return o.err("commands.effect.notFound", sv![what]) };
+    // 知らない名前・minecraft: 付きは構文の誤り（12/22 BDS）
+    let Some(eid) = super::effects::id_of(&what).filter(|_| !what.contains(':')) else {
+        a.i -= 1;
+        return syntax(a, o);
+    };
     // 秒（既定 30・最大 1000000）か infinite
     let secs: Option<i32> = if a.eat("infinite") {
         None
@@ -3319,44 +3646,45 @@ fn effect(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         return syntax(a, o);
     }
     let key = format!("%{}", effect_key(eid));
+    // 瞬間の効果の数は tick として受ける（20 で割った秒を返す: 省略 = 30 → 1・5 → 0。12/22 BDS）
+    let shown = |n: i32| if super::effects::is_instant(eid) { n / 20 } else { n };
+    let mut not_mob: Vec<String> = vec![];
     for e in ts {
         let name = w.name(e);
         if let Ent::Mob(r) = e {
             let Some(m) = w.ents.mobs.list.get_mut(&r) else { continue };
+            let m_dead = m.dead.is_some();
             let ok = match secs {
-                Some(0) if !super::effects::is_instant(eid) => m.remove_effect(eid, w.out),
+                Some(0) => m.remove_effect(eid, w.out),
                 // /effect は今の効果より弱く・短くても上書きする（12/8 BDS で確かめた）
                 Some(n) => m.add_effect(eid, amp, n * 20, !hide, w.out) || (m.remove_effect(eid, w.out) && m.add_effect(eid, amp, n * 20, !hide, w.out)),
                 None => m.add_effect(eid, amp, -1, !hide, w.out) || (m.remove_effect(eid, w.out) && m.add_effect(eid, amp, -1, !hide, w.out)),
             };
-            let secs = if super::effects::is_instant(eid) { secs.map(|_| 0) } else { secs };
             match (secs, ok) {
+                // 0 秒は、付いていなくても「外した」（12/22 BDS）。効かない相手（ゾンビに毒）でも成功と返す
+                (Some(0), _) => o.ok("commands.effect.success.removed", sv![key, name]),
+                (Some(n), false) if !m_dead => o.ok("commands.effect.success", sv![key, amp, name, shown(n)]),
                 (_, false) => o.err("commands.effect.failure.notActive", sv![key, name]),
-                (Some(0), true) if !super::effects::is_instant(eid) => o.ok("commands.effect.success.removed", sv![key, name]),
-                (Some(n), true) => o.ok("commands.effect.success", sv![key, amp, name, n]),
+                (Some(n), true) => o.ok("commands.effect.success", sv![key, amp, name, shown(n)]),
                 (None, true) => o.ok("commands.effect.success.infinite", sv![key, amp, name]),
             }
             continue;
         }
         let Ent::Player(id) = e else {
-            o.err("commands.effect.failure.notAMob", sv![name]);
+            not_mob.push(name);
             continue;
         };
         let s = w.sessions.get_mut(&id).unwrap();
         match secs {
-            // 0 秒はその効果を消す（BDS と同じ）
+            // 0 秒はその効果を消す（BDS と同じ。付いていなくても成功。12/22）
             Some(0) => {
-                if s.remove_effect(eid) {
-                    o.ok("commands.effect.success.removed", sv![key, name]);
-                } else {
-                    o.err("commands.effect.failure.notActive", sv![key, name]);
-                }
+                s.remove_effect(eid);
+                o.ok("commands.effect.success.removed", sv![key, name]);
             }
             Some(n) => {
                 // /effect は今の効果より弱く・短くても上書きする。瞬間の効果の秒は 0 と返す（12/8 BDS で確かめた）
                 if s.add_effect(eid, amp, n * 20, !hide) || (!s.dead && s.remove_effect(eid) && s.add_effect(eid, amp, n * 20, !hide)) {
-                    let n = if super::effects::is_instant(eid) { 0 } else { n };
-                    o.ok("commands.effect.success", sv![key, amp, name, n]);
+                    o.ok("commands.effect.success", sv![key, amp, name, shown(n)]);
                 } else {
                     o.err("commands.effect.failure.notActive", sv![key, name]);
                 }
@@ -3370,6 +3698,10 @@ fn effect(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             }
         }
     }
+    // モブでない相手は最後にまとめて（12/22 BDS）
+    if !not_mob.is_empty() {
+        o.err("commands.effect.failure.notAMob", sv![not_mob.join(", ")]);
+    }
 }
 
 /// DamageCause（commands.json の enum）→ 死因の翻訳キーと、火か。
@@ -3379,7 +3711,7 @@ const MOB_CAUSES: &[&str] = &[
     "block_explosion", "anvil", "falling_block", "fireworks", "thorns", "projectile", "entity_attack", "mace_smash", "override", "self_destruct",
 ];
 
-fn damage_cause(c: &str) -> Option<(&'static str, bool)> {
+pub fn damage_cause(c: &str) -> Option<(&'static str, bool)> {
     Some(match c {
         "lava" => ("death.attack.lava", true),
         "fire" | "campfire" | "soul_campfire" => ("death.attack.inFire", true),
@@ -3423,17 +3755,14 @@ fn damage(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let mut cause: &'static str = "none";
     // 防具で減る原因（BDS 1.26.66 で鉄の防具を着て /damage 10 を受けて測った。減らない: fall・magic・fire_tick・drowning・starve・wither・
     // freezing・fly_into_wall・sonic_boom・override・void。原因なしは減る）
-    let mut armour = true;
+    let (mut armour, mut resisted) = (true, true);
     let (key, fire) = match a.next() {
         Some(c) => match damage_cause(&c) {
             Some(k) => {
                 // モブの damage_sensor と比べる名前（BDS の cause）
                 cause = MOB_CAUSES.iter().find(|x| **x == c.as_str()).copied().unwrap_or("none");
-                armour = matches!(
-                    c.as_str(),
-                    "none" | "entity_attack" | "projectile" | "fire" | "campfire" | "soul_campfire" | "lava" | "magma" | "contact" | "lightning" | "entity_explosion" | "block_explosion"
-                        | "fireworks" | "thorns" | "mace_smash" | "anvil" | "falling_block" | "stalactite" | "stalagmite" | "ram_attack" | "charging" | "piston"
-                );
+                armour = super::survival::cause_armour(&c);
+                resisted = super::survival::cause_resisted(&c);
                 k
             }
             None => {
@@ -3473,7 +3802,13 @@ fn damage(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             // モブ: 体力を減らす（0 になれば次の tick に死ぬ。ドロップあり）
             // 殴った人がプレイヤーなら、プレイヤーが倒した扱い（ドロップ・経験値・隊長の瓶）
             let hit = super::mobs::Hit { player: by_player, fire, from, kb: 0.0, cause };
-            let stand = w.ents.mobs.list.get(&r).is_some_and(|m| m.stand.is_some());
+            // 相手を書かない /damage は防具立てに効かない（12/22 BDS: failed）
+            let is_stand = w.ents.mobs.list.get(&r).is_some_and(|m| m.stand.is_some());
+            if is_stand && attacker.is_none() {
+                ngn.push(name);
+                continue;
+            }
+            let stand = is_stand;
             // 殴られた直後の無敵（10 tick）で減らなくても BDS は success（12/8 BDS で続けて打って確かめた）
             let cooling = w.ents.mobs.list.get(&r).is_some_and(|m| m.dead.is_none() && m.age < m.immune_until && amount > 0);
             let dealt = w.ents.mobs.list.get_mut(&r).map(|m| m.hurt(amount as f32, &hit, w.out)).unwrap_or(0.0);
@@ -3484,7 +3819,8 @@ fn damage(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 }
             }
             // 防具立ては体力が減らない（揺れる・壊れる）が、BDS は success を返す（entity_attack で確かめた）
-            if dealt > 0.0 || stand || cooling {
+            // 0 の傷も success（12/22 BDS。ゾンビ）
+            if dealt > 0.0 || stand || cooling || amount == 0 {
                 okn.push(name);
             } else {
                 ngn.push(name);
@@ -3499,8 +3835,8 @@ fn damage(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         // 殴った人が居れば、殴られた形（death.attack.player・防具で減る）
         let src = match &attacker {
             Some(n) if key == "death.attack.mob" || key == "death.attack.generic" => super::survival::Source::player(n),
-            Some(n) => super::survival::Source { attacker: Some(n.clone()), ..super::survival::Source::new(key, armour, true, fire) },
-            None => super::survival::Source::new(key, armour, true, fire),
+            Some(n) => super::survival::Source { attacker: Some(n.clone()), ..super::survival::Source::new(key, armour, resisted, fire) },
+            None => super::survival::Source::new(key, armour, resisted, fire),
         };
         if super::survival::hurt(s, w.shared, amount as f32, src) > 0.0 {
             okn.push(name);

@@ -106,9 +106,8 @@ fn line_targets(sessions: &HashMap<ConnId, Session>, ents: &Entities, shared: &S
         if m.dim != me.dim || m.health <= 0.0 || m.dead.is_some() || m.hang.is_some() {
             continue;
         }
-        let dd = m.def();
-        let hw = dd.width / 2.0;
-        test(*rid, [m.pos[0] - hw, m.pos[1], m.pos[2] - hw], [m.pos[0] + hw, m.pos[1] + dd.height, m.pos[2] + hw], false);
+        let hw = m.size().0 / 2.0;
+        test(*rid, [m.pos[0] - hw, m.pos[1], m.pos[2] - hw], [m.pos[0] + hw, m.pos[1] + m.size().1, m.pos[2] + hw], false);
     }
     v.sort_by(|a, b| a.1.total_cmp(&b.1));
     v.into_iter().map(|x| (x.0, x.2)).collect()

@@ -4,22 +4,43 @@
     // 1 tick 進める（予定・ジョブ）。ジョブは残り時間（ms）まで。
     g.__karo_tick = function (tick, jobBudgetMs) {
         currentTick = tick;
-        for (const [id, r] of runs) {
-            if (r.at > tick) continue;
-            if (r.every) r.at = tick + r.every; else runs.delete(id);
-            try {
-                const x = r.fn();
-                if (x && typeof x.then === "function") x.then(undefined, (e) => console.error("[system.run]", e));
-            } catch (e) { console.error("[system.run]", e); }
-        }
-        if (jobs.size) {
-            const until = Date.now() + jobBudgetMs;
-            for (const [id, gen] of jobs) {
+        const due = () => {
+            for (const [id, r] of runs) {
+                if (r.at > tick) continue;
+                if (r.every) r.at = tick + r.every; else runs.delete(id);
                 try {
-                    do { if (gen.next().done) { jobs.delete(id); break; } } while (Date.now() < until);
-                } catch (e) { jobs.delete(id); console.error("[system.runJob]", e); }
-                if (Date.now() >= until) break;
+                    const x = r.fn();
+                    if (x && typeof x.then === "function") x.then(undefined, (e) => console.error("[system.run]", e));
+                } catch (e) { console.error("[system.run]", e); }
             }
+        };
+        due();
+        if (jobs.size) {
+            // 仕事は 1 歩ずつ順に回す（BDS 1.26.70.3: 待っているだけの仕事があっても、ほかの仕事は同じ tick に進む。
+            // 前は 1 つめが持ち時間を使い切り、2 つめ以降が 1 歩も進まなかった）。止まった所の次から、次の tick に続ける
+            const until = Date.now() + jobBudgetMs, n0 = nextRunId;
+            // 仕事の中で始めた仕事は次の tick から（BDS 1.26.70.3）
+            const now = new Set(jobs.keys());
+            inJob = true;
+            out: while (now.size) {
+                for (const id of now) if (!jobs.has(id)) now.delete(id); // clearJob で消された
+                for (const id of [...jobs.keys()].filter((i) => now.has(i))) {
+                    const gen = jobs.get(id);
+                    if (!gen) { now.delete(id); continue; }
+                    let over;
+                    try {
+                        // 1 つだけなら続けて回す
+                        do { if (gen.next().done) { jobs.delete(id); now.delete(id); break; } } while (!(over = Date.now() >= until) && now.size === 1);
+                    } catch (e) { jobs.delete(id); now.delete(id); console.error("[system.runJob]", e); }
+                    if (over || Date.now() >= until) {
+                        if (jobs.size > 1 && jobs.delete(id)) jobs.set(id, gen);
+                        break out;
+                    }
+                }
+            }
+            inJob = false;
+            // 仕事の中の system.run・runTimeout(0)・runInterval(0) は同じ tick に動く（BDS 1.26.70.3）
+            if (nextRunId !== n0) due();
         }
         return runs.size + jobs.size;
     };

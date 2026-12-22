@@ -154,7 +154,7 @@ mod ui;
 mod net;
 mod inventory;
 mod block;
-mod query;
+pub(crate) mod query;
 mod system;
 pub mod admin;
 pub(crate) mod events;

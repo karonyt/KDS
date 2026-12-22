@@ -19,9 +19,8 @@
         });
         const emit0 = g.__karo_emit;
         g.__karo_emit = function (name, json) {
-            const r = emit0(name, json);
             const W = world._after;
-            // 爆発のあとに、壊れたブロックごとの blockExplode
+            // 爆発: 壊れたブロックごとの blockExplode → explosion の順（BDS 1.26.70.3）
             if (name === "WorldAfterEvents.explosion" && W.blockExplode._subs.length) {
                 const a = JSON.parse(json);
                 for (const bd of a.blocks ?? []) {
@@ -29,6 +28,7 @@
                     W.blockExplode._fire({ block: b, dimension: b?.dimension, explodedBlockPermutation: P_(bd), source: E_(a.source) });
                 }
             }
+            const r = emit0(name, json);
             // 的（target）に当たった飛び道具 → targetBlockHit（強さは真ん中からの近さ）
             if (name === "WorldAfterEvents.projectileHitBlock" && W.targetBlockHit._subs.length) {
                 const a = JSON.parse(json);
@@ -60,9 +60,12 @@
                     // その tick の分がまとめて来る。登録の無いパックは読まずに捨てる
                     if (!W1.bcBits) return 0;
                     for (const a of JSON.parse(json)) {
-                        const b = B_(a.block);
+                        // onBreak の block は今そこにある物（空気）を見せる（BDS 1.26.70.3）
+                        const b = B_(a.k === "onBreak" ? { ...a.block, r: undefined } : a.block);
                         if (b) W1.bcFire(P_(a.block), a.k, { block: b, dimension: b.dimension, entity: E_(a.e), fallDistance: a.fall,
-                            powerLevel: a.pw, previousPowerLevel: a.prev, firstUpdate: a.first, previousPermutation: a.pp !== undefined ? P_({ r: a.pp }) : undefined });
+                            powerLevel: a.pw, previousPowerLevel: a.prev, firstUpdate: a.first, previousPermutation: a.pp !== undefined ? P_({ r: a.pp }) : undefined,
+                            previousBlock: a.pb !== undefined ? P_({ r: a.pb }) : undefined, brokenBlockPermutation: a.k === "onBreak" ? P_(a.block) : undefined,
+                            getChanges: a.ch && (() => a.ch.map(([direction, o, n]) => ({ blockPermutation: P_({ r: n }), previousPermutation: P_({ r: o }), direction }))) });
                     }
                     return 0;
                 }
@@ -89,11 +92,6 @@
                             const b = B_(bd), old = P_(bd);
                             W1.bcFire(old, "onBreak", { block: b, dimension: b?.dimension, brokenBlockPermutation: old, entitySource: E_(a.source), blockDestructionSource: "Explosion" });
                         }
-                        break;
-                    }
-                    case "WorldAfterEvents.playerPlaceBlock": {
-                        const a = JSON.parse(json), b = B_(a.block);
-                        if (b) W1.bcFire(b.permutation, "onPlace", { block: b, dimension: b.dimension, previousBlock: BlockPermutation.resolve("minecraft:air") });
                         break;
                     }
                 }

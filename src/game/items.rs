@@ -181,13 +181,38 @@ pub type Outcome = (Vec<(String, u32, u8)>, f32);
 enum DropFix {
     /// 何も落とさない（強化された深層岩・実の無いスイートベリーの低木）
     Nothing,
+    // ---- ここから BDS 1.26.70.3 の実測（12/22 par-loot。模擬プレイヤーで壊した結果と LootTableManager の答えが一致した。1 つ 4000 回）
+    /// 葉（苗・リンゴも出るか）。苗 5%・6.25%・8.33%・10%、棒 2%・2.5%・3.33%・10%、リンゴ 0.5%・0.56%・0.63%・0.83%（幸運 0〜3）を別々に引く。1 つずつ
+    Leaves(Option<&'static str>, bool),
+    /// 草・シダ: ハサミでそのもの（名前・数）、ほかは幸運・シルクタッチによらず 12.5% で小麦の種 1 つ
+    Grass(&'static str, u8),
+    /// 枯れ木: ハサミでそのもの、ほかは（シルクタッチでも）棒 0〜2
+    DeadBush,
+    /// 最小〜最大の乱数の数（名前・最小・最大・幸運の段だけ 0〜L を足すか・シルクタッチでも同じか）
+    Range(&'static str, u8, u8, bool, bool),
+    /// 育ちきった小麦・ビートルート: 実（最大数）と、種を（3＋幸運）回 8/15 で 1 つずつ
+    Grain(&'static str, u8, &'static str),
+    /// 育ちきったニンジン・ジャガイモ: 1＋（3＋2×幸運）回 8/15。ジャガイモは毒のジャガイモが別に 2%
+    Root(&'static str, bool),
+    /// きらめくブラックストーン: 10%・14.3%・25%・100% で金塊 2〜5
+    Gilded,
+    /// 積もった雪の段（height 0〜7）: 雪玉 1・1・1・2・2・3・3・4、シルクタッチは段の数だけの雪（8 段は雪ブロック）
+    SnowLayer(u8),
+    /// コーラスの茎: 何で壊しても 50% で実 1 つ
+    HalfChorus,
+    /// 決まった物いくつか（シルクタッチでも同じ）
+    List(&'static [(&'static str, u8)]),
+    /// シルクタッチで決まった数（名前・数）。素手は表のまま
+    SilkN(&'static str, u8),
+    /// シルクタッチでも素手と同じ物（壁の看板・リピーター・点いたランプなど。前は中のブロックが物になって落ちた）
+    SilkSame,
     /// アメジストの塊: ツルハシで 4・ほかは 2
     Amethyst,
     /// キノコブロック: 0〜2 個（−6〜2 の乱数を 0 で切る）
     Mushroom(&'static str),
     /// メロン・カボチャの茎: 3 回、(growth+1)/15 の確率で種 1 つ
     Stem(&'static str, u8),
-    /// ツイスティングバイン・ウィーピングバイン: ハサミ・シルクタッチ以外は 33%
+    /// ツイスティングバイン・ウィーピングバイン: 33%・55%・77%・100%（幸運 0〜3）。シルクタッチは必ず
     Vines,
     /// クモの巣: 剣で糸・ハサミで巣・ほかは無し
     Web,
@@ -212,8 +237,6 @@ enum Fortune {
     Ore,
     /// 0〜L 個を足す（上限つき。0 = 上限なし）（uniform_bonus_count）
     Uniform(u8),
-    /// 育ちきった作物: 種・作物を L 回 4/7 で 1 つずつ足す（binomial_with_bonus_count）
-    Crop,
     /// 砂利: 火打石の出る割合 10%・14%・25%・100%
     Gravel,
 }
@@ -244,6 +267,8 @@ pub struct Tables {
     pub drop_table: Vec<Vec<Outcome>>,
     /// 落とす物の表（dragonfly）が BDS と違うブロックの直し（ブロックの番号 → 決まり）
     drop_fix: HashMap<u32, DropFix>,
+    /// 2 マスの物の上の半分（道具を問わない壊れ方では落とさず、残った下の半分が崩れて 1 つ落とす）
+    upper_half: std::collections::HashSet<u32>,
     /// 幸運（fortune）で増えるブロック（ブロックの番号 → 増え方）
     fortune: HashMap<u32, Fortune>,
     pub recipes: HashMap<u32, Recipe>,
@@ -527,6 +552,7 @@ impl Tables {
             let states = states_from_json(&b["states"]);
             let hash = crate::data::network_block_hash(name, &states);
             let drops = |k: &str| b["drops"][k].as_u64().map(|x| x as usize);
+            let (harvest_fix, xp_fix) = props_fix(name.trim_start_matches("minecraft:"));
             let p = BlockProps {
                 hardness: b["hardness"].as_f64().unwrap_or(-1.0) as f32,
                 blast: b["blast"].as_f64().unwrap_or(0.0) as f32,
@@ -581,6 +607,16 @@ impl Tables {
             };
             // シュルカーボックスは表（dragonfly）に当たりの箱が無く、投げた物・落ちた物がすり抜けていた（12/17 運営）。閉じた箱は丸ごと 1 マス
             let mut p = p;
+            if let Some((tool, lv)) = harvest_fix {
+                p.harvest = std::iter::once((tool.to_string(), lv)).collect();
+                // 泥レンガは「速く掘れる道具」も表に無い（BDS: 木のつるはしで 24 tick・素手 151 tick）
+                if tool != "hand" && !p.effective.iter().any(|e| e == tool) {
+                    p.effective.push(tool.to_string());
+                }
+            }
+            if let Some(x) = xp_fix {
+                p.xp = x;
+            }
             if p.boxes.is_empty() && name.ends_with("shulker_box") {
                 p.boxes = vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
             }
@@ -650,21 +686,23 @@ impl Tables {
         // 落とす物の表の直し
         let mut drop_fix = HashMap::new();
         let mut fortune = HashMap::new();
+        let mut upper_half = std::collections::HashSet::new();
         for b in df["blocks"].as_array().into_iter().flatten() {
             let name = b["name"].as_str().unwrap_or("");
             let states = states_from_json(&b["states"]);
             let int = |k: &str| states.int(k).unwrap_or(0) as u8;
+            // 背の高い草・大きなシダは上下どちらも種を引く。ペールモスのカーペットの upper_block_bit は 2 マスの物ではない
+            if int("upper_block_bit") == 1 && !matches!(name, "minecraft:tall_grass" | "minecraft:large_fern" | "minecraft:pale_moss_carpet") {
+                upper_half.insert(crate::data::network_block_hash(name, &states));
+            }
             let f = match name.trim_start_matches("minecraft:") {
                 "coal_ore" | "deepslate_coal_ore" | "diamond_ore" | "deepslate_diamond_ore" | "emerald_ore" | "deepslate_emerald_ore" | "lapis_ore" | "deepslate_lapis_ore"
                 | "quartz_ore" | "nether_gold_ore" | "copper_ore" | "deepslate_copper_ore" | "iron_ore" | "deepslate_iron_ore" | "gold_ore" | "deepslate_gold_ore"
                 | "amethyst_cluster" => Some(Fortune::Ore),
                 "redstone_ore" | "lit_redstone_ore" | "deepslate_redstone_ore" | "lit_deepslate_redstone_ore" => Some(Fortune::Uniform(0)),
                 "glowstone" => Some(Fortune::Uniform(4)),
-                "sea_lantern" => Some(Fortune::Uniform(5)),
                 "melon_block" => Some(Fortune::Uniform(9)),
                 "nether_wart" if int("age") >= 3 => Some(Fortune::Uniform(0)),
-                "wheat" | "carrots" | "potatoes" if int("growth") >= 7 => Some(Fortune::Crop),
-                "beetroot" if int("growth") >= 7 => Some(Fortune::Crop),
                 "gravel" => Some(Fortune::Gravel),
                 _ => None,
             };
@@ -680,29 +718,88 @@ impl Tables {
                 "melon_stem" => DropFix::Stem("minecraft:melon_seeds", int("growth")),
                 "pumpkin_stem" => DropFix::Stem("minecraft:pumpkin_seeds", int("growth")),
                 "twisting_vines" | "weeping_vines" => DropFix::Vines,
-                "tall_grass" => DropFix::Plant("minecraft:short_grass", 2, 0),
-                "large_fern" => DropFix::Plant("minecraft:fern", 2, 0),
-                "fern" => DropFix::Plant("minecraft:fern", 1, 0),
+                "oak_leaves" => DropFix::Leaves(Some("minecraft:oak_sapling"), true),
+                "dark_oak_leaves" => DropFix::Leaves(Some("minecraft:dark_oak_sapling"), true),
+                "birch_leaves" => DropFix::Leaves(Some("minecraft:birch_sapling"), false),
+                "spruce_leaves" => DropFix::Leaves(Some("minecraft:spruce_sapling"), false),
+                "jungle_leaves" => DropFix::Leaves(Some("minecraft:jungle_sapling"), false),
+                "acacia_leaves" => DropFix::Leaves(Some("minecraft:acacia_sapling"), false),
+                "cherry_leaves" => DropFix::Leaves(Some("minecraft:cherry_sapling"), false),
+                "pale_oak_leaves" => DropFix::Leaves(Some("minecraft:pale_oak_sapling"), false),
+                "orange_poplar_leaves" | "red_poplar_leaves" | "yellow_poplar_leaves" => DropFix::Leaves(Some("minecraft:poplar_sapling"), false),
+                "azalea_leaves" => DropFix::Leaves(Some("minecraft:azalea"), false),
+                "azalea_leaves_flowered" => DropFix::Leaves(Some("minecraft:flowering_azalea"), false),
+                "mangrove_leaves" => DropFix::Leaves(None, false),
+                "short_grass" => DropFix::Grass("minecraft:short_grass", 1),
+                "tall_grass" => DropFix::Grass("minecraft:short_grass", 2),
+                "fern" => DropFix::Grass("minecraft:fern", 1),
+                "large_fern" => DropFix::Grass("minecraft:fern", 2),
+                "sweet_berry_bush" if int("growth") == 2 => DropFix::Range("minecraft:sweet_berries", 1, 2, true, true),
+                "sweet_berry_bush" => DropFix::Range("minecraft:sweet_berries", 2, 3, true, true),
+                "creaking_heart" => DropFix::Range("minecraft:resin_clump", 1, 3, true, false),
+                // 表は 200 回引いた割合で少しずつ偏っていた。最小〜最大が同じ割合（幸運は上の Fortune で足す）
+                "nether_wart" if int("age") >= 3 => DropFix::Range("minecraft:nether_wart", 2, 4, false, true),
+                "melon_block" => DropFix::Range("minecraft:melon_slice", 3, 7, false, false),
+                "glowstone" => DropFix::Range("minecraft:glowstone_dust", 2, 4, false, false),
+                "redstone_ore" | "lit_redstone_ore" | "deepslate_redstone_ore" | "lit_deepslate_redstone_ore" => DropFix::Range("minecraft:redstone", 4, 5, false, false),
+                "sea_lantern" => DropFix::Range("minecraft:prismarine_crystals", 2, 3, false, false),
+                "wheat" if int("growth") >= 7 => DropFix::Grain("minecraft:wheat", 1, "minecraft:wheat_seeds"),
+                "beetroot" if int("growth") >= 7 => DropFix::Grain("minecraft:beetroot", 2, "minecraft:beetroot_seeds"),
+                "carrots" if int("growth") >= 7 => DropFix::Root("minecraft:carrot", false),
+                "potatoes" if int("growth") >= 7 => DropFix::Root("minecraft:potato", true),
+                "cocoa" if int("age") >= 2 => DropFix::Always("minecraft:cocoa_beans", 3, true),
+                "gilded_blackstone" => DropFix::Gilded,
+                "snow_layer" => DropFix::SnowLayer(int("height")),
+                "chorus_plant" => DropFix::HalfChorus,
+                "wildflowers" => DropFix::Always("minecraft:wildflowers", int("growth") + 1, true),
+                "leaf_litter" => DropFix::Always("minecraft:leaf_litter", int("growth") + 1, true),
+                "ice_crystal" => DropFix::Always("minecraft:ice_crystal", 1, true),
+                "icicle" => DropFix::Always("minecraft:icicle", 1, true),
+                "cave_vines_body_with_berries" | "cave_vines_head_with_berries" => DropFix::Always("minecraft:glow_berries", 1, true),
+                "composter" if int("composter_fill_level") >= 8 => DropFix::List(&[("minecraft:composter", 1), ("minecraft:bone_meal", 1)]),
+                "netherreactor" => DropFix::List(&[("minecraft:diamond", 3), ("minecraft:iron_ingot", 6)]),
+                "torchflower_crop" => DropFix::SilkAs("minecraft:torchflower_seeds"),
+                "pitcher_crop" if int("growth") >= 4 => DropFix::SilkAs("minecraft:pitcher_plant"),
+                "brittle_ice" => DropFix::SilkAs("minecraft:brittle_ice"),
+                "ender_chest" => DropFix::SilkAs("minecraft:ender_chest"),
+                "calibrated_sculk_sensor" => DropFix::SilkAs("minecraft:calibrated_sculk_sensor"),
+                "infested_cobblestone" => DropFix::SilkAs("minecraft:cobblestone"),
+                "infested_stone_bricks" => DropFix::SilkAs("minecraft:stone_bricks"),
+                "infested_mossy_stone_bricks" => DropFix::SilkAs("minecraft:mossy_stone_bricks"),
+                "infested_cracked_stone_bricks" => DropFix::SilkAs("minecraft:cracked_stone_bricks"),
+                "infested_chiseled_stone_bricks" => DropFix::SilkAs("minecraft:chiseled_stone_bricks"),
+                "tube_coral_fan" | "tube_coral_wall_fan" => DropFix::SilkAs("minecraft:tube_coral_fan"),
+                "brain_coral_fan" | "brain_coral_wall_fan" => DropFix::SilkAs("minecraft:brain_coral_fan"),
+                "bubble_coral_fan" | "bubble_coral_wall_fan" => DropFix::SilkAs("minecraft:bubble_coral_fan"),
+                "fire_coral_fan" | "fire_coral_wall_fan" => DropFix::SilkAs("minecraft:fire_coral_fan"),
+                "horn_coral_fan" | "horn_coral_wall_fan" => DropFix::SilkAs("minecraft:horn_coral_fan"),
+                "dead_tube_coral_fan" | "dead_tube_coral_wall_fan" => DropFix::SilkAs("minecraft:dead_tube_coral_fan"),
+                "dead_brain_coral_fan" | "dead_brain_coral_wall_fan" => DropFix::SilkAs("minecraft:dead_brain_coral_fan"),
+                "dead_bubble_coral_fan" | "dead_bubble_coral_wall_fan" => DropFix::SilkAs("minecraft:dead_bubble_coral_fan"),
+                "dead_fire_coral_fan" | "dead_fire_coral_wall_fan" => DropFix::SilkAs("minecraft:dead_fire_coral_fan"),
+                "dead_horn_coral_fan" | "dead_horn_coral_wall_fan" => DropFix::SilkAs("minecraft:dead_horn_coral_fan"),
+                "unpowered_comparator" | "powered_comparator" | "unpowered_repeater" | "powered_repeater" | "daylight_detector_inverted" | "lit_redstone_lamp" | "underwater_tnt" | "petrified_oak_slab" => DropFix::SilkSame,
+                n if n.ends_with("wall_sign") => DropFix::SilkSame,
                 "short_dry_grass" => DropFix::Plant("minecraft:short_dry_grass", 1, 1),
                 "tall_dry_grass" => DropFix::Plant("minecraft:tall_dry_grass", 1, 1),
-                "deadbush" => DropFix::Plant("minecraft:deadbush", 1, 0),
+                "deadbush" => DropFix::DeadBush,
                 "hanging_roots" => DropFix::Plant("minecraft:hanging_roots", 1, 1),
                 "bush" => DropFix::Plant("minecraft:bush", 1, 1),
                 "pale_hanging_moss" => DropFix::Plant("minecraft:pale_hanging_moss", 1, 1),
                 "seagrass" => DropFix::Plant("minecraft:seagrass", 1, 0),
-                // 小さなドリップリーフ: ハサミだけが自分を落とす（下半分だけ。上半分は 0 で、2 つ落ちない）
-                // minecraft.wiki「Small Dripleaf」: Shears are the only tool that drops the block itself
-                "small_dripleaf_block" => DropFix::Plant("minecraft:small_dripleaf_block", if int("upper_block_bit") == 1 { 0 } else { 1 }, 0),
+                // 小さなドリップリーフ: ハサミだけが自分を落とす（minecraft.wiki「Small Dripleaf」: Shears are the only tool that drops the block itself）。
+                // 上下どちらを壊しても 1 つ（もう半分は落とさずに消える）。
+                // BDS 1.26.70.3 で半分だけ置いて壊すと、上半分は 1 つ・下半分は 0（4 回ずつ）。両方そろった株の下を壊したときは測っていないので、下も 1 つのまま
+                "small_dripleaf_block" => DropFix::Plant("minecraft:small_dripleaf_block", 1, 0),
                 "glow_lichen" => DropFix::Plant("minecraft:glow_lichen", (states.int("multi_face_direction_bits").unwrap_or(0) as u32).count_ones() as u8, 0),
                 "sculk_vein" => DropFix::Plant("minecraft:sculk_vein", 0, (states.int("multi_face_direction_bits").unwrap_or(0) as u32).count_ones() as u8),
                 "infested_stone" => DropFix::SilkAs("minecraft:stone"),
                 "infested_deepslate" => DropFix::SilkAs("minecraft:deepslate"),
-                "turtle_egg" => DropFix::SilkAs("minecraft:turtle_egg"),
+                "turtle_egg" => DropFix::SilkN("minecraft:turtle_egg", match states.str("turtle_egg_count") { Some("two_egg") => 2, Some("three_egg") => 3, Some("four_egg") => 4, _ => 1 }),
                 "bee_nest" => DropFix::SilkAs("minecraft:bee_nest"),
                 "chiseled_bookshelf" => DropFix::SilkAs("minecraft:chiseled_bookshelf"),
                 "mushroom_stem" => DropFix::SilkAs("minecraft:mushroom_stem"),
                 "resin_clump" => DropFix::Always("minecraft:resin_clump", (states.int("multi_face_direction_bits").unwrap_or(0) as u32).count_ones() as u8, true),
-                "creaking_heart" => DropFix::Always("minecraft:resin_clump", 3, false),
                 "snow" => DropFix::NeedShovel,
                 "sculk" => DropFix::SilkAs("minecraft:sculk"),
                 "sculk_catalyst" => DropFix::SilkAs("minecraft:sculk_catalyst"),
@@ -716,9 +813,21 @@ impl Tables {
                 "petrified_oak_double_slab" => DropFix::TwoOakSlabs,
                 _ => continue,
             };
-            drop_fix.insert(crate::data::network_block_hash(name, &states), fix);
+            // 26.70 で増えた状態（リピーターの locked）は、上の blocks と同じくどちらの値にも付ける
+            match crate::data::added_state(name).filter(|k| states.get(k).is_none()) {
+                Some(k) => {
+                    for v in 0..2 {
+                        let mut s = states.clone();
+                        s.insert(k, Value::Byte(v));
+                        drop_fix.insert(crate::data::network_block_hash(name, &s), fix);
+                    }
+                }
+                None => {
+                    drop_fix.insert(crate::data::network_block_hash(name, &states), fix);
+                }
+            }
         }
-        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, fortune, recipes: HashMap::new(), user_data_recipes: Default::default(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), addon_foods: HashMap::new(), replaced: Default::default(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
+        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, upper_half, fortune, recipes: HashMap::new(), user_data_recipes: Default::default(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), addon_foods: HashMap::new(), replaced: Default::default(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
         t.load_recipes(&v.recipes, remap);
         t.load_creative(creative);
         // クリエイティブの一覧の見本のうち、BDS が /give・落とし物・ブロックを選ぶ（ピック）で使わない状態の物は、BDS の使う状態に直す。
@@ -960,11 +1069,19 @@ impl Tables {
     }
 
     /// 壊したときのドロップ（持っている道具で）。
-    /// 爆発で壊れたブロックの落とす物（道具・シルクタッチを問わない通常のドロップ。経験値なし）
-    pub fn drops_explosion(&self, hash: u32, rng: &mut Rng) -> Vec<Stack> {
-        let Some(p) = self.blocks.get(&hash) else { return vec![] };
-        let Some(idx) = p.drops[0] else { return vec![] };
-        self.pick_drops(idx, rng)
+    /// 爆発で壊れたブロックの落とす物。中身は destroy と同じ（BDS 1.26.70.3: ツタは無し・クモの巣は糸・雪は雪玉。12/22 par-loot）。
+    /// power = 強さで減らすときの強さ（減らさない TNT・ウィザーは None）。減らし方は blast_decay
+    pub fn drops_explosion(&self, hash: u32, name: &str, power: Option<f32>, rng: &mut Rng) -> Vec<Stack> {
+        let mut out = self.drops_with_right_tool(hash, rng);
+        let times = blast_decay(name.trim_start_matches("minecraft:"));
+        if let Some(p) = power.filter(|&p| p > 1.0 && times > 0) {
+            let keep = (1.0 / p).powi(times);
+            for st in out.iter_mut() {
+                st.count = (0..st.count).filter(|_| rng.f32() < keep).count() as u8;
+            }
+            out.retain(|st| st.count > 0);
+        }
+        out
     }
 
     fn pick_drops(&self, idx: usize, rng: &mut Rng) -> Vec<Stack> {
@@ -990,15 +1107,13 @@ impl Tables {
 
     /// ピストンが壊したときの落とす物: 道具が要るブロックでも落とす（BDS 1.26.70.3: 銅のドア・ドラゴンの卵・枯れ木・クモの巣が落ちた。
     /// 12/10 までは素手で掘ったのと同じで、道具の要る物は何も落とさなかった）
-    pub fn drops_pushed(&self, hash: u32, rng: &mut Rng) -> Vec<Stack> {
-        let Some(p) = self.blocks.get(&hash) else { return vec![] };
-        if let Some(out) = self.fixed_drops(hash, None, false, false, rng) {
-            return out;
+    /// 12/22 par-loot で全ブロックを押し直すと、destroy と同じ（ツタ・ネザースプラウトは無し・クモの巣は糸・段の雪は雪玉）で、
+    /// 違うのは何も落とさないコーラスの花だけ
+    pub fn drops_pushed(&self, hash: u32, name: &str, rng: &mut Rng) -> Vec<Stack> {
+        if name.trim_start_matches("minecraft:") == "chorus_flower" {
+            return vec![];
         }
-        match p.drops[0] {
-            Some(idx) => self.pick_drops(idx, rng),
-            None => vec![],
-        }
+        self.drops_with_right_tool(hash, rng)
     }
 
     pub fn drops_for(&self, hash: u32, held: Option<&Stack>, rng: &mut Rng) -> (Vec<Stack>, i32) {
@@ -1018,23 +1133,24 @@ impl Tables {
                 || tool.as_ref().is_some_and(|(t, tier)| t == k && *tier >= *lv)
         });
         // シルクタッチで自分自身を落とす物は、道具の種類を問わない（スカルク・アメジストの芽。BDS 1.26.70.3 で測った）
-        let silk_any = silk && matches!(self.drop_fix.get(&hash), Some(DropFix::SilkAs(_) | DropFix::Plant(..)));
+        let silk_any = silk && matches!(self.drop_fix.get(&hash), Some(DropFix::SilkAs(_) | DropFix::SilkN(..) | DropFix::Plant(..)));
         if !harvest && !silk_any {
             return (vec![], 0);
         }
         let which = if shears && p.harvest.iter().any(|(k, _)| k == "shears") && p.effective.iter().any(|e| e == "shears") {
             2
-        } else if silk {
+        } else if silk && self.drop_fix.get(&hash) != Some(&DropFix::SilkSame) {
             1
         } else {
             0
         };
         let xp = if silk { 0 } else { rng.range(p.xp[0], p.xp[1]) };
         let lvl = if silk || which != 0 { 0 } else { held.map(|h| super::enchant::level(h, 18)).unwrap_or(0) };
-        if let Some(out) = self.fixed_drops(hash, tool.as_ref().map(|(t, _)| t.as_str()), shears, silk, rng) {
+        if let Some(out) = self.fixed_drops(hash, tool.as_ref().map(|(t, _)| t.as_str()), shears, silk, lvl, rng) {
             return (self.apply_fortune(hash, lvl, out, rng), xp);
         }
-        let Some(idx) = p.drops[which].or(p.drops[0]) else { return (vec![], 0) };
+        // 落とす物が無くても経験値は出る（スカルク系）
+        let Some(idx) = p.drops[which].or(p.drops[0]) else { return (vec![], xp) };
         let out = self.pick_drops(idx, rng);
         (self.apply_fortune(hash, lvl, out, rng), xp)
     }
@@ -1071,11 +1187,6 @@ impl Tables {
                     let n = c + rng.range(0, lvl);
                     if max > 0 { n.min(max as i32) } else { n }
                 }
-                // 小麦・ビートルートは種だけ・ニンジン・ジャガイモはそのもの（毒のジャガイモは増やさない）
-                Fortune::Crop if matches!(name, "minecraft:wheat_seeds" | "minecraft:beetroot_seeds" | "minecraft:carrot" | "minecraft:potato") => {
-                    c + (0..lvl).filter(|_| rng.f32() < 0.5714).count() as i32
-                }
-                Fortune::Crop => c,
                 Fortune::Gravel => c,
             };
             st.count = n.clamp(0, 64) as u8;
@@ -1084,7 +1195,7 @@ impl Tables {
     }
 
     /// 表が BDS と違うブロックの落とす物（決まりが無い・表のままでよいときは None）
-    fn fixed_drops(&self, hash: u32, tool: Option<&str>, shears: bool, silk: bool, rng: &mut Rng) -> Option<Vec<Stack>> {
+    fn fixed_drops(&self, hash: u32, tool: Option<&str>, shears: bool, silk: bool, lvl: i32, rng: &mut Rng) -> Option<Vec<Stack>> {
         let fix = *self.drop_fix.get(&hash)?;
         let mk = |name: &str, count: i32| -> Vec<Stack> {
             match self.by_name(name) {
@@ -1094,6 +1205,51 @@ impl Tables {
         };
         Some(match fix {
             DropFix::Nothing => vec![],
+            DropFix::Leaves(..) if silk || shears => return None,
+            DropFix::Leaves(sapling, apple) => {
+                let l = lvl.clamp(0, 3) as usize;
+                let mut v = vec![];
+                if let Some(s) = sapling {
+                    if rng.f32() < [0.05, 0.0625, 0.083_333, 0.1][l] {
+                        v.extend(mk(s, 1));
+                    }
+                }
+                if rng.f32() < [0.02, 0.025, 0.033_333, 0.1][l] {
+                    v.extend(mk("minecraft:stick", 1));
+                }
+                if apple && rng.f32() < [0.005, 0.005_556, 0.006_25, 0.008_333][l] {
+                    v.extend(mk("minecraft:apple", 1));
+                }
+                v
+            }
+            DropFix::Grass(name, n) if shears => mk(name, n as i32),
+            DropFix::Grass(..) => mk("minecraft:wheat_seeds", (rng.f32() < 0.125) as i32),
+            DropFix::DeadBush if shears => mk("minecraft:deadbush", 1),
+            DropFix::DeadBush => mk("minecraft:stick", rng.range(0, 2)),
+            DropFix::Range(_, _, _, _, false) if silk => return None,
+            DropFix::Range(name, lo, hi, bonus, _) => mk(name, rng.range(lo as i32, hi as i32) + if bonus { rng.range(0, lvl) } else { 0 }),
+            DropFix::Grain(name, max, seed) => {
+                let mut v = mk(name, rng.range(1, max as i32));
+                v.extend(mk(seed, (0..3 + lvl).filter(|_| rng.f32() < 8.0 / 15.0).count() as i32));
+                v
+            }
+            DropFix::Root(name, poison) => {
+                let mut v = mk(name, 1 + (0..3 + 2 * lvl).filter(|_| rng.f32() < 8.0 / 15.0).count() as i32);
+                if poison && rng.f32() < 0.02 {
+                    v.extend(mk("minecraft:poisonous_potato", 1));
+                }
+                v
+            }
+            DropFix::Gilded if silk => return None,
+            DropFix::Gilded if rng.f32() < [0.1, 0.142_857, 0.25, 1.0][lvl.clamp(0, 3) as usize] => mk("minecraft:gold_nugget", rng.range(2, 5)),
+            DropFix::Gilded => mk("minecraft:gilded_blackstone", 1),
+            DropFix::SnowLayer(h) if silk && h >= 7 => mk("minecraft:snow", 1),
+            DropFix::SnowLayer(h) if silk => mk("minecraft:snow_layer", h as i32 + 1),
+            DropFix::SnowLayer(h) => mk("minecraft:snowball", ((h as i32 + 1) / 2).max(1)),
+            DropFix::HalfChorus => mk("minecraft:chorus_fruit", (rng.f32() < 0.5) as i32),
+            DropFix::List(l) => l.iter().flat_map(|&(n, c)| mk(n, c as i32)).collect(),
+            DropFix::SilkN(name, n) if silk => mk(name, n as i32),
+            DropFix::SilkN(..) | DropFix::SilkSame => return None,
             DropFix::Amethyst if silk => return None,
             DropFix::Amethyst => mk("minecraft:amethyst_shard", if tool == Some("pickaxe") { 4 } else { 2 }),
             DropFix::Mushroom(_) if silk => return None,
@@ -1106,11 +1262,12 @@ impl Tables {
             DropFix::SilkAs(_) => return None,
             DropFix::Always(name, n, with_silk) if with_silk || !silk => mk(name, n as i32),
             DropFix::Always(..) => return None,
-            DropFix::NeedShovel if tool == Some("shovel") || silk => return None,
+            // つるはし・斧のシルクタッチでは何も落ちない（12/22 実測）
+            DropFix::NeedShovel if tool == Some("shovel") => return None,
             DropFix::NeedShovel => vec![],
-            // ハサミは素手と同じ 33%（BDS 1.26.70.3 で測った。シルクタッチだけ必ず落ちる）
+            // ハサミは素手と同じ（BDS 1.26.70.3 で測った。シルクタッチだけ必ず落ちる）
             DropFix::Vines if silk => return None,
-            DropFix::Vines if rng.f32() < 0.33 => return None,
+            DropFix::Vines if rng.f32() < [0.33, 0.55, 0.77, 1.0][lvl.clamp(0, 3) as usize] => return None,
             DropFix::Vines => vec![],
             // シルクタッチだけでは巣は落ちない（剣＋シルクは糸・シャベル＋シルクは何も。BDS 1.26.70.3）
             DropFix::Web if shears => mk("minecraft:web", 1),
@@ -1125,13 +1282,17 @@ impl Tables {
     /// （BDS 1.26.70.3: destroy は石や鉱石も落とす＝道具が要るブロックも掘れた扱い。12/10 tools/use-cmp/drops.py）
     pub fn drops_with_right_tool(&self, hash: u32, rng: &mut Rng) -> Vec<Stack> {
         let Some(p) = self.blocks.get(&hash) else { return vec![] };
+        // ドア・ヒマワリなどの上の半分（BDS 1.26.70.3: destroy・爆発・ピストンのどれで上を壊しても、合わせて 1 つ）
+        if self.upper_half.contains(&hash) {
+            return vec![];
+        }
         // ハサミでしか採れない物（ツタ・ネザースプラウト）は落とさない。クモの巣は糸（BDS）。アメジストの塊は 2（ツルハシなしの数）
         if !p.harvest.is_empty() && p.harvest.iter().all(|(k, _)| k == "shears") {
             return vec![];
         }
         let web = self.drop_fix.get(&hash) == Some(&DropFix::Web);
         let tool = if web { Some("sword") } else if self.drop_fix.get(&hash) == Some(&DropFix::NeedShovel) { Some("shovel") } else { None };
-        if let Some(out) = self.fixed_drops(hash, tool, false, false, rng) {
+        if let Some(out) = self.fixed_drops(hash, tool, false, false, 0, rng) {
             return out;
         }
         match p.drops[0] {
@@ -1202,6 +1363,44 @@ pub fn strip_placer_block(v: &mut Value) -> bool {
         }
     }
     walk(v, &set)
+}
+
+/// 表（dragonfly）と違う、落とすのに要る道具（種類・段）と経験値。
+/// BDS 1.26.70.3（12/22 par-loot）: 道具の種類 × 段の全部で落とし物を見て、壊すのにかかる時間（要る道具でないと 5 倍）でも確かめた。
+/// 経験値は模擬プレイヤーで壊して測った（クォーツ鉱石 2〜5・スカルク 1・ほかのスカルク系 5。シルクタッチは 0）
+fn props_fix(n: &str) -> (Option<(&'static str, u8)>, Option<[i32; 2]>) {
+    let h = match n {
+        "lantern" | "soul_lantern" | "dragon_egg" | "ender_chest" => Some(("hand", 0)),
+        _ if n.ends_with("copper_lantern") || n.ends_with("copper_door") => Some(("hand", 0)),
+        "furnace" | "lit_furnace" | "blast_furnace" | "lit_blast_furnace" | "smoker" | "lit_smoker" | "mud_bricks" | "mud_brick_slab" | "mud_brick_double_slab" | "mud_brick_stairs"
+        | "calcite_wall" | "calcite_pillar" | "polished_calcite_wall" | "polished_calcite_brick_wall" => Some(("pickaxe", 1)),
+        "snow_brick_wall" => Some(("shovel", 1)),
+        _ if n.ends_with("copper_bulb") || n.ends_with("copper_chest") || n.ends_with("lightning_rod") => Some(("pickaxe", 2)),
+        "respawn_anchor" | "glowingobsidian" => Some(("pickaxe", 4)),
+        _ => None,
+    };
+    let xp = match n {
+        "quartz_ore" => Some([2, 5]),
+        "sculk" => Some([1, 1]),
+        "sculk_catalyst" | "sculk_sensor" | "sculk_shrieker" | "calibrated_sculk_sensor" => Some([5, 5]),
+        _ => None,
+    };
+    (h, xp)
+}
+
+/// 爆発の落とし物が 1 つずつ「1/強さ」で残る判定を何回受けるか（BDS 1.26.70.3。強さ 2 で 256 個ずつ壊した平均。12/22 par-loot）。
+/// ふつうは 1 回（1/2）、鉱石・砂利などは 2 回（1/4）、作物・草・ブロックエンティティのある物は 0 回（減らない）
+fn blast_decay(n: &str) -> i32 {
+    match n {
+        "wheat" | "carrots" | "potatoes" | "beetroot" | "pitcher_crop" | "short_grass" | "tall_grass" | "fern" | "large_fern" | "deadbush" | "resin_clump" | "netherreactor" => 0,
+        "redstone_ore" | "lit_redstone_ore" | "deepslate_redstone_ore" | "lit_deepslate_redstone_ore" => 1,
+        "glowstone" | "gravel" | "snow" | "gilded_blackstone" | "amethyst_cluster" | "twisting_vines" | "weeping_vines" => 2,
+        _ if n.ends_with("_ore") => 2,
+        // 頭と棚はブロックエンティティがあっても減る
+        _ if n.ends_with("_head") || n.ends_with("_skull") || n.ends_with("_shelf") => 1,
+        _ if crate::game::redstone::kind::has_be(n) => 0,
+        _ => 1,
+    }
 }
 
 /// エンチャントにシルクタッチ（id 16）があるか。
@@ -1326,7 +1525,30 @@ mod drop_names {
         };
         assert_eq!(names(&t.drops_for(hash("minecraft:tall_grass"), Some(&tool("minecraft:shears")), &mut rng).0), vec![("minecraft:short_grass".to_string(), 2)]);
         assert_eq!(names(&t.drops_for(hash("minecraft:large_fern"), Some(&tool("minecraft:shears")), &mut rng).0), vec![("minecraft:fern".to_string(), 2)]);
-        assert!(t.drops_for(hash("minecraft:tall_grass"), Some(&silk), &mut rng).0.is_empty());
+        // 草はシルクタッチでも素手と同じ種（12.5%）
+        let n = (0..800).filter(|_| {
+            let d = names(&t.drops_for(hash("minecraft:tall_grass"), Some(&silk), &mut rng).0);
+            assert!(d.is_empty() || d == vec![("minecraft:wheat_seeds".to_string(), 1)]);
+            !d.is_empty()
+        }).count();
+        assert!((60..145).contains(&n), "種 {n}");
+        // 12/22 par-loot で測った物: ランタンは素手でも・かまどは素手では落ちない・銅のランプは石のツルハシから
+        assert_eq!(t.drops_for(hash("minecraft:lantern"), None, &mut rng).0.len(), 1);
+        assert_eq!(t.drops_for(hash("minecraft:copper_door"), None, &mut rng).0.len(), 1);
+        assert!(t.drops_for(hash("minecraft:furnace"), None, &mut rng).0.is_empty());
+        assert_eq!(t.drops_for(hash("minecraft:furnace"), Some(&tool("minecraft:wooden_pickaxe")), &mut rng).0.len(), 1);
+        assert!(t.drops_for(hash("minecraft:copper_bulb"), Some(&tool("minecraft:wooden_pickaxe")), &mut rng).0.is_empty());
+        assert_eq!(t.drops_for(hash("minecraft:copper_bulb"), Some(&tool("minecraft:stone_pickaxe")), &mut rng).0.len(), 1);
+        assert_eq!(names(&t.drops_for(hash("minecraft:ender_chest"), None, &mut rng).0), vec![("minecraft:obsidian".to_string(), 8)]);
+        assert_eq!(names(&t.drops_for(hash("minecraft:tube_coral_wall_fan"), Some(&silk), &mut rng).0), vec![("minecraft:tube_coral_fan".to_string(), 1)]);
+        assert_eq!(names(&t.drops_for(hash("minecraft:wall_sign"), Some(&silk), &mut rng).0), vec![("minecraft:oak_sign".to_string(), 1)]);
+        assert!(t.drops_for(hash("minecraft:snow"), Some(&silk), &mut rng).0.is_empty());
+        // 爆発: 1 個ずつ減る（ダイヤは 2 回・チェストは減らない・小麦の種も減らない）
+        let boom = |n: &str, rng: &mut Rng| (0..2000).map(|_| t.drops_explosion(hash(n), n, Some(2.0), rng).iter().map(|s| s.count as i32).sum::<i32>()).sum::<i32>();
+        assert!((900..1100).contains(&boom("minecraft:stone", &mut rng)));
+        assert!((420..580).contains(&boom("minecraft:diamond_ore", &mut rng)));
+        assert_eq!(boom("minecraft:chest", &mut rng), 2000);
+        assert_eq!(boom("minecraft:wheat", &mut rng), 2000);
         assert_eq!(names(&t.drops_for(hash("minecraft:tall_dry_grass"), Some(&silk), &mut rng).0), vec![("minecraft:tall_dry_grass".to_string(), 1)]);
         assert_eq!(names(&t.drops_for(hash("minecraft:sculk"), Some(&silk), &mut rng).0), vec![("minecraft:sculk".to_string(), 1)]);
         assert_eq!(names(&t.drops_for(hash("minecraft:infested_stone"), Some(&silk), &mut rng).0), vec![("minecraft:stone".to_string(), 1)]);

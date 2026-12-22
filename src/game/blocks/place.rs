@@ -1235,6 +1235,38 @@ fn needs_floor(n: &str) -> bool {
         || matches!(n, "redstone_wire" | "unpowered_repeater" | "powered_repeater" | "unpowered_comparator" | "powered_comparator" | "snow_layer" | "cake" | "flower_pot")
 }
 
+/// direction（鐘・石臼・トリップワイヤーフック）→ 付いている側の面（0 北・1 東・2 南・3 西。BDS 1.26.70.3）
+const SIDE_OF_DIR: [u8; 4] = [2, 5, 3, 4];
+
+/// 支えになる物があるか（空気・液体・ピストンの頭でなければよい。面の固さは見ない）
+fn held(c: &Ctx, q: [i32; 3]) -> bool {
+    let r = c.get(q);
+    let n = c.name(r);
+    !c.is_air(r) && !matches!(n, "water" | "flowing_water" | "lava" | "flowing_lava") && !n.ends_with("piston_arm_collision")
+}
+
+/// 向きの決まっていないたいまつが付く向き（BDS 1.26.70.3: 囲まれていると西が先、床だけなら top）
+fn torch_face(c: &Ctx, p: [i32; 3]) -> Option<&'static str> {
+    [("west", 4u8), ("east", 5), ("north", 2), ("south", 3), ("top", 0)].into_iter().find_map(|(t, f)| {
+        let q = side(p, f);
+        let ok = torch_support(c.name(c.get(q)), f == 0).unwrap_or_else(|| c.solid(q, opposite_face(f)));
+        ok.then_some(t)
+    })
+}
+
+/// つるの残る面（vine_direction_bits。1 南・2 西・4 北・8 東）: その側が固い面か、上のつるが同じ面を持つ
+fn vine_bits(c: &Ctx, p: [i32; 3], rid: u32) -> i32 {
+    let bits = c.i(rid, "vine_direction_bits").unwrap_or(0) as i32;
+    let up = c.get(side(p, 1));
+    let ub = if c.name(up) == "vine" { c.i(up, "vine_direction_bits").unwrap_or(0) as i32 } else { 0 };
+    [(1, 3u8), (2, 4), (4, 2), (8, 5)].into_iter().filter(|&(b, f)| bits & b != 0 && (ub & b != 0 || c.solid(side(p, f), opposite_face(f)))).map(|(b, _)| b).sum()
+}
+
+/// 置くときだけ支えを見る物（置いたあとは支えが無くなっても残る。BDS 1.26.70.3 12/22: ろうそく）
+pub fn stays_once_placed(n: &str) -> bool {
+    n == "candle" || n.ends_with("_candle")
+}
+
 /// その場所に、そのブロックがいられるか（支えがあるか）。
 pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     let n = c.name(rid);
@@ -1273,7 +1305,8 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     if let Some(t) = c.s(rid, "torch_facing_direction") {
         let f = match t {
             "top" => 0u8,
-            "unknown" => return true,
+            // 向きの決まっていないたいまつ（スクリプトの setType など）: 付ける所が 1 つでもあれば残る（向きは derive が決める）
+            "unknown" => return torch_face(c, p).is_some(),
             o => match FACE_NAMES.iter().position(|x| *x == o) {
                 Some(i) => i as u8,
                 None => return true,
@@ -1288,11 +1321,10 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
         }
         return c.solid(q, opposite_face(f)) || c.name(rq) == "honey_block";
     }
-    if n == "ladder" || n.ends_with("wall_sign") || n == "wall_banner" || ((n.ends_with("_skull") || n.ends_with("_head")) && c.i(rid, "facing_direction").unwrap_or(1) > 1) {
-        let f = c.i(rid, "facing_direction").unwrap_or(2) as u8;
-        if f <= 1 {
-            return true;
-        }
+    // 頭は壁に付けた物も、支えが無くなっても残る（BDS 1.26.70.3。12/22 まで壁の頭が落ちていた）
+    if n == "ladder" || n.ends_with("wall_sign") || n == "wall_banner" {
+        // 向き 0・1（スクリプトの setType の初期値）も同じ決まり: 0 は上・1 は下が支え
+        let f = c.i(rid, "facing_direction").unwrap_or(2).clamp(0, 5) as u8;
         let s = c.get(side(p, opposite_face(f)));
         // ピストンの頭は支えにならない（BDS 1.26.70.3: 押し上げた石の横のはしご・ボタンは落ちた）
         return !c.is_air(s) && !c.name(s).ends_with("piston_arm_collision");
@@ -1319,6 +1351,44 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
         let up = side(p, 1);
         return c.solid(up, 0) || c.name(c.get(up)).ends_with("chain");
     }
+    // ここから 12/22 BDS 1.26.70.3 で 6 面を 1 つずつ抜いて測った物（それまで KDS は浮いたまま残した）。
+    // 置いたランタン・ろうそくの乗ったケーキ・ツツジ・サボテンの花は下
+    if (n.ends_with("lantern") && state::has(&c.shared.blocks, rid, "hanging")) || n.ends_with("candle_cake") || n == "cactus_flower" {
+        return held(c, below);
+    }
+    // 鐘・石臼: 立つ = 下、下がる = 上、横 = direction の側、両側 = どちらか
+    if n == "bell" || n == "grindstone" {
+        let d = SIDE_OF_DIR[(c.i(rid, "direction").unwrap_or(0) & 3) as usize];
+        return match c.s(rid, "attachment") {
+            Some("standing") => held(c, below),
+            Some("hanging") => held(c, side(p, 1)),
+            Some("side") => held(c, side(p, d)),
+            // 両側は、鐘だけ片側が無くなると形が変わる（derive）。石臼はそのまま残る
+            _ => n == "grindstone" || held(c, side(p, d)) || held(c, side(p, opposite_face(d))),
+        };
+    }
+    if n == "tripwire_hook" {
+        return held(c, side(p, SIDE_OF_DIR[(c.i(rid, "direction").unwrap_or(0) & 3) as usize]));
+    }
+    // 壁のサンゴ: coral_direction 0 東・1 西・2 南・3 北 の側
+    if n.ends_with("coral_wall_fan") {
+        return held(c, side(p, [5u8, 4, 3, 2][(c.i(rid, "coral_direction").unwrap_or(0) & 3) as usize]));
+    }
+    // つる: 付いている面が 1 つも残らなければ消える（残る面は derive）
+    if n == "vine" {
+        return vine_bits(c, p, rid) != 0;
+    }
+    if is_multi_face(n) {
+        return face_bits(c, p, rid) != 0 || (n == "glow_lichen" && c.i(rid, "multi_face_direction_bits") == Some(0));
+    }
+    // 坂のレール: 下のほかに、上っていく側のブロックも要る（rail_direction 2 東・3 西・4 北・5 南）
+    if n.ends_with("rail") {
+        if let Some(d @ 2..=5) = c.i(rid, "rail_direction") {
+            if !held(c, side(p, [5u8, 4, 2, 3][d as usize - 2])) {
+                return false;
+            }
+        }
+    }
     // ベッドは、置いたあとは下が無くても残る（BDS 1.26.70.3: 下の石を消しても浮いたまま。わらのベッドも）
     if is_crop(n) {
         return c.name(c.get(below)) == "farmland";
@@ -1340,7 +1410,7 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
         return !(bn == "candle" || bn.ends_with("_candle")) && (c.shared.tables.blocks.get(&b).is_some_and(|p| !p.boxes.is_empty()) || bn.ends_with("piston_arm_collision"));
     }
     if n == "kelp" {
-        return c.name(c.get(below)) == "kelp" || c.solid(below, 1);
+        return c.name(c.get(below)) == "kelp" || c.solid(below, 1) && !matches!(c.name(c.get(below)), "soul_sand" | "magma");
     }
     if n == "seagrass" {
         return match c.s(rid, "sea_grass_type") {
@@ -1401,11 +1471,8 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     }
     // 大きなドリップリーフ: 同じ物（葉・茎）の上か、粘土・土の仲間（minecraft.wiki「Big Dripleaf」: 統合版は 1.18.10 から粘土・土・
     // 粗い土・耕地・草ブロック・苔・菌糸・ポドゾル・根のある土。ペールの苔は 1.21.60 から不可）。
-    // 茎（big_dripleaf_head 0）は上に葉か茎が無いと壊れる（「どこを壊しても植物ぜんたいが崩れる」。Java の BigDripleafStemBlock.canSurvive）
+    // 茎（big_dripleaf_head 0）が上の葉か茎を失ったときは lost_half（「どこを壊しても植物ぜんたいが崩れる」）
     if n == "big_dripleaf" {
-        if c.i(rid, "big_dripleaf_head") == Some(0) && c.name(c.get(side(p, 1))) != "big_dripleaf" {
-            return false;
-        }
         return c.name(c.get(below)) == "big_dripleaf" || big_dripleaf_base(c.name(c.get(below)));
     }
     // コーラス（chorus_survives。12/20 まで茎は横に茎があれば何でも支えにしていて、根元を壊しても枝分かれから上が残った）
@@ -1458,6 +1525,45 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     true
 }
 
+/// 下の半分が、上の半分を失って壊れるか（changed = 変わった隣）。BDS 1.26.70.3（12/22 par-loot で 1 つずつ置いて測った）:
+/// - ドア・育ったピッチャー植物: 上が無ければ、どの隣が変わっても壊れて 1 つ落とす
+/// - ベッド: もう片方のマスが変わって無くなったときだけ、何も落とさずに消える（片方だけ置いたベッドは残る）
+/// - ヒマワリ・ライラックなど 2 マスの草花・大きなドリップリーフの茎: 上のマスが変わったときだけ（片方だけ置いて横に石を置いても残る）
+pub fn lost_half(c: &Ctx, p: [i32; 3], rid: u32, changed: [i32; 3]) -> bool {
+    let n = c.name(rid);
+    let up = side(p, 1);
+    // ペールモスのカーペットの upper_block_bit は 2 マスの物ではない
+    if n == "pale_moss_carpet" {
+        return false;
+    }
+    if let Some(q) = bed_partner(c, p, rid) {
+        return changed == q && c.name(c.get(q)) != n;
+    }
+    if n == "big_dripleaf" {
+        return changed == up && c.i(rid, "big_dripleaf_head") == Some(0) && c.name(c.get(up)) != n;
+    }
+    if changed == p || c.i(rid, "upper_block_bit") != Some(0) {
+        return false;
+    }
+    if is_door(n) {
+        return !is_door(c.name(c.get(up)));
+    }
+    if n == "pitcher_crop" {
+        return c.i(rid, "growth").unwrap_or(0) >= 3 && c.name(c.get(up)) != n;
+    }
+    changed == up && c.name(c.get(up)) != n
+}
+
+/// 面に張り付く物（ヒカリゴケ・スカルクの脈・レジン塊）の残る面（multi_face_direction_bits。1 下・2 上・4 南・8 西・16 北・32 東）。
+/// 付いているブロックが無くなった面だけ外れる（BDS 1.26.70.3: 6 面に付けて 1 面ずつ空気にして測った）
+fn face_bits(c: &Ctx, p: [i32; 3], rid: u32) -> i32 {
+    let bits = c.i(rid, "multi_face_direction_bits").unwrap_or(0) as i32;
+    [(1, 0u8), (2, 1), (4, 3), (8, 4), (16, 2), (32, 5)].into_iter().filter(|&(b, f)| bits & b != 0 && held(c, side(p, f))).map(|(b, _)| b).sum()
+}
+fn is_multi_face(n: &str) -> bool {
+    matches!(n, "glow_lichen" | "sculk_vein" | "resin_clump")
+}
+
 /// 片方が壊れたら一緒に消える、もう片方（ドア・2 マスの草花・ベッド）。
 pub fn other_half(c: &Ctx, p: [i32; 3], rid: u32) -> Option<[i32; 3]> {
     let n = c.name(rid);
@@ -1465,19 +1571,18 @@ pub fn other_half(c: &Ctx, p: [i32; 3], rid: u32) -> Option<[i32; 3]> {
         let q = if u == 1 { side(p, 0) } else { side(p, 1) };
         return (c.name(c.get(q)) == n).then_some(q);
     }
-    if n == "bed" {
-        let d = Dir::from_horizontal(c.i(rid, "direction").unwrap_or(0));
-        let head = c.i(rid, "head_piece_bit") == Some(1);
-        let q = side(p, if head { d.opposite().face() } else { d.face() });
-        return (c.name(c.get(q)) == "bed").then_some(q);
-    }
-    if n == "straw_bed" {
-        let d = Dir::from_name(c.s(rid, "minecraft:cardinal_direction").unwrap_or("south")).unwrap_or(Dir::S);
-        let head = c.i(rid, "head_piece_bit") == Some(1);
-        let q = side(p, if head { d.opposite().face() } else { d.face() });
-        return (c.name(c.get(q)) == "straw_bed").then_some(q);
-    }
-    None
+    bed_partner(c, p, rid).filter(|&q| c.name(c.get(q)) == n)
+}
+
+/// ベッド（わらのベッドも）のもう片方があるはずの場所（あるかは見ない）
+pub fn bed_partner(c: &Ctx, p: [i32; 3], rid: u32) -> Option<[i32; 3]> {
+    let d = match c.name(rid) {
+        "bed" => Dir::from_horizontal(c.i(rid, "direction").unwrap_or(0)),
+        "straw_bed" => Dir::from_name(c.s(rid, "minecraft:cardinal_direction").unwrap_or("south")).unwrap_or(Dir::S),
+        _ => return None,
+    };
+    let head = c.i(rid, "head_piece_bit") == Some(1);
+    Some(side(p, if head { d.opposite().face() } else { d.face() }))
 }
 
 // ---- 隣に合わせて変わる形 ----
@@ -1549,6 +1654,27 @@ pub fn derive(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
     if n == "pale_hanging_moss" {
         let tip = c.name(c.get(side(p, 0))) != n;
         return c.set(rid, &[("tip", V::B(tip))]);
+    }
+    // 向きの決まっていないたいまつ（レッドストーン・ソウルは unknown のまま。BDS 1.26.70.3）
+    if c.s(rid, "torch_facing_direction") == Some("unknown") && (matches!(n, "torch" | "copper_torch") || n.starts_with("colored_torch")) {
+        return torch_face(c, p).map(|t| c.set(rid, &[("torch_facing_direction", V::S(t))])).unwrap_or(rid);
+    }
+    if n == "vine" {
+        let b = vine_bits(c, p, rid);
+        return if b == 0 { rid } else { c.set(rid, &[("vine_direction_bits", V::I(b as _))]) };
+    }
+    if is_multi_face(n) {
+        let b = face_bits(c, p, rid);
+        return if b == 0 { rid } else { c.set(rid, &[("multi_face_direction_bits", V::I(b as _))]) };
+    }
+    // 両側に付いた鐘: 片側が無くなると、残った側の横付けになる
+    if n == "bell" && c.s(rid, "attachment") == Some("multiple") {
+        let k = (c.i(rid, "direction").unwrap_or(0) & 3) as usize;
+        let (a, b) = (held(c, side(p, SIDE_OF_DIR[k])), held(c, side(p, SIDE_OF_DIR[(k + 2) & 3])));
+        if a != b {
+            return c.set(rid, &[("attachment", V::S("side")), ("direction", V::I(if a { k } else { (k + 2) & 3 } as _))]);
+        }
+        return rid;
     }
     if state::has(blocks, rid, "minecraft:corner") {
         return c.set(rid, &[("minecraft:corner", V::S(stairs_corner(c, p, rid)))]);

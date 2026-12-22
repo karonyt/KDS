@@ -155,6 +155,27 @@ impl World for Wd<'_> {
         self.late.remove(&p);
         self.shown.insert(p, rid);
     }
+    fn sky(&mut self, p: P) -> u8 {
+        // 広がりを調べるのは少し重いので、センサー 1 つにつき 5 秒は覚えておく
+        thread_local! {
+            static MEMO: std::cell::RefCell<std::collections::HashMap<(i32, P), (std::time::Instant, u8)>> = Default::default();
+        }
+        let key = (self.c.w.dim, p);
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if let Some((at, v)) = m.get(&key) {
+                if at.elapsed().as_millis() < 5000 {
+                    return *v;
+                }
+            }
+            if m.len() > 4096 {
+                m.clear();
+            }
+            let v = super::ticking::light::sky_spread(self.c.shared, self.c.w, p);
+            m.insert(key, (std::time::Instant::now(), v));
+            v
+        })
+    }
     fn set_late(&mut self, p: P, rid: u32) {
         if !crate::world::terrain_gen::y_in(p[1]) {
             return;
@@ -225,8 +246,16 @@ pub(crate) fn active_chunks(sessions: &HashMap<ConnId, Session>, shared: &Shared
     set
 }
 
+/// 進めた信号の tick の数（mobs/arrows.rs が、実体の tick と信号の tick のずれを見る）
+static STEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn steps() -> u32 {
+    STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 毎 tick（main から）。次元ごと（ネザー・エンドは人がいるか変化が届いたときだけ）
 pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, now: u64) {
+    STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tb = tab(shared);
     for d in crate::game::dim::all() {
         let _dim = super::dim::enter(d);
@@ -415,7 +444,8 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         // 4) 日照センサー（1 秒ごと）。ネザー・エンドには空の光が無いので、夜中（18000）として扱う
         if now % 20 == 0 && !g.e.daylight.is_empty() {
             let time = if d == 0 { shared.time.load(std::sync::atomic::Ordering::Relaxed) } else { 18000 };
-            g.e.daylight_tick(t, &mut w, time);
+            let storm = shared.ws.weather.lock().map(|x| (d == 0 && x.rain, d == 0 && x.thunder)).unwrap_or((false, false));
+            g.e.daylight_tick(t, &mut w, time, storm);
         }
         // 遅らせた見た目を送る
         if !g.late_send.is_empty() {
@@ -535,7 +565,7 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                 super::mobs::bell::ring(sessions, shared, out, super::dim::current(), p, rid, 255);
             }
             Fx::Drop(p, r, be) => {
-                let mut drops = shared.tables.drops_pushed(r, rng);
+                let mut drops = if shared.body.gamerules.bool("dotiledrops") { shared.tables.drops_pushed(r, state::name(&shared.blocks, r), rng) } else { vec![] };
                 // ドア: もう半分は落とさずに消す（BDS 1.26.70.3: 1 個だけ落ちる。12/10 までは残った半分も落とし、2 個になっていた）
                 if state::name(&shared.blocks, r).ends_with("_door") {
                     if door_done.contains(&p) {
@@ -546,6 +576,10 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                     door_done.insert(o);
                     let or = c.get(o);
                     if state::name(&shared.blocks, or) == state::name(&shared.blocks, r) {
+                        // 落とすのは下の半分だけなので、上を押したときも下の物を（drops_with_right_tool）
+                        if upper {
+                            drops = shared.tables.drops_pushed(or, state::name(&shared.blocks, or), rng);
+                        }
                         // ふつうの置き方で（レッドストーンの側にも知らせる。黙って消すと、次に押したときにもう 1 個落ちた）
                         super::blocks::put(c, sessions, out, o, shared.air);
                     }
@@ -569,7 +603,7 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                     for f in 0..6u8 {
                         let q = kind::side(*p, f);
                         if !ps.contains(&q) {
-                            super::blocks::support_check(sessions, shared, q, out, ents, rng);
+                            super::blocks::support_check(sessions, shared, q, *p, out, ents, rng);
                         }
                     }
                 }
@@ -764,7 +798,8 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
         if def.bpx.as_deref().is_some_and(|b| b.piston == Some(false)) {
             continue;
         }
-        let (w, h) = (def.width * m.scale() / 2.0, def.height * m.scale());
+        let (w, h) = m.size();
+        let w = w / 2.0;
         let lo = [m.pos[0] - w, m.pos[1], m.pos[2] - w];
         let hi = [m.pos[0] + w, m.pos[1] + h, m.pos[2] + w];
         if let Some(dv) = push(lo, hi) {

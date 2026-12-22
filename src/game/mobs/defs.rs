@@ -46,6 +46,8 @@ pub struct Breed {
 #[derive(Clone, Debug, Default)]
 pub struct BabyDef {
     pub scale: f32,
+    /// 子供だけの体の箱（幅・高さ。scale を掛ける前。無ければ大人と同じ）
+    pub size: Option<(f32, f32)>,
     /// 大人になるまでの秒
     pub duration: i32,
     /// 食べさせると育つ物と、育つ割合（0.1 = 残りの 10%）
@@ -278,6 +280,13 @@ enum Cond {
     Regional(f32),
     /// biome_has_tag（タグ, != なら true）。入れ物の場所のバイオーム
     BiomeTag(String, bool),
+    /// killed_by_player_or_pets（飼っているモブが倒したときも）
+    KilledByPets,
+    /// killed_by_entity・damaged_by_entity・passenger_of_entity（種類）・is_baby。倒れ方は KILL（on_death が置く）
+    KilledBy(String),
+    DamagedBy(String),
+    PassengerOf(String),
+    IsBaby,
     /// 分からない条件（通らない）
     Never,
 }
@@ -355,6 +364,20 @@ pub struct LootCtx {
     pub luck: i32,
 }
 
+/// 倒れ方（落とし物の条件: 倒したモブの種類・当たった飛び道具・乗っていたモブ・子供）。on_death が表を振る間だけ置く
+#[derive(Clone, Copy, Default)]
+pub struct Kill {
+    pub by: &'static str,
+    pub proj: &'static str,
+    pub vehicle: &'static str,
+    pub pet: bool,
+    pub baby: bool,
+}
+
+thread_local! {
+    pub static KILL: std::cell::RefCell<Kill> = const { std::cell::RefCell::new(Kill { by: "", proj: "", vehicle: "", pet: false, baby: false }) };
+}
+
 pub struct MobTables {
     pub defs: Vec<MobDef>,
     /// 取引の表（表の道 → 中身。trade.rs が読む）
@@ -428,7 +451,12 @@ pub fn regional(difficulty: i32) -> f32 {
 
 fn parse_cond(c: &Value) -> Cond {
     match c.get("condition").and_then(|x| x.as_str()).unwrap_or("").trim_start_matches("minecraft:") {
-                "killed_by_player" | "killed_by_player_or_pets" => Cond::KilledByPlayer,
+                "killed_by_player" => Cond::KilledByPlayer,
+                "killed_by_player_or_pets" => Cond::KilledByPets,
+                "killed_by_entity" => Cond::KilledBy(s(c, "entity_type").unwrap_or_default()),
+                "damaged_by_entity" => Cond::DamagedBy(s(c, "entity_type").unwrap_or_default()),
+                "passenger_of_entity" => Cond::PassengerOf(s(c, "entity_type").unwrap_or_default()),
+                "is_baby" => Cond::IsBaby,
                 "random_chance" => Cond::Chance(f(c, "chance", 1.0)),
                 "random_chance_with_looting" => Cond::ChanceLooting(f(c, "chance", 1.0), f(c, "looting_multiplier", 0.0)),
                 "random_difficulty_chance" => {
@@ -549,13 +577,14 @@ fn parse_entry(e: &Value) -> Entry {
 }
 
 /// set_potion の id → ポーションの meta（統合版の番号）
-fn potion_meta(id: &str) -> Option<u32> {
+pub(super) fn potion_meta(id: &str) -> Option<u32> {
     Some(match id.trim_start_matches("minecraft:") {
         "water" => 0,
         "mundane" => 1,
         "thick" => 3,
         "awkward" => 4,
-        "night_vision" => 5,
+        // 矢師の表は下線なしの nightvision
+        "night_vision" | "nightvision" => 5,
         "invisibility" => 7,
         "leaping" => 9,
         "fire_resistance" => 12,
@@ -568,6 +597,7 @@ fn potion_meta(id: &str) -> Option<u32> {
         "regeneration" => 28,
         "strength" => 31,
         "weakness" => 34,
+        "wither" => 36,
         "turtle_master" => 37,
         "slow_falling" => 40,
         "wind_charged" => 43,
@@ -598,7 +628,8 @@ fn def_of(v: &Value) -> MobDef {
     let strs = |x: Option<&Value>| -> Vec<String> { x.and_then(|x| x.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
     let breed = v.get("breed").map(|b| Breed { items: strs(b.get("items")), with: strs(b.get("with")), tame: b.get("tame").and_then(|x| x.as_bool()).unwrap_or(false) });
     let baby = v.get("baby").map(|b| BabyDef {
-        scale: f(b, "scale", 0.5),
+        scale: baby_scale(&id, f(b, "scale", 0.5)),
+        size: baby_box(&id),
         duration: f(b, "duration", 1200.0) as i32,
         feed: b.get("feed").and_then(|x| x.as_array()).into_iter().flatten().filter_map(|x| Some((x.get(0)?.as_str()?.to_string(), x.get(1)?.as_f64()? as f32))).collect(),
     });
@@ -744,6 +775,30 @@ fn def_of(v: &Value) -> MobDef {
     d
 }
 
+/// 子供の体の箱（1.26.70 の entities/*.json の …_baby の minecraft:collision_box。scale を掛ける前。書いてないモブは大人の箱のまま）。
+/// BDS 1.26.70.3 の getAABB で全部確かめた（12/22）: 子狐 0.36×0.42・子馬 0.98×1.12・子亀 0.64×0.21 など
+fn baby_box(id: &str) -> Option<(f32, f32)> {
+    Some(match id.strip_prefix("minecraft:")? {
+        "drowned" | "husk" | "piglin" | "villager_v2" | "zombie" | "zombie_pigman" | "zombie_villager_v2" => (0.98, 1.96),
+        "zombie_villager" | "villager" => (0.6, 1.9),
+        "frostbite" => (0.49, 0.98),
+        "fox" => (0.72, 0.84),
+        "squid" | "glow_squid" => (1.0, 1.0),
+        "hoglin" | "zoglin" => (1.5, 1.7),
+        "horse" | "skeleton_horse" | "zombie_horse" => (1.96, 2.24),
+        "nautilus" => (0.44, 0.5),
+        "rabbit" => (0.6, 1.0),
+        "camel" => (2.11, 3.11),
+        "turtle" => (4.0, 1.333333),
+        _ => return None,
+    })
+}
+
+/// 子供の大きさ。フロストバイトとオウムガイの子供は minecraft:scale が無い（箱だけ小さい）
+fn baby_scale(id: &str, v: f32) -> f32 {
+    if matches!(id, "minecraft:frostbite" | "minecraft:nautilus") { 1.0 } else { v }
+}
+
 /// ネザー・エンドのモブの手直し（BDS の表は component_groups の切り替えで決まるものが多く、tools/mobs-from-bp.py の値だけでは動かない）。
 fn nether_end_fixes(d: &mut MobDef) {
     match d.id.as_str() {
@@ -786,6 +841,19 @@ fn nether_end_fixes(d: &mut MobDef) {
             if d.attack <= 0.0 {
                 d.attack = 3.0;
             }
+        }
+        // ピグリンブルート: 近づいて殴る（表は hostile: false のままで、人が隣にいても殴らなかった。BDS 1.26.70.3: 金の斧で 10・20 tick ごと）
+        "minecraft:piglin_brute" => {
+            d.brain = Brain::Melee;
+            d.hostile = true;
+            d.melee_speed = 1.0;
+        }
+        // シルバーフィッシュ: 8 以内の人を自分から狙う（nearest_attackable_target の max_dist 8。melee が怒りの組にあるため表では動かない型に
+        // なっていて、殴られても噛まなかった。BDS 1.26.70.3: 1・20 tick ごと）
+        "minecraft:silverfish" => {
+            d.brain = Brain::Melee;
+            d.melee_speed = 1.0;
+            d.follow = 8.0;
         }
         // シュルカー: 落ちない・動かない（くっつく所とテレポートは shulker.rs）
         "minecraft:shulker" => {
@@ -1084,6 +1152,11 @@ impl MobTables {
     fn cond_ok(c: &Cond, ctx: &LootCtx, rng: &mut Rng, tags: Option<&[String]>) -> bool {
         match c {
             Cond::KilledByPlayer => ctx.killed_by_player,
+            Cond::KilledByPets => ctx.killed_by_player || KILL.with(|k| k.borrow().pet),
+            Cond::KilledBy(n) => KILL.with(|k| k.borrow().by == n) || n == "minecraft:player" && ctx.killed_by_player,
+            Cond::DamagedBy(n) => KILL.with(|k| k.borrow().proj == n),
+            Cond::PassengerOf(n) => KILL.with(|k| k.borrow().vehicle == n),
+            Cond::IsBaby => KILL.with(|k| k.borrow().baby),
             Cond::Chance(x) => rng.f32() < *x,
             Cond::ChanceLooting(x, m) => rng.f32() < x + m * ctx.looting as f32,
             Cond::Difficulty(d) => rng.f32() < d[ctx.difficulty.clamp(0, 3) as usize],
@@ -1259,14 +1332,9 @@ impl MobTables {
                         st = crate::game::enchant::enchant_with_levels(t, &st, lv, treasure, rng);
                     }
                     if random_ench {
-                        // 付けられるもの（本は全部）から 1 つ。レベルは 1〜最大
-                        let book = name == "minecraft:book";
-                        let cat = crate::game::enchant::category(t, st.id);
-                        let c: Vec<&crate::game::enchant::Def> = crate::game::enchant::DEFS.iter().filter(|d| book || d.items & cat != 0).collect();
-                        if !c.is_empty() {
-                            let d = c[rng.below(c.len() as i32) as usize];
-                            fixed.push((d.id, rng.range(1, d.max)));
-                        }
+                        // enchant_randomly は「レベル 1〜30 の enchant_with_levels（宝なし）」と同じ分布。treasure を書いても宝は出ず、何も付かないこともある
+                        // （BDS 1.26.70.3 で本・ダイヤの剣・釣り竿・鉄のブーツ・エリトラを 1215 個ずつ出して比べた。12/22 par-craft KaroCrF）
+                        st = crate::game::enchant::enchant_with_levels(t, &st, rng.range(1, 30), false, rng);
                     }
                     if !fixed.is_empty() {
                         let mut l = crate::game::enchant::list(&st);

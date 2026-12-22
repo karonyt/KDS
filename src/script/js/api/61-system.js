@@ -13,7 +13,7 @@
         get serverSystemInfo() { return { memoryTier: 4 }; }
         run(fn) { return schedule(fn, 0, 0); }
         runTimeout(fn, d) { return schedule(fn, d, 0); }
-        runInterval(fn, d) { const e = Math.max(1, Math.floor(d || 1)); return schedule(fn, e, e); }
+        runInterval(fn, d) { const e = Math.max(1, Math.floor(d || 1)); return schedule(fn, inJob && !(d >= 1) ? 0 : e, e); }
         clearRun(id) { if (!(id >= 0 && id <= 4294967295)) throw argOut(0, id, 0, "4294967295.00"); runs.delete(id); }
         runJob(gen) { const id = nextRunId++; jobs.set(id, gen); return id; }
         clearJob(id) { jobs.delete(id); }

@@ -457,7 +457,7 @@ pub fn placed_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions:
         if dbg() {
             eprintln!("エンド: 置いたクリスタル {rid} が壊れた {pos:?}");
         }
-        explode(m, shared, ents, sessions, out, rng, [pos[0], pos[1] + 1.0, pos[2]], 6.0, grief, difficulty, None);
+        explode(m, shared, ents, sessions, out, rng, [pos[0], pos[1], pos[2]], 6.0, grief, difficulty, None);
     }
 }
 
@@ -540,7 +540,7 @@ fn ritual_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
         let Some(pos) = m.list.get(&r).map(|c| c.pos) else { continue };
         m.fight.placed.retain(|x| *x != r);
         m.remove(shared, r, out);
-        explode(m, shared, ents, sessions, out, rng, [pos[0], pos[1] + 1.0, pos[2]], 6.0, false, difficulty, None);
+        explode(m, shared, ents, sessions, out, rng, [pos[0], pos[1], pos[2]], 6.0, false, difficulty, None);
     }
     {
         let mut s = shared.ws.end_fight.lock().unwrap();
@@ -636,7 +636,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         }
         shared.ws.mark_dirty();
         let grief = shared.body.gamerules.bool("mobgriefing");
-        explode(m, shared, ents, sessions, out, rng, [pos[0], pos[1] + 1.0, pos[2]], 6.0, grief, difficulty, None);
+        explode(m, shared, ents, sessions, out, rng, [pos[0], pos[1], pos[2]], 6.0, grief, difficulty, None);
         if m.fight.healer == Some(rid) {
             m.fight.healer = None;
             if let Some(d) = m.list.get_mut(&drid) {

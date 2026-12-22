@@ -56,9 +56,10 @@ pub(crate) fn target_box(sessions: &HashMap<ConnId, Session>, ents: &crate::game
     let m = ents.mobs.list.get(&target)?;
     let d = m.def();
     let p = m.pos;
-    let hw = d.width / 2.0;
+    let (bw, bh) = m.size();
+    let hw = bw / 2.0;
     let mut min = [p[0] - hw, p[1], p[2] - hw];
-    let mut max = [p[0] + hw, p[1] + d.height, p[2] + hw];
+    let mut max = [p[0] + hw, p[1] + bh, p[2] + hw];
     for b in &d.hitboxes {
         // pivot は箱の中心（足もとから）。向きは見ずに、回しても入るように幅の大きい方で
         let r = b.w / 2.0 + b.pivot[0].abs().max(b.pivot[2].abs());

@@ -295,6 +295,7 @@ fn main() -> std::io::Result<()> {
     karo_server::game::perf::mem_mark("バニラの表");
     eprintln!("Karon Dedicated Server (KDS) {}: バニラ {}（protocol {}）{}・ブロック {} 状態・データ定義のブロック {}", env!("CARGO_PKG_VERSION"), v.game_version, v.protocol, v.dir, shared.blocks.states.len(), shared.block_entries.len());
     let shared = Arc::new(shared);
+    karo_server::worldgen::server::set_main(&shared);
     // チート対策（設定・ブロックの分類・アンチ X-ray。src/game/anticheat）
     karo_server::game::anticheat::init(&shared);
     karo_server::game::perf::mem_mark("アンチチート");

@@ -48,7 +48,7 @@
             if (!registryOpen) throw new KaroError("ItemComponentRegistry can only be used during startup");
             checkNamespace(name); // BDS 1.26.66 は NamespaceNameError（CustomComponentNameError ではない。12/8 cc-probe）
             if (!/^[^:]+:[^:]+$/.test(name)) throw new (EXPORT[S]?.CustomComponentNameError ?? karoErrClass("CustomComponentNameError"))(`Invalid custom component name '${name}'`, { reason: 1 });
-            if (itemCustom.has(name)) throw new ItemCustomComponentAlreadyRegisteredError(`Custom component '${name}' is already registered`);
+            if (itemCustom.has(name)) throw new ItemCustomComponentAlreadyRegisteredError(`Item custom component '${name}' was already registered.`);
             itemCustom.set(name, c ?? {});
         }
     }
@@ -164,8 +164,8 @@
         }
     }
     // ItemPotionComponent も同じ物を返す（long_・strong_ を残す）
-    // 水のポーション（効果なし）は BDS 1.26.70.3 で読むと投げる（"Failed to get property 'potionEffectType'."）。ありふれた・濃厚・奇妙は未確認
-    Object.defineProperty(ItemPotionComponent.prototype, "potionEffectType", { get() { const m = this._it._d.m ?? 0; if (m === 0) throw new Error("Failed to get property 'potionEffectType'."); return [...POTION_TYPES.values()][m] ?? POTION_TYPES.get("minecraft:water"); }, configurable: true, enumerable: true });
+    // 水のポーションは water（BDS 1.26.70.3。ItemStack を持ったまま読む。持っていないと GC で投げる）
+    Object.defineProperty(ItemPotionComponent.prototype, "potionEffectType", { get() { const m = this._it._d.m ?? 0; return [...POTION_TYPES.values()][m] ?? POTION_TYPES.get("minecraft:water"); }, configurable: true, enumerable: true });
     Object.defineProperty(ItemPotionComponent.prototype, "potionDeliveryType", { get() { for (const d of DELIVERY.values()) if (d._i === this._it._d.t) return d; return DELIVERY.get("Consume"); }, configurable: true });
 
     // ---- アイテムの中の入れ物（バンドル 64・シュルカーボックス 27）。その ItemStack の写しの中身を読み書きする（入れ物に戻すのは setItem） ----

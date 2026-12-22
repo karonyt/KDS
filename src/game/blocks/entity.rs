@@ -120,7 +120,11 @@ pub struct Smelter {
     pub burn_time: i32,
     pub burn_duration: i32,
     pub cook_time: i32,
+    /// ホッパーが抜いた分のたまった経験値（100 分の 1 の単位。BDS 1.26.70.3 の StoredXPInt: 金を 10 個抜くと 1000・ガラス 10 個で 100。
+    /// 焼いただけでは増えない＝人が取ると、取った数と合わせて渡る）
     pub xp: i32,
+    /// 前の tick の材料（id・値）。別の物に替わったら焼き直す（書き出さない）
+    last: Option<(i16, u32)>,
 }
 
 impl Smelter {
@@ -130,6 +134,7 @@ impl Smelter {
             burn_duration: be.int("BurnDuration").unwrap_or(0) as i32,
             cook_time: be.int("CookTime").unwrap_or(0) as i32,
             xp: be.int("StoredXPInt").unwrap_or(0) as i32,
+            last: None,
         }
     }
     pub fn to_nbt(&self, be: &mut Compound) {
@@ -192,38 +197,66 @@ impl SmeltTable {
     }
 }
 
-/// 燃料の時間（tick）と、燃えたあとに残る物の名前。値は dragonfly の FuelInfo とバニラの表。
+/// 燃料の時間（tick。溶鉱炉・燻製器はこの半分）と、燃えたあとに残る物の名前。
+/// BDS 1.26.70.3 で全アイテムを 1 つずつかまどに入れて測った（12/22 par-craft KaroCrG。羊毛・カーペットは燃えない、木のハーフブロックは 300、
+/// ボタンは 100 など Java と違う）。420 tick より長い物（溶岩入りバケツ・石炭・石炭ブロック・乾燥した昆布ブロック・ブレイズロッド）は minecraft.wiki Smelting の値
 pub fn fuel(name: &str) -> Option<(i32, Option<&'static str>)> {
     // 行動パックの minecraft:fuel（秒）
     if let Some(d) = crate::game::bp::item::get(name).and_then(|x| x.fuel) {
         return (d > 0.0).then_some(((d * 20.0) as i32, None));
     }
     let n = name.strip_prefix("minecraft:").unwrap_or(name);
-    const WOODS: &[&str] = &["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak", "bamboo"];
-    let wooden = |s: &str| WOODS.iter().any(|w| s.starts_with(w) || s.starts_with(&format!("stripped_{w}")));
+    const WOODS: &[&str] = &["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak", "poplar", "bamboo"];
+    let wooden = |s: &str| {
+        let s = s.strip_prefix("stripped_").unwrap_or(s);
+        WOODS.iter().any(|w| s.strip_prefix(w).is_some_and(|r| r.starts_with('_')))
+    };
     let t = match n {
         "lava_bucket" => return Some((20000, Some("minecraft:bucket"))),
         "coal_block" => 16000,
         "dried_kelp_block" => 4000,
         "blaze_rod" => 2400,
         "coal" | "charcoal" => 1600,
-        "crossbow" => 300,
-        "bow" | "fishing_rod" | "wooden_door" | "wooden_sword" | "wooden_pickaxe" | "wooden_axe" | "wooden_shovel" | "wooden_hoe" | "oak_sign" => 200,
-        "stick" | "bowl" => 100,
+        "bow" | "crossbow" | "bowl" | "wooden_door" | "wooden_sword" | "wooden_pickaxe" | "wooden_axe" | "wooden_shovel" | "wooden_hoe" | "wooden_spear" => 200,
+        "stick" | "wooden_button" | "azalea" | "flowering_azalea" | "mangrove_propagule" | "deadbush" | "leaf_litter" | "short_dry_grass" | "tall_dry_grass" => 100,
         "bamboo" | "scaffolding" => 50,
         "crafting_table" | "chest" | "trapped_chest" | "barrel" | "bookshelf" | "chiseled_bookshelf" | "lectern" | "loom" | "composter" | "jukebox"
-        | "noteblock" | "fletching_table" | "cartography_table" | "smithing_table" | "ladder" | "banner" | "bamboo_block" | "bamboo_mosaic" | "daylight_detector"
-        | "fence_gate" | "trapdoor" => 300,
-        _ if n.ends_with("_wool") => 100,
-        _ if n.ends_with("_carpet") => 67,
+        | "noteblock" | "fletching_table" | "cartography_table" | "smithing_table" | "ladder" | "banner" | "daylight_detector" | "fishing_rod"
+        | "fence_gate" | "trapdoor" | "wooden_pressure_plate" | "mangrove_roots" => 300,
+        _ if n.ends_with("_cushion") => 50,
         _ if n.ends_with("_sapling") => 100,
         _ if !wooden(n) => return None,
-        _ if n.ends_with("_slab") => 150,
-        _ if n.ends_with("_door") || n.ends_with("_sign") || n.ends_with("_boat") || n.ends_with("_raft") => 200,
-        _ if ["_log", "_wood", "_planks", "_fence", "_fence_gate", "_trapdoor", "_stairs", "_pressure_plate", "_button", "_shelf"].iter().any(|s| n.ends_with(s)) => 300,
+        _ if n.ends_with("_button") => 100,
+        _ if n.ends_with("_hanging_sign") => 800,
+        _ if n.ends_with("_boat") || n.ends_with("_raft") => 1200,
+        _ if n.ends_with("_door") || n.ends_with("_sign") => 200,
+        _ if ["_log", "_wood", "_planks", "_slab", "_fence", "_fence_gate", "_trapdoor", "_stairs", "_pressure_plate", "_shelf", "_block", "_mosaic"].iter().any(|s| n.ends_with(s)) => 300,
         _ => return None,
     };
     Some((t, None))
+}
+
+/// 焼いてできた物 1 個の経験値（100 分の 1 の単位）。
+/// BDS 1.26.70.3 で、焼ける 163 種を 1 つずつ焼いてホッパーで抜き、かまどの StoredXPInt を読んだ（12/22）。
+/// できた物で決まる。彩釉テラコッタ・ひび割れたネザーレンガ・ひび割れた磨かれたブラックストーンレンガは 0
+pub fn smelt_xp(name: &str) -> i32 {
+    match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "netherite_scrap" => 200,
+        "gold_ingot" | "diamond" | "emerald" => 100,
+        "iron_ingot" | "copper_ingot" | "redstone" => 70,
+        "cooked_beef" | "cooked_chicken" | "cooked_cod" | "cooked_mutton" | "cooked_porkchop" | "cooked_rabbit" | "cooked_salmon" | "baked_potato" | "hardened_clay" => 35,
+        "brick" => 30,
+        "green_dye" | "lime_dye" | "lapis_lazuli" | "quartz" => 20,
+        "charcoal" | "sponge" => 15,
+        "coal" | "iron_nugget" | "gold_nugget" | "copper_nugget" | "stone" | "smooth_stone" | "deepslate" | "glass" | "smooth_sandstone" | "smooth_red_sandstone" | "smooth_quartz" | "smooth_basalt"
+        | "netherbrick" | "resin_brick" | "popped_chorus_fruit" | "dried_kelp" | "leaf_litter" | "cracked_stone_bricks" | "cracked_deepslate_bricks" | "cracked_deepslate_tiles" => 10,
+        _ => 0,
+    }
+}
+
+/// たまった経験値（100 分の 1）を、渡す数にする。端数は確率（wiki の Smelting: 0.7 なら 70% で 1）
+pub fn xp_points(h: i32, rng: &mut crate::game::items::Rng) -> i32 {
+    h / 100 + ((rng.next() % 100) < (h % 100).max(0) as u64) as i32
 }
 
 /// 1 tick 進める（dragonfly の tickSmelting）。items は 0 材料・1 燃料・2 できた物。
@@ -239,10 +272,19 @@ pub fn tick_smelter(s: &mut Smelter, items: &mut [Option<Stack>], kind: &str, ta
         (Some(_), None) => true,
         _ => false,
     };
+    // 途中で別の焼ける物に替えると、初めから焼き直す（BDS 1.26.70.3: 150 tick めに粗鉄を粗金に替えると、金は 350 tick めにできた。12/22）
+    let now = input.as_ref().map(|i| (i.id, i.meta));
+    if s.last.is_some() && now != s.last {
+        s.cook_time = 0;
+    }
+    s.last = now;
     let mut lit = s.burn_time > 0;
     if s.burn_time <= 0 && can_smelt {
         if let Some(f) = items[1].clone().filter(|x| !x.is_empty()) {
             if let Some((dur, residue)) = fuel(t.name(f.id)) {
+                // 溶鉱炉・燻製器は 2 倍の速さで焼き、燃料も半分の時間しか持たない（1 つで焼ける数はかまどと同じ）。
+                // BDS 1.26.70.3 で測った（12/22）: 板 1 枚で かまど 300・溶鉱炉/燻製器 150 tick、棒 1 本で 100・50 tick
+                let dur = if kind == "Furnace" { dur } else { (dur / 2).max(1) };
                 s.burn_time = dur;
                 s.burn_duration = dur;
                 lit = true;
@@ -262,13 +304,20 @@ pub fn tick_smelter(s: &mut Smelter, items: &mut [Option<Stack>], kind: &str, ta
             if s.cook_time >= requirement {
                 let o = out.unwrap();
                 let i = input.unwrap();
+                let i_id = i.id;
                 items[0] = (i.count > 1).then(|| Stack { count: i.count - 1, ..i });
                 items[2] = Some(match product {
                     Some(p) => Stack { count: p.count + o.count, ..p },
                     None => o,
                 });
                 s.cook_time -= requirement;
-                s.xp += 1;
+                // 濡れたスポンジを焼くと、燃料の場所の空のバケツに水が入る（BDS 1.26.70.3 で確かめた）
+                if t.name(i_id) == "minecraft:wet_sponge" && items[1].as_ref().is_some_and(|f| f.count == 1 && t.name(f.id) == "minecraft:bucket") {
+                    if let Some(w) = t.by_name("minecraft:water_bucket") {
+                        items[1] = Some(Stack { id: w.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 });
+                        changed.push(1);
+                    }
+                }
                 changed.push(0);
                 changed.push(2);
             }
@@ -293,8 +342,15 @@ pub fn smelter_active(s: &Smelter, items: &[Option<Stack>], kind: &str, table: &
         return true;
     }
     let has_fuel = items.get(1).and_then(|x| x.as_ref()).is_some_and(|f| fuel(t.name(f.id)).is_some());
-    let has_input = items.first().and_then(|x| x.as_ref()).is_some_and(|i| table.output(i, kind, t).is_some());
-    has_fuel && has_input
+    // できた物の置き場がふさがっていれば始まらない（前は材料と燃料だけを見ていたので、いっぱいのかまどをずっと読み込んだままにしていた）
+    let can = || {
+        let Some(o) = items.first().and_then(|x| x.as_ref()).and_then(|i| table.output(i, kind, t)) else { return false };
+        match items.get(2).and_then(|x| x.as_ref()).filter(|x| !x.is_empty()) {
+            Some(p) => p.same_kind(&Stack { stack_id: p.stack_id, ..o.clone() }) && p.count as u16 + o.count as u16 <= t.max_count(p.id) as u16,
+            None => true,
+        }
+    };
+    has_fuel && can()
 }
 
 // ---- 醸造台（dragonfly の block/brewer.go） ----
@@ -306,11 +362,13 @@ pub struct Brewer {
     pub brew_time: i32,
     pub fuel: i32,
     pub fuel_total: i32,
+    /// 醸造している材料（id・値。書き出さない）
+    last: Option<(i16, u32)>,
 }
 
 impl Brewer {
     pub fn from_nbt(be: &Compound) -> Self {
-        Brewer { brew_time: be.int("CookTime").unwrap_or(0) as i32, fuel: be.int("FuelAmount").unwrap_or(0) as i32, fuel_total: be.int("FuelTotal").unwrap_or(0) as i32 }
+        Brewer { brew_time: be.int("CookTime").unwrap_or(0) as i32, fuel: be.int("FuelAmount").unwrap_or(0) as i32, fuel_total: be.int("FuelTotal").unwrap_or(0) as i32, last: None }
     }
     pub fn to_nbt(&self, be: &mut Compound) {
         be.insert("CookTime", Value::Short(self.brew_time.clamp(0, 400) as i16));
@@ -343,15 +401,13 @@ fn brewable(items: &[Option<Stack>], t: &Tables) -> bool {
 pub fn tick_brewer(b: &mut Brewer, items: &mut [Option<Stack>], t: &Tables) -> (Vec<usize>, bool) {
     let mut changed = vec![];
     let blaze = t.by_name("minecraft:blaze_powder").map(|i| i.id);
-    // 燃料が無くなったらブレイズパウダーを 1 つ使う（20 回分）
+    // 燃料が無くなったらブレイズパウダーを 1 つ使う（20 回分）。瓶や材料が無くても、置いたらすぐ減る（BDS 1.26.70.3 で確かめた。12/22）
     if b.fuel <= 0 {
         if let Some(f) = items[4].clone().filter(|f| Some(f.id) == blaze) {
-            if brewable(items, t) {
-                items[4] = (f.count > 1).then(|| Stack { count: f.count - 1, ..f });
-                b.fuel = 20;
-                b.fuel_total = 20;
-                changed.push(4);
-            }
+            items[4] = (f.count > 1).then(|| Stack { count: f.count - 1, ..f });
+            b.fuel = 20;
+            b.fuel_total = 20;
+            changed.push(4);
         }
     }
     if b.fuel <= 0 || !brewable(items, t) {
@@ -361,8 +417,17 @@ pub fn tick_brewer(b: &mut Brewer, items: &mut [Option<Stack>], t: &Tables) -> (
         }
         return (changed, false);
     }
+    // 始まった tick から 400 tick めにできる。途中で材料を替えると、次の tick から初めからやり直す（BDS 1.26.70.3: 材料を入れて 401・200 tick めに替えて 602。12/22）
+    let now = items[0].as_ref().map(|r| (r.id, r.meta));
+    let swapped = b.brew_time > 0 && b.last.is_some() && b.last != now;
+    b.last = now;
+    if swapped {
+        b.brew_time = 0;
+        return (changed, false);
+    }
     if b.brew_time == 0 {
         b.brew_time = 400;
+        return (changed, false);
     }
     b.brew_time -= 1;
     if b.brew_time > 0 {
@@ -389,7 +454,10 @@ pub fn brewer_active(b: &Brewer, items: &[Option<Stack>], t: &Tables) -> bool {
         return true;
     }
     let blaze = t.by_name("minecraft:blaze_powder").map(|i| i.id);
-    (b.fuel > 0 || items.get(4).and_then(|x| x.as_ref()).is_some_and(|f| Some(f.id) == blaze)) && brewable(items, t)
+    if b.fuel <= 0 {
+        return items.get(4).and_then(|x| x.as_ref()).is_some_and(|f| Some(f.id) == blaze);
+    }
+    brewable(items, t)
 }
 
 #[cfg(test)]

@@ -121,7 +121,6 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
         let kind = kind_of(d);
         // 人が操っている乗り物はクライアントが動かす（ride.rs）
         let driven = mb.rider.is_some() && mb.driven_at > 0 && mb.age < mb.driven_at + 10;
-        let k = mb.scale();
         // 箱は体の底から（ボート・トロッコの位置は底より 0.375・0.35 高い: hull.rs の base_offset）。
         // 12/21 まで位置をそのまま底にしていて、ボートの上に立った人の足が箱の中にあると見て、ボートを押し続けて人が落ちた
         let off = super::hull::base_offset(d);
@@ -131,8 +130,8 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
             dim: mb.dim,
             pos: bpos,
             prev: st.prev.get(&mb.rid).copied().unwrap_or(bpos),
-            hw: (d.width * k * 0.5).min(4.0),
-            h: d.height * k,
+            hw: (mb.size().0 * 0.5).min(4.0),
+            h: mb.size().1,
             kind,
             pushable: d.pushable && !driven,
         });

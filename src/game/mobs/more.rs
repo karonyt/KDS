@@ -57,14 +57,25 @@ pub fn fix_def(d: &mut MobDef) {
             }
         }
         // ホグリンも attack が [3,9]（表では 0 になり殴らなかった）。人へは平均、モブへは振る
-        _ if d.id == "minecraft:hoglin" && d.attack <= 0.0 => d.attack = 6.0,
+        // 殴る間隔は 2 秒（melee_box_attack の cooldown_time 2。BDS 1.26.70.3 でも 40 tick。前は 20）
+        _ if d.id == "minecraft:hoglin" => {
+            d.melee_cd = 40;
+            if d.attack <= 0.0 {
+                d.attack = 6.0;
+            }
+        }
+        // ラヴェジャーは 31 tick ごと（delayed_attack。BDS 1.26.70.3 で人にもゴーレムにも 31。前は 20）
+        _ if d.id == "minecraft:ravager" => d.melee_cd = 31,
+        // ヴェックスは突いたあと離れる（charge_attack）ので間があく。BDS 1.26.70.3 の間隔は 19〜102 tick とばらばらで、人には 640 tick で 1 回
+        // だけだった。離れる動きは入れず、間を 60 にした（おおよそ。前は 20 で張り付いて殴り続けた）
+        _ if d.id == "minecraft:vex" => d.melee_cd = 60,
         // フロストバイトの殴る間隔は 1.5 秒（frostbite.json の melee_mode: melee_box_attack の cooldown_time 1.5。ほかのゾンビは既定の 1 秒。
         // バニラの定義から。BDS では未確認）
         _ if d.id == "minecraft:frostbite" => d.melee_cd = 30,
         Special::Creaking => d.hostile = false,
         // 小の硫黄キューブ: スライムボールに誘われ、食べると育つ（ageable 1200 秒・tempt slime_ball）
         Special::SulfurCube => {
-            d.baby = Some(defs::BabyDef { scale: 1.0, duration: 1200, feed: vec![("minecraft:slime_ball".into(), 0.1)] });
+            d.baby = Some(defs::BabyDef { scale: 1.0, duration: 1200, size: None, feed: vec![("minecraft:slime_ball".into(), 0.1)] });
             d.tempt = Some((vec!["minecraft:slime_ball".into()], 1.0));
         }
         Special::HappyGhast => {
@@ -133,6 +144,7 @@ pub fn harness(ents: &mut Entities, shared: &Shared, out: &mut Outbox, rid: u64,
     one.count = 1;
     one.stack_id = 0;
     mb.decor = Some(one);
+    mb.meta_dirty = true;
     send_to(out, &mb.viewers, &super::ride::body_packet(mb, &shared.tables));
     mb.persistent = true;
     true
@@ -448,12 +460,12 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
             let angry = mb.ai.target.is_some() || mb.ai.x.prey.is_some();
             set_flag(mb, F_ANGRY, angry);
             if (now + rid) % 5 == 0 {
-                hunt(m, rid);
+                hunt(m, rid, shared, sessions);
             }
         }
         Special::Nautilus | Special::ZombieNautilus => {
             if (now + rid) % 5 == 0 {
-                hunt(m, rid);
+                hunt(m, rid, shared, sessions);
             }
             let mb = m.list.get_mut(&rid).unwrap();
             if mb.ai.target.is_some() && mb.ai.angry_until <= mb.age {
@@ -618,7 +630,11 @@ fn zconv_into(id: &str, wet: bool) -> Option<(&'static str, &'static str, u64)> 
         ("minecraft:zombie", true) => ("minecraft:drowned", "convert_to_drowned", 30),
         ("minecraft:husk", true) => ("minecraft:zombie", "mob.husk.convert_to_zombie", 30),
         ("minecraft:frostbite", true) => ("minecraft:zombie", "convert_to_zombie", 30),
-        ("minecraft:zombie", false) | ("minecraft:husk", false) => ("minecraft:frostbite", "convert_to_frostbite", 7),
+        ("minecraft:zombie", false) => ("minecraft:frostbite", "convert_to_frostbite", 7),
+        // ハスクは粉雪でもまずゾンビになる（BDS 1.26.70.3: 22 秒でゾンビ・もう 22 秒でフロストバイト）
+        ("minecraft:husk", false) => ("minecraft:zombie", "mob.husk.convert_to_zombie", 7),
+        // スケルトン → ストレイ: 入るとすぐ震え、20 秒（skeleton.json の in_powder_snow。BDS 1.26.70.3 で 400 tick）
+        ("minecraft:skeleton", false) => ("minecraft:stray", "convert_to_stray", 0),
         ("minecraft:drowned", false) => ("minecraft:zombie", "convert_to_zombie", 7),
         _ => return None,
     })
@@ -637,7 +653,7 @@ fn zconv_all(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
     let list: Vec<u64> = m
         .list
         .values()
-        .filter(|x| x.dead.is_none() && matches!(x.def().id.as_str(), "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite"))
+        .filter(|x| x.dead.is_none() && matches!(x.def().id.as_str(), "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite" | "minecraft:skeleton"))
         .map(|x| x.rid)
         .collect();
     let mut st = ZCONV.lock().unwrap();
@@ -645,7 +661,7 @@ fn zconv_all(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
     for rid in list {
         let (id, pos, dim, h, age) = {
             let mb = &m.list[&rid];
-            (mb.def().id.clone(), mb.pos, mb.dim, mb.def().height * mb.scale(), mb.age)
+            (mb.def().id.clone(), mb.pos, mb.dim, mb.size().1, mb.age)
         };
         let cell = |y: f32| [pos[0].floor() as i32, y.floor() as i32, pos[2].floor() as i32];
         let t = m.terrain_in(dim);
@@ -664,6 +680,9 @@ fn zconv_all(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
                 // まだ震えていない: 出たら取りやめ
                 if (w && !wet) || (!w && !snow) {
                     st.remove(i);
+                    if let Some(mb) = m.list.get_mut(&rid) {
+                        set_flag(mb, F_SHAKING, false);
+                    }
                 }
                 continue;
             }
@@ -692,7 +711,7 @@ fn zconv_all(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
                 z.baby_ticks = baby;
                 z.on_ground = true;
                 z.meta_dirty = true;
-                at[1] += z.def().height * z.scale() * 0.5;
+                at[1] += z.size().1 * 0.5;
             }
             send_to(out, &viewers, &mob_sound(sound, at, ""));
             if dbg() {
@@ -702,6 +721,14 @@ fn zconv_all(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
         }
         let Some((_, _, secs)) = (if wet { zconv_into(&id, true) } else if snow { zconv_into(&id, false) } else { None }) else { continue };
         let secs = if super::newmob::fast() { 2 } else { secs };
+        // スケルトンだけは震えている間も出れば取りやめ（shake_at を変わる時に置く。震えの印は下の set_flag）
+        if id == "minecraft:skeleton" {
+            if let Some(mb) = m.list.get_mut(&rid) {
+                set_flag(mb, F_SHAKING, true);
+            }
+            st.push((rid, wet, age + 400, age + 400));
+            continue;
+        }
         st.push((rid, wet, age + secs * 20, age + secs * 20 + if super::newmob::fast() { 40 } else { 300 }));
     }
 }
@@ -739,7 +766,7 @@ fn zombify_tick(m: &mut Mobs, rid: u64, shared: &Shared, out: &mut Outbox) {
         z.baby_ticks = baby;
         z.on_ground = true;
         z.meta_dirty = true;
-        at[1] += z.def().height * z.scale() * 0.5;
+        at[1] += z.size().1 * 0.5;
     }
     send_to(out, &viewers, &mob_sound(sound, at, ""));
     if dbg() {
@@ -748,7 +775,7 @@ fn zombify_tick(m: &mut Mobs, rid: u64, shared: &Shared, out: &mut Outbox) {
 }
 
 /// 狙うモブを探す（ゾグリン: ゾグリン・クリーパー以外 16・オウムガイ: フグ 25）
-fn hunt(m: &mut Mobs, rid: u64) {
+fn hunt(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &HashMap<ConnId, Session>) {
     let mb = &m.list[&rid];
     let (pos, dim, sp) = (mb.pos, mb.dim, mb.def().special);
     if let Some(p) = mb.ai.x.prey {
@@ -768,7 +795,10 @@ fn hunt(m: &mut Mobs, rid: u64) {
         return;
     }
     let range = if sp == Special::Zoglin { 16.0 } else { 25.0 };
-    let found = m
+    // ゾグリンは人も同じ列で見る（いちばん近い、見える相手。must_see）。近くに人がいればそちら（ai.rs）
+    let eye = mb.eye();
+    let man = if sp == Special::Zoglin { sessions.values().filter(|s| live(s) && s.dim == dim).map(|s| ai::dist2(s.position, eye)).fold(f32::MAX, f32::min) } else { f32::MAX };
+    let mut found: Vec<(f32, u64, [f32; 3], [f32; 3])> = m
         .list
         .values()
         .filter(|t| t.rid != rid && t.dim == dim && t.dead.is_none() && t.stand.is_none() && t.hang.is_none() && ai::dist2(t.pos, pos) < range * range && (t.pos[1] - pos[1]).abs() < 8.0)
@@ -782,8 +812,11 @@ fn hunt(m: &mut Mobs, rid: u64) {
                 _ => d.families.iter().any(|f| f == "pufferfish"),
             }
         })
-        .min_by(|a, b| ai::dist2(a.pos, pos).total_cmp(&ai::dist2(b.pos, pos)))
-        .map(|t| (t.rid, t.pos));
+        .map(|t| (ai::dist2(t.eye(), eye), t.rid, t.pos, t.eye()))
+        .filter(|t| t.0 < man)
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let found = found.into_iter().take(4).find(|t| sp != Special::Zoglin || clear_line(m.terrain_in(dim), shared, eye, t.3)).map(|t| (t.1, t.2));
     if let Some((t, tp)) = found {
         let mb = m.list.get_mut(&rid).unwrap();
         mb.ai.x.prey = Some(t);
@@ -940,6 +973,9 @@ pub fn seat(vehicle: &Mob, rider: &Mob) -> Option<([f32; 2], u8)> {
     Some(([1.4, if back { -0.5 } else { 0.5 }], if back { 2 } else { 1 }))
 }
 
+/// ハッピーガストが誘う人の手前で止まる長さ（測った 7.6。人の目へ向かうので目から）
+const GHAST_STOP: f32 = 7.5;
+
 /// 考え（critters::think から）。振る舞いを持っていれば true
 pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
     if super::more2::think(m, c) {
@@ -1015,20 +1051,41 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
             m.vel = [0.0; 3];
             true
         }
+        // 雪玉（ハーネスの無いものはハーネスでも）を持つ人へ寄り、7 で止まる（happy_ghast.json の float_tempt: within_radius 16・stop_distance 7）。
+        // BDS 1.26.70.3（12/22 bp/Karo1545aS）: 14 離れた人へ 1 tick 0.14 で寄り、足もとどうし 7.6 で止まる。20 では寄らない。
+        // ハーネスつきはハーネスには寄らない。前は 10 以内・雪玉だけ・1 tick 0.02 だった
+        Special::HappyGhast if !m.is_baby() => {
+            let bare = m.decor.is_none();
+            let near = c.players.iter().filter(|p| (p.held == "minecraft:snowball" || bare && p.held.ends_with("_harness")) && ai::dist2(m.pos, p.feet) < 256.0).min_by(|a, b| ai::dist2(m.pos, a.feet).total_cmp(&ai::dist2(m.pos, b.feet)));
+            let Some(p) = near else {
+                m.ai.tempted = None;
+                return false;
+            };
+            let d = [p.eye[0] - m.pos[0], p.eye[1] - m.pos[1], p.eye[2] - m.pos[2]];
+            let l = ai::dist2(m.pos, p.eye).sqrt().max(0.01);
+            m.ai.tempted = Some(p.id);
+            m.ai.look_at = Some(p.eye);
+            m.ai.goal = None;
+            m.ai.path.clear();
+            m.vel = if l > GHAST_STOP { d.map(|x| x / l * 0.14) } else { [0.0; 3] };
+            m.yaw = (-d[0].atan2(d[2])).to_degrees();
+            true
+        }
         _ => false,
     }
 }
 
+/// 傷は端数つき（BDS 1.26.70.3: ホグリン 3.52〜6.87・ゾグリン 4.92〜7.55）。
 /// ゾグリンの一撃（大人 3〜8・子 0.5）・ホグリン（3〜9・子 1）
 pub fn zoglin_damage(m: &Mob, r: f32) -> Option<f32> {
     if m.def().id == "minecraft:hoglin" {
         // ホグリン: 大人 3〜9・子 1
-        return Some(if m.is_baby() { 1.0 } else { 3.0 + (r * 7.0).floor().min(6.0) });
+        return Some(if m.is_baby() { 1.0 } else { 3.0 + r * 6.0 });
     }
     if m.def().special != Special::Zoglin {
         return None;
     }
-    Some(if m.is_baby() { 0.5 } else { 3.0 + (r * 6.0).floor().min(5.0) })
+    Some(if m.is_baby() { 0.5 } else { 3.0 + r * 5.0 })
 }
 
 /// metadata の足し（行商人のラマ: LeashHolder 37）
@@ -1115,6 +1172,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         // ハーネス（体の場所）を付ける
         Special::HappyGhast if item.ends_with("_harness") && mb.decor.is_none() && !mb.is_baby() => {
             mb.decor = stack_of(shared, &item, 0);
+            mb.meta_dirty = true; // 乗った人が動かす印（mod.rs GHAST_DRIVE）を送り直す
             send_to(out, &mb.viewers, &super::ride::body_packet(mb, &shared.tables));
             send_to(out, &mb.viewers, &mob_sound("armor.equip_generic", pos, "minecraft:happy_ghast"));
             mb.persistent = true;
@@ -1124,6 +1182,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         // ハサミでハーネスを外す（誰も乗っていない時）
         Special::HappyGhast if item == "minecraft:shears" && mb.decor.is_some() && mb.rider.is_none() => {
             let h = mb.decor.take();
+            mb.meta_dirty = true;
             send_to(out, &mb.viewers, &super::ride::body_packet(mb, &shared.tables));
             if let Some(st) = h {
                 ents.spawn_item(shared, sessions, out, st, pos, [0.0, 0.2, 0.0], 10);
@@ -1174,6 +1233,17 @@ pub fn immune(m: &Mob, effect: i32) -> bool {
     // 行動パックのモブ: mob_effect_immunity・freezing_immune
     if let Some(x) = m.def().bpx.as_deref() {
         if x.effect_immune.as_ref().is_some_and(|v| v.contains(&effect)) || (effect == crate::game::effects::FREEZING && x.flags & crate::game::bp::entity::flag::FREEZE_IMMUNE != 0) {
+            return true;
+        }
+    }
+    // BDS 1.26.70.3 で付かなかったもの（12/22）
+    {
+        use crate::game::effects as fx;
+        // ウィザーは即時回復・即時ダメージのほか、どの効果も付かない
+        if m.def().id == super::wither::ID && !matches!(effect, fx::INSTANT_HEALTH | fx::INSTANT_DAMAGE) {
+            return true;
+        }
+        if matches!((m.def().id.as_str(), effect), ("minecraft:wither_skeleton" | "minecraft:wither", fx::WITHER) | ("minecraft:slime", fx::OOZING) | ("minecraft:silverfish", fx::INFESTED) | ("minecraft:spider" | "minecraft:cave_spider", fx::POISON)) {
             return true;
         }
     }

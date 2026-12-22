@@ -23,7 +23,8 @@ pub const ELDER: &str = "minecraft:elder_guardian";
 
 /// レーザーの溜め（tick）
 fn charge_ticks(elder: bool) -> u64 {
-    if elder { 60 } else { 80 }
+    // BDS 1.26.70.3 の当たる間隔: エルダー 73〜74・ガーディアン 93〜（前は 65・85 だった）
+    if elder { 68 } else { 88 }
 }
 
 /// 状態（Ai.x の中: st 0 泳ぐ・1 溜め・2 離れる / until 溜めの終わり・離れる終わり / beam 相手）
@@ -54,7 +55,7 @@ pub fn beam_target(m: &Mob) -> i64 {
 pub fn think(m: &mut Mob, c: &mut super::ai::Ctx) -> bool {
     m.ai.goal = None;
     m.ai.path.clear();
-    let water = physics::in_water(c.t, c.sh, m.pos, m.def().height);
+    let water = physics::in_water(c.t, c.sh, m.pos, m.size().1);
     if !water {
         // 陸: はねる
         if m.on_ground {
@@ -269,10 +270,11 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashMap<
             Tgt::P(id) => {
                 if let Some(s) = sessions.get_mut(&id) {
                     let name = if elder { "%entity.elder_guardian.name" } else { "%entity.guardian.name" };
-                    let src = crate::game::survival::Source { key: "death.attack.indirectMagic", armour: false, resistance: true, fire: false, attacker: Some(name.into()) };
-                    crate::game::survival::hurt(s, shared, magic, src);
+                    // 体当たりの傷が先。魔法は直後の無敵で差だけ入る（BDS 1.26.70.3: 6 と 0）
                     let src = crate::game::survival::Source { key: "death.attack.mob", armour: true, resistance: true, fire: false, attacker: Some(name.into()) };
                     crate::game::survival::hurt(s, shared, melee, src);
+                    let src = crate::game::survival::Source { key: "death.attack.indirectMagic", armour: false, resistance: true, fire: false, attacker: Some(name.into()) };
+                    crate::game::survival::hurt(s, shared, magic, src);
                 }
             }
             Tgt::M(r) => {

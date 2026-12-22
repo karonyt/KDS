@@ -482,6 +482,20 @@ pub fn unstick(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32) -> O
     best.map(|x| x.0)
 }
 
+/// 体の箱がどのブロックの箱にも当たらないか（スポナーの湧く場所）
+pub fn box_free(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32) -> bool {
+    let b = aabb(pos, w, h);
+    let r = |i: usize| b[i].floor() as i32..=(b[i + 3] - 1e-3).floor() as i32;
+    r(0).all(|x| {
+        r(2).all(|z| {
+            r(1).all(|y| {
+                let o = [x as f32, y as f32, z as f32];
+                !t.boxes(sh, [x, y, z]).iter().any(|c| (0..3).all(|i| b[i] < o[i] + c[i + 3] - 1e-3 && b[i + 3] > o[i] + c[i] + 1e-3))
+            })
+        })
+    })
+}
+
 /// 体が水に入っているか（足元か腰）。
 pub fn in_water(t: &mut Terrain, sh: &Shared, pos: [f32; 3], h: f32) -> bool {
     let x = pos[0].floor() as i32;

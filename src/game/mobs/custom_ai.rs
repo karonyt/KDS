@@ -303,7 +303,7 @@ fn sensors(m: &mut Mob, c: &mut Ctx, x: &X) {
     // pushable_by_entity: 体が重なったモブ・人から離れる向きに押される（Java の Entity.push と同じ 0.05。人の幅は 0.6。
     // presets の filters は読まない）
     if x.flags & crate::game::bp::entity::flag::PUSH_ENTITY != 0 && m.mount.is_none() {
-        let (me, dim, r, h) = (m.pos, m.dim, m.def().width * m.scale() / 2.0, m.def().height * m.scale());
+        let (me, dim, r, h) = (m.pos, m.dim, m.size().0 / 2.0, m.size().1);
         let mut push = [0f32; 2];
         let mut one = |p: [f32; 3], ph: f32, pr: f32| {
             let (dx, dz) = (me[0] - p[0], me[2] - p[2]);
@@ -1792,7 +1792,7 @@ pub fn world_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: 
                 m.list
                     .values()
                     .filter(|x| x.dead.is_none() && x.def().bpx.as_deref().is_some_and(|b| b.flags & crate::game::bp::entity::flag::COLLIDABLE != 0))
-                    .map(|x| (x.dim, x.rid, super::physics::aabb(x.pos, x.def().width * x.scale(), x.def().height * x.scale()))),
+                    .map(|x| (x.dim, x.rid, super::physics::aabb(x.pos, x.size().0, x.size().1))),
             );
         }
     });
@@ -2248,7 +2248,7 @@ fn do_op(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut Hash
             for p in [a, b] {
                 if let Some(x) = m.list.get_mut(&p) {
                     x.love = 0;
-                    x.breed_cd = 6000;
+                    x.breed_cd = super::life::BREED_COOLDOWN;
                     x.meta_dirty = true;
                 }
             }
@@ -2378,7 +2378,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     let held = s.inv.held().cloned();
     let held_name = held.as_ref().map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
     let creative = s.game_mode == 1;
-    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name.clone(), sleeping: s.body.sleeping, invisible: false, armor: 0 };
+    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name.clone(), sleeping: s.body.sleeping, invisible: false, armor: 0, half: 0.3 };
     // minecraft:npc: /dialogue change で場面が決まっていれば開く。
     // クリエイティブの人には開かない（BDS はクリエイティブで触っても NpcDialogue を送らなかった。クライアントが NPC の編集画面を出す）
     if bx.npc == Some(true) && creative {
@@ -2394,8 +2394,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     }
     // not_pickable_from_inside: 体の中にいる人からは触れない（目が体の箱の中）
     if bx.parts.not_pickable_inside.is_some() {
-        let d = x.def();
-        let (hw, h) = (d.width * x.scale() * 0.5, d.height * x.scale());
+        let (hw, h) = (x.size().0 * 0.5, x.size().1);
         let e = s.position;
         if (e[0] - x.pos[0]).abs() < hw && (e[2] - x.pos[2]).abs() < hw && e[1] >= x.pos[1] && e[1] < x.pos[1] + h {
             return true;
@@ -2655,7 +2654,7 @@ pub fn interact_text_of(ents: &mut Entities, sessions: &HashMap<ConnId, Session>
         return Some("action.interact.talk".into());
     }
     let held_name = s.inv.held().map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
-    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name, sleeping: s.body.sleeping, invisible: false, armor: 0 };
+    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name, sleeping: s.body.sleeping, invisible: false, armor: 0, half: 0.3 };
     if let Some(list) = &bx.interacts {
         let x = ents.mobs.list.get_mut(&target)?;
         for it in list {

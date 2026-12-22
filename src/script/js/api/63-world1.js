@@ -28,10 +28,11 @@
         const infoOf = (p) => p._i ?? Object.defineProperty(p, "_i", { value: R.w1_binfo(p._r) ?? [0, 0, 0, 15, false, -1, []] })._i;
         fn(BlockPermutation, "getTags", function () { return infoOf(this)[6].slice(); });
         fn(BlockPermutation, "hasTag", function (t) { return infoOf(this)[6].includes(String(t)); });
-        fn(BlockPermutation, "canContainLiquid", function (t) { return (t ?? "Water") === "Water" && infoOf(this)[0] > 0; });
-        fn(BlockPermutation, "canBeDestroyedByLiquidSpread", function (t) { return infoOf(this)[1] > 0; });
-        fn(BlockPermutation, "liquidSpreadCausesSpawn", function (t) { return infoOf(this)[1] === 2; });
-        fn(BlockPermutation, "isLiquidBlocking", function (t) { const i = infoOf(this); return !this._d[3] && !this._d[4] && i[1] === 0 && i[0] === 0; });
+        fn(BlockPermutation, "canContainLiquid", function (t) { if ((t ?? "Water") !== "Water") return false; const b = bpropOf(this._d[0]); return b ? (b[0] & 1) !== 0 : infoOf(this)[0] > 0; });
+        // 液体で「消える」だけの物。流されてアイテムになる物（苗木・レールなど）は liquidSpreadCausesSpawn のほう（BDS）
+        fn(BlockPermutation, "canBeDestroyedByLiquidSpread", function (t) { const b = bpropOf(this._d[0]); return b ? (b[0] & 2) !== 0 : infoOf(this)[1] === 1; });
+        fn(BlockPermutation, "liquidSpreadCausesSpawn", function (t) { const b = bpropOf(this._d[0]); return b ? (b[0] & 8) !== 0 : infoOf(this)[1] === 2; });
+        fn(BlockPermutation, "isLiquidBlocking", function (t) { const b = bpropOf(this._d[0]); if (b) return (b[0] & 4) !== 0; const i = infoOf(this); return !this._d[3] && !this._d[4] && i[1] === 0 && i[0] === 0; });
         // レッドストーンの強さ（状態から読む。動力を出さないブロックは undefined）
         function powerOf(p) {
             const n = p._d[0], s = p._d[1];
@@ -54,7 +55,7 @@
         const wl = (b, set) => (set < 0 ? R.w1_wl : N.w1_wl)(b._dim._i, b._x, b._y, b._z, set);
         getter(Block, "isWaterlogged", function () { return wl(this, -1) === 1; });
         fn(Block, "setWaterlogged", function (v) {
-            if (v && !this._p.canContainLiquid("Water")) throw new KaroError(`Block '${this.typeId}' cannot be waterlogged`);
+            if (v && infoOf(this._p)[0] === 0 && !this._p.canContainLiquid("Water")) throw new KaroError("Block type cannot be waterlogged.");
             bump();
             if (wl(this, v ? 1 : 0) < 0) invalid("Block");
         });
@@ -65,9 +66,18 @@
         fn(Block, "canBeDestroyedByLiquidSpread", function (t) { return this._p.canBeDestroyedByLiquidSpread(t); });
         fn(Block, "liquidSpreadCausesSpawn", function (t) { return this._p.liquidSpreadCausesSpawn(t); });
         fn(Block, "isLiquidBlocking", function (t) { return this._p.isLiquidBlocking(t); });
-        fn(Block, "liquidCanFlowFromDirection", function (t, dir) { const p = this._p; return p._d[3] || p._d[4] || p.canBeDestroyedByLiquidSpread(t) || (p.canContainLiquid(t) && !p._d[2]); });
+        // BDS 1.26.70.3 の全ブロック: false になるのは水を含められて面がふさがっている物の、その面だけ（階段・ハーフ・棚・スカルクセンサー・重いコア）。石などもどの面も true
+        fn(Block, "liquidCanFlowFromDirection", function (t, dir) {
+            const p = this._p, n = p._d[0], s = p._d[1];
+            if ("weirdo_direction" in s) return dir !== (s.upside_down_bit ? "Up" : "Down") && dir !== ["East", "West", "South", "North"][s.weirdo_direction];
+            if (n.endsWith("_slab") && !n.includes("double_")) return dir !== (s["minecraft:vertical_half"] === "top" ? "Up" : "Down");
+            if (n.endsWith("_shelf") && "minecraft:cardinal_direction" in s) return dir !== { north: "South", south: "Up", east: "North", west: "Down" }[s["minecraft:cardinal_direction"]];
+            if (n.endsWith("sculk_sensor") || n === "minecraft:heavy_core") return dir !== "Down";
+            return true;
+        });
         fn(Block, "canPlace", function (perm, face) {
             const p = this._p;
+            if (typeof perm === "string" && N.perm_find(blockId(perm), null) < 0) throw new KaroError("Block.canPlace: Could not resolve the passed in block or permutation.");
             return p._d[3] || p._d[4] || !!infoOf(p)[4];
         });
         fn(Block, "getMapColor", function () {
@@ -77,6 +87,7 @@
         // いくつかのブロックでできているもの（扉・ベッド・背の高い草花）の全部
         fn(Block, "getParts", function () {
             const s = this._p._d[1], n = this.typeId;
+            // ほかは undefined（BDS 1.26.70.3 で全ブロック）
             if ("upper_block_bit" in s) return s.upper_block_bit ? [this.below(), this] : [this, this.above()];
             if (n.endsWith("_bed") || n === "minecraft:bed") {
                 const d = [[0, 1], [-1, 0], [0, -1], [1, 0]][s.direction ?? 0];
@@ -84,7 +95,7 @@
                 const o = this.offset({ x: d[0] * k, y: 0, z: d[1] * k });
                 return s.head_piece_bit ? [o, this] : [this, o];
             }
-            return [this];
+            return undefined;
         });
 
         // ---- ブロックのコンポーネント ----
@@ -126,7 +137,7 @@
         }
         // クラフターの recipe_processing（BDS 1.26.70.3 で測った）。中身はブロックの入れ物（3）、止めたマスは BE の disabled_slots。
         // getOutputItem はレシピの見当てをせず undefined（BDS で中身 1 個のとき undefined なのは確かめた。揃ったときの値は未確認）
-        const u32Err = (v) => new RangeError(`Unsupported or out of bounds value passed to function argument [0]. Value: ${v}, Argument bounds: [0, 4294967295.00]`);
+        const u32Err = (v) => argOut(0, v, 0, 4294967295);
         class BlockRecipeProcessingComponent extends BlockComponent {
             constructor(b) { super(b, "minecraft:recipe_processing"); }
             static get componentId() { return "minecraft:recipe_processing"; }
@@ -134,7 +145,7 @@
             _c() { return new Container(3, `${this._b._dim._i} ${this._b._x} ${this._b._y} ${this._b._z}`); }
             _slot(i, fn) {
                 if (typeof i !== "number" || !(i >= 0) || i > 4294967295) throw u32Err(i);
-                if (i >= 9) throw new RangeError(`Unsupported or out of bounds value passed to function argument [0]: ${fn}, Value: ${i}, Argument bounds: [0, 9]`);
+                if (i >= 9) throw ierr("ArgumentOutOfBoundsError", `Unsupported or out of bounds value passed to function argument [0]: ${fn}, Value: ${i}, Argument bounds: [0, 9]`);
                 return Math.floor(i);
             }
             getInputItem(i) { return this._c().getItem(this._slot(i, "getInputItem")); }
@@ -160,7 +171,8 @@
             static get componentId() { return "minecraft:record_player"; }
             getRecord() { const r = be(this._b)?.RecordItem; return r && r.Name ? new ItemStack(r.Name, r.Count ?? 1) : undefined; }
             setRecord(t, startPlaying = true) {
-                const it = t === undefined ? undefined : t instanceof ItemStack ? t : new ItemStack(typeof t === "string" ? t : t.id, 1);
+                let it;
+                if (t !== undefined && t !== null) try { it = t instanceof ItemStack ? t : new ItemStack(typeof t === "string" ? t : t.id, 1); } catch { throw new KaroError(`Failed to getItem '${typeof t === "string" ? t : t.id}'.`); }
                 N.w1_be_set(this._b._dim._i, this._b._x, this._b._y, this._b._z, "record", it ? it._to() : null);
                 if (it && startPlaying) this.playRecord(); else playing.delete(posKey(this._b));
             }
@@ -185,7 +197,9 @@
             static get componentId() { return "minecraft:fluid_container"; }
             get fillLevel() { return this._b.permutation.getState("fill_level") ?? 0; }
             set fillLevel(v) {
-                v = Math.max(0, Math.min(6, v | 0));
+                v = Math.trunc(+v);
+                if (v < 0) throw new KaroError("Cannot set fillLevel property below 0.");
+                if (v > 6) throw new KaroError("Cannot set fillLevel property above 6.");
                 this._b.setPermutation(this._b.permutation.withState("fill_level", v));
             }
             getFluidType() {
@@ -207,17 +221,17 @@
             }
             get fluidColor() {
                 const c = be(this._b)?.CustomColor;
-                if (c === undefined) return { red: 0.247, green: 0.463, blue: 0.894, alpha: 1 };
+                if (c === undefined) return { red: 0, green: 0, blue: 0, alpha: 0 }; // 染めていない水（BDS 1.26.70.3）
                 return { red: ((c >>> 16) & 255) / 255, green: ((c >>> 8) & 255) / 255, blue: (c & 255) / 255, alpha: ((c >>> 24) & 255) / 255 };
             }
             set fluidColor(c) {
-                const b = (v) => Math.round(Math.max(0, Math.min(1, v)) * 255);
-                N.w1_be_set(this._b._dim._i, this._b._x, this._b._y, this._b._z, "color", String(((b(c.alpha ?? 1) << 24) | (b(c.red) << 16) | (b(c.green) << 8) | b(c.blue)) >>> 0));
+                const b = (v) => Math.floor(Math.max(0, Math.min(1, v)) * 255); // 切り捨て（0.5 → 127。BDS）
+                N.w1_be_set(this._b._dim._i, this._b._x, this._b._y, this._b._z, "color", String(((255 << 24) | /* 透け具合はいつも 1（BDS） */ (b(c.red) << 16) | (b(c.green) << 8) | b(c.blue)) >>> 0));
             }
             addDye(dye) {
                 const i = DYE.indexOf(String(dye?.id ?? dye).replace(/^minecraft:/, "").replace(/_dye$/, "").replace(/(^|_)([a-z])/g, (_, a, c) => c.toUpperCase()));
                 const c = DYE_ARGB[i < 0 ? 0 : i];
-                const cur = this.fluidColor;
+                const cur = be(this._b)?.CustomColor === undefined ? { red: 0.247, green: 0.463, blue: 0.894 } : this.fluidColor;
                 const mix = (a, v) => (a + v) / 2;
                 this.fluidColor = { red: mix(cur.red, ((c >>> 16) & 255) / 255), green: mix(cur.green, ((c >>> 8) & 255) / 255), blue: mix(cur.blue, (c & 255) / 255), alpha: 1 };
             }
@@ -385,9 +399,13 @@
                 // BlockComponentTypeMap の id は全部 COMP にある。ここへ来るのはそのブロックが持たない部品か知らない id で、BDS 1.26.70 も undefined
                 return undefined;
             });
+            // 返す順は BDS 1.26.70.3 の全ブロックで測った並び
+            const COMP_ORDER = ["piston", "sign", "fluid_container", "inventory", "item_frame", "redstone_producer", "recipe_crafting", "record_player", "recipe_processing",
+                "map_color", "movable", "climbable", "vibration_properties", "instrument_sound", "precipitation_interactions"].map((n) => "minecraft:" + n);
+            for (const n of Object.keys(COMP)) if (!COMP_ORDER.includes(n)) COMP_ORDER.push(n);
             fn(Block, "getComponents", function () {
                 const out = [];
-                for (const n of ["minecraft:inventory", "minecraft:sign", ...Object.keys(COMP)]) { const c = this.getComponent(n); if (c) out.push(c); }
+                for (const n of COMP_ORDER) { const c = this.getComponent(n); if (c) out.push(c); }
                 out.push(...blockCustomComponents(this));
                 return out;
             });
@@ -413,14 +431,14 @@
 
         // ---- 独自ブロックのコンポーネントの登録（system.beforeEvents.startup の blockComponentRegistry） ----
         // 出来事: onTick・onRandomTick・onStepOn・onStepOff・onEntityFallOn は Rust（host/blockcomp.rs）が "karo:blockcomp" で出す。
-        // onPlayerInteract・onPlayerBreak・onBreak・onPlace・beforeOnPlayerPlace は、ゲームのイベント（playerInteractWithBlock など）を Rust に出させて 99-world1-ev.js で配る。
-        // onRedstoneUpdate（redstone_consumer を持つブロックの、来ている強さが変わって min_power 以上のとき）・onBlockStateChange（同じブロックで状態だけ変わった）も Rust が出す。
-        const BC_BITS = { onTick: 1, onRandomTick: 2, onStepOn: 4, onStepOff: 4, onEntityFallOn: 4, onRedstoneUpdate: 8, onBlockStateChange: 16, onPlayerInteract: 32 };
+        // onPlayerInteract・onPlayerBreak・onBreak・beforeOnPlayerPlace は、ゲームのイベント（playerInteractWithBlock など）を Rust に出させて 99-world1-ev.js で配る。
+        // onRedstoneUpdate（redstone_consumer を持つブロックの、来ている強さが変わって min_power 以上のとき）・onBlockStateChange（同じブロックで状態だけ変わった）・onPlace（だれが置いても）・onNeighborChanged も Rust が出す。
+        // onBreak は人・爆発のほか、setPermutation で空気にしたとき・/setblock destroy に Rust が出す（BDS 1.26.70.3）。
+        const BC_BITS = { onTick: 1, onRandomTick: 2, onStepOn: 4, onStepOff: 4, onEntityFallOn: 4, onRedstoneUpdate: 8, onBlockStateChange: 16, onPlayerInteract: 32, onPlace: 64, onNeighborChanged: 128, onBreak: 256 };
         const BC_EV = {
             onPlayerInteract: ["WorldAfterEvents.playerInteractWithBlock"],
             onPlayerBreak: ["WorldAfterEvents.playerBreakBlock"],
             onBreak: ["WorldAfterEvents.playerBreakBlock", "WorldAfterEvents.explosion"],
-            onPlace: ["WorldAfterEvents.playerPlaceBlock"],
             beforeOnPlayerPlace: ["WorldBeforeEvents.playerPlaceBlock"],
         };
         const bcReg = new Map();
@@ -429,7 +447,7 @@
                 const n = String(name);
                 checkNamespace(n); // BDS 1.26.66 は NamespaceNameError（12/8 cc-probe）
                 if (!/^[a-z0-9_.-]+:[a-z0-9_./-]+$/i.test(n)) throw new errors.CustomComponentNameError(`Custom component name '${n}' is invalid`, { reason: 1 });
-                if (bcReg.has(n)) throw new errors.BlockCustomComponentAlreadyRegisteredError(`Custom component '${n}' was already registered`);
+                if (bcReg.has(n)) throw new errors.BlockCustomComponentAlreadyRegisteredError(`Block custom component '${n}' was already registered.`);
                 bcReg.set(n, comp ?? {});
                 let bits = 0;
                 for (const [k, b] of Object.entries(BC_BITS)) if (typeof comp?.[k] === "function") bits |= b;
@@ -467,7 +485,7 @@
             onTick: "BlockComponentTickEvent", onRandomTick: "BlockComponentRandomTickEvent", onStepOn: "BlockComponentStepOnEvent", onStepOff: "BlockComponentStepOffEvent",
             onEntityFallOn: "BlockComponentEntityFallOnEvent", onPlayerInteract: "BlockComponentPlayerInteractEvent", onPlayerBreak: "BlockComponentPlayerBreakEvent",
             onBreak: "BlockComponentBlockBreakEvent", onPlace: "BlockComponentOnPlaceEvent", beforeOnPlayerPlace: "BlockComponentPlayerPlaceBeforeEvent",
-            onRedstoneUpdate: "BlockComponentRedstoneUpdateEvent", onBlockStateChange: "BlockComponentBlockStateChangeEvent",
+            onRedstoneUpdate: "BlockComponentRedstoneUpdateEvent", onBlockStateChange: "BlockComponentBlockStateChangeEvent", onNeighborChanged: "BlockComponentNeighborChangedAfterEvent",
             onNamedTick: "BlockComponentNamedTickEvent", // 89-storage-poi.js の scheduleNamedTick が呼ぶ
         };
         exportApi(S, BCE);
@@ -497,8 +515,9 @@
         class DimensionRegistry {
             registerCustomDimension(typeId) {
                 const id = String(typeId);
+                checkNamespace(id); // NamespaceNameError（BDS 1.26.70.3）
                 if (!/^[a-z0-9_.-]+:[a-z0-9_./-]+$/.test(id) || id.startsWith("minecraft:")) throw new KaroError(`Invalid custom dimension identifier '${id}'`);
-                if (customDims.has(id)) throw new KaroError(`Custom dimension '${id}' is already registered`);
+                if (customDims.has(id)) throw new errors.CustomDimensionAlreadyRegisteredError(`Custom dimension '${id}' was already registered.`);
                 if (customDims.size >= 16) throw new KaroError("Too many custom dimensions");
                 // 受け持ち 2 の受け口: 登録のたびに W1.onCustomDimension(id) を呼ぶ（startup の中・登録の順）。
                 // 投げれば registerCustomDimension も投げ、一覧には足さない（getDimension が「未実装」にならないよう先に呼ぶ）
@@ -558,10 +577,11 @@
             const scan0 = Dimension.prototype._scan;
             fn(Dimension, "_scan", function (l, dy, o) {
                 if (!hasTags(o)) return scan0.call(this, l, dy, o);
+                const q = noTags(o), end = Math.floor(l.y) + dy * (o.maxDistance ?? Infinity);
                 for (let at = { ...l }; ;) {
-                    const b = scan0.call(this, at, dy, noTags(o));
+                    const b = scan0.call(this, at, dy, { ...q, maxDistance: Math.abs(end - Math.floor(at.y)) });
                     if (!b || tagOk(o, b.permutation)) return b;
-                    at = { x: b.x, y: b.y, z: b.z };
+                    at = { x: b.x, y: b.y + dy, z: b.z };
                 }
             });
         }
@@ -572,7 +592,7 @@
             const ex0 = Dimension.prototype.createExplosion;
             fn(Dimension, "createExplosion", function (l, radius, o) {
                 const r = ex0.call(this, l, radius, o ? { ...o, causesFire: false } : o);
-                if (o?.causesFire) {
+                if (r && o?.causesFire) {
                     // 爆発のあとの火（BDS と同じく、まわりの空気で下が固いところに 1/3 で）
                     const R = Math.ceil(radius);
                     const fire = BlockPermutation.resolve("minecraft:fire");
@@ -624,21 +644,27 @@
         });
         // その位置を箱に含む、地形生成でできた構造物（バニラの地形のワールドだけ）
         fn(Dimension, "getGeneratedStructures", function (l) { return R.w1_gen_structs(this._i, Math.floor(l.x), Math.floor(l.y), Math.floor(l.z)) ?? []; });
-        fn(Dimension, "getBiome", function (l) { const b = biomeAt(this._i, l); if (!b) throw new errors.LocationInUnloadedChunkError("Location is in an unloaded chunk"); return b; });
+        fn(Dimension, "getBiome", function (l) { const b = biomeAt(this._i, l); if (!b) { const f1 = (v) => Math.floor(v).toFixed(1); throw new errors.LocationInUnloadedChunkError(`Trying to access location (${f1(l.x)}, ${f1(l.y)}, ${f1(l.z)}) which is not in a chunk currently loaded and ticking.`); } return b; });
         // findClosestBiome は 1.26.70 の型に無く BDS 1.26.70.3 にも無い（あると「あるか」の判定が BDS と変わる）ので置かない
-        fn(Dimension, "containsBiomes", function (volume, filter) {
+        // 引数は 3 つとも要る・名前は名前空間つきだけ・条件が 1 つも無いと断る（BDS 1.26.70.3）。
+        // isSuperset が true なら合うバイオームが 1 つでもあれば true、false なら全部が合うとき（d.ts）
+        fn(Dimension, "containsBiomes", function (volume, filter, isSuperset) {
+            if (arguments.length < 3) throw new TypeError(`Incorrect number of arguments to function. Expected 3, received ${arguments.length}`);
             const [a, b] = volume._box ? volume._box() : [volume.from, volume.to];
-            const st = 4;
-            const inc = (filter?.includeBiomes ?? []).map(String), exc = (filter?.excludeBiomes ?? []).map(String);
-            const incT = filter?.includeTags ?? [], excT = filter?.excludeTags ?? [];
-            for (let x = a.x; x <= b.x; x += st) for (let y = a.y; y <= b.y; y += st) for (let z = a.z; z <= b.z; z += st) {
+            const inc = filter?.includeBiomes ?? [], exc = filter?.excludeBiomes ?? [], incT = filter?.includeTags ?? [], excT = filter?.excludeTags ?? [];
+            const known = (n) => biomes().byName.has(n);
+            if (!(inc.length + exc.length + incT.length + excT.length) || ![...inc, ...exc].every(known)) throw ierr("InvalidArgumentError", "Invalid value passed to argument [1]. Value did not match one of the supported values.", "UnsupportedValue");
+            // 4 マスごと（バイオームの細かさ）と端
+            const at = (lo, hi) => { const r = []; for (let v = lo; v < hi; v += 4) r.push(v); r.push(hi); return r; };
+            const seen = new Map();
+            for (const x of at(a.x, b.x)) for (const y of at(a.y, b.y)) for (const z of at(a.z, b.z)) {
                 const bm = biomeAt(this._i, { x, y, z });
-                if (!bm) continue;
-                const id = bm.id;
-                if (exc.some((e) => id === e || id === "minecraft:" + e) || excT.some((t) => bm._t.includes(t))) continue;
-                if ((!inc.length || inc.some((e) => id === e || id === "minecraft:" + e)) && (!incT.length || incT.every((t) => bm._t.includes(t)))) return true;
+                if (!bm || seen.has(bm.id)) continue;
+                const ok = !exc.includes(bm.id) && !excT.some((t) => bm._t.includes(t)) && (!inc.length || inc.includes(bm.id)) && (!incT.length || incT.some((t) => bm._t.includes(t)));
+                if (ok === !!isSuperset) return ok;
+                seen.set(bm.id, ok);
             }
-            return false;
+            return seen.size > 0 && !isSuperset;
         });
         // 光線に当たるエンティティ（近い順）。中身は 40-dimension.js の entityRay（getEntitiesFromViewDirection と共通）
         fn(Dimension, "getEntitiesFromRay", function (from, dir, o) { return entityRay(this, from, dir, o); });
@@ -727,51 +753,55 @@
 
         // ---- 構造物の残り ----
         const sname = (s) => (s instanceof Structure ? s.id : sid(s));
+        const soob = (st, l) => { const z = st.size; return ierr("InvalidArgumentError", `Invalid value passed to argument [0]. The provided location (${Math.floor(l.x)}, ${Math.floor(l.y)}, ${Math.floor(l.z)}) is outside the structure bounds (${z.x}, ${z.y}, ${z.z}).`); };
         fn(Structure, "getBlockPermutation", function (l) {
             const r = R.w1_sblock(this._id, Math.floor(l.x), Math.floor(l.y), Math.floor(l.z));
-            if (r === null) throw new errors.InvalidStructureError(`Location is outside the structure '${this._id}'`);
+            if (r === null) throw soob(this, l);
             return r[0] < 0 ? undefined : permOf(r[0]);
         });
         fn(Structure, "getIsWaterlogged", function (l) {
             const r = R.w1_sblock(this._id, Math.floor(l.x), Math.floor(l.y), Math.floor(l.z));
+            if (r === null) throw soob(this, l);
             return !!r && r[1] >= 0 && permOf(r[1])?._d[4] === true;
         });
         fn(Structure, "setBlockPermutation", function (l, p, waterlogged) {
-            if (!N.w1_sset(this._id, Math.floor(l.x), Math.floor(l.y), Math.floor(l.z), p ? permArg(p)._r : -1, !!waterlogged)) throw new errors.InvalidStructureError(`Location is outside the structure '${this._id}'`);
+            if (!N.w1_sset(this._id, Math.floor(l.x), Math.floor(l.y), Math.floor(l.z), p ? permArg(p)._r : -1, !!waterlogged)) throw soob(this, l);
         });
         fn(Structure, "saveToWorld", function () { N.w1_ssave(this._id, null); });
         fn(Structure, "saveAs", function (id, mode) {
-            const n = sid(id);
+            const n = newSid(id);
             if ((mode ?? "World") === "World") N.w1_ssave(this._id, n); else { N.w1_ssave(this._id, n); }
             return structureManager.get(n);
         });
         getter(Structure, "size", function () { const s = R.w1_ssize(this._id) ?? this._s; return { x: s[0], y: s[1], z: s[2] }; });
         getter(Structure, "isValid", function () { return R.w1_ssize(this._id) !== null; });
         fn(StructureManager, "createEmpty", function (id, size, mode) {
-            const n = sid(id);
+            const n = newSid(id);
+            for (const k of ["x", "y", "z"]) if (!(size[k] >= 1)) throw ierr("InvalidArgumentError", "Invalid value passed to argument [2]. All structure dimensions must be greater than 0.");
+            if (size.x > 64 || size.y > 384 || size.z > 64) throw ierr("InvalidArgumentError", "Invalid value passed to argument [2]. Structure size exceeds the maximum of 64x384x64.");
             if (!N.w1_snew(n, size.x, size.y, size.z)) throw new KaroError(`Structure '${n}' already exists`);
             if ((mode ?? "Memory") === "World") N.w1_ssave(n, null);
             return new Structure(n, [size.x, size.y, size.z]);
         });
         {
             const get0 = StructureManager.prototype.get, place0 = StructureManager.prototype.place, del0 = StructureManager.prototype.delete;
-            fn(StructureManager, "get", function (id) { const n = sid(id); const s = R.w1_ssize(n); return s === null ? get0.call(this, id) : new Structure(n, s); });
+            fn(StructureManager, "get", function (id) { if (typeof id === "string" && !hasNs(id)) return undefined; const n = sid(id); const s = R.w1_ssize(n); return s === null ? get0.call(this, id) : new Structure(n, s); });
             // 直したもの（createEmpty・setBlockPermutation）を先にワールドへ書いてから /structure load
             // ジグソー（host/jigsaw1.rs）。戻りは BlockBoundingBox、失敗は PlaceJigsawError
-            const jbox = (r) => {
-                if (typeof r !== "string" || r.startsWith("!")) throw new errors.PlaceJigsawError(String(r ?? "").slice(1) || "Failed to place jigsaw");
+            const jbox = (r, msg) => {
+                if (typeof r !== "string" || r.startsWith("!")) throw new errors.PlaceJigsawError(msg); // 文は BDS 1.26.70.3
                 const v = JSON.parse(r);
                 return { min: { x: v[0], y: v[1], z: v[2] }, max: { x: v[3], y: v[4], z: v[5] } };
             };
             fn(StructureManager, "placeJigsaw", function (pool, target, maxDepth, dim, l, o) {
-                if (!(maxDepth >= 1 && maxDepth <= 20)) throw new errors.PlaceJigsawError(`maxDepth ${maxDepth} is outside of [1, 20]`);
-                return jbox(N.w1_jigsaw(String(pool), String(target), Math.floor(maxDepth), dim._i, [Math.floor(l.x), Math.floor(l.y), Math.floor(l.z)], !!o?.keepJigsaws, o?.includeEntities ?? true));
+                if (!(maxDepth >= 1 && maxDepth <= 20)) throw argOut(2, maxDepth, 1, 20);
+                return jbox(N.w1_jigsaw(String(pool), String(target), Math.floor(maxDepth), dim._i, [Math.floor(l.x), Math.floor(l.y), Math.floor(l.z)], !!o?.keepJigsaws, o?.includeEntities ?? true), "Jigsaw structure generation failed.");
             });
             fn(StructureManager, "placeJigsawStructure", function (id, dim, l, o) {
-                return jbox(N.w1_jigsaw_struct(String(id), dim._i, [Math.floor(l.x), Math.floor(l.y), Math.floor(l.z)], !!o?.ignoreStartHeight, !!o?.keepJigsaws, o?.includeEntities ?? true));
+                return jbox(N.w1_jigsaw_struct(String(id), dim._i, [Math.floor(l.x), Math.floor(l.y), Math.floor(l.z)], !!o?.ignoreStartHeight, !!o?.keepJigsaws, o?.includeEntities ?? true), "Invalid structure name.");
             });
-            fn(StructureManager, "place", function (s, dim, l, o) { N.w1_ssave(sname(s), null); return place0.call(this, s, dim, l, o); });
-            fn(StructureManager, "delete", function (s) { const n = sname(s); const r = del0.call(this, n); N.w1_sforget(n); return r; });
+            fn(StructureManager, "place", function (s, dim, l, o) { if (!this.get(sname(s))) throw new errors.InvalidStructureError("Structure does not exist."); N.w1_ssave(sname(s), null); return place0.call(this, s, dim, l, o); });
+            fn(StructureManager, "delete", function (s) { const n = sname(s); const had = !!this.get(n); del0.call(this, n); N.w1_sforget(n); return had; });
         }
         fn(StructureManager, "getWorldStructureIds", function () { return R.w1_sids(true); });
         fn(StructureManager, "getPackStructureIds", function () { return R.w1_sids(false); });
@@ -857,11 +887,14 @@
             generateLootFromBlock(b, tool) { return this.generateLootFromBlockPermutation(b.permutation, tool); }
             generateLootFromBlockType(t, tool) { return this.generateLootFromBlockPermutation(BlockPermutation.resolve(typeof t === "string" ? t : t.id), tool); }
             generateLootFromEntityType(t, tool) {
+                // BDS 1.26.70.3 はバニラの牛・ゾンビでも undefined（種類だけでは定義の loot 部品が読めない）。実体から引く generateLootFromEntity だけが物を返す
+                return undefined;
+            }
+            generateLootFromEntity(e, tool) {
                 const looting = tool?.getComponent?.("minecraft:enchantable")?.getEnchantment?.("looting")?.level ?? 0;
-                const r = N.w1_loot_table(blockId(typeof t === "string" ? t : t.id), true, looting, true);
+                const r = N.w1_loot_table(e.typeId, true, looting, true);
                 return r === null ? [] : items(r);
             }
-            generateLootFromEntity(e, tool) { return this.generateLootFromEntityType(e.typeId, tool); }
         }
         const lootTableManager = new LootTableManager();
         exportApi(S, { LootTableManager, LootTable });
@@ -874,8 +907,14 @@
             if (m === "constructor") continue;
             Object.defineProperty(GameRules.prototype, m, {
                 configurable: true, enumerable: true,
-                get() { return rules().get(m.toLowerCase()); },
-                set(v) { N.cmd("", 0, `gamerule ${m} ${typeof v === "boolean" ? v : Math.floor(+v)}`); RULES = undefined; },
+                get() { const v = rules().get(m.toLowerCase()); return m === "playerWaypoints" ? (v ? "Everyone" : "Off") : v; }, // 列挙 PlayerWaypointsMode の文字
+                set(v) {
+                    if (m === "playerWaypoints") { v = { Everyone: 1, Off: 0 }[v]; if (v === undefined) throw new TypeError("Native property setter [GameRules::playerWaypoints] cannot be assigned null or undefined."); }
+                    // 範囲の外は黙って無視（BDS 1.26.70.3: 関数の上限 1 万・ランダム tick 4096・スポーン範囲 128）
+                    const top = { functionCommandLimit: 10000, randomTickSpeed: 4096, spawnRadius: 128 }[m];
+                    if (top !== undefined && !(v >= 0 && v <= top)) return;
+                    N.cmd("", 0, `gamerule ${m} ${typeof v === "boolean" ? v : Math.floor(+v)}`); RULES = undefined;
+                },
             });
         }
         const gameRules = new GameRules();
@@ -898,7 +937,7 @@
         const slots = new Map();
         {
             const set0 = Scoreboard.prototype.setObjectiveAtDisplaySlot, clr0 = Scoreboard.prototype.clearObjectiveAtDisplaySlot;
-            fn(Scoreboard, "setObjectiveAtDisplaySlot", function (slot, opt) { const prev = slots.get(slot)?.objective; slots.set(slot, { objective: opt.objective, sortOrder: opt.sortOrder }); set0.call(this, slot, opt); return prev; });
+            fn(Scoreboard, "setObjectiveAtDisplaySlot", function (slot, opt) { const prev = slots.get(slot)?.objective; slots.set(slot, { objective: opt.objective, sortOrder: opt.sortOrder ?? 1 }); /* 書かなければ Descending（BDS 1.26.70.3） */ set0.call(this, slot, opt); return prev; });
             fn(Scoreboard, "clearObjectiveAtDisplaySlot", function (slot) { const prev = slots.get(slot)?.objective; slots.delete(slot); clr0.call(this, slot); return prev; });
             fn(Scoreboard, "getObjectiveAtDisplaySlot", function (slot) { const s = slots.get(slot); return s && s.objective.isValid ? { objective: s.objective, sortOrder: s.sortOrder } : undefined; });
         }
@@ -923,7 +962,9 @@
             fn(Dimension, "runCommand", function (c) { return new CommandResult(rc0.call(this, c).successCount); });
         }
         exportApi(S, { SystemInfo, CommandResult });
-        exportObj(S, { HudElementsCount: Object.keys(E.HudElement ?? {}).length, HudVisibilityCount: Object.keys(E.HudVisibility ?? {}).length, MoonPhaseCount: Object.keys(E.MoonPhase ?? {}).length || 8 });
+        // 数値の列挙は逆引きの欄も持つので数えない（BDS 1.26.70.3: 13・2・8）
+        const enumLen = (e) => Object.keys(e ?? {}).filter((k) => !/^-?\d+$/.test(k)).length;
+        exportObj(S, { HudElementsCount: enumLen(E.HudElement), HudVisibilityCount: enumLen(E.HudVisibility), MoonPhaseCount: enumLen(E.MoonPhase) || 8 });
     }
 
     // ---- PrimitiveShapesManager・TextPrimitive（浮かぶ文字。host/world1.rs の w1_shape が PrimitiveShapes を送る） ----
@@ -939,21 +980,22 @@
             }
             _send() { if (this._s.on) W1.R.w1_shape(JSON.stringify({ ...this._s, att: this._s.att?.id, to: this._s.vis?.map((p) => p.id) })); }
             get attachedTo() { return this._s.att; }
-            set attachedTo(e) { this._s.att = e; this._send(); }
+            set attachedTo(e) { this._s.att = e ?? undefined; this._send(); }
             get color() { const c = this._s.c; return { red: c[0], green: c[1], blue: c[2], alpha: c[3] }; }
             set color(c) { this._s.c = cl(c); this._send(); }
             get dimension() { return dims[this._s.d]; }
             get hasDuration() { return this._s.t !== undefined; }
             get location() { return v3(this._s.l); }
             get maximumRenderDistance() { return this._s.md; }
-            set maximumRenderDistance(v) { this._s.md = v; this._send(); }
+            set maximumRenderDistance(v) { this._s.md = v ?? undefined; this._send(); }
             get rotation() { return v3(this._s.r); }
             set rotation(v) { this._s.r = [v.x, v.y, v.z]; this._send(); }
             get scale() { return this._s.s; }
             set scale(v) { this._s.s = +v; this._send(); }
             // 残り時間（秒）。end は system の tick で数える
-            get timeLeft() { return this._s.end === undefined ? undefined : Math.max(0, (this._s.end - system.currentTick) / 20); }
-            set timeLeft(v) { if (v === undefined) { delete this._s.t; delete this._s.end; } else { this._s.t = +v; this._s.end = system.currentTick + Math.round(v * 20); } this._send(); }
+            get timeLeft() { return this._s.end === undefined ? this._s.t : Math.max(0, (this._s.end - system.currentTick) / 20); }
+            set timeLeft(v) { if (v === undefined || v === null || v < 0) { // 負・null は時間切れなし
+                if (v < 0) { this._s.t = +v; delete this._s.end; this._send(); return; } delete this._s.t; delete this._s.end; } else { this._s.t = +v; this._s.end = system.currentTick + Math.round(v * 20); } this._send(); }
             get totalTimeLeft() { return this._s.t; }
             get visibleTo() { return this._s.vis ?? []; }
             set visibleTo(ps) { if (this._s.on && this._s.vis?.length) this._rm(); this._s.vis = ps?.length ? [...ps] : undefined; this._send(); }
@@ -966,7 +1008,7 @@
             }
         }
         class TextPrimitive extends PrimitiveShape {
-            constructor(loc, text) { super(loc); Object.assign(this._s, { text: flat(text), raw: text, rot: false, depth: true, bf: false, tbf: false }); }
+            constructor(loc, text) { super(loc); Object.assign(this._s, { text: flat(text), raw: text, rot: false, depth: false, bf: true, tbf: false }); }
             get backfaceVisible() { return this._s.bf; }
             set backfaceVisible(v) { this._s.bf = !!v; this._send(); }
             get backgroundColorOverride() { const c = this._s.bg; return c && { red: c[0], green: c[1], blue: c[2], alpha: c[3] }; }

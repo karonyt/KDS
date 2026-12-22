@@ -67,10 +67,10 @@ pub fn read_block(a: &mut Args) -> Result<BlockSpec, Fail> {
     Ok(BlockSpec { name, states })
 }
 
+/// true/false の状態に数は書けない（12/22 BDS: lever ["open_bit"=1] は valueError）
 fn state_value(cur: &Value, v: &StateVal) -> Option<Value> {
     Some(match (cur, v) {
         (Value::Byte(_), StateVal::Bool(b)) => Value::Byte(*b as i8),
-        (Value::Byte(_), StateVal::Int(i)) => Value::Byte(*i as i8),
         (Value::Int(_), StateVal::Int(i)) => Value::Int(*i),
         (Value::String(_), StateVal::Str(s)) => Value::String(s.clone()),
         _ => return None,
@@ -171,7 +171,7 @@ fn apply_spec<'a>(blocks: &'a crate::data::Blocks, def: &'a crate::data::BlockSt
     }
     for (k, v) in &spec.states {
         let Some(cur) = st.get(k).cloned() else { continue };
-        let nv = state_value(&cur, v).ok_or(("commands.blockstate.typeError", sv![k]))?;
+        let nv = state_value(&cur, v).ok_or_else(|| ("commands.blockstate.valueError", sv![k, spec.name]))?;
         st.insert(k.clone(), nv);
         touched.push(k.clone());
     }
@@ -230,6 +230,17 @@ pub fn spec_hash(w: &W, spec: &BlockSpec) -> Result<u32, Fail> {
         return legacy(blocks, spec).map(|b| b.network_hash).ok_or(("commands.setblock.notFound", sv![spec.name.trim_start_matches("minecraft:")]));
     };
     apply_spec(blocks, def, spec).map(|(b, _)| b.network_hash)
+}
+
+/// 書いた状態がそのブロックにあるか（無い名前・合わない値は BDS では比べる前に失敗。12/22: testforblock … dirt ["a"="b"] は stateError）
+pub fn check_states(w: &W, spec: &BlockSpec) -> Result<(), Fail> {
+    if spec.states.is_empty() {
+        return Ok(());
+    }
+    match spec_hash(w, spec) {
+        Err(e) if e.0.starts_with("commands.blockstate.") => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// そのブロックが spec に合うか（名前と、書いた状態だけを見る）。
@@ -362,7 +373,8 @@ fn destroy_effects(w: &mut W, p: [i32; 3], old: u32, drops_left: &mut usize, has
     }
     if !w.shared.body.gamerules.bool("dotiledrops") {
         if has_be {
-            crate::game::blocks::replaced::clear(w.sessions, w.shared, p, old, false, &mut vec![], w.out, w.ents, w.rng);
+            // ブロック自身は落とさないが、中身は落とす（12/22 BDS）
+            crate::game::blocks::replaced::clear(w.sessions, w.shared, p, old, true, &mut vec![], w.out, w.ents, w.rng);
         }
         return;
     }
@@ -426,7 +438,11 @@ pub fn setblock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let shared = w.shared;
     let Some(world) = world_or_err(shared, o) else { return };
     let old = world.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-    if old == new || (mode == "keep" && old != shared.air) {
+    // 読み込んでいない所には置けない。destroy は同じブロックでも（空気でも）壊して置き直すので成功（12/22 BDS）
+    if !w.loaded_box(p, p) {
+        return o.err("commands.setblock.outOfWorld", vec![]);
+    }
+    if (old == new && mode != "destroy") || (mode == "keep" && old != shared.air) {
         return o.err("commands.setblock.noChange", vec![]);
     }
     let has_be = !crate::game::blocks::replaced::with_be(shared, &[p]).is_empty();
@@ -437,6 +453,7 @@ pub fn setblock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     if mode == "destroy" {
         let mut left = 64;
         destroy_effects(w, p, old, &mut left, has_be);
+        crate::script::host::blockcomp::broken(world.dim, p, old);
     } else if has_be {
         crate::game::blocks::replaced::clear(w.sessions, shared, p, old, false, &mut vec![], w.out, w.ents, w.rng);
     }
@@ -581,7 +598,10 @@ pub fn fill(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 a.i = at;
                 return syntax(a, o);
             }
-            Ok(s) => Some(s),
+            Ok(s) => match check_states(w, &s) {
+                Ok(()) => Some(s),
+                Err((k, v)) => return o.err(k, v),
+            },
             Err((k, v)) => return o.err(k, v),
         }
     } else {
@@ -593,7 +613,7 @@ pub fn fill(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     if n > MAX_BLOCKS {
         return o.err("commands.fill.tooManyBlocks", sv![n, MAX_BLOCKS]);
     }
-    if !in_world_y(min[1]) || !in_world_y(max[1]) {
+    if !in_world_y(min[1]) || !in_world_y(max[1]) || !w.loaded_box(min, max) {
         return o.err("commands.fill.outOfWorld", vec![]);
     }
     let new = match spec_hash(w, &spec) {
@@ -630,12 +650,16 @@ pub fn fill(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             changes.push((p, to));
         }
     }
-    if changes.is_empty() {
+    if changes.is_empty() && destroyed.is_empty() {
         return o.err("commands.fill.success", sv![0]);
     }
     let ps: Vec<[i32; 3]> = changes.iter().map(|c| c.0).chain(destroyed.iter().map(|d| d.0)).collect();
     let bes = crate::game::blocks::replaced::with_be(shared, &ps);
-    let done = world.set_blocks(&changes, blocks, air, fb);
+    let mut done = world.set_blocks(&changes, blocks, air, fb);
+    // destroy は同じブロックの所も数える（12/22 BDS: 硝子 4 個を含む 48 個を硝子で destroy して 48）
+    if mode == "destroy" {
+        done += destroyed.iter().filter(|d| d.1 == new).count();
+    }
     crate::game::ticking::mark_cmd_placed(world.dim, changes.iter().map(|c| c.0));
     // 落とす物は多くなりすぎないように（エンティティは 256 個まで）
     let mut left = 256usize;
@@ -669,8 +693,16 @@ pub fn clone(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let mode = a.next().unwrap_or_else(|| "normal".into());
     let filter = if mask == "filtered" {
         match read_block(a) {
-            Ok(s) => Some(s),
-            Err(_) => return o.err("commands.clone.filtered.error", vec![]),
+            // 無い名前は構文の誤り・合わない状態は blockstate の誤り（12/22 BDS）
+            Ok(s) if w.shared.blocks.default_of(&s.name).is_some() || spec_hash(w, &s).is_ok() => match check_states(w, &s) {
+                Ok(()) => Some(s),
+                Err((k, v)) => return o.err(k, v),
+            },
+            Ok(_) => {
+                a.i -= 1;
+                return syntax(a, o);
+            }
+            Err((k, v)) => return o.err(k, v),
         }
     } else {
         None
@@ -678,12 +710,13 @@ pub fn clone(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     if !matches!(mask.as_str(), "replace" | "masked" | "filtered") || !matches!(mode.as_str(), "normal" | "force" | "move") || !a.done() {
         return syntax(a, o);
     }
+    let dmax = [dst[0] + max[0] - min[0], dst[1] + max[1] - min[1], dst[2] + max[2] - min[2]];
+    // 高さの外・読み込んでいない所は、数より先に断る（12/22 BDS）
+    if !in_world_y(min[1]) || !in_world_y(max[1]) || !in_world_y(dst[1]) || !in_world_y(dmax[1]) || !w.loaded_box(min, max) || !w.loaded_box(dst, dmax) {
+        return o.err("commands.generic.outOfWorld", vec![]);
+    }
     if n > MAX_BLOCKS {
         return o.err("commands.clone.tooManyBlocks", sv![n, MAX_BLOCKS]);
-    }
-    let dmax = [dst[0] + max[0] - min[0], dst[1] + max[1] - min[1], dst[2] + max[2] - min[2]];
-    if !in_world_y(min[1]) || !in_world_y(max[1]) || !in_world_y(dst[1]) || !in_world_y(dmax[1]) {
-        return o.err("commands.generic.outOfWorld", vec![]);
     }
     let overlap = (0..3).all(|i| dst[i] <= max[i] && dmax[i] >= min[i]);
     if overlap && mode != "force" {
@@ -759,7 +792,11 @@ pub fn testforblock(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         Ok(s) => s,
         Err((k, v)) => return o.err(k, v),
     };
-    if !in_world_y(p[1]) {
+    if let Err((k, v)) = check_states(w, &spec) {
+        return o.err(k, v);
+    }
+    // 高さの外は空気として比べる。読み込んでいない所だけ outOfWorld（12/22 BDS: y=400・-65 の air は成功）
+    if !w.loaded_box(p, p) {
         return o.err("commands.testforblock.outOfWorld", vec![]);
     }
     let shared = w.shared;
@@ -806,8 +843,14 @@ pub fn testforblocks(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             return syntax(a, o);
         }
     };
-    if n > MAX_BLOCKS {
-        return o.err("commands.compare.tooManyBlocks", sv![n, MAX_BLOCKS]);
+    let dmax = [dst[0] + max[0] - min[0], dst[1] + max[1] - min[1], dst[2] + max[2] - min[2]];
+    if ![min[1], max[1], dst[1], dmax[1]].into_iter().all(in_world_y) || !w.loaded_box(min, max) || !w.loaded_box(dst, dmax) {
+        return o.err("commands.generic.outOfWorld", vec![]);
+    }
+    // 比べるほうの上限は 524288（minecraft.wiki「Commands/testforblocks」。12/22 BDS: 68921 個は比べて failed を返した）
+    const MAX_COMPARE: i64 = 524_288;
+    if n > MAX_COMPARE {
+        return o.err("commands.compare.tooManyBlocks", sv![n, MAX_COMPARE]);
     }
     if world_or_err(w.shared, o).is_none() {
         return;

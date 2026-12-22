@@ -29,8 +29,12 @@ pub fn facing(o: &str) -> u8 {
     }
 }
 
-/// タグの中身（名前で見る。よく使うものだけ）
+/// タグの中身（バニラの物は BDS の表、表に無い物は名前で見る）
 pub fn tag_has(tag: &str, name: &str) -> bool {
+    // バニラの物は BDS で測った表のタグどおり（前は名前だけで見ていて、棚キノコのシチューが作れず、石や銅のハーフブロックも木のハーフブロックに数えていた）
+    if let Some(b) = crate::game::bds_items::has_tag(name, tag) {
+        return b;
+    }
     let n = name.strip_prefix("minecraft:").unwrap_or(name);
     let t = tag.strip_prefix("minecraft:").unwrap_or(tag);
     match t {

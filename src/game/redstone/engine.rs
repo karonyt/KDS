@@ -42,6 +42,10 @@ pub trait World {
     fn set_late(&mut self, p: P, rid: u32) {
         self.set(p, rid)
     }
+    /// 空の光（0〜15。時刻・天気は引かない）
+    fn sky(&mut self, _p: P) -> u8 {
+        15
+    }
     fn be(&mut self, p: P) -> Option<Compound>;
     fn set_be(&mut self, p: P, be: Option<Compound>);
     /// そのチャンクを動かしてよいか（近くにプレイヤーがいる）
@@ -137,6 +141,8 @@ pub struct Engine {
     now: u64,
     /// 最後に見た 1 日の時刻（日照センサーを切り替えた瞬間の信号に使う）
     day_time: i64,
+    /// 雨・雷（日照センサー）
+    day_storm: (bool, bool),
     /// 回路が見ている信号の源（位置 → (見えている状態, まだ見えていない変化 (tick, 状態))）
     pview: HashMap<P, (u32, VecDeque<(u64, u32)>)>,
     /// eval の tick → 触った位置
@@ -510,7 +516,10 @@ impl Engine {
             // ticket-ops/incident-1594-cane/runs/b-lev）: 観察者が入った次の tick に、粉と丸石を通したピストンが動き始める
             // （真後ろのピストンと同じ。observer_drives_piston_next_tick_and_retracts_after_4）。観察者は奇数の tick に入る/切れるので、
             // ほかの源と同じ 2 tick の遅れでは T+3 の eval まで見えず、粉を通すと BDS より 2 tick 遅かった
-            let obs = matches!(ko, K::Observer { .. }) && matches!(kn, K::Observer { .. });
+            // ピストンで動いて着いたオブザーバー（moving_block → 観察者）も同じ。着いた tick に消えた形・光った形の順で書くので、
+            // 消えた形だけ 2 tick 遅れにすると列の先頭でつかえ、光った形は切れた形と同じ eval まで見えず、
+            // スライムなどを通した先（リピーター・粉）へ一度も信号が届かなかった（#1610。BDS 1.26.70.3 は着いた次の tick に届く）
+            let obs = matches!(ko, K::Observer { .. } | K::Moving) && matches!(kn, K::Observer { .. });
             e.1.push_back((if obs { now.saturating_sub(1) } else { now }, new));
         } else if !internal {
             self.touch(now + 2, p);
@@ -1176,6 +1185,7 @@ impl Engine {
             "cauldron" => ((gi("fill_level") + 1) / 2).clamp(0, 3) as u8,
             "composter" => gi("composter_fill_level").clamp(0, 8) as u8,
             "cake" => ((7 - gi("bite_counter")) * 2).clamp(0, 14) as u8,
+            _ if n.ends_with("candle_cake") => 14,
             "end_portal_frame" => {
                 if gi("end_portal_eye_bit") != 0 {
                     15
@@ -1228,6 +1238,8 @@ impl Engine {
                 let Some(be) = w.be(q) else { return Some(0) };
                 crate::game::blocks::lectern::signal(&be)
             }
+            // 銅のゴーレムの像: ポーズごとに 1〜4（立ち 1 は BDS 1.26.70.3 12/22・bp/Tickcp。座り 2・走り 3・星 4 は minecraft.wiki「Copper Golem Statue」）
+            _ if n.ends_with("copper_golem_statue") => (w.be(q).and_then(|b| b.int("Pose")).unwrap_or(0).clamp(0, 3) + 1) as u8,
             // ジュークボックス: 入っているレコードごとの強さ
             "jukebox" => {
                 let Some(be) = w.be(q) else { return Some(0) };
@@ -1274,7 +1286,9 @@ impl Engine {
                 if !any {
                     0
                 } else {
-                    (1.0 + sum / size as f32 * 14.0).floor().min(15.0) as u8
+                    // 醸造台は 5 か所とも満タンでも 14（BDS 1.26.70.3 12/22・bp/Tickcp。1 か所 3・4 か所 12・ビン 3 本 9 は式のとおり）
+                    let top = if n == "brewing_stand" { 14.0 } else { 15.0 };
+                    (1.0 + sum / size as f32 * 14.0).floor().min(top) as u8
                 }
             }
         })
@@ -1735,8 +1749,9 @@ impl Engine {
     // ---- 日照センサー ----
 
     /// 1 秒ごと。time は 1 日の時刻（0〜24000）
-    pub fn daylight_tick(&mut self, t: &Table, w: &mut dyn World, time: i64) {
+    pub fn daylight_tick(&mut self, t: &Table, w: &mut dyn World, time: i64, storm: (bool, bool)) {
         self.day_time = time;
+        self.day_storm = storm;
         let list: Vec<P> = self.daylight.iter().copied().collect();
         for p in list {
             let r = w.get(p);
@@ -1747,7 +1762,7 @@ impl Engine {
             if !w.active(p) {
                 continue;
             }
-            let v = daylight_power(time, inverted);
+            let v = daylight_level(time, inverted, w.sky(p), storm);
             if v != power {
                 let r2 = state::set(w.blocks(), r, &[("redstone_signal", V::I(v as i32))]);
                 self.put(t, w, p, r2);
@@ -1773,7 +1788,8 @@ impl Engine {
                 let inv = state::short(w.blocks(), r) == "daylight_detector";
                 let n = if inv { "minecraft:daylight_detector_inverted" } else { "minecraft:daylight_detector" };
                 let r2 = state::rename(w.blocks(), r, n)?;
-                state::set(w.blocks(), r2, &[("redstone_signal", V::I(daylight_power(self.day_time, inv) as i32))])
+                let v = daylight_level(self.day_time, inv, w.sky(p), self.day_storm);
+                state::set(w.blocks(), r2, &[("redstone_signal", V::I(v as i32))])
             }
             _ => return None,
         };
@@ -2033,13 +2049,21 @@ fn plate_power(kind: Plate, mobs: u32, items: u32) -> u8 {
 
 /// 日照センサーの強さ（晴れ・空が見える前提）
 pub fn daylight_power(time: i64, inverted: bool) -> u8 {
+    daylight_level(time, inverted, 15, (false, false))
+}
+
+/// 日照センサーの強さ。sky = その場所の空の光。暗さは Java の updateSkyBrightness（雨・雷でそれぞれ 11/16 倍の明るさ）で、
+/// 12/22 BDS 1.26.70.3 と合う: 昼の 6000 は 晴れ 15・雨 12・雷 10、反転は 0・3・5
+pub fn daylight_level(time: i64, inverted: bool, sky: u8, storm: (bool, bool)) -> u8 {
     let tod = time.rem_euclid(24000) as f64;
     let d0 = (tod / 24000.0 - 0.25).rem_euclid(1.0);
     let d1 = 0.5 - (d0 * std::f64::consts::PI).cos() / 2.0;
     let angle = (d0 * 2.0 + d1) / 3.0;
-    let dark = (1.0 - ((angle * std::f64::consts::TAU).cos() * 2.0 + 0.5)).clamp(0.0, 1.0);
-    let darken = (dark * 11.0) as i32;
-    let mut i = 15 - darken;
+    let bright = 0.5 + 2.0 * (angle * std::f64::consts::TAU).cos().clamp(-0.25, 0.25);
+    let wet = if storm.0 { 1.0 - 5.0 / 16.0 } else { 1.0 };
+    let loud = if storm.1 { 1.0 - 5.0 / 16.0 } else { 1.0 };
+    let darken = ((1.0 - bright * wet * loud) * 11.0) as i32;
+    let mut i = sky as i32 - darken;
     if inverted {
         return (15 - i).clamp(0, 15) as u8;
     }

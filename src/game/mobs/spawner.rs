@@ -5,10 +5,10 @@
 //! - Delay を毎 tick 1 ずつ減らし、0 になったら SpawnCount（4）回試す。場所はスポナーから水平 ±SpawnRange（4）・上下 −1〜+1。
 //! - まわり（スポナーの 1 ブロックを SpawnRange 広げた箱）に同じモブが MaxNearbyEntities（6）以上いたら、そこでやめて待ち直す。
 //! - 1 体でも出たら Delay を MinSpawnDelay〜MaxSpawnDelay（200〜800）から選び直す。出なければ次の tick にまた試す。
-//! - 置ける場所: モブの高さぶん空いている。泳ぐモブは水の中・飛ぶモブはどこでも・ほかは下に立てるブロック。
-//! - 明るさ: 地上の敵（hostile か spawn_rules の population が monster）は、明るさ（空とブロックの大きいほう）が 11 以下。ネザー・エンドは見ない。
-//!   難しさがピースフルなら敵は出ない。動物などは明るさを見ない。
-//!   （BDS では湧く所を撮れていない。明るさ 11 は Java 1.18 からの dungeon のスポナーの値に合わせた推測）
+//! - 置ける場所: 体の箱がどのブロックの箱にも当たらない所。足場は要らない（宙でも湧く）。魚・イカ・イルカ・オタマジャクシは水の中だけ。
+//!   12/22 #1545 まで「飛ばないモブは下に立てるブロックが要る」としていて、床から離したスポナー（ブレイズトラップなど）が 1 体も湧かなかった。
+//! - 明るさ・足元はモブごと（Light。12/22 BDS 1.26.70.3 で約 70 種を宙・床の上・光の強さ・時刻を変えて数えた）。
+//!   難しさがピースフルなら敵は出ない。
 //! - 出したモブは消えることがある（persistent でない）。出すときに粒（LevelEvent 2004）。
 use super::spots::{Kind, Spots, P};
 use super::*;
@@ -63,6 +63,57 @@ fn is_enemy(def: usize) -> bool {
     t.defs[def].hostile || t.spawn.get(&t.defs[def].id).is_some_and(|r| r.population == "monster")
 }
 
+/// スポナーから湧ける明るさ・足元（BDS 1.26.70.3 で 12/22 に数えた）。エンドの明るさは測っていない（ネザーと同じにしてある）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Light {
+    /// 地上はブロックの光 0・空の光 7 以下、ネザーは 7 以下
+    Dark,
+    /// 地上は 11 以下（ブロック・空とも）、ネザーは 10 以下
+    Dim,
+    /// 草ブロックの上か、明るさ 12 以上
+    Animal,
+    /// 菌糸の上だけ（宙は明るさによらず 0 体）
+    Mycelium,
+    Any,
+    /// 測っていない敵（行動パックのモブなど）: 前のまま、地上だけ 11 以下
+    Unknown,
+}
+
+fn light_of(id: &str, enemy: bool) -> Light {
+    match id.strip_prefix("minecraft:").unwrap_or("") {
+        "zombie" | "zombie_villager_v2" | "husk" | "drowned" | "skeleton" | "stray" | "bogged" | "parched" | "wither_skeleton" | "spider" | "cave_spider" | "creeper" | "enderman" | "witch" | "vindicator" | "evocation_illager" | "vex" | "ravager" | "phantom" | "breeze" => Light::Dark,
+        "blaze" | "silverfish" | "piglin" => Light::Dim,
+        "magma_cube" | "slime" | "ghast" | "zombie_pigman" | "hoglin" | "pillager" | "endermite" | "creaking" | "warden" | "shulker" | "guardian" | "elder_guardian" => Light::Any,
+        "pig" | "cow" | "chicken" | "sheep" | "wolf" | "rabbit" | "horse" | "donkey" | "goat" | "frog" | "panda" | "polar_bear" | "cat" | "ocelot" | "llama" | "armadillo" | "camel" | "sniffer" | "fox" | "bee" => Light::Animal,
+        "mooshroom" => Light::Mycelium,
+        _ if enemy => Light::Unknown,
+        _ => Light::Any,
+    }
+}
+
+/// l の (空の光（時刻を引いた後）, ブロックの光) で湧けるか。d は次元、below は足元のブロック（minecraft: なし）
+fn light_ok(l: Light, d: i32, (sky, block): (i32, i32), below: &str) -> bool {
+    let m = sky.max(block);
+    match l {
+        Light::Dark if d == 0 => block == 0 && sky <= 7,
+        Light::Dark => m <= 7,
+        Light::Dim => m <= if d == 0 { 11 } else { 10 },
+        Light::Animal => below == "grass_block" || m >= 12,
+        Light::Mycelium => below == "mycelium",
+        Light::Any => true,
+        Light::Unknown => d != 0 || m <= 11,
+    }
+}
+
+/// 水の中だけに湧くか（BDS: ドラウンド・ウーパールーパー・ガーディアンは宙にも湧いた）
+fn water_only(id: &str) -> bool {
+    match id {
+        "minecraft:tadpole" => true,
+        "minecraft:drowned" | "minecraft:axolotl" | "minecraft:guardian" | "minecraft:elder_guardian" => false,
+        _ => tables().spawn.get(id).is_some_and(|r| r.conds.iter().any(|c| c.water)),
+    }
+}
+
 /// 毎 tick（newmob::tick から）
 #[allow(clippy::too_many_arguments)]
 pub fn tick(m: &mut Mobs, sp: &Spots, st: &mut Spawners, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, difficulty: i32, sky: i32) {
@@ -101,7 +152,8 @@ pub fn tick(m: &mut Mobs, sp: &Spots, st: &mut Spawners, shared: &Shared, sessio
         }
         let md = &tables().defs[def];
         let tall = md.height.ceil().max(1.0) as i32;
-        let water_mob = tables().spawn.get(&md.id).is_some_and(|r| r.conds.iter().any(|c| c.water));
+let water_mob = water_only(&md.id);
+        let light = light_of(&md.id, enemy);
         let r = cfg.spread as f32;
         let mut spawned = 0;
         for _ in 0..cfg.count {
@@ -114,22 +166,15 @@ pub fn tick(m: &mut Mobs, sp: &Spots, st: &mut Spawners, shared: &Shared, sessio
             let q = [at[0].floor() as i32, at[1] as i32, at[2].floor() as i32];
             let t = m.terrain_in(d);
             let room = (0..tall).all(|dy| t.passable(shared, [q[0], q[1] + dy, q[2]]));
-            let place_ok = room
-                && if water_mob {
-                    t.is_water(shared, q)
-                } else if md.flies {
-                    true
-                } else {
-                    t.standable(shared, [q[0], q[1] - 1, q[2]]) || t.is_water(shared, q)
-                };
-            if !place_ok {
+            if !room || (water_mob && !t.is_water(shared, q)) || !physics::box_free(t, shared, at, md.width, md.height) {
                 continue;
             }
-            // ネザー・エンドは明るさを見ない（Java の monster_spawn_block_light_limit はネザー 15。要塞のブレイズは溶岩のそばでも湧く）
-            if enemy && d == 0 {
+            if light != Light::Any {
+                let h = t.block(shared, [q[0], q[1] - 1, q[2]]);
+                let below = shared.blocks.by_hash(h).map(|b| b.name.trim_start_matches("minecraft:")).unwrap_or("");
                 let Some(w) = shared.world_in(d) else { continue };
                 let (sky_raw, block_l) = m.light[crate::game::dim::idx(d)].at(shared, w, q);
-                if spawn::sky_now(sky_raw, sky).max(block_l) > 11 {
+                if !light_ok(light, d, (spawn::sky_now(sky_raw, sky), block_l), below) {
                     continue;
                 }
             }
@@ -149,5 +194,26 @@ pub fn tick(m: &mut Mobs, sp: &Spots, st: &mut Spawners, shared: &Shared, sessio
                 eprintln!("スポナー: {:?} で {} を {} 体（次まで {} tick）", p, tables().defs[def].id, spawned, e.1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BDS 1.26.70.3 で湧いた・湧かなかった明るさの境目（12/22 #1545）
+    #[test]
+    fn light_edges() {
+        let ok = |id: &str, d: i32, l: (i32, i32), below: &str| light_ok(light_of(id, true), d, l, below);
+        for (d, l, want) in [(0, (0, 0), true), (0, (0, 1), false), (0, (7, 0), true), (0, (9, 0), false), (1, (0, 7), true), (1, (0, 8), false)] {
+            assert_eq!(ok("minecraft:zombie", d, l, "air"), want, "zombie {d} {l:?}");
+        }
+        for (d, l, want) in [(0, (0, 11), true), (0, (0, 12), false), (0, (11, 0), true), (0, (12, 0), false), (1, (0, 10), true), (1, (0, 11), false)] {
+            assert_eq!(ok("minecraft:blaze", d, l, "air"), want, "blaze {d} {l:?}");
+        }
+        assert!(ok("minecraft:magma_cube", 0, (0, 14), "air"));
+        assert!(ok("minecraft:pig", 0, (4, 0), "grass_block") && !ok("minecraft:pig", 0, (4, 0), "stone"));
+        assert!(ok("minecraft:pig", 0, (12, 0), "air") && !ok("minecraft:pig", 0, (11, 0), "air"));
+        assert!(!ok("minecraft:mooshroom", 0, (15, 0), "air") && ok("minecraft:mooshroom", 0, (4, 0), "mycelium"));
     }
 }

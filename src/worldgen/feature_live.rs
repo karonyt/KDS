@@ -189,12 +189,14 @@ impl Features {
         Some(Live { set, bes: std::mem::take(&mut w.bes) })
     }
 
-    /// GrassBlock.performBonemeal（26.3）。上の 128 か所に草（grass_bonemeal）か、バイオームの花
+    /// GrassBlock.performBonemeal（26.3）。上の草（grass_bonemeal）か、バイオームの花。
+    /// Java は 128 回だが、統合版は 64 回（BDS 1.26.70.3 12/22・平らな草 27 回: 1 回に平均 14.8 本・届くのは 3 マスまで。
+    /// 距離 0/1/2/3 ごとに 1.0/7.4/5.5/0.9 本で、64 回の計算 1.0/7.3/5.3/1.1 と合う。128 回だと 23 本で 5 マス先まで届く）
     fn grass_bonemeal(&self, w: &mut Region, r: &mut Wg, (x, y, z): (i32, i32, i32), biome: u16) {
         let t = &self.live;
         let cl = &self.cls;
         let between = |r: &mut Wg| r.next_int_bound(3) - 1;
-        'attempt: for attempt in 0..128 {
+        'attempt: for attempt in 0..64 {
             let (mut px, mut py, mut pz) = (x, y + 1, z);
             for _ in 0..attempt / 16 {
                 let dx = between(r);

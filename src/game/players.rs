@@ -432,7 +432,7 @@ pub fn process(
                             super::blocks::revert_use(shared, out, id, *pos, *face);
                             let pos = *pos;
                             if let Some(me) = sessions.get_mut(&id) {
-                                super::anticheat::movement::note_cancel(me, pos, true);
+                                super::anticheat::movement::note_cancel(me, shared, pos, true);
                             }
                             if let Some(slot) = *slot {
                                 sessions.get_mut(&id).unwrap().resend_slot(slot as usize);
@@ -481,7 +481,7 @@ pub fn process(
                         eprintln!("[壊す] スクリプトが止めた {} {:?}", me.identity.display_name, p);
                         super::blocks::resend_frame(shared, p, out, id);
                         if let Some(me) = sessions.get_mut(&id) {
-                            super::anticheat::movement::note_cancel(me, p, false);
+                            super::anticheat::movement::note_cancel(me, shared, p, false);
                         }
                         continue;
                     }
@@ -530,15 +530,18 @@ pub fn process(
                     if survival {
                         let held = me.inv.held().cloned();
                         let tool = held_tool(shared, held.as_ref(), old);
+                        let pickaxe = tool.as_ref().is_some_and(|(t, _)| t == "pickaxe");
                         let (d, mut xp) = shared.tables.drops_with_tool(old, held.as_ref(), tool, rng);
                         drops = d;
+                        if !shared.body.gamerules.bool("dotiledrops") {
+                            drops.clear();
+                        }
                         // karo.beforeEvents.blockDrops: そのブロック自身のドロップと経験値を書き換え・取り消し（src/script/kevents_drops.rs）
                         if crate::script::kevents_drops::wanted() {
                             crate::script::kevents_drops::block_drops(me, shared, p, old, held.as_ref(), &mut drops, &mut xp);
                         }
-                        // モンスタースポナーは 15〜43（blocks/spawner.rs）
-                        let silk = held.as_ref().and_then(|h| h.nbt.as_ref()).is_some_and(super::items::has_silk_touch);
-                        xp += super::blocks::spawner::break_xp(shared.blocks.by_hash(old).map(|b| b.name.as_str()).unwrap_or(""), silk, rng);
+                        // モンスタースポナーは 15〜43・自然のクリーキングハートは 20〜24（blocks/spawner.rs）
+                        xp += shared.blocks.by_hash(old).map(|b| super::blocks::spawner::break_xp(&b.name, b.states.int("natural") == Some(1), pickaxe, rng)).unwrap_or(0);
                         // 経験値のオーブ・掘る疲れ（player.json の exhaustion_values.mine）
                         if xp > 0 {
                             ents.orbs.spawn(shared, sessions, out, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], xp, rng);
@@ -1256,7 +1259,12 @@ pub(crate) fn break_ticks(me: &Session, shared: &super::session::Shared, block: 
             speed += (eff * eff + 1) as f32;
         }
     } else if effective {
+        // 金と銅は掘れる段が木・石と同じでも速さは別（BDS 1.26.70.3: 石を金のツルハシで 7 tick・銅で 12・鉄で 11・石で 15。
+        // 速さは 12 と 5。前は 2 と 4 で数えていた）
+        let id = held.map(|h| t.name(h.id).trim_start_matches("minecraft:")).unwrap_or("");
         speed = match tool.as_ref().map(|x| x.1).unwrap_or(0) {
+            _ if id.starts_with("golden_") => 12.0,
+            _ if id.starts_with("copper_") => 5.0,
             1 => 2.0,
             2 => 4.0,
             3 => 6.0,

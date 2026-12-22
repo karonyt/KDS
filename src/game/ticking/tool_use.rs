@@ -9,7 +9,7 @@
 //! - シャベル: 火のついた焚き火・魂の焚き火が extinguished に。音 extinguish.fire（位置はブロックの角）。
 //! - クワ: 土・草ブロック・道が farmland（moisturized_amount 0）に、粗い土が土に、根付いた土が土 + 垂れ根 1 つに。
 //!   上が空気で、下の面でないとき。音のパケットは無い。ポドゾル・菌糸・泥には何も起きない。
-//! - ハサミ: カボチャが carved_pumpkin に（向きはクリックした横の面。上の面なら使った人のいる側）。カボチャの種 1 つ・
+//! - ハサミ: カボチャが carved_pumpkin に（向きはクリックした横の面。上の面なら南）。カボチャの種 1 つ・
 //!   音 pumpkin.carve（中心）。スイカ・もう彫ってある物には何も起きない。
 //! - 水入り瓶（スプラッシュの水も）: 土・粗い土・根付いた土が mud に。瓶はガラス瓶に。音 bottle.empty（ブロックの角）。
 //!   草ブロックや、水でないポーションでは何も起きない。
@@ -77,22 +77,13 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
             _ => None,
         }
     } else if item == "shears" && n == "pumpkin" {
-        // 向き: クリックした横の面。上下の面なら、使った人のいる側
+        // 向き: クリックした横の面。上下の面なら南（BDS 1.26.70.3: 上の面は使った人の向き・位置によらず south 12/22）
         let dir = match face {
             2 => "north",
             3 => "south",
             4 => "west",
             5 => "east",
-            _ => {
-                let (dx, dz) = (me.position[0] - centre[0], me.position[2] - centre[2]);
-                if dx.abs() > dz.abs() {
-                    if dx > 0.0 { "east" } else { "west" }
-                } else if dz > 0.0 {
-                    "south"
-                } else {
-                    "north"
-                }
-            }
+            _ => "south",
         };
         let f = match dir {
             "north" => 2,

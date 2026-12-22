@@ -77,7 +77,7 @@ const FIREWORK_RGB: [u32; 16] = [
     0x1E1B1B, 0xB3312C, 0x3B511A, 0x51301A, 0x253192, 0x7B2FBE, 0x287697, 0xABABAB, 0x434343, 0xD88198, 0x41CD34, 0xDECF2A, 0x6689D3, 0xC354CD, 0xEB8844, 0xF0F0F0,
 ];
 /// 染料の色（革を染める。バニラの染料の色）
-const DYE_RGB: [u32; 16] = [
+pub const DYE_RGB: [u32; 16] = [
     0x1D1D21, 0xB02E26, 0x5E7C16, 0x835432, 0x3C44AA, 0x8932B8, 0x169C9C, 0x9D9D97, 0x474F52, 0xF38BAA, 0x80C71F, 0xFED83D, 0x3AB3DA, 0xC74EBD, 0xF9801D, 0xF9FFFE,
 ];
 
@@ -301,7 +301,7 @@ pub fn find(t: &Tables, grid: &[Cell]) -> Result<Special, String> {
     }
     // ---- 同じ道具 2 つを直す（耐久を足して 5% 足す。呪い以外のエンチャントは消える）----
     if grid.len() == 2 && grid[0].st.id == grid[1].st.id && grid.iter().all(|c| c.st.count == 1) {
-        let max = t.info(grid[0].st.id).map(|i| i.durability).unwrap_or(0);
+        let max = super::enchant::max_durability(t, grid[0].st.id);
         if max > 0 {
             let left = |s: &Stack| (max - super::enchant::damage(s)).max(0);
             let sum = left(&grid[0].st) + left(&grid[1].st) + max * 5 / 100;

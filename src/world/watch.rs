@@ -90,6 +90,15 @@ pub fn note_loaded(dim: i32, cx: i32, cz: i32, block_entities: &[u8]) {
             }
         }
     }
+    // かまど・溶鉱炉（BlastFurnace）・燻製器・醸造台
+    let smelt = |w: &[u8]| matches!(w[0], b'F' | b'S' | b'B') && (w.starts_with(b"Furnace") || w.starts_with(b"Smoker") || w.starts_with(b"Brewing"));
+    if block_entities.windows(7).any(smelt) {
+        if let Ok(mut l) = SMELT_LOADED[di(dim)].lock() {
+            if l.len() < MAX_CHANGES && !l.contains(&(cx, cz)) {
+                l.push((cx, cz));
+            }
+        }
+    }
     // ビーコンは地上だけ
     if di(dim) != 0 {
         return;
@@ -101,6 +110,14 @@ pub fn note_loaded(dim: i32, cx: i32, cz: i32, block_entities: &[u8]) {
             }
         }
     }
+}
+
+// ---- かまど（src/game/blocks/mod.rs の tick）: 読んだチャンクの、燃えている途中のものを続けるため ----
+static SMELT_LOADED: [Mutex<Vec<(i32, i32)>>; crate::game::dim::SLOTS] = [const { Mutex::new(Vec::new()) }; crate::game::dim::SLOTS];
+
+/// かまど・醸造台の入ったチャンクを n 個まで取る
+pub fn smelt_take_loaded(dim: i32, n: usize) -> Vec<(i32, i32)> {
+    SMELT_LOADED[di(dim)].lock().map(|mut l| { let k = l.len().min(n); l.drain(..k).collect() }).unwrap_or_default()
 }
 
 // ---- ビーコン（src/game/beacon.rs）: ブロックエンティティに "Beacon" のあるチャンク ----
@@ -226,6 +243,10 @@ const VIB_MAX: usize = 50_000;
 /// 変化を全部ためるか
 pub fn vib_enable(on: bool) {
     VIB_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn vib_on() -> bool {
+    VIB_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 置かれた・壊れたら必ずためるブロック

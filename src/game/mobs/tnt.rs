@@ -1,7 +1,7 @@
 //! 火のついた TNT（minecraft:tnt のエンティティ）。
 //! 動きはバニラ（Java の PrimedTnt・dragonfly の entity/tnt.go）にならう:
 //! 出たときに横へ 0.02 のでたらめな向き・上へ 0.2、重さ 0.04、空気で 0.98 倍、地面に着いたら横 0.7 倍・縦 −0.5 倍。
-//! 導火線は 80 tick（爆発に巻き込まれた TNT は 10〜30 tick）。爆発は今いる所で、強さ 4。
+//! 導火線は 80 tick（爆発に巻き込まれた TNT は 10〜39 tick）。爆発は今いる所で、強さ 4。
 //! 体の箱は 0.98×0.98。クライアントへ送る位置は足元 + 0.49（箱の真ん中。dragonfly の NetworkOffset）。
 //! 見せる相手は出たときにチャンクを持っている人（4 秒ほどで消えるので、あとから来た人には送らない）。
 //!
@@ -22,7 +22,7 @@ pub struct Primed {
     pub vel: [f32; 3],
     pub fuse: u32,
     pub dim: i32,
-    on_ground: bool,
+    pub on_ground: bool,
     sent_pos: [f32; 3],
     viewers: HashSet<ConnId>,
     /// /kill などで消された（次の tick に爆発せずに消える）
@@ -158,9 +158,10 @@ pub fn is_tnt(shared: &Shared, r: u32) -> bool {
     state::name(&shared.blocks, r) == "minecraft:tnt"
 }
 
-/// 爆発に巻き込まれた TNT の導火線（10〜30 tick）
+/// 爆発に巻き込まれた TNT の導火線（10〜39 tick の一様。12/22 BDS 1.26.70.3: 256 個 ×3 回がどれも 11〜40 tick 後に消え、
+/// 導火線 80 の /summon tnt は 81 tick 後に消えた。前は 10〜30）
 pub fn chain_fuse(rng: &mut Rng) -> u32 {
-    rng.range(10, 30) as u32
+    rng.range(10, 39) as u32
 }
 
 /// ワールドの TNT ブロックに火をつける（消して、知らせて、出す）。今の次元で。TNT でなければ false。

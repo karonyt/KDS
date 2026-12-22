@@ -597,6 +597,21 @@ pub fn request_dim(sh: &Arc<crate::game::session::Shared>, dim: i32, x: i32, z: 
     true
 }
 
+/// 本体の共有データ（main.rs が起動のときに入れる）。tick の中から裏の生成を頼むために使う
+static MAIN: std::sync::OnceLock<std::sync::Weak<crate::game::session::Shared>> = std::sync::OnceLock::new();
+pub fn set_main(sh: &Arc<crate::game::session::Shared>) {
+    let _ = MAIN.set(Arc::downgrade(sh));
+}
+
+/// /tickingarea のチャンクを裏で作るよう頼む（tick の中から。待たない）。できたら次に見たとき has_chunk が true になる。
+/// 人のいない所の頼みは取りやめになる（pool.rs の prune）ので、そのチャンクだけを「見ている」ことにしておく（10 秒で消える。残っていれば頼み直す）
+pub fn request_ticking(dim: i32, x: i32, z: i32) -> bool {
+    let Some(sh) = MAIN.get().and_then(|w| w.upgrade()) else { return false };
+    let who = 1u64 << 63 | ((dim as u64 & 3) << 56) | ((x as u32 as u64 & 0xfff_ffff) << 28) | (z as u32 as u64 & 0xfff_ffff);
+    super::pool::set_focus(who, dim, x, z, 0);
+    request_dim(&sh, dim, x, z, Box::new(|_| {}))
+}
+
 /// 出現地点のまわりを先に作っておく（KARO_PREGEN=<半径（チャンク）>。起動時・人が入る前）。
 /// 資源ワールドを作り直した直後は、入ってきた人の分（1 人で 200 チャンクほど）を一度に作ることになるので、先に済ませておく。
 /// もうあるチャンクは飛ばす。作った数を返す

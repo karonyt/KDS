@@ -103,11 +103,26 @@ fn center(p: P) -> [f32; 3] {
     [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5]
 }
 
+/// スクリプト（setPermutation・setType）で置いた位置。振動にしない（BDS 1.26.70.3 12/22・bp/Tickrs: センサーのそばで
+/// スクリプトがブロックを置いても壊しても動かなかった）
+static QUIET: std::sync::Mutex<Vec<(i32, P)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn quiet(dim: i32, p: P) {
+    if crate::world::watch::vib_on() {
+        if let Ok(mut q) = QUIET.lock() {
+            if q.len() < 4096 {
+                q.push((dim, p));
+            }
+        }
+    }
+}
+
 /// 毎 tick（mod.rs の tick から。edits = watch::vib_take の変化）
 #[allow(clippy::too_many_arguments)]
 pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, edits: &[(i32, P, u32, u32)], difficulty: i32) {
     let now = m.tick;
     let listeners = [Kind::Sensor, Kind::Calibrated, Kind::Shrieker];
+    let quiet = QUIET.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
     let any_sensor = sp.any(&listeners);
     let any_warden = m.list.values().any(|x| x.def().special == newmob::Special::Warden && x.dead.is_none());
     if now % 20 == 0 {
@@ -118,6 +133,9 @@ pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions:
         // ブロックの変化
         if edits.len() < 4096 {
             for &(d, p, old, new) in edits {
+                if quiet.contains(&(d, p)) {
+                    continue;
+                }
                 if old == u32::MAX || new == u32::MAX {
                     continue;
                 }

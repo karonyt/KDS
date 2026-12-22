@@ -28,6 +28,10 @@ struct Sleep {
     sleepers: HashMap<ConnId, ([i32; 3], i32)>,
     /// 起こす爆発（次元, 中心, 強さ）
     booms: Vec<(i32, [f32; 3], f32)>,
+    /// 「〜人が眠っています」（tell）を送るか: 眠った・起きた
+    changed: bool,
+    /// 最後に見た、数に入る人の顔ぶれ（数・runtime id の足し算）。入った・出た・次元を移った・死んだ・生き返ったで変わる
+    crowd: (usize, u64),
 }
 
 static STATE: Mutex<Option<Sleep>> = Mutex::new(None);
@@ -125,13 +129,32 @@ fn set_spawn(s: &mut Session, p: [i32; 3], d: i32) -> bool {
     true
 }
 
-/// 地上で眠っている人・地上にいる人（スペクテイターは数えない）・眠りの必要な数
+/// 地上で眠っている人・地上にいる人（スペクテイターと死んでいる人は数えない）・眠りの必要な数（割合 0 でも 1 人）
 fn counts(sessions: &HashMap<ConnId, Session>, shared: &Shared, deep_only: bool) -> (usize, usize, usize) {
-    let players: Vec<&Session> = sessions.values().filter(|s| s.state == State::InGame && s.dim == dim::OVERWORLD && s.game_mode != 6).collect();
+    let players: Vec<&Session> = sessions.values().filter(|s| s.state == State::InGame && s.dim == dim::OVERWORLD && s.game_mode != 6 && !s.dead).collect();
     let sleeping = players.iter().filter(|s| s.body.sleeping.is_some() && (!deep_only || s.body.sleep_ticks >= 100)).count();
     let pct = super::world_state::rule_int(&shared.body.gamerules, "playerssleepingpercentage", 100).max(0) as usize;
     let need = ((players.len() * pct).div_ceil(100)).max(1);
     (sleeping, players.len(), need)
+}
+
+/// 「1/3 人が眠っています」の表示。文を作るのは端末で（multiplayer.playersSleeping）、サーバーは LevelEventGeneric 9801 で数だけを送る。
+/// BDS 1.26.70.3 の実測（12/22・3 人・割合 100/50/34/0/101）: 中身は ableToSleep（割合が 100 を超えると 0）・overworldPlayerCount（要る人数
+/// ＝ 地上の人数 × 割合の切り上げ。割合 0 は 1）・sleepingPlayerCount。ネザーの人にも全員に送る。送るのは眠った・起きた・入った・出た・
+/// 次元を移った・死んだとき。夜を飛ばして起きたときは送らない。チャットの文（chat.type.sleeping）は BDS は送らない
+/// （前の KDS はこの文だけをほかの人のチャットに出していて、画面の表示が出なかった #1545）
+fn tell(sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox) {
+    if !shared.body.gamerules.bool("showbedmessages") {
+        return;
+    }
+    use crate::proto::nbt::Value;
+    let (sleeping, _, need) = counts(sessions, shared, false);
+    let able = super::world_state::rule_int(&shared.body.gamerules, "playerssleepingpercentage", 100) <= 100;
+    let p = pk::level_event_generic(
+        9801,
+        &[("ableToSleep", Value::Int(able as i32)), ("overworldPlayerCount", Value::Int(need as i32)), ("sleepingPlayerCount", Value::Int(sleeping as i32))],
+    );
+    out.broadcast_all(sessions, &p, None);
 }
 
 /// ベッドを右クリック（blocks の use_on から。ブロックの錠を持ったまま）。処理したら true。
@@ -181,10 +204,10 @@ pub fn use_bed(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: 
         out.push(id, bed_text("tile.bed.noSleep"));
         return true;
     }
-    // 近くの敵（横 8・縦 5）
+    // 近くの敵（横 8・縦 5）。ゾンビピグリンは怒っていなくても眠れない（BDS 1.26.70.3 12/22。エンダーマンは眠れる）
     let hc = center(head);
     let unsafe_ = ents.mobs.list.values().any(|m| {
-        m.dim == d && m.dead.is_none() && m.health > 0.0 && m.def().category == "monster" && m.def().hostile && (m.pos[0] - hc[0]).abs() <= 8.0 && (m.pos[2] - hc[2]).abs() <= 8.0 && (m.pos[1] - hc[1]).abs() <= 5.0
+        m.dim == d && m.dead.is_none() && m.health > 0.0 && (m.def().category == "monster" && m.def().hostile || m.def().id == "minecraft:zombie_pigman") && (m.pos[0] - hc[0]).abs() <= 8.0 && (m.pos[2] - hc[2]).abs() <= 8.0 && (m.pos[1] - hc[1]).abs() <= 5.0
     });
     if unsafe_ {
         out.push(id, bed_text("tile.bed.notSafe"));
@@ -202,16 +225,8 @@ pub fn use_bed(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: 
     let name = me.identity.display_name.clone();
     with(|s| s.sleepers.insert(id, (head, d)));
     set_occupied(c, sessions, out, head, true);
-    // 「〜がベッドで眠っています。朝にするにはあと N 人」
     let (sleeping, _, need) = counts(sessions, shared, false);
-    if need > sleeping && shared.body.gamerules.bool("showbedmessages") {
-        let rest = (need - sleeping).to_string();
-        for (&o, s) in sessions.iter() {
-            if s.state == State::InGame && s.dim == dim::OVERWORLD && o != id {
-                out.push(o, pk::text_translate("chat.type.sleeping", &[&name, &rest]));
-            }
-        }
-    }
+    with(|s| s.changed = true);
     eprintln!("眠る: {name} {:?}（{sleeping}/{need}）", head);
     crate::script::kevents_work::slept(&sessions[&id], shared, d, head, c.get(head));
     true
@@ -369,7 +384,14 @@ fn woke(sessions: &HashMap<ConnId, Session>, shared: &Shared, id: ConnId, bed: [
 
 /// 1 tick ごと（main から）: 爆発・眠っている人・夜を飛ばす。
 pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
-    let (booms, sleepers) = with(|s| (std::mem::take(&mut s.booms), (!s.sleepers.is_empty()).then(|| s.sleepers.clone())));
+    let crowd = sessions.values().filter(|s| s.state == State::InGame && s.dim == dim::OVERWORLD && !s.dead).fold((0, 0u64), |a, s| (a.0 + 1, a.1.wrapping_add(s.runtime_id)));
+    let (booms, sleepers, changed) = with(|s| {
+        let changed = std::mem::take(&mut s.changed) | (std::mem::replace(&mut s.crowd, crowd) != crowd);
+        (std::mem::take(&mut s.booms), (!s.sleepers.is_empty()).then(|| s.sleepers.clone()), changed)
+    });
+    if changed {
+        tell(sessions, shared, out);
+    }
     for (d, c, power) in booms {
         let _dim = dim::enter(d);
         let mut m = std::mem::take(&mut ents.mobs);
@@ -412,6 +434,9 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
             }
         }
     }
+    if !gone.is_empty() {
+        with(|s| s.changed = true);
+    }
     for (id, bed, d, reason) in gone {
         with(|s| s.sleepers.remove(&id));
         woke(sessions, shared, id, bed, d, out, reason);
@@ -422,7 +447,8 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     if pct > 100 || deep == 0 || deep < need {
         return;
     }
-    let next = (t.div_euclid(24000) + 1) * 24000;
+    // 時刻が止まっている（dodaylightcycle false）なら、起きるだけで朝にはならない（BDS 1.26.70.3 12/22）
+    let next = if shared.body.gamerules.bool("dodaylightcycle") { (t.div_euclid(24000) + 1) * 24000 } else { t };
     eprintln!("眠る: 朝にする（{deep}/{need}人）時刻 {t} → {next}");
     shared.time.store(next, std::sync::atomic::Ordering::Relaxed);
     out.broadcast_all(sessions, &pk::set_time(next as i32), None);

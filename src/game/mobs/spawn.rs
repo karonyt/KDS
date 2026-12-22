@@ -107,6 +107,8 @@ impl BiomeFilter {
                 let want = !matches!(op, "!=" | "not" | "<>");
                 BiomeFilter::Tag(v.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string(), want)
             }
+            // 雪が積もる所（ウサギの is_snow_covered）: 凍ったバイオームで代える
+            Some("is_snow_covered") => BiomeFilter::Tag("frozen".into(), true),
             _ => BiomeFilter::Pass,
         }
     }
@@ -141,6 +143,10 @@ pub struct Cond {
     pub density: (i32, i32),
     /// プレイヤーからの距離（distance_filter）
     pub distance: Option<(f32, f32)>,
+    /// 群れの出来事（herd の event・event_skip_count: 何体めから。entity_born = 子供）
+    pub born_after: Option<i32>,
+    /// ほかの種類に替わる割合（permute_type: ゾンビの 5〜9% はゾンビ村人）。(重み, 種類)
+    pub permute: Vec<(u32, Option<String>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +166,12 @@ fn diff(s: &str) -> i32 {
 
 impl Rules {
     pub fn parse(v: &Value) -> Self {
+        // 地上で自然に湧くモブは元の JSON から（biome_filter の木・置けないブロック・人からの距離もそのまま効く）
+        if let Some(raw) = v.get("raw").filter(|r| r.get("description").and_then(|d| d.get("identifier")).and_then(|x| x.as_str()).is_some_and(|id| NATURAL.contains(&id))) {
+            if let Some((_, r)) = Self::from_rules(raw) {
+                return r;
+            }
+        }
         let pair = |x: Option<&Value>| x.and_then(|a| a.as_array()).map(|a| (a[0].as_i64().unwrap_or(0) as i32, a[1].as_i64().unwrap_or(0) as i32));
         let conds = v
             .get("conditions")
@@ -174,6 +186,8 @@ impl Rules {
                 not_on: vec![],
                 density: pair(c.get("density")).unwrap_or((-1, -1)),
                 distance: None,
+                born_after: None,
+                permute: vec![],
                 light: pair(c.get("light")),
                 difficulty: c.get("difficulty").and_then(|x| x.as_array()).map(|a| (diff(a[0].as_str().unwrap_or("")), diff(a[1].as_str().unwrap_or("")))),
                 weight: c.get("weight").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
@@ -194,7 +208,10 @@ impl Rules {
 
     /// 行動パックの spawn_rules（minecraft:spawn_rules の JSON）から。(identifier, 表)
     pub fn from_bp(j: &Value) -> Option<(String, Self)> {
-        let s = j.get("minecraft:spawn_rules")?;
+        Self::from_rules(j.get("minecraft:spawn_rules")?)
+    }
+
+    fn from_rules(s: &Value) -> Option<(String, Self)> {
         let id = s.get("description")?.get("identifier")?.as_str()?.to_string();
         let population = s.get("description").and_then(|d| d.get("population_control")).and_then(|x| x.as_str()).unwrap_or("").to_string();
         let num = |v: Option<&Value>, k: &str, d: f64| v.and_then(|x| x.get(k)).and_then(|x| x.as_f64()).unwrap_or(d);
@@ -209,6 +226,10 @@ impl Rules {
                 if !n.contains(':') {
                     *n = format!("minecraft:{n}");
                 }
+                // ウサギの表は草ブロックを昔の名前で書いている
+                if n == "minecraft:grass" {
+                    *n = "minecraft:grass_block".into();
+                }
             }
             l
         };
@@ -220,6 +241,14 @@ impl Rules {
                 Some(Value::Array(a)) => a.first().cloned(),
                 x => x.cloned(),
             };
+            let born_after = herd.as_ref().filter(|h| h.get("event").and_then(|e| e.as_str()).is_some_and(|e| e.ends_with("entity_born"))).map(|h| num(Some(h), "event_skip_count", 0.0) as i32);
+            let permute = c
+                .get("minecraft:permute_type")
+                .and_then(|x| x.as_array())
+                .into_iter()
+                .flatten()
+                .map(|p| (num(Some(p), "weight", 0.0) as u32, p.get("entity_type").and_then(|e| e.as_str()).map(String::from)))
+                .collect();
             let dl = c.get("minecraft:density_limit");
             let hf = c.get("minecraft:height_filter");
             let ds = c.get("minecraft:distance_filter");
@@ -238,6 +267,8 @@ impl Rules {
                 biome: c.get("minecraft:biome_filter").map(BiomeFilter::parse),
                 y: hf.map(|_| (num(hf, "min", -64.0) as i32, num(hf, "max", 320.0) as i32)),
                 density: dl.map(|_| (num(dl, "surface", -1.0) as i32, num(dl, "underground", -1.0) as i32)).unwrap_or((-1, -1)),
+                born_after,
+                permute,
                 distance: ds.map(|_| (num(ds, "min", 0.0) as f32, num(ds, "max", 1e9) as f32)),
             });
         }
@@ -427,6 +458,31 @@ pub const NATURAL: &[&str] = &[
     "minecraft:axolotl",
     // 1.26.70: 氷の洞窟・凍った山のフロストバイト
     "minecraft:frostbite",
+    // spawn_rules があるのに 12/22 まで入っておらず、自然には 1 体も湧かなかったもの（BDS 1.26.70 の spawn_rules。
+    // 騎手つきで湧く camel_husk・zombie_horse は、騎手の処理が無いのでまだ入れていない）
+    "minecraft:armadillo",
+    "minecraft:bat",
+    "minecraft:bee",
+    "minecraft:bogged",
+    "minecraft:camel",
+    "minecraft:cave_spider",
+    "minecraft:donkey",
+    "minecraft:fox",
+    "minecraft:frog",
+    "minecraft:glow_squid",
+    "minecraft:goat",
+    "minecraft:horse",
+    "minecraft:llama",
+    "minecraft:mooshroom",
+    "minecraft:ocelot",
+    "minecraft:panda",
+    "minecraft:parched",
+    "minecraft:parrot",
+    "minecraft:polar_bear",
+    "minecraft:rabbit",
+    "minecraft:sulfur_cube",
+    "minecraft:turtle",
+    "minecraft:wolf",
 ];
 
 /// 空の明るさ（時刻から。0〜15）。
@@ -473,6 +529,32 @@ pub fn place_ok(c: &Cond, water: bool, surface: bool) -> bool {
     }
 }
 
+/// 選んだモブ（表の番号・群れの数・何体めから子供か・替わる種類）
+pub struct Pick {
+    pub def: usize,
+    pub n: i32,
+    pub born_after: Option<i32>,
+    pub permute: Vec<(u32, Option<String>)>,
+}
+
+impl Pick {
+    /// i 体めに湧かせる種類（permute_type）
+    pub fn def_at(&self, tables: &super::defs::MobTables, rng: &mut crate::game::items::Rng) -> usize {
+        let total: u32 = self.permute.iter().map(|x| x.0).sum();
+        if total == 0 {
+            return self.def;
+        }
+        let mut r = (rng.next() % total as u64) as u32;
+        for (w, id) in &self.permute {
+            if r < *w {
+                return id.as_deref().and_then(|n| tables.find(n)).unwrap_or(self.def);
+            }
+            r -= w;
+        }
+        self.def
+    }
+}
+
 /// 湧く場所でのモブ選び（重みで）。返すのは (表の番号, 群れの数)。
 /// caps_ok は population の上限、density は表の番号 → まわりの同じ種類の数（地上・洞窟は Spot に合わせて呼ぶ側が分ける）。
 pub fn choose(
@@ -483,11 +565,11 @@ pub fn choose(
     caps_ok: &dyn Fn(&str) -> bool,
     density: &dyn Fn(usize) -> i32,
     rng: &mut crate::game::items::Rng,
-) -> Option<(usize, i32)> {
+) -> Option<Pick> {
     let p = spot.p;
     let below = t.block(sh, [p[0], p[1] - 1, p[2]]);
     let below_name = sh.blocks.by_hash(below).map(|b| b.name.as_str()).unwrap_or("");
-    let mut cands: Vec<(usize, u32, (i32, i32))> = vec![];
+    let mut cands: Vec<(usize, &Cond)> = vec![];
     for &idx in &tables.natural {
         let name = tables.defs[idx].id.as_str();
         // ファントムは眠らない日数で湧く（phantom.rs）。spawn_rules にはあるが自然には湧かせない
@@ -530,19 +612,19 @@ pub fn choose(
             if lim >= 0 && density(idx) >= lim {
                 continue;
             }
-            cands.push((idx, c.weight, c.herd));
+            cands.push((idx, c));
         }
     }
-    let total: u32 = cands.iter().map(|c| c.1).sum();
+    let total: u32 = cands.iter().map(|c| c.1.weight).sum();
     if total == 0 {
         return None;
     }
     let mut x = (rng.next() % total as u64) as u32;
-    for (idx, w, herd) in cands {
-        if x < w {
-            return Some((idx, rng.range(herd.0, herd.1.max(herd.0))));
+    for (idx, c) in cands {
+        if x < c.weight {
+            return Some(Pick { def: idx, n: rng.range(c.herd.0, c.herd.1.max(c.herd.0)), born_after: c.born_after, permute: c.permute.clone() });
         }
-        x -= w;
+        x -= c.weight;
     }
     None
 }

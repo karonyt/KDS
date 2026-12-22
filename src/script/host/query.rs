@@ -54,6 +54,8 @@ struct Q {
     closest: Option<usize>,
     farthest: Option<usize>,
     players_only: bool,
+    namespaces: Vec<String>,
+    ex_namespaces: Vec<String>,
     /// propertyOptions（独自モブのプロパティ。名前・比べ方・exclude）
     props: Vec<(String, PCmp, bool)>,
 }
@@ -137,7 +139,7 @@ fn eqj(a: &J, b: &J) -> bool {
 }
 
 /// 独自モブのプロパティの値（JSON）
-fn prop_of(w: &W, e: Ent, name: &str) -> Option<J> {
+pub(crate) fn prop_of(w: &W, e: Ent, name: &str) -> Option<J> {
     use crate::game::addon_entities::{PKind, PVal};
     let Ent::Mob(r) = e else { return None };
     let m = w.ents.mobs.list.get(&r)?;
@@ -237,6 +239,8 @@ impl Q {
         q.ex_families = strs(o, "excludeFamilies");
         q.tags = strs(o, "tags");
         q.ex_tags = strs(o, "excludeTags");
+        q.namespaces = strs(o, "namespaces");
+        q.ex_namespaces = strs(o, "excludeNamespaces");
         q.name = opt_str(o, "name");
         q.ex_names = strs(o, "excludeNames");
         q.gm = opt_str(o, "gameMode").and_then(|g| gm_num(&g));
@@ -274,16 +278,31 @@ impl Q {
         if self.types.iter().any(|t| t != ty) || self.ex_types.iter().any(|t| t == ty) {
             return false;
         }
+        if !self.namespaces.is_empty() || !self.ex_namespaces.is_empty() {
+            let ns = ty.split(':').next().unwrap_or("");
+            if (!self.namespaces.is_empty() && !self.namespaces.iter().any(|n| n == ns)) || self.ex_namespaces.iter().any(|n| n == ns) {
+                return false;
+            }
+        }
         if let Some(l) = self.loc {
             let d2: f64 = (0..3).map(|i| (p[i] - l[i]).powi(2)).sum();
             if self.max_d.is_some_and(|r| d2 > r * r) || self.min_d.is_some_and(|r| d2 < r * r) {
                 return false;
             }
             if let Some(v) = self.volume {
-                // セレクタの dx dy dz と同じ（ブロックの升で）
+                // location から volume + 1 までの箱と、体の当たり箱が重なるか（BDS 1.26.70.3: 幅 0.5 の防具立てを x=10.5 に置いて
+                // location.x を動かすと 9.5〜10.74 で当たる。升に切り捨てず、足の点ではなく箱で見る）。
+                // getEntitiesAtBlockLocation も同じ（隣の升へはみ出した牛も返る）
+                let (wd, ht) = match e {
+                    Ent::Mob(r) => w.ents.mobs.list.get(&r).map(|m| (m.def().width * m.scale(), m.def().height * m.scale())).unwrap_or((0.0, 0.0)),
+                    Ent::Player(_) => (0.6, 1.8),
+                    _ => (0.25, 0.25),
+                };
+                let (hw, ht) = (wd as f64 / 2.0, ht as f64);
                 for i in 0..3 {
                     let (lo, hi) = if v[i] >= 0.0 { (l[i], l[i] + v[i] + 1.0) } else { (l[i] + v[i], l[i] + 1.0) };
-                    if p[i] < lo.floor() || p[i] >= hi.floor().max(lo.floor() + 1.0) {
+                    let (a, b) = if i == 1 { (p[1], p[1] + ht) } else { (p[i] - hw, p[i] + hw) };
+                    if b < lo || a > hi {
                         return false;
                     }
                 }
@@ -294,20 +313,22 @@ impl Q {
             _ => None,
         };
         if self.name.is_some() || !self.ex_names.is_empty() {
+            // 物・飛び道具は名前を持たない（"" とも等しくない。BDS 1.26.70.3）
             let n = match (e, player) {
-                (_, Some(s)) => s.identity.display_name.clone(),
-                (Ent::Mob(r), _) => w.ents.mobs.list.get(&r).and_then(|m| m.name.clone()).unwrap_or_default(),
-                _ => String::new(),
+                (_, Some(s)) => Some(s.identity.display_name.clone()),
+                (Ent::Mob(r), _) => Some(w.ents.mobs.list.get(&r).and_then(|m| m.name.clone()).unwrap_or_default()),
+                _ => None,
             };
-            if self.name.as_ref().is_some_and(|x| *x != n) || self.ex_names.contains(&n) {
+            if (self.name.is_some() && self.name != n) || n.is_some_and(|n| self.ex_names.contains(&n)) {
                 return false;
             }
         }
         if !self.families.is_empty() || !self.ex_families.is_empty() {
             let has = |f: &String| match e {
-                Ent::Mob(r) => w.ents.mobs.list.get(&r).is_some_and(|m| m.def().families.iter().any(|x| x == f)),
-                Ent::Player(_) => f == "player" || f == "mob",
-                Ent::Item(_) => f == "item" || f == "inanimate",
+                Ent::Mob(r) => w.ents.mobs.list.get(&r).is_some_and(|m| m.has_family(f)),
+                // プレイヤーは player だけ・落ちている物はどの家族でもない（BDS 1.26.70.3）
+                Ent::Player(_) => f == "player",
+                Ent::Item(_) => false,
                 Ent::Proj(_) => f == "arrow" || f == "projectile" || f == "inanimate",
             };
             if !self.families.iter().all(has) || self.ex_families.iter().any(has) {
@@ -316,7 +337,9 @@ impl Q {
         }
         if !self.tags.is_empty() || !self.ex_tags.is_empty() {
             // 写さずに見る（前は 1 体ごとに札の Vec<String> を作り直していた。Earth は札つきの探しが多い）
-            let ok = |tags: &[String]| self.tags.iter().all(|t| tags.contains(t)) && !self.ex_tags.iter().any(|t| tags.contains(t));
+            // "" は「札が 1 つも無い」（BDS 1.26.70.3。セレクタの tag= と同じ）
+            let has = |tags: &[String], t: &String| if t.is_empty() { tags.is_empty() } else { tags.contains(t) };
+            let ok = |tags: &[String]| self.tags.iter().all(|t| has(tags, t)) && !self.ex_tags.iter().any(|t| has(tags, t));
             let pass = match e {
                 Ent::Player(_) => ok(player.map(|s| s.extra.tags.as_slice()).unwrap_or(&[])),
                 Ent::Item(r) | Ent::Mob(r) | Ent::Proj(r) => ok(w.shared.ws.entity_tags.lock().unwrap().get(&r).map(|v| v.as_slice()).unwrap_or(&[])),
@@ -365,7 +388,9 @@ impl Q {
             let sb = w.shared.ws.scoreboard.lock().unwrap();
             for (obj, lo, hi, ex) in &self.scores {
                 let v = sb.objective(obj).and_then(|o| o.scores.get(&key)).copied();
-                let inr = v.is_some_and(|v| lo.is_none_or(|l| v >= l) && hi.is_none_or(|h| v <= h));
+                // 点の無いもの・無い目標は、exclude でも当たらない（BDS 1.26.70.3）
+                let Some(v) = v else { return false };
+                let inr = lo.is_none_or(|l| v >= l) && hi.is_none_or(|h| v <= h);
                 if inr == *ex {
                     return false;
                 }
@@ -380,7 +405,11 @@ fn pid(rid: u64) -> Option<String> {
 }
 
 fn run<'js>(c: &Ctx<'js>, dim: i32, o: &Object<'js>) -> Result<Value<'js>> {
-    let q = Q::read(o);
+    let mut q = Q::read(o);
+    // 位置を書かずに距離・箱・近い順だけを書くと、原点 (0, 0, 0) から数える（BDS 1.26.70.3。Entity.matches は距離を見ない）
+    if q.loc.is_none() && (q.max_d.is_some() || q.min_d.is_some() || q.volume.is_some() || q.closest.is_some() || q.farthest.is_some()) {
+        q.loc = Some([0.0; 3]);
+    }
     let r = with_w(|w| {
         let mut hit: Vec<(f64, String, u8)> = vec![];
         let dist = |p: [f64; 3]| q.loc.map(|l| (0..3).map(|i| (p[i] - l[i]).powi(2)).sum::<f64>()).unwrap_or(0.0);
@@ -400,7 +429,7 @@ fn run<'js>(c: &Ctx<'js>, dim: i32, o: &Object<'js>) -> Result<Value<'js>> {
                 if m.dead.is_some() || (dim >= 0 && m.dim != dim) {
                     continue;
                 }
-                let p = [m.pos[0] as f64, m.pos[1] as f64, m.pos[2] as f64];
+                let p = [m.pos[0] as f64, (m.pos[1] - m.base_off()) as f64, m.pos[2] as f64];
                 if q.ok(w, Ent::Mob(m.rid), p) {
                     hit.push((dist(p), m.rid.to_string(), 0));
                 }
@@ -409,7 +438,7 @@ fn run<'js>(c: &Ctx<'js>, dim: i32, o: &Object<'js>) -> Result<Value<'js>> {
                 if dim >= 0 && i.dim != dim {
                     continue;
                 }
-                let p = [i.pos[0] as f64, i.pos[1] as f64, i.pos[2] as f64];
+                let p = [i.pos[0] as f64, (i.pos[1] - crate::game::entities::ITEM_HALF) as f64, i.pos[2] as f64];
                 if q.ok(w, Ent::Item(i.rid), p) {
                     hit.push((dist(p), i.rid.to_string(), 0));
                 }

@@ -6,6 +6,23 @@
 use super::kind::K;
 use super::{add, Tk, FACES, UNLOADED};
 
+/// 落ちてきた砂などの受け方で、形からは決まらない物（BDS 1.26.70.3 で全ブロックの上へ砂を落とした。12/22・bp/Tickfa）
+enum Rest {
+    /// 上に乗る
+    Top,
+    /// 乗らずにアイテムになる
+    Item,
+}
+
+fn rest_on(n: &str) -> Option<Rest> {
+    match n {
+        "bell" | "dried_ghast" | "enchanting_table" | "end_portal_frame" | "farmland" | "grass_path" | "lectern" | "powder_snow" | "stonecutter_block" | "brewing_stand" | "icicle" | "pointed_dripstone" | "sulfur_spike" => Some(Rest::Top),
+        "chest" | "trapped_chest" | "ender_chest" | "trip_wire" => Some(Rest::Item),
+        _ if n.ends_with("copper_chest") || n.ends_with("_head") || n.ends_with("_skull") => Some(Rest::Item),
+        _ => None,
+    }
+}
+
 /// 通り抜けて落ちる（空気・液体・置き換えられるもの。dragonfly の replaceableWith）
 pub(super) fn passable(tk: &mut Tk, p: [i32; 3]) -> bool {
     if p[1] < crate::world::terrain_gen::y_cur().0 {
@@ -60,22 +77,64 @@ pub fn land_all(tk: &mut Tk) {
     let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut tk.ents.mobs.falling_landed).into_iter().partition(|l| l.dim == dim);
     tk.ents.mobs.falling_landed = rest;
     for l in mine {
-        let (to, rid) = (l.cell, l.block);
+        let (mut to, rid) = (l.cell, l.block);
         let item = tk.sh.tables.pick_item(rid, &tk.sh.blocks);
         if l.speleothem {
             tk.level_event(2021, to, rid as i32);
             tk.level_event(1064, to, rid as i32);
-            if let Some(st) = item {
+            // 落ちるブロックはエンティティなので doentitydrops（12/22 BDS）
+            if let Some(st) = item.filter(|_| tk.sh.body.gamerules.bool("doentitydrops")) {
                 tk.drop_item(to, st);
             }
             continue;
+        }
+        // 怪しい砂・砂利は、着くと壊れて何も残らない（BDS 1.26.70.3 12/22。前はそのまま置いていた）
+        if matches!(crate::game::blocks::state::short(&tk.sh.blocks, rid), "suspicious_sand" | "suspicious_gravel") {
+            tk.level_event(2001, to, rid as i32);
+            continue;
+        }
+        let here = tk.get(to);
+        // 雪の層: 雪の上なら段を足す・空気以外（ハーフ・たいまつ・水など）では消える（BDS 1.26.70.3 12/22・bp/Tickmx: 3 段の雪に 4 段が落ちて 7 段）
+        if tk.info(rid).k == K::Snow && here != tk.air() {
+            use crate::game::blocks::state::{self, V};
+            if tk.info(here).k == K::Snow {
+                let h = |r| state::get_i(&tk.sh.blocks, r, "height").unwrap_or(0) + 1;
+                let sum = h(here) + h(rid);
+                tk.set(to, state::set(&tk.sh.blocks, here, &[("height", V::I(sum.min(8) - 1))]));
+                let up = add(to, [0, 1, 0]);
+                if sum > 8 && tk.get(up) == tk.air() {
+                    tk.set(up, state::set(&tk.sh.blocks, here, &[("height", V::I(sum - 9))]));
+                }
+            }
+            continue;
+        }
+        let below = tk.get(add(to, [0, -1, 0]));
+        let blocks = &tk.sh.blocks;
+        let (hn, bn) = (crate::game::blocks::state::short(blocks, here), crate::game::blocks::state::short(blocks, below));
+        let mut item_only = false;
+        if here != UNLOADED && here != tk.air() {
+            match rest_on(hn) {
+                Some(Rest::Top) => to = add(to, [0, 1, 0]),
+                Some(Rest::Item) => item_only = true,
+                // 1 段だけの雪は置き換わる
+                None if hn == "snow_layer" && crate::game::blocks::state::get_i(blocks, here, "height") == Some(0) => {
+                    tk.set(to, tk.air());
+                }
+                // 2 段からの雪の上ではアイテムになる
+                None if hn == "snow_layer" => item_only = true,
+                None => {}
+            }
+        } else if below != UNLOADED && (matches!(rest_on(bn), Some(Rest::Item)) || (bn == "snow_layer" && tk.info(rid).k != K::Snow)) {
+            // 頭・チェストのような低い物の上
+            item_only = true;
         }
         let cur = tk.get(to);
         if cur == UNLOADED {
             continue;
         }
-        if !passable(tk, to) {
-            if let Some(st) = item {
+        if item_only || !passable(tk, to) {
+            // 落ちるブロックはエンティティなので doentitydrops（12/22 BDS）
+            if let Some(st) = item.filter(|_| tk.sh.body.gamerules.bool("doentitydrops")) {
                 tk.drop_item(to, st);
             }
             continue;

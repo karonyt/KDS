@@ -142,6 +142,7 @@ pub fn fix_def(d: &mut MobDef) {
             d.melee_speed = 1.4;
         }
         Special::Wither => {
+            d.height = 3.5; // wither.json の collision_box は 3 だが、BDS 1.26.70.3 の箱も AddActor も 3.5（12/22）
             d.hostile = true;
             d.flies = true;
             d.gravity = false;
@@ -336,7 +337,8 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>) -> bool {
 pub fn damage(m: &mut Mob, dmg: f32, cause: &str) -> Option<f32> {
     match m.def().special {
         Special::Breeze if cause == "fall" || cause == "projectile" => None,
-        Special::Armadillo if m.ai.x.st != 0 => Some(((dmg - 1.0) * 0.5).max(0.0)),
+        // 落ちた傷は丸まっても減らない（BDS 1.26.70.3 12/22: 高さ 20 で 16・10 で 7。前は半分になっていた）
+        Special::Armadillo if m.ai.x.st != 0 && cause != "fall" => Some(((dmg - 1.0) * 0.5).max(0.0)),
         // カエル: damage_sensor の fall は damage_modifier -5（跳んで降りても傷つかない）
         Special::Frog if cause == "fall" => Some(dmg - 5.0).filter(|x| *x > 0.0),
         Special::Wither => super::wither::damage(m, dmg, cause),
@@ -345,7 +347,7 @@ pub fn damage(m: &mut Mob, dmg: f32, cause: &str) -> Option<f32> {
     }
 }
 
-fn add_anger(m: &mut Mob, p: ConnId, n: i32) {
+pub(super) fn add_anger(m: &mut Mob, p: ConnId, n: i32) {
     let x = &mut m.ai.x;
     match x.anger.iter_mut().find(|a| a.0 == p) {
         Some(a) => a.1 = (a.1 + n).min(150),
@@ -453,9 +455,11 @@ fn warden(m: &mut Mob, c: &mut Ctx) -> bool {
     // 怒りは 1 秒に 1 下がる。いない人・狙えない人は忘れる
     if age % 20 == 0 {
         let players = c.players;
+        let fighting = players.iter().any(|p| super::mobfight::mob_of(p.id).is_some());
         m.ai.x.anger.retain_mut(|a| {
             a.1 -= 1;
-            a.1 > 0 && players.iter().any(|p| p.id == a.0 && p.targetable)
+            // モブへの怒り（mobfight.rs）は、相手がいる間そちらで見る。モブと戦っている間は人が見えないので忘れない
+            a.1 > 0 && (super::mobfight::mob_of(a.0).is_some() || fighting || players.iter().any(|p| p.id == a.0 && p.targetable))
         });
     }
     if !m.ai.x.anger.is_empty() {
@@ -593,7 +597,7 @@ fn breeze(m: &mut Mob, c: &mut Ctx) -> bool {
             if age >= m.ai.x.until {
                 c.actions.push(Action::New { mob: m.rid, act: Act::Wind([p.feet[0], p.feet[1] + 0.5, p.feet[2]]) });
                 m.ai.x.st = 0;
-                m.ai.x.cd = age + 14;
+                m.ai.x.cd = age + 25; // 当たる間隔 36〜44 tick（BDS 1.26.70.3。前は 29）
                 set_flag(m, F_CHARGING, false);
             }
             return true;
@@ -696,6 +700,12 @@ pub enum Act {
 pub fn act(m: &mut Mobs, mob: u64, a: Act, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, difficulty: i32) {
     let _ = &ents;
     match a {
+        Act::SonicBoom(target) if super::mobfight::mob_of(target).is_some() => {
+            let r = super::mobfight::mob_of(target).unwrap();
+            let Some(mb) = m.list.get(&mob) else { return };
+            send_to(out, &mb.viewers, &mob_sound("sonic_boom", mb.eye(), "minecraft:warden"));
+            super::mobfight::strike(m, mob, r, 10.0, "sonic_boom", difficulty, out, rng);
+        }
         Act::SonicBoom(target) => {
             let Some(mb) = m.list.get(&mob) else { return };
             let (from, viewers) = (mb.eye(), mb.viewers.clone());
@@ -744,6 +754,13 @@ pub fn act(m: &mut Mobs, mob: u64, a: Act, shared: &Shared, ents: &mut Entities,
             }
         }
         Act::Despawn => m.remove(shared, mob, out),
+        Act::Sting(target) if super::mobfight::mob_of(target).is_some() => {
+            // ハチの針: モブにも毒（人と同じ長さ）
+            let secs = [0, 0, 10, 18][difficulty.clamp(0, 3) as usize];
+            if let Some(t) = super::mobfight::mob_of(target).and_then(|r| m.list.get_mut(&r)).filter(|_| secs > 0) {
+                t.add_effect(fx::POISON, 0, secs * 20, true, out);
+            }
+        }
         Act::Sting(target) => {
             let Some(s) = sessions.get_mut(&target) else { return };
             let secs = match difficulty {
@@ -863,6 +880,11 @@ pub fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &Hash
             x.ai.x.flag = true;
             true
         }
+        // カメは子を産まず、親の 1 体が身ごもって砂に卵を産む（BDS 1.26.70.3 で子は出なかった）
+        _ if x.def().id == "minecraft:turtle" => {
+            x.ai.x.flag = true;
+            true
+        }
         Special::Sniffer => {
             let pos = x.pos;
             send_to(out, &x.viewers, &mob_sound("plop", pos, "minecraft:sniffer"));
@@ -931,7 +953,8 @@ fn blocks_tick(m: &mut Mobs, w: &mut World, shared: &Shared, sessions: &mut Hash
         return;
     }
     let f = fast();
-    let list: Vec<((i32, P), Kind)> = w.spots.at.iter().filter(|(_, k)| matches!(k, Kind::FrogSpawn | Kind::SnifferEgg | Kind::Hive)).map(|(a, b)| (*a, *b)).collect();
+    turtle_lay(m, shared, sessions, out, rng);
+    let list: Vec<((i32, P), Kind)> = w.spots.at.iter().filter(|(_, k)| matches!(k, Kind::FrogSpawn | Kind::SnifferEgg | Kind::TurtleEgg | Kind::Hive)).map(|(a, b)| (*a, *b)).collect();
     w.due.retain(|k, _| w.spots.at.contains_key(k));
     for ((d, p), k) in list {
         let _dim = crate::game::dim::enter(d);
@@ -955,8 +978,14 @@ fn blocks_tick(m: &mut Mobs, w: &mut World, shared: &Shared, sessions: &mut Hash
             }
             Kind::SnifferEgg => {
                 let moss = world.block_at([p[0], p[1] - 1, p[2]], &shared.blocks, shared.air, shared.fallback_block).is_some_and(|r| state::short(&shared.blocks, r) == "moss_block");
+                // ランダム tick と同じで randomtickspeed が大きいほど早い（BDS 1.26.70.3 12/22・speed 20: 苔の上 約 200 tick・石の上 約 400 tick で 1 段）
+                let rts = crate::game::world_state::rule_int(&shared.body.gamerules, "randomtickspeed", 1).max(0) as u64;
+                if rts == 0 {
+                    w.due.remove(&(d, p));
+                    continue;
+                }
                 let step = if f { 60 } else if moss { 4000 } else { 8000 };
-                let due = *w.due.entry((d, p)).or_insert_with(|| now + step + rng.range(0, if f { 20 } else { 300 }) as u64);
+                let due = *w.due.entry((d, p)).or_insert_with(|| now + (step + rng.range(0, if f { 20 } else { 300 }) as u64) / if f { 1 } else { rts });
                 if now < due {
                     continue;
                 }
@@ -983,11 +1012,111 @@ fn blocks_tick(m: &mut Mobs, w: &mut World, shared: &Shared, sessions: &mut Hash
                     }
                 }
             }
+            Kind::TurtleEgg => {
+                // 砂の上だけ。ランダム tick 1 回ごとに、夜明け前は必ず・ほかの時は 1/500 でひびが進む（minecraft.wiki Turtle Egg）
+                let sand = world.block_at([p[0], p[1] - 1, p[2]], &shared.blocks, shared.air, shared.fallback_block).is_some_and(|r| matches!(state::short(&shared.blocks, r), "sand" | "red_sand" | "suspicious_sand"));
+                let rate = match shared.body.gamerules.get("randomtickspeed") {
+                    Some(crate::game::survival::RuleValue::Int(i)) => i.max(0) as f32,
+                    _ => 1.0,
+                } * 2.5 * 20.0 / 4096.0;
+                let t = shared.time.load(std::sync::atomic::Ordering::Relaxed).rem_euclid(24000);
+                let dawn = (21600..22550).contains(&t);
+                if !sand || !f && (rng.f32() >= rate || !dawn && rng.range(0, 499) != 0) {
+                    continue;
+                }
+                match state::get_s(&shared.blocks, rid, "cracked_state") {
+                    Some(c @ ("no_cracks" | "cracked")) => {
+                        let n = if c == "no_cracks" { "cracked" } else { "max_cracked" };
+                        put_block(shared, sessions, out, p, state::set(&shared.blocks, rid, &[("cracked_state", V::S(n))]));
+                        out.broadcast(sessions, &mob_sound("block.turtle_egg.crack", center(p), "minecraft:turtle"), None);
+                    }
+                    _ => {
+                        let n = match state::get_s(&shared.blocks, rid, "turtle_egg_count") {
+                            Some("two_egg") => 2,
+                            Some("three_egg") => 3,
+                            Some("four_egg") => 4,
+                            _ => 1,
+                        };
+                        put_block(shared, sessions, out, p, shared.air);
+                        if let Some(def) = tables().find("minecraft:turtle") {
+                            for i in 0..n {
+                                m.spawn_ex(shared, def, [p[0] as f32 + 0.3 + i as f32 * 0.2, p[1] as f32, p[2] as f32 + 0.3], rng.f32() * 360.0, true, Some("minecraft:entity_born"));
+                            }
+                        }
+                        out.broadcast(sessions, &mob_sound("block.turtle_egg.hatch", center(p), "minecraft:turtle"), None);
+                    }
+                }
+            }
             Kind::Hive => {
                 // 中のハチはブロックエンティティ（Occupants）に持つ（hive.rs）
                 super::hive::tick(m, shared, sessions, out, rng, p, rid, sky, 20);
             }
             _ => {}
+        }
+    }
+}
+
+/// パンダが恋をする条件: 5 マス以内に竹 8 本
+pub fn bamboo_near(shared: &Shared, pos: [f32; 3], dim: i32) -> bool {
+    let _dim = crate::game::dim::enter(dim);
+    let Some(world) = shared.world() else { return true };
+    let c = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+    let mut n = 0;
+    for x in -5..=5 {
+        for y in -5..=5 {
+            for z in -5..=5 {
+                if world.block_at([c[0] + x, c[1] + y, c[2] + z], &shared.blocks, shared.air, shared.fallback_block).is_some_and(|r| state::short(&shared.blocks, r) == "bamboo") {
+                    n += 1;
+                    if n >= 8 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 身ごもったカメ（1 秒に 1 回）: 足元が砂なら卵を 1〜4 個産む。違えば 5 秒ごとに近く（横 8・縦 2）の砂へ向かう
+/// （turtle.json の lay_egg: search_range 16・search_height 4。生まれた浜へ帰る動きは入れていない）
+fn turtle_lay(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
+    let list: Vec<(u64, [f32; 3], i32, bool)> =
+        m.list.values().filter(|x| x.ai.x.flag && x.dead.is_none() && x.on_ground && x.def().id == "minecraft:turtle").map(|x| (x.rid, x.pos, x.dim, (x.age / 20 + x.rid) % 5 == 0)).collect();
+    for (rid, pos, dim, scan) in list {
+        let _dim = crate::game::dim::enter(dim);
+        let Some(world) = shared.world() else { continue };
+        let at = |p: P| world.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+        let ok = |p: P| at(p) == shared.air && matches!(state::short(&shared.blocks, at([p[0], p[1] - 1, p[2]])), "sand" | "red_sand");
+        let c = [pos[0].floor() as i32, (pos[1] + 0.1).floor() as i32, pos[2].floor() as i32];
+        if ok(c) {
+            let n = ["one_egg", "two_egg", "three_egg", "four_egg"][rng.range(0, 3) as usize];
+            if let Some(b) = shared.blocks.default_of("minecraft:turtle_egg") {
+                put_block(shared, sessions, out, c, state::set(&shared.blocks, b.network_hash, &[("turtle_egg_count", V::S(n))]));
+                out.broadcast(sessions, &mob_sound("lay_egg", pos, "minecraft:turtle"), None);
+            }
+            if let Some(x) = m.list.get_mut(&rid) {
+                x.ai.x.flag = false;
+            }
+        } else if scan {
+            let mut best: Option<(i32, P)> = None;
+            for x in -8..=8 {
+                for z in -8..=8 {
+                    let d = x * x + z * z;
+                    if best.is_some_and(|b| b.0 <= d) {
+                        continue;
+                    }
+                    for y in -2..=2 {
+                        let p = [c[0] + x, c[1] + y, c[2] + z];
+                        if ok(p) {
+                            best = Some((d, p));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let (Some((_, p)), Some(x)) = (best, m.list.get_mut(&rid)) {
+                x.ai.goal = Some(([p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], 1.0));
+            }
         }
     }
 }
@@ -1061,6 +1190,33 @@ fn mobs_tick(m: &mut Mobs, w: &mut World, shared: &Shared, ents: &mut Entities, 
             }
             Special::Warden | Special::Breeze | Special::Frog | Special::Armadillo | Special::Allay | Special::Camel | Special::Sniffer | Special::Bee => {}
             _ => super::tame::tick_one(m, rid, shared, ents, sessions, out, rng, sky),
+        }
+    }
+}
+
+const ARMADILLO_STATES: [&str; 5] = ["unrolled", "rolled_up", "rolled_up_peeking", "rolled_up_relaxing", "rolled_up_unrolling"];
+
+/// アルマジロの丸まりを書く（vanilla の armadillo.json の property。独自モブの properties と同じ形）。
+/// 前は書かず、チャンクを読み直すたびにほどけた状態で始まって、サボテンの傷を 1 ずつ受けて倒れた（12/22 #1545。
+/// BDS 1.26.70.3: 離れて戻っても丸まったままで、体力は減らない）
+pub(super) fn save(m: &Mob, c: &mut Compound) {
+    if m.def().special != Special::Armadillo {
+        return;
+    }
+    let mut p = Compound::new();
+    p.insert("minecraft:armadillo_state", Value::String(ARMADILLO_STATES[(m.ai.x.prop.clamp(0, 4)) as usize].into()));
+    c.insert("properties", Value::Compound(p));
+}
+
+pub(super) fn load(m: &mut Mob, c: &Compound) {
+    if m.def().special != Special::Armadillo {
+        return;
+    }
+    let Some(Value::Compound(p)) = c.get("properties") else { return };
+    if let Some(Value::String(s)) = p.get("minecraft:armadillo_state") {
+        if s != "unrolled" {
+            roll(m, true);
+            m.ai.x.calm = m.age;
         }
     }
 }

@@ -102,11 +102,17 @@ pub fn changed(w: &mut W, obj: &str, keys: &[String]) {
 
 /// 参加者を読む（"*" = 記録のある全員、@ = セレクタ、ほかは名前）。
 fn who(w: &mut W, ctx: &Ctx, tok: &str, obj: Option<&str>, o: &mut Out) -> Option<Vec<String>> {
+    let _ = obj;
     if tok == "*" {
+        // * は、どれかの目的に点のある全員（その目的に点が無くても入る）。1 人もいなければ list.empty（12/22 BDS）
         let sb = w.shared.ws.scoreboard.lock().unwrap();
-        let mut v: Vec<String> = sb.objectives.iter().filter(|x| obj.is_none_or(|n| x.name == n)).flat_map(|x| x.scores.keys().cloned()).collect();
+        let mut v: Vec<String> = sb.objectives.iter().flat_map(|x| x.scores.keys().cloned()).collect();
         v.sort();
         v.dedup();
+        if v.is_empty() {
+            o.err("commands.scoreboard.players.list.empty", vec![]);
+            return None;
+        }
         return Some(v);
     }
     match selector::parse(tok) {
@@ -146,6 +152,9 @@ fn objectives(w: &mut W, a: &mut Args, o: &mut Out) {
     match a.next().as_deref() {
         Some("add") => {
             let Some(name) = a.next() else { return o.err("commands.scoreboard.objectives.add.needName", vec![]) };
+            if name.is_empty() || name == "\"\"" {
+                return o.err("commands.scoreboard.objectives.add.needName", vec![]);
+            }
             let Some(crit) = a.next() else { return syntax(a, o) };
             if crit != "dummy" {
                 // 知らない種類は構文の誤り（12/8 BDS で確かめた）
@@ -334,6 +343,8 @@ fn players(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             let x = sb.objective(&obj).unwrap();
             for k in keys {
                 match x.scores.get(&k) {
+                    // どの目的にも点の無い名前は list.player.empty（12/22 BDS）
+                    None if !sb.objectives.iter().any(|x| x.scores.contains_key(&k)) => o.err("commands.scoreboard.players.list.player.empty", sv![k]),
                     None => o.err("commands.scoreboard.players.score.notFound", sv![obj, k]),
                     Some(&v) if v >= lo_v && v <= hi_v => o.ok("commands.scoreboard.players.test.success", sv![v, lo_v, hi_v]),
                     Some(&v) => o.err("commands.scoreboard.players.test.failed", sv![v, lo_v, hi_v]),
@@ -387,7 +398,6 @@ fn players(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                     "add" => o.ok("commands.scoreboard.players.add.multiple.success", sv![n, obj, results.len()]),
                     _ => o.ok("commands.scoreboard.players.remove.multiple.success", sv![n, obj, results.len()]),
                 }
-                o.success += results.len() as u32 - 1;
             }
         }
         "operation" => {
@@ -403,6 +413,10 @@ fn players(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 for t in &targets {
                     for s in &sources {
                         let Some(sv_) = sb.objective(&sobj).unwrap().scores.get(s).copied() else {
+                            if !sb.objectives.iter().any(|x| x.scores.contains_key(s)) {
+                                o.err("commands.scoreboard.players.list.player.empty", sv![s]);
+                                continue;
+                            }
                             o.err("commands.scoreboard.players.operation.notFound", sv![sobj, s]);
                             continue;
                         };
@@ -440,8 +454,13 @@ fn players(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             if op == "><" {
                 changed(w, &sobj, &sources);
             }
-            // BDS は相手ごとに players.set.success（目的・名前・新しい点）を返す（12/8 BDS で確かめた）
-            if n > 0 {
+            if n == 0 {
+                return o.err("commands.scoreboard.allMatchesFailed", vec![]);
+            }
+            // 相手が 1 人なら players.set.success（目的・名前・新しい点。12/8 BDS）、何人もいれば operation.success（目的・人数）を 1 つ（12/22 BDS）
+            if targets.len() > 1 {
+                o.ok("commands.scoreboard.players.operation.success", sv![tobj, targets.len()]);
+            } else {
                 let sb = w.shared.ws.scoreboard.lock().unwrap();
                 for t in &targets {
                     if let Some(v) = sb.objective(&tobj).and_then(|x| x.scores.get(t)) {

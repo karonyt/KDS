@@ -1121,7 +1121,7 @@ pub fn armor_points_of(name: &str) -> f32 {
 /// 鎧でダメージを減らす（Java の式・頑丈さ 0: max(点/5, 点 − ダメージ/2) を 20 まで、1/25 ずつ）。
 /// 落下・火・魔法などは減らさない。
 pub fn armor_reduce(m: &Mob, dmg: f32, cause: &str) -> f32 {
-    if matches!(cause, "fall" | "fire_tick" | "magic" | "starve" | "drowning" | "void" | "suffocation") {
+    if !crate::game::survival::cause_armour(cause) {
         return dmg;
     }
     armor_formula(dmg, m.body_pts)
@@ -1278,8 +1278,7 @@ pub fn pull_in(m: &mut Mobs) {
         let (vp, dim, hw, vh, boat, free) = {
             let vm = &m.list[&v];
             let d = vm.def();
-            let k = vm.scale();
-            (vm.pos, vm.dim, d.width * k / 2.0, d.height * k, d.vehicle == Some(VehicleKind::Boat), d.ride.as_ref().unwrap().seat_count.max(1) - vm.seated())
+            (vm.pos, vm.dim, vm.size().0 / 2.0, vm.size().1, d.vehicle == Some(VehicleKind::Boat), d.ride.as_ref().unwrap().seat_count.max(1) - vm.seated())
         };
         let (_, cx, cz) = cell(dim, vp[0], vp[2]);
         let mut took = 0;
@@ -1294,8 +1293,7 @@ pub fn pull_in(m: &mut Mobs) {
                     if x.mount.is_some() {
                         continue;
                     }
-                    let k = x.scale();
-                    let (w, h) = (x.def().width * k, x.def().height * k);
+                    let (w, h) = x.size();
                     if boat && w > 1.375 {
                         continue;
                     }

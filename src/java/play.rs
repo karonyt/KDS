@@ -1807,6 +1807,20 @@ pub(crate) fn bedrock_message(jp: &mut JP, data: &JavaData, p: &[u8], name_of: &
     }
     let msg: Option<(Nbt, bool)> = (|| -> crate::proto::io::Result<Option<(Nbt, bool)>> {
         Ok(match id {
+            // 眠っている人数（sleep.rs の tell）→ Java はアクションバーの sleep.players_sleeping（眠っている人/要る人）
+            124 => {
+                if r.vari32()? != 9801 {
+                    return Ok(None);
+                }
+                let mut v = [0i32; 3];
+                for x in &mut v {
+                    r.u8()?;
+                    r.string()?;
+                    *x = r.vari32()?;
+                }
+                let [able, need, sleeping] = v;
+                (able == 1 && sleeping > 0).then(|| (tr("sleep.players_sleeping", &[sleeping.to_string(), need.to_string()]), true))
+            }
             9 => {
                 let _tr = r.bool()?;
                 let cat = r.u8()?;

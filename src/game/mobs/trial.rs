@@ -32,8 +32,8 @@ struct Sp {
 #[derive(Default)]
 pub struct Trials {
     sp: HashMap<(i32, P), Sp>,
-    /// 保管庫が出している物と、次に出す tick
-    vaults: HashMap<(i32, P), (Vec<Stack>, u64)>,
+    /// 保管庫が出している物・次に出す tick・開けたときにつながっていた人
+    vaults: HashMap<(i32, P), (Vec<Stack>, u64, Vec<ConnId>)>,
     /// 中に物を浮かべている保管庫（vault_show.rs）
     shown: HashSet<(i32, P)>,
 }
@@ -134,6 +134,18 @@ fn omen(sessions: &mut HashMap<ConnId, Session>, ps: &[ConnId]) -> bool {
     any
 }
 
+/// 保管庫をもう開けた人（名前の並び）
+fn rewarded(be: &nbt::Compound) -> Vec<nbt::Value> {
+    match be.get("karo_rewarded") {
+        Some(nbt::Value::List(_, l)) => l.clone(),
+        _ => vec![],
+    }
+}
+
+fn has_name(l: &[nbt::Value], name: &str) -> bool {
+    l.iter().any(|v| matches!(v, nbt::Value::String(x) if x == name))
+}
+
 /// 保管庫の近くの人（4 以内。視線は見ない）
 fn near_vault(sessions: &HashMap<ConnId, Session>, d: i32, c: [f32; 3], r: f32) -> Vec<ConnId> {
     sessions
@@ -198,11 +210,17 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
         let Some(rid) = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block) else { continue };
         let c = center(p);
         if k == Kind::Vault {
-            let ps = near_vault(sessions, d, c, 4.0);
-            if now % 20 == 7 {
-                super::vault_show::show(shared, sessions, out, p, rid, &ps, rng, &mut tr.shown, d);
+            // もう開けた人は数えない（BDS 1.26.70.3 実測: connected_players に入らず、まだの人が近くにいなければ inactive＝暗いまま。
+            // 見た目は全員に同じ物が送られ、人ごとの送り分けは無い。前は開けた人だけでも active に戻り、開けたあとも光っていた）
+            let mut ps = near_vault(sessions, d, c, 4.0);
+            if !ps.is_empty() {
+                let done = rewarded(&w.block_entity(p, &shared.blocks, shared.fallback_block).unwrap_or_default());
+                ps.retain(|i| sessions.get(i).is_some_and(|s| !has_name(&done, &s.identity.display_name)));
             }
-            vault_tick(tr, shared, ents, sessions, out, d, p, rid, ps, now);
+            let new = vault_tick(tr, shared, ents, sessions, out, d, p, rid, &ps, now, rng);
+            if now % 20 == 7 || new != rid {
+                super::vault_show::show(shared, sessions, out, p, new, &ps, rng, &mut tr.shown, d);
+            }
             continue;
         }
         let first = !tr.sp.contains_key(&(d, p));
@@ -359,16 +377,17 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
             4 => {
                 if now >= s.next {
                     if let Some(roll) = s.eject.pop() {
-                        // BDS 1.26.70.3 実測: 物は (x+0.5, y+1, z+0.5)・初速 横 ±0.05 ほど・上 0.19〜0.2（Java の triangle(0.2, 0.0345)）。
-                        // 出来事 3613 はスポナーの場所・音 trial_spawner.eject_item は物の場所。次は 30 tick あと
-                        let pos = [c[0], p[1] as f32 + 1.0, c[2]];
+                        // BDS 1.26.70.3 実測（12/22・6 台）: AddItemActor は (x+0.5, y+1, z+0.5)。物の箱の下 0.125 がスポナーに埋まっているので、
+                        // 次の tick に速さが 0 になって上へ押し出され、スポナーの上面の真ん中に載ったまま動かない。
+                        // KDS は同じ y+1 に速さつきで出し、埋まった物の押し出しが横へ働いて床まで飛んでいた（12/22 運営の報告）。
+                        // 初めから載った所へ、速さ無しで出す。出来事 3613 はスポナーの場所・音 trial_spawner.eject_item は物の場所。次は 30 tick あと
+                        let pos = [c[0], p[1] as f32 + 1.0 + crate::game::entities::ITEM_HALF, c[2]];
                         out.broadcast(sessions, &pk::level_event(3613, [p[0] as f32, p[1] as f32, p[2] as f32], 0), None);
                         for st in roll {
-                            let v = [tri(rng, 0.0, 0.034455), tri(rng, 0.2, 0.034455), tri(rng, 0.0, 0.034455)];
                             if dbg() {
-                                eprintln!("トライアルスポナー: {:?} が出した {:?} 速さ {:?}（tick {now}）", p, pos, v);
+                                eprintln!("トライアルスポナー: {:?} が出した {:?}（tick {now}）", p, pos);
                             }
-                            ents.spawn_item(shared, sessions, out, st, pos, v, 10);
+                            ents.spawn_item(shared, sessions, out, st, pos, [0.0; 3], 10);
                         }
                         out.broadcast(sessions, &mob_sound("trial_spawner.eject_item", pos, ""), None);
                         s.next = now + 30;
@@ -417,42 +436,46 @@ pub fn tick(m: &mut Mobs, sp: &Spots, tr: &mut Trials, shared: &Shared, ents: &m
     }
 }
 
+/// 保管庫の 1 回ぶん。今のブロックを返す。near はまだ開けていない近くの人
 #[allow(clippy::too_many_arguments)]
-fn vault_tick(tr: &mut Trials, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, d: i32, p: P, rid: u32, near: Vec<ConnId>, now: u64) {
+fn vault_tick(tr: &mut Trials, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, d: i32, p: P, rid: u32, near: &[ConnId], now: u64, rng: &mut Rng) -> u32 {
     let st = state::get_s(&shared.blocks, rid, "vault_state").unwrap_or("inactive");
     let c = center(p);
-    if let Some((items, next)) = tr.vaults.get_mut(&(d, p)) {
-        if now >= *next {
-            if st == "unlocking" {
-                put(shared, sessions, out, p, state::set(&shared.blocks, rid, &[("vault_state", V::S("ejecting"))]));
-            } else if let Some(it) = items.pop() {
-                // 前（cardinal_direction）へ出す
-                let f = match state::get_s(&shared.blocks, rid, "minecraft:cardinal_direction").unwrap_or("south") {
-                    "north" => [0.0, -1.0],
-                    "east" => [1.0, 0.0],
-                    "west" => [-1.0, 0.0],
-                    _ => [0.0, 1.0],
-                };
-                ents.spawn_item(shared, sessions, out, it, [c[0] + f[0] * 0.7, c[1] + 0.2, c[2] + f[1] * 0.7], [f[0] * 0.1, 0.15, f[1] * 0.1], 10);
-                out.broadcast(sessions, &mob_sound("vault.eject_item", c, ""), None);
-            }
-            *next = now + 20;
-            if items.is_empty() && st == "ejecting" {
-                tr.vaults.remove(&(d, p));
-                let s = if near.is_empty() { "inactive" } else { "active" };
-                put(shared, sessions, out, p, state::set(&shared.blocks, rid, &[("vault_state", V::S(s))]));
-            }
+    let to = |s: &'static str| state::set(&shared.blocks, rid, &[("vault_state", V::S(s))]);
+    if let Some((items, next, who)) = tr.vaults.get_mut(&(d, p)) {
+        if now < *next {
+            return rid;
         }
-        return;
+        *next = now + 20;
+        if st == "unlocking" {
+            let new = to("ejecting");
+            put(shared, sessions, out, p, new);
+            super::vault_show::send(shared, sessions, out, p, who, items.last());
+            tr.shown.insert((d, p));
+            return new;
+        }
+        if let Some(it) = items.pop() {
+            // BDS 1.26.70.3 実測: 物は保管庫の上（x+0.5, y+1.2, z+0.5）から、試練のスポナーと同じ速さ（横 ±0.03 ほど・上 0.2 ほど）で出て上に載る。
+            // 20 tick おき。中に浮かぶ物は次に出る物になる（最後は空）。前は前の面から床へ投げていた
+            let v = [tri(rng, 0.0, 0.034455), tri(rng, 0.2, 0.034455), tri(rng, 0.0, 0.034455)];
+            super::vault_show::send(shared, sessions, out, p, who, items.last());
+            ents.spawn_item(shared, sessions, out, it, [c[0], p[1] as f32 + 1.2, c[2]], v, 10);
+            out.broadcast(sessions, &mob_sound("vault.eject_item", c, ""), None);
+            return rid;
+        }
+        // 最後の物から 20 tick で、まだの人がいれば active・いなければ inactive（下で）
+        tr.vaults.remove(&(d, p));
     }
     let want = if near.is_empty() { "inactive" } else { "active" };
-    if (st == "active" || st == "inactive") && st != want {
-        put(shared, sessions, out, p, state::set(&shared.blocks, rid, &[("vault_state", V::S(want))]));
-        out.broadcast(sessions, &mob_sound(if want == "active" { "vault.activate" } else { "vault.deactivate" }, c, ""), None);
-    } else if st == "unlocking" || st == "ejecting" {
-        // 出し終わったのに残っている（起こし直しなど）
-        put(shared, sessions, out, p, state::set(&shared.blocks, rid, &[("vault_state", V::S(want))]));
+    if st == want {
+        return rid;
     }
+    let new = to(want);
+    put(shared, sessions, out, p, new);
+    if st == "active" || st == "inactive" {
+        out.broadcast(sessions, &mob_sound(if want == "active" { "vault.activate" } else { "vault.deactivate" }, c, ""), None);
+    }
+    new
 }
 
 /// 保管庫に鍵を使う（newmob::use_block から）
@@ -474,14 +497,12 @@ pub fn use_vault(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, s
     }
     let Some(w) = shared.world() else { return false };
     let mut be = w.block_entity(p, &shared.blocks, shared.fallback_block).unwrap_or_default();
-    let mut done: Vec<nbt::Value> = match be.get("karo_rewarded") {
-        Some(nbt::Value::List(_, l)) => l.clone(),
-        _ => vec![],
-    };
-    if done.iter().any(|v| matches!(v, nbt::Value::String(x) if *x == name)) {
+    let mut done = rewarded(&be);
+    if has_name(&done, &name) {
         out.broadcast(sessions, &mob_sound("vault.reject_rewarded_player", c, ""), None);
         return true;
     }
+    let who: Vec<ConnId> = near_vault(sessions, dim, c, 4.0).into_iter().filter(|i| sessions.get(i).is_some_and(|s| !has_name(&done, &s.identity.display_name))).collect();
     done.push(nbt::Value::String(name.clone()));
     be.insert("id", nbt::Value::String("Vault".into()));
     be.insert("x", nbt::Value::Int(p[0]));
@@ -498,7 +519,7 @@ pub fn use_vault(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, s
     put(shared, sessions, out, p, state::set(&shared.blocks, rid, &[("vault_state", V::S("unlocking"))]));
     out.broadcast(sessions, &mob_sound("vault.insert_item", c, ""), None);
     let now = ents.mobs.tick;
-    ents.mobs.newworld.trial.vaults.insert((dim, p), (items, now + 20));
+    ents.mobs.newworld.trial.vaults.insert((dim, p), (items, now + 10, who));
     true
 }
 

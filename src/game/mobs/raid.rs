@@ -1,8 +1,8 @@
 //! 襲撃（Raid）・ピリジャーのパトロール・エヴォーカーの魔法（バニラの統合版/Java 1.21 に近い形で、軽く）。
 //!
 //! - 不吉な予感（Bad Omen）: 不吉な瓶を飲む（survival.rs）か /effect。パトロールの隊長を倒すと不吉な瓶（強さ 0〜4）を落とす（1.21）。
-//! - 村: 鐘ごとの村（bell.rs の village_at。鐘とその POI を囲む範囲、中心は鐘）。鐘の無い所は、ベッドと仕事場のブロックが
-//!   近く（5×5 チャンク）にある所を村とみなす（中心は人の場所）。不吉な予感を持つ人が新しいチャンクへ入ったときだけ見る（毎 tick 全体を見ない）。
+//! - 村: ベッドを持つ村人がいる所（vlife.rs の in_village）。鐘の村（bell.rs の village_at）の中なら中心は鐘、無ければ人の場所。
+//!   不吉な予感を持つ人がいるときだけ見る。パトロールが避ける村は、ベッドと仕事場のブロックが近く（5×5 チャンク）にある所。
 //! - 村に入ると不吉な予感 → 襲撃の予感（Raid Omen、30 秒）→ 切れたらその人の場所で襲撃が始まる。
 //! - 波: 難しさで 3/5/7 回、強さ 2 以上なら最後にもう 1 回。中身は Java の表（ピリジャー・ヴィンディケーター・エヴォーカー・ウィッチ・ラヴェジャー）。
 //!   村の中心から 24〜32 ブロック離れた地面に湧き、プレイヤーを狙い（いまの AI の型）、いなければ近くの村人へ歩いて殴る。
@@ -159,7 +159,7 @@ fn is_villager(m: &super::Mob) -> bool {
 }
 
 impl Raids {
-    /// そのチャンクのまわり（5×5）が村か: ベッドのあるチャンクと仕事場のブロックのあるチャンクがどちらもある。
+    /// パトロールが避ける、村らしい所か。そのチャンクのまわり（5×5）が村か: ベッドのあるチャンクと仕事場のブロックのあるチャンクがどちらもある。
     pub fn is_village(&mut self, shared: &Shared, cx: i32, cz: i32) -> bool {
         let Some(w) = shared.world_in(0) else { return false };
         let beds = self.beds.get_or_insert_with(|| shared.blocks.states.iter().filter(|b| b.name == "minecraft:bed").map(|b| b.network_hash).collect());
@@ -303,9 +303,11 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         r.next_patrol = now + every(rng);
         patrol(m, &mut r, shared, rng, difficulty, players, test_every.is_some());
     }
-    // 不吉な予感を持つ人が村に入ったか（1 秒に 1 回・チャンクが変わったときだけ）
-    if now % 20 == 7 && difficulty > 0 {
+    // 不吉な予感を持つ人が村に入ったか（0.5 秒に 1 回。試練のスポナー（trial.rs）と同じ tick で、こちらが先: BDS 1.26.70.3 実測で、
+    // 村と試練のスポナーの両方の条件を満たすと襲撃の予感になった）
+    if now % 10 == 7 && difficulty > 0 {
         let mut seen = HashSet::new();
+        let mut villages = None;
         for (&id, s) in sessions.iter_mut() {
             if s.state != State::InGame || s.dead || s.dim != 0 || s.game_mode == 6 {
                 continue;
@@ -316,13 +318,15 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             if r.checked.get(&id) == Some(&c) {
                 continue;
             }
-            r.checked.insert(id, c);
             let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
-            // 鐘ごとの村（bell.rs）の中なら中心は鐘。鐘の無い村は palette で見て、中心は人の場所
+            // 村はベッドを持つ村人がいる所だけ（BDS 1.26.70.3 実測 12/22: ベッドだけ・ベッド＋職業ブロック・さらに鐘、では何も起きず、
+            // 村人が 1 人ベッドを持つと襲撃の予感。前はベッドと職業ブロックが近くにあれば村と見ていて、寝室と樽などのある
+            // 試練の間で不吉な瓶を飲むと、試練の予感でなく襲撃になった）。鐘の村（bell.rs）の中なら中心は鐘・無ければ人の場所
             let bell = super::bell::village_at(&m.newworld.spots, 0, feet);
-            if bell.is_none() && !r.is_village(shared, c.0, c.1) {
+            if !super::vlife::in_village(villages.get_or_insert_with(|| super::vlife::villages(m)), bell.as_ref(), 0, feet) {
                 continue;
             }
+            r.checked.insert(id, c);
             // 行動パックの player.json の spell_effects（raid_trigger の出来事で足す組）。無ければバニラと同じ 不吉な予感 → 襲撃の予感 30 秒
             match &crate::game::bp::entity::player_vals().raid_spell {
                 Some(sp) => {
@@ -350,16 +354,18 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         }
         r.checked.retain(|k, _| seen.contains(k));
     }
-    // 行動パックのモブの raid_trigger: 村（ベッドと仕事場のあるチャンク・鐘の村）に入ったら triggered_event（チャンクが変わったときだけ見る）
+    // 行動パックのモブの raid_trigger: 村（上と同じ）に入ったら triggered_event（チャンクが変わったときだけ見る）
     if now % 20 == 7 {
         let ids: Vec<u64> = m.list.values().filter(|x| x.dead.is_none() && x.dim == 0 && x.def().bpx.as_ref().is_some_and(|b| b.raid_trigger.is_some())).map(|x| x.rid).collect();
+        let mut villages = None;
         for rid in ids {
             let Some(x) = m.list.get(&rid) else { continue };
             let (pos, c) = (x.pos, ((x.pos[0].floor() as i32) >> 4, (x.pos[2].floor() as i32) >> 4));
             if x.bpx.as_ref().and_then(|s| s.raid_chunk) == Some(c) {
                 continue;
             }
-            let inside = super::bell::village_at(&m.newworld.spots, 0, pos).is_some() || r.is_village(shared, c.0, c.1);
+            let bell = super::bell::village_at(&m.newworld.spots, 0, pos);
+            let inside = super::vlife::in_village(villages.get_or_insert_with(|| super::vlife::villages(m)), bell.as_ref(), 0, pos);
             let Some(x) = m.list.get_mut(&rid) else { continue };
             x.bpx.get_or_insert_with(Default::default).raid_chunk = Some(c);
             if inside {
@@ -553,7 +559,7 @@ fn tick_one(m: &mut Mobs, raid: &mut Raid, shared: &Shared, sessions: &mut HashM
         for rid in &raid.raiders {
             let Some(x) = m.list.get_mut(rid) else { continue };
             if x.ai.target.is_some() {
-                continue;
+                continue; // 人か、モブ（mobfight.rs）と戦っている
             }
             let near = vil.iter().map(|(v, p)| (*v, *p, (p[0] - x.pos[0]).powi(2) + (p[2] - x.pos[2]).powi(2))).filter(|t| t.2 <= 32.0 * 32.0 && (t.1[1] - x.pos[1]).abs() < 4.0).min_by(|a, b| a.2.total_cmp(&b.2));
             match near {
@@ -780,6 +786,18 @@ pub fn evoker_cast(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
             let src = crate::game::survival::Source { key: "death.attack.indirectMagic", armour: false, resistance: true, fire: false, attacker: Some("%entity.evocation_illager.name".into()) };
             crate::game::survival::hurt(s, shared, 6.0, src);
         }
+    }
+    // 牙はモブにも 6（BDS 1.26.70.3: 村人・スノーゴーレムに magic 6）。襲撃の仲間（illager）には当たらない
+    let hit: Vec<u64> = m
+        .list
+        .values()
+        .filter(|x| x.rid != mob && x.dim == dim && x.dead.is_none() && x.stand.is_none() && x.hang.is_none() && x.def().vehicle.is_none() && !x.def().families.iter().any(|f| f == "illager" || f == "vex"))
+        .filter(|x| pts.iter().any(|p| (p[0] - x.pos[0]).powi(2) + (p[2] - x.pos[2]).powi(2) <= (0.5 + x.def().width / 2.0).powi(2) && (p[1] - x.pos[1]).abs() < 2.0))
+        .map(|x| x.rid)
+        .collect();
+    let diff = shared.body.difficulty();
+    for r in hit {
+        super::mobfight::strike(m, mob, r, 6.0, "magic", diff, out, rng);
     }
 }
 

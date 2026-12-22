@@ -259,17 +259,12 @@ fn immovable(n: &str) -> bool {
             | "mob_spawner"
             | "invisible_bedrock"
             | "glowingobsidian"
-            | "netherreactor"
-            | "info_update"
-            | "info_update2"
-            | "reserved6"
-            | "unknown"
             | "client_request_placeholder_block"
     ) || n.starts_with("light_block")
 }
 
 /// ブロックエンティティを持つもの（ピストンで動かすときは中身ごと運ぶ）
-fn has_be(n: &str) -> bool {
+pub fn has_be(n: &str) -> bool {
     crate::game::blocks::entity::be_id(n).is_some()
         || n.ends_with("shulker_box")
         || n.ends_with("_sign")
@@ -291,6 +286,7 @@ fn measurable(n: &str) -> bool {
         || n.ends_with("_shelf")
         || n.ends_with("copper_chest")
         || n.ends_with("candle_cake")
+        || n.ends_with("copper_golem_statue")
         || n.ends_with("copper_bulb")
 }
 
@@ -339,6 +335,8 @@ impl Table {
                     K::Hook { on: gi("powered_bit") != 0, att: opp(f) }
                 }
                 "target" => K::Target { power: 0 },
+                // 避雷針: 雷が落ちたあと 8 tick 点く（mobs/lightning.rs）
+                _ if n.ends_with("lightning_rod") => K::Lever { on: gi("powered_bit") != 0, att: opp(gi("facing_direction").clamp(0, 5) as u8) },
                 "lectern" => K::Lectern { on: gi("powered_bit") != 0 },
                 "sculk_sensor" | "calibrated_sculk_sensor" if gi("sculk_sensor_phase") == 1 => K::Sculk,
                 "redstone_lamp" | "lit_redstone_lamp" => K::Lamp { lit: n == "lit_redstone_lamp" },
@@ -432,7 +430,7 @@ impl Table {
             }
             // 押すと壊れる部品（統合版）
             // 12/8 BDS 1.26.66 で 1 つずつ押して確かめた: カボチャ・スイカ・葉・頭・飾り壺・焚き火・怪しい砂などは壊れる、
-            // ランタン・粉雪は動く、ベッドは動かない
+            // ランタン・粉雪は動く
             if matches!(n, "lantern" | "soul_lantern" | "powder_snow") {
                 f &= !BREAKS;
             }
@@ -451,9 +449,10 @@ impl Table {
             {
                 f |= BREAKS;
             }
+            // ベッドは押すと壊れて 1 つ落ちる（BDS 1.26.70.3。足・頭のどちらを押しても。12/22 par-loot。1.26.66 では動かなかった）
             if n == "bed" || n.ends_with("_bed") {
-                f &= !BREAKS;
-                f |= IMMOVABLE;
+                f &= !IMMOVABLE;
+                f |= BREAKS;
             }
             // BDS 1.26.70.3 で 1 つずつ測った表（piston_move.tsv。上の決まりより先。水の入った物・測れなかった物は表に無い）
             match measured_move(n) {

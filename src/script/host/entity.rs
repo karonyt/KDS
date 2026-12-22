@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// getHeadLocation の足もとからの高さ。ふつうは箱の高さの 85%、違う物は BDS 1.26.70.3 で測った割合（12/22。前はどのモブも 1.0）
+fn head_height(m: &crate::game::mobs::Mob) -> f32 {
+    let d = m.def();
+    let r = match d.id.strip_prefix("minecraft:").unwrap_or(&d.id) {
+        "boat" | "chest_boat" => 0.822,
+        "breeze" => 0.7,
+        "panda" => 0.95,
+        "shulker" => return 0.392,
+        "nautilus" | "zombie_nautilus" => 0.25,
+        "ghast" | "happy_ghast" | "minecart" | "chest_minecart" | "hopper_minecart" | "tnt_minecart" | "command_block_minecart" | "tnt" => 0.5,
+        "cushion" | "ender_crystal" | "endermite" | "pufferfish" | "fireworks_rocket" | "xp_orb" => 0.0,
+        _ => 0.85,
+    };
+    m.size().1 * r
+}
+
 pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<()> {
     #[allow(unused_variables)]
     let (pi, uuid, pack_name) = (p.pi, p.uuid.clone(), p.name.clone());
@@ -62,8 +78,13 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                     "head" => {
                         let f = w.feet(e).unwrap_or_default();
                         // BDS 1.26.66 の getHeadLocation は立っている人で足もと + 1.52（12/8 ent-probe で撮った）
-                        let h = if matches!(e, Ent::Player(_)) { 1.52 } else { 1.0 };
-                        vec![f[0], f[1] + h, f[2]].into_js(&c)
+                        let h = match e {
+                            Ent::Player(_) => 1.52,
+                            Ent::Mob(r) => w.ents.mobs.list.get(&r).map(head_height).unwrap_or(1.0),
+                            // 落ちている物・飛び道具は足もとと同じ（BDS 1.26.70.3）
+                            _ => 0.0,
+                        };
+                        vec![f[0], f[1] + h as f64, f[2]].into_js(&c)
                     }
                     "rot" => {
                         let r = w.rot(e);
@@ -278,8 +299,8 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     // コマンド（id があればそのエンティティとして、無ければ dim の次元でサーバーとして）。成功の数を返す
     o.set(
         "cmd",
-        Function::new(ctx.clone(), |id: String, dim: f64, line: String| -> f64 {
-            with_w(|w| {
+        Function::new(ctx.clone(), |c: Ctx<'js>, id: String, dim: f64, line: String| -> f64 {
+            crate::script::events::nested(&c, || with_w(|w| {
                 let cctx = if id.is_empty() {
                     server_ctx(dim.max(0.0) as i32)
                 } else {
@@ -294,7 +315,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                     eprintln!("script: runCommand /{line} → {} {:?}", o.success, o.msgs.iter().map(|m| &m.0).collect::<Vec<_>>());
                 }
                 o.success as f64
-            })
+            }))
             .unwrap_or(0.0)
         })?,
     )?;
@@ -330,10 +351,10 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 }
                 if players_only == 0.0 {
                     for m in w.ents.mobs.list.values().filter(|m| m.dim == d && m.dead.is_none()) {
-                        v.push(serde_json::json!([0, m.rid.to_string(), m.pos[0], m.pos[1], m.pos[2]]));
+                        v.push(serde_json::json!([0, m.rid.to_string(), m.pos[0], m.pos[1] - m.base_off(), m.pos[2]]));
                     }
                     for i in w.ents.items.values().filter(|i| i.dim == d) {
-                        v.push(serde_json::json!([0, i.rid.to_string(), i.pos[0], i.pos[1], i.pos[2]]));
+                        v.push(serde_json::json!([0, i.rid.to_string(), i.pos[0], i.pos[1] - crate::game::entities::ITEM_HALF, i.pos[2]]));
                     }
                 }
                 serde_json::Value::Array(v).to_string()
@@ -381,12 +402,13 @@ fn flag(w: &W, rid: u64, code: u32) -> f64 {
             8 => b(!m.on_ground && m.vel[1] < 0.0),
             10 => b(m.fire_ticks > 0),
             11 => m.health as f64,
-            12 => d.health as f64,
+            // その個体の最大（馬の仲間は 15〜30 で個体ごと・ウィザー・小さい硫黄キューブ・体力増強。前は種類の値だった）
+            12 => m.max_hp() as f64,
             18 => m.dim as f64,
             19 => -1.0,
             21 => b(m.is_baby()),
             22 => b(m.tamed),
-            26 => d.speed as f64,
+            26 => m.shown_speed() as f64,
             43 => m.move_speed.map_or(-1.0, |v| v as f64),
             27 => m.variant as f64,
             28 => m.mark as f64,
@@ -398,8 +420,10 @@ fn flag(w: &W, rid: u64, code: u32) -> f64 {
             36 => b(m.captain),
             37 => b(m.ai.fuse >= 0),
             38 => m.fire_ticks.max(0) as f64,
-            39 => d.scale as f64,
-            40 => d.skin_id as f64,
+            // 子供は子供の大きさだけ（AddActor の 38 と同じ）
+            39 => if m.is_baby() && d.custom.is_none() { m.scale() as f64 } else { (m.scale() * d.scale) as f64 },
+            40 => if d.custom.is_some() { d.skin_id as f64 } else { m.skin as f64 },
+            47 => b(m.charged),
             _ => 0.0,
         };
     }
@@ -494,7 +518,9 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
             with_w(|w| {
                 let r = rid as u64;
                 if let Some(m) = w.ents.mobs.list.get(&r) {
-                    return vec![m.vel[0] as f64, m.vel[1] as f64, m.vel[2] as f64];
+                    // 地面に立っている間は 0（BDS 1.26.70.3 12/22。中では次の tick の重力ぶん −0.0784 を持っている）
+                    let vy = if m.on_ground && (-0.0785..0.0).contains(&m.vel[1]) { 0.0 } else { m.vel[1] as f64 };
+                    return vec![m.vel[0] as f64, vy, m.vel[2] as f64];
                 }
                 if let Some(i) = w.ents.items.get(&r) {
                     return vec![i.vel[0] as f64, i.vel[1] as f64, i.vel[2] as f64];
@@ -525,8 +551,8 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
     // 効果を付ける（ticks > 0）・消す（ticks = -2）。付いたら true
     o.set(
         "effect",
-        Function::new(ctx.clone(), |rid: f64, name: String, ticks: f64, amp: f64, particles: bool| -> bool {
-            with_w(|w| {
+        Function::new(ctx.clone(), |c: Ctx<'js>, rid: f64, name: String, ticks: f64, amp: f64, particles: bool| -> bool {
+            crate::script::events::nested(&c, || with_w(|w| {
                 let Some(id) = effect_id(&name) else { return false };
                 let r = rid as u64;
                 let (t, a) = (ticks as i32, (amp as i32).clamp(0, 255));
@@ -540,7 +566,7 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                 } else {
                     s.add_effect(id, a, t, particles)
                 }
-            })
+            }))
             .unwrap_or(false)
         })?,
     )?;
@@ -591,25 +617,61 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                     }
                 });
                 let snake = cause_snake(&cause);
+                // 相手がいれば、傷の種類によらず吹き飛ぶ（横 0.4・縦 0.4。BDS 1.26.70.3 で 9 種の cause・飛び道具だけの形も同じ 12/22。前は飛ばなかった）
+                let from = by_rid.filter(|b| *b != r).and_then(|b| {
+                    let m = w.ents.mobs.list.get(&b).map(|m| m.pos);
+                    m.or_else(|| sess_by_rid(w, b).map(|(_, s)| s.position)).or_else(|| w.ents.mobs.proj(b).map(|p| p.pos))
+                });
                 if w.ents.mobs.list.contains_key(&r) {
                     if let Some(d) = by_desc {
                         crate::script::events::damager(d, None);
                     }
-                    let hit = crate::game::mobs::Hit { player: by_conn.map(|c| (c, 0)), fire: matches!(snake, "fire" | "fire_tick" | "lava"), from: None, kb: 0.0, cause: snake };
+                    let hit = crate::game::mobs::Hit { player: by_conn.map(|c| (c, 0)), fire: matches!(snake, "fire" | "fire_tick" | "lava"), from, kb: 0.0, cause: snake };
                     let m = w.ents.mobs.list.get_mut(&r).unwrap();
+                    if snake == "suffocation" && crate::game::mobs::env::no_script_suffocation(&m.def().id) {
+                        return false;
+                    }
                     // BDS 1.26.66: 傷を受けない間（直前の傷の無敵）に当てても true（体力は減らない。12/8 ent-probe）
                     let iframe = m.dead.is_none() && m.age < m.immune_until;
-                    return m.hurt(amount as f32, &hit, w.out) > 0.0 || iframe;
+                    let dealt = crate::script::events::nested(&c, || m.hurt(amount as f32, &hit, w.out));
+                    // 相手つきの傷は殴ったのと同じく怒らせる・逃げさせる（BDS 1.26.70.3: ゾンビピグリン・ウォーデン・オオカミ・ハチ・パンダ・
+                    // ラマ・イルカ・ゴーレム・オウムガイが殴り返した。12/22 まで KDS はどれも怒らなかった）
+                    if dealt > 0.0 {
+                        let mut rng = crate::game::items::Rng::new();
+                        if by_conn.is_some() {
+                            m.anger(by_conn, &mut rng, w.out);
+                        } else if let Some(b) = by_rid {
+                            crate::game::mobs::mobfight::revenge(&mut w.ents.mobs, b, r, w.out, &mut rng);
+                        }
+                    }
+                    return dealt > 0.0 || iframe;
                 }
-                let Some((c, _)) = sess_by_rid(w, r) else { return false };
+                let Some((conn, _)) = sess_by_rid(w, r) else { return false };
                 let by_name = by_rid.and_then(|b| sess_by_rid(w, b).map(|(_, s)| s.identity.display_name.clone()));
                 if let Some(d) = by_desc {
                     crate::script::events::damager(d, None);
                 }
-                let key = death_key(&cause);
-                let src = crate::game::survival::Source { key, armour: matches!(cause.as_str(), "entityAttack" | "projectile" | "entityExplosion" | "blockExplosion"), resistance: true, fire: matches!(cause.as_str(), "fire" | "fireTick" | "lava"), attacker: by_name };
-                let s = w.sessions.get_mut(&c).unwrap();
-                crate::game::survival::hurt_raw(s, w.shared, amount as f32, raw, src) > 0.0
+                let snake = script_cause(&cause);
+                // 窒息は埋まっていなければ効かない（BDS 1.26.70.3: 何もない所の applyDamage suffocation は false）
+                let s = w.sessions.get_mut(&conn).unwrap();
+                if snake == "suffocation" && s.body.in_wall == 0 {
+                    crate::script::events::clear_damager();
+                    return false;
+                }
+                let (key, fire) = crate::game::commands::damage_cause(snake).unwrap_or(("death.attack.generic", false));
+                let src = crate::game::survival::Source { key, armour: crate::game::survival::cause_armour(snake), resistance: crate::game::survival::cause_resisted(snake), fire, attacker: by_name };
+                // 傷を受けない間に当てても・耐性 V で 0 になっても true（BDS 1.26.70.3。モブと同じ）
+                let open = !s.dead && matches!(s.game_mode, 0 | 2) && amount > 0.0;
+                let quiet = open && (s.body.age < s.body.immune_until || src.resistance && s.body.effects.level(crate::game::effects::RESISTANCE) >= 5);
+                let dealt = crate::script::events::with_cause(cause_name(&cause), || crate::game::survival::hurt_raw(s, w.shared, amount as f32, raw, src));
+                if let Some(f) = from.filter(|_| dealt > 0.0 && !s.dead) {
+                    let (vx, vz) = (s.position[0] - f[0], s.position[2] - f[2]);
+                    let l = (vx * vx + vz * vz).sqrt();
+                    let dir = if l > 1e-3 { [vx / l, vz / l] } else { [0.0, 0.0] };
+                    let v = crate::game::combat::knockback(dir, 0, false, crate::game::combat::kb_resist(s, w.shared));
+                    w.out.push(conn, crate::proto::packets::set_actor_motion(r, v, 0));
+                }
+                dealt > 0.0 || quiet
             })
             .unwrap_or(false)
         })?,
@@ -622,15 +684,19 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                 let r = rid as u64;
                 let v = [x as f32, y as f32, z as f32];
                 if let Some(m) = w.ents.mobs.list.get_mut(&r) {
+                    // 地面にいたかは変えない（最初の tick は地面の摩擦が効く。BDS 1.26.70.3: 横 0.5 で 0.5→0.27→0.23）
                     m.vel = if add { [m.vel[0] + v[0], m.vel[1] + v[1], m.vel[2] + v[2]] } else { v };
-                    if v[1] > 0.0 {
-                        m.on_ground = false;
-                    }
                     return;
                 }
                 if let Some(i) = w.ents.items.get_mut(&r) {
                     i.vel = if add { [i.vel[0] + v[0], i.vel[1] + v[1], i.vel[2] + v[2]] } else { v };
                     i.on_ground = false;
+                    return;
+                }
+                // 火のついた TNT（BDS 1.26.70.3 12/22: applyImpulse で落ちている物と同じだけ動く）
+                if let Some(t) = w.ents.mobs.tnt.get_mut(&r) {
+                    t.vel = if add { [t.vel[0] + v[0], t.vel[1] + v[1], t.vel[2] + v[2]] } else { v };
+                    t.on_ground = false;
                     return;
                 }
                 if let Some(p) = w.ents.mobs.proj(r) {
@@ -644,10 +710,30 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
             });
         })?,
     )?;
+    // applyKnockback（横の力 x・z と縦の力）。生き物でなければ false
+    o.set(
+        "knock",
+        Function::new(ctx.clone(), |rid: f64, x: f64, z: f64, up: f64| -> bool {
+            with_w(|w| {
+                let r = rid as u64;
+                if let Some(m) = w.ents.mobs.list.get_mut(&r) {
+                    m.script_knock(x as f32, z as f32, up as f32);
+                    return true;
+                }
+                let Some((c, s)) = sess_by_rid(w, r) else { return false };
+                // 人も横は 0.4 倍（BDS 1.26.70.3 の模擬プレイヤー 12/22: (1, 0.4) で 横 0.4・縦 0.4）
+                let k = 0.4 * (1.0 - crate::game::combat::kb_resist(s, w.shared)).max(0.0);
+                let p = crate::proto::packets::set_actor_motion(r, [x as f32 * k, up as f32, z as f32 * k], 0);
+                w.out.push(c, p);
+                true
+            })
+            .unwrap_or(false)
+        })?,
+    )?;
     // 倒す（kill）・消す（remove）。op 0 = kill、1 = remove
     o.set(
         "ekill",
-        Function::new(ctx.clone(), |rid: f64, op: f64| -> bool {
+        Function::new(ctx.clone(), |c: Ctx<'js>, rid: f64, op: f64| -> bool {
             with_w(|w| {
                 let r = rid as u64;
                 if w.ents.mobs.list.contains_key(&r) {
@@ -656,7 +742,7 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                         w.ents.mobs.remove(sh, r, w.out);
                         return true;
                     }
-                    return crate::game::mobs::kill(w.ents, r);
+                    return crate::script::events::nested(&c, || crate::game::mobs::kill(w.ents, r));
                 }
                 if w.ents.items.contains_key(&r) {
                     w.ents.items.remove(&r);
@@ -732,7 +818,7 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                 match what.as_str() {
                     "families" => {
                         let f: Vec<String> = match w.ents.mobs.list.get(&r) {
-                            Some(m) => m.def().families.clone(),
+                            Some(m) => m.families(),
                             None if sess_by_rid(w, r).is_some() => vec!["player".into(), "mob".into()],
                             None => vec![],
                         };
@@ -751,8 +837,11 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                     // 当たりの箱 [幅, 高さ]（モブは collision_box × 大きさ。人 0.6×1.8・落ちている物と飛び道具 0.25）
                     "size" => {
                         let (wd, ht) = match w.ents.mobs.list.get(&r) {
-                            Some(m) => (m.def().width * m.scale(), m.def().height * m.scale()),
+                            // シュルカーはくっついたマスの箱（BDS 1.26.70.3: 1 × 0.98）
+                            Some(m) if m.def().id == crate::game::mobs::shulker::ID => (1.0, 0.98),
+                            Some(m) => m.size(),
                             None if sess_by_rid(w, r).is_some() => (0.6, 1.8),
+                            None if w.ents.mobs.tnt.contains_key(&r) => (0.98, 0.98),
                             None => (0.25, 0.25),
                         };
                         format!("[{wd},{ht}]")
@@ -805,7 +894,8 @@ fn set_field(w: &mut W, r: u64, field: &str, num: f64, text: String) -> bool {
                     if num <= 0.0 {
                         m.health = 0.0;
                     } else {
-                        m.health = (num as f32).min(m.def().health.max(1.0));
+                        // 上限はその個体の最大（体力増強・馬の仲間。前は種類の体力で切っていて、体力増強の牛に 150 を入れても 10 だった）
+                        m.health = (num as f32).min(m.max_hp().max(1.0));
                     }
                     return true;
                 }
@@ -823,6 +913,11 @@ fn set_field(w: &mut W, r: u64, field: &str, num: f64, text: String) -> bool {
                 if let Some(m) = w.ents.mobs.list.get_mut(&r) {
                     m.fire_ticks = t;
                     m.meta_dirty = true;
+                    return true;
+                }
+                // 矢: 火の矢になる（12/22 BDS: setOnFire した矢は焚き火・TNT に火をつける）
+                if let Some(a) = w.ents.mobs.arrows.get_mut(&r) {
+                    a.ex.flame = t > 0;
                     return true;
                 }
                 let Some((c, _)) = sess_by_rid(w, r) else { return false };
@@ -923,37 +1018,40 @@ fn cause_snake(c: &str) -> &'static str {
         "freezing" => "freezing",
         "selfDestruct" => "self_destruct",
         "none" => "none",
+        // 防具で減る・減らない、火の効かないモブにマグマが効かない、を分けるため本当の名前で渡す（前はここから下が全部 override だった。
+        // BDS 1.26.70.3 で 36 種 × 90 種のモブを比べた 12/22）
+        "anvil" => "anvil",
+        "campfire" => "campfire",
+        "charging" => "charging",
+        "fallingBlock" => "falling_block",
+        "fireworks" => "fireworks",
+        "flyIntoWall" => "fly_into_wall",
+        "maceSmash" => "mace_smash",
+        "magma" => "magma",
+        "piston" => "piston",
+        "ramAttack" => "ram_attack",
+        "sonicBoom" => "sonic_boom",
+        "soulCampfire" => "soul_campfire",
+        "stalactite" => "stalactite",
+        "stalagmite" => "stalagmite",
+        "temperature" => "temperature",
         _ => "override",
     }
 }
 
-fn death_key(c: &str) -> &'static str {
-    match c {
-        "entityAttack" => "death.attack.mob",
-        "projectile" => "death.attack.arrow",
-        "fire" => "death.attack.inFire",
-        "fireTick" => "death.attack.onFire",
-        "lava" => "death.attack.lava",
-        "fall" => "death.attack.fall",
-        "magic" => "death.attack.magic",
-        "wither" => "death.attack.wither",
-        "void" => "death.attack.outOfWorld",
-        "drowning" => "death.attack.drown",
-        "thorns" => "death.attack.thorns",
-        "lightning" => "death.attack.lightningBolt",
-        "entityExplosion" | "blockExplosion" => "death.attack.explosion",
-        "contact" => "death.attack.cactus",
-        "suffocation" => "death.attack.inWall",
-        "starve" => "death.attack.starve",
-        "freezing" => "death.attack.freeze",
-        _ => "death.attack.generic",
-    }
+fn script_cause(c: &str) -> &'static str {
+    crate::script::events::CAUSES.iter().find(|x| x.0 == c).map(|x| x.1).unwrap_or("none")
+}
+
+/// EntityDamageCause の名前（決まった文字列にする。知らない名前は none）
+fn cause_name(c: &str) -> &'static str {
+    crate::script::events::CAUSES.iter().find(|x| x.0 == c).map(|x| x.0).unwrap_or("none")
 }
 
 /// 視線の先のブロック（0.05 ずつ進めて、入ったブロックを順に見る）
 fn view_hit(w: &W, rid: u64, max: f64, flags: u32) -> Option<String> {
     let (dim, eye, rot) = if let Some(m) = w.ents.mobs.list.get(&rid) {
-        (m.dim, [m.pos[0] as f64, (m.pos[1] + m.def().height * 0.85) as f64, m.pos[2] as f64], [m.pitch, m.yaw])
+        (m.dim, [m.pos[0] as f64, (m.pos[1] + m.size().1 * 0.85) as f64, m.pos[2] as f64], [m.pitch, m.yaw])
     } else {
         let (_, s) = sess_by_rid(w, rid)?;
         (s.dim, [s.position[0] as f64, s.position[1] as f64, s.position[2] as f64], [s.pitch, s.yaw])

@@ -20,12 +20,12 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                     "addobj" => {
                         let mut o = commands::Out::default();
                         let disp = b.replace('\\', "\\\\").replace('"', "\\\"");
-                        commands::run_line(w, &server_ctx(0), &format!("scoreboard objectives add {a} dummy \"{disp}\""), &mut o);
+                        commands::run_line(w, &server_ctx(0), &format!("scoreboard objectives add {} dummy \"{disp}\"", quoted(&a)), &mut o);
                         (o.success > 0).into_js(&c)
                     }
                     "removeobj" => {
                         let mut o = commands::Out::default();
-                        commands::run_line(w, &server_ctx(0), &format!("scoreboard objectives remove {a}"), &mut o);
+                        commands::run_line(w, &server_ctx(0), &format!("scoreboard objectives remove {}", quoted(&a)), &mut o);
                         (o.success > 0).into_js(&c)
                     }
                     // どこかの objective に点のある参加者か（BDS の「identity」がある）
@@ -92,4 +92,13 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     )?;
 
     Ok(())
+}
+
+/// 空白などの入った名前だけ引用符で囲む（addObjective("a b")。前は作れずに何も起きなかった）
+fn quoted(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "_-.#:".contains(c)) {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
 }

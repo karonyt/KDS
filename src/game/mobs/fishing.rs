@@ -358,7 +358,7 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
         match h.state {
             State::HookedMob(r) => {
                 match list.get(&r).filter(|mb| mb.dead.is_none()) {
-                    Some(mb) => h.pos = [mb.pos[0], mb.pos[1] + mb.def().height * 0.8, mb.pos[2]],
+                    Some(mb) => h.pos = [mb.pos[0], mb.pos[1] + mb.size().1 * 0.8, mb.pos[2]],
                     None => {
                         h.state = State::Flying;
                         h.vel = [0.0; 3];
@@ -408,8 +408,8 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                         }
                     }
                     if let Some((&r, _)) = list.iter().find(|(_, mb)| {
-                        let d = mb.def();
-                        mb.dead.is_none() && mb.dim == h.dim && mb.hang.is_none() && (p[0] - mb.pos[0]).abs() < d.width / 2.0 + HOOK_MARGIN && (p[2] - mb.pos[2]).abs() < d.width / 2.0 + HOOK_MARGIN && p[1] > mb.pos[1] - HOOK_MARGIN && p[1] < mb.pos[1] + d.height + HOOK_MARGIN
+                        let (bw, bh) = mb.size();
+                        mb.dead.is_none() && mb.dim == h.dim && mb.hang.is_none() && (p[0] - mb.pos[0]).abs() < bw / 2.0 + HOOK_MARGIN && (p[2] - mb.pos[2]).abs() < bw / 2.0 + HOOK_MARGIN && p[1] > mb.pos[1] - HOOK_MARGIN && p[1] < mb.pos[1] + bh + HOOK_MARGIN
                     }) {
                         stop = Some((p, State::HookedMob(r)));
                         break 'walk;

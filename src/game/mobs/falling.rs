@@ -143,7 +143,8 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                     if mb.dim != f.dim || mb.dead.is_some() {
                         continue;
                     }
-                    let (w, ht) = (mb.def().width * 0.5, mb.def().height * mb.scale());
+                    let (w, ht) = mb.size();
+                    let w = w * 0.5;
                     if mb.pos[0] + w > lo[0] && mb.pos[0] - w < hi[0] && mb.pos[2] + w > lo[2] && mb.pos[2] - w < hi[2] && mb.pos[1] + ht > lo[1] && mb.pos[1] < hi[1] {
                         mb.hurt(dmg, &Hit { player: None, fire: false, from: None, kb: 0.0, cause: h.cause }, out);
                     }

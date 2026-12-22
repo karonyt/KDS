@@ -16,7 +16,7 @@ fn is_lava(c: &mut Ctx, p: [i32; 3]) -> bool {
 /// 足か体の真ん中が水の中
 fn in_water(m: &Mob, c: &mut Ctx) -> bool {
     let f = feet(m);
-    c.t.is_water(c.sh, f) || c.t.is_water(c.sh, [f[0], (m.pos[1] + m.def().height * 0.5).floor() as i32, f[2]])
+    c.t.is_water(c.sh, f) || c.t.is_water(c.sh, [f[0], (m.pos[1] + m.size().1 * 0.5).floor() as i32, f[2]])
 }
 
 /// 水の中の行き先（avoid_surface なら上が水のところだけ）

@@ -342,7 +342,7 @@ struct Sub {
 fn custom(data: &JavaData, m: &Mob, rp: bool) -> Option<Sub> {
     let d = m.def();
     let k = m.scale();
-    let (w, h) = (d.width * k, d.height * k);
+    let (w, h) = m.size();
     let row = lookup(&d.id);
     let java: &'static str = match row {
         Some(r) => r.java.as_str(),
@@ -817,8 +817,7 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                         super::ent_skin::apply(&mut md, jname(data, sub.ty), &m.def().id, m.variant);
                     }
                 }
-                let d = m.def();
-                (sub.scale, (d.height * m.scale()).max(0.2))
+                (sub.scale, (m.size().1).max(0.2))
             }
             Src::Orb(v) => {
                 meta::orb(&mut md, *v);

@@ -503,7 +503,10 @@ fn use_on<'s>(
         return;
     }
     // 銅: 斧で錆を削る・蝋を取る、ハニカムで蝋を塗る（ドアより先。src/game/ticking/copper.rs）
-    if let Some(h) = held.as_ref() {
+    // 銅のドア・トラップドアは、立って使うと開くほうが先。しゃがんで使うと塗る・削るだけで、何も起きないときも開かない（BDS 1.26.70.3 で測った 12/22）
+    let copper_door = matches!(c.name(clicked), n if n.contains("copper_") && n.ends_with("door"));
+    let sneaking = sessions[&id].body.sneaking;
+    if let Some(h) = held.as_ref().filter(|_| !copper_door || sneaking) {
         if crate::game::ticking::copper::use_on(sessions, shared, id, pos, h, slot, out, ents, rng) {
             revert(c, out, id, &[other]);
             return;
@@ -523,7 +526,10 @@ fn use_on<'s>(
     }
     let Some(me) = sessions.get(&id) else { return };
     // 触る（スニーク中は手が空のときと、しゃがんでいても触る道具のとき。touch_first）
-    if !me.body.sneaking || held.as_ref().is_none_or(|h| touch_first(shared.tables.name(h.id))) {
+    if !me.body.sneaking || held.as_ref().is_none_or(|h| {
+        let n = shared.tables.name(h.id);
+        touch_first(n) && !(copper_door && (n.ends_with("_axe") || n == "minecraft:honeycomb"))
+    }) {
         // ベッド・リスポーンアンカー（眠る・出現地点・爆発。src/game/sleep.rs）
         let done = match c.name(clicked) {
             "bed" | "straw_bed" => crate::game::sleep::use_bed(c, sessions, id, pos, clicked, ents, out),
@@ -1305,14 +1311,28 @@ pub fn close_all_open(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
 
 /// エンチャントテーブルのまわりの本棚の数（dragonfly の searchBookshelves。間は空気、最大 15）
 fn bookshelves(c: &Ctx, pos: [i32; 3]) -> i32 {
+    // 本棚の力を通す物（BDS 1.26.70.3 で 100 種ほど置いて測った。草・花・松明・レール・柵・コケのカーペットなどは塞ぐ）
+    let open = |p: [i32; 3]| {
+        let r = c.get(p);
+        let n = c.name(r);
+        c.is_air(r)
+            || matches!(n, "water" | "flowing_water" | "snow_layer" | "daylight_detector" | "daylight_detector_inverted")
+            || n.starts_with("light_block")
+            || n.ends_with("_slab")
+            || n.ends_with("_pressure_plate")
+            || n.ends_with("trapdoor")
+            || (n.ends_with("_carpet") && !matches!(n, "moss_carpet" | "pale_moss_carpet"))
+    };
     let is = |d: [i32; 3], name: &str| c.name(c.get([pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]])) == name;
     let mut n = 0;
     for x in -1..=1 {
         for z in -1..=1 {
+            // 台のとなりの列は、台の高さとその上の両方が空いていること（BDS 1.26.70.3: 下だけガラス・上だけガラス、
+            // どちらでも上下 2 段の本棚がどれも効かない。前は塞いだ段の分だけ減った）
+            if (x == 0 && z == 0) || (0..=1).any(|y| !open([pos[0] + x, pos[1] + y, pos[2] + z])) {
+                continue;
+            }
             for y in 0..=1 {
-                if (x == 0 && z == 0) || !c.is_air(c.get([pos[0] + x, pos[1] + y, pos[2] + z])) {
-                    continue;
-                }
                 n += is([x * 2, y, z * 2], "bookshelf") as i32;
                 if x != 0 && z != 0 {
                     n += is([x * 2, y, z], "bookshelf") as i32;
@@ -1362,6 +1382,11 @@ fn anvil_used(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out:
     }
 }
 
+/// 火のついた見た目のかまど・溶鉱炉・燻製器か
+fn lit_smelter(c: &Ctx, p: [i32; 3]) -> bool {
+    matches!(c.name(c.get(p)).trim_start_matches("minecraft:"), "lit_furnace" | "lit_blast_furnace" | "lit_smoker")
+}
+
 fn unload_if_idle(c: &Ctx, bw: &mut BlockWorld, key: [i32; 3]) {
     let t = &c.shared.tables;
     let idle = {
@@ -1371,7 +1396,9 @@ fn unload_if_idle(c: &Ctx, bw: &mut BlockWorld, key: [i32; 3]) {
             (_, Some(b)) => entity::brewer_active(b, &l.items, t),
             _ => false,
         };
-        l.viewers.is_empty() && !active
+        // 火のついた見た目のままでは手放さない（次の tick で消えた見た目へ戻す）
+        let lit = l.smelter.is_some() && lit_smelter(c, key);
+        l.viewers.is_empty() && !active && !lit
     };
     if idle {
         flush_one(c, bw, key);
@@ -1424,8 +1451,18 @@ fn container_changed(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId
     let Some(&key) = bw.part_of.get(&r.pos) else { return };
     let Some(l) = bw.loaded.get_mut(&key) else { return };
     let mut changed = vec![];
+    let mut xp = 0;
     for (i, s) in opened.iter().enumerate().take(l.items.len()) {
         if !same(&l.items[i], s) {
+            // かまど・溶鉱炉・燻製器の出来上がりを取った: 取った数の経験値と、ホッパーが抜いた分のたまった経験値
+            if i == 2 {
+                if let (Some(sm), Some(old)) = (l.smelter.as_mut(), l.items[2].as_ref()) {
+                    let left = s.as_ref().filter(|x| x.id == old.id).map(|x| x.count as i32).unwrap_or(0);
+                    if left < old.count as i32 {
+                        xp = std::mem::take(&mut sm.xp) + (old.count as i32 - left) * entity::smelt_xp(c.shared.tables.name(old.id));
+                    }
+                }
+            }
             l.items[i] = s.clone().filter(|x| !x.is_empty());
             changed.push(i);
         }
@@ -1437,6 +1474,12 @@ fn container_changed(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId
     let viewers = l.viewers.clone();
     let items: Vec<(usize, Option<Stack>)> = changed.iter().map(|&i| (i, l.items[i].clone())).collect();
     send_slots(c, sessions, &viewers, Some(id), &items, out);
+    let n = entity::xp_points(xp, &mut Rng::new());
+    if n > 0 {
+        if let Some(me) = sessions.get_mut(&id) {
+            me.add_experience(n);
+        }
+    }
     // シュルカーボックスなどに持ち物を入れたら、すぐ書く（止まっても消えないように）
     flush_one(c, bw, key);
 }
@@ -1579,6 +1622,8 @@ fn self_drop(c: &Ctx, rid: u32, detached: bool) -> Option<Stack> {
         || (detached && speleothem::is(n))
         // 氷の結晶: 支えを失うと自分を落とす（BDS 1.26.70.3 で見た。id 855）
         || (detached && n == "ice_crystal")
+        // 石臼: 素手では落ちないが、支えを失うと落ちる（BDS 1.26.70.3。12/22）
+        || (detached && n == "grindstone")
     {
         n.to_string()
     } else if n == "wall_sign" {
@@ -1845,6 +1890,15 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
         x if entity::container_size(x) > 0 || x == "DataDriven" => {
             // 独自ブロックの入れ物（DataDriven）は場所の数が BE に無いので、Slot の番号のまま全部
             let size = if x == "DataDriven" { 256 } else { entity::container_size(x) };
+            // かまど・溶鉱炉・燻製器を壊すと、中のできた物の経験値と、ホッパーが抜いた分のたまった経験値が出る
+            // （BDS 1.26.70.3: /setblock destroy で 金 3 個 → 1 つ・残骸 3 個 → 2 つ・金を 10 個抜いたかまど → 2 つのオーブ）
+            if entity::is_smelter(x) {
+                let done = entity::items_from_nbt(&be, size, &s.tables).into_iter().nth(2).flatten().map(|i| i.count as i32 * entity::smelt_xp(s.tables.name(i.id))).unwrap_or(0);
+                let n = entity::xp_points(be.int("StoredXPInt").unwrap_or(0) as i32 + done, rng);
+                if n > 0 {
+                    ents.orbs.spawn(s, sessions, out, [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], n, rng);
+                }
+            }
             for it in entity::items_from_nbt(&be, size, &s.tables).into_iter().flatten() {
                 let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
                 let pos = [p[0] as f32 + 0.25 + rng.f32() * 0.5, p[1] as f32 + 0.25 + rng.f32() * 0.5, p[2] as f32 + 0.25 + rng.f32() * 0.5];
@@ -1871,11 +1925,30 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
 
 /// 道具なしで壊れたときの落とし物（液体に流された・支えが無くなったなど。src/game/ticking から）。
 pub fn natural_drops(shared: &Shared, rid: u32, rng: &mut Rng) -> Vec<Stack> {
-    let (mut drops, _) = shared.tables.drops_for(rid, None, rng);
+    match Ctx::new(shared) {
+        Some(c) => natural_drops_c(&c, rid, rng),
+        None => shared.tables.drops_for(rid, None, rng).0,
+    }
+}
+
+fn natural_drops_c(c: &Ctx, rid: u32, rng: &mut Rng) -> Vec<Stack> {
+    // gamerule dotiledrops が false なら落とさない（12/22 BDS: 支えの消えた松明・サボテンなど。前の KDS は /setblock と爆発でしか見ていなかった）
+    if !c.shared.body.gamerules.bool("dotiledrops") {
+        return vec![];
+    }
+    let n = c.name(rid);
+    // BDS 1.26.70.3（12/22 par-loot）: ドア・ヒマワリなどの上の半分は、下が無くなって消えるとき何も落とさない（草・シダの種だけは出る）。
+    // コーラスの花も、支えを失う・押される・流されるでは落ちない（手・爆発・destroy では落ちる）
+    if matches!(n, "portal" | "chorus_flower" | "bed" | "straw_bed") || (c.i(rid, "upper_block_bit") == Some(1) && !matches!(n, "tall_grass" | "large_fern" | "pale_moss_carpet")) {
+        return vec![];
+    }
+    // クモの巣は水に流されると糸（素手で壊すと何も。BDS 1.26.70.3）
+    if n == "web" {
+        return c.shared.tables.drops_with_right_tool(rid, rng);
+    }
+    let (mut drops, _) = c.shared.tables.drops_for(rid, None, rng);
     if drops.is_empty() {
-        if let Some(c) = Ctx::new(shared) {
-            drops.extend(self_drop(&c, rid, true));
-        }
+        drops.extend(self_drop(c, rid, true));
     }
     drops
 }
@@ -1925,6 +1998,16 @@ pub fn speleothem_fall(sessions: &mut HashMap<ConnId, Session>, shared: &Shared,
     speleothem::fall(&c, &mut bw, sessions, q, out, ents, rng, 0);
 }
 
+/// 爆発で壊れたベッドの、落とさないほうの半分か（両方とも壊れたら足のほうだけが 1 つ落とす。BDS 1.26.70.3: 合わせて 1 つ）。
+/// 頭だけが壊れたなら頭が落とし、残った足は何も落とさずに消える（place::lost_half）
+pub fn bed_second_half(shared: &Shared, p: [i32; 3], rid: u32, broken: &[[i32; 3]]) -> bool {
+    if !matches!(shared.blocks.by_hash(rid).map(|b| b.name.as_str()), Some("minecraft:bed" | "minecraft:straw_bed")) {
+        return false;
+    }
+    let Some(c) = Ctx::new(shared) else { return false };
+    c.i(rid, "head_piece_bit") == Some(1) && place::bed_partner(&c, p, rid).is_some_and(|q| broken.contains(&q))
+}
+
 /// 投げたトライデントが鍾乳石・つららに当たった（mobs/arrows.rs から）: 壊してアイテムを落とす。
 /// 上を失った下がっている列は落ちる（update_around → speleothem::fall）。壊したら true。
 /// Java 26.4 の SpeleothemBlock.onProjectileHit（level.destroyBlock(pos, true)）から。BDS では未確認
@@ -1942,6 +2025,9 @@ pub fn speleothem_hit(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
     let (mut drops, _) = shared.tables.drops_for(r, None, rng);
     if drops.is_empty() {
         drops.extend(self_drop(&c, r, true));
+    }
+    if !shared.body.gamerules.bool("dotiledrops") {
+        drops.clear();
     }
     for d in drops {
         let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
@@ -1986,10 +2072,11 @@ fn support_drop_spawn(c: &Ctx, q: [i32; 3], rng: &mut Rng) -> ([f32; 3], [f32; 3
 }
 
 /// その位置の支えと形を確かめる（ブロックの更新＝src/game/ticking の隣の知らせから。update_around の 1 か所分）。
-pub fn support_check(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, q: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+/// changed = 変わった隣（上からの知らせだけで崩れる物がある。place::lost_half）
+pub fn support_check(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, q: [i32; 3], changed: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
     let Some(c) = Ctx::new(shared) else { return };
     let mut bw = shared.bw().lock().unwrap();
-    check_one(&c, &mut bw, sessions, q, out, ents, rng, 0);
+    check_one(&c, &mut bw, sessions, q, changed, out, ents, rng, 0);
 }
 
 /// 変わった位置のまわり 6 方向を見て、支えが無くなったものは壊し（ドロップあり）、隣で決まる形は直す。
@@ -2000,19 +2087,19 @@ fn update_around(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Se
         return;
     }
     for f in 0..6u8 {
-        check_one(c, bw, sessions, side(p, f), out, ents, rng, depth);
+        check_one(c, bw, sessions, side(p, f), p, out, ents, rng, depth);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_one(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, q: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, depth: u32) {
+fn check_one(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, q: [i32; 3], changed: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, depth: u32) {
     let s = c.shared;
     {
         let r = c.get(q);
         if c.is_air(r) {
             return;
         }
-        if !place::can_stay(c, q, r) {
+        if (!place::can_stay(c, q, r) && !place::stays_once_placed(c.name(r))) || place::lost_half(c, q, r, changed) {
             // 下がっている鍾乳石・つららは壊れずに落ちる（speleothem.rs）
             if speleothem::fall(c, bw, sessions, q, out, ents, rng, depth) {
                 return;
@@ -2024,16 +2111,7 @@ fn check_one(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessio
             if c.name(r) != "portal" {
                 out.broadcast(sessions, &pk::level_event(2001, [q[0] as f32 + 0.5, q[1] as f32 + 0.5, q[2] as f32 + 0.5], r as i32), None);
             }
-            let (mut drops, _) = s.tables.drops_for(r, None, rng);
-            // アメジストの塊: 支えを失うとかけら 2 つ（BDS 1.26.70.3 で見た）
-            if c.name(r) == "amethyst_cluster" {
-                if let Some(d) = drops.first_mut() {
-                    d.count = 2;
-                }
-            }
-            if drops.is_empty() && c.name(r) != "portal" {
-                drops.extend(self_drop(c, r, true));
-            }
+            let mut drops = natural_drops_c(c, r, rng);
             after_remove(c, bw, sessions, q, r, &mut drops, out, ents, rng);
             for d in drops {
                 let (pos, v) = support_drop_spawn(c, q, rng);
@@ -2086,24 +2164,42 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, now: u64, 
             }
         }
     }
+    // 読んだチャンクのかまど・醸造台: 燃えている途中のものを続ける（再起動や入れ替えのあと、開くまで止まっていた）。
+    // 火が消えているのに火のついた見た目で残っているものも、ここで拾って戻す（12/22）
+    for (cx, cz) in crate::world::watch::smelt_take_loaded(super::dim::current(), 4) {
+        for be in c.w.block_entities_in(cx, cz, &shared.blocks, shared.fallback_block) {
+            if !matches!(be.str("id"), Some("Furnace" | "BlastFurnace" | "Smoker" | "BrewingStand")) {
+                continue;
+            }
+            let (Some(x), Some(y), Some(z)) = (be.int("x"), be.int("y"), be.int("z")) else { continue };
+            let p = [x as i32, y as i32, z as i32];
+            let rid = c.get(p);
+            if let Some(id) = entity::be_id(c.name(rid)).filter(|id| entity::is_smelter(id) || *id == "BrewingStand") {
+                let key = load(&c, bw, p, rid, id);
+                unload_if_idle(&c, bw, key);
+            }
+        }
+    }
     // かまど
     let keys: Vec<[i32; 3]> = bw.loaded.iter().filter(|(_, l)| l.smelter.is_some()).map(|(k, _)| *k).collect();
     if !keys.is_empty() {
         bw.smelt();
     }
     for key in keys {
+        let mut shown = lit_smelter(&c, key);
         for _ in 0..steps {
             let table = bw.smelt.as_ref().unwrap();
             let l = bw.loaded.get_mut(&key).unwrap();
             let sm = l.smelter.as_mut().unwrap();
-            if !entity::smelter_active(sm, &l.items, l.id, table, &shared.tables) {
+            // 燃料が尽きた次の tick は、動かす物が無くても 1 回見て火を消す。前はここで止めていたので、燃料を使い切ったかまどが
+            // 火のついた見た目のまま残った（12/22 運営の報告。最初の実装 12/6 から）
+            if !shown && !entity::smelter_active(sm, &l.items, l.id, table, &shared.tables) {
                 break;
             }
             let before = sm.clone();
-            let was_lit = before.burn_time > 0;
             let (lit, changed) = entity::tick_smelter(sm, &mut l.items, l.id, table, &shared.tables);
             let after = sm.clone();
-            l.dirty = true;
+            l.dirty |= !changed.is_empty() || before.burn_time != after.burn_time || before.cook_time != after.cook_time || before.burn_duration != after.burn_duration;
             let viewers = l.viewers.clone();
             for &(v, w) in &viewers {
                 if before.cook_time != after.cook_time {
@@ -2122,7 +2218,9 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, now: u64, 
                 // 中身が変わったらすぐ書く（下のホッパー・コンパレーターがすぐ気づく。BDS の自動かまど）
                 flush_one(&c, bw, key);
             }
-            if lit != was_lit {
+            // いま出ている見た目と比べる（前後の燃え具合だけで比べると、ずれたときに戻らない）
+            if lit != shown {
+                shown = lit;
                 // 火のついた見た目へ（lit_furnace ⇔ furnace）
                 let p = key;
                 let r = c.get(p);

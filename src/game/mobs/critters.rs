@@ -221,6 +221,12 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>) -> bool {
         }
         Special::Panda => {
             stop_panda(m);
+            // 攻撃的でなくても 1 回だけ殴り返す（BDS 1.26.70.3: 2 を 1 回。仲間は呼ばない）
+            if m.variant != 6 && by.is_some() && !m.is_baby() {
+                m.ai.target = by;
+                m.ai.angry_until = m.age + 200;
+                return true;
+            }
             if m.variant == 6 && by.is_some() && !m.is_baby() {
                 m.ai.target = by;
                 m.ai.angry_until = m.age + 500;
@@ -518,7 +524,7 @@ fn fox_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessio
             .list
             .values()
             .filter(|t| t.rid != rid && t.dim == dim && t.dead.is_none() && ai::dist2(t.pos, pos) < 144.0 && (t.pos[1] - pos[1]).abs() < 5.0)
-            .filter(|t| t.def().families.iter().any(|f| matches!(f.as_str(), "rabbit" | "chicken" | "cod" | "salmon" | "tropicalfish")))
+            .filter(|t| t.def().families.iter().any(|f| matches!(f.as_str(), "rabbit" | "chicken" | "cod" | "salmon" | "tropicalfish")) || t.is_baby() && t.def().id == "minecraft:turtle")
             .min_by(|a, b| ai::dist2(a.pos, pos).total_cmp(&ai::dist2(b.pos, pos)))
             .map(|t| t.rid);
     }
@@ -761,7 +767,17 @@ fn bear_tick(m: &mut Mobs, rid: u64, sessions: &HashMap<ConnId, Session>) {
         }
         return;
     }
-    if mb.ai.target.is_some() || mb.ai.x.prey.is_some() {
+    if mb.ai.target.is_some() {
+        return;
+    }
+    // 追っている間は相手の今の位置を見る（前は狙い始めた時の位置へ行くだけで、相手が動くと噛めなかった）
+    if let Some(p) = mb.ai.x.prey {
+        let at = m.list.get(&p).filter(|t| t.dead.is_none() && t.dim == dim && ai::dist2(t.pos, pos) < 1024.0).map(|t| t.pos);
+        let mb = m.list.get_mut(&rid).unwrap();
+        mb.ai.x.spot = at;
+        if at.is_none() {
+            mb.ai.x.prey = None;
+        }
         return;
     }
     let fox = m.list.values().filter(|t| t.dim == dim && t.dead.is_none() && t.def().special == Special::Fox && ai::dist2(t.pos, pos) < 256.0).map(|t| (t.rid, t.pos)).next();
@@ -1001,6 +1017,12 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
             if let (Some(prey), Some(s)) = (m.ai.x.prey, m.ai.x.spot) {
                 let h = ((s[0] - m.pos[0]).powi(2) + (s[2] - m.pos[2]).powi(2)).sqrt();
                 m.ai.look_at = Some([s[0], s[1] + 0.3, s[2]]);
+                // 触れる近さなら跳ばずに噛む（BDS 1.26.70.3: となりのニワトリを 20 tick ごとに 2 ずつ）
+                if m.ai.attack_cd == 0 && h <= m.def().width / 2.0 + 0.8 + 0.3 && (s[1] - m.pos[1]).abs() < 1.5 {
+                    m.ai.attack_cd = 20;
+                    c.actions.push(Action::New { mob: m.rid, act: super::newmob::Act::MobHit(prey, m.def().attack) });
+                    return true;
+                }
                 if m.ai.x.st == FOX_POUNCE {
                     if m.on_ground && m.age > m.ai.x.until {
                         m.ai.x.st = 0;
@@ -1049,8 +1071,8 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
                 ai::look_near(m, c);
                 return true;
             }
-            // 攻撃的: 殴った人へ 6
-            if m.variant == 6 {
+            // 攻撃的: 殴った人へ続けて。ほかは 1 回で気が済む。傷は 2（panda.json の attack。BDS 1.26.70.3 で 2）
+            if m.variant == 6 || m.ai.target.is_some() {
                 if let Some(p) = m.ai.target.and_then(|id| c.players.iter().find(|p| p.id == id && p.targetable)).cloned() {
                     if m.ai.angry_until <= age {
                         m.ai.target = None;
@@ -1062,7 +1084,11 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
                         m.ai.goal = None;
                         if m.ai.attack_cd == 0 {
                             m.ai.attack_cd = 20;
-                            c.actions.push(Action::Melee { mob: m.rid, target: p.id, dmg: 6.0 });
+                            c.actions.push(Action::Melee { mob: m.rid, target: p.id, dmg: if m.variant == 6 { 6.0 } else { 2.0 } });
+                            if m.variant != 6 {
+                                m.ai.target = None;
+                                return true;
+                            }
                         }
                     } else {
                         ai::go_to(m, c, p.feet, 1.2);

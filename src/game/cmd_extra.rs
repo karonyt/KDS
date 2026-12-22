@@ -91,8 +91,10 @@ pub fn event(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(ev) = a.next().map(|e| super::cmd_parse::unquote(&e)) else { return syntax(a, o) };
     let mut n = 0;
     let first_ty = ts.first().map(|e| w.type_id(*e).to_string()).unwrap_or_default();
+    let mut done: Vec<String> = vec![];
     for e in ts {
         let Ent::Mob(r) = e else { continue };
+        let (before, ty) = (n, w.type_id(e).to_string());
         if let Some(m) = w.ents.mobs.list.get_mut(&r) {
             if m.def().custom.is_some() {
                 super::mobs::custom::fire(m, &ev, w.rng);
@@ -106,12 +108,17 @@ pub fn event(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 n += 1;
             }
         }
+        if n > before {
+            done.push(ty);
+        }
     }
     if n == 0 {
         // 2 つ目は相手の種類（12/8 BDS で確かめた: ["minecraft:nosuch" "minecraft:player"]）
         return o.err("commands.event.error.failed", vec![ev, first_ty]);
     }
-    o.ok("commands.event.success", vec![ev]);
+    // できた相手の種類を並べる（12/22 BDS）
+    o.ok("commands.event.success", vec![ev, done.join(", ")]);
+    o.success += done.len() as u32 - 1;
 }
 
 /// モブを乗せる（rider が mob の上に）。乗せたら true
@@ -176,10 +183,23 @@ fn pos_of(w: &W, e: Ent) -> Option<([f32; 3], i32)> {
     }
 }
 
+/// minecraft:rideable があるか（行動パックのモブは custom の側で見るので通す）
+fn rideable(w: &W, r: u64) -> bool {
+    w.ents.mobs.list.get(&r).is_some_and(|m| m.def().ride.is_some() || m.def().custom.is_some())
+}
+
+/// rider が ride の family_types に合うか
+fn family_fits(w: &W, rider: u64, ride: u64) -> bool {
+    let l = &w.ents.mobs.list;
+    let (Some(a), Some(b)) = (l.get(&rider), l.get(&ride)) else { return false };
+    b.def().custom.is_some() || b.def().ride.as_ref().is_none_or(|q| q.families.is_empty() || a.def().families.iter().any(|f| q.families.contains(f)))
+}
+
 pub fn ride(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let Some(first) = targets(w, ctx, a, o, false) else { return };
     let mode = a.next().unwrap_or_default().to_ascii_lowercase();
     let mut n = 0;
+    let mut failed = false;
     match mode.as_str() {
         "start_riding" => {
             let Some(ride) = targets(w, ctx, a, o, false) else { return };
@@ -189,10 +209,23 @@ pub fn ride(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 Some(_) => return syntax(a, o),
             };
             let _fill = a.next(); // if_group_fits / until_full（数の上限は見ていない）
-            let [r_ent] = ride[..] else { return o.err("commands.ride.start_riding.error.onlyOneRide", vec![]) };
+            let [r_ent] = ride[..] else { return o.err("commands.ride.startRiding.tooManyRides", vec![]) };
             // 乗り物がモブでなければ（自分に乗る等）BDS は何も返さない（12/8 BDS で確かめた）
             let Ent::Mob(r) = r_ent else { return o.count() };
+            // 乗れる種類でなければ notRideable（12/22 BDS: 防具立て）
+            if !rideable(w, r) {
+                return o.err("commands.ride.startRiding.notRideable", vec![]);
+            }
             for e in first {
+                // 乗れる仲間（rideable の family_types）でなければ failure [名前]（12/22 BDS: ゾンビはブタに乗れない）
+                if let Ent::Mob(x) = e {
+                    if !family_fits(w, x, r) {
+                        let who = w.name(e);
+                        o.err("commands.ride.startRiding.failure", vec![who]);
+                        failed = true;
+                        continue;
+                    }
+                }
                 if tp_ride {
                     if let (Some((p, d)), Some(m)) = (pos_of(w, e), w.ents.mobs.list.get(&r)) {
                         if d == m.dim {
@@ -260,9 +293,27 @@ pub fn ride(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             let ev = a.next().map(|e| super::cmd_parse::unquote(&e));
             let name = a.next().map(|e| super::cmd_parse::unquote(&e));
             if super::mobs::tables().find(&ty).is_none() {
-                return o.err("commands.summon.failed", vec![]);
+                // 知らない種類は構文の誤り（12/22 BDS）
+                a.i = a.toks.iter().position(|t| t.s == ty).unwrap_or(a.i);
+                return syntax(a, o);
             }
             for e in first {
+                if let (Ent::Mob(r), true) = (e, mode == "summon_rider") {
+                    if !rideable(w, r) {
+                        let who = w.name(e);
+                        o.err("commands.ride.summonRider.ridesWithNoRideableComp", vec![who]);
+                        continue;
+                    }
+                }
+                if let (Ent::Mob(x), true, Some(d)) = (e, mode == "summon_ride", super::mobs::tables().find(&ty)) {
+                    let d = &super::mobs::tables().defs[d];
+                    let fits = d.custom.is_some() || d.ride.as_ref().is_some_and(|q| q.families.is_empty() || w.ents.mobs.list.get(&x).is_some_and(|m| m.def().families.iter().any(|f| q.families.contains(f))));
+                    if !fits {
+                        let who = w.name(e);
+                        o.err("commands.ride.summonRide.failed", vec![who]);
+                        continue;
+                    }
+                }
                 let Some((p, d)) = pos_of(w, e) else { continue };
                 let _dim = super::dim::enter(d);
                 // 乗せられなければ summonRider/summonRide.failed [名前]（12/8 BDS で確かめた）
@@ -293,7 +344,7 @@ pub fn ride(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     }
     if n == 0 {
         // 乗り降りが 1 つも無ければ BDS は何も返さない（summon_* は上で失敗を返している）
-        if mode == "summon_rider" || mode == "summon_ride" {
+        if mode == "summon_rider" || mode == "summon_ride" || failed {
             return;
         }
         return o.count();

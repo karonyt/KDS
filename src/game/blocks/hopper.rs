@@ -210,6 +210,13 @@ impl<'a> Acc<'a> {
                     let mut diff = vec![];
                     for (i, s) in cont.items.iter().enumerate().take(l.items.len()) {
                         if l.items[i] != *s {
+                            // かまどの出来上がりを抜いた: 経験値はかまどにたまる
+                            if i == 2 {
+                                if let (Some(sm), Some(old)) = (l.smelter.as_mut(), l.items[2].as_ref()) {
+                                    let n = old.count as i32 - s.as_ref().map(|x| x.count as i32).unwrap_or(0);
+                                    sm.xp = (sm.xp + n.max(0) * entity::smelt_xp(self.c.shared.tables.name(old.id))).min(i16::MAX as i32);
+                                }
+                            }
                             l.items[i] = s.clone();
                             diff.push((i, s.clone()));
                         }

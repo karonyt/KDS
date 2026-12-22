@@ -10,7 +10,7 @@ import json, os, sys, glob
 
 d = sys.argv[1]
 items = {i["name"] for i in json.load(open(os.path.join(d, "dragonfly.json")))["items"]}
-WOODS = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak"]
+WOODS = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak", "poplar"]
 TAGS = {
     "minecraft:logs_that_burn": [f"minecraft:{p}{w}_{k}" for w in WOODS for k in ("log", "wood") for p in ("", "stripped_")],
 }

@@ -44,7 +44,7 @@ pub(crate) fn nbt_json(v: &Nbt) -> serde_json::Value {
     }
 }
 
-/// バニラのブロックのタグ（BDS の getTags に近いもの: 道具・段・おおまかな材質）と、独自ブロックの tag:*・minecraft:tags
+/// バニラのブロックのタグ（BDS の getTags）と、独自ブロックの tag:*・minecraft:tags
 pub(super) fn block_tags(sh: &crate::game::session::Shared, rid: u32, name: &str) -> Vec<String> {
     let mut t: Vec<String> = vec![];
     if let Some(nbt) = sh.block_entries.iter().find(|(n, _)| n == name).map(|(_, c)| c) {
@@ -53,64 +53,10 @@ pub(super) fn block_tags(sh: &crate::game::session::Shared, rid: u32, name: &str
         }
         return t;
     }
-    if let Some(p) = sh.tables.blocks.get(&rid) {
-        for e in &p.effective {
-            t.push(format!("minecraft:is_{e}_item_destructible"));
-        }
-        for (tool, tier) in &p.harvest {
-            let _ = tool;
-            match tier {
-                2 => t.push("minecraft:stone_tier_destructible".into()),
-                3 => t.push("minecraft:iron_tier_destructible".into()),
-                4.. => t.push("minecraft:diamond_tier_destructible".into()),
-                _ => {}
-            }
-        }
-    }
-    let n = name.strip_prefix("minecraft:").unwrap_or(name);
-    let has = |xs: &[&str]| xs.iter().any(|x| n.contains(x));
-    if has(&["_log", "_wood", "planks", "_stem", "hyphae", "bamboo_block"]) {
-        t.push("wood".into());
-        if has(&["_log", "_stem"]) {
-            t.push("log".into());
-        }
-    }
-    if has(&["stone", "cobble", "andesite", "diorite", "granite", "deepslate", "tuff", "brick", "blackstone", "basalt", "netherrack", "end_stone", "obsidian", "ore"]) {
-        t.push("stone".into());
-    }
-    if has(&["iron_block", "gold_block", "copper", "anvil", "iron_bars", "chain", "netherite_block", "lantern", "cauldron", "hopper"]) {
-        t.push("metal".into());
-    }
-    if has(&["sapling", "flower", "tulip", "dandelion", "poppy", "fern", "grass", "bush", "vine", "kelp", "seagrass", "mushroom", "crop", "wheat", "carrots", "potatoes", "beetroot", "melon_stem", "pumpkin_stem", "cactus", "sugar_cane", "bamboo", "leaves"]) && !has(&["grass_block", "grass_path"]) {
-        t.push("plant".into());
-    }
-    if matches!(n, "wheat" | "carrots" | "potatoes" | "beetroot" | "melon_stem" | "pumpkin_stem" | "torchflower_crop" | "pitcher_crop") {
-        t.push("minecraft:crop".into());
-    }
-    match n {
-        // BDS 1.26.66: 土は dirt と grass の両方（12/8 ent-probe。ほかの土の仲間は撮っていない）
-        "dirt" => {
-            t.push("dirt".into());
-            t.push("grass".into());
-        }
-        "coarse_dirt" | "rooted_dirt" | "podzol" | "mycelium" | "farmland" | "mud" | "dirt_with_roots" => t.push("dirt".into()),
-        "grass_block" | "grass" => {
-            t.push("grass".into());
-            t.push("dirt".into());
-        }
-        "sand" | "red_sand" | "suspicious_sand" => t.push("sand".into()),
-        "gravel" | "suspicious_gravel" => t.push("gravel".into()),
-        "snow" | "snow_layer" | "powder_snow" => t.push("snow".into()),
-        "water" | "flowing_water" => t.push("water".into()),
-        "lava" | "flowing_lava" => t.push("lava".into()),
-        _ => {}
-    }
-    if n.ends_with("_rail") || n == "rail" {
-        t.push("rail".into());
-    }
-    if n.ends_with("_sign") {
-        t.push("text_sign".into());
-    }
+    // バニラは BDS から書き出した表そのまま（data/vanilla/1.26.66/block_tags.txt。1.26.70.3 の全 1,507 種とも一致。12/22 まで名前から
+    // 推し量っていて 703 種が違った: 階段の cornerable_stairs・木の扉の wood などが無く、石レンガなどに無い stone が付いていた）
+    let _ = rid;
+    t.extend(crate::game::bp::block::vanilla_tags_of(name.strip_prefix("minecraft:").unwrap_or(name)).iter().map(|x| x.to_string()));
     t.sort();
     t.dedup();
     t
@@ -306,51 +252,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                 if !world.y_ok(p[1]) {
                     return Some(if p[1] > 0 && dim == 0 { 15.0 } else { 0.0 });
                 }
-                let k = kind::kinds(sh);
-                let sky = || -> u8 {
-                    if dim != 0 {
-                        return 0;
-                    }
-                    let col = world.read_box([p[0], p[1] + 1, p[2]], [p[0], (p[1] + 64).min(crate::world::terrain_gen::y_cur().1 - 1), p[2]], &sh.blocks, sh.air, sh.fallback_block);
-                    let mut att = 0u32;
-                    for r in col {
-                        if r == sh.air {
-                            continue;
-                        }
-                        att += k.get(r).diffuse as u32;
-                        if att >= 15 {
-                            return 0;
-                        }
-                    }
-                    (15 - att) as u8
-                };
-                let blk = || -> u8 {
-                    const R: i32 = 7;
-                    let lo = [p[0] - R, p[1] - R, p[2] - R];
-                    let hi = [p[0] + R, p[1] + R, p[2] + R];
-                    let v = world.read_box(lo, hi, &sh.blocks, sh.air, sh.fallback_block);
-                    let (sy, sz) = ((hi[1] - lo[1] + 1) as usize, (hi[2] - lo[2] + 1) as usize);
-                    let mut best = 0i32;
-                    for (i, &r) in v.iter().enumerate() {
-                        if r == sh.air {
-                            continue;
-                        }
-                        let l = k.get(r).light as i32;
-                        if l <= best {
-                            continue;
-                        }
-                        let yy = (i % sy) as i32 + lo[1];
-                        let zz = ((i / sy) % sz) as i32 + lo[2];
-                        let xx = (i / sy / sz) as i32 + lo[0];
-                        best = best.max(l - ((xx - p[0]).abs() + (yy - p[1]).abs() + (zz - p[2]).abs()));
-                    }
-                    best.clamp(0, 15) as u8
-                };
-                Some(match which as i32 {
-                    1 => sky(),
-                    2 => blk(),
-                    _ => sky().max(blk()),
-                } as f64)
+                Some(script_light(world, sh, dim, p, which as i32) as f64)
             })
             .flatten()
             .unwrap_or(-1.0)
@@ -1552,4 +1454,107 @@ mod pk_walk_tests {
         assert_eq!(got[1].1, body.len());
         assert_eq!(pk_name(348), "ClientboundUpdateSoundDataPacket");
     }
+}
+
+/// ScriptAPI の明るさ（which 0 = 大きい方・1 = 空・2 = ブロック）。まわり 14 マスを広がりのとおりに計算する:
+/// 1 マス進むごとに max(1, 入るブロックの光の通しにくさ) 減る。空の光は真下へは減らずに通る。光を通さないブロックの中は、光る物でも 0。
+/// BDS 1.26.70.3 で測った値（石・グロウストーン・シーランタン・溶岩・マグマは 0、葉・氷・水・ハーフは 14、ホッパー 12、ビーコンは空 1）。
+fn script_light(world: &crate::world::source::KwfWorld, sh: &crate::game::session::Shared, dim: i32, p: [i32; 3], which: i32) -> u8 {
+    const R: i32 = 14;
+    const N: usize = (2 * R + 1) as usize;
+    let k = kind::kinds(sh);
+    let (ymin, ymax) = {
+        let r = crate::world::terrain_gen::y_range(dim);
+        (r.0, r.1 - 1)
+    };
+    let own = world.block_at(p, &sh.blocks, sh.air, sh.fallback_block).unwrap_or(sh.air);
+    let dif = |r: u32| if r == sh.air { 0u8 } else { k.get(r).diffuse.min(15) as u8 };
+    // 耕地と書見台は、それ自身を読むときは光を通す（BDS 1.26.70.3 12/23・bp/KaroApiB2: 日なたで 15）
+    let own_d = if matches!(crate::game::blocks::state::name(&sh.blocks, own), "minecraft:farmland" | "minecraft:lectern") { 0 } else { dif(own) };
+    if own_d >= 15 {
+        return 0;
+    }
+    // その縦の列の、マス q に真上から届く空の光（q 自身の通しにくさも引く）
+    let sky_at = |q: [i32; 3]| -> i32 {
+        if dim != 0 {
+            return 0;
+        }
+        let mut att = 0i32;
+        for (i, r) in world.read_box(q, [q[0], ymax, q[2]], &sh.blocks, sh.air, sh.fallback_block).into_iter().enumerate() {
+            att += if i == 0 && q == p { own_d } else { dif(r) } as i32;
+            if att >= 15 {
+                return 0;
+            }
+        }
+        15 - att
+    };
+    let mut best = 0i32;
+    if which != 2 {
+        best = sky_at(p);
+        if best >= 15 {
+            return 15;
+        }
+    }
+    let lo = [p[0] - R, (p[1] - R).max(ymin), p[2] - R];
+    let hi = [p[0] + R, (p[1] + R).min(ymax), p[2] + R];
+    let v = world.read_box(lo, hi, &sh.blocks, sh.air, sh.fallback_block);
+    let sy = (hi[1] - lo[1] + 1) as usize;
+    let at = |q: [i32; 3]| ((q[0] - lo[0]) as usize * N + (q[2] - lo[2]) as usize) * sy + (q[1] - lo[1]) as usize;
+    // p から外へ。cost = そのマスの光が p に着くまでに減る量
+    let mut cost = vec![u8::MAX; v.len()];
+    let mut buckets: Vec<Vec<[i32; 3]>> = vec![vec![]; 16];
+    let mut skyc: std::collections::HashMap<(i32, i32), (i32, i32)> = Default::default(); // 列 → (上から見て初めて何かがある高さ, 0)
+    cost[at(p)] = 0;
+    buckets[0].push(p);
+    for c in 0..15usize {
+        if c as i32 >= 15 - best {
+            break;
+        }
+        let mut i = 0;
+        while i < buckets[c].len() {
+            let q = buckets[c][i];
+            i += 1;
+            if cost[at(q)] as usize != c {
+                continue;
+            }
+            let r = v[at(q)];
+            if which != 1 && r != sh.air {
+                best = best.max(k.get(r).light as i32 - c as i32);
+            }
+            if which != 2 && dim == 0 && q != p {
+                // 上に何も無い列は 1 回だけ調べて覚える
+                let top = skyc
+                    .entry((q[0], q[2]))
+                    .or_insert_with(|| {
+                        let col = world.read_box([q[0], lo[1], q[2]], [q[0], ymax, q[2]], &sh.blocks, sh.air, sh.fallback_block);
+                        (col.iter().rposition(|&r| dif(r) > 0).map(|i| i as i32 + lo[1]).unwrap_or(i32::MIN), 0)
+                    })
+                    .0;
+                let s = if q[1] > top { 15 } else { sky_at(q) };
+                best = best.max(s - c as i32);
+            }
+            // q の光が隣へ出て p へ向かうには q 自身に入る分が要る: 隣 n → q は max(1, q の通しにくさ)
+            let step = dif(r).max(1) as usize;
+            if c + step >= 15 {
+                continue;
+            }
+            for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
+                let n = [q[0] + d[0], q[1] + d[1], q[2] + d[2]];
+                if (0..3).any(|a| n[a] < lo[a] || n[a] > hi[a]) {
+                    continue;
+                }
+                // 光らない不透明なマスからは何も来ない
+                let nr = v[at(n)];
+                if dif(nr) >= 15 && k.get(nr).light == 0 {
+                    continue;
+                }
+                let j = at(n);
+                if cost[j] as usize > c + step {
+                    cost[j] = (c + step) as u8;
+                    buckets[c + step].push(n);
+                }
+            }
+        }
+    }
+    best.clamp(0, 15) as u8
 }

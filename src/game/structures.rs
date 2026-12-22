@@ -23,6 +23,7 @@ pub struct Structure {
     pub blocks2: Vec<Option<u32>>,
     /// 番号 → ブロックエンティティ
     pub block_entities: HashMap<usize, Compound>,
+    /// モブと落とし物（Pos は小さい角からの相対。ファイルでは structure_world_origin を足した世界の座標）
     pub entities: Vec<Compound>,
 }
 
@@ -170,8 +171,47 @@ pub fn parse(bytes: &[u8], shared: &super::session::Shared) -> Option<Structure>
             }
         }
     }
-    let entities = list(st.get("entities")).iter().filter_map(|e| if let Value::Compound(c) = e { Some(c.clone()) } else { None }).collect();
+    let o = ints(root.get("structure_world_origin"));
+    let o = if o.len() == 3 { [o[0], o[1], o[2]] } else { [0; 3] };
+    let entities = list(st.get("entities")).iter().filter_map(|e| if let Value::Compound(c) = e { Some(shift(c, o.map(|v| -v))) } else { None }).collect();
     Some(Structure { size, blocks, blocks2, block_entities, entities })
+}
+
+/// 記録の Pos をずらす
+fn shift(c: &Compound, by: [i32; 3]) -> Compound {
+    let mut c = c.clone();
+    if let Some(Value::List(t, l)) = c.get("Pos").cloned() {
+        if l.len() == 3 {
+            let l = l.into_iter().zip(by).map(|(v, d)| match v {
+                Value::Float(f) => Value::Float(f + d as f32),
+                Value::Double(f) => Value::Double(f + d as f64),
+                v => v,
+            });
+            c.insert("Pos", Value::List(t, l.collect()));
+        }
+    }
+    c
+}
+
+/// 中の点（小さい角からの相対）を回す・映す（transform と同じ動き）
+pub fn transform_pos(p: [f32; 3], size: [i32; 3], rot: u8, mirror: (bool, bool)) -> [f32; 3] {
+    let (sx, sz) = (size[0] as f32, size[2] as f32);
+    let x = if mirror.1 { sx - p[0] } else { p[0] };
+    let z = if mirror.0 { sz - p[2] } else { p[2] };
+    match rot & 3 {
+        1 => [sz - z, p[1], x],
+        2 => [sx - x, p[1], sz - z],
+        3 => [z, p[1], sx - x],
+        _ => [x, p[1], z],
+    }
+}
+
+/// 向き（度。0 = 南）を回す・映す
+pub fn transform_yaw(yaw: f32, rot: u8, mirror: (bool, bool)) -> f32 {
+    // BDS 1.26.70.3 のまま（12/22）: 鏡 x は yaw が逆、鏡 z は 180 - yaw（位置の折り返しとは食い違うが、BDS がそう動く）
+    let y = if mirror.0 { -yaw } else { yaw };
+    let y = if mirror.1 { 180.0 - y } else { y };
+    (y + (rot & 3) as f32 * 90.0 + 180.0).rem_euclid(360.0) - 180.0
 }
 
 /// .mcstructure にする
@@ -210,7 +250,7 @@ pub fn encode(s: &Structure, origin: [i32; 3], shared: &super::session::Shared) 
             Value::Compound(
                 Compound::new()
                     .with("block_indices", Value::List(9, vec![Value::List(3, l0), Value::List(3, l1)]))
-                    .with("entities", Value::List(10, s.entities.iter().cloned().map(Value::Compound).collect()))
+                    .with("entities", Value::List(10, s.entities.iter().map(|c| Value::Compound(shift(c, origin))).collect()))
                     .with(
                         "palette",
                         Value::Compound(Compound::new().with(
@@ -244,13 +284,14 @@ pub fn delete(world_root: &Path, name: &str) -> bool {
 
 // ---- 回す・映す ----
 
-/// 回転（時計回り 0..3 = 0/90/180/270°）と鏡（x・z）で、構造物の中の位置 → 置く位置のずれ
+/// 回転（時計回り 0..3 = 0/90/180/270°）と鏡（x・z）で、構造物の中の位置 → 置く位置のずれ。
+/// 鏡 x は「x 軸で折り返す」＝ z が逆になる（12/22 BDS 1.26.70.3 で structure load の 8 通りを比べた。それまでの KDS は x と z が逆だった）
 pub fn transform(p: [i32; 3], size: [i32; 3], rot: u8, mirror: (bool, bool)) -> [i32; 3] {
     let (mut x, y, mut z) = (p[0], p[1], p[2]);
-    if mirror.0 {
+    if mirror.1 {
         x = size[0] - 1 - x;
     }
-    if mirror.1 {
+    if mirror.0 {
         z = size[2] - 1 - z;
     }
     let (sx, sz) = (size[0], size[2]);
@@ -276,11 +317,11 @@ const CARD: [&str; 4] = ["north", "east", "south", "west"];
 /// 方角（0 北・1 東・2 南・3 西）を回す・映す
 fn turn(c: usize, rot: u8, mirror: (bool, bool)) -> usize {
     let mut c = c;
-    // x を映す: 東⇔西。z を映す: 北⇔南
-    if mirror.0 && (c == 1 || c == 3) {
+    // 鏡 x: 北⇔南。鏡 z: 東⇔西（transform と同じ）
+    if mirror.1 && (c == 1 || c == 3) {
         c ^= 2;
     }
-    if mirror.1 && (c == 0 || c == 2) {
+    if mirror.0 && (c == 0 || c == 2) {
         c ^= 2;
     }
     (c + rot as usize) & 3
@@ -330,10 +371,10 @@ pub fn rotate_block(blocks: &crate::data::Blocks, h: u32, rot: u8, mirror: (bool
             // 0 南から時計回りに 16
             ("ground_sign_direction", Value::Int(d)) => {
                 let mut d = *d & 15;
-                if mirror.0 {
+                if mirror.1 {
                     d = (16 - d) & 15;
                 }
-                if mirror.1 {
+                if mirror.0 {
                     d = (8 - d) & 15;
                 }
                 *v = Value::Int((d + rot as i32 * 4) & 15);
@@ -364,10 +405,10 @@ mod tests {
         assert_eq!(transform([0, 0, 0], size, 1, (false, false)), [1, 0, 0]);
         assert_eq!(transform([2, 0, 1], size, 1, (false, false)), [0, 0, 2]);
         assert_eq!(transform([0, 0, 0], size, 2, (false, false)), [2, 0, 1]);
-        assert_eq!(transform([0, 0, 0], size, 0, (true, false)), [2, 0, 0]);
+        assert_eq!(transform([0, 0, 0], size, 0, (false, true)), [2, 0, 0]);
         // 北を時計回りに 90° → 東
         assert_eq!(turn(0, 1, (false, false)), 1);
         // 東を x で映す → 西
-        assert_eq!(turn(1, 0, (true, false)), 3);
+        assert_eq!(turn(1, 0, (false, true)), 3);
     }
 }

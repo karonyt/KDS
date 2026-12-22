@@ -203,6 +203,12 @@ pub fn camera(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             Cam::Fov { fov, time, ease, clear }
         }
         Some("detach_from_entity") => Cam::Detach,
+        // 見る相手の追いかけは、追う形のプリセットを使っていないと断る（12/22 BDS: free のあとでも wrongTargetCamera）
+        Some("target_entity") => return o.err("commands.generic.wrongTargetCamera", vec![]),
+        Some("remove_target") => {
+            let names = join_names(w, &ts.iter().map(|&i| Ent::Player(i)).collect::<Vec<_>>());
+            return o.ok("commands.camera.success", sv![names]);
+        }
         Some("attach_to_entity") => {
             let Some(es) = targets(w, ctx, a, o, false) else { return };
             let Some(&e) = es.first() else { return o.err("commands.generic.noTargetMatch", vec![]) };
@@ -239,7 +245,8 @@ pub fn camera(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         }
         Some("set") => {
             let Some(name) = a.next() else { return syntax(a, o) };
-            let full = if name.contains(':') { name.clone() } else { format!("minecraft:{name}") };
+            // minecraft: は省けない（12/22 BDS: camera @s set free は unknown.preset）
+            let full = name.clone();
             // 行動パックのプリセットはバニラの後ろの番号（bp/camera.rs）
             let Some(preset) = PRESETS.iter().position(|p| *p == full).map(|i| i as u32).or_else(|| super::bp::camera::index(&full)) else {
                 return o.err("commands.camera.unknown.preset", vec![]);
@@ -280,6 +287,9 @@ pub fn camera(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                     None => {
                         a.i = save;
                         let Some(es) = targets(w, ctx, a, o, false) else { return };
+                        if es.len() > 1 {
+                            return o.err("commands.generic.tooManyTargets", vec![]);
+                        }
                         // 体の真ん中（プレイヤーは足 + 0.9。12/8 BDS で撮った）
                         let Some(&e) = es.first() else { return };
                         let c = match e {
@@ -543,7 +553,7 @@ pub fn aimassist(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                                     _ => return o.err("commands.aimassist.error.invalidNamespace", sv![p]),
                                 };
                                 if !AIM_PRESETS.contains(&full.as_str()) {
-                                    return o.err("commands.aimassist.error.unknownPreset", sv![p]);
+                                    return o.err("commands.aimassist.error.unknownPreset", sv![full]);
                                 }
                             }
                         }
@@ -557,6 +567,11 @@ pub fn aimassist(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
 }
 
 // ---- inputpermission ----
+
+/// 操作の権限が使えるか（セレクタの haspermission）
+pub fn input_allowed(locks: u32, name: &str) -> bool {
+    LOCKS.iter().find(|(n, _)| *n == name).is_none_or(|(_, bit)| locks & bit == 0)
+}
 
 const LOCKS: &[(&str, u32)] = &[
     ("camera", 1 << 1),
@@ -630,8 +645,15 @@ pub fn inputpermission(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             let off_names: Vec<String> = ts.iter().filter(|t| w.sessions.get(t).is_some_and(|s| s.input_locks & bit != 0)).map(|&t| w.name(Ent::Player(t))).collect();
             let (on, off) = (on_names.len(), off_names.len());
             match want {
-                Some(true) => o.ok(&format!("<{label}>: {on} enabled"), sv![on_names.join(", ")]),
-                Some(false) => o.ok(&format!("<{label}>: {off} disabled"), sv![off_names.join(", ")]),
+                // 成功数は、その状態の人の数（12/22 BDS: 0 disabled → 0）
+                Some(true) => {
+                    o.ok(&format!("<{label}>: {on} enabled"), sv![on_names.join(", ")]);
+                    o.success = on as u32;
+                }
+                Some(false) => {
+                    o.ok(&format!("<{label}>: {off} disabled"), sv![off_names.join(", ")]);
+                    o.success = off as u32;
+                }
                 None => o.ok(&format!("<{label}>: {on} enabled | {off} disabled"), sv![on_names.join(", ")]),
             }
         }
@@ -720,7 +742,10 @@ pub fn tickingarea(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             let p1 = block_of(resolve(ctx, &c1, false));
             let (to, radius) = if circle {
                 let Some(r) = a.int() else { return syntax(a, o) };
-                if r > MAX_RADIUS || r < 0 {
+                if r < 0 {
+                    return o.err("commands.generic.radiusNegative", vec![]);
+                }
+                if r > MAX_RADIUS {
                     return o.err("commands.tickingarea-add.radiusfailure", sv![MAX_RADIUS]);
                 }
                 (p1, Some(r))
@@ -824,11 +849,13 @@ pub fn tickingarea(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             };
             let set = a.boolean();
             let mut hit = 0;
+            let mut lines: Vec<String> = vec![];
             for x in areas.iter_mut().filter(|x| sel(x)) {
                 hit += 1;
                 if let Some(b) = set {
                     x.preload = b;
                 }
+                lines.push(area_line(x));
             }
             if hit == 0 {
                 return o.err(fail_key, sv![fail_arg]);
@@ -836,7 +863,10 @@ pub fn tickingarea(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             drop(areas);
             if set.is_some() {
                 ws.ticking_changed();
+                // 成功の文・変えた場所・先に読む場所の数（12/22 BDS）
                 o.ok("commands.tickingarea-preload.success", vec![]);
+                o.msgs.push((lines.join("\n"), true, vec![]));
+                o.msgs.push(("commands.tickingarea-preload.count".into(), true, sv![hit]));
             } else {
                 o.ok("commands.tickingarea-preload.count", sv![hit]);
             }
@@ -916,7 +946,7 @@ pub fn world_root(w: &W) -> Option<std::path::PathBuf> {
 }
 
 /// 範囲を読んで構造物にする（/structure save とストラクチャーブロック。min は小さい角）
-pub fn capture_area(w: &W, min: [i32; 3], size: [i32; 3], include_blocks: bool) -> Option<super::structures::Structure> {
+pub fn capture_area(w: &W, min: [i32; 3], size: [i32; 3], include_blocks: bool, include_entities: bool) -> Option<super::structures::Structure> {
     use super::structures as st;
     let shared = w.shared;
     let world = shared.world()?;
@@ -946,18 +976,22 @@ pub fn capture_area(w: &W, min: [i32; 3], size: [i32; 3], include_blocks: bool) 
             }
         }
     }
+    if include_entities {
+        s.entities = w.ents.mobs.capture_box(shared, &w.ents.items, min, size);
+    }
     Some(s)
 }
 
 /// 範囲を名前で保存する。Err は (翻訳キー, 引数)
-pub fn save_area(w: &W, name: &str, min: [i32; 3], size: [i32; 3], include_blocks: bool) -> Result<(), (&'static str, Vec<String>)> {
+pub fn save_area(w: &W, name: &str, min: [i32; 3], size: [i32; 3], include_blocks: bool, include_entities: bool) -> Result<(), (&'static str, Vec<String>)> {
     use super::structures as st;
     let Some(root) = world_root(w) else { return Err(("commands.structure.error", vec![])) };
     if (0..3).any(|i| size[i] > st::MAX_SIZE[i]) {
         return Err(("commands.structure.size.tooBig", sv![st::MAX_SIZE[0], st::MAX_SIZE[1], st::MAX_SIZE[2], size[0], size[1], size[2]]));
     }
-    let Some(s) = capture_area(w, min, size, include_blocks) else { return Err(("commands.structure.error", vec![])) };
-    if !include_blocks && s.entities.is_empty() {
+    let Some(s) = capture_area(w, min, size, include_blocks, include_entities) else { return Err(("commands.structure.error", vec![])) };
+    // 中身が空でも、モブを入れる指定なら保存できる（12/22 BDS: … true memory false は成功）
+    if !include_blocks && !include_entities {
         return Err(("commands.structure.empty.save", vec![]));
     }
     let bytes = st::encode(&s, min, w.shared);
@@ -1050,8 +1084,8 @@ pub fn load_at(w: &mut W, name: &str, to: [i32; 3], op: &LoadOpts) -> Result<(),
             }
         }
     }
-    let _ = op.include_entities;
-    if changes.is_empty() && s.entities.is_empty() {
+    // integrity 0 で 1 つも置かなくても成功。両方入れない指定だけ empty.load（12/22 BDS）
+    if !op.include_blocks && !op.include_entities {
         return Err(("commands.structure.empty.load", vec![]));
     }
     // 置き換える場所の古いブロックエンティティは中身を落とさずに消す（開いている窓も閉じる。blocks/replaced.rs）
@@ -1076,6 +1110,10 @@ pub fn load_at(w: &mut W, name: &str, to: [i32; 3], op: &LoadOpts) -> Result<(),
             }
         }
     }
+    // 中のモブと落とし物（12/22 まで読み書きとも捨てていた）
+    if op.include_entities && !s.entities.is_empty() {
+        w.ents.mobs.place_box(shared, &s.entities, to, s.size, rot, mirror);
+    }
     Ok(())
 }
 
@@ -1089,9 +1127,9 @@ pub fn structure(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             let p1 = block_of(resolve(ctx, &c1, false));
             let p2 = block_of(resolve(ctx, &c2, false));
             // [includeEntities] [saveMode] [includeBlocks]（saveMode だけのときもある）
-            let mut include_blocks = true;
+            let (mut include_blocks, mut include_entities) = (true, true);
             if let Some(b) = a.boolean() {
-                let _include_entities = b;
+                include_entities = b;
                 let _ = a.eat("memory") || a.eat("disk");
                 include_blocks = a.boolean().unwrap_or(true);
             } else {
@@ -1100,7 +1138,14 @@ pub fn structure(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             let min = [0, 1, 2].map(|i| p1[i].min(p2[i]));
             let max = [0, 1, 2].map(|i| p1[i].max(p2[i]));
             let size = [0, 1, 2].map(|i| max[i] - min[i] + 1);
-            match save_area(w, &name, min, size, include_blocks) {
+            // 読み込んでいない所は保存できない。名前に : は 1 つまで（12/22 BDS）
+            if name.matches(':').count() > 1 || name.trim_matches('"').trim_start_matches("mystructure:").is_empty() {
+                return o.err("commands.structure.invalid.name", vec![]);
+            }
+            if !w.loaded_box(min, max) {
+                return o.err("commands.generic.outOfWorld", vec![]);
+            }
+            match save_area(w, &name, min, size, include_blocks, include_entities) {
                 Ok(()) => o.ok("commands.structure.save.success", sv![full_id(&name)]),
                 Err((k, p)) => o.err(k, p),
             }
@@ -1142,7 +1187,10 @@ pub fn structure(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             let integrity = a.float().unwrap_or(100.0);
             let seed = a.next().map(|s| super::cmd_parse::unquote(&s));
             let op = LoadOpts { rot, mirror, include_entities, include_blocks, waterlogged, integrity: integrity as f32, seed };
+            // 読み込んでいない所の返事は queued（12/22 BDS。KDS はその場で置く）
+            let waits = !w.loaded_box(to, to);
             match load_at(w, &name, to, &op) {
+                Ok(()) if waits => o.ok("commands.structure.load.queued", vec![]),
                 Ok(()) => o.ok("commands.structure.load.success", sv![typed]),
                 Err((k, p)) => o.err(k, p),
             }

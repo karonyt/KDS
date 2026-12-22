@@ -1036,22 +1036,18 @@ fn near_spot(m: &Mob, c: &mut Ctx, feet: [f32; 3]) -> Option<[f32; 3]> {
 /// AI が決めた動き（newmob::act から）
 #[allow(clippy::too_many_arguments)]
 pub fn act(m: &mut Mobs, mob: u64, a: Act, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, difficulty: i32) {
-    let _ = (shared, sessions, rng, difficulty);
+    let _ = (shared, sessions);
     match a {
         Act::MobHit(target, dmg) => {
             let Some(mb) = m.list.get(&mob) else { return };
             let (pos, viewers, id) = (mb.pos, mb.viewers.clone(), mb.def().id.clone());
             send_to(out, &viewers, &pk::actor_event(mob, 4, 0));
-            let Some(t) = m.list.get_mut(&target) else { return };
-            if t.dead.is_some() {
+            let _ = pos;
+            if m.list.get(&target).is_none_or(|t| t.dead.is_some()) {
                 return;
             }
-            let h = Hit { player: None, fire: false, from: Some(pos), kb: 0.0, cause: "entity_attack" };
-            let dealt = t.hurt(dmg, &h, out);
-            if dealt > 0.0 {
-                let mut r = Rng::new();
-                ai::on_hurt(t, None, &mut r);
-            }
+            let dealt = super::mobfight::strike(m, mob, target, dmg, "entity_attack", difficulty, out, rng);
+            let Some(t) = m.list.get(&target) else { return };
             if dbg() {
                 eprintln!("飼う動物: {id} {mob} が {} {target} を殴る {dmg:.1}（残り {:.1}）", t.def().id, t.health);
             }

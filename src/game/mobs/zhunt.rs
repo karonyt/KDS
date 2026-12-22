@@ -52,8 +52,12 @@ fn d2(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 /// 狙えるモブか（見えないといけないか）
-fn prey_kind(t: &Mob) -> Option<bool> {
+fn prey_kind(t: &Mob, drowned: bool) -> Option<bool> {
     let d = t.def();
+    // ドラウンドはウーパールーパーも狙う（drowned.json。BDS 1.26.70.3 で確かめた 12/22）
+    if drowned && d.id == "minecraft:axolotl" {
+        return Some(true);
+    }
     let fam = |f: &str| d.families.iter().any(|x| x == f);
     if fam("villager") || fam("wandering_trader") || d.id == "minecraft:villager_v2" || d.id == "minecraft:wandering_trader" {
         return Some(false);
@@ -101,7 +105,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, diff
                 if t.dim != dim || t.dead.is_some() || t.rid == h {
                     continue;
                 }
-                let Some(must_see) = prey_kind(t) else { continue };
+                let Some(must_see) = prey_kind(t, drowned) else { continue };
                 let dd = d2(t.pos, pos);
                 if dd > radius * radius || best.is_some_and(|b| b.0 <= dd) {
                     continue;
@@ -153,9 +157,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, diff
         // 腕を振る（BDS は ActorEvent 4）・attack の音（BDS は殴るたびに LevelSoundEvent attack。12/8 gt-join griefduel）
         send_to(out, &x.viewers, &pk::actor_event(h, 4, 0));
         send_to(out, &x.viewers, &mob_sound("attack", x.eye(), &d.id));
-        let Some(t) = m.list.get_mut(&r) else { continue };
-        let hit = Hit { player: None, fire: false, from: Some(pos), kb: 0.0, cause: "entity_attack" }; // 飛ぶのは 1 回 2 ブロックほど（BDS の 1 対 1）
-        t.hurt(dmg, &hit, out);
+        // 飛ぶのは 1 回 2 ブロックほど（BDS の 1 対 1）
+        super::mobfight::strike(m, h, r, dmg, "entity_attack", difficulty, out, rng);
+        let Some(t) = m.list.get(&r) else { continue };
         if dbg() {
             eprintln!("ゾンビの仲間 {h}: {} {r} を殴った {dmg:.1}（残り {:.1}）", t.def().id, t.health);
         }

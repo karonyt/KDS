@@ -57,11 +57,11 @@
     const AAS = new WeakMap();
     class AimAssistCategorySettings {
         // BDS 1.26.66（12/8 cc-probe）: 自分の欄なし（中身は AAS に持つ）。defaultEntityPriority の既定は 1
-        constructor(id) { AAS.set(this, { id: String(id), db: 0, de: 1, b: {}, bt: {}, e: {}, f: {} }); }
+        constructor(id) { AAS.set(this, { id: String(id), db: 1, de: 1, b: {}, bt: {}, e: {}, f: {} }); }
         get defaultBlockPriority() { return AAS.get(this).db; }
-        set defaultBlockPriority(v) { AAS.get(this).db = v; }
+        set defaultBlockPriority(v) { AAS.get(this).db = Math.trunc(v); }
         get defaultEntityPriority() { return AAS.get(this).de; }
-        set defaultEntityPriority(v) { AAS.get(this).de = v; }
+        set defaultEntityPriority(v) { AAS.get(this).de = Math.trunc(v); }
         get _b() { return AAS.get(this).b; } set _b(v) { AAS.get(this).b = v; }
         get _bt() { return AAS.get(this).bt; } set _bt(v) { AAS.get(this).bt = v; }
         get _e() { return AAS.get(this).e; } set _e(v) { AAS.get(this).e = v; }
@@ -79,9 +79,9 @@
     class AimAssistPresetSettings {
         constructor(id) { AAS.set(this, { id: String(id), def: undefined, hand: undefined, x: {}, i: {} }); }
         get defaultItemSettings() { return AAS.get(this).def; }
-        set defaultItemSettings(v) { AAS.get(this).def = v; }
+        set defaultItemSettings(v) { AAS.get(this).def = v ?? undefined; }
         get handSettings() { return AAS.get(this).hand; }
-        set handSettings(v) { AAS.get(this).hand = v; }
+        set handSettings(v) { AAS.get(this).hand = v ?? undefined; }
         get _x() { return AAS.get(this).x; } set _x(v) { AAS.get(this).x = v; }
         get _i() { return AAS.get(this).i; } set _i(v) { AAS.get(this).i = v; }
         get identifier() { return AAS.get(this).id; }

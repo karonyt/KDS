@@ -79,6 +79,13 @@ pub enum Phase {
 const WORK_ACTIVE: u64 = 250;
 const WORK_COOLDOWN: u64 = 200;
 
+/// 補充に要る「村のベッド」の広さ（村人から水平・高さ）。BDS 1.26.70.3 の実測（12/22・個室の司書・歩いて行けないベッド）ではっきりした境は出ていない:
+/// 村人 1 人だけなら、同じ高さで水平 3・14 は補充・17 以上は無し、上下に 4 以上離れると無し。ベッドのそばに別の村人がいる形は
+/// 同じ配置でも回ごとに変わった（2 回ずつ: 水平 26 = 1 回・38 = 0 回・52 = 1 回・高さ 16 = 1 回。村のまとまり方によると思われる）。
+/// 村のまとまりを追わない KDS では、一度でも補充した所まで広く取る（BDS より甘い）
+const VILLAGE_R: f32 = 53.0;
+const VILLAGE_DY: f32 = 16.5;
+
 #[derive(Clone, Debug, Default)]
 pub struct VLife {
     /// 家（ベッドの頭の側）
@@ -110,6 +117,8 @@ pub struct VLife {
     pub interest_cd: u64,
     /// 最後に取引を補充した仕事の時間（絶対の日 × 2 + 午後なら 1。-1 = まだ）。#1545 補充されない
     pub resupplied: i64,
+    /// 近くにベッドがあるかを次に見る age（家の無い村人が仕事場に着いたとき。10 秒に 1 回）
+    bed_look_at: u64,
     /// 仕事場で働き終わる age（0 = 働いていない）と、次に仕事場へ戻る age（behavior.work の active_time 250・goal_cooldown 200）
     work_until: u64,
     work_cd: u64,
@@ -231,11 +240,12 @@ pub fn work_spot(t: &mut super::physics::Terrain, sh: &Shared, site: [i32; 3], f
 }
 
 /// 仕事場に着いたか（足のブロック foot・仕事場 site）→ (着いた, 仕事場の上・中にいる)。
-/// 着いた = 仕事場の横 8 マス（足の高さ）か、その下の段の 9 マス。仕事場の上・中（書見台の上・堆肥箱の中）にいるのも着いたとする
+/// 着いた = 仕事場の横 8 マス（足の高さ）か、その上下の段の 9 マス（BDS 1.26.70.3 12/22: 1×1 の個室で、仕事場が頭の高さの横・
+/// 足もとの床の横・真下でも補充の出来事 minecraft:resupply_trades が出た。前の KDS は足より低い仕事場では着いたことにならなかった）。仕事場の上・中（書見台の上・堆肥箱の中）にいるのも着いたとする
 /// （前に真ん中へ歩かせていて、そこへ入ってしまった村人。そこから横へ降りる）
 pub fn job_reached(foot: [i32; 3], site: [i32; 3]) -> (bool, bool) {
     let (dx, dy, dz) = (foot[0] - site[0], foot[1] - site[1], foot[2] - site[2]);
-    (dx.abs() <= 1 && dz.abs() <= 1 && (dy == -1 || dy == 0), (dx, dy, dz) == (0, 0, 0))
+    (dx.abs() <= 1 && dz.abs() <= 1 && dy.abs() <= 1, (dx, dy, dz) == (0, 0, 0))
 }
 
 /// 村人がベッドや仕事場を自分のものにしたときの緑のキラキラ。BDS 1.26.70.3 の実測（12/21 vr-bds vev1: ベッド 20・仕事場 10・村人 10）:
@@ -679,16 +689,21 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                     let period = time.div_euclid(24000) * 2 + (tod >= 10000) as i64 + 1;
                     let foot = [sn.pos[0].floor() as i32, (sn.pos[1] + 0.01).floor() as i32, sn.pos[2].floor() as i32];
                     let (reached, on_site) = job_reached(foot, site);
-                    if v.resupplied != period {
+                    if v.resupplied != period && (v.home.is_some() || age >= v.bed_look_at) {
                         // 仕事場の横まで行く（前は 2.5 で止まり、横まで来ないことがあった）
                         v.anchor = target.map(|t| (t, 0.4, 0.5));
+                        // ベッドの無い村の村人は補充しない（minecraft.wiki Trading「In Bedrock Edition, villagers need to be linked to a bed
+                        // to restock their trades (they do not need to sleep, but they require a bed nearby)」）。
+                        // 歩いて行けるベッド（家）でなくてよい。BDS 1.26.70.3 の実測（12/22・1×1 の個室に入れた司書）: 壁の向こうの行けないベッドでも
+                        // 着いてすぐ補充し、行けないベッド 1 つを 2 人で使っても 2 人とも補充した。ベッドが無ければ何日たっても補充しない。
+                        // 前の KDS は歩いて行けるベッドを家にした村人だけで、個室に入れた取引所の村人が一人も補充しなかった（#1545 資源2 の地下）
                         if reached {
-                            v.resupplied = period;
-                            v.work_until = age + WORK_ACTIVE;
-                            // 家のベッドが無い村人は補充しない（minecraft.wiki Trading「In Bedrock Edition, villagers need to be linked to a bed
-                            // to restock their trades」。BDS 1.26.70.3 の実測: ベッドなしの農民は午後・次の朝とも補充せず、ベッドありは午後に着いてすぐ補充）
-                            if v.home.is_some() {
+                            if v.home.is_some() || !spots.near_f(sn.dim, sn.pos, VILLAGE_R, VILLAGE_DY, |k| k == Kind::Bed).is_empty() {
+                                v.resupplied = period;
+                                v.work_until = age + WORK_ACTIVE;
                                 resupply.push(sn.rid);
+                            } else {
+                                v.bed_look_at = age + 200;
                             }
                         }
                     } else if age < v.work_cd {
@@ -1300,6 +1315,17 @@ pub fn cat_quota(owned_beds: usize) -> usize {
     (owned_beds / 4).min(5)
 }
 
+/// いまある村: ベッドを持つ村人の家から（group_villages_keyed）。持ち主のいないベッド・職業ブロック・鐘だけの所は村ではない
+pub fn villages(m: &Mobs) -> Vec<VillageBox> {
+    let homes: Vec<(i32, [i32; 3], Option<u64>)> = m.list.values().filter(|x| x.dead.is_none() && x.health > 0.0).filter_map(|x| x.vl.as_ref().and_then(|v| v.home.map(|h| (x.dim, h, v.dwelling)))).collect();
+    group_villages_keyed(&homes)
+}
+
+/// feet が村の中か。鐘の村（bell.rs）の範囲も、その中に村人の家があれば村
+pub fn in_village(vs: &[VillageBox], bell: Option<&super::bell::Village>, dim: i32, feet: [f32; 3]) -> bool {
+    vs.iter().any(|v| v.contains(dim, feet) || v.dim == dim && bell.is_some_and(|b| (0..3).all(|i| v.lo[i] <= b.hi[i] && v.hi[i] >= b.lo[i])))
+}
+
 fn village_spawns(m: &mut Mobs, shared: &Shared, rng: &mut Rng, now: u64) {
     let mut homes: Vec<(u64, i32, [i32; 3], Option<u64>)> = m.list.values().filter(|x| x.dead.is_none() && x.health > 0.0).filter_map(|x| x.vl.as_ref().and_then(|v| v.home.map(|h| (x.rid, x.dim, h, v.dwelling)))).collect();
     if homes.is_empty() {
@@ -1435,7 +1461,9 @@ mod tests {
         assert_eq!(job_reached([122, -19, -8040], site), (true, true));
         // 2 マス離れている（ベッドの上）
         assert_eq!(job_reached([121, -19, -8038], site), (false, false));
-        assert_eq!(job_reached([123, -18, -8040], site), (false, false));
+        assert_eq!(job_reached([123, -18, -8040], site), (true, false)); // 足もとの床の横・真下（BDS 1.26.70.3 12/22）
+        assert_eq!(job_reached([122, -18, -8040], site), (true, false));
+        assert_eq!(job_reached([122, -17, -8040], site), (false, false));
     }
 
     #[test]
@@ -1480,6 +1508,17 @@ mod tests {
         v.decay();
         assert_eq!(v.reputation("a"), -180);
         assert_eq!(v.reputation("b"), 0);
+    }
+
+    #[test]
+    fn omen_village_needs_villager_home() {
+        // 村人の家が無い（ベッド・職業ブロック・鐘だけ）→ 鐘の範囲の中でも村ではない
+        let bell = super::super::bell::Village { bell: [0, 64, 0], lo: [-10, 60, -10], hi: [60, 70, 10], beds: 4, jobs: 3 };
+        assert!(!in_village(&[], Some(&bell), 0, [1.0, 64.0, 1.0]));
+        // 家が 1 つあれば、そのまわりと鐘の範囲が村。よその次元・遠い所は違う
+        let v = group_villages(&[(0, [0, 64, 0])]);
+        assert!(in_village(&v, None, 0, [30.0, 64.0, 0.0]) && !in_village(&v, None, 0, [50.0, 64.0, 0.0]));
+        assert!(in_village(&v, Some(&bell), 0, [50.0, 64.0, 0.0]) && !in_village(&v, None, -1, [1.0, 64.0, 1.0]));
     }
 
     #[test]

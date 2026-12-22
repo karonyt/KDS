@@ -152,6 +152,11 @@ fn vanilla_tags() -> &'static HashMap<&'static str, Vec<&'static str>> {
     })
 }
 
+/// バニラのブロック（"minecraft:" なしの名前）のタグ。並びは BDS の getTags のまま
+pub fn vanilla_tags_of(n: &str) -> &'static [&'static str] {
+    vanilla_tags().get(n).map(|v| v.as_slice()).unwrap_or(&[])
+}
+
 /// ブロック（"minecraft:" つきでもなしでも）がタグを持つか
 pub fn has_tag(name: &str, tag: &str) -> bool {
     if let Some(n) = name.strip_prefix("minecraft:").or_else(|| (!name.contains(':')).then_some(name)) {

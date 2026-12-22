@@ -400,11 +400,12 @@ pub fn wind_burst(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, 
                 continue;
             }
             let res = super::more2::kb_resist(mb).unwrap_or(d.kb_resist);
-            if push(mb.pos, d.height * 0.9, d.width / 2.0, res, 1.0).is_none() {
+            let (bw, bh) = mb.size();
+            if push(mb.pos, bh * 0.9, bw / 2.0, res, 1.0).is_none() {
                 continue;
             }
-            let see = seen(terrain, shared, c, mb.pos, d.width, d.height);
-            if let Some(v) = push(mb.pos, d.height * 0.9, d.width / 2.0, res, see) {
+            let see = seen(terrain, shared, c, mb.pos, bw, bh);
+            if let Some(v) = push(mb.pos, bh * 0.9, bw / 2.0, res, see) {
                 let vy = if mb.on_ground && mb.vel[1] <= 0.0 { -0.0784 } else { mb.vel[1] };
                 mb.vel = [mb.vel[0] + v[0], vy + v[1], mb.vel[2] + v[2]];
                 mb.on_ground = false;
@@ -657,8 +658,8 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                 // 雪玉・卵・矢は箱ちょうど）。当たった所は、この tick の道すじが箱に入る点
                 let grow: f32 = if matches!(t.kind, Kind::Potion(..) | Kind::XpBottle) { 0.3 } else { 0.0 };
                 let near = |mb: &Mob, m: f32| -> [f32; 6] {
-                    let d = mb.def();
-                    [mb.pos[0] - d.width / 2.0 - m, mb.pos[1] - m, mb.pos[2] - d.width / 2.0 - m, mb.pos[0] + d.width / 2.0 + m, mb.pos[1] + d.height + m, mb.pos[2] + d.width / 2.0 + m]
+                    let (w, h) = mb.size();
+                    [mb.pos[0] - w / 2.0 - m, mb.pos[1] - m, mb.pos[2] - w / 2.0 - m, mb.pos[0] + w / 2.0 + m, mb.pos[1] + h + m, mb.pos[2] + w / 2.0 + m]
                 };
                 if let Some((&r, mb)) = list.iter().find(|(_, mb)| {
                     let bx = near(mb, grow.max(0.05));
@@ -688,6 +689,7 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                         if crate::game::blocks::state::short(&shared.blocks, rid) == "target" {
                             crate::game::redstone::target_hit(t.dim, b, q, false);
                         }
+                        crate::game::ticking::shot::hit(shared, t.dim, b, rid, false);
                         // 大きなドリップリーフの葉は、飛び道具が当たるとすぐ傾く（ticking/dripleaf.rs）
                         if crate::game::blocks::state::short(&shared.blocks, rid) == "big_dripleaf" {
                             crate::game::ticking::dripleaf::projectile_hit(t.dim, b);
@@ -820,15 +822,26 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                 // ディスペンサーの（持ち主のいない）ウィンドチャージは人を傷つけない（BDS 1.26.66 で確かめた。押すのは破裂で）
                 HitWhat::Player(_) if t.owner_rid == u64::MAX => {}
                 HitWhat::Player(id) => {
+                    use crate::script::events as se;
+                    let who = m.list.get(&t.owner_rid).map(se::mdesc).or_else(|| sessions.get(&t.owner).map(se::pdesc)).unwrap_or(serde_json::Value::Null);
+                    se::damager(who, Some(serde_json::json!({ "id": t.rid.to_string(), "p": 0, "t": t.kind.entity(), "l": p, "d": t.dim })));
+                    // ブリーズの玉は難しさで変わる（BDS 1.26.70.3: ノーマル 1・ハード 1.5）
+                    let dmg = if breeze { difficulty_scale(1.0, shared.body.difficulty()) } else { 1.0 };
                     if let Some(s) = sessions.get_mut(&id) {
                         let src = survival::Source { key: "death.attack.windCharge", armour: true, resistance: true, fire: false, attacker: owner_name.clone().or(Some("%entity.breeze.name".into())) };
-                        survival::hurt(s, shared, 1.0, src);
+                        survival::hurt(s, shared, dmg, src);
                     }
                 }
                 HitWhat::Mob(r) => {
+                    if let (true, Some(o)) = (by.is_none(), m.list.get(&t.owner_rid)) {
+                        crate::script::events::damager(crate::script::events::mdesc(o), None);
+                    }
                     if let Some(mb) = m.list.get_mut(&r) {
                         // 吹き飛ぶ向きは、飛んできた向き（雪玉・矢と同じ。前は「物のいた所→モブの真ん中」で、小さいモブは横へそれていた）
                         mb.hurt(1.0, &Hit { player: by, fire: false, from: Some([mb.pos[0] - t.vel[0], mb.pos[1], mb.pos[2] - t.vel[2]]), kb: 0.0, cause: "wind_charge" }, out);
+                    }
+                    if by.is_none() {
+                        super::mobfight::revenge(m, t.owner_rid, r, out, rng);
                     }
                 }
                 HitWhat::Block(..) => {}
@@ -853,6 +866,7 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                 HitWhat::Player(_) if t.owner_rid == u64::MAX => {}
                 HitWhat::Player(id) => knock(sessions, out, id),
                 HitWhat::Mob(r) => {
+                    let mut hit_back = false;
                     if let Some(mb) = m.list.get_mut(&r) {
                         // 雪玉はブレイズに 3
                         let dmg = if t.kind == Kind::Snowball && mb.def().id == "minecraft:blaze" { 3.0 } else { 0.0 };
@@ -863,9 +877,12 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                         if touched && t.owner != NO_OWNER {
                             mb.anger(Some(t.owner), rng, out);
                         } else if touched && t.owner_rid != u64::MAX {
-                            // モブが投げた雪玉（スノーゴーレム）: ゾンビピグリンは投げたモブに仕返しする（zhunt::revenge）
-                            super::zhunt::revenge(mb, t.owner_rid, out);
+                            // モブが投げた雪玉（スノーゴーレム）: 投げたモブに仕返しする（ゾンビピグリンは zhunt::revenge）
+                            hit_back = true;
                         }
+                    }
+                    if hit_back {
+                        super::mobfight::revenge(m, t.owner_rid, r, out, rng);
                     }
                 }
                 HitWhat::Block(..) => {}
@@ -984,8 +1001,8 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                 if mb.dead.is_some() || mb.dim != t.dim {
                     continue;
                 }
-                let d = mb.def();
-                let k = 1.0 - gap([mb.pos[0] - d.width / 2.0, mb.pos[1], mb.pos[2] - d.width / 2.0], [mb.pos[0] + d.width / 2.0, mb.pos[1] + d.height, mb.pos[2] + d.width / 2.0]) / 4.0;
+                let (bw, bh) = mb.size();
+                let k = 1.0 - gap([mb.pos[0] - bw / 2.0, mb.pos[1], mb.pos[2] - bw / 2.0], [mb.pos[0] + bw / 2.0, mb.pos[1] + bh, mb.pos[2] + bw / 2.0]) / 4.0;
                 if k <= 0.0 {
                     continue;
                 }

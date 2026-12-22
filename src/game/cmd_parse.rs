@@ -86,6 +86,13 @@ pub fn tokenize(line: &str) -> Vec<Tok> {
             }
             i += 1;
         }
+        // 「@e [r=5]」も 1 つのセレクタ（12/22 BDS 1.26.70.3）
+        if matches!(line[start..i].to_ascii_lowercase().as_str(), "@s" | "@a" | "@p" | "@r" | "@e" | "@n" | "@initiator") {
+            let k = i + b[i..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+            if b.get(k) == Some(&b'[') {
+                i = skip_brackets(b, k);
+            }
+        }
         out.push(Tok { s: line[start..i].to_string(), start, end: i, quoted: false });
     }
     out

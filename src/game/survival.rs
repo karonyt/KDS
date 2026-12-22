@@ -355,7 +355,7 @@ pub struct Body {
     pub xp_earned: i32,
     /// この体の tick（無敵時間・食べる時間に使う）
     pub age: u64,
-    immune_until: u64,
+    pub immune_until: u64,
     last_damage: f32,
     /// 最後の傷の原因（ActorEvent 2 の data。ActorDamageCause の番号）
     pub hurt_cause: i32,
@@ -430,7 +430,7 @@ pub struct Body {
     env_age: u64,
     env: Env,
     /// 目がまるごとのブロックに入ったままの tick（窒息は 10 tick 続いてから）
-    in_wall: u32,
+    pub in_wall: u32,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -443,6 +443,9 @@ struct Env {
     cactus: bool,
     berry: bool,
     wither_rose: bool,
+    snow: bool,
+    /// 火・魂の火（燃え移る。焚き火は移らない）
+    flame: bool,
     magma_below: bool,
     /// 足が水の大釜の中（その位置）
     cauldron: Option<[i32; 3]>,
@@ -719,9 +722,13 @@ pub fn exhaust(s: &mut Session, shared: &Shared, points: f32) {
     if !takes_damage(s) || shared.body.difficulty() == 0 || s.dead {
         return;
     }
-    let b = &mut s.body;
-    b.exhaustion += points;
-    while b.exhaustion >= 4.0 {
+    s.body.exhaustion += points;
+}
+
+/// 疲れが 4 たまっていたら満腹度を 1 減らす。1 tick に 1 回だけ（BDS 1.26.70.3: 疲れ 2 に回復の 6 が足されて 8 になると、
+/// その tick に 4 → 隠し満腹度 −1、次の tick に 0 → −1）
+fn hunger_step(b: &mut Body) {
+    if b.exhaustion >= 4.0 {
         b.exhaustion -= 4.0;
         if b.saturation <= 0.0 && b.food > 0 {
             b.food -= 1;
@@ -784,21 +791,52 @@ pub fn with_breach<T>(lvl: i32, f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// 原因（DamageCause の名前）の傷が防具で減るか。BDS 1.26.70.3 の applyDamage 10 を鉄の防具で受けて全部測った（12/22）。
+/// 減らない: 溺れ・落下・火だるま・壁に激突・凍え・魔法・override・自爆・ソニックブーム・石筍・飢え・窒息・奈落・ウィザー
+pub fn cause_armour(c: &str) -> bool {
+    !matches!(
+        c,
+        "drowning" | "fall" | "fire_tick" | "fly_into_wall" | "freezing" | "magic" | "override" | "self_destruct" | "sonic_boom" | "stalagmite" | "starve" | "suffocation" | "void" | "wither"
+    )
+}
+
+/// 原因の傷が防護のエンチャントと耐性の効果で減るか（同じ測り方。override は防護だけ効くが使う人がいないので一緒に扱う。
+/// ソニックブームの防護は armour_reduction で除く）
+pub fn cause_resisted(c: &str) -> bool {
+    !matches!(c, "override" | "self_destruct" | "starve" | "void")
+}
+
+/// 頭に落ちてくる物の傷か
+fn from_above(key: &str) -> bool {
+    matches!(key, "death.attack.anvil" | "death.attack.fallingBlock" | "death.attack.stalactite")
+}
+
+/// 防具 1 つの丈夫さ（ダイヤ 2・ネザライト 3）
+pub fn toughness(name: &str) -> f32 {
+    match name {
+        n if n.starts_with("minecraft:diamond_") => 2.0,
+        n if n.starts_with("minecraft:netherite_") => 3.0,
+        _ => 0.0,
+    }
+}
+
+/// いま殴っている武器のブリーチの段
+pub fn breach() -> i32 {
+    BREACH.with(|b| b.get())
+}
+
 fn armour_reduction(s: &Session, shared: &Shared, dmg: f32, src: &Source) -> f32 {
     let (mut def, mut tough, mut prot) = (0.0f32, 0.0f32, 0.0f32);
     for a in s.inv.armor.iter().flatten() {
         if let Some(info) = shared.tables.info(a.id) {
             def += info.defence;
-            if info.name.starts_with("minecraft:diamond_") {
-                tough += 2.0;
-            } else if info.name.starts_with("minecraft:netherite_") {
-                tough += 3.0;
-            }
+            tough += toughness(&info.name);
         }
         // 防護 0.04・火炎耐性 0.08・落下耐性 0.12・爆発耐性 0.08・飛び道具耐性 0.08（1 レベルあたり、合わせて 80% まで）
         for (id, lvl) in enchantments(a) {
             let m = match id {
-                0 if src.resistance => 0.04,
+                // ソニックブームは防護では減らない（耐性は効く。BDS 1.26.70.3 の applyDamage 10: 鉄＋防護 IV で 10・耐性 II で 6）
+                0 if src.resistance && src.key != "death.attack.sonicBoom" => 0.04,
                 1 if src.fire => 0.08,
                 2 if src.key == "death.attack.fall" => 0.12,
                 3 if src.key.starts_with("death.attack.explosion") || src.key == "death.attack.fireworks" => 0.08,
@@ -812,11 +850,11 @@ fn armour_reduction(s: &Session, shared: &Shared, dmg: f32, src: &Source) -> f32
     let mut d = dmg;
     // 落ちてくる物（金床・落ちるブロック・鍾乳石）は兜を被っていると先に 3/4 にする（BDS 1.26.66: 鉄の兜だけで 10 → 7.38、
     // 鉄の防具 4 つで 10 → 4.125 = 7.5 に防具。12/8 gt-join cmb probe）
-    if matches!(src.key, "death.attack.anvil" | "death.attack.fallingBlock" | "death.attack.stalactite") && s.inv.armor[0].is_some() {
+    if from_above(src.key) && s.inv.armor[0].is_some() {
         d *= 0.75;
     }
     if src.armour {
-        let breach = BREACH.with(|b| b.get()) as f32;
+        let breach = breach() as f32;
         d -= d * (0.04 * (def * 0.2).max(def - d / (2.0 + tough / 4.0)).min(20.0) - 0.15 * breach).max(0.0);
     }
     d -= d * prot.min(0.8);
@@ -873,7 +911,7 @@ pub fn thorns(s: &mut Session, shared: &Shared) -> f32 {
         if let Some(a) = s.inv.armor[slot].clone() {
             let dur = shared.tables.info(a.id).map(|i| i.durability).unwrap_or(-1);
             if dur > 0 {
-                s.inv.set(super::inventory::Inv::Armor, slot, damage_stack(a, 2, dur));
+                s.inv.set(super::inventory::Inv::Armor, slot, damage_worn(a, 2, dur));
                 let p = super::inventory::inventory_content(super::inventory::window::ARMOUR, &s.inv.armor, &shared.tables);
                 s.queue(p);
             }
@@ -883,8 +921,11 @@ pub fn thorns(s: &mut Session, shared: &Shared) -> f32 {
 }
 
 /// 防具の耐久を減らす（dragonfly: max(floor(dmg/4), 1)）。
-fn wear_armour(s: &mut Session, shared: &Shared, dmg: f32) {
+/// 頭に落ちる物（金床・落ちるブロック・鍾乳石）では、兜が傷の 4〜6 倍よけいに傷む（BDS 1.26.70.3: 10 で 44〜58・20 で 89〜105、
+/// ほかの防具は 2・5。Java の ItemStack.hurtAndBreak((int)(amount*4 + random*amount*2)) と同じ範囲）
+fn wear_armour(s: &mut Session, shared: &Shared, dmg: f32, on_head: bool) {
     let n = ((dmg / 4.0).floor() as i32).max(1);
+    let helmet = if on_head { (dmg * 4.0 + s.body.rng.f32() * dmg * 2.0) as i32 } else { 0 };
     let mut changed = false;
     for slot in 0..s.inv.armor.len() {
         let Some(a) = s.inv.armor[slot].clone() else { continue };
@@ -893,7 +934,8 @@ fn wear_armour(s: &mut Session, shared: &Shared, dmg: f32) {
         if info.durability <= 0 || shared.tables.name(a.id) == "minecraft:elytra" {
             continue;
         }
-        s.inv.set(super::inventory::Inv::Armor, slot, damage_stack(a, n, info.durability));
+        let n = if slot == 0 { n.saturating_add(helmet) } else { n };
+        s.inv.set(super::inventory::Inv::Armor, slot, damage_worn(a, n, info.durability));
         changed = true;
     }
     if changed {
@@ -903,12 +945,23 @@ fn wear_armour(s: &mut Session, shared: &Shared, dmg: f32) {
 }
 
 /// 耐久を n 減らした物（壊れたら None）。耐久力のエンチャントは確率で減らない（dragonfly と同じ 1/(lvl+1)）。
-pub fn damage_stack(mut st: super::items::Stack, n: i32, durability: i32) -> Option<super::items::Stack> {
+pub fn damage_stack(st: super::items::Stack, n: i32, durability: i32) -> Option<super::items::Stack> {
+    damage_stack_min(st, n, durability, 0.0)
+}
+
+/// 着ている防具の耐久を減らす。バニラの防具は耐久力が付いていても 60% + 40%/(lvl+1) で減る（BDS 1.26.70.3 の
+/// getDamageChance: 100・80・73・70。minecraft.wiki「Unbreaking」も同じ）。12/22 まで道具と同じ 1/(lvl+1) で、III だと約 2.8 倍長持ちした。
+/// アドオンの防具も同じ式にする（運営の決定 12/23。BDS の定義どおりなら、damage_chance を書いていない物には耐久力がまったく効かず 100% 減る）
+fn damage_worn(st: super::items::Stack, n: i32, durability: i32) -> Option<super::items::Stack> {
+    damage_stack_min(st, n, durability, 0.6)
+}
+
+fn damage_stack_min(mut st: super::items::Stack, n: i32, durability: i32, min: f32) -> Option<super::items::Stack> {
     let unbreaking = enchantments(&st).iter().find(|(id, _)| *id == 17).map(|e| e.1).unwrap_or(0);
     let mut n = n;
     if unbreaking > 0 {
         let mut r = super::items::Rng::new();
-        n = (0..n).filter(|_| r.f32() < 1.0 / (unbreaking as f32 + 1.0)).count() as i32;
+        n = (0..n).filter(|_| r.f32() < min + (1.0 - min) / (unbreaking as f32 + 1.0)).count() as i32;
     }
     let mut tag = st.nbt.clone().unwrap_or_default();
     let dmg = tag.int("Damage").unwrap_or(0) as i32 + n;
@@ -981,13 +1034,13 @@ pub fn hurt_raw(s: &mut Session, shared: &Shared, dmg: f32, raw: f32, src: Sourc
         return 0.0;
     }
     if !crate::script::active() {
-        return hurt_inner(s, shared, dmg, raw, src);
+        return hurt_inner(s, shared, dmg, raw, src).unwrap_or(0.0);
     }
     let key = src.key;
     let Some(dmg) = crate::script::events::player_hurt_before(s, dmg, key) else { return 0.0 };
     let dealt = hurt_inner(s, shared, dmg, raw, src);
     crate::script::events::player_hurt_after(s, dealt, key);
-    dealt
+    dealt.unwrap_or(0.0)
 }
 
 /// 殴った者の SetLastHurtBy（BDS は傷を受けるたびに送る。火や落下など殴った者の無い傷では送らない。12/8 BDS で撮った）
@@ -999,6 +1052,11 @@ fn send_hurt_by(s: &mut Session, src: &Source) {
         None => "minecraft:player".to_string(),
     };
     s.queue(crate::proto::packets::set_last_hurt_by(super::mobs::defs::actor_type(&id)));
+}
+
+/// 直前の傷の無敵の間か（スクリプトの applyDamage の返り値）
+pub fn in_iframe(s: &Session) -> bool {
+    !s.dead && s.body.age < s.body.immune_until && s.body.last_damage > 0.0
 }
 
 /// 傷 0 の当たり（attack 0 のモブが殴る）。BDS は体力を変えずに hurt（ActorEvent 2）・SetLastHurtBy・吹き飛ばしを出す
@@ -1019,19 +1077,19 @@ pub fn hurt_zero(s: &mut Session, src: &Source) -> bool {
     true
 }
 
-fn hurt_inner(s: &mut Session, shared: &Shared, dmg: f32, raw: f32, src: Source) -> f32 {
+fn hurt_inner(s: &mut Session, shared: &Shared, dmg: f32, raw: f32, src: Source) -> Option<f32> {
     if s.dead || !takes_damage(s) || dmg <= 0.0 {
-        return 0.0;
+        return None;
     }
     let rules = &shared.body.gamerules;
     if src.fire && (s.body.effects.has(effects::FIRE_RESISTANCE) || !rules.bool("firedamage")) {
-        return 0.0;
+        return None;
     }
     if (src.key == "death.attack.fall" && !rules.bool("falldamage")) || (src.key == "death.attack.drown" && !rules.bool("drowningdamage")) {
-        return 0.0;
+        return None;
     }
     if absorb(s, shared, dmg, &src) {
-        return 0.0;
+        return None;
     }
     let mut total = dmg - armour_reduction(s, shared, dmg, &src);
     if src.resistance {
@@ -1041,16 +1099,21 @@ fn hurt_inner(s: &mut Session, shared: &Shared, dmg: f32, raw: f32, src: Source)
         }
     }
     let total = total.max(0.0);
+    // 耐性 V で 0 になった傷も「当たった」（BDS 1.26.70.3: entityHurt が量 0 で出る）
+    let nullified = total <= 0.0 && src.resistance && s.body.effects.level(effects::RESISTANCE) >= 5;
     // karo の entityDamage（before）: 防具・耐性で減らした後の量を書き換え・取消（script/kevents_dmg.rs）
-    let Some(total) = crate::script::kevents_dmg::player_damage(s, dmg, total, src.key) else { return 0.0 };
-    // 無敵時間 10 tick: その間は前より大きい分だけ効く
+    let Some(total) = crate::script::kevents_dmg::player_damage(s, dmg, total, src.key) else { return None };
+    // 無敵時間 10 tick: その間は前より大きい分だけ効く。entityHurt の量もその差（BDS 1.26.70.3: 4 のあと 7 → 3）
     let mut left = total;
     if s.body.age < s.body.immune_until {
         left -= s.body.last_damage;
         if left <= 0.0 {
-            return 0.0;
+            return None;
         }
+    } else if left <= 0.0 && !nullified {
+        return None;
     }
+    let dealt = left;
     s.body.immune_until = s.body.age + 10;
     s.body.last_damage = total;
     if s.body.absorption > 0.0 {
@@ -1082,16 +1145,16 @@ fn hurt_inner(s: &mut Session, shared: &Shared, dmg: f32, raw: f32, src: Source)
         die(s, shared, &src);
         // 死ぬ傷では防具は傷まない。前は死ぬ前に傷めていたので、ハンターの大きな傷（数千）で着ている 4 点が 1 回で壊れ、
         // keepInventory で生き返ると防具だけ無くなっていた（12/19 #1595）。
-        return total;
+        return Some(dealt);
     }
     // 防具の傷み: 書き換え前の量（raw）÷4 の切り捨て・最低 1・上限なし。生き残ったとき（トーテムで助かったときを含む）だけ。
     // BDS 1.26.70.3 で測った（tools/armor-wear/。ダイヤ 8→2・耐性で 0 にした 800→200・独自防具 10000→4 点とも壊れる・
     // 死ぬ 80/800/10000 は 0・トーテムで助かった 800 は 200・before で 40→2 にしても 10・12→15 にしても 3・magic は 0）。
     // minecraft.wiki「Armor」の Durability: 防具で防げる傷は、4 につき 1（切り捨て・最低 1）各防具の耐久を減らす。
     if src.armour {
-        wear_armour(s, shared, raw);
+        wear_armour(s, shared, raw, from_above(src.key));
     }
-    total
+    Some(dealt)
 }
 
 /// 不死のトーテム（利き手かオフハンド）。奈落では効かない。
@@ -2119,8 +2182,11 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
         for bz in z0..=z1 {
             for by in y0..=y1 {
                 let h = get([bx, by, bz]);
-                let Some(k) = kinds.get(&h) else { continue };
                 let inside = bx == x.floor() as i32 && bz == z.floor() as i32;
+                let Some(k) = kinds.get(&h) else {
+                    env.snow |= inside && h != shared.air && shared.blocks.by_hash(h).is_some_and(|b| b.name == "minecraft:powder_snow");
+                    continue;
+                };
                 match *k {
                     // 溶岩は体の箱がかかるマスなら（12/12 資源4: 流れた溶岩の端で燃えないかの指摘。前は足の高さだけ広く見ていた）
                     Kind::Lava => env.lava |= touches(bx, bz),
@@ -2128,7 +2194,10 @@ fn look_around(s: &Session, shared: &Shared) -> Env {
                     Kind::CauldronLava if by == y0 && inside => env.lava = true,
                     Kind::CauldronWater if by == y0 && inside => env.cauldron = Some([bx, by, bz]),
                     // 火は体の箱（幅 0.6）がかかるマスなら燃える（12/12 資源4: ブロックの端に立つと燃えなかった）。焚き火は真ん中で踏んだときだけ
-                    Kind::Fire(d) if touches(bx, bz) => env.fire = env.fire.max(d),
+                    Kind::Fire(d) if touches(bx, bz) => {
+                        env.fire = env.fire.max(d);
+                        env.flame = true;
+                    }
                     // 水を含んだ焚き火では燃えない（BDS 1.26.70.3: 水の中に置いた焚き火に入っても傷を受けなかった）
                     Kind::Campfire(d) if inside && !wet_l1([bx, by, bz]) => env.fire = env.fire.max(d),
                     Kind::Cactus => env.cactus = true,
@@ -2233,10 +2302,13 @@ fn tick_one(s: &mut Session, shared: &Shared) {
             s.body.using = None;
         }
     }
-    // 凍え（凍結の効果。1.26.70）
-    if s.body.effects.freeze > 0 || s.body.effects.has(effects::FREEZING) {
+    // 凍え（凍結の効果。1.26.70・粉雪）。粉雪は 1 つ前の tick に見た周り（look_around）で決める。
+    // 革の防具を 1 つでも着ていれば粉雪では凍えない（https://minecraft.wiki/w/Powder_Snow）
+    let snow = s.body.env.snow && takes_damage(s) && !matches!(shared.body.gamerules.get("freezedamage"), Some(crate::game::survival::RuleValue::Bool(false)))
+        && !s.inv.armor.iter().flatten().any(|a| shared.tables.name(a.id).starts_with("minecraft:leather_"));
+    if snow || s.body.effects.freeze > 0 || s.body.effects.has(effects::FREEZING) {
         let mut ap = effects::Applied::default();
-        if s.body.effects.tick_freeze(s.body.fire_ticks > 0, s.tick, &mut ap) {
+        if s.body.effects.tick_freeze_in(snow, s.body.fire_ticks > 0, s.tick, &mut ap) {
             s.body.send_move = true;
         }
         for (d, key, _) in ap.hurt {
@@ -2256,6 +2328,9 @@ fn tick_one(s: &mut Session, shared: &Shared) {
         }
         for (d, key, _) in ap.hurt {
             hurt(s, shared, d, Source::new(key, false, true, false));
+        }
+        if let Some((food, sat)) = ap.saturate {
+            saturate(s, food, sat);
         }
         if ap.exhaust > 0.0 {
             exhaust(s, shared, ap.exhaust);
@@ -2285,11 +2360,11 @@ fn tick_one(s: &mut Session, shared: &Shared) {
         if s.body.food >= 18 && natural {
             regenerate(s, shared, !peaceful);
         } else if s.body.food == 0 && takes_damage(s) {
-            // 飢え: イージーは 10・ノーマルは 2 まで、ハードは死ぬまで（dragonfly の StarvationHealthLimit）
+            // 飢え: イージーは 10・ノーマルは 1 まで、ハードは死ぬまで（BDS 1.26.70.3: ノーマルで体力 2 → 1 で止まる）
             let limit = match diff {
                 0 => 20.0,
                 1 => 10.0,
-                2 => 2.0,
+                2 => 1.0,
                 _ => -1.0,
             };
             if s.health > limit {
@@ -2297,7 +2372,11 @@ fn tick_one(s: &mut Session, shared: &Shared) {
             }
         }
     }
-    s.body.food_tick = if ft >= 80 { 1 } else { ft + 1 };
+    hunger_step(&mut s.body);
+    // 回復・飢えの 80 tick は、条件（18 以上で減っている・満腹度 0）がそろってから数える（BDS 1.26.70.3: 満腹度を 0 にして 81 tick めに最初の飢え。
+    // 前は世界の拍子で 80 tick ごとに来て、傷を受けてすぐ回復することがあった）
+    let counting = peaceful || s.body.food == 0 || (s.body.food >= 18 && natural && s.health < s.body.max_health());
+    s.body.food_tick = if !counting { 2 } else if ft >= 80 { 1 } else { ft + 1 };
     if !takes_damage(s) {
         s.body.fire_ticks = 0;
         if s.body.air != s.body.max_air {
@@ -2320,14 +2399,16 @@ fn tick_one(s: &mut Session, shared: &Shared) {
         hurt(s, shared, 4.0, Source::void());
     }
     if env.lava {
-        // player.json の hurt_on_condition: 溶岩 4/tick（無敵時間で 0.5 秒に 1 回）・15 秒燃える（dragonfly）
+        // player.json の hurt_on_condition: 溶岩 4/tick（無敵時間で 0.5 秒に 1 回）・出たあと 8 秒燃える（BDS 1.26.70.3: 出たあと 7 回・残り 159 tick。前は 15 秒だった）
         // 溶岩・マグマは防具で減る（BDS で鉄の防具: /damage lava 10 → 6・溶岩に 2 秒 12 → 9.6）
         hurt(s, shared, 4.0, Source::new("death.attack.lava", true, true, true));
-        set_on_fire(s, 300);
+        set_on_fire(s, 160);
     }
     if env.fire > 0.0 {
-        hurt(s, shared, env.fire, Source::new("death.attack.inFire", false, true, true));
-        if s.body.fire_ticks < 160 {
+        // 火・焚き火は防具で減る（BDS 1.26.70.3: 鉄の防具で火 1 → 0.42。火だるまの 1 は減らない）
+        hurt(s, shared, env.fire, Source::new("death.attack.inFire", true, true, true));
+        // 焚き火は触れている間だけで、燃え移らない（BDS 1.26.70.3: 魂の焚き火も。人・牛・クリーパー）
+        if env.flame && s.body.fire_ticks < 160 {
             set_on_fire(s, 160);
         }
     }
@@ -2360,7 +2441,8 @@ fn tick_one(s: &mut Session, shared: &Shared) {
             eprintln!("窒息: {} 目 {:?} ブロック {:?} {}", s.identity.display_name, s.position, ep, shared.blocks.by_hash(h).map(|b| b.name.as_str()).unwrap_or("?"));
         }
         // BDS: 埋まって 5 tick 後から 2 ずつ（無敵時間で 0.5 秒に 1 回。難易度で変わらない）
-        hurt(s, shared, 2.0, Source::new("death.attack.inWall", false, false, false));
+        // 耐性・防護は効く（BDS 1.26.70.3: 埋まった牛に耐性 II で 2 → 1.2）
+        hurt(s, shared, 2.0, Source::new("death.attack.inWall", false, true, false));
     }
     // 燃える: 1 秒に 1。水に入ったら消える
     if s.body.fire_ticks > 0 {
@@ -2371,8 +2453,11 @@ fn tick_one(s: &mut Session, shared: &Shared) {
             s.body.fire_ticks = 0;
             s.body.douse = Some(c);
         } else {
+            // 減らす前の残りが 20 の倍数なら 1（BDS 1.26.70.3: setOnFire(8) はすぐ 1 回め、あと 20 tick ごとに合わせて 8 回。
+            // 火の中では毎 tick 160 に戻るので、鉄の防具なら火 0.42 のあとに火だるまの差 0.58 も入る）
+            let burn = s.body.fire_ticks % 20 == 0;
             s.body.fire_ticks -= 1;
-            if s.body.fire_ticks % 20 == 0 {
+            if burn {
                 hurt(s, shared, 1.0, Source::new("death.attack.onFire", false, true, true));
             }
         }
@@ -2402,7 +2487,8 @@ fn tick_one(s: &mut Session, shared: &Shared) {
             s.body.air -= 1;
             if s.body.air <= -20 {
                 s.body.air = 0;
-                hurt(s, shared, 2.0, Source::new("death.attack.drown", false, false, false));
+                // 耐性・防護は効く（BDS 1.26.70.3 の applyDamage drowning 10: 耐性 II で 6・防護 IV×4 で 3.6）
+                hurt(s, shared, 2.0, Source::new("death.attack.drown", false, true, false));
             }
         }
     } else if s.body.air < s.body.max_air {
@@ -2424,6 +2510,10 @@ pub fn set_on_fire(s: &mut Session, ticks: i32) {
     if s.body.effects.has(effects::FIRE_RESISTANCE) || !takes_damage(s) {
         return;
     }
+    // 火炎耐性は燃える時間も縮める: 着ている分の合計 1 段につき 15%（BDS 1.26.70.3 の setOnFire(8): 胴だけ IV で 64 tick・
+    // 4 つとも IV なら燃えない）
+    let lvl: i32 = s.inv.armor.iter().flatten().map(|a| super::enchant::level(a, 1)).sum();
+    let ticks = (ticks as f32 * (1.0 - 0.15 * lvl as f32).max(0.0)) as i32;
     s.body.fire_ticks = s.body.fire_ticks.max(ticks);
 }
 
@@ -2456,7 +2546,7 @@ fn apply_instant(s: &mut Session, shared: &Shared, e: &Effect) {
         effects::INSTANT_DAMAGE => {
             hurt(s, shared, (3i32 << lvl) as f32, Source::new("death.attack.magic", false, true, false));
         }
-        effects::SATURATION => saturate(s, lvl, 2.0 * lvl as f32),
+        effects::SATURATION => saturate(s, lvl, 0.0),
         _ => {}
     }
 }
@@ -2509,14 +2599,20 @@ impl Session {
         if self.dead {
             return false;
         }
-        let Some(ticks) = crate::script::events::effect_before(|| crate::script::events::pdesc(self), id, ticks) else { return false };
+        // もう付いている効果の付け直しでは、effectAdd は before も after も出ない。即時の効果は出る（BDS 1.26.70.3）
+        let had = self.body.effects.list.iter().any(|e| e.id == id);
+        let Some(ticks) = (if had { Some(ticks) } else { crate::script::events::effect_before(|| crate::script::events::pdesc(self), id, ticks) }) else { return false };
         let e = Effect { id, amplifier: amplifier.clamp(0, 255), ticks, age: 0, particles: show_particles, ambient: false };
-        if effects::is_instant(id) {
+        // 満腹は長さがあれば毎 tick 効く（effects.rs の tick）
+        if effects::is_instant(id) && !(id == effects::SATURATION && ticks > 1) {
+            if crate::script::events::wants(crate::script::events::k::EFFECT) {
+                crate::script::events::effect_added(crate::script::events::pdesc(self), id, e.amplifier, ticks);
+            }
             self.body.pending_instant.push(e);
             return true;
         }
         let Some((new, old)) = self.body.effects.add(e) else { return false };
-        if crate::script::events::wants(crate::script::events::k::EFFECT) {
+        if !had && crate::script::events::wants(crate::script::events::k::EFFECT) {
             crate::script::events::effect_added(crate::script::events::pdesc(self), new.id, new.amplifier, new.ticks);
         }
         // 同じ効果の付け直し（ビーコンの 4 秒ごとなど）は「変える」(2) だけ送る。前は外す→付けるを送り、

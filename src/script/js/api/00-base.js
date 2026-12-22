@@ -92,18 +92,18 @@
     }
     // フォームの文字（文字はそのまま、RawMessage は rawtext のオブジェクト）
     const formText = (t) => (t === undefined || t === null ? "" : typeof t === "string" ? t : JSON.parse(rawJson(t)));
-    class KaroError extends Error { constructor(m) { super(m); this.name = "Error"; } }
+    const KaroError = Error; // BDS の素の失敗は Error そのもの（constructor.name も Error。12/22）
     const invalid = (what) => { throw new KaroError(`Failed to call function on invalid object: ${what}`); };
 
     // ---- 予定（system.run など。ゲームの tick で進める） ----
-    let currentTick = 0;
+    let currentTick = 0, inJob = false; // inJob: runJob の仕事を回している最中
     let nextRunId = 1;
     const runs = new Map(); // id → {at, every, fn}
     const jobs = new Map(); // id → generator
     function schedule(fn, delay, every) {
         if (typeof fn !== "function") throw new TypeError("callback is not a function");
         const id = nextRunId++;
-        runs.set(id, { at: currentTick + Math.max(1, Math.floor(delay || 0)), every, fn });
+        runs.set(id, { at: currentTick + Math.max(inJob ? 0 : 1, Math.floor(delay || 0)), every, fn });
         return id;
     }
 

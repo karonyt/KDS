@@ -56,6 +56,11 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>, rng: &mut Rng) {
             m.ai.path.clear();
         }
         Brain::Animal | Brain::Idle => {
+            // イルカは殴り返す（考えは mobfight.rs の think。BDS 1.26.70.3: 3・20 tick ごと）
+            if by.is_some() && d.id == "minecraft:dolphin" {
+                m.ai.target = by;
+                m.ai.angry_until = m.age + 500;
+            }
             if d.panic > 0.0 {
                 m.ai.panic_until = m.age + 60 + (rng.next() % 40);
                 m.ai.goal = None;
@@ -197,6 +202,11 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
         face(m);
         return;
     }
+    // モブを狩るウーパールーパー（mobfight.rs）
+    if super::mobfight::think(m, c) {
+        face(m);
+        return;
+    }
     // 決まった振る舞いのモブ（newmob.rs）
     if d.special != super::newmob::Special::None && super::newmob::think(m, c) {
         face(m);
@@ -204,6 +214,15 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
     }
     // 行動パックの独自モブ（custom_ai.rs）
     if d.bpx.is_some() && super::custom_ai::think(m, c) {
+        face(m);
+        return;
+    }
+    // 恋をしたホグリン: 相手へ寄るのが、人を殴るより先（hoglin.json の breed の priority 3 < melee_box_attack 4。BDS 1.26.70.3 は人が隣にいても
+    // 子が生まれた。前は人を殴り続けて寄らず、生まれなかった）
+    if m.love > 0 && m.ai.mate.is_some() && d.brain == Brain::Melee && d.breed.is_some() {
+        if let Some((to, sp)) = m.ai.goal {
+            go_to(m, c, to, sp);
+        }
         face(m);
         return;
     }
@@ -504,7 +523,7 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                 // 逆だと麦を持ったままの人に 2 頭とも付いて行き、2 ブロックまで寄らずに子が生まれない
             } else if tempt(m, c) {
                 // 食べ物を持った人に付いて行く
-            } else if m.ai.follow.is_some() || m.leash.is_some() || m.knot.is_some() {
+            } else if m.ai.follow.is_some() || m.leash.is_some() || m.knot.is_some() || m.knot_wait.is_some() {
                 // 親・リードへ（life.rs が goal を決める）
             } else if d.id == "minecraft:iron_golem" && m.ai.goal.is_some() && (m.ai.x.prey.is_some() || m.ai.x.owner.is_some()) {
                 // アイアンゴーレムが敵・怒っている人へ向かう（golem.rs が goal を置く）: 道を探して歩く。
@@ -1014,7 +1033,7 @@ pub(super) fn chase_and_hit_dmg(m: &mut Mob, c: &mut Ctx, p: &PlayerView, dmg: f
     // アイアンゴーレム（幅 1.4）は正面 1.80 で当たり 1.82 で当たらない・斜め 1.7/1.7（2.4）で当たる、ゾグリン（幅 1.4・高さ 1.4）も 1.80/1.85、
     // ウィザースケルトン（0.72）は 1.45/1.5、ゾンビ（0.6）は 1.35/1.42。12/13 までは丸く 幅/2 + 1.3 で、ゴーレムは 2.0 まで届いていた
     // スライム・マグマキューブは area_attack（damage_range 0.15・BDS slime.json）: 体に触れたときだけ。0.8 も広げると離れた所から連続で殴っていた（12/16 運営）
-    let reach = if super::slime::is_slime(m) { d.width / 2.0 + 0.15 + 0.3 } else { d.width / 2.0 + 0.8 + 0.3 };
+    let reach = if super::slime::is_slime(m) { d.width / 2.0 + 0.15 + p.half } else { d.width / 2.0 + 0.8 + p.half };
     let h = hdist2(m.pos, p.feet).sqrt();
     let vy = p.feet[1] - m.pos[1];
     if (p.feet[0] - m.pos[0]).abs() <= reach && (p.feet[2] - m.pos[2]).abs() <= reach && vy > -1.5 && vy < d.height.max(1.5) {
@@ -1109,7 +1128,7 @@ pub(super) fn random_spot(m: &Mob, c: &mut Ctx, r: i32, ry: i32) -> Option<[f32;
         }
         return None;
     }
-    let tall = (d.height.ceil() as i32).clamp(1, 3);
+    let tall = (m.size().1.ceil() as i32).clamp(1, 3);
     let animal = d.brain == Brain::Animal;
     let mut best: Option<([i32; 3], i32)> = None;
     for _ in 0..10 {
@@ -1146,7 +1165,7 @@ fn waypoint_reach(width: f32) -> f32 {
 pub(super) fn go_to(m: &mut Mob, c: &mut Ctx, to: [f32; 3], speed: f32) {
     let d = m.def();
     // 道の点は体の幅のマスの四角の角（幅 1 なら今までどおり floor。path::node_of）
-    let (bw, bh) = super::body_box(d);
+    let (bw, bh) = super::body_box(m);
     let wide = path::wide_of(bw);
     let goal_b = path::node_of(to, wide);
     m.ai.goal = Some((to, speed));
@@ -1243,7 +1262,7 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
         return;
     }
     let Some((goal, mult)) = m.ai.goal else { return };
-    let (bw, _) = super::body_box(d);
+    let (bw, _) = super::body_box(m);
     let wide = path::wide_of(bw);
     let reach = waypoint_reach(bw);
     // クモ（Java の WallClimberNavigation）: 道が行き先まで届かなくても、道の終わりから行き先へまっすぐ向かい、壁は登る
@@ -1382,6 +1401,23 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
         m.vel[1] = 0.42;
         m.ai.jump_cd = 10;
     }
+    // くぼみのあるブロック（堆肥箱・大釜・ホッパー）の中にいる: 縁を跳び越えて出る。次の点が同じ高さなので上の条件では跳ばず、中で押し続けたままだった。
+    // BDS 1.26.70.3 の実測（12/23 Karo1545dA）: 堆肥箱・大釜の中に置いた村人 6 人は 0〜18 秒で自分で出た。KDS は 60 秒で 1 人も出なかった（#1545 資源1 の農民）
+    if d.custom.is_none() && m.on_ground && m.ai.jump_cd == 0 && m.vel[1] <= 0.0 {
+        let foot = [m.pos[0].floor() as i32, (m.pos[1] + 0.01).floor() as i32, m.pos[2].floor() as i32];
+        let other = next[0].floor() as i32 != foot[0] || next[2].floor() as i32 != foot[2];
+        let rim = c.t.boxes(c.sh, foot).iter().map(|b| b[4]).fold(0.0f32, f32::max) - (m.pos[1] - foot[1] as f32);
+        if other && rim > 0.6 && rim <= 1.0 {
+            m.vel[1] = 0.42;
+            m.ai.jump_cd = 10;
+        }
+    }
+}
+
+/// 浮くモブが水面から沈める深さ。目が水の上に出るだけ浅くする（BDS 1.26.70.3 の 4 マスの深さの水で測った 12/22: 子猫・子ギツネ・
+/// 子ヤマネコも溺れない。前は大きさに関係なく 0.6 で、目の高さ 0.24 の子猫はずっと目が水の中だった）
+pub(super) fn float_depth(m: &Mob, h: f32) -> f32 {
+    if m.def().custom.is_some() { 0.6 } else { (h * 0.85 - 0.14).clamp(0.05, 0.6) }
 }
 
 /// 水の中で浮くか（BDS の定義 data/vanilla/1.26.66/bp/entities で behavior.float を持つ 49 種類。ゾンビ・スケルトン・ゾンビピグリン・
@@ -1395,7 +1431,7 @@ pub(super) fn floats(d: &super::defs::MobDef) -> bool {
         "allay" | "armadillo" | "bat" | "bee" | "blaze" | "breeze" | "camel" | "camel_husk" | "cat" | "cave_spider" | "chicken" | "cow" | "creaking" | "creeper"
             | "donkey" | "enderman" | "endermite" | "evocation_illager" | "evoker" | "fox" | "ghast" | "goat" | "happy_ghast" | "horse" | "llama" | "mooshroom" | "mule"
             | "ocelot" | "panda" | "parrot" | "pig" | "pillager" | "polar_bear" | "rabbit" | "ravager" | "sheep" | "silverfish" | "sniffer" | "spider"
-            | "trader_llama" | "vex" | "villager" | "villager_v2" | "vindicator" | "wandering_trader" | "warden" | "witch" | "wither" | "wolf" | "zombie_horse"
+            | "slime" | "sulfur_cube" | "trader_llama" | "vex" | "villager" | "villager_v2" | "vindicator" | "wandering_trader" | "warden" | "witch" | "wither" | "wolf" | "zombie_horse"
     )
 }
 

@@ -129,9 +129,13 @@ pub fn open_for(w: &mut W, npc: u64, player: crate::nethernet::server::ConnId, t
 pub fn command(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     match a.next().as_deref() {
         Some("open") => {
-            let Some(npcs) = targets(w, ctx, a, o, false) else { return };
+            // 合う相手がいなければ npcNotFound も（12/22 BDS）
+            let Some(npcs) = targets(w, ctx, a, o, false) else { return o.err("commands.dialogue.npcNotFound", vec![]) };
             // NPC でない相手（プレイヤー等）は noNpcComponent（12/8 BDS で確かめた）
             let Some(Ent::Mob(npc)) = npcs.first().copied() else { return o.err("commands.dialogue.noNpcComponent", vec![]) };
+            if w.type_id(Ent::Mob(npc)) != super::mobs::npc::ID && w.ents.mobs.list.get(&npc).is_some_and(|m| m.def().custom.is_none()) {
+                return o.err("commands.dialogue.noNpcComponent", vec![]);
+            }
             let Some(ps) = player_targets(w, ctx, a, o, false) else { return };
             let tag = a.next().or_else(|| NPC_SCENE.lock().unwrap().as_ref().and_then(|m| m.get(&npc).cloned()));
             // 場面なし: その NPC 自身の画面（BDS 1.26.70.3: NpcDialogue open・空の文字、commands.dialogue.success [人の名前]）
@@ -155,6 +159,10 @@ pub fn command(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         Some("change") => {
             let Some(npcs) = targets(w, ctx, a, o, false) else { return };
             let Some(tag) = a.next() else { return syntax(a, o) };
+            let has_npc = npcs.iter().any(|e| matches!(e, Ent::Mob(r) if w.type_id(*e) == super::mobs::npc::ID || w.ents.mobs.list.get(r).is_some_and(|m| m.def().custom.is_some())));
+            if !has_npc {
+                return o.err("commands.dialogue.noNpcComponent", vec![]);
+            }
             if scene(&tag).is_none() {
                 return o.err("commands.dialogue.invalidScene", vec![]);
             }

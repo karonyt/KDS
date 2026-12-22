@@ -148,7 +148,121 @@ pub fn light(tk: &mut Tk, p: [i32; 3]) -> u8 {
     s.max(block(tk, p))
 }
 
+/// 作物が育つ明るさ（9）
+const GROW: u8 = 9;
+
+/// 次元ごとの、横にも広がる光の覚え（モブの湧きと同じ計算。サブチャンクごとに覚え、光の変わる変化のときだけ捨てる）
+static SPREAD: std::sync::LazyLock<std::sync::Mutex<[crate::game::mobs::light::Light; 3]>> = std::sync::LazyLock::new(Default::default);
+
+/// 横からも回り込む空の光（0〜15。時刻・天気は引かない）
+fn spread(tk: &mut Tk, p: [i32; 3]) -> u8 {
+    let Some(slot) = usize::try_from(tk.w.dim).ok().filter(|&d| d < 3) else { return 0 };
+    let mut g = SPREAD.lock().unwrap();
+    g[slot].sync(tk.sh, Some(tk.w));
+    g[slot].at(tk.sh, tk.w, p).0 as u8
+}
+
+/// light と同じ（時刻を見ない）。真上がふさがって暗いときは、横から回り込む空の光も見る
+pub fn light_side(tk: &mut Tk, p: [i32; 3]) -> u8 {
+    let l = light(tk, p);
+    if l >= GROW || !crate::game::dim::has_sky(tk.w.dim) { l } else { l.max(spread(tk, p)) }
+}
+
 /// 空が見えるか（雨が当たるか）
 pub fn sees_sky(tk: &mut Tk, p: [i32; 3]) -> bool {
     sky(tk, p) >= 15
+}
+
+/// 今の明るさ（空の光から時刻と雨の分を引く。夜は 4）。空の光の無い次元（エンドなど）では空の分は 0。
+/// BDS 1.26.70.3（12/22・bp/Ticknt。夜の野外で randomtickspeed 100 を 800 tick）: 小麦・樫の苗木・草の広がりは 1 つも進まず、
+/// スイートベリー・菌糸・マングローブの芽は進んだ。前は時刻を見ず、作物が夜も育っていた（12/22 まで）
+/// 真上が石で横の開いた畑（12/23・Karo1223N）: BDS は昼も昼の雨でも育つ（奥行き 3〜5 マス）。前の KDS は真上だけを見て 1 つも育たなかった。
+/// 横の光は、足りないときだけ・横の光で足りうる時刻だけ計算する
+pub fn now(tk: &mut Tk, p: [i32; 3]) -> u8 {
+    let mut lv = 0;
+    let s = if crate::game::dim::has_sky(tk.w.dim) {
+        lv = crate::game::mobs::spawn::sky_level(tk.sh.time.load(std::sync::atomic::Ordering::Relaxed), tk.sh.ws.weather.lock().unwrap().rain);
+        crate::game::mobs::spawn::sky_now(sky(tk, p) as i32, lv) as u8
+    } else {
+        0
+    };
+    if s >= 15 {
+        return 15;
+    }
+    let l = s.max(block(tk, p));
+    if l >= GROW || crate::game::mobs::spawn::sky_now(14, lv) < GROW as i32 || !crate::game::dim::has_sky(tk.w.dim) {
+        return l;
+    }
+    l.max(crate::game::mobs::spawn::sky_now(spread(tk, p) as i32, lv) as u8)
+}
+
+/// 横にも広がる空の光（0〜15。時刻・天気は引かない）。真上が開いていれば 15、ふさがっていれば 14 マス先までたどる。
+/// 日照センサーの分（12/22 BDS 1.26.70.3: 上に石を 1 つ置いたセンサーの昼は 14。屋内では 0。前の KDS は屋内でも 15 だった）
+pub fn sky_spread(shared: &crate::game::session::Shared, w: &crate::world::source::KwfWorld, p: [i32; 3]) -> u8 {
+    use std::collections::HashMap;
+    let k = super::kind::kinds(shared);
+    let (ylo, yhi) = crate::world::terrain_gen::y_cur();
+    let lo = (p[1] - 14).max(ylo);
+    // 列ごとの、下から順のブロックの光の減り（lo〜てっぺん）と、上からの光
+    struct Col {
+        dim: Vec<u8>,
+        sky: Vec<u8>,
+    }
+    let top = (p[1] + SKY_SCAN).min(yhi - 1);
+    let load = |x: i32, z: i32| -> Col {
+        let v = w.read_box([x, lo, z], [x, top, z], &shared.blocks, shared.air, shared.fallback_block);
+        let dim: Vec<u8> = v.iter().map(|&r| if r == shared.air { 0 } else { k.get(r).diffuse.min(15) }).collect();
+        let mut sky = vec![0u8; dim.len()];
+        let mut l = 15u8;
+        for i in (0..dim.len()).rev() {
+            l = l.saturating_sub(dim[i]);
+            sky[i] = l;
+        }
+        Col { dim, sky }
+    };
+    let mut cols: HashMap<(i32, i32), Col> = HashMap::new();
+    let up = (p[1] + 1 - lo) as usize;
+    let c = cols.entry((p[0], p[2])).or_insert_with(|| load(p[0], p[2]));
+    // センサー自身の形は光を止めない: 真上の光をそのまま受ける
+    let mut best = c.sky.get(up).copied().unwrap_or(15);
+    if best >= 14 {
+        return best;
+    }
+    // 近い順にたどる（減りは 1 マス 1、葉・水などはその分）
+    let mut seen: HashMap<[i32; 3], u8> = HashMap::from([(p, 0)]);
+    let mut rings: Vec<Vec<[i32; 3]>> = vec![vec![]; 16];
+    rings[0].push(p);
+    for cost in 0..15u8 {
+        if 15 - cost <= best {
+            break;
+        }
+        let mut i = 0;
+        while i < rings[cost as usize].len() {
+            let q = rings[cost as usize][i];
+            i += 1;
+            if seen.get(&q).is_some_and(|&c| c < cost) {
+                continue;
+            }
+            for f in super::FACES {
+                let n = super::add(q, f);
+                if n[1] < lo || n[1] > top {
+                    continue;
+                }
+                let c = cols.entry((n[0], n[2])).or_insert_with(|| load(n[0], n[2]));
+                let y = (n[1] - lo) as usize;
+                let (d, s) = (c.dim[y], c.sky[y]);
+                if d >= 15 {
+                    continue;
+                }
+                // q へ入ってくる光 = n の光 − 1（q 自身の減りは cost に入れてある）
+                best = best.max(s.saturating_sub(cost + 1));
+                let nc = cost + d.max(1);
+                if nc < 15 && seen.get(&n).is_none_or(|&o| nc < o) {
+                    seen.insert(n, nc);
+                    rings[nc as usize].push(n);
+                }
+            }
+        }
+    }
+    best
 }

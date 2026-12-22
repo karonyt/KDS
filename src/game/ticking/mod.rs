@@ -18,7 +18,11 @@ pub mod kind;
 pub mod light;
 pub mod liquid;
 pub mod nature;
+pub mod bubble;
+pub mod plants;
 pub mod save;
+pub mod shot;
+pub mod storm;
 pub mod scaffold;
 pub mod portal;
 pub mod sulfur;
@@ -175,6 +179,12 @@ impl<'a> Tk<'a> {
     pub fn air(&self) -> u32 {
         self.k.air
     }
+    /// 同じ物の予約がもうあれば足さない（待ち時間を延ばさない）
+    pub fn schedule_once(&mut self, p: [i32; 3], rid: u32, delay: u64) {
+        if !self.q.furthest.contains_key(&(p, rid)) {
+            self.q.schedule(p, rid, self.now, delay);
+        }
+    }
     /// 読んだ写しを捨てる（ほかの仕組みがブロックを変えたあと）
     pub fn forget(&mut self) {
         self.cache.clear();
@@ -238,7 +248,7 @@ impl<'a> Tk<'a> {
     /// 2 層目が無くても水の中のブロック（昆布・海草）
     pub fn always_wet(&self, a: u32) -> bool {
         let i = self.info(a);
-        i.k == K::Kelp || (i.disp == 2 && crate::game::blocks::state::short(&self.sh.blocks, a) == "seagrass")
+        matches!(i.k, K::Kelp | K::Bubble) || (i.disp == 2 && crate::game::blocks::state::short(&self.sh.blocks, a) == "seagrass")
     }
 
     pub fn schedule(&mut self, p: [i32; 3], rid: u32, delay: u64) {
@@ -310,9 +320,9 @@ impl<'a> Tk<'a> {
     }
 
     /// 支えの確かめ・隣で決まる形（src/game/blocks の can_stay と derive）。
-    pub fn support(&mut self, p: [i32; 3]) {
+    pub fn support(&mut self, p: [i32; 3], changed: [i32; 3]) {
         let n = self.n_set;
-        super::blocks::support_check(self.sessions, self.sh, p, self.out, self.ents, self.rng);
+        super::blocks::support_check(self.sessions, self.sh, p, changed, self.out, self.ents, self.rng);
         let _ = n;
         self.cache.remove(&p);
         for f in FACES {
@@ -434,6 +444,14 @@ impl Ticker {
         frost::walkers(&mut tk);
         // 大きなドリップリーフの傾き始め（乗った人・モブ・飛び道具）
         dripleaf::walkers(&mut tk);
+        // 飛び道具で割れるブロック・雷雨の落雷
+        shot::tick(&mut tk);
+        // 雷雨の自然の落雷（統合版の仕様。12/22 かろん「落ちるのが仕様なんじゃないの」）。止めるときは KARO_NATURAL_LIGHTNING=0
+        static STORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *STORM.get_or_init(|| !std::env::var("KARO_NATURAL_LIGHTNING").is_ok_and(|v| v == "0")) {
+            storm::tick(&mut tk, &near);
+        }
+        storm::fires(&mut tk);
         // 2. ランダム tick
         let speed = super::world_state::rule_int(&shared.body.gamerules, "randomtickspeed", 1);
         let mut n_random = 0;
@@ -585,7 +603,7 @@ fn cause_of(k: K) -> u8 {
     match k {
         K::Liquid { .. } => kb::FLUID,
         K::Fire | K::SoulFire => kb::FIRE,
-        K::Crop { .. } | K::Stem { .. } | K::Cane | K::Cactus | K::Bamboo | K::BambooSapling | K::Kelp | K::Wart | K::Cocoa | K::Berry | K::Sapling(_) | K::Grass | K::Mycelium | K::Vine => kb::GROW,
+        K::Crop { .. } | K::Stem { .. } | K::Cane | K::Cactus | K::Bamboo | K::BambooSapling | K::Kelp | K::Wart | K::Cocoa | K::Berry | K::Sapling(_) | K::Grass | K::Mycelium | K::Vine | K::Mushroom | K::ChorusFlower | K::Propagule => kb::GROW,
         K::Leaves => kb::LEAF_DECAY,
         K::Ice | K::FrostedIce | K::Snow => kb::MELT,
         _ => kb::NONE,
@@ -603,6 +621,12 @@ fn scheduled(tk: &mut Tk, p: [i32; 3], rid: u32) {
         return;
     };
     tk.kc = cause_of(tk.info(r).k);
+    if r == a && tk.info(a).k == K::Bubble {
+        bubble::scheduled(tk, p, a);
+        if tk.get(p) != a {
+            return;
+        }
+    }
     // 2 層目の無い昆布・海草は水源として隣へ流れる（wet_plant_neighbour が予約した tick）
     if r == a && b == tk.k.air && tk.always_wet(a) {
         tk.kc = KB_FLUID;
@@ -615,7 +639,10 @@ fn scheduled(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Cauldron => cauldron::rain_tick(tk, p, r),
         K::Sulfur => sulfur::scheduled(tk, p, r),
         K::FrostedIce => frost::scheduled(tk, p, r),
+        K::Coral(_) => nature::coral_dies(tk, p, r),
         K::Dripleaf => dripleaf::scheduled(tk, p, r),
+        K::Eyeblossom => plants::eyeblossom(tk, p, r),
+        K::Ghast => plants::ghast_step(tk, p, r),
         _ => {}
     }
 }
@@ -631,7 +658,8 @@ fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
         k => cause_of(k),
     };
     match tk.info(rid).k {
-        K::Crop { beet } => grow::crop_random(tk, p, rid, beet),
+        K::Crop { .. } => grow::crop_random(tk, p, rid),
+        K::Pitcher => grow::pitcher_random(tk, p, rid),
         K::Stem { melon } => grow::stem_random(tk, p, rid, melon),
         K::Cane => grow::cane_random(tk, p, rid),
         K::Cactus => grow::cactus_random(tk, p, rid),
@@ -660,6 +688,14 @@ fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Dripstone => nature::dripstone_random(tk, p, rid),
         K::Cauldron => cauldron::arm(tk, p, rid),
         K::Budding => grow::budding_random(tk, p, rid),
+        K::Mushroom => plants::mushroom_random(tk, p, rid),
+        K::ChorusFlower => plants::chorus_random(tk, p, rid),
+        K::Nylium => nature::nylium_random(tk, p),
+        K::Eyeblossom => plants::eyeblossom(tk, p, rid),
+        K::Turtle => plants::turtle_random(tk, p, rid),
+        K::Heart => plants::heart(tk, p, rid),
+        K::Ghast => plants::ghast_arm(tk, p, rid),
+        K::Propagule => plants::propagule_random(tk, p, rid),
         K::Sulfur => sulfur::random(tk, p, rid),
         K::Portal => portal::random(tk, p),
         K::Liquid { t: kind::Liq::Lava, .. } => nature::lava_random(tk, p),
@@ -731,6 +767,23 @@ fn neighbour_updates(tk: &mut Tk, batch: &[Change]) {
     }
 }
 
+/// 昆布・海草・泡の柱を、水ごと空にした位置（displace が水を戻さないように）
+static DRIED: std::sync::Mutex<Vec<(i32, [i32; 3])>> = std::sync::Mutex::new(Vec::new());
+
+pub fn mark_dried(dim: i32, p: [i32; 3]) {
+    let mut g = DRIED.lock().unwrap();
+    if g.len() < 4096 {
+        g.push((dim, p));
+    }
+}
+
+fn take_dried(dim: i32, p: [i32; 3]) -> bool {
+    let mut g = DRIED.lock().unwrap();
+    let n = g.len();
+    g.retain(|x| *x != (dim, p));
+    g.len() != n
+}
+
 fn displace(tk: &mut Tk, c: &Change) {
     let p = c.pos;
     let (a, b) = tk.layers(p);
@@ -743,6 +796,8 @@ fn displace(tk: &mut Tk, c: &Change) {
             // 水を含むブロックが壊れた: 水を 1 層目へ
             tk.set_l(p, 0, b);
             tk.set_l(p, 1, air);
+        } else if take_dried(tk.w.dim, p) {
+            // スポンジが水ごと吸った・泡の柱をバケツですくった
         } else if b == air && c.old != air && c.old != UNLOADED && tk.always_wet(c.old) {
             // 2 層目の無い昆布・海草が壊れた: 水源が残る（BDS 1.26.70.3: 切った昆布の上は kelp → water で送られた）
             let w = tk.k.liquid_rid(kind::Liq::Water, 8, false, true);
@@ -808,6 +863,50 @@ pub fn mark_cmd_placed(dim: i32, ps: impl Iterator<Item = [i32; 3]>) {
     set.extend(ps.into_iter().map(|p| (dim, p)));
 }
 
+/// スクリプトで置いた位置 → そのあと同じ組の中でスクリプトが変えた隣（無ければ None）。
+/// 置いたあとに隣が変わった物は支えを見る（BDS 1.26.70.3 12/23・bp/KaroRgA: 石の上に置いて同じ tick に下の石を消す・宙に置いて
+/// 隣に石を置くと、カーペット・レール・感圧板・はしご・小麦・草・サボテン・看板・ドアなど全部壊れた。隣を先に置いた場面は残った）
+static SCRIPT_PLACED: std::sync::Mutex<Option<HashMap<(i32, [i32; 3]), Option<[i32; 3]>>>> = std::sync::Mutex::new(None);
+
+fn take_script_placed(dim: i32, p: [i32; 3]) -> Option<Option<[i32; 3]>> {
+    SCRIPT_PLACED.lock().unwrap().as_mut().filter(|s| !s.is_empty()).and_then(|s| s.remove(&(dim, p)))
+}
+
+/// スクリプト（setPermutation・setType）で 1 つ置いた位置。コマンドと同じく、置いた物自身の支えは隣が変わるまで見ない
+/// （BDS 1.26.70.3 12/22: 石の上に置いた麦・苗木・サボテンなど 109 通りが残った。前は置いてすぐ壊れていた）。
+/// 液体は SCRIPT_ALONE で見る
+pub fn mark_script_placed(dim: i32, p: [i32; 3]) {
+    let mut g = CMD_PLACED.lock().unwrap();
+    let set = g.get_or_insert_with(HashSet::new);
+    if set.len() > 200_000 {
+        set.clear();
+    }
+    set.insert((dim, p));
+    drop(g);
+    {
+        let mut g = SCRIPT_PLACED.lock().unwrap();
+        let map = g.get_or_insert_with(HashMap::new);
+        if map.len() > 200_000 {
+            map.clear();
+        }
+        for d in SIDES {
+            if let Some(v) = map.get_mut(&(dim, [p[0] + d[0], p[1] + d[1], p[2] + d[2]])) {
+                *v = Some(p);
+            }
+        }
+        map.insert((dim, p), None);
+    }
+    let mut g = SCRIPT_ALONE.lock().unwrap();
+    let set = g.get_or_insert_with(HashSet::new);
+    if set.len() > 200_000 {
+        set.clear();
+    }
+    for d in SIDES {
+        set.remove(&(dim, [p[0] + d[0], p[1] + d[1], p[2] + d[2]]));
+    }
+    set.insert((dim, p));
+}
+
 const SIDES: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
 /// コマンドのあとで形を計算し直した位置（cmd_blocks::reshape_changes。塀・鉄格子・板ガラス・柵）。
@@ -829,6 +928,13 @@ pub fn mark_cmd_reshaped(dim: i32, ps: impl Iterator<Item = [i32; 3]>) {
     set.extend(ps.map(|p| (dim, p)));
 }
 
+/// スクリプトが置いたあと、隣にスクリプトが何も置いていない位置
+static SCRIPT_ALONE: std::sync::Mutex<Option<HashSet<(i32, [i32; 3])>>> = std::sync::Mutex::new(None);
+
+fn take_script_alone(dim: i32, p: [i32; 3]) -> bool {
+    SCRIPT_ALONE.lock().unwrap().as_mut().is_some_and(|s| !s.is_empty() && s.remove(&(dim, p)))
+}
+
 fn take_cmd_placed(dim: i32, p: [i32; 3]) -> bool {
     CMD_PLACED.lock().unwrap().as_mut().is_some_and(|s| !s.is_empty() && s.remove(&(dim, p)))
 }
@@ -838,7 +944,7 @@ fn take_cmd_alone(dim: i32, p: [i32; 3]) -> bool {
 }
 
 /// 隣が変わった（dragonfly の NeighbourUpdateTick）。
-fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
+fn neighbour(tk: &mut Tk, q: [i32; 3], mut changed: [i32; 3]) {
     if q == changed {
         let r = tk.get(q);
         if r != UNLOADED && tk.info(r).k == K::Cauldron {
@@ -864,21 +970,53 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
             return neighbour(tk, q, n);
         }
         // 静かな水（water）は、同じコマンドで隣が変わらなければ流れ出さない。あとで隣が変わったら流れる（BDS 1.26.70.3:
-        // setblock の water は宙に置いて 6 秒そのまま、隣に石を置くと流れ出した。flowing_water・lava は置いてすぐ流れた。
+        // setblock の water は宙に置いて 6 秒そのまま、隣に石を置くと流れ出した。flowing_water は置いてすぐ流れた。
+        // lava も同じ。前は「すぐ流れた」としていたが、12/22 の bp/Tickmx・Tickbb では床・宙・柱の上の 3 通りとも 60〜100 tick そのまま、隣に石を置いて 30 tick 後に流れた。
         // fill で 2 つ並べた water は互いが隣の変化になって流れた。tools/eye-water/water.py）
         let alone = take_cmd_alone(tk.w.dim, q);
-        if alone && matches!(ia.k, K::Liquid { t: kind::Liq::Water, still: true, .. }) {
+        // スクリプトが置いた静かな水・溶岩は、あとで隣が変わるまで流れない（BDS 1.26.70.3 12/22・bp/Tickfl: 石の溝の端に置いた
+        // water・lava は 420 tick そのまま。置いたあとに隣へ石を置いた場面は流れた）。固まるか・凍るかだけは見る
+        if take_script_alone(tk.w.dim, q) && matches!(ia.k, K::Liquid { still: true, .. }) {
+            liquid::settle(tk, q, a);
             return;
         }
-        if !matches!(ia.k, K::Liquid { .. } | K::Falling | K::Powder(_) | K::Sulfur) {
+        if alone && matches!(ia.k, K::Liquid { still: true, .. }) {
+            liquid::settle(tk, q, a);
+            return;
+        }
+        // スクリプトが置いた物: あとで隣が変わったか、置いた時点でも支えを見る物（ボタン・レール・向きの決まったたいまつ）なら、
+        // ふつうの隣の変化として扱う。レバーはどちらでも残る（BDS 1.26.70.3 12/23・bp/KaroRgA）
+        let script = take_script_placed(tk.w.dim, q);
+        let checks = script.is_some_and(|later| {
+            let name = crate::game::blocks::state::name(&tk.sh.blocks, a);
+            let n = name.strip_prefix("minecraft:").unwrap_or(name);
+            let on_place = n.ends_with("_button") || n == "rail" || n.ends_with("_rail") || n.ends_with("torch") && crate::game::blocks::state::get_s(&tk.sh.blocks, a, "torch_facing_direction") != Some("unknown");
+            n != "lever" && !matches!(ia.k, K::Fire | K::SoulFire) && (later.is_some() || on_place)
+        });
+        if checks {
+            // 足場は自分の変化として確かめる（隣の足場がまだ確かめていないと見送るため。scaffold.rs）
+            if let Some(n) = script.flatten().filter(|_| crate::game::blocks::state::name(&tk.sh.blocks, a) != "minecraft:scaffolding") {
+                changed = n;
+            }
+        }
+        if !checks && !matches!(ia.k, K::Liquid { .. } | K::Falling | K::Powder(_) | K::Sulfur | K::Coral(true) | K::Sponge | K::Ghast | K::Snow | K::Heart | K::Eyeblossom) {
             // コマンドで置いた火が黒曜石の枠の中ならネザーゲートを開く（BDS 1.26.70.3: setblock fire で開いた）
-            if matches!(ia.k, K::Fire) {
-                use_item::light_portal(tk, q);
+            if matches!(ia.k, K::Fire) && !use_item::light_portal(tk, q) && tk.get(q) == a {
+                // 置いた火も燃え広がり、いつか消える（BDS 1.26.70.3 12/22: 石の上の火は 300 tick で 4 割・800 tick で全部消えた。
+                // 前は予約を入れず、たまに来るランダム tick でしか動かなかった＝燃え方が 5 倍ほど遅かった）
+                nature::fire_placed(tk, q, a);
+            }
+            if ia.k == K::SoulFire {
+                nature::fire_neighbour(tk, q, changed, a);
             }
             if let Some((_, ..)) = tk.k.liq(b) {
                 if tk.get(q) == a && tk.layers(q).1 == b {
                     liquid::neighbour(tk, q, b);
                 }
+            }
+            // 向きの決まっていないたいまつは、置いたときに向きが決まる
+            if crate::game::blocks::state::get_s(&tk.sh.blocks, a, "torch_facing_direction") == Some("unknown") {
+                tk.support(q, changed);
             }
             return;
         }
@@ -888,12 +1026,27 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
             liquid::neighbour(tk, q, a);
             if t == kind::Liq::Lava {
                 nature::lava_neighbour(tk, q);
+            } else {
+                bubble::water_neighbour(tk, q, changed);
             }
             support = false;
         }
         K::Falling => fall::neighbour(tk, q, a),
+        // 雪の層も下が無くなると落ちる（BDS 1.26.70.3 12/22・bp/Tickph: 宙に置いた雪は falling_block になって落ち、床に積もった）
+        K::Snow => {
+            fall::neighbour(tk, q, a);
+            if tk.get(q) != a {
+                return;
+            }
+        }
+        K::Heart => plants::heart(tk, q, a),
+        // 置いたとき、時刻に合わなければ少しあとに開く・閉じる（BDS 1.26.70.3 12/22・bp/Ticknt3: 夜に置いた閉じた花 9 本が 4 tick 後に開いた）
+        K::Eyeblossom if q == changed => tk.schedule_once(q, a, 4),
         K::Powder(c) => fall::powder(tk, q, a, c),
-        K::Farmland => nature::farmland_neighbour(tk, q),
+        K::Farmland | K::Path => nature::farmland_neighbour(tk, q),
+        // 水が無くなったサンゴ: 草・扇はすぐ、ブロックは少しあとに死ぬ（BDS 1.26.70.3 で 44〜60 tick 12/22）
+        K::Coral(true) => nature::coral_dry(tk, q, a),
+        K::Coral(false) => nature::coral_dies(tk, q, a),
         K::Fire | K::SoulFire => {
             nature::fire_neighbour(tk, q, changed, a);
             support = false;
@@ -929,6 +1082,9 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
         }
         // 置いた時も（q == changed）。BDS は setblock で置いた硫黄もすぐ状態を決める
         K::Sulfur => sulfur::neighbour(tk, q, a),
+        K::Bubble => bubble::neighbour(tk, q, a),
+        K::Sponge => plants::sponge(tk, q),
+        K::Ghast => plants::ghast_arm(tk, q, a),
         _ => {}
     }
     // 2 層目の無い昆布・海草（BDS が作った海のもの）も水源として隣へ流れる。
@@ -945,7 +1101,7 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], changed: [i32; 3]) {
         }
     }
     if support && tk.get(q) == a {
-        tk.support(q);
+        tk.support(q, changed);
     }
 }
 

@@ -39,7 +39,7 @@
         sendMessage(msg) { N.msg("", 1, rawJson(msg) ?? JSON.stringify({ rawtext: [{ text: String(msg) }] })); } // BDS と同じく type 10
         getDynamicProperty(k) { return dpGet("", k); }
         setDynamicProperty(k, v) { dpSet("", k, v); }
-        setDynamicProperties(o) { for (const [k, v] of Object.entries(o)) dpSet("", k, v); }
+        setDynamicProperties(o) { dpAll(o); for (const [k, v] of Object.entries(o)) dpSet("", k, v); }
         getDynamicPropertyIds() { return N.dp_keys(""); }
         getDynamicPropertyTotalByteCount() { return N.dp_bytes(""); }
         clearDynamicProperties() { N.dp_clear(""); }

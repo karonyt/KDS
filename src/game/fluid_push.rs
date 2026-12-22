@@ -175,6 +175,31 @@ pub const ITEM_BUOY: f32 = 0.001;
 /// 流れが押す強さ（1 tick に足す速さ。BDS の水路で 0.0140〜0.0142 と測れた）
 pub const ITEM_PUSH: f32 = 0.014;
 
+/// 流れる溶岩がモブを運ぶ速さ（1 tick。BDS 1.26.70.3・12/22 #1545 ブレイズトラップ: ネザーの流れる溶岩の上のブレイズ・ゾンビピグリンは
+/// 流れの向きへ 1 tick に 0.0070）。前は溶岩が押さず、溶岩で穴へ集めるトラップでは湧いたモブが溶岩の上に止まったままだった
+pub const LAVA_SPEED: f32 = 0.007;
+
+/// 溶岩のブロック → 同じ深さの水（流れの向きの式 flow・push を溶岩にも使うための読み替え）
+fn lava_as_water(sh: &Shared) -> &'static std::collections::HashMap<u32, u32> {
+    static T: std::sync::OnceLock<std::collections::HashMap<u32, u32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let depth = |r: u32| super::blocks::state::get_i(&sh.blocks, r, "liquid_depth").unwrap_or(0);
+        let water: std::collections::HashMap<i32, u32> = sh.blocks.states.iter().filter(|b| b.name == "minecraft:water").map(|b| (depth(b.network_hash), b.network_hash)).collect();
+        sh.blocks.states.iter().filter(|b| matches!(b.name.as_str(), "minecraft:lava" | "minecraft:flowing_lava")).filter_map(|b| Some((b.network_hash, *water.get(&depth(b.network_hash))?))).collect()
+    })
+}
+
+/// 溶岩の流れの向き（長さ 1。溶岩に触れていない・平らなら None）。引数は push と同じ
+pub fn lava_flow(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32; 3], half: f32, h: f32) -> Option<[f32; 3]> {
+    let t = lava_as_water(sh);
+    let mut g = |p: [i32; 3]| {
+        let r = get(p);
+        t.get(&r).copied().unwrap_or(r)
+    };
+    let (depth, f) = push(sh, &mut g, center, half, center[1], h);
+    (depth > 0.0 && f != [0.0; 3]).then_some(f)
+}
+
 /// 落ちている物の、水の中の 1 tick（動かす前・前の tick の摩擦のあと）。深さ depth・流れの向き f（長さ 1）。
 /// 沈んでいれば水の抵抗 0.99 と浮き、浅ければふつうの重力。どちらでも流れに押される。
 /// BDS の水路（tools/use-cmp/waterflow.py）: 浮いている物の 1 tick の動き d は d' = 0.98 × 0.99 × d + 0.014、
@@ -189,6 +214,16 @@ pub fn item_in_water(vel: &mut [f32; 3], depth: f32, f: [f32; 3]) {
     } else {
         vel[1] -= 0.04;
     }
+    add_push(vel, f, ITEM_PUSH);
+}
+
+/// 経験値オーブの水の中（動く前。動いたあとに ×0.98 が掛かる前提）。落ちている物より速く浮く。
+/// BDS 1.26.70.3 で深さ 1・2・4 の水に沈めて・落として tick ごとに測った（12/22 KaroMbH）: 縦は 1 tick に 0.686 倍 + 0.01（深い所で 0.032 ずつ上がる）、
+/// 水面から足元まで 0.39 より浅い所では押し上げが弱くなり、0.21 で止まる。
+/// 落ちてきた物は水面より少し上（水のマスの中）から止まり始める（深さ 1 の水へ 3 マスの高さから: 底へ着かず 0.34 で浮き始めた）
+pub fn orb_in_water(vel: &mut [f32; 3], depth: f32, f: [f32; 3]) {
+    let up = if depth > 0.39 || vel[1] < -0.02 { 0.01 } else { 0.018 * (depth - 0.208) };
+    vel[1] = vel[1] * 0.7 + up;
     add_push(vel, f, ITEM_PUSH);
 }
 

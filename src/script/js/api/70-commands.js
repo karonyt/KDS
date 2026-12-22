@@ -93,7 +93,7 @@
             if (currentTick > 0) throw new CustomCommandError("Custom Command registry can only be modified during startup.", { reason: "RegistryReadOnly" });
             const n = String(name);
             checkNamespace(n);
-            if (cmdEnums.has(n)) throw new CustomCommandError(`Custom Command enum '${n}' was already registered.`, { reason: "AlreadyRegistered" });
+            if (cmdEnums.has(n)) throw new CustomCommandError(`Custom Command Enum '${n}' was already registered.`, { reason: "AlreadyRegistered" });
             cmdEnums.set(n, [...values].map(String));
             sendDefs();
         }

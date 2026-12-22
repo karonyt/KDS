@@ -190,6 +190,7 @@ impl Shared {
         if let Some(a) = addons {
             a.apply(&mut tables, &blocks);
         }
+        super::selector::set_items(items.iter().map(|i| i.name.as_str()));
         drop(items);
         // 読み込みに使った JSON の一時的なメモリを OS へ返す（glibc は返さずに持ち続ける。244MB → 60MB）
         crate::os::malloc_trim();
@@ -424,6 +425,8 @@ pub struct Session {
     /// 落ちた高さが 0 に戻って落下攻撃にならず、落下の傷も受けていた。受け取った時点の高さを覚えておく
     pub smash_fall: (f32, u64),
     last_y: f32,
+    /// 前の入力の x・z（update_fall。落ちた高さを数えるのに使う）
+    last_xz: [f32; 2],
     /// 送り直す持ち物の場所
     /// tick の境目に送り直す持ち物の場所（0〜35 は持ち物・PENDING_OFFHAND は左手・PENDING_ARMOR+n は防具）
     pub pending_slots: Vec<usize>,
@@ -603,6 +606,7 @@ impl Session {
             fall_distance: 0.0,
             smash_fall: (0.0, 0),
             last_y: f32::NAN,
+            last_xz: [f32::NAN; 2],
             pending_slots: vec![],
             loaded: false,
             bds_uid: None,
@@ -1113,9 +1117,11 @@ impl Session {
                     if self.block_seat.is_some() {
                         // ブロックに乗っている間は落ちない。しゃがんでも降りない（BDS と同じ）
                         self.reset_fall();
+                        self.last_y = self.position[1];
                     } else if self.body.riding.is_some() {
                         // 乗っている間は落ちない。しゃがむと降りる
                         self.reset_fall();
+                        self.last_y = self.position[1];
                         if flags & (1u128 << pk::input::START_SNEAKING) != 0 {
                             self.events.push(Event::Dismount);
                         }
@@ -1445,10 +1451,8 @@ impl Session {
             (State::InGame, pk::id5::CONTAINER_CLOSE) => {
                 let (window, ty) = pk::read_container_close(r)?;
                 if self.container.is_some_and(|c| c.window == window) {
-                    // 作業台を閉じた: 格子とカーソルの物を持ち物へ戻す（下の持ち物の画面と同じ）
-                    if self.container.is_some_and(|c| c.ty == 1) {
-                        self.return_grid(shared);
-                    }
+                    // 作業台・金床・砥石などを閉じた: 置いたままの物とカーソルの物を持ち物へ戻す（下の持ち物の画面と同じ）
+                    self.return_grid(shared);
                     self.events.push(Event::Block(super::blocks::BlockEv::ContainerClosed));
                 } else if self.entity_inv.is_some_and(|e| e.1 == window) {
                     // モブの持ち物を閉じた: 中身を戻す（ride.rs）
@@ -1769,11 +1773,13 @@ impl Session {
     /// 作業台・持ち物の画面を閉じたとき、クラフトの格子（UI 28〜40）とカーソル（UI 0）に残った物を持ち物へ戻す（入らない分は足もと）。
     /// クライアントは閉じるときに自分では戻さず、サーバーが戻す（dragonfly の MoveItemsToInventory・PocketMine の doCloseInventory も
     /// 閉じるたびに戻す）。前は抜ける・入れ替えのときしか戻さず（return_ui_items）、閉じたあとの格子の物はサーバーの UI に隠れたまま、
-    /// クライアントの持ち物にも出なかった（12/20 #1605 の候補）
+    /// クライアントの持ち物にも出なかった（12/20 #1605 の候補）。
+    /// 金床・鍛冶台・エンチャント台・砥石・石切台・製図台・機織り機の材料の場所（UI 1〜17・51〜53）も同じ（前は作業台の格子だけ戻し、
+    /// 金床に残した材料が見えなくなって、次に金床を開いても別の物を置けなかった）。出来上がりの見本（50）は本物ではないので触らない
     pub fn return_grid(&mut self, shared: &Shared) {
         let mut dropped = vec![];
         let mut moved = false;
-        for i in std::iter::once(0usize).chain(28..=40) {
+        for i in (0..self.inv.ui.len()).filter(|&i| i != super::inventory::CRAFT_RESULT) {
             let Some(st) = self.inv.ui.get_mut(i).and_then(|x| x.take()) else { continue };
             if st.is_empty() {
                 continue;
@@ -2677,6 +2683,7 @@ impl Session {
         let y = self.position[1];
         let dy = if self.last_y.is_nan() { 0.0 } else { y - self.last_y };
         self.last_y = y;
+        let prev_xz = std::mem::replace(&mut self.last_xz, [self.position[0], self.position[2]]);
         if self.dim_changing.is_some() {
             self.fall_distance = 0.0;
             return;
@@ -2765,24 +2772,32 @@ impl Session {
         // （階段を勢いよく降りると 1 tick で 0.4〜0.5 落ちる。着地の tick の足が面から 0.06 を超えてずれると、段ごとに数え直されず
         // 落ちた高さが積み上がって、降りきったところで大きな傷を受けた）
         let prev_feet = feet - dy;
-        let mut ground = None;
         let by_lo = (feet - 0.05).floor() as i32;
         let by_hi = (if dy < 0.0 { ((prev_feet + 0.06).floor() as i32).min(feet.floor() as i32 + 1) } else { feet.floor() as i32 }).max(feet.floor() as i32);
-        'outer: for x in [(self.position[0] - 0.3).floor() as i32, (self.position[0] + 0.3).floor() as i32] {
-            for z in [(self.position[2] - 0.3).floor() as i32, (self.position[2] + 0.3).floor() as i32] {
-                for by in by_lo..=by_hi {
-                    let h = block([x, by, z]);
-                    for b in shared.tables.boxes(h, shared.air) {
-                        let top = by as f32 + b[4];
-                        let overlap = self.position[0] + 0.3 > x as f32 + b[0] && self.position[0] - 0.3 < x as f32 + b[3] && self.position[2] + 0.3 > z as f32 + b[2] && self.position[2] - 0.3 < z as f32 + b[5];
-                        let crossed = dy < 0.0 && top > feet && top - feet <= 0.6 && top <= prev_feet + 0.06;
-                        if overlap && ((feet - top).abs() < 0.06 || crossed) {
-                            ground = Some((h, [x, by, z]));
-                            break 'outer;
+        let mut stand = |px: f32, pz: f32| {
+            for x in [(px - 0.3).floor() as i32, (px + 0.3).floor() as i32] {
+                for z in [(pz - 0.3).floor() as i32, (pz + 0.3).floor() as i32] {
+                    for by in by_lo..=by_hi {
+                        let h = block([x, by, z]);
+                        for b in shared.tables.boxes(h, shared.air) {
+                            let top = by as f32 + b[4];
+                            let overlap = px + 0.3 > x as f32 + b[0] && px - 0.3 < x as f32 + b[3] && pz + 0.3 > z as f32 + b[2] && pz - 0.3 < z as f32 + b[5];
+                            let crossed = dy < 0.0 && top > feet && top - feet <= 0.6 && top <= prev_feet + 0.06;
+                            if overlap && ((feet - top).abs() < 0.06 || crossed) {
+                                return Some((h, [x, by, z]));
+                            }
                         }
                     }
                 }
             }
+            None
+        };
+        let mut ground = stand(self.position[0], self.position[2]);
+        // クライアントは 1 tick の中で先に縦・あとで横へ動く（Java の Entity.collide も縦が先）。段の端に下りた tick は、面に足が着いてから
+        // 横へ進むので、送られてくる位置は「足の高さは面と同じ・x と z はもう面の外」になる。前は今の x・z の下しか見ず、この着地を
+        // 見落として次の段まで落ちた高さが積み上がった（走って階段を下りるだけで 6 の傷。12/22 運営の報告）。落ちた tick は前の x・z の下も見る
+        if ground.is_none() && dy < 0.0 && (self.position[0] - prev_xz[0]).abs() < 4.0 && (self.position[2] - prev_xz[1]).abs() < 4.0 {
+            ground = stand(prev_xz[0], prev_xz[1]);
         }
         match ground {
             Some((h, at)) => {
@@ -2807,10 +2822,11 @@ impl Session {
                 let smashed = self.smash_fall.0 > 0.0 && self.tick <= self.smash_fall.1 + 2;
                 if self.fall_distance > 3.0 && !smashed && !scaffold_catches(name(h), self.body.sneaking) {
                     let n = name(h);
-                    let mul = if n == "minecraft:slime" && !self.body.sneaking { 0.0 } else if n.contains("hay_block") || n.contains("honey_block") { 0.2 } else if n.ends_with("_bed") || n == "minecraft:bed" { 0.5 } else { 1.0 };
+                    // 割合は高さに掛けてから 3 を引く（BDS 1.26.70.3 の模擬プレイヤーと牛で測った 12/22: ハチミツ・ベッド 0.5、干し草 0.2）
+                    let mul = if n == "minecraft:slime" && self.body.sneaking { 1.0 } else { super::mobs::land_block(shared, h).0 };
                     // 跳躍の効果の分だけ減る（dragonfly の fall）
                     let boost = self.body.effects.level(super::effects::JUMP_BOOST) as f32;
-                    let dmg = ((self.fall_distance - 3.0 - boost) * mul).ceil();
+                    let dmg = (self.fall_distance * mul - 3.0 - boost).ceil();
                     if dmg >= 1.0 {
                         super::survival::hurt(self, shared, dmg, super::survival::Source::fall());
                     }

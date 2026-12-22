@@ -21,6 +21,17 @@ pub fn row_json(name: &str) -> Option<String> {
     table().get(name).map(|v| v.to_string())
 }
 
+/// その物に BDS のタグが付いているか（表に無い物は None）
+pub fn has_tag(name: &str, tag: &str) -> Option<bool> {
+    Some(table().get(name)?[5].as_array()?.iter().any(|x| x.as_str() == Some(tag)))
+}
+
+/// 最大耐久（BDS のスクリプトの maxDurability）。`ItemInfo::durability` は「減りがこの数になったら壊れる」数で 1 多い物があるので、
+/// 金床・砥石・作業台の修理はこちらで計算する。バニラの物でない・耐久の無い物は None
+pub fn max_durability(name: &str) -> Option<i32> {
+    table().get(name)?[0].as_i64().filter(|&d| d > 0).map(|d| d as i32)
+}
+
 /// 堆肥の確率（0〜1。表にあって堆肥にならない物は Some(None)、表に無い物は None）
 pub fn compost(name: &str) -> Option<Option<f32>> {
     let r = table().get(name)?;

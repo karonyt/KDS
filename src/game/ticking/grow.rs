@@ -72,24 +72,35 @@ fn growth_chance(tk: &mut Tk, p: [i32; 3], rid: u32) -> f32 {
 /// BDS 1.26.70.3 で実測 12/20・/srv/bulk/work/rtick gen-light.py: 閉じた筒の小麦は明るさ 9 で育ち、8 では 30 秒（速さ 50）で 1 段も育たない）
 const CROP_LIGHT: u8 = 9;
 
-pub fn crop_random(tk: &mut Tk, p: [i32; 3], rid: u32, beet: bool) {
+/// ビートルートも小麦などと同じ速さ（BDS 1.26.70.3 12/22・bp/Ticka1: randomtickspeed 100・200 tick の平均の段が
+/// ビートルート 1.69・ニンジン 1.73。Java の「1/3 で休む」は統合版に無い）
+pub fn crop_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     let g = gi(tk, rid, "growth");
-    if g >= 7 || light::light(tk, p) < CROP_LIGHT {
+    if g >= 7 {
         return;
     }
-    if beet && tk.rand(3) == 0 {
-        return;
-    }
+    // 明るさは、育つ番に当たったときだけ見る（夜の野外では周りの明かりを探すので重い。結果は同じ）
     let c = growth_chance(tk, p, rid);
-    if tk.f() <= c {
-        tk.set(p, set_i(tk, rid, "growth", g + 1));
+    if tk.f() <= c && light::now(tk, p) >= CROP_LIGHT {
+        crop_set(tk, p, rid, g + 1);
     }
+}
+
+/// 作物を段 g にする。トーチフラワーは段 7 にはならず、花（torchflower）になる
+/// （BDS 1.26.70.3 12/22: 育ちきった物は全部 torchflower で、torchflower_crop の 7 は 1 つも無かった。前は 7 のままで花が咲かなかった）
+fn crop_set(tk: &mut Tk, p: [i32; 3], rid: u32, g: i32) -> bool {
+    if g >= 7 && name(tk, rid) == "torchflower_crop" {
+        if let Some(f) = of(tk, "torchflower", &[]) {
+            return tk.set(p, f);
+        }
+    }
+    tk.set(p, set_i(tk, rid, "growth", g))
 }
 
 pub fn stem_random(tk: &mut Tk, p: [i32; 3], rid: u32, melon: bool) {
     let c = growth_chance(tk, p, rid);
     // 茎も明るさ 9 から（minecraft.wiki「Melon Seeds」「Pumpkin Seeds」: 統合版は内部の明るさ 9）
-    if tk.f() > c || light::light(tk, p) < CROP_LIGHT {
+    if tk.f() > c || light::now(tk, p) < CROP_LIGHT {
         return;
     }
     let g = gi(tk, rid, "growth");
@@ -129,6 +140,34 @@ pub fn stem_neighbour(tk: &mut Tk, p: [i32; 3], rid: u32, melon: bool) {
     let r = tk.get(add(p, HORIZ[(f - 2) as usize]));
     if name(tk, r) != fruit {
         tk.set(p, set_i(tk, rid, "facing_direction", 0));
+    }
+}
+
+/// ピッチャーの作物: 段は 0〜4、3 から 2 マスになる（上がふさがっていれば 3 へ進まない）
+fn pitcher_grow(tk: &mut Tk, p: [i32; 3], rid: u32, n: i32) -> bool {
+    let g = gi(tk, rid, "growth");
+    if g >= 4 || gi(tk, rid, "upper_block_bit") == 1 {
+        return false;
+    }
+    let n = (g + n).min(4);
+    let up = add(p, [0, 1, 0]);
+    let ur = tk.get(up);
+    if n >= 3 && ur != tk.air() && name(tk, ur) != "pitcher_crop" {
+        return false;
+    }
+    tk.set(p, set_i(tk, rid, "growth", n));
+    if n >= 3 {
+        if let Some(u) = of(tk, "pitcher_crop", &[("growth", V::I(n)), ("upper_block_bit", V::B(true))]) {
+            tk.set(up, u);
+        }
+    }
+    true
+}
+
+pub fn pitcher_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    let c = growth_chance(tk, p, rid);
+    if tk.f() <= c && light::now(tk, p) >= CROP_LIGHT {
+        pitcher_grow(tk, p, rid, 1);
     }
 }
 
@@ -175,12 +214,25 @@ fn tall_random(tk: &mut Tk, p: [i32; 3], rid: u32, n: &str) {
     if tk.get(up) != tk.air() {
         return;
     }
-    if height_below(tk, p, n) >= 3 {
+    let h = height_below(tk, p, n);
+    if h >= 3 && n != "cactus" {
         return;
     }
     let age = gi(tk, rid, "age");
+    if age == 8 && n == "cactus" {
+        // サボテンの花: 段の途中で 1 度だけ、3 段なら 25%・低ければ 10%（minecraft.wiki「Cactus Flower」。
+        // BDS 1.26.70.3 12/22: 3 段の 16 本のうち 5 本に咲き、そのあとは増えなかった）
+        if HORIZ.iter().all(|&d| tk.get(add(up, d)) == tk.air()) && tk.f() <= if h >= 3 { 0.25 } else { 0.1 } {
+            if let Some(f) = of(tk, "cactus_flower", &[]) {
+                tk.set(up, f);
+            }
+        }
+    }
     if age < 15 {
         tk.set(p, set_i(tk, rid, "age", age + 1));
+        return;
+    }
+    if h >= 3 {
         return;
     }
     tk.set(p, set_i(tk, rid, "age", 0));
@@ -197,11 +249,38 @@ pub fn cane_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     tall_random(tk, p, rid, "reeds");
 }
 
+/// サボテンの横にあってもよい物（BDS 1.26.70.3 で全ブロックを横に置いて、サボテンが残った物。12/22・bp/Tickfa・板ガラスは Tickph。
+/// 前は空気だけで、たいまつ・レール・レッドストーンの線・草などを横に置いても壊れていた）
+pub fn cactus_beside(n: &str) -> bool {
+    n.ends_with("_button")
+        || n.ends_with("_sapling")
+        || n.ends_with("_tulip")
+        || n.ends_with("_head")
+        || n.ends_with("_skull")
+        || n.ends_with("rail")
+        || n.ends_with("torch")
+        || n.ends_with("_repeater")
+        || n.ends_with("_comparator")
+        || n.ends_with("glass_pane")
+        || (n.ends_with("candle") && !n.contains("cake"))
+        || (n.contains("_coral") && !n.starts_with("dead_") && !n.ends_with("_block"))
+        || n.starts_with("cave_vines")
+        || matches!(
+            n,
+            "allium" | "azure_bluet" | "beetroot" | "big_dripleaf" | "blue_orchid" | "bubble_column" | "bush" | "cactus_flower" | "carrots" | "closed_eyeblossom" | "cocoa" | "cornflower" | "crimson_fungus"
+                | "crimson_roots" | "dandelion" | "deadbush" | "end_rod" | "fern" | "fire" | "firefly_bush" | "flower_pot" | "flowing_water" | "frame" | "frog_spawn" | "glow_frame" | "glow_lichen"
+                | "golden_dandelion" | "hanging_roots" | "kelp" | "ladder" | "large_fern" | "leaf_litter" | "lever" | "lilac" | "lily_of_the_valley" | "mangrove_propagule" | "melon_stem"
+                | "nether_sprouts" | "nether_wart" | "open_eyeblossom" | "oxeye_daisy" | "pale_hanging_moss" | "peony" | "pink_petals" | "pitcher_crop" | "pitcher_plant" | "poppy" | "potatoes" | "powder_snow"
+                | "pumpkin_stem" | "redstone_wire" | "reeds" | "resin_clump" | "rose_bush" | "scaffolding" | "sculk_vein" | "sea_pickle" | "seagrass" | "short_dry_grass" | "short_grass"
+                | "small_dripleaf_block" | "snow_layer" | "soul_fire" | "spore_blossom" | "sunflower" | "sweet_berry_bush" | "tall_dry_grass" | "tall_grass" | "torchflower" | "torchflower_crop"
+                | "trip_wire" | "tripwire_hook" | "twisting_vines" | "vine" | "wall_banner" | "warped_fungus" | "warped_roots" | "water" | "web" | "weeping_vines" | "wheat" | "wildflowers" | "wither_rose"
+        )
+}
+
 fn cactus_ok(tk: &mut Tk, p: [i32; 3]) -> bool {
     for d in HORIZ {
         let r = tk.get(add(p, d));
-        // 横は空気だけ（dragonfly の Cactus.canGrowHere）
-        if r != tk.air() {
+        if r != tk.air() && r != UNLOADED && !cactus_beside(name(tk, r)) {
             return false;
         }
     }
@@ -275,7 +354,8 @@ fn bamboo_grow(tk: &mut Tk, top: [i32; 3], amount: i32, max: i32) -> bool {
 }
 
 pub fn bamboo_random(tk: &mut Tk, p: [i32; 3], _rid: u32) {
-    if tk.rand(3) != 0 || light::light(tk, p) < 9 {
+    // 1/4（BDS 1.26.70.3 12/22: 1 回のランダム tick で 0.24・0.24。Java の 1/3 より遅い）
+    if tk.rand(4) != 0 || light::now(tk, p) < 9 {
         return;
     }
     let up = tk.get(add(p, [0, 1, 0]));
@@ -298,7 +378,8 @@ fn bamboo_sapling_grow(tk: &mut Tk, p: [i32; 3]) -> bool {
 }
 
 pub fn bamboo_sapling_random(tk: &mut Tk, p: [i32; 3], _rid: u32) {
-    if tk.rand(3) == 0 && light::light(tk, p) >= 9 {
+    // 1/6（BDS 1.26.70.3 12/22: 芽 25 本のうち育った数が 1.8 回で 1/9・6.1 回で 6/9・12.2 回で 14/16）
+    if tk.rand(6) == 0 && light::now(tk, p) >= 9 {
         bamboo_sapling_grow(tk, p);
     }
 }
@@ -392,7 +473,8 @@ pub fn kelp_neighbour(tk: &mut Tk, p: [i32; 3], _changed: [i32; 3], _rid: u32) {
     }
     let below = add(p, [0, -1, 0]);
     let b = tk.get(below);
-    if name(tk, b) != "kelp" && !(b != tk.air() && b != UNLOADED && tk.sh.tables.blocks.get(&b).map(|x| x.solid[1]).unwrap_or(true)) {
+    // ソウルサンド・マグマの上では生えていられない（BDS 1.26.70.3 12/22・bp/Tickbb: 昆布の下をどちらかに変えると下から順に折れた）
+    if matches!(name(tk, b), "soul_sand" | "magma") || name(tk, b) != "kelp" && !(b != tk.air() && b != UNLOADED && tk.sh.tables.blocks.get(&b).map(|x| x.solid[1]).unwrap_or(true)) {
         tk.break_block(p, true);
     }
 }
@@ -435,7 +517,7 @@ pub fn cocoa_neighbour(tk: &mut Tk, p: [i32; 3], rid: u32) {
 /// スイートベリー: 0 苗・1 茂み・2 実が少し・3 実がいっぱい（4 以降は使わない）。明るさ 9 以上で 1/5。
 pub fn berry_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     let g = gi(tk, rid, "growth");
-    if g < 3 && tk.rand(5) == 0 && light::light(tk, add(p, [0, 1, 0])) >= 9 {
+    if g < 3 && tk.rand(5) == 0 && light::light_side(tk, p) >= 9 {
         tk.set(p, set_i(tk, rid, "growth", g + 1));
     }
 }
@@ -510,8 +592,13 @@ fn tendril_extend(tk: &mut Tk, p: [i32; 3], rid: u32, up: bool, berries: bool) -
     true
 }
 
+/// 1 回のランダム tick で伸びる割合。ネザーのツタは 1/6（BDS 1.26.70.3 12/22: ねじれツタ 0.174・垂れるツタ 0.167。前は 0.1）、洞窟のツタは 0.1
+fn tendril_rate(n: &str) -> f32 {
+    if n.starts_with("cave_vines") { 0.1 } else { 1.0 / 6.0 }
+}
+
 pub fn tendril_random(tk: &mut Tk, p: [i32; 3], rid: u32, up: bool) {
-    if gi(tk, rid, tendril_key(name(tk, rid))) >= 25 || tk.f() >= 0.1 {
+    if gi(tk, rid, tendril_key(name(tk, rid))) >= 25 || tk.f() >= tendril_rate(name(tk, rid)) {
         return;
     }
     tendril_extend(tk, p, rid, up, true);
@@ -546,8 +633,8 @@ pub fn tendril_neighbour(tk: &mut Tk, p: [i32; 3], rid: u32, up: bool) {
 // ---- 苗木と木 ----
 
 pub fn sapling_random(tk: &mut Tk, p: [i32; 3], rid: u32, t: Tree) {
-    // 上のブロックの明るさ 9 から（minecraft.wiki「Sapling」。BDS では確かめていない）
-    if light::light(tk, add(p, [0, 1, 0])) >= 9 && tk.rand(7) == 0 {
+    // 今の明るさ 9 から（BDS 1.26.70.3 12/22: 夜の野外と、真上を石でふさいだ苗木は育たなかった。前は上の石のマスを空の光 15 と読んで育っていた）
+    if light::now(tk, p) >= 9 && tk.rand(7) == 0 {
         sapling_grow(tk, p, rid, t);
     }
 }
@@ -559,6 +646,41 @@ fn sapling_grow(tk: &mut Tk, p: [i32; 3], rid: u32, t: Tree) -> bool {
         return true;
     }
     grow_tree(tk, p, t)
+}
+
+/// 地面のマングローブの芽を木に（Java の TreeGrower.MANGROVE: 85% は高い木）
+pub fn propagule_tree(tk: &mut Tk, p: [i32; 3]) -> bool {
+    let kind = if tk.f() < 0.85 { "minecraft:tall_mangrove" } else { "minecraft:mangrove" };
+    feature_at(tk, p, kind)
+}
+
+/// p を空気として読ませて地物を置く（苗木を木にする）。置けなければ何もしない
+pub fn feature_at(tk: &mut Tk, p: [i32; 3], kind: &str) -> bool {
+    let seed = tk.rng.next() as i64;
+    let air = tk.air();
+    let dim = tk.w.dim;
+    let out = {
+        let mut read = |q: [i32; 3]| {
+            if q == p {
+                return Some(air);
+            }
+            let r = tk.get(q);
+            (r != UNLOADED).then_some(r)
+        };
+        crate::worldgen::server::place_live(dim, kind, p, seed, (12, 10, 40), false, &mut read)
+    };
+    let Some(out) = out.filter(|o| !o.set.is_empty()) else { return false };
+    let water = tk.k.liquid_rid(Liq::Water, 8, false, true);
+    if !out.set.iter().any(|(q, _, _)| *q == p) {
+        tk.set(p, air);
+    }
+    for (q, h, wet) in out.set {
+        tk.set(q, h);
+        if wet {
+            tk.set_l(q, 1, water);
+        }
+    }
+    true
 }
 
 /// 木を置けるか（空気・置き換えられるもの・葉・苗木）
@@ -714,7 +836,13 @@ pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
     let used = match tk.info(rid).k {
         _ if name(tk, rid) == "big_dripleaf" => dripleaf_bone_meal(tk, p, rid),
         _ if name(tk, rid) == "small_dripleaf_block" => small_dripleaf_bone_meal(tk, p, rid),
-        K::Crop { beet: false } | K::Stem { .. } => {
+        // トーチフラワー: 1 つ目で段 1、2 つ目で花（BDS 1.26.70.3 12/22: 8 回とも 2 つで花）
+        K::Crop { .. } if name(tk, rid) == "torchflower_crop" => {
+            let to = if gi(tk, rid, "growth") == 0 { 1 } else { 7 };
+            crop_set(tk, p, rid, to)
+        }
+        // ビートルートも 2〜5 段（BDS 1.26.70.3 12/22: 1 つで 3・3・2・2、2〜3 個で育ちきる。Java の「75% で 1 段」ではない）
+        K::Crop { .. } | K::Stem { .. } => {
             let g = gi(tk, rid, "growth");
             if g >= 7 {
                 false
@@ -723,16 +851,11 @@ pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
                 tk.set(p, set_i(tk, rid, "growth", n))
             }
         }
-        K::Crop { beet: true } => {
-            let g = gi(tk, rid, "growth");
-            if g >= 7 {
-                false
-            } else {
-                if tk.f() < 0.75 {
-                    tk.set(p, set_i(tk, rid, "growth", g + 1));
-                }
-                true
-            }
+        // ピッチャー: 1 つで 1 段（BDS: 4 つで育ちきる）。上の半分に当てても同じ
+        K::Pitcher => {
+            let base = if gi(tk, rid, "upper_block_bit") == 1 { add(p, [0, -1, 0]) } else { p };
+            let br = tk.get(base);
+            name(tk, br) == "pitcher_crop" && pitcher_grow(tk, base, br, 1)
         }
         K::Sapling(t) => {
             if matches!(t, Tree::DarkOak | Tree::PaleOak) && !grow_tree_possible_wide(tk, p, rid) {
@@ -777,8 +900,8 @@ pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
             } {
                 top = add(top, [0, 1, 0]);
             }
-            let amount = tk.rand(2) as i32 + 1;
-            bamboo_grow(tk, top, amount, bamboo_max_height(top))
+            // 1 つで 1 マス（BDS 1.26.70.3 12/22: 8 回とも 1 つ目で 2 マス・14 個で 15 マス）
+            bamboo_grow(tk, top, 1, bamboo_max_height(top))
         }
         K::BambooSapling => bamboo_sapling_grow(tk, p),
         K::Kelp => {
@@ -815,15 +938,28 @@ pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
         }
         K::Tendril { up } => {
             let n = name(tk, rid).to_string();
-            let tip = tendril_tip(tk, p, &n, up);
-            let tr = tk.get(tip);
-            let grew = tendril_extend(tk, tip, tr, up, false);
-            // 洞窟のツタ: 当てたブロックに実が付く（実の付いた所は摘むほう＝ここへは来ない）
-            let fruited = n == "cave_vines" && {
-                let age = gi(tk, rid, "growing_plant_age");
-                of(tk, "cave_vines_head_with_berries", &[("growing_plant_age", V::I(age))]).is_some_and(|r| tk.set(p, r))
-            };
-            grew || fruited
+            if n.starts_with("cave_vines") {
+                // 洞窟のツタ: 当てたブロックに実が付くだけで、伸びない。実の付いた所には使えない
+                // （BDS 1.26.70.3 12/22・ディスペンサーから 16 個 × 4 回: 使われたのは 1 個だけで長さは 1 のまま）
+                n == "cave_vines" && {
+                    let age = gi(tk, rid, "growing_plant_age");
+                    of(tk, "cave_vines_head_with_berries", &[("growing_plant_age", V::I(age))]).is_some_and(|r| tk.set(p, r))
+                }
+            } else {
+                // ネザーのツタ: 1 つ、あとは 0.826 倍ずつ減る割合で続けて伸びる（Java の NetherVines。
+                // BDS 12/22: 1 つで 3・3・4・2 と 3・5・3・1 マス）。先がふさがっていても骨粉は減る（BDS: 床に着いたあとも 16 個使った）
+                let mut tip = tendril_tip(tk, p, &n, up);
+                let mut c = 1.0f32;
+                while tk.f() < c {
+                    c *= 0.826;
+                    let tr = tk.get(tip);
+                    if !tendril_extend(tk, tip, tr, up, false) {
+                        break;
+                    }
+                    tip = add(tip, [0, if up { 1 } else { -1 }, 0]);
+                }
+                true
+            }
         }
         K::Grass if crate::worldgen::server::get_dim(tk.w.dim).is_some_and(|s| matches!(s, crate::worldgen::server::Server::Vanilla { .. })) => bone_meal_feature(tk, p, rid).unwrap_or(false),
         K::Grass => {
@@ -848,7 +984,10 @@ pub fn bone_meal(tk: &mut Tk, p: [i32; 3]) -> bool {
             }
             any
         }
-        _ => bone_meal_feature(tk, p, rid).unwrap_or(false),
+        _ => match super::plants::bone_meal(tk, p, rid) {
+            Some(u) => u,
+            None => bone_meal_feature(tk, p, rid).unwrap_or(false),
+        },
     };
     if used {
         // 位置は当てたブロックの角（BDS 1.26.70.3: 洞窟のツタ・ネザーのツタで確かめた）
@@ -953,8 +1092,9 @@ fn bone_meal_feature(tk: &mut Tk, p: [i32; 3], rid: u32) -> Option<bool> {
             // 下が同じ色の菌糸ブロックのときだけ
             let below = tk.get(add(p, [0, -1, 0]));
             let want = if n == "crimson_fungus" { "crimson_nylium" } else { "warped_nylium" };
+            // 違う菌糸ブロックの上では、骨粉は減るが育たない（BDS 1.26.70.3 12/22: 16 個使って変わらず）
             if name(tk, below) != want {
-                return Some(false);
+                return Some(true);
             }
             (if n == "crimson_fungus" { "minecraft:crimson_fungus_planted" } else { "minecraft:warped_fungus_planted" }, p, 0.4, false)
         }
@@ -965,7 +1105,9 @@ fn bone_meal_feature(tk: &mut Tk, p: [i32; 3], rid: u32) -> Option<bool> {
         return None;
     }
     if chance < 1.0 && tk.f() >= chance {
-        return Some(true);
+        // キノコは、育たなかったら骨粉が減らない（BDS 1.26.70.3 12/22・bp/Tickbm0・Tickbm1: 16 個でも、減ったのは育った 1 個だけ × 8 回。
+        // 菌・ツツジは育たなくても減る）
+        return Some(!n.ends_with("_mushroom"));
     }
     let seed = tk.rng.next() as i64;
     let air = tk.air();
@@ -988,7 +1130,13 @@ fn bone_meal_feature(tk: &mut Tk, p: [i32; 3], rid: u32) -> Option<bool> {
     if clear && !out.set.iter().any(|(q, _, _)| *q == p) {
         tk.set(p, air);
     }
+    // ペールモスは 2 マス先まで（BDS 1.26.70.3 12/22・bp/Ticksp: 18 回 191 本のうち 3 マス目は 0・1 回に平均 10.6 本。
+    // 前は 3 マス先まで 16.8 本。モスは BDS も 3 マス先まで）
+    let reach = if n == "pale_moss_block" { 2 } else { i32::MAX };
     for (q, h, wet) in out.set {
+        if (q[0] - p[0]).abs() > reach || (q[2] - p[2]).abs() > reach {
+            continue;
+        }
         tk.set(q, h);
         if wet {
             tk.set_l(q, 1, water);

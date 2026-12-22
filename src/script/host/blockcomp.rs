@@ -29,13 +29,13 @@ struct Bc {
 struct Info {
     comps: Vec<(String, J)>,
     tick: Option<([i32; 2], bool)>,
-    bits: u8,
+    bits: u16,
 }
 
 thread_local! {
     static BC: RefCell<Bc> = RefCell::new(Bc::default());
-    /// JS が登録した名前 → 持っている出来事のビット（1 tick・2 ランダム・4 踏む）
-    static WANT: RefCell<HashMap<String, u8>> = RefCell::new(HashMap::new());
+    /// JS が登録した名前 → 持っている出来事のビット（1 tick・2 ランダム・4 踏む・8 レッドストーン・16 状態・32 使う・64 onPlace・128 onNeighborChanged・256 onBreak）
+    static WANT: RefCell<HashMap<String, u16>> = RefCell::new(HashMap::new());
     /// rid → そのブロックのコンポーネント（名前, 中身）と tick の間隔
     static INFO: RefCell<HashMap<u32, Option<std::rc::Rc<Info>>>> = RefCell::new(HashMap::new());
 }
@@ -51,7 +51,7 @@ fn info_of(rid: u32) -> Option<std::rc::Rc<Info>> {
             let _ = &sh;
             let a = crate::game::addon::get()?;
             let (comps, tick) = a.block_custom.lock().unwrap().get(&rid)?.clone();
-            let mut bits = 0u8;
+            let mut bits = 0u16;
             WANT.with(|w| {
                 let w = w.borrow();
                 for (n, _) in &comps {
@@ -79,11 +79,18 @@ pub(crate) fn interacts(rid: u32) -> bool {
 }
 
 /// JS の registerCustomComponent（name・出来事のビット）
-fn register_name(name: String, bits: u8) {
+fn register_name(name: String, bits: u16) {
     if bits & 32 != 0 {
         INTERACT.lock().unwrap().get_or_insert_with(HashSet::new).insert(name.clone());
     }
     WANT.with(|w| *w.borrow_mut().entry(name).or_insert(0) |= bits);
+    // ワールドの変化を受け取るか（踏む・使うだけなら要らない）
+    if bits & (1 | 2 | 8 | 16 | 64 | 128) != 0 {
+        STATE_WANT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if bits & 256 != 0 {
+        BREAK_WANT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     INFO.with(|m| m.borrow_mut().clear());
     BC.with(|b| b.borrow_mut().scan_built = false);
 }
@@ -254,42 +261,58 @@ pub(crate) fn tick(w: &mut W) {
             out.push(json!({ "k": if random { "onRandomTick" } else { "onTick" }, "block": { "d": d, "p": p, "r": rid } }));
         }
     }
-    // 3) 踏む・離れる・落ちる（プレイヤー）
+    // 3) 踏む・離れる・落ちる（プレイヤーとモブ。モブも出るのは BDS 1.26.70.3 で牛を落として確かめた。登録が無ければ見ない）
     let step = WANT.with(|w| w.borrow().values().any(|v| v & 4 != 0));
     if step {
-        let mut evs = vec![];
+        // (runtime id, 次元, 足の位置, プレイヤーか)
+        let mut who: Vec<(u64, i32, [f32; 3], Option<J>)> = vec![];
         for s in w.sessions.values().filter(|s| s.state == State::InGame && !s.dead) {
-            let feet = [s.position[0].floor() as i32, (s.position[1] - 1.62 - 0.05).floor() as i32, s.position[2].floor() as i32];
-            let rid = sh.world_in(s.dim).and_then(|wd| wd.block_at(feet, &sh.blocks, sh.air, sh.fallback_block)).unwrap_or(sh.air);
-            let cur = (s.dim, feet, rid);
-            let fy = s.position[1] - 1.62;
-            let ground = (fy - fy.round()).abs() < 0.02 && rid != sh.air;
-            let y = s.position[1];
-            let prev = BC.with(|b| b.borrow_mut().feet.insert(s.runtime_id, (cur, ground, y)));
-            let pdesc = || crate::script::events::pdesc(s);
+            who.push((s.runtime_id, s.dim, [s.position[0], s.position[1] - 1.62, s.position[2]], Some(crate::script::events::pdesc(s))));
+        }
+        for m in w.ents.mobs.list.values().filter(|m| m.dead.is_none() && m.mount.is_none()) {
+            who.push((m.rid, m.dim, [m.pos[0], m.pos[1] - m.base_off(), m.pos[2]], None));
+        }
+        let mut evs = vec![];
+        for (id, dim, at, pd) in &who {
+            let feet = [at[0].floor() as i32, (at[1] - 0.05).floor() as i32, at[2].floor() as i32];
+            let rid = sh.world_in(*dim).and_then(|wd| wd.block_at(feet, &sh.blocks, sh.air, sh.fallback_block)).unwrap_or(sh.air);
+            let cur = (*dim, feet, rid);
+            let y = at[1];
+            let ground = (y - y.round()).abs() < 0.02 && rid != sh.air;
+            let prev = BC.with(|b| b.borrow_mut().feet.insert(*id, (cur, ground, y)));
+            let desc = || pd.clone().unwrap_or_else(|| w.ents.mobs.list.get(id).map(crate::script::events::mdesc).unwrap_or(J::Null));
             if let Some((old, was_ground, top)) = prev {
                 if old != cur || ground != was_ground {
                     if was_ground && info_of(old.2).is_some_and(|i| i.bits & 4 != 0) && (old != cur || !ground) {
-                        evs.push(json!({ "k": "onStepOff", "block": crate::script::events::bdesc(sh, old.0, old.1, old.2), "e": pdesc() }));
+                        evs.push(json!({ "k": "onStepOff", "block": crate::script::events::bdesc(sh, old.0, old.1, old.2), "e": desc() }));
                     }
                     if ground && info_of(rid).is_some_and(|i| i.bits & 4 != 0) && (old != cur || !was_ground) {
+                        // onStepOn → onEntityFallOn の順（BDS 1.26.70.3）
+                        evs.push(json!({ "k": "onStepOn", "block": crate::script::events::bdesc(sh, *dim, feet, rid), "e": desc() }));
                         let fall = (top - y).max(0.0);
                         if !was_ground && fall > 0.0 {
-                            evs.push(json!({ "k": "onEntityFallOn", "block": crate::script::events::bdesc(sh, s.dim, feet, rid), "e": pdesc(), "fall": fall }));
+                            evs.push(json!({ "k": "onEntityFallOn", "block": crate::script::events::bdesc(sh, *dim, feet, rid), "e": desc(), "fall": fall }));
                         }
-                        evs.push(json!({ "k": "onStepOn", "block": crate::script::events::bdesc(sh, s.dim, feet, rid), "e": pdesc() }));
                     }
                 }
                 // 落ちている間はいちばん高い所を覚える
                 if !ground {
                     BC.with(|b| {
-                        if let Some(f) = b.borrow_mut().feet.get_mut(&s.runtime_id) {
+                        if let Some(f) = b.borrow_mut().feet.get_mut(id) {
                             f.2 = top.max(y);
                         }
                     });
                 }
             }
         }
+        // いなくなったものを忘れる
+        BC.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.feet.len() > who.len() + 64 {
+                let ids: HashSet<u64> = who.iter().map(|x| x.0).collect();
+                b.feet.retain(|k, _| ids.contains(k));
+            }
+        });
         out.extend(evs);
     }
     push_all(out);
@@ -305,7 +328,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
         })?,
     )?;
     // registerCustomComponent（名前, ビット: 1 onTick・2 onRandomTick・4 踏む/落ちる）
-    o.set("w1_bcreg", Function::new(ctx.clone(), |name: String, bits: f64| register_name(name, bits as u8))?)?;
+    o.set("w1_bcreg", Function::new(ctx.clone(), |name: String, bits: f64| register_name(name, bits as u16))?)?;
     Ok(())
 }
 
@@ -315,9 +338,11 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
 pub(crate) static RS_WATCH: std::sync::Mutex<Vec<(i32, [i32; 3])>> = std::sync::Mutex::new(Vec::new());
 /// 量った強さ
 pub(crate) static RS_POWER: std::sync::Mutex<Vec<((i32, [i32; 3]), u8)>> = std::sync::Mutex::new(Vec::new());
-/// onBlockStateChange を登録したパックがあるか（無ければ redstone/mod.rs は何も積まない）
+/// ワールドのブロックの変化が要る出来事（onBlockStateChange・onPlace・onNeighborChanged・onTick など）を登録したパックがあるか（無ければ redstone/mod.rs は何も積まない）
 pub(crate) static STATE_WANT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// 状態が変わったブロック（次元, 位置, 前, 後）
+/// onBreak を登録したパックがあるか
+static BREAK_WANT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 変わったブロック（次元, 位置, 前, 後）
 static STATE_CH: std::sync::Mutex<Vec<(i32, [i32; 3], u32, u32)>> = std::sync::Mutex::new(Vec::new());
 
 thread_local! {
@@ -325,14 +350,26 @@ thread_local! {
     static RS_PREV: RefCell<HashMap<(i32, [i32; 3]), (u8, bool)>> = RefCell::new(HashMap::new());
 }
 
-/// redstone/mod.rs の、ワールドのブロックの変化から（同じブロックで状態だけ変わったもの）
+/// プレイヤー・爆発のほかで壊れたブロックの onBreak。BDS 1.26.70.3 で出るのは setPermutation で空気にしたときと /setblock … destroy だけ
+/// （石などへの置き換え・fillBlocks で空気にしたとき・ピストンで動いたときは出ない）
+pub(crate) fn broken(d: i32, p: [i32; 3], old: u32) {
+    if !BREAK_WANT.load(std::sync::atomic::Ordering::Relaxed) || !info_of(old).is_some_and(|i| i.bits & 256 != 0) {
+        return;
+    }
+    push_all(vec![json!({ "k": "onBreak", "block": { "d": d, "p": p, "r": old } })]);
+}
+
+/// redstone/mod.rs の、ワールドのブロックの変化から
 #[inline]
 pub(crate) fn state_changed(d: i32, p: [i32; 3], old: u32, new: u32) {
     if old == new || old == u32::MAX || !STATE_WANT.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    if let Ok(mut q) = STATE_CH.lock() {
-        if q.len() < 4096 {
+    // 上限はふつうのブロックの変化だけ。独自の部品を持つブロックは捨てない（大きな fill と同じ tick に置いた段ボールの onPlace が来ず、
+    // 中身が書かれないまま持ち物だけ減る 12/23）
+    let n = STATE_CH.lock().map_or(usize::MAX, |q| q.len());
+    if n < 4096 || n < 200_000 && (info_of(new).is_some() || info_of(old).is_some()) {
+        if let Ok(mut q) = STATE_CH.lock() {
             q.push((d, p, old, new));
         }
     }
@@ -367,17 +404,56 @@ fn redstone_and_state(w: &mut W, out: &mut Vec<J>) {
         RS_PREV.with(|m| m.borrow_mut().retain(|k, _| keep.contains(k)));
         *RS_WATCH.lock().unwrap() = list;
     }
-    let st_want = WANT.with(|w| w.borrow().values().any(|v| v & 16 != 0));
-    STATE_WANT.store(st_want, std::sync::atomic::Ordering::Relaxed);
-    if st_want {
+    if STATE_WANT.load(std::sync::atomic::Ordering::Relaxed) {
+        let near = WANT.with(|w| w.borrow().values().any(|v| v & 128 != 0));
+        // 隣が変わったブロック → 変わった隣（向き・前・後）。1 つのブロックの分は 1 回にまとめる（BDS の getChanges は並び）
+        let mut nb: Vec<((i32, [i32; 3]), Vec<J>)> = vec![];
         for (d, p, old, new) in std::mem::take(&mut *STATE_CH.lock().unwrap()) {
-            // 種類が変わったもの（置いた・壊した）は数えない
-            if crate::game::blocks::state::name(&sh.blocks, old) != crate::game::blocks::state::name(&sh.blocks, new) {
-                continue;
+            let (io, i) = (info_of(old), info_of(new));
+            if io.is_some() || i.is_some() {
+                // 置いた・消えた所は、次の探し（40 tick ごと）を待たずに onTick・onRandomTick・onRedstoneUpdate の場所へ入れる
+                let next = i.as_ref().and_then(|i| i.tick.filter(|_| i.bits & 1 != 0)).map(|t| w.tick + interval(w.rng, t)).unwrap_or(0);
+                BC.with(|b| {
+                    let mut b = b.borrow_mut();
+                    let same = b.known.get(&(d, p)).is_some_and(|k| k.0 == new);
+                    if !same {
+                        b.known.remove(&(d, p));
+                        if b.scan_rids.contains(&new) {
+                            b.known.insert((d, p), (new, next));
+                        }
+                    }
+                });
             }
-            if info_of(new).is_some_and(|i| i.bits & 16 != 0) {
-                out.push(json!({ "k": "onBlockStateChange", "block": { "d": d, "p": p, "r": new }, "pp": old }));
+            if let Some(i) = i {
+                let same = crate::game::blocks::state::name(&sh.blocks, old) == crate::game::blocks::state::name(&sh.blocks, new);
+                if same && i.bits & 16 != 0 {
+                    out.push(json!({ "k": "onBlockStateChange", "block": { "d": d, "p": p, "r": new }, "pp": old }));
+                }
+                // onPlace は、だれが置いたか（人・スクリプト・/setblock・/fill・/clone・構造物・ピストンで着いた）によらず種類が変わると出る（BDS 1.26.70.3）
+                if !same && i.bits & 64 != 0 {
+                    out.push(json!({ "k": "onPlace", "block": { "d": d, "p": p, "r": new }, "pb": old }));
+                }
             }
+            if near {
+                let Some(wd) = sh.world_in(d) else { continue };
+                // 変わった所 p の、隣 q から見た向き
+                for (dv, dir) in [([0, -1, 0], "Up"), ([0, 1, 0], "Down"), ([0, 0, 1], "North"), ([0, 0, -1], "South"), ([1, 0, 0], "West"), ([-1, 0, 0], "East")] {
+                    let q = [p[0] + dv[0], p[1] + dv[1], p[2] + dv[2]];
+                    let Some(r) = wd.block_at(q, &sh.blocks, sh.air, sh.fallback_block) else { continue };
+                    if !info_of(r).is_some_and(|i| i.bits & 128 != 0) {
+                        continue;
+                    }
+                    let c = json!([dir, old, new]);
+                    match nb.iter_mut().find(|x| x.0 == (d, q)) {
+                        Some(x) => x.1.push(c),
+                        None => nb.push(((d, q), vec![json!(r), c])),
+                    }
+                }
+            }
+        }
+        for ((d, q), mut l) in nb {
+            let r = l.remove(0);
+            out.push(json!({ "k": "onNeighborChanged", "block": { "d": d, "p": q, "r": r }, "ch": l }));
         }
     }
 }

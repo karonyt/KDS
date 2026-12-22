@@ -84,6 +84,10 @@ const FIRST: &str = "WorldAfterEvents.entityDie";
 thread_local! {
     static SUBS: Cell<u128> = const { Cell::new(0) };
     static FRAME: Cell<Option<Host>> = const { Cell::new(None) };
+    /// スクリプトの呼び出しの中（nested）: いま動いているパックの文脈
+    static NEST: Cell<Option<std::ptr::NonNull<rquickjs::qjs::JSContext>>> = const { Cell::new(None) };
+    /// 直前の explosion_before が取り消されたか（createExplosion の返り値）
+    static EXPL_CANCEL: Cell<bool> = const { Cell::new(false) };
     /// 接続 → プレイヤーの runtime id（Hit.player などの ConnId から Entity.id を出す）
     static CONNS: RefCell<HashMap<ConnId, u64>> = RefCell::new(HashMap::new());
     /// 次の傷の相手（呼ぶ側が置き、傷の所で取る）: (殴った物, 飛び道具)
@@ -211,7 +215,41 @@ pub(crate) fn after_named(name: &'static str, ev: J) {
 
 /// before をその場で呼ぶ（読むだけ）。返すのは JS が変えたあとのイベント（cancel・damage など）。呼べなければ None。
 pub fn before(bit: usize, ev: J) -> Option<J> {
+    if super::engine_busy() {
+        return nested_before(EMITTED[first() + bit], ev);
+    }
     before_named(EMITTED[first() + bit], ev)
+}
+
+/// スクリプトの呼び出し（applyDamage・addEffect・kill・createExplosion・runCommand）の間、f の中で起きる before を同期で出す。
+/// BDS 1.26.70.3 はこれらでも entityHurt・effectAdd・playerGameModeChange・explosion の before を呼び出しの中で出し、取り消せる
+/// （12/22 に測った。前は出さず、アドオンの保護が効かなかった）。ほかのパックの文脈へは入れないので、いま動いているパックだけに出す
+pub(crate) fn nested<R>(ctx: &rquickjs::Ctx, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<std::ptr::NonNull<rquickjs::qjs::JSContext>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            NEST.with(|n| n.set(self.0));
+        }
+    }
+    let _back = Back(NEST.with(|n| n.replace(Some(ctx.as_raw()))));
+    f()
+}
+
+fn nested_before(name: &'static str, ev: J) -> Option<J> {
+    // ハンドラの中からさらに起きた分は出さない（取り出しておく）
+    let raw = NEST.with(|n| n.take())?;
+    // SAFETY: nested の引数の ctx が生きている間だけ置いてある（同じスレッド）
+    let ctx = unsafe { rquickjs::Ctx::from_raw(raw) };
+    let r = ctx.globals().get::<_, rquickjs::Function>("__karo_before").ok().and_then(|f| match f.call::<_, String>((name, ev.to_string())) {
+        Ok(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
+        Ok(_) => None,
+        Err(e) => {
+            super::report_err(&ctx, name, e);
+            None
+        }
+    });
+    NEST.with(|n| n.set(Some(raw)));
+    r
 }
 
 /// 名前で before を呼ぶ（karo だけのイベント。kevents.rs）
@@ -350,6 +388,10 @@ pub fn damager(by: J, projectile: Option<J>) {
 
 /// BDS の EntityDamageCause（モブの Hit.cause は BDS の snake_case）
 pub(crate) fn camel(s: &str) -> String {
+    // 風玉の当たりは projectile（BDS 1.26.70.3: 牛に当てると entityHurt の cause が projectile・量 1）
+    if s == "wind_charge" {
+        return "projectile".to_string();
+    }
     let mut o = String::new();
     let mut up = false;
     for c in s.chars() {
@@ -365,11 +407,40 @@ pub(crate) fn camel(s: &str) -> String {
     o
 }
 
+/// EntityDamageCause（スクリプト）と DamageCause（コマンド・パック）の名前
+pub const CAUSES: &[(&str, &str)] = &[
+    ("anvil", "anvil"), ("blockExplosion", "block_explosion"), ("campfire", "campfire"), ("charging", "charging"), ("contact", "contact"), ("dehydration", "dehydration"), ("drowning", "drowning"),
+    ("entityAttack", "entity_attack"), ("entityExplosion", "entity_explosion"), ("fall", "fall"), ("fallingBlock", "falling_block"), ("fire", "fire"), ("fireTick", "fire_tick"), ("fireworks", "fireworks"),
+    ("flyIntoWall", "fly_into_wall"), ("freezing", "freezing"), ("lava", "lava"), ("lightning", "lightning"), ("maceSmash", "mace_smash"), ("magic", "magic"), ("magma", "magma"), ("none", "none"),
+    ("override", "override"), ("piston", "piston"), ("projectile", "projectile"), ("ramAttack", "ram_attack"), ("selfDestruct", "self_destruct"), ("sonicBoom", "sonic_boom"), ("soulCampfire", "soul_campfire"),
+    ("stalactite", "stalactite"), ("stalagmite", "stalagmite"), ("starve", "starve"), ("suffocation", "suffocation"), ("temperature", "temperature"), ("thorns", "thorns"), ("void", "void"), ("wither", "wither"),
+];
+
+thread_local! {
+    /// いま与えている傷の EntityDamageCause（翻訳キーからは分からない campfire・override など。applyDamage・/damage が入れる）
+    static CAUSE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// 傷の原因の名前を決めて f を呼ぶ
+pub fn with_cause<R>(cause: &'static str, f: impl FnOnce() -> R) -> R {
+    let prev = CAUSE.with(|c| c.replace(Some(cause)));
+    let r = f();
+    CAUSE.with(|c| c.set(prev));
+    r
+}
+
 /// プレイヤーの死因の翻訳キー → EntityDamageCause
+fn with_proj(c: &'static str, proj: &Option<J>) -> &'static str {
+    if c == "entityAttack" && proj.is_some() { "projectile" } else { c }
+}
+
 pub fn cause_of_key(key: &str) -> &'static str {
+    if let Some(c) = CAUSE.with(|c| c.get()) {
+        return c;
+    }
     match key.trim_start_matches("death.attack.").split('.').next().unwrap_or("") {
         "mob" | "player" | "generic_kill" => "entityAttack",
-        "arrow" | "thrown" | "trident" | "fireball" => "projectile",
+        "arrow" | "thrown" | "trident" | "fireball" | "windCharge" => "projectile",
         "fireworks" => "fireworks",
         "fall" => "fall",
         "outOfWorld" => "void",
@@ -435,16 +506,36 @@ pub fn mob_hurt_before(m: &Mob, dmg: f32, cause: &'static str, player: Option<Co
 }
 
 /// モブが傷ついたあと（与えた量 > 0）
-pub fn mob_hurt_after(m: &Mob, dealt: f32, cause: &'static str) {
+pub fn mob_hurt_after(m: &Mob, dealt: f32, cause: &'static str, touched: bool) {
     let d = DAMAGER.with(|d| d.borrow_mut().take());
+    // entityHurt → entityHealthChanged の順（BDS 1.26.70.3）
+    if (dealt > 0.0 || touched) && wants(k::HURT) {
+        let (by, proj) = d.unwrap_or((J::Null, None));
+        after(k::HURT, json!({ "hurt": mdesc_full(m), "damage": dealt, "cause": camel(cause), "by": by, "proj": proj }));
+    }
     if dealt > 0.0 && wants(k::HEALTH) {
         health_changed(mdesc(m), m.health + dealt, m.health.max(0.0));
     }
-    if dealt <= 0.0 || !wants(k::HURT) {
+}
+
+/// モブを kill() ・/kill で倒す（mobs::kill。体力を 0 にする前に）。BDS 1.26.70.3 は残りの体力ぶんの傷（selfDestruct）として
+/// beforeEvents.entityHurt → entityHurt → entityHealthChanged → entityDie を出す。before の取り消しで生き残るかは測っていないので、取り消しは見ない
+pub fn mob_killed(m: &Mob) {
+    if !wants_any(&[k::HURT, k::HURT_B, k::DIE, k::HEALTH]) || m.health <= 0.0 {
         return;
     }
-    let (by, proj) = d.unwrap_or((J::Null, None));
-    after(k::HURT, json!({ "hurt": mdesc_full(m), "damage": dealt, "cause": camel(cause), "by": by, "proj": proj }));
+    if wants(k::DIE) {
+        LAST.with(|l| l.borrow_mut().insert(m.rid, ("selfDestruct".into(), None)));
+    }
+    if wants(k::HURT_B) {
+        before(k::HURT_B, json!({ "hurt": mdesc_full(m), "damage": m.health, "cause": "selfDestruct", "by": J::Null, "proj": J::Null }));
+    }
+    if wants(k::HURT) {
+        after(k::HURT, json!({ "hurt": mdesc_full(m), "damage": m.health, "cause": "selfDestruct", "by": J::Null, "proj": J::Null }));
+    }
+    if wants(k::HEALTH) {
+        health_changed(mdesc(m), m.health, 0.0);
+    }
 }
 
 /// プレイヤーが傷つく前（survival::hurt）
@@ -453,7 +544,8 @@ pub fn player_hurt_before(s: &Session, dmg: f32, key: &str) -> Option<f32> {
         return Some(dmg);
     }
     let (by, proj) = take_damager().unwrap_or((J::Null, None));
-    let cause = cause_of_key(key);
+    // 飛び道具つきの傷は projectile（シュルカーの弾・ラマの唾は文が「殺された」の mob。BDS 1.26.70.3）
+    let cause = with_proj(cause_of_key(key), &proj);
     if wants(k::DIE) {
         LAST.with(|l| l.borrow_mut().insert(s.runtime_id, (cause.to_string(), (!by.is_null()).then(|| by.clone()))));
     }
@@ -499,16 +591,17 @@ pub fn player_hurt_before_nested(ctx: &rquickjs::Ctx, hurt: J, dmg: f32, cause: 
     Some(Some(j["damage"].as_f64().map(|d| d as f32).unwrap_or(dmg)))
 }
 
-pub fn player_hurt_after(s: &Session, dealt: f32, key: &str) {
+/// dealt: 体力（と衝撃吸収）から引いた量。None = 効かなかった。Some(0) は耐性 V で消えた傷（BDS は量 0 で出す）
+pub fn player_hurt_after(s: &Session, dealt: Option<f32>, key: &str) {
     let d = DAMAGER.with(|d| d.borrow_mut().take());
+    let Some(dealt) = dealt else { return };
+    if wants(k::HURT) {
+        let (by, proj) = d.unwrap_or((J::Null, None));
+        after(k::HURT, json!({ "hurt": pdesc(s), "damage": dealt, "cause": with_proj(cause_of_key(key), &proj), "by": by, "proj": proj }));
+    }
     if dealt > 0.0 && wants(k::HEALTH) {
         health_changed(pdesc(s), s.health + dealt, s.health.max(0.0));
     }
-    if dealt <= 0.0 || !wants(k::HURT) {
-        return;
-    }
-    let (by, proj) = d.unwrap_or((J::Null, None));
-    after(k::HURT, json!({ "hurt": pdesc(s), "damage": dealt, "cause": cause_of_key(key), "by": by, "proj": proj }));
 }
 
 /// モブが死んだ（mobs の on_death）
@@ -798,18 +891,25 @@ pub fn use_before(s: &Session, shared: &Shared) -> bool {
 
 /// 爆発の前。止めたら None、続けるなら壊すブロック（変えられる）
 pub fn explosion_before(shared: &Shared, dim: i32, source: J, blocks: &[[i32; 3]]) -> Option<Vec<[i32; 3]>> {
+    EXPL_CANCEL.with(|c| c.set(false));
     if !wants(k::EXPL_B) {
         return Some(blocks.to_vec());
     }
     let list: Vec<J> = blocks.iter().map(|&p| bdesc_at(shared, p)).collect();
     let r = before(k::EXPL_B, json!({ "d": dim, "source": source, "blocks": list }));
     if cancelled(&r) {
+        EXPL_CANCEL.with(|c| c.set(true));
         return None;
     }
     match r.as_ref().and_then(|j| j["blocks"].as_array()) {
         Some(a) => Some(a.iter().filter_map(|b| serde_json::from_value::<[i32; 3]>(b["p"].clone()).ok()).collect()),
         None => Some(blocks.to_vec()),
     }
+}
+
+/// 直前の爆発が before で取り消されたか（読んだら戻す）
+pub(crate) fn take_explosion_cancelled() -> bool {
+    EXPL_CANCEL.with(|c| c.replace(false))
 }
 
 /// 爆発した（after。壊したブロックは壊す前の種類で）

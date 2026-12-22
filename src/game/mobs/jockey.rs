@@ -95,7 +95,7 @@ pub fn tick(m: &mut Mobs, players: &[PlayerView]) {
                 continue;
             }
             // ai::go_to と同じ道の点（体の幅のマスの四角の角）
-            let goal_b = super::path::node_of(to, super::path::wide_of(super::body_box(vm.def()).0));
+            let goal_b = super::path::node_of(to, super::path::wide_of(super::body_box(vm).0));
             if vm.ai.path_goal != Some(goal_b) && vm.age >= vm.ai.path_at + 10 {
                 // 前の行き先（歩き回り・動く前の相手）への道を捨てる → ai::steer が探し直す
                 vm.ai.path.clear();
@@ -145,15 +145,17 @@ pub fn tick(m: &mut Mobs, players: &[PlayerView]) {
             let t = m.list.get(&v).unwrap();
             cur = Some((v, t.pos, since));
             let d = x.def();
-            let reach = d.width / 2.0 + 1.0 + t.def().width * t.scale() / 2.0;
+            let reach = d.width / 2.0 + 1.0 + t.size().0 / 2.0;
             let vy = t.pos[1] - pos[1];
             if hd2(t.pos, pos) <= reach * reach && vy.abs() < 2.0 {
                 mounted = seat_of(&id, t).map(|s| (v, s.0));
             }
         }
+        let kind = mounted.and_then(|(v, _)| m.list.get(&v)).map_or("", |t| t.def().id.as_str());
         let x = m.list.get_mut(&j).unwrap();
         if let Some((v, seat)) = mounted {
             x.mount = Some(v);
+            x.mount_kind = kind;
             x.ai.jockey_seat = Some(seat);
             x.ai.jockey_to = None;
             x.ai.goal = None;

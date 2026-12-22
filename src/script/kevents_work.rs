@@ -196,7 +196,7 @@ pub fn furnace_take(c: &mut ReqCtx, t: &Tables, taken: &Stack) -> Result<(), Str
     if !kevents::wants_any(&[K::W_FURNACE_B, K::W_FURNACE]) {
         return Ok(());
     }
-    let ev = json!({ "player": c.player, "block": c.block, "item": it(t, taken), "xp": 0 });
+    let ev = json!({ "player": c.player, "block": c.block, "item": it(t, taken), "xp": taken.count as i32 * crate::game::blocks::entity::smelt_xp(t.name(taken.id)) / 100 });
     ask(K::W_FURNACE_B, t, &ev)?;
     if kevents::wants(K::W_FURNACE) {
         c.pend.push((K::W_FURNACE, ev));
@@ -230,7 +230,7 @@ pub fn furnace_take_java(s: &Session, shared: &Shared, taken: &Stack) -> bool {
         return false;
     }
     let block = s.container.map(|c| block_in(shared, s.dim, c.pos)).unwrap_or(J::Null);
-    let ev = json!({ "player": pdesc(s), "block": block, "item": it(&shared.tables, taken), "xp": 0 });
+    let ev = json!({ "player": pdesc(s), "block": block, "item": it(&shared.tables, taken), "xp": taken.count as i32 * crate::game::blocks::entity::smelt_xp(shared.tables.name(taken.id)) / 100 });
     if kevents::wants(K::W_FURNACE_B) && kevents::cancelled(&kevents::before(K::W_FURNACE_B, ev.clone())) {
         return true;
     }

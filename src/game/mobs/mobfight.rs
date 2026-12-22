@@ -1,0 +1,392 @@
+//! モブどうしの戦い（BDS の nearest_attackable_target・hurt_by_target の、人でない相手の分）。
+//!
+//! - 狙った相手のモブを、人と同じ形の写し（PlayerView。id は番号に印を付けたもの）にして ai.rs の考えへ渡す。近づく・殴る・撃つは
+//!   人を相手にするときと同じ道を通り、殴る所（mod.rs の do_action）だけがここ（strike）へ来る。
+//! - 自分から狙う相手は bp の entities どおり（class_of・hunt_of）。BDS 1.26.70.3 で 1 対 1 の部屋 126 組を見て、狙った組・
+//!   狙わなかった組を確かめた（12/22）。ゾンビの仲間・ゴーレム・ゾグリン・飼う動物は前からの所（zhunt・golem・more・tame）。
+//! - 仕返し: モブに殴られた・撃たれたら、人に殴られたのと同じ怒り方をする（hurt_by_target のある種類だけ）。
+//! - モブどうしの傷は難しさで変えない（BDS: ふつうのゾンビ 3・ウィザースケルトン 9・ヴィンディケーター 13）。
+//!
+//! 軽さ: 探すのは 10 tick に 1 回（モブごとにずらす）。相手になりうるモブの一覧は、その tick に探す者がいるときだけ 1 回作る。
+
+use super::*;
+use std::sync::OnceLock;
+
+/// モブの相手の番号の印（接続の番号と重ならない）
+const MARK: u64 = 1 << 63;
+
+pub fn id_of(rid: u64) -> ConnId {
+    rid | MARK
+}
+
+/// 狙っている相手がモブなら、その番号
+pub fn mob_of(id: ConnId) -> Option<u64> {
+    (id & MARK != 0).then_some(id & !MARK)
+}
+
+// 相手の種類（bp の is_family）
+const GOLEM: u32 = 1;
+const SNOW: u32 = 2;
+const VILLAGER: u32 = 4;
+const VILLAGER_BABY: u32 = 8;
+const TRADER: u32 = 16;
+const TURTLE: u32 = 32; // 水の外の子ガメ
+const PIGLIN: u32 = 64;
+const WITHER: u32 = 128;
+const PREY_FISH: u32 = 256; // イカ・魚・オタマジャクシ（水の中）
+const SEA_FOE: u32 = 512; // ドラウンド・ガーディアン（水の中）
+
+/// 探し方: 相手・広さ・見えないといけない・見つける割合（10 tick に 1 回のうち。attack_interval の平均から）
+#[derive(Clone, Copy)]
+struct Hunt {
+    want: u32,
+    r: f32,
+    see: bool,
+    p: f32,
+}
+
+fn class_of(d: &MobDef) -> u32 {
+    let fam = |f: &str| d.families.iter().any(|x| x == f);
+    let mut c = 0;
+    let mut on = |b: bool, v: u32| {
+        if b {
+            c |= v
+        }
+    };
+    on(fam("irongolem"), GOLEM);
+    on(fam("snowgolem"), SNOW);
+    on(fam("villager") || d.id == "minecraft:villager_v2", VILLAGER | VILLAGER_BABY);
+    on(fam("wandering_trader"), TRADER);
+    on(d.id == "minecraft:turtle", TURTLE);
+    on(fam("piglin"), PIGLIN);
+    on(fam("wither"), WITHER);
+    on(fam("squid") || fam("fish") || fam("tadpole"), PREY_FISH);
+    on(fam("drowned") || fam("guardian") || fam("guardian_elder"), SEA_FOE);
+    c
+}
+
+fn hunt_of(id: &str) -> Option<Hunt> {
+    let h = |want, r, p| Some(Hunt { want, r, see: true, p });
+    match id.strip_prefix("minecraft:")? {
+        "skeleton" | "stray" | "bogged" | "parched" => h(GOLEM | TURTLE, 16.0, 1.0),
+        "wither_skeleton" => h(PIGLIN | GOLEM | TURTLE, 16.0, 1.0),
+        "piglin_brute" => h(WITHER, 12.0, 1.0),
+        "spider" | "cave_spider" => h(GOLEM | SNOW, 16.0, 0.1),
+        "breeze" => h(GOLEM, 24.0, 1.0),
+        "silverfish" => h(GOLEM | SNOW, 8.0, 0.2),
+        "evocation_illager" => h(GOLEM | SNOW | VILLAGER | VILLAGER_BABY | TRADER, 20.0, 1.0),
+        "pillager" => h(GOLEM | SNOW | VILLAGER | VILLAGER_BABY | TRADER, 16.0, 1.0),
+        "vindicator" => h(GOLEM | SNOW | VILLAGER | VILLAGER_BABY | TRADER, 12.0, 1.0),
+        "ravager" => h(GOLEM | VILLAGER | TRADER, 16.0, 1.0),
+        "vex" => h(GOLEM | SNOW | VILLAGER | VILLAGER_BABY | TRADER, 16.0, 1.0),
+        "witch" => h(GOLEM | SNOW, 10.0, 1.0),
+        "axolotl" => h(PREY_FISH | SEA_FOE, 8.0, 1.0),
+        _ => None,
+    }
+}
+
+/// 定義の番号ごとの（相手としての種類・探し方）
+fn table() -> &'static Vec<(u32, Option<Hunt>)> {
+    static T: OnceLock<Vec<(u32, Option<Hunt>)>> = OnceLock::new();
+    T.get_or_init(|| super::tables().defs.iter().map(|d| if d.bpx.is_some() && d.custom.is_some() { (class_of(d), None) } else { (class_of(d), hunt_of(&d.id)) }).collect())
+}
+
+/// 仕返しするか（bp の hurt_by_target のある種類・その条件）
+fn takes_revenge(m: &Mob, by: &MobDef) -> bool {
+    let d = m.def();
+    let fam = |f: &str| by.families.iter().any(|x| x == f);
+    let id = d.id.strip_prefix("minecraft:").unwrap_or("");
+    match id {
+        // hurt_by_target が無い
+        "slime" | "magma_cube" | "guardian" | "elder_guardian" | "phantom" | "sulfur_cube" | "goat" | "axolotl" | "creaking" => false,
+        "zoglin" | "hoglin" => !m.is_baby(),
+        "breeze" => !["skeleton", "stray", "zombie", "husk", "spider", "cavespider", "slime"].iter().any(|f| fam(f)),
+        "evocation_illager" | "pillager" | "vindicator" | "ravager" => !fam("illager"),
+        "shulker" => !fam("shulker"),
+        "trader_llama" => !fam("trader_llama"),
+        "iron_golem" => !fam("creeper"),
+        "zombie" | "husk" | "frostbite" | "skeleton" | "stray" | "bogged" | "parched" | "spider" | "cave_spider" => !fam("breeze"),
+        _ => true,
+    }
+}
+
+/// モブ（by）に傷つけられた: 人に殴られたのと同じ怒り方・逃げ方をする
+pub fn revenge(m: &mut Mobs, by: u64, to: u64, out: &mut Outbox, rng: &mut Rng) {
+    let Some(bd) = m.list.get(&by).filter(|x| x.dead.is_none()).map(|x| x.def()) else { return };
+    let Some(t) = m.list.get_mut(&to) else { return };
+    if by == to || t.dead.is_some() || t.health <= 0.0 || t.stand.is_some() || t.hang.is_some() || t.boss {
+        return;
+    }
+    if ai::is_llama(&t.def().id) {
+        super::llama::hurt_by_mob(t, by);
+        return;
+    }
+    // ゾンビピグリン: 前からの道（zhunt.rs。雪玉でも怒る。#1566）
+    super::zhunt::revenge(t, by, out);
+    if t.def().id == "minecraft:zombie_pigman" {
+        return;
+    }
+    if !takes_revenge(t, bd) || t.def().bpx.is_some() && t.def().custom.is_some() {
+        ai::on_hurt(t, None, rng);
+        return;
+    }
+    if t.def().id == "minecraft:iron_golem" {
+        if t.ai.x.owner.is_none() {
+            t.ai.x.prey = Some(by);
+            t.ai.x.cd2 = 0;
+        }
+        return;
+    }
+    // 人と戦っている間は乗り換えない
+    if t.ai.target.is_some() {
+        return;
+    }
+    ai::on_hurt(t, Some(id_of(by)), rng);
+    if t.ai.target == Some(id_of(by)) {
+        set_foe(m, to, by);
+    }
+}
+
+fn view(t: &Mob) -> PlayerView {
+    let e = t.eye();
+    PlayerView { id: id_of(t.rid), rid: t.rid, feet: t.pos, eye: e, yaw: t.yaw, pitch: 0.0, targetable: true, view_blocks: 64.0, pumpkin: false, dim: t.dim, held: String::new(), sleeping: None, invisible: false, armor: 0, half: t.def().width * t.scale() / 2.0 }
+}
+
+fn set_foe(m: &mut Mobs, h: u64, prey: u64) {
+    let Some(v) = m.list.get(&prey).map(view) else { return };
+    if let Some(x) = m.list.get_mut(&h) {
+        x.ai.foe = Some(Box::new([v]));
+    }
+}
+
+fn d2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
+}
+
+fn wet(m: &mut Mobs, shared: &Shared, dim: i32, p: [f32; 3]) -> bool {
+    m.terrain_in(dim).is_water(shared, [p[0].floor() as i32, (p[1] + 0.1).floor() as i32, p[2].floor() as i32])
+}
+
+pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, players: &[PlayerView]) {
+    let now = m.tick;
+    let tab = table();
+    // 1. 今の相手の位置を新しくする・いなくなったらやめる
+    let busy: Vec<(u64, u64)> = m.list.values().filter(|x| x.ai.foe.is_some() || x.ai.target.is_some_and(|t| t & MARK != 0)).map(|x| (x.rid, x.ai.target.and_then(mob_of).unwrap_or(0))).collect();
+    for (h, r) in busy {
+        let x = &m.list[&h];
+        let keep = x.def().follow.max(16.0) * 1.5;
+        let v = m.list.get(&r).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == x.dim && d2(t.pos, x.pos) <= keep * keep && x.dead.is_none()).map(view);
+        let x = m.list.get_mut(&h).unwrap();
+        match v {
+            Some(v) => match x.ai.foe.as_mut() {
+                Some(f) => f[0] = v,
+                None => x.ai.foe = Some(Box::new([v])),
+            },
+            None => {
+                x.ai.foe = None;
+                if x.ai.target.is_some_and(|t| t & MARK != 0) {
+                    x.ai.target = None;
+                    x.ai.goal = None;
+                    x.ai.path.clear();
+                }
+            }
+        }
+    }
+    // ウォーデン: 近くのモブを嗅ぎつけて怒る（人のときと同じ 35 ずつ。動かない相手も BDS は襲った）。80 を超えたら、そのモブへ吠えて（newmob.rs の warden）殴りに行く。
+    // BDS 1.26.70.3: 出してから牛 172・村人 174・ゾンビ 262 tick で初撃、そのあと 20 tick ごとに 30
+    let wardens: Vec<(u64, [f32; 3], i32)> = m
+        .list
+        .values()
+        .filter(|x| (now + x.rid) % 40 == 7 && x.def().id == "minecraft:warden" && x.dead.is_none() && x.ai.target.is_none() && x.ai.x.st == 0)
+        .map(|x| (x.rid, x.pos, x.dim))
+        .collect();
+    for (w, pos, dim) in wardens {
+        let near = m
+            .list
+            .values()
+            .filter(|t| t.rid != w && t.dim == dim && t.dead.is_none() && t.def().id != "minecraft:warden" && t.stand.is_none() && t.hang.is_none() && t.def().vehicle.is_none())
+            .map(|t| (d2(t.pos, pos), t.rid))
+            .filter(|t| t.0 <= 256.0)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some(x) = m.list.get_mut(&w) else { continue };
+        if let Some((_, r)) = near {
+            super::newmob::add_anger(x, id_of(r), 35);
+        }
+        let top = x.ai.x.anger.iter().max_by_key(|a| a.1).filter(|a| a.1 >= 80).and_then(|a| mob_of(a.0));
+        if let Some(r) = top {
+            set_foe(m, w, r);
+        }
+    }
+    // 2. 探す
+    let seekers: Vec<u64> = m
+        .list
+        .values()
+        .filter(|x| {
+            (now + x.rid) % 10 == 3
+                && x.dead.is_none()
+                && x.age > 6
+                && tab.get(x.def).is_some_and(|t| t.1.is_some())
+                && x.ai.target.is_none_or(|t| t & MARK != 0)
+                && x.ai.panic_until <= x.age
+                && !x.tamed
+        })
+        .map(|x| x.rid)
+        .collect();
+    if seekers.is_empty() {
+        return;
+    }
+    let prey: Vec<(u64, [f32; 3], [f32; 3], i32, u32)> = m
+        .list
+        .values()
+        .filter_map(|t| {
+            let c = tab.get(t.def)?.0;
+            if c == 0 || t.dead.is_some() || t.health <= 0.0 {
+                return None;
+            }
+            let c = if t.is_baby() { c & !VILLAGER } else { c & !(VILLAGER_BABY | TURTLE) };
+            Some((t.rid, t.pos, t.eye(), t.dim, c))
+        })
+        .collect();
+    if prey.is_empty() {
+        return;
+    }
+    let day = super::zhunt::is_day(shared);
+    for h in seekers {
+        let x = &m.list[&h];
+        let Some(hunt) = tab[x.def].1 else { continue };
+        let (pos, eye, dim, cur) = (x.pos, x.eye(), x.dim, x.ai.target.and_then(mob_of));
+        let id = x.def().id.as_str();
+        // 殴り返している間（怒り）は乗り換えない
+        if cur.is_some_and(|c| !prey.iter().any(|t| t.0 == c && t.4 & hunt.want != 0)) || cur.is_none() && hunt.p < 1.0 && rng.f32() >= hunt.p {
+            continue;
+        }
+        // ウーパールーパー: 仕留めたら 2 分は狩らない（attack_cooldown）・子は狩らない
+        let sea = id == "minecraft:axolotl";
+        if sea && (x.is_baby() || x.ai.x.cd > x.age) {
+            continue;
+        }
+        // クモは暗い所でだけ
+        if day && hunt.p == 0.1 {
+            let t = m.terrain_in(dim);
+            if (eye[1] as i32) > t.sky_top(shared, eye[0].floor() as i32, eye[2].floor() as i32) {
+                continue;
+            }
+        }
+        // 近くに狙える人がいれば、そちらが先（近いほうを選ぶ）
+        let man = players.iter().filter(|p| p.targetable && p.dim == dim).map(|p| d2(p.feet, pos)).fold(f32::MAX, f32::min);
+        let mut c: Vec<_> = prey.iter().filter(|t| t.0 != h && t.3 == dim && t.4 & hunt.want != 0).map(|t| (d2(t.1, pos), t)).filter(|t| t.0 <= hunt.r * hunt.r && t.0 < man).collect();
+        c.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut got = None;
+        for (_, t) in c.into_iter().take(4) {
+            if t.4 & hunt.want & TURTLE != 0 && wet(m, shared, dim, t.1) || t.4 & hunt.want & (PREY_FISH | SEA_FOE) != 0 && !wet(m, shared, dim, t.1) {
+                continue;
+            }
+            if hunt.see && !super::more::clear_line(m.terrain_in(dim), shared, eye, t.2) {
+                continue;
+            }
+            got = Some(t.0);
+            break;
+        }
+        let Some(r) = got.filter(|r| cur != Some(*r)) else { continue };
+        let Some(x) = m.list.get_mut(&h) else { continue };
+        if cur.is_none() {
+            // 狙ってすぐは殴らない・撃たない（ai.rs の人のときと同じ）
+            let d = x.def();
+            let first = match d.brain {
+                Brain::Ranged if ai::crossbow_mob(d) => 5,
+                Brain::Ranged => (d.ranged.as_ref().map(|r| r.1).unwrap_or(1.0) * 20.0) as u32,
+                _ => 14,
+            };
+            x.ai.attack_cd = x.ai.attack_cd.max(first);
+            send_to(out, &x.viewers, &mob_sound(if x.is_baby() { "mob.warning.baby" } else { "mob.warning" }, x.eye(), &x.def().id));
+        }
+        x.ai.target = Some(id_of(r));
+        x.ai.goal = None;
+        x.ai.path.clear();
+        if d_is_spider(x) {
+            x.ai.angry_until = x.ai.angry_until.max(x.age + 200);
+        }
+        set_foe(m, h, r);
+        if dbg() {
+            eprintln!("モブの戦い: {h} が {r} を狙う");
+        }
+    }
+}
+
+fn d_is_spider(m: &Mob) -> bool {
+    m.def().brain == Brain::Spider
+}
+
+/// 動物の頭（ai.rs の型）で狩るもの: ウーパールーパー。true なら ai.rs はほかの考えをしない
+pub fn think(m: &mut Mob, c: &mut ai::Ctx) -> bool {
+    let dolphin = m.def().id == "minecraft:dolphin";
+    if m.def().id != "minecraft:axolotl" && !dolphin {
+        return false;
+    }
+    if dolphin && m.ai.angry_until <= m.age {
+        m.ai.target = None;
+    }
+    let Some(p) = m.ai.target.filter(|t| t & MARK != 0 || dolphin).and_then(|id| c.players.iter().find(|p| p.id == id && p.targetable)).cloned() else { return false };
+    // 水の中では高さも合わせて寄る（体の動きは mod.rs の swim_move）
+    let reach = m.def().width / 2.0 + 0.8 + p.half;
+    m.ai.look_at = Some(p.eye);
+    if (p.feet[0] - m.pos[0]).abs() <= reach && (p.feet[2] - m.pos[2]).abs() <= reach && (p.feet[1] - m.pos[1]).abs() < 1.5 {
+        m.ai.goal = None;
+        m.ai.path.clear();
+        if m.ai.attack_cd == 0 {
+            m.ai.attack_cd = 20;
+            // 攻撃 2（bp の axolotl.json の attack damage 2。BDS 1.26.70.3: イカ・魚・ガーディアンに 2）
+            c.actions.push(Action::Melee { mob: m.rid, target: p.id, dmg: if dolphin { m.def().attack } else { 2.0 } });
+        }
+    } else {
+        m.ai.goal = Some((p.feet, 1.0));
+    }
+    true
+}
+
+/// モブがモブを殴る（do_action の Melee・golem・zhunt・tame から）。傷の出来事に殴った者を付け、毒などの効果・仕返しも行う
+#[allow(clippy::too_many_arguments)]
+pub fn strike(m: &mut Mobs, by: u64, to: u64, dmg: f32, cause: &'static str, difficulty: i32, out: &mut Outbox, rng: &mut Rng) -> f32 {
+    let Some(b) = m.list.get(&by) else { return 0.0 };
+    let (pos, bd, pet) = (b.pos, b.def(), b.tamed);
+    if crate::script::active() {
+        crate::script::events::damager(crate::script::events::mdesc(b), None);
+    }
+    let Some(t) = m.list.get_mut(&to) else {
+        crate::script::events::clear_damager();
+        return 0.0;
+    };
+    if t.dead.is_some() {
+        crate::script::events::clear_damager();
+        return 0.0;
+    }
+    let dealt = t.hurt(dmg, &Hit { player: None, fire: false, from: Some(pos), kb: 0.0, cause }, out);
+    if dealt <= 0.0 {
+        return 0.0;
+    }
+    t.last_mob_hit = Some((bd.id.as_str(), pet, t.age));
+    if cause == "entity_attack" {
+        use crate::game::effects as fx;
+        // 殴ると付く効果（人のときと同じもの: critters::on_melee_hit・ウィザースケルトンのウィザー 10 秒）
+        match bd.id.as_str() {
+            "minecraft:frostbite" => {
+                t.add_effect(fx::FREEZING, 1, 60, true, out);
+            }
+            "minecraft:cave_spider" if difficulty >= 2 => {
+                t.add_effect(fx::POISON, 0, if difficulty >= 3 { 300 } else { 140 }, true, out);
+            }
+            "minecraft:wither_skeleton" => {
+                t.add_effect(fx::WITHER, 0, 200, true, out);
+            }
+            _ => {}
+        }
+    }
+    let t_dead = t.dead.is_some() || t.health <= 0.0;
+    if t_dead && bd.id == "minecraft:axolotl" {
+        if let Some(b) = m.list.get_mut(&by) {
+            b.ai.x.cd = b.age + 2400;
+        }
+    }
+    revenge(m, by, to, out, rng);
+    dealt
+}

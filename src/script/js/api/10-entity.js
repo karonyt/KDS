@@ -21,7 +21,7 @@
     const F = { ground: 0, water: 1, glide: 2, climb: 3, swim: 4, sneak: 5, sprint: 6, fly: 7, fall: 8, sleep: 9, fire: 10, hp: 11, hpmax: 12,
         level: 13, xptotal: 14, xpnow: 15, xpnext: 16, food: 17, dim: 18, ride: 19, slot: 20, baby: 21, tamed: 22, mx: 23, my: 24, jump: 25, speed: 26,
         variant: 27, mark: 28, ridden: 29, os: 30, locks: 31, sheared: 32, saddled: 33, chested: 34, color: 35, captain: 36, ignited: 37, fireticks: 38,
-        scale: 39, skin: 40, sat: 41, exh: 42, speedset: 43, jumpbtn: 44, sneakbtn: 45, inmode: 46 };
+        scale: 39, skin: 40, sat: 41, exh: 42, speedset: 43, jumpbtn: 44, sneakbtn: 45, inmode: 46, charged: 47 };
     const effName = (t) => { const n = typeof t === "string" ? t : (t?.getName?.() ?? t?.id ?? String(t)); return n.replace(/^minecraft:/, ""); };
     const EFFECT_EN = { speed: "Speed", slowness: "Slowness", haste: "Haste", mining_fatigue: "Mining Fatigue", strength: "Strength", instant_health: "Instant Health", instant_damage: "Instant Damage", jump_boost: "Jump Boost", nausea: "Nausea", regeneration: "Regeneration", resistance: "Resistance", fire_resistance: "Fire Resistance", water_breathing: "Water Breathing", invisibility: "Invisibility", blindness: "Blindness", night_vision: "Night Vision", hunger: "Hunger", weakness: "Weakness", poison: "Poison", wither: "Wither", health_boost: "Health Boost", absorption: "Absorption", saturation: "Saturation", levitation: "Levitation", fatal_poison: "Fatal Poison", conduit_power: "Conduit Power", slow_falling: "Slow Falling", bad_omen: "Bad Omen", village_hero: "Hero of the Village", darkness: "Darkness", trial_omen: "Trial Omen", wind_charged: "Wind Charged", weaving: "Weaving", oozing: "Oozing", infested: "Infested", raid_omen: "Raid Omen" };
     const ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
@@ -95,11 +95,11 @@
         get isSwimming() { return this._b(F.swim); }
         get target() { const j = NR.einfo2(this._r(), "target"); return j ? playerOf(JSON.parse(j)) : undefined; }
         // 名札の見え方（BDS の beta。値を覚えるだけで、まだクライアントへは送らない）
-        get nameplateDepthTested() { return this._npd ?? true; }
+        get nameplateDepthTested() { return this._npd ?? false; }
         set nameplateDepthTested(v) { this._need(); this._npd = !!v; }
-        get nameplateRenderDistance() { return this._npr ?? 0; }
+        get nameplateRenderDistance() { return this._npr ?? 64; }
         set nameplateRenderDistance(v) { this._need(); this._npr = +v; }
-        get scoreboardIdentity() { return new ScoreboardIdentity(this.typeId === "minecraft:player" ? this.name : "#" + this._id); }
+        get scoreboardIdentity() { const n = this.typeId === "minecraft:player" ? this.name : "#" + this._id; return N.sb("known", "", n, 0) ? new ScoreboardIdentity(n) : undefined; } // 点が 1 つも無ければ undefined（BDS）
         addItem(it) {
             this._need();
             if (this.typeId === "minecraft:player") return new Container(0, this._id).addItem(it);
@@ -124,7 +124,7 @@
         }
         // BDS は { y, x } の順
         getRotation() { this._need(); const r = N.eget(this._id, "rot"); return { y: r[1], x: r[0] }; }
-        setRotation(r) { this._need(); N.eset(this._id, "rot", [r.x, r.y]); }
+        setRotation(r) { this._need(); N.eset(this._id, "rot", [r.x, ((((r.y + 180) % 360) + 360) % 360) - 180]); } // y は -180〜180 に丸める（BDS 1.26.70.3: 200 → -160・540 → -180）
         lookAt(t) {
             const h = this.getHeadLocation();
             const dx = t.x - h.x, dy = t.y - h.y, dz = t.z - h.z;
@@ -149,15 +149,18 @@
             let x, z, y;
             if (typeof h === "object") { x = +h.x || 0; z = +h.z || 0; y = +vy || 0; }
             else { const [dx, dz, hs, v] = arguments; x = dx * hs; z = dz * hs; y = +v || 0; }
-            N.impulse(this._r(), x, y, z, this.typeId !== "minecraft:player");
+            // 落ちている物・飛び道具には効かない（BDS は UnsupportedFunctionalityError を投げる。アドオンを止めないよう KDS は投げない）
+            N.knock(this._r(), x, z, y);
         }
         applyDamage(amount, o) {
             this._need();
             const by = o?.damagingEntity ?? o?.damagingProjectile;
+            // cause:"projectile" を damagingProjectile なしで渡しても投げない（KDS はわざと通す）。
+            // ハンターHP（karoearth hunter/health.ts の enqueueHunterHit）は矢の傷を取り消してから cause と damagingEntity だけで当て直すので、投げると矢の傷が 0 になる
             const cause = o?.cause ?? (o?.damagingProjectile ? "projectile" : by ? "entityAttack" : "none");
             return N.edmg(this._r(), +amount || 0, String(cause), by ? by.id : "") === true;
         }
-        setOnFire(sec) { this._need(); N.eset2(this._r(), "onfire", Math.max(0, (+sec || 0) * 20), ""); return true; }
+        setOnFire(sec) { this._need(); sec = Math.trunc(+sec || 0); if (sec < 1) return false; N.eset2(this._r(), "onfire", sec * 20, ""); return true; } // 秒は切り捨て・1 未満は何もせず false（BDS）
         extinguishFire() { this._need(); const was = this._b(F.fire); N.eset2(this._r(), "onfire", 0, ""); return was; }
         getEffect(t) {
             const n = effName(t);
@@ -174,19 +177,16 @@
             if (!(d >= 1 && d <= 20000000)) throw argOut(1, duration, 1, 20000000);
             const amp = o?.amplifier ?? 0;
             if (!(amp >= 0 && amp <= 255)) throw ierr("ArgumentOutOfBoundsError", `Unsupported or out of bounds value passed to function argument [2]: amplifier, Value: ${amp}, Argument bounds: [0, 255]`);
-            if (!N.effect(this._r(), n, d, amp, o?.showParticles ?? true)) return undefined;
-            return new Effect(this, n, amp, d);
+            // 弱い・短い付け直しは今の効果を返す。beforeEvents.effectAdd で長さを変えたらその長さ（BDS 1.26.70.3）
+            const ok = N.effect(this._r(), n, d, amp, o?.showParticles ?? true);
+            return this.getEffect(n) ?? (ok ? new Effect(this, n, amp, d) : undefined);
         }
         removeEffect(t) { this._need(); return N.effect(this._r(), effName(t), -2, 0, false) === true; }
         getBlockFromViewDirection(o) {
             this._need();
-            const j = N.view_hit(this._r(), o?.maxDistance ?? 64, (o?.includeLiquidBlocks ? 1 : 0) | (o?.includePassableBlocks ? 2 : 0));
-            if (!j) return undefined;
-            const h = JSON.parse(j);
-            if (o?.includeTypes && !o.includeTypes.includes(h.t)) return undefined;
-            if (o?.excludeTypes && o.excludeTypes.includes(h.t)) return undefined;
-            const block = new Block(dims[h.d], h.p[0], h.p[1], h.p[2], h.r);
-            return { block, face: ["Down", "Up", "North", "South", "West", "East"][h.face], faceLocation: { x: h.fl[0], y: h.fl[1], z: h.fl[2] } };
+            // Dimension.getBlockFromRay と同じ当て方（BDS 1.26.70.3 で測った: 当たった所はブロックの形の上。草・松明と maxDistance の扱いは 40-dimension.js の注記）。
+            // 前は 0.05 マスずつ進んで升だけを見ていた
+            return this.dimension.getBlockFromRay(this.getHeadLocation(), this.getViewDirection(), o);
         }
         getEntitiesFromViewDirection(o) {
             this._need();
@@ -212,7 +212,9 @@
             }
             return out.sort((a, b) => a.distance - b.distance);
         }
-        getAABB() { const l = this.location; const w = this.typeId === "minecraft:player" ? 0.3 : 0.4; return { center: { x: l.x, y: l.y + 0.9, z: l.z }, extent: { x: w, y: 0.9, z: w } }; }
+        getAABB() { // 当たり箱の真ん中と、真ん中から端まで（前はどのモブも 0.4×0.9 と答えていた。BDS 1.26.70.3 で 113 種を比べた 12/22）
+            const l = this.location; let sz; try { sz = JSON.parse(N.einfo(this._r(), "size")); } catch {}
+            const [w, h] = sz ?? [0.6, 1.8]; return { center: { x: l.x, y: l.y + h / 2, z: l.z }, extent: { x: w / 2, y: h / 2, z: w / 2 } }; }
         getBlockStandingOn() { const l = this.location; return this.dimension.getBlock({ x: Math.floor(l.x), y: Math.floor(l.y - 0.01), z: Math.floor(l.z) }); }
         hasTag(t) {
             const r = this._rc;
@@ -231,7 +233,7 @@
         }
         getDynamicProperty(k) { return dpGet(this._id, k); }
         setDynamicProperty(k, v) { dpSet(this._id, k, v); }
-        setDynamicProperties(o) { for (const [k, v] of Object.entries(o)) dpSet(this._id, k, v); }
+        setDynamicProperties(o) { dpAll(o); for (const [k, v] of Object.entries(o)) dpSet(this._id, k, v); }
         getDynamicPropertyIds() { return N.dp_keys(this._id); }
         getDynamicPropertyTotalByteCount() { return N.dp_bytes(this._id); }
         clearDynamicProperties() { N.dp_clear(this._id); }
@@ -330,7 +332,7 @@
         }
         get typeId() { return "minecraft:player"; }
         get selectedSlotIndex() { return this._f(F.slot); }
-        set selectedSlotIndex(v) { N.eset(this._id, "slot", v | 0); }
+        set selectedSlotIndex(v) { if (!(v >= 0 && v <= 8)) throw ierr("PropertyOutOfBoundsError", `Unsupported or out of bounds value set on Property: selectedSlot, Value: ${v}, Property bounds: [0, 8]`); N.eset(this._id, "slot", v | 0); }
         get onScreenDisplay() { return new ScreenDisplay(this); }
         get camera() { return new Camera(this); }
         get inputInfo() { return new InputInfo(this); }
@@ -380,7 +382,7 @@
             const did = p.dimension?.id;
             N.cmd(this._id, -1, did && dimIndex(did) !== 0 ? `execute in ${did.replace(/^minecraft:/, "")} run ${at}` : at);
         }
-        eatItem(it) { this._need(); if (!N.peat(this._id, it.typeId)) throw new KaroError(`Item '${it.typeId}' is not edible`); }
+        eatItem(it) { this._need(); if (!N.peat(this._id, it.typeId)) throw new KaroError("Can't eat items that are *not* food"); }
         postClientMessage(id, value) { this._need(); N.psend(this._id, "scriptmsg", JSON.stringify([String(id), String(value)])); }
         getControlScheme() { return this._scheme ?? "LockedPlayerRelativeStrafe"; }
         setControlScheme(c) {
@@ -399,7 +401,7 @@
             const r = N.epo(this._id, String(typeof t === "string" ? t : t?._id ?? ""), k, v, mode);
             if (r === 1) throw new Error(`Property "${k}" does not exist on Entity of type "${t?.typeId}".`);
             if (r === 2 || r === 3) throw new Error(`Provided value does not match the expected type or range for property "${k}".`);
-            if (r === 4) throw new Error(`Entity of type "${t?.typeId}" does not have a PropertyComponent.`);
+            if (r === 4) throw new Error(`Property "${k}" does not exist on Entity of type "${t?.typeId}".`); // プロパティの無い種類も同じ文（1.26.70.3）
             if (r === 5) throw new Error(`To override property "${k}", it must have client sync enabled.`);
         }
         setPropertyOverrideForEntity(t, k, v) { this._epo(t, k, v, 0); }
@@ -407,13 +409,13 @@
         clearPropertyOverridesForEntity(t) { this._epo(t, "", undefined, 2); }
         // チャットの名前の飾り（覚える。チャットを配るときに使う）
         get chatDisplayName() { return this._chat?.d ?? this.name; }
-        set chatDisplayName(v) { this._need(); (this._chat ??= {}).d = v === undefined ? undefined : String(v); chatFmt(this); }
-        get chatNamePrefix() { return this._chat?.np ?? ""; }
-        set chatNamePrefix(v) { this._need(); (this._chat ??= {}).np = String(v ?? ""); chatFmt(this); }
-        get chatNameSuffix() { return this._chat?.ns ?? ""; }
-        set chatNameSuffix(v) { this._need(); (this._chat ??= {}).ns = String(v ?? ""); chatFmt(this); }
-        get chatMessagePrefix() { return this._chat?.mp ?? ""; }
-        set chatMessagePrefix(v) { this._need(); (this._chat ??= {}).mp = String(v ?? ""); chatFmt(this); }
+        set chatDisplayName(v) { this._need(); (this._chat ??= {}).d = v === undefined || v === null ? undefined : String(v); chatFmt(this); }
+        get chatNamePrefix() { return this._chat?.np; }
+        set chatNamePrefix(v) { this._need(); (this._chat ??= {}).np = v === undefined || v === null ? undefined : String(v); chatFmt(this); }
+        get chatNameSuffix() { return this._chat?.ns; }
+        set chatNameSuffix(v) { this._need(); (this._chat ??= {}).ns = v === undefined || v === null ? undefined : String(v); chatFmt(this); }
+        get chatMessagePrefix() { return this._chat?.mp; }
+        set chatMessagePrefix(v) { this._need(); (this._chat ??= {}).mp = v === undefined || v === null ? undefined : String(v); chatFmt(this); }
         // 経験値（BDS 1.26.70.3 で測った。Rust は survival.rs の script_*）: 小数は切り捨て・±16777216 の外は投げる。
         // resetLevel は進み具合も 0（前は /xp -<n>L で割合が残り、鯖移動の読み込み resetLevel → addLevels → addExperience(差) で、差がマイナスのときに経験値が増えた）
         _xpArg(n) { n = Math.trunc(+n); if (!(n >= -16777216 && n <= 16777216)) throw ierr("ArgumentOutOfBoundsError", `Unsupported or out of bounds value passed to function argument [0]. Value: ${n}, Argument bounds: [-16777216, 16777216]`); return n; }
@@ -439,9 +441,9 @@
     // スプライン（Camera.playAnimation）
     // BDS 1.26.66（12/8 cc-probe）: controlPoints は prototype の getter/setter（自分の欄なし・既定は []）
     const SPL = new WeakMap();
-    // 入れた点は BDS でも読み返すと [] だった（12/8 cc-probe）。カメラ（setCameraWithEase の spline）は SPL から読む
-    class LinearSpline { get controlPoints() { return []; } set controlPoints(v) { SPL.set(this, [...v]); } }
-    class CatmullRomSpline { get controlPoints() { return []; } set controlPoints(v) { SPL.set(this, [...v]); } }
+    // 入れた点は読み返せる（BDS 1.26.70.3。1.26.66 は [] だった）
+    class LinearSpline { get controlPoints() { return (SPL.get(this) ?? []).map(v3z); } set controlPoints(v) { SPL.set(this, [...v]); } }
+    class CatmullRomSpline { get controlPoints() { return (SPL.get(this) ?? []).map(v3z); } set controlPoints(v) { SPL.set(this, [...v]); } }
     enumGetters(LinearSpline, ["controlPoints"]);
     enumGetters(CatmullRomSpline, ["controlPoints"]);
     // ロケーターバー（LocatorBar パケット 341。BDS 1.26.66 で撮った形・文。12/8 lb-probe）
@@ -576,6 +578,7 @@
             this._c(s);
         }
         setCamera(preset, o) {
+            if (!String(preset).includes(":")) throw new KaroError("Invalid camera preset."); // 名前空間なしは断る（BDS）
             let s = `set ${preset}`;
             if (o?.easeOptions) s += ` ease ${o.easeOptions.easeTime ?? 1} ${easeName(o.easeOptions.easeType)}`;
             if (o?.location) s += ` pos ${o.location.x} ${o.location.y} ${o.location.z}`;
@@ -594,10 +597,11 @@
         }
         stopShaking() { this._shake("stop @s"); }
         _shake(s) { N.cmd(this._p._id, -1, `camerashake ${s}`); }
-        setCameraWithEase(preset, e) { this.setCamera(preset, { easeOptions: e }); }
-        setDefaultCamera(preset, e) { this.setCamera(preset, e ? { easeOptions: e } : undefined); }
+        setCameraWithEase(preset, e) { if (!String(preset).includes(":")) throw new KaroError("Invalid camera preset!"); this.setCamera(preset, { easeOptions: e }); }
+        setDefaultCamera(preset, e) { if (!String(preset).includes(":")) throw new KaroError("Invalid camera preset!"); this.setCamera(preset, e ? { easeOptions: e } : undefined); }
         // CameraInstruction の FieldOfView（o なしで元へ）
         setFov(o) {
+            o ??= undefined;
             const e = o?.easeOptions;
             N.psend(this._p._id, "cam_fov", JSON.stringify([o?.fov ?? 70, e?.easeTime ?? 0, easeName(e?.easeType), o === undefined || o.fov === undefined]));
         }

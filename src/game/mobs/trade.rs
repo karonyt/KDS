@@ -18,7 +18,8 @@
 //! enchant_book_for_trading（エンチャントの本。費用 = base_cost + 0〜base_random_cost + レベル×per_level_cost + 0〜レベル×per_level_random_cost、宝は 2 倍、64 まで → 1 つ目のエメラルドの数）・
 //! exploration_map（探検家の地図: 構造物の場所はまだ分からないので、村人のまわりを中心にした縮尺 2 の地図に行き先の名前を付ける。maps.rs）・
 //! random_aux_value。choice の is_mark_variant は村人の種類（mark_variant 0 = 平原）で選ぶ。
-//! 未: set_potion（効能付きの矢）・random_dye（染めた革）・探検家の地図の行き先の印。
+//! set_potion（矢師の効能付きの矢。矢の値 = ポーションの番号 + 1）・random_dye（革細工の染めた革）。
+//! 未: 探検家の地図の行き先の印。
 
 use crate::game::items::{Rng, Stack, Tables};
 use crate::proto::nbt::{Compound, Value};
@@ -52,6 +53,10 @@ enum Func {
     EnchantLevels { lo: i32, hi: i32, treasure: bool },
     EnchantBook { base: i32, base_rand: i32, per_level: i32, per_level_rand: i32 },
     Map { dest: String },
+    /// set_potion（ポーションの番号）
+    Potion(u32),
+    /// random_dye（染料 1 つの色）
+    RandomDye,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,6 +64,7 @@ struct TradeDef {
     wants: Vec<ItemDef>,
     /// 1 つ目の材料の price_multiplier（値段の上下の強さ）
     mult: f32,
+    mult_b: f32,
     gives: ItemDef,
     trader_exp: i32,
     max_uses: i32,
@@ -81,6 +87,14 @@ struct Tier {
 #[derive(Clone, Debug, Default)]
 pub struct TradeTable {
     tiers: Vec<Tier>,
+}
+
+/// i 番めの材料の price_multiplier。選ぶ材料（choice）は中に書いてある（羊飼いの羊毛・染料、漁師のボート = 0.05）。
+/// どこにも無ければ 0（行商人の取引。どちらも BDS 1.26.70.3 の村人の NBT で確認）
+fn price_mult(tr: &J, i: usize) -> f32 {
+    let Some(w) = tr.get("wants").and_then(|x| x.as_array()).and_then(|a| a.get(i)) else { return 0.0 };
+    let inner = || w.get("choice").and_then(|c| c.as_array()).and_then(|c| c.first()).and_then(|c| c.get("price_multiplier"));
+    w.get("price_multiplier").or_else(inner).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32
 }
 
 fn item_def(v: &J) -> ItemDef {
@@ -112,9 +126,11 @@ fn item_def(v: &J) -> ItemDef {
     // "minecraft:dye:0" → 名前と meta
     let mut parts: Vec<&str> = raw.split(':').collect();
     let mut meta = 0;
+    let mut explicit = false;
     if parts.len() >= 3 || (parts.len() == 2 && parts[1].chars().all(|c| c.is_ascii_digit())) {
         if let Ok(m) = parts.last().unwrap().parse::<u32>() {
             meta = m;
+            explicit = true;
             parts.pop();
         }
     }
@@ -147,6 +163,8 @@ fn item_def(v: &J) -> ItemDef {
             Some("enchant_book_for_trading") => {
                 funcs.push(Func::EnchantBook { base: num(f, "base_cost"), base_rand: num(f, "base_random_cost"), per_level: num(f, "per_level_cost"), per_level_rand: num(f, "per_level_random_cost") });
             }
+            Some("set_potion") => funcs.extend(super::defs::potion_meta(f.get("id").and_then(|x| x.as_str()).unwrap_or("")).map(Func::Potion)),
+            Some("random_dye") => funcs.push(Func::RandomDye),
             Some("exploration_map") => funcs.push(Func::Map { dest: f.get("destination").and_then(|x| x.as_str()).unwrap_or("").to_string() }),
             _ => {}
         }
@@ -156,6 +174,10 @@ fn item_def(v: &J) -> ItemDef {
             let hi = vals.and_then(|x| x.get("max")).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             aux = Some((lo, hi));
         }
+    }
+    // 品の名前に値が書いてあれば random_aux_value は効かない（BDS 1.26.70.3: suspicious_stew:0 は 10 体とも 0）
+    if explicit {
+        aux = None;
     }
     ItemDef { name, meta, qty, aux, choice: vec![], funcs, marks }
 }
@@ -167,7 +189,8 @@ impl TradeTable {
             let need = t.get("total_exp_required").and_then(|x| x.as_i64()).map(|x| x as i32).unwrap_or(TIER_EXP[i.min(4)]);
             let trade = |tr: &J| TradeDef {
                 wants: tr.get("wants").and_then(|x| x.as_array()).into_iter().flatten().map(item_def).collect(),
-                mult: tr.get("wants").and_then(|x| x.as_array()).and_then(|a| a.first()).and_then(|w| w.get("price_multiplier")).and_then(|x| x.as_f64()).unwrap_or(0.05) as f32,
+                mult: price_mult(tr, 0),
+                mult_b: price_mult(tr, 1),
                 gives: tr.get("gives").and_then(|x| x.as_array()).and_then(|a| a.first()).map(item_def).unwrap_or_default(),
                 trader_exp: tr.get("trader_exp").and_then(|x| x.as_i64()).unwrap_or(1) as i32,
                 max_uses: tr.get("max_uses").and_then(|x| x.as_i64()).unwrap_or(12) as i32,
@@ -219,6 +242,8 @@ pub struct Offer {
     pub demand: i32,
     /// price_multiplier
     pub mult: f32,
+    /// 2 つ目の品の price_multiplier（BDS も送る。値段の計算には使っていない＝需要で B が上がるかは測っていない）
+    pub mult_b: f32,
 }
 
 /// 治療の割引が効く上限（BDS の LowTierCuredDiscount・HighTierCuredDiscount の大きさ）。
@@ -300,11 +325,12 @@ pub struct Ctx<'a> {
     pub mark: i32,
     /// enchant_book_for_trading が決めたエメラルドの数（1 つ目の材料へ）
     cost: Option<i32>,
+    cost_add: i32,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(t: &'a Tables) -> Self {
-        Ctx { t, shared: None, pos: [0.0; 3], dim: 0, mark: 0, cost: None }
+        Ctx { t, shared: None, pos: [0.0; 3], dim: 0, mark: 0, cost: None, cost_add: 0 }
     }
 }
 
@@ -332,6 +358,8 @@ fn make(cx: &mut Ctx, d: &ItemDef, rng: &mut Rng) -> Option<Stack> {
         match f {
             Func::EnchantLevels { lo, hi, treasure } => {
                 let lv = rng.range(*lo, *hi);
+                // エメラルドの数に選んだレベルが足される（BDS 1.26.70.3: 行商人の鉄のツルハシ = 1 + 5〜19。wiki の 6〜20 と同じ）
+                cx.cost_add = lv;
                 st = crate::game::enchant::enchant_with_levels(t, &st, lv, *treasure, rng);
             }
             Func::EnchantBook { base, base_rand, per_level, per_level_rand } => {
@@ -343,9 +371,32 @@ fn make(cx: &mut Ctx, d: &ItemDef, rng: &mut Rng) -> Option<Stack> {
                 let sh = cx.shared?;
                 st = crate::game::maps::explorer_map(sh, cx.dim, cx.pos, dest)?;
             }
+            // 矢の値はポーションの番号 + 1（0 = ただの矢）
+            Func::Potion(p) => st.meta = if name == "minecraft:arrow" { p + 1 } else { *p },
+            Func::RandomDye => {
+                let c = random_dye(rng);
+                let mut tag = st.nbt.take().unwrap_or_default();
+                tag.insert("customColor", Value::Int((0xFF00_0000 | c) as i32));
+                st.nbt = Some(tag);
+            }
         }
     }
     Some(st)
+}
+
+/// 染めた革の色。1〜3 色の平均（BDS 1.26.70.3 の革細工師の品 73 個: 1 色 44・2 色 23・3 色 6、どれも色ごとの平均で端数は切り捨て。
+/// 割合は 2 色目 30%・3 色目 20%（Java の表の決まり）で合う。白は F0F0F0）
+fn random_dye(rng: &mut Rng) -> u32 {
+    let n = 1 + (rng.next() % 10 < 3) as u32 + (rng.next() % 10 < 2) as u32;
+    let mut sum = [0u32; 3];
+    for _ in 0..n {
+        let c = match crate::game::craft_special::DYE_RGB[(rng.next() % 16) as usize] {
+            0xF9FFFE => 0xF0F0F0,
+            c => c,
+        };
+        sum = [sum[0] + ((c >> 16) & 255), sum[1] + ((c >> 8) & 255), sum[2] + (c & 255)];
+    }
+    (sum[0] / n) << 16 | (sum[1] / n) << 8 | (sum[2] / n)
 }
 
 /// 取引のエンチャントの本（統合版: 魂の速さ・スニーク速度上昇・風爆は出ない。呪いと修繕は出る）。(本, エメラルドの数)
@@ -386,6 +437,7 @@ pub fn generate(table: &TradeTable, cx: &mut Ctx, rng: &mut Rng) -> Vec<Offer> {
                 }
                 // 売る物を先に作る（エンチャントの本は値段を決める）
                 cx.cost = None;
+                cx.cost_add = 0;
                 let Some(sell) = make(cx, &d.gives, rng) else { continue };
                 let Some(mut a) = d.wants.first().and_then(|w| make(cx, w, rng)) else { continue };
                 if let Some(c) = cx.cost.take() {
@@ -393,8 +445,11 @@ pub fn generate(table: &TradeTable, cx: &mut Ctx, rng: &mut Rng) -> Vec<Offer> {
                         a.count = c.clamp(1, 64) as u8;
                     }
                 }
+                if cx.cost_add > 0 && cx.t.name(a.id) == "minecraft:emerald" {
+                    a.count = (a.count as i32 + cx.cost_add).clamp(1, 64) as u8;
+                }
                 let b = d.wants.get(1).and_then(|w| make(cx, w, rng));
-                out.push(Offer { a, b, sell, uses: 0, max_uses: d.max_uses, tier: ti as i32, trader_exp: d.trader_exp, reward_exp: d.reward_exp, demand: 0, mult: d.mult });
+                out.push(Offer { a, b, sell, uses: 0, max_uses: d.max_uses, tier: ti as i32, trader_exp: d.trader_exp, reward_exp: d.reward_exp, demand: 0, mult: d.mult, mult_b: d.mult_b });
                 picked += 1;
             }
         }
@@ -448,7 +503,7 @@ fn offers_nbt(list: &[(usize, Offer)], base: Option<&[u8]>, t: &Tables, blocks: 
         r.insert("maxUses", Value::Int(o.max_uses));
         r.insert("netId", Value::Int((NET_ID_BASE + *i as u32) as i32));
         r.insert("priceMultiplierA", Value::Float(o.mult));
-        r.insert("priceMultiplierB", Value::Float(0.0));
+        r.insert("priceMultiplierB", Value::Float(o.mult_b));
         r.insert("rewardExp", Value::Byte(o.reward_exp as i8));
         r.insert("sell", Value::Compound(item_nbt(&o.sell, t, blocks)));
         r.insert("tier", Value::Int(o.tier));
@@ -509,6 +564,10 @@ pub fn offers_from_nbt(c: &Compound, t: &Tables) -> Vec<Offer> {
             mult: match r.get("priceMultiplierA") {
                 Some(Value::Float(f)) => *f,
                 _ => 0.05,
+            },
+            mult_b: match r.get("priceMultiplierB") {
+                Some(Value::Float(f)) => *f,
+                _ => 0.0,
             },
         });
     }
@@ -588,7 +647,7 @@ mod tests {
 
     fn offer(count: u8, mult: f32) -> Offer {
         let st = Stack { id: 1, meta: 0, count, block_rid: 0, nbt: None, stack_id: 0 };
-        Offer { a: st.clone(), b: None, sell: st, uses: 0, max_uses: 16, tier: 0, trader_exp: 2, reward_exp: true, demand: 0, mult }
+        Offer { a: st.clone(), b: None, sell: st, uses: 0, max_uses: 16, tier: 0, trader_exp: 2, reward_exp: true, demand: 0, mult, mult_b: 0.0 }
     }
 
     #[test]

@@ -34,4 +34,16 @@ c+= [f"fill 124 {Y-1} 18 126 {Y-1} 24 stone",f"setblock 125 {Y} 20 stone_block_s
 import os
 if os.environ.get("ONLY")=="wool":
     c=c[:16]+[f"fill 40 {Y} 10 40 {Y+1} 10 white_wool","say w"]+walk2("wool_cancel",40,Y,10,use=False,dig=True)+["say END"]
+if os.environ.get("ONLY")=="spam":
+    # 連打しながら通る（12/22 Earth の動画）。板は x=10.0〜10.19 なので x 方向だけ。サーバーから見た位置を near/far の testfor で見る
+    # ignore: 戻しを無視して進み続ける・obey: 少し進んでから戻しに従う（本物のクライアントの遅れ）を繰り返す・leave: 戻ったあと離れて歩く（誤検知）
+    near=f"testfor @a[x=10.2,dx=5,y={Y-2},dy=5,z=8,dz=5,tag=!near]"; far=f"testfor @a[x=4,dx=5.7,y={Y-2},dy=5,z=8,dz=5,tag=!far]"
+    st=[f"tp @s 12.5 {Y} 10.5","say w","say w",f"!at 12.5 {Y+1.62} 10.5","!hold 10"]
+    use=f"!use 0 {X} {Y} {X} 1"
+    c=c[:16]+[f"fill 3 {Y-1} 7 17 {Y-1} 13 stone",f"setblock {X} {Y} {X} wooden_door",f"setblock {X} {Y+1} {X} wooden_door [\"upper_block_bit\"=true]","say w"]
+    c+=st+["say R ignore"]
+    for i in range(10): c+=[use,"!walk -0.25 0 0 2"]
+    c+=["say N",near,"say F",far]+st+["say R obey"]
+    for i in range(4): c+=[f"!at 11 {Y+1.62} 10.5","!hold 4",use,"!walk -0.25 0 0 6",f"!at 10.5 {Y+1.62} 10.5","!hold 6","say N",near,"say F",far]
+    c+=["say R leave","!walk 0.25 0 0 12","!hold 5",f"testfor @a[x=13,dx=1,y={Y-2},dy=5,z=8,dz=5]","say END"]
 print("|".join(c))

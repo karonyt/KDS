@@ -144,7 +144,7 @@ pub enum Inv {
 
 /// クラフトの材料を確かめる（バニラ・行動パックのレシピ共通）。
 /// - 使った物（Consume）は、どれもレシピの材料のどれかに当たること（名前と meta。meta の無い材料・耐久のある物は meta を見ない）。
-/// - item_tag（minecraft:planks など）と特別な材料は、タグの中身の表を持たないので何でも通す。
+/// - item_tag（minecraft:planks など）は、バニラの物なら BDS で測ったタグの表で見る（表に無い独自の物と、特別な材料は何でも通す）。
 /// - 使った数の合計が、材料の数の合計 × 回数 以上であること（空きの材料は数えない）。
 pub fn check_ingredients(t: &Tables, r: &super::items::Recipe, times: u8, consumed: &[(i16, u32, u32)]) -> std::result::Result<(), String> {
     use super::items::Descriptor;
@@ -159,7 +159,8 @@ pub fn check_ingredients(t: &Tables, r: &super::items::Recipe, times: u8, consum
             // 名前に値が付いている材料（石切台の minecraft:stone:0・矢の minecraft:lingering_potion:16 など。recipes.json では値はいつも MetadataValue と同じ）は、
             // 名前の部分が同じで、値が持ち物の物の meta と同じこと（耐久のある物は meta を見ない）
             Descriptor::Item { name: n, meta: m } => (n == name || n.rsplit_once(':').is_some_and(|(b, v)| b == name && v.parse::<u32>().is_ok_and(|v| v == *meta || t.info(*id).is_some_and(|i| i.durability > 0)))) && m.is_none_or(|m| m == *meta || t.info(*id).is_some_and(|i| i.durability > 0)),
-            Descriptor::Tag(_) | Descriptor::Other => true,
+            Descriptor::Tag(tag) => super::bds_items::has_tag(name, tag).unwrap_or(true),
+            Descriptor::Other => true,
             Descriptor::Any => false,
         });
         if !ok {
@@ -1486,6 +1487,8 @@ impl PlayerInventory {
         let tmpl = self.get(Inv::Ui, ui_slot::SMITHING_TEMPLATE).cloned().ok_or("型が無い")?;
         let ok = |d: &super::items::Descriptor, s: &Stack| match d {
             super::items::Descriptor::Item { name, meta } => t.name(s.id) == name && meta.is_none_or(|m| m == s.meta),
+            // 装飾の型・材料・防具のタグ（前は見ていなくて、棒やネザライト強化の型でも通った。表に無い物は通す）
+            super::items::Descriptor::Tag(tag) => super::bds_items::has_tag(t.name(s.id), tag).unwrap_or(true),
             _ => true,
         };
         if r.inputs.len() >= 3 && !(ok(&r.inputs[0].0, &tmpl) && ok(&r.inputs[1].0, &base) && ok(&r.inputs[2].0, &add)) {
@@ -1630,13 +1633,15 @@ impl PlayerInventory {
         let dye = self.get(Inv::Ui, ui_slot::LOOM_DYE).cloned().ok_or("染料が無い")?;
         const COLOURS: [&str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"];
         let dn = t.name(dye.id).trim_start_matches("minecraft:");
-        let c = match dn {
-            "ink_sac" => 15,
-            "bone_meal" => 0,
-            "lapis_lazuli" => 11,
-            "cocoa_beans" => 12,
-            _ => COLOURS.iter().position(|c| dn == format!("{c}_dye")).ok_or("染料ではない")?,
-        };
+        // イカスミ・骨粉・ラピスラズリ・カカオ豆は染料にならない（BDS 1.26.70.3: 機織り機の染料の場所に置けない）
+        let c = COLOURS.iter().position(|c| dn == format!("{c}_dye")).ok_or("染料ではない")?;
+        const PATTERNS: [&str; 42] = [
+            "bs", "ts", "ls", "rs", "cs", "ms", "drs", "dls", "ss", "cr", "sc", "ld", "rud", "lud", "rd", "vh", "vhr", "hh", "hhb", "bl", "br", "tl", "tr", "bt", "tt", "bts", "tts", "mc", "mr", "bo",
+            "cbo", "bri", "gra", "gru", "cre", "sku", "flo", "moj", "glb", "pig", "flw", "gus",
+        ];
+        if !PATTERNS.contains(&pattern) {
+            return Err(format!("無い模様 {pattern}"));
+        }
         // 旗の模様の物が要る模様（物は減らない）
         let need = match pattern {
             "cre" => Some("creeper_banner_pattern"),
@@ -1932,7 +1937,7 @@ mod cartography_tests {
         let wheat = t.by_name("minecraft:wheat").expect("小麦").id;
         let emerald = t.by_name("minecraft:emerald").expect("エメラルド").id;
         let st_ = |id, count| Stack { id, meta: 0, count, block_rid: 0, nbt: None, stack_id: 0 };
-        let offer = Offer { a: st_(wheat, 20), b: None, sell: st_(emerald, 1), uses: 0, max_uses: 16, tier: 0, trader_exp: 2, reward_exp: true, demand: 0, mult: 0.05 };
+        let offer = Offer { a: st_(wheat, 20), b: None, sell: st_(emerald, 1), uses: 0, max_uses: 16, tier: 0, trader_exp: 2, reward_exp: true, demand: 0, mult: 0.05, mult_b: 0.0 };
         let tr = OpenTrade { villager: 1, window: 2, offers: vec![(0, offer)], exp: 0, rep: 0 };
         for (put, consume, ok) in [(20u8, true, true), (20, false, true), (19, false, false), (19, true, false)] {
             let mut inv = PlayerInventory::default();

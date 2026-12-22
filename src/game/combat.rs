@@ -209,7 +209,7 @@ pub fn attack(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, attacker
     let hit = if crate::script::events::item_dd_on() { crate::script::events::pdesc(&sessions[&tid]) } else { serde_json::Value::Null };
     let a = sessions.get_mut(&attacker).unwrap();
     if thorns > 0.0 {
-        survival::hurt(a, shared, thorns, Source { key: "death.attack.thorns", armour: false, resistance: true, fire: false, attacker: Some(tname) });
+        survival::hurt(a, shared, thorns, Source { key: "death.attack.thorns", armour: true, resistance: true, fire: false, attacker: Some(tname) });
     }
     if dealt > 0.0 {
         survival::exhaust(a, shared, crate::game::bp::entity::player_vals().ex.attack);

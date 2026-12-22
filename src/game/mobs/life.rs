@@ -3,7 +3,7 @@
 //! 値は BDS の entities/*.json（minecraft:breedable・ageable・tempt・tameable。tools/mobs-from-bp.py）。
 //!
 //! BDS と同じ数:
-//! - 恋は 30 秒（600 tick）、8 ブロック以内の相手へ歩き、届けば子を産む。親は 5 分（6000 tick）繁殖できない。経験値 1〜7。
+//! - 恋は 30 秒（600 tick）、8 ブロック以内の相手へ歩き、届けば子を産む。親は 60 秒（1200 tick）繁殖できない。経験値 1〜7。
 //! - 子供は ageable の duration 秒（1200 = 20 分）で大人。餌を食べると残りの growth（既定 10%）だけ早まる。
 //! - 子供は 20 tick ごとに親（いなければ近くの同じ種類の大人）を探し、3 ブロックより離れたら付いて行く。
 
@@ -18,7 +18,9 @@ use crate::proto::packets as pk;
 use std::collections::HashMap;
 
 pub const LOVE_TICKS: i32 = 600;
-pub const BREED_COOLDOWN: i32 = 6000;
+/// 次に餌を食べられるまで: 60 秒（breedable の breed_cooldown の既定。BDS 1.26.70.3: 100 tick に子が生まれ、1320 tick に再び食べた。
+/// 牛・豚・羊・鶏・ヤギ・キツネ・ハチ・ストライダー・アルマジロで同じ。12/22 まで Java の 5 分 = 6000 にしていた）
+pub const BREED_COOLDOWN: i32 = 1200;
 
 const DYES: [&str; 16] = [
     "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
@@ -50,8 +52,99 @@ impl Mob {
         if self.is_baby() && self.def().special != super::newmob::Special::Tadpole {
             self.def().baby.as_ref().map(|b| b.scale).unwrap_or(0.5)
         } else {
-            1.0
+            self.size_k
         }
+    }
+    /// 子供・村人の職業で変わる family（足す物・除く物）。定義の family は大人のもの（component_groups の type_family。
+    /// BDS 1.26.70.3 の getTypeFamilies と同じ 12/22）
+    fn family_delta(&self) -> (&'static [&'static str], &'static [&'static str]) {
+        const OLD: [&[&str]; 5] = [&["peasant"], &[], &["priest", "cleric"], &["blacksmith"], &["artisan"]];
+        const JOB: [&[&str]; 15] = [
+            &["peasant", "unskilled"],
+            &["peasant", "farmer"],
+            &["peasant", "fisherman"],
+            &["peasant", "shepherd"],
+            &["peasant", "fletcher"],
+            &["librarian"],
+            &["cartographer"],
+            &["priest", "cleric"],
+            &["blacksmith", "armorer"],
+            &["blacksmith", "weaponsmith"],
+            &["blacksmith", "toolsmith"],
+            &["artisan", "butcher"],
+            &["artisan", "leatherworker"],
+            &["artisan", "stone_mason"],
+            &["peasant", "nitwit"],
+        ];
+        let baby = self.is_baby();
+        match (self.def().id.strip_prefix("minecraft:").unwrap_or(""), baby) {
+            ("villager_v2", true) => (&[], &[]),
+            ("villager_v2", false) => (JOB.get(self.variant.max(0) as usize).copied().unwrap_or(&[]), &[]),
+            // 職業ゾンビ村人は職業の名前だけ（peasant・blacksmith などのまとまりは付かない）
+            ("zombie_villager_v2", false) => (JOB.get(self.variant.max(0) as usize).map_or(&[][..], |j| &j[j.len() - 1..]), &[]),
+            ("villager", _) => (OLD.get(self.variant.max(0) as usize).copied().unwrap_or(&[]), &[]),
+            ("hoglin", true) => (&["hoglin_baby"], &["hoglin_adult", "hoglin_huntable"]),
+            ("zoglin", true) => (&["zoglin_baby"], &["zoglin_adult"]),
+            ("strider", false) => (&["strider_adult"], &["strider_baby"]),
+            ("strider", true) => (&["strider_baby"], &["strider_adult"]),
+            ("turtle", true) => (&["baby_turtle"], &[]),
+            ("piglin", true) => (&["baby_piglin"], &["piglin_hunter"]),
+            ("frostbite" | "zombie" | "husk" | "drowned" | "zombie_villager_v2", true) => (&["baby_undead"], &[]),
+            ("zombie_pigman", true) => (&["baby_undead", "baby_zombie_pigman"], &["zombie_pigman"]),
+            _ => (&[], &[]),
+        }
+    }
+    pub fn has_family(&self, f: &str) -> bool {
+        let (add, del) = self.family_delta();
+        add.contains(&f) || (!del.contains(&f) && self.def().families.iter().any(|x| x == f))
+    }
+    pub fn families(&self) -> Vec<String> {
+        let (add, del) = self.family_delta();
+        let mut v: Vec<String> = self.def().families.iter().filter(|x| !del.contains(&x.as_str()) && !add.contains(&x.as_str())).cloned().collect();
+        v.extend(add.iter().map(|x| x.to_string()));
+        v
+    }
+    /// ScriptAPI の minecraft:movement に見せる、その種類の速さ（KDS の歩きの速さと違うもの。BDS 1.26.70.3 で測った 12/22）
+    pub fn shown_speed(&self) -> f32 {
+        let d = self.def();
+        match (d.id.strip_prefix("minecraft:").unwrap_or(""), self.variant) {
+            ("slime", 1) => 0.3,
+            ("slime", 2) => 0.4,
+            ("slime", _) => 0.6,
+            ("magma_cube", 1) => 0.6,
+            ("magma_cube", 2) => 0.66,
+            ("magma_cube", _) => 0.75,
+            ("sulfur_cube", 1) => 0.3,
+            ("sulfur_cube", _) => 0.4,
+            ("wither", _) => 0.0,
+            ("frostbite", _) if self.is_baby() => 0.35,
+            ("piglin", _) if self.is_baby() => 0.42,
+            // 馬の仲間は個体の値
+            _ if d.speed_range.is_some() => self.move_speed.unwrap_or(d.speed),
+            _ => d.speed,
+        }
+    }
+    /// 体の箱（幅・高さ。scale を掛ける前。子供は子供の箱）
+    pub fn raw_size(&self) -> (f32, f32) {
+        let d = self.def();
+        if self.variant == 1 && d.special == super::newmob::Special::SulfurCube {
+            return (0.49, 0.49);
+        }
+        if self.is_baby() && d.special != super::newmob::Special::Tadpole {
+            if let Some(b) = d.baby.as_ref().and_then(|b| b.size) {
+                return b;
+            }
+        }
+        (d.width, d.height)
+    }
+    /// 本当の体の箱（幅・高さ）。バニラの大人と独自モブは定義の scale も掛ける
+    /// （BDS 1.26.70.3 の getAABB: 大人のネコ 0.48×0.56・ウサギ 0.49×0.6・ウィザースケルトン 0.86×2.41・子供は子供の scale だけ 12/22）
+    pub fn size(&self) -> (f32, f32) {
+        let d = self.def();
+        let (w, h) = self.raw_size();
+        let s = if d.scale > 0.0 { d.scale } else { 1.0 };
+        let k = if d.custom.is_none() && self.is_baby() { self.scale() } else { self.scale() * s };
+        (w * k, h * k)
     }
 }
 
@@ -224,13 +317,17 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
 
 /// 体の箱の真ん中（ボート・トロッコは位置が底より高い: hull.rs の base_offset）
 fn box_center(mb: &Mob) -> [f32; 3] {
-    let d = mb.def();
-    let k = mb.scale();
-    [mb.pos[0], mb.pos[1] - super::hull::base_offset(d) + d.height * k / 2.0, mb.pos[2]]
+    [mb.pos[0], mb.pos[1] - super::hull::base_offset(mb.def()) + mb.size().1 / 2.0, mb.pos[2]]
+}
+
+/// 結び目から体の真ん中まで
+pub(super) fn knot_span(mb: &Mob, knot: [f32; 3]) -> f32 {
+    let c = box_center(mb);
+    (0..3).map(|i| (c[i] - knot[i]).powi(2)).sum::<f32>().sqrt()
 }
 
 /// リードが切れる長さ（minecraft.wiki「Lead」: 12、ハッピーガストは 16）
-fn break_distance(mb: &Mob) -> f32 {
+pub(super) fn break_distance(mb: &Mob) -> f32 {
     if mb.def().id == "minecraft:happy_ghast" { 16.0 } else { 12.0 }
 }
 
@@ -348,53 +445,79 @@ pub fn leashable(m: &Mob) -> bool {
     d.id.strip_prefix("minecraft:").is_some_and(|n| LEASHABLE.contains(&n))
 }
 
-/// 触る文字（リードを持って触れる相手は action.interact.leash、自分がつないでいる相手は unleash）
-pub fn leash_text(m: &Mob, id: ConnId, holding_lead: bool) -> Option<&'static str> {
-    // 柵に結んだモブも、触ると外れる（minecraft.wiki「Lead」: "A lead is broken by pressing the use item control on the leashed mob again"）
-    if m.leash.is_some_and(|l| l.0 == id) || m.knot.is_some() {
+/// 触る文字（リードを持って触れる相手は action.interact.leash、自分がつないでいる相手は unleash）。held = 手に持っている物
+pub fn leash_text(m: &Mob, id: ConnId, held: Option<&str>) -> Option<&'static str> {
+    if m.leash.is_some_and(|l| l.0 == id) {
         return Some("action.interact.unleash");
     }
-    (holding_lead && m.leash.is_none() && m.knot.is_none() && leashable(m)).then_some("action.interact.leash")
+    if held == Some("minecraft:lead") && m.leash.is_none() && leashable(m) {
+        return Some("action.interact.leash");
+    }
+    (m.knot.is_some() && knot_lets_go(m, held)).then_some("action.interact.unleash")
 }
 
-/// リードでつなぐ・外す（player_interact の先のほうで。BDS 1.26.70.3 ではアレイ・馬なども、ほかの触り方よりリードが先）。
-/// 外すのは素手でも何を持っていてもよい（音 lead.unleash・LeashDestroyed 0・リードを落とす）。つなぐと lead.leash・持っているリードが 1 減る。
-pub fn leash_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
+/// 柵に結んだモブが、触るだけで外れるか。ハサミは BDS と同じ。素手は BDS 1.26.70.3 では外れないが、KDS では外れる
+/// （結び目が小さくて当てにくく「外れない」と言われた。12/21 資源2。minecraft.wiki「Lead」）。乗れるモブ・飼っているモブの素手は、
+/// 乗る・座らせるのでリードは付いたまま
+fn knot_lets_go(m: &Mob, held: Option<&str>) -> bool {
+    match held {
+        None => m.def().ride.is_none() && !m.tamed,
+        Some(h) => h == "minecraft:shears",
+    }
+}
+
+/// リードでつなぐ・外す。player_interact から 2 回呼ぶ: ほかの触り方（餌・乳しぼり・毛刈り・染める・鞍・ハーネス・ブラシ）より
+/// 先（late = false）と、どれも効かなかったあと（late = true）。
+/// BDS 1.26.70.3 で測った（12/22 #1545 bp/Karo1545aK・K2）。前は何を持って触ってもリードが先に外れ、餌もやれず、乗れなかった:
+/// - 自分が持っている: 素手・リード・名札・ハサミ（羊も毛刈りより先）は外れる。餌・染料・牛乳・鞍・ハーネス・ブラシ・馴らした狼の肉は効いて、
+///   リードは付いたまま。効かない物（棒・石・ニンジン・恋の途中の小麦）は外れる
+/// - 柵に結んだ: リードを持って触ると自分が持つ（前のリードは落ちる）。ハサミで外れる。ほかの物・素手では外れない（素手は knot_lets_go）
+pub fn leash_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, late: bool, out: &mut Outbox) -> bool {
     let Some(s) = sessions.get(&id) else { return false };
     let creative = s.game_mode == 1;
     let player_uid = s.runtime_id as i64;
-    let lead = s.inv.held().is_some_and(|h| shared.tables.name(h.id) == "minecraft:lead");
-    let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
+    let held = s.inv.held().map(|h| shared.tables.name(h.id).to_string());
+    let held = held.as_deref();
+    let lead = held == Some("minecraft:lead");
+    let Some(m) = ents.mobs.list.get(&target) else { return false };
     if m.dead.is_some() {
         return false;
     }
-    if m.leash.is_some_and(|l| l.0 == id) {
-        unleash(m, out);
-        send_to(out, &m.viewers, &mob_sound("lead.unleash", m.center(), ""));
-        let at = lead_drop_at(m);
-        if !creative {
-            drop_lead(ents, shared, sessions, out, at);
-        }
-        return true;
-    }
-    // 柵の結び目につないだモブ: 触ると外れてリードを落とす（前は何も起きず、結び目を殴るしか外す方法が無かった。
-    // 結び目が小さくて当てにくく「外れない」と言われた。12/21 資源2）。結び目と同じく、柵の所で編集できる人だけ
-    if let Some(k) = m.knot {
-        let at_knot = ents.mobs.list.get(&k).map(|o| [o.pos[0].floor() as i32, o.pos[1].floor() as i32, o.pos[2].floor() as i32]);
-        let s = &sessions[&id];
+    let mine = m.leash.is_some_and(|l| l.0 == id);
+    let release = if mine {
+        late || lead || matches!(held, None | Some("minecraft:name_tag" | "minecraft:shears"))
+    } else {
+        // 柵の結び目と同じく、柵の所で編集できる人だけ
+        let Some(k) = m.knot.filter(|_| if late { knot_lets_go(m, held) } else { lead || held == Some("minecraft:shears") }) else {
+            return !late && lead && take_leash(ents, sessions, shared, id, target, player_uid, out);
+        };
+        let at_knot = ents.mobs.list.get(&k).map(|o| [0, 1, 2].map(|i| o.pos[i].floor() as i32));
         if at_knot.is_some_and(|p| !crate::game::players::may_edit(s, shared, p)) {
             return false;
         }
-        let m = ents.mobs.list.get_mut(&target).unwrap();
-        unleash(m, out);
-        send_to(out, &m.viewers, &mob_sound("lead.unleash", m.center(), ""));
-        let at = lead_drop_at(m);
-        if !creative {
-            drop_lead(ents, shared, sessions, out, at);
-        }
-        return true;
+        true
+    };
+    if !release {
+        return false;
     }
-    if !lead || m.leash.is_some() || !leashable(m) {
+    let m = ents.mobs.list.get_mut(&target).unwrap();
+    unleash(m, out);
+    send_to(out, &m.viewers, &mob_sound("lead.unleash", m.center(), ""));
+    let at = lead_drop_at(m);
+    if !creative {
+        drop_lead(ents, shared, sessions, out, at);
+    }
+    // 結び目から自分の手へ
+    if !mine && lead {
+        take_leash(ents, sessions, shared, id, target, player_uid, out);
+    }
+    true
+}
+
+/// 自分の持つリードでつなぐ（音 lead.leash・持っているリードが 1 減る）
+fn take_leash(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, player_uid: i64, out: &mut Outbox) -> bool {
+    let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
+    if m.leash.is_some() || !leashable(m) {
         return false;
     }
     m.leash = Some((id, player_uid as u64));
@@ -512,7 +635,7 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
     // 生まれた音: 子の目の高さで born（子の種類）。BDS 1.26.70.3 で撮った（牛: 出た所 +0.5525 = 高さ 1.3 × 子の大きさ 0.5 × 0.85）。
     // 子は出たばかりで、まだだれにも見せていない（AddActor のあとに鳴らす = first_sounds）。前は親の ambient.baby で、生まれたのが分からなかった（12/14 実機）
     if let Some(c) = m.list.get_mut(&rid) {
-        let h = c.def().height * c.scale();
+        let h = c.size().1;
         let at = [c.pos[0], c.pos[1] + h * 0.85, c.pos[2]];
         c.first_sounds.push(("born", at));
     }
@@ -825,6 +948,13 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             if m.love > 0 || m.breed_cd > 0 || (br.tame && !m.tamed) {
                 return false;
             }
+            // パンダは 5 マス以内に竹が 8 本要る。無ければ食べるだけ（panda.json の environment_requirements。BDS 1.26.70.3 で竹なしだと
+            // 食べ続けて子は生まれなかった）
+            if d.id == "minecraft:panda" && !super::newmob::bamboo_near(shared, m.pos, m.dim) {
+                send_to(out, &m.viewers, &pk::actor_event(target, 57, ((h.id as i32) << 16) | h.meta as i32));
+                use_held(sessions, shared, id, None, out);
+                return true;
+            }
             m.love = LOVE_TICKS;
             m.love_cause = Some(id);
             m.persistent = true;
@@ -849,7 +979,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
 mod tests {
     use super::*;
 
-    /// 柵に結んだモブも「外す」の文字が出る（触ると外れる。minecraft.wiki「Lead」）・自分でつないだモブも同じ・つないでいないモブはリードを持てば「つなぐ」
+    /// 柵に結んだモブも、素手・ハサミなら「外す」の文字が出る・自分でつないだモブも同じ・つないでいないモブはリードを持てば「つなぐ」
     #[test]
     fn knot_tied_mob_can_unleash() {
         let _ = crate::data::vanilla();
@@ -859,14 +989,18 @@ mod tests {
         let cow = mobs.spawn(&sh, super::super::tables().find("minecraft:cow").unwrap(), [0.5, 64.0, 0.5], 0.0, true);
         let me: ConnId = Default::default();
         let m = mobs.list.get_mut(&cow).unwrap();
-        assert_eq!(leash_text(m, me, true), Some("action.interact.leash"));
-        assert_eq!(leash_text(m, me, false), None);
+        let lead = Some("minecraft:lead");
+        assert_eq!(leash_text(m, me, lead), Some("action.interact.leash"));
+        assert_eq!(leash_text(m, me, None), None);
         m.knot = Some(12345);
-        assert_eq!(leash_text(m, me, false), Some("action.interact.unleash"));
-        assert_eq!(leash_text(m, me, true), Some("action.interact.unleash"));
+        assert_eq!(leash_text(m, me, None), Some("action.interact.unleash"));
+        assert_eq!(leash_text(m, me, Some("minecraft:shears")), Some("action.interact.unleash"));
+        // 餌ではリードは外れない・リードなら自分が持つ（BDS 1.26.70.3）
+        assert_eq!(leash_text(m, me, Some("minecraft:wheat")), None);
+        assert_eq!(leash_text(m, me, lead), Some("action.interact.leash"));
         m.knot = None;
         m.leash = Some((me, 7));
-        assert_eq!(leash_text(m, me, false), Some("action.interact.unleash"));
+        assert_eq!(leash_text(m, me, None), Some("action.interact.unleash"));
     }
 
     /// リードで引くボート（BDS 1.26.70.3 で測った形: 5 までは引かない・張ったら人の方へ・7.2 より離れて壁で止まっていたら持ち上げる）
