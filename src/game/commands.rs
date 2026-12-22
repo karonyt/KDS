@@ -39,6 +39,11 @@ pub fn packet(perm: Permission, allow_cheats: bool) -> Vec<u8> {
     super::command_tree::packet_for(level_of(perm), allow_cheats)
 }
 
+/// packet から、その人に見せない独自コマンドを除いた形（Session.cmd_hidden）
+pub fn packet_hiding(perm: Permission, allow_cheats: bool, hidden: &std::collections::BTreeSet<String>) -> Vec<u8> {
+    super::command_tree::packet_hiding(level_of(perm), allow_cheats, hidden)
+}
+
 /// 権限 → コマンドの権限の段（ビジターは使えない）。
 fn level_of(perm: Permission) -> Option<u8> {
     match perm {
@@ -443,9 +448,8 @@ pub fn execute(
 pub fn resend_commands(w: &mut W) {
     let cheats = super::cmd_extra::cheats(&w.shared.config);
     for id in w.players() {
-        if let Some(s) = w.sessions.get(&id) {
-            let p = packet(s.permission, cheats);
-            w.out.push(id, p);
+        if let Some(s) = w.sessions.get_mut(&id) {
+            s.send_commands(cheats);
         }
     }
 }

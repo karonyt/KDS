@@ -88,6 +88,21 @@ karo.abilities.get(player);     // { build, mine, doors, containers, attackPlaye
 - 実機は印の無い操作を予測しない（扉が一瞬開く・ブロックが一瞬消える、が起きない）。サーバーも同じ印で断る（壊す・置く・扉/スイッチ・入れ物・人/モブを殴る）。
 - 変わらない set は何も送らない。
 
+### コマンドの補完（karo.commands）
+
+```js
+// startup で registerEnum("my:homes", ["default"]) と、その列挙を使う引数を登録しておく
+karo.commands.setEnum(player, "my:homes", ["default", "farm"]); // その人だけの候補
+karo.commands.resetEnum(player, "my:homes");                    // 全員と同じに戻す
+karo.commands.setEnumForAll("my:countries", names);             // 全員の候補（あとから入る人にも）
+karo.commands.setHidden(player, ["my:admin"]);                  // その人の一覧に出さない（[] で全部出す）
+```
+
+- 候補は UpdateSoftEnum、一覧は AvailableCommands で送る。変わらなければ送らない。
+- 見た目だけ。候補に無い値も打てるし、隠したコマンドも打てば動くので、受けた側で確かめる。
+- setEnum・setHidden は入り直すと消える（アドオンが入ったときに付け直す）。空・128 字を超える値は除き、同じ値は 1 つにする。4096 個まで。
+- 登録していない列挙・コマンドは TypeError。Java 版の人の候補は変わらない。
+
 ### 入力（押した・離した）
 
 | 名前 | いつ | 欄 |

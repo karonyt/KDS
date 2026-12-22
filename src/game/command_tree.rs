@@ -250,6 +250,17 @@ fn lobby_all() -> bool {
 
 /// その権限（0〜4）とチートの設定で使える、実装済みのコマンドだけの AvailableCommands（作ったら使い回す）。
 pub fn packet_for(level: Option<u8>, allow_cheats: bool) -> Vec<u8> {
+    packet_hiding(level, allow_cheats, &Default::default())
+}
+
+/// packet_for から、その人に見せない独自コマンド（karo.commands.setHidden。名前空間つきの名前）を除いた形。除く物があるときは使い回さない
+pub fn packet_hiding(level: Option<u8>, allow_cheats: bool, hidden: &std::collections::BTreeSet<String>) -> Vec<u8> {
+    if !hidden.is_empty() {
+        let custom = CUSTOM.lock().unwrap();
+        if !custom.is_empty_all() {
+            return with_custom(level, allow_cheats, &custom, hidden);
+        }
+    }
     let g = super::cmd_perms::generation();
     let key = if lobby_all() { (99, true, g) } else { (level.map(|l| l + 1).unwrap_or(0), allow_cheats, g) };
     let cache = BUILT.get_or_init(|| Mutex::new(HashMap::new()));
@@ -259,7 +270,7 @@ pub fn packet_for(level: Option<u8>, allow_cheats: bool) -> Vec<u8> {
     {
         let custom = CUSTOM.lock().unwrap();
         if !custom.is_empty_all() {
-            let p = with_custom(level, allow_cheats, &custom);
+            let p = with_custom(level, allow_cheats, &custom, hidden);
             cache.lock().unwrap().insert(key, p.clone());
             return p;
         }
@@ -334,6 +345,30 @@ pub fn set_custom(pack: usize, cmds: Vec<CustomCmd>, enums: Vec<(String, Vec<Str
     }
 }
 
+/// 登録した列挙（registerEnum）の今の値
+pub fn custom_enum(name: &str) -> Option<Vec<String>> {
+    CUSTOM.lock().unwrap().values().flat_map(|p| p.1.iter()).find(|(n, _)| n == name).map(|(_, v)| v.clone())
+}
+
+/// 登録した列挙の値を全員分入れ替える（karo.commands.setEnumForAll）。無ければ None・同じ値なら Some(false)
+pub fn set_custom_enum(name: &str, values: &[String]) -> Option<bool> {
+    let mut g = CUSTOM.lock().unwrap();
+    let e = g.values_mut().flat_map(|p| p.1.iter_mut()).find(|(n, _)| n == name)?;
+    if e.1 == values {
+        return Some(false);
+    }
+    e.1 = values.to_vec();
+    if let Some(c) = BUILT.get() {
+        c.lock().unwrap().clear();
+    }
+    Some(true)
+}
+
+/// 独自コマンドがあるか（名前空間つきの名前）
+pub fn has_custom(name: &str) -> bool {
+    CUSTOM.lock().unwrap().values().flat_map(|p| p.0.iter()).any(|c| c.name == name)
+}
+
 fn level_name(l: u8) -> &'static str {
     ["any", "gamedirectors", "admin", "host", "owner"][l.min(4) as usize]
 }
@@ -369,11 +404,11 @@ fn write_karocmd(w: &mut Writer) {
     w.string("level").u32(0x100038).bool(true).u8(0);
 }
 
-fn with_custom(level: Option<u8>, allow_cheats: bool, custom: &CustomPacks) -> Vec<u8> {
+fn with_custom(level: Option<u8>, allow_cheats: bool, custom: &CustomPacks, hidden: &std::collections::BTreeSet<String>) -> Vec<u8> {
     let all = lobby_all();
     let t = tree();
     let keep = kept(level, allow_cheats);
-    let cmds: Vec<&CustomCmd> = custom.values().flat_map(|p| p.0.iter()).filter(|c| all || (level.is_some_and(|l| c.level <= l) && (allow_cheats || !c.cheats))).collect();
+    let cmds: Vec<&CustomCmd> = custom.values().flat_map(|p| p.0.iter()).filter(|c| all || (level.is_some_and(|l| c.level <= l) && (allow_cheats || !c.cheats))).filter(|c| !hidden.contains(&c.name)).collect();
     let soft: Vec<(&String, &Vec<String>)> = custom.values().flat_map(|p| p.1.iter().map(|(n, v)| (n, v))).collect();
     // 値と別名の列挙を足す
     let mut values = t.values.clone();

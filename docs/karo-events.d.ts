@@ -496,6 +496,18 @@ export interface KaroAbilities {
     get(player: Player): Required<KaroAbilityFlags> | undefined;
 }
 
+/** 独自コマンドの補完（候補・一覧）を、登録のあとで・人ごとに変える。見た目だけで、打てる値・実行の可否は変わらない */
+export interface KaroCommands {
+    /** その人だけの候補（registerEnum で登録した列挙）。変えて送ったら true。入り直すと消える */
+    setEnum(player: Player, enumName: string, values: Iterable<string>): boolean;
+    /** 全員と同じ候補へ戻す */
+    resetEnum(player: Player, enumName: string): boolean;
+    /** 全員の候補（あとから入る人にも。setEnum した人はそのまま） */
+    setEnumForAll(enumName: string, values: Iterable<string>): boolean;
+    /** その人の一覧に出さない独自コマンド（名前空間つき）を入れ替える。[] で全部出す */
+    setHidden(player: Player, commandNames: Iterable<string>): boolean;
+}
+
 export interface Karo {
     readonly isKaro: true;
     readonly version: number;
@@ -504,6 +516,7 @@ export interface Karo {
     readonly regions: KaroRegions;
     readonly nearby: KaroNearby;
     readonly abilities: KaroAbilities;
+    readonly commands: KaroCommands;
     // ==== F: 地図（jfx） ここから ====
     readonly maps: KaroMaps;
     // ==== F ここまで ====

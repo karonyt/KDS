@@ -419,6 +419,31 @@
                 return r;
             },
         });
+        // ---- コマンドの補完（karo.commands）: 独自コマンドの候補と一覧を、登録のあとで・人ごとに変える（見た目だけ） ----
+        // 候補を変えられるのは registerEnum で登録した列挙。打てる値は変わらない（BDS と同じく知らない値も通る）ので、受けた側で必ず確かめる
+        const cmdPid = (p) => { if (!(p instanceof Player)) throw new TypeError("karo.commands: player は Player"); return p.id; };
+        const cmdVals = (vs) => {
+            if (vs === null || vs === undefined || typeof vs === "string" || typeof vs[Symbol.iterator] !== "function") throw new TypeError("karo.commands: 候補は文字列の並び");
+            const out = new Set();
+            for (const v of vs) {
+                const t = String(v);
+                if (t === "" || t.length > 128) continue; // 空・長すぎる値は出さない
+                out.add(t); // 同じ値は 1 つに
+                if (out.size > 4096) throw new RangeError("karo.commands: 候補は 4096 個まで");
+            }
+            return [...out];
+        };
+        const cmdRes = (r, what) => { if (r === -2) throw new TypeError(`karo.commands: 登録していない${what}`); return r === 1; };
+        const karoCommands = Object.freeze({
+            // その人だけの候補。変えて送ったら true（同じ・その人がいなければ false）。入り直すと消える
+            setEnum(player, name, values) { return cmdRes(N.k_cmd_enum(cmdPid(player), String(name), cmdVals(values)), `列挙 ${name}`); },
+            // 全員と同じ候補へ戻す
+            resetEnum(player, name) { return cmdRes(N.k_cmd_enum(cmdPid(player), String(name), undefined), `列挙 ${name}`); },
+            // 全員の候補（あとから入る人にも。setEnum した人はその人だけの候補のまま）
+            setEnumForAll(name, values) { return cmdRes(N.k_cmd_enum_all(String(name), cmdVals(values)), `列挙 ${name}`); },
+            // その人の一覧に出さない独自コマンド（名前空間つき）を入れ替える。[] で全部出す
+            setHidden(player, names) { return cmdRes(N.k_cmd_hidden(cmdPid(player), cmdVals(names).map((n) => n.toLowerCase())), "コマンド"); },
+        });
         // ==== F: 地図（jfx） ここから ====
         // ---- 地図（karo.maps）: 写せない印（マップアートを守る）。地図は番号か描いた地図の ItemStack ----
         const mapIdOf = (m) => {
@@ -447,6 +472,7 @@
             regions,
             nearby,
             abilities,
+            commands: karoCommands,
             // その人にだけ見せる表示（99-karo-display.js・src/script/kdisplay.rs）
             display: g.__karo_display,
             // ==== F: 地図（jfx） ここから ====

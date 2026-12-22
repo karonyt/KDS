@@ -437,6 +437,62 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
             }
         })?,
     )?;
+    // karo.blocks.fillBatch: 箱（7 つずつ x1,y1,z1,x2,y2,z2,rid・整数・小さい角が先）を順に重ねた結果を 1 回で書き、1 回で送る。
+    // fillBlocks を続けると、256 個以下は 1 ブロック 1 通・それより多いとチャンク丸ごとを毎回送る（レッドゲートの地形 1 区画で約 7,000 通）。
+    // 変わったブロックの数を返す。
+    o.set(
+        "bfills",
+        Function::new(ctx.clone(), |c: Ctx<'js>, dim: f64, a: Vec<f64>| -> Result<f64> {
+            let r = with_w(|w| -> std::result::Result<usize, String> {
+                let dim = dim as i32;
+                if a.len() % 7 != 0 {
+                    return Err("fillBatch: 箱は 7 つずつ".into());
+                }
+                let _d = crate::game::dim::enter(dim);
+                let sh = w.shared;
+                let world = sh.world().ok_or("no world")?;
+                let (lo, hi) = crate::world::terrain_gen::y_range(dim);
+                let boxes: Vec<([i32; 3], [i32; 3], u32)> = a
+                    .chunks_exact(7)
+                    .map(|b| ([b[0] as i32, (b[1] as i32).max(lo), b[2] as i32], [b[3] as i32, (b[4] as i32).min(hi - 1), b[5] as i32], b[6] as u32))
+                    .collect();
+                let n: i64 = boxes.iter().map(|(p, q, _)| (0..3).map(|i| (q[i] as i64 - p[i] as i64 + 1).max(0)).product::<i64>()).sum();
+                if n > 262_144 {
+                    return Err(format!("fillBatch: {n} blocks is more than 262144"));
+                }
+                // あとの箱が勝つ
+                let mut last: HashMap<[i32; 3], u32> = HashMap::with_capacity(n as usize);
+                for &(p, q, rid) in &boxes {
+                    for x in p[0]..=q[0] {
+                        for z in p[2]..=q[2] {
+                            for y in p[1]..=q[1] {
+                                last.insert([x, y, z], rid);
+                            }
+                        }
+                    }
+                }
+                let mut changes: Vec<([i32; 3], u32)> =
+                    last.into_iter().filter(|&(p, rid)| world.block_at(p, &sh.blocks, sh.air, sh.fallback_block).unwrap_or(sh.air) != rid).collect();
+                changes.sort_unstable();
+                let ps: Vec<[i32; 3]> = changes.iter().map(|c| c.0).collect();
+                for p in crate::game::blocks::replaced::with_be(sh, &ps) {
+                    let o0 = world.block_at(p, &sh.blocks, sh.air, sh.fallback_block).unwrap_or(sh.air);
+                    let new = changes[changes.binary_search_by(|c| c.0.cmp(&p)).map_err(|_| "fillBatch: block entity")?].1;
+                    if crate::game::blocks::state::name(&sh.blocks, o0) != crate::game::blocks::state::name(&sh.blocks, new) {
+                        crate::game::blocks::replaced::clear(w.sessions, sh, p, o0, false, &mut vec![], w.out, w.ents, w.rng);
+                    }
+                }
+                world.set_blocks(&changes, &sh.blocks, sh.air, sh.fallback_block);
+                send_changes(w, &changes);
+                Ok(changes.len())
+            });
+            match r {
+                Some(Ok(v)) => Ok(v as f64),
+                Some(Err(e)) => Err(rquickjs::Exception::throw_message(&c, &e)),
+                None => Ok(0.0),
+            }
+        })?,
+    )?;
     // いちばん上の空気でないブロックの高さ（minY より下なら NaN）
     o.set(
         "btop",

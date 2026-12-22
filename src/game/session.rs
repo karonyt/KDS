@@ -399,6 +399,10 @@ pub struct Session {
     /// アドオンが外した能力の印（pk::ability の BUILD・MINE・扉・入れ物・攻撃。karo.abilities.set）。
     /// send_abilities がゲームモード・権限の値から外す（ゲームモードを変えても残る。入り直すと 0）
     pub ability_deny: u32,
+    /// この人だけの候補（karo.commands.setEnum。列挙の名前 → 値）。入り直すと空
+    pub cmd_enums: std::collections::BTreeMap<String, Vec<String>>,
+    /// この人の一覧に出さない独自コマンド（karo.commands.setHidden。見た目だけ）。入り直すと空
+    pub cmd_hidden: std::collections::BTreeSet<String>,
     /// online を数えたか（抜けたときに引く）
     pub counted: bool,
     /// 入るまで（ログイン・パック・読み込み）の守り（src/game/net_guard.rs）
@@ -584,6 +588,8 @@ impl Session {
             game_mode: 0,
             permission: Permission::Member,
             ability_deny: 0,
+            cmd_enums: Default::default(),
+            cmd_hidden: Default::default(),
             counted: false,
             pre: Default::default(),
             inv_opened: false,
@@ -2262,7 +2268,7 @@ impl Session {
         if recipes_early() {
             self.queue(super::addon::crafting_packet());
         }
-        self.queue(super::commands::packet(self.permission, super::cmd_extra::cheats(c)));
+        self.send_commands(super::cmd_extra::cheats(c));
     }
 
     /// 入口に預ける引き継ぎ（入っている人だけ）。
@@ -2351,7 +2357,7 @@ impl Session {
         // 番号で覚えていて、その表もこの本体には無い。PocketMine-MP（InventoryManager）も持ち物の同期は「空 → 本物」で送っている
         s.resync_inventory(shared);
         s.queue(pk::player_hot_bar(s.inv.held_slot as u32, 0, true));
-        s.queue(super::commands::packet(s.permission, super::cmd_extra::cheats(&shared.config)));
+        s.send_commands(super::cmd_extra::cheats(&shared.config));
         let pos = s.position;
         if st.moved {
             // 別のワールドから移ってきた: ワールドごとに違う物も送り直す（前のワールドの物は元の本体が消してある: moving.rs）
@@ -2918,7 +2924,34 @@ impl Session {
     pub fn set_permission(&mut self, p: Permission, allow_cheats: bool) {
         self.permission = p;
         self.send_abilities();
-        self.queue(super::commands::packet(p, allow_cheats));
+        self.send_commands(allow_cheats);
+    }
+
+    /// コマンドの一覧（AvailableCommands）を送る。一覧には全員分の候補が入っているので、この人だけの候補を後から重ねる
+    pub fn send_commands(&mut self, allow_cheats: bool) {
+        self.queue(super::commands::packet_hiding(self.permission, allow_cheats, &self.cmd_hidden));
+        for (n, v) in self.cmd_enums.clone() {
+            self.queue(crate::proto::packets_cmd::update_soft_enum(&n, &v, 2));
+        }
+    }
+
+    /// karo.commands.setEnum / resetEnum: この人だけの候補を入れ替える（None で全員と同じに戻す）。変えて送ったら true
+    pub fn set_cmd_enum(&mut self, name: &str, values: Option<Vec<String>>) -> bool {
+        if self.cmd_enums.get(name) == values.as_ref() {
+            return false;
+        }
+        let show = match values {
+            Some(v) => {
+                self.cmd_enums.insert(name.to_string(), v.clone());
+                v
+            }
+            None => {
+                self.cmd_enums.remove(name);
+                super::command_tree::custom_enum(name).unwrap_or_default()
+            }
+        };
+        self.queue(crate::proto::packets_cmd::update_soft_enum(name, &show, 2));
+        true
     }
 
     /// 死なずに生き返る（クリエイティブへの /kill）: 出現地点へ・体力を満たす・効果を消す

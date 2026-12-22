@@ -41,6 +41,64 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
             .unwrap_or(-1)
         })?,
     )?;
+    // karo.commands（独自コマンドの候補・一覧を人ごとに変える。Session.cmd_enums / cmd_hidden）。値は JS で整えた文字列の並び
+    // → 1 変えて送った・0 同じ・-1 人がいない・-2 その列挙/コマンドは登録していない
+    o.set(
+        "k_cmd_enum",
+        Function::new(ctx.clone(), |id: String, name: String, values: Option<Vec<String>>| -> i32 {
+            if crate::game::command_tree::custom_enum(&name).is_none() {
+                return -2;
+            }
+            with_w(|w| {
+                let c = player_conn(w, &id)?;
+                Some(w.sessions.get_mut(&c)?.set_cmd_enum(&name, values) as i32)
+            })
+            .flatten()
+            .unwrap_or(-1)
+        })?,
+    )?;
+    o.set(
+        "k_cmd_enum_all",
+        Function::new(ctx.clone(), |name: String, values: Vec<String>| -> i32 {
+            match crate::game::command_tree::set_custom_enum(&name, &values) {
+                None => -2,
+                Some(false) => 0,
+                Some(true) => {
+                    with_w(|w| {
+                        for id in w.players() {
+                            // 自分だけの候補を持つ人には、そちらを出したままにする
+                            if let Some(s) = w.sessions.get_mut(&id).filter(|s| !s.cmd_enums.contains_key(&name)) {
+                                s.queue(crate::proto::packets_cmd::update_soft_enum(&name, &values, 2));
+                            }
+                        }
+                    });
+                    1
+                }
+            }
+        })?,
+    )?;
+    o.set(
+        "k_cmd_hidden",
+        Function::new(ctx.clone(), |id: String, names: Vec<String>| -> i32 {
+            if names.iter().any(|n| !crate::game::command_tree::has_custom(n)) {
+                return -2;
+            }
+            with_w(|w| {
+                let cheats = crate::game::cmd_extra::cheats(&w.shared.config);
+                let c = player_conn(w, &id)?;
+                let s = w.sessions.get_mut(&c)?;
+                let set: std::collections::BTreeSet<String> = names.into_iter().collect();
+                if s.cmd_hidden == set {
+                    return Some(0);
+                }
+                s.cmd_hidden = set;
+                s.send_commands(cheats);
+                Some(1)
+            })
+            .flatten()
+            .unwrap_or(-1)
+        })?,
+    )?;
     // ==== F: 地図（jfx） ここから ====
     // karo.maps（写せない印。game/maps.rs の F の節）。地図の番号は数（i64 を f64 で。地図の番号は 2^53 より小さい）
     o.set(
