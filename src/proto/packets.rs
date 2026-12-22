@@ -1688,6 +1688,8 @@ pub mod input {
     pub const DOWN: u32 = 11;
     pub const LEFT: u32 = 12;
     pub const RIGHT: u32 = 13;
+    /// サーバーが送った移動（MovePlayer）を当てた
+    pub const HANDLED_TELEPORT: u32 = 37;
     pub const MISSED_SWING: u32 = 39;
     pub const START_JUMPING: u32 = 31;
     pub const VERTICAL_COLLISION: u32 = 50;

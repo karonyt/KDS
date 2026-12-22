@@ -179,6 +179,10 @@ impl<'a> Tk<'a> {
     pub fn air(&self) -> u32 {
         self.k.air
     }
+    /// 予約の残り tick
+    pub fn left(&self, p: [i32; 3], rid: u32) -> Option<u64> {
+        self.q.furthest.get(&(p, rid)).and_then(|t| t.checked_sub(self.now)).filter(|&n| n > 0)
+    }
     /// 同じ物の予約がもうあれば足さない（待ち時間を延ばさない）
     pub fn schedule_once(&mut self, p: [i32; 3], rid: u32, delay: u64) {
         if !self.q.furthest.contains_key(&(p, rid)) {
@@ -675,7 +679,7 @@ fn random_tick(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Leaves => nature::leaves_random(tk, p, rid),
         K::Ice => nature::ice_random(tk, p),
         // 予約を失った薄氷（読み込み直しなど）もいつかとける
-        K::FrostedIce => frost::scheduled(tk, p, rid),
+        K::FrostedIce => frost::wake(tk, p, rid),
         K::Snow => nature::snow_random(tk, p),
         K::Fire | K::SoulFire => nature::fire_tick(tk, p, rid),
         K::Farmland => nature::farmland_random(tk, p, rid),
@@ -999,7 +1003,7 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], mut changed: [i32; 3]) {
                 changed = n;
             }
         }
-        if !checks && !matches!(ia.k, K::Liquid { .. } | K::Falling | K::Powder(_) | K::Sulfur | K::Coral(true) | K::Sponge | K::Ghast | K::Snow | K::Heart | K::Eyeblossom) {
+        if !checks && !matches!(ia.k, K::Liquid { .. } | K::Falling | K::Powder(_) | K::Sulfur | K::Coral(true) | K::Sponge | K::Ghast | K::Snow | K::Heart | K::Eyeblossom | K::FrostedIce) {
             // コマンドで置いた火が黒曜石の枠の中ならネザーゲートを開く（BDS 1.26.70.3: setblock fire で開いた）
             if matches!(ia.k, K::Fire) && !use_item::light_portal(tk, q) && tk.get(q) == a {
                 // 置いた火も燃え広がり、いつか消える（BDS 1.26.70.3 12/22: 石の上の火は 300 tick で 4 割・800 tick で全部消えた。
@@ -1040,11 +1044,13 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], mut changed: [i32; 3]) {
             }
         }
         K::Heart => plants::heart(tk, q, a),
+        // 置いた薄氷（setblock・スクリプトも）にとける予約を入れる（BDS 1.26.70.3 12/23・bp/KaroB2fs）
+        K::FrostedIce if q == changed => frost::wake(tk, q, a),
         // 置いたとき、時刻に合わなければ少しあとに開く・閉じる（BDS 1.26.70.3 12/22・bp/Ticknt3: 夜に置いた閉じた花 9 本が 4 tick 後に開いた）
         K::Eyeblossom if q == changed => tk.schedule_once(q, a, 4),
         K::Powder(c) => fall::powder(tk, q, a, c),
         K::Farmland | K::Path => nature::farmland_neighbour(tk, q),
-        // 水が無くなったサンゴ: 草・扇はすぐ、ブロックは少しあとに死ぬ（BDS 1.26.70.3 で 44〜60 tick 12/22）
+        // 水が無くなったサンゴ: 草・扇はすぐ、ブロックは少しあとに死ぬ
         K::Coral(true) => nature::coral_dry(tk, q, a),
         K::Coral(false) => nature::coral_dies(tk, q, a),
         K::Fire | K::SoulFire => {

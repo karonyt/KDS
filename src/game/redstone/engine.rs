@@ -1832,6 +1832,11 @@ impl Engine {
                 }
             }
         }
+        // 信号を受けている扉・トラップドア・柵の門など。保存しないと「前から受けていた」ことを忘れ、再起動のあと信号が切れても
+        // 開いたままになった（BDS 1.26.70.3 は再起動のあとに切ると閉じ、手で開けた物は開いたまま。12/23 par Karo1223mU）
+        for (p, _) in self.cons_pow.iter().filter(|x| *x.1) {
+            s += &format!("pow {} {} {} 0\n", p[0], p[1], p[2]);
+        }
         for p in &self.daylight {
             s += &format!("day {} {} {} 0\n", p[0], p[1], p[2]);
         }
@@ -1878,6 +1883,9 @@ impl Engine {
                     self.task(now + v, Task::ObsOn(p));
                 }
                 "obsoff" => self.task(now + v, Task::ObsOff(p)),
+                "pow" => {
+                    self.cons_pow.insert(p, true);
+                }
                 "day" => {
                     self.daylight.insert(p);
                 }

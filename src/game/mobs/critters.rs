@@ -303,6 +303,13 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         let (fd, fsp, fdef) = (f.dim, f.def().special, f.def());
         // ゾンビピグリン（Special なし）は同じ種類なら子も怒る（子にも pig_zombie_angry が付く）
         let same_id = fsp == Special::None;
+        // 殴られた者も、知らせた順に狙い直す（BDS 1.26.70.3 12/23: 別々の人に殴られた 2 体は、どちらも最後に殴った人へ向かう。前は互いの相手が
+        // 入れ替わり、目の前の人を 1 回殴っただけでやめた）
+        if same_id {
+            if let Some(f) = m.list.get_mut(&from).filter(|f| f.ai.target.is_some()) {
+                f.ai.target = Some(p);
+            }
+        }
         for t in m.list.values_mut() {
             if t.rid == from || t.dim != fd || t.dead.is_some() || t.health <= 0.0 {
                 continue;
@@ -331,6 +338,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             if same_id && t.ai.target != Some(p) {
                 let id = &t.def().id;
                 send_to(out, &t.viewers, &mob_sound(if t.is_baby() { "mob.warning.baby" } else { "mob.warning" }, t.eye(), id));
+            }
+            if same_id && t.ai.target.is_none() {
+                t.ai.attack_cd = t.ai.attack_cd.max(20);
             }
             t.ai.target = Some(p);
             t.ai.angry_until = if fsp == Special::Silverfish { u64::MAX } else { t.age + 500 };
@@ -510,23 +520,33 @@ fn fox_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessio
     let mb = &m.list[&rid];
     let (pos, dim, baby) = (mb.pos, mb.dim, mb.is_baby());
     // オオカミ・ホッキョクグマから逃げる（10・走る 1.5）
-    let threat = m
+    let near: Vec<([f32; 3], [f32; 3])> = m
         .list
         .values()
         .filter(|t| t.dim == dim && t.dead.is_none() && matches!(t.def().special, Special::Wolf | Special::PolarBear) && !(t.def().special == Special::Wolf && t.tamed) && ai::dist2(t.pos, pos) < 100.0)
-        .map(|t| t.pos)
-        .next();
+        .map(|t| (t.pos, t.eye()))
+        .collect();
+    // 見えている相手からだけ（BDS 1.26.70.3 12/23: 壁の向こうの部屋にオオカミがいても、ウサギ・ニワトリを噛み続けた。前は逃げ回って狩らなかった）
+    let eye = mb.eye();
+    let tr = m.terrain_in(dim);
+    let threat = near.iter().find(|t| super::more::clear_line(tr, shared, eye, t.1)).map(|t| t.0);
     // 獲物（nearest_prioritized_attackable_target: ウサギ・ニワトリ 12、魚 12）
     let prey_now = m.list[&rid].ai.x.prey;
     let mut prey = None;
-    if prey_now.is_none() && !baby && threat.is_none() {
-        prey = m
+    // 10 tick ごとに選び直す（reselect_targets）。見えている獲物を先に（前は初めに選んだ 1 匹を、壁の向こうでも追い続けて、目の前のウサギや
+    // ニワトリを噛まなかった。BDS 1.26.70.3 12/23: 4 組とも 22〜66 tick で噛み始め、20 tick ごとに続けた）
+    if (prey_now.is_none() || (m.tick + rid) % 10 < 5) && !baby && threat.is_none() {
+        let mut found: Vec<(f32, u64, [f32; 3])> = m
             .list
             .values()
             .filter(|t| t.rid != rid && t.dim == dim && t.dead.is_none() && ai::dist2(t.pos, pos) < 144.0 && (t.pos[1] - pos[1]).abs() < 5.0)
             .filter(|t| t.def().families.iter().any(|f| matches!(f.as_str(), "rabbit" | "chicken" | "cod" | "salmon" | "tropicalfish")) || t.is_baby() && t.def().id == "minecraft:turtle")
-            .min_by(|a, b| ai::dist2(a.pos, pos).total_cmp(&ai::dist2(b.pos, pos)))
-            .map(|t| t.rid);
+            .map(|t| (ai::dist2(t.pos, pos), t.rid, t.eye()))
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let eye = m.list[&rid].eye();
+        let tr = m.terrain_in(dim);
+        prey = found.iter().take(4).find(|t| super::more::clear_line(tr, shared, eye, t.2)).or(found.first().filter(|_| prey_now.is_none())).map(|t| t.1);
     }
     let prey_pos = prey.or(prey_now).and_then(|p| m.list.get(&p)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim).map(|t| t.pos);
     // 眠りを覚ます者（nap の mob_detect: 12・高さ 6。キツネと信頼している人は除く）

@@ -117,6 +117,28 @@ pub fn quiet(dim: i32, p: P) {
     }
 }
 
+/// 振動が羊毛にさえぎられるか（from は足もと。ほかのブロックは通り抜ける。minecraft.wiki/w/Vibration・BDS 1.26.70.3 12/23 Karo1223mW）
+pub(super) fn muffled(shared: &Shared, dim: i32, from: [f32; 3], to: [f32; 3]) -> bool {
+    let _dim = crate::game::dim::enter(dim);
+    let Some(w) = shared.world() else { return false };
+    let from = [from[0], from[1] + 0.5, from[2]];
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let n = ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / 0.25).ceil() as i32;
+    let mut last = None;
+    for i in 1..n {
+        let k = i as f32 / n as f32;
+        let p = [0, 1, 2].map(|a| (from[a] + d[a] * k).floor() as i32);
+        if last == Some(p) {
+            continue;
+        }
+        last = Some(p);
+        if w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).is_some_and(|b| block_name(shared, b).ends_with("wool")) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 毎 tick（mod.rs の tick から。edits = watch::vib_take の変化）
 #[allow(clippy::too_many_arguments)]
 pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, edits: &[(i32, P, u32, u32)], difficulty: i32) {
@@ -267,7 +289,7 @@ pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions:
                 continue;
             }
             let d2: f32 = (0..3).map(|i| (mb.pos[i] - v.pos[i]).powi(2)).sum();
-            if d2 <= 16.0 * 16.0 {
+            if d2 <= 16.0 * 16.0 && !muffled(shared, v.dim, v.pos, mb.eye()) {
                 newmob::warden_hear(mb, v.pos, v.by, v.kind == VKind::Projectile);
             }
         }

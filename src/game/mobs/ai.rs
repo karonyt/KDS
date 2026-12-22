@@ -84,6 +84,15 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>, rng: &mut Rng) {
         }
         _ => {
             if by.is_some() {
+                if m.ai.target != by {
+                    // 殴られてすぐは殴り返さない: 飛ばされて着地してから間隔 1 つ分（BDS 1.26.70.3 12/23: ゾンビピグリンは殴られて 31 tick 後・
+                    // ホグリンは 44〜46 後。前は同じ tick に殴り返した）
+                    match d.id.as_str() {
+                        "minecraft:zombie_pigman" => m.ai.attack_cd = m.ai.attack_cd.max(31),
+                        "minecraft:hoglin" if m.ai.target.is_none() => m.ai.attack_cd = m.ai.attack_cd.max(44),
+                        _ => {}
+                    }
+                }
                 m.ai.target = by;
             }
             // ゾンビピグリン: 殴られて怒ると、まわりのゾンビピグリンも同じ人を狙う（minecraft:angry の broadcast_anger・
@@ -237,6 +246,12 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
         super::phantom::think(m, c, target);
         return;
     }
+    // ヴェックス: 漂って、2〜3 の間に来たら突く（vex.rs）
+    if d.id == "minecraft:vex" {
+        super::vex::think(m, c, target);
+        face(m);
+        return;
+    }
     match d.brain {
         Brain::Melee | Brain::Spider | Brain::Enderman => {
             let hostile_now = match d.brain {
@@ -261,7 +276,7 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                     // 狙ってすぐは殴らない（BDS 1.26.70.3: 出てすぐ届く所に人がいても、ゾンビ・ハスクは 0.3 秒で狙い 0.9〜1.05 秒で初めて殴る。
                     // ウィザースケルトンは 0.9〜1.15 秒。12/13 測った。12/13 までは狙った tick に殴っていた）
                     if d.brain == Brain::Melee {
-                        m.ai.attack_cd = m.ai.attack_cd.max(14);
+                        m.ai.attack_cd = m.ai.attack_cd.max(super::more::first_hit(m));
                     }
                 }
             }
@@ -1038,7 +1053,8 @@ pub(super) fn chase_and_hit_dmg(m: &mut Mob, c: &mut Ctx, p: &PlayerView, dmg: f
     let vy = p.feet[1] - m.pos[1];
     if (p.feet[0] - m.pos[0]).abs() <= reach && (p.feet[2] - m.pos[2]).abs() <= reach && vy > -1.5 && vy < d.height.max(1.5) {
         if m.ai.attack_cd == 0 && dmg > 0.0 {
-            m.ai.attack_cd = d.melee_cd;
+            m.ai.attack_cd = super::more::melee_cd(m);
+            m.ai.x.leapt = false;
             c.actions.push(Action::Melee { mob: m.rid, target: p.id, dmg });
             // melee_box_attack の on_attack（独自モブ。攻撃の絵を出す property を数え上げるものなど）
             if let Some(e) = &d.on_attack {
@@ -1122,7 +1138,8 @@ pub(super) fn random_spot(m: &Mob, c: &mut Ctx, r: i32, ry: i32) -> Option<[f32;
         // 飛ぶもの: 空いている所ならどこでも（高さは ±3）
         for _ in 0..4 {
             let p = [m.pos[0].floor() as i32 + c.rng.range(-r, r), m.pos[1].floor() as i32 + c.rng.range(-3, 3), m.pos[2].floor() as i32 + c.rng.range(-r, r)];
-            if c.t.boxes(c.sh, p).is_empty() {
+            // ハチは水の中を行き先にしない（息が 0 で、すぐ溺れる。newmob.rs の bee）
+            if c.t.boxes(c.sh, p).is_empty() && !(d.special == super::newmob::Special::Bee && c.t.is_water(c.sh, p)) {
                 return Some([p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5]);
             }
         }

@@ -41,6 +41,7 @@ pub fn revenge(m: &mut Mob, by: u64, out: &mut Outbox) {
         return;
     }
     if m.ai.x.prey != Some(by) {
+        m.ai.attack_cd = m.ai.attack_cd.max(31); // 飛ばされて着地してから 20（BDS 1.26.70.3 12/23: 牛に傷つけられて 32 tick 後）
         send_to(out, &m.viewers, &mob_sound(if m.is_baby() { "mob.warning.baby" } else { "mob.warning" }, m.eye(), &m.def().id));
     }
     m.ai.x.prey = Some(by);
@@ -153,7 +154,8 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, diff
             continue;
         }
         x.ai.attack_cd = d.melee_cd;
-        let dmg = d.attack; // モブどうしは難易度で変えない
+        // モブどうしは難易度で変えない。手の武器の分は足す（BDS 1.26.70.3 12/23: 金の剣のゾンビピグリンは牛に 9。前は 5）
+        let dmg = d.attack + x.equipment.as_ref().and_then(|e| shared.tables.info(e.id)).map_or(0.0, |i| i.attack.max(0) as f32);
         // 腕を振る（BDS は ActorEvent 4）・attack の音（BDS は殴るたびに LevelSoundEvent attack。12/8 gt-join griefduel）
         send_to(out, &x.viewers, &pk::actor_event(h, 4, 0));
         send_to(out, &x.viewers, &mob_sound("attack", x.eye(), &d.id));

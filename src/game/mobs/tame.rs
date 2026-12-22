@@ -337,6 +337,11 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>) -> bool {
     if m.tamed && OWNER_OF.lock().map(|o| o.get(&p).copied()).ok().flatten().is_some_and(|k| Some(k) == m.owner) {
         return true;
     }
+    if m.ai.target != Some(p) {
+        // 飛ばされて着地してから 20（ふつうはそこで飛びかかり、さらに 11＋20。BDS 1.26.70.3 12/23: 殴られて 42 tick 後に初めて噛む）
+        m.ai.attack_cd = m.ai.attack_cd.max(31);
+        m.ai.x.leapt = false;
+    }
     m.ai.target = Some(p);
     m.ai.x.prey = None;
     // broadcast_anger_when_dying: false（倒れる一撃では仲間に知らせない）
@@ -490,7 +495,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
     }
     for (src, pos, dim, p) in anger {
         for w in m.list.values_mut() {
-            if w.rid != src && w.def().special == Special::Wolf && !w.tamed && w.dead.is_none() && w.dim == dim && ai::dist2(w.pos, pos) <= 20.0 * 20.0 && !w.is_baby() {
+            // もう相手のいるオオカミは乗り換えない（BDS 1.26.70.3 12/23: 別々の人・牛に殴られた 3 頭は、それぞれ自分の相手を噛み続けた。
+            // 前は互いの相手が入れ替わり、1 回噛んだだけでやめた）
+            if w.rid != src && w.ai.target.is_none() && w.def().special == Special::Wolf && !w.tamed && w.dead.is_none() && w.dim == dim && ai::dist2(w.pos, pos) <= 20.0 * 20.0 && !w.is_baby() {
                 w.ai.target = Some(p);
                 w.ai.angry_until = w.age + 500;
             }
@@ -581,7 +588,7 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
         _ => {}
     }
     if sp == Special::Wolf && (now + rid) % 20 == 0 {
-        llama_fear(m, rid, rng);
+        llama_fear(m, shared, rid, rng);
     }
     if sp == Special::Cat {
         cat_bed(m, rid, shared, sessions, rng);
@@ -645,13 +652,15 @@ fn hunt(m: &mut Mobs, rid: u64) {
 }
 
 /// 野生のオオカミは 24 以内のラマを怖がる（強さ × 0.14。強さはわからないので 3 として 42%）
-fn llama_fear(m: &mut Mobs, rid: u64, rng: &mut Rng) {
+fn llama_fear(m: &mut Mobs, shared: &Shared, rid: u64, rng: &mut Rng) {
     let mb = &m.list[&rid];
     if mb.tamed || mb.ai.x.flee_until > mb.age || mb.age < mb.ai.x.t2 {
         return;
     }
-    let (pos, dim) = (mb.pos, mb.dim);
-    let llama = m.list.values().find(|t| t.dim == dim && t.dead.is_none() && ai::is_llama(&t.def().id) && ai::dist2(t.pos, pos) < 24.0 * 24.0).map(|t| t.pos);
+    let (pos, dim, eye) = (mb.pos, mb.dim, mb.eye());
+    let llama = m.list.values().find(|t| t.dim == dim && t.dead.is_none() && ai::is_llama(&t.def().id) && ai::dist2(t.pos, pos) < 24.0 * 24.0).map(|t| (t.pos, t.eye()));
+    // 見えているラマだけ（BDS 1.26.70.3 12/23: 壁の向こうにラマがいても、殴ってきた牛を噛み続けた）
+    let llama = llama.filter(|l| super::more::clear_line(m.terrain_in(dim), shared, eye, l.1)).map(|l| l.0);
     let mb = m.list.get_mut(&rid).unwrap();
     if let Some(lp) = llama {
         mb.ai.x.t2 = mb.age + 200;
@@ -924,6 +933,7 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
             m.ai.path.clear();
             if m.ai.attack_cd == 0 {
                 m.ai.attack_cd = 20;
+                m.ai.x.leapt = false;
                 c.actions.push(Action::New { mob: m.rid, act: Act::MobHit(prey, d.attack) });
             }
         } else {
@@ -1004,6 +1014,18 @@ fn leap(m: &mut Mob, c: &mut Ctx, to: [f32; 3]) {
     }
     let (dx, dz) = (to[0] - m.pos[0], to[2] - m.pos[2]);
     let h = (dx * dx + dz * dz).sqrt();
+    // オオカミは 2〜4 離れるとすぐ飛びかかり、着地してから 20 tick で噛む（BDS 1.26.70.3 12/23: 噛む間隔は 20 か 31 = 飛ぶ 11＋20）。
+    // 噛むまでに 1 回だけ（待ち終わっても届かなければもう 1 回）
+    if m.def().special == Special::Wolf {
+        if !(2.0..=4.0).contains(&h) || m.ai.x.leapt && m.ai.attack_cd > 0 {
+            return;
+        }
+        m.ai.x.leapt = true;
+        m.ai.attack_cd = 31;
+        m.vel = [dx / h * 0.4 + m.vel[0] * 0.2, 0.4, dz / h * 0.4 + m.vel[2] * 0.2];
+        m.on_ground = false;
+        return;
+    }
     if (2.0..=4.0).contains(&h) && c.rng.next() % 5 == 0 {
         m.vel = [dx / h * 0.4 + m.vel[0] * 0.2, 0.4, dz / h * 0.4 + m.vel[2] * 0.2];
         m.on_ground = false;

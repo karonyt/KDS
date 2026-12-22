@@ -192,25 +192,64 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
             }
         }
     }
-    // ウォーデン: 近くのモブを嗅ぎつけて怒る（人のときと同じ 35 ずつ。動かない相手も BDS は襲った）。80 を超えたら、そのモブへ吠えて（newmob.rs の warden）殴りに行く。
-    // BDS 1.26.70.3: 出してから牛 172・村人 174・ゾンビ 262 tick で初撃、そのあと 20 tick ごとに 30
-    let wardens: Vec<(u64, [f32; 3], i32)> = m
-        .list
-        .values()
-        .filter(|x| (now + x.rid) % 40 == 7 && x.def().id == "minecraft:warden" && x.dead.is_none() && x.ai.target.is_none() && x.ai.x.st == 0)
-        .map(|x| (x.rid, x.pos, x.dim))
-        .collect();
-    for (w, pos, dim) in wardens {
-        let near = m
-            .list
-            .values()
-            .filter(|t| t.rid != w && t.dim == dim && t.dead.is_none() && t.def().id != "minecraft:warden" && t.stand.is_none() && t.hang.is_none() && t.def().vehicle.is_none())
-            .map(|t| (d2(t.pos, pos), t.rid))
-            .filter(|t| t.0 <= 256.0)
-            .min_by(|a, b| a.0.total_cmp(&b.0));
+    // ウォーデン（newmob.rs の warden）: 嗅ぐ相手になるいちばん近いモブ・触れた相手・足音。
+    // - 触れ始めたら怒り 80（minecraft.wiki/w/Warden の表: 統合版の contact は 80、Java は 35。1 多くするのは、同じ tick に 1 秒ごとの減りが来ても
+    //   80 を割らないため）。毎 tick 見る（4 tick に 1 回だと、押されてすぐ離れる牛・村人に触れたのを見落とし、着いたのに襲わなかった）
+    // - 足音: 16 以内のモブが 1.5 歩くごと（人の足音 sculk.rs と同じ）。壁は通り抜け、羊毛だけがさえぎる（BDS 1.26.70.3 12/23 Karo1223mW: 石の壁 1 枚の
+    //   向こう 4 マスで動く牛へ 368・411 tick でソニックブーム・歩く人へ 371。羊毛の壁では 640 tick 何もしない。じっとしていれば石の壁でも襲わない）
+    let wardens: Vec<u64> = m.list.values().filter(|x| x.def().id == "minecraft:warden" && x.dead.is_none() && x.ai.target.is_none() && matches!(x.ai.x.st, 0 | 5)).map(|x| x.rid).collect();
+    for w in wardens {
+        let x = &m.list[&w];
+        let (pos, eye, dim, hw, h) = (x.pos, x.eye(), x.dim, x.def().width / 2.0, x.def().height);
+        let touches = |p: [f32; 3], thw: f32, th: f32| (p[0] - pos[0]).abs() < hw + thw && (p[2] - pos[2]).abs() < hw + thw && p[1] < pos[1] + h && p[1] + th > pos[1];
+        let mut touch: Vec<ConnId> = players.iter().filter(|p| p.targetable && p.dim == dim && touches(p.feet, 0.3, 1.8)).map(|p| p.id).collect();
+        let (mut near, mut step): (Option<(f32, u64, [f32; 3])>, Option<(f32, u64, [f32; 3])>) = (None, None);
+        let mut walked: Vec<(u64, [f32; 3], f32)> = Vec::new();
+        for t in m.list.values() {
+            if t.rid == w || t.dim != dim || t.dead.is_some() || t.def().id == "minecraft:warden" || t.stand.is_some() || t.hang.is_some() || t.def().vehicle.is_some() {
+                continue;
+            }
+            let d = d2(t.pos, pos);
+            if d > 24.0 * 24.0 {
+                continue;
+            }
+            if near.is_none_or(|n| d < n.0) {
+                near = Some((d, t.rid, t.pos));
+            }
+            if d <= 256.0 && !t.def().flies {
+                let mut e = x.ai.x.walked.iter().find(|e| e.0 == t.rid).copied().unwrap_or((t.rid, t.pos, 0.75));
+                let go = ((t.pos[0] - e.1[0]).powi(2) + (t.pos[2] - e.1[2]).powi(2)).sqrt();
+                e = (t.rid, t.pos, if go > 4.0 { 0.0 } else { e.2 + go });
+                if e.2 >= 1.5 {
+                    e.2 = 0.0;
+                    if step.is_none_or(|n| d < n.0) {
+                        step = Some((d, t.rid, t.pos));
+                    }
+                }
+                walked.push(e);
+            }
+            let (tw, th) = t.size();
+            // モブは触れると押されて離れる（push.rs）ので、0.2 広く見る
+            if d < 25.0 && touches(t.pos, tw / 2.0 + 0.2, th) {
+                touch.push(id_of(t.rid));
+            }
+        }
+        let step = step.filter(|s| !super::sculk::muffled(shared, dim, s.2, eye));
+        // いなくなったモブへの怒りは忘れる
+        let gone: Vec<ConnId> = x.ai.x.anger.iter().map(|a| a.0).filter(|a| mob_of(*a).is_some_and(|r| m.list.get(&r).is_none_or(|t| t.dead.is_some()))).collect();
         let Some(x) = m.list.get_mut(&w) else { continue };
-        if let Some((_, r)) = near {
-            super::newmob::add_anger(x, id_of(r), 35);
+        x.ai.x.anger.retain(|a| !gone.contains(&a.0));
+        x.ai.x.nose = near.map(|n| n.2);
+        x.ai.x.nose_id = near.map_or(0, |n| n.1);
+        x.ai.x.walked = walked;
+        for t in &touch {
+            if !x.ai.x.touch.contains(t) {
+                super::newmob::add_anger(x, *t, 81);
+            }
+        }
+        x.ai.x.touch = touch;
+        if let Some((_, r, at)) = step {
+            super::newmob::warden_hear(x, at, Some(id_of(r)), false);
         }
         let top = x.ai.x.anger.iter().max_by_key(|a| a.1).filter(|a| a.1 >= 80).and_then(|a| mob_of(a.0));
         if let Some(r) = top {

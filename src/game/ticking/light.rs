@@ -196,6 +196,20 @@ pub fn now(tk: &mut Tk, p: [i32; 3]) -> u8 {
     l.max(crate::game::mobs::spawn::sky_now(spread(tk, p) as i32, lv) as u8)
 }
 
+/// 薄氷のマスの明るさ。now と同じ数え方で、9 より明るいときも横から回り込む空の光まで見る（11 まで要る）。
+/// 横からの光は薄氷に入るとき 4 減っているので、block と同じ「1 マスで 1 減る」数え方にそろえる
+pub fn on_frosted(tk: &mut Tk, p: [i32; 3]) -> u8 {
+    let l = now(tk, p);
+    if l >= 11 || !crate::game::dim::has_sky(tk.w.dim) {
+        return l;
+    }
+    let lv = crate::game::mobs::spawn::sky_level(tk.sh.time.load(std::sync::atomic::Ordering::Relaxed), tk.sh.ws.weather.lock().unwrap().rain);
+    if crate::game::mobs::spawn::sky_now(14, lv) <= l as i32 {
+        return l;
+    }
+    l.max(crate::game::mobs::spawn::sky_now((spread(tk, p) as i32 + 3).min(14), lv) as u8)
+}
+
 /// 横にも広がる空の光（0〜15。時刻・天気は引かない）。真上が開いていれば 15、ふさがっていれば 14 マス先までたどる。
 /// 日照センサーの分（12/22 BDS 1.26.70.3: 上に石を 1 つ置いたセンサーの昼は 14。屋内では 0。前の KDS は屋内でも 15 だった）
 pub fn sky_spread(shared: &crate::game::session::Shared, w: &crate::world::source::KwfWorld, p: [i32; 3]) -> u8 {

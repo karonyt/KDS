@@ -203,7 +203,15 @@ fn ice_melts(tk: &mut Tk, p: [i32; 3]) -> bool {
     for f in FACES {
         let q = add(p, f);
         let r = tk.get(q);
-        if r == UNLOADED || (r != tk.air() && tk.info(r).diffuse >= 15) {
+        if r == UNLOADED {
+            continue;
+        }
+        if r != tk.air() && tk.info(r).diffuse >= 15 {
+            // 光を通さないブロックでも、自分が光る物（グロウストーンなど）に付いた氷はとける（BDS 1.26.70.3 12/23・bp/KaroB2ic: 石に
+            // 囲まれて上がグロウストーンだけの氷もとけた。前はそのマスを暗いと見て残っていた）
+            if tk.info(r).light > 11 {
+                return true;
+            }
             continue;
         }
         if light::block(tk, q) > 11 {
@@ -550,11 +558,13 @@ fn coral_wet(tk: &mut Tk, p: [i32; 3]) -> bool {
     wet(tk, p) || super::FACES.iter().any(|f| wet(tk, add(p, *f)))
 }
 
-/// サンゴブロック: 水が無ければ死ぬ予約をする
+/// サンゴブロック: 水が無ければ死ぬ予約をする。BDS 1.26.70.3（12/23・bp/KaroB2fs・1 tick ごとに見た）: 隣の水を石に替えて 40 tick
+/// （40 個のうち 37 個）・乾いた所に置いて 45 tick（40 個とも）で、ばらつかない。前は 40〜60 tick でばらばらに死んでいた
+/// randomtickspeed 0 の台では死なせない（KDS はわざと。BDS はこのルールを見ない。ダンジョン・レッドゲートは 0 で、
+/// 珊瑚洞の飾りの青いサンゴが 2 秒で灰色になっていた 12/23）
 pub fn coral_dry(tk: &mut Tk, p: [i32; 3], rid: u32) {
-    if !coral_wet(tk, p) {
-        let d = 40 + tk.rand(21) as u64;
-        tk.schedule(p, rid, d);
+    if crate::game::world_state::rule_int(&tk.sh.body.gamerules, "randomtickspeed", 1) > 0 && !coral_wet(tk, p) {
+        tk.schedule(p, rid, 40);
     }
 }
 

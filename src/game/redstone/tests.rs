@@ -563,6 +563,28 @@ fn save_and_load_pending() {
     assert!(matches!(h.kind([11, Y, 0]), K::Repeater { on: true, .. }));
 }
 
+/// 信号で開いたまま保存したトラップドアは、読み直したあと信号が切れたら閉じる。手で開けた物は開いたまま（BDS 1.26.70.3 12/23）
+#[test]
+fn trapdoor_closes_after_reload() {
+    let mut h = H::new();
+    let td = || b("trapdoor", &[]);
+    h.build(&[([11, Y, 0], td()), ([20, Y, 0], b("trapdoor", &[("open_bit", V::B(true))]))]);
+    h.put([10, Y, 0], rsb());
+    h.run(4);
+    assert!(matches!(h.kind([11, Y, 0]), K::Trapdoor { open: true }));
+    let s = h.e.save_text(&data().t, &mut h.w);
+    assert!(s.contains("pow 11 -60 0"));
+    assert!(!s.contains("pow 20"));
+    let mut e2 = Engine::new();
+    e2.load_text(&s, h.now);
+    h.e = e2;
+    let air = data().t.air;
+    h.put([10, Y, 0], air);
+    h.run(4);
+    assert!(matches!(h.kind([11, Y, 0]), K::Trapdoor { open: false }));
+    assert!(matches!(h.kind([20, Y, 0]), K::Trapdoor { open: true }));
+}
+
 #[test]
 fn work_limit_spreads() {
     // 上限を超えると次の tick に回す（固まらない）

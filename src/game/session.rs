@@ -3021,6 +3021,7 @@ impl Session {
             return;
         }
         self.position = pos;
+        self.ac.mv.tp_sent = true;
         self.fall_distance = 0.0;
         self.last_y = pos[1];
         // ブロックに乗っていたら降りる（BDS 1.26.70.3 もテレポートで降りた。配るのは block_seat::tick）

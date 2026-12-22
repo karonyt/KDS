@@ -27,12 +27,14 @@ pub fn hurt_by_mob(m: &mut Mob, by: u64) {
         return;
     }
     m.ai.x.prey = Some(by);
+    // 傷つくたびに溜め（2 秒）からやり直す（BDS 1.26.70.3 12/23: オオカミに 20 tick ごとに噛まれている間は 1 回も吐かなかった）
+    m.ai.attack_cd = m.ai.attack_cd.max(40);
     m.ai.x.until = m.age + ANGRY_TICKS;
     m.ai.panic_until = 0;
 }
 
 /// 毎 tick（mobs::tick から）。唾を吐く Shoot を返す
-pub fn tick(m: &mut Mobs) -> Vec<Action> {
+pub fn tick(m: &mut Mobs, rng: &mut Rng) -> Vec<Action> {
     let mut acts = vec![];
     let scan = m.tick % 10 == 7;
     let llamas: Vec<u64> = m.list.values().filter(|x| x.dead.is_none() && ai::is_llama(&x.def().id) && (scan || x.ai.x.prey.is_some())).map(|x| x.rid).collect();
@@ -51,10 +53,13 @@ pub fn tick(m: &mut Mobs) -> Vec<Action> {
                 prey = None;
             }
         }
-        if prey.is_none() && scan {
+        // オオカミは見つけてもすぐには狙わない（llama.json の attack_interval 0〜16 秒・must_reach）。BDS 1.26.70.3 12/23: 同じ部屋の 20 組で、
+        // 1 本目は 71〜873 tick に 9 組・残りは 800〜1300 tick 吐かず = ならすと約 1500 tick に 1 回。前は出て 5 tick で必ず吐いた
+        if prey.is_none() && scan && rng.range(0, 149) == 0 {
             prey = m.list.values().filter(|t| t.dim == dim && t.dead.is_none() && is_wolf(t) && ai::dist2(t.pos, pos) <= WOLF_R * WOLF_R).min_by(|a, b| ai::dist2(a.pos, pos).total_cmp(&ai::dist2(b.pos, pos))).map(|t| (t.rid, t.pos, t.def().height, true));
             if let (Some(p), Some(x)) = (prey, m.list.get_mut(&r)) {
                 x.ai.x.until = 0;
+                x.ai.attack_cd = x.ai.attack_cd.max(40); // 溜め（charge_shoot_trigger 2 秒）
                 if dbg() {
                     eprintln!("ラマ {r}: オオカミ {} を狙う", p.0);
                 }

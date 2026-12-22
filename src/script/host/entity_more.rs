@@ -133,6 +133,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
     o.set(
         "eprop",
         Function::new(ctx.clone(), move |c: Ctx<'js>, rid: f64, name: String| -> Result<Value<'js>> {
+            let mut arma = None;
             let r = with_w(|w| {
                 let Some(m) = w.ents.mobs.list.get(&(rid as u64)) else {
                     // プレイヤー: 定義にある名前なら今の値（書いた値は tick の終わりに入る）か既定
@@ -144,11 +145,21 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                     let v = player_props().get(&(rid as u64)).and_then(|v| v.get(i).copied()).unwrap_or(e.default_props()[i]);
                     return Some((e.props[i].kind.clone(), v));
                 };
+                // アルマジロの丸まり（BDS 1.26.70.3 は getProperty で読める。前は undefined）
+                if name == "minecraft:armadillo_state" {
+                    if let Some(s) = crate::game::mobs::newmob::armadillo_state(m) {
+                        arma = Some(s);
+                        return None;
+                    }
+                }
                 let e = crate::game::mobs::custom::entity(m.def().custom?)?;
                 let i = e.prop_index(&name)? as usize;
                 Some((e.props[i].kind.clone(), *m.props.get(i)?))
             })
             .flatten();
+            if let Some(s) = arma {
+                return s.into_js(&c);
+            }
             match r {
                 Some((k, v)) => pval_js(&c, &k, v),
                 None => Ok(undef(&c)),

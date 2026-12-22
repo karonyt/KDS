@@ -35,6 +35,14 @@ pub struct MoveState {
     server_seen: Option<[f32; 3]>,
     /// サーバーが動かした先と、その tick・最後に送り直した tick（受け取るまで待つ）
     await_tp: Option<([f32; 3], u64, u64)>,
+    /// Session::teleport（MovePlayer を送る移動）で動いた。次の入力で await_tp の決まりを arrive のほうにする
+    pub tp_sent: bool,
+    /// 待っているのは MovePlayer を送った移動か（ピストンの押し・place_quiet は前のまま 3 ブロック以内で受け取る）
+    tp_strict: bool,
+    /// 待っている間にクライアントが送ってきた、ひとつ前の位置（まだ移る前の所。arrived）
+    stale: Option<[f32; 3]>,
+    /// 待っている間に送った移動の数・クライアントが「移動を当てた」と返した数（HandledTeleport）
+    tp_n: (u32, u32),
     /// 最後に受け入れた位置（目の高さ）・クライアントの tick
     last: [f32; 3],
     last_ctick: u64,
@@ -237,6 +245,22 @@ impl Env {
         }
         false
     }
+}
+
+/// テレポートを受け取るのを待つ長さ（tick）。過ぎたら、前の決まり（行き先から 3 ブロック以内）でも受け取る
+const ARRIVE_TICKS: u64 = 20;
+
+/// テレポートの行き先 target へ、クライアントが本当に着いたか。stale = ひとつ前に送ってきた位置（まだ移る前の所）。
+/// MovePlayer が届くまでクライアントは元の所のまま入力を送り続ける。前は行き先から 3 ブロック以内なら着いたと見ていたので、
+/// 3 ブロックより近い移動では元の所をそのまま受け入れ、スクリプトの player.location が元の所に戻っていた。
+/// 「線を越えたら 1 ブロック戻す」パックは戻るまで毎 tick 送り直し、その数だけ人が引き戻された。
+/// BDS 1.26.70.3（12/23 パック KaroB2tp・遅れ 0.3 秒のクライアント）: 送った tick から location は行き先のままで、元の所へは一度も戻らない
+///
+/// handled = 送った移動を全部当てたと返してきた（PlayerAuthInput の HandledTeleport を数えた）。返してこないクライアントは動きで見る
+fn arrived(target: [f32; 3], client: [f32; 3], stale: Option<[f32; 3]>, handled: bool) -> bool {
+    let d = super::dist3(client, target);
+    // 着いた入力は、元の所から行き先のそばへ 1 tick で跳ぶ（ひとつ前の位置より行き先に近い）
+    d <= 0.05 || d <= 2.5 && (handled || stale.is_some_and(|p| d + 0.01 < super::dist3(client, p)))
 }
 
 fn hdist(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -502,10 +526,13 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
         Some(seen) => super::dist3(seen, s.position) > 0.01,
         None => !s.ac.mv.started,
     };
-    let exempt = s.game_mode == 1 || s.game_mode == 6 || s.dead || s.body.riding.is_some() || s.block_seat.is_some() || s.body.sleeping.is_some() || s.dim_changing.is_some();
+    // クリエイティブ・スペクテイターも、送った移動を受け取るまでは元の所を受け入れない（動きの検査はしない）
+    let free = matches!(s.game_mode, 1 | 6) && !(s.ac.mv.started && (s.ac.mv.await_tp.is_some() || moved_by_server && s.ac.mv.tp_sent));
+    let exempt = free || s.dead || s.body.riding.is_some() || s.block_seat.is_some() || s.body.sleeping.is_some() || s.dim_changing.is_some();
     if exempt {
         let st = &mut s.ac.mv;
         st.await_tp = None;
+        st.tp_sent = false;
         st.reset_at(client, tick);
         st.last_ctick = ctick;
         return client;
@@ -520,6 +547,12 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
     }
     if moved_by_server {
         let st = &mut s.ac.mv;
+        if st.await_tp.is_none() {
+            st.tp_n = (0, 0);
+            st.stale = st.started.then_some(st.last);
+        }
+        st.tp_strict = std::mem::take(&mut st.tp_sent) && st.started;
+        st.tp_n.0 += 1;
         st.await_tp = Some((s.position, tick, tick));
     }
     if let Some((target, since, sent)) = s.ac.mv.await_tp {
@@ -533,7 +566,14 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
                 g.1 = tick;
             }
         }
-        if !behind && super::dist3(client, target) <= 2.5 + c.acceptance {
+        if flags & (1u128 << input::HANDLED_TELEPORT) != 0 {
+            s.ac.mv.tp_n.1 += 1;
+        }
+        let handled = s.ac.mv.tp_n.1 >= s.ac.mv.tp_n.0;
+        let near = super::dist3(client, target) <= 2.5 + c.acceptance
+            && (!s.ac.mv.tp_strict || tick.saturating_sub(since) >= ARRIVE_TICKS || arrived(target, client, s.ac.mv.stale, handled));
+        s.ac.mv.stale = Some(client);
+        if !behind && near {
             let st = &mut s.ac.mv;
             st.await_tp = None;
             st.reset_at(client, tick);
@@ -813,6 +853,10 @@ fn correct(s: &mut Session, mode: Mode, to: [f32; 3], kind: &'static str, detail
         s.teleport(to);
         let st = &mut s.ac.mv;
         st.await_tp = Some((to, tick, tick));
+        st.tp_strict = true;
+        st.tp_sent = false;
+        st.stale = None;
+        st.tp_n = (1, 0);
         st.reset_at(to, tick);
         st.vh = 0.0;
         st.server_seen = Some(to);
@@ -850,6 +894,28 @@ pub fn on_ground(s: &Session) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 近い移動: 元の所からの入力（歩いて動いていても）は着いたと見ない。着いた入力は、歩いて少しずれていても見る
+    #[test]
+    fn arrive_only_at_target() {
+        let t = [19.5, 65.62, 20.5];
+        let mut prev = [18.4, 65.62, 20.5];
+        for _ in 0..8 {
+            let c = [prev[0] - 0.2158, prev[1], prev[2]];
+            assert!(!arrived(t, c, Some(prev), false));
+            prev = c;
+        }
+        assert!(arrived(t, [19.28, 65.62, 20.5], Some(prev), false));
+        assert!(arrived(t, [19.5, 65.0, 21.0], Some(prev), false));
+        // 止まったまま 1 ブロック横・上
+        for o in [[20.5, 65.62, 20.5], [19.5, 64.62, 20.5]] {
+            assert!(!arrived(t, o, Some(o), false) && !arrived(t, o, None, false));
+        }
+        assert!(arrived(t, t, None, false));
+        // 0.3 ずつ運ぶ移動の途中（遅れの分だけ手前にいる）は見ない。印を全部返していれば、歩いてずれていても見る
+        assert!(!arrived(t, [19.2, 65.62, 20.5], Some([18.9, 65.62, 20.5]), false));
+        assert!(arrived(t, [19.28, 65.62, 20.5], Some([19.2, 65.62, 20.5]), true));
+    }
 
     const AIR: u32 = 100;
     const SCAFFOLD: u32 = 101;

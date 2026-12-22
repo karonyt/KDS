@@ -54,6 +54,7 @@ pub mod golem;
 pub mod llama;
 pub mod npc;
 pub mod phantom;
+pub mod vex;
 pub mod vdoor;
 pub mod bp_gear;
 pub mod build;
@@ -1110,6 +1111,8 @@ impl Mobs {
         let baby0 = match (&d.baby, event) {
             (Some(b), Some(ev)) if ev.ends_with("entity_spawned") && baby_rate(d) > 0.0 && self.rng.f32() < baby_rate(d) => baby_time(d, b),
             // /summon … minecraft:entity_born は子供（BDS 1.26.70.3 で 45 種を確かめた 12/22）
+            // /summon hoglin ~ ~ ~ 0 0 spawn_baby は子（BDS 1.26.70.3 12/23。前は大人が出た）
+            (Some(b), Some(ev)) if d.id == "minecraft:hoglin" && ev.trim_start_matches("minecraft:") == "spawn_baby" => baby_time(d, b),
             (Some(b), Some(ev)) if ev.ends_with(":entity_born") && d.custom.is_none() && d.id != "minecraft:sulfur_cube" => baby_time(d, b),
             _ => 0,
         };
@@ -4395,7 +4398,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     shulker::tick(&mut m, shared, out, &mut rng);
     zhunt::tick(&mut m, shared, out, &mut rng, difficulty);
     mobfight::tick(&mut m, shared, out, &mut rng, &players);
-    for a in llama::tick(&mut m) {
+    for a in llama::tick(&mut m, &mut rng) {
         do_action(&mut m, a, shared, ents, sessions, out, &mut rng, difficulty);
     }
     // 行動パックの独自モブの、世界とのやり取り（custom_ai.rs）

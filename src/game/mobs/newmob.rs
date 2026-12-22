@@ -1,13 +1,13 @@
 //! 新しいモブの決まった振る舞い（値は BDS の entities/*.json と loot_tables から。1 体ずつ軽く）。
-//! - ウォーデン: 出てくる（7 秒）・嗅ぐ（4.16 秒・5〜10 秒おき・24 以内）・振動と殴られたことで怒る（anger_level: 振動 35・投げ物 10・
+//! - ウォーデン: 出てくる（7 秒）・嗅ぐ（4.16 秒・5〜10 秒おき・24 以内。人もモブも）・振動と殴られたことで怒る（anger_level: 振動 35・投げ物 10・
 //!   殴られたら 100・80 で怒る・150 まで・1 秒に 1 下がる）・吠える（4.2 秒）・殴る 30・ソニックブーム（15 以内・壁を抜ける・10・
-//!   ノックバック 横 2.5 縦 0.5・3 秒のうち 1.7 秒で当たる・2 秒待つ）・怪しい所へ行く（0.7）・60 秒騒がれなければ 5.5 秒で潜って消える。
+//!   ノックバック 横 2.5 縦 0.5・3 秒のうち 1.7 秒で当たる・2 秒待つ。届かない相手にだけ）・怪しい所へ行く（0.7）・60 秒騒がれなければ 5.5 秒で潜って消える。
 //! - ブリーズ: 24 以内の見える人を狙い、まわり 4〜8 へ跳ぶ（0.5 秒ためる・0.5 秒おき）、16 以内なら風のチャージ（0.75 秒ためて撃つ・
 //!   0.5＋0.2 秒待つ）。落下と投げ物（風のチャージ以外）のダメージを受けない。
 //! - カエル: 16 以内の小さいスライム・マグマキューブへ走って（2.0）食べる → loot_tables/entities/frog.json（種類ごとの光）。
 //!   繁殖で身ごもり、10 以内の水面にカエルの卵（frog_spawn）。卵は 3600〜12000 tick でオタマジャクシ 2〜6 匹。
 //!   オタマジャクシは 1200 秒で育ってカエル（種類はバイオーム: frog.json の minecraft:entity_spawned）。水の外に 300 tick いると傷む。
-//! - アルマジロ: 7×2 以内のアンデッド・走る/乗っている/殴った人で丸まる（動かない・傷は (x−1)×0.5）、4 秒脅威が無ければ戻る。
+//! - アルマジロ: 7×2 以内のアンデッド・走る/乗っている/殴った人で丸まる（動かない・傷は (x−1)×0.5）、4 秒あまり脅威が無ければ戻る。火などの相手のいない傷ではほどいて走る。
 //!   ブラシでこすると甲羅（ブラシの耐久 16）。
 //! - アレイ: 渡した物を手に持ち、32 以内の同じ物を拾い集めて、好きな人（渡した人）か 30 秒以内に鳴った音符ブロックへ届ける。
 //! - スニッファー: 400〜500 秒おきに嗅いで 20×3 以内の土・草・苔などへ行き、8〜10 秒掘る（6 秒で sniffer_seeds の物）。
@@ -157,7 +157,7 @@ pub fn fix_def(d: &mut MobDef) {
 }
 
 // 見た目の flags（gophertunnel の EntityDataFlag の番号）
-const F_CHARGING: u32 = 43;
+pub(super) const F_CHARGING: u32 = 43;
 const F_ROARING: u32 = 84;
 const F_EMERGING: u32 = 104;
 const F_SNIFFING: u32 = 105;
@@ -234,6 +234,15 @@ pub struct X {
     pub body_dirty: bool,
     /// つないでいるモブ（行商人のラマ → 行商人の rid。more.rs）
     pub tether: u64,
+    /// ウォーデン: 24 以内のいちばん近いモブ（嗅ぐ相手。mobfight.rs が入れる）と、いま体が触れている相手
+    pub nose: Option<[f32; 3]>,
+    pub nose_id: u64,
+    pub touch: Vec<ConnId>,
+    /// ウォーデン: 16 以内のモブの前の位置と、前の足音から歩いた長さ・次に振動を聞ける age
+    pub walked: Vec<(u64, [f32; 3], f32)>,
+    pub deaf: u64,
+    /// オオカミ: 前に噛んでから、もう飛びかかった（tame.rs の leap）
+    pub leapt: bool,
 }
 
 pub(super) fn set_flag(m: &mut Mob, bit: u32, on: bool) {
@@ -272,7 +281,7 @@ pub fn init(m: &mut Mob, shared: &Shared, event: Option<&str>, rng: &mut Rng) {
                 m.ai.x.until = 140;
                 set_flag(m, F_EMERGING, true);
             }
-            m.ai.x.cd2 = 100;
+            m.ai.x.cd2 = m.ai.x.until + 5; // 出て（湧き出て）すぐ嗅ぐ（BDS 1.26.70.3 12/23: 88 tick で嗅ぎ終わって歩き出す）
         }
         Special::Frog => m.variant = frog_variant(shared, m.pos),
         Special::Tadpole => {
@@ -305,6 +314,16 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>) -> bool {
         Special::Warden => {
             if let Some(p) = by {
                 add_anger(m, p, 100);
+                // 傷つけられたら吠えずにすぐ向かう（BDS 1.26.70.3 12/23: 6 離れた人・牛に殴られて 24〜25 tick 後に初撃。前は吠えてから 100 以上あと）
+                if m.ai.target.is_none() && matches!(m.ai.x.st, 0 | 5) {
+                    m.ai.target = Some(p);
+                    m.ai.x.st = 0;
+                    m.ai.x.spot = None;
+                    m.ai.goal = None;
+                    m.ai.path.clear();
+                    warden_ready(m);
+                    set_flag(m, F_SNIFFING, false);
+                }
             }
             m.ai.x.calm = m.age;
             true
@@ -338,6 +357,13 @@ pub fn damage(m: &mut Mob, dmg: f32, cause: &str) -> Option<f32> {
     match m.def().special {
         Special::Breeze if cause == "fall" || cause == "projectile" => None,
         // 落ちた傷は丸まっても減らない（BDS 1.26.70.3 12/22: 高さ 20 で 16・10 で 7。前は半分になっていた）
+        // 落ちた・サボテンなど触れた傷では走らない（BDS 1.26.70.3 12/23・12/22）
+        Special::Armadillo if !matches!(cause, "entity_attack" | "projectile" | "contact" | "fall" | "thorns" | "override" | "self_destruct") => {
+            let rolled = m.ai.x.st != 0;
+            m.ai.panic_until = m.age + 60;
+            armadillo_run(m);
+            Some(if rolled { ((dmg - 1.0) * 0.5).max(0.0) } else { dmg })
+        }
         Special::Armadillo if m.ai.x.st != 0 && cause != "fall" => Some(((dmg - 1.0) * 0.5).max(0.0)),
         // カエル: damage_sensor の fall は damage_modifier -5（跳んで降りても傷つかない）
         Special::Frog if cause == "fall" => Some(dmg - 5.0).filter(|x| *x > 0.0),
@@ -355,17 +381,35 @@ pub(super) fn add_anger(m: &mut Mob, p: ConnId, n: i32) {
     }
 }
 
+/// 狙い始めた: 1 秒は殴らない・10 秒はソニックブームを撃たない（BDS 1.26.70.3 12/23: 届かない相手への 1 本目は狙って 237 tick 後 = 203 待って溜め 34）
+fn warden_ready(m: &mut Mob) {
+    m.ai.attack_cd = 20;
+    m.ai.x.cd = m.age + 200;
+}
+
 /// 振動を聞いた（sculk.rs から。16 以内）
 pub fn warden_hear(m: &mut Mob, at: [f32; 3], by: Option<ConnId>, projectile: bool) {
-    if m.ai.x.st == 2 {
+    // 一度聞くと次まで 2 秒ある（minecraft.wiki/w/Warden の 2-second cooldown）
+    if m.ai.x.st == 2 || m.age < m.ai.x.deaf {
         return;
     }
+    m.ai.x.deaf = m.age + 40;
     m.ai.x.calm = m.age;
+    // 嗅いでいる途中（これから嗅ぐ所）で聞こえたら、そこで嗅ぎ終わる: いちばん近い相手へ怒り 35 とそこへ歩くのは同じ（BDS 1.26.70.3 12/23 Karo1223mH:
+    // 隣の部屋で戦っていると、出て 10〜40 tick で、音の方でなく自分の部屋のじっとしている人へ歩いた。静かなら嗅ぎ終わる 88 から。Karo1223mW: 壁の向こうの
+    // 歩く人・牛には出て 47 tick ほどで吠え始めた = 嗅いだ 35 + 振動 35 × 2）
+    if m.ai.x.st == 5 || m.ai.x.st == 0 && m.ai.target.is_none() && m.ai.x.cd2 <= m.age + 5 {
+        m.ai.x.st = 5;
+        m.ai.x.until = m.age;
+    }
     if let Some(p) = by {
         add_anger(m, p, if projectile { 10 } else { 35 });
     }
-    if m.ai.target.is_none() {
+    // 嗅ぎつけた相手へ向かっている 5 秒は、ほかの音で行き先を変えない（12/23: 隣の部屋の戦いの音が続くと、着けない音の方を向いたまま、
+    // 目の前の牛や人へ歩かなかった。BDS 1.26.70.3 は同じ並びでも歩いて襲った）
+    if m.ai.target.is_none() && m.ai.x.t2 <= m.age {
         m.ai.x.spot = Some(at);
+        m.ai.x.t1 = m.age + 300;
     }
 }
 
@@ -472,6 +516,7 @@ fn warden(m: &mut Mob, c: &mut Ctx) -> bool {
         m.ai.goal = None;
         if age >= m.ai.x.until {
             m.ai.x.st = 0;
+            warden_ready(m); // 吠え終わって 20 tick で殴る（BDS 1.26.70.3 12/23）
             set_flag(m, F_ROARING, false);
         }
         return true;
@@ -495,6 +540,8 @@ fn warden(m: &mut Mob, c: &mut Ctx) -> bool {
         if age == m.ai.x.cd2 {
             if let Some(p) = &target {
                 c.actions.push(Action::New { mob: m.rid, act: Act::SonicBoom(p.id) });
+                // 撃っている間も怒りが切れない（BDS 1.26.70.3 12/23: 届かない人・牛へ 102 tick ごとに 5 回以上続けた）
+                add_anger(m, p.id, 35);
             }
         }
         if age >= m.ai.x.until {
@@ -508,7 +555,9 @@ fn warden(m: &mut Mob, c: &mut Ctx) -> bool {
         let h = ((p.feet[0] - m.pos[0]).powi(2) + (p.feet[2] - m.pos[2]).powi(2)).sqrt();
         let v = (p.feet[1] - m.pos[1]).abs();
         let melee = h <= m.def().width / 2.0 + 1.3 && v < 3.0;
-        if !melee && m.ai.x.cd <= age && h <= 15.0 && v <= 20.0 && (h > 5.0 || m.ai.path.is_empty()) && c.rng.next() % 10 == 0 {
+        // 届かない相手にだけ撃つ（BDS 1.26.70.3 12/23: 高い台・ガラスの向こうの人と牛に 102 tick ごと。届く相手には 1 回も撃たず 20 tick ごとに殴る。
+        // 前は戦いの途中でも撃ち、殴るのが途切れた）
+        if !melee && m.ai.x.cd <= age && h <= 15.0 && v <= 20.0 {
             m.ai.x.st = 4;
             m.ai.x.cd2 = age + 34;
             m.ai.x.until = age + 60;
@@ -516,10 +565,18 @@ fn warden(m: &mut Mob, c: &mut Ctx) -> bool {
             c.actions.push(Action::Sound { mob: m.rid, name: "sonic_charge" });
             return true;
         }
+        let before = m.ai.attack_cd;
         ai::chase_and_hit(m, c, &p);
+        if before == 0 && m.ai.attack_cd > 0 {
+            // 殴っている間は怒りが切れない（BDS は 600 tick 以上 20 tick ごとに続けた。前は怒りが 80 を切ると途中でやめた）
+            add_anger(m, p.id, 35);
+            m.ai.x.cd = m.ai.x.cd.max(age + 40);
+        }
         return true;
     }
-    // 嗅ぐ（5〜10 秒おき、4.16 秒）。終わりに 24 以内のいちばん近い人: 6×20 以内なら怒り 35、遠ければそこへ見に行く
+    // 嗅ぐ（5〜10 秒おき、4.16 秒）。終わりに 24 以内のいちばん近い人（いなければモブ）: 6×20 以内なら怒り 35。どちらでもそこへ歩く。
+    // 触れると怒り 80（mobfight.rs）で吠える（BDS 1.26.70.3 12/23: 3 離れた人へ初撃 238・5 で 259・9 で 416・
+    // 牛 3 で 230。どれも出て 90 tick で歩き出す。前は 6 以内だと歩かず、5・9 離れた人を 700 tick 襲わなかった）
     if m.ai.x.st == 5 {
         m.ai.goal = None;
         if age >= m.ai.x.until {
@@ -527,18 +584,20 @@ fn warden(m: &mut Mob, c: &mut Ctx) -> bool {
             set_flag(m, F_SNIFFING, false);
             m.ai.x.cd2 = age + c.rng.range(100, 200) as u64;
             let near = c.players.iter().filter(|p| p.targetable).map(|p| (p, ai::dist2(p.feet, m.pos))).filter(|x| x.1 < 24.0 * 24.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0.clone());
-            if let Some(p) = near {
-                let h = ((p.feet[0] - m.pos[0]).powi(2) + (p.feet[2] - m.pos[2]).powi(2)).sqrt();
-                if h <= 6.0 && (p.feet[1] - m.pos[1]).abs() <= 20.0 {
-                    add_anger(m, p.id, 35);
-                } else {
-                    m.ai.x.spot = Some(p.feet);
+            let near = near.map(|p| (p.id, p.feet)).or(m.ai.x.nose.map(|f| (super::mobfight::id_of(m.ai.x.nose_id), f)));
+            if let Some((id, f)) = near {
+                let h = ((f[0] - m.pos[0]).powi(2) + (f[2] - m.pos[2]).powi(2)).sqrt();
+                if h <= 6.0 && (f[1] - m.pos[1]).abs() <= 20.0 {
+                    add_anger(m, id, 35);
                 }
+                m.ai.x.spot = Some(f);
+                m.ai.x.t1 = age + 300;
+                m.ai.x.t2 = age + 100;
             }
         }
         return true;
     }
-    if m.ai.x.cd2 <= age && c.players.iter().any(|p| p.targetable && ai::dist2(p.feet, m.pos) < 24.0 * 24.0) {
+    if m.ai.x.cd2 <= age && (m.ai.x.nose.is_some() || c.players.iter().any(|p| p.targetable && ai::dist2(p.feet, m.pos) < 24.0 * 24.0)) {
         m.ai.x.st = 5;
         m.ai.x.until = age + 83;
         set_flag(m, F_SNIFFING, true);
@@ -547,7 +606,8 @@ fn warden(m: &mut Mob, c: &mut Ctx) -> bool {
     }
     // 怪しい所へ
     if let Some(s) = m.ai.x.spot {
-        if ai::dist2(s, m.pos) < 2.0 * 2.0 {
+        // 相手に触れるまで寄る（着けない所は 15 秒でやめる）
+        if ai::dist2(s, m.pos) < 0.6 * 0.6 || age >= m.ai.x.t1 {
             m.ai.x.spot = None;
         } else {
             ai::go_to(m, c, s, 0.7);
@@ -648,10 +708,19 @@ fn breeze(m: &mut Mob, c: &mut Ctx) -> bool {
 fn bee(m: &mut Mob, c: &mut Ctx) -> bool {
     let age = m.age;
     // 刺したあと: 逃げ回って死ぬ
-    if m.ai.x.st == 9 {
-        if age >= m.ai.x.until {
-            c.actions.push(Action::New { mob: m.rid, act: Act::Hurt(100.0) });
-        }
+    let stung = m.ai.x.st == 9;
+    if stung && age >= m.ai.x.until {
+        c.actions.push(Action::New { mob: m.rid, act: Act::Hurt(100.0) });
+    }
+    // 水に入ったら、行き先を捨てて体が水から出るまで上がる。息が 0 なので、浮いて目が沈んだままだと溺れる
+    // （BDS 1.26.70.3・12/23 bp/KaroRgE: 深さ 4 の水に 48 匹で死んだのは 0。KDS は 24 匹中 11 匹が水面下で止まって溺れていた）
+    if super::physics::in_water(c.t, c.sh, m.pos, m.size().1) {
+        m.ai.goal = None;
+        m.ai.path.clear();
+        m.vel[1] = m.vel[1].max(0.15);
+        return true;
+    }
+    if stung {
         return false;
     }
     if let Some(p) = m.ai.target.and_then(|id| c.players.iter().find(|p| p.id == id && p.targetable)).cloned() {
@@ -1163,19 +1232,30 @@ fn mobs_tick(m: &mut Mobs, w: &mut World, shared: &Shared, ents: &mut Entities, 
                 }
             }
             Special::Armadillo if (now + rid) % 4 == 0 => {
-                let (pos, last) = (mb.pos, mb.last_player_hit.filter(|h| mb.age < h.1 + 100).map(|h| h.0));
+                let (pos, last) = (mb.pos, mb.last_player_hit.filter(|h| mb.age < h.1 + 400).map(|h| h.0)); // 殴った人は 20 秒脅威のまま（BDS 1.26.70.3 12/23: 殴られて 406 tick でゆるめ始める。前は 5 秒）
                 let near = |a: [f32; 3]| ((a[0] - pos[0]).powi(2) + (a[2] - pos[2]).powi(2)) <= 49.0 && (a[1] - pos[1]).abs() <= 2.0;
                 let threat = sessions.values().any(|s| {
                     s.state == State::InGame && s.dim == dim && !s.dead && s.game_mode != 6 && near([s.position[0], s.position[1] - 1.62, s.position[2]]) && (s.body.sprinting || s.body.riding.is_some() || last.is_some_and(|l| sessions.get(&l).is_some_and(|x| std::ptr::eq(x, s))))
                 }) || m.list.values().any(|o| o.dim == dim && o.dead.is_none() && o.def().undead && near(o.pos));
                 let mb = m.list.get_mut(&rid).unwrap();
-                if threat {
+                if mb.fire_ticks > 0 || mb.ai.panic_until > mb.age {
+                    armadillo_run(mb);
+                } else if threat {
                     mb.ai.x.calm = mb.age;
+                    armadillo_peek(mb, rng);
                     if mb.ai.x.st == 0 {
                         roll(mb, true);
                         send_to(out, &mb.viewers, &mob_sound("mob.armadillo.roll", pos, "minecraft:armadillo"));
                     }
-                } else if mb.ai.x.st != 0 && mb.age >= mb.ai.x.calm + 80 {
+                } else if mb.ai.x.st != 0 && mb.age < mb.ai.x.calm + 86 {
+                    // 6 tick でゆるみ・58 でほどけ始め・87 でほどける（BDS 1.26.70.3 12/23 に armadillo_state を毎 tick 読んだ）
+                    let k = mb.age - mb.ai.x.calm;
+                    let p = if k >= 57 { 4 } else if k >= 5 { 3 } else { 1 };
+                    if mb.ai.x.prop != p {
+                        mb.ai.x.prop = p;
+                        mb.meta_dirty = true;
+                    }
+                } else if mb.ai.x.st != 0 {
                     roll(mb, false);
                     send_to(out, &mb.viewers, &mob_sound("mob.armadillo.unroll", pos, "minecraft:armadillo"));
                 }
@@ -1191,6 +1271,35 @@ fn mobs_tick(m: &mut Mobs, w: &mut World, shared: &Shared, ents: &mut Entities, 
             Special::Warden | Special::Breeze | Special::Frog | Special::Armadillo | Special::Allay | Special::Camel | Special::Sniffer | Special::Bee => {}
             _ => super::tame::tick_one(m, rid, shared, ents, sessions, out, rng, sky),
         }
+    }
+}
+
+/// 脅威がいる間: 5〜20 秒ごとに 2.5 秒のぞく（armadillo.json の rolled_up_with_threats。BDS 1.26.70.3 12/23: 232〜311 tick 後から 51 tick）
+fn armadillo_peek(m: &mut Mob, rng: &mut Rng) {
+    if m.ai.x.st == 0 {
+        return;
+    }
+    let p = m.ai.x.prop;
+    if p != 1 && p != 2 || m.ai.x.cd == 0 {
+        m.ai.x.prop = 1;
+        m.ai.x.cd = m.age + rng.range(100, 400) as u64;
+    } else if m.age >= m.ai.x.cd {
+        m.ai.x.prop = 3 - p;
+        m.ai.x.cd = m.age + if p == 1 { 50 } else { rng.range(100, 400) as u64 };
+    }
+    if m.ai.x.prop != p {
+        m.meta_dirty = true;
+    }
+}
+
+/// 火・相手のいない傷: 丸まりをほどいて 3 秒走って逃げる（armadillo.json の panic は ignore_mob_damage。rolled_up の environment_sensor の
+/// on_fire・is_panicking → unroll。BDS 1.26.70.3 12/23: 火の傷の次の tick にほどけ、60 tick 走り、脅威がいればまた丸まる。前は丸まったまま焼けた）
+fn armadillo_run(m: &mut Mob) {
+    if m.ai.panic_until <= m.age {
+        m.ai.panic_until = m.age + 60;
+    }
+    if m.ai.x.st != 0 {
+        roll(m, false);
     }
 }
 
@@ -1221,8 +1330,14 @@ pub(super) fn load(m: &mut Mob, c: &Compound) {
     }
 }
 
+/// アルマジロなら今の armadillo_state
+pub(crate) fn armadillo_state(m: &Mob) -> Option<&'static str> {
+    (m.def().special == Special::Armadillo).then(|| ARMADILLO_STATES[m.ai.x.prop.clamp(0, 4) as usize])
+}
+
 fn roll(m: &mut Mob, on: bool) {
     m.ai.x.st = on as u8;
+    m.ai.x.cd = 0;
     m.ai.x.prop = on as i32; // armadillo_state: 0 unrolled・1 rolled_up
     m.ai.goal = None;
     m.meta_dirty = true;

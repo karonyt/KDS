@@ -2,7 +2,8 @@
 //!
 //! 動き（Java の BaseSpawner と同じ順。BDS でも同じ値の名前を持つ）:
 //! - RequiredPlayerRange（16）以内にスペクテイター以外の人がいる間だけ動く。
-//! - Delay を毎 tick 1 ずつ減らし、0 になったら SpawnCount（4）回試す。場所はスポナーから水平 ±SpawnRange（4）・上下 −1〜+1。
+//! - Delay を毎 tick 1 ずつ減らし、0 になったら SpawnCount（4）回試す。場所はスポナーから水平 ±SpawnRange（4）・上下 −1〜+1 で、
+//!   離れの合計が SpawnRange を超えたら、その回は湧かない（in_reach。BDS だけの決まり）。
 //! - まわり（スポナーの 1 ブロックを SpawnRange 広げた箱）に同じモブが MaxNearbyEntities（6）以上いたら、そこでやめて待ち直す。
 //! - 1 体でも出たら Delay を MinSpawnDelay〜MaxSpawnDelay（200〜800）から選び直す。出なければ次の tick にまた試す。
 //! - 置ける場所: 体の箱がどのブロックの箱にも当たらない所。足場は要らない（宙でも湧く）。魚・イカ・イルカ・オタマジャクシは水の中だけ。
@@ -105,6 +106,13 @@ fn light_ok(l: Light, d: i32, (sky, block): (i32, i32), below: &str) -> bool {
     }
 }
 
+/// 選んだマス q がスポナー p から湧ける近さか: マスで数えた縦横高さの離れの合計が SpawnRange 以内。外れた回は湧かない（選び直さない）。
+/// BDS 1.26.70.3（12/23・bp/KaroB2sq。宙のスポナー 16 個で 1353 体の位置）: (2,2,0)(3,1,0)(4,0,0) には湧き、(2,2,1)(3,1,1)(3,2,0)(4,0,1)
+/// には湧かない。前はこの決まりが無く、4 回のうち平均 3.7 体（BDS は 2.8 体）湧いていた
+fn in_reach(p: P, q: [i32; 3], spread: i32) -> bool {
+    (0..3).map(|i| (q[i] - p[i]).abs()).sum::<i32>() <= spread
+}
+
 /// 水の中だけに湧くか（BDS: ドラウンド・ウーパールーパー・ガーディアンは宙にも湧いた）
 fn water_only(id: &str) -> bool {
     match id {
@@ -152,7 +160,7 @@ pub fn tick(m: &mut Mobs, sp: &Spots, st: &mut Spawners, shared: &Shared, sessio
         }
         let md = &tables().defs[def];
         let tall = md.height.ceil().max(1.0) as i32;
-let water_mob = water_only(&md.id);
+        let water_mob = water_only(&md.id);
         let light = light_of(&md.id, enemy);
         let r = cfg.spread as f32;
         let mut spawned = 0;
@@ -164,6 +172,9 @@ let water_mob = water_only(&md.id);
             }
             let at = [p[0] as f32 + (rng.f32() - rng.f32()) * r + 0.5, (p[1] + rng.range(-1, 1)) as f32, p[2] as f32 + (rng.f32() - rng.f32()) * r + 0.5];
             let q = [at[0].floor() as i32, at[1] as i32, at[2].floor() as i32];
+            if !in_reach(p, q, cfg.spread) {
+                continue;
+            }
             let t = m.terrain_in(d);
             let room = (0..tall).all(|dy| t.passable(shared, [q[0], q[1] + dy, q[2]]));
             if !room || (water_mob && !t.is_water(shared, q)) || !physics::box_free(t, shared, at, md.width, md.height) {
@@ -200,6 +211,14 @@ let water_mob = water_only(&md.id);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reach_is_manhattan() {
+        let p = [10, -5, -20];
+        for (o, want) in [([2, 0, 2], true), ([3, 1, 0], true), ([-4, 0, 0], true), ([2, 1, -2], false), ([3, -1, 1], false), ([4, 1, 0], false), ([3, 0, -2], false)] {
+            assert_eq!(in_reach(p, [p[0] + o[0], p[1] + o[1], p[2] + o[2]], 4), want, "{o:?}");
+        }
+    }
 
     /// BDS 1.26.70.3 で湧いた・湧かなかった明るさの境目（12/22 #1545）
     #[test]

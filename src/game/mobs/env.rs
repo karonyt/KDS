@@ -66,9 +66,9 @@ fn snow_weak(id: &str) -> bool {
     matches!(id, "blaze" | "magma_cube" | "strider")
 }
 
-/// 埋まっても窒息しないモブ
+/// 埋まっても窒息しないモブ（アイアンゴーレム: BDS 1.26.70.3・bp/KaroMbB の「埋まる」で傷なし。同じ所の牛・村人は傷つく）
 fn wall_immune(id: &str) -> bool {
-    matches!(id, "polar_bear" | "vex" | "shulker")
+    matches!(id, "polar_bear" | "vex" | "shulker" | "iron_golem")
 }
 
 pub struct Near {

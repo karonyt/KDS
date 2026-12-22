@@ -66,9 +66,6 @@ pub fn fix_def(d: &mut MobDef) {
         }
         // ラヴェジャーは 31 tick ごと（delayed_attack。BDS 1.26.70.3 で人にもゴーレムにも 31。前は 20）
         _ if d.id == "minecraft:ravager" => d.melee_cd = 31,
-        // ヴェックスは突いたあと離れる（charge_attack）ので間があく。BDS 1.26.70.3 の間隔は 19〜102 tick とばらばらで、人には 640 tick で 1 回
-        // だけだった。離れる動きは入れず、間を 60 にした（おおよそ。前は 20 で張り付いて殴り続けた）
-        _ if d.id == "minecraft:vex" => d.melee_cd = 60,
         // フロストバイトの殴る間隔は 1.5 秒（frostbite.json の melee_mode: melee_box_attack の cooldown_time 1.5。ほかのゾンビは既定の 1 秒。
         // バニラの定義から。BDS では未確認）
         _ if d.id == "minecraft:frostbite" => d.melee_cd = 30,
@@ -1072,6 +1069,20 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+/// 殴る間隔。子のホグリンは 0.75 秒（hoglin.json の hoglin_baby の cooldown_time 0.75。BDS 1.26.70.3 12/23 でも 15 tick・3 つの難しさで同じ）
+pub fn melee_cd(m: &Mob) -> u32 {
+    if m.is_baby() && m.def().id == "minecraft:hoglin" { 15 } else { m.def().melee_cd }
+}
+
+/// 自分から狙って、初めて殴るまでの待ち（BDS 1.26.70.3: ゾンビ・ハスクは出て 0.9〜1.05 秒。ホグリンの大人は出て 43〜48 tick・子は 16〜21。12/23）
+pub fn first_hit(m: &Mob) -> u32 {
+    match (m.def().id.as_str(), m.is_baby()) {
+        ("minecraft:hoglin", false) => 40,
+        ("minecraft:hoglin", true) => 13,
+        _ => 14,
     }
 }
 
