@@ -354,6 +354,11 @@ pub fn is_sleeping(m: &Mob) -> bool {
     m.vl.as_ref().is_some_and(|v| v.sleeping)
 }
 
+/// 起きてから 1 秒以内か（wake が wake_cd に 200 tick 先を入れる）。起きたらすぐ仕事場を探す（villager.rs）
+pub fn just_woke(m: &Mob) -> bool {
+    m.vl.as_ref().is_some_and(|v| !v.sleeping && v.wake_cd > m.age + 180)
+}
+
 /// 起こす（朝・殴られた・触られた・ベッドが壊れた）。旗と当たりはすぐ戻し、立つ所へは次の tick に動かす（BDS も 1 tick あと）。
 /// 眠っていなければ false。
 pub fn wake(m: &mut Mob) -> bool {

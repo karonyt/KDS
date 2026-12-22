@@ -8,7 +8,7 @@
 //! - 仕事場が壊れたら手放す。まだ一度も取引していなければ無職に戻る（取引した村人は職業を保ち、同じ仕事場を探す）。
 //! - 補充: 仕事場を持つ村人は、働く時間（朝 2000〜夕 9000）に 5 分（6000 tick）ごと、使った取引があれば補充（1 日 2 回まで）。
 //!   補充のたびに需要（demand）が変わり、値段が上下する（trade.rs）。
-//! - ゾンビ村人: 弱体化の効果がある間に金のリンゴ → 震える（ActorEvent 16）→ 80〜200 秒で村人へ（職業・名前を保つ）。
+//! - ゾンビ村人: 弱体化の効果がある間に金のリンゴ → 震える（ActorEvent 16）→ 180〜300 秒で村人へ（職業・名前・取引・子供を保ち、持ち物は落とす）。
 //!   治した村人は値段が下がる（治した回数。Bedrock は全員に効く）。
 //!
 //! 軽さ: 20 tick に 1 回、村人とゾンビ村人だけを見る。1 体あたり 100 tick に 1 回。
@@ -171,7 +171,8 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     if !is_zombie_villager(m.def()) || m.dead.is_some() || m.convert_at > 0 || !m.effects.has(crate::game::effects::WEAKNESS) {
         return false;
     }
-    let secs = std::env::var("KARO_CURE_TICKS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| rng.range(80, 200) as u64 * 20);
+    // BDS の transformation の delay: value 100 秒 ＋ range 80〜200 秒 = 180〜300 秒（12/22 までは value を足し忘れて 80〜200 秒だった）
+    let secs = std::env::var("KARO_CURE_TICKS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| rng.range(180, 300) as u64 * 20);
     m.convert_at = m.age + secs.max(1);
     m.persistent = true;
     m.remove_effect(crate::game::effects::WEAKNESS, out);
@@ -186,7 +187,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
 }
 
 /// 20 tick に 1 回（mod.rs の tick から）。
-pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
+pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
     let now = m.tick;
     if now % 20 != 11 {
         return;
@@ -195,7 +196,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
     let due: Vec<u64> = m
         .list
         .values()
-        .filter(|x| x.dead.is_none() && (x.rid % 5) == slot && (is_villager(x.def()) || x.convert_at > 0))
+        .filter(|x| x.dead.is_none() && ((x.rid % 5) == slot || super::vlife::just_woke(x)) && (is_villager(x.def()) || x.convert_at > 0))
         .map(|x| x.rid)
         .collect();
     if due.is_empty() {
@@ -209,7 +210,11 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
         let _dim = crate::game::dim::enter(dim);
         if convert_at > 0 {
             if age >= convert_at {
-                convert(m, shared, rid, out);
+                let (at, drops) = convert(m, shared, rid, out);
+                for st in drops {
+                    let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+                    ents.spawn_item(shared, sessions, out, st, at, v, 10);
+                }
             }
             continue;
         }
@@ -247,23 +252,30 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
             // 取引の補充は vlife.rs（仕事の時間に仕事場に着いたら。BDS の behavior.work の on_arrival）
             continue;
         }
-        // 仕事場を探す（無職はどれでも、職業のある村人は同じ職業の物）
-        let want = if variant == UNEMPLOYED { None } else { Some(variant) };
+        // 寝ている村人は仕事場を取らず、起きてすぐ取る（BDS 1.26.70.3: 寝ている横に堆肥箱を置いて 24 秒は無職のまま、起きて 0.6 秒で農民。12/22）
+        if super::vlife::is_sleeping(&m.list[&rid]) {
+            continue;
+        }
+        // 仕事場を探す（無職と、まだ取引していない村人はどれでも。取引した村人は同じ職業の物だけ）
+        // BDS 1.26.70.3: 出したばかりの武器鍛冶・漁師・革細工師が、書見台を置くと司書になった（12/22）。
+        // 前は職業があると同じ職業の物しか探さず、BDS から移した村人・治した村人が転職できなかった
+        let traded = m.list[&rid].trade.as_ref().is_some_and(|t| t.exp > 0);
+        let want = if variant == UNEMPLOYED || !traded { None } else { Some(variant) };
         let claimed = claimed.get_or_insert_with(|| m.list.values().filter_map(|y| y.job_site.map(|j| (y.dim, j))).collect());
-        let Some(_) = reachable_site(m, shared, dim, pos, want, claimed) else { continue };
+        let Some(_) = pick_site(m, shared, dim, pos, variant, want, claimed) else { continue };
         // BDS 1.26.70.3: 仕事場を取るのは「近い村人」ではなく、仕事場を取れる村人のうち出来た順（rid の小さい方）が先
         // （ブロックを置く・壊すを繰り返しても毎回同じ村人。村人を並べ替えても出来た順のまま）。tools/use-cmp/jobsite-gen.py で比べた
-        let mut cands: Vec<(u64, [f32; 3], i32)> = m
+        let mut cands: Vec<(u64, [f32; 3], i32, bool)> = m
             .list
             .values()
-            .filter(|y| y.dead.is_none() && y.dim == dim && y.job_site.is_none() && y.convert_at == 0 && is_villager(y.def()) && !y.is_baby() && y.variant != NITWIT)
-            .map(|y| (y.rid, y.pos, y.variant))
+            .filter(|y| y.dead.is_none() && y.dim == dim && y.job_site.is_none() && y.convert_at == 0 && is_villager(y.def()) && !y.is_baby() && y.variant != NITWIT && !super::vlife::is_sleeping(y))
+            .map(|y| (y.rid, y.pos, y.variant, y.trade.as_ref().is_some_and(|t| t.exp > 0)))
             .collect();
         cands.sort_by_key(|c| c.0);
         let mut win = None;
-        for (crid, cpos, cvar) in cands {
-            let cw = if cvar == UNEMPLOYED { None } else { Some(cvar) };
-            if let Some(f) = reachable_site(m, shared, dim, cpos, cw, claimed) {
+        for (crid, cpos, cvar, ctraded) in cands {
+            let cw = if cvar == UNEMPLOYED || !ctraded { None } else { Some(cvar) };
+            if let Some(f) = pick_site(m, shared, dim, cpos, cvar, cw, claimed) {
                 win = Some((crid, f));
                 break;
             }
@@ -291,6 +303,16 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox) {
             eprintln!("村人: {rid} が仕事場 {site:?} で職業 {v} に就いた");
         }
     }
+}
+
+/// その村人が取る仕事場。未取引でも、いまの職業の物が届く所にあればそちらを先に取る（並べてある村人の職業が入れ替わらないように）
+fn pick_site(m: &mut Mobs, shared: &Shared, dim: i32, pos: [f32; 3], variant: i32, want: Option<i32>, claimed: &HashSet<(i32, [i32; 3])>) -> Option<([i32; 3], i32)> {
+    if want.is_none() && employed(variant) {
+        if let Some(f) = reachable_site(m, shared, dim, pos, Some(variant), claimed) {
+            return Some(f);
+        }
+    }
+    reachable_site(m, shared, dim, pos, want, claimed)
 }
 
 /// 近い順の仕事場のうち、その村人が歩いてそばまで行ける最初のもの。壁・柵の向こうの仕事場は取らない
@@ -332,10 +354,18 @@ fn find_site(spots: &super::spots::Spots, dim: i32, pos: [f32; 3], want: Option<
 const NEAR_CURE_R: f32 = 16.0;
 
 /// ゾンビ村人 → 村人（職業・名前・向きを保つ。治療の割引: BDS 1.26.70.3 と同じく、治った村人は -25・-20、そばの村人は Low -25）
-fn convert(m: &mut Mobs, shared: &Shared, rid: u64, out: &mut Outbox) {
-    let Some(z) = m.list.get(&rid) else { return };
-    let Some(def) = super::tables().find("minecraft:villager_v2") else { return };
+/// 返り値は落とす物（持っていた物・着ていた防具。transformation の drop_equipment）と、落とす所
+fn convert(m: &mut Mobs, shared: &Shared, rid: u64, out: &mut Outbox) -> ([f32; 3], Vec<crate::game::items::Stack>) {
+    let Some(z) = m.list.get_mut(&rid) else { return ([0.0; 3], vec![]) };
+    let Some(def) = super::tables().find("minecraft:villager_v2") else { return ([0.0; 3], vec![]) };
+    let mut drops: Vec<_> = z.equipment.take().into_iter().collect();
+    if let Some(g) = z.gear.as_mut() {
+        drops.extend(g.armor.iter_mut().filter_map(|a| a.take()));
+    }
+    let at = z.center();
     let (pos, yaw, variant, name, cure, mark, dim) = (z.pos, z.yaw, z.variant, z.name.clone(), z.cure, z.mark, z.dim);
+    // 取引の内容と経験・子供（BDS の transformation の keep_level。12/22 までは消えて、治すと取引が引き直しになっていた）
+    let (trade, baby) = (z.trade.clone(), z.baby_ticks);
     let eye = z.eye();
     send_to(out, &z.viewers, &mob_sound("unfect", eye, "minecraft:zombie_villager_v2"));
     m.remove(shared, rid, out);
@@ -345,6 +375,10 @@ fn convert(m: &mut Mobs, shared: &Shared, rid: u64, out: &mut Outbox) {
         v.name = name;
         v.cure = [cure[0].min(-super::trade::CURE_CAP[0]), cure[1].min(-super::trade::CURE_CAP[1])];
         v.mark = mark;
+        v.dim = dim;
+        v.trade = trade;
+        v.baby_ticks = baby;
+        v.meta_dirty = true;
         v.on_ground = true;
     }
     for (&r, v) in m.list.iter_mut() {
@@ -359,6 +393,7 @@ fn convert(m: &mut Mobs, shared: &Shared, rid: u64, out: &mut Outbox) {
     if super::dbg() {
         eprintln!("村人: ゾンビ村人 {rid} が村人 {nid} に治った（職業 {variant}）");
     }
+    (at, drops)
 }
 
 #[cfg(test)]

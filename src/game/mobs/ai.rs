@@ -577,7 +577,7 @@ fn villager_think(m: &mut Mob, c: &mut Ctx) -> bool {
     } else {
         None
     };
-    if !m.is_baby() && m.mount.is_none() && (m.trade.is_some() || table.is_some()) {
+    if !m.is_baby() && m.mount.is_none() && m.def().id != "minecraft:zombie_villager_v2" && (m.trade.is_some() || table.is_some()) {
         {
             let t = m.trade.as_deref();
             let e = m.eye();

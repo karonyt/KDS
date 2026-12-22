@@ -171,12 +171,18 @@ fn zombify(m: &mut Mobs, shared: &Shared, rid: u64, out: &mut Outbox) {
     let Some(v) = m.list.get(&rid) else { return };
     let Some(def) = super::tables().find("minecraft:zombie_villager_v2") else { return };
     let (pos, yaw, variant, name, mark, persistent) = (v.pos, v.yaw, v.variant, v.name.clone(), v.mark, v.persistent || v.name.is_some());
+    let (trade, baby, dim, cure) = (v.trade.clone(), v.baby_ticks, v.dim, v.cure);
     m.remove(shared, rid, out);
     let nid = m.spawn_ex(shared, def, pos, yaw, persistent, None);
     if let Some(z) = m.list.get_mut(&nid) {
         z.variant = variant;
         z.name = name;
         z.mark = mark;
+        z.dim = dim;
+        z.trade = trade;
+        z.baby_ticks = baby;
+        z.cure = cure;
+        z.meta_dirty = true;
         z.on_ground = true;
     }
     if dbg() {

@@ -634,7 +634,7 @@ impl Mob {
             w.varu32(key).varu32(t).u8(t as u8);
         };
         let custom = d.custom.is_some();
-        let villager = self.trade.is_some() || !d.professions.is_empty();
+        let villager = (self.trade.is_some() && d.id != "minecraft:zombie_villager_v2") || !d.professions.is_empty();
         // FlagsTwo（92）: 新しいモブの印・眠っている村人
         // 行動パックのモブも（暮らしの振る舞いの印: 眠る・祝う・眺める・死んだふりなど。custom_ai/life.rs）
         // ボートは Collidable（121 = FlagsTwo の 57）: 人が上に立てる・すり抜けない。BDS 1.26.70.3 の boat は 92 = 1<<57（12/21 boat-1218 meta-b）。
@@ -3980,7 +3980,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     life::tick(&mut m, shared, ents, sessions, out, &mut rng);
     gear::pickup_tick(&mut m, shared, ents, sessions, out, &mut rng);
     hanging::tick(&mut m, shared, ents, sessions, out, &mut rng);
-    villager::tick(&mut m, shared, out);
+    villager::tick(&mut m, shared, ents, sessions, out, &mut rng);
     bell::tick(&mut m, shared, out);
     vlife::tick(&mut m, shared, ents, sessions, out, &mut rng);
     // 襲撃・パトロール（raid.rs。襲撃が無く、不吉な予感の人もいなければ数を見るだけ）
