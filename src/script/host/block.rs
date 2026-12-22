@@ -633,7 +633,11 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 let st = super::inventory::item_from_json(w, &j)?;
                 let _d = crate::game::dim::enter(dim as i32);
                 let before = w.ents.items.keys().copied().max().unwrap_or(0);
-                w.ents.spawn_item(w.shared, w.sessions, w.out, st, [x as f32, y as f32, z as f32], [0.0, 0.0, 0.0], 10);
+                // 渡された高さは物の底（BDS 1.26.70.3: spawnItem で y 102.5 に出すと AddItemActor は 102.625）。真ん中（ITEM_HALF 上）にして渡す。
+                // 前は足しておらず、ブロックの角（block.location）に出した物が下のブロックにめり込み、50586e77 からは横へ押し出されながら
+                // 耕地を抜けて 0.9 下に沈んでいた（クワの品質ボーナスが拾えない。12/22）
+                let c = [x as f32, y as f32 + crate::game::entities::ITEM_HALF, z as f32];
+                w.ents.spawn_item(w.shared, w.sessions, w.out, st, c, [0.0, 0.0, 0.0], 10);
                 let rid = w.ents.items.keys().copied().max().filter(|&r| r > before)?;
                 Some(rid.to_string())
             })
