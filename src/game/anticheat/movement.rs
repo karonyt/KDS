@@ -305,6 +305,58 @@ impl MoveState {
     }
 }
 
+/// 押した先への直しをどうするか（shove_step）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShoveStep {
+    /// 押した先に着いた・あきらめた: クライアントの位置を使う
+    Done,
+    /// 送らずに待つ（サーバーでは押した先にいる）
+    Wait,
+    /// 直しを送る
+    Fix,
+    /// 直しを 1 回だけ送って終わる
+    FixOnce,
+}
+
+/// 直しと直しの間（tick）
+const SHOVE_FIX_EVERY: u64 = 6;
+/// 押したあと、クライアントが自分で押されて来るのを待つ tick
+const SHOVE_GRACE: u64 = 1;
+/// 小さいずれを直すまでの tick
+const SHOVE_SMALL_TICKS: u64 = 10;
+
+/// ピストンに押された人の位置の直し。off = 押した向きに測った、クライアントの位置 − 押した先。t0 = 押した tick・last = 前に送った tick。
+/// BDS 1.26.70.3 で測った（12/23 #1628。自分で押される客・押されない客・直しにも従わない客、往復の遅れ 0〜0.3 秒）:
+/// - 0.8・1.0 ずれている間: すぐ 1 回、そのあと 6 tick に 1 回（従わない客で 1・7・13・19…）。遅れ 0 の自分で押される客には 1 回も送らない
+/// - 0.2 のずれ（先の壁で止まった）: 10 tick 続いたら 1 回だけ
+/// 境目は player-position-acceptance-threshold の既定の 0.5 にした（0.2 と 0.8 の間は測っていない）。クライアントが押される途中の
+/// 半分（0.5）は送らない側に入れる。
+/// 前は入力のたびに送っていた（昇降機 25 段で遅れ 0.1 秒なら 87 回。BDS は 20 段で 20 回）
+pub fn shove_step(off: f32, tick: u64, t0: u64, last: u64) -> ShoveStep {
+    let age = tick.saturating_sub(t0);
+    if off >= -0.02 || age > 40 {
+        ShoveStep::Done
+    } else if off >= -0.51 {
+        if age >= SHOVE_SMALL_TICKS { ShoveStep::FixOnce } else { ShoveStep::Wait }
+    } else if age >= SHOVE_GRACE && (last == 0 || tick >= last + SHOVE_FIX_EVERY) {
+        ShoveStep::Fix
+    } else {
+        ShoveStep::Wait
+    }
+}
+
+/// 直しで送る目の位置。BDS 1.26.70.3 は床 + 1.62001 を送る（床 104 で 105.62001）。床 + 1.62 のままだと f32 の丸めで
+/// 足が床の面より下になる高さがある（60〜319 のうち 196）ので、いつも床の面より上になるように送る
+pub fn shove_eye(mut p: [f32; 3]) -> [f32; 3] {
+    p[1] = (p[1] + 1e-5).max(p[1].next_up());
+    p
+}
+
+/// その目の位置で、足もとに立てる物があるか
+pub fn supported(shared: &Shared, dim: i32, eye: [f32; 3]) -> bool {
+    Env::read(shared, dim, eye, eye).is_none_or(|e| e.on_ground(eye))
+}
+
 /// ピストンに押された（redstone::shove から）。ax は押した向きの軸、dv は動かした量
 pub fn note_shove(s: &mut Session, ax: usize, dv: f32) {
     let tick = s.tick;
@@ -894,6 +946,63 @@ pub fn on_ground(s: &Session) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 直しで送る高さは、どの高さの床でも足が床の面より下にならない（下がるのは f32 の丸め）。上へも離れすぎない
+    #[test]
+    fn shove_eye_never_below_floor() {
+        let mut low = 0;
+        for y in -64..=400 {
+            for half in [0.0f32, 0.5] {
+                let floor = y as f32 + half;
+                // 積み上げで押された人の位置（1 段ずつ足した値）も、1 回で出した値も
+                for eye in [floor + 1.62, (floor - 1.0 + 1.62) + 1.0] {
+                    let feet = shove_eye([0.5, eye, 0.5])[1] as f64 - 1.62;
+                    assert!(feet >= floor as f64 && feet < floor as f64 + 1e-4, "床 {floor}: 足 {feet}");
+                    low += (eye as f64 - 1.62 < floor as f64) as u32;
+                }
+            }
+        }
+        // 足さないと下になる高さが本当にある
+        assert!(low > 100, "{low}");
+        // BDS 1.26.70.3: 床 104 で 105.62001
+        assert_eq!(shove_eye([0.0, 105.62, 0.0])[1], 105.62001);
+    }
+
+    /// 直しの間合い（BDS 1.26.70.3 の測定）
+    #[test]
+    fn shove_step_like_bds() {
+        // 従わない客: 押した次の tick から 6 tick ごと。40 tick であきらめる
+        let run = |off: f32| {
+            let (mut last, mut sent) = (0, vec![]);
+            for t in 100..160u64 {
+                match shove_step(off, t, 100, last) {
+                    ShoveStep::Fix => {
+                        last = t;
+                        sent.push(t - 100);
+                    }
+                    ShoveStep::FixOnce => {
+                        sent.push(t - 100);
+                        break;
+                    }
+                    ShoveStep::Done => break,
+                    ShoveStep::Wait => {}
+                }
+            }
+            sent
+        };
+        assert_eq!(run(-1.0), [1, 7, 13, 19, 25, 31, 37]);
+        assert_eq!(run(-0.8), run(-1.0));
+        // 先の壁で 0.2 だけ押された: 10 tick 後に 1 回
+        assert_eq!(run(-0.2), [10]);
+        // 着いた・先へ行った
+        assert!(run(0.0).is_empty() && run(0.7).is_empty());
+        // 押した tick の入力と、自分で押される途中（半分）の入力には送らない（遅れ 0 の客）
+        assert_eq!(shove_step(-1.0, 100, 100, 0), ShoveStep::Wait);
+        assert_eq!(shove_step(-0.5, 101, 100, 0), ShoveStep::Wait);
+        // 続けて押されても、前の直しから 6 tick は空ける
+        assert_eq!(shove_step(-1.0, 107, 105, 102), ShoveStep::Wait);
+        assert_eq!(shove_step(-1.0, 108, 105, 102), ShoveStep::Fix);
+    }
 
     /// 近い移動: 元の所からの入力（歩いて動いていても）は着いたと見ない。着いた入力は、歩いて少しずれていても見る
     #[test]

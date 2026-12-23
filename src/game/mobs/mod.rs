@@ -3246,12 +3246,12 @@ fn open_trade(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
     }
     let window = shared.bw().lock().unwrap().window();
     // 値段はその人ごと（村の英雄の効果）
-    let (hero, rep) = (s.body.effects.level(crate::game::effects::VILLAGE_HERO), vlife::reputation(m, s));
-    let view = st.view(m.cure, hero, rep);
-    let nbt = trade::client_offers_nbt(st, m.cure, hero, rep, &shared.tables, &shared.blocks);
+    let hero = s.body.effects.level(crate::game::effects::VILLAGE_HERO);
+    let view = st.view(m.cure, hero);
+    let nbt = trade::client_offers_nbt(st, m.cure, hero, &shared.tables, &shared.blocks);
     out.push(id, m.meta_packet(0));
     out.push(id, trade::update_trade(window, st.tier(), target as i64, s.runtime_id as i64, &name, &nbt));
-    s.trading = Some(trade::OpenTrade { villager: target, window, offers: view, exp: st.exp, rep });
+    s.trading = Some(trade::OpenTrade { villager: target, window, offers: view, exp: st.exp });
     m.ai.goal = None;
     m.ai.look_at = Some(s.position);
     // 画面を開くたびの声（BDS 1.26.70.3 12/23・par/OpVa: 村人・行商人とも haggle。閉じるときは無し）
@@ -3311,10 +3311,8 @@ pub fn traded(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
     if let Some(s) = sessions.get_mut(&id) {
         let hero = s.body.effects.level(crate::game::effects::VILLAGE_HERO);
         if let Some(t) = s.trading.as_mut().filter(|t| t.villager == villager) {
-            // 評判は開いたときの値のまま（取引の途中で値段を変えない）
-            let rep = t.rep;
-            let view = st.view(m.cure, hero, rep);
-            let nbt = trade::client_offers_nbt(st, m.cure, hero, rep, &shared.tables, &shared.blocks);
+            let view = st.view(m.cure, hero);
+            let nbt = trade::client_offers_nbt(st, m.cure, hero, &shared.tables, &shared.blocks);
             t.offers = view;
             t.exp = st.exp;
             out.push(id, trade::update_trade(t.window, tier, villager as i64, s.runtime_id as i64, &name, &nbt));

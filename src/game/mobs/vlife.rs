@@ -18,7 +18,7 @@
 //! 噂（Java の GossipType を簡単に）: プレイヤーごとに 大きい悪評（倒した -5/点）・小さい悪評（殴った -1/点）・取引（+1/点）。
 //!   殴る +25（上限 200）・倒すと見ていた 16 ブロック以内の村人に大きい悪評 +25（上限 100）・取引 1 回 +2（上限 25）。
 //!   20 分ごとに 大 -10・小 -20・取引 -2。集まる時間に分け合う（大 -10・小 -20・取引 -20 して渡す）。
-//!   値段 -= floor(max(0, 評判) × price_multiplier)（統合版は悪評で上がらない。開いたときの評判で決め、開いている間は変えない。trade.rs の priced）。
+//!   値段には効かない（BDS 1.26.70.3 と同じ。12/23 まで取引の分だけ安くなっていた）。
 //! アイアンゴーレム: 10 ブロック以内で 3 体以上の村人が逃げていて、16 ブロック以内にゴーレムがいなければ 1 体出す（30 秒に 1 回まで）。
 //! 村のアイアンゴーレム・猫（village_spawns。12/19 #1545）: 統合版の村の決まり（ベッド 20・村人 10・75% が働いた → ゴーレム、
 //!   持ち主のいるベッド 4 つに猫 1 匹・5 匹まで）。出典は village_spawns の上。
@@ -310,11 +310,6 @@ pub fn on_trade(m: &mut Mob, s: &Session, times: i32) {
     if let Some(v) = m.vl.as_mut() {
         v.add_gossip(&player_key(s), TRADING, 2 * times);
     }
-}
-
-/// その人への評判（値段を決める）
-pub fn reputation(m: &Mob, s: &Session) -> i32 {
-    m.vl.as_ref().map(|v| v.reputation(&player_key(s))).unwrap_or(0)
 }
 
 /// 眠っている間の当たりの大きさ（villager_v2.json の behavior.sleep: sleep_collider_width 1・sleep_collider_height 0.3。

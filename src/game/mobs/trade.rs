@@ -12,7 +12,7 @@
 //! - 村の英雄の効果: 値段 -= max(1, floor((0.3 + 0.0625×(レベル-1)) × 元))。
 //! - 1 より下・64 より上にはしない。クライアントへは計算した値（demand 0）を送り、確かめもその値で行う（OpenTrade）。
 //!
-//! - 噂の評判（vlife.rs）: 値段 -= floor(max(0, 評判) × price_multiplier)（統合版は悪評で値上がりしない）。評判は画面を開いたときの値で、開いている間は変えない。
+//! - 噂の評判（vlife.rs）は値段に効かない（BDS 1.26.70.3 と同じ。Java だけの決まり）。
 //!
 //! 品の functions（表のまま）: enchant_with_levels（道具・防具。enchant.rs の enchant_with_levels）・
 //! enchant_book_for_trading（エンチャントの本。費用 = base_cost + 0〜base_random_cost + レベル×per_level_cost + 0〜レベル×per_level_random_cost、宝は 2 倍、64 まで → 1 つ目のエメラルドの数）・
@@ -251,13 +251,10 @@ pub struct Offer {
 pub const CURE_CAP: [i32; 2] = [25, 20];
 
 /// 値段を付けた写し（需要・治療・村の英雄）。cure = 治療の割引（BDS の欄。0 か負）、hero = 村の英雄のレベル（0 = なし）。
-pub fn priced(o: &Offer, cure: [i32; 2], hero: i32, rep: i32) -> Offer {
+pub fn priced(o: &Offer, cure: [i32; 2], hero: i32) -> Offer {
     let base = o.a.count as i32;
     let mut p = base + ((base as f32 * o.mult * o.demand as f32).floor() as i32).max(0);
-    // 統合版は悪い評判で値上がりしない（minecraft.wiki Trading: 式の max(0, r)。値上がりは Java だけ）
-    if rep > 0 {
-        p -= (rep as f32 * o.mult).floor() as i32;
-    }
+    // 取引した回数・殴ったことは値段に効かない（BDS 1.26.70.3 で測った。12/23 までは Java の噂の式で、取引するほど安くなっていた。運営が外すと決めた）
     // 治療の割引（BDS 1.26.70.3 で測った: 値段 -= floor((Low + High×5) × price multiplier)。どの段の取引にも同じく効く。
     //   Low -25・High -20 → 倍率 0.05 で 6 下がる（18→12）。Low -25 だけ → 1。Low -10・High -8 → 2。下限 1 個）
     if cure != [0, 0] {
@@ -298,8 +295,8 @@ impl TradeState {
         self.offers.iter().enumerate().filter(move |(_, o)| o.tier <= t)
     }
     /// 今の段までの、値段を付けた取引（その人に見せる・確かめる写し）
-    pub fn view(&self, cure: [i32; 2], hero: i32, rep: i32) -> Vec<(usize, Offer)> {
-        self.visible().map(|(i, o)| (i, priced(o, cure, hero, rep))).collect()
+    pub fn view(&self, cure: [i32; 2], hero: i32) -> Vec<(usize, Offer)> {
+        self.visible().map(|(i, o)| (i, priced(o, cure, hero))).collect()
     }
     /// 補充（使った回数を 0 に戻し、需要を更新する）。変わった取引があれば true。
     ///
@@ -484,8 +481,8 @@ fn empty_nbt() -> Compound {
 /// - B の無い取引は buyB を書かない
 ///
 /// 取引できるのは今の段まで（OpenTrade.offers は TradeState::view のまま。inventory.rs の取引の確かめと Java の窓が使う）
-pub fn client_offers_nbt(st: &TradeState, cure: [i32; 2], hero: i32, rep: i32, t: &Tables, blocks: &crate::data::Blocks) -> Compound {
-    let all: Vec<(usize, Offer)> = st.offers.iter().enumerate().map(|(i, o)| (i, priced(o, cure, hero, rep))).collect();
+pub fn client_offers_nbt(st: &TradeState, cure: [i32; 2], hero: i32, t: &Tables, blocks: &crate::data::Blocks) -> Compound {
+    let all: Vec<(usize, Offer)> = st.offers.iter().enumerate().map(|(i, o)| (i, priced(o, cure, hero))).collect();
     let base: Vec<u8> = st.offers.iter().map(|o| o.a.count).collect();
     offers_nbt(&all, Some(&base), t, blocks)
 }
@@ -596,9 +593,6 @@ pub struct OpenTrade {
     pub offers: Vec<(usize, Offer)>,
     /// 村人の経験（Java の取引の窓の段と目盛り）
     pub exp: i32,
-    /// 開いたときの評判（噂）。画面を開いている間は値段をこれで決める（取引で増える評判は、次に開いたときから値段に効く。
-    /// 前は取引のたびに評判を読み直して送り直し、取引の途中で値段が下がっていた。12/21 運営の報告「残り 2 回ほどで少し安くなる」）
-    pub rep: i32,
 }
 
 impl OpenTrade {
@@ -658,29 +652,26 @@ mod tests {
     fn prices() {
         // 需要: 24 枚 × 0.05 × 需要 4 = +4
         let mut o = offer(24, 0.05);
-        assert_eq!(priced(&o, [0, 0], 0, 0).a.count, 24);
+        assert_eq!(priced(&o, [0, 0], 0).a.count, 24);
         o.demand = 4;
-        assert_eq!(priced(&o, [0, 0], 0, 0).a.count, 28);
+        assert_eq!(priced(&o, [0, 0], 0).a.count, 28);
         // 需要が負なら上げない
         o.demand = -10;
-        assert_eq!(priced(&o, [0, 0], 0, 0).a.count, 24);
+        assert_eq!(priced(&o, [0, 0], 0).a.count, 24);
         // 治した村人（-25・-20）: (25 + 100) × 0.05 = 6 下がる
         o.demand = 0;
-        assert_eq!(priced(&o, [-25, -20], 0, 0).a.count, 18);
+        assert_eq!(priced(&o, [-25, -20], 0).a.count, 18);
         // 村の英雄 1: floor(0.3 × 24) = 7 下がる
-        assert_eq!(priced(&o, [0, 0], 1, 0).a.count, 17);
-        // 評判: 良い評判 20 × 0.05 = 1 下がる。悪い評判では上がらない（統合版）
-        assert_eq!(priced(&o, [0, 0], 0, 20).a.count, 23);
-        assert_eq!(priced(&o, [0, 0], 0, -100).a.count, 24);
+        assert_eq!(priced(&o, [0, 0], 1).a.count, 17);
         // 1 より下にはしない
         let o = offer(1, 0.2);
-        assert_eq!(priced(&o, [-25, -20], 5, 0).a.count, 1);
+        assert_eq!(priced(&o, [-25, -20], 5).a.count, 1);
     }
 
     #[test]
     fn cure_prices_bds() {
         // BDS 1.26.70.3 で測った値段（倍率 0.05。羊毛 18・染料 12・粘土 10・石 20）
-        let p = |n: u8, c: [i32; 2]| priced(&offer(n, 0.05), c, 0, 0).a.count;
+        let p = |n: u8, c: [i32; 2]| priced(&offer(n, 0.05), c, 0).a.count;
         assert_eq!((p(18, [-25, -20]), p(12, [-25, -20]), p(3, [-25, -20])), (12, 6, 1));
         assert_eq!((p(10, [-25, 0]), p(20, [-25, 0])), (9, 19));
         // 上限: -300 でも -25 と同じ・-30 でも -20 と同じ
@@ -714,8 +705,8 @@ mod tests {
         let blocks = crate::data::Blocks::load();
         let mut st = TradeState { offers: vec![offer(10, 0.05), offer(20, 0.05)], exp: 0, restocked: 0, need: vec![] };
         st.offers[1].tier = 3;
-        assert_eq!(st.view([-25, 0], 0, 0).len(), 1);
-        let c = client_offers_nbt(&st, [-25, 0], 0, 0, &t, &blocks);
+        assert_eq!(st.view([-25, 0], 0).len(), 1);
+        let c = client_offers_nbt(&st, [-25, 0], 0, &t, &blocks);
         let Some(Value::List(_, l)) = c.get("Recipes") else { panic!() };
         assert_eq!(l.len(), 2);
         let got: Vec<(i64, i64, i64, bool)> = l
@@ -729,7 +720,7 @@ mod tests {
         assert_eq!(got, vec![(9, 10, 0, false), (19, 20, 3, false)]);
         // 需要もそのまま送る（BDS: 需要 10 の粘土 10 → buyA 14・buyCountA 10・demand 10）
         st.offers[0].demand = 10;
-        let c = client_offers_nbt(&st, [-25, 0], 0, 0, &t, &blocks);
+        let c = client_offers_nbt(&st, [-25, 0], 0, &t, &blocks);
         let Some(Value::List(_, l)) = c.get("Recipes") else { panic!() };
         let Value::Compound(r) = &l[0] else { panic!() };
         let Some(Value::Compound(a)) = r.get("buyA") else { panic!() };

@@ -760,8 +760,8 @@ pub fn stats() -> engine::Stats {
 ///   （牛 1.5 → 1.95 → 2.45・落ちている物 1.5 → 1.625 → 2.125・人 1.5 → 1.8 → 2.3。上向きは足もとを上の面へ）。
 /// - 村人（pushable だけ）・NPC（pushable も pushable_by_block も無い）も押された。止めるのは pushable の
 ///   is_pushable_by_piston: false だけにした（バニラには無い。推測: BDS もこれで止まる）。
-/// - 人: BDS は本人へ自分の MoveActorAbsolute を送る（位置だけ。クライアントは自分でも押されて動く）。
-///   本人がそこへ動かないときは CorrectPlayerMovePrediction で直す（karo は動きの検査が MovePlayer で直す）。
+/// - 人: クライアントが自分で押されて動く。本人へは何も送らず（12/23 #1628 で測った。MoveActorAbsolute は 0 回）、
+///   本人がそこへ動かないときだけ CorrectPlayerMovePrediction で直す（anticheat::movement::shove_step）。
 /// - 先にブロックがあるとき（12/23 #1610）: トロッコ・防具立て・人・落ちた物はその手前で止まる。モブとボートは先のブロックの中まで押され、
 ///   次の tick に戻って、押したブロックに埋まったまま止まる（physics::shove_delta・depen）。
 /// - 縮むとき、頭の前にいたものは戻らない（粘着ピストンでも）。引かれるブロックの先にいるものは押す。
@@ -962,7 +962,6 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
             s.shoved = Some((ax, sg, p[ax], s.tick));
             // チート対策に押された分を伝える（昇降機で押し上げられて「飛ぶ」と戻されていた #1581）
             crate::game::anticheat::movement::note_shove(s, ax, dv);
-            s.queue(crate::proto::packets_cmd::move_actor_absolute(s.runtime_id, p, 1));
             s.push_moved();
         }
     }

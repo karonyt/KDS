@@ -1998,7 +1998,7 @@ mod cartography_tests {
         let emerald = t.by_name("minecraft:emerald").expect("エメラルド").id;
         let st_ = |id, count| Stack { id, meta: 0, count, block_rid: 0, nbt: None, stack_id: 0 };
         let offer = Offer { a: st_(wheat, 20), b: None, sell: st_(emerald, 1), uses: 0, max_uses: 16, tier: 0, trader_exp: 2, reward_exp: true, demand: 0, mult: 0.05, mult_b: 0.0 };
-        let tr = OpenTrade { villager: 1, window: 2, offers: vec![(0, offer)], exp: 0, rep: 0 };
+        let tr = OpenTrade { villager: 1, window: 2, offers: vec![(0, offer)], exp: 0 };
         for (put, consume, ok) in [(20u8, true, true), (20, false, true), (19, false, false), (19, true, false)] {
             let mut inv = PlayerInventory::default();
             let a = inv.set(Inv::Ui, 4, Some(st_(wheat, put)));

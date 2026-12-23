@@ -459,6 +459,8 @@ pub struct Session {
     pub client_tick: u64,
     /// ピストンに押した（軸・向き・押した先の座標・tick）。クライアントが押されずに来たら、その軸だけ押した先へ直す
     pub shoved: Option<(usize, f32, f32, u64)>,
+    /// 押した先への直しを最後に送った tick
+    pub shove_fix: u64,
     /// ping を測っている（送った値・時刻・知らせる人）と、最後に測った ms
     pub ping_wait: Vec<(i64, std::time::Instant, crate::nethernet::server::ConnId)>,
     pub ping_ms: Option<f32>,
@@ -623,6 +625,7 @@ impl Session {
             tick: 0,
             client_tick: 0,
             shoved: None,
+            shove_fix: 0,
             ping_wait: vec![],
             ping_ms: None,
             container: None,
@@ -1023,22 +1026,26 @@ impl Session {
                 let client_sent = h.position;
                 // チート対策: 送られた位置を確かめる（戻したらサーバーの位置。src/game/anticheat/movement.rs）
                 let (flags0, ctick0) = rest.as_ref().map(|x| (x.2, x.3)).unwrap_or((0, self.client_tick));
-                // ピストンに押されたのに、クライアントがまだ押される前の位置から来る: BDS 1.26.70.3 と同じく、入力が来るたびに
-                // CorrectPlayerMovePrediction（押した先・delta (0,-0.0784,0)・地面）で直す（gt-join-2670 で止まったボットを押して測った:
-                // MoveActorAbsolute 1〜2 回のあと、入力ごとに 1 つ・ボットが直らない間ずっと）。前は押した先を捨ててクライアントの位置を
-                // 受け入れていた（2.5 ブロック以内は受け入れる）ので、クライアントが自分で押されないと押されなかった。
-                // 押す向きの軸が押した先に届いたら終わり（歩いて先へ行った人は直さない）。2 秒たっても直らなければあきらめる
+                // ピストンに押されたのに、クライアントがまだ押される前の位置から来る: 押した先にいるものとして扱い、BDS と同じ間合いで
+                // CorrectPlayerMovePrediction を送る（movement::shove_step）。前はクライアントの位置を受け入れて、押されないことがあった（12/14）
                 let mut h = h;
                 if let Some((ax, sg, tgt, t0)) = self.shoved {
-                    if self.tick > t0 + 40 || self.dead || self.body.riding.is_some() || self.dim_changing.is_some() {
-                        self.shoved = None;
-                    } else if (h.position[ax] - tgt) * sg < -0.02 {
-                        let mut fixed = h.position;
-                        fixed[ax] = tgt;
-                        self.queue(crate::proto::packets_cmd::correct_player_move(fixed, [0.0, -0.0784, 0.0], self.pitch, self.yaw, true, ctick0));
+                    use super::anticheat::movement::{shove_eye, shove_step, supported, ShoveStep};
+                    let mut fixed = h.position;
+                    fixed[ax] = tgt;
+                    let lost = self.dead || self.body.riding.is_some() || self.dim_changing.is_some()
+                        // 上へ押された人が、もう床の無い所へ歩いて出た（落ちているのを引き上げない）
+                        || ax == 1 && sg > 0.0 && self.tick >= t0 + 4 && !supported(shared, self.dim, fixed);
+                    let step = if lost { ShoveStep::Done } else { shove_step((h.position[ax] - tgt) * sg, self.tick, t0, self.shove_fix) };
+                    if matches!(step, ShoveStep::Fix | ShoveStep::FixOnce) {
+                        self.queue(crate::proto::packets_cmd::correct_player_move(shove_eye(fixed), [0.0, -0.0784, 0.0], self.pitch, self.yaw, true, ctick0));
+                        self.shove_fix = self.tick;
+                    }
+                    if step != ShoveStep::Done {
                         self.position = fixed;
                         h.position = fixed;
-                    } else {
+                    }
+                    if matches!(step, ShoveStep::Done | ShoveStep::FixOnce) {
                         self.shoved = None;
                     }
                 }
