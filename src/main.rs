@@ -845,13 +845,21 @@ fn main() -> std::io::Result<()> {
                         let me = key(s);
                         let dups: Vec<ConnId> = sessions
                             .iter()
-                            .filter(|(o, x)| **o != id && x.state != State::Closed && x.state != State::NetworkSettings && x.state != State::Login && key(x) == me)
+                            // 切ったばかりでまだ残っている接続（Closed）も含める
+                            .filter(|(o, x)| **o != id && !x.handed_over && x.state != State::NetworkSettings && x.state != State::Login && key(x) == me)
                             .map(|(o, _)| *o)
                             .collect();
                         for d in &dups {
+                            // 手の中の物（カーソル・作業の枠・取引の材料）を持ち物へ戻してから保存する（抜けたときと同じ）
+                            players::return_ui_items(&mut sessions, &shared, *d, &mut outbox, &mut ents);
                             let Some(old) = sessions.get_mut(d) else { continue };
                             eprintln!("二重ログイン: {} の前の接続 conn={d} を切る（新しい接続 conn={id}）", old.identity.display_name);
                             old.save_data(&shared);
+                            // ここから先の保存は新しい接続がする
+                            old.handed_over = true;
+                            if old.state == State::Closed {
+                                continue;
+                            }
                             let k = old.kick("disconnectionScreen.loggedinOtherLocation");
                             old.queue(k);
                             if let Some(b) = old.take_batch() {
@@ -1379,6 +1387,26 @@ impl Encoder {
     }
 }
 
+/// 入れ替えの前にこちらから閉じた画面の「閉じた」が、もう届いていれば返事をする（返事が無いと、クライアントは次の画面を出さない）。
+/// まだの分は、入口が取っておいた「閉じた」と、引き継いだ番号（Stash::closed）で次の本体が返事をする。
+/// 待たない: 待つ間に届いた動き・設置・文字は、この本体ではもう扱えない（知らせたあとに届いた物は、入口が次の本体のために取っておく）
+fn answer_closed(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, shared: &Arc<Shared>) {
+    for s in sessions.values_mut() {
+        s.leaving = true;
+    }
+    for ev in net.poll(Duration::ZERO) {
+        // 抜けた・入ってきたは見ない: 入口が覚えていて、次の本体がつないだときに片付く
+        let Ev::Net(NetEvent::Packet(id, data)) = ev else { continue };
+        let Some(s) = sessions.get_mut(&id).filter(|s| s.state == State::InGame) else { continue };
+        for b in s.handle_batch(shared, &data) {
+            net.send(id, &b);
+        }
+        if let Some(b) = s.take_batch() {
+            net.send(id, &b);
+        }
+    }
+}
+
 /// 本体を入れ替える: 引き継ぎを入口に預け、クライアントからほかの人と物を消し、全部保存して、新しい本体へ exec する。
 fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, shared: &Arc<Shared>, ents: &karo_server::game::entities::Entities, handoff_ents: &std::path::Path) {
     let t = Instant::now();
@@ -1386,11 +1414,15 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
     let ids = ents.all_ids();
     let others: Vec<(u64, [u8; 16])> = sessions.values().filter(|s| s.state == State::InGame).map(|s| (s.runtime_id, s.uuid)).collect();
     for (&id, s) in sessions.iter_mut() {
-        let Some(st) = s.stash(&shared) else {
+        if s.handed_over {
+            // 同じ人の新しい接続がもうある: 次の本体へ引き継がない
+            net.disconnect(id);
+            continue;
+        }
+        if s.stash(shared).is_none() {
             // ログインの途中の人は入口が切る
             continue;
-        };
-        net.stash(id, &st);
+        }
         // karo.display のボスバー（仮の slime）・仮の目的・仮の NPC と、ほかのボスバーも消す。新しい本体は覚えていないので、
         // 残すとアドオンが出し直した分と 2 本重なる（#1578 12/20 ゲートの「この階の討伐」）。
         // 12/21 運営「ボスバーが出ている状態で入れ替えるとボスバーが増殖する」: 前はボス（エンティティ）を RemoveActor で
@@ -1421,6 +1453,18 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
         }
     }
     net.flush();
+    answer_closed(net, sessions, shared);
+    for (&id, s) in sessions.iter() {
+        if let Some(st) = s.stash(shared) {
+            net.stash(id, &st);
+        }
+    }
+    // 送る物はここまで。入口にはここで知らせ、このあと届いた物（画面の「閉じた」・動き）を次の本体のために取っておいてもらう。
+    // 前は保存のあとに知らせていて、保存している間（Earth で 0.4〜0.7 秒）に届いた物がなくなっていた
+    if let Net::Gate { c, .. } = net {
+        c.send(karo_server::gate::DETACH, 0, &[]);
+        c.flush();
+    }
     for s in sessions.values() {
         s.save_data(shared);
     }
@@ -1433,10 +1477,6 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
     match ents.handoff_save(handoff_ents, shared, true) {
         Ok(n) => eprintln!("karo-server: 落ちている物など {n} 個を次の本体へ"),
         Err(e) => eprintln!("karo-server: 落ちている物を書けない: {e}"),
-    }
-    if let Net::Gate { c, .. } = net {
-        c.send(karo_server::gate::DETACH, 0, &[]);
-        c.flush();
     }
     eprintln!("karo-server: 保存まで {:?}。新しい本体を起こす", t.elapsed());
     // ディスク上の本体（入れ替えたファイル）を同じ引数・環境で起こし直す。PID は変わらない（systemd から見て同じ）

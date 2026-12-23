@@ -513,6 +513,14 @@ impl Engine {
 
     /// 動きを全部終わらせる（保存の前）
     pub fn finish_moves(&mut self, t: &Table, w: &mut dyn World) {
+        // 中身のある物（シュルカーボックスなど）を壊そうとしているピストンは、まだ何も動かしていなければ取りやめる。
+        // 保存のときは開いている画面・ホッパーの分を書き戻せないので、中身が古い形では落とさない。信号が続いていれば、起きたあとに伸び直す
+        let now = self.now;
+        let hold: Vec<P> = self.moves.iter().filter(|(_, m)| m.step == 0 && m.breaks.iter().any(|(_, r)| t.flags(*r) & HAS_BE != 0)).map(|(p, _)| *p).collect();
+        for p in hold {
+            self.moves.remove(&p);
+            self.touch(now + 1, p);
+        }
         for _ in 0..4 {
             let ps: Vec<P> = self.moves.keys().copied().collect();
             if ps.is_empty() {

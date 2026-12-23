@@ -916,7 +916,9 @@ fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session
         if !super::command_block::may_edit(&sessions[&id]) {
             return false;
         }
-        close_container(c, bw, sessions, id, out, true);
+        if !ready_screen(c, bw, sessions, id, out) {
+            return true;
+        }
         let w = bw.window();
         if super::command_block::on_use(shared, sessions, id, p, w, out) {
             sessions.get_mut(&id).unwrap().container = Some(OpenRef { pos: p, window: w, ty: super::command_block::CONTAINER_TYPE });
@@ -932,7 +934,9 @@ fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session
         if let Some(be) = super::structure_block::ensure(shared, sessions, out, p) {
             out.push(id, block_actor_data(p, &be));
         }
-        close_container(c, bw, sessions, id, out, true);
+        if !ready_screen(c, bw, sessions, id, out) {
+            return true;
+        }
         let w = bw.window();
         out.push(id, crate::proto::packets::container_open(w, 14, p, -1));
         sessions.get_mut(&id).unwrap().container = Some(OpenRef { pos: p, window: w, ty: 14 });
@@ -958,7 +962,9 @@ fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session
         _ => None,
     };
     if let Some(ty) = station {
-        close_container(c, bw, sessions, id, out, true);
+        if !ready_screen(c, bw, sessions, id, out) {
+            return true;
+        }
         let w = bw.window();
         let shelves = if n == "enchanting_table" { bookshelves(c, p) } else { 0 };
         let me = sessions.get_mut(&id).unwrap();
@@ -980,7 +986,9 @@ fn activate(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session
         return true;
     }
     if n == "crafting_table" || c.shared.tables.workbenches.contains(n) {
-        close_container(c, bw, sessions, id, out, true);
+        if !ready_screen(c, bw, sessions, id, out) {
+            return true;
+        }
         let w = bw.window();
         let me = sessions.get_mut(&id).unwrap();
         me.container = Some(OpenRef { pos: p, window: w, ty: 1 });
@@ -1163,10 +1171,12 @@ fn load(c: &Ctx, bw: &mut BlockWorld, p: [i32; 3], rid: u32, be_id: &'static str
 
 #[allow(clippy::too_many_arguments)]
 fn open_container(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], rid: u32, be_id: &'static str, out: &mut Outbox) {
-    if sessions[&id].container.is_some_and(|r| r.pos == p) {
+    if crate::java::is_java(id) && sessions[&id].container.is_some_and(|r| r.pos == p) {
         return;
     }
-    close_container(c, bw, sessions, id, out, true);
+    if !ready_screen(c, bw, sessions, id, out) {
+        return;
+    }
     let shared = c.shared;
     let key = load(c, bw, p, rid, be_id);
     let w = bw.window();
@@ -1209,10 +1219,12 @@ static ENDER_VIEWERS: std::sync::Mutex<Option<HashMap<(i32, [i32; 3]), u32>>> = 
 
 /// エンダーチェスト: その人の中身（PlayerInventory.ender）を 27 か所の窓で見せる。中身は閉じるときに戻す（動かすたびにも写す）
 fn open_ender(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], out: &mut Outbox) {
-    if sessions[&id].container.is_some_and(|r| r.pos == p) {
+    if crate::java::is_java(id) && sessions[&id].container.is_some_and(|r| r.pos == p) {
         return;
     }
-    close_container(c, bw, sessions, id, out, true);
+    if !ready_screen(c, bw, sessions, id, out) {
+        return;
+    }
     let w = bw.window();
     let me = sessions.get_mut(&id).unwrap();
     let items = me.inv.ender.clone();
@@ -1292,14 +1304,67 @@ fn open_anim(c: &Ctx, sessions: &HashMap<ConnId, Session>, parts: &[[i32; 3]], b
     }
 }
 
+/// 新しい画面を開く前に必ず通す。false なら何も開かない（Session::screen_gate）。
+/// true のとき、前の画面の扱いはもう残っていない（2 つの画面が同じ inv.opened を指すことは無い）
+fn ready_screen(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox) -> bool {
+    use crate::game::session::ScreenGate;
+    // Java は「開く」だけで前の画面が置き換わる（返事を待たない）
+    if crate::java::is_java(id) {
+        if let Some(me) = sessions.get_mut(&id) {
+            if me.trading.take().is_some() {
+                me.return_trade_inputs(c.shared);
+            }
+        }
+        close_container(c, bw, sessions, id, out, true);
+        return true;
+    }
+    let Some(me) = sessions.get_mut(&id) else { return false };
+    match me.screen_gate() {
+        ScreenGate::Free => true,
+        ScreenGate::Wait => false,
+        ScreenGate::Stale => {
+            eprintln!("{}: 開いたままの扱いの画面を片付けて、次の画面を開く（ブロック {:?}・モブ {:?}・取引 {}・持ち物 {}）", me.identity.display_name, me.container, me.entity_inv, me.trading.is_some(), me.inv_opened);
+            // クライアントに画面は無いので、閉じる合図は送らない（送ると、返事の前に次の ContainerOpen が並ぶ）。
+            // 「閉じた」の返事を待ったままのクライアントは次の画面を出さないので、返事だけは先に送る
+            let open = [me.container.map(|r| r.window), me.entity_inv.map(|e| e.1), me.trading.as_ref().map(|t| t.window), me.inv_opened.then_some(0)];
+            for w in std::mem::take(&mut me.closed).into_iter().chain(open.into_iter().flatten()) {
+                out.push(id, pk::container_close(w, 247, false));
+            }
+            me.inv_opened = false;
+            if me.trading.take().is_some() {
+                me.return_trade_inputs(c.shared);
+            }
+            me.return_grid(c.shared);
+            crate::game::mobs::ride::end_entity_screen(me, id, out, false);
+            close_container(c, bw, sessions, id, out, false);
+            true
+        }
+    }
+}
+
+/// ready_screen を、ブロックの外（モブの持ち物・取引・自分の持ち物）から呼ぶ
+pub(crate) fn ready_screen_for(shared: &Shared, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox) -> bool {
+    let Some(dim) = sessions.get(&id).map(|s| s.dim) else { return false };
+    let _dim = super::dim::enter(dim);
+    // ワールドが無い（単体試験だけ）なら、片付けるブロックの画面も無い
+    let Some(c) = Ctx::new(shared) else {
+        return sessions.get_mut(&id).is_some_and(|s| s.screen_gate() == crate::game::session::ScreenGate::Free);
+    };
+    let mut bw = shared.bw().lock().unwrap();
+    ready_screen(&c, &mut bw, sessions, id, out)
+}
+
 /// 閉じる。server_side なら閉じる合図もこちらから送る。
 fn close_container(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox, server_side: bool) {
     let Some(me) = sessions.get_mut(&id) else { return };
-    // これから別の画面を開く: モブ・乗り物の持ち物を開いた扱いが残っていれば、先に終わらせる
+    // モブ・乗り物の持ち物を開いた扱いが残っていれば、先に終わらせる
     if server_side {
-        crate::game::mobs::ride::end_entity_screen(me, id, out);
+        crate::game::mobs::ride::end_entity_screen(me, id, out, true);
     }
     let Some(r) = me.container.take() else { return };
+    if server_side {
+        me.closing_sent(r.window);
+    }
     if me.inv.ender_open {
         if server_side {
             out.push(id, pk::container_close(r.window, r.ty, true));
@@ -1403,6 +1468,7 @@ fn anvil_used(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out:
             // 壊れた: 閉じて空気に
             if let Some(me) = sessions.get_mut(&id) {
                 me.container = None;
+                me.closing_sent(r.window);
                 out.push(id, pk::container_close(r.window, r.ty, true));
             }
             put(c, sessions, out, r.pos, c.shared.air);

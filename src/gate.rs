@@ -291,6 +291,9 @@ pub struct Stash {
     pub dim: i32,
     /// クライアントのキャッシュ（blob）が有効（ClientCacheStatus は入るときにしか来ないので引き継ぐ。12/21 に後ろへ足した）
     pub blob_cache: bool,
+    /// 前の本体がこちらから閉じて、クライアントの「閉じた」をまだ受け取っていない画面の番号。次の本体が代わりに返事をする。
+    /// None = 前の本体が、この項目の無い版だった（12/23 に後ろへ足した）
+    pub closed: Option<Vec<u8>>,
 }
 
 const STASH_MAGIC: &[u8; 4] = b"KST1";
@@ -314,6 +317,11 @@ impl Stash {
         b.push(self.moved as u8);
         b.extend_from_slice(&self.dim.to_le_bytes());
         b.push(self.blob_cache as u8);
+        if let Some(v) = &self.closed {
+            let v = &v[..v.len().min(u8::MAX as usize)];
+            b.push(v.len() as u8);
+            b.extend_from_slice(v);
+        }
         b
     }
 
@@ -341,7 +349,8 @@ impl Stash {
         let moved = take(&mut o, 1).is_some_and(|b| b[0] != 0);
         let dim = take(&mut o, 4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
         let blob_cache = take(&mut o, 1).is_some_and(|b| b[0] != 0);
-        Some(Self { compression, threshold, runtime_id, uuid, chunk_radius, login, transport_key: (!key.is_empty()).then_some(key), catalog, proto, moved, dim, blob_cache })
+        let closed = take(&mut o, 1).map(|b| b[0] as usize).and_then(|n| take(&mut o, n).map(|b| b.to_vec()));
+        Some(Self { compression, threshold, runtime_id, uuid, chunk_radius, login, transport_key: (!key.is_empty()).then_some(key), catalog, proto, moved, dim, blob_cache, closed })
     }
 }
 
@@ -351,14 +360,21 @@ mod tests {
 
     #[test]
     fn stash_round_trip() {
-        let s = Stash { compression: true, threshold: 256, runtime_id: 42, uuid: [7; 16], chunk_radius: 12, login: vec![1, 2, 3], transport_key: Some("k".into()), catalog: 5, proto: 2259, moved: true, dim: 1, blob_cache: true };
+        let s = Stash { compression: true, threshold: 256, runtime_id: 42, uuid: [7; 16], chunk_radius: 12, login: vec![1, 2, 3], transport_key: Some("k".into()), catalog: 5, proto: 2259, moved: true, dim: 1, blob_cache: true, closed: Some(vec![7, 0]) };
         let d = Stash::decode(&s.encode()).unwrap();
         assert_eq!((d.runtime_id, d.chunk_radius, d.login, d.transport_key, d.proto), (42, 12, vec![1, 2, 3], Some("k".into()), 2259));
         assert_eq!((d.moved, d.dim, d.blob_cache), (true, 1, true));
-        // 古い形（後ろの 6 バイトが無い）も読める
+        assert_eq!(d.closed, Some(vec![7, 0]));
+        // 閉じた画面が無い・項目が無い、を区別する
+        for c in [None, Some(vec![])] {
+            assert_eq!(Stash::decode(&Stash { closed: c.clone(), ..s.clone() }.encode()).unwrap().closed, c);
+        }
+        // 古い形（後ろの 3 バイト = closed が無い。さらに 6 バイト無い）も読める
         let e = s.encode();
-        let old = Stash::decode(&e[..e.len() - 6]).unwrap();
-        assert_eq!((old.moved, old.dim, old.proto, old.blob_cache), (false, 0, 2259, false));
+        let old = Stash::decode(&e[..e.len() - 3]).unwrap();
+        assert_eq!((old.moved, old.dim, old.blob_cache, old.closed), (true, 1, true, None));
+        let old = Stash::decode(&e[..e.len() - 9]).unwrap();
+        assert_eq!((old.moved, old.dim, old.proto, old.blob_cache, old.closed), (false, 0, 2259, false, None));
     }
 
     #[test]

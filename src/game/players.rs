@@ -817,7 +817,8 @@ pub fn process(
                     super::mobs::ride::inventory_changed(ents, sessions, shared, id, closed, out);
                 }
                 Event::MountInv(own) => {
-                    if !super::mobs::ride::open_ridden_inventory(ents, sessions, shared, id, out) && own {
+                    let mount = sessions[&id].block_seat.is_none() && super::mobs::ride::open_ridden_inventory(ents, sessions, shared, id, out);
+                    if !mount && own && super::blocks::ready_screen_for(shared, sessions, id, out) {
                         // 統合版: 持ち物の無い乗り物（ボート・ブタ・飼っていない馬など）では自分の持ち物を開く（前と同じ）
                         let s = sessions.get_mut(&id).unwrap();
                         if !s.inv_opened {
@@ -997,18 +998,23 @@ pub fn close_screens_all(sessions: &mut HashMap<ConnId, Session>, shared: &super
     let ids: Vec<ConnId> = sessions.iter().filter(|(_, s)| s.state == State::InGame).map(|(&id, _)| id).collect();
     for id in ids {
         if let Some(s) = sessions.get_mut(&id) {
-            if let Some(t) = s.trading.take() {
-                out.push(id, pk::container_close(t.window, 0, true));
-            }
-            if let Some((_, w)) = s.entity_inv {
-                out.push(id, pk::container_close(w, 0, true));
-            }
-            if s.inv_opened {
-                s.inv_opened = false;
-                out.push(id, pk::container_close(0, 0xff, true));
-            }
+            close_own_screens(s, id, out);
         }
         return_ui_items(sessions, shared, id, out, ents);
+    }
+}
+
+/// ブロックでない画面（取引・モブの持ち物・自分の持ち物）を、こちらから閉じる
+pub(crate) fn close_own_screens(s: &mut Session, id: ConnId, out: &mut Outbox) {
+    if let Some(t) = s.trading.take() {
+        s.closing_sent(t.window);
+        out.push(id, pk::container_close(t.window, 0, true));
+    }
+    super::mobs::ride::end_entity_screen(s, id, out, true);
+    if s.inv_opened {
+        s.inv_opened = false;
+        s.closing_sent(0);
+        out.push(id, pk::container_close(0, 0xff, true));
     }
 }
 

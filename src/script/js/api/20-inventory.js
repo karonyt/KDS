@@ -529,10 +529,12 @@
             // BDS 1.26.66 で撮った順と文: 最大より上 → 道具に合わない → 今のと両立しない。レベル 0 は何もしない
             this._arg(e);
             const d0 = this._def(e?.type);
-            if (e.level > d0[2]) throw ierr("EnchantmentLevelOutOfBoundsError", `When trying to create enchantment instance - Tyring to set enchantment level to ${e.level}, range for type ${d0[1]} is [0 - ${d0[2]}].`);
+            // KDS 独自: 最大より上のレベルも付けられる（/enchant と同じ。上限は NBT の i16）。BDS は最大より上で投げるので、
+            // /enchant で付けた品をアドオンが作り直せず、サーバー移動・バックパック・ショップなどで戻せなかった
+            if (e.level > 32767) throw ierr("EnchantmentLevelOutOfBoundsError", `When trying to create enchantment instance - Tyring to set enchantment level to ${e.level}, range for type ${d0[1]} is [0 - ${d0[2]}].`);
             if (!(e.level >= 1)) return;
             if (!this._fits(d0)) throw ierr("EnchantmentTypeNotCompatibleError", `Enchantment of type ${d0[1]} is not compatible with item.`);
-            if (!this._can(e)) throw ierr("EnchantmentLevelOutOfBoundsError", `When trying to add enchantment instance - Tyring to set enchantment level to ${e.level}, range for type ${d0[1]} is [0 - ${d0[2]}].`);
+            if (!this._mix(d0)) throw ierr("EnchantmentLevelOutOfBoundsError", `When trying to add enchantment instance - Tyring to set enchantment level to ${e.level}, range for type ${d0[1]} is [0 - ${d0[2]}].`);
             const d = enchTable().get(enchName(e.type));
             // もう付いている種類は高い方が残る（BDS 1.26.70.3: ダメージ増加 3 に 2 を足しても 3）
             const had = this._list().find(([id]) => id === d[0]);

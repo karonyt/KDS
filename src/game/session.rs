@@ -352,6 +352,50 @@ pub const PENDING_OFFHAND: usize = 1000;
 /// pending_slots の防具（+0〜3）
 pub const PENDING_ARMOR: usize = 1001;
 
+/// 開いた扱いの画面が残っていても、これだけたってから触ってきたら開き直す（tick）
+const SCREEN_STALE: u64 = 40;
+/// こちらから閉じたあと、返事を待つ長さ（tick。返事が来ないクライアントのため）
+const CLOSE_WAIT: u64 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ScreenGate {
+    /// 開いてよい
+    Free,
+    /// 何もしない（別の画面を開いている・閉じる返事を待っている）
+    Wait,
+    /// 開いた扱いだけが残っている: 片付けてから開く
+    Stale,
+}
+
+fn screen_gate(open: bool, tick: u64, at: u64, closing: u64) -> ScreenGate {
+    if closing > tick {
+        ScreenGate::Wait
+    } else if !open {
+        ScreenGate::Free
+    } else if tick.saturating_sub(at) < SCREEN_STALE {
+        ScreenGate::Wait
+    } else {
+        ScreenGate::Stale
+    }
+}
+
+#[cfg(test)]
+mod screen_gate_tests {
+    use super::*;
+
+    #[test]
+    fn one_screen_at_a_time() {
+        assert_eq!(screen_gate(false, 100, 0, 0), ScreenGate::Free);
+        // 開いた直後にもう一度・別の物に触っても、何もしない
+        assert_eq!(screen_gate(true, 100, 100, 0), ScreenGate::Wait);
+        assert_eq!(screen_gate(true, 139, 100, 0), ScreenGate::Wait);
+        assert_eq!(screen_gate(true, 140, 100, 0), ScreenGate::Stale);
+        // こちらから閉じた: 返事か期限まで待つ
+        assert_eq!(screen_gate(false, 100, 0, 101), ScreenGate::Wait);
+        assert_eq!(screen_gate(false, 101, 0, 101), ScreenGate::Free);
+    }
+}
+
 pub struct Session {
     pub state: State,
     pub codec: BatchCodec,
@@ -466,6 +510,18 @@ pub struct Session {
     pub ping_ms: Option<f32>,
     /// 開いている入れ物・作業台
     pub container: Option<super::blocks::OpenRef>,
+    /// いまの画面を開いた tick（screen_gate）
+    screen_at: u64,
+    /// こちらから画面を閉じた: クライアントの返事（ContainerClose）を待つ期限の tick。0 = 待っていない
+    pub(crate) closing: u64,
+    /// こちらから閉じて、まだ「閉じた」が来ていない画面の番号（本体が入れ替わるときは次の本体へ引き継ぐ）
+    pub closed: Vec<u8>,
+    /// 本体が入れ替わる直前: 「閉じた」だけを読み、ほかは読まない
+    pub leaving: bool,
+    /// 同じ人の新しい接続へデータを渡し終えた（保存はもう新しい接続がする）
+    pub handed_over: bool,
+    /// 引き継いだ直後に、ContainerClose についてクライアントが警告してきた数
+    close_warns: u32,
     /// 同じクリックを 2 度扱わない（tick, 位置, 面）
     last_use: (u64, [i32; 3], u8, bool),
     /// 経験値・タグ・出現地点・霧（world_state.rs）
@@ -636,6 +692,12 @@ impl Session {
             bookshelves: 0,
             enchant_offer: vec![],
             last_use: (u64::MAX, [0; 3], 0, false),
+            screen_at: 0,
+            closing: 0,
+            closed: vec![],
+            leaving: false,
+            handed_over: false,
+            close_warns: 0,
             extra: Default::default(),
             body: Default::default(),
             login_raw: vec![],
@@ -760,6 +822,9 @@ impl Session {
         for p in packets {
             let mut r = Reader::new(&p);
             let Ok(pid) = batch::read_header(&mut r) else { continue };
+            if self.leaving && pid != pk::id5::CONTAINER_CLOSE {
+                continue;
+            }
             if self.state == State::InGame && !super::anticheat::packets::allow(self, pid) {
                 continue;
             }
@@ -1414,7 +1479,16 @@ impl Session {
                 // PacketViolationWarning: クライアントが「このパケットはおかしい」と言ってきた
                 let (t, sev, pid) = (r.vari32()?, r.vari32()?, r.vari32()?);
                 let ctx = r.string().unwrap_or_default();
-                eprintln!("警告(クライアント): {} type={t} severity={sev} packet={pid} {ctx}", self.identity.display_name);
+                // 引き継いだ直後の 60 秒は answer_closed の返事に 1 つずつ言ってくるかもしれない: 1・10・100 件目だけ書く
+                let mut nth = String::new();
+                if self.resumed && ctx.contains("ContainerClosePacket") && super::players::uptime_secs() < 60.0 {
+                    self.close_warns += 1;
+                    if !matches!(self.close_warns, 1 | 10 | 100) {
+                        return Ok(());
+                    }
+                    nth = format!("（引き継いでから {} 件目）", self.close_warns);
+                }
+                eprintln!("警告(クライアント): {} type={t} severity={sev} packet={pid} {ctx}{nth}", self.identity.display_name);
             }
             (State::Spawning | State::InGame, 312) => {
                 // ServerBoundLoadingScreen: type（1 始まり・2 終わり）・番号。終わったら次元の変更も終わり・入った直後の無敵も終わり
@@ -1450,45 +1524,42 @@ impl Session {
                 }
                 // 乗っている間は乗り物・動物の持ち物（チェスト付きボート・馬など）を開く。開けない乗り物なら自分の持ち物（players.rs）。
                 // BDS 1.26.70.3: チェスト付きボートに乗って Interact 6 を送ると、相手が自分でもボートでもボートのチェスト（種類 0）が開く（12/18 #1574）
-                if action == 6 && !self.inv_opened && self.body.riding.is_some() && self.block_seat.is_none() && self.entity_inv.is_none() {
+                // 自分の持ち物も players.rs で開く（同じ tick に届いた「閉じた」を先に済ませてから）
+                if action == 6 {
                     self.events.push(Event::MountInv(true));
-                } else if action == 6 && !self.inv_opened {
-                    self.inv_opened = true;
-                    let p = self.position;
-                    self.queue(pk::container_open(0, 0xff, [p[0] as i32, p[1] as i32, p[2] as i32], self.runtime_id as i64));
                 }
             }
             (State::InGame, pk::id5::CONTAINER_CLOSE) => {
-                let (mut window, mut ty) = pk::read_container_close(r)?;
-                // 255 = クライアントが画面を開けなかった・もう閉じている。BDS 1.26.70.3 は、いま開いている画面を閉じた扱いにして、その番号で
-                // 返す（12/23 #1610）。前は捨てていて「開いたまま」が残り、次からトロッコなどの持ち物が何も言わずに開かなくなった
-                // （ブロックの入れ物は、開く前に前の画面を閉じるので直っていた）
-                if window == 255 {
-                    if let Some(c) = &self.container {
-                        (window, ty) = (c.window, c.ty);
-                    } else if let Some((_, w)) = self.entity_inv {
-                        window = w;
-                    } else if let Some(t) = &self.trading {
-                        window = t.window;
-                    }
-                }
-                if self.container.is_some_and(|c| c.window == window) {
+                let (mut window, _) = pk::read_container_close(r)?;
+                self.closing = 0;
+                let closed = std::mem::take(&mut self.closed);
+                // どの番号でも、いま開いている画面を閉じて、その番号・種類 247（無し）で返す（BDS 1.26.70.3: 今の番号・ひとつ前の番号・0・255 で測った。
+                // 12/23）。前は番号が合わないと開いた扱いが残り、次の入れ物を「閉じる＋開く」の続けて送る形にしていた
+                if let Some(c) = self.container {
+                    window = c.window;
                     // 作業台・金床・砥石などを閉じた: 置いたままの物とカーソルの物を持ち物へ戻す（下の持ち物の画面と同じ）
                     self.return_grid(shared);
                     self.events.push(Event::Block(super::blocks::BlockEv::ContainerClosed));
-                } else if self.entity_inv.is_some_and(|e| e.1 == window) {
-                    // モブの持ち物を閉じた: 中身を戻す（ride.rs）
+                } else if let Some((_, w)) = self.entity_inv {
+                    window = w;
+                    // モブの持ち物を閉じた: 手の中の物を持ち物へ、中身をモブへ戻す（ride.rs）
+                    self.return_grid(shared);
                     self.events.push(Event::EntityInv(true));
-                } else if self.trading.as_ref().is_some_and(|t| t.window == window) {
-                    // 取引の画面を閉じた: 材料の場所（UI の 4・5）に残った物を持ち物へ戻す
-                    self.trading = None;
+                } else if let Some(t) = self.trading.take() {
+                    window = t.window;
+                    // 取引の画面を閉じた: 材料の場所（UI の 4・5）と手の中に残った物を持ち物へ戻す
                     self.return_trade_inputs(shared);
+                    self.return_grid(shared);
                 } else {
                     self.inv_opened = false;
                     // 持ち物の画面（2×2 の格子）を閉じた
                     self.return_grid(shared);
                 }
-                self.queue(pk::container_close(window, ty, false));
+                // こちらから閉じた画面の分は、その番号でも返す（取引の画面を閉じたクライアントは、番号をいつも 255 と言う）
+                for w in closed.into_iter().filter(|&w| w != window) {
+                    self.queue(pk::container_close(w, 247, false));
+                }
+                self.queue(pk::container_close(window, 247, false));
             }
             (State::Spawning | State::InGame, super::maps::ID_INFO_REQUEST) => {
                 // MapInfoRequest: 手に持った地図・額縁の地図の中身を求めてきた（maps.rs）。
@@ -1798,6 +1869,55 @@ impl Session {
     /// クライアントの持ち物にも出なかった（12/20 #1605 の候補）。
     /// 金床・鍛冶台・エンチャント台・砥石・石切台・製図台・機織り機の材料の場所（UI 1〜17・51〜53）も同じ（前は作業台の格子だけ戻し、
     /// 金床に残した材料が見えなくなって、次に金床を開いても別の物を置けなかった）。出来上がりの見本（50）は本物ではないので触らない
+    /// 新しい画面を開いてよいか（統合版）。
+    /// BDS 1.26.70.3 は、何かの画面を開いている間はほかの画面を開かず、何も送らない（12/23 に入れ物・作業台・持ち物・取引・トロッコで測った）。
+    /// こちらから閉じたあとは、クライアントの返事が来るまで開かない: 返事の前に ContainerOpen を送ると、クライアントは画面を出さないことがある
+    /// （PocketMine-MP の InventoryManager も同じ理由で返事を待つ）。
+    /// 画面を出している人はブロックを触れないので、開いて SCREEN_STALE tick たっても触ってくるなら、画面はもう無いと見て開き直す（BDS には無い救済）
+    pub(crate) fn screen_gate(&mut self) -> ScreenGate {
+        let open = self.container.is_some() || self.entity_inv.is_some() || self.trading.is_some() || self.inv_opened;
+        let g = screen_gate(open, self.tick, self.screen_at, self.closing);
+        if g != ScreenGate::Wait {
+            self.screen_at = self.tick;
+            self.closing = 0;
+        }
+        g
+    }
+
+    /// こちらから画面を閉じる合図を送った: 返事が来るまで次の画面を開かない
+    pub(crate) fn closing_sent(&mut self, window: u8) {
+        self.closing = self.tick + CLOSE_WAIT;
+        if !self.closed.contains(&window) {
+            self.closed.push(window);
+        }
+    }
+
+    /// 前の本体が閉じた画面に、代わりに返事をする（引き継いだ直後。次の画面を開く前）。
+    /// こちらから閉じられたクライアントは、自分で閉じたときと同じに「閉じた」と言って返事を待ち、返事が来るまで次の画面を出さない
+    /// （PocketMine-MP の InventoryManager の注記）。前の本体が保存している間に届いた「閉じた」には、だれも返事をしていなかった。
+    /// 番号を引き継がない版の本体からの 1 回だけは、入れ物の番号（BlockWorld::window の 1〜99）・持ち物の 0・
+    /// 「開けなかった」の 255 の全部で返す。前の本体の「閉じる」は必ず先に届いているので、この時点で出ている画面は無い
+    /// （出ている画面に返事をすると、クライアントは PacketViolationWarning の severity 0 を返す。12/20〜23 の本番の記録）
+    fn answer_closed(&mut self, closed: Option<Vec<u8>>, moved: bool) {
+        match closed {
+            // サーバー移動: 「閉じた」は入口が切り替わったあとに届くので、そのときに返事をする
+            None if moved => {}
+            Some(l) => {
+                for &w in &l {
+                    self.queue(pk::container_close(w, 247, false));
+                }
+                // 入口が取っておいた「閉じた」がこのあと届く。番号が違っても（取引の画面はいつも 255）正しい番号で返せるように残す
+                self.closed = l;
+            }
+            None => {
+                eprintln!("引き継ぎ: {} へ、閉じた画面の返事を全部の番号で送る（前の本体が番号を引き継がない版）", self.identity.display_name);
+                for w in (0..=99).chain([255]) {
+                    self.queue(pk::container_close(w, 247, false));
+                }
+            }
+        }
+    }
+
     pub fn return_grid(&mut self, shared: &Shared) {
         let mut dropped = vec![];
         let mut moved = false;
@@ -2318,6 +2438,7 @@ impl Session {
             moved: false,
             dim: self.dim,
             blob_cache: self.blob_cache,
+            closed: Some(self.closed.clone()),
         })
     }
 
@@ -2374,6 +2495,7 @@ impl Session {
         if st.runtime_id < super::moving::PLAYER_BASE {
             shared.bump_entity_id(st.runtime_id);
         }
+        s.answer_closed(st.closed.clone(), st.moved);
         // 送り直す: ゲームモード・権限・難しさ・時刻・天気・体の値・持ち物・コマンド・位置・チャンク
         s.queue(pk::set_player_game_type(s.game_mode));
         s.send_abilities();
@@ -2583,6 +2705,9 @@ impl Session {
                 }
             }
         }
+        // いつも空から読む（同じ接続で 2 回読むことがある）
+        self.inv = Default::default();
+        self.extra = Default::default();
         self.inv.from_nbt(&c, &shared.tables);
         self.extra.from_nbt(&c);
         self.recipes_done = super::recipe_unlock::from_nbt(&c);
@@ -2648,7 +2773,7 @@ impl Session {
         if self.state != State::InGame && self.state != State::Closed {
             return;
         }
-        if self.data_unreadable {
+        if self.data_unreadable || self.handed_over {
             return;
         }
         let Some(path) = self.data_path(shared) else { return };

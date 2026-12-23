@@ -1092,12 +1092,6 @@ pub fn open_ridden_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId,
 
 /// モブ・乗り物の持ち物を開く（ContainerOpen と中身。開けたら true）
 fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
-    let Some(s) = sessions.get(&id) else { return false };
-    if s.container.is_some() || s.trading.is_some() || s.entity_inv.is_some() {
-        // 黙って断ると、閉じた知らせの取りこぼしに気付けない（12/23 #1610）
-        eprintln!("持ち物: {} が {target} を開こうとしたが、別の画面（ブロック {}・取引 {}・持ち物 {:?}）を開いている扱い", s.identity.display_name, s.container.is_some(), s.trading.is_some(), s.entity_inv);
-        return false;
-    }
     let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
     if m.dead.is_some() || m.is_baby() {
         return false;
@@ -1107,6 +1101,10 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     // ラクダは手なずけが無い（BDS は大人ならそのまま開く）
     if horse && !m.tamed && !matches!(m.def().id.as_str(), "minecraft:camel" | "minecraft:camel_husk") {
         return false;
+    }
+    // 前の画面が閉じ切っていない: 何もしない（false だと、鞍を付ける・リードを外すなど、ほかの触り方へ進む）
+    if !crate::game::blocks::ready_screen_for(shared, sessions, id, out) {
+        return true;
     }
     // karo の containerOpen（担当 B。src/script/kevents_cont.rs）: 止めたら開かない
     if crate::script::kevents_cont::entity_open_before(&sessions[&id], m) {
@@ -1207,7 +1205,8 @@ pub fn sync_open(m: &super::Mobs, sessions: &mut HashMap<ConnId, Session>, share
 
 /// モブ・乗り物の持ち物を開いた扱いを終わらせる（中身は動かすたびにモブへ戻してあるので、ここでは書かない）。
 /// 閉じた知らせが届かないまま別の画面を開くとき、2 つの画面が同じ中身（inv.opened）を指さないようにする
-pub fn end_entity_screen(s: &mut Session, id: ConnId, out: &mut Outbox) {
+/// （tell = 閉じる合図を送る）
+pub fn end_entity_screen(s: &mut Session, id: ConnId, out: &mut Outbox, tell: bool) {
     let Some((_, w)) = s.entity_inv.take() else { return };
     s.entity_seen.clear();
     s.inv.horse = false;
@@ -1215,7 +1214,10 @@ pub fn end_entity_screen(s: &mut Session, id: ConnId, out: &mut Outbox) {
         s.inv.opened = None;
         s.inv.opened_id.clear();
     }
-    out.push(id, pk::container_close(w, 0, true));
+    if tell {
+        s.closing_sent(w);
+        out.push(id, pk::container_close(w, 0, true));
+    }
 }
 
 /// 1 人のパケットを処理したすぐあと: 動かした中身をモブへ戻し、ほかに開いている人の画面へ写す
@@ -1533,7 +1535,7 @@ mod tests {
             // 閉じた知らせが無いまま、ブロックの入れ物（中身 3 個）の画面になる
             let s = ss.get_mut(&id).unwrap();
             if ended {
-                end_entity_screen(s, id, &mut out);
+                end_entity_screen(s, id, &mut out, true);
                 assert!(s.entity_inv.is_none() && s.inv.opened.is_none() && s.inv.opened_id.is_empty());
             }
             s.container = Some(crate::game::blocks::OpenRef { pos: [1, 64, 1], window: 9, ty: 0 });

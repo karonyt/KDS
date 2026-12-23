@@ -4,6 +4,7 @@
 //! - 回路の計算（eval）は 2 tick に 1 回（偶数の tick）。
 //! - 信号の源（レバー・ボタン・レッドストーンブロック・感圧板・観察者など）の変化は、2 tick 後から回路に見える
 //!   （変化した tick を T として、T+2 以降の最初の eval）。それまでの回路は前の状態を見る（`pview`）。
+//!   観察者だけは、受ける部品（ピストン・ランプ・ドアなど）へは次の tick に届く（`early`。粉の強さとキャパシタは 2 tick 後のまま）。
 //! - 線（レッドストーンの粉）は同じ eval の中で一度に届く。ランプ・ピストン・ドアなど受ける側も同じ eval で動く。
 //! - リピーターは入力の変化を見た eval から (遅延-1) rt 後に出力を変える。出力が入ったら最低でも遅延 rt の間は入れたまま（短いパルスを延ばす）。
 //! - たいまつ・コンパレーターは入力を見た eval で変わる。ただしキャパシタ（たいまつ・リピーター・コンパレーター）が
@@ -94,7 +95,7 @@ pub enum Fx {
     Shove(Vec<(P, u32)>, u8, f32, bool),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Task {
     /// 線の形を直す
     Shape(P),
@@ -116,6 +117,42 @@ enum Task {
     Tnt(P),
     /// 的ブロックの信号を切る
     TargetOff(P),
+}
+
+impl Task {
+    fn pos(&self) -> P {
+        match self {
+            Task::Shape(p) | Task::ObsOn(p) | Task::ObsOff(p) | Task::LampOff(p) | Task::LampOn(p) | Task::Fire(p) | Task::ObsPiston(p, _) | Task::LampOffFront(p) | Task::Piston(p) | Task::Plate(p) | Task::Tnt(p) | Task::TargetOff(p) => *p,
+        }
+    }
+
+    /// 近くに誰もいなくても進める仕事（線の見た目の形・もう動き出したピストン）
+    fn always(&self) -> bool {
+        matches!(self, Task::Shape(_) | Task::Piston(_))
+    }
+}
+
+/// 近くに誰もいないチャンクの、止めた時計。中の時刻は、at の tick からそのまま続いているものとして書いてある。
+/// 人が戻ったら、止まっていた長さだけ全部を同じようにずらして続ける（順番・間隔・偶奇が変わらない）
+#[derive(Default)]
+struct Still {
+    /// この tick の分から、まだ進めていない
+    at: u64,
+    /// 止めてからも、もう動き出したピストンの続きのために進める長さ
+    tail: u64,
+    tasks: BTreeMap<u64, Vec<Task>>,
+    /// tasks に出てくる位置（ブロックが変わるたびに tasks の全部を見ないため）
+    have: HashSet<P>,
+    touch: BTreeMap<u64, HashSet<P>>,
+    caps: HashSet<P>,
+    rep: HashMap<P, u64>,
+}
+
+/// ピストンが動き終わるまでより長く（Still の tail）
+const STILL_TAIL: u64 = 8;
+
+fn chunk(p: P) -> (i32, i32) {
+    (p[0] >> 4, p[2] >> 4)
 }
 
 /// ピストンの動き
@@ -143,8 +180,14 @@ pub struct Engine {
     day_time: i64,
     /// 雨・雷（日照センサー）
     day_storm: (bool, bool),
-    /// 回路が見ている信号の源（位置 → (見えている状態, まだ見えていない変化 (tick, 状態))）
-    pview: HashMap<P, (u32, VecDeque<(u64, u32)>)>,
+    /// 回路が見ている信号の源（位置 → (見えている状態, まだ見えていない変化 (tick, 状態, 観察者の変化か))）
+    pview: HashMap<P, (u32, VecDeque<(u64, u32, bool)>)>,
+    /// 受ける部品（ピストン・ランプ・ドロッパー・トラップドアなど）の見え方で読む間だけ true（rget）
+    early: bool,
+    /// 受ける部品から見た線（ワールドの線と強さが違うものだけ。観察者の信号は受ける部品へ 2 tick 早く届く。early_wires）
+    ewire: HashMap<P, u32>,
+    /// 前の eval で、受ける部品と回路とで見え方が違った観察者
+    early_obs: Vec<P>,
     /// eval の tick → 触った位置
     touch_at: BTreeMap<u64, Vec<P>>,
     /// 次の eval で評価するキャパシタ
@@ -184,6 +227,10 @@ pub struct Engine {
     pub daylight: HashSet<P>,
     /// 当たった的ブロック（位置 → (強さ, 切れる tick)）
     target_on: HashMap<P, (u8, u64)>,
+    /// 近くに誰もいなくて止めたチャンク
+    still: HashMap<(i32, i32), Still>,
+    /// 最後に進めた tick
+    ticked: Option<u64>,
     /// 1 tick の仕事
     work: usize,
     /// 上限を超えた（位置, 数）。外でログに出す
@@ -202,6 +249,17 @@ pub struct Stats {
     pub reads: u64,
 }
 
+/// 網の計算の書き方
+#[derive(Clone, Copy)]
+enum Nets {
+    /// 書く
+    Put,
+    /// キャパシタの変化のあと（set_late）
+    Late,
+    /// ワールドには書かず、受ける部品の見え方（ewire）に置く
+    Early,
+}
+
 fn now_eval(t: u64) -> u64 {
     // T 以上の最初の偶数
     t + (t & 1)
@@ -218,15 +276,209 @@ impl Engine {
 
     /// 予約がまだあるか（試験用）
     pub fn idle(&self) -> bool {
-        self.touch_at.is_empty() && self.caps_next.is_empty() && self.tasks.is_empty() && self.rep_due.is_empty() && self.pview.is_empty() && self.moves.is_empty()
+        self.touch_at.is_empty() && self.caps_next.is_empty() && self.tasks.is_empty() && self.rep_due.is_empty() && self.pview.is_empty() && self.early_obs.is_empty() && self.moves.is_empty() && self.still.is_empty()
     }
 
     fn task(&mut self, at: u64, t: Task) {
+        if !self.still.is_empty() && !t.always() {
+            let at = self.clock(t.pos()) + at.saturating_sub(self.now);
+            if let Some(s) = self.still.get_mut(&chunk(t.pos())) {
+                // 隣の動いているチャンクから何度も届いても増えない
+                let l = s.tasks.entry(at).or_default();
+                if s.have.insert(t.pos()) || !l.contains(&t) {
+                    l.push(t);
+                }
+                return;
+            }
+        }
         self.tasks.entry(at).or_default().push(t);
     }
 
     fn touch(&mut self, at: u64, p: P) {
+        if !self.still.is_empty() {
+            let local = self.clock(p) + at.saturating_sub(self.now);
+            if let Some(s) = self.still.get_mut(&chunk(p)) {
+                s.touch.entry(now_eval(local)).or_default().insert(p);
+                return;
+            }
+        }
         self.touch_at.entry(now_eval(at)).or_default().push(p);
+    }
+
+    // ---- 近くに誰もいないチャンク ----
+    //
+    // 人が離れたチャンクは時計ごと止め、戻ったら同じ間隔・同じ偶奇で続ける。人のいない次元・再起動のあと人が入るまでも同じ。
+    //
+    // BDS 1.26.70.3 とは違う（KDS 独自）: BDS は、人が離れて戻るとオブザーバーのクロックの約半分が止まったまま残る
+    // （12/23 測定。周期の違う 48 台・208 マス離れて 5〜30 秒後に戻る形を 3 回で、144 台のうち 75 台）。
+    // 止まって困る人はいても、続いて困る人はいないので、KDS は止めずに続ける（#1521 クレーンゲーム）。
+    // 前の KDS は、予約を 1 つずつ先へ延ばしていた（触った位置・リピーターは 1 秒ずつ、オブザーバーの「切れる」は延ばさない）。
+    // 延ばす長さが物ごとに違うので、信号が回路に見える前に切れ、1〜4 割が止まっていた
+
+    /// p の場所の今の tick
+    fn clock(&self, p: P) -> u64 {
+        if self.still.is_empty() {
+            return self.now;
+        }
+        match self.still.get(&chunk(p)) {
+            Some(s) if self.now > s.at + s.tail => s.at + s.tail + ((self.now ^ s.at ^ s.tail) & 1),
+            _ => self.now,
+        }
+    }
+
+    /// 止めているチャンクの数・その中の予約の数（試験・計測用）
+    pub fn still_chunks(&self) -> usize {
+        self.still.len()
+    }
+
+    pub fn still_len(&self) -> usize {
+        self.still.values().map(|s| s.tasks.values().map(Vec::len).sum::<usize>() + s.touch.values().map(HashSet::len).sum::<usize>() + s.caps.len() + s.rep.len()).sum()
+    }
+
+    fn is_still(&self, p: P) -> bool {
+        !self.still.is_empty() && self.still.contains_key(&chunk(p))
+    }
+
+    /// 予約のある（まだ止めていない）チャンクを全部見る
+    fn live_chunks(&self, mut f: impl FnMut((i32, i32))) {
+        // 続けて同じチャンクのことが多い
+        let mut last = (i32::MIN, i32::MIN);
+        let mut see = |p: P| {
+            let c = chunk(p);
+            if c != last {
+                last = c;
+                f(c);
+            }
+        };
+        self.tasks.values().flatten().filter(|x| !x.always()).for_each(|x| see(x.pos()));
+        self.touch_at.values().flatten().chain(&self.caps_next).chain(self.rep_due.keys()).chain(self.pview.keys()).for_each(|p| see(*p));
+    }
+
+    /// 近くに誰もいなくなったチャンクを、この tick から止める
+    fn stop_left(&mut self, w: &mut dyn World) {
+        let mut seen: HashMap<(i32, i32), bool> = HashMap::default();
+        self.live_chunks(|c| {
+            seen.entry(c).or_insert_with(|| w.active([c.0 << 4, 0, c.1 << 4]));
+        });
+        let new: HashSet<(i32, i32)> = seen.into_iter().filter(|(c, on)| !on && !self.still.contains_key(c)).map(|x| x.0).collect();
+        if !new.is_empty() {
+            self.stop_chunks(&new, self.now, STILL_TAIL);
+        }
+    }
+
+    /// 今の tick を now にする。進めなかった tick があれば（人のいない次元は tick が呼ばれない: mod.rs の tick_dim）、その間は全部の
+    /// チャンクが止まっていたものとして続ける。前は、たまった予約が全部同じ tick に動いた
+    fn advance(&mut self, now: u64) {
+        if let Some(at) = self.ticked.map(|x| x + 1).filter(|&x| x < now) {
+            let mut all: HashSet<(i32, i32)> = HashSet::default();
+            self.live_chunks(|c| {
+                all.insert(c);
+            });
+            all.retain(|c| !self.still.contains_key(c));
+            self.stop_chunks(&all, at, 0);
+            // 残りは、もう動き出したピストンと線の形。チャンクの時計と同じだけ（偶数の長さ）ずらす
+            let by = now_eval(now - at);
+            self.tasks = std::mem::take(&mut self.tasks).into_iter().map(|(k, l)| (k + by, l)).collect();
+            self.ticked = Some(now - 1);
+        }
+        self.now = self.now.max(now);
+    }
+
+    /// チャンクの時計を at で止める: まだの予約を、元の時刻のまま移す
+    fn stop_chunks(&mut self, new: &HashSet<(i32, i32)>, at: u64, tail: u64) {
+        for c in new {
+            self.still.insert(*c, Still { at, tail, ..Default::default() });
+        }
+        let still = &mut self.still;
+        self.tasks.retain(|k, l| {
+            l.retain(|x| {
+                let Some(s) = (if x.always() { None } else { still.get_mut(&chunk(x.pos())) }) else { return true };
+                s.have.insert(x.pos());
+                s.tasks.entry(*k).or_default().push(x.clone());
+                false
+            });
+            !l.is_empty()
+        });
+        self.touch_at.retain(|k, l| {
+            l.retain(|p| {
+                let Some(s) = still.get_mut(&chunk(*p)) else { return true };
+                s.touch.entry(*k).or_default().insert(*p);
+                false
+            });
+            !l.is_empty()
+        });
+        self.caps_next.retain(|p| {
+            let Some(s) = still.get_mut(&chunk(*p)) else { return true };
+            s.caps.insert(*p);
+            false
+        });
+        self.rep_due.retain(|p, v| {
+            let Some(s) = still.get_mut(&chunk(*p)) else { return true };
+            s.rep.insert(*p, *v);
+            false
+        });
+    }
+
+    /// 人が戻ったチャンクを続ける。止まっていた長さが奇数のときは次の tick まで待つ（回路は偶数・観察者は奇数の tick に動く）
+    fn go_on(&mut self, w: &mut dyn World) {
+        if self.still.is_empty() {
+            return;
+        }
+        let now = self.now;
+        let mut go: Vec<(i32, i32)> = self.still.iter().filter(|(c, s)| now >= s.at && (now ^ s.at) & 1 == 0 && w.active([c.0 << 4, 0, c.1 << 4])).map(|x| *x.0).collect();
+        if go.is_empty() {
+            return;
+        }
+        go.sort_unstable();
+        let mut by: HashMap<(i32, i32), u64> = HashMap::default();
+        for c in go {
+            let Some(s) = self.still.remove(&c) else { continue };
+            let d = now - s.at;
+            for (at, l) in s.tasks {
+                self.tasks.entry(at + d).or_default().extend(l);
+            }
+            for (at, l) in s.touch {
+                self.touch_at.entry(at + d).or_default().extend(l);
+            }
+            self.caps_next.extend(s.caps);
+            self.rep_due.extend(s.rep.into_iter().map(|(p, at)| (p, at + d)));
+            by.insert(c, d);
+        }
+        // 時刻を覚えている物も同じだけずらす（過ぎた時刻は、今より先にはしない）
+        let d = |p: &P| by.get(&chunk(*p)).copied().unwrap_or(0);
+        self.lamp_off.iter_mut().for_each(|(p, v)| *v += d(p));
+        self.target_on.iter_mut().for_each(|(p, v)| v.1 += d(p));
+        self.rep_on_since.iter_mut().chain(self.mouth_since.iter_mut()).for_each(|(p, v)| *v = (*v + d(p)).min(now));
+        self.torch_offs.iter_mut().for_each(|(p, v)| v.iter_mut().for_each(|x| *x = (*x + d(p)).min(now)));
+        for (p, (_, q)) in self.pview.iter_mut() {
+            let Some(&d) = by.get(&chunk(*p)) else { continue };
+            q.iter_mut().for_each(|x| x.0 = (x.0 + d).min(now));
+            if q.iter().any(|x| x.2) {
+                self.early_obs.push(*p);
+            }
+        }
+    }
+
+    /// 止めたチャンクの部品が、外からの変化で別の物になった: その場所の予約を捨てる（人が来ないまま残り続けないように）
+    fn forget_still(&mut self, p: P) {
+        if let Some(s) = self.still.get_mut(&chunk(p)) {
+            if s.have.remove(&p) {
+                s.tasks.retain(|_, l| {
+                    l.retain(|x| x.pos() != p);
+                    !l.is_empty()
+                });
+            }
+            s.touch.retain(|_, l| {
+                l.remove(&p);
+                !l.is_empty()
+            });
+            s.caps.remove(&p);
+            s.rep.remove(&p);
+            self.obs_pending.remove(&p);
+            self.rep_on_since.remove(&p);
+            self.lamp_off.remove(&p);
+            self.front_off.remove(&p);
+        }
     }
 
     // ---- 読む ----
@@ -234,8 +486,18 @@ impl Engine {
     /// 回路から見たブロック（信号の源は 2 tick 遅れて見える）
     fn rget(&mut self, w: &mut dyn World, p: P) -> u32 {
         self.stats.reads += 1;
+        if self.early {
+            if let Some(r) = self.ewire.get(&p) {
+                return *r;
+            }
+        }
         if !self.pview.is_empty() {
-            if let Some((seen, _)) = self.pview.get(&p) {
+            if let Some((seen, q)) = self.pview.get(&p) {
+                if self.early {
+                    if let Some(r) = q.iter().rev().find(|x| x.2 && x.0 < self.now) {
+                        return r.1;
+                    }
+                }
                 return *seen;
             }
         }
@@ -341,7 +603,10 @@ impl Engine {
 
     /// 位置 x に来ている信号（ScriptAPI の onRedstoneUpdate。src/script/host/blockcomp.rs）
     pub fn input_power(&mut self, t: &Table, w: &mut dyn World, x: P) -> u8 {
-        self.power_at(t, w, x, None)
+        self.early = true;
+        let v = self.power_at(t, w, x, None);
+        self.early = false;
+        v
     }
 
     /// 受ける部品の位置 x に来ている信号（except の面からは受けない）
@@ -511,16 +776,20 @@ impl Engine {
         let (ko, kn) = (t.kind(old), t.kind(new));
         let src = |k: K| k.is_source() && !k.is_capacitor();
         if src(ko) || src(kn) {
+            let at = self.clock(p);
             let e = self.pview.entry(p).or_insert_with(|| (old, VecDeque::new()));
-            // 観察者の出力は次の eval（1 tick 後）から回路に見える。BDS 1.26.70.3（#1594 サトウキビの回収機。
-            // ticket-ops/incident-1594-cane/runs/b-lev）: 観察者が入った次の tick に、粉と丸石を通したピストンが動き始める
-            // （真後ろのピストンと同じ。observer_drives_piston_next_tick_and_retracts_after_4）。観察者は奇数の tick に入る/切れるので、
-            // ほかの源と同じ 2 tick の遅れでは T+3 の eval まで見えず、粉を通すと BDS より 2 tick 遅かった
-            // ピストンで動いて着いたオブザーバー（moving_block → 観察者）も同じ。着いた tick に消えた形・光った形の順で書くので、
-            // 消えた形だけ 2 tick 遅れにすると列の先頭でつかえ、光った形は切れた形と同じ eval まで見えず、
-            // スライムなどを通した先（リピーター・粉）へ一度も信号が届かなかった（#1610。BDS 1.26.70.3 は着いた次の tick に届く）
+            // 観察者（奇数の tick に入る/切れる）の信号は、BDS 1.26.70.3 では受ける部品と回路とで届く tick が違う
+            // （#1521 クレーンゲーム。観察者が光った tick を 0 として、17 通りの並びを撮った）:
+            // - 受ける部品（ピストン・ランプ・ドロッパー・トラップドア・柵の門）は 1。間に粉・石があっても同じ（#1594 サトウキビの回収機）
+            // - 粉の強さ・リピーター・コンパレーター・たいまつは 3（ほかの源と同じ 2 tick の遅れ）。遅延 4 のリピーターは 9 に入る
+            // ピストンで動いて着いたオブザーバー（moving_block → 観察者。#1610）も同じ
+            // 前は全部を 1 で見せていたので、リピーターを通る側だけ BDS より 2 tick 早く、受け渡しの順が入れ替わっていた
             let obs = matches!(ko, K::Observer { .. } | K::Moving) && matches!(kn, K::Observer { .. });
-            e.1.push_back((if obs { now.saturating_sub(1) } else { now }, new));
+            // 止めたチャンクで何度も変わっても増えない（止めたあとの変化は、最後の状態だけあればよい）
+            if at != self.now && e.1.len() >= 4 {
+                e.1.pop_back();
+            }
+            e.1.push_back((at, new, obs));
         } else if !internal {
             self.touch(now + 2, p);
         }
@@ -532,7 +801,7 @@ impl Engine {
 
     /// 外からの変化（プレイヤー・コマンド・ほかの仕組み）
     pub fn changed(&mut self, t: &Table, w: &mut dyn World, p: P, old: u32, new: u32, now: u64) {
-        self.now = self.now.max(now);
+        self.advance(now);
         if old == new {
             // ブロックエンティティだけ変わった（入れ物の中身）: コンパレーターを見直す
             self.touch(self.now + 2, p);
@@ -544,6 +813,9 @@ impl Engine {
         if self.burned.contains(&p) && !matches!(t.kind(new), K::Torch { .. }) {
             self.burned.remove(&p);
         }
+        if self.is_still(p) && std::mem::discriminant(&t.kind(old)) != std::mem::discriminant(&t.kind(new)) {
+            self.forget_still(p);
+        }
         self.after_change(t, w, p, old, new, false);
         self.piston_lost(t, w, p, old, new);
     }
@@ -551,8 +823,12 @@ impl Engine {
     // ---- tick ----
 
     pub fn tick(&mut self, t: &Table, w: &mut dyn World, now: u64) {
+        self.advance(now);
         self.now = now;
+        self.ticked = Some(now);
         self.work = 0;
+        self.go_on(w);
+        self.stop_left(w);
         // 予約の仕事
         let due: Vec<u64> = self.tasks.range(..=now).map(|(k, _)| *k).collect();
         for k in due {
@@ -572,22 +848,12 @@ impl Engine {
                 // 形は今のワールドで決める（信号の源の 2 tick の遅れは使わない。BDS は置いた次の tick に形を直す）
                 let pv = std::mem::take(&mut self.pview);
                 self.shape_around(t, w, p);
-                for (q, v) in pv {
-                    self.pview.entry(q).or_insert(v);
-                }
+                // 形を直す間に増えた分（ふつうは無い）だけを足す。pview には止めたチャンクの分も残っているので、全部を入れ直すと
+                // 「まとめて置いたブロックの数 × 止めた観察者の数」だけかかる（/fill 32,768 個で 1 tick に 2.2 秒。12/24 測定）
+                let new = std::mem::replace(&mut self.pview, pv);
+                self.pview.extend(new);
             }
             Task::ObsOn(p) => {
-                // 近くに誰もいない（動いていないチャンク）: 捨てずに 1 秒あとに見直す。BDS は動いていないチャンクの予約 tick を
-                // 止めておき、また動き出したら続ける。前はここで予約を捨てていたので、観察者クロックが光る直前に人が離れると、
-                // クロックが止まったまま残った（部品を置くなど隣を変えるまで動かない。12/18 #1521 Earth のクレーンゲーム）
-                if !w.active(p) {
-                    if matches!(t.kind(w.get(p)), K::Observer { on: false, .. }) {
-                        self.task(now + 20, Task::ObsOn(p));
-                    } else {
-                        self.obs_pending.remove(&p);
-                    }
-                    return;
-                }
                 self.obs_pending.remove(&p);
                 let r = w.get(p);
                 if let K::Observer { on: false, .. } = t.kind(r) {
@@ -634,7 +900,7 @@ impl Engine {
             }
             Task::LampOff(p) => {
                 // 消すかは、その tick の回路を計算したあとで決める（同じ tick にまた入る観察者クロックなど）
-                if self.lamp_off.get(&p) == Some(&now) {
+                if self.lamp_off.get(&p).is_some_and(|x| *x <= now) {
                     self.lamp_due.push(p);
                 }
             }
@@ -664,16 +930,16 @@ impl Engine {
 
     /// 飛び道具が的ブロックに当たった: 強さ power を ticks の間出す（当たっている間に次が当たれば上書き）
     pub fn target_hit(&mut self, t: &Table, w: &mut dyn World, p: P, power: u8, ticks: u64, now: u64) {
-        self.now = self.now.max(now);
+        self.advance(now);
         if !matches!(t.kind(w.get(p)), K::Target { .. }) || power == 0 {
             return;
         }
-        let until = self.now + ticks;
+        let until = self.clock(p) + ticks;
         let old = self.target_on.insert(p, (power, until));
         if old.map(|x| x.0) != Some(power) {
             self.touch(self.now, p);
         }
-        self.task(until, Task::TargetOff(p));
+        self.task(self.now + ticks, Task::TargetOff(p));
     }
 
     fn shape_around(&mut self, t: &Table, w: &mut dyn World, p: P) {
@@ -783,9 +1049,14 @@ impl Engine {
         let mut touched: Vec<P> = vec![];
         if !self.pview.is_empty() {
             let mut done = vec![];
+            let still = &self.still;
             for (p, (seen, q)) in self.pview.iter_mut() {
+                // 止めたチャンク: 見え方も止める
+                if !still.is_empty() && still.contains_key(&chunk(*p)) {
+                    continue;
+                }
                 let mut moved = false;
-                while let Some(&(tt, r)) = q.front() {
+                while let Some(&(tt, r, _)) = q.front() {
                     if tt + 2 > now {
                         break;
                     }
@@ -823,11 +1094,6 @@ impl Engine {
                 deferred.extend_from_slice(&touched[i..]);
                 break;
             }
-            if !w.active(p) {
-                // 近くに誰もいない: 1 秒あとに見直す
-                self.touch_at.entry(now + 20).or_default().push(p);
-                continue;
-            }
             self.work += 1;
             if self.burned.contains(&p) {
                 // 焼き切れたたいまつは、まわりが変わると戻る
@@ -863,7 +1129,7 @@ impl Engine {
             self.touch_at.entry(now + 2).or_default().extend(deferred);
         }
         // 網（信号の源は今の見え方、キャパシタは前の eval の値）
-        let changed = self.nets(t, w, &seeds, false);
+        let changed = self.nets(t, w, &seeds, Nets::Put);
         let mut seeds2 = vec![];
         let mut caps_later = HashSet::default();
         for p in changed {
@@ -881,10 +1147,13 @@ impl Engine {
                 self.caps_next.insert(p);
                 continue;
             }
+            // 動いているチャンクから、隣の止まっているチャンクの部品へ届いた: 動き出したら見直す
+            if let Some(s) = self.still.get_mut(&chunk(p)) {
+                s.caps.insert(p);
+                continue;
+            }
             if !w.active(p) {
-                if self.rep_due.contains_key(&p) {
-                    self.rep_due.insert(p, now + 20);
-                }
+                // 次の tick に stop_left が止める
                 self.caps_next.insert(p);
                 continue;
             }
@@ -942,13 +1211,15 @@ impl Engine {
             caps_later.extend(c2);
         }
         // d) キャパシタの変化を線へ
-        let changed = self.nets(t, w, &seeds2, true);
+        let changed = self.nets(t, w, &seeds2, Nets::Late);
         let mut dummy = vec![];
         for p in changed {
             self.affected(t, w, p, &mut dummy, &mut caps_later, &mut cons);
         }
         self.caps_next.extend(caps_later);
-        // e) 受ける部品
+        // e) 受ける部品（観察者の信号だけ、回路より 2 tick 早く見える）
+        self.early_wires(t, w, &mut cons);
+        self.early = true;
         let mut cons: Vec<P> = cons.into_iter().collect();
         cons.sort_unstable();
         for p in cons {
@@ -958,7 +1229,7 @@ impl Engine {
         }
         // f) 信号が切れて 2 rt たったランプ
         for p in std::mem::take(&mut self.lamp_due) {
-            if self.lamp_off.get(&p) != Some(&now) {
+            if self.lamp_off.get(&p).is_none_or(|x| *x > now) {
                 continue;
             }
             self.lamp_off.remove(&p);
@@ -972,10 +1243,53 @@ impl Engine {
                 }
             }
         }
+        self.early = false;
+    }
+
+    /// 受ける部品から見た線を作り直す。回路からまだ見えていない観察者の変化があるとき、その変化が届いたあとの線の強さを
+    /// 計算して ewire に置く（ワールドには書かない。線が変わって見えるのは回路の eval）。見え方の変わる部品は cons へ足す。
+    fn early_wires(&mut self, t: &Table, w: &mut dyn World, cons: &mut HashSet<P>) {
+        let now = self.now;
+        let mut obs: Vec<P> = self.pview.iter().filter(|(p, (_, q))| q.iter().any(|x| x.2 && x.0 < now) && !self.is_still(**p)).map(|(p, _)| *p).collect();
+        obs.sort_unstable();
+        // 前の見え方で変わっていた所（元に戻る所も見直す）。止めたチャンクの分は、見え方もそのまま残す
+        let mut look: Vec<P> = vec![];
+        let still = &self.still;
+        let hold = |p: &P| !still.is_empty() && still.contains_key(&chunk(*p));
+        self.early_obs.retain(|p| {
+            let h = hold(p);
+            if !h {
+                look.push(*p);
+            }
+            h
+        });
+        self.ewire.retain(|p, _| {
+            let h = hold(p);
+            if !h {
+                look.push(*p);
+            }
+            h
+        });
+        if obs.is_empty() && look.is_empty() {
+            return;
+        }
+        self.early_obs.extend_from_slice(&obs);
+        self.early = true;
+        let (mut seeds, mut caps) = (vec![], HashSet::default());
+        for &p in &obs {
+            self.affected(t, w, p, &mut seeds, &mut caps, cons);
+        }
+        look.extend(self.nets(t, w, &seeds, Nets::Early));
+        look.sort_unstable();
+        look.dedup();
+        for p in look {
+            self.affected(t, w, p, &mut seeds, &mut caps, cons);
+        }
+        self.early = false;
     }
 
     /// 網を計算して書く。変わった線を返す。
-    fn nets(&mut self, t: &Table, w: &mut dyn World, seeds: &[P], late: bool) -> Vec<P> {
+    fn nets(&mut self, t: &Table, w: &mut dyn World, seeds: &[P], how: Nets) -> Vec<P> {
         let mut done: HashSet<P> = HashSet::default();
         let mut changed = vec![];
         for &s in seeds {
@@ -1045,11 +1359,17 @@ impl Engine {
             }
             for (k, &p) in list.iter().enumerate() {
                 done.insert(p);
+                if !self.ewire.is_empty() && self.is_still(p) {
+                    // 止めたチャンクに残しておいた見え方は、網を計算し直したら古い
+                    self.ewire.remove(&p);
+                }
                 let r = w.get(p);
                 if let K::Wire { power } = t.kind(r) {
                     if power != pw[k] {
                         let r2 = state::set(w.blocks(), r, &[("redstone_signal", V::I(pw[k] as i32))]);
-                        if late {
+                        if let Nets::Early = how {
+                            self.ewire.insert(p, r2);
+                        } else if let Nets::Late = how {
                             w.set_late(p, r2);
                             self.stats.writes += 1;
                             self.after_change(t, w, p, r, r2, true);
@@ -1329,6 +1649,10 @@ impl Engine {
         let now = self.now;
         let r = w.get(p);
         let k = t.kind(r);
+        if !matches!(k, K::Repeater { .. }) && self.rep_due.remove(&p).is_some() {
+            // リピーターだった所が別の物になった: 予約が残っていると、毎回ここを見直し続ける
+            self.rep_on_since.remove(&p);
+        }
         match k {
             K::Repeater { on, inp, delay } => {
                 let locked = self.side_input(t, w, p, inp, true) > 0;
@@ -1486,7 +1810,7 @@ impl Engine {
                         }
                     }
                 } else if lit && !self.lamp_off.contains_key(&p) {
-                    self.lamp_off.insert(p, now + 4);
+                    self.lamp_off.insert(p, self.clock(p) + 4);
                     self.task(now + 4, Task::LampOff(p));
                 }
             }
@@ -1648,11 +1972,11 @@ impl Engine {
                         be.insert("Rotation", Value::Float(0.0));
                     }
                     let n = if e {
-                        self.mouth_since.insert(p, now);
+                        self.mouth_since.insert(p, self.clock(p));
                         2
                     } else {
                         match self.mouth_since.remove(&p) {
-                            Some(s) => 2 + now.saturating_sub(s) as i32,
+                            Some(s) => 2 + self.clock(p).saturating_sub(s) as i32,
                             None => be.int("MouthTickCount").unwrap_or(0) as i32,
                         }
                     };
@@ -1827,53 +2151,78 @@ impl Engine {
 
     // ---- 保存 ----
 
-    /// 続きの予約を文字にする（リピーターの予約・ランプを消す予約・火のついた TNT）。ピストンの動きは先に終わらせる。
+    /// 続きの予約を文字にする（リピーターの予約・ランプを消す予約・火のついた TNT など）。ピストンの動きは先に終わらせる。
+    /// 時刻は、今から何 tick 後・何 tick 前。止めたチャンク（still）の分は、止めた時から数える（読んだ側では、そこから続く）。
+    /// 起点の偶奇が今と違うチャンクの分は、後ろにもう 1 つの par の行を置いて分ける
     pub fn save_text(&mut self, t: &Table, w: &mut dyn World) -> String {
         self.finish_moves(t, w);
         let now = self.now;
-        let mut s = String::new();
-        for (p, d) in &self.rep_due {
-            s += &format!("rep {} {} {} {}\n", p[0], p[1], p[2], d.saturating_sub(now));
+        // 起点は、もう進めた最後の tick
+        let base = |p: &P| self.still.get(&chunk(*p)).map_or(now, |s| s.at - 1);
+        let mut out = [String::new(), String::new()];
+        let mut row = |k: &str, p: &P, b: u64, rest: &dyn std::fmt::Display| {
+            out[(b & 1) as usize] += &format!("{k} {} {} {} {rest}\n", p[0], p[1], p[2]);
+        };
+        for (p, d) in self.rep_due.iter().chain(self.still.values().flat_map(|s| &s.rep)) {
+            row("rep", p, base(p), &d.saturating_sub(base(p)));
+        }
+        // 入った時刻（何 tick 前か）。保存しないと、短いパルスを遅延の分まで延ばすのを忘れ、出力が早く切れる
+        for (p, d) in &self.rep_on_since {
+            // 延ばすのは最大 8 tick。それより前のものは要らない
+            let v = base(p).saturating_sub(*d);
+            if v <= 8 {
+                row("repon", p, base(p), &v);
+            }
         }
         for (p, d) in &self.lamp_off {
-            s += &format!("lamp {} {} {} {}\n", p[0], p[1], p[2], d.saturating_sub(now));
+            row("lamp", p, base(p), &d.saturating_sub(base(p)));
         }
         // 見直しの予約（信号の変化は 2 tick 遅れて見える）。保存しないと、動力を切った・入れた直後の入れ替え・停止で合図が消え、
         // ピストンが伸びたまま（縮んだまま）残る（12/23 運営。216 台を動かしながらの入れ替えで 26〜41 台）
         let mut seen: HashSet<(u64, P)> = HashSet::default();
-        for (at, list) in &self.touch_at {
-            for p in list.iter().filter(|p| seen.insert((*at, **p))) {
-                s += &format!("touch {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now));
+        let still = self.still.values().flat_map(|s| s.touch.iter().flat_map(move |(at, l)| l.iter().map(move |p| (s.at - 1, *at, *p))));
+        for (b, at, p) in self.touch_at.iter().flat_map(|(at, l)| l.iter().map(move |p| (now, *at, *p))).chain(still) {
+            if seen.insert((at, p)) {
+                row("touch", &p, b, &at.saturating_sub(b));
             }
         }
-        // 前のブロックが見えている間の場所: 読み直したあとは今のブロックが見えるので、見え方が変わる tick に見直すだけ
-        for (p, (_, q)) in &self.pview {
-            for (at, _) in q {
-                s += &format!("touch {} {} {} {}\n", p[0], p[1], p[2], (at + 2).saturating_sub(now));
+        // 前のブロックが見えている間の場所: 見えている状態と、まだ見えていない変化をそのまま残す（view。変化ごとに 何 tick 前か・状態・観察者か）。
+        // 保存しないと、観察者の「入」が回路に見える（3 tick 後）前に観察者が切れる（2 tick 後）ので、その間の入れ替えで信号が 1 回消え、
+        // 観察者とリピーターのクロックなどが止まる。touch は view を知らない前の版で読んだとき用も兼ねる
+        for (p, (vis, q)) in &self.pview {
+            let b = base(p);
+            row("view", p, b, &q.iter().fold(vis.to_string(), |s, (at, r, obs)| s + &format!(" {} {r} {}", b.saturating_sub(*at), *obs as u8)));
+            for (at, _, obs) in q {
+                if *obs {
+                    // 観察者の変化は、受ける部品には 1 tick 後に届く
+                    row("touch", p, b, &(at + 1).saturating_sub(b));
+                }
+                row("touch", p, b, &(at + 2).saturating_sub(b));
             }
         }
-        for p in &self.caps_next {
-            s += &format!("cap {} {} {} 0\n", p[0], p[1], p[2]);
+        for p in self.caps_next.iter().chain(self.still.values().flat_map(|s| &s.caps)) {
+            row("cap", p, base(p), &0);
         }
         for (p, v) in &self.comp_out {
-            s += &format!("comp {} {} {} {}\n", p[0], p[1], p[2], v);
+            row("comp", p, now, v);
         }
-        for (at, list) in &self.tasks {
+        for (b, (at, list)) in self.tasks.iter().map(|x| (now, x)).chain(self.still.values().flat_map(|s| s.tasks.iter().map(|x| (s.at - 1, x)))) {
+            let at = at.saturating_sub(b);
             for task in list {
                 match task {
-                    Task::Tnt(p) => s += &format!("tnt {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
+                    Task::Tnt(p) => row("tnt", p, b, &at),
                     // オブザーバーの光る予約・戻す予約。保存しないと、光った状態で保存されたオブザーバーが戻らず、
                     // 入れ替え・再起動のあと反応しなくなる（12/16 運営）
-                    Task::ObsOn(p) => s += &format!("obson {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
-                    Task::ObsOff(p) => s += &format!("obsoff {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
+                    Task::ObsOn(p) => row("obson", p, b, &at),
+                    Task::ObsOff(p) => row("obsoff", p, b, &at),
                     // 観察者の後ろのピストン・ランプ・ディスペンサーが出す・感圧板の見直し・的ブロックの切れ。保存しないと、
                     // 保存した時（入れ替え・再起動）にちょうど予約のあった装置が止まったまま残る（12/18 #1521）
-                    Task::ObsPiston(p, o) => s += &format!("obspiston {} {} {} {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now), o[0], o[1], o[2]),
-                    Task::LampOn(p) => s += &format!("lampon {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
-                    Task::LampOffFront(p) => s += &format!("lampofffront {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
-                    Task::Fire(p) => s += &format!("fire {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
-                    Task::Plate(p) => s += &format!("plate {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
-                    Task::Shape(p) => s += &format!("shape {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now)),
+                    Task::ObsPiston(p, o) => row("obspiston", p, b, &format!("{at} {} {} {}", o[0], o[1], o[2])),
+                    Task::LampOn(p) => row("lampon", p, b, &at),
+                    Task::LampOffFront(p) => row("lampofffront", p, b, &at),
+                    Task::Fire(p) => row("fire", p, b, &at),
+                    Task::Plate(p) => row("plate", p, b, &at),
+                    Task::Shape(p) => row("shape", p, b, &at),
                     _ => {}
                 }
             }
@@ -1881,19 +2230,28 @@ impl Engine {
         // 信号を受けている扉・トラップドア・柵の門など。保存しないと「前から受けていた」ことを忘れ、再起動のあと信号が切れても
         // 開いたままになった（BDS 1.26.70.3 は再起動のあとに切ると閉じ、手で開けた物は開いたまま。12/23 par Karo1223mU）
         for (p, _) in self.cons_pow.iter().filter(|x| *x.1) {
-            s += &format!("pow {} {} {} 0\n", p[0], p[1], p[2]);
+            row("pow", p, now, &0);
         }
         for p in &self.daylight {
-            s += &format!("day {} {} {} 0\n", p[0], p[1], p[2]);
+            row("day", p, now, &0);
         }
         for (p, (pw, until)) in &self.target_on {
-            s += &format!("target {} {} {} {} {}\n", p[0], p[1], p[2], until.saturating_sub(now), pw);
+            row("target", p, base(p), &format!("{} {pw}", until.saturating_sub(base(p))));
         }
-        s
+        let (a, b) = (now & 1, now & 1 ^ 1);
+        let rest = if out[b as usize].is_empty() { String::new() } else { format!("par {b} 0 0 0\n{}", out[b as usize]) };
+        format!("par {a} 0 0 0\n{}{rest}", out[a as usize])
     }
 
+    /// 続きの予約を読む。now は、このあと最初に動かす tick。
+    /// 回路は偶数の tick・観察者は奇数の tick に動くので、保存した tick（par）と偶奇のそろう tick を起点にして、前後の順をそのまま続ける。
+    /// ずれたままだと、観察者の「入」と「切」が同じ eval でまとめて見え、信号が消えることがある
     pub fn load_text(&mut self, s: &str, now: u64) {
         self.now = now;
+        self.ticked = now.checked_sub(1);
+        // 読んだ予約は、全部のチャンクを止めた形で持つ。人が近くにいるチャンクは、次の tick に続く（go_on）。
+        // 起きてから人が入るまでの間に時計が進むと、オブザーバーのクロックが止まる
+        let mut at = now; // 起点（保存した時に、もう進めた最後の tick）
         for line in s.lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
             if f.len() < 5 {
@@ -1903,44 +2261,78 @@ impl Engine {
             let p = [n(1) as i32, n(2) as i32, n(3) as i32];
             let v = n(4).max(0) as u64;
             match f[0] {
-                "obspiston" if f.len() == 8 => self.task(now + v, Task::ObsPiston(p, [n(5) as i32, n(6) as i32, n(7) as i32])),
-                "lampon" => self.task(now + v, Task::LampOn(p)),
-                "lampofffront" => self.task(now + v, Task::LampOffFront(p)),
-                "fire" => self.task(now + v, Task::Fire(p)),
-                "plate" => self.task(now + v, Task::Plate(p)),
-                "shape" => self.task(now + v, Task::Shape(p)),
-                "target" if f.len() == 6 => {
-                    self.target_on.insert(p, (n(5).clamp(0, 15) as u8, now + v));
-                    self.task(now + v, Task::TargetOff(p));
-                }
-                "rep" => {
-                    self.rep_due.insert(p, now + v);
-                }
-                "lamp" => {
-                    self.lamp_off.insert(p, now + v);
-                    self.task(now + v, Task::LampOff(p));
+                // 次の par まで、下の行は全部この偶奇の tick から数えてある
+                "par" => {
+                    at = if n(1) as u64 & 1 != now & 1 { now.saturating_sub(1) } else { now };
+                    continue;
                 }
                 "comp" => {
                     self.comp_out.insert(p, v.min(15) as u8);
+                    continue;
                 }
-                "touch" => self.touch(now + v, p),
-                "cap" => {
-                    self.caps_next.insert(p);
-                }
-                "tnt" => self.task(now + v, Task::Tnt(p)),
-                "obson" => {
-                    self.obs_pending.insert(p);
-                    self.task(now + v, Task::ObsOn(p));
-                }
-                "obsoff" => self.task(now + v, Task::ObsOff(p)),
                 "pow" => {
                     self.cons_pow.insert(p, true);
+                    continue;
                 }
                 "day" => {
                     self.daylight.insert(p);
+                    continue;
+                }
+                "shape" => {
+                    self.tasks.entry(now + v).or_default().push(Task::Shape(p));
+                    continue;
                 }
                 _ => {}
             }
+            let k = match f[0] {
+                "obspiston" if f.len() == 8 => Task::ObsPiston(p, [n(5) as i32, n(6) as i32, n(7) as i32]),
+                "lampon" => Task::LampOn(p),
+                "lampofffront" => Task::LampOffFront(p),
+                "fire" => Task::Fire(p),
+                "plate" => Task::Plate(p),
+                "tnt" => Task::Tnt(p),
+                "obson" => {
+                    self.obs_pending.insert(p);
+                    Task::ObsOn(p)
+                }
+                "obsoff" => Task::ObsOff(p),
+                "target" if f.len() == 6 => {
+                    self.target_on.insert(p, (n(5).clamp(0, 15) as u8, at + v));
+                    Task::TargetOff(p)
+                }
+                "lamp" => {
+                    self.lamp_off.insert(p, at + v);
+                    Task::LampOff(p)
+                }
+                "rep" | "repon" | "touch" | "view" | "cap" => {
+                    let s = self.still.entry(chunk(p)).or_insert_with(|| Still { at: at + 1, ..Default::default() });
+                    match f[0] {
+                        "rep" => {
+                            s.rep.insert(p, at + v);
+                        }
+                        "repon" => {
+                            self.rep_on_since.insert(p, at.saturating_sub(v));
+                        }
+                        "touch" => {
+                            s.touch.entry(now_eval(at + v)).or_default().insert(p);
+                        }
+                        "cap" => {
+                            s.caps.insert(p);
+                        }
+                        _ => {
+                            let q: VecDeque<(u64, u32, bool)> = f[5..].chunks_exact(3).filter_map(|c| Some((at.saturating_sub(c[0].parse().ok()?), c[1].parse().ok()?, c[2] == "1"))).collect();
+                            if !q.is_empty() {
+                                self.pview.insert(p, (v as u32, q));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let s = self.still.entry(chunk(p)).or_insert_with(|| Still { at: at + 1, ..Default::default() });
+            s.have.insert(k.pos());
+            s.tasks.entry(at + v).or_default().push(k);
         }
     }
 }

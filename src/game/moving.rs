@@ -340,9 +340,16 @@ pub fn depart(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
     s.out.clear();
     let me = s.runtime_id as i64;
     let seen = T.lock().unwrap().as_mut().and_then(|t| t.by_conn.insert(id, Seen::default())).unwrap_or_default();
+    // 開いている画面を全部閉じる。「閉じた」は行き先の本体へ届くので、番号を引き継いで、行き先に返事をしてもらう（Session::answer_closed）
     if let Some(c) = s.container.take() {
+        s.closing_sent(c.window);
         s.queue(pk::container_close(c.window, 0, true));
     }
+    super::players::close_own_screens(s, id, out);
+    if let Some(v) = out.per_conn.get_mut(&id) {
+        s.out.append(v);
+    }
+    st.closed = Some(s.closed.clone());
     for b in seen.bosses {
         s.queue(pk::packet(74, |w| {
             // ほかの「消す」と同じく全部の項目を書く（短い形はクライアントが読めず「Block」で切れるおそれ）

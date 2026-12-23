@@ -42,6 +42,8 @@ struct Mem {
     log: Vec<(u64, P, u32)>,
     now: u64,
     inactive: bool,
+    /// 動いていないチャンク
+    off: std::collections::HashSet<(i32, i32)>,
 }
 
 impl World for Mem {
@@ -72,8 +74,8 @@ impl World for Mem {
             }
         }
     }
-    fn active(&mut self, _p: P) -> bool {
-        !self.inactive
+    fn active(&mut self, p: P) -> bool {
+        !self.inactive && !self.off.contains(&(p[0] >> 4, p[2] >> 4))
     }
     fn fx(&mut self, fx: Fx) {
         self.fx.push(fx);
@@ -95,7 +97,7 @@ struct H {
 impl H {
     fn new() -> Self {
         // 偶数の tick から始める（BDS の撮影と同じく、外からの変化は偶数 tick に入れる）
-        H { w: Mem { m: HashMap::new(), bes: HashMap::new(), fx: vec![], log: vec![], now: 100, inactive: false }, e: Engine::new(), now: 100 }
+        H { w: Mem { m: HashMap::new(), bes: HashMap::new(), fx: vec![], log: vec![], now: 100, inactive: false, off: Default::default() }, e: Engine::new(), now: 100 }
     }
     /// 外からブロックを置く（プレイヤー・コマンド）
     fn put(&mut self, p: P, rid: u32) {
@@ -277,7 +279,7 @@ fn repeater_extends_short_pulse() {
     let on = h.first([11, Y, 0], t0, |k| matches!(k, K::Repeater { on: true, .. })).unwrap();
     let off = h.first([11, Y, 0], t0 + on, |k| matches!(k, K::Repeater { on: false, .. })).unwrap();
     assert_eq!(off, 8, "パルスが延びない");
-    assert!((10..=12).contains(&on), "入るまで {on}");
+    assert_eq!(on, 12, "観察者が入って（+3）から 9 tick 後");
 }
 
 #[test]
@@ -1195,6 +1197,193 @@ fn observer_clock_survives_inactive_chunk() {
     }
 }
 
+/// オブザーバーで回る輪（観察者 → 粉 → 部品 → 粉 → 観察者）。周期と形の違う 6 種
+fn ring_clocks() -> Vec<(&'static str, u32)> {
+    vec![
+        ("リピーター 1", rep("east", 1)),
+        ("リピーター 2", rep("east", 2)),
+        ("リピーター 3", rep("east", 3)),
+        ("リピーター 4", rep("east", 4)),
+        ("コンパレーター", b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("east"))])),
+        ("粉", wire()),
+    ]
+}
+
+/// 輪を置く所: 1 つのチャンクの中・4 つのチャンクにまたがる
+const RING_AT: [(i32, i32); 2] = [(4, 4), (14, 15)];
+
+/// (x, z) に輪を置いて回し始める
+fn start_ring(h: &mut H, x: i32, z: i32, part: u32) {
+    h.build(&[
+        ([x, Y, z], wire()),
+        ([x, Y, z + 1], wire()),
+        ([x + 2, Y, z], wire()),
+        ([x + 2, Y, z + 1], wire()),
+        ([x + 1, Y, z + 1], part),
+        ([x + 1, Y, z], b("observer", &[("minecraft:facing_direction", V::S("west"))])),
+    ]);
+    h.put([x, Y, z - 1], rsb());
+    h.run(1);
+    h.put([x, Y, z - 1], data().air);
+}
+
+/// 輪 × 置く所 × 回し始めて 40〜69 tick 目、の全部で f を呼ぶ（その輪, 止めずに回し続けたときの記録, 通し番号, 説明）
+fn each_ring(mut f: impl FnMut(&mut H, &[(u64, P, u32)], usize, &str)) {
+    for (name, part) in ring_clocks() {
+        for (x, z) in RING_AT {
+            let mut free = H::new();
+            start_ring(&mut free, x, z, part);
+            free.run(300);
+            for k in 0..30usize {
+                let mut h = H::new();
+                start_ring(&mut h, x, z, part);
+                h.run(40 + k as u64);
+                f(&mut h, &free.w.log, k, &format!("{name} x={x} {k} tick 目"));
+            }
+        }
+    }
+}
+
+/// from 番目からの変化が、止めずに回し続けた記録と同じ順・同じ間隔で続いているか。遅れた長さ（偶数）
+fn late_by(h: &H, free: &[(u64, P, u32)], from: usize, what: &str) -> u64 {
+    let n = h.w.log.len().min(free.len());
+    assert!(n >= from + 15, "{what}: 止まった（{from} 番目から {} 回）", n - from);
+    let by = h.w.log[from].0 - free[from].0;
+    for i in from..n {
+        assert_eq!((h.w.log[i].0 - by, h.w.log[i].1, h.w.log[i].2), free[i], "{what}: {i} 番目の変化");
+    }
+    assert_eq!(by % 2, 0, "{what}: 偶奇");
+    by
+}
+
+/// どの tick に人がいなくなっても・何 tick 後に戻っても、輪のクロックは止まらず、間隔も順番もそのまま続く
+/// （前は 1〜4 割が止まったまま残った。12/23 #1521）
+#[test]
+fn ring_clock_pauses_with_its_chunk() {
+    each_ring(|h, free, k, what| {
+        let mut late = 0;
+        for gone in [[1u64, 100, 3], [2, 7, 101], [20, 1, 6000], [601, 2, 8]][k % 4] {
+            let n = h.w.log.len();
+            h.w.inactive = true;
+            h.run(gone);
+            assert_eq!(h.w.log.len(), n, "{what}: 人がいないのに動く");
+            h.w.inactive = false;
+            h.run(60);
+            let by = late_by(h, free, n, &format!("{what} {gone} tick")) - late;
+            assert!(by == gone || by == gone + 1, "{what} {gone} tick: {by} 遅れた");
+            late += by;
+            assert_eq!(h.e.still_chunks(), 0);
+        }
+    });
+}
+
+/// 止めて起動（人のいない間に tick が進む）・人のいないまま 2 回目の保存・偶奇のずれる読み直しでも、続きから回る
+#[test]
+fn ring_clock_survives_restart_with_nobody_near() {
+    // 離れてから保存まで・読んでから人が入るまで・読み直しで飛ぶ tick
+    let cases = [(0u64, 0u64, 0u64), (0, 0, 1), (0, 1, 1), (0, 80, 0), (0, 81, 1), (1, 80, 1), (2, 7, 0), (3, 6, 1), (50, 50, 1), (51, 50, 0)];
+    each_ring(|h, free, k, what| {
+        let mut late = 0;
+        for (before, after, skip) in [cases[k % 10], cases[(k * 3 + k / 10 + 1) % 10]] {
+            let n = h.w.log.len();
+            h.w.inactive = before + after > 0;
+            h.run(before);
+            let twice = k % 3 == 0;
+            for _ in 0..1 + twice as u32 {
+                let s = h.e.save_text(&data().t, &mut h.w);
+                h.now += skip;
+                h.e = Engine::new();
+                h.e.load_text(&s, h.now + 1);
+                h.run(after);
+            }
+            h.w.inactive = false;
+            h.run(60);
+            let gone = before + (after + skip) * (1 + twice as u64);
+            let by = late_by(h, free, n, &format!("{what} 保存の前 {before} 後 {after} ずれ {skip} 2 回 {twice}")) - late;
+            assert!(by >= gone && by <= gone + 2, "{what} {before} {after} {skip} {twice}: {by} 遅れた");
+            late += by;
+        }
+    });
+}
+
+/// 人のいない次元は tick が呼ばれない。呼ばれなかった間は止まっていたものとして続ける
+#[test]
+fn ring_clock_pauses_while_dimension_is_not_ticked() {
+    each_ring(|h, free, k, what| {
+        let mut late = 0;
+        for gone in [[1u64, 1000], [2, 999], [999, 1], [1000, 2]][k % 4] {
+            let n = h.w.log.len();
+            h.now += gone;
+            h.run(60);
+            let by = late_by(h, free, n, &format!("{what} {gone} tick")) - late;
+            assert!(by == gone || by == gone + 1, "{what} {gone} tick: {by} 遅れた");
+            late += by;
+        }
+    });
+}
+
+/// 止めたチャンクの予約は、部品が無くなれば消える。隣の動いているチャンクから届き続けても増えない
+#[test]
+fn still_chunk_does_not_grow() {
+    let mut h = H::new();
+    // 動いているチャンク（x<16）の輪が、止まっているチャンク（x>=16）のディスペンサーを鳴らし続ける
+    start_ring(&mut h, 12, 4, rep("east", 1));
+    h.put([15, Y, 5], wire());
+    h.put([16, Y, 5], b("dispenser", &[]));
+    h.put([17, Y, 5], b("observer", &[("minecraft:facing_direction", V::S("west"))]));
+    h.run(40);
+    h.w.off.insert((1, 0));
+    h.run(400);
+    let a = h.e.still_len();
+    h.run(4000);
+    assert_eq!(h.e.still_len(), a, "増え続ける");
+    assert!(a <= 12, "{a}");
+    // 輪ごと止まってから、部品を外す
+    for (_, part) in ring_clocks() {
+        for k in 0..12 {
+            let mut h = H::new();
+            start_ring(&mut h, 4, 4, part);
+            h.run(40 + k);
+            h.w.inactive = true;
+            h.run(40);
+            for x in 4..7 {
+                for z in 4..6 {
+                    h.put([x, Y, z], data().air);
+                }
+            }
+            h.run(20);
+            assert!(h.e.still_len() <= 7, "外したあとも {} 件残る", h.e.still_len());
+            h.w.inactive = false;
+            h.run(20);
+            assert!(h.e.idle(), "予約が残る");
+        }
+    }
+}
+
+/// 人のいない所へまとめて置く重さが、止めたチャンクの観察者の数で増えない
+/// （12/24: 前は「置いた数 × 観察者の数」だけかかり、/fill 32,768 個で 1 tick に 2.2 秒かかった。手もとの速さで変わるので、比で見る）
+#[test]
+fn bulk_change_cost_does_not_grow_with_still_observers() {
+    let cost = |n: i32| {
+        let mut h = H::new();
+        h.w.inactive = true;
+        h.run(2);
+        for i in 0..n {
+            h.put([200 + i % 60 * 3, Y, 200 + i / 60 * 3], b("observer", &[("minecraft:facing_direction", V::S("west"))]));
+        }
+        h.run(20);
+        let t = std::time::Instant::now();
+        for i in 0..2000 {
+            h.put([i % 50, Y, i / 50], data().stone);
+        }
+        h.run(2);
+        t.elapsed().as_micros()
+    };
+    let best = |n| (0..3).map(|_| cost(n)).min().unwrap();
+    let (few, many) = (best(0), best(3000));
+    assert!(many < few * 5, "観察者 0 個で {few} µs、3000 個で {many} µs");
+}
+
 /// 保存（入れ替え・再起動）した tick がどこでも、観察者で動くピストンのクロックが読み直したあとも回る（予約を全部保存する。12/18 #1521）
 #[test]
 fn observer_piston_clock_survives_save_at_any_tick() {
@@ -1437,13 +1626,13 @@ fn moved_observer_powers_through_slime() {
         h.put([10, Y + 7, 10], rsb());
         h.run(20);
         let on = h.first([10, Y + 3, 10], t0, lit).expect("伸びて着いたら光る");
-        assert_eq!(h.first([11, Y + 4, 10], t0, rep_on), Some(on + 1), "スライムの横のリピーター");
+        assert_eq!(h.first([11, Y + 4, 10], t0, rep_on), Some(on + 3), "スライムの横のリピーター");
         assert!(!rep_on(h.kind([11, Y + 4, 10])), "リピーターは切れる");
         let t1 = h.now;
         h.put([10, Y + 7, 10], data().air);
         h.run(20);
         let on = h.first([10, Y + 4, 10], t1, lit).expect("縮んで着いたら光る");
-        assert_eq!(h.first([9, Y + 5, 10], t1, w15), Some(on + 1), "スライムの横の粉");
+        assert_eq!(h.first([9, Y + 5, 10], t1, w15), Some(on + 3), "スライムの横の粉");
         assert_eq!(h.wire([9, Y + 5, 10]), 0);
     }
 }
@@ -1464,7 +1653,7 @@ fn moved_observer_powers_wire_and_block_behind() {
         h.run(20);
         let on = h.first([15, Y, 13], t0, |k| matches!(k, K::Observer { on: true, .. })).expect("着いたら光る");
         let hit = if via_stone { h.first([13, Y, 13], t0, lit) } else { h.first([14, Y, 13], t0, |k| matches!(k, K::Wire { power: 15 })) };
-        assert_eq!(hit, Some(on + 1), "石を通す: {via_stone}");
+        assert_eq!(hit, Some(on + if via_stone { 1 } else { 3 }), "石を通す: {via_stone}");
     }
 }
 
@@ -1590,4 +1779,199 @@ fn piston_follows_power_after_reload() {
             }
         }
     }
+}
+
+/// 観察者の先の並びと、先の部品が入る/切れる tick（observer_reaches_parts_before_circuit）
+fn observer_cases() -> Vec<(&'static str, Vec<u32>, u64, u64)> {
+    let st = data().stone;
+    let comp = || b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("west"))]);
+    let trap = || b("trapdoor", &[]);
+    let drop = || b("dropper", &[("facing_direction", V::I(1))]);
+    let torch = || b("redstone_torch", &[("torch_facing_direction", V::S("west"))]);
+    vec![
+        ("リピーター 1", vec![rep("west", 1)], 3, 5),
+        ("リピーター 4", vec![rep("west", 4)], 9, 17),
+        ("粉", vec![wire()], 3, 5),
+        ("粉→リピーター 1", vec![wire(), rep("west", 1)], 3, 5),
+        ("粉→リピーター 2", vec![wire(), rep("west", 2)], 5, 9),
+        ("石→粉→リピーター 4", vec![st, wire(), rep("west", 4)], 9, 17),
+        ("石→リピーター 1", vec![st, rep("west", 1)], 3, 5),
+        ("粉→コンパレーター", vec![wire(), comp()], 3, 5),
+        ("石→たいまつ", vec![st, torch()], 3, 5),
+        ("粉→ランプ", vec![wire(), lamp()], 1, 7),
+        ("粉→ドロッパー", vec![wire(), drop()], 1, 3),
+        ("粉→トラップドア", vec![wire(), trap()], 1, 3),
+        ("粉 3 つ→トラップドア", vec![wire(), wire(), wire(), trap()], 1, 3),
+        ("石→トラップドア", vec![st, trap()], 1, 3),
+    ]
+}
+
+fn part_on(k: K) -> bool {
+    match k {
+        K::Repeater { on, .. } | K::Comparator { on, .. } | K::Dispenser { on, .. } | K::Lamp { lit: on } | K::Trapdoor { open: on } => on,
+        K::Wire { power } => power > 0,
+        K::Torch { lit, .. } => !lit,
+        _ => false,
+    }
+}
+
+#[test]
+fn observer_reaches_parts_before_circuit() {
+    // #1521: 観察者（西を見る・出力は東）が光った tick を 0 として、先の部品が入る/切れる tick。BDS 1.26.70.3 で撮った値
+    let st = data().stone;
+    let obs = || b("observer", &[("minecraft:facing_direction", V::S("west"))]);
+    let (on, cases) = (part_on, observer_cases());
+    for (name, parts, want_on, want_off) in cases {
+        for start in [0u64, 1] {
+            let mut h = H::new();
+            let mut l = vec![([10, Y, 10], obs())];
+            l.extend(parts.iter().enumerate().map(|(i, &r)| ([11 + i as i32, Y, 10], r)));
+            let q = [10 + parts.len() as i32, Y, 10];
+            h.build(&l);
+            h.run(20 + start);
+            let t0 = h.now;
+            h.put([9, Y, 10], st);
+            h.run(40);
+            let o = h.first([10, Y, 10], t0, |k| matches!(k, K::Observer { on: true, .. })).expect("観察者が入る");
+            let a = h.first(q, t0 + o, on).unwrap_or_else(|| panic!("{name}: 入らない"));
+            let z = h.first(q, t0 + o + a, |k| !on(k)).unwrap_or_else(|| panic!("{name}: 切れない")) + a;
+            assert_eq!((a, z), (want_on, want_off), "{name}");
+            assert!(h.e.idle(), "{name}: 予約が残る");
+        }
+    }
+}
+
+/// 観察者の信号が動いている途中のどの tick に保存して読み直しても、先の部品へ 1 回だけ届く（入れ替え）。
+/// 観察者の「入」が回路に見えるのは 3 tick 後で、観察者はその前（2 tick 後）に切れるので、見えていない変化も保存しないと信号が消える
+#[test]
+fn observer_pulse_survives_reload_at_any_tick() {
+    let st = data().stone;
+    for (name, parts, want_on, want_off) in observer_cases() {
+        for start in [0u64, 1] {
+            for k in 0..22u64 {
+                // skip: 読み直しで tick の偶奇がずれる場面
+                for skip in [0u64, 1] {
+                    let mut h = H::new();
+                    let mut l = vec![([10, Y, 10], b("observer", &[("minecraft:facing_direction", V::S("west"))]))];
+                    l.extend(parts.iter().enumerate().map(|(i, &r)| ([11 + i as i32, Y, 10], r)));
+                    let q = [10 + parts.len() as i32, Y, 10];
+                    h.build(&l);
+                    h.run(20 + start);
+                    let t0 = h.now;
+                    h.put([9, Y, 10], st);
+                    h.run(k);
+                    let s = h.e.save_text(&data().t, &mut h.w);
+                    h.now += skip;
+                    let mut e2 = Engine::new();
+                    e2.load_text(&s, h.now + 1);
+                    h.e = e2;
+                    h.run(50);
+                    let mut edges: Vec<(u64, bool)> = vec![];
+                    for (t, p, r) in h.w.log.iter().filter(|x| x.0 >= t0 && x.1 == q) {
+                        let _ = p;
+                        let v = part_on(data().t.kind(*r));
+                        if v != edges.last().is_some_and(|x| x.1) {
+                            edges.push((*t, v));
+                        }
+                    }
+                    let what = format!("{name} 始め{start} 保存{k} ずれ{skip}: {edges:?}\n{s}");
+                    assert_eq!(edges.iter().map(|x| x.1).collect::<Vec<_>>(), [true, false], "{what}");
+                    if skip == 0 {
+                        let o = h.first([10, Y, 10], t0, |k| matches!(k, K::Observer { on: true, .. })).unwrap();
+                        assert_eq!((edges[0].0 - t0 - o, edges[1].0 - t0 - o), (want_on, want_off), "{what}");
+                    }
+                    assert!(h.e.idle(), "予約が残る {what}");
+                }
+            }
+        }
+    }
+}
+
+/// 保存の前に動きを終わらせたときにピストンが壊した物は、起きたあとに 1 回だけ落ちる（二重に落ちない）
+#[test]
+fn drops_of_finished_moves_fall_once() {
+    let dir = std::env::temp_dir().join(format!("karo-rsdrops-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = super::drops_path(&dir, 0);
+    let mut be = Compound::new();
+    be.insert("id", Value::String("ShulkerBox".into()));
+    be.insert("facing", Value::Byte(1));
+    let all: Vec<super::Pushed> = vec![([5, Y, 5], 3_000_000_000, Some(be)), ([-6, Y, 5], 7, None)];
+    assert!(super::drops_store(&path, &all));
+    let read = || std::fs::read_to_string(&path).map(|s| super::drops_parse(&s)).unwrap_or_default();
+    assert_eq!(read(), all);
+    // 近くに人がいない: 落とさず、ファイルにも残る
+    let mut l = read();
+    assert!(super::drops_due(&mut l, &path, |_| false).is_empty());
+    assert_eq!((l.clone(), read()), (all.clone(), all.clone()));
+    // 片方だけ: 落とす前にファイルから消えている（このあと異常終了しても、もう一度は落ちない）
+    assert_eq!(super::drops_due(&mut l, &path, |x| x.0[0] == 5), all[..1]);
+    assert_eq!((l.clone(), read()), (all[1..].to_vec(), all[1..].to_vec()));
+    assert_eq!(super::drops_due(&mut l, &path, |_| true), all[1..]);
+    assert!(l.is_empty() && !path.exists());
+    // ファイルを消せない（同じ名前のフォルダがある）: 落とさない
+    std::fs::create_dir_all(path.join("x")).unwrap();
+    let mut l = all.clone();
+    assert!(super::drops_due(&mut l, &path, |_| true).is_empty());
+    assert_eq!(l, all);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 壊す直前（まだ動いていない）に保存: 中身の無い物は壊して落とす・中身のある物は壊さずに残し、信号が続いていれば伸び直す
+#[test]
+fn finish_moves_keeps_blocks_with_contents() {
+    for (name, contents) in [("torch", false), ("undyed_shulker_box", true)] {
+        let mut h = H::new();
+        let q = [11, Y, 0];
+        let r = b(name, &[]);
+        h.build(&[([10, Y, 0], b("piston", &[("facing_direction", V::I(4))])), (q, r)]);
+        if contents {
+            h.w.bes.insert(q, Compound::new());
+        }
+        h.put([9, Y, 0], rsb());
+        let mut n = 0;
+        while h.e.detach_due().is_empty() && n < 4 && contents {
+            h.run(1);
+            n += 1;
+        }
+        if !contents {
+            h.run(2);
+        }
+        h.e.finish_moves(&data().t, &mut h.w);
+        let drops = h.w.fx.iter().filter(|f| matches!(f, Fx::Drop(p, ..) if *p == q)).count();
+        if contents {
+            assert_eq!((h.get(q), drops, h.w.bes.contains_key(&q)), (r, 0, true), "残る");
+        }
+        h.run(20);
+        assert!(matches!(h.kind(q), K::PistonHead { .. }), "{name}: 伸びる");
+        assert_eq!(h.w.fx.iter().filter(|f| matches!(f, Fx::Drop(p, ..) if *p == q)).count(), 1, "{name}: 1 個だけ");
+    }
+}
+
+#[test]
+fn observer_wire_shared_with_steady_source() {
+    // 観察者の先の粉に、ほかの信号が入り続けているとき: 観察者が切れても、受ける部品は切れない
+    let mut h = H::new();
+    h.build(&[
+        ([10, Y, 10], b("observer", &[("minecraft:facing_direction", V::S("west"))])),
+        ([11, Y, 10], wire()),
+        ([12, Y, 10], wire()),
+        ([13, Y, 10], b("trapdoor", &[])),
+    ]);
+    h.put([12, Y - 1, 10], rsb());
+    h.run(20);
+    let open = |k: K| matches!(k, K::Trapdoor { open: true });
+    assert!(open(h.kind([13, Y, 10])));
+    let t0 = h.now;
+    h.put([9, Y, 10], data().stone);
+    h.run(30);
+    assert_eq!(h.first([13, Y, 10], t0, |k| !open(k)), None, "開いたまま");
+    assert_eq!(h.wire([11, Y, 10]), 14);
+    // 観察者が光っている間に、もう 1 つの信号を切る: 観察者の分が切れたところで閉じる
+    h.put([9, Y, 10], data().air);
+    h.run(3);
+    h.put([12, Y - 1, 10], data().stone);
+    h.run(20);
+    assert!(!open(h.kind([13, Y, 10])));
+    assert_eq!((h.wire([11, Y, 10]), h.wire([12, Y, 10])), (0, 0));
 }

@@ -26,7 +26,8 @@ use super::items::Rng;
 use super::players::Outbox;
 use super::session::{Session, Shared, State};
 use crate::nethernet::server::ConnId;
-use crate::proto::nbt::{Compound, Value};
+use crate::proto::io::Reader;
+use crate::proto::nbt::{read_compound, to_bytes, Compound, Enc, Value};
 use crate::proto::packets as pk;
 use crate::world::watch;
 use engine::{Engine, Fx, World};
@@ -62,6 +63,8 @@ struct Glue {
     /// 上限を超えたログ（位置 → 次に出してよい tick）
     logged: HashMap<P, u64>,
     loaded_file: bool,
+    /// 保存の前に動きを終わらせたとき、ピストンが壊した物（ブロック・中身）。起きたあとに 1 回だけ落とす（drops_due）
+    drops: Vec<Pushed>,
     /// 計測（200 tick の合計と最大、µs）
     time_sum: u64,
     time_max: u64,
@@ -74,7 +77,7 @@ struct Glue {
 }
 
 static RS: LazyLock<[Mutex<Glue>; super::dim::SLOTS]> = LazyLock::new(|| {
-    std::array::from_fn(|_| Mutex::new(Glue { e: Engine::new(), chunks: HashMap::new(), logged: HashMap::new(), loaded_file: false, time_sum: 0, time_max: 0, time_apply: 0, last: 0, late_send: vec![], cache: Default::default() }))
+    std::array::from_fn(|_| Mutex::new(Glue { e: Engine::new(), chunks: HashMap::new(), logged: HashMap::new(), loaded_file: false, drops: vec![], time_sum: 0, time_max: 0, time_apply: 0, last: 0, late_send: vec![], cache: Default::default() }))
 });
 
 /// 受ける部品（大きなドリップリーフ）が、いま信号を受けているか（ticking/dripleaf.rs から）。回路の tick の最中なら受けていないとみなす
@@ -114,6 +117,69 @@ pub fn target_power(p: P, hit: [f32; 3]) -> u8 {
 }
 
 /// 続きの予約のファイル名（次元ごと）
+/// ピストンが壊した物（位置・ブロック・中身）
+type Pushed = (P, u32, Option<Compound>);
+
+/// 壊した物のファイル。落とす前に消すので、redstone.txt とは分ける（あちらは起きたあとも次の保存まで残る）
+fn drops_path(root: &std::path::Path, d: i32) -> std::path::PathBuf {
+    root.join(save_name(d).replace("redstone", "redstone_drops"))
+}
+
+fn drops_text(l: &[Pushed]) -> String {
+    let mut s = String::new();
+    for (p, r, be) in l {
+        s += &format!("{} {} {} {r}", p[0], p[1], p[2]);
+        if let Some(be) = be {
+            s.push(' ');
+            for x in to_bytes(Enc::LittleEndian, be) {
+                s += &format!("{x:02x}");
+            }
+        }
+        s.push('\n');
+    }
+    s
+}
+
+fn drops_parse(s: &str) -> Vec<Pushed> {
+    let one = |l: &str| -> Option<Pushed> {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let be = match f.get(4) {
+            Some(h) => {
+                let b: Option<Vec<u8>> = (0..h.len() / 2).map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect();
+                Some(read_compound(&mut Reader::new(&b?), Enc::LittleEndian).ok()?)
+            }
+            None => None,
+        };
+        Some(([f.first()?.parse().ok()?, f.get(1)?.parse().ok()?, f.get(2)?.parse().ok()?], f.get(3)?.parse().ok()?, be))
+    };
+    s.lines().filter_map(one).collect()
+}
+
+/// 残りをファイルへ書く。無ければ消す。できなければ false
+fn drops_store(path: &std::path::Path, l: &[Pushed]) -> bool {
+    if l.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Ok(()) => true,
+        };
+    }
+    crate::config::write_atomic(path, drops_text(l).as_bytes()).is_ok()
+}
+
+/// いま落としてよい物を取り出す（live = 近くに人がいる）。先にファイルから消し、消せなければ落とさない:
+/// 落としたあとに異常終了しても、次に起きたときに落とすのは 1 回だけになる
+fn drops_due(l: &mut Vec<Pushed>, path: &std::path::Path, live: impl FnMut(&Pushed) -> bool) -> Vec<Pushed> {
+    let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(l).into_iter().partition(live);
+    if due.is_empty() || drops_store(path, &rest) {
+        *l = rest;
+        return due;
+    }
+    eprintln!("レッドストーン: {} を書き直せないので、壊した物 {} 個を落とすのを待つ", path.display(), due.len());
+    *l = due;
+    l.extend(rest);
+    vec![]
+}
+
 fn save_name(d: i32) -> String {
     match super::dim::idx(d) {
         1 => "redstone_nether.txt".into(),
@@ -223,6 +289,19 @@ impl Glue {
         self.chunks.insert((cx, cz), b);
         b
     }
+
+    /// 外からの変化がレッドストーンに関わるか: 部品そのもの（中身の変化も）か、2 マス以内に部品の入ったチャンクがある
+    fn near(&mut self, c: &BCtx, relevant: &HashSet<u32>, p: P, old: u32, new: u32) -> bool {
+        if old == u32::MAX {
+            return true;
+        }
+        if relevant.contains(&new) || relevant.contains(&old) {
+            self.chunks.insert((p[0] >> 4, p[2] >> 4), true);
+            return true;
+        }
+        let (x0, x1, z0, z1) = ((p[0] - 2) >> 4, (p[0] + 2) >> 4, (p[2] - 2) >> 4, (p[2] + 2) >> 4);
+        (x0..=x1).any(|cx| (z0..=z1).any(|cz| self.chunk_has(c, relevant, cx, cz)))
+    }
 }
 
 /// 今の次元（dim::current）で、近くにプレイヤーがいるチャンク（tick-distance 以内）と /tickingarea（その次元）のチャンク
@@ -257,6 +336,8 @@ pub fn steps() -> u32 {
 pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, now: u64) {
     STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tb = tab(shared);
+    // 回路の中の時刻は 1000 から数える。起きてすぐの tick は 0 に近く、続きの予約の「何 tick 前に変わった」（起きる前の時刻）が書けない
+    let now = now + 1000;
     for d in crate::game::dim::all() {
         let _dim = super::dim::enter(d);
         tick_dim(sessions, shared, out, ents, rng, now, tb, d);
@@ -291,6 +372,9 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
                 g.e.load_text(&s, now);
                 eprintln!("レッドストーン: 続きの予約を読んだ（{}）", super::dim::name(d));
             }
+            if let Ok(s) = std::fs::read_to_string(drops_path(root, d)) {
+                g.drops = drops_parse(&s);
+            }
         }
     }
     let changes = watch::rs_take(d);
@@ -316,25 +400,7 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         // 1) 外からの変化
         for (p, old, new) in changes {
             crate::script::host::blockcomp::state_changed(d, p, old, new);
-            let near_rs = if old == u32::MAX {
-                true
-            } else if tb.relevant.contains(&new) || tb.relevant.contains(&old) {
-                g.chunks.insert((p[0] >> 4, p[2] >> 4), true);
-                true
-            } else {
-                // 2 マス以内に部品の入ったチャンクがあるか
-                let (x0, x1, z0, z1) = ((p[0] - 2) >> 4, (p[0] + 2) >> 4, (p[2] - 2) >> 4, (p[2] + 2) >> 4);
-                let mut any = false;
-                'o: for cx in x0..=x1 {
-                    for cz in z0..=z1 {
-                        if g.chunk_has(&c, &tb.relevant, cx, cz) {
-                            any = true;
-                            break 'o;
-                        }
-                    }
-                }
-                any
-            };
+            let near_rs = g.near(&c, &tb.relevant, p, old, new);
             if near_rs {
                 let (o, n) = if old == u32::MAX { (0, 0) } else { (old, new) };
                 if debug {
@@ -431,6 +497,16 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
             super::blocks::piston_detach(sessions, shared, &due, out);
         }
         g.e.tick(t, &mut w, now);
+        // 保存の前にピストンが壊した物を落とす。同じブロックがまだそこにあれば（ワールドを書く前に異常終了した）、壊れていないので落とさない
+        if !g.drops.is_empty() {
+            if let Some(root) = shared.players_dir.parent() {
+                for (p, r, be) in drops_due(&mut g.drops, &drops_path(root, d), |x| w.active(x.0)) {
+                    if w.get(p) != r {
+                        w.fx(Fx::Drop(p, r, be));
+                    }
+                }
+            }
+        }
         // ScriptAPI の onRedstoneUpdate: 見てほしい位置の強さを量る（購読が無ければ空）
         {
             let watch: Vec<P> = crate::script::host::blockcomp::RS_WATCH.lock().map(|v| v.iter().filter(|x| x.0 == d).map(|x| x.1).collect()).unwrap_or_default();
@@ -483,7 +559,7 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         if rs_stats() {
             let s = &g.e.stats;
             let dn = if d == 0 { String::new() } else { format!("（{}）", super::dim::name(d)) };
-            eprintln!("レッドストーン{dn}: 200 tick 平均 {} µs（うち書き込みと送信 {} µs）最大 {} µs（計算 {} 回・線 {}・キャパシタ {}・受け {}・書き込み {}・読み {}）", g.time_sum / 200, g.time_apply / 200, g.time_max, s.evals, s.wires, s.caps, s.cons, s.writes, s.reads);
+            eprintln!("レッドストーン{dn}: 200 tick 平均 {} µs（うち書き込みと送信 {} µs）最大 {} µs（計算 {} 回・線 {}・キャパシタ {}・受け {}・書き込み {}・読み {}・人が離れて止めたチャンク {} の予約 {}）", g.time_sum / 200, g.time_apply / 200, g.time_max, s.evals, s.wires, s.caps, s.cons, s.writes, s.reads, g.e.still_chunks(), g.e.still_len());
             g.e.stats = Default::default();
         }
         g.time_sum = 0;
@@ -719,16 +795,39 @@ fn flush_dim(shared: &Shared, tb: &Tab, d: i32) {
     let Some(c) = BCtx::new(shared) else { return };
     let mut guard = RS[super::dim::idx(d)].lock().unwrap();
     let g = &mut *guard;
+    // まだ続きの予約を読んでいない（起きてすぐの入れ替え・停止）: ファイルに残っている予約をそのまま次へ渡す
+    if !g.loaded_file {
+        return;
+    }
     let none: kind::Set<(i32, i32)> = Default::default();
     let mut w = Wd { c: &c, cache: Default::default(), writes: vec![], late: Default::default(), shown: Default::default(), fx: vec![], active: &none };
+    // 最後の回路の tick のあとに起きた外からの変化（作物が伸びた・入れ物の中身が変わった など）も、回路へ渡してから保存する。
+    // 渡さないと、オブザーバー・コンパレーターがその 1 回を見落とし、装置が止まったまま残る
+    for (p, old, new) in watch::rs_take(d) {
+        if g.near(&c, &tb.relevant, p, old, new) {
+            let (o, n) = if old == u32::MAX { (0, 0) } else { (old, new) };
+            g.e.changed(&tb.t, &mut w, p, o, n, g.last);
+        }
+    }
+    // 動きを終わらせる。ピストンが壊した物は、ここでは落とせないので起きたあとに落とす（前は捨てていて、物が消えた）
+    g.e.finish_moves(&tb.t, &mut w);
+    for f in std::mem::take(&mut w.fx) {
+        if let Fx::Drop(p, r, be) = f {
+            g.drops.push((p, r, be));
+        }
+    }
     let s = g.e.save_text(&tb.t, &mut w);
     let writes = std::mem::take(&mut w.writes);
     if !writes.is_empty() {
         watch::rs_quiet(|| c.w.set_blocks(&writes, &shared.blocks, shared.air, shared.fallback_block));
     }
     if let Some(root) = shared.players_dir.parent() {
+        if !drops_store(&drops_path(root, d), &g.drops) {
+            eprintln!("レッドストーン: ピストンが壊した物 {} 個を書けない", g.drops.len());
+        }
         let path = root.join(save_name(d));
-        if s.is_empty() {
+        // 偶奇の 1 行（par）だけなら、続きの予約は無い
+        if s.lines().count() <= 1 {
             let _ = std::fs::remove_file(path);
         } else if let Err(e) = crate::config::write_atomic(&path, s.as_bytes()) {
             eprintln!("レッドストーン: {} に書けない: {e}", path.display());

@@ -66,7 +66,9 @@ pub(super) fn use_on(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId
     }
     let mut be = lectern_be(c, p);
     if book_of(&be, shared).is_some() {
-        close_container(c, bw, sessions, id, out, true);
+        if !ready_screen(c, bw, sessions, id, out) {
+            return true;
+        }
         let w = bw.window();
         let me = sessions.get_mut(&id).unwrap();
         me.container = Some(OpenRef { pos: p, window: w, ty: CONTAINER_TYPE });
