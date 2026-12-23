@@ -1449,7 +1449,19 @@ impl Session {
                 }
             }
             (State::InGame, pk::id5::CONTAINER_CLOSE) => {
-                let (window, ty) = pk::read_container_close(r)?;
+                let (mut window, mut ty) = pk::read_container_close(r)?;
+                // 255 = クライアントが画面を開けなかった・もう閉じている。BDS 1.26.70.3 は、いま開いている画面を閉じた扱いにして、その番号で
+                // 返す（12/23 #1610）。前は捨てていて「開いたまま」が残り、次からトロッコなどの持ち物が何も言わずに開かなくなった
+                // （ブロックの入れ物は、開く前に前の画面を閉じるので直っていた）
+                if window == 255 {
+                    if let Some(c) = &self.container {
+                        (window, ty) = (c.window, c.ty);
+                    } else if let Some((_, w)) = self.entity_inv {
+                        window = w;
+                    } else if let Some(t) = &self.trading {
+                        window = t.window;
+                    }
+                }
                 if self.container.is_some_and(|c| c.window == window) {
                     // 作業台・金床・砥石などを閉じた: 置いたままの物とカーソルの物を持ち物へ戻す（下の持ち物の画面と同じ）
                     self.return_grid(shared);
@@ -2155,7 +2167,7 @@ impl Session {
         let kept = kmv.as_ref().and_then(|m| m.kept(reqs));
         let reqs = kept.as_deref().unwrap_or(reqs);
         let held_before = self.inv.held().cloned();
-        let worn_before = (self.inv.armor.clone(), self.inv.offhand.clone());
+        let worn_before = self.worn();
         let opened_before = self.inv.opened.clone();
         // 作業ブロック（金床・エンチャントテーブル・砥石・鍛冶台・機織り機）の文脈
         let mut kind = self.container.map(|c| c.ty).unwrap_or(0);
@@ -2231,9 +2243,11 @@ impl Session {
         if !dropped.is_empty() {
             self.events.push(Event::Drop(dropped));
         }
-        if self.inv.held().cloned() != held_before || (self.inv.armor.clone(), self.inv.offhand.clone()) != worn_before {
+        if self.inv.held().cloned() != held_before || self.worn() != worn_before {
             self.events.push(Event::Equipment);
         }
+        // 画面で着た音（シフトクリック・ホットバーとの入れ替え・カーソルから置く、の全部が要求で来る）
+        self.equip_sounds(&worn_before, &shared.tables);
     }
 
     /// StartGame のあと、BDS と同じ順で送るもの（bds/spawn-sequence.txt）。

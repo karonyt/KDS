@@ -745,7 +745,7 @@ fn equip(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &mut En
     one.count = 1;
     one.stack_id = 0;
     if let Some(slot) = crate::game::mobs::armor_stand::slot_of(name, shared.tables.info(st.id)) {
-        if equip_player(sessions, shared, front, slot, &one, name) {
+        if equip_player(sessions, shared, front, slot, &one) {
             return true;
         }
     }
@@ -759,7 +759,7 @@ fn equip(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &mut En
 }
 
 /// 前のブロックにいる人に着せる（空いている場所だけ）
-fn equip_player(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, front: P, slot: usize, one: &Stack, name: &str) -> bool {
+fn equip_player(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, front: P, slot: usize, one: &Stack) -> bool {
     let inside = |pos: [f32; 3]| {
         (pos[0] - (front[0] as f32 + 0.5)).abs() < 0.8 && (pos[2] - (front[2] as f32 + 0.5)).abs() < 0.8 && pos[1] > front[1] as f32 - 1.8 && pos[1] < front[1] as f32 + 1.0
     };
@@ -770,15 +770,12 @@ fn equip_player(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, front:
         .map(|(&id, _)| id);
     if let Some(id) = who {
         let s = sessions.get_mut(&id).unwrap();
+        let worn = s.worn();
         s.inv.set(crate::game::inventory::Inv::Armor, slot, Some(one.clone()));
         s.send_inventory(shared);
         s.events.push(Event::Equipment);
         // 着る音（素材ごと。高さは手で着るときと同じ）
-        if let Some((snd, _)) = crate::game::mobs::armor_stand::equip_sound(name, shared.tables.info(one.id), crate::game::mobs::armor_stand::Slot::Armor(slot)) {
-            let up = [1.52, 0.9, 0.9, 0.0][slot];
-            let at = [s.position[0], s.position[1] - 1.62 + up, s.position[2]];
-            s.events.push(Event::Broadcast(crate::game::mobs::mob_sound(snd, at, "minecraft:player")));
-        }
+        s.equip_sounds(&worn, &shared.tables);
         return true;
     }
     false

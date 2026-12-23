@@ -118,7 +118,10 @@
     // playSound / playMusic が返す SoundInstance を作る（10-entity・40-dimension・60-world から呼ぶ）。
     // to: 送り先 { dim, players: [Entity.id…]（空ならその次元の全員） }・send(handle): PlaySound を Handle 付きで送る。id は Handle の文字。
     // durationInfo は KDS が音の長さを持たないので undefined（BDS の値は未確認）
-    let sndSeq = 0;
+    // 番号は本体を起こした時刻から数える。KDS は人をつないだまま本体の入れ替え・サーバー移動をするので、1 から数え直すと、
+    // クライアントが前に受け取った番号をもう一度使うことになる（BDS は起こし直すと必ずつなぎ直しになり、同じ番号は来ない）。
+    // 同じ番号の音をクライアントが鳴らさないかは確かめていない（推測。12/23「レベルアップの音が鳴らない」の用心）
+    let sndSeq = Date.now() * 1000;
     globalThis[Symbol.for("karo.mkSound")] = (soundEventId, recipient, attachedEntity, to, send) => {
         const h = ++sndSeq;
         send?.(h);

@@ -185,7 +185,44 @@ pub fn hop_enable() {
     HOP_ON.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// ホッパー付きトロッコが見て空だった入れ物（次元ごと）。ブロックか中身が変わったら外れる（src/game/mobs/hopcart.rs）
+static CART_ASLEEP: [Mutex<std::collections::BTreeSet<[i32; 3]>>; crate::game::dim::SLOTS] = [const { Mutex::new(std::collections::BTreeSet::new()) }; crate::game::dim::SLOTS];
+static CART_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 覚える上限（超えたら忘れて見直す）
+const CART_MAX: usize = 50_000;
+
+pub fn cart_sleep(dim: i32, p: [i32; 3]) {
+    CART_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut s) = CART_ASLEEP[di(dim)].lock() {
+        if s.len() >= CART_MAX {
+            s.clear();
+        }
+        s.insert(p);
+    }
+}
+
+pub fn cart_asleep(dim: i32, p: [i32; 3]) -> bool {
+    CART_ASLEEP[di(dim)].lock().is_ok_and(|s| s.contains(&p))
+}
+
+/// ラージチェストの片側だけが変わることがあるので、横の 4 つも外す
+fn cart_wake(dim: i32, p: [i32; 3]) {
+    if !CART_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut s) = CART_ASLEEP[di(dim)].lock() {
+        if !s.is_empty() {
+            for (x, z) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                s.remove(&[p[0] + x, p[1], p[2] + z]);
+            }
+        }
+    }
+}
+
 fn hop_note(dim: i32, p: [i32; 3], old: u32, rid: u32) {
+    if old != rid || old == u32::MAX {
+        cart_wake(dim, p);
+    }
     if !HOP_ON.load(std::sync::atomic::Ordering::Relaxed) || (old == rid && old != u32::MAX) {
         return;
     }

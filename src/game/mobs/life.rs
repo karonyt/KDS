@@ -224,11 +224,14 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                 x.mate_t += 1;
                 x.mate_t
             }).unwrap_or(0);
-            if d2 < 2.75 * 2.75 && t >= 60 {
+            // 壁・ガラス・柵・閉じたフェンスゲート・飛び越えられない穴をはさんだ 2 頭では生まれない（can_meet。10 tick に 1 回だけ見る）
+            let near = d2 < 2.75 * 2.75;
+            let met = near && t >= 60 && (t == 60 || (now + a) % 10 == 0) && can_meet(m, shared, a, b);
+            if met {
                 used.insert(a);
                 used.insert(b);
                 breed(m, shared, ents, sessions, out, rng, a, b);
-            } else if d2 >= 2.75 * 2.75 && (now + a) % 10 == 0 {
+            } else if (!near || t > 60) && (now + a) % 10 == 0 {
                 let pb = m.list[&b].pos;
                 let pa2 = m.list[&a].pos;
                 for (x, to) in [(a, pb), (b, pa2)] {
@@ -536,6 +539,64 @@ pub fn drop_lead(ents: &mut Entities, shared: &Shared, sessions: &HashMap<ConnId
     }
 }
 
+/// すぐそばの 2 体が、歩いて触れ合えるか（近さだけでは、壁の向こうの相手とも子ができる）。
+/// BDS 1.26.70.3 12/23（par/OpPc・OpPh。1 マスの囲い 2 つを 1 ブロックで仕切った牛と豚・各 2 回）: 石・ガラス・板ガラス・柵・閉じた
+/// フェンスゲート・深さ 4 の穴（見えるが歩けない）をはさむと生まれず、頭の高さだけふさいだ仕切りは、くぐれる豚だけが生まれた。
+/// 回り道があれば歩いて寄ってから生まれた。→ 見えるかではなく、歩いて行けるか
+pub(super) fn can_meet(m: &mut Mobs, shared: &Shared, a: u64, b: u64) -> bool {
+    let (Some(x), Some(y)) = (m.list.get(&a), m.list.get(&b)) else { return false };
+    if x.dim != y.dim {
+        return false;
+    }
+    let (dim, pa, pb, d) = (x.dim, x.pos, y.pos, x.def());
+    let tall = (d.height.ceil() as i32).max(1);
+    let foot = |p: [f32; 3]| [p[0].floor() as i32, (p[1] + 0.01).floor() as i32, p[2].floor() as i32];
+    let (from, to) = (foot(pa), foot(pb));
+    if from == to {
+        return true;
+    }
+    let mid = |p: [f32; 3]| [p[0], p[1] + d.height * 0.5, p[2]];
+    let _d = crate::game::dim::enter(dim);
+    let t = m.terrain_in(dim);
+    // 泳ぐ・飛ぶ・溶岩を歩くモブは道（床のある所だけ）で測れない: 間に何も無ければよい
+    let wet = |t: &mut super::physics::Terrain, p: [i32; 3]| t.kind(shared, p).is_some();
+    let floating = t.boxes(shared, [from[0], from[1] - 1, from[2]]).is_empty() && t.boxes(shared, from).is_empty();
+    if floating || wet(t, from) || wet(t, to) {
+        return open_between(t, shared, mid(pa), mid(pb));
+    }
+    let route = super::path::find(t, shared, from, to, tall, false, 200);
+    let Some(&end) = route.last() else { return false };
+    // 相手の足元が立てない見立ての所（ベッドの上など）は、道が隣で終わる
+    let there = end == to || ((end[0] - to[0]).abs() <= 1 && (end[1] - to[1]).abs() <= 1 && (end[2] - to[2]).abs() <= 1 && open_between(t, shared, mid(pa), mid(pb)));
+    // 大回りの道は、寄ってから（まだ壁の向こう）
+    there && route.len() <= 4
+}
+
+/// a から b までの間に、当たる箱が 1 つも無いか（0.1 刻み。細い柵・板ガラスも見る。長くて 3 ブロック）
+fn open_between(t: &mut super::physics::Terrain, sh: &Shared, a: [f32; 3], b: [f32; 3]) -> bool {
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let n = ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / 0.1).ceil() as i32;
+    (0..=n).all(|i| {
+        let k = i as f32 / n.max(1) as f32;
+        let p = [a[0] + d[0] * k, a[1] + d[1] * k, a[2] + d[2] * k];
+        let c = [p[0].floor(), p[1].floor(), p[2].floor()];
+        let l = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+        // 柵は 1 段下の箱が上へはみ出す（高さ 1.5）
+        [0, 1].into_iter().all(|dy| {
+            let h = l[1] + dy as f32;
+            !t.boxes(sh, [c[0] as i32, c[1] as i32 - dy, c[2] as i32]).iter().any(|x| l[0] >= x[0] && l[0] <= x[3] && h >= x[1] && h <= x[4] && l[2] >= x[2] && l[2] <= x[5])
+        })
+    })
+}
+
+/// 子の出る所: 親の足元のブロックの真ん中・床から半ブロック上（BDS 1.26.70.3 12/23・par/OpPc: 牛と豚・角と 1 マス幅の通路と
+/// 下付きハーフの上で 12 回とも）。親の間の点や、壁ぎわの親の位置そのままだと、壁の中・向こう側へ出る。
+/// 半ブロックより高い床（ベッド・土の道・耕地）では、床にめり込まない高さ
+pub(super) fn birth_spot(p: [f32; 3]) -> [f32; 3] {
+    let y = (p[1] + 0.01).floor();
+    [p[0].floor() + 0.5, (y + 0.5).max(p[1]), p[2].floor() + 0.5]
+}
+
 /// 2 体が子を作る。
 #[allow(clippy::too_many_arguments)]
 fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, a: u64, b: u64) {
@@ -583,6 +644,8 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
         }
         return;
     }
+    let orb_at = pos;
+    let pos = birth_spot(pos);
     // karo の entitySpawn（before）: 取消すると子は生まれない（親の恋は終わる。script/kevents_dmg.rs）
     if crate::script::kevents_dmg::spawn_before(child_def, pos, crate::game::dim::current(), "Born") {
         return;
@@ -637,8 +700,8 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
     // 子は出たばかりで、まだだれにも見せていない（AddActor のあとに鳴らす = first_sounds）。前は親の ambient.baby で、生まれたのが分からなかった（12/14 実機）
     if let Some(c) = m.list.get_mut(&rid) {
         let h = c.size().1;
-        // BDS 1.26.70.3 12/23（par/OpVc・7 種）: 親の足元 + 0.5 ＋ 子の目の高さ。子供の印つき
-        let at = [c.pos[0], c.pos[1] + 0.5 + h * 0.85, c.pos[2]];
+        // BDS 1.26.70.3 12/23（par/OpVc・7 種）: 出た所（床 + 0.5。birth_spot）＋ 子の目の高さ。子供の印つき
+        let at = [c.pos[0], c.pos[1] + h * 0.85, c.pos[2]];
         c.first_sounds.push(("born", at));
     }
     if super::dbg() {
@@ -647,7 +710,7 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
     // 経験値 1〜7（domobloot に関わらず。BDS と同じ）
     if cause.is_some() {
         let xp = rng.range(1, 7);
-        ents.orbs.spawn(shared, sessions, out, pos, xp, rng);
+        ents.orbs.spawn(shared, sessions, out, orb_at, xp, rng);
     }
 }
 
@@ -1045,6 +1108,48 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 壁・ガラス・板ガラス・柵・穴をはさんだ 2 体は触れ合えない。間が空いていれば触れ合える（BDS 1.26.70.3 12/23・par/OpPc・OpPh・OpPv。#1545）
+    #[test]
+    fn can_meet_not_through_walls() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let stone = crate::game::blocks::state::of(&sh.blocks, "minecraft:stone", &[]).unwrap();
+        for id in ["minecraft:cow", "minecraft:pig", "minecraft:villager_v2"] {
+            for (mid, ok) in [("air", true), ("stone", false), ("glass", false), ("glass_pane", false), ("oak_fence", false), ("fence_gate", false), ("穴", false)] {
+                let mut m = Mobs::default();
+                for x in -3..=5 {
+                    for z in -3..=3 {
+                        for y in 60..=68 {
+                            let room = (0..=2).contains(&x) && z == 0 && y >= 64;
+                            m.terrain.memo.insert([x, y, z], if room { sh.air } else { stone });
+                        }
+                    }
+                }
+                for y in 64..=65 {
+                    let b = if mid == "穴" { sh.air } else { crate::game::blocks::state::of(&sh.blocks, &format!("minecraft:{mid}"), &[]).unwrap() };
+                    m.terrain.memo.insert([1, y, 0], b);
+                }
+                if mid == "穴" {
+                    for y in 60..64 {
+                        m.terrain.memo.insert([1, y, 0], sh.air);
+                    }
+                }
+                let def = super::super::tables().find(id).unwrap();
+                let a = m.spawn(&sh, def, [0.5, 64.0, 0.5], 0.0, true);
+                let b = m.spawn(&sh, def, [2.4, 64.0, 0.5], 0.0, true);
+                assert_eq!(can_meet(&mut m, &sh, a, b), ok, "{id} の間に {mid}");
+            }
+        }
+    }
+
+    /// 子は親の足元のブロックの真ん中・床から半ブロック上。ベッド（0.5625）の上ではその高さ
+    #[test]
+    fn birth_spot_is_block_center() {
+        assert_eq!(birth_spot([20.45, 100.0, 2.97]), [20.5, 100.5, 2.5]);
+        assert_eq!(birth_spot([-0.3, 100.5, -10.7]), [-0.5, 100.5, -10.5]);
+        assert_eq!(birth_spot([20.03, 100.5625, 14.35]), [20.5, 100.5625, 14.5]);
+    }
 
     /// 柵に結んだモブも、素手・ハサミなら「外す」の文字が出る・自分でつないだモブも同じ・つないでいないモブはリードを持てば「つなぐ」
     #[test]

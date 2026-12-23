@@ -267,7 +267,7 @@ pub fn name_packet(rid: u64, name: &str, tick: u64) -> Vec<u8> {
 /// 天気の LevelEvent 2 つ（world_state::Weather::packets と同じ: 3001 雨・3002 雷・3003 雨やむ・3004 雷やむ）
 pub fn weather_packets(rain: bool, thunder: bool) -> Vec<Vec<u8>> {
     let ev = |id: i32, data: i32| crate::proto::packets::level_event(id, [0.0; 3], data);
-    vec![if rain { ev(3001, 30000) } else { ev(3003, 0) }, if thunder { ev(3002, 30000) } else { ev(3004, 0) }]
+    vec![if rain { ev(3001, 65535) } else { ev(3003, 0) }, if thunder { ev(3002, 65535) } else { ev(3004, 0) }]
 }
 
 /// GameRulesChanged（変えたものだけ。gophertunnel packet/game_rules_changed.go・protocol/writer.go GameRule）

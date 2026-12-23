@@ -360,7 +360,8 @@
         playSound(id, o) {
             const l = o?.location;
             // d.ts は SoundInstance を返す（12/12）。PlaySound に Handle を付けて、あとで fade・setVolume などで動かせるようにする
-            const p = l ?? this.location, d = this.dimension._i;
+            // 位置を書かないときは目の高さ（足もと +1.62）から（BDS 1.26.70.3・12/23 par/SndA: 足もとではない）
+            const f = l ?? this.location, p = l ?? { x: f.x, y: f.y + 1.62, z: f.z }, d = this.dimension._i;
             return globalThis[Symbol.for("karo.mkSound")](String(id), this, undefined, { dim: d, players: [this._id] }, (h) => N.sound(d, String(id), [p.x, p.y, p.z], o?.volume ?? 1, o?.pitch ?? 1, this._id, h));
         }
         spawnParticle(id, l, molang) { N.particle(this.dimension._i, String(id), l.x, l.y, l.z, this._id, molangJson(molang)); }

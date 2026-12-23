@@ -1921,6 +1921,8 @@ fn playsound(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     let mut heard = String::new();
     for t in ts {
         let Some(me) = w.feet(Ent::Player(t)) else { continue };
+        // 位置を書かないときは、その人の目の高さから（BDS 1.26.70.3・12/23 par/SndA。~ ~ ~ と書いたときは足もと）
+        let me = if pos.is_none() { [me[0], me[1] + 1.62, me[2]] } else { me };
         let at = pos.unwrap_or(me);
         let d = ((0..3).map(|i| (at[i] - me[i]).powi(2)).sum::<f64>()).sqrt();
         let range = (volume.max(1.0) * 16.0) as f64;
@@ -2649,6 +2651,9 @@ fn give(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 }
             }
             s.send_inventory(w.shared);
+            // 受け取った「ぽふっ」（BDS 1.26.70.3・12/23 par/SndA: 1 人に 1 回・目の高さ・周りの人にも。持ち物がいっぱいで
+            // 全部足もとに落ちても鳴る。addItem・/replaceitem では鳴らない）。12/23 まで送っておらず、チケットの受け取りが無音だった
+            s.sound("pop", 1.62, -1, "");
         }
         // 入りきらない分は足もとに落とす
         let pos = w.feet(Ent::Player(t)).unwrap_or_default().map(|v| v as f32);
@@ -2987,7 +2992,9 @@ fn replace_player(w: &mut W, id: ConnId, slot_type: &str, slot_id: i32, st: Opti
     if inv == Inv::Armor && st.as_ref().is_some_and(|x| !super::inventory::armor_slot_ok(i, x.id, &w.shared.tables)) {
         return Ok(());
     }
+    let worn = s.worn();
     s.inv.set(inv, i, st);
+    s.equip_sounds(&worn, &w.shared.tables);
     s.send_inventory(w.shared);
     s.events.push(super::session::Event::Equipment);
     Ok(())

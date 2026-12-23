@@ -985,6 +985,8 @@ pub fn open_ridden_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId,
 fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
     let Some(s) = sessions.get(&id) else { return false };
     if s.container.is_some() || s.trading.is_some() || s.entity_inv.is_some() {
+        // 黙って断ると、閉じた知らせの取りこぼしに気付けない（12/23 #1610）
+        eprintln!("持ち物: {} が {target} を開こうとしたが、別の画面（ブロック {}・取引 {}・持ち物 {:?}）を開いている扱い", s.identity.display_name, s.container.is_some(), s.trading.is_some(), s.entity_inv);
         return false;
     }
     let Some(m) = ents.mobs.list.get_mut(&target) else { return false };
@@ -1035,6 +1037,34 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     true
 }
 
+/// モブの持ち物を、開いている人の画面へ合わせる（ホッパーが出し入れした・ほかの人が動かした）。except の人には送らない。
+/// 馬の仲間は 0 番が鞍で中身の並びが違うので扱わない（吸われる持ち物ではない）
+pub fn sync_viewers(m: &Mob, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, except: Option<ConnId>, out: &mut Outbox) {
+    if horse_like(m) {
+        return;
+    }
+    let Some(inv) = m.inv.as_ref() else { return };
+    for (&id, s) in sessions.iter_mut() {
+        let Some((rid, w)) = s.entity_inv else { continue };
+        if rid != m.rid || Some(id) == except {
+            continue;
+        }
+        for i in 0..s.inv.opened.as_ref().map_or(0, |o| o.len()) {
+            let want = inv.get(i).and_then(|x| x.as_ref()).filter(|x| !x.is_empty());
+            let same = match (want, s.inv.opened.as_ref().and_then(|o| o[i].as_ref())) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_to_client(b),
+                _ => false,
+            };
+            if !same {
+                s.inv.set(crate::game::inventory::Inv::Opened, i, want.cloned());
+                let now = s.inv.opened.as_ref().and_then(|o| o[i].clone());
+                out.push(id, crate::game::inventory::inventory_slot(w as u32, i as u32, &now, &shared.tables));
+            }
+        }
+    }
+}
+
 /// 開いている持ち物が変わった・閉じた: モブへ戻す（馬は 0 番の鞍で鞍を付け外し）。
 pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, closed: bool, out: &mut Outbox) {
     let Some(s) = sessions.get_mut(&id) else { return };
@@ -1066,6 +1096,8 @@ pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Ses
     }
     m.inv = Some(items);
     m.persistent = true;
+    // 同じ持ち物を開いているほかの人の画面も合わせる（合わせないと、同じ物を 2 人が取れる）
+    sync_viewers(m, sessions, shared, Some(id), out);
     // 馬の鎧の場所（1 番）が変わった → 見ている人へ
     let body = body_item(m);
     refresh_body(m, &shared.tables);

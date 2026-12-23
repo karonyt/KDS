@@ -689,6 +689,9 @@ fn villager_think(m: &mut Mob, c: &mut Ctx) -> bool {
         }
     }
     let Some(v) = m.vl.as_ref() else { return false };
+    if m.ai.mate.is_some() {
+        return true; // 繁殖の相手へ（vlife.rs が goal を決める）。行き先（anchor）が無い時間も、ほかへ歩き出さない
+    }
     if v.anchor.is_none() && v.stroll {
         // 仕事の合間（vlife.rs の Phase::Work）: random_stroll（BDS villager_v2.json: priority 11・speed_multiplier 0.6・
         // interval は既定の 120 = 1 tick に 1/120）で歩き、止まっている間は近くの人を見る（look_at_player）

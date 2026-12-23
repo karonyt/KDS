@@ -679,6 +679,13 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
             }
         }
         acc.finish();
+        // トロッコを開いている人の画面を合わせる
+        let open: HashSet<u64> = cx.sessions.values().filter_map(|s| s.entity_inv.map(|e| e.0)).collect();
+        for rid in carts_at.values().filter(|r| open.contains(r)) {
+            if let Some(m) = cx.ents.mobs.list.get(rid) {
+                crate::game::mobs::ride::sync_viewers(m, cx.sessions, shared, None, cx.out);
+            }
+        }
         g.ripen.extend(cx.ripen);
         out.flush_broadcasts(sessions);
     }
@@ -716,12 +723,9 @@ enum Run {
     Idle,
 }
 
-/// その位置のトロッコ（チェスト付き・ホッパー付き）。開いている人がいれば None
+/// その位置のトロッコ（チェスト付き・ホッパー付き）。開いている人がいても出し入れする（BDS 1.26.70.3 で測った 12/23。画面は tick_dim が合わせる）
 fn cart_inv<'b>(cx: &'b mut HopCtx, q: P) -> Option<(u64, &'b mut Vec<Option<Stack>>)> {
     let rid = *cx.carts_at.get(&q)?;
-    if cx.sessions.values().any(|s| s.entity_inv.is_some_and(|e| e.0 == rid)) {
-        return None;
-    }
     let m = cx.ents.mobs.list.get_mut(&rid)?;
     let size = crate::game::mobs::ride::inventory_size(m)?;
     m.persistent = true;

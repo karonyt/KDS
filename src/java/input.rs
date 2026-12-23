@@ -188,9 +188,11 @@ fn equip(s: &mut Session, shared: &Shared, hand: i32) -> bool {
         _ if name.ends_with("_head") || name.ends_with("_skull") => 0,
         _ => return false,
     };
+    let worn = s.worn();
     let old = s.inv.get(Inv::Armor, to).cloned();
     s.inv.set(Inv::Armor, to, Some(st));
     s.inv.set(inv, slot, old);
+    s.equip_sounds(&worn, &shared.tables);
     let t = &shared.tables;
     let a = crate::game::inventory::inventory_content(window::ARMOUR, &s.inv.armor, t);
     s.queue(a);

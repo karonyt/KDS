@@ -875,12 +875,25 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             continue;
         };
         let d2: f32 = (0..3).map(|k| (pa.0[k] - pb[k]).powi(2)).sum();
-        // BDS 1.26.70.3 は最初のハートから約 13.5 秒で生まれる（12/23 par/OpVc）。待つ形は、待つ間に離れると生まれないことがあり、
-        // 直すまで前のまま（寄ったら生まれる）
-        if d2 <= 2.0 * 2.0 {
+        // 寄り添ってから 250〜300 tick で生まれ、その間ハートが出る（BDS 1.26.70.3 12/23・par/OpVc: 最初のハートから 12.7〜14.9 秒・4 回）。
+        // 待つ間に離れても寄り直し、期限のあとに 2 ブロック以内へ来たときに生まれる。相手が死んだ・いなくなったら love が切れて終わる
+        let wait = m.list.get(&a).map(|x| x.mate_t).unwrap_or(0);
+        // 壁やガラスをはさんでいる間は寄ったと見なさない（#1545: 壁の向こう・壁の中に生まれた。life.rs の can_meet）
+        let met = d2 <= 2.0 * 2.0 && super::life::can_meet(m, shared, a, b);
+        if met && wait == 0 {
+            let until = now as i32 + if fast() { 1 } else { rng.range(250, 300) };
+            for x in [a, b] {
+                if let Some(mb) = m.list.get_mut(&x) {
+                    mb.mate_t = until;
+                    mb.love = mb.love.max(600);
+                }
+            }
+        }
+        if met && wait != 0 && now as i32 >= wait {
             for x in [a, b] {
                 if let Some(mb) = m.list.get_mut(&x) {
                     mb.love = 0;
+                    mb.mate_t = 0;
                     mb.ai.mate = None;
                     mb.ai.goal = None;
                     mb.breed_cd = BREED_CD;
@@ -890,12 +903,16 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                     }
                 }
             }
-            babies.push(([(pa.0[0] + pb[0]) / 2.0, pa.0[1], (pa.0[2] + pb[2]) / 2.0], pa.1));
+            // 親の足元のブロックの真ん中（前は 2 人の間の点で、壁をはさむと壁の中に出て窒息した。#1545）
+            babies.push((super::life::birth_spot(pa.0), pa.1));
         } else {
-            for (x, to) in [(a, pb), (b, pa.0)] {
+            // 近くなったら片方は止まって待つ。2 人とも相手のいた所へ歩くと、すれ違って入れ替わり続け、
+            // いつまでも 2 ブロック以内にならないことがあった（12/23 par/OpVe: 85 秒たっても生まれない）
+            for (x, to, stay) in [(a, pb, met || d2 <= 5.0 * 5.0), (b, pa.0, met && d2 <= 1.5 * 1.5)] {
                 if let Some(mb) = m.list.get_mut(&x) {
-                    mb.ai.goal = Some((to, 0.6));
+                    mb.ai.goal = (!stay).then_some((to, 0.6));
                     mb.ai.path.clear();
+                    mb.ai.look_at = Some([to[0], to[1] + 1.6, to[2]]);
                 }
             }
         }
@@ -996,9 +1013,8 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             let dur = super::tables().defs[def].baby.as_ref().map(|b| b.duration).unwrap_or(1200);
             if let Some(c) = m.list.get_mut(&rid) {
                 c.baby_ticks = if fast() { 200 } else { (dur * 20).max(1) };
-                c.on_ground = true;
                 // 生まれた声（BDS 1.26.70.3 12/23・par/OpVc: ほかの動物と同じ born。前は村人だけ鳴らなかった。#1545）
-                let at = [p[0], p[1] + 0.5 + c.size().1 * 0.85, p[2]];
+                let at = [p[0], p[1] + c.size().1 * 0.85, p[2]];
                 c.first_sounds.push(("born", at));
             }
             m.village.stats[0] += 1;

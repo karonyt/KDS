@@ -408,7 +408,11 @@ fn write_one(w: &mut W, l: Loc, slot: usize, st: Option<Stack>) -> bool {
             }
             // 別の物に入れ替えた（前も後も物があり、番号が変わった）か。同じ物の入れ直しは set が番号を保つ
             let before = s.inv.get(inv, slot).map(|x| x.stack_id);
+            let worn = matches!(inv, Inv::Armor | Inv::Offhand).then(|| s.worn());
             let after = s.inv.set(inv, slot, st);
+            if let Some(b) = worn {
+                s.equip_sounds(&b, t);
+            }
             let replaced = after != 0 && before.is_some_and(|b| b != after);
             match inv {
                 Inv::Main => s.pending_slots.push(slot),

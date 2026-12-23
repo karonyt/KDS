@@ -1771,16 +1771,16 @@ pub fn world_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: 
             s.extend(m.list.values().filter(|x| x.dead.is_none() && !x.boss && x.hang.is_none()).map(Snap::of_mob));
         }
     });
-    // item_hopper: ホッパー付きトロッコと同じく 8 tick ごとに上の入れ物・落ちている物を持ち物へ、下のホッパーへ（cart.rs の hopper_tick）
+    // item_hopper: ホッパー付きトロッコと同じく上の入れ物・落ちている物を持ち物へ（hopcart.rs）
     if any {
         let hops: Vec<u64> = m
             .list
             .values()
-            .filter(|x| x.dead.is_none() && x.age % 8 == 0 && x.def().custom.is_some() && x.def().bpx.as_deref().is_some_and(|b| b.parts.item_hopper.is_some()))
+            .filter(|x| x.dead.is_none() && x.def().custom.is_some() && x.def().bpx.as_deref().is_some_and(|b| b.parts.item_hopper.is_some()))
             .map(|x| x.rid)
             .collect();
-        for rid in hops {
-            super::cart::hopper_tick(m, shared, ents, sessions, out, rid);
+        if !hops.is_empty() {
+            super::hopcart::run(m, shared, ents, sessions, out, &hops);
         }
     }
     // is_collidable のモブの箱（physics.rs の SOLIDS。人の立ち方はクライアントが決めるので、ここはモブだけ）

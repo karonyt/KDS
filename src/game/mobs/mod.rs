@@ -38,6 +38,7 @@ pub mod light;
 pub mod armor_stand;
 pub mod villager;
 pub mod cart;
+mod hopcart;
 pub mod raid;
 pub mod newmob;
 pub mod hive;
@@ -332,6 +333,8 @@ pub struct Mob {
     pub body_pts: f32,
     /// ホッパー付きトロッコ: アクティベーターレールで止められている（cart.rs）
     pub cart_lock: bool,
+    /// 次に入れ物から吸ってよい tick（hopcart.rs）
+    pub hop_next: u64,
     /// 直前の tick に、ピストンか埋まりの押し出しで動いた（physics::depen の hop）
     pub nudged: bool,
     /// 村人の暮らし（家のベッド・眠る・食べ物・噂。vlife.rs）。村人だけ
@@ -712,8 +715,18 @@ impl Mob {
             + shulker::meta_count(self)
             + self.ai.jockey_seat.is_some() as u32
             + 5 * (self.ai.jockey_seat.is_none() && self.ai.ride_seat.is_some()) as u32
-            + 2 * (d.vehicle == Some(defs::VehicleKind::Boat)) as u32;
+            + 2 * (d.vehicle == Some(defs::VehicleKind::Boat)) as u32
+            + 3 * vehicle_box(&d.id).is_some() as u32;
         w.varu32(n);
+        if let Some((kind, size)) = vehicle_box(&d.id) {
+            // 入れ物の種類（44・byte）・枠の数（45）・強さごとの追加（46）。前は送っていなかった（12/23 #1610 で BDS と見比べた）
+            ty(w, 44, 0);
+            w.u8(kind);
+            ty(w, 45, 2);
+            w.vari32(size);
+            ty(w, 46, 2);
+            w.vari32(0);
+        }
         if d.vehicle == Some(defs::VehicleKind::Boat) {
             // 水に浮く（IsBuoyant 119・BuoyancyData 121。BDS 1.26.70.3 の boat と同じ値: 12/21 boat-1218 meta-b）。
             // 乗っている間はクライアントがボートを動かす。これが無いとクライアントは浮かせず、乗った瞬間に沈み、降りると上がっていた（12/21 かろん）
@@ -1280,6 +1293,7 @@ impl Mobs {
             bds_extra: None,
             body_pts: 0.0,
             cart_lock: false,
+            hop_next: 0,
             nudged: false,
             vl: (!d.professions.is_empty()).then(Default::default),
             raid_id: 0,
@@ -2976,6 +2990,16 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     }
 }
 
+/// 入れ物の付いた乗り物の、クライアントへ知らせる (入れ物の種類, 枠の数)。BDS 1.26.70.3 の AddActor の 44・45（12/23 に撮った）
+fn vehicle_box(id: &str) -> Option<(u8, i32)> {
+    Some(match id {
+        "minecraft:chest_minecart" => (10, 27),
+        "minecraft:hopper_minecart" => (11, 5),
+        "minecraft:chest_boat" => (34, 27),
+        _ => return None,
+    })
+}
+
 /// 触るボタンの文字（Interact の MouseOverEntity → 自分の SetActorData 100）。空なら触れない相手。
 /// 統合版のクライアントはこの文字が空のあいだ、相手に「触る」を送らない（12/13 Earth: ランク測定機・NPC に触れなかった。
 /// BDS 1.26.70.3 は NPC に合わせると action.interact.talk、外すと空を送る。KDS は Interact の 4 を読み捨てていた）。
@@ -3022,18 +3046,20 @@ pub fn interact_text(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, s
 /// 目が箱の中にある相手（ray_aabb が 0 を返す）も選ぶ。前は 0 を外していて、帰還ゲート mc:gate_exit（custom_hit_test 2×2・高さ 2）の
 /// 中に立つと（目の高さ 1.62 が箱に入る）ボタンの文字が付かず、触れなかった（12/19 #1591 ダンジョン3 入口 124931.5,-47,177155.5 の
 /// ゲートの 0.3〜0.8 ブロック内で 3 回入り直して出られなかった。クライアントは箱の中からでも相手を選んでいて、画面に「叩く」が出ていた）。
-/// 箱の中の相手が複数あるときは、中心がいちばん近いものにする
-pub fn pick_entity(ents: &Entities, sessions: &HashMap<ConnId, Session>, id: ConnId) -> u64 {
+/// 箱の中の相手が複数あるときは、中心がいちばん近いものを先にする。
+/// 近い順に全部返す: いちばん近い相手に付ける文字が無い（飾りの実体と重なっている など）ときは、次の相手の文字を使う（players.rs。
+/// 前は 1 つだけ選んでいて、文字の無い実体に重なると、奥のトロッコなどにも触れなくなった）
+pub fn pick_entities(ents: &Entities, sessions: &HashMap<ConnId, Session>, id: ConnId) -> Vec<u64> {
     const REACH: f32 = 6.0;
-    let Some(s) = sessions.get(&id) else { return 0 };
+    let Some(s) = sessions.get(&id) else { return vec![] };
     if s.dead || s.game_mode == 6 {
-        return 0;
+        return vec![];
     }
     let eye = s.position;
     let (pitch, yaw) = s.pick_angles();
     let dir = crate::game::anticheat::look_dir(yaw, pitch);
-    let mut best = (0u64, REACH);
-    let mut inside = (0u64, f32::MAX);
+    // (箱の外か, 近さ, 相手)
+    let mut hits: Vec<(bool, f32, u64)> = vec![];
     for (&rid, m) in ents.mobs.list.iter() {
         if m.dim != s.dim || m.dead.is_some() {
             continue;
@@ -3048,20 +3074,24 @@ pub fn pick_entity(ents: &Entities, sessions: &HashMap<ConnId, Session>, id: Con
             if t <= 0.0 {
                 let c = [(min[0] + max[0]) / 2.0 - eye[0], (min[1] + max[1]) / 2.0 - eye[1], (min[2] + max[2]) / 2.0 - eye[2]];
                 let d2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
-                if d2 < inside.1 {
-                    inside = (rid, d2);
-                }
-            } else if t < best.1 {
-                best = (rid, t);
+                hits.push((false, d2, rid));
+            } else if t < REACH {
+                hits.push((true, t, rid));
             }
         }
     }
-    if inside.0 != 0 { inside.0 } else { best.0 }
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    hits.into_iter().map(|h| h.2).collect()
 }
 
 /// プレイヤーがモブに触る（life.rs: 毛刈り・乳しぼり・染める・名札・リード・鞍・餌 → trade.rs: 村人と取引 → ride.rs: 乗る）。
 pub fn player_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, click: Option<[f32; 3]>, out: &mut Outbox, rng: &mut Rng) {
-    if !sessions.get(&id).is_some_and(|s| !s.dead && s.game_mode != 6) || !ents.mobs.has(target) {
+    if !sessions.get(&id).is_some_and(|s| !s.dead && s.game_mode != 6) {
+        return;
+    }
+    if !ents.mobs.has(target) {
+        // クライアントにだけ残っている実体（番号が古い）に触った
+        eprintln!("触る: {} が触った相手 {target} がいない", sessions[&id].identity.display_name);
         return;
     }
     // クッションに座る（BDS 1.26.70.3: mount の音とつながり。座っている間にもう一度触っても何も起きない）

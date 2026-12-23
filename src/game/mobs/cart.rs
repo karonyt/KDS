@@ -12,10 +12,10 @@
 //!
 //! 付きのトロッコ:
 //! - チェスト（27）・ホッパー（5）: 触ると開く（ride.rs の interact_inventory。窓の種類 10・11）。中身は ChestItems で保存、壊すと落とす。
-//! - ホッパー: 8 tick ごとに、上の入れ物（ブロック）から 1 個、無ければ上に落ちている物を吸う。下（レールの下）のホッパーへ 1 個渡す。
+//! - ホッパー: 上の入れ物・トロッコから 2 tick に 1 個、無ければ落ちている物を吸う（hopcart.rs）。
 //! - TNT: アクティベーターレール・爆発・火・溶岩・雷・3 ブロックより高く落ちると爆発（強さ 4〜。速いほど強い）。素手で壊すと TNT 付きトロッコを落とす。
 //!
-//! 軽さ: 動いている・人が乗っている・近くに人がいる（2 tick 前の測りで 3 ブロック）・導火線・ホッパーの番のトロッコだけを動かす。
+//! 軽さ: 動いている・人が乗っている・近くに人がいる（2 tick 前の測りで 3 ブロック）・導火線のトロッコだけを動かす。
 //! 止まっているものは 20 tick に 1 度だけ見る（電気が来た・坂に置いた・アクティベーター）。ワールドを広く読むことはしない。
 //!
 //! 未: かまど付きトロッコ（Bedrock に無い）・コマンドブロック付きトロッコのコマンド・コンパレーターで中身を読む・ホッパーのブロックがトロッコから吸う（ホッパーのブロック自体が動かない）・実機での見た目。
@@ -24,11 +24,10 @@ use super::defs::VehicleKind;
 use super::physics::Terrain;
 use super::{send_to, Mobs};
 use crate::game::entities::Entities;
-use crate::game::items::{Rng, Stack, Tables};
+use crate::game::items::Rng;
 use crate::game::players::Outbox;
 use crate::game::session::{Session, Shared, State};
 use crate::nethernet::server::ConnId;
-use crate::proto::packets as pk;
 use std::collections::HashMap;
 
 /// 形ごとの 2 つの出口（Java の EXITS。x, y, z）
@@ -288,7 +287,7 @@ pub fn tnt_trigger(m: &mut super::Mob, hit: &super::Hit) -> bool {
     false
 }
 
-fn is_cart(x: &super::Mob) -> bool {
+pub(super) fn is_cart(x: &super::Mob) -> bool {
     x.def().vehicle == Some(VehicleKind::Minecart)
 }
 
@@ -320,9 +319,12 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         let id = x.def().id.as_str();
         let hopper = id == "minecraft:hopper_minecart";
         let tnt = id == "minecraft:tnt_minecart";
-        let hopper_due = hopper && !x.cart_lock && (now + rid) % 8 == 0;
+        // 吸うのは、止まっていても走っていても毎 tick 見る（間は hopcart.rs）。体の動きは起こさない
+        if hopper && !x.cart_lock {
+            hoppers.push(rid);
+        }
         let still = x.vel[0].abs() + x.vel[2].abs() < 1e-3;
-        let awake = x.rider.is_some() || !still || x.age < 5 || (now + rid) % 20 == 0 || x.ai.fuse >= 0 || x.near2 < 9.0 || hopper_due || (!x.rail && !x.on_ground);
+        let awake = x.rider.is_some() || !still || x.age < 5 || (now + rid) % 20 == 0 || x.ai.fuse >= 0 || x.near2 < 9.0 || (!x.rail && !x.on_ground);
         if !awake {
             continue;
         }
@@ -351,9 +353,6 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                     x.vel[2] += dz / l * 0.03;
                 }
             }
-        }
-        if hopper_due {
-            hoppers.push(rid);
         }
         if super::dbg() && x.rider.is_some() && (now + rid) % 20 == 0 {
             eprintln!("トロッコ: {rid} 位置 {:?}・速さ {:?}・押し {:?}・レール {:?}", x.pos, x.vel, x.cart_push, find(t, shared, x.pos).map(|f| (f.0, f.1)));
@@ -418,8 +417,8 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         }
         super::ride::dismount_in(m, sessions, cid, out);
     }
-    for rid in hoppers {
-        hopper_tick(m, shared, ents, sessions, out, rid);
+    if !hoppers.is_empty() {
+        super::hopcart::run(m, shared, ents, sessions, out, &hoppers);
     }
     for (rid, c, power) in booms {
         let dim = m.list.get(&rid).map(|x| x.dim).unwrap_or(0);
@@ -499,142 +498,6 @@ fn collide(m: &mut Mobs, carts: &[u64], moved: &[u64]) {
                 x.on_ground = false;
                 x.ai.stun = x.ai.stun.max(5);
             }
-        }
-    }
-}
-
-/// 入れ物へ 1 個入れられる場所
-fn slot_for(items: &[Option<Stack>], st: &Stack, t: &Tables) -> Option<usize> {
-    let max = t.max_count(st.id);
-    items.iter().position(|x| x.as_ref().is_some_and(|y| y.same_kind(st) && y.count < max)).or_else(|| items.iter().position(|x| x.is_none()))
-}
-
-fn put_one(items: &mut [Option<Stack>], st: &Stack, t: &Tables) -> bool {
-    let Some(k) = slot_for(items, st, t) else { return false };
-    match &mut items[k] {
-        Some(y) => y.count += 1,
-        None => {
-            let mut one = st.clone();
-            one.count = 1;
-            one.stack_id = 0;
-            items[k] = Some(one);
-        }
-    }
-    true
-}
-
-fn take_one(items: &mut [Option<Stack>], k: usize) -> Option<Stack> {
-    let x = items[k].as_mut()?;
-    let mut one = x.clone();
-    one.count = 1;
-    x.count -= 1;
-    if x.count == 0 {
-        items[k] = None;
-    }
-    Some(one)
-}
-
-/// ブロックの入れ物（かまど・醸造台は除く）の中身。開かれていたら None（中身は開いている側が正）。
-fn container_at(shared: &Shared, p: [i32; 3], want: Option<&str>) -> Option<(crate::proto::nbt::Compound, Vec<Option<Stack>>)> {
-    let w = shared.world()?;
-    // /setblock で置いたばかりの入れ物にはまだ記録が無い: ブロックの名前から作る（中身は空）
-    if crate::game::loot::unpack_at(shared, p) && shared.bw().lock().unwrap().is_loaded(p) {
-        return None;
-    }
-    let be = match w.block_entity(p, &shared.blocks, shared.fallback_block) {
-        Some(be) => be,
-        None => {
-            let h = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block)?;
-            let id = crate::game::blocks::entity::be_id(crate::game::blocks::state::short(&shared.blocks, h))?;
-            let mut be = crate::proto::nbt::Compound::default();
-            be.insert("id", crate::proto::nbt::Value::String(id.into()));
-            be
-        }
-    };
-    let id = be.str("id").unwrap_or("").to_string();
-    if want.is_some_and(|x| x != id) || id == "BrewingStand" || crate::game::blocks::entity::is_smelter(&id) {
-        return None;
-    }
-    let size = crate::game::blocks::entity::container_size(&id);
-    if size == 0 || shared.bw().lock().unwrap().is_loaded(p) {
-        return None;
-    }
-    let items = crate::game::blocks::entity::items_from_nbt(&be, size, &shared.tables);
-    Some((be, items))
-}
-
-fn container_put(shared: &Shared, p: [i32; 3], mut be: crate::proto::nbt::Compound, items: &[Option<Stack>]) {
-    let Some(w) = shared.world() else { return };
-    be.insert("Items", crate::game::blocks::entity::items_to_nbt(items, &shared.tables, &shared.blocks));
-    w.set_block_entity(p, Some(be), &shared.blocks, shared.fallback_block);
-}
-
-/// ホッパー付きトロッコ: 上の入れ物 → 上に落ちている物 → 下のホッパーへ。
-/// ホッパー付きトロッコと、行動パックの item_hopper を持つモブ（custom_ai.rs の world_tick から。中身の大きさは inventory の大きさ）
-pub(super) fn hopper_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rid: u64) {
-    // 開いている人がいる間は触らない（画面の中身と食い違わないように）
-    if sessions.values().any(|s| s.entity_inv.is_some_and(|e| e.0 == rid)) {
-        return;
-    }
-    let Some(x) = m.list.get_mut(&rid) else { return };
-    let _dim = crate::game::dim::enter(x.dim);
-    let t = &shared.tables;
-    let size = if x.def().id == "minecraft:hopper_minecart" { 5 } else { super::ride::inventory_size(x).unwrap_or(5).max(1) };
-    let inv = x.inv.get_or_insert_with(|| vec![None; size]);
-    inv.resize(size, None);
-    let b = [x.pos[0].floor() as i32, (x.pos[1] + 0.0625).floor() as i32, x.pos[2].floor() as i32];
-    let mut did = false;
-    // 1) 上の入れ物から 1 個
-    if let Some((be, mut items)) = container_at(shared, [b[0], b[1] + 1, b[2]], None) {
-        if let Some(k) = (0..items.len()).find(|&k| items[k].as_ref().is_some_and(|s| !s.is_empty() && slot_for(inv, s, t).is_some())) {
-            let one = take_one(&mut items, k).unwrap();
-            put_one(inv, &one, t);
-            container_put(shared, [b[0], b[1] + 1, b[2]], be, &items);
-            did = true;
-        }
-    } else {
-        // 2) 上に落ちている物（箱の中と、その上 1 ブロック）
-        let (px, py, pz, dim) = (x.pos[0], x.pos[1], x.pos[2], x.dim);
-        let mut gone = vec![];
-        for e in ents.items.values_mut() {
-            if e.dim != dim || e.pickup_delay > 0 || (e.pos[0] - px).abs() > 0.75 || (e.pos[2] - pz).abs() > 0.75 || !(py - 0.25..=py + 1.5).contains(&e.pos[1]) {
-                continue;
-            }
-            let mut n = 0;
-            while e.stack.count > 0 && put_one(inv, &e.stack, t) {
-                e.stack.count -= 1;
-                n += 1;
-            }
-            if n > 0 {
-                did = true;
-                out.broadcast_later(crate::game::entities::take_item_actor(e.rid, rid));
-                if e.stack.count == 0 {
-                    gone.push(e.rid);
-                }
-            }
-        }
-        for g in gone {
-            ents.items.remove(&g);
-            crate::script::events::owner_gone(g);
-            out.broadcast(sessions, &pk::remove_actor(g as i64), None);
-        }
-        out.flush_broadcasts(sessions);
-    }
-    // 3) レールの下のホッパーへ 1 個
-    let below = [b[0], b[1] - 1, b[2]];
-    if let Some((be, mut items)) = container_at(shared, below, Some("Hopper")) {
-        if let Some(k) = (0..inv.len()).find(|&k| inv[k].as_ref().is_some_and(|s| slot_for(&items, s, t).is_some())) {
-            let one = take_one(inv, k).unwrap();
-            put_one(&mut items, &one, t);
-            container_put(shared, below, be, &items);
-            did = true;
-        }
-    }
-    if did {
-        x.persistent = true;
-        if super::dbg() {
-            let n: u32 = inv.iter().flatten().map(|s| s.count as u32).sum();
-            eprintln!("トロッコ: ホッパー付き {rid} の中身 {n} 個");
         }
     }
 }

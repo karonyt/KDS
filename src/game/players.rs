@@ -722,11 +722,19 @@ pub fn process(
                 Event::Hover(_) | Event::Pick => {
                     // 名指し（0 以外）はそのまま。0（本物のクライアントはいつも 0）と向きの変化は、サーバーが視線の先を選ぶ（mobs::pick_entity）
                     let named = me.hover_client;
-                    let target = if named != 0 { named } else { super::mobs::pick_entity(ents, sessions, id) };
+                    let list = if named != 0 { vec![named] } else { super::mobs::pick_entities(ents, sessions, id) };
+                    let mut target = list.first().copied().unwrap_or(0);
+                    let mut text = String::new();
+                    for x in list {
+                        text = super::mobs::interact_text(ents, sessions, shared, id, x, rng);
+                        if !text.is_empty() {
+                            target = x;
+                            break;
+                        }
+                    }
                     if let Some(m) = sessions.get_mut(&id) {
                         m.pick_target = target;
                     }
-                    let text = super::mobs::interact_text(ents, sessions, shared, id, target, rng);
                     let me = sessions.get_mut(&id).unwrap();
                     if me.interact_text.as_deref() != Some(text.as_str()) {
                         if std::env::var("KARO_INTERACT_LOG").as_deref() == Ok("1") {

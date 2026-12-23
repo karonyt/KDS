@@ -90,10 +90,10 @@ pub struct Weather {
 }
 
 impl Weather {
-    /// 入室時・変わったときに送る LevelEvent（3001 雨・3002 雷・3003 雨やむ・3004 雷やむ）。
+    /// 入室時・変わったときに送る LevelEvent（3001 雨・3002 雷・3003 雨やむ・3004 雷やむ）。 強さは 65535（BDS 1.26.70.3 の /weather 12/23・bp/KaroWx。前は 30000 で、雨が半分以下の強さだった）
     pub fn packets(&self) -> Vec<Vec<u8>> {
         let ev = |id: i32, data: i32| crate::proto::packets::level_event(id, [0.0; 3], data);
-        vec![if self.rain { ev(3001, 30000) } else { ev(3003, 0) }, if self.thunder { ev(3002, 30000) } else { ev(3004, 0) }]
+        vec![if self.rain { ev(3001, 65535) } else { ev(3003, 0) }, if self.thunder { ev(3002, 65535) } else { ev(3004, 0) }]
     }
 }
 

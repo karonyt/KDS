@@ -415,6 +415,8 @@ pub struct Body {
     /// 最後に殴った人（死因の「〜から逃げようとして」に使う）
     pub last_attacker: Option<(String, u64)>,
     last_xp_pick: u64,
+    /// 最後にレベルの音を鳴らした時の age（level_up_sound）
+    level_sound_at: Option<u64>,
     /// 即時の効果（次の tick で効かせる）
     pending_instant: Vec<Effect>,
     rng: super::items::Rng,
@@ -510,6 +512,7 @@ impl Default for Body {
             last_consume: None,
             last_attacker: None,
             last_xp_pick: 0,
+            level_sound_at: None,
             pending_instant: vec![],
             rng: super::items::Rng::new(),
             send_health: false,
@@ -576,7 +579,9 @@ impl Body {
         self.xp_earned = (total.max(0) - super::xp::for_levels(l)).max(0);
     }
     /// 足す（オーブ・/xp・スクリプト）。満ちたらレベルを上げる（上限 24791）
-    pub fn gain_xp(&mut self, n: i32) {
+    /// 戻り値: 通ったうち最初の 5 の倍数のレベル（鳴らす音。1 回に何度越えても鳴るのは 1 つ。level_up_sound）
+    pub fn gain_xp(&mut self, n: i32) -> Option<i32> {
+        let mut five = None;
         self.xp_earned = self.xp_earned.saturating_add(n.max(0));
         loop {
             let need = super::xp::for_level(self.xp_level).max(1);
@@ -585,7 +590,11 @@ impl Body {
             }
             self.xp_earned -= need;
             self.xp_level += 1;
+            if self.xp_level % 5 == 0 {
+                five = five.or(Some(self.xp_level));
+            }
         }
+        five
     }
     /// 体力の最大（体力増強で増える）
     pub fn max_health(&self) -> f32 {
@@ -1577,33 +1586,12 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
             return;
         }
         let hs = s.inv.held_slot as usize;
+        let worn = s.worn();
         let old = s.inv.armor[slot].take();
-        // 着る音（BDS 1.26.70.3 で全部の防具を測った: 素材ごとの armor.equip_*。頭は目の 0.1 下・胴と脚は足元 +0.9・靴は足元）
-        let n = shared.tables.name(held.id).trim_start_matches("minecraft:");
-        let snd = if n == "elytra" {
-            "armor.equip_elytra"
-        } else if n.starts_with("leather_") || n == "turtle_helmet" {
-            "armor.equip_leather"
-        } else if n.starts_with("chainmail_") {
-            "armor.equip_chain"
-        } else if n.starts_with("iron_") {
-            "armor.equip_iron"
-        } else if n.starts_with("golden_") {
-            "armor.equip_gold"
-        } else if n.starts_with("diamond_") {
-            "armor.equip_diamond"
-        } else if n.starts_with("netherite_") {
-            "armor.equip_netherite"
-        } else if n.starts_with("copper_") {
-            "armor.equip_copper"
-        } else {
-            "armor.equip_generic"
-        };
-        let up = [1.52, 0.9, 0.9, 0.0][slot];
-        let at = [s.position[0], s.position[1] - 1.62 + up, s.position[2]];
-        s.events.push(Event::Broadcast(super::mobs::mob_sound(snd, at, "minecraft:player")));
         s.inv.set(super::inventory::Inv::Armor, slot, Some(held));
         s.inv.set(super::inventory::Inv::Main, hs, old);
+        // 着る音（BDS 1.26.70.3 で全部の防具を測った: 素材ごとの armor.equip_*。頭は目の 0.1 下・胴と脚は足元 +0.9・靴は足元）
+        s.equip_sounds(&worn, &shared.tables);
         // 変えた 2 枠だけを送る。BDS 1.26.70.3（12/17 に撮った）は、着た枠を InventorySlot(120, 枠) で送る（クライアントの見込みどおり
         // なら、これだけ。全部の窓の InventoryContent は取引を断ったときだけ）。前は InventoryContent を 4 つ送っていたが、
         // 見込みと同じ物なのでクライアントは防具の枠の番号を取り直さず、legacy の番号で指してきた（その番号は note_legacy で受ける）
@@ -2678,6 +2666,7 @@ impl Session {
     pub fn script_reset_level(&mut self) {
         self.body.xp_level = 0;
         self.body.xp_earned = 0;
+        self.body.level_sound_at = None;
         self.body.send_xp = true;
     }
 
@@ -2690,6 +2679,7 @@ impl Session {
         if to < 0 {
             self.body.xp_level = 0;
             self.body.xp_earned = 0;
+            self.body.level_sound_at = None;
         } else {
             let to = to.min(24791) as i32;
             let need = super::xp::for_level(to);
@@ -2697,14 +2687,70 @@ impl Session {
             let e = (earned as f64 / super::xp::for_level(lvl).max(1) as f64 * need as f64).round() as i32;
             self.body.xp_level = to;
             self.body.xp_earned = e.clamp(0, need.max(0));
+            if n > 0 && to % 5 == 0 {
+                self.level_up_sound(to);
+            }
         }
         self.body.send_xp = true;
+    }
+
+    /// その人の所から LevelSoundEvent を鳴らす（up は足もとからの高さ。本人と周りの人へ）
+    pub fn sound(&mut self, name: &str, up: f32, data: i32, entity: &str) {
+        let at = [self.position[0], self.position[1] - 1.62 + up, self.position[2]];
+        self.events.push(Event::Broadcast(super::mobs::mob_sound_x(name, at, data, entity)));
+    }
+
+    /// レベルが上がった音。BDS 1.26.70.3（12/23・par/SndA・SndC）: 着いたレベルが 5 の倍数のときだけ（4→5 は鳴る・5→12 と 9→19 は鳴らない）。
+    /// 点数で上がるときは通るレベルを 1 つずつ見て、最初の 5 の倍数で 1 回だけ。オーブ・/xp・addLevels・addExperience とも同じ。
+    /// 前に鳴らしてから 100 tick 以内は鳴らさない（100 tick 後は鳴らず 101 tick 後は鳴った）。resetLevel と、0 より下まで引いたときは
+    /// その待ちも消える（par/SndE・SndF）。
+    /// 高さは足もと +0.9・種類は空・data は 5 → 2097151・10 → 4194303・…・30 から上は 12582911（大きいほど大きな音）
+    fn level_up_sound(&mut self, level: i32) {
+        if self.body.level_sound_at.is_some_and(|t| self.body.age <= t + 100) {
+            return;
+        }
+        self.body.level_sound_at = Some(self.body.age);
+        self.sound("levelup", 0.9, level_sound_data(level), "");
+    }
+
+    /// 防具・左手が別の物になっていたら、着た音を鳴らす（before = 変える前の [頭, 胴, 脚, 足, 左手]）。
+    /// 画面（ItemStackRequest）・スクリプトの setEquipment・/replaceitem・手で使う・ディスペンサーの全部がここを通る。
+    /// BDS 1.26.70.3（12/23・par/SndB・SndD）: 着た枠ごとに 1 つ。外したとき・同じ物のとき・見物の人は鳴らない。
+    /// 左手は盾だけ generic（矢・トーテムは鳴らない）。
+    /// 12/23 まで、画面とスクリプトと /replaceitem では送っていなかった（手で使ったときとディスペンサーだけ）
+    pub fn equip_sounds(&mut self, before: &[Option<super::items::Stack>; 5], t: &super::items::Tables) {
+        use super::mobs::armor_stand::{equip_sound, Slot};
+        if self.game_mode == 6 {
+            return;
+        }
+        for (i, old) in before.iter().enumerate() {
+            let now = if i < 4 { self.inv.armor[i].as_ref() } else { self.inv.offhand[0].as_ref() };
+            let Some(now) = now.filter(|x| !x.is_empty()) else { continue };
+            if old.as_ref().is_some_and(|o| !o.is_empty() && same_worn(o, now)) {
+                continue;
+            }
+            if i == 4 && t.name(now.id) != "minecraft:shield" {
+                continue;
+            }
+            let slot = if i < 4 { Slot::Armor(i) } else { Slot::Off };
+            if let Some((snd, _)) = equip_sound(t.name(now.id), t.info(now.id), slot) {
+                self.sound(snd, [1.52, 0.9, 0.9, 0.0, 0.9][i], -1, "minecraft:player");
+            }
+        }
+    }
+
+    /// equip_sounds に渡す、今着ている物
+    pub fn worn(&self) -> [Option<super::items::Stack>; 5] {
+        let a = &self.inv.armor;
+        [a[0].clone(), a[1].clone(), a[2].clone(), a[3].clone(), self.inv.offhand[0].clone()]
     }
 
     /// 経験値を足す。マイナスは今のレベルの中だけで減らす（レベルは下がらない。(37, 50) −100 → (37, 0)）。
     pub fn script_add_experience(&mut self, n: i32) {
         if n >= 0 {
-            self.body.gain_xp(n);
+            if let Some(l) = self.body.gain_xp(n) {
+                self.level_up_sound(l);
+            }
         } else {
             self.body.xp_earned = self.body.xp_earned.saturating_add(n).max(0);
         }
@@ -2714,7 +2760,9 @@ impl Session {
     /// 経験値を足す（マイナスで減らす）。
     pub fn add_experience(&mut self, n: i32) {
         if n >= 0 {
-            self.body.gain_xp(n);
+            if let Some(l) = self.body.gain_xp(n) {
+                self.level_up_sound(l);
+            }
         } else {
             let t = self.body.xp_total().saturating_add(n).max(0);
             self.body.set_xp_total(t);
@@ -2725,9 +2773,16 @@ impl Session {
     /// レベルを足す（進み具合はそのまま。/xp <n>L 用）。
     pub fn add_levels(&mut self, n: i32) {
         let (lvl, prog) = self.body.level();
-        let to = (lvl + n).clamp(0, 24791);
+        let raw = lvl.saturating_add(n);
+        let to = raw.clamp(0, 24791);
         self.body.xp_level = to;
         self.body.xp_earned = (super::xp::for_level(to) as f32 * prog) as i32;
+        if raw < 0 {
+            self.body.level_sound_at = None;
+        }
+        if n > 0 && to % 5 == 0 {
+            self.level_up_sound(to);
+        }
         self.body.send_xp = true;
     }
 
@@ -2742,6 +2797,17 @@ impl Session {
     pub fn damage(&mut self, shared: &Shared, dmg: f32, key: &'static str) -> f32 {
         hurt(self, shared, dmg, Source::new(key, false, false, false))
     }
+}
+
+/// levelup の data（BDS 1.26.70.3 で 5〜300 を測った。12/23）
+fn level_sound_data(level: i32) -> i32 {
+    (1 << 21) * (level / 5).clamp(0, 6) - 1
+}
+
+/// 着ている物が「同じ物」か（同じなら着た音を鳴らさない）。BDS 1.26.70.3（12/23・par/SndD）は、名前・lore・傷み・エンチャント・
+/// 動的プロパティのどれか 1 つだけ違っても鳴り、全部同じ物の入れ直しでは鳴らない
+fn same_worn(a: &super::items::Stack, b: &super::items::Stack) -> bool {
+    a.count == b.count && a.same_kind(b)
 }
 
 /// 入っている全員の 1 tick（main の tick ごとに呼ぶ）。
@@ -3168,5 +3234,130 @@ mod chorus_tests {
         // 天井ぎりぎり（上端の次が 65 なら y=64 は頭が出る）
         let mut r = seq(vec![0.5, 0.5, 0.5]);
         assert!(chorus_spot([0.0, 64.0, 0.0], &mut r, &floor_world, &|_| false, (-64, 65)).is_none());
+    }
+}
+
+/// 着る音・レベルの音（値は全部 BDS 1.26.70.3 の記録。12/23・par/SndA〜SndD）
+#[cfg(test)]
+mod sound_tests {
+    use super::*;
+    use crate::game::items::{Stack, Tables};
+
+    /// たまった音（名前・足もとからの高さ×100・data・種類）
+    fn sounds(s: &mut Session) -> Vec<(String, i32, i32, String)> {
+        let feet = s.position[1] - 1.62;
+        let mut v = vec![];
+        for e in std::mem::take(&mut s.events) {
+            let Event::Broadcast(p) = e else { continue };
+            let mut r = crate::proto::io::Reader::new(&p);
+            if crate::proto::batch::read_header(&mut r).unwrap() != 123 {
+                continue;
+            }
+            let n = r.string().unwrap();
+            let (_, y, _) = (r.f32().unwrap(), r.f32().unwrap(), r.f32().unwrap());
+            let d = r.vari32().unwrap();
+            v.push((n.to_string(), ((y - feet) * 100.0).round() as i32, d, r.string().unwrap().to_string()));
+        }
+        v
+    }
+    fn player() -> Session {
+        Session::new(7, [0.5, 101.62, 0.5])
+    }
+    fn up(d: i32) -> Vec<(String, i32, i32, String)> {
+        vec![("levelup".into(), 90, d, "".into())]
+    }
+
+    #[test]
+    fn レベルの音は五の倍数に着いたときだけ() {
+        for (l, d) in [(5, 2097151), (10, 4194303), (15, 6291455), (20, 8388607), (25, 10485759), (30, 12582911), (35, 12582911), (300, 12582911)] {
+            for script in [true, false] {
+                let mut s = player();
+                s.script_add_levels(l - 1);
+                sounds(&mut s);
+                if script { s.script_add_levels(1) } else { s.add_levels(1) }
+                assert_eq!(sounds(&mut s), up(d), "レベル {l}");
+            }
+        }
+        // 通り過ぎる・引いて着く・0 を足すでは鳴らない（5→12・7→5・5→5）
+        let mut s = player();
+        s.script_add_levels(5);
+        sounds(&mut s);
+        s.script_add_levels(7);
+        s.script_add_levels(-2);
+        s.script_add_levels(-5);
+        s.script_add_levels(0);
+        s.add_levels(0);
+        assert_eq!(sounds(&mut s), vec![]);
+        // 点数: 5・10・15 を一度に越えても、最初の 5 の音が 1 つ
+        for script in [true, false] {
+            let mut s = player();
+            if script { s.script_add_experience(400) } else { s.add_experience(400) }
+            assert_eq!(s.body.level().0, 17);
+            assert_eq!(sounds(&mut s), up(2097151));
+        }
+        // 100 tick 以内の 2 つ目は鳴らない。resetLevel・0 より下まで引くと待ちが消える
+        let mut s = player();
+        s.script_add_levels(5);
+        assert_eq!(sounds(&mut s).len(), 1);
+        s.body.age += 100;
+        s.script_add_levels(5);
+        assert_eq!(sounds(&mut s), vec![]);
+        s.script_add_levels(-5);
+        s.body.age += 1;
+        s.script_add_levels(5);
+        assert_eq!(sounds(&mut s), up(4194303));
+        s.script_add_levels(-5);
+        s.script_add_levels(5);
+        assert_eq!(sounds(&mut s), vec![]);
+        s.script_reset_level();
+        s.script_add_levels(5);
+        assert_eq!(sounds(&mut s), up(2097151));
+        s.script_add_levels(-6);
+        s.script_add_levels(5);
+        assert_eq!(sounds(&mut s), up(2097151));
+        // 越えなければ鳴らない
+        let mut s = player();
+        s.add_experience(8);
+        assert_eq!((s.body.level().0, sounds(&mut s)), (1, vec![]));
+    }
+
+    #[test]
+    fn 着た音は別の物を着たときだけ() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let mk = |n: &str| Stack { id: t.by_name(&format!("minecraft:{n}")).unwrap_or_else(|| panic!("{n} が無い")).id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
+        let mut s = player();
+        // 枠 i（4 は左手）を st にして、鳴った音を返す
+        let mut wear = |s: &mut Session, i: usize, st: Option<Stack>| {
+            let b = s.worn();
+            if i < 4 { s.inv.armor[i] = st } else { s.inv.offhand[0] = st }
+            s.equip_sounds(&b, &t);
+            sounds(s).into_iter().map(|x| { assert_eq!((x.2, x.3.as_str()), (-1, "minecraft:player")); (x.0, x.1) }).collect::<Vec<_>>()
+        };
+        let one = |n: &str, h: i32| vec![(format!("armor.equip_{n}"), h)];
+        for (i, n, h) in [(0, "helmet", 152), (1, "chestplate", 90), (2, "leggings", 90), (3, "boots", 0)] {
+            assert_eq!(wear(&mut s, i, Some(mk(&format!("netherite_{n}")))), one("netherite", h));
+        }
+        for (i, n, snd, h) in [
+            (1, "leather_chestplate", "leather", 90), (1, "chainmail_chestplate", "chain", 90), (1, "iron_chestplate", "iron", 90),
+            (1, "golden_chestplate", "gold", 90), (1, "copper_chestplate", "copper", 90), (1, "diamond_chestplate", "diamond", 90),
+            (1, "elytra", "elytra", 90), (0, "turtle_helmet", "leather", 152), (0, "carved_pumpkin", "generic", 152), (0, "skeleton_skull", "generic", 152),
+            (4, "shield", "generic", 90),
+        ] {
+            assert_eq!(wear(&mut s, i, Some(mk(n))), one(snd, h), "{n}");
+        }
+        // 左手の矢・トーテムは鳴らない
+        assert!(wear(&mut s, 4, Some(mk("arrow"))).is_empty());
+        assert!(wear(&mut s, 4, Some(mk("totem_of_undying"))).is_empty());
+        // 同じ物の入れ直し（番号だけ違う）・外したときは鳴らない。傷みだけ違えば鳴る
+        let mut a = mk("netherite_chestplate");
+        assert_eq!(wear(&mut s, 1, Some(a.clone())).len(), 1);
+        a.stack_id = 99;
+        assert!(wear(&mut s, 1, Some(a.clone())).is_empty());
+        a.nbt = Some(Compound::new().with("Damage", Value::Int(5)));
+        assert_eq!(wear(&mut s, 1, Some(a.clone())), one("netherite", 90));
+        assert!(wear(&mut s, 1, None).is_empty());
+        // 見物の人は鳴らない
+        s.game_mode = 6;
+        assert!(wear(&mut s, 1, Some(a)).is_empty());
     }
 }

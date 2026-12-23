@@ -2483,7 +2483,7 @@ mod slot_tests {
             .find(|r| {
                 // 元の色ごとに別のレシピ。無地の箱と黄緑の染料の物
                 let r = &t.recipes[*r];
-                let has = |id: i16| r.inputs.iter().any(|(d, _)| matches!(d, crate::game::items::Descriptor::Item { name, .. } if *name == t.name(id)));
+                let has = |id: i16| r.inputs.iter().any(|(d, _)| matches!(d, crate::game::items::Descriptor::Item { name, .. } if name.trim_end_matches(":0") == t.name(id)));
                 r.outputs[0].id == lime && has(src) && has(dye)
             })
             .expect("黄緑に染めるレシピ");
