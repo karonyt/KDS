@@ -980,6 +980,7 @@ fn run<'a>(acc: &mut Acc<'a>, bwo: &mut Option<std::sync::MutexGuard<'a, BlockWo
                     moved = true;
                     if cx.ents.items.get(&erid).is_some_and(|e| e.stack.count == 0) {
                         cx.ents.items.remove(&erid);
+                        crate::script::events::owner_gone(erid);
                         cx.out.broadcast(cx.sessions, &crate::proto::packets::remove_actor(erid as i64), None);
                     }
                     break;

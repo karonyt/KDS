@@ -418,6 +418,7 @@ pub fn sulfur_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities,
             }
             if ai::dist2(ip, pos) < 2.0 * 2.0 {
                 if let Some(it) = ents.items.remove(&iid) {
+                    crate::script::events::owner_gone(iid);
                     let mut one = it.stack.clone();
                     one.count = 1;
                     one.stack_id = 0;

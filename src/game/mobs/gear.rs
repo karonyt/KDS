@@ -428,6 +428,7 @@ pub fn pickup_tick(m: &mut super::Mobs, shared: &Shared, ents: &mut Entities, se
             continue;
         }
         let Some(it) = ents.items.remove(&irid) else { continue };
+        crate::script::events::owner_gone(irid);
         let mut one = it.stack.clone();
         one.count = 1;
         one.stack_id = 0;

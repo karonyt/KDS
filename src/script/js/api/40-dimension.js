@@ -128,7 +128,11 @@
         setType(t) { this._dim.setBlockType(this.location, t); }
         setPermutation(p) { this._dim.setBlockPermutation(this.location, p); }
         trySetPermutation(p) { if (p instanceof BlockPermutation && this._rid() === p._r) return false; try { this.setPermutation(p); return true; } catch { return false; } } // もう同じなら false（BDS）
-        getItemStack(amount, withData) { return this._p.getItemStack(amount ?? 1); }
+        getItemStack(amount, withData) {
+            // 怪しい砂・砂利: 置いてあるブロックはその物を返し、BlockPermutation だけが undefined（BDS 1.26.70.3 12/23・bp/KaroRgK）
+            const id = this._p._d[0], st = this._p.getItemStack(amount ?? 1);
+            return st === undefined && (id === "minecraft:suspicious_sand" || id === "minecraft:suspicious_gravel") ? new ItemStack(id, amount ?? 1) : st;
+        }
         getTags() { return this._p.getTags(); }
         hasTag(t) { return this._p.hasTag(t); }
         offset(o) { return this._dim.getBlock({ x: this._x + o.x, y: this._y + o.y, z: this._z + o.z }); }

@@ -2178,6 +2178,7 @@ fn kill(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             }
             Ent::Item(r) => {
                 if w.ents.items.remove(&r).is_some() {
+                    crate::script::events::owner_gone(r);
                     w.broadcast(&pk::remove_actor(r as i64));
                     w.shared.ws.entity_tags.lock().unwrap().remove(&r);
                 }

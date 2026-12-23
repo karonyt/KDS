@@ -983,6 +983,34 @@ fn target_conducts_to_torch() {
     assert!(matches!(h.kind([13, Y, 0]), K::Torch { lit: true, .. }));
 }
 
+/// 信号を受けたピストンは、付けたたいまつを消す。頭の面からの信号・石の隣のレッドストーンブロックでは消えない（BDS 1.26.70.3: gt-ops/OpTo）
+#[test]
+fn powered_piston_turns_torch_off() {
+    let mut h = H::new();
+    let up = |n: &str| b(n, &[("facing_direction", V::I(1))]);
+    h.build(&[
+        ([12, Y, 0], up("piston")), ([13, Y, 0], torch("west")),
+        ([12, Y, 5], up("sticky_piston")), ([13, Y, 5], torch("west")),
+        ([12, Y, 10], data().stone), ([13, Y, 10], torch("west")),
+        ([22, Y, 0], b("piston", &[("facing_direction", V::I(0))])), ([23, Y, 0], torch("west")),
+    ]);
+    let lit = |h: &mut H, p: P| matches!(h.kind(p), K::Torch { lit: true, .. });
+    let src = [[11, Y, 0], [11, Y, 5], [11, Y, 10], [22, Y - 1, 0]];
+    let tor = [[13, Y, 0], [13, Y, 5], [13, Y, 10], [23, Y, 0]];
+    for _ in 0..2 {
+        assert_eq!(tor.map(|p| lit(&mut h, p)), [true; 4]);
+        for p in src {
+            h.put(p, rsb());
+        }
+        h.run(12);
+        assert_eq!(tor.map(|p| lit(&mut h, p)), [false, false, true, true]);
+        for p in src {
+            h.put(p, data().air);
+        }
+        h.run(12);
+    }
+}
+
 /// 矢が当たった的ブロック: 20 tick だけ強さを出し、付けたたいまつが消える
 #[test]
 fn target_hit_pulse() {

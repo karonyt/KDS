@@ -117,6 +117,7 @@ fn launch_quiet(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared
     let owner_rid = owner.and_then(|o| sessions.get(&o)).map(|s| s.runtime_id as i64).unwrap_or(-1);
     let r = Rocket { rid, pos: from, vel, age: 0, life: if straight { life.max(20) } else { life }, tag, owner, straight, attached, owner_rid, viewers, accel: None };
     send_to(out, &r.viewers, &add_packet(&r));
+    crate::script::events::other_spawned(rid, "minecraft:fireworks_rocket", from, crate::game::dim::current());
     ents.mobs.rockets.insert(rid, r);
     rid
 }
@@ -155,6 +156,7 @@ pub(super) fn celebrate(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId
     let r = Rocket { rid, pos: from, vel: [(rng.f32() - 0.5) * 0.002, 0.05, (rng.f32() - 0.5) * 0.002], age: 0, life, tag: Some(tag), owner: None, straight: false, attached: None, owner_rid: -1, accel: None, viewers };
     send_to(out, &r.viewers, &add_packet(&r));
     send_to(out, &r.viewers, &mob_sound("launch", from, "minecraft:fireworks_rocket"));
+    crate::script::events::other_spawned(rid, "minecraft:fireworks_rocket", from, 0);
     m.rockets.insert(rid, r);
 }
 
@@ -222,6 +224,7 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
     }
     for rid in boom {
         let Some(r) = m.rockets.remove(&rid) else { continue };
+        crate::script::events::owner_gone(rid);
         // 25 = 花火が開く
         send_to(out, &r.viewers, &pk::actor_event(r.rid, 25, 0));
         let n = explosions(&r.tag);

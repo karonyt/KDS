@@ -61,7 +61,8 @@ pub fn throw(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, share
     if s.dim != 0 {
         return false;
     }
-    let from = [s.position[0], s.position[1] - 0.1, s.position[2]];
+    let eye = crate::game::survival::eye_pos(s, shared);
+    let from = [eye[0], eye[1] - 0.1, eye[2]];
     let Some(t) = ents.mobs.strongholds.get(shared).iter().copied().min_by(|a, b| {
         let da = (a[0] - from[0]).powi(2) + (a[2] - from[2]).powi(2);
         let db = (b[0] - from[0]).powi(2) + (b[2] - from[2]).powi(2);

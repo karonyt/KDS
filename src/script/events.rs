@@ -1166,14 +1166,31 @@ pub fn proj_gone(rid: u64, ty: &str) {
     if !active() {
         return;
     }
-    let id = rid.to_string();
-    st(|s| s.store.remove_owner(&id));
+    owner_gone(rid);
     if wants(k::REMOVE) {
-        after(k::REMOVE, json!({ "id": id, "t": ty }));
+        after(k::REMOVE, json!({ "id": rid.to_string(), "t": ty }));
     }
 }
 
-/// モブ以外の物（落ちた物・釣りの浮き）が出た: entitySpawn（cause "Spawned"）。
+#[cfg(test)]
+thread_local! {
+    /// 単体試験: owner_gone に来た番号
+    pub static GONE_SEEN: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// エンティティが本当に消えた: 動的プロパティを捨てる（すぐではなく store::GONE_GRACE のあと）。
+/// チャンクの手放し・入れ替え・巣箱やバケツへの出入りのように、記録に残って戻ってくる物では呼ばない（ペット・NPC・店の値が消える）。
+/// 12/23 まで飛び道具でしか捨てず、倒したダンジョンの敵の分がたまり続けた（1 週間で 7 万体・134 万件）
+pub fn owner_gone(rid: u64) {
+    #[cfg(test)]
+    GONE_SEEN.with(|g| g.borrow_mut().push(rid));
+    if active() {
+        st(|s| s.store.owner_gone(rid));
+    }
+}
+
+/// モブ以外の物（落ちた物・釣りの浮き・矢・トライデント・投げた物・火の玉・花火・火のついた TNT）が出た: entitySpawn（cause "Spawned"）。
+/// 飛び道具は 12/23 まで出ておらず、MakeCountry がレンジャーの矢へダメージを書き込めなかった（BDS 1.26.70.3・gt-ops/OpTs・OpTu）。
 /// BDS はどの実体でも entitySpawn を出す（index.d.ts: "This event fires when an entity is spawned."）。
 /// 12/20 まで KDS はモブだけで、落ちた物と浮きでは出ていなかった。MakeCountry の特殊釣り（domain/fishing/player-fishing-after-event.ts）は
 /// 浮きの entitySpawn（持ち主）・浮きの beforeEvents.entityRemove・釣れた物の entitySpawn で釣果を見つけて差し替えるので、

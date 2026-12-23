@@ -233,6 +233,7 @@ fn shoot_fireball(m: &mut Mobs, shared: &Shared, out: &mut Outbox, d: &Mob, to: 
     let a = Arrow { rid, pos: from, vel, owner: d.rid, owner_name: "ender_dragon".into(), age: 0, stuck: false, viewers: d.viewers.clone(), shooter: None, ex, dim: dim::END };
     send_to(out, &a.viewers, &super::arrows::arrow_add(&a));
     send_to(out, &d.viewers, &mob_sound("shoot", from, DRAGON));
+    crate::script::events::other_spawned(rid, super::arrows::arrow_type(&a), a.pos, a.dim);
     m.arrows.insert(rid, a);
     if dbg() {
         eprintln!("エンド: ドラゴンが火の玉 {rid} を撃った {from:?} → {to:?}");

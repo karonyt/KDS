@@ -1465,6 +1465,7 @@ fn allay_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sess
         if d2(ipos, pos) < 2.2 * 2.2 {
             // 拾う
             if let Some(it) = ents.items.remove(&irid) {
+                crate::script::events::owner_gone(irid);
                 let take = (it.stack.count as i32).min(max - carried);
                 let mut c = mb.ai.x.carry.take().unwrap_or_else(|| Stack { count: 0, ..it.stack.clone() });
                 c.count = (c.count as i32 + take) as u8;

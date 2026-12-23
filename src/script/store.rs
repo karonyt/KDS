@@ -56,16 +56,41 @@ pub struct Store {
     next_pid: i64,
     dirty: bool,
     saving: Option<std::thread::JoinHandle<()>>,
-    /// キーごとに組み立てた JSON（"キー":値）。変わったキーだけ保存のときに作り直す（12/21: Earth は 14.6 MB で、
-    /// 30 秒ごとに本体のスレッドで全部を組み立てて 50〜90 ms 止まっていた。変わるのはワールドの持ち主（13 MB・5 万キー）など少し）
-    frag: HashMap<(String, String), HashMap<String, std::sync::Arc<String>>>,
+    /// 組み立てた JSON の全部。書くスレッドだけが触り、本体のスレッドは前の保存から変わった分だけを渡す。
+    /// 12/21 までは 30 秒ごとに全部を組み立てて 50〜90 ms（Earth 14.6 MB）、そのあとも全部のキーの Arc を写していて、
+    /// ダンジョンの 139 万件で 50〜110 ms 止まっていた（12/23）
+    written: std::sync::Arc<std::sync::Mutex<Written>>,
+    /// 前の保存から変わったキー（パック・持ち主・キー）
     stale: std::collections::HashSet<(String, String, String)>,
+    /// 前の保存から、持ち主ごと消した分（パック・持ち主）。stale より先に当てる
+    cleared: std::collections::HashSet<(String, String)>,
+    /// 消えたエンティティ（番号, 消えた tick）。GONE_GRACE のあと take_gone で受け取って捨てる
+    gone: std::collections::VecDeque<(u64, u64)>,
+    now: u64,
 }
+
+/// パック → 持ち主 → キー → "キー":値
+type Written = BTreeMap<String, HashMap<String, BTreeMap<String, String>>>;
+
+/// 書くスレッドへ渡す変わった分（上から順に当てる）
+enum Change {
+    Owner(String, String),
+    Key(String, String, String, Option<Dv>),
+}
+
+/// 消えたエンティティの値を持っておく tick（2 分）。
+/// - BDS 1.26.70.3 の測定（12/23・par/dp-bds.log。kill()・/kill・applyDamage・remove()・行商人の消滅・防具立て・ボート・矢・落とし物・雷の豚・ゾンビ化）:
+///   entityDie の after・その中の system.run・entityRemove の before まで値を読める（ボートと落とし物の entityDie の after は、もう消えていて読めない）。
+///   entityRemove の after からは InvalidEntityError。変身した先の体に値は移らない。
+///   KDS の after の出来事・system.run は体が消えたあとに動くことがあるので、BDS で読める所で読めるように置いておく
+/// - 落ちたときの備え: モブの記録（1 分ごとの save_all → 30 秒ごとのチャンクの保存）より先に値だけ消すと、起こし直したときに
+///   値の無い敵・ペットが戻る。記録から消えたのが確かになってから捨てる
+pub const GONE_GRACE: u64 = 2400;
 
 impl Store {
     pub fn load(world: &Path) -> Store {
         let path = world.join("script").join("dynamic_properties.json");
-        let mut s = Store { path, packs: HashMap::new(), player_ids: BTreeMap::new(), bds_merged: Default::default(), next_pid: 1, dirty: false, saving: None, frag: HashMap::new(), stale: Default::default() };
+        let mut s = Store { path, packs: HashMap::new(), player_ids: BTreeMap::new(), bds_merged: Default::default(), next_pid: 1, dirty: false, saving: None, written: Default::default(), stale: Default::default(), cleared: Default::default(), gone: Default::default(), now: 0 };
         let Ok(b) = std::fs::read(&s.path) else { return s };
         let j: serde_json::Value = match serde_json::from_slice(&b) {
             Ok(j) => j,
@@ -103,37 +128,26 @@ impl Store {
         }
         eprintln!("script: 動的プロパティ {n} 件・プレイヤーの id {} 人を読んだ（{}）", s.player_ids.len(), s.path.display());
         // 保存の組み立てを先に済ませる（最初の保存で全部を組み立てて止まらないように。起きるときに済ませる）
-        for (u, owners) in &s.packs {
-            for (o, kv) in owners {
-                if !kv.is_empty() {
-                    let f = kv.iter().map(|(k, v)| (k.clone(), std::sync::Arc::new(pair(k, v)))).collect();
-                    s.frag.insert((u.clone(), o.clone()), f);
+        {
+            let mut w = s.written.lock().unwrap();
+            for (u, owners) in &s.packs {
+                let p = w.entry(u.clone()).or_default();
+                for (o, kv) in owners.iter().filter(|x| !x.1.is_empty()) {
+                    p.insert(o.clone(), kv.iter().map(|(k, v)| (k.clone(), pair(k, v))).collect());
                 }
             }
         }
         s
     }
 
-    /// 変わったキーの JSON を組み立て直す
-    fn build_frags(&mut self) {
-        for (pack, owner, key) in std::mem::take(&mut self.stale) {
-            let v = self.packs.get(&pack).and_then(|p| p.get(&owner)).and_then(|kv| kv.get(&key));
-            let ok = (pack, owner);
-            match v {
-                Some(v) => {
-                    let f = self.frag.entry(ok).or_default();
-                    f.insert(key.clone(), std::sync::Arc::new(pair(&key, v)));
-                }
-                None => {
-                    if let Some(f) = self.frag.get_mut(&ok) {
-                        f.remove(&key);
-                        if f.is_empty() {
-                            self.frag.remove(&ok);
-                        }
-                    }
-                }
-            }
+    /// 前の保存から変わった分（書くスレッドへ渡す）
+    fn take_changes(&mut self) -> Vec<Change> {
+        let mut v: Vec<Change> = std::mem::take(&mut self.cleared).into_iter().map(|(p, o)| Change::Owner(p, o)).collect();
+        for (p, o, k) in std::mem::take(&mut self.stale) {
+            let x = self.get(&p, &o, &k).cloned();
+            v.push(Change::Key(p, o, k, x));
         }
+        v
     }
 
     pub fn get(&self, pack: &str, owner: &str, key: &str) -> Option<&Dv> {
@@ -179,11 +193,42 @@ impl Store {
     /// 持ち主の分を全部のパックから捨てる（消えたエンティティ）
     pub fn remove_owner(&mut self, owner: &str) {
         for (uuid, p) in self.packs.iter_mut() {
-            if p.remove(owner).is_some_and(|m| !m.is_empty()) {
+            // 空の持ち主も外す。値を消してから保存する前だと書いた側にまだ残っているので、空でも伝える
+            if p.remove(owner).is_some() {
                 self.dirty = true;
+                self.cleared.insert((uuid.clone(), owner.to_string()));
             }
-            self.frag.remove(&(uuid.clone(), owner.to_string()));
         }
+    }
+
+    /// エンティティが本当に消えた（死んだ・remove()・自然消滅など。チャンクの手放しでは呼ばない）。少し置いてから take_gone が返す
+    pub fn owner_gone(&mut self, rid: u64) {
+        self.gone.push_back((rid, self.now));
+    }
+
+    /// 消えてから GONE_GRACE たった番号（all なら全部）を受け取る。捨てるのは呼ぶ側（同じ番号がまた出ていないかを見てから remove_owner）
+    pub fn take_gone(&mut self, now: u64, all: bool) -> Vec<u64> {
+        let mut v = vec![];
+        while let Some(&(rid, t)) = self.gone.front() {
+            if !all && now < t.saturating_add(GONE_GRACE) {
+                break;
+            }
+            self.gone.pop_front();
+            if self.has_owner(&rid.to_string()) {
+                v.push(rid);
+            }
+        }
+        v
+    }
+
+    /// 今の tick（owner_gone の時刻に使う）
+    pub fn set_now(&mut self, now: u64) {
+        self.now = now;
+    }
+
+    /// 値が 1 つでもあるか（空になった持ち主は無いと数える）
+    pub fn has_values(&self, owner: &str) -> bool {
+        self.packs.values().any(|p| p.get(owner).is_some_and(|m| !m.is_empty()))
     }
 
     pub fn clear(&mut self, pack: &str, owner: &str) {
@@ -191,7 +236,7 @@ impl Store {
             if !m.is_empty() {
                 m.clear();
                 self.dirty = true;
-                self.frag.remove(&(pack.to_string(), owner.to_string()));
+                self.cleared.insert((pack.to_string(), owner.to_string()));
             }
         }
     }
@@ -285,16 +330,7 @@ impl Store {
         }
         self.dirty = false;
         let t = std::time::Instant::now();
-        // 変わった持ち主だけ組み立て直す（読んだときに全部済ませてある）
-        self.build_frags();
-        // パックごとに（持ち主の名前, 組み立てたキーの並び）。文字列は Arc で渡すだけ（つなぐのは書くスレッド）
-        let mut parts: Vec<Part> = self.packs.keys().map(|u| (u.clone(), vec![])).collect();
-        parts.sort_by(|a, b| a.0.cmp(&b.0));
-        for ((uuid, owner), f) in &self.frag {
-            if let Ok(i) = parts.binary_search_by(|p| p.0.as_str().cmp(uuid)) {
-                parts[i].1.push((owner.clone(), f.values().cloned().collect()));
-            }
-        }
+        let changes = self.take_changes();
         let head = format!(
             "{{\"version\":1,\"next_pid\":{},\"player_ids\":{},\"bds_merged\":{},\"packs\":",
             self.next_pid,
@@ -303,8 +339,13 @@ impl Store {
         );
         let ms = t.elapsed();
         let path = self.path.clone();
+        let written = self.written.clone();
         let h = std::thread::spawn(move || {
-            let body = join_parts(head, parts);
+            // 前の保存は終わっている（上で見た）ので待たない
+            let mut w = written.lock().unwrap_or_else(|e| e.into_inner());
+            apply(&mut w, changes);
+            let body = join_parts(head, &w);
+            drop(w);
             if let Some(d) = path.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
@@ -326,8 +367,31 @@ impl Store {
     }
 }
 
-/// パック（uuid）・その持ち主ごとの組み立てたキー（"キー":値）
-type Part = (String, Vec<(String, Vec<std::sync::Arc<String>>)>);
+/// 変わった分を組み立て済みの全部に当てる（書くスレッドで）
+fn apply(w: &mut Written, changes: Vec<Change>) {
+    for c in changes {
+        match c {
+            Change::Owner(p, o) => {
+                if let Some(p) = w.get_mut(&p) {
+                    p.remove(&o);
+                }
+            }
+            Change::Key(p, o, k, Some(v)) => {
+                let x = pair(&k, &v);
+                w.entry(p).or_default().entry(o).or_default().insert(k, x);
+            }
+            Change::Key(p, o, k, None) => {
+                let Some(p) = w.get_mut(&p) else { continue };
+                if let Some(m) = p.get_mut(&o) {
+                    m.remove(&k);
+                    if m.is_empty() {
+                        p.remove(&o);
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// "キー":値
 fn pair(k: &str, v: &Dv) -> String {
@@ -338,24 +402,25 @@ fn pair(k: &str, v: &Dv) -> String {
 }
 
 /// 保存する JSON をつなぐ（書くスレッドで）
-fn join_parts(head: String, parts: Vec<Part>) -> String {
-    let total: usize = head.len() + parts.iter().map(|(u, o)| u.len() + 8 + o.iter().map(|(n, f)| n.len() + 8 + f.iter().map(|x| x.len() + 1).sum::<usize>()).sum::<usize>()).sum::<usize>() + 8;
+fn join_parts(head: String, packs: &Written) -> String {
+    let owner = |m: &BTreeMap<String, String>| m.values().map(|x| x.len() + 1).sum::<usize>();
+    let total: usize = head.len() + packs.iter().map(|(u, p)| u.len() + 8 + p.iter().map(|(n, m)| n.len() + 8 + owner(m)).sum::<usize>()).sum::<usize>() + 8;
     let mut b = String::with_capacity(total);
     b.push_str(&head);
     b.push('{');
-    for (i, (uuid, owners)) in parts.iter().enumerate() {
+    for (i, (uuid, owners)) in packs.iter().enumerate() {
         if i > 0 {
             b.push(',');
         }
         b.push_str(&serde_json::to_string(uuid).unwrap_or_default());
         b.push_str(":{");
-        for (j, (owner, f)) in owners.iter().enumerate() {
+        for (j, (owner, m)) in owners.iter().enumerate() {
             if j > 0 {
                 b.push(',');
             }
             b.push_str(&serde_json::to_string(owner).unwrap_or_default());
             b.push_str(":{");
-            for (n, x) in f.iter().enumerate() {
+            for (n, x) in m.values().enumerate() {
                 if n > 0 {
                     b.push(',');
                 }
@@ -381,6 +446,83 @@ mod tests {
             std::fs::read_to_string(&self.path).unwrap()
         }
     }
+    /// 本番の写しで保存の重さを測る（ふだんは流さない）。DP_FILE=<dynamic_properties.json> … --ignored big_save --nocapture
+    /// 出すのは件数と ms だけ（写しは人の id を含むので中身は出さない）
+    #[test]
+    #[ignore]
+    fn big_save() {
+        let Some(src) = std::env::var_os("DP_FILE") else { return };
+        let dir = std::env::temp_dir().join(format!("karo-store-big-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("script")).unwrap();
+        std::fs::copy(&src, dir.join("script/dynamic_properties.json")).unwrap();
+        let t = std::time::Instant::now();
+        let mut s = Store::load(&dir);
+        println!("読み込み {:?}", t.elapsed());
+        let pack = s.packs.iter().max_by_key(|p| p.1.len()).unwrap().0.clone();
+        let owners: Vec<String> = s.packs[&pack].keys().take(50).cloned().collect();
+        for round in 0..6 {
+            for o in &owners {
+                for k in 0..6 {
+                    s.set(&pack, o, &format!("t:{k}"), Some(Dv::N((round * 10 + k) as f64)));
+                }
+            }
+            s.remove_owner(&owners[round]);
+            let t = std::time::Instant::now();
+            s.save_if_dirty(false);
+            let main = t.elapsed();
+            let t = std::time::Instant::now();
+            s.dirty = false;
+            s.save_if_dirty(true);
+            println!("保存 {round}: 本体のスレッド {main:?}・書くスレッド {:?}", t.elapsed());
+        }
+        let r = Store::load(&dir);
+        let full = |s: &Store| -> BTreeMap<String, BTreeMap<String, BTreeMap<String, Dv>>> {
+            s.packs.iter().map(|(u, p)| (u.clone(), p.iter().filter(|x| !x.1.is_empty()).map(|(o, m)| (o.clone(), m.clone())).collect())).collect()
+        };
+        let (a, b) = (full(&s), full(&r));
+        assert!(a == b, "書いた中身が違う");
+        assert!(s.player_ids == r.player_ids && s.bds_merged == r.bds_merged && s.next_pid == r.next_pid);
+        let n: usize = b.values().flat_map(|p| p.values().map(|m| m.len())).sum();
+        println!("読み直して同じ: {} 件・持ち主 {}", n, b.values().map(|p| p.len()).sum::<usize>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 消えた持ち主は GONE_GRACE のあとで受け取れ、捨てると保存からも消える。捨てる前は読める・消したと言っていない物は残る
+    #[test]
+    fn gone_owner() {
+        let dir = std::env::temp_dir().join(format!("karo-store-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Store::load(&dir);
+        for o in ["", "10", "11", "12", "-4294967295", "block:0:1:2:3"] {
+            s.set("p", o, "rank", Some(Dv::S("E".into())));
+            s.set("q", o, "x", Some(Dv::N(1.0)));
+        }
+        s.save_if_dirty(true);
+        s.set_now(100);
+        s.owner_gone(10);
+        s.owner_gone(99); // 値の無いモブは返らない
+        assert!(s.take_gone(100 + GONE_GRACE - 1, false).is_empty());
+        assert_eq!(s.get("p", "10", "rank"), Some(&Dv::S("E".into())), "倒れたあとの出来事の中で読める");
+        assert_eq!(s.take_gone(100 + GONE_GRACE, false), vec![10]);
+        s.remove_owner("10");
+        s.save_if_dirty(true);
+        let t = Store::load(&dir);
+        assert_eq!(t.owners(), ["", "-4294967295", "11", "12", "block:0:1:2:3"]);
+        // 止めるときは待たずに全部
+        s.owner_gone(11);
+        assert_eq!(s.take_gone(0, true), vec![11]);
+        // 値を全部消してから持ち主ごと消しても、消してからまた入れても、書いた中身は今と同じ
+        s.set("p", "12", "rank", None);
+        s.remove_owner("12");
+        s.clear("q", "11");
+        s.set("q", "11", "y", Some(Dv::B(true)));
+        s.save_if_dirty(true);
+        let t = Store::load(&dir);
+        assert!(!t.has_owner("12"));
+        assert_eq!(t.keys("q", "11"), ["y"]);
+        assert_eq!(t.get("p", "11", "rank"), Some(&Dv::S("E".into())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn roundtrip() {
         let dir = std::env::temp_dir().join(format!("karo-store-{}", std::process::id()));

@@ -659,7 +659,14 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             continue;
         }
         if a.stuck {
-            let near = |s: &Session| (s.position[0] - a.pos[0]).abs() < 1.3 && (s.position[2] - a.pos[2]).abs() < 1.3 && a.pos[1] > s.position[1] - 2.7 && a.pos[1] < s.position[1] + 0.8;
+            // 拾える範囲: 人の体の箱を横 1・上下 0.5 広げた箱と、刺さった物の箱（0.25 × 矢 0.25・トライデント 0.35）の重なり。
+            // BDS 1.26.70.3（12/23・gt-ops/OpTr: 0.1 刻みで近づけた）: 足がトライデントより 0.8 上（矢 0.7）・横 1.4 まで拾えた。
+            // 前は足元より 1.08 下まで拾え、1 マス下に刺さった物まで拾っていた（#1610）。はって進む間・泳ぐ間は体が低い（高さ 0.6）
+            let (hw, h) = body_box(a);
+            let near = |s: &Session| {
+                let feet = s.position[1] - 1.62;
+                (s.position[0] - a.pos[0]).abs() < 1.3 + hw && (s.position[2] - a.pos[2]).abs() < 1.3 + hw && a.pos[1] + h > feet - 0.5 && a.pos[1] < feet + s.body.height() + 0.5
+            };
             // クリエイティブで撃った・投げた物は、クリエイティブの人が触れると消える（物は渡さない。バニラと同じ。12/7 運営）
             if a.ex.creative {
                 if a.age > 10 && a.ex.trident.as_ref().is_none_or(|t| t.loyalty == 0) {
@@ -676,7 +683,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             // 刺さった物を拾う（サバイバルのプレイヤーが 1 ブロック以内）。忠誠つきでも、持ち主が居なければ誰でも拾える
             if a.age > 10 && !a.ex.mob_thrown && (a.ex.pickup.is_some() || (a.ex.trident.is_some() && !owner_here)) {
                 let taker = sessions.iter().find(|(_, s)| {
-                    s.state == State::InGame && !s.dead && matches!(s.game_mode, 0 | 2) && (s.position[0] - a.pos[0]).abs() < 1.3 && (s.position[2] - a.pos[2]).abs() < 1.3 && a.pos[1] > s.position[1] - 2.7 && a.pos[1] < s.position[1] + 0.8
+                    s.state == State::InGame && !s.dead && matches!(s.game_mode, 0 | 2) && near(s)
                 });
                 if let Some((&tid, _)) = taker {
                     let st = a.ex.trident.as_ref().map(|t| t.item.clone()).or_else(|| a.ex.pickup.clone()).unwrap();
@@ -1560,6 +1567,7 @@ pub fn dispense(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared
     let viewers = viewers_at(sessions, from);
     let a = Arrow { rid, pos: from, vel, owner: 0, owner_name: "dispenser".into(), age: 0, stuck: false, viewers, shooter: None, ex, dim: crate::game::dim::current() };
     send_to(out, &a.viewers, &arrow_add(&a));
+    crate::script::events::other_spawned(rid, arrow_type(&a), a.pos, a.dim);
     ents.mobs.arrows.insert(rid, a);
     rid
 }
@@ -1591,7 +1599,8 @@ pub fn player_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>
         *x += (rng.f32() - 0.5) * 0.0075 * 2.0;
     }
     // 出る所は目の 0.1 下（前へはずらさない）。音は足元 +0.9（BDS 1.26.70.3 で向き 3 通りを測った）
-    let from = [s.position[0], s.position[1] - 0.1, s.position[2]];
+    let eye = crate::game::survival::eye_pos(s, shared);
+    let from = [eye[0], eye[1] - 0.1, eye[2]];
     let body = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
     // 無限・クリエイティブの矢は拾えない
     let pickup = (matches!(s.game_mode, 0 | 2) && lvl(22) == 0).then(|| {
@@ -1620,6 +1629,7 @@ fn spawn_player_arrow(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, 
     // 出た時の音（BDS 1.26.66: 弓・クロスボウ・トライデントとも disappeared と実体の種類。2 tick 後の reappeared は tick_arrows）
     // （音の位置は出た所の 1.0 上。BDS 1.26.70.3）
     send_to(out, &a.viewers, &mob_sound("disappeared", [from[0], from[1] + 1.0, from[2]], arrow_type(&a)));
+    crate::script::events::other_spawned(rid, arrow_type(&a), a.pos, a.dim);
     ents.mobs.arrows.insert(rid, a);
     rid
 }
@@ -1686,7 +1696,7 @@ pub fn crossbow_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessio
     s.inv.set(Inv::Main, slot, after);
     s.resend_slot(slot);
     s.events.push(crate::game::session::Event::Equipment);
-    let (yaw, pitch, pos) = (s.yaw, s.pitch, s.position);
+    let (yaw, pitch, pos, feet) = (s.yaw, s.pitch, crate::game::survival::eye_pos(s, shared), s.position[1] - 1.62);
 
     let offsets: &[f32] = if multishot { &[0.0, -10.0, 10.0] } else { &[0.0] };
     for (i, off) in offsets.iter().enumerate() {
@@ -1706,7 +1716,7 @@ pub fn crossbow_shoot(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessio
         }
     }
     // 音は足元 +0.9
-    out.broadcast(sessions, &mob_sound("crossbow.shoot", [pos[0], pos[1] - 1.62 + 0.9, pos[2]], ""), None);
+    out.broadcast(sessions, &mob_sound("crossbow.shoot", [pos[0], feet + 0.9, pos[2]], ""), None);
 }
 
 // ---- トライデント ----
@@ -1738,7 +1748,8 @@ pub fn throw_trident(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     let t = Trident { loyalty: enchant::level(&thrown, 31), channeling: enchant::level(&thrown, 32) > 0, impaling: enchant::level(&thrown, 29), slot, item: thrown };
     let dir = look_dir(s.yaw, s.pitch, 0.0);
     // BDS 1.26.70.3: 目の 0.1 下から、速さ 4（thrown_trident.json の power 4。12/10 までは Java の 2.5 だった）。音は足元 +0.9
-    let from = [s.position[0], s.position[1] - 0.1, s.position[2]];
+    let eye = crate::game::survival::eye_pos(s, shared);
+    let from = [eye[0], eye[1] - 0.1, eye[2]];
     let body = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
     let ex = ArrowEx { trident: Some(t), looting: enchant::level(&thrown_for_looting, 14), creative, flight: Some(0), ..Default::default() };
     spawn_player_arrow(ents, sessions, shared, id, from, dir.map(|x| x * 4.0), false, 0, ex, out);
@@ -1890,6 +1901,7 @@ pub fn spawn_plain(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, sha
     let ex = ArrowEx { fireball, ..Default::default() };
     let a = Arrow { rid, pos, vel: [0.0; 3], owner: 0, owner_name: "arrow".into(), age: 0, stuck: false, viewers, shooter: None, ex, dim: crate::game::dim::current() };
     send_to(out, &a.viewers, &arrow_add(&a));
+    crate::script::events::other_spawned(rid, arrow_type(&a), a.pos, a.dim);
     ents.mobs.arrows.insert(rid, a);
     Some(rid)
 }

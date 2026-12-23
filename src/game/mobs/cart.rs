@@ -615,6 +615,7 @@ pub(super) fn hopper_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, se
         }
         for g in gone {
             ents.items.remove(&g);
+            crate::script::events::owner_gone(g);
             out.broadcast(sessions, &pk::remove_actor(g as i64), None);
         }
         out.flush_broadcasts(sessions);

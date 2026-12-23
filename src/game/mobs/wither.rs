@@ -265,6 +265,7 @@ fn shoot(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, rid
         eprintln!("ウィザー: {rid} の頭 {head} が{}頭蓋骨 → {:?}", if dangerous { "青い" } else { "" }, to);
     }
     let _ = sessions;
+    crate::script::events::other_spawned(a.rid, arrows::arrow_type(&a), a.pos, a.dim);
     m.arrows.insert(a.rid, a);
 }
 

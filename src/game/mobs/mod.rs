@@ -1348,8 +1348,14 @@ impl Mobs {
         rid
     }
 
-    /// 消す（見ている人に RemoveActor）。
+    /// 本当に消す（死んだ・remove()・自然消滅・変身など。もう戻らない）。動的プロパティも捨てる
     pub fn remove(&mut self, shared: &Shared, rid: u64, out: &mut Outbox) {
+        self.stow(shared, rid, out);
+        crate::script::events::owner_gone(rid);
+    }
+
+    /// 手放す（チャンクの記録・巣箱・バケツに書いてあり、あとで戻る）。見ている人からは消えるが、動的プロパティは残す
+    pub fn stow(&mut self, shared: &Shared, rid: u64, out: &mut Outbox) {
         // スクリプトの entityRemove（before・after）
         if crate::script::active() {
             if let Some(m) = self.list.get(&rid) {
@@ -1368,6 +1374,11 @@ impl Mobs {
 }
 
 // ---- 保存（チャンクの 0x32 記録） ----
+
+/// チャンクの記録に書くモブか。transient（行動パック）のモブは保存しない（BDS の fishing_hook と同じ）
+fn savable(m: &Mob) -> bool {
+    m.dead.is_none() && m.persistent && !m.def().bpx.as_deref().is_some_and(|x| x.flags & crate::game::bp::entity::flag::TRANSIENT != 0)
+}
 
 /// この乗り物に乗っているモブ（乗った順）
 fn riders_of<'a>(list: impl Iterator<Item = &'a Mob>, vehicle: u64) -> Vec<u64> {
@@ -2150,8 +2161,7 @@ impl Mobs {
         let knots = self.knot_key_map();
         for &rid in &ids {
             let m = &self.list[&rid];
-            // transient（行動パック）のモブは保存しない（BDS の fishing_hook と同じ）
-            if m.dead.is_none() && m.persistent && !m.def().bpx.as_deref().is_some_and(|x| x.flags & crate::game::bp::entity::flag::TRANSIENT != 0) {
+            if savable(m) {
                 let tags = shared.ws.entity_tags.lock().unwrap().get(&rid).cloned().unwrap_or_default();
                 keep.push(mob_nbt(m, &tags, Some(shared), &knots, &riders_of(self.list.values(), rid)));
             }
@@ -2182,7 +2192,12 @@ impl Mobs {
                 }
             }
             for rid in ids {
-                self.remove(shared, rid, out);
+                // 記録に書いたモブは戻ってくる。書かなかったモブ（残さない・倒れている）はもう戻らない
+                if self.list.get(&rid).is_some_and(savable) {
+                    self.stow(shared, rid, out);
+                } else {
+                    self.remove(shared, rid, out);
+                }
             }
             // 書いた矢・トライデントは手放す（次に読み込んだとき記録から戻す）
             for &rid in &shots {
@@ -2211,6 +2226,14 @@ impl Mobs {
     /// 結び目の runtime id → UniqueID（保存の LeasherID）
     fn knot_key_map(&self) -> HashMap<u64, i64> {
         self.list.values().filter_map(|m| match m.hang.as_deref() { Some(hanging::Hang::Knot { key }) => Some((m.rid, *key)), _ => None }).collect()
+    }
+
+    /// 止める・入れ替えるときに記録に書かれず、次の本体に出てこない物の番号。
+    /// ドラゴンとそのクリスタルは記録に書かず、起こし直すたびに新しい番号で出し直す（dragon.rs。覚えているのは体力と本数だけ）ので、ここに入れる
+    pub fn lost_at_stop(&self) -> Vec<u64> {
+        let mobs = self.list.values().filter(|m| m.boss || !savable(m)).map(|m| m.rid);
+        let shots = self.arrows.values().filter(|a| !arrows::savable(a)).map(|a| a.rid);
+        mobs.chain(shots).chain(self.thrown.keys().copied()).chain(self.tnt.keys().copied()).chain(self.rockets.keys().copied()).chain(self.hooks.keys().copied()).collect()
     }
 
     /// 全部を記録へ書く（止めるとき・ときどき）。
@@ -4771,6 +4794,7 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 _ => "bow",
             };
             send_to(out, &mb.viewers, &mob_sound(sound, from, &d.id));
+            crate::script::events::other_spawned(rid, arrows::arrow_type(&a), a.pos, a.dim);
             m.arrows.insert(rid, a);
         }
         Action::Explode { mob } => {
@@ -5145,6 +5169,7 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
     }
     for rid in burnt {
         if ents.items.remove(&rid).is_some() {
+            crate::script::events::owner_gone(rid);
             out.broadcast(sessions, &pk::remove_actor(rid as i64), None);
             shared.ws.entity_tags.lock().unwrap().remove(&rid);
         }
@@ -5737,5 +5762,61 @@ mod cactus_tests {
         assert_eq!(c, vec![[0, 121, 0]]);
         let c = cactus_cells([1.25, 64.0, 0.5], 0.6, 1.0);
         assert!(c.contains(&[0, 64, 0]) && c.contains(&[1, 64, 0]) && !c.iter().any(|q| q[1] == 63 || q[1] == 65));
+    }
+}
+
+#[cfg(test)]
+mod owner_gone_tests {
+    use super::*;
+    use crate::script::events::GONE_SEEN;
+
+    /// 動的プロパティを捨てる（owner_gone）のは本当に消えたときだけ。チャンクの手放し・止めるときの保存では、戻ってくるモブの分を捨てず、
+    /// 読み直しても同じ番号（＝同じ持ち主）で出る
+    #[test]
+    fn only_really_gone_mobs() {
+        let _ = crate::data::vanilla();
+        let cfg = crate::config::Config::load(std::path::Path::new("")).unwrap();
+        let mut sh = Shared::new(None, cfg);
+        let root = std::env::temp_dir().join(format!("karo-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("region")).unwrap();
+        std::fs::write(root.join("kwf.json"), r#"{"format":"kwf","version":1,"source":"new"}"#).unwrap();
+        let w = crate::world::source::KwfWorld::open(&root, &sh.blocks).unwrap();
+        assert!(w.install_generated(crate::world::bedrock::ChunkPos { x: 0, z: 0, dim: 0 }, vec![(4, vec![sh.air; 4096], None)], vec![0; 512], &sh.blocks, sh.fallback_block));
+        sh.worlds = (0..crate::game::dim::SLOTS).map(|s| w.in_dim(crate::game::dim::of_slot(s))).collect();
+        let (mut m, mut out, items) = (Mobs::default(), Outbox::new(), ItemMap::new());
+        let gone = || GONE_SEEN.with(|g| std::mem::take(&mut *g.borrow_mut()));
+        let ids = |m: &Mobs| {
+            let mut v: Vec<u64> = m.list.keys().copied().collect();
+            v.sort_unstable();
+            v
+        };
+        let mut put = |m: &mut Mobs, n: &str, keep: bool| m.spawn(&sh, tables().find(n).unwrap(), [8.5, 70.0, 8.5], 0.0, keep);
+        let kept: Vec<u64> = ["minecraft:wolf", "minecraft:armor_stand", "minecraft:villager_v2", "minecraft:minecart", "minecraft:npc"].iter().map(|n| put(&mut m, n, true)).collect();
+        let wild = put(&mut m, "minecraft:zombie", false);
+        let _ = gone();
+        // 止める・入れ替える・1 分ごとの保存: 消えない。記録に書かれない物だけが lost_at_stop に出る
+        m.save_all(&sh, &items);
+        assert!(gone().is_empty());
+        assert_eq!(m.lost_at_stop(), [wild]);
+        // 手放す: 書いたモブは残し、書かなかったモブだけ捨てる
+        m.store_chunk(&sh, 0, 0, true, true, &items, &mut out);
+        assert!(m.list.is_empty());
+        assert_eq!(gone(), [wild]);
+        // 読み直す（同じ本体・次の本体のどちらも記録から）: 同じ番号
+        m.load_chunk(&sh, 0, 0);
+        assert_eq!(ids(&m), kept);
+        let mut next = Mobs::default();
+        next.load_chunk(&sh, 0, 0);
+        assert_eq!(ids(&next), kept);
+        assert!(gone().is_empty());
+        // 本当に消す
+        m.remove(&sh, kept[0], &mut out);
+        assert_eq!(gone(), [kept[0]]);
+        // 倒れて体が残っている間に手放したモブは、記録に書かれないので戻らない
+        m.list.get_mut(&kept[1]).unwrap().dead = Some(1);
+        m.store_chunk(&sh, 0, 0, true, true, &items, &mut out);
+        assert_eq!(gone(), [kept[1]]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

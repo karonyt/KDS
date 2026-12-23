@@ -619,6 +619,7 @@ fn fox_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessio
             .min_by_key(|it| (!shared.body.foods.by_id.contains_key(&it.stack.id), (ai::dist2(it.pos, mp) * 10.0) as i32))
             .map(|it| it.rid);
         if let Some(it) = it.and_then(|i| ents.items.remove(&i)) {
+            crate::script::events::owner_gone(it.rid);
             let mut one = it.stack.clone();
             one.count = 1;
             mb.equipment = Some(one);

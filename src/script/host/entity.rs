@@ -79,7 +79,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                         let f = w.feet(e).unwrap_or_default();
                         // BDS 1.26.66 の getHeadLocation は立っている人で足もと + 1.52（12/8 ent-probe で撮った）
                         let h = match e {
-                            Ent::Player(_) => 1.52,
+                            Ent::Player(cn) => w.sessions.get(&cn).map(|s| crate::game::survival::eye_pos(s, w.shared)[1] - s.position[1] + 1.52).unwrap_or(1.52),
                             Ent::Mob(r) => w.ents.mobs.list.get(&r).map(head_height).unwrap_or(1.0),
                             // 落ちている物・飛び道具は足もとと同じ（BDS 1.26.70.3）
                             _ => 0.0,
@@ -746,6 +746,7 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                 }
                 if w.ents.items.contains_key(&r) {
                     w.ents.items.remove(&r);
+                    crate::script::events::owner_gone(r);
                     let p = crate::proto::packets::remove_actor(r as i64);
                     w.broadcast(&p);
                     return true;

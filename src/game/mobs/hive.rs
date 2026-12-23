@@ -98,7 +98,7 @@ pub fn enter(m: &mut Mobs, shared: &Shared, rid: u64, h: P, stay: i64, out: &mut
     write(shared, h, be);
     let viewers = mb.viewers.clone();
     send_to(out, &viewers, &mob_sound("block.beehive.enter", [h[0] as f32, h[1] as f32, h[2] as f32], ""));
-    m.remove(shared, rid, out);
+    m.stow(shared, rid, out); // 巣箱の記録（SaveData）に書いた。出てくるとき同じ番号に戻る
     true
 }
 

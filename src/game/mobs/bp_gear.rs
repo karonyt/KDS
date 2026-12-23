@@ -133,6 +133,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashM
             let Some(st) = ents.items.get(&irid).map(|it| it.stack.clone()) else { continue };
             let Some(dest) = wants(mob, x, sh, any, to_hand, excluded, &st, t) else { continue };
             let it = ents.items.remove(&irid).unwrap();
+            crate::script::events::owner_gone(irid);
             out.broadcast(sessions, &crate::game::entities::take_item_actor(irid, rid), None);
             out.broadcast(sessions, &pk::remove_actor(irid as i64), None);
             let mut dropped = None;

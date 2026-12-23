@@ -1401,6 +1401,11 @@ impl Engine {
                     self.out_toward(q, kq, opp(att)) > 0 || (t.conductor(rq) && (self.strong_into(t, w, q) > 0 || self.weak_into(t, w, q) > 0))
                 } else if jukebox_on(t, rq, q) {
                     true
+                } else if let K::Piston { face, .. } = kq {
+                    // ピストン（粘着も）は、自分が伸びる信号を受けていれば、付けたたいまつを消す。頭の面からの信号では伸びないので消えない。
+                    // ランプ・発射装置・音符ブロックなどは石と同じ（弱い信号を渡す隣だけでは消えない）
+                    // （BDS 1.26.70.3・12/23: gt-ops/OpTo。横・上のたいまつ × レッドストーンブロック・線・レバー・反復装置。#1610）
+                    self.power_at(t, w, q, Some(face)) > 0
                 } else if t.conductor(rq) {
                     self.strong_into(t, w, q) > 0 || self.weak_into(t, w, q) > 0
                 } else {
@@ -1605,7 +1610,18 @@ impl Engine {
                     w.fx(Fx::Sound("tilt_up.big_dripleaf", p, -1));
                 }
             }
-            K::Piston { sticky, face } => self.piston_power(t, w, p, sticky, face),
+            K::Piston { sticky, face } => {
+                // 付けたたいまつは、ピストンが信号を受けている間は消える（下の K::Torch）。ピストンは伝導体ではなく、信号の変わりが
+                // たいまつまで届かないので、ここで計算し直しを頼む
+                let on = self.power_at(t, w, p, Some(face)) > 0;
+                for f in 0..6u8 {
+                    let q = side(p, f);
+                    if matches!(t.kind(w.get(q)), K::Torch { lit, att } if att == opp(f) && lit == on) {
+                        self.caps_next.insert(q);
+                    }
+                }
+                self.piston_power(t, w, p, sticky, face)
+            }
             K::Skull => {
                 // BDS 1.26.70.3: 信号が入ると DoingAnimation=1・MouthTickCount=2、切れると 0 とそれまでの tick を
                 // BlockActorData で送り直す（口の動きはクライアントが描く）

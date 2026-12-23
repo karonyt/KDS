@@ -1171,6 +1171,29 @@ fn savebench(world: &Path, n: usize, rounds: usize) -> R<()> {
     Ok(())
 }
 
+/// dp-orphans <ワールド> [--list <書く先>] [--apply]: 動的プロパティの持ち主のうち、ワールドのどこにも残っていないモブの分を数える。
+/// 何も付けなければ数えるだけ。--list で番号と件数の一覧を書く。--apply のときだけ、控えを取って消す（本体を止めてから。script/dp_clean.rs）
+fn dp_orphans(world: &Path, opt: &[String]) -> R<()> {
+    use karo_server::script::dp_clean as dc;
+    let run = opt.iter().any(|o| o == "--apply");
+    let list = opt.iter().position(|o| o == "--list").and_then(|i| opt.get(i + 1));
+    let r = if run {
+        let (r, bak) = dc::apply(world)?;
+        println!("消した。控え: {}", bak.display());
+        r
+    } else {
+        dc::report(world)?
+    };
+    for (k, c) in &r.kinds {
+        println!("{k}: 持ち主 {}・{} 件{}", c.owners, c.keys, if *k == dc::ORPHAN { if run { " ← 消した" } else { " ← --apply で消す" } } else { "" });
+    }
+    if let Some(f) = list {
+        std::fs::write(f, r.orphans.iter().map(|(id, n)| format!("{id}\t{n}\n")).collect::<String>())?;
+        println!("一覧: {f}");
+    }
+    Ok(())
+}
+
 fn main() -> R<()> {
     let a: Vec<String> = std::env::args().collect();
     let p = |i: usize| PathBuf::from(a.get(i).cloned().unwrap_or_default());
@@ -1179,6 +1202,7 @@ fn main() -> R<()> {
         Some("export") => export(&p(2), &p(3)),
         Some("compare") => compare(&p(2), &p(3)),
         Some("stat") => stat(&p(2)),
+        Some("dp-orphans") => dp_orphans(&p(2), &a[3.min(a.len())..]),
         Some("check") => check(&p(2)),
         Some("savebench") => savebench(&p(2), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(1000), a.get(4).and_then(|v| v.parse().ok()).unwrap_or(3)),
         Some("strongholds") => strongholds(&p(2)),

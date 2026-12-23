@@ -232,7 +232,8 @@ pub fn throw(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &
     let (yaw, pitch) = (s.yaw.to_radians(), (s.pitch + lift * s.pitch.to_radians().cos()).to_radians());
     let mut dir = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
     let drop = if matches!(kind, Kind::Snowball | Kind::IceBall | Kind::WindCharge(_)) { 0.1 } else { 0.0 };
-    let from = [s.position[0], s.position[1] - drop, s.position[2]];
+    let eye = crate::game::survival::eye_pos(s, shared);
+    let from = [eye[0], eye[1] - drop, eye[2]];
     let rid = shared.next_entity_id();
     // 人が投げるウィンドチャージだけ、向きがばらつく（BDS 1.26.70.3: 出だしの速さ 100 回で、どの軸も標準偏差 0.016〜0.020
     // ＝ 向きに 0.0075 の正規分布を足して 2.25 倍。雪玉・卵・パール・ポーションはばらつかない）
@@ -257,6 +258,7 @@ pub fn throw(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &
     let side = if egg { yaw.sin() } else { -yaw.sin() } * 0.15;
     let at = [s.position[0] + side, s.position[1] - 1.62 + if egg { 1.42 } else { 1.32 }, s.position[2] + yaw.cos() * 0.15];
     send_to(out, &t.viewers, &mob_sound("throw", at, kind.entity()));
+    crate::script::events::other_spawned(rid, t.kind.entity(), t.pos, t.dim);
     ents.mobs.thrown.insert(rid, t);
 }
 
@@ -298,6 +300,7 @@ pub fn mob_potion(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Sess
     let t = Thrown::new(rid, Kind::Potion(meta, false), from, vel, ConnId::MAX, mob, viewers, mb.dim);
     send_to(out, &t.viewers, &add_packet(&t));
     send_to(out, &t.viewers, &mob_sound("throw", from, &mb.def().id));
+    crate::script::events::other_spawned(rid, t.kind.entity(), t.pos, t.dim);
     m.thrown.insert(rid, t);
 }
 
@@ -316,6 +319,7 @@ pub fn mob_throw(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Sessi
     let t = Thrown::new(rid, kind, from, vel, ConnId::MAX, mob, viewers, mb.dim);
     send_to(out, &t.viewers, &add_packet(&t));
     send_to(out, &t.viewers, &mob_sound(sound, from, &mb.def().id));
+    crate::script::events::other_spawned(rid, t.kind.entity(), t.pos, t.dim);
     m.thrown.insert(rid, t);
 }
 
@@ -337,6 +341,7 @@ pub fn dispense_by(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, sha
         .collect();
     let t = Thrown::new(rid, kind, from, vel, NO_OWNER, owner_rid, viewers, crate::game::dim::current());
     send_to(out, &t.viewers, &add_packet(&t));
+    crate::script::events::other_spawned(rid, t.kind.entity(), t.pos, t.dim);
     ents.mobs.thrown.insert(rid, t);
 }
 
@@ -354,6 +359,7 @@ pub fn mob_wind_charge(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId,
     let t = Thrown::new(rid, Kind::WindCharge(true), start, vel, ConnId::MAX, mob, viewers, mb.dim);
     send_to(out, &t.viewers, &add_packet(&t));
     send_to(out, &t.viewers, &mob_sound("shoot", from, "minecraft:breeze"));
+    crate::script::events::other_spawned(rid, t.kind.entity(), t.pos, t.dim);
     m.thrown.insert(rid, t);
 }
 

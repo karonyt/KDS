@@ -2799,6 +2799,27 @@ impl Session {
         if ground.is_none() && dy < 0.0 && (self.position[0] - prev_xz[0]).abs() < 4.0 && (self.position[2] - prev_xz[1]).abs() < 4.0 {
             ground = stand(prev_xz[0], prev_xz[1]);
         }
+        // 傷を軽くするブロックは、着いた面そのものではなく足の 0.2 下（体の真ん中の列。空気なら触れている列）。カーペット・薄い雪・トラップドアを
+        // 敷いた干し草・スライム・ハチミツでも効き、体の真ん中が石なら端が干し草でも効かない（BDS 1.26.70.3・つないだ人 12/23: gt-ops/OpFl・OpFm2）。
+        // 前は着いた面のブロックだけを見ていて、カーペットを敷くと効かなくなった（#1610）
+        let mut soft = shared.air;
+        let mut on_scaffold = false;
+        if let (Some((h, at)), true) = (ground, self.fall_distance > 3.0) {
+            let top = shared.tables.boxes(h, shared.air).iter().map(|b| at[1] as f32 + b[4]).filter(|t| *t <= feet + 0.6).fold(feet, f32::max);
+            // 雪の層の箱は 1 段高い（落ちた物に合わせてある）ので、面の少し下で受け取ったときだけ面へ寄せる
+            let foot = feet.max(top - 0.125);
+            let under = (foot - 0.2).floor() as i32;
+            soft = block([fx, under, fz]);
+            if soft == shared.air {
+                soft = block([at[0], under, at[2]]);
+            }
+            if soft == shared.air {
+                soft = h;
+            }
+            let (px, pz) = (self.position[0], self.position[2]);
+            let by = (foot - SCAFFOLD_REACH).floor() as i32;
+            on_scaffold = [px - 0.3, px + 0.3].iter().any(|x| [pz - 0.3, pz + 0.3].iter().any(|z| name(block([x.floor() as i32, by, z.floor() as i32])) == "minecraft:scaffolding"));
+        }
         match ground {
             Some((h, at)) => {
                 // スクリプトの karo.afterEvents.playerLand（落ちていた時だけ）
@@ -2820,10 +2841,10 @@ impl Session {
                 }
                 // メイスの落下攻撃を受け取った直後の着地は落下の傷を受けない（BDS・Java: 落下攻撃で落ちた距離が 0 になる）
                 let smashed = self.smash_fall.0 > 0.0 && self.tick <= self.smash_fall.1 + 2;
-                if self.fall_distance > 3.0 && !smashed && !scaffold_catches(name(h), self.body.sneaking) {
-                    let n = name(h);
+                if self.fall_distance > 3.0 && !smashed && !on_scaffold {
+                    let n = name(soft);
                     // 割合は高さに掛けてから 3 を引く（BDS 1.26.70.3 の模擬プレイヤーと牛で測った 12/22: ハチミツ・ベッド 0.5、干し草 0.2）
-                    let mul = if n == "minecraft:slime" && self.body.sneaking { 1.0 } else { super::mobs::land_block(shared, h).0 };
+                    let mul = if n == "minecraft:slime" && self.body.sneaking { 1.0 } else { super::mobs::land_block(shared, soft).0 };
                     // 跳躍の効果の分だけ減る（dragonfly の fall）
                     let boost = self.body.effects.level(super::effects::JUMP_BOOST) as f32;
                     let dmg = (self.fall_distance * mul - 3.0 - boost).ceil();
@@ -3432,13 +3453,11 @@ pub mod player_io {
     }
 }
 
-/// 足場の上にしゃがんで落ちた: 落下の傷を受けない（minecraft.wiki「Scaffolding」: Scaffolding resets the fall distance of players
-/// that fall onto it while sneaking。「Damage」の Fall damage: Holding sneak while landing on ... scaffolding negates fall damage
-/// from any height）。しゃがまずに上に落ちたら普通に傷を受ける（同じ）。中に落ちたときは fall_reset_blocks で数え直す。
-/// 前は上の板に着いた tick で傷を受けていた（しゃがむと実機はそのまま中へ降りるが、先に着地の傷が入った 12/20 運営）
-fn scaffold_catches(block: &str, sneaking: bool) -> bool {
-    sneaking && block == "minecraft:scaffolding"
-}
+/// 足場の上に落ちた人は落下の傷を受けない: 足のこの下までに足場があれば効く。しゃがまなくても・体の端だけでも・
+/// カーペットや薄い雪（0.375 まで。0.5 は効かない）を敷いていても効く。モブは普通に受ける（BDS 1.26.70.3 の模擬プレイヤーとつないだ人で測った
+/// 12/23: gt-ops/OpFl・OpFm2。minecraft.wiki「Scaffolding」はしゃがんだときだけと書くが、統合版の実測は立ったままでも 0）。
+/// 前はしゃがんだときだけ・足場に直に着いたときだけだった（#1610）
+const SCAFFOLD_REACH: f32 = 0.4;
 
 /// 入ると落ちた距離を数え直すブロック（名前に水・溶岩・はしご・つた・クモの巣などを含むもの）の状態のハッシュ。
 /// ブロックの一覧は起動時に決まる（アドオンの独自ブロックも起動時に足す）ので、最初に 1 回だけ作る。
@@ -3533,17 +3552,5 @@ mod ability_deny_tests {
         let mut want = vec![];
         crate::proto::batch::append(&mut want, &none);
         assert_eq!(sent(&mut s), want);
-    }
-}
-
-#[cfg(test)]
-mod scaffold_fall_tests {
-    use super::scaffold_catches;
-
-    #[test]
-    fn sneak_on_scaffolding_only() {
-        assert!(scaffold_catches("minecraft:scaffolding", true));
-        assert!(!scaffold_catches("minecraft:scaffolding", false));
-        assert!(!scaffold_catches("minecraft:stone", true));
     }
 }

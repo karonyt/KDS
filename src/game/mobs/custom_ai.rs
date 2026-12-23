@@ -2623,7 +2623,8 @@ pub fn player_launch(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
     let Some(s) = sessions.get(&id) else { return };
     let (yaw, pitch) = (s.yaw.to_radians(), s.pitch.to_radians());
     let dir = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
-    let from = [s.position[0] + dir[0] * 0.5, s.position[1] - 0.1 + dir[1] * 0.5, s.position[2] + dir[2] * 0.5];
+    let eye = crate::game::survival::eye_pos(s, shared);
+    let from = [eye[0] + dir[0] * 0.5, eye[1] - 0.1 + dir[1] * 0.5, eye[2] + dir[2] * 0.5];
     let (dim, syaw) = (s.dim, s.yaw);
     let Some(idx) = tables().find(def) else { return };
     let _d = crate::game::dim::enter(dim);

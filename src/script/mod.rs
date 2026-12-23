@@ -26,6 +26,7 @@ pub mod kdisplay;
 // ==== F ここまで ====
 pub mod net;
 pub(crate) mod share;
+pub mod dp_clean;
 pub mod store;
 
 use crate::game::commands::{self, Ent};
@@ -795,6 +796,10 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         return;
     }
     let t0 = Instant::now();
+    st(|s| s.store.set_now(tick));
+    if tick % 600 == 0 {
+        drop_gone(ents, tick, false);
+    }
     events::inv_scan(sessions, shared);
     kevents::scan(sessions, shared, ents);
     events::use_on_scan(sessions, tick);
@@ -1208,8 +1213,24 @@ pub fn on_leave(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
 /// 動的プロパティを今すぐ書き終える（本体の入れ替え: main.rs の detach_and_exec）。30 秒ごとの書き出しを待たずに exec すると、
 /// その間に変わった値が消えた。消えたダンジョンの敵は、アドオンが種類の元の級（A・B）で設定し直し、E 級の部屋に
 /// HP 77 万の B 級が出て A 級の魔法石を落とした（12/18 22:49 の入れ替え・#1576）
-pub fn save_now() {
+pub fn save_now(ents: &Entities) {
+    drop_gone_at_stop(ents);
     st(|s| s.store.save_if_dirty(true));
+}
+
+/// 消えて GONE_GRACE たったエンティティの動的プロパティを捨てる（all なら待たずに全部）
+fn drop_gone(ents: &Entities, tick: u64, all: bool) {
+    let v = st(|s| s.store.take_gone(tick, all)).unwrap_or_default();
+    // 同じ番号がまた出ている（書けなかったチャンクの記録から戻ったなど）なら捨てない
+    let v: Vec<u64> = v.into_iter().filter(|&r| !ents.mobs.list.contains_key(&r) && !ents.items.contains_key(&r) && ents.mobs.proj(r).is_none()).collect();
+    st(|s| v.iter().for_each(|r| s.store.remove_owner(&r.to_string())));
+}
+
+/// 止める・入れ替える前: 消えた分と、記録に書かれず次の本体に出てこない物（残さないモブ・飛んでいる矢など）の分を捨てる
+fn drop_gone_at_stop(ents: &Entities) {
+    drop_gone(ents, 0, true);
+    let v = ents.mobs.lost_at_stop();
+    st(|s| v.iter().for_each(|r| s.store.remove_owner(&r.to_string())));
 }
 
 pub fn shutdown(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, tick: u64) {
@@ -1224,6 +1245,7 @@ pub fn shutdown(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
             emit_all(eng, "shutdown", "{}");
         });
     }
+    drop_gone_at_stop(ents);
     st(|s| s.store.save_if_dirty(true));
     dump_missing();
 }

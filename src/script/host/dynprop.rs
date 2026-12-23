@@ -86,7 +86,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 || with_w(|w| crate::script::block_dyp::changed_away(dim, [x, y, z], &rec, |r| w.shared.blocks.by_hash(r).map(|b| b.name.clone()))).unwrap_or(false);
             if away {
                 st(|s| s.store.clear(&u, &owner));
-                if st(|s| s.store.owners().iter().all(|o| o != &owner)).unwrap_or(true) {
+                if st(|s| !s.store.has_values(&owner)).unwrap_or(true) {
                     crate::script::block_dyp::unwatch(dim, [x, y, z]);
                 }
             }
@@ -106,7 +106,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 }
                 None => {
                     st(|s| s.store.clear(&u, &owner));
-                    if st(|s| s.store.owners().iter().all(|o| o != &owner)).unwrap_or(true) {
+                    if st(|s| !s.store.has_values(&owner)).unwrap_or(true) {
                         crate::script::block_dyp::unwatch(dim, [x, y, z]);
                     }
                 }

@@ -619,6 +619,7 @@ impl Entities {
         out.flush_broadcasts(sessions);
         for rid in gone {
             if let Some(e) = self.items.remove(&rid) {
+                crate::script::events::owner_gone(rid);
                 e.send_viewers(out, &pk::remove_actor(rid as i64));
             }
         }
@@ -685,6 +686,7 @@ impl Entities {
         }
         for rid in dead {
             if let Some(e) = self.items.remove(&rid) {
+                crate::script::events::owner_gone(rid);
                 e.send_viewers(out, &crate::proto::packets::remove_actor(rid as i64));
             }
         }

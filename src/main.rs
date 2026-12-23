@@ -1410,7 +1410,7 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
     karo_server::game::session::player_io::wait();
     karo_server::game::blocks::flush_all(shared);
     // 動的プロパティ（敵のハンター HP・級・ゲートの ID など）も書き終えてから exec する（script::save_now）
-    karo_server::script::save_now();
+    karo_server::script::save_now(ents);
     shared.ws.save_hold.store(false, std::sync::atomic::Ordering::SeqCst);
     save_world(shared);
     match ents.handoff_save(handoff_ents, shared, true) {

@@ -136,6 +136,7 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>,
     let t = Primed { rid, pos, vel, fuse, dim, on_ground: false, sent_pos: pos, viewers, gone: false };
     send_to(out, &t.viewers, &add_packet(&t));
     send_to(out, &t.viewers, &ignite_packet(&t));
+    crate::script::events::other_spawned(rid, "minecraft:tnt", pos, dim);
     m.tnt.insert(rid, t);
     rid
 }
@@ -193,6 +194,7 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
     let gone: Vec<u64> = m.tnt.values().filter(|t| t.gone).map(|t| t.rid).collect();
     for rid in gone {
         if let Some(t) = m.tnt.remove(&rid) {
+            crate::script::events::owner_gone(rid);
             send_to(out, &t.viewers, &pk::remove_actor(t.rid as i64));
         }
     }
@@ -246,6 +248,7 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
             break;
         }
         let Some(t) = m.tnt.remove(&rid) else { continue };
+        crate::script::events::owner_gone(rid);
         send_to(out, &t.viewers, &pk::remove_actor(t.rid as i64));
         let _dim = crate::game::dim::enter(t.dim);
         if t.pos[1] < -128.0 {

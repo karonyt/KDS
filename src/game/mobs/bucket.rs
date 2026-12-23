@@ -114,7 +114,7 @@ fn catch_with(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
     for v in to {
         out.push(v, snd.clone());
     }
-    ents.mobs.remove(shared, target, out);
+    ents.mobs.stow(shared, target, out); // バケツの記録に書いた（倒れてはいない）
     let st = Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: Some(c), stack_id: 0 };
     super::life::use_held(sessions, shared, id, Some(st), out);
     true

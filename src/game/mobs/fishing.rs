@@ -128,7 +128,8 @@ pub fn use_rod(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sha
     // 12/10 までは Java の数字（速さ 0.6・重さ 0.03）で、統合版よりずっと手前に落ちていた。
     let _ = &rng;
     let v = [-yaw.sin() * pitch.cos() * 1.3, -pitch.sin() * 1.3, yaw.cos() * pitch.cos() * 1.3];
-    let from = [s.position[0] - yaw.sin() * 0.15, s.position[1] - 1.62 + 1.32, s.position[2] + yaw.cos() * 0.15];
+    let eye = crate::game::survival::eye_pos(s, shared);
+    let from = [eye[0] - yaw.sin() * 0.15, eye[1] - 0.3, eye[2] + yaw.cos() * 0.15];
     let rid = shared.next_entity_id();
     let viewers: HashSet<ConnId> = sessions
         .iter()

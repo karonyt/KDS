@@ -794,6 +794,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                     continue;
                 }
                 if let Some(it) = ents.items.remove(&irid) {
+                    crate::script::events::owner_gone(irid);
                     taken.insert(irid);
                     v.food[k] = v.food[k].saturating_add(it.stack.count as u16);
                     out.broadcast(sessions, &crate::game::entities::take_item_actor(irid, sn.rid), None);

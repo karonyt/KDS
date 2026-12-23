@@ -67,6 +67,8 @@ pub fn level_of(total: i32) -> (i32, f32) {
 const XP_HALF: f32 = 0.125;
 /// 経験値を拾う範囲の、体の箱から横への広がり（BDS 1.26.70.3: 人の真ん中から 1.775 は拾い 1.925 は拾わない＝1.35〜1.5。間を取る）
 const PICK_REACH: f32 = 1.425;
+/// 上下に離れたオーブを拾える、目からの距離（BDS 1.26.70.3: 足元の 9 上＝目から 7.4 は拾い、14 上＝12.4 は拾わない。寄っていく距離と同じ 8 にする）
+const PICK_FAR: f32 = 8.0;
 /// オーブの大きさの分け方（dragonfly の orbSplitSizes）。
 const SPLIT: [i32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1];
 
@@ -281,13 +283,13 @@ impl Orbs {
             // 拾える範囲は体の箱を横に PICK_REACH・上下に 0.5 広げた所（壁 1 枚越しでも拾える）。BDS 1.26.70.3 で測った: ガラス・石 1 枚の向こうで
             // 壁に止まったオーブ（人の真ん中から横 1.625・1.70・1.775）は拾い、1.925・2.025・2 枚の壁の向こう（2.4 より遠い）は拾わない。
             // 前は体の箱に重なった物だけで、壁の向こうのオーブを拾えなかった（12/17 #1560 seam93「壁越しの回収が少ない」。0ddf6a39 でオーブが壁を抜けなくなってから）
-            let picker = sessions.iter().filter(|(_, s)| alive(s)).find(|(_, s)| {
-                let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
-                (o.pos[0] - feet[0]).abs() < 0.3 + XP_HALF + PICK_REACH
-                    && (o.pos[2] - feet[2]).abs() < 0.3 + XP_HALF + PICK_REACH
-                    && o.pos[1] + 2.0 * XP_HALF > feet[1] - 0.5
-                    && o.pos[1] < feet[1] + 1.8 + 0.5
-            }).map(|(&id, _)| id);
+            // 上下は体の箱と重なっていなくても、目から 8 以内なら拾う（天井・床越し）。BDS 1.26.70.3（12/23・gt-ops/OpXo・OpXp・OpXq）:
+            // 横が合っていれば、足元の 2.5〜9 上（ガラス・石・厚さ 1〜4 の天井の上）と 2.75 下の床の下のオーブを、動かないまま拾った。14 上は拾わない。
+            // 前は足元 +2.3 までで、天井の上にたまったオーブを下から拾えなかった（#1610）。オーブの動き（壁・天井を抜けない 12/17）は変えない
+            let eye_d2 = |s: &Session| (0..3).map(|i| (s.position[i] - o.pos[i]).powi(2)).sum::<f32>();
+            let picker = sessions.iter().filter(|(_, s)| alive(s)).filter(|(_, s)| {
+                (o.pos[0] - s.position[0]).abs() < 0.3 + XP_HALF + PICK_REACH && (o.pos[2] - s.position[2]).abs() < 0.3 + XP_HALF + PICK_REACH && eye_d2(s) <= PICK_FAR * PICK_FAR
+            }).min_by(|a, b| eye_d2(a.1).total_cmp(&eye_d2(b.1))).map(|(&id, _)| id);
             if let Some(tid) = picker {
                 if let Some(s) = sessions.get_mut(&tid) {
                     let left = mend(s, shared, o.value);
