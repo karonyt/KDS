@@ -11,7 +11,7 @@
 //! - ボスバー（BossEvent 74）: 1 本ごとに見えない仮のエンティティ（AddActor をその人にだけ）を作り、その番号で出す。
 //!   KDS のカスタムボス（mobs/custom_ai.rs）で「バーの絵（BossEvent 0）がエンティティより先に届くと出ない」と分かっているので、
 //!   エンティティを先に送り、0（出す）を 1 秒ごとに送り直す（BDS と同じ）。割合・題・色は 0 のあとに 4・5・6 を全部の欄を書いて送る
-//!   （1.26.70 は短い形を読めない。0d370427）。仮のエンティティは 10 tick ごとに、4 マス以上離れたらその人の足もとへ動かす。
+//!   （1.26.70 は短い形を読めない。0d370427）。仮のエンティティは毎 tick 見て、4 マス以上離れたらその人の足もとの 10 マス下（BAR_DOWN）へ動かす。
 //!   次元を移ったら（クライアントはエンティティを捨てる）40 tick あとに作り直す。抜けたら忘れる。
 //!   ロード画面なしの移動（game/moving.rs）は、送った AddActor・BossEvent を覚えていて消すので、ここでは何もしない。
 //! - スコア（SetDisplayObjective 107・SetScore 108）: その人だけ、表示枠（list・sidebar・belowname）を仮の目的「karo:pp_<枠>」で上書きする。
@@ -44,6 +44,11 @@ const ID_TOAST: u32 = 186;
 const ENTRY_BASE: i64 = 1 << 52;
 /// ボスバーの仮のエンティティの種類（見えない・動かない・音なし・大きさ 0）
 const BAR_ACTOR: &str = "minecraft:slime";
+/// 仮のエンティティを足もとから下へ離す高さ。大きさ 0 でも、置く先のマスの中にいると、客は「体がじゃま」と見て置かない
+/// （職業の報酬のバーが出ている約 3 秒、足元へ縦に積めなかった。#1630 の動画で、バーが消えた瞬間にだけ置けていた）。
+/// 10 は Geyser（core/.../session/cache/BossBar.java の addBossEntity: `position().down(10)`・大きさ 0）と同じ。
+/// 4 マス離れるまでは追わないので足もとの 6〜14 マス下になり、手（目から 7 マス）が届かない
+const BAR_DOWN: f32 = 10.0;
 /// 次元を移ってから作り直すまで（tick）
 const REDO_AFTER_DIM: u64 = 40;
 /// duration つきの Popup・JukeboxPopup・Tip を送り直す間（tick）。クライアントが自分で消すまでの時間は本物のクライアントで
@@ -285,6 +290,11 @@ fn feet(s: &Session) -> [f32; 3] {
     [s.position[0], s.position[1] - 1.62, s.position[2]]
 }
 
+/// ボスバーの仮のエンティティを置く所
+fn bar_pos(feet: [f32; 3]) -> [f32; 3] {
+    [feet[0], feet[1] - BAR_DOWN, feet[2]]
+}
+
 fn rid_of(w: &W, conn: crate::nethernet::server::ConnId) -> Option<u64> {
     w.sessions.get(&conn).map(|s| s.runtime_id)
 }
@@ -310,7 +320,7 @@ fn bar_hide_packets(b: &Bar) -> Vec<Vec<u8>> {
 fn bar_set(w: &mut W, pid: &str, id: &str, j: &serde_json::Value) -> bool {
     let Some(conn) = player_conn(w, pid) else { return false };
     let s = &w.sessions[&conn];
-    let (rid, pos, dim) = (s.runtime_id, feet(s), s.dim);
+    let (rid, pos, dim) = (s.runtime_id, bar_pos(feet(s)), s.dim);
     let now = w.tick;
     let fresh_uid = || w.shared.next_entity_id() as i64;
     let uid_new = with_k(|k| k.p.get(&rid).and_then(|p| p.bars.iter().find(|b| b.id == id)).map(|b| b.uid)).is_none().then(fresh_uid);
@@ -767,6 +777,7 @@ pub fn tick(w: &mut W) {
                 p.redo_at = Some(tick + REDO_AFTER_DIM);
                 continue;
             }
+            let pos = bar_pos(pos);
             if let Some(t) = p.redo_at {
                 if tick < t {
                     continue;
@@ -783,12 +794,11 @@ pub fn tick(w: &mut W) {
                 continue;
             }
             for b in p.bars.iter_mut() {
-                if tick % 10 == 0 {
-                    let d = (0..3).map(|i| (b.at[i] - pos[i]).powi(2)).sum::<f32>();
-                    if d > 16.0 {
-                        b.at = pos;
-                        send.push((c, pc::move_actor_absolute(b.uid as u64, pos, 2)));
-                    }
+                // 毎 tick 見る: 落ちる人は 10 tick で 10 マスより多く動き、仮のエンティティに追いつく
+                let d = (0..3).map(|i| (b.at[i] - pos[i]).powi(2)).sum::<f32>();
+                if d > 16.0 {
+                    b.at = pos;
+                    send.push((c, pc::move_actor_absolute(b.uid as u64, pos, 2)));
                 }
                 if tick % 20 == 0 {
                     send.push((c, boss_packet(b.uid, 0, b)));
@@ -991,6 +1001,16 @@ mod tests {
         assert_eq!(crate::proto::v2670::upgrade_body(&b).len(), b.len() + 1);
         let b = one(text_packet(6, "k", &[], true));
         assert_eq!(crate::proto::v2670::upgrade_body(&b).len(), b.len());
+    }
+
+    #[test]
+    fn bar_actor_is_out_of_reach() {
+        // 足もとから 4 マス動くまで追わなくても、置けるマス（目の高さ 1.62 から 7 マス）の中に入らない
+        let feet = [0.5, 100.0, 0.5];
+        for moved in [-4.0, 0.0, 4.0] {
+            let eye = feet[1] + moved + 1.62;
+            assert!(eye - bar_pos(feet)[1] > 7.0, "{moved}");
+        }
     }
 
     #[test]

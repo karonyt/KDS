@@ -960,6 +960,10 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
             s.position[ax] += dv;
             let p = s.position;
             s.shoved = Some((ax, sg, p[ax], s.tick));
+            // 引き上げ（頭の無い動き）で床に追い越された人は、次の入力を待たずにここで直す（BDS と同じ tick）
+            if ax == 1 && sg > 0.0 && !head_last && prog >= 1.0 {
+                crate::game::anticheat::movement::pulled_up(s);
+            }
             // チート対策に押された分を伝える（昇降機で押し上げられて「飛ぶ」と戻されていた #1581）
             crate::game::anticheat::movement::note_shove(s, ax, dv);
             s.push_moved();

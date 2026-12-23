@@ -226,7 +226,8 @@ pub fn inv_of(container: u8) -> Option<Inv> {
         // かまど（燃料・材料・できた物）・溶鉱炉・燻製器の材料
         FURNACE_FUEL | FURNACE_INGREDIENT | FURNACE_RESULT | BLAST_FURNACE_INGREDIENT | SMOKER_INGREDIENT => Inv::Opened,
         // 作業台・金床などの UI の入力は UI の窓にある
-        0..=5 | 8 | 22..=27 | 31..=33 | 35..=57 | 61 => Inv::Ui,
+        // 27（HorseEquip）は馬の画面を開いている間だけ（verify）。前はここで UI の窓に入り、開いていないのに指すと手の中へ入った
+        0..=5 | 8 | 22..=26 | 31..=33 | 35..=57 | 61 => Inv::Ui,
         _ => return None,
     })
 }
@@ -942,6 +943,19 @@ impl PlayerInventory {
         if inv == Inv::Opened && self.opened.is_none() {
             return Err("入れ物を開いていない".into());
         }
+        // 開いている物に無い枠は断る（set は枠の外を受けない）。
+        // 左手はクライアントが枠 1 で送ってくるので、ここでは見ない
+        if inv == Inv::Opened && s.slot as usize >= self.slots(inv).len() {
+            return Err(format!("{inv:?} に枠 {} は無い（{} 枠）", s.slot, self.slots(inv).len()));
+        }
+        // 馬の画面: 鞍・鎧・じゅうたんの枠は HorseEquip（27）だけ、チェストの枠は 27 以外だけで受ける（BDS 1.26.70.3 で測った 12/23）
+        if inv == Inv::Opened && self.horse {
+            if let Some((_, armor)) = super::mobs::ride::mount_slots(&self.opened_id) {
+                if (s.slot == 0 || s.slot == 1 && armor.is_some()) != (s.container == HORSE_EQUIP) {
+                    return Err(format!("{} の枠 {} を入れ物 {} で指した", self.opened_id, s.slot, s.container));
+                }
+            }
+        }
         let want = match self.resolve(inv, s) {
             Ok(w) => w,
             Err(e) => {
@@ -966,8 +980,8 @@ impl PlayerInventory {
         let ok = match to {
             Inv::Armor => n == 1 && armor_slot_ok(slot, st.id, t),
             Inv::Offhand => offhand_ok(st.id, t),
-            // 馬の仲間の 0 番は鞍だけ（mobs/ride.rs は 0 番の鞍でない物を捨てるので、通すと品が消える）
-            Inv::Opened if self.horse && slot == 0 => t.name(st.id) == "minecraft:saddle",
+            // 馬の仲間: 0 番は鞍（ラマはじゅうたん）・1 番は鎧だけ（mobs/ride.rs は 0 番のほかの物を捨てるので、通すと品が消える）
+            Inv::Opened if self.horse => super::mobs::ride::mount_accepts(&self.opened_id, slot, t.name(st.id)),
             Inv::Opened => super::blocks::entity::slot_accepts(&self.opened_id, slot, t.name(st.id), t),
             _ => true,
         };
@@ -2412,6 +2426,23 @@ mod slot_tests {
             let ok = send(&mut inv, &t, -1, Action::Place { count: 1, src, dst: Slot { container: HORSE_EQUIP, dyn_id: None, slot: 0, stack_id: 0 } });
             assert_eq!(ok, want, "{n}");
             assert_eq!(all(&inv, &t).len(), 1);
+        }
+    }
+
+    /// 開いている物に無い枠へは置けない
+    #[test]
+    fn slot_out_of_range_refused() {
+        let t = t();
+        for (id, n, horse) in [("minecraft:horse", 2, true), ("minecraft:donkey", 1, true), ("Hopper", 5, false), ("ShulkerBox", 27, false)] {
+            for slot in [n as u8, 53] {
+                let mut inv = open(id, n);
+                inv.horse = horse;
+                inv.set(Inv::Main, 0, Some(mk(&t, "stone", 5)));
+                let src = at(&inv, cid::HOTBAR, 0);
+                let dst = Slot { container: cid::LEVEL_ENTITY, dyn_id: None, slot, stack_id: 0 };
+                assert!(!send(&mut inv, &t, -1, Action::Place { count: 5, src, dst }), "{id} {slot}");
+                assert_eq!(all(&inv, &t), vec![("minecraft:stone".to_string(), 5)], "{id} {slot}");
+            }
         }
     }
 

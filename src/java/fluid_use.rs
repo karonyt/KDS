@@ -80,7 +80,7 @@ pub(crate) fn target(s: &Session, shared: &Shared) -> Option<[i32; 3]> {
 pub(crate) fn use_on_fluid(s: &mut Session, shared: &Shared) -> bool {
     let Some(pos) = target(s, shared) else { return false };
     let held = s.inv.held().map(|h| crate::proto::packets::HeldItem { network_id: h.id, meta: h.meta, block_rid: h.block_rid }).unwrap_or(crate::proto::packets::HeldItem { network_id: 0, meta: 0, block_rid: 0 });
-    let u = crate::proto::packets::UseItem { action: 0, pos, face: 1, hotbar: s.inv.held_slot as i32, held, block_rid: 0, player_pos: s.position, click: [0.5, 1.0, 0.5], trigger: 1 };
+    let u = crate::proto::packets::UseItem { action: 0, pos, face: 1, hotbar: s.inv.held_slot as i32, held, block_rid: 0, player_pos: s.position, click: [0.5, 1.0, 0.5], trigger: 1, predicted: true };
     s.use_item(u, shared);
     true
 }

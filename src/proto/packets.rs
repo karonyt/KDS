@@ -913,6 +913,15 @@ pub struct UseItem {
     pub click: [f32; 3],
     /// 起こり（1 = 押した・2 = 押し続けの繰り返し。gophertunnel の TriggerType）
     pub trigger: u8,
+    /// 客の予測（ClientPrediction）: false = 客は「何も起きない」と見ていて、手元のブロックを変えていない
+    pub predicted: bool,
+}
+
+impl UseItem {
+    /// 客も「何も起きない」と見ている使用。その通りなら返事をしない（blocks/mod.rs の QUIET）
+    pub fn quiet(&self) -> bool {
+        !self.predicted
+    }
 }
 
 fn read_use_item(r: &mut Reader) -> Result<UseItem> {
@@ -926,7 +935,8 @@ fn read_use_item(r: &mut Reader) -> Result<UseItem> {
     let player_pos = r.vec3()?;
     let click = r.vec3()?;
     let block_rid = r.varu32()?;
-    Ok(UseItem { action, pos, face, hotbar, held, block_rid, player_pos, click, trigger })
+    let predicted = r.u8().unwrap_or(1) != 0;
+    Ok(UseItem { action, pos, face, hotbar, held, block_rid, player_pos, click, trigger, predicted })
 }
 
 /// InventoryTransaction の UseItem（type 2）だけ読む。
@@ -1052,8 +1062,7 @@ pub fn read_auth_input_block_actions(r: &mut Reader, legacy: &mut Legacy, intera
         let l = read_legacy(r)?;
         skip_inventory_actions(r)?;
         use_item = Some(read_use_item(r)?);
-        r.u8()?;
-        r.u8()?;
+        r.u8()?; // ClientCooldownState
         *legacy = l;
     }
     if r.bool()? {
@@ -1817,5 +1826,25 @@ mod dimension_data_tests {
         w.varu32(1).string("minecraft:overworld").vari32(-64).vari32(560).vari32(5).vari32(3).uuid(pack).string("").vari32(192).bool(true);
         let want = w.into_inner();
         assert!(p.ends_with(&want), "{p:02x?}");
+    }
+}
+
+#[cfg(test)]
+mod use_item_prediction_tests {
+    /// 客の予測（BlockRuntimeID のあとの 1 バイト）を読む: 0 = 失敗と見た（何も起きなければ返事をしない）。無ければ成功と見る
+    #[test]
+    fn quiet_only_when_client_predicts_failure() {
+        let use_item = |tail: &[u8]| {
+            let mut w = crate::proto::io::Writer::new();
+            w.vari32(0).u8(2).block_pos([1, 100, -3]).u8(1).vari32(0).u8(0); // 押しっぱなし・上の面
+            w.u8(1).u8(0).u8(64).u8(0).varu32(0).u8(0).varu32(0).byte_slice(&[]); // 手の物
+            w.vec3([1.5, 102.6, -2.5]).vec3([0.5, 1.0, 0.5]).varu32(7).bytes(tail);
+            let b = w.into_inner();
+            super::read_use_item(&mut crate::proto::io::Reader::new(&b)).unwrap()
+        };
+        let u = use_item(&[0, 0]);
+        assert_eq!((u.pos, u.trigger, u.block_rid, u.quiet()), ([1, 100, -3], 2, 7, true));
+        assert!(!use_item(&[1, 0]).quiet());
+        assert!(!use_item(&[]).quiet());
     }
 }

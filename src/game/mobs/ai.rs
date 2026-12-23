@@ -735,7 +735,7 @@ fn villager_think(m: &mut Mob, c: &mut Ctx) -> bool {
 }
 
 /// 角度の差（-180〜180）
-fn wrap(a: f32) -> f32 {
+pub(super) fn wrap(a: f32) -> f32 {
     let d = a.rem_euclid(360.0);
     if d >= 180.0 { d - 360.0 } else { d }
 }

@@ -314,6 +314,8 @@ pub struct Mob {
     pub chested: bool,
     /// 馬の跳ぶ力（0.4〜1.0。BDS の minecraft:horse.jump_strength）と、跳ぶのをためている tick
     pub jump_strength: f32,
+    /// ラマの強さ（1〜5。チェストの枠が 3 ずつ増える）。ラマでなければ 0
+    pub strength: u8,
     /// その個体の体力の最大（0 = 定義の値。馬の仲間は 15〜30 で個体ごと・小さい硫黄キューブは 4）
     pub max_health: f32,
     /// スクリプトが決めた移動の速さ（EntityMovementComponent.setCurrentValue。None は表の値 d.speed）
@@ -583,6 +585,10 @@ impl Mob {
         }
         // 釣り竿で操られて進んでいる豚・ストライダー: 動いている 34（BDS 1.26.70.3 は乗って進む間だけ立てる）
         if self.rider.is_some() && ride::server_driven(self) && self.vel[0].hypot(self.vel[2]) > 0.003 {
+            f |= 1 << 34;
+        }
+        // 人が操縦しているハッピーガスト: 速さ（上下も）の 2 乗が 0.001 を超える間（BDS 1.26.70.3: 0.029 で消え、0.034 で付いた）。vel は抵抗 0.91 を掛けたあと
+        if self.rider.is_some() && d.special == newmob::Special::HappyGhast && self.vel.iter().map(|v| v * v).sum::<f32>() > 0.001 * 0.91 * 0.91 {
             f |= 1 << 34;
         }
         // 釣り竿のブースト中は走る印 3（BDS 1.26.70.3）
@@ -1142,6 +1148,7 @@ impl Mobs {
         // 村人は出来事で職業を決める（/summon は職業つき・村で湧くのは無職。villager.rs）
         let variant = villager::initial_variant(d, event, &mut self.rng);
         let jump_strength = ride::initial_jump_strength(d, &mut self.rng);
+        let strength = ride::initial_strength(d, &mut self.rng);
         // 見た目: 定義の決まった値（ハスク 2・シュルカー 16…）と、湧いたときに乱数で決まる値（馬の色と模様・熱帯魚・ラマ）
         let vanilla = d.custom.is_none();
         // 湧いたときの子供（定義の確率。飼う動物・ゾンビの仲間・村人・新しいモブはそれぞれの所で決める）
@@ -1284,6 +1291,7 @@ impl Mobs {
             inv: None,
             chested: false,
             jump_strength,
+            strength,
             move_speed: d.speed_range.map(|(lo, hi)| lo + self.rng.f32() * (hi - lo)),
             jump_hold: 0,
             job_site: None,
@@ -1554,6 +1562,10 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
     }
     // 乗り物・馬の持ち物（BDS と同じ ChestItems・Chested）
     c.insert("Chested", Value::Byte(m.chested as i8));
+    if m.strength > 0 {
+        c.insert("Strength", Value::Int(m.strength as i32));
+        c.insert("StrengthMax", Value::Int(5));
+    }
     if let (Some(items), Some(sh)) = (m.inv.as_ref(), shared) {
         let l: Vec<Value> = items
             .iter()
@@ -1888,8 +1900,18 @@ impl Mobs {
             m.convert_at = m.age + t as u64;
         }
         m.chested = c.int("Chested") == Some(1);
+        // 入っている場所のいちばん後ろまで読む（枠の数が合わなくても、読まずに消さない）
+        let used = match c.get("ChestItems") {
+            Some(Value::List(_, items)) => items.iter().filter_map(|it| if let Value::Compound(it) = it { it.int("Slot").map(|s| (s as u8 as usize + 1).min(64)) } else { None }).max().unwrap_or(0),
+            _ => 0,
+        };
+        if m.strength > 0 {
+            // 前の版のラマは強さを保存せず 15 枠だった: 入っている物が全部入る強さにする
+            m.strength = (c.int("Strength").unwrap_or(2).clamp(1, 5) as u8).max((used.saturating_sub(1).div_ceil(3)).min(5) as u8);
+        }
         if let Some(Value::List(_, items)) = c.get("ChestItems") {
             if let Some(n) = ride::inventory_size(m) {
+                let n = n.max(used);
                 let mut inv = vec![None; n];
                 for it in items {
                     if let Value::Compound(it) = it {
@@ -1908,7 +1930,7 @@ impl Mobs {
         }
         // BDS の体の物（Armor の 5 番目）: 馬は持ち物の 1 番、ラマ・狼・ハッピーガストは decor
         if let Some(b) = armor_stand::read_list(&c, "Armor", &shared.tables).get(4).cloned().flatten() {
-            if m.def().id == "minecraft:horse" {
+            if ride::mount_slots(&m.def().id).is_some_and(|x| x.1.is_some()) {
                 if let Some(inv) = m.inv.as_mut().filter(|v| v.len() > 1 && v[1].is_none()) {
                     inv[1] = Some(b);
                 }
@@ -3135,6 +3157,10 @@ pub fn player_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessi
     if life::leash_interact(ents, sessions, shared, id, target, false, out) {
         return;
     }
+    // しゃがんで馬の仲間に触る: 鞍・チェストを持っていても、付けずに持ち物の画面を開く（ride.rs）
+    if ride::sneak_open(ents, sessions, shared, id, target, out) {
+        return;
+    }
     if life::egg_interact(ents, sessions, shared, id, target, out) {
         return;
     }
@@ -4149,6 +4175,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             }
             // 重力・抵抗
             // ボートは水面に浮く（hull.rs。体の箱の真ん中で水を見る前の式だと、位置が水面より 0.6 下で止まっていた）
+            // 人が操縦しているハッピーガスト: 加速が 0.016 と小さく、小さな速さを 0 にすると東西南北から 12 度以内の向きへ飛べない（more2::ghast_drive）
+            let steered = d.special == newmob::Special::HappyGhast && mob.rider.is_some();
             let boat_top = if d.vehicle == Some(defs::VehicleKind::Boat) { hull::water_top(terrain, shared, mob.pos) } else { None };
             if let Some(top) = boat_top {
                 hull::float(mob, top);
@@ -4199,7 +4227,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 for v in mob.vel.iter_mut() {
                     *v *= 0.91;
                 }
-                if mob.vel[1].abs() < 0.003 {
+                if mob.vel[1].abs() < 0.003 && !steered {
                     mob.vel[1] = 0.0;
                 }
             } else {
@@ -4253,10 +4281,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 mob.vel[0] *= f;
                 mob.vel[2] *= f;
             }
-            if mob.vel[0].abs() < 0.003 {
+            if mob.vel[0].abs() < 0.003 && !steered {
                 mob.vel[0] = 0.0;
             }
-            if mob.vel[2].abs() < 0.003 {
+            if mob.vel[2].abs() < 0.003 && !steered {
                 mob.vel[2] = 0.0;
             }
         }

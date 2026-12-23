@@ -467,7 +467,7 @@ pub struct Session {
     /// 開いている入れ物・作業台
     pub container: Option<super::blocks::OpenRef>,
     /// 同じクリックを 2 度扱わない（tick, 位置, 面）
-    last_use: (u64, [i32; 3], u8),
+    last_use: (u64, [i32; 3], u8, bool),
     /// 経験値・タグ・出現地点・霧（world_state.rs）
     pub extra: super::world_state::PlayerExtra,
     /// 空腹・効果・経験値・燃える・空気など（survival.rs）
@@ -635,7 +635,7 @@ impl Session {
             near_players: None,
             bookshelves: 0,
             enchant_offer: vec![],
-            last_use: (u64::MAX, [0; 3], 0),
+            last_use: (u64::MAX, [0; 3], 0, false),
             extra: Default::default(),
             body: Default::default(),
             login_raw: vec![],
@@ -2111,11 +2111,13 @@ impl Session {
                 if u.face > 5 {
                     return;
                 }
-                // 同じクリックが InventoryTransaction と PlayerAuthInput の両方で来ても 1 度だけ
-                if self.last_use == (self.tick, u.pos, u.face) {
+                let quiet = u.quiet();
+                // 同じクリックが InventoryTransaction と PlayerAuthInput の両方で来ても 1 度だけ。
+                // 押しっぱなしの、客も失敗と見た使用（quiet）と、すぐあとの成功は別（通信が詰まって同じ tick に届くと、成功のほうを捨てていた）
+                if self.last_use == (self.tick, u.pos, u.face, quiet) {
                     return;
                 }
-                self.last_use = (self.tick, u.pos, u.face);
+                self.last_use = (self.tick, u.pos, u.face, quiet);
                 // チート対策: 届く距離・空気への設置・見えない面・壁越し（src/game/anticheat/blocks.rs）
                 if !super::anticheat::blocks::may_use_on(self, shared, u.pos, u.face, u.click) {
                     self.refuse_use(shared, u.pos, u.face);
@@ -2143,7 +2145,7 @@ impl Session {
                         (None, None)
                     }
                 };
-                self.events.push(Event::Block(super::blocks::BlockEv::UseOn { pos: u.pos, face: u.face, click: u.click, held, slot, first: u.trigger != 2, at: u.player_pos.iter().all(|v| v.is_finite()).then_some(u.player_pos) }));
+                self.events.push(Event::Block(super::blocks::BlockEv::UseOn { pos: u.pos, face: u.face, click: u.click, held, slot, first: u.trigger != 2, quiet, at: u.player_pos.iter().all(|v| v.is_finite()).then_some(u.player_pos) }));
             }
             // 3 = 突く（UseAsAttack。槍で突くとクライアントが送る。ランジは spear.rs）
             3 => super::spear::use_as_attack(self, shared),

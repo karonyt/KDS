@@ -427,8 +427,12 @@ pub fn process(
                             Ok(a) => sign_after = a,
                         }
                     }
-                    if let super::blocks::BlockEv::UseOn { pos, face, click, slot, first, .. } = &ev {
+                    if let super::blocks::BlockEv::UseOn { pos, face, click, slot, first, quiet, .. } = &ev {
                         if crate::script::events::interact_block_before(me, shared, *pos, *face, *click, *first) {
+                            // 客も「何も起きない」と見ていれば、止めても返事をしない（blocks/mod.rs の QUIET）
+                            if *quiet {
+                                continue;
+                            }
                             super::blocks::revert_use(shared, out, id, *pos, *face);
                             let pos = *pos;
                             if let Some(me) = sessions.get_mut(&id) {
@@ -1049,6 +1053,11 @@ pub fn left(sessions: &HashMap<ConnId, Session>, gone: &Session, out: &mut Outbo
 /// 変えてよいか（権限・ゲームモード・届く距離・拒否/許可ブロック）。
 pub(crate) fn may_edit(me: &Session, shared: &super::session::Shared, p: [i32; 3]) -> bool {
     may_edit_as(me, shared, p, false)
+}
+
+/// 足場の柱のてっぺんに積む: 届く距離は使った所 near で見て、置く先 p は遠くてもよい（BDS 1.26.70.3: 高さ 24 の柱の下で使っても、てっぺんに積む）
+pub(crate) fn may_stack(me: &Session, shared: &super::session::Shared, near: [i32; 3], p: [i32; 3]) -> bool {
+    may_edit(me, shared, near) && !denied(me, shared, p)
 }
 
 /// may_edit と同じ。adventure なら、アドベンチャーモードも通す（壊す・置くの許可を別に確かめた所から）

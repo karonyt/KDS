@@ -99,7 +99,7 @@ pub(super) fn write_meta(m: &Mob, w: &mut crate::proto::io::Writer) {
     }
     if let Some((v, max)) = p.and_then(|p| p.strength) {
         ty(w, 75, 2);
-        w.vari32(v.clamp(0, max.max(0)));
+        w.vari32(if m.strength > 0 { m.strength as i32 } else { v.clamp(0, max.max(0)) });
         ty(w, 76, 2);
         w.vari32(max);
     }

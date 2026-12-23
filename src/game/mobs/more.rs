@@ -486,9 +486,7 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
         }
         Special::SulfurCube => super::more2::sulfur_tick(m, rid, shared, ents, sessions, out, rng),
         Special::HappyGhast => {
-            if (now + rid) % 5 == 0 {
-                ghast_tick(m, rid, sessions);
-            }
+            ghast_tick(m, rid, sessions, out);
         }
         Special::CamelHusk => {
             let mb = m.list.get_mut(&rid).unwrap();
@@ -931,27 +929,63 @@ fn copper_tick(m: &mut Mobs, rid: u64, out: &mut Outbox, rng: &mut Rng) {
     }
 }
 
-/// ハッピーガスト: 上（4.5 の高さ・横 3）に人が立つと止まる（entity_sensor → become_immobile。can_move）
-fn ghast_tick(m: &mut Mobs, rid: u64, sessions: &HashMap<ConnId, Session>) {
+/// ハッピーガスト: 上に人が立つと止まる（entity_sensor → become_immobile・become_mobile。happy_ghast.json: 高さ 4.5 を中心に、
+/// 横 3.0・縦 1.5 に入ると止まり、横 3.5・縦 2.0 から誰もいなくなると動く）。
+/// 止まっている間は、立てる印（is_collidable = FlagsTwo の 57）・movement 0・向きは近い東西南北（rotation_axis_aligned）。
+/// BDS 1.26.70.3 は降りた次の tick に全部そろう（12/23）。前は印 57 が無く、乗っても背中をすり抜けて落ちた
+fn ghast_tick(m: &mut Mobs, rid: u64, sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
     let mb = m.list.get_mut(&rid).unwrap();
-    if mb.is_baby() {
+    if mb.is_baby() || mb.dead.is_some() {
         return;
     }
-    let (pos, dim) = (mb.pos, mb.dim);
-    let top = pos[1] + 4.0;
+    let (pos, dim, still) = (mb.pos, mb.dim, mb.ai.x.prop == 0);
+    let (rh, rv) = if still { (3.5, 2.0) } else { (3.0, 1.5) };
     let on_top = sessions.values().any(|s| {
         let f = sfeet(s);
-        s.state == State::InGame && !s.dead && s.dim == dim && s.body.riding.is_none() && ((f[0] - pos[0]).powi(2) + (f[2] - pos[2]).powi(2)).sqrt() < 3.0 && (f[1] - top).abs() < 1.5
+        s.state == State::InGame && !s.dead && s.game_mode != 6 && s.dim == dim && s.body.riding.is_none() && ghast_top(pos, f, rh, rv)
     });
-    let can_move = !on_top as i32;
-    if mb.ai.x.prop != can_move {
-        mb.ai.x.prop = can_move;
-        mb.meta_dirty = true;
-        if !on_top {
-            return;
-        }
+    if on_top == still {
+        return;
+    }
+    mb.ai.x.prop = !on_top as i32;
+    for f in F_STILL {
+        set_flag(mb, f, on_top);
+    }
+    mb.meta_dirty = true;
+    let base = mb.move_speed.unwrap_or(mb.def().speed);
+    let v = if on_top { 0.0 } else { base };
+    send_to(out, &mb.viewers, &pk::update_attributes(rid, &[pk::Attr { name: "minecraft:movement", min: 0.0, max: f32::MAX, value: v, default: v }], 0));
+    if on_top {
         mb.vel = [0.0; 3];
         mb.ai.goal = None;
+        mb.ai.path.clear();
+        mb.yaw = super::ai::wrap((mb.yaw / 90.0).round() * 90.0);
+        mb.head_yaw = mb.yaw;
+    }
+}
+
+/// 止まっている間の印（BDS 1.26.70.3: FlagsTwo の 54・56・57）: 体の向きを変えない 118・東西南北に合わせる 120・上に立てる 121
+const F_STILL: [u32; 3] = [118, 120, 121];
+
+/// 人（足もと f）の体の箱が、ガスト（位置 g）の上の見張りの箱に触れているか（BDS 1.26.70.3 12/23 par/bp/KaroGhC:
+/// 横は 3.2 で入り 3.35 で入らない・3.7 まで残り 3.9 で外れる。角も丸くない。縦は足もと 1.4〜5.9 で入り、6.3 まで残る）
+fn ghast_top(g: [f32; 3], f: [f32; 3], rh: f32, rv: f32) -> bool {
+    let y = f[1] - g[1];
+    (f[0] - g[0]).abs() < rh + 0.3 && (f[2] - g[2]).abs() < rh + 0.3 && y < 4.5 + rv && y + 1.8 > 4.5 - rv
+}
+
+#[cfg(test)]
+mod ghast_tests {
+    use super::ghast_top;
+    #[test]
+    fn sensor_like_bds() {
+        let t = |x: f32, y: f32, z: f32, rh, rv| ghast_top([0.0; 3], [x, y, z], rh, rv);
+        for (x, y, on) in [(3.2, 4.0, true), (3.35, 4.0, false), (0.0, 5.9, true), (0.0, 6.1, false), (2.9, 1.0, false), (2.9, 1.4, true)] {
+            assert_eq!(t(x, y, 0.0, 3.0, 1.5), on, "入る {x} {y}");
+        }
+        for (x, y, z, on) in [(3.7, 4.0, 0.0, true), (3.9, 4.0, 0.0, false), (3.4, 4.0, 3.4, true), (0.0, 6.3, 0.0, true), (0.0, 6.7, 0.0, false)] {
+            assert_eq!(t(x, y, z, 3.5, 2.0), on, "残る {x} {y} {z}");
+        }
     }
 }
 

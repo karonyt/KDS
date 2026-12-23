@@ -345,6 +345,25 @@ pub fn shove_step(off: f32, tick: u64, t0: u64, last: u64) -> ShoveStep {
     }
 }
 
+/// 床が上へ引き上げられた（粘着ピストンが縮んで引いた）とき、その場で直しを送るか。off は shove_step と同じ。
+/// BDS 1.26.70.3 で測った（12/23 #1628。飛行機械に床と天井を付けたかご・往復の遅れ 0〜0.2 秒）: 引き上げは、床が上がり切る tick
+/// （State=3 の次）に、クライアントの最後の位置がまだ下なら送る（自分では動かない客・遅れのある客は、ほぼ毎回 1 tick）。
+/// 自分で半分（0.5）まで上がって来ている客には送らない（遅れ 0 で自分で押される客）。押し上げにはこの早い直しが無い
+fn pull_fix_now(off: f32) -> bool {
+    off < -0.51
+}
+
+/// 上へ引き上げた床が上がり切ったとき（redstone::shove）: 追い越された人へ、次の入力を待たずに直しを送る
+pub fn pulled_up(s: &mut Session) {
+    // テレポートの着く前は、クライアントの位置が前の場所のまま
+    if s.ac.mv.await_tp.is_some() || !pull_fix_now(s.client_pos[1] - s.position[1]) {
+        return;
+    }
+    let pk = crate::proto::packets_cmd::correct_player_move(shove_eye(s.position), [0.0, -0.0784, 0.0], s.pitch, s.yaw, true, s.client_tick);
+    s.queue(pk);
+    s.shove_fix = s.tick;
+}
+
 /// 直しで送る目の位置。BDS 1.26.70.3 は床 + 1.62001 を送る（床 104 で 105.62001）。床 + 1.62 のままだと f32 の丸めで
 /// 足が床の面より下になる高さがある（60〜319 のうち 196）ので、いつも床の面より上になるように送る
 pub fn shove_eye(mut p: [f32; 3]) -> [f32; 3] {
@@ -969,6 +988,16 @@ mod tests {
     }
 
     /// 直しの間合い（BDS 1.26.70.3 の測定）
+    #[test]
+    fn pull_fix_only_when_left_behind() {
+        // 床 104 へ引き上げ: まだ 103（遅れ）・落ち始めた 102.92 は送る。半分まで来た 103.5・着いた 104 は送らない
+        assert!(pull_fix_now(-1.0) && pull_fix_now(-1.08));
+        assert!(!pull_fix_now(-0.5) && !pull_fix_now(0.0));
+        // 送ったあとは、押し上げと同じ 6 tick おき
+        assert_eq!(shove_step(-1.0, 101, 100, 100), ShoveStep::Wait);
+        assert_eq!(shove_step(-1.0, 106, 100, 100), ShoveStep::Fix);
+    }
+
     #[test]
     fn shove_step_like_bds() {
         // 従わない客: 押した次の tick から 6 tick ごと。40 tick であきらめる

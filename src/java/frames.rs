@@ -95,7 +95,7 @@ pub fn interact(f: &Frames, s: &mut Session, eid: i32, hand: i32) -> bool {
     if std::env::var_os("KARO_DEBUG").is_some() {
         eprintln!("java 額縁: {} が {:?} を使った（手 {:?}・欄 {:?}）", s.identity.display_name, pos, held.as_ref().map(|h| h.id), slot);
     }
-    s.events.push(Event::Block(BlockEv::UseOn { pos, face: facing, click: [0.5, 0.5, 0.5], held, slot, first: true, at: None }));
+    s.events.push(Event::Block(BlockEv::UseOn { pos, face: facing, click: [0.5, 0.5, 0.5], held, slot, first: true, quiet: false, at: None }));
     true
 }
 

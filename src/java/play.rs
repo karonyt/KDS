@@ -933,7 +933,7 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
         }
         // 統合版の UseItem（ブロックをクリック）と同じ道: 不正の検査（届く距離・空気・裏の面・壁越し）・白紙の地図・花火
         let held = s.inv.held().map(|h| crate::proto::packets::HeldItem { network_id: h.id, meta: h.meta, block_rid: h.block_rid }).unwrap_or(crate::proto::packets::HeldItem { network_id: 0, meta: 0, block_rid: 0 });
-        let u = crate::proto::packets::UseItem { action: 0, pos, face, hotbar: s.inv.held_slot as i32, held, block_rid: 0, player_pos: s.position, click, trigger: 1 };
+        let u = crate::proto::packets::UseItem { action: 0, pos, face, hotbar: s.inv.held_slot as i32, held, block_rid: 0, player_pos: s.position, click, trigger: 1, predicted: true };
         s.use_item(u, shared);
     } else if is!("SERVERBOUND_USE_ITEM") {
         let hand = r.varint()?;
@@ -1584,7 +1584,7 @@ fn accepts(kind: u8, at: (Inv, usize), st: &Stack, shared: &Shared) -> bool {
         return match (kind, at.1) {
             // 馬の仲間: 0 は鞍だけ・馬の 1 は馬の鎧だけ
             (MOUNT_HORSE | MOUNT_CHEST, 0) => short == "saddle",
-            (MOUNT_HORSE, 1) => short.ends_with("_horse_armor"),
+            (MOUNT_HORSE, 1) => short.ends_with("_horse_armor") || short.ends_with("_nautilus_armor"),
             (MOUNT_CHEST | MOUNT_LLAMA, usize::MAX) => false,
             // クラフター: 止めた場所には置けない
             (CRAFTER, i) if i < 9 && CRAFTER_OFF.load(std::sync::atomic::Ordering::Relaxed) >> i & 1 == 1 => false,

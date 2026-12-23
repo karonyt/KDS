@@ -809,23 +809,51 @@ pub fn toss(d: &MobDef, baby: bool, base: [f32; 3], kb_res: f32) -> [f32; 3] {
 
 // ---- 乗る（ride.rs から） ----
 
-/// ハッピーガストを乗った人が動かす（free_camera_controlled・vertical_movement_action 0.5）
+/// ハッピーガストの加速（movement・flying_speed 0.016。BDS 1.26.70.3 の実測も 1 tick に 0.016）
+const GHAST_ACCEL: f32 = 0.016;
+
+/// 体が乗った人の向きへ回る割合（残りの角度 d に掛ける）。BDS 1.26.70.3 で 150 度を回る間の毎 tick の向きから:
+/// 残りが大きい間は 0.126、約 29 度より小さくなると 0.35×(1 − d/45) で増えて 0.35 に近づく
+fn ghast_turn(d: f32) -> f32 {
+    d * (0.35 * (1.0 - d.abs() / 45.0)).max(0.126)
+}
+
+/// ハッピーガストに乗った人の操縦（サーバーが動かす。free_camera_controlled・vertical_movement_action）。
+/// BDS 1.26.70.3 で毎 tick の位置を測った（12/23 par/bp/KaroGhA・KaroGhB）: 速さは「前の速さ × 0.91 + 加速 0.016」で、
+/// 前・横は 0.178（毎秒 3.6。https://minecraft.wiki/w/Happy_Ghast の「about 3.6 m/s」と同じ）・後ろと跳ぶキーの上昇は半分。
+/// 離すと 0.91 倍ずつ止まる。進む向きは、横がガストの体の向き、上下は人の見ている角度。体は人の向きへ少しずつ回る。
+/// 斜めの入力は長さ 1 まで。抵抗の 0.91 は mod.rs（重力なしの体）が動いたあとに掛ける
 pub fn ghast_drive(x: &mut Mob, yaw: f32, pitch: f32, fwd: f32, side: f32, up: bool) {
-    let sp = 0.12;
-    let (a, p) = (yaw.to_radians(), pitch.to_radians());
-    let f = [-a.sin() * p.cos(), -p.sin(), a.cos() * p.cos()];
-    let s = [a.cos(), 0.0, a.sin()];
-    let back = if fwd < 0.0 { 0.5 } else { 1.0 }; // backwards_movement_modifier
-    let mut v = [0.0f32; 3];
-    for i in 0..3 {
-        v[i] = (f[i] * fwd * back + s[i] * side) * sp;
+    // 上に人が立っている間は動かない・回らない（adult_immobile: movement 0・body_rotation_blocked）
+    if x.ai.x.prop == 0 {
+        x.vel = [0.0; 3];
+        return;
     }
-    if up {
-        v[1] = v[1].max(sp * 0.5 / 0.12 * 0.12);
+    x.yaw = super::ai::wrap(x.yaw + ghast_turn(super::ai::wrap(yaw - x.yaw)));
+    x.head_yaw = x.yaw;
+    // 体の上下の傾き: 20 度を超えた分の半分（BDS: 見上げ 45 度で −12.5・60 度で −20、見下ろし 40 度で 10）
+    x.pitch = (pitch.abs() - 20.0).max(0.0) * 0.5 * pitch.signum();
+    let l = fwd.hypot(side).max(1.0);
+    let (fwd, side) = (fwd / l * if fwd < 0.0 { 0.5 } else { 1.0 }, side / l);
+    let (a, p) = (x.yaw.to_radians(), pitch.to_radians());
+    x.vel[0] += (-a.sin() * p.cos() * fwd + a.cos() * side) * GHAST_ACCEL;
+    x.vel[1] += (-p.sin() * fwd + if up { 0.5 } else { 0.0 }) * GHAST_ACCEL;
+    x.vel[2] += (a.cos() * p.cos() * fwd + a.sin() * side) * GHAST_ACCEL;
+}
+
+#[cfg(test)]
+mod ghast_tests {
+    use super::ghast_turn;
+    /// BDS 1.26.70.3: 0 度から 150 度へ（見る向きを変えた次の tick から）
+    #[test]
+    fn turns_like_bds() {
+        let bds = [18.9, 35.419, 49.856, 62.474, 73.502, 83.141, 91.565, 98.928, 105.363, 110.987, 115.903, 120.199, 123.954, 127.794, 131.731, 135.529, 138.965, 141.88, 144.209, 145.975];
+        let mut y = 0.0f32;
+        for (i, b) in bds.into_iter().enumerate() {
+            y += ghast_turn(150.0 - y);
+            assert!((y - b).abs() < 0.15, "{i}: {y} BDS {b}");
+        }
     }
-    x.yaw = yaw;
-    x.head_yaw = yaw;
-    x.vel = v;
 }
 
 /// オウムガイのダッシュ（dash_action: 水中 154・陸 42・上へ 0.1・2 秒おき）。した時 true

@@ -15,7 +15,8 @@
 //!   跳ぶ力は馬 0.4〜1.0・ロバ/ラバ 0.5（BDS の minecraft:horse.jump_strength）。
 //! - ボートの 2 人目: 2 人目は後ろの席（BDS: 1 人なら [0,-0.2,0]、2 人なら前 [0.2,-0.2,0]・後ろ [-0.6,-0.2,0]、SetActorLink 2 = 乗客）。
 //!   操る人が降りたら乗客が操る人になる。チェスト付きボートは 1 人（[0.2,-0.2,0]）。
-//! - 持ち物: しゃがんで触ると開く。チェスト付きボート 27（窓の種類 34）・馬 2（鞍・鎧。種類 12）・チェストを付けたロバ/ラバ/ラマ 16（0 番は鞍、1〜15）。
+//! - 持ち物: しゃがんで触るか、乗って持ち物を開く。チェスト付きボート 27・馬/オウムガイ 2（鞍・鎧）・ラクダ 1（鞍）・チェストを付けたロバ/ラバ 16（0 番は鞍）・
+//!   ラマ 1 + 強さ×3（0 番はじゅうたん）。馬の画面（種類 12）は UpdateEquip で開く（update_equip）。
 //!   中身は ItemStackRequest の LEVEL_ENTITY（7）・HorseEquip（27）。馬の鞍の場所に鞍を置く/取ると鞍が付く/外れる。保存は BDS と同じ ChestItems・Chested。
 //!   飼い慣らしたロバ・ラバ・ラマにチェストを持って触るとチェストが付く。壊れる・死ぬと中身を落とす。
 //!
@@ -23,7 +24,7 @@
 //!   防御点（革 3・銅 4・鉄 5・金 7・ダイヤ 11・ネザライト 19）でダメージを減らす（Java の式・頑丈さ 0。落下・火・魔法は減らない）。
 //! - ラマのじゅうたん: 飼い慣らしたラマにじゅうたんを持って触る（decor・KaroDecor で保存）。見た目だけ。
 //!
-//! 未: リードで柵につなぐ・ラマの強さで変わる場所の数・ラマのじゅうたんを持ち物の画面で付け外し。
+//! 未: リードで柵につなぐ・ラマの子の強さを親から決める。
 
 use super::defs::{Brain, Control, VehicleKind};
 use super::{send_to, Mob, Mobs};
@@ -83,6 +84,20 @@ pub fn seat_of(m: &Mob, s: &Session) -> [f32; 3] {
     }
 }
 
+/// ラマの強さ（BDS の llama.json: 1〜3 が 32 ずつ・4 と 5 が 2 ずつ）。ラマでなければ 0
+pub fn initial_strength(d: &super::defs::MobDef, rng: &mut Rng) -> u8 {
+    if !matches!(d.id.as_str(), "minecraft:llama" | "minecraft:trader_llama") {
+        return 0;
+    }
+    match (rng.f32() * 100.0) as u32 {
+        0..32 => 1,
+        32..64 => 2,
+        64..96 => 3,
+        96..98 => 4,
+        _ => 5,
+    }
+}
+
 /// 跳ぶ力（BDS の minecraft:horse.jump_strength。跳ばないモブは 0）
 pub fn initial_jump_strength(d: &super::defs::MobDef, rng: &mut Rng) -> f32 {
     match d.id.as_str() {
@@ -112,12 +127,82 @@ pub fn inventory_size(m: &Mob) -> Option<usize> {
     match m.def().id.as_str() {
         "minecraft:chest_boat" | "minecraft:chest_minecart" => Some(27),
         "minecraft:hopper_minecart" => Some(5),
-        "minecraft:horse" | "minecraft:skeleton_horse" | "minecraft:zombie_horse" => Some(2),
-        "minecraft:donkey" | "minecraft:mule" | "minecraft:llama" | "minecraft:trader_llama" => Some(if m.chested { 16 } else { 1 }),
+        "minecraft:horse" | "minecraft:zombie_horse" | "minecraft:nautilus" | "minecraft:zombie_nautilus" => Some(2),
+        // BDS の骨の馬には持ち物が無い（乗って開くと自分の持ち物）。前の版で鞍・鎧を付けたものだけは、外せるように残す
+        "minecraft:skeleton_horse" => (m.saddled || m.inv.as_ref().is_some_and(|v| v.iter().any(|x| x.is_some()))).then_some(2),
+        "minecraft:camel" | "minecraft:camel_husk" => Some(1),
+        "minecraft:donkey" | "minecraft:mule" => Some(if m.chested { 16 } else { 1 }),
+        // ラマ: じゅうたん + 強さ 1 につき 3
+        "minecraft:llama" | "minecraft:trader_llama" => Some(if m.chested { 1 + 3 * m.strength.clamp(1, 5) as usize } else { 1 }),
         // 独自エンティティの minecraft:inventory（MakeCountry の工業機械のコアなど。中身は inv に持ち、スクリプトから読み書きする）
         // strength があれば additional_slots_per_strength × 強さ を足す（BDS のラマと同じ: 強さ 3 × 3 枠）
         _ => m.def().inventory.as_ref().map(|i| i.0 + (i.5.max(0) * super::bp_parts::parts(m.def()).and_then(|p| p.strength).map_or(0, |s| s.0.max(0))) as usize),
     }
+}
+
+/// 馬の画面で開く動物の枠: (0 番に入る物, 1 番に入る鎧の名前の終わり)。BDS 1.26.70.3 の UpdateEquip で撮った（12/23）
+pub fn mount_slots(id: &str) -> Option<(&'static str, Option<&'static str>)> {
+    Some(match id {
+        "minecraft:horse" | "minecraft:zombie_horse" | "minecraft:skeleton_horse" => ("saddle", Some("_horse_armor")),
+        "minecraft:nautilus" | "minecraft:zombie_nautilus" => ("saddle", Some("_nautilus_armor")),
+        "minecraft:donkey" | "minecraft:mule" | "minecraft:camel" | "minecraft:camel_husk" => ("saddle", None),
+        "minecraft:llama" | "minecraft:trader_llama" => ("carpet", None),
+        _ => return None,
+    })
+}
+
+/// 馬の画面の枠 slot に入れてよい物か（name は minecraft: 付きでもよい）
+pub fn mount_accepts(id: &str, slot: usize, name: &str) -> bool {
+    let n = name.trim_start_matches("minecraft:");
+    match (slot, mount_slots(id)) {
+        (0, Some(("carpet", _))) => n.ends_with("_carpet") && !n.ends_with("moss_carpet"),
+        // 行動パックのモブも 0 番は鞍（前と同じ）
+        (0, _) => n == "saddle",
+        (1, Some((_, Some(armor)))) => n.ends_with(armor),
+        _ => true,
+    }
+}
+
+/// UpdateEquip（81）: 馬の画面を開く。BDS 1.26.70.3 は馬の仲間・ラクダ・オウムガイの持ち物を ContainerOpen ではなくこれで開き
+/// （しゃがんで触っても、乗って持ち物を開いても同じ）、続けて InventoryContent を送る（12/23 に撮った）。
+/// 窓の種類 12・大きさ 0・中身は枠ごとの「入れられる物」と空のときの絵。ラマのじゅうたんは中身の 0 番だが、ここでは 1 番と書かれる
+fn update_equip(window: u8, uid: i64, id: &str) -> Vec<u8> {
+    use crate::proto::nbt::{write_root, Compound, Enc, Value};
+    let item = |n: &str| Value::Compound(Compound::new().with("Aux", Value::Short(32767)).with("Name", Value::String(format!("minecraft:{n}"))));
+    let slot = |no: i32, icon: &str, ok: &[&str]| {
+        let ok = ok.iter().map(|n| Value::Compound(Compound::new().with("slotItem", item(n)))).collect();
+        Value::Compound(Compound::new().with("acceptedItems", Value::List(10, ok)).with("item", item(icon)).with("slotNumber", Value::Int(no)))
+    };
+    let mut slots = vec![];
+    match mount_slots(id) {
+        Some(("carpet", _)) => slots.push(slot(1, "carpet", &["carpet"])),
+        m => {
+            slots.push(slot(0, "saddle", &["saddle"]));
+            match m.and_then(|x| x.1) {
+                Some("_horse_armor") => slots.push(slot(1, "horsearmoriron", &["horsearmorleather", "horsearmoriron", "horsearmorgold", "horsearmordiamond", "copper_horse_armor", "netherite_horse_armor"])),
+                Some(_) => slots.push(slot(1, "nautilusarmor", &["copper_nautilus_armor", "iron_nautilus_armor", "golden_nautilus_armor", "diamond_nautilus_armor", "netherite_nautilus_armor"])),
+                None => {}
+            }
+        }
+    }
+    pk::packet(81, |w| {
+        w.u8(window).u8(12).vari32(0).vari64(uid);
+        write_root(w, Enc::Network, "", &Value::Compound(Compound::new().with("slots", Value::List(10, slots))));
+    })
+}
+
+/// 開いた画面に出す中身（n 枠）。馬の仲間の 0 番は鞍の印・じゅうたん（Mob.saddled・decor）から作る
+fn shown(m: &Mob, shared: &Shared, n: usize) -> Vec<Option<Stack>> {
+    let mut v = m.inv.clone().unwrap_or_default();
+    v.resize(n, None);
+    if horse_like(m) && n > 0 {
+        v[0] = match mount_slots(&m.def().id) {
+            Some(("carpet", _)) => m.decor.clone(),
+            _ if m.saddled => one(shared, "minecraft:saddle"),
+            _ => None,
+        };
+    }
+    v
 }
 
 /// ScriptAPI の minecraft:inventory を持つか（BDS 1.26.66: チェスト付きボートはある、チェストを付けていないロバは無い）。持つなら大きさ
@@ -330,7 +415,9 @@ pub fn dismount_in(mobs: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, id:
     s.body.riding_rot = None;
     let uid = s.runtime_id as i64;
     // 外すつながりは immediate あり（BDS 1.26.70.3）
-    let link = pk::set_actor_link(rid as i64, uid, 0, true, true);
+    // （ハッピーガストから自分で降りたときは immediate なし）
+    let ghast = mobs.list.get(&rid).is_some_and(|m| m.def().special == super::newmob::Special::HappyGhast);
+    let link = pk::set_actor_link(rid as i64, uid, 0, !ghast, true);
     // 本人へは自分の列で送る（下の teleport も自分の列で、Outbox より先に届く）。前は Outbox で送っていて、
     // 「横へ動かす」が「降りた」より先に届き、乗ったままのクライアントが乗り物ごと空中へ動かした（12/21 Earth: 豚・牛を乗せたボート）
     s.queue(link.clone());
@@ -357,6 +444,12 @@ pub fn dismount_in(mobs: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, id:
         // クッションは真上へ（dismount_mode: on_top_center。BDS 1.26.70.3: 足もと = クッション + 0.274）
         if m.def().id == super::hanging::CUSHION {
             p = [m.pos[0], m.pos[1] + 0.274 + 1.62, m.pos[2]];
+        }
+        // ハッピーガストも真上へ（dismount_mode: on_top_center。BDS 1.26.70.3: 足もと = ガスト + 4.025。
+        // https://minecraft.wiki/w/Happy_Ghast 「Dismounting a happy ghast places the player on top of it」）。
+        // 上に人がいる間ガストは止まる（more.rs の ghast_tick）。前は横へ降ろし、地面まで落ちていた
+        if ghast {
+            p = [m.pos[0], m.pos[1] + m.def().height + 0.025 + 1.62, m.pos[2]];
         }
         // ボート: BDS 1.26.70.3 は降りた人を動かさない（MovePlayer を送らない。12/21 boat-1218 land-b）。
         // サーバーの位置も変えない（乗っていた位置 = クライアントの見ている位置。変えると次の入力との差で不正の検査が戻していた: land-k2 13.66）
@@ -678,9 +771,12 @@ fn r_control(d: &super::defs::MobDef) -> Option<&Control> {
 }
 
 /// クライアントが送る位置を乗り物の位置として受けるか（ボート・馬など）。
-/// 豚・ストライダー（item_controllable）とトロッコ（レールの上はサーバーが動かす・#1588）は受けない
+/// 豚・ストライダー（item_controllable）とトロッコ（レールの上はサーバーが動かす・#1588）は受けない。
+/// ハッピーガストも受けない: BDS 1.26.70.3 は、乗った人の位置が 0.5 以上ずれていても（ClientPredictedVehicle の印つきでも）直さず、入力だけで動かし、
+/// 乗っている本人へも毎 tick MoveActorDelta を送る（12/23）。前は、付いてきただけの人の位置を「クライアントが動かした」と取り、
+/// そのたびに速さを 0 にして 10 tick 止めていた（一瞬動いては止まる）
 fn client_drives(d: &super::defs::MobDef) -> bool {
-    !matches!(r_control(d), Some(Control::Item(_))) && d.vehicle != Some(VehicleKind::Minecart)
+    !matches!(r_control(d), Some(Control::Item(_))) && d.vehicle != Some(VehicleKind::Minecart) && d.special != super::newmob::Special::HappyGhast
 }
 
 /// サーバーが動かす乗り物（豚・ストライダー: item_controllable）
@@ -926,6 +1022,20 @@ fn one(shared: &Shared, name: &str) -> Option<Stack> {
     Some(Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 })
 }
 
+/// しゃがんで、鞍・チェスト・体の物（鎧・じゅうたん）を持って馬の仲間に触った: 付けずに画面を開く。開けたら true。
+/// BDS 1.26.70.3 で馬・ロバ・ラマ・ラクダ・オウムガイを測った（12/23）。食べ物・リード・名札は画面より先に使う
+/// （ここでは扱わない。素手やほかの物は interact_inventory が開く）
+pub fn sneak_open(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
+    let Some(s) = sessions.get(&id).filter(|s| s.body.sneaking) else { return false };
+    let Some(h) = s.inv.held().map(|h| shared.tables.name(h.id).to_string()) else { return false };
+    let Some(m) = ents.mobs.list.get(&target) else { return false };
+    let mid = &m.def().id;
+    if mount_slots(mid).is_none() || !(h == "minecraft:saddle" || h == "minecraft:chest" || fits_body(mid, &h)) {
+        return false;
+    }
+    open_inventory(ents, sessions, shared, id, target, out)
+}
+
 /// 触る: ロバ・ラバ・ラマにチェストを付ける／しゃがんで持ち物を開く。何かしたら true。
 pub fn interact_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
     let Some(s) = sessions.get(&id) else { return false };
@@ -941,7 +1051,8 @@ pub fn interact_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Se
         m.persistent = true;
         m.meta_dirty = true;
         if let Some(inv) = m.inv.as_mut() {
-            inv.resize(16, None);
+            let n = inv.len().max(16);
+            inv.resize(n, None);
         }
         send_to(out, &m.viewers, &super::mob_sound("armor.equip_generic", m.center(), &m.def().id));
         if super::dbg() {
@@ -952,9 +1063,7 @@ pub fn interact_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Se
     }
     // 馬の鎧・ラマのじゅうたんを持って触る → 付ける（空いているときだけ）
     if let Some(h) = held.as_deref() {
-        let horse = m.def().id == "minecraft:horse";
-        let llama = matches!(m.def().id.as_str(), "minecraft:llama" | "minecraft:trader_llama");
-        if m.tamed && !sneaking && ((horse && armor_points_of(h) > 0.0) || (llama && h.ends_with("_carpet"))) && body_item(m).is_none() {
+        if m.tamed && !sneaking && fits_body(&m.def().id, h) && body_item(m).is_none() {
             let Some(st) = sessions.get(&id).and_then(|s| s.inv.held().cloned()) else { return false };
             if !put_body(m, &st, &shared.tables, out) {
                 return false;
@@ -995,23 +1104,18 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     }
     let Some(n) = inventory_size(m) else { return false };
     let horse = horse_like(m);
-    if horse && !m.tamed {
+    // ラクダは手なずけが無い（BDS は大人ならそのまま開く）
+    if horse && !m.tamed && !matches!(m.def().id.as_str(), "minecraft:camel" | "minecraft:camel_husk") {
         return false;
     }
     // karo の containerOpen（担当 B。src/script/kevents_cont.rs）: 止めたら開かない
     if crate::script::kevents_cont::entity_open_before(&sessions[&id], m) {
         return true;
     }
-    let mut items = m.inv.clone().unwrap_or_default();
-    items.resize(n, None);
-    if horse {
-        items[0] = if m.saddled { one(shared, "minecraft:saddle") } else { None };
-    }
-    // 画面に出ない分（枠の数より多く入っているとき）は残す
-    let mut all = m.inv.take().unwrap_or_default();
-    let mut keep = items.clone();
-    keep.extend(all.drain(n.min(all.len())..));
-    m.inv = Some(keep);
+    let items = shown(m, shared, n);
+    // 枠の数だけは用意する（多く入っている分は残す）
+    let v = m.inv.get_or_insert_with(Vec::new);
+    v.resize(v.len().max(n), None);
     m.persistent = true;
     let seen = shown(m, shared, n);
     // 窓の種類: 馬の仲間 12・ホッパー付きトロッコ 8（ホッパー）・チェスト付きトロッコ/チェスト付きボート 0（ふつうの入れ物）。
@@ -1035,22 +1139,16 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     s.entity_seen = seen;
     crate::script::events::entity_container(s, m, true);
     crate::script::kevents_cont::entity_open_after(s, m);
-    out.push(id, pk::container_open(window, ty, pos, target as i64));
+    if mount_slots(&m.def().id).is_some() {
+        out.push(id, update_equip(window, target as i64, &m.def().id));
+    } else {
+        out.push(id, pk::container_open(window, ty, pos, target as i64));
+    }
     out.push(id, crate::game::inventory::inventory_content(window as u32, s.inv.opened.as_ref().unwrap(), &shared.tables));
     if super::dbg() {
         eprintln!("持ち物: {} が {target} の持ち物を開いた（{n} 個・窓 {window}）", s.identity.display_name);
     }
     true
-}
-
-/// 開いた画面に出す中身（n 枠）。馬の仲間の 0 番は鞍の印（Mob.saddled）から作る
-fn shown(m: &Mob, shared: &Shared, n: usize) -> Vec<Option<Stack>> {
-    let mut v = m.inv.clone().unwrap_or_default();
-    v.resize(n, None);
-    if horse_like(m) && n > 0 {
-        v[0] = if m.saddled { one(shared, "minecraft:saddle") } else { None };
-    }
-    v
 }
 
 /// モブの持ち物を、開いている人の画面へ合わせる（ホッパーが出し入れした・スクリプトが変えた・ほかの人が動かした）。except の人には
@@ -1139,6 +1237,7 @@ pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Ses
     if s.container.is_some() {
         s.entity_inv = None;
         s.entity_seen.clear();
+        s.inv.horse = false;
         return;
     }
     let items = s.inv.opened.clone();
@@ -1162,8 +1261,13 @@ pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Ses
     let Some(mut items) = items else { return };
     let body_before = body_item(m);
     if horse_like(m) {
-        let saddle = items[0].take().is_some_and(|x| shared.tables.name(x.id) == "minecraft:saddle");
-        if saddle != m.saddled {
+        let top = items[0].take();
+        let llama = matches!(mount_slots(&m.def().id), Some(("carpet", _)));
+        if llama {
+            m.decor = top.clone();
+        }
+        let saddle = top.is_some_and(|x| shared.tables.name(x.id) == "minecraft:saddle");
+        if !llama && saddle != m.saddled {
             m.saddled = saddle;
             m.meta_dirty = true;
             if saddle {
@@ -1171,7 +1275,7 @@ pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Ses
             }
         }
     }
-    // 開いたあとに枠が増えた分（チェストを付けた）は残す
+    // 画面に出ない分（script の見る枠はもっと多い・前の版のラマの 15 枠）は残す
     let mut all = m.inv.take().unwrap_or_default();
     items.extend(all.drain(items.len().min(all.len())..));
     m.inv = Some(items);
@@ -1208,7 +1312,7 @@ pub fn drop_contents(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions
 /// 体に着けている物（馬の鎧 = 持ち物の 1 番・ラマのじゅうたん）
 pub fn body_item(m: &Mob) -> Option<Stack> {
     match m.def().id.as_str() {
-        "minecraft:horse" => m.inv.as_ref().and_then(|v| v.get(1).cloned().flatten()),
+        "minecraft:horse" | "minecraft:zombie_horse" | "minecraft:nautilus" | "minecraft:zombie_nautilus" => m.inv.as_ref().and_then(|v| v.get(1).cloned().flatten()),
         "minecraft:llama" | "minecraft:trader_llama" | "minecraft:wolf" | "minecraft:happy_ghast" => m.decor.clone(),
         _ => None,
     }
@@ -1219,9 +1323,18 @@ pub fn body_packet(m: &Mob, t: &crate::game::items::Tables) -> Vec<u8> {
     crate::game::inventory::mob_armor_body(m.rid, &body_item(m), t)
 }
 
-/// 馬の鎧の防御点（Java/Bedrock: 革 3・銅 4・鉄 5・金 7・ダイヤ 11・ネザライト 19）
+/// 手に持って触ると体に着けられる物か（馬の鎧・オウムガイの鎧・ラマのじゅうたん）
+fn fits_body(id: &str, name: &str) -> bool {
+    match mount_slots(id) {
+        Some(("carpet", _)) => mount_accepts(id, 0, name),
+        Some((_, Some(_))) if id != "minecraft:skeleton_horse" => mount_accepts(id, 1, name),
+        _ => false,
+    }
+}
+
+/// 馬の鎧・オウムガイの鎧の防御点（Java/Bedrock: 革 3・銅 4・鉄 5・金 7・ダイヤ 11・ネザライト 19。minecraft.wiki「Horse Armor」「Nautilus Armor」）
 pub fn armor_points_of(name: &str) -> f32 {
-    match name.trim_start_matches("minecraft:") {
+    match name.trim_start_matches("minecraft:").replace("_nautilus_", "_horse_").as_str() {
         "leather_horse_armor" => 3.0,
         "copper_horse_armor" => 4.0,
         "iron_horse_armor" => 5.0,
@@ -1244,9 +1357,8 @@ pub fn armor_reduce(m: &Mob, dmg: f32, cause: &str) -> f32 {
 /// 馬の鎧・ラマのじゅうたんを 1 つ付ける（触る・ディスペンサー共通。飼い慣らしていて空いているときだけ）
 pub fn put_body(m: &mut Mob, st: &Stack, t: &crate::game::items::Tables, out: &mut Outbox) -> bool {
     let name = t.name(st.id);
-    let horse = m.def().id == "minecraft:horse";
-    let llama = matches!(m.def().id.as_str(), "minecraft:llama" | "minecraft:trader_llama");
-    if m.dead.is_some() || m.is_baby() || !m.tamed || body_item(m).is_some() || !((horse && armor_points_of(name) > 0.0) || (llama && name.ends_with("_carpet"))) {
+    let horse = mount_slots(&m.def().id).is_some_and(|x| x.1.is_some());
+    if m.dead.is_some() || m.is_baby() || !m.tamed || body_item(m).is_some() || !fits_body(&m.def().id, name) {
         return false;
     }
     let mut one = st.clone();
@@ -1306,7 +1418,7 @@ mod tests {
     fn who_follows_client_position() {
         let t = super::super::defs::MobTables::load();
         let d = |n: &str| &t.defs[t.find(n).unwrap()];
-        for n in ["minecart", "chest_minecart", "hopper_minecart", "tnt_minecart", "pig", "strider"] {
+        for n in ["minecart", "chest_minecart", "hopper_minecart", "tnt_minecart", "pig", "strider", "happy_ghast"] {
             assert!(!client_drives(d(n)), "{n} はサーバーが動かす");
         }
         for n in ["boat", "horse"] {
@@ -1799,5 +1911,33 @@ pub fn resolve_links(m: &mut Mobs) {
         if let Some(v) = m.list.get_mut(&vid) {
             v.link_wait = keep;
         }
+    }
+}
+
+#[cfg(test)]
+mod equip_tests {
+    use super::*;
+
+    /// BDS 1.26.70.3 がロバ・馬で送った UpdateEquip の中身（NBT）とバイトまで同じ（12/23 に撮った）
+    #[test]
+    fn update_equip_like_bds() {
+        let hex = |s: &str| (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let donkey = hex("0a000905736c6f74730a02090d61636365707465644974656d730a020a08736c6f744974656d0203417578ff7f08044e616d65106d696e6563726166743a736164646c6500000a046974656d0203417578ff7f08044e616d65106d696e6563726166743a736164646c6500030a736c6f744e756d626572000000");
+        let horse = hex("0a000905736c6f74730a04090d61636365707465644974656d730a020a08736c6f744974656d0203417578ff7f08044e616d65106d696e6563726166743a736164646c6500000a046974656d0203417578ff7f08044e616d65106d696e6563726166743a736164646c6500030a736c6f744e756d6265720000090d61636365707465644974656d730a0c0a08736c6f744974656d0203417578ff7f08044e616d651b6d696e6563726166743a686f72736561726d6f726c65617468657200000a08736c6f744974656d0203417578ff7f08044e616d65186d696e6563726166743a686f72736561726d6f7269726f6e00000a08736c6f744974656d0203417578ff7f08044e616d65186d696e6563726166743a686f72736561726d6f72676f6c6400000a08736c6f744974656d0203417578ff7f08044e616d651b6d696e6563726166743a686f72736561726d6f726469616d6f6e6400000a08736c6f744974656d0203417578ff7f08044e616d651c6d696e6563726166743a636f707065725f686f7273655f61726d6f7200000a08736c6f744974656d0203417578ff7f08044e616d651f6d696e6563726166743a6e65746865726974655f686f7273655f61726d6f7200000a046974656d0203417578ff7f08044e616d65186d696e6563726166743a686f72736561726d6f7269726f6e00030a736c6f744e756d626572020000");
+        assert!(update_equip(3, 7, "minecraft:donkey").ends_with(&donkey));
+        assert!(update_equip(3, 7, "minecraft:camel").ends_with(&donkey));
+        assert!(update_equip(3, 7, "minecraft:horse").ends_with(&horse));
+        // 頭: 窓・種類 12・大きさ 0・番号（varint）
+        let p = update_equip(3, 7, "minecraft:donkey");
+        assert_eq!(p[p.len() - donkey.len() - 4..p.len() - donkey.len()], [3, 12, 0, 14]);
+    }
+
+    #[test]
+    fn mount_slots_like_bds() {
+        let ok = |id: &str, slot, n: &str| mount_accepts(&format!("minecraft:{id}"), slot, &format!("minecraft:{n}"));
+        assert!(ok("horse", 0, "saddle") && ok("horse", 1, "iron_horse_armor") && ok("nautilus", 1, "iron_nautilus_armor"));
+        assert!(!ok("horse", 0, "stone") && !ok("horse", 1, "stone") && !ok("horse", 1, "saddle") && !ok("horse", 1, "iron_nautilus_armor"));
+        assert!(ok("donkey", 1, "stone") && !ok("donkey", 0, "stone"));
+        assert!(ok("llama", 0, "red_carpet") && !ok("llama", 0, "saddle") && !ok("llama", 0, "moss_carpet") && ok("llama", 1, "stone"));
     }
 }

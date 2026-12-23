@@ -327,6 +327,44 @@ fn double_slab(c: &Ctx, n: &str) -> Option<String> {
     c.shared.blocks.default_of(&format!("minecraft:{cand}")).map(|_| cand)
 }
 
+/// 足場を置く先（決まりは plan の足場の所）。scaf = そのマスが足場か
+fn scaffold_spot(pos: [i32; 3], face: u8, scaf: impl Fn([i32; 3]) -> bool) -> [i32; 3] {
+    let on = scaf(pos);
+    let mut s = if on && face == 0 { pos } else { side(pos, face) };
+    if !on || face < 2 {
+        for _ in 0..64 {
+            if !scaf(s) {
+                break;
+            }
+            s[1] += 1;
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod scaffold_tests {
+    use super::scaffold_spot;
+    /// 高さ 3 の柱（0,0,0〜2）と、となりの高さ 2 の柱（1,0,0〜1）。BDS 1.26.70.3 の結果（par/bp/KaroGhS）
+    #[test]
+    fn stacks_on_the_column() {
+        let f = |p: [i32; 3], face| scaffold_spot(p, face, |q| q == [0, 0, 0] || q == [0, 1, 0] || q == [0, 2, 0] || q == [1, 0, 0] || q == [1, 1, 0]);
+        for (p, face, to, why) in [
+            ([0, 0, 0], 1, [0, 3, 0], "いちばん下の上の面"),
+            ([0, 2, 0], 1, [0, 3, 0], "てっぺんの上の面"),
+            ([0, 0, 0], 0, [0, 3, 0], "いちばん下の下の面"),
+            ([0, 1, 0], 0, [0, 3, 0], "中の下の面"),
+            ([0, -1, 0], 1, [0, 3, 0], "柱の下の床"),
+            ([0, 1, 1], 2, [0, 3, 0], "柱の奥の壁"),
+            ([0, 2, 0], 4, [-1, 2, 0], "横の面は隣"),
+            ([0, 1, 0], 5, [1, 1, 0], "横の面で隣も足場: 積まない（ふさがっていて置けない）"),
+            ([5, -1, 0], 1, [5, 0, 0], "足場の無い床"),
+        ] {
+            assert_eq!(f(p, face), to, "{why}");
+        }
+    }
+}
+
 /// 置く計画を作る。置けなければ None。
 pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Compound>) -> Option<Plan> {
     let blocks = &c.shared.blocks;
@@ -429,13 +467,14 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
         (u.pos, 1u8)
     } else {
         let mut s = side(u.pos, u.face);
-        // 足場の上の面に足場を使うと、その柱のてっぺんに積む（BDS 1.26.70.3。横の面はふつうに隣へ置き、ふさがっていれば何もしない）
-        if n == "scaffolding" && u.face == 1 && c.name(clicked) == "scaffolding" {
-            let mut k = 0;
-            while k < 64 && c.name(c.get(s)) == "scaffolding" {
-                s[1] += 1;
-                k += 1;
-            }
+        // 足場: 足場の上の面・下の面に使うか、ほかのブロック（床・壁）に使って置く先がもう足場なら、その柱のてっぺんに積む。
+        // 足場の当たりは全体の箱ではないので、柱の中や横からねらうと奥の床や壁に当たる。足場の横の面はふつうに隣へ置き、そこも足場なら何もしない。
+        // BDS 1.26.70.3 で 38 場面を測った（12/23 par/bp/KaroGhS）。https://minecraft.wiki/w/Scaffolding の Bedrock Edition の節
+        // 「When trying to place a scaffolding inside of another scaffolding, the scaffolding is added on top of the highest scaffolding」
+        // 「on the bottom face of a scaffolding adds the new scaffolding on top of the highest scaffolding」と同じ。
+        // 前は上の面だけだったので、続けて使っても積み上がらなかった
+        if n == "scaffolding" {
+            s = scaffold_spot(u.pos, u.face, |p| c.name(c.get(p)) == "scaffolding");
         }
         if !c.replaceable(s) && !(multi && bits_at(s) != 0) {
             return None;
@@ -818,6 +857,8 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
     }
     // 足場: 置いたときから安定度と底の板が入る（BDS 1.26.70.3。stability_check はあとで 1 になる。ticking/scaffold.rs と同じ決まり）
     if n == "scaffolding" {
+        // 人の体と重なっても置ける（BDS 1.26.70.3: 柱のてっぺんに立ったまま、足もとへ続けて積める）
+        out.ignore_bbox = true;
         let below = c.get(side(pos, 0));
         let (st, bottom) = if c.name(below) == "scaffolding" {
             (c.i(below, "stability").unwrap_or(0), false)

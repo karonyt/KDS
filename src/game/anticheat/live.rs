@@ -12,12 +12,12 @@ use std::sync::Mutex;
 static SEQ: Mutex<[Option<u64>; 3]> = Mutex::new([None; 3]);
 
 pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ents: &Entities, out: &mut Outbox, tick: u64) {
-    // 乗れる・立てるエンティティ（ボート・トロッコ・シュルカー）
+    // 乗れる・立てるエンティティ（ボート・トロッコ・シュルカー・ハッピーガストの背中）
     {
         let mut l = vec![];
         for m in ents.mobs.list.values() {
             let d = m.def();
-            if d.id.contains("boat") || d.id.contains("minecart") || d.id == "minecraft:shulker" {
+            if d.id.contains("boat") || d.id.contains("minecart") || d.id == "minecraft:shulker" || d.id == "minecraft:happy_ghast" && !m.is_baby() {
                 // ボート・トロッコの位置は体の底より 0.375・0.35 高い（hull.rs の base_offset）。箱は底から測る。
                 // 12/21 まで位置をそのまま底にしていて、上面を 0.375 高く見て、ボートの上に立った人を「飛ぶ」で戻していた
                 let off = crate::game::mobs::hull::base_offset(d);

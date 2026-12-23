@@ -324,11 +324,11 @@ pub(crate) fn arms(t: &mut Terrain, sh: &Shared, p: [i32; 3], conn: Conn) -> Vec
     v
 }
 
-/// 体の箱のまわりのブロックの箱を集める（世界の座標）。
-fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], out: &mut Vec<[f32; 6]>) {
+/// 体の箱のまわりのブロックの箱を集める（世界の座標）。up = 段差を登って試すとき、体が上がる高さ（その分だけ上のマスも見る）
+fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], up: f32, out: &mut Vec<[f32; 6]>) {
     out.clear();
     let lo = [b[0].min(b[0] + d[0]) - 0.01, b[1].min(b[1] + d[1]) - STEP.with(|c| c.get()).max(0.6), b[2].min(b[2] + d[2]) - 0.01];
-    let hi = [b[3].max(b[3] + d[0]) + 0.01, b[4].max(b[4] + d[1]) + 0.01, b[5].max(b[5] + d[2]) + 0.01];
+    let hi = [b[3].max(b[3] + d[0]) + 0.01, b[4].max(b[4] + d[1]).max(b[4] + up) + 0.01, b[5].max(b[5] + d[2]) + 0.01];
     for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
         for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
             for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
@@ -432,7 +432,10 @@ pub struct Moved {
 /// 動かす（y → x → z の順に縮める。地面にいて横にぶつかったら段差 0.6 まで登って試す）。
 pub fn move_box(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, d: [f32; 3], buf: &mut Vec<[f32; 6]>, was_on_ground: bool) -> Moved {
     let b0 = aabb(pos, w, h);
-    collect(t, sh, b0, d, buf);
+    // 段差で上がったあとの頭のマスも集める。前は今の体の上の端までしか見ず、段（下ハーフ）の真上が石でも、頭を石に入れたまま登った
+    // （高さ 0.98 の子供のゾンビピグリンが 0.5 のすき間へ入って窒息した。12/23 #1610）
+    let step = if was_on_ground && (d[0] != 0.0 || d[2] != 0.0) { STEP.with(|c| c.get()) } else { 0.0 };
+    collect(t, sh, b0, d, step, buf);
     let try_move = |start: [f32; 6], d: [f32; 3], buf: &[[f32; 6]]| -> ([f32; 6], [f32; 3]) {
         let mut b = start;
         let dy = clip(1, &b, buf, d[1]);
@@ -798,6 +801,51 @@ mod scaffold_mob_tests {
         // 4) 上から落ちてきたら板の上（202.0）で止まる（BDS 1.26.70.3: 上から落とした石は 1.0 で止まる）
         let m = move_box(&mut t, &sh, [2.5, 202.3, 0.5], w, h, [0.0, -0.5, 0.0], &mut buf, false);
         assert!((m.pos[1] - 202.0).abs() < 1e-3 && m.on_ground, "上に立てない: {:?}", m.pos);
+    }
+}
+
+/// 段差を登る先の頭の上（#1610）
+#[cfg(test)]
+mod step_headroom_tests {
+    use super::*;
+    use crate::game::blocks::state;
+
+    #[test]
+    fn no_step_under_a_low_ceiling() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let stone = state::of(&sh.blocks, "minecraft:stone", &[]).unwrap();
+        let slab = state::of(&sh.blocks, "minecraft:smooth_stone_slab", &[("minecraft:vertical_half", state::V::S("bottom"))]).unwrap();
+        // (幅, 高さ, 段の上の空き) : 子供 0.98・大人 1.9。x=0 の段（下ハーフ）へ x+ から歩く。遠い座標（f32 が 1/64）でも
+        for (w, h) in [(0.49f32, 0.98f32), (0.6, 1.9)] {
+            for (ox, lid) in [(0, true), (0, false), (135808, true), (135808, false)] {
+                let mut t = Terrain::default();
+                for x in -2..=4 {
+                    for z in -2..=2 {
+                        for y in 199..=206 {
+                            t.memo.insert([ox + x, y, z], if y == 199 { stone } else { sh.air });
+                        }
+                    }
+                }
+                let top = 200 + h.ceil() as i32;
+                for z in -2..=2 {
+                    t.memo.insert([ox, 200, z], slab);
+                    if lid {
+                        t.memo.insert([ox, top, z], stone);
+                    }
+                }
+                let mut buf = vec![];
+                let mut pos = [ox as f32 + 2.0, 200.0, 0.5];
+                for _ in 0..40 {
+                    pos = move_box(&mut t, &sh, pos, w, h, [-0.1, -0.08, 0.0], &mut buf, true).pos;
+                }
+                if lid {
+                    assert!(pos[0] - w / 2.0 > ox as f32 + 0.96 && (pos[1] - 200.0).abs() < 1e-3, "石の下へ入った: {w} {ox} {pos:?}");
+                } else {
+                    assert!(pos[0] < ox as f32, "段を越えられない: {w} {ox} {pos:?}");
+                }
+            }
+        }
     }
 }
 

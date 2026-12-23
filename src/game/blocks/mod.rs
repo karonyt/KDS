@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, HashMap};
 pub enum BlockEv {
     /// ブロックに右クリック（触る・置く）。held はサーバーの持ち物（クリエイティブはクライアントの物）、slot は減らす場所
     /// first: 押した 1 回目（押し続けの繰り返しは false）
-    UseOn { pos: [i32; 3], face: u8, click: [f32; 3], held: Option<Stack>, slot: Option<u8>, first: bool, at: Option<[f32; 3]> },
+    UseOn { pos: [i32; 3], face: u8, click: [f32; 3], held: Option<Stack>, slot: Option<u8>, first: bool, quiet: bool, at: Option<[f32; 3]> },
     /// 開いている入れ物の中身を動かした
     ContainerChanged,
     /// 入れ物を閉じた
@@ -344,6 +344,9 @@ pub(crate) fn put(c: &Ctx, sessions: &HashMap<ConnId, Session>, out: &mut Outbox
 
 /// 元に戻す（クライアントの予測を取り消す）
 fn revert(c: &Ctx, out: &mut Outbox, id: ConnId, ps: &[[i32; 3]]) {
+    if QUIET.with(|q| q.get()) {
+        return;
+    }
     for &p in ps {
         out.push(id, pk::update_block(p, c.get(p)));
     }
@@ -376,6 +379,9 @@ mod revert_use_tests {
 }
 
 fn resend_slot(sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, id: ConnId, slot: Option<u8>) {
+    if QUIET.with(|q| q.get()) {
+        return;
+    }
     if let (Some(slot), Some(me)) = (slot, sessions.get(&id)) {
         out.push(id, inv::inventory_slot(0, slot as u32, &me.inv.main[slot as usize], &shared.tables));
     }
@@ -412,6 +418,14 @@ thread_local! {
     /// itemStartUseOn も出さない（12/8 use-probe で撮った）。players.rs が take_unused で読む
     static UNUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+thread_local! {
+    /// いまの UseOn は返事をしない（客も「何も起きない」と予測した。UseItem::quiet）。
+    /// BDS 1.26.70.3（12/23 KaroGhV）: 体と重なる・使い道の無い物・スクリプトが止めた、のどれでも、客の予測が失敗なら何も送らない
+    /// （押し始めでも押しっぱなしでも同じ）。成功と予測した使用と、届かない所への使用には 6 マスを送り直す。
+    /// 前は毎回「空気」を送り返していた。足元へ縦に積むと、跳び上がる間の失敗への返事が往復の遅れのぶん後に届き、
+    /// そのあと客が先に置いたブロックを客の画面から消していた（遅れ 0.05 秒以上で起きる。#1630）
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 fn mark_unused() {
     UNUSED.with(|c| c.set(true));
 }
@@ -431,7 +445,12 @@ pub fn handle(
     let Some(c) = Ctx::new(shared) else { return };
     let mut bw = shared.bw().lock().unwrap();
     match ev {
-        BlockEv::UseOn { pos, face, click, held, slot, at, .. } => { let mut g = Some(bw); use_on(&c, &mut g, sessions, id, pos, face, click, held, slot, at, out, ents, rng) }
+        BlockEv::UseOn { pos, face, click, held, slot, quiet, at, .. } => {
+            let mut g = Some(bw);
+            QUIET.with(|q| q.set(quiet));
+            use_on(&c, &mut g, sessions, id, pos, face, click, held, slot, at, out, ents, rng);
+            QUIET.with(|q| q.set(false));
+        }
         BlockEv::ContainerChanged => container_changed(&c, &mut bw, sessions, id, out),
         BlockEv::AnvilUsed => anvil_used(&c, sessions, id, out, rng),
         BlockEv::ContainerClosed => close_container(&c, &mut bw, sessions, id, out, false),
@@ -468,6 +487,7 @@ fn use_on<'s>(
     if c.is_air(clicked) || !may_interact(me, pos) {
         eprintln!("使えない: {} {:?} air={} 距離2乗={:.1} 許可={:?} ゲームモード={} 位置={:?}", me.identity.display_name, pos, c.is_air(clicked), (0..3).map(|i| (pos[i] as f32 + 0.5 - me.position[i]).powi(2)).sum::<f32>(), me.permission, me.game_mode, me.position);
         mark_unused();
+        QUIET.with(|q| q.set(false)); // 届かない所は、客の予測が失敗でも送り直す（BDS と同じ）
         revert(c, out, id, &revert_use_cells(pos, face));
         resend_slot(sessions, shared, out, id, slot);
         return;
@@ -673,7 +693,7 @@ fn use_on<'s>(
     let mob_in_way = plan.as_ref().is_some_and(|pl| !pl.ignore_bbox && pl.sets.iter().any(|(p, rid)| crate::game::mobs::blocks_placing(&ents.mobs, *p, *rid, shared)));
     let ok = plan.as_ref().is_some_and(|pl| {
         !me.ability_denied(crate::proto::packets::ability::BUILD)
-            && pl.sets.iter().all(|(p, rid)| edit(*p) && (pl.ignore_bbox || !crate::game::players::player_inside_at(sessions, *p, *rid, shared, Some((id, at)))))
+            && pl.sets.iter().all(|(p, rid)| (edit(*p) || c.name(*rid) == "scaffolding" && crate::game::players::may_stack(me, shared, pos, *p)) && (pl.ignore_bbox || !crate::game::players::player_inside_at(sessions, *p, *rid, shared, Some((id, at)))))
             && !mob_in_way
     });
     let has_plan = plan.is_some();

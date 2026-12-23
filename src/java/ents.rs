@@ -471,7 +471,7 @@ fn equip_of(data: &JavaData, shared: &Shared, inv: &crate::game::inventory::Play
 
 /// モブの体の装備（馬の鎧は持ち物の 1 番・ラマのじゅうたん）
 fn mob_body(m: &Mob) -> Option<&Stack> {
-    m.decor.as_ref().or_else(|| m.inv.as_ref().and_then(|v| v.get(1)).and_then(|x| x.as_ref()).filter(|_| m.def().id.ends_with("horse")))
+    m.decor.as_ref().or_else(|| m.inv.as_ref().and_then(|v| v.get(1)).and_then(|x| x.as_ref()).filter(|_| m.def().id.ends_with("horse") || m.def().id.ends_with("nautilus")))
 }
 
 fn mob_equip_raw(m: &Mob) -> u64 {
