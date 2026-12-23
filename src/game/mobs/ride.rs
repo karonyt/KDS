@@ -1007,8 +1007,13 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     if horse {
         items[0] = if m.saddled { one(shared, "minecraft:saddle") } else { None };
     }
-    m.inv = Some(items.clone());
+    // 画面に出ない分（枠の数より多く入っているとき）は残す
+    let mut all = m.inv.take().unwrap_or_default();
+    let mut keep = items.clone();
+    keep.extend(all.drain(n.min(all.len())..));
+    m.inv = Some(keep);
     m.persistent = true;
+    let seen = shown(m, shared, n);
     // 窓の種類: 馬の仲間 12・ホッパー付きトロッコ 8（ホッパー）・チェスト付きトロッコ/チェスト付きボート 0（ふつうの入れ物）。
     // BDS 1.26.70.3 で開いて測った（12/18 #1574。tools の boatprobe）。前は protocol の MINECART_CHEST 10・MINECART_HOPPER 11・
     // CHEST_BOAT 34 を送っていて、本物のクライアントは画面を開かなかった（偽クライアントは種類を見ないので開けた）
@@ -1027,6 +1032,7 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     s.inv.horse = horse;
     s.inv.opened_id = m.def().id.clone();
     s.entity_inv = Some((target, window));
+    s.entity_seen = seen;
     crate::script::events::entity_container(s, m, true);
     crate::script::kevents_cont::entity_open_after(s, m);
     out.push(id, pk::container_open(window, ty, pos, target as i64));
@@ -1037,31 +1043,78 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     true
 }
 
-/// モブの持ち物を、開いている人の画面へ合わせる（ホッパーが出し入れした・ほかの人が動かした）。except の人には送らない。
-/// 馬の仲間は 0 番が鞍で中身の並びが違うので扱わない（吸われる持ち物ではない）
-pub fn sync_viewers(m: &Mob, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, except: Option<ConnId>, out: &mut Outbox) {
-    if horse_like(m) {
-        return;
+/// 開いた画面に出す中身（n 枠）。馬の仲間の 0 番は鞍の印（Mob.saddled）から作る
+fn shown(m: &Mob, shared: &Shared, n: usize) -> Vec<Option<Stack>> {
+    let mut v = m.inv.clone().unwrap_or_default();
+    v.resize(n, None);
+    if horse_like(m) && n > 0 {
+        v[0] = if m.saddled { one(shared, "minecraft:saddle") } else { None };
     }
-    let Some(inv) = m.inv.as_ref() else { return };
+    v
+}
+
+/// モブの持ち物を、開いている人の画面へ合わせる（ホッパーが出し入れした・スクリプトが変えた・ほかの人が動かした）。except の人には
+/// 送らない（その人が動かした本人）。前に合わせたとき（entity_seen）から変わった枠だけ写す
+pub fn sync_viewers(m: &Mob, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, except: Option<ConnId>, out: &mut Outbox) {
     for (&id, s) in sessions.iter_mut() {
-        let Some((rid, w)) = s.entity_inv else { continue };
-        if rid != m.rid || Some(id) == except {
+        let Some((_, w)) = s.entity_inv.filter(|e| e.0 == m.rid) else { continue };
+        let Some(n) = s.inv.opened.as_ref().map(|o| o.len()) else { continue };
+        let want = shown(m, shared, n);
+        if want == s.entity_seen {
             continue;
         }
-        for i in 0..s.inv.opened.as_ref().map_or(0, |o| o.len()) {
-            let want = inv.get(i).and_then(|x| x.as_ref()).filter(|x| !x.is_empty());
-            let same = match (want, s.inv.opened.as_ref().and_then(|o| o[i].as_ref())) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.same_to_client(b),
-                _ => false,
-            };
-            if !same {
-                s.inv.set(crate::game::inventory::Inv::Opened, i, want.cloned());
-                let now = s.inv.opened.as_ref().and_then(|o| o[i].clone());
-                out.push(id, crate::game::inventory::inventory_slot(w as u32, i as u32, &now, &shared.tables));
+        if Some(id) != except {
+            for i in 0..n {
+                if s.entity_seen.get(i) == Some(&want[i]) {
+                    continue;
+                }
+                let now = want[i].as_ref().filter(|x| !x.is_empty());
+                let same = match (now, s.inv.opened.as_ref().and_then(|o| o[i].as_ref())) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.same_to_client(b),
+                    _ => false,
+                };
+                if !same {
+                    s.inv.set(crate::game::inventory::Inv::Opened, i, now.cloned());
+                    let now = s.inv.opened.as_ref().and_then(|o| o[i].clone());
+                    out.push(id, crate::game::inventory::inventory_slot(w as u32, i as u32, &now, &shared.tables));
+                }
             }
         }
+        s.entity_seen = want;
+    }
+}
+
+/// 開いているモブの持ち物の画面を、全員ぶん合わせる。相手がもういない（死んだ・消えた・チャンクごと外れた）ときは画面を空にして、
+/// 閉じるまで出し入れを断る（opened を None にする。窓は閉じない。BDS 1.26.70.3 も窓は閉じず、中身だけ空にして要求を断る。12/23）。
+/// main.rs が 1 周の終わりに毎回呼ぶ
+pub fn sync_open(m: &super::Mobs, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox) {
+    let open: std::collections::BTreeSet<u64> = sessions.values().filter(|s| s.inv.opened.is_some()).filter_map(|s| s.entity_inv.map(|e| e.0)).collect();
+    for rid in open {
+        if let Some(x) = m.list.get(&rid).filter(|x| x.dead.is_none()) {
+            sync_viewers(x, sessions, shared, None, out);
+            continue;
+        }
+        for (&id, s) in sessions.iter_mut() {
+            let Some((_, w)) = s.entity_inv.filter(|e| e.0 == rid) else { continue };
+            for (i, x) in s.inv.opened.take().unwrap_or_default().iter().enumerate() {
+                if x.is_some() {
+                    out.push(id, crate::game::inventory::inventory_slot(w as u32, i as u32, &None, &shared.tables));
+                }
+            }
+            s.entity_seen.clear();
+        }
+    }
+}
+
+/// 1 人のパケットを処理したすぐあと: 動かした中身をモブへ戻し、ほかに開いている人の画面へ写す
+pub fn commit_open(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, out: &mut Outbox) {
+    use crate::game::session::Event;
+    let Some(s) = sessions.get_mut(&id).filter(|s| s.entity_inv.is_some()) else { return };
+    let n = s.events.len();
+    s.events.retain(|e| !matches!(e, Event::EntityInv(false)));
+    if s.events.len() != n {
+        inventory_changed(ents, sessions, shared, id, false, out);
     }
 }
 
@@ -1072,6 +1125,7 @@ pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Ses
     let items = s.inv.opened.clone();
     if closed {
         s.entity_inv = None;
+        s.entity_seen.clear();
         s.inv.opened = None;
         s.inv.horse = false;
         s.inv.opened_id.clear();
@@ -1081,6 +1135,10 @@ pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Ses
         if let Some(s) = sessions.get(&id) {
             crate::script::events::entity_container(s, m, false);
         }
+    }
+    // 死んだ相手には戻さない（中身はもう落ちている）
+    if m.dead.is_some() {
+        return;
     }
     let Some(mut items) = items else { return };
     let body_before = body_item(m);
@@ -1094,9 +1152,12 @@ pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Ses
             }
         }
     }
+    // 開いたあとに枠が増えた分（チェストを付けた）は残す
+    let mut all = m.inv.take().unwrap_or_default();
+    items.extend(all.drain(items.len().min(all.len())..));
     m.inv = Some(items);
     m.persistent = true;
-    // 同じ持ち物を開いているほかの人の画面も合わせる（合わせないと、同じ物を 2 人が取れる）
+    // 同じ持ち物を開いているほかの人の画面も合わせる
     sync_viewers(m, sessions, shared, Some(id), out);
     // 馬の鎧の場所（1 番）が変わった → 見ている人へ
     let body = body_item(m);
@@ -1231,6 +1292,93 @@ mod tests {
         }
         for n in ["boat", "horse"] {
             assert!(client_drives(d(n)), "{n} はクライアントの位置を受ける");
+        }
+    }
+
+    use crate::game::inventory::{self as gi, Action, Inv, Request, Slot};
+
+    fn all_of(s: &Session) -> u32 {
+        [&s.inv.main, &s.inv.ui].into_iter().flatten().flatten().map(|x| x.count as u32).sum()
+    }
+    fn in_mob(e: &Entities, rid: u64) -> u32 {
+        e.mobs.list.get(&rid).and_then(|m| m.inv.as_ref()).map_or(0, |v| v.iter().flatten().map(|x| x.count as u32).sum())
+    }
+    /// 開いた枠 a の n 個を手元の枠 b へ（put なら逆）
+    fn mv(ss: &mut HashMap<ConnId, Session>, sh: &Shared, id: ConnId, req: i32, n: u8, a: u8, b: u8, put: bool) {
+        let s = ss.get_mut(&id).unwrap();
+        let at = |s: &Session, i: Inv, c: u8, k: u8| Slot { container: c, dyn_id: None, slot: k, stack_id: s.inv.slots(i).get(k as usize).and_then(|x| x.as_ref()).map_or(0, |x| x.stack_id) };
+        let (o, m) = (at(s, Inv::Opened, gi::cid::LEVEL_ENTITY, a), at(s, Inv::Main, gi::cid::INVENTORY, b));
+        let (src, dst) = if put { (m, o) } else { (o, m) };
+        s.run_requests(&[Request { id: req, actions: vec![Action::Place { count: n, src, dst }], filters: vec![] }], sh);
+    }
+
+    /// 開いている相手が無くなったら画面の中身を空にし、出し入れを断る。何人で開いても合計は変わらない
+    #[test]
+    fn open_screen_follows_the_mob() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        for name in ["chest_minecart", "hopper_minecart", "chest_boat", "donkey", "llama"] {
+            for how in ["死", "消"] {
+                let (mut ents, mut out) = (Entities::default(), Outbox::new());
+                let mut ss: HashMap<ConnId, Session> = HashMap::new();
+                let (p, q): (ConnId, ConnId) = (1, 2);
+                for id in [p, q] {
+                    let mut s = Session::new(id as u64 + 100, [0.0; 3]);
+                    s.state = crate::game::session::State::InGame;
+                    ss.insert(id, s);
+                }
+                let rid = ents.mobs.spawn(&sh, super::super::tables().find(&format!("minecraft:{name}")).unwrap(), [0.5, 64.0, 0.5], 0.0, true);
+                let m = ents.mobs.list.get_mut(&rid).unwrap();
+                m.baby_ticks = 0;
+                m.tamed = true;
+                m.chested = can_chest(m);
+                let mut st = one(&sh, "minecraft:stone").unwrap();
+                st.count = 7;
+                m.inv = Some(vec![None, Some(st)]);
+                for id in [p, q] {
+                    assert!(open_inventory(&mut ents, &mut ss, &sh, id, rid, &mut out), "{name} が開かない");
+                }
+                let total = |e: &Entities, ss: &HashMap<ConnId, Session>| in_mob(e, rid) + ss.values().map(all_of).sum::<u32>();
+                // 2 人が続けて同じ枠を動かす
+                for id in [p, q] {
+                    mv(&mut ss, &sh, id, -1, 7, 1, 9, false);
+                    commit_open(&mut ents, &mut ss, &sh, id, &mut out);
+                }
+                assert_eq!((all_of(&ss[&p]), all_of(&ss[&q]), in_mob(&ents, rid)), (7, 0, 0), "{name}");
+                // 5 個もどす → もう 1 人が 2 個取る
+                mv(&mut ss, &sh, p, -3, 5, 1, 9, true);
+                commit_open(&mut ents, &mut ss, &sh, p, &mut out);
+                assert_eq!((all_of(&ss[&p]), in_mob(&ents, rid)), (2, 5), "{name}");
+                mv(&mut ss, &sh, q, -3, 2, 1, 9, false);
+                commit_open(&mut ents, &mut ss, &sh, q, &mut out);
+                assert_eq!((all_of(&ss[&q]), in_mob(&ents, rid), total(&ents, &ss)), (2, 3, 7), "{name}");
+                // スクリプトなどが中身を変えた → 画面も変わる
+                ents.mobs.list.get_mut(&rid).unwrap().inv.as_mut().unwrap()[1].as_mut().unwrap().count = 4;
+                sync_open(&ents.mobs, &mut ss, &sh, &mut out);
+                assert_eq!(ss[&p].inv.get(Inv::Opened, 1).map(|x| x.count), Some(4), "{name}");
+                // カーソルの品は残る
+                let mut c = one(&sh, "minecraft:stone").unwrap();
+                c.count = 1;
+                ss.get_mut(&p).unwrap().inv.set(Inv::Ui, 0, Some(c));
+                if how == "死" {
+                    let m = ents.mobs.list.get_mut(&rid).unwrap();
+                    m.inv = None;
+                    m.dead = Some(Default::default());
+                } else {
+                    ents.mobs.remove(&sh, rid, &mut out);
+                }
+                sync_open(&ents.mobs, &mut ss, &sh, &mut out);
+                for id in [p, q] {
+                    let had = all_of(&ss[&id]);
+                    mv(&mut ss, &sh, id, -5, 4, 1, 10, false);
+                    mv(&mut ss, &sh, id, -7, 1, 1, 9, true);
+                    commit_open(&mut ents, &mut ss, &sh, id, &mut out);
+                    inventory_changed(&mut ents, &mut ss, &sh, id, true, &mut out);
+                    assert_eq!((all_of(&ss[&id]), in_mob(&ents, rid)), (had, 0), "{name} {how}");
+                    assert!(ss[&id].entity_inv.is_none() && ss[&id].inv.opened.is_none());
+                }
+                assert_eq!(ss[&p].inv.get(Inv::Ui, 0).map(|x| x.count), Some(1), "カーソルの品");
+            }
         }
     }
 

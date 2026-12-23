@@ -313,6 +313,7 @@ impl JavaServer {
                             }
                         }
                     }
+                    crate::game::mobs::ride::commit_open(ents, sessions, shared, conn, out);
                 }
                 ToMain::Closed(id, why) => {
                     let conn = CONN_BASE + id;

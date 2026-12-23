@@ -533,6 +533,8 @@ pub struct Session {
     pub trading: Option<super::mobs::trade::OpenTrade>,
     /// 開いているモブ・乗り物の持ち物（runtime id・窓。mobs/ride.rs）
     pub entity_inv: Option<(u64, u8)>,
+    /// 開いているモブの持ち物の、前に画面へ合わせたときの中身（ride.rs sync_viewers。変わった枠だけ画面へ写す）
+    pub entity_seen: Vec<Option<super::items::Stack>>,
     /// チート対策の状態（src/game/anticheat）
     pub ac: super::anticheat::AcState,
 }
@@ -662,6 +664,7 @@ impl Session {
             vehicle_predicted: false,
             trading: None,
             entity_inv: None,
+            entity_seen: vec![],
             ac: Default::default(),
         }
     }

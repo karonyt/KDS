@@ -805,6 +805,11 @@ fn main() -> std::io::Result<()> {
                         net.send(id, &data);
                         continue;
                     }
+                    // 同じ回の中で相手が変わっていることがある（抜けた人のスクリプトなど）
+                    let moving_mob_items = sessions.get(&id).is_some_and(|s| s.entity_inv.is_some());
+                    if moving_mob_items {
+                        karo_server::game::mobs::ride::sync_open(&ents.mobs, &mut sessions, &shared, &mut outbox);
+                    }
                     let Some(s) = sessions.get_mut(&id) else { continue };
                     let before = s.state;
                     // この人の次元で読む（src/game/dim.rs）
@@ -823,6 +828,10 @@ fn main() -> std::io::Result<()> {
                             s.state = State::Closed;
                         }
                     }
+                    if moving_mob_items {
+                        karo_server::game::mobs::ride::commit_open(&mut ents, &mut sessions, &shared, id, &mut outbox);
+                    }
+                    let Some(s) = sessions.get_mut(&id) else { continue };
                     if s.state == State::Closed && !closing.iter().any(|(c, _)| *c == id) {
                         // 閉じたあとに届いたまとめでは書かない（荒らしでログを埋めない）
                         eprintln!("閉じる conn={id}: {}", s.close_reason.clone().unwrap_or_default());
@@ -1007,6 +1016,8 @@ fn main() -> std::io::Result<()> {
                 set_status(&mut net, sessions.values().filter(|s| s.state == State::InGame).count());
             }
         }
+        // 開いているモブ・乗り物の持ち物の画面を、この回の変化に合わせる（次のパケットを読む前に）
+        karo_server::game::mobs::ride::sync_open(&ents.mobs, &mut sessions, &shared, &mut outbox);
         // 1 分ごとにプレイヤーのデータを保存（/save hold 中は書かない）
         if tick / 1200 != ticked / 1200 && !shared.ws.save_hold.load(std::sync::atomic::Ordering::SeqCst) {
             for s in sessions.values() {
