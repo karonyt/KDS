@@ -89,13 +89,17 @@ pub fn base_offset(d: &defs::MobDef) -> f32 {
     }
 }
 
-/// 体の底がブロックにめり込んでいたら持ち上げる（床の高さで出した・前の版で保存した乗り物）。
+/// 体の底が床にちょうど off だけめり込んでいたら持ち上げる（床の高さで出した・前の版で保存した乗り物）。
+/// それより深く・浅く埋まった物は動かさない: ピストンや人が置いたブロックに入られたトロッコは、その中で止まったまま
+/// （BDS 1.26.70.3 12/23・OpEa.js・OpEb.js。前はブロックの上まで 1 マスずつ持ち上げ、ガラスで固めたトロッコが外へ出ていた #1610）
 pub(super) fn unbury(m: &mut Mob, t: &mut Terrain, sh: &Shared, off: f32) {
     let feet = m.pos[1] - off + 0.01;
     let b = [m.pos[0].floor() as i32, feet.floor() as i32, m.pos[2].floor() as i32];
     let l = [m.pos[0] - b[0] as f32, feet - b[1] as f32, m.pos[2] - b[2] as f32];
-    let top = t.boxes(sh, b).iter().filter(|bx| l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5]).map(|bx| bx[4]).fold(f32::MIN, f32::max);
-    if top > f32::MIN {
+    let top = t.walk_boxes(sh, b).iter().filter(|bx| l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5]).map(|bx| bx[4]).fold(f32::MIN, f32::max);
+    // 出たばかりの物は、床の高さより少し上（+0.1 など）で出したときも持ち上げる
+    let deep = b[1] as f32 + top - (feet - 0.01);
+    if top > f32::MIN && deep < off + 0.02 && (deep > off - 0.02 || m.age <= 3) {
         m.pos[1] = b[1] as f32 + top + off;
     }
 }

@@ -236,6 +236,43 @@ pub fn fuel(name: &str) -> Option<(i32, Option<&'static str>)> {
     Some((t, None))
 }
 
+/// 醸造台の材料の枠に入る物。BDS 1.26.70.3 の全アイテムをホッパーで上から入れて測り（12/23）、画面の要求でも同じだった:
+/// バニラの材料と、行動パックの醸造レシピの材料
+pub fn brew_reagent(name: &str, t: &Tables) -> bool {
+    BREW_REAGENTS.contains(&name.strip_prefix("minecraft:").unwrap_or(name))
+        || t.brewing.iter().any(|b| t.name(b.reagent.0) == name)
+        || t.brewing_containers.iter().any(|b| t.name(b.1) == name)
+}
+const BREW_REAGENTS: &[&str] = &[
+    "blaze_powder", "breeze_rod", "dragon_breath", "fermented_spider_eye", "ghast_tear", "glistering_melon_slice", "glowstone_dust", "golden_carrot",
+    "gunpowder", "ice_ball", "magma_cream", "nether_wart", "phantom_membrane", "pufferfish", "rabbit_foot", "redstone",
+    "slime", "spider_eye", "stone", "sugar", "turtle_helmet", "web",
+];
+
+/// 醸造台の瓶の枠に入る物（画面の要求。空の瓶は BDS 1.26.70.3 でも断る）
+pub fn brew_bottle(name: &str, t: &Tables) -> bool {
+    matches!(name.strip_prefix("minecraft:").unwrap_or(name), "potion" | "splash_potion" | "lingering_potion")
+        || t.brewing.iter().any(|b| t.name(b.input.0) == name)
+        || t.brewing_containers.iter().any(|b| t.name(b.0) == name)
+}
+
+/// 画面から、その入れ物（id = opened_id）の slot 番へ新しく入れてよい物か。BDS 1.26.70.3 の画面の要求で測った（12/23）。
+/// かまどの材料・できた物の枠は何でも入る（BDS も同じ）。燃料の枠は燃える物と空のバケツ。
+pub fn slot_accepts(id: &str, slot: usize, name: &str, t: &Tables) -> bool {
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    match id {
+        _ if is_smelter(id) => slot != 1 || n == "bucket" || fuel(name).is_some(),
+        "BrewingStand" => match slot {
+            0 => brew_reagent(name, t),
+            1..=3 => brew_bottle(name, t),
+            _ => n == "blaze_powder",
+        },
+        // シュルカーの中にシュルカーは入れない（色つきも全部。運営の了承 12/23）。すでに入っている物には触らない
+        "ShulkerBox" => !n.ends_with("shulker_box"),
+        _ => true,
+    }
+}
+
 /// 焼いてできた物 1 個の経験値（100 分の 1 の単位）。
 /// BDS 1.26.70.3 で、焼ける 163 種を 1 つずつ焼いてホッパーで抜き、かまどの StoredXPInt を読んだ（12/22）。
 /// できた物で決まる。彩釉テラコッタ・ひび割れたネザーレンガ・ひび割れた磨かれたブラックストーンレンガは 0

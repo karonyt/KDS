@@ -753,14 +753,26 @@ fn neighbour_updates(tk: &mut Tk, batch: &[Change]) {
         }
     }
     let mut list: Vec<([i32; 3], [i32; 3])> = targets.into_iter().collect();
-    list.sort_by_key(|(p, _)| (p[0] >> 4, p[2] >> 4, p[1]));
+    // 同じ高さでは、変わった物自身を後に見る（支えの無いドア・壁の看板・ツツジをサボテンの隣に置くと、落ちる前にサボテンが壊れる。
+    // BDS 1.26.70.3 12/23・bp/KaroSmA で 12 回とも。前はハッシュの順で決まっていなかった）
+    list.sort_by_key(|(p, c)| (p[0] >> 4, p[2] >> 4, p[1], p == c));
     // まとめて読んで、動くものだけ残す
     let ps: Vec<[i32; 3]> = list.iter().map(|x| x.0).collect();
     let mut ls = vec![(0u32, 0u32); ps.len()];
     let s = tk.sh;
     tk.w.layers_many(&ps, &mut ls, &s.blocks, s.air, s.fallback_block);
-    for (i, (q, changed)) in list.into_iter().enumerate() {
-        let (a, b) = ls[i];
+    // 同じ高さではサボテンを先に見る（隣の隣のドアが先に落ちると、連れて落ちたドアを見る前にサボテンが残った。
+    // BDS 1.26.70.3・bp/Tickfa「棘」: ドア・壁の看板・ツツジ・コーラスの花は、支えが無くてもサボテンを壊す）
+    let mut order: Vec<usize> = (0..list.len()).collect();
+    let cactus = |i: usize| tk.info(ls[i].0).k == K::Cactus;
+    if order.iter().any(|&i| cactus(i)) {
+        order.sort_by_key(|&i| {
+            let (p, c) = list[i];
+            (p[0] >> 4, p[2] >> 4, p[1], p == c || !cactus(i))
+        });
+    }
+    for i in order {
+        let ((q, changed), (a, b)) = (list[i], ls[i]);
         let ia = tk.info(a);
         let reacts = ia.k != K::None || !ia.full || b != tk.k.air;
         if !reacts || a == tk.k.air && b == tk.k.air {
@@ -1013,7 +1025,8 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], mut changed: [i32; 3]) {
         let checks = script.is_some_and(|later| {
             let name = crate::game::blocks::state::name(&tk.sh.blocks, a);
             let n = name.strip_prefix("minecraft:").unwrap_or(name);
-            let on_place = n.ends_with("_button") || n == "rail" || n.ends_with("_rail") || n.ends_with("torch") && crate::game::blocks::state::get_s(&tk.sh.blocks, a, "torch_facing_direction") != Some("unknown");
+            // 壁のサンゴも（BDS 1.26.70.3 12/23・bp/KaroSmB: 支えの無い壁の扇はその場で消えた。死んだ扇は残る）
+            let on_place = n.ends_with("_button") || n.ends_with("coral_wall_fan") && !n.starts_with("dead_") || n == "rail" || n.ends_with("_rail") || n.ends_with("torch") && crate::game::blocks::state::get_s(&tk.sh.blocks, a, "torch_facing_direction") != Some("unknown");
             n != "lever" && !matches!(ia.k, K::Fire | K::SoulFire) && (later.is_some() || on_place)
         });
         if checks {
@@ -1064,8 +1077,11 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], mut changed: [i32; 3]) {
         }
         K::Falling => fall::neighbour(tk, q, a),
         // 雪の層も下が無くなると落ちる（BDS 1.26.70.3 12/22・bp/Tickph: 宙に置いた雪は falling_block になって落ち、床に積もった）
+        // 載っていられる床（海草・落ち葉・ヒカリゴケなど、体の通る物も）なら落ちない（12/23・bp/KaroSmF）
         K::Snow => {
-            fall::neighbour(tk, q, a);
+            if !crate::game::blocks::place::Ctx::new(tk.sh).is_some_and(|c| crate::game::blocks::place::can_stay(&c, q, a)) {
+                fall::neighbour(tk, q, a);
+            }
             if tk.get(q) != a {
                 return;
             }
@@ -1077,9 +1093,12 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], mut changed: [i32; 3]) {
         K::Eyeblossom if q == changed => tk.schedule_once(q, a, 4),
         K::Powder(c) => fall::powder(tk, q, a, c),
         K::Farmland | K::Path => nature::farmland_neighbour(tk, q),
-        // 水が無くなったサンゴ: 草・扇はすぐ、ブロックは少しあとに死ぬ
+        // 水が無くなったサンゴ: 草は 4 tick・ブロックは 40 tick あとに死ぬ。扇は死なない
         K::Coral(true) => nature::coral_dry(tk, q, a),
-        K::Coral(false) => nature::coral_dies(tk, q, a),
+        K::Coral(false) if !crate::game::blocks::state::short(&tk.sh.blocks, a).ends_with("_fan") => {
+            nature::coral_plant(tk, q, a);
+            support = false;
+        }
         K::Fire | K::SoulFire => {
             nature::fire_neighbour(tk, q, changed, a);
             support = false;

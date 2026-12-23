@@ -6,6 +6,9 @@
 
 use super::*;
 
+/// BDS 1.26.70.3（12/23・bp/OpVc）ではスクリプト・@e からも見える（arrows.rs の proj）
+pub const EYE_ID: &str = "minecraft:eye_of_ender_signal";
+
 pub struct Eye {
     pub rid: u64,
     pub pos: [f32; 3],
@@ -13,7 +16,7 @@ pub struct Eye {
     target: [f32; 3],
     age: u32,
     breaks: bool,
-    viewers: HashSet<ConnId>,
+    pub(super) viewers: HashSet<ConnId>,
     pub dim: i32,
 }
 
@@ -85,6 +88,7 @@ pub fn throw(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, share
     if dbg() {
         eprintln!("エンダーアイ: {from:?} → 要塞 {t:?}（目指す {target:?}）割れる={}", e.breaks);
     }
+    crate::script::events::other_spawned(rid, EYE_ID, e.pos, e.dim);
     ents.mobs.eyes.push(e);
     // 物を減らす
     let s = sessions.get_mut(&id).unwrap();
@@ -128,6 +132,8 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
         }
     }
     for i in done.into_iter().rev() {
+        let rid = m.eyes[i].rid;
+        lend_removing(m, ents, rid, false);
         let e = m.eyes.swap_remove(i);
         let _d = crate::game::dim::enter(e.dim);
         send_to(out, &e.viewers, &pk::remove_actor(e.rid as i64));

@@ -108,6 +108,35 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>, rng: &mut Rng) {
     }
 }
 
+/// 相手のいない傷（火・マグマ・凍え・魔法など）で逃げる（Mob::hurt から）。
+/// 原因ごとに BDS 1.26.70.3 で測った（12/23 bp/Karo1223MhP。牛・村人・オオカミ・シロクマに applyDamage 1 を 3 回ずつ）:
+/// 下の表の原因では 3 回とも走り、触れた傷（ベリー・サボテン）・落ちた・溺れた・落ちてきた物・奈落などでは走らない。
+/// damage_sources のあるモブ（オオカミ・シロクマの大人と、攻撃的なパンダ）は、書かれた原因だけ（魔法・ウィザーでは走らない）。
+/// 前は人やモブに殴られた時だけ逃げ、マグマや火の上でも立ったまま死んだ
+pub fn env_panic(m: &mut Mob, cause: &str) {
+    let d = m.def();
+    if d.panic <= 0.0 || d.bpx.is_some() || !matches!(d.brain, Brain::Animal | Brain::Idle) || d.special == super::newmob::Special::Armadillo {
+        return;
+    }
+    let listed = matches!(cause, "campfire" | "soul_campfire" | "fire" | "fire_tick" | "freezing" | "lava" | "lightning" | "magma" | "temperature");
+    let only_listed = match d.id.as_str() {
+        "minecraft:wolf" | "minecraft:polar_bear" => !m.is_baby(),
+        "minecraft:panda" => m.variant == 6,
+        _ => false,
+    };
+    if !(listed || !only_listed && matches!(cause, "magic" | "wither" | "sonic_boom" | "entity_explosion")) {
+        return;
+    }
+    if m.ai.panic_until <= m.age {
+        m.ai.goal = None;
+        m.ai.path.clear();
+        m.ai.next_think = 0;
+    }
+    // 新しく走り始めるのは傷から 40 tick まで。始めた走りは終わりまで走る（12/23 bp/Karo1223MhT: 牛・村人・オオカミ・羊に 1 回だけ傷を与えて
+    // 180 回とも、走りは 4 tick 後から、2 回目の走りの始まりは 22・31・40 tick 後まで）
+    m.ai.panic_until = m.ai.panic_until.max(m.age + 40);
+}
+
 /// 見えるか（目から目へ 0.5 刻みで、箱のあるブロックが無いか。32 段まで）。
 pub(super) fn sees(c: &mut Ctx, from: [f32; 3], to: [f32; 3]) -> bool {
     let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
@@ -530,7 +559,7 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                 // 逃げる（Java の PanicGoal: 着いたら次の所を横 5・縦 4 から）
                 if m.ai.goal.is_none() {
                     if let Some(pt) = random_spot(m, c, 5, 4) {
-                        go_to(m, c, pt, d.panic);
+                        stroll_to(m, c, pt, d.panic);
                     }
                 }
             } else if m.ai.mate.is_some() {
@@ -596,7 +625,8 @@ fn villager_think(m: &mut Mob, c: &mut Ctx) -> bool {
         // 逃げる（Animal と同じ）
         if m.ai.goal.is_none() {
             if let Some(pt) = random_spot(m, c, 5, 4) {
-                go_to(m, c, pt, d.panic.max(0.6) * 1.2);
+                // 速さは villager_v2.json の behavior.panic 0.6 のまま（BDS 1.26.70.3 12/23: 1 tick に 0.19。前は 1.2 倍して 0.27）
+                go_to(m, c, pt, d.panic.max(0.6));
             }
         }
         return true;
@@ -1088,7 +1118,31 @@ pub(super) fn wander(m: &mut Mob, c: &mut Ctx, speed: f32) {
     }
     let (r, ry) = stroll_dist(&m.def().id);
     if let Some(pt) = random_spot(m, c, r, ry) {
-        go_to(m, c, pt, speed);
+        stroll_to(m, c, pt, speed);
+    }
+}
+
+/// 歩き回り・逃げの行き先へ。avoid_damage_blocks のモブは、着けない行き先への途中までの道が、ベリー・サボテン・焚き火のそばで終わるなら歩き出さない
+/// （BDS 1.26.70.3 12/23 bp/Karo1223MhK: 茂みの列にはさまれた 1〜2 マスの通りの牛、1〜4 マスの通りの馬・ゴーレムは、1200 tick で 1 歩も動かない。
+/// 通りの外に着ける所が無いだけで、通りの中はどこも茂みのそば。前は通りの中を行き来して傷ついた）
+pub(super) fn stroll_to(m: &mut Mob, c: &mut Ctx, pt: [f32; 3], speed: f32) {
+    // 取り消した後 10 tick は探さない（逃げている間は毎 tick ここへ来る。go_to の探し直しと同じ間隔）
+    if m.age < m.ai.path_at {
+        return;
+    }
+    go_to(m, c, pt, speed);
+    m.ai.stroll_goal = Some(pt);
+    if m.def().flies || !path::avoids_harm(m.def()) {
+        return;
+    }
+    let wide = path::wide_of(super::body_box(m).0);
+    let goal = path::node_of(pt, wide);
+    if m.ai.path_goal == Some(goal) && m.ai.path.last().is_some_and(|&e| e != goal && path::with_berry(path::berry_ok(m.def()), || path::near_prickly(c.t, c.sh, e, wide))) {
+        m.ai.goal = None;
+        m.ai.path_goal = None;
+        m.ai.path.clear();
+        m.ai.path_nocut.clear();
+        m.ai.path_at = m.age + 10;
     }
 }
 
@@ -1147,6 +1201,7 @@ pub(super) fn random_spot(m: &Mob, c: &mut Ctx, r: i32, ry: i32) -> Option<[f32;
     }
     let tall = (m.size().1.ceil() as i32).clamp(1, 3);
     let animal = d.brain == Brain::Animal;
+    let (wide, harm) = (path::wide_of(super::body_box(m).0), path::avoids_harm(d));
     let mut best: Option<([i32; 3], i32)> = None;
     for _ in 0..10 {
         let x = m.pos[0].floor() as i32 + c.rng.range(-r, r);
@@ -1158,7 +1213,7 @@ pub(super) fn random_spot(m: &Mob, c: &mut Ctx, r: i32, ry: i32) -> Option<[f32;
             y += 1;
             n += 1;
         }
-        if !path::walkable(c.t, c.sh, [x, y, z], tall, true) || c.t.is_water(c.sh, [x, y, z]) {
+        if !path::with_berry(path::berry_ok(d), || path::stroll_ok(c.t, c.sh, [x, y, z], tall, wide, harm)) || c.t.is_water(c.sh, [x, y, z]) {
             continue;
         }
         // 柵の上は選ばない
@@ -1226,7 +1281,7 @@ pub(super) fn go_to(m: &mut Mob, c: &mut Ctx, to: [f32; 3], speed: f32) {
         let doors = m.vl.is_some() || nav.is_some_and(|n| n.can_open_doors) || d.bpx.as_deref().is_some_and(|x| x.door_goals().0.is_some() || x.open_door == Some(true)) || (chasing || m.ai.x.prey.is_some()) && super::door_break::can_break(m, c.sh).is_some();
         let opts = nav.map(|n| path::Opts::of(&n, c.sky >= 12 && n.avoid_sun));
         let pref = d.bpx.as_deref().and_then(|x| x.parts.pref_path.as_ref());
-        let nodes = path::with_pref(pref, || path::with_opts(opts, || path::with_doors(doors, || path::with_wide(wide, || path::find_nodes(c.t, c.sh, start, goal_b, bh.ceil().clamp(1.0, 3.0) as i32, avoid, max_nodes)))));
+        let nodes = path::with_pref(pref, || path::with_opts(opts, || path::with_doors(doors, || path::with_harm(path::avoids_harm(d), || path::with_berry(path::berry_ok(d), || path::with_wide(wide, || path::find_nodes(c.t, c.sh, start, goal_b, bh.ceil().clamp(1.0, 3.0) as i32, avoid, max_nodes)))))));
         m.ai.path = nodes.iter().map(|n| n.p).collect();
         m.ai.path_nocut = nodes.iter().map(|n| n.nocut).collect();
         m.ai.path_goal = Some(goal_b);
@@ -1306,7 +1361,14 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
         let goal_b = path::node_of(goal, wide);
         if m.ai.path_goal != Some(goal_b) {
             // まだ道を探していない行き先（life.rs などが goal だけ決めたもの）: 探す
-            go_to(m, c, goal, mult);
+            if m.ai.stroll_goal == Some(goal) {
+                stroll_to(m, c, goal, mult);
+                if m.ai.goal.is_none() {
+                    return;
+                }
+            } else {
+                go_to(m, c, goal, mult);
+            }
         }
         if m.ai.path_goal != Some(goal_b) {
             // この tick は道を探す数（path_budget）が尽きて探せなかった: 待つ。前は道なしで行き先へまっすぐ歩き、壁に当たるたびに跳んでいた
@@ -1424,7 +1486,11 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
         let foot = [m.pos[0].floor() as i32, (m.pos[1] + 0.01).floor() as i32, m.pos[2].floor() as i32];
         let other = next[0].floor() as i32 != foot[0] || next[2].floor() as i32 != foot[2];
         let rim = c.t.boxes(c.sh, foot).iter().map(|b| b[4]).fold(0.0f32, f32::max) - (m.pos[1] - foot[1] as f32);
-        if other && rim > 0.6 && rim <= 1.0 {
+        // 体の真ん中が箱の中なら、くぼみではなくブロックに埋まっている: 跳ばない（12/23 #1610: ピストンでガラスに埋めた牛・村人が
+        // 跳んでガラスの上へ出ていた。BDS は埋まったまま）
+        let (lx, ly, lz) = (m.pos[0] - foot[0] as f32, m.pos[1] - foot[1] as f32, m.pos[2] - foot[2] as f32);
+        let buried = c.t.boxes(c.sh, foot).iter().any(|b| lx > b[0] && lx < b[3] && lz > b[2] && lz < b[5] && ly >= b[1] - 0.01 && ly < b[4] - 0.01);
+        if other && !buried && rim > 0.6 && rim <= 1.0 {
             m.vel[1] = 0.42;
             m.ai.jump_cd = 10;
         }

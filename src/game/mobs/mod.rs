@@ -117,6 +117,8 @@ pub struct Ai {
     pub stuck_pos: [f32; 3],
     pub path_goal: Option<[i32; 3]>,
     pub path_at: u64,
+    /// 歩き回り・逃げで決めた行き先（ai::stroll_to。steer で道を探し直す時も同じ見方をする）
+    pub stroll_goal: Option<[f32; 3]>,
     /// 歩いて行く先と速さの倍率
     pub goal: Option<([f32; 3], f32)>,
     pub next_think: u64,
@@ -330,6 +332,8 @@ pub struct Mob {
     pub body_pts: f32,
     /// ホッパー付きトロッコ: アクティベーターレールで止められている（cart.rs）
     pub cart_lock: bool,
+    /// 直前の tick に、ピストンか埋まりの押し出しで動いた（physics::depen の hop）
+    pub nudged: bool,
     /// 村人の暮らし（家のベッド・眠る・食べ物・噂。vlife.rs）。村人だけ
     pub vl: Option<Box<vlife::VLife>>,
     /// 襲撃の番号（raid.rs。0 = 襲撃者でない）・隊長（頭に不吉な旗）
@@ -1256,6 +1260,7 @@ impl Mobs {
             bds_extra: None,
             body_pts: 0.0,
             cart_lock: false,
+            nudged: false,
             vl: (!d.professions.is_empty()).then(Default::default),
             raid_id: 0,
             captain: false,
@@ -2233,7 +2238,7 @@ impl Mobs {
     pub fn lost_at_stop(&self) -> Vec<u64> {
         let mobs = self.list.values().filter(|m| m.boss || !savable(m)).map(|m| m.rid);
         let shots = self.arrows.values().filter(|a| !arrows::savable(a)).map(|a| a.rid);
-        mobs.chain(shots).chain(self.thrown.keys().copied()).chain(self.tnt.keys().copied()).chain(self.rockets.keys().copied()).chain(self.hooks.keys().copied()).collect()
+        mobs.chain(shots).chain(self.falling.keys().copied()).chain(self.clouds.keys().copied()).chain(self.eyes.iter().map(|e| e.rid)).chain(self.thrown.keys().copied()).chain(self.tnt.keys().copied()).chain(self.rockets.keys().copied()).chain(self.hooks.keys().copied()).collect()
     }
 
     /// 全部を記録へ書く（止めるとき・ときどき）。
@@ -2500,6 +2505,9 @@ impl Mob {
         }
         if d.bpx.is_some() {
             custom::hurt_note(self, hit);
+        }
+        if hit.player.is_none() && self.health > 0.0 {
+            ai::env_panic(self, hit.cause);
         }
         // data は傷の種類（BDS は殴られたとき 2 = entity_attack。12/8 gt-join griefduel。ほかの種類は測っていないので 0 のまま）
         // 倒れる傷では出さない（BDS 1.26.70.3: 殴る・/damage・落ちるで倒れたときは死んだ知らせ 3 だけ）
@@ -2859,6 +2867,11 @@ pub fn player_attack(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
         armor_stand::attack(ents, sessions, shared, attacker, target, out, rng);
         return;
     }
+    // 死んで倒れていく間の体を叩いても何も起きない（BDS 1.26.70.3 12/23: 出来事は出ず、剣・斧・クワ・シャベル・メイスの傷みも増えない。
+    // 前は傷だけ入らず、手の物が 1 回ごとに傷んでいた）
+    if m.dead.is_some() {
+        return;
+    }
     let held = a.inv.held().cloned();
     let info = held.as_ref().and_then(|h| shared.tables.info(h.id));
     let fx = &a.body.effects;
@@ -3070,6 +3083,9 @@ pub fn player_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessi
     }
     // リードでつなぐ・素手で外す（アレイ・馬なども、ほかの触り方より先。life.rs）
     if life::leash_interact(ents, sessions, shared, id, target, false, out) {
+        return;
+    }
+    if life::egg_interact(ents, sessions, shared, id, target, out) {
         return;
     }
     if newmob::interact(ents, sessions, shared, id, target, out) {
@@ -3333,6 +3349,13 @@ pub fn creative_break(m: &mut Mob) {
     }
 }
 
+/// ブロックに埋まったとき、外へ押し出される体か。BDS 1.26.70.3 で測った（12/23 #1610・OpEb.js・OpEc.js）: モブとボートは出る。
+/// トロッコ・防具立て・エンドクリスタルは、少し掛かっただけでも丸ごとでも、その場に止まったまま。
+pub(crate) fn depenetrates(m: &Mob) -> bool {
+    let d = m.def();
+    d.collide && m.stand.is_none() && m.hang.is_none() && d.vehicle != Some(defs::VehicleKind::Minecart) && d.id != "minecraft:ender_crystal"
+}
+
 /// ブロックと当たる体の幅・高さ（collision_box × minecraft:scale）。
 /// BDS 1.26.70.3 で測った（12/20 #1545。tools なし: /srv/bulk/work/wedge-1545）: 幅 1.331・scale 1.21 の独自モブ（アドオンの墓守）を
 /// ブロックに 0.305 掛かる所へ出すと、ちょうど半幅 0.805（= 1.331 × 1.21 ÷ 2）の位置まで押し出された。
@@ -3407,6 +3430,17 @@ pub(crate) fn lend<R>(m: &mut Mobs, ents: &mut Entities, f: impl FnOnce() -> R) 
     let r = f();
     std::mem::swap(m, &mut ents.mobs);
     r
+}
+
+/// tick の中で落ちるブロック・雲が消える前の知らせ（entityRemove・動的プロパティとタグを捨てる）。BDS の before では removedEntity がまだ有効なので、
+/// モブを ents へ戻して呼ぶ
+pub(super) fn lend_removing(m: &mut Mobs, ents: &mut Entities, rid: u64, died: bool) {
+    if !crate::script::active() {
+        return;
+    }
+    if let Some(p) = m.proj(rid) {
+        lend(m, ents, || crate::script::events::light_removing(rid, p.ty, p.pos, p.dim, died));
+    }
 }
 
 /// 1 tick 進める（Entities::tick から呼ぶ）。
@@ -3760,7 +3794,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             mob.near2 = players.iter().map(|q| (q.feet[0] - p[0]).powi(2) + (q.feet[2] - p[2]).powi(2)).fold(f32::MAX, f32::min);
         }
         // 近くに人がいない、のんびりしているモブは間引く（24 より遠いと 2 tick に 1 回・48 より遠いと 4 tick に 1 回）
-        let calm = mob.ai.target.is_none()
+        let stirred = terrain.stirred(mob.pos, mob.size().0);
+        let calm = !stirred
+            && !mob.nudged
+            && mob.ai.target.is_none()
             && mob.on_ground
             && mob.fire_ticks == 0
             && mob.effects.list.is_empty()
@@ -3862,7 +3899,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             || [(-hw, -hw), (-hw, hw), (hw, -hw), (hw, hw)].iter().any(|&(dx, dz)| physics::in_lava(terrain, shared, [mob.pos[0] + dx, mob.pos[1] + 0.01, mob.pos[2] + dz]))
             || matches!(cauldron, Some((_, true)));
         // 眠っている村人は体を動かさない（ベッドの上 +0.6 に浮いたまま。vlife.rs の sleep_pose）
-        let at0 = mob.pos;
+        let vel0 = mob.vel;
         // 流れる溶岩に運ばれる向き（ストライダーは溶岩の上に立つので除く）。触れているかは溶岩の高さではなくマスで見る:
         // 体の下の端 + 0.4 のマスが溶岩なら入っている（BDS 1.26.70.3・12/22 #1545: ブレイズは深さによらず床から 0.5〜0.6 に浮いたまま運ばれた）
         let ly = (mob.pos[1] + 0.4).floor();
@@ -3874,7 +3911,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         } else {
             None
         };
-        let idle = driven || mob.rail || vlife::is_sleeping(mob) || (lava_flow.is_none() && (mob.on_ground || !d.gravity) && mob.ai.goal.is_none() && mob.vel.iter().all(|v| v.abs() < 1e-3) && !water && mob.age % 20 != 0);
+        let idle = driven || mob.rail || vlife::is_sleeping(mob) || (!mob.nudged && !stirred && lava_flow.is_none() && (mob.on_ground || !d.gravity) && mob.ai.goal.is_none() && mob.vel.iter().all(|v| v.abs() < 1e-3) && !water && mob.age % 20 != 0);
         if !idle {
             let yaw0 = mob.yaw;
             ai::steer(mob, &mut ai::Ctx { sh: shared, t: terrain, players: foe.as_ref().map_or(&players[..], |f| &f[..]), tick: now, rng: &mut rng, sky, difficulty, path_budget: &mut path_budget, actions: &mut actions }, water);
@@ -3923,10 +3960,14 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             // クモの巣・粉雪・スイートベリーの中では遅くなる（Java の makeStuckInBlock: 巣 0.25/0.05・粉雪 0.9/1.5・ベリー 0.8/0.75。
             // 動いたあと速さは 0）。行動パックの block_movement_slowdown_immunity のブロックでは遅くならない（bp_parts.rs）
             let (bw, bh) = body_box(mob);
-            // 体がブロックに少し埋まっていたら、1 軸だけ押し出す（BDS と同じ。physics::unstick）。乗り物・当たり判定なしは除く
-            if d.collide && off == 0.0 && d.vehicle.is_none() {
-                if let Some(p) = physics::unstick(terrain, shared, mob.pos, bw, bh) {
-                    mob.pos = p;
+            // 体がブロックに埋まっていたら押し出す（BDS と同じ。physics::unstick）。トロッコ・防具立て・当たり判定なしは動かない
+            let hop = std::mem::take(&mut mob.nudged);
+            if depenetrates(mob) && !driven && !(off > 0.0 && hull::water_top(terrain, shared, mob.pos).is_some()) {
+                // ボートは本当の幅 1.4 で見る（動くときの幅は今までどおり 1.0。水に浮いている間は、幅 1 の水路で横へずれないように見ない）
+                let (uw, uh) = mob.size();
+                if let Some((p, again)) = physics::unstick(terrain, shared, [mob.pos[0], mob.pos[1] - off, mob.pos[2]], uw, uh, hop) {
+                    mob.pos = [p[0], p[1] + off, p[2]];
+                    mob.nudged = again;
                 }
             }
             let stuck = bp_parts::stuck(terrain, shared, mob.pos, bw, bh, d);
@@ -3989,7 +4030,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 slime::client_event(mob, if mob.on_ground { 1 } else { 2 }, out);
             }
             // 行動パックの can_stand_on_powder_snow: 粉雪の中へ落ちたら上に乗せる
-            if mob.vel[1] <= 0.0 && d.bpx.as_deref().is_some_and(|x| x.flags & crate::game::bp::entity::flag::ON_POWDER != 0) {
+            // キツネも（fox.json。BDS 1.26.70.3 12/23 bp/Karo1223MhX: 粉雪のマスに延べ 9297 tick いて 1 度も沈まず、凍えの傷 0。前は沈んで凍え死んだ）
+            if mob.vel[1] <= 0.0 && (d.bpx.as_deref().is_some_and(|x| x.flags & crate::game::bp::entity::flag::ON_POWDER != 0) || d.special == newmob::Special::Fox) {
                 let c = [mob.pos[0].floor() as i32, mob.pos[1].floor() as i32, mob.pos[2].floor() as i32];
                 let b = terrain.block(shared, c);
                 if shared.blocks.by_hash(b).is_some_and(|x| x.name == "minecraft:powder_snow") && mob.pos[1] - (c[1] as f32) < 1.0 {
@@ -4210,7 +4252,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             died.push(rid);
         }
         // 溺れる・埋まる・マグマ・粉雪・ベリー・ウィザーローズ・奈落（env.rs）
-        if env::tick(mob, terrain, shared, &env::Near { from: at0, water, raining }, out) && !died.contains(&rid) {
+        if env::tick(mob, terrain, shared, &env::Near { vel: vel0, water, raining }, out) && !died.contains(&rid) {
             died.push(rid);
         }
         if lava && d.families.iter().any(|f| f == "strider") {
@@ -4450,8 +4492,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     fishing::tick(&mut m, shared, sessions, out, &mut rng);
     firework::tick(&mut m, shared, sessions, out);
     tnt::tick(&mut m, ents, shared, sessions, out, &mut rng, difficulty);
-    falling::tick(&mut m, shared, sessions, out);
-    cloud::tick(&mut m, sessions, out);
+    falling::tick(&mut m, ents, shared, sessions, out);
+    cloud::tick(&mut m, ents, sessions, out);
     lightning::tick(&mut m, shared, out);
     barter::tick(&mut m, shared, ents, sessions, out, &mut rng);
     hull::tick(&mut m, out);
@@ -5818,5 +5860,54 @@ mod owner_gone_tests {
         m.store_chunk(&sh, 0, 0, true, true, &items, &mut out);
         assert_eq!(gone(), [kept[1]]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// 経験値オーブ・落ちるブロック・効果の雲・エンダーアイがエンティティとして見える（BDS 1.26.70.3 12/23・bp/OpVa〜OpVd）
+#[cfg(test)]
+mod entvis_tests {
+    use super::*;
+    use crate::game::xp::ORB_ID;
+    use crate::script::events::GONE_SEEN;
+
+    #[test]
+    fn orbs_and_light_entities_are_seen() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let (mut ents, sessions, mut out, mut rng) = (Entities::default(), HashMap::new(), Outbox::new(), Rng::new());
+        let gone = || GONE_SEEN.with(|g| std::mem::take(&mut *g.borrow_mut()));
+        let _ = gone();
+        // spawnEntity・/summon のオーブは経験値 1 の本物
+        let r = ents.orbs.spawn_one(&sh, &sessions, &mut out, [1.5, 70.0, 2.5], 1, &mut rng);
+        assert_eq!(ents.orbs.list[&r].value, 1);
+        let p = ents.proj(r).unwrap();
+        assert_eq!((p.ty, p.pos, p.body()), (ORB_ID, [1.5, 70.0, 2.5], (0.25, 0.25)));
+        assert!(p.has_family("inanimate") && !p.has_family("projectile") && p.blank_name());
+        // モブの数・飛び道具の並びには混ざらない
+        assert!(ents.mobs.list.is_empty() && ents.mobs.proj_ids().is_empty());
+        // 動かすと速さは 0
+        assert!(ents.orbs.set_vel(r, [0.0, 1.0, 0.0]) && ents.orbs.teleport(&sessions, &mut out, r, [5.5, 71.0, 2.5]));
+        assert_eq!((ents.proj(r).unwrap().pos, ents.proj(r).unwrap().vel), ([5.5, 71.0, 2.5], [0.0; 3]));
+        // タグの覚えは消えたら忘れる
+        assert!(!ents.orbs.list.any_tagged());
+        ents.orbs.list.mark(r);
+        ents.orbs.list.mark(r + 1000);
+        assert!(ents.orbs.list.any_tagged());
+        // 消す道はどれも持ち物（動的プロパティ・タグ）を捨てる
+        assert!(ents.proj_remove(&sessions, &mut out, r, true));
+        assert!(ents.proj(r).is_none() && !ents.orbs.list.any_tagged());
+        assert_eq!(gone(), [r]);
+        let q = ents.orbs.spawn_one(&sh, &sessions, &mut out, [0.0; 3], 3, &mut rng);
+        ents.orbs.list.remove(&q);
+        assert_eq!(gone(), [q]);
+        assert!(ents.orbs.list.remove(&q).is_none() && gone().is_empty());
+        // 効果の雲
+        cloud::spawn(&mut ents.mobs, &sh, &sessions, &mut out, [8.5, 70.0, 8.5], 0);
+        let c = ents.mobs.proj_ids()[0];
+        let p = ents.proj(c).unwrap();
+        assert_eq!((p.ty, p.body(), p.has_family("inanimate")), ("minecraft:area_effect_cloud", (0.6, 1.8), false));
+        assert_eq!(ents.mobs.lost_at_stop(), [c]);
+        assert!(ents.proj_remove(&sessions, &mut out, c, false) && ents.mobs.clouds.is_empty());
+        assert_eq!(gone(), [c]);
     }
 }

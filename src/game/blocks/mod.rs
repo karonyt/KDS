@@ -1159,6 +1159,7 @@ fn open_container(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, S
     let me = sessions.get_mut(&id).unwrap();
     me.container = Some(OpenRef { pos: p, window: w, ty });
     me.inv.opened = Some(vec![None; items.len()]);
+    me.inv.opened_id = be_id.to_string();
     for (i, s) in items.into_iter().enumerate() {
         me.inv.set(Inv::Opened, i, s);
     }
@@ -1195,6 +1196,7 @@ fn open_ender(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
     let items = me.inv.ender.clone();
     me.container = Some(OpenRef { pos: p, window: w, ty: 0 });
     me.inv.opened = Some(vec![None; items.len()]);
+    me.inv.opened_id.clear();
     me.inv.ender_open = true;
     for (i, s) in items.into_iter().enumerate() {
         me.inv.set(Inv::Opened, i, s);
@@ -1279,6 +1281,7 @@ fn close_container(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, 
         return close_ender(c, sessions, id, r, out);
     }
     me.inv.opened = None;
+    me.inv.opened_id.clear();
     if server_side {
         out.push(id, pk::container_close(r.window, r.ty, true));
     }
@@ -2097,6 +2100,15 @@ fn check_one(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessio
     {
         let r = c.get(q);
         if c.is_air(r) {
+            return;
+        }
+        // 鍾乳石・つらら・硫黄のとげは、上か下が変わったときだけ支えを見る。横が変わっても残る（BDS 1.26.70.3 12/23: 支えの無いとげは、
+        // 横に石や水が来ても残り、上か下に石・水が来る・空くと壊れる）
+        if speleothem::is(c.name(r)) && changed != q && changed[1] == q[1] {
+            let d = place::derive(c, q, r);
+            if d != r {
+                put(c, sessions, out, q, d);
+            }
             return;
         }
         if (!place::can_stay(c, q, r) && !place::stays_once_placed(c.name(r))) || place::lost_half(c, q, r, changed) {

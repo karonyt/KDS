@@ -762,8 +762,12 @@ pub fn stats() -> engine::Stats {
 ///   is_pushable_by_piston: false だけにした（バニラには無い。推測: BDS もこれで止まる）。
 /// - 人: BDS は本人へ自分の MoveActorAbsolute を送る（位置だけ。クライアントは自分でも押されて動く）。
 ///   本人がそこへ動かないときは CorrectPlayerMovePrediction で直す（karo は動きの検査が MovePlayer で直す）。
+/// - 先にブロックがあるとき（12/23 #1610）: トロッコ・防具立て・人・落ちた物はその手前で止まる。モブとボートは先のブロックの中まで押され、
+///   次の tick に戻って、押したブロックに埋まったまま止まる（physics::shove_delta・depen）。
 /// - 縮むとき、頭の前にいたものは戻らない（粘着ピストンでも）。引かれるブロックの先にいるものは押す。
-fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut Entities, from: &[P], dir: u8, prog: f32, head_last: bool) {
+#[allow(clippy::too_many_arguments)]
+fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut Entities, from: &[(P, u32)], dir: u8, prog: f32, head_last: bool) {
+    use super::mobs::physics;
     let o = kind::side([0, 0, 0], dir);
     let ax = (0..3).find(|&i| o[i] != 0).unwrap_or(1);
     let sg = o[ax] as f32;
@@ -771,7 +775,7 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
     // 動いているブロックの箱
     let boxes: Vec<([f32; 3], [f32; 3])> = from
         .iter()
-        .map(|q| {
+        .map(|(q, _)| {
             let lo = [0, 1, 2].map(|i| q[i] as f32 + o[i] as f32 * prog);
             (lo, lo.map(|v| v + 1.0))
         })
@@ -789,7 +793,48 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
         }
         best
     };
-    let push = |lo: [f32; 3], hi: [f32; 3]| push_by(lo, hi).map(|x| x.0);
+    // 矢のほかの体を押す箱（世界の座標）。BDS 1.26.70.3 で測った（12/23 #1610・gt-ops/src/OpEd.js・OpEe.js）:
+    // - 頭は 0.5・1.0 と 2 回に分けて押す。動くブロックは、1 回目は元の位置の箱（まだ動いていない）、2 回目は行き先の箱で押す
+    //   （後ろの端が 1.05〜1.95 の体は、1 回目は動かず 2 回目に 2.0 へそろう。前は 1 回目に 1.5 へ押していた）
+    // - ブロックの当たりの箱で押す: レールなど箱の無い物は押さない・上付きハーフは低い物（落ちた物）を押さない・柵は柱の先まで
+    let mut pushers: Vec<physics::Aabb> = vec![];
+    let mut skip: Vec<P> = vec![];
+    for (k, &(q, r)) in from.iter().enumerate() {
+        let head = head_last && k + 1 == from.len();
+        let p = if head { prog } else if prog < 1.0 { 0.0 } else { 1.0 };
+        skip.extend([q, kind::side(q, dir)]);
+        let mut add = |b: &[f32; 6]| pushers.push([0, 1, 2, 3, 4, 5].map(|i| (q[i % 3] as f32 + o[i % 3] as f32 * p) + b[i]));
+        if head {
+            add(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        } else {
+            shared.tables.boxes(r, shared.air).iter().for_each(&mut add);
+        }
+    }
+    // まわりの動かないブロックの箱（押しているブロックの元と先のマスは除く）
+    let still = |b: &physics::Aabb, dv: f32| {
+        let mut v = vec![];
+        let (mut lo, mut hi) = ([0, 1, 2].map(|i| b[i] - 0.01), [3, 4, 5].map(|i| b[i] + 0.01));
+        lo[ax] += dv.min(0.0);
+        hi[ax] += dv.max(0.0);
+        for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
+            for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
+                for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
+                    if skip.contains(&[x, y, z]) {
+                        continue;
+                    }
+                    let r = c.get([x, y, z]);
+                    if r != shared.air {
+                        v.extend(shared.tables.boxes(r, shared.air).iter().map(|bx| [x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]]));
+                    }
+                }
+            }
+        }
+        v
+    };
+    let shove_body = |b: physics::Aabb, how: physics::Shoved| -> Option<[f32; 3]> {
+        let (by, dv) = physics::pushed_by(&b, &pushers, ax, sg)?;
+        Some(physics::shove_delta(&b, &by, ax, dv, &still(&b, dv), how))
+    };
     for m in ents.mobs.list.values_mut() {
         if m.dim != d || m.dead.is_some() || m.mount.is_some() {
             continue;
@@ -799,11 +844,30 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
             continue;
         }
         let (w, h) = m.size();
-        let w = w / 2.0;
-        let lo = [m.pos[0] - w, m.pos[1], m.pos[2] - w];
-        let hi = [m.pos[0] + w, m.pos[1] + h, m.pos[2] + w];
-        if let Some(dv) = push(lo, hi) {
-            m.pos[ax] += dv;
+        // ボート・トロッコの位置は体の底より高い（hull.rs）
+        let off = super::mobs::hull::base_offset(def);
+        let b = physics::aabb([m.pos[0], m.pos[1] - off, m.pos[2]], w, h);
+        let how = if def.id == "minecraft:ender_crystal" {
+            physics::Shoved::Through
+        } else if super::mobs::depenetrates(m) {
+            physics::Shoved::Body
+        } else {
+            physics::Shoved::Stop
+        };
+        if let Some(v) = shove_body(b, how) {
+            // 絵画は押されるとすぐ外れる（BDS 1.26.70.3 12/23・OpEf。前は絵がブロックの前へずれて、4 秒後に外れた）
+            if m.hang.is_some() {
+                m.health = 0.0;
+                continue;
+            }
+            if v == [0.0; 3] {
+                continue;
+            }
+            for i in 0..3 {
+                m.pos[i] += v[i];
+            }
+            // 前から別のブロックに埋まっていて手前で止まったモブは、次の tick に越えて出ない（BDS: ゴーレム z 0.3 は 2.3 で止まったまま）
+            m.nudged = how != physics::Shoved::Body || v.iter().filter(|x| **x != 0.0).count() > 1 || physics::pushed_by(&b, &pushers, ax, sg).is_some_and(|x| (x.1 - v[ax]).abs() < 1e-3);
             m.ai.path.clear();
             super::mobs::send_pos(m, out);
         }
@@ -873,10 +937,15 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
         }
         // 位置は箱の真ん中（entities::ITEM_HALF）。BDS 1.26.70.3: 上向きの頭に押されると 121.625・122.125（頭の上 + 0.125）
         let hh = crate::game::entities::ITEM_HALF;
-        let lo = [e.pos[0] - 0.125, e.pos[1] - hh, e.pos[2] - 0.125];
-        let hi = [e.pos[0] + 0.125, e.pos[1] + hh, e.pos[2] + 0.125];
-        if let Some(dv) = push(lo, hi) {
-            e.pos[ax] += dv;
+        let b = [e.pos[0] - 0.125, e.pos[1] - hh, e.pos[2] - 0.125, e.pos[0] + 0.125, e.pos[1] + hh, e.pos[2] + 0.125];
+        // 横へブロックに押された物は、先のブロックの手前で止まる（BDS 1.26.70.3 12/23: 先が石なら 1.875）。上へ押された物と、
+        // 頭だけに押された物（#1594 のガラスの中へ入って戻る動き）は今までどおり
+        let by_head = push_by([b[0], b[1], b[2]], [b[3], b[4], b[5]]).is_some_and(|x| x.1);
+        let how = if ax == 1 || by_head { physics::Shoved::Through } else { physics::Shoved::Stop };
+        if let Some(v) = shove_body(b, how).filter(|v| *v != [0.0; 3]) {
+            for i in 0..3 {
+                e.pos[i] += v[i];
+            }
             e.resend(sessions, out);
         }
     }
@@ -885,9 +954,9 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
             continue;
         }
         let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
-        let lo = [f[0] - 0.3, f[1], f[2] - 0.3];
-        let hi = [f[0] + 0.3, f[1] + 1.8, f[2] + 0.3];
-        if let Some(dv) = push(lo, hi) {
+        let b = [f[0] - 0.3, f[1], f[2] - 0.3, f[0] + 0.3, f[1] + 1.8, f[2] + 0.3];
+        // 人は先のブロックの手前で止まる（BDS 1.26.70.3 12/23・OpEf: 先が石なら 1.7。前は石の中 2.3 へ送っていた）
+        if let Some(dv) = shove_body(b, physics::Shoved::Stop).map(|v| v[ax]).filter(|v| *v != 0.0) {
             s.position[ax] += dv;
             let p = s.position;
             s.shoved = Some((ax, sg, p[ax], s.tick));

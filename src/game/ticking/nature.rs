@@ -568,9 +568,22 @@ pub fn coral_dry(tk: &mut Tk, p: [i32; 3], rid: u32) {
     }
 }
 
-/// 水が無ければ、同じ形の死んだサンゴに
+/// サンゴの草の隣が変わった: 4 tick あとに支えと水を見る（BDS 1.26.70.3 12/23・bp/KaroSmB・KaroLaC: 横や上に石を置くと 4 tick 後に死に、
+/// 足元を抜くと 4 tick 後に消えた。置いただけでは死なない）。扇・壁の扇は水が無くなっても死なない（同じ場面で 160 tick そのまま・
+/// 隣の水を石や空気に替えても同じ）。前はどちらも、隣が変わった tick に死んでいた
+pub fn coral_plant(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    tk.schedule_once(p, rid, 4);
+}
+
+/// 水が無ければ、同じ形の死んだサンゴに（randomtickspeed 0 の台では死なせない。上の coral_dry と同じ KDS の決まり）
 pub fn coral_dies(tk: &mut Tk, p: [i32; 3], rid: u32) {
-    if coral_wet(tk, p) {
+    if !state::short(&tk.sh.blocks, rid).ends_with("_block") {
+        tk.support(p, p);
+        if tk.get(p) != rid {
+            return;
+        }
+    }
+    if crate::game::world_state::rule_int(&tk.sh.body.gamerules, "randomtickspeed", 1) <= 0 || coral_wet(tk, p) {
         return;
     }
     let b = &tk.sh.blocks;

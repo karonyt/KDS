@@ -264,6 +264,19 @@ fn on_tamed(m: &mut Mob) {
     m.meta_dirty = true;
 }
 
+/// スクリプトの tame()（owner = 飼い主の鍵と runtime id）。オオカミ・ネコ・オウムなら、手で飼ったときと同じ形にして true
+pub fn tamed_by_script(m: &mut Mob, owner: Option<(i64, u64)>) -> bool {
+    if !matches!(m.def().special, Special::Wolf | Special::Cat | Special::Parrot) {
+        return false;
+    }
+    if let Some((key, rid)) = owner {
+        m.owner = Some(key);
+        m.ai.x.owner_rid = rid;
+    }
+    on_tamed(m);
+    true
+}
+
 /// 読み込み（mod.rs の load_chunk から）
 pub fn load(m: &mut Mob, c: &Compound) {
     if m.def().special == Special::None {
@@ -875,7 +888,7 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
     if m.ai.panic_until > age {
         if m.ai.goal.is_none() {
             if let Some(pt) = ai::random_spot(m, c, 5, 4) {
-                ai::go_to(m, c, pt, d.panic.max(1.25));
+                ai::stroll_to(m, c, pt, d.panic.max(1.25));
             }
         }
         return true;

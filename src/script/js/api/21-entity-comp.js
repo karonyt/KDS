@@ -83,7 +83,8 @@
         } }[cls];
         if (rw) Object.defineProperty(C.prototype, "value", {
             get() { if (this._e._sets?.[full] !== undefined) return this._e._sets[full]; return entValue(this._e, full, this._c); },
-            set(v) { this._e._need(); (this._e._sets ??= {})[full] = id === "color" || id === "color2" ? Math.trunc(+v) : +v; },
+            // color は本当の色を変える（host の ecolor。0〜15 のモブ）。ほかは読み返しの値だけ
+            set(v) { this._e._need(); if (id === "color" && N.ecolor(this._e._r(), Math.trunc(+v)) === true) { if (this._e._sets) delete this._e._sets[full]; return; } (this._e._sets ??= {})[full] = id === "color" || id === "color2" ? Math.trunc(+v) : +v; },
             configurable: true,
         });
         VALUES[full] = C;
@@ -456,7 +457,7 @@
 
     // Entity.getComponent の本体（持ち物・装備・カーソルは 20-inventory.js の component）
     // BDS 1.26.70 で投げ物・TNT などが持つ部品と家族（資源4 で spawnEntity して測った 12/12）。ここにある種類は、この部品だけを返す
-    const FIXED_ENT_COMPS = {"minecraft:arrow":[["minecraft:projectile","minecraft:type_family"],["arrow","projectile"]],"minecraft:egg":[["minecraft:projectile","minecraft:type_family"],["egg","projectile"]],"minecraft:fireworks_rocket":[["minecraft:type_family"],["fireworks_rocket","projectile"]],"minecraft:ice_ball":[["minecraft:projectile","minecraft:type_family"],["ice_ball","projectile"]],"minecraft:snowball":[["minecraft:projectile","minecraft:type_family"],["projectile","snowball"]],"minecraft:splash_potion":[["minecraft:projectile","minecraft:type_family"],["projectile","splash_potion"]],"minecraft:tnt":[["minecraft:type_family"],["inanimate","tnt"]],"minecraft:wind_charge_projectile":[["minecraft:projectile","minecraft:type_family"],["projectile","wind_charge","wind_charge_projectile"]],"minecraft:xp_bottle":[["minecraft:projectile","minecraft:type_family"],["projectile","xp_bottle"]]};
+    const FIXED_ENT_COMPS = {"minecraft:xp_orb":[["minecraft:type_family"],["inanimate"]],"minecraft:falling_block":[[],[]],"minecraft:area_effect_cloud":[[],[]],"minecraft:eye_of_ender_signal":[[],[]],"minecraft:arrow":[["minecraft:projectile","minecraft:type_family"],["arrow","projectile"]],"minecraft:egg":[["minecraft:projectile","minecraft:type_family"],["egg","projectile"]],"minecraft:fireworks_rocket":[["minecraft:type_family"],["fireworks_rocket","projectile"]],"minecraft:ice_ball":[["minecraft:projectile","minecraft:type_family"],["ice_ball","projectile"]],"minecraft:snowball":[["minecraft:projectile","minecraft:type_family"],["projectile","snowball"]],"minecraft:splash_potion":[["minecraft:projectile","minecraft:type_family"],["projectile","splash_potion"]],"minecraft:tnt":[["minecraft:type_family"],["inanimate","tnt"]],"minecraft:wind_charge_projectile":[["minecraft:projectile","minecraft:type_family"],["projectile","wind_charge","wind_charge_projectile"]],"minecraft:xp_bottle":[["minecraft:projectile","minecraft:type_family"],["projectile","xp_bottle"]]};
     // 組（component_groups）を名前で選ぶと余分に出る部品（BDS 1.26.70.3 で 115 種の大人と子供を比べた 12/22）: [いつも, 子供のとき, 大人のとき]
     const COMP_HIDE = {
         spider: ["addrider"], ravager: ["addrider is_stunned"], strider: ["", "rideable tamemount"], zombie_horse: ["addrider", "rideable tamemount leashable"],

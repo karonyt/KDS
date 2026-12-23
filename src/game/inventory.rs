@@ -200,6 +200,19 @@ fn lock_move_ok(st: &Stack, ib: Inv, cb: u8) -> std::result::Result<(), String> 
     }
 }
 
+/// 防具の枠（0 頭・1 胴・2 脚・3 足）に入る物。BDS 1.26.70.3 の画面の要求で測った（12/23）: その場所の防具・頭は彫ったカボチャと
+/// 頭蓋骨も・胴はエリトラも。アドオンの防具は minecraft:wearable の場所（ItemInfo.armour）
+pub fn armor_slot_ok(slot: usize, id: i16, t: &Tables) -> bool {
+    super::mobs::armor_stand::slot_of(t.name(id), t.info(id)) == Some(slot)
+}
+
+/// 左手の枠に入る物（BDS 1.26.70.3・12/23）: 盾・矢・トーテム・ロケット花火・描いた地図・オウムガイの殻と、allow_off_hand のアドオンの物だけ
+pub fn offhand_ok(id: i16, t: &Tables) -> bool {
+    let n = t.name(id);
+    matches!(n.strip_prefix("minecraft:").unwrap_or(n), "shield" | "arrow" | "totem_of_undying" | "firework_rocket" | "filled_map" | "nautilus_shell")
+        || super::bp::item::get(n).is_some_and(|x| x.off_hand)
+}
+
 pub fn inv_of(container: u8) -> Option<Inv> {
     use cid::*;
     Some(match container {
@@ -233,6 +246,8 @@ pub struct PlayerInventory {
     pub last_created: Option<Stack>,
     /// 馬の持ち物を開いている（HorseEquip を opened の 0 番へ）
     pub horse: bool,
+    /// 開いている入れ物の種類（ブロックエンティティの名前。馬の仲間は生き物の名前）。枠に入る物を決める（slot_ok）
+    pub opened_id: String,
     pub main: Vec<Option<Stack>>,
     pub armor: Vec<Option<Stack>>,
     pub offhand: Vec<Option<Stack>>,
@@ -275,6 +290,7 @@ impl Default for PlayerInventory {
             stale: Default::default(),
             last_created: None,
             horse: false,
+            opened_id: String::new(),
             main: vec![None; 36],
             armor: vec![None; 4],
             offhand: vec![None; 1],
@@ -943,6 +959,25 @@ impl PlayerInventory {
         Ok(inv)
     }
 
+    /// その枠に「新しく」入れてよい物か（画面の移動・Shift・入れ替え・ドラッグは全部ここを通る）。断ると handle_at が控えに戻すので、
+    /// 手の物も枠の物も変わらない。すでに入っている物は見ない（取り出せる・残る）。
+    /// 枠は、クライアントの言う入れ物の番号ではなく、実際に開いている物と場所で決める。値は BDS 1.26.70.3 で測った（12/23）。
+    fn slot_ok(&self, st: &Stack, n: u8, to: Inv, slot: usize, t: &Tables) -> std::result::Result<(), String> {
+        let ok = match to {
+            Inv::Armor => n == 1 && armor_slot_ok(slot, st.id, t),
+            Inv::Offhand => offhand_ok(st.id, t),
+            // 馬の仲間の 0 番は鞍だけ（mobs/ride.rs は 0 番の鞍でない物を捨てるので、通すと品が消える）
+            Inv::Opened if self.horse && slot == 0 => t.name(st.id) == "minecraft:saddle",
+            Inv::Opened => super::blocks::entity::slot_accepts(&self.opened_id, slot, t.name(st.id), t),
+            _ => true,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("{} は {to:?}/{slot}（{}）に入らない", t.name(st.id), self.opened_id))
+        }
+    }
+
     /// 1 つの要求を処理する。失敗したら元に戻して Err。
     fn apply(
         &mut self,
@@ -994,6 +1029,11 @@ impl PlayerInventory {
                         lock_move_ok(&from, ib, dst.container)?;
                     }
                     let to = self.get_owned(ib, dst.slot as usize, t);
+                    // 同じ入れ物の中で動かすだけなら「新しく入れる」ではない（すでに中にあるシュルカーを動かせる）
+                    if ia != ib || (src.slot != dst.slot && !(ib == Inv::Opened && self.opened_id == "ShulkerBox")) {
+                        let have = to.as_ref().map(|x| x.count).unwrap_or(0);
+                        self.slot_ok(&from, have.saturating_add(*count), ib, dst.slot as usize, t)?;
+                    }
                     // karo の before（E）が出来上がりを書き換えた: クライアントの見込みの数・置き先と合わなければ動かさない（残りは handle_at が持ち物へ）
                     if src.container == cid::CREATED_OUTPUT && st.kev.as_ref().is_some_and(|k| k.rewrote) {
                         let fits = to.as_ref().is_none_or(|to| to.same_kind(&from) && to.count as u16 + *count as u16 <= t.max_count(to.id) as u16);
@@ -1045,6 +1085,14 @@ impl PlayerInventory {
                     }
                     if let Some(y) = &y {
                         lock_move_ok(y, ia, src.container)?;
+                    }
+                    if ia != ib || (src.slot != dst.slot && !(ib == Inv::Opened && self.opened_id == "ShulkerBox")) {
+                        if let Some(x) = &x {
+                            self.slot_ok(x, x.count, ib, dst.slot as usize, t)?;
+                        }
+                        if let Some(y) = &y {
+                            self.slot_ok(y, y.count, ia, src.slot as usize, t)?;
+                        }
                     }
                     if src.container == cid::CURSOR || dst.container == cid::CURSOR {
                         let (c, o) = if src.container == cid::CURSOR { (&x, &y) } else { (&y, &x) };
@@ -2241,5 +2289,207 @@ mod craft_leftover_tests {
         let _ = inv.handle_at(&[req], &t, false, &mut StationCtx::default(), None);
         assert!(!inv.resync);
         assert!(total(&inv, block) <= 1);
+    }
+}
+
+/// 枠に入らない物を断る・シュルカーの中のシュルカー（12/23）
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    use crate::game::blocks::entity;
+
+    fn t() -> Tables {
+        Tables::load(&crate::data::vanilla_items())
+    }
+    fn mk(t: &Tables, n: &str, count: u8) -> Stack {
+        Stack { id: t.by_name(&format!("minecraft:{n}")).unwrap_or_else(|| panic!("{n} が無い")).id, meta: 0, count, block_rid: 0, nbt: None, stack_id: 0 }
+    }
+    fn open(id: &str, n: usize) -> PlayerInventory {
+        PlayerInventory { opened: Some(vec![None; n]), opened_id: id.into(), ..Default::default() }
+    }
+    /// 持っている物の全部（種類・数）。断られた前後で変わらないことを見る
+    fn all(inv: &PlayerInventory, t: &Tables) -> Vec<(String, u8)> {
+        let mut v: Vec<(String, u8)> = [&inv.main, &inv.armor, &inv.offhand, &inv.ui]
+            .into_iter()
+            .chain(inv.opened.iter())
+            .flat_map(|x| x.iter().flatten())
+            .filter(|x| !x.is_empty())
+            .map(|x| (t.name(x.id).to_string(), x.count))
+            .collect();
+        v.sort();
+        v
+    }
+    fn at(inv: &PlayerInventory, c: u8, s: u8) -> Slot {
+        let i = inv_of(c).unwrap();
+        Slot { container: c, dyn_id: None, slot: s, stack_id: inv.get(i, if i == Inv::Offhand { 0 } else { s as usize }).map(|x| x.stack_id).unwrap_or(0) }
+    }
+    /// 1 回送る。通ったか
+    fn send(inv: &mut PlayerInventory, t: &Tables, id: i32, a: Action) -> bool {
+        let (_, dropped, _) = inv.handle(&[Request { id, actions: vec![a], filters: vec![] }], t, false, None);
+        assert!(dropped.is_empty());
+        !std::mem::take(&mut inv.rejected)
+    }
+    fn place(inv: &mut PlayerInventory, t: &Tables, id: i32, n: u8, a: (u8, u8), b: (u8, u8)) -> bool {
+        let (src, dst) = (at(inv, a.0, a.1), at(inv, b.0, b.1));
+        send(inv, t, id, Action::Place { count: n, src, dst })
+    }
+    fn swap(inv: &mut PlayerInventory, t: &Tables, id: i32, a: (u8, u8), b: (u8, u8)) -> bool {
+        let (src, dst) = (at(inv, a.0, a.1), at(inv, b.0, b.1));
+        send(inv, t, id, Action::Swap { src, dst })
+    }
+
+    /// 入る物・入らない物（BDS 1.26.70.3 の表）。断られても全部の数が変わらない
+    #[test]
+    fn slots_accept_only_fitting() {
+        let t = t();
+        // (入れ物, 番号, 枠, 入る物, 入らない物)
+        let cases: &[(&str, u8, u8, &[&str], &[&str])] = &[
+            ("Furnace", cid::FURNACE_FUEL, 1, &["coal", "lava_bucket", "bucket", "oak_planks", "bamboo"], &["stone", "water_bucket", "raw_iron", "blaze_powder", "potion"]),
+            ("Furnace", cid::FURNACE_INGREDIENT, 0, &["stone", "coal", "potion"], &[]),
+            ("BrewingStand", cid::BREWING_RESULT, 1, &["potion", "splash_potion", "lingering_potion"], &["glass_bottle", "stone", "experience_bottle"]),
+            ("BrewingStand", cid::BREWING_INPUT, 0, &["nether_wart", "blaze_powder", "redstone", "gunpowder", "dragon_breath", "turtle_helmet", "stone", "web", "slime"], &["coal", "potion", "raw_iron"]),
+            ("BrewingStand", cid::BREWING_FUEL, 4, &["blaze_powder"], &["stone", "coal"]),
+            ("", cid::ARMOR, 0, &["iron_helmet", "turtle_helmet", "skeleton_skull", "carved_pumpkin", "player_head"], &["stone", "iron_chestplate", "shield"]),
+            ("", cid::ARMOR, 1, &["iron_chestplate", "elytra"], &["stone", "iron_helmet"]),
+            ("", cid::ARMOR, 2, &["iron_leggings"], &["stone", "iron_boots", "arrow"]),
+            ("", cid::ARMOR, 3, &["iron_boots"], &["stone", "iron_leggings"]),
+            ("", cid::OFFHAND, 1, &["shield", "totem_of_undying", "arrow", "firework_rocket", "filled_map", "nautilus_shell"], &["stone", "iron_helmet", "coal"]),
+            ("Chest", cid::LEVEL_ENTITY, 0, &["red_shulker_box", "stone"], &[]),
+            // 段ボールなどアドオンの入れ物は今までどおり
+            ("BlockContainer27", cid::LEVEL_ENTITY, 0, &["undyed_shulker_box", "red_shulker_box"], &[]),
+        ];
+        for (id, c, s, ok, ng) in cases {
+            for (list, want) in [(ok, true), (ng, false)] {
+                for n in *list {
+                    // 番号をごまかして（7 番の入れ物として）送っても同じ
+                    let cs: Vec<u8> = if inv_of(*c) == Some(Inv::Opened) { vec![*c, cid::LEVEL_ENTITY] } else { vec![*c] };
+                    for c in cs {
+                        let mut inv = if id.is_empty() { PlayerInventory::default() } else { open(id, 27) };
+                        inv.set(Inv::Main, 0, Some(mk(&t, n, 1)));
+                        let before = all(&inv, &t);
+                        assert_eq!(place(&mut inv, &t, -1, 1, (cid::HOTBAR, 0), (c, *s)), want, "{id} {c}/{s} ← {n}");
+                        assert_eq!(all(&inv, &t), before, "{id} {c}/{s} ← {n}: 数が変わった");
+                        assert_eq!(inv.get(Inv::Main, 0).is_none(), want);
+                        // 入れ替えでも同じ
+                        let mut inv = if id.is_empty() { PlayerInventory::default() } else { open(id, 27) };
+                        inv.set(Inv::Main, 0, Some(mk(&t, n, 1)));
+                        assert_eq!(swap(&mut inv, &t, -1, (c, *s), (cid::HOTBAR, 0)), want, "入れ替え {id} {c}/{s} ← {n}");
+                        assert_eq!(all(&inv, &t), before);
+                    }
+                }
+            }
+        }
+        // 防具の枠は 1 個まで（カボチャ 2 個は断る）
+        let mut inv = PlayerInventory::default();
+        inv.set(Inv::Main, 0, Some(mk(&t, "carved_pumpkin", 3)));
+        assert!(!place(&mut inv, &t, -1, 2, (cid::HOTBAR, 0), (cid::ARMOR, 0)));
+        assert!(place(&mut inv, &t, -3, 1, (cid::HOTBAR, 0), (cid::ARMOR, 0)));
+        assert!(!place(&mut inv, &t, -5, 1, (cid::HOTBAR, 0), (cid::ARMOR, 0)));
+        assert_eq!(all(&inv, &t), vec![("minecraft:carved_pumpkin".to_string(), 1), ("minecraft:carved_pumpkin".to_string(), 2)]);
+    }
+
+    /// 馬の鞍の枠: 鞍だけ。ほかの物は断って手に残る（前は通って、閉じると品が消えた）
+    #[test]
+    fn horse_saddle_slot() {
+        let t = t();
+        for (n, want) in [("saddle", true), ("stone", false), ("diamond_horse_armor", false)] {
+            let mut inv = open("minecraft:horse", 2);
+            inv.horse = true;
+            inv.set(Inv::Main, 0, Some(mk(&t, n, 1)));
+            let src = at(&inv, cid::HOTBAR, 0);
+            let ok = send(&mut inv, &t, -1, Action::Place { count: 1, src, dst: Slot { container: HORSE_EQUIP, dyn_id: None, slot: 0, stack_id: 0 } });
+            assert_eq!(ok, want, "{n}");
+            assert_eq!(all(&inv, &t).len(), 1);
+        }
+    }
+
+    /// 前から枠に入っている合わない物（12/23 より前に入れた物）は、取り出せる
+    #[test]
+    fn misfits_already_in_slots_can_leave() {
+        let t = t();
+        let mut inv = PlayerInventory::default();
+        inv.set(Inv::Armor, 2, Some(mk(&t, "stone", 4)));
+        inv.set(Inv::Main, 0, Some(mk(&t, "iron_leggings", 1)));
+        // 合う物との入れ替えも通る
+        assert!(swap(&mut inv, &t, -1, (cid::HOTBAR, 0), (cid::ARMOR, 2)));
+        assert_eq!(inv.get(Inv::Main, 0).map(|x| x.count), Some(4));
+        let mut inv = open("Furnace", 3);
+        inv.set(Inv::Opened, 1, Some(mk(&t, "stone", 4)));
+        assert!(place(&mut inv, &t, -1, 4, (cid::FURNACE_FUEL, 1), (cid::INVENTORY, 9)));
+        assert_eq!(all(&inv, &t), vec![("minecraft:stone".to_string(), 4)]);
+    }
+
+    /// シュルカーへシュルカーは入らない。連打・カーソル・入れ替え・色つきでも、消えない・増えない
+    #[test]
+    fn shulker_into_shulker_refused() {
+        let t = t();
+        for n in ["undyed_shulker_box", "white_shulker_box", "red_shulker_box", "black_shulker_box"] {
+            let mut inv = open("ShulkerBox", 27);
+            inv.set(Inv::Main, 0, Some(mk(&t, n, 1)));
+            inv.set(Inv::Opened, 0, Some(mk(&t, "stone", 5)));
+            let before = all(&inv, &t);
+            for i in 0..20 {
+                let id = -1 - i * 2;
+                let ok = match i % 4 {
+                    0 => place(&mut inv, &t, id, 1, (cid::HOTBAR, 0), (cid::SHULKER, 3)),
+                    1 => swap(&mut inv, &t, id, (cid::HOTBAR, 0), (cid::SHULKER, 0)),
+                    2 => swap(&mut inv, &t, id, (cid::SHULKER, 0), (cid::HOTBAR, 0)),
+                    _ => place(&mut inv, &t, id, 1, (cid::HOTBAR, 0), (cid::LEVEL_ENTITY, 5)),
+                };
+                assert!(!ok, "{n} {i} が通った");
+                assert_eq!(all(&inv, &t), before);
+            }
+            // カーソルに持ってから
+            assert!(place(&mut inv, &t, -101, 1, (cid::HOTBAR, 0), (cid::CURSOR, 0)));
+            assert!(!place(&mut inv, &t, -103, 1, (cid::CURSOR, 0), (cid::SHULKER, 3)));
+            assert!(!swap(&mut inv, &t, -105, (cid::CURSOR, 0), (cid::SHULKER, 0)));
+            assert_eq!(all(&inv, &t), before);
+            assert!(place(&mut inv, &t, -107, 1, (cid::CURSOR, 0), (cid::HOTBAR, 4)));
+            // ほかの物は入る
+            assert!(place(&mut inv, &t, -109, 5, (cid::SHULKER, 0), (cid::SHULKER, 1)));
+            assert_eq!(all(&inv, &t), before);
+        }
+    }
+
+    /// すでに中に入っているシュルカーは消えない: 保存と読み込み・持ち物の品として（壊して拾う・置き直す）・ほかの操作のあとも残り、取り出せる
+    #[test]
+    fn nested_shulker_survives_and_can_leave() {
+        let t = t();
+        let blocks = crate::data::Blocks::load();
+        // 中のシュルカーには石が 7 個
+        let mut inner = mk(&t, "red_shulker_box", 1);
+        inner.nbt = Some(Compound::new().with("Items", entity::items_to_nbt(&[Some(mk(&t, "stone", 7))], &t, &blocks)));
+        let mut items = vec![None; 27];
+        items[0] = Some(inner.clone());
+        items[4] = Some(mk(&t, "coal", 2));
+        let inside = |v: &[Option<Stack>], i: usize| {
+            let x = v[i].as_ref().expect("中のシュルカーが消えた");
+            assert_eq!(t.name(x.id), "minecraft:red_shulker_box");
+            let c = entity::items_from_nbt(x.nbt.as_ref().expect("中身が消えた"), 27, &t);
+            assert_eq!(c[0].as_ref().map(|y| (t.name(y.id).to_string(), y.count)), Some(("minecraft:stone".into(), 7)));
+        };
+        // 1) ブロックの保存と読み込み（本体の入れ替えも同じ道）
+        let be = Compound::new().with("Items", entity::items_to_nbt(&items, &t, &blocks));
+        let v = entity::items_from_nbt(&be, 27, &t);
+        inside(&v, 0);
+        // 2) 壊して品になり、持ち物として保存・読み込みして、置き直す
+        let mut outer = mk(&t, "undyed_shulker_box", 1);
+        outer.nbt = Some(Compound::new().with("Items", entity::items_to_nbt(&v, &t, &blocks)));
+        let (_, back) = stack_from_nbt(&stack_to_nbt(&outer, 3, &t, &blocks), &t).expect("品が読めない");
+        let v = entity::items_from_nbt(back.nbt.as_ref().unwrap(), 27, &t);
+        inside(&v, 0);
+        // 3) 開いて、別の物を動かしても残る。中の別の枠へも動かせる。取り出せる（戻すのは断る）
+        let mut inv = open("ShulkerBox", 27);
+        for (i, x) in v.into_iter().enumerate() {
+            inv.set(Inv::Opened, i, x);
+        }
+        assert!(place(&mut inv, &t, -1, 2, (cid::SHULKER, 4), (cid::INVENTORY, 10)));
+        inside(inv.opened.as_ref().unwrap(), 0);
+        assert!(place(&mut inv, &t, -3, 1, (cid::SHULKER, 0), (cid::SHULKER, 8)));
+        inside(inv.opened.as_ref().unwrap(), 8);
+        assert!(place(&mut inv, &t, -5, 1, (cid::SHULKER, 8), (cid::INVENTORY, 9)));
+        inside(&inv.main, 9);
+        assert!(!place(&mut inv, &t, -7, 1, (cid::INVENTORY, 9), (cid::SHULKER, 8)));
+        inside(&inv.main, 9);
     }
 }

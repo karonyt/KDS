@@ -1207,7 +1207,7 @@ fn main() -> std::io::Result<()> {
                 // karo.view: いなくなった見る人・相手の上書きを忘れる
                 karo_server::game::view::retain(
                     |rid| sessions.values().any(|s| s.runtime_id == rid && s.state == State::InGame),
-                    |rid| sessions.values().any(|s| s.runtime_id == rid) || ents.mobs.list.get(&rid).is_some_and(|m| m.dead.is_none()) || ents.items.contains_key(&rid) || ents.mobs.proj(rid).is_some(),
+                    |rid| sessions.values().any(|s| s.runtime_id == rid) || ents.mobs.list.get(&rid).is_some_and(|m| m.dead.is_none()) || ents.items.contains_key(&rid) || ents.proj(rid).is_some(),
                 );
                 karo_server::game::stall::retain(|id| sessions.contains_key(&id));
                 karo_server::game::stall::retain_sent(|rid| sessions.values().any(|s| s.runtime_id == rid));

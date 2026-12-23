@@ -172,9 +172,10 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
             // 粉雪のバケツ: クリックした面の先に粉雪を置く（音は足元から bucket.empty.powder_snow）。
             // 硫黄キューブのバケツ（1.26.70）: 面の先に硫黄キューブを出す（水は置かない。音は bucket.empty.land_animal）。BDS 1.26.70.3
             let a = tk.get(pos);
-            let target = if tk.info(a).replaceable && a != tk.air() { pos } else { side(pos, face) };
+            // その場に入るのは、重ねた雪に使ったときだけ。草・液体の上面なら 1 つ上（BDS 1.26.70.3・12/23）
+            let target = if thin_snow(&tk, a) { pos } else { side(pos, face) };
             let b = tk.get(target);
-            if b != tk.air() && !tk.info(b).replaceable {
+            if b != tk.air() && !tk.info(b).replaceable && !thin_snow(&tk, b) {
                 false
             } else if item == "powder_snow_bucket" {
                 match crate::game::blocks::state::of(&shared.blocks, "minecraft:powder_snow", &[]) {
@@ -197,9 +198,26 @@ pub fn use_on(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: Conn
             let t = if item == "water_bucket" || fish { Liq::Water } else { Liq::Lava };
             let a = tk.get(pos);
             let i = tk.info(a);
-            let at_pos = a == tk.air() || tk.k.liq(a).is_some() || i.replaceable || (i.disp > 0 && liquid::can_displace(i, t, 8, false));
+            // 置く所（BDS 1.26.70.3 で 21 種 × バケツ 4 種 × 面 3 つを測った。12/23）: ふつうはクリックした面の先。水源・溶岩（源も流れも）・草の
+            // 上面に使えば 1 つ上で、下の源は消えない（前はその場に置いて、溶岩源へ水・水源へ溶岩で源が消えていた）。
+            // その場に入るのは、水を含める物・水の流れ・重ねた雪だけ。生き物のバケツは物に水を含めない（水源にはそのまま出せる）
+            // 背の高い草は、水ならその場（溶岩は 1 つ上）
+            let tall = t == Liq::Water && matches!(crate::game::blocks::state::short(&shared.blocks, a), "tall_grass" | "large_fern");
+            let at_pos = a == tk.air()
+                || thin_snow(&tk, a)
+                || tall
+                || match liquid::of(&tk, a) {
+                    Some(l) => t == Liq::Water && l.t == Liq::Water && (fish || l.depth != 8 || l.falling),
+                    None => !fish && i.disp > 0 && liquid::can_displace(i, t, 8, false),
+                };
             let target = if at_pos { pos } else { side(pos, face) };
-            if liquid::place_source(&mut tk, target, t) {
+            // 生き物のバケツ: 水を含める物（柵など）には置けない。もう水を含んでいれば出せる
+            let refused = fish && {
+                let (b, l1) = tk.layers(target);
+                let j = tk.info(b);
+                b != tk.air() && tk.k.liq(b).is_none() && !thin_snow(&tk, b) && !j.replaceable && j.removable == 0 && j.disp > 0 && tk.k.liq(l1).is_none()
+            };
+            if !refused && liquid::place_source(&mut tk, target, t) {
                 if fish {
                     // BDS 1.26.70.3: 音は使った人の足元から（ウーパールーパーとオタマジャクシは水の音）
                     let snd = if matches!(item, "axolotl_bucket" | "tadpole_bucket") { "bucket.empty.water" } else { "bucket.empty.fish" };
@@ -466,4 +484,9 @@ pub(super) fn campfire_be(tk: &Tk, p: [i32; 3]) -> crate::proto::nbt::Compound {
     be.insert("y", Value::Int(p[1]));
     be.insert("z", Value::Int(p[2]));
     be
+}
+
+/// 重ねた雪（いっぱいの 8 段でない物）。バケツの液体・粉雪はこれをその場で置き換える（BDS 1.26.70.3 で 1 段と 4 段を測った。12/23）
+fn thin_snow(tk: &Tk, r: u32) -> bool {
+    tk.info(r).k == super::kind::K::Snow && crate::game::blocks::state::get_i(&tk.sh.blocks, r, "height").is_some_and(|h| h < 7)
 }

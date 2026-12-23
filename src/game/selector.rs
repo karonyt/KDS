@@ -533,6 +533,8 @@ fn matches(w: &W, ctx: &Ctx, e: Ent, a: &SelArgs, base: [f64; 3], default_player
     for (f, neg) in &a.families {
         let has = match e {
             Ent::Mob(r) => w.ents.mobs.list.get(&r).is_some_and(|m| m.has_family(f)),
+            // オーブだけ inanimate（BDS 1.26.70.3 12/23・bp/OpVa）
+            Ent::Proj(_) if ty == super::xp::ORB_ID => f == "inanimate",
             _ => {
                 // 人は player だけ・落ちている物はどれにも入らない（12/22 BDS: family=mob に人は入らず、inanimate に物は入らない）
                 let fam: &[&str] = if ty == "minecraft:player" { &["player"] } else { &[] };
@@ -709,11 +711,18 @@ fn has_item(w: &W, s: &super::session::Session, h: &HasItem) -> bool {
 }
 
 /// プレイヤー・落ちている物・生きているモブ。
-fn all_ents(w: &W) -> Vec<Ent> {
+fn all_ents(w: &W, a: &SelArgs) -> Vec<Ent> {
     let mut v: Vec<Ent> = w.players().into_iter().map(Ent::Player).collect();
     v.extend(w.ents.items.keys().map(|&k| Ent::Item(k)));
     v.extend(w.ents.mobs.list.values().filter(|m| m.dead.is_none()).map(|m| Ent::Mob(m.rid)));
     v.extend(w.ents.mobs.proj_ids().into_iter().map(Ent::Proj));
+    // 経験値オーブは何百個にもなるので、種類・家族・タグでどうせ合わないときは並べない
+    if a.types.iter().all(|(t, neg)| *neg || t == super::xp::ORB_ID)
+        && a.families.iter().all(|(f, neg)| *neg || f == "inanimate")
+        && (w.ents.orbs.list.any_tagged() || a.tags.iter().all(|(t, neg)| *neg || t.is_empty()))
+    {
+        v.extend(w.ents.orbs.list.keys().map(|&r| Ent::Proj(r)));
+    }
     v
 }
 
@@ -737,8 +746,8 @@ pub fn select(w: &mut W, ctx: &Ctx, t: &Target) -> Vec<Ent> {
                 // @initiator は NPC の会話を始めた人。会話の外では誰にも合わない（12/22 BDS: noTargetMatch）
                 'i' => vec![],
                 's' => ctx.executor.into_iter().collect(),
-                'e' | 'n' => all_ents(w),
-                'r' if a.types.iter().any(|(t, n)| !n && t != "minecraft:player") => all_ents(w),
+                'e' | 'n' => all_ents(w, a),
+                'r' if a.types.iter().any(|(t, n)| !n && t != "minecraft:player") => all_ents(w, a),
                 _ => w.players().into_iter().map(Ent::Player).collect(),
             };
             let alive_only = matches!(kind, 'p' | 'r' | 'n');

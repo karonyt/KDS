@@ -23,7 +23,7 @@ pub(super) fn ent_of_rid(w: &W, rid: u64) -> Option<Ent> {
     if let Some((c, _)) = sess_by_rid(w, rid) {
         return Some(Ent::Player(c));
     }
-    w.ents.mobs.proj(rid).is_some().then_some(Ent::Proj(rid))
+    w.ents.proj(rid).is_some().then_some(Ent::Proj(rid))
 }
 
 /// 共有の Float64Array の先頭へ書く（JS が持つ ArrayBuffer の中身。パックごと）

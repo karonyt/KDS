@@ -1196,9 +1196,36 @@ pub fn owner_gone(rid: u64) {
 /// 浮きの entitySpawn（持ち主）・浮きの beforeEvents.entityRemove・釣れた物の entitySpawn で釣果を見つけて差し替えるので、
 /// KDS ではバニラの魚のままだった（チケット #1602）。
 pub fn other_spawned(rid: u64, ty: &str, pos: [f32; 3], dim: i32) {
+    other_spawned_as(rid, ty, pos, dim, "Spawned");
+}
+
+pub fn other_spawned_as(rid: u64, ty: &str, pos: [f32; 3], dim: i32, cause: &str) {
     if wants(k::SPAWN) {
-        after(k::SPAWN, json!({ "e": { "id": rid.to_string(), "p": 0, "t": ty, "l": pos, "d": dim }, "cause": "Spawned" }));
+        after(k::SPAWN, json!({ "e": { "id": rid.to_string(), "p": 0, "t": ty, "l": pos, "d": dim }, "cause": cause }));
     }
+}
+
+/// 経験値オーブ・落ちるブロック・効果の雲・エンダーアイが消える（一覧から外す前に呼ぶ）: entityRemove の before・after を出し、動的プロパティとタグを捨てる。
+/// died（kill()・/kill）なら entityDie（selfDestruct）も。entityHurt は出ない（BDS 1.26.70.3 12/23・bp/OpVb）
+pub fn light_removing(rid: u64, ty: &str, pos: [f32; 3], dim: i32, died: bool) {
+    if !active() {
+        return owner_gone(rid);
+    }
+    let sh = super::shared();
+    if wants(k::REMOVE_B) || (died && wants(k::DIE)) {
+        let tags = sh.as_ref().and_then(|sh| sh.ws.entity_tags.lock().ok().and_then(|g| g.get(&rid).cloned())).unwrap_or_default();
+        let e = json!({ "id": rid.to_string(), "p": 0, "t": ty, "l": pos, "d": dim, "g": tags });
+        if wants(k::REMOVE_B) {
+            before(k::REMOVE_B, json!({ "e": e }));
+        }
+        if died && wants(k::DIE) {
+            after(k::DIE, json!({ "dead": e, "cause": "selfDestruct", "by": J::Null }));
+        }
+    }
+    if let Some(mut g) = sh.as_ref().and_then(|sh| sh.ws.entity_tags.lock().ok()) {
+        g.remove(&rid);
+    }
+    proj_gone(rid, ty);
 }
 
 /// 釣りの浮きが消える（巻いた・持ち替えた・離れた）: beforeEvents.entityRemove（その場で。写しつき）→ afterEvents.entityRemove。

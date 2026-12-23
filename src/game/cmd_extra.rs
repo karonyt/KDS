@@ -178,7 +178,7 @@ fn pos_of(w: &W, e: Ent) -> Option<([f32; 3], i32)> {
     match e {
         Ent::Mob(r) => w.ents.mobs.list.get(&r).map(|m| (m.pos, m.dim)),
         Ent::Player(id) => w.sessions.get(&id).map(|s| ([s.position[0], s.position[1] - 1.62, s.position[2]], s.dim)),
-        Ent::Proj(r) => w.ents.mobs.proj(r).map(|p| (p.pos, p.dim)),
+        Ent::Proj(r) => w.ents.proj(r).map(|p| (p.pos, p.dim)),
         Ent::Item(_) => None,
     }
 }

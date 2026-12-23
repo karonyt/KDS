@@ -1771,6 +1771,36 @@ pub struct ProjView {
     pub owner_mob: Option<u64>,
 }
 
+impl ProjView {
+    /// 当たり箱の幅と高さ（落ちるブロック 0.98・雲 0.6×1.8 は BDS 1.26.70.3 の getAABB 12/23・bp/OpVa）
+    pub fn body(&self) -> (f32, f32) {
+        match self.ty {
+            "minecraft:falling_block" | "minecraft:tnt" => (0.98, 0.98),
+            "minecraft:area_effect_cloud" => (0.6, 1.8),
+            _ => (0.25, 0.25),
+        }
+    }
+
+    /// 家族（BDS 1.26.70.3 12/23・bp/OpVa: オーブは inanimate だけ・落ちるブロックと雲は何も無い）
+    pub fn has_family(&self, f: &str) -> bool {
+        match self.ty {
+            crate::game::xp::ORB_ID => f == "inanimate",
+            _ if self.unlisted() => false,
+            _ => f == "arrow" || f == "projectile" || f == "inanimate",
+        }
+    }
+
+    /// 飛び道具ではない物（落ちるブロック・雲・エンダーアイ）。家族は無い
+    fn unlisted(&self) -> bool {
+        matches!(self.ty, "minecraft:falling_block" | "minecraft:area_effect_cloud" | super::eye::EYE_ID)
+    }
+
+    /// 名前の無い物として "" に合うか（同じ測定で、オーブ・落ちるブロック・雲は name: "" に入った）
+    pub fn blank_name(&self) -> bool {
+        self.ty == crate::game::xp::ORB_ID || self.unlisted()
+    }
+}
+
 impl Mobs {
     /// 飛び道具なら、そのようす
     pub fn proj(&self, r: u64) -> Option<ProjView> {
@@ -1797,7 +1827,28 @@ impl Mobs {
         if let Some(k) = self.rockets.get(&r) {
             return Some(k.view());
         }
+        // 落ちるブロック・効果の雲（BDS 1.26.70.3 12/23・bp/OpVa: getEntities・@e に入る。位置は箱の底。経験値オーブは Entities::proj）
+        if let Some(f) = self.falling.get(&r) {
+            return Some(ProjView { pos: f.pos, vel: f.vel, dim: f.dim, ty: "minecraft:falling_block", owner_conn: None, owner_mob: None });
+        }
+        if let Some(c) = self.clouds.get(&r) {
+            return Some(ProjView { pos: c.pos, vel: c.vel, dim: c.dim, ty: "minecraft:area_effect_cloud", owner_conn: None, owner_mob: None });
+        }
+        // 投げたエンダーアイ（同 bp/OpVc）
+        if let Some(e) = self.eyes.iter().find(|e| e.rid == r) {
+            return Some(ProjView { pos: e.pos, vel: e.vel, dim: e.dim, ty: super::eye::EYE_ID, owner_conn: None, owner_mob: None });
+        }
         None
+    }
+
+    /// 落ちるブロック・雲・エンダーアイをその場で消す（remove()・kill()・/kill）
+    pub fn light_remove(&mut self, r: u64, out: &mut Outbox, died: bool) -> bool {
+        let Some(p) = self.proj(r).filter(|p| p.unlisted()) else { return false };
+        crate::script::events::light_removing(r, p.ty, p.pos, p.dim, died);
+        let eye = self.eyes.iter().position(|e| e.rid == r);
+        let viewers = self.falling.remove(&r).map(|f| f.viewers).or_else(|| self.clouds.remove(&r).map(|c| c.viewers)).or_else(|| eye.map(|i| self.eyes.swap_remove(i).viewers)).unwrap_or_default();
+        send_to(out, &viewers, &pk::remove_actor(r as i64));
+        true
     }
 
     /// 飛び道具の番号（@e・getEntities）
@@ -1807,6 +1858,9 @@ impl Mobs {
         v.extend(self.hooks.keys().copied());
         v.extend(self.tnt.values().filter(|t| !t.gone).map(|t| t.rid));
         v.extend(self.rockets.keys().copied());
+        v.extend(self.falling.keys().copied());
+        v.extend(self.clouds.keys().copied());
+        v.extend(self.eyes.iter().map(|e| e.rid));
         v
     }
 
@@ -1842,11 +1896,38 @@ impl Mobs {
             t.vel = v;
             return true;
         }
+        if let Some(f) = self.falling.get_mut(&r) {
+            f.vel = v;
+            return true;
+        }
+        // 雲は速さを持つだけで動かない（BDS 1.26.70.3 12/23・bp/OpVa）
+        if let Some(c) = self.clouds.get_mut(&r) {
+            c.vel = v;
+            return true;
+        }
+        if let Some(e) = self.eyes.iter_mut().find(|e| e.rid == r) {
+            e.vel = v;
+            return true;
+        }
         false
     }
 
     /// 動かす（teleport）
-    pub fn proj_move(&mut self, r: u64, pos: [f32; 3]) -> bool {
+    pub fn proj_move(&mut self, r: u64, pos: [f32; 3], out: &mut Outbox) -> bool {
+        if let Some(f) = self.falling.get_mut(&r) {
+            // 速さは落ち始めに戻る（BDS: 6 上へ飛ばすと 106 → 105.96 → 105.88）
+            (f.pos, f.vel) = (pos, [0.0, -0.0392, 0.0]);
+            return true;
+        }
+        if let Some(c) = self.clouds.get_mut(&r) {
+            (c.pos, c.vel) = (pos, [0.0; 3]);
+            send_to(out, &c.viewers, &crate::proto::packets_cmd::move_actor_absolute(r, pos, 2));
+            return true;
+        }
+        if let Some(e) = self.eyes.iter_mut().find(|e| e.rid == r) {
+            (e.pos, e.vel) = (pos, [0.0; 3]);
+            return true;
+        }
         if let Some(a) = self.arrows.get_mut(&r) {
             a.pos = pos;
             a.ex.stuck_to = None;

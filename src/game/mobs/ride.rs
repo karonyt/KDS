@@ -1023,6 +1023,7 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
         s.inv.set(crate::game::inventory::Inv::Opened, i, it);
     }
     s.inv.horse = horse;
+    s.inv.opened_id = m.def().id.clone();
     s.entity_inv = Some((target, window));
     crate::script::events::entity_container(s, m, true);
     crate::script::kevents_cont::entity_open_after(s, m);
@@ -1043,6 +1044,7 @@ pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Ses
         s.entity_inv = None;
         s.inv.opened = None;
         s.inv.horse = false;
+        s.inv.opened_id.clear();
     }
     let Some(m) = ents.mobs.list.get_mut(&rid) else { return };
     if closed {

@@ -992,7 +992,9 @@ fn snow_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessi
         if temp < 0.81 && shared.body.gamerules.bool("mobgriefing") {
             if let (Some((_, "air")), Some((_, below))) = (block_name(shared, f), block_name(shared, [f[0], f[1] - 1, f[2]])) {
                 if below != "air" && !below.contains("water") && !below.contains("snow_layer") && !below.contains("slab") {
-                    if let Some(s) = shared.blocks.default_of("minecraft:snow_layer").map(|b| b.network_hash) {
+                    // 雪の載らない床（氷・柵など）には置かない（置くとすぐ崩れて、毎回置き直す）
+                    let stays = |s: u32| crate::game::blocks::place::Ctx::new(shared).is_some_and(|c| crate::game::blocks::place::can_stay(&c, f, s));
+                    if let Some(s) = shared.blocks.default_of("minecraft:snow_layer").map(|b| b.network_hash).filter(|&s| stays(s)) {
                         set_block(shared, sessions, out, f, s, &|| crate::script::kevents_blocks::mob_src(mb));
                     }
                 }

@@ -273,6 +273,15 @@ impl Q {
         q
     }
 
+    /// 経験値オーブが合うことがあるか（種類・家族・人だけの条件・タグ）。tagged = タグの付いたオーブがある
+    fn may_orb(&self, tagged: bool) -> bool {
+        let id = crate::game::xp::ORB_ID;
+        self.types.iter().all(|t| t == id)
+            && !self.ex_types.iter().any(|t| t == id)
+            && self.families.iter().all(|f| f == "inanimate")
+            && (tagged || self.tags.iter().all(|t| t.is_empty()))
+    }
+
     fn ok(&self, w: &W, e: Ent, p: [f64; 3]) -> bool {
         let ty = w.type_id(e);
         if self.types.iter().any(|t| t != ty) || self.ex_types.iter().any(|t| t == ty) {
@@ -296,7 +305,8 @@ impl Q {
                 let (wd, ht) = match e {
                     Ent::Mob(r) => w.ents.mobs.list.get(&r).map(|m| (m.def().width * m.scale(), m.def().height * m.scale())).unwrap_or((0.0, 0.0)),
                     Ent::Player(_) => (0.6, 1.8),
-                    _ => (0.25, 0.25),
+                    Ent::Item(_) => (0.25, 0.25),
+                    Ent::Proj(r) => w.ents.proj(r).map(|p| p.body()).unwrap_or((0.25, 0.25)),
                 };
                 let (hw, ht) = (wd as f64 / 2.0, ht as f64);
                 for i in 0..3 {
@@ -317,6 +327,7 @@ impl Q {
             let n = match (e, player) {
                 (_, Some(s)) => Some(s.identity.display_name.clone()),
                 (Ent::Mob(r), _) => Some(w.ents.mobs.list.get(&r).and_then(|m| m.name.clone()).unwrap_or_default()),
+                (Ent::Proj(r), _) if w.ents.proj(r).is_some_and(|p| p.blank_name()) => Some(String::new()),
                 _ => None,
             };
             if (self.name.is_some() && self.name != n) || n.is_some_and(|n| self.ex_names.contains(&n)) {
@@ -329,7 +340,7 @@ impl Q {
                 // プレイヤーは player だけ・落ちている物はどの家族でもない（BDS 1.26.70.3）
                 Ent::Player(_) => f == "player",
                 Ent::Item(_) => false,
-                Ent::Proj(_) => f == "arrow" || f == "projectile" || f == "inanimate",
+                Ent::Proj(r) => w.ents.proj(r).is_some_and(|p| p.has_family(f)),
             };
             if !self.families.iter().all(has) || self.ex_families.iter().any(has) {
                 return false;
@@ -444,13 +455,29 @@ fn run<'js>(c: &Ctx<'js>, dim: i32, o: &Object<'js>) -> Result<Value<'js>> {
                 }
             }
             for r in w.ents.mobs.proj_ids() {
-                let Some(pv) = w.ents.mobs.proj(r) else { continue };
+                let Some(pv) = w.ents.proj(r) else { continue };
                 if dim >= 0 && pv.dim != dim {
                     continue;
                 }
                 let p = [pv.pos[0] as f64, pv.pos[1] as f64, pv.pos[2] as f64];
                 if q.ok(w, Ent::Proj(r), p) {
                     hit.push((dist(p), r.to_string(), 0));
+                }
+            }
+        }
+        // 経験値オーブ（BDS 1.26.70.3 12/23・bp/OpVa）。何百個にもなるので、合わないと分かるときは回さず、距離を先に見る
+        if !q.players_only && q.may_orb(w.ents.orbs.list.any_tagged()) {
+            for o in w.ents.orbs.list.values() {
+                if dim >= 0 && o.dim != dim {
+                    continue;
+                }
+                let p = o.pos.map(|v| v as f64);
+                let d = dist(p);
+                if q.max_d.is_some_and(|r| d > r * r) {
+                    continue;
+                }
+                if q.ok(w, Ent::Proj(o.rid), p) {
+                    hit.push((d, o.rid.to_string(), 0));
                 }
             }
         }

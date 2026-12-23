@@ -278,8 +278,9 @@ pub fn insert_slots(cont: &Cont, from: u8, st: &Stack, t: &Tables) -> Vec<usize>
             }
         }
         "BrewingStand" => {
+            // 材料の枠は、材料になる物だけ（BDS 1.26.70.3。ほかの物はホッパーに残る。12/23）
             if from == 1 {
-                vec![0]
+                if entity::brew_reagent(name, t) { vec![0] } else { vec![] }
             } else if n == "blaze_powder" {
                 vec![4]
             } else if matches!(n, "potion" | "splash_potion" | "lingering_potion" | "glass_bottle") {

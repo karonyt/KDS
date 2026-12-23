@@ -96,9 +96,58 @@ pub struct Orb {
     pub dim: i32,
 }
 
+/// オーブの一覧。中身は HashMap のまま使う。消す道（拾った・5 分・奈落・remove()・/kill）は全部 remove を通り、ここで
+/// スクリプトの entityRemove（before・after）を出して、動的プロパティとタグを捨てる
+#[derive(Default)]
+pub struct OrbMap {
+    map: HashMap<u64, Orb>,
+    /// タグを付けたことのあるオーブ（tag= の探しは、これが空ならオーブを見ない）
+    tagged: std::collections::HashSet<u64>,
+}
+
+impl std::ops::Deref for OrbMap {
+    type Target = HashMap<u64, Orb>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for OrbMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
+
+impl OrbMap {
+    pub fn remove(&mut self, rid: &u64) -> Option<Orb> {
+        self.take(*rid, false)
+    }
+
+    /// died: kill()・/kill（BDS 1.26.70.3 は entityDie も出す。12/23・bp/OpVb）
+    fn take(&mut self, rid: u64, died: bool) -> Option<Orb> {
+        let (pos, dim) = self.map.get(&rid).map(|o| (o.pos, o.dim))?;
+        crate::script::events::light_removing(rid, ORB_ID, pos, dim, died);
+        self.tagged.remove(&rid);
+        self.map.remove(&rid)
+    }
+
+    /// タグが付いた
+    pub fn mark(&mut self, rid: u64) {
+        if self.map.contains_key(&rid) {
+            self.tagged.insert(rid);
+        }
+    }
+
+    pub fn any_tagged(&self) -> bool {
+        !self.tagged.is_empty()
+    }
+}
+
+pub const ORB_ID: &str = "minecraft:xp_orb";
+
 #[derive(Default)]
 pub struct Orbs {
-    pub list: HashMap<u64, Orb>,
+    pub list: OrbMap,
 }
 
 fn add_actor(o: &Orb) -> Vec<u8> {
@@ -139,12 +188,75 @@ impl Orbs {
     /// 経験値をオーブにして出す（大きさで分ける）。
     pub fn spawn(&mut self, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, pos: [f32; 3], amount: i32, rng: &mut super::items::Rng) {
         for v in split(amount) {
-            let rid = shared.next_entity_id();
-            let vel = [(rng.f32() * 0.2 - 0.1) * 2.0, rng.f32() * 0.4, (rng.f32() * 0.2 - 0.1) * 2.0];
-            let o = Orb { rid, pos, vel, value: v, age: 0, on_ground: false, sent_pos: pos, target: None, dim: super::dim::current() };
-            broadcast(sessions, out, &add_actor(&o));
-            self.list.insert(rid, o);
+            self.spawn_one(shared, sessions, out, pos, v, rng);
         }
+    }
+
+    /// 1 個だけ出す。スクリプトの entitySpawn は 1 個ごとに cause "Spawned"（BDS 1.26.70.3 12/23・bp/OpVb: 瓶・鉱石・モブ・spawnEntity・/summon）
+    pub fn spawn_one(&mut self, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, pos: [f32; 3], value: i32, rng: &mut super::items::Rng) -> u64 {
+        let rid = self.put(shared, sessions, out, pos, value, rng);
+        crate::script::events::other_spawned(rid, ORB_ID, pos, super::dim::current());
+        rid
+    }
+
+    /// 入れ替え・再起動の前のオーブを戻す（新しく出た物ではないので、知らせは出さない）
+    pub fn restore(&mut self, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, pos: [f32; 3], amount: i32, rng: &mut super::items::Rng) {
+        for v in split(amount) {
+            self.put(shared, sessions, out, pos, v, rng);
+        }
+    }
+
+    fn put(&mut self, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, pos: [f32; 3], value: i32, rng: &mut super::items::Rng) -> u64 {
+        let rid = shared.next_entity_id();
+        let vel = [(rng.f32() * 0.2 - 0.1) * 2.0, rng.f32() * 0.4, (rng.f32() * 0.2 - 0.1) * 2.0];
+        let o = Orb { rid, pos, vel, value, age: 0, on_ground: false, sent_pos: pos, target: None, dim: super::dim::current() };
+        broadcast(sessions, out, &add_actor(&o));
+        self.list.insert(rid, o);
+        rid
+    }
+
+    // ---- エンティティとして（スクリプトの Entity・コマンドの @e） ----
+
+    pub fn view(&self, rid: u64) -> Option<super::mobs::arrows::ProjView> {
+        self.list.get(&rid).map(|o| super::mobs::arrows::ProjView { pos: o.pos, vel: o.vel, dim: o.dim, ty: ORB_ID, owner_conn: None, owner_mob: None })
+    }
+
+    pub fn on_ground(&self, rid: u64) -> bool {
+        self.list.get(&rid).is_some_and(|o| o.on_ground)
+    }
+
+    /// 速さを変える（applyImpulse・clearVelocity）
+    pub fn set_vel(&mut self, rid: u64, v: [f32; 3]) -> bool {
+        let Some(o) = self.list.get_mut(&rid) else { return false };
+        o.vel = v;
+        o.on_ground = false;
+        true
+    }
+
+    /// 動かす（teleport・/tp）。速さは 0 になる（BDS 1.26.70.3 12/23・bp/OpVa）。行き先は今の次元
+    pub fn teleport(&mut self, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rid: u64, pos: [f32; 3]) -> bool {
+        let Some(o) = self.list.get_mut(&rid) else { return false };
+        let to = super::dim::current();
+        let from = std::mem::replace(&mut o.dim, to);
+        (o.pos, o.vel, o.sent_pos, o.on_ground, o.target) = (pos, [0.0; 3], pos, false, None);
+        if from == to {
+            broadcast(sessions, out, &crate::proto::packets_cmd::move_actor_absolute(rid, pos, 2));
+        } else {
+            {
+                let _d = super::dim::enter(from);
+                broadcast(sessions, out, &pk::remove_actor(rid as i64));
+            }
+            broadcast(sessions, out, &add_actor(o));
+        }
+        true
+    }
+
+    /// すぐ消す（remove()・kill()・/kill）
+    pub fn discard(&mut self, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rid: u64, died: bool) -> bool {
+        let Some(o) = self.list.take(rid, died) else { return false };
+        let _d = super::dim::enter(o.dim);
+        broadcast(sessions, out, &pk::remove_actor(rid as i64));
+        true
     }
 
     /// その次元のオーブを見せる。

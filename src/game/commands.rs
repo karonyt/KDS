@@ -146,7 +146,7 @@ impl W<'_> {
             // 物・ボート・トロッコは、中の位置が箱の底より上（通信の位置）。BDS の location・コマンドの位置は箱の底（12/22）
             Ent::Item(r) => self.ents.items.get(&r).map(|i| [i.pos[0] as f64, (i.pos[1] - super::entities::ITEM_HALF) as f64, i.pos[2] as f64]),
             Ent::Mob(r) => self.ents.mobs.list.get(&r).map(|m| [m.pos[0] as f64, (m.pos[1] - m.base_off()) as f64, m.pos[2] as f64]),
-            Ent::Proj(r) => self.ents.mobs.proj(r).map(|p| [p.pos[0] as f64, p.pos[1] as f64, p.pos[2] as f64]),
+            Ent::Proj(r) => self.ents.proj(r).map(|p| [p.pos[0] as f64, p.pos[1] as f64, p.pos[2] as f64]),
         }
     }
     /// その物の次元。
@@ -155,7 +155,7 @@ impl W<'_> {
             Ent::Player(id) => self.sessions.get(&id).map(|s| s.dim).unwrap_or(0),
             Ent::Item(r) => self.ents.items.get(&r).map(|i| i.dim).unwrap_or(0),
             Ent::Mob(r) => self.ents.mobs.list.get(&r).map(|m| m.dim).unwrap_or(0),
-            Ent::Proj(r) => self.ents.mobs.proj(r).map(|p| p.dim).unwrap_or(0),
+            Ent::Proj(r) => self.ents.proj(r).map(|p| p.dim).unwrap_or(0),
         }
     }
     pub fn rot(&self, e: Ent) -> [f32; 2] {
@@ -174,7 +174,7 @@ impl W<'_> {
             Ent::Item(r) => self.ents.items.get(&r).map(|i| item_label(self, self.shared.tables.name(i.stack.id), i.stack.meta)).unwrap_or_else(|| "item".into()),
             // 名札があれば名札、無ければ翻訳キー（クライアントの言語で出る）
             Ent::Mob(r) => self.ents.mobs.list.get(&r).map(|m| m.name.clone().unwrap_or_else(|| format!("%entity.{}.name", m.def().id.trim_start_matches("minecraft:")))).unwrap_or_default(),
-            Ent::Proj(r) => self.ents.mobs.proj(r).map(|p| format!("%entity.{}.name", p.ty.trim_start_matches("minecraft:"))).unwrap_or_default(),
+            Ent::Proj(r) => self.ents.proj(r).map(|p| format!("%entity.{}.name", p.ty.trim_start_matches("minecraft:"))).unwrap_or_default(),
         }
     }
     /// そのチャンクを読み込んでいるか（だれかが持っているチャンクと /tickingarea）。BDS のコマンドは読み込んでいない所のブロックに触れない
@@ -194,7 +194,8 @@ impl W<'_> {
     pub fn body_size(&self, e: Ent) -> (f64, f64) {
         let (w, h) = match e {
             Ent::Player(_) => (0.6, 1.8),
-            Ent::Item(_) | Ent::Proj(_) => (0.25, 0.25),
+            Ent::Item(_) => (0.25, 0.25),
+            Ent::Proj(r) => self.ents.proj(r).map(|p| p.body()).unwrap_or((0.25, 0.25)),
             Ent::Mob(r) => self.ents.mobs.list.get(&r).map(|m| super::mobs::body_box(m)).unwrap_or((0.6, 1.8)),
         };
         (w as f64, h as f64)
@@ -204,7 +205,7 @@ impl W<'_> {
             Ent::Player(_) => "minecraft:player",
             Ent::Item(_) => "minecraft:item",
             Ent::Mob(r) => self.ents.mobs.list.get(&r).map(|m| m.def().id.as_str()).unwrap_or("minecraft:unknown"),
-            Ent::Proj(r) => self.ents.mobs.proj(r).map(|p| p.ty).unwrap_or("minecraft:unknown"),
+            Ent::Proj(r) => self.ents.proj(r).map(|p| p.ty).unwrap_or("minecraft:unknown"),
         }
     }
     pub fn tags(&self, e: Ent) -> Vec<String> {
@@ -224,7 +225,7 @@ impl W<'_> {
             Ent::Player(id) => self.sessions.get(&id).is_some_and(|s| !s.dead),
             Ent::Item(r) => self.ents.items.contains_key(&r),
             Ent::Mob(r) => self.ents.mobs.list.get(&r).is_some_and(|m| m.dead.is_none()),
-            Ent::Proj(r) => self.ents.mobs.proj(r).is_some(),
+            Ent::Proj(r) => self.ents.proj(r).is_some(),
         }
     }
     /// スコアボードの参加者の名前（プレイヤーは名前、ほかは "#番号"）。
@@ -277,7 +278,10 @@ impl W<'_> {
                 super::mobs::teleport(self.ents, r, [feet[0] as f32, feet[1] as f32 + up, feet[2] as f32], rot, self.out)
             }
             Ent::Proj(r) => {
-                self.ents.mobs.proj_move(r, [feet[0] as f32, feet[1] as f32, feet[2] as f32]);
+                let to = [feet[0] as f32, feet[1] as f32, feet[2] as f32];
+                if !self.ents.mobs.proj_move(r, to, self.out) {
+                    self.ents.orbs.teleport(self.sessions, self.out, r, to);
+                }
             }
         }
     }
@@ -2189,7 +2193,7 @@ fn kill(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 }
             }
             Ent::Proj(r) => {
-                if !w.ents.mobs.proj_remove(r) {
+                if !w.ents.proj_remove(w.sessions, w.out, r, true) {
                     continue;
                 }
             }
@@ -2356,6 +2360,12 @@ fn summon(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
     // karo の entitySpawn（before）: 取消すると出さない（スクリプトの runCommand からは入れ子なので呼ばれない。script/kevents_dmg.rs）
     if crate::script::kevents_dmg::spawn_before(def, pos, ctx.dim, "Command") {
         return o.err("commands.summon.failed", vec![]);
+    }
+    // 経験値オーブは本物のオーブ（xp.rs。経験値 1）を出す（12/23 まで、寄らず拾えないモブを出していた）
+    if super::mobs::tables().defs[def].id == super::xp::ORB_ID {
+        let _d = super::dim::enter(ctx.dim);
+        w.ents.orbs.spawn_one(w.shared, w.sessions, w.out, pos, 1, w.rng);
+        return o.ok("commands.summon.success", vec![]);
     }
     let rid = super::mobs::summon_ex(w.ents, w.shared, def, pos, yaw, name.map(|n| super::cmd_parse::unquote(&n)), event.as_deref());
     // BDS は /summon したモブごとに LevelSoundEvent spawn を送る（12/8 gt-join griefsnd。音があるのはウィザー・銅のゴーレムなど）
@@ -2973,6 +2983,10 @@ fn replace_player(w: &mut W, id: ConnId, slot_type: &str, slot_id: i32, st: Opti
     if keep && s.inv.get(inv, i).is_some() {
         return Err(ReplaceFail::Filled);
     }
+    // 防具の枠に合わない物は着けない。成功とは返す（BDS 1.26.70.3: /replaceitem entity @a slot.armor.legs 0 stone → 成功 1・枠は空のまま。12/23）
+    if inv == Inv::Armor && st.as_ref().is_some_and(|x| !super::inventory::armor_slot_ok(i, x.id, &w.shared.tables)) {
+        return Ok(());
+    }
     s.inv.set(inv, i, st);
     s.send_inventory(w.shared);
     s.events.push(super::session::Event::Equipment);
@@ -3141,6 +3155,8 @@ fn tag(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
                 let ok = f(v);
                 if v.is_empty() {
                     m.remove(&r);
+                } else {
+                    w.ents.orbs.list.mark(r);
                 }
                 ok
             }

@@ -466,13 +466,18 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                 let r = rid as u64;
                 let pc = player_conn(w, &by);
                 let prid = pc.and_then(|c| w.sessions.get(&c)).map(|s| s.runtime_id);
+                let okey = pc.and_then(|c| w.sessions.get(&c)).map(|s| (crate::game::mobs::tame::owner_key(s), s.runtime_id));
                 let m = w.ents.mobs.list.get_mut(&r)?;
                 if m.dead.is_some() {
                     return Some(false);
                 }
                 m.tamed = true;
-                if let Some(p) = prid {
-                    m.owner = Some(p as i64);
+                // オオカミ・ネコ・オウムは飼い主を鍵で覚え、体力（40・20）と首輪（赤 14）が付く（tame.rs。BDS 1.26.70.3 12/23:
+                // tame() のあと狼 40/40・猫 20/20・color 14。前は印だけで、体力 8・10 のまま、入り直すと飼い主でなくなっていた）
+                if !crate::game::mobs::tame::tamed_by_script(m, okey) {
+                    if let Some(p) = prid {
+                        m.owner = Some(p as i64);
+                    }
                 }
                 m.persistent = true;
                 m.meta_dirty = true;
@@ -482,6 +487,23 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                 }
                 let m = &w.ents.mobs.list[&r];
                 crate::script::events::tamed(m, pc.and_then(|c| w.sessions.get(&c)));
+                Some(true)
+            })
+            .flatten()
+            .unwrap_or(false)
+        })?,
+    )?;
+    // 色（minecraft:color の value=。0〜15）: 羊の毛・首輪の本当の色を変える（刈った毛・子の色・保存にも効く）。
+    // 前は読み返しの値だけで、見た目も子の色も変わらなかった（BDS 1.26.70.3 12/23: 色を変えた羊に卵を使うと子は同じ色）。変えたら true
+    o.set(
+        "ecolor",
+        Function::new(ctx.clone(), |rid: f64, v: i32| -> bool {
+            with_w(|w| {
+                let m = w.ents.mobs.list.get_mut(&(rid as u64)).filter(|_| (0..16).contains(&v))?;
+                if m.color != v {
+                    m.color = v;
+                    m.meta_dirty = true;
+                }
                 Some(true)
             })
             .flatten()

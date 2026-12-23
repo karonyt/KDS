@@ -40,7 +40,7 @@ pub fn delay(t: Liq) -> u64 {
     }
 }
 
-fn of(tk: &Tk, rid: u32) -> Option<L> {
+pub(super) fn of(tk: &Tk, rid: u32) -> Option<L> {
     tk.k.liq(rid).map(|(t, depth, falling, still)| L { t, depth, falling, still })
 }
 
@@ -493,12 +493,20 @@ pub fn place_source(tk: &mut Tk, pos: [i32; 3], t: Liq) -> bool {
         return true;
     }
     let i = tk.info(a);
-    let ok = a == tk.air() || tk.k.liq(a).is_some() || i.replaceable || i.removable > 0 || (i.disp > 0 && can_displace(i, t, 8, false) && tk.k.liq(l1).is_none());
+    let hold = i.disp > 0 && can_displace(i, t, 8, false);
+    // もう水を含んでいる物へ水: バケツは空になり、見た目は変わらない（BDS 1.26.70.3・水入りの柵。12/23）
+    if hold && tk.k.liq(l1).is_some_and(|l| l.0 == t) {
+        return true;
+    }
+    // 重ねた雪は水を含まず、液体に置き換わる（同）
+    let snow = i.k == super::kind::K::Snow && crate::game::blocks::state::get_i(&tk.sh.blocks, a, "height").is_some_and(|h| h < 7);
+    let ok = snow || a == tk.air() || tk.k.liq(a).is_some() || i.replaceable || i.removable > 0 || (i.disp > 0 && can_displace(i, t, 8, false) && tk.k.liq(l1).is_none());
     if !ok {
         return false;
     }
-    if a != tk.air() && tk.k.liq(a).is_none() && i.disp == 0 {
-        // 草などは壊して置く
+    if a != tk.air() && tk.k.liq(a).is_none() && (snow || !hold) {
+        // 草などは壊して置く。溶岩は、つる・光る地衣・クモの巣のような「水なら含む物」も置き換える
+        // （BDS 1.26.70.3・12/23。前は溶岩だけ消えて、つるが残っていた）
         tk.set(pos, tk.air());
         if i.removable == 2 {
             tk.drop_of(pos, a);

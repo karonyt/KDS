@@ -675,6 +675,10 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                     let r = crate::game::mobs::arrows::spawn_plain(w.ents, w.sessions, w.shared, &full_name(&ty), [x as f32, y as f32, z as f32], w.out)?;
                     return Some(r.to_string());
                 };
+                // 経験値オーブは本物のオーブ（経験値 1。BDS 1.26.70.3 12/23・bp/OpXo・OpVd）。前は寄らず拾えないモブだった
+                if crate::game::mobs::tables().defs[def].id == crate::game::xp::ORB_ID {
+                    return Some(w.ents.orbs.spawn_one(w.shared, w.sessions, w.out, [x as f32, y as f32, z as f32], 1, w.rng).to_string());
+                }
                 let rid = crate::game::mobs::summon_ex(w.ents, w.shared, def, [x as f32, y as f32, z as f32], if yaw.is_nan() { 0.0 } else { yaw as f32 }, None, event.as_deref());
                 if let Some(m) = w.ents.mobs.list.get_mut(&rid) {
                     m.dim = dim as i32;

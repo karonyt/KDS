@@ -208,7 +208,9 @@
             // プレイヤーの Body は枠が無いが、外す（undefined）のは true（BDS 1.26.70.3）
             if (!w) return item === undefined && slot === "Body" && this._e.typeId === "minecraft:player";
             // 入る物だけ（BDS 1.26.66 で撮った。入らない物は false で入れない）
-            if (item && !equipOk(slot, item.typeId)) return false;
+            // すでにその枠に同じ種類が入っているときの書き直しは通す: 前の版は画面から何でも入ったので、合わない品が入ったままの人がいる。
+            // 断ると、MakeCountry の入室の持ち物の鍵（lockItems）が transfer_equipment_lock_refused になり、入るたびに蹴られて出し直せない（12/23）
+            if (item && !equipOk(slot, item.typeId) && this.getEquipment(slot)?.typeId !== item.typeId) return false;
             return N.c_set(w[0], this._e._id, w[1], item ? item._to() : null);
         }
         getEquipmentSlot(slot) {

@@ -511,7 +511,14 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
         Function::new(ctx.clone(), |c: Ctx<'js>, rid: f64, tool: Option<String>| -> Result<Value<'js>> {
             let j = with_w(|w| {
                 let held = tool.as_deref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).and_then(|j| super::inventory::item_from_json(w, &j));
-                let (items, _) = w.shared.tables.drops_for(rid as u32, held.as_ref(), w.rng);
+                let (mut items, _) = w.shared.tables.drops_for(rid as u32, held.as_ref(), w.rng);
+                // 表だけを振るこの口は、壊したときに足される分を返さない: 満杯のコンポスターは骨粉なし・カメの卵は何個でも 1 つ
+                // （BDS 1.26.70.3 12/23・bp/KaroLaH・KaroLaS。実際に壊すと骨粉 1・卵 3 つが落ちる＝KaroLaB・KaroLaD。items.rs はそのまま）
+                match crate::game::blocks::state::short(&w.shared.blocks, rid as u32) {
+                    "composter" => items.retain(|s| w.shared.tables.info(s.id).is_none_or(|i| i.name != "minecraft:bone_meal")),
+                    "turtle_egg" => items.iter_mut().for_each(|s| s.count = 1),
+                    _ => {}
+                }
                 serde_json::Value::Array(items.iter().map(|s| super::inventory::item_json(w, s)).collect())
             })
             .unwrap_or_default();

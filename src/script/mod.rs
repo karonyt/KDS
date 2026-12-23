@@ -1222,14 +1222,15 @@ pub fn save_now(ents: &Entities) {
 fn drop_gone(ents: &Entities, tick: u64, all: bool) {
     let v = st(|s| s.store.take_gone(tick, all)).unwrap_or_default();
     // 同じ番号がまた出ている（書けなかったチャンクの記録から戻ったなど）なら捨てない
-    let v: Vec<u64> = v.into_iter().filter(|&r| !ents.mobs.list.contains_key(&r) && !ents.items.contains_key(&r) && ents.mobs.proj(r).is_none()).collect();
+    let v: Vec<u64> = v.into_iter().filter(|&r| !ents.mobs.list.contains_key(&r) && !ents.items.contains_key(&r) && ents.proj(r).is_none()).collect();
     st(|s| v.iter().for_each(|r| s.store.remove_owner(&r.to_string())));
 }
 
 /// 止める・入れ替える前: 消えた分と、記録に書かれず次の本体に出てこない物（残さないモブ・飛んでいる矢など）の分を捨てる
 fn drop_gone_at_stop(ents: &Entities) {
     drop_gone(ents, 0, true);
-    let v = ents.mobs.lost_at_stop();
+    // オーブは次の本体で別の番号になる（handoff）
+    let v: Vec<u64> = ents.mobs.lost_at_stop().into_iter().chain(ents.orbs.list.keys().copied()).collect();
     st(|s| v.iter().for_each(|r| s.store.remove_owner(&r.to_string())));
 }
 

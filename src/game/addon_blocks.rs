@@ -125,6 +125,7 @@ impl Block {
         }
         let full = boxes.len() == 1 && boxes[0] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         BlockProps {
+            snow: None,
             hardness: p.hardness.unwrap_or(0.0),
             blast: p.explosion.unwrap_or(0.0),
             light: p.light.unwrap_or(0),

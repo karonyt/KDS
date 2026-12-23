@@ -313,10 +313,17 @@ fn is_slab(n: &str) -> bool {
     n.ends_with("_slab") && !n.ends_with("double_slab")
 }
 
+/// 光る地衣などの面の印（下・上・北・南・西・東 の順）
+const MULTI_BIT: [i32; 6] = [1, 2, 16, 4, 8, 32];
+
 /// 片方のハーフから、2 枚重ねのハーフの名前
 fn double_slab(c: &Ctx, n: &str) -> Option<String> {
-    let base = n.strip_suffix("_slab")?;
-    let cand = format!("{base}_double_slab");
+    // 銅だけ名前の形が違う（cut_copper_slab → double_cut_copper_slab・waxed_exposed_cut_copper_slab → waxed_exposed_double_cut_copper_slab。
+    // 前は 2 枚にならず、上か隣に置いていた）
+    let cand = match n.strip_suffix("cut_copper_slab") {
+        Some(pre) => format!("{pre}double_cut_copper_slab"),
+        None => format!("{}_double_slab", n.strip_suffix("_slab")?),
+    };
     c.shared.blocks.default_of(&format!("minecraft:{cand}")).map(|_| cand)
 }
 
@@ -334,7 +341,8 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             let cn = c.name(clicked);
             let top = c.s(clicked, "minecraft:vertical_half") == Some("top");
             if cn == n && ((u.face == 1 && !top) || (u.face == 0 && top)) {
-                let r = c.of(&dn, &[("minecraft:vertical_half", V::S(if top { "top" } else { "bottom" }))])?;
+                // 2 枚の形はいつも bottom（上付きから作っても。BDS 1.26.70.3 12/23: オーク・滑らかな石・切り込み入りの銅）
+                let r = c.of(&dn, &[("minecraft:vertical_half", V::S("bottom"))])?;
                 out.sets.push((u.pos, r));
                 return Some(out);
             }
@@ -348,7 +356,7 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
                 if new_top == top {
                     return None;
                 }
-                let r = c.of(&dn, &[("minecraft:vertical_half", V::S(if top { "top" } else { "bottom" }))])?;
+                let r = c.of(&dn, &[("minecraft:vertical_half", V::S("bottom"))])?;
                 out.sets.push((sp, r));
                 return Some(out);
             }
@@ -400,7 +408,24 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
     if c.name(clicked) == "fire" {
         return None;
     }
-    let (pos, face) = if c.replaceable(u.pos) && clicked != block && !on_water && !same {
+    // 雪の層は、落ち葉・ヒカリゴケを置き換えない（上にも載らない。BDS 1.26.70.3 12/23・bp/KaroPl_snow: 手の物は減らず何も置かれない）
+    if n == "snow_layer" && matches!(c.name(clicked), "leaf_litter" | "glow_lichen") {
+        return None;
+    }
+    // つる: つる自身に使っても、置く先にもうつるがあっても、何も起きない（BDS 1.26.70.3・12/23。前は向きだけ変わって 1 個減った）
+    let vine = n == "vine";
+    if vine && (same || c.name(c.get(side(u.pos, u.face))) == "vine" && !c.replaceable(u.pos)) {
+        return None;
+    }
+    // 光る地衣・スカルクヴェイン・樹脂のかたまり: 同じマスの別の面へ足す（1 個減る）。もうある面に使うか、自分自身に使うと、
+    // 当てた面に関係なく 下→上→北→南→西→東 の順に、支えのある空いた面へ足す。無ければ何も起きない（BDS 1.26.70.3・12/23）
+    let multi = state::has(blocks, block, "multi_face_direction_bits");
+    let bits_at = |p: [i32; 3]| if c.name(c.get(p)) == n.as_str() { c.i(c.get(p), "multi_face_direction_bits").unwrap_or(0) } else { 0 };
+    let next_face = |have: i32, p: [i32; 3]| (0..6u8).find(|&f| have & MULTI_BIT[f as usize] == 0 && c.solid(side(p, f), opposite_face(f)));
+    let own_face = if multi && same { Some(next_face(bits_at(u.pos), u.pos)?) } else { None };
+    let (pos, face) = if let Some(f) = own_face {
+        (u.pos, opposite_face(f))
+    } else if c.replaceable(u.pos) && clicked != block && !on_water && !same {
         (u.pos, 1u8)
     } else {
         let mut s = side(u.pos, u.face);
@@ -412,7 +437,7 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
                 k += 1;
             }
         }
-        if !c.replaceable(s) {
+        if !c.replaceable(s) && !(multi && bits_at(s) != 0) {
             return None;
         }
         (s, u.face)
@@ -739,16 +764,12 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
         // （BDS 1.26.70.3: 南の面に当てて置くと北に付く＝グロウライケン 16・ツタ 4）
         let to = opposite_face(face);
         if has("multi_face_direction_bits") {
-            // 下 1・上 2・南 4・西 8・北 16・東 32
-            let bit = match to {
-                0 => 1,
-                1 => 2,
-                3 => 4,
-                4 => 8,
-                2 => 16,
-                _ => 32,
-            };
-            rid = c.set(rid, &[("multi_face_direction_bits", V::I(bit))]);
+            let have = bits_at(pos);
+            let mut bit = MULTI_BIT[to as usize];
+            if have & bit != 0 {
+                bit = MULTI_BIT[next_face(have, pos)? as usize];
+            }
+            rid = c.set(rid, &[("multi_face_direction_bits", V::I(have | bit))]);
         } else {
             // 南 1・西 2・北 4・東 8。上下の面に当てたときは置けない（BDS 1.26.70.3: 石の床の上には置けない）
             let bit = match to {
@@ -883,7 +904,7 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             }
         }
     }
-    if !can_stay(c, pos, rid) {
+    if !can_stay(c, pos, rid) || n == "snow_layer" && snow_only_stays(c.name(c.get(side(pos, 0)))) {
         return None;
     }
     // ストラクチャーブロックは置いたときから save（BDS と同じ。game/structure_block.rs）
@@ -1236,7 +1257,30 @@ fn needs_floor(n: &str) -> bool {
         || n == "leaf_litter"
         || n.ends_with("standing_sign")
         || n == "standing_banner"
-        || matches!(n, "redstone_wire" | "unpowered_repeater" | "powered_repeater" | "unpowered_comparator" | "powered_comparator" | "snow_layer" | "cake" | "flower_pot")
+        || matches!(n, "redstone_wire" | "unpowered_repeater" | "powered_repeater" | "unpowered_comparator" | "powered_comparator" | "cake" | "flower_pot")
+}
+
+/// 人の手では雪を置けないが、スクリプトやコマンドで載せた雪は、隣や床の隣が変わっても残る物（BDS 1.26.70.3 12/23・bp/KaroSmF）
+fn snow_only_stays(n: &str) -> bool {
+    n.contains("_coral") && !n.ends_with("_block") && !n.ends_with("_wall_fan")
+        || matches!(n, "sea_pickle" | "twisting_vines" | "kelp" | "seagrass" | "leaf_litter" | "cactus_flower" | "glow_lichen" | "moss_carpet" | "pale_moss_carpet")
+}
+
+/// 雪の層が載る床か（BDS 1.26.70.3 12/23・bp/KaroSmD・KaroSmE で全ブロックの上に置いた）。上面が固い物のほかに、葉・足場・ハチミツ・
+/// 8 枚そろった雪に載る。柵・塀・氷・薄氷・耕地・土の道・バリア・飾り壺・銅のゴーレム像・ドラゴンの卵には載らない（青氷・氷塊には載る）
+fn snow_floor(c: &Ctx, below: [i32; 3]) -> bool {
+    let r = c.get(below);
+    let n = c.name(r);
+    if n == "snow_layer" {
+        return c.i(r, "height") == Some(7);
+    }
+    if n.ends_with("_leaves") || n.ends_with("_leaves_flowered") || matches!(n, "scaffolding" | "honey_block") || snow_only_stays(n) {
+        return true;
+    }
+    if n.ends_with("fence") || n.ends_with("_wall") || n.ends_with("copper_golem_statue") {
+        return false;
+    }
+    !matches!(n, "ice" | "frosted_ice" | "brittle_ice" | "farmland" | "grass_path" | "barrier" | "decorated_pot" | "dragon_egg") && c.solid(below, 1)
 }
 
 /// direction（鐘・石臼・トリップワイヤーフック）→ 付いている側の面（0 北・1 東・2 南・3 西。BDS 1.26.70.3）
@@ -1341,7 +1385,8 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     if n.ends_with("_button") {
         let f = c.i(rid, "facing_direction").unwrap_or(1) as u8;
         let s = c.get(side(p, opposite_face(f.min(5))));
-        return !c.is_air(s) && !c.name(s).ends_with("piston_arm_collision");
+        // サボテンの横には付かない（BDS 1.26.70.3 12/23・bp/KaroSmB: サボテンに向けて置いたボタンは落ちた）
+        return !c.is_air(s) && !c.name(s).ends_with("piston_arm_collision") && c.name(s) != "cactus";
     }
     if n == "lever" {
         let v = c.s(rid, "lever_direction").unwrap_or("up_north_south");
@@ -1376,7 +1421,9 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     }
     // 壁のサンゴ: coral_direction 0 東・1 西・2 南・3 北 の側
     if n.ends_with("coral_wall_fan") {
-        return held(c, side(p, [5u8, 4, 3, 2][(c.i(rid, "coral_direction").unwrap_or(0) & 3) as usize]));
+        // サボテンには付かない（BDS 1.26.70.3 12/23・bp/KaroSmB）
+        let s = side(p, [5u8, 4, 3, 2][(c.i(rid, "coral_direction").unwrap_or(0) & 3) as usize]);
+        return held(c, s) && c.name(c.get(s)) != "cactus";
     }
     // つる: 付いている面が 1 つも残らなければ消える（残る面は derive）
     if n == "vine" {
@@ -1522,6 +1569,9 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     }
     if n.ends_with("_mushroom") && !n.contains("block") {
         return c.solid(below, 1);
+    }
+    if n == "snow_layer" {
+        return snow_floor(c, below);
     }
     if needs_floor(n) {
         return if n.ends_with("carpet") { !c.is_air(c.get(below)) } else { c.solid(below, 1) };

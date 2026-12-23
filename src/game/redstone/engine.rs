@@ -91,7 +91,7 @@ pub enum Fx {
     /// ピストンで動くブロック（元の位置）・向き・進み（0.5 / 1.0）。その先にいるエンティティ（モブ・落ちている物・人）を押し出す。
     /// BDS 1.26.70.3 で測った: 動き始めの tick に 0.5・次の tick に 1.0 のところまで、体の箱の端をブロックの前の面にそろえる
     /// 押す: 動くブロックの位置・向き・進み・最後の 1 つがピストンの頭か（頭に押された刺さった矢は横なら刺さったまま）
-    Shove(Vec<P>, u8, f32, bool),
+    Shove(Vec<(P, u32)>, u8, f32, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -720,6 +720,18 @@ impl Engine {
             let r = self.rget(w, q);
             let k = t.kind(r);
             add(q, k, out);
+            // ピストンに付けたたいまつ（ピストンが信号を受けると消える）は、伝導体に付けたたいまつと同じ時に計算し直す
+            // （前はピストンの処理のあとに頼んでいて 4 tick 遅れた。BDS 1.26.70.3: 源を置いてから 2 tick 目に消える。gt-ops/OpTo）
+            if let K::Piston { .. } = k {
+                for g in 0..6u8 {
+                    let s = side(q, g);
+                    if let ks @ K::Torch { att, .. } = self.kind(t, w, s) {
+                        if att == opp(g) {
+                            add(s, ks, out);
+                        }
+                    }
+                }
+            }
             if t.conductor(r) {
                 for g in 0..6u8 {
                     if g == opp(f) {

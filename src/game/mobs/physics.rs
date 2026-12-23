@@ -28,9 +28,21 @@ pub struct Terrain {
     /// ワールドの変化をどこまで見たか（None なら次の sync で全部忘れる）
     seen: Option<u64>,
     buf: Vec<[i32; 3]>,
+    /// 直前の sync で変わったブロックの列（x, z）
+    cols: std::collections::HashSet<(i32, i32)>,
 }
 
 const FULL: [[f32; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+/// 雪の層（height 0〜7）の、モブの当たり
+static SNOW: [[[f32; 6]; 1]; 8] = {
+    let mut a = [[[0.0, 0.0, 0.0, 1.0, 0.0, 1.0]]; 8];
+    let mut i = 0;
+    while i < 8 {
+        a[i][0][4] = i as f32 * 0.125;
+        i += 1;
+    }
+    a
+};
 
 impl Terrain {
     pub fn clear(&mut self) {
@@ -50,9 +62,11 @@ impl Terrain {
         match self.seen {
             Some(seq) => {
                 self.buf.clear();
+                self.cols.clear();
                 match w.edits_since(seq, &mut self.buf) {
                     Some(n) => {
                         for p in self.buf.iter() {
+                            self.cols.insert((p[0], p[2]));
                             self.memo.remove(p);
                             self.wet.remove(p);
                             self.fl.remove(p);
@@ -82,6 +96,15 @@ impl Terrain {
     /// 直前の sync で分かった、前の tick から変わったブロック（全部忘れたときは空）
     pub fn edited(&self) -> &[[i32; 3]] {
         &self.buf
+    }
+    /// 体のいる列のブロックが、前の tick から変わったか。止まって眠っているモブも、置かれたブロックからすぐ出す
+    /// （BDS 1.26.70.3 は次の tick。前は遠いモブだと 4 秒ほど埋まったままのことがあった 12/23）
+    pub fn stirred(&self, pos: [f32; 3], w: f32) -> bool {
+        if self.cols.is_empty() {
+            return false;
+        }
+        let r = w / 2.0;
+        ((pos[0] - r).floor() as i32..=(pos[0] + r).floor() as i32).any(|x| ((pos[2] - r).floor() as i32..=(pos[2] + r).floor() as i32).any(|z| self.cols.contains(&(x, z))))
     }
     pub fn clear_sky(&mut self) {
         self.sky.clear();
@@ -129,6 +152,22 @@ impl Terrain {
             None => &FULL,
         }
     }
+    /// モブ・乗り物・TNT・落ちるブロックが立つ・ぶつかる箱。雪の層だけ boxes（落ちた物・矢）より 1 段低く、height×0.125
+    /// （1 枚は当たりなし。BDS 1.26.70.3 12/23・bp/KaroSmD: 牛・ニワトリ・ゾンビ・防具立て・TNT・ボート・トロッコが 0・0.125…0.875）
+    pub fn walk_boxes<'a>(&mut self, sh: &'a Shared, p: [i32; 3]) -> &'a [[f32; 6]] {
+        let h = self.block(sh, p);
+        if h == sh.air {
+            return &[];
+        }
+        match sh.tables.blocks.get(&h) {
+            Some(b) => match b.snow {
+                Some(0) => &[],
+                Some(n) => &SNOW[n as usize & 7],
+                None => &b.boxes,
+            },
+            None => &FULL,
+        }
+    }
     pub fn kind(&mut self, sh: &Shared, p: [i32; 3]) -> Option<Kind> {
         let h = self.block(sh, p);
         sh.body.kinds.get(&h).copied()
@@ -160,7 +199,7 @@ impl Terrain {
     /// 前は上の板（上面 1.0）を 1 マスの段差として道にし、跳んで乗って足場づたいに歩いた（12/20 #1610 資源1: ガラスで囲った村人が
     /// 足場を登って逃げた・#1388）
     pub fn standable(&mut self, sh: &Shared, p: [i32; 3]) -> bool {
-        let bxs = self.boxes(sh, p);
+        let bxs = self.walk_boxes(sh, p);
         if is_scaffold_box(bxs) && is_scaffold(sh, self.block(sh, p)) {
             return false;
         }
@@ -296,7 +335,7 @@ fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], out: &mut Vec
                 let h = t.block(sh, [x, y, z]);
                 let conn = conn_of(sh, h);
                 // 足場の上の板は、体の下の面がその上（板の上面より上）にあるときだけ当たる（下・中・横からは素通り）
-                let bxs = t.boxes(sh, [x, y, z]);
+                let bxs = t.walk_boxes(sh, [x, y, z]);
                 if is_scaffold_box(bxs) && is_scaffold(sh, h) && !scaffold_collides(b[1], y) {
                     continue;
                 }
@@ -336,6 +375,12 @@ fn is_scaffold_box(b: &[[f32; 6]]) -> bool {
 /// 足場（scaffolding）か
 pub(crate) fn is_scaffold(sh: &Shared, h: u32) -> bool {
     sh.blocks.by_hash(h).is_some_and(|b| b.name == "minecraft:scaffolding")
+}
+
+/// ピストンで動いている途中のブロック（moving_block）か
+pub(crate) fn is_moving(sh: &Shared, h: u32) -> bool {
+    static H: std::sync::OnceLock<std::collections::HashSet<u32>> = std::sync::OnceLock::new();
+    H.get_or_init(|| crate::game::blocks::state::of(&sh.blocks, "minecraft:moving_block", &[]).into_iter().collect()).contains(&h)
 }
 
 /// 足場（y のマス）の上の板が、体の下の面 bottom の体に当たるか。
@@ -422,64 +467,194 @@ pub fn move_box(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, d: 
     Moved { pos: [(b[0] + b[3]) / 2.0, b[1], (b[2] + b[5]) / 2.0], on_ground, hit_wall }
 }
 
-/// 体がブロックの箱に埋まっているときの押し出し先（無ければ None）。
-/// BDS 1.26.70.3 で測った（12/20 #1545。幅 1.61・高さ 1.68 の動かないモブ。/srv/bulk/work/wedge-1545）:
-/// - 横のブロックに 0.305 掛かる所へ出す・あとから横にブロックを置く → その軸だけ 0.305 外へ（掛かりがちょうど 0 になる所）。
-///   腰の高さのブロックでも同じ
-/// - 足元の真ん中に 1 マスのブロックを置く → 上へ 1.0（ブロックの上に乗る）
-/// - 両側のブロックに掛かっている（幅 1 の隙間）→ 片方からだけ出て、もう片方には埋まったまま止まる（上へは出ない）
-/// ここでは ±x・±z・上 のうち、埋まっている箱を全部抜けるのにいちばん短く（1 マスまで）、抜けた先が空いている向きへ動かす
-/// （上は体の真ん中の真下に箱があるときだけ）。
-/// 抜けた先が空いていなければ動かさない（両側の隙間は BDS と違ってそのまま。行ったり来たりさせない）。
+/// 世界の座標の箱（下の角 3 つ・上の角 3 つ）
+pub type Aabb = [f32; 6];
+
+/// 「触れているだけ」と見る重なり・すき間（f32 の丸めの分。遠い座標では広げる）
+fn slack(b: &Aabb) -> f32 {
+    b.iter().fold(1e-3f32, |e, v| e.max(v.abs() * 2.5e-7))
+}
+
+/// 箱どうしの重なり（軸ごと。負はすき間）
+fn overlap(a: &Aabb, o: &Aabb) -> [f32; 3] {
+    [0, 1, 2].map(|i| (a[i + 3] - o[i]).min(o[i + 3] - a[i]))
+}
+
+fn inside(a: &Aabb, o: &Aabb, e: f32) -> bool {
+    overlap(a, o).iter().all(|v| *v > e)
+}
+
+/// 箱 o から出るのにいちばん短い軸・向き・長さ（axes が false の軸は見ない）。同じ長さなら上下・x・z の順、＋の向き
+fn way_out(b: &Aabb, o: &Aabb, axes: [bool; 3]) -> Option<(usize, f32, f32)> {
+    let e = slack(b);
+    let mut best: Option<(usize, f32, f32)> = None;
+    for a in [1, 0, 2].into_iter().filter(|a| axes[*a]) {
+        for (sign, need) in [(1.0f32, o[a + 3] - b[a]), (-1.0, b[a + 3] - o[a])] {
+            if best.is_none_or(|x| need < x.2 - if x.0 == 1 { e } else { 0.0 }) {
+                best = Some((a, sign, need));
+            }
+        }
+    }
+    best
+}
+
+/// ブロックの箱に埋まった体の押し出し。動かす量と、次の tick も続けて見るかを返す（動かなければ None）。
+///
+/// BDS 1.26.70.3 で測った（12/20 #1545 /srv/bulk/work/wedge-1545、12/23 #1610 gt-ops/src/OpEb.js・OpEc.js・OpEe.js）決まり:
+/// - 埋まっている箱を 1 つずつ見て、その箱からいちばん短く出る軸（上下も）へ動かす。周りが空いているかは見ない
+///   （行き先が別のブロックの中でも入る。少しすき間のある隣のブロックは止めない）
+/// - 前の箱で x・z に抜けたら、次の箱はもう見ない。上へ抜けたときは、上に積んだ箱ならさらに上へ（幅 1.4 のゴーレムの足元に
+///   2 段置くと 2 上がる）、横の箱なら横へも出る
+/// - 逆向きの 2 つ（両側のブロックに掛かっている）は先の方だけ
+/// - 出る向きにぴったり触れているブロックがあると動かない ＝ ピストンでガラスに埋められ、先が石のモブは、横が空いていても埋まったまま。
+///   ただし直前の tick に動いた（押された・押し出された）ときは 1 回だけ越える（hop）: 牛 1.5 → 2.45（石の中）→ 1.55 で止まる・
+///   幅 1 のすき間のゴーレム 0.5 → 0.7 → 0.3 で止まる
+/// - 下へは床まで（低い天井に頭が入った牛は、床の上なら動かない）
+/// - moving = ピストンで動いている途中のブロック。着くまで埋まりには数えず、出る向きを止めるだけ（BDS: レール・柵が動いてきてもモブは出ない）
+pub fn depen(b: &Aabb, boxes: &[Aabb], moving: &[Aabb], hop: bool) -> Option<([f32; 3], bool)> {
+    let e = slack(b);
+    let mut v = [0.0f32; 3];
+    for o in boxes.iter().filter(|o| inside(b, o, e)) {
+        let m = [0, 1, 2, 3, 4, 5].map(|i| b[i] + v[i % 3]);
+        let ov = overlap(&m, o);
+        if ov[0] <= e || ov[2] <= e {
+            continue;
+        }
+        let Some((a, sign, need)) = way_out(&m, o, [true, ov[1] > e, true]) else { continue };
+        // 1 マスより長くは動かさない（BDS: 頭のマスに石を置いた幅 1.4 のゴーレムは、横へ 1.2 出ずに止まったまま）
+        if v[a] * sign < 0.0 || need > 1.0 + e {
+            continue;
+        }
+        // 丸めでまた重ならないよう、触れている幅の半分だけ余計に離す
+        v[a] += sign * (need + e / 2.0);
+    }
+    // 出る向きに触れているブロック
+    let mut hopped = false;
+    for a in 0..3 {
+        if v[a] == 0.0 {
+            continue;
+        }
+        let (a1, a2) = ((a + 1) % 3, (a + 2) % 3);
+        let gap = |o: &Aabb| if v[a] > 0.0 { o[a] - b[a + 3] } else { b[a] - o[a + 3] };
+        let near = boxes.iter().chain(moving).filter(|o| overlap(b, o)[a1] > e && overlap(b, o)[a2] > e && gap(o) >= -e).map(gap).fold(f32::MAX, f32::min);
+        if a == 1 && v[a] < 0.0 {
+            v[a] = if near <= e { 0.0 } else { -(-v[a]).min(near) };
+        } else if near <= e {
+            if hop {
+                hopped = true;
+            } else {
+                v[a] = 0.0;
+            }
+        }
+    }
+    (v != [0.0; 3]).then_some((v, !hopped))
+}
+
+/// depen を、体のまわりのブロックで（pos = 足元の真ん中）。返すのは新しい位置と、次の tick も続けて見るか。
 /// minecraft.wiki「Entity」の「固いブロックが体に入ってきたときは、外へは動けるが中へは動けない」は move_box の側
-pub fn unstick(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32) -> Option<[f32; 3]> {
-    const E: f32 = 1e-3;
-    let hits = |t: &mut Terrain, b: [f32; 6], out: &mut Vec<[f32; 6]>| {
-        out.clear();
-        for x in (b[0] + E).floor() as i32..=(b[3] - E).floor() as i32 {
-            for z in (b[2] + E).floor() as i32..=(b[5] - E).floor() as i32 {
-                for y in (b[1] + E).floor() as i32..=(b[4] - E).floor() as i32 {
-                    // 足場は中に入れる（埋まった扱いにしない。前は中のモブを板の上へ 1.0 押し上げ、足場の柱を昇らせていた 12/20 運営）
-                    let bxs = t.boxes(sh, [x, y, z]);
-                    if is_scaffold_box(bxs) && is_scaffold(sh, t.block(sh, [x, y, z])) {
+pub fn unstick(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, hop: bool) -> Option<([f32; 3], bool)> {
+    let b = aabb(pos, w, h);
+    let e = slack(&b);
+    let mut boxes: Vec<Aabb> = vec![];
+    let mut moving: Vec<Aabb> = vec![];
+    let mut any = false;
+    // 隣で触れているだけのブロックも要る（出る向きを止める）。下は落ちる先の 1 マス
+    for x in (b[0] - e).floor() as i32..=(b[3] + e).floor() as i32 {
+        for z in (b[2] - e).floor() as i32..=(b[5] + e).floor() as i32 {
+            for y in (b[1] - 1.0).floor() as i32..=(b[4] + e).floor() as i32 {
+                let bxs = t.walk_boxes(sh, [x, y, z]);
+                if bxs.is_empty() {
+                    continue;
+                }
+                // 足場は中に入れる（埋まった扱いにしない。前は中のモブを板の上へ 1.0 押し上げ、足場の柱を昇らせていた 12/20 運営）
+                if is_scaffold_box(bxs) && is_scaffold(sh, t.block(sh, [x, y, z])) {
+                    continue;
+                }
+                let going = is_moving(sh, t.block(sh, [x, y, z]));
+                for bx in bxs {
+                    let o = [x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]];
+                    // 下のマスから上へはみ出す箱（柵の 1.5）は、前と同じく埋まりに数えない
+                    if (y as f32) < b[1].floor() && o[4] > b[1] + e {
                         continue;
                     }
-                    for bx in bxs {
-                        let o = [x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]];
-                        if (0..3).all(|i| b[i] < o[i + 3] - E && b[i + 3] > o[i] + E) {
-                            out.push(o);
-                        }
+                    if going {
+                        moving.push(o);
+                        continue;
                     }
+                    any |= inside(&b, &o, e);
+                    boxes.push(o);
                 }
             }
         }
-    };
-    let b = aabb(pos, w, h);
-    let mut over = Vec::new();
-    hits(t, b, &mut over);
-    if over.is_empty() {
+    }
+    if !any {
         return None;
     }
-    let mut best: Option<([f32; 3], f32)> = None;
-    let mut tmp = Vec::new();
-    for (axis, sign) in [(0usize, -1.0f32), (0, 1.0), (2, -1.0), (2, 1.0), (1, 1.0)] {
-        let need = over.iter().map(|o| if sign > 0.0 { o[axis + 3] - b[axis] } else { b[axis + 3] - o[axis] }).fold(0.0f32, f32::max);
-        if need > 1.0 + E || best.is_some_and(|x| x.1 <= need) {
-            continue;
-        }
-        // 上へは、体の真ん中の真下に埋まっている箱があるときだけ（その上に乗る）。端だけ掛かった箱の上へは出さない
-        // （BDS: 両側にブロックを置いた所では、上へは出ず埋まったまま止まった）
-        if axis == 1 && !over.iter().any(|o| pos[0] > o[0] && pos[0] < o[3] && pos[2] > o[2] && pos[2] < o[5]) {
-            continue;
-        }
-        let mut q = pos;
-        q[axis] += sign * (need + 1e-4);
-        hits(t, aabb(q, w, h), &mut tmp);
-        if tmp.is_empty() {
-            best = Some((q, need));
+    depen(&b, &boxes, &moving, hop).map(|(v, again)| ([pos[0] + v[0], pos[1] + v[1], pos[2] + v[2]], again))
+}
+
+/// ピストンに押された体の動き方
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Shoved {
+    /// 先のブロックの手前で止まる（トロッコ・防具立て・人・落ちた物）
+    Stop,
+    /// モブ・ボート: 先のブロックの中まで押される（横へ出る方が短ければ横へ）
+    Body,
+    /// 先を見ない（エンドクリスタル）
+    Through,
+}
+
+/// 押している箱のうち、いちばん遠くまで押す物と、その長さ（ax = 向きの軸・sg = 向き）
+pub fn pushed_by(b: &Aabb, pushers: &[Aabb], ax: usize, sg: f32) -> Option<(Aabb, f32)> {
+    let mut best: Option<(Aabb, f32)> = None;
+    for o in pushers.iter().filter(|o| inside(b, o, 1e-4)) {
+        let dv = if sg > 0.0 { o[ax + 3] - b[ax] } else { o[ax] - b[ax + 3] };
+        if best.as_ref().is_none_or(|x| dv.abs() > x.1.abs()) {
+            best = Some((*o, dv));
         }
     }
-    best.map(|x| x.0)
+    best
+}
+
+/// ピストンのブロック by に dv 押される体が動く量（boxes = まわりの動かないブロック）。
+/// BDS 1.26.70.3 で測った（12/23 #1610・gt-ops/src/OpEa.js・OpEd.js・OpEe.js。ピストンの前のマスを 0 とした位置）:
+/// - 先が空き: みな押した面にそろう
+/// - 先が石: トロッコ 1.51・防具立て 1.75・人 1.7（石の手前で止まる）。牛 2.45・ゾンビ 2.3 は石の中まで押される
+/// - モブが横へ寄っていて、押したブロックから横へ出る方が短ければ、石の手前で止まって横へ出る（ゾンビ z 0.75 → 1.7, 1.3）。
+///   上へ押されて天井につかえたときも同じ（ゾンビ・クリーパーは横へ 0.8）
+/// - 押される前から別のブロックに埋まっているモブは、石の手前で止まる
+pub fn shove_delta(b: &Aabb, by: &Aabb, ax: usize, dv: f32, boxes: &[Aabb], how: Shoved) -> [f32; 3] {
+    let mut v = [0.0f32; 3];
+    v[ax] = dv;
+    if how == Shoved::Through {
+        return v;
+    }
+    let e = slack(b);
+    let (a1, a2) = ((ax + 1) % 3, (ax + 2) % 3);
+    let mut free = dv.abs();
+    for o in boxes {
+        let ov = overlap(b, o);
+        // 体の後ろの端より前から始まる箱だけ
+        let ahead = if dv > 0.0 { o[ax] >= b[ax] - e } else { o[ax + 3] <= b[ax + 3] + e };
+        if ov[a1] > e && ov[a2] > e && ahead {
+            let gap = if dv > 0.0 { o[ax] - b[ax + 3] } else { b[ax] - o[ax + 3] };
+            free = free.min((gap - e / 2.0).max(0.0));
+        }
+    }
+    if free >= dv.abs() {
+        return v;
+    }
+    v[ax] = free.copysign(dv);
+    if how == Shoved::Body && !boxes.iter().any(|o| inside(b, o, e)) {
+        let m = [0, 1, 2, 3, 4, 5].map(|i| b[i] + v[i % 3]);
+        let mut axes = [true; 3];
+        axes[ax] = false;
+        match way_out(&m, by, axes) {
+            Some((a, sign, need)) if need <= dv.abs() - free + e => v[a] = sign * (need + e / 2.0),
+            _ => v[ax] = dv,
+        }
+    }
+    v
 }
 
 /// 体の箱がどのブロックの箱にも当たらないか（スポナーの湧く場所）
@@ -490,7 +665,7 @@ pub fn box_free(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32) -> 
         r(2).all(|z| {
             r(1).all(|y| {
                 let o = [x as f32, y as f32, z as f32];
-                !t.boxes(sh, [x, y, z]).iter().any(|c| (0..3).all(|i| b[i] < o[i] + c[i + 3] - 1e-3 && b[i + 3] > o[i] + c[i] + 1e-3))
+                !t.walk_boxes(sh, [x, y, z]).iter().any(|c| (0..3).all(|i| b[i] < o[i] + c[i + 3] - 1e-3 && b[i + 3] > o[i] + c[i] + 1e-3))
             })
         })
     })
@@ -618,8 +793,8 @@ mod scaffold_mob_tests {
         }
         assert!((pos[1] - 200.0).abs() < 1e-3, "足場で高さが変わった: {pos:?}");
         // 3) 中に入ったモブは埋まった扱いにしない（前は板の上へ 1.0 押し上げていた＝はしごのように昇った）
-        assert_eq!(unstick(&mut t, &sh, [2.5, 200.0, 0.5], w, h), None);
-        assert_eq!(unstick(&mut t, &sh, [2.5, 201.0, 0.5], w, h), None);
+        assert_eq!(unstick(&mut t, &sh, [2.5, 200.0, 0.5], w, h, false), None);
+        assert_eq!(unstick(&mut t, &sh, [2.5, 201.0, 0.5], w, h, false), None);
         // 4) 上から落ちてきたら板の上（202.0）で止まる（BDS 1.26.70.3: 上から落とした石は 1.0 で止まる）
         let m = move_box(&mut t, &sh, [2.5, 202.3, 0.5], w, h, [0.0, -0.5, 0.0], &mut buf, false);
         assert!((m.pos[1] - 202.0).abs() < 1e-3 && m.on_ground, "上に立てない: {:?}", m.pos);
@@ -650,5 +825,133 @@ mod embedded_clip_tests {
         assert_eq!(clip(0, &e, &wall, -0.5), 0.0);
         let f = [1.2f32, 0.0, 0.0, 2.2, 2.0, 1.0];
         assert!((clip(0, &f, &wall, -0.5) + 0.2).abs() < 1e-5);
+    }
+}
+
+/// 埋まった体の押し出し・ピストンの押し方（#1545・#1610）。数は BDS 1.26.70.3 の実測（12/20・12/23）
+#[cfg(test)]
+mod depen_tests {
+    use super::*;
+
+    fn cell(x: i32, y: i32, z: i32) -> Aabb {
+        [x as f32, y as f32, z as f32, x as f32 + 1.0, y as f32 + 1.0, z as f32 + 1.0]
+    }
+    fn near(a: [f32; 3], b: [f32; 3]) -> bool {
+        (0..3).all(|i| (a[i] - b[i]).abs() < 0.01)
+    }
+    /// 何 tick か続けて、止まった所。床（y −1）つき
+    fn settle(mut p: [f32; 3], w: f32, h: f32, cells: &[[i32; 3]], mut hop: bool) -> [f32; 3] {
+        let mut boxes: Vec<Aabb> = cells.iter().map(|c| cell(c[0], c[1], c[2])).collect();
+        for x in -3..=4 {
+            for z in -3..=4 {
+                boxes.push(cell(x, -1, z));
+            }
+        }
+        for _ in 0..40 {
+            match depen(&aabb(p, w, h), &boxes, &[], hop) {
+                Some((v, again)) => {
+                    p = [p[0] + v[0], p[1] + v[1], p[2] + v[2]];
+                    hop = again;
+                }
+                None => hop = false,
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn partly_covered_goes_out() {
+        // 0.1 だけ掛かる: 牛・ゾンビ・ゴーレムはその軸だけ外へ
+        assert!(near(settle([1.35, 0.0, 0.5], 0.9, 1.3, &[[0, 0, 0]], false), [1.45, 0.0, 0.5]));
+        assert!(near(settle([0.5, 0.0, 1.1], 0.6, 1.9, &[[0, 0, 0]], false), [0.5, 0.0, 1.3]));
+        assert!(near(settle([1.6, 0.0, 0.5], 1.4, 2.7, &[[0, 0, 0]], false), [1.7, 0.0, 0.5]));
+        // 幅 1.61 の墓守（#1545）: 横へ 0.305・足元の真ん中なら上へ 1.0
+        assert!(near(settle([0.5, 0.0, 0.5], 1.61, 1.68, &[[1, 0, 0]], false), [0.195, 0.0, 0.5]));
+        assert!(near(settle([0.5, 0.0, 0.5], 1.61, 1.68, &[[0, 0, 0]], false), [0.5, 1.0, 0.5]));
+        // 足元に 2 段: ゴーレムは 2 上がる
+        assert!(near(settle([0.5, 0.0, 0.5], 1.4, 2.7, &[[0, 0, 0], [0, 1, 0]], false), [0.5, 2.0, 0.5]));
+    }
+
+    #[test]
+    fn head_in_block() {
+        // 頭のマスに石: 牛は下が短いが床があるので動かない・ゾンビは横へ
+        assert!(near(settle([0.5, 0.0, 0.5], 0.9, 1.3, &[[0, 1, 0]], false), [0.5, 0.0, 0.5]));
+        assert!(near(settle([0.5, 0.0, 0.5], 0.6, 1.9, &[[0, 1, 0]], false), [1.3, 0.0, 0.5]));
+        // 幅 1.4 のゴーレムは出るのに 1 マスより長いので動かない
+        assert!(near(settle([0.5, 0.0, 0.5], 1.4, 2.7, &[[0, 1, 0]], false), [0.5, 0.0, 0.5]));
+        // 足元と横: 上と横の両方へ
+        assert!(near(settle([0.5, 0.0, 0.5], 1.4, 2.7, &[[0, 0, 0], [-1, 0, 0]], false), [0.7, 1.0, 0.5]));
+    }
+
+    #[test]
+    fn gap_settles_on_one_side() {
+        // 幅 1 のすき間: 0.5 → 0.7 → 0.3 で止まる（行ったり来たりしない）
+        assert!(near(settle([0.5, 0.0, 0.5], 1.4, 2.7, &[[-1, 0, 0], [1, 0, 0]], false), [0.3, 0.0, 0.5]));
+        // すでに片方に触れて止まっている所へもう片方を置いても動かない（wedge-1545 still2）
+        assert!(near(settle([0.805, 0.0, 0.5], 1.61, 1.68, &[[-1, 0, 0], [1, 0, 0]], false), [0.805, 0.0, 0.5]));
+        // すき間のある隣のブロックの中へは入り、1 回戻って止まる（牛 0.7 → 1.45 → 0.55）
+        assert!(near(settle([0.7, 0.0, 0.5], 0.9, 1.3, &[[0, 0, 0], [1, 0, 0]], false), [0.55, 0.0, 0.5]));
+    }
+
+    /// 上へ押されて天井に頭が入った牛: 足元のガラスがまだ動いている途中でも、下へは出ない（BDS 1.26.70.3: 3 のまま）
+    #[test]
+    fn moving_block_is_a_floor_but_not_a_burial() {
+        let b = aabb([0.5, 1.0, 0.5], 0.9, 1.3);
+        assert_eq!(depen(&b, &[cell(0, 2, 0)], &[cell(0, 0, 0)], true), None);
+        assert_eq!(depen(&b, &[], &[cell(0, 1, 0)], false), None);
+    }
+
+    /// ピストンの前のマス 0 のガラスが 1 へ動く。先（マス 2）は石 2 段
+    fn piston(p: [f32; 3], w: f32, h: f32, how: Shoved, ahead: &[[i32; 3]]) -> [f32; 3] {
+        let boxes: Vec<Aabb> = ahead.iter().map(|c| cell(c[0], c[1], c[2])).collect();
+        let b = aabb(p, w, h);
+        let (by, dv) = pushed_by(&b, &[cell(1, 0, 0)], 0, 1.0).unwrap();
+        let v = shove_delta(&b, &by, 0, dv, &boxes, how);
+        [p[0] + v[0], p[1] + v[1], p[2] + v[2]]
+    }
+
+    #[test]
+    fn piston_into_wall() {
+        let wall = [[2, 0, 0], [2, 1, 0]];
+        // 止まる物: トロッコ 1.51・防具立て 1.75・人 1.7
+        assert!(near(piston([1.5, 0.0, 0.5], 0.98, 0.7, Shoved::Stop, &wall), [1.51, 0.0, 0.5]));
+        assert!(near(piston([1.5, 0.0, 0.5], 0.5, 1.975, Shoved::Stop, &wall), [1.75, 0.0, 0.5]));
+        assert!(near(piston([1.5, 0.0, 0.5], 0.6, 1.8, Shoved::Stop, &wall), [1.7, 0.0, 0.5]));
+        // モブ: 石の中まで押され、次の tick に戻ってガラスの中で止まる（横は空いている）
+        let glass = [[1, 0, 0], [2, 0, 0], [2, 1, 0]];
+        for (w, h, to, rest) in [(0.9, 1.3, 2.45, 1.55), (0.6, 1.9, 2.3, 1.7)] {
+            let p = piston([1.5, 0.0, 0.5], w, h, Shoved::Body, &wall);
+            assert!(near(p, [to, 0.0, 0.5]), "{p:?}");
+            let q = settle(p, w, h, &glass, true);
+            assert!(near(q, [rest, 0.0, 0.5]), "{q:?}");
+        }
+        // 横へ寄っていれば横へ出る
+        assert!(near(piston([1.5, 0.0, 0.75], 0.6, 1.9, Shoved::Body, &wall), [1.7, 0.0, 1.3]));
+        // 先が空いていれば押した面にそろう（低い石が横にあっても）
+        for how in [Shoved::Stop, Shoved::Body, Shoved::Through] {
+            assert!(near(piston([1.5, 0.0, 0.5], 0.9, 1.3, how, &[[1, 0, 1]]), [2.45, 0.0, 0.5]));
+        }
+        // 前から横の石に埋まっているモブは手前で止まる
+        assert!(near(piston([1.72, 0.0, 0.3], 1.4, 2.7, Shoved::Body, &[[3, 0, 0], [1, 0, -1]]), [2.3, 0.0, 0.3]));
+    }
+
+    /// 遠い座標（f32 の丸めが 0.0005 ほど）でも、出たあとに揺れない
+    #[test]
+    fn far_away_is_stable() {
+        let x = 8191;
+        let boxes = [cell(x, 0, 0), cell(x + 1, 0, 0)];
+        let mut p = [x as f32 + 0.5, 0.0, 0.5];
+        let (mut hop, mut moves) = (false, 0);
+        for _ in 0..20 {
+            match depen(&aabb(p, 0.9, 1.3), &boxes, &[], hop) {
+                Some((v, again)) => {
+                    p = [p[0] + v[0], p[1] + v[1], p[2] + v[2]];
+                    hop = again;
+                    moves += 1;
+                }
+                None => hop = false,
+            }
+        }
+        assert!(moves <= 3, "{moves} 回動いた: {p:?}");
     }
 }

@@ -36,7 +36,7 @@ pub struct Falling {
     /// 鍾乳石・つらら: 着地で置かれずにアイテムになる
     speleothem: bool,
     age: u32,
-    viewers: HashSet<ConnId>,
+    pub(super) viewers: HashSet<ConnId>,
 }
 
 /// 着いた（ブロックの tick が置く）
@@ -93,11 +93,12 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>,
     let viewers: HashSet<ConnId> = sessions.iter().filter(|(_, o)| o.state == State::InGame && o.wants_chunk_in(dim, cx, cz)).map(|(&i, _)| i).collect();
     let f = Falling { rid, pos: [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], vel: [0.0, -0.0392, 0.0], block, dim, start_y: p[1] as f32, hurt, speleothem, age: 0, viewers };
     send_to(out, &f.viewers, &add_packet(&f));
+    crate::script::events::other_spawned(rid, "minecraft:falling_block", f.pos, dim);
     m.falling.insert(rid, f);
     rid
 }
 
-pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
+pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
     if m.falling.is_empty() {
         return;
     }
@@ -112,6 +113,9 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
             let mv = physics::move_box(terrain, shared, f.pos, SIZE, SIZE, f.vel, buf, false);
             f.pos = mv.pos;
             f.vel[1] = (f.vel[1] - 0.04) * 0.98;
+            // 横の速さはスクリプトの applyImpulse でだけ付く（BDS 1.26.70.3 12/23・bp/OpVa: 0.3 → 0.29 → 0.29 → 0.28）
+            f.vel[0] *= 0.98;
+            f.vel[2] *= 0.98;
             if mv.on_ground || f.pos[1] < -70.0 || f.age > 1200 {
                 done.push(f.rid);
                 continue;
@@ -120,6 +124,8 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
         }
     }
     for rid in done {
+        // 着いた・置けずに物になった・奈落（BDS 1.26.70.3 12/23・bp/OpVd: どれも entityRemove の before・after が出る）
+        lend_removing(m, ents, rid, false);
         let Some(f) = m.falling.remove(&rid) else { continue };
         send_to(out, &f.viewers, &pk::remove_actor(f.rid as i64));
         if f.pos[1] < -70.0 || f.age > 1200 {

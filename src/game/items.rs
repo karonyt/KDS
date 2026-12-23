@@ -151,6 +151,8 @@ pub struct ItemInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct BlockProps {
+    /// 雪の層の height（0〜7）。モブの当たりだけ箱が 1 段低い（mobs/physics.rs の walk_boxes）
+    pub snow: Option<u8>,
     /// -1 なら壊せない
     pub hardness: f32,
     pub blast: f32,
@@ -554,6 +556,7 @@ impl Tables {
             let drops = |k: &str| b["drops"][k].as_u64().map(|x| x as usize);
             let (harvest_fix, xp_fix) = props_fix(name.trim_start_matches("minecraft:"));
             let p = BlockProps {
+                snow: None,
                 hardness: b["hardness"].as_f64().unwrap_or(-1.0) as f32,
                 blast: b["blast"].as_f64().unwrap_or(0.0) as f32,
                 light: b["light"].as_u64().unwrap_or(0) as u8,
@@ -624,9 +627,11 @@ impl Tables {
             match name {
                 // 足場: 表は空。BDS は真ん中・端とも 1.0 で止まる（上の板。Java の足場の上に立つときの当たりと同じ形）
                 "minecraft:scaffolding" if p.boxes.is_empty() => p.boxes = vec![[0.0, 0.875, 0.0, 1.0, 1.0, 1.0]],
-                // 雪の層: 表は Java と同じ (height)×0.125（1 層目は空）。BDS は見た目どおり (height+1)×0.125（0 で 0.125・1 で 0.25・7 で 1.0）
+                // 雪の層: 表は Java と同じ (height)×0.125（1 層目は空）。BDS は見た目どおり (height+1)×0.125（0 で 0.125・1 で 0.25・7 で 1.0）。
+                // これは落ちた物・矢の当たり。モブ・乗り物・TNT は height×0.125（mobs/physics.rs の walk_boxes。BDS 1.26.70.3 12/23・bp/KaroSmD）
                 "minecraft:snow_layer" => {
                     if let Some(Value::Int(h)) = states.get("height") {
+                        p.snow = Some((*h).clamp(0, 7) as u8);
                         p.boxes = vec![[0.0, 0.0, 0.0, 1.0, (*h + 1) as f32 * 0.125, 1.0]];
                     }
                 }

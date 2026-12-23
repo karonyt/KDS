@@ -13,6 +13,8 @@ use crate::game::effects;
 pub struct Cloud {
     pub rid: u64,
     pub pos: [f32; 3],
+    /// スクリプトが付けた速さ（読めるだけで、雲は動かない）
+    pub(super) vel: [f32; 3],
     meta: u32,
     radius: f32,
     age: u32,
@@ -20,7 +22,7 @@ pub struct Cloud {
     reapply: u32,
     /// 効かせた相手（プレイヤーは runtime id）→ 次に効かせてよい age
     targets: HashMap<u64, u32>,
-    viewers: HashSet<ConnId>,
+    pub(super) viewers: HashSet<ConnId>,
     sent_radius: f32,
     /// 次元
     pub dim: i32,
@@ -119,12 +121,14 @@ pub fn spawn_with(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Sess
     let rid = shared.next_entity_id();
     let viewers: HashSet<ConnId> = sessions.iter().filter(|(_, x)| x.state == State::InGame && x.wants_chunk((p[0].floor() as i32) >> 4, (p[2].floor() as i32) >> 4)).map(|(&i, _)| i).collect();
     let dim = crate::game::dim::current();
-    let c = Cloud { rid, pos: p, meta, radius: o.radius, age: 0, duration: o.duration, reapply: o.reapply, targets: HashMap::new(), viewers, sent_radius: o.radius, dim, on_use: o.on_use, particle: o.particle, owner: o.owner };
+    let c = Cloud { rid, pos: p, vel: [0.0; 3], meta, radius: o.radius, age: 0, duration: o.duration, reapply: o.reapply, targets: HashMap::new(), viewers, sent_radius: o.radius, dim, on_use: o.on_use, particle: o.particle, owner: o.owner };
     send_to(out, &c.viewers, &add_packet(&c));
+    // cause は Born（BDS 1.26.70.3 12/23・bp/OpTu・OpVb: 残留ポーションの雲。ドラゴンの息の雲は測っていない）
+    crate::script::events::other_spawned_as(rid, "minecraft:area_effect_cloud", p, dim, "Born");
     m.clouds.insert(rid, c);
 }
 
-pub(super) fn tick(m: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
+pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
     if m.clouds.is_empty() {
         return;
     }
@@ -186,6 +190,7 @@ pub(super) fn tick(m: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, out: &
         }
     }
     for rid in gone {
+        lend_removing(m, ents, rid, false);
         if let Some(c) = m.clouds.remove(&rid) {
             send_to(out, &c.viewers, &pk::remove_actor(rid as i64));
         }
@@ -197,7 +202,7 @@ pub(super) fn tick(m: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, out: &
 pub fn hidden_add_packet(rid: u64, pos: [f32; 3]) -> Vec<u8> {
     let ident = std::env::var("KARO_SEAT_ENT").unwrap_or_else(|_| "minecraft:minecart".to_string());
     if ident == "minecraft:area_effect_cloud" {
-        let c = Cloud { rid, pos, meta: 0, radius: 0.0, age: 0, duration: 0, reapply: 0, targets: HashMap::new(), viewers: HashSet::new(), sent_radius: 0.0, dim: 0, on_use: 0.0, particle: None, owner: None };
+        let c = Cloud { rid, pos, vel: [0.0; 3], meta: 0, radius: 0.0, age: 0, duration: 0, reapply: 0, targets: HashMap::new(), viewers: HashSet::new(), sent_radius: 0.0, dim: 0, on_use: 0.0, particle: None, owner: None };
         return add_packet(&c);
     }
     packet(13, |w| {

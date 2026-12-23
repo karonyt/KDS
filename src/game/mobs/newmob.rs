@@ -922,16 +922,25 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
                 }
                 true
             } else if held.is_none() {
-                // 返してもらう（手の物と集めた物）
-                let pos = mb.center();
+                // 返してもらう（手の物と集めた物）。持ち物へ入り、床には落ちない（BDS 1.26.70.3 12/23: 同じ物の山・空いている枠の順。
+                // 前は床に落としていた）。入りきらない分は足もとへ（BDS では測っていない）
                 let items: Vec<Stack> = mb.equipment.take().into_iter().chain(mb.ai.x.carry.take()).collect();
                 mb.ai.x.owner = None;
                 mb.ai.x.spot = None;
                 mb.ai.x.prey = None;
                 send_to(out, &mb.viewers, &crate::game::inventory::mob_equipment(mb.rid, &None, 0, 0, &shared.tables));
-                for st in items {
-                    ents.spawn_item(shared, sessions, out, st, pos, [0.0, 0.2, 0.0], 0);
+                let s = sessions.get_mut(&id).unwrap();
+                for mut st in items {
+                    st.stack_id = 0;
+                    let (rest, touched) = s.inv.add(st, &shared.tables);
+                    for t in touched {
+                        s.resend_slot(t);
+                    }
+                    if let Some(r) = rest {
+                        s.events.push(crate::game::session::Event::Drop(vec![r]));
+                    }
                 }
+                s.events.push(crate::game::session::Event::Equipment);
                 true
             } else {
                 false

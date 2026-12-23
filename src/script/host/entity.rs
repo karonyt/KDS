@@ -81,6 +81,8 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                         let h = match e {
                             Ent::Player(cn) => w.sessions.get(&cn).map(|s| crate::game::survival::eye_pos(s, w.shared)[1] - s.position[1] + 1.52).unwrap_or(1.52),
                             Ent::Mob(r) => w.ents.mobs.list.get(&r).map(head_height).unwrap_or(1.0),
+                            // 落ちるブロックは箱の真ん中（BDS 1.26.70.3 12/23・bp/OpVa）
+                            Ent::Proj(r) if w.ents.mobs.falling.contains_key(&r) => 0.49,
                             // 落ちている物・飛び道具は足もとと同じ（BDS 1.26.70.3）
                             _ => 0.0,
                         };
@@ -238,6 +240,8 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                         let res = edit(v);
                         if v.is_empty() {
                             m.remove(&r);
+                        } else {
+                            w.ents.orbs.list.mark(r);
                         }
                         if op != 0 && res {
                             w.shared.ws.mark_dirty();
@@ -438,8 +442,11 @@ fn flag(w: &W, rid: u64, code: u32) -> f64 {
     }
     let Some((_, s)) = sess_by_rid(w, rid) else {
         // 飛び道具（矢・投げた物など）
-        return match w.ents.mobs.proj(rid) {
+        return match w.ents.proj(rid) {
             Some(p) => match code {
+                // isOnGround・isFalling（BDS 1.26.70.3 12/23・bp/OpVa: 雲とエンダーアイはいつも地面の上・落ちるブロックは落ちている）
+                0 => b(w.ents.orbs.on_ground(rid) || matches!(p.ty, "minecraft:area_effect_cloud" | crate::game::mobs::eye::EYE_ID)),
+                8 => b(p.ty == "minecraft:falling_block"),
                 18 => p.dim as f64,
                 19 => -1.0,
                 _ => 0.0,
@@ -503,7 +510,7 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
         Function::new(ctx.clone(), |id: String| -> f64 {
             with_w(|w| {
                 let r = rid_of(&id)?;
-                (w.ents.mobs.list.get(&r).is_some_and(|m| m.dead.is_none()) || w.ents.items.contains_key(&r) || w.ents.mobs.proj(r).is_some() || sess_by_rid(w, r).is_some()).then_some(r as f64)
+                (w.ents.mobs.list.get(&r).is_some_and(|m| m.dead.is_none()) || w.ents.items.contains_key(&r) || w.ents.proj(r).is_some() || sess_by_rid(w, r).is_some()).then_some(r as f64)
             })
             .flatten()
             .unwrap_or(-1.0)
@@ -525,7 +532,7 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                 if let Some(i) = w.ents.items.get(&r) {
                     return vec![i.vel[0] as f64, i.vel[1] as f64, i.vel[2] as f64];
                 }
-                if let Some(p) = w.ents.mobs.proj(r) {
+                if let Some(p) = w.ents.proj(r) {
                     return vec![p.vel[0] as f64, p.vel[1] as f64, p.vel[2] as f64];
                 }
                 vec![0.0; 3]
@@ -620,7 +627,7 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                 // 相手がいれば、傷の種類によらず吹き飛ぶ（横 0.4・縦 0.4。BDS 1.26.70.3 で 9 種の cause・飛び道具だけの形も同じ 12/22。前は飛ばなかった）
                 let from = by_rid.filter(|b| *b != r).and_then(|b| {
                     let m = w.ents.mobs.list.get(&b).map(|m| m.pos);
-                    m.or_else(|| sess_by_rid(w, b).map(|(_, s)| s.position)).or_else(|| w.ents.mobs.proj(b).map(|p| p.pos))
+                    m.or_else(|| sess_by_rid(w, b).map(|(_, s)| s.position)).or_else(|| w.ents.proj(b).map(|p| p.pos))
                 });
                 if w.ents.mobs.list.contains_key(&r) {
                     if let Some(d) = by_desc {
@@ -699,9 +706,11 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                     t.on_ground = false;
                     return;
                 }
-                if let Some(p) = w.ents.mobs.proj(r) {
+                if let Some(p) = w.ents.proj(r) {
                     let nv = if add { [p.vel[0] + v[0], p.vel[1] + v[1], p.vel[2] + v[2]] } else { v };
-                    w.ents.mobs.proj_set_vel(r, nv);
+                    if !w.ents.mobs.proj_set_vel(r, nv) {
+                        w.ents.orbs.set_vel(r, nv);
+                    }
                     return;
                 }
                 if let Some((c, _)) = sess_by_rid(w, r) {
@@ -751,8 +760,8 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                     w.broadcast(&p);
                     return true;
                 }
-                if w.ents.mobs.proj_remove(r) {
-                    return true;
+                if w.ents.proj(r).is_some() {
+                    return crate::script::events::nested(&c, || w.ents.proj_remove(w.sessions, w.out, r, op as i32 != 1));
                 }
                 let Some((c, _)) = sess_by_rid(w, r) else { return false };
                 if op as i32 == 1 {
@@ -771,7 +780,7 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
         "proj_owner",
         Function::new(ctx.clone(), |rid: f64| -> String {
             with_w(|w| {
-                let p = w.ents.mobs.proj(rid as u64)?;
+                let p = w.ents.proj(rid as u64)?;
                 if let Some(c) = p.owner_conn {
                     let r = w.sessions.get(&c)?.runtime_id;
                     let id = st(|s| s.id_of.get(&r).cloned()).flatten()?;
@@ -842,8 +851,7 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                             Some(m) if m.def().id == crate::game::mobs::shulker::ID => (1.0, 0.98),
                             Some(m) => m.size(),
                             None if sess_by_rid(w, r).is_some() => (0.6, 1.8),
-                            None if w.ents.mobs.tnt.contains_key(&r) => (0.98, 0.98),
-                            None => (0.25, 0.25),
+                            None => w.ents.proj(r).map(|p| p.body()).unwrap_or((0.25, 0.25)),
                         };
                         format!("[{wd},{ht}]")
                     }

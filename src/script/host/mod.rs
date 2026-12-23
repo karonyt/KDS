@@ -43,7 +43,7 @@ pub(super) fn target(w: &W, id: &str) -> Option<Ent> {
     if w.ents.items.contains_key(&r) {
         return Some(Ent::Item(r));
     }
-    if w.ents.mobs.proj(r).is_some() {
+    if w.ents.proj(r).is_some() {
         return Some(Ent::Proj(r));
     }
     None

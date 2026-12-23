@@ -255,7 +255,7 @@ impl Engine {
             let be_ps = unload_bes(t, w, blocks.iter().chain(breaks.iter()));
             w.fx(Fx::Be(p, arm_be(p, 1, 0.0, 0.0, sticky, &push, &destroy)));
             // 頭はピストンの位置から出る
-            w.fx(Fx::Shove(push.iter().copied().chain([p]).collect(), face, 0.5, true));
+            w.fx(Fx::Shove(blocks.iter().copied().chain([(p, 0)]).collect(), face, 0.5, true));
             self.moves.insert(p, Move { extend: true, face, sticky, blocks, breaks, step: 0, bes: vec![], be_ps });
             self.task(now + 1, Task::Piston(p));
         } else if !powered && extended {
@@ -278,7 +278,7 @@ impl Engine {
             let be_ps = unload_bes(t, w, blocks.iter());
             w.fx(Fx::Be(p, arm_be(p, 3, 1.0, 1.0, sticky, &attached, &[])));
             if !attached.is_empty() {
-                w.fx(Fx::Shove(attached.clone(), opp(face), 0.5, false));
+                w.fx(Fx::Shove(blocks.clone(), opp(face), 0.5, false));
             }
             self.moves.insert(p, Move { extend: false, face, sticky, blocks, breaks: vec![], step: 0, bes: vec![], be_ps });
             self.task(now + 1, Task::Piston(p));
@@ -318,9 +318,9 @@ impl Engine {
                     }
                 }
                 // 押されるエンティティ: 進み 1.0（縮むときは引かれるブロックだけ。BDS: 引くときに頭の前の牛は動かない）
-                let mut from: Vec<P> = m.blocks.iter().map(|(q, _)| *q).collect();
+                let mut from: Vec<(P, u32)> = m.blocks.clone();
                 if m.extend {
-                    from.push(p);
+                    from.push((p, 0));
                 }
                 if !from.is_empty() {
                     w.fx(Fx::Shove(from, d, 1.0, m.extend));

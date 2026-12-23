@@ -20,6 +20,8 @@ pub struct ItemX {
     pub projectile: Option<String>,
     pub throw_power: Option<f32>,
     pub ammo: Vec<String>,
+    /// 左手（オフハンド）から使える弾（ammunition の use_offhand）
+    pub ammo_off: Vec<String>,
     /// tick
     pub max_draw: u32,
     pub scale_by_draw: bool,

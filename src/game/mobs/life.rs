@@ -792,6 +792,59 @@ pub fn saddle_quiet(m: &mut Mob) -> bool {
     true
 }
 
+/// 同じ種類のスポーンエッグを使ったら出る子の種類（BDS 1.26.70.3 12/23 に 76 種の卵で測った）。子が出ない種類は None。
+/// 子の姿がある種類はその子、カエルはオタマジャクシ、硫黄キューブは小さいの。アレイは手の物として受け取る（newmob.rs）
+fn egg_child_of(d: &defs::MobDef) -> Option<&str> {
+    match d.id.as_str() {
+        "minecraft:frog" => Some("minecraft:tadpole"),
+        "minecraft:sulfur_cube" => Some(&d.id),
+        "minecraft:tadpole" => None,
+        id => d.baby.is_some().then_some(id),
+    }
+}
+
+/// 同じ種類のスポーンエッグを使う: 相手と同じ所に子が 1 体（entity_born・原因 Born）。羊は親の色・飼っている狼と猫の子は飼われて出る・
+/// 卵の名前は子に付く。サバイバルとアドベンチャーは卵が 1 個減る（BDS 1.26.70.3 12/23）
+fn egg_child(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, name: Option<String>, out: &mut Outbox) -> bool {
+    let Some(p) = ents.mobs.list.get(&target) else { return false };
+    let Some(def) = egg_child_of(p.def()).and_then(|c| super::tables().find(c)) else { return false };
+    let (pos, yaw, dim, color, wool) = (p.pos, p.yaw, p.dim, p.color, p.def().shear.is_some());
+    // karo の entitySpawn（before）: 取消すると出さない（卵は減らない。ブロックに使ったときと同じ。ride.rs）
+    if crate::script::kevents_dmg::spawn_before(def, pos, dim, "SpawnEgg") {
+        return true;
+    }
+    let m = &mut ents.mobs;
+    let rid = crate::script::events::born_scope(|| m.spawn_ex(shared, def, pos, yaw, true, Some("minecraft:entity_born")));
+    if let Some(c) = m.list.get_mut(&rid) {
+        if wool {
+            c.color = color;
+        }
+        if name.is_some() {
+            c.name = name;
+        }
+        c.meta_dirty = true;
+    }
+    super::tame::born(m, rid, target, target);
+    // 飼った狼の子は飼い主が付くが、首輪の色は付かない（猫は親の色。BDS 1.26.70.3 12/23: 狼 9 体・猫 10 体）
+    if let Some(c) = m.list.get_mut(&rid).filter(|c| c.def().id == "minecraft:wolf") {
+        c.color = 0;
+    }
+    use_held(sessions, shared, id, None, out);
+    true
+}
+
+/// 同じ種類のスポーンエッグを使ったか。飼い主が触った狼・猫の「おすわり」などより先に見る（BDS 1.26.70.3 12/23: 飼った狼・猫にも子が出る）
+pub fn egg_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
+    let Some(h) = sessions.get(&id).and_then(|s| s.inv.held().cloned()) else { return false };
+    let Some(egg) = shared.tables.name(h.id).strip_prefix("minecraft:").and_then(|n| n.strip_suffix("_spawn_egg")) else { return false };
+    let Some(m) = ents.mobs.list.get(&target).filter(|m| m.dead.is_none()) else { return false };
+    let d = m.def();
+    if d.custom.is_some() || super::egg_def(egg).is_none_or(|x| super::tables().defs[x].id != d.id) {
+        return false;
+    }
+    egg_child(ents, sessions, shared, id, target, custom_name(&h), out)
+}
+
 /// 触ったときの動き（乗る・取引より前に見る）。何かしたら true。
 pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox, rng: &mut Rng) -> bool {
     let Some(s) = sessions.get(&id) else { return false };
@@ -825,6 +878,18 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         if let Some(s) = sessions.get(&id) {
             crate::script::events::name_tag(s, m, prev.as_deref());
         }
+        use_held(sessions, shared, id, None, out);
+        return true;
+    }
+    // アイアンゴーレムを鉄インゴットで直す（iron_golem.json の interact: 傷があるときだけ・+25・音 irongolem.repair。
+    // BDS 1.26.70.3 12/23: 99→100・40→65、しゃがんでいても同じ。満タンなら減らない・鉄ブロックと鉄塊では直らない）
+    if item == "minecraft:iron_ingot" && d.id == "minecraft:iron_golem" {
+        if m.health >= m.max_hp() {
+            return false;
+        }
+        m.health = (m.health + 25.0).min(m.max_hp());
+        m.meta_dirty = true;
+        send_to(out, &m.viewers, &mob_sound("irongolem.repair", c, d.id.as_str()));
         use_held(sessions, shared, id, None, out);
         return true;
     }

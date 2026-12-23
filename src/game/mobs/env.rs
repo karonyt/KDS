@@ -7,7 +7,7 @@
 //! - 水に触れるだけで 1（10 tick ごと）: ブレイズ・エンダーマン・ストライダー・スノーゴーレム（hurt_on_condition）
 //! - 埋まる: 目のマスが光を通さないまるごとのブロックなら、8 tick めから 10 tick ごとに 2
 //! - マグマ: 立っている間 10 tick ごとに 1。粉雪: 140 tick で凍え切り、40 tick ごとに 1（ブレイズ・ストライダーなどは 5）
-//! - ベリー: 中で動くと 1。ウィザーローズ: 触れている間 1（10 tick ごと）。奈落: 10 tick ごとに 4
+//! - ベリー: 勢いを持って入ると 1。ウィザーローズ: 触れている間 1（10 tick ごと）。奈落: 10 tick ごとに 4
 
 use super::{defs, more, physics, Hit, Mob, Outbox, Shared};
 use crate::game::effects as fx;
@@ -72,8 +72,8 @@ fn wall_immune(id: &str) -> bool {
 }
 
 pub struct Near {
-    /// 動く前の位置
-    pub from: [f32; 3],
+    /// tick の初めの速さ（歩く力・押す力を足す前）
+    pub vel: [f32; 3],
     /// 体が水に触れている（mod.rs の in_water）
     pub water: bool,
     /// 雨・雪が降っている
@@ -180,7 +180,11 @@ pub(super) fn tick(m: &mut Mob, t: &mut physics::Terrain, sh: &Shared, n: &Near,
             }
         }
     }
-    if berry && !matches!(id, "fox" | "bee") && ((m.pos[0] - n.from[0]).abs() >= 0.003 || (m.pos[2] - n.from[2]).abs() >= 0.003) {
+    // ベリー: 前の tick から残っている横の速さがある時だけ（茂みの中では動くたびに速さが 0 に戻る）。だから、歩いて入った時・飛ばされた時に 1 回傷つき、
+    // 茂みの中を歩いて出る間は傷つかない。BDS 1.26.70.3（12/23 bp/Karo1223MhS・MhI・MhA）: 茂みの中に出した牛・豚・村人など 7 種は、
+    // 20〜35 tick 歩いて出ても傷 0。外から押すと 0.008 の動きでも傷。羊は 1 回入るごとに 1。
+    // 前は位置の差で見ていて、中を歩く間 10 tick ごとに傷つき、馬・ゴーレムが BDS の何倍も傷を受けた
+    if berry && !matches!(id, "fox" | "bee") && (n.vel[0].abs() >= 0.003 || n.vel[2].abs() >= 0.003) {
         dmg[5] = (1.0, "contact");
     }
     if rose && !more::immune(m, fx::WITHER) {

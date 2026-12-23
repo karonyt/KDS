@@ -51,6 +51,11 @@ impl Kind {
             Kind::WindCharge(true) => "minecraft:breeze_wind_charge_projectile",
         }
     }
+    /// 投げた・撃ったときの entitySpawn の cause。卵だけ Event（BDS 1.26.70.3 12/23・bp/OpTu・OpVb: 人もディスペンサーも。
+    /// spawnEntity と /summon の卵は Spawned = OpVd）
+    fn shot_cause(self) -> &'static str {
+        if matches!(self, Kind::Egg(_)) { "Event" } else { "Spawned" }
+    }
     /// 高さの半分（音の位置。collision_box の height 0.25・ウィンドチャージ 0.3125）
     fn half(self) -> f32 {
         if matches!(self, Kind::WindCharge(_)) {
@@ -258,7 +263,7 @@ pub fn throw(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared: &
     let side = if egg { yaw.sin() } else { -yaw.sin() } * 0.15;
     let at = [s.position[0] + side, s.position[1] - 1.62 + if egg { 1.42 } else { 1.32 }, s.position[2] + yaw.cos() * 0.15];
     send_to(out, &t.viewers, &mob_sound("throw", at, kind.entity()));
-    crate::script::events::other_spawned(rid, t.kind.entity(), t.pos, t.dim);
+    crate::script::events::other_spawned_as(rid, t.kind.entity(), t.pos, t.dim, t.kind.shot_cause());
     ents.mobs.thrown.insert(rid, t);
 }
 
@@ -341,7 +346,9 @@ pub fn dispense_by(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, sha
         .collect();
     let t = Thrown::new(rid, kind, from, vel, NO_OWNER, owner_rid, viewers, crate::game::dim::current());
     send_to(out, &t.viewers, &add_packet(&t));
-    crate::script::events::other_spawned(rid, t.kind.entity(), t.pos, t.dim);
+    // その場に置いただけ（spawnEntity・/summon）なら卵も Spawned
+    let cause = if vel == [0.0; 3] { "Spawned" } else { t.kind.shot_cause() };
+    crate::script::events::other_spawned_as(rid, t.kind.entity(), t.pos, t.dim, cause);
     ents.mobs.thrown.insert(rid, t);
 }
 

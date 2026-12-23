@@ -315,7 +315,7 @@ impl Entities {
                 // ピストンの頭（piston_arm_collision）は押し出しの相手にしない（下の is_arm を参照）
                 let mut get = |q: [i32; 3]| {
                     let r = w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-                    if is_arm(shared, r) { shared.air } else { r }
+                    if is_arm(shared, r) || super::mobs::physics::is_moving(shared, r) { shared.air } else { r }
                 };
                 if super::fluid_push::box_hits(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF) {
                     let f = 0.1 + ((e.rid.wrapping_mul(2654435761) >> 8) % 1000) as f32 / 1000.0 * 0.2;
@@ -692,6 +692,16 @@ impl Entities {
         }
     }
 
+    /// モブ・人・落ちている物のほかのエンティティ（飛び道具・TNT・花火・落ちるブロック・効果の雲・経験値オーブ）のようす
+    pub fn proj(&self, r: u64) -> Option<super::mobs::arrows::ProjView> {
+        self.mobs.proj(r).or_else(|| self.orbs.view(r))
+    }
+
+    /// 消す（died: kill()・/kill）。オーブ・落ちるブロック・雲はその場で消える（BDS 1.26.70.3 12/23・bp/OpVa: 呼んだすぐ後に isValid が false）
+    pub fn proj_remove(&mut self, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, r: u64, died: bool) -> bool {
+        self.mobs.light_remove(r, out, died) || self.mobs.proj_remove(r) || self.orbs.discard(sessions, out, r, died)
+    }
+
     pub fn all_ids(&self) -> Vec<u64> {
         // モブ・飛んでいる物も（入れ替えのあと次の本体は別の番号で出し直すので、消さないと前の姿が画面に残る。12/7 実機）
         let m = &self.mobs;
@@ -770,7 +780,7 @@ impl Entities {
                         }
                     }
                     Some(Value::String(k)) if k == "orb" => {
-                        self.orbs.spawn(shared, &sessions, &mut out, f3(c.get("Pos")), c.int("Value").unwrap_or(1) as i32, &mut rng);
+                        self.orbs.restore(shared, &sessions, &mut out, f3(c.get("Pos")), c.int("Value").unwrap_or(1) as i32, &mut rng);
                         n += 1;
                     }
                     _ => {}

@@ -15,6 +15,48 @@ thread_local! {
     static OPTS: std::cell::Cell<Option<Opts>> = const { std::cell::Cell::new(None) };
     /// 体の幅のマス数（with_wide の間だけ。1 = 今までどおり 1 列）
     static WIDE: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
+    /// avoid_damage_blocks のモブか（with_harm の間だけ）
+    static HARM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// ベリーを草と同じに見るモブか（with_berry の間だけ）
+    static BERRY_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// navigation の avoid_damage_blocks が true のバニラのモブ（BDS 1.26.70.3 の behavior_packs の entities 131 種を調べた）。
+/// true のモブは、ベリー・サボテン・焚き火の隣のマスを行き先に選ばず、道も避ける。true でないモブ（羊・村人・ウサギ・クリーパーなど）は
+/// 真上だけを通らず、隣は草地と同じに通って、端に触れると傷つく（12/23 bp/Karo1223MhJ: 隣のマスにいた割合は 牛 3%・羊 26〜34%・何も無い床 27〜31%）
+pub fn avoids_harm(d: &super::defs::MobDef) -> bool {
+    if let Some(x) = d.bpx.as_deref() {
+        return x.navx.is_some_and(|n| n.avoid_damage_blocks);
+    }
+    matches!(
+        d.id.strip_prefix("minecraft:").unwrap_or(""),
+        "allay" | "armadillo" | "axolotl" | "bee" | "blaze" | "camel" | "camel_husk" | "cat" | "chicken" | "copper_golem" | "cow" | "creaking" | "donkey" | "fox" | "frog" | "goat" | "happy_ghast" | "hoglin"
+            | "horse" | "iron_golem" | "llama" | "mooshroom" | "mule" | "ocelot" | "panda" | "pig" | "polar_bear" | "ravager" | "skeleton_horse" | "sniffer" | "tadpole" | "trader_llama" | "turtle" | "warden"
+            | "wolf" | "zoglin" | "zombie_horse"
+    )
+}
+
+/// avoid_damage_blocks のモブとして f の中の道を探す
+pub fn with_harm<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = HARM.with(|d| d.replace(on));
+    let r = f();
+    HARM.with(|d| d.set(prev));
+    r
+}
+
+/// ベリーの茂みを避けないモブ: キツネ（ベリーで傷つかない。fox.json の damage_sensor）。
+/// BDS 1.26.70.3（12/23 bp/Karo1223MhX・24 体）: 茂みのマスにいた割合 7%・隣 29% は、茂みの無い部屋の同じマスの 8%・35% とほぼ同じ。
+/// 避けると、茂みにはさまれた残りの通り道のマグマばかり踏んだ（傷 185 回・死 13。茂みの無い部屋は 76 回・死 1、BDS はどちらも 68〜69 回）
+pub fn berry_ok(d: &super::defs::MobDef) -> bool {
+    d.id == "minecraft:fox"
+}
+
+/// f の中で、ベリーを草と同じに見る
+pub fn with_berry<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = BERRY_OK.with(|d| d.replace(on));
+    let r = f();
+    BERRY_OK.with(|d| d.set(prev));
+    r
 }
 
 /// 体の幅のマス数（Java の WalkNodeEvaluator の entityWidth = floor(幅 + 1)）。1 マスより広いモブは、道の点（足元のマス）から
@@ -47,7 +89,7 @@ pub fn with_wide<R>(wide: i32, f: impl FnOnce() -> R) -> R {
 /// 行動パックのモブの navigation.*（BDS の名前）で道の探し方を変える
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Opts {
-    /// avoid_damage_blocks: 傷を受けるブロック（火・溶岩・マグマ・サボテン・ベリー・焚き火）の上と中を通らない
+    /// avoid_damage_blocks: 傷を受けるブロック（火・溶岩・サボテン・ベリー・焚き火。マグマは入らない）の上と中を通らない
     pub avoid_damage: bool,
     /// avoid_sun（昼で、空が見える所を通らない。呼ぶ側が昼かを決める）
     pub avoid_sun: bool,
@@ -196,18 +238,55 @@ enum Cell {
     Air,
 }
 
-/// 危ない（そばを通るのを嫌う: 火・溶岩・マグマ・サボテン・スイートベリー・焚き火）
+/// 触れると傷つくだけの物（avoid_damage_blocks のモブだけが、そばも避ける）
+fn prickly(t: &mut Terrain, sh: &Shared, p: [i32; 3]) -> bool {
+    use crate::game::survival::Kind;
+    match t.kind(sh, p) {
+        Some(Kind::SweetBerry(_)) => !BERRY_OK.with(|b| b.get()),
+        k => matches!(k, Some(Kind::Campfire(_) | Kind::Cactus)),
+    }
+}
+
+/// 体の幅 wide の足場 p のそばに、触れると傷つく物があるか（同じ高さと 1 段下）
+pub fn near_prickly(t: &mut Terrain, sh: &Shared, p: [i32; 3], wide: i32) -> bool {
+    let (lo, hi) = ring(wide);
+    (lo..=hi).any(|dx| (lo..=hi).any(|dz| prickly(t, sh, [p[0] + dx, p[1], p[2] + dz]) || prickly(t, sh, [p[0] + dx, p[1] - 1, p[2] + dz])))
+}
+
+/// 「そば」の広さ（道の点からのマス）。体の幅が 1 マスより広いモブは 1 マス多い。
+/// 両側がベリーの通りの幅を 1〜7 マスに変えて BDS 1.26.70.3 で測った（12/23 bp/Karo1223MhK）: 牛（幅 0.9）は 3 マスから、
+/// 馬・ゴーレム（幅 1.4 = 2 マス）は 5 マスから動き、4 マスまでは 1 歩も動かない。5・6・7 マスの通りで体の真ん中がいた所は
+/// 通りの真ん中から 0〜0.5・0〜1・−0.5〜1.5 で、道の点の前後 2 マスを見るとちょうど合う（3 マス以上の幅は同じ形で広げた＝推測）
+fn ring(wide: i32) -> (i32, i32) {
+    if wide > 1 { (-2, wide) } else { (-1, 1) }
+}
+
+/// 歩き回りの行き先にしてよいか（ai::random_spot）: 立てる所。マグマの上も草と同じに選ぶ（下の cell と同じ測定）。
+/// harm（avoid_damage_blocks）のモブは、ベリー・サボテン・焚き火のそばを選ばない（Java の LandRandomPos が、費用の上乗せのある点を外すのと同じ）
+pub fn stroll_ok(t: &mut Terrain, sh: &Shared, p: [i32; 3], tall: i32, wide: i32, harm: bool) -> bool {
+    use crate::game::survival::Kind;
+    let magma = matches!(t.kind(sh, [p[0], p[1] - 1, p[2]]), Some(Kind::Magma));
+    let ok = if magma { (0..tall).all(|dy| t.passable(sh, [p[0], p[1] + dy, p[2]])) } else { walkable(t, sh, p, tall, true) };
+    // 行き先の体の真ん中は、このマスの真ん中
+    ok && !(harm && near_prickly(t, sh, node_of([p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], wide), wide))
+}
+
+/// 危ない（真上・中を通らない: 火・溶岩・サボテン・スイートベリー・焚き火）。
+/// マグマは入らない: BDS 1.26.70.3 では avoid_damage_blocks が true の牛・ゴーレムも、草のマスと同じ割合でマグマの上を歩く
+/// （12/23 bp/Karo1223MhA・MhJ: 1 m 歩くごとに踏む数は 牛 0.06・オオカミ 0.04・村人 0.05・羊 0.07・ニワトリ 0.04。
+/// 前は通れない所にしていて、乗ってしまうと抜ける道も無く、立ったまま焼け死んだ）
 fn dangerous(t: &mut Terrain, sh: &Shared, p: [i32; 3]) -> bool {
     use crate::game::survival::Kind;
     match t.kind(sh, p) {
         Some(Kind::Lava) => !opts().is_some_and(|o| o.lava),
-        k => matches!(k, Some(Kind::Fire(_) | Kind::Campfire(_) | Kind::Cactus | Kind::SweetBerry(_) | Kind::Magma)),
+        Some(Kind::SweetBerry(_)) => !BERRY_OK.with(|b| b.get()),
+        k => matches!(k, Some(Kind::Fire(_) | Kind::Campfire(_) | Kind::Cactus)),
     }
 }
 
 /// ブロックの当たりの上面（0 は箱なし。柵・塀は 1.5）
 fn top(t: &mut Terrain, sh: &Shared, p: [i32; 3]) -> f32 {
-    t.boxes(sh, p).iter().map(|b| b[4]).fold(0.0f32, f32::max)
+    t.walk_boxes(sh, p).iter().map(|b| b[4]).fold(0.0f32, f32::max)
 }
 
 fn cell(t: &mut Terrain, sh: &Shared, p: [i32; 3], tall: i32, avoid_water: bool) -> Cell {
@@ -233,7 +312,8 @@ fn cell(t: &mut Terrain, sh: &Shared, p: [i32; 3], tall: i32, avoid_water: bool)
                     continue;
                 }
                 let q = [p[0] + ix, p[1], p[2] + iz];
-                if !pass(t, sh, q) && top(t, sh, q) > low.max(0.0) + 0.6 {
+                // 残りのマスも、ベリー・焚き火・火の中には入らない（箱が低いか無いので、前は幅 1.4 の馬・ゴーレムの半身が茂みを通った）
+                if !pass(t, sh, q) && (top(t, sh, q) > low.max(0.0) + 0.6 || dangerous(t, sh, q)) {
                     return Cell::Blocked;
                 }
                 for dy in 1..need {
@@ -267,7 +347,7 @@ fn cell(t: &mut Terrain, sh: &Shared, p: [i32; 3], tall: i32, avoid_water: bool)
         if bt > 1.0 {
             return Cell::Blocked;
         }
-        if !t.standable(sh, below) {
+        if !t.standable(sh, below) && !matches!(t.kind(sh, below), Some(Kind::Magma)) {
             if t.is_water(sh, below) {
                 if avoid_water {
                     return Cell::Blocked;
@@ -283,23 +363,30 @@ fn cell(t: &mut Terrain, sh: &Shared, p: [i32; 3], tall: i32, avoid_water: bool)
                 // can_path_over_lava: 溶岩の上も道にする
                 return Cell::Open { floor: 0.0, malus: 0, nocut: false, water: false };
             } else if dangerous(t, sh, below) {
-                return Cell::Blocked; // マグマ・焚き火の上
+                return Cell::Blocked; // 溶岩・焚き火の上
             } else {
                 return Cell::Air;
             }
         }
     }
-    // 費用: 水 8・危ない物のそば 8（Java の WATER / DANGER_FIRE / DANGER_OTHER）
+    // 費用: 水 8・危ない物のそば 8（Java の WATER / DANGER_FIRE / DANGER_OTHER）。
+    // 溶岩・火のそばはどのモブも、ベリー・サボテン・焚き火のそばは avoid_damage_blocks のモブだけ（avoids_harm の測定）
     let mut malus = if water { 800 } else { 0 };
     let mut nocut = DOORS.with(|d| d.get()) && is_wood_door(sh, t.block(sh, p));
+    let harm = HARM.with(|h| h.get());
+    let near = |t: &mut Terrain, q: [i32; 3]| dangerous(t, sh, q) && (harm || !prickly(t, sh, q));
     'n: for dx in -1..=1 {
         for dz in -1..=1 {
-            if (dx != 0 || dz != 0) && (dangerous(t, sh, [p[0] + dx, p[1], p[2] + dz]) || dangerous(t, sh, [p[0] + dx, p[1] - 1, p[2] + dz])) {
+            if (dx != 0 || dz != 0) && (near(t, [p[0] + dx, p[1], p[2] + dz]) || near(t, [p[0] + dx, p[1] - 1, p[2] + dz])) {
                 malus += 800;
                 nocut = true;
                 break 'n;
             }
         }
+    }
+    if harm && wide > 1 && !nocut && near_prickly(t, sh, p, wide) {
+        malus += 800;
+        nocut = true;
     }
     Cell::Open { floor: low, malus, nocut, water }
 }

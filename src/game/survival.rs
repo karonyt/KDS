@@ -800,8 +800,8 @@ pub fn cause_armour(c: &str) -> bool {
     )
 }
 
-/// 原因の傷が防護のエンチャントと耐性の効果で減るか（同じ測り方。override は防護だけ効くが使う人がいないので一緒に扱う。
-/// ソニックブームの防護は armour_reduction で除く）
+/// 原因の傷が防護のエンチャントと耐性の効果で減るか（同じ測り方。override は防護だけ効く。
+/// override の防護を足すのと、ソニックブームの防護を除くのは armour_reduction）
 pub fn cause_resisted(c: &str) -> bool {
     !matches!(c, "override" | "self_destruct" | "starve" | "void")
 }
@@ -827,6 +827,8 @@ pub fn breach() -> i32 {
 
 fn armour_reduction(s: &Session, shared: &Shared, dmg: f32, src: &Source) -> f32 {
     let (mut def, mut tough, mut prot) = (0.0f32, 0.0f32, 0.0f32);
+    // override は防具と耐性では減らず、防護だけが効く（BDS 1.26.70.3 の applyDamage 10: 鉄＋防護 IV で 3.6・鉄だけと耐性 II は 10。12/23 KaroPl_armor）
+    let over = src.key == "death.attack.generic" && crate::script::events::cause_of_key(src.key) == "override";
     for a in s.inv.armor.iter().flatten() {
         if let Some(info) = shared.tables.info(a.id) {
             def += info.defence;
@@ -836,7 +838,7 @@ fn armour_reduction(s: &Session, shared: &Shared, dmg: f32, src: &Source) -> f32
         for (id, lvl) in enchantments(a) {
             let m = match id {
                 // ソニックブームは防護では減らない（耐性は効く。BDS 1.26.70.3 の applyDamage 10: 鉄＋防護 IV で 10・耐性 II で 6）
-                0 if src.resistance && src.key != "death.attack.sonicBoom" => 0.04,
+                0 if (src.resistance || over) && src.key != "death.attack.sonicBoom" => 0.04,
                 1 if src.fire => 0.08,
                 2 if src.key == "death.attack.fall" => 0.12,
                 3 if src.key.starts_with("death.attack.explosion") || src.key == "death.attack.fireworks" => 0.08,
@@ -3060,8 +3062,14 @@ fn bp_shoot(s: &mut Session, shared: &Shared, x: &crate::game::bp::item::ItemX, 
     let creative = s.game_mode == 1;
     // 弾を探す（持っている物以外の全部の枠）
     let held_slot = s.inv.held_slot as usize;
-    let mut found = None;
+    // 左手（use_offhand の弾）が先。ふつうの弓の take_ammo と同じ順
+    let off = s.inv.offhand.first().and_then(|x| x.as_ref()).map(|x| shared.tables.name(x.id).to_string()).filter(|n| x.ammo_off.contains(n));
+    let from_off = off.is_some();
+    let mut found = off.map(|n| (usize::MAX, n));
     for (i, st) in s.inv.main.iter().enumerate() {
+        if found.is_some() {
+            break;
+        }
         if let Some(st) = st {
             let n = shared.tables.name(st.id);
             if i != held_slot && x.ammo.iter().any(|a| a == n) {
@@ -3076,7 +3084,15 @@ fn bp_shoot(s: &mut Session, shared: &Shared, x: &crate::game::bp::item::ItemX, 
         return;
     }
     let Some(def) = crate::game::bp::item::get(&ammo).and_then(|a| a.projectile.clone()) else { return };
-    if !creative && slot != usize::MAX {
+    if !creative && from_off {
+        if let Some(Some(st)) = s.inv.offhand.first_mut() {
+            st.count -= 1;
+            if st.count == 0 {
+                s.inv.offhand[0] = None;
+            }
+            s.send_inventory(shared);
+        }
+    } else if !creative && slot != usize::MAX {
         if let Some(mut st) = s.inv.main[slot].clone() {
             st.count -= 1;
             s.inv.set(super::inventory::Inv::Main, slot, (st.count > 0).then_some(st));

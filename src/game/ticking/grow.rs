@@ -250,9 +250,11 @@ pub fn cane_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
 }
 
 /// サボテンの横にあってもよい物（BDS 1.26.70.3 で全ブロックを横に置いて、サボテンが残った物。12/22・bp/Tickfa・板ガラスは Tickph。
-/// 前は空気だけで、たいまつ・レール・レッドストーンの線・草などを横に置いても壊れていた）
+/// 前は空気だけで、たいまつ・レール・レッドストーンの線・草などを横に置いても壊れていた）。
+/// 12/23 に水の混ざらない床で測り直した（bp/KaroSmB）: ボタン（支えのある物 32 個とも）・板ガラス・サンゴの草と扇は壊す。
+/// 前の記録は支えの無いボタンが先に消えた場面と、板ガラスを置く前に終わった場面だった。カーペット・苔のカーペット・きのこ・色つきのたいまつは壊さない
 pub fn cactus_beside(n: &str) -> bool {
-    n.ends_with("_button")
+    n.ends_with("_carpet")
         || n.ends_with("_sapling")
         || n.ends_with("_tulip")
         || n.ends_with("_head")
@@ -261,17 +263,16 @@ pub fn cactus_beside(n: &str) -> bool {
         || n.ends_with("torch")
         || n.ends_with("_repeater")
         || n.ends_with("_comparator")
-        || n.ends_with("glass_pane")
+        || n.starts_with("colored_torch_")
         || (n.ends_with("candle") && !n.contains("cake"))
-        || (n.contains("_coral") && !n.starts_with("dead_") && !n.ends_with("_block"))
         || n.starts_with("cave_vines")
         || matches!(
             n,
-            "allium" | "azure_bluet" | "beetroot" | "big_dripleaf" | "blue_orchid" | "bubble_column" | "bush" | "cactus_flower" | "carrots" | "closed_eyeblossom" | "cocoa" | "cornflower" | "crimson_fungus"
+            "allium" | "azure_bluet" | "beetroot" | "big_dripleaf" | "blue_orchid" | "brown_mushroom" | "bubble_column" | "bush" | "cactus_flower" | "carrots" | "closed_eyeblossom" | "cocoa" | "cornflower" | "crimson_fungus"
                 | "crimson_roots" | "dandelion" | "deadbush" | "end_rod" | "fern" | "fire" | "firefly_bush" | "flower_pot" | "flowing_water" | "frame" | "frog_spawn" | "glow_frame" | "glow_lichen"
                 | "golden_dandelion" | "hanging_roots" | "kelp" | "ladder" | "large_fern" | "leaf_litter" | "lever" | "lilac" | "lily_of_the_valley" | "mangrove_propagule" | "melon_stem"
                 | "nether_sprouts" | "nether_wart" | "open_eyeblossom" | "oxeye_daisy" | "pale_hanging_moss" | "peony" | "pink_petals" | "pitcher_crop" | "pitcher_plant" | "poppy" | "potatoes" | "powder_snow"
-                | "pumpkin_stem" | "redstone_wire" | "reeds" | "resin_clump" | "rose_bush" | "scaffolding" | "sculk_vein" | "sea_pickle" | "seagrass" | "short_dry_grass" | "short_grass"
+                | "pumpkin_stem" | "red_mushroom" | "red_shrub" | "redstone_wire" | "reeds" | "resin_clump" | "rose_bush" | "scaffolding" | "sculk_vein" | "sea_pickle" | "seagrass" | "short_dry_grass" | "short_grass"
                 | "small_dripleaf_block" | "snow_layer" | "soul_fire" | "spore_blossom" | "sunflower" | "sweet_berry_bush" | "tall_dry_grass" | "tall_grass" | "torchflower" | "torchflower_crop"
                 | "trip_wire" | "tripwire_hook" | "twisting_vines" | "vine" | "wall_banner" | "warped_fungus" | "warped_roots" | "water" | "web" | "weeping_vines" | "wheat" | "wildflowers" | "wither_rose"
         )
@@ -281,7 +282,13 @@ fn cactus_ok(tk: &mut Tk, p: [i32; 3]) -> bool {
     for d in HORIZ {
         let r = tk.get(add(p, d));
         if r != tk.air() && r != UNLOADED && !cactus_beside(name(tk, r)) {
-            return false;
+            // 支えの無いボタン・壁のサンゴは、サボテンを壊さずに自分だけ落ちる（BDS 1.26.70.3 12/23・bp/KaroSmA・KaroSmB で 8 割。残りは順番しだい）
+            let n = name(tk, r);
+            let falls = (n.ends_with("_button") || n.ends_with("coral_wall_fan") && !n.starts_with("dead_"))
+                && crate::game::blocks::place::Ctx::new(tk.sh).is_some_and(|c| !crate::game::blocks::place::can_stay(&c, add(p, d), r));
+            if !falls {
+                return false;
+            }
         }
     }
     let b = tk.get(add(p, [0, -1, 0]));
@@ -466,9 +473,14 @@ pub fn kelp_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     tk.set(up, k);
 }
 
-pub fn kelp_neighbour(tk: &mut Tk, p: [i32; 3], _changed: [i32; 3], _rid: u32) {
+pub fn kelp_neighbour(tk: &mut Tk, p: [i32; 3], changed: [i32; 3], _rid: u32) {
     if tk.liquid(p).is_none() {
         tk.break_block(p, true);
+        return;
+    }
+    // 自分が変わっただけ（置いた・2 層目の水が入った）では土台を見ない。ソウルサンド・マグマの上にスクリプトや setblock で置いた昆布は、
+    // 隣のどれかが変わるまで残る（BDS 1.26.70.3 12/23・bp/KaroSmA。人の手では place.rs が置かせない）
+    if changed == p {
         return;
     }
     let below = add(p, [0, -1, 0]);
@@ -1278,6 +1290,20 @@ mod amethyst_tests {
                 let r = state::of(&b, &format!("minecraft:{n}"), &[("minecraft:block_face", V::S(f))]).unwrap_or_else(|| panic!("{n} {f}"));
                 assert_eq!(state::get_s(&b, r, "minecraft:block_face"), Some(f), "{n} {f}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cactus_neighbours() {
+        // BDS 1.26.70.3 12/23・bp/KaroSmB
+        for n in ["white_carpet", "moss_carpet", "brown_mushroom", "colored_torch_red", "rail", "torch", "poppy"] {
+            assert!(super::cactus_beside(n), "{n}");
+        }
+        for n in ["stone_button", "glass_pane", "red_stained_glass_pane", "tube_coral", "fire_coral_fan", "tube_coral_block", "stone", "wall_sign"] {
+            assert!(!super::cactus_beside(n), "{n}");
         }
     }
 }
