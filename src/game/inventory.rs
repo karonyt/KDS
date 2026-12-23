@@ -1361,8 +1361,20 @@ impl PlayerInventory {
                     }
                     // シュルカーボックス・バンドルの染め直し（BDS の user_data_shapeless）: 中身を引き継ぐ
                     if pending.len() == 1 && t.user_data_recipes.contains(recipe) {
-                        let grid: Vec<super::craft_special::Cell> = (28..=40).filter_map(|i| self.get(Inv::Ui, i).cloned().filter(|s| s.count > 0).map(|s| super::craft_special::bedrock_cell(i, s))).collect();
-                        super::craft_special::carry_user_data(t, &grid, &mut pending[0]);
+                        // 写すのは、この要求で実際に使う材料（あとに続く Consume）から。レシピ本から作ると（AutoCraft）材料は格子に並ばず
+                        // 持ち物から直接減るので、格子だけを見ていた前の版では中身が消えていた（12/23）
+                        let mut used: Vec<super::craft_special::Cell> = vec![];
+                        for x in &req.actions {
+                            if let Action::Consume { src, .. } = x {
+                                let ia = self.verify(src, t)?;
+                                used.extend(self.get_owned(ia, src.slot as usize, t).filter(|s| s.count > 0).map(|s| super::craft_special::bedrock_cell(28, s)));
+                            }
+                        }
+                        // 使う材料が分からないなら作らない（中身を消さない）
+                        if used.is_empty() {
+                            return Err("染め直す材料が分からない".into());
+                        }
+                        super::craft_special::carry_user_data(t, &used, &mut pending[0]);
                     }
                     // karo.beforeEvents.playerCraft（出来上がりが 1 つのレシピ。止めたら断る・書き換えられる）
                     if let (Some(k), 1) = (st.kev.as_deref_mut(), pending.len()) {
@@ -2448,6 +2460,61 @@ mod slot_tests {
             // ほかの物は入る
             assert!(place(&mut inv, &t, -109, 5, (cid::SHULKER, 0), (cid::SHULKER, 1)));
             assert_eq!(all(&inv, &t), before);
+        }
+    }
+
+    /// シュルカーを染めても中身が残る: 格子に並べて作る・レシピ本から作る（材料は持ち物から直接減る）の両方。
+    /// 使っていない別のシュルカー（格子に置いたまま）の中身は写さない（増えない）
+    #[test]
+    fn dyed_shulker_keeps_items() {
+        let t = t();
+        let blocks = crate::data::Blocks::load();
+        let full = |n: &str, item: &str| {
+            let mut x = mk(&t, n, 1);
+            x.nbt = Some(Compound::new().with("Items", entity::items_to_nbt(&[Some(mk(&t, item, 7))], &t, &blocks)));
+            x
+        };
+        let inside = |x: &Stack| entity::items_from_nbt(x.nbt.as_ref().expect("中身が消えた"), 27, &t)[0].as_ref().map(|y| (t.name(y.id).to_string(), y.count));
+        let lime = t.by_name("minecraft:lime_shulker_box").unwrap().id;
+        let (src, dye) = (t.by_name("minecraft:undyed_shulker_box").unwrap().id, t.by_name("minecraft:lime_dye").unwrap().id);
+        let rid = *t
+            .user_data_recipes
+            .iter()
+            .find(|r| {
+                // 元の色ごとに別のレシピ。無地の箱と黄緑の染料の物
+                let r = &t.recipes[*r];
+                let has = |id: i16| r.inputs.iter().any(|(d, _)| matches!(d, crate::game::items::Descriptor::Item { name, .. } if *name == t.name(id)));
+                r.outputs[0].id == lime && has(src) && has(dye)
+            })
+            .expect("黄緑に染めるレシピ");
+        for auto in [false, true] {
+            for stray in [false, true] {
+                let mut inv = PlayerInventory::default();
+                let (inv_src, a, b, c) = if auto { (Inv::Main, 3usize, 4usize, cid::HOTBAR) } else { (Inv::Ui, 32, 33, cid::CRAFTING_INPUT) };
+                let ia = inv.set(inv_src, a, Some(full("undyed_shulker_box", "stone")));
+                let ib = inv.set(inv_src, b, Some(mk(&t, "lime_dye", 1)));
+                if stray {
+                    inv.set(Inv::Ui, 28, Some(full("red_shulker_box", "diamond")));
+                }
+                let slot = |c: u8, s: usize, id: i32| Slot { container: c, dyn_id: None, slot: s as u8, stack_id: id };
+                let craft = if auto { Action::AutoCraft { recipe: rid, times: 1 } } else { Action::CraftRecipe { recipe: rid, times: 1 } };
+                let acts = vec![
+                    craft,
+                    Action::Consume { count: 1, src: slot(c, a, ia) },
+                    Action::Consume { count: 1, src: slot(c, b, ib) },
+                    Action::Place { count: 1, src: slot(cid::CREATED_OUTPUT, 50, -5), dst: slot(cid::HOTBAR, 0, 0) },
+                ];
+                let (_, dropped, _) = inv.handle_at(&[Request { id: -5, actions: acts, filters: vec![] }], &t, false, &mut StationCtx::default(), None);
+                assert!(!inv.rejected && dropped.is_empty(), "auto={auto} stray={stray}");
+                let got = inv.main[0].as_ref().expect("出来上がりが無い");
+                assert_eq!((got.id, got.count), (lime, 1));
+                assert_eq!(inside(got), Some(("minecraft:stone".into(), 7)), "auto={auto} stray={stray}");
+                let left = all(&inv, &t);
+                assert!(!left.iter().any(|x| x.0 == t.name(src) || x.0 == t.name(dye)), "{left:?}");
+                if stray {
+                    assert_eq!(inside(inv.get(Inv::Ui, 28).unwrap()), Some(("minecraft:diamond".into(), 7)));
+                }
+            }
         }
     }
 

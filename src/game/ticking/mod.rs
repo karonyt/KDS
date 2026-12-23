@@ -373,6 +373,8 @@ pub struct Ticker {
     now: u64,
     q: Queue,
     pending: VecDeque<Change>,
+    /// 前に止めた時の残りの変化（changes*.txt）を読んだか
+    read_changes: bool,
     /// 予約の記録（0x33）を読んだチャンク
     loaded: HashSet<(i32, i32)>,
     /// 扱わないブロックの予約（そのまま書き戻す。(位置, 残り tick, blockState)）
@@ -486,6 +488,10 @@ impl Ticker {
         // 着いた落ちるブロックを置く（mobs/falling.rs → fall.rs）
         fall::land_all(&mut tk);
         // 3. 隣の変化（このあいだに変わったもの全部。上限を超えた分は次へ）
+        if !self.read_changes {
+            self.read_changes = true;
+            read_changes(&mut self.pending, tk.sh, w.dim);
+        }
         self.pending.extend(w.take_changes());
         let n = self.pending.len().min(CHANGE_CAP);
         let batch: Vec<Change> = self.pending.drain(..n).collect();
@@ -1180,14 +1186,79 @@ pub fn flush_all(t: &mut Ticker, shared: &Shared) {
         for (q, r, d) in extra {
             t.q.schedule(q, r, t.now, d);
         }
+        write_changes(t, shared, w.dim);
         t.pending.clear();
         t.save(shared, w);
     }
 }
 
+/// 残りの変化のファイル名（次元ごと。redstone.txt と同じ所）
+fn changes_name(d: i32) -> String {
+    match crate::game::dim::idx(d) {
+        0 => "changes.txt".into(),
+        1 => "changes_nether.txt".into(),
+        2 => "changes_the_end.txt".into(),
+        _ => format!("changes_{d}.txt"),
+    }
+}
+
+/// 止める・入れ替える時に、まだ隣へ知らせていない変化を書く。
+/// 前は捨てていたので、その瞬間に崩れている途中だった物（大きいネザーゲート・支えを失ったブロック）が、崩れ残って浮いていた（12/23 運営）
+fn write_changes(t: &Ticker, shared: &Shared, dim: i32) {
+    let Some(root) = shared.players_dir.parent() else { return };
+    let path = root.join(changes_name(dim));
+    // まだ読んでいなければ、前の残りも引き継ぐ（起きてすぐ止めたとき）
+    let mut all = VecDeque::new();
+    if !t.read_changes {
+        read_changes(&mut all, shared, dim);
+    }
+    all.extend(t.pending.iter().copied());
+    if all.is_empty() {
+        let _ = std::fs::remove_file(path);
+    } else if let Err(e) = crate::config::write_atomic(&path, changes_text(&all).as_bytes()) {
+        eprintln!("ブロックの更新: {} に書けない: {e}", path.display());
+    }
+}
+
+fn changes_text(list: &VecDeque<Change>) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(list.len() * 32);
+    for c in list {
+        let _ = writeln!(s, "{} {} {} {} {}", c.pos[0], c.pos[1], c.pos[2], c.layer, c.old);
+    }
+    s
+}
+
+/// 1 行 = 位置・レイヤー・前のブロック。読めない行は飛ばす
+fn parse_changes(s: &str) -> impl Iterator<Item = Change> + '_ {
+    s.lines().filter_map(|l| {
+        let mut i = l.split(' ');
+        let mut n = || i.next()?.parse::<i32>().ok();
+        let (pos, layer) = ([n()?, n()?, n()?], n()?);
+        Some(Change { pos, old: i.next()?.parse().ok()?, layer: u8::try_from(layer).ok()? })
+    })
+}
+
+fn read_changes(to: &mut VecDeque<Change>, shared: &Shared, dim: i32) {
+    let Some(root) = shared.players_dir.parent() else { return };
+    let Ok(s) = std::fs::read_to_string(root.join(changes_name(dim))) else { return };
+    let n = to.len();
+    // 前の版にしか無いブロックは空気とみなす
+    to.extend(parse_changes(&s).map(|c| Change { old: if shared.blocks.by_hash(c.old).is_some() { c.old } else { shared.air }, ..c }));
+    eprintln!("ブロックの更新: 止めた時の残り {} 件を読んだ（{}）", to.len() - n, crate::game::dim::name(dim));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 止めた時に残っていた変化は、書いて読んでも同じ
+    #[test]
+    fn changes_roundtrip() {
+        let v: VecDeque<Change> = [Change { pos: [-1234, 179, -5], old: 4_000_000_000, layer: 0 }, Change { pos: [1, -64, 2], old: 7, layer: 1 }].into();
+        let t = changes_text(&v);
+        assert_eq!(parse_changes(&t).collect::<VecDeque<_>>(), v);
+        assert_eq!(parse_changes("x\n1 2 3\n1 2 3 0 9\n").count(), 1);
+    }
     #[test]
     fn queue_order_and_dedupe() {
         let mut q = Queue::default();

@@ -563,6 +563,8 @@ fn main() -> std::io::Result<()> {
             // 落ちている途中のブロック（砂など）を着地の場所へ置いてから保存する
             karo_server::game::mobs::falling::settle_all(&mut ents.mobs, &shared);
             karo_server::game::blocks::flush_all(&shared);
+            // 動いている途中のピストンを先に終わらせる（その分の変化も、残りの変化として書く）
+            karo_server::game::redstone::flush_all(&shared);
             for (d, t) in tickers.iter_mut().enumerate().filter(|(d, _)| karo_server::game::dim::slot_used(*d)) {
                 let _dim = karo_server::game::dim::enter(karo_server::game::dim::of_slot(d));
                 karo_server::game::ticking::flush_all(t, &shared);
@@ -609,6 +611,8 @@ fn main() -> std::io::Result<()> {
                 net.flush();
                 // 止めるときと同じく、モブ（絵画・防具立て・村人など）と予約の tick もチャンクへ書く。
                 // 書いていなかったので、入れ替えのたびに読み込み中のチャンクのモブ・絵画が消えていた（12/7 実機）
+                // 動いている途中のピストンを先に終わらせる（その分の変化も、残りの変化として書く）
+                karo_server::game::redstone::flush_all(&shared);
                 for (d, t) in tickers.iter_mut().enumerate().filter(|(d, _)| karo_server::game::dim::slot_used(*d)) {
                     let _dim = karo_server::game::dim::enter(karo_server::game::dim::of_slot(d));
                     karo_server::game::ticking::flush_all(t, &shared);

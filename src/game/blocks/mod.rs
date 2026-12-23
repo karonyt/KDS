@@ -2121,6 +2121,10 @@ fn check_one(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessio
             if speleothem::fall(c, bw, sessions, q, out, ents, rng, depth) {
                 return;
             }
+            if c.name(r) == "portal" {
+                break_portal(c, bw, sessions, q, out, ents, rng, depth);
+                return;
+            }
             if !put(c, sessions, out, q, place::left_after(c, r)) {
                 return;
             }
@@ -2145,6 +2149,31 @@ fn check_one(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessio
         let d = place::derive(c, q, r);
         if d != r {
             put(c, sessions, out, q, d);
+        }
+    }
+}
+
+/// 支えを失ったネザーゲートを、つながっている所まで全部その場で消す（粒・落とし物は出さない）。
+/// ふつうの連鎖（update_around）は 64 段で止まるので、10×10 より大きいゲートは 1 tick で消えきらずに残っていた（21×21 で最大 315 マス）
+#[allow(clippy::too_many_arguments)]
+fn break_portal(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, q: [i32; 3], out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, depth: u32) {
+    let mut gone = vec![];
+    let mut todo = vec![q];
+    while let Some(p) = todo.pop() {
+        let r = c.get(p);
+        if c.name(r) != "portal" || place::can_stay(c, p, r) || !put(c, sessions, out, p, place::left_after(c, r)) {
+            continue;
+        }
+        gone.push(p);
+        todo.extend((0..6u8).map(|f| side(p, f)));
+    }
+    // まわりのゲートでない物
+    for p in gone {
+        for f in 0..6u8 {
+            let o = side(p, f);
+            if c.name(c.get(o)) != "portal" {
+                check_one(c, bw, sessions, o, p, out, ents, rng, depth + 1);
+            }
         }
     }
 }
