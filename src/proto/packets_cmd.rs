@@ -252,9 +252,35 @@ pub fn move_actor_absolute(rid: u64, pos: [f32; 3], flags: u8) -> Vec<u8> {
     })
 }
 
+/// MoveActorDelta（111）で、本人の体も動かす（ForceMoveLocalEntity）。pos は目の位置の絶対値で、None の軸は付けない。
+/// BDS 1.26.70.3 がピストンで人を押した tick に本人へ送る形（12/23 #1628）: 向きなし・OnGround/ForceMove/ForceCompletion は false・Ticks 0
+pub fn move_local_player(rid: u64, pos: [Option<f32>; 3]) -> Vec<u8> {
+    packet(111, |w| {
+        w.varu64(rid);
+        for v in pos {
+            w.bool(v.is_some());
+            if let Some(v) = v {
+                w.f32(v);
+            }
+        }
+        // 向き 3 つ（なし）・OnGround・ForceMove・ForceMoveLocalEntity・ForceCompletion・Ticks
+        w.bool(false).bool(false).bool(false).bool(false).bool(false).bool(true).bool(false).varu64(0);
+    })
+}
+
 #[cfg(test)]
 mod sound_tests {
     use super::*;
+
+    /// 本人を動かす MoveActorDelta（gophertunnel の Marshal と同じ並び）
+    #[test]
+    fn move_local_player_bytes() {
+        let p = move_local_player(1, [None, Some(104.62001), None]);
+        let mut want = vec![111, 1, 0, 1];
+        want.extend_from_slice(&104.62001f32.to_le_bytes());
+        want.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(p, want);
+    }
 
     /// ClientboundUpdateSoundData の形（gophertunnel の Marshal と同じ並び）
     #[test]

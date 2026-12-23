@@ -760,8 +760,8 @@ pub fn stats() -> engine::Stats {
 ///   （牛 1.5 → 1.95 → 2.45・落ちている物 1.5 → 1.625 → 2.125・人 1.5 → 1.8 → 2.3。上向きは足もとを上の面へ）。
 /// - 村人（pushable だけ）・NPC（pushable も pushable_by_block も無い）も押された。止めるのは pushable の
 ///   is_pushable_by_piston: false だけにした（バニラには無い。推測: BDS もこれで止まる）。
-/// - 人: クライアントが自分で押されて動く。本人へは何も送らず（12/23 #1628 で測った。MoveActorAbsolute は 0 回）、
-///   本人がそこへ動かないときだけ CorrectPlayerMovePrediction で直す（anticheat::movement::shove_step）。
+/// - 人: 押した tick ごとに、本人へ MoveActorDelta（ForceMoveLocalEntity）を送って体を動かす（12/23 #1628 で測った）。
+///   それでも本人がそこへ来ないときだけ CorrectPlayerMovePrediction で直す（anticheat::movement::shove_step）。
 /// - 先にブロックがあるとき（12/23 #1610）: トロッコ・防具立て・人・落ちた物はその手前で止まる。モブとボートは先のブロックの中まで押され、
 ///   次の tick に戻って、押したブロックに埋まったまま止まる（physics::shove_delta・depen）。
 /// - 縮むとき、頭の前にいたものは戻らない（粘着ピストンでも）。引かれるブロックの先にいるものは押す。
@@ -960,6 +960,11 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
             s.position[ax] += dv;
             let p = s.position;
             s.shoved = Some((ax, sg, p[ax], s.tick));
+            // 本人の体も動かす。クライアントは自分では床と一緒に上がらないので、これが無いと上がったブロックに埋まる
+            // （12/23 運営の PC・#1628）。BDS 1.26.70.3 は、押した tick ごとに 1 回送る（動くブロックの上なら 1 回・頭の上なら 0.5 と 1.0 の 2 回）
+            let to = crate::game::anticheat::movement::shove_eye(p);
+            // BDS は前に送った値と同じ軸を省く。同じ所で 2 回目に押されると中身が空になり、体が動かないので、ここでは 3 軸とも付ける
+            s.queue(crate::proto::packets_cmd::move_local_player(s.runtime_id, to.map(Some)));
             // 引き上げ（頭の無い動き）で床に追い越された人は、次の入力を待たずにここで直す（BDS と同じ tick）
             if ax == 1 && sg > 0.0 && !head_last && prog >= 1.0 {
                 crate::game::anticheat::movement::pulled_up(s);
