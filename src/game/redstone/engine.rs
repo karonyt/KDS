@@ -545,6 +545,7 @@ impl Engine {
             self.burned.remove(&p);
         }
         self.after_change(t, w, p, old, new, false);
+        self.piston_lost(t, w, p, old, new);
     }
 
     // ---- tick ----
@@ -1837,6 +1838,23 @@ impl Engine {
         for (p, d) in &self.lamp_off {
             s += &format!("lamp {} {} {} {}\n", p[0], p[1], p[2], d.saturating_sub(now));
         }
+        // 見直しの予約（信号の変化は 2 tick 遅れて見える）。保存しないと、動力を切った・入れた直後の入れ替え・停止で合図が消え、
+        // ピストンが伸びたまま（縮んだまま）残る（12/23 運営。216 台を動かしながらの入れ替えで 26〜41 台）
+        let mut seen: HashSet<(u64, P)> = HashSet::default();
+        for (at, list) in &self.touch_at {
+            for p in list.iter().filter(|p| seen.insert((*at, **p))) {
+                s += &format!("touch {} {} {} {}\n", p[0], p[1], p[2], at.saturating_sub(now));
+            }
+        }
+        // 前のブロックが見えている間の場所: 読み直したあとは今のブロックが見えるので、見え方が変わる tick に見直すだけ
+        for (p, (_, q)) in &self.pview {
+            for (at, _) in q {
+                s += &format!("touch {} {} {} {}\n", p[0], p[1], p[2], (at + 2).saturating_sub(now));
+            }
+        }
+        for p in &self.caps_next {
+            s += &format!("cap {} {} {} 0\n", p[0], p[1], p[2]);
+        }
         for (p, v) in &self.comp_out {
             s += &format!("comp {} {} {} {}\n", p[0], p[1], p[2], v);
         }
@@ -1904,6 +1922,10 @@ impl Engine {
                 }
                 "comp" => {
                     self.comp_out.insert(p, v.min(15) as u8);
+                }
+                "touch" => self.touch(now + v, p),
+                "cap" => {
+                    self.caps_next.insert(p);
                 }
                 "tnt" => self.task(now + v, Task::Tnt(p)),
                 "obson" => {

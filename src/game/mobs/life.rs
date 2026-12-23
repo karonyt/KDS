@@ -164,7 +164,8 @@ pub fn per_tick(m: &mut Mob, out: &mut Outbox) {
     if m.love > 0 {
         m.love -= 1;
         // ハートの粒（BDS も恋の間ときどき出す）
-        if m.love % 20 == 0 {
+        // 村人は 1 tick に約 1/35（BDS 1.26.70.3 12/23・par/OpVc: 2 人で 13 秒に 15 回）
+        if if m.vl.is_some() { m.love % 35 == (m.rid % 35) as i32 } else { m.love % 20 == 0 } {
             send_to(out, &m.viewers, &pk::actor_event(m.rid, 21, 0));
         }
         if m.love == 0 {
@@ -636,7 +637,8 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
     // 子は出たばかりで、まだだれにも見せていない（AddActor のあとに鳴らす = first_sounds）。前は親の ambient.baby で、生まれたのが分からなかった（12/14 実機）
     if let Some(c) = m.list.get_mut(&rid) {
         let h = c.size().1;
-        let at = [c.pos[0], c.pos[1] + h * 0.85, c.pos[2]];
+        // BDS 1.26.70.3 12/23（par/OpVc・7 種）: 親の足元 + 0.5 ＋ 子の目の高さ。子供の印つき
+        let at = [c.pos[0], c.pos[1] + 0.5 + h * 0.85, c.pos[2]];
         c.first_sounds.push(("born", at));
     }
     if super::dbg() {

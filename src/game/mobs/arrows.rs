@@ -336,7 +336,10 @@ pub(crate) fn pushed(a: &mut Arrow, out: &mut Outbox, keep: bool) {
     a.ex.tumble = false;
     a.ex.loose_at = None;
     if a.ex.trident.is_some() {
-        crate::console::log(crate::console::Level::Info, &format!("[トライデント] 押された rid={} 座標=({:.2},{:.2},{:.2}) 刺さり={} dim={}", a.rid, a.pos[0], a.pos[1], a.pos[2], a.stuck, a.dim));
+        // 処理場で毎分 2,800 行になるので、調べるとき（KARO_DEBUG）だけ出す
+        if std::env::var_os("KARO_DEBUG").is_some() {
+            crate::console::log(crate::console::Level::Info, &format!("[トライデント] 押された rid={} 座標=({:.2},{:.2},{:.2}) 刺さり={} dim={}", a.rid, a.pos[0], a.pos[1], a.pos[2], a.stuck, a.dim));
+        }
     }
     if !(a.stuck && keep) {
         a.stuck = false;
@@ -1422,7 +1425,10 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             }
             let h = Hit { player: c.owner.map(|sh| (sh, c.looting)), fire: false, from: Some([c.pos[0], mb.pos[1], c.pos[2]]), kb: 0.0, cause: "projectile" };
             let dealt = mb.hurt(dmg, &h, out);
-            crate::console::log(crate::console::Level::Info, &format!("[トライデント] 傷 rid={} → モブ {} 傷={} 体力={}", c.arrow, c.mob, dealt, mb.health));
+            // 処理場で毎分 2,800 行になるので、調べるとき（KARO_DEBUG）だけ出す
+            if std::env::var_os("KARO_DEBUG").is_some() {
+                crate::console::log(crate::console::Level::Info, &format!("[トライデント] 傷 rid={} → モブ {} 傷={} 体力={}", c.arrow, c.mob, dealt, mb.health));
+            }
             if dealt > 0.0 {
                 send_to(out, &c.viewers, &mob_sound("item.trident.hit", c.pos, "minecraft:thrown_trident"));
             }

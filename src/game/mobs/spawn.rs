@@ -28,6 +28,25 @@ pub fn floor_ok(t: &mut Terrain, sh: &Shared, below: [i32; 3]) -> bool {
     !no_floor(sh).contains(&h)
 }
 
+/// 体が入るか: ブロックの真ん中に立てた体の箱に、当たるブロックが無いこと
+/// （minecraft.wiki Mob_spawning の Bedrock: "The bounding box of the mob must not intersect any solid blocks"）。
+/// 選んだあとで見る（入らなければその回は湧かない）。12/23 BDS 1.26.70.3 で、でこぼこの床ではクモ（重みはゾンビと同じ）が
+/// ゾンビの 1/6、玄武岩の三角州のマグマキューブ（重みはストライダーの 5 倍）が 50 秒に 10 群れだけだった。
+/// 箱は実体の JSON の components の箱（グループの箱が付く前）: マグマキューブ・スライムは 2.08、ホグリンは 0.6
+pub fn roomy(t: &mut Terrain, sh: &Shared, d: &super::defs::MobDef, p: [i32; 3]) -> bool {
+    let (w, h) = match d.id.as_str() {
+        "minecraft:magma_cube" | "minecraft:slime" => (2.08, 2.08),
+        "minecraft:hoglin" => (0.6, 1.9),
+        _ => (d.width, d.height),
+    };
+    if w <= 1.0 {
+        return true;
+    }
+    let half = w / 2.0;
+    let (a, b) = ((0.5 - half).floor() as i32, (0.5 + half).ceil() as i32 - 1);
+    (0..h.ceil() as i32).all(|dy| (a..=b).all(|dx| (a..=b).all(|dz| t.boxes(sh, [p[0] + dx, p[1] + dy, p[2] + dz]).is_empty())))
+}
+
 /// 湧かない床のブロック（状態ごとの番号）。上の面が固くないもの（下付きハーフ・葉・ハチミツ・チェストなど）と、湧かない名前（no_floor_name）
 fn no_floor(sh: &Shared) -> &'static std::collections::HashSet<u32> {
     static S: std::sync::OnceLock<std::collections::HashSet<u32>> = std::sync::OnceLock::new();

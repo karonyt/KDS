@@ -1,6 +1,10 @@
 //! 経験値: レベルと進み具合（バニラの式。dragonfly の entity/experience.go）と、経験値オーブ（minecraft:xp_orb）。
 //! オーブは落ちている物と同じ動き（重力 0.04・空気抵抗 0.02・5 分で消える）。8 ブロック以内の人へ寄っていき、触れたら吸われる。
-//! 寄る相手を探すのは 1 秒に 1 回（dragonfly と同じ）。
+//!
+//! 拾うまでの時間（BDS 1.26.70.3 12/23・gt-ops/OpXt・OpXu・OpXv。前は触れた・範囲に入った tick に必ず拾い、寄る速さも 2 倍だった）:
+//! - 出てすぐ拾えない時間は無い（1 tick 目に拾うこともある）。拾える所にいる間、1 個ずつ別々に 1 tick あたり約 1/6 で拾う（足元・横 1 の 120 回で平均 6.6 tick・最大 30）
+//! - 寄る相手はオーブごとに決まった間隔（12〜61 tick。番号順にずれる）で探す。天井・床・壁の向こうは、相手が決まってから拾う
+//! - 寄り方は pull と ZONE
 
 use super::players::Outbox;
 use super::session::{Session, Shared, State};
@@ -69,6 +73,42 @@ const XP_HALF: f32 = 0.125;
 const PICK_REACH: f32 = 1.425;
 /// 上下に離れたオーブを拾える、目からの距離（BDS 1.26.70.3: 足元の 9 上＝目から 7.4 は拾い、14 上＝12.4 は拾わない。寄っていく距離と同じ 8 にする）
 const PICK_FAR: f32 = 8.0;
+/// 触れて拾う範囲（相手が決まっていなくても拾う）: 体の箱から横 1・上下 0.5（同 OpXt・OpXu: 真ん中から 1.4 は拾い 1.45 は拾わない・足元から上 2.2 は拾い 2.35 は拾わない）
+const TOUCH: [f32; 2] = [1.0, 0.5];
+/// 拾える所にいるオーブを 1 tick に拾う割合の分母
+const PICK_ODDS: u64 = 6;
+/// 相手まで横にこれより近いと、速さとは別に毎 tick 相手の体の真ん中まで 1/8 ずつ近づく（同 OpXv: 1.775 は近づき 1.823 はまだ）
+const ZONE: f32 = 1.8;
+/// 寄っていく先（足元から）
+const MID: f32 = 0.9;
+
+/// 寄る相手を探す間隔
+fn scan_every(rid: u64) -> u32 {
+    12 + (rid % 50) as u32
+}
+
+/// 相手への向き d（ブロック）に引かれて増える速さ。強さと割る長さは横の距離だけで決まる（同 OpXv: 横 3 で 0.0391・横 5 で 0.0141、
+/// 人が 5 上なら縦に 0.0769 = 0.0391 × 5.9 / 3）
+fn pull(d: [f32; 3]) -> [f32; 3] {
+    let h = (d[0] * d[0] + d[2] * d[2]).sqrt();
+    if h < ZONE || h >= 8.0 {
+        return [0.0; 3];
+    }
+    let f = 0.1 * (1.0 - h / 8.0).powi(2) / h;
+    d.map(|v| v * f)
+}
+
+/// 拾える所にいるか: Some(true) = 触れている・Some(false) = 相手が決まっていれば拾える（天井・床・壁の向こう）。eye は目の位置
+fn reach(orb: [f32; 3], eye: [f32; 3]) -> Option<bool> {
+    let side = (orb[0] - eye[0]).abs().max((orb[2] - eye[2]).abs()) - 0.3 - XP_HALF;
+    let up = orb[1] - (eye[1] - 1.62);
+    if side < TOUCH[0] && up < 1.8 + TOUCH[1] && up + 2.0 * XP_HALF > -TOUCH[1] {
+        return Some(true);
+    }
+    let d2: f32 = (0..3).map(|i| (eye[i] - orb[i]).powi(2)).sum();
+    (side < PICK_REACH && d2 <= PICK_FAR * PICK_FAR).then_some(false)
+}
+
 /// オーブの大きさの分け方（dragonfly の orbSplitSizes）。
 const SPLIT: [i32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1];
 
@@ -275,8 +315,14 @@ impl Orbs {
 
     /// 1 tick 進める。吸った人の経験値を増やす。
     pub fn tick(&mut self, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
-        if self.list.is_empty() {
+        let owed: Vec<_> = sessions.values_mut().filter(|s| s.body.orb_xp > 0).map(|s| (std::mem::take(&mut s.body.orb_xp), s.position, s.dim)).collect();
+        if self.list.is_empty() && owed.is_empty() {
             return;
+        }
+        let mut rng = super::items::Rng::new();
+        for (n, pos, dim) in owed {
+            let _dim = super::dim::enter(dim);
+            self.spawn(shared, sessions, out, pos, n, &mut rng);
         }
         let mut gone = vec![];
         for o in self.list.values_mut() {
@@ -288,28 +334,20 @@ impl Orbs {
                 gone.push(o.rid);
                 continue;
             }
-            // 寄る相手を 1 秒に 1 回探す（生きていて 8 ブロック以内、いちばん近い人）
+            // 寄る相手を探す（生きていて目から 8 ブロック以内、いちばん近い人。BDS は足元の 9 上＝目から 7.4 のオーブも寄ってくる）
             let alive = |s: &Session| s.state == State::InGame && !s.dead && s.game_mode != 6 && s.dim == o.dim;
-            let near = |s: &Session| {
-                let c = [s.position[0], s.position[1] - 0.81, s.position[2]];
-                (0..3).map(|i| (c[i] - o.pos[i]).powi(2)).sum::<f32>()
-            };
+            let near = |s: &Session| near_to(o.pos, s);
             if o.target.and_then(|t| sessions.get(&t)).is_none_or(|s| !alive(s) || near(s) > 64.0) {
                 o.target = None;
-                if o.age % 4 == (o.rid % 4) as u32 {
+                if o.age % scan_every(o.rid) == 0 {
                     o.target = sessions.iter().filter(|(_, s)| alive(s) && near(s) <= 64.0).min_by(|a, b| near(a.1).total_cmp(&near(b.1))).map(|(&id, _)| id);
                 }
             }
-            if let Some(s) = o.target.and_then(|t| sessions.get(&t)) {
-                let dst = [s.position[0], s.position[1] - 1.62 + 0.81, s.position[2]];
-                let diff = [(dst[0] - o.pos[0]) * 0.125, (dst[1] - o.pos[1]) * 0.125, (dst[2] - o.pos[2]) * 0.125];
-                let d2: f32 = diff.iter().map(|v| v * v).sum();
-                if d2 < 1.0 && d2 > 0.0 {
-                    let l = d2.sqrt();
-                    let f = 0.2 * (1.0 - l).powi(2) / l;
-                    for i in 0..3 {
-                        o.vel[i] += diff[i] * f;
-                    }
+            let goal = o.target.and_then(|t| sessions.get(&t)).map(|s| [s.position[0], s.position[1] - 1.62 + MID, s.position[2]]);
+            if let Some(g) = goal {
+                let p = pull([g[0] - o.pos[0], g[1] - o.pos[1], g[2] - o.pos[2]]);
+                for i in 0..3 {
+                    o.vel[i] += p[i];
                 }
             }
             // 動く（空中と地面は落ちている物と同じ。水の中は流れに押されて浮く＝src/game/fluid_push.rs の orb_in_water）
@@ -357,6 +395,22 @@ impl Orbs {
                     }
                 }
             }
+            // 相手のすぐ近く: 速さとは別に、体の真ん中まで 1/8 ずつ近づく（壁・天井・床は抜けない）
+            if let Some(g) = goal.filter(|g| (g[0] - np[0]).hypot(g[2] - np[2]) < ZONE) {
+                let hits = |c: [f32; 3], half: f32| {
+                    world.is_some_and(|w| super::fluid_push::box_hits(shared, &mut |q| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air), c, half, c[1] + XP_HALF - half, 2.0 * half))
+                };
+                // 角がブロックにかかっているだけなら真ん中の点で見る。真ん中まで埋まっている（ピストン・置かれたブロック）ときだけ止めない
+                let half = if hits(np, XP_HALF) { 0.01 } else { XP_HALF };
+                let stuck = half < XP_HALF && hits(np, half);
+                for i in [0, 2, 1] {
+                    let mut to = np;
+                    to[i] += (g[i] - np[i]) / 8.0;
+                    if stuck || !hits(to, half) {
+                        np = to;
+                    }
+                }
+            }
             if np[1] < -128.0 {
                 gone.push(o.rid);
                 continue;
@@ -391,17 +445,20 @@ impl Orbs {
                 }
             }
             // 吸われる（体の箱 0.6×1.8 とオーブの箱 0.25 が重なる）。寄っている人だけでなく、重なった人なら誰でも（前は寄る相手を 1 秒に 1 回しか探さず、足元に出たオーブは拾えなかった）。
-            // BDS 1.26.70.3 は 100 個を足元に出すと出した速さのまま拾う（2 tick に 1 個の間隔はない）
+            // 1 個ずつ別々に PICK_ODDS で当たりを引く（2 tick に 1 個のような間隔はない。BDS 1.26.70.3 は 1 tick に 4 個まとめて拾うこともある 12/23・OpXu）
             // 拾える範囲は体の箱を横に PICK_REACH・上下に 0.5 広げた所（壁 1 枚越しでも拾える）。BDS 1.26.70.3 で測った: ガラス・石 1 枚の向こうで
             // 壁に止まったオーブ（人の真ん中から横 1.625・1.70・1.775）は拾い、1.925・2.025・2 枚の壁の向こう（2.4 より遠い）は拾わない。
             // 前は体の箱に重なった物だけで、壁の向こうのオーブを拾えなかった（12/17 #1560 seam93「壁越しの回収が少ない」。0ddf6a39 でオーブが壁を抜けなくなってから）
             // 上下は体の箱と重なっていなくても、目から 8 以内なら拾う（天井・床越し）。BDS 1.26.70.3（12/23・gt-ops/OpXo・OpXp・OpXq）:
             // 横が合っていれば、足元の 2.5〜9 上（ガラス・石・厚さ 1〜4 の天井の上）と 2.75 下の床の下のオーブを、動かないまま拾った。14 上は拾わない。
             // 前は足元 +2.3 までで、天井の上にたまったオーブを下から拾えなかった（#1610）。オーブの動き（壁・天井を抜けない 12/17）は変えない
-            let eye_d2 = |s: &Session| (0..3).map(|i| (s.position[i] - o.pos[i]).powi(2)).sum::<f32>();
-            let picker = sessions.iter().filter(|(_, s)| alive(s)).filter(|(_, s)| {
-                (o.pos[0] - s.position[0]).abs() < 0.3 + XP_HALF + PICK_REACH && (o.pos[2] - s.position[2]).abs() < 0.3 + XP_HALF + PICK_REACH && eye_d2(s) <= PICK_FAR * PICK_FAR
-            }).min_by(|a, b| eye_d2(a.1).total_cmp(&eye_d2(b.1))).map(|(&id, _)| id);
+            // 向こう側の物は、寄る相手が決まるまで拾わない（同 OpXt: 天井の上のオーブは相手を探す tick より前に一度も拾わなかった）
+            let picker = sessions
+                .iter()
+                .filter(|(_, s)| alive(s) && reach(o.pos, s.position).is_some_and(|touch| touch || o.target.is_some()))
+                .min_by(|a, b| near_to(o.pos, a.1).total_cmp(&near_to(o.pos, b.1)))
+                .map(|(&id, _)| id)
+                .filter(|_| rng.next() % PICK_ODDS == 0);
             if let Some(tid) = picker {
                 if let Some(s) = sessions.get_mut(&tid) {
                     let left = mend(s, shared, o.value);
@@ -423,6 +480,10 @@ impl Orbs {
         }
         out.flush_broadcasts(sessions);
     }
+}
+
+fn near_to(p: [f32; 3], s: &Session) -> f32 {
+    (0..3).map(|i| (s.position[i] - p[i]).powi(2)).sum()
 }
 
 /// 修繕（mending）: 経験値オーブを拾ったとき、修繕の付いた傷のある物（手・左手・防具）から 1 つを選び、1 点で耐久 2 を直す。
@@ -484,4 +545,27 @@ fn mend(s: &mut Session, shared: &Shared, value: i32) -> i32 {
     // 引く経験値は直した耐久の半分を切り捨て（BDS 1.26.70.3: Damage 1 の剣に 1 点 → 直って経験値も 1 入る。Damage 3 に 1 点 → Damage 1・経験値は入らない。
     // Damage 100 に 1 点×2 → 96。12/13 tools/use-cmp/mend.py）
     value - fix / 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 引かれる速さ・探す間隔・拾える範囲（BDS 1.26.70.3 12/23・gt-ops/OpXt〜OpXv の値）
+    #[test]
+    fn orb_pull_and_reach() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.0006, "{a} {b}");
+        near(pull([-3.0, 0.9, 0.0])[0], -0.0391);
+        near(pull([-5.0, 0.9, 0.0])[0], -0.0141);
+        near(pull([-3.0, 5.9, 0.0])[1], 0.0769);
+        near(pull([-3.0, 3.9, 0.0])[1], 0.0508);
+        assert_eq!((pull([1.7, 0.9, 0.0]), pull([8.0, 0.9, 0.0]), pull([0.0; 3])), ([0.0; 3], [0.0; 3], [0.0; 3]));
+        assert_eq!(((0..50).map(scan_every).min(), (0..50).map(scan_every).max()), (Some(12), Some(61)));
+        // 足元 0 の人（目 1.62）
+        let at = |x: f32, y: f32| reach([x, y, 0.0], [0.0, 1.62, 0.0]);
+        assert_eq!([at(0.0, 0.0), at(1.4, 0.0), at(0.0, 2.2), at(0.0, -0.7)], [Some(true); 4]);
+        // 壁・天井・床の向こう: 相手が決まってから（範囲は前と同じ）
+        assert_eq!([at(1.45, 0.0), at(1.775, 0.0), at(0.0, 2.35), at(0.0, 9.0), at(1.6, 3.0), at(0.0, -4.0)], [Some(false); 6]);
+        assert_eq!([at(1.925, 0.0), at(0.0, 14.0), at(2.4, 0.0), at(0.0, -7.0)], [None; 4]);
+    }
 }

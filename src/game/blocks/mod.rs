@@ -670,15 +670,17 @@ fn use_on<'s>(
     }
     let u = UseOn { pos, face, click, yaw: me.yaw, pitch: me.pitch, eye: me.position };
     let plan = place::plan(c, &u, block, h.meta, h.nbt.as_ref());
+    let mob_in_way = plan.as_ref().is_some_and(|pl| !pl.ignore_bbox && pl.sets.iter().any(|(p, rid)| crate::game::mobs::blocks_placing(&ents.mobs, *p, *rid, shared)));
     let ok = plan.as_ref().is_some_and(|pl| {
         !me.ability_denied(crate::proto::packets::ability::BUILD)
             && pl.sets.iter().all(|(p, rid)| edit(*p) && (pl.ignore_bbox || !crate::game::players::player_inside_at(sessions, *p, *rid, shared, Some((id, at)))))
+            && !mob_in_way
     });
     let has_plan = plan.is_some();
     let inside = plan.as_ref().map(|pl| pl.sets.iter().any(|(p, rid)| !pl.ignore_bbox && crate::game::players::player_inside_at(sessions, *p, *rid, shared, Some((id, at))))).unwrap_or(false);
     let Some(mut plan) = plan.filter(|_| ok) else {
         // 理由が分かるように、いつも出す（kds-log のときだけ表に出る）
-        eprintln!("置けない: {} {:?} face={face} {} 形={has_plan} 人と重なる={inside} 位置={:?}", item_name, pos, c.name(block), me.position);
+        eprintln!("置けない: {} {:?} face={face} {} 形={has_plan} 人と重なる={inside} モブと重なる={mob_in_way} 位置={:?}", item_name, pos, c.name(block), me.position);
         revert(c, out, id, &[pos, other, side(other, 1)]);
         resend_slot(sessions, shared, out, id, slot);
         return;
@@ -1480,7 +1482,8 @@ fn container_changed(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId
     let n = entity::xp_points(xp, &mut Rng::new());
     if n > 0 {
         if let Some(me) = sessions.get_mut(&id) {
-            me.add_experience(n);
+            // その場で足さず、目の所にオーブで出す（BDS 1.26.70.3 12/23・gt-ops/OpXz: 出る所は人の 1.62 上・分け方は split・修繕にも入る）
+            me.body.orb_xp += n;
         }
     }
     // シュルカーボックスなどに持ち物を入れたら、すぐ書く（止まっても消えないように）
@@ -1722,7 +1725,9 @@ fn broken_inner(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, p: [i3
     }
     after_remove(&c, &mut bw, sessions, p, old, drops, out, ents, rng);
     let mut extra = vec![];
-    if let Some(q) = place::other_half(&c, p, old) {
+    // クリエイティブでピストンの頭を壊すと、根元は物を落とさずに消える（BDS 1.26.70.3）。サバイバルは redstone の piston_lost が落とす
+    let base = if survival { None } else { place::piston_base(&c, p, old) };
+    if let Some(q) = place::other_half(&c, p, old).or(base) {
         // もう片方（ドアの上下・ベッド・2 マスの草花）はドロップなしで消す
         let qr = c.get(q);
         if put(&c, sessions, out, q, shared.air) {

@@ -683,8 +683,12 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                 if let Some(m) = w.ents.mobs.list.get_mut(&rid) {
                     m.dim = dim as i32;
                     // BDS はスクリプトが出したモブにも LevelSoundEvent spawn を鳴らす（/summon と同じ。12/8 ロビーの比べ）
-                    let pk = crate::game::mobs::mob_sound(crate::game::mobs::summon_sound(w.shared, m), m.center(), &m.def().id);
-                    w.out.broadcast(w.sessions, &pk, None);
+                    // 目の高さ・子供の印つき。出たときの出来事（spawnEvent）を書くと鳴らない（12/23 par/OpVc。commands.rs の /summon と同じ）
+                    let snd = crate::game::mobs::summon_sound(w.shared, m);
+                    if snd != "spawn" || event.is_none() {
+                        let pk = crate::game::mobs::voice(m, snd);
+                        w.out.broadcast(w.sessions, &pk, None);
+                    }
                 }
                 Some(rid.to_string())
             })

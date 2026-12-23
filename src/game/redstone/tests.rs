@@ -1467,3 +1467,127 @@ fn moved_observer_powers_wire_and_block_behind() {
         assert_eq!(hit, Some(on + 1), "石を通す: {via_stone}");
     }
 }
+
+/// 持ち主（根元のピストン）のない頭と、動きかけの moving_block を数える
+fn lone(h: &H) -> (usize, usize) {
+    let mut n = (0, 0);
+    for (&p, &r) in &h.w.m {
+        match data().t.kind(r) {
+            K::PistonHead { face, .. } => {
+                let q = super::kind::side(p, super::kind::opp(face));
+                let base = h.w.m.get(&q).map(|&b| data().t.kind(b));
+                if !matches!(base, Some(K::Piston { face: f, .. }) if f == face) {
+                    n.0 += 1;
+                }
+            }
+            K::Moving => n.1 += 1,
+            _ => {}
+        }
+    }
+    n
+}
+
+#[test]
+fn piston_removed_at_any_tick_leaves_no_head() {
+    // #1610: 本体だけが消えて、見えない頭が残っていた。伸び始め・縮み始めの 0〜8 tick 後に本体を消す
+    for name in ["piston", "sticky_piston"] {
+        for retract in [false, true] {
+            for n in 0..9 {
+                let mut h = H::new();
+                h.build(&[([11, Y, 10], b(name, &[("facing_direction", V::I(4))])), ([12, Y, 10], data().stone)]);
+                h.put([10, Y, 10], rsb());
+                if retract {
+                    h.run(20);
+                    h.put([10, Y, 10], data().air);
+                }
+                h.run(n);
+                h.put([11, Y, 10], data().air);
+                h.run(20);
+                assert_eq!(lone(&h), (0, 0), "{name} 縮む={retract} {n} tick 後");
+                let stones = [12, 13].iter().filter(|x| h.get([**x, Y, 10]) == data().stone).count();
+                assert_eq!(stones, 1, "{name} 縮む={retract} {n} tick 後: 押した石は 1 つのまま");
+            }
+        }
+    }
+}
+
+#[test]
+fn pushed_piston_extending_same_time_leaves_no_head() {
+    // 押される・引かれるピストンが、前後 4 tick のどこで伸び始めても頭だけ残らない
+    for name in ["piston", "sticky_piston"] {
+        for first in [false, true] {
+            for n in 0..5 {
+                let mut h = H::new();
+                h.build(&[([11, Y, 10], b(name, &[("facing_direction", V::I(4))])), ([12, Y, 10], b("piston", &[("facing_direction", V::I(4))]))]);
+                let (a, c) = if first { ([12, Y + 1, 10], [11, Y - 1, 10]) } else { ([11, Y - 1, 10], [12, Y + 1, 10]) };
+                h.put(a, rsb());
+                h.run(n);
+                h.put(c, rsb());
+                h.run(20);
+                assert_eq!(lone(&h), (0, 0), "{name} {first} {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn head_removed_breaks_piston_once_without_sound() {
+    // #1610: 頭を壊すと、縮んでいて信号がある形とみなして伸び直し、頭が戻って伸びる音がもう一度していた
+    for name in ["piston", "sticky_piston"] {
+        for f in 0..6 {
+            let mut h = H::new();
+            let p = [11, Y + 5, 10];
+            let head = super::kind::side(p, super::kind::piston_face(f));
+            let pw = super::kind::side(p, if f < 2 { 4 } else { 0 });
+            h.build(&[(p, b(name, &[("facing_direction", V::I(f))]))]);
+            h.put(pw, rsb());
+            h.run(12);
+            assert!(matches!(h.kind(head), K::PistonHead { .. }), "{name} 向き {f}");
+            h.w.fx.clear();
+            h.put(head, data().air);
+            h.run(20);
+            assert_eq!((h.get(p), h.get(head)), (data().air, data().air), "{name} 向き {f}");
+            assert!(!h.w.fx.iter().any(|x| matches!(x, Fx::Sound(..))), "余分な音");
+            assert_eq!(h.w.fx.iter().filter(|x| matches!(x, Fx::Drop(q, ..) if *q == p)).count(), 1);
+        }
+    }
+}
+
+/// 動力を入れた・切った直後のどの tick に保存して読み直しても、ピストンは動力のとおりになる（12/23 運営「入れ替えの時に伸びてるピストン」）
+#[test]
+fn piston_follows_power_after_reload() {
+    let air = data().t.air;
+    for name in ["piston", "sticky_piston"] {
+        for via in 0..3 {
+            for wait in 0..12 {
+                let mut h = H::new();
+                // 源 → （じか・粉・リピーター）→ ピストン（東へ押す）と石
+                let mut v = vec![([11, Y, 0], b(name, &[("facing_direction", V::I(4))])), ([12, Y, 0], data().stone)];
+                match via {
+                    1 => v.push(([10, Y, 0], b("redstone_wire", &[]))),
+                    2 => v.push(([10, Y, 0], rep("west", 1))),
+                    _ => {}
+                }
+                h.build(&v);
+                let src = if via == 0 { [10, Y, 0] } else { [9, Y, 0] };
+                let reload = |h: &mut H| {
+                    let s = h.e.save_text(&data().t, &mut h.w);
+                    let mut e2 = Engine::new();
+                    e2.load_text(&s, h.now);
+                    h.e = e2;
+                };
+                let head = |h: &mut H| matches!(h.kind([12, Y, 0]), K::PistonHead { .. });
+                h.put(src, rsb());
+                h.run(wait);
+                reload(&mut h);
+                h.run(24);
+                assert!(head(&mut h), "{name} 道{via} 入れて {wait} tick 後: 伸びない");
+                h.put(src, air);
+                h.run(wait);
+                reload(&mut h);
+                h.run(24);
+                assert!(!head(&mut h), "{name} 道{via} 切って {wait} tick 後: 伸びたまま");
+            }
+        }
+    }
+}

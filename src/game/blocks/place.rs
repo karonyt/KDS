@@ -1628,6 +1628,18 @@ pub fn other_half(c: &Ctx, p: [i32; 3], rid: u32) -> Option<[i32; 3]> {
     bed_partner(c, p, rid).filter(|&q| c.name(c.get(q)) == n)
 }
 
+/// ピストンの頭の根元（同じ向きのピストンがあれば）
+pub fn piston_base(c: &Ctx, p: [i32; 3], rid: u32) -> Option<[i32; 3]> {
+    use crate::game::redstone::kind::{opp, piston_face};
+    if !c.name(rid).ends_with("piston_arm_collision") {
+        return None;
+    }
+    let f = c.i(rid, "facing_direction")?;
+    let q = side(p, opp(piston_face(f)));
+    let b = c.get(q);
+    (matches!(c.name(b), "piston" | "sticky_piston") && c.i(b, "facing_direction") == Some(f)).then_some(q)
+}
+
 /// ベッド（わらのベッドも）のもう片方があるはずの場所（あるかは見ない）
 pub fn bed_partner(c: &Ctx, p: [i32; 3], rid: u32) -> Option<[i32; 3]> {
     let d = match c.name(rid) {

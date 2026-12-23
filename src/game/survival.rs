@@ -328,6 +328,8 @@ pub struct Body {
     pub douse: Option<[i32; 3]>,
     /// エンチャントテーブルの種（エンチャントするたびに変わる）
     pub enchant_seed: u32,
+    /// 目の所にオーブで出す経験値（かまどの取り出し。次の Orbs::tick で出す）
+    pub orb_xp: i32,
     pub food: i32,
     pub saturation: f32,
     pub exhaustion: f32,
@@ -456,6 +458,7 @@ impl Default for Body {
         Self {
             douse: None,
             enchant_seed: 0,
+            orb_xp: 0,
             riding: None,
             riding_rot: None,
             sleeping: None,

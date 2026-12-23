@@ -938,6 +938,65 @@ fn hollow(world: &Path) -> R<()> {
     Ok(())
 }
 
+/// 持ち主のピストンが無い頭（piston_arm_collision）と、動きかけのまま残った moving_block を数える（#1610）。
+/// 状態表に頭か moving_block があるリージョンだけ見る
+fn arms(world: &Path) -> R<()> {
+    use karo_server::game::redstone::kind;
+    use karo_server::proto::io::Reader;
+    use karo_server::proto::nbt::{self, Enc};
+    let blocks = karo_server::data::Blocks::load();
+    let air = blocks.default_of("minecraft:air").unwrap().network_hash;
+    let stone = blocks.default_of("minecraft:stone").unwrap().network_hash;
+    let name = |h: u32| blocks.by_hash(h).map(|b| b.name.trim_start_matches("minecraft:").to_string()).unwrap_or_default();
+    let watch: std::collections::HashMap<u32, i32> = blocks
+        .states
+        .iter()
+        .filter(|b| b.name.ends_with("piston_arm_collision") || b.name == "minecraft:moving_block")
+        .map(|b| (b.network_hash, b.states.int("facing_direction").map(|v| v as i32).unwrap_or(-1)))
+        .collect();
+    let w = karo_server::world::source::KwfWorld::open(world, &blocks)?;
+    let (mut heads, mut lone, mut moving) = (0, 0, 0);
+    for &(d, rx, rz) in &kwf::list_regions(world)? {
+        if d != 0 {
+            continue;
+        }
+        let r = Region::open(&kwf::region_path(world, d, rx, rz))?;
+        let has = r.states.list.iter().any(|b| {
+            nbt::read_compound(&mut Reader::new(b), Enc::LittleEndian).ok().is_some_and(|c| c.str("name").is_some_and(|n| n.ends_with("piston_arm_collision") || n == "minecraft:moving_block"))
+        });
+        if !has {
+            continue;
+        }
+        for (lx, lz) in r.present() {
+            let (cx, cz) = (rx * 32 + lx, rz * 32 + lz);
+            for y in -64..320 {
+                for x in 0..16 {
+                    for z in 0..16 {
+                        let p = [cx * 16 + x, y, cz * 16 + z];
+                        let Some(h) = w.block_at(p, &blocks, air, stone) else { continue };
+                        let Some(&f) = watch.get(&h) else { continue };
+                        if name(h) == "moving_block" {
+                            moving += 1;
+                            println!("動きかけ {p:?}");
+                            continue;
+                        }
+                        heads += 1;
+                        let q = kind::side(p, kind::opp(kind::piston_face(f)));
+                        let own = w.block_at(q, &blocks, air, stone).unwrap_or(air);
+                        let ok = name(own).ends_with("piston") && blocks.by_hash(own).and_then(|b| b.states.int("facing_direction")).map(|v| v as i32) == Some(f);
+                        if !ok {
+                            lone += 1;
+                            println!("持ち主なし {p:?} 根元 {}", name(own));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("頭 {heads} 持ち主なし {lone} 動きかけ {moving}");
+    Ok(())
+}
+
 /// 要塞（エンドポータルの枠）を探して <ワールド>/strongholds.json に書く（エンダーアイが飛ぶ先。mobs/eye.rs）。
 /// 状態表に end_portal_frame があるリージョンだけ、チャンクを y -64〜100 で見る。近い枠（32 以内）を 1 つにまとめ、真ん中を書く。
 fn strongholds(world: &Path) -> R<()> {
@@ -1207,6 +1266,7 @@ fn main() -> R<()> {
         Some("savebench") => savebench(&p(2), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(1000), a.get(4).and_then(|v| v.parse().ok()).unwrap_or(3)),
         Some("strongholds") => strongholds(&p(2)),
         Some("hollow") => hollow(&p(2)),
+        Some("arms") => arms(&p(2)),
         Some("chunkmap") => {
             let n = |i: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
             chunkmap(&p(2), n(3), (n(4), n(5)), (n(6), n(7)))

@@ -288,6 +288,10 @@ fn main() -> std::io::Result<()> {
     if let Ok(w) = std::env::var("KARO_WORLD") {
         let wp = std::path::Path::new(&w);
         shared.use_world(wp).expect("KARO_WORLD を開けない");
+        // BDS から替えたワールドのエンティティ（globals.kwg の流し読み。本番で Earth 1.8 秒・資源1 4.2 秒・資源2 7.4 秒）を別のスレッドで読み始める。
+        // ワールドを開いたらすぐ: 12/23 までは人を受ける直前に始めていて、入れ替えのあとの最初の tick がこの時間だけまるごと待っていた。
+        // このあとのスクリプトの読み込み（12 秒ほど）と並べれば、最初の tick までに終わる
+        karo_server::game::mobs::hanging::preload(&shared);
         shared.packs = karo_server::game::packs::Packs::load(&root, Some(std::path::Path::new(&w)), shared.config.props.get("texturepack-required").map(|v| v == "true").unwrap_or(false));
         karo_server::game::perf::mem_mark("ワールド・RP");
     }
@@ -498,8 +502,6 @@ fn main() -> std::io::Result<()> {
 
     let mut sessions: HashMap<ConnId, Session> = HashMap::new();
     let mut ents = karo_server::game::entities::Entities::default();
-    // BDS から替えたワールドのエンティティ（globals.kwg の流し読み。数秒かかる）を別のスレッドで先に読む
-    karo_server::game::mobs::hanging::preload(&shared);
     let mut rng = karo_server::game::items::Rng::new();
     let mut tickers: [karo_server::game::ticking::Ticker; karo_server::game::dim::SLOTS] = Default::default();
     // 止めたときの落ちている物（ワールドのフォルダ。karo-world export も読む）と、入れ替え（exec）のときの引き継ぎ

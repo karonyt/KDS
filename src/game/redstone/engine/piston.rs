@@ -288,6 +288,12 @@ impl Engine {
     /// 動きの次の段（1 tick ごと）
     pub(super) fn piston_step(&mut self, t: &Table, w: &mut dyn World, p: P) {
         let Some(mut m) = self.moves.remove(&p) else { return };
+        // 決めたあと・動いている途中に、本体が消えた・向きが変わった: まだ動かしていなければ取りやめ、動かしたあとなら
+        // 動いているブロックだけ落ち着かせる（頭は piston_lost が片付ける。前は本体が無いまま頭を作っていた #1610）
+        let own = is_piston(t, w.get(p), m.face);
+        if !own && m.step == 0 {
+            return;
+        }
         m.step += 1;
         let now = self.now;
         let d = if m.extend { m.face } else { opp(m.face) };
@@ -306,6 +312,20 @@ impl Engine {
                     }
                 }
                 m.blocks = kept;
+                // 動かすはずのピストンが、同じ tick に先に伸びた: 動かすと頭だけが元の所に残るので、伸びるほうは取りやめ、
+                // 縮むほうは引かずに縮む（伸びたピストンは動かせない）
+                let stuck = m.blocks.iter().any(|&(q, _)| match t.kind(w.get(q)) {
+                    K::Piston { face, .. } => is_head(t, w.get(side(q, face)), face),
+                    _ => false,
+                });
+                if stuck {
+                    if m.extend {
+                        w.fx(Fx::Be(p, arm_be(p, 0, 0.0, 0.0, m.sticky, &[], &[])));
+                        self.touch(now + 1, p);
+                        return;
+                    }
+                    m.blocks.clear();
+                }
                 for &(q, r) in &m.breaks {
                     if w.get(q) == r {
                         // 壊れるもの（看板・頭・飾り壺など）のブロックエンティティは Drop で後始末（中身・模様をドロップへ）
@@ -384,8 +404,10 @@ impl Engine {
                 w.fx(Fx::Sound(if m.extend { "piston.out" } else { "piston.in" }, p, 0));
                 let be = if m.extend { arm_be(p, 2, 1.0, 1.0, m.sticky, &[], &[]) } else { arm_be(p, 0, 0.0, 0.0, m.sticky, &[], &[]) };
                 // 落ち着いた形はワールドにも書く（BDS と同じく PistonArm を持つ）
-                w.set_be(p, Some(be.clone()));
-                w.fx(Fx::Be(p, be));
+                if own {
+                    w.set_be(p, Some(be.clone()));
+                    w.fx(Fx::Be(p, be));
+                }
                 self.moves.insert(p, m);
                 self.task(now + 1, Task::Piston(p));
             }
@@ -461,6 +483,34 @@ impl Engine {
         self.moves.values().filter(|m| m.step == 0).flat_map(|m| m.be_ps.iter().copied()).collect()
     }
 
+    /// 外からの変化で、ピストンの本体か頭が消えた・別の物になった: 相方も消す。
+    /// 前は本体だけ消えて頭（piston_arm_collision。見えず、置くのも断られる）が残り、頭を壊しても伸び直していた（#1610）。
+    /// BDS 1.26.70.3（手・setblock・fill・爆発・スクリプトのどれでも）: 本体が消えると頭は何も落とさずに消え、
+    /// 頭が消える・置き換わると本体が壊れてピストンが 1 つ落ちる（クリエイティブの手だけは落ちない。blocks/mod.rs の broken）
+    pub(super) fn piston_lost(&mut self, t: &Table, w: &mut dyn World, p: P, old: u32, new: u32) {
+        match t.kind(old) {
+            K::Piston { face, .. } if !is_piston(t, new, face) => {
+                let head = side(p, face);
+                if is_head(t, w.get(head), face) {
+                    self.put(t, w, head, t.air);
+                    self.moved(head);
+                }
+            }
+            // 頭が消えた・別の物になった: 根元のピストンも壊れる（縮んでいる途中の頭は自分で消すので、ここには来ない）
+            K::PistonHead { face, .. } if !is_head(t, new, face) => {
+                let base = side(p, opp(face));
+                let r = w.get(base);
+                if is_piston(t, r, face) {
+                    w.set_be(base, None);
+                    self.put(t, w, base, t.air);
+                    self.moved(base);
+                    w.fx(Fx::Drop(base, r, None));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// 動きを全部終わらせる（保存の前）
     pub fn finish_moves(&mut self, t: &Table, w: &mut dyn World) {
         for _ in 0..4 {
@@ -532,6 +582,14 @@ fn carry_bes(w: &mut dyn World, blocks: &[(P, u32)], d: u8) -> Vec<Option<Compou
         }
     }
     bes
+}
+
+fn is_piston(t: &Table, r: u32, face: u8) -> bool {
+    matches!(t.kind(r), K::Piston { face: f, .. } if f == face)
+}
+
+fn is_head(t: &Table, r: u32, face: u8) -> bool {
+    matches!(t.kind(r), K::PistonHead { face: f, .. } if f == face)
 }
 
 enum Mov {

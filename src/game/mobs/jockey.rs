@@ -2,7 +2,7 @@
 //!
 //! 値はバニラの定義（data/vanilla/1.26.66/bp/entities/*.json）から。**本物の BDS では未確認**（測定器を使っていない）。
 //!
-//! - だれがジョッキーか: zombie・husk・drowned・frostbite・zombie_villager_v2・zombie_pigman の entity_spawned は
+//! - だれがジョッキーか: zombie・husk・drowned・frostbite・zombie_villager_v2 の entity_spawned は
 //!   大人 9500・子供 425・子供のジョッキー 75（子供の 15%・全体の 0.75%）。出来事 as_baby_jockey・as_ranged_baby_jockey・spawn_baby_jockey でも。
 //!   Java 版とちがい、ニワトリを一緒に湧かせるのではなく、近くにいるモブへ自分から乗りに行く。
 //! - 探す（find_mount）: within_radius 16・start_delay 15 tick・max_failed_attempts 20（husk と zombie_villager_v2 は
@@ -34,7 +34,9 @@ const GIVE_UP_AFTER: u64 = 100;
 /// 湧いた子供をジョッキーにするか（子供に決まったあとで呼ぶ。more.rs の zombie_baby_on_spawn）
 pub fn on_spawn(id: &str, event: &str, rng: &mut Rng) -> bool {
     let ev = event.trim_start_matches("minecraft:");
-    super::more::zombie_family(id) && (ev.ends_with("baby_jockey") || (ev == "entity_spawned" && rng.f32() < 75.0 / 500.0))
+    // ゾンビピグリンは定義に spawn_baby_jockey が無いので、ジョッキーにならない（more.rs の zombie_baby_on_spawn）。前はジョッキーにしていて、
+    // トラップの中で大人に乗った子供が席の高さ（1.175 上）へ動き、天井の上＝囲いの外へ出ていた（12/23 #1610）
+    id != "minecraft:zombie_pigman" && super::more::zombie_family(id) && (ev.ends_with("baby_jockey") || (ev == "entity_spawned" && rng.f32() < 75.0 / 500.0))
 }
 
 /// 子供のゾンビの仲間が乗れる相手なら、席（乗り物から見た 横・上・前後。rideable の seats.position）と
@@ -201,17 +203,22 @@ mod tests {
         }
         assert!(!on_spawn("minecraft:zombie", "minecraft:as_baby", &mut rng));
         assert!(!on_spawn("minecraft:skeleton", "minecraft:as_baby_jockey", &mut rng));
+        // ゾンビピグリンはジョッキーにならない。子供は 4.25%（#1610）
+        let pig = "minecraft:zombie_pigman";
+        assert!((0..5000).all(|_| !on_spawn(pig, "minecraft:entity_spawned", &mut rng)) && !on_spawn(pig, "spawn_baby_jockey", &mut rng));
+        let n = (0..20000).filter(|_| super::super::more::zombie_baby_on_spawn(pig, "minecraft:entity_spawned", &mut rng)).count();
+        assert!((730..970).contains(&n), "{n}");
         // entity_spawned で子供になったうちの 15%（75 / (425 + 75)）
         let n = (0..20000).filter(|_| on_spawn("minecraft:husk", "minecraft:entity_spawned", &mut rng)).count();
         assert!((2600..3400).contains(&n), "{n}");
     }
 
-    /// バニラの定義: find_mount は 6 種の子供のジョッキーの component group に、rideable の baby_undead は seat_of の相手にある
+    /// バニラの定義: find_mount は 5 種の子供のジョッキーの component group に、rideable の baby_undead は seat_of の相手にある
     #[test]
     fn vanilla_defs() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/vanilla/1.26.66/bp/entities/");
         let read = |n: &str| std::fs::read_to_string(format!("{dir}{n}.json")).unwrap_or_else(|_| panic!("{n}.json"));
-        for n in ["zombie", "husk", "drowned", "frostbite", "zombie_villager_v2", "zombie_pigman"] {
+        for n in ["zombie", "husk", "drowned", "frostbite", "zombie_villager_v2"] {
             let s = read(n);
             assert!(s.contains("minecraft:behavior.find_mount"), "{n}");
             assert!(s.contains("\"within_radius\":16") || s.contains("\"within_radius\": 16"), "{n}");
@@ -222,5 +229,8 @@ mod tests {
             assert!(s.contains("minecraft:behavior.mount_pathing"), "{n}");
         }
         assert!(!read("drowned").contains("minecraft:rideable"));
+        // 呼ぶ側だけあって、呼ばれる出来事が無い（#1610）
+        let pig: serde_json::Value = serde_json::from_str(&read("zombie_pigman")).unwrap();
+        assert!(pig["minecraft:entity"]["events"].get("spawn_baby_jockey").is_none());
     }
 }

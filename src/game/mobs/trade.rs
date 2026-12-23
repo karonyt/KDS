@@ -301,16 +301,20 @@ impl TradeState {
     pub fn view(&self, cure: [i32; 2], hero: i32, rep: i32) -> Vec<(usize, Offer)> {
         self.visible().map(|(i, o)| (i, priced(o, cure, hero, rep))).collect()
     }
-    /// 補充（需要を更新して使った回数を 0 に）。使った取引があれば true。
+    /// 補充（使った回数を 0 に戻し、需要を更新する）。変わった取引があれば true。
+    ///
+    /// 需要は品ごとに max(0, 需要 + 使った回数 - 残りの回数)。1 つも売れていなくても下がる
+    /// （BDS 1.26.70.3 の実測 12/23 #1545: 最大 16 回の粘土の需要 48 → 補充のたびに 32 → 16 → 0、マイナスの需要は次の補充で 0）。
+    /// 前は「売れた品が無ければ何もしない・マイナスにもなる」で、一度上がった値段がだれも取引しないかぎり戻らず、
+    /// 治療の割引があっても元の値段のままに見えた（12/6 に入れたときから。理由の記録は無い）
     pub fn restock(&mut self) -> bool {
-        if self.offers.iter().all(|o| o.uses == 0) {
-            return false;
-        }
+        let mut changed = false;
         for o in &mut self.offers {
-            o.demand = (o.demand + o.uses - (o.max_uses - o.uses)).clamp(-o.max_uses * 4, o.max_uses * 4);
-            o.uses = 0;
+            let d = (o.demand + o.uses - (o.max_uses - o.uses)).max(0);
+            changed |= d != o.demand || o.uses != 0;
+            (o.demand, o.uses) = (d, 0);
         }
-        true
+        changed
     }
 }
 
@@ -687,18 +691,20 @@ mod tests {
 
     #[test]
     fn restock_updates_demand() {
-        let mut s = TradeState { offers: vec![offer(10, 0.05)], exp: 0, restocked: 0, need: vec![] };
+        let mut s = TradeState { offers: vec![offer(10, 0.05), offer(10, 0.05)], exp: 0, restocked: 0, need: vec![] };
         assert!(!s.restock());
+        // 使い切った: +16 - 0。もう片方は売れていないので 0 のまま（マイナスにしない）
         s.offers[0].uses = 16;
         assert!(s.restock());
-        // 使い切った: +16 - 0
-        assert_eq!(s.offers[0].demand, 16);
-        assert_eq!(s.offers[0].uses, 0);
-        // 次は使わなかった: -16 (下限 -64 まで)
-        s.offers[0].uses = 0;
-        s.offers[0].uses = 1;
+        assert_eq!((s.offers[0].demand, s.offers[0].uses, s.offers[1].demand), (16, 0, 0));
+        // 1 つも売れなくても下がる（BDS 1.26.70.3: 48 → 32 → 16 → 0）
+        s.offers[0].demand = 48;
+        let got: Vec<i32> = (0..4).map(|_| (s.restock(), s.offers[0].demand).1).collect();
+        assert_eq!(got, vec![32, 16, 0, 0]);
+        // 前の KDS が残したマイナスは次の補充で 0
+        s.offers[0].demand = -32;
         assert!(s.restock());
-        assert_eq!(s.offers[0].demand, 16 + 1 - 15);
+        assert_eq!(s.offers[0].demand, 0);
     }
 
     #[test]

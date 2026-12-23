@@ -1405,12 +1405,22 @@ impl Structures {
     }
 
     pub fn starts_in_chunk(&self, dim: &Dimension, cx: i32, cz: i32) -> Vec<Arc<Start>> {
+        self.starts_in_chunk_of(dim, cx, cz, &|_| true)
+    }
+
+    /// starts_in_chunk のうち、want に合う構造物（minecraft:monument など）だけ。それを含まない組は見ない。
+    /// 本体のスレッドで「ここは海底神殿か」を聞くのに全部の組を見ると、近くの要塞の輪の位置（バイオーム探し）・試練の間・
+    /// 古代都市などの部品まで初めての所で組み立て、1 回で数百 ms〜4 秒止まる（12/23 試験鯖・資源鯖の「湧く」）。組どうしは影響しないので結果は同じ
+    pub fn starts_in_chunk_of(&self, dim: &Dimension, cx: i32, cz: i32, want: &dyn Fn(&str) -> bool) -> Vec<Arc<Start>> {
         if self.off {
             return vec![];
         }
         let (bx0, bz0) = (cx * 16, cz * 16);
         let mut out = vec![];
         for (si, set) in self.sets.iter().enumerate() {
+            if !set.entries.iter().any(|e| want(&self.structs[e.0].key)) {
+                continue;
+            }
             let mut cands: Vec<(i32, i32)> = vec![];
             match &set.placement {
                 Placement::Random { spacing, separation, triangular, salt, mt, .. } => {
@@ -1435,7 +1445,7 @@ impl Structures {
             }
             for (x, z) in cands {
                 if let Some(s) = self.start(si, dim, x, z) {
-                    if s.bb.intersects_xz(bx0, bz0, bx0 + 15, bz0 + 15) {
+                    if s.bb.intersects_xz(bx0, bz0, bx0 + 15, bz0 + 15) && want(self.key_of(&s)) {
                         out.push(s);
                     }
                 }

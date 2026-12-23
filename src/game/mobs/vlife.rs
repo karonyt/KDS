@@ -78,6 +78,12 @@ pub enum Phase {
 /// behavior.work の active_time（仕事場で働く tick）と goal_cooldown（次に仕事場へ向かうまでの tick）。BDS 1.26.70.3 の villager_v2.json
 const WORK_ACTIVE: u64 = 250;
 const WORK_COOLDOWN: u64 = 200;
+/// 仕事の音の名前（職業の番号の順。1 = 農民 … 13 = 石工）。BDS 1.26.70.3 の実測（12/23 par/OpVs・#1545）: 仕事場に着いてから 100〜200 tick
+/// （behavior.work の sound_delay_min・max）で 1 回、働く 250 tick の中に収まればもう 1 回。LevelSoundEvent・位置は仕事場のブロックの角
+/// （真ん中ではない）・extra -1・種類 minecraft:villager_v2
+const WORK_SOUND: [&str; 13] = [
+    "farmer", "fisherman", "shepherd", "fletcher", "librarian", "cartographer", "cleric", "armorer", "weaponsmith", "toolsmith", "butcher", "leatherworker", "mason",
+];
 
 /// 補充に要る「村のベッド」の広さ（村人から水平・高さ）。BDS 1.26.70.3 の実測（12/22・個室の司書・歩いて行けないベッド）ではっきりした境は出ていない:
 /// 村人 1 人だけなら、同じ高さで水平 3・14 は補充・17 以上は無し、上下に 4 以上離れると無し。ベッドのそばに別の村人がいる形は
@@ -122,6 +128,8 @@ pub struct VLife {
     /// 仕事場で働き終わる age（0 = 働いていない）と、次に仕事場へ戻る age（behavior.work の active_time 250・goal_cooldown 200）
     work_until: u64,
     work_cd: u64,
+    /// 次に仕事の音を鳴らす age（0 = 働き始めたばかり。behavior.work の sound_delay_min 100・max 200）
+    work_sound: u64,
     /// 仕事の合間に歩き回る（ai.rs の villager_think が random_stroll のように歩かせる）
     pub stroll: bool,
     /// 仕事場の横の立つ所（仕事場, 立つ所の真ん中。None = 横に立てる所が無い）と、次に見直す age（work_spot）
@@ -251,7 +259,7 @@ pub fn job_reached(foot: [i32; 3], site: [i32; 3]) -> (bool, bool) {
 /// 村人がベッドや仕事場を自分のものにしたときの緑のキラキラ。BDS 1.26.70.3 の実測（12/21 vr-bds vev1: ベッド 20・仕事場 10・村人 10）:
 /// ActorEvent 23（VillagerHappy）は送らず、LevelEvent 2009（ParticleGenericSpawn）・data 41 を、村人のまわりに 5 つと、
 /// 取ったブロックの上に 5 つ、同じ tick に送る（村人は足から高さ 1.1〜2.9・横 ±0.6、ブロックは上 1.0〜1.9・横は真ん中 ±0.5）
-pub fn claim_particles(out: &mut Outbox, viewers: &HashSet<ConnId>, pos: [f32; 3], poi: [i32; 3], seed: u64) {
+pub fn claim_particles(out: &mut Outbox, viewers: &HashSet<ConnId>, pos: [f32; 3], eye: [f32; 3], poi: [i32; 3], seed: u64) {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut r = || {
         x ^= x << 13;
@@ -259,6 +267,8 @@ pub fn claim_particles(out: &mut Outbox, viewers: &HashSet<ConnId>, pos: [f32; 3
         x ^= x << 17;
         (x >> 40) as f32 / (1u64 << 24) as f32
     };
+    // 返事の声（BDS 1.26.70.3 の実測 12/23: ベッド・仕事場が決まるたびに 1 回。目の高さ・種類は空。子供も同じ）
+    send_to(out, viewers, &super::mob_sound("haggle.yes", eye, ""));
     for _ in 0..5 {
         let p = [pos[0] + (r() * 2.0 - 1.0) * 0.6, pos[1] + 1.1 + r() * 1.8, pos[2] + (r() * 2.0 - 1.0) * 0.6];
         send_to(out, viewers, &pk::level_event(2009, p, 41));
@@ -554,6 +564,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     // 家のベッドを探す・いまの家に着けるか見直す（道を探すので、ループのあとでまとめて。#1545）
     let mut bed_req: Vec<(u64, [f32; 3], i32, Option<[i32; 3]>)> = vec![];
     let mut resupply: Vec<u64> = vec![];
+    let mut work_sounds: Vec<(u64, [i32; 3], &'static str)> = vec![];
     // 仕事場の横の立つ所を探す（ループのあとで。地形を読むので）
     let mut spot_req: Vec<(u64, [i32; 3], [f32; 3], i32)> = vec![];
     let spots = std::mem::take(&mut m.newworld.spots);
@@ -701,6 +712,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                             if v.home.is_some() || !spots.near_f(sn.dim, sn.pos, VILLAGE_R, VILLAGE_DY, |k| k == Kind::Bed).is_empty() {
                                 v.resupplied = period;
                                 v.work_until = age + WORK_ACTIVE;
+                                v.work_sound = 0;
                                 resupply.push(sn.rid);
                             } else {
                                 v.bed_look_at = age + 200;
@@ -721,11 +733,20 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                         if hd2(sn.pos, center(site)) <= 3.0 * 3.0 && (sn.pos[1] - site[1] as f32).abs() < 2.5 {
                             if v.work_until == 0 {
                                 v.work_until = age + WORK_ACTIVE;
+                                v.work_sound = 0;
                             } else if age >= v.work_until {
                                 v.work_until = 0;
                                 v.work_cd = age + WORK_COOLDOWN;
                                 v.anchor = None;
                                 v.stroll = true;
+                            }
+                            if v.work_until > age && age >= v.work_sound {
+                                if v.work_sound != 0 {
+                                    if let Some(j) = WORK_SOUND.get((sn.variant - 1) as usize) {
+                                        work_sounds.push((sn.rid, site, j));
+                                    }
+                                }
+                                v.work_sound = age + 100 + (rng.f32() * 101.0) as u64;
                             }
                         }
                     }
@@ -854,6 +875,8 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             continue;
         };
         let d2: f32 = (0..3).map(|k| (pa.0[k] - pb[k]).powi(2)).sum();
+        // BDS 1.26.70.3 は最初のハートから約 13.5 秒で生まれる（12/23 par/OpVc）。待つ形は、待つ間に離れると生まれないことがあり、
+        // 直すまで前のまま（寄ったら生まれる）
         if d2 <= 2.0 * 2.0 {
             for x in [a, b] {
                 if let Some(mb) = m.list.get_mut(&x) {
@@ -929,7 +952,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                             v.home = Some(p);
                         }
                         // 緑のキラキラ（BDS はベッドを取ったときも出す）
-                        claim_particles(out, &x.viewers, x.pos, p, rid ^ now);
+                        claim_particles(out, &x.viewers, x.pos, x.eye(), p, rid ^ now);
                     }
                     if super::dbg() {
                         eprintln!("村人: {rid} が家のベッド {p:?} を決めた");
@@ -974,6 +997,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             if let Some(c) = m.list.get_mut(&rid) {
                 c.baby_ticks = if fast() { 200 } else { (dur * 20).max(1) };
                 c.on_ground = true;
+                // 生まれた声（BDS 1.26.70.3 12/23・par/OpVc: ほかの動物と同じ born。前は村人だけ鳴らなかった。#1545）
+                let at = [p[0], p[1] + 0.5 + c.size().1 * 0.85, p[2]];
+                c.first_sounds.push(("born", at));
             }
             m.village.stats[0] += 1;
             eprintln!("村人: 子供が産まれた {rid} {p:?}");
@@ -989,6 +1015,12 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             if let Some(v) = m.list.get_mut(&rid).and_then(|x| x.vl.as_mut()) {
                 v.task = Some((p, harvest));
             }
+        }
+    }
+    for (rid, site, job) in work_sounds {
+        if let Some(x) = m.list.get(&rid) {
+            let at = [site[0] as f32, site[1] as f32, site[2] as f32];
+            send_to(out, &x.viewers, &super::mob_sound(&format!("mob.villager.work_{job}"), at, "minecraft:villager_v2"));
         }
     }
     for (rid, p, harvest) in farm {
@@ -1471,7 +1503,7 @@ mod tests {
     fn claim_particles_like_bds() {
         let mut out = crate::game::players::Outbox::new();
         let viewers: HashSet<ConnId> = [ConnId::default()].into_iter().collect();
-        claim_particles(&mut out, &viewers, [10.5, 64.0, 20.5], [12, 64, 20], 7);
+        claim_particles(&mut out, &viewers, [10.5, 64.0, 20.5], [10.5, 65.6, 20.5], [12, 64, 20], 7);
         let b = out.per_conn.get(&ConnId::default()).expect("送った");
         // 10 個（村人 5・ブロック 5）
         let lev = pk::level_event(2009, [0.0; 3], 41);

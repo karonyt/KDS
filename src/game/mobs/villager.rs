@@ -178,7 +178,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     m.remove_effect(crate::game::effects::WEAKNESS, out);
     m.add_effect(crate::game::effects::STRENGTH, 0, 300 * 20, true, out);
     send_to(out, &m.viewers, &pk::actor_event(target, 16, 0)); // ZombieConverting（震える）
-    send_to(out, &m.viewers, &mob_sound("remedy", m.eye(), &m.def().id));
+    send_to(out, &m.viewers, &mob_sound("remedy", m.center(), "")); // 体の真ん中・種類は空（BDS 1.26.70.3 12/23・par/OpVc）
     if super::dbg() {
         eprintln!("村人: ゾンビ村人 {target} を治し始めた（{secs} tick）");
     }
@@ -305,7 +305,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         x.ai.goal = spot.map(|p| (p, 0.6));
         x.ai.look_at = Some(to);
         // 緑のキラキラ（BDS 1.26.70.3 は ActorEvent 23 ではなく、LevelEvent 2009 の data 41 を村人と仕事場に 5 つずつ。vlife.rs の claim_particles）
-        super::vlife::claim_particles(out, &x.viewers, x.pos, site, rid ^ now);
+        super::vlife::claim_particles(out, &x.viewers, x.pos, x.eye(), site, rid ^ now);
         if super::dbg() {
             eprintln!("村人: {rid} が仕事場 {site:?} で職業 {v} に就いた");
         }

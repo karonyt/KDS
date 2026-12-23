@@ -253,7 +253,7 @@ impl Normal {
                 hi = hi.max(i as i32);
             }
         }
-        let expected = 0.1 * (1.0 + 1.0 / ((hi - lo) as f64 + 1.0));
+        let expected = 0.1 * (1.0 + 1.0 / (hi.wrapping_sub(lo) as f64 + 1.0));
         Self { a, b, factor: 0.16666666666666666 / expected }
     }
 

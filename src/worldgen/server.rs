@@ -139,21 +139,70 @@ pub fn structures_at(dim: i32, x: i32, y: i32, z: i32) -> Vec<String> {
         .collect()
 }
 
+/// チャンクごとの構造物の答えを、別のスレッドで作って覚えておく（湧きの判定用）。
+/// 構造物の始まりを初めて組み立てる所は 1 回で数百 ms かかることがあり、本体のスレッドで作るとその tick が止まる（12/23）。
+/// まだ無ければ None を返して作り始める。湧きは 10 tick ごとに何度も試すので、その回は湧かないだけで次から答えがある
+pub struct Later<T: 'static> {
+    done: std::sync::Mutex<std::collections::HashMap<(i32, i32), Option<Vec<T>>>>,
+    make: fn(i32, i32) -> Vec<T>,
+}
+
+impl<T: Clone + Send> Later<T> {
+    fn new(make: fn(i32, i32) -> Vec<T>) -> Self {
+        Self { done: Default::default(), make }
+    }
+
+    pub fn get(&'static self, cx: i32, cz: i32) -> Option<Vec<T>> {
+        type Job = Box<dyn FnOnce() + Send>;
+        static WORKER: OnceLock<std::sync::mpsc::Sender<Job>> = OnceLock::new();
+        let mut g = self.done.lock().unwrap();
+        if let Some(v) = g.get(&(cx, cz)) {
+            return v.clone();
+        }
+        // 1 チャンク数十バイト。歩き回って増え続けないように、ときどき捨てる
+        if g.len() >= 50_000 {
+            g.clear();
+        }
+        g.insert((cx, cz), None);
+        drop(g);
+        let tx = WORKER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            let _ = std::thread::Builder::new().name("spawn-structs".into()).spawn(move || rx.into_iter().for_each(|j| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(j));
+            }));
+            tx
+        });
+        let _ = tx.send(Box::new(move || {
+            let v = (self.make)(cx, cz);
+            self.done.lock().unwrap().insert((cx, cz), Some(v));
+        }));
+        None
+    }
+}
+
+/// 海底神殿の箱（小さい角・大きい角）のうち、このチャンクにかかるもの
+pub static MONUMENTS: std::sync::LazyLock<Later<[i32; 6]>> = std::sync::LazyLock::new(|| {
+    Later::new(|cx, cz| {
+        let Some(Server::Vanilla { shared, .. }) = get_dim(0) else { return vec![] };
+        let v = shared.ow.structures.starts_in_chunk_of(&shared.ow.dim, cx, cz, &|k| k == "minecraft:monument");
+        v.iter().map(|s| [s.bb.x0, s.bb.y0, s.bb.z0, s.bb.x1, s.bb.y1, s.bb.z1]).collect()
+    })
+});
+pub static OUTPOST_SPOTS: std::sync::LazyLock<Later<[i32; 4]>> = std::sync::LazyLock::new(|| Later::new(outpost_spots_in_chunk));
+pub static FORTRESS_SPOTS: std::sync::LazyLock<Later<[i32; 4]>> = std::sync::LazyLock::new(|| Later::new(fortress_spots_in_chunk));
+
 /// このチャンクにある、地形生成が作ったネザー要塞の湧き場所（x, z, 下の y, 上の y）。
 /// 統合版の要塞の湧き（構造物の湧き）は、要塞の部品の箱をチャンクで切った箱ごとに 1 列: x・z は切った箱の真ん中
 /// （(小 + 大) / 2 を 0 の方へ切り捨て）、高さは箱の下から上。12/19 BDS 1.26.70.3 で、資源1 の古い要塞の 6 か所の湧き場所が
 /// 19 マスの橋の箱をチャンクで切った真ん中と合った（推測の形。BDS の要塞の部品そのものは読めないので、6 か所で確かめただけ）。
 /// 出典: minecraft.wiki Mob_spawning（Bedrock: "Structure spawn attempts occur at specific relative X and Z coordinates"）・
 /// Nether_Fortress（Bedrock: 湧く所は 4〜11 マスおきの列・"structure spawns occur in the northwest corner of blocks"）
-pub fn fortress_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
+fn fortress_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
     let Some(Server::Vanilla { shared, .. }) = get_dim(1) else { return vec![] };
     let st = &shared.ow.structures;
     let (bx0, bz0, bx1, bz1) = (cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15);
     let mut out = vec![];
-    for s in st.starts_in_chunk(&shared.ow.dim, cx, cz) {
-        if !st.key_of(&s).ends_with("fortress") {
-            continue;
-        }
+    for s in st.starts_in_chunk_of(&shared.ow.dim, cx, cz, &|k| k.ends_with("fortress")) {
         for p in &s.pieces {
             let b = p.core().bb;
             let (x0, x1, z0, z1) = (b.x0.max(bx0), b.x1.min(bx1), b.z0.max(bz0), b.z1.min(bz1));
@@ -172,15 +221,12 @@ pub fn fortress_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
 /// このチャンクにある、地形生成が作った前哨基地の湧き場所（x, z, 下の y, 上の y。12/20）。
 /// 統合版は前哨基地の部品の箱をチャンクで切った箱ごとに 1 列（移る前の BDS ワールドの tag 0x77 の部品の箱で確かめた形。
 /// 塔の箱を 4 つに切った真ん中が wiki Pillager_Outpost の「8 ブロック東・南・南東の 4 列」と合う）。高さは箱の下から 18 ブロック上まで
-pub fn outpost_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
+fn outpost_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
     let Some(Server::Vanilla { shared, .. }) = get_dim(0) else { return vec![] };
     let st = &shared.ow.structures;
     let (bx0, bz0, bx1, bz1) = (cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15);
     let mut out = vec![];
-    for s in st.starts_in_chunk(&shared.ow.dim, cx, cz) {
-        if !st.key_of(&s).ends_with("pillager_outpost") {
-            continue;
-        }
+    for s in st.starts_in_chunk_of(&shared.ow.dim, cx, cz, &|k| k.ends_with("pillager_outpost")) {
         for p in &s.pieces {
             let b = p.core().bb;
             let (x0, x1, z0, z1) = (b.x0.max(bx0), b.x1.min(bx1), b.z0.max(bz0), b.z1.min(bz1));
@@ -883,4 +929,42 @@ fn install_entities(w: &crate::world::source::KwfWorld, g: &Generated, blocks: &
         crate::proto::nbt::write_root(&mut wr, crate::proto::nbt::Enc::LittleEndian, "", &Value::Compound(c));
     }
     w.set_raw_record(g.cx, g.cz, 0x32, Some(wr.into_inner()), blocks, fallback);
+}
+
+#[cfg(test)]
+mod tests {
+    /// 欲しい構造物だけを見る starts_in_chunk_of が、全部を見てから選ぶのと同じ物を返すこと。かかる時間も出す（まっさらの覚えから、いちばん長い 1 回）。
+    /// FT_SEED=<種> cargo test --lib only_wanted -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn only_wanted_structures_same_as_all() {
+        let seed: i64 = std::env::var("FT_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(12345);
+        let cells: Vec<(i32, i32)> = (-120..=120).step_by(5).flat_map(|x| (-120..=120).step_by(5).map(move |z| (x, z))).collect();
+        for (kind, key) in [(0, "minecraft:monument"), (0, "minecraft:pillager_outpost"), (1, "minecraft:fortress")] {
+            let run = |only: bool, cells: &[(i32, i32)]| {
+                let ow = crate::worldgen::Overworld::new_dim(seed, kind);
+                let st = &ow.structures;
+                let mut times = vec![];
+                let found: Vec<Vec<_>> = cells
+                    .iter()
+                    .map(|&(cx, cz)| {
+                        let t = std::time::Instant::now();
+                        let v = if only { st.starts_in_chunk_of(&ow.dim, cx, cz, &|k| k == key) } else { st.starts_in_chunk(&ow.dim, cx, cz) };
+                        times.push(t.elapsed().as_secs_f64() * 1000.0);
+                        v.iter().filter(|s| st.key_of(s) == key).map(|s| s.pieces.iter().map(|p| { let b = p.core().bb; (b.x0, b.y0, b.z0, b.x1, b.y1, b.z1) }).collect::<Vec<_>>()).collect()
+                    })
+                    .collect();
+                (found, times.iter().cloned().fold(0.0, f64::max), times.iter().sum::<f64>())
+            };
+            // 広く探してから（絞るほうは軽い）、見つかった所と、間引いた所を、全部を見るほうと比べる
+            let (wide, ..) = run(true, &cells);
+            println!("  見つかった所: {:?}", cells.iter().zip(&wide).filter(|x| !x.1.is_empty()).map(|x| *x.0).take(12).collect::<Vec<_>>());
+            let hits = cells.iter().zip(&wide).filter(|x| !x.1.is_empty()).map(|x| *x.0).take(30);
+            let some: Vec<(i32, i32)> = hits.chain(cells.iter().copied().step_by(40)).collect();
+            let (a, aw, asum) = run(false, &some);
+            let (b, bw, bsum) = run(true, &some);
+            assert!(a == b, "{key}: 違う");
+            println!("種 {seed} {key}: {} チャンク中 {} チャンクで見つかる・同じ。1 回の最大 {aw:.1} → {bw:.1} ms・合計 {asum:.0} → {bsum:.0} ms", some.len(), a.iter().filter(|v| !v.is_empty()).count());
+        }
+    }
 }

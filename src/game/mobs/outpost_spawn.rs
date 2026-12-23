@@ -16,7 +16,7 @@
 //! 資源5 の記録で、塔の箱（例 x529〜544・z2673〜2688・y184〜205）をチャンクで切った 4 つの真ん中が (536,2680)・(544,2680)・
 //! (536,2688)・(544,2688) で、wiki の「8 ブロック東・南・南東の 4 列」と合う。
 //! 表が無く KDS が新しく作ったワールド（kwf.json の source "new"。資源4 は 12/15 に作り直し）は、地形生成の前哨基地の部品から同じ形で列を出す
-//! （worldgen::server::outpost_spots_in_chunk）。表のある鯖で、移ったあと KDS が新しく作った前哨基地は湧かない（どのチャンクが移る前のものか分からないため）。
+//! （worldgen::server::OUTPOST_SPOTS）。表のある鯖で、移ったあと KDS が新しく作った前哨基地は湧かない（どのチャンクが移る前のものか分からないため）。
 //!
 //! 試し方はネザー要塞と同じ（チャンクごとに 1 tick 11/4000・いちばん近い人の番・24〜44 ブロック・まわり 9×9 チャンクの敵 17 未満・平和では湧かない）。
 
@@ -88,7 +88,7 @@ pub(super) fn find_y(t: &mut Terrain, sh: &Shared, x: i32, z: i32, y0: i32, y1: 
 
 /// 前哨基地の湧き（地上。mod.rs から 1 人ずつ 10 tick に 1 回）
 pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[PlayerView], rng: &mut Rng, difficulty: i32, tick_dist: i32) {
-    if difficulty == 0 || m.list.len() >= 200 {
+    if difficulty == 0 || m.spawn_full() {
         return;
     }
     // 表のある鯖（BDS から移ったワールド）は表だけ。表が無く、KDS が新しく作ったワールド（kwf.json の source が "new"。資源4 など）は
@@ -107,6 +107,8 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
         let (pcx, pcz) = ((p.feet[0].floor() as i32) >> 4, (p.feet[2].floor() as i32) >> 4);
         for cx in pcx - r..=pcx + r {
             for cz in pcz - r..=pcz + r {
+                // 地形生成の場所は別のスレッドで調べる。くじに当たる前から頼んでおく（当たったときに答えがあるように）
+                let made = if sp.is_none() { crate::worldgen::server::OUTPOST_SPOTS.get(cx, cz) } else { None };
                 if rng.f32() >= chance {
                     continue;
                 }
@@ -115,7 +117,7 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
                         Some(l) => l.clone(),
                         None => continue,
                     },
-                    None => crate::worldgen::server::outpost_spots_in_chunk(cx, cz),
+                    None => made.unwrap_or_default(),
                 };
                 if list.is_empty() {
                     continue;

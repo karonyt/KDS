@@ -1005,9 +1005,18 @@ pub fn mob_sound(name: &str, pos: [f32; 3], entity: &str) -> Vec<u8> {
 
 /// extra つき（fall はぶつかったブロックの番号）
 pub fn mob_sound_x(name: &str, pos: [f32; 3], extra: i32, entity: &str) -> Vec<u8> {
+    sound_packet(name, pos, extra, entity, false)
+}
+
+fn sound_packet(name: &str, pos: [f32; 3], extra: i32, entity: &str, baby: bool) -> Vec<u8> {
     packet(123, |w| {
-        w.string(name).vec3(pos).vari32(extra).string(entity).bool(false).bool(false).i64(-1).bool(false);
+        w.string(name).vec3(pos).vari32(extra).string(entity).bool(baby).bool(false).i64(-1).bool(false);
     })
+}
+
+/// そのモブの声（目の高さ・種類・子供の印つき。子供の印があると、クライアントが高い声で鳴らす。BDS 1.26.70.3 12/23・par/OpVa〜Vc）
+pub fn voice(m: &Mob, name: &str) -> Vec<u8> {
+    sound_packet(name, m.eye(), -1, &m.def().id, m.is_baby())
 }
 
 /// 見えている人へ（コマンドから持ち物を変えたときなど）
@@ -1048,6 +1057,17 @@ fn no_despawn(d: &MobDef) -> bool {
 }
 
 impl Mobs {
+    /// 全体の上限 200（Bedrock の global mob cap）に当たっているか。数えるのは湧き方の表（spawn_rules）のある種類だけ
+    /// （minecraft.wiki Mob_spawning の Bedrock: "Only mobs that have spawn rules count toward the global cap (i.e. armor stands and minecarts
+    /// do not take up cap space)"）。前は防具立て・村人・乗り物も数えていて、多い所のそばに人がいると、鯖じゅうの自然湧きが止まった
+    pub(super) fn spawn_full(&self) -> bool {
+        const CAP: usize = 200;
+        self.list.len() >= CAP && {
+            let t = tables();
+            self.list.values().filter(|mb| mb.dead.is_none() && t.spawn.contains_key(&mb.def().id)).count() >= CAP
+        }
+    }
+
     /// その次元の地形の写し（0 は terrain、ネザー・エンドは terrain_x）。
     pub fn terrain_in(&mut self, dim: i32) -> &mut Terrain {
         if dim == 0 { &mut self.terrain } else { &mut self.terrain_x[crate::game::dim::idx(dim).max(1) - 1] }
@@ -3110,11 +3130,10 @@ pub fn player_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessi
     if open_trade(ents, sessions, shared, id, target, out, rng) {
         return;
     }
-    // 取引の無い村人（職なし・子供）は首を振る音（BDS 1.26.70.3: haggle）
+    // 取引の無い村人（職なし・ニート・子供）: 何も起きない（BDS 1.26.70.3 12/23・par/OpVa。haggle は画面が開いたときの声だった）
     if let Some(m) = ents.mobs.list.get(&target) {
         let d = m.def();
         if !d.professions.is_empty() && d.id != "minecraft:wandering_trader" && m.dead.is_none() {
-            send_to(out, &m.viewers, &mob_sound("haggle", [m.pos[0], m.pos[1] + d.height * 0.85, m.pos[2]], &d.id));
             return;
         }
     }
@@ -3205,6 +3224,9 @@ fn open_trade(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
     s.trading = Some(trade::OpenTrade { villager: target, window, offers: view, exp: st.exp, rep });
     m.ai.goal = None;
     m.ai.look_at = Some(s.position);
+    // 画面を開くたびの声（BDS 1.26.70.3 12/23・par/OpVa: 村人・行商人とも haggle。閉じるときは無し）
+    let snd = voice(m, "haggle");
+    send_to(out, &m.viewers, &snd);
     if dbg() {
         eprintln!("取引: {} が {} {target} と取引を開いた（{} 件・段 {}）", s.identity.display_name, d.id, st.offers.len(), st.tier());
     }
@@ -3246,9 +3268,9 @@ pub fn traded(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
     if dbg() {
         eprintln!("取引: {villager} と {:?} が通った/送り直し（村人の経験 {}・段 {tier}{}）", done, st.exp, if up { "・上がった" } else { "" });
     }
-    if up {
-        // 段が上がった（BDS: 緑の粒と音）
-        send_to(out, &m.viewers, &mob_sound("levelup", pos, &m.def().id));
+    // 取引が通るたびの声。まとめて買っても 1 回。段が上がったときの村人の音は無い（BDS 1.26.70.3 12/23・par/OpVa。前は levelup を鳴らしていた）
+    if !done.is_empty() {
+        send_to(out, &m.viewers, &voice(m, "haggle.yes"));
     }
     // 経験と段（エンティティの 101〜103）を、画面の更新より先に届ける。後からだと取引画面のバーが古い数のまま（12/16 資源1）
     if !done.is_empty() {
@@ -3807,6 +3829,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             && !mob.meta_dirty
             && !armor_stand::shaking(mob)
             && mob.health > 0.0
+            // 仕事場・鐘・家へ歩いている村人は間引かない（間引くと 2 倍・4 倍遅く歩く。12/23 #1545）。集会のあとの仕事の時間は 10000〜11000 の 1000 tick だけで、
+            // 人が 50 マスほど離れていると、鐘から約 30 マス先の仕事場に着くのが 10800 ごろになっていた（BDS 1.26.70.3 は 10200 に 16 人中 15 人が着いた）
+            && !(mob.ai.goal.is_some() && mob.vl.as_ref().is_some_and(|v| v.anchor.is_some() && !v.sleeping))
             // 水の中のモブは間引かない（流れに押されて動くので、間引くと 2 倍・4 倍遅く流れる。BDS 1.26.70.3 は人から 30 離れた
             // 水路のゾンビピグリンも 1 tick に 0.07 ずつ流れた。12/18 #1566 資源1 の水流に乗らない・ボタンまで来ない。
             // tools/use-cmp/wallzp/genzp.py。前の KDS は 1 tick おきで 0.035 だった）
@@ -4514,8 +4539,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         let g = group(0);
         if !g.is_empty() {
             natural_spawn(&mut m, shared, &g, &by_dim[0], &mut rng, difficulty, sky, tick_dist);
+            ph.push(("自然湧き", started.elapsed().as_micros()));
             // 海底神殿のガーディアン（nether_spawn.rs の monument_spawn）
             nether_spawn::monument_spawn(&mut m, shared, &g, &by_dim[0], &mut rng, difficulty, tick_dist);
+            ph.push(("海底神殿", started.elapsed().as_micros()));
             // 前哨基地の略奪者（outpost_spawn.rs。表 outpost-spots.txt のある鯖だけ）
             outpost_spawn::spawn(&mut m, shared, &g, &by_dim[0], &mut rng, difficulty, tick_dist);
         }
@@ -4563,7 +4590,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                     out.push(p.id, mob.speed_packet(v));
                 }
                 for (name, at) in &mob.first_sounds {
-                    out.push(p.id, mob_sound(name, *at, &mob.def().id));
+                    out.push(p.id, sound_packet(name, *at, -1, &mob.def().id, mob.is_baby()));
                 }
                 if mob.stand.is_some() {
                     armor_stand::show_to(mob, &shared.tables, out, p.id);
@@ -5430,30 +5457,53 @@ fn spawn_slot(id: ConnId) -> u64 {
     id % 10
 }
 
+/// 1 列の湧ける床を集める（x, y, z, 水の中, 洞窟の水）。初めに地上（いちばん上が水なら水の中）、続けて人の高さ ±44 の洞窟の床を上から
+fn column_floors(m: &mut Mobs, shared: &Shared, x: i32, z: i32, py: i32, rng: &mut Rng, out: &mut Vec<(i32, i32, i32, bool, bool)>) {
+    let reach = nether_spawn::REACH as i32;
+    let t = &mut m.terrain;
+    let top = t.sky_top(shared, x, z);
+    let mut y = top - 1;
+    if t.is_water(shared, [x, top, z]) {
+        // 水の中は水面だけでなく、水柱のどこでも（BDS 1.26.70.3 の海で、ドラウンドは水面から 9〜15 マス下の海底ちかくに湧いた。
+        // 光は水で 1 マスごとに減るので、昼でも深いところは明るさ 7 以下。水面だけを見ていた KDS は夜しか湧かなかった）
+        let mut floor = top;
+        while top - floor < 48 && t.is_water(shared, [x, floor - 1, z]) {
+            floor -= 1;
+        }
+        out.push((x, if top > floor { rng.range(floor, top - 1) } else { top }, z, true, false));
+        y = floor - 1;
+    } else if path::walkable(t, shared, [x, top + 1, z], 2, true) && spawn::floor_ok(t, shared, [x, top, z]) && !t.is_water(shared, [x, top + 2, z]) {
+        out.push((x, top + 1, z, false, false));
+    }
+    y = y.min(py + reach);
+    let low = (py - reach).max(crate::world::terrain_gen::y_cur().0 + 1);
+    while y >= low {
+        // 洞窟の水（繁茂した洞窟の池など。spawns_underground と spawns_underwater の両方の条件＝ウーパールーパー・熱帯魚・
+        // 鍾乳洞のドラウンド）: その水の底のマス（下のブロックが粘土か、などを spawn_rules で見る）
+        if t.is_water(shared, [x, y, z]) {
+            while y > low && t.is_water(shared, [x, y - 1, z]) {
+                y -= 1;
+            }
+            out.push((x, y, z, true, true));
+        } else if path::walkable(t, shared, [x, y, z], 2, true) && spawn::floor_ok(t, shared, [x, y - 1, z]) && !t.is_water(shared, [x, y + 1, z]) {
+            out.push((x, y, z, false, false));
+        }
+        y -= 1;
+    }
+}
+
 /// players: この tick に試す人（組）。all: 同じ次元の全員（近くに人がいるかを見る）
 fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[PlayerView], rng: &mut Rng, difficulty: i32, sky: i32, tick_dist: i32) {
     if players.is_empty() {
         return;
     }
     // 全体の上限 200（Bedrock の global mob cap）
-    if m.list.len() >= 200 {
+    if m.spawn_full() {
         return;
     }
     let t = tables();
-    // population（spawn_rules の population_control。無ければ category から）
-    let pop_of = |def: usize| -> &'static str {
-        let d = &t.defs[def];
-        if let Some(r) = t.spawn.get(&d.id) {
-            if !r.population.is_empty() {
-                return r.population.as_str();
-            }
-        }
-        match d.category.as_str() {
-            "monster" => "monster",
-            "creature" => "animal",
-            other => other,
-        }
-    };
+    // population（spawn_rules の population_control。表の無い種類は数えない: nether_spawn::population）
+    let pop_of = |def: usize| nether_spawn::population(t, &t.defs[def].id);
     // チャンクごとのモブ（種類・洞窟か・population の番号）。population の名前は pops に 1 度だけ引いて番号にする
     let mut pops: Vec<&'static str> = vec![];
     let mut per_chunk: crate::game::redstone::kind::Map<(i32, i32), Vec<(usize, bool, usize)>> = Default::default();
@@ -5479,9 +5529,34 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             None => v.push((k, 1)),
         }
     }
+    // 試す列はチャンクごとに 1 tick 11/2000（nether_spawn::columns）。1 列で、地上を 1 回と、その下の床ごとに洞窟を 1 回ずつ試す
+    // （minecraft.wiki Mob_spawning の Cluster spawning: "first attempt to spawn surface mobs, then attempt to spawn cave mobs"・
+    // "Cave spawn attempts continue until the Y coordinate reaches the world bottom"）。前は人ごとに 1 秒 2 か所、地上か洞窟かを半々で 1 か所だけで、
+    // 地下にいると 44 より遠い地上にも湧き、近くの洞窟は BDS 1.26.70.3 の半分しか湧かなかった（12/23）
+    let mut tries: Vec<(i32, i32, i32, bool, bool)> = vec![];
     for p in players {
-        // 9×9 チャンクの中の数（population ごと・地上/洞窟、種類ごと・地上/洞窟）
-        let (pcx, pcz) = ((p.feet[0].floor() as i32) >> 4, (p.feet[2].floor() as i32) >> 4);
+        for (x, z) in nether_spawn::columns(p, all, rng, tick_dist, nether_spawn::REACH) {
+            if !nether_spawn::in_reach(all, x, z, nether_spawn::REACH) {
+                continue;
+            }
+            m.spawn_why[0] += 1;
+            let before = tries.len();
+            column_floors(m, shared, x, z, p.feet[1].floor() as i32, rng, &mut tries);
+            if tries.len() == before {
+                m.spawn_why[2] += 1;
+            }
+        }
+    }
+    for (x, y, z, water, cave_water) in tries {
+        let top = m.terrain.sky_top(shared, x, z);
+        let here = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
+        let nearest = nether_spawn::nearest(all, here);
+        if !(nether_spawn::NEAR..=nether_spawn::REACH).contains(&nearest) {
+            m.spawn_why[3] += 1;
+            continue;
+        }
+        // 湧くチャンクのまわり 9×9 チャンクの中の数（population ごと・地上/洞窟、種類ごと・地上/洞窟）
+        let (pcx, pcz) = (x >> 4, z >> 4);
         count.clear();
         by_def.clear();
         for cx in pcx - 4..=pcx + 4 {
@@ -5496,89 +5571,6 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             let Some(pi) = pops.iter().position(|&x| x == pop) else { return 0 };
             count.iter().find(|x| x.0 == (pi, cave)).map_or(0, |x| x.1)
         };
-        // 場所: 24〜44 ブロック（水平の向きと距離をでたらめに）
-        let ang = rng.f32() * std::f32::consts::TAU;
-        let dist = 24.0 + rng.f32() * 20.0;
-        let x = (p.feet[0] + ang.cos() * dist).floor() as i32;
-        let z = (p.feet[2] + ang.sin() * dist).floor() as i32;
-        m.spawn_why[0] += 1;
-        if ((x >> 4) - pcx).abs() > tick_dist || ((z >> 4) - pcz).abs() > tick_dist {
-            m.spawn_why[1] += 1;
-            continue;
-        }
-        let top = m.terrain.sky_top(shared, x, z);
-        // 地上か、プレイヤーの高さの ±16 の洞窟。地上がいちばん上が水なら水の中
-        let surface = rng.f32() < 0.5;
-        let mut water = surface && m.terrain.is_water(shared, [x, top, z]);
-        // 洞窟の水（繁茂した洞窟の池など。spawns_underground と spawns_underwater の両方の条件＝ウーパールーパー・熱帯魚・
-        // 鍾乳洞のドラウンド）。前は洞窟で水のマスに当たると捨てていて、繁茂した洞窟にウーパールーパーが 1 体も湧かなかった（12/21 運営）
-        let mut cave_water = false;
-        let mut y = if water {
-            // 水の中は水面だけでなく、水柱のどこでも（BDS 1.26.70.3 の海で、ドラウンドは水面から 9〜15 マス下の海底ちかくに湧いた。
-            // 光は水で 1 マスごとに減るので、昼でも深いところは明るさ 7 以下。水面だけを見ていた KDS は夜しか湧かなかった）
-            let mut floor = top;
-            while top - floor < 48 && m.terrain.is_water(shared, [x, floor - 1, z]) {
-                floor -= 1;
-            }
-            if top > floor {
-                rng.range(floor, top - 1)
-            } else {
-                top
-            }
-        } else if surface {
-            top + 1
-        } else {
-            p.feet[1].floor() as i32 + rng.range(-16, 16)
-        };
-        if water {
-            // 水の中: そのまま
-        } else if !surface {
-            if y > top {
-                m.spawn_why[2] += 1;
-                continue;
-            }
-            // 下へ 8 まで、立てる所を探す。水に当たったら、その水の底のマス（下のブロックが粘土か、などを spawn_rules で見る）
-            let mut found = false;
-            for _ in 0..8 {
-                if m.terrain.is_water(shared, [x, y, z]) {
-                    for _ in 0..8 {
-                        if !m.terrain.is_water(shared, [x, y - 1, z]) {
-                            break;
-                        }
-                        y -= 1;
-                    }
-                    found = true;
-                    cave_water = true;
-                    break;
-                }
-                if path::walkable(&mut m.terrain, shared, [x, y, z], 2, true) && spawn::floor_ok(&mut m.terrain, shared, [x, y - 1, z]) {
-                    found = true;
-                    break;
-                }
-                y -= 1;
-            }
-            if !found {
-                m.spawn_why[2] += 1;
-                continue;
-            }
-        } else if !path::walkable(&mut m.terrain, shared, [x, y, z], 2, true) || !spawn::floor_ok(&mut m.terrain, shared, [x, y - 1, z]) {
-            m.spawn_why[2] += 1;
-            continue;
-        }
-        if cave_water {
-            water = true;
-        }
-        // 陸のモブの場所が水の中（海の底の洞窟扱い・水面）なら湧かせない（12/7 実機: 海の上にクモ。底で湧いて浮いていた）
-        if !water && (m.terrain.is_water(shared, [x, y, z]) || m.terrain.is_water(shared, [x, y + 1, z])) {
-            m.spawn_why[2] += 1;
-            continue;
-        }
-        let here = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
-        let nearest = all.iter().map(|q| (0..3).map(|i| (q.feet[i] - here[i]).powi(2)).sum::<f32>()).fold(f32::MAX, f32::min).sqrt();
-        if nearest < 24.0 {
-            m.spawn_why[3] += 1;
-            continue;
-        }
         let is_surface = (water && !cave_water) || y > top;
         let (sky_raw, block_l) = match shared.world_in(0) {
             Some(w) => m.light[0].at(shared, w, [x, y, z]),
@@ -5591,11 +5583,8 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
         // 移る前（BDS が作った）のチャンクは KDS の地形生成と構造物の場所が合うとは限らないので、ブロックで見る:
         // トライアルスポナー・保管庫から 横 20・高さ 12 以内を試練の間とみなす（12/17 運営「チャンバー内なのに普通のモブが湧いてます」。範囲は Claude が決めた値）
         let in_trial = m.newworld.spots.at.iter().any(|((d, q), k)| *d == 0 && matches!(k, spots::Kind::Spawner | spots::Kind::Vault) && (q[0] - x).abs() <= 20 && (q[2] - z).abs() <= 20 && (q[1] - y).abs() <= 12);
-        let caps_ok = |pop: &str| -> bool {
-            if pop == "monster" && in_trial {
-                return false;
-            }
-            let cap = match (pop, is_surface) {
+        let cap_of = |pop: &str| -> i32 {
+            match (pop, is_surface) {
                 ("monster", true) => 8,
                 ("monster", false) => 16,
                 ("animal", true) => 4,
@@ -5604,11 +5593,13 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
                 ("water_animal", _) => 5,
                 ("ambient", false) => 2,
                 _ => 0,
-            };
-            if pop == "monster" && block_l > 0 {
+            }
+        };
+        let caps_ok = |pop: &str| -> bool {
+            if pop == "monster" && (in_trial || block_l > 0) {
                 return false;
             }
-            count_of(pop, !is_surface) < cap
+            count_of(pop, !is_surface) < cap_of(pop)
         };
         let density = |def: usize| by_def.iter().find(|x| x.0 == (def, !is_surface)).map_or(0, |x| x.1);
         let biome = shared.world_in(0).and_then(|w| m.light[0].biome(shared, w, [x, y, z])).and_then(spawn::tags_of);
@@ -5648,27 +5639,34 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
         let mut n = 0;
         // 馬・熱帯魚の群れは同じ見た目（herd の出来事 make_white など。1 体めに合わせる）
         let mut look: Option<(i32, i32, i32, i32)> = None;
-        for i in 0..pick.n.max(1) {
-            let (hx, hz) = if i == 0 { (x, z) } else { (x + rng.range(-3, 3), z + rng.range(-3, 3)) };
-            let mut hy = y;
-            let mut ok = false;
-            for dy in [0, 1, -1, 2, -2] {
-                let q = [hx, y + dy, hz];
-                let fits = if water { m.terrain.is_water(shared, q) && wet_volume(&mut m.terrain, shared, q, if cave_water { 8 } else { 14 }) } else { path::walkable(&mut m.terrain, shared, q, 2, true) && !m.terrain.is_water(shared, q) && !m.terrain.is_water(shared, [q[0], q[1] + 1, q[2]]) && spawn::floor_ok(&mut m.terrain, shared, [q[0], q[1] - 1, q[2]]) };
-                if fits {
-                    hy = y + dy;
-                    ok = true;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            if crate::script::kevents_dmg::spawn_before(pick.def, [hx as f32 + 0.5, hy as f32, hz as f32 + 0.5], crate::game::dim::current(), "Natural") {
+        if !water && !spawn::roomy(&mut m.terrain, shared, &t.defs[pick.def], [x, y, z]) {
+            m.spawn_why[4] += 1;
+            continue;
+        }
+        // 水の中は水の量を見る。陸はこの床に湧ける（column_floors）
+        if water && !wet_volume(&mut m.terrain, shared, [x, y, z], if cave_water { 8 } else { 14 }) {
+            continue;
+        }
+        // 群れは上限の残りまで（12/23 BDS 1.26.70.3: コウモリの群れは表では 8 だが、上限 2 のとおり 2 体ずつ）
+        let pop = pop_of(pick.def);
+        if !nether_spawn::under_cap(cap_of(pop) - count_of(pop, !is_surface), cap_of(pop), rng) {
+            m.spawn_why[4] += 1;
+            continue;
+        }
+        let herd = pick.n.min(cap_of(pop) - count_of(pop, !is_surface)).max(1);
+        let pi = {
+            pops.iter().position(|&x| x == pop).unwrap_or_else(|| {
+                pops.push(pop);
+                pops.len() - 1
+            })
+        };
+        // 群れは全員が同じ場所に出る（12/23 BDS 1.26.70.3: ゾンビ・スケルトンの 2〜4 体が同じ座標。nether_spawn.rs の herd_spawn と同じ）
+        let at = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
+        for i in 0..herd {
+            if crate::script::kevents_dmg::spawn_before(pick.def, at, crate::game::dim::current(), "Natural") {
                 continue;
             }
             let kind = pick.def_at(t, rng);
-            let at = [hx as f32 + 0.5, hy as f32, hz as f32 + 0.5];
             let rid = if pick.born_after.is_some_and(|k| i >= k) { m.spawn_ex(shared, kind, at, rng.f32() * 360.0, false, Some("minecraft:entity_born")) } else { m.spawn(shared, kind, at, rng.f32() * 360.0, false) };
             if let Some(mb) = m.list.get_mut(&rid) {
                 if matches!(mb.def().id.as_str(), "minecraft:horse" | "minecraft:tropicalfish") {
@@ -5678,6 +5676,7 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
                 mb.cave = !is_surface;
                 mb.on_ground = !water;
             }
+            per_chunk.entry((x >> 4, z >> 4)).or_default().push((pick.def, !is_surface, pi));
             n += 1;
         }
         if dbg() && n > 0 {
@@ -5910,4 +5909,29 @@ mod entvis_tests {
         assert!(ents.proj_remove(&sessions, &mut out, c, false) && ents.mobs.clouds.is_empty());
         assert_eq!(gone(), [c]);
     }
+}
+
+/// 置くブロックの当たり箱が、モブ・防具立て・乗り物・火のついた TNT の体に重なるか（重なれば置けない。人は players::player_inside_at）。
+/// BDS 1.26.70.3 で 30 種を測った（12/23 par KaroOpMb）: 上の物はどれも止め、矢・雪玉・落ちている物・オーブ・雷は止めない。
+/// 当たり箱の無いブロック（たいまつ・レール・感圧板など）と、足場・ベッドは重なっても置ける。薄いカーペット・下付きハーフは置けない。
+/// 触れているだけは重ならない（BDS は 0.02 で置けない・0 で置ける。間は測っていない）。minecraft.wiki/w/Entity にも同じ一般則がある
+pub fn blocks_placing(mobs: &Mobs, p: [i32; 3], rid: u32, shared: &Shared) -> bool {
+    // 0.015: アドオンの設備の核（mc:industrial_*_core）は 1.02 角で、隣のマスへ 0.01 はみ出す。隣に置けなくしない
+    const E: f32 = 0.015;
+    let boxes = shared.tables.boxes(rid, shared.air);
+    if boxes.is_empty() || matches!(crate::game::blocks::state::name(&shared.blocks, rid).trim_start_matches("minecraft:"), "scaffolding" | "bed" | "straw_bed") {
+        return false;
+    }
+    let d = crate::game::dim::current();
+    let hit = |a: [f32; 6]| boxes.iter().any(|b| (0..3).all(|i| a[i + 3] - E > p[i] as f32 + b[i] && a[i] + E < p[i] as f32 + b[i + 3]));
+    // 体の大きいモブ（ガスト・ドラゴン）でも届く荒い絞り込み
+    let near = |q: [f32; 3]| (q[0] - p[0] as f32).abs() < 12.0 && (q[2] - p[2] as f32).abs() < 12.0;
+    mobs.list.values().any(|m| {
+        if m.dim != d || m.dead.is_some() || m.hang.is_some() || !near(m.pos) {
+            return false;
+        }
+        let (w, h) = m.size();
+        // アドオンのペット・球（0.01 角）と文字（0.001 角）は数えない: 持ち主について回り、足元に置けなくなる
+        w > 0.05 && h > 0.05 && hit(physics::aabb([m.pos[0], m.pos[1] - m.base_off(), m.pos[2]], w, h))
+    }) || mobs.tnt.values().any(|t| t.dim == d && near(t.pos) && hit(physics::aabb(t.pos, 0.98, 0.98)))
 }

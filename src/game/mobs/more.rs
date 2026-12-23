@@ -194,6 +194,11 @@ pub fn zombie_family(id: &str) -> bool {
 /// 子供の 15% はジョッキーで、近くのモブへ乗りに行く: jockey.rs）。子供のままで育たない（ageable ではなく is_baby の component group）
 pub fn zombie_baby_on_spawn(id: &str, event: &str, rng: &mut Rng) -> bool {
     let ev = event.trim_start_matches("minecraft:");
+    // ゾンビピグリンだけは、呼ばれる側の spawn_baby_jockey がバニラの定義に無い（zombie_pigman.json の events にあるのは spawn_adult・spawn_baby・
+    // as_baby だけ）。だから 0.75% は何も起きず大人の姿のまま・子供は 4.25%・大人に乗る子供はいない（jockey.rs の on_spawn も）
+    if id == "minecraft:zombie_pigman" {
+        return matches!(ev, "as_baby" | "entity_born" | "spawn_baby") || (ev == "entity_spawned" && rng.f32() < 0.0425);
+    }
     zombie_family(id) && (matches!(ev, "as_baby" | "as_baby_jockey" | "as_ranged_baby" | "as_ranged_baby_jockey" | "spawn_baby" | "spawn_baby_jockey") || (ev == "entity_spawned" && rng.f32() < 0.05))
 }
 
@@ -511,6 +516,13 @@ fn trader_tick(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashMap<C
                 l.ai.x.tether = rid;
                 set_flag(l, F_LEASHED, true);
             }
+        }
+        // ラマを出したときの音（spawn_entity の spawn_sound の既定。2 頭で 1 回。BDS 1.26.70.3 12/23・par/OpVa）
+        if let Some(x) = m.list.get_mut(&rid) {
+            let at = x.center();
+            x.first_sounds.push(("plop", at));
+            let v = x.viewers.clone();
+            super::send_to(out, &v, &super::mob_sound("plop", at, "minecraft:wandering_trader"));
         }
         if dbg() {
             eprintln!("残りのモブ: 行商人 {rid} がラマを 2 頭連れた");
