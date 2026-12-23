@@ -1275,6 +1275,10 @@ fn open_anim(c: &Ctx, sessions: &HashMap<ConnId, Session>, parts: &[[i32; 3]], b
 /// 閉じる。server_side なら閉じる合図もこちらから送る。
 fn close_container(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Session>, id: ConnId, out: &mut Outbox, server_side: bool) {
     let Some(me) = sessions.get_mut(&id) else { return };
+    // これから別の画面を開く: モブ・乗り物の持ち物を開いた扱いが残っていれば、先に終わらせる
+    if server_side {
+        crate::game::mobs::ride::end_entity_screen(me, id, out);
+    }
     let Some(r) = me.container.take() else { return };
     if me.inv.ender_open {
         if server_side {

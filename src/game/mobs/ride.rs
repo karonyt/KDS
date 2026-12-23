@@ -1056,7 +1056,7 @@ fn shown(m: &Mob, shared: &Shared, n: usize) -> Vec<Option<Stack>> {
 /// モブの持ち物を、開いている人の画面へ合わせる（ホッパーが出し入れした・スクリプトが変えた・ほかの人が動かした）。except の人には
 /// 送らない（その人が動かした本人）。前に合わせたとき（entity_seen）から変わった枠だけ写す
 pub fn sync_viewers(m: &Mob, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, except: Option<ConnId>, out: &mut Outbox) {
-    for (&id, s) in sessions.iter_mut() {
+    for (&id, s) in sessions.iter_mut().filter(|(_, s)| s.container.is_none()) {
         let Some((_, w)) = s.entity_inv.filter(|e| e.0 == m.rid) else { continue };
         let Some(n) = s.inv.opened.as_ref().map(|o| o.len()) else { continue };
         let want = shown(m, shared, n);
@@ -1089,13 +1089,13 @@ pub fn sync_viewers(m: &Mob, sessions: &mut HashMap<ConnId, Session>, shared: &S
 /// 閉じるまで出し入れを断る（opened を None にする。窓は閉じない。BDS 1.26.70.3 も窓は閉じず、中身だけ空にして要求を断る。12/23）。
 /// main.rs が 1 周の終わりに毎回呼ぶ
 pub fn sync_open(m: &super::Mobs, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox) {
-    let open: std::collections::BTreeSet<u64> = sessions.values().filter(|s| s.inv.opened.is_some()).filter_map(|s| s.entity_inv.map(|e| e.0)).collect();
+    let open: std::collections::BTreeSet<u64> = sessions.values().filter(|s| s.inv.opened.is_some() && s.container.is_none()).filter_map(|s| s.entity_inv.map(|e| e.0)).collect();
     for rid in open {
         if let Some(x) = m.list.get(&rid).filter(|x| x.dead.is_none()) {
             sync_viewers(x, sessions, shared, None, out);
             continue;
         }
-        for (&id, s) in sessions.iter_mut() {
+        for (&id, s) in sessions.iter_mut().filter(|(_, s)| s.container.is_none()) {
             let Some((_, w)) = s.entity_inv.filter(|e| e.0 == rid) else { continue };
             for (i, x) in s.inv.opened.take().unwrap_or_default().iter().enumerate() {
                 if x.is_some() {
@@ -1105,6 +1105,19 @@ pub fn sync_open(m: &super::Mobs, sessions: &mut HashMap<ConnId, Session>, share
             s.entity_seen.clear();
         }
     }
+}
+
+/// モブ・乗り物の持ち物を開いた扱いを終わらせる（中身は動かすたびにモブへ戻してあるので、ここでは書かない）。
+/// 閉じた知らせが届かないまま別の画面を開くとき、2 つの画面が同じ中身（inv.opened）を指さないようにする
+pub fn end_entity_screen(s: &mut Session, id: ConnId, out: &mut Outbox) {
+    let Some((_, w)) = s.entity_inv.take() else { return };
+    s.entity_seen.clear();
+    s.inv.horse = false;
+    if s.container.is_none() {
+        s.inv.opened = None;
+        s.inv.opened_id.clear();
+    }
+    out.push(id, pk::container_close(w, 0, true));
 }
 
 /// 1 人のパケットを処理したすぐあと: 動かした中身をモブへ戻し、ほかに開いている人の画面へ写す
@@ -1122,6 +1135,12 @@ pub fn commit_open(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>,
 pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, closed: bool, out: &mut Outbox) {
     let Some(s) = sessions.get_mut(&id) else { return };
     let Some((rid, _)) = s.entity_inv else { return };
+    // ブロックの入れ物を開いている: inv.opened はそちらの中身なので、モブへ書かない
+    if s.container.is_some() {
+        s.entity_inv = None;
+        s.entity_seen.clear();
+        return;
+    }
     let items = s.inv.opened.clone();
     if closed {
         s.entity_inv = None;
@@ -1379,6 +1398,43 @@ mod tests {
                 }
                 assert_eq!(ss[&p].inv.get(Inv::Ui, 0).map(|x| x.count), Some(1), "カーソルの品");
             }
+        }
+    }
+
+    /// 持ち物を開いた扱いのまま別の画面を開いても、2 つの中身は混ざらない
+    #[test]
+    fn stale_entity_screen_does_not_mix() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        for ended in [true, false] {
+            let (mut ents, mut out) = (Entities::default(), Outbox::new());
+            let mut ss: HashMap<ConnId, Session> = HashMap::new();
+            let id: ConnId = 1;
+            let mut s = Session::new(101, [0.0; 3]);
+            s.state = crate::game::session::State::InGame;
+            ss.insert(id, s);
+            let rid = ents.mobs.spawn(&sh, super::super::tables().find("minecraft:chest_minecart").unwrap(), [0.5, 64.0, 0.5], 0.0, true);
+            let mut st = one(&sh, "minecraft:stone").unwrap();
+            st.count = 7;
+            ents.mobs.list.get_mut(&rid).unwrap().inv = Some(vec![None, Some(st.clone())]);
+            assert!(open_inventory(&mut ents, &mut ss, &sh, id, rid, &mut out));
+            // 閉じた知らせが無いまま、ブロックの入れ物（中身 3 個）の画面になる
+            let s = ss.get_mut(&id).unwrap();
+            if ended {
+                end_entity_screen(s, id, &mut out);
+                assert!(s.entity_inv.is_none() && s.inv.opened.is_none() && s.inv.opened_id.is_empty());
+            }
+            s.container = Some(crate::game::blocks::OpenRef { pos: [1, 64, 1], window: 9, ty: 0 });
+            st.count = 3;
+            s.inv.opened = Some(vec![Some(st), None]);
+            let block = s.inv.opened.clone();
+            for closed in [false, true] {
+                sync_open(&ents.mobs, &mut ss, &sh, &mut out);
+                inventory_changed(&mut ents, &mut ss, &sh, id, closed, &mut out);
+            }
+            assert_eq!(in_mob(&ents, rid), 7, "モブの中身は変わらない");
+            assert!(ss[&id].inv.opened == block, "ブロックの中身も変わらない");
+            assert!(ss[&id].entity_inv.is_none());
         }
     }
 

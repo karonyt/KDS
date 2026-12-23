@@ -3244,6 +3244,7 @@ fn open_trade(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shar
         let _ = old;
         s.return_trade_inputs(shared);
     }
+    ride::end_entity_screen(s, id, out);
     let window = shared.bw().lock().unwrap().window();
     // 値段はその人ごと（村の英雄の効果）
     let hero = s.body.effects.level(crate::game::effects::VILLAGE_HERO);
