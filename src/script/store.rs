@@ -340,7 +340,10 @@ impl Store {
         let ms = t.elapsed();
         let path = self.path.clone();
         let written = self.written.clone();
+        *WRITING.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        let done = Wrote;
         let h = std::thread::spawn(move || {
+            let _done = done;
             // 前の保存は終わっている（上で見た）ので待たない
             let mut w = written.lock().unwrap_or_else(|e| e.into_inner());
             apply(&mut w, changes);
@@ -364,6 +367,27 @@ impl Store {
         } else {
             self.saving = Some(h);
         }
+    }
+}
+
+/// 書いている途中の保存の数。/save hold の写しは、これが 0 になるのを待ってから「写してよい」にする
+static WRITING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static WROTE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// 書き終えたら（失敗・panic でも）数を戻す
+struct Wrote;
+impl Drop for Wrote {
+    fn drop(&mut self) {
+        *WRITING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        WROTE.notify_all();
+    }
+}
+
+/// 書いている途中の保存が終わるまで待つ（保存のスレッドから。本体のスレッドでは呼ばない）
+pub fn wait_written() {
+    let mut n = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    while *n > 0 {
+        n = WROTE.wait(n).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -523,6 +547,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn wait_written_waits_for_the_file() {
+        let dir = std::env::temp_dir().join(format!("karo-store-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Store::load(&dir);
+        for i in 0..2000 {
+            s.set("p", "", &format!("k{i}"), Some(Dv::S("x".repeat(500))));
+        }
+        s.save_if_dirty(false);
+        wait_written();
+        assert_eq!(Store::load(&dir).keys("p", "").len(), 2000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn roundtrip() {
         let dir = std::env::temp_dir().join(format!("karo-store-{}", std::process::id()));

@@ -505,6 +505,8 @@ pub struct Session {
     pub shoved: Option<(usize, f32, f32, u64)>,
     /// 押した先への直しを最後に送った tick
     pub shove_fix: u64,
+    /// ピストンの通知と直しに載せる、横の位置の見積もり
+    pub push_line: super::anticheat::pushline::PushLine,
     /// ping を測っている（送った値・時刻・知らせる人）と、最後に測った ms
     pub ping_wait: Vec<(i64, std::time::Instant, crate::nethernet::server::ConnId)>,
     pub ping_ms: Option<f32>,
@@ -516,8 +518,14 @@ pub struct Session {
     pub(crate) closing: u64,
     /// こちらから閉じて、まだ「閉じた」が来ていない画面の番号（本体が入れ替わるときは次の本体へ引き継ぐ）
     pub closed: Vec<u8>,
-    /// 本体が入れ替わる直前: 「閉じた」だけを読み、ほかは読まない
+    /// 本体が入れ替わる直前: 「閉じた」だけを読み、ほかは読まない（次の本体が扱う）
     pub leaving: bool,
+    /// 次のまとめは、本体が入れ替わっている間に届いたもの（true = 中の「閉じた」には前の本体がもう返事をした）
+    pub next_gap: Option<bool>,
+    /// いま読んでいるまとめは、入れ替わっている間に届いたものか
+    gap: bool,
+    /// 前の本体が届けておいたチャンク（中心・半径）
+    had: Option<((i32, i32), i32)>,
     /// 同じ人の新しい接続へデータを渡し終えた（保存はもう新しい接続がする）
     pub handed_over: bool,
     /// 引き継いだ直後に、ContainerClose についてクライアントが警告してきた数
@@ -684,6 +692,7 @@ impl Session {
             client_tick: 0,
             shoved: None,
             shove_fix: 0,
+            push_line: Default::default(),
             ping_wait: vec![],
             ping_ms: None,
             container: None,
@@ -696,6 +705,9 @@ impl Session {
             closing: 0,
             closed: vec![],
             leaving: false,
+            next_gap: None,
+            gap: false,
+            had: None,
             handed_over: false,
             close_warns: 0,
             extra: Default::default(),
@@ -780,6 +792,9 @@ impl Session {
     /// 受け取ったまとめを処理する。送るべきまとめ（順番どおり）を返す。
     pub fn handle_batch(&mut self, shared: &Shared, data: &[u8]) -> Vec<Vec<u8>> {
         let mut sends = vec![];
+        let gap = self.next_gap.take();
+        let skip_close = gap == Some(true);
+        self.gap = gap.is_some();
         // 閉じたあとに届いたものは読まない（切るまでの 0.5 秒に送り続ける相手でログ・CPU を使わない）
         if self.state == State::Closed {
             return sends;
@@ -822,7 +837,7 @@ impl Session {
         for p in packets {
             let mut r = Reader::new(&p);
             let Ok(pid) = batch::read_header(&mut r) else { continue };
-            if self.leaving && pid != pk::id5::CONTAINER_CLOSE {
+            if self.leaving && pid != pk::id5::CONTAINER_CLOSE || skip_close && pid == pk::id5::CONTAINER_CLOSE {
                 continue;
             }
             if self.state == State::InGame && !super::anticheat::packets::allow(self, pid) {
@@ -1097,8 +1112,9 @@ impl Session {
                 // ピストンに押されたのに、クライアントがまだ押される前の位置から来る: 押した先にいるものとして扱い、BDS と同じ間合いで
                 // CorrectPlayerMovePrediction を送る（movement::shove_step）。前はクライアントの位置を受け入れて、押されないことがあった（12/14）
                 let mut h = h;
+                super::anticheat::movement::line_input(self, shared, client_sent, h.yaw, h.move_vec, flags0);
                 if let Some((ax, sg, tgt, t0)) = self.shoved {
-                    use super::anticheat::movement::{shove_eye, shove_step, supported, ShoveStep};
+                    use super::anticheat::movement::{send_fix, shove_step, supported, ShoveStep};
                     let mut fixed = h.position;
                     fixed[ax] = tgt;
                     let lost = self.dead || self.body.riding.is_some() || self.dim_changing.is_some()
@@ -1106,8 +1122,7 @@ impl Session {
                         || ax == 1 && sg > 0.0 && self.tick >= t0 + 4 && !supported(shared, self.dim, fixed);
                     let step = if lost { ShoveStep::Done } else { shove_step((h.position[ax] - tgt) * sg, self.tick, t0, self.shove_fix) };
                     if matches!(step, ShoveStep::Fix | ShoveStep::FixOnce) {
-                        self.queue(crate::proto::packets_cmd::correct_player_move(shove_eye(fixed), [0.0, -0.0784, 0.0], self.pitch, self.yaw, true, ctick0));
-                        self.shove_fix = self.tick;
+                        send_fix(self, shared, fixed, ax, ctick0);
                     }
                     if step != ShoveStep::Done {
                         self.position = fixed;
@@ -1296,7 +1311,8 @@ impl Session {
                             }
                         }
                         if (a.action == 0 || a.action == 27) && matches!(self.game_mode, 0 | 2) {
-                            super::anticheat::blocks::start(self, a.pos);
+                            super::anticheat::blocks::start(self, a.pos, a.action == 0);
+                            super::anticheat::live::dig_start(self, shared, a.pos);
                         }
                         // 火を叩いて消す: クライアントは火の下（横）のブロックを面つきで叩き始めたと送る。面の先が火なら消す
                         // （12/12 資源4: 画面では消えたのにサーバーに火が残り、燃え広がっていた）
@@ -1318,6 +1334,7 @@ impl Session {
                                 let t = super::anticheat::blocks::need_ticks(self, shared, b); // 水中・空中の ×5 込み（12/12 資源4）
                                 // 壊れないブロック（硬さ −1 で t が無限）は数えない
                                 self.body.breaking = (b != shared.air && t > 0.0 && t.is_finite()).then_some((a.pos, self.tick, t.ceil() as u64));
+                                self.ac.bk.base = t;
                                 self.events.push(Event::Crack(a.pos, true));
                             }
                         }
@@ -1365,13 +1382,19 @@ impl Session {
                             }
                         }
                     }
-                    // 時間が来たらサーバーが壊す（2 tick の遅れは許す）
+                    // 時間が来たらサーバーが壊す（BDS と同じ入力で。早く壊すと、続けて掘る速さが急に上がる。anticheat::blocks::early）
                     if let Some((p, start, need)) = self.body.breaking {
                         let ac = super::anticheat::cfg();
                         // 入力の数えの進みが足りなくても、叩き始めて必要な時間がたてば壊す。速く掘ると入力の数えが頭打ちになり、
                         // いつまでも壊れず（壊している最中なので送り直しもされず）クライアントだけ消えて見えるゴーストブロックになっていた（12/16 運営）
-                        let due = self.tick + 2 >= start + need
-                            || (ac.block.on() && ac.break_time && self.ac.bk.pos == Some(p) && super::anticheat::blocks::server_done(self, shared));
+                        let early = super::anticheat::blocks::early(self.ac.bk.pos != Some(p) || self.ac.bk.fresh);
+                        let mine = self.ac.bk.pos == Some(p);
+                        let due = super::anticheat::blocks::due(
+                            mine && self.ac.bk.changed,
+                            super::anticheat::blocks::time_up(self.tick, start, need, early),
+                            mine && super::anticheat::blocks::server_done(self, shared, early as f32),
+                            ac.block.on() && ac.break_time,
+                        );
                         if due {
                             // サーバーが壊すときも届く距離などを確かめる（叩き始めて待つだけで遠くを壊させない）
                             if !self.creative_weapon(shared) && super::anticheat::blocks::may_break(self, shared, p, 26) {
@@ -1995,8 +2018,12 @@ impl Session {
     }
 
     /// そのチャンクをまだクライアントへ届けていない（送る範囲に入ったが、読み出し・地形生成の待ち）。
-    /// クライアントは自分のいるチャンクが届くまで動けない（宙で止まる）ので、動きの検査はその間見ない
+    /// クライアントは自分のいるチャンクが届くまで動けない（宙で止まる）ので、動きの検査はその間見ない。
+    /// 本体が入れ替わっている間の動きは、前の本体が届けておいたチャンクの上なので、この本体が送り直す前でも見る
     pub fn chunk_waiting(&self, x: i32, z: i32) -> bool {
+        if self.gap && self.had.is_some_and(|((cx, cz), r)| (x - cx).pow(2) + (z - cz).pow(2) <= r * r) {
+            return false;
+        }
         self.chunk_pending.contains_key(&(x, z)) || !self.sent_chunks.contains(&(x, z))
     }
 
@@ -2439,6 +2466,24 @@ impl Session {
             dim: self.dim,
             blob_cache: self.blob_cache,
             closed: Some(self.closed.clone()),
+            going: self.going(),
+        })
+    }
+
+    /// 本体が入れ替わる間も自分で動き続けている人（Stash::going）
+    fn going(&self) -> Option<crate::gate::Going> {
+        if self.dead || self.body.riding.is_some() || self.body.sleeping.is_some() || self.block_seat.is_some() || self.dim_changing.is_some() {
+            return None;
+        }
+        let step = super::anticheat::movement::going(self)?;
+        let (cx, cz) = ((self.position[0].floor() as i32) >> 4, (self.position[2].floor() as i32) >> 4);
+        let r = self.chunk_radius.clamp(0, 255);
+        // いちばん近い、まだ届けていないチャンクの手前まで（足もとも届いていなければ None）
+        let lack = (-r..=r).flat_map(|x| (-r..=r).map(move |z| (x, z))).filter(|&(x, z)| self.chunk_waiting(cx + x, cz + z)).map(|(x, z)| x * x + z * z).min().unwrap_or(i32::MAX);
+        (0..=r).rev().find(|n| n * n < lack).map(|n| crate::gate::Going {
+            step,
+            had: n as u8,
+            pose: self.body.gliding as u8 | (self.body.swimming as u8) << 1 | (self.body.crawling as u8) << 2 | (self.body.sprinting as u8) << 3,
         })
     }
 
@@ -2526,6 +2571,7 @@ impl Session {
             // 暗転をのばす: 元の本体が暗くしてある。ここからチャンクが届くまで（1 tick 24 個で 1 秒ほど）暗いままにして、戻す
             s.queue(super::cmd_more::camera_fade_pk([0.0, 0.9, 0.6]));
         }
+        let going = st.going.filter(|_| !st.moved);
         if st.moved && st.dim != s.dim {
             // 出る先の次元が違う: クライアントは前の次元にいるつもりなので ChangeDimension で変える（ここだけ読み込み画面が出る）
             let to = s.dim;
@@ -2533,12 +2579,21 @@ impl Session {
             s.change_dimension(shared, to, pos, false);
             s.events.clear();
         } else {
-            s.teleport(pos);
+            // 入れ替えの間もクライアントは動き続けていて、その動きは順に届く（gate::Left と入口の取り置き）ので、位置は送らない。
+            // 前は送っていて、歩いている人は入れ替えのたびに保存した所まで戻された
+            if let Some(g) = going {
+                s.place_quiet(pos);
+                s.had = Some((((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4), g.had as i32));
+                let on = |bit: u8| g.pose & bit != 0;
+                (s.body.gliding, s.body.swimming, s.body.crawling, s.body.sprinting) = (on(1), on(2), on(4), on(8));
+            } else {
+                s.teleport(pos);
+            }
             s.events.clear();
             s.send_chunks(shared);
         }
         // クライアントがこの位置へ来たと分かるまで、送られてくる位置（前の本体・前のワールドの位置のことがある）を受け入れない（12/19 #1601）
-        super::anticheat::movement::await_resume(&mut s);
+        super::anticheat::movement::await_resume(&mut s, going.map(|g| g.step));
         s.events.push(Event::Joined);
         // 別のサーバーから移ってきた・入れ替えで続きから: 入った人と同じく JOIN_GUARD_SECS 秒は傷を受けない（12/19 #1587）
         s.join_guard_until = Some(std::time::Instant::now() + std::time::Duration::from_secs_f32(super::players::JOIN_GUARD_SECS));
@@ -3170,6 +3225,7 @@ impl Session {
         }
         self.seat_sneak_until = 0;
         self.shoved = None;
+        self.push_line.clear();
     }
 
     pub fn set_game_mode(&mut self, mode: i32) {
@@ -3193,6 +3249,7 @@ impl Session {
             return;
         }
         self.position = pos;
+        self.push_line.clear();
         self.ac.mv.tp_sent = true;
         self.fall_distance = 0.0;
         self.last_y = pos[1];

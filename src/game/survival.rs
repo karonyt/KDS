@@ -2395,9 +2395,9 @@ fn tick_one(s: &mut Session, shared: &Shared) {
         s.body.env_age = age;
     }
     let env = s.body.env;
-    // 奈落: 世界の下限より下（地上なら -65 から）でダメージ（12/13 運営の指定。バニラは -104 だが、クライアントは -104 で
-    // 落ちるのが止まり、前の -128 では死ななかった）
-    if s.position[1] - 1.62 < crate::world::terrain_gen::y_cur().0 as f32 {
+    // 奈落: 下限の 16 マス下より下で 4（間隔は無敵時間の 10 tick。防具・耐性・トーテムは効かない）。統合版に合わせる（12/23 運営の指定）。
+    // 落ちるのは下限の 40 マス下の床で止まるが、そこも傷の範囲なので必ず死ぬ（12/13 までは床より下の −128 からで、死ななかった）
+    if crate::world::terrain_gen::in_void(s.position[1]) {
         hurt(s, shared, 4.0, Source::void());
     }
     if env.lava {
@@ -3359,5 +3359,49 @@ mod sound_tests {
         // 見物の人は鳴らない
         s.game_mode = 6;
         assert!(wear(&mut s, 1, Some(a)).is_empty());
+    }
+}
+
+/// 奈落（傷の高さは terrain_gen::in_void。BDS 1.26.70.3 で測った）
+#[cfg(test)]
+mod void_tests {
+    use super::*;
+    use crate::game::items::Stack;
+    use crate::world::terrain_gen::{void_floor, y_range};
+
+    /// 床（下限の 40 マス下）に止まったままでも必ず死ぬ。耐性 V と両手のトーテムでは助からず、トーテムも減らない。境目のすぐ上では傷を受けない
+    #[test]
+    fn 奈落の床に止まっても必ず死ぬ() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let totem = sh.tables.by_name("minecraft:totem_of_undying").unwrap().id;
+        let at = |d: i32, feet: f32| {
+            let mut s = Session::new(7, [0.5, feet + 1.62, 0.5]);
+            s.dim = d;
+            s.game_mode = 0;
+            for v in [&mut s.inv.main[0], &mut s.inv.offhand[0]] {
+                *v = Some(Stack { id: totem, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 });
+            }
+            s.add_effect(effects::RESISTANCE, 4, 4000, false);
+            s
+        };
+        for d in [0, 1, 2] {
+            let _dim = crate::game::dim::enter(d);
+            let mut s = at(d, y_range(d).0 as f32 - 17.6);
+            for _ in 0..100 {
+                tick_one(&mut s, &sh);
+            }
+            assert!(!s.dead && s.health == 20.0, "次元 {d}: 境目の上で傷を受けた（体力 {}）", s.health);
+            let mut s = at(d, void_floor(d));
+            let mut n = 0;
+            while !s.dead {
+                tick_one(&mut s, &sh);
+                n += 1;
+                assert!(n <= 50, "次元 {d}: 床で死なない（体力 {}）", s.health);
+            }
+            let died = s.events.iter().find_map(|e| if let Event::Died(x) = e { Some(x) } else { None }).unwrap();
+            assert_eq!(died.key, "death.attack.outOfWorld");
+            assert_eq!(died.drops.iter().filter(|x| x.id == totem).count(), 2, "次元 {d}: トーテムが減った");
+        }
     }
 }

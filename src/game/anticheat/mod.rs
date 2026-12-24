@@ -14,7 +14,7 @@
 //! - karo-anticheat-killaura（点数制。既定 observe）
 //! - karo-anticheat-inventory（持っていない物・クリエイティブの物・不正な数・エンチャントの上限・クラフトの材料）
 //! - karo-anticheat-packets（パケットの数と大きさ。packetlimitconfig.json も読む）
-//! - karo-anti-xray（true/false。既定 true）・karo-anti-xray-blocks（足す鉱石。`mc:*_ore` のように * を使える）
+//! - karo-anti-xray（true/false。既定 true）・karo-anti-xray-blocks（足す鉱石。`mc:*_ore` のように * を使える。行動パックの生成ルールが置く鉱石は書かなくても隠す）
 //! - BDS と同じ名前: player-movement-score-threshold（20）・player-movement-distance-threshold（0.3）・
 //!   player-movement-duration-threshold-in-ms（500）・player-position-acceptance-threshold（0.5）・
 //!   server-authoritative-movement-strict・server-authoritative-block-breaking（true）・
@@ -29,6 +29,7 @@ pub mod combat;
 pub mod items;
 pub mod movement;
 pub mod packets;
+pub mod pushline;
 pub mod live;
 
 use super::session::{Session, Shared};
@@ -152,7 +153,8 @@ pub fn init(shared: &Shared) {
         c.movement, c.flight, c.phase, c.block, c.break_time, c.attack, c.killaura, c.inventory, c.packets, c.xray
     );
     blockcls::init(&shared.blocks, shared);
-    crate::world::xray::init(&shared.blocks, shared.air, c.xray, &c.xray_extra);
+    let placed = crate::world::xray::placed_ores(crate::game::bp::feature::all());
+    crate::world::xray::init(&shared.blocks, shared.air, c.xray, &placed, &c.xray_extra, &|h| blockcls::get(h) & blockcls::OPAQUE_FULL != 0);
     packets::init(&shared.config.root, &shared.config.props);
     let _ = CFG.set(c);
 }
@@ -174,6 +176,8 @@ pub struct AcState {
     lines: (u64, u32),
     /// 持ち物を最後に確かめた tick
     pub inv_checked: u64,
+    /// 掘り始めたときに先に知らせた、奥の鉱石と、その tick（live::dig_start）
+    pub shown: Vec<([i32; 3], u64)>,
 }
 
 /// 運営へ知らせる控え（今はログに出すだけ。take_reports で取り出せる）

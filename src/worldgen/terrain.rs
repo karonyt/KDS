@@ -220,6 +220,27 @@ impl Proto {
     }
 }
 
+/// ネザーの底の締まり方を統合版に合わせる。
+///
+/// Java 版（26.x）は y 24 から下だけを固くするので、溶岩の海が y 24 までまっすぐ深い。統合版（BDS 1.26.70.3）は海の底が y 31 から
+/// ゆるく上がる: 岩でないマスの割合は y 31・28・24・22・20 で 46・38・27・12・4%（種 12345、281 チャンク）、Java の式だと
+/// 50・49・46・16・9%（洞窟込み）。8 段ごとの節に 10・80・270・640（÷128）を足す形（y 24・16・8・0）にすると、BDS と同じ傾きになる。
+/// 上の締まり方（天井）は変えていない。
+fn bedrock_nether_bottom(fd: &mut Value) {
+    // squeeze(0.64 × interpolated(blend_density(2.5 + 傾き(-8..24) × (-2.5 + 中身)))) の「中身」を取り出して、足す形に組み直す
+    let Some(slide) = fd.pointer_mut("/argument/argument2/argument/argument") else { return };
+    let Some(mut body) = slide.pointer("/argument2/argument2/argument2").cloned() else { return };
+    // 節（y 24・16・8・0）の値 10・80・270・640 の、上の節との差
+    for (y, add) in [(24, 10.0), (16, 70.0), (8, 190.0), (0, 370.0)] {
+        body = serde_json::json!({
+            "type": "minecraft:add",
+            "argument1": { "type": "minecraft:y_clamped_gradient", "from_y": y, "from_value": add / 128.0, "to_y": y + 8, "to_value": 0.0 },
+            "argument2": body
+        });
+    }
+    *slide = body;
+}
+
 impl Dimension {
     /// noise_settings（overworld / nether）とバイオームの範囲から作る。
     pub fn new(data: &Value, settings_key: &str, params_key: &str, seed: i64, reg: &mut BlockReg) -> Self {
@@ -230,7 +251,11 @@ impl Dimension {
         let mut graph = Graph::new();
         graph.cell_w = settings["noise"]["size_horizontal"].as_i64().unwrap_or(1) as i32 * 4;
         graph.cell_h = settings["noise"]["size_vertical"].as_i64().unwrap_or(2) as i32 * 4;
-        let r = &settings["noise_router"];
+        let mut router = settings["noise_router"].clone();
+        if settings_key == "minecraft:nether" {
+            bedrock_nether_bottom(&mut router["final_density"]);
+        }
+        let r = &router;
         let mut p = |k: &str| graph.parse(&src, &r[k]);
         let roots = Roots {
             final_density: p("final_density"),

@@ -126,6 +126,7 @@ impl Packs {
         let url = std::env::var("KARO_PACK_URL").ok();
         let t = std::time::Instant::now();
         let mut total = 0u64;
+        let mut files = vec![];
         for w in want.as_array().into_iter().flatten() {
             let Some(id) = w["pack_id"].as_str().map(|s| s.to_ascii_lowercase()) else { continue };
             let Some((ver, src)) = found.get(&id) else {
@@ -145,7 +146,15 @@ impl Packs {
             };
             let Ok(file) = std::fs::File::open(&zip_path) else { continue };
             let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-            let sha256 = sha_of_file(&zip_path).unwrap_or([0; 32]);
+            files.push((uuid, id, ver, zip_path, file, size));
+        }
+        // CDN にあるかの問い合わせ（1 個 0.15 秒ほど）を 1 つずつ待っていて、Earth の 14 個で 2.3 秒かかっていた（12/24）。いっぺんに聞く
+        let looked: Vec<([u8; 32], String)> = std::thread::scope(|s| {
+            let look = |(_, _, _, zip, _, size): &(_, _, _, PathBuf, _, u64)| (sha_of_file(zip).unwrap_or([0; 32]), url.as_deref().map(|u| cdn_url(u, zip, *size)).unwrap_or_default());
+            let hs: Vec<_> = files.iter().map(|f| s.spawn(move || look(f))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or(([0; 32], String::new()))).collect()
+        });
+        for ((uuid, id, ver, _, file, size), (sha256, url)) in files.into_iter().zip(looked) {
             total += size;
             out.list.push(Pack {
                 uuid,
@@ -154,7 +163,7 @@ impl Packs {
                 file,
                 size,
                 sha256,
-                url: url.as_deref().map(|u| cdn_url(u, &zip_path, size)).unwrap_or_default(),
+                url,
             });
         }
         if !out.list.is_empty() {

@@ -78,7 +78,7 @@ pub fn item_nbt(e: &ItemEntity, shared: &Shared) -> crate::proto::nbt::Compound 
     c
 }
 
-fn nbt_f3(c: &crate::proto::nbt::Compound, k: &str) -> Option<[f32; 3]> {
+pub(super) fn nbt_f3(c: &crate::proto::nbt::Compound, k: &str) -> Option<[f32; 3]> {
     use crate::proto::nbt::Value;
     match c.get(k) {
         Some(Value::List(_, l)) if l.len() == 3 => {
@@ -467,7 +467,8 @@ impl Entities {
                         e.on_ground = back == 0.0;
                     }
                 }
-                if np[1] < -128.0 {
+                // 奈落（下限の 16 マス下より下）では消える
+                if crate::world::terrain_gen::in_void(np[1]) {
                     gone.push(e.rid);
                     continue;
                 }
@@ -705,13 +706,14 @@ impl Entities {
     pub fn all_ids(&self) -> Vec<u64> {
         // モブ・飛んでいる物も（入れ替えのあと次の本体は別の番号で出し直すので、消さないと前の姿が画面に残る。12/7 実機）
         let m = &self.mobs;
-        self.items.keys().chain(self.orbs.list.keys()).chain(m.list.keys()).chain(m.arrows.keys()).chain(m.thrown.keys()).chain(m.hooks.keys()).chain(m.rockets.keys()).chain(m.tnt.keys()).chain(m.clouds.keys()).copied().collect()
+        self.items.keys().chain(self.orbs.list.keys()).chain(m.list.keys()).chain(m.arrows.keys()).chain(m.thrown.keys()).chain(m.hooks.keys()).chain(m.rockets.keys()).chain(m.tnt.keys()).chain(m.clouds.keys()).chain(m.falling.keys()).copied().chain(m.eyes.iter().map(|e| e.rid)).collect()
     }
 
     /// ファイルへ書く（LittleEndian NBT。Entities: [{Kind, Pos, Motion, Item | Value, Age, UniqueID}]）。
-    /// `items`: 落とし物も書くか。ワールドのある次元の落とし物はチャンクの記録（save_all）にもあるので、止めるときは書かない
+    /// `items`: 入れ替えか（落とし物と、空中にある途中の物 mobs::in_flight も書く）。ワールドのある次元の落とし物はチャンクの記録（save_all）にもあるので、止めるときは書かない
     /// （karo-world export が記録と両方から出して二重になる）。入れ替え（exec）では書き、次の本体は同じ番号で出す（記録から読んだ同じ番号は出さない）。
-    pub fn handoff_save(&self, path: &std::path::Path, shared: &Shared, items: bool) -> std::io::Result<usize> {
+    /// `left`: 入れ替えのとき、まだ扱っていない操作（Input: [{Conn, ClosedDone, Data}]）
+    pub fn handoff_save(&self, path: &std::path::Path, shared: &Shared, items: bool, left: &[crate::gate::Left]) -> std::io::Result<usize> {
         use crate::proto::nbt::{Compound, Value};
         let f3 = |v: [f32; 3]| Value::List(5, v.iter().map(|x| Value::Float(*x)).collect());
         let mut list = vec![];
@@ -735,15 +737,21 @@ impl Entities {
             c.insert("DimensionId", Value::Int(o.dim));
             list.push(Value::Compound(c));
         }
+        if items {
+            list.extend(super::mobs::in_flight(&self.mobs).into_iter().map(Value::Compound));
+        }
         let n = list.len();
         let mut root = Compound::new();
         root.insert("Entities", Value::List(10, list));
+        if !left.is_empty() {
+            root.insert("Input", Value::List(10, left.iter().map(crate::gate::Left::to_nbt).collect()));
+        }
         crate::config::write_atomic(path, &crate::proto::nbt::to_bytes(crate::proto::nbt::Enc::LittleEndian, &root))?;
         Ok(n)
     }
 
-    /// ファイルから戻す（読んだら消す）。
-    pub fn handoff_load(&mut self, path: &std::path::Path, shared: &Shared) -> usize {
+    /// ファイルから戻す（読んだら消す）。前の本体が扱っていなかった操作は left へ。
+    pub fn handoff_load(&mut self, path: &std::path::Path, shared: &Shared, left: &mut Vec<crate::gate::Left>) -> usize {
         use crate::proto::nbt::Value;
         let Ok(b) = std::fs::read(path) else { return 0 };
         let _ = std::fs::remove_file(path);
@@ -757,6 +765,9 @@ impl Entities {
                 _ => [0.0; 3],
             }
         };
+        if let Some(Value::List(_, l)) = root.get("Input") {
+            left.extend(l.iter().filter_map(crate::gate::Left::from_nbt));
+        }
         let sessions = HashMap::new();
         let mut out = Outbox::new();
         let mut rng = super::items::Rng::new();
@@ -775,6 +786,9 @@ impl Entities {
                         if let Some(rid) = self.spawn_item_as(shared, &sessions, &mut out, st, f3(c.get("Pos")), f3(c.get("Motion")), delay, uid) {
                             if let Some(e) = self.items.get_mut(&rid) {
                                 e.age = c.int("Age").unwrap_or(0).max(0) as u32;
+                                if let Some(u) = uid.filter(|_| shared.world_in(e.dim).is_some()) {
+                                    self.mobs.hold_item(e.dim, item_chunk(e), u);
+                                }
                             }
                             n += 1;
                         }
@@ -783,7 +797,7 @@ impl Entities {
                         self.orbs.restore(shared, &sessions, &mut out, f3(c.get("Pos")), c.int("Value").unwrap_or(1) as i32, &mut rng);
                         n += 1;
                     }
-                    _ => {}
+                    _ => n += super::mobs::resume_in_flight(&mut self.mobs, shared, c) as usize,
                 }
             }
         }

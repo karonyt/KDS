@@ -25,6 +25,7 @@ pub mod kevents_drops;
 pub mod kdisplay;
 // ==== F ここまで ====
 pub mod net;
+pub(crate) mod qbc;
 pub(crate) mod share;
 pub mod dp_clean;
 pub mod store;
@@ -353,6 +354,46 @@ struct ScriptPack {
     entry: PathBuf,
 }
 
+impl ScriptPack {
+    fn entry_abs(&self) -> String {
+        let abs = if self.entry.is_absolute() { self.entry.clone() } else { std::env::current_dir().map(|d| d.join(&self.entry)).unwrap_or_else(|_| self.entry.clone()) };
+        abs.to_string_lossy().into_owned()
+    }
+}
+
+/// 準備だけの起動（main.rs の KARO_WARM）: アドオンを翻訳して script-cache に置く。何も動かさず、ワールドも開かない。
+/// 入れ替えの前に、人が遊んでいる間に済ませておくための物
+pub fn warm(root: &Path, world: Option<&Path>) {
+    let Some(world) = world else { return };
+    if std::env::var("KARO_SCRIPTS").as_deref() != Ok("1") {
+        return;
+    }
+    let packs = script_packs(root, world);
+    if packs.is_empty() {
+        return;
+    }
+    let t = Instant::now();
+    let rt = Runtime::new().expect("QuickJS");
+    rt.set_gc_threshold(usize::MAX);
+    rt.set_max_stack_size(8 << 20);
+    rt.set_loader(KaroResolver, KaroLoader { exports: module_exports() });
+    qbc::open(root);
+    let js = prelude();
+    for p in &packs {
+        share::warm_next();
+        let ctx = Context::full(&rt).expect("QuickJS の文脈");
+        ctx.with(|ctx| {
+            let r = qbc::global(&ctx, &js).and_then(|_| KaroLoader { exports: module_exports() }.load(&ctx, &p.entry_abs(), None).map(|_| ()));
+            if let Err(e) = r {
+                report_err(&ctx, &format!("準備: {} を翻訳できない", p.name), e);
+            }
+        });
+    }
+    qbc::finish();
+    let s = qbc::stat();
+    eprintln!("script: 準備 {} パック・翻訳した {} 個（{:?}）・もうあった {} 個（{:?}）", packs.len(), s.compiled, s.compile, s.cached, t.elapsed());
+}
+
 fn script_packs(root: &Path, world: &Path) -> Vec<ScriptPack> {
     let mut out = vec![];
     for p in crate::game::addon::find_packs(root, world) {
@@ -433,7 +474,7 @@ impl Loader for KaroLoader {
             }
             Err(e) => e.into_bytes(),
         };
-        Module::declare(ctx.clone(), name, src)
+        qbc::declare(ctx, name, src)
     }
 }
 
@@ -567,6 +608,9 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
     let t = Instant::now();
     SHARED.with(|s| s.set(Some(sh as *const Shared)));
     let rt = Runtime::new().expect("QuickJS");
+    // 読み込みの間は片付けない: QuickJS はメモリが 1.5 倍になるたびに全部の物をたどるので、0 から 400 MB まで育つ間に、
+    // 最後の片付け（Earth で 0.35 秒）の 3 倍ほどの時間をかける。終わりに 1 回だけ片付ける
+    rt.set_gc_threshold(usize::MAX);
     // 深い再帰に合わせて大きめ（BDS も深い）
     rt.set_max_stack_size(8 << 20);
     rt.set_interrupt_handler(Some(Box::new(|| {
@@ -593,6 +637,7 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
         UNHANDLED.with(|u| u.borrow_mut().push((key, msg)));
     })));
     rt.set_loader(KaroResolver, KaroLoader { exports: module_exports() });
+    qbc::open(root);
     let store = store::Store::load(world);
     block_dyp::rebuild(store.owners().into_iter().filter(|o| o.starts_with("block:")));
     ST.with(|s| {
@@ -627,7 +672,7 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
                 return false;
             }
             watch(Duration::from_secs(120));
-            if let Err(e) = ctx.eval::<(), _>(js.clone()) {
+            if let Err(e) = qbc::eval_global(&ctx, &js) {
                 report_err(&ctx, "js/api", e);
                 return false;
             }
@@ -635,8 +680,7 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
             let _ = ctx.globals().remove("__karo_native");
             // 相対の道（./development_behavior_packs/…）のままだと、読み込みの道の組み立てで先頭の . が落ちて
             // /development_behavior_packs/… を探して失敗する（12/7 試験サーバー）。絶対の道にしてから渡す
-            let abs = if p.entry.is_absolute() { p.entry.clone() } else { std::env::current_dir().map(|d| d.join(&p.entry)).unwrap_or_else(|_| p.entry.clone()) };
-            let entry = abs.to_string_lossy().into_owned();
+            let entry = p.entry_abs();
             let r = Module::import(&ctx, entry.clone()).and_then(|pr| {
                 drain(&ctx, &p.name);
                 match pr.result::<rquickjs::Value>() {
@@ -653,17 +697,16 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
                 }
             }
         });
-        let mem = rt.memory_usage();
         eprintln!(
-            "script: [{i}] {} ({}) {} … {}・{:?}・JS のメモリ {} MB",
+            "script: [{i}] {} ({}) {} … {}・{:?}",
             p.name,
             &p.uuid[..8.min(p.uuid.len())],
             p.entry.strip_prefix(&p.dir).unwrap_or(&p.entry).display(),
             if ok { "読んだ" } else { "失敗" },
-            t1.elapsed(),
-            mem.malloc_size / 1_000_000
+            t1.elapsed()
         );
         if std::env::var("KARO_SCRIPT_STATS").is_ok_and(|v| v == "full") {
+            let mem = rt.memory_usage();
             let mb = |v: i64| v as f64 / 1e6;
             eprintln!(
                 "script-mem: [{i}] 合計 {:.1} MB = 関数 {:.1}（うちコード {:.1}・行番号 {:.1}）・文字 {:.1}（{} 個）・atom {:.1}・オブジェクト {:.1}（{} 個）・プロパティ {:.1}・shape {:.1}・配列の中身 {}・バイナリ {:.1}",
@@ -684,8 +727,8 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
         }
         out.push(PackJs { name: p.name.clone(), ctx });
     }
-    // 読み込みで出た輪になったごみを先に片付ける
-    rt.run_gc();
+    // 読み込みで出た輪になったごみを先に片付ける（次に物を作るときに 1 回。次に片付ける大きさも、そのとき QuickJS が決める）
+    rt.set_gc_threshold(0);
     if share::count() > 0 {
         eprintln!("script: パックの間で共有したデータ {} 個（share.rs）", share::count());
     }
@@ -713,7 +756,17 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
     // 独自の次元（registerCustomDimension）の登録を締めて番号を決める（受付を開く前）
     crate::game::dim::finish_startup(Some(world));
     let n_cmd = st(|s| s.commands.len()).unwrap_or(0);
-    eprintln!("script: {} 個のパックを起こした（{:?}）・独自コマンド {n_cmd} 個", packs.len(), t.elapsed());
+    qbc::clean();
+    let q = qbc::stat();
+    eprintln!(
+        "script: {} 個のパックを起こした（{:?}。翻訳 {} 個 {:?}・翻訳ずみを読む {} 個 {:?}）・独自コマンド {n_cmd} 個",
+        packs.len(),
+        t.elapsed(),
+        q.compiled,
+        q.compile,
+        q.cached,
+        q.read
+    );
 }
 
 fn call_emit(ctx: &Ctx, pack: &str, name: &str, json: &str) -> i32 {
@@ -856,8 +909,9 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
                 });
             }
         }
-        // 保存（変わっていれば 30 秒ごと）
-        if tick % 600 == 0 {
+        // 保存（変わっていれば 30 秒ごと）。/save hold の間は書かない: 写している途中に長さが変わると、控えが作れない
+        // （12/24 まで見ていなくて、写す 10〜35 秒に重なるたびに 2 時間ごとの控えが捨てられていた）
+        if tick % 600 == 0 && !shared.ws.save_hold.load(Ordering::SeqCst) {
             st(|s| s.store.save_if_dirty(false));
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1216,6 +1270,12 @@ pub fn on_leave(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
 pub fn save_now(ents: &Entities) {
     drop_gone_at_stop(ents);
     st(|s| s.store.save_if_dirty(true));
+}
+
+/// /save hold を受けた tick で: ここまでの動的プロパティを書くスレッドへ渡す（写しに、止めた時点の中身を入れる）。
+/// 書き終わりは保存のスレッドが store::wait_written で待つ
+pub fn save_for_hold() {
+    st(|s| s.store.save_if_dirty(false));
 }
 
 /// 消えて GONE_GRACE たったエンティティの動的プロパティを捨てる（all なら待たずに全部）

@@ -254,7 +254,7 @@ pub(crate) fn dig_start(s: &mut Session, shared: &Shared, pos: [i32; 3], face: u
     if b == shared.air {
         return None;
     }
-    blocks::start(s, pos);
+    blocks::start(s, pos, true);
     let t = crate::game::players::break_ticks(s, shared, b);
     if t <= 1.0 {
         // すぐ壊れる物（Java も始めた tick に壊したと予測する）
@@ -298,7 +298,7 @@ fn due(s: &Session, shared: &Shared) -> bool {
     let Some((p, start, need)) = s.body.breaking else { return false };
     let ac = crate::game::anticheat::cfg();
     if ac.block.on() && ac.break_time && s.ac.bk.pos == Some(p) {
-        crate::game::anticheat::blocks::server_done(s, shared)
+        crate::game::anticheat::blocks::server_done(s, shared, 2.0)
     } else {
         s.tick + 2 >= start + need
     }

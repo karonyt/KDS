@@ -38,7 +38,7 @@ use karo_server::game::players::{self, Outbox};
 use karo_server::game::session::{Session, Shared, State};
 use karo_server::nethernet::server::{Config, ConnId, NetEvent, NetherNetServer};
 use karo_server::raknet::offline::{Offline, OfflineHandler};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -87,6 +87,8 @@ enum Ev {
     Net(NetEvent),
     /// 前の本体から引き継ぐ人
     Resume(ConnId, karo_server::gate::Stash),
+    /// 本体が入れ替わっている間に届いた包み（true = 中の「閉じた」には前の本体の返事が済んでいる）
+    Gap(ConnId, bool, Vec<u8>),
     /// 入口との接続が切れた（つながっていた人は全員いなくなった）
     GateLost,
 }
@@ -220,8 +222,81 @@ fn connect_gate(path: &str) -> Option<karo_server::gate::GateClient> {
     }
 }
 
+/// 準備だけの起動（KARO_WARM）に対応している印。入れ替える先の本体にこの文字が無ければ（古い版へ戻すとき）、準備をせずに入れ替える
+const WARM_MARK: &str = "kds-warm-start/1";
+
+/// 準備だけの起動: アドオンの翻訳（script::warm）とリソースパックの zip を作って終わる。ワールドは開かず、人も受けない。
+/// KARO_WARM はワールドのフォルダ（手で起こすときは 1 で、設定から決める）
+fn warm(world: std::path::PathBuf) -> std::io::Result<()> {
+    let t = Instant::now();
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, c"kds-warm".as_ptr());
+    }
+    let root = std::path::PathBuf::from(std::env::var("KARO_ROOT").unwrap_or_else(|_| ".".into()));
+    let config = karo_server::config::Config::load(&root)?;
+    config.apply_env_from_props();
+    let world = match world.to_str() {
+        Some("1") => match std::env::var("KARO_WORLD") {
+            Ok(w) if !w.is_empty() => w.into(),
+            _ => root.join("worlds").join(config.props.get("level-name").cloned().unwrap_or_else(|| "Bedrock level".into())),
+        },
+        _ => world,
+    };
+    karo_server::script::warm(&root, Some(&world));
+    karo_server::game::packs::Packs::load(&root, Some(&world), false);
+    eprintln!("準備だけの起動を終わる（{WARM_MARK}・{:?}）", t.elapsed());
+    Ok(())
+}
+
+/// 入れ替えの前に、新しい本体を準備だけで走らせて終わりを待つスレッド。アドオンの翻訳は数秒かかるので、人が遊んでいる間に済ませる
+/// （12/24 まで: 入れ替えるたびに全員の動きが 10 秒止まっていた。翻訳はそのうち 1 秒ほど）
+fn warm_new_exe() -> std::thread::JoinHandle<()> {
+    std::thread::spawn(|| {
+        let t = Instant::now();
+        let exe = EXE.get().cloned().unwrap_or_else(exe_path);
+        // 対応していない本体を起こすと、同じワールドをもう 1 つの本体が開いてしまう。印を確かめ、そのうえワールドと入口も渡さない
+        let mark = WARM_MARK.as_bytes();
+        if !std::fs::read(&exe).is_ok_and(|b| b.windows(mark.len()).any(|w| w == mark)) {
+            eprintln!("karo-server: 新しい本体は準備だけの起動に対応していない。そのまま入れ替える");
+            return;
+        }
+        let child = std::process::Command::new("nice")
+            .args(["-n", "10"])
+            .arg(&exe)
+            .args(std::env::args_os().skip(1))
+            .env("KARO_WARM", std::env::var_os("KARO_WORLD").unwrap_or_else(|| "1".into()))
+            .env("KARO_WORLD", "none")
+            .env("KARO_PORT", "0")
+            .env_remove("KARO_GATE")
+            .stdin(std::process::Stdio::null())
+            .spawn();
+        match child {
+            Ok(mut c) => loop {
+                match c.try_wait() {
+                    Ok(None) if t.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(50)),
+                    Ok(None) => {
+                        eprintln!("karo-server: 準備が 60 秒で終わらない。やめて入れ替える");
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        break;
+                    }
+                    r => {
+                        eprintln!("karo-server: 準備が済んだ（{:?}・{}）", t.elapsed(), r.map(|s| s.map(|s| s.to_string()).unwrap_or_default()).unwrap_or_else(|e| e.to_string()));
+                        break;
+                    }
+                }
+            },
+            Err(e) => eprintln!("karo-server: 準備だけの起動ができない（{e}）。そのまま入れ替える"),
+        }
+    })
+}
+
 fn main() -> std::io::Result<()> {
     mimalloc_return_freed();
+    if let Some(w) = std::env::var_os("KARO_WARM") {
+        return warm(w.into());
+    }
     // BDS と同じ形のログ・標準入力のコンソール（src/console.rs）。標準エラーのつなぎ替えがあるので最初に
     karo_server::console::init();
     let _ = EXE.set(exe_path());
@@ -279,6 +354,11 @@ fn main() -> std::io::Result<()> {
         }
         Some(v)
     };
+    // リソースパックの準備（zip にする・CDN にあるかを聞く）は、下の表を作る間に別のスレッドで済ませる
+    let packs = std::env::var("KARO_WORLD").ok().map(|w| {
+        let (root, required) = (root.clone(), config.props.get("texturepack-required").is_some_and(|v| v == "true"));
+        std::thread::spawn(move || karo_server::game::packs::Packs::load(&root, Some(std::path::Path::new(&w)), required))
+    });
     // 行動パック（独自ブロック・アイテム）は Shared::new より前に読む（addon.rs）
     karo_server::game::addon::init(&root, std::env::var("KARO_WORLD").ok().as_deref().map(std::path::Path::new));
     karo_server::game::perf::mem_mark("アドオンの表");
@@ -292,7 +372,7 @@ fn main() -> std::io::Result<()> {
         // ワールドを開いたらすぐ: 12/23 までは人を受ける直前に始めていて、入れ替えのあとの最初の tick がこの時間だけまるごと待っていた。
         // このあとのスクリプトの読み込み（12 秒ほど）と並べれば、最初の tick までに終わる
         karo_server::game::mobs::hanging::preload(&shared);
-        shared.packs = karo_server::game::packs::Packs::load(&root, Some(std::path::Path::new(&w)), shared.config.props.get("texturepack-required").map(|v| v == "true").unwrap_or(false));
+        shared.packs = packs.expect("KARO_WORLD は上で見た").join().expect("リソースパックを読むスレッド");
         karo_server::game::perf::mem_mark("ワールド・RP");
     }
     let v = karo_server::data::vanilla();
@@ -513,15 +593,23 @@ fn main() -> std::io::Result<()> {
         }
         karo_server::world::bds_players::ensure(std::path::Path::new(&w));
     }
-    let n = ground_ents.as_ref().map(|g| ents.handoff_load(g, &shared)).unwrap_or(0) + ents.handoff_load(&handoff_ents, &shared);
-    if n > 0 {
-        eprintln!("karo-server: 前の本体から落ちている物など {n} 個を引き継いだ");
+    let mut input = vec![];
+    let n = ground_ents.as_ref().map(|g| ents.handoff_load(g, &shared, &mut vec![])).unwrap_or(0) + ents.handoff_load(&handoff_ents, &shared, &mut input);
+    if n + input.len() > 0 {
+        eprintln!("karo-server: 前の本体から落ちている物など {n} 個・まだ扱っていない操作 {} 個を引き継いだ", input.len());
+    }
+    // 引き継いだ人の、たまっていた操作
+    let mut held = Held::default();
+    for l in input {
+        held.left.entry(l.id).or_default().push(l);
     }
     // 切断のメッセージが届くよう、閉じるのは少し待ってから。
     let mut closing: Vec<(ConnId, Instant)> = vec![];
     // 別の本体へ移る途中の人（暗転を送ってから少し待って渡す: src/game/moving.rs）
     let mut departing: Vec<(ConnId, String, Instant)> = vec![];
     let mut pre_swept = Instant::now();
+    // 入れ替えの合図を受けて、新しい本体に準備をさせている（warm_new_exe）
+    let mut warming: Option<std::thread::JoinHandle<()>> = None;
     let mut outbox = Outbox::new();
     // Java 版の入口（KARO_JAVA_PORT・server.properties の java-port / java-enabled。src/java）
     let mut java = karo_server::java::JavaServer::start(&shared, if matches!(net, Net::Direct(_)) { Some(port) } else { None });
@@ -529,6 +617,8 @@ fn main() -> std::io::Result<()> {
     let started = Instant::now();
     let mut last_tick = 0u64;
     let mut ticked = 0u64;
+    // 入れ替えの合図を受けたときの ticked
+    let mut reload_from: Option<u64> = None;
     // 計測（KARO_PERF_STATS=1 で 10 秒ごと）: 回った回数・届いたパケットの処理・tick の仕事・送る（圧縮）の時間
     let perf_stats = std::env::var_os("KARO_PERF_STATS").is_some();
     let mut ps = PerfStats::default();
@@ -572,7 +662,7 @@ fn main() -> std::io::Result<()> {
             ents.mobs.save_all(&shared, &ents.items); // モブと落ちている物をチャンクの記録へ
             // 経験値（とワールドの無い次元の落ちている物）も残す（次に起きたときに読む。karo-world export は BDS のエンティティにする）。
             // 落ちている物はチャンクの記録にあるので書かない（12/18 #1577）
-            if let Err(e) = ents.handoff_save(ground_ents.as_ref().unwrap_or(&handoff_ents), &shared, false) {
+            if let Err(e) = ents.handoff_save(ground_ents.as_ref().unwrap_or(&handoff_ents), &shared, false, &[]) {
                 eprintln!("karo-server: 落ちている物を書けない: {e}");
             }
             shared.ws.save_hold.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -581,8 +671,26 @@ fn main() -> std::io::Result<()> {
             karo_server::console::quit();
             return Ok(());
         }
+        // 入れ替えの合図: 先に新しい本体に準備だけさせる（人は遊んだまま）
         if RELOAD.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            if matches!(net, Net::Gate { .. }) {
+            if !matches!(net, Net::Gate { .. }) {
+                eprintln!("karo-server: 入れ替え（SIGUSR1）は入口を通しているときだけ。KARO_GATE が無いので何もしない");
+            } else if warming.is_none() && reload_from.is_none() {
+                warming = Some(warm_new_exe());
+                // 準備の間にワールドも保存しておく（入れ替えの直前に書く分が減る）
+                karo_server::game::world_state::save_nudge();
+            }
+        }
+        // 準備が済んだあと、もう届いている操作をふつうの tick で 1 回扱ってから入れ替える（重い tick の間にたまった分も）。
+        // モブの番号は次の本体で変わり、スクリプトの出来事は tick で配るので、攻撃・触る・文字はここで扱わないと空振りになる
+        if let Some(w) = warming.take_if(|w| w.is_finished()) {
+            let _ = w.join();
+            reload_from = Some(ticked);
+        }
+        if reload_from.is_some_and(|t| ticked > t) && !held.busy(u64::MAX) {
+            reload_from = None;
+            let t = Instant::now();
+            {
                 if let Some(j) = java.as_mut() {
                     j.before_exec(&mut sessions, &shared);
                 }
@@ -609,18 +717,8 @@ fn main() -> std::io::Result<()> {
                     }
                 }
                 net.flush();
-                // 止めるときと同じく、モブ（絵画・防具立て・村人など）と予約の tick もチャンクへ書く。
-                // 書いていなかったので、入れ替えのたびに読み込み中のチャンクのモブ・絵画が消えていた（12/7 実機）
-                // 動いている途中のピストンを先に終わらせる（その分の変化も、残りの変化として書く）
-                karo_server::game::redstone::flush_all(&shared);
-                for (d, t) in tickers.iter_mut().enumerate().filter(|(d, _)| karo_server::game::dim::slot_used(*d)) {
-                    let _dim = karo_server::game::dim::enter(karo_server::game::dim::of_slot(d));
-                    karo_server::game::ticking::flush_all(t, &shared);
-                }
-                ents.mobs.save_all(&shared, &ents.items);
-                detach_and_exec(&mut net, &mut sessions, &shared, &ents, &handoff_ents);
-            } else {
-                eprintln!("karo-server: 入れ替え（SIGUSR1）は入口を通しているときだけ。KARO_GATE が無いので何もしない");
+                eprintln!("karo-server: 画面を閉じて知らせるまで {:?}", t.elapsed());
+                detach_and_exec(&mut net, &mut sessions, &shared, &mut ents, &mut tickers, &handoff_ents);
             }
         }
         let now = Instant::now();
@@ -661,7 +759,14 @@ fn main() -> std::io::Result<()> {
         if encoder.pending > 0 {
             wait = wait.min(Duration::from_millis(1));
         }
-        let mut evs = net.poll(wait);
+        if held.busy(ticked) {
+            wait = Duration::ZERO;
+        }
+        let mut evs = held.pace(net.poll(wait), ticked);
+        // 引き継ぎは、つないですぐにまとめて来る（来なかった人の分は捨てる）
+        if started.elapsed() > Duration::from_secs(10) {
+            held.left.clear();
+        }
         for id in karo_server::script::host::sim1::take_gone() {
             evs.push(Ev::Net(NetEvent::Disconnected(id, "simulated player".into())));
         }
@@ -672,6 +777,12 @@ fn main() -> std::io::Result<()> {
         for ev in evs {
             let ev = match ev {
                 Ev::Net(e) => e,
+                Ev::Gap(id, closed_done, data) => {
+                    if let Some(s) = sessions.get_mut(&id) {
+                        s.next_gap = Some(closed_done);
+                    }
+                    NetEvent::Packet(id, data)
+                }
                 Ev::Resume(id, st) => {
                     // この本体に同じ人の前の接続がまだ残っている（ダンジョンでアプリを落とす→すぐ入り直す→入口の最初の本体から
                     // ここへ移ってきた。入口が前の接続の切断に気づくのは十数秒あと）: ふつうのログインの二重ログインと同じく、
@@ -1239,6 +1350,12 @@ fn main() -> std::io::Result<()> {
             }
         }
         let end = Instant::now();
+        if let Some(s) = held.stat.as_mut().filter(|s| s.start.is_some()) {
+            s.now += end.duration_since(busy_start);
+            if tick_advanced {
+                s.max = s.max.max(std::mem::take(&mut s.now));
+            }
+        }
         ps.send_us += end.duration_since(send_start).as_micros() as u64;
         ps.busy_us += end.duration_since(busy_start).as_micros() as u64;
         ps.main_cpu_us += karo_server::game::perf::thread_cpu_us().saturating_sub(cpu_start);
@@ -1274,11 +1391,19 @@ fn main() -> std::io::Result<()> {
             }
             {
                 use std::sync::atomic::Ordering::Relaxed;
-                use karo_server::world::xray::{STAT_CHUNKS, STAT_HIDDEN, STAT_NS};
+                use karo_server::world::xray::{STAT_CHUNKS, STAT_HIDDEN, STAT_NS, STAT_SEAM};
                 let (n, ns, h) = (STAT_CHUNKS.swap(0, Relaxed), STAT_NS.swap(0, Relaxed), STAT_HIDDEN.swap(0, Relaxed));
                 if n > 0 {
                     eprintln!("重さ: アンチ X-ray {n} チャンク・平均 {:.1} µs・隠した鉱石 {h}（読み出しのスレッド）", ns as f64 / n as f64 / 1000.0);
                 }
+                let [n, ns, h, tns] = STAT_SEAM.each_ref().map(|s| s.swap(0, Relaxed));
+                if n > 0 {
+                    eprintln!("重さ: アンチ X-ray の境 新しいチャンク {n}・平均 {:.1} µs（作るスレッド）・開いていた鉱石 {h}・知らせる {:.3} ms/tick", ns as f64 / n as f64 / 1000.0, tns as f64 / t / 1e6);
+                }
+            }
+            let [n, cells, skips, ns, max] = karo_server::world::backfill::take_stats();
+            if n > 0 {
+                eprintln!("重さ: 鉱石のあと足し {n} チャンク・平均 {:.2} ms・最長 {:.2} ms・足した {cells}・飛ばした {skips}", ns as f64 / n as f64 / 1e6, max as f64 / 1e6);
             }
             if let Some(w) = shared.world() {
                 let (cn, cb, en, eb, rn) = w.mem_stats();
@@ -1387,13 +1512,117 @@ impl Encoder {
     }
 }
 
+/// 引き継いだ人ごとの、まだ扱っていない包み。前の本体が扱わなかった分・入口の取り置き・そのあと届いた分の順に、1 回りに 1 つずつ扱う。
+/// 1 回りでは動きがその場で進み、置く・壊す・触るは回りの終わりに今の位置で確かめるので、まとめて扱うと、
+/// 入れ替えの間（本番で 9 秒ほど）に歩きながらした分が、最後にいる所からは届かないと断られる
+#[derive(Default)]
+struct Held {
+    /// 引き継ぎのファイルにあった分。その人の Resume を待つ
+    left: HashMap<ConnId, Vec<karo_server::gate::Left>>,
+    line: HashMap<ConnId, Line>,
+    /// 起動のあと、たまっていた分を扱い終えるまで（ログ用）
+    stat: Option<HeldStat>,
+}
+
+struct Line {
+    /// 引き継いだ tick
+    from: u64,
+    q: VecDeque<Ev>,
+    /// いまの tick と、その間に扱った数（None = まだ始めていない）
+    done: Option<(u64, u32)>,
+}
+
+#[derive(Default)]
+struct HeldStat {
+    start: Option<Instant>,
+    n: usize,
+    /// いまの tick・いちばん長い tick に、本体が使った時間
+    now: Duration,
+    max: Duration,
+}
+
+impl Held {
+    /// 始めるまでの tick。入った出来事（playerSpawn など）がスクリプトに届いてからにする（BDS では、入る前の人は何もできない）
+    const START: u64 = 2;
+    /// 1 人が 1 tick に扱う数（1 つがクライアントの 1 tick ぶん。入れ替えの 10 秒を 1 秒で扱う）。
+    /// 一度に扱うと、その tick が長くなり、続いた長さで見る動きの検査も効かない
+    const PER_TICK: u32 = 10;
+    /// これだけたっても残る分は、まとめて扱う（tick）
+    const MAX: u64 = 200;
+
+    /// この tick にまだ扱える分があるか
+    fn busy(&self, tick: u64) -> bool {
+        self.line.values().any(|l| !l.q.is_empty() && tick >= l.from + Self::START && l.done.is_none_or(|(t, n)| t != tick || n < Self::PER_TICK))
+    }
+
+    /// 届いた分を並べ、この回りで扱う分を返す
+    fn pace(&mut self, evs: Vec<Ev>, tick: u64) -> Vec<Ev> {
+        let empty = self.line.values().all(|l| l.q.is_empty());
+        if let Some(HeldStat { start: Some(at), n, now, max }) = self.stat.take_if(|s| s.start.is_some() && empty) {
+            eprintln!("karo-server: 入れ替えの間の操作 {n} 個を {} ms で扱った（1 tick の最長 {:.1} ms）", at.elapsed().as_millis(), now.max(max).as_secs_f64() * 1e3);
+        }
+        let mut out = Vec::with_capacity(evs.len());
+        for e in evs {
+            match &e {
+                Ev::Net(NetEvent::Packet(id, _)) => {
+                    if let Some(l) = self.line.get_mut(id) {
+                        l.q.push_back(e);
+                        continue;
+                    }
+                }
+                // 抜けた・入り直した: 残りを先に扱う
+                Ev::Net(NetEvent::Disconnected(id, _)) | Ev::Resume(id, _) => out.extend(self.line.remove(id).into_iter().flat_map(|l| l.q)),
+                Ev::GateLost => out.extend(self.line.drain().flat_map(|(_, l)| l.q)),
+                _ => {}
+            }
+            if let Ev::Resume(id, _) = &e {
+                let q = self.left.remove(id).unwrap_or_default().into_iter().map(|l| Ev::Gap(l.id, l.closed_done, l.data)).collect();
+                self.line.insert(*id, Line { from: tick, q, done: None });
+                if tick < Self::MAX {
+                    self.stat.get_or_insert_default();
+                }
+            }
+            out.push(e);
+        }
+        let before = out.len();
+        // 空になっても 2 秒は並べる（入口の取り置きは Resume に続けて来る）
+        self.line.retain(|_, l| {
+            if tick < l.from + Self::START {
+                return true;
+            }
+            let (t, n) = l.done.get_or_insert_with(|| {
+                // ここまでに届いていたのは、入れ替えの間の分
+                for e in &mut l.q {
+                    if let Ev::Net(NetEvent::Packet(id, d)) = e {
+                        *e = Ev::Gap(*id, false, std::mem::take(d));
+                    }
+                }
+                (tick, 0)
+            });
+            if *t != tick {
+                (*t, *n) = (tick, 0);
+            }
+            let k = if tick >= l.from + Self::MAX { l.q.len() } else { l.q.len().min((*n < Self::PER_TICK) as usize) };
+            *n += k as u32;
+            out.extend(l.q.drain(..k));
+            !l.q.is_empty() || tick < l.from + 40
+        });
+        if let Some(s) = self.stat.as_mut().filter(|_| out.len() > before) {
+            s.start.get_or_insert_with(Instant::now);
+            s.n += out.len() - before;
+        }
+        out
+    }
+}
+
 /// 入れ替えの前にこちらから閉じた画面の「閉じた」が、もう届いていれば返事をする（返事が無いと、クライアントは次の画面を出さない）。
 /// まだの分は、入口が取っておいた「閉じた」と、引き継いだ番号（Stash::closed）で次の本体が返事をする。
-/// 待たない: 待つ間に届いた動き・設置・文字は、この本体ではもう扱えない（知らせたあとに届いた物は、入口が次の本体のために取っておく）
-fn answer_closed(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, shared: &Arc<Shared>) {
+/// 一緒に届いていた動き・設置・文字は、この本体ではもう扱えないので、次の本体へ渡す（返す値）
+fn answer_closed(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, shared: &Arc<Shared>) -> Vec<karo_server::gate::Left> {
     for s in sessions.values_mut() {
         s.leaving = true;
     }
+    let mut left = vec![];
     for ev in net.poll(Duration::ZERO) {
         // 抜けた・入ってきたは見ない: 入口が覚えていて、次の本体がつないだときに片付く
         let Ev::Net(NetEvent::Packet(id, data)) = ev else { continue };
@@ -1404,11 +1633,13 @@ fn answer_closed(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, shared:
         if let Some(b) = s.take_batch() {
             net.send(id, &b);
         }
+        left.push(karo_server::gate::Left { id, closed_done: true, data });
     }
+    left
 }
 
 /// 本体を入れ替える: 引き継ぎを入口に預け、クライアントからほかの人と物を消し、全部保存して、新しい本体へ exec する。
-fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, shared: &Arc<Shared>, ents: &karo_server::game::entities::Entities, handoff_ents: &std::path::Path) {
+fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, shared: &Arc<Shared>, ents: &mut karo_server::game::entities::Entities, tickers: &mut [karo_server::game::ticking::Ticker], handoff_ents: &std::path::Path) {
     let t = Instant::now();
     eprintln!("karo-server: 入れ替えを始める（{} 人）", sessions.len());
     let ids = ents.all_ids();
@@ -1453,7 +1684,7 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
         }
     }
     net.flush();
-    answer_closed(net, sessions, shared);
+    let mut left = answer_closed(net, sessions, shared);
     for (&id, s) in sessions.iter() {
         if let Some(st) = s.stash(shared) {
             net.stash(id, &st);
@@ -1465,20 +1696,57 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
         c.send(karo_server::gate::DETACH, 0, &[]);
         c.flush();
     }
+    let told = Instant::now();
+    let gave = t.elapsed();
+    // ここから下は保存だけ（時間がかかっても、その間に届いた物は入口が取っておく）。
+    // 止めるときと同じく、モブ（絵画・防具立て・村人など）と予約の tick もチャンクへ書く。
+    // 書いていなかったので、入れ替えのたびに読み込み中のチャンクのモブ・絵画が消えていた（12/7 実機）
+    // 動いている途中のピストンを先に終わらせる（その分の変化も、残りの変化として書く）
+    karo_server::game::redstone::flush_all(shared);
+    for (d, t) in tickers.iter_mut().enumerate().filter(|(d, _)| karo_server::game::dim::slot_used(*d)) {
+        let _dim = karo_server::game::dim::enter(karo_server::game::dim::of_slot(d));
+        karo_server::game::ticking::flush_all(t, shared);
+    }
+    ents.mobs.save_all(shared, &ents.items);
     for s in sessions.values() {
         s.save_data(shared);
     }
     karo_server::game::session::player_io::wait();
+    let people = t.elapsed();
     karo_server::game::blocks::flush_all(shared);
     // 動的プロパティ（敵のハンター HP・級・ゲートの ID など）も書き終えてから exec する（script::save_now）
     karo_server::script::save_now(ents);
+    let script = t.elapsed();
     shared.ws.save_hold.store(false, std::sync::atomic::Ordering::SeqCst);
     save_world(shared);
-    match ents.handoff_save(handoff_ents, shared, true) {
-        Ok(n) => eprintln!("karo-server: 落ちている物など {n} 個を次の本体へ"),
+    let world = t.elapsed();
+    // 入口が知らせを読むまでの間に送ってきた分も、次の本体へ渡す（保存の間も受け取る糸が読んでいる）
+    let saved = Instant::now();
+    while saved.elapsed() < Duration::from_secs(1) {
+        let evs = net.poll(Duration::from_millis(50).saturating_sub(told.elapsed()).max(Duration::from_millis(5)));
+        if evs.is_empty() && told.elapsed() >= Duration::from_millis(50) {
+            break;
+        }
+        for ev in evs {
+            if let Ev::Net(NetEvent::Packet(id, data)) = ev
+                && sessions.get(&id).is_some_and(|s| s.state == State::InGame && !s.handed_over)
+            {
+                left.push(karo_server::gate::Left { id, closed_done: false, data });
+            }
+        }
+    }
+    match ents.handoff_save(handoff_ents, shared, true, &left) {
+        Ok(n) => eprintln!("karo-server: 落ちている物など {n} 個・まだ扱っていない操作 {} 個を次の本体へ", left.len()),
         Err(e) => eprintln!("karo-server: 落ちている物を書けない: {e}"),
     }
-    eprintln!("karo-server: 保存まで {:?}。新しい本体を起こす", t.elapsed());
+    let all = t.elapsed();
+    eprintln!(
+        "karo-server: 保存まで {all:?}（引き継ぎ {gave:?}・人 {:?}・動的プロパティ {:?}・ワールド {:?}・物 {:?}）。新しい本体を起こす",
+        people - gave,
+        script - people,
+        world - script,
+        all - world
+    );
     // ディスク上の本体（入れ替えたファイル）を同じ引数・環境で起こし直す。PID は変わらない（systemd から見て同じ）
     // 起動時に決めた場所（argv[0] が / の無い名前でも PATH を探さない）。argv[0] はそのまま（ps の名前を変えない）
     let exe = EXE.get().cloned().unwrap_or_else(exe_path);
@@ -1502,6 +1770,7 @@ fn hold_write(shared: &Shared) {
     let t = Instant::now();
     eprintln!("save hold: 書き始め");
     karo_server::game::session::player_io::wait();
+    karo_server::script::store::wait_written();
     shared.ws.save(&shared.body, shared.time.load(std::sync::atomic::Ordering::Relaxed));
     karo_server::game::maps::save_forced(shared);
     let mut ok = true;

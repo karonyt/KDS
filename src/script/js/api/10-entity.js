@@ -380,8 +380,10 @@
             if (!p) { N.cmd(this._id, -1, "clearspawnpoint @s"); return; }
             // 別の次元も決められる（BDS 1.26.66 で撮った: ネザー・エンドも getSpawnPoint がその次元を返す）
             const at = `spawnpoint @s ${Math.floor(p.x)} ${Math.floor(p.y)} ${Math.floor(p.z)}`;
+            // その人がほかの次元にいても、渡した次元にする（BDS 1.26.70.3 12/24: ネザーとエンドにいる人へオーバーワールドを渡すと、
+            // 倒れたあとオーバーワールドで生き返る。前はオーバーワールドのときだけ、その人がいる次元になっていた）
             const did = p.dimension?.id;
-            N.cmd(this._id, -1, did && dimIndex(did) !== 0 ? `execute in ${did.replace(/^minecraft:/, "")} run ${at}` : at);
+            N.cmd(this._id, -1, did && dimIndex(did) !== this.dimension._i ? `execute in ${did.replace(/^minecraft:/, "")} run ${at}` : at);
         }
         eatItem(it) { this._need(); if (!N.peat(this._id, it.typeId)) throw new KaroError("Can't eat items that are *not* food"); }
         postClientMessage(id, value) { this._need(); N.psend(this._id, "scriptmsg", JSON.stringify([String(id), String(value)])); }

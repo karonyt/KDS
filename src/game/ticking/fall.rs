@@ -63,7 +63,7 @@ pub(super) fn start(tk: &mut Tk, p: [i32; 3], rid: u32) {
         return;
     }
     let n = crate::game::blocks::state::short(&tk.sh.blocks, rid);
-    let hurt = n.ends_with("anvil").then_some(crate::game::mobs::falling::Hurt { per: 2.0, max: 40.0, key: "death.attack.anvil", cause: "anvil" });
+    let hurt = n.ends_with("anvil").then_some(crate::game::mobs::falling::Hurt::ANVIL);
     crate::game::mobs::falling::spawn(&mut tk.ents.mobs, tk.sh, &*tk.sessions, tk.out, p, rid, hurt, false);
 }
 

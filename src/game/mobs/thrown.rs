@@ -127,12 +127,14 @@ pub struct Thrown {
     /// 最後に送った位置・向き（MoveActorDelta は変わった所だけ）
     sent_pos: [f32; 3],
     sent_rot: [u8; 2],
+    /// 前の本体から引き継いだ: あと何 tick 投げた人が戻るのを待つか（あとから入ってくる人にも見せる）
+    resumed: Option<u32>,
 }
 
 impl Thrown {
     fn new(rid: u64, kind: Kind, pos: [f32; 3], vel: [f32; 3], owner: ConnId, owner_rid: u64, viewers: HashSet<ConnId>, dim: i32) -> Thrown {
         let r = rot_of(vel);
-        Thrown { rid, kind, pos, vel, owner, owner_rid, age: 0, viewers, dim, sent_pos: pos, sent_rot: [byte_angle(r[0]), byte_angle(r[1])] }
+        Thrown { rid, kind, pos, vel, owner, owner_rid, age: 0, viewers, dim, sent_pos: pos, sent_rot: [byte_angle(r[0]), byte_angle(r[1])], resumed: None }
     }
 
     /// MoveActorDelta（111。BDS と同じく変わった所だけ・頭の向きは 0 のまま）。何も変わっていなければ None
@@ -223,6 +225,30 @@ fn add_packet(t: &Thrown) -> Vec<u8> {
         w.varu32(0);
         w.bool(false);
     })
+}
+
+/// 入れ替えで次の本体へ渡す形（人が投げたエンダーパールだけ。雪玉・ポーションなどは渡さない）
+pub fn to_nbt(m: &Mobs) -> Vec<Compound> {
+    let one = |t: &Thrown| {
+        let mut c = in_flight_nbt("pearl", t.dim, t.pos, t.vel);
+        c.insert("Owner", Value::Long(t.owner as i64));
+        c.insert("OwnerRid", Value::Long(t.owner_rid as i64));
+        c.insert("Age", Value::Int(t.age as i32));
+        c
+    };
+    m.thrown.values().filter(|t| t.kind == Kind::Pearl && t.owner != NO_OWNER).map(one).collect()
+}
+
+/// 前の本体で飛んでいたエンダーパールを、続きから飛ばす（今の次元で。接続の番号も人の番号も、入れ替えの前と同じ）
+pub fn resume(m: &mut Mobs, shared: &Shared, c: &Compound) -> bool {
+    let f3 = crate::game::entities::nbt_f3;
+    let (Some(pos), Some(vel), Some(owner), Some(owner_rid)) = (f3(c, "Pos"), f3(c, "Motion"), c.int("Owner"), c.int("OwnerRid")) else { return false };
+    let rid = shared.next_entity_id();
+    let mut t = Thrown::new(rid, Kind::Pearl, pos, vel, owner as ConnId, owner_rid as u64, HashSet::new(), crate::game::dim::current());
+    t.age = c.int("Age").unwrap_or(0).max(0) as u32;
+    t.resumed = Some(100);
+    m.thrown.insert(rid, t);
+    true
 }
 
 /// プレイヤーが投げる（手の物はもう減らしてある）
@@ -636,8 +662,19 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
         for t in thrown.values_mut() {
             let _dim = crate::game::dim::enter(t.dim);
             let terrain = if t.dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(t.dim).max(1) - 1] };
+            if let Some(wait) = t.resumed {
+                // 投げた人が戻る前に着くと、その人を運べない
+                if wait > 0 && !sessions.get(&t.owner).is_some_and(|s| s.state == State::InGame) {
+                    t.resumed = Some(wait - 1);
+                    continue;
+                }
+                for i in newcomers(sessions, &mut t.viewers, t.dim, t.pos) {
+                    out.push(i, add_packet(t));
+                    out.push(i, t.flags_packet(t.kind.flags() | (1 << 14) | (1 << 34)));
+                }
+            }
             t.age += 1;
-            if t.age > 1200 || t.pos[1] < -128.0 {
+            if t.age > 1200 || crate::world::terrain_gen::in_void(t.pos[1]) {
                 gone.push(t.rid);
                 continue;
             }
@@ -922,7 +959,7 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                     }
                 }
             }
-            if let Some(s) = sessions.get_mut(&t.owner) {
+            if let Some(s) = sessions.get_mut(&t.owner).filter(|s| s.runtime_id == t.owner_rid) {
                 // karo の playerWarp（before で取消・行き先の書き換え、after。script/kevents_dmg.rs）
                 // 行き先は、ブロックに当たる前の tick にパールがいた所（BDS 1.26.70.3。壁や床にめり込まない）。
                 // 粒 2013 は当たった所・音の出来事 1032 は元いた所と行き先の目の高さ
@@ -1042,5 +1079,40 @@ impl Thrown {
     /// スクリプト・コマンドから消す（次の tick で消える）
     pub fn discard(&mut self) {
         self.age = u32::MAX / 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 引き継ぎのファイルを通しても、投げた人・位置・速さ・飛んだ時間は同じまま続く。投げた人が戻るまでは止まって待つ
+    #[test]
+    fn pearl_goes_on_after_handoff() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let file = std::env::temp_dir().join(format!("karo-pearl-{}.nbt", std::process::id()));
+        let step = |e: &mut Entities| {
+            let mut m = std::mem::take(&mut e.mobs);
+            tick(&mut m, e, &sh, &mut HashMap::new(), &mut Outbox::new(), &mut Rng::new());
+            e.mobs = m;
+        };
+        let state = |e: &Entities| e.mobs.thrown.values().map(|t| (t.kind, t.pos, t.vel, t.owner, t.owner_rid, t.age)).collect::<Vec<_>>();
+        let mut a = Entities::default();
+        a.mobs.thrown.insert(1, Thrown::new(1, Kind::Pearl, [4.5, -40.0, 8.5], [0.1, 1.2, 0.3], 7, 42, HashSet::new(), 0));
+        (0..9).for_each(|_| step(&mut a));
+        // 渡すのは、人が投げたパールだけ
+        a.mobs.thrown.insert(2, Thrown::new(2, Kind::Snowball, [4.5, -40.0, 8.5], [0.0; 3], 7, 42, HashSet::new(), 0));
+        a.mobs.thrown.insert(3, Thrown::new(3, Kind::Pearl, [4.5, -40.0, 8.5], [0.0; 3], NO_OWNER, u64::MAX, HashSet::new(), 0));
+        assert_eq!(a.handoff_save(&file, &sh, true, &[]).unwrap(), 1);
+        a.mobs.thrown.retain(|&r, _| r == 1);
+        let mut b = Entities::default();
+        assert_eq!(b.handoff_load(&file, &sh, &mut vec![]), 1);
+        assert_eq!(state(&b), state(&a));
+        (0..100).for_each(|_| step(&mut b));
+        assert_eq!(state(&b), state(&a));
+        (0..5).for_each(|_| step(&mut a));
+        (0..5).for_each(|_| step(&mut b));
+        assert_eq!(state(&b), state(&a));
     }
 }

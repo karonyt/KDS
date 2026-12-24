@@ -411,7 +411,7 @@ impl Orbs {
                     }
                 }
             }
-            if np[1] < -128.0 {
+            if crate::world::terrain_gen::in_void(np[1]) {
                 gone.push(o.rid);
                 continue;
             }

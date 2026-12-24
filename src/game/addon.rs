@@ -243,8 +243,8 @@ fn sort_names() -> bool {
 }
 
 pub fn walk_json(root: &Path, sub: &str) -> Vec<(PathBuf, J)> {
-    let mut out = vec![];
-    fn rec(d: &Path, out: &mut Vec<(PathBuf, J)>) {
+    let mut paths = vec![];
+    fn rec(d: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(d) else { return };
         let mut ents: Vec<_> = rd.flatten().collect();
         // KARO_BP_SORT=1: ファイル名の順に読む。ふつうは readdir の順（BDS と同じ）だが、それは機（ファイルシステム）ごとに違うので、
@@ -258,15 +258,26 @@ pub fn walk_json(root: &Path, sub: &str) -> Vec<(PathBuf, J)> {
             if ft.is_dir() || (ft.is_symlink() && p.is_dir()) {
                 rec(&p, out);
             } else if p.extension().and_then(|x| x.to_str()) == Some("json") {
-                if let Some(j) = std::fs::read(&p).ok().and_then(|b| parse_json(&b)) {
-                    out.push((p, j));
-                } else {
-                    eprintln!("アドオン: JSON を読めない {}", p.display());
-                }
+                out.push(p);
             }
         }
     }
-    rec(&root.join(sub), &mut out);
+    rec(&root.join(sub), &mut paths);
+    // 読んで解釈するのは手分けする（Earth は 1 万個を超え、入れ替えの間の 0.5 秒がこれだった）。返す順番は変えない
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(6).min(paths.len() / 200 + 1);
+    let size = paths.len().div_ceil(n).max(1);
+    let read = |p: &PathBuf| std::fs::read(p).ok().and_then(|b| parse_json(&b));
+    let got: Vec<Option<J>> = std::thread::scope(|s| {
+        let hs: Vec<_> = paths.chunks(size).map(|c| s.spawn(move || c.iter().map(read).collect::<Vec<_>>())).collect();
+        hs.into_iter().flat_map(|h| h.join().expect("行動パックの JSON を読むスレッド")).collect()
+    });
+    let mut out = Vec::with_capacity(paths.len());
+    for (p, j) in paths.into_iter().zip(got) {
+        match j {
+            Some(j) => out.push((p, j)),
+            None => eprintln!("アドオン: JSON を読めない {}", p.display()),
+        }
+    }
     out
 }
 
@@ -624,6 +635,29 @@ impl Addons {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 手分けして読んでも、返す順番は readdir の順のまま（ブロック・アイテムの番号がこの順で決まる）。読めない物は飛ばす
+    #[test]
+    fn walk_json_keeps_the_order() {
+        let root = std::env::temp_dir().join(format!("karo-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for i in 0..1700 {
+            let d = root.join(format!("blocks/{}", i % 7));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(format!("{i}.json")), if i == 900 { "{".into() } else { format!("{{\"n\": {i}}} // {i}") }).unwrap();
+            std::fs::write(d.join(format!("{i}.txt")), "x").unwrap();
+        }
+        let mut want = vec![];
+        for d in std::fs::read_dir(root.join("blocks")).unwrap().flatten() {
+            want.extend(std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().unwrap() == "json" && !p.ends_with("900.json")));
+        }
+        let got = walk_json(&root, "blocks");
+        assert_eq!(got.len(), 1699);
+        assert_eq!(got.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), want);
+        assert!(got.iter().all(|(p, j)| p.file_stem().unwrap().to_str() == Some(j["n"].to_string().as_str())));
+        assert!(walk_json(&root, "nothing").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn json_comments() {

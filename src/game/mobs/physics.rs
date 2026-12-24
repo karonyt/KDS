@@ -352,6 +352,13 @@ fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], up: f32, out:
             }
         }
     }
+    // 奈落の床（見えない岩盤）: 上から来た体だけを止める。床より下へ置かれた体は止めない（mod.rs が −128 で消す）。
+    // BDS 1.26.70.3 で牛・アイアンゴーレムは足もとが下限の 40 マス下（地上 −104・ネザーとエンド −40）で止まった。minecraft.wiki「Void」:
+    // At Y=-105 / Y=-41, there is a void floor made of invisible bedrock, preventing entities from falling further
+    let floor = crate::world::terrain_gen::void_floor(crate::game::dim::current());
+    if lo[1] < floor && b[1] >= floor - 1e-3 {
+        out.push([lo[0] - 1.0, floor - 1.0, lo[2] - 1.0, hi[0] + 1.0, floor, hi[2] + 1.0]);
+    }
     let (dim, me) = CUR.with(|c| c.get());
     if dim != i32::MIN {
         SOLIDS.with(|s| {
@@ -436,6 +443,23 @@ pub fn move_box(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, d: 
     // （高さ 0.98 の子供のゾンビピグリンが 0.5 のすき間へ入って窒息した。12/23 #1610）
     let step = if was_on_ground && (d[0] != 0.0 || d[2] != 0.0) { STEP.with(|c| c.get()) } else { 0.0 };
     collect(t, sh, b0, d, step, buf);
+    slide(b0, d, buf, was_on_ground)
+}
+
+/// トロッコを動かす（レールの外）。モブと違うのは 2 つ（BDS 1.26.70.3 12/23 #1560・gt-ops/src/CpA1.js。石・ガラス・ソウルサンド・上下のハーフ・
+/// 階段・柵・カーペットのどれでも同じ）:
+/// - もう埋まっているブロックには当たらない。中から外へも、中の奥へも動く（モブの箱は奥へ動けない: clip）。止めるのは、まだ重なっていない先のブロックだけ
+/// - 段差を登らない。カーペット（0.0625）の手前でも止まる
+/// 前はモブと同じ動きで、ブロックの真ん中より手前に埋まったトロッコは、押しても動かなかった
+pub fn move_cart(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, d: [f32; 3], buf: &mut Vec<[f32; 6]>) -> Moved {
+    let b0 = aabb(pos, w, h);
+    collect(t, sh, b0, d, 0.0, buf);
+    let e = slack(&b0);
+    buf.retain(|o| !inside(&b0, o, e));
+    slide(b0, d, buf, false)
+}
+
+fn slide(b0: Aabb, d: [f32; 3], buf: &[Aabb], was_on_ground: bool) -> Moved {
     let try_move = |start: [f32; 6], d: [f32; 3], buf: &[[f32; 6]]| -> ([f32; 6], [f32; 3]) {
         let mut b = start;
         let dy = clip(1, &b, buf, d[1]);
@@ -483,7 +507,7 @@ fn overlap(a: &Aabb, o: &Aabb) -> [f32; 3] {
     [0, 1, 2].map(|i| (a[i + 3] - o[i]).min(o[i + 3] - a[i]))
 }
 
-fn inside(a: &Aabb, o: &Aabb, e: f32) -> bool {
+pub fn inside(a: &Aabb, o: &Aabb, e: f32) -> bool {
     overlap(a, o).iter().all(|v| *v > e)
 }
 
@@ -845,6 +869,88 @@ mod step_headroom_tests {
                     assert!(pos[0] < ox as f32, "段を越えられない: {w} {ox} {pos:?}");
                 }
             }
+        }
+    }
+}
+
+/// 埋まったトロッコ（#1560）。数は BDS 1.26.70.3 の実測（12/23 gt-ops/src/CpA1.js・CpP2.js）
+#[cfg(test)]
+mod cart_tests {
+    use super::*;
+    use crate::game::blocks::state;
+
+    /// 人が 0.1 ずつ押す（地面で半分になる）のを n tick。返すのは x と y
+    fn pushed(blocks: &[([i32; 3], &str)], x: f32, n: usize) -> [f32; 2] {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let mut t = Terrain::default();
+        let stone = state::of(&sh.blocks, "minecraft:stone", &[]).unwrap();
+        for x in -2..=5 {
+            for z in -2..=3 {
+                t.memo.insert([x, 99, z], stone);
+                for y in [98, 100, 101, 102] {
+                    t.memo.insert([x, y, z], sh.air);
+                }
+            }
+        }
+        for (p, b) in blocks {
+            t.memo.insert(*p, state::of(&sh.blocks, b, &[]).unwrap());
+        }
+        let (mut pos, mut v, mut buf) = ([x, 100.0, 0.5], 0.0f32, vec![]);
+        for _ in 0..n {
+            v = (v + 0.1) * 0.5;
+            pos = move_cart(&mut t, &sh, pos, 0.98, 0.7, [v, -0.04, 0.0], &mut buf).pos;
+        }
+        [pos[0], pos[1]]
+    }
+
+    fn near(a: [f32; 2], b: [f32; 2]) -> bool {
+        (0..2).all(|i| (a[i] - b[i]).abs() < 2e-3)
+    }
+
+    #[test]
+    fn slides_inside_blocks_and_stops_at_the_next() {
+        for b in ["minecraft:stone", "minecraft:glass", "minecraft:soul_sand", "minecraft:smooth_stone_slab", "minecraft:oak_fence", "minecraft:white_carpet"] {
+            let one = [([0, 100, 0], b)];
+            let two = [([0, 100, 0], b), ([1, 100, 0], b)];
+            // 真ん中より手前に埋まっていても、奥へも外へも動く（0.3 → 0.35 → 0.425 → 0.5125 → 0.606）
+            assert!(near(pushed(&one, 0.3, 1), [0.35, 100.0]), "{b}");
+            assert!(near(pushed(&one, 0.3, 4), [0.606, 100.0]), "{b}");
+            // 先のブロックの手前（0.51）で止まる。低い物にも登らない
+            assert!(near(pushed(&two, 0.3, 10), [0.51, 100.0]), "{b}: {:?}", pushed(&two, 0.3, 10));
+        }
+    }
+
+    #[test]
+    fn stops_before_the_block_that_moves_with_it() {
+        let cell = |x: f32| [x, 0.0, 0.0, x + 1.0, 1.0, 1.0];
+        for (w, h, to) in [(0.98, 0.7, 0.51), (0.5, 1.975, 0.75)] {
+            let b = aabb([0.5, 0.0, 0.5], w, h);
+            let (by, dv) = pushed_by(&b, &[cell(0.0), cell(1.0)], 0, 1.0).unwrap();
+            let v = shove_delta(&b, &by, 0, dv, &[cell(1.0)], Shoved::Stop);
+            assert!((0.5 + v[0] - to).abs() < 2e-3 && v[1] == 0.0 && v[2] == 0.0, "{v:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod void_floor_tests {
+    use super::*;
+
+    /// 奈落の床: 上から来た体は、速くても下限の 40 マス下で止まる。床より下に置かれた体は落ち続ける
+    #[test]
+    fn stops_from_above_only() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let (mut t, mut buf) = (Terrain::default(), vec![]);
+        for (d, y) in [(0, -104.0f32), (1, -40.0), (2, -40.0)] {
+            let _dim = crate::game::dim::enter(d);
+            let m = move_box(&mut t, &sh, [0.5, y + 1.3, 0.5], 1.4, 2.9, [0.1, -3.5, 0.0], &mut buf, false);
+            assert!(m.on_ground && !m.hit_wall && (m.pos[1] - y).abs() < 1e-3 && (m.pos[0] - 0.6).abs() < 1e-3, "次元 {d}: {:?}", m.pos);
+            let m = move_box(&mut t, &sh, [0.5, y, 0.5], 0.6, 1.9, [0.1, -0.08, 0.0], &mut buf, true);
+            assert!(m.on_ground && !m.hit_wall && (m.pos[1] - y).abs() < 1e-3, "次元 {d}: {:?}", m.pos);
+            let m = move_box(&mut t, &sh, [0.5, y - 1.5, 0.5], 0.6, 1.9, [0.0, -1.0, 0.0], &mut buf, false);
+            assert!(!m.on_ground && (m.pos[1] - (y - 2.5)).abs() < 1e-3, "次元 {d}: {:?}", m.pos);
         }
     }
 }

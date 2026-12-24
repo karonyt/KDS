@@ -70,6 +70,8 @@ pub struct MoveState {
     imp_h: f32,
     imp_v: f32,
     imp_until: u64,
+    /// 横へ飛ばされた（ノックバックなど）。この tick までは、ピストンの通知に歩いた分の見積もりを使わない
+    flung_until: u64,
     /// 跳ねる（スライム・ベッド）で上がれる速さ
     bounce_v: f32,
     /// 例外（エリトラなど）が終わってからの猶予（この tick まで縦は見ない）
@@ -77,9 +79,9 @@ pub struct MoveState {
     /// 外れの理由（ログ用。いちばん大きいもの）
     why: &'static str,
     why_val: f32,
-    /// 続きから入った（Session::resume）人が、サーバーの位置へ来たと分かるまで待つ（最後に MovePlayer を送り直した tick）。
+    /// 続きから入った（Session::resume）人が、サーバーの位置へ来たと分かるまで待つ（最後に MovePlayer を送り直した tick・来たと見る距離）。
     /// 待っている間はクライアントの位置を受け入れない（チート対策の設定に関係なく）。12/19 #1601
-    resume_wait: Option<u64>,
+    resume_wait: Option<(u64, f32)>,
 }
 
 /// サーバーがプレイヤーへ送った動き（SetActorMotion）。pk::set_actor_motion から呼ばれる
@@ -166,9 +168,47 @@ impl Env {
         self.touches([eye[0] - HALF_W - e, feet - down, eye[2] - HALF_W - e], [eye[0] + HALF_W + e, feet + 1.8, eye[2] + HALF_W + e], mask)
     }
 
+    /// 体（目の位置から・高さ h）がブロックの箱に重なるか。読んでいない所は重なると見る。
+    /// ピストンで動いている途中の物は、いま体を押している物なので数えない（箱は行き先のマスに丸ごとある）
+    fn body_hits(&self, eye: [f32; 3], h: f32) -> bool {
+        let lo = [eye[0] - HALF_W + 1e-3, eye[1] - EYE + 1e-3, eye[2] - HALF_W + 1e-3];
+        let hi = [eye[0] + HALF_W - 1e-3, eye[1] - EYE + h - 1e-3, eye[2] + HALF_W - 1e-3];
+        let c = |v: f32| v.floor() as i32;
+        // 柵など 1 より高い箱があるので、1 つ下のマスから
+        (c(lo[0])..=c(hi[0])).any(|x| {
+            (c(lo[2])..=c(hi[2])).any(|z| {
+                (c(lo[1]) - 1..=c(hi[1])).any(|y| {
+                    let Some(rid) = self.rid([x, y, z]) else { return true };
+                    if bc::get(rid) & bc::MOVING != 0 {
+                        return false;
+                    }
+                    let o = [x as f32, y as f32, z as f32];
+                    match bc::info(rid) {
+                        Some(i) => i.boxes.iter().any(|b| (0..3).all(|k| lo[k] < o[k] + b[k + 3] && hi[k] > o[k] + b[k])),
+                        // 知らないブロックは丸ごと
+                        None => (0..3).all(|k| lo[k] < o[k] + 1.0 && hi[k] > o[k]),
+                    }
+                })
+            })
+        })
+    }
+
+    /// ピストンで動いている途中の物に載っている（足がそのマスの中か、すぐ上）
+    fn on_moving(&self, eye: [f32; 3]) -> bool {
+        let feet = eye[1] - EYE;
+        let c = |v: f32| v.floor() as i32;
+        (c(eye[0] - HALF_W + 1e-3)..=c(eye[0] + HALF_W - 1e-3)).any(|x| {
+            (c(eye[2] - HALF_W + 1e-3)..=c(eye[2] + HALF_W - 1e-3)).any(|z| (c(feet - 0.1)..=c(feet + 0.01)).any(|y| self.cls([x, y, z]) & bc::MOVING != 0))
+        })
+    }
+
     /// 足もとに立てる物がある（ブロックの箱の上面か、乗れるエンティティ）
     fn on_ground(&self, eye: [f32; 3]) -> bool {
         let feet = eye[1] - EYE;
+        // 奈落の床（クライアントにだけある見えない岩盤）。宙に浮いていると見ると、20 tick で落ちる前の所へ戻してしまい、奈落で死なない
+        if (feet - crate::world::terrain_gen::void_floor(self.dim)).abs() <= 0.1 {
+            return true;
+        }
         let (x0, x1, z0, z1) = (eye[0] - HALF_W - 0.02, eye[0] + HALF_W + 0.02, eye[2] - HALF_W - 0.02, eye[2] + HALF_W + 0.02);
         for x in x0.floor() as i32..=x1.floor() as i32 {
             for z in z0.floor() as i32..=z1.floor() as i32 {
@@ -354,14 +394,90 @@ fn pull_fix_now(off: f32) -> bool {
 }
 
 /// 上へ引き上げた床が上がり切ったとき（redstone::shove）: 追い越された人へ、次の入力を待たずに直しを送る
-pub fn pulled_up(s: &mut Session) {
+pub fn pulled_up(s: &mut Session, shared: &Shared) {
     // テレポートの着く前は、クライアントの位置が前の場所のまま
     if s.ac.mv.await_tp.is_some() || !pull_fix_now(s.client_pos[1] - s.position[1]) {
         return;
     }
-    let pk = crate::proto::packets_cmd::correct_player_move(shove_eye(s.position), [0.0, -0.0784, 0.0], s.pitch, s.yaw, true, s.client_tick);
-    s.queue(pk);
+    send_fix(s, shared, s.position, 1, s.client_tick);
+}
+
+/// 直し（CorrectPlayerMovePrediction）を送る。eye = サーバーの位置・ax = 押した軸・ctick = 直す入力の tick。
+/// 横の位置は、通知が届くまでの間は線の上（pushline.rs）。体が入り、床のある所だけ
+pub fn send_fix(s: &mut Session, shared: &Shared, eye: [f32; 3], ax: usize, ctick: u64) {
+    let mut to = eye;
+    if let Some(v) = s.push_line.at() {
+        let h = s.body.height();
+        if let Some(env) = Env::read(shared, s.dim, eye, [v[0], eye[1], v[1]]) {
+            let q = s.push_line.aim([eye[0], eye[2]], |q| {
+                let e = with_xz(eye, q, ax);
+                !env.body_hits(e, h) && (ax != 1 || env.on_moving(e) || env.on_ground(e))
+            });
+            to = with_xz(eye, q, ax);
+        }
+    }
+    let v = s.push_line.speed();
+    s.queue(crate::proto::packets_cmd::correct_player_move(shove_eye(to), [v[0], -0.0784, v[1]], s.pitch, s.yaw, true, ctick));
+    s.push_line.corrected(s.tick);
     s.shove_fix = s.tick;
+}
+
+/// 横の位置を q に替える（押した軸はそのまま）
+pub fn with_xz(p: [f32; 3], q: [f32; 2], ax: usize) -> [f32; 3] {
+    [if ax == 0 { p[0] } else { q[0] }, p[1], if ax == 2 { p[2] } else { q[1] }]
+}
+
+/// 歩く速さの倍率（効果・スクリプトが変えた値。ふつう 1）
+fn walk_mult(b: &crate::game::survival::Body) -> f32 {
+    let fx = &b.effects;
+    let mut m = (1.0 + 0.2 * fx.level(effects::SPEED) as f32) * (1.0 - 0.15 * fx.level(effects::SLOWNESS) as f32).max(0.15);
+    // スクリプトが速さの元を変えたとき（setCurrentValue）は、その分だけ速くてよい
+    if let Some(b) = fx.move_base {
+        m *= (b / 0.1).max(0.0);
+    }
+    // 値そのものを書いたとき（効果は掛からない）
+    if let Some(v) = fx.move_set {
+        m = (v / 0.1).max(0.0);
+    }
+    m
+}
+
+/// ピストンの通知に、歩いた分の見積もり（pushline.rs）を使ってよいか。歩き以外で動いている・移動の届くのを待っている間は使わない
+pub fn line_ok(s: &Session) -> bool {
+    let st = &s.ac.mv;
+    let flying = s.body.gliding || s.body.age < s.body.spin_until + 10 || s.tick < st.flung_until;
+    let waiting = st.tp_sent || st.tp_strict && st.await_tp.is_some() || st.resume_wait.is_some() || s.dim_changing.is_some();
+    !(s.dead || s.body.riding.is_some() || s.block_seat.is_some() || flying || waiting)
+}
+
+/// 入力が届いた: 歩いた分の線を進める（位置を決める前に呼ぶ）。c = 客の申告
+pub fn line_input(s: &mut Session, shared: &Shared, c: [f32; 3], yaw: f32, mv: [f32; 2], flags: u128) {
+    // 数でない・大きすぎる値は使わない（位置はこのあと on_input も断る）
+    let bad = c.iter().chain(&mv).chain([&yaw]).any(|v| !v.is_finite() || v.abs() > 3.0e7);
+    if bad || !line_ok(s) {
+        s.push_line.clear();
+    }
+    if bad {
+        return;
+    }
+    s.push_line.check(s.position);
+    let (sin, cos) = yaw.to_radians().sin_cos();
+    let mut wish = [mv[0] * cos - mv[1] * sin, mv[1] * cos + mv[0] * sin];
+    let l = wish[0].hypot(wish[1]);
+    if l > 1.0 {
+        wish = wish.map(|v| v / l);
+    }
+    let has = |f: u32| flags & (1u128 << f) != 0;
+    let mult = walk_mult(&s.body);
+    let leap = if has(input::START_JUMPING) && s.body.sprinting { [-sin * 0.2, cos * 0.2] } else { [0.0; 2] };
+    // 線がある間だけ、まわりのブロックを読む。高さはサーバーの位置（押した先）
+    let (y, h, tick) = (s.position[1], s.body.height(), s.tick);
+    let at = s.push_line.at().map(|v| [v[0], y, v[1]]);
+    let env = at.and_then(|e| Env::read(shared, s.dim, e, e));
+    let swims = at.zip(env.as_ref()).is_some_and(|(e, env)| env.body_touches(e, 0.0, 0.0, bc::LIQUID | bc::CLIMB));
+    let off = has(input::START_JUMPING) || s.body.flying || swims;
+    let m = super::pushline::Step { wish, leap, run: s.body.sprinting, off, ground: has(input::VERTICAL_COLLISION), mult };
+    s.push_line.input(c, m, tick, |q| env.as_ref().is_some_and(|e| !e.body_hits([q[0], y, q[1]], h)));
 }
 
 /// 直しで送る目の位置。BDS 1.26.70.3 は床 + 1.62001 を送る（床 104 で 105.62001）。床 + 1.62 のままだと f32 の丸めで
@@ -556,18 +672,29 @@ fn crossed_guard(shared: &Shared, dim: i32, from: [f32; 3], to: [f32; 3], guards
 /// クライアント）でも、入って 101 tick 目にスクリプトの location.y が前の本体の高さになり、高さで階を決める試験のパックが戻した。
 /// BDS 1.26.70.3 は移動のたびに入り直す（StartGame から）ので、入った直後のスクリプトの位置はいつも保存された位置。前のワールドの位置を
 /// 受け入れる道はない。続きからの人は、MovePlayer を 1 秒ごとに送り直し、来るまで待つ（あきらめない）
-pub fn await_resume(s: &mut Session) {
-    s.ac.mv.resume_wait = Some(s.tick);
+///
+/// going = 入れ替えの前から自分で動いていて、MovePlayer を送っていない（Stash::going）。次に届くのは続きの 1 tick なので、
+/// 落ちている・滑空している人は、最後の 1 tick に動いた距離まで受け入れる。離れていたら、1 秒後に MovePlayer を送る
+pub fn await_resume(s: &mut Session, going: Option<f32>) {
+    s.ac.mv.resume_wait = Some((s.tick, going.map_or(2.5, |v| (v + 0.5).max(2.5))));
+}
+
+/// クライアントがサーバーの位置にいて、自分で動いているとき（送った移動を待っていない・サーバーが動かしていない）、最後の 1 tick に動いた距離
+pub fn going(s: &Session) -> Option<f32> {
+    let m = &s.ac.mv;
+    let own = m.started && !m.tp_sent && m.await_tp.is_none() && m.resume_wait.is_none() && m.server_seen.is_some_and(|p| super::dist3(p, s.position) <= 0.01);
+    let mut t = m.trail.iter().rev();
+    own.then(|| t.next().zip(t.next()).map_or(0.0, |(a, b)| super::dist3(a.1, b.1)))
 }
 
 /// 送られた位置を確かめ、受け入れる位置を返す（戻したときはサーバーの位置）。
 pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128, ctick: u64) -> [f32; 3] {
     let c = cfg();
     // 続きから入った人がまだ前の位置にいる（上の await_resume）: サーバーの位置のまま。来たら、そこから数え直す
-    if let Some(sent) = s.ac.mv.resume_wait {
+    if let Some((sent, near)) = s.ac.mv.resume_wait {
         let tick = s.tick;
         let target = s.position;
-        if s.dim_changing.is_none() && client.iter().all(|v| v.is_finite()) && super::dist3(client, target) <= 2.5 + c.acceptance {
+        if s.dim_changing.is_none() && client.iter().all(|v| v.is_finite()) && super::dist3(client, target) <= near + c.acceptance {
             let st = &mut s.ac.mv;
             st.resume_wait = None;
             st.await_tp = None;
@@ -578,7 +705,7 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
             return client;
         }
         if s.dim_changing.is_none() && tick.saturating_sub(sent) >= 20 {
-            s.ac.mv.resume_wait = Some(tick);
+            s.ac.mv.resume_wait = Some((tick, near));
             s.queue(crate::proto::packets::move_player_mode(s.runtime_id, target, s.pitch, s.yaw, s.yaw, 1, s.tick));
         }
         return target;
@@ -597,6 +724,10 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
         Some(seen) => super::dist3(seen, s.position) > 0.01,
         None => !s.ac.mv.started,
     };
+    // 今いる所への移動: 待つものは無い（印を残すと、次に来る別の動き＝ピストンの押しなどを移動と見る）
+    if !moved_by_server {
+        s.ac.mv.tp_sent = false;
+    }
     // クリエイティブ・スペクテイターも、送った移動を受け取るまでは元の所を受け入れない（動きの検査はしない）
     let free = matches!(s.game_mode, 1 | 6) && !(s.ac.mv.started && (s.ac.mv.await_tp.is_some() || moved_by_server && s.ac.mv.tp_sent));
     let exempt = free || s.dead || s.body.riding.is_some() || s.block_seat.is_some() || s.body.sleeping.is_some() || s.dim_changing.is_some();
@@ -609,8 +740,11 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
         return client;
     }
     // 足もとのチャンクがまだクライアントに届いていない（地形を作っている・読み出している途中）: クライアントは届くまで
-    // 宙で止まる・届いた地形の上へ押し戻されるので、落ちない・壁の中・速さを数えない（12/18 #1545 資源3: 新しい地形をよく作る）
-    if !moved_by_server && s.ac.mv.await_tp.is_none() && s.chunk_waiting((client[0].floor() as i32) >> 4, (client[2].floor() as i32) >> 4) {
+    // 宙で止まる・届いた地形の上へ押し戻されるので、落ちない・壁の中・速さを数えない（12/18 #1545 資源3: 新しい地形をよく作る）。
+    // 1 tick に動ける長さ（下の「瞬間移動」）は、届いていなくても見る
+    let st_last = s.ac.mv.last;
+    let k = if ctick > s.ac.mv.last_ctick && s.ac.mv.last_ctick > 0 { (ctick - s.ac.mv.last_ctick).clamp(1, 20) as f32 } else { 1.0 };
+    if !moved_by_server && s.ac.mv.await_tp.is_none() && super::dist3(client, st_last) <= 10.0 * k && s.chunk_waiting((client[0].floor() as i32) >> 4, (client[2].floor() as i32) >> 4) {
         let st = &mut s.ac.mv;
         st.reset_at(client, tick);
         st.last_ctick = ctick;
@@ -682,8 +816,6 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
             }
         }
     }
-    let st_last = s.ac.mv.last;
-    let k = if ctick > s.ac.mv.last_ctick && s.ac.mv.last_ctick > 0 { (ctick - s.ac.mv.last_ctick).clamp(1, 20) as f32 } else { 1.0 };
     s.ac.mv.last_ctick = ctick;
     let dh = hdist(client, st_last);
     let dy = client[1] - st_last[1];
@@ -701,9 +833,7 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
         return client;
     };
     let fx = &s.body.effects;
-    let (speed, slow, jump, lev, slowfall) = (
-        fx.level(effects::SPEED),
-        fx.level(effects::SLOWNESS),
+    let (jump, lev, slowfall) = (
         fx.level(effects::JUMP_BOOST),
         fx.level(effects::LEVITATION),
         fx.level(effects::SLOW_FALLING),
@@ -718,6 +848,10 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
         st.imp_v = st.imp_v.max(v[1].max(0.0) * 1.3 + 0.2);
         st.imp_until = tick + 40;
         st.sim_vy = st.sim_vy.max(v[1]);
+        if v[0].hypot(v[2]) > 0.05 {
+            st.flung_until = tick + 20;
+            s.push_line.clear();
+        }
     }
     let st = &mut s.ac.mv;
     if tick >= st.imp_until {
@@ -741,15 +875,7 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
     let jumping = flags & ((1u128 << input::JUMPING) | (1u128 << input::START_JUMPING)) != 0 || (ground_old && dy > 0.1);
 
     // ---- 水平: 出せる速さの上限（バニラと同じ式: 速さ × 摩擦 × 0.91 + 加速） ----
-    let mut mult = (1.0 + 0.2 * speed as f32) * (1.0 - 0.15 * slow as f32).max(0.15);
-    // スクリプトが速さの元を変えたとき（setCurrentValue）は、その分だけ速くてよい
-    if let Some(b) = s.body.effects.move_base {
-        mult *= (b / 0.1).max(0.0);
-    }
-    // 値そのものを書いたとき（効果は掛からない）
-    if let Some(v) = s.body.effects.move_set {
-        mult = (v / 0.1).max(0.0);
-    }
+    let mut mult = walk_mult(&s.body);
     if below & bc::SOUL != 0 && soul > 0 {
         mult *= 1.0 + 0.45 * soul as f32;
     }
@@ -943,6 +1069,7 @@ fn correct(s: &mut Session, mode: Mode, to: [f32; 3], kind: &'static str, detail
 /// PlayerAuthInput を処理し終えたら呼ぶ（このあとサーバーが動かしたら、次の入力で分かる）
 pub fn after_input(s: &mut Session) {
     let p = s.position;
+    s.push_line.mark(p);
     s.ac.mv.server_seen = Some(p);
     if s.ac.mv.await_tp.is_none() {
         s.ac.mv.last = p;
@@ -1121,5 +1248,8 @@ mod tests {
         assert!(!env.on_ground([2.0, 86.0 + EYE, 2.0]));
         // 石の床
         assert!(env.on_ground([1.5, 71.0 + EYE, 1.5]));
+        // 奈落の床（ブロックは無いが、クライアントはここで止まる）。その上と下は宙
+        assert!(env.on_ground([0.5, -104.0 + EYE, 0.5]));
+        assert!(!env.on_ground([0.5, -103.5 + EYE, 0.5]) && !env.on_ground([0.5, -110.0 + EYE, 0.5]));
     }
 }

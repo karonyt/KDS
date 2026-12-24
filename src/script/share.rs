@@ -13,13 +13,15 @@
 //! KARO_SCRIPT_SHARE=0 で止める。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rquickjs::{Ctx, Persistent, Value};
 
 thread_local! {
     /// ハッシュ → 作った物（同じ runtime のどの文脈へも戻せる）。runtime より先に捨てる（clear）
     static VALS: RefCell<HashMap<String, Persistent<Value<'static>>>> = RefCell::new(HashMap::new());
+    /// 準備だけの起動（script::warm）: 動かさないので VALS は空のまま。前のパックまでに出た物を、動かして作った物とみなす
+    static WARM: RefCell<Option<(HashSet<String>, HashSet<String>)>> = const { RefCell::new(None) };
 }
 
 /// これより小さい物は共有しない
@@ -39,7 +41,17 @@ pub(crate) fn put<'js>(ctx: &Ctx<'js>, h: String, v: Value<'js>) {
 }
 
 fn has(h: &str) -> bool {
-    VALS.with(|v| v.borrow().contains_key(h))
+    VALS.with(|v| v.borrow().contains_key(h)) || WARM.with(|w| w.borrow().as_ref().is_some_and(|(done, _)| done.contains(h)))
+}
+
+/// 準備だけの起動で、次のパックへ進む。ここまでのパックの物は、ほんとうの起動では作り終えている
+/// （書き換えた後の中身が、ほんとうの起動と 1 文字も違わないようにする。違うと翻訳ずみを使えない）
+pub(crate) fn warm_next() {
+    WARM.with(|w| {
+        let mut w = w.borrow_mut();
+        let (done, now) = w.get_or_insert_default();
+        done.extend(now.drain());
+    });
 }
 
 /// runtime を捨てる前に呼ぶ（Persistent が残っていると QuickJS が止まる）
@@ -47,9 +59,9 @@ pub(crate) fn clear() {
     let _ = VALS.try_with(|v| v.borrow_mut().clear());
 }
 
-/// 共有した数（ログ用）
+/// 共有した数（ログ用。"memo" は索引の入れ物なので数えない）
 pub(crate) fn count() -> usize {
-    VALS.with(|v| v.borrow().len())
+    VALS.with(|v| v.borrow().keys().filter(|k| *k != "memo").count())
 }
 
 fn hash(s: &str) -> String {
@@ -201,6 +213,7 @@ pub(crate) fn transform(pack: &str, src: String) -> String {
                                     let nl = "\n".repeat(lit.matches('\n').count());
                                     out.push_str(&format!("{kw}{name} = globalThis.__karo_share({hs:?}, {path:?});{nl}"));
                                 } else {
+                                    WARM.with(|w| w.borrow_mut().as_mut().map(|(_, now)| now.insert(hs.clone())));
                                     // 関数で包むと、その関数が元の文字の写しを持つので、式のまま渡す
                                     out.push_str(&format!("{kw}{name} = globalThis.__karo_share({hs:?}, {path:?}, {lit});"));
                                 }
@@ -244,6 +257,27 @@ mod tests {
         assert!(!is_plain_literal("[\n\tf(1)\n]"));
         assert!(!is_plain_literal("[\n\t() => 1\n]"));
         assert!(!is_plain_literal("[`a${b}`]"));
+    }
+
+    /// 準備だけの起動（何も動かさない）でも、書き換えたあとの中身がほんとうの起動と同じ（違うと翻訳ずみを使えない）
+    #[test]
+    fn warm_gives_the_same_text() {
+        let big = format!("[\n{}\n]", "\t[\"k\", [\"v\"], []],\n".repeat(5000));
+        let src = format!("//#region ../localization/catalog/all.js\nvar all_default = {big};\n\n//#endregion\nf(all_default);\n");
+        let rt = rquickjs::Runtime::new().unwrap();
+        let c = rquickjs::Context::full(&rt).unwrap();
+        let real = c.with(|c| {
+            let a = transform("a", src.clone());
+            put(&c, hash(&big), rquickjs::Value::new_int(c.clone(), 1));
+            [a, transform("b", src.clone()), transform("c", src.clone())]
+        });
+        clear();
+        let warm = ["a", "b", "c"].map(|p| {
+            warm_next();
+            transform(p, src.clone())
+        });
+        assert_eq!(real, warm);
+        assert!(real[0].len() > real[1].len() && real[1] == real[2]);
     }
 
     #[test]

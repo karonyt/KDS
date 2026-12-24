@@ -10,16 +10,13 @@
     const S = "@minecraft/server", UI = "@minecraft/server-ui", NET = "@minecraft/server-net", ADM = "@minecraft/server-admin", GT = "@minecraft/server-gametest";
     // 担当ごとの部品が足すクラス・関数（exportApi）と、world などの値（exportObj）。90-modules.js が手で作ったものに重ねて使う
     // パックの間で同じデータ（翻訳の表など）を 1 つにする（share.rs が読み込むときに置き換える）。深く freeze して共有する
+    // 渡ってくるのは、文字の並びで確かめたただのデータだけ（share.rs の is_plain_literal。関数・getter・輪は無い）
     function deepFreeze(root) {
         const stack = [root];
         while (stack.length) {
             const o = stack.pop();
-            if (o === null || (typeof o !== "object" && typeof o !== "function") || Object.isFrozen(o)) continue;
+            for (const v of Array.isArray(o) ? o : Object.values(o)) if (v !== null && typeof v === "object") stack.push(v);
             Object.freeze(o);
-            for (const k of Reflect.ownKeys(o)) {
-                const d = Object.getOwnPropertyDescriptor(o, k);
-                if (d && "value" in d) stack.push(d.value);
-            }
         }
         return root;
     }
@@ -35,6 +32,10 @@
             return v;
         },
     });
+    // 共有したデータから作った索引（翻訳の探し方の表など）も、パックの間で 1 つにする。鍵は __karo_share が返した物（アドオンの localization/runtime.js が使う）
+    let memo = N.shared_get("memo");
+    if (memo === undefined) N.shared_put("memo", memo = new WeakMap());
+    Object.defineProperty(g, "__karo_memo", { value: memo });
     const EXPORT = {}; const EXPORT_OBJ = {}; const exportApi = (mod, o) => Object.assign((EXPORT[mod] ??= {}), o); const exportObj = (mod, o) => Object.assign((EXPORT_OBJ[mod] ??= {}), o);
 
     // ---- console ----

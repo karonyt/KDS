@@ -14,6 +14,11 @@ pub struct BreakState {
     pub inputs: u64,
     /// 始めた時刻（サーバーが重くて tick が遅れても、経った時間ぶんの入力は数える）
     pub at: Option<std::time::Instant>,
+    /// 叩き始め（0）で始めた。長押しで次へ移った（27）ときは偽で、サーバーが時間で壊すのは 1 入力遅い（early）
+    pub fresh: bool,
+    /// 叩き始めたときに要ると見た時間（need_ticks）と、途中でそれが変わったか（持ち替え・跳んだ・着地した・水・採掘速度の効果）
+    pub base: f32,
+    pub changed: bool,
     /// サーバーが時間で壊した（壊そうとした）位置と tick。クライアントの「壊したと予測」（26）は 2 tick ほど遅れて届く。
     /// スクリプトや国の権限で止められてブロックが残ると、その遅れた 26 が「叩いていない」速すぎる破壊に見えるので、ここで見分ける
     pub done: Vec<([i32; 3], u64)>,
@@ -39,7 +44,7 @@ pub fn reach(s: &Session) -> f32 {
     base * cfg().pick_range_scalar
 }
 
-fn block_dist(s: &Session, p: [i32; 3]) -> f32 {
+pub(super) fn block_dist(s: &Session, p: [i32; 3]) -> f32 {
     block_dist_from(s.position, p)
 }
 
@@ -78,14 +83,14 @@ pub fn need_ticks(s: &Session, shared: &Shared, block: u32) -> f32 {
 }
 
 /// 壊し始めた（叩いた・長押しで次へ）
-pub fn start(s: &mut Session, pos: [i32; 3]) {
+pub fn start(s: &mut Session, pos: [i32; 3], fresh: bool) {
     // サーバーが時間で壊した所を、あとの tick にもう一度叩き始めた（置き直した葉などを効率つきのハサミで即壊し）。
     // その「壊したと予測」（26）は遅れて届いたものではないので、late_predict で捨てない。
     // 前は同じ所を 10 tick 以内に壊し直すと 26 を捨て、サーバーの時間の破壊も 26 で取り消して、ブロックが残っていた（12/14）
     let tick = s.tick;
     s.ac.bk.done.retain(|&(p, t)| !(p == pos && tick > t) && tick <= t + 10);
     if s.ac.bk.pos != Some(pos) {
-        s.ac.bk = BreakState { pos: Some(pos), progress: 0.0, started: s.tick, inputs: 0, at: Some(std::time::Instant::now()), done: std::mem::take(&mut s.ac.bk.done) };
+        s.ac.bk = BreakState { pos: Some(pos), progress: 0.0, started: s.tick, inputs: 0, at: Some(std::time::Instant::now()), fresh, base: 0.0, changed: false, done: std::mem::take(&mut s.ac.bk.done) };
     }
 }
 
@@ -125,16 +130,48 @@ pub fn advance(s: &mut Session, shared: &Shared) {
         return;
     }
     let need = need_ticks(s, shared, b);
+    if s.ac.bk.base > 0.0 && (need - s.ac.bk.base).abs() > 1e-3 {
+        s.ac.bk.changed = true;
+    }
     s.ac.bk.progress += if need <= 0.0 { 1.0 } else { 1.0 / need };
 }
 
-/// サーバーの数えで壊れる頃か（2 tick の遅れは許す）
-pub fn server_done(s: &Session, shared: &Shared) -> bool {
+/// 統合版でサーバーが時間で壊す tick。叩き始めの入力を 0 として、切り上げた必要な時間から何入力早く壊すか。
+/// BDS 1.26.70.3 で測った（12/23）: 叩き始め（0）は 1 入力早く（ネザライト＋効率 V の石 1.3 → 1・石炭 2.6 → 2、ダイヤの石 5.6 → 5、
+/// 素手の土 15 → 14）、長押しで次のブロックへ移った分（27）はそれより 1 入力遅い（2・3・6・15）。
+/// 前はどちらも 2 早く、クライアントが自分で掘り終わる前にブロックが消えていた。クライアントは自分で掘り終えたときだけ間
+/// （6 tick。https://minecraft.wiki/w/Breaking ）を置くので、間が無くなって続けて掘る速さが急に上がる（#1545。本番の記録でも、
+/// 同じ人の石が BDS の頃は 1 秒 2〜3 個、KDS では 4〜8 個になる秒が混ざっていた）
+pub fn early(fresh: bool) -> u64 {
+    fresh as u64
+}
+
+/// 叩き始めてからの時間だけで見て、サーバーが壊す頃か（need は切り上げた tick）
+pub fn time_up(tick: u64, start: u64, need: u64, early: u64) -> bool {
+    tick + early >= start + need
+}
+
+/// サーバーが壊す頃か。途中で掘る速さが変わったら（持ち替え・跳んだ・着地した・水・採掘速度の効果）、始めに決めた時間は
+/// 当てはまらないので、入力ごとの進みだけで見る。BDS 1.26.70.3 で測った（12/24）: 手で 4 入力叩いてダイヤのツルハシに持ち替えた石は
+/// 9 入力目で壊れ、ツルハシで 5 入力叩いて手に持ち替えた石炭鉱石は壊れない。ダイヤのツルハシの石は、ずっと浮いていると 28（地上の 5 倍。
+/// https://minecraft.wiki/w/Breaking ）、跳んですぐ叩き始めて着地すると 15、ゆっくり落ちながらだと 20 入力目（地上は 5）。
+/// 前は始めの時間のまま壊し、地上で叩き始めて跳ぶとクライアントより早く、跳んで叩き始めると着地しても遅かった
+pub fn due(changed: bool, by_time: bool, by_progress: bool, count: bool) -> bool {
+    if changed { by_progress } else { by_time || count && by_progress }
+}
+
+/// サーバーの数えで壊れる頃か（early tick だけ早く終わったと見る。統合版は early()）
+pub fn server_done(s: &Session, shared: &Shared, early: f32) -> bool {
     let Some(p) = s.ac.bk.pos else { return false };
     let Some(w) = shared.world() else { return false };
     let b = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
     let need = need_ticks(s, shared, b).max(1.0);
-    s.ac.bk.progress + 2.0 / need >= 1.0
+    progress_done(s.ac.bk.progress, need, early)
+}
+
+/// 進み（叩き始めの次の入力から 1 / need ずつ）で見て、壊す頃か。1/need を足していく丸めの分だけゆるめる
+fn progress_done(progress: f32, need: f32, early: f32) -> bool {
+    progress + early / need >= 1.0 - 1e-4
 }
 
 /// 壊したと言ってきた（26 = 壊したと予測・13 = クリエイティブで壊す・UseItem 2）。受け入れるか。
@@ -239,4 +276,59 @@ pub fn may_use_on(s: &mut Session, shared: &Shared, pos: [i32; 3], face: u8, cli
         return !enforce;
     }
     true
+}
+
+#[cfg(test)]
+mod dig_time_tests {
+    use super::*;
+
+    /// 始めの入力を 0 として、サーバーが壊す入力の番号（時間の数え・進みの数え）
+    fn broken_at(need: f32, fresh: bool) -> (u64, u64) {
+        let e = early(fresh);
+        let by_time = (0..).find(|&k| time_up(100 + k, 100, need.ceil() as u64, e)).unwrap();
+        let mut progress = 0.0f32;
+        let mut k = 0;
+        while !progress_done(progress, need, e as f32) {
+            progress += 1.0 / need;
+            k += 1;
+        }
+        (by_time, k)
+    }
+
+    /// BDS 1.26.70.3 で測った番号（硬さ × 1.5 × 20 ÷ 速さ）。叩き始め（0）・長押しで次へ（27）
+    #[test]
+    fn server_breaks_when_bds_does() {
+        for (what, need, want) in [
+            ("ネザライト 効率 V の石", 45.0 / 35.0, 1),
+            ("ネザライト 効率 V の石炭鉱石", 90.0 / 35.0, 2),
+            ("ダイヤの石", 45.0 / 8.0, 5),
+            ("ダイヤの石炭鉱石", 90.0 / 8.0, 11),
+            ("素手の土", 15.0, 14),
+        ] {
+            assert_eq!(broken_at(need, true), (want, want), "{what}");
+            assert_eq!(broken_at(need, false), (want + 1, want + 1), "{what} 長押しで次へ");
+        }
+        assert_eq!(broken_at(1.0, true), (0, 0), "すぐ壊れる物");
+    }
+
+    /// 途中で掘る速さが変わったとき（need = 入力ごとの必要な時間。始めの入力を 0 とする）。BDS 1.26.70.3 で測った番号
+    #[test]
+    fn change_of_speed_counts_by_progress() {
+        let broken = |need: &dyn Fn(u64) -> f32| {
+            let (start, mut progress, mut changed) = (need(0), 0.0f32, false);
+            (1..=36u64).find(|&k| {
+                changed |= need(k) != start;
+                progress += 1.0 / need(k);
+                due(changed, time_up(k, 0, start.ceil() as u64, early(true)), progress_done(progress, need(k), early(true) as f32), false)
+            })
+        };
+        assert_eq!(broken(&|k| if k <= 4 { 150.0 } else { 45.0 / 8.0 }), Some(9), "手 → ダイヤのツルハシで石");
+        assert_eq!(broken(&|k| if k <= 5 { 90.0 / 8.0 } else { 300.0 }), None, "ダイヤのツルハシ → 手で石炭鉱石");
+        assert_eq!(broken(&|_| 90.0 / 8.0), Some(11), "持ち替えない");
+        let (land, air) = (45.0 / 8.0, 45.0 / 8.0 * 5.0);
+        assert_eq!(broken(&|_| air), Some(28), "ずっと浮いている");
+        assert_eq!(broken(&|k| if k <= 12 { air } else { land }), Some(15), "跳んで叩き始めて着地");
+        assert_eq!(broken(&|k| if k <= 18 { air } else { land }), Some(20), "ゆっくり落ちて着地");
+        assert_eq!(broken(&|k| if k == 0 || k > 12 { land } else { air }), Some(15), "地上で叩き始めて跳ぶ");
+    }
 }

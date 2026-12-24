@@ -27,6 +27,8 @@ pub struct Primed {
     viewers: HashSet<ConnId>,
     /// /kill などで消された（次の tick に爆発せずに消える）
     pub gone: bool,
+    /// 前の本体から引き継いだ（あとから入ってくる人にも見せる）
+    resumed: bool,
 }
 
 const SIZE: f32 = 0.98;
@@ -133,12 +135,33 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>,
     let rid = shared.next_entity_id();
     let (cx, cz) = ((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
     let viewers: HashSet<ConnId> = sessions.iter().filter(|(_, o)| o.state == State::InGame && o.wants_chunk_in(dim, cx, cz)).map(|(&i, _)| i).collect();
-    let t = Primed { rid, pos, vel, fuse, dim, on_ground: false, sent_pos: pos, viewers, gone: false };
+    let t = Primed { rid, pos, vel, fuse, dim, on_ground: false, sent_pos: pos, viewers, gone: false, resumed: false };
     send_to(out, &t.viewers, &add_packet(&t));
     send_to(out, &t.viewers, &ignite_packet(&t));
     crate::script::events::other_spawned(rid, "minecraft:tnt", pos, dim);
     m.tnt.insert(rid, t);
     rid
+}
+
+/// 入れ替えで次の本体へ渡す形（古いものから。爆発の順のため）
+pub fn to_nbt(m: &Mobs) -> Vec<Compound> {
+    let mut v: Vec<&Primed> = m.tnt.values().filter(|t| !t.gone).collect();
+    v.sort_unstable_by_key(|t| t.rid);
+    let one = |t: &Primed| {
+        let mut c = in_flight_nbt("tnt", t.dim, t.pos, t.vel);
+        c.insert("Fuse", Value::Int(t.fuse as i32));
+        c
+    };
+    v.into_iter().map(one).collect()
+}
+
+/// 前の本体で火のついていた TNT を、残りの導火線から続ける（今の次元で）
+pub fn resume(m: &mut Mobs, shared: &Shared, c: &Compound) -> bool {
+    let f3 = crate::game::entities::nbt_f3;
+    let (Some(pos), Some(vel), Some(fuse)) = (f3(c, "Pos"), f3(c, "Motion"), c.int("Fuse")) else { return false };
+    let rid = shared.next_entity_id();
+    m.tnt.insert(rid, Primed { rid, pos, vel, fuse: fuse.max(0) as u32, dim: crate::game::dim::current(), on_ground: false, sent_pos: pos, viewers: HashSet::new(), gone: false, resumed: true });
+    true
 }
 
 /// ブロックの位置 p の TNT に火をつけて出す（ブロックは呼ぶ側で消してあること）。導火線の音（LevelEvent 1005）つき。
@@ -204,6 +227,12 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
         for t in tnt.values_mut() {
             let _dim = crate::game::dim::enter(t.dim);
             let terrain = if t.dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(t.dim).max(1) - 1] };
+            if t.resumed {
+                for i in newcomers(sessions, &mut t.viewers, t.dim, t.pos) {
+                    out.push(i, add_packet(t));
+                    out.push(i, ignite_packet(t));
+                }
+            }
             t.vel[1] -= 0.04;
             let mv = physics::move_box(terrain, shared, t.pos, SIZE, SIZE, t.vel, buf, false);
             // ぶつかった軸の速さは消す
@@ -219,7 +248,8 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
             if t.on_ground {
                 t.vel = [t.vel[0] * 0.7, t.vel[1] * -0.5, t.vel[2] * 0.7];
             }
-            if t.pos[1] < -128.0 {
+            // 奈落（真ん中が下限の 16 マス下より下）では、爆発せずに消える
+            if crate::world::terrain_gen::in_void(t.center()[1]) {
                 t.fuse = 0;
             }
             t.fuse = t.fuse.saturating_sub(1);
@@ -251,7 +281,7 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
         crate::script::events::owner_gone(rid);
         send_to(out, &t.viewers, &pk::remove_actor(t.rid as i64));
         let _dim = crate::game::dim::enter(t.dim);
-        if t.pos[1] < -128.0 {
+        if crate::world::terrain_gen::in_void(t.center()[1]) {
             continue;
         }
         if !explodes {
@@ -265,4 +295,43 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
         m.boom_tnt = false;
     }
     send_boom_blocks(m, sessions, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 引き継ぎのファイルを通しても、導火線の残り・位置・速さは同じまま続く
+    #[test]
+    fn primed_tnt_goes_on_after_handoff() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let file = std::env::temp_dir().join(format!("karo-tnt-{}.nbt", std::process::id()));
+        let run = |swap_at: u32| {
+            let mut e = Entities::default();
+            spawn(&mut e.mobs, &sh, &HashMap::new(), &mut Outbox::new(), &mut Rng::new(), [4.5, -58.0, -7.5], FUSE, Some([0.02, 0.2, -0.01]));
+            for t in 0..70 {
+                if t == swap_at {
+                    assert_eq!(e.handoff_save(&file, &sh, true, &[]).unwrap(), 1);
+                    e = Entities::default();
+                    assert_eq!(e.handoff_load(&file, &sh, &mut vec![]), 1);
+                }
+                let mut m = std::mem::take(&mut e.mobs);
+                tick(&mut m, &mut e, &sh, &mut HashMap::new(), &mut Outbox::new(), &mut Rng::new(), 2);
+                e.mobs = m;
+            }
+            let t = e.mobs.tnt.values().next().unwrap();
+            (t.fuse, t.pos, t.vel)
+        };
+        let straight = run(u32::MAX);
+        assert_eq!(straight.0, FUSE - 70);
+        for t in [0, 1, 12, 69] {
+            assert_eq!(run(t), straight, "{t} tick 目に入れ替え");
+        }
+        // 止めるとき（items = false）は渡さない
+        let mut e = Entities::default();
+        spawn(&mut e.mobs, &sh, &HashMap::new(), &mut Outbox::new(), &mut Rng::new(), [4.5, -58.0, -7.5], FUSE, None);
+        assert_eq!(e.handoff_save(&file, &sh, false, &[]).unwrap(), 0);
+        let _ = std::fs::remove_file(&file);
+    }
 }

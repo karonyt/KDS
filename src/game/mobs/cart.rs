@@ -7,8 +7,8 @@
 //! - パワードレール（golden_rail）: 電気が来ていれば 0.06 ずつ速く、止まっていれば壁と反対へ 0.02 押し出す。来ていなければ半分にして止める。
 //! - ディテクターレール: 上にトロッコがいる間 rail_data_bit = 信号 15（redstone の感圧板と同じ仕組み。トロッコだけを数える）。
 //! - アクティベーターレール（電気あり）: 乗っている人を降ろす・ホッパー付きを止める（電気なしで戻す）・TNT 付きに火をつける（80 tick）。
-//! - レールが途切れたら外れて、ふつうの体の動き（重さ・地面の摩擦）。まっすぐの行き止まりが不透明な壁なら跳ね返り、透明なら止まる。
-//! - ぶつかる: トロッコどうしは速さを入れ替える。速いトロッコはモブを押しのける。人が歩いて当たると押される。
+//! - レールが途切れたら外れて、ふつうの体の動き（重さ・地面の摩擦）。行き止まりが壁なら手前で止まる（下り坂・カーブの先は抜けて埋まる）。
+//! - ぶつかる: トロッコどうしは速さを入れ替える。速いトロッコはモブを押しのける。人・モブに当たると押される（push.rs）。
 //!
 //! 付きのトロッコ:
 //! - チェスト（27）・ホッパー（5）: 触ると開く（ride.rs の interact_inventory。窓の種類 10・11）。中身は ChestItems で保存、壊すと落とす。
@@ -26,7 +26,7 @@ use super::{send_to, Mobs};
 use crate::game::entities::Entities;
 use crate::game::items::Rng;
 use crate::game::players::Outbox;
-use crate::game::session::{Session, Shared, State};
+use crate::game::session::{Session, Shared};
 use crate::nethernet::server::ConnId;
 use std::collections::HashMap;
 
@@ -44,7 +44,7 @@ const EXITS: [[[i32; 3]; 2]; 10] = [
     [[0, 0, -1], [1, 0, 0]],   // 9 北と東
 ];
 const SLOPE: f32 = 0.0078125;
-const MAX: f32 = 0.4;
+pub(super) const MAX: f32 = 0.4;
 /// TNT 付きトロッコの導火線（アクティベーターレール）
 pub const TNT_FUSE: i32 = 80;
 
@@ -102,6 +102,8 @@ pub fn rail_y(b: [i32; 3], shape: u8, x: f32, z: f32) -> f32 {
 
 /// レールのブロックの高さから、トロッコの位置までの高さ
 const RAIL_UP: f32 = 0.5;
+/// レールの外のトロッコの、体の底から位置までの高さ（hull::base_offset と同じ）
+const OFF_UP: f32 = 0.35;
 
 fn hyp(v: [f32; 2]) -> f32 {
     (v[0] * v[0] + v[1] * v[1]).sqrt()
@@ -112,10 +114,25 @@ fn solid(t: &mut Terrain, sh: &Shared, p: [i32; 3]) -> bool {
     rail_of(sh, h).is_none() && !t.boxes(sh, p).is_empty()
 }
 
-/// 光を通さない固いブロックか（跳ね返る壁。ガラスなど透明な物は止まるだけ）。diffuse が無い・15 なら不透明（blocks/place.rs の opaque と同じ）
-fn opaque(t: &mut Terrain, sh: &Shared, p: [i32; 3]) -> bool {
-    let h = t.block(sh, p);
-    solid(t, sh, p) && sh.tables.blocks.get(&h).map(|b| b.diffuse.unwrap_or(15) == 15).unwrap_or(true)
+/// レールの上の摩擦（1 tick に速さへ掛ける。動く前に掛かる）。BDS 1.26.70.3 12/23 #1560・gt-ops/src/CpS2.js: 空・TNT 0.96、誰かが乗ると 0.997、
+/// チェスト・ホッパー付きは空 0.995 → 満杯 0.98（コンパレーターの強さ 1 つにつき 0.001 減る）
+fn drag(x: &super::Mob, sh: &Shared) -> f32 {
+    if x.seated() > 0 {
+        return 0.997;
+    }
+    let size = match x.def().id.as_str() {
+        "minecraft:chest_minecart" => 27,
+        "minecraft:hopper_minecart" => 5,
+        _ => return 0.96,
+    };
+    let full: f32 = x.inv.iter().flatten().flatten().map(|s| s.count as f32 / sh.tables.max_count(s.id).max(1) as f32).sum();
+    container_drag(full / size as f32)
+}
+
+/// 中身の割合（0〜1）から
+fn container_drag(full: f32) -> f32 {
+    let signal = if full > 0.0 { 1.0 + (full * 14.0).floor() } else { 0.0 };
+    0.98 + (15.0 - signal) * 0.001
 }
 
 /// 動きの結果
@@ -127,7 +144,8 @@ struct Moved {
 }
 
 /// レールの上を 1 tick 進める（b = 今のレール）。純粋な計算（地形は読むだけ）。
-fn rail_move(t: &mut Terrain, sh: &Shared, pos: [f32; 3], vel: [f32; 2], push: [f32; 2], riding: bool, b: [i32; 3], shape: u8, kind: Rail, max: f32) -> Moved {
+#[allow(clippy::too_many_arguments)]
+fn rail_move(t: &mut Terrain, sh: &Shared, pos: [f32; 3], vel: [f32; 2], push: [f32; 2], riding: bool, drag: f32, size: (f32, f32), b: [i32; 3], shape: u8, kind: Rail, max: f32) -> Moved {
     let mut v = vel;
     let old_y = rail_y(b, shape, pos[0], pos[2]);
     // 坂を下る向きへ
@@ -161,6 +179,7 @@ fn rail_move(t: &mut Terrain, sh: &Shared, pos: [f32; 3], vel: [f32; 2], push: [
             v = [v[0] * 0.5, v[1] * 0.5];
         }
     }
+    v = [v[0] * drag, v[1] * drag];
     // レールの線に乗せる
     let fx = |e: [i32; 3]| (b[0] as f32 + 0.5 + e[0] as f32 * 0.5, b[2] as f32 + 0.5 + e[2] as f32 * 0.5);
     let ((x0, z0), (x1, z1)) = (fx(e0), fx(e1));
@@ -177,18 +196,19 @@ fn rail_move(t: &mut Terrain, sh: &Shared, pos: [f32; 3], vel: [f32; 2], push: [
     let k = if riding { 0.75 } else { 1.0 };
     let mv = [(v[0] * k).clamp(-max, max), (v[1] * k).clamp(-max, max)];
     let mut np = [p[0] + mv[0], p[1], p[2] + mv[1]];
-    // 出口を越えるなら、越えた分は出口の向きへ（曲がり角で線から外れない）
-    let step = hyp(mv);
-    for e in [e0, e1] {
-        let (ex, ez) = fx(e);
-        let to = [ex - p[0], ez - p[2]];
-        let dist = hyp(to);
-        if to[0] * mv[0] + to[1] * mv[1] > 0.0 && dist < step {
-            let rem = step - dist;
-            np[0] = ex + e[0] as f32 * rem;
-            np[2] = ez + e[2] as f32 * rem;
-            break;
-        }
+    // ブロックに当たる。箱の底はレールのマスの床の高さ（坂では 1 段上）で、もう重なっているブロックには当たらない（physics::move_cart）。
+    // BDS 1.26.70.3 12/23 #1560・gt-ops/src/CpS.js・CpS2.js:
+    // - 平らなレールの端の石・ガラス: 手前（0.51）で止まる。跳ね返らない（minecraft.wiki「Minecart」は不透明なら跳ね返ると書くが、BDS では止まったまま）
+    // - 坂: 上の段のマス（下りの先なら 1 段上、上りの先なら登った先）に石があれば 0.51 で止まる。下りの先と同じ高さの石は抜けて、中に埋まる
+    // - カーブ: 線に乗せた所でもう重なっているので、先の石を抜けて埋まる（wiki: goes through the block）
+    let hit = super::physics::move_cart(t, sh, p, size.0, size.1, [mv[0], 0.0, mv[1]], &mut vec![]).pos;
+    if (hit[0] - np[0]).abs() > 1e-3 {
+        np[0] = hit[0];
+        v[0] = 0.0;
+    }
+    if (hit[2] - np[2]).abs() > 1e-3 {
+        np[2] = hit[2];
+        v[1] = 0.0;
     }
     let nb = [np[0].floor() as i32, np[2].floor() as i32];
     for e in [e0, e1] {
@@ -199,31 +219,11 @@ fn rail_move(t: &mut Terrain, sh: &Shared, pos: [f32; 3], vel: [f32; 2], push: [
     }
     let found = find(t, sh, np);
     let changed = nb[0] != b[0] || nb[1] != b[2];
-    if found.is_none() && changed {
-        // 行き止まり: 壁なら止まる
-        let wall = [nb[0], (np[1] + 0.0625).floor() as i32, nb[1]];
-        if solid(t, sh, wall) {
-            let yaw = rail_yaw(dx, dz);
-            // 坂（上り・下り）とカーブの先が壁なら、そのまま壁の中へ入る（minecraft.wiki「Minecart」: 上り・下り・カーブで前にブロックが
-            // 置かれていると、トロッコはそのブロックを抜ける。統合版の「トロッコをブロックに埋める」はこれ）。まっすぐ平らなレールの端だけ止まる。
-            // 前は全部止めて押し戻していた（12/17 運営「斜めのレールで体で押し込むと弾かれて埋められない」）。
-            // 高さはレールの端の高さ（上りなら +1.5）のまま。そのあとはレールの外の体の動き（重なっているブロックには当たらない）で埋まる
-            if shape >= 2 {
-                let f = if riding { 0.997 } else { 0.96 };
-                return Moved { pos: [np[0], rail_y(b, shape, np[0], np[2]), np[2]], vel: [v[0] * f, v[1] * f], on_rail: false, yaw };
-            }
-            // まっすぐ平らなレールの端: 不透明で固いブロックなら跳ね返る（向きを逆に）・透明なブロックなら止まる
-            // （minecraft.wiki「Minecart」Collision: "A minecart that reaches the end of a rail up against an opaque solid block bounces back,
-            // but if the block is transparent then it stops."。12/17 運営）。跳ね返りの速さは書いていないので、ふつうの摩擦だけ掛ける（Claude の判断）
-            if opaque(t, sh, wall) {
-                let f = if riding { 0.997 } else { 0.96 };
-                return Moved { pos: [p[0], old_y, p[2]], vel: [-v[0] * f, -v[1] * f], on_rail: true, yaw };
-            }
-            return Moved { pos: [p[0], old_y, p[2]], vel: [0.0; 2], on_rail: true, yaw };
-        }
+    if found.is_none() {
+        // レールを外れた: 体の底は、出た先のマスの床の高さ（BDS 1.26.70.3 12/23 #1560・gt-ops/src/CpR.js: 下りの坂の 0.35 の次の tick に 0。
+        // 前はレールの上の高さのまま外れ、そこから落ちていた）
+        np[1] += OFF_UP;
     }
-    let f = if riding { 0.997 } else { 0.96 };
-    v = [v[0] * f, v[1] * f];
     if let Some((rb, rs, _)) = found {
         let ny = rail_y(rb, rs, np[0], np[2]);
         let d = (old_y - ny) * 0.05;
@@ -303,12 +303,6 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     let mut booms: Vec<(u64, [f32; 3], f32)> = vec![];
     let mut eject: Vec<ConnId> = vec![];
     let mut hoppers: Vec<u64> = vec![];
-    // 人の足もと（押す）
-    let people: Vec<(i32, [f32; 3], ConnId)> = sessions
-        .iter()
-        .filter(|(_, s)| s.state == State::InGame && !s.dead && s.game_mode != 6 && s.body.riding.is_none())
-        .map(|(&id, s)| (s.dim, [s.position[0], s.position[1] - 1.62, s.position[2]], id))
-        .collect();
     for &rid in &carts {
         let Mobs { list, terrain, terrain_x, near_set, .. } = &mut *m;
         let x = list.get_mut(&rid).unwrap();
@@ -340,20 +334,6 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             }
             x.ai.fuse -= 1;
         }
-        // 人が歩いて当たると押される（乗っていないとき）
-        if x.rider.is_none() {
-            for (d, feet, _) in &people {
-                if *d != x.dim {
-                    continue;
-                }
-                let (dx, dz) = (x.pos[0] - feet[0], x.pos[2] - feet[2]);
-                let l = (dx * dx + dz * dz).sqrt();
-                if l < 0.8 && l > 1e-3 && (feet[1] - x.pos[1]).abs() < 1.0 {
-                    x.vel[0] += dx / l * 0.03;
-                    x.vel[2] += dz / l * 0.03;
-                }
-            }
-        }
         if super::dbg() && x.rider.is_some() && (now + rid) % 20 == 0 {
             eprintln!("トロッコ: {rid} 位置 {:?}・速さ {:?}・押し {:?}・レール {:?}", x.pos, x.vel, x.cart_push, find(t, shared, x.pos).map(|f| (f.0, f.1)));
         }
@@ -367,12 +347,22 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         };
         x.fall = 0.0;
         let push = std::mem::take(&mut x.cart_push);
-        let r = rail_move(t, shared, x.pos, [x.vel[0], x.vel[2]], push, x.rider.is_some(), b, shape, kind, x.def().bpx.as_deref().and_then(|b| b.rail_max).unwrap_or(MAX));
+        let r = rail_move(t, shared, x.pos, [x.vel[0], x.vel[2]], push, x.seated() > 0, drag(x, shared), x.size(), b, shape, kind, x.def().bpx.as_deref().and_then(|b| b.rail_max).unwrap_or(MAX));
         x.pos = r.pos;
-        x.vel = [r.vel[0], 0.0, r.vel[1]];
+        // 外れたら、次の tick に床に着く分の重さ（無いと床に触れず、地面で遅くなるのが 1 tick 遅れて 0.2〜0.3 遠くまで滑る。BDS は次の次の tick から半分）
+        x.vel = [r.vel[0], if r.on_rail { 0.0 } else { -0.04 }, r.vel[1]];
+        // 坂で壁に止められたら、すぐ下り始める（BDS は次の tick から。速さ 0 のままだと、上の「止まっている物は 1 秒に 1 回」で最長 1 秒止まっていた）
+        if r.on_rail && r.vel == [0.0; 2] && kind != Rail::Powered(false) {
+            match shape {
+                2 | 3 => x.vel[0] = if shape == 2 { -0.002 } else { 0.002 },
+                4 | 5 => x.vel[2] = if shape == 4 { 0.002 } else { -0.002 },
+                _ => {}
+            }
+        }
         x.yaw = r.yaw;
         x.head_yaw = r.yaw;
-        x.rail = r.on_rail;
+        // 外れた tick は、もうここで動いた。体の動き（mod.rs）は次の tick から（前は同じ tick に 2 回動いて、埋める場所が 0.2 ずれていた）
+        x.rail = true;
         x.on_ground = r.on_rail;
         if r.vel != [0.0; 2] {
             moved.push(rid);
@@ -515,6 +505,51 @@ mod tests {
         assert_eq!(rail_y([0, 10, 0], 4, 0.5, 0.0), 11.5);
         assert_eq!(rail_y([0, 10, 0], 5, 0.5, 0.0), 10.5);
         assert_eq!(rail_y([0, 10, 0], 0, 0.5, 0.3), 10.5);
+    }
+
+    /// レールの端の先のブロック（BDS 1.26.70.3 12/23 #1560・gt-ops/src/CpS.js・CpS2.js）
+    #[test]
+    fn rail_ends() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let stone = crate::game::blocks::state::of(&sh.blocks, "minecraft:stone", &[]).unwrap();
+        // 形・先の石の高さ・止まるか・外れたあとの体の底
+        for (shape, walls, stops, floor) in [
+            (1u8, &[10][..], true, 0.0f32),
+            (1, &[], false, 10.0),
+            (3, &[10], false, 10.0),
+            (3, &[], false, 10.0),
+            (3, &[11], true, 0.0),
+            (2, &[10], false, 11.0),
+            (2, &[10, 11], true, 0.0),
+            (2, &[10, 12], false, 11.0),
+        ] {
+            let mut t = Terrain::default();
+            for x in -2..=3 {
+                for z in -2..=2 {
+                    for y in 7..=14 {
+                        t.memo.insert([x, y, z], if x > 0 && walls.contains(&y) { stone } else { sh.air });
+                    }
+                }
+            }
+            let mut p = [0.4, rail_y([0, 10, 0], shape, 0.4, 0.5), 0.5];
+            let mut v = [0.35, 0.0];
+            let mut on = true;
+            for _ in 0..3 {
+                if on {
+                    let r = rail_move(&mut t, &sh, p, v, [0.0; 2], false, 0.96, (0.98, 0.7), [0, 10, 0], shape, Rail::Plain, MAX);
+                    (p, v, on) = (r.pos, r.vel, r.on_rail || r.pos[0] < 1.0);
+                }
+            }
+            if stops {
+                assert!(p[0] < 0.512 && v[0] <= 0.0, "{shape} {walls:?}: {p:?} {v:?}");
+            } else {
+                assert!(!on && p[0] > 1.0 && (p[1] - OFF_UP - floor).abs() < 1e-4, "{shape} {walls:?}: {p:?}");
+            }
+        }
+        for (full, want) in [(0.0, 0.995), (5.0 / 1728.0, 0.994), (13.0 / 27.0, 0.988), (1.0, 0.98)] {
+            assert!((container_drag(full) - want).abs() < 1e-6);
+        }
     }
 
     #[test]

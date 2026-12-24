@@ -250,6 +250,14 @@ pub fn get_dim(dim: i32) -> Option<&'static Server> {
     OTHER.get()?.iter().find(|(d, _)| *d == dim).map(|(_, s)| s)
 }
 
+/// その次元に当てる行動パックの生成ルール（できているチャンクへ鉱石をあとから足すのにも使う。world/backfill.rs）
+pub fn pack_feats(dim: i32) -> Option<&'static super::pack_feature::PackFeat> {
+    match get_dim(dim)? {
+        Server::Vanilla { feats, .. } => feats.as_ref(),
+        Server::Flat { .. } => None,
+    }
+}
+
 /// バニラの地形生成のエンドの柱 10 本 (x, z, 半径, 高さ)。エンドを作っていなければ None
 pub fn end_spikes() -> Option<[(i32, i32, i32, i32); 10]> {
     let Server::Vanilla { shared, .. } = get_dim(2)? else { return None };
@@ -270,8 +278,8 @@ fn dim_height(dim: i32) -> i32 {
     }
 }
 
-/// バニラの地形の、1 つの次元のつなぎを作る
-fn vanilla(seed: i64, kind: i32, blocks: &crate::data::Blocks, fallback: u32, air: u32, threads: usize) -> Server {
+/// バニラの地形の、1 つの次元のつなぎを作る（karo-worldgen packores も使う）
+pub fn vanilla(seed: i64, kind: i32, blocks: &crate::data::Blocks, fallback: u32, air: u32, threads: usize) -> Server {
     let ow = Arc::new(Overworld::new_dim(seed, kind));
     let mut missing = vec![];
     let hashes: Vec<u32> = ow
@@ -310,9 +318,11 @@ fn vanilla(seed: i64, kind: i32, blocks: &crate::data::Blocks, fallback: u32, ai
     let shared = Arc::new(Shared::new(ow, cap));
     let pool = Pool::start(shared.clone(), threads, kind);
     let custom = if kind == 0 { custom_of(seed, &shared.ow, blocks) } else { None };
-    let feats = if kind == 0 { super::pack_feature::PackFeat::load(seed, blocks, air) } else { None };
+    // 生成ルールはどの次元にも当てる（出る所はバイオームの条件で決まる）。ネザー・エンドは出るバイオームが決まっているので、
+    // 当たらないルールを先に外す。地上は独自バイオームに置き換わる所もあるので、全部持つ
+    let feats = super::pack_feature::PackFeat::load(seed, blocks, air, (kind != 0).then_some(&biome_ids[..]));
     if let Some(f) = &feats {
-        eprintln!("地形生成: 行動パックの生成ルール {} 個", f.len());
+        eprintln!("地形生成: 行動パックの生成ルール {} 個{}", f.len(), ["", "（ネザー）", "（エンド）"][kind.clamp(0, 2) as usize]);
     }
     Server::Vanilla { pool, shared, hashes, in_water, water, air, biome_ids, custom, feats }
 }

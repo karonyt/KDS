@@ -8,6 +8,9 @@
 //!   karo-worldgen jigover <種> cx0 cz0 cx1 cz1 [刻み] [名前]  構造物の部品の箱どうしの重なり（含むものは除く）
 //!   karo-worldgen boxdump <種|bds:db> x0 y0 z0 x1 y1 z1   箱の中のブロック（空気・水以外）を 1 行ずつ（構造物の突き合わせ）
 //!   karo-worldgen findbiome <種> <バイオーム> [半径] [刻み] そのバイオームのあるチャンクを探す（洞窟のバイオームも）
+//!   karo-worldgen packores <種> <ワールド> <出す先> <範囲>...  行動パックの鉱石の数（本体と同じ道で作る）と、生成ルールにかかる時間
+//!   karo-worldgen sendtime <KWF のワールド> <チャンクの数>  チャンク 1 つを人へ送る形にする時間（WG_XRAY=0・vanilla・all で、隠す鉱石を変えて比べる）
+//!   karo-worldgen backfill <KWF のワールドの写し>  できているチャンクへ鉱石をあとから足して（world/backfill.rs）、変わった所を全部調べる（写しは書き換わる）
 
 use karo_server::world::bedrock::{self, ChunkPos};
 use karo_server::world::leveldb::{DbFilter, DbIter};
@@ -473,7 +476,7 @@ fn main() {
                 for j in 0..n {
                     let g = worldgen::pool::generate(&ow, &mut cache, cx + i, cz + j);
                     {
-                        use std::hash::{Hash, Hasher};
+                        use std::hash::{Hash};
                         g.blocks.hash(&mut digest);
                         g.biomes.hash(&mut digest);
                         g.heights.hash(&mut digest);
@@ -1620,6 +1623,346 @@ fn main() {
             }
             println!("  地表の上: {}", show(&above));
             println!("目印のブロック（全体）: {}", show(&mark));
+        }
+        "sendtime" => {
+            // チャンク 1 つを、人へ送る形にする時間（読む・展開・アンチ X-ray・詰める）。地形は作らない。
+            //   WG_XRAY=0（隠さない）・vanilla（バニラの鉱石だけ）・all（生成ルールの鉱石も）。KARO_DIM=<次元> KARO_ROOT=… KARO_BP_DIRS=… karo-worldgen sendtime <ワールド> <数>
+            use karo_server::world::{kwf, source::KwfWorld, xray};
+            let root = std::path::Path::new(&a[2]);
+            let server = std::path::PathBuf::from(std::env::var("KARO_ROOT").unwrap_or_else(|_| ".".into()));
+            let mut blocks = karo_server::data::Blocks::load();
+            karo_server::game::addon::init(&server, Some(root));
+            if let Some(ad) = karo_server::game::addon::get() {
+                ad.add_states(&mut blocks);
+            }
+            let air = blocks.default_of("minecraft:air").unwrap().network_hash;
+            let mode = std::env::var("WG_XRAY").unwrap_or_else(|_| "all".into());
+            let placed = if mode == "all" { xray::placed_ores(karo_server::game::bp::feature::all()) } else { Default::default() };
+            xray::init(&blocks, air, mode != "0", &placed, &[], &|_| true);
+            let mut list: Vec<ChunkPos> = vec![];
+            for (dim, rx, rz) in kwf::list_regions(root).unwrap() {
+                if dim == dimk() {
+                    list.extend(kwf::Region::open(&kwf::region_path(root, dim, rx, rz)).unwrap().present().into_iter().map(|(x, z)| ChunkPos { x: rx * 32 + x, z: rz * 32 + z, dim }));
+                }
+            }
+            // 人が歩くときのように、となりへ順に。多すぎるときは始めの数だけ
+            list.sort_unstable_by_key(|p| (p.x.div_euclid(16), p.z.div_euclid(16), p.x, p.z));
+            list.truncate(a[3].parse().unwrap());
+            let mut ms: Vec<f64> = vec![f64::MAX; list.len()];
+            let mut first = vec![];
+            for k in 0..3 {
+                let w = KwfWorld::open(root, &blocks).unwrap().in_dim(dimk());
+                for (i, &pos) in list.iter().enumerate() {
+                    let t = Instant::now();
+                    let n = w.network_parts(pos, &blocks, air, air, None, true);
+                    let d = t.elapsed().as_secs_f64() * 1000.0;
+                    std::hint::black_box(n.is_ok());
+                    ms[i] = ms[i].min(d);
+                    if k == 0 {
+                        first.push(d);
+                    }
+                }
+            }
+            use std::sync::atomic::Ordering::Relaxed;
+            let (n, ns, hid) = (xray::STAT_CHUNKS.load(Relaxed), xray::STAT_NS.load(Relaxed), xray::STAT_HIDDEN.load(Relaxed));
+            for (what, v) in [("3 回のうち速い方", &mut ms), ("1 回目", &mut first)] {
+                v.sort_by(f64::total_cmp);
+                let m = v.len();
+                println!("{mode} {what}: {m} チャンク・平均 {:.3} ms・中央 {:.3}・90% {:.3}・99% {:.3}・最大 {:.3}", v.iter().sum::<f64>() / m as f64, v[m / 2], v[m * 9 / 10], v[m * 99 / 100], v[m - 1]);
+            }
+            println!("{mode} アンチ X-ray だけ: 1 チャンク平均 {:.1} µs・隠した鉱石 1 チャンク {:.1}", ns as f64 / n.max(1) as f64 / 1000.0, hid as f64 / n.max(1) as f64);
+        }
+        "backfill" => {
+            // できているチャンクへ鉱石をあとから足すのを、本体を起動せずに通す: 前の中身 → 送る形にする（ここで足される）→ 保存 → 開き直して中身を突き合わせる。
+            //   KARO_DIM=<1 か 2> KARO_ROOT=<サーバー> KARO_BP_DIRS=<パックの置き場所> karo-worldgen backfill <写し>（level.dat の種・world_behavior_packs.json のパック）
+            use karo_server::world::{backfill as bf, kwf, source::KwfWorld};
+            use std::collections::HashSet;
+            let root = std::path::Path::new(&a[2]);
+            let server = std::path::PathBuf::from(std::env::var("KARO_ROOT").unwrap_or_else(|_| ".".into()));
+            let mut blocks = karo_server::data::Blocks::load();
+            karo_server::game::addon::init(&server, Some(root));
+            if let Some(ad) = karo_server::game::addon::get() {
+                ad.add_states(&mut blocks);
+            }
+            let air = blocks.default_of("minecraft:air").unwrap().network_hash;
+            worldgen::server::start(root, &blocks, air);
+            let feats = worldgen::server::pack_feats(dimk()).expect("この次元の生成ルールが無い");
+            let ores: HashSet<&str> = feats.ore_blocks().iter().filter_map(|h| blocks.by_hash(*h)).map(|b| b.name.as_str()).collect();
+            println!("次元 {}・鉱石 {ores:?}", dimk());
+            // ファイルを直に読む（足さない）。チャンクごとに (前の KDS か, 版, ブロックの名前の並び（サブチャンクの y → 4096 個）, ほかの記録)
+            type Whole = (bool, Vec<u8>, BTreeMap<i8, Vec<u32>>, Vec<(u8, Option<i8>, Vec<u8>)>);
+            let mut names: Vec<String> = vec![];
+            let read_all = |names: &mut Vec<String>| -> BTreeMap<(i32, i32), Whole> {
+                let mut out = BTreeMap::new();
+                let mut ids: HashMap<String, u32> = names.iter().cloned().enumerate().map(|(i, n)| (n, i as u32)).collect();
+                for (dim, rx, rz) in kwf::list_regions(root).unwrap() {
+                    if dim != dimk() {
+                        continue;
+                    }
+                    let mut reg = kwf::Region::open(&kwf::region_path(root, dim, rx, rz)).unwrap();
+                    let st: Vec<u32> = (reg.states.list.iter())
+                        .map(|b| {
+                            // 状態まで含めて比べる（名前＋状態の NBT）
+                            let c = karo_server::proto::nbt::read_compound(&mut karo_server::proto::io::Reader::new(b), karo_server::proto::nbt::Enc::LittleEndian).unwrap();
+                            let n = format!("{} {:?}", c.str("name").unwrap_or(""), c.get("states"));
+                            *ids.entry(n.clone()).or_insert_with(|| {
+                                names.push(n);
+                                names.len() as u32 - 1
+                            })
+                        })
+                        .collect();
+                    for (lx, lz) in reg.present() {
+                        let pos = ChunkPos { x: rx * 32 + lx, z: rz * 32 + lz, dim };
+                        let c = reg.read(pos).unwrap().unwrap();
+                        let (mut ver, mut subs, mut rest) = (vec![], BTreeMap::new(), vec![]);
+                        for e in &c.entries {
+                            match (&e.payload, e.sub) {
+                                (kwf::Payload::Sub { layers, .. }, Some(y)) => {
+                                    let at = |l: &(u8, Vec<u32>, Vec<u32>), i: usize| {
+                                        let bits = (l.0 >> 1) as usize;
+                                        let k = if bits == 0 { 0 } else { (l.1[i / (32 / bits)] >> (i % (32 / bits) * bits)) as usize & ((1 << bits) - 1) };
+                                        st[l.2[k] as usize]
+                                    };
+                                    subs.insert(y, (0..layers.len() * 4096).map(|i| at(&layers[i / 4096], i % 4096)).collect());
+                                }
+                                (kwf::Payload::Raw(v), sub) if e.tag == bedrock::TAG_VERSION && sub.is_none() => ver = v.clone(),
+                                (kwf::Payload::Raw(v), sub) => rest.push((e.tag, sub, v.clone())),
+                                _ => {}
+                            }
+                        }
+                        out.insert((pos.x, pos.z), (bf::made_by_old_kds(&c), ver, subs, rest));
+                    }
+                }
+                out
+            };
+            let is_ore = |names: &[String], i: u32| ores.contains(names[i as usize].split(' ').next().unwrap());
+            let before = read_all(&mut names);
+            let count = |names: &[String], w: &BTreeMap<(i32, i32), Whole>, old: bool| -> (usize, usize, Vec<i32>) {
+                let mut ys = vec![];
+                let mut n = 0;
+                for c in w.iter().filter(|(p, _)| before.get(*p).is_some_and(|b| b.0 == old)).map(|(_, c)| c) {
+                    // 地形のあるチャンクだけ（BDS が記録だけ書いた外周は数えない）
+                    n += usize::from(!c.2.is_empty());
+                    for (y, v) in &c.2 {
+                        ys.extend((0..v.len().min(4096)).filter(|&i| is_ore(names, v[i])).map(|i| *y as i32 * 16 + (i & 15) as i32));
+                    }
+                }
+                ys.sort_unstable();
+                (n, ys.len(), ys)
+            };
+            let show = |what: &str, (n, m, ys): (usize, usize, Vec<i32>)| {
+                let q = |k: usize| ys.get(k * (ys.len().max(1) - 1) / 10).copied().unwrap_or(0);
+                println!("{what}: {n} チャンク・{m} マス（1 チャンク {:.3}）・高さ {}〜{} 1 割 {} 中央 {} 9 割 {}", m as f64 / n.max(1) as f64, q(0), q(10), q(1), q(5), q(9));
+            };
+            show("前  KDS 製", count(&names, &before, true));
+            show("前  そのほか", count(&names, &before, false));
+            // 送る形にする（人へ送るときと同じ道）。1 回目は足しながら、2 回目は開き直したあと
+            let list: Vec<(i32, i32)> = before.keys().copied().collect();
+            let pass = |what: &str| {
+                let w = KwfWorld::open(root, &blocks).unwrap().in_dim(dimk());
+                let mut ms: [Vec<f64>; 2] = Default::default();
+                for &(x, z) in &list {
+                    let t = Instant::now();
+                    let _ = w.network_parts(ChunkPos { x, z, dim: dimk() }, &blocks, air, air, None, true);
+                    ms[usize::from(before[&(x, z)].0)].push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                for (k, v) in ms.iter_mut().enumerate() {
+                    v.sort_by(f64::total_cmp);
+                    if let (Some(max), n) = (v.last(), v.len()) {
+                        println!("{what} {}: 1 チャンクの時間 中央 {:.2} ms・99% {:.2} ms・最大 {max:.2} ms", ["そのほか", "KDS 製"][k], v[n / 2], v[n * 99 / 100]);
+                    }
+                }
+                let [n, cells, skips, ns, max] = bf::take_stats();
+                println!("{what}: 足した {n} チャンク・{cells} マス・人の手のそばかもしれず飛ばした {skips} マス・足す分だけの時間 平均 {:.2} ms 最長 {:.2} ms・保存待ち {}", ns as f64 / n.max(1) as f64 / 1e6, max as f64 / 1e6, w.dirty());
+                let t = Instant::now();
+                println!("{what}: 保存 {:?} {:.1}s", w.save(), t.elapsed().as_secs_f64());
+            };
+            pass("1 回目");
+            pass("2 回目");
+            let after = read_all(&mut names);
+            show("後  KDS 製", count(&names, &after, true));
+            show("後  そのほか", count(&names, &after, false));
+            // 突き合わせ: そのほか（BDS 製・新しい作り方）は 1 バイトも変わらない。KDS 製は、版の記録と、岩 → 鉱石のマスだけ
+            let (mut same, mut diff, mut bad) = (0, 0, 0);
+            let mut from: BTreeMap<String, u64> = BTreeMap::new();
+            for (p, b) in &before {
+                let Some(c) = after.get(p) else {
+                    bad += 1;
+                    continue;
+                };
+                if !b.0 {
+                    if b == c {
+                        same += 1;
+                    } else {
+                        bad += 1;
+                    }
+                    continue;
+                }
+                let mut ok = b.3 == c.3 && c.1 == [42] && b.2.len() == c.2.len();
+                for (y, v) in &b.2 {
+                    let Some(w) = c.2.get(y).filter(|w| w.len() == v.len()) else {
+                        ok = false;
+                        continue;
+                    };
+                    for (i, (o, n)) in v.iter().zip(w).enumerate().filter(|(_, (o, n))| o != n) {
+                        ok &= i < 4096 && is_ore(&names, *n);
+                        *from.entry(format!("{} → {}", names[*o as usize].split(' ').next().unwrap(), names[*n as usize].split(' ').next().unwrap())).or_default() += 1;
+                    }
+                }
+                if ok {
+                    diff += 1;
+                } else {
+                    bad += 1;
+                }
+            }
+            println!("突き合わせ: 触っていない {same}・足した（岩 → 鉱石と版だけ） {diff}・おかしい {bad}・変わったマス {from:?}・増えたチャンク {}", after.len() - before.len());
+        }
+        "packores" => {
+            // 行動パックの生成ルールで出る鉱石を、本体を起動せずに数える（BDS と比べるため）。本体と同じ道（worldgen::server の to_parts）を通す。
+            //   KARO_DIM=<次元> KARO_ROOT=<サーバー> KARO_BP_DIRS=<パックの置き場所> karo-worldgen packores <種> <world_behavior_packs.json のあるフォルダ> <出す先> <cx0,cz0,cx1,cz1 か @「cx cz」の行のファイル>...
+            // 出す先の行: C cx cz（作ったチャンク）・P x y z 名前 バイオーム（鉱石 1 マス）・H サブチャンク 名前 数・N 鉱石 となりのブロック 数・B バイオーム 数（1 チャンク 9 か所）
+            // WG_VOL=<ファイル> があれば、中身をまるごと書く: 1 行目は名前の表（JSON）、あとはチャンクごとに cx cz（i32）・バイオーム 256 個（u16・y 40 か 0 の所）・ブロック（u16・(x*16+z)*高さ+y）
+            use karo_server::worldgen::server::{to_parts, vanilla, Server};
+            use std::fmt::Write as _;
+            use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+            let seed: i64 = a[2].parse().unwrap();
+            let root = std::path::PathBuf::from(std::env::var("KARO_ROOT").unwrap_or_else(|_| ".".into()));
+            let mut blocks = karo_server::data::Blocks::load();
+            karo_server::game::addon::init(&root, Some(std::path::Path::new(&a[3])));
+            if let Some(ad) = karo_server::game::addon::get() {
+                ad.add_states(&mut blocks);
+            }
+            let air = blocks.default_of("minecraft:air").unwrap().network_hash;
+            let name: HashMap<u32, &str> = blocks.states.iter().map(|s| (s.network_hash, s.name.trim_start_matches("minecraft:"))).collect();
+            let threads = std::env::var("KARO_WORLDGEN_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize);
+            let mut srv = vanilla(seed, dimk(), &blocks, air, air, threads);
+            let mut list: Vec<(i32, i32)> = vec![];
+            for w in &a[5..] {
+                if let Some(f) = w.strip_prefix('@') {
+                    list.extend(std::fs::read_to_string(f).unwrap().lines().filter_map(|l| {
+                        let mut it = l.split_whitespace().map(|v| v.parse::<i32>().unwrap());
+                        Some((it.next()?, it.next()?))
+                    }));
+                } else {
+                    let v: Vec<i32> = w.split(',').map(|v| v.parse().unwrap()).collect();
+                    list.extend((v[0]..=v[2]).flat_map(|x| (v[1]..=v[3]).map(move |z| (x, z))));
+                }
+            }
+            // 近いチャンクを続けて作る（1 段目の写しを使い回す）
+            list.sort_by_key(|&(x, z)| (x.div_euclid(8), z.div_euclid(8), x, z));
+            let mut names: Vec<&str> = name.values().copied().collect();
+            names.sort_unstable();
+            names.dedup();
+            let index: HashMap<u32, u16> = name.iter().map(|(h, n)| (*h, names.binary_search(n).unwrap() as u16)).collect();
+            let vol = std::env::var("WG_VOL").ok().map(|f| {
+                let mut w = std::io::BufWriter::new(std::fs::File::create(f).unwrap());
+                std::io::Write::write_all(&mut w, format!("{}\n", serde_json::json!(names)).as_bytes()).unwrap();
+                std::sync::Mutex::new(w)
+            });
+            let is_ore = |n: &str| n.ends_with("_ore") || matches!(n, "ancient_debris" | "mc:oil_block" | "mc:lime_stone" | "raw_iron_block" | "raw_copper_block");
+            let (next, us) = (AtomicUsize::new(0), AtomicU64::new(0));
+            type Sum = (String, HashMap<(i8, u32), u64>, HashMap<(u32, u32), u64>, BTreeMap<u32, u64>, Vec<worldgen::Generated>);
+            let all: std::sync::Mutex<Sum> = Default::default();
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    sc.spawn(|| {
+                        let Server::Vanilla { shared, custom, biome_ids, .. } = &srv else { return };
+                        let mut s: Sum = Default::default();
+                        while let Some(&(cx, cz)) = list.get(next.fetch_add(1, Relaxed)) {
+                            let t = Instant::now();
+                            let g = shared.generate(cx, cz);
+                            us.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+                            let (subs, _) = to_parts(&srv, &g);
+                            let h = g.height as usize;
+                            let biome = |x: usize, y: i32, z: usize| {
+                                let b = biome_ids[g.biomes[(x * 16 + z) * h + (y - g.min_y).clamp(0, h as i32 - 1) as usize] as usize];
+                                custom.as_ref().map_or(b, |(c, _)| c.biome(b, (cx * 16 + x as i32) >> 2, (cz * 16 + z as i32) >> 2))
+                            };
+                            if let Some(w) = &vol {
+                                let mut rec: Vec<u8> = Vec::with_capacity(8 + 512 + 512 * h);
+                                rec.extend(cx.to_le_bytes());
+                                rec.extend(cz.to_le_bytes());
+                                (0..256).for_each(|i| rec.extend((biome(i >> 4, if dimk() == 0 { 0 } else { 40 }, i & 15) as u16).to_le_bytes()));
+                                let mut col = vec![index[&air]; 256 * h];
+                                for (sy, v, _) in &subs {
+                                    let y0 = (*sy as i32 * 16 - g.min_y) as usize;
+                                    v.iter().enumerate().for_each(|(i, b)| col[(i >> 4) * h + y0 + (i & 15)] = index.get(b).copied().unwrap_or(0));
+                                }
+                                col.iter().for_each(|b| rec.extend(b.to_le_bytes()));
+                                std::io::Write::write_all(&mut *w.lock().unwrap(), &rec).unwrap();
+                            }
+                            let _ = writeln!(s.0, "C {cx} {cz}");
+                            for x in [2, 8, 13] {
+                                for z in [2, 8, 13] {
+                                    *s.3.entry(biome(x, if dimk() == 0 { 0 } else { 20 }, z)).or_default() += 1;
+                                }
+                            }
+                            for (sy, v, _) in &subs {
+                                for (i, b) in v.iter().enumerate() {
+                                    *s.1.entry((*sy, *b)).or_default() += 1;
+                                    let n = name.get(b).copied().unwrap_or("?");
+                                    if !is_ore(n) {
+                                        continue;
+                                    }
+                                    let (x, z, y) = (i >> 8, (i >> 4) & 15, i & 15);
+                                    let wy = *sy as i32 * 16 + y as i32;
+                                    let _ = writeln!(s.0, "P {} {wy} {} {n} {}", cx * 16 + x as i32, cz * 16 + z as i32, biome(x, wy, z));
+                                    for (ok, j) in [(y < 15, i + 1), (y > 0, i.wrapping_sub(1)), (z < 15, i + 16), (z > 0, i.wrapping_sub(16)), (x < 15, i + 256), (x > 0, i.wrapping_sub(256))] {
+                                        if ok && !is_ore(name.get(&v[j]).copied().unwrap_or("?")) {
+                                            *s.2.entry((*b, v[j])).or_default() += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            if s.4.len() < 60 / threads {
+                                s.4.push(g);
+                            }
+                        }
+                        let mut o = all.lock().unwrap();
+                        o.0 += &s.0;
+                        s.1.into_iter().for_each(|(k, n)| *o.1.entry(k).or_default() += n);
+                        s.2.into_iter().for_each(|(k, n)| *o.2.entry(k).or_default() += n);
+                        s.3.into_iter().for_each(|(k, n)| *o.3.entry(k).or_default() += n);
+                        o.4.extend(s.4);
+                    });
+                }
+            });
+            let (mut out, host, near, bio, keep) = all.into_inner().unwrap();
+            let nm = |b: &u32| name.get(b).copied().unwrap_or("?");
+            host.iter().for_each(|((sy, b), n)| { let _ = writeln!(out, "H {sy} {} {n}", nm(b)); });
+            near.iter().for_each(|((o, b), n)| { let _ = writeln!(out, "N {} {} {n}", nm(o), nm(b)); });
+            bio.iter().for_each(|(b, n)| { let _ = writeln!(out, "B {b} {n}"); });
+            std::fs::write(&a[4], out).unwrap();
+            // 生成ルールを当てる時間: 同じチャンクで、ルールを外したときとの差（1 本のスレッドで交互に）
+            let mut ms = [0f64; 2];
+            for _ in 0..5 {
+                for on in [0, 1] {
+                    let mut held = None;
+                    if on == 0 {
+                        if let Server::Vanilla { feats, .. } = &mut srv {
+                            held = feats.take();
+                        }
+                    }
+                    let t = Instant::now();
+                    keep.iter().for_each(|g| { std::hint::black_box(to_parts(&srv, g)); });
+                    ms[on] += t.elapsed().as_secs_f64() * 1000.0;
+                    if on == 0 {
+                        if let Server::Vanilla { feats, .. } = &mut srv {
+                            *feats = held;
+                        }
+                    }
+                }
+            }
+            let per = |v: f64| v / (5 * keep.len().max(1)) as f64;
+            println!(
+                "次元 {}・{} チャンク: 地形と地物 {:.2} ms/チャンク・統合版の形にする（ルールなし {:.3} ms → あり {:.3} ms/チャンク、{} 個のチャンクで 5 回ずつ）",
+                dimk(),
+                list.len(),
+                us.load(Relaxed) as f64 / 1000.0 / list.len().max(1) as f64,
+                per(ms[0]),
+                per(ms[1]),
+                keep.len()
+            );
         }
         "maplocate" => {
             // 探検家の地図・宝の地図の行き先を、地図と同じ名前の読み替えで探す: maplocate 種 x z [行き先 ...]（既定は全部）

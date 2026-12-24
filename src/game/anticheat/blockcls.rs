@@ -29,6 +29,8 @@ pub const TOP: u16 = 1024;
 /// シュルカーボックス（開くとふたが 0.5 上がり、上に乗っている人を押し上げる。開いている間はふたの上が床）。
 /// 12/14 Earth: 上に立って開けると、押し上げられた所を「重力より上に浮いている」と見て戻していた（弾かれる）
 pub const LID: u16 = 2048;
+/// ピストンで動いている途中のブロックと、ピストンの頭
+pub const MOVING: u16 = 4096;
 
 pub struct Info {
     pub cls: u16,
@@ -76,6 +78,9 @@ pub fn init(blocks: &crate::data::Blocks, shared: &crate::game::session::Shared)
         }
         if n.ends_with("shulker_box") {
             c |= LID;
+        }
+        if matches!(n, "moving_block" | "piston_arm_collision" | "sticky_piston_arm_collision") {
+            c |= MOVING;
         }
         if boxes.is_empty() && matches!(n, "scaffolding" | "powder_snow") {
             c |= TOP;

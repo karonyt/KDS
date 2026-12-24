@@ -1,6 +1,15 @@
 //! 古い形の洞窟と峡谷（carver: cave・cave_extra_underground・canyon）。
 //! まわり 8 チャンク（17×17）の始まりのチャンクからトンネルを伸ばし、このチャンクに入る所だけ掘る（地形を見ないので、どのチャンクでも同じ形になる）。
 //! 掘った所の中身（空気・水・溶岩）は帯水層に聞く。値は configured_carver から。
+//!
+//! ネザーの洞窟だけは統合版の作り（Java 版とは違う）:
+//! - BDS 1.26.70.3 に入っている definitions/features/nether_cave_carver_feature.json は
+//!   fill_with = minecraft:air・y_scale 0.5・height_limit 120。溶岩の海より低い所でも中は空気。
+//! - Java 版（26.x）は縦の倍率 5.0（横の 10 倍の高さ）で掘り、y 31 以下を溶岩で満たす。そのまま使うと、低い所を掘ったときに
+//!   幅のある溶岩だまりに何度も当たる（#1545）。BDS で測ると y 4〜19 の溶岩は 1 チャンクに数マスで、ほとんどが埋まった 1 マス。
+//! - 溶岩の横は掘らない。定義ファイルには書いていないが、BDS の 2 つの種・862 チャンクで、y 20〜30 の洞窟の空気 23,468 マスのうち
+//!   溶岩の海に接する面は 45。同じ洞窟を別のチャンクへ移すと 1,500〜2,600 になるので、避けて掘っている。
+//!   どこまで離れたら掘るか（ここでは楕円体のまわり 1〜2 マス、このチャンクの中だけを見る）は推測。
 
 use super::blocks::{BlockReg, AIR, LAVA, WATER};
 use super::density::Ctx;
@@ -125,13 +134,15 @@ struct Run<'a, 'b> {
     aq: &'a mut Aquifer,
     mask: Mask,
     lava_level: i32,
+    /// 今掘っているのがネザーの洞窟か（中は空気・液体の横は掘らない）
+    nether: bool,
 }
 
 impl Carvers {
     pub fn new(data: &Value, dim: &Dimension, reg: &mut BlockReg, seed: i64) -> Self {
         let (min_y, height) = (dim.min_y, dim.height);
         let mut list = vec![];
-        // ネザーは nether_cave だけ（クラスは古い NetherWorldCarver: 数の上限 10・太さ (f*2+f)*2・縦の倍率 5.0・溶岩は帯水層なしの流体で y<32）
+        // ネザーは nether_cave だけ（クラスは古い NetherWorldCarver: 数の上限 10・太さ (f*2+f)*2・縦の倍率は統合版の y_scale 0.5・中は空気。上の説明）
         let names: &[&str] = if dim.end { &[] } else if dim.default_block == reg.id("netherrack", &[]) { &["minecraft:nether_cave"] } else { &["minecraft:cave", "minecraft:cave_extra_underground", "minecraft:canyon"] };
         for &name in names {
             let c = &data["configured_carver"][name];
@@ -197,7 +208,7 @@ impl Carvers {
     /// チャンクを掘る（地表のあと）
     pub fn carve(&self, dim: &Dimension, ctx: &mut Ctx, aq: &mut Aquifer, p: &mut Proto) {
         let (cx, cz) = (p.cx, p.cz);
-        let mut run = Run { p, dim, ctx, aq, mask: Mask::new(dim.height as usize), lava_level: 0 };
+        let mut run = Run { p, dim, ctx, aq, mask: Mask::new(dim.height as usize), lava_level: 0, nether: false };
         for dx in -8..=8 {
             for dz in -8..=8 {
                 let (sx, sz) = (cx + dx, cz + dz);
@@ -207,12 +218,14 @@ impl Carvers {
                         Carver::Cave(cv) => {
                             if r.next_float() <= cv.probability {
                                 run.lava_level = cv.lava_level;
+                                run.nether = cv.nether;
                                 self.cave(&mut run, cv, &mut r, sx, sz);
                             }
                         }
                         Carver::Canyon(cn) => {
                             if r.next_float() <= cn.probability {
                                 run.lava_level = cn.lava_level;
+                                run.nether = false;
                                 self.canyon(&mut run, cn, &mut r, sx, sz);
                             }
                         }
@@ -220,6 +233,17 @@ impl Carvers {
                 }
             }
         }
+    }
+
+    /// 楕円体のまわり 1 マスまで（このチャンクの中だけ）の外側に溶岩・水があるか（ネザーの洞窟。あればその一掘りをやめる）
+    fn touches_liquid(&self, run: &Run, x: f64, y: f64, z: f64, hr: f64, vr: f64) -> bool {
+        let (bx, bz) = (run.p.cx * 16, run.p.cz * 16);
+        let span = |c: f64, r: f64, b: i32| (((c - r).floor() as i32 - b - 1).max(0), ((c + r).floor() as i32 - b + 1).min(15));
+        let (x0, x1) = span(x, hr, bx);
+        let (z0, z1) = span(z, hr, bz);
+        let y0 = ((y - vr).floor() as i32 - 2).max(self.min_y);
+        let y1 = ((y + vr).floor() as i32 + 2).min(self.min_y + self.height - 1);
+        (x0..=x1).any(|bx| (z0..=z1).any(|bz| (y0..=y1).any(|by| matches!(run.p.get(bx as usize, by, bz as usize), LAVA | WATER))))
     }
 
     fn cave(&self, run: &mut Run, c: &Cave, r: &mut Legacy, sx: i32, sz: i32) {
@@ -253,7 +277,7 @@ impl Carvers {
                 }
                 let s = i - r.next_int(i / 4);
                 let seed = r.next_long();
-                self.tunnel(run, seed, d, e, f, g, h, t, q, o, 0, s, if c.nether { 5.0 } else { 1.0 }, floor);
+                self.tunnel(run, seed, d, e, f, g, h, t, q, o, 0, s, if c.nether { c.y_scale.sample(r) as f64 } else { 1.0 }, floor);
             }
         }
     }
@@ -386,6 +410,9 @@ impl Carvers {
         if k > l || p > q {
             return;
         }
+        if run.nether && self.touches_liquid(run, x, y, z, hr, vr) {
+            return;
+        }
         for r in k..=l {
             let s = i + r;
             let g = (s as f64 + 0.5 - x) / hr;
@@ -421,8 +448,10 @@ impl Carvers {
         let wz = run.p.cz * 16 + z as i32;
         let nb = if y <= run.lava_level {
             LAVA
+        } else if run.nether {
+            // 統合版のネザーは海面より低くても空気（fill_with）
+            AIR
         } else if !run.dim.aquifers {
-            // 帯水層なし（ネザー）: 決まった高さより下は既定の流体
             run.dim.global_fluid(y)
         } else {
             let saved = run.ctx.cell.take();
@@ -467,4 +496,43 @@ fn msin(a: f64) -> f32 {
 fn mcos(a: f64) -> f32 {
     let i = ((a * 10430.378350470453 + 16384.0) as i64 & 65535) as f64;
     (i / 10430.378350470453).sin() as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #1545: ネザーの低い所の洞窟は溶岩で満たされず空気で、溶岩の横には開かない（統合版の nether_cave_carver_feature）
+    #[test]
+    fn nether_low_caves_are_air() {
+        let ow = super::super::Overworld::new_dim(12345, 1);
+        let (mut lava, mut air, mut touch, mut n) = (0u32, 0u32, 0u32, 0u32);
+        for cx in 0..6 {
+            for cz in 20..24 {
+                let p = ow.proto(cx, cz);
+                n += 1;
+                for x in 0..16usize {
+                    for z in 0..16usize {
+                        for y in 1..32 {
+                            match p.get(x, y, z) {
+                                LAVA if y < 19 => lava += 1,
+                                AIR => {
+                                    air += 1;
+                                    let side = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dz)| {
+                                        let (a, b) = (x as i32 + dx, z as i32 + dz);
+                                        (0..16).contains(&a) && (0..16).contains(&b) && p.get(a as usize, y, b as usize) == LAVA
+                                    });
+                                    touch += side as u32;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(lava < n * 40, "y 19 より下の溶岩 {lava}（{n} チャンク）");
+        assert!(air > 0, "海面より下に洞窟の空気が無い");
+        assert_eq!(touch, 0, "溶岩の横に空気がある（{air} のうち）");
+    }
 }

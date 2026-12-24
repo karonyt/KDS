@@ -11,7 +11,7 @@
 //!   重なりはモブの 1 tick 前の位置で見る（BDS: 動き出したあとは 0.92 離れても押した。止まっている牛は 0.76 で押さない）。
 //!   人は押されない（統合版は人の動きをクライアントが決める。重なった牛から人へは何も送られなかった: MovePlayer・
 //!   SetActorMotion・CorrectPlayerMovePrediction のどれも無し）。
-//! - トロッコ（legacy_minecart・strength 0.1・self 0.5）: 押されると 0.1 × 向き（距離で割った単位の向き × min(1, 1/距離)）。
+//! - トロッコ（legacy_minecart・strength 0.1・self 0.5）: 押されると 0.1 × 向き（距離で割った単位の向き × min(1, 1/距離)）。モブが押すと半分。
 //!   BDS: 1 tick に 0.096（= 0.1 のあとレールの摩擦 0.96）。相手（モブ）には 0.025（other 0.25）。トロッコどうしは押さない（cart.rs に任せる）。
 //! - ボート（legacy_boat）: 陸で人に押されると 1 tick に 0.05 ほどで進む（BOAT_PUSH で合わせた）。
 //! - 詰め込み（maxEntityCramming）: 統合版には無い（BDS 1.26.70.3 の gamerule maxentitycramming は構文エラー。1×1 の囲いに牛 30 頭で
@@ -30,8 +30,13 @@ const MAX_PAIRS: usize = 24;
 const K: f32 = 0.1;
 /// 人とモブの重なりの余り（BDS: 動いている牛は 0.75 より少し離れても押された）
 const PLAYER_SLACK: f32 = 0.04;
-/// トロッコが押される強さ（0.1 のあとレールの摩擦 0.96 を先に掛けた分。BDS: 1 回の押しで 0.096 進む。cart.rs は動いてから摩擦）
-const CART_K: f32 = 0.096;
+/// トロッコが押される強さ。レールの上では、このあと動く前に摩擦が掛かる（cart.rs の drag。空なら 0.096 進む）。レールの外は BDS 1.26.70.3 12/23 #1560: 1 tick に 0.05・0.075・0.0875 と進む ＝（速さ + 0.1）× 0.5（半分にするのは mod.rs）
+const CART_K: f32 = 0.1;
+/// モブがトロッコを押す強さは人の半分（同 gt-ops/src/CpS.js: 牛・ゾンビ・ゴーレムがチェスト付きを押すと、レールの外で 0.025・0.0375・0.044、
+/// レールの上で 0.05・0.10・0.15 と進む。前は人と同じ強さ）
+const CART_BY_MOB: f32 = 0.5;
+/// トロッコが人・モブに押される、箱どうしのすき間（BDS: 人の真ん中から横 0.93 で押され、1.00 では押されない ＝ 0.49 + 0.3 + 0.2）
+const CART_REACH: f32 = 0.2;
 /// 陸のボートが押される強さ（BDS で 1 tick 0.05 ほど進んだのに合わせる）
 const BOAT_PUSH: f32 = 0.025;
 
@@ -59,6 +64,9 @@ struct Body {
     h: f32,
     kind: Kind,
     pushable: bool,
+    /// 乗り物: 触れたモブを乗せる席が空いている・モブ: 乗せられる
+    takes: bool,
+    can_ride: bool,
 }
 
 #[derive(Default)]
@@ -134,6 +142,8 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
             h: mb.size().1,
             kind,
             pushable: d.pushable && !driven,
+            takes: kind == Kind::Cart && super::ride::takes(mb),
+            can_ride: kind == Kind::Mob && super::ride::can_be_taken(mb),
         });
     }
     st.prev.clear();
@@ -181,9 +191,14 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
                     }
                     let (sa, sb, dir) = match (a.kind, b.kind) {
                         (Kind::Cart, _) | (_, Kind::Cart) => {
+                            // 空のトロッコは触れたモブを乗せるだけで、押されない（BDS 1.26.70.3 12/23・gt-ops/src/CpR2.js: 牛・ゾンビ・村人・ゴーレムのどれも
+                            // その場で乗り、トロッコは動かない。乗せるのは ride::pull_in）
+                            if (a.takes && b.can_ride) || (b.takes && a.can_ride) {
+                                continue;
+                            }
                             let Some(v) = cart_dir(dx, dz) else { continue };
-                            // トロッコは 0.1・相手は 0.025
-                            let (sa, sb) = if a.kind == Kind::Cart { (CART_K, K * 0.25) } else { (K * 0.25, CART_K) };
+                            // 相手（モブ）は 0.025
+                            let (sa, sb) = if a.kind == Kind::Cart { (CART_K * CART_BY_MOB, K * 0.25) } else { (K * 0.25, CART_K * CART_BY_MOB) };
                             (sa, sb, v)
                         }
                         (Kind::Boat, _) | (_, Kind::Boat) => {
@@ -218,7 +233,7 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
         }
         let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
         let (_, cx, cz) = cell(s.dim, feet[0], feet[2]);
-        let r = ((0.3 + PLAYER_SLACK + max_hw) / CELL).ceil() as i32;
+        let r = ((0.3 + CART_REACH + max_hw) / CELL).ceil() as i32;
         for gx in cx - r..=cx + r {
             for gz in cz - r..=cz + r {
                 let Some(list) = grid.get(&(s.dim, gx, gz)) else { continue };
@@ -229,8 +244,10 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
                         continue;
                     }
                     st.pairs += 1;
-                    let reach = b.hw + 0.3 + PLAYER_SLACK;
-                    let (px, pz) = (b.prev[0] - feet[0], b.prev[2] - feet[2]);
+                    let cart = b.kind == Kind::Cart;
+                    let reach = b.hw + 0.3 + if cart { CART_REACH } else { PLAYER_SLACK };
+                    let from = if cart { b.pos } else { b.prev };
+                    let (px, pz) = (from[0] - feet[0], from[2] - feet[2]);
                     if px.abs() >= reach || pz.abs() >= reach || feet[1] >= b.pos[1] + b.h - 0.05 || b.pos[1] >= feet[1] + 1.8 {
                         continue;
                     }

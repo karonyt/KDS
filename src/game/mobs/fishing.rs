@@ -350,11 +350,11 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
             let d2: f32 = (0..3).map(|i| (s.position[i] - h.pos[i]).powi(2)).sum();
             s.inv.held_slot == h.slot && is_rod(shared, s.inv.held()) && d2 <= 32.0 * 32.0
         });
-        if !ok || h.pos[1] < -128.0 || (h.state == State::Ground && h.age > 1200) {
+        let _dim = crate::game::dim::enter(h.dim);
+        if !ok || crate::world::terrain_gen::in_void(h.pos[1]) || (h.state == State::Ground && h.age > 1200) {
             gone.push(h.rid);
             continue;
         }
-        let _dim = crate::game::dim::enter(h.dim);
         let terrain = if h.dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(h.dim).max(1) - 1] };
         match h.state {
             State::HookedMob(r) => {

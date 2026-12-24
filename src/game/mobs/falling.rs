@@ -12,6 +12,7 @@
 //! 隣への知らせをそちらの道具でそろえるため、ここでは「着いた」を landed に積むだけ。
 //! 当たる（金床・鍾乳石）: 着地のとき箱に重なっている人・モブへ min(⌈落ちた高さ − 1⌉ × 倍率, 上限)（Java の FallingBlockEntity）。
 //! 止めるとき（main.rs）は settle_all で、落ちている途中の物を着地の場所へ置いてから保存する。
+//! 本体の入れ替えでは、引き継ぎのファイル（Entities::handoff_save）に入れて、次の本体で続きから落とす（to_nbt・resume）。
 
 use super::*;
 
@@ -22,6 +23,13 @@ pub struct Hurt {
     pub max: f32,
     pub key: &'static str,
     pub cause: &'static str,
+}
+
+impl Hurt {
+    /// 金床: 1 ブロック 2・上限 40
+    pub const ANVIL: Hurt = Hurt { per: 2.0, max: 40.0, key: "death.attack.anvil", cause: "anvil" };
+    /// 鍾乳石・つららの先: ⌈落ちた高さ − 1⌉ × 6、上限 40（Java の setHurtsEntities。大きさは最低 6）
+    pub const STALACTITE: Hurt = Hurt { per: 6.0, max: 40.0, key: "death.attack.stalactite", cause: "stalactite" };
 }
 
 pub struct Falling {
@@ -37,6 +45,8 @@ pub struct Falling {
     speleothem: bool,
     age: u32,
     pub(super) viewers: HashSet<ConnId>,
+    /// 前の本体から引き継いだ（あとから入ってくる人にも見せる）
+    resumed: bool,
 }
 
 /// 着いた（ブロックの tick が置く）
@@ -91,11 +101,41 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>,
     let rid = shared.next_entity_id();
     let (cx, cz) = (p[0] >> 4, p[2] >> 4);
     let viewers: HashSet<ConnId> = sessions.iter().filter(|(_, o)| o.state == State::InGame && o.wants_chunk_in(dim, cx, cz)).map(|(&i, _)| i).collect();
-    let f = Falling { rid, pos: [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], vel: [0.0, -0.0392, 0.0], block, dim, start_y: p[1] as f32, hurt, speleothem, age: 0, viewers };
+    let f = Falling { rid, pos: [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], vel: [0.0, -0.0392, 0.0], block, dim, start_y: p[1] as f32, hurt, speleothem, age: 0, viewers, resumed: false };
     send_to(out, &f.viewers, &add_packet(&f));
     crate::script::events::other_spawned(rid, "minecraft:falling_block", f.pos, dim);
     m.falling.insert(rid, f);
     rid
+}
+
+/// 入れ替えで次の本体へ渡す形。着いてまだ置かれていない物は、そのマスの中で落とし直す
+/// （ハーフなど低い物の上に着いた分もそのマスで止まるように、いちばん高い 15/16 から）
+pub fn to_nbt(m: &Mobs) -> Vec<Compound> {
+    let one = |dim: i32, pos: [f32; 3], vel: [f32; 3], start_y: f32, block: u32, hurt: Option<Hurt>, speleothem: bool| {
+        let mut c = in_flight_nbt("falling", dim, pos, vel);
+        c.insert("StartY", Value::Float(start_y));
+        c.insert("Block", Value::Int(block as i32));
+        c.insert("Hurt", Value::String(hurt.map_or("", |h| h.cause).into()));
+        c.insert("Speleothem", Value::Byte(speleothem as i8));
+        c
+    };
+    let landed = m.falling_landed.iter().map(|l| one(l.dim, [l.cell[0] as f32 + 0.5, l.cell[1] as f32 + 0.9375, l.cell[2] as f32 + 0.5], [0.0, -0.0392, 0.0], (l.cell[1] + l.fell + 1) as f32, l.block, None, l.speleothem));
+    m.falling.values().map(|f| one(f.dim, f.pos, f.vel, f.start_y, f.block, f.hurt, f.speleothem)).chain(landed).collect()
+}
+
+/// 前の本体で落ちている途中だった物を、続きから落とす（今の次元で）
+pub fn resume(m: &mut Mobs, shared: &Shared, c: &Compound) -> bool {
+    let f3 = crate::game::entities::nbt_f3;
+    let (Some(pos), Some(vel), Some(block)) = (f3(c, "Pos"), f3(c, "Motion"), c.int("Block")) else { return false };
+    let block = block as u32;
+    if shared.blocks.by_hash(block).is_none() {
+        return false;
+    }
+    let start_y = if let Some(Value::Float(y)) = c.get("StartY") { *y } else { pos[1] };
+    let hurt = [Hurt::ANVIL, Hurt::STALACTITE].into_iter().find(|h| c.str("Hurt") == Some(h.cause));
+    let rid = shared.next_entity_id();
+    m.falling.insert(rid, Falling { rid, pos, vel, block, dim: crate::game::dim::current(), start_y, hurt, speleothem: c.int("Speleothem").unwrap_or(0) != 0, age: 0, viewers: HashSet::new(), resumed: true });
+    true
 }
 
 pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
@@ -109,6 +149,11 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
             let _dim = crate::game::dim::enter(f.dim);
             let terrain = if f.dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(f.dim).max(1) - 1] };
             f.age += 1;
+            if f.resumed {
+                for i in newcomers(sessions, &mut f.viewers, f.dim, f.pos) {
+                    out.push(i, add_packet(f));
+                }
+            }
             // 出た tick の速さ（−0.0392）でまず動き、そのあと重さと抵抗
             let mv = physics::move_box(terrain, shared, f.pos, SIZE, SIZE, f.vel, buf, false);
             f.pos = mv.pos;
@@ -116,7 +161,7 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
             // 横の速さはスクリプトの applyImpulse でだけ付く（BDS 1.26.70.3 12/23・bp/OpVa: 0.3 → 0.29 → 0.29 → 0.28）
             f.vel[0] *= 0.98;
             f.vel[2] *= 0.98;
-            if mv.on_ground || f.pos[1] < -70.0 || f.age > 1200 {
+            if mv.on_ground || crate::world::terrain_gen::in_void(f.pos[1] + OFFSET) || f.age > 1200 {
                 done.push(f.rid);
                 continue;
             }
@@ -128,7 +173,8 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
         lend_removing(m, ents, rid, false);
         let Some(f) = m.falling.remove(&rid) else { continue };
         send_to(out, &f.viewers, &pk::remove_actor(f.rid as i64));
-        if f.pos[1] < -70.0 || f.age > 1200 {
+        let _dim = crate::game::dim::enter(f.dim);
+        if crate::world::terrain_gen::in_void(f.pos[1] + OFFSET) || f.age > 1200 {
             continue;
         }
         // 当たる: 着いた箱に重なっている人・モブ
@@ -176,5 +222,58 @@ pub fn settle_all(m: &mut Mobs, shared: &Shared) {
             p[1] -= 1;
         }
         w.set_block(p, block, &shared.blocks, shared.air, shared.fallback_block);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 引き継ぎのファイルを通しても、落ちている途中の物は同じ tick に同じ所へ同じ高さから着く
+    #[test]
+    fn falling_blocks_go_on_after_handoff() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let ground = sh.flat.iter().map(|x| x.0).max().unwrap();
+        let anvil = sh.blocks.default_of("minecraft:anvil").unwrap().network_hash;
+        let file = std::env::temp_dir().join(format!("karo-falling-{}.nbt", std::process::id()));
+        let hand_over = |e: Entities| {
+            assert_eq!(e.handoff_save(&file, &sh, true, &[]).unwrap(), 1);
+            let mut n = Entities::default();
+            assert_eq!(n.handoff_load(&file, &sh, &mut vec![]), 1);
+            n
+        };
+        // (着いた tick, マス, 落ちた高さ)
+        let land = |mut e: Entities, swap_at: Option<u32>| {
+            for t in 0..400 {
+                if swap_at == Some(t) {
+                    e = hand_over(e);
+                    assert_eq!(e.mobs.falling.values().next().unwrap().hurt.map(|h| h.cause), Some("anvil"));
+                }
+                let mut m = std::mem::take(&mut e.mobs);
+                tick(&mut m, &mut e, &sh, &mut HashMap::new(), &mut Outbox::new());
+                if let Some(l) = m.falling_landed.pop() {
+                    assert_eq!((l.block, l.speleothem, l.dim), (anvil, false, 0));
+                    return (t, l.cell, l.fell);
+                }
+                e.mobs = m;
+            }
+            panic!("着かない");
+        };
+        let start = || {
+            let mut e = Entities::default();
+            spawn(&mut e.mobs, &sh, &HashMap::new(), &mut Outbox::new(), [4, ground + 21, -8], anvil, Some(Hurt::ANVIL), false);
+            e
+        };
+        let straight = land(start(), None);
+        assert_eq!((straight.1, straight.2), ([4, ground + 1, -8], 19));
+        for t in [0, 1, 9, straight.0] {
+            assert_eq!(land(start(), Some(t)), straight, "{t} tick 目に入れ替え");
+        }
+        // 着いてまだ置かれていない物も、同じマスへ同じ高さで着く
+        let mut e = Entities::default();
+        e.mobs.falling_landed.push(Landed { dim: 0, cell: [4, ground + 1, -8], block: anvil, speleothem: false, fell: 19 });
+        let again = land(hand_over(e), None);
+        assert_eq!((again.1, again.2), ([4, ground + 1, -8], 19));
     }
 }

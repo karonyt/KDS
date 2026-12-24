@@ -595,11 +595,12 @@ impl KwfWorld {
     /// チャンクを読み、ネットワークの形にする。無ければ None。
     /// ロックの中では読むだけにして、組み立てはロックの外で行う（読み出しのスレッドを並べられる）。
     pub fn network_chunk(&self, pos: ChunkPos, blocks: &Blocks, air: u32, fallback: u32) -> std::io::Result<Option<NetChunk>> {
-        Ok(self.network_parts(pos, blocks, air, fallback, None)?.map(|p| p.full(air)))
+        Ok(self.network_parts(pos, blocks, air, fallback, None, true)?.map(|p| p.full(air)))
     }
 
-    /// network_chunk と同じだが、サブチャンクごとに分けた形で（要求方式。class があれば高さの地図も）
-    pub fn network_parts(&self, pos: ChunkPos, blocks: &Blocks, air: u32, fallback: u32, class: Option<TopClass>) -> std::io::Result<Option<NetParts>> {
+    /// network_chunk と同じだが、サブチャンクごとに分けた形で（要求方式。class があれば高さの地図も）。
+    /// xray: アンチ X-ray で鉱石を隠すか（ブロックを送らない LevelChunk の枠だけなら要らない）
+    pub fn network_parts(&self, pos: ChunkPos, blocks: &Blocks, air: u32, fallback: u32, class: Option<TopClass>, xray: bool) -> std::io::Result<Option<NetParts>> {
         let (rx, rz) = pos.region();
         // 変えたチャンクは写す・写し（cache）にあればそれを借りる・無ければ圧縮したまま読むだけ（展開はロックの外）
         enum Got {
@@ -607,7 +608,7 @@ impl KwfWorld {
             Shared(std::sync::Arc<kwf::Chunk>),
             Raw(kwf::RawChunk),
         }
-        let (got, rids) = {
+        let (got, mut rids) = {
             let mut g = self.lk();
             let inner = &mut *g;
             let got = if let Some(c) = inner.edited.get(&pos) {
@@ -643,8 +644,25 @@ impl KwfWorld {
                 &shared_c
             }
             Got::Raw(r) => {
-                own_c = r.decode()?;
-                &own_c
+                let c = r.decode()?;
+                // 前の作り方のチャンクは、鉱石を足してから送る（backfill.rs）。展開している間に変わっているかもしれないので、錠の中で読み直す
+                if super::backfill::wanted(pos.dim, &c).is_some() {
+                    let mut g = self.lk();
+                    let inner = &mut *g;
+                    if let Some(c) = self.chunk_arc(inner, pos, blocks, fallback) {
+                        shared_c = c;
+                        if let Some(reg) = self.region(inner, (pos.dim, rx, rz), blocks, fallback)? {
+                            rids = reg.rids.clone();
+                        }
+                        &shared_c
+                    } else {
+                        own_c = c;
+                        &own_c
+                    }
+                } else {
+                    own_c = c;
+                    &own_c
+                }
             }
         };
         // 地形の記録が無いチャンク（BDS から取り込んだ箱などの記録だけ）は、無いものとして地形生成に作らせる（cached と同じ。
@@ -661,18 +679,41 @@ impl KwfWorld {
         }) {
             super::watch::note_loaded(pos.dim, pos.x, pos.z, be);
         }
-        // アンチ X-ray: チャンクの外の隣は、そのブロックを引いて決める（鉱石が縁にあるときだけ）
+        // アンチ X-ray: チャンクの外の隣は、隣のチャンクの縁を見て決める（鉱石が縁にあるときだけ）。
+        // 隣は向きごとに 1 回だけ借りる（前は縁の鉱石 1 つごとにロックを取ってブロックを引いていた）
+        let mut side: [Option<Option<Borrowed>>; 4] = Default::default();
         let mut edge = |lx: i32, y: i32, lz: i32| -> bool {
             let Some(x) = super::xray::get() else { return true };
-            match self.block_at([pos.x * 16 + lx, y, pos.z * 16 + lz], blocks, air, fallback) {
-                Some(r) => x.hide.contains(&r),
-                None => false,
+            let (i, dx, dz) = if lx < 0 {
+                (0, -1, 0)
+            } else if lx > 15 {
+                (1, 1, 0)
+            } else if lz < 0 {
+                (2, 0, -1)
+            } else {
+                (3, 0, 1)
+            };
+            match side[i].get_or_insert_with(|| self.borrow_chunk(ChunkPos { x: pos.x + dx, z: pos.z + dz, dim: pos.dim }, blocks, fallback)) {
+                Some((c, rids)) => cell_of(c, rids, air, [lx & 15, y, lz & 15]).is_some_and(|r| x.hide.contains(&r)),
+                // まだ作っていない隣は隠す側と見る。前は見せる側に倒していて、新しい土地では境の鉱石の 4 割がそのまま見えていた（12/24）
+                None => true,
             }
         };
-        let mut parts = encode_parts(c, &rids, air, pos.dim, Some(&mut edge), class);
+        let mut parts = encode_parts(c, &rids, air, pos.dim, xray.then_some(&mut edge as &mut dyn FnMut(i32, i32, i32) -> bool), class);
         // 実体（ブロックエンティティ）が無いと見えない・開かないブロック（エンダーチェスト）に、見た目の実体を足して送る
         parts.block_entities.extend(missing_shown_bes(c, &rids, blocks, pos));
         Ok(Some(parts))
+    }
+
+    /// 読むだけのために、チャンクと「状態の番号 → ハッシュ」の表を借りる。無い・まだ作っていないなら None
+    fn borrow_chunk(&self, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> Option<Borrowed> {
+        let mut g = self.lk();
+        let inner = &mut *g;
+        self.touch(inner, pos, blocks, fallback);
+        let c = self.chunk_arc(inner, pos, blocks, fallback)?;
+        let (rx, rz) = pos.region();
+        let rids = self.region(inner, (pos.dim, rx, rz), blocks, fallback).ok()??.rids.clone();
+        Some((c, rids))
     }
 
     /// 読むだけのとき: 写し（cache）のチャンクは clone せずに借りる（変えたチャンクだけ写す）
@@ -698,7 +739,7 @@ impl KwfWorld {
                         None => None,
                     };
                     match read.or_else(|| self.generate(inner, pos, blocks, fallback)) {
-                        Some(c) => c,
+                        Some(c) => self.backfill(inner, pos, &c, blocks, fallback).map(|b| (*b).clone()).unwrap_or(c),
                         None => return Ok(None),
                     }
                 }
@@ -745,9 +786,65 @@ impl KwfWorld {
         if ungenerated(&c) && crate::worldgen::server::get_dim(pos.dim).is_some() {
             return None;
         }
+        if let Some(c) = self.backfill(inner, pos, &c, blocks, fallback) {
+            return Some(c);
+        }
         let c = std::sync::Arc::new(c);
         inner.cache.insert(pos, c.clone(), epoch);
         Some(c)
+    }
+
+    /// 前の作り方の KDS のネザー・エンドなら、生成ルールの鉱石を足して edited に入れる（backfill.rs。保存で書かれる）。当てはまらなければ None
+    fn backfill(&self, inner: &mut Inner, pos: ChunkPos, c: &kwf::Chunk, blocks: &Blocks, fallback: u32) -> Option<std::sync::Arc<kwf::Chunk>> {
+        use super::backfill;
+        let rules = backfill::wanted(pos.dim, c)?;
+        let t = std::time::Instant::now();
+        let air = blocks.default_of("minecraft:air").map(|b| b.network_hash)?;
+        let (rx, rz) = pos.region();
+        let rids = self.region(inner, (pos.dim, rx, rz), blocks, fallback).ok()??.rids.clone();
+        let c = std::sync::Arc::new(c.clone());
+        let list = backfill::ores(rules, pos, (c.clone(), rids), air, blocks, &mut |p| self.peek(inner, p, blocks, fallback));
+        let mut c = std::sync::Arc::unwrap_or_clone(c);
+        let mut st_of: Vec<(u32, u32)> = vec![];
+        for &(_, _, b) in &list {
+            if st_of.iter().all(|s| s.0 != b) {
+                let nbt = inner.by_hash.get(&b).cloned()?;
+                let reg = self.region(inner, (pos.dim, rx, rz), blocks, fallback).ok()??;
+                let before = reg.region.states.list.len();
+                let i = reg.region.states.intern(&nbt);
+                if reg.region.states.list.len() > before {
+                    std::sync::Arc::make_mut(&mut reg.rids).push(b);
+                }
+                st_of.push((b, i));
+            }
+        }
+        for &(sy, i, b) in &list {
+            let st = st_of.iter().find(|s| s.0 == b)?.1;
+            if let Some(Payload::Sub { layers, .. }) = c.entries.iter_mut().find(|e| e.tag == bedrock::TAG_SUBCHUNK && e.sub == Some(sy)).map(|e| &mut e.payload) {
+                if let Some(l) = layers.first_mut() {
+                    set_in_layer(l, i, st);
+                }
+            }
+        }
+        backfill::mark(&mut c);
+        inner.edited.insert(pos, c);
+        backfill::note(list.len(), t);
+        inner.edited.get_arc(&pos).cloned()
+    }
+
+    /// 隣のチャンクを見るだけ（作らない・鉱石も足さない・写しにも入れない）。無ければ None、あるのに読めなければ Err
+    fn peek(&self, inner: &mut Inner, pos: ChunkPos, blocks: &Blocks, fallback: u32) -> std::io::Result<Option<super::backfill::Loaded>> {
+        let key = (pos.dim, pos.region().0, pos.region().1);
+        let c = match inner.edited.get_arc(&pos).cloned().or_else(|| inner.cache.get(&pos).map(|c| c.0.clone())) {
+            Some(c) => Some(c),
+            None => match self.region(inner, key, blocks, fallback)? {
+                Some(reg) => reg.region.read(pos)?.map(std::sync::Arc::new),
+                None => None,
+            },
+        };
+        // 記録だけで地形の無いチャンクは、まだ無いのと同じ（cached と同じ）
+        let Some(c) = c.filter(|c| !ungenerated(c)) else { return Ok(None) };
+        Ok(self.region(inner, key, blocks, fallback)?.map(|reg| (c, reg.rids.clone())))
     }
 
     /// ネザー・エンドで、まだ無いチャンクなら先に作っておく（リージョンの番号表を引く前に呼ぶ）。
@@ -915,7 +1012,7 @@ impl KwfWorld {
         }
         let mut c = kwf::Chunk {
             entries: vec![
-                kwf::Entry { tag: bedrock::TAG_VERSION, sub: None, payload: Payload::Raw(vec![41]) },
+                kwf::Entry { tag: bedrock::TAG_VERSION, sub: None, payload: Payload::Raw(vec![super::backfill::version_for(pos.dim)]) },
                 kwf::Entry { tag: bedrock::TAG_DATA3D, sub: None, payload: Payload::Raw(data3d) },
                 kwf::Entry { tag: 0x36, sub: None, payload: Payload::Raw(2i32.to_le_bytes().to_vec()) },
             ],
@@ -926,7 +1023,28 @@ impl KwfWorld {
             c.entries.push(kwf::Entry { tag: bedrock::TAG_SUBCHUNK, sub: Some(y), payload: Payload::Sub { version: 9, y: Some(y), layers } });
         }
         inner.edited.insert(pos, c);
+        drop(g);
+        self.open_seams(pos, blocks, fallback);
         true
+    }
+
+    /// 新しく作ったチャンクの縁で開いた、隣のチャンクの鉱石を SEAM に積む（アンチ X-ray。隣を送ったときは、まだ無いこちら側を隠す側と見ていた）
+    fn open_seams(&self, pos: ChunkPos, blocks: &Blocks, fallback: u32) {
+        let (Some(x), Some(air)) = (super::xray::get(), blocks.default_of("minecraft:air").map(|b| b.network_hash)) else { return };
+        let t0 = std::time::Instant::now();
+        let Some((n, nr)) = self.borrow_chunk(pos, blocks, fallback) else { return };
+        let mut open = vec![];
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let q = ChunkPos { x: pos.x + dx, z: pos.z + dz, dim: pos.dim };
+            let Some((c, cr)) = self.borrow_chunk(q, blocks, fallback) else { continue };
+            seam_ores(&c, &cr, (dx, dz), &x.ore, |p| cell_of(&n, &nr, air, p).is_some_and(|r| !x.hide.contains(&r)), |p| open.push((pos.dim, [q.x * 16 + p[0], p[1], q.z * 16 + p[2]])));
+        }
+        for (s, v) in super::xray::STAT_SEAM.iter().zip([1, t0.elapsed().as_nanos() as u64, open.len() as u64]) {
+            s.fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !open.is_empty() {
+            super::xray::SEAM.lock().unwrap().extend(open);
+        }
     }
 
     /// seq より後にこの次元で変わった位置を out へ。戻り値は新しい番号。控えがあふれて分からなければ None（全部忘れること）
@@ -999,19 +1117,7 @@ impl KwfWorld {
             shared_c = self.cached(inner, pos, blocks, fallback)?;
             &shared_c
         };
-        let sy = (p[1] >> 4) as i8;
-        for e in &c.entries {
-            if e.sub != Some(sy) {
-                continue;
-            }
-            if let Payload::Sub { layers, .. } = &e.payload {
-                let (h, words, pal) = layers.first()?;
-                let idx = (((p[0] & 15) as usize) << 8) | (((p[2] & 15) as usize) << 4) | (p[1] & 15) as usize;
-                let i = palette_index(h >> 1, words, idx);
-                return pal.get(i).and_then(|&s| rids.get(s as usize)).copied();
-            }
-        }
-        Some(air)
+        cell_of(c, &rids, air, p)
     }
 
     /// ブロックを置き換える（layer 0）。置けたら true。
@@ -1628,6 +1734,7 @@ impl KwfWorld {
         let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
         let mut g = self.lk();
         let inner = &mut *g;
+        self.touch(inner, pos, blocks, fallback);
         let (rx, rz) = pos.region();
         let Some(table) = self.region(inner, (self.dim, rx, rz), blocks, fallback).ok().flatten().map(|r| r.rids.clone()) else { return vec![] };
         let shared_c;
@@ -1764,6 +1871,7 @@ impl KwfWorld {
         for cx in (min[0] >> 4)..=(max[0] >> 4) {
             for cz in (min[2] >> 4)..=(max[2] >> 4) {
                 let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
+                self.touch(inner, pos, blocks, fallback);
                 let (rx, rz) = pos.region();
                 let Ok(Some(reg)) = self.region(inner, (self.dim, rx, rz), blocks, fallback) else { continue };
                 let rids = reg.rids.clone();
@@ -2305,7 +2413,55 @@ fn pack(bits: u8, idx: &[u16]) -> Vec<u32> {
     w
 }
 
-fn palette_index(bits: u8, words: &[u32], i: usize) -> usize {
+/// チャンク c の、(dx, dz) と反対の向きの縁にある鉱石のうち、向かい（新しいチャンクの中の位置）が開いている物を found へ（c の中の位置）
+fn seam_ores(c: &kwf::Chunk, rids: &[u32], (dx, dz): (i32, i32), ore: &HashMap<u32, u32>, open: impl Fn([i32; 3]) -> bool, mut found: impl FnMut([i32; 3])) {
+    for e in &c.entries {
+        let (Some(sy), Payload::Sub { layers, .. }) = (e.sub, &e.payload) else { continue };
+        let Some((h, words, pal)) = layers.first() else { continue };
+        let is: Vec<bool> = pal.iter().map(|&s| rids.get(s as usize).is_some_and(|r| ore.contains_key(r))).collect();
+        if !is.contains(&true) {
+            continue;
+        }
+        for k in 0..16 {
+            // c の縁の列と、その向かいの列
+            let (x, z) = match (dx, dz) {
+                (1, _) => (0, k),
+                (-1, _) => (15, k),
+                (_, 1) => (k, 0),
+                _ => (k, 15),
+            };
+            for ly in 0..16 {
+                let i = palette_index(h >> 1, words, (x as usize) << 8 | (z as usize) << 4 | ly as usize);
+                let y = sy as i32 * 16 + ly;
+                if is.get(i).copied().unwrap_or(false) && open([(x - dx) & 15, y, (z - dz) & 15]) {
+                    found([x, y, z]);
+                }
+            }
+        }
+    }
+}
+
+/// 借りたチャンク（中身・状態の番号 → ハッシュの表）
+type Borrowed = (std::sync::Arc<kwf::Chunk>, std::sync::Arc<Vec<u32>>);
+
+/// チャンクの中の 1 マス（1 層目）。サブチャンクが無ければ空気
+fn cell_of(c: &kwf::Chunk, rids: &[u32], air: u32, p: [i32; 3]) -> Option<u32> {
+    let sy = (p[1] >> 4) as i8;
+    for e in &c.entries {
+        if e.sub != Some(sy) {
+            continue;
+        }
+        if let Payload::Sub { layers, .. } = &e.payload {
+            let (h, words, pal) = layers.first()?;
+            let idx = (((p[0] & 15) as usize) << 8) | (((p[2] & 15) as usize) << 4) | (p[1] & 15) as usize;
+            let i = palette_index(h >> 1, words, idx);
+            return pal.get(i).and_then(|&s| rids.get(s as usize)).copied();
+        }
+    }
+    Some(air)
+}
+
+pub(crate) fn palette_index(bits: u8, words: &[u32], i: usize) -> usize {
     if bits == 0 {
         return 0;
     }
@@ -2598,7 +2754,7 @@ pub fn encode_parts(c: &kwf::Chunk, rids: &[u32], air: u32, dim: i32, edge: Opti
                 _ => None,
             })
             .collect();
-        let r = super::xray::obfuscate(&layers, lo, edge);
+        let r = super::xray::obfuscate(&layers, lo, dim, edge);
         if !r.is_empty() {
             hidden = vec![None; n_subs];
             for (i, x) in r {
@@ -3172,5 +3328,38 @@ mod biome_canon_tests {
         // 残りは最後の区切りと同じ（0xff）
         assert_eq!(got[7], got[6]);
         assert_eq!(got[8], got[6]);
+    }
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+
+    /// 決めたマスだけ状態を変えたサブチャンク 1 つのチャンク（ほかは状態 0）
+    fn chunk(sy: i8, at: &[([usize; 3], u16)]) -> kwf::Chunk {
+        let mut idx = vec![0u16; 4096];
+        for &([x, y, z], v) in at {
+            idx[x << 8 | z << 4 | y] = v;
+        }
+        let bits = bits_for(4);
+        let layers = vec![(bits << 1, pack(bits, &idx), vec![0, 1, 2, 3])];
+        kwf::Chunk { entries: vec![kwf::Entry { tag: bedrock::TAG_SUBCHUNK, sub: Some(sy), payload: Payload::Sub { version: 9, y: Some(sy), layers } }] }
+    }
+
+    /// 状態 1 = 鉱石。新しいチャンクの向かいのマスが開いている縁の鉱石だけを知らせる
+    #[test]
+    fn ore_opened_by_new_neighbour() {
+        let (rids, ore) = ([10, 11, 12, 13], HashMap::from([(11, 10)]));
+        let c = chunk(-4, &[([0, 4, 3], 1), ([0, 5, 3], 1), ([1, 4, 3], 1), ([15, 4, 3], 1), ([7, 9, 15], 1), ([7, 9, 0], 1)]);
+        let open = |want: [i32; 3], dir: (i32, i32)| {
+            let mut got = vec![];
+            seam_ores(&c, &rids, dir, &ore, |p| p == want, |p| got.push(p));
+            got
+        };
+        assert_eq!(open([15, -60, 3], (1, 0)), [[0, -60, 3]], "東隣の西の縁");
+        assert_eq!(open([0, -60, 3], (-1, 0)), [[15, -60, 3]], "西隣の東の縁");
+        assert_eq!(open([7, -55, 15], (0, 1)), [[7, -55, 0]], "南隣の北の縁");
+        assert_eq!(open([7, -55, 0], (0, -1)), [[7, -55, 15]], "北隣の南の縁");
+        assert!(open([15, -50, 3], (1, 0)).is_empty(), "向かいがふさがっている");
     }
 }

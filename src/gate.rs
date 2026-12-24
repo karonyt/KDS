@@ -26,6 +26,7 @@
 //! 本体を 2 つ以上持つとき: 入口は KARO_GATE_SERVERS="名前=ソケット,名前=ソケット" で本体ごとのソケットを待つ
 //! （最初のものが、新しく入った人の行き先）。本体は今までどおり KARO_GATE=<自分のソケット> でつなぐ。
 
+use crate::proto::nbt::{Compound, Value};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -294,6 +295,46 @@ pub struct Stash {
     /// 前の本体がこちらから閉じて、クライアントの「閉じた」をまだ受け取っていない画面の番号。次の本体が代わりに返事をする。
     /// None = 前の本体が、この項目の無い版だった（12/23 に後ろへ足した）
     pub closed: Option<Vec<u8>>,
+    /// クライアントが保存した位置にいて、入れ替えの間も自分で動き続けている（乗り物・ベッド・移している途中でない）。
+    /// 次の本体は位置を送り直さない（12/24 に後ろへ足した。None = 送り直す・前の版）
+    pub going: Option<Going>,
+}
+
+/// 入れ替えの間の動きを、次の本体が続きから確かめるための値
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Going {
+    /// 最後の 1 tick に動いた距離（ブロック）
+    pub step: f32,
+    /// まわりの何チャンクまで、もうクライアントに届けてあるか
+    pub had: u8,
+    /// 1 滑空・2 泳ぐ・4 這う・8 走る（クライアントは始めたときに 1 回言うだけ）
+    pub pose: u8,
+}
+
+/// 入れ替わる本体が受け取ったまま扱っていない包み（動き・設置・チャットなど）。次の本体が、引き継いだ人ごとに、入口の取り置きより先に扱う
+#[derive(Debug, Clone, PartialEq)]
+pub struct Left {
+    pub id: u64,
+    /// 中の「閉じた」（ContainerClose）には、前の本体がもう返事をした
+    pub closed_done: bool,
+    pub data: Vec<u8>,
+}
+
+impl Left {
+    /// 落ちている物などと同じ引き継ぎのファイルに入れる（Entities::handoff_save）
+    pub fn to_nbt(&self) -> Value {
+        let mut c = Compound::new();
+        c.insert("Conn", Value::Long(self.id as i64));
+        c.insert("ClosedDone", Value::Byte(self.closed_done as i8));
+        c.insert("Data", Value::ByteArray(self.data.clone()));
+        Value::Compound(c)
+    }
+
+    pub fn from_nbt(v: &Value) -> Option<Self> {
+        let Value::Compound(c) = v else { return None };
+        let Some(Value::ByteArray(d)) = c.get("Data") else { return None };
+        Some(Self { id: c.int("Conn")? as u64, closed_done: c.int("ClosedDone")? != 0, data: d.clone() })
+    }
 }
 
 const STASH_MAGIC: &[u8; 4] = b"KST1";
@@ -321,6 +362,9 @@ impl Stash {
             let v = &v[..v.len().min(u8::MAX as usize)];
             b.push(v.len() as u8);
             b.extend_from_slice(v);
+            let g = self.going.unwrap_or(Going { step: -1.0, had: 0, pose: 0 });
+            b.extend_from_slice(&g.step.to_le_bytes());
+            b.extend_from_slice(&[g.had, g.pose]);
         }
         b
     }
@@ -350,7 +394,8 @@ impl Stash {
         let dim = take(&mut o, 4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
         let blob_cache = take(&mut o, 1).is_some_and(|b| b[0] != 0);
         let closed = take(&mut o, 1).map(|b| b[0] as usize).and_then(|n| take(&mut o, n).map(|b| b.to_vec()));
-        Some(Self { compression, threshold, runtime_id, uuid, chunk_radius, login, transport_key: (!key.is_empty()).then_some(key), catalog, proto, moved, dim, blob_cache, closed })
+        let going = take(&mut o, 6).map(|b| Going { step: f32::from_le_bytes(b[..4].try_into().unwrap()), had: b[4], pose: b[5] }).filter(|g| g.step >= 0.0);
+        Some(Self { compression, threshold, runtime_id, uuid, chunk_radius, login, transport_key: (!key.is_empty()).then_some(key), catalog, proto, moved, dim, blob_cache, closed, going })
     }
 }
 
@@ -358,22 +403,38 @@ impl Stash {
 mod tests {
     use super::*;
 
+    /// 入れ替わる本体が扱っていない包みは、引き継ぎのファイルを通しても届いた順・中身のまま
+    #[test]
+    fn left_round_trip() {
+        use crate::proto::nbt::{Enc, read_compound, to_bytes};
+        let l = vec![Left { id: 7, closed_done: true, data: vec![1, 0, 255] }, Left { id: 1 << 40, closed_done: false, data: vec![] }, Left { id: 7, closed_done: false, data: vec![4; 70000] }];
+        let mut c = Compound::new();
+        c.insert("Input", Value::List(10, l.iter().map(Left::to_nbt).collect()));
+        let b = to_bytes(Enc::LittleEndian, &c);
+        let r = read_compound(&mut crate::proto::io::Reader::new(&b), Enc::LittleEndian).unwrap();
+        let Some(Value::List(_, v)) = r.get("Input") else { panic!() };
+        assert_eq!(v.iter().filter_map(Left::from_nbt).collect::<Vec<_>>(), l);
+    }
+
     #[test]
     fn stash_round_trip() {
-        let s = Stash { compression: true, threshold: 256, runtime_id: 42, uuid: [7; 16], chunk_radius: 12, login: vec![1, 2, 3], transport_key: Some("k".into()), catalog: 5, proto: 2259, moved: true, dim: 1, blob_cache: true, closed: Some(vec![7, 0]) };
+        let s = Stash { compression: true, threshold: 256, runtime_id: 42, uuid: [7; 16], chunk_radius: 12, login: vec![1, 2, 3], transport_key: Some("k".into()), catalog: 5, proto: 2259, moved: true, dim: 1, blob_cache: true, closed: Some(vec![7, 0]), going: Some(Going { step: 0.25, had: 9, pose: 1 }) };
         let d = Stash::decode(&s.encode()).unwrap();
         assert_eq!((d.runtime_id, d.chunk_radius, d.login, d.transport_key, d.proto), (42, 12, vec![1, 2, 3], Some("k".into()), 2259));
         assert_eq!((d.moved, d.dim, d.blob_cache), (true, 1, true));
-        assert_eq!(d.closed, Some(vec![7, 0]));
+        assert_eq!((d.closed, d.going), (Some(vec![7, 0]), s.going));
+        assert_eq!(Stash::decode(&Stash { going: None, ..s.clone() }.encode()).unwrap().going, None);
         // 閉じた画面が無い・項目が無い、を区別する
         for c in [None, Some(vec![])] {
             assert_eq!(Stash::decode(&Stash { closed: c.clone(), ..s.clone() }.encode()).unwrap().closed, c);
         }
-        // 古い形（後ろの 3 バイト = closed が無い。さらに 6 バイト無い）も読める
+        // 古い形（後ろの 6 バイト = going が無い。その前の 3 バイト = closed も無い。さらに 6 バイト無い）も読める
         let e = s.encode();
-        let old = Stash::decode(&e[..e.len() - 3]).unwrap();
-        assert_eq!((old.moved, old.dim, old.blob_cache, old.closed), (true, 1, true, None));
+        let old = Stash::decode(&e[..e.len() - 6]).unwrap();
+        assert_eq!((old.closed, old.going), (Some(vec![7, 0]), None));
         let old = Stash::decode(&e[..e.len() - 9]).unwrap();
+        assert_eq!((old.moved, old.dim, old.blob_cache, old.closed), (true, 1, true, None));
+        let old = Stash::decode(&e[..e.len() - 15]).unwrap();
         assert_eq!((old.moved, old.dim, old.proto, old.blob_cache, old.closed), (false, 0, 2259, false, None));
     }
 

@@ -1975,3 +1975,186 @@ fn observer_wire_shared_with_steady_source() {
     assert!(!open(h.kind([13, Y, 10])));
     assert_eq!((h.wire([11, Y, 10]), h.wire([12, Y, 10])), (0, 0));
 }
+
+/// 並んだピストンが一緒に押すとき、先をふさぐ物に数えないのは「この tick に動き終えた、行き先のマス」だけ（#1628）
+#[test]
+fn moved_now_only_landed_cells() {
+    // 上へ伸びるピストン [0,0,0]（石 [0,1,0] を押す）の 2 段目。最後の (本体, 0) は頭
+    let done = Fx::Shove(vec![([0, 1, 0], 7), ([0, 0, 0], 0)], 1, 1.0, true);
+    // 隣で動き始めた物（1 段目）と、縮んで下へ引かれた石
+    let start = Fx::Shove(vec![([0, 3, 1], 7), ([0, 2, 1], 0)], 1, 0.5, true);
+    let pull = Fx::Shove(vec![([5, 2, 0], 7)], 0, 1.0, false);
+    let v = super::moved_now(&[done, Fx::Attach([9, 9, 9]), start, pull]);
+    // 石の行き先・頭のマス（向き 1）と、引かれた石の行き先（向き 0）。本体 [0,0,0]・[0,2,1] と、まだ動いていない [0,3,1] は入らない
+    assert_eq!(v, vec![([0, 2, 0], 1), ([0, 1, 0], 1), ([5, 1, 0], 0)]);
+}
+
+/// 押す処理（apply → shove）を、仮の世界と人 1 人で通す（#1628）
+mod push_body {
+    use super::super::{apply, kind, BCtx};
+    use super::{state, Fx, P};
+    use crate::game::entities::Entities;
+    use crate::game::items::Rng;
+    use crate::game::players::Outbox;
+    use crate::game::session::{Session, Shared, State};
+    use crate::nethernet::server::ConnId;
+    use crate::world::watch::rs_quiet;
+    use std::collections::HashMap;
+
+    const UP: u8 = 1;
+    const WEST: u8 = 4;
+    const EAST: u8 = 5;
+    /// 石を押さない（頭だけ）
+    const HEAD: &[P] = &[];
+
+    struct Stage {
+        sh: Shared,
+        root: std::path::PathBuf,
+    }
+
+    impl Stage {
+        /// 空気だけのチャンク 1 つ（y 64〜79）の世界
+        fn new(tag: &str) -> Self {
+            let _ = crate::data::vanilla();
+            let mut sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+            let root = std::env::temp_dir().join(format!("karo-push-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("region")).unwrap();
+            std::fs::write(root.join("kwf.json"), r#"{"format":"kwf","version":1,"source":"new"}"#).unwrap();
+            let w = crate::world::source::KwfWorld::open(&root, &sh.blocks).unwrap();
+            assert!(w.install_generated(crate::world::bedrock::ChunkPos { x: 0, z: 0, dim: 0 }, vec![(4, vec![sh.air; 4096], None)], vec![0; 512], &sh.blocks, sh.fallback_block));
+            sh.worlds = (0..crate::game::dim::SLOTS).map(|s| w.in_dim(crate::game::dim::of_slot(s))).collect();
+            Self { sh, root }
+        }
+
+        /// ピストン（本体・向き・押す石）を同じ tick に伸ばす。人の足もとの位置を、1 段目のあと・2 段目のあとの順に返す
+        fn push(&self, feet: [f32; 3], ps: &[(P, u8, &[P])]) -> [[f32; 3]; 2] {
+            self.push_as(feet, ps, |_| ()).0
+        }
+
+        /// push の、人の状態を先に変えておく形。本人へ送った横の位置（x, z。歩いた分の線を使っているとき）も返す
+        fn push_as(&self, feet: [f32; 3], ps: &[(P, u8, &[P])], tweak: impl Fn(&mut Session)) -> ([[f32; 3]; 2], Option<[f32; 2]>) {
+            let sh = &self.sh;
+            let b = |n: &str| state::of(&sh.blocks, &format!("minecraft:{n}"), &[]).unwrap();
+            let (stone, base, arm, moving) = (b("stone"), b("piston"), b("piston_arm_collision"), b("moving_block"));
+            let c = BCtx::new(sh).unwrap();
+            let all = (4..12).flat_map(|x| (64..80).flat_map(move |y| (4..12).map(move |z| [x, y, z])));
+            let mut l: Vec<(P, u32)> = all.map(|p| (p, sh.air)).collect();
+            for (p, _, st) in ps {
+                l.push((*p, base));
+                l.extend(st.iter().map(|q| (*q, stone)));
+            }
+            rs_quiet(|| c.w.set_blocks(&l, &sh.blocks, sh.air, sh.fallback_block));
+            let mut s = Session::new(7, [feet[0], feet[1] + 1.62, feet[2]]);
+            s.state = State::InGame;
+            tweak(&mut s);
+            let mut ss: HashMap<ConnId, Session> = HashMap::from([(1, s)]);
+            let (mut out, mut ents, mut rng) = (Outbox::new(), Entities::default(), Rng::new());
+            let r = [0.5f32, 1.0].map(|prog| {
+                let fx = ps.iter().map(|(p, f, st)| Fx::Shove(st.iter().map(|q| (*q, stone)).chain([(*p, 0)]).collect(), *f, prog, true)).collect();
+                let mut writes: Vec<(P, u32)> = vec![];
+                if prog >= 1.0 {
+                    // エンジンと同じ: 元のマスを空けてから、行き先に動くブロック・頭
+                    writes.extend(ps.iter().flat_map(|(_, _, st)| st.iter().map(move |q| (*q, sh.air))));
+                    writes.extend(ps.iter().flat_map(|(_, f, st)| st.iter().map(move |q| (kind::side(*q, *f), moving))));
+                    writes.extend(ps.iter().map(|(p, f, _)| (kind::side(*p, *f), arm)));
+                }
+                apply(&c, &mut ss, sh, &mut out, &mut ents, &mut rng, writes, fx, 100, &kind::Set::default());
+                let p = ss[&1].position;
+                [p[0], p[1] - 1.62, p[2]]
+            });
+            (r, ss[&1].push_line.at())
+        }
+    }
+
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 2e-3
+    }
+
+    /// 並んだピストンの台にまたがって立つ人は、石の上でも頭の上でも 1 段上がる（BDS 1.26.70.3 12/23: 頭は 0.5・1.0 の 2 回）
+    #[test]
+    fn side_by_side_pistons_lift_together() {
+        let g = Stage::new("side");
+        let (a, b): (P, P) = ([8, 64, 8], [8, 64, 9]);
+        let r = g.push([8.5, 66.0, 9.0], &[(a, UP, &[[8, 65, 8]]), (b, UP, &[[8, 65, 9]])]);
+        assert!(near(r[0][1], 66.0) && near(r[1][1], 67.0), "石: {r:?}");
+        let r = g.push([8.5, 65.0, 9.0], &[(a, UP, HEAD), (b, UP, HEAD)]);
+        assert!(near(r[0][1], 65.5) && near(r[1][1], 66.0), "頭: {r:?}");
+        // 片方だけでも上がる
+        let r = g.push([8.5, 65.0, 9.0], &[(a, UP, HEAD)]);
+        assert!(near(r[1][1], 66.0), "片方: {r:?}");
+    }
+
+    /// 前の通知が届いていない人へは、歩いた分の線の位置を送る。線の先が壁・床の外なら、客の申告へ寄せる。
+    /// サーバーの持つ位置は客の申告のまま（BDS 1.26.70.3 12/23: 遅れ 0.3 秒の昇降機でも、送る位置は行き来しない）
+    #[test]
+    fn late_client_is_sent_the_line() {
+        let g = Stage::new("line");
+        let lift: (P, u8, &[P]) = ([8, 64, 8], UP, &[[8, 65, 8]]);
+        let feet = [8.5f32, 66.0, 8.5];
+        // 送った位置に歩いた分を足した所が z = line
+        let on = |line: f32| {
+            move |s: &mut Session| {
+                s.body.age = 100;
+                let (p, still) = (s.position, crate::game::anticheat::pushline::Step { ground: true, mult: 1.0, ..Default::default() });
+                s.push_line.input(p, still, 0, |_| true);
+                s.push_line.mark(p);
+                s.push_line.pushed([p[0], p[1], line], 1, true, 0);
+            }
+        };
+        let sent = |ps: &[(P, u8, &[P])], line: f32| {
+            let (r, at) = g.push_as(feet, ps, on(line));
+            assert!(near(r[1][1], 67.0) && near(r[1][2], 8.5), "サーバーの位置: {r:?}");
+            at.unwrap()[1]
+        };
+        assert!(near(sent(&[lift], 8.9), 8.9));
+        // 台の外（9.7）には送らない。台に載る所まで寄せる
+        assert!(near(sent(&[lift], 9.7), 9.1));
+        // 頭の高さに壁（動かないピストンの本体）がある: 体が入る所まで寄せる
+        assert!(near(sent(&[lift, ([8, 67, 9], EAST, HEAD)], 8.9), 8.7));
+        // 飛ばされている間・テレポートの着く前は使わない
+        let (_, at) = g.push_as(feet, &[lift], |s| {
+            on(8.9)(s);
+            s.ac.mv.tp_sent = true;
+        });
+        assert!(at.is_none(), "{at:?}");
+        // 数でない位置・向きの入力が来ても、線にも送る位置にも入らない
+        let (r, at) = g.push_as(feet, &[lift], |s| {
+            on(8.9)(s);
+            let p = s.position;
+            crate::game::anticheat::movement::line_input(s, &g.sh, [f32::NAN, p[1], p[2]], 0.0, [0.0, 1.0], 0);
+            on(8.9)(s);
+            crate::game::anticheat::movement::line_input(s, &g.sh, p, f32::INFINITY, [f32::NAN, 1.0], 0);
+        });
+        assert!(near(r[1][1], 67.0) && at.is_none_or(|a| a.iter().all(|v| v.is_finite())), "{r:?} {at:?}");
+    }
+
+    /// 一緒に伸びる隣のピストンでも、動かない本体は体の先をふさぐ。人を本体の中へ押し込まない
+    #[test]
+    fn neighbour_piston_base_still_blocks() {
+        let g = Stage::new("base");
+        // 上向き: 頭（足もと 65 + 1.8 = 66.8）の 0.2 上に、隣のピストンの本体（67）。人は両方のマスにまたがる
+        let (a, b): (P, P) = ([8, 64, 8], [8, 67, 9]);
+        for (k, both) in [("隣も同じ向き", true), ("隣は別の向き", false)] {
+            // 動かないほうは、向きの違うピストンの本体として同じ所をふさぐ
+            let ps = [(a, UP, HEAD), (b, if both { UP } else { EAST }, HEAD)];
+            for (i, p) in g.push([8.5, 65.0, 9.0], &ps).iter().enumerate() {
+                assert!(p[1] + 1.8 <= 67.0 && p[1] > 65.15, "{k} {} 段目: 頭の先 {}", i + 1, p[1] + 1.8);
+            }
+        }
+        // 横向き: 東へ押された人の上半身の先に、隣のピストンの本体（x 7〜8・y 65）
+        let (a, b): (P, P) = ([5, 64, 8], [7, 65, 8]);
+        for (i, p) in g.push([6.3, 64.0, 8.5], &[(a, EAST, HEAD), (b, EAST, HEAD)]).iter().enumerate() {
+            assert!(p[0] + 0.3 <= 7.0 && p[0] > 6.4, "横 {} 段目: 体の先 {}", i + 1, p[0] + 0.3);
+        }
+        // 向かい合う頭どうしは、今までどおり互いにふさぐ
+        let r = g.push([7.0, 64.0, 8.5], &[([5, 64, 8], EAST, HEAD), ([8, 64, 8], WEST, HEAD)]);
+        assert!(near(r[1][0], 7.0), "向かい合う: {r:?}");
+    }
+}

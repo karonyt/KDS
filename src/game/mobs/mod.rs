@@ -498,11 +498,14 @@ pub struct Mobs {
     pub push: push::Push,
     /// チャンクの記録から読んだ落とし物（minecraft:item）。mobs::tick が Entities::items へ出す（entities.rs restore_item）
     found_items: Vec<(i32, Compound)>,
+    /// 手元で扱っている落とし物のうち、まだ読んでいないチャンクの記録に書いてある番号（前の本体から引き継いだ物・保存で書いた物）。
+    /// 出すのは手元の記録だけ
+    held_items: HashMap<(i32, i32, i32), HashSet<u64>>,
 }
 
 impl Default for Mobs {
     fn default() -> Self {
-        Self { load_more: false, list: Default::default(), arrows: HashMap::new(), shots_read: Default::default(), shots_gone: vec![], thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: Default::default(), unready: Default::default(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), uid_rid: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None, push: Default::default(), found_items: vec![] }
+        Self { load_more: false, held_items: HashMap::new(), list: Default::default(), arrows: HashMap::new(), shots_read: Default::default(), shots_gone: vec![], thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: Default::default(), unready: Default::default(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), uid_rid: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None, push: Default::default(), found_items: vec![] }
     }
 }
 
@@ -1047,6 +1050,42 @@ fn send_to(out: &mut Outbox, viewers: &HashSet<ConnId>, p: &[u8]) {
     for &v in viewers {
         out.push(v, p);
     }
+}
+
+// ---- 本体の入れ替え ----
+
+/// 空中にあって、チャンクの記録にもブロックにも無い物を、次の本体へ渡す形（Entities::handoff_save）:
+/// 落ちている途中のブロック・火のついた TNT・飛んでいるエンダーパール
+pub fn in_flight(m: &Mobs) -> Vec<Compound> {
+    [falling::to_nbt(m), tnt::to_nbt(m), thrown::to_nbt(m)].concat()
+}
+
+/// in_flight で渡した物を、続きから動かす（今の次元で）
+pub fn resume_in_flight(m: &mut Mobs, shared: &Shared, c: &Compound) -> bool {
+    match c.str("Kind") {
+        Some("falling") => falling::resume(m, shared, c),
+        Some("tnt") => tnt::resume(m, shared, c),
+        Some("pearl") => thrown::resume(m, shared, c),
+        _ => false,
+    }
+}
+
+/// 渡す物の共通の所
+fn in_flight_nbt(kind: &str, dim: i32, pos: [f32; 3], vel: [f32; 3]) -> Compound {
+    let mut c = Compound::new();
+    c.insert("Kind", Value::String(kind.into()));
+    c.insert("Pos", f3(pos));
+    c.insert("Motion", f3(vel));
+    c.insert("DimensionId", Value::Int(dim));
+    c
+}
+
+/// 引き継いだ物を、まだ見せていない近くの人（seen に足して返す）。前の本体の姿は入れ替えのとき消してある
+fn newcomers(sessions: &HashMap<ConnId, Session>, seen: &mut HashSet<ConnId>, dim: i32, pos: [f32; 3]) -> Vec<ConnId> {
+    let (cx, cz) = ((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
+    let new: Vec<ConnId> = sessions.iter().filter(|(i, o)| o.state == State::InGame && !seen.contains(*i) && o.wants_chunk_in(dim, cx, cz)).map(|(&i, _)| i).collect();
+    seen.extend(new.iter().copied());
+    new
 }
 
 // ---- 作る・消す ----
@@ -2055,6 +2094,11 @@ impl Mobs {
         }
     }
 
+    /// 前の本体から引き継いだ落とし物を、手元で扱い始めた（held_items）
+    pub fn hold_item(&mut self, dim: i32, c: (i32, i32), uid: u64) {
+        self.held_items.entry((dim, c.0, c.1)).or_default().insert(uid);
+    }
+
     /// そのチャンクの記録を読み、モブを出す。落とし物（minecraft:item）は found_items へ（mobs::tick が出す）。読めないもの・知らないものはそのまま残す。
     fn load_chunk(&mut self, shared: &Shared, cx: i32, cz: i32) {
         // BDS のワールドにある絵画・結び目（globals の actorprefix。0x32 が無いチャンクにもある）
@@ -2068,6 +2112,7 @@ impl Mobs {
         let Some(w) = shared.world() else { return };
         // このチャンクの記録の矢・トライデントは読み戻した（store_chunk が今のもので置き換えてよい）
         self.shots_read.insert((crate::game::dim::current(), cx, cz));
+        let held = self.held_items.remove(&(crate::game::dim::current(), cx, cz)).unwrap_or_default();
         let raw = w.raw_record(cx, cz, TAG_ENTITY, &shared.blocks, shared.fallback_block);
         if raw.is_none() && bds.is_empty() {
             return;
@@ -2091,6 +2136,9 @@ impl Mobs {
             let id = c.str("identifier").unwrap_or("").to_string();
             // 落とし物（entities.rs の item_nbt。BDS の記録の minecraft:item も同じ形）
             if id == ITEM_ID {
+                if c.int("UniqueID").is_some_and(|u| u > 0 && held.contains(&(u as u64))) {
+                    continue;
+                }
                 self.found_items.push((crate::game::dim::current(), c));
                 if let Some(sk) = from_bds {
                     self.bds.taken_mob(sk);
@@ -2183,11 +2231,13 @@ impl Mobs {
             if remove {
                 self.shots_read.remove(&(d, cx, cz));
             }
+            self.held_items.remove(&(d, cx, cz));
             return vec![];
         }
         // 記録の矢・トライデントは、読み戻してあれば今のもので置き換える（読んでいないチャンクの分はそのまま）
         let shots_read = self.shots_read.contains(&(d, cx, cz));
         let live: HashSet<u64> = if read { HashSet::new() } else { self.list.keys().copied().collect() };
+        let held = self.held_items.get(&(d, cx, cz));
         let mut keep: Vec<Compound> = old
             .map(|r| crate::world::source::read_block_entities(&r))
             .unwrap_or_default()
@@ -2197,9 +2247,9 @@ impl Mobs {
                 if shots_read && arrows::is_saved_id(id) {
                     return false;
                 }
-                // 落とし物: 読み込んであれば記録の分は手元に出ている（今のもので書き直す）。読んでいなければ、手元に同じ番号が無いものは残す
+                // 落とし物: 読み込んであれば記録の分は手元に出ている（今のもので書き直す）。読んでいなければ、手元で扱っていないものは残す
                 if id == ITEM_ID {
-                    return !read && !c.int("UniqueID").is_some_and(|u| u > 0 && items.get(&(u as u64)).is_some_and(|e| e.dim == d));
+                    return !read && !c.int("UniqueID").is_some_and(|u| u > 0 && (held.is_some_and(|h| h.contains(&(u as u64))) || items.get(&(u as u64)).is_some_and(|e| e.dim == d)));
                 }
                 if tables().find(id).is_none() {
                     return true;
@@ -2239,6 +2289,12 @@ impl Mobs {
                 eprintln!("モブ: チャンク {cx},{cz}（次元 {d}）の記録を書けないので、モブ {} 体・落とし物 {} 個を手放さずに持つ", ids.len(), item_ids.len());
             }
             return vec![];
+        }
+        // 読んでいないチャンクに書いて、手元にも持ったままの物（手放すなら、これからは記録の方が正しい）
+        if read || remove || item_ids.is_empty() {
+            self.held_items.remove(&(d, cx, cz));
+        } else {
+            self.held_items.insert((d, cx, cz), item_ids.iter().copied().collect());
         }
         if remove {
             // 結び目を手放す: つないだモブがまだ手元（隣のチャンク）にいれば、結び目待ちにする。前はリードが切れて落ち、あとで書くモブの
@@ -2308,6 +2364,7 @@ impl Mobs {
             .chain(self.list.values().map(|m| (m.dim, m.chunk().0, m.chunk().1)))
             .chain(self.arrows.values().filter(|a| arrows::savable(a)).map(|a| (a.dim, arrows::arrow_chunk(a).0, arrows::arrow_chunk(a).1)))
             .chain(items.values().map(|e| (e.dim, crate::game::entities::item_chunk(e).0, crate::game::entities::item_chunk(e).1)))
+            .chain(self.held_items.keys().copied())
             .collect();
         for (d, cx, cz) in chunks {
             let _dim = crate::game::dim::enter(d);
@@ -3723,7 +3780,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         }
         lap[2] = t_load.elapsed().as_millis();
         // 奈落の下（コマンドで y=-1000 などへ飛ばされたもの。止まっていても消す）
-        let void: Vec<u64> = m.list.values().filter(|x| x.pos[1] < -128.0 && !x.boss).map(|x| x.rid).collect();
+        let void: Vec<u64> = m.list.values().filter(|x| x.pos[1] < env::gone_y(x.def(), x.dim) && !x.boss).map(|x| x.rid).collect();
         for rid in void {
             m.remove(shared, rid, out);
         }
@@ -3882,6 +3939,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             && !mob.meta_dirty
             && !armor_stand::shaking(mob)
             && mob.health > 0.0
+            // 奈落の床で止まっているモブは間引かない（傷の間隔が 2 倍・4 倍に延びる）
+            && !crate::world::terrain_gen::in_void(mob.pos[1])
             // 仕事場・鐘・家へ歩いている村人は間引かない（間引くと 2 倍・4 倍遅く歩く。12/23 #1545）。集会のあとの仕事の時間は 10000〜11000 の 1000 tick だけで、
             // 人が 50 マスほど離れていると、鐘から約 30 マス先の仕事場に着くのが 10800 ごろになっていた（BDS 1.26.70.3 は 10200 に 16 人中 15 人が着いた）
             && !(mob.ai.goal.is_some() && mob.vl.as_ref().is_some_and(|v| v.anchor.is_some() && !v.sleeping))
@@ -4048,13 +4107,27 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                     mob.nudged = again;
                 }
             }
+            // レールの外のトロッコ: 地面にいれば、動く前に横の速さを半分にする（BDS 1.26.70.3 12/23 #1560・gt-ops/src/CpA1.js: 人が押し続けると
+            // 1 tick に 0.05・0.075・0.0875・0.094 と進む ＝（速さ + 0.1）× 0.5。Java の AbstractMinecart.comeOffTrack と同じ形）
+            // 1 tick に動くのは 0.4 まで。宙では横の速さは減らない（同じく CpR.js・CpR2.js: 0.4 で弾くと落ちる間ずっと 0.4 ずつ・2.0 で弾いても地面で 0.2・0.1…）
+            let cart = d.vehicle == Some(defs::VehicleKind::Minecart);
+            if cart {
+                let k = if was_ground { 0.5 } else { 1.0 };
+                for i in [0, 2] {
+                    mob.vel[i] = mob.vel[i].clamp(-cart::MAX, cart::MAX) * k;
+                }
+            }
             let stuck = bp_parts::stuck(terrain, shared, mob.pos, bw, bh, d);
             let mv = match stuck {
                 Some(k) => [mob.vel[0] * k[0], mob.vel[1] * k[1], mob.vel[2] * k[0]],
                 None => mob.vel,
             };
             physics::STEP.with(|c| c.set(bp_parts::step_height(mob)));
-            let r = if d.collide && off > 0.0 {
+            let r = if d.collide && cart {
+                let mut r = physics::move_cart(terrain, shared, [mob.pos[0], mob.pos[1] - off, mob.pos[2]], bw, bh, mv, &mut buf);
+                r.pos[1] += off;
+                r
+            } else if d.collide && off > 0.0 {
                 let mut r = physics::move_box(terrain, shared, [mob.pos[0], mob.pos[1] - off, mob.pos[2]], bw, bh, mv, &mut buf, mob.on_ground);
                 r.pos[1] += off;
                 r
@@ -4139,6 +4212,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             }
             // 乗り物は落ちても傷つかない（TNT 付きトロッコだけは落ちると爆発する: cart.rs）
             if water || d.families.iter().any(|f| f == "chicken" || f == "blaze") || (matches!(d.brain, Brain::Vehicle | Brain::Stand) && d.id != "minecraft:tnt_minecart") {
+                mob.fall = 0.0;
+            }
+            // 奈落の床に着いた落下の傷は無い（BDS 1.26.70.3 12/24: 牛・ゾンビ・村人・馬・クモ・独自モブを 45 マス落として、奈落の傷だけだった）
+            if landed && crate::world::terrain_gen::in_void(mob.pos[1]) {
                 mob.fall = 0.0;
             }
             if landed {
@@ -4275,6 +4352,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 // uses_uniform_air_drag: 宙では横も縦と同じ 0.98 で減る（推測）
                 if !was_ground && bp_parts::parts(d).and_then(|p| p.uniform_air_drag).is_some() {
                     f = 0.98;
+                }
+                if cart {
+                    f = 1.0; // 地面の分は動く前に掛けた。宙では減らない
                 }
                 mob.vel[0] *= f;
                 mob.vel[2] *= f;
@@ -4426,8 +4506,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 }
             }
         }
-        // 奈落: 体のあるモブは 10 tick ごとに 4 受けて倒れる（env.rs）。体の無い物・独自モブは消えるだけ
-        if mob.pos[1] < if d.custom.is_some() || matches!(d.brain, Brain::Vehicle | Brain::Stand) { -128.0 } else { -400.0 } {
+        // 奈落: 体のあるモブは 10 tick ごとに 4 受けて、床（physics.rs の collect）の上で倒れる（env.rs）。ここは、体の無い物と、床を抜けたときの保険。
+        // 傷を断る独自モブが床に残ったままのときも、ここで消す（env.rs の VOID_LEFT）
+        if mob.pos[1] < env::gone_y(d, mob.dim) || env::left_in_void(mob) {
             gone.push(rid);
             continue;
         }
@@ -5913,6 +5994,71 @@ mod owner_gone_tests {
         m.list.get_mut(&kept[1]).unwrap().dead = Some(1);
         m.store_chunk(&sh, 0, 0, true, true, &items, &mut out);
         assert_eq!(gone(), [kept[1]]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// 前の本体から引き継いだ落とし物は、手元の記録だけから出す（held_items）
+#[cfg(test)]
+mod held_item_tests {
+    use super::*;
+    use crate::game::items::Stack;
+
+    #[test]
+    fn record_of_a_held_item_is_not_used() {
+        let _ = crate::data::vanilla();
+        let mut sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let root = std::env::temp_dir().join(format!("karo-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("region")).unwrap();
+        std::fs::write(root.join("kwf.json"), r#"{"format":"kwf","version":1,"source":"new"}"#).unwrap();
+        let w = crate::world::source::KwfWorld::open(&root, &sh.blocks).unwrap();
+        assert!(w.install_generated(crate::world::bedrock::ChunkPos { x: 0, z: 0, dim: 0 }, vec![(4, vec![sh.air; 4096], None)], vec![0; 512], &sh.blocks, sh.fallback_block));
+        sh.worlds = (0..crate::game::dim::SLOTS).map(|s| w.in_dim(crate::game::dim::of_slot(s))).collect();
+        let (sessions, mut out, file) = (HashMap::new(), Outbox::new(), root.join("handoff-test.nbt"));
+        let id = sh.tables.by_name("minecraft:diamond").unwrap().id;
+        let mut a = Entities::default();
+        for (x, n) in [(4.5, 3), (9.5, 5)] {
+            a.spawn_item(&sh, &sessions, &mut out, Stack { id, meta: 0, count: n, block_rid: 0, nbt: None, stack_id: 0 }, [x, 70.0, 8.5], [0.0; 3], 10);
+        }
+        let first = *a.items.iter().find(|(_, e)| e.stack.count == 3).unwrap().0;
+        // 入れ替え: 記録と引き継ぎのファイルの両方に書き、次の本体は同じ番号で受け取る
+        a.mobs.save_all(&sh, &a.items);
+        let mut next = || {
+            a.handoff_save(&file, &sh, true, &[]).unwrap();
+            let mut n = Entities::default();
+            assert_eq!(n.handoff_load(&file, &sh, &mut vec![]), 2);
+            n
+        };
+        let found = |m: &Mobs| m.found_items.iter().map(|(_, c)| c.compound("Item").and_then(|i| i.int("Count")).unwrap_or(0)).collect::<Vec<_>>();
+        // 出るのは手元にある分だけ
+        for (gone, merged, total) in [(false, false, 8), (true, false, 5), (true, true, 8)] {
+            let mut b = next();
+            if gone {
+                b.items.remove(&first);
+            }
+            if merged {
+                b.items.values_mut().for_each(|e| e.stack.count += 3);
+            }
+            b.mobs.load_chunk(&sh, 0, 0);
+            for (_, c) in std::mem::take(&mut b.mobs.found_items) {
+                b.restore_item(&sh, &sessions, &mut out, &c);
+            }
+            assert_eq!(b.items.values().map(|e| e.stack.count as i32).sum::<i32>(), total);
+        }
+        // 手放した物は、記録から戻る
+        let mut c = next();
+        assert_eq!(c.mobs.store_chunk(&sh, 0, 0, true, false, &c.items, &mut out).len(), 2);
+        c.items.clear();
+        c.mobs.load_chunk(&sh, 0, 0);
+        assert_eq!(found(&c.mobs).len(), 2);
+        // 止めるときに書く記録も、手元にある分だけ
+        let mut d = next();
+        d.items.remove(&first);
+        d.mobs.save_all(&sh, &d.items);
+        let mut e = Entities::default();
+        e.mobs.load_chunk(&sh, 0, 0);
+        assert_eq!(found(&e.mobs), [5]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

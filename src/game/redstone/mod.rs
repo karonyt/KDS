@@ -617,6 +617,7 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
         }
     }
     let mut door_done: std::collections::HashSet<[i32; 3]> = Default::default();
+    let moved = moved_now(&fx);
     for f in fx {
         match f {
             Fx::Sound(name, p, data) => {
@@ -684,7 +685,7 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                     }
                 }
             }
-            Fx::Shove(from, dir, prog, head) => shove(c, shared, sessions, out, ents, &from, dir, prog, head),
+            Fx::Shove(from, dir, prog, head) => shove(c, shared, sessions, out, ents, &from, dir, prog, head, &moved),
             Fx::Attach(p) => super::blocks::piston_attach(shared, p),
             Fx::Tnt(p) => {
                 // 火のついた TNT（動き・爆発は mobs/tnt.rs）。ブロックはエンジンが消してある
@@ -854,6 +855,21 @@ pub fn stats() -> engine::Stats {
     RS[0].lock().map(|g| g.e.stats.clone()).unwrap_or_default()
 }
 
+/// この tick に 1 マス動き終えたブロックと頭の、行き先のマス（向きつき）。体と一緒に同じだけ動くので、体の先をふさがない。
+/// 入れない物（ふさぐ）: ピストンの本体（頭の合図は本体のマスを持っている。本体は動かない）・動き始め（進み 0.5）の物（まだ元のマスにある）。
+/// 向きの違う物は、使う側（shove）で外す
+fn moved_now(fx: &[Fx]) -> Vec<(P, u8)> {
+    let mut v = vec![];
+    for f in fx {
+        if let Fx::Shove(from, dir, prog, _) = f {
+            if *prog >= 1.0 {
+                v.extend(from.iter().map(|&(q, _)| (kind::side(q, *dir), *dir)));
+            }
+        }
+    }
+    v
+}
+
 /// ピストンで動くブロックがエンティティを押す（BDS 1.26.70.3 で gt-join の cmd モード・KARO_ENT_FINE=1 で測った）:
 /// - 動くブロックの箱（元の位置 + 向き × 進み）に体の箱が重なっていれば、体の箱の後ろの端をブロックの前の面にそろえる
 ///   （牛 1.5 → 1.95 → 2.45・落ちている物 1.5 → 1.625 → 2.125・人 1.5 → 1.8 → 2.3。上向きは足もとを上の面へ）。
@@ -865,7 +881,7 @@ pub fn stats() -> engine::Stats {
 ///   次の tick に戻って、押したブロックに埋まったまま止まる（physics::shove_delta・depen）。
 /// - 縮むとき、頭の前にいたものは戻らない（粘着ピストンでも）。引かれるブロックの先にいるものは押す。
 #[allow(clippy::too_many_arguments)]
-fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut Entities, from: &[(P, u32)], dir: u8, prog: f32, head_last: bool) {
+fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, ents: &mut Entities, from: &[(P, u32)], dir: u8, prog: f32, head_last: bool, moved: &[(P, u8)]) {
     use super::mobs::physics;
     let o = kind::side([0, 0, 0], dir);
     let ax = (0..3).find(|&i| o[i] != 0).unwrap_or(1);
@@ -897,7 +913,9 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
     //   （後ろの端が 1.05〜1.95 の体は、1 回目は動かず 2 回目に 2.0 へそろう。前は 1 回目に 1.5 へ押していた）
     // - ブロックの当たりの箱で押す: レールなど箱の無い物は押さない・上付きハーフは低い物（落ちた物）を押さない・柵は柱の先まで
     let mut pushers: Vec<physics::Aabb> = vec![];
-    let mut skip: Vec<P> = vec![];
+    // 同じ向きへ一緒に動いた隣のブロックも、先をふさぐ物に数えない（BDS 1.26.70.3 12/23: 並んだピストンの台にまたがって立つ人も 1 段上がる）。
+    // 前は隣が「前から埋まっているブロック」になって、押す量が 0 だった
+    let mut skip: Vec<P> = moved.iter().filter(|m| m.1 == dir).map(|m| m.0).collect();
     for (k, &(q, r)) in from.iter().enumerate() {
         let head = head_last && k + 1 == from.len();
         let p = if head { prog } else if prog < 1.0 { 0.0 } else { 1.0 };
@@ -934,6 +952,15 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
         let (by, dv) = physics::pushed_by(&b, &pushers, ax, sg)?;
         Some(physics::shove_delta(&b, &by, ax, dv, &still(&b, dv), how))
     };
+    // 中で止まる体（トロッコ・防具立て）は、一緒に動いている先のブロックの手前でも止まる（BDS 1.26.70.3 12/23 #1560・gt-ops/src/CpP2.js:
+    // 石 2 つの列の手前の石に埋まったトロッコは 0.51・防具立ては 0.75 で止まり、石だけが先へ行く。前は 2 マス先まで一緒に運んでいた）
+    let shove_stop = |b: physics::Aabb| -> Option<[f32; 3]> {
+        let (by, dv) = physics::pushed_by(&b, &pushers, ax, sg)?;
+        let mut v = still(&b, dv);
+        // 押される前から重なっている物は数えない（2 マスにまたがる防具立ては、縦の列・スライムの横の動きでそのまま運ばれる）
+        v.extend(pushers.iter().filter(|o| **o != by && !physics::inside(&b, o, 0.01)));
+        Some(physics::shove_delta(&b, &by, ax, dv, &v, physics::Shoved::Stop))
+    };
     for m in ents.mobs.list.values_mut() {
         if m.dim != d || m.dead.is_some() || m.mount.is_some() {
             continue;
@@ -953,7 +980,7 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
         } else {
             physics::Shoved::Stop
         };
-        if let Some(v) = shove_body(b, how) {
+        if let Some(v) = if how == physics::Shoved::Stop { shove_stop(b) } else { shove_body(b, how) } {
             // 絵画は押されるとすぐ外れる（BDS 1.26.70.3 12/23・OpEf。前は絵がブロックの前へずれて、4 秒後に外れた）
             if m.hang.is_some() {
                 m.health = 0.0;
@@ -1056,20 +1083,43 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
         let b = [f[0] - 0.3, f[1], f[2] - 0.3, f[0] + 0.3, f[1] + 1.8, f[2] + 0.3];
         // 人は先のブロックの手前で止まる（BDS 1.26.70.3 12/23・OpEf: 先が石なら 1.7。前は石の中 2.3 へ送っていた）
         if let Some(dv) = shove_body(b, physics::Shoved::Stop).map(|v| v[ax]).filter(|v| *v != 0.0) {
+            use crate::game::anticheat::movement;
+            // 本人へ送る横の位置: 前の通知が届くまでの間は、送った位置に歩いた分を足した線の上（anticheat::pushline）。
+            // そこに立っていても同じだけ押されて、ほかのブロックに入らない所だけ
+            let line = movement::line_ok(s);
+            if line {
+                s.push_line.check(s.position);
+            } else {
+                s.push_line.clear();
+            }
+            let q = s.push_line.aim([s.position[0], s.position[2]], |q| {
+                let e = movement::with_xz([b[0] + 0.3, b[1], b[2] + 0.3], q, ax);
+                let mut a = [e[0] - 0.3, b[1], e[2] - 0.3, e[0] + 0.3, b[4], e[2] + 0.3];
+                if shove_body(a, physics::Shoved::Stop).is_none_or(|v| (v[ax] - dv).abs() > 1e-3) {
+                    return false;
+                }
+                a[ax] += dv;
+                a[ax + 3] += dv;
+                !still(&a, 0.0).iter().any(|o| (0..3).all(|i| a[i] < o[i + 3] - 1e-3 && a[i + 3] > o[i] + 1e-3))
+            });
             s.position[ax] += dv;
             let p = s.position;
             s.shoved = Some((ax, sg, p[ax], s.tick));
             // 本人の体も動かす。クライアントは自分では床と一緒に上がらないので、これが無いと上がったブロックに埋まる
             // （12/23 運営の PC・#1628）。BDS 1.26.70.3 は、押した tick ごとに 1 回送る（動くブロックの上なら 1 回・頭の上なら 0.5 と 1.0 の 2 回）
-            let to = crate::game::anticheat::movement::shove_eye(p);
+            let to = movement::shove_eye(movement::with_xz(p, q, ax));
             // BDS は前に送った値と同じ軸を省く。同じ所で 2 回目に押されると中身が空になり、体が動かないので、ここでは 3 軸とも付ける
             s.queue(crate::proto::packets_cmd::move_local_player(s.runtime_id, to.map(Some)));
+            s.push_line.mark(p);
+            if line {
+                s.push_line.pushed(to, ax, ax == 1 && sg > 0.0, s.tick);
+            }
             // 引き上げ（頭の無い動き）で床に追い越された人は、次の入力を待たずにここで直す（BDS と同じ tick）
             if ax == 1 && sg > 0.0 && !head_last && prog >= 1.0 {
-                crate::game::anticheat::movement::pulled_up(s);
+                movement::pulled_up(s, shared);
             }
             // チート対策に押された分を伝える（昇降機で押し上げられて「飛ぶ」と戻されていた #1581）
-            crate::game::anticheat::movement::note_shove(s, ax, dv);
+            movement::note_shove(s, ax, dv);
             s.push_moved();
         }
     }

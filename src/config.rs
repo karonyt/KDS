@@ -447,6 +447,8 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_NEWMOB_FAST",
     "KARO_OFFLINE",
     "KARO_ONLY_PRESENT",
+    "KARO_ORE_BACKFILL_END",
+    "KARO_ORE_BACKFILL_NETHER",
     "KARO_PACK_DIRS",
     "KARO_PACK_URL",
     "KARO_PATROL_TICKS",
@@ -462,6 +464,7 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_RESTOCK_TICKS",
     "KARO_RS_DEBUG",
     "KARO_RS_STATS",
+    "KARO_SCRIPT_CACHE",
     "KARO_SCRIPTS",
     "KARO_SCRIPT_BLOCK_TICK",
     "KARO_SCRIPT_CMDLOG",
@@ -576,7 +579,7 @@ impl Config {
 
 #[cfg(test)]
 mod env_keys_tests {
-    /// ソースで読んでいる KARO_ の名前が、全部 ENV_KEYS にあるか（足し忘れると server.properties から設定できない）
+    /// ソースで読んでいる KARO_ の名前が、全部 ENV_KEYS にあるか（足し忘れると server.properties から設定できない）。KARO_WARM は入れ替えのとき本体が子に渡すだけなので、設定にはしない
     #[test]
     fn all_env_listed() {
         let mut missing = std::collections::BTreeSet::new();
@@ -598,7 +601,7 @@ mod env_keys_tests {
                         e += 1;
                     }
                     let name = &t[s..e];
-                    if name.len() > 5 && !name.ends_with('_') && name != "KARO_ROOT" && name != "KARO_LOG_STYLE" && !super::ENV_KEYS.contains(&name) {
+                    if name.len() > 5 && !name.ends_with('_') && name != "KARO_ROOT" && name != "KARO_LOG_STYLE" && name != "KARO_WARM" && !super::ENV_KEYS.contains(&name) {
                         missing.insert(name.to_string());
                     }
                     i = e;

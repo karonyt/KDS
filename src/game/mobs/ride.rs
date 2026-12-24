@@ -1002,6 +1002,10 @@ pub fn feed_wild(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, s
         return true;
     }
     if horse && (item == "saddle" || item.ends_with("_horse_armor")) {
+        // 自分がリードで引いている相手なら、先にリードが外れる（BDS 1.26.70.3 12/24 bp/KaroEqL。前は引いたまま変わらなかった）
+        if m.leash.is_some_and(|l| l.0 == id) {
+            return super::life::leash_interact(ents, sessions, shared, id, target, true, out);
+        }
         send_to(out, &m.viewers, &super::mob_sound("mad", [m.pos[0], m.pos[1] + d.height * 0.85, m.pos[2]], &d.id));
         return true;
     }
@@ -1033,7 +1037,13 @@ pub fn sneak_open(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     if mount_slots(mid).is_none() || !(h == "minecraft:saddle" || h == "minecraft:chest" || fits_body(mid, &h)) {
         return false;
     }
-    open_inventory(ents, sessions, shared, id, target, out)
+    release_or_open(ents, sessions, shared, id, target, out)
+}
+
+/// しゃがんで触って持ち物を開く。自分がリードで引いている相手なら、画面は出ずにリードが外れる（もう一度触ると開く。
+/// BDS 1.26.70.3 で馬・ロバに鞍・石を持って測った 12/23 bp/KaroEqW。前は引いたまま画面が開いた）
+fn release_or_open(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, out: &mut Outbox) -> bool {
+    super::life::leash_interact(ents, sessions, shared, id, target, true, out) || open_inventory(ents, sessions, shared, id, target, out)
 }
 
 /// 触る: ロバ・ラバ・ラマにチェストを付ける／しゃがんで持ち物を開く。何かしたら true。
@@ -1080,7 +1090,7 @@ pub fn interact_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Se
     if !sneaking && !cart {
         return false;
     }
-    open_inventory(ents, sessions, shared, id, target, out)
+    release_or_open(ents, sessions, shared, id, target, out)
 }
 
 /// 乗っている動物・乗り物の持ち物を開く（Java は乗っている間の持ち物キーでこれを開く。しゃがむと降りるので、しゃがみは見ない）。
@@ -1594,6 +1604,18 @@ pub fn boat_refuses(id: &str) -> bool {
     )
 }
 
+/// 触れたモブを自分で乗せる席が空いているか
+pub(super) fn takes(v: &Mob) -> bool {
+    let d = v.def();
+    v.dead.is_none() && v.health > 0.0 && v.mount.is_none() && matches!(d.vehicle, Some(VehicleKind::Boat | VehicleKind::Minecart)) && d.ride.as_ref().is_some_and(|r| v.seated() < r.seat_count.max(1))
+}
+
+/// 触れた乗り物に乗せられるモブか（出たばかりかは見ない）
+pub(super) fn can_be_taken(x: &Mob) -> bool {
+    let d = x.def();
+    x.dead.is_none() && x.mount.is_none() && x.mob_riders == 0 && x.rider_count() == 0 && d.vehicle.is_none() && x.hang.is_none() && x.stand.is_none() && d.id != super::npc::ID && !boat_refuses(&d.id)
+}
+
 /// ボート・チェスト付きボート・トロッコが、ふれたモブを自分で乗せる（バニラの rideable の pull_in_entities: true）。
 /// BDS 1.26.70.3（12/14 に撮った）: 重なった・となりに来た牛/豚/ゾンビ/子供の牛はすぐ乗る・空きが無ければ乗らない・タラは乗らない・
 /// 止まっているトロッコにも乗る。ボートは passenger_max_width 1.375 より太いモブは乗せない。
@@ -1604,10 +1626,7 @@ pub fn pull_in(m: &mut Mobs) {
     let vehicles: Vec<u64> = m
         .list
         .values()
-        .filter(|v| {
-            let d = v.def();
-            v.dead.is_none() && v.health > 0.0 && v.mount.is_none() && matches!(d.vehicle, Some(VehicleKind::Boat | VehicleKind::Minecart)) && d.ride.as_ref().is_some_and(|r| v.seated() < r.seat_count.max(1))
-        })
+        .filter(|v| takes(v))
         .map(|v| v.rid)
         .collect();
     if vehicles.is_empty() {
@@ -1616,9 +1635,8 @@ pub fn pull_in(m: &mut Mobs) {
     let cell = |dim: i32, x: f32, z: f32| (dim, (x / CELL).floor() as i32, (z / CELL).floor() as i32);
     let mut grid: HashMap<(i32, i32, i32), Vec<u64>> = HashMap::new();
     for x in m.list.values() {
-        let d = x.def();
         // 出たばかり（その tick）のモブは次の tick から（AddActor より先につながりが届かないように）
-        if x.age < 2 || x.dead.is_some() || x.mount.is_some() || x.mob_riders > 0 || x.rider_count() > 0 || d.vehicle.is_some() || x.hang.is_some() || x.stand.is_some() || d.id == super::npc::ID || boat_refuses(&d.id) {
+        if x.age < 2 || !can_be_taken(x) {
             continue;
         }
         grid.entry(cell(x.dim, x.pos[0], x.pos[2])).or_default().push(x.rid);

@@ -53,7 +53,7 @@ pub fn class(sh: &Shared, rid: u32) -> u8 {
 pub fn level_chunk(sh: &Shared, dim: i32, x: i32, z: i32, cache: Option<u64>) -> std::io::Result<Option<Vec<u8>>> {
     let Some(w) = sh.world_in(dim) else { return Ok(None) };
     let pos = ChunkPos { x, z, dim };
-    Ok(w.network_parts(pos, &sh.blocks, sh.air, sh.fallback_block, None)?.map(|p| match cache {
+    Ok(w.network_parts(pos, &sh.blocks, sh.air, sh.fallback_block, None, false)?.map(|p| match cache {
         // biomes の最後の 1 バイトは縁（border blocks の数 0）
         Some(conn) if p.biomes.len() > 1 => {
             let (bio, border) = p.biomes.split_at(p.biomes.len() - 1);
@@ -106,7 +106,7 @@ pub fn answer(sh: &Shared, dim: i32, center: [i32; 3], offs: &[[i8; 3]], sent: &
             out.push(none(2));
             continue;
         }
-        let p = parts.entry((cx, cz)).or_insert_with(|| w.network_parts(ChunkPos { x: cx, z: cz, dim }, &sh.blocks, sh.air, sh.fallback_block, Some(&cls)).ok().flatten());
+        let p = parts.entry((cx, cz)).or_insert_with(|| w.network_parts(ChunkPos { x: cx, z: cz, dim }, &sh.blocks, sh.air, sh.fallback_block, Some(&cls), true).ok().flatten());
         let Some(p) = p.as_ref() else {
             out.push(none(2));
             continue;

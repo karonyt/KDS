@@ -113,13 +113,11 @@ pub(super) fn fall(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, 
         p = side(p, 0);
     }
     let Some(&(tip, tip_rid)) = col.last() else { return false };
-    // 上から 1 つずつ落ちるエンティティにする（mobs/falling.rs）。当たるのは先だけ:
-    // ⌈落ちた高さ − 1⌉ × 6、上限 40（Java の setHurtsEntities。大きさは最低 6）
-    let hurt = crate::game::mobs::falling::Hurt { per: 6.0, max: 40.0, key: "death.attack.stalactite", cause: "stalactite" };
+    // 上から 1 つずつ落ちるエンティティにする（mobs/falling.rs）。当たるのは先だけ
     for &(p, r) in &col {
         put(c, sessions, out, p, s.air);
         // 落ちている間の見た目と、落とすアイテム・かけらは先の形（BDS も、どの段も先の形の番号で来る）
-        crate::game::mobs::falling::spawn(&mut ents.mobs, s, sessions, out, p, tip_rid, (p == tip).then_some(hurt), true);
+        crate::game::mobs::falling::spawn(&mut ents.mobs, s, sessions, out, p, tip_rid, (p == tip).then_some(crate::game::mobs::falling::Hurt::STALACTITE), true);
         let _ = r;
     }
     let _ = &rng;

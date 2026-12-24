@@ -22,7 +22,16 @@ pub struct Env {
     pub bury: u8,
     /// 粉雪で凍えた tick（0〜140）
     pub snow: u8,
+    /// 次に奈落の傷を試す tick（Mob::age）
+    void_at: u64,
+    /// 奈落の傷を断る独自モブが、床に着いてから人の近くで過ごした tick（left_in_void）。0 はまだ床に着いていない
+    void_left: u16,
 }
+
+/// 傷を断る独自モブを、奈落の床から消すまでの tick。
+/// わざと BDS と変えている: BDS では床に残り続ける。それだと「部屋の敵がいなくなったら次の波へ進む」アドオンの仕掛けが、1 体落ちただけで
+/// 進まなくなるので、ここだけ今までの動き（−128 で消えていた）を残す。落ちた敵を自分で連れ戻すアドオン（2 秒ごとの見回り）を待ってから消す
+const VOID_LEFT: u16 = 600;
 
 /// 凍え切る tick
 const SNOW_FULL: u8 = 140;
@@ -90,8 +99,18 @@ pub(super) fn tick(m: &mut Mob, t: &mut physics::Terrain, sh: &Shared, n: &Near,
     let id = d.id.strip_prefix("minecraft:").unwrap_or(&d.id);
     let (w, h) = m.size();
     let mut dmg: [(f32, &'static str); 7] = [(0.0, ""); 7];
-    // 奈落（下端 − 40 より下）。独自モブは今までどおり −128 で消えるだけ
-    if vanilla && m.pos[1] < (crate::world::terrain_gen::y_cur().0 - 40) as f32 {
+    // 奈落（足もとが下限の 16 マス下より下）。アドオンの独自モブも同じ（BDS 1.26.70.3 12/24: 10 tick ごとに 4 で、床の上で倒れた。damage_sensor で
+    // 断る物は傷つかずに床に残り、センサーの出来事は毎 tick 起きた）。ここでは断られても 10 tick おき（床に残った敵がスクリプトを毎 tick 起こさない）
+    let void = crate::world::terrain_gen::in_void(m.pos[1]);
+    if !void {
+        m.env.void_left = 0;
+    } else if m.env.void_left == 0 && m.on_ground && m.pos[1] < crate::world::terrain_gen::void_floor(m.dim) + 0.01 {
+        // 床に着いた。上にいる人を追って跳ね続ける敵もいるので、ここからは跳ねている間も数える
+        m.env.void_left = 1;
+    }
+    // この tick で消える高さ（gone_y。エンドクリスタルは奈落に入ってすぐ）なら、傷つけずに消す
+    if void && m.pos[1] >= gone_y(d, m.dim) && m.age >= m.env.void_at && !(m.age < m.immune_until && m.last_damage >= 4.0) {
+        m.env.void_at = m.age + 10;
         dmg[0] = (4.0, "void");
     }
     // 目のマス: 水なら息、まるごとのブロックなら窒息。独自モブは行動パックの breathable だけ（custom_ai.rs）
@@ -204,10 +223,33 @@ pub(super) fn tick(m: &mut Mob, t: &mut physics::Terrain, sh: &Shared, n: &Near,
     }
     for (x, cause) in dmg {
         if x > 0.0 && m.health > 0.0 {
-            hurt |= m.hurt(x, &hit(cause), out) > 0.0;
+            let got = m.hurt(x, &hit(cause), out) > 0.0;
+            hurt |= got;
+            // 近くに人がいない間は数えない（人が戻ってからアドオンが連れ戻す）
+            if cause == "void" && !vanilla && !got && m.env.void_left > 0 && m.near2 < 256.0 * 256.0 {
+                m.env.void_left = m.env.void_left.saturating_add(10);
+            }
         }
     }
     hurt && m.health <= 0.0
+}
+
+/// 奈落の床に残ったままの、傷を断る独自モブ（VOID_LEFT）。倒れたことにはせず、−128 で消えていたときと同じに消す
+pub(super) fn left_in_void(m: &Mob) -> bool {
+    m.env.void_left >= VOID_LEFT
+}
+
+/// 奈落の底で消す高さ（中で持つ位置 = 通信の位置）。
+/// 乗り物・防具立て・NPC・エンドクリスタルは、落ちている物や矢と同じく下限の 16 マス下（terrain_gen::in_void と同じ高さ）で、傷も出来事もなく消える。
+/// BDS 1.26.70.3 で 0.05 刻みに測った（12/24）: 箱の底が、トロッコは 16.3 下・ボートは 16.35 下・防具立てと NPC とクリスタルは 16 下で残り、
+/// その 0.05 下で次の tick に消えた。通信の位置（トロッコ +0.35・ボート +0.375）で見ると同じ高さになる。
+/// ほかのモブは床（下限の 40 マス下。physics.rs の collect）の上で傷が続いて倒れる。ここは、床を抜けたとき（床より下へ置かれた・当たり判定の無い独自モブ）の
+/// 保険で、床の 24 マス下（下限が −64 より低くなければ、今までどおり −128）
+pub(super) fn gone_y(d: &defs::MobDef, dim: i32) -> f32 {
+    if matches!(d.brain, defs::Brain::Vehicle | defs::Brain::Stand) || d.id == super::npc::ID || d.id == "minecraft:ender_crystal" {
+        return (crate::world::terrain_gen::y_range(dim).0 - 16) as f32;
+    }
+    (crate::world::terrain_gen::void_floor(dim) - 24.0).min(-128.0)
 }
 
 fn hit(cause: &'static str) -> Hit {
@@ -217,4 +259,142 @@ fn hit(cause: &'static str) -> Hit {
 /// 陸で息ができないモブ（目が水の外でも毎 tick 見る）
 fn is_fish(d: &defs::MobDef) -> bool {
     matches!(d.id.as_str(), "minecraft:cod" | "minecraft:glow_squid" | "minecraft:nautilus" | "minecraft:pufferfish" | "minecraft:salmon" | "minecraft:squid" | "minecraft:tropicalfish" | "minecraft:tadpole")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::entities::Entities;
+
+    /// 奈落: 足もとが下限の 16 マス下より下で 4（地上 −80・ネザーとエンド −16。BDS 1.26.70.3 の牛）。消すのは、倒れる間を残した下
+    #[test]
+    fn void_hurts_from_16_below() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let cow = super::super::tables().find("minecraft:cow").unwrap();
+        for (d, y) in [(0, -80.0f32), (1, -16.0), (2, -16.0)] {
+            let _dim = crate::game::dim::enter(d);
+            for (feet, hurt) in [(y, 0.0), (y - 0.05, 4.0), (y - 24.0, 4.0)] {
+                let (mut ents, mut out) = (Entities::default(), Outbox::new());
+                let rid = ents.mobs.spawn(&sh, cow, [0.5, feet, 0.5], 0.0, true);
+                let m = ents.mobs.list.get_mut(&rid).unwrap();
+                let before = m.health;
+                let n = Near { vel: [0.0; 3], water: false, raining: false };
+                tick(m, &mut physics::Terrain::default(), &sh, &n, &mut out);
+                assert_eq!(before - m.health, hurt, "次元 {d}・足もと {feet}");
+                assert!(gone_y(m.def(), d) <= y - 48.0);
+            }
+        }
+        assert_eq!(gone_y(&super::super::tables().defs[cow], 0), -128.0);
+        // エンドクリスタルは、奈落で傷つかずに消える
+        let (mut ents, mut out) = (Entities::default(), Outbox::new());
+        let rid = ents.mobs.spawn(&sh, super::super::tables().find("minecraft:ender_crystal").unwrap(), [0.5, -80.05, 0.5], 0.0, true);
+        let m = ents.mobs.list.get_mut(&rid).unwrap();
+        let before = m.health;
+        assert!(!tick(m, &mut physics::Terrain::default(), &sh, &Near { vel: [0.0; 3], water: false, raining: false }, &mut out));
+        assert_eq!(m.health, before);
+        // 乗り物・防具立て・NPC・エンドクリスタルは 16 マス下で消える
+        for id in ["minecraft:minecart", "minecraft:chest_boat", "minecraft:armor_stand", "minecraft:npc", "minecraft:ender_crystal"] {
+            let k = super::super::tables().find(id).unwrap();
+            assert_eq!([0, 1, 2].map(|d| gone_y(&super::super::tables().defs[k], d)), [-80.0, -16.0, -16.0], "{id}");
+        }
+    }
+
+    /// 奈落へ落ちたモブは床（下限の 40 マス下）で止まり、傷が続いて倒れる。床に着いた落下の傷は無い（BDS 1.26.70.3: 牛は 3 回目で、床の上で倒れた）
+    #[test]
+    fn dies_on_the_void_floor() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let cow = super::super::tables().find("minecraft:cow").unwrap();
+        for d in [0, 1, 2] {
+            let _dim = crate::game::dim::enter(d);
+            sh.ws.ticking_chunks[crate::game::dim::idx(d)].write().unwrap().insert((0, 0));
+            let floor = crate::world::terrain_gen::void_floor(d);
+            let (mut ents, mut sessions, mut out) = (Entities::default(), std::collections::HashMap::new(), Outbox::new());
+            let rid = ents.mobs.spawn(&sh, cow, [8.5, floor + 34.5, 8.5], 0.0, true);
+            let mut seen: Vec<(f32, f32)> = vec![];
+            for _ in 0..120 {
+                super::super::tick(&mut ents, &sh, &mut sessions, &mut out);
+                let Some(m) = ents.mobs.list.get(&rid).filter(|m| m.dead.is_none()) else { break };
+                seen.push((m.pos[1], m.health));
+            }
+            assert!(seen.len() < 100, "次元 {d}: 倒れない {:?}", seen.last());
+            assert!((seen.last().unwrap().0 - floor).abs() < 1e-3 && seen.iter().all(|s| s.0 > floor - 1e-3), "次元 {d}: 床で止まらない {:?}", seen.last());
+            let mut hp: Vec<f32> = seen.iter().map(|s| s.1).collect();
+            hp.dedup();
+            assert_eq!(hp, [10.0, 6.0, 2.0], "次元 {d}");
+        }
+    }
+
+    /// アドオンの独自モブも奈落で 10 tick ごとに 4。damage_sensor で全部断る物は傷つかない（BDS 1.26.70.3 12/24）
+    #[test]
+    fn custom_mobs_are_hurt_in_the_void() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let pig = super::super::tables().find("minecraft:pig").unwrap();
+        for (sensor, want) in [("", 10), (r#","minecraft:damage_sensor":{"triggers":[{"cause":"all","deals_damage":false}]}"#, 0)] {
+            let j: serde_json::Value = serde_json::from_str(&format!(
+                r#"{{"minecraft:entity":{{"description":{{"identifier":"t:v"}},"components":{{"minecraft:health":{{"value":40,"max":40}},"minecraft:physics":{{}}{sensor}}}}}}}"#
+            ))
+            .unwrap();
+            let def: &'static defs::MobDef = Box::leak(Box::new(super::super::custom::build(&crate::game::addon_entities::parse_entity(&j).unwrap(), 0, &[])));
+            let (mut ents, mut out) = (Entities::default(), Outbox::new());
+            let rid = ents.mobs.spawn(&sh, pig, [0.5, -104.0, 0.5], 0.0, true);
+            let m = ents.mobs.list.get_mut(&rid).unwrap();
+            m.stats = def;
+            m.health = 40.0;
+            let n = Near { vel: [0.0; 3], water: false, raining: false };
+            let mut hits = 0;
+            for _ in 0..100 {
+                m.age += 1;
+                let before = m.health;
+                tick(m, &mut physics::Terrain::default(), &sh, &n, &mut out);
+                hits += (m.health < before) as i32;
+            }
+            assert_eq!((hits, m.health), (want, 40.0 - 4.0 * want as f32), "{sensor}");
+            assert_eq!(gone_y(def, 0), -128.0);
+        }
+    }
+
+    /// 傷を断る独自モブは、床に着いてから人の近くで 600 tick 残ったら消す（跳ね続けていても）。連れ戻されたら数え直し、人がいない間と、
+    /// 床に着いていない物（浮いている物）は数えない
+    #[test]
+    fn refusing_mobs_leave_the_void_floor() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let pig = super::super::tables().find("minecraft:pig").unwrap();
+        let j = serde_json::json!({"minecraft:entity": {"description": {"identifier": "t:v"}, "components": {
+            "minecraft:health": {"value": 40, "max": 40}, "minecraft:physics": {},
+            "minecraft:damage_sensor": {"triggers": [{"cause": "all", "deals_damage": false}]}}}});
+        let def: &'static defs::MobDef = Box::leak(Box::new(super::super::custom::build(&crate::game::addon_entities::parse_entity(&j).unwrap(), 0, &[])));
+        let (mut ents, mut out) = (Entities::default(), Outbox::new());
+        let rid = ents.mobs.spawn(&sh, pig, [0.5, -104.0, 0.5], 0.0, true);
+        let m = ents.mobs.list.get_mut(&rid).unwrap();
+        m.stats = def;
+        let n = Near { vel: [0.0; 3], water: false, raining: false };
+        // (高さ, 床に立っている, いちばん近い人までの 2 乗, tick) を続けて流して、消すことになったか
+        let mut run = |y: f32, ground: bool, near2: f32, ticks: u32| {
+            (m.pos[1], m.on_ground, m.near2) = (y, ground, near2);
+            for _ in 0..ticks {
+                m.age += 1;
+                tick(m, &mut physics::Terrain::default(), &sh, &n, &mut out);
+            }
+            left_in_void(m)
+        };
+        assert!(!run(-104.0, true, 100.0, 580));
+        assert!(!run(-47.0, true, 100.0, 1), "連れ戻された");
+        assert!(!run(-104.0, true, 100.0, 580), "数え直す");
+        assert!(run(-104.0, true, 100.0, 30));
+        assert!(!run(64.0, true, 100.0, 1));
+        assert!(!run(-104.0, true, f32::MAX, 2000), "人がいない");
+        assert!(!run(64.0, true, 100.0, 1));
+        assert!(!run(-90.0, false, 100.0, 2000), "浮いている");
+        // 上にいる人を追って跳ね続ける敵（床に立っているのは 12 tick に 1 度だけ）
+        let mut hops = 0;
+        while !{ run(-104.0, true, 100.0, 1); run(-102.9, false, 100.0, 11) } {
+            hops += 1;
+            assert!(hops < 60, "跳ねる敵が消えない");
+        }
+        assert!((580..=620).contains(&(hops * 12)), "{hops}");
+    }
 }

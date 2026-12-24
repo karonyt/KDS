@@ -1875,6 +1875,7 @@ fn save(w: &mut W, a: &mut Args, o: &mut Out) {
             // BDS と同じく、tick の中ではメモリの中の写し（プレイヤー・モブ・入れ物をチャンクの記録へ）だけ作り、
             // ディスクへ書くのは保存のスレッド（main.rs）に任せる。書き終わると save query が一覧を返す
             hold_prepare(w);
+            crate::script::save_for_hold();
             w.shared.ws.hold_files.lock().unwrap().clear();
             w.shared.ws.hold_state.store(1, Ordering::SeqCst);
             w.shared.ws.save_hold.store(true, Ordering::SeqCst);

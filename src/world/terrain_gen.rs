@@ -93,6 +93,22 @@ pub fn y_in(y: i32) -> bool {
     (lo..hi).contains(&y)
 }
 
+/// 奈落の傷を受ける高さか（今の次元の下限の 16 マス下より下）。y はモブなら足もと、人なら送ってくる位置（足もと + 1.62）。
+/// BDS 1.26.70.3 で 0.05 刻みに測った（12/23）: 牛・子牛・アイアンゴーレムは足もとが 地上 −80・ネザーとエンド −16 より下から。
+/// 人は足もとで 地上 −81.62・ネザーとエンド −17.62 より下から（しゃがんでも同じ ＝ 目の高さではなく位置で見ている）。
+/// minecraft.wiki「Void」の統合版の Y=-81 / -17（そのマスから下）とも合う
+/// 人とモブのほかは、中の位置（通信の位置）がここより下に出ると、傷も死んだ知らせもなく消える。BDS 1.26.70.3 で 1 種ずつ測って、どれも同じ高さだった
+/// （12/24）: 落ちている物・経験値・矢・トライデント・投げた物・釣りの浮き・TNT・トロッコ・ボート・防具立て・NPC・エンドクリスタル
+pub fn in_void(y: f32) -> bool {
+    y < (y_cur().0 - 16) as f32
+}
+
+/// 奈落の床の面（下限の 40 マス下）。統合版のクライアントは見えない岩盤の上（地上 −104・ネザーとエンド −40）で止まり、それより下へは
+/// 落ちない（BDS 1.26.70.3 で人も牛もここで止まり、傷は続いた 12/23。minecraft.wiki「Void」: 床のブロックは Y=-105 / -41）
+pub fn void_floor(dim: i32) -> f32 {
+    (y_range(dim).0 - 40) as f32
+}
+
 /// 生まれつきのバイオーム（データの無いチャンク）: 平原 1・ネザー 8・ジ・エンド 9・独自の次元 0（海）。
 pub fn default_biome(dim: i32) -> u32 {
     match dim {
@@ -306,6 +322,17 @@ mod tests {
 #[cfg(test)]
 mod height_tests {
     use super::*;
+    /// 奈落の傷が始まる高さ（BDS 1.26.70.3 の境目）と、クライアントが止まる床。床の上でも傷が続く（止まったまま死なない、が起きない）
+    #[test]
+    fn void_starts_like_bds() {
+        for (d, mob, player, floor) in [(0, -80.0, -81.62, -104.0), (1, -16.0, -17.62, -40.0), (2, -16.0, -17.62, -40.0)] {
+            let _dim = crate::game::dim::enter(d);
+            assert!(!in_void(mob) && in_void(mob - 0.05), "次元 {d} のモブ");
+            assert!(!in_void(player + 0.02 + 1.62) && in_void(player - 0.03 + 1.62), "次元 {d} の人");
+            assert_eq!(void_floor(d), floor);
+            assert!(in_void(floor) && in_void(floor + 1.62), "次元 {d} の床");
+        }
+    }
     #[test]
     fn parse_overworld_range() {
         assert_eq!(parse_overworld(None, None), Ok((-64, 320)));

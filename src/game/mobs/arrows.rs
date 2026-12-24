@@ -199,7 +199,10 @@ pub(crate) fn mob_box(mb: &super::Mob) -> [f32; 6] {
         return super::shulker::proj_box(mb);
     }
     let (w, h) = mb.size();
-    [mb.pos[0] - w / 2.0, mb.pos[1], mb.pos[2] - w / 2.0, mb.pos[0] + w / 2.0, mb.pos[1] + h, mb.pos[2] + w / 2.0]
+    // ボート・トロッコの位置は体の底より 0.375・0.35 高い。前は位置をそのまま底にしていて、石に埋まったトロッコ（上の面は石の 0.3 下）が
+    // 石の上に出ていることになり、上に落ちた・ピストンで押されたトライデントで壊れた（12/23 #1560）
+    let y = mb.pos[1] - mb.base_off();
+    [mb.pos[0] - w / 2.0, y, mb.pos[2] - w / 2.0, mb.pos[0] + w / 2.0, y + h, mb.pos[2] + w / 2.0]
 }
 
 pub(crate) fn body_box(a: &Arrow) -> (f32, f32) {
@@ -532,10 +535,18 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
         }
         let keep_stuck = a.ex.pickup.is_some() || a.ex.trident.is_some();
         // サバイバルで投げたトライデントは時間では消えない（Java の ThrownTrident: 拾える物は tickDespawn しない。
-        // 統合版も地面に刺さったまま残る）。12/13 Earth「投げたトライデントが 1 分で消える」。奈落へ落ちたものは下の y で消える
+        // 統合版も地面に刺さったまま残る）。12/13 Earth「投げたトライデントが 1 分で消える」。奈落へ落ちたものは下の in_void で消える
         // /kill は age を 2_000_000 にする（proj_remove）。時間では消えないトライデントも、これだけは消す（12/16 運営「thrown_trident が kill で消えない」）
         let forever = a.ex.trident.is_some() && !a.ex.creative && !a.ex.mob_thrown;
-        if a.pos[1] < -128.0 || a.age >= 2_000_000 || (!forever && (a.age > 1200 || (a.stuck && a.age > if keep_stuck { 1200 } else { 100 }))) {
+        // 奈落（下限の 16 マス下より下）では消える。忠誠のトライデントは消えずに、そこから持ち主へ戻る（BDS 1.26.70.3 12/24: 忠誠 III は −79.9 から
+        // 26 tick で手に戻り、忠誠なしは −80 を越えると消えた。minecraft.wiki「Loyalty」: In Bedrock Edition, the trident returns after traveling
+        // around 15 blocks in the void）
+        let loyal = a.ex.trident.as_ref().is_some_and(|t| t.loyalty > 0);
+        let fell = !a.ex.returning && crate::world::terrain_gen::in_void(a.pos[1]);
+        if fell && loyal && owner_conn(a, sessions).and_then(|sh| sessions.get(&sh)).is_some_and(|s| !s.dead && s.dim == a.dim) {
+            a.ex.returning = true;
+            a.vel = [0.0; 3];
+        } else if fell || a.age >= 2_000_000 || (!forever && (a.age > 1200 || (a.stuck && a.age > if keep_stuck { 1200 } else { 100 }))) {
             gone.push(a.rid);
             continue;
         }
@@ -587,7 +598,6 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             continue;
         }
         // 忠誠のトライデントの持ち主が、同じ次元に入っているか（入り直した・再起動のあとは owner_key で探す。居ないときは 20 tick に 1 回だけ探す）
-        let loyal = a.ex.trident.as_ref().is_some_and(|t| t.loyalty > 0);
         let owner_here = loyal
             && a.stuck
             && (a.shooter.is_some_and(|(sh, _, _)| sessions.get(&sh).is_some_and(|s| s.state == State::InGame)) || a.age % 20 == 0)
@@ -634,6 +644,9 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                     && **r != a.owner
                     && mb.hang.is_none()
                     && mb.stand.is_none()
+                    // 押されたトライデントは乗り物を壊さない（BDS 1.26.70.3 12/23 #1560・gt-ops/src/CpU.js・CpU2.js: 箱が重なる所まで押しても残った。
+                    // 投げて直に当てたときだけ壊れる: 下の道すじの調べ）
+                    && mb.def().vehicle.is_none()
                     && {
                         let b = mob_box(mb);
                         a.pos[0] > b[0] - phw && a.pos[0] < b[3] + phw && a.pos[2] > b[2] - phw && a.pos[2] < b[5] + phw && a.pos[1] + ph > b[1] && a.pos[1] - ph < b[4]
@@ -731,8 +744,8 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
         // モブとの当たりは、飛ぶ物の箱（矢 0.25×0.25・トライデント 0.25×0.35）とモブの箱の重なり。
         // BDS 1.26.70.3: トラップドアに刺さったトライデントが閉じて落ちると、横に立つハスク（z 4.6・幅 0.6、トライデント z 5.0）に当たって 8 の傷。
         // 前は点 ±0.1 で見ていて、ふちのモブに当たらなかった（トラップドアトライデントの装置が効かない）
-        let (phw, ph) = body_box(a);
-        let phw = phw.max(0.1);
+        let (bhw, bh) = body_box(a);
+        let (phw, ph) = (bhw.max(0.1), bh);
         // トライデントは点 + 余白（12/16 運営: 相手の当たり判定 + 2 tick 以内 0・6 tick 後 0.3）
         let tri = a.ex.trident.is_some().then(|| trident_margin(a));
         let (phw, ph) = tri.map(|m| (m, m)).unwrap_or((phw, ph));
@@ -786,9 +799,13 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             if !close.is_empty() {
                 let h = close.iter().filter_map(|r| list.get_key_value(r)).find(|(r, mb)| {
                     let d = mb.def();
-                    mb.dead.is_none() && mb.dim == a.dim && !a.ex.pierced.contains(r) && **r != a.owner && (a.ex.fireball < 6 || (d.id != super::wither::ID && mb.hang.is_none() && mb.stand.is_none())) && {
+                    mb.dead.is_none() && mb.dim == a.dim && !a.ex.pierced.contains(r) && **r != a.owner && (a.ex.fireball < 6 || (d.id != super::wither::ID && mb.hang.is_none() && mb.stand.is_none()))
+                        // ピストンに押されて外れたトライデントは、乗り物・防具立てを壊さない（BDS 1.26.70.3 12/23 #1560・gt-ops/src/CpU2.js: 箱が重なっても残る）
+                        && !(tri.is_some() && a.ex.was_pushed && (d.vehicle.is_some() || mb.stand.is_some())) && {
                         let b = mob_box(mb);
-                        p[0] > b[0] - phw && p[0] < b[3] + phw && p[2] > b[2] - phw && p[2] < b[5] + phw && p[1] + ph > b[1] && p[1] - if tri.is_some() { ph } else { 0.0 } < b[4]
+                        // 余白はモブに当てやすくするための物。トロッコには飛ぶ物の体の箱だけで当てる（埋まったトロッコの上に刺さるトライデントは当たらない #1560）
+                        let (phw, ph, low) = if super::cart::is_cart(mb) { (bhw, bh, 0.0) } else { (phw, ph, if tri.is_some() { ph } else { 0.0 }) };
+                        p[0] > b[0] - phw && p[0] < b[3] + phw && p[2] > b[2] - phw && p[2] < b[5] + phw && p[1] + ph > b[1] && p[1] - low < b[4]
                     }
                 });
                 if let Some((&r, mb)) = h {
@@ -1355,7 +1372,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             send_to(out, &a.viewers, &mv);
                 send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
             }
-            if a.age > 200 || a.pos[1] < -128.0 {
+            if a.age > 200 || crate::world::terrain_gen::in_void(a.pos[1]) {
                 gone.push(a.rid);
             }
             continue;
@@ -1368,7 +1385,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             send_to(out, &a.viewers, &mv);
                 send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
             }
-            if a.age > 100 || a.pos[1] < -128.0 {
+            if a.age > 100 || crate::world::terrain_gen::in_void(a.pos[1]) {
                 gone.push(a.rid);
             }
             continue;
@@ -1392,9 +1409,6 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             let mv = arrow_move(a, 0);
             send_to(out, &a.viewers, &mv);
             send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
-        }
-        if a.pos[1] < -128.0 {
-            gone.push(a.rid);
         }
     }
     if lent {
