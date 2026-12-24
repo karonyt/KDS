@@ -498,6 +498,16 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             }
         }
     }
+    // 人が寝ているベッド（頭の位置）。村人が先に寝ていたら起こして横に立たせる（BDS 1.26.70.3 の実測 12/24: 村人の寝ているベッドを人が使うと、
+    // 使用中にはならず人が寝て、村人は次の tick に横へ立つ。minecraft.wiki Bed「The villager is kicked out of its bed when a player attempts to sleep there」）
+    let in_use: HashSet<(i32, [i32; 3])> = sessions.values().filter(|s| !s.dead).filter_map(|s| s.body.sleeping.map(|h| (s.dim, h))).collect();
+    if !in_use.is_empty() {
+        for x in m.list.values_mut() {
+            if x.vl.as_ref().is_some_and(|v| v.sleeping && v.slept_in.is_some_and(|(h, _)| in_use.contains(&(x.dim, h)))) {
+                wake(x);
+            }
+        }
+    }
     // 起きた村人を、眠ったベッドの横に立たせる（wake の次の tick）
     let up: Vec<u64> = m.list.values().filter(|x| x.vl.as_ref().is_some_and(|v| !v.sleeping && v.slept_in.is_some())).map(|x| x.rid).collect();
     for rid in up {
@@ -630,6 +640,17 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             v.work_cd = 0;
         }
         match phase {
+            // 家のベッドに人が寝ている: 寝ない。歩いて行ける空いたベッドがあればそちらへ移り、無ければ起きたまま家のまわりを歩く
+            // （BDS 1.26.70.3 の実測 12/24。前は人が寝ているベッドに重なって寝た。#1610）
+            Phase::Sleep if v.home.is_some_and(|h| in_use.contains(&(sn.dim, h))) => {
+                let h = v.home.unwrap();
+                v.sleep_since = 0;
+                v.anchor = Some((center(h), 6.0, 0.6));
+                if !sn.riding && age >= v.claim_at {
+                    v.claim_at = age + 200;
+                    bed_req.push((sn.rid, sn.pos, sn.dim, None));
+                }
+            }
             Phase::Sleep => {
                 if let Some(h) = v.home {
                     let bed = [h[0] as f32 + 0.5, h[1] as f32 + 0.5625, h[2] as f32 + 0.5];
@@ -953,7 +974,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                 }
             }
             None => {
-                let mut beds: Vec<[i32; 3]> = spots.near_f(dim, pos, POI_R, 8.0, |k| k == Kind::Bed).into_iter().map(|x| x.0).filter(|p| !claimed.contains(&(dim, *p))).collect();
+                let mut beds: Vec<[i32; 3]> = spots.near_f(dim, pos, POI_R, 8.0, |k| k == Kind::Bed).into_iter().map(|x| x.0).filter(|p| !claimed.contains(&(dim, *p)) && !in_use.contains(&(dim, *p))).collect();
                 beds.sort_by(|a, b| super::spots::dist2(*a, pos).total_cmp(&super::spots::dist2(*b, pos)));
                 let found = beds.into_iter().take(4).find(|&p| can_reach(m, p));
                 if let Some(p) = found {
@@ -961,7 +982,10 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                     if let Some(x) = m.list.get_mut(&rid) {
                         x.persistent = true;
                         if let Some(v) = x.vl.as_mut() {
-                            v.home = Some(p);
+                            // 人に使われている家から移るとき（上の Phase::Sleep）は、前のベッドを空ける
+                            if let Some(old) = v.home.replace(p) {
+                                claimed.remove(&(dim, old));
+                            }
                         }
                         // 緑のキラキラ（BDS はベッドを取ったときも出す）
                         claim_particles(out, &x.viewers, x.pos, x.eye(), p, rid ^ now);

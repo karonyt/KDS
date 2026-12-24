@@ -1838,6 +1838,7 @@ fn hold_prepare(w: &mut W) {
     }
     w.shared.ws.mark_dirty();
     crate::game::blocks::flush_all(w.shared);
+    crate::game::redstone::drop_broken(w.sessions, w.shared, w.out, w.ents, w.rng);
     w.ents.mobs.save_all(w.shared, &w.ents.items);
 }
 

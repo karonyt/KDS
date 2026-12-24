@@ -527,6 +527,14 @@ impl Ticker {
         }
     }
 
+    /// 止めるとき: 着いた落ちるブロックを置く・アイテムにする（この次元の分。mobs/falling.rs の finish_step のあと）
+    pub fn settle(&mut self, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+        let Some(w) = shared.world() else { return };
+        let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut self.q, self.now);
+        fall::land_all(&mut tk);
+        tk.flush();
+    }
+
     fn load_chunk(&mut self, shared: &Shared, w: &KwfWorld, c: (i32, i32)) {
         self.loaded.insert(c);
         let pos = crate::world::bedrock::ChunkPos { x: c.0, z: c.1, dim: w.dim };

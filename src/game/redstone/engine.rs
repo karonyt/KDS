@@ -32,6 +32,8 @@ mod piston;
 pub const MAX_WORK: usize = 10_000;
 /// 1 つの網の線の数の上限
 pub const MAX_NET: usize = 8192;
+/// 早く届ける相手がいないか調べる線の数の上限（early_wires・settle）
+const MAX_CALM: usize = 256;
 /// ピストンが押せる数
 pub const PUSH_LIMIT: usize = 12;
 
@@ -101,11 +103,15 @@ enum Task {
     Shape(P),
     ObsOn(P),
     ObsOff(P),
+    /// リピーター・コンパレーターの先の粉の変わりを、観察者に見せる
+    Seen(P),
     LampOff(P),
     /// 観察者の前のランプ（BDS は観察者が入った次の tick に点ける）
     LampOn(P),
     /// ディスペンサー・ドロッパーが出す
     Fire(P),
+    /// 銅の電球が切り替わる（信号を受けている / いない）
+    Bulb(P, bool),
     /// 観察者の後ろのピストン（BDS は観察者が入った次の tick に伸び始める）。(ピストン, 観察者)
     ObsPiston(P, P),
     LampOffFront(P),
@@ -122,7 +128,7 @@ enum Task {
 impl Task {
     fn pos(&self) -> P {
         match self {
-            Task::Shape(p) | Task::ObsOn(p) | Task::ObsOff(p) | Task::LampOff(p) | Task::LampOn(p) | Task::Fire(p) | Task::ObsPiston(p, _) | Task::LampOffFront(p) | Task::Piston(p) | Task::Plate(p) | Task::Tnt(p) | Task::TargetOff(p) => *p,
+            Task::Shape(p) | Task::ObsOn(p) | Task::ObsOff(p) | Task::Seen(p) | Task::LampOff(p) | Task::LampOn(p) | Task::Fire(p) | Task::Bulb(p, _) | Task::ObsPiston(p, _) | Task::LampOffFront(p) | Task::Piston(p) | Task::Plate(p) | Task::Tnt(p) | Task::TargetOff(p) => *p,
         }
     }
 
@@ -188,6 +194,20 @@ pub struct Engine {
     ewire: HashMap<P, u32>,
     /// 前の eval で、受ける部品と回路とで見え方が違った観察者
     early_obs: Vec<P>,
+    /// 届く所に受ける部品が 1 つも無い観察者と、その信号が届く線（位置 → 組の番号）。早く届ける相手がいないので、
+    /// early_wires で線を計算しない（回路の eval でもう 1 度計算するので、時計だけの線では仕事が 1.5 倍になっていた）
+    calm: HashMap<P, u32>,
+    /// 組の番号 → 位置の並び
+    calm_sets: HashMap<u32, Vec<P>>,
+    calm_id: u32,
+    /// 観察者 → 次に調べてよい tick（調べたばかり・受ける部品があった）
+    calm_at: HashMap<P, u64>,
+    /// この tick に線のつながりが変わった数（多ければ 1 つずつ探さずに全部捨てる）
+    calm_hits: u32,
+    /// 受ける部品が見つかった組の中の位置（次の tick に捨てる）
+    calm_late: Vec<P>,
+    /// ScriptAPI の onRedstoneUpdate が量る位置がある（受ける部品と同じ見え方で量るので、省かない）
+    pub watched: bool,
     /// eval の tick → 触った位置
     touch_at: BTreeMap<u64, Vec<P>>,
     /// 次の eval で評価するキャパシタ
@@ -759,20 +779,26 @@ impl Engine {
         self.after_change(t, w, p, old, rid, true);
     }
 
-    /// 変化のあと: 観察者・信号の源（遅れて見える）
-    fn after_change(&mut self, t: &Table, w: &mut dyn World, p: P, old: u32, new: u32, internal: bool) {
-        let now = self.now;
-        // 観察者
+    /// p の変化を見た観察者を光らせる
+    fn seen(&mut self, t: &Table, w: &mut dyn World, p: P) {
         for f in 0..6u8 {
             let o = side(p, f);
             if let K::Observer { face, on } = t.kind(w.get(o)) {
                 if face == opp(f) && !on && self.obs_pending.insert(o) {
                     // BDS の観察者は回路の計算と逆の（奇数の）tick にだけ動く: 変化から 2 tick 以上たった最初の奇数の tick
-                    let at = now + 2;
-                    self.task(at | 1, Task::ObsOn(o));
+                    self.task((self.now + 2) | 1, Task::ObsOn(o));
                 }
             }
         }
+    }
+
+    /// 変化のあと: 観察者・信号の源（遅れて見える）
+    fn after_change(&mut self, t: &Table, w: &mut dyn World, p: P, old: u32, new: u32, internal: bool) {
+        let now = self.now;
+        if !self.calm.is_empty() && reshapes(t, old, new) {
+            self.uncalm(p);
+        }
+        self.seen(t, w, p);
         let (ko, kn) = (t.kind(old), t.kind(new));
         let src = |k: K| k.is_source() && !k.is_capacitor();
         if src(ko) || src(kn) {
@@ -799,7 +825,27 @@ impl Engine {
         }
     }
 
-    /// 外からの変化（プレイヤー・コマンド・ほかの仕組み）
+    /// 外からの変化を changed で知らせる前に、同じ tick の全部の分を呼ぶ。入ったブロックを返す。
+    /// - 止めたチャンクの部品が別の物になった所の、古い予約を捨てる（1 つずつ捨てながら知らせると、先に置いた隣が入れた新しい予約まで
+    ///   消える。止まったチャンクへ /clone した時計の 4 割が、人が来ても動かなかった 12/24）
+    /// - 光った観察者を置いた所は、消えた姿にする（BDS 1.26.70.3: /setblock・/clone・構造物とも powered_bit = 0 で入る。12/24 測定）。
+    ///   光ったまま入れると、切る予約が無いので二度と動かず、隣の変化も見ない（回っている時計 24 台を写すと 4〜17 台が止まっていた。
+    ///   BDS は 10 回とも 24 台が回る）
+    pub fn replaced(&mut self, t: &Table, w: &mut dyn World, p: P, old: u32, new: u32) -> u32 {
+        let (ko, kn) = (t.kind(old), t.kind(new));
+        if self.is_still(p) && std::mem::discriminant(&ko) != std::mem::discriminant(&kn) {
+            self.forget_still(p);
+        }
+        if matches!(kn, K::Observer { on: true, .. }) && !matches!(ko, K::Observer { .. } | K::Moving) && w.get(p) == new {
+            let off = state::set(w.blocks(), new, &[("powered_bit", V::B(false))]);
+            w.set(p, off);
+            self.stats.writes += 1;
+            return off;
+        }
+        new
+    }
+
+    /// 外からの変化（プレイヤー・コマンド・ほかの仕組み）。先に replaced を呼んでおく
     pub fn changed(&mut self, t: &Table, w: &mut dyn World, p: P, old: u32, new: u32, now: u64) {
         self.advance(now);
         if old == new {
@@ -813,9 +859,6 @@ impl Engine {
         if self.burned.contains(&p) && !matches!(t.kind(new), K::Torch { .. }) {
             self.burned.remove(&p);
         }
-        if self.is_still(p) && std::mem::discriminant(&t.kind(old)) != std::mem::discriminant(&t.kind(new)) {
-            self.forget_still(p);
-        }
         self.after_change(t, w, p, old, new, false);
         self.piston_lost(t, w, p, old, new);
     }
@@ -827,6 +870,13 @@ impl Engine {
         self.now = now;
         self.ticked = Some(now);
         self.work = 0;
+        self.calm_hits = 0;
+        for p in std::mem::take(&mut self.calm_late) {
+            self.uncalm(p);
+        }
+        if now % 1024 == 0 {
+            self.calm_at.retain(|_, x| *x > now);
+        }
         self.go_on(w);
         self.stop_left(w);
         // 予約の仕事
@@ -890,6 +940,7 @@ impl Engine {
                     }
                 }
             }
+            Task::Seen(p) => self.seen(t, w, p),
             Task::ObsOff(p) => {
                 let r = w.get(p);
                 if let K::Observer { on: true, face } = t.kind(r) {
@@ -915,6 +966,22 @@ impl Engine {
             Task::ObsPiston(p, obs) => {
                 if matches!(t.kind(w.get(obs)), K::Observer { on: true, .. }) {
                     self.piston_obs(t, w, p, obs);
+                }
+            }
+            Task::Bulb(p, on) => {
+                let r = w.get(p);
+                if let K::Bulb { lit, powered } = t.kind(r) {
+                    if on != powered {
+                        let nl = lit != on;
+                        let r2 = state::set(w.blocks(), r, &[("powered_bit", V::B(on)), ("lit", V::B(nl))]);
+                        self.put(t, w, p, r2);
+                        if nl != lit {
+                            w.fx(Fx::Sound(if nl { "copper_bulb.turn_on" } else { "copper_bulb.turn_off" }, p, 0));
+                            // 光り方が変わった: 電球を読むコンパレーター（隣・固いブロック越し）を見直す。
+                            // put は回路の中の変化なので touch しない（前はここで誰も見直さず、コンパレーターが止まったままだった）
+                            self.touch(now + 2, p);
+                        }
+                    }
                 }
             }
             Task::Plate(p) => self.plate_check(t, w, p),
@@ -1025,6 +1092,7 @@ impl Engine {
     fn affected(&mut self, t: &Table, w: &mut dyn World, p: P, wires: &mut Vec<P>, caps: &mut HashSet<P>, cons: &mut HashSet<P>) {
         let mut v = vec![];
         self.scan(t, w, p, &mut v);
+        let mut calm = !self.calm.is_empty();
         for (q, k) in v {
             if q == p {
                 continue;
@@ -1034,6 +1102,10 @@ impl Engine {
             } else if k.is_capacitor() {
                 caps.insert(q);
             } else if k.is_consumer() {
+                if std::mem::take(&mut calm) && self.calm.contains_key(&p) {
+                    // 知らせの来ない変わり方で受ける部品が増えていた: この信号は回路と同じ tick（2 tick 遅れ）に、次からは早く届ける
+                    self.calm_late.push(p);
+                }
                 cons.insert(q);
                 if let K::Door { upper, .. } = k {
                     cons.insert(side(q, if upper { 0 } else { 1 }));
@@ -1049,7 +1121,8 @@ impl Engine {
         let mut touched: Vec<P> = vec![];
         if !self.pview.is_empty() {
             let mut done = vec![];
-            let still = &self.still;
+            let mut shape = vec![];
+            let (still, calm) = (&self.still, !self.calm.is_empty());
             for (p, (seen, q)) in self.pview.iter_mut() {
                 // 止めたチャンク: 見え方も止める
                 if !still.is_empty() && still.contains_key(&chunk(*p)) {
@@ -1059,6 +1132,9 @@ impl Engine {
                 while let Some(&(tt, r, _)) = q.front() {
                     if tt + 2 > now {
                         break;
+                    }
+                    if calm && reshapes(t, *seen, r) {
+                        shape.push(*p);
                     }
                     *seen = r;
                     q.pop_front();
@@ -1073,6 +1149,10 @@ impl Engine {
             }
             for p in done {
                 self.pview.remove(&p);
+            }
+            // 的ブロックなど、遅れて見える物で線のつながりが変わる
+            for p in shape {
+                self.uncalm(p);
             }
         }
         let due: Vec<u64> = self.touch_at.range(..=now).map(|(k, _)| *k).collect();
@@ -1252,6 +1332,10 @@ impl Engine {
         let now = self.now;
         let mut obs: Vec<P> = self.pview.iter().filter(|(p, (_, q))| q.iter().any(|x| x.2 && x.0 < now) && !self.is_still(**p)).map(|(p, _)| *p).collect();
         obs.sort_unstable();
+        // 届く所に受ける部品が 1 つも無い観察者は、計算しても見る相手がいない
+        if !self.watched {
+            obs.retain(|p| !self.calm.contains_key(p) && !self.settle(t, w, *p));
+        }
         // 前の見え方で変わっていた所（元に戻る所も見直す）。止めたチャンクの分は、見え方もそのまま残す
         let mut look: Vec<P> = vec![];
         let still = &self.still;
@@ -1286,6 +1370,83 @@ impl Engine {
             self.affected(t, w, p, &mut seeds, &mut caps, cons);
         }
         self.early = false;
+    }
+
+    /// 観察者 o の信号が届く所（o のまわりと、つながった線のまわり）に受ける部品が 1 つも無ければ、組にして true
+    fn settle(&mut self, t: &Table, w: &mut dyn World, o: P) -> bool {
+        let now = self.now;
+        if self.work >= MAX_WORK || self.calm_at.get(&o).is_some_and(|x| *x > now) {
+            return false;
+        }
+        let mut cells = vec![o];
+        let mut seen: HashSet<P> = cells.iter().copied().collect();
+        let (mut caps, mut cons, mut nb) = (HashSet::default(), HashSet::default(), vec![]);
+        let mut i = 0;
+        while i < cells.len() && cons.is_empty() && cells.len() <= MAX_CALM {
+            let p = cells[i];
+            nb.clear();
+            self.affected(t, w, p, &mut nb, &mut caps, &mut cons);
+            if i > 0 {
+                // 線の先は、網（nets）と同じつながり
+                nb.clear();
+                self.wire_neighbors(t, w, p, &mut nb);
+            }
+            cells.extend(nb.iter().filter(|q| seen.insert(**q)));
+            i += 1;
+        }
+        self.stats.wires += i as u64;
+        self.work += i;
+        let ok = cons.is_empty() && cells.len() <= MAX_CALM;
+        // まわりが変わり続ける所で、信号のたびに調べ直さない
+        self.calm_at.insert(o, now + if ok { 40 } else { 400 });
+        if !ok {
+            return false;
+        }
+        if self.calm.len() > 200_000 {
+            self.forget_calm();
+        }
+        // 前からの組と重なったら 1 つにまとめる（捨てる時に、片方だけ残さない）
+        let mut old: Vec<u32> = cells.iter().filter_map(|p| self.calm.get(p).copied()).collect();
+        old.sort_unstable();
+        old.dedup();
+        for g in old {
+            cells.extend(self.calm_sets.remove(&g).unwrap_or_default().into_iter().filter(|q| seen.insert(*q)));
+        }
+        self.calm_id = self.calm_id.wrapping_add(1);
+        for p in &cells {
+            self.calm.insert(*p, self.calm_id);
+        }
+        self.calm_sets.insert(self.calm_id, cells);
+        true
+    }
+
+    /// 変化を全部は受け取れなかった（一度に変わりすぎた）: 省いてよいと覚えた組を全部捨てる
+    pub fn forget_calm(&mut self) {
+        self.calm.clear();
+        self.calm_sets.clear();
+    }
+
+    /// c で線のつながりか受ける部品の有無が変わった（reshapes）: 2 マス以内（scan と wire_links が読む範囲）の組を捨てる
+    fn uncalm(&mut self, c: P) {
+        self.calm_hits += 1;
+        if self.calm_hits > 256 {
+            self.forget_calm();
+            return;
+        }
+        for dx in -2..=2i32 {
+            for dy in -2..=2i32 {
+                for dz in -2..=2i32 {
+                    if dx.abs() + dy.abs() + dz.abs() > 2 {
+                        continue;
+                    }
+                    if let Some(id) = self.calm.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
+                        for p in self.calm_sets.remove(id).unwrap_or_default() {
+                            self.calm.remove(&p);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// 網を計算して書く。変わった線を返す。
@@ -1372,6 +1533,10 @@ impl Engine {
                         } else if let Nets::Late = how {
                             w.set_late(p, r2);
                             self.stats.writes += 1;
+                            // BDS 1.26.70.3 は、先の粉のブロックが変わるのが 2 tick 後で、観察者が光るのは部品から 5 tick 後（遅延 1〜4・
+                            // コンパレーター・ブロック越しで同じ。12/24 測定）。ここだけ合わせる（now + 2 に Task::Seen）と、リピーターの
+                            // 「入っている間に次の合図が来た時」の切れ方の違いが表に出て、遅延 3・4 の輪の時計が前より BDS から離れる。
+                            // リピーターの決まりと一緒に直すまでは 3 tick 後のまま
                             self.after_change(t, w, p, r, r2, true);
                         } else {
                             self.put(t, w, p, r2);
@@ -1911,19 +2076,13 @@ impl Engine {
                 let on = self.power_at(t, w, p, None) > 0;
                 w.fx(Fx::Cmd(p, on));
             }
-            K::Bulb { lit, powered } => {
+            K::Bulb { powered, .. } => {
+                // 切り替わるのは、信号の変わった次の tick（BDS 1.26.70.3: リピーターが入って 1 tick 後に電球、4 tick 後に、電球を読む
+                // コンパレーター。粉・ブロック越し・観察者からでも同じ。12/24 測定）。前は電球が同じ tick・コンパレーターが 2 tick 後だった
                 let on = self.power_at(t, w, p, None) > 0;
                 if on != powered {
-                    let nl = if on { !lit } else { lit };
-                    let r2 = state::set(w.blocks(), r, &[("powered_bit", V::B(on)), ("lit", V::B(nl))]);
-                    self.put(t, w, p, r2);
-                    if nl != lit {
-                        w.fx(Fx::Sound(if nl { "copper_bulb.turn_on" } else { "copper_bulb.turn_off" }, p, 0));
-                        // 光り方が変わった: 電球を読むコンパレーター（隣・固いブロック越し）を見直す。
-                        // put は回路の中の変化なので touch しない（前はここで誰も見直さず、コンパレーターが止まったままだった）
-                        let now = self.now;
-                        self.touch(now + 2, p);
-                    }
+                    let now = self.now;
+                    self.task(now + 1, Task::Bulb(p, on));
                 }
             }
             K::Shelf { on } => {
@@ -2215,12 +2374,14 @@ impl Engine {
                     // 入れ替え・再起動のあと反応しなくなる（12/16 運営）
                     Task::ObsOn(p) => row("obson", p, b, &at),
                     Task::ObsOff(p) => row("obsoff", p, b, &at),
+                    Task::Seen(p) => row("seen", p, b, &at),
                     // 観察者の後ろのピストン・ランプ・ディスペンサーが出す・感圧板の見直し・的ブロックの切れ。保存しないと、
                     // 保存した時（入れ替え・再起動）にちょうど予約のあった装置が止まったまま残る（12/18 #1521）
                     Task::ObsPiston(p, o) => row("obspiston", p, b, &format!("{at} {} {} {}", o[0], o[1], o[2])),
                     Task::LampOn(p) => row("lampon", p, b, &at),
                     Task::LampOffFront(p) => row("lampofffront", p, b, &at),
                     Task::Fire(p) => row("fire", p, b, &at),
+                    Task::Bulb(p, on) => row(if *on { "bulbon" } else { "bulboff" }, p, b, &at),
                     Task::Plate(p) => row("plate", p, b, &at),
                     Task::Shape(p) => row("shape", p, b, &at),
                     _ => {}
@@ -2289,6 +2450,7 @@ impl Engine {
                 "lampon" => Task::LampOn(p),
                 "lampofffront" => Task::LampOffFront(p),
                 "fire" => Task::Fire(p),
+                "bulbon" | "bulboff" => Task::Bulb(p, f[0] == "bulbon"),
                 "plate" => Task::Plate(p),
                 "tnt" => Task::Tnt(p),
                 "obson" => {
@@ -2296,6 +2458,7 @@ impl Engine {
                     Task::ObsOn(p)
                 }
                 "obsoff" => Task::ObsOff(p),
+                "seen" => Task::Seen(p),
                 "target" if f.len() == 6 => {
                     self.target_on.insert(p, (n(5).clamp(0, 15) as u8, at + v));
                     Task::TargetOff(p)
@@ -2385,6 +2548,28 @@ fn connectable(k: K, f: u8) -> bool {
         K::Comparator { .. } | K::PressurePlate { .. } | K::RsBlock | K::Daylight { .. } | K::Target { .. } | K::Lectern { .. } | K::Sculk => true,
         _ => false,
     }
+}
+
+/// 線のつながりか、受ける部品の有無が変わる置き換えか（点く・消える・強さ・線の見た目だけの変化は違う）
+fn reshapes(t: &Table, old: u32, new: u32) -> bool {
+    let base = |k: K| match k {
+        K::Wire { .. } => K::Wire { power: 0 },
+        K::Torch { att, .. } => K::Torch { lit: false, att },
+        K::Repeater { inp, .. } => K::Repeater { on: false, inp, delay: 0 },
+        K::Comparator { inp, .. } => K::Comparator { on: false, inp, sub: false },
+        K::Observer { face, .. } => K::Observer { face, on: false },
+        K::Lever { att, .. } => K::Lever { on: false, att },
+        K::Button { att, wood, .. } => K::Button { on: false, att, wood },
+        K::PressurePlate { kind, .. } => K::PressurePlate { power: 0, kind },
+        K::Daylight { .. } => K::Daylight { power: 0, inverted: false },
+        K::Hook { att, .. } => K::Hook { on: false, att },
+        K::Target { .. } => K::Target { power: 0 },
+        K::Lectern { .. } => K::Lectern { on: false },
+        k if k.is_consumer() => K::Note,
+        k => k,
+    };
+    let faces = |r: u32| t.flags(r) & (super::kind::SOLID_ALL | super::kind::CONDUCTOR);
+    base(t.kind(old)) != base(t.kind(new)) || faces(old) != faces(new)
 }
 
 /// 再生中のジュークボックスか。Java の JukeboxBlock.ownSignal と同じく、再生中だけまわり（6 方向の隣）へ信号 15 を出す

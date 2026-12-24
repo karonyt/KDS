@@ -335,6 +335,8 @@ pub struct Mob {
     pub body_pts: f32,
     /// ホッパー付きトロッコ: アクティベーターレールで止められている（cart.rs）
     pub cart_lock: bool,
+    /// アクティベーターレールの電気に反応するトロッコが、その上にいる（止まっていても毎 tick 見る。cart.rs）
+    pub act_rail: bool,
     /// 次に入れ物から吸ってよい tick（hopcart.rs）
     pub hop_next: u64,
     /// 直前の tick に、ピストンか埋まりの押し出しで動いた（physics::depen の hop）
@@ -1340,6 +1342,7 @@ impl Mobs {
             bds_extra: None,
             body_pts: 0.0,
             cart_lock: false,
+            act_rail: false,
             hop_next: 0,
             nudged: false,
             vl: (!d.professions.is_empty()).then(Default::default),
@@ -1505,6 +1508,10 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
     c.insert("definitions", Value::List(8, vec![Value::String(format!("+{}", d.id))]));
     if m.skin != 0 {
         c.insert("SkinID", Value::Int(m.skin));
+    }
+    if d.id == "minecraft:hopper_minecart" {
+        // 止めた状態は、開き直しても残る（BDS は component group で持つ。前に読んだ記録の組より、今の状態が先）
+        c.insert("definitions", Value::List(8, vec![Value::String(format!("+{}", d.id)), Value::String(if m.cart_lock { "+minecraft:hopper_inactive" } else { "+minecraft:hopper_active" }.into())]));
     }
     if m.size_k != 1.0 {
         let g = if m.size_k < 1.0 { "+minecraft:scale_small" } else { "+minecraft:scale_large" };
@@ -1912,6 +1919,9 @@ impl Mobs {
                 let has = |n: &str| l.iter().any(|x| matches!(x, Value::String(s) if s == n));
                 m.size_k = if has("+minecraft:scale_small") { 0.5 } else if has("+minecraft:scale_large") { 1.5 } else { 1.0 };
             }
+        }
+        if m.def().id == "minecraft:hopper_minecart" {
+            m.cart_lock = matches!(c.get("definitions"), Some(Value::List(_, l)) if l.iter().any(|x| matches!(x, Value::String(s) if s == "+minecraft:hopper_inactive")));
         }
         if slime::is_slime(m) {
             slime::apply(m, false);

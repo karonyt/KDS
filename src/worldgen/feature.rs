@@ -1770,7 +1770,9 @@ impl Features {
         }
         let _ = t_dead;
         sculk.finish(reg, &c, tags);
-        let mush: Vec<bool> = (0..n).map(|i| t_mush.contains(&reg.list[i].name)).collect();
+        // 統合版のネザーのキノコは、菌糸でなくても、不透明な丸ごとのブロックならどれにも生える（暗いので。BDS 1.26.70.3 の 5 つのバイオームで確かめた）
+        let nether = dim.min_y == 0 && dim.height == 128;
+        let mush: Vec<bool> = (0..n).map(|i| t_mush.contains(&reg.list[i].name) || nether && super::bds_tables::NETHER_FULL.contains(&reg.list[i].name.as_str())).collect();
         let mut sets = sets;
         sets.push(mush);
         Features {
@@ -4196,15 +4198,17 @@ impl Features {
         placed > 0
     }
 
+    /// 古代の残骸。統合版の散らし方は Java と違い、j 個目は、始めの場所から面の向きに 1 マスずつ 2j 回歩いた所
+    /// （BDS 1.26.70.3 の土地の、2〜3 個組の形の割合と合う）
     #[allow(clippy::too_many_arguments)]
     fn scattered_ore(&self, w: &mut Region, r: &mut Wg, size: i32, discard: f32, targets: &[(RuleT, u16)], x: i32, y: i32, z: i32) -> bool {
-        let i = r.next_int_bound(size + 1);
-        for j in 0..i {
-            let range = j.min(7) as f32;
-            let dx = ((r.next_float() - r.next_float()) * range).round() as i32;
-            let dy = ((r.next_float() - r.next_float()) * range).round() as i32;
-            let dz = ((r.next_float() - r.next_float()) * range).round() as i32;
-            let (xx, yy, zz) = (x + dx, y + dy, z + dz);
+        for j in 0..r.next_int_bound(size + 1) {
+            let mut p = [x, y, z];
+            for _ in 0..2 * j {
+                let f = r.next_int_bound(6);
+                p[(f / 2) as usize] += if f % 2 == 0 { 1 } else { -1 };
+            }
+            let [xx, yy, zz] = p;
             let b = w.get(xx, yy, zz);
             for (rt, st) in targets {
                 if self.ore_ok(w, r, rt, discard, b, xx, yy, zz) {

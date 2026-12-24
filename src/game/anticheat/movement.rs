@@ -402,20 +402,64 @@ pub fn pulled_up(s: &mut Session, shared: &Shared) {
     send_fix(s, shared, s.position, 1, s.client_tick);
 }
 
-/// 直し（CorrectPlayerMovePrediction）を送る。eye = サーバーの位置・ax = 押した軸・ctick = 直す入力の tick。
-/// 横の位置は、通知が届くまでの間は線の上（pushline.rs）。体が入り、床のある所だけ
-pub fn send_fix(s: &mut Session, shared: &Shared, eye: [f32; 3], ax: usize, ctick: u64) {
-    let mut to = eye;
-    if let Some(v) = s.push_line.at() {
-        let h = s.body.height();
-        if let Some(env) = Env::read(shared, s.dim, eye, [v[0], eye[1], v[1]]) {
-            let q = s.push_line.aim([eye[0], eye[2]], |q| {
-                let e = with_xz(eye, q, ax);
-                !env.body_hits(e, h) && (ax != 1 || env.on_moving(e) || env.on_ground(e))
-            });
-            to = with_xz(eye, q, ax);
+/// ピストンに押された人の、この入力の位置（on_input へ渡す）。c = 客の申告・ctick = 入力の tick。
+/// 客がまだ押される前の位置から来る間は、押した先にいるものとして扱い、BDS と同じ間合いで CorrectPlayerMovePrediction を送る（shove_step）。
+/// 前はクライアントの位置を受け入れて、押されないことがあった（12/14）
+pub fn shoved_input(s: &mut Session, shared: &Shared, c: [f32; 3], ctick: u64) -> [f32; 3] {
+    let mut at = c;
+    if let Some((ax, sg, tgt, t0)) = s.shoved {
+        at[ax] = tgt;
+        let lost = s.dead || s.body.riding.is_some() || s.dim_changing.is_some()
+            // 上へ押された人が、もう床の無い所へ歩いて出た（落ちているのを引き上げない）。入力のとおりに歩いた体がまだ床の上なら、
+            // 遅れでずれた自分の画面で落ちているだけなので、床の上へ直す（pushline.rs）
+            || ax == 1 && sg > 0.0 && s.tick >= t0 + 4 && s.push_line.stands_at().is_none() && !supported(shared, s.dim, at);
+        let step = if lost { ShoveStep::Done } else { shove_step((c[ax] - tgt) * sg, s.tick, t0, s.shove_fix) };
+        if matches!(step, ShoveStep::Fix | ShoveStep::FixOnce) {
+            send_fix(s, shared, at, ax, ctick);
+        }
+        if matches!(step, ShoveStep::Done | ShoveStep::FixOnce) {
+            s.shoved = None;
+        }
+        if step == ShoveStep::Done {
+            at = c;
+        } else {
+            // サーバーが置くのは押した軸だけ。ほかの軸は客の動きなので、on_input でいつもどおり確かめる
+            s.position[ax] = tgt;
         }
     }
+    if s.shoved.is_none() {
+        stray_fix(s, shared, c, ctick);
+    }
+    at
+}
+
+/// 押した高さに着いたあとも、押した床に立っているはずの客が離れたままなら、床の上へ直す（c = 客の申告）。
+/// BDS 1.26.70.3 で測った（12/24 #1628。遅れ 0.1・0.3 秒で昇降機の上を走る客）: 押し終わったあとも、離れている間は 6 tick ごとに直しが来る。
+/// 直さないと、横へずれた自分の画面の床の端から落ちる（18 回で 12。BDS は 3）
+pub fn stray_fix(s: &mut Session, shared: &Shared, c: [f32; 3], ctick: u64) {
+    let Some(e) = s.push_line.stands_at().filter(|_| s.push_line.strayed(c) && s.tick >= s.shove_fix + SHOVE_FIX_EVERY) else { return };
+    let from = [c[0], e[1], c[2]];
+    // 線の上に立てないとき（ほかのブロックが来たなど）は送らない
+    if super::dist3(line_spot(s, shared, from, 1), e) < 0.01 {
+        send_fix(s, shared, from, 1, ctick);
+    }
+}
+
+/// 直しで送る位置。横の位置は、通知が届くまでの間は線の上（pushline.rs）。体が入り、床のある所だけ
+fn line_spot(s: &Session, shared: &Shared, eye: [f32; 3], ax: usize) -> [f32; 3] {
+    let Some(v) = s.push_line.at() else { return eye };
+    let h = s.body.height();
+    let Some(env) = Env::read(shared, s.dim, eye, [v[0], eye[1], v[1]]) else { return eye };
+    let q = s.push_line.aim([eye[0], eye[2]], |q| {
+        let e = with_xz(eye, q, ax);
+        !env.body_hits(e, h) && (ax != 1 || env.on_moving(e) || env.on_ground(e))
+    });
+    with_xz(eye, q, ax)
+}
+
+/// 直し（CorrectPlayerMovePrediction）を送る。eye = サーバーの位置・ax = 押した軸・ctick = 直す入力の tick
+pub fn send_fix(s: &mut Session, shared: &Shared, eye: [f32; 3], ax: usize, ctick: u64) {
+    let to = line_spot(s, shared, eye, ax);
     let v = s.push_line.speed();
     s.queue(crate::proto::packets_cmd::correct_player_move(shove_eye(to), [v[0], -0.0784, v[1]], s.pitch, s.yaw, true, ctick));
     s.push_line.corrected(s.tick);
@@ -470,14 +514,18 @@ pub fn line_input(s: &mut Session, shared: &Shared, c: [f32; 3], yaw: f32, mv: [
     let has = |f: u32| flags & (1u128 << f) != 0;
     let mult = walk_mult(&s.body);
     let leap = if has(input::START_JUMPING) && s.body.sprinting { [-sin * 0.2, cos * 0.2] } else { [0.0; 2] };
-    // 線がある間だけ、まわりのブロックを読む。高さはサーバーの位置（押した先）
-    let (y, h, tick) = (s.position[1], s.body.height(), s.tick);
+    // 線がある間だけ、まわりのブロックを読む。高さは押した床の上（床から離れた人はサーバーの位置）
+    let (y, h, tick) = (s.push_line.stands_at().map_or(s.position[1], |e| e[1]), s.body.height(), s.tick);
     let at = s.push_line.at().map(|v| [v[0], y, v[1]]);
     let env = at.and_then(|e| Env::read(shared, s.dim, e, e));
     let swims = at.zip(env.as_ref()).is_some_and(|(e, env)| env.body_touches(e, 0.0, 0.0, bc::LIQUID | bc::CLIMB));
     let off = has(input::START_JUMPING) || s.body.flying || swims;
     let m = super::pushline::Step { wish, leap, run: s.body.sprinting, off, ground: has(input::VERTICAL_COLLISION), mult };
     s.push_line.input(c, m, tick, |q| env.as_ref().is_some_and(|e| !e.body_hits([q[0], y, q[1]], h)));
+    // 端から歩いて出た
+    if s.push_line.stands_at().zip(env.as_ref()).is_some_and(|(e, env)| !env.on_moving(e) && !env.on_ground(e)) {
+        s.push_line.no_floor(tick);
+    }
 }
 
 /// 直しで送る目の位置。BDS 1.26.70.3 は床 + 1.62001 を送る（床 104 で 105.62001）。床 + 1.62 のままだと f32 の丸めで

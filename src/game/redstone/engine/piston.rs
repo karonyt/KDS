@@ -397,6 +397,9 @@ impl Engine {
                         self.put(t, w, head, hr);
                     }
                 }
+                // ピストンの本体を見ている観察者は、伸び始め・縮み始めで 1 回ずつ光る（本体のブロックは変わらない。BDS 1.26.70.3: 横・後ろの
+                // どちらから見ても、ピストンが動くと決めた tick の 3 tick 後。伸びられなければ光らない。12/24 測定）
+                self.seen(t, w, p);
                 self.moves.insert(p, m);
                 self.task(now + 1, Task::Piston(p));
             }

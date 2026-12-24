@@ -1678,7 +1678,7 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
     if hname == "minecraft:ender_eye" {
         if s.body.age >= s.body.pearl_ready {
             s.body.pearl_ready = s.body.age + 4;
-            s.events.push(Event::EnderEye);
+            s.events.push(Event::EnderEye(s.inv.held_slot));
         }
         return;
     }

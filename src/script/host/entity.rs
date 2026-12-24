@@ -404,6 +404,8 @@ fn flag(w: &W, rid: u64, code: u32) -> f64 {
             1 => b(block_name_at(w, m.dim, [m.pos[0] as f64, m.pos[1] as f64 + 0.1, m.pos[2] as f64]).is_some_and(|n| n.contains("water"))),
             3 => b(block_name_at(w, m.dim, [m.pos[0] as f64, m.pos[1] as f64, m.pos[2] as f64]).is_some_and(|n| CLIMB.contains(&n))),
             8 => b(!m.on_ground && m.vel[1] < 0.0),
+            // isSleeping: ベッドで寝ている村人（BDS 1.26.70.3 で true・12/24 KaroBedV。前はいつも false だった）
+            9 => b(crate::game::mobs::vlife::is_sleeping(m)),
             10 => b(m.fire_ticks > 0),
             11 => m.health as f64,
             // その個体の最大（馬の仲間は 15〜30 で個体ごと・ウィザー・小さい硫黄キューブ・体力増強。前は種類の値だった）

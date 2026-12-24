@@ -9,6 +9,7 @@
 //! 歩いた分は、押した床の上に立っている体が、届いた入力で歩く分（BDS も入力をサーバーの体に当てる）。客の画面では、通知で上がってから
 //! 床が届くまで体が宙に浮き、足が効かずに流れる。その動きを足すと、押すたびに線が同じ向きへ流れる（12/24・遅れ 0.3 秒 + 揺れ 0.1 秒:
 //! 18 回で落下 8。BDS は 36 回で 0）。
+//! 押した高さに着いたあとも、客が線から 0.5 より離れていれば、線の上へ直しを送る（movement::stray_fix。BDS と同じ境目と間合い）。
 //! 線は送る値を決めるだけに使う。サーバーの持つ位置と、位置の検査（movement.rs）は、今までどおり客の申告で決まる。
 
 /// 1 tick に残る速さの割合。地面は床で変わる: ふつう（滑りやすさ 0.6 × 0.91）・スライム（0.8 × 0.91 × 0.4）・ソウルサンドとハチミツ（0.6 × 0.91 × 0.4）・氷（0.98 × 0.91）。
@@ -24,9 +25,14 @@ const CAP_AIR: f32 = 0.62;
 /// （氷は速さの 9 割が残るので、歩いた分に数えた小さな飛びが 9 倍に育つ）
 const JUMP: f32 = 0.03;
 const JUMP_KNOWN: f32 = 0.006;
+/// 通知も直しも着くはずのないときは、これより外れた動きを本当の動き（人や生き物に押されたなど）と見る。小さい外れは、前に飛ばされた tick の
+/// 見積もりの誤差が残っているだけ
+const QUIET: f32 = 0.02;
 /// 歩いている間、全部届いてからも線を持ち続ける長さ（入力の数）。申告の遅れの分だけ、線は申告より先にいる。
 /// ここで申告へ戻すと、押すたびに遅れの分だけ足を取られて流される（BDS も、入力で動かした自分の位置を送り続ける）
 const HOLD: u32 = 40;
+/// 客の申告が線からこれより離れたら直す（BDS の player-position-acceptance-threshold の既定の 0.5。境目は movement::shove_step と同じ）
+const STRAY: f32 = 0.51;
 /// 線がこれより離れたら使わない
 const FAR: f32 = 3.0;
 /// 届いた印が来ないまま待つ長さ（tick）。過ぎたら線を捨てて、客の申告を使う（客へは何も送らない）
@@ -66,6 +72,9 @@ pub struct PushLine {
     vel: [f32; 2],
     /// 上へ押した床に立っている（足が床から離れるまで）。客の画面では、床が届くまで体が宙に浮いて足が効かないが、サーバーの体は床の上にいる
     stand: bool,
+    /// その床に立ったときの目の高さと、押した tick
+    top: f32,
+    last: u64,
     /// 全部届いてからの入力の数と、続けて線に重なっている入力の数
     since: u32,
     near: u32,
@@ -115,6 +124,21 @@ impl PushLine {
         self.at
     }
 
+    /// 上へ押した床に立っている体の、目の位置（横は線の上）。床から離れた人・横へ押された人は None
+    pub fn stands_at(&self) -> Option<[f32; 3]> {
+        self.at.filter(|_| self.stand).map(|v| [v[0], self.top, v[1]])
+    }
+
+    /// 線の下に床が無い（端から歩いて出た）。次に押されるまで、客の動きに合わせる。床が動いている間（2 tick と、置き直し）は数えない
+    pub fn no_floor(&mut self, tick: u64) {
+        self.stand &= tick < self.last + 4;
+    }
+
+    /// 押した床に立っているはずの客が、離れすぎている（c = 客の申告）。横へずれた人と、通知で上がったあと、自分の画面にまだ床が無くて落ちた人
+    pub fn strayed(&self, c: [f32; 3]) -> bool {
+        self.stands_at().is_some_and(|v| super::dist3(v, c) > STRAY)
+    }
+
     /// 通知を送った（pos = 送った目の位置・ax = 押した軸・up = 上へ押した）。入力がまだ来ていない人（Java 版は input を呼ばない）では何もしない
     pub fn pushed(&mut self, pos: [f32; 3], ax: usize, up: bool, tick: u64) {
         if self.prev.is_none() {
@@ -128,7 +152,7 @@ impl PushLine {
             (self.vel, self.fixed) = (self.step, None);
         }
         self.at = Some([pos[0], pos[2]]);
-        self.stand = up;
+        (self.stand, self.top, self.last) = (up, pos[1], tick);
     }
 
     /// 直しを送った
@@ -193,7 +217,10 @@ impl PushLine {
         let gap = |a: [f32; 2], b: [f32; 2]| len([a[0] - b[0], a[1] - b[1]]);
         let slack = if self.air || self.power == 0.0 { JUMP * m.mult.max(1.0) } else { JUMP_KNOWN };
         self.same = if gap(d, self.raw) <= 0.005 { (self.same + 1).min(9) } else { 0 };
-        let thrown = self.at.is_some() && gap(d, est) > slack && self.same < 2;
+        // 通知か直しの着く見込みがある
+        let due = !self.sent.is_empty() || self.fixed.is_some_and(|t| tick <= t + self.trip * 2 + 4);
+        let miss = gap(d, est);
+        let thrown = self.at.is_some() && miss > slack && self.same < 2 && (due || miss <= QUIET);
         let mut walk = if thrown { est } else { d };
         self.learn(d, m.wish, !self.air && m.leap == [0.0; 2]);
         // 1 tick に歩ける距離まで（申告をそのまま足すと、横へ速く動く穴になる）
@@ -202,7 +229,8 @@ impl PushLine {
         // 線の上の体が動く分。床に立っている体は、客が宙に浮いている間も床の歩き方で進む（BDS は入力をサーバーの体に当てる。
         // 客の動きを足すと、押すたびに浮いて流された分だけ線も流れ、揺れのある人が昇降機の端から落ちた）。
         // 客も床にいるなら、同じ入力で動くので、違うのは前の速さの残りだけ
-        self.stand &= !m.off;
+        // 押した先より上にいる人は、もうその床にいない（段を上がった・スライムで跳ねた）。下にいる人は、まだ届いていないか、床の届く前に落ちた人
+        self.stand &= !(m.off || c[1] > self.top + 0.1);
         let go = if self.stand && (self.air || thrown) {
             [0, 1].map(|i| self.vel[i] * self.floor() + power * m.wish[i])
         } else {
@@ -264,6 +292,12 @@ mod tests {
     /// air = 通知で上がったあと、床が届くまで宙に浮いている tick・shake = 片道ごとに 0〜1 tick 遅れが揺れる。
     /// 返すのは、通知で横へ動かされた最大と、歩き始めた所からいちばん離れた距離（客・送った位置）
     fn ride(line: bool, rtt: u64, every: u64, floor: (f32, f32), air: u64, shake: bool) -> (f32, f32, f32) {
+        ride_n(line, rtt, every, floor, air, shake, 5, None)
+    }
+
+    /// turn = 向きを変えるまでの tick・after = 押し終わったあとも見る tick と、離れた客を直すか
+    #[allow(clippy::too_many_arguments)]
+    fn ride_n(line: bool, rtt: u64, every: u64, floor: (f32, f32), air: u64, shake: bool, turn: u64, after: Option<(u64, bool)>) -> (f32, f32, f32) {
         let (keep, force) = floor;
         let (mut seed, mut last, mut fly) = (7u64, [0u64; 2], 0u64);
         // 着く tick（届く順は変えない）
@@ -276,13 +310,15 @@ mod tests {
         let (mut y, mut z, mut v) = (0.0f32, 0.0f32, 0.0f32);
         let (mut claims, mut notes) = (VecDeque::<(u64, [f32; 3], f32, bool)>::new(), VecDeque::<(u64, [f32; 3])>::new());
         let (mut pull, mut far, mut sent) = (0.0f32, 0.0f32, 0.0f32);
-        for t in 0..every * 24 {
+        let (mut fixed, end) = (0, every * 24);
+        for t in 0..end + after.map_or(0, |a| a.0) {
             while notes.front().is_some_and(|n| n.0 <= t) {
                 let p = notes.pop_front().unwrap().1;
                 pull = pull.max((p[2] - z).abs());
-                (y, z, fly) = (p[1], p[2], air + 1);
+                fly = if p[1] > y { air + 1 } else { fly };
+                (y, z) = (p[1], p[2]);
             }
-            let dir = if t / 5 % 2 == 0 { 1.0 } else { -1.0 };
+            let dir = if t / turn % 2 == 0 { 1.0 } else { -1.0 };
             // 前の tick の終わりに宙にいたら、宙の歩き方
             v = if fly > 0 && fly <= air { v * 0.91 + 0.0196 * dir } else { v * keep + force * dir };
             fly = fly.saturating_sub(1);
@@ -293,12 +329,18 @@ mod tests {
                 let (_, c, dir, ground) = claims.pop_front().unwrap();
                 if line {
                     l.check(at);
-                    l.input(c, Step { ground, ..walk(dir) }, t, |_| true);
+                    l.input(c, Step { ground, run: turn > 5, ..walk(dir) }, t, |_| true);
+                    if after.is_some_and(|a| a.1) && l.strayed(c) && c[1] >= floor && t >= fixed + 6 {
+                        let q = l.stands_at().unwrap();
+                        notes.push_back((wire(t + rtt - rtt / 2, 1), q));
+                        l.corrected(t);
+                        fixed = t;
+                    }
                 }
                 at = [c[0], floor, c[2]];
                 l.mark(at);
             }
-            if t > 10 && t % every == 0 {
+            if t > 10 && t % every == 0 && t < end {
                 floor += 1.0;
                 let q = l.aim([at[0], at[2]], |_| true);
                 at[1] = floor;
@@ -332,6 +374,25 @@ mod tests {
         // 客の申告をそのまま送ると、往復が押しの間隔より長いときに広がる（この試験が見ている不具合）
         let (pull, ..) = ride(false, 6, 5, (0.546, 0.098), 0, false);
         assert!(pull > 1.4, "{pull}");
+    }
+
+    /// 押した高さに着いたあとも離れたままの客を直すと、走っていても、押し終わったあとも、線から離れて行かない
+    /// （BDS 1.26.70.3 12/24: 幅 3 の昇降機を走って往復する客が 18 回で落下 3。直さないと 18 回で 12）
+    #[test]
+    fn late_runner_is_brought_back() {
+        let mut loose = 0;
+        for rtt in [2, 4, 6] {
+            for every in [5, 8, 12, 20] {
+                for air in [2, 4] {
+                    // 自分の足で行く範囲は、始めの所から 2.21 まで
+                    let far = |fix| ride_n(true, rtt, every, (0.546, 0.1274), air, true, 10, Some((40, fix))).1;
+                    let cap = 2.21 + STRAY + 0.281 * (rtt + 2) as f32;
+                    assert!(far(true) <= cap, "往復 {rtt} 間隔 {every} 宙 {air}: {} / {cap}", far(true));
+                    loose += (far(false) > far(true) + 0.1) as u32;
+                }
+            }
+        }
+        assert!(loose > 4, "{loose}");
     }
 
     /// 歩き方は床ごとに覚える。通知で飛ばされた tick の動きは覚えない
@@ -374,6 +435,45 @@ mod tests {
             l.input([0.0, 1.0, 0.0], walk(1.0), 1 + k, |_| true);
         }
         assert!(l.at().unwrap()[1] < 0.5, "{:?}", l.at());
+    }
+
+    /// 通知が届いたあとに人や生き物に押された分は、本当の動き。線もいっしょに動き、引き戻さない。
+    /// 段を上がった人・跳ね上げられた人・線の下に床が無くなった人も、もう押した床に合わせて直さない
+    #[test]
+    fn real_moves_are_not_pulled_back() {
+        let landed = |off: f32| {
+            let (mut l, mut z, mut v) = (PushLine::default(), 0.0f32, 0.0f32);
+            for t in 0..30u64 {
+                (v, z) = (v * 0.546 + 0.098, z + v * 0.546 + 0.098);
+                if t == 10 {
+                    l.pushed([0.0, 2.0, z + off], 1, true, t);
+                }
+                l.input([0.0, if t < 10 { 1.0 } else { 2.0 }, z], walk(1.0), t, |_| true);
+            }
+            (l, z, v)
+        };
+        // 強さを変えながら 10 tick 押される。届いて線に重なると線は消えるので、少し離れて届いた人で見る
+        let (mut l, mut z, mut v) = landed(0.2);
+        assert!(l.stands_at().is_some());
+        for t in 30..40 {
+            (v, z) = (v * 0.546 + 0.098, z + v * 0.546 + 0.098 - if t % 2 == 0 { 0.06 } else { 0.14 });
+            l.input([0.0, 2.0, z], walk(1.0), t, |_| true);
+            assert!(!l.strayed([0.0, 2.0, z]), "{t}: {:?} {z}", l.at());
+        }
+        // 横へ離れた人と、床が届く前に落ちた人は直す
+        let far = [0.0, 2.0, 2.0];
+        assert!(waiting().strayed(far) && waiting().strayed([0.0, 1.23, 0.0]) && !waiting().strayed([0.0, 1.77, 0.3]));
+        let mut l = waiting();
+        for (tick, held) in [(3, true), (5, false)] {
+            l.no_floor(tick);
+            assert_eq!(l.strayed(far), held, "{tick}");
+        }
+        assert!(l.at().is_some());
+        let mut l = waiting();
+        for (y, held) in [(1.0, true), (2.0, true), (2.5, false)] {
+            l.input([0.0, y, 0.3], walk(1.0), 3, |_| true);
+            assert_eq!(l.stands_at().is_some(), held, "{y}");
+        }
     }
 
     /// 自分で跳んだ人の線は、次に押されるまで客の動きに合わせる

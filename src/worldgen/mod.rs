@@ -11,6 +11,7 @@
 //! - server.rs: サーバーとのつなぎ（level.dat の Generator でバニラ／フラット／作らないを分ける）
 //! - bedrock.rs: Java の名前 → 統合版のブロック
 
+mod bds_tables;
 pub mod bedrock;
 pub mod biome;
 pub mod blocks;
@@ -37,19 +38,26 @@ pub(crate) fn gen_way_below() -> i32 {
     -32512
 }
 
-/// 地形の表（Java 版の jar から作ったもの）
+/// 地形の表（Java 版の jar から作ったもの。ネザーの飾りは統合版に合わせて書き換える）
 pub fn data() -> &'static Value {
     static D: OnceLock<Value> = OnceLock::new();
     D.get_or_init(|| {
-        let raw: &[u8] = include_bytes!("../../data/vanilla/1.26.66/worldgen.json.gz");
-        // KARO_WORLDGEN_DATA: 別の worldgen.json.gz を読む（tools/worldgen-data.py で作り直したものを、作り直さずに比べるため）
+        // KARO_WORLDGEN_DATA: 別の worldgen.json.gz を読む（tools/worldgen-data.py で作り直したものを、作り直さずに比べるため）。書き換えずにそのまま使う
         let file = std::env::var("KARO_WORLDGEN_DATA").ok().and_then(|p| std::fs::read(p).ok());
-        let raw: &[u8] = file.as_deref().unwrap_or(raw);
-        let mut s = String::new();
-        use std::io::Read;
-        flate2::read::GzDecoder::new(raw).read_to_string(&mut s).expect("worldgen.json.gz");
-        serde_json::from_str(&s).expect("worldgen.json")
+        let mut d = raw_data(file.as_deref());
+        if file.is_none() {
+            bds_tables::patch(&mut d);
+        }
+        d
     })
+}
+
+fn raw_data(file: Option<&[u8]>) -> Value {
+    let raw: &[u8] = file.unwrap_or(include_bytes!("../../data/vanilla/1.26.66/worldgen.json.gz"));
+    let mut s = String::new();
+    use std::io::Read;
+    flate2::read::GzDecoder::new(raw).read_to_string(&mut s).expect("worldgen.json.gz");
+    serde_json::from_str(&s).expect("worldgen.json")
 }
 
 /// 作ったチャンク（統合版へ渡す前の形）

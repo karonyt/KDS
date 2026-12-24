@@ -290,7 +290,20 @@ pub fn process(
     let mut cost: Vec<(&'static str, f32, u32)> = vec![];
     for id in ids {
         let events = std::mem::take(&mut sessions.get_mut(&id).unwrap().events);
+        // 「殴る・投げる・壊す → 持ち替える」が 1 tick にまとめて届いたとき（素早い持ち替え・通信の遅れ）、出来事を届いた時の手の枠で扱う。
+        // BDS は届いた順に 1 つずつ扱う（1.26.70.3 の実測 12/24・bp/KaroSlotT）。前は最後の手で全部を扱い、剣で殴った直後に替えると素手の傷になり、
+        // 投げた雪玉は出なかった
+        let mut hand = events.iter().find_map(|e| if let Event::Hand(before, _) = e { Some(*before) } else { None });
+        let mut lent: Option<(u8, u8)> = None; // （本当の枠, 扱っている間の枠）
         for ev in events {
+            give_back_hand(sessions, id, &mut lent, &mut hand);
+            if let Event::Hand(_, now) = ev {
+                hand = Some(now);
+                continue;
+            }
+            if let (Some(h), Some(s)) = (hand, sessions.get_mut(&id)) {
+                lent = Some((std::mem::replace(&mut s.inv.held_slot, h), h));
+            }
             let t_ev = std::time::Instant::now();
             let ev_name = ev.name();
             if matches!(ev, Event::Moved) {
@@ -664,8 +677,8 @@ pub fn process(
                     }
                     crate::script::events::clear_damager();
                 }
-                Event::EnderEye => {
-                    super::mobs::eye::throw(ents, sessions, shared, id, out, rng);
+                Event::EnderEye(slot) => {
+                    super::mobs::eye::throw(ents, sessions, shared, id, slot as usize, out, rng);
                 }
                 Event::Throw(kind) => {
                     super::mobs::thrown::throw(ents, sessions, shared, id, kind, out);
@@ -845,6 +858,7 @@ pub fn process(
                     }
                     super::mobs::ride::client_move(ents, sessions, id, rid, pos, yaw, out);
                 }
+                Event::Hand(..) => {} // 上で見ている
                 Event::Equipment => {
                     // 姿が見えている人（near_players。入った直後でまだ数えていない人も）にだけ送る。見えていない人は、
                     // 見える所へ来たとき reshow_entering が装備ごと出し直す。
@@ -958,6 +972,7 @@ pub fn process(
                 }
             }
         }
+        give_back_hand(sessions, id, &mut lent, &mut hand);
     }
     send_far_moves(sessions, tick, out);
     if tick % 5 == 0 {
@@ -968,6 +983,18 @@ pub fn process(
         cost.sort_by(|a, b| b.1.total_cmp(&a.1));
         let top: Vec<String> = cost.iter().take(5).map(|(n, ms, c)| format!("{n} {ms:.1}ms×{c}")).collect();
         eprintln!("プレイヤーの出来事が重い: {total:.1} ms（{}）", top.join("・"));
+    }
+}
+
+/// 出来事を扱う間だけ替えていた手の枠を、本当の枠に戻す。出来事の中で枠が変わったとき（ブロックを選ぶ・スクリプトの selectedSlotIndex）は、
+/// その枠をそのまま使い、残りの出来事もその枠で扱う
+fn give_back_hand(sessions: &mut HashMap<ConnId, Session>, id: ConnId, lent: &mut Option<(u8, u8)>, hand: &mut Option<u8>) {
+    let Some((real, while_ev)) = lent.take() else { return };
+    let Some(s) = sessions.get_mut(&id) else { return };
+    if s.inv.held_slot == while_ev {
+        s.inv.held_slot = real;
+    } else {
+        *hand = None;
     }
 }
 

@@ -318,7 +318,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             hoppers.push(rid);
         }
         let still = x.vel[0].abs() + x.vel[2].abs() < 1e-3;
-        let awake = x.rider.is_some() || !still || x.age < 5 || (now + rid) % 20 == 0 || x.ai.fuse >= 0 || x.near2 < 9.0 || (!x.rail && !x.on_ground);
+        // act_rail: 止まっているトロッコの下のアクティベーターレールの入り切り。minecraft.wiki「Activator Rail」の「入った・切れたのと同じ tick に効く」。
+        // 前は 1 秒に 1 回だけ見ていて、電気が入ってから最大 1 秒吸い続け、短い信号では止まらなかった（#1610。BDS 1.26.70.3 は 3 tick だけの信号でも止まる）
+        let awake = x.rider.is_some() || !still || x.age < 5 || (now + rid) % 20 == 0 || x.ai.fuse >= 0 || x.near2 < 9.0 || (!x.rail && !x.on_ground) || x.act_rail;
         if !awake {
             continue;
         }
@@ -343,8 +345,10 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                 x.rail = false;
                 x.on_ground = false;
             }
+            x.act_rail = false;
             continue;
         };
+        x.act_rail = matches!(kind, Rail::Activator(_)) && (hopper || tnt || x.def().bpx.as_deref().is_some_and(|b| b.rail_sensor.is_some()));
         x.fall = 0.0;
         let push = std::mem::take(&mut x.cart_push);
         let r = rail_move(t, shared, x.pos, [x.vel[0], x.vel[2]], push, x.seated() > 0, drag(x, shared), x.size(), b, shape, kind, x.def().bpx.as_deref().and_then(|b| b.rail_max).unwrap_or(MAX));

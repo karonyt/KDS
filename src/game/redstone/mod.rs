@@ -116,7 +116,6 @@ pub fn target_power(p: P, hit: [f32; 3]) -> u8 {
     T.iter().rev().find(|(x, _)| d + 0.001 >= *x).map_or(15, |x| x.1)
 }
 
-/// 続きの予約のファイル名（次元ごと）
 /// ピストンが壊した物（位置・ブロック・中身）
 type Pushed = (P, u32, Option<Compound>);
 
@@ -180,6 +179,7 @@ fn drops_due(l: &mut Vec<Pushed>, path: &std::path::Path, live: impl FnMut(&Push
     vec![]
 }
 
+/// 続きの予約のファイル名（次元ごと）
 fn save_name(d: i32) -> String {
     match super::dim::idx(d) {
         1 => "redstone_nether.txt".into(),
@@ -377,7 +377,7 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
             }
         }
     }
-    let changes = watch::rs_take(d);
+    let mut changes = watch::rs_take(d);
     // ネザー・エンド: 人がいなくて変化も無ければ何もしない（予約はその次元に人が来てから進む）
     if d != 0 && changes.is_empty() && shared.ws.ticking_in(d).is_empty() && !sessions.values().any(|s| s.state == State::InGame && s.dim == d) {
         return;
@@ -387,7 +387,10 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     let debug = rs_debug();
     // 読んだブロックの写しは tick をまたいで使う（ワールドのブロックの変化は全部 watch から届くので、届いた所だけ消す）
     let mut cache = std::mem::take(&mut g.cache);
-    if changes.len() >= watch::RS_MAX_CHANGES || cache.len() > 200_000 {
+    if changes.len() >= watch::RS_MAX_CHANGES {
+        g.e.forget_calm();
+        cache.clear();
+    } else if cache.len() > 200_000 {
         cache.clear();
     }
     for (p, old, _) in &changes {
@@ -398,6 +401,11 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     {
         let mut w = Wd { c: &c, cache, writes: vec![], late: Default::default(), shown: Default::default(), fx: vec![], active: &active };
         // 1) 外からの変化
+        for (p, old, new) in &mut changes {
+            if *old != u32::MAX {
+                *new = g.e.replaced(t, &mut w, *p, *old, *new);
+            }
+        }
         for (p, old, new) in changes {
             crate::script::host::blockcomp::state_changed(d, p, old, new);
             let near_rs = g.near(&c, &tb.relevant, p, old, new);
@@ -496,6 +504,7 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         if !due.is_empty() {
             super::blocks::piston_detach(sessions, shared, &due, out);
         }
+        g.e.watched = crate::script::host::blockcomp::RS_WATCH.lock().is_ok_and(|v| v.iter().any(|x| x.0 == d));
         g.e.tick(t, &mut w, now);
         // 保存の前にピストンが壊した物を落とす。同じブロックがまだそこにあれば（ワールドを書く前に異常終了した）、壊れていないので落とさない
         if !g.drops.is_empty() {
@@ -792,6 +801,28 @@ pub fn flush_all(shared: &Shared) {
     }
 }
 
+/// flush_all で動きを終わらせたときにピストンが壊した物を、その場で落とす（flush_all のあと・save_all の前に呼ぶ）。
+/// 落ちた物が、壊れて消えたブロックと同じ保存（チャンクの記録と、次の本体への引き継ぎ）に入る。起きたあとに落とすと、落ちた物が
+/// 次の保存まで記録に無く、入れ替えの直後に異常終了したとき、ブロックは消えたまま物だけ無くなった（12/23）。
+/// 人が近くにいないチャンクの分は redstone_drops.txt に残し、前と同じく、起きて人が来てから落とす（drops_due）
+pub fn drop_broken(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng) {
+    let Some(root) = shared.players_dir.parent() else { return };
+    for d in crate::game::dim::all() {
+        let _dim = super::dim::enter(d);
+        let Some(c) = BCtx::new(shared) else { continue };
+        let due = {
+            let mut g = RS[super::dim::idx(d)].lock().unwrap();
+            if g.drops.is_empty() {
+                continue;
+            }
+            let active = active_chunks(sessions, shared);
+            drops_due(&mut g.drops, &drops_path(root, d), |x| active.contains(&(x.0[0] >> 4, x.0[2] >> 4)))
+        };
+        let fx: Vec<Fx> = due.into_iter().filter(|(p, r, _)| c.get(*p) != *r).map(|(p, r, be)| Fx::Drop(p, r, be)).collect();
+        apply(&c, sessions, shared, out, ents, rng, vec![], fx, 0, &Default::default());
+    }
+}
+
 fn flush_dim(shared: &Shared, tb: &Tab, d: i32) {
     let Some(c) = BCtx::new(shared) else { return };
     let mut guard = RS[super::dim::idx(d)].lock().unwrap();
@@ -804,7 +835,13 @@ fn flush_dim(shared: &Shared, tb: &Tab, d: i32) {
     let mut w = Wd { c: &c, cache: Default::default(), writes: vec![], late: Default::default(), shown: Default::default(), fx: vec![], active: &none };
     // 最後の回路の tick のあとに起きた外からの変化（作物が伸びた・入れ物の中身が変わった など）も、回路へ渡してから保存する。
     // 渡さないと、オブザーバー・コンパレーターがその 1 回を見落とし、装置が止まったまま残る
-    for (p, old, new) in watch::rs_take(d) {
+    let mut changes = watch::rs_take(d);
+    for (p, old, new) in &mut changes {
+        if *old != u32::MAX {
+            *new = g.e.replaced(&tb.t, &mut w, *p, *old, *new);
+        }
+    }
+    for (p, old, new) in changes {
         if g.near(&c, &tb.relevant, p, old, new) {
             let (o, n) = if old == u32::MAX { (0, 0) } else { (old, new) };
             g.e.changed(&tb.t, &mut w, p, o, n, g.last);
@@ -822,6 +859,10 @@ fn flush_dim(shared: &Shared, tb: &Tab, d: i32) {
     if !writes.is_empty() {
         watch::rs_quiet(|| c.w.set_blocks(&writes, &shared.blocks, shared.air, shared.fallback_block));
     }
+    // tick をまたいで使う写しは捨てる。上で書いた分は watch に届かず（rs_quiet）、上で受け取った変化も tick は見ない。
+    // 残すと、save hold のあとも動き続けるとき、動きを終わらせたマスが写しでは「動いている途中」のままで、そのピストンが
+    // 外から変わるまで動かなくなった
+    g.cache.clear();
     if let Some(root) = shared.players_dir.parent() {
         if !drops_store(&drops_path(root, d), &g.drops) {
             eprintln!("レッドストーン: ピストンが壊した物 {} 個を書けない", g.drops.len());

@@ -101,9 +101,18 @@ impl H {
     }
     /// 外からブロックを置く（プレイヤー・コマンド）
     fn put(&mut self, p: P, rid: u32) {
-        let old = self.w.get(p);
-        self.w.m.insert(p, rid);
-        self.e.changed(&data().t, &mut self.w, p, old, rid, self.now);
+        self.put_all(&[(p, rid)]);
+    }
+    /// 同じ tick にまとめて置く（/clone・構造物）
+    fn put_all(&mut self, list: &[(P, u32)]) {
+        let mut ch: Vec<(P, u32, u32)> = list.iter().map(|&(p, r)| (p, self.w.get(p), r)).collect();
+        self.w.m.extend(list.iter().copied());
+        for (p, old, new) in &mut ch {
+            *new = self.e.replaced(&data().t, &mut self.w, *p, *old, *new);
+        }
+        for (p, old, new) in ch {
+            self.e.changed(&data().t, &mut self.w, p, old, new, self.now);
+        }
     }
     /// 置いて、落ち着くまで回す（組み立て用）
     fn build(&mut self, list: &[(P, u32)]) {
@@ -1384,6 +1393,238 @@ fn bulk_change_cost_does_not_grow_with_still_observers() {
     assert!(many < few * 5, "観察者 0 個で {few} µs、3000 個で {many} µs");
 }
 
+/// 輪クロック（観察者 → 線 → リピーター・コンパレーター → 線 → 観察者）を、回っている間のどの tick に写しても、写した先が回る。
+/// 光った観察者は消えた姿で入る（BDS 1.26.70.3）。人が離れて止まったチャンクへ写しても、戻れば回る
+#[test]
+fn copied_ring_clocks_run() {
+    for (kind, dev) in [rep("east", 1), rep("east", 2), rep("east", 4), b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("east"))])].into_iter().enumerate() {
+        for k in 0..24 {
+            for still in [false, true] {
+                let mut h = H::new();
+                let cells = [[0, 0], [0, 1], [1, 1], [2, 1], [2, 0], [1, 0]];
+                let obs = b("observer", &[("minecraft:facing_direction", V::S("west"))]);
+                let parts = [wire(), wire(), dev, wire(), wire(), obs];
+                h.build(&cells.iter().zip(parts).map(|(c, r)| ([c[0], Y, c[1]], r)).collect::<Vec<_>>());
+                h.put([0, Y, -1], rsb());
+                h.run(4);
+                h.put([0, Y, -1], data().air);
+                h.run(60 + k);
+                if still {
+                    h.w.inactive = true;
+                    h.run(5);
+                }
+                // /clone の順（x・y・z の小さい方から）
+                let mut copy: Vec<(P, u32)> = cells.iter().map(|c| ([c[0] + 8, Y, c[1]], h.get([c[0], Y, c[1]]))).collect();
+                copy.sort_unstable();
+                h.put_all(&copy);
+                assert!(matches!(h.kind([9, Y, 0]), K::Observer { on: false, .. }));
+                h.run(3);
+                h.w.inactive = false;
+                h.run(60);
+                h.w.log.clear();
+                h.run(60);
+                let n = |x: i32| h.w.log.iter().filter(|(_, p, _)| *p == [x, Y, 0]).count();
+                assert!(n(1) >= 4 && n(9) >= 4, "部品 {kind}・{k} tick 目・止めたチャンク {still}: 元 {} 写し {}", n(1), n(9));
+            }
+        }
+    }
+}
+
+/// 観察者が粉の変わりを見て光るまで（BDS 1.26.70.3。12/24 測定）: リピーター・コンパレーターの先の粉は、それが入って（切れて）から 5 tick 後
+/// （粉のブロックが変わるのが 2 tick 後）。リピーターそのものを見ていれば 3 tick 後。前は粉も 3 tick 後だった
+#[test]
+#[ignore = "先の粉を見る観察者の 5 tick は、リピーターの決まりと一緒に入れる"]
+fn observer_sees_diode_wire_like_bds() {
+    let comp = b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("west"))]);
+    let obs = b("observer", &[("minecraft:facing_direction", V::S("west"))]);
+    let on = |k: K| matches!(k, K::Repeater { on: true, .. } | K::Comparator { on: true, .. });
+    for dev in [rep("west", 1), rep("west", 2), rep("west", 3), rep("west", 4), comp] {
+        // 部品と観察者の間, 部品から観察者まで
+        for (mid, want) in [(vec![], 3), (vec![wire()], 5), (vec![wire(), wire()], 5), (vec![data().stone, wire()], 5)] {
+            for odd in [0, 1] {
+                let mut h = H::new();
+                let mut l = vec![([1, Y, 0], dev)];
+                l.extend(mid.iter().enumerate().map(|(i, r)| ([2 + i as i32, Y, 0], *r)));
+                let o = [2 + mid.len() as i32, Y, 0];
+                l.push((o, obs));
+                h.build(&l);
+                h.run(40 + odd);
+                for (r, now_on) in [(rsb(), true), (data().air, false)] {
+                    h.w.log.clear();
+                    h.put([0, Y, 0], r);
+                    h.run(40);
+                    let dt = h.w.log.iter().find(|(_, p, r)| *p == [1, Y, 0] && on(data().t.kind(*r)) == now_on).map(|x| x.0);
+                    let ot: Vec<u64> = h.w.log.iter().filter(|(_, p, r)| *p == o && matches!(data().t.kind(*r), K::Observer { on: true, .. })).map(|x| x.0).collect();
+                    assert_eq!(ot, vec![dt.unwrap() + want], "間 {}・入れた {now_on}・部品 {}", mid.len(), state::name(&data().blocks, dev));
+                }
+            }
+        }
+    }
+}
+
+/// たいまつの先の粉も同じ（BDS 1.26.70.3: たいまつが消えて（点いて）から、見ている観察者は 3 tick 後、先の粉を見ている観察者は 5 tick 後。12/24 測定）
+#[test]
+#[ignore = "先の粉を見る観察者の 5 tick は、リピーターの決まりと一緒に入れる"]
+fn observer_sees_torch_wire_like_bds() {
+    let obs = b("observer", &[("minecraft:facing_direction", V::S("west"))]);
+    for (mid, want) in [(vec![], 3), (vec![wire()], 5), (vec![wire(), wire()], 5)] {
+        let mut h = H::new();
+        let mut l = vec![([1, Y, 0], rep("west", 1)), ([2, Y, 0], data().stone), ([3, Y, 0], torch("west"))];
+        l.extend(mid.iter().enumerate().map(|(i, r)| ([4 + i as i32, Y, 0], *r)));
+        let o = [4 + mid.len() as i32, Y, 0];
+        l.push((o, obs));
+        h.build(&l);
+        h.run(40);
+        for (r, lit) in [(rsb(), false), (data().air, true)] {
+            h.w.log.clear();
+            h.put([0, Y, 0], r);
+            h.run(40);
+            let tt = h.w.log.iter().find(|(_, p, r)| *p == [3, Y, 0] && matches!(data().t.kind(*r), K::Torch { lit: l, .. } if l == lit)).map(|x| x.0);
+            let ot: Vec<u64> = h.w.log.iter().filter(|(_, p, r)| *p == o && matches!(data().t.kind(*r), K::Observer { on: true, .. })).map(|x| x.0).collect();
+            assert_eq!(ot, vec![tt.unwrap() + want], "間 {}・点いた {lit}", mid.len());
+        }
+    }
+}
+
+/// 観察者 → 粉 → 部品 → 粉 の輪クロックの速さ（BDS 1.26.70.3: リピーターの遅延 1 が 8 tick・2 が 10 tick、コンパレーター 8 tick、粉だけ 6 tick。
+/// 12/23 測定）。前は 6・6・6 tick で回っていた
+#[test]
+#[ignore = "先の粉を見る観察者の 5 tick は、リピーターの決まりと一緒に入れる"]
+fn ring_clock_period_like_bds() {
+    let comp = b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("east"))]);
+    for (dev, want) in [(rep("east", 1), 8), (rep("east", 2), 10), (comp, 8), (wire(), 6)] {
+        let mut h = H::new();
+        h.build(&[([0, Y, 0], wire()), ([0, Y, 1], wire()), ([1, Y, 1], dev), ([2, Y, 1], wire()), ([2, Y, 0], wire()), ([1, Y, 0], b("observer", &[("minecraft:facing_direction", V::S("west"))]))]);
+        h.put([0, Y, -1], rsb());
+        h.run(4);
+        h.put([0, Y, -1], data().air);
+        h.run(100);
+        h.w.log.clear();
+        h.run(100);
+        let ot: Vec<u64> = h.w.log.iter().filter(|(_, p, r)| *p == [1, Y, 0] && matches!(data().t.kind(*r), K::Observer { on: true, .. })).map(|x| x.0).collect();
+        assert!(ot.len() >= 8 && ot.windows(2).all(|x| x[1] - x[0] == want), "{} は {want} tick のはず: {ot:?}", state::name(&data().blocks, dev));
+    }
+}
+
+/// 受ける部品が届く所に無い観察者は、早いほう（early_wires）の計算を省く。省いても省かなくても（watched = true）、
+/// どのブロックも同じ tick に同じ姿になる。途中で部品・石・線を足したり壊したりしても同じ
+#[test]
+fn calm_observers_change_nothing() {
+    let dirs = ["north", "south", "west", "east", "up", "down"];
+    let (mut saved, mut moved) = (0, 0);
+    // 数を増やして流すとき: CALM_SEEDS=5000
+    let seeds = std::env::var("CALM_SEEDS").ok().and_then(|x| x.parse().ok()).unwrap_or(150u64);
+    for seed in 0..seeds {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        // 受ける部品の多さ（0・まれ・ふつう）
+        let cons = [0, 2, 12][seed as usize % 3];
+        let mut part = |rnd: &mut dyn FnMut(u64) -> u64| -> u32 {
+            if rnd(100) < cons {
+                return match rnd(4) {
+                    0 => lamp(),
+                    1 => b("sticky_piston", &[("facing_direction", V::I(rnd(6) as i32))]),
+                    2 => b("piston", &[("facing_direction", V::I(rnd(6) as i32))]),
+                    _ => b("trapdoor", &[]),
+                };
+            }
+            match rnd(22) {
+                0..=7 => wire(),
+                8..=11 => b("observer", &[("minecraft:facing_direction", V::S(dirs[rnd(6) as usize]))]),
+                12..=13 => rep(dirs[rnd(4) as usize], 1 + rnd(4) as i32),
+                14 => b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S(dirs[rnd(4) as usize]))]),
+                15 => torch("top"),
+                16 => rsb(),
+                17 => b("target", &[]),
+                18 => b("glass", &[]),
+                _ => data().stone,
+            }
+        };
+        let (mut a, mut c) = (H::new(), H::new());
+        c.e.watched = true;
+        for z in 0..9 {
+            for q in 0..9 {
+                for y in 0..2 {
+                    if rnd(100) < [70, 25][y] {
+                        let r = part(&mut rnd);
+                        let p = [q, Y + y as i32, z];
+                        a.put(p, r);
+                        c.put(p, r);
+                    }
+                }
+            }
+        }
+        for step in 0..240 {
+            if rnd(12) == 0 {
+                let p = [rnd(9) as i32, Y + rnd(2) as i32, rnd(9) as i32];
+                let r = if rnd(3) == 0 { data().air } else { part(&mut rnd) };
+                a.put(p, r);
+                c.put(p, r);
+            }
+            a.run(1);
+            c.run(1);
+            assert_eq!(a.w.log, c.w.log, "種 {seed}・{step} tick 目");
+            moved += a.w.log.len();
+            a.w.log.clear();
+            c.w.log.clear();
+        }
+        saved += c.e.stats.wires as i64 - a.e.stats.wires as i64;
+    }
+    assert!(moved > 10_000 && saved > 2_000, "動いた {moved}・省いた線 {saved}");
+}
+
+/// 時計だけの線（受ける部品なし）は、書き込み 1 回あたりの線の計算が 1.5 本まで。前は早いほうと回路とで 2 回計算して 2 本
+#[test]
+fn calm_ring_clock_computes_wires_once() {
+    let mut h = H::new();
+    let ring = [([0, Y, 0], wire()), ([0, Y, 1], wire()), ([1, Y, 1], rep("east", 2)), ([2, Y, 1], wire()), ([2, Y, 0], wire()), ([1, Y, 0], b("observer", &[("minecraft:facing_direction", V::S("west"))]))];
+    h.build(&ring);
+    h.put([0, Y, -1], rsb());
+    h.run(4);
+    h.put([0, Y, -1], data().air);
+    h.run(100);
+    h.e.stats = Default::default();
+    h.run(400);
+    let s = h.e.stats.clone();
+    assert!(s.writes > 200, "時計が回っていない: {s:?}");
+    assert!(s.wires * 2 <= s.writes * 3, "{s:?}");
+    // 受ける部品（線の下のトラップドア）を足すと、次の信号からは早く届く（観察者が光った次の tick に開く）
+    let t0 = h.now;
+    h.put([2, Y - 1, 0], b("trapdoor", &[]));
+    h.w.log.clear();
+    h.run(60);
+    let on = |h: &H, p: P, f: &dyn Fn(K) -> bool| h.w.log.iter().filter(|(t, q, r)| *q == p && *t > t0 + 8 && f(data().t.kind(*r))).map(|x| x.0).collect::<Vec<_>>();
+    let (o, l) = (on(&h, [1, Y, 0], &|k| matches!(k, K::Observer { on: true, .. })), on(&h, [2, Y - 1, 0], &|k| matches!(k, K::Trapdoor { open: true })));
+    assert!(l.len() >= 4 && l.iter().all(|t| o.contains(&(t - 1))), "観察者 {o:?}・トラップドア {l:?}");
+}
+
+/// 知らせの来ない変わり方（チャンクの差し替えなど）で受ける部品が増えても、1 度目の信号が 2 tick 遅れるだけで、次からは早く届く
+#[test]
+fn calm_heals_after_silent_change() {
+    let mut h = H::new();
+    let obs = b("observer", &[("minecraft:facing_direction", V::S("west"))]);
+    let lever = |on: bool| b("lever", &[("lever_direction", V::S("up_north_south")), ("open_bit", V::B(on))]);
+    // 観察者はレバーで光る線を見る（線の強さだけが変わるので、覚えた組は捨てられない）
+    h.build(&[([-1, Y, 0], lever(false)), ([0, Y, 0], wire()), ([1, Y, 0], obs), ([2, Y, 0], wire()), ([3, Y, 0], wire())]);
+    let pulse = |h: &mut H, on: bool| {
+        h.w.log.clear();
+        h.put([-1, Y, 0], lever(on));
+        h.run(16);
+        let f = |p: P, g: &dyn Fn(K) -> bool| h.w.log.iter().find(|(_, q, r)| *q == p && g(data().t.kind(*r))).map(|x| x.0);
+        f([4, Y, 0], &|k| matches!(k, K::Lamp { lit: true })).zip(f([1, Y, 0], &|k| matches!(k, K::Observer { on: true, .. }))).map(|(l, o)| l - o)
+    };
+    assert_eq!(pulse(&mut h, true), None);
+    h.w.m.insert([4, Y, 0], lamp());
+    assert_eq!(pulse(&mut h, false), Some(3));
+    h.run(20);
+    assert_eq!(pulse(&mut h, true), Some(1));
+}
+
 /// 保存（入れ替え・再起動）した tick がどこでも、観察者で動くピストンのクロックが読み直したあとも回る（予約を全部保存する。12/18 #1521）
 #[test]
 fn observer_piston_clock_survives_save_at_any_tick() {
@@ -1430,6 +1671,69 @@ fn comparator_reads_copper_bulb_through_block() {
     assert!(matches!(h.kind([9, Y, 0]), K::Bulb { lit: false, .. }));
     assert!(matches!(h.kind([11, Y, 0]), K::Comparator { on: false, .. }));
     assert_eq!(h.wire([12, Y, 0]), 0);
+}
+
+/// ピストンの本体を見ている観察者は、伸びる・縮むで 1 回ずつ光る（頭が出た・引っ込んだ 2 tick 後。BDS 1.26.70.3。12/24 測定）。
+/// 伸びられないピストンでは光らない。前はまったく光らなかった
+#[test]
+fn observer_sees_piston_move_like_bds() {
+    for sticky in [false, true] {
+        // 上に置く物: 無し・石・黒曜石（伸びられない）。観察者は横・後ろ
+        for top in [None, Some(data().stone), Some(b("obsidian", &[]))] {
+            for (o, f) in [([3, Y, 0], "west"), ([2, Y - 1, 0], "up")] {
+                let mut h = H::new();
+                let piston = b(if sticky { "sticky_piston" } else { "piston" }, &[("facing_direction", V::I(1))]);
+                let mut l = vec![([1, Y, 0], rep("west", 1)), ([2, Y, 0], piston), (o, b("observer", &[("minecraft:facing_direction", V::S(f))]))];
+                l.extend(top.map(|r| ([2, Y + 1, 0], r)));
+                h.build(&l);
+                h.run(40);
+                for r in [rsb(), data().air] {
+                    h.w.log.clear();
+                    h.put([0, Y, 0], r);
+                    h.run(40);
+                    let t0 = h.w.log.iter().find(|(_, p, _)| *p == [1, Y, 0]).map(|x| x.0).unwrap();
+                    let head = h.w.log.iter().find(|(_, p, _)| *p == [2, Y + 1, 0]).map(|x| x.0);
+                    let ot: Vec<u64> = h.w.log.iter().filter(|(_, p, r)| *p == o && matches!(data().t.kind(*r), K::Observer { on: true, .. })).map(|x| x.0).collect();
+                    let name = format!("粘着 {sticky}・上 {top:?}・観察者 {f}");
+                    if top == Some(b("obsidian", &[])) {
+                        assert_eq!((head, ot), (None, vec![]), "{name}");
+                    } else {
+                        assert_eq!((head, ot), (Some(t0 + 1), vec![t0 + 3]), "{name}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 銅の電球は信号の変わった次の tick に切り替わり、電球を読むコンパレーターは 4 tick 後に変わる（BDS 1.26.70.3。12/24 測定）。
+/// 前は電球が同じ tick・コンパレーターが 2 tick 後だった
+#[test]
+fn copper_bulb_timing_like_bds() {
+    let comp = b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("west"))]);
+    // リピーターと電球の間・電球とコンパレーターの間
+    for (m1, m2) in [(vec![], vec![]), (vec![wire()], vec![]), (vec![data().stone], vec![]), (vec![], vec![data().stone])] {
+        for odd in [0, 1] {
+            let mut h = H::new();
+            let (bx, cx) = (2 + m1.len() as i32, 3 + (m1.len() + m2.len()) as i32);
+            let mut l = vec![([1, Y, 0], rep("west", 1)), ([bx, Y, 0], b("copper_bulb", &[])), ([cx, Y, 0], comp)];
+            l.extend(m1.iter().chain(&m2).enumerate().map(|(i, r)| ([2 + (i + (i >= m1.len()) as usize) as i32, Y, 0], *r)));
+            h.build(&l);
+            h.run(40 + odd);
+            // 入れる → 光る、切る → 光ったまま、入れる → 消える
+            for (r, lit, change) in [(rsb(), true, true), (data().air, true, false), (rsb(), false, true)] {
+                h.w.log.clear();
+                h.put([0, Y, 0], r);
+                h.run(20);
+                let at = |p: P| h.w.log.iter().filter(|x| x.1 == p).map(|x| x.0).collect::<Vec<_>>();
+                let t0 = at([1, Y, 0])[0];
+                let name = format!("間 {}・{}・光る {lit}・変わる {change}", m1.len(), m2.len());
+                assert_eq!(at([bx, Y, 0]), vec![t0 + 1], "{name}");
+                assert_eq!(at([cx, Y, 0]), if change { vec![t0 + 4] } else { vec![] }, "{name}");
+                assert!(matches!(h.kind([bx, Y, 0]), K::Bulb { lit: x, .. } if x == lit), "{name}");
+            }
+        }
+    }
 }
 
 #[test]

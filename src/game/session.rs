@@ -42,6 +42,9 @@ pub enum Event {
     Drop(Vec<super::items::Stack>),
     /// 手に持つ物が変わった（ほかの人に見せる）
     Equipment,
+    /// 手の枠を替えた（前の枠・新しい枠。select_hand）。1 tick に「殴る → 持ち替える」のように続けて届いた時に、
+    /// 出来事を届いた時の手で扱うための印（players.rs の hand）
+    Hand(u8, u8),
     /// 痛がる（全員に見せる）
     Hurt,
     /// 死んだ（死因・殺した人・落とす物・経験値）
@@ -113,8 +116,8 @@ pub enum Event {
     LegacySlots(i32, Vec<(u8, u8)>),
     /// 乗っている間に何もない所へ使った（スクリプトが itemUse を見ていないとき。釣り竿のブースト: mobs/ride.rs）
     RideBoost,
-    /// エンダーアイを投げる（mobs/eye.rs）
-    EnderEye,
+    /// エンダーアイを投げる（mobs/eye.rs）。使った手の枠（投げるのは次の tick なので、そのときには持ち替えていることがある）
+    EnderEye(u8),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -1109,29 +1112,9 @@ impl Session {
                 let client_sent = h.position;
                 // チート対策: 送られた位置を確かめる（戻したらサーバーの位置。src/game/anticheat/movement.rs）
                 let (flags0, ctick0) = rest.as_ref().map(|x| (x.2, x.3)).unwrap_or((0, self.client_tick));
-                // ピストンに押されたのに、クライアントがまだ押される前の位置から来る: 押した先にいるものとして扱い、BDS と同じ間合いで
-                // CorrectPlayerMovePrediction を送る（movement::shove_step）。前はクライアントの位置を受け入れて、押されないことがあった（12/14）
                 let mut h = h;
                 super::anticheat::movement::line_input(self, shared, client_sent, h.yaw, h.move_vec, flags0);
-                if let Some((ax, sg, tgt, t0)) = self.shoved {
-                    use super::anticheat::movement::{send_fix, shove_step, supported, ShoveStep};
-                    let mut fixed = h.position;
-                    fixed[ax] = tgt;
-                    let lost = self.dead || self.body.riding.is_some() || self.dim_changing.is_some()
-                        // 上へ押された人が、もう床の無い所へ歩いて出た（落ちているのを引き上げない）
-                        || ax == 1 && sg > 0.0 && self.tick >= t0 + 4 && !supported(shared, self.dim, fixed);
-                    let step = if lost { ShoveStep::Done } else { shove_step((h.position[ax] - tgt) * sg, self.tick, t0, self.shove_fix) };
-                    if matches!(step, ShoveStep::Fix | ShoveStep::FixOnce) {
-                        send_fix(self, shared, fixed, ax, ctick0);
-                    }
-                    if step != ShoveStep::Done {
-                        self.position = fixed;
-                        h.position = fixed;
-                    }
-                    if matches!(step, ShoveStep::Done | ShoveStep::FixOnce) {
-                        self.shoved = None;
-                    }
-                }
+                h.position = super::anticheat::movement::shoved_input(self, shared, client_sent, ctick0);
                 let accepted = super::anticheat::movement::on_input(self, shared, h.position, flags0, ctick0);
                 let h = pk::AuthInputHead { position: accepted, ..h };
                 // ブロックに乗っている間は座席に留める（クライアントの位置は使わない）
@@ -1411,6 +1394,7 @@ impl Session {
                         }
                     }
                     if let Some(u) = use_item {
+                        self.hand_of_use(&u, shared);
                         if u.action == 1 {
                             self.click_air_or_defer(shared);
                         }
@@ -1444,6 +1428,7 @@ impl Session {
                     t
                 } {
                     pk::Transaction::UseItem(u) => {
+                        self.hand_of_use(&u, shared);
                         // 1 = 何もない所へ使う（食べる・飲む）
                         if u.action == 1 {
                             self.click_air_or_defer(shared);
@@ -1451,7 +1436,8 @@ impl Session {
                         self.use_item(u, shared);
                     }
                     // 1 = 攻撃
-                    pk::Transaction::OnEntity { target, action: 1, click, .. } => {
+                    pk::Transaction::OnEntity { target, action: 1, click, hotbar, held } => {
+                        self.count_other_hand(hotbar, &held);
                         self.note_smash(shared);
                         self.events.push(Event::Attack(target, click))
                     }
@@ -1711,10 +1697,7 @@ impl Session {
                 // MobEquipment: 手に持つ場所を変えた
                 let (_, slot, win) = super::inventory::read_mob_equipment(r)?;
                 if win == 0 && slot < 9 {
-                    let prev = self.inv.held_slot;
-                    self.inv.held_slot = slot;
-                    crate::script::events::slot_changed(self, shared, prev, slot);
-                    self.events.push(Event::Equipment);
+                    self.select_hand(slot, shared);
                 }
             }
             (State::InGame, 98) => {
@@ -2251,6 +2234,43 @@ impl Session {
         self.resend_slot(slot);
     }
 
+    /// 手に持つ枠を替える（MobEquipment が届いた・その枠で使う取引が先に届いた）
+    pub(crate) fn select_hand(&mut self, slot: u8, shared: &Shared) {
+        let prev = std::mem::replace(&mut self.inv.held_slot, slot);
+        crate::script::events::slot_changed(self, shared, prev, slot);
+        if prev != slot {
+            self.events.push(Event::Hand(prev, slot));
+        }
+        self.events.push(Event::Equipment);
+    }
+
+    /// 殴る取引の物が、いま持っている物と違った数を記録に出す（2・4・8… 件目と 50 件ごと）。
+    /// BDS 1.26.70.3 は、物が違えばその殴りを通さない（12/24・bp/KaroSlotS）。こちらはサーバーの手の物で当てている。
+    /// 本番でどれくらいあるかを見てから、合わせるかを決める
+    fn count_other_hand(&self, slot: i32, held: &pk::HeldItem) {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let mine = self.inv.held().map_or(0, |x| x.id);
+        if held.network_id != mine {
+            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() || n % 50 == 0 {
+                eprintln!("殴る: 手の物が違う {n} 件目（{}: クライアント 枠{slot} {} / サーバー 枠{} {mine}）", self.identity.display_name, held.network_id, self.inv.held_slot);
+            }
+        }
+    }
+
+    /// 使う取引（ブロックへ・何もない所へ）は、持ち替えの知らせ（MobEquipment）より先に届くことがある。取引に書かれた枠（HotBarSlot）の物が
+    /// 客の言う物と同じなら、その枠の物で使う（BDS 1.26.70.3 の実測 12/24・bp/KaroSlotS: 知らせる前でも、その枠の土が置かれ、雪玉が飛ぶ。
+    /// 枠と物が合わなければ断る）。前はいまの枠の物と比べて「持っていない物」と断っていて、素早く持ち替えて置くと 1 回目が消えた。
+    /// 知らせはすぐあとに来るので、ここで先に替えておく
+    fn hand_of_use(&mut self, u: &pk::UseItem, shared: &Shared) {
+        if matches!(u.action, 0 | 1) && (0..9).contains(&u.hotbar) && u.hotbar as u8 != self.inv.held_slot {
+            let there = self.inv.main.get(u.hotbar as usize).and_then(|x| x.as_ref()).map_or(0, |x| x.id);
+            if there == u.held.network_id {
+                self.select_hand(u.hotbar as u8, shared);
+            }
+        }
+    }
+
     pub(crate) fn use_item(&mut self, u: pk::UseItem, shared: &Shared) {
         match u.action {
             // 0 = ブロックをクリック（触る・置く。src/game/blocks で処理）
@@ -2282,7 +2302,7 @@ impl Session {
                         (h, None)
                     }
                     _ => {
-                        eprintln!("置く: {} の手の物が合わない（クライアント {} / サーバー {:?}）", self.identity.display_name, u.held.network_id, self.inv.held().map(|h| h.id));
+                        eprintln!("置く: {} の手の物が合わない（クライアント 枠{} {} / サーバー 枠{} {:?}）", self.identity.display_name, u.hotbar, u.held.network_id, self.inv.held_slot, self.inv.held().map(|h| h.id));
                         let sv = self.inv.held().map(|h| h.id);
                         // 空の手と言ってきただけ（サーバーが手の物を変えた直後のずれ）は得をしないので記録しない
                         if u.held.network_id != 0 {
@@ -3032,8 +3052,9 @@ impl Session {
                 if self.fall_distance > 0.0 {
                     crate::script::kevents::land(self, shared, self.fall_distance, h, at);
                 }
-                // 畑に落ちた（踏み荒らすかは players.rs。Java: 落ちた高さ − 0.5 の確率）
-                if self.fall_distance > 0.5 && name(h) == "minecraft:farmland" {
+                // 畑に落ちた（踏み荒らすかは players.rs。落ちた高さ − 0.5 の確率）。エリトラで滑空したままの着地では踏み荒らさない
+                // （BDS 1.26.70.3 の模擬プレイヤー: 角度 0〜45 度・下向き 0.15〜0.54 で 168 回とも耕地のまま。ただ落ちたときは 1.0 で 2 割・1.4 で 6 割・2.0 で全部。#1610）
+                if self.fall_distance > 0.5 && !self.body.gliding && name(h) == "minecraft:farmland" {
                     self.events.push(Event::Trample(at, self.fall_distance));
                 }
                 // とがった鍾乳石・つららの先に落ちた: 落ちた高さ + 2.5 の 2 倍（Java の SpeleothemBlock.fallOn）
@@ -3249,6 +3270,8 @@ impl Session {
             return;
         }
         self.position = pos;
+        // 移る前の所でピストンに押された記録は残さない（残すと、移った先でも押した先の高さ・横の位置に置かれる）
+        self.shoved = None;
         self.push_line.clear();
         self.ac.mv.tp_sent = true;
         self.fall_distance = 0.0;
@@ -3538,6 +3561,7 @@ impl Event {
             Event::Break { .. } => "Break",
             Event::Drop { .. } => "Drop",
             Event::Equipment { .. } => "Equipment",
+            Event::Hand { .. } => "Hand",
             Event::Hurt { .. } => "Hurt",
             Event::Died { .. } => "Died",
             Event::Attack { .. } => "Attack",
@@ -3551,7 +3575,7 @@ impl Event {
             Event::PickBlock { .. } => "PickBlock",
             Event::PickEntity { .. } => "PickEntity",
             Event::Throw { .. } => "Throw",
-            Event::EnderEye => "EnderEye",
+            Event::EnderEye(_) => "EnderEye",
             Event::Fish => "Fish",
             Event::FramePunch { .. } => "FramePunch",
             Event::Interact { .. } => "Interact",

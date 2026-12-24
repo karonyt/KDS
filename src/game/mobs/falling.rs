@@ -11,7 +11,7 @@
 //! 着地してブロックを置くのはブロックの tick（ticking/fall.rs の land_all）: 水の層・コンクリートパウダーが固まる・
 //! 隣への知らせをそちらの道具でそろえるため、ここでは「着いた」を landed に積むだけ。
 //! 当たる（金床・鍾乳石）: 着地のとき箱に重なっている人・モブへ min(⌈落ちた高さ − 1⌉ × 倍率, 上限)（Java の FallingBlockEntity）。
-//! 止めるとき（main.rs）は settle_all で、落ちている途中の物を着地の場所へ置いてから保存する。
+//! 止めるとき（main.rs）は finish_step と Ticker::settle で、落ちている途中の物を最後まで落としてから保存する。
 //! 本体の入れ替えでは、引き継ぎのファイル（Entities::handoff_save）に入れて、次の本体で続きから落とす（to_nbt・resume）。
 
 use super::*;
@@ -138,35 +138,61 @@ pub fn resume(m: &mut Mobs, shared: &Shared, c: &Compound) -> bool {
     true
 }
 
+/// 全部を 1 tick ぶん落とす。着いた・奈落へ落ちた・古すぎる物の番号を返す（列ごとに低い物から）。
+/// BDS は 1 つずつ動かして、着いたらすぐ置くので、縦に続いて落ちる砂は重なる（1.26.70.3 の実測 12/24・bp/KaroStopF）。こちらは着いた物を
+/// ブロックの tick でまとめて置くので、1 tick に 1 マスより速い物（約 18 マス以上落ちた物）は続けて同じマスに着き、2 つ目からアイテムになっていた。
+/// 同じ tick に下で着いた物があれば、その上で次の tick まで待たせる
+fn step(m: &mut Mobs, shared: &Shared) -> Vec<u64> {
+    let Mobs { falling, terrain, terrain_x, buf, .. } = m;
+    let mut order: Vec<([i32; 3], f32, u64)> = falling.values().map(|f| ([f.dim, f.pos[0].floor() as i32, f.pos[2].floor() as i32], f.pos[1], f.rid)).collect();
+    order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut top: Option<([i32; 3], f32)> = None; // この列で、この tick に着いた（待っている）物の上の面
+    let mut done = vec![];
+    for (col, from, rid) in order {
+        let Some(f) = falling.get_mut(&rid) else { continue };
+        let _dim = crate::game::dim::enter(f.dim);
+        let terrain = if f.dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(f.dim).max(1) - 1] };
+        f.age += 1;
+        // 出た tick の速さ（−0.0392）でまず動き、そのあと重さと抵抗
+        let mv = physics::move_box(terrain, shared, f.pos, SIZE, SIZE, f.vel, buf, false);
+        f.pos = mv.pos;
+        // 横の速さはスクリプトの applyImpulse でだけ付く（BDS 1.26.70.3 12/23・bp/OpVa: 0.3 → 0.29 → 0.29 → 0.28）
+        f.vel = [f.vel[0] * 0.98, (f.vel[1] - 0.04) * 0.98, f.vel[2] * 0.98];
+        if let Some((_, y)) = top.filter(|t| t.0 == col && from >= t.1 && f.pos[1] < t.1) {
+            f.pos[1] = y;
+            top = Some((col, y + 1.0));
+            continue;
+        }
+        if gone(f) {
+            done.push(rid);
+        } else if mv.on_ground {
+            done.push(rid);
+            top = Some((col, landed(f).cell[1] as f32 + 1.0));
+        }
+    }
+    done
+}
+
+/// 奈落へ落ちた・いつまでも着かない（置かずに消す）
+fn gone(f: &Falling) -> bool {
+    crate::world::terrain_gen::in_void(f.pos[1] + OFFSET) || f.age > 1200
+}
+
 pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
     if m.falling.is_empty() {
         return;
     }
-    let mut done: Vec<u64> = vec![];
-    {
-        let Mobs { falling, terrain, terrain_x, buf, .. } = m;
-        for f in falling.values_mut() {
-            let _dim = crate::game::dim::enter(f.dim);
-            let terrain = if f.dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(f.dim).max(1) - 1] };
-            f.age += 1;
-            if f.resumed {
-                for i in newcomers(sessions, &mut f.viewers, f.dim, f.pos) {
-                    out.push(i, add_packet(f));
-                }
-            }
-            // 出た tick の速さ（−0.0392）でまず動き、そのあと重さと抵抗
-            let mv = physics::move_box(terrain, shared, f.pos, SIZE, SIZE, f.vel, buf, false);
-            f.pos = mv.pos;
-            f.vel[1] = (f.vel[1] - 0.04) * 0.98;
-            // 横の速さはスクリプトの applyImpulse でだけ付く（BDS 1.26.70.3 12/23・bp/OpVa: 0.3 → 0.29 → 0.29 → 0.28）
-            f.vel[0] *= 0.98;
-            f.vel[2] *= 0.98;
-            if mv.on_ground || crate::world::terrain_gen::in_void(f.pos[1] + OFFSET) || f.age > 1200 {
-                done.push(f.rid);
-                continue;
-            }
-            send_to(out, &f.viewers, &crate::proto::packets_cmd::move_actor_absolute(f.rid, [f.pos[0], f.pos[1] + OFFSET, f.pos[2]], 0));
+    // 入れ替えで引き継いだ物を、見える所へ来た人に見せる
+    for f in m.falling.values_mut().filter(|f| f.resumed) {
+        let _dim = crate::game::dim::enter(f.dim);
+        for i in newcomers(sessions, &mut f.viewers, f.dim, f.pos) {
+            out.push(i, add_packet(f));
         }
+    }
+    let done = step(m, shared);
+    let landed_now: HashSet<u64> = done.iter().copied().collect();
+    for f in m.falling.values().filter(|f| !landed_now.contains(&f.rid)) {
+        send_to(out, &f.viewers, &crate::proto::packets_cmd::move_actor_absolute(f.rid, [f.pos[0], f.pos[1] + OFFSET, f.pos[2]], 0));
     }
     for rid in done {
         // 着いた・置けずに物になった・奈落（BDS 1.26.70.3 12/23・bp/OpVd: どれも entityRemove の before・after が出る）
@@ -174,7 +200,7 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
         let Some(f) = m.falling.remove(&rid) else { continue };
         send_to(out, &f.viewers, &pk::remove_actor(f.rid as i64));
         let _dim = crate::game::dim::enter(f.dim);
-        if crate::world::terrain_gen::in_void(f.pos[1] + OFFSET) || f.age > 1200 {
+        if gone(&f) {
             continue;
         }
         // 当たる: 着いた箱に重なっている人・モブ
@@ -203,31 +229,59 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                 }
             }
         }
-        m.falling_landed.push(Landed { dim: f.dim, cell: [f.pos[0].floor() as i32, (f.pos[1] + 0.05).floor() as i32, f.pos[2].floor() as i32], block: f.block, speleothem: f.speleothem, fell: ((f.start_y - f.pos[1]).ceil() as i32 - 1).max(0) });
+        m.falling_landed.push(landed(&f));
     }
 }
 
-/// 止めるとき: 落ちている途中の物を、真下の着地の場所へ置く（鍾乳石・つららは置けないので消える）。
-/// 着いたがまだ置かれていない物（landed）も置く。
-pub fn settle_all(m: &mut Mobs, shared: &Shared) {
-    let mut list: Vec<(i32, [i32; 3], u32)> = m.falling_landed.drain(..).filter(|l| !l.speleothem).map(|l| (l.dim, l.cell, l.block)).collect();
-    list.extend(m.falling.drain().filter(|(_, f)| !f.speleothem).map(|(_, f)| (f.dim, [f.pos[0].floor() as i32, (f.pos[1] + 0.05).floor() as i32, f.pos[2].floor() as i32], f.block)));
-    for (dim, mut p, block) in list {
-        let Some(w) = shared.world_in(dim) else { continue };
-        let get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block);
-        if get(p) != Some(shared.air) {
-            continue;
-        }
-        while p[1] > crate::world::terrain_gen::y_range(dim).0 && get([p[0], p[1] - 1, p[2]]) == Some(shared.air) {
-            p[1] -= 1;
-        }
-        w.set_block(p, block, &shared.blocks, shared.air, shared.fallback_block);
+/// 止めるとき: 落ちている途中の物を 1 tick ぶん落とす（着いた物は landed へ。置く・アイテムになるのは、ふだんと同じ ticking/fall.rs の
+/// land_all＝Ticker::settle）。残りがあれば true。同じ所へ続けて落ちる物が重なるように、呼ぶ側は 1 tick ごとに置いてから次へ進む。
+/// 止めるときなので、人やモブには当てない。
+/// BDS はエンティティのまま保存して、次に起きたときに続きから落とすので、行き先は同じになる。
+/// 前はここで空気のマスへ置いていて、ハーフ・たいまつのマスや水の中にある物は消え、水へ落ちる物は水の上に置かれていた
+pub fn finish_step(m: &mut Mobs, shared: &Shared) -> bool {
+    m.terrain.sync(shared.worlds.first());
+    for (i, t) in m.terrain_x.iter_mut().enumerate() {
+        t.sync(shared.worlds.get(i + 1));
     }
+    for rid in step(m, shared) {
+        let Some(f) = m.falling.remove(&rid) else { continue };
+        let _dim = crate::game::dim::enter(f.dim);
+        if !gone(&f) {
+            m.falling_landed.push(landed(&f));
+        }
+    }
+    !m.falling.is_empty()
+}
+
+/// 着いた物の、置く場所と落ちた高さ
+fn landed(f: &Falling) -> Landed {
+    Landed { dim: f.dim, cell: [f.pos[0].floor() as i32, (f.pos[1] + 0.05).floor() as i32, f.pos[2].floor() as i32], block: f.block, speleothem: f.speleothem, fell: ((f.start_y - f.pos[1]).ceil() as i32 - 1).max(0) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 縦に続いて速く落ちる物は、同じ tick に同じマスへ着かず、下が置かれるのを上で待つ
+    #[test]
+    fn a_falling_column_stacks() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let ground = sh.flat.iter().map(|x| x.0).max().unwrap();
+        let sand = sh.blocks.default_of("minecraft:sand").unwrap().network_hash;
+        let mut m = Mobs::default();
+        for k in 0..3 {
+            let rid = spawn(&mut m, &sh, &HashMap::new(), &mut Outbox::new(), [4, ground + 41 + k, 4], sand, None, false);
+            m.falling.get_mut(&rid).unwrap().vel[1] = -1.9;
+        }
+        let mut done = vec![];
+        while done.is_empty() {
+            done = step(&mut m, &sh);
+        }
+        let mut y: Vec<(f32, bool)> = m.falling.values().map(|f| (f.pos[1] - (ground + 1) as f32, done.contains(&f.rid))).collect();
+        y.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(y, [(0.0, true), (1.0, false), (2.0, false)]);
+    }
 
     /// 引き継ぎのファイルを通しても、落ちている途中の物は同じ tick に同じ所へ同じ高さから着く
     #[test]

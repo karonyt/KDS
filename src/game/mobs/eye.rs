@@ -58,10 +58,11 @@ fn add_packet(e: &Eye) -> Vec<u8> {
     })
 }
 
-/// 投げる（survival::click_air → Event::EnderEye）。投げたら true（物を減らすのはここ）。
-pub fn throw(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, out: &mut Outbox, rng: &mut Rng) -> bool {
+/// 投げる（survival::click_air → Event::EnderEye）。投げたら true（物を減らすのはここ）。slot = 使った手の枠。
+/// 前は今の手の枠から減らしていて、投げた直後に持ち替えると、持ち替えた先の物が 1 個減った
+pub fn throw(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, slot: usize, out: &mut Outbox, rng: &mut Rng) -> bool {
     let Some(s) = sessions.get(&id) else { return false };
-    if s.dim != 0 {
+    if s.dim != 0 || !s.inv.get(crate::game::inventory::Inv::Main, slot).is_some_and(|h| shared.tables.name(h.id) == "minecraft:ender_eye") {
         return false;
     }
     let eye = crate::game::survival::eye_pos(s, shared);
@@ -93,8 +94,7 @@ pub fn throw(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, share
     // 物を減らす
     let s = sessions.get_mut(&id).unwrap();
     if s.game_mode != 1 {
-        let slot = s.inv.held_slot as usize;
-        if let Some(mut h) = s.inv.held().cloned() {
+        if let Some(mut h) = s.inv.get(crate::game::inventory::Inv::Main, slot).cloned() {
             h.count -= 1;
             s.inv.set(crate::game::inventory::Inv::Main, slot, (h.count > 0).then_some(h));
             s.resend_slot(slot);

@@ -902,13 +902,10 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
     } else if is!("SERVERBOUND_SET_CARRIED_ITEM") {
         let slot = r.i16()?;
         if (0..9).contains(&slot) {
-            let prev = s.inv.held_slot;
-            s.inv.held_slot = slot as u8;
             jp.held_sent = slot as u8;
-            // スクリプトの playerHotbarSelectedSlotChange（統合版の MobEquipment と同じ）
-            crate::script::events::slot_changed(s, shared, prev, slot as u8);
+            // 統合版の MobEquipment と同じ（スクリプトの playerHotbarSelectedSlotChange も）
+            s.select_hand(slot as u8, shared);
             super::input::release(&mut jp.inp, s, shared);
-            s.events.push(Event::Equipment);
         }
     } else if is!("SERVERBOUND_PLAYER_ACTION") {
         let a = r.varint()?;

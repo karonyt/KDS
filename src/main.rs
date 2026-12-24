@@ -650,9 +650,22 @@ fn main() -> std::io::Result<()> {
                 s.save_data(&shared);
             }
             karo_server::game::session::player_io::wait();
-            // 落ちている途中のブロック（砂など）を着地の場所へ置いてから保存する
-            karo_server::game::mobs::falling::settle_all(&mut ents.mobs, &shared);
+            // 落ちている途中のブロック（砂など）を最後まで落として、置いてから（置けない所ではアイテムにして）保存する
+            loop {
+                let more = karo_server::game::mobs::falling::finish_step(&mut ents.mobs, &shared);
+                if !ents.mobs.falling_landed.is_empty() {
+                    for (d, t) in tickers.iter_mut().enumerate().filter(|(d, _)| karo_server::game::dim::slot_used(*d)) {
+                        let _dim = karo_server::game::dim::enter(karo_server::game::dim::of_slot(d));
+                        t.settle(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng);
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
             karo_server::game::blocks::flush_all(&shared);
+            // ピストンが壊した物は、下の save_all より前に落とす（ブロックと同じ保存に入れる）
+            karo_server::game::redstone::drop_broken(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng);
             // 動いている途中のピストンを先に終わらせる（その分の変化も、残りの変化として書く）
             karo_server::game::redstone::flush_all(&shared);
             for (d, t) in tickers.iter_mut().enumerate().filter(|(d, _)| karo_server::game::dim::slot_used(*d)) {
@@ -718,7 +731,7 @@ fn main() -> std::io::Result<()> {
                 }
                 net.flush();
                 eprintln!("karo-server: 画面を閉じて知らせるまで {:?}", t.elapsed());
-                detach_and_exec(&mut net, &mut sessions, &shared, &mut ents, &mut tickers, &handoff_ents);
+                detach_and_exec(&mut net, &mut sessions, &shared, &mut ents, &mut tickers, &handoff_ents, &mut outbox, &mut rng);
             }
         }
         let now = Instant::now();
@@ -1639,7 +1652,7 @@ fn answer_closed(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, shared:
 }
 
 /// 本体を入れ替える: 引き継ぎを入口に預け、クライアントからほかの人と物を消し、全部保存して、新しい本体へ exec する。
-fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, shared: &Arc<Shared>, ents: &mut karo_server::game::entities::Entities, tickers: &mut [karo_server::game::ticking::Ticker], handoff_ents: &std::path::Path) {
+fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, shared: &Arc<Shared>, ents: &mut karo_server::game::entities::Entities, tickers: &mut [karo_server::game::ticking::Ticker], handoff_ents: &std::path::Path, outbox: &mut karo_server::game::players::Outbox, rng: &mut karo_server::game::items::Rng) {
     let t = Instant::now();
     eprintln!("karo-server: 入れ替えを始める（{} 人）", sessions.len());
     let ids = ents.all_ids();
@@ -1703,6 +1716,8 @@ fn detach_and_exec(net: &mut Net, sessions: &mut HashMap<ConnId, Session>, share
     // 書いていなかったので、入れ替えのたびに読み込み中のチャンクのモブ・絵画が消えていた（12/7 実機）
     // 動いている途中のピストンを先に終わらせる（その分の変化も、残りの変化として書く）
     karo_server::game::redstone::flush_all(shared);
+    // ピストンが壊した物は、下の save_all より前に落とす（ブロックと同じ保存に入れる）
+    karo_server::game::redstone::drop_broken(sessions, shared, outbox, ents, rng);
     for (d, t) in tickers.iter_mut().enumerate().filter(|(d, _)| karo_server::game::dim::slot_used(*d)) {
         let _dim = karo_server::game::dim::enter(karo_server::game::dim::of_slot(d));
         karo_server::game::ticking::flush_all(t, shared);
