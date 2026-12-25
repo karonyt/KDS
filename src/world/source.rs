@@ -1215,6 +1215,7 @@ impl KwfWorld {
         if old != rid {
             note_recent(inner, self.dim, p, old, rid);
             if super::border::is_border(blocks, old) || super::border::is_border(blocks, rid) {
+                super::border::seen(); // 起動後に初めて置いた時も、モブがすぐ見るように
                 self.border.drop_chunk((self.dim, pos.x, pos.z));
             }
         }

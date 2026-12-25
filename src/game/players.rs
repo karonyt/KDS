@@ -947,11 +947,16 @@ pub fn process(
                         }
                     }
                 }
-                Event::Broadcast(p) => {
+                ev @ (Event::Broadcast(_) | Event::BroadcastOthers(_)) => {
+                    let (p, others) = match ev {
+                        Event::Broadcast(p) => (p, false),
+                        Event::BroadcastOthers(p) => (p, true),
+                        _ => continue,
+                    };
                     // 場所のあるもの（音など）はそのチャンクを持っている人だけへ（chunk_of。12/21）
                     let at = chunk_of(&p);
                     for (&other, o) in sessions.iter() {
-                        if o.state == State::InGame && o.dim == me.dim && at.is_none_or(|(x, z)| o.wants_chunk_in(me.dim, x, z)) {
+                        if !(others && other == id) && o.state == State::InGame && o.dim == me.dim && at.is_none_or(|(x, z)| o.wants_chunk_in(me.dim, x, z)) {
                             out.push(other, &p);
                         }
                     }

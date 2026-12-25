@@ -1756,6 +1756,7 @@ fn glow(c: &mut Ctx, p: [i32; 3]) -> f32 {
 
 /// 行き先の候補。BDS 1.26.70.3 の選び方（12/24 bp/KaroWd1・KaroWd2・KaroStp9: 階段状の床・柱・床下の部屋で、行き先の散らばりを数えた）:
 /// 10 回、横 ±r のマスと高さ y0（床のブロックで −ry〜+ry−1）を選び、その列の、同じ高さの範囲の中で y0 にいちばん近い床（同じ近さなら低い方）。
+/// 床に数えるのは path::stroll の決まりのブロックだけ（ハーフ・階段・ガラスなどは素通し）。
 /// 水の底・マグマの上も選び、着けるかは見ない（着けなければ、近づける所まで歩く）。その中から likes の値打ちがいちばん高い所。
 /// 前は Java の LandRandomPos（固い所なら上へ出す）で、上に屋根のある所では屋根の上ばかり選び、暗い所・明るい所の好みも無かった
 pub(super) fn random_spot(m: &Mob, c: &mut Ctx, r: i32, ry: i32) -> Option<[f32; 3]> {
@@ -1795,7 +1796,7 @@ pub(super) fn random_spot_away(m: &Mob, c: &mut Ctx, r: i32, ry: i32, away: Opti
         }
         let (x, z) = (here[0] + dx, here[2] + dz);
         let found = (0..=hi - lo).find_map(|k| {
-            [y0 - k, y0 + k].into_iter().take(if k == 0 { 1 } else { 2 }).filter(|y| (lo..=hi).contains(y)).find_map(|y| path::with_berry(berry, || path::spot(c.t, c.sh, [x, y, z], tall, lava)).map(|f| (y, f)))
+            [y0 - k, y0 + k].into_iter().take(if k == 0 { 1 } else { 2 }).filter(|y| (lo..=hi).contains(y)).find_map(|y| path::with_berry(berry, || path::stroll(c.t, c.sh, [x, y, z], tall, lava)).map(|f| (y, f)))
         });
         let Some((y, floor)) = found else { continue };
         // 体の真ん中は、このマスの真ん中

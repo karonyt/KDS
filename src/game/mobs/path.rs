@@ -492,8 +492,49 @@ fn ring(wide: i32) -> (i32, i32) {
     if wide > 1 { (-2, wide) } else { (-1, 1) }
 }
 
+/// 歩き回りの行き先の床に数えるブロック。ScriptAPI の Block.isSolid が BDS 1.26.70.3 で真の物（solid_blocks.txt。12/25 bp/KaroTr15 で全種を
+/// 置いて読んだ）と、偽でも床に選ばれた FLOOR（bp/KaroTr23・KaroTr24: 土の道 236 対 256・耕地 93 対 105・ピストン 97 対 89・マングローブの根
+/// 114 対 96。粘着ピストンは測らず、ピストンと同じと見た）。偽の物の残りは全部は測っていない。行動パックのブロックは、丸ごとの箱なら数える（測っていない）
+fn solid(sh: &Shared, h: u32) -> bool {
+    const FLOOR: [&str; 5] = ["grass_path", "farmland", "piston", "sticky_piston", "mangrove_roots"];
+    static T: std::sync::OnceLock<std::collections::HashSet<u32>> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| {
+        let names: std::collections::HashSet<&str> = include_str!("solid_blocks.txt").split_whitespace().collect();
+        let whole = |h: &u32| sh.tables.blocks.get(h).is_some_and(|p| matches!(p.boxes.as_slice(), [b] if b[..3].iter().all(|v| *v <= 0.0) && b[3..].iter().all(|v| *v >= 1.0)));
+        let ok = |n: &str, h: &u32| n.strip_prefix("minecraft:").map_or_else(|| whole(h), |n| names.contains(n) || FLOOR.contains(&n));
+        sh.blocks.states.iter().filter(|b| ok(&b.name, &b.network_hash)).map(|b| b.network_hash).collect()
+    });
+    t.contains(&h)
+}
+
 /// 歩き回りの行き先にしてよい床か（ai::random_spot）。よければ立つ高さ（p の下の面から）。
-/// BDS 1.26.70.3（12/24 bp/KaroWd1・2・KaroStp9）は着けるかを見ずに選ぶ: 水の底・マグマの上・段の上のカーペットも選び、着けなければ近づける所まで歩く
+/// 床は solid のブロックだけ。BDS 1.26.70.3 12/25 bp/KaroTr21・23・24（真っ暗で、下にほかの床の無い箱。床の半分を物・半分を石にして、物の側 対
+/// 石の側）: 石 94 対 113・石の上のカーペット 82 対 92。上付きハーフ 11 対 223・その上のカーペット 10 対 207・下付きハーフ 6 対 246・ガラス 7 対
+/// 217・葉 6 対 204・チェスト 5 対 219・逆さ階段 4 対 222・ホッパー 17 対 98
+/// 床に数えないブロックは素通しで、すぐ下の石の上（ハーフのマス）も選ぶ（bp/KaroTr5）。前は当たりの箱があればどれも床にしていて、
+/// ハーフの足場の上を歩き回り、奥の床へまっすぐ行かなかった（#1560）。着けるかは見ない（12/24 bp/KaroWd1・2・KaroStp9）
+pub fn stroll(t: &mut Terrain, sh: &Shared, p: [i32; 3], tall: i32, lava: bool) -> Option<f32> {
+    with_gait(Gait { fireproof: true, lava, ..Gait::PLAIN }, || {
+        let below = [p[0], p[1] - 1, p[2]];
+        let on_lava = lava && matches!(t.kind(sh, below), Some(Kind::Lava));
+        let (here, under_it) = (t.block(sh, p), t.block(sh, below));
+        if !(on_lava || solid(sh, under_it)) || solid(sh, here) || dangerous(t, sh, p) {
+            return None;
+        }
+        for dy in 1..tall {
+            let q = [p[0], p[1] + dy, p[2]];
+            let h = t.block(sh, q);
+            if solid(sh, h) || !matches!(t.kind(sh, q), Some(Kind::Fire(_))) && dangerous(t, sh, q) {
+                return None;
+            }
+        }
+        // 足のマスに置いた 0.6 までの物は、その上
+        let low = feet(t, sh, p).map_or(0.0, |f| f.0);
+        Some(if low > 0.0 || on_lava { low } else { top(t, sh, below).min(1.0) - 1.0 })
+    })
+}
+
+/// そこに立てる床か（ブリーズの跳ぶ先・歩く先）。よければ立つ高さ（p の下の面から）
 pub fn spot(t: &mut Terrain, sh: &Shared, p: [i32; 3], tall: i32, lava: bool) -> Option<f32> {
     with_gait(Gait { fireproof: true, lava, ..Gait::PLAIN }, || {
         let (low, _) = feet(t, sh, p)?;
@@ -1238,10 +1279,18 @@ mod obstacle_tests {
         let (magma, path, fence, water) = (b(&sh, "magma", &[]), b(&sh, "grass_path", &[]), b(&sh, "oak_fence", &[]), b(&sh, "water", &[]));
         let at = |under: u32, col: &[u32]| {
             let mut t = lane(&sh, stone, under, col);
-            spot(&mut t, &sh, [2, 200, 0], 2, false)
+            stroll(&mut t, &sh, [2, 200, 0], 2, false)
         };
         assert_eq!(at(stone, &[]), Some(0.0));
+        let (slab, carpet, glass, mud) = (b(&sh, "normal_stone_slab", &[("minecraft:vertical_half", V::S("top"))]), b(&sh, "white_carpet", &[]), b(&sh, "glass", &[]), b(&sh, "mud", &[]));
+        assert_eq!(at(stone, &[carpet]), Some(0.0625));
+        assert!(at(mud, &[]).is_some());
         assert_eq!(at(path, &[]), Some(0.9375 - 1.0));
+        for h in [slab, glass] {
+            assert_eq!(at(h, &[]), None);
+            assert_eq!(at(h, &[carpet]), None);
+        }
+        assert_eq!(at(stone, &[slab]), Some(0.0));
         assert_eq!(at(magma, &[]), Some(0.0));
         assert_eq!(at(stone, &[water]), Some(0.0));
         assert_eq!(at(fence, &[]), None);

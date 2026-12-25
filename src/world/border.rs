@@ -26,6 +26,11 @@ pub fn any() -> bool {
     ANY.load(Ordering::Relaxed)
 }
 
+/// ボーダーを置いた・見つけた（any を立てる）
+pub fn seen() {
+    ANY.store(true, Ordering::Relaxed);
+}
+
 /// ボーダーブロックの状態のハッシュ
 fn rids(blocks: &Blocks) -> &'static HashSet<u32> {
     static V: OnceLock<HashSet<u32>> = OnceLock::new();
@@ -56,7 +61,7 @@ pub fn columns(c: &kwf::Chunk, rid_of: &[u32], blocks: &Blocks) -> Option<Cols> 
     }
     let some = out.iter().any(|r| *r != 0);
     if some {
-        ANY.store(true, Ordering::Relaxed);
+        seen();
     }
     some.then_some(out)
 }

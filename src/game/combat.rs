@@ -201,18 +201,23 @@ pub fn attack(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, attacker
         out.broadcast(sessions, &p, None);
     }
     // 棘の鎧: 殴られた人の防具から殴った人へ
-    let (thorns, tname) = if dealt > 0.0 {
+    let ((thorns, spikes), tname) = if dealt > 0.0 {
         let t = sessions.get_mut(&tid).unwrap();
         (survival::thorns(t, shared), t.identity.display_name.clone())
     } else {
-        (0.0, String::new())
+        ((0.0, 0), String::new())
     };
     // 殴った人: 疲れ 0.1・手の道具の耐久（剣 1・ほかの道具 2）
     let hit = if crate::script::events::item_dd_on() { crate::script::events::pdesc(&sessions[&tid]) } else { serde_json::Value::Null };
     let a = sessions.get_mut(&attacker).unwrap();
     if thorns > 0.0 {
         survival::hurt(a, shared, thorns, Source { key: "death.attack.thorns", armour: true, resistance: true, fire: false, attacker: Some(tname) });
+        let at = [a.position[0], a.position[1] - 0.72, a.position[2]];
+        for _ in 0..spikes {
+            out.broadcast(sessions, &survival::thorns_sound(at), None);
+        }
     }
+    let a = sessions.get_mut(&attacker).unwrap();
     if dealt > 0.0 {
         survival::exhaust(a, shared, crate::game::bp::entity::player_vals().ex.attack);
     }

@@ -907,10 +907,18 @@ pub fn enchantments(st: &super::items::Stack) -> Vec<(i32, i32)> {
     super::enchant::list(st)
 }
 
-/// 棘の鎧（5）: 殴られたあとに呼ぶ。防具 1 つにつき 15%×レベルで 1〜4（合わせて 4 まで）を返し、
-/// 当たったら棘の付いた防具の 1 つを 2 傷める（dragonfly の Armour.ThornsDamage）。
-pub fn thorns(s: &mut Session, shared: &Shared) -> f32 {
+/// 棘の鎧が当たった音（当たった防具の数だけ、返された相手の体の真ん中で鳴る。種類も番号も書かない）
+pub fn thorns_sound(at: [f32; 3]) -> Vec<u8> {
+    super::mobs::mob_sound("thorns", at, "")
+}
+
+/// 棘の鎧（5）: 殴られたあとに呼ぶ。返すのは（返す傷, 当たった防具の数）。防具 1 つにつき 15%×レベルで 1〜4。
+/// 2 つ以上当たっても傷は足さない: 本家は 1 つずつ別の傷として返し、無敵の間なのでいちばん大きい分だけ効く
+/// （BDS 1.26.70.3・KaroTot3: 4 点 3 段の 300 回で 0〜4 が 32・22・46・85・115。足す形だと 4 が 6 割になる）。
+/// 当たったら棘の付いた防具の 1 つを 2 傷める（本家は棘の付いた防具ごとに、当たれば 3・外れても 1。合わせるかは未決定）。
+pub fn thorns(s: &mut Session, shared: &Shared) -> (f32, usize) {
     let mut dmg = 0.0f32;
+    let mut hits = 0;
     let mut with: Vec<usize> = vec![];
     for (i, a) in s.inv.armor.iter().enumerate() {
         let Some(a) = a else { continue };
@@ -920,7 +928,8 @@ pub fn thorns(s: &mut Session, shared: &Shared) -> f32 {
         }
         with.push(i);
         if s.body.rng.f32() < lvl as f32 * 0.15 {
-            dmg = (dmg + s.body.rng.range(1, 4) as f32).min(4.0);
+            dmg = dmg.max(s.body.rng.range(1, 4) as f32);
+            hits += 1;
         }
     }
     if dmg > 0.0 && matches!(s.game_mode, 0 | 2) {
@@ -934,7 +943,7 @@ pub fn thorns(s: &mut Session, shared: &Shared) -> f32 {
             }
         }
     }
-    dmg
+    (dmg, hits)
 }
 
 /// 防具の耐久を減らす（dragonfly: max(floor(dmg/4), 1)）。
@@ -1188,6 +1197,13 @@ fn use_totem(s: &mut Session, shared: &Shared, src: &Source) -> bool {
     if !off && !main {
         return false;
     }
+    // 演出（65）と音（1052・目の高さ）は、手の中のトーテムを消すより先に本人へ送る。本家も 65 → 1052 → 手の中 → 傷（2）の順
+    // （BDS 1.26.70.3・KaroTot1）。前は音が無く、先に手の中が空になっていた（#1643）
+    let show = [crate::proto::packets::actor_event(s.runtime_id, 65, 0), crate::proto::packets::level_event(1052, s.position, 0)];
+    for p in show {
+        s.queue(p.clone());
+        s.events.push(Event::BroadcastOthers(p));
+    }
     if off {
         s.inv.offhand[0] = None;
     } else {
@@ -1207,8 +1223,6 @@ fn use_totem(s: &mut Session, shared: &Shared, src: &Source) -> bool {
     s.add_effect(effects::REGENERATION, 1, 900, true);
     s.add_effect(effects::ABSORPTION, 1, 100, true);
     s.add_effect(effects::FIRE_RESISTANCE, 0, 800, true);
-    // 65 = トーテムを使った（全員に見せる）
-    s.events.push(Event::Broadcast(crate::proto::packets::actor_event(s.runtime_id, 65, 0)));
     true
 }
 

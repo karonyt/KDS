@@ -106,6 +106,8 @@ pub enum Event {
     Respawned,
     /// 入っている全員へ送る
     Broadcast(Vec<u8>),
+    /// 本人のほかへ送る（本人へは先に queue で送った物）
+    BroadcastOthers(Vec<u8>),
     /// ビーコンに払った（位置・主・副の効果。src/game/beacon.rs）
     BeaconPay([i32; 3], i32, i32),
     /// コマンド（ほかの人も触るので、全体の処理で動かす）。送り主は返事の CommandOutput に入れる
@@ -3627,6 +3629,7 @@ impl Event {
             Event::VehicleMove { .. } => "VehicleMove",
             Event::Respawned { .. } => "Respawned",
             Event::Broadcast { .. } => "Broadcast",
+            Event::BroadcastOthers { .. } => "BroadcastOthers",
             Event::BeaconPay { .. } => "BeaconPay",
             Event::Command { .. } => "Command",
             Event::SetTime { .. } => "SetTime",

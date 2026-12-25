@@ -403,6 +403,8 @@ pub struct Mob {
     pub no_drop: bool,
     /// 倒れた体が消える時に出す経験値（on_death が決める）
     pub xp_due: i32,
+    /// 倒れた次の tick に落とす物（on_death がくじを引き、drop_due が出す）
+    pub loot_due: Vec<Stack>,
     /// 頭が水の中（鳴き声の名前を ambient.in.water へ。ambient.rs）
     pub head_wet: bool,
     /// 初めて見せる時に一緒に送る音（分かれたスライムの born。BDS 1.26.66 で見た）
@@ -1552,6 +1554,7 @@ impl Mobs {
             cmd_killed: false,
             no_drop: false,
             xp_due: 0,
+            loot_due: vec![],
             head_wet: false,
             first_sounds: Vec::new(),
         };
@@ -3141,6 +3144,23 @@ fn death_xp(m: &Mob) -> i32 {
     }
 }
 
+/// 倒れたモブの物を足元 at へ出す。横はでたらめに ±0.1・上へ 0.2（落ちている物の位置は箱の真ん中）
+fn spill(ents: &mut Entities, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, at: [f32; 3], st: Stack, rng: &mut Rng) {
+    let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+    ents.spawn_item(shared, sessions, out, st, [at[0], at[1] + crate::game::entities::ITEM_HALF, at[2]], v, 10);
+}
+
+/// 倒れた次の tick: くじで決めた物を出す。所は、最後の一撃で飛ばされて 1 tick 動いた先の足元の 0.05 下（BDS 1.26.70.3 12/25 bp/KaroTr13:
+/// 殴ると横 0.4・上 0.35、飛ばされない倒し方と、飛ばされないゴーレムでは真下 0.05。壁があれば壁で止まる: bp/KaroTr8）
+#[allow(clippy::too_many_arguments)]
+fn drop_due(m: &mut Mob, t: &mut physics::Terrain, buf: &mut Vec<[f32; 6]>, shared: &Shared, ents: &mut Entities, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
+    let (bw, bh) = body_box(m);
+    let to = if m.def().collide { physics::move_box(t, shared, m.pos, bw, bh, m.vel, buf, m.on_ground).pos } else { m.pos };
+    for st in std::mem::take(&mut m.loot_due) {
+        spill(ents, shared, sessions, out, [to[0], to[1] - 0.05, to[2]], st, rng);
+    }
+}
+
 /// 死んだモブの後始末（倒れる・ドロップ・経験値）。
 fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
     // スクリプトの entityDie（src/script/events.rs）
@@ -3231,10 +3251,8 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
     if m.is_baby() && !zbaby {
         // 子供は何も落とさない（ピグリンの子が拾って身に着けた物だけ落とす: BDS 1.26.70.3）
         if d.id == piglin::ID && rules.bool("domobloot") {
-            let c = m.center();
             for st in gear::picked_drops(m) {
-                let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
-                ents.spawn_item(shared, sessions, out, st, c, v, 10);
+                spill(ents, shared, sessions, out, m.pos, st, rng);
             }
         }
         return;
@@ -3251,12 +3269,19 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
         if let Some(i) = head_of(&d.id).filter(|_| m.head_drop).and_then(|n| shared.tables.by_name(n)) {
             drops.push(Stack { id: i.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 });
         }
-        // 手の物・防具（場所ごとの確率・拾った物は必ず。gear.rs）
-        drops.extend(gear::drops(m, by_player.is_some(), by_player.map(|x| x.2).unwrap_or(0), &shared.tables, rng));
-        let c = m.center();
-        for st in drops {
-            let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
-            ents.spawn_item(shared, sessions, out, st, c, v, 10);
+        // 手の物・防具（場所ごとの確率・拾った物は必ず。gear.rs）は、倒れた tick に足元へ。くじの物は次の tick に、飛ばされた先の足元へ
+        // （BDS 1.26.70.3 12/25 bp/KaroTr13: スケルトン・ウィザースケルトン・ブレイズ・牛・ゴーレム・クモを殴る・傷だけ・/kill で倒した。
+        // 前はどれも倒れた tick に体の真ん中へ出していて、0.8〜1.3 高かった）
+        for st in gear::drops(m, by_player.is_some(), by_player.map(|x| x.2).unwrap_or(0), &shared.tables, rng) {
+            spill(ents, shared, sessions, out, m.pos, st, rng);
+        }
+        if m.boss {
+            // 体を別の所（dragon.rs など）が動かすものは、下の drop_due を通らない
+            for st in drops {
+                spill(ents, shared, sessions, out, m.pos, st, rng);
+            }
+        } else {
+            m.loot_due = drops;
         }
     }
     // 経験値も domobloot が切れていれば出ない（BDS 1.26.70.3・12/25 par/bp/KaroMsA: ゾンビ・牛・ブレイズ・ウィッチ・ガーディアン・豚で 0 個）
@@ -4248,6 +4273,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             continue;
         }
         if mob.dead.is_some() {
+            if !mob.loot_due.is_empty() {
+                drop_due(mob, terrain, &mut buf, shared, ents, sessions, out, &mut rng);
+            }
             // behavior.dragondeath のモブは 200 tick かけて上がってから消える（custom_ai/extra2.rs）
             let limit = if mob.bpx.is_some() { custom_ai::death_ticks(mob) } else { 20 };
             if limit > 20 {
@@ -5389,10 +5417,13 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
             }
             // 棘の鎧で殴ったモブへ返す
             if dealt > 0.0 {
-                let th = crate::game::survival::thorns(sessions.get_mut(&target).unwrap(), shared);
+                let (th, spikes) = crate::game::survival::thorns(sessions.get_mut(&target).unwrap(), shared);
                 if th > 0.0 {
                     if let Some(mb) = m.list.get_mut(&mob) {
                         mb.hurt(th, &Hit { player: Some((target, 0)), fire: false, from: None, kb: 0.0, cause: "thorns" }, out);
+                        for _ in 0..spikes {
+                            send_to(out, &mb.viewers, &crate::game::survival::thorns_sound(mb.center()));
+                        }
                     }
                 }
             }

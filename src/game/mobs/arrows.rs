@@ -1217,7 +1217,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                     if a.ex.flame {
                         survival::set_on_fire(s, 100);
                     }
-                    let th = survival::thorns(s, shared);
+                    let (th, spikes) = survival::thorns(s, shared);
                     let spos = s.position;
                     let l = (a.vel[0] * a.vel[0] + a.vel[2] * a.vel[2]).sqrt().max(1e-3);
                     // BDS 1.26.66: 矢・トライデントで飛ぶのは 0.4/0.4（殴るのと同じ）。衝撃（punch）があると、もう 1 回 横 0.2 + 0.64×段・上 0.4 を送る
@@ -1236,11 +1236,18 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                                 let name = sessions.get(&id).map(|x| x.identity.display_name.clone());
                                 if let Some(o) = sessions.get_mut(&sh) {
                                     survival::hurt(o, shared, th, survival::Source { key: "death.attack.thorns", armour: true, resistance: true, fire: false, attacker: name });
+                                    let at = [o.position[0], o.position[1] - 0.72, o.position[2]];
+                                    for _ in 0..spikes {
+                                        out.broadcast(sessions, &survival::thorns_sound(at), None);
+                                    }
                                 }
                             }
                             None => {
                                 if let Some(mb) = list.get_mut(&a.owner) {
                                     mb.hurt(th, &Hit { player: Some((id, 0)), fire: false, from: None, kb: 0.0, cause: "thorns" }, out);
+                                    for _ in 0..spikes {
+                                        send_to(out, &mb.viewers, &survival::thorns_sound(mb.center()));
+                                    }
                                 }
                             }
                         }

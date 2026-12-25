@@ -473,7 +473,8 @@ fn run(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessions: &
             let kind = horn_kind(uid, screamer(g));
             if let Some(id) = shared.tables.by_name("minecraft:goat_horn").map(|i| i.id) {
                 // ヤギのいるマスの真ん中から、横 ±0.1・上 0.2（BDS の AddItemActor 14 個）
-                let at = pos.map(|v| (v + 0.01).floor() + 0.5);
+                let mut at = pos.map(|v| (v + 0.01).floor() + 0.5);
+                at[1] += 0.125;
                 let v = [rng.f32() * 0.2 - 0.1, 0.2, rng.f32() * 0.2 - 0.1];
                 ents.spawn_item(shared, sessions, out, crate::game::items::Stack { id, meta: kind, count: 1, block_rid: 0, nbt: None, stack_id: 0 }, at, v, 10);
             }
