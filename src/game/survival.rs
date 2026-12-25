@@ -915,33 +915,35 @@ pub fn thorns_sound(at: [f32; 3]) -> Vec<u8> {
 /// 棘の鎧（5）: 殴られたあとに呼ぶ。返すのは（返す傷, 当たった防具の数）。防具 1 つにつき 15%×レベルで 1〜4。
 /// 2 つ以上当たっても傷は足さない: 本家は 1 つずつ別の傷として返し、無敵の間なのでいちばん大きい分だけ効く
 /// （BDS 1.26.70.3・KaroTot3: 4 点 3 段の 300 回で 0〜4 が 32・22・46・85・115。足す形だと 4 が 6 割になる）。
-/// 当たったら棘の付いた防具の 1 つを 2 傷める（本家は棘の付いた防具ごとに、当たれば 3・外れても 1。合わせるかは未決定）。
+/// 棘の付いた防具は、殴られるたびに 1 つずつ、当たれば 3・外れても 1 傷む（ふつうの傷みとは別。BDS 1.26.70.3・KaroTot3:
+/// 4 点 3 段で、当たらなかった防具は合わせて 2、当たった防具は 4。かろん 12/25 に本家へ合わせると決定。前は 1 つだけ 2 傷めた）。
 pub fn thorns(s: &mut Session, shared: &Shared) -> (f32, usize) {
     let mut dmg = 0.0f32;
     let mut hits = 0;
-    let mut with: Vec<usize> = vec![];
-    for (i, a) in s.inv.armor.iter().enumerate() {
-        let Some(a) = a else { continue };
-        let lvl = super::enchant::level(a, 5);
+    let mut worn = false;
+    let wears = matches!(s.game_mode, 0 | 2);
+    for slot in 0..s.inv.armor.len() {
+        let Some(a) = s.inv.armor[slot].clone() else { continue };
+        let lvl = super::enchant::level(&a, 5);
         if lvl <= 0 {
             continue;
         }
-        with.push(i);
-        if s.body.rng.f32() < lvl as f32 * 0.15 {
+        let hit = s.body.rng.f32() < lvl as f32 * 0.15;
+        if hit {
             dmg = dmg.max(s.body.rng.range(1, 4) as f32);
             hits += 1;
         }
-    }
-    if dmg > 0.0 && matches!(s.game_mode, 0 | 2) {
-        let slot = with[s.body.rng.below(with.len() as i32) as usize];
-        if let Some(a) = s.inv.armor[slot].clone() {
-            let dur = shared.tables.info(a.id).map(|i| i.durability).unwrap_or(-1);
-            if dur > 0 {
-                s.inv.set(super::inventory::Inv::Armor, slot, damage_worn(a, 2, dur));
-                let p = super::inventory::inventory_content(super::inventory::window::ARMOUR, &s.inv.armor, &shared.tables);
-                s.queue(p);
-            }
+        let dur = shared.tables.info(a.id).map(|i| i.durability).unwrap_or(-1);
+        // 耐久力の抽選は 1 点ずつではなく、3 と 1 のそれぞれをまとめて 1 回（KaroTot4: 耐久力 III で 0・1・2・3・4 が 8・33・25・11・24%）
+        let unb = super::enchant::level(&a, 17).max(0) as f32;
+        if wears && dur > 0 && s.body.rng.f32() < 0.6 + 0.4 / (unb + 1.0) {
+            s.inv.set(super::inventory::Inv::Armor, slot, wear_plain(a, if hit { 3 } else { 1 }, dur));
+            worn = true;
         }
+    }
+    if worn {
+        let p = super::inventory::inventory_content(super::inventory::window::ARMOUR, &s.inv.armor, &shared.tables);
+        s.queue(p);
     }
     (dmg, hits)
 }
@@ -982,13 +984,18 @@ fn damage_worn(st: super::items::Stack, n: i32, durability: i32) -> Option<super
     damage_stack_min(st, n, durability, 0.6)
 }
 
-fn damage_stack_min(mut st: super::items::Stack, n: i32, durability: i32, min: f32) -> Option<super::items::Stack> {
+fn damage_stack_min(st: super::items::Stack, n: i32, durability: i32, min: f32) -> Option<super::items::Stack> {
     let unbreaking = enchantments(&st).iter().find(|(id, _)| *id == 17).map(|e| e.1).unwrap_or(0);
     let mut n = n;
     if unbreaking > 0 {
         let mut r = super::items::Rng::new();
         n = (0..n).filter(|_| r.f32() < min + (1.0 - min) / (unbreaking as f32 + 1.0)).count() as i32;
     }
+    wear_plain(st, n, durability)
+}
+
+/// 抽選なしで n 傷める（壊れたら None）
+fn wear_plain(mut st: super::items::Stack, n: i32, durability: i32) -> Option<super::items::Stack> {
     let mut tag = st.nbt.clone().unwrap_or_default();
     let dmg = tag.int("Damage").unwrap_or(0) as i32 + n;
     if dmg >= durability {

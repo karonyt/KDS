@@ -248,6 +248,7 @@ fn step(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashMap<ConnId, 
         (Spell::Line, 20..=35) => place(m, shared, sessions, out, rid, &viewers, dim, at(1.25 * (t - 19) as f32, 0.0), &c),
         (Spell::Vex, 100) => {
             if let Some(def) = tables().by_id.get("minecraft:vex").copied() {
+                let _dim = crate::game::dim::enter(dim);
                 for k in 0..3 {
                     let v = m.spawn(shared, def, at(1.0, turn * k as f32 / 3.0), c.dir.to_degrees() - 90.0, false);
                     // 30〜119 秒たつと、1 秒に 1 ずつ減る（add_damage_timer）

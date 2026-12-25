@@ -341,6 +341,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
         let x = &m.list[&h];
         let Some(hunt) = tab[x.def].1 else { continue };
         let (pos, eye, dim, cur) = (x.pos, x.eye(), x.dim, x.ai.target.and_then(mob_of));
+        let _dim = crate::game::dim::enter(dim);
         let id = x.def().id.as_str();
         // ピグリン: 子は戦わない・ホグリンは狩りの休みでない間だけ（piglin.rs）
         let pig = id == super::piglin::ID;

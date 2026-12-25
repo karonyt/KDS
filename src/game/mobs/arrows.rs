@@ -988,6 +988,16 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
         let mut done = false;
         let mut bounced = false;
         match hit {
+            // シュルカーの弾は防具立てを壊さず、浮遊を付けるだけ（BDS 1.26.70.3 12/26 bp/KaroShk2・#1545: 27 発撃たせて 6 体とも残り、当たった
+            // 物に levitation。前は矢と同じに 1 発で壊れた）
+            Some(Hit2::Mob(r)) if a.ex.fireball == 4 && list.get(&r).is_some_and(|mb| mb.stand.is_some()) => {
+                if let Some(mb) = list.get_mut(&r) {
+                    mb.add_effect(crate::game::effects::LEVITATION, 0, 200, true, out);
+                }
+                send_to(out, &a.viewers, &mob_sound("bullet.hit", stop, "minecraft:shulker_bullet"));
+                gone.push(a.rid);
+                continue;
+            }
             Some(Hit2::Mob(r)) if list.get(&r).is_some_and(|mb| mb.stand.is_some()) => {
                 // 防具立て: 撃った人が殴ったのと同じ（撃った人がいなければすぐ壊れる）。矢は消えて bow.hit の音（BDS）
                 let shooter = a.shooter.map(|(sh, _, _)| sessions.get(&sh).is_some_and(|s| s.game_mode == 1));

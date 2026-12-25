@@ -26,6 +26,8 @@ pub struct Terrain {
     /// 列ごとの「空をさえぎるいちばん上のブロック」の y（日光・空の光）。ときどき消す
     sky: crate::game::redstone::kind::Map<(i32, i32), i32>,
     pub reads: u64,
+    /// どの次元の覚えか（dim::idx。sync が決める）。まだなら今の次元（dim::current）を読む
+    slot: Option<usize>,
     /// ワールドの変化をどこまで見たか（None なら次の sync で全部忘れる）
     seen: Option<u64>,
     buf: Vec<[i32; 3]>,
@@ -53,9 +55,19 @@ impl Terrain {
         self.seen = None;
     }
 
+    /// この覚えの次元のワールド。今の次元（dim::current）で読むと、dim::enter を忘れた所から別の次元の同じ座標のブロックが覚えに入り、変わるまで残る。
+    /// 12/25 #1560: mobfight.rs の相手探しが、ネザーの覚えに地上のブロックを入れていて、スケルトンが壁ごしにゴーレムを狙って撃ち続けた
+    fn world<'a>(&self, sh: &'a Shared) -> Option<&'a crate::world::source::KwfWorld> {
+        match self.slot {
+            Some(i) => sh.worlds.get(i),
+            None => sh.world(),
+        }
+    }
+
     /// 1 tick の始め: 前の tick から変わったブロックだけ忘れる（w はこの覚えの次元のワールド）
     pub fn sync(&mut self, w: Option<&crate::world::source::KwfWorld>) {
         let Some(w) = w else { return };
+        self.slot = Some(crate::game::dim::idx(w.dim));
         // 膨らみすぎたら全部忘れる（遠くへ行ったモブの跡など）
         if self.memo.full() {
             self.clear();
@@ -115,7 +127,7 @@ impl Terrain {
             return h;
         }
         self.reads += 1;
-        let h = match sh.world() {
+        let h = match self.world(sh) {
             Some(w) => w.block_at(p, &sh.blocks, sh.air, sh.fallback_block).unwrap_or(sh.air),
             // 平らな地面（KARO_WORLD なし）
             None => sh.flat.iter().find(|(y, _)| *y == p[1]).map(|x| x.1).unwrap_or(sh.air),
@@ -135,7 +147,7 @@ impl Terrain {
         if let Some(v) = self.fl.get(p) {
             return v;
         }
-        let v = match sh.world().and_then(|w| w.layers_at(p, &sh.blocks, sh.air, sh.fallback_block)) {
+        let v = match self.world(sh).and_then(|w| w.layers_at(p, &sh.blocks, sh.air, sh.fallback_block)) {
             Some(l) => crate::game::fluid_push::merge(sh, l),
             None => h,
         };
@@ -198,7 +210,7 @@ impl Terrain {
             return v != 0;
         }
         let v = sh.blocks.by_hash(h).is_some_and(|b| matches!(b.name.as_str(), "minecraft:kelp" | "minecraft:seagrass"))
-            || sh.world().and_then(|w| w.layers_at(p, &sh.blocks, sh.air, sh.fallback_block)).is_some_and(|(_, l1)| matches!(sh.body.kinds.get(&l1), Some(Kind::Water(_))));
+            || self.world(sh).and_then(|w| w.layers_at(p, &sh.blocks, sh.air, sh.fallback_block)).is_some_and(|(_, l1)| matches!(sh.body.kinds.get(&l1), Some(Kind::Water(_))));
         self.wet.insert(p, v as u32);
         v
     }
@@ -226,7 +238,7 @@ impl Terrain {
             return y;
         }
         let mut top = -65;
-        if let Some(w) = sh.world() {
+        if let Some(w) = self.world(sh) {
             // チャンクの 256 列をまとめて（サブチャンクの palette から。1 列ずつ上から block_at で下りると数百回読むので）
             let air = sh.air;
             // 昆布・海草は表では光を通す（diffuse 0）が、中は水なので水と同じに止める（海面まで伸びた昆布の列で、空が海の底まで抜けていた）
@@ -499,13 +511,17 @@ pub(super) fn clear_line(t: &mut Terrain, sh: &Shared, a: [f32; 3], c: [f32; 3],
 /// BDS 1.26.70.3 12/25（bp/KaroBord1）: ボーダーのブロックが足もと・14 マス上・6 マス下のどこにあっても、ゾンビとクモは柱の向こうの人を
 /// 狙わなかった（無ければ寄ってくる）。minecraft.wiki「Border」: cannot target a player or other mob through them
 pub(super) fn sees(t: &mut Terrain, sh: &Shared, a: [f32; 3], c: [f32; 3]) -> bool {
-    !border_between(sh, a, c) && clear_line(t, sh, a, c, &[])
+    !border_cuts(sh, t.world(sh), a, c) && clear_line(t, sh, a, c, &[])
 }
 
 /// a と c の間にボーダーの柱があるか。柱越しには殴れない（BDS 1.26.70.3 12/25 bp/KaroBordM: 柱に着いて止まった、怒ったゾンビ・オオカミ・
 /// 鉄のゴーレムは、1.3〜1.7 先の人を 1 度も傷つけなかった。柱が無ければ 2〜5 回）
 pub(super) fn border_between(sh: &Shared, a: [f32; 3], c: [f32; 3]) -> bool {
-    border::any() && sh.world().is_some_and(|w| crosses_border([a[0], a[2]], [c[0], c[2]], |cx, cz| w.border_cols(cx, cz, &sh.blocks, sh.fallback_block)))
+    border_cuts(sh, sh.world(), a, c)
+}
+
+fn border_cuts(sh: &Shared, w: Option<&crate::world::source::KwfWorld>, a: [f32; 3], c: [f32; 3]) -> bool {
+    border::any() && w.is_some_and(|w| crosses_border([a[0], a[2]], [c[0], c[2]], |cx, cz| w.border_cols(cx, cz, &sh.blocks, sh.fallback_block)))
 }
 
 /// マス lo〜hi（x, z）に、ボーダーの柱が 1 本でもあるか
@@ -1712,5 +1728,39 @@ mod border_wall_tests {
         assert!(crosses_border([3.5, -3.0], [3.5, 3.0], one));
         assert!(!crosses_border([4.5, -3.0], [4.5, 3.0], one));
         assert!(!crosses_border([2.5, -3.0], [2.9, 3.0], one));
+    }
+}
+
+#[cfg(test)]
+mod own_dim_tests {
+    use super::*;
+
+    /// 覚えは、呼ぶ側の今の次元（dim::current）でなく、自分の次元のブロックを読む（12/25 #1560: 地上のブロックがネザーの覚えに残った）
+    #[test]
+    fn reads_its_own_dimension() {
+        let _ = crate::data::vanilla();
+        let mut sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let root = std::env::temp_dir().join(format!("karo-owndim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("region")).unwrap();
+        std::fs::write(root.join("kwf.json"), r#"{"format":"kwf","version":1,"source":"new"}"#).unwrap();
+        let w = crate::world::source::KwfWorld::open(&root, &sh.blocks).unwrap();
+        sh.worlds = (0..crate::game::dim::SLOTS).map(|s| w.in_dim(crate::game::dim::of_slot(s))).collect();
+        for d in [0, 1] {
+            assert!(sh.worlds[d].install_generated(crate::world::bedrock::ChunkPos { x: 0, z: 0, dim: d as i32 }, vec![(4, vec![sh.air; 4096], None)], vec![0; 512], &sh.blocks, sh.fallback_block));
+        }
+        let stone = crate::game::blocks::state::of(&sh.blocks, "minecraft:stone", &[]).unwrap();
+        assert!(sh.worlds[1].set_block([8, 70, 8], stone, &sh.blocks, sh.air, sh.fallback_block));
+        let (a, c) = ([4.5, 70.5, 8.5], [12.5, 70.5, 8.5]);
+        // 今の次元は地上のまま
+        let mut nether = Terrain::default();
+        nether.sync(sh.worlds.get(1));
+        assert!(!sees(&mut nether, &sh, a, c));
+        assert_eq!(nether.block(&sh, [8, 70, 8]), stone);
+        let mut ground = Terrain::default();
+        ground.sync(sh.worlds.first());
+        let _dim = crate::game::dim::enter(1);
+        assert!(sees(&mut ground, &sh, a, c));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

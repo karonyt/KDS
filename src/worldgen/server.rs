@@ -239,27 +239,12 @@ fn hut_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
 }
 
 /// このチャンクにある、地形生成が作った前哨基地の湧き場所（x, z, 下の y, 上の y。12/20）。
-/// 統合版は前哨基地の部品の箱をチャンクで切った箱ごとに 1 列（移る前の BDS ワールドの tag 0x77 の部品の箱で確かめた形。
-/// 塔の箱を 4 つに切った真ん中が wiki Pillager_Outpost の「8 ブロック東・南・南東の 4 列」と合う）。高さは箱の下から 18 ブロック上まで
+/// 統合版は塔と建物の箱をチャンクで切った箱ごとに 1 列（structure/outpost.rs の spots）。12/25 までは Java の板（feature_plate）の箱からも
+/// 列を出していて、塔でも建物でもない所に湧いていた（#1560）
 fn outpost_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
     let Some(Server::Vanilla { shared, .. }) = get_dim(0) else { return vec![] };
-    let st = &shared.ow.structures;
-    let (bx0, bz0, bx1, bz1) = (cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15);
-    let mut out = vec![];
-    for s in st.starts_in_chunk_of(&shared.ow.dim, cx, cz, &|k| k.ends_with("pillager_outpost")) {
-        for p in &s.pieces {
-            let b = p.core().bb;
-            let (x0, x1, z0, z1) = (b.x0.max(bx0), b.x1.min(bx1), b.z0.max(bz0), b.z1.min(bz1));
-            if x0 > x1 || z0 > z1 {
-                continue;
-            }
-            let spot = [(x0 + x1) / 2, (z0 + z1) / 2, b.y0, b.y1.max(b.y0 + 18)];
-            if !out.contains(&spot) {
-                out.push(spot);
-            }
-        }
-    }
-    out
+    let v = shared.ow.structures.starts_in_chunk_of(&shared.ow.dim, cx, cz, &|k| k.ends_with("pillager_outpost"));
+    v.iter().flat_map(|s| super::structure::outpost::spots(&s.pieces, cx, cz)).collect()
 }
 
 /// 次元ごと（0 地上・1 ネザー・2 エンド）

@@ -1129,7 +1129,35 @@ pub fn generate(jig: &Arc<Jigsaw>, key: &str, seed: i64, cx: i32, cz: i32, dim: 
             pl.children(p, f, d, &mut r);
         }
     }
-    Some(pl.pieces.into_iter().map(|p| Box::new(p) as Box<dyn Piece>).collect())
+    let mut pieces: Vec<Box<dyn Piece>> = vec![];
+    if key == "minecraft:pillager_outpost" {
+        // 塔だけ残し、まわりの建物は統合版の置き方で（outpost.rs）
+        let tower = [pl.pieces[0].core.bb.x0, pl.pieces[0].core.bb.z0];
+        for (i, p) in pl.pieces.into_iter().enumerate() {
+            if i == 0 || p.label().contains("watchtower") {
+                pieces.push(Box::new(p));
+            }
+        }
+        let mut kinds: Vec<(String, Arc<Elem>)> = vec![];
+        for e in jig.pool("minecraft:pillager_outpost/features").map_or(&[][..], |p| &p.list[..]) {
+            if let Elem::Single { tpl, .. } = &**e {
+                if !kinds.iter().any(|k| k.0 == tpl.name) {
+                    kinds.push((tpl.name.clone(), e.clone()));
+                }
+            }
+        }
+        kinds.sort_by(|a, b| a.0.cmp(&b.0));
+        let names: Vec<String> = kinds.iter().map(|k| k.0.clone()).collect();
+        let plank = jig.st.by_key.get("minecraft:dark_oak_planks[]").map_or(0, |&i| jig.st.ids[i as usize][0]);
+        let make = |k: usize, pos: [i32; 3], rot: u8| JPiece { core: Core::new(kinds[k].1.bb(pos, rot), None, 0), elem: kinds[k].1.clone(), pos, rot, ground_delta: 0, junctions: vec![], jig: jig.clone(), waterlog: false };
+        let mut fr = large_feature_rand(seed ^ 0x6f75_7470, cx, cz);
+        for f in super::outpost::features(&mut fr, tower, &names, plank, &make, &|x, z| (dim.base_height(x, z), dim.ocean_floor_height(x, z))) {
+            pieces.push(Box::new(f));
+        }
+        return Some(pieces);
+    }
+    pieces.extend(pl.pieces.into_iter().map(|p| Box::new(p) as Box<dyn Piece>));
+    Some(pieces)
 }
 
 // ---- 置く（SinglePoolElement.place → StructureTemplate.placeInWorld） ----

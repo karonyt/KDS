@@ -14,6 +14,7 @@ pub mod jigsaw;
 pub mod mansion;
 pub mod mineshaft;
 pub mod monument;
+pub mod outpost;
 pub mod scattered;
 pub mod stronghold;
 pub mod portal;

@@ -115,6 +115,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashM
     let t = &shared.tables;
     for rid in pickers {
         let Some(mob) = m.list.get_mut(&rid) else { continue };
+        let _dim = crate::game::dim::enter(mob.dim);
         let d = mob.def();
         let x = d.bpx.as_deref().unwrap();
         let sh = x.shareables.as_ref().unwrap();

@@ -46,6 +46,10 @@ pub struct State {
     pub retry: u64,
     /// 今の開き具合（0〜1）。peek（目当て）へ 1 tick 0.05 ずつ寄る（当たりの箱の大きさ。proj_box）
     pub cur: f32,
+    /// マスを決めたばかりで、付ける面をまだ見ていない（place）
+    pub fresh: bool,
+    /// 決めたときの高さが 0.3〜0.5 の端数だった（古い保存。tick）
+    pub low: bool,
 }
 
 /// 開き具合 → 箱が面の反対側へ伸びる長さ（Java の Shulker.getPhysicalPeek: 0.5 − sin((0.5 + p)π) × 0.5）。
@@ -154,6 +158,15 @@ fn teleport(mb: &mut Mob, t: &mut Terrain, sh: &Shared, taken: &[[i32; 3]], rng:
     false
 }
 
+/// 付くマスを今の位置から決める（面は次の tick で見る）。体の動きの処理より先に呼ぶ: 天井のブロックに体の箱がかかって押し下げられ、
+/// 1 段下のマスに付いてしまう（12/26 bp/KaroRst1: 79 へ tp すると 78 に付き、付く面が無くて別の所へ移った）
+pub fn place(mb: &mut Mob) {
+    let s = &mut mb.ai.x.shk;
+    s.at = Some([mb.pos[0].floor() as i32, mb.pos[1].round() as i32, mb.pos[2].floor() as i32]);
+    s.fresh = true;
+    s.low = (0.3..0.5).contains(&(mb.pos[1] - mb.pos[1].floor()));
+}
+
 fn set_at(mb: &mut Mob, p: [i32; 3], face: u8) {
     mb.ai.x.shk.at = Some(p);
     mb.ai.x.shk.face = face;
@@ -189,6 +202,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
     for rid in rids {
         let Some(mb) = m.list.get_mut(&rid) else { continue };
         let dim = mb.dim;
+        // 高さの範囲（y_in）・複製を出す次元は「今の次元」で決まる。前は切り替えず、版 14 まではブロックも地上の同じ座標を読んでいた（#1545 12/25:
+        // エンドのシュルカーが、付いた面が無くなったと見て、固いブロックの中へ移った）
+        let _dim = crate::game::dim::enter(dim);
         let t = if dim == 0 { &mut m.terrain } else { &mut m.terrain_x[crate::game::dim::idx(dim).max(1) - 1] };
         let age = mb.age;
         let tk: Vec<[i32; 3]> = taken.iter().filter(|(d, a)| *d == dim && Some(*a) != mb.ai.x.shk.at).map(|x| x.1).collect();
@@ -196,12 +212,24 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
         let at = match mb.ai.x.shk.at {
             Some(a) => a,
             None => {
-                let p = [mb.pos[0].floor() as i32, mb.pos[1].round() as i32, mb.pos[2].floor() as i32];
-                let face = find_face(t, shared, p).unwrap_or(0);
-                set_at(mb, p, face);
-                p
+                place(mb);
+                mb.ai.x.shk.at.unwrap_or_default()
             }
         };
+        // 12/14 ごろの保存には、天井に付いたシュルカーの高さが 0.6 低い物がある（79 が 78.39〜78.40。#1545）。1 段下に付く面が
+        // 無く、上のマスにあるなら、上のマスに付いていた物とみなす（前は付く面が無いと見て、読み込んだとたんに移った）
+        let mut at = at;
+        if std::mem::take(&mut mb.ai.x.shk.fresh) {
+            let up = [at[0], at[1] + 1, at[2]];
+            let mut face = find_face(t, shared, at);
+            if face.is_none() && std::mem::take(&mut mb.ai.x.shk.low) {
+                face = find_face(t, shared, up);
+                if face.is_some() {
+                    at = up;
+                }
+            }
+            set_at(mb, at, face.unwrap_or(0));
+        }
         let want = [at[0] as f32 + 0.5, at[1] as f32, at[2] as f32 + 0.5];
         if mb.pos != want {
             mb.pos = want;
@@ -268,6 +296,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
         }
         let Some(def) = tables().find(ID) else { continue };
         let _ = from;
+        let _dim = crate::game::dim::enter(dim);
         let r = m.spawn(shared, def, c, 0.0, true);
         if let Some(nb) = m.list.get_mut(&r) {
             nb.dim = dim;

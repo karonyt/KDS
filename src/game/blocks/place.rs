@@ -591,6 +591,11 @@ pub fn plan(c: &Ctx, u: &UseOn, block: u32, item_meta: u32, item_nbt: Option<&Co
             let o = (orientation(u.yaw) + 8) % 16;
             rid = c.set(rid, &[("ground_sign_direction", V::I(o))]);
         } else {
+            // 横も上と同じ物にだけ付く（置いてある物は、支えが空気になるまで残す = can_stay）
+            let to = side(pos, opposite_face(face));
+            if !c.name(c.get(to)).contains(':') && !holds_sign(c, to) {
+                return None;
+            }
             let wall = if n == "standing_banner" { "wall_banner".to_string() } else { n.replace("standing_sign", "wall_sign") };
             rid = c.of(&wall, &[("facing_direction", V::I(face as i32))])?;
         }
@@ -1289,6 +1294,19 @@ pub(super) fn is_crop(n: &str) -> bool {
     matches!(n, "wheat" | "carrots" | "potatoes" | "beetroot" | "melon_stem" | "pumpkin_stem" | "torchflower_crop" | "pitcher_crop")
 }
 
+/// 看板・旗をその場所のブロックが支えるか。面の固さは見ず、柔らかい物の表（data/vanilla/1.26.66/sign_soft.txt。BDS 1.26.70.3 で全ブロックを測った）に
+/// 無ければ支える（#1560: 上面の固さで見ていて、焚き火・チェスト・柵などの上に立て看板を置けなかった）。
+/// アドオンのブロックは測っていないので、前と同じに上面の固さで見る
+fn holds_sign(c: &Ctx, q: [i32; 3]) -> bool {
+    static SOFT: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+    let n = c.name(c.get(q));
+    if n.contains(':') {
+        return c.solid(q, 1);
+    }
+    let soft = SOFT.get_or_init(|| include_str!("../../../data/vanilla/1.26.66/sign_soft.txt").lines().filter(|l| !l.starts_with('#')).collect());
+    held(c, q) && n != "bubble_column" && !soft.contains(n)
+}
+
 /// 下の上面が固くなければならないもの
 fn needs_floor(n: &str) -> bool {
     n.ends_with("_carpet")
@@ -1296,8 +1314,6 @@ fn needs_floor(n: &str) -> bool {
         || n.ends_with("pressure_plate")
         || n.ends_with("rail")
         || n == "leaf_litter"
-        || n.ends_with("standing_sign")
-        || n == "standing_banner"
         || matches!(n, "redstone_wire" | "unpowered_repeater" | "powered_repeater" | "unpowered_comparator" | "powered_comparator" | "cake" | "flower_pot")
 }
 
@@ -1613,6 +1629,9 @@ pub fn can_stay(c: &Ctx, p: [i32; 3], rid: u32) -> bool {
     }
     if n == "snow_layer" {
         return snow_floor(c, below);
+    }
+    if n.ends_with("standing_sign") || n == "standing_banner" {
+        return holds_sign(c, below);
     }
     if needs_floor(n) {
         return if n.ends_with("carpet") { !c.is_air(c.get(below)) } else { c.solid(below, 1) };

@@ -3891,6 +3891,9 @@ pub fn teleport(ents: &mut Entities, rid: u64, pos: [f32; 3], rot: Option<[f32; 
         }
         m.ai.path.clear();
         fly::moved(m);
+        // シュルカーは動かした先のマスに付き直す（BDS 1.26.70.3 12/26 bp/KaroShk2: teleport・tryTeleport・/tp のどれもその場に残る。
+        // 前は覚えているマスへ次の tick に引き戻していた。#1545）
+        m.ai.x.shk.at = None;
         // 別の次元へ（execute in ... tp）: 見ている人から消し、次の見える範囲の処理で出し直す
         let d = crate::game::dim::current();
         // dimension_bound: 次元を移らない（KDS のモブはゲートを通らないので、別の次元への /tp だけを止める＝その次元のまま同じ座標へ。推測）
@@ -3912,6 +3915,32 @@ pub fn teleport(ents: &mut Entities, rid: u64, pos: [f32; 3], rot: Option<[f32; 
 }
 
 // ---- 1 tick ----
+
+/// 浮遊の 1 tick 後の上への速さ（level = 1 から。Java の LivingEntity.travel と同じ式。BDS 1.26.70.3 12/26 bp/KaroLev1）
+fn levitate(v: f32, level: i32) -> f32 {
+    (v + (0.05 * level as f32 - v) * 0.2) * 0.98
+}
+
+#[cfg(test)]
+mod levitate_tests {
+    /// 動いた高さ（BDS 1.26.70.3: 付けて 2・3・4・5・10・20・40・80 tick 目。段 1 と 3）
+    #[test]
+    fn heights_match_bds() {
+        for (level, want) in [(1, [0.01, 0.027, 0.051, 0.079, 0.262, 0.699, 1.605, 3.42]), (3, [0.029, 0.082, 0.152, 0.237, 0.786, 2.097, 4.814, 10.259])] {
+            let (mut v, mut y, mut got) = (0.0f32, 0.0f32, vec![]);
+            for t in 1..=80 {
+                y += v;
+                v = super::levitate(v, level);
+                if [2, 3, 4, 5, 10, 20, 40, 80].contains(&t) {
+                    got.push(y);
+                }
+            }
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 0.003, "{level}: {got:?}");
+            }
+        }
+    }
+}
 
 fn difficulty_scale(dmg: f32, difficulty: i32) -> f32 {
     match difficulty {
@@ -4266,6 +4295,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         let mob = list.get_mut(&rid).unwrap();
         // モブの次元で動かす（ワールド・配る先。src/game/dim.rs）
         let _dim = crate::game::dim::enter(mob.dim);
+        // シュルカーは体が動く前に付くマスを決める（出た・読んだ・動かした直後だけ。shulker.rs の place）
+        if mob.ai.x.shk.at.is_none() && mob.def().id == shulker::ID {
+            shulker::place(mob);
+        }
         let terrain = if mob.dim == 0 { terrain } else { &mut terrain_x[crate::game::dim::idx(mob.dim).max(1) - 1] };
         let players = &by_dim[crate::game::dim::idx(mob.dim)];
         // ドラゴン戦のドラゴン・水晶は dragon.rs、ほかのエンドクリスタルは crystal.rs が動かす
@@ -4449,7 +4482,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         } else {
             None
         };
-        let idle = driven || mob.rail || vlife::is_sleeping(mob) || (!mob.nudged && !stirred && lava_flow.is_none() && (mob.on_ground || !d.gravity) && mob.ai.goal.is_none() && mob.vel.iter().all(|v| v.abs() < 1e-3) && !water && !fly::busy(mob) && mob.age % 20 != 0);
+        let idle = driven || mob.rail || vlife::is_sleeping(mob) || (!mob.nudged && !stirred && lava_flow.is_none() && !mob.effects.has(crate::game::effects::LEVITATION) && (mob.on_ground || !d.gravity) && mob.ai.goal.is_none() && mob.vel.iter().all(|v| v.abs() < 1e-3) && !water && !fly::busy(mob) && mob.age % 20 != 0);
         if !idle {
             let yaw0 = mob.yaw;
             ai::steer(mob, &mut ai::Ctx { sh: shared, t: terrain, players: foe.as_ref().map_or(&players[..], |f| &f[..]), tick: now, rng: &mut rng, sky, difficulty, path_budget: &mut path_budget, actions: &mut actions }, water);
@@ -4769,7 +4802,16 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 }
             } else {
                 let last = mob.vel[1];
+                // 浮遊・低速落下（BDS 1.26.70.3 12/26 bp/KaroLev1: 防具立て・牛・ゾンビ・馬など 20 種が同じ動き。前はモブに何も起きなかった。#1545）
+                let level = mob.effects.level(crate::game::effects::LEVITATION);
+                let slow = last <= 0.0 && mob.effects.has(crate::game::effects::SLOW_FALLING);
+                let floaty = d.vehicle.is_none() && d.id != "minecraft:xp_orb";
+                if floaty && (level > 0 || slow) {
+                    mob.fall = 0.0;
+                }
                 mob.vel[1] = match d.vehicle {
+                    None if floaty && level > 0 => levitate(last, level),
+                    None if floaty && slow && d.signs.flop.is_none() => (last - 0.01) * 0.98,
                     // ボート・トロッコは重力が半分（BDS 1.26.70.3 で毎 tick の位置を測った 12/22・12/24 bp/KaroSt1: ボートは重力 0.04 のあと抵抗 0.98）。
                     // トロッコの重力は動く前に足した
                     Some(defs::VehicleKind::Boat) => (last - 0.04) * 0.98,

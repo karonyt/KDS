@@ -15,7 +15,7 @@
 //! チャンクで切った箱ごとに、真ん中の 1 列（tools/fortress-spots/aabb.py と同じ作り。要塞と同じく <ワールド>/outpost-spots.txt）。
 //! 資源5 の記録で、塔の箱（例 x529〜544・z2673〜2688・y184〜205）をチャンクで切った 4 つの真ん中が (536,2680)・(544,2680)・
 //! (536,2688)・(544,2688) で、wiki の「8 ブロック東・南・南東の 4 列」と合う。
-//! KDS が作った前哨基地は、地形生成の前哨基地の部品から同じ形で列を出す（worldgen::server::OUTPOST_SPOTS）:
+//! KDS が作った前哨基地は、地形生成の前哨基地の塔と建物の箱から同じ形で列を出す（worldgen::server::OUTPOST_SPOTS・structure/outpost.rs）:
 //! - 表が無く、KDS が新しく作ったワールド（kwf.json の source "new"。資源4 は 12/15 に作り直し）は、どのチャンクも。
 //! - 表のある鯖（BDS から移ったワールド）は、表に無いチャンクのうち KDS が作った物だけ（移る前の BDS のチャンクは、チャンクの記録の種類で
 //!   見分けられる。source.rs made_by_kds）。12/24 まではここで湧かせておらず、移ったあとにできた前哨基地は略奪者が 0 だった（#1560）。
@@ -48,12 +48,34 @@ pub(super) fn parse(text: &str) -> Spots {
     o
 }
 
+/// 表（outpost-spots.py）の列を、本家で湧いた所に合わせる（BDS 1.26.70.3 12/25 bp/KaroOp3・KaroOp4）:
+/// - 高さは箱のいちばん上のマスを除く。表の上の y は塔が下 +21・建物は下 +18 と書いてあり、そのままだと塔やテントの屋根の上に湧いた（#1560）。
+///   建物の箱は高さ 3〜5 なので下 +4 まで。置かれなかった建物（63〜319）はそのまま
+/// - 塔がチャンクの幅いっぱいの時の真ん中は 8。表は正の座標で 7 になっている（端の合計が奇数の時の切り捨て）
+fn like_bds(mut o: Spots) -> Spots {
+    for v in o.by_chunk.values_mut() {
+        for s in v.iter_mut() {
+            match s[3] - s[2] {
+                21 => {
+                    s[3] -= 1;
+                    for c in &mut s[..2] {
+                        *c += (*c > 0 && *c & 15 == 7) as i32;
+                    }
+                }
+                18 => s[3] = s[2] + 4,
+                _ => {}
+            }
+        }
+    }
+    o
+}
+
 fn spots(shared: &Shared) -> Option<&'static Spots> {
     SPOTS
         .get_or_init(|| {
             let path = shared.players_dir.parent()?.join("outpost-spots.txt");
             let text = std::fs::read_to_string(&path).ok()?;
-            let o = parse(&text);
+            let o = like_bds(parse(&text));
             crate::console::log(crate::console::Level::Info, &format!("[karo] 前哨基地: 湧き場所 {} 列・{} チャンク（{}）", o.by_chunk.values().map(Vec::len).sum::<usize>(), o.by_chunk.len(), path.display()));
             Some(o)
         })
@@ -175,6 +197,15 @@ mod tests {
         assert_eq!(o.by_chunk.get(&(34, 167)), Some(&vec![[544, 2680, 184, 205]]));
         assert_eq!(o.by_chunk.get(&(-129, 91)), Some(&vec![[-2057, 1463, 128, 149]]));
         assert_eq!(o.by_chunk.len(), 3);
+    }
+
+    #[test]
+    fn spots_like_bds() {
+        let o = like_bds(parse("S 551 -2664 184 205\nS -553 7 184 205\nS 567 100 70 88\nS -166948 -226019 63 319\n"));
+        assert_eq!(o.by_chunk[&(34, -167)], vec![[552, -2664, 184, 204]]);
+        assert_eq!(o.by_chunk[&(-35, 0)], vec![[-553, 8, 184, 204]]);
+        assert_eq!(o.by_chunk[&(35, 6)], vec![[567, 100, 70, 74]]);
+        assert_eq!(o.by_chunk[&(-10435, -14127)], vec![[-166948, -226019, 63, 319]]);
     }
 
     /// 本物の表（バニラ）の上で: 床（石）の上の 2×2×2 が空いていればいちばん高い所・足場の上でも湧く・ふさがっていれば湧かない
