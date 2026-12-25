@@ -331,6 +331,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         // 傷つけた人が、傷つけられた者の追う距離の中か（外なら、仲間は怒るだけ）
         let sight = super::ai::zombie_sight(f).unwrap_or(16.0);
         let heard = sessions.get(&p).is_some_and(|s| ai::dist2(fp, [s.position[0], s.position[1] - 1.62, s.position[2]]) <= sight * sight);
+        let by_at = sessions.get(&p).map(|s| [s.position[0], s.position[1] - 1.62, s.position[2]]);
         // 殴られた者も、知らせた順に狙い直す（BDS 1.26.70.3 12/23: 別々の人に殴られた 2 体は、どちらも最後に殴った人へ向かう。前は互いの相手が
         // 入れ替わり、目の前の人を 1 回殴っただけでやめた）
         if same_id {
@@ -351,7 +352,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
                     && (t.pos[2] - fp[2]).abs() <= hw + thw
                     && t.pos[1] <= fp[1] + fdef.height + r
                     && t.pos[1] + td.height >= fp[1] - r;
-                if td.id != fdef.id || !reach || (td.id == super::piglin::ID && t.is_baby()) {
+                if td.id != fdef.id || !reach || (matches!(td.id.as_str(), super::piglin::ID | "minecraft:hoglin") && t.is_baby()) {
                     continue;
                 }
             } else if ai::dist2(t.pos, fp) > r * r {
@@ -359,17 +360,30 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             } else if t.def().special != fsp || t.is_baby() {
                 continue;
             }
+            // 刺したあとのハチは、もう怒らない
+            if fsp == Special::Bee && t.ai.x.st == 9 {
+                continue;
+            }
+            // ハチが来るのは、傷つけた人から 16 の中の者（12/25 bp/KaroSho2: 人から 16.0 は来て 17.8 は来ない）か、怒った仲間のすぐそばの者
+            // （12/24 bp/KaroRg4: 2 マスおきに詰めた 12 匹は 37 先まで来た。6 マスおきでは続かない。5 は推測）
+            if fsp == Special::Bee && by_at.is_some_and(|q| ai::dist2(t.pos, q) > 16.5 * 16.5) && ai::dist2(t.pos, fp) > 25.0 {
+                continue;
+            }
             if fsp == Special::Panda && t.variant != 6 {
                 continue; // broadcast_filters: panda_aggressive
             }
             // 知らされて狙い始めたゾンビピグリンは mob.warning（BDS 1.26.70.3: 殴られた 1 体のまわりの全員が鳴らす）
             let pig = same_id && t.def().id == super::piglin::ID;
+            let bee = fsp == Special::Bee;
             if same_id && !pig && t.ai.target != Some(p) {
                 send_to(out, &t.viewers, &voice(t, if t.is_baby() { "mob.warning.baby" } else { "mob.warning" }));
             }
             // 知らされて怒ったピグリンは、また仲間へ知らせる（BDS 1.26.70.3 12/24 bp/KaroPg4: 1 体を殴ると、列に並べた 28 先まで同じ tick に向いた。
             // 前は殴られた者の 16 以内だけ。ゾンビピグリンは 12/23 の測りで広がらない）
-            if pig && (t.ai.target != Some(p) || t.ai.angry_until <= t.age) && heard_by.insert((t.rid, p)) {
+            // ハチも同じ（12/24 bp/KaroRg4: 2 マスおきの 12 匹が 24 先まで全部来た。12/25 bp/KaroSho1: 18 先に 1 匹だけなら来ない）
+            // イルカも同じ（12/25 bp/KaroSea1: 殴られた 1 頭から 6 ずつ並べた 4 頭が、18 先まで全員来た）
+            let spreads = pig || bee || t.def().id == super::dolphin::ID;
+            if spreads && (t.ai.target != Some(p) || t.ai.angry_until <= t.age) && heard_by.insert((t.rid, p)) {
                 told.push((t.rid, p, r));
             }
             if same_id && t.ai.target.is_none() {
@@ -1384,6 +1398,34 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// ハチ（20 以内。知らされたハチも、また知らせる）とホグリン（16 以内）は、殴られると仲間も怒る。遠い仲間・子・刺したあとのハチは怒らない（BDS 1.26.70.3 12/24 bp/KaroRg4）
+    #[test]
+    fn hurt_bees_and_hoglins_call_their_kind() {
+        const WHO: ConnId = 9_001_227;
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        for id in ["minecraft:bee", "minecraft:hoglin"] {
+            let (mut ms, mut sessions, mut out, mut rng) = (Mobs::default(), HashMap::new(), Outbox::new(), Rng::seeded(7));
+            let def = tables().find(id).unwrap();
+            let [hit, near, far, calf] = [0.5f32, 15.0, 45.0, 5.0].map(|x| ms.spawn(&sh, def, [x, 200.0, 0.5], 0.0, true));
+            for m in ms.list.values_mut() {
+                m.baby_ticks = 0;
+            }
+            ms.list.get_mut(&calf).unwrap().baby_ticks = 24000;
+            // 知らせの列は全部の試験で 1 つなので、ほかの試験に取られたら、やり直す
+            let ok = (0..50).any(|_| {
+                for m in ms.list.values_mut() {
+                    m.ai.target = None;
+                }
+                ms.list.get_mut(&hit).unwrap().anger(Some(WHO), &mut rng, &mut out);
+                tick(&mut ms, &sh, &mut sessions, &mut out);
+                ms.list[&near].ai.target == Some(WHO)
+            });
+            assert!(ok, "{id}: 仲間が怒らない");
+            assert!([far, calf].iter().all(|r| ms.list[r].ai.target.is_none()), "{id}: 遠い仲間か子が怒った");
+        }
+    }
 
     /// 大人のピグリンのそばで、別々の 2 人が同じ tick に殴っても、知らせ合いが終わって、どちらも最後に殴った人へ向かう
     /// （12/25 の点検: 2 体が互いの相手を 1 人目 → 2 人目 → 1 人目… と書き換え合い、tick が戻らなかった）

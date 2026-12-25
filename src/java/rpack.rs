@@ -281,11 +281,12 @@ pub fn apply_blocks(from_bedrock: &mut std::collections::HashMap<u32, u32>, bloc
     eprintln!("java: リソースパックの独自ブロック {n} 状態を当てた（置き場がほかと重なって当てない {clash}・表に無く石になる {miss}{}）", if eg.is_empty() { String::new() } else { format!(" 例 {}", eg.join(" / ")) });
 }
 
-/// 26.3 の DataComponents の番号（equippable・use_effects・food・consumable）
+/// 26.3 の DataComponents の番号（equippable・use_effects・food・consumable・use_cooldown）
 const EQUIPPABLE: i32 = 32;
 const USE_EFFECTS: i32 = 5;
 const FOOD: i32 = 23;
 const CONSUMABLE: i32 = 24;
+const USE_COOLDOWN: i32 = 26;
 
 /// 押している間ずっと使う独自の物（引いて撃つ弓・構える盾。Earth の物は use_duration 72000 秒）。
 /// 0.1 秒で使い終わるスキルの道具などは違う
@@ -358,6 +359,11 @@ pub fn item(data: &JavaData, t: &crate::game::items::Tables, st: &crate::game::i
         n += 1;
     }
     n += use_parts(&mut w, crate::game::bp::item::get(t.name(st.id)), t.addon_foods.get(&st.id));
+    if let Some((cat, ticks)) = crate::game::bp::item::get(t.name(st.id)).and_then(|x| x.cooldown.as_ref()).filter(|c| c.1 > 0) {
+        // 秒・組。組が無いと、待ちの絵は土台の物（紙など）の名前で探すので出ない
+        w.varint(USE_COOLDOWN).f32(*ticks as f32 / 20.0).bool(true).string(&super::fx::cooldown_group(cat));
+        n += 1;
+    }
     if m.head_model {
         // equippable（32）: 頭・着る音（item.armor.equip_leather 73）・防具の見た目なし（→ クライアントは頭に item model を描く）・
         // 画面の覆いなし・誰でも・発射装置で着る・入れ替えできる・傷む・右クリックで着ない・刈れない・刈る音（item.shears.snip 1447）

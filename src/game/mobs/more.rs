@@ -210,6 +210,9 @@ pub fn zombie_baby_speed(m: &Mob) -> f32 {
 
 /// 出てきたとき
 pub fn init(m: &mut Mob, shared: &Shared, event: Option<&str>, rng: &mut Rng) {
+    if let Some(e) = event {
+        super::raider::on_event(m, e);
+    }
     let ev = event.unwrap_or("").trim_start_matches("minecraft:");
     match m.def().special {
         Special::WanderingTrader => {
@@ -1271,6 +1274,9 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
 /// 出来事（/event entity）。片付けたら true
 pub fn on_event(m: &mut Mob, ev: &str) -> bool {
     let ev = ev.trim_start_matches("minecraft:");
+    if super::raider::on_event(m, ev) {
+        return true;
+    }
     match (m.def().special, ev) {
         (Special::Bogged, "be_sheared") => {
             m.sheared = true;
@@ -1305,6 +1311,11 @@ pub fn on_event(m: &mut Mob, ev: &str) -> bool {
             m.ai.x.prop = 1;
             m.ai.x.crops = 0;
             m.meta_dirty = true;
+            true
+        }
+        (_, "become_pregnant" | "go_lay_egg" | "laid_egg") if m.def().id == super::turtle::ID => super::turtle::event(m, ev),
+        (_, "born_screamer" | "born_default") if m.def().id == super::goat::ID => {
+            super::goat::set_screamer(m, ev == "born_screamer");
             true
         }
         // 子が大人になる（次の tick に life.rs が育てる）

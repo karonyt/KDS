@@ -86,7 +86,7 @@ pub fn attack(f: &Frames, s: &mut Session, eid: i32) -> bool {
 /// INTERACT が額縁なら額縁のブロックへの UseOn（入れる・回す）にして true
 pub fn interact(f: &Frames, s: &mut Session, eid: i32, hand: i32) -> bool {
     let Some((pos, facing)) = hit(f, eid) else { return false };
-    if hand != 0 || s.dead || s.game_mode == 3 {
+    if hand != 0 || s.dead || matches!(s.game_mode, 3 | 6) {
         return true;
     }
     let slot = s.inv.held_slot;

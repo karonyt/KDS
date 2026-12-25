@@ -31,6 +31,93 @@ const MAX_FAILED: u8 = 20;
 const SEARCH_EVERY: u64 = 20;
 const GIVE_UP_AFTER: u64 = 100;
 
+/// 乗り物 v に、id の新しいモブを乗せて出す（addrider）。席とつながりは ride.rs の mob_riders が決める
+pub(super) fn seat_new(m: &mut Mobs, shared: &Shared, v: u64, def: usize, event: &str) -> Option<u64> {
+    let x = m.list.get(&v)?;
+    let (pos, yaw, dim, keep, cave) = (x.pos, x.yaw, x.dim, x.persistent, x.cave);
+    let _dim = crate::game::dim::enter(dim);
+    let r = m.spawn_ex(shared, def, pos, yaw, keep, Some(event));
+    let x = m.list.get_mut(&r)?;
+    x.mount = Some(v);
+    x.cave = cave;
+    Some(r)
+}
+
+/// クモ・洞窟グモに乗って出る者（spider.json・cave_spider.json の entity_spawned: 100 体に 1 体。その 8 割は土地で決まる種類、
+/// 合う土地が無ければスケルトン）。昼の空の下では乗らない（is_daytime・is_underground）
+fn on_spider(ev: &str, day: bool, under: bool, tags: &[String], roll: &mut impl FnMut(i32) -> i32) -> Option<&'static str> {
+    let special = match ev {
+        "entity_spawned" => {
+            if roll(100) != 0 {
+                return None;
+            }
+            roll(100) < 80
+        }
+        "entity_spawned_with_biome_specific_jockey" => true,
+        "entity_spawned_with_default_jockey" => false,
+        _ => return None,
+    };
+    let has = |t: &str| tags.iter().any(|x| x == t);
+    if special {
+        if !day && !under {
+            if has("frozen") {
+                return Some("minecraft:stray");
+            }
+            if has("swamp") || has("mangrove_swamp") {
+                return Some("minecraft:bogged");
+            }
+            if has("desert") {
+                return Some("minecraft:parched");
+            }
+        }
+        if has("nether") {
+            return Some("minecraft:wither_skeleton");
+        }
+    }
+    (!day || under).then_some("minecraft:skeleton")
+}
+
+/// 乗り手を連れて出るモブ（spawn_ex の終わり。バニラだけ。読み込みは呼ばれない）
+pub(super) fn riders(m: &mut Mobs, shared: &Shared, rid: u64, event: &str) {
+    let Some(x) = m.list.get(&rid) else { return };
+    match x.def().id.as_str() {
+        "minecraft:spider" | "minecraft:cave_spider" => {
+            let p = [x.pos[0].floor() as i32, x.pos[1].floor() as i32, x.pos[2].floor() as i32];
+            let dim = x.dim;
+            let ev = event.trim_start_matches("minecraft:");
+            if !ev.starts_with("entity_spawned") {
+                return;
+            }
+            let mut rng = std::mem::replace(&mut m.rng, Rng::new());
+            let top = m.terrain_in(dim).sky_top(shared, p[0], p[2]);
+            let nether = [String::from("nether")];
+            let tags = if dim == 1 { &nether[..] } else { spawn::biome_tags_at(shared, p).unwrap_or(&[]) };
+            let who = on_spider(ev, dim == 0 && super::zhunt::is_day(shared), dim != 0 || p[1] <= top, tags, &mut |n| rng.below(n));
+            m.rng = rng;
+            if let Some(def) = who.and_then(|w| tables().find(w)) {
+                seat_new(m, shared, rid, def, "minecraft:entity_spawned");
+            }
+        }
+        super::strider::ID => super::strider::on_spawn(m, shared, rid, event),
+        super::horse_trap::ID => super::horse_trap::on_spawn(m.list.get_mut(&rid).unwrap(), event),
+        _ => {}
+    }
+}
+
+/// クモに乗る骨の仲間の席（席の高さ − 0.5。スケルトン・ストレイ・ウィザースケルトンはクモで 0.54、ほかは 0.325 で 0.1 後ろ。
+/// BDS 1.26.70.3 12/25 bp/KaroJk1 で測った位置: クモ 0.04、洞窟グモ −0.175・後ろ 0.1）
+pub(super) fn spider_seat(vehicle: &str, rider: &str) -> Option<[f32; 3]> {
+    let r = rider.strip_prefix("minecraft:")?;
+    if !matches!(r, "skeleton" | "stray" | "wither_skeleton" | "bogged" | "parched") {
+        return None;
+    }
+    match vehicle {
+        "minecraft:spider" if !matches!(r, "bogged" | "parched") => Some([0.0, 0.04, 0.0]),
+        "minecraft:spider" | "minecraft:cave_spider" => Some([0.0, -0.175, -0.1]),
+        _ => None,
+    }
+}
+
 /// 湧いた子供をジョッキーにするか（子供に決まったあとで呼ぶ。more.rs の zombie_baby_on_spawn）
 pub fn on_spawn(id: &str, event: &str, rng: &mut Rng) -> bool {
     let ev = event.trim_start_matches("minecraft:");
@@ -211,6 +298,26 @@ mod tests {
         // entity_spawned で子供になったうちの 15%（75 / (425 + 75)）
         let n = (0..20000).filter(|_| on_spawn("minecraft:husk", "minecraft:entity_spawned", &mut rng)).count();
         assert!((2600..3400).contains(&n), "{n}");
+    }
+
+    /// クモの騎手（JSON の割合と、土地・昼・地下の条件）
+    #[test]
+    fn spider_riders() {
+        let t = |s: &str| vec![s.to_string()];
+        let n = &mut |_: i32| 0;
+        let (d, b) = ("entity_spawned_with_default_jockey", "entity_spawned_with_biome_specific_jockey");
+        assert_eq!(on_spider(d, false, false, &t("swamp"), n), Some("minecraft:skeleton"));
+        assert_eq!(on_spider(d, true, false, &[], n), None);
+        assert_eq!(on_spider(d, true, true, &[], n), Some("minecraft:skeleton"));
+        assert_eq!(on_spider(b, false, false, &t("swamp"), n), Some("minecraft:bogged"));
+        assert_eq!(on_spider(b, false, false, &t("frozen"), n), Some("minecraft:stray"));
+        assert_eq!(on_spider(b, false, false, &t("desert"), n), Some("minecraft:parched"));
+        assert_eq!(on_spider(b, false, true, &t("desert"), n), Some("minecraft:skeleton"));
+        assert_eq!(on_spider(b, true, true, &t("nether"), n), Some("minecraft:wither_skeleton"));
+        assert_eq!(on_spider("become_hostile", false, false, &[], n), None);
+        let mut rng = Rng::new();
+        let k = (0..40000).filter(|_| on_spider("entity_spawned", false, false, &[], &mut |n| rng.below(n)).is_some()).count();
+        assert!((280..530).contains(&k), "{k}");
     }
 
     /// バニラの定義: find_mount は 5 種の子供のジョッキーの component group に、rideable の baby_undead は seat_of の相手にある

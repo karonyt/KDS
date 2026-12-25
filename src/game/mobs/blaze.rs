@@ -76,7 +76,7 @@ pub(super) fn calm(m: &mut Mob) {
 
 /// 狙う相手を見つけた時の、撃つまでの tick
 pub(super) fn first() -> u32 {
-    CHARGE
+    CHARGE + ai::FIRST
 }
 
 fn charge(m: &mut Mob, on: bool) {

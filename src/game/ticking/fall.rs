@@ -49,6 +49,48 @@ pub(super) fn full(tk: &Tk) -> bool {
     tk.q.falls.begun >= CAP || tk.ents.mobs.falling.len() >= IN_AIR
 }
 
+/// 変わる前がピストンの途中の物だったか
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Old {
+    Moving,
+    Arm,
+}
+
+impl Old {
+    pub(super) fn of(n: &str) -> Option<Old> {
+        match n {
+            "moving_block" => Some(Old::Moving),
+            "piston_arm_collision" | "sticky_piston_arm_collision" => Some(Old::Arm),
+            _ => None,
+        }
+    }
+}
+
+/// 隣が変わった砂などが落ち始めるまでの tick（BDS 1.26.70.3・12/25 bp/KaroFb1・KaroFb2。0 はその場で）。
+/// - 宙に置かれた物は 1・ピストンで宙へ押し出された物は、着いてから 2
+/// - 下のブロックがピストンで横へ引かれた時は 3。その間に次の床が来れば落ちない。下へ引かれた・下の頭が縮んだ時は 1
+/// - 下が壊れた・消えただけなら、その場で落ちる
+pub(super) fn wait(tk: &mut Tk, q: [i32; 3], changed: [i32; 3], old: Option<Old>) -> u64 {
+    if q == changed {
+        return if old == Some(Old::Moving) { 2 } else { 1 };
+    }
+    let below = add(q, [0, -1, 0]);
+    if changed != below {
+        return 0;
+    }
+    let mut moving = |f: [i32; 3]| {
+        let r = tk.get(add(below, f));
+        r != tk.air() && r != UNLOADED && crate::game::blocks::state::short(&tk.sh.blocks, r) == "moving_block"
+    };
+    if super::HORIZ.iter().any(|f| moving(*f)) {
+        3
+    } else if old == Some(Old::Arm) || moving([0, -1, 0]) {
+        1
+    } else {
+        0
+    }
+}
+
 /// 下が空いていれば落とす。人の近くでないチャンクでは、近くに来るまで待つ（Queue::falls）。落ちる・待つなら true
 pub fn neighbour(tk: &mut Tk, p: [i32; 3], rid: u32) -> bool {
     if !passable(tk, add(p, [0, -1, 0])) {
@@ -56,6 +98,8 @@ pub fn neighbour(tk: &mut Tk, p: [i32; 3], rid: u32) -> bool {
     }
     if !tk.ticks(p) {
         tk.q.fall_later(p, rid);
+    } else if tk.fall_wait > 0 {
+        tk.q.schedule(p, rid, tk.now, tk.fall_wait);
     } else if full(tk) {
         tk.q.fall_next(p, rid);
     } else {

@@ -108,7 +108,7 @@ fn tgt_eye(m: &Mobs, sessions: &HashMap<ConnId, Session>, t: Tgt, dim: i32) -> O
 }
 
 fn prey(x: &Mob) -> bool {
-    x.dead.is_none() && x.def().families.iter().any(|f| f == "squid" || f == "axolotl")
+    x.dead.is_none() && !axolotl::playing(x) && x.def().families.iter().any(|f| f == "squid" || f == "axolotl")
 }
 
 /// 1 体の毎 tick（newmob::mobs_tick から）

@@ -200,6 +200,8 @@ pub struct Tk<'a> {
     pub now: u64,
     /// 動かしているチャンク（人の tick-distance の中と /tickingarea。並べてある）。None なら見分けない（道具・発射装置など）
     pub near: Option<&'a [(i32, i32)]>,
+    /// いま知らせている砂などが落ち始めるまでの tick（0 はその場で。fall.rs の wait）
+    fall_wait: u64,
     /// この tick で読んだブロック（同じ位置を何度も読むので）
     cache: HashMap<[i32; 3], (u32, u32)>,
     /// 送る UpdateBlock（位置, ブロック, レイヤー）
@@ -214,7 +216,7 @@ pub struct Tk<'a> {
 
 impl<'a> Tk<'a> {
     pub fn new(sh: &'a Shared, w: &'a KwfWorld, sessions: &'a mut HashMap<ConnId, Session>, out: &'a mut Outbox, ents: &'a mut Entities, rng: &'a mut Rng, q: &'a mut Queue, now: u64) -> Self {
-        Self { sh, w, k: kind::kinds(sh), sessions, out, ents, rng, q, now, near: None, cache: HashMap::new(), sends: vec![], extra: vec![], n_set: 0, kc: 0, ksrc: serde_json::Value::Null }
+        Self { sh, w, k: kind::kinds(sh), sessions, out, ents, rng, q, now, near: None, fall_wait: 0, cache: HashMap::new(), sends: vec![], extra: vec![], n_set: 0, kc: 0, ksrc: serde_json::Value::Null }
     }
 
     /// p のチャンクを動かしているか
@@ -740,6 +742,7 @@ fn scheduled(tk: &mut Tk, p: [i32; 3], rid: u32) {
         K::Dripleaf => dripleaf::scheduled(tk, p, r),
         K::Eyeblossom => plants::eyeblossom(tk, p, r),
         K::Ghast => plants::ghast_step(tk, p, r),
+        K::Falling | K::Powder(_) | K::Snow => fall::again(tk, p, r),
         _ => {}
     }
 }
@@ -864,6 +867,17 @@ fn neighbour_updates(tk: &mut Tk, batch: &[Change]) {
             (p[0] >> 4, p[2] >> 4, p[1], p == c || !cactus(i))
         });
     }
+    // ピストンに関わる変化（砂の落ち始めに使う）: 着いた所・頭の縮んだ所。同じブロックが続くことが多いので、名前は変わった時だけ引く
+    let mut piston: HashMap<[i32; 3], fall::Old> = HashMap::new();
+    let mut last = (u32::MAX, None);
+    for c in batch.iter().filter(|c| c.layer == 0 && c.old != tk.k.air) {
+        if c.old != last.0 {
+            last = (c.old, fall::Old::of(crate::game::blocks::state::short(&tk.sh.blocks, c.old)));
+        }
+        if let Some(o) = last.1 {
+            piston.insert(c.pos, o);
+        }
+    }
     for i in order {
         let ((q, changed), (a, b)) = (list[i], ls[i]);
         let ia = tk.info(a);
@@ -872,8 +886,15 @@ fn neighbour_updates(tk: &mut Tk, batch: &[Change]) {
             continue;
         }
         tk.cache.entry(q).or_insert((a, b));
+        tk.fall_wait = match ia.k {
+            K::Falling | K::Powder(_) => fall::wait(tk, q, changed, piston.get(&changed).copied()),
+            // 宙に置いた雪の層も 1 tick 後（bp/KaroFb2）
+            K::Snow if q == changed => 1,
+            _ => 0,
+        };
         neighbour(tk, q, changed);
     }
+    tk.fall_wait = 0;
     drop_marks(tk.w.dim, batch.iter().map(|c| c.pos));
 }
 
@@ -1449,6 +1470,57 @@ mod tests {
         t.save(&sh, w);
         let pos = crate::world::bedrock::ChunkPos { x: 9, z: 0, dim: 0 };
         assert!(w.chunk_record(pos, save::TAG_PENDING_TICKS, &sh.blocks, sh.fallback_block).is_none_or(|x| x.is_empty()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 落ち始めるまでの tick（BDS 1.26.70.3・bp/KaroFb1）: 宙に置くと 1 遅れ・ピストンで着くと 2・下をピストンで横へ引かれると 3・下へ引かれると 1・下が消えるとその場
+    #[test]
+    fn sand_waits_like_bds() {
+        let (sh, root) = air_world("wait", &[0]);
+        let w = sh.world().unwrap();
+        let id = |n: &str| sh.blocks.default_of(n).unwrap().network_hash;
+        let (sand, stone, moving) = (id("minecraft:sand"), id("minecraft:stone"), id("minecraft:moving_block"));
+        let set = |p, r| assert!(w.set_block(p, r, &sh.blocks, sh.air, sh.fallback_block));
+        let p = [8, 75, 8];
+        let (below, side, under) = (add(p, [0, -1, 0]), add(p, [1, -1, 0]), add(p, [0, -2, 0]));
+        for (name, wait, refill) in [("消えた", 0, false), ("置いた", 1, false), ("着いた", 2, false), ("引いた", 3, false), ("引いて次が来た", 99, true), ("下へ引いた", 1, false)] {
+            for q in [p, below, side, under] {
+                set(q, sh.air);
+            }
+            let (mut t, mut r) = (Ticker::default(), Run::new(8.5));
+            r.go(&mut t, &sh, 5);
+            match name {
+                "置いた" => set(p, sand),
+                "着いた" => {
+                    set(p, moving);
+                    r.go(&mut t, &sh, 2);
+                    set(p, sand);
+                }
+                _ => {
+                    set(below, stone);
+                    set(p, sand);
+                    r.go(&mut t, &sh, 5);
+                    set(below, sh.air);
+                    if name.starts_with("引") {
+                        set(side, moving);
+                    } else if name.starts_with("下へ") {
+                        set(under, moving);
+                    }
+                }
+            }
+            let mut n = 0;
+            for k in 0..8 {
+                r.go(&mut t, &sh, 1);
+                if refill && k == 1 {
+                    set(below, stone);
+                }
+                if w.block_at(p, &sh.blocks, sh.air, sh.fallback_block) != Some(sand) {
+                    break;
+                }
+                n += 1;
+            }
+            assert_eq!(n, wait.min(8), "{name}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

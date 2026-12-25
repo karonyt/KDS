@@ -15,6 +15,7 @@
 
 pub mod engine;
 pub mod kind;
+mod repeater;
 
 #[cfg(test)]
 mod tests;
@@ -1161,11 +1162,23 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
         if s.state != State::InGame || s.dim != d || s.dead || s.game_mode == 6 || s.body.riding.is_some() {
             continue;
         }
-        let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
-        let b = [f[0] - 0.3, f[1], f[2] - 0.3, f[0] + 0.3, f[1] + 1.8, f[2] + 0.3];
+        use crate::game::anticheat::movement;
+        let body = |p: [f32; 3]| [p[0] - 0.3, p[1] - 1.62, p[2] - 0.3, p[0] + 0.3, p[1] - 1.62 + 1.8, p[2] + 0.3];
         // 人は先のブロックの手前で止まる（BDS 1.26.70.3 12/23・OpEf: 先が石なら 1.7。前は石の中 2.3 へ送っていた）
-        if let Some(dv) = shove_body(b, physics::Shoved::Stop).map(|v| v[ax]).filter(|v| *v != 0.0) {
-            use crate::game::anticheat::movement;
+        let push = |b| shove_body(b, physics::Shoved::Stop).map(|v| v[ax]).filter(|v| *v != 0.0);
+        let mut dv = push(body(s.position));
+        // 遅れの長い人は、直しが届くまで申告の横の位置が床の外に出ている。床に立っているはずの体（線の上）が押されるなら、その人も一緒に上げる。
+        // 前は床だけが先へ行き、体が床のブロックに埋まって、昇降機が止まると端から落ちた（12/24・往復 0.5 秒: 6 回で落下 6。
+        // BDS 1.26.70.3 はサーバーの体を押すので 5 回で 1）
+        if dv.is_none() && ax == 1 && sg > 0.0 && s.push_line.at().is_some() && movement::line_ok(s) {
+            s.push_line.check(s.position);
+            if let Some((e, v)) = s.push_line.stands_at().and_then(|e| Some((e, push(body(e))?))) {
+                (s.position[1], dv) = (e[1], Some(v));
+                s.push_line.mark(s.position);
+            }
+        }
+        if let Some(dv) = dv {
+            let b = body(s.position);
             // 本人へ送る横の位置: 前の通知が届くまでの間は、送った位置に歩いた分を足した線の上（anticheat::pushline）。
             // そこに立っていても同じだけ押されて、ほかのブロックに入らない所だけ
             let line = movement::line_ok(s);

@@ -66,7 +66,7 @@ enum Find {
     Deep,
     /// 岸（水面と同じ高さで、水に接したブロックの上）
     Shore,
-    /// 砂の岸（カメが卵を産める所: newmob.rs の turtle_lay）
+    /// 砂の岸（カメが卵を産める所: turtle.rs の tick）
     Beach,
 }
 
@@ -85,6 +85,8 @@ pub struct Mem {
     back: u64,
     /// イカの進む向き（長さ 1。まだ決めていなければ 0）
     dir: [f32; 3],
+    /// イルカ（dolphin.rs）
+    pub(super) dolphin: super::dolphin::Mem,
 }
 
 const FISH: Swim = Swim {
@@ -202,7 +204,7 @@ pub(super) fn drag(m: &mut Mob, s: &Swim) {
 }
 
 /// まっすぐ泳いで行けるか（間のマスが全部、当たりの無い水）
-fn open(c: &mut Ctx, from: [f32; 3], to: [f32; 3]) -> bool {
+pub(super) fn open(c: &mut Ctx, from: [f32; 3], to: [f32; 3]) -> bool {
     let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
     let n = (d[0].abs().max(d[1].abs()).max(d[2].abs()) * 1.5).ceil().max(1.0) as i32;
     (1..=n).all(|i| {
@@ -230,10 +232,37 @@ fn cell(p: [f32; 3]) -> [i32; 3] {
     p.map(|v| v.floor() as i32)
 }
 
-fn go(m: &mut Mob, to: [f32; 3], mult: f32) {
+pub(super) fn go(m: &mut Mob, to: [f32; 3], mult: f32) {
     m.ai.goal = Some((to, mult));
     m.ai.stuck_at = m.age;
     m.ai.stuck_pos = m.pos;
+}
+
+/// to へ近づく泳ぎ先: 横 r・縦 ry の中から n 回選んで、いちばん近づく所（横で 2 より近くなるものだけ）
+pub(super) fn toward(m: &Mob, c: &mut Ctx, to: [f32; 3], r: i32, ry: i32, n: i32) -> Option<[f32; 3]> {
+    let left = |p: [f32; 3]| (p[0] - to[0]).hypot(p[2] - to[2]);
+    let mut best = (left(m.pos) - 2.0, None);
+    for _ in 0..n {
+        if let Some(p) = spot(m, c, r, ry, true).filter(|p| left(*p) < best.0) {
+            best = (left(p), Some(p));
+        }
+    }
+    best.1
+}
+
+/// 水と陸の境を越える（家へ帰るカメ）: 水の中なら岸、陸なら水面を探して向かう。true = 向かった・まだ探している
+pub(super) fn cross(m: &mut Mob, c: &mut Ctx, wet: bool) -> bool {
+    match search(m, c, if wet { Find::Shore } else { Find::Water }, 16, 5, 40) {
+        Some(Some(to)) => {
+            m.ai.x.swim.to = to;
+            // 着けない時、次を探すのは 2 秒後
+            m.ai.x.swim.wait = m.age + 40;
+            if wet { go(m, to, 1.0) } else { ai::stroll_to(m, c, to, 1.0) }
+            true
+        }
+        Some(None) => false,
+        None => m.age >= m.ai.x.swim.wait,
+    }
 }
 
 /// 着いたか。ゆっくり回るモブ（カメ・イルカ・ウーパールーパー）は、すぐわきを通り過ぎた時も（まわりを回り続けない）
@@ -262,7 +291,7 @@ pub(super) fn stuck(m: &mut Mob, to: [f32; 3]) -> bool {
 /// 水の中の毎 tick の動き（ai::steer から）。行き先へまっすぐ泳ぐ
 pub(super) fn follow(m: &mut Mob, c: &mut Ctx, s: &Swim) {
     if s.drifts {
-        let v = DRIFT * if hunted(m).is_some() { 5.0 } else { 1.0 };
+        let v = DRIFT * if hunted(m).is_some() { 6.3 } else { 1.0 };
         for i in 0..3 {
             m.vel[i] += m.ai.x.swim.dir[i] * v * 0.2;
         }
@@ -301,6 +330,13 @@ pub(super) fn follow(m: &mut Mob, c: &mut Ctx, s: &Swim) {
 /// 泳ぎ回る（ai::wander の頭から毎 tick）。true なら、陸の歩き回りはしない
 pub(super) fn roam(m: &mut Mob, c: &mut Ctx, s: &Swim) -> bool {
     let wet = wet(m, c);
+    let id = m.def().id.as_str();
+    if id == super::turtle::ID && super::turtle::think(m, c, wet) {
+        return true;
+    }
+    if wet && id == super::dolphin::ID && super::dolphin::think(m, c) {
+        return true;
+    }
     if s.drifts {
         if wet {
             drift(m, c);
@@ -312,7 +348,6 @@ pub(super) fn roam(m: &mut Mob, c: &mut Ctx, s: &Swim) -> bool {
         return !s.walks || to_water(m, c);
     }
     // 岸へ上がるもの。探すのは泳ぎ回りながら（行動パックの優先順は move_to_land が random_swim・random_stroll より先）
-    let id = m.def().id.as_str();
     let heading = m.ai.goal.is_some_and(|g| g.0 == m.ai.x.swim.to);
     if id == "minecraft:frog" {
         if !heading {
@@ -323,9 +358,10 @@ pub(super) fn roam(m: &mut Mob, c: &mut Ctx, s: &Swim) -> bool {
     if id == "minecraft:turtle" && !m.is_baby() {
         // 上がると 10〜20 秒は陸にいる（Java の MoveToBlockGoal の間。BDS では測っていない）
         m.ai.x.swim.back = m.age + 200 + (m.age + m.rid) % 200;
-        if !heading && (m.ai.x.flag || m.ai.x.swim.ashore) {
-            // 身ごもったカメは砂の岸へ（無ければ、どの岸でも。あとは newmob.rs の turtle_lay が砂へ歩かせる）
-            let beach = m.ai.x.flag && !m.ai.x.swim.ashore;
+        let lays = super::turtle::laying(m);
+        if !heading && (lays || m.ai.x.swim.ashore) {
+            // 家に着いた身ごもったカメは砂の岸へ（無ければ、どの岸でも。あとは turtle.rs の tick が砂へ歩かせる）
+            let beach = lays && !m.ai.x.swim.ashore;
             let found = if beach { search(m, c, Find::Beach, 16, 4, 20) } else { search(m, c, Find::Shore, 16, 5, 10) };
             if let Some(to) = found {
                 m.ai.x.swim.ashore = beach && to.is_none();
@@ -477,20 +513,20 @@ fn spiral(n: i32) -> (i32, i32) {
 /// イカの速さ（1 tick）
 const DRIFT: f32 = 0.0147;
 
-/// 100 tick の内に殴った人
+/// 80 tick の内に殴った人（BDS は 70〜90 tick で逃げ終わる）
 fn hunted(m: &Mob) -> Option<ConnId> {
-    m.last_player_hit.filter(|h| m.age < h.1 + 100).map(|h| h.0)
+    m.last_player_hit.filter(|h| m.age < h.1 + 80).map(|h| h.0)
 }
 
-/// イカの進む向き: 底が 5 より近い間は上へ、水面が近ければ下へ寄せ、壁では折り返す。殴られたら 100 tick の間、10 以内の相手と反対へ
-/// 5 倍で（逃げる速さは測っていない）
+/// イカの進む向き: 底が 5 より近い間は上へ、水面が近ければ下へ寄せ、壁では折り返す。殴られたら 80 tick の間、12 以内の相手と反対へ
+/// 6.3 倍で（BDS 1.26.70.3 12/25 bp/KaroSea2: 1 tick に横 0.085・上 0.03 で、相手から 12〜13.5 まで離れた）
 fn drift(m: &mut Mob, c: &mut Ctx) {
     let mut d = m.ai.x.swim.dir;
     if d == [0.0; 3] || c.rng.next() % 600 == 0 {
         let a = c.rng.f32() * std::f32::consts::TAU;
         d = [a.sin(), c.rng.f32() * 0.6 - 0.3, a.cos()];
     }
-    let from = hunted(m).and_then(|id| c.players.iter().find(|p| p.id == id)).map(|p| p.feet).filter(|p| ai::dist2(*p, m.pos) < 100.0);
+    let from = hunted(m).and_then(|id| c.players.iter().find(|p| p.id == id)).map(ai::chest).filter(|p| ai::dist2(*p, m.pos) < 144.0);
     if let Some(p) = from {
         d = [m.pos[0] - p[0], m.pos[1] - p[1], m.pos[2] - p[2]];
     } else if (c.tick + m.rid) % 10 == 0 {
@@ -542,6 +578,7 @@ fn puff_step(st: u8, until: u64, age: u64, near: bool) -> (u8, u64) {
 pub(super) fn puff(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
     // 1 = ふくらむ相手・2 = 刺す相手でもある・3 = フグ
     static KINDS: OnceLock<Vec<u8>> = OnceLock::new();
+    super::dolphin::tick(m, shared, out);
     if m.tick % 2 != 0 {
         return;
     }

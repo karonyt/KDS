@@ -17,7 +17,7 @@ pub(crate) fn riders(sessions: &HashMap<ConnId, Session>) -> FastMap<u64, Vec<i3
     let mut m: FastMap<u64, Vec<i32>> = FastMap::default();
     for o in sessions.values() {
         if let Some((v, _, _)) = o.body.riding {
-            m.entry(v).or_default().push(o.runtime_id as i32);
+            m.entry(v).or_default().push(super::ents::eid(o.runtime_id));
         }
     }
     for v in m.values_mut() {
@@ -33,7 +33,7 @@ pub(crate) fn sync(sent: &mut FastMap<u64, Vec<i32>>, riders: &FastMap<u64, Vec<
     let mut out = vec![];
     let pk = |v: u64, list: &[i32]| {
         let mut w = W::packet(data.pid("play", "clientbound", "CLIENTBOUND_SET_PASSENGERS"));
-        w.varint(v as i32).varint(list.len() as i32);
+        w.varint(super::ents::eid(v)).varint(list.len() as i32);
         for p in list {
             w.varint(*p);
         }

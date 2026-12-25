@@ -25,7 +25,24 @@ use serde_json::Value;
 /// 「上の面が固い」＋湧かない名前の表にする。カーペットは足のマスに箱があるので、もともと path::walkable で外れる
 pub fn floor_ok(t: &mut Terrain, sh: &Shared, below: [i32; 3]) -> bool {
     let h = t.block(sh, below);
-    !no_floor(sh).contains(&h)
+    !no_floor(sh).contains(&h) && !no_feet(sh, t.block(sh, [below[0], below[1] + 1, below[2]]))
+}
+
+/// 足のマスにあると湧かないブロックか（体はすり抜ける物）。BDS 1.26.70.3（12/25・KaroHead16・KaroHead16c。同じ部屋で 5000 tick）:
+/// 0 体 = 感圧板・床のボタン・レッドストーンの線・レール・パワードレール・レバー・立て看板・リピーター。
+/// 何も無い床と同じように湧く = 糸・草・花・枯れ木・クモの巣
+fn no_feet(sh: &Shared, h: u32) -> bool {
+    static S: std::sync::OnceLock<std::collections::HashSet<u32>> = std::sync::OnceLock::new();
+    S.get_or_init(|| sh.blocks.states.iter().filter(|st| st.name.strip_prefix("minecraft:").is_some_and(no_feet_name)).map(|st| st.network_hash).collect()).contains(&h)
+}
+
+fn no_feet_name(n: &str) -> bool {
+    n.ends_with("_pressure_plate")
+        || n.ends_with("_button")
+        || n.ends_with("standing_sign")
+        || n.ends_with("_repeater")
+        || n.ends_with("_comparator")
+        || matches!(n, "rail" | "golden_rail" | "detector_rail" | "activator_rail" | "lever" | "redstone_wire")
 }
 
 /// 雪の層なら、その上にモブが立つ高さ（マスの底から。1 枚は 0・2 枚は 0.125 … 8 枚は 0.875。Terrain::walk_boxes）
@@ -49,6 +66,24 @@ pub fn stand(t: &mut Terrain, sh: &Shared, p: [i32; 3], tall: i32) -> Option<f32
     (clear && t.standable(sh, [p[0], p[1] - 1, p[2]])).then_some(up)
 }
 
+/// 自然に湧く床の足のマス p。stand より天井がゆるく、頭のマスの上のほうだけをふさぐ物（上付きのトラップドア・上付きハーフ）の下も候補にする。
+/// 体が入るかは、選んだあとに roomy で種類ごとに見る。
+/// BDS 1.26.70.3（12/25・KaroCeil。暗い屋根の下・3400 tick）で湧いた種類:
+///   天井 2.0（石・下付きトラップドア）= クリーパー・ゾンビ・スケルトン・クモほか（エンダーマンは出ない）／
+///   1.8125（上付きトラップドア）= クリーパー・クモ・コウモリだけ／1.5（上付きハーフ）= クモだけ／1.0（石）= 無し／
+///   足のマスに雪 2 枚で天井 2.0 = 2.0 と同じ種類（雪で持ち上がる分は見ていない）
+/// （minecraft.wiki の Creeper farming には「統合版ではトラップドアの天井は効かない」とあるが、測ると効く）
+pub fn floor_at(t: &mut Terrain, sh: &Shared, p: [i32; 3]) -> Option<f32> {
+    if let Some(up) = stand(t, sh, p, 2) {
+        return Some(up);
+    }
+    let head = [p[0], p[1] + 1, p[2]];
+    if !t.boxes(sh, head).iter().all(|b| b[1] > 0.0) || t.is_water(sh, p) || t.is_water(sh, head) || !t.standable(sh, [p[0], p[1] - 1, p[2]]) {
+        return None;
+    }
+    if t.passable(sh, p) { Some(0.0) } else { snow_top(t, sh, p) }
+}
+
 /// 体が入るか: ブロックの真ん中に立てた体の箱に、当たるブロックが無いこと
 /// （minecraft.wiki Mob_spawning の Bedrock: "The bounding box of the mob must not intersect any solid blocks"）。
 /// 選んだあとで見る（入らなければその回は湧かない）。12/23 BDS 1.26.70.3 で、でこぼこの床ではクモ（重みはゾンビと同じ）が
@@ -61,18 +96,52 @@ pub fn roomy(t: &mut Terrain, sh: &Shared, d: &super::defs::MobDef, p: [i32; 3],
         "minecraft:hoglin" => (0.6, 1.9),
         _ => (d.width, d.height),
     };
-    if w <= 1.0 {
-        return true;
-    }
+    // 雪が 3 枚までなら持ち上がる分は見ない（BDS: 雪 2 枚・天井 2.0 に 1.9 のゾンビが湧く）。厚い雪で天井に埋まらないようにするのは推測
+    let top = if up < 0.5 { h } else { h + up };
     let half = w / 2.0;
-    let (a, b) = ((0.5 - half).floor() as i32, (0.5 + half).ceil() as i32 - 1);
-    (0..(h + up).ceil() as i32).all(|dy| {
+    let (lo, hi) = (0.5 - half, 0.5 + half);
+    let (a, b) = (lo.floor() as i32, hi.ceil() as i32 - 1);
+    (0..top.ceil() as i32).all(|dy| {
         (a..=b).all(|dx| {
             (a..=b).all(|dz| {
                 let q = [p[0] + dx, p[1] + dy, p[2] + dz];
-                t.boxes(sh, q).is_empty() || snow_top(t, sh, q).is_some_and(|s| dy as f32 + s <= up + 1e-3)
+                if snow_top(t, sh, q).is_some_and(|s| dy as f32 + s <= up + 1e-3) {
+                    return true;
+                }
+                let (x, y, z) = (dx as f32, dy as f32, dz as f32);
+                let thin = if dy > 0 { thin_boxes(sh, t.block(sh, q)) } else { &[] };
+                t.boxes(sh, q).iter().chain(thin).all(|c| {
+                    x + c[0] >= hi - 1e-3 || x + c[3] <= lo + 1e-3 || z + c[2] >= hi - 1e-3 || z + c[5] <= lo + 1e-3 || y + c[1] >= top - 1e-3 || y + c[4] <= 1e-3
+                })
             })
         })
+    })
+}
+
+/// 体はすり抜けるのに、湧く所では体に当たる物の形（天井・壁に付けたボタン）。
+/// BDS 1.26.70.3（12/25・KaroTrap1545 と KaroHead16）: 高さ 2 の部屋の天井に木のボタンを並べると、出るのはクリーパー・クモ（ゾンビ・スケルトン・ウィッチ・エンダーマンは 0。
+/// 押したボタンは薄いのでゾンビも出る）。前の KDS は、当たりの箱が無いので空と同じに見ていた（#1545）
+fn thin_boxes(sh: &Shared, h: u32) -> &'static [[f32; 6]] {
+    static S: std::sync::OnceLock<std::collections::HashMap<u32, [[f32; 6]; 1]>> = std::sync::OnceLock::new();
+    let all = S.get_or_init(|| sh.blocks.states.iter().filter_map(|st| Some((st.network_hash, [button_box(st)?]))).collect());
+    all.get(&h).map_or(&[], |b| b)
+}
+
+/// ボタンの箱（minecraft.wiki の Button: 幅 6/16・高さ 4/16・厚さ 2/16、押すと 1/16）
+fn button_box(st: &crate::data::BlockState) -> Option<[f32; 6]> {
+    if !st.name.ends_with("_button") {
+        return None;
+    }
+    let t = if st.states.int("button_pressed_bit") == Some(1) { 0.0625 } else { 0.125 };
+    let (a, b, c, d) = (0.3125, 0.6875, 0.375, 0.625);
+    // facing_direction: 0 = 天井・1 = 床・2 = 南の壁に付いて北向き・3 = 北の壁・4 = 東の壁・5 = 西の壁
+    Some(match st.states.int("facing_direction")? {
+        0 => [a, 1.0 - t, c, b, 1.0, d],
+        1 => [a, 0.0, c, b, t, d],
+        2 => [a, c, 1.0 - t, b, d, 1.0],
+        3 => [a, c, 0.0, b, d, t],
+        4 => [1.0 - t, c, a, 1.0, d, b],
+        _ => [0.0, c, a, t, d, b],
     })
 }
 
@@ -838,6 +907,54 @@ mod snow_tests {
         let (one, two) = (snow(&sh, 0), snow(&sh, 1));
         let mut t = field(&sh, |x, _| if x < 2 { one } else { two });
         assert!(t.passable(&sh, [0, 200, 0]) && !t.passable(&sh, [2, 200, 0]));
+    }
+
+    /// 天井の高さごとに入る種類（BDS 1.26.70.3 12/25・KaroCeil）
+    #[test]
+    fn low_ceilings_like_bds() {
+        let sh = shared();
+        let b = |n: &str, st: &[(&str, state::V)]| state::of(&sh.blocks, n, st).unwrap();
+        let stone = b("minecraft:stone", &[]);
+        let door = b("minecraft:trapdoor", &[("upside_down_bit", state::V::B(true)), ("open_bit", state::V::B(false))]);
+        let slab = b("minecraft:smooth_stone_slab", &[("minecraft:vertical_half", state::V::S("top".into()))]);
+        let button = b("minecraft:wooden_button", &[("facing_direction", state::V::I(0)), ("button_pressed_bit", state::V::B(false))]);
+        let pressed = b("minecraft:stone_button", &[("facing_direction", state::V::I(0)), ("button_pressed_bit", state::V::B(true))]);
+        let ids = ["minecraft:enderman", "minecraft:zombie", "minecraft:skeleton", "minecraft:creeper", "minecraft:spider"];
+        // (足のマス, 頭のマス, その上, 入る種類の数 = ids の後ろから)
+        for (name, feet, head, over, n) in [
+            ("開けた所", sh.air, sh.air, sh.air, 5),
+            ("石 2.0", sh.air, sh.air, stone, 4),
+            ("雪 2 枚・石 2.0", snow(&sh, 1), sh.air, stone, 4),
+            ("上付きトラップドア", sh.air, door, stone, 2),
+            ("上付きハーフ", sh.air, slab, stone, 1),
+            ("石 1.0", sh.air, stone, stone, 0),
+            ("天井のボタン", sh.air, button, stone, 2),
+            ("天井の押したボタン", sh.air, pressed, stone, 4),
+        ] {
+            let mut t = field(&sh, |_, _| feet);
+            for x in -4..=8 {
+                for z in -4..=4 {
+                    t.memo.insert([x, 201, z], head);
+                    t.memo.insert([x, 202, z], over);
+                }
+            }
+            let up = floor_at(&mut t, &sh, [0, 200, 0]);
+            for (i, id) in ids.iter().enumerate() {
+                let d = &crate::game::mobs::tables().defs[crate::game::mobs::tables().find(id).unwrap()];
+                assert_eq!(up.is_some_and(|u| roomy(&mut t, &sh, d, [0, 200, 0], u)), i >= 5 - n, "{name} {id}");
+            }
+        }
+    }
+
+    /// 足のマスの物（BDS 1.26.70.3・KaroHead16 / KaroHead16c）
+    #[test]
+    fn feet_blocks_like_bds() {
+        let sh = shared();
+        for (n, ok) in [("stone_pressure_plate", false), ("wooden_button", false), ("redstone_wire", false), ("rail", false), ("golden_rail", false), ("lever", false), ("standing_sign", false), ("unpowered_repeater", false), ("trip_wire", true), ("short_grass", true), ("poppy", true), ("web", true)] {
+            let h = sh.blocks.default_of(&format!("minecraft:{n}")).unwrap().network_hash;
+            let mut t = field(&sh, |_, _| h);
+            assert_eq!(floor_ok(&mut t, &sh, [0, 199, 0]), ok, "{n}");
+        }
     }
 
     #[test]

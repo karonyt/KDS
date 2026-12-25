@@ -119,7 +119,7 @@ pub const NEAR: f32 = 24.0;
 pub const REACH: f32 = 44.0;
 
 /// シミュレーション距離ごとの遠い方の端（5 以上は 128。同じ wiki）
-fn reach_of(tick_dist: i32) -> f32 {
+pub(super) fn reach_of(tick_dist: i32) -> f32 {
     if tick_dist <= 4 { REACH } else { 128.0 }
 }
 

@@ -61,13 +61,18 @@ fn blocks_motion(sh: &Shared, r: u32) -> bool {
 
 /// そのマスの水の流れの向き（長さ 1・水が無い/平らなら 0）
 pub fn flow(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, p: [i32; 3]) -> [f32; 3] {
-    let d = match sh.body.kinds.get(&get(p)) {
+    let own_rid = get(p);
+    let d = match sh.body.kinds.get(&own_rid) {
         Some(Kind::Water(d)) => *d,
         _ => return [0.0; 3],
     };
     let own = own_height(d);
     let mut v = [0.0f32; 3];
     const DIRS: [[i32; 2]; 4] = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+    // まわりが全部同じ水（池・海・溶岩の海の中）なら平ら。下の計算でも 0 になる（1 マスずつ種類を引かずに済ませる）
+    if d < 8 && DIRS.iter().all(|[dx, dz]| get([p[0] + dx, p[1], p[2] + dz]) == own_rid) {
+        return v;
+    }
     for [dx, dz] in DIRS {
         let q = [p[0] + dx, p[1], p[2] + dz];
         let g = match height(sh, get, q) {
@@ -183,8 +188,8 @@ pub const ITEM_PUSH: f32 = 0.014;
 pub const LAVA_SPEED: f32 = 0.007;
 
 /// 溶岩のブロック → 同じ深さの水（流れの向きの式 flow・push を溶岩にも使うための読み替え）
-fn lava_as_water(sh: &Shared) -> &'static std::collections::HashMap<u32, u32> {
-    static T: std::sync::OnceLock<std::collections::HashMap<u32, u32>> = std::sync::OnceLock::new();
+fn lava_as_water(sh: &Shared) -> &'static crate::game::redstone::kind::Map<u32, u32> {
+    static T: std::sync::OnceLock<crate::game::redstone::kind::Map<u32, u32>> = std::sync::OnceLock::new();
     T.get_or_init(|| {
         let depth = |r: u32| super::blocks::state::get_i(&sh.blocks, r, "liquid_depth").unwrap_or(0);
         let water: std::collections::HashMap<i32, u32> = sh.blocks.states.iter().filter(|b| b.name == "minecraft:water").map(|b| (depth(b.network_hash), b.network_hash)).collect();
@@ -417,6 +422,21 @@ mod tests {
         }
         for (g, b) in got.iter().zip([0.0755f32, 0.0869, 0.0984, 0.1091]) {
             assert!((g - b).abs() < 0.0015, "{got:?}");
+        }
+    }
+
+    /// まわりが同じ水なら 0（近道）。1 か所でも違えば、低い方・壁の無い方の式のまま
+    #[test]
+    fn flat_water_does_not_push() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let water = |d: u8| *sh.body.kinds.iter().find(|(_, k)| matches!(k, Kind::Water(x) if *x == d)).unwrap().0;
+        for d in 0..8u8 {
+            for (q, h, want) in [([9, 9, 9], sh.air, [0.0, 0.0]), ([1, 0, 0], water((d + 1).min(7)), [if d < 7 { 1.0 } else { 0.0 }, 0.0]), ([0, 0, -1], water(d.max(1) - 1), [0.0, if d > 0 { 1.0 } else { 0.0 }])] {
+                let mut get = |p: [i32; 3]| if p == q { h } else { water(d) };
+                let f = flow(&sh, &mut get, [0, 0, 0]);
+                assert!((f[0] - want[0]).abs() < 1e-5 && f[1] == 0.0 && (f[2] - want[1]).abs() < 1e-5, "段 {d} {q:?}: {f:?}");
+            }
         }
     }
 

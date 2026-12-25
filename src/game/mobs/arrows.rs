@@ -388,9 +388,8 @@ pub(crate) fn java_type(a: &Arrow) -> &'static str {
 /// - 5 見えない: 出た tick だけ。次の tick から 14・34（動いている）が付いて見える。前は撃った人の目の前に、出た瞬間から見えていた
 /// - 34 は止まると消える
 /// - 48 当たり・49 重力: 重力の無い火の玉にも付く。シュルカーの弾だけ 48 が無い（行動パックの minecraft:physics と同じ）
-/// - 13 会心: 後ろに粒が出る（クライアントが描く）。人が撃った、クロスボウの矢と、弓を引ききった矢（minecraft.wiki の Arrow
-///   「leave a trail of crit particles」）。前は送っておらず、粒が出なかった。BDS の人の矢の記録は無いので、この印だけは
-///   dragonfly と PMMP の送り方による
+/// - 13 会心: 後ろに粒が出る（クライアントが描く）。人が撃った、クロスボウの矢と、弓を引ききった矢。出た tick から付き、当たると消える
+///   （BDS 1.26.70.3 12/25 bp/KaroMsP1: 弓は 20 tick から・19 tick では付かない）
 /// - 52 エンチャントの光: 忠誠・串刺し・チャネリングのどれでも、投げたトライデントに付く
 fn arrow_flags(a: &Arrow) -> i64 {
     let burning = a.ex.flame || matches!(a.ex.fireball, 1..=3);
@@ -402,11 +401,12 @@ fn arrow_flags(a: &Arrow) -> i64 {
     if a.stuck {
         return f | (1 << 14);
     }
+    let crit = a.ex.fireball == 0 && a.ex.trident.is_none() && a.shooter.is_some_and(|s| s.1);
+    f |= (crit as i64) << 13;
     if a.age == 0 {
         return f | (1 << 5);
     }
-    let crit = a.ex.fireball == 0 && a.ex.trident.is_none() && a.shooter.is_some_and(|s| s.1);
-    f | (1 << 14) | (1 << 34) | ((crit as i64) << 13)
+    f | (1 << 14) | (1 << 34)
 }
 
 /// 見た目の印だけを送り直す（SetActorData）
@@ -2032,6 +2032,12 @@ impl Mobs {
 
     /// 撃った者を変える（ProjectileComponent.owner）。プレイヤーなら (接続, runtime id, 名前)、モブなら runtime id
     pub fn proj_set_owner(&mut self, r: u64, player: Option<(ConnId, u64, String)>, mob: Option<(u64, String)>) -> bool {
+        // 雪玉・卵・ウィンドチャージ・パールなど。12/25 までは矢だけで、投げた物は決めた者が投げたことにならなかった（BDS 1.26.70.3
+        // 12/25 bp/KaroMsH1: 人を owner にした雪玉・卵・ウィンドチャージが心臓のクリーキングに当たると、樹脂が付く）
+        if let Some(t) = self.thrown.get_mut(&r) {
+            t.set_owner(player.map(|p| (p.0, p.1)).or(mob.map(|m| (ConnId::MAX, m.0))));
+            return true;
+        }
         let Some(a) = self.arrows.get_mut(&r) else { return false };
         match (player, mob) {
             (Some((c, rid, name)), _) => {
@@ -2419,6 +2425,9 @@ mod flag_tests {
         let mut a = arrow(0, true);
         a.age = 2;
         assert_eq!(arrow_flags(&a), bits(&[13, 14, 34, 48, 49]));
+        a.age = 0;
+        assert_eq!(arrow_flags(&a), bits(&[5, 13, 48, 49]));
+        a.age = 1;
         a.stuck = true;
         assert_eq!(arrow_flags(&a), bits(&[14, 48, 49]));
         // 火の玉・シュルカーの弾

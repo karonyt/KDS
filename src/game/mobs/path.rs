@@ -874,7 +874,8 @@ pub fn find_nodes(t: &mut Terrain, sh: &Shared, start: [i32; 3], goal: [i32; 3],
         (x * x + y * y + z * z).sqrt()
     };
     // 見立ての覚え（同じ所を何度も調べない）
-    let mut cells: HashMap<[i32; 3], Cell> = HashMap::default();
+    // 初めから場所を取っておく（伸ばすたびの入れ直しをしない）
+    let mut cells: HashMap<[i32; 3], Cell> = HashMap::with_capacity_and_hasher(200, Default::default());
     let magma = on_magma(t, sh, start);
     let mut sx = Search { cells: &mut cells, tall, avoid_water, magma };
     let start = sx.settle(t, sh, start);
@@ -883,8 +884,8 @@ pub fn find_nodes(t: &mut Terrain, sh: &Shared, start: [i32; 3], goal: [i32; 3],
     let h = |p: [i32; 3]| (dist(p, goal) * 150.0) as u32;
     let mut open = BinaryHeap::new();
     // 場所 → (来た所, g, 床の高さ, nocut)
-    let mut came: HashMap<[i32; 3], ([i32; 3], u32, f32, bool)> = HashMap::default();
-    let mut closed: HashMap<[i32; 3], ()> = HashMap::default();
+    let mut came: HashMap<[i32; 3], ([i32; 3], u32, f32, bool)> = HashMap::with_capacity_and_hasher(100, Default::default());
+    let mut closed: HashMap<[i32; 3], ()> = HashMap::with_capacity_and_hasher(50, Default::default());
     let start_floor = match sx.look(t, sh, start) {
         Cell::Open { floor, .. } => floor,
         _ => 0.0,

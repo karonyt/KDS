@@ -173,7 +173,11 @@ fn learn(shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox)
     }
     for (d, p, what) in news {
         if what != Lamp::Gone {
-            all.entry((d, p)).or_insert(Beacon { on: (what == Lamp::Put).then_some(false), ..Default::default() });
+            // 選んだ効果つきで置かれた物（/structure load・/clone）もある。12/25 までは、チャンクを読み直すか画面を開くまで効果が出なかった
+            let be = shared.world_in(d).and_then(|w| w.block_entity(p, &shared.blocks, shared.fallback_block)).filter(|b| b.str("id") == Some("Beacon"));
+            let chosen = |k: &str| be.as_ref().and_then(|c| c.int(k)).unwrap_or(0) as i32;
+            let b = all.entry((d, p)).or_insert(Beacon { on: (what == Lamp::Put).then_some(false), ..Default::default() });
+            (b.primary, b.secondary) = (chosen("primary"), chosen("secondary"));
         } else if all.remove(&(d, p)).is_some_and(|b| b.on == Some(true)) {
             let _dim = super::dim::enter(d);
             out.broadcast(sessions, &sound("beacon.deactivate", p, -1), None);
@@ -208,10 +212,11 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     });
 }
 
-/// 四角の中か（x か z の 1 つ）。箱はブロックの角から測り、人の体の幅の半分 0.3 を足す（minecraft.wiki「Beacon」の統合版の表: 1 段で南と東へ
-/// 20・北と西へ 21 マス、に合う形。BDS では測っていない）
+/// 四角の中か（x か z の 1 つ）。1 段で南と東へ 20・北と西へ 21 マス（minecraft.wiki「Beacon」の統合版の表）。BDS 1.26.70.3 の 1 段
+/// （12/25 bp/KaroMsC2）: 角から +20.9・-20.5 の人に付き、+21.4 の人に付かない。2〜4 段（KaroMsC3）も同じ形で、角から r（30・40・50）+0.9 と -r-0.5 で付き、
+/// +r+1.4 と -r-1.2 で付かない。前は r+0.3 まで
 fn within(a: f32, corner: i32, l: i32) -> bool {
-    (a - corner as f32).abs() < 10.0 + 10.0 * l as f32 + 0.3
+    (a - corner as f32).abs() < 11.0 + 10.0 * l as f32
 }
 
 /// 範囲の人へ効果を付ける
@@ -235,11 +240,11 @@ fn give(sessions: &mut HashMap<ConnId, Session>, d: i32, p: [i32; 3], l: i32, b:
 mod tests {
     use super::*;
 
-    /// 1 段: 角が 0 のビーコンから、南と東は 20 マスめ・北と西は 21 マスめに体が掛かるまで
+    /// 1 段: 角が 0 のビーコンから、南と東は 20 マス先まで・北と西は 21 マス先まで
     #[test]
     fn square_from_the_corner() {
-        assert!(within(20.2, 0, 1) && !within(20.4, 0, 1));
-        assert!(within(-20.2, 0, 1) && !within(-20.4, 0, 1));
-        assert!(within(50.2, 0, 4) && !within(50.4, 0, 4));
+        assert!(within(20.9, 0, 1) && !within(21.4, 0, 1));
+        assert!(within(-20.5, 0, 1) && !within(-21.1, 0, 1));
+        assert!(within(50.9, 0, 4) && !within(51.1, 0, 4));
     }
 }

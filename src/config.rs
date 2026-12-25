@@ -468,6 +468,7 @@ pub const ENV_KEYS: &[&str] = &[
     "KARO_RESTOCK_TICKS",
     "KARO_RS_DEBUG",
     "KARO_ROD_PASS_PLAYERS",
+    "KARO_TEST_TRAP",
     "KARO_RS_STATS",
     "KARO_SCRIPT_CACHE",
     "KARO_SCRIPTS",

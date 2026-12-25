@@ -57,7 +57,8 @@ fn prey_kind(t: &Mob, drowned: bool) -> Option<bool> {
     let d = t.def();
     // ドラウンドはウーパールーパーも狙う（drowned.json。BDS 1.26.70.3 で確かめた 12/22）
     if drowned && d.id == "minecraft:axolotl" {
-        return Some(true);
+        // 死んだふりの間は狙わない（axolotl.rs）
+        return (!axolotl::playing(t)).then_some(true);
     }
     let fam = |f: &str| d.families.iter().any(|x| x == f);
     if fam("villager") || fam("wandering_trader") || d.id == "minecraft:villager_v2" || d.id == "minecraft:wandering_trader" {

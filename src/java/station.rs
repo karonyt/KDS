@@ -117,6 +117,23 @@ pub(crate) fn fits(ui: usize, name: &str) -> bool {
     }
 }
 
+/// 砥石に置ける物: 傷む物か、エンチャントのある物（GrindstoneMenu の 0・1 の mayPlace）
+pub(crate) fn grinds(shared: &Shared, st: &Stack) -> bool {
+    shared.tables.info(st.id).is_some_and(|i| i.durability > 0)
+        || shared.tables.name(st.id) == "minecraft:enchanted_book"
+        || st.nbt.as_ref().is_some_and(|n| matches!(n.get("ench"), Some(crate::proto::nbt::Value::List(_, l)) if !l.is_empty()))
+}
+
+/// シフトクリックで、その入れる場所へ送る物か（quickMoveStack）。手で置く時より狭い: 石切台は切れる物だけ、
+/// 砥石は空いた場所だけ（両方埋まっていれば、持ち物とホットバーの間で動く）
+pub(crate) fn shift_into(data: &JavaData, shared: &Shared, ui: usize, st: &Stack, empty: bool) -> bool {
+    match ui {
+        ui_slot::STONECUTTER_INPUT => data.item_of(shared.tables.name(st.id), st.meta).is_some_and(|i| cuts(data, shared).iter().any(|c| c.input == i)),
+        ui_slot::GRINDSTONE_INPUT | ui_slot::GRINDSTONE_ADDITIONAL => empty,
+        _ => true,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     /// 出来上がりの見本（統合版の物）

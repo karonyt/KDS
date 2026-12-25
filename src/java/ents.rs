@@ -103,6 +103,11 @@ pub(crate) struct View {
 // 見た目だけのエンティティの番号は、ぜんぶ負の側に置く。本体の番号は 1 から増え続けて（ワールドに覚えて次の起動へ続く。Earth は 12/24 に
 // 2.2 億、1 日に約 1,200 万）、正の側に置くと、そのうち本物とぶつかる（前は 0x2000_0000 = 5.4 億からが見た目用だった）。
 //   0x8… 物の見た目・0x9… 頭上の文字・0xA…〜0xB… 額縁（frames.rs）・0xC…〜0xD… 骨・0xE… 席・0xF0… 粒や文字の display（custom.rs の new_id）
+/// 本体の番号 → Java へ送る番号（下 31 ビット）。前は下 32 ビットだったので、2^31 を超えると負になり、上の見た目用の番号とぶつかった。
+/// 一周したあとに古い物と同じ番号になるのは、2^31 だけ離れた 2 つが同時に見えている時だけ
+pub(crate) fn eid(rid: u64) -> i32 {
+    (rid & 0x7fff_ffff) as i32
+}
 /// 頭上の文字の番号（本体の番号から作る）
 fn label_id(rid: u64) -> i32 {
     (0x9000_0000 | (rid as u32 & 0x0fff_ffff)) as i32
@@ -120,17 +125,17 @@ pub(crate) fn seat_id(rid: u64, i: usize) -> i32 {
     (0xE000_0000 | ((rid as u32 & 0x01ff_ffff) << 3) | (i as u32 & 7)) as i32
 }
 
-/// Java から届いた entity id → 本体の番号。Java へは下 32 ビットだけを送っているので、見せている物の中から探して戻す。
+/// Java から届いた entity id → 本体の番号。Java へは下 31 ビット（eid）だけを送っているので、見せている物の中から探して戻す。
 /// 入口（karo-gate）を通した統合版の人の番号は moving::PLAYER_BASE（2^40）＋接続の番号なので、届いた数のままでは見つからない
 /// （12/24: Java の人が統合版の人を右クリックしても殴っても、相手がいないことになっていた）
-pub(crate) fn rid_of<V>(ents: &FastMap<u64, V>, eid: i32) -> u64 {
-    let low = eid as u32 as u64;
+pub(crate) fn rid_of<V>(ents: &FastMap<u64, V>, id: i32) -> u64 {
+    let low = id as u32 as u64;
     for r in [low, crate::game::moving::PLAYER_BASE | low] {
         if ents.contains_key(&r) {
             return r;
         }
     }
-    ents.keys().copied().find(|r| *r as i32 == eid).unwrap_or(low)
+    ents.keys().copied().find(|r| eid(*r) == id).unwrap_or(low)
 }
 
 #[cfg(test)]
@@ -155,6 +160,20 @@ mod id_tests {
             all.sort_unstable();
             all.dedup();
             assert_eq!(all.len(), n, "{rid}");
+        }
+    }
+
+    /// 2^31 を超えた番号も正の側のまま（見た目用とぶつからない）で、届いた番号から元の物が見つかる
+    #[test]
+    fn ids_past_two_to_the_31() {
+        let mut m: FastMap<u64, ()> = Default::default();
+        let ids = [5u64, 0x7fff_fff0, 0x8000_0007, 0xffff_fff1, (1 << 32) + 9, crate::game::moving::PLAYER_BASE + 12];
+        for r in ids {
+            m.insert(r, ());
+        }
+        for r in ids {
+            assert!(eid(r) >= 0);
+            assert_eq!(rid_of(&m, eid(r)), r, "{r:x}");
         }
     }
 
@@ -251,7 +270,7 @@ fn rig_meta<'d>(data: &'d JavaData, vt: u32, p: &super::rig::Pose, interp: bool)
     md
 }
 
-fn uuid_of(rid: u64) -> [u8; 16] {
+pub(crate) fn uuid_of(rid: u64) -> [u8; 16] {
     let mut u = [0u8; 16];
     u[0..8].copy_from_slice(&0x6b61_726f_6a61_7661u64.to_be_bytes());
     u[8..16].copy_from_slice(&rid.to_be_bytes());
@@ -598,7 +617,7 @@ fn send_equipment(tx: &Sender<super::net::WCmd>, data: &JavaData, rid: u64, e: &
         return;
     }
     let mut w = pk!(data, "CLIENTBOUND_SET_EQUIPMENT");
-    w.varint(rid as i32);
+    w.varint(eid(rid));
     for (i, (slot, it)) in e.iter().enumerate() {
         let last = i + 1 == e.len();
         w.u8(if last { *slot } else { *slot | 0x80 });
@@ -930,7 +949,7 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
             Src::Item | Src::Hook => (1.0, 0.25),
         };
         // リード（持っている人・結び目。統合版は metadata 37、Java は SET_ENTITY_LINK）
-        let leash = if let Src::Mob(m, _) = &x.src { m.leash.map(|l| l.1).or(m.knot).unwrap_or(0) as i32 } else { 0 };
+        let leash = if let Src::Mob(m, _) = &x.src { m.leash.map(|l| l.1).or(m.knot).map_or(0, eid) } else { 0 };
         let mh = if md.bytes().is_empty() { 0 } else { md.hash() };
         let want_label = label_of(jp, &x);
         let lh = want_label.as_deref().map(text_hash).unwrap_or(0);
@@ -955,26 +974,26 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                 let mut bones = 0u8;
                 let mut rig_state = super::rig::State::default();
                 if !label_only {
-                    add_entity(&tx, data, x.rid as i32, &uuid, x.ty, x.pos, rot, x.data);
+                    add_entity(&tx, data, eid(x.rid), &uuid, x.ty, x.pos, rot, x.data);
                     if let Some(it) = x.item {
                         let idx = info.meta_index("item").unwrap_or(8);
                         let mut w = pk!(data, "CLIENTBOUND_SET_ENTITY_DATA");
-                        w.varint(x.rid as i32).u8(idx).varint(7);
+                        w.varint(eid(x.rid)).u8(idx).varint(7);
                         write_slot(&mut w, Some(it));
                         w.u8(0xff);
                         send(&tx, w);
                     }
                     if mh != 0 {
-                        send_meta(&tx, data, x.rid as i32, &md);
+                        send_meta(&tx, data, eid(x.rid), &md);
                     }
                     if scale != 1.0 {
-                        send_attr(&tx, data, x.rid as i32, &[(ATTR_SCALE, scale as f64)]);
+                        send_attr(&tx, data, eid(x.rid), &[(ATTR_SCALE, scale as f64)]);
                     }
                     // 馬の仲間: 速さと跳ぶ力（Java は乗った人のクライアントが馬を動かすので、無いと既定の 0.7 / 0.225 で動く）
                     if let Src::Mob(m, _) = &x.src {
                         if m.jump_strength > 0.0 {
                             let sp = m.move_speed.unwrap_or(m.def().speed);
-                            send_attr(&tx, data, x.rid as i32, &[(ATTR_MOVEMENT_SPEED, sp as f64), (ATTR_JUMP_STRENGTH, m.jump_strength as f64)]);
+                            send_attr(&tx, data, eid(x.rid), &[(ATTR_MOVEMENT_SPEED, sp as f64), (ATTR_JUMP_STRENGTH, m.jump_strength as f64)]);
                         }
                     }
                     if eh != 0 {
@@ -1009,7 +1028,7 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                     }
                 }
                 if leash != 0 && !label_only {
-                    send_link(&tx, data, x.rid as i32, leash);
+                    send_link(&tx, data, eid(x.rid), leash);
                 }
                 let seats = match &x.src {
                     Src::Mob(m, _) if !label_only => add_seats(&tx, data, x.rid, &seat_points(m, x.pos, x.yaw)),
@@ -1049,7 +1068,7 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                 }
                 if t.pos != x.pos || t.rot[0] != rot[0] || t.rot[1] != rot[1] {
                     if !label_only {
-                        move_entity(&tx, data, x.rid as i32, x.pos, x.yaw, x.pitch, x.on_ground);
+                        move_entity(&tx, data, eid(x.rid), x.pos, x.yaw, x.pitch, x.on_ground);
                         if t.visual {
                             move_entity(&tx, data, visual_id(x.rid), x.pos, x.yaw, 0.0, x.on_ground);
                         }
@@ -1085,25 +1104,25 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                 }
                 if t.leash != leash {
                     t.leash = leash;
-                    send_link(&tx, data, x.rid as i32, leash);
+                    send_link(&tx, data, eid(x.rid), leash);
                 }
                 if label_only {
                     t.rot = rot;
                 } else {
                     if t.rot[2] != rot[2] {
                         let mut w = pk!(data, "CLIENTBOUND_ROTATE_HEAD");
-                        w.varint(x.rid as i32).u8(rot[2]);
+                        w.varint(eid(x.rid)).u8(rot[2]);
                         send(&tx, w);
                     }
                     t.rot = rot;
                     if x.health < t.health {
                         let mut w = pk!(data, "CLIENTBOUND_HURT_ANIMATION");
-                        w.varint(x.rid as i32).f32(x.yaw);
+                        w.varint(eid(x.rid)).f32(x.yaw);
                         send(&tx, w);
                         if x.health <= 0.0 {
                             // 3 = 死ぬ
                             let mut w = pk!(data, "CLIENTBOUND_ENTITY_EVENT");
-                            w.i32(x.rid as i32).u8(3);
+                            w.i32(eid(x.rid)).u8(3);
                             send(&tx, w);
                         }
                     }
@@ -1117,7 +1136,7 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                         if let Some(it) = x.item {
                             let idx = info.meta_index("item").unwrap_or(8);
                             let mut w = pk!(data, "CLIENTBOUND_SET_ENTITY_DATA");
-                            w.varint(x.rid as i32).u8(idx).varint(7);
+                            w.varint(eid(x.rid)).u8(idx).varint(7);
                             write_slot(&mut w, Some(it));
                             w.u8(0xff);
                             send(&tx, w);
@@ -1126,20 +1145,20 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                     if t.meta != mh && mh != 0 {
                         t.meta = mh;
                         t.voice = voice_of(data, &x);
-                        send_meta(&tx, data, x.rid as i32, &md);
+                        send_meta(&tx, data, eid(x.rid), &md);
                     }
                     let cues = cues_of(data, &x);
                     if t.cues != cues {
                         for ev in super::mob_look::events(t.cues, cues) {
                             let mut w = pk!(data, "CLIENTBOUND_ENTITY_EVENT");
-                            w.i32(x.rid as i32).u8(ev);
+                            w.i32(eid(x.rid)).u8(ev);
                             send(&tx, w);
                         }
                         t.cues = cues;
                     }
                     if (t.scale - scale).abs() > 1e-3 {
                         t.scale = scale;
-                        send_attr(&tx, data, x.rid as i32, &[(ATTR_SCALE, scale as f64)]);
+                        send_attr(&tx, data, eid(x.rid), &[(ATTR_SCALE, scale as f64)]);
                     }
                 }
                 t.height = height;
@@ -1187,7 +1206,7 @@ fn set_label(tx: &Sender<super::net::WCmd>, data: &JavaData, t: &mut Tracked, ri
                 add_entity(tx, data, id, &uuid_tagged(rid, 0x33), ty, pos, [0, 0, 0], 0);
                 if mount {
                     let mut w = pk!(data, "CLIENTBOUND_SET_PASSENGERS");
-                    w.varint(rid as i32).varint(1).varint(id);
+                    w.varint(eid(rid)).varint(1).varint(id);
                     send(tx, w);
                     t.mounted = true;
                 }
@@ -1250,25 +1269,25 @@ fn sync_self(jp: &mut JP, s: &Session, data: &JavaData) {
         // （姿勢を立つに戻すだけでは「眠っている」のまま。ほかの人の起きるは observe が送る）
         if matches!(jp.ev.self_sleep, Some(Some(_))) && bed.is_none() {
             let mut w = pk!(data, "CLIENTBOUND_ANIMATE");
-            w.varint(jp.rid as i32).u8(0);
+            w.varint(eid(jp.rid)).u8(0);
             jp.send(w);
         }
         jp.ev.self_sleep = Some(bed);
         let mut m = Meta::new(info);
         m.pose(if bed.is_some() { meta::SLEEPING } else { meta::STANDING });
         m.opt_block_pos("sleeping_pos", bed);
-        send_meta(&jp.tx, data, jp.rid as i32, &m);
+        send_meta(&jp.tx, data, eid(jp.rid), &m);
     }
     let hp = (s.body.max_health(), s.body.absorption.ceil());
     if jp.ev.self_hp != hp {
         if jp.ev.self_hp.0 != hp.0 {
             // 攻撃の待ち（C5）: 統合版には待ちが無いので、Java の目盛りがいつも満ちるよう attack_speed を大きく
-            send_attr(&jp.tx, data, jp.rid as i32, &[(ATTR_MAX_HEALTH, hp.0 as f64), (ATTR_ATTACK_SPEED, 1024.0)]);
+            send_attr(&jp.tx, data, eid(jp.rid), &[(ATTR_MAX_HEALTH, hp.0 as f64), (ATTR_ATTACK_SPEED, 1024.0)]);
         }
         if jp.ev.self_hp.1 != hp.1 {
             let mut m = Meta::new(info);
             m.float("player_absorption", hp.1);
-            send_meta(&jp.tx, data, jp.rid as i32, &m);
+            send_meta(&jp.tx, data, eid(jp.rid), &m);
         }
         jp.ev.self_hp = hp;
     }
@@ -1278,14 +1297,14 @@ fn sync_self(jp: &mut JP, s: &Session, data: &JavaData) {
         jp.ev.self_skin = Some(s.skin_parts);
         let mut m = Meta::new(info);
         m.byte("player_mode_customisation", s.skin_parts);
-        send_meta(&jp.tx, data, jp.rid as i32, &m);
+        send_meta(&jp.tx, data, eid(jp.rid), &m);
     }
 }
 
 /// 腕を振る（26.3 は SWING_ANIMATION: 番号・手 0 = 右・振り方 1 = whack・長さ 6 tick。ANIMATE には腕振りが無い）
 fn swing(jp: &JP, data: &JavaData, rid: u64) {
     let mut w = pk!(data, "CLIENTBOUND_SWING_ANIMATION");
-    w.varint(rid as i32).varint(0).varint(1).varint(6);
+    w.varint(eid(rid)).varint(0).varint(1).varint(6);
     jp.send(w);
 }
 
@@ -1314,7 +1333,7 @@ pub(crate) fn observe(jp: &mut JP, data: &JavaData, id: u32, p: &[u8]) {
                     3 => {
                         // 26.3 の ANIMATE: 0 = 起きる・1 クリティカル・2 魔法のクリティカル（粒は fx の担当）
                         let mut w = pk!(data, "CLIENTBOUND_ANIMATE");
-                        w.varint(rid as i32).u8(0);
+                        w.varint(eid(rid)).u8(0);
                         jp.send(w);
                     }
                     _ => {}
@@ -1333,7 +1352,7 @@ pub(crate) fn observe(jp: &mut JP, data: &JavaData, id: u32, p: &[u8]) {
                 let golem = matches!(jname(data, ty), "iron_golem" | "ravager" | "hoglin" | "zoglin" | "warden" | "creaking" | "evoker_fangs");
                 if golem {
                     let mut w = pk!(data, "CLIENTBOUND_ENTITY_EVENT");
-                    w.i32(rid as i32).u8(4);
+                    w.i32(eid(rid)).u8(4);
                     jp.send(w);
                 } else {
                     swing(jp, data, rid);
@@ -1363,7 +1382,7 @@ pub(crate) fn add_mob_riders(riders: &mut super::fast::FastMap<u64, Vec<i32>>, e
     let mut any = false;
     for m in ents.mobs.list.values() {
         if let Some(v) = m.mount {
-            riders.entry(v).or_default().push(m.rid as i32);
+            riders.entry(v).or_default().push(eid(m.rid));
             any = true;
         }
     }
@@ -1382,7 +1401,7 @@ pub(crate) fn add_mob_riders(riders: &mut super::fast::FastMap<u64, Vec<i32>>, e
         }
         if let Some(m) = ents.mobs.list.get(v) {
             // 乗った順（操る人 → 2 人目 → 3 人目…。独自の乗り物の席も、この順に 0 番の席から割り当てる）
-            let order: Vec<i32> = m.people().map(|r| r.1 as i32).collect();
+            let order: Vec<i32> = m.people().map(|r| eid(r.1)).collect();
             list.sort_by_key(|p| (order.iter().position(|x| x == p).unwrap_or(usize::MAX), *p));
         }
     }
@@ -1400,7 +1419,7 @@ pub(crate) fn add_mob_riders(riders: &mut super::fast::FastMap<u64, Vec<i32>>, e
         for &p in list.iter() {
             let j = sessions
                 .values()
-                .find(|o| o.runtime_id as i32 == p)
+                .find(|o| eid(o.runtime_id) == p)
                 .and_then(|o| o.body.riding)
                 .filter(|r| r.0 == *v)
                 .and_then(|r| crate::game::mobs::ride::seat_index(m, r.1))

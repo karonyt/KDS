@@ -7,6 +7,7 @@
 //!   観察者だけは、受ける部品（ピストン・ランプ・ドアなど）へは次の tick に届く（`early`。粉の強さとキャパシタは 2 tick 後のまま）。
 //! - 線（レッドストーンの粉）は同じ eval の中で一度に届く。ランプ・ピストン・ドアなど受ける側も同じ eval で動く。
 //! - リピーターは入力の変化を見た eval から (遅延-1) rt 後に出力を変える。出力が入ったら最低でも遅延 rt の間は入れたまま（短いパルスを延ばす）。
+//!   延びている間に次の合図が来た時は repeater.rs の表のとおり。
 //! - たいまつ・コンパレーターは入力を見た eval で変わる。ただしキャパシタ（たいまつ・リピーター・コンパレーター）が
 //!   ほかのキャパシタの変化を見るのは次の eval（同じ eval の中では前の値を読む）。
 //! - ランプは信号が切れてから 2 rt 後に消える。
@@ -24,6 +25,7 @@ use crate::data::Blocks;
 use crate::game::blocks::state::{self, V};
 use crate::proto::nbt::{Compound, Value};
 use super::kind::{Map as HashMap, Set as HashSet};
+use super::repeater::{Rep, SETTLE};
 use std::collections::{BTreeMap, VecDeque};
 
 mod piston;
@@ -216,7 +218,11 @@ pub struct Engine {
     tasks: BTreeMap<u64, Vec<Task>>,
     /// リピーター: 次に出力を変える tick
     rep_due: HashMap<P, u64>,
-    /// リピーター: 出力が入った tick（短いパルスを延ばす）
+    /// リピーター: 入力が変わってから落ち着くまでの間の状態
+    reps: HashMap<P, Rep>,
+    /// reps がこの数を超えたら、もう落ち着いた分を捨てる
+    reps_max: usize,
+    /// リピーター: 出力が入った tick（保存して、版 10 までへ戻した時に使う。版 10 までは、これで短いパルスを延ばす）
     rep_on_since: HashMap<P, u64>,
     /// コンパレーターの出力の強さ
     pub comp_out: HashMap<P, u8>,
@@ -372,6 +378,9 @@ impl Engine {
         };
         self.tasks.values().flatten().filter(|x| !x.always()).for_each(|x| see(x.pos()));
         self.touch_at.values().flatten().chain(&self.caps_next).chain(self.rep_due.keys()).chain(self.pview.keys()).for_each(|p| see(*p));
+        // 予約は無くても、落ち着く途中のリピーター: 止めないと、人のいない間もそのチャンクの分だけ計算が進んだことになり、
+        // 戻った時に次の合図の切れ方が 1 計算ずれる
+        self.reps.iter().filter(|(_, s)| s.at + 2 * SETTLE >= self.now).for_each(|(p, _)| see(*p));
     }
 
     /// 近くに誰もいなくなったチャンクを、この tick から止める
@@ -469,6 +478,7 @@ impl Engine {
         self.lamp_off.iter_mut().for_each(|(p, v)| *v += d(p));
         self.target_on.iter_mut().for_each(|(p, v)| v.1 += d(p));
         self.rep_on_since.iter_mut().chain(self.mouth_since.iter_mut()).for_each(|(p, v)| *v = (*v + d(p)).min(now));
+        self.reps.iter_mut().for_each(|(p, s)| s.at = (s.at + d(p)).min(now));
         self.torch_offs.iter_mut().for_each(|(p, v)| v.iter_mut().for_each(|x| *x = (*x + d(p)).min(now)));
         for (p, (_, q)) in self.pview.iter_mut() {
             let Some(&d) = by.get(&chunk(*p)) else { continue };
@@ -495,6 +505,7 @@ impl Engine {
             s.caps.remove(&p);
             s.rep.remove(&p);
             self.obs_pending.remove(&p);
+            self.reps.remove(&p);
             self.rep_on_since.remove(&p);
             self.lamp_off.remove(&p);
             self.front_off.remove(&p);
@@ -1548,11 +1559,13 @@ impl Engine {
                         } else if let Nets::Late = how {
                             w.set_late(p, r2);
                             self.stats.writes += 1;
-                            // BDS 1.26.70.3 は、先の粉のブロックが変わるのが 2 tick 後で、観察者が光るのは部品から 5 tick 後（遅延 1〜4・
-                            // コンパレーター・ブロック越しで同じ。12/24 測定）。ここだけ合わせる（now + 2 に Task::Seen）と、リピーターの
-                            // 「入っている間に次の合図が来た時」の切れ方の違いが表に出て、遅延 3・4 の輪の時計が前より BDS から離れる。
-                            // リピーターの決まりと一緒に直すまでは 3 tick 後のまま
-                            self.after_change(t, w, p, r, r2, true);
+                            // リピーター・コンパレーターの先の粉の変わりは、受ける部品には同じ tick に届くが、ブロックが変わるのは
+                            // 2 tick 後で、観察者はその変わりを見る（BDS 1.26.70.3: リピーターが入って 2 tick 後に粉 15、5 tick 後に
+                            // 観察者。遅延 1〜4・コンパレーター・ブロック越しで同じ。12/24 測定）。前は 3 tick 後に光っていて、
+                            // 観察者 → 粉 → リピーター → 粉 の時計が BDS より 2〜4 tick 速く回っていた
+                            if (0..6u8).any(|f| matches!(t.kind(w.get(side(p, f))), K::Observer { face, .. } if face == opp(f))) {
+                                self.task(self.now + 2, Task::Seen(p));
+                            }
                         } else {
                             self.put(t, w, p, r2);
                         }
@@ -1833,54 +1846,17 @@ impl Engine {
         let k = t.kind(r);
         if !matches!(k, K::Repeater { .. }) && self.rep_due.remove(&p).is_some() {
             // リピーターだった所が別の物になった: 予約が残っていると、毎回ここを見直し続ける
+            self.reps.remove(&p);
             self.rep_on_since.remove(&p);
         }
         match k {
             K::Repeater { on, inp, delay } => {
                 let locked = self.side_input(t, w, p, inp, true) > 0;
-                let res = 'e: {
-                    let input = self.back_input(t, w, p, inp) > 0;
-                    let mut out = on;
-                    if let Some(&d) = self.rep_due.get(&p) {
-                        if d <= now {
-                            self.rep_due.remove(&p);
-                            if !locked {
-                                out = !on;
-                            }
-                        } else {
-                            break 'e None;
-                        }
-                    }
-                    if locked {
-                        self.rep_due.remove(&p);
-                        break 'e (out != on).then(|| self.rep_state(w, r, out));
-                    }
-                    if input != out {
-                        let d = delay as u64;
-                        let mut at = now + 2 * (d - 1);
-                        if out {
-                            // 入ってから最低でも遅延の間は入れたまま
-                            let since = if out != on { now } else { self.rep_on_since.get(&p).copied().unwrap_or(0) };
-                            at = at.max(since + 2 * d);
-                        }
-                        if at <= now && out == on {
-                            out = input;
-                        } else {
-                            self.rep_due.insert(p, at);
-                        }
-                    }
-                    if out != on {
-                        if out {
-                            self.rep_on_since.insert(p, now);
-                        } else {
-                            self.rep_on_since.remove(&p);
-                        }
-                        break 'e Some(self.rep_state(w, r, out));
-                    }
-                    None
-                };
+                let input = self.back_input(t, w, p, inp) > 0;
+                let out = self.rep_eval(p, on, delay, locked, input);
+                let r2 = if out != on { self.rep_state(w, r, out) } else { r };
                 // 横から止められているか（locked。26.70 で増えた状態。見た目の横棒）も合わせる
-                let fixed = state::set(w.blocks(), res.unwrap_or(r), &[("locked", V::B(locked))]);
+                let fixed = state::set(w.blocks(), r2, &[("locked", V::B(locked))]);
                 (fixed != r).then_some(fixed)
             }
             K::Comparator { on, inp, sub } => {
@@ -1950,6 +1926,81 @@ impl Engine {
             }
             _ => None,
         }
+    }
+
+    /// リピーターを今の計算まで進めて、新しい出力を返す
+    fn rep_eval(&mut self, p: P, on: bool, delay: u8, locked: bool, input: bool) -> bool {
+        let now = self.now;
+        let due = self.rep_due.get(&p).copied();
+        if locked {
+            // 横から止められている間は変わらない。先に決まっていた変化は、その時刻にもまだ止められていれば捨てる
+            if due.is_none_or(|d| d <= now) {
+                self.rep_due.remove(&p);
+                self.reps.remove(&p);
+            }
+            return on;
+        }
+        let mut s = match self.reps.get(&p) {
+            Some(s) if s.delay == delay && s.on == on => *s,
+            _ => Self::rep_guess(on, delay, input, due, now),
+        };
+        // 最後に見てから今までの計算。その間の入力は同じ（変わった時は、必ずここへ来ている）。出力が変わる所から先へは進めない
+        for _ in 1..(now.saturating_sub(s.at) / 2).min(SETTLE) {
+            let mut f = s;
+            f.step(s.inp);
+            if f.on != on {
+                break;
+            }
+            s = f;
+        }
+        s.step(input);
+        s.at = now;
+        match s.next() {
+            Some(n) => self.rep_due.insert(p, now + 2 * n),
+            None => self.rep_due.remove(&p),
+        };
+        if s.settled() {
+            self.reps.remove(&p);
+        } else {
+            if self.reps.len() >= self.reps_max.max(1024) {
+                // 入力が変わらないまま落ち着いた分・壊された分
+                let still = &self.still;
+                self.reps.retain(|q, s| s.at + 2 * SETTLE >= now || still.contains_key(&chunk(*q)));
+                self.reps_max = self.reps.len() * 2;
+            }
+            self.reps.insert(p, s);
+        }
+        if s.on != on {
+            if s.on {
+                self.rep_on_since.insert(p, now);
+            } else {
+                self.rep_on_since.remove(&p);
+            }
+        }
+        s.on
+    }
+
+    /// 途中の状態を知らないリピーター（落ち着いている・外から置いた・遅延を変えた・版 10 までの保存を読んだ）。予約があれば、
+    /// そこで出力が変わる状態から続ける（版 10 まで: 入力が変わって (遅延-1) rt 後に変わる。短いパルスは、入ってから遅延 rt で切れる）
+    fn rep_guess(on: bool, delay: u8, input: bool, due: Option<u64>, now: u64) -> Rep {
+        let wait = 2 * (delay as u64 - 1);
+        let Some(d) = due.filter(|_| delay > 1) else { return Rep::steady(delay, on, now.saturating_sub(2)) };
+        let from = d.saturating_sub(wait);
+        let mut s = if on && from >= now {
+            // 延びている途中
+            Rep::steady(delay, false, from.saturating_sub(2 * delay as u64))
+        } else {
+            Rep::steady(delay, on, from)
+        };
+        let up = !s.on;
+        s.step(up);
+        // 出力がもう変わっているはずの所まで
+        while s.on != on && s.at + 2 < now {
+            s.step(false);
+            s.at += 2;
+        }
+        s.inp = if on { false } else { input };
+        s
     }
 
     fn rep_state(&self, w: &mut dyn World, r: u32, on: bool) -> u32 {
@@ -2350,6 +2401,13 @@ impl Engine {
                 row("repon", p, base(p), &v);
             }
         }
+        // 落ち着くまでの間の状態（何 tick 前の計算か・遅延・番号・出力・入力）。前の版は読み飛ばし、上の 2 つを使う
+        for (p, s) in &self.reps {
+            let v = base(p).saturating_sub(s.at);
+            if v <= 2 * SETTLE {
+                row("repst", p, base(p), &format!("{v} {} {} {} {}", s.delay, s.st(), s.on as u8, s.inp as u8));
+            }
+        }
         for (p, d) in &self.lamp_off {
             row("lamp", p, base(p), &d.saturating_sub(base(p)));
         }
@@ -2484,7 +2542,7 @@ impl Engine {
                     self.lamp_off.insert(p, at + v);
                     Task::LampOff(p)
                 }
-                "rep" | "repon" | "touch" | "view" | "cap" => {
+                "rep" | "repon" | "repst" | "touch" | "view" | "cap" => {
                     let s = self.still.entry(chunk(p)).or_insert_with(|| Still { at: at + 1, ..Default::default() });
                     match f[0] {
                         "rep" => {
@@ -2492,6 +2550,11 @@ impl Engine {
                         }
                         "repon" => {
                             self.rep_on_since.insert(p, at.saturating_sub(v));
+                        }
+                        "repst" => {
+                            if let Some(s) = Rep::load(n(5) as u8, n(6) as u8, n(7) == 1, n(8) == 1, at.saturating_sub(v)) {
+                                self.reps.insert(p, s);
+                            }
                         }
                         "touch" => {
                             s.touch.entry(now_eval(at + v)).or_default().insert(p);

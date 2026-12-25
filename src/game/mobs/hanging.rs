@@ -819,6 +819,10 @@ pub struct Bds {
     /// 取り込んだ StorageKey（16 進）。止めるとき・保存のときに bds-actors-taken.txt へ
     taken: Vec<String>,
     taken_written: usize,
+    /// 別のスレッドで読んでいる途中（preload）
+    job: Option<std::thread::JoinHandle<Scanned>>,
+    /// 読み終わる前に読み込んだチャンク（次元, x, z）。読み終えたら Mobs::late_bds が取り込む
+    waiting: Vec<(i32, i32, i32)>,
 }
 
 pub const TAKEN_FILE: &str = "bds-actors-taken.txt";
@@ -980,28 +984,58 @@ pub fn preload(shared: &Shared) {
 }
 
 impl Bds {
-    fn load_all(&mut self, shared: &Shared) {
+    /// 記録を読み終えたか。別のスレッドでまだ読んでいれば、待たずに false。
+    /// 12/25 までは最初のチャンクを読むときに終わるのを待っていて、人がいるまま入れ替えると最初の tick が資源3 で 10 秒・
+    /// 資源2 で 4 秒止まっていた（落とし物の記録が 120 万個ある）。起動の時に読み始めていなければ、ここで読む
+    fn ready(&mut self, shared: &Shared) -> bool {
+        if self.loaded {
+            return true;
+        }
+        if self.job.is_none() {
+            let Some(root) = world_root(shared) else {
+                self.loaded = true;
+                return true;
+            };
+            match PRELOAD.lock().unwrap().take().filter(|(r, _)| *r == root) {
+                Some((_, h)) => self.job = Some(h),
+                None => {
+                    self.fill(scan(&root));
+                    return true;
+                }
+            }
+        }
+        if self.job.as_ref().is_some_and(|h| !h.is_finished()) {
+            return false;
+        }
+        let got = self.job.take().and_then(|h| h.join().ok()).flatten();
+        self.fill(got);
+        true
+    }
+
+    fn fill(&mut self, got: Scanned) {
         self.loaded = true;
-        let Some(root) = world_root(shared) else { return };
-        // 起動のときに読み始めたもの（preload）があればそれを待つ。無ければここで読む
-        let pre = PRELOAD.lock().unwrap().take().filter(|(r, _)| *r == root);
-        let got = match pre {
-            Some((_, h)) => h.join().ok().flatten(),
-            None => scan(&root),
-        };
         let Some((taken, pending)) = got else { return };
         self.taken_written = taken.len();
         self.taken = taken;
         self.pending = pending;
     }
 
+    /// 読み終わる前に読み込んだチャンクを 1 つ取り出す（まだ読んでいる途中なら None）
+    pub fn next_waiting(&mut self, shared: &Shared) -> Option<(i32, i32, i32)> {
+        if self.waiting.is_empty() || !self.ready(shared) {
+            return None;
+        }
+        self.waiting.pop()
+    }
+
     /// そのチャンクの BDS の絵画・結び目を出す。ほかのモブは NBT を返す（Mobs::load_chunk が 0x32 と同じく読み、
     /// 読めたら taken_mob で取り込み済みにする）
     pub fn take(m: &mut Mobs, shared: &Shared, cx: i32, cz: i32) -> Vec<(String, Compound)> {
-        if !m.bds.loaded {
-            m.bds.load_all(shared);
-        }
         let dim = crate::game::dim::current();
+        if !m.bds.ready(shared) {
+            m.bds.waiting.push((dim, cx, cz));
+            return vec![];
+        }
         let Some(list) = m.bds.pending.remove(&(dim, cx, cz)) else { return vec![] };
         let mut rest = vec![];
         for (sk, c) in list.unpack() {
@@ -1071,6 +1105,40 @@ mod bds_pack_tests {
         assert_eq!(out[0].0, hex(&0u64.to_le_bytes()));
         assert_eq!(out[999].0, hex(&999u64.to_le_bytes()));
         assert!(out.iter().all(|(_, c)| c.str("identifier") == Some("minecraft:item")));
+    }
+
+    /// 記録を読んでいる途中に読み込んだチャンクは待たずに空で返り、読み終えてから 1 回だけ出る（入れ替えのあとの最初の tick を止めない）
+    #[test]
+    fn chunk_loaded_while_reading_is_taken_later() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let mut c = Compound::default();
+        c.insert("identifier", crate::proto::nbt::Value::String("minecraft:item".into()));
+        let mut p = Packed::default();
+        p.push(&7u64.to_le_bytes(), &crate::proto::nbt::to_bytes(crate::proto::nbt::Enc::LittleEndian, &c));
+        p.seal();
+        let mut m = Mobs::default();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        m.bds.job = Some(std::thread::spawn(move || {
+            wait.recv().unwrap();
+            Some((vec!["00".to_string()], HashMap::from([((0, 3, -4), p)])))
+        }));
+        let t = std::time::Instant::now();
+        assert!(Bds::take(&mut m, &sh, 3, -4).is_empty());
+        assert!(Bds::take(&mut m, &sh, 9, 9).is_empty());
+        assert!(m.bds.next_waiting(&sh).is_none() && t.elapsed() < std::time::Duration::from_millis(500));
+        go.send(()).unwrap();
+        while !m.bds.job.as_ref().unwrap().is_finished() {
+            std::thread::yield_now();
+        }
+        let mut got = vec![];
+        while let Some((d, x, z)) = m.bds.next_waiting(&sh) {
+            got.push(((d, x, z), Bds::take(&mut m, &sh, x, z).len()));
+        }
+        got.sort_unstable();
+        assert_eq!(got, vec![((0, 3, -4), 1), ((0, 9, 9), 0)]);
+        assert_eq!(m.bds.taken, vec!["00".to_string()]);
+        assert!(Bds::take(&mut m, &sh, 3, -4).is_empty());
     }
 
     /// KARO_TEST_WORLD=<KWF のワールド> cargo test --release bds_scan_world -- --ignored --nocapture

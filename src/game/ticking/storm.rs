@@ -2,7 +2,7 @@
 //! minecraft.wiki「Lightning」（統合版も同じと書いてある）: 動いているチャンク 1 つにつき、毎 tick 1/100,000 で 1 回。
 //! 場所はチャンクの中のでたらめな列のいちばん上。まわり 3 マスに空の見える生き物がいればその中の 1 つへ、
 //! 64 マス（統合版）の中に避雷針があればそこへ。雪・砂漠など雨の降らない所には落ちない。火はノーマル以上（mobs/lightning.rs）。
-//! 骨の馬の罠は、行動パックの仕組み（custom_ai/extra2.rs）が別にあるので、ここでは出さない。
+//! 骨の馬の罠は mobs/horse_trap.rs（避雷針に落ちた雷では出ない: wiki の Skeleton Horse）。
 use super::*;
 
 /// 避雷針が引き寄せる広さ（チャンク。64 マス）
@@ -33,7 +33,8 @@ pub fn tick(tk: &mut Tk, near: &[(i32, i32)]) {
     if !nature::rained_on(tk, [x, top, z]) {
         return;
     }
-    if let Some(rod) = rod_near(tk, [x, top, z]) {
+    let rod = rod_near(tk, [x, top, z]);
+    if let Some(rod) = rod {
         // BDS 1.26.70.3 12/22・bp/KaroRodC: 雷は針のマスの角（x・y・z の整数の所）に出る
         at = [rod[0] as f32, rod[1] as f32, rod[2] as f32];
     } else {
@@ -47,6 +48,9 @@ pub fn tick(tk: &mut Tk, near: &[(i32, i32)]) {
     }
     let mut m = std::mem::take(&mut tk.ents.mobs);
     crate::game::mobs::lightning::strike(&mut m, s, tk.sessions, tk.out, at, None);
+    if rod.is_none() {
+        crate::game::mobs::horse_trap::after_storm(&mut m, s, at);
+    }
     tk.ents.mobs = m;
     tk.forget();
 }

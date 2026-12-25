@@ -440,6 +440,11 @@ pub fn shoved_input(s: &mut Session, shared: &Shared, c: [f32; 3], ctick: u64) -
     if s.shoved.is_none() {
         stray_fix(s, shared, c, ctick);
     }
+    // 自分の画面だけで落ちていた人が、直しで床の上へ戻った。サーバーの体は床に立ったままなので、落ちた距離を数え直す
+    // （BDS 1.26.70.3 12/24・KaroEh1: 自分の画面で 3.4〜7.6 落ちてから戻された 3 人とも、落下の傷は無い）。戻らずに落ちた人の距離は残る
+    if s.push_line.stands_at().is_some() && !s.push_line.strayed(at) && at[1] > s.position[1] + 0.5 {
+        s.reset_fall();
+    }
     at
 }
 

@@ -4,7 +4,7 @@
 //! BDS 1.26.70.3 で測った（12/24 bp/KaroCs1・KaroCs2。燃やす・傷つける・水に沈める・人を 2.5〜9.5 先に立たせる、を 4〜10 体ずつ）:
 //! - 飲むかどうかは 6 tick ごとに決まる。上から順に、水の中 15%・燃えている 15%・傷がある 5%・11 以上先の相手がいる 25%。その効果が
 //!   もう付いていれば次を見る
-//! - 薬は 33 tick 持ち、32 tick 目に効く。その間は動かず、投げもしない。放して 5 tick 後からまた 6 tick ごとに決める。
+//! - 薬は 33 tick 持ち、32 tick 目に効く。その間は歩き出さず（歩いていたら遅く歩き続ける）、投げもしない。放して 5 tick 後からまた 6 tick ごとに決める。
 //!   持っている間は使っている印（flags 4）、効いた時に出来事 29。飲む音は送らない（bp/KaroCs4）
 //! - 飲んでいる間は、次に投げるまでの時計も止まる（bp/KaroCs5: 61 おきが、1 回飲むごとに 33 延びる）
 //! - 投げる薬: 8 以上先で鈍化が無ければ鈍化、体力 8 以上で毒が無ければ毒、3 以内で弱体化が無ければ 25% で弱体化、ほかは負傷
@@ -22,6 +22,8 @@ const USING: i64 = 1 << 4;
 /// 効くまで（tick）。放すのはその次
 const SIP: u64 = 32;
 const EVERY: u64 = 6;
+/// 飲みながら歩く速さ（0.75 の平方根）
+const SIP_PACE: f32 = 0.866;
 
 /// 飲み方の段（Act::Drink）
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -37,11 +39,9 @@ pub(super) fn drinking(m: &Mob) -> bool {
     m.ai.x.st == DRINKING
 }
 
-/// ai::think から。飲んでいる間は true（動かない・投げない）
+/// ai::think から。飲んでいる間は true（新しく歩き出さない・投げない）
 pub(super) fn think(m: &mut Mob, c: &mut Ctx, target: Option<&PlayerView>) -> bool {
     if m.ai.x.st == DRINKING {
-        m.ai.goal = None;
-        m.ai.path.clear();
         // 投げる時計は止まる（think の頭で 1 減った分を戻す）
         if m.ai.attack_cd > 0 {
             m.ai.attack_cd += 1;
@@ -76,8 +76,12 @@ pub(super) fn think(m: &mut Mob, c: &mut Ctx, target: Option<&PlayerView>) -> bo
     let Some(&(meta, ..)) = menu.iter().find(|p| p.2 && c.rng.f32() < p.1) else { return false };
     m.ai.x.st = DRINKING;
     m.ai.x.until = m.age + SIP;
-    m.ai.goal = None;
-    m.ai.path.clear();
+    // 歩き出してから飲み始めたら、その道を 4 分の 3 の速さで歩きながら飲む（speed_modifier -0.25。BDS 1.26.70.3 12/25 bp/KaroSho1: 遠くの人を追う間
+    // 4 tick に 0.54 → 0.40 → 効いて 0.78。前は 33 tick 立ち止まり、追うのが遅かった）。止まっている時に飲み始めたら、飲み終わるまで動かない
+    // KDS の歩く速さはこの数の 2 乗で効く（12/25 の測り: 0.75 を掛けると 0.30 になった）ので、平方根を掛ける
+    if let Some(g) = m.ai.goal.as_mut() {
+        g.1 *= SIP_PACE;
+    }
     c.actions.push(Action::New { mob: m.rid, act: newmob::Act::Drink(Sip::Hold(meta)) });
     true
 }

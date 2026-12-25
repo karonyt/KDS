@@ -2487,8 +2487,8 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, now: u64, 
             }
         }
     }
-    // 燃えているかまどのパチパチ（BDS: 火がついた次の tick と、そのあと 40〜100 tick ごと。12/8 撮った）。
-    // 溶鉱炉と燻製器は、公式の sounds.json に自分の音がある（間はかまどと同じとみた。測っていない）。12/25 までは、この 2 つは無音だった
+    // 燃えているかまどのパチパチ（BDS 1.26.70.3 12/25 bp/KaroMsP1: 火がついた次の tick と、そのあと 20〜100 tick ごと。3 種とも。前は 40〜100）。
+    // 溶鉱炉と燻製器は、公式の sounds.json に自分の音がある。12/25 までは、この 2 つは無音だった
     let voice = |n: &str| match n {
         "lit_furnace" => Some("block.furnace.lit"),
         "lit_blast_furnace" => Some("block.blastfurnace.fire_crackle"),
@@ -2501,7 +2501,7 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, now: u64, 
         let due = *bw.crackle.entry(p).or_insert(now + 1);
         if now >= due {
             let h = (now ^ (p[0] as u64).wrapping_mul(0x9E37_79B9) ^ (p[2] as u64).wrapping_mul(0x85EB_CA6B) ^ (p[1] as u64)).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
-            bw.crackle.insert(p, now + 40 + h % 61);
+            bw.crackle.insert(p, now + 20 + h % 81);
             out.broadcast(sessions, &sound(name, p, -1), None);
         }
     }

@@ -20,7 +20,7 @@
 //! - ラヴェジャーに乗る（12/7・Java の Raid と同じ）: 普通の難しさの波の数（5）の波はピリジャー、難しいの数（7）以上の波は
 //!   1 体目にエヴォーカー・ほかにヴィンディケーターが乗る（ride.rs の mob_riders）。
 //! - お祝い（12/7）: 勝ったあとの 10 秒、中心から 32 以内の村人が 1 秒ごとに跳ね、1/3 で花火を上げる（Java の CelebrateVillagersSurvivedRaid）。
-//!   負けたら残った襲撃者が跳ねて celebrate の声。
+//!   負けたら残った襲撃者が 30 秒、跳ねて celebrate の声（raider.rs）。
 
 use super::{send_to, Mobs, PlayerView};
 use crate::game::effects as fx;
@@ -261,7 +261,7 @@ fn ground(m: &mut Mobs, shared: &Shared, x: i32, z: i32) -> Option<[f32; 3]> {
 
 /// 1 tick ごと（mobs::tick から）。
 #[allow(clippy::too_many_arguments)]
-pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, difficulty: i32, players: &[PlayerView]) {
+pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, difficulty: i32, players: &[PlayerView], tick_dist: i32) {
     let _ = ents;
     let now = m.tick;
     let mut r = std::mem::take(&mut m.raids);
@@ -284,7 +284,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     }
     if now >= r.next_patrol {
         r.next_patrol = now + every(rng);
-        patrol(m, &mut r, shared, rng, difficulty, players, test_every.is_some());
+        patrol(m, &mut r, shared, rng, difficulty, players, test_every.is_some(), tick_dist);
     }
     // 不吉な予感を持つ人が村に入ったか（0.5 秒に 1 回。試練のスポナー（trial.rs）と同じ tick で、こちらが先: BDS 1.26.70.3 実測で、
     // 村と試練のスポナーの両方の条件を満たすと襲撃の予感になった）
@@ -649,8 +649,16 @@ fn spawn_wave(m: &mut Mobs, raid: &mut Raid, shared: &Shared, rng: &mut Rng, dif
     eprintln!("襲撃: 波 {}/{} に {} 体 {:?}", raid.wave, raid.total, raid.raiders.len(), at);
 }
 
+/// パトロールの出る列: 人から 24〜far マスの輪の中のどこか（広さに合わせて選ぶ。a・b は 0〜1 の乱数）
+fn patrol_at(feet: [f32; 3], far: f32, a: f32, b: f32) -> (i32, i32) {
+    let r = (24.0f32 * 24.0 + (far * far - 24.0 * 24.0) * a).sqrt();
+    let (s, c) = (b * std::f32::consts::TAU).sin_cos();
+    ((feet[0] + r * c).floor() as i32, (feet[2] + r * s).floor() as i32)
+}
+
 /// パトロールを湧かせる（force は試験用: 時刻と確率を見ない）。湧いた数。
-pub fn patrol(m: &mut Mobs, r: &mut Raids, shared: &Shared, rng: &mut Rng, difficulty: i32, players: &[PlayerView], force: bool) -> usize {
+#[allow(clippy::too_many_arguments)]
+pub fn patrol(m: &mut Mobs, r: &mut Raids, shared: &Shared, rng: &mut Rng, difficulty: i32, players: &[PlayerView], force: bool, tick_dist: i32) -> usize {
     if difficulty == 0 || !shared.body.gamerules.bool("domobspawning") {
         return 0;
     }
@@ -669,9 +677,9 @@ pub fn patrol(m: &mut Mobs, r: &mut Raids, shared: &Shared, rng: &mut Rng, diffi
         return 0;
     }
     let p = cand[rng.range(0, cand.len() as i32 - 1) as usize];
-    let sign = |rng: &mut Rng| if rng.range(0, 1) == 0 { -1.0 } else { 1.0 };
-    let x = (p.feet[0] + (24.0 + rng.range(0, 24) as f32) * sign(rng)).floor() as i32;
-    let z = (p.feet[2] + (24.0 + rng.range(0, 24) as f32) * sign(rng)).floor() as i32;
+    // 人から 24〜48 マス（spawn_rules/pillager_patrol.json の distance_filter）。シミュレーション距離 4 では、ほかの自然のモブと同じく 44 まで
+    // （44 より遠いとすぐ消える: mobs/mod.rs の fades）。前は東西と南北をべつべつに 24〜48 で選んでいて、34〜68 マス離れて出ていた（12/24）
+    let (x, z) = patrol_at(p.feet, 48.0f32.min(super::nether_spawn::reach_of(tick_dist)), rng.f32(), rng.f32());
     if r.is_village(shared, x >> 4, z >> 4) {
         return 0;
     }
@@ -682,6 +690,9 @@ pub fn patrol(m: &mut Mobs, r: &mut Raids, shared: &Shared, rng: &mut Rng, diffi
         let (bx, bz) = (at[0].floor() as i32 + rng.range(-2, 2), at[2].floor() as i32 + rng.range(-2, 2));
         let q = ground(m, shared, bx, bz).filter(|q| (q[1] - at[1]).abs() <= 2.0).unwrap_or(at);
         let rid = m.spawn(shared, def, q, rng.f32() * 360.0, false);
+        if let Some(x) = m.list.get_mut(&rid) {
+            x.ai.x.rm.patrol = true;
+        }
         if i == 0 {
             r.captains.insert(rid);
             if let Some(x) = m.list.get_mut(&rid) {
@@ -713,6 +724,17 @@ pub fn captain_died(r: &mut Raids, mob: &super::Mob, shared: &Shared, ents: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// パトロールは人から 24〜far マスの輪の中（マス目に切るぶん 1.5 まで外れる）
+    #[test]
+    fn patrol_ring() {
+        for i in 0..100 {
+            let (a, b) = (i as f32 / 100.0, (i * 37 % 100) as f32 / 100.0);
+            let (x, z) = super::patrol_at([100.5, 64.0, -30.5], 44.0, a, b);
+            let r = ((x as f32 - 100.5).powi(2) + (z as f32 + 30.5).powi(2)).sqrt();
+            assert!((22.5..=45.5).contains(&r), "{a} {b} {r}");
+        }
+    }
 
     #[test]
     fn village_gone_rules() {
@@ -762,15 +784,16 @@ fn celebrate(m: &mut Mobs, raid: &Raid, won: bool, shared: &Shared, sessions: &H
     let mut rockets = vec![];
     for r in who {
         let Some(x) = m.list.get_mut(&r) else { continue };
+        if !won {
+            // 勝った襲撃者は 30 秒祝う（raider.rs）
+            super::raider::celebrate(x, rng);
+            continue;
+        }
         if x.on_ground && x.mount.is_none() {
             x.vel[1] = 0.42;
         }
-        if won {
-            if rng.range(0, 2) == 0 {
-                rockets.push([x.pos[0], x.pos[1] + 1.0, x.pos[2]]);
-            }
-        } else {
-            send_to(out, &x.viewers, &super::said(x, "celebrate", x.pos));
+        if rng.range(0, 2) == 0 {
+            rockets.push([x.pos[0], x.pos[1] + 1.0, x.pos[2]]);
         }
     }
     let n = rockets.len();

@@ -38,11 +38,27 @@ fn potion(meta: u32) -> Option<i32> {
     T.get(meta as usize).copied().filter(|&x| x >= 0).map(|x| x as i32)
 }
 
+/// Potions の登録順の名前（26.3 の jar）
+#[rustfmt::skip]
+const POTIONS: [&str; 46] = [
+    "water", "mundane", "thick", "awkward", "night_vision", "long_night_vision", "invisibility", "long_invisibility",
+    "leaping", "long_leaping", "strong_leaping", "fire_resistance", "long_fire_resistance", "swiftness", "long_swiftness", "strong_swiftness",
+    "slowness", "long_slowness", "strong_slowness", "turtle_master", "long_turtle_master", "strong_turtle_master", "water_breathing", "long_water_breathing",
+    "healing", "strong_healing", "harming", "strong_harming", "poison", "long_poison", "strong_poison", "regeneration",
+    "long_regeneration", "strong_regeneration", "strength", "long_strength", "strong_strength", "weakness", "long_weakness", "luck",
+    "slow_falling", "long_slow_falling", "wind_charged", "weaving", "oozing", "infested",
+];
+
+/// 統合版のポーションの番号 → Java の名前（minecraft: なし）
+pub(crate) fn potion_name(meta: u32) -> Option<&'static str> {
+    POTIONS.get(potion(meta)? as usize).copied()
+}
+
 fn java_item(data: &JavaData, name: &str) -> Option<i32> {
     data.items.iter().position(|i| i.name == name || i.name.strip_prefix("minecraft:") == Some(name)).map(|i| i as i32)
 }
 
-fn tipped_arrow(data: &JavaData) -> Option<i32> {
+pub(crate) fn tipped_arrow(data: &JavaData) -> Option<i32> {
     static T: OnceLock<Option<i32>> = OnceLock::new();
     *T.get_or_init(|| java_item(data, "tipped_arrow"))
 }

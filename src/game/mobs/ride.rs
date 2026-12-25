@@ -392,6 +392,7 @@ pub fn mount(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, id: C
     m.rider = Some((id, s.runtime_id));
     m.rider_seen = s.position;
     m.driven_at = 0;
+    super::camel::mounted(m); // 座っているラクダは、乗るとすぐ立つ
     m.persistent = true;
     m.ai.goal = None;
     m.ai.path.clear();
@@ -1737,6 +1738,9 @@ pub fn mob_riders(m: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, out: &m
     }
     for r in gone {
         let x = m.list.get_mut(&r).unwrap();
+        if x.ai.jockey == 0 {
+            x.ai.jockey_seat = None; // クモの騎手（下）
+        }
         x.ai.ride_seat = None;
         x.ai.ride_order = 0;
         x.ai.ride_link = 0;
@@ -1805,6 +1809,12 @@ pub fn mob_riders(m: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, out: &m
     }
     for (_, r) in riders {
         let Some(v) = m.list.get(&r).and_then(|x| x.mount) else { continue };
+        // クモの騎手の席（jockey.rs）。読み直しのあとも
+        let spider = m.list.get(&v).zip(m.list.get(&r)).and_then(|(a, b)| super::jockey::spider_seat(&a.def().id, &b.def().id));
+        if let Some(x) = m.list.get_mut(&r).filter(|x| spider.is_some() && x.ai.jockey_seat != spider) {
+            x.ai.jockey_seat = spider;
+            x.meta_dirty = true;
+        }
         // ラクダハスクの席（前後 2 つ。more.rs）
         let husk = m.list.get(&v).zip(m.list.get(&r)).and_then(|(a, b)| super::more::seat(a, b));
         // rideable の席（ジョッキー・ラクダハスクは別）
@@ -1852,7 +1862,7 @@ pub fn mob_riders(m: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, out: &m
                 }
                 // 新しく見え始めた人へ（並びが変わったときの送り直しは上でまとめて）
                 x.ai.ride_link = ty;
-                let pkt = if seat.is_some() { pk::set_actor_link(v as i64, r as i64, ty, false, true) } else { pk::set_actor_link(v as i64, r as i64, ty, true, false) };
+                let pkt = if seat.is_some() || spider.is_some() { pk::set_actor_link(v as i64, r as i64, ty, false, true) } else { pk::set_actor_link(v as i64, r as i64, ty, true, false) };
                 let new: Vec<ConnId> = x.viewers.iter().copied().filter(|c| vviewers.contains(c) && !x.mount_sent.contains(c)).collect();
                 for c in new {
                     out.push(c, pkt.clone());
@@ -1868,6 +1878,10 @@ pub fn mob_riders(m: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, out: &m
                 }
                 x.mount_sent.clear();
                 x.mount = None;
+                if spider.is_some() {
+                    x.ai.jockey_seat = None;
+                    x.meta_dirty = true;
+                }
             }
         }
     }

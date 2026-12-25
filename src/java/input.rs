@@ -41,6 +41,8 @@ pub(crate) struct State {
     locks_sent: u32,
     /// 「付いている相手」を送った花火
     rockets: Vec<u64>,
+    /// 待ちの絵を送った独自の物の分類と、終わる tick（body.age）
+    cool: Vec<(&'static str, u64)>,
 }
 
 fn bit(f: u32) -> u128 {
@@ -551,6 +553,7 @@ fn finish(s: &mut Session, shared: &Shared) -> Resend {
 
 /// 毎 tick（mod.rs）: 壊す進みを数え、時間が来たら壊す
 pub(crate) fn tick(st: &mut State, s: &mut Session, shared: &Shared) -> Resend {
+    munch(s, shared);
     // 左手の物が替わった・倒れた: 使うのをやめる
     if st.off_use.is_some_and(|(_, id)| s.dead || s.inv.offhand.first().and_then(|x| x.as_ref()).is_none_or(|h| h.id != id)) {
         off_done(st, s, shared, false);
@@ -580,7 +583,7 @@ pub(crate) fn locks(st: &mut State, s: &Session, data: &JavaData) -> Option<W> {
     let still = s.input_locks & (LOCK_MOVEMENT | LOCK_LATERAL) != 0;
     let nojump = s.input_locks & (LOCK_MOVEMENT | LOCK_JUMP) != 0;
     let mut w = W::packet(data.pid("play", "clientbound", "CLIENTBOUND_UPDATE_ATTRIBUTES"));
-    w.varint(s.runtime_id as i32).varint(2);
+    w.varint(super::ents::eid(s.runtime_id)).varint(2);
     w.varint(26).f64(if still { 0.0 } else { 0.1 }).varint(0);
     w.varint(19).f64(if nojump { 0.0 } else { 0.42 }).varint(0);
     Some(w)
@@ -593,6 +596,45 @@ pub(crate) fn held_still(s: &Session, before: [f32; 3]) -> Option<[f32; 3]> {
     }
     let (dx, dz) = (s.position[0] - before[0], s.position[2] - before[2]);
     (dx * dx + dz * dz > 0.04).then_some(before)
+}
+
+// ---- 食べている・飲んでいる ----
+
+/// 食べる長さ len・残り left の tick に、音とかけらを出すか（Consumable.shouldEmitParticlesAndSounds）
+fn chews(len: u64, left: u64) -> bool {
+    len.saturating_sub(left) > (len as f32 * 0.21875) as u64 && left % 4 == 0
+}
+
+/// 食べている・飲んでいる間、まわりへ ActorEvent 57 を配る（data = 物の番号 << 16 | meta）。統合版の人は、本人のクライアントが送ってきた
+/// 57 を session.rs が配っている。Java のクライアントは送ってこないので、まわりに音もかけらも届いていなかった
+fn munch(s: &mut Session, shared: &Shared) {
+    let Some((start, id)) = s.body.using.filter(|_| !s.dead) else { return };
+    let foods = &shared.body.foods;
+    if !foods.by_id.contains_key(&id) && foods.milk != Some(id) && !matches!(shared.tables.name(id), "minecraft:potion" | "minecraft:ominous_bottle") {
+        return;
+    }
+    let Some(h) = s.inv.held().filter(|h| h.id == id) else { return };
+    let len = crate::game::survival::use_len(shared, h).max(0) as u64;
+    let done = s.body.age.saturating_sub(start);
+    if done < len && chews(len, len - done) {
+        let d = (id as i32) << 16 | (h.meta & 0xffff) as i32;
+        s.events.push(Event::Broadcast(crate::proto::packets::actor_event(s.runtime_id, 57, d)));
+    }
+}
+
+// ---- 独自の物の待ち時間 ----
+
+/// 独自の物（撃つ・投げる）の待ちが始まったら、その分類と長さを返す。統合版は自分のクライアントが絵を出すので、サーバーは何も送っていない
+pub(crate) fn cooled(st: &mut State, s: &Session, shared: &Shared) -> Option<(&'static str, u32)> {
+    let now = s.body.age;
+    st.cool.retain(|c| now < c.1);
+    let x = crate::game::bp::item::get(shared.tables.name(s.inv.held()?.id))?;
+    let (cat, len) = x.cooldown.as_ref()?;
+    if !crate::game::bp::item::cooling(s.runtime_id, x, now) || st.cool.iter().any(|c| c.0 == cat) {
+        return None;
+    }
+    st.cool.push((cat, now + *len as u64));
+    Some((cat, *len))
 }
 
 // ---- 花火 ----
@@ -608,7 +650,7 @@ pub(crate) fn rockets(st: &mut State, me: crate::nethernet::server::ConnId, rid:
         st.rockets.push(r.rid);
         let mut w = W::packet(data.pid("play", "clientbound", "CLIENTBOUND_SET_ENTITY_DATA"));
         // data 9 = DATA_ATTACHED_TO_TARGET（OptionalUnsignedInt: 値 + 1、無しは 0）
-        w.varint(r.rid as i32).u8(9).varint(OPT_UINT).varint(rid as i32 + 1).u8(0xff);
+        w.varint(super::ents::eid(r.rid)).u8(9).varint(OPT_UINT).varint(super::ents::eid(rid) + 1).u8(0xff);
         out.push(w);
     }
     out
@@ -616,3 +658,13 @@ pub(crate) fn rockets(st: &mut State, me: crate::nethernet::server::ConnId, rid:
 
 /// EntityDataSerializers の OPTIONAL_UNSIGNED_INT の番号（26.3。meta.rs の PARTICLES 17・VILLAGER 18 の次、POSE 20 の前）
 const OPT_UINT: i32 = 19;
+
+#[cfg(test)]
+mod tests {
+    /// 32 tick の食べ物は、残り 24 から 4 tick ごとに鳴る（使い始めの 7 tick は鳴らない）
+    #[test]
+    fn chewing_beats() {
+        let at: Vec<u64> = (0..32).rev().map(|d| 32 - d).filter(|&left| super::chews(32, left)).collect();
+        assert_eq!(at, [4, 8, 12, 16, 20, 24]);
+    }
+}

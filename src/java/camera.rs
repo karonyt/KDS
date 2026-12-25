@@ -92,7 +92,7 @@ fn set_camera(jp: &JP, data: &JavaData, id: i32) {
 /// 自分の目に戻す
 pub(crate) fn clear(fx: &mut Fx, jp: &JP, data: &JavaData) {
     if let Some(id) = fx.cam.id.take() {
-        set_camera(jp, data, jp.rid as i32);
+        set_camera(jp, data, super::ents::eid(jp.rid));
         super::fx::remove_entities(jp, data, &[id]);
     }
 }

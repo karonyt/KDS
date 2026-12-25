@@ -475,31 +475,34 @@ fn near_air(m: &Mob, c: &mut Ctx) -> Option<P> {
 /// （must_reach・additional_collision_buffer）。6 方向の 16 までにブロックのある所が先（navigate_around_surface）。1 回に 3 つ引く
 fn open_sky(m: &Mob, c: &mut Ctx) -> Option<[f32; 3]> {
     let at = here(m);
-    let mut spare = None;
+    let mut spare = vec![];
     for _ in 0..3 {
         let p = [at[0] + c.rng.range(-10, 10), at[1] + c.rng.range(-7, 7), at[2] + c.rng.range(-10, 10)];
         let to = p.map(|v| v as f32);
         if !in_home(m, to) || !physics::box_free(c.t, c.sh, [to[0], to[1] - 1.0, to[2]], 5.98, 5.98) {
             continue;
         }
-        let d = [to[0] - m.pos[0], to[1] - m.pos[1], to[2] - m.pos[2]];
-        let n = (dist2(to, m.pos).sqrt() / 2.0).ceil().max(1.0) as i32;
-        let way = (1..=n).all(|i| {
-            let q = [0, 1, 2].map(|a| m.pos[a] + d[a] * i as f32 / n as f32);
-            // 水は、体の底の四隅と真ん中で見る
-            let dry = [(0.0, 0.0), (-1.9, -1.9), (-1.9, 1.9), (1.9, -1.9), (1.9, 1.9)].iter().all(|o| !wet(c, cell([q[0] + o.0, q[1] + 0.1, q[2] + o.1])));
-            dry && physics::box_free(c.t, c.sh, q, 3.98, 3.98)
-        });
-        if !way {
-            continue;
-        }
         let near = SIDES.iter().any(|s| (1..=16).any(|k| c.t.block(c.sh, [p[0] + s[0] * k, p[1] + 2 + s[1] * k, p[2] + s[2] * k]) != c.sh.air));
-        if near {
+        if !near {
+            // 道を見るのは、ほかに行ける所が無かった時だけ（何も無い空で、3 つとも見ない。選ぶ所は同じ）
+            spare.push(to);
+        } else if sky_way(m, c, to) {
             return Some(to);
         }
-        spare = Some(to);
     }
-    spare
+    spare.into_iter().rev().find(|&to| sky_way(m, c, to))
+}
+
+/// 大人のハッピーガストの体のまま、to までまっすぐ行けるか（水と溶岩も通らない）
+fn sky_way(m: &Mob, c: &mut Ctx, to: [f32; 3]) -> bool {
+    let d = [to[0] - m.pos[0], to[1] - m.pos[1], to[2] - m.pos[2]];
+    let n = (dist2(to, m.pos).sqrt() / 2.0).ceil().max(1.0) as i32;
+    (1..=n).all(|i| {
+        let q = [0, 1, 2].map(|a| m.pos[a] + d[a] * i as f32 / n as f32);
+        // 水は、体の底の四隅と真ん中で見る
+        let dry = [(0.0, 0.0), (-1.9, -1.9), (-1.9, 1.9), (1.9, -1.9), (1.9, 1.9)].iter().all(|o| !wet(c, cell([q[0] + o.0, q[1] + 0.1, q[2] + o.1])));
+        dry && physics::box_free(c.t, c.sh, q, 3.98, 3.98)
+    })
 }
 
 // ---- 道 ----

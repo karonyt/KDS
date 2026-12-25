@@ -1337,6 +1337,7 @@ fn move_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize, running: bool) -> boo
                     m.meta_dirty = true;
                 }
                 m.ai.tempted = Some(p.id);
+                m.persistent = true; // 誘った動物は距離では消えない（ai.rs の tempt と同じ）
                 m.ai.look_at = Some(p.eye);
                 if d2(m.pos, p.feet) > 2.5 * 2.5 {
                     go(m, c, p.feet, *speed);

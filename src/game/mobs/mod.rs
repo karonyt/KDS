@@ -10,6 +10,8 @@
 
 pub mod thrown;
 mod aim;
+mod allay;
+mod camel;
 pub mod fishing;
 pub mod arrows;
 pub mod cloud;
@@ -26,6 +28,7 @@ pub mod barter;
 pub mod piglin;
 pub mod hull;
 pub mod bucket;
+pub mod memo;
 pub mod life;
 pub mod env;
 pub mod path;
@@ -60,6 +63,8 @@ pub mod vault_show;
 pub mod vlife;
 pub mod slime;
 pub mod swim;
+pub mod turtle;
+pub mod dolphin;
 pub mod golem;
 pub mod llama;
 pub mod npc;
@@ -69,11 +74,16 @@ pub mod ghast;
 pub mod blaze;
 pub mod evoker;
 pub mod witch;
+pub mod horse_trap;
+mod strider;
 pub mod vdoor;
 pub mod bp_gear;
 pub mod build;
 pub mod door_break;
+pub mod raider;
 pub mod ravager;
+pub mod goat;
+pub mod axolotl;
 pub mod mobfight;
 pub mod zhunt;
 pub mod jockey;
@@ -176,6 +186,8 @@ pub struct Ai {
     pub tempted: Option<ConnId>,
     /// 決まった振る舞いのモブの状態（newmob.rs）
     pub x: newmob::X,
+    pub goat: goat::Goat,
+    pub axo: axolotl::State,
     /// 子供のゾンビの仲間のジョッキー（jockey.rs。find_mount）: 0 = ちがう、1〜 = 乗る相手を探す（失敗の数 + 1）
     pub jockey: u8,
     /// 乗りに行く相手（モブ・その場所・向かい始めた tick）。ai::think がそこへ歩く
@@ -216,6 +228,8 @@ pub struct Mob {
     pub age: u64,
     /// 名前・コマンド・保存から = 遠くでも消えない
     pub persistent: bool,
+    /// 消えずに遠くにいる時間の数え始め（tick。0 = 次に見た時から。人から 32 マス以内にいるか、傷を受けると数え直す。fades）
+    far_since: u64,
     /// 洞窟で湧いた（上限を地上と分けて数える）
     pub cave: bool,
     pub name: Option<String>,
@@ -936,7 +950,7 @@ impl Mob {
         if d.id == "minecraft:goat" {
             // 角の数（BDS は大人 2。送らないとクライアントは角なしで描く）
             ty(w, 122, 2);
-            w.vari32(if self.is_baby() { 0 } else { 2 });
+            w.vari32(goat::horns(self));
         }
         if custom {
             // 見た目を選ぶ値（variant は上の 2 = self.variant。custom::refresh が表の値を入れる）
@@ -1232,6 +1246,46 @@ fn despawn_max(d: &MobDef) -> f32 {
     }
 }
 
+/// これより遠いとすぐ消える距離。server.properties の tick-distance（シミュレーション距離）で決まり、4 では 44、6 以上は 128
+/// （minecraft.wiki Mob_spawning の Bedrock の Despawning: "On simulation distance 4, mobs immediately despawn when they are more than 44 blocks
+/// from the nearest player."・"On simulation distances 6 and higher, … (2) more than 128 blocks from the nearest player."・
+/// "Fish despawn at a shorter distance, when they are more than 40 blocks from the nearest player on all simulation distances."）。
+/// BDS 1.26.70.3 で測った 12/24（距離 4）: 自然に湧いた敵は、いなくなった 18 体のうち 16 体が最後に見た距離 43.6〜43.9。人を 22 マス動かすと、
+/// 44 マスより遠くなった敵が次の tick で全部消えた。前は 128 マスだったので、湧かない所（44 より遠く）に敵がたまって上限をふさいでいた。
+/// 44 は自然に湧いた物だけ。keep（独自モブ・ボス・名札つき・人が乗っている）は前のまま。
+/// スクリプト・summon・スポーンエッグで出した物、テイムした物などは persistent なので、ここへ来ない
+fn despawn_far(d: &MobDef, tick_dist: i32, keep: bool) -> f32 {
+    let max = despawn_max(d);
+    // 種類ごとに決まった距離（魚 40・ブルートとゾグリン 54）は、シミュレーション距離では縮まない
+    if keep || d.custom.is_some() || max < 128.0 { max } else { nether_spawn::reach_of(tick_dist) }
+}
+
+/// 距離では消えない（自分の決まりで去る）。行商人は、帰る時（more.rs の trader_tick）か取引の在庫が無い時だけ、24 マスより遠いと消える
+/// （BDS 1.26.70 の wandering_trader.json の minecraft:despawn の filters。1.26.70.3 でも 60 マス離れて 2000 tick 消えなかった 12/24）。
+/// ヴィンディケーターとエヴォーカーは、襲撃の組（raid_despawn）でしか minecraft:despawn を持たない
+fn stays_far(d: &MobDef) -> bool {
+    d.custom.is_none() && matches!(d.id.as_str(), "minecraft:wandering_trader" | "minecraft:vindicator" | "minecraft:evocation_illager")
+}
+
+/// 自然に湧いたモブが、いま消えるか（20 tick に 1 回呼ぶ）: despawn_far より遠いとすぐ、32 マスより遠くに 30 秒いると 1 tick に 1/800。
+/// 30 秒は、32 マス以内に人が来るか傷を受けると数え直す（BDS の minecraft:despawn の min_range_inactivity_timer 30・
+/// min_range_random_chance 800。minecraft.wiki Mob_spawning の Bedrock: "1 in 800 chance to despawn on each game tick" は
+/// "if they have not taken damage for 30 seconds"）。
+fn fades(mob: &mut Mob, players: &[PlayerView], tick_dist: i32, now: u64, rng: &mut Rng) -> bool {
+    if mob.boss || mob.hang.is_some() || stays_far(mob.def()) {
+        return false;
+    }
+    let near2 = players.iter().map(|p| (0..3).map(|i| (p.feet[i] - mob.pos[i]).powi(2)).sum::<f32>()).fold(f32::MAX, f32::min);
+    let keep = mob.name.is_some() || mob.rider.is_some();
+    if near2 > despawn_far(mob.def(), tick_dist, keep).powi(2) {
+        return true;
+    }
+    if near2 <= 32.0 * 32.0 || mob.far_since == 0 {
+        mob.far_since = now.max(1);
+    }
+    now >= mob.far_since + 600 && rng.next() % 40 == 0
+}
+
 fn no_despawn(d: &MobDef) -> bool {
     d.custom.is_none() && NO_DESPAWN.contains(&d.id.as_str())
 }
@@ -1397,6 +1451,7 @@ impl Mobs {
             skin,
             age: 0,
             persistent: persistent || no_despawn(d),
+            far_since: 0,
             cave: false,
             name: None,
             sheared: false,
@@ -1504,6 +1559,7 @@ impl Mobs {
         if let Some(ev) = event {
             let b = door_break::on_spawn(&d.id, ev, &mut self.rng);
             self.list.get_mut(&rid).unwrap().door_break = b;
+            goat::born(self.list.get_mut(&rid).unwrap(), ev, &mut self.rng);
         }
         // 手の物・防具（gear.rs）。地域の難しさは defs.rs の regional（難易度で決まる）
         if !rolled.is_empty() || d.gear.as_ref().is_some_and(|g| g.pickup.is_some()) && event.is_some() {
@@ -1581,6 +1637,10 @@ impl Mobs {
             if let Some(m) = self.list.get(&rid) {
                 crate::script::events::mob_spawned(m, event.is_none());
             }
+        }
+        // 乗り手を連れて出るモブ・罠の骨の馬（jockey.rs）
+        if let Some(ev) = event.filter(|_| d.custom.is_none()) {
+            jockey::riders(self, shared, rid, ev);
         }
         rid
     }
@@ -1670,6 +1730,7 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
     }
     custom::save(m, &mut c);
     newmob::save(m, &mut c);
+    horse_trap::save(m, &mut c);
     // 子供・恋・鞍・飼い慣らし・種類・取引（BDS と同じ名前）
     c.insert("IsBaby", Value::Byte(m.is_baby() as i8));
     if m.is_baby() {
@@ -1738,12 +1799,17 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
     }
     vlife::save(m, &mut c);
     tame::save(m, &mut c);
+    goat::save(m, &mut c);
+    axolotl::save(m, &mut c);
     // 襲撃者（raid.rs）・エンダーマンの持つブロック
     if m.raid_id > 0 {
         c.insert("KaroRaid", Value::Int(m.raid_id as i32));
     }
     if m.captain {
         c.insert("KaroCaptain", Value::Byte(1));
+    }
+    if m.ai.x.rm.patrol {
+        c.insert("KaroPatrol", Value::Byte(1));
     }
     if let Some(b) = m.carried {
         c.insert("KaroCarried", Value::Int(b as i32));
@@ -1978,6 +2044,7 @@ impl Mobs {
         }
         custom::load(m, &c, &mut self.rng);
         newmob::load(m, &c);
+        horse_trap::load(m, &c);
         armor_stand::load(m, &c, &shared.tables);
         gear::load(m, &c, &shared.tables);
         piglin::loaded(m);
@@ -2099,6 +2166,7 @@ impl Mobs {
         vlife::load(m, &c);
         m.raid_id = c.int("KaroRaid").unwrap_or(0).max(0) as u32;
         m.captain = c.int("KaroCaptain") == Some(1);
+        m.ai.x.rm.patrol = c.int("KaroPatrol") == Some(1);
         m.carried = c.int("KaroCarried").map(|b| b as u32).filter(|b| shared.blocks.by_hash(*b).is_some());
         m.door_break = c.int("KaroBreakDoors").unwrap_or(0).clamp(0, 2) as u8;
         m.player_made = c.int("KaroPlayerMade").unwrap_or(0) != 0;
@@ -2147,6 +2215,8 @@ impl Mobs {
         }
         ride::refresh_body(m, &shared.tables);
         tame::load(m, &c);
+        goat::load(m, &c);
+        axolotl::load(m, &c);
         if let Some(Value::List(_, tags)) = c.get("Tags") {
             let t: Vec<String> = tags.iter().filter_map(|v| if let Value::String(s) = v { Some(s.clone()) } else { None }).collect();
             if !t.is_empty() {
@@ -2293,6 +2363,29 @@ impl Mobs {
             .map(|c| (None, c))
             .chain(bds.into_iter().map(|(sk, c)| (Some(sk), c)))
             .collect();
+        self.load_list(shared, cx, cz, list, &held);
+    }
+
+    /// BDS の記録を読み終える前に読み込んだチャンク（起動・入れ替えの直後だけ。hanging::Bds::ready）の BDS の分を、読み終えてから取り込む。
+    /// もう手放したチャンクは飛ばす（記録は残っているので、次に読み込んだときに出る）
+    fn late_bds(&mut self, shared: &Shared, t0: std::time::Instant, budget: std::time::Duration) {
+        while let Some((d, cx, cz)) = self.bds.next_waiting(shared) {
+            if !self.loaded.contains(&(d, cx, cz)) {
+                continue;
+            }
+            let _dim = crate::game::dim::enter(d);
+            let list: Vec<(Option<String>, Compound)> = hanging::Bds::take(self, shared, cx, cz).into_iter().map(|(sk, c)| (Some(sk), c)).collect();
+            if !list.is_empty() {
+                self.load_list(shared, cx, cz, list, &Default::default());
+            }
+            if t0.elapsed() >= budget {
+                return;
+            }
+        }
+    }
+
+    /// 記録のモブ・落とし物・矢などを出す（load_chunk・late_bds）。held = 入れ替えで引き継いで、もう手元にある落とし物
+    fn load_list(&mut self, shared: &Shared, cx: i32, cz: i32, list: Vec<(Option<String>, Compound)>, held: &std::collections::HashSet<u64>) {
         let mut keep = vec![];
         let mut n = 0;
         for (from_bds, mut c) in list {
@@ -2726,6 +2819,9 @@ impl Mob {
         let mut dmg = dmg;
         // ブリーズ（落下・投げ物）・丸まったアルマジロ（newmob.rs）
         if d.special != newmob::Special::None {
+            if allay::spares(self, hit) {
+                return 0.0;
+            }
             match newmob::damage(self, dmg, hit.cause) {
                 Some(x) if x > 0.0 => dmg = x,
                 // 丸まったアルマジロの傷 0: 体力は減らないが当たりはする（BDS 1.26.70.3 12/22: 素手・サボテンで出来事 2 と吹き飛び、
@@ -2789,6 +2885,7 @@ impl Mob {
         self.immune_until = self.age + 10;
         self.last_damage = self.last_damage.max(dmg);
         self.health -= left;
+        self.far_since = 0; // 消えるまでの 30 秒を数え直す（fades）
         if d.id == shulker::ID {
             shulker::hurt(self, false);
         }
@@ -2804,6 +2901,9 @@ impl Mob {
         }
         if d.bpx.is_some() {
             custom::hurt_note(self, hit);
+        }
+        if d.id == axolotl::ID {
+            axolotl::hurt(self, left, hit.cause);
         }
         if hit.player.is_none() && self.health > 0.0 {
             ai::env_panic(self, hit.cause);
@@ -4075,6 +4175,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             ents.forget_items(sessions, out, &gone);
         }
     }
+    m.late_bds(shared, t_load, LOAD_BUDGET);
     // 記録から読んだ落とし物を出す（同じ番号がもう出ていれば出さない。入れ替えで引き継いだ物と二重にしない）
     for (d, c) in std::mem::take(&mut m.found_items) {
         let _dim = crate::game::dim::enter(d);
@@ -4168,6 +4269,13 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             }
             continue;
         }
+        // 自然に湧いたものが消えるか（1 秒に 1 回）。下の「遠いモブは止める」と間引きより前に見る。前は間引きの後ろの now % 20 で見ていて、
+        // 24 マスより遠くで落ち着いているモブは番号が奇数だと一度も、48 マスより遠いと 4 体に 3 体が一度も見られず、消えずに残っていた。
+        // 残った分が全体の上限 200 をふさぎ、装置（湧くたびに倒す所）へ回る数が BDS の半分より少なかった（12/24）
+        if !mob.persistent && (now + rid) % 20 == 0 && fades(mob, players, tick_dist, now, &mut rng) {
+            gone.push(rid);
+            continue;
+        }
         let c = mob.chunk();
         if !near_set.contains(&(mob.dim, c.0, c.1)) && !shared.ws.in_ticking_area_in(mob.dim, c) {
             continue; // 遠いモブは止める
@@ -4202,8 +4310,12 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             && !mob.ai.lit
             // 嫌いな相手から離れている
             && mob.ai.x.scared == 0
+            // 突進・高跳びの途中のヤギ
+            && !goat::busy(mob)
             // 薬を飲んでいるウィッチ（BDS 1.26.70.3 12/24 bp/KaroCs2: 人から離れていても、どれも 33 tick で飲み終えた。間引くと 63 tick かかる）
             && !(witch::drinking(mob) && mob.def().id == witch::ID)
+            // 祝い・巡回の隊長・ラヴェジャーの咆哮（raider.rs）
+            && !raider::busy(mob)
             && mob.health > 0.0
             // 奈落の床で止まっているモブは間引かない（傷の間隔が 2 倍・4 倍に延びる）
             && !crate::world::terrain_gen::in_void(mob.pos[1])
@@ -4232,14 +4344,6 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         armor_stand::tick(mob, out);
         // クライアントが動かしている乗り物・レールの上のトロッコは、体の動きを使わない
         let driven = mob.rider.is_some() && mob.driven_at > 0 && mob.age < mob.driven_at + 10;
-        // 消える（自然に湧いたもの: 128 より遠いとすぐ、32 より遠いと 1/800）
-        if !mob.persistent && now % 20 == 0 {
-            let nearest = players.iter().map(|p| (0..3).map(|i| (p.feet[i] - mob.pos[i]).powi(2)).sum::<f32>()).fold(f32::MAX, f32::min).sqrt();
-            if nearest > despawn_max(d) || (nearest > 32.0 && rng.next() % 40 == 0) {
-                gone.push(rid);
-                continue;
-            }
-        }
         // モブと戦っている間は、相手のモブだけを人の形で見せる（mobfight.rs）
         let foe = mob.ai.foe.take();
         let seen: &[PlayerView] = foe.as_ref().map_or(&players[..], |f| &f[..]);
@@ -4477,6 +4581,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             // ファントム: 横の壁にぶつかったら急降下をやめて向きを変える（phantom.rs の glide）
             if let Some(f) = mob.ai.phantom.as_mut() {
                 f.wall = r.hit_wall;
+            }
+            if goat::busy(mob) {
+                goat::moved(mob, r.pos, r.hit_wall);
             }
             let landed = r.on_ground && !mob.on_ground;
             mob.pos = r.pos;
@@ -4771,6 +4878,15 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         if env::tick(mob, terrain, shared, &env::Near { vel: vel0, water, raining }, out) && !died.contains(&rid) {
             died.push(rid);
         }
+        if d.id == axolotl::ID {
+            let rained = |m: &Mob, t: &mut physics::Terrain| {
+                let p = [m.pos[0].floor() as i32, (m.pos[1] + 0.5).floor() as i32, m.pos[2].floor() as i32];
+                raining && m.dim == 0 && t.sky_top(shared, p[0], p[2]) < p[1] && !spawn::no_rain_at(shared, p)
+            };
+            if axolotl::tick(mob, now, water, |m| rained(m, &mut *terrain), out) && !died.contains(&rid) {
+                died.push(rid);
+            }
+        }
         if lava && d.families.iter().any(|f| f == "strider") {
             // ストライダーは溶岩に浮く（溶岩の面を歩く代わり）
             mob.vel[1] = mob.vel[1].max(0.06);
@@ -4986,7 +5102,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     bell::tick(&mut m, shared, out);
     vlife::tick(&mut m, shared, ents, sessions, out, &mut rng);
     // 襲撃・パトロール（raid.rs。襲撃が無く、不吉な予感の人もいなければ数を見るだけ）
-    raid::tick(&mut m, shared, ents, sessions, out, &mut rng, difficulty, &by_dim[0]);
+    raid::tick(&mut m, shared, ents, sessions, out, &mut rng, difficulty, &by_dim[0], tick_dist);
     evoker::tick(&mut m, ents, shared, sessions, out, &mut rng, difficulty);
     // アイアンゴーレム（golem.rs）・ファントム（phantom.rs）・ラヴェジャーに乗る襲撃者（ride.rs）
     golem::tick(&mut m, shared, sessions, out, &mut rng, &players, difficulty);
@@ -5003,6 +5119,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     phantom::tick(&mut m, shared, sessions, &mut rng, difficulty);
     // 子供のゾンビの仲間のジョッキー（jockey.rs。乗る相手を探す・乗り物を狙う相手へ向かわせる）
     jockey::tick(&mut m, &players);
+    horse_trap::tick(&mut m, shared, sessions, out, &players);
     // ボート・トロッコが、ふれたモブを乗せる（ride.rs）
     ride::resolve_links(&mut m);
     ride::pull_in(&mut m);
@@ -5010,6 +5127,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     vdoor::tick(&mut m, shared, sessions, out);
     door_break::tick(&mut m, shared, sessions, out, &mut rng);
     ravager::tick(&mut m, shared, ents, sessions, out, &mut rng);
+    goat::tick(&mut m, shared, ents, sessions, out, &mut rng, &players, difficulty);
     ride::follow(&m, sessions, out);
     ph.push(("生活・乗る", started.elapsed().as_micros()));
     // 新しいモブ・スカルク・トライアルチャンバー（newmob.rs）
@@ -5224,6 +5342,7 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
             let axe = mb.equipment.as_ref().is_some_and(|e| shared.tables.name(e.id).ends_with("_axe"));
             if crate::game::survival::try_block(s, shared, pos, dmg, axe) {
                 send_to(out, &viewers, &pk::animate(1, mob, 0.0));
+                ravager::blocked(m, mob, rng);
                 return;
             }
             let src = crate::game::survival::Source { key: "death.attack.mob", armour: true, resistance: true, fire: false, attacker: Some(format!("%entity.{}.name", d.id.trim_start_matches("minecraft:"))) };
@@ -6006,7 +6125,7 @@ fn column_floors(m: &mut Mobs, shared: &Shared, x: i32, z: i32, py: i32, rng: &m
         }
         out.push((x, if top > floor { rng.range(floor, top - 1) } else { top }, z, true, false));
         y = floor - 1;
-    } else if spawn::stand(t, shared, [x, top + 1, z], 2).is_some() && spawn::floor_ok(t, shared, [x, top, z]) && !t.is_water(shared, [x, top + 2, z]) {
+    } else if spawn::floor_at(t, shared, [x, top + 1, z]).is_some() && spawn::floor_ok(t, shared, [x, top, z]) && !t.is_water(shared, [x, top + 2, z]) {
         out.push((x, top + 1, z, false, false));
     }
     y = y.min(py + reach);
@@ -6019,7 +6138,7 @@ fn column_floors(m: &mut Mobs, shared: &Shared, x: i32, z: i32, py: i32, rng: &m
                 y -= 1;
             }
             out.push((x, y, z, true, true));
-        } else if spawn::stand(t, shared, [x, y, z], 2).is_some() && spawn::floor_ok(t, shared, [x, y - 1, z]) && !t.is_water(shared, [x, y + 1, z]) {
+        } else if spawn::floor_at(t, shared, [x, y, z]).is_some() && spawn::floor_ok(t, shared, [x, y - 1, z]) && !t.is_water(shared, [x, y + 1, z]) {
             out.push((x, y, z, false, false));
         }
         y -= 1;
@@ -6307,6 +6426,23 @@ mod generic_baby_tests {
     }
 }
 
+
+#[cfg(test)]
+mod despawn_tests {
+    /// 遠いとすぐ消える距離: シミュレーション距離 4 では 44、6 以上は 128。魚の 40・ゾグリンの 54 は縮まない。名札つきなどは距離 4 でも 128
+    #[test]
+    fn far_limit_by_simulation_distance() {
+        let t = super::tables();
+        let far = |id: &str, sim: i32, keep: bool| super::despawn_far(t.defs.iter().find(|d| d.id == id).unwrap(), sim, keep);
+        for (id, near, wide) in [("minecraft:zombie", 44.0, 128.0), ("minecraft:cod", 40.0, 40.0), ("minecraft:zoglin", 54.0, 54.0)] {
+            assert_eq!((far(id, 4, false), far(id, 6, false), far(id, 4, true)), (near, wide, wide), "{id}");
+        }
+        // 行商人・ヴィンディケーター・エヴォーカーは、距離では消えない
+        let stays = |id: &str| super::stays_far(t.defs.iter().find(|d| d.id == id).unwrap());
+        assert!(["minecraft:wandering_trader", "minecraft:vindicator", "minecraft:evocation_illager"].iter().all(|i| stays(i)));
+        assert!(!["minecraft:zombie", "minecraft:pillager", "minecraft:cow"].iter().any(|i| stays(i)));
+    }
+}
 
 #[cfg(test)]
 mod store_fail_tests {

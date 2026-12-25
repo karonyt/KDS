@@ -101,8 +101,14 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>,
     let rid = shared.next_entity_id();
     let (cx, cz) = (p[0] >> 4, p[2] >> 4);
     let viewers: HashSet<ConnId> = sessions.iter().filter(|(_, o)| o.state == State::InGame && o.wants_chunk_in(dim, cx, cz)).map(|(&i, _)| i).collect();
-    let f = Falling { rid, pos: [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], vel: [0.0, -0.0392, 0.0], block, dim, start_y: p[1] as f32, hurt, speleothem, age: 0, viewers, resumed: false };
+    let mut f = Falling { rid, pos: [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], vel: [0.0, -0.0392, 0.0], block, dim, start_y: p[1] as f32, hurt, speleothem, age: 0, viewers, resumed: false };
     send_to(out, &f.viewers, &add_packet(&f));
+    if !speleothem {
+        // 落ち始めた tick にもう 1 回動く（BDS 1.26.70.3 12/25・bp/KaroFb1: 出た時の高さは 99.97、1 マス下に置かれるのは 6 tick 後。
+        // 前は 7 tick 後）。下のマスは空いている（ticking/fall.rs の neighbour）。鍾乳石は測っていないので変えない
+        f.pos[1] += f.vel[1];
+        f.vel[1] = (f.vel[1] - 0.04) * 0.98;
+    }
     crate::script::events::other_spawned(rid, "minecraft:falling_block", f.pos, dim);
     m.falling.insert(rid, f);
     rid
@@ -288,6 +294,19 @@ mod tests {
         let mut y: Vec<(f32, bool)> = m.falling.values().map(|f| (f.pos[1] - (ground + 1) as f32, done.contains(&f.rid))).collect();
         y.sort_by(|a, b| a.0.total_cmp(&b.0));
         assert_eq!(y, [(0.0, true), (1.0, false), (2.0, false)]);
+    }
+
+    /// 1 マス落ちて着くのは、落ち始めた tick から数えて 6 tick 後（BDS 1.26.70.3・bp/KaroFb1）
+    #[test]
+    fn one_block_takes_six_ticks() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let ground = sh.flat.iter().map(|x| x.0).max().unwrap();
+        let sand = sh.blocks.default_of("minecraft:sand").unwrap().network_hash;
+        let mut m = Mobs::default();
+        spawn(&mut m, &sh, &HashMap::new(), &mut Outbox::new(), [4, ground + 2, 4], sand, None, false);
+        let n = (1..20).find(|_| !step(&mut m, &sh).is_empty());
+        assert_eq!(n, Some(6));
     }
 
     /// 引き継ぎのファイルを通しても、落ちている途中の物は同じ tick に同じ所へ同じ高さから着く

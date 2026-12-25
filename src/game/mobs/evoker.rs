@@ -171,11 +171,14 @@ pub(super) fn think(m: &mut Mob, c: &mut Ctx, target: Option<PlayerView>) {
     if m.ai.x.cast.is_some() {
         m.ai.goal = None;
         m.ai.path.clear();
-        m.ai.look_at = target.map(|p| p.eye).or(m.ai.look_at);
+        // 唱えている間は相手を向かない（BDS 1.26.70.3 12/24 bp/KaroCs3: 20 回見て 0 回。前は体ごと向けていた）
+        if target.is_some() {
+            m.ai.look_at = None;
+        }
         return;
     }
-    if let Some(p) = target {
-        m.ai.look_at = Some(p.eye);
+    if target.is_some() {
+        // 唱えていない間も向かない（BDS 1.26.70.3 12/25 bp/KaroSho1: 人が 2.5・7・12 先にいて、300 tick の間、歩く向きのほかは 1 度も回らない）
         ai::wander(m, c, 0.6);
     } else {
         ai::idle_walk(m, c, 0.6);

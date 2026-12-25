@@ -63,9 +63,12 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>, rng: &mut Rng) {
         }
         Brain::Animal | Brain::Idle => {
             // イルカは殴り返す（考えは mobfight.rs の think。BDS 1.26.70.3: 3・20 tick ごと）
-            if by.is_some() && d.id == "minecraft:dolphin" {
+            if by.is_some() && !m.is_baby() && d.id == "minecraft:dolphin" {
                 m.ai.target = by;
                 m.ai.angry_until = m.age + 500;
+                if let Some(p) = by {
+                    super::critters::broadcast_anger(m.rid, p, 16.0, m.pos);
+                }
             }
             if d.panic > 0.0 {
                 m.ai.panic_until = m.age + 60 + (rng.next() % 40);
@@ -117,6 +120,10 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>, rng: &mut Rng) {
                 if m.health > 0.0 && m.dead.is_none() {
                     super::critters::broadcast_anger(m.rid, p, 12.0, m.pos);
                 }
+            }
+            // ホグリンも 16 以内の仲間へ知らせる（hoglin.json の angry: broadcast_range 16・duration 10。BDS 1.26.70.3 12/24 bp/KaroRg4）
+            if let (Some(p), true) = (by, d.id == "minecraft:hoglin" && !m.is_baby() && m.health > 0.0 && m.dead.is_none()) {
+                super::critters::broadcast_anger(m.rid, p, 16.0, m.pos);
             }
         }
     }
@@ -204,6 +211,13 @@ pub(super) fn seen(m: &mut Mob, c: &mut Ctx, to: [f32; 3]) -> bool {
     !m.ai.x.hidden
 }
 
+/// 撃つ tick だけ、seen の前の答え（3 tick 前まで）でなく、もう 1 度線を引く。壁やボーダーの柱に隠れた直後の人へ 1 本撃っていた
+pub(super) fn in_view(m: &mut Mob, c: &mut Ctx, p: &PlayerView) -> bool {
+    let see = sees(c, m.eye(), p.eye);
+    m.ai.x.hidden = !see;
+    see
+}
+
 /// 気づく人（`range` の中でいちばん近い）。距離は足元から人の目まで（BDS 1.26.70.3 12/24 bp/KaroVis1）
 pub(super) fn find_player<'p>(m: &Mob, c: &mut Ctx<'p>, range: f32, must_see: bool) -> Option<&'p PlayerView> {
     let eye = m.eye();
@@ -240,6 +254,10 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
     }
     if m.ai.stun > 0 {
         m.ai.stun -= 1;
+    }
+    // ラヴェジャーの気絶と咆哮の間は動かない（ravager.rs）
+    if super::ravager::dazed(m) {
+        return;
     }
     // 乗り物・乗られているモブは自分で歩かない（ride.rs が動かす）
     if matches!(d.brain, Brain::Vehicle | Brain::Stand | Brain::Hang) || m.rider.is_some() {
@@ -279,6 +297,14 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
             c.actions.push(Action::Noise { mob: m.rid, name: "flop", at, named: true });
         }
         face(m);
+        return;
+    }
+    // 襲撃に勝った襲撃者（raider.rs）
+    if super::raider::cheering(m, c) {
+        face(m);
+        return;
+    }
+    if super::axolotl::think(m, c) || super::goat::think(m, c) {
         return;
     }
     super::avoid::think(m, c);
@@ -482,7 +508,12 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                 }
                 // カメの卵を踏みに行く（crops.rs の stomp_tick が選ぶ）
                 (None, _) if m.ai.x.egg.is_some() => super::crops::stomp(m, c),
-                _ => idle_walk(m, c, 0.8),
+                _ => {
+                    // 燃えているドラウンドは日陰へ・ヴィンディケーターの巡回の隊長（raider.rs）
+                    if !super::raider::shade(m, c) && !super::raider::patrol(m, c) {
+                        idle_walk(m, c, 0.8);
+                    }
+                }
             }
             // スライム・マグマキューブは跳んで進む（slime.rs）
             if super::slime::is_slime(m) {
@@ -500,13 +531,21 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                     } else if d.id == super::blaze::ID {
                         m.ai.attack_cd = super::blaze::first();
                     } else if m.ai.attack_cd == 0 && d.id != super::ghast::ID {
-                        m.ai.attack_cd = shot_gap(d, c, dist2(m.eye(), p.eye).sqrt());
+                        m.ai.attack_cd = shot_gap(d, c, dist2(m.eye(), p.eye).sqrt()) + FIRST;
                     }
                     m.ai.x.sight = 0;
                     m.ai.x.hidden = !d.must_see && !sees(c, m.eye(), p.eye);
                 }
             }
+            // 弓が無い・水の中では殴る（melee_mode。raider.rs）
+            let bare = if target.is_some() { super::raider::bare(m, c) } else { None };
             match target {
+                Some(p) if bare.is_some() => {
+                    if m.ai.xb > 0 {
+                        lower(m);
+                    }
+                    super::raider::hit_bare(m, c, &p, bare.unwrap_or(0.0));
+                }
                 Some(p) if d.id == super::ghast::ID => super::ghast::fight(m, c, &p),
                 None if d.id == super::ghast::ID => super::ghast::calm(m, c),
                 Some(p) if d.id == super::blaze::ID => super::blaze::fight(m, c, &p),
@@ -524,7 +563,7 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                     close_in(m, c, &p, range, see, crossbow_mob(d) && !m.ai.xb_loaded);
                     if crossbow_mob(d) {
                         crossbow_tick(m, c, &p, dist <= range && see);
-                    } else if dist <= range && see && m.ai.attack_cd == 0 {
+                    } else if dist <= range && see && m.ai.attack_cd == 0 && in_view(m, c, &p) {
                         m.ai.attack_cd = shot_gap(d, c, dist) + 1;
                         c.actions.push(Action::Shoot { mob: m.rid, to: chest(&p) });
                     }
@@ -537,8 +576,10 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                     if d.id == super::blaze::ID {
                         super::blaze::calm(m);
                     }
-                    // 昼の日なたでは日陰へ（flee_sun の簡単なもの: 歩き回る）
-                    idle_walk(m, c, 0.8);
+                    // 燃えていれば日陰へ（flee_sun）・巡回（raider.rs）
+                    if !super::raider::shade(m, c) && !super::raider::patrol(m, c) {
+                        idle_walk(m, c, 0.8);
+                    }
                 }
             }
         }
@@ -591,12 +632,9 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
             let p = target.unwrap();
             let dist = dist2(m.eye(), p.eye).sqrt();
             m.ai.look_at = Some(p.eye);
-            if dist > 12.0 {
-                go_to(m, c, p.feet, 1.0);
-            } else {
-                m.ai.goal = None;
-                m.ai.path.clear();
-            }
+            // 射程（64）の中では近づかない（BDS 1.26.70.3 12/24 bp/KaroRg4: 15〜33 先の人へ 60 tick で 0〜1 しか動かず、向くだけ）
+            m.ai.goal = None;
+            m.ai.path.clear();
             if dist <= 64.0 && m.ai.attack_cd == 0 && sees(c, m.eye(), p.eye) {
                 m.ai.attack_cd = 40;
                 c.actions.push(Action::Shoot { mob: m.rid, to: chest(&p) });
@@ -623,6 +661,8 @@ pub fn think(m: &mut Mob, c: &mut Ctx) {
                 // 前は道なしでまっすぐ向かい、壁や段にぶつかってその場で跳ね続け、近くのスライムにも着けなかった（12/16 運営）
                 let (to, sp) = m.ai.goal.unwrap();
                 go_to(m, c, to, sp);
+            } else if super::strider::to_lava(m, c) {
+                // 陸のストライダーは溶岩へ（strider.rs）
             } else {
                 look_near(m, c);
                 idle_walk(m, c, 0.6);
@@ -830,6 +870,16 @@ pub(super) fn face(m: &mut Mob) {
         m.head_yaw = rotlerp(m.head_yaw, m.yaw, 10.0);
     }
     let moving = m.vel[0] * m.vel[0] + m.vel[2] * m.vel[2] > 2.5e-7;
+    // 撃つ敵は、足を止めたら体もすぐ頭へそろう（BDS 1.26.70.3 12/25 bp/KaroSho1: スケルトン・ストレイ・ブレイズ・ウィッチは 8 tick のうちに相手の方へ。
+    // 前は 25 tick ほど 10 度ずれたまま。宙で揺れているブレイズは、体がずっと 75 度遅れていた）
+    // 怒ったラマも同じ。殴られて飛んでいる間は回らない
+    if !walking && m.ai.target.is_some() && m.ai.look_at.is_some() {
+        let d = m.def();
+        let aims = d.brain == Brain::Ranged && d.id != super::ghast::ID || d.brain == Brain::Animal && is_llama(&d.id);
+        if aims && (m.on_ground || d.id == super::blaze::ID) {
+            m.yaw = rotlerp(m.yaw, m.head_yaw, 30.0);
+        }
+    }
     if walking {
         // 体が大きく回った直後も、頭は 10 度ずつのまま（BDS 1.26.70.3 の記録: 体との差が 104 → 97、129 → 120 → 110 度と縮む。75 度へは飛ばない）
         m.ai.stable_head = m.head_yaw;
@@ -854,11 +904,11 @@ pub(super) fn face(m: &mut Mob) {
 /// 撃つ敵の足。続けて 1 秒見る（target_in_sight_time の既定。クロスボウのピグリンは 0.1 秒）までは、届く所（range）にいても近づき、
 /// そのあと止まる。クロスボウは込めている間（still）は歩かず、込め終わるたびに近づく（BDS 1.26.70.3 12/24 bp/KaroCs3: スケルトン・ストレイ・
 /// ボグド・パーチド・ウィッチは 6 先でも 13 先でも 1.73 歩いて止まり、略奪者は撃つたびに 3.4）。前は、射程の 4 分の 3 より近ければ歩かなかった。
-/// BDS は歩き出すまでに 7 tick ほどかかるので、歩く長さが同じになる 13 tick で止める
+/// 歩く長さが同じになる 19 tick で止める（12/25 bp/KaroCs3: 13 では、スケルトンの仲間とウィッチが 0.92・略奪者が 1.8 しか歩かなかった）
 pub(super) fn close_in(m: &mut Mob, c: &mut Ctx, p: &PlayerView, range: f32, see: bool, still: bool) {
     let d = m.def();
     m.ai.x.sight = if see && !still { m.ai.x.sight + 1 } else { 0 };
-    let walk = if d.id == "minecraft:piglin" { 2 } else { 13 };
+    let walk = if d.id == "minecraft:piglin" { 2 } else { 19 };
     if d.speed > 0.0 && !still && (dist2(m.eye(), p.eye) > range * range || m.ai.x.sight <= walk) {
         go_to(m, c, p.feet, 1.0);
     } else {
@@ -1001,12 +1051,16 @@ fn grudge_far(m: &mut Mob, c: &Ctx) {
         if p.targetable && d2 <= 16.0 * 16.0 {
             m.ai.target = Some(by);
         }
-    } else if d2 > r * r {
+    } else if d2 > (r + GRUDGE_EDGE).powi(2) {
         m.ai.target = None;
         m.ai.goal = None;
         m.ai.path.clear();
     }
 }
+
+/// 追う距離のおまけ（BDS 1.26.70.3 12/24 bp/KaroRg4: 人から 16.2 の仲間のオオカミ・ホグリン・シルバーフィッシュは来て、18 の仲間は来ない。
+/// 離れて忘れた距離も 16.5〜16.9・24.9・48.5・64.5〜64.8）
+const GRUDGE_EDGE: f32 = 0.5;
 
 /// ゾンビピグリンの怒りは、傷つけられて（仲間に知らされて）から 25 秒で終わる（minecraft:angry の duration 25 → calm_event）。
 /// BDS 1.26.70.3 12/24（bp/KaroTg2）: 傷つけた人が目の前に見えたままでも、501 tick 後に狙うのをやめて、そのあとも狙わなかった。
@@ -1037,10 +1091,19 @@ fn lost(m: &mut Mob, c: &mut Ctx, p: &PlayerView) -> bool {
     // ホグリンとゾグリンは 150）
     if m.ai.x.grudge == Some(p.id) && grudge(m).is_some() {
         match id {
+            // 忘れはしないが、見えないまま BLIND たつと向くのをやめる（out_of_mind）
+            "zombie" | "husk" | "vindicator" => {
+                if m.ai.x.seen_by != p.id || m.ai.x.seen_at == 0 || (c.tick + m.rid) % 5 == 0 && sees(c, m.eye(), p.eye) {
+                    (m.ai.x.seen_by, m.ai.x.seen_at) = (p.id, m.age);
+                }
+                return false;
+            }
             "creeper" | "endermite" | "spider" | "cave_spider" => {}
             "hoglin" | "zoglin" => forget = 150,
             _ => return false,
         }
+        // 遠さは grudge_far と同じ所まで（前は、知らされて来るホグリンが 16.2 先で忘れていた）
+        far += GRUDGE_EDGE;
     }
     // 突いている途中のヴェックスは忘れない（41 先からでも突き切る: vex.rs）
     if super::vex::charging(m) {
@@ -1066,6 +1129,28 @@ fn lost(m: &mut Mob, c: &mut Ctx, p: &PlayerView) -> bool {
         }
     }
     false
+}
+
+/// 傷つけてきた人が隠れたあと、ゾンビ・ハスク・ヴィンディケーターが向き続ける長さ（BDS 1.26.70.3 12/24 bp/KaroRg4: 220・260・250 tick）
+const BLIND: u64 = 240;
+
+/// 殴る相手がずっと見えないので、もう向かない（狙いは持ったまま。前は 900 tick たっても壁の向こうの人を向いていた）
+fn out_of_mind(m: &Mob, by: ConnId) -> bool {
+    m.ai.x.grudge == Some(by) && m.ai.x.seen_by == by && matches!(m.def().id.as_str(), "minecraft:zombie" | "minecraft:husk" | "minecraft:vindicator") && m.ai.x.seen_at > 0 && m.age.saturating_sub(m.ai.x.seen_at) > BLIND
+}
+
+/// 向くのをやめたあと: 時々ちがう方を見回す（壁の向こうの人は見ない）
+fn look_away(m: &mut Mob, c: &mut Ctx) {
+    if m.ai.look_until > m.age && m.ai.look_player.is_none() {
+        return;
+    }
+    m.ai.look_at = None;
+    m.ai.look_player = None;
+    if c.rng.next() % 50 == 0 {
+        let (e, a) = (m.eye(), (c.rng.f32() * 360.0).to_radians());
+        m.ai.look_at = Some([e[0] - a.sin() * 3.0, e[1], e[2] + a.cos() * 3.0]);
+        m.ai.look_until = m.age + 20 + c.rng.next() % 20;
+    }
 }
 
 /// 相手がいないとき: 歩き回る（独自モブで random_stroll が無ければ歩かない）
@@ -1107,6 +1192,11 @@ pub(super) fn tempt(m: &mut Mob, c: &mut Ctx) -> bool {
         }
         if before.is_some() != m.ai.tempted.is_some() {
             m.meta_dirty = true;
+        }
+        // 一度でも食べ物で誘った動物は、もう距離では消えない（minecraft.wiki Mob_spawning の Bedrock: 消えないモブの "tempted"。
+        // BDS 1.26.70.3 12/24: 自然に湧いた牛・豚・ニワトリに 4 秒見せて 64 マス離れると、4 体とも残った。触っていない 6 体はすぐ消えた）
+        if m.ai.tempted.is_some() {
+            m.persistent = true;
         }
     }
     let Some(p) = m.ai.tempted.and_then(|id| c.players.iter().find(|p| p.id == id)).cloned() else {
@@ -1329,8 +1419,12 @@ fn first_throw(m: &Mob, c: &Ctx, dist: f32) -> Option<u32> {
         "minecraft:drowned" => (dist > 5.0 || dist >= 3.0 && m.ai.x.props2[0] == 0) && drowned_thrower(m, c.sh),
         _ => false,
     };
-    throws.then(|| shot_gap(m.def(), c, dist))
+    throws.then(|| shot_gap(m.def(), c, dist) + FIRST)
 }
+
+/// 狙ってから 1 本目までは、間隔よりこれだけ長い（BDS 1.26.70.3 12/24 bp/KaroCs3・KaroAim1: スケルトン 4 種・ウィッチ・ブレイズの
+/// 1 本目が 65〜88 tick。足す前の KDS は 4、4 足すと 1 ずれた）
+pub(super) const FIRST: u32 = 3;
 
 /// 同じ決め方を番号から（出る前に手の物を決める: mod.rs の spawn_ex）
 pub(super) fn frostbite_ranged_rid(rid: u64) -> bool {
@@ -1398,7 +1492,7 @@ fn crossbow_tick(m: &mut Mob, c: &mut Ctx, p: &PlayerView, can_shoot: bool) {
     if m.ai.xb > 0 {
         lower(m);
     }
-    if m.ai.attack_cd == 0 && can_shoot {
+    if m.ai.attack_cd == 0 && can_shoot && in_view(m, c, p) {
         m.ai.xb_loaded = false;
         m.ai.xb_send = true;
         m.ai.x.lo &= !XB_CHARGED;
@@ -1423,7 +1517,11 @@ fn lower(m: &mut Mob) {
 
 pub(super) fn chase_and_hit_dmg(m: &mut Mob, c: &mut Ctx, p: &PlayerView, dmg: f32) {
     let d = m.def();
-    m.ai.look_at = Some(p.eye);
+    if out_of_mind(m, p.id) {
+        look_away(m, c);
+    } else {
+        m.ai.look_at = Some(p.eye);
+    }
     // melee_box_attack の届く範囲: 自分の箱を横に 0.8（horizontal_reach の既定）広げて、相手（人の幅 0.6）の箱と重なるか。
     // 丸ではなく四角（x と z を別々に比べる）。BDS 1.26.70.3 で鈍化 255 のモブを置いて測った（12/13）:
     // アイアンゴーレム（幅 1.4）は正面 1.80 で当たり 1.82 で当たらない・斜め 1.7/1.7（2.4）で当たる、ゾグリン（幅 1.4・高さ 1.4）も 1.80/1.85、
@@ -1665,7 +1763,7 @@ pub(super) fn random_spot(m: &Mob, c: &mut Ctx, r: i32, ry: i32) -> Option<[f32;
 }
 
 /// random_spot と同じ選び方で、away（離れる向き。横だけ）があれば、その反対の側にあたった回は捨てる（10 回のうちに数える）
-fn random_spot_away(m: &Mob, c: &mut Ctx, r: i32, ry: i32, away: Option<[f32; 2]>) -> Option<[f32; 3]> {
+pub(super) fn random_spot_away(m: &Mob, c: &mut Ctx, r: i32, ry: i32, away: Option<[f32; 2]>) -> Option<[f32; 3]> {
     let d = m.def();
     let behind = |dx: i32, dz: i32| away.is_some_and(|a| dx as f32 * a[0] + dz as f32 * a[1] < 0.0);
     if d.flies {
@@ -1736,7 +1834,7 @@ fn ways(m: &Mob, c: &Ctx, chase: bool) -> path::Ways {
         pref: d.bpx.as_deref().and_then(|x| x.parts.pref_path.as_ref()),
         opts: nav.map(|n| path::Opts::of(&n, c.sky >= 12 && n.avoid_sun)),
         // 村人は木の扉を通る道も探す（通る前に vdoor.rs が開ける）
-        doors: m.vl.is_some() || nav.is_some_and(|n| n.can_open_doors) || d.bpx.as_deref().is_some_and(|x| x.door_goals().0.is_some() || x.open_door == Some(true)) || chase && super::door_break::can_break(m, c.sh).is_some(),
+        doors: m.vl.is_some() || super::raider::opens_doors(d) || nav.is_some_and(|n| n.can_open_doors) || d.bpx.as_deref().is_some_and(|x| x.door_goals().0.is_some() || x.open_door == Some(true)) || chase && super::door_break::can_break(m, c.sh).is_some(),
         harm: path::avoids_harm(d),
         berry: path::berry_ok(d),
         wide: path::wide_of(bw),

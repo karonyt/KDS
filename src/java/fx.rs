@@ -293,6 +293,7 @@ pub(crate) fn lp_vec3(w: &mut W, v: [f64; 3]) {
 mod cat {
     pub const MASTER: i32 = 0;
     pub const BLOCK: i32 = 4;
+    pub const HOSTILE: i32 = 5;
     pub const NEUTRAL: i32 = 6;
     pub const PLAYER: i32 = 7;
 }
@@ -310,6 +311,11 @@ fn sound_id(fx: &mut Fx, jp: &JP, data: &JavaData, id: u32, category: i32, pos: 
 fn res_name(name: &str) -> String {
     let s: String = name.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || "_.-/:".contains(c) { c } else { '_' }).collect();
     if s.contains(':') { s } else { format!("minecraft:{s}") }
+}
+
+/// 統合版の待ち時間の分類 → Java の組（バニラの物は、物の名前がそのまま組になる。独自の物は rpack.rs が部品で付ける）
+pub(crate) fn cooldown_group(cat: &str) -> String {
+    if cat == "chorusfruit" { "minecraft:chorus_fruit".into() } else { res_name(cat) }
 }
 
 /// SOUND（登録に無い音: 名前のまま。Java のリソースパックが持っていれば鳴る）
@@ -643,7 +649,7 @@ fn eating(fx: &mut Fx, jp: &JP, data: &JavaData, shared: &Shared, rid: u64, d: i
         named_sound(fx, jp, data, drink.unwrap_or("entity.generic.eat"), cat::PLAYER, t.pos, vol, pitch);
     } else if is("fox") {
         let mut w = pk!(data, "CLIENTBOUND_ENTITY_EVENT");
-        w.i32(rid as i32).u8(45);
+        w.i32(super::ents::eid(rid)).u8(45);
         send(jp, w);
         named_sound(fx, jp, data, "entity.fox.eat", cat::NEUTRAL, t.pos, 1.0, 1.0);
     } else if let Some(i) = data.item_of(item, (d & 0xffff) as u32) {
@@ -863,7 +869,7 @@ pub(crate) fn handle(fx: &mut Fx, jp: &JP, data: &JavaData, shared: &Shared, p: 
                 let v = r.vec3()?;
                 if rid == jp.rid {
                     let mut w = pk!(data, "CLIENTBOUND_SET_ENTITY_MOTION");
-                    w.varint(rid as i32);
+                    w.varint(super::ents::eid(rid));
                     lp_vec3(&mut w, [v[0] as f64, v[1] as f64, v[2] as f64]);
                     send(jp, w);
                 }
@@ -964,7 +970,7 @@ pub(crate) fn handle(fx: &mut Fx, jp: &JP, data: &JavaData, shared: &Shared, p: 
                     _ => return Ok(false),
                 };
                 let mut w = pk!(data, "CLIENTBOUND_ANIMATE");
-                w.varint(rid as i32).u8(a);
+                w.varint(super::ents::eid(rid)).u8(a);
                 send(jp, w);
             }
             27 => {
@@ -1000,7 +1006,7 @@ pub(crate) fn handle(fx: &mut Fx, jp: &JP, data: &JavaData, shared: &Shared, p: 
                 // ウォーデンが振動を聞いた: 触角（TENDRILS_SHIVER 61）と音。統合版はどちらもクライアントが出す
                 if ev == 77 {
                     let mut w = pk!(data, "CLIENTBOUND_ENTITY_EVENT");
-                    w.i32(rid as i32).u8(61);
+                    w.i32(super::ents::eid(rid)).u8(61);
                     send(jp, w);
                     if let (Some(p), Some(id)) = (jp.ents.get(&rid).map(|t| t.pos), java_sound("entity.warden.tendril_clicks")) {
                         sound_id(fx, jp, data, id, cat::NEUTRAL, p, 5.0, 1.0);
@@ -1047,7 +1053,7 @@ pub(crate) fn handle(fx: &mut Fx, jp: &JP, data: &JavaData, shared: &Shared, p: 
                 }
                 if let Some(j) = entity_event(ev) {
                     let mut w = pk!(data, "CLIENTBOUND_ENTITY_EVENT");
-                    w.i32(rid as i32).u8(j);
+                    w.i32(super::ents::eid(rid)).u8(j);
                     send(jp, w);
                 }
             }
@@ -1073,14 +1079,27 @@ pub(crate) fn handle(fx: &mut Fx, jp: &JP, data: &JavaData, shared: &Shared, p: 
                 // 数: 落ちている物の中身の控え（ents.rs の Tracked.item は (番号 << 8 | 数) ^ (部品 << 32)。下 8 ビットが数）
                 let n = jp.ents.get(&item).map(|t| (t.item & 0xff) as i32).filter(|&n| n > 0).unwrap_or(1);
                 let mut w = pk!(data, "CLIENTBOUND_TAKE_ITEM_ENTITY");
-                w.varint(item as i32).varint(taker as i32).varint(n);
+                w.varint(super::ents::eid(item)).varint(super::ents::eid(taker)).varint(n);
                 send(jp, w);
+            }
+            31 => {
+                // MobEquipment: 魔女が薬を持った = 飲み始め（Witch.aiStep は持つのと同じ tick に鳴らす）。ほかは見た目の側（ents.rs）が送る
+                let rid = r.varu64()?;
+                let item = r.i16()?;
+                let witch = super::ents::jtype_pub(data, "witch");
+                if let Some(p) = jp.ents.get(&rid).filter(|t| Some(t.ty) == witch).map(|t| t.pos) {
+                    if shared.tables.name(item) == "minecraft:potion" {
+                        let pitch = 0.8 + fx.f() * 0.4;
+                        named_sound(fx, jp, data, "entity.witch.drink", cat::HOSTILE, p, 1.0, pitch);
+                    }
+                }
+                return Ok(false);
             }
             176 => {
                 let item = r.string()?;
                 let ticks = r.vari32()?;
                 let mut w = pk!(data, "CLIENTBOUND_COOLDOWN");
-                w.string(&res_name(&item)).varint(ticks.max(0));
+                w.string(&cooldown_group(&item)).varint(ticks.max(0));
                 send(jp, w);
             }
             13 => {
@@ -1098,7 +1117,7 @@ pub(crate) fn handle(fx: &mut Fx, jp: &JP, data: &JavaData, shared: &Shared, p: 
                 let uid = r.vari64()?;
                 if let Some(i) = fx.bolts.iter().position(|b| b.0 as i64 == uid) {
                     fx.bolts.remove(i);
-                    remove_entities(jp, data, &[uid as i32]);
+                    remove_entities(jp, data, &[super::ents::eid(uid as u64)]);
                     return Ok(true);
                 }
                 return Ok(false);
@@ -1121,7 +1140,7 @@ fn spawn_bolt(fx: &mut Fx, jp: &JP, data: &JavaData, id: u64, pos: [f32; 3]) {
     uuid[..8].copy_from_slice(&fx.rand().to_be_bytes());
     uuid[8..].copy_from_slice(&id.to_be_bytes());
     let mut w = pk!(data, "CLIENTBOUND_ADD_ENTITY");
-    w.varint(id as i32).uuid(&uuid).varint(78);
+    w.varint(super::ents::eid(id)).uuid(&uuid).varint(78);
     w.f64(pos[0] as f64).f64(pos[1] as f64).f64(pos[2] as f64).u8(0).u8(0).u8(0).u8(0).varint(0);
     send(jp, w);
     fx.bolts.push((id, fx.tick + 40, fx.tick));

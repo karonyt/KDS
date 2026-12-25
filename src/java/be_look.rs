@@ -53,6 +53,8 @@ enum K {
     Vault,
     Statue,
     Sulfur,
+    Sign,
+    HangingSign,
 }
 
 struct Tab {
@@ -93,6 +95,10 @@ fn tab(data: &JavaData) -> &'static Tab {
                 K::Bed
             } else if n == "flower_pot" {
                 K::FlowerPot
+            } else if n.ends_with("_hanging_sign") {
+                K::HangingSign
+            } else if n.ends_with("_sign") {
+                K::Sign
             } else if n.ends_with("_shelf") {
                 K::Shelf
             } else if n.ends_with("copper_golem_statue") {
@@ -334,6 +340,20 @@ fn item_nbt(data: &JavaData, c: &Compound) -> Option<Vec<(String, Nbt)>> {
     if let Some(col) = tag.and_then(|t| t.int("customColor")) {
         parts.push(("minecraft:dyed_color".into(), Nbt::Int((col & 0xFF_FFFF) as i32)));
     }
+    // 薬の色（効能付きの矢は、統合版では矢の値で分かれる）
+    let meta = c.int("Damage").unwrap_or(0) as u32;
+    let mut id = id;
+    let kind = match name.trim_start_matches("minecraft:") {
+        "potion" | "splash_potion" | "lingering_potion" => super::comp_more::potion_name(meta),
+        "arrow" if meta > 0 => {
+            id = super::comp_more::tipped_arrow(data).map_or(id, |t| t as _);
+            super::comp_more::potion_name(meta - 1)
+        }
+        _ => None,
+    };
+    if let Some(p) = kind {
+        parts.push(("minecraft:potion_contents".into(), Nbt::Compound(vec![("potion".into(), Nbt::Str(format!("minecraft:{p}")))])));
+    }
     let java = data.items.get(id as usize)?.name.trim_start_matches("minecraft:");
     let mut v = vec![("id".to_string(), Nbt::Str(format!("minecraft:{java}"))), ("count".to_string(), Nbt::Int(count))];
     if !parts.is_empty() {
@@ -374,6 +394,14 @@ fn brushable_nbt(data: &JavaData, be: Option<&Compound>) -> Nbt {
         v.push(("hit_direction".to_string(), Nbt::Int(d as i32)));
     }
     Nbt::Compound(v)
+}
+
+/// コンジット: 攻撃している相手（UUID。相手へ流れる粒の行き先）。目が開くかは、クライアントがまわりの枠の数で決める
+fn conduit_nbt(be: &Compound) -> Nbt {
+    let Some(t) = be.int("Target").filter(|&t| t > 0) else { return Nbt::Compound(vec![]) };
+    let u = super::ents::uuid_of(t as u64);
+    let ints = u.chunks(4).map(|c| Nbt::Int(i32::from_be_bytes([c[0], c[1], c[2], c[3]])));
+    Nbt::Compound(vec![("Target".into(), Nbt::List(ints.collect()))])
 }
 
 /// トライアルスポナーの中で回るモブ
@@ -420,6 +448,10 @@ pub(crate) fn java(data: &JavaData, st: u32, be: Option<&Compound>) -> Option<(i
         // 姿は状態（fix）
         K::Statue => (47, empty()),
         K::Sulfur => (48, empty()),
+        // 中身のある看板は blockent.rs。ここは、実体の無い看板（地形や構造物の物・壊れたデータ）が透明にならないため
+        K::Sign | K::HangingSign if be.is_some_and(|b| super::blockent::java(b).is_some()) => return None,
+        K::Sign => (super::blockent::SIGN, empty()),
+        K::HangingSign => (super::blockent::HANGING_SIGN, empty()),
         K::None | K::Bed | K::FlowerPot => return None,
     })
 }
@@ -433,6 +465,7 @@ pub(crate) fn from_update(data: &JavaData, be: &Compound) -> Option<(i32, Nbt)> 
         "Shelf" => (39, shelf_nbt(data, b)),
         "BrushableBlock" => (40, brushable_nbt(data, b)),
         "DecoratedPot" => (41, pot_nbt(b)),
+        "Conduit" => (25, conduit_nbt(be)),
         "TrialSpawner" => (43, trial_nbt(b)),
         "Vault" => (44, vault_nbt(data, b)),
         _ => return None,
@@ -534,6 +567,8 @@ mod tests {
             ("vault", 44),
             ("waxed_copper_golem_statue", 47),
             ("potent_sulfur", 48),
+            ("oak_wall_sign", 7),
+            ("oak_wall_hanging_sign", 8),
         ] {
             assert_eq!(java(&d, st(n), None).map(|x| x.0), Some(ty), "{n}");
         }
@@ -548,6 +583,41 @@ mod tests {
         let g = st("copper_golem_statue");
         be.insert("Pose", Value::Int(3));
         assert_eq!(fix(&d, &sh, [0; 3], g, Some(&be)), g + 24);
+    }
+
+    /// 中身のある看板は blockent.rs だけが出す（二重に入れない）・コンジットの相手・薬の色
+    #[test]
+    fn signs_conduit_and_potions() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let d = JavaData::load(&sh.blocks);
+        let sign = d.blocks[tab(&d).by_name["oak_sign"]].default;
+        let mut be = Compound::new();
+        be.insert("id", Value::String("Sign".into()));
+        assert!(super::super::blockent::java(&be).is_some() && java(&d, sign, Some(&be)).is_none());
+        assert_eq!(java(&d, sign, None).map(|x| x.0), Some(7));
+
+        let mut c = Compound::new();
+        c.insert("Target", Value::Long(-1));
+        assert!(matches!(conduit_nbt(&c), Nbt::Compound(v) if v.is_empty()));
+        c.insert("Target", Value::Long(7));
+        assert!(matches!(conduit_nbt(&c), Nbt::Compound(v) if matches!(&v[0].1, Nbt::List(l) if l.len() == 4)));
+
+        let name = |item: &str, meta: i16| {
+            let mut c = Compound::new();
+            c.insert("Name", Value::String(item.into()));
+            c.insert("Count", Value::Byte(1));
+            c.insert("Damage", Value::Short(meta));
+            let mut raw = vec![];
+            Nbt::Compound(item_nbt(&d, &c).unwrap()).write(&mut raw);
+            String::from_utf8_lossy(&raw).into_owned()
+        };
+        // 統合版の 21 は治癒・25 は毒。効能付きの矢は 1 つずれる
+        assert!(name("minecraft:potion", 21).contains("minecraft:healing"));
+        assert!(name("minecraft:splash_potion", 25).contains("minecraft:poison"));
+        let a = name("minecraft:arrow", 26);
+        assert!(a.contains("minecraft:tipped_arrow") && a.contains("minecraft:poison"));
+        assert!(!name("minecraft:arrow", 0).contains("potion_contents"));
     }
 
     /// 棚の物: 空の枠は飛ばし、エンチャントした物は光らせる

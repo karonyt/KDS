@@ -18,11 +18,11 @@ thread_local! {
 #[derive(Default)]
 pub struct Terrain {
     /// 読んだブロックの覚え（tick をまたいで持つ。変わった所だけ sync で忘れる）
-    pub(super) memo: crate::game::redstone::kind::Map<[i32; 3], u32>,
+    pub(super) memo: super::memo::Memo,
     /// 1 層目が水でないマスの「中が水か」（昆布・海草・2 層目が水）の覚え。memo と一緒に忘れる
-    wet: crate::game::redstone::kind::Map<[i32; 3], bool>,
+    wet: super::memo::Memo,
     /// 水の流れを見るときのマス（2 層目の水も合わせた fluid_push::merge）の覚え。memo と一緒に忘れる
-    fl: crate::game::redstone::kind::Map<[i32; 3], u32>,
+    fl: super::memo::Memo,
     /// 列ごとの「空をさえぎるいちばん上のブロック」の y（日光・空の光）。ときどき消す
     sky: crate::game::redstone::kind::Map<(i32, i32), i32>,
     pub reads: u64,
@@ -57,7 +57,7 @@ impl Terrain {
     pub fn sync(&mut self, w: Option<&crate::world::source::KwfWorld>) {
         let Some(w) = w else { return };
         // 膨らみすぎたら全部忘れる（遠くへ行ったモブの跡など）
-        if self.memo.len() > 300_000 {
+        if self.memo.full() {
             self.clear();
         }
         match self.seen {
@@ -111,7 +111,7 @@ impl Terrain {
         self.sky.clear();
     }
     pub fn block(&mut self, sh: &Shared, p: [i32; 3]) -> u32 {
-        if let Some(&h) = self.memo.get(&p) {
+        if let Some(h) = self.memo.get(p) {
             return h;
         }
         self.reads += 1;
@@ -132,7 +132,7 @@ impl Terrain {
         if h == sh.air || matches!(sh.body.kinds.get(&h), Some(Kind::Water(_))) {
             return h;
         }
-        if let Some(&v) = self.fl.get(&p) {
+        if let Some(v) = self.fl.get(p) {
             return v;
         }
         let v = match sh.world().and_then(|w| w.layers_at(p, &sh.blocks, sh.air, sh.fallback_block)) {
@@ -194,12 +194,12 @@ impl Terrain {
         if h == sh.air {
             return false;
         }
-        if let Some(&v) = self.wet.get(&p) {
-            return v;
+        if let Some(v) = self.wet.get(p) {
+            return v != 0;
         }
         let v = sh.blocks.by_hash(h).is_some_and(|b| matches!(b.name.as_str(), "minecraft:kelp" | "minecraft:seagrass"))
             || sh.world().and_then(|w| w.layers_at(p, &sh.blocks, sh.air, sh.fallback_block)).is_some_and(|(_, l1)| matches!(sh.body.kinds.get(&l1), Some(Kind::Water(_))));
-        self.wet.insert(p, v);
+        self.wet.insert(p, v as u32);
         v
     }
     /// 体が通れる（箱が無く、溶岩・火でない）。箱はモブの体の箱（walk_boxes）で見る。
@@ -614,6 +614,10 @@ fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], up: f32, out:
         for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
             for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
                 let h = t.block(sh, [x, y, z]);
+                // 空気には箱が無い（体のまわりのほとんど。大きなモブは 1 回に 200 マスほど見る）
+                if h == sh.air {
+                    continue;
+                }
                 let conn = conn_of(sh, h);
                 // 足場の上の板は、体の下の面がその上（板の上面より上）にあるときだけ当たる（下・中・横からは素通り）
                 let bxs = t.walk_boxes(sh, [x, y, z]);
@@ -1011,10 +1015,14 @@ pub fn box_free(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32) -> 
     r(0).all(|x| {
         r(2).all(|z| {
             r(1).all(|y| {
+                // 空気のマス（飛ぶモブの行き先と道はほとんどこれ）は、ここで済ませる。覚えを引くのは 1 マス 1 回
+                let bxs = t.walk_boxes(sh, [x, y, z]);
+                if bxs.is_empty() {
+                    return true;
+                }
                 let o = [x as f32, y as f32, z as f32];
-                let n = t.walk_boxes(sh, [x, y, z]).len();
-                let corner = corner_boxes(t, sh, [x, y, z], n);
-                !corner.as_deref().unwrap_or(t.walk_boxes(sh, [x, y, z])).iter().any(|c| (0..3).all(|i| b[i] < o[i] + c[i + 3] - 1e-3 && b[i + 3] > o[i] + c[i] + 1e-3))
+                let corner = corner_boxes(t, sh, [x, y, z], bxs.len());
+                !corner.as_deref().unwrap_or(bxs).iter().any(|c| (0..3).all(|i| b[i] < o[i] + c[i + 3] - 1e-3 && b[i + 3] > o[i] + c[i] + 1e-3))
             })
         })
     })

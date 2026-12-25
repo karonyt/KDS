@@ -1517,7 +1517,6 @@ fn copied_ring_clocks_run() {
 /// 観察者が粉の変わりを見て光るまで（BDS 1.26.70.3。12/24 測定）: リピーター・コンパレーターの先の粉は、それが入って（切れて）から 5 tick 後
 /// （粉のブロックが変わるのが 2 tick 後）。リピーターそのものを見ていれば 3 tick 後。前は粉も 3 tick 後だった
 #[test]
-#[ignore = "先の粉を見る観察者の 5 tick は、リピーターの決まりと一緒に入れる"]
 fn observer_sees_diode_wire_like_bds() {
     let comp = b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("west"))]);
     let obs = b("observer", &[("minecraft:facing_direction", V::S("west"))]);
@@ -1548,7 +1547,6 @@ fn observer_sees_diode_wire_like_bds() {
 
 /// たいまつの先の粉も同じ（BDS 1.26.70.3: たいまつが消えて（点いて）から、見ている観察者は 3 tick 後、先の粉を見ている観察者は 5 tick 後。12/24 測定）
 #[test]
-#[ignore = "先の粉を見る観察者の 5 tick は、リピーターの決まりと一緒に入れる"]
 fn observer_sees_torch_wire_like_bds() {
     let obs = b("observer", &[("minecraft:facing_direction", V::S("west"))]);
     for (mid, want) in [(vec![], 3), (vec![wire()], 5), (vec![wire(), wire()], 5)] {
@@ -1573,7 +1571,6 @@ fn observer_sees_torch_wire_like_bds() {
 /// 観察者 → 粉 → 部品 → 粉 の輪クロックの速さ（BDS 1.26.70.3: リピーターの遅延 1 が 8 tick・2 が 10 tick、コンパレーター 8 tick、粉だけ 6 tick。
 /// 12/23 測定）。前は 6・6・6 tick で回っていた
 #[test]
-#[ignore = "先の粉を見る観察者の 5 tick は、リピーターの決まりと一緒に入れる"]
 fn ring_clock_period_like_bds() {
     let comp = b("unpowered_comparator", &[("minecraft:cardinal_direction", V::S("east"))]);
     for (dev, want) in [(rep("east", 1), 8), (rep("east", 2), 10), (comp, 8), (wire(), 6)] {
@@ -2521,6 +2518,71 @@ mod push_body {
             crate::game::anticheat::movement::line_input(s, &g.sh, p, f32::INFINITY, [f32::NAN, 1.0], 0);
         });
         assert!(near(r[1][1], 67.0) && at.is_none_or(|a| a.iter().all(|v| v.is_finite())), "{r:?} {at:?}");
+    }
+
+    /// 申告の横の位置が床の外でも、床に立っているはずの体（線の上）が押されるなら一緒に上がる（往復の遅れが 0.5 秒の人。BDS はサーバーの体を押す）。
+    /// 横の位置は申告のまま。線の無い人・線も床の外にある人は押さない
+    #[test]
+    fn late_client_off_the_floor_rises_with_the_line() {
+        use crate::game::anticheat::pushline::Step;
+        let g = Stage::new("late");
+        let lift: (P, u8, &[P]) = ([8, 64, 8], UP, &[[8, 65, 8]]);
+        // 床の外（z 9.9）にいる人。feet = 申告の足の高さ・line = 線の横の位置（足もと 66 の床に立つ）
+        let rise = |feet: f32, line: Option<f32>| {
+            let (r, at) = g.push_as([8.5, feet, 9.9], &[lift], |s| {
+                s.body.age = 100;
+                let p = s.position;
+                s.push_line.input(p, Step { ground: true, mult: 1.0, ..Default::default() }, 0, |_| true);
+                s.push_line.mark(p);
+                if let Some(z) = line {
+                    s.push_line.pushed([p[0], 67.62, z], 1, true, 0);
+                }
+            });
+            (r[1], at.map(|a| a[1]))
+        };
+        // 押した先に置いている間・自分の画面で落ちている間
+        for feet in [66.0f32, 64.6] {
+            let (p, at) = rise(feet, Some(8.6));
+            assert!(near(p[1], 67.0) && near(p[2], 9.9) && at.is_some_and(|z| near(z, 8.6)), "{feet}: {p:?} {at:?}");
+        }
+        assert!(near(rise(66.0, None).0[1], 66.0), "線の無い人");
+        assert!(near(rise(66.0, Some(9.8)).0[1], 66.0), "線も床の外");
+    }
+
+    /// 自分の画面だけで床から落ちて、直しで床の上へ戻った人は、落下の傷を受けない（BDS 1.26.70.3 12/24: 3.4〜7.6 落ちて戻された 3 人とも傷なし）。
+    /// 押された覚えの無い人と、戻らずに落ちた人は、今までどおり数える
+    #[test]
+    fn pulled_back_rider_takes_no_fall_damage() {
+        use crate::game::anticheat::{movement::shoved_input, pushline::Step};
+        let g = Stage::new("fall");
+        let c = BCtx::new(&g.sh).unwrap();
+        let stone = state::of(&g.sh.blocks, "minecraft:stone", &[]).unwrap();
+        rs_quiet(|| c.w.set_blocks(&[([8, 71, 8], stone)], &g.sh.blocks, g.sh.air, g.sh.fallback_block));
+        // 床（足もと 72）の上と、床の外（端の先を down だけ落ちた所）
+        let (floor, out) = ([8.5f32, 73.62, 8.5], |down: f32| [8.5f32, 73.62 - down, 9.9]);
+        let fall = |line: bool, back: bool| {
+            let mut s = Session::new(7, floor);
+            s.state = State::InGame;
+            s.body.age = 100;
+            s.push_line.input(floor, Step { ground: true, mult: 1.0, ..Default::default() }, 0, |_| true);
+            s.push_line.mark(floor);
+            if line {
+                s.push_line.pushed(floor, 1, true, 0);
+            }
+            s.update_fall(&g.sh);
+            let full = s.health;
+            for k in 1..=4 {
+                s.position = out(k as f32 * 0.9);
+                s.update_fall(&g.sh);
+            }
+            s.position = shoved_input(&mut s, &g.sh, if back { floor } else { out(4.5) }, 1);
+            s.update_fall(&g.sh);
+            (full - s.health, s.fall_distance())
+        };
+        assert_eq!(fall(true, true), (0.0, 0.0), "床へ戻された");
+        assert_eq!(fall(false, true), (1.0, 0.0), "押されていない人が 3.6 落ちて着いた");
+        let (hurt, down) = fall(true, false);
+        assert!(hurt == 0.0 && (down - 4.5).abs() < 1e-3, "戻らずに落ちている: {hurt} {down}");
     }
 
     /// 一緒に伸びる隣のピストンでも、動かない本体は体の先をふさぐ。人を本体の中へ押し込まない

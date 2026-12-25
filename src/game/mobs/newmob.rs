@@ -187,6 +187,10 @@ pub struct X {
     pub prey: Option<u64>,
     /// アレイの好きな人
     pub owner: Option<ConnId>,
+    /// アレイが次に増えられる時（age。allay.rs）
+    pub dup_until: u64,
+    /// アレイの近くで黙っているジュークボックス（allay.rs）
+    pub hush: Vec<P>,
     /// アレイの集めた物
     pub carry: Option<Stack>,
     /// 身ごもった・蜜を持つ・育った（変わる）
@@ -280,10 +284,14 @@ pub struct X {
     pub was: [f32; 3],
     /// いつもの鳴き声の様子の番号（ambient.rs の by_mood）
     pub amb: u16,
+    /// カメの家と産卵（turtle.rs）
+    pub turtle: super::turtle::Home,
     /// 水の生き物の泳ぎ（swim.rs）
     pub swim: super::swim::Mem,
     /// 飛ぶモブの飛び方（fly.rs）
     pub fly: super::fly::Mem,
+    /// 襲撃者の祝い・巡回・近接（raider.rs）
+    pub rm: super::raider::Mem,
 }
 
 pub(super) fn set_flag(m: &mut Mob, bit: u32, on: bool) {
@@ -386,6 +394,10 @@ pub fn on_hurt(m: &mut Mob, by: Option<ConnId>) -> bool {
             if let Some(p) = by {
                 if m.ai.x.st != 9 {
                     m.ai.target = Some(p);
+                    // 仲間にも知らせる（bee.json の angry: broadcast_range 20。来る者は critters::tick が選ぶ）
+                    if m.health > 0.0 && m.dead.is_none() {
+                        super::critters::broadcast_anger(m.rid, p, 20.0, m.pos);
+                    }
                 }
             }
             true
@@ -508,7 +520,7 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
         Special::Bee => bee(m, c),
         Special::Wither => super::wither::think(m, c),
         Special::Guardian => super::guardian::think(m, c),
-        Special::Camel => false,
+        Special::Camel => super::camel::think(m, c),
         _ => super::tame::think(m, c),
     }
 }
@@ -809,7 +821,7 @@ fn breeze(m: &mut Mob, c: &mut Ctx) -> bool {
             let to = m.ai.x.spot.unwrap_or(m.pos);
             let routed = m.ai.path_goal == Some(super::path::node_of(to, super::path::wide_of(super::body_box(m).0)));
             let left = (to[0] - m.pos[0]).hypot(to[2] - m.pos[2]);
-            if left > 0.45 && !(routed && m.ai.path.is_empty()) && t < 200 {
+            if left > 0.45 && !(routed && m.ai.path.is_empty()) && t < 120 {
                 if routed {
                     m.ai.goal = Some((to, 1.2));
                 } else {
@@ -1082,6 +1094,8 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             }
             true
         }
+        // 踊っているアレイにアメジストの欠片（増えない時は、いつもの「渡す」へ）
+        Special::Allay if hname == "minecraft:amethyst_shard" && super::allay::duplicate(ents, sessions, shared, id, target, out) => true,
         Special::Allay => {
             let mb = ents.mobs.list.get_mut(&target).unwrap();
             if mb.equipment.is_none() {
@@ -1142,6 +1156,7 @@ pub fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &Hash
         // カメは子を産まず、親の 1 体が身ごもって砂に卵を産む（BDS 1.26.70.3 で子は出なかった）
         _ if x.def().id == "minecraft:turtle" => {
             x.ai.x.flag = true;
+            x.ai.x.turtle.step = 0;
             true
         }
         Special::Sniffer => {
@@ -1215,7 +1230,7 @@ fn blocks_tick(m: &mut Mobs, w: &mut World, shared: &Shared, sessions: &mut Hash
         return;
     }
     let f = fast();
-    turtle_lay(m, shared, sessions, out, rng);
+    super::turtle::tick(m, shared, sessions, out, rng);
     let list: Vec<((i32, P), Kind)> = w.spots.at.iter().filter(|(_, k)| matches!(k, Kind::FrogSpawn | Kind::SnifferEgg | Kind::Hive)).map(|(a, b)| (*a, *b)).collect();
     w.due.retain(|k, _| w.spots.at.contains_key(k));
     for ((d, p), k) in list {
@@ -1304,50 +1319,6 @@ pub fn bamboo_near(shared: &Shared, pos: [f32; 3], dim: i32) -> bool {
     false
 }
 
-/// 身ごもったカメ（1 秒に 1 回）: 足元が砂なら卵を 1〜4 個産む。違えば 5 秒ごとに近く（横 8・縦 2）の砂へ向かう
-/// （turtle.json の lay_egg: search_range 16・search_height 4。生まれた浜へ帰る動きは入れていない）
-fn turtle_lay(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
-    let list: Vec<(u64, [f32; 3], i32, bool)> =
-        m.list.values().filter(|x| x.ai.x.flag && x.dead.is_none() && x.on_ground && x.def().id == "minecraft:turtle").map(|x| (x.rid, x.pos, x.dim, (x.age / 20 + x.rid) % 5 == 0)).collect();
-    for (rid, pos, dim, scan) in list {
-        let _dim = crate::game::dim::enter(dim);
-        let Some(world) = shared.world() else { continue };
-        let at = |p: P| world.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-        let ok = |p: P| at(p) == shared.air && matches!(state::short(&shared.blocks, at([p[0], p[1] - 1, p[2]])), "sand" | "red_sand");
-        let c = [pos[0].floor() as i32, (pos[1] + 0.1).floor() as i32, pos[2].floor() as i32];
-        if ok(c) {
-            let n = ["one_egg", "two_egg", "three_egg", "four_egg"][rng.range(0, 3) as usize];
-            if let Some(b) = shared.blocks.default_of("minecraft:turtle_egg") {
-                put_block(shared, sessions, out, c, state::set(&shared.blocks, b.network_hash, &[("turtle_egg_count", V::S(n))]));
-                out.broadcast(sessions, &mob_sound("lay_egg", pos, "minecraft:turtle"), None);
-            }
-            if let Some(x) = m.list.get_mut(&rid) {
-                x.ai.x.flag = false;
-            }
-        } else if scan {
-            let mut best: Option<(i32, P)> = None;
-            for x in -8..=8 {
-                for z in -8..=8 {
-                    let d = x * x + z * z;
-                    if best.is_some_and(|b| b.0 <= d) {
-                        continue;
-                    }
-                    for y in -2..=2 {
-                        let p = [c[0] + x, c[1] + y, c[2] + z];
-                        if ok(p) {
-                            best = Some((d, p));
-                            break;
-                        }
-                    }
-                }
-            }
-            if let (Some((_, p)), Some(x)) = (best, m.list.get_mut(&rid)) {
-                x.ai.goal = Some(([p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], 1.0));
-            }
-        }
-    }
-}
-
 pub(super) fn put_block(shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: P, rid: u32) {
     let Some(w) = shared.world() else { return };
     if w.set_block(p, rid, &shared.blocks, shared.air, shared.fallback_block) {
@@ -1422,7 +1393,10 @@ fn mobs_tick(m: &mut Mobs, w: &mut World, shared: &Shared, ents: &mut Entities, 
                     send_to(out, &mb.viewers, &said(mb, "mob.armadillo.unroll", pos));
                 }
             }
-            Special::Allay if (now + rid) % 5 == 0 => allay_tick(m, rid, shared, ents, sessions, out),
+            Special::Allay if (now + rid) % 5 == 0 => {
+                super::allay::dance(m, &w.spots, rid, out);
+                allay_tick(m, rid, shared, ents, sessions, out)
+            }
             Special::Sniffer if (now + rid) % 10 == 0 => sniffer_tick(m, rid, shared, ents, sessions, out, rng),
             Special::Bee if (now + rid) % 10 == 0 => bee_tick(m, w, rid, shared, out, rng, sky),
             Special::Camel | Special::CamelHusk if mb.ai.x.hi >> (F_DASH_TIMEOUT - 64) & 1 != 0 && mb.age >= mb.ai.x.cd => {
@@ -1479,6 +1453,8 @@ pub(super) fn save(m: &Mob, c: &mut Compound) {
         Special::Armadillo => {}
         Special::Creaking => return super::heart::save(m, c),
         Special::HappyGhast => return super::fly::save(m, c),
+        Special::Allay => return super::allay::save(m, c),
+        _ if super::turtle::is(m) => return super::turtle::save(m, c),
         _ => return super::farm::save(m, c),
     }
     let mut p = Compound::new();
@@ -1491,6 +1467,8 @@ pub(super) fn load(m: &mut Mob, c: &Compound) {
         Special::Armadillo => {}
         Special::Creaking => return super::heart::load(m, c),
         Special::HappyGhast => return super::fly::load(m, c),
+        Special::Allay => return super::allay::load(m, c),
+        _ if super::turtle::is(m) => return super::turtle::load(m, c),
         _ => return super::farm::load(m, c),
     }
     let Some(Value::Compound(p)) = c.get("properties") else { return };

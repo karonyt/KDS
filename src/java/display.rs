@@ -39,7 +39,7 @@ fn effect_flags(j: i32, particles: bool, ambient: bool) -> u8 {
 fn update_effect(data: &JavaData, rid: u64, eff: i32, amp: i32, ticks: i32, particles: bool, ambient: bool) -> Option<W> {
     let j = effect(eff)?;
     let mut w = pk(data, "CLIENTBOUND_UPDATE_MOB_EFFECT");
-    w.varint(rid as i32).varint(j).varint(amp.max(0)).varint(ticks).u8(effect_flags(j, particles, ambient));
+    w.varint(super::ents::eid(rid)).varint(j).varint(amp.max(0)).varint(ticks).u8(effect_flags(j, particles, ambient));
     Some(w)
 }
 
@@ -260,7 +260,7 @@ pub fn handle(d: &mut Display, data: &JavaData, id: u32, r: &mut Reader, own_rid
                 let Some(j) = effect(eff) else { return Ok(out) };
                 if op == 3 {
                     let mut w = pk(data, "CLIENTBOUND_REMOVE_MOB_EFFECT");
-                    w.varint(rid as i32).varint(j);
+                    w.varint(super::ents::eid(rid)).varint(j);
                     out.push(w);
                 } else if let Some(w) = update_effect(data, rid, eff, amp, ticks, particles, ambient) {
                     out.push(w);

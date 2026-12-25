@@ -585,7 +585,7 @@ pub(crate) fn join(js: &mut JavaServer, sessions: &mut HashMap<ConnId, Session>,
     };
     // login（play）
     let mut w = pk!(data, "CLIENTBOUND_LOGIN");
-    w.i32(s.runtime_id as i32).bool(false).varint(3);
+    w.i32(super::ents::eid(s.runtime_id)).bool(false).varint(3);
     for d in 0..3 {
         w.string(dim_name(d));
     }
@@ -677,7 +677,7 @@ fn send_misc(jp: &mut JP, data: &JavaData, shared: &Shared, s: &Session) {
     }
     if old.map(|o| o.3) != Some(op) {
         let mut w = pk!(data, "CLIENTBOUND_ENTITY_EVENT");
-        w.i32(jp.rid as i32).u8(24 + op);
+        w.i32(super::ents::eid(jp.rid)).u8(24 + op);
         jp.send(w);
     }
 }
@@ -713,7 +713,7 @@ pub(super) fn profile_props() -> &'static std::sync::Mutex<HashMap<[u8; 16], Vec
 pub(super) fn relist(jp: &mut JP, data: &JavaData, uuid: [u8; 16], rid: u64) {
     if jp.ents.remove(&rid).is_some() {
         let mut w = pk!(data, "CLIENTBOUND_REMOVE_ENTITIES");
-        w.varint(1).varint(rid as i32);
+        w.varint(1).varint(super::ents::eid(rid));
         jp.send(w);
     }
     if jp.listed.remove(&uuid) {
@@ -1252,6 +1252,8 @@ fn player_action(jp: &mut JP, s: &mut Session, shared: &Shared, a: i32, pos: [i3
                 jp.reload.insert((p[0] >> 4, p[2] >> 4));
             }
         }
+        // スペクテイターは捨てられない・持ち替えられない（handlePlayerAction の isSpectator）
+        4 | 5 | 7 if s.game_mode == 6 => jp.inv_sent.fill(Some((-1, 0, 0))),
         4 | 5 if lock_of(s.inv.held()) != 0 => {
             // ロックした物は捨てない（見た目を戻す）
             s.events.push(Event::Equipment);
@@ -1307,6 +1309,11 @@ pub(crate) fn input_tick(jp: &mut JP, s: &mut Session, shared: &Shared, me: crat
         jp.own.place(p, face);
     }
     if let Some(w) = super::input::locks(&mut jp.inp, s, data) {
+        jp.send(w);
+    }
+    if let Some((cat, ticks)) = super::input::cooled(&mut jp.inp, s, shared) {
+        let mut w = pk!(data, "CLIENTBOUND_COOLDOWN");
+        w.string(&super::fx::cooldown_group(cat)).varint(ticks as i32);
         jp.send(w);
     }
     if !mobs.rockets.is_empty() {
@@ -1432,7 +1439,8 @@ fn click_breaks_lock(jp: &JP, s: &Session, win: i32, slot: i16, button: i8, mode
 
 fn click(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaData, win: i32, slot: i16, button: i8, mode: i32) {
     CRAFTER_OFF.store(crafter_off(s, shared), std::sync::atomic::Ordering::Relaxed);
-    if click_breaks_lock(jp, s, win, slot, button, mode) {
+    // スペクテイターは持ち物を動かせない（handleContainerClick は見た目を戻すだけ）
+    if s.game_mode == 6 || click_breaks_lock(jp, s, win, slot, button, mode) {
         // 断った: クライアントの見た目を元に戻す
         send_window_content(jp, s, shared, data);
         return;
@@ -1450,6 +1458,10 @@ fn click(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaData, win: i3
         let kind = w.kind;
         super::station::take(&mut jp.station, s, shared, data, kind, &mut jp.cursor, mode);
         station_after(jp, s, shared, data);
+        if !matches!(mode, 0 | 1) {
+            // 数字キー・Q では取れない: クライアントは先に取って見せているので、元に戻す
+            send_window_content(jp, s, shared, data);
+        }
         return;
     }
     let before_held = s.inv.held().cloned();
@@ -1557,7 +1569,11 @@ fn click(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaData, win: i3
                         (Some(w), _) if super::station::spec(w.kind).is_some() => {
                             // その物を置ける場所へ。どこにも置けない物は、持ち物の中で動かす（各 Menu の quickMoveStack）
                             let ins = super::station::spec(w.kind).map(|sp| sp.inputs).unwrap_or(&[]);
-                            let v: Vec<(Inv, usize)> = ins.iter().map(|&u| (Inv::Ui, u)).filter(|&a| accepts(w.kind, a, &h, shared)).collect();
+                            let v: Vec<(Inv, usize)> = ins
+                                .iter()
+                                .map(|&u| (Inv::Ui, u))
+                                .filter(|&a| accepts(w.kind, a, &h, shared) && super::station::shift_into(data, shared, a.1, &h, get(s, a).is_none()))
+                                .collect();
                             match v.is_empty() {
                                 false => v,
                                 true if at.1 < 9 => (9..36).map(|i| (Inv::Main, i)).collect(),
@@ -1715,6 +1731,9 @@ fn accepts(kind: u8, at: (Inv, usize), st: &Stack, shared: &Shared) -> bool {
     }
     // 作業ブロックの入れる場所（機織り機の旗・染料・模様など）
     if at.0 == Inv::Ui && super::station::spec(kind).is_some() {
+        if kind == crate::game::inventory::station::GRINDSTONE {
+            return super::station::grinds(shared, st);
+        }
         return super::station::fits(at.1, shared.tables.name(st.id));
     }
     if at.0 != Inv::Armor {
@@ -1977,7 +1996,7 @@ pub(crate) fn bedrock_message(jp: &mut JP, data: &JavaData, p: &[u8], name_of: &
                             if jp.dead_sent {
                                 // 死んだ画面を先に出していた: 文つきで出し直す
                                 let mut w = pk!(data, "CLIENTBOUND_PLAYER_COMBAT_KILL");
-                                w.varint(jp.rid as i32);
+                                w.varint(super::ents::eid(jp.rid));
                                 m.write(&mut w.0);
                                 jp.send(w);
                             } else {
@@ -2305,7 +2324,7 @@ fn sync_body(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
         if cur.0 < jp.health_sent.0 && jp.health_sent.0 > 0.0 && cur.0 > 0.0 {
             // 痛がる（赤く光る・音）
             let mut w = pk!(data, "CLIENTBOUND_DAMAGE_EVENT");
-            w.varint(s.runtime_id as i32).varint(data.registry_index("minecraft:damage_type", "minecraft:generic").unwrap_or(0) as i32).varint(0).varint(0).bool(false);
+            w.varint(super::ents::eid(s.runtime_id)).varint(data.registry_index("minecraft:damage_type", "minecraft:generic").unwrap_or(0) as i32).varint(0).varint(0).bool(false);
             jp.send(w);
         }
         jp.health_sent = cur;
@@ -2319,7 +2338,7 @@ fn sync_body(jp: &mut JP, s: &Session, shared: &Shared, data: &JavaData) {
         jp.dead_sent = true;
         jp.dead_wait = 0;
         let mut w = pk!(data, "CLIENTBOUND_PLAYER_COMBAT_KILL");
-        w.varint(s.runtime_id as i32);
+        w.varint(super::ents::eid(s.runtime_id));
         match jp.death_msg.take() {
             Some(m) => m.write(&mut w.0),
             None => Nbt::Str(String::new()).write(&mut w.0),

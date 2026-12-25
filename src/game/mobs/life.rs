@@ -189,12 +189,14 @@ impl Mob {
         if self.variant == 1 && d.special == super::newmob::Special::SulfurCube {
             return (0.49, 0.49);
         }
+        // 座っているラクダは低い（camel.rs）
+        let low = super::camel::low(self);
         if self.is_baby() && d.special != super::newmob::Special::Tadpole {
             if let Some(b) = d.baby.as_ref().and_then(|b| b.size) {
-                return b;
+                return (b.0, low.unwrap_or(b.1));
             }
         }
-        (d.width, d.height)
+        (d.width, low.unwrap_or(d.height))
     }
     /// 本当の体の箱（幅・高さ）。バニラの大人と独自モブは定義の scale も掛ける
     /// （BDS 1.26.70.3 の getAABB: 大人のネコ 0.48×0.56・ウサギ 0.49×0.6・ウィザースケルトン 0.86×2.41・子供は子供の scale だけ 12/22）
@@ -784,6 +786,7 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
     }
     // 飼っている親の子は飼われて生まれる（entity_born → spawn_tame_baby。tame.rs）
     super::tame::born(m, rid, a, b);
+    super::goat::bred(m, rid, a, b, rng);
     // 生まれた音: 子の目の高さで born（子の種類）。BDS 1.26.70.3 で撮った（牛: 出た所 +0.5525 = 高さ 1.3 × 子の大きさ 0.5 × 0.85）。
     // 子は出たばかりで、まだだれにも見せていない（AddActor のあとに鳴らす = first_sounds）。前は親の ambient.baby で、生まれたのが分からなかった（12/14 実機）
     if let Some(c) = m.list.get_mut(&rid) {
@@ -1099,7 +1102,10 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     // 乳しぼり（牛・ムーシュルーム・ヤギ）
     // （BDS 1.26.70.3: ヤギの音は milk_suspiciously。ムーシュルームの仲間の名前は mushroomcow）
     if item == "minecraft:bucket" && h.meta == 0 && adult && (d.families.iter().any(|f| f == "cow" || f == "mushroomcow") || d.id == "minecraft:goat") {
-        send_to(out, &m.viewers, &said(m, if d.id == "minecraft:goat" { "milk_suspiciously" } else { "milk" }, c));
+        send_to(out, &m.viewers, &said(m, if d.id == "minecraft:goat" { super::goat::milk_sound(m) } else { "milk" }, c));
+        // 乳をしぼった牛は、もう距離では消えない（BDS 1.26.70.3 12/24: 自然に湧いた牛 6 頭のうち、しぼった 3 頭だけが 64 マス離れても残った。
+        // 毛を刈った羊は残らなかった）。ヤギも同じとしたのは推測
+        m.persistent = true;
         if let Some(milk) = stack_of(shared, "minecraft:milk_bucket", 0) {
             use_held(sessions, shared, id, Some(milk), out);
         }
@@ -1114,7 +1120,8 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         return true;
     }
     // イルカに魚（BDS 1.26.70.3: 1 つ減って出来事 72）
-    if d.id == "minecraft:dolphin" && matches!(item.as_str(), "minecraft:cod" | "minecraft:salmon") {
+    if d.id == "minecraft:dolphin" && adult && matches!(item.as_str(), "minecraft:cod" | "minecraft:salmon") {
+        super::dolphin::fed(m);
         send_to(out, &m.viewers, &pk::actor_event(target, 72, 0));
         use_held(sessions, shared, id, None, out);
         return true;

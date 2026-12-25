@@ -178,6 +178,10 @@ pub(super) fn stuck(t: &mut physics::Terrain, sh: &Shared, pos: [f32; 3], w: f32
         for z in (pos[2] - r).floor() as i32..=(pos[2] + r).floor() as i32 {
             for y in (pos[1] + 0.001).floor() as i32..=(pos[1] + h - 0.001).floor() as i32 {
                 let b = t.block(sh, [x, y, z]);
+                // 空気なら名前を引かない（体のまわりのほとんど）
+                if b == sh.air {
+                    continue;
+                }
                 let Some(n) = sh.blocks.by_hash(b).map(|x| x.name.as_str()) else { continue };
                 let k = match n {
                     "minecraft:web" => [0.25, 0.05],

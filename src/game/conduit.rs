@@ -2,14 +2,16 @@
 //!
 //! - 形: まわり 3×3×3 のマスが全部水（自分のマスも。流れる水・水の入ったブロックも数える）で、その外の 3 つの輪（42 マス）に
 //!   プリズマリン・プリズマリンレンガ・ダークプリズマリン・シーランタンが 16 以上あると動く。2 秒（40 tick）ごとに見直す。
-//! - 効果: 動いている間、2 秒ごとに、半径 切り捨て(数 ÷ 7) × 16 マスの球の中で水か雨に触れている人へ、コンジットパワー（13 秒）。
+//! - 効果: 動いている間、2 秒ごとに、コンジットの角から前後左右に 切り捨て(数 ÷ 7) × 16 マスの箱の中で水か雨に触れている人へ、コンジットパワー（13 秒）。
 //! - 攻撃: 42 マスそろっていれば、2 秒ごとに、8 マス以内で水か雨に触れている敵 1 体へ魔法の傷 4。相手は、離れるか倒れるまで替えない。
-//!   ラクダハスク・スケルトンホース・ゾンビホース・ゾンビオウムガイは狙わない（統合版 26.0 から）。
+//!   狙うのは family が monster の種類だけ（ホグリンは違う。ピグリンは monster だが狙われなかった）。ラクダハスク・スケルトンホース・ゾンビホース・ゾンビオウムガイは狙わない（統合版 26.0 から）。
 //! - 見た目: ブロックエンティティ {id "Conduit", Active, Target} を、変わった時に送る。
 //! - 音: 動き出した・止まった・動いている間 4 秒ごと（ambient）と 3〜5 秒ごと（short）・攻撃。
 //!
-//! 出典は minecraft.wiki「Conduit」（形・数と距離・傷・狙わない種類・統合版の音の表）と、Java 26.3 の ConduitBlockEntity（間・効果の長さ・
-//! 相手の替え方・音の間）。BDS では測っていない。音をサーバーが送るのは、焚き火とかまどの音を BDS が送る（mobs/campfire.rs）のと同じとみた。
+//! 効果の長さ・間・箱の形（45,45 の角でも付き、±47.9 で付いて ±48.2 で付かない）・攻撃の間と傷と距離と種類は、BDS 1.26.70.3 で測った
+//! （12/25 bp/KaroMsC1・KaroMsC2）。前は球で、角の人に付かなかった。
+//! ほかの出典は minecraft.wiki「Conduit」（形・数と距離・傷・狙わない種類・統合版の音の表）と、Java 26.3 の ConduitBlockEntity（間・効果の長さ・
+//! 相手の替え方・音の間）。音をサーバーが送るのは、焚き火とかまどの音を BDS が送る（mobs/campfire.rs）のと同じとみた。
 //! 12/25 までは置けるだけで、何も起きなかった。
 //!
 //! 軽さ: 覚えるのは、コンジットの入ったチャンクを読んだ時と、置かれた時だけ（world/watch.rs）。見るのは、104 マス以内に人がいる物だけ。
@@ -80,13 +82,14 @@ fn range(n: usize) -> i32 {
     (n / 7) as i32 * 16
 }
 
-fn cell(p: [f32; 3]) -> P {
-    [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32]
+/// 人の目の所 a が、コンジットの角 p から r の箱の中か（BDS: 半径 48 で、足元が 49 下の人にも付く）
+fn boxed(a: [f32; 3], p: P, r: i32) -> bool {
+    (0..3).all(|i| (a[i] - p[i] as f32).abs() < r as f32)
 }
 
-/// マスどうしの距離が r より近いか
-fn closer(a: P, b: P, r: i32) -> bool {
-    (0..3).map(|i| (a[i] as i64 - b[i] as i64).pow(2)).sum::<i64>() < (r as i64).pow(2)
+/// 足元 a と、コンジットの角 p の距離が r より近いか（BDS: ゾンビは -7.5,0,0.5 で狙われ、7.5,0,3.5・8.5,0,0.5・-8.5,0,0.5 で狙われない）
+fn closer(a: [f32; 3], p: P, r: i32) -> bool {
+    (0..3).map(|i| (a[i] - p[i] as f32).powi(2)).sum::<f32>() < (r as f32).powi(2)
 }
 
 fn near(s: &Session, d: i32, p: P) -> bool {
@@ -160,7 +163,7 @@ fn work(c: &mut Conduit, d: i32, p: P, sessions: &mut HashMap<ConnId, Session>, 
     }
     if c.active {
         for s in sessions.values_mut() {
-            if near(s, d, p) && !s.dead && s.game_mode != 6 && closer(cell([s.position[0], s.position[1] - 1.62, s.position[2]]), p, range(n)) && survival::wet(s, shared) {
+            if near(s, d, p) && !s.dead && s.game_mode != 6 && boxed(s.position, p, range(n)) && survival::wet(s, shared) {
                 s.add_effect(effects::CONDUIT_POWER, 0, POWER_TICKS, true);
             }
         }
@@ -176,10 +179,10 @@ fn work(c: &mut Conduit, d: i32, p: P, sessions: &mut HashMap<ConnId, Session>, 
     true
 }
 
-/// 狙う種類か。独自モブは狙わない（BDS は決まった種類の敵だけとみた。測っていない）
+/// 狙う種類か。独自モブは狙わない（BDS は決まった種類の敵だけとみた。独自モブは測っていない）
 fn foe(m: &Mob) -> bool {
     let d = m.def();
-    d.custom.is_none() && d.category == "monster" && !matches!(d.id.as_str(), "minecraft:camel_husk" | "minecraft:zombie_horse" | "minecraft:zombie_nautilus")
+    d.custom.is_none() && d.families.iter().any(|f| f == "monster") && !matches!(d.id.as_str(), "minecraft:piglin" | "minecraft:camel_husk" | "minecraft:zombie_horse" | "minecraft:zombie_nautilus")
 }
 
 /// 次に傷つける相手。今の相手が倒れたか離れたら、選び直すのは次の見直しから
@@ -187,15 +190,9 @@ fn prey(now: Option<u64>, d: i32, p: P, shared: &Shared, ents: &Entities, rng: &
     let list = &ents.mobs.list;
     let alive = |m: &Mob| m.dim == d && m.dead.is_none() && m.health > 0.0;
     if let Some(r) = now {
-        return list.get(&r).filter(|m| alive(m) && closer(cell(m.pos), p, REACH)).map(|_| r);
+        return list.get(&r).filter(|m| alive(m) && closer(m.pos, p, REACH)).map(|_| r);
     }
-    // コンジットのマスから 8 広げた箱に、体が触れている
-    let inside = |m: &Mob| {
-        let (w, h) = m.size();
-        let (lo, hi) = (|i: usize| (p[i] - REACH) as f32, |i: usize| (p[i] + 1 + REACH) as f32);
-        [0, 2].iter().all(|&i| m.pos[i] + w / 2.0 > lo(i) && m.pos[i] - w / 2.0 < hi(i)) && m.pos[1] + h > lo(1) && m.pos[1] < hi(1)
-    };
-    let found: Vec<u64> = list.values().filter(|m| alive(m) && foe(m) && inside(m) && survival::wet_at(shared, d, m.pos, m.size().1)).map(|m| m.rid).collect();
+    let found: Vec<u64> = list.values().filter(|m| alive(m) && foe(m) && closer(m.pos, p, REACH) && survival::wet_at(shared, d, m.pos, m.size().1)).map(|m| m.rid).collect();
     (!found.is_empty()).then(|| found[rng.below(found.len() as i32) as usize])
 }
 
@@ -236,9 +233,11 @@ mod tests {
     }
 
     #[test]
-    fn closer_is_a_ball() {
-        assert!(closer([0, 0, 0], [7, 0, 0], 8));
-        assert!(!closer([0, 0, 0], [8, 0, 0], 8));
-        assert!(!closer([0, 0, 0], [5, 5, 5], 8));
+    fn reach_like_bds() {
+        assert!(closer([-7.5, 0.0, 0.5], [0; 3], 8) && closer([5.5, 0.0, 3.5], [0; 3], 8));
+        assert!(!closer([7.5, 0.0, 3.5], [0; 3], 8) && !closer([8.5, 0.0, 0.5], [0; 3], 8) && !closer([-8.5, 0.0, 0.5], [0; 3], 8));
+        assert!(boxed([45.0, 0.0, 45.0], [0; 3], 48) && boxed([-47.9, 0.0, 0.0], [0; 3], 48));
+        assert!(boxed([16.5, -49.0 + 1.62, 16.5], [0; 3], 48));
+        assert!(!boxed([48.2, 0.0, 0.0], [0; 3], 48) && !boxed([-48.2, 0.0, 0.0], [0; 3], 48));
     }
 }

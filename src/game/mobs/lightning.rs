@@ -55,6 +55,17 @@ fn add_packet(rid: u64, p: [f32; 3]) -> Vec<u8> {
     })
 }
 
+/// 光と音だけの雷（スケルトンホースの罠が開く時。horse_trap.rs）。傷つけず、火も付けない
+pub(super) fn flash(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: [f32; 3]) {
+    let rid = shared.next_entity_id();
+    let viewers: HashSet<ConnId> = sessions.iter().filter(|(_, o)| o.state == State::InGame && o.wants_chunk((p[0].floor() as i32) >> 4, (p[2].floor() as i32) >> 4)).map(|(&i, _)| i).collect();
+    send_to(out, &viewers, &add_packet(rid, p));
+    crate::script::events::other_spawned(rid, "minecraft:lightning_bolt", p, crate::game::dim::current());
+    out.broadcast(sessions, &mob_sound("thunder", p, "minecraft:lightning_bolt"), None);
+    out.broadcast(sessions, &mob_sound("explode", p, "minecraft:lightning_bolt"), None);
+    m.bolts.push(Bolt { rid, age: 0, viewers, rod: None });
+}
+
 /// p（足元）に雷を落とす。by は召雷で落とした人（死因の相手）。
 pub fn strike(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, p: [f32; 3], by: Option<ConnId>) {
     let rid = shared.next_entity_id();
@@ -84,9 +95,11 @@ pub fn strike(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sess
     }
     let mut turn: Vec<(u64, u64, &'static str)> = vec![];
     let peaceful = shared.body.difficulty() == 0;
+    // 罠の骨の馬と乗り手は雷で傷まない（horse_trap.rs）
+    let proof: Vec<u64> = m.list.values().filter(|x| super::horse_trap::storm_proof(m, x)).map(|x| x.rid).collect();
     for mb in m.list.values_mut() {
         let (w, h) = mb.size();
-        if mb.dead.is_some() || mb.dim != dim || !in_bolt(p, mb.pos, w * 0.5, h) {
+        if mb.dead.is_some() || mb.dim != dim || !in_bolt(p, mb.pos, w * 0.5, h) || proof.contains(&mb.rid) {
             continue;
         }
         // 銅のゴーレム: 傷まず、錆が 1 段取れる（damage_sensor。more.rs）

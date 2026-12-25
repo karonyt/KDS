@@ -132,6 +132,10 @@ pub struct Thrown {
 }
 
 impl Thrown {
+    /// 投げた者を変える（人なら (接続, runtime id)、モブなら (NO_OWNER, 番号)、無しなら None）
+    pub(super) fn set_owner(&mut self, by: Option<(ConnId, u64)>) {
+        (self.owner, self.owner_rid) = by.unwrap_or((NO_OWNER, u64::MAX));
+    }
     fn new(rid: u64, kind: Kind, pos: [f32; 3], vel: [f32; 3], owner: ConnId, owner_rid: u64, viewers: HashSet<ConnId>, dim: i32) -> Thrown {
         let r = rot_of(vel);
         Thrown { rid, kind, pos, vel, owner, owner_rid, age: 0, viewers, dim, sent_pos: pos, sent_rot: [byte_angle(r[0]), byte_angle(r[1])], resumed: None }
@@ -880,7 +884,8 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                     for _ in 0..n {
                         // 出るのは子（egg.json の spawn_chance の spawn_baby。minecraft.wiki「Egg」: 1/8 でヒヨコ）。
                         // 12/25 までは entity_spawned で出していて、20 回に 19 回は大人のニワトリだった
-                        let r = m.spawn_ex(shared, def, [p[0], p[1].floor() + 0.0, p[2]], rng.f32() * 360.0, false, Some("minecraft:entity_born"));
+                        // 人が離れても消えない（BDS 1.26.70.3 12/24: 投げた卵のヒヨコ 4 体は、55 マス離れて 1200 tick たっても全部残った）
+                        let r = m.spawn_ex(shared, def, [p[0], p[1].floor() + 0.0, p[2]], rng.f32() * 360.0, true, Some("minecraft:entity_born"));
                         // 茶色の卵は暑い所・青い卵は寒い所の姿（番号は climate_variant と同じ並び）
                         if let (Kind::Egg(v), Some(c)) = (&t.kind, m.list.get_mut(&r)) {
                             c.ai.x.prop = (*v).min(2) as i32;
@@ -1004,6 +1009,7 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                 if meta == 0 {
                     mb.fire_ticks = 0;
                     mb.meta_dirty = true;
+                    super::axolotl::splashed(mb);
                 }
                 for &(eid, amp, ticks) in &fx {
                     if effects::is_instant(eid) {

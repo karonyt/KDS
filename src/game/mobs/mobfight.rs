@@ -28,7 +28,6 @@ pub fn mob_of(id: ConnId) -> Option<u64> {
 const GOLEM: u32 = 1;
 const SNOW: u32 = 2;
 const VILLAGER: u32 = 4;
-const VILLAGER_BABY: u32 = 8;
 const TRADER: u32 = 16;
 const TURTLE: u32 = 32; // 水の外の子ガメ
 const PIGLIN: u32 = 64;
@@ -36,6 +35,12 @@ const WITHER: u32 = 128;
 const PREY_FISH: u32 = 256; // イカ・魚・オタマジャクシ（水の中）
 const SEA_FOE: u32 = 512; // ドラウンド・ガーディアン（水の中）
 const HOGLIN: u32 = 1024; // 大人のホグリン（hoglin_huntable）
+const ENDERMITE: u32 = 2048;
+const ENDERMAN: u32 = 4096;
+const FOLK: u32 = 8192; // 略奪者の仲間でないモブ（Johnny と名付けたヴィンディケーターの相手）
+
+/// 名札の無いエンダーマイトが消えるまで（tick）
+const MITE_LIFE: u64 = 2400;
 
 /// 探し方: 相手・広さ・見えないといけない・見つける割合（10 tick に 1 回のうち。attack_interval の平均から）
 #[derive(Clone, Copy)]
@@ -56,12 +61,15 @@ fn class_of(d: &MobDef) -> u32 {
     };
     on(fam("irongolem"), GOLEM);
     on(fam("snowgolem"), SNOW);
-    on(fam("villager") || d.id == "minecraft:villager_v2", VILLAGER | VILLAGER_BABY);
+    on(fam("villager") || d.id == "minecraft:villager_v2", VILLAGER);
     on(fam("wandering_trader"), TRADER);
     on(d.id == "minecraft:turtle", TURTLE);
     on(fam("piglin"), PIGLIN);
     on(fam("wither"), WITHER);
     on(d.id == "minecraft:hoglin", HOGLIN);
+    on(fam("endermite"), ENDERMITE);
+    on(fam("enderman"), ENDERMAN);
+    on(fam("mob") && !fam("illager") && !fam("inanimate"), FOLK);
     on(fam("squid") || fam("fish") || fam("tadpole"), PREY_FISH);
     on(fam("drowned") || fam("guardian") || fam("guardian_elder"), SEA_FOE);
     c
@@ -77,12 +85,19 @@ fn hunt_of(id: &str) -> Option<Hunt> {
         "spider" | "cave_spider" => h(GOLEM | SNOW, 16.0, 0.1),
         "breeze" => h(GOLEM, 24.0, 1.0),
         "silverfish" => h(GOLEM | SNOW, 8.0, 0.2),
-        "evocation_illager" => h(GOLEM | SNOW | VILLAGER | VILLAGER_BABY | TRADER, 20.0, 1.0),
-        "pillager" => h(GOLEM | SNOW | VILLAGER | VILLAGER_BABY | TRADER, 16.0, 1.0),
-        "vindicator" => h(GOLEM | SNOW | VILLAGER | VILLAGER_BABY | TRADER, 12.0, 1.0),
+        // 略奪者の仲間は子の村人を襲わない（has_component is_baby が無いこと。BDS 1.26.70.3 12/25 bp/KaroEnd2: 4 種 × 2〜3 部屋とも 420 tick で 0 回。
+        // 大人の村人は 29〜60 tick から殴る・撃つ）
+        "evocation_illager" => h(GOLEM | SNOW | VILLAGER | TRADER, 20.0, 1.0),
+        "pillager" => h(GOLEM | SNOW | VILLAGER | TRADER, 16.0, 1.0),
+        "vindicator" => h(GOLEM | SNOW | VILLAGER | TRADER, 12.0, 1.0),
         "ravager" => h(GOLEM | VILLAGER | TRADER, 16.0, 1.0),
-        "vex" => h(GOLEM | SNOW | VILLAGER | VILLAGER_BABY | TRADER, 16.0, 1.0),
+        "vex" => h(GOLEM | SNOW | VILLAGER | TRADER, 16.0, 1.0),
         "witch" => h(GOLEM | SNOW, 10.0, 1.0),
+        // エンダーマン: 64 先のエンダーマイトを、見えていれば襲う（enderman.json。囮にした経験値トラップ）。人は目を見られた時だけ（ai.rs）
+        "enderman" => h(ENDERMITE, 64.0, 1.0),
+        "endermite" => h(ENDERMAN, 16.0, 1.0),
+        "slime" => h(GOLEM | SNOW, 16.0, 1.0),
+        "magma_cube" => h(GOLEM, 16.0, 1.0),
         "axolotl" => h(PREY_FISH | SEA_FOE, 8.0, 1.0),
         _ => None,
     }
@@ -183,6 +198,13 @@ fn wet(m: &mut Mobs, shared: &Shared, dim: i32, p: [f32; 3]) -> bool {
 pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, players: &[PlayerView]) {
     let now = m.tick;
     let tab = table();
+    // 名札の無いエンダーマイトは 2 分で消える（BDS 1.26.70.3 12/25 bp/KaroEnd2: 2400 tick。名札つきは 2700 tick たっても残る。落とし物は無し）
+    if now % 20 == 0 {
+        let old: Vec<u64> = m.list.values().filter(|x| x.age >= MITE_LIFE && x.name.is_none() && x.def().id == "minecraft:endermite").map(|x| x.rid).collect();
+        for r in old {
+            m.remove(shared, r, out);
+        }
+    }
     // 1. 今の相手の位置を新しくする・いなくなったらやめる
     let busy: Vec<(u64, u64)> = m.list.values().filter(|x| x.ai.foe.is_some() || x.ai.target.is_some_and(|t| t & MARK != 0)).map(|x| (x.rid, x.ai.target.and_then(mob_of).unwrap_or(0))).collect();
     for (h, r) in busy {
@@ -191,13 +213,23 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
         let v = m.list.get(&r).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == x.dim && d2(t.pos, x.pos) <= keep * keep && x.dead.is_none()).map(view);
         let x = m.list.get_mut(&h).unwrap();
         match v {
-            Some(v) => match x.ai.foe.as_mut() {
-                Some(f) => f[0] = v,
-                None => x.ai.foe = Some(Box::new([v])),
-            },
+            Some(v) => {
+                if x.def().brain == Brain::Enderman {
+                    x.ai.angry_until = x.ai.angry_until.max(x.age + 40);
+                }
+                match x.ai.foe.as_mut() {
+                    Some(f) => f[0] = v,
+                    None => x.ai.foe = Some(Box::new([v])),
+                }
+            }
             None => {
                 x.ai.foe = None;
                 if x.ai.target.is_some_and(|t| t & MARK != 0) {
+                    // エンダーマイトを倒したエンダーマンは落ち着く（そのままだと、怒りの残りで近くの人を襲う）
+                    if x.def().brain == Brain::Enderman {
+                        x.ai.angry_until = x.age;
+                        x.meta_dirty = true;
+                    }
                     x.ai.target = None;
                     x.ai.goal = None;
                     x.ai.path.clear();
@@ -287,15 +319,17 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
     if seekers.is_empty() {
         return;
     }
+    // Johnny がいる時だけ、ほかのモブ全部を相手の一覧に入れる
+    let skip = if seekers.iter().any(|h| johnny(&m.list[h])) { 0 } else { FOLK };
     let prey: Vec<(u64, [f32; 3], [f32; 3], i32, u32)> = m
         .list
         .values()
         .filter_map(|t| {
-            let c = tab.get(t.def)?.0;
+            let c = tab.get(t.def)?.0 & !skip;
             if c == 0 || t.dead.is_some() || t.health <= 0.0 {
                 return None;
             }
-            let c = if t.is_baby() { c & !(VILLAGER | HOGLIN) } else { c & !(VILLAGER_BABY | TURTLE) };
+            let c = if t.is_baby() { c & !(VILLAGER | HOGLIN) } else { c & !TURTLE };
             Some((t.rid, t.pos, t.eye(), t.dim, c))
         })
         .collect();
@@ -313,6 +347,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
         if pig && x.is_baby() {
             continue;
         }
+        let hunt = if johnny(x) { Hunt { want: FOLK, ..hunt } } else { hunt };
         let want = if pig && !super::piglin::hunts(x) { hunt.want & !HOGLIN } else { hunt.want };
         // 殴り返している間（怒り）は乗り換えない
         if cur.is_some_and(|c| !prey.iter().any(|t| t.0 == c && t.4 & hunt.want != 0)) || cur.is_none() && hunt.p < 1.0 && rng.f32() >= hunt.p {
@@ -320,7 +355,12 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
         }
         // ウーパールーパー: 仕留めたら 2 分は狩らない（attack_cooldown）・子は狩らない
         let sea = id == "minecraft:axolotl";
+        let shy = sea || x.def().brain == Brain::Enderman;
         if sea && (x.is_baby() || x.ai.x.cd > x.age) {
+            continue;
+        }
+        // エンダーマン: 出てすぐは狙わない（BDS 1.26.70.3 12/25 bp/KaroEnd1: 14〜50 先のエンダーマイトへ歩き出すのは出てから 22〜34 tick）
+        if x.age < 20 && x.def().brain == Brain::Enderman {
             continue;
         }
         // クモは暗い所でだけ
@@ -330,8 +370,8 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
                 continue;
             }
         }
-        // 近くに狙える人がいれば、そちらが先（近いほうを選ぶ）
-        let man = players.iter().filter(|p| p.targetable && p.dim == dim).map(|p| d2(p.feet, pos)).fold(f32::MAX, f32::min);
+        // 近くに狙える人がいれば、そちらが先（近いほうを選ぶ）。人を自分から狙わないエンダーマン・ウーパールーパーは、人がそばにいてもかまわず狩る
+        let man = players.iter().filter(|p| !shy && p.targetable && p.dim == dim).map(|p| d2(p.feet, pos)).fold(f32::MAX, f32::min);
         let mut c: Vec<_> = prey.iter().filter(|t| t.0 != h && t.3 == dim && t.4 & want != 0).map(|t| (d2(t.1, pos), t)).filter(|t| t.0 <= hunt.r * hunt.r && t.0 < man).collect();
         c.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut got = None;
@@ -366,11 +406,21 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
         if d_is_spider(x) {
             x.ai.angry_until = x.ai.angry_until.max(x.age + 200);
         }
+        // 口を開けて速く歩く（become_angry。襲う間は上の 1. で延ばす）
+        if x.def().brain == Brain::Enderman {
+            x.ai.angry_until = x.age + 40;
+            x.meta_dirty = true;
+        }
         set_foe(m, h, r);
         if dbg() {
             eprintln!("モブの戦い: {h} が {r} を狙う");
         }
     }
+}
+
+/// Johnny と名付けたヴィンディケーター（vindicator.json の nameable・vindicator_johnny）
+fn johnny(m: &Mob) -> bool {
+    m.name.as_deref() == Some("Johnny") && m.def().id == "minecraft:vindicator"
 }
 
 fn d_is_spider(m: &Mob) -> bool {
@@ -447,6 +497,34 @@ pub fn strike(m: &mut Mobs, by: u64, to: u64, dmg: f32, cause: &'static str, dif
             b.ai.x.cd = b.age + 2400;
         }
     }
-    revenge(m, by, to, out, rng);
+    // ヤギに突かれて仕返しするのは、決まった種類だけ（goat.rs）
+    if cause != "ram_attack" || m.list.get(&to).is_some_and(|t| super::goat::answers(&t.def().id)) {
+        revenge(m, by, to, out, rng);
+    }
     dealt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 人のほかを自分から狙う組（1.26.70 の entities の nearest_attackable_target）
+    #[test]
+    fn who_hunts_whom() {
+        let t = super::super::tables();
+        let hunts = |a: &str, b: &str| {
+            let d = |n: &str| &t.defs[t.find(&format!("minecraft:{n}")).unwrap()];
+            hunt_of(&d(a).id).is_some_and(|h| h.want & class_of(d(b)) != 0)
+        };
+        for (a, b) in [("enderman", "endermite"), ("endermite", "enderman"), ("slime", "iron_golem"), ("slime", "snow_golem"), ("magma_cube", "iron_golem"), ("axolotl", "cod")] {
+            assert!(hunts(a, b), "{a} は {b} を襲う");
+        }
+        for (a, b) in [("enderman", "silverfish"), ("enderman", "iron_golem"), ("endermite", "cow"), ("magma_cube", "snow_golem"), ("vindicator", "cow")] {
+            assert!(!hunts(a, b), "{a} は {b} を襲わない");
+        }
+        assert_eq!(hunt_of("minecraft:enderman").unwrap().r, 64.0);
+        // Johnny の相手: 略奪者の仲間と、モブでない物は除く
+        let folk = |n: &str| class_of(&t.defs[t.find(&format!("minecraft:{n}")).unwrap()]) & FOLK != 0;
+        assert!(folk("cow") && folk("zombie") && !folk("pillager") && !folk("armor_stand"));
+    }
 }

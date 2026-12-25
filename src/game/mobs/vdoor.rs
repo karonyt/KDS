@@ -71,7 +71,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, 
     let walkers: Vec<(u64, i32, [f32; 3], Vec<[i32; 3]>)> = m
         .list
         .values()
-        .filter(|x| (x.vl.is_some() || custom_opener(x, time)) && x.dead.is_none() && !x.ai.path.is_empty())
+        .filter(|x| (x.vl.is_some() || raider::opens_doors(x.def()) || custom_opener(x, time)) && x.dead.is_none() && !x.ai.path.is_empty())
         .map(|x| (x.rid, x.dim, x.pos, std::iter::once([x.pos[0].floor() as i32, (x.pos[1] + 0.01).floor() as i32, x.pos[2].floor() as i32]).chain(x.ai.path.iter().take(2).copied()).collect()))
         .collect();
     let mut opened = OPENED.lock().unwrap();
