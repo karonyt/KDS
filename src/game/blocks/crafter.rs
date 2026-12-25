@@ -159,7 +159,7 @@ pub fn plan(t: &Tables, grid: &[Option<Stack>; 9]) -> Option<(Stack, Vec<usize>)
     let cells: Vec<crate::game::craft_special::Cell> =
         grid.iter().enumerate().filter_map(|(i, x)| x.clone().filter(|s| !s.is_empty()).map(|st| crate::game::craft_special::Cell { slot: i, x: i % 3, y: i / 3, st })).collect();
     let special = crate::game::craft_special::find(t, &cells);
-    // 花火・花火の星は表のレシピ（paper_sulphur_*）にも当たるが、表の出来上がりは NBT（Flight・色）を持たない。
+    // 花火・花火の星は表のレシピ（paper_sulphur_*）にも当たるが、表の物は火薬 1・決まった星だけなので、並べた物から作る方を先に見る。
     // 中身は特別なレシピの方で作る（BDS 1.26.70.3 のクラフター: 紙 + 火薬 → Fireworks{Explosions:[], Flight:1} が 3 本）
     if let Ok(sp) = &special {
         if sp.kind.starts_with("firework") {

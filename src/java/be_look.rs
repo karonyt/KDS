@@ -6,9 +6,12 @@
 //!   種類の番号は 26.3 の jar の BlockEntityTypes の登録順（chest 1・trapped_chest 2・ender_chest 3・skull 16・banner 20・
 //!   shulker_box 24・bell 30・decorated_pot 41。銅のチェストは chest）。26.3 のベッドはブロックエンティティではない。
 //!   ブロックの種類に合わない BE を送るとクライアントが落ちうるので、種類は統合版の BE ではなく Java のブロックで決める。
+//!   12/25 に足した: エンドポータル・エンドゲートウェイ・コンジット・銅のゴーレムの像（透明だった）と、ビーコンの光・エンチャント台と書見台の本・
+//!   焚き火と棚の上の物・怪しげな砂の中の物・トライアルスポナーの中のモブ・保管庫の中の物・硫黄の噴き出しとガス（そこだけ見えなかった）
 //! - B3: 統合版は色や中身を BE に持つが、Java はブロックの状態に持つものを、BE を見て状態を直す。
 //!   ベッドの色（color: 羊毛の順）・旗の地の色（Base: 染料の順 = 15 − Java の順）・植木鉢の中身（PlantBlock → potted_xxx）・
-//!   チェストのつながり（pairx/pairz → type=left/right）・床の頭の向き（Rotation 度 → rotation 0〜15）。
+//!   チェストのつながり（pairx/pairz → type=left/right）・床の頭の向き（Rotation 度 → rotation 0〜15）・
+//!   書見台の本（hasBook → has_book）・銅のゴーレムの像の姿（Pose → copper_golem_pose）。
 //!   旗の模様は BE の patterns で送る。
 //!   ブロックが変わったときの BLOCK_UPDATE（play.rs）も `fix` を通す。
 
@@ -37,6 +40,19 @@ enum K {
     Pot,
     Bed,
     FlowerPot,
+    EnchantTable,
+    EndPortal,
+    Beacon,
+    EndGateway,
+    Conduit,
+    Lectern,
+    Campfire,
+    Shelf,
+    Brushable,
+    TrialSpawner,
+    Vault,
+    Statue,
+    Sulfur,
 }
 
 struct Tab {
@@ -77,8 +93,25 @@ fn tab(data: &JavaData) -> &'static Tab {
                 K::Bed
             } else if n == "flower_pot" {
                 K::FlowerPot
+            } else if n.ends_with("_shelf") {
+                K::Shelf
+            } else if n.ends_with("copper_golem_statue") {
+                K::Statue
             } else {
-                K::None
+                match n {
+                    "enchanting_table" => K::EnchantTable,
+                    "end_portal" => K::EndPortal,
+                    "beacon" => K::Beacon,
+                    "end_gateway" => K::EndGateway,
+                    "conduit" => K::Conduit,
+                    "lectern" => K::Lectern,
+                    "campfire" | "soul_campfire" => K::Campfire,
+                    "suspicious_sand" | "suspicious_gravel" => K::Brushable,
+                    "trial_spawner" => K::TrialSpawner,
+                    "vault" => K::Vault,
+                    "potent_sulfur" => K::Sulfur,
+                    _ => K::None,
+                }
             };
             for s in b.min..=b.max {
                 if let Some(x) = kind.get_mut(s as usize) {
@@ -187,6 +220,18 @@ pub(crate) fn fix(data: &JavaData, shared: &Shared, p: [i32; 3], st: u32, be: Op
             let rot = ((r / 22.5).round() as i64).rem_euclid(16) as u32;
             Some(b.min + (off / 16) * 16 + rot)
         })(),
+        K::Lectern => (|| {
+            // facing × 4 + has_book（true false）× 2 + powered
+            let b = &data.blocks[*data.state_block.get(st as usize)? as usize];
+            let empty = num(be, "hasBook").unwrap_or(0.0) == 0.0;
+            (b.max - b.min == 15).then(|| b.min + ((st - b.min) & !2) + if empty { 2 } else { 0 })
+        })(),
+        K::Statue => (|| {
+            // copper_golem_pose（standing sitting running star）× 8 + facing × 2 + waterlogged
+            let pose = (num(be, "Pose")? as i64).rem_euclid(4) as u32;
+            let b = &data.blocks[*data.state_block.get(st as usize)? as usize];
+            (b.max - b.min == 31).then(|| b.min + pose * 8 + (st - b.min) % 8)
+        })(),
         _ => None,
     };
     out.unwrap_or(st)
@@ -265,6 +310,86 @@ fn pot_nbt(be: Option<&Compound>) -> Nbt {
     Nbt::Compound(v)
 }
 
+/// 統合版の物（NBT）→ Java の ItemStack（NBT）。ブロックの中や上に見せる分だけ: 独自アイテムのモデル・エンチャントの光・革の色
+fn item_nbt(data: &JavaData, c: &Compound) -> Option<Vec<(String, Nbt)>> {
+    let name = c.str("Name").filter(|n| !n.is_empty())?;
+    let count = c.int("Count").unwrap_or(1).min(99) as i32;
+    if count <= 0 {
+        return None;
+    }
+    let mut parts: Vec<(String, Nbt)> = vec![];
+    let id = match super::rpack::map(data).items.get(name) {
+        Some(m) => {
+            if let Some(model) = &m.model {
+                parts.push(("minecraft:item_model".into(), Nbt::Str(model.clone())));
+            }
+            m.base
+        }
+        None => data.item_of(name, c.int("Damage").unwrap_or(0) as u32)?,
+    };
+    let tag = c.compound("tag");
+    if tag.is_some_and(|t| t.get("ench").is_some()) {
+        parts.push(("minecraft:enchantment_glint_override".into(), Nbt::Byte(1)));
+    }
+    if let Some(col) = tag.and_then(|t| t.int("customColor")) {
+        parts.push(("minecraft:dyed_color".into(), Nbt::Int((col & 0xFF_FFFF) as i32)));
+    }
+    let java = data.items.get(id as usize)?.name.trim_start_matches("minecraft:");
+    let mut v = vec![("id".to_string(), Nbt::Str(format!("minecraft:{java}"))), ("count".to_string(), Nbt::Int(count))];
+    if !parts.is_empty() {
+        v.push(("components".into(), Nbt::Compound(parts)));
+    }
+    Some(v)
+}
+
+/// 番号つきの物の並び（焚き火・棚の Items）
+fn items_nbt<'a>(data: &JavaData, items: impl Iterator<Item = (usize, &'a Compound)>) -> Nbt {
+    let list = items.filter_map(|(i, c)| {
+        let mut v = item_nbt(data, c)?;
+        v.push(("Slot".into(), Nbt::Byte(i as i8)));
+        Some(Nbt::Compound(v))
+    });
+    Nbt::Compound(vec![("Items".into(), Nbt::List(list.collect()))])
+}
+
+fn campfire_nbt(data: &JavaData, be: Option<&Compound>) -> Nbt {
+    items_nbt(data, (0..4).filter_map(|i| Some((i, be?.compound(&format!("Item{}", i + 1))?))))
+}
+
+fn shelf_nbt(data: &JavaData, be: Option<&Compound>) -> Nbt {
+    let list: &[Value] = match be.and_then(|b| b.get("Items")) {
+        Some(Value::List(_, l)) => l,
+        _ => &[],
+    };
+    items_nbt(data, list.iter().take(3).enumerate().filter_map(|(i, v)| if let Value::Compound(c) = v { Some((i, c)) } else { None }))
+}
+
+/// 怪しげな砂・砂利: 中の物と、はいた面（6 = まだ）
+fn brushable_nbt(data: &JavaData, be: Option<&Compound>) -> Nbt {
+    let mut v = vec![];
+    if let Some(i) = be.and_then(|b| b.compound("item")).and_then(|c| item_nbt(data, c)) {
+        v.push(("item".to_string(), Nbt::Compound(i)));
+    }
+    if let Some(d) = be.and_then(|b| b.int("brush_direction")).filter(|d| (0..6).contains(d)) {
+        v.push(("hit_direction".to_string(), Nbt::Int(d as i32)));
+    }
+    Nbt::Compound(v)
+}
+
+/// トライアルスポナーの中で回るモブ
+fn trial_nbt(be: Option<&Compound>) -> Nbt {
+    let mob = be.and_then(|b| b.compound("spawn_data")).and_then(|d| d.str("TypeId")).filter(|m| !m.is_empty());
+    let Some(mob) = mob else { return Nbt::Compound(vec![]) };
+    let ent = Nbt::Compound(vec![("id".into(), Nbt::Str(super::blockent::java_mob(mob)))]);
+    Nbt::Compound(vec![("spawn_data".into(), Nbt::Compound(vec![("entity".into(), ent)]))])
+}
+
+/// 保管庫の中に浮かぶ物（vault_show.rs）
+fn vault_nbt(data: &JavaData, be: Option<&Compound>) -> Nbt {
+    let Some(i) = be.and_then(|b| b.compound("display_item")).and_then(|c| item_nbt(data, c)) else { return Nbt::Compound(vec![("shared_data".into(), Nbt::Compound(vec![]))]) };
+    Nbt::Compound(vec![("shared_data".into(), Nbt::Compound(vec![("display_item".into(), Nbt::Compound(i))]))])
+}
+
 /// Java の状態に要る BE（種類・NBT）。要らなければ None（B2）
 pub(crate) fn java(data: &JavaData, st: u32, be: Option<&Compound>) -> Option<(i32, Nbt)> {
     let empty = || Nbt::Compound(vec![]);
@@ -277,17 +402,41 @@ pub(crate) fn java(data: &JavaData, st: u32, be: Option<&Compound>) -> Option<(i
         K::Shulker => (24, empty()),
         K::Bell => (30, empty()),
         K::Pot => (41, pot_nbt(be)),
-        _ => return None,
+        K::EnchantTable => (13, empty()),
+        K::EndPortal => (14, empty()),
+        // 光の柱と段は、クライアントが下と上のブロックを見て決める
+        K::Beacon => (15, empty()),
+        // 出来て 200 tick までは光の柱を出すので、古いことにする
+        K::EndGateway => (22, Nbt::Compound(vec![("Age".into(), Nbt::Long(1000))])),
+        // 殻が開くかは、クライアントがまわりのブロックを見て決める
+        K::Conduit => (25, empty()),
+        // 本があるかは状態（fix）
+        K::Lectern => (29, empty()),
+        K::Campfire => (32, campfire_nbt(data, be)),
+        K::Shelf => (39, shelf_nbt(data, be)),
+        K::Brushable => (40, brushable_nbt(data, be)),
+        K::TrialSpawner => (43, trial_nbt(be)),
+        K::Vault => (44, vault_nbt(data, be)),
+        // 姿は状態（fix）
+        K::Statue => (47, empty()),
+        K::Sulfur => (48, empty()),
+        K::None | K::Bed | K::FlowerPot => return None,
     })
 }
 
 /// 統合版の BE（BlockActorData）が届いたときに送ってよい Java の BE（統合版の種類で決まるものだけ。チェストはブロックで種類が変わるので送らない）
-pub(crate) fn from_update(be: &Compound) -> Option<(i32, Nbt)> {
-    match be.str("id")? {
-        "Banner" => Some((20, banner_nbt(Some(be)))),
-        "DecoratedPot" => Some((41, pot_nbt(Some(be)))),
-        _ => None,
-    }
+pub(crate) fn from_update(data: &JavaData, be: &Compound) -> Option<(i32, Nbt)> {
+    let b = Some(be);
+    Some(match be.str("id")? {
+        "Banner" => (20, banner_nbt(b)),
+        "Campfire" => (32, campfire_nbt(data, b)),
+        "Shelf" => (39, shelf_nbt(data, b)),
+        "BrushableBlock" => (40, brushable_nbt(data, b)),
+        "DecoratedPot" => (41, pot_nbt(b)),
+        "TrialSpawner" => (43, trial_nbt(b)),
+        "Vault" => (44, vault_nbt(data, b)),
+        _ => return None,
+    })
 }
 
 /// チャンクの BE を Java の形に（看板などは blockent.rs、B2 の物はここ）。状態も B3 で直す
@@ -342,14 +491,14 @@ pub(crate) fn state_at(shared: &Shared, data: &JavaData, w: &crate::world::sourc
     fix(data, shared, p, st, be.as_ref())
 }
 
-/// BE が届いたあと（ベッド・旗の色・植木鉢）に、直した状態を送り直す。変わらなければ None
-pub(crate) fn block_packet(shared: &Shared, data: &JavaData, dim: i32, p: [i32; 3]) -> Option<super::codec::W> {
+/// BE が届いたあと（ベッド・旗の色・植木鉢）に、直した状態を送り直す。変わらなければ None（always なら、いつも送る）
+pub(crate) fn block_packet(shared: &Shared, data: &JavaData, dim: i32, p: [i32; 3], always: bool) -> Option<super::codec::W> {
     let w = shared.world_in(dim)?;
     let b = w.layers_at(p, &shared.blocks, shared.air, shared.fallback_block)?;
     let st = data.state_of(b.0);
     let mut nst = state_at(shared, data, w, p, st);
     // 直しが無くても送る（植木鉢から取り出した・色の BE が消えた: クライアントは前の直しを持っている）
-    if nst == st && !wants(data, st) {
+    if nst == st && !always && !wants(data, st) {
         return None;
     }
     if shared.blocks.by_hash(b.1).is_some_and(|x| x.name == "minecraft:water" || x.name == "minecraft:flowing_water") {
@@ -358,4 +507,73 @@ pub(crate) fn block_packet(shared: &Shared, data: &JavaData, dim: i32, p: [i32; 
     let mut wr = super::codec::W::packet(data.pid("play", "clientbound", "CLIENTBOUND_BLOCK_UPDATE"));
     wr.position(p).varint(nst as i32);
     Some(wr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 実体が無いと見えないブロックに、26.3 の番号の実体を付ける。書見台の本・像の姿は状態で見せる
+    #[test]
+    fn unseen_blocks_get_entities() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let d = JavaData::load(&sh.blocks);
+        let st = |n: &str| d.blocks[tab(&d).by_name[n]].default;
+        for (n, ty) in [
+            ("enchanting_table", 13),
+            ("end_portal", 14),
+            ("beacon", 15),
+            ("end_gateway", 22),
+            ("conduit", 25),
+            ("lectern", 29),
+            ("soul_campfire", 32),
+            ("oak_shelf", 39),
+            ("suspicious_sand", 40),
+            ("trial_spawner", 43),
+            ("vault", 44),
+            ("waxed_copper_golem_statue", 47),
+            ("potent_sulfur", 48),
+        ] {
+            assert_eq!(java(&d, st(n), None).map(|x| x.0), Some(ty), "{n}");
+        }
+        assert!(java(&d, st("chiseled_bookshelf"), None).is_none());
+
+        // 書見台の既定は 北・本なし・信号なし
+        let (l, mut be) = (st("lectern"), Compound::new());
+        be.insert("hasBook", Value::Byte(1));
+        assert_eq!(fix(&d, &sh, [0; 3], l, Some(&be)), l - 2);
+        be.insert("hasBook", Value::Byte(0));
+        assert_eq!(fix(&d, &sh, [0; 3], l - 2, Some(&be)), l);
+        let g = st("copper_golem_statue");
+        be.insert("Pose", Value::Int(3));
+        assert_eq!(fix(&d, &sh, [0; 3], g, Some(&be)), g + 24);
+    }
+
+    /// 棚の物: 空の枠は飛ばし、エンチャントした物は光らせる
+    #[test]
+    fn shelf_items() {
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let d = JavaData::load(&sh.blocks);
+        let item = |name: &str, n: i8| {
+            let mut c = Compound::new();
+            c.insert("Name", Value::String(name.into()));
+            c.insert("Count", Value::Byte(n));
+            c
+        };
+        let mut sword = item("minecraft:iron_sword", 1);
+        let mut tag = Compound::new();
+        tag.insert("ench", Value::List(10, vec![]));
+        sword.insert("tag", Value::Compound(tag));
+        let mut be = Compound::new();
+        be.insert("Items", Value::List(10, vec![Value::Compound(item("", 0)), Value::Compound(sword), Value::Compound(item("minecraft:apple", 64))]));
+        let Nbt::Compound(root) = shelf_nbt(&d, Some(&be)) else { panic!() };
+        let Nbt::List(items) = &root[0].1 else { panic!() };
+        assert_eq!(items.len(), 2);
+        let mut raw = vec![];
+        items[0].write(&mut raw);
+        let has = |w: &str| raw.windows(w.len()).any(|x| x == w.as_bytes());
+        assert!(has("minecraft:iron_sword") && has("minecraft:enchantment_glint_override"));
+    }
 }

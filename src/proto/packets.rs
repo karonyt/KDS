@@ -624,7 +624,8 @@ pub fn player_list_add(entries: &[ListEntry]) -> Vec<u8> {
             w.varu32(1).u8(0); // variant=add, legacy action=add
             w.uuid(e.uuid);
             // XUID は数字だけ（Java の人の "java-…" は本物の統合版へは出さない。BDS もオフラインの人は空で送る）
-            let xuid = if !e.xuid.is_empty() && e.xuid.bytes().all(|b| b.is_ascii_digit()) { e.xuid } else { "" };
+            // Java の人の数字の XUID（8000…・19 桁。java/xuid.rs）も本物の Xbox のものではないので出さない
+            let xuid = if !e.xuid.is_empty() && e.xuid.bytes().all(|b| b.is_ascii_digit()) && !crate::java::xuid::is_java(e.xuid) { e.xuid } else { "" };
             w.vari64(e.entity_unique_id).string(e.username).string(xuid).string("").string("");
             w.i32(e.build_platform);
             write_skin(w, e.skin);
@@ -721,6 +722,8 @@ fn move_player_with(runtime_id: u64, pos: [f32; 3], pitch: f32, yaw: f32, head_y
 
 /// Text: チャット（type 1, category 1=authored）。
 pub fn text_chat(source: &str, message: &str, xuid: &str) -> Vec<u8> {
+    // Java の人の XUID は本物の統合版へ出さない（java/xuid.rs）
+    let xuid = if crate::java::xuid::is_java(xuid) { "" } else { xuid };
     packet(id::TEXT, |w| {
         w.bool(false).u8(1).u8(1).string(source).string(message);
         w.string(xuid).string("").bool(false);

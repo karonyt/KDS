@@ -113,15 +113,17 @@ fn take_motion(rid: u64) -> Option<[f32; 3]> {
 pub static SOLID_ENTS: std::sync::RwLock<Vec<(i32, [f32; 3], f32, f32)>> = std::sync::RwLock::new(Vec::new());
 
 /// まわりのブロック（1 回の read_box で読む）
-struct Env {
+struct Env<'a> {
     min: [i32; 3],
     size: [usize; 3],
     rids: Vec<u32>,
     dim: i32,
+    /// 柵などの腕を出すときに使う（単体試験では None＝腕なし）
+    sh: Option<&'a Shared>,
 }
 
-impl Env {
-    fn read(shared: &Shared, dim: i32, a: [f32; 3], b: [f32; 3]) -> Option<Self> {
+impl<'a> Env<'a> {
+    fn read(shared: &'a Shared, dim: i32, a: [f32; 3], b: [f32; 3]) -> Option<Self> {
         let w = shared.world()?;
         let lo = [a[0].min(b[0]) - 1.0, a[1].min(b[1]) - EYE - 1.7, a[2].min(b[2]) - 1.0];
         let hi = [a[0].max(b[0]) + 1.0, a[1].max(b[1]) + 0.6, a[2].max(b[2]) + 1.0];
@@ -133,7 +135,15 @@ impl Env {
         let max = [hi[0].floor() as i32, hi[1].floor() as i32, hi[2].floor() as i32];
         let rids = w.read_box(min, max, &shared.blocks, shared.air, shared.fallback_block);
         let size = [(max[0] - min[0] + 1) as usize, (max[1] - min[1] + 1) as usize, (max[2] - min[2] + 1) as usize];
-        Some(Env { min, size, rids, dim })
+        Some(Env { min, size, rids, dim, sh: Some(shared) })
+    }
+
+    /// 柵・板ガラス・鉄格子の、隣とつながる腕（表の箱は柱だけ）。隣が読んだ範囲の外ならワールドから引く
+    fn arms(&self, p: [i32; 3], rid: u32) -> Vec<[f32; 6]> {
+        use crate::game::mobs::physics::{arms_with, conn_of};
+        let Some(sh) = self.sh.filter(|_| bc::get(rid) & bc::CONN != 0) else { return vec![] };
+        let mut get = |q: [i32; 3]| self.rid(q).or_else(|| sh.world()?.block_at(q, &sh.blocks, sh.air, sh.fallback_block)).unwrap_or(sh.air);
+        arms_with(sh, &mut get, p, conn_of(sh, rid))
     }
 
     fn rid(&self, b: [i32; 3]) -> Option<u32> {
@@ -184,7 +194,7 @@ impl Env {
                     }
                     let o = [x as f32, y as f32, z as f32];
                     match bc::info(rid) {
-                        Some(i) => i.boxes.iter().any(|b| (0..3).all(|k| lo[k] < o[k] + b[k + 3] && hi[k] > o[k] + b[k])),
+                        Some(i) => i.boxes.iter().chain(&self.arms([x, y, z], rid)).any(|b| (0..3).all(|k| lo[k] < o[k] + b[k + 3] && hi[k] > o[k] + b[k])),
                         // 知らないブロックは丸ごと
                         None => (0..3).all(|k| lo[k] < o[k] + 1.0 && hi[k] > o[k]),
                     }
@@ -229,7 +239,7 @@ impl Env {
                         }
                         continue;
                     };
-                    for bx in &info.boxes {
+                    for bx in info.boxes.iter().chain(&self.arms([x, y, z], rid)) {
                         let top = y as f32 + bx[4];
                         if top >= feet - 0.1
                             && top <= feet + 0.1
@@ -556,6 +566,31 @@ pub fn loading_grace(s: &mut Session) {
     st.out_since = None;
 }
 
+/// from → to の動きがボーダーの壁（world/border.rs）を越えるか。
+/// 本物の統合版クライアントは、チャンクに付いた柱の一覧で自分から止まる。ここで止めるのは、それを知らないクライアント:
+/// Java 版の人・一覧の無いチャンクを持ったまま本体の入れ替えをまたいだ人・後から置いたボーダー（BDS もチャンクは送り直さない）。
+/// サバイバルとアドベンチャーだけ（BDS 1.26.70.3・12/25 par/bp/KaroBord1・2: クリエイティブとスペクテイターは通れる）
+fn border_crossed(s: &Session, shared: &Shared, from: [f32; 3], to: [f32; 3]) -> bool {
+    matches!(s.game_mode, 0 | 2)
+        && shared.world_in(s.dim).is_some_and(|w| crate::world::border::crossed([from[0], from[2]], [to[0], to[2]], |cx, cz| w.border_cols(cx, cz, &shared.blocks, shared.fallback_block)))
+}
+
+/// 壁で止めた人を置く所。壁に沿ってすべる・落ちるのはそのまま（BDS も横だけ止まる）。
+/// 歩きより速くはすべらせず、上がらせず、途中でブロックに当たるなら元の所（ここで動きの検査を抜けさせない）
+fn border_stop(s: &Session, shared: &Shared, from: [f32; 3], to: [f32; 3]) -> [f32; 3] {
+    let Some(w) = shared.world_in(s.dim) else { return from };
+    let q = crate::world::border::stop([from[0], from[2]], [to[0], to[2]], |cx, cz| w.border_cols(cx, cz, &shared.blocks, shared.fallback_block));
+    let d = [q[0] - from[0], to[1].min(from[1]) - from[1], q[1] - from[2]];
+    if d[0].hypot(d[2]) > 0.36 || d[1] < -4.0 {
+        return from;
+    }
+    let at = |t: f32| [from[0] + d[0] * t, from[1] + d[1] * t, from[2] + d[2] * t];
+    let p = at(1.0);
+    let n = (super::dist3(from, p) / 0.4).ceil().max(1.0) as i32;
+    let clear = Env::read(shared, s.dim, from, p).is_some_and(|e| (1..=n).all(|i| !e.body_hits(at(i as f32 / n as f32), 1.8)));
+    if clear { p } else { from }
+}
+
 /// 取り消したブロックを覚えておく時間（tick）
 const GUARD_TICKS: u64 = 40;
 
@@ -602,7 +637,12 @@ fn body_hits_guard(shared: &Shared, dim: i32, eye: [f32; 3], guards: &[([i32; 3]
     for (b, _) in guards {
         let rid = w.block_at(*b, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
         let Some(info) = bc::info(rid) else { continue };
-        if body_in_boxes(eye, *b, &info.boxes) {
+        let mut boxes = std::borrow::Cow::Borrowed(&info.boxes);
+        if bc::get(rid) & bc::CONN != 0 {
+            let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+            boxes = std::borrow::Cow::Owned(crate::game::mobs::physics::shape_with(shared, &mut get, *b, rid));
+        }
+        if body_in_boxes(eye, *b, &boxes) {
             return Some(*b);
         }
     }
@@ -735,6 +775,11 @@ pub fn going(s: &Session) -> Option<f32> {
     own.then(|| t.next().zip(t.next()).map_or(0.0, |(a, b)| super::dist3(a.1, b.1)))
 }
 
+/// 戻す・動かす位置をクライアントへ最後に送った tick（受け取るのを待っている間だけ）。Java 版の人へ送り直すかを見る（java/play.rs）
+pub fn asked_at(s: &Session) -> Option<u64> {
+    s.ac.mv.await_tp.map(|w| w.2)
+}
+
 /// 送られた位置を確かめ、受け入れる位置を返す（戻したときはサーバーの位置）。
 pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128, ctick: u64) -> [f32; 3] {
     let c = cfg();
@@ -742,7 +787,7 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
     if let Some((sent, near)) = s.ac.mv.resume_wait {
         let tick = s.tick;
         let target = s.position;
-        if s.dim_changing.is_none() && client.iter().all(|v| v.is_finite()) && super::dist3(client, target) <= near + c.acceptance {
+        if s.dim_changing.is_none() && client.iter().all(|v| v.is_finite()) && super::dist3(client, target) <= near + c.acceptance && !border_crossed(s, shared, target, client) {
             let st = &mut s.ac.mv;
             st.resume_wait = None;
             st.await_tp = None;
@@ -791,6 +836,16 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
     // 宙で止まる・届いた地形の上へ押し戻されるので、落ちない・壁の中・速さを数えない（12/18 #1545 資源3: 新しい地形をよく作る）。
     // 1 tick に動ける長さ（下の「瞬間移動」）は、届いていなくても見る
     let st_last = s.ac.mv.last;
+    // ボーダーの壁を越えた: 壁の手前へ置く（チートの検査ではなく壁の決まりなので、記録には残さない）
+    if !moved_by_server && s.ac.mv.await_tp.is_none() && border_crossed(s, shared, st_last, client) {
+        let to = border_stop(s, shared, st_last, client);
+        let fall = s.fall_distance;
+        put_back(s, to);
+        // 壁に沿って落ちている途中でも、落ちた高さは数え直さない
+        s.fall_distance = fall;
+        s.ac.mv.last_ctick = ctick;
+        return to;
+    }
     let k = if ctick > s.ac.mv.last_ctick && s.ac.mv.last_ctick > 0 { (ctick - s.ac.mv.last_ctick).clamp(1, 20) as f32 } else { 1.0 };
     if !moved_by_server && s.ac.mv.await_tp.is_none() && super::dist3(client, st_last) <= 10.0 * k && s.chunk_waiting((client[0].floor() as i32) >> 4, (client[2].floor() as i32) >> 4) {
         let st = &mut s.ac.mv;
@@ -812,8 +867,10 @@ pub fn on_input(s: &mut Session, shared: &Shared, client: [f32; 3], flags: u128,
         // 取り消したドアの向こう側から送られた位置は、戻し先の近くでも「戻った」と見ない。
         // 前は戻し先から 3 ブロック以内なら受け入れていたので、戻した直後の次の動き（まだ戻しが届いていない・もうドアを越えている）が
         // そのまま通り、断られたドアを連打すると通り抜けられた（12/22 Earth の動画）
-        let behind = c.cancel_phase.enforce() && !s.ac.mv.guards.is_empty() && crossed_guard(shared, s.dim, target, client, &s.ac.mv.guards).is_some();
-        if behind {
+        let door = c.cancel_phase.enforce() && !s.ac.mv.guards.is_empty() && crossed_guard(shared, s.dim, target, client, &s.ac.mv.guards).is_some();
+        // ボーダーの壁の向こうから送られた位置も同じ（止めた直後は、クライアントがまだ壁を越えた所にいる）
+        let behind = door || super::dist3(client, target) <= 12.0 && border_crossed(s, shared, target, client);
+        if door {
             // 戻るまで覚えておく
             for g in s.ac.mv.guards.iter_mut() {
                 g.1 = tick;
@@ -1085,26 +1142,31 @@ fn round(p: [f32; 3]) -> [f32; 3] {
     p.map(|v| (v * 100.0).round() / 100.0)
 }
 
+/// サーバーの位置 to へ置き、クライアントがそこへ来るまで送られた位置を受け入れない
+fn put_back(s: &mut Session, to: [f32; 3]) {
+    let tick = s.tick;
+    s.teleport(to);
+    let st = &mut s.ac.mv;
+    st.await_tp = Some((to, tick, tick));
+    st.tp_strict = true;
+    st.tp_sent = false;
+    st.stale = None;
+    st.tp_n = (1, 0);
+    st.reset_at(to, tick);
+    st.vh = 0.0;
+    st.server_seen = Some(to);
+}
+
 /// 戻す（enforce）か、記録だけ（observe）
 fn correct(s: &mut Session, mode: Mode, to: [f32; 3], kind: &'static str, detail: std::fmt::Arguments) {
     flag(s, kind, detail);
-    let tick = s.tick;
     // 戻す先が遠い（最後に地面にいた所・ずれが小さかった最後の所が何秒も前の所のまま）ときは、ひとつ前に受け入れた位置へ戻す。
     // BDS（server-auth-with-rewind）はサーバーで動かした今の位置へ直すだけで、何秒も前の所へは戻さない。
     // 12/18 #1545 資源3: 山を下りている途中に山頂付近へ戻された（下りで地面のない tick が続くと、戻す先が山頂のまま残る）
     let to = if super::dist3(to, s.position) > FAR_BACK && s.ac.mv.started { s.position } else { to };
     if mode.enforce() {
         crate::game::stall::corrected(&s.identity.display_name, kind);
-        s.teleport(to);
-        let st = &mut s.ac.mv;
-        st.await_tp = Some((to, tick, tick));
-        st.tp_strict = true;
-        st.tp_sent = false;
-        st.stale = None;
-        st.tp_n = (1, 0);
-        st.reset_at(to, tick);
-        st.vh = 0.0;
-        st.server_seen = Some(to);
+        put_back(s, to);
     } else {
         let st = &mut s.ac.mv;
         st.drift = 0.0;
@@ -1243,7 +1305,7 @@ mod tests {
     }
 
     /// x,z は -2..=2、y は 60..=99。床 y=70 は石、(0, 71..=85, 0) は足場の柱
-    fn world() -> Env {
+    fn world() -> Env<'static> {
         table();
         let min = [-2, 60, -2];
         let size = [5usize, 40, 5];
@@ -1260,7 +1322,7 @@ mod tests {
         for y in 71..=85 {
             set([0, y, 0], SCAFFOLD);
         }
-        Env { min, size, rids, dim: 0 }
+        Env { min, size, rids, dim: 0, sh: None }
     }
 
     #[test]

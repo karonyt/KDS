@@ -41,6 +41,10 @@ pub struct ItemX {
     pub absorb: Vec<String>,
     /// use_modifiers の use_duration（tick）。食べ物でない物も ClickAir で使い始め・使い終わり（itemStartUse・itemCompleteUse）を出す（BDS 1.26.66 で撮った）
     pub use_ticks: Option<u32>,
+    /// use_modifiers の movement_modifier（使っている間の歩く速さの倍率）。Java の人のクライアントへ渡す（java/rpack.rs）
+    pub move_mod: Option<f32>,
+    /// use_animation の番号（addon_items.rs の use_anim。0 = なし）。Java の人のクライアントへ渡す
+    pub anim: i32,
     /// minecraft:allow_off_hand（ScriptAPI の setEquipment(Offhand) が通すか。BDS 1.26.66 で撮った）
     pub off_hand: bool,
     /// minecraft:display_name の value（ScriptAPI の localizationKey はこの文字そのもの。BDS 1.26.70.3 で測った）

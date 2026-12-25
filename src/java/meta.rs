@@ -349,9 +349,8 @@ fn stand_pose(i: i32) -> [[f32; 3]; 6] {
 /// モブ（バニラ・アドオン）の見た目。`java` は Java の種類の名前（entities.tsv の 2 列目）、`owner` は飼い主の UUID、
 /// `baby` は子供の姿、`hide` は体を透明にする（独自モデルを重ねるとき）
 pub fn mob(m: &mut Meta, data: &JavaData, java: &str, mb: &Mob, owner: Option<[u8; 16]>, baby: bool, hide: bool) {
-    let d = mb.def();
     let mut fl = 0u8;
-    if mb.fire_ticks > 0 && !d.fire_immune {
+    if mb.fire_ticks > 0 && !mb.fireproof() {
         fl |= F_FIRE;
     }
     if hide || mb.effects.has(crate::game::effects::INVISIBILITY) {
@@ -361,21 +360,13 @@ pub fn mob(m: &mut Meta, data: &JavaData, java: &str, mb: &Mob, owner: Option<[u
     let name = mb.name.as_deref().filter(|n| !n.is_empty() && !n.contains('\n'));
     m.opt_text("custom_name", name.map(name_text).as_ref());
     m.boolean("custom_name_visible", name.is_some());
-    if mb.dead.is_none() {
-        m.pose(STANDING);
-    }
     let (colour, ambient) = mb.effects.colour();
     m.effect_particles(colour, ambient);
     if m.has("baby") {
         m.boolean("baby", baby);
     }
-    if m.has("immune_to_zombification") {
-        // Java は地上のピグリン・ホグリンを震わせる（ゾンビ化は統合版のゲームが決める）
-        m.boolean("immune_to_zombification", true);
-    }
-    // mob_flags: 4 = 襲っている（ゾンビが腕を上げる等）
-    m.byte("mob_flags", if mb.ai.target.is_some() { 0x04 } else { 0 });
-    let tamed = mb.tamed;
+    // 姿（座る・眠る・怒るなど）
+    super::mob_look::put(m, data, java, mb);
     match java {
         "sheep" => {
             m.byte("wool", (mb.color as u8 & 0x0f) | if mb.sheared { 0x10 } else { 0 });
@@ -392,7 +383,7 @@ pub fn mob(m: &mut Meta, data: &JavaData, java: &str, mb: &Mob, owner: Option<[u
         }
         "creeper" => {
             m.int("swell_dir", if mb.ai.fuse >= 0 { 1 } else { -1 });
-            m.boolean("is_powered", mb.ai.x.lo & (1 << 9) != 0);
+            m.boolean("is_powered", mb.charged || mb.ai.x.lo & (1 << 9) != 0);
             m.boolean("is_ignited", mb.ai.lit);
         }
         "enderman" => {
@@ -401,34 +392,29 @@ pub fn mob(m: &mut Meta, data: &JavaData, java: &str, mb: &Mob, owner: Option<[u
             m.boolean("creepy", mb.ai.angry_until > mb.age);
         }
         "cat" => {
-            m.byte("flags", if tamed { 0x04 } else { 0 });
             m.opt_uuid("owneruuid", owner);
             m.registry("variant", CAT_VARIANT, data.registry_index("minecraft:cat_variant", cat_key(mb.variant)));
             m.int("collar_color", mb.color.clamp(0, 15));
         }
         "wolf" => {
-            m.byte("flags", if tamed { 0x04 } else { 0 });
             m.opt_uuid("owneruuid", owner);
             m.int("collar_color", mb.color.clamp(0, 15));
             m.registry("variant", WOLF_VARIANT, data.registry_index("minecraft:wolf_variant", wolf_key(mb.variant)));
         }
         "parrot" => {
-            m.byte("flags", if tamed { 0x04 } else { 0 });
             m.opt_uuid("owneruuid", owner);
             m.int("variant", mb.variant.clamp(0, 4));
         }
+        "nautilus" | "zombie_nautilus" => {
+            m.opt_uuid("owneruuid", owner);
+        }
         "horse" => {
-            m.byte("flags", if tamed { 0x02 } else { 0 });
             m.int("type_variant", (mb.variant.clamp(0, 6)) | (mb.mark.clamp(0, 4) << 8));
         }
-        "donkey" | "mule" | "skeleton_horse" | "zombie_horse" | "camel" => {
-            m.byte("flags", if tamed { 0x02 } else { 0 });
-            if m.has("chest") {
-                m.boolean("chest", mb.chested);
-            }
+        "donkey" | "mule" => {
+            m.boolean("chest", mb.chested);
         }
         "llama" | "trader_llama" => {
-            m.byte("flags", if tamed { 0x02 } else { 0 });
             m.boolean("chest", mb.chested);
             m.int("variant", mb.variant.clamp(0, 3));
         }

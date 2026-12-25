@@ -2242,7 +2242,7 @@ fn summon(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
             super::mobs::lightning::strike(&mut m, w.shared, w.sessions, w.out, pos, None);
             w.ents.mobs = m;
         } else {
-            super::mobs::firework::launch(w.ents, w.sessions, w.shared, None, pos, [0.0, 0.05, 0.0], None, false, None, w.out, w.rng);
+            super::mobs::firework::launch(w.ents, w.sessions, w.shared, None, pos, None, None, w.out, w.rng);
         }
         return o.ok("commands.summon.success", vec![]);
     }
@@ -2256,18 +2256,19 @@ fn summon(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         let pos = [p[0] as f32, p[1] as f32, p[2] as f32];
         let _dim = super::dim::enter(ctx.dim);
         let mut m = std::mem::take(&mut w.ents.mobs);
-        super::mobs::tnt::spawn(&mut m, w.shared, w.sessions, w.out, w.rng, pos, super::mobs::tnt::FUSE, None); // /summon・spawnEntity も火をつけた時と同じに跳ね上がる（BDS 1.26.70.3 12/23・bp/KaroRgB: 高さ 14 から 14.16→14.28→14.35→14.38）
+        // 出してから 81 tick で爆発（BDS 1.26.70.3 12/24 bp/KaroTn3。信号・火打石でつけた TNT は 80 のまま合っている）
+        super::mobs::tnt::spawn(&mut m, w.shared, w.sessions, w.out, w.rng, pos, super::mobs::tnt::FUSE + 1, None); // /summon・spawnEntity も火をつけた時と同じに跳ね上がる（BDS 1.26.70.3 12/23・bp/KaroRgB: 高さ 14 から 14.16→14.28→14.35→14.38）
         w.ents.mobs = m;
         return o.ok("commands.summon.success", vec![]);
     }
-    // エヴォーカーの牙（mobs/raid.rs の fang_at。BDS 1.26.70.3 で成功）
+    // エヴォーカーの牙（mobs/evoker.rs。BDS 1.26.70.3 で成功）
     if short == "evocation_fang" {
         let p = match a.pos() {
             Some(c) => resolve(ctx, &c, true),
             None => ctx.pos,
         };
         let pos = [p[0] as f32, p[1] as f32, p[2] as f32];
-        super::mobs::raid::fang_at(&mut w.ents.mobs, w.shared, w.sessions, pos, ctx.dim, w.out);
+        super::mobs::evoker::summon(&mut w.ents.mobs, w.shared, w.sessions, pos, ctx.dim, w.out);
         return o.ok("commands.summon.success", vec![]);
     }
     // 投げ物と矢（mobs/thrown.rs・mobs/arrows.rs）。その場に速さ 0 で出て落ちる。BDS 1.26.70.3 で通ったものだけ
@@ -2378,12 +2379,8 @@ fn summon(w: &mut W, ctx: &Ctx, a: &mut Args, o: &mut Out) {
         // 出たときのイベントを書いた /summon は spawn を鳴らさない・高さは目の所（体の高さ × 0.85）。12/22 BDS で 20 通り見た
         let snd = super::mobs::summon_sound(w.shared, m);
         if snd != "spawn" || event.is_none() {
-            let pk = super::mobs::mob_sound(snd, [m.pos[0], m.pos[1] + m.def().height * 0.85, m.pos[2]], &m.def().id);
+            let pk = super::mobs::voice(m, snd);
             w.out.broadcast(w.sessions, &pk, None);
-        }
-        // コウモリはすぐ飛び立つ: takeoff（足の高さ。BDS で spawn の 1 tick 後）
-        if m.def().id == "minecraft:bat" {
-            w.out.broadcast(w.sessions, &super::mobs::mob_sound("takeoff", m.pos, &m.def().id), None);
         }
     }
     o.ok("commands.summon.success", vec![]);
@@ -2532,7 +2529,11 @@ fn make_stack(w: &W, name: &str, count: u8, data: u32, comps: Option<&str>) -> R
         nbt.insert("Damage", crate::proto::nbt::Value::Int(data as i32));
         data = 0;
     }
-    Ok(Stack { id: info.id, meta: data, count, block_rid, nbt: (!nbt.0.is_empty()).then_some(nbt), stack_id: 0 })
+    let mut st = Stack { id: info.id, meta: data, count, block_rid, nbt: (!nbt.0.is_empty()).then_some(nbt), stack_id: 0 };
+    // 花火・花火の星・旗は、作業台で作った物と同じ中の情報が付く（BDS 1.26.70.3・12/25 par/bp/KaroRod1: give firework_rocket → Fireworks、
+    // give banner 1 4 → Type 0、give firework_star 1 4 → 4 の色。スクリプトの new ItemStack には付かない）
+    w.shared.tables.fill_made(&mut st, &n);
+    Ok(st)
 }
 
 /// 相手へ届く知らせ（BDS は Text の type 10 で rawtext の JSON。引数なしは "with":{"rawtext":null}。末尾に改行。12/8 BDS で確かめた）

@@ -18,12 +18,13 @@ mod cmds;
 mod display;
 mod ents;
 mod meta;
+mod mob_look;
 mod fast;
 mod comp;
 mod form;
 pub(crate) mod lang;
 mod textc;
-mod input;
+pub(crate) mod input;
 mod fx;
 mod custom;
 mod frames;
@@ -54,6 +55,9 @@ mod rig;
 mod ent_skin;
 mod transfer_probe;
 mod boss;
+pub(crate) mod proxy;
+pub mod xuid;
+mod camera;
 
 use crate::game::players::Outbox;
 use crate::game::session::{Session, Shared};
@@ -77,7 +81,8 @@ pub fn prefix() -> &'static str {
     P.get_or_init(|| std::env::var("KARO_JAVA_PREFIX").unwrap_or_else(|_| ".".into()))
 }
 
-/// Java の人の ID（統合版の XUID の代わり。保存・権限・allowlist はこれで引く）。紐づけは後の段階（PLAN.md）
+/// Java の人の前の ID（12/20 まで XUID の代わりに使っていた "java-<uuid 16 進>"）。今の XUID は xuid.rs（数字だけ）。
+/// 前の ID の保存（players/・スクリプトの記録・権限）は、初めて入ったときに今の XUID へ移す（play.rs）
 pub fn java_id(uuid: &[u8; 16]) -> String {
     format!("java-{}", codec::uuid_hex(uuid))
 }
@@ -88,6 +93,11 @@ static TRANSFERS: std::sync::Mutex<Vec<(ConnId, String, u16)>> = std::sync::Mute
 /// Java 版の人を host:port へ移す（Java 1.20.5+ の Transfer。行き先は Java を受ける番号。KDS なら統合版と同じ番号で受けられる）
 pub fn request_transfer(conn: ConnId, host: &str, port: u16) {
     TRANSFERS.lock().unwrap_or_else(|e| e.into_inner()).push((conn, host.to_string(), port));
+}
+
+/// この Java の人の移動を中継で扱えるか（この鯖が中継元か、この人が中継されて来た）。名前での移動（/server・port 0）に使う
+pub fn can_proxy(conn: ConnId) -> bool {
+    proxy::proxy_mode() || (is_java(conn) && proxy::is_forwarded(conn - CONN_BASE))
 }
 
 pub(crate) fn registry_packets() -> &'static Vec<Vec<u8>> {
@@ -191,6 +201,30 @@ impl Chunks {
     }
 }
 
+/// Java の人が使う大きい表（翻訳・パックの割り当て・独自エンティティの形と骨・レシピ）を、名乗りを受けたときに別のスレッドで読む（1 回だけ）。
+/// 前は入ったあとの本体の tick で読んでいて、最初の人のときに全員が約 0.7 秒止まった（12/24 Earth: 翻訳 0.14 秒・骨 0.37 秒ほか）。
+/// 本体の起動のときに読まないのは、Java の人が来ない鯖でメモリを使わないため
+fn warmer(shared: &Arc<Shared>, data: &'static JavaData) -> Box<dyn Fn() + Send + Sync> {
+    let shared = shared.clone();
+    let once = std::sync::Once::new();
+    Box::new(move || {
+        once.call_once(|| {
+            let sh = shared.clone();
+            let _ = std::thread::Builder::new().name("java-warm".into()).spawn(move || {
+                let t = std::time::Instant::now();
+                lang::warm(&sh);
+                let _ = rpack::map(data);
+                ents::warm();
+                let _ = rig::rig("");
+                let _ = station::cuts(data, &sh);
+                let _ = craft::book(&sh.tables);
+                let _ = craft::tag_items(data, "");
+                eprintln!("java: Java の人が使う表を読んだ（{:?}）", t.elapsed());
+            });
+        });
+    })
+}
+
 pub struct JavaServer {
     rx: Receiver<ToMain>,
     pub(crate) data: &'static JavaData,
@@ -254,7 +288,14 @@ impl JavaServer {
             online_mode,
         });
         let (tx, rx) = channel();
-        let ctx = Arc::new(net::Ctx { data, status: status.clone(), to_main: tx, next_id: std::sync::atomic::AtomicU64::new(0) });
+        proxy::set_to_main(tx.clone());
+        if proxy::backend_mode() {
+            eprintln!("java: 中継の行き先として動く（KARO_JAVA_BACKEND=1。中継元の名乗りの無い接続は入れない）");
+        }
+        if proxy::proxy_mode() {
+            eprintln!("java: 中継元として動く（KARO_JAVA_PROXY）");
+        }
+        let ctx = Arc::new(net::Ctx { data, status: status.clone(), to_main: tx, next_id: std::sync::atomic::AtomicU64::new(0), warm: warmer(shared, data) });
         let _ = registry_packets();
         let _ = config_tags_packet();
         let _ = rpack::get();
@@ -287,11 +328,34 @@ impl JavaServer {
         for (conn, host, port) in std::mem::take(&mut *TRANSFERS.lock().unwrap_or_else(|e| e.into_inner())) {
             if let Some(jp) = self.players.get(&conn) {
                 let name = sessions.get(&conn).map(|s| s.identity.display_name.clone()).unwrap_or_default();
-                eprintln!("java: {name} を {host}:{port} へ移す（Transfer）");
-                let mut w = codec::W::packet(self.data.pid("play", "clientbound", "CLIENTBOUND_TRANSFER"));
-                w.string(&host);
-                w.varint(port as i32);
-                let _ = jp.tx.send(WCmd::Pkt(w.finish()));
+                let say = |m: &str| {
+                    let mut w = codec::W::packet(self.data.pid("play", "clientbound", "CLIENTBOUND_SYSTEM_CHAT"));
+                    w.text(m).bool(false);
+                    let _ = jp.tx.send(WCmd::Pkt(w.finish()));
+                };
+                // 中継されて来た人（この鯖は中継の行き先）: 移動は中継元（ロビーの KDS）に頼む（proxy.rs）
+                if jp.forwarded {
+                    eprintln!("java: {name} の移動 {host}:{port} を中継元へ頼む（karo:transfer）");
+                    let _ = jp.tx.send(WCmd::Pkt(proxy::transfer_packet(self.data, &host, port)));
+                    continue;
+                }
+                match proxy::resolve(&host, port) {
+                    Some(proxy::Target::Local) => say("§eもうこのサーバーにいます"),
+                    Some(proxy::Target::Backend(n, a)) => {
+                        eprintln!("java: {name} を {n}（{a}）へ中継で移す");
+                        if let Err(e) = proxy::begin(conn - CONN_BASE, n, a) {
+                            say(&format!("§c{e}"));
+                        }
+                    }
+                    None if port == 0 => say("§cJava 版では、このサーバー移動は使えません"),
+                    None => {
+                        eprintln!("java: {name} を {host}:{port} へ移す（Transfer）");
+                        let mut w = codec::W::packet(self.data.pid("play", "clientbound", "CLIENTBOUND_TRANSFER"));
+                        w.string(&host);
+                        w.varint(port as i32);
+                        let _ = jp.tx.send(WCmd::Pkt(w.finish()));
+                    }
+                }
             }
         }
         while let Ok(m) = self.rx.try_recv() {
@@ -325,25 +389,23 @@ impl JavaServer {
                         }
                         keep
                     });
-                    let jp = self.players.remove(&conn);
-                    self.fx.remove(&conn);
-                    if let Some(jp) = &jp {
-                        let _ = jp.tx.send(WCmd::Close);
+                    self.leave(sessions, shared, out, ents, rng, conn, tick, true, &why);
+                }
+                ToMain::Switch(id) => {
+                    // 中継の行き先へつながった: この鯖からは抜けたことにして（保存・playerLeave・ほかの人の画面から消す）、切り替える
+                    let conn = CONN_BASE + id;
+                    if self.players.contains_key(&conn) {
+                        self.leave(sessions, shared, out, ents, rng, conn, tick, false, "中継の行き先へ移った");
+                        proxy::start_pending(id);
+                    } else {
+                        proxy::cancel_pending(id);
                     }
-                    // スクリプトの playerLeave（統合版の切断と同じ。main.rs）。12/9 まで出しておらず、
-                    // アドオンの人ごとの状態（ロビーのパルクールの計時など）が残り、入り直すと戻され続けた
-                    crate::script::on_leave(sessions, shared, out, ents, rng, conn, tick);
-                    if let Some(mut s) = sessions.remove(&conn) {
-                        eprintln!("java: 切断 {} ({why})", s.identity.display_name);
-                        // 手の物・クラフトの並びを持ち物へ戻してから保存
-                        if let Some(mut jp) = jp {
-                            play::return_grid(&mut jp, &mut s, shared);
-                        }
-                        s.save_data(shared);
-                        if s.counted {
-                            shared.online.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        crate::game::players::left(sessions, &s, out);
+                }
+                ToMain::SwitchFailed(id, msg) => {
+                    if let Some(jp) = self.players.get(&(CONN_BASE + id)) {
+                        let mut w = codec::W::packet(self.data.pid("play", "clientbound", "CLIENTBOUND_SYSTEM_CHAT"));
+                        w.text(&format!("§c{msg}")).bool(false);
+                        let _ = jp.tx.send(WCmd::Pkt(w.finish()));
                     }
                 }
             }
@@ -353,7 +415,7 @@ impl JavaServer {
             // 同じ Java のアカウントがもう入っている（落ちてすぐ入り直し、前の接続がまだ切れていない）: バニラと同じく
             // 前の接続を「別の場所でログイン」で切り、保存してから新しい接続を入れる（前は新しい方を断っていたので、
             // 前の接続が時間切れになる 40 秒ほど入れなかった）。統合版の人と名前が重なるときは今までどおり新しい方を断る
-            let xid = java_id(&j.uuid);
+            let xid = play::xuid_for(shared, &j);
             let olds: Vec<ConnId> = sessions.iter().filter(|(c, s)| is_java(**c) && s.identity.xuid == xid).map(|(c, _)| *c).collect();
             for old in olds {
                 let jp = self.players.remove(&old);
@@ -401,6 +463,33 @@ impl JavaServer {
         }
         self.status.online.store(sessions.values().filter(|s| s.state == crate::game::session::State::InGame).count(), std::sync::atomic::Ordering::Relaxed);
         self.cost_us += t.elapsed().as_micros() as u64;
+    }
+
+    /// Java の人を抜けさせる（切断・中継の行き先へ移った）。保存・playerLeave・ほかの人の画面から消す。close なら接続も閉じる
+    #[allow(clippy::too_many_arguments)]
+    fn leave(&mut self, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut crate::game::entities::Entities, rng: &mut crate::game::items::Rng, conn: ConnId, tick: u64, close: bool, why: &str) {
+        let jp = self.players.remove(&conn);
+        self.fx.remove(&conn);
+        if close {
+            if let Some(jp) = &jp {
+                let _ = jp.tx.send(WCmd::Close);
+            }
+        }
+        // スクリプトの playerLeave（統合版の切断と同じ。main.rs）。12/9 まで出しておらず、
+        // アドオンの人ごとの状態（ロビーのパルクールの計時など）が残り、入り直すと戻され続けた
+        crate::script::on_leave(sessions, shared, out, ents, rng, conn, tick);
+        if let Some(mut s) = sessions.remove(&conn) {
+            eprintln!("java: 切断 {} ({why})", s.identity.display_name);
+            // 手の物・クラフトの並びを持ち物へ戻してから保存
+            if let Some(mut jp) = jp {
+                play::return_grid(&mut jp, &mut s, shared);
+            }
+            s.save_data(shared);
+            if s.counted {
+                shared.online.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            crate::game::players::left(sessions, &s, out);
+        }
     }
 
     /// Java の人へ、ゲームの状態から作ったものを送る。統合版のパケットの箱（outbox・s.out）から Java の人の分を取り除く。
@@ -455,7 +544,6 @@ impl JavaServer {
         let ids: Vec<ConnId> = self.players.keys().copied().collect();
         let mut roster = play::Roster::new(sessions);
         ents::add_mob_riders(&mut roster.riders, ents, sessions);
-        let mut sign_changed: Vec<[i32; 3]> = vec![];
         for id in ids {
             // メッセージ（統合版の Text・CommandOutput）だけ取り出し、残りは捨てる
             let mut pks = out.per_conn.remove(&id).unwrap_or_default();
@@ -472,6 +560,8 @@ impl JavaServer {
             // pks は長さ（varint）つきで並べたパケット列（proto::batch::append の形）
             // 翻訳の言語はその人の設定（lang.rs）
             lang::set_locale(shared, sessions.get(&id).map(|s| s.client.language_code.as_str()).unwrap_or(""));
+            // 中身の変わったブロックエンティティ（位置・その知らせ）
+            let mut be_changed: Vec<([i32; 3], Option<codec::W>)> = vec![];
             let mut i = 0usize;
             while i < pks.len() {
                 let (mut n, mut sh) = (0usize, 0u32);
@@ -490,7 +580,7 @@ impl JavaServer {
                     continue;
                 }
                 if let Some(p) = play::bedrock_message(jp, self.data, &pks[i..end], &name_of) {
-                    sign_changed.push(p);
+                    be_changed.push(p);
                 }
                 i = end;
             }
@@ -503,9 +593,12 @@ impl JavaServer {
             if s.tick % 100 == 0 {
                 play::refresh_list(jp, self.data, sessions);
             }
-            for p in sign_changed.drain(..) {
+            for (p, be) in be_changed {
                 self.chunks.invalidate((s.dim, p[0] >> 4, p[2] >> 4));
-                if let Some(w) = be_look::block_packet(shared, self.data, s.dim, p) {
+                if let Some(w) = be_look::block_packet(shared, self.data, s.dim, p, be.is_some()) {
+                    jp.send(w);
+                }
+                if let Some(w) = be {
                     jp.send(w);
                 }
             }
@@ -555,6 +648,15 @@ impl JavaServer {
     /// 入れ替え・止めるとき: Java の人には切断を送る（引き継ぎは後の段階。PLAN.md）
     pub fn shutdown(&mut self, msg: &str) {
         for jp in self.players.values() {
+            if jp.forwarded {
+                // 中継されて来た人（この鯖は中継の行き先）: 切らずに中継元（ロビー）へ戻してもらう（proxy.rs。行き先の名前が空 = 中継元）
+                let mut w = codec::W::packet(self.data.pid("play", "clientbound", "CLIENTBOUND_SYSTEM_CHAT"));
+                w.text(&format!("§e{msg}")).bool(false);
+                let _ = jp.tx.send(WCmd::Pkt(w.finish()));
+                let _ = jp.tx.send(WCmd::Pkt(proxy::transfer_packet(self.data, "", 0)));
+                let _ = jp.tx.send(WCmd::Close);
+                continue;
+            }
             jp.disconnect(self.data, msg);
         }
         // 書き出しのスレッドが送り終えるまで少し待つ（このあと exec・終了で接続が閉じる）

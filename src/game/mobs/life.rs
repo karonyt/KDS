@@ -7,12 +7,13 @@
 //! - 子供は ageable の duration 秒（1200 = 20 分）で大人。餌を食べると残りの growth（既定 10%）だけ早まる。
 //! - 子供は 20 tick ごとに親（いなければ近くの同じ種類の大人）を探し、3 ブロックより離れたら付いて行く。
 
-use super::{defs, mob_sound, send_to, Mob, Mobs};
+use super::newmob::Special;
+use super::{defs, mob_sound, said, send_to, Mob, Mobs};
 use crate::game::entities::Entities;
 use crate::game::inventory::Inv;
 use crate::game::items::{Rng, Stack};
 use crate::game::players::Outbox;
-use crate::game::session::{Session, Shared};
+use crate::game::session::{Session, Shared, State};
 use crate::nethernet::server::ConnId;
 use crate::proto::packets as pk;
 use std::collections::HashMap;
@@ -40,6 +41,64 @@ pub fn dye_colour(name: &str, meta: u32) -> Option<i32> {
         "dye" => Some(15 - (meta as i32 & 15)),
         _ => None,
     }
+}
+
+/// 親に付いて行く子と、その速さ（行動パック 1.26.66 の behavior.follow_parent の speed_multiplier）。ほかの子（ネコ・ヤマネコ・オオカミ・カメ・
+/// スニッファー・オタマジャクシなど）には、この振る舞いが無い。前は動物の子の全部が 1.1 倍で付いて行き、ミツバチ・ホグリン・イルカ・
+/// ウーパールーパーの子は付いて行かなかった
+fn follows_parent(id: &str) -> Option<f32> {
+    Some(match id.strip_prefix("minecraft:")? {
+        "goat" | "hoglin" | "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" | "llama" | "trader_llama" => 1.0,
+        "cow" | "mooshroom" | "sheep" | "pig" | "chicken" | "rabbit" | "fox" | "panda" | "strider" | "bee" | "axolotl" | "dolphin" => 1.1,
+        "armadillo" | "polar_bear" => 1.25,
+        "camel" => 2.5,
+        _ => return None,
+    })
+}
+
+/// 湧いた羊の毛の色（sheep.json の entity_spawned: 寒い所は cold_color・暑い所は warm_color・ほかは temperate_color）。
+/// 100000 のうち 81836 がその土地の色、5000 ずつ 3 色、3000 が 1 色、164 が桃色。12/25 までの KDS は、どこでも白だけだった。
+/// tags = その場所のバイオームのタグ、r = 0〜1
+pub(super) fn sheep_colour(tags: &[String], r: f32) -> i32 {
+    const WHITE: i32 = 0;
+    const PINK: i32 = 6;
+    const GRAY: i32 = 7;
+    const LIGHT_GRAY: i32 = 8;
+    const BROWN: i32 = 12;
+    const BLACK: i32 = 15;
+    let has = |t: &str| tags.iter().any(|x| x == t);
+    let (most, some, few) = if has("spawns_cold_variant_farm_animals") {
+        (BLACK, [LIGHT_GRAY, GRAY, WHITE], BROWN)
+    } else if has("spawns_warm_variant_farm_animals") {
+        (BROWN, [GRAY, LIGHT_GRAY, WHITE], BLACK)
+    } else {
+        (WHITE, [BLACK, LIGHT_GRAY, GRAY], BROWN)
+    };
+    match (r * 100_000.0) as u32 {
+        0..=163 => PINK,
+        164..=3_163 => few,
+        n @ 3_164..=18_163 => some[((n - 3_164) / 5_000) as usize],
+        _ => most,
+    }
+}
+
+/// 親 2 体の色から子の色（combine_parent_colors。羊の毛と、狼・猫の首輪）: 2 つの染料から別の染料を作れる組なら混ざった色、
+/// ほかは親のどちらか。統合版も 1.21.60 から混ざる（minecraft.wiki の Sheep・Wolf・Cat。組は bp/recipes の、2 つで作る染料と同じ）。
+/// 12/25 までの KDS は、いつも親のどちらかの色だった
+pub(super) fn child_colour(a: i32, b: i32, first: bool) -> i32 {
+    const MIX: [(i32, i32, i32); 9] = [
+        (0, 7, 8),    // 白・灰 → 薄灰
+        (0, 15, 7),   // 白・黒 → 灰
+        (0, 14, 6),   // 白・赤 → 桃
+        (0, 13, 5),   // 白・緑 → 黄緑
+        (0, 11, 3),   // 白・青 → 空色
+        (14, 4, 1),   // 赤・黄 → 橙
+        (14, 11, 10), // 赤・青 → 紫
+        (13, 11, 9),  // 緑・青 → 青緑
+        (10, 6, 2),   // 紫・桃 → 赤紫
+    ];
+    let mixed = MIX.iter().find(|m| (m.0, m.1) == (a, b) || (m.0, m.1) == (b, a)).map(|m| m.2);
+    mixed.unwrap_or(if first { a } else { b })
 }
 
 impl Mob {
@@ -244,35 +303,27 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             }
         }
     }
-    // 子供は親に付いて行く（20 tick ごと）
+    // 子は親に付いて行く（20 tick ごと）: 3〜16 離れた親へ。親がいなければ、横 8・高さ 4 の中でいちばん近い、同じ種類の大人
+    // （Java の FollowParentGoal の数。行動パックの独自モブの custom_move.rs と同じ）
     if now % 20 == 7 {
-        let babies: Vec<u64> = m.list.values().filter(|x| x.is_baby() && x.dead.is_none() && x.def().brain == defs::Brain::Animal).map(|x| x.rid).collect();
-        for rid in babies {
-            let (def, pos, parent) = {
-                let b = &m.list[&rid];
-                (b.def, b.pos, b.parent)
-            };
-            let parent_pos = parent.and_then(|p| m.list.get(&p)).filter(|p| p.dead.is_none()).map(|p| p.pos).or_else(|| {
-                // 親がいなければ近くの同じ種類の大人
-                m.list
-                    .values()
-                    .filter(|x| x.def == def && !x.is_baby() && x.dead.is_none())
-                    .map(|x| (x.pos, (0..3).map(|i| (x.pos[i] - pos[i]).powi(2)).sum::<f32>()))
-                    .filter(|x| x.1 < 16.0 * 16.0)
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|x| x.0)
+        let babies: Vec<(u64, f32)> = m.list.values().filter(|x| x.is_baby() && x.dead.is_none() && x.def().custom.is_none()).filter_map(|x| Some((x.rid, follows_parent(&x.def().id)?))).collect();
+        for (rid, speed) in babies {
+            let b = &m.list[&rid];
+            let (def, dim, pos, on) = (b.def, b.dim, b.pos, b.ai.follow.is_some());
+            let off = |p: [f32; 3]| (0..3).map(|i| (p[i] - pos[i]).powi(2)).sum::<f32>();
+            let near = |p: [f32; 3]| (p[0] - pos[0]).abs() <= 8.0 && (p[1] - pos[1]).abs() <= 4.0 && (p[2] - pos[2]).abs() <= 8.0;
+            let to = b.parent.and_then(|p| m.list.get(&p)).filter(|p| p.dead.is_none() && p.dim == dim && off(p.pos) <= 256.0).map(|p| p.pos).or_else(|| {
+                let grown = m.list.values().filter(|x| x.def == def && x.dim == dim && !x.is_baby() && x.dead.is_none());
+                grown.map(|x| x.pos).filter(|&p| on || near(p)).min_by(|a, b| off(*a).total_cmp(&off(*b)))
             });
+            let to = to.filter(|&p| (9.0..=256.0).contains(&off(p)));
             let b = m.list.get_mut(&rid).unwrap();
-            match parent_pos {
-                Some(pp) if (0..3).map(|i| (pp[i] - pos[i]).powi(2)).sum::<f32>() > 9.0 => {
-                    b.ai.follow = Some(pp);
-                    if b.ai.panic_until <= b.age && b.ai.tempted.is_none() {
-                        b.ai.goal = Some((pp, 1.1));
-                    }
-                }
-                _ => b.ai.follow = None,
+            b.ai.follow = to;
+            if let Some(p) = to.filter(|_| b.ai.panic_until <= b.age && b.ai.tempted.is_none() && b.ai.target.is_none()) {
+                b.ai.goal = Some((p, speed));
             }
         }
+        follow_mob(m, sessions);
     }
     // リード: 持っている人へ引く（4 ブロックより離れたら歩く、12 ブロックで切れる）。
     // ボートは毎 tick（pull_vehicle）、ほかは 5 tick ごと
@@ -412,6 +463,32 @@ fn pull_vel(pos: [f32; 3], prev: [f32; 3], mut vel: [f32; 3], ridden: bool, on_g
     vel
 }
 
+/// ハッピーガストの子が付いて行く相手（happy_ghast.json の follow_mob。人のほか）
+const FRIENDS: [&str; 26] = [
+    "armadillo", "bee", "camel", "cat", "chicken", "cow", "donkey", "fox", "goat", "happy_ghast", "horse", "skeleton_horse", "llama", "mule", "ocelot", "panda", "parrot",
+    "pig", "polar_bear", "rabbit", "sheep", "sniffer", "strider", "villager", "villager_v2", "wolf",
+];
+
+/// ハッピーガストの子は、16 以内の人（いなければ大人の動物・村人）に 1.1 倍で、5 まで寄って付いて行く。家の範囲だけ（follow_mob）。
+/// 20 tick ごとに選び直すのは KDS の決まり
+fn follow_mob(m: &mut Mobs, sessions: &HashMap<ConnId, Session>) {
+    let kids: Vec<(u64, i32, [f32; 3])> = m.list.values().filter(|x| x.def().special == Special::HappyGhast && x.is_baby() && x.dead.is_none()).map(|x| (x.rid, x.dim, x.pos)).collect();
+    for (rid, dim, pos) in kids {
+        let off = |p: [f32; 3]| super::ai::dist2(p, pos);
+        let nearest = |a: &[f32; 3], b: &[f32; 3]| off(*a).total_cmp(&off(*b));
+        let people = sessions.values().filter(|s| s.state == State::InGame && !s.dead && s.game_mode != 6 && s.dim == dim).map(|s| [s.position[0], s.position[1] - 1.62, s.position[2]]);
+        let to = people.filter(|&p| off(p) <= 256.0).min_by(nearest).or_else(|| {
+            let grown = m.list.values().filter(|x| x.dim == dim && x.dead.is_none() && !x.is_baby() && x.def().families.iter().any(|f| FRIENDS.contains(&f.as_str())));
+            grown.map(|x| x.pos).filter(|&p| off(p) <= 256.0).min_by(nearest)
+        });
+        let b = m.list.get_mut(&rid).unwrap();
+        b.ai.follow = to.filter(|&p| off(p) > 25.0 && super::fly::in_home(b, p));
+        if let Some(p) = b.ai.follow.filter(|_| b.ai.panic_until <= b.age && b.ai.tempted.is_none() && b.leash.is_none() && b.knot.is_none()) {
+            b.ai.goal = Some((p, 1.1));
+        }
+    }
+}
+
 /// リードを外す。つないでいたら true（呼んだ側がリードを落とす）。
 pub fn unleash(mb: &mut Mob, out: &mut Outbox) -> bool {
     unleash_why(mb, out, 0)
@@ -425,6 +502,7 @@ pub fn unleash_why(mb: &mut Mob, out: &mut Outbox, why: i32) -> bool {
         return false;
     }
     mb.meta_dirty = true;
+    super::fly::settle(mb); // on_unleashed
     send_to(out, &mb.viewers, &pk::actor_event(mb.rid, 63, why)); // LeashDestroyed
     true
 }
@@ -584,7 +662,9 @@ fn open_between(t: &mut super::physics::Terrain, sh: &Shared, a: [f32; 3], b: [f
         // 柵は 1 段下の箱が上へはみ出す（高さ 1.5）
         [0, 1].into_iter().all(|dy| {
             let h = l[1] + dy as f32;
-            !t.boxes(sh, [c[0] as i32, c[1] as i32 - dy, c[2] as i32]).iter().any(|x| l[0] >= x[0] && l[0] <= x[3] && h >= x[1] && h <= x[4] && l[2] >= x[2] && l[2] <= x[5])
+            let q = [c[0] as i32, c[1] as i32 - dy, c[2] as i32];
+            let at = t.block(sh, q);
+            !super::physics::shape_with(sh, &mut |r| t.block(sh, r), q, at).iter().any(|x| l[0] >= x[0] && l[0] <= x[3] && h >= x[1] && h <= x[4] && l[2] >= x[2] && l[2] <= x[5])
         })
     })
 }
@@ -655,9 +735,9 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
     if let Some(c) = m.list.get_mut(&rid) {
         c.baby_ticks = (dur * 20).max(1);
         c.parent = Some(a);
-        // 羊の子は親の色（どちらか）
+        // 羊の子は親の色を混ぜた色（混ざらない組はどちらか）
         if super::tables().defs[child_def].shear.is_some() {
-            let pc = if rng.next() % 2 == 0 { m.list[&a].color } else { m.list[&b].color };
+            let pc = child_colour(m.list[&a].color, m.list[&b].color, rng.next() % 2 == 0);
             if let Some(c) = m.list.get_mut(&rid) {
                 c.color = pc;
             }
@@ -694,14 +774,21 @@ fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &HashMap<
             }
         }
     }
+    // バニラのキツネも同じ（fox.json の entity_born は trusting_fox を足す。minecraft.wiki「Fox」: 人が繁殖させた子は、その人から逃げない。
+    // 前は何もせず、育てた人からも逃げた）
+    if let Some(s) = cause.and_then(|c| sessions.get(&c)) {
+        let key = super::tame::owner_key(s);
+        if let Some(x) = m.list.get_mut(&rid).filter(|x| x.def().special == super::newmob::Special::Fox) {
+            x.ai.x.trust.push(key);
+        }
+    }
     // 飼っている親の子は飼われて生まれる（entity_born → spawn_tame_baby。tame.rs）
     super::tame::born(m, rid, a, b);
     // 生まれた音: 子の目の高さで born（子の種類）。BDS 1.26.70.3 で撮った（牛: 出た所 +0.5525 = 高さ 1.3 × 子の大きさ 0.5 × 0.85）。
     // 子は出たばかりで、まだだれにも見せていない（AddActor のあとに鳴らす = first_sounds）。前は親の ambient.baby で、生まれたのが分からなかった（12/14 実機）
     if let Some(c) = m.list.get_mut(&rid) {
-        let h = c.size().1;
         // BDS 1.26.70.3 12/23（par/OpVc・7 種）: 出た所（床 + 0.5。birth_spot）＋ 子の目の高さ。子供の印つき
-        let at = [c.pos[0], c.pos[1] + h * 0.85, c.pos[2]];
+        let at = c.eye();
         c.first_sounds.push(("born", at));
     }
     if super::dbg() {
@@ -782,7 +869,7 @@ pub fn shear_at(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared
     let drops = super::tables().roll(table, &ctx, &shared.tables, rng);
     match at {
         Some(p) => send_to(out, &m.viewers, &mob_sound("shear", p, "")),
-        None => send_to(out, &m.viewers, &mob_sound("shear", c, &d.id)),
+        None => send_to(out, &m.viewers, &said(m, "shear", c)),
     }
     for st in drops {
         let v = [(rng.f32() - 0.5) * 0.2, 0.3, (rng.f32() - 0.5) * 0.2];
@@ -813,7 +900,7 @@ pub fn shear_mooshroom_at(ents: &mut Entities, sessions: &HashMap<ConnId, Sessio
         }
         None => {
             send_to(out, &m.viewers, &pk::level_event(2009, [pos[0], pos[1] + 1.1, pos[2]], 16));
-            send_to(out, &m.viewers, &mob_sound("shear", c, "minecraft:mooshroom"));
+            send_to(out, &m.viewers, &said(m, "shear", c));
         }
     }
     if let Some(st) = stack_of(shared, if brown { "minecraft:brown_mushroom" } else { "minecraft:red_mushroom" }, 0) {
@@ -837,7 +924,7 @@ pub fn saddle(m: &mut Mob, out: &mut Outbox) -> bool {
     if !saddle_quiet(m) {
         return false;
     }
-    send_to(out, &m.viewers, &mob_sound("saddle", m.center(), &m.def().id));
+    send_to(out, &m.viewers, &said(m, "saddle", m.center()));
     true
 }
 
@@ -848,7 +935,7 @@ pub fn saddle_quiet(m: &mut Mob) -> bool {
         return false;
     }
     let Some(r) = d.ride.as_ref() else { return false };
-    if !(r.saddle && (r.control != defs::Control::Ground || m.tamed || d.special == super::newmob::Special::Camel)) {
+    if !(r.saddle && (r.control != defs::Control::Ground || m.tamed || super::ride::born_tame(d))) {
         return false;
     }
     m.saddled = true;
@@ -958,6 +1045,22 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         use_held(sessions, shared, id, None, out);
         return true;
     }
+    // TNT 付きトロッコ: 火打石・ファイヤーチャージ・火属性の武器で導火線に火を付ける（tnt_minecart.json の interact の on_prime。
+    // hurt_item・use_item が無いので、物は減らず傷まない。tntexplodes が false なら付かない。前は触っても何も起きなかった）
+    if d.id == "minecraft:tnt_minecart" {
+        let lighter = matches!(item.as_str(), "minecraft:flint_and_steel" | "minecraft:fire_charge");
+        // 13 = 火属性（enchant.rs の表）
+        if lighter || crate::game::survival::enchantments(&h).iter().any(|e| e.0 == 13) {
+            if m.ai.fuse >= 0 || !super::tnt::ignites(shared) {
+                return false;
+            }
+            super::cart::prime(m, super::cart::TNT_FUSE, out);
+            if lighter {
+                send_to(out, &m.viewers, &said(m, "ignite", c));
+            }
+            return true;
+        }
+    }
     // 火打石でクリーパーに火を付ける（BDS の creeper.json の interact: flint_and_steel・耐久 1）
     if item == "minecraft:flint_and_steel" && d.brain == defs::Brain::Exploder && d.id == "minecraft:creeper" {
         if m.ai.lit {
@@ -966,7 +1069,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         m.ai.lit = true;
         m.ai.fuse = m.ai.fuse.max(0);
         m.meta_dirty = true;
-        send_to(out, &m.viewers, &mob_sound("fuse", c, &d.id));
+        send_to(out, &m.viewers, &said(m, "fuse", c));
         if !creative {
             let s = sessions.get_mut(&id).unwrap();
             if let Some(i) = shared.tables.info(h.id) {
@@ -996,7 +1099,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     // 乳しぼり（牛・ムーシュルーム・ヤギ）
     // （BDS 1.26.70.3: ヤギの音は milk_suspiciously。ムーシュルームの仲間の名前は mushroomcow）
     if item == "minecraft:bucket" && h.meta == 0 && adult && (d.families.iter().any(|f| f == "cow" || f == "mushroomcow") || d.id == "minecraft:goat") {
-        send_to(out, &m.viewers, &mob_sound(if d.id == "minecraft:goat" { "milk_suspiciously" } else { "milk" }, c, &d.id));
+        send_to(out, &m.viewers, &said(m, if d.id == "minecraft:goat" { "milk_suspiciously" } else { "milk" }, c));
         if let Some(milk) = stack_of(shared, "minecraft:milk_bucket", 0) {
             use_held(sessions, shared, id, Some(milk), out);
         }
@@ -1004,7 +1107,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     }
     // きのこシチュー（ムーシュルーム）
     if item == "minecraft:bowl" && adult && d.id == "minecraft:mooshroom" {
-        send_to(out, &m.viewers, &mob_sound("milk_suspiciously", c, &d.id));
+        send_to(out, &m.viewers, &said(m, "milk_suspiciously", c));
         if let Some(stew) = stack_of(shared, "minecraft:mushroom_stew", 0) {
             use_held(sessions, shared, id, Some(stew), out);
         }
@@ -1103,6 +1206,61 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
         }
     }
     false
+}
+
+#[cfg(test)]
+mod parent_tests {
+    use super::follows_parent;
+
+    #[test]
+    fn who_follows_the_parent() {
+        for (id, want) in [("cow", Some(1.1)), ("bee", Some(1.1)), ("goat", Some(1.0)), ("polar_bear", Some(1.25)), ("camel", Some(2.5)), ("wolf", None), ("cat", None), ("turtle", None), ("villager_v2", None), ("zombie", None)] {
+            assert_eq!(follows_parent(&format!("minecraft:{id}")), want, "{id}");
+        }
+        assert_eq!(follows_parent("mc:cow"), None);
+    }
+}
+
+#[cfg(test)]
+mod sheep_tests {
+    use super::{child_colour, dye_colour, sheep_colour};
+
+    /// 2 つの染料で作る染料のレシピ（統合版の行動パック）と、混ざる組が同じか
+    #[test]
+    fn lambs_mix_like_dyes() {
+        let c = |n: &str| dye_colour(&format!("{n}_dye"), 0).unwrap();
+        for (a, b, to) in [
+            ("white", "gray", "light_gray"),
+            ("white", "black", "gray"),
+            ("white", "red", "pink"),
+            ("white", "green", "lime"),
+            ("white", "blue", "light_blue"),
+            ("red", "yellow", "orange"),
+            ("red", "blue", "purple"),
+            ("green", "blue", "cyan"),
+            ("purple", "pink", "magenta"),
+        ] {
+            for first in [true, false] {
+                assert_eq!(child_colour(c(a), c(b), first), c(to), "{a}・{b}");
+                assert_eq!(child_colour(c(b), c(a), first), c(to), "{b}・{a}");
+            }
+        }
+        // 混ざらない組・同じ色
+        assert_eq!((child_colour(12, 15, true), child_colour(12, 15, false)), (12, 15));
+        assert_eq!(child_colour(0, 0, false), 0);
+    }
+
+    #[test]
+    fn colours_by_land() {
+        let at = |t: &str, r: f32| sheep_colour(&[t.to_string()], r);
+        assert_eq!(at("plains", 0.5), 0);
+        assert_eq!(at("spawns_cold_variant_farm_animals", 0.5), 15);
+        assert_eq!(at("spawns_warm_variant_farm_animals", 0.5), 12);
+        let n = |want: i32| (0..100_000).filter(|i| sheep_colour(&[], (*i as f32 + 0.5) / 100_000.0) == want).count() as i32;
+        for (c, w) in [(0, 81_836), (15, 5_000), (8, 5_000), (7, 5_000), (12, 3_000), (6, 164)] {
+            assert!((n(c) - w).abs() < 30, "色 {c}: {}", n(c));
+        }
+    }
 }
 
 #[cfg(test)]

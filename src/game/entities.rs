@@ -42,8 +42,6 @@ pub struct Entities {
     pub orbs: super::xp::Orbs,
     /// モブ（mobs/）
     pub mobs: super::mobs::Mobs,
-    /// 落ちている物をまとめる間隔の数え
-    merge_tick: u32,
     /// 落ちている物を出す・消す見直しの数え（show_items）
     vis_tick: u64,
 }
@@ -98,6 +96,11 @@ impl ItemEntity {
     pub fn resend(&mut self, _sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
         self.sent_pos = self.pos;
         to_viewers(out, &self.viewers, &move_actor_absolute(self.rid, self.pos, self.on_ground));
+    }
+
+    /// 近くの同じ物とまとまる tick か（出てから 25 tick ごと。Entities::merge_items）
+    fn merges_now(&self) -> bool {
+        self.age > 0 && self.age % 25 == 0
     }
 
     /// 出してある人へ（動き・拾う・数・消す）
@@ -302,14 +305,15 @@ impl Entities {
             // 水（流れに押される・浮く。src/game/fluid_push.rs）
             // 埋まった物を横へ押し出している tick（下の着地で、もう重なっているブロックの上へは乗せない）
             let mut side_push = false;
+            // 上へ押し出され始めた 2 tick（まだ動かない）
+            let mut hold = false;
             let wet = world.and_then(|w| {
                 // 2 層目の水（ボタンなどに水を含ませた水源）も水として見る（fluid_push::merge）
                 let mut get = |q: [i32; 3]| super::fluid_push::merge(shared, w.layers_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or((shared.air, shared.air)));
                 super::fluid_push::touching(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF)
                     .then(|| super::fluid_push::push(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF))
             });
-            // ブロックに埋まった物は一番近い空きへ押し出す（Java ItemEntity.moveTowardsClosestSpace と同じ: 西東北南上の
-            // 隣が丸ごとのブロックでない向きのうち、面までいちばん近い方へ 0.1〜0.3。下へは出さない）。
+            // ブロックに埋まった物・階段と醸造台のマスに入った物を外へ出す（dig_out）。
             // 前は埋まったまま止まり、満タンの巣をディスペンサーで刈ったハニカムが巣の中に残っていた（12/14 運営報告）
             if let Some(w) = world {
                 // ピストンの頭（piston_arm_collision）は押し出しの相手にしない（下の is_arm を参照）
@@ -317,23 +321,32 @@ impl Entities {
                     let r = w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
                     if is_arm(shared, r) || super::mobs::physics::is_moving(shared, r) { shared.air } else { r }
                 };
-                if super::fluid_push::box_hits(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF) {
-                    let f = 0.1 + ((e.rid.wrapping_mul(2654435761) >> 8) % 1000) as f32 / 1000.0 * 0.2;
-                    // 真ん中が空いていて端だけ掛かっている物は、いちばん近い横の境目まで寄せるだけ（BDS 1.26.70.3: 落ちた物の隣に
-                    // 石を置くと 0.04 だけ横へずれて止まる。飛ばさない）
-                    if let Some(q) = edge_shift(shared, &mut get, e.pos) {
+                match dig_out(shared, &mut get, e.pos) {
+                    None => {}
+                    Some(Dig::To(q)) => {
                         e.pos = q;
-                    } else if let Some((axis, sign)) = closest_space(shared, &mut get, e.pos) {
-                        side_push = axis != 1;
-                        // 出口（隣のマスに箱がちょうど出る位置 + 0.125）までの残りの 1/4 ずつ（BDS 1.26.70.3: 囲いの中で埋めた物は
-                        // 上へ 0.27・0.21・0.16・0.12… と 3/4 ずつ減って上に乗り、跳ねない）
-                        let b = (e.pos[axis] - sign * ITEM_HALF).floor(); // 抜け出そうとしているマス（後ろの端のマス）
-                        let exit = if sign > 0.0 { b + 1.0 + ITEM_HALF + 0.125 } else { b - ITEM_HALF - 0.125 };
-                        let step = ((exit - e.pos[axis]) * 0.25).abs().max(f * 0.2);
-                        e.vel = [e.vel[0] * 0.75, e.vel[1] * 0.75, e.vel[2] * 0.75];
-                        e.vel[axis] = sign * step + if axis == 1 { 0.04 } else { 0.0 };
+                        (e.vel[0], e.vel[2]) = (0.0, 0.0);
                         e.on_ground = false;
                     }
+                    Some(Dig::Part(q)) => {
+                        side_push = true;
+                        e.pos = q;
+                        (e.vel[0], e.vel[2]) = (0.0, 0.0);
+                        e.on_ground = false;
+                    }
+                    Some(Dig::Up(v)) => {
+                        // 止まっていた物（足が着いている → 速さ 0）は、2 tick のあいだ動かない
+                        hold = e.on_ground || e.vel == [0.0; 3];
+                        e.vel = [0.0, if e.on_ground { 0.0 } else { v }, 0.0];
+                        e.on_ground = false;
+                    }
+                    Some(Dig::Drift(axis, v)) => {
+                        side_push = true;
+                        e.vel = [0.0; 3];
+                        e.vel[axis] = v;
+                        e.on_ground = false;
+                    }
+                    Some(Dig::Stay) => side_push = true,
                 }
             }
             // 止まっている物も、足元の箱が無くなったら落ちる（乗っていたブロックを壊した・ピストンで動いた・水が引いた）。
@@ -346,7 +359,12 @@ impl Entities {
                     }
                 }
             }
-            if !e.on_ground || e.vel.iter().any(|v| v.abs() > 1e-3) || wet.is_some_and(|(d, f)| d > 0.0 && f != [0.0; 3] || d > super::fluid_push::FLOAT_DEPTH) {
+            // 溶岩（燃えないネザライトの物は浮く。fluid_push::item_in_lava）
+            let lava = world.filter(|_| wet.is_none()).map_or(0.0, |w| {
+                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                super::fluid_push::lava_depth(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF)
+            });
+            if !hold && (!e.on_ground || e.vel.iter().any(|v| v.abs() > 1e-3) || wet.is_some_and(|(d, f)| d > 0.0 && f != [0.0; 3] || d > super::fluid_push::FLOAT_DEPTH) || lava > super::fluid_push::LAVA_FLOAT) {
                 match wet {
                     Some((depth, f)) if depth > 0.0 => {
                         // マスが変わっても横の速さはそのまま（水路で速くなり、水から出ても勢いのまま飛ぶ）。
@@ -362,9 +380,26 @@ impl Entities {
                             super::mobs::physics::bubble_push_with(&mut get, shared, [e.pos[0], e.pos[1] - ITEM_HALF, e.pos[2]], 2.0 * ITEM_HALF, 2.0 * ITEM_HALF, &mut e.vel);
                         }
                     }
+                    _ if lava > 0.0 => super::fluid_push::item_in_lava(&mut e.vel, lava),
                     _ => e.vel[1] -= 0.04,
                 }
+                // クモの巣・粉雪の中では遅い（fluid_push::slowed）
+                let slow = world.and_then(|w| {
+                    let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    super::fluid_push::slowed(shared, &mut get, e.pos.map(|v| v - ITEM_HALF), e.pos.map(|v| v + ITEM_HALF))
+                });
+                if let Some(k) = slow {
+                    e.vel = [e.vel[0] * k[0], e.vel[1] * k[1], e.vel[2] * k[0]];
+                }
                 let mut np = [e.pos[0] + e.vel[0], e.pos[1] + e.vel[1], e.pos[2] + e.vel[2]];
+                // ボーダーの柱は、体の箱が触れる所で止まる（BDS 1.26.70.3 12/25 bp/KaroBord1。mobs/physics.rs の border_walls）
+                let free = super::mobs::physics::border_stop(shared, [e.pos[0], e.pos[2]], ITEM_HALF, [e.vel[0], e.vel[2]]);
+                for (i, d) in [(0, free[0]), (2, free[1])] {
+                    if d != e.vel[i] {
+                        np[i] = e.pos[i] + d;
+                        e.vel[i] = 0.0;
+                    }
+                }
                 // 横の当たり判定（壁を抜けない。前は見ておらず、水路の終わりの壁を抜けていた）
                 if let Some(w) = world {
                     let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
@@ -397,7 +432,7 @@ impl Entities {
                                 for bx in lo[0].floor() as i32..=hi[0].floor() as i32 {
                                     for bz in lo[1].floor() as i32..=hi[1].floor() as i32 {
                                         let h = get([bx, by, bz]);
-                                        for b in shared.tables.boxes(h, shared.air) {
+                                        for b in super::mobs::physics::shape_with(shared, &mut get, [bx, by, bz], h) {
                                             let (x0, x1, z0, z1) = (bx as f32 + b[0], bx as f32 + b[3], bz as f32 + b[2], bz as f32 + b[5]);
                                             if !(lo[0] < x1 && hi[0] > x0 && lo[1] < z1 && hi[1] > z0) {
                                                 continue;
@@ -431,9 +466,10 @@ impl Entities {
                     for by in ((bot.floor() as i32 - 1)..=(old_bot.floor() as i32).max(bot.floor() as i32)).rev() {
                         for bx in lo[0].floor() as i32..=hi[0].floor() as i32 {
                             for bz in lo[1].floor() as i32..=hi[1].floor() as i32 {
-                                let h = w.block_at([bx, by, bz], &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                                let h = get([bx, by, bz]);
                                 let arm = is_arm(shared, h);
-                                for b in shared.tables.boxes(h, shared.air) {
+                                for b in super::mobs::physics::shape_with(shared, &mut get, [bx, by, bz], h) {
                                     let (x0, x1, z0, z1) = (bx as f32 + b[0], bx as f32 + b[3], bz as f32 + b[2], bz as f32 + b[5]);
                                     if !(lo[0] < x1 && hi[0] > x0 && lo[1] < z1 && hi[1] > z0) {
                                         continue;
@@ -486,7 +522,7 @@ impl Entities {
                 e.vel[0] *= f;
                 e.vel[2] *= f;
                 e.vel[1] *= 0.98;
-                if e.on_ground && e.vel[0].abs() < 0.003 && e.vel[2].abs() < 0.003 {
+                if slow.is_some() || e.on_ground && e.vel[0].abs() < 0.003 && e.vel[2].abs() < 0.003 {
                     e.vel = [0.0; 3];
                 }
                 let moved: f32 = (0..3).map(|i| (e.pos[i] - e.sent_pos[i]).powi(2)).sum();
@@ -497,7 +533,7 @@ impl Entities {
             }
         }
         // 火・魂の火・溶岩・サボテンで燃える/壊れる（12/12 資源4: 画面では消えるのにサーバーに残っていた）。
-        // 火とサボテンは 1 tick に 1 減る（体力 5）・溶岩はすぐ消える。ネザライトの物は火と溶岩で燃えない。マグマブロックでは消えない
+        // 火と溶岩は 3 tick・魂の火は 2 tick（fluid_push::burns）・サボテンは 5 tick（1 tick に 1 減る）。ネザライトの物は火と溶岩で燃えない。マグマブロックでは消えない
         if let Some(w) = shared.world() {
             for e in self.items.values_mut() {
                 if gone.contains(&e.rid) || frozen.contains(&e.rid) {
@@ -505,40 +541,34 @@ impl Entities {
                 }
                 let _dim = super::dim::enter(e.dim);
                 let bot = e.pos[1] - ITEM_HALF;
-                let mut hit: Option<&str> = None;
-                for y in [bot + 0.01, e.pos[1]] {
-                    let q = [e.pos[0].floor() as i32, y.floor() as i32, e.pos[2].floor() as i32];
-                    let r = w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-                    // 溶岩の入った大釜も溶岩と同じ（wiki Cauldron「Entities in a lava cauldron take damage as if in lava」・
-                    // Java LavaCauldronBlock.entityInside。12/20 まで見ておらず、大釜に投げ入れた物が消えなかった）
-                    if matches!(shared.body.kinds.get(&r), Some(super::survival::Kind::CauldronLava)) {
-                        hit = Some("lava");
-                    }
-                    match shared.blocks.by_hash(r).map(|b| b.name.as_str()) {
-                        Some("minecraft:lava" | "minecraft:flowing_lava") => hit = Some("lava"),
-                        Some("minecraft:fire" | "minecraft:soul_fire") if hit.is_none() => hit = Some("fire"),
-                        _ => {}
-                    }
+                let name = shared.tables.name(e.stack.id);
+                let mut dmg = 0.0f32;
+                if !name.contains("netherite") && name != "minecraft:ancient_debris" {
+                    let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    dmg = super::fluid_push::burns(shared, &mut get, e.pos.map(|v| v - ITEM_HALF), e.pos.map(|v| v + ITEM_HALF));
+                }
+                // サボテンの上に乗った物も傷む（BDS 1.26.70.3 12/24 bp/KaroSt2: 着いてから 5 tick で消える。前は残った）
+                let under = w.block_at([e.pos[0].floor() as i32, (bot - 0.02).floor() as i32, e.pos[2].floor() as i32], &shared.blocks, shared.air, shared.fallback_block);
+                if e.on_ground && under.is_some_and(|r| super::blocks::state::short(&shared.blocks, r) == "cactus") {
+                    dmg = dmg.max(1.0);
                 }
                 // サボテンは横に触れても（当たり判定がブロックより 1/16 小さい）
-                if hit.is_none() {
+                if dmg <= 0.0 {
                     'c: for dx in [-0.13f32, 0.0, 0.13] {
                         for dz in [-0.13f32, 0.0, 0.13] {
                             let q = [(e.pos[0] + dx).floor() as i32, (bot + 0.01).floor() as i32, (e.pos[2] + dz).floor() as i32];
                             let r = w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
                             if shared.blocks.by_hash(r).is_some_and(|b| b.name == "minecraft:cactus") {
-                                hit = Some("cactus");
+                                dmg = 1.0;
                                 break 'c;
                             }
                         }
                     }
                 }
-                let Some(h) = hit else { continue };
-                let name = shared.tables.name(e.stack.id);
-                if h != "cactus" && (name.contains("netherite") || name == "minecraft:ancient_debris") {
+                if dmg <= 0.0 {
                     continue;
                 }
-                e.health -= if h == "lava" { 100.0 } else { 1.0 };
+                e.health -= dmg;
                 if e.health <= 0.0 {
                     gone.push(e.rid);
                 }
@@ -546,8 +576,9 @@ impl Entities {
         }
         // 近くの同じ物を 1 つにまとめる（バニラと同じ。無いと爆発のあと落ちた物が何千個にもなり、
         // 動きの知らせでクライアントが重くなっていた。12/7 実機）
-        self.merge_tick = self.merge_tick.wrapping_add(1);
-        if self.merge_tick % 10 == 0 && self.items.len() > 1 {
+        // 相手を探すのは、その物が出てから 25 tick ごと（BDS 1.26.70.3 12/25・bp/KaroShpA: 同じ所に出したレンガ 4 個は、12 通りの
+        // どの tick に出しても 25 tick 後に 1 つになった。前は全体の 10 tick ごとで、割れた壺のレンガが出てすぐ 4 つ組になった）
+        if self.items.len() > 1 && self.items.values().any(|e| e.merges_now()) {
             self.merge_items(shared, sessions, out, &mut gone, &frozen);
         }
         // スクリプトの beforeEvents.entityItemPickup（購読しているときだけ。止められた組は今回は拾わない）
@@ -627,6 +658,30 @@ impl Entities {
         self.show_items(shared, sessions, out);
         self.orbs.tick(shared, sessions, out);
         super::mobs::tick(self, shared, sessions, out);
+        self.struck(sessions, out);
+    }
+
+    /// 雷が落ちた所の、落ちている物と経験値の玉を消す（mobs/lightning.rs の in_bolt の箱。ネザライトの物も。BDS 1.26.70.3 12/24 bp/KaroAs2・KaroAs3: どれも
+    /// 落ちた tick に消えた。前は物が燃えずに残った）
+    fn struck(&mut self, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
+        for (dim, p, bolt) in super::mobs::lightning::take_struck() {
+            let _dim = super::dim::enter(dim);
+            let hit = |q: [f32; 3], bottom: f32| super::mobs::lightning::in_bolt(p, [q[0], bottom, q[2]], ITEM_HALF, 2.0 * ITEM_HALF);
+            let items: Vec<u64> = self.items.values().filter(|e| e.dim == dim && e.rid < bolt && hit(e.pos, e.pos[1] - ITEM_HALF)).map(|e| e.rid).collect();
+            for rid in items {
+                if let Some(e) = self.items.remove(&rid) {
+                    crate::script::events::owner_gone(rid);
+                    e.send_viewers(out, &pk::remove_actor(rid as i64));
+                }
+            }
+            let orbs: Vec<u64> = self.orbs.list.values().filter(|o| o.dim == dim && o.rid < bolt && hit(o.pos, o.pos[1])).map(|o| o.rid).collect();
+            for rid in orbs {
+                if self.orbs.list.remove(&rid).is_some() {
+                    out.broadcast_later(pk::remove_actor(rid as i64));
+                }
+            }
+            out.flush_broadcasts(sessions);
+        }
     }
 }
 
@@ -635,7 +690,7 @@ impl Entities {
 
 impl Entities {
     /// 今いるエンティティの番号（入れ替える前に、クライアントから消すため）。
-    /// 近くの同じ物をまとめる: 横 0.75 未満（物の箱 0.25 を横に 0.5 広げた箱と重なる。minecraft.wiki Item (entity) Merging）・縦 0.5 以内、
+    /// 25 tick ごとの番が来た物（merges_now）が、近くの同じ物とまとまる: 横 0.75 未満（物の箱 0.25 を横に 0.5 広げた箱と重なる。minecraft.wiki Item (entity) Merging）・縦 0.5 以内、
     /// （12/18 #1569 ネザーで掘ると重い・拾いきれない: 前は横 0.5 で、BDS 1.26.70.3 で 2 列 21 個ずつ並べたネザーラックを壊すと
     /// BDS は 42 個が 28 個に、KDS は 34 個にしかまとまらなかった）同じ種類、合わせて最大数以内。数の多い方へ寄せ、
     /// 少ない方は消す（RemoveActor）。残った方の数は ActorEvent 69（UpdateStackSize）で知らせる。
@@ -649,7 +704,7 @@ impl Entities {
         }
         let mut dead: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for &rid in &ids {
-            if dead.contains(&rid) {
+            if dead.contains(&rid) || !self.items[&rid].merges_now() {
                 continue;
             }
             let (dim, p) = { let e = &self.items[&rid]; (e.dim, e.pos) };
@@ -706,7 +761,7 @@ impl Entities {
     pub fn all_ids(&self) -> Vec<u64> {
         // モブ・飛んでいる物も（入れ替えのあと次の本体は別の番号で出し直すので、消さないと前の姿が画面に残る。12/7 実機）
         let m = &self.mobs;
-        self.items.keys().chain(self.orbs.list.keys()).chain(m.list.keys()).chain(m.arrows.keys()).chain(m.thrown.keys()).chain(m.hooks.keys()).chain(m.rockets.keys()).chain(m.tnt.keys()).chain(m.clouds.keys()).chain(m.falling.keys()).copied().chain(m.eyes.iter().map(|e| e.rid)).collect()
+        self.items.keys().chain(self.orbs.list.keys()).chain(m.list.keys()).chain(m.arrows.keys()).chain(m.thrown.keys()).chain(m.hooks.keys()).chain(m.rockets.keys()).chain(m.tnt.keys()).chain(m.clouds.keys()).chain(m.falling.keys()).copied().chain(m.eyes.iter().map(|e| e.rid)).chain(m.magic.seen().map(|f| f.0)).collect()
     }
 
     /// ファイルへ書く（LittleEndian NBT。Entities: [{Kind, Pos, Motion, Item | Value, Age, UniqueID}]）。
@@ -805,27 +860,156 @@ impl Entities {
     }
 }
 
-/// 埋まった物の出口（Java ItemEntity.moveTowardsClosestSpace）: (軸, 向き)。周りが全部丸ごとのブロックなら上。
-fn closest_space(shared: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, pos: [f32; 3]) -> Option<(usize, f32)> {
-    let b = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
-    let fr = [pos[0] - b[0] as f32, pos[1] - b[1] as f32, pos[2] - b[2] as f32];
-    let full = |r: u32| {
-        let bx = shared.tables.boxes(r, shared.air);
-        bx.len() == 1 && bx[0] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
-    };
-    let mut best = (1, 1.0f32, f32::MAX);
-    for (axis, sign) in [(0usize, -1.0f32), (0, 1.0), (2, -1.0), (2, 1.0), (1, 1.0)] {
-        let mut q = b;
-        q[axis] += sign as i32;
-        if full(get(q)) {
-            continue;
-        }
-        let d = if sign < 0.0 { fr[axis] } else { 1.0 - fr[axis] };
-        if d < best.2 {
-            best = (axis, sign, d);
+/// 埋まった物の動かし方
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Dig {
+    /// 横の境目へすぐ出る
+    To([f32; 3]),
+    /// 横へ 0.25 だけ動く（まだ中）
+    Part([f32; 3]),
+    /// 上へ（このあと重力の 0.04 が引かれる）
+    Up(f32),
+    /// 階段・醸造台のマスの中: 近い空きへ、毎 tick この速さで（軸, 速さ。上下の速さは 0 から）
+    Drift(usize, f32),
+    /// 階段・醸造台のマスの中で、近い空きが上（または四方がふさがっている）: 動かさない。もう重なっている箱の上へも乗せない
+    Stay,
+}
+
+/// ブロックに埋まった物（pos は真ん中）をどう動かすか。BDS 1.26.70.3 12/24 bp/KaroPo1 で毎 tick の位置を測った:
+/// - 石・ガラス・ハーフ・チェスト・スライムを物の上に置く: 四方のうち出た先が空いている、いちばん近い側へ。残りが 0.5 以下ならその tick に境目の外（箱の
+///   端 + 0.125）で止まり、遠ければ 0.25 ずつ動く（真ん中の物は −0.25 → −0.625・0.2 ずれた物はすぐ 0.625）。同じ近さなら西・東・北・南の順
+/// - 四方がふさがっている: 上へ 1 tick に (箱の上の面 + 0.25 − 底) の 1/4 − 0.04（石で 0.272・0.205・0.153…、上に乗って止まる）。止まっていた物は
+///   2 tick 動かず、3 tick 目から上がる（12/25 bp/KaroAs4 で 14 種とも。経験値の玉も同じで、上への速さだけ違う: xp.rs）
+/// - 押し出さないブロック（no_push。同 KaroAs4）: 動かない（前は焚き火の上へ出していた）。上の面まで 0.25 以内の薄い物は、その tick に上へ乗る
+/// - 階段のマスの中（体の箱に触れていなくても）: 近い側へ 0.1 ずつ。上がいちばん近い間・四方が丸ごとのブロックなら動かない。
+///   だから階段の低い段に落ちた物は、外へすべり落ちる。高い側に埋まった物は、境目まで 0.4 を切ったら外へ出る
+/// - 醸造台のマスの中: 0.25 ずつ（同じ決まり）。柵・塀・板ガラス・ホッパー・金床などのマスでは何も起きない
+/// 前は Java の式（どのブロックも 1/4 ずつ近づく）で、階段の上の物はそのまま止まっていた
+pub(super) fn dig_out(shared: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, pos: [f32; 3]) -> Option<Dig> {
+    const SIDES: [(usize, f32); 4] = [(0, -1.0), (0, 1.0), (2, -1.0), (2, 1.0)];
+    let e = 0.001;
+    let bot = pos[1] - ITEM_HALF;
+    let (lo, hi) = (pos.map(|v| v - ITEM_HALF + e), pos.map(|v| v + ITEM_HALF - e));
+    let mut hits: Vec<[f32; 6]> = vec![];
+    let (mut still, mut lift) = (false, None::<f32>);
+    for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
+        for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
+            for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
+                let r = get([x, y, z]);
+                if r == shared.air {
+                    continue;
+                }
+                for b in super::mobs::physics::shape_with(shared, get, [x, y, z], r) {
+                    let o = [x as f32 + b[0], y as f32 + b[1], z as f32 + b[2], x as f32 + b[3], y as f32 + b[4], z as f32 + b[5]];
+                    if (0..3).all(|i| lo[i] < o[i + 3] && hi[i] > o[i]) {
+                        let (quiet, thin) = no_push(super::blocks::state::short(&shared.blocks, r));
+                        if (quiet || thin) && o[4] - bot <= 0.25 {
+                            lift = Some(lift.map_or(o[4], |t| t.max(o[4])));
+                        } else if quiet {
+                            still = true;
+                        } else {
+                            hits.push(o);
+                        }
+                    }
+                }
+            }
         }
     }
-    Some((best.0, best.1))
+    // その向きへ出たあとの位置と、そこまでの長さ（出た先が別のブロックの中なら None）
+    let mut exit = |get: &mut dyn FnMut([i32; 3]) -> u32, axis: usize, sign: f32| -> Option<([f32; 3], f32)> {
+        let edge = hits.iter().map(|o| if sign > 0.0 { o[axis + 3] } else { -o[axis] }).fold(f32::MIN, f32::max) * sign;
+        let mut q = pos;
+        q[axis] = edge + sign * (ITEM_HALF + pos[axis].abs() * 1.2e-7);
+        let free = !super::fluid_push::box_hits(shared, &mut |p| get(p), q, ITEM_HALF, q[1] - ITEM_HALF, 2.0 * ITEM_HALF);
+        free.then_some((q, (q[axis] - pos[axis]).abs()))
+    };
+    let b = [pos[0].floor() as i32, (bot + e).floor() as i32, pos[2].floor() as i32];
+    let own = get(b);
+    let name = super::blocks::state::short(&shared.blocks, own);
+    let speed = if own == shared.air {
+        0.0
+    } else if name.ends_with("_stairs") {
+        0.1
+    } else if name == "brewing_stand" {
+        0.25
+    } else {
+        0.0
+    };
+    if speed > 0.0 {
+        let fr = [pos[0] - b[0] as f32, bot - b[1] as f32, pos[2] - b[2] as f32];
+        let mut best: Option<(usize, f32, f32)> = None;
+        for (axis, sign) in SIDES {
+            let mut q = b;
+            q[axis] += sign as i32;
+            let d = if sign < 0.0 { fr[axis] } else { 1.0 - fr[axis] };
+            let r = get(q);
+            if best.is_none_or(|x| d < x.2) && shared.tables.boxes(r, shared.air) != [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]] {
+                best = Some((axis, sign, d));
+            }
+        }
+        let Some((axis, sign, _)) = best.filter(|x| x.2 <= 1.0 - fr[1]) else { return Some(Dig::Stay) };
+        let high = super::mobs::physics::shape_with(shared, get, b, own).iter().any(|o| o[4] >= 1.0 && fr[0] >= o[0] && fr[0] <= o[3] && fr[2] >= o[2] && fr[2] <= o[5]);
+        if high && !hits.is_empty() {
+            if let Some((q, _)) = exit(get, axis, sign).filter(|x| x.1 <= 0.4) {
+                return Some(Dig::To(q));
+            }
+        }
+        return Some(Dig::Drift(axis, sign * speed));
+    }
+    if hits.is_empty() {
+        if let Some(top) = lift.filter(|_| !still) {
+            let q = [pos[0], top + ITEM_HALF, pos[2]];
+            if !super::fluid_push::box_hits(shared, get, q, ITEM_HALF, top, 2.0 * ITEM_HALF) {
+                return Some(Dig::To(q));
+            }
+        }
+        return (still || lift.is_some()).then_some(Dig::Stay);
+    }
+    let mut best: Option<([f32; 3], f32, usize, f32)> = None;
+    for (axis, sign) in SIDES {
+        if let Some((q, d)) = exit(get, axis, sign) {
+            if best.is_none_or(|x| d < x.1 - e) {
+                best = Some((q, d, axis, sign));
+            }
+        }
+    }
+    // 角（横と前の 2 つのブロックに掛かっている）: 真ん中のあるマスの中で、x と z の両方を境目へ寄せる。#1594（12/21）: ガラス（前）と
+    // 丸石（横）の角に掛かった物は、片方ずつ寄せても掛かりが消えず、上への押し出しで頭の上（3 段目）へ出されていた
+    if best.is_none() {
+        let mut corner: Option<([f32; 3], f32)> = None;
+        for ex in [ITEM_HALF, 1.0 - ITEM_HALF] {
+            for ez in [ITEM_HALF, 1.0 - ITEM_HALF] {
+                let q = [b[0] as f32 + ex, pos[1], b[2] as f32 + ez];
+                let d = ((q[0] - pos[0]).powi(2) + (q[2] - pos[2]).powi(2)).sqrt();
+                if corner.is_none_or(|x| d < x.1) && !super::fluid_push::box_hits(shared, get, q, ITEM_HALF, q[1] - ITEM_HALF, 2.0 * ITEM_HALF) {
+                    corner = Some((q, d));
+                }
+            }
+        }
+        if let Some((q, _)) = corner {
+            return Some(Dig::To(q));
+        }
+    }
+    Some(match best {
+        Some((q, d, ..)) if d <= 0.5 => Dig::To(q),
+        Some((_, _, axis, sign)) => {
+            let mut q = pos;
+            q[axis] += sign * 0.25;
+            Dig::Part(q)
+        }
+        None => Dig::Up(0.25 * (hits.iter().map(|o| o[4]).fold(f32::MIN, f32::max) + 0.25 - bot)),
+    })
+}
+
+/// 中に入った物を押し出さないブロックか（動かさない, 薄い所だけ上へ乗せる）。BDS 1.26.70.3 12/25 bp/KaroAs4: 止まっている物・玉の上へ置いて
+/// 40 tick 見た。焚き火・雪の層・土の道・農地・石切台・スカルクセンサー・ランタン・植木鉢・足場・竹では床の上のまま、カーペット・閉じたふた・
+/// コンポスターでは次の tick に上の面（0.0625・0.1825・0.125）へ乗った。石・ハーフ・ソウルサンド・チェスト・エンチャント台・日照センサー・ケーキ・
+/// ハチミツ・エンドポータルフレーム・書見台・マグマ・サボテンは押し出す。測っていないブロックは押し出す側のまま
+fn no_push(n: &str) -> (bool, bool) {
+    let quiet = n.ends_with("campfire")
+        || n.ends_with("sculk_sensor")
+        || matches!(n, "snow_layer" | "grass_path" | "farmland" | "stonecutter_block" | "lantern" | "soul_lantern" | "flower_pot" | "scaffolding" | "bamboo");
+    (quiet, n.ends_with("carpet") || n.ends_with("trapdoor") || n == "composter")
 }
 
 /// ピストンの頭（piston_arm_collision）か。#1594（12/21）: サトウキビの回収機（ピストンが 2 段目を押し、前がガラス・上が天井）で、
@@ -834,7 +1018,7 @@ fn closest_space(shared: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, pos: [f
 /// クロックで頭が 8 tick ごとに伸びるので、縮んだ間に落ち切れず、また頭の上へ戻されていた。
 /// BDS 1.26.70.3 は、ガラスに押された物が頭のマスへ戻ってそのまま下へ落ちる（ticket-ops/incident-1594-cane/NOTES.txt の 2）。
 /// 頭の箱は、もう重なっている物を押し出さず、上にも乗せない（新しく上から落ちてきた物は今までどおり頭の上に乗る）。
-fn is_arm(shared: &Shared, r: u32) -> bool {
+pub(super) fn is_arm(shared: &Shared, r: u32) -> bool {
     shared.blocks.by_hash(r).is_some_and(|b| matches!(b.name.as_str(), "minecraft:piston_arm_collision" | "minecraft:sticky_piston_arm_collision"))
 }
 
@@ -843,49 +1027,6 @@ fn already_inside(pos: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> bool {
     let e = 0.001;
     let (a, b) = ([pos[0] - ITEM_HALF + e, pos[1] - ITEM_HALF + e, pos[2] - ITEM_HALF + e], [pos[0] + ITEM_HALF - e, pos[1] + ITEM_HALF - e, pos[2] + ITEM_HALF - e]);
     (0..3).all(|i| a[i] < hi[i] && b[i] > lo[i])
-}
-
-/// 真ん中のブロックに当たらず、横の隣に掛かっているだけなら、掛かりが消えるいちばん近い位置（x か z を境目 ± ITEM_HALF へ）。
-fn edge_shift(shared: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, pos: [f32; 3]) -> Option<[f32; 3]> {
-    let b = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
-    let own = get(b);
-    let inside = shared.tables.boxes(own, shared.air).iter().any(|x| {
-        (0..3).all(|i| pos[i] > b[i] as f32 + x[i] && pos[i] < b[i] as f32 + x[i + 3])
-    });
-    if inside {
-        return None;
-    }
-    let mut best: Option<([f32; 3], f32)> = None;
-    for axis in [0usize, 2] {
-        for edge in [b[axis] as f32 + ITEM_HALF, b[axis] as f32 + 1.0 - ITEM_HALF] {
-            let mut q = pos;
-            q[axis] = edge;
-            let d = (edge - pos[axis]).abs();
-            if best.is_some_and(|(_, bd)| bd <= d) {
-                continue;
-            }
-            if !super::fluid_push::box_hits(shared, get, q, ITEM_HALF, q[1] - ITEM_HALF, 2.0 * ITEM_HALF) {
-                best = Some((q, d));
-            }
-        }
-    }
-    // 角（横と前の 2 つのブロックに掛かっている）: x と z の両方を境目へ寄せる。#1594（12/21）: ガラス（前）と丸石（横）の角に
-    // 掛かった物は、片方ずつ寄せても掛かりが消えず、上への押し出しで頭の上（3 段目）へ出されていた
-    if best.is_none() {
-        for ex in [b[0] as f32 + ITEM_HALF, b[0] as f32 + 1.0 - ITEM_HALF] {
-            for ez in [b[2] as f32 + ITEM_HALF, b[2] as f32 + 1.0 - ITEM_HALF] {
-                let q = [ex, pos[1], ez];
-                let d = ((ex - pos[0]).powi(2) + (ez - pos[2]).powi(2)).sqrt();
-                if best.is_some_and(|(_, bd)| bd <= d) {
-                    continue;
-                }
-                if !super::fluid_push::box_hits(shared, get, q, ITEM_HALF, q[1] - ITEM_HALF, 2.0 * ITEM_HALF) {
-                    best = Some((q, d));
-                }
-            }
-        }
-    }
-    best.map(|(q, _)| q)
 }
 
 /// 物の足元の四角（±ITEM_HALF）の真下 0.02 以内に箱の上面があるか。読めないブロックは支えありとみなす。
@@ -897,7 +1038,8 @@ fn supported(shared: &Shared, w: &crate::world::source::KwfWorld, pos: [f32; 3])
         for bx in lo[0].floor() as i32..=hi[0].floor() as i32 {
             for bz in lo[1].floor() as i32..=hi[1].floor() as i32 {
                 let Some(h) = w.block_at([bx, by, bz], &shared.blocks, shared.air, shared.fallback_block) else { return true };
-                for b in shared.tables.boxes(h, shared.air) {
+                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                for b in super::mobs::physics::shape_with(shared, &mut get, [bx, by, bz], h) {
                     let (x0, x1, z0, z1) = (bx as f32 + b[0], bx as f32 + b[3], bz as f32 + b[2], bz as f32 + b[5]);
                     let top = by as f32 + b[4];
                     if lo[0] < x1 && hi[0] > x0 && lo[1] < z1 && hi[1] > z0 && (top - bot).abs() < 0.02 {

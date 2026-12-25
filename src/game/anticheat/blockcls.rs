@@ -31,6 +31,9 @@ pub const TOP: u16 = 1024;
 pub const LID: u16 = 2048;
 /// ピストンで動いている途中のブロックと、ピストンの頭
 pub const MOVING: u16 = 4096;
+/// 柵・板ガラス・鉄格子。表の箱は柱だけで、隣とつながる腕は置かれた所で決まる（mobs/physics.rs の arms_with）。
+/// 12/24 Earth: 柵の列の、柱と柱のちょうど間に立っている人を「足もとに何も無い」と見て「飛ぶ 重力より上に（縦 0.00）」を 212 行出した
+pub const CONN: u16 = 8192;
 
 pub struct Info {
     pub cls: u16,
@@ -84,6 +87,11 @@ pub fn init(blocks: &crate::data::Blocks, shared: &crate::game::session::Shared)
         }
         if boxes.is_empty() && matches!(n, "scaffolding" | "powder_snow") {
             c |= TOP;
+        }
+        use crate::game::mobs::physics::{conn_of, Conn};
+        // 階段も、角の形は隣で決まる（表にあるのはまっすぐの形）
+        if matches!(conn_of(shared, st.network_hash), Conn::Fence(_) | Conn::Thin | Conn::Stair(..)) {
+            c |= CONN;
         }
         // 当たり判定の無い物は箱を持たない（引くたびに数えない）
         m.insert(st.network_hash, Info { cls: c, boxes });

@@ -397,6 +397,8 @@ pub struct KwfWorld {
     pub unknown_states: Arc<Mutex<HashMap<String, u64>>>,
     /// この見方の次元（0 地上・1 ネザー・2 エンド）
     pub dim: i32,
+    /// ボーダーの柱の控え（border.rs。全部の次元で共通）
+    border: Arc<super::border::Cache>,
 }
 
 /// ワールドの錠の待ち・持った時間を数える（KARO_LOCK_STATS=1 のときだけ。12/12 散らばった 200 人の調べ）。
@@ -536,12 +538,27 @@ impl KwfWorld {
             ]);
             inner.by_hash.insert(s.network_hash, nbt::to_bytes(Enc::LittleEndian, &c));
         }
-        Ok(Self { root: root.into(), inner: Arc::new(Mutex::new(inner)), unknown_states: Arc::new(Mutex::new(HashMap::new())), dim: 0 })
+        Ok(Self { root: root.into(), inner: Arc::new(Mutex::new(inner)), unknown_states: Arc::new(Mutex::new(HashMap::new())), dim: 0, border: Default::default() })
     }
 
     /// 同じ中身の、別の次元の見方。
     pub fn in_dim(&self, dim: i32) -> KwfWorld {
-        KwfWorld { root: self.root.clone(), inner: self.inner.clone(), unknown_states: self.unknown_states.clone(), dim }
+        KwfWorld { root: self.root.clone(), inner: self.inner.clone(), unknown_states: self.unknown_states.clone(), dim, border: self.border.clone() }
+    }
+
+    /// チャンクのボーダーの柱（border.rs。z ごとの x のビット）。無ければ None。控えは数秒で読み直す。まだ無いチャンクは作らない
+    pub fn border_cols(&self, cx: i32, cz: i32, blocks: &Blocks, fallback: u32) -> Option<super::border::Cols> {
+        let k = (self.dim, cx, cz);
+        if let Some(v) = self.border.get(k) {
+            return v;
+        }
+        let got = {
+            let mut g = self.lk();
+            self.peek(&mut g, ChunkPos { x: cx, z: cz, dim: self.dim }, blocks, fallback)
+        };
+        let v = got.ok().flatten().and_then(|(c, rids)| super::border::columns(&c, &rids, blocks));
+        self.border.put(k, v);
+        v
     }
 
     /// この次元の高さの中か。
@@ -677,7 +694,7 @@ impl KwfWorld {
             (bedrock::TAG_BLOCK_ENTITY, Payload::Raw(v)) => Some(v),
             _ => None,
         }) {
-            super::watch::note_loaded(pos.dim, pos.x, pos.z, be);
+            super::watch::note_loaded(pos.dim, pos.x, pos.z, be, has_moving(c, &rids));
         }
         // アンチ X-ray: チャンクの外の隣は、隣のチャンクの縁を見て決める（鉱石が縁にあるときだけ）。
         // 隣は向きごとに 1 回だけ借りる（前は縁の鉱石 1 つごとにロックを取ってブロックを引いていた）
@@ -702,6 +719,10 @@ impl KwfWorld {
         let mut parts = encode_parts(c, &rids, air, pos.dim, xray.then_some(&mut edge as &mut dyn FnMut(i32, i32, i32) -> bool), class);
         // 実体（ブロックエンティティ）が無いと見えない・開かないブロック（エンダーチェスト）に、見た目の実体を足して送る
         parts.block_entities.extend(missing_shown_bes(c, &rids, blocks, pos));
+        // ボーダーの柱（クライアントはこれで上下どこまでも続く壁を作る。border.rs）
+        let cols = super::border::columns(c, &rids, blocks);
+        self.border.put((pos.dim, pos.x, pos.z), cols);
+        parts.set_border(cols.as_ref());
         Ok(Some(parts))
     }
 
@@ -752,7 +773,7 @@ impl KwfWorld {
             (bedrock::TAG_BLOCK_ENTITY, Payload::Raw(v)) => Some(v),
             _ => None,
         }) {
-            super::watch::note_loaded(pos.dim, pos.x, pos.z, be);
+            super::watch::note_loaded(pos.dim, pos.x, pos.z, be, has_moving(&c, &rids));
         }
         Ok(Some((c, rids)))
     }
@@ -1193,6 +1214,9 @@ impl KwfWorld {
         let di = dim_idx(self.dim);
         if old != rid {
             note_recent(inner, self.dim, p, old, rid);
+            if super::border::is_border(blocks, old) || super::border::is_border(blocks, rid) {
+                self.border.drop_chunk((self.dim, pos.x, pos.z));
+            }
         }
         if old != rid && inner.changes[di].len() < MAX_CHANGES {
             inner.changes[di].push(Change { pos: p, old, layer: layer as u8 });
@@ -1835,6 +1859,21 @@ impl KwfWorld {
         })
     }
 
+    /// KDS が作ったチャンクか（BDS だけが書く記録 0x3b〜0x40 が無い。backfill.rs と同じ見分け方）。チャンクが無ければ None
+    pub fn made_by_kds(&self, x: i32, z: i32, blocks: &Blocks, fallback: u32) -> Option<bool> {
+        let pos = ChunkPos { x, z, dim: self.dim };
+        let mut g = self.lk();
+        let inner = &mut *g;
+        let shared_c;
+        let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
+            &inner.edited[&pos]
+        } else {
+            shared_c = self.cached(inner, pos, blocks, fallback)?;
+            &shared_c
+        };
+        Some(super::backfill::made_by_kds(c))
+    }
+
     /// 記録を入れる・置き換える（None か空なら消す）。チャンクが無ければ false。
     pub fn set_raw_record(&self, x: i32, z: i32, tag: u8, v: Option<Vec<u8>>, blocks: &Blocks, fallback: u32) -> bool {
         let pos = ChunkPos { x, z, dim: self.dim };
@@ -1858,6 +1897,64 @@ impl KwfWorld {
         inner.cache.remove(&pos);
         inner.edited.insert(pos, c);
         true
+    }
+
+    /// p から横 r・縦 h までの、want に当たるブロックのうち、いちばん近い物（ok で位置ごとに断れる）。palette に無いサブチャンクは中を見ない
+    /// （モブが避けるブロック・踏みに行くカメの卵を探す。mobs/avoid.rs）
+    #[allow(clippy::too_many_arguments)]
+    pub fn nearest_block(&self, p: [i32; 3], r: i32, h: i32, want: &std::collections::HashSet<u32>, blocks: &Blocks, fallback: u32, mut ok: impl FnMut([i32; 3]) -> bool) -> Option<[i32; 3]> {
+        let (lo, hi) = ([p[0] - r, p[1] - h, p[2] - r], [p[0] + r, p[1] + h, p[2] + r]);
+        let mut best: Option<(i32, [i32; 3])> = None;
+        let mut g = self.lk();
+        let inner = &mut *g;
+        for cx in (lo[0] >> 4)..=(hi[0] >> 4) {
+            for cz in (lo[2] >> 4)..=(hi[2] >> 4) {
+                let pos = ChunkPos { x: cx, z: cz, dim: self.dim };
+                self.touch(inner, pos, blocks, fallback);
+                let (rx, rz) = pos.region();
+                let Ok(Some(reg)) = self.region(inner, (self.dim, rx, rz), blocks, fallback) else { continue };
+                let rids = reg.rids.clone();
+                let arc;
+                let c: &kwf::Chunk = if inner.edited.contains_key(&pos) {
+                    &inner.edited[&pos]
+                } else {
+                    match self.cached(inner, pos, blocks, fallback) {
+                        Some(c) => {
+                            arc = c;
+                            &arc
+                        }
+                        None => continue,
+                    }
+                };
+                for e in &c.entries {
+                    let (Some(sy), Payload::Sub { layers, .. }) = (e.sub, &e.payload) else { continue };
+                    let (y0, y1) = (sy as i32 * 16, sy as i32 * 16 + 15);
+                    if e.tag != bedrock::TAG_SUBCHUNK || y1 < lo[1] || y0 > hi[1] {
+                        continue;
+                    }
+                    let Some((hd, words, pal)) = layers.first() else { continue };
+                    let hit: Vec<bool> = pal.iter().map(|&s| rids.get(s as usize).is_some_and(|r| want.contains(r))).collect();
+                    if !hit.contains(&true) {
+                        continue;
+                    }
+                    for x in lo[0].max(cx * 16)..=hi[0].min(cx * 16 + 15) {
+                        for z in lo[2].max(cz * 16)..=hi[2].min(cz * 16 + 15) {
+                            for y in lo[1].max(y0)..=hi[1].min(y1) {
+                                let i = (((x & 15) as usize) << 8) | (((z & 15) as usize) << 4) | (y & 15) as usize;
+                                if !hit.get(palette_index(hd >> 1, words, i)).copied().unwrap_or(false) {
+                                    continue;
+                                }
+                                let d = (x - p[0]).pow(2) + (y - p[1]).pow(2) + (z - p[2]).pow(2);
+                                if best.is_none_or(|b| d < b.0) && ok([x, y, z]) {
+                                    best = Some((d, [x, y, z]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|b| b.1)
     }
 
     /// 箱（min〜max、両端を含む）の中のブロックをまとめて読む（チャンクは 1 回ずつだけ読む。/fill・/clone 用）。
@@ -2070,6 +2167,8 @@ impl KwfWorld {
             // 写し（cache）を消す。残すと、保存で edited から外れたあとに古い写しを読んでしまう
             inner.cache.remove(&pos);
             inner.edited.insert(pos, c);
+            // ボーダーの柱の控えも（/fill などで置いた・消した直後の数秒、壁が古いままだった）
+            self.border.drop_chunk((self.dim, cx, cz));
             // 変わった位置を積む（ブロックの更新へ）
             let mut old_of: HashMap<[i32; 3], u32> = HashMap::new();
             if let Ok(Some(reg)) = self.region(inner, (self.dim, rx, rz), blocks, fallback) {
@@ -2124,6 +2223,7 @@ impl KwfWorld {
         let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         type Job = ((i32, i32, i32), kwf::RegionSnap, Vec<(ChunkPos, std::sync::Arc<kwf::Chunk>)>);
         let mut jobs: Vec<Job> = vec![];
+        let between = between_rounds();
         let t0 = std::time::Instant::now();
         {
             let g = self.lk();
@@ -2138,6 +2238,7 @@ impl KwfWorld {
                 jobs.push((key, snap, chunks));
             }
         }
+        drop(between);
         let t_snap = t0.elapsed();
         // 書いて、新しいファイルを開くところまで錠の外で
         // 試験用（KARO_TEST_CRASH_IN_SAVE=n）: n 個目のリージョンを書いている途中で落ちる・journal なら一覧を書いたあとで落ちる
@@ -2220,6 +2321,56 @@ impl KwfWorld {
     /// その列でいちばん上の空気でないブロックの y（無ければ None）。
     pub fn top_y(&self, x: i32, z: i32, blocks: &Blocks, air: u32, fallback: u32) -> Option<i32> {
         { let (lo, hi) = super::terrain_gen::y_range(self.dim); lo..hi }.rev().find(|&y| self.block_at([x, y, z], blocks, air, fallback).is_some_and(|r| r != air))
+    }
+}
+
+/// チャンクに moving_block（ピストンで動いている途中のブロック）が入っているか（palette だけを見る）
+fn has_moving(c: &kwf::Chunk, rids: &[u32]) -> bool {
+    let Some(m) = super::watch::moving_rid() else { return false };
+    c.entries.iter().any(|e| match &e.payload {
+        Payload::Sub { layers, .. } => layers.first().is_some_and(|(_, _, pal)| pal.iter().any(|&s| rids.get(s as usize) == Some(&m))),
+        _ => false,
+    })
+}
+
+/// 本体の 1 周（届いた操作を扱う〜 tick を進める）の間だけ持つ錠。保存の写し（save）は、周と周の間に取る。
+/// 前は周の途中でも写しを取っていた。赤石は「中身の記録」をその場で、「ブロック」を tick の終わりに書くので、その間に取ると、
+/// 片方だけ新しい写しになる（12/24 の測定: 動かしながら保存した入れ物 22 個のうち 21 個が、中身は着いたあと・ブロックは途中）。
+/// 保存のあとに異常終了すると、そのまま残る
+static ROUND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local!(static IN_ROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+pub struct Round {
+    _g: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for Round {
+    fn drop(&mut self) {
+        IN_ROUND.with(|c| c.set(false));
+    }
+}
+
+/// 1 周を始める（main）。落とすと終わる
+pub fn round() -> Round {
+    let g = ROUND.lock().unwrap_or_else(|e| e.into_inner());
+    IN_ROUND.with(|c| c.set(true));
+    Round { _g: g }
+}
+
+/// 周の切れ目を待つ。自分が周の中（/save などのコマンド）なら待たない。
+/// 2 秒たっても切れ目が無ければ、待つのをやめて写しを取る（tick が重いときに保存できなくなるほうが困る）
+fn between_rounds() -> Option<std::sync::MutexGuard<'static, ()>> {
+    if IN_ROUND.with(|c| c.get()) {
+        return None;
+    }
+    let t = std::time::Instant::now();
+    loop {
+        match ROUND.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if t.elapsed().as_secs() >= 2 => return None,
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_micros(200)),
+        }
     }
 }
 
@@ -2502,6 +2653,14 @@ impl NetParts {
     }
     NetChunk { payload: w.into_inner(), sub_count: p.count as u32 }
     }
+
+    /// biomes の終わりの「縁」（ボーダーの柱）を入れ替える
+    pub fn set_border(&mut self, cols: Option<&super::border::Cols>) {
+        self.biomes.truncate(self.biomes.len().saturating_sub(self.border));
+        let t = super::border::tail(cols);
+        self.border = t.len();
+        self.biomes.extend_from_slice(&t);
+    }
 }
 
 /// 要求方式（LevelChunk に枠だけ・中身は SubChunkRequest に SubChunk で返す。BDS 1.26.66 と同じ）で送るための、分けた形。12/8
@@ -2514,6 +2673,8 @@ pub struct NetParts {
     pub count: usize,
     /// バイオーム + 縁（LevelChunk の中身）
     pub biomes: Vec<u8>,
+    /// biomes の終わりのうち、縁（ボーダーの柱の数 1 バイト + 柱）の長さ
+    pub border: usize,
     /// ブロックエンティティ（y・ネットワークの NBT）
     pub block_entities: Vec<(i32, Vec<u8>)>,
     /// 列（z*16+x）ごとの「数えるブロックのいちばん上の y + 1」。[0] 光（高さの地図）・[1] 描画。無ければ世界のいちばん下
@@ -2624,7 +2785,14 @@ pub fn missing_shown_bes(c: &kwf::Chunk, rids: &[u32], blocks: &Blocks, pos: Chu
         .flatten()
         .filter_map(|(p, _)| p)
         .collect();
-    found.into_iter().filter(|(p, _)| !have.contains(p)).map(|(p, name)| (p[1], shown_be_nbt(name, p))).collect()
+    found
+        .into_iter()
+        .filter(|(p, _)| !have.contains(p))
+        .map(|(p, name)| {
+            super::watch::lamp_bare(pos.dim, p, name);
+            (p[1], shown_be_nbt(name, p))
+        })
+        .collect()
 }
 
 /// いつも水の中のブロック（昆布・海草）の network hash と、水源の network hash（KwfWorld::open で作る）
@@ -2875,7 +3043,7 @@ pub fn encode_parts(c: &kwf::Chunk, rids: &[u32], air: u32, dim: i32, edge: Opti
             }
         }
     }
-    NetParts { min_sub, subs: out, count, biomes: bw.into_inner(), block_entities: bes, tops }
+    NetParts { min_sub, subs: out, count, biomes: bw.into_inner(), border: 1, block_entities: bes, tops }
 }
 
 /// Data3D（高さ 512 バイト + バイオームの並び）から、ネットワークのバイオーム n 個（次元の高さの分）を書く。
@@ -3078,6 +3246,23 @@ mod shown_be_tests {
     }
 
     /// 置いたときに保存する既定の中身をリージョンに書いて読み直すと、実体がそのまま残り、送るときに足す物は無い（置く → 読み直す）
+    /// 保存の写しは、本体の 1 周の途中では取らない（周の中から呼んだときは待たない）
+    #[test]
+    fn snapshot_waits_for_round() {
+        use std::time::{Duration, Instant};
+        let r = round();
+        let t = Instant::now();
+        let h = std::thread::spawn(move || (between_rounds().is_some(), t.elapsed()));
+        std::thread::sleep(Duration::from_millis(60));
+        drop(r);
+        let (got, took) = h.join().unwrap();
+        assert!(got && took >= Duration::from_millis(55), "{got} {took:?}");
+        let _r = round();
+        let t = Instant::now();
+        assert!(between_rounds().is_none());
+        assert!(t.elapsed() < Duration::from_millis(50));
+    }
+
     #[test]
     fn saved_shown_be_survives_reload() {
         let blocks = Blocks::load();

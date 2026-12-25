@@ -50,7 +50,7 @@ fn read(shared: &Shared, p: P) -> (Cfg, i32) {
 }
 
 /// c から r 以内に、スペクテイター以外の生きている人がいるか
-fn someone_near(sessions: &HashMap<ConnId, Session>, d: i32, c: [f32; 3], r: f32) -> bool {
+pub(super) fn someone_near(sessions: &HashMap<ConnId, Session>, d: i32, c: [f32; 3], r: f32) -> bool {
     sessions.values().any(|s| {
         s.state == State::InGame && s.dim == d && !s.dead && s.game_mode != 6 && {
             let f = [s.position[0], s.position[1] - 1.62, s.position[2]];

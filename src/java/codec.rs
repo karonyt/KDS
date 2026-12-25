@@ -342,6 +342,21 @@ impl<'a> R<'a> {
         }
         Err(io::Error::new(io::ErrorKind::InvalidData, "VarInt が長すぎる"))
     }
+    /// Vec3 の低精度の形（26.3 の net.minecraft.network.LpVec3.read。書く方は fx.rs の lp_vec3）
+    pub fn lp_vec3(&mut self) -> io::Result<[f32; 3]> {
+        let lo = self.u8()? as u64;
+        if lo == 0 {
+            return Ok([0.0; 3]);
+        }
+        let mid = self.u8()? as u64;
+        let b = ((self.i32()? as u32 as u64) << 16) | (mid << 8) | lo;
+        let mut scale = lo & 3;
+        if lo & 4 != 0 {
+            scale |= (self.varint()? as u32 as u64) << 2;
+        }
+        let un = |v: u64| ((((v & 0x7fff) as f64).min(32766.0) * 2.0 / 32766.0 - 1.0) * scale as f64) as f32;
+        Ok([un(b >> 3), un(b >> 18), un(b >> 33)])
+    }
     pub fn varlong(&mut self) -> io::Result<i64> {
         let mut v: u64 = 0;
         for i in 0..10 {

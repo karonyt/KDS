@@ -112,7 +112,7 @@ fn target_of(m: &Mob, st: &St, c: &Ctx) -> Option<(Id, [f32; 3], [f32; 3], f32)>
     }
     let r = st.prey?;
     SNAPS.with(|s| {
-        s.borrow().iter().find(|x| x.id == Id::M(r) && x.targetable && x.dim == m.dim).map(|x| (x.id, x.pos, [x.pos[0], x.pos[1] + x.height * 0.85, x.pos[2]], x.def.map(|d| d.width).unwrap_or(0.6)))
+        s.borrow().iter().find(|x| x.id == Id::M(r) && x.targetable && x.dim == m.dim).map(|x| (x.id, x.pos, x.eye(), x.def.map(|d| d.width).unwrap_or(0.6)))
     })
 }
 
@@ -1048,8 +1048,13 @@ fn target_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize) -> bool {
                 if !o.targetable {
                     continue;
                 }
-                let dd = d2(o.pos, m.pos);
-                // is_hidden_when_invisible: 透明化した相手は見つかる距離が 0.7 × 防具の割合（最低 0.1）。Java の getVisibilityPercent と同じ数（BDS は未確認）
+                // 距離は、人なら目の位置まで。見つかりにくさは しゃがむ 0.8・透明 0.7 × 防具の割合（最低 0.1）（BDS 1.26.70.3 12/24 bp/KaroVis1:
+                // バニラのモブの nearest_attackable_target で測った）
+                let person = match o.id {
+                    Id::P(q) => c.players.iter().find(|x| x.id == q),
+                    Id::M(_) => None,
+                };
+                let dd = d2(person.map_or(o.pos, |x| x.eye), m.pos);
                 let vis = parts::visibility(&o, c.players);
                 for t in types {
                     if dd > t.max_dist * t.max_dist * vis * vis {
@@ -1066,7 +1071,7 @@ fn target_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize) -> bool {
                     if !custom::check(m, &t.filters, c.rng, &mut w) {
                         continue;
                     }
-                    if (*must_see || t.must_see) && !ai::sees(c, eye, [o.pos[0], o.pos[1] + o.height * 0.85, o.pos[2]]) {
+                    if (*must_see || t.must_see) && !ai::sees(c, eye, o.eye()) {
                         continue;
                     }
                     best = Some((t.priority, dd, o.id));
@@ -1197,7 +1202,7 @@ fn move_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize, running: bool) -> boo
             let Some((tid, feet, eye, _)) = target_of(m, st, c) else { return false };
             let dist = d2(m.eye(), eye).sqrt();
             m.ai.look_at = Some(eye);
-            let see = (c.tick + m.rid) % 4 != 0 || ai::sees(c, m.eye(), eye);
+            let see = ai::seen(m, c, eye);
             if (dist > radius * 0.75 || !see) && d.speed > 0.0 {
                 go(m, c, feet, *speed);
             } else {
@@ -1208,7 +1213,12 @@ fn move_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize, running: bool) -> boo
                 extra::shot(m);
                 let iv = lo + c.rng.f32() * (hi - lo).max(0.0);
                 m.ai.attack_cd = (iv * 20.0).max(1.0) as u32;
-                let to = [feet[0], (feet[1] + eye[1]) / 2.0, feet[2]];
+                // 体の真ん中を狙う（人は足元 + 0.9。aim.rs）
+                let half = match tid {
+                    Id::P(q) => c.players.iter().find(|x| x.id == q).map_or(0.9, |x| x.tall * 0.5),
+                    Id::M(_) => (eye[1] - feet[1]) / 1.8,
+                };
+                let to = [feet[0], feet[1] + half, feet[2]];
                 let def = d.bpx.as_ref().and_then(|x| x.shooter.clone()).map(|s| (s.0, s.2)).unwrap_or_default();
                 if !def.0.is_empty() && !def.0.starts_with("minecraft:") {
                     op(Op::Shoot { by: m.rid, def: def.0, to, power: def.1 });
@@ -1735,7 +1745,7 @@ fn projectile(m: &mut Mob, c: &mut Ctx, p: &crate::game::bp::entity::Projectile)
     }
     // ブロック
     let b = [to[0].floor() as i32, to[1].floor() as i32, to[2].floor() as i32];
-    if c.t.boxes(c.sh, b).iter().any(|bx| {
+    if c.t.clip(c.sh, b).iter().any(|bx| {
         let l = [to[0] - b[0] as f32, to[1] - b[1] as f32, to[2] - b[2] as f32];
         l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5]
     }) {
@@ -2305,8 +2315,9 @@ fn do_op(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut Hash
         Op::Explode { rid } => {
             let Some(x) = m.list.get(&rid) else { return };
             let (power, _, grief) = x.def().explode.unwrap_or((3.0, 1.5, true));
-            let (c, dim) = (x.center(), x.dim);
+            let (c, from, dim) = (x.pos, super::blast_from(x), x.dim);
             let _dim = crate::game::dim::enter(dim);
+            m.boom_from = Some((from, true));
             m.remove(shared, rid, out);
             explode(m, shared, ents, sessions, out, rng, c, power, grief && shared.body.gamerules.bool("mobgriefing"), shared.body.difficulty(), Some(rid));
         }
@@ -2378,7 +2389,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     let held = s.inv.held().cloned();
     let held_name = held.as_ref().map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
     let creative = s.game_mode == 1;
-    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name.clone(), sleeping: s.body.sleeping, invisible: false, armor: 0, half: 0.3 };
+    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name.clone(), sleeping: s.body.sleeping, invisible: false, armor: 0, half: 0.3, tall: s.body.height(), gold: false, guarded: false, trading: None, sneaking: false, skull: 0 };
     // minecraft:npc: /dialogue change で場面が決まっていれば開く。
     // クリエイティブの人には開かない（BDS はクリエイティブで触っても NpcDialogue を送らなかった。クライアントが NPC の編集画面を出す）
     if bx.npc == Some(true) && creative {
@@ -2449,7 +2460,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
                             }
                             x.persistent = true;
                             consume = !creative;
-                            send_to(out, &x.viewers, &super::mob_sound("armor.equip_generic", x.center(), &x.def().id));
+                            send_to(out, &x.viewers, &super::said(x, "armor.equip_generic", x.center()));
                             if let Some(tr) = &sl.on_equip {
                                 custom::fire_trig(x, tr, rng, &mut w);
                             }
@@ -2655,7 +2666,7 @@ pub fn interact_text_of(ents: &mut Entities, sessions: &HashMap<ConnId, Session>
         return Some("action.interact.talk".into());
     }
     let held_name = s.inv.held().map(|h| shared.tables.name(h.id).to_string()).unwrap_or_default();
-    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name, sleeping: s.body.sleeping, invisible: false, armor: 0, half: 0.3 };
+    let pv = PlayerView { id, rid: s.runtime_id, feet: [s.position[0], s.position[1] - 1.62, s.position[2]], eye: s.position, yaw: s.yaw, pitch: s.pitch, targetable: true, view_blocks: 0.0, pumpkin: false, dim: s.dim, held: held_name, sleeping: s.body.sleeping, invisible: false, armor: 0, half: 0.3, tall: s.body.height(), gold: false, guarded: false, trading: None, sneaking: false, skull: 0 };
     if let Some(list) = &bx.interacts {
         let x = ents.mobs.list.get_mut(&target)?;
         for it in list {

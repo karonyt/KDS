@@ -848,6 +848,10 @@ impl Engine {
     /// 外からの変化（プレイヤー・コマンド・ほかの仕組み）。先に replaced を呼んでおく
     pub fn changed(&mut self, t: &Table, w: &mut dyn World, p: P, old: u32, new: u32, now: u64) {
         self.advance(now);
+        self.change(t, w, p, old, new);
+    }
+
+    fn change(&mut self, t: &Table, w: &mut dyn World, p: P, old: u32, new: u32) {
         if old == new {
             // ブロックエンティティだけ変わった（入れ物の中身）: コンパレーターを見直す
             self.touch(self.now + 2, p);
@@ -861,6 +865,17 @@ impl Engine {
         }
         self.after_change(t, w, p, old, new, false);
         self.piston_lost(t, w, p, old, new);
+    }
+
+    /// スクリプトの番に起きた変化。その番は回路の番より後なので、受け取るのは次の tick（now）になるが、変わったのは 1 つ前の tick。
+    /// BDS 1.26.70.3 で測った: スクリプトの tick T に置いた信号は T+2 以降の最初の eval から見える（ドロッパーの triggered_bit が +2 か +3・
+    /// 出るのが +6 か +7。12/22 bp/Tickrs・12/24 bp/KaroHopS・12/25 bp/KaroHopT）。前は受け取った tick から数えていて、偶数の T で 2 tick 遅かった
+    pub fn changed_by_script(&mut self, t: &Table, w: &mut dyn World, p: P, old: u32, new: u32, now: u64) {
+        self.advance(now);
+        let was = self.now;
+        self.now = was.saturating_sub(1);
+        self.change(t, w, p, old, new);
+        self.now = was;
     }
 
     // ---- tick ----
@@ -1702,6 +1717,8 @@ impl Engine {
                 }
             }
             "beehive" | "bee_nest" => gi("honey_level").clamp(0, 5) as u8,
+            // クリーキングの心臓: 出しているクリーキングが近いほど強い
+            "creaking_heart" => crate::game::mobs::heart::signal(q),
             // 額縁: 物があれば回した向き（0〜7）+ 1
             "frame" | "glow_frame" => {
                 let Some(be) = w.be(q) else { return Some(0) };

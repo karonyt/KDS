@@ -281,7 +281,7 @@ pub fn has_be(n: &str) -> bool {
 fn measurable(n: &str) -> bool {
     matches!(
         n,
-        "chest" | "trapped_chest" | "barrel" | "hopper" | "dispenser" | "dropper" | "furnace" | "lit_furnace" | "blast_furnace" | "lit_blast_furnace" | "smoker" | "lit_smoker" | "brewing_stand" | "cauldron" | "composter" | "cake" | "end_portal_frame" | "jukebox" | "respawn_anchor" | "beehive" | "bee_nest" | "lectern" | "chiseled_bookshelf" | "crafter" | "decorated_pot" | "frame" | "glow_frame"
+        "creaking_heart" | "chest" | "trapped_chest" | "barrel" | "hopper" | "dispenser" | "dropper" | "furnace" | "lit_furnace" | "blast_furnace" | "lit_blast_furnace" | "smoker" | "lit_smoker" | "brewing_stand" | "cauldron" | "composter" | "cake" | "end_portal_frame" | "jukebox" | "respawn_anchor" | "beehive" | "bee_nest" | "lectern" | "chiseled_bookshelf" | "crafter" | "decorated_pot" | "frame" | "glow_frame"
     ) || n.ends_with("shulker_box")
         || n.ends_with("_shelf")
         || n.ends_with("copper_chest")
@@ -474,7 +474,8 @@ impl Table {
             if n == "jukebox" {
                 f |= JUKEBOX;
             }
-            if matches!(n, "jukebox" | "trapped_chest" | "lightning_rod" | "sculk_sensor" | "calibrated_sculk_sensor") || (n == "bell" && gs("attachment") == "standing") {
+            // 避雷針は錆びた物・ろうを塗った物も（どれも同じ部品。前は錆びていない 1 種だけで、錆びると線が離れた）
+            if matches!(n, "jukebox" | "trapped_chest" | "sculk_sensor" | "calibrated_sculk_sensor") || n.ends_with("lightning_rod") || (n == "bell" && gs("attachment") == "standing") {
                 wire_link.insert(rid);
             }
             if f != 0 {

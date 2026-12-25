@@ -250,8 +250,8 @@ pub fn dispense_onto(m: &mut Mob, one: Stack, t: &Tables, out: &mut Outbox) -> b
     }
     m.persistent = true;
     if let Some((snd, y)) = snd {
-        let (h, id) = (m.size().1, m.def().id.clone());
-        super::send_to(out, &m.viewers, &super::mob_sound(snd, [m.pos[0], m.pos[1] + h * y, m.pos[2]], &id));
+        let h = m.size().1;
+        super::send_to(out, &m.viewers, &super::said(m, snd, [m.pos[0], m.pos[1] + h * y, m.pos[2]]));
     }
     true
 }
@@ -338,6 +338,12 @@ pub fn sun_blocked(m: &mut Mob, out: &mut Outbox, t: &Tables, rng: &mut Rng) -> 
         }
     }
     true
+}
+
+/// 拾って身に着けた物だけを取り出す（倒されたピグリンの子が落とす分）
+pub fn picked_drops(m: &mut Mob) -> Vec<Stack> {
+    let picked = m.gear.as_ref().map(|g| g.picked).unwrap_or(0);
+    (0..5).filter(|s| picked & (1 << s) != 0).filter_map(|s| if s == MAIN { m.equipment.take() } else { m.gear.as_mut().and_then(|g| g.armor[s].take()) }).collect()
 }
 
 /// 死んだときに落とす物（人に倒されたときだけ。拾った物は必ず）

@@ -199,6 +199,21 @@ fn fast() -> bool {
     *F.get_or_init(|| std::env::var_os("KARO_VLIFE_FAST").is_some())
 }
 
+/// 行く所の無い時間（ベッドの無い夜・仕事場の無い仕事の時間・歩き回る時間・子供の遊ぶ時間）。この間は random_stroll で歩く
+/// （BDS villager_v2.json の基本の成分で、どの予定でも外れない。priority 11・interval 既定 120 = 1 tick に 1/120）。
+/// BDS 1.26.70.3（12/24 bp/KaroAv2・KaroAv3。ベッドの無い夜に、ゾンビに気づかない所へ出した村人）: 66 tick の間に 24 体中 10 体が歩き出した
+/// （1/120 の見込みは 10 体）。前は歩き回る時間・仕事の合間・鐘の無い集まる時間だけがこの速さで（#1545）、ほかはふつうの立ち止まり
+/// （ai.rs の Brain::Idle。1/480）になり、24 体中 2 体しか動かず、相手のそばに立ったままだった。
+/// 12/25 bp/KaroAway1（ひとりの村人を 260 tick）で歩いた体: 夜 BDS 24 体中 22・前の KDS 6、昼 24 体中 18・9、夕方 12 体中 12・7
+fn free(phase: Phase, home: bool, job: bool) -> bool {
+    match phase {
+        Phase::Sleep | Phase::Home => !home,
+        Phase::Work => !job,
+        Phase::Wander | Phase::Play => true,
+        Phase::Gather => false, // 鐘が無ければ歩く（下の Phase::Gather）
+    }
+}
+
 /// 予定（BDS の scheduler）
 pub fn schedule(time: i64, variant: i32, baby: bool) -> Phase {
     let t = time.rem_euclid(24000);
@@ -631,7 +646,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             continue;
         }
         v.anchor = None;
-        v.stroll = false;
+        v.stroll = free(phase, v.home.is_some(), job.is_some());
         if phase != Phase::Sleep {
             v.sleep_since = 0;
         }
@@ -798,10 +813,8 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
                     v.stroll = true;
                 }
             }
-            // 無職・ニトウィットの歩き回る時間: random_stroll（BDS villager_v2.json priority 11・interval 既定 120）で歩く。
-            // 前はふつうの立ち止まり（4 回に 1 回だけ 1/120 を引く = 1/480）で、BDS の 4 分の 1 しか歩かなかった（#1545）
-            Phase::Wander => v.stroll = true,
-            Phase::Play => {}
+            // 歩き回るだけ（free）
+            Phase::Wander | Phase::Play => {}
         }
         // 小麦 3 つでパン（農民系だけ。shareables の craft_into）
         if v.food[WHEAT] >= 3 {
@@ -1033,7 +1046,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             if let Some(c) = m.list.get_mut(&rid) {
                 c.baby_ticks = if fast() { 200 } else { (dur * 20).max(1) };
                 // 生まれた声（BDS 1.26.70.3 12/23・par/OpVc: ほかの動物と同じ born。前は村人だけ鳴らなかった。#1545）
-                let at = [p[0], p[1] + c.size().1 * 0.85, p[2]];
+                let at = [p[0], p[1] + c.head(), p[2]];
                 c.first_sounds.push(("born", at));
             }
             m.village.stats[0] += 1;
@@ -1563,6 +1576,20 @@ mod tests {
         assert_eq!(schedule(5000, 0, false), Phase::Wander);
         assert_eq!(schedule(5000, 0, true), Phase::Play);
         assert_eq!(schedule(24000 + 3000, 5, false), Phase::Work);
+    }
+
+    #[test]
+    fn strolls_when_free() {
+        // ベッドも仕事場も無ければ、集まる時間のほかはいつでも歩き回る（大人・無職・子供）
+        for t in (0..24000).step_by(250) {
+            for (variant, baby) in [(1, false), (0, false), (0, true)] {
+                let p = schedule(t, variant, baby);
+                assert!(free(p, false, false) || p == Phase::Gather, "{t} {p:?}");
+            }
+        }
+        // 行く所があれば、そちらへ
+        assert!(!free(Phase::Sleep, true, false) && !free(Phase::Home, true, false) && !free(Phase::Work, false, true));
+        assert!(free(Phase::Work, true, false) && free(Phase::Sleep, false, true));
     }
 
     #[test]

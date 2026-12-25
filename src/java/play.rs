@@ -157,20 +157,35 @@ fn craft_special_preview(s: &Session, shared: &Shared, gw: usize) -> Option<Stac
     (sp.out.count <= shared.tables.max_count(sp.out.id)).then_some(sp.out)
 }
 
-/// 特別な物を作る（1 回。統合版の crafting_multi と同じ決まり）
+/// 特別な物を作る（シフトクリックは、同じ物が出来るあいだ続ける）
 fn craft_take_special(jp: &mut JP, s: &mut Session, shared: &Shared, gw: usize, mode: i32) {
+    let mut first = None;
+    let times = if mode == 1 { 64 } else { 1 };
+    for _ in 0..times {
+        if !craft_special_once(jp, s, shared, gw, mode, &mut first) {
+            break;
+        }
+    }
+}
+
+/// 特別な物を 1 回作る（統合版の crafting_multi と同じ決まり）。作れたら true。first = 続けて作っている物の種類（違う物になったら作らない）
+fn craft_special_once(jp: &mut JP, s: &mut Session, shared: &Shared, gw: usize, mode: i32, first: &mut Option<i16>) -> bool {
     let t = &shared.tables;
     let cells = special_cells(s, gw);
-    let Ok(sp) = crate::game::craft_special::find(t, &cells) else { return };
-    if sp.out.count > t.max_count(sp.out.id) {
-        return;
+    let Ok(sp) = crate::game::craft_special::find(t, &cells) else { return false };
+    if sp.out.count > t.max_count(sp.out.id) || *first.get_or_insert(sp.out.id) != sp.out.id {
+        return false;
+    }
+    // シフトクリック: 持ち物に入り切らなければ作らない（足もとへ落とさない）
+    if mode == 1 && s.inv.room(&sp.out, t) < sp.out.count as u32 {
+        return false;
     }
     // ==== F: 地図（jfx） ここから ====
     let w = crate::script::kevents_maps::who(s, shared);
     if let (Some(id), "map_clone") = (sp.map, sp.kind) {
         if crate::script::kevents_maps::copy_before(&w, id, "crafting_table", sp.out.count).is_err() {
             kev_resync(jp);
-            return;
+            return false;
         }
     }
     // ==== F ここまで ====
@@ -179,7 +194,7 @@ fn craft_take_special(jp: &mut JP, s: &mut Session, shared: &Shared, gw: usize, 
         match &mut jp.cursor {
             None => jp.cursor = Some(out),
             Some(c) if c.same_kind(&out) && c.count as u32 + out.count as u32 <= t.max_count(c.id).max(1) as u32 => c.count += out.count,
-            Some(_) => return,
+            Some(_) => return false,
         }
     } else {
         let targets: Vec<(Inv, usize)> = (0..9).rev().chain((9..36).rev()).map(|i| (Inv::Main, i)).collect();
@@ -201,6 +216,7 @@ fn craft_take_special(jp: &mut JP, s: &mut Session, shared: &Shared, gw: usize, 
     }
     // ==== F ここまで ====
     jp.craft_key = u64::MAX;
+    true
 }
 
 /// 出来上がりの場所を押した（mode 0: 手に取る・1: できるだけ作って持ち物へ）
@@ -216,7 +232,7 @@ fn craft_take(jp: &mut JP, s: &mut Session, shared: &Shared, mode: i32) {
     for _ in 0..times {
         let g = grid(s, gw);
         let Some(r) = super::craft::find(t, super::data::get(), &g, gw) else {
-            // 表に無い特別な物（地図の写し・花火など。1 回ずつ）
+            // 表に無い特別な物（地図の写し・花火など）
             if first.is_none() {
                 craft_take_special(jp, s, shared, gw, mode);
             }
@@ -244,6 +260,10 @@ fn craft_take(jp: &mut JP, s: &mut Session, shared: &Shared, mode: i32) {
         // シュルカーボックス・バンドルの染め直し: 中身を引き継ぐ
         if over.is_none() && nid.is_some_and(|n| t.user_data_recipes.contains(&n)) {
             crate::game::craft_special::carry_user_data(t, &special_cells(s, gw), &mut out);
+        }
+        // シフトクリック: 持ち物に入り切らなくなったら止める（足もとへ落とさない）
+        if mode == 1 && s.inv.room(&out, t) < out.count as u32 {
+            break;
         }
         if mode == 0 {
             match &mut jp.cursor {
@@ -288,6 +308,8 @@ fn craft_take(jp: &mut JP, s: &mut Session, shared: &Shared, mode: i32) {
 
 pub(crate) struct JP {
     pub tx: Sender<WCmd>,
+    /// 中継（ロビーの KDS）を通って来た人。移動は中継元へ頼む（proxy.rs）
+    pub forwarded: bool,
     pub conn: ConnId,
     pub name: String,
     pub uuid: [u8; 16],
@@ -306,6 +328,8 @@ pub(crate) struct JP {
     reload: HashSet<(i32, i32)>,
     /// クライアントが知っている自分の位置（目の高さ）。サーバーが動かしたら送り直す
     known_pos: [f32; 3],
+    /// 位置を断って戻した。サーバーの位置が変わっていなくても、もう一度送る
+    tp_again: bool,
     tp_wait: Option<i32>,
     next_tp: i32,
     pub(crate) ents: super::fast::FastMap<u64, super::ents::Tracked>,
@@ -406,6 +430,47 @@ fn spawn_info(w: &mut W, data: &JavaData, s: &Session) {
     w.varint(dt.unwrap_or(0) as i32).string(dim_name(s.dim)).i64(0).varint(java_mode(s.game_mode) as i32).varint(0).bool(false).bool(false).bool(false).varint(0).varint(63);
 }
 
+/// Java の人の XUID（数字だけ。xuid.rs）。中継されて来た人は中継元が決めた番号（この鯖の表にも残す）
+pub(crate) fn xuid_for(shared: &Shared, j: &Joined) -> String {
+    let dir = super::xuid::dir_of(shared);
+    if let Some(x) = j.xuid.as_deref().filter(|x| !x.is_empty()) {
+        if let Some(x) = super::xuid::record_forwarded(&dir, &j.uuid, x) {
+            return x;
+        }
+        eprintln!("java: 中継元の XUID {x} は範囲の外（この鯖で決める）");
+    }
+    super::xuid::get_or_assign(&dir, &j.uuid)
+}
+
+/// 前の ID（"java-<uuid>"）の保存を今の XUID へ移す（まだ今の XUID の保存が無いときだけ・1 回）
+fn migrate_legacy(shared: &Shared, uuid: &[u8; 16], xid: &str, display: &str) {
+    let old = super::xuid::legacy(uuid);
+    if old == xid {
+        return;
+    }
+    // players/<id>.dat
+    let (from, to) = (shared.players_dir.join(format!("{old}.dat")), shared.players_dir.join(format!("{xid}.dat")));
+    if from.exists() && !to.exists() {
+        match std::fs::rename(&from, &to) {
+            Ok(()) => eprintln!("java: {display} の保存を {old} から {xid} へ移した"),
+            Err(e) => eprintln!("java: {display} の保存を {old} から {xid} へ移せない: {e}"),
+        }
+    }
+    // スクリプトの記録（xuid → player.id の対応）
+    if crate::script::rename_player_key(&old, xid) {
+        eprintln!("java: {display} のスクリプトの記録（player.id）を {old} から {xid} へ移した");
+    }
+    // 権限
+    let cfg = &shared.config;
+    let p = cfg.permission_of(&old);
+    if p != cfg.permission_of("") && cfg.permission_of(xid) == cfg.permission_of("") {
+        if cfg.set_permission(xid, p).is_ok() {
+            let _ = cfg.set_permission(&old, cfg.permission_of(""));
+            eprintln!("java: {display} の権限を {old} から {xid} へ移した");
+        }
+    }
+}
+
 /// 入れる（Session を作り、Java の login と最初の状態を送る）
 pub(crate) fn join(js: &mut JavaServer, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, j: Box<Joined>, rid: u64) {
     let data = js.data;
@@ -414,7 +479,9 @@ pub(crate) fn join(js: &mut JavaServer, sessions: &mut HashMap<ConnId, Session>,
     if !j.props.is_empty() {
         profile_props().lock().unwrap().insert(j.uuid, j.props.clone());
     }
-    let xid = super::java_id(&j.uuid);
+    let xid = xuid_for(shared, &j);
+    migrate_legacy(shared, &j.uuid, &xid, &display);
+    super::proxy::set_xuid(j.id, &xid);
     let reject = |why: &str| {
         let mut w = pk!(data, "CLIENTBOUND_DISCONNECT");
         w.text(why);
@@ -459,6 +526,7 @@ pub(crate) fn join(js: &mut JavaServer, sessions: &mut HashMap<ConnId, Session>,
     eprintln!("java: 入った {display} id={xid} {} conn={conn} from={} 位置 {:?}", if j.online { "オンライン" } else { "オフライン" }, j.addr, s.position);
     let mut jp = JP {
         tx: j.tx.clone(),
+        forwarded: j.forwarded,
         conn,
         name: j.name.clone(),
         uuid: j.uuid,
@@ -474,6 +542,7 @@ pub(crate) fn join(js: &mut JavaServer, sessions: &mut HashMap<ConnId, Session>,
         want: VecDeque::new(),
         reload: HashSet::new(),
         known_pos: s.position,
+        tp_again: false,
         tp_wait: None,
         next_tp: 1,
         ents: Default::default(),
@@ -701,6 +770,7 @@ fn teleport(jp: &mut JP, data: &JavaData, s: &Session) {
     let id = jp.next_tp;
     jp.next_tp += 1;
     jp.tp_wait = Some(id);
+    jp.tp_again = false;
     jp.known_pos = s.position;
     let p = s.position;
     let mut w = pk!(data, "CLIENTBOUND_PLAYER_POSITION");
@@ -747,7 +817,7 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
         }
         // サーバーが動かした（/tp など）のをまだ送っていない間に来た動きは古い位置なので受け取らない
         // （受け取るとテレポートが消え、高い所から落ちたことになる）。sync がテレポートを送り、ACCEPT のあとから受け取る
-        if s.body.riding.is_none() && (0..3).any(|i| (s.position[i] - jp.known_pos[i]).abs() > 0.01) {
+        if s.body.riding.is_none() && (jp.tp_again || (0..3).any(|i| (s.position[i] - jp.known_pos[i]).abs() > 0.01)) {
             return Ok(());
         }
         let before = s.position;
@@ -765,7 +835,12 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
                     crate::game::anticheat::movement::loading_grace(s);
                 }
                 // チート対策: 統合版と同じ動きの検査（anticheat::movement。戻したらサーバーの位置 → sync がテレポートで送る）
+                let asked = crate::game::anticheat::movement::asked_at(s);
                 let acc = crate::game::anticheat::movement::on_input(s, shared, eye, s.input_flags, s.tick);
+                // 断って戻した先が、いまのサーバーの位置と同じこともある（まっすぐ壁へ歩いた）。sync は位置の差で送るので、
+                // 差が無いと戻したことが伝わらず、本人の画面だけ壁の先へ進んでいた（12/25）
+                let now = crate::game::anticheat::movement::asked_at(s);
+                jp.tp_again |= acc != eye && now.is_some() && now != asked;
                 moved |= acc != s.position;
                 s.position = acc;
                 s.client_pos = eye;
@@ -903,9 +978,13 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
         let slot = r.i16()?;
         if (0..9).contains(&slot) {
             jp.held_sent = slot as u8;
+            // 使いながら持ち替えた: 本物の Java のサーバーと同じく、そこで使うのをやめる（弓は撃たない）
+            if slot as u8 != s.inv.held_slot {
+                crate::game::survival::stop_using(s, shared);
+            }
             // 統合版の MobEquipment と同じ（スクリプトの playerHotbarSelectedSlotChange も）
             s.select_hand(slot as u8, shared);
-            super::input::release(&mut jp.inp, s, shared);
+            super::input::switched(&mut jp.inp, s, shared);
         }
     } else if is!("SERVERBOUND_PLAYER_ACTION") {
         let a = r.varint()?;
@@ -931,7 +1010,9 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
         // 統合版の UseItem（ブロックをクリック）と同じ道: 不正の検査（届く距離・空気・裏の面・壁越し）・白紙の地図・花火
         let held = s.inv.held().map(|h| crate::proto::packets::HeldItem { network_id: h.id, meta: h.meta, block_rid: h.block_rid }).unwrap_or(crate::proto::packets::HeldItem { network_id: 0, meta: 0, block_rid: 0 });
         let u = crate::proto::packets::UseItem { action: 0, pos, face, hotbar: s.inv.held_slot as i32, held, block_rid: 0, player_pos: s.position, click, trigger: 1, predicted: true };
-        s.use_item(u, shared);
+        s.use_item(u, crate::game::session::UseVia::Packet, shared);
+        // ブラシ: このあと放すまで何も来ないので、サーバーがくり返す（input.rs）
+        super::input::brush_start(&mut jp.inp, s, shared);
     } else if is!("SERVERBOUND_USE_ITEM") {
         let hand = r.varint()?;
         let seq = r.varint()?;
@@ -942,33 +1023,48 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
         if !s.dead && hand == 0 && super::fluid_use::use_on_fluid(s, shared) {
             return Ok(());
         }
-        if !s.dead && !super::input::use_item(&mut jp.inp, s, shared, hand) && hand == 0 {
-            // 統合版と同じ道（スクリプトの itemUse の before/after を通す。ガチャチケットなど。盾・着る物は input.rs）
+        if s.dead {
+            return Ok(());
+        }
+        // 防具・エリトラ: 本物のクライアントは返事を待たずに着せ替えて見せる。アドオンや呪いで着られなかったときに戻るよう、
+        // 着る枠と手の枠を必ず送り直す（着られたときは、同じ物がもう 1 回届くだけ）
+        let from = if hand == 0 { s.inv.held() } else { s.inv.get(Inv::Offhand, 0) };
+        let wear = from.and_then(|h| crate::game::survival::armour_slot(shared, h.id));
+        let at = if hand == 0 { 36 + s.inv.held_slot as usize } else { 45 };
+        super::input::use_item(&mut jp.inp, s, shared, hand);
+        if hand == 0 {
+            // 統合版と同じ道（スクリプトの itemUse の before/after を通す。ガチャチケット・防具・盾など）
+            let b = super::input::before_use(s, shared);
             s.click_air_or_defer(shared);
+            super::input::after_use(s, shared, b);
+        }
+        if let Some(w) = wear {
+            for j in [5 + w, at] {
+                jp.inv_raw[j] = u64::MAX;
+                jp.inv_sent[j] = Some((-1, 0, 0));
+            }
         }
     } else if is!("SERVERBOUND_ATTACK") {
-        let target = super::dragon_parts::owner(&jp.ents, data, r.varint()? as u32 as u64);
+        let eid = r.varint()?;
+        super::input::mark(&mut jp.inp, s, "Attack");
         // 額縁（frames.rs）でなければ
-        if !super::frames::attack(&jp.frames, s, target as i32) && !s.dead {
+        if !super::frames::attack(&jp.frames, s, eid) && !s.dead {
+            let target = super::dragon_parts::owner(&jp.ents, data, super::ents::rid_of(&jp.ents, eid));
             s.note_smash(shared);
             s.events.push(Event::Attack(target, None));
         }
     } else if is!("SERVERBOUND_INTERACT") {
-        let target = super::dragon_parts::owner(&jp.ents, data, r.varint()? as u32 as u64);
+        let eid = r.varint()?;
         let hand = r.varint()?;
-        if !super::frames::interact(&jp.frames, s, target as i32, hand) && hand == 0 && !s.dead {
-            s.events.push(Event::Interact(target, None));
+        if !super::frames::interact(&jp.frames, s, eid, hand) && hand == 0 && !s.dead {
+            let target = super::dragon_parts::owner(&jp.ents, data, super::ents::rid_of(&jp.ents, eid));
+            // 触った所（相手の足もとから）。防具立てから取る物を、狙った高さで決める（前は読まずに、いつも上から順に取れていた）
+            let at = r.lp_vec3()?;
+            s.events.push(Event::Interact(target, Some(at)));
         }
     } else if is!("SERVERBOUND_PUNCH") {
-        // 腕を振る（統合版の人に見せる）・チート対策（キルオーラ）・スクリプトの playerSwingStart（統合版の Animate と同じ）
-        s.events.push(Event::Broadcast(crate::proto::packets::animate(1, s.runtime_id, 0.0)));
-        crate::game::anticheat::combat::note_swing(s);
-        // karo.afterEvents.playerInput: 腕を振った（統合版の MissedSwing に当てる。Java は当たったときも振る）
-        super::input::pulse(s, crate::proto::packets::input::MISSED_SWING);
-        if crate::script::events::wants(crate::script::events::k::SWING) {
-            let src = if s.body.breaking.is_some() { "Mine" } else { "None" };
-            crate::script::events::swing(s, shared, src);
-        }
+        // 左クリックで腕を振った（殴る・掘る・空振り。input.rs）
+        super::input::punch(&mut jp.inp, s, shared);
     } else if is!("SERVERBOUND_CLIENT_COMMAND") {
         if r.varint()? == 0 && s.dead {
             respawn(s, shared);
@@ -1056,7 +1152,7 @@ pub(crate) fn handle(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaD
         }
     } else if is!("SERVERBOUND_PICK_ITEM_FROM_BLOCK") || is!("SERVERBOUND_PICK_ITEM_FROM_ENTITY") {
         // 選ぶ（真ん中クリック。pick.rs）
-        super::pick::handle(&jp.frames, s, is!("SERVERBOUND_PICK_ITEM_FROM_ENTITY"), &mut r)?;
+        super::pick::handle(&jp.frames, &jp.ents, s, is!("SERVERBOUND_PICK_ITEM_FROM_ENTITY"), &mut r)?;
     } else if is!("SERVERBOUND_PLAYER_LOADED") {
         jp.loaded_sent = true;
     } else if is!("SERVERBOUND_BUNDLE_ITEM_SELECTED") {
@@ -1132,6 +1228,12 @@ fn player_action(jp: &mut JP, s: &mut Session, shared: &Shared, a: i32, pos: [i3
         3 => crate::script::kevents::dig(s, shared, pos, face as i32, 2),
         _ => {}
     }
+    // このあと来る PUNCH（腕を振った）の理由
+    match a {
+        0 | 3 => super::input::mark(&mut jp.inp, s, "Mine"),
+        4 | 5 => super::input::mark(&mut jp.inp, s, "DropItem"),
+        _ => {}
+    }
     // jar の ServerboundPlayerActionPacket$Action の順: 0 壊し始め・1 向きを変えた・2 やめた・3 壊し終えた・4 全部捨てる・5 1 つ捨てる・6 使うのをやめた・7 持ち替え・8 突く
     match a {
         // 壊す: 統合版と同じくサーバーが時間を数えて壊す（input.rs）。断ったらそのチャンクを送り直す
@@ -1157,6 +1259,9 @@ fn player_action(jp: &mut JP, s: &mut Session, shared: &Shared, a: i32, pos: [i3
         }
         4 | 5 => {
             let slot = s.inv.held_slot as usize;
+            if s.inv.held().is_some_and(|h| a == 4 || h.count == 1) {
+                crate::game::survival::stop_using(s, shared);
+            }
             if let Some(mut h) = s.inv.held().cloned() {
                 let n = if a == 4 { h.count } else { 1 };
                 let mut d = h.clone();
@@ -1180,6 +1285,7 @@ fn player_action(jp: &mut JP, s: &mut Session, shared: &Shared, a: i32, pos: [i3
             jp.inv_sent.fill(Some((-1, 0, 0)));
         }
         7 => {
+            crate::game::survival::stop_using(s, shared);
             let slot = s.inv.held_slot as usize;
             let h = s.inv.get(Inv::Main, slot).cloned();
             let o = s.inv.get(Inv::Offhand, 0).cloned();
@@ -1187,14 +1293,18 @@ fn player_action(jp: &mut JP, s: &mut Session, shared: &Shared, a: i32, pos: [i3
             s.inv.set(Inv::Offhand, 0, h);
             s.events.push(Event::Equipment);
         }
+        8 => super::input::stab(s, shared),
         _ => {}
     }
 }
 
 /// 毎 tick（mod.rs）: 壊す時間・inputpermission・エリトラの花火（input.rs）
 pub(crate) fn input_tick(jp: &mut JP, s: &mut Session, shared: &Shared, me: crate::nethernet::server::ConnId, mobs: &crate::game::mobs::Mobs, data: &JavaData) {
-    if let Some(p) = super::input::tick(s, shared) {
+    if let Some(p) = super::input::tick(&mut jp.inp, s, shared) {
         jp.reload.insert((p[0] >> 4, p[2] >> 4));
+    }
+    if let Some((p, face)) = super::input::brush_tick(&mut jp.inp, s, shared) {
+        jp.own.place(p, face);
     }
     if let Some(w) = super::input::locks(&mut jp.inp, s, data) {
         jp.send(w);
@@ -1444,7 +1554,16 @@ fn click(jp: &mut JP, s: &mut Session, shared: &Shared, data: &JavaData, win: i3
                         (Some(w), Inv::Main) if w.kind == CRAFT && at.1 < 9 => (9..36).map(|i| (Inv::Main, i)).collect(),
                         (Some(w), Inv::Main) if w.kind == CRAFT => (0..9).map(|i| (Inv::Main, i)).collect(),
                         (Some(w), Inv::Opened) => (9..36).rev().map(|i| (Inv::Main, i)).chain((0..9).rev().map(|i| (Inv::Main, i))).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().into_iter().filter(|_| w.size > 0).collect(),
-                        (Some(w), _) if super::station::spec(w.kind).is_some() => super::station::spec(w.kind).map(|sp| sp.inputs.iter().map(|&u| (Inv::Ui, u)).collect()).unwrap_or_default(),
+                        (Some(w), _) if super::station::spec(w.kind).is_some() => {
+                            // その物を置ける場所へ。どこにも置けない物は、持ち物の中で動かす（各 Menu の quickMoveStack）
+                            let ins = super::station::spec(w.kind).map(|sp| sp.inputs).unwrap_or(&[]);
+                            let v: Vec<(Inv, usize)> = ins.iter().map(|&u| (Inv::Ui, u)).filter(|&a| accepts(w.kind, a, &h, shared)).collect();
+                            match v.is_empty() {
+                                false => v,
+                                true if at.1 < 9 => (9..36).map(|i| (Inv::Main, i)).collect(),
+                                true => (0..9).map(|i| (Inv::Main, i)).collect(),
+                            }
+                        }
                         (Some(w), _) => (0..w.size).map(|i| (Inv::Opened, w.map(i))).filter(|&a| accepts(w.kind, a, &h, shared)).collect(),
                         (None, Inv::Main) if at.1 < 9 => (9..36).map(|i| (Inv::Main, i)).collect(),
                         (None, Inv::Main) => (0..9).map(|i| (Inv::Main, i)).collect(),
@@ -1594,6 +1713,10 @@ fn accepts(kind: u8, at: (Inv, usize), st: &Stack, shared: &Shared) -> bool {
             _ => true,
         };
     }
+    // 作業ブロックの入れる場所（機織り機の旗・染料・模様など）
+    if at.0 == Inv::Ui && super::station::spec(kind).is_some() {
+        return super::station::fits(at.1, shared.tables.name(st.id));
+    }
     if at.0 != Inv::Armor {
         return true;
     }
@@ -1734,7 +1857,7 @@ fn read_slot(r: &mut R, data: &JavaData, shared: &Shared) -> Option<Stack> {
 /// 統合版のメッセージのパケット（Text 9・CommandOutput 79・SetTitle 88）から文を取り出して、Java の system_chat で出す。
 /// ほかの統合版のパケットは捨てる。
 /// 看板が変わったら、その位置を返す（チャンクの使い回しを捨てるため）
-pub(crate) fn bedrock_message(jp: &mut JP, data: &JavaData, p: &[u8], name_of: &dyn Fn(i64) -> Option<String>) -> Option<[i32; 3]> {
+pub(crate) fn bedrock_message(jp: &mut JP, data: &JavaData, p: &[u8], name_of: &dyn Fn(i64) -> Option<String>) -> Option<([i32; 3], Option<W>)> {
     let mut r = crate::proto::io::Reader::new(p);
     let Ok(id) = crate::proto::batch::read_header(&mut r) else { return None };
     static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1764,7 +1887,7 @@ pub(crate) fn bedrock_message(jp: &mut JP, data: &JavaData, p: &[u8], name_of: &
     }
     if id == 56 || id == 303 {
         // BlockActorData（看板の文字が変わった）・OpenSign（置いた看板の文字を書く）
-        let v = (|| -> crate::proto::io::Result<Option<[i32; 3]>> {
+        let v = (|| -> crate::proto::io::Result<Option<([i32; 3], Option<W>)>> {
             let [x, y, z] = r.block_pos()?;
             if id == 303 {
                 let front = r.bool()?;
@@ -1776,16 +1899,17 @@ pub(crate) fn bedrock_message(jp: &mut JP, data: &JavaData, p: &[u8], name_of: &
                 let be = crate::proto::nbt::read_compound(&mut r, crate::proto::nbt::Enc::Network)?;
                 super::frames::on_block_actor(&mut jp.frames, [x, y, z], &be);
                 super::fx::bell(jp, data, [x, y, z], &be);
-                if let Some((ty, n)) = super::blockent::java(&be).or_else(|| super::be_look::from_update(&be)) {
+                if let Some((ty, n)) = super::blockent::java(&be).or_else(|| super::be_look::from_update(data, &be)) {
+                    // 送るのは呼び手（ブロックの変化のあと）。先に送ると、いま置いた物はまだブロックが無くて捨てられる
+                    // （12/25 まで、模様つきの旗・絵のある飾り壺を置くと、ほかの Java の人には無地に見えた）
                     let mut w = pk!(data, "CLIENTBOUND_BLOCK_ENTITY_DATA");
                     w.position([x, y, z]).varint(ty);
                     n.write(&mut w.0);
-                    jp.send(w);
-                    return Ok(Some([x, y, z]));
+                    return Ok(Some(([x, y, z], Some(w))));
                 }
-                // ベッドの色・植木鉢の中身は状態で見せる（be_look.rs: 呼び手が送り直す）
-                if matches!(be.str("id"), Some("Bed" | "FlowerPot" | "Chest" | "Skull")) {
-                    return Ok(Some([x, y, z]));
+                // ベッドの色・植木鉢の中身・書見台の本・像の姿は状態で見せる（be_look.rs: 呼び手が送り直す）
+                if matches!(be.str("id"), Some("Bed" | "FlowerPot" | "Chest" | "Skull" | "Lectern" | "CopperGolemStatue")) {
+                    return Ok(Some(([x, y, z], None)));
                 }
             }
             Ok(None)
@@ -1994,7 +2118,8 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
         // PLAYER_POSITION を送らない）。ここの位置は統合版の席（目の高さ）なので、送ると Java の席とずれ、向きも s.yaw へ戻されていた。
         // 降りたら、降りた位置との差でここが送る
         jp.known_pos = s.position;
-    } else if dp > 0.01 {
+        jp.tp_again = false;
+    } else if dp > 0.01 || jp.tp_again {
         teleport(jp, data, s);
     }
     // ゲームモード・権限

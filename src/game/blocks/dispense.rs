@@ -1,7 +1,8 @@
 //! ディスペンサー・ドロッパー（信号が入って triggered_bit が立った 4 tick 後に 1 回。redstone の Fx::Dispense から）。
 //!
 //! 中身の空でない場所をランダムに 1 つ選ぶ（バニラ）。
-//! - ドロッパー: 前に入れ物があれば 1 個入れる（いっぱいなら何もしない）、無ければ前へ落とす。
+//! - ドロッパー: 前に入れ物（ブロック。無ければチェスト付き・ホッパー付きのトロッコかチェスト付きボート）があれば 1 個入れる
+//!   （いっぱいなら何もしない）、無ければ前へ落とす。
 //! - ディスペンサー: 物ごとのふるまい（Java/統合版の DispenseItemBehavior）。
 //!   矢・効能付きの矢 → 撃つ（拾える）／雪玉・卵・スプラッシュ/残留ポーション・経験値の瓶 → 投げる／ファイヤーチャージ → 小さい火の玉／
 //!   花火 → 前へ飛ばす／水・溶岩バケツ → 前に置いてバケツに／空のバケツ → 前の水源・溶岩源を汲む／TNT → 火のついた TNT／
@@ -12,7 +13,7 @@
 //! - 音と粒（BDS 1.26.66 で撮った。12/8）: 前へ出した・使った → 煙 2000 と出す所の音 block.click（ドロッパーが落としたときは角にも block.click）、
 //!   撃った → 1002 も、前の入れ物へ入れた → 何も無し、空・何もできない → 角に block.click.fail。バケツの音は出さない。
 
-use super::hopper::{insert_one, put_into, take_one, Acc};
+use super::hopper::{holder_at, holder_inv, insert_one, put_into, take_one, Acc};
 use super::state::{self, V};
 use super::Ctx;
 use crate::game::entities::Entities;
@@ -154,7 +155,14 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
                     Done::Fail
                 }
             }
-            None => Done::Drop,
+            // 前のマスに掛かっている乗り物へ（満杯なら、入れ物と同じく落とさずに持ったまま）
+            None => match holder_at(ents, front, rng) {
+                Some(v) => {
+                    into = into_holder(sessions, shared, out, ents, v, &st, i, kh.as_ref());
+                    if into { Done::Used } else { Done::Fail }
+                }
+                None => Done::Drop,
+            },
         }
     } else {
         behaviour(&c, sessions, shared, out, ents, rng, p, face, front, &st)
@@ -255,6 +263,34 @@ pub fn run(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut O
     acc.finish();
 }
 
+/// ドロッパーの前の乗り物（チェスト付き・ホッパー付きのトロッコ、チェスト付きボート）へ、i 番の物を 1 個入れる。入れたら true。
+/// BDS 1.26.70.3 12/24（bp/KaroHopS）: 上・下・横のどの向きでも入る。前は前へ落としていた
+#[allow(clippy::too_many_arguments)]
+fn into_holder(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, v: u64, st: &Stack, i: usize, kh: Option<&crate::script::kevents_cont::Hop>) -> bool {
+    use crate::script::kevents_cont as kc;
+    let Some(inv) = holder_inv(ents, v) else { return false };
+    let mut now = inv.clone();
+    let all: Vec<usize> = (0..now.len()).collect();
+    if !insert_one(&mut now, &all, st, &shared.tables) {
+        return false;
+    }
+    if let Some(h) = kh {
+        // JS には入れる前の中身を見せる
+        let slot = kc::slot_diff(inv, &now);
+        let Some(to) = ents.mobs.list.get(&v).map(|m| kc::at_entity(m, slot)) else { return false };
+        if h.emit(shared, h.me(shared, Some(i)), to, st, 1) {
+            return false;
+        }
+    }
+    // JS が乗り物を消していたら入れない
+    let Some(inv) = holder_inv(ents, v) else { return false };
+    *inv = now;
+    if let Some(m) = ents.mobs.list.get(&v) {
+        crate::game::mobs::ride::sync_viewers(m, sessions, shared, None, out);
+    }
+    true
+}
+
 /// ディスペンサーのふるまい（ブロックエンティティのロックは持たずに呼ぶ）
 #[allow(clippy::too_many_arguments)]
 fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, ents: &mut Entities, rng: &mut Rng, p: P, face: u8, front: P, st: &Stack) -> Done {
@@ -326,9 +362,10 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
             if matches!(n, "ice_ball" | "wind_charge") { Done::Shot } else { Done::ShotQuiet }
         }
         "firework_rocket" | "fireworks" => {
-            // 出る所は前の面の外 0.125・ディスペンサーの真ん中の高さ（BDS 1.26.70.3: 1 tick 後に面から 0.187・y +0.5）
-            let p0 = [at[0] + dir[0] * 0.625, at[1] + dir[1] * 0.625, at[2] + dir[2] * 0.625];
-            crate::game::mobs::firework::launch_dispensed(ents, sessions, shared, p0, dir, st.nbt.clone(), out, rng);
+            // 出る所: 横向きは前の面の外 0.125・真ん中の高さ、上向きは上の面ちょうど、下向きは体の高さ 0.25 だけ下（BDS 1.26.70.3 12/24
+            // bp/KaroVh1・KaroTn4: 1 tick 後に y +0.551・+1.051、下向きは −0.25 のまま上へ動けない）
+            let p0 = [at[0] + dir[0] * 0.625, at[1] + dir[1] * if dir[1] < 0.0 { 0.75 } else { 0.5 }, at[2] + dir[2] * 0.625];
+            crate::game::mobs::firework::launch_dispensed(ents, sessions, shared, p0, st.nbt.clone(), out, rng);
             Done::Used
         }
         "tnt" => {
@@ -635,7 +672,7 @@ fn behaviour(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, 
                 if id == "minecraft:strider" || !crate::game::mobs::life::saddle_quiet(m) {
                     continue;
                 }
-                let snd = if id == "minecraft:pig" { sound_at("saddle", mouth) } else { crate::game::mobs::mob_sound("saddle", m.pos, &id) };
+                let snd = if id == "minecraft:pig" { sound_at("saddle", mouth) } else { crate::game::mobs::said(m, "saddle", m.pos) };
                 out.broadcast(sessions, &snd, None);
                 return Done::Used;
             }

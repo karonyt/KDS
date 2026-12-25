@@ -425,6 +425,7 @@ def main():
         "random.explode": "entity.generic.explode",
         "random.levelup": "entity.player.levelup",
         "random.anvil_use": "block.anvil.use",
+        "leashknot.break": "item.lead.break",
     })
     # 定義名と同じ名前の Java の音（ambient.cave など）
     for jname in js:
@@ -456,6 +457,9 @@ def main():
     for ent, dv in sorted(es["entities"].items()):
         for e, v in sorted(dv.get("events", {}).items()):
             add(["e", ent, e], v, mid(dv.get("volume")), mid(dv.get("pitch")))
+    # 統合版には音が無く、KDS が Java の人にだけ送る事象（フグがふくらむ・しぼむ・刺す: src/game/mobs/swim.rs の puff）
+    for e in ("blow_out", "blow_up", "sting"):
+        rows.append(["e", "pufferfish", e, "entity.puffer_fish." + e, "1", "1"])
     for ty, dv in sorted(snd["block_sounds"].items()):
         for e, v in sorted(dv.get("events", {}).items()):
             add(["b", ty, e], v, mid(dv.get("volume")), mid(dv.get("pitch")))

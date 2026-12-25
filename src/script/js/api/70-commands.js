@@ -9,6 +9,14 @@
     function errField(P, k, dflt) { Object.defineProperty(P, k, { get() { const f = ERR_F.get(this); return f && k in f ? f[k] : dflt; }, enumerable: true, configurable: true }); }
     // BDS のネイティブのクラスの getter は enumerable（12/8 cc-probe の Object.getOwnPropertyDescriptor）
     function enumGetters(C, names) { for (const k of names) { const d = Object.getOwnPropertyDescriptor(C.prototype, k); if (d) Object.defineProperty(C.prototype, k, { ...d, enumerable: true }); } }
+    // stack は呼んだ道だけ（BDS 1.26.70.3 12/24: 自分の欄で "    at base (main.js:38:217)\n    at next (native)\n"。見出しの行は無い）。
+    // 本体の JS（eval_script）の分は除く。前は道が無く見出しだけで、ログからどの行の失敗か分からなかった
+    function callPath(e) {
+        const q = String(e.stack ?? "").split("\n"), mine = (l) => l.includes("(eval_script");
+        let i = 0;
+        for (let k = 0; k < q.length && (mine(q[k]) || q[k].endsWith("(native)")); k++) if (mine(q[k])) i = k + 1;
+        return q.slice(i).filter((l) => !mine(l)).map((l) => l.replace(/\([^()]*\/scripts\//, "(")).join("\n");
+    }
     function karoErrClass(name) {
         return {
             [name]: class extends Error {
@@ -17,7 +25,7 @@
                     Object.defineProperty(this, "name", { value: name, enumerable: true, writable: true, configurable: true });
                     Object.defineProperty(this, "message", { value: msg ?? name, enumerable: true, writable: true, configurable: true });
                     // BDS は stack も自分の欄（見えない）
-                    if (!Object.prototype.hasOwnProperty.call(this, "stack")) Object.defineProperty(this, "stack", { value: `${name}: ${msg ?? name}\n`, writable: true, configurable: true });
+                    Object.defineProperty(this, "stack", { value: callPath(this), writable: true, configurable: true });
                     if (fields) {
                         ERR_F.set(this, fields);
                         const P = new.target.prototype;

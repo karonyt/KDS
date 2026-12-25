@@ -168,10 +168,13 @@ pub fn touching(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32
     false
 }
 
-/// これより深く沈んでいれば浮く（BDS の水路の底で、段 5（水の高さ 3/9）までは浮き、段 6（2/9）・段 7 では底を流れた）
-pub const FLOAT_DEPTH: f32 = 0.25;
-/// 浮く強さ（1 tick に足す上向きの速さ。BDS の水路で 1 tick ごとに約 0.001 ずつ上がる速さが増えた）
-pub const ITEM_BUOY: f32 = 0.001;
+/// これより深く沈んでいれば浮く（BDS の水路の底で、段 5（水の高さ 3/9）までは浮き、段 6（2/9）・段 7 では底を流れた）。
+/// 12/24 BDS（bp/KaroAs3）: 水源の水面では、体の下端がブロックの上の端より 0.375 低くなるまで（8/9 の面から 0.264）は、ふつうに落ちる。前は 0.25
+pub const FLOAT_DEPTH: f32 = 0.2639;
+/// 溶岩はこれより深ければ浮く（同じ測り: 体の下端がブロックの上の端より 0.125 低い所から＝8/9 の面から 0.014）
+pub const LAVA_FLOAT: f32 = 0.0139;
+/// 浮く強さ（1 tick に足す上向きの速さ。BDS 1.26.70.3 12/24 bp/KaroAs3: 1 tick の動き d は d' = 0.98 × 0.99 × d + 0.001095。水も溶岩も同じ）
+pub const ITEM_BUOY: f32 = 0.001095;
 /// 流れが押す強さ（1 tick に足す速さ。BDS の水路で 0.0140〜0.0142 と測れた）
 pub const ITEM_PUSH: f32 = 0.014;
 
@@ -187,6 +190,62 @@ fn lava_as_water(sh: &Shared) -> &'static std::collections::HashMap<u32, u32> {
         let water: std::collections::HashMap<i32, u32> = sh.blocks.states.iter().filter(|b| b.name == "minecraft:water").map(|b| (depth(b.network_hash), b.network_hash)).collect();
         sh.blocks.states.iter().filter(|b| matches!(b.name.as_str(), "minecraft:lava" | "minecraft:flowing_lava")).filter_map(|b| Some((b.network_hash, *water.get(&depth(b.network_hash))?))).collect()
     })
+}
+
+/// 溶岩に入っている深さ（溶岩の面 − 体の下端。入っていなければ 0）。引数は push と同じ
+pub fn lava_depth(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32; 3], half: f32, bottom: f32, h: f32) -> f32 {
+    let e = 0.001;
+    let (x0, x1) = ((center[0] - half + e).floor() as i32, (center[0] + half - e).floor() as i32);
+    let (z0, z1) = ((center[2] - half + e).floor() as i32, (center[2] + half - e).floor() as i32);
+    let (y0, y1) = ((bottom + e).floor() as i32, (bottom + h - e).floor() as i32);
+    let mut depth = 0.0f32;
+    for x in x0..=x1 {
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                if let Some(top) = lava_surface(sh, get, [x, y, z]) {
+                    depth = depth.max(y as f32 + top - bottom);
+                }
+            }
+        }
+    }
+    depth
+}
+
+/// 溶岩のマスの面の高さ（水の surface と同じ。上も溶岩なら 1）
+fn lava_surface(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, p: [i32; 3]) -> Option<f32> {
+    let r = get(p);
+    if !matches!(sh.body.kinds.get(&r), Some(Kind::Lava)) {
+        return None;
+    }
+    if matches!(sh.body.kinds.get(&get([p[0], p[1] + 1, p[2]])), Some(Kind::Lava)) {
+        return Some(1.0);
+    }
+    Some(own_height(super::blocks::state::get_i(&sh.blocks, r, "liquid_depth").unwrap_or(0).clamp(0, 15) as u8))
+}
+
+/// 落ちている物と経験値の玉を燃やすマスに、体の箱（下の端 lo・上の端 hi）が掛かっているか。戻り値は 1 tick の傷（落ちている物の体力は 5・玉はどれでも 1 tick）。
+/// BDS 1.26.70.3（12/24 bp/KaroAs2・KaroAs3）: 火は 3 tick・魂の火は 2 tick・溶岩は 3 tick で消え、火の真ん中から横へ 0.6 の物も燃える。焚き火とマグマブロックでは
+/// 燃えない。前は真ん中の列だけを見ていて、火の端の物が残り、火は 5 tick・溶岩は 1 tick だった
+pub fn burns(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, lo: [f32; 3], hi: [f32; 3]) -> f32 {
+    let e = 0.001;
+    let (a, b) = (lo.map(|v| (v + e).floor() as i32), hi.map(|v| (v - e).floor() as i32));
+    let mid = [((lo[0] + hi[0]) * 0.5).floor() as i32, ((lo[2] + hi[2]) * 0.5).floor() as i32];
+    let mut dmg = 0.0f32;
+    for x in a[0]..=b[0] {
+        for z in a[2]..=b[2] {
+            for y in a[1]..=b[1] {
+                match sh.body.kinds.get(&get([x, y, z])) {
+                    Some(Kind::Fire(k)) => dmg = dmg.max(if *k > 1.0 { 3.0 } else { 2.0 }),
+                    Some(Kind::Lava) if lava_surface(sh, get, [x, y, z]).is_some_and(|top| y as f32 + top - lo[1] > LAVA_FLOAT) => dmg = dmg.max(2.0),
+                    // 溶岩の入った大釜も溶岩と同じ（wiki Cauldron「Entities in a lava cauldron take damage as if in lava」・
+                    // Java LavaCauldronBlock.entityInside。12/20 まで見ておらず、大釜に投げ入れた物が消えなかった）
+                    Some(Kind::CauldronLava) if mid == [x, z] => dmg = dmg.max(2.0),
+                    _ => {}
+                }
+            }
+        }
+    }
+    dmg
 }
 
 /// 溶岩の流れの向き（長さ 1。溶岩に触れていない・平らなら None）。引数は push と同じ
@@ -206,8 +265,8 @@ pub fn lava_flow(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f3
 /// 底を流れる物は d' = 0.6 × 0.98 × d + 0.014（落ち着くと 0.034）
 pub fn item_in_water(vel: &mut [f32; 3], depth: f32, f: [f32; 3]) {
     if depth > FLOAT_DEPTH {
-        vel[0] *= 0.99;
-        vel[2] *= 0.99;
+        // 縦も 0.99 倍（12/24 bp/KaroAs3。前は横だけで、上がるのも沈むのも BDS より速かった）
+        *vel = vel.map(|v| v * 0.99);
         if vel[1] < 0.06 {
             vel[1] += ITEM_BUOY;
         }
@@ -215,6 +274,19 @@ pub fn item_in_water(vel: &mut [f32; 3], depth: f32, f: [f32; 3]) {
         vel[1] -= 0.04;
     }
     add_push(vel, f, ITEM_PUSH);
+}
+
+/// 落ちている物の、溶岩の中の 1 tick（item_in_water と同じ所で使う。燃えないネザライトの物は溶岩に浮く）。
+/// BDS 1.26.70.3（12/24 bp/KaroAs3）: 縦は水と同じ、横は 0.98 のほかに 0.95 倍。前は溶岩に浮かず、底まで沈んだ。流れに押されるかは測っていない
+pub fn item_in_lava(vel: &mut [f32; 3], depth: f32) {
+    if depth > LAVA_FLOAT {
+        *vel = [vel[0] * 0.95, vel[1] * 0.99, vel[2] * 0.95];
+        if vel[1] < 0.06 {
+            vel[1] += ITEM_BUOY;
+        }
+    } else {
+        vel[1] -= 0.04;
+    }
 }
 
 /// 経験値オーブの水の中（動く前。動いたあとに ×0.98 が掛かる前提）。落ちている物より速く浮く。
@@ -255,7 +327,7 @@ pub fn box_hits(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32
                 if r == sh.air {
                     continue;
                 }
-                for b in sh.tables.boxes(r, sh.air) {
+                for b in super::mobs::physics::shape_with(sh, get, [x, y, z], r) {
                     let (bl, bh) = ([x as f32 + b[0], y as f32 + b[1], z as f32 + b[2]], [x as f32 + b[3], y as f32 + b[4], z as f32 + b[5]]);
                     if (0..3).all(|i| lo[i] < bh[i] && hi[i] > bl[i]) {
                         return true;
@@ -265,6 +337,60 @@ pub fn box_hits(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32
         }
     }
     false
+}
+
+/// 落ちている物・経験値の玉・TNT がクモの巣・粉雪に入っているときの、動く量の倍（横, 縦）。動いたあと速さは 0 に戻す。
+/// 触れているかは動く前の体の箱（lo〜hi）で見る。ベリーの茂みでは遅くならない（BDS 1.26.70.3 12/24 bp/KaroSt1 で毎 tick の位置を測った:
+/// 石・玉・TNT とも、巣の中は 1 tick に 0.002、粉雪の中は 0.06 で沈む。前はどちらも素通りだった）
+pub fn slowed(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, lo: [f32; 3], hi: [f32; 3]) -> Option<[f32; 2]> {
+    let e = 0.001;
+    let mut k = None;
+    for x in (lo[0] + e).floor() as i32..=(hi[0] - e).floor() as i32 {
+        for y in (lo[1] + e).floor() as i32..=(hi[1] - e).floor() as i32 {
+            for z in (lo[2] + e).floor() as i32..=(hi[2] - e).floor() as i32 {
+                let r = get([x, y, z]);
+                if r == sh.air {
+                    continue;
+                }
+                match super::blocks::state::short(&sh.blocks, r) {
+                    "web" => return Some([0.25, 0.05]),
+                    "powder_snow" => k = Some([0.9, 1.5]),
+                    _ => {}
+                }
+            }
+        }
+    }
+    k
+}
+
+/// 落ちて着く床の高さ: 体の四角（at ± half）に掛かる箱のうち、前の底 `old` と今の底 `bot` の間にある、いちばん高い上面。
+/// 体の真ん中が乗っている箱は、0.6 までめり込んでいても上に出す（埋まった物）。端だけが掛かる箱は、前の底が上面より上にあったときだけ
+/// （壁の角に掛かった物を、壁の上へ持ち上げない）
+pub fn floor_top(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, at: [f32; 2], half: f32, old: f32, bot: f32) -> Option<f32> {
+    let e = 0.001;
+    let (lo, hi) = ([at[0] - half + e, at[1] - half + e], [at[0] + half - e, at[1] + half - e]);
+    let mut land: Option<f32> = None;
+    for y in (bot.floor() as i32 - 1)..=(old.floor() as i32).max(bot.floor() as i32) {
+        for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
+            for z in lo[1].floor() as i32..=hi[1].floor() as i32 {
+                let r = get([x, y, z]);
+                if r == sh.air {
+                    continue;
+                }
+                for b in super::mobs::physics::shape_with(sh, get, [x, y, z], r) {
+                    let (x0, x1, z0, z1, top) = (x as f32 + b[0], x as f32 + b[3], z as f32 + b[2], z as f32 + b[5], y as f32 + b[4]);
+                    if lo[0] >= x1 || hi[0] <= x0 || lo[1] >= z1 || hi[1] <= z0 {
+                        continue;
+                    }
+                    let mid = (x0..x1).contains(&at[0]) && (z0..z1).contains(&at[1]) && y <= bot.floor() as i32;
+                    if bot < top && old >= top - if mid { 0.6 } else { e } && land.is_none_or(|l| top > l) {
+                        land = Some(top);
+                    }
+                }
+            }
+        }
+    }
+    land
 }
 
 #[cfg(test)]
@@ -292,6 +418,27 @@ mod tests {
         for (g, b) in got.iter().zip([0.0755f32, 0.0869, 0.0984, 0.1091]) {
             assert!((g - b).abs() < 0.0015, "{got:?}");
         }
+    }
+
+    #[test]
+    fn what_burns_an_orb() {
+        // BDS 1.26.70.3（12/24 bp/KaroAs2）
+        let _ = crate::data::vanilla();
+        let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        // マス (0, 0, 0) だけがそのブロックの所に、足もと y の玉を置く
+        let burnt = |name: &str, y: f32| {
+            let r = sh.blocks.default_of(name).unwrap().network_hash;
+            let mut get = |p: [i32; 3]| if p == [0, 0, 0] { r } else { sh.air };
+            burns(&sh, &mut get, [0.4, y, 0.4], [0.65, y + 0.25, 0.65]) > 0.0
+        };
+        for name in ["minecraft:fire", "minecraft:soul_fire", "minecraft:lava", "minecraft:flowing_lava"] {
+            assert!(burnt(name, 0.3), "{name}");
+        }
+        for name in ["minecraft:cactus", "minecraft:campfire", "minecraft:magma", "minecraft:water", "minecraft:air"] {
+            assert!(!burnt(name, 0.3), "{name}");
+        }
+        // 溶岩の面（8/9）より上
+        assert!(!burnt("minecraft:lava", 0.95));
     }
 
     #[test]

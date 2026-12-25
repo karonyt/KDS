@@ -401,7 +401,7 @@ fn broke(m: &mut Mob, shared: &Shared, out: &mut Outbox, drop_item: bool) -> Opt
             let wool = shared.blocks.default_of(&format!("minecraft:{color}_wool")).map(|b| b.network_hash).unwrap_or(0);
             let mid = [m.pos[0], m.pos[1] + 0.1245, m.pos[2]];
             send_to(out, &m.viewers, &pk::level_event(2021, mid, wool as i32));
-            send_to(out, &m.viewers, &mob_sound("death", mid, CUSHION));
+            send_to(out, &m.viewers, &said(m, "death", mid));
             if drop_item && shared.body.gamerules.bool("doentitydrops") {
                 if let Some(info) = shared.tables.by_name(&format!("minecraft:{color}_cushion")) {
                     return Some((Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 }, [m.pos[0], m.pos[1] + 0.125, m.pos[2]]));

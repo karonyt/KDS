@@ -247,7 +247,7 @@ fn send_event(m: &mut Mob, c: &mut Ctx, choices: &[EventChoice], i: usize, runni
     let to = st.send_to;
     if let Some(r) = to {
         if let Some(o) = SNAPS.with(|s| s.borrow().iter().find(|x| x.id == Id::M(r)).cloned()) {
-            m.ai.look_at = Some([o.pos[0], o.pos[1] + o.height * 0.85, o.pos[2]]);
+            m.ai.look_at = Some(o.eye());
         }
     }
     stop(m);

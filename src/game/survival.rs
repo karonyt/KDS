@@ -410,6 +410,8 @@ pub struct Body {
     breathing: bool,
     /// 食べている（始めた tick, アイテム番号）
     pub using: Option<(u64, i16)>,
+    /// 使い始めた時に手にあった物（始めた tick, 物）。持ち替えたあとの itemStopUse に渡す
+    using_item: Option<(u64, super::items::Stack)>,
     /// 最後に食べ終わった（tick, アイテム番号）。押し続けて続けて食べるとき用
     last_consume: Option<(u64, i16)>,
     /// 最後に殴った人（死因の「〜から逃げようとして」に使う）
@@ -509,6 +511,7 @@ impl Default for Body {
             infest: 0,
             breathing: true,
             using: None,
+            using_item: None,
             last_consume: None,
             last_attacker: None,
             last_xp_pick: 0,
@@ -1427,7 +1430,7 @@ fn glide_should_end(s: &Session, shared: &Shared) -> bool {
     for bx in [(s.position[0] - 0.3).floor() as i32, (s.position[0] + 0.3).floor() as i32] {
         for bz in [(s.position[2] - 0.3).floor() as i32, (s.position[2] + 0.3).floor() as i32] {
             for by in [(feet - 0.05).floor() as i32, feet.floor() as i32] {
-                for b in shared.tables.boxes(get([bx, by, bz]), shared.air) {
+                for b in crate::game::mobs::physics::shape_with(shared, &mut |q| get(q), [bx, by, bz], get([bx, by, bz])) {
                     let top = by as f32 + b[4];
                     let overlap = s.position[0] + 0.3 > bx as f32 + b[0] && s.position[0] - 0.3 < bx as f32 + b[3] && s.position[2] + 0.3 > bz as f32 + b[2] && s.position[2] - 0.3 < bz as f32 + b[5];
                     if overlap && (feet - top).abs() < 0.06 {
@@ -1478,22 +1481,33 @@ fn tick_glide(s: &mut Session, shared: &Shared) {
     }
 }
 
-/// 濡れている（足か目が水の中・雨が空から当たっている）。激流を使えるか。
-fn wet(s: &Session, shared: &Shared) -> bool {
+/// そのマスに水があるか（1 層目の水・気泡・昆布・海草か、水の入ったブロックの 2 層目）
+pub(crate) fn watery(shared: &Shared, (l0, l1): (u32, u32)) -> bool {
+    let water = |h: u32| matches!(shared.body.kinds.get(&h), Some(Kind::Water(_)));
+    water(l0) || water(l1) || matches!(super::blocks::state::short(&shared.blocks, l0), "kelp" | "seagrass")
+}
+
+/// 濡れている（体が水の中・雨が空から当たっている）。激流・コンジットパワーを使えるか。
+/// 12/25 までは 1 層目の水だけを見ていて、昆布や海草の中・水の入ったブロックの中では激流が使えなかった
+pub(crate) fn wet(s: &Session, shared: &Shared) -> bool {
+    wet_at(shared, s.dim, [s.position[0], s.position[1] - 1.62, s.position[2]], 1.62)
+}
+
+/// 足元 p・高さ tall の体が濡れているか。今の次元（dim::enter）は dim に合わせておく
+pub(crate) fn wet_at(shared: &Shared, dim: i32, p: [f32; 3], tall: f32) -> bool {
     let Some(w) = shared.world() else { return false };
-    let get = |p: [i32; 3]| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-    let (x, z) = (s.position[0].floor() as i32, s.position[2].floor() as i32);
-    let (feet, eye) = ((s.position[1] - 1.62).floor() as i32, s.position[1].floor() as i32);
-    let kinds = &shared.body.kinds;
-    if [feet, feet + 1, eye].iter().any(|&y| matches!(kinds.get(&get([x, y, z])), Some(Kind::Water(_)))) {
+    let (x, z) = (p[0].floor() as i32, p[2].floor() as i32);
+    let (feet, head) = (p[1].floor() as i32, (p[1] + tall).floor() as i32);
+    let get = |y: i32| w.layers_at([x, y, z], &shared.blocks, shared.air, shared.fallback_block).unwrap_or((shared.air, shared.air));
+    if (feet..=head).any(|y| watery(shared, get(y))) {
         return true;
     }
     // 雨: 地上で、頭の上に当たり判定のあるブロックが無い（ネザー・エンドは降らない）
-    if s.dim != 0 || !shared.ws.weather.lock().map(|w| w.rain).unwrap_or(false) {
+    if dim != 0 || !shared.ws.weather.lock().map(|w| w.rain).unwrap_or(false) {
         return false;
     }
-    ((eye + 1)..crate::world::terrain_gen::y_cur().1).all(|y| {
-        let h = get([x, y, z]);
+    ((head + 1)..crate::world::terrain_gen::y_cur().1).all(|y| {
+        let h = get(y).0;
         h == shared.air || shared.tables.blocks.get(&h).is_none_or(|p| p.boxes.is_empty())
     })
 }
@@ -1556,6 +1570,21 @@ pub fn riptide(s: &mut Session, shared: &Shared, send_motion: bool) -> bool {
 
 // ---- 食べる ----
 
+/// 手で使うと着る物（防具・カメの甲羅・エリトラ）の、着る枠（0 頭・1 胴・2 脚・3 足）
+pub fn armour_slot(shared: &Shared, id: i16) -> Option<usize> {
+    match shared.tables.info(id).and_then(|i| i.armour.as_deref()) {
+        Some("head") => Some(0),
+        Some("chest") => Some(1),
+        Some("legs") => Some(2),
+        Some("feet") => Some(3),
+        _ => match shared.tables.name(id) {
+            "minecraft:turtle_helmet" => Some(0),
+            "minecraft:elytra" => Some(1),
+            _ => None,
+        },
+    }
+}
+
 /// 何もない所へ使った（UseItem の ClickAir）。食べ物なら食べ始める。食べている途中にもう一度来たら、食べ終わり。
 pub fn click_air(s: &mut Session, shared: &Shared) {
     if s.dead || s.game_mode == 6 {
@@ -1565,18 +1594,7 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
     // 本と羽ペンを開いた（books.rs: ページの無い本に pages = [] を付けて送り直す）
     super::books::open(s, shared);
     // 防具を手で使うと着る（着ていた物と入れ替える）。BDS 1.26.66 は ClickAir で防具の欄へ移す（12/8 gt-join cmb で確かめた）
-    let armour_slot = match shared.tables.info(held.id).and_then(|i| i.armour.as_deref()) {
-        Some("head") => Some(0),
-        Some("chest") => Some(1),
-        Some("legs") => Some(2),
-        Some("feet") => Some(3),
-        _ => match shared.tables.name(held.id) {
-            "minecraft:turtle_helmet" => Some(0),
-            "minecraft:elytra" => Some(1),
-            _ => None,
-        },
-    };
-    if let Some(slot) = armour_slot {
+    if let Some(slot) = armour_slot(shared, held.id) {
         // 束縛の呪いの物を着ているなら着替えない（クリエイティブは外せる）。その枠に固定された物（item_lock slot）も、
         // 手の物・着ている物のどちらでも動かさない（12/21 #1613: アドオンが鯖を移る前に固定した物を、使って着替えられた）
         let slot_locked = |x: Option<&super::items::Stack>| x.is_some_and(|x| super::inventory::lock_of(x) == 1);
@@ -1714,6 +1732,7 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
         if s.game_mode == 1 || has_crossbow_ammo(s, shared) {
             s.body.using = Some((s.body.age, held.id));
             s.body.xbow_ctick = s.client_tick;
+            crate::script::events::item_use(crate::script::events::k::USE_START, s, shared, Some(&held), use_len(shared, &held));
             let p = [s.position[0], s.position[1] - 1.62 + 0.9, s.position[2]];
             s.events.push(Event::Broadcast(super::mobs::mob_sound("crossbow.loading.start", p, "")));
         }
@@ -1729,7 +1748,11 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
     }
     // トライデント: 構える（放すと投げる。激流つきは投げずに、濡れていれば自分が飛ぶ）
     if hname == "minecraft:trident" {
+        let fresh = !s.body.using.is_some_and(|u| u.1 == held.id);
         s.body.using = Some((s.body.age, held.id));
+        if fresh {
+            crate::script::events::item_use(crate::script::events::k::USE_START, s, shared, Some(&held), use_len(shared, &held));
+        }
         return;
     }
     // 花火: エリトラで飛んでいるときだけ、付いて進む
@@ -1754,6 +1777,7 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
             return;
         }
         s.body.horn_ready = s.body.age + HORN_COOLDOWN as u64;
+        crate::script::events::item_use(crate::script::events::k::USE_START, s, shared, Some(&held), use_len(shared, &held));
         let i = horn_instrument(&held);
         s.queue(crate::proto::packets::packet(176, |w| {
             w.string("goat_horn").vari32(HORN_COOLDOWN);
@@ -1765,7 +1789,11 @@ pub fn click_air(s: &mut Session, shared: &Shared) {
     }
     // 望遠鏡: のぞいている間「使っている」の印が立つ（BDS 1.26.70.3。放すと解く）
     if hname == "minecraft:spyglass" {
+        let fresh = !s.body.using.is_some_and(|u| u.1 == held.id);
         s.body.using = Some((s.body.age, held.id));
+        if fresh {
+            crate::script::events::item_use(crate::script::events::k::USE_START, s, shared, Some(&held), use_len(shared, &held));
+        }
         return;
     }
     let potion = hname == "minecraft:potion" || hname == "minecraft:ominous_bottle";
@@ -1840,6 +1868,53 @@ pub fn horn_instrument(h: &super::items::Stack) -> u32 {
     h.meta.min(7)
 }
 
+/// 使い始めの長さ（itemStartUse の useDuration）。放した・やめた知らせには、ここから使った tick を引いた残りを渡す。
+/// BDS 1.26.70.3（12/25 par/bp/KaroMsA）: 弓・トライデント・望遠鏡 72000、クロスボウ 25、角笛 20、食べ物は食べる時間。9 tick で放すと 71991・16・23
+pub(crate) fn use_len(shared: &Shared, st: &super::items::Stack) -> i64 {
+    if let Some(f) = shared.body.foods.by_id.get(&st.id) {
+        return f.use_ticks as i64;
+    }
+    let name = shared.tables.name(st.id);
+    if let Some(t) = crate::game::bp::item::get(name).and_then(|x| x.use_ticks) {
+        return t as i64;
+    }
+    match name {
+        "minecraft:crossbow" => super::mobs::arrows::charge_ticks(st) as i64,
+        "minecraft:goat_horn" => 20,
+        "minecraft:potion" | "minecraft:ominous_bottle" => 32,
+        _ if shared.body.foods.milk == Some(st.id) => 32,
+        _ => 72000,
+    }
+}
+
+/// 使うのをやめた知らせ。let_go = 放した（itemReleaseUse と itemStopUse）。違えば、持ち替えた・手の物が無くなった（itemStopUse だけ）
+fn tell_stop(s: &Session, shared: &Shared, let_go: bool) {
+    use crate::script::events as ev;
+    let Some((start, id)) = s.body.using else { return };
+    if !ev::wants_any(&[ev::k::USE_REL, ev::k::USE_STOP]) {
+        return;
+    }
+    // 角笛の待ちの間に押したのは、使い始めていない（BDS も itemUse だけ）
+    if shared.tables.name(id) == "minecraft:goat_horn" && s.body.horn_ready != start + HORN_COOLDOWN as u64 {
+        return;
+    }
+    let kept = s.body.using_item.as_ref().filter(|x| x.0 == start && x.1.id == id).map(|x| &x.1);
+    let h = s.inv.held().filter(|h| h.id == id).or(kept).cloned();
+    let left = (h.as_ref().map_or(0, |h| use_len(shared, h)) - s.body.age.saturating_sub(start) as i64).max(0);
+    if let_go {
+        ev::item_use(ev::k::USE_REL, s, shared, h.as_ref(), left);
+    }
+    ev::item_stop(s, shared, h.as_ref(), left);
+}
+
+/// 使っている途中で、放さずにやめた（Java の人が使いながら持ち替えた・左手と入れ替えた・捨てた。Java のクライアントは何も知らせない）。
+/// 弓は撃たず、食べ物は減らない。スクリプトへは itemStopUse だけを出す
+pub fn stop_using(s: &mut Session, shared: &Shared) {
+    s.body.last_consume = None;
+    tell_stop(s, shared, false);
+    s.body.using = None;
+}
+
 /// 使うのをやめた（ReleaseItem）。action 1 = 食べ終わった。
 pub fn release(s: &mut Session, shared: &Shared, action: i32) {
     if std::env::var_os("KARO_DEBUG").is_some() {
@@ -1849,14 +1924,7 @@ pub fn release(s: &mut Session, shared: &Shared, action: i32) {
     if let Some((start, id)) = s.body.using {
         let held_now = s.inv.held().is_some_and(|h| h.id == id);
         // スクリプトの itemReleaseUse（放した）・itemStopUse（やめた）
-        if crate::script::events::wants_any(&[crate::script::events::k::USE_REL, crate::script::events::k::USE_STOP]) {
-            let h = s.inv.held().filter(|h| h.id == id).cloned();
-            let dur = s.body.age.saturating_sub(start) as i64;
-            if crate::script::events::wants(crate::script::events::k::USE_REL) {
-                crate::script::events::item_use(crate::script::events::k::USE_REL, s, shared, h.as_ref(), dur);
-            }
-            crate::script::events::item_stop(s, shared, h.as_ref(), dur);
-        }
+        tell_stop(s, shared, true);
         // クロスボウ: 引き終わってから放したら込める
         if shared.tables.name(id) == "minecraft:crossbow" {
             s.body.using = None;
@@ -2300,8 +2368,17 @@ fn tick_one(s: &mut Session, shared: &Shared) {
             None if name == "minecraft:goat_horn" => Some(HORN_COOLDOWN as u64),
             None => None,
         };
-        if s.inv.held().map(|h| h.id) != Some(id) || limit.is_some_and(|l| age > start + l) {
+        let kept = s.inv.held().is_some_and(|h| h.id == id);
+        if !kept {
+            // 使いながら持ち替えた・手の物が無くなった: 次の tick に、使っていた物で itemStopUse だけが 1 回出る
+            // （BDS 1.26.70.3・12/25 par/bp/KaroMsA: 弓・パン・クロスボウ・トライデント・望遠鏡・角笛・金のリンゴとも同じ）。
+            // 前は何も出さず、構えている印をこれで消すアドオンでは、持ち替えても印が残った
+            tell_stop(s, shared, false);
+        }
+        if !kept || limit.is_some_and(|l| age > start + l) {
             s.body.using = None;
+        } else if s.body.using_item.as_ref().is_none_or(|x| x.0 != start) {
+            s.body.using_item = s.inv.held().cloned().map(|h| (start, h));
         }
     }
     // 凍え（凍結の効果。1.26.70・粉雪）。粉雪は 1 つ前の tick に見た周り（look_around）で決める。

@@ -566,7 +566,7 @@ butcher・cleric・stone_mason の表は BDS では MCB という二進の形で
   100 個で AddItemActor 1,416 → 106（BDS は 288。BDS は床の外の土なども落としている）・全パケット 11,581 → 5,505。
 
 ## 次元ごとのレッドストーン・物流・ブロックの更新（12/7）
-- world/watch.rs のレッドストーン・ホッパーの見張り（変化・読んだチャンク・日照センサー）を次元ごとに分けた（コマンドブロック・ビーコンは地上だけのまま）。
+- world/watch.rs のレッドストーン・ホッパーの見張り（変化・読んだチャンク・日照センサー）を次元ごとに分けた（コマンドブロックは地上だけのまま。ビーコンは 12/25 に、どの次元でも見るようにした）。
 - redstone/mod.rs: エンジン・読んだ写し・続きの予約（redstone.txt・redstone_nether.txt・redstone_the_end.txt）を次元ごと、部品の表は共通。
   感圧板はその次元の人・モブ・物だけ、コマンドブロックへの信号は地上だけ。ネザー・エンドの日照センサーは夜中として扱う。
 - blocks/hopper.rs: ホッパーの表を次元ごと（ドロッパー・ディスペンサー・クラフターはレッドストーンから dim::enter したまま動く）。
@@ -626,6 +626,7 @@ BDS 1.26.66 を手元（/srv/bulk/work/agent-mobmove-bds・平らな世界・394
   追いかけ: 4〜10 tick（16/32 より遠いと +5/+10）ごとに道を探し直す・2 ブロック以内で同じ高さならまっすぐ。goal だけ決めるもの（繁殖・親・ゴーレム）も道を探す。
 - 向き: 体（yaw）は進む向き、頭（head_yaw）は見る所へ 1 tick 10 度（上下 40 度）・体から ±75 度まで、止まると頭が落ち着いて 10 tick 後に体がそろう（Java の LookControl/BodyRotationControl）。
   見回し: 1/50 で近く（動物 6・ほか 8）の人を 2〜4 秒、止まっている時だけ適当な向きを 1〜2 秒。
+- 水の生き物は swim.rs・飛ぶモブ（ハチ・アレイ・オウム・コウモリ・ハッピーガスト）は fly.rs・心臓から出たクリーキングは heart.rs（式と根拠は各ファイルの頭）。
 - 送り方: MoveActorDelta（111・BDS と同じ形: 変わった位置/向きだけ・地面の印・補う tick 数。向きだけなら 0）を毎 tick。32 ブロックより遠いモブは 2 tick に 1 回。
   テレポート・乗り物は今までどおり MoveActorAbsolute。帯域は 9 体の囲いで BDS 1.5 KB/s・karo 前 0.86 → 後 BDS と同程度（約 2 倍）。
 - 泳ぐ: 水を嫌うモブも水の中にいる間は水の中を通る道で岸へ向かい、水の中で岸にぶつかると 0.3 で上がる（前は道が無く水たまりから出られなかった。BDS は 10〜20 秒で岸へ上がる）。
@@ -863,7 +864,7 @@ BDS 1.26.66 で確かめた（gt-join hangprobe。BDS は gt-join の物を使�
 | 次元ごとの固定配列 | session.rs `bws`・world_state.rs `ticking_chunks`・watch.rs 5 本・hopper `HOP`・redstone `RS`（+82 行の match）・command_block `CBW`・java/mod.rs `seq` | 各 1〜3 行、計 ~25 |
 | `for d in 0..3` の 9 か所 | players.rs:103・blocks/mod.rs:1371・hopper:478・redstone:195,538・command_block:566,595・mobs/mod.rs:1842・java/play.rs:351・java/mod.rs:303 → `dim::all()` | 各 1〜2 行、計 ~20 |
 | モブの地形の写し | mobs `terrain_x: [Terrain; 2]` を SLOTS−1 本へ、`(dim).clamp(1,2)-1` の 8 か所（mod.rs 3・arrows・tnt・thrown・fishing・cart）を 1 つの関数に | ~30 |
-| 地上だけの判定 | 空の光（light.rs:118,201）は has_sky（独自の次元も 15）。天気・襲撃・ファントム・ビーコンなど `dim == 0` の残り約 30 か所は**地上だけのまま**（BDS の独自の次元で雨・ファントムが出るかは確かめていない） | ~10 |
+| 地上だけの判定 | 空の光（light.rs:118,201）は has_sky（独自の次元も 15）。天気・襲撃・ファントムなど `dim == 0` の残り約 30 か所は**地上だけのまま**（BDS の独自の次元で雨・ファントムが出るかは確かめていない） | ~10 |
 | 高さ・バイオーム | terrain_gen `y_range`/`default_biome`・worldgen/server `dim_height` は独自の次元を地上と同じ（−64〜320・海）に。script/host/block.rs:228・maps.rs:627 の y の決め打ちを y_range へ | ~15 |
 | 通信 | proto/packets.rs に `dimension_data`（gophertunnel の DimensionDefinition と同じ並び）、session.rs の start_game の前に 1 行。change_dimension は今のまま（i32） | +30 |
 | 入る・出る・保存 | 次元を変える（session.rs:1137〜）は番号が 1000〜でも通るか見る。保存した人の次元が次の起動で登録されていなければ地上の出現地点へ（BDS の動きは確かめていない） | ~20 |

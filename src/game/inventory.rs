@@ -339,7 +339,8 @@ pub enum Action {
     /// 金床・地図製作台（名前は要求の filter 文字列）
     CraftOptional { recipe: u32, filter: i32 },
     CraftGrindstone,
-    CraftLoom { pattern: String },
+    /// 機織り機（模様の略号・作る回数。シフトクリックは、旗と染料の少ないほうの数で来る）
+    CraftLoom { pattern: String, times: u8 },
     /// ビーコンの支払い（主・副の効果の番号）
     BeaconPayment { primary: i32, secondary: i32 },
     ResultsDeprecated,
@@ -435,8 +436,7 @@ pub fn read_requests_n(r: &mut Reader, n: u32) -> Result<Vec<Request>> {
                 }
                 17 => {
                     let pattern = r.string()?;
-                    r.u8()?;
-                    Action::CraftLoom { pattern }
+                    Action::CraftLoom { pattern, times: r.u8()? }
                 }
                 18 => {
                     r.string()?;
@@ -853,6 +853,20 @@ impl PlayerInventory {
         (if s.count > 0 { Some(s) } else { None }, touched)
     }
 
+    /// 持ち物（36 枠）に、あと何個入るか
+    pub fn room(&self, s: &Stack, t: &Tables) -> u32 {
+        let max = t.max_count(s.id).max(1) as u32;
+        self.main
+            .iter()
+            .take(36)
+            .map(|e| match e {
+                None => max,
+                Some(e) if e.same_kind(s) => max.saturating_sub(e.count as u32),
+                Some(_) => 0,
+            })
+            .sum()
+    }
+
     /// スクリプトの Container.addItem（BDS 1.26.66 で撮った: 前から順に「空き」か「重ねられる所」の最初へ入れる。重ねる所を先に探さない）
     pub fn add_first_fit(&mut self, mut s: Stack, t: &Tables) -> (Option<Stack>, Vec<usize>) {
         let max = t.max_count(s.id).max(1);
@@ -1016,6 +1030,8 @@ impl PlayerInventory {
         let mut crafted: Option<(u32, u8)> = None;
         // ふつうのクラフト（下の CraftRecipe・AutoCraft の最後の腕）。出来上がりの取り残しを持ち物へ戻す対象
         let mut plain_craft = false;
+        // 機織り機で作った（取り残しは、ふつうのクラフトと同じく持ち物へ戻す）
+        let mut loomed = false;
         let mut cursor_moves: Vec<(bool, Stack)> = vec![];
         let rid = req.id;
         let setc = move |inv_: &mut PlayerInventory, container: u8, inv: Inv, slot: usize, s: Option<Stack>, changes: &mut Vec<Change>| {
@@ -1193,7 +1209,10 @@ impl PlayerInventory {
                     let tr = trade.unwrap();
                     let o = tr.find(*recipe).unwrap();
                     let times = (*times).max(1);
-                    if o.uses + times as i32 > o.max_uses {
+                    // 同じ知らせの中で先に通った分も数える（村人の回数は、あとでまとめて進む）
+                    let idx = (*recipe - crate::game::mobs::trade::NET_ID_BASE) as usize;
+                    let before: i32 = traded.iter().filter(|x| x.0 == idx).map(|x| x.1 as i32).sum();
+                    if o.uses + before + times as i32 > o.max_uses {
                         return Err("この取引は使い切った".into());
                     }
                     for w in std::iter::once(&o.a).chain(o.b.iter()) {
@@ -1215,7 +1234,7 @@ impl PlayerInventory {
                             s = n;
                         }
                     }
-                    traded.push(((*recipe - crate::game::mobs::trade::NET_ID_BASE) as usize, times));
+                    traded.push((idx, times));
                     setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(s), changes);
                 }
                 Action::CraftRecipe { recipe, .. } if st.kind == station::ENCHANTMENT => {
@@ -1351,12 +1370,19 @@ impl PlayerInventory {
                     pending.push(out.clone());
                     setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(out), changes);
                 }
-                Action::CraftLoom { pattern } => {
+                Action::CraftLoom { pattern, times } => {
                     if st.kind != station::LOOM {
                         return Err("機織り機を開いていない".into());
                     }
-                    let out = self.loom(t, pattern, changes, &setc)?;
+                    // 回数は、このあとの旗の Consume の数とも同じ（大きいほう。足りるかは loom が見る）
+                    let used = req.actions.iter().filter_map(|a| match a {
+                        Action::Consume { count, src } if src.container == cid::LOOM_INPUT => Some(*count),
+                        _ => None,
+                    });
+                    let n = used.chain([*times, 1]).max().unwrap_or(1);
+                    let out = self.loom(t, pattern, n, changes, &setc)?;
                     special = true;
+                    loomed = true;
                     pending.push(out.clone());
                     setc(self, cid::CREATED_OUTPUT, Inv::Ui, CRAFT_RESULT, Some(out), changes);
                 }
@@ -1488,7 +1514,6 @@ impl PlayerInventory {
                 setc(self, c, Inv::Ui, slot, Some(rest), changes);
             }
             if need > 0 {
-                traded.clear();
                 return Err(format!("取引の材料が足りない（{} が {}/{n}）", t.name(*id), n - need));
             }
         }
@@ -1496,7 +1521,7 @@ impl PlayerInventory {
         // 前は要求の終わりに黙って捨てていて、材料は Consume どおり全部減るのに出来上がりは置いた分だけになり、残りが消えた
         // （12/20 #1605: Earth で魔法石 D 1218 個を C にして、C は 87 個しか残らなかった。PocketMine は取り残しのある要求を断る
         // 「Not all of the previous created item was taken」。dragonfly は捨てる）。材料が足りていたときだけ（増やせないように）
-        if plain_craft && !creative && ingredients_ok && !st.kev.as_ref().is_some_and(|k| k.rewrote) {
+        if (plain_craft || loomed) && !creative && ingredients_ok && !st.kev.as_ref().is_some_and(|k| k.rewrote) {
             if let Some(mut left) = self.ui[CRAFT_RESULT].take().filter(|x| !x.is_empty()) {
                 eprintln!("クラフト: 出来上がりの残り {} ×{} を持ち物へ戻す（要求 {rid}: {:?}）", t.name(left.id), left.count, req.actions);
                 left.stack_id = 0;
@@ -1698,8 +1723,9 @@ impl PlayerInventory {
         Ok(sp.out)
     }
 
-    /// 機織り機: 旗に模様を 1 つ足す（tag.Patterns: Color・Pattern。色は 15 − 羊毛の色の番号）
-    fn loom(&mut self, t: &Tables, pattern: &str, changes: &mut Vec<Change>, setc: &SetC<'_>) -> std::result::Result<Stack, String> {
+    /// 機織り機: 旗 times 枚に模様を 1 つ足す（tag.Patterns: Color・Pattern。色は 15 − 羊毛の色の番号）。旗と染料を 1 枚に 1 つずつ使う。
+    /// 前は回数（TimesCrafted）を読み捨てて 1 枚しか作らず、シフトクリックの要求を「16 個は取れない」で断っていた（12/24 Earth）
+    fn loom(&mut self, t: &Tables, pattern: &str, times: u8, changes: &mut Vec<Change>, setc: &SetC<'_>) -> std::result::Result<Stack, String> {
         let banner = self.get(Inv::Ui, ui_slot::LOOM_INPUT).cloned().ok_or("旗が無い")?;
         if t.name(banner.id) != "minecraft:banner" {
             return Err("旗ではない".into());
@@ -1736,8 +1762,11 @@ impl PlayerInventory {
                 return Err(format!("模様 {pattern} には {need} が要る"));
             }
         }
+        if banner.count < times || dye.count < times {
+            return Err(format!("旗か染料が足りない（旗 {}・染料 {}・{times} 回）", banner.count, dye.count));
+        }
         let mut out = banner.clone();
-        out.count = 1;
+        out.count = times;
         out.stack_id = 0;
         let mut tag = out.nbt.clone().unwrap_or_default();
         let mut list = match tag.get("Patterns") {
@@ -1752,7 +1781,7 @@ impl PlayerInventory {
         out.nbt = Some(tag);
         let dec = |s: Stack| {
             let mut s = s;
-            s.count -= 1;
+            s.count -= times;
             Some(s)
         };
         setc(self, cid::LOOM_INPUT, Inv::Ui, ui_slot::LOOM_INPUT, dec(banner), changes);
@@ -1777,10 +1806,9 @@ impl PlayerInventory {
                 let mut changes = vec![];
                 let mut dropped = vec![];
                 let before = (st.levels_used, st.xp_out, st.anvil_used, st.enchanted);
-                let mut traded = vec![];
-                match self.apply(req, t, creative, &mut changes, &mut dropped, st, trade, &mut traded) {
+                let traded_before = traded_all.len();
+                match self.apply(req, t, creative, &mut changes, &mut dropped, st, trade, &mut traded_all) {
                     Ok(()) => {
-                        traded_all.extend(traded);
                         // karo のイベント（E）: after を出す。書き換えた出来上がりの残りは持ち物へ（入らなければ足もと）
                         if let Some(k) = st.kev.as_deref_mut() {
                             if k.rewrote {
@@ -1848,6 +1876,7 @@ impl PlayerInventory {
                         self.changes.remove(&req.id);
                         (self.main, self.armor, self.offhand, self.ui, self.opened) = backup;
                         (st.levels_used, st.xp_out, st.anvil_used, st.enchanted) = before;
+                        traded_all.truncate(traded_before);
                         w.u8(1).vari32(req.id).bool(false);
                     }
                 }
@@ -1894,7 +1923,7 @@ pub fn stack_from_nbt(c: &Compound, t: &Tables) -> Option<(u8, Stack)> {
         // BDS は行動パックの block_placer のアイテム（作物の種など）を Block なしで保存する（12/14 Earth の bds-players で確認）。
         // 0 のままだと置けず（block_for_item が名前で探して見つからない）、KDS で手に入れた物と重ならなかった
         .unwrap_or_else(|| t.item_block(name, c.int("Damage").unwrap_or(0) as u32));
-    let s = Stack {
+    let mut s = Stack {
         id: info.id,
         meta: c.int("Damage").unwrap_or(0) as u32,
         count: c.int("Count").unwrap_or(1).clamp(1, 255) as u8,
@@ -1913,6 +1942,7 @@ pub fn stack_from_nbt(c: &Compound, t: &Tables) -> Option<(u8, Stack)> {
         }),
         stack_id: 0,
     };
+    t.fill_made(&mut s, name);
     Some((c.int("Slot").unwrap_or(0) as u8, s))
 }
 
@@ -2003,6 +2033,101 @@ mod cartography_tests {
         }
     }
 
+    /// 機織り機: シフトクリックは 1 つの要求で何枚も作る（12/24 Earth で断っていた要求と同じ形）
+    #[test]
+    fn loom_many() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let id = |n: &str| t.by_name(n).unwrap_or_else(|| panic!("{n} が無い")).id;
+        let st = |n: &str, meta: u32, count: u8| Stack { id: id(n), meta, count, block_rid: 0, nbt: None, stack_id: 0 };
+        // (旗, 染料, 回数, 置く数, 通るか, 残る旗, 残る染料, 出来た数)
+        for (banner, dye, times, put, ok, b2, d2, made) in
+            [(16u8, 16u8, 16u8, 16u8, true, 0u8, 0u8, 16u32), (16, 20, 16, 16, true, 0, 4, 16), (16, 3, 3, 3, true, 13, 0, 3), (5, 5, 1, 1, true, 4, 4, 1), (16, 16, 16, 10, true, 0, 0, 16), (16, 3, 16, 16, false, 16, 3, 0)]
+        {
+            let mut inv = PlayerInventory::default();
+            let a = inv.set(Inv::Ui, ui_slot::LOOM_INPUT, Some(st("minecraft:banner", 0, banner)));
+            let b = inv.set(Inv::Ui, ui_slot::LOOM_DYE, Some(st("minecraft:red_dye", 0, dye)));
+            let mut c = StationCtx { kind: station::LOOM, ..Default::default() };
+            let acts = vec![
+                Action::CraftLoom { pattern: "drs".into(), times },
+                Action::ResultsDeprecated,
+                Action::Consume { count: times, src: slot(cid::LOOM_INPUT, ui_slot::LOOM_INPUT as u8, a) },
+                Action::Consume { count: times, src: slot(cid::LOOM_DYE, ui_slot::LOOM_DYE as u8, b) },
+                Action::Place { count: put, src: slot(cid::CREATED_OUTPUT, 50, -3), dst: slot(cid::COMBINED, 8, 0) },
+            ];
+            let (_, dropped, _) = inv.handle_at(&[Request { id: -3, actions: acts, filters: vec![] }], &t, false, &mut c, None);
+            let what = format!("旗 {banner}・染料 {dye}・{times} 回・置く {put}");
+            assert_eq!(!inv.rejected, ok, "{what}");
+            let n = |u: usize| inv.get(Inv::Ui, u).map(|s| s.count).unwrap_or(0);
+            assert_eq!((n(ui_slot::LOOM_INPUT), n(ui_slot::LOOM_DYE)), (b2, d2), "{what}");
+            let got: Vec<&Stack> = inv.main.iter().flatten().collect();
+            assert_eq!(got.iter().map(|s| s.count as u32).sum::<u32>(), made, "{what}");
+            assert!(dropped.is_empty(), "{what}");
+            for s in got {
+                assert_eq!(t.name(s.id), "minecraft:banner");
+                let Some(Value::List(_, l)) = s.nbt.as_ref().and_then(|n| n.get("Patterns")) else { panic!("模様が無い: {what}") };
+                assert_eq!(l.len(), 1);
+            }
+        }
+    }
+
+    /// 持っている花火・旗の上へ、作業台で作った物を重ねる（12/25 #1640 Earth で断っていた要求と同じ形: レシピ本から 21 回・63 個を、1 個ある枠へ）。
+    /// 前の版が中の情報を付けずに残した品も、読み込めば重なる
+    #[test]
+    fn craft_onto_same_item() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let id = |n: &str| t.by_name(n).unwrap_or_else(|| panic!("{n} が無い")).id;
+        let st = |n: &str, meta: u32, count: u8| Stack { id: id(n), meta, count, block_rid: 0, nbt: None, stack_id: 0 };
+        let find = |r: &str| *t.recipes.iter().find(|(_, x)| x.id == r).unwrap_or_else(|| panic!("{r} が無い")).0;
+        // 本家で作った花火（空のリストの型は 0〜10 のどれでも同じ物）・旗
+        let bds = |n: &str| match n {
+            "firework_rocket" => Compound::new().with("Fireworks", Value::Compound(Compound::new().with("Flight", Value::Byte(1)).with("Explosions", Value::List(0, vec![])))),
+            _ => Compound::new().with("Type", Value::Int(0)),
+        };
+        let saved = |n: &str, meta: i16, tag: Option<Compound>| {
+            let mut c = Compound::new().with("Name", Value::String(format!("minecraft:{n}"))).with("Count", Value::Byte(1)).with("Damage", Value::Short(meta)).with("Slot", Value::Byte(5));
+            if let Some(x) = tag {
+                c.insert("tag", Value::Compound(x));
+            }
+            stack_from_nbt(&c, &t).expect("読めない").1
+        };
+        // (レシピ, 作る物, meta, 材料, 回数, 置く数)
+        let white = [("minecraft:white_wool", 6u8), ("minecraft:stick", 1)];
+        let rocket = [("minecraft:paper", 1u8), ("minecraft:gunpowder", 1)];
+        for (recipe, what, meta, mats, times, put) in [("paper_sulphur_recipeId", "firework_rocket", 0i16, &rocket, 21u8, 63u8), ("minecraft:white_banner", "banner", 15, &white, 3, 3)] {
+            let rid = find(recipe);
+            for tag in [Some(bds(what)), None] {
+                for auto in [true, false] {
+                    let mut inv = PlayerInventory::default();
+                    let have = inv.set(Inv::Main, 5, Some(saved(what, meta, tag.clone())));
+                    let mut acts = vec![if auto { Action::AutoCraft { recipe: rid, times } } else { Action::CraftRecipe { recipe: rid, times } }, Action::ResultsDeprecated];
+                    for (i, (n, k)) in mats.iter().enumerate() {
+                        let need = k * times;
+                        let a = inv.set(Inv::Main, 15 + i, Some(st(n, 0, need)));
+                        acts.push(Action::Consume { count: need, src: slot(cid::COMBINED, 15 + i as u8, a) });
+                    }
+                    acts.push(Action::Place { count: put, src: slot(cid::CREATED_OUTPUT, 50, -5), dst: slot(cid::COMBINED, 5, have) });
+                    let (_, dropped, _) = inv.handle_at(&[Request { id: -5, actions: acts, filters: vec![] }], &t, false, &mut StationCtx::default(), None);
+                    let note = format!("{recipe} 中の情報 {} auto={auto}", tag.is_some());
+                    assert!(!inv.rejected && dropped.is_empty(), "{note}");
+                    let got = inv.main[5].as_ref().expect("出来上がりが無い");
+                    assert_eq!((t.name(got.id), got.count, got.meta), (format!("minecraft:{what}").as_str(), put + 1, meta as u32), "{note}");
+                    assert!(crate::proto::nbt::same_item_nbt(&got.nbt, &Some(bds(what))), "{note} {:?}", got.nbt);
+                    assert_eq!(inv.main.iter().flatten().count(), 1, "{note}");
+                }
+            }
+        }
+    }
+
+    /// 機織り機の動きの読み方（番号 17: 略号の文字列・回数）
+    #[test]
+    fn loom_action_reads_times() {
+        let mut w = crate::proto::io::Writer::new();
+        w.vari32(-3165).varu32(1).varu32(15).u8(17).string("drs").u8(16).varu32(0).i32(0);
+        let b = w.into_inner();
+        let v = read_requests_n(&mut Reader::new(&b), 1).unwrap();
+        assert!(matches!(&v[0].actions[0], Action::CraftLoom { pattern, times: 16 } if pattern == "drs"));
+    }
+
     /// 村人の取引: Consume ありは通る・Consume が無くても材料の場所の物で通る・足りなければ断って回数を数えない（12/14）
     #[test]
     fn villager_trade() {
@@ -2033,6 +2158,34 @@ mod cartography_tests {
                 assert!(inv.get(Inv::Main, 8).is_none());
             }
         }
+    }
+
+    /// 取引の残りの回数は、1 つの知らせの中で先に通った分も数える
+    #[test]
+    fn villager_trade_uses_in_one_packet() {
+        use crate::game::mobs::trade::{NET_ID_BASE, Offer, OpenTrade};
+        let t = Tables::load(&crate::data::vanilla_items());
+        let wheat = t.by_name("minecraft:wheat").expect("小麦").id;
+        let emerald = t.by_name("minecraft:emerald").expect("エメラルド").id;
+        let st_ = |id, count| Stack { id, meta: 0, count, block_rid: 0, nbt: None, stack_id: 0 };
+        let offer = |uses| Offer { a: st_(wheat, 1), b: None, sell: st_(emerald, 1), uses, max_uses: 3, tier: 0, trader_exp: 2, reward_exp: true, demand: 0, mult: 0.05, mult_b: 0.0 };
+        let tr = OpenTrade { villager: 1, window: 2, offers: vec![(0, offer(1)), (1, offer(0))], exp: 0 };
+        let mut inv = PlayerInventory::default();
+        let a = inv.set(Inv::Ui, 4, Some(st_(wheat, 64)));
+        let req = |id: i32, k: u32, times: u8, to: u8| Request {
+            id,
+            actions: vec![
+                Action::CraftRecipe { recipe: NET_ID_BASE + k, times },
+                Action::Consume { count: times, src: slot(47, 4, a) },
+                Action::Take { count: times, src: slot(cid::CREATED_OUTPUT, 50, id), dst: slot(cid::HOTBAR, to, 0) },
+            ],
+            filters: vec![],
+        };
+        // 0 番はあと 2 回。1 回・1 回は通り、3 つ目は断る。1 番は別に数える（3 回まとめては通る）
+        let (_, _, traded) = inv.handle_at(&[req(-3, 0, 1, 0), req(-5, 0, 1, 1), req(-7, 0, 1, 2), req(-9, 1, 3, 3)], &t, false, &mut StationCtx::default(), Some(&tr));
+        assert_eq!(traded, vec![(0, 1), (0, 1), (1, 3)]);
+        assert_eq!((0..4).map(|i| inv.get(Inv::Main, i).map(|x| x.count).unwrap_or(0)).collect::<Vec<_>>(), vec![1, 1, 0, 3]);
+        assert_eq!(inv.get(Inv::Ui, 4).map(|x| x.count), Some(59));
     }
 
     fn uuid_of_test(s: &Stack) -> Option<i64> {

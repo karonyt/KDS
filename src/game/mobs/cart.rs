@@ -275,16 +275,45 @@ pub fn place_spot(m: &mut Mobs, sh: &Shared, p: [i32; 3]) -> Option<[f32; 3]> {
     Some([x, rail_y(p, shape, x, z), z])
 }
 
-/// TNT 付きトロッコに火がつく傷（爆発・火・落ちる・雷）なら、すぐ爆発させる（導火線 0）。true なら傷は無し。
-pub fn tnt_trigger(m: &mut super::Mob, hit: &super::Hit) -> bool {
-    if m.def().id != "minecraft:tnt_minecart" || m.dead.is_some() {
-        return false;
+/// TNT 付きトロッコの導火線に火をつける（ticks のあとに爆発）。音は火をつけたときだけ（つけ直しでは鳴らさない＝推測）
+pub(super) fn prime(m: &mut super::Mob, ticks: i32, out: &mut Outbox) {
+    let new = m.ai.fuse < 0;
+    m.ai.fuse = ticks;
+    m.meta_dirty = true;
+    if new {
+        send_to(out, &m.viewers, &super::mob_sound("fuse", m.center(), "minecraft:tnt"));
     }
-    if hit.fire || matches!(hit.cause, "entity_explosion" | "block_explosion" | "fall" | "lava" | "fire_tick" | "lightning" | "fireworks") {
-        m.ai.fuse = 0;
-        return true;
+}
+
+/// TNT 付きトロッコが爆発以外の傷を受けた。Some なら、丈夫さは減らさずにそれで終わり（返す傷）。
+/// BDS 1.26.70.3 12/24 bp/KaroFw1・KaroMc1: 火・魂の火・溶岩（applyDamage の fire・lava も）は 80 tick の導火線に火がつくだけで壊れない。
+/// 燃えているだけ（setOnFire・fireTick）と、applyDamage の blockExplosion・entityExplosion では何も起きない。ほかの傷はふつうのトロッコと同じ。
+/// 落ちるのは mod.rs（4 マスから）・火のついた矢は arrows.rs。前は火・爆発・雷・落下のどれでもすぐ爆発していた
+pub(super) fn tnt_hurt(m: &mut super::Mob, hit: &super::Hit, dmg: f32, out: &mut Outbox) -> Option<f32> {
+    if m.def().id != "minecraft:tnt_minecart" {
+        return None;
     }
-    false
+    match hit.cause {
+        "fire" | "lava" => {
+            if m.ai.fuse < 0 {
+                prime(m, TNT_FUSE, out);
+            }
+            Some(dmg)
+        }
+        "fire_tick" | "entity_explosion" | "block_explosion" | "fall" => Some(0.0),
+        _ => None,
+    }
+}
+
+/// TNT 付きトロッコが爆発を受けた: 10〜29 tick の導火線に火がつく（爆発を受けるたびに決め直す）。
+/// BDS 1.26.70.3 12/24 bp/KaroMc1: 12・13・18・19・21…29 tick 後に爆発し、5 tick おきに爆発を当て続けると爆発しない。
+/// クリーパー（帯電も）の爆発では、届く所ならどの傷でも火がつく（bp/KaroDf1: 横 4 まで・帯電は横 5 で、10〜30 tick 後）。
+/// スクリプトの爆発に source のモブを付けた時（by_mob）だけは、傷 47 で火がつき、33 までは何も起きなかった（傷が 40 以上＝推測）
+pub(super) fn lit_by_blast(m: &mut super::Mob, dmg: f32, by_mob: bool, rng: &mut Rng, out: &mut Outbox) {
+    if by_mob && dmg < 40.0 {
+        return;
+    }
+    prime(m, 10 + (rng.f32() * 20.0) as i32, out);
 }
 
 pub(super) fn is_cart(x: &super::Mob) -> bool {
@@ -300,7 +329,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         return;
     }
     let mut moved: Vec<u64> = vec![];
-    let mut booms: Vec<(u64, [f32; 3], f32)> = vec![];
+    let mut booms: Vec<(u64, [f32; 3])> = vec![];
     let mut eject: Vec<ConnId> = vec![];
     let mut hoppers: Vec<u64> = vec![];
     for &rid in &carts {
@@ -329,8 +358,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         // TNT の導火線
         if tnt && x.ai.fuse >= 0 {
             if x.ai.fuse == 0 {
-                let sp = hyp([x.vel[0], x.vel[2]]).min(5.0);
-                booms.push((rid, x.center(), 4.0 + rng.f32() * 1.5 * sp));
+                booms.push((rid, x.pos));
                 x.dead = Some(19);
                 continue;
             }
@@ -390,9 +418,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
             }
             if on {
                 if tnt && x.ai.fuse < 0 {
-                    x.ai.fuse = TNT_FUSE;
-                    x.meta_dirty = true;
-                    send_to(out, &x.viewers, &super::mob_sound("fuse", x.center(), "minecraft:tnt"));
+                    prime(x, TNT_FUSE, out);
                     if super::dbg() {
                         eprintln!("トロッコ: TNT 付き {rid} に火がついた {:?}", b);
                     }
@@ -414,14 +440,20 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     if !hoppers.is_empty() {
         super::hopcart::run(m, shared, ents, sessions, out, &hoppers);
     }
-    for (rid, c, power) in booms {
+    for (rid, p) in booms {
+        // 強さはいつも 3（primed_tnt・instant_explode_tnt の minecraft:explode。BDS 1.26.70.3 12/24 bp/KaroTn2 の土の穴 49.7 個もこの強さで合う。
+        // 前は Java の式で 4 + 速さの分）。中心は体の底、傷の距離は位置から（Mobs::boom_from）
+        const POWER: f32 = 3.0;
+        let c = [p[0], p[1] - OFF_UP, p[2]];
         let dim = m.list.get(&rid).map(|x| x.dim).unwrap_or(0);
         let _dim = crate::game::dim::enter(dim);
         if super::dbg() {
-            eprintln!("トロッコ: TNT 付き {rid} が爆発 {c:?} 強さ {power:.1}");
+            eprintln!("トロッコ: TNT 付き {rid} が爆発 {c:?}");
         }
         m.boom_tnt = true;
-        super::explode(m, shared, ents, sessions, out, rng, c, power, shared.body.gamerules.bool("tntexplodes"), difficulty, None);
+        m.boom_from = Some((p, false));
+        m.boom_src = m.list.get(&rid).map(crate::script::events::mdesc);
+        super::explode(m, shared, ents, sessions, out, rng, c, POWER, shared.body.gamerules.bool("tntexplodes"), difficulty, None);
         m.boom_tnt = false;
     }
 }

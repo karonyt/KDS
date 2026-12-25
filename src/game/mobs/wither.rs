@@ -221,19 +221,9 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
     true
 }
 
-/// 見えるか（ai::sees と同じ: 0.5 刻みで箱のあるブロックが無いか）
+/// 見えるか（ai::sees と同じ）
 pub(super) fn line_clear(t: &mut Terrain, sh: &Shared, from: [f32; 3], to: [f32; 3]) -> bool {
-    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let n = ((l / 0.5).ceil() as i32).min(128);
-    for i in 1..n {
-        let k = i as f32 / n as f32;
-        let p = [(from[0] + d[0] * k).floor() as i32, (from[1] + d[1] * k).floor() as i32, (from[2] + d[2] * k).floor() as i32];
-        if t.boxes(sh, p).iter().any(|x| x[4] - x[1] > 0.5 && x[3] - x[0] > 0.5) {
-            return false;
-        }
-    }
-    true
+    super::physics::sees(t, sh, from, to)
 }
 
 /// 頭の位置。head = 0 真ん中・1 右・2 左
@@ -259,7 +249,7 @@ fn shoot(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, rid
     let a = Arrow { rid: shared.next_entity_id(), pos: from, vel: v, owner: rid, owner_name: "wither".into(), age: 0, stuck: false, viewers: mb.viewers.clone(), shooter: None, ex, dim: mb.dim };
     send_to(out, &a.viewers, &arrow_add(&a));
     // BDS: ウィザーの shoot と、頭蓋骨の shoot_sound（bow）
-    send_to(out, &mb.viewers, &mob_sound("shoot", mb.pos, ID));
+    send_to(out, &mb.viewers, &said(mb, "shoot", mb.pos));
     send_to(out, &mb.viewers, &mob_sound("bow", from, ""));
     if dbg() {
         eprintln!("ウィザー: {rid} の頭 {head} が{}頭蓋骨 → {:?}", if dangerous { "青い" } else { "" }, to);
@@ -353,7 +343,7 @@ fn tgt_eye(m: &Mobs, sessions: &HashMap<ConnId, Session>, t: Tgt, dim: i32) -> O
 /// 狙ってよいモブ（アンデッドでない生き物。乗り物・防具立て・絵などは除く）
 fn mob_ok(x: &Mob) -> bool {
     let d = x.def();
-    x.dead.is_none() && !d.undead && !x.boss && matches!(d.brain, Brain::Melee | Brain::Ranged | Brain::Exploder | Brain::Spider | Brain::Enderman | Brain::Animal | Brain::Idle) && d.id != ID && d.category != "ambient" && !d.families.iter().any(|f| f == "inanimate")
+    x.dead.is_none() && !d.undead && !x.boss && d.id != crystal::ID && matches!(d.brain, Brain::Melee | Brain::Ranged | Brain::Exploder | Brain::Spider | Brain::Enderman | Brain::Animal | Brain::Idle) && d.id != ID && d.category != "ambient" && !d.families.iter().any(|f| f == "inanimate")
 }
 
 /// ウィザー 1 体の毎 tick（newmob::mobs_tick から）
@@ -376,7 +366,7 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
         };
         if let Some(n) = snd {
             // 音の高さは足元 +2.5（BDS 1.26.70.3: 120.05 にいるウィザーの death が 122.55。12/10 までは足元）
-            send_to(out, &mb.viewers, &mob_sound(n, [pos[0], pos[1] + 2.5, pos[2]], ID));
+            send_to(out, &mb.viewers, &said(mb, n, [pos[0], pos[1] + 2.5, pos[2]]));
         }
         bar(mb, &mut h, sessions, out, 0.0);
         let done = h.dying == 0;
@@ -556,7 +546,7 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
             if l > 4.0 && l < 30.0 {
                 let v = d.map(|x| x / l * 1.0);
                 h.dash = Some((age + DASH_TICKS, v));
-                send_to(out, &mb.viewers, &mob_sound("ambient", mb.pos, ID));
+                send_to(out, &mb.viewers, &said(mb, "ambient", mb.pos));
             }
         }
     }

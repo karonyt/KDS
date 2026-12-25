@@ -88,11 +88,12 @@ pub fn block_item(shared: &Shared, rid: u32, be: Option<&Compound>, with_data: b
             if let Some(b) = be.filter(|_| !with_data) {
                 let mut tag = Compound::new();
                 for k in ["Patterns", "Type"] {
-                    if let Some(v) = b.get(k) {
+                    // 模様の無い旗の空の Patterns は付けない（作った旗と重ならなくなる）
+                    if let Some(v) = b.get(k).filter(|v| !matches!(v, Value::List(_, l) if l.is_empty())) {
                         tag.insert(k, v.clone());
                     }
                 }
-                if tag.get("Patterns").is_some() {
+                if !tag.0.is_empty() {
                     st.nbt = Some(tag);
                 }
             }

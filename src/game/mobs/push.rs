@@ -141,7 +141,8 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
             hw: (mb.size().0 * 0.5).min(4.0),
             h: mb.size().1,
             kind,
-            pushable: d.pushable && !driven,
+            // 動けないクリーキングは押されない（pushable_by_entity は mobile の組だけ）
+            pushable: d.pushable && !driven && !super::heart::still(mb),
             takes: kind == Kind::Cart && super::ride::takes(mb),
             can_ride: kind == Kind::Mob && super::ride::can_be_taken(mb),
         });

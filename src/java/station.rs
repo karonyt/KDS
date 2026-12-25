@@ -93,6 +93,30 @@ pub(crate) fn ui_of(kind: u8, j: usize) -> Option<Option<usize>> {
     }
 }
 
+/// 作業ブロックのその場所（統合版の UI の場所）に置ける物か（Java の各 Menu の Slot.mayPlace）。
+/// 前は何でも置けたので、染料を先にシフトクリックすると旗の場所へ入っていた（12/24）
+pub(crate) fn fits(ui: usize, name: &str) -> bool {
+    let n = name.trim_start_matches("minecraft:");
+    let template = n.ends_with("_smithing_template");
+    // 強化のネザライトと、装飾の材料（data/minecraft/tags/item/trim_materials.json）
+    let material =
+        matches!(n, "netherite_ingot" | "iron_ingot" | "copper_ingot" | "gold_ingot" | "lapis_lazuli" | "emerald" | "diamond" | "redstone" | "amethyst_shard" | "quartz" | "resin_brick");
+    match ui {
+        ui_slot::LOOM_INPUT => n == "banner",
+        ui_slot::LOOM_DYE => n.ends_with("_dye"),
+        ui_slot::LOOM_MATERIAL => n.ends_with("_banner_pattern"),
+        ui_slot::CARTOGRAPHY_INPUT => matches!(n, "filled_map" | "empty_map"),
+        ui_slot::CARTOGRAPHY_ADDITIONAL => matches!(n, "paper" | "empty_map" | "glass_pane" | "compass"),
+        ui_slot::ENCHANTING_INPUT => n != "lapis_lazuli",
+        ui_slot::ENCHANTING_LAPIS => n == "lapis_lazuli",
+        ui_slot::BEACON_PAYMENT => crate::game::beacon::is_payment(name),
+        ui_slot::SMITHING_TEMPLATE => template,
+        ui_slot::SMITHING_MATERIAL => material,
+        ui_slot::SMITHING_INPUT => !template && !material,
+        _ => true,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     /// 出来上がりの見本（統合版の物）
@@ -101,6 +125,8 @@ pub(crate) struct State {
     pub rename: Option<String>,
     /// 石切台・機織り機で選んだもの
     pub pick: Option<usize>,
+    /// 石切台に入っている物（種類が変わったら、選んだものを忘れる）
+    cut_in: Option<(i16, u32)>,
     /// 見本を作ったときの入れ物（変わったら作り直す）
     key: u64,
     /// 金床のレベル（property 0）
@@ -295,8 +321,10 @@ fn action(kind: u8, s: &Session, shared: &Shared, data: &JavaData, st: &State) -
             get(ui_slot::LOOM_INPUT)?;
             get(ui_slot::LOOM_DYE)?;
             let have = get(ui_slot::LOOM_MATERIAL).map(|m| t.name(m.id).trim_start_matches("minecraft:").to_string());
-            let p = loom_patterns(have.as_deref()).get(st.pick?)?.1;
-            Some((vec![Action::CraftLoom { pattern: p.to_string() }], vec![]))
+            let list = loom_patterns(have.as_deref());
+            // 模様の物を入れたときは選べる模様が 1 つだけで、押さなくても選ばれる（LoomMenu.slotsChanged）
+            let i = if list.len() == 1 { 0 } else { st.pick? };
+            Some((vec![Action::CraftLoom { pattern: list.get(i)?.1.to_string(), times: 1 }], vec![]))
         }
         _ => None,
     }
@@ -363,8 +391,26 @@ fn request(actions: Vec<Action>, filters: Vec<String>, rid: i32) -> Request {
     Request { id: rid, actions, filters }
 }
 
+/// 選んだ番号を忘れる所（Java のクライアントも同じ所で忘れる。残すと、押していない物の見本が出る）
+/// - 機織り機: 旗か染料が無くなった・模様の物を入れた（LoomMenu.slotsChanged）
+/// - 石切台: 入れた物の種類が変わった（StonecutterMenu.slotsChanged）
+fn forget_pick(st: &mut State, s: &Session, kind: u8) {
+    let at = |u: usize| s.inv.get(Inv::Ui, u);
+    if kind == station::LOOM && (at(ui_slot::LOOM_INPUT).is_none() || at(ui_slot::LOOM_DYE).is_none() || at(ui_slot::LOOM_MATERIAL).is_some()) {
+        st.pick = None;
+    }
+    if kind == station::STONECUTTER {
+        let now = at(ui_slot::STONECUTTER_INPUT).map(|x| (x.id, x.meta));
+        if now != st.cut_in {
+            st.cut_in = now;
+            st.pick = None;
+        }
+    }
+}
+
 /// 見本を作り直す（入れ物が変わったときだけ）。作り直したら true
 pub(crate) fn refresh(st: &mut State, s: &mut Session, shared: &Shared, data: &JavaData, kind: u8) -> bool {
+    forget_pick(st, s, kind);
     let k = key_of(s, kind, st);
     if k == st.key {
         return false;
@@ -406,16 +452,36 @@ pub(crate) fn refresh(st: &mut State, s: &mut Session, shared: &Shared, data: &J
     true
 }
 
-/// 出来上がりを取った（mode 0: 手に・1: 持ち物へ）。統合版の要求を本当に通す
+/// 出来上がりを押した（mode 0: 手に 1 回分・1: シフトクリック）。
+/// シフトクリックは、同じ物が出来るあいだ続けて持ち物へ取る（26.3 の AbstractContainerMenu.doClick の QUICK_MOVE が、出来上がりの種類が
+/// 同じあいだ quickMoveStack をくり返す）。機織り機・石切台・製図台・取引で、材料の分だけまとめて作れる。
+/// 1 回分が持ち物に入り切らなければ取らない（足もとへ落とさない）
 pub(crate) fn take(st: &mut State, s: &mut Session, shared: &Shared, data: &JavaData, kind: u8, cursor: &mut Option<Stack>, mode: i32) {
-    let Some(out) = st.out.clone() else { return };
-    if mode == 0 && cursor.as_ref().is_some_and(|c| !c.same_kind(&out) || c.count as u16 + out.count as u16 > shared.tables.max_count(c.id) as u16) {
+    if mode != 1 {
+        take_one(st, s, shared, data, kind, cursor, mode);
         return;
+    }
+    let Some(first) = st.out.as_ref().map(|o| o.id) else { return };
+    for _ in 0..64 {
+        let fits = st.out.as_ref().is_some_and(|o| o.id == first && s.inv.room(o, &shared.tables) >= o.count as u32);
+        if !fits || !take_one(st, s, shared, data, kind, cursor, 1) {
+            break;
+        }
+        refresh(st, s, shared, data, kind);
+    }
+    st.key = u64::MAX;
+}
+
+/// 出来上がりを 1 回分取る（統合版の要求を本当に通す）。取れたら true
+fn take_one(st: &mut State, s: &mut Session, shared: &Shared, data: &JavaData, kind: u8, cursor: &mut Option<Stack>, mode: i32) -> bool {
+    let Some(out) = st.out.clone() else { return false };
+    if mode == 0 && cursor.as_ref().is_some_and(|c| !c.same_kind(&out) || c.count as u16 + out.count as u16 > shared.tables.max_count(c.id) as u16) {
+        return false;
     }
     if mode != 0 && mode != 1 {
-        return;
+        return false;
     }
-    let Some((mut acts, filters)) = action(kind, s, shared, data, st) else { return };
+    let Some((mut acts, filters)) = action(kind, s, shared, data, st) else { return false };
     // 統合版の手（UI の 0）は使っていないはず。残っていたら持ち物へ
     if let Some(x) = s.inv.get(Inv::Ui, 0).cloned() {
         s.inv.set(Inv::Ui, 0, None);
@@ -434,7 +500,7 @@ pub(crate) fn take(st: &mut State, s: &mut Session, shared: &Shared, data: &Java
     let Some(got) = s.inv.get(Inv::Ui, 0).cloned() else {
         // 通らなかった（レベル・材料が足りない）
         st.key = u64::MAX;
-        return;
+        return false;
     };
     s.inv.set(Inv::Ui, 0, None);
     if mode == 0 {
@@ -452,6 +518,7 @@ pub(crate) fn take(st: &mut State, s: &mut Session, shared: &Shared, data: &Java
         st.rename = None;
     }
     st.key = u64::MAX;
+    true
 }
 
 /// エンチャントテーブルのボタン（0〜2）: 見せた候補を統合版の要求で付ける
@@ -573,9 +640,9 @@ pub(crate) fn offers_packet(data: &JavaData, shared: &Shared, s: &Session, win: 
     Some(w)
 }
 
-/// 取引の一覧の指紋（回数が変わったら送り直す）
+/// 取引の一覧の指紋（回数・村人の経験が変わったら送り直す）
 pub(crate) fn offers_key(s: &Session) -> u64 {
-    s.trading.as_ref().map(|t| t.offers.iter().fold(t.window as u64 + 1, |h, (k, o)| h.wrapping_mul(31).wrapping_add(*k as u64 * 1000 + o.uses as u64))).unwrap_or(0)
+    s.trading.as_ref().map(|t| t.offers.iter().fold((t.window as u64 + 1).wrapping_mul(1_000_003).wrapping_add(t.exp as u64), |h, (k, o)| h.wrapping_mul(31).wrapping_add(*k as u64 * 1000 + o.uses as u64))).unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -49,10 +49,18 @@ fn tab(shared: &Shared) -> &'static Tab {
         let t = Table::build(&shared.blocks, &shared.tables, shared.air);
         let relevant: HashSet<u32> = t.relevant_rids().collect();
         watch::rs_enable();
+        if let Some(r) = super::blocks::state::of(&shared.blocks, "minecraft:moving_block", &[]) {
+            watch::set_moving_rid(r);
+        }
         super::command_block::SIMPLE_POWER.store(false, std::sync::atomic::Ordering::Relaxed);
         eprintln!("レッドストーン: 部品の状態 {} 個", relevant.len());
         Tab { t, relevant }
     })
+}
+
+/// 信号を通す、1 マス丸ごとの不透明なブロックか（コウモリがぶら下がれるか: mobs/critters.rs）
+pub(crate) fn conductor(shared: &Shared, rid: u32) -> bool {
+    tab(shared).t.conductor(rid)
 }
 
 /// 次元ごとの状態
@@ -72,12 +80,14 @@ struct Glue {
     last: u64,
     /// 見た目を遅らせて送る線（送る tick, 位置）
     late_send: Vec<(u64, P)>,
+    /// save hold で動きを終わらせた物のうち、次の tick に送るブロックエンティティ（ブロックは late_send）
+    late_be: Vec<(P, Compound)>,
     /// 読んだブロックの写し（tick をまたぐ）
     cache: kind::Map<P, u32>,
 }
 
 static RS: LazyLock<[Mutex<Glue>; super::dim::SLOTS]> = LazyLock::new(|| {
-    std::array::from_fn(|_| Mutex::new(Glue { e: Engine::new(), chunks: HashMap::new(), logged: HashMap::new(), loaded_file: false, drops: vec![], time_sum: 0, time_max: 0, time_apply: 0, last: 0, late_send: vec![], cache: Default::default() }))
+    std::array::from_fn(|_| Mutex::new(Glue { e: Engine::new(), chunks: HashMap::new(), logged: HashMap::new(), loaded_file: false, drops: vec![], time_sum: 0, time_max: 0, time_apply: 0, last: 0, late_send: vec![], late_be: vec![], cache: Default::default() }))
 });
 
 /// 受ける部品（大きなドリップリーフ）が、いま信号を受けているか（ticking/dripleaf.rs から）。回路の tick の最中なら受けていないとみなす
@@ -199,6 +209,8 @@ struct Wd<'a> {
     late: kind::Set<P>,
     /// この tick にすぐ見せる値（遅らせる前に書いた値）
     shown: kind::Map<P, u32>,
+    /// 書くブロックエンティティ（tick の終わりに write_bes でまとめて書く。1 つずつ書くと、そのたびにチャンクの記録を並べ直す）
+    bes: kind::Map<P, Option<Compound>>,
     fx: Vec<Fx>,
     active: &'a kind::Set<(i32, i32)>,
 }
@@ -251,12 +263,14 @@ impl World for Wd<'_> {
         self.late.insert(p);
     }
     fn be(&mut self, p: P) -> Option<Compound> {
+        if let Some(b) = self.bes.get(&p) {
+            return b.clone();
+        }
         let s = self.c.shared;
         self.c.w.block_entity(p, &s.blocks, s.fallback_block)
     }
     fn set_be(&mut self, p: P, be: Option<Compound>) {
-        let s = self.c.shared;
-        watch::rs_quiet(|| self.c.w.set_block_entity(p, be, &s.blocks, s.fallback_block));
+        self.bes.insert(p, be);
     }
     fn active(&mut self, p: P) -> bool {
         self.active.contains(&(p[0] >> 4, p[2] >> 4))
@@ -393,20 +407,20 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     } else if cache.len() > 200_000 {
         cache.clear();
     }
-    for (p, old, _) in &changes {
+    for (p, old, ..) in &changes {
         if *old != u32::MAX {
             cache.remove(p);
         }
     }
     {
-        let mut w = Wd { c: &c, cache, writes: vec![], late: Default::default(), shown: Default::default(), fx: vec![], active: &active };
+        let mut w = Wd { c: &c, cache, writes: vec![], late: Default::default(), shown: Default::default(), bes: Default::default(), fx: vec![], active: &active };
         // 1) 外からの変化
-        for (p, old, new) in &mut changes {
+        for (p, old, new, _) in &mut changes {
             if *old != u32::MAX {
                 *new = g.e.replaced(t, &mut w, *p, *old, *new);
             }
         }
-        for (p, old, new) in changes {
+        for (p, old, new, script) in changes {
             crate::script::host::blockcomp::state_changed(d, p, old, new);
             let near_rs = g.near(&c, &tb.relevant, p, old, new);
             if near_rs {
@@ -414,7 +428,11 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
                 if debug {
                     eprintln!("レッドストーン: tick {now} 外 {:?} {} {}", p, state::name(&shared.blocks, n), dbg_states(shared, n));
                 }
-                g.e.changed(t, &mut w, p, o, n, now);
+                if script {
+                    g.e.changed_by_script(t, &mut w, p, o, n, now);
+                } else {
+                    g.e.changed(t, &mut w, p, o, n, now);
+                }
             }
         }
         // 飛び道具が当たった的ブロック
@@ -426,13 +444,21 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         for (p, power, ticks) in hits {
             g.e.target_hit(t, &mut w, p, power, ticks, now);
         }
-        // 日照センサーの入ったチャンクを読んだ
+        // 日照センサー・動いている途中のまま残った物（MovingBlock）の入ったチャンクを読んだ
         for (cx, cz) in watch::rs_take_loaded(d) {
             for be in c.w.block_entities_in(cx, cz, &shared.blocks, shared.fallback_block) {
-                if be.str("id") == Some("DaylightDetector") {
-                    if let (Some(x), Some(y), Some(z)) = (be.int("x"), be.int("y"), be.int("z")) {
-                        g.e.daylight.insert([x as i32, y as i32, z as i32]);
+                let (Some(id), Some(x), Some(y), Some(z)) = (be.str("id"), be.int("x"), be.int("y"), be.int("z")) else { continue };
+                let p = [x as i32, y as i32, z as i32];
+                match id {
+                    "DaylightDetector" => {
+                        g.e.daylight.insert(p);
                     }
+                    "PistonArm" => g.e.settle_left(t, &mut w, p, &be),
+                    // MovingBlock と、moving_block の所にある入れ物（中身の記録だけ着いたあとの形で残った物）
+                    _ if matches!(t.kind(w.get(p)), K::Moving) && g.e.restore_left(t, &mut w, p) => {
+                        eprintln!("レッドストーン: 動いている途中のまま残っていた物を戻した {p:?}（{}） {}", super::dim::name(d), state::name(&shared.blocks, w.get(p)));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -540,8 +566,12 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
                 send_block(sessions, out, p, c.get(p));
             }
         }
-        let Wd { writes, fx, late, shown, cache, .. } = w;
+        for (p, be) in std::mem::take(&mut g.late_be) {
+            out.broadcast(sessions, &super::blocks::block_actor_data(p, &be), None);
+        }
+        let Wd { writes, fx, late, shown, bes, cache, .. } = w;
         g.cache = cache;
+        write_bes(&c, bes);
         // 同じ tick に先に書いた値（BDS は先にこれを送り、キャパシタで戻った値を次の eval で送る）
         for p in &late {
             if let Some(&r) = shown.get(p) {
@@ -585,6 +615,13 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
     }
     if g.logged.len() > 10_000 {
         g.logged.retain(|_, &mut at| at > now);
+    }
+}
+
+/// tick の間にためたブロックエンティティを書く。ブロック（writes）より先に書く（前と同じ順）
+fn write_bes(c: &BCtx, bes: kind::Map<P, Option<Compound>>) {
+    if !bes.is_empty() {
+        watch::rs_quiet(|| c.w.set_block_entities(bes.into_iter().collect(), &c.shared.blocks, c.shared.fallback_block));
     }
 }
 
@@ -774,7 +811,7 @@ pub fn on_use(sessions: &HashMap<ConnId, Session>, shared: &Shared, out: &mut Ou
     let mut guard = RS[super::dim::idx(super::dim::current())].lock().unwrap();
     let g = &mut *guard;
     let none: kind::Set<(i32, i32)> = Default::default();
-    let mut w = Wd { c: &c, cache: Default::default(), writes: vec![], late: Default::default(), shown: Default::default(), fx: vec![], active: &none };
+    let mut w = Wd { c: &c, cache: Default::default(), writes: vec![], late: Default::default(), shown: Default::default(), bes: Default::default(), fx: vec![], active: &none };
     let r = g.e.on_use(t, &mut w, p);
     for f in std::mem::take(&mut w.fx) {
         if let Fx::Sound(name, q, d) = f {
@@ -832,16 +869,16 @@ fn flush_dim(shared: &Shared, tb: &Tab, d: i32) {
         return;
     }
     let none: kind::Set<(i32, i32)> = Default::default();
-    let mut w = Wd { c: &c, cache: Default::default(), writes: vec![], late: Default::default(), shown: Default::default(), fx: vec![], active: &none };
+    let mut w = Wd { c: &c, cache: Default::default(), writes: vec![], late: Default::default(), shown: Default::default(), bes: Default::default(), fx: vec![], active: &none };
     // 最後の回路の tick のあとに起きた外からの変化（作物が伸びた・入れ物の中身が変わった など）も、回路へ渡してから保存する。
     // 渡さないと、オブザーバー・コンパレーターがその 1 回を見落とし、装置が止まったまま残る
     let mut changes = watch::rs_take(d);
-    for (p, old, new) in &mut changes {
+    for (p, old, new, _) in &mut changes {
         if *old != u32::MAX {
             *new = g.e.replaced(&tb.t, &mut w, *p, *old, *new);
         }
     }
-    for (p, old, new) in changes {
+    for (p, old, new, _) in changes {
         if g.near(&c, &tb.relevant, p, old, new) {
             let (o, n) = if old == u32::MAX { (0, 0) } else { (old, new) };
             g.e.changed(&tb.t, &mut w, p, o, n, g.last);
@@ -850,12 +887,17 @@ fn flush_dim(shared: &Shared, tb: &Tab, d: i32) {
     // 動きを終わらせる。ピストンが壊した物は、ここでは落とせないので起きたあとに落とす（前は捨てていて、物が消えた）
     g.e.finish_moves(&tb.t, &mut w);
     for f in std::mem::take(&mut w.fx) {
-        if let Fx::Drop(p, r, be) = f {
-            g.drops.push((p, r, be));
+        match f {
+            Fx::Drop(p, r, be) => g.drops.push((p, r, be)),
+            // save hold のあとも遊んでいる人へは、次の tick に送る（前は送らず、画面では動いている途中のまま残った）
+            Fx::Be(p, be) => g.late_be.push((p, be)),
+            _ => {}
         }
     }
     let s = g.e.save_text(&tb.t, &mut w);
+    write_bes(&c, std::mem::take(&mut w.bes));
     let writes = std::mem::take(&mut w.writes);
+    g.late_send.extend(writes.iter().map(|(p, _)| (g.last + 1, *p)));
     if !writes.is_empty() {
         watch::rs_quiet(|| c.w.set_blocks(&writes, &shared.blocks, shared.air, shared.fallback_block));
     }
@@ -982,7 +1024,8 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
                     }
                     let r = c.get([x, y, z]);
                     if r != shared.air {
-                        v.extend(shared.tables.boxes(r, shared.air).iter().map(|bx| [x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]]));
+                        // 柵・板ガラスの腕も（体の当たりと同じ箱）
+                        v.extend(physics::shape_with(shared, &mut |q| c.get(q), [x, y, z], r).iter().map(|bx| [x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]]));
                     }
                 }
             }
@@ -1061,9 +1104,7 @@ fn shove(c: &BCtx, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out
                             continue;
                         }
                         let cell = [x, y, z];
-                        let full = [[0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0]];
-                        let boxes: &[[f32; 6]] = shared.tables.blocks.get(&rid).map(|b| &b.boxes[..]).unwrap_or(&full);
-                        for bx in boxes {
+                        for bx in physics::clip_with(shared, &mut |q| c.get(q), cell, rid) {
                             let (l, u) = ([0, 1, 2].map(|i| cell[i] as f32 + bx[i]), [0, 1, 2].map(|i| cell[i] as f32 + bx[i + 3]));
                             if !(0..3).all(|i| blo[i] < u[i] - 1e-4 && bhi[i] > l[i] + 1e-4) {
                                 continue;

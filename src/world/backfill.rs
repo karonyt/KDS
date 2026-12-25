@@ -77,6 +77,11 @@ pub fn made_by_old_kds(c: &kwf::Chunk) -> bool {
     old && biomes
 }
 
+/// KDS が作ったチャンクか（版は問わない）。BDS のチャンクには 0x3b〜0x40 のどれかが必ずある
+pub fn made_by_kds(c: &kwf::Chunk) -> bool {
+    c.entries.iter().any(|e| e.tag == bedrock::TAG_DATA3D) && !c.entries.iter().any(|e| (0x3b..=0x40).contains(&e.tag))
+}
+
 /// 足すチャンクなら、当てる生成ルール
 pub fn wanted(dim: i32, c: &kwf::Chunk) -> Option<&'static PackFeat> {
     if !matches!(dim, 1 | 2) || !made_by_old_kds(c) || !on(dim) {

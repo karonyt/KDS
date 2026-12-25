@@ -15,8 +15,10 @@
 //! チャンクで切った箱ごとに、真ん中の 1 列（tools/fortress-spots/aabb.py と同じ作り。要塞と同じく <ワールド>/outpost-spots.txt）。
 //! 資源5 の記録で、塔の箱（例 x529〜544・z2673〜2688・y184〜205）をチャンクで切った 4 つの真ん中が (536,2680)・(544,2680)・
 //! (536,2688)・(544,2688) で、wiki の「8 ブロック東・南・南東の 4 列」と合う。
-//! 表が無く KDS が新しく作ったワールド（kwf.json の source "new"。資源4 は 12/15 に作り直し）は、地形生成の前哨基地の部品から同じ形で列を出す
-//! （worldgen::server::OUTPOST_SPOTS）。表のある鯖で、移ったあと KDS が新しく作った前哨基地は湧かない（どのチャンクが移る前のものか分からないため）。
+//! KDS が作った前哨基地は、地形生成の前哨基地の部品から同じ形で列を出す（worldgen::server::OUTPOST_SPOTS）:
+//! - 表が無く、KDS が新しく作ったワールド（kwf.json の source "new"。資源4 は 12/15 に作り直し）は、どのチャンクも。
+//! - 表のある鯖（BDS から移ったワールド）は、表に無いチャンクのうち KDS が作った物だけ（移る前の BDS のチャンクは、チャンクの記録の種類で
+//!   見分けられる。source.rs made_by_kds）。12/24 まではここで湧かせておらず、移ったあとにできた前哨基地は略奪者が 0 だった（#1560）。
 //!
 //! 試し方はネザー要塞と同じ（チャンクごとに 1 tick 11/4000・いちばん近い人の番・24〜44 ブロック・まわり 9×9 チャンクの敵 17 未満・平和では湧かない）。
 
@@ -59,7 +61,7 @@ fn spots(shared: &Shared) -> Option<&'static Spots> {
 }
 
 /// KDS が新しく作ったワールドか（<ワールド>/kwf.json の "source" が "new"。karo-world reset・空のフォルダから作ったもの）
-fn new_world(shared: &Shared) -> bool {
+pub(super) fn new_world(shared: &Shared) -> bool {
     static NEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *NEW.get_or_init(|| {
         let Some(dir) = shared.players_dir.parent() else { return false };
@@ -74,7 +76,8 @@ pub(super) fn find_y(t: &mut Terrain, sh: &Shared, x: i32, z: i32, y0: i32, y1: 
     let cells = [(0, 0), (-1, 0), (0, -1), (-1, -1)];
     let mut y = y1;
     while y >= y0 {
-        let clear = cells.iter().all(|&(dx, dz)| t.passable(sh, [x + dx, y, z + dz]) && t.passable(sh, [x + dx, y + 1, z + dz]));
+        // 足のマスの雪の層は空と同じに見る（spawn::stand）
+        let clear = cells.iter().all(|&(dx, dz)| (t.passable(sh, [x + dx, y, z + dz]) || super::spawn::snow_top(t, sh, [x + dx, y, z + dz]).is_some()) && t.passable(sh, [x + dx, y + 1, z + dz]));
         if clear {
             let below = [x, y - 1, z];
             if t.standable(sh, below) && super::spawn::floor_ok(t, sh, below) {
@@ -91,12 +94,14 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
     if difficulty == 0 || m.spawn_full() {
         return;
     }
-    // 表のある鯖（BDS から移ったワールド）は表だけ。表が無く、KDS が新しく作ったワールド（kwf.json の source が "new"。資源4 など）は
-    // 地形生成の前哨基地。どちらでもない鯖（表を置いていない移ったワールド）は湧かせない（地形生成の場所が昔の地形と合う保証が無い）
+    // 表のある鯖（BDS から移ったワールド）は、表と、表に無いチャンクのうち KDS が作った前哨基地。表が無く、KDS が新しく作ったワールド
+    // （kwf.json の source が "new"。資源4 など）は地形生成の前哨基地。どちらでもない鯖（表を置いていない移ったワールド）は湧かせない
+    // （地形生成の場所が昔の地形と合う保証が無い）
     let sp = spots(shared);
     if sp.is_none() && !new_world(shared) {
         return;
     }
+    let made_by_kds = |cx: i32, cz: i32| sp.is_none() || shared.world().and_then(|w| w.made_by_kds(cx, cz, &shared.blocks, shared.fallback_block)).unwrap_or(false);
     let reach = if tick_dist <= 4 { 44.0f32 } else { 128.0 };
     let r = ((reach as i32 + 15) >> 4).min(tick_dist);
     let chance = 1.0 - (1.0f32 - 11.0 / 4000.0).powi(10);
@@ -108,18 +113,16 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
         for cx in pcx - r..=pcx + r {
             for cz in pcz - r..=pcz + r {
                 // 地形生成の場所は別のスレッドで調べる。くじに当たる前から頼んでおく（当たったときに答えがあるように）
-                let made = if sp.is_none() { crate::worldgen::server::OUTPOST_SPOTS.get(cx, cz) } else { None };
+                let old = sp.and_then(|s| s.by_chunk.get(&(cx, cz)));
+                let made = if old.is_none() { crate::worldgen::server::OUTPOST_SPOTS.get(cx, cz) } else { None };
                 if rng.f32() >= chance {
                     continue;
                 }
-                let list = match sp {
-                    Some(sp) => match sp.by_chunk.get(&(cx, cz)) {
-                        Some(l) => l.clone(),
-                        None => continue,
-                    },
+                let list = match old {
+                    Some(l) => l.clone(),
                     None => made.unwrap_or_default(),
                 };
-                if list.is_empty() {
+                if list.is_empty() || (old.is_none() && !made_by_kds(cx, cz)) {
                     continue;
                 }
                 let mid = [cx as f32 * 16.0 + 8.0, p.feet[1], cz as f32 * 16.0 + 8.0];
@@ -129,7 +132,7 @@ pub fn spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[Playe
                 }
                 let [x, z, y0, y1] = list[(rng.next() % list.len() as u64) as usize];
                 let Some(y) = find_y(&mut m.terrain, shared, x, z, y0.max(-63), y1.min(318)) else { continue };
-                let at = [x as f32, y as f32, z as f32];
+                let at = [x as f32, y as f32 + super::spawn::snow_top(&mut m.terrain, shared, [x, y, z]).unwrap_or(0.0), z as f32];
                 let near = all.iter().map(|q| d2(q, at)).fold(f32::MAX, f32::min);
                 if near < 24.0 * 24.0 || near > reach * reach {
                     continue;

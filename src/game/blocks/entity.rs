@@ -28,6 +28,24 @@ pub fn be_id(n: &str) -> Option<&'static str> {
     })
 }
 
+/// ブロックエンティティの id → その入れ物の既定のブロックの名前（be_id の逆。向き・色・罠かどうかは id からは分からない）
+pub fn block_of_be(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "Chest" => "chest",
+        "Barrel" => "barrel",
+        "Furnace" => "furnace",
+        "BlastFurnace" => "blast_furnace",
+        "Smoker" => "smoker",
+        "Dispenser" => "dispenser",
+        "Dropper" => "dropper",
+        "Hopper" => "hopper",
+        "Crafter" => "crafter",
+        "BrewingStand" => "brewing_stand",
+        "ShulkerBox" => "undyed_shulker_box",
+        _ => return None,
+    })
+}
+
 /// ワールドに書く id（独自ブロックの入れ物は BDS 1.26.70.3 と同じ DataDriven。中では BlockContainer<数> で区別する）
 pub fn saved_id(id: &str) -> &str {
     if id.starts_with("BlockContainer") {

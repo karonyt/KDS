@@ -51,6 +51,8 @@ pub const RANDOM_TICK_X256: u32 = 640;
 const SCHED_CAP: usize = 1024;
 /// 1 tick に見る「変わった位置」の上限。
 const CHANGE_CAP: usize = 2048;
+/// 1 tick に見直す「落ちるのを待っている物」の上限（もう下が埋まっている物も多い）
+const FALL_LOOK: usize = 1024;
 /// チャンクが無い位置（読めない）。何も流れ込まない・壊せない。
 pub const UNLOADED: u32 = u32::MAX - 7;
 
@@ -71,6 +73,22 @@ pub struct Queue {
     /// 予約が変わったチャンク（保存のとき書き直す）
     pub dirty: HashSet<(i32, i32)>,
     pub len: usize,
+    pub falls: Falls,
+}
+
+/// 落ちるのを待っている砂・砂利・コンクリートパウダー・雪の層（fall.rs の neighbour が入れる）。
+/// 統合版は、隣が変わった砂を 2 tick 後の予約にし、予約は人の近く（tick-distance）のチャンクだけで動かす。残りはチャンクの記録に
+/// 書かれて、近くに人が来るまで待つ（BDS の作ったワールドの記録で確かめた。1024 チャンクのうち 63 に、砂と砂利の予約が
+/// 15,207 個残っていた。12/25）。前の KDS は、読み込んであるチャンクなら遠くでもその場で落としていた
+#[derive(Default)]
+pub struct Falls {
+    /// 人の近くでないチャンクの分。近くに入ったら line へ移す
+    asleep: HashMap<(i32, i32), HashSet<([i32; 3], u32)>>,
+    /// 1 tick の上限を超えた分（先に入った順）
+    line: VecDeque<([i32; 3], u32)>,
+    lined: HashSet<([i32; 3], u32)>,
+    /// この tick に落とし始めた数
+    pub begun: usize,
 }
 
 impl Queue {
@@ -115,15 +133,57 @@ impl Queue {
         out
     }
 
-    /// 全部の予約（位置, ブロック, 時刻）をチャンクごとに。
-    pub fn by_chunk(&self) -> HashMap<(i32, i32), Vec<([i32; 3], u32, u64)>> {
+    /// 全部の予約（位置, ブロック, 時刻）をチャンクごとに。落ちるのを待つ物も入れる（統合版の予約と同じ 2 tick 後）。
+    pub fn by_chunk(&self, now: u64) -> HashMap<(i32, i32), Vec<([i32; 3], u32, u64)>> {
         let mut m: HashMap<(i32, i32), Vec<([i32; 3], u32, u64)>> = HashMap::new();
         for (&t, v) in &self.due {
             for &(p, rid) in v {
                 m.entry((p[0] >> 4, p[2] >> 4)).or_default().push((p, rid, t));
             }
         }
+        for &(p, rid) in self.falls.line.iter().chain(self.falls.asleep.values().flatten()) {
+            m.entry((p[0] >> 4, p[2] >> 4)).or_default().push((p, rid, now + 2));
+        }
         m
+    }
+
+    /// 落ちるのは、近くに人が来てから
+    pub fn fall_later(&mut self, p: [i32; 3], rid: u32) {
+        let c = (p[0] >> 4, p[2] >> 4);
+        if self.falls.asleep.entry(c).or_default().insert((p, rid)) {
+            self.dirty.insert(c);
+        }
+    }
+
+    /// 落ちるのは、次の tick から順に
+    pub fn fall_next(&mut self, p: [i32; 3], rid: u32) {
+        if self.falls.lined.insert((p, rid)) {
+            self.falls.line.push_back((p, rid));
+            self.dirty.insert((p[0] >> 4, p[2] >> 4));
+        }
+    }
+
+    fn take_fall(&mut self) -> Option<([i32; 3], u32)> {
+        let x = self.falls.line.pop_front()?;
+        self.falls.lined.remove(&x);
+        self.dirty.insert((x.0[0] >> 4, x.0[2] >> 4));
+        Some(x)
+    }
+
+    /// tick の始め: 近くに入ったチャンクの分を、低い物から順番の列へ
+    fn wake_falls(&mut self, near: &[(i32, i32)]) {
+        self.falls.begun = 0;
+        if self.falls.asleep.is_empty() {
+            return;
+        }
+        for c in near {
+            let Some(v) = self.falls.asleep.remove(c) else { continue };
+            let mut v: Vec<([i32; 3], u32)> = v.into_iter().collect();
+            v.sort_unstable_by_key(|x| (x.0[1], x.0, x.1));
+            for (p, rid) in v {
+                self.fall_next(p, rid);
+            }
+        }
     }
 }
 
@@ -138,6 +198,8 @@ pub struct Tk<'a> {
     pub rng: &'a mut Rng,
     pub q: &'a mut Queue,
     pub now: u64,
+    /// 動かしているチャンク（人の tick-distance の中と /tickingarea。並べてある）。None なら見分けない（道具・発射装置など）
+    pub near: Option<&'a [(i32, i32)]>,
     /// この tick で読んだブロック（同じ位置を何度も読むので）
     cache: HashMap<[i32; 3], (u32, u32)>,
     /// 送る UpdateBlock（位置, ブロック, レイヤー）
@@ -152,7 +214,12 @@ pub struct Tk<'a> {
 
 impl<'a> Tk<'a> {
     pub fn new(sh: &'a Shared, w: &'a KwfWorld, sessions: &'a mut HashMap<ConnId, Session>, out: &'a mut Outbox, ents: &'a mut Entities, rng: &'a mut Rng, q: &'a mut Queue, now: u64) -> Self {
-        Self { sh, w, k: kind::kinds(sh), sessions, out, ents, rng, q, now, cache: HashMap::new(), sends: vec![], extra: vec![], n_set: 0, kc: 0, ksrc: serde_json::Value::Null }
+        Self { sh, w, k: kind::kinds(sh), sessions, out, ents, rng, q, now, near: None, cache: HashMap::new(), sends: vec![], extra: vec![], n_set: 0, kc: 0, ksrc: serde_json::Value::Null }
+    }
+
+    /// p のチャンクを動かしているか
+    pub fn ticks(&self, p: [i32; 3]) -> bool {
+        self.near.is_none_or(|n| n.binary_search(&(p[0] >> 4, p[2] >> 4)).is_ok())
     }
 
     pub fn layers(&mut self, p: [i32; 3]) -> (u32, u32) {
@@ -438,7 +505,17 @@ impl Ticker {
                 budget -= 1;
             }
         }
+        self.q.wake_falls(&near);
         let mut tk = Tk::new(shared, w, sessions, out, ents, rng, &mut self.q, now);
+        tk.near = Some(&near);
+        // 0. 前の tick に落としきれなかった砂など・近くに入ったチャンクで待っていた砂など
+        for _ in 0..FALL_LOOK {
+            if fall::full(&tk) {
+                break;
+            }
+            let Some((p, rid)) = tk.q.take_fall() else { break };
+            fall::again(&mut tk, p, rid);
+        }
         // 1. 予約 tick
         let due = tk.q.take_due(now, SCHED_CAP);
         let n_sched = due.len();
@@ -543,7 +620,9 @@ impl Ticker {
         let k = kind::kinds(shared);
         let n = mine.len();
         for (p, rid, delay) in mine {
-            if save::handled(k, rid) {
+            if save::falls(k, rid) {
+                self.q.fall_later(p, rid);
+            } else if save::handled(k, rid) {
                 self.q.schedule(p, rid, self.now, delay);
             }
         }
@@ -566,7 +645,7 @@ impl Ticker {
                 self.load_chunk(shared, w, c);
             }
         }
-        let by = self.q.by_chunk();
+        let by = self.q.by_chunk(self.now);
         let mut n = 0;
         for c in dirty {
             let mine = by.get(&c).map(|v| v.as_slice()).unwrap_or(&[]);
@@ -1068,11 +1147,17 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], mut changed: [i32; 3]) {
             if crate::game::blocks::state::get_s(&tk.sh.blocks, a, "torch_facing_direction") == Some("unknown") {
                 tk.support(q, changed);
             } else if script.is_some() {
-                // スクリプトで置いた柵・塀・板ガラス・格子・柵のゲートは、置いた時点で隣とつながる（BDS 1.26.70.3 12/23・bp/KaroSup。
+                // スクリプトで置いた柵・塀・板ガラス・格子・柵のゲート・階段の角は、置いた時点で隣とつながる（BDS 1.26.70.3 12/23・bp/KaroSup。
                 // 支えの要らない物なので、壊れることはない。コマンドの分は cmd_blocks::reshape_changes）
                 let n = crate::game::blocks::state::short(&tk.sh.blocks, a);
                 let has = |k| crate::game::blocks::state::has(&tk.sh.blocks, a, k);
-                if n == "fence" || n.ends_with("_fence") || n.ends_with("fence_gate") || has("wall_post_bit") || has("minecraft:connection_north") && !matches!(n, "fire" | "soul_fire" | "chorus_plant") {
+                if n == "chorus_plant" {
+                    // コーラスの茎も置いた時点で隣とつながる（BDS 1.26.70.3 12/25・bp/KaroShpA。支えは、隣が変わった時に見る）
+                    let d = crate::game::blocks::place::Ctx::new(tk.sh).map_or(a, |c| crate::game::blocks::place::derive(&c, q, a));
+                    if d != a {
+                        tk.set(q, d);
+                    }
+                } else if n == "fence" || n.ends_with("_fence") || n.ends_with("fence_gate") || has("wall_post_bit") || has("minecraft:corner") || has("minecraft:connection_north") && !matches!(n, "fire" | "soul_fire") {
                     tk.support(q, changed);
                 }
             }
@@ -1089,14 +1174,15 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], mut changed: [i32; 3]) {
             }
             support = false;
         }
-        K::Falling => fall::neighbour(tk, q, a),
+        K::Falling => {
+            if fall::neighbour(tk, q, a) {
+                return;
+            }
+        }
         // 雪の層も下が無くなると落ちる（BDS 1.26.70.3 12/22・bp/Tickph: 宙に置いた雪は falling_block になって落ち、床に積もった）
         // 載っていられる床（海草・落ち葉・ヒカリゴケなど、体の通る物も）なら落ちない（12/23・bp/KaroSmF）
         K::Snow => {
-            if !crate::game::blocks::place::Ctx::new(tk.sh).is_some_and(|c| crate::game::blocks::place::can_stay(&c, q, a)) {
-                fall::neighbour(tk, q, a);
-            }
-            if tk.get(q) != a {
+            if !fall::snow_stays(tk, q, a) && fall::neighbour(tk, q, a) {
                 return;
             }
         }
@@ -1105,7 +1191,11 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], mut changed: [i32; 3]) {
         K::FrostedIce if q == changed => frost::wake(tk, q, a),
         // 置いたとき、時刻に合わなければ少しあとに開く・閉じる（BDS 1.26.70.3 12/22・bp/Ticknt3: 夜に置いた閉じた花 9 本が 4 tick 後に開いた）
         K::Eyeblossom if q == changed => tk.schedule_once(q, a, 4),
-        K::Powder(c) => fall::powder(tk, q, a, c),
+        K::Powder(c) => {
+            if fall::powder(tk, q, a, c) {
+                return;
+            }
+        }
         K::Farmland | K::Path => nature::farmland_neighbour(tk, q),
         // 水が無くなったサンゴ: 草は 4 tick・ブロックは 40 tick あとに死ぬ。扇は死なない
         K::Coral(true) => nature::coral_dry(tk, q, a),
@@ -1284,5 +1374,111 @@ mod tests {
         }
         assert_eq!(q.take_due(21, 3).len(), 3);
         assert_eq!(q.take_due(21, 3).len(), 2);
+    }
+
+    /// 空気だけのチャンク（y 64〜79）を cxs に置いた世界
+    fn air_world(tag: &str, cxs: &[i32]) -> (Shared, std::path::PathBuf) {
+        let _ = crate::data::vanilla();
+        let mut sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let root = std::env::temp_dir().join(format!("karo-tick-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("region")).unwrap();
+        std::fs::write(root.join("kwf.json"), r#"{"format":"kwf","version":1,"source":"new"}"#).unwrap();
+        let w = KwfWorld::open(&root, &sh.blocks).unwrap();
+        for &x in cxs {
+            assert!(w.install_generated(crate::world::bedrock::ChunkPos { x, z: 0, dim: 0 }, vec![(4, vec![sh.air; 4096], None)], vec![0; 512], &sh.blocks, sh.fallback_block));
+        }
+        sh.worlds = (0..crate::game::dim::SLOTS).map(|s| w.in_dim(crate::game::dim::of_slot(s))).collect();
+        (sh, root)
+    }
+
+    /// 1 人だけいる世界で Ticker を回す
+    struct Run {
+        ss: HashMap<ConnId, Session>,
+        out: Outbox,
+        ents: Entities,
+        rng: Rng,
+        now: u64,
+    }
+
+    impl Run {
+        fn new(x: f32) -> Self {
+            let mut s = Session::new(7, [x, 71.62, 8.5]);
+            s.state = State::InGame;
+            Self { ss: HashMap::from([(1, s)]), out: Outbox::new(), ents: Entities::default(), rng: Rng::seeded(5), now: 0 }
+        }
+        fn go(&mut self, t: &mut Ticker, sh: &Shared, n: u64) {
+            for _ in 0..n {
+                self.now += 1;
+                t.tick(&mut self.ss, sh, &mut self.out, &mut self.ents, &mut self.rng, self.now);
+            }
+        }
+    }
+
+    /// 下が空いた砂は、人の近くのチャンクでだけ落ちる。遠い分は予約の記録に残り、入れ替えのあとでも、近くに人が来ると落ちる
+    #[test]
+    fn far_sand_waits_for_someone() {
+        let (sh, root) = air_world("far", &[0, 9]);
+        let w = sh.world().unwrap();
+        let id = |n: &str| sh.blocks.default_of(n).unwrap().network_hash;
+        let (sand, stone) = (id("minecraft:sand"), id("minecraft:stone"));
+        let set = |p, r| assert!(w.set_block(p, r, &sh.blocks, sh.air, sh.fallback_block));
+        let at = |p| w.block_at(p, &sh.blocks, sh.air, sh.fallback_block).unwrap();
+        let (near, far) = ([8, 71, 8], [152, 71, 8]);
+        for p in [near, far] {
+            set(add(p, [0, -1, 0]), stone);
+            set(p, sand);
+        }
+        let (mut t, mut r) = (Ticker::default(), Run::new(8.5));
+        r.go(&mut t, &sh, 3);
+        assert_eq!((at(near), at(far), r.ents.mobs.falling.len()), (sand, sand, 0), "下に石があれば落ちない");
+        for p in [near, far] {
+            set(add(p, [0, -1, 0]), sh.air);
+        }
+        r.go(&mut t, &sh, 3);
+        assert_eq!((at(near), at(far), r.ents.mobs.falling.len()), (sh.air, sand, 1), "近い方だけ落ちる");
+        t.save(&sh, w);
+        // 次の本体: 遠いままなら落ちず、近くに来たら落ちる
+        let (mut t, mut r) = (Ticker::default(), Run::new(8.5));
+        r.go(&mut t, &sh, 5);
+        assert_eq!((at(far), r.ents.mobs.falling.len()), (sand, 0));
+        r.ss.get_mut(&1).unwrap().position[0] = 152.5;
+        r.go(&mut t, &sh, 5);
+        assert_eq!((at(far), r.ents.mobs.falling.len()), (sh.air, 1));
+        // 落ちたら予約も消える
+        t.save(&sh, w);
+        let pos = crate::world::bedrock::ChunkPos { x: 9, z: 0, dim: 0 };
+        assert!(w.chunk_record(pos, save::TAG_PENDING_TICKS, &sh.blocks, sh.fallback_block).is_none_or(|x| x.is_empty()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// いっぺんに支えを失った砂は、1 tick に落とし始める数を抑えて、残りは次の tick から全部落ちる
+    #[test]
+    fn many_falls_are_spread() {
+        let (sh, root) = air_world("many", &[0]);
+        let w = sh.world().unwrap();
+        let id = |n: &str| sh.blocks.default_of(n).unwrap().network_hash;
+        let (sand, stone) = (id("minecraft:sand"), id("minecraft:stone"));
+        let cells: Vec<[i32; 3]> = (0..16).flat_map(|x| (0..16).map(move |z| [x, 75, z])).collect();
+        let put = |y: i32, r: u32| {
+            for p in &cells {
+                assert!(w.set_block([p[0], y, p[2]], r, &sh.blocks, sh.air, sh.fallback_block));
+            }
+        };
+        put(74, stone);
+        put(75, sand);
+        let (mut t, mut r) = (Ticker::default(), Run::new(8.5));
+        r.go(&mut t, &sh, 3);
+        put(74, sh.air);
+        let left = || cells.iter().filter(|p| w.block_at(**p, &sh.blocks, sh.air, sh.fallback_block) == Some(sand)).count();
+        let mut seen = vec![];
+        for _ in 0..4 {
+            r.go(&mut t, &sh, 1);
+            seen.push(left());
+        }
+        assert_eq!(seen, [156, 56, 0, 0]);
+        assert_eq!(r.ents.mobs.falling.len(), 256);
+        assert!(t.q.falls.line.is_empty() && t.q.falls.lined.is_empty() && t.q.falls.asleep.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

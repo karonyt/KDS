@@ -26,6 +26,7 @@ pub mod cmd_parse;
 pub mod cmd_score;
 pub mod cmd_syntax;
 pub mod combat;
+pub mod conduit;
 pub mod dim;
 pub mod dimension;
 pub mod moving;

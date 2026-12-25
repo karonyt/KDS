@@ -27,12 +27,14 @@ pub enum Kind {
     Bell,
     /// 仕事場のブロック（職業 = Variant）
     Job(i32),
-    /// カメの卵（ひびが進んで孵る。newmob.rs）
+    /// カメの卵（ゾンビの仲間が踏みに行く。ひびが進んで孵るのは ticking/plants.rs）
     TurtleEgg,
     /// ジュークボックス（オウムが踊る。tame.rs）
     Jukebox,
     /// 焚き火（食べ物を焼く。campfire.rs）
     Campfire,
+    /// クリーキングの心臓（heart.rs）
+    Heart,
 }
 
 impl Kind {
@@ -52,6 +54,7 @@ impl Kind {
             "bell" => Kind::Bell,
             "jukebox" => Kind::Jukebox,
             "campfire" | "soul_campfire" => Kind::Campfire,
+            "creaking_heart" => Kind::Heart,
             n => Kind::Job(super::villager::job_of_block(n)?),
         })
     }
@@ -170,6 +173,11 @@ impl Spots {
             .filter(|((d, p), k)| *d == dim && f(**k) && (p[0] as f32 + 0.5 - c[0]).powi(2) + (p[2] as f32 + 0.5 - c[2]).powi(2) <= r * r && (p[1] as f32 - c[1]).abs() <= dy)
             .map(|((_, p), k)| (*p, *k))
             .collect()
+    }
+
+    /// その種類の全部（次元と位置）
+    pub fn all(&self, kind: Kind) -> Vec<(i32, P)> {
+        self.at.iter().filter(|(_, k)| **k == kind).map(|(at, _)| *at).collect()
     }
 
     /// その場所の種類。チャンクをまだ調べていなければ None（分からない）

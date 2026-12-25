@@ -35,6 +35,7 @@ const PIGLIN: u32 = 64;
 const WITHER: u32 = 128;
 const PREY_FISH: u32 = 256; // イカ・魚・オタマジャクシ（水の中）
 const SEA_FOE: u32 = 512; // ドラウンド・ガーディアン（水の中）
+const HOGLIN: u32 = 1024; // 大人のホグリン（hoglin_huntable）
 
 /// 探し方: 相手・広さ・見えないといけない・見つける割合（10 tick に 1 回のうち。attack_interval の平均から）
 #[derive(Clone, Copy)]
@@ -60,6 +61,7 @@ fn class_of(d: &MobDef) -> u32 {
     on(d.id == "minecraft:turtle", TURTLE);
     on(fam("piglin"), PIGLIN);
     on(fam("wither"), WITHER);
+    on(d.id == "minecraft:hoglin", HOGLIN);
     on(fam("squid") || fam("fish") || fam("tadpole"), PREY_FISH);
     on(fam("drowned") || fam("guardian") || fam("guardian_elder"), SEA_FOE);
     c
@@ -71,6 +73,7 @@ fn hunt_of(id: &str) -> Option<Hunt> {
         "skeleton" | "stray" | "bogged" | "parched" => h(GOLEM | TURTLE, 16.0, 1.0),
         "wither_skeleton" => h(PIGLIN | GOLEM | TURTLE, 16.0, 1.0),
         "piglin_brute" => h(WITHER, 12.0, 1.0),
+        "piglin" => h(WITHER | HOGLIN, 16.0, 1.0),
         "spider" | "cave_spider" => h(GOLEM | SNOW, 16.0, 0.1),
         "breeze" => h(GOLEM, 24.0, 1.0),
         "silverfish" => h(GOLEM | SNOW, 8.0, 0.2),
@@ -137,8 +140,9 @@ pub fn revenge(m: &mut Mobs, by: u64, to: u64, out: &mut Outbox, rng: &mut Rng) 
         }
         return;
     }
-    // 人と戦っている間は乗り換えない
-    if t.ai.target.is_some() {
+    // 人と戦っている間は乗り換えない。ウィッチだけは、仲間の薬の巻き添えになると、人を放ってそのウィッチと薬を投げ合う（witch.json の hurt_by_target は
+    // 人を狙うより先。BDS 1.26.70.3 12/24 bp/KaroCs2: 4 体で人を囲ませて 420 tick、人に薬の効果が付いたのは 1〜5 回。前の KDS は 23〜24 回）
+    if t.ai.target.is_some_and(|id| t.def().id != super::witch::ID || mob_of(id).is_some()) {
         return;
     }
     ai::on_hurt(t, Some(id_of(by)), rng);
@@ -149,7 +153,7 @@ pub fn revenge(m: &mut Mobs, by: u64, to: u64, out: &mut Outbox, rng: &mut Rng) 
 
 fn view(t: &Mob) -> PlayerView {
     let e = t.eye();
-    PlayerView { id: id_of(t.rid), rid: t.rid, feet: t.pos, eye: e, yaw: t.yaw, pitch: 0.0, targetable: true, view_blocks: 64.0, pumpkin: false, dim: t.dim, held: String::new(), sleeping: None, invisible: false, armor: 0, half: t.def().width * t.scale() / 2.0 }
+    PlayerView { id: id_of(t.rid), rid: t.rid, feet: t.pos, eye: e, yaw: t.yaw, pitch: 0.0, targetable: true, view_blocks: 64.0, pumpkin: false, dim: t.dim, held: String::new(), sleeping: None, invisible: false, armor: 0, half: t.def().width * t.scale() / 2.0, tall: t.size().1, gold: false, guarded: false, trading: None, sneaking: false, skull: 0 }
 }
 
 fn set_foe(m: &mut Mobs, h: u64, prey: u64) {
@@ -157,6 +161,15 @@ fn set_foe(m: &mut Mobs, h: u64, prey: u64) {
     if let Some(x) = m.list.get_mut(&h) {
         x.ai.foe = Some(Box::new([v]));
     }
+}
+
+/// h に prey を狙わせる（ウィッチが襲撃の仲間へ薬を投げる: witch.rs）
+pub(super) fn aim(m: &mut Mobs, h: u64, prey: u64) {
+    set_foe(m, h, prey);
+    let Some(x) = m.list.get_mut(&h).filter(|x| x.ai.foe.is_some()) else { return };
+    x.ai.target = Some(id_of(prey));
+    x.ai.goal = None;
+    x.ai.path.clear();
 }
 
 fn d2(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -249,7 +262,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
         }
         x.ai.x.touch = touch;
         if let Some((_, r, at)) = step {
-            super::newmob::warden_hear(x, at, Some(id_of(r)), false);
+            super::newmob::warden_hear(x, at, Some(id_of(r)), false, out);
         }
         let top = x.ai.x.anger.iter().max_by_key(|a| a.1).filter(|a| a.1 >= 80).and_then(|a| mob_of(a.0));
         if let Some(r) = top {
@@ -282,7 +295,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
             if c == 0 || t.dead.is_some() || t.health <= 0.0 {
                 return None;
             }
-            let c = if t.is_baby() { c & !VILLAGER } else { c & !(VILLAGER_BABY | TURTLE) };
+            let c = if t.is_baby() { c & !(VILLAGER | HOGLIN) } else { c & !(VILLAGER_BABY | TURTLE) };
             Some((t.rid, t.pos, t.eye(), t.dim, c))
         })
         .collect();
@@ -295,6 +308,12 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
         let Some(hunt) = tab[x.def].1 else { continue };
         let (pos, eye, dim, cur) = (x.pos, x.eye(), x.dim, x.ai.target.and_then(mob_of));
         let id = x.def().id.as_str();
+        // ピグリン: 子は戦わない・ホグリンは狩りの休みでない間だけ（piglin.rs）
+        let pig = id == super::piglin::ID;
+        if pig && x.is_baby() {
+            continue;
+        }
+        let want = if pig && !super::piglin::hunts(x) { hunt.want & !HOGLIN } else { hunt.want };
         // 殴り返している間（怒り）は乗り換えない
         if cur.is_some_and(|c| !prey.iter().any(|t| t.0 == c && t.4 & hunt.want != 0)) || cur.is_none() && hunt.p < 1.0 && rng.f32() >= hunt.p {
             continue;
@@ -313,7 +332,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
         }
         // 近くに狙える人がいれば、そちらが先（近いほうを選ぶ）
         let man = players.iter().filter(|p| p.targetable && p.dim == dim).map(|p| d2(p.feet, pos)).fold(f32::MAX, f32::min);
-        let mut c: Vec<_> = prey.iter().filter(|t| t.0 != h && t.3 == dim && t.4 & hunt.want != 0).map(|t| (d2(t.1, pos), t)).filter(|t| t.0 <= hunt.r * hunt.r && t.0 < man).collect();
+        let mut c: Vec<_> = prey.iter().filter(|t| t.0 != h && t.3 == dim && t.4 & want != 0).map(|t| (d2(t.1, pos), t)).filter(|t| t.0 <= hunt.r * hunt.r && t.0 < man).collect();
         c.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut got = None;
         for (_, t) in c.into_iter().take(4) {
@@ -337,7 +356,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, play
                 _ => 14,
             };
             x.ai.attack_cd = x.ai.attack_cd.max(first);
-            send_to(out, &x.viewers, &mob_sound(if x.is_baby() { "mob.warning.baby" } else { "mob.warning" }, x.eye(), &x.def().id));
+            if !pig {
+                send_to(out, &x.viewers, &said(x, if x.is_baby() { "mob.warning.baby" } else { "mob.warning" }, x.eye()));
+            }
         }
         x.ai.target = Some(id_of(r));
         x.ai.goal = None;
@@ -366,7 +387,7 @@ pub fn think(m: &mut Mob, c: &mut ai::Ctx) -> bool {
         m.ai.target = None;
     }
     let Some(p) = m.ai.target.filter(|t| t & MARK != 0 || dolphin).and_then(|id| c.players.iter().find(|p| p.id == id && p.targetable)).cloned() else { return false };
-    // 水の中では高さも合わせて寄る（体の動きは mod.rs の swim_move）
+    // 水の中では高さも合わせて寄る（泳ぐのは swim.rs の follow）
     let reach = m.def().width / 2.0 + 0.8 + p.half;
     m.ai.look_at = Some(p.eye);
     if (p.feet[0] - m.pos[0]).abs() <= reach && (p.feet[2] - m.pos[2]).abs() <= reach && (p.feet[1] - m.pos[1]).abs() < 1.5 {

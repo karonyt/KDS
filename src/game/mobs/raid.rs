@@ -76,10 +76,6 @@ pub struct Raids {
     pending: Vec<(ConnId, [f32; 3], i32, u64, bool)>,
     /// パトロールの隊長（倒すと不吉な瓶）
     pub captains: HashSet<u64>,
-    /// 時間で消えるモブ（ヴェックス）: (rid, 消える tick)
-    pub timed: Vec<(u64, u64)>,
-    /// 牙の見た目（rid, 消す tick, 見ている人）
-    fangs: Vec<(u64, u64, HashSet<ConnId>)>,
     next_patrol: u64,
     next_id: u32,
     /// karo-state.json から戻した
@@ -227,17 +223,16 @@ fn wave_spot(m: &mut Mobs, shared: &Shared, x: i32, z: i32, cy: i32) -> Option<[
     let t = m.terrain_in(0);
     for y in ((cy - 16)..=(cy + 16)).rev() {
         let below = [x, y - 1, z];
-        if !t.passable(shared, [x, y, z]) || !t.passable(shared, [x, y + 1, z]) || t.is_water(shared, [x, y, z]) || t.is_water(shared, [x, y + 1, z]) {
-            continue;
-        }
-        if !t.standable(shared, below) || t.is_water(shared, below) {
+        // 雪の層の上なら、その上面へ出す（spawn::stand）
+        let Some(up) = super::spawn::stand(t, shared, [x, y, z], 2) else { continue };
+        if t.is_water(shared, [x, y + 1, z]) || t.is_water(shared, below) {
             continue;
         }
         let h = t.block(shared, below);
         if raid_floor_bad(shared, h) {
             continue;
         }
-        return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
+        return Some([x as f32 + 0.5, y as f32 + up, z as f32 + 0.5]);
     }
     None
 }
@@ -246,17 +241,22 @@ fn wave_spot(m: &mut Mobs, shared: &Shared, x: i32, z: i32, cy: i32) -> Option<[
 /// 体の 2 マスがふさがっている所なら None（BDS の spawn_rules/pillager_patrol.json は spawns_on_surface。湧く床の決まりはほかのモブと同じ）
 fn ground(m: &mut Mobs, shared: &Shared, x: i32, z: i32) -> Option<[f32; 3]> {
     let w = shared.world_in(0)?;
-    let y = w.top_y(x, z, &shared.blocks, shared.air, shared.fallback_block)?;
+    let mut y = w.top_y(x, z, &shared.blocks, shared.air, shared.fallback_block)?;
+    // 雪の層は床ではない（その下の地面に湧く。spawn::stand）
+    if super::spawn::snow_top(m.terrain_in(0), shared, [x, y, z]).is_some() {
+        y -= 1;
+    }
     let top = w.block_at([x, y, z], &shared.blocks, shared.air, shared.fallback_block)?;
     let n = crate::game::blocks::state::short(&shared.blocks, top);
     if n.contains("water") || n.contains("lava") {
         return None;
     }
     let t = m.terrain_in(0);
-    if !t.standable(shared, [x, y, z]) || !super::spawn::floor_ok(t, shared, [x, y, z]) || !t.passable(shared, [x, y + 1, z]) || !t.passable(shared, [x, y + 2, z]) {
+    if !super::spawn::floor_ok(t, shared, [x, y, z]) {
         return None;
     }
-    Some([x as f32 + 0.5, (y + 1) as f32, z as f32 + 0.5])
+    let up = super::spawn::stand(t, shared, [x, y + 1, z], 2)?;
+    Some([x as f32 + 0.5, (y + 1) as f32 + up, z as f32 + 0.5])
 }
 
 /// 1 tick ごと（mobs::tick から）。
@@ -276,23 +276,6 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         }
     }
     let _dim = crate::game::dim::enter(0);
-    // ヴェックスの寿命・牙の見た目
-    if !r.timed.is_empty() {
-        let (due, keep): (Vec<_>, Vec<_>) = r.timed.drain(..).partition(|x| x.1 <= now);
-        r.timed = keep;
-        for (rid, _) in due {
-            if let Some(x) = m.list.get_mut(&rid) {
-                x.health = 0.0; // 次の tick の「体力 0」で死ぬ
-            }
-        }
-    }
-    if !r.fangs.is_empty() {
-        let (due, keep): (Vec<_>, Vec<_>) = r.fangs.drain(..).partition(|x| x.1 <= now);
-        r.fangs = keep;
-        for (rid, _, viewers) in due {
-            send_to(out, &viewers, &pk::remove_actor(rid as i64));
-        }
-    }
     // パトロール（KARO_PATROL_TICKS は試験用: その間隔で、時刻と確率を見ずに湧かせる）
     let test_every = patrol_test_ticks();
     let every = |rng: &mut Rng| test_every.unwrap_or_else(|| 12000 + rng.range(0, 1200) as u64);
@@ -727,111 +710,6 @@ pub fn captain_died(r: &mut Raids, mob: &super::Mob, shared: &Shared, ents: &mut
     ents.spawn_item(shared, sessions, out, st, mob.center(), [0.0, 0.2, 0.0], 10);
 }
 
-/// 牙の見た目（AddActor minecraft:evocation_fang）
-fn fang_add(rid: u64, pos: [f32; 3], yaw: f32) -> Vec<u8> {
-    packet(13, |w| {
-        w.vari64(rid as i64).varu64(rid).string("minecraft:evocation_fang");
-        w.vec3(pos).vec3([0.0; 3]).f32(0.0).f32(yaw).f32(yaw).f32(yaw);
-        w.varu32(0);
-        w.varu32(1);
-        w.varu32(0).varu32(7).u8(7);
-        w.vari64(0);
-        w.varu32(0).varu32(0);
-        w.varu32(0);
-        w.bool(false);
-    })
-}
-
-/// エヴォーカーの魔法（Shoot の代わり）: ヴェックスが少なければ 3 体呼ぶ、でなければ相手までの線に牙（当たると 6）。
-#[allow(clippy::too_many_arguments)]
-pub fn evoker_cast(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, mob: u64, to: [f32; 3], out: &mut Outbox, rng: &mut Rng) {
-    let Some(mb) = m.list.get(&mob) else { return };
-    let (from, viewers, d, dim) = (mb.pos, mb.viewers.clone(), mb.def(), mb.dim);
-    send_to(out, &viewers, &super::mob_sound("cast.spell", mb.eye(), &d.id));
-    let vexes = m.list.values().filter(|x| x.def().id == "minecraft:vex" && x.dead.is_none() && (x.pos[0] - from[0]).powi(2) + (x.pos[2] - from[2]).powi(2) < 16.0 * 16.0).count();
-    if vexes < 4 && rng.range(0, 2) == 0 {
-        if let Some(def) = def_index("minecraft:vex") {
-            let _dim = crate::game::dim::enter(dim);
-            for _ in 0..3 {
-                let p = [from[0] + rng.f32() * 2.0 - 1.0, from[1] + 1.0, from[2] + rng.f32() * 2.0 - 1.0];
-                let rid = m.spawn(shared, def, p, 0.0, false);
-                let life = 20 * (30 + rng.range(0, 89)) as u64;
-                m.raids.timed.push((rid, m.tick + life));
-            }
-            send_to(out, &viewers, &super::mob_sound("prepare.summon", from, &d.id));
-        }
-        return;
-    }
-    // 牙: 相手まで 1 ブロックおきに最大 16 本
-    let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
-    let len = (dx * dx + dz * dz).sqrt().max(0.1);
-    let n = (len.ceil() as i32).clamp(1, 16);
-    let yaw = dz.atan2(dx).to_degrees() - 90.0;
-    let mut pts = vec![];
-    for i in 1..=n {
-        let k = i as f32 / len;
-        let p = [from[0] + dx * k.min(1.0), from[1], from[2] + dz * k.min(1.0)];
-        let rid = shared.next_entity_id();
-        send_to(out, &viewers, &fang_add(rid, p, yaw));
-        m.raids.fangs.push((rid, m.tick + 22, viewers.clone()));
-        pts.push(p);
-    }
-    send_to(out, &viewers, &super::mob_sound("fang", to, "minecraft:evocation_fang"));
-    for s in sessions.values_mut() {
-        if s.state != State::InGame || s.dim != dim || s.dead {
-            continue;
-        }
-        let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
-        if pts.iter().any(|p| (p[0] - f[0]).powi(2) + (p[2] - f[2]).powi(2) <= 1.0 && (p[1] - f[1]).abs() < 2.0) {
-            let src = crate::game::survival::Source { key: "death.attack.indirectMagic", armour: false, resistance: true, fire: false, attacker: Some("%entity.evocation_illager.name".into()) };
-            crate::game::survival::hurt(s, shared, 6.0, src);
-        }
-    }
-    // 牙はモブにも 6（BDS 1.26.70.3: 村人・スノーゴーレムに magic 6）。襲撃の仲間（illager）には当たらない
-    let hit: Vec<u64> = m
-        .list
-        .values()
-        .filter(|x| x.rid != mob && x.dim == dim && x.dead.is_none() && x.stand.is_none() && x.hang.is_none() && x.def().vehicle.is_none() && !x.def().families.iter().any(|f| f == "illager" || f == "vex"))
-        .filter(|x| pts.iter().any(|p| (p[0] - x.pos[0]).powi(2) + (p[2] - x.pos[2]).powi(2) <= (0.5 + x.def().width / 2.0).powi(2) && (p[1] - x.pos[1]).abs() < 2.0))
-        .map(|x| x.rid)
-        .collect();
-    let diff = shared.body.difficulty();
-    for r in hit {
-        super::mobfight::strike(m, mob, r, 6.0, "magic", diff, out, rng);
-    }
-}
-
-/// 牙を 1 本その場に出す（/summon evocation_fang。BDS 1.26.70.3 で出せる）。近く（64 ブロック）の人に見え、
-/// 1 ブロック以内の人とモブに 6（エヴォーカーの牙と同じ）。22 tick で消える。
-pub fn fang_at(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, pos: [f32; 3], dim: i32, out: &mut Outbox) {
-    let viewers: HashSet<ConnId> = sessions
-        .iter()
-        .filter(|(_, s)| s.state == State::InGame && s.dim == dim && (s.position[0] - pos[0]).powi(2) + (s.position[2] - pos[2]).powi(2) < 64.0 * 64.0)
-        .map(|(id, _)| *id)
-        .collect();
-    let rid = shared.next_entity_id();
-    send_to(out, &viewers, &fang_add(rid, pos, 0.0));
-    send_to(out, &viewers, &super::mob_sound("fang", pos, "minecraft:evocation_fang"));
-    m.raids.fangs.push((rid, m.tick + 22, viewers));
-    let near = |f: [f32; 3]| (pos[0] - f[0]).powi(2) + (pos[2] - f[2]).powi(2) <= 1.0 && (pos[1] - f[1]).abs() < 2.0;
-    for s in sessions.values_mut() {
-        if s.state != State::InGame || s.dim != dim || s.dead || matches!(s.game_mode, 1 | 6) {
-            continue;
-        }
-        if near([s.position[0], s.position[1] - 1.62, s.position[2]]) {
-            let src = crate::game::survival::Source { key: "death.attack.indirectMagic", armour: false, resistance: true, fire: false, attacker: None };
-            crate::game::survival::hurt(s, shared, 6.0, src);
-        }
-    }
-    for mb in m.list.values_mut() {
-        // 邪悪な村人の仲間には当たらない（evocation_fang の damage は illager を除く）
-        if mb.dim != dim || mb.dead.is_some() || mb.def().families.iter().any(|f| f == "illager") || !near(mb.pos) {
-            continue;
-        }
-        mb.hurt(6.0, &super::Hit { player: None, fire: false, from: None, kb: 0.0, cause: "magic" }, out);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,7 +770,7 @@ fn celebrate(m: &mut Mobs, raid: &Raid, won: bool, shared: &Shared, sessions: &H
                 rockets.push([x.pos[0], x.pos[1] + 1.0, x.pos[2]]);
             }
         } else {
-            send_to(out, &x.viewers, &super::mob_sound("celebrate", x.pos, &x.def().id));
+            send_to(out, &x.viewers, &super::said(x, "celebrate", x.pos));
         }
     }
     let n = rockets.len();

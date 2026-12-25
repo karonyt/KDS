@@ -143,7 +143,7 @@ fn teleport(mb: &mut Mob, t: &mut Terrain, sh: &Shared, taken: &[[i32; 3]], rng:
             continue;
         }
         let Some(face) = find_face_open(t, sh, p, taken) else { continue };
-        send_to(out, &mb.viewers, &mob_sound("teleport", mb.pos, ID));
+        send_to(out, &mb.viewers, &said(mb, "teleport", mb.pos));
         set_at(mb, p, face);
         mb.ai.x.shk.peek = 0;
         mb.ai.x.shk.cur = 0.0;
@@ -254,7 +254,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
             mb.ai.x.shk.peek = peek;
             mb.meta_dirty = true;
             if (old == 0) != (peek == 0) {
-                send_to(out, &mb.viewers, &mob_sound(if peek > 0 { "shulker.open" } else { "shulker.close" }, mb.pos, ID));
+                send_to(out, &mb.viewers, &said(mb, if peek > 0 { "shulker.open" } else { "shulker.close" }, mb.pos));
             }
         }
     }

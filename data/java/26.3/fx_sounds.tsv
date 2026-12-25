@@ -227,7 +227,7 @@ i	lava	block.lava.ambient	0.5	0.975
 i	lava.pop	block.lava.pop	0.5	0.975
 i	lay_egg	entity.turtle.lay_egg	0.3	0.9
 i	lay_spawn	entity.frog.lay_spawn	0.3	0.9
-i	lead.break	item.lead.untied	1	1
+i	lead.break	item.lead.break	1	1
 i	levelup	entity.player.levelup	1	1
 i	lodestone_compass.link_compass_to_lodestone	item.lodestone_compass.lock	1	0.9
 i	mace.heavy_smash_ground	item.mace.smash_ground_heavy	1	1
@@ -1014,6 +1014,9 @@ e	zombie_villager_v2	ambient	entity.zombie_villager.ambient	1	1
 e	zombie_villager_v2	death	entity.zombie_villager.death	1	1
 e	zombie_villager_v2	hurt	entity.zombie_villager.hurt	1	1
 e	zombie_villager_v2	step	entity.zombie.step	0.45	1
+e	pufferfish	blow_out	entity.puffer_fish.blow_out	1	1
+e	pufferfish	blow_up	entity.puffer_fish.blow_up	1	1
+e	pufferfish	sting	entity.puffer_fish.sting	1	1
 b	amethyst_block	break	block.amethyst_block.break	1	0.8
 b	amethyst_block	hit	block.amethyst_block.hit	0.3	0.5
 b	amethyst_block	item.use.on	block.amethyst_block.step	1	0.8
@@ -4007,7 +4010,7 @@ p	land.web	block.cobweb.fall
 p	land.wet_sponge	block.wet_sponge.fall
 p	land.wood	block.wood.fall
 p	lead.break	item.lead.break
-p	leashknot.break	item.lead.untied
+p	leashknot.break	item.lead.break
 p	leashknot.place	item.lead.tied
 p	liquid.lava	block.lava.ambient
 p	liquid.lavapop	block.lava.pop

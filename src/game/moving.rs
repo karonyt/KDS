@@ -261,8 +261,9 @@ fn route_in(map: &str, host: &str, port: u16) -> Option<String> {
 /// Some(Some(パケット)) = 名前で指したが移れない（理由を本人に送る。Transfer は送らない）
 pub fn try_transfer(s: &Session, shared: &Shared, conn: ConnId, host: &str, port: u16) -> Option<Option<Vec<u8>>> {
     // Java 版の人: 入口は Java の中身を持たないので、ロードなしの移動はできない。本当のアドレスなら Java の Transfer で送る
+    // Java の中継（src/java/proxy.rs）が扱えるなら、名前での移動もそちらへ（行き先の解決は java/mod.rs の poll）
     if crate::java::is_java(conn) {
-        if port == 0 || matches!(route(shared, host, port), Some((_, true))) {
+        if (port == 0 || matches!(route(shared, host, port), Some((_, true)))) && !crate::java::can_proxy(conn) {
             return Some(Some(pk::text_raw(super::session::lang_text(
                 &s.client.language_code,
                 "Java 版では、このサーバー移動は使えません",

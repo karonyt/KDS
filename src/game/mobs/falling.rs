@@ -191,7 +191,13 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
     }
     let done = step(m, shared);
     let landed_now: HashSet<u64> = done.iter().copied().collect();
-    for f in m.falling.values().filter(|f| !landed_now.contains(&f.rid)) {
+    // たくさん落ちている間は、位置を間引いて送る（クライアントが間をつなぐ。1 個 1 個の番号でずらして、毎 tick 同じくらいの数にする）
+    let every = match m.falling.len() {
+        0..=200 => 1,
+        201..=600 => 2,
+        _ => 4,
+    };
+    for f in m.falling.values().filter(|f| !landed_now.contains(&f.rid) && (f.age as u64 + f.rid) % every == 0) {
         send_to(out, &f.viewers, &crate::proto::packets_cmd::move_actor_absolute(f.rid, [f.pos[0], f.pos[1] + OFFSET, f.pos[2]], 0));
     }
     for rid in done {
@@ -218,7 +224,8 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                     }
                 }
                 for mb in m.list.values_mut() {
-                    if mb.dim != f.dim || mb.dead.is_some() {
+                    // 乗り物・クリスタル・防具立ては傷まない（mobs::lifeless と同じ試験。防具立ては 6 のまま）
+                    if mb.dim != f.dim || mb.dead.is_some() || super::lifeless(mb) || mb.stand.is_some() {
                         continue;
                     }
                     let (w, ht) = mb.size();

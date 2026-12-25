@@ -29,6 +29,10 @@ webpki-roots = "1"
 mimalloc = { version = "0.1.52", default-features = false }
 rquickjs = { version = "0.15", features = ["loader"] }
 
+# QuickJS に足した所がある（vendor/rquickjs-sys/KDS.md）
+[patch.crates-io]
+rquickjs-sys = { path = "vendor/rquickjs-sys" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

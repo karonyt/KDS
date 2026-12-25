@@ -38,6 +38,13 @@ OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------
+vendor/ に写して、手を入れて使っているソフトウェア（ライセンスの本文はそれぞれのフォルダの LICENSE）
+
+- vendor/rquickjs-sys           https://github.com/DelSkayn/rquickjs     MIT  Copyright (c) 2020 Mees Delzenne, (c) 2025 Rquickjs Contributors
+- vendor/rquickjs-sys/quickjs   https://github.com/quickjs-ng/quickjs    MIT  Copyright (c) 2017-2026 Fabrice Bellard, (c) 2017-2024 Charlie Gordon,
+                                (c) 2023-2026 Ben Noordhuis, (c) 2023-2026 Saúl Ibarra Corretgé
+
+------------------------------------------------------------------------
 data/ の出どころ（data/ に含めています。Mojang の配布物から取り出した部分の権利は Mojang にあります）
 
 - Minecraft Bedrock Dedicated Server の behavior_packs と、BDS から撮ったパケット（Mojang）

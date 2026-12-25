@@ -4,6 +4,7 @@
 
 use crate::game::session::Shared;
 use crate::game::survival::Kind;
+use crate::world::border;
 use std::cell::{Cell, RefCell};
 
 thread_local! {
@@ -152,6 +153,14 @@ impl Terrain {
             None => &FULL,
         }
     }
+    /// 投げた物・矢・見通し・爆発の陰が当たる箱（items.rs の clip。柵・板ガラス・鉄格子が隣とつながる腕も。腕の高さは 1）
+    pub fn clip<'a>(&mut self, sh: &'a Shared, p: [i32; 3]) -> std::borrow::Cow<'a, [[f32; 6]]> {
+        let h = self.block(sh, p);
+        if !matches!(conn_of(sh, h), Conn::Fence(_) | Conn::Thin) {
+            return sh.tables.clip_boxes(h, sh.air).into();
+        }
+        clip_with(sh, &mut |q| self.block(sh, q), p, h).into()
+    }
     /// モブ・乗り物・TNT・落ちるブロックが立つ・ぶつかる箱。雪の層だけ boxes（落ちた物・矢）より 1 段低く、height×0.125
     /// （1 枚は当たりなし。BDS 1.26.70.3 12/23・bp/KaroSmD: 牛・ニワトリ・ゾンビ・防具立て・TNT・ボート・トロッコが 0・0.125…0.875）
     pub fn walk_boxes<'a>(&mut self, sh: &'a Shared, p: [i32; 3]) -> &'a [[f32; 6]] {
@@ -170,6 +179,9 @@ impl Terrain {
     }
     pub fn kind(&mut self, sh: &Shared, p: [i32; 3]) -> Option<Kind> {
         let h = self.block(sh, p);
+        if h == sh.air {
+            return None;
+        }
         sh.body.kinds.get(&h).copied()
     }
     /// 水の中のマス。1 層目が水のほか、昆布・海草（2 層目が無くても水の中）と、2 層目が水のブロック（水を含んだ階段・サンゴなど）も水。
@@ -190,9 +202,11 @@ impl Terrain {
         self.wet.insert(p, v);
         v
     }
-    /// 体が通れる（箱が無く、溶岩・火でない）。
+    /// 体が通れる（箱が無く、溶岩・火でない）。箱はモブの体の箱（walk_boxes）で見る。
+    /// 雪の層 1 枚は体には当たらない（落ちた物・矢には 0.125 の箱がある）。前は boxes で見ていて、雪が 1 枚積もった地面を
+    /// 道探しが「通れない」とし、その上のモブが 1 歩も動かなかった（12/24・KaroSnw1: 900 tick で牛・ゾンビ・村人とも 0 歩。BDS 1.26.70.3 は歩く）
     pub fn passable(&mut self, sh: &Shared, p: [i32; 3]) -> bool {
-        self.boxes(sh, p).is_empty() && !matches!(self.kind(sh, p), Some(Kind::Lava | Kind::Fire(_) | Kind::Campfire(_) | Kind::Cactus | Kind::SweetBerry(_)))
+        self.walk_boxes(sh, p).is_empty() && !matches!(self.kind(sh, p), Some(Kind::Lava | Kind::Fire(_) | Kind::Campfire(_) | Kind::Cactus | Kind::SweetBerry(_)))
     }
     /// 上に立てる（箱の上面が 0.5 より上で、危なくない）。
     /// 足場の上は道にしない（Java の道探しは CollisionContext.empty で足場の当たりが空＝OPEN になり、上に立つ点にならない）。
@@ -247,8 +261,14 @@ impl Terrain {
 }
 
 thread_local! {
+    /// 今動かしている体の箱（mod.rs の body_box）に入っていない、本当の幅の残り（片側。ボートは幅 1.4 を 1.0 で動かすので 0.2）。ボーダーの柱だけは本当の
+    /// 幅で当たる（BDS 1.26.70.3: 空のボートは柱の 0.7 手前で止まる）
+    pub static WIDE: Cell<f32> = const { Cell::new(0.0) };
     /// 今動かしているモブの段差（variable_max_auto_step。既定 0.6。mod.rs が move_box の前に入れる）
     pub static STEP: std::cell::Cell<f32> = const { std::cell::Cell::new(0.6) };
+    /// 今動かしているモブが、ここまでに落ちた高さ。2.5 を超えると、粉雪が高さ 0.9 の床になる（BDS 1.26.70.3 12/24 bp/KaroSt1。
+    /// 着いて 0 に戻ってから沈む。Java の PowderSnowBlock の FALLING_COLLISION_SHAPE と同じ）
+    pub static DROP: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
 }
 
 /// 体の箱（足元の中心 pos・幅 w・高さ h）。
@@ -266,8 +286,11 @@ pub(crate) enum Conn {
     Fence(bool),
     /// 板ガラス・鉄格子
     Thin,
-    Gate,
+    /// 柵のゲート（北か南を向いているか）。柵は、ゲートと横に並んだ側だけつながる（blocks/place.rs の derive と同じ）
+    Gate(bool),
     Wall,
+    /// 階段（高い側 0 東・1 西・2 南・3 北。逆さか）
+    Stair(u8, bool),
 }
 
 thread_local! {
@@ -285,9 +308,13 @@ pub(crate) fn conn_of(sh: &Shared, h: u32) -> Conn {
     let c = match sh.blocks.by_hash(h).map(|b| b.name.trim_start_matches("minecraft:")) {
         None => Conn::None,
         Some(n) if n.ends_with("_fence") || n == "fence" => Conn::Fence(n != "nether_brick_fence"),
-        Some(n) if n.ends_with("fence_gate") => Conn::Gate,
+        Some(n) if n.ends_with("fence_gate") => Conn::Gate(matches!(crate::game::blocks::state::get_s(&sh.blocks, h, "minecraft:cardinal_direction"), Some("north" | "south") | None)),
         Some(_) if has("wall_post_bit") => Conn::Wall,
         Some(n) if has("minecraft:connection_north") && !matches!(n, "fire" | "soul_fire" | "chorus_plant") => Conn::Thin,
+        Some(n) if n.ends_with("_stairs") => {
+            let i = |k: &str| crate::game::blocks::state::get_i(&sh.blocks, h, k).unwrap_or(0);
+            Conn::Stair(i("weirdo_direction") as u8 & 3, i("upside_down_bit") == 1)
+        }
         Some(_) => Conn::None,
     };
     CONN.with(|m| m.borrow_mut().insert(h, c));
@@ -297,6 +324,11 @@ pub(crate) fn conn_of(sh: &Shared, h: u32) -> Conn {
 /// 柵・板ガラス・鉄格子の腕（0〜1 の座標）。つながるかは隣のブロックで決める（blocks/place.rs の derive と同じ決まり。
 /// 保存された connection_* の状態は古いことがあるので使わない）。柵は柱と同じ幅 0.25・高さ 1.5、板ガラスは幅 0.125・高さ 1
 pub(crate) fn arms(t: &mut Terrain, sh: &Shared, p: [i32; 3], conn: Conn) -> Vec<[f32; 6]> {
+    arms_with(sh, &mut |q| t.block(sh, q), p, conn)
+}
+
+/// 同じ。マスのブロックを get で引く（Terrain を持たない所: 落ちた物・経験値・人）
+pub(crate) fn arms_with(sh: &Shared, get: &mut dyn FnMut([i32; 3]) -> u32, p: [i32; 3], conn: Conn) -> Vec<[f32; 6]> {
     let (lo, hi, top) = match conn {
         Conn::Fence(_) => (0.375, 0.625, 1.5),
         Conn::Thin => (0.4375, 0.5625, 1.0),
@@ -310,11 +342,11 @@ pub(crate) fn arms(t: &mut Terrain, sh: &Shared, p: [i32; 3], conn: Conn) -> Vec
         (0, 1, 2, [lo, 0.0, hi, hi, top, 1.0]),
         (-1, 0, 5, [0.0, 0.0, lo, lo, top, hi]),
     ] {
-        let nh = t.block(sh, [p[0] + dx, p[1], p[2] + dz]);
+        let nh = get([p[0] + dx, p[1], p[2] + dz]);
         let nc = conn_of(sh, nh);
         let solid = nh != sh.air && sh.tables.blocks.get(&nh).is_some_and(|b| b.solid[face]);
         let on = match conn {
-            Conn::Fence(wooden) => matches!(nc, Conn::Fence(w) if w == wooden) || nc == Conn::Gate || solid,
+            Conn::Fence(wooden) => matches!(nc, Conn::Fence(w) if w == wooden) || nc == Conn::Gate(dx != 0) || solid,
             _ => matches!(nc, Conn::Thin | Conn::Wall) || solid,
         };
         if on {
@@ -324,9 +356,258 @@ pub(crate) fn arms(t: &mut Terrain, sh: &Shared, p: [i32; 3], conn: Conn) -> Vec
     v
 }
 
+/// 階段の体の当たり（板 1 枚と高い側）。隣の階段と直角に並ぶと角になる: 高い側の隣が直角なら高い所は重なる 1/4 だけ（外の角）、
+/// 低い側の隣が直角なら、その階段の高い側の 1/4 も高い（内の角）。角を作る先の隣に自分と同じ向きの階段があれば、まっすぐのまま。
+/// Java の StairBlock.getStairsShape と同じ決まりで、BDS 1.26.70.3 の落とし物・ニワトリの止まる高さもこのとおり（12/24 bp/KaroSt1）。
+/// BDS は保存された minecraft:corner を見ない（1 つだけ置いた inner_left・outer_right などは、どれもまっすぐ。bp/KaroSh1）。
+/// 矢・投げた物は角でもまっすぐの形のまま（表の箱。items.rs）
+fn stair_shape(sh: &Shared, get: &mut dyn FnMut([i32; 3]) -> u32, p: [i32; 3], dir: u8, top: bool) -> Vec<[f32; 6]> {
+    // 0 東・1 西・2 南・3 北（反対側は ^1）
+    let mut at = |d: u8| {
+        let (dx, dz) = [(1, 0), (-1, 0), (0, 1), (0, -1)][d as usize & 3];
+        conn_of(sh, get([p[0] + dx, p[1], p[2] + dz]))
+    };
+    let turned = |c: Conn| match c {
+        Conn::Stair(f, t) if t == top && f >> 1 != dir >> 1 => Some(f),
+        _ => None,
+    };
+    let me = Conn::Stair(dir, top);
+    let mut outer = turned(at(dir));
+    if outer.is_some_and(|f| at(f ^ 1) == me) {
+        outer = None;
+    }
+    let mut inner = if outer.is_none() { turned(at(dir ^ 1)) } else { None };
+    if inner.is_some_and(|f| at(f) == me) {
+        inner = None;
+    }
+    let (slab, high) = if top { ((0.5, 1.0), (0.0, 0.5)) } else { ((0.0, 0.5), (0.5, 1.0)) };
+    let cut = |b: &mut [f32; 6], d: u8| match d {
+        0 => b[0] = 0.5,
+        1 => b[3] = 0.5,
+        2 => b[2] = 0.5,
+        _ => b[5] = 0.5,
+    };
+    let mut hi = [0.0, high.0, 0.0, 1.0, high.1, 1.0];
+    let mut quarter = hi;
+    cut(&mut hi, dir);
+    if let Some(f) = outer {
+        cut(&mut hi, f);
+    }
+    let mut v = vec![[0.0, slab.0, 0.0, 1.0, slab.1, 1.0], hi];
+    if let Some(f) = inner {
+        cut(&mut quarter, dir ^ 1);
+        cut(&mut quarter, f);
+        v.push(quarter);
+    }
+    v
+}
+
+/// マス p（ブロック h）の当たりの箱（0〜1 の座標）。表の箱に、柵・板ガラス・鉄格子が隣とつながる腕を足した物（階段は角の形）。
+/// 表だけを見ると、柱と柱の間（柵は 0.75 マス・板ガラスは 0.875 マス）が空いていて、点や小さい体が通り抜ける
+pub(crate) fn shape_with(sh: &Shared, get: &mut dyn FnMut([i32; 3]) -> u32, p: [i32; 3], h: u32) -> Vec<[f32; 6]> {
+    let conn = conn_of(sh, h);
+    if let Conn::Stair(dir, top) = conn {
+        return stair_shape(sh, get, p, dir, top);
+    }
+    let mut v = sh.tables.boxes(h, sh.air);
+    if matches!(conn, Conn::Fence(_) | Conn::Thin) {
+        v.extend(arms_with(sh, get, p, conn));
+    }
+    v
+}
+
+/// Terrain::clip と同じ箱を、マスのブロックを get で引いて出す（Terrain を持たない所: ピストンに押された矢）。
+/// 柵・板ガラス・鉄格子は、柱とつながった腕を全部囲む 1 つの箱（塀と同じ。直角につながる角では、腕の無い隅も当たりになる。
+/// BDS 1.26.70.3 12/24・bp/KaroFn2 の真上からの矢。まっすぐつながった物・1 本だけの物は腕と同じ形）
+pub(crate) fn clip_with(sh: &Shared, get: &mut dyn FnMut([i32; 3]) -> u32, p: [i32; 3], h: u32) -> Vec<[f32; 6]> {
+    let mut v = sh.tables.clip_boxes(h, sh.air).to_vec();
+    let conn = conn_of(sh, h);
+    if matches!(conn, Conn::Fence(_) | Conn::Thin) {
+        let arms = arms_with(sh, get, p, conn);
+        if let Some(b) = v.first_mut() {
+            for a in arms {
+                for i in 0..3 {
+                    b[i] = b[i].min(a[i]);
+                    b[i + 3] = b[i + 3].max(a[i + 3]);
+                }
+            }
+            b[4] = b[4].min(1.0);
+        }
+    }
+    v
+}
+
+/// a から c まで、ブロックの箱（投げた物が当たる形: Terrain::clip）に当たらずに見通せるか。通るマスを順にたどって、箱と線分を比べる。
+/// skip のマスは見ない。モブが相手を見る線（目から目）・爆発の陰・スポナーから人への線で使う。
+/// BDS 1.26.70.3 12/24（bp/KaroSe3: スケルトンが撃つか・ゾンビが寄るかを 27 通りの遮る物で）: 石・ガラス・板ガラス・鉄格子・柵・塀・
+/// 閉じたゲート・葉・氷・スライム・チェスト・鎖・上ハーフ・階段・閉じたドア・開いたトラップドアは見えない。クモの巣・足場・目より低い
+/// 石やハーフ・横を通り抜けられるドアは見える。前は「横の幅が 0.5 より大きい箱」だけを 0.5 刻みで見ていて、板ガラス・柵・塀・ゲート越しに
+/// 狙い、ドアは向きを逆に見ていた
+pub(super) fn clear_line(t: &mut Terrain, sh: &Shared, a: [f32; 3], c: [f32; 3], skip: &[[i32; 3]]) -> bool {
+    let d = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let mut cell = [a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32];
+    let end = [c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32];
+    let step = [d[0].signum() as i32, d[1].signum() as i32, d[2].signum() as i32];
+    // 次のマスの境目までの割合
+    let mut next = [f32::MAX; 3];
+    let mut per = [f32::MAX; 3];
+    for i in 0..3 {
+        if d[i].abs() > 1e-9 {
+            let edge = if d[i] > 0.0 { cell[i] as f32 + 1.0 } else { cell[i] as f32 };
+            next[i] = (edge - a[i]) / d[i];
+            per[i] = 1.0 / d[i].abs();
+        }
+    }
+    for _ in 0..256 {
+        let clip = if skip.contains(&cell) { std::borrow::Cow::Borrowed(&[][..]) } else { t.clip(sh, cell) };
+        for bx in clip.iter() {
+            // 線分と箱（スラブ法）。触れるだけは当たりにしない
+            let (mut t0, mut t1) = (0.0f32, 1.0f32);
+            let mut miss = false;
+            for i in 0..3 {
+                let (lo, hi) = (cell[i] as f32 + bx[i], cell[i] as f32 + bx[i + 3]);
+                if d[i].abs() < 1e-9 {
+                    if a[i] <= lo || a[i] >= hi {
+                        miss = true;
+                        break;
+                    }
+                } else {
+                    let (u, v) = ((lo - a[i]) / d[i], (hi - a[i]) / d[i]);
+                    t0 = t0.max(u.min(v));
+                    t1 = t1.min(u.max(v));
+                }
+            }
+            // 閉じたゲートの、マスより上から入る線は当たらない（thrown::over と同じ）
+            if !miss && t1 - t0 > 1e-5 && !(bx[4] > 1.0 && a[1] + d[1] * t0 > cell[1] as f32 + 1.0) {
+                return false;
+            }
+        }
+        if cell == end {
+            break;
+        }
+        let i = if next[0] <= next[1] && next[0] <= next[2] { 0 } else if next[1] <= next[2] { 1 } else { 2 };
+        if next[i] > 1.0 {
+            break;
+        }
+        cell[i] += step[i];
+        next[i] += per[i];
+    }
+    true
+}
+
+/// モブが相手を見る線（目から目へ）: ブロックに遮られず、ボーダーの柱も横切らない。
+/// BDS 1.26.70.3 12/25（bp/KaroBord1）: ボーダーのブロックが足もと・14 マス上・6 マス下のどこにあっても、ゾンビとクモは柱の向こうの人を
+/// 狙わなかった（無ければ寄ってくる）。minecraft.wiki「Border」: cannot target a player or other mob through them
+pub(super) fn sees(t: &mut Terrain, sh: &Shared, a: [f32; 3], c: [f32; 3]) -> bool {
+    !border_between(sh, a, c) && clear_line(t, sh, a, c, &[])
+}
+
+/// a と c の間にボーダーの柱があるか。柱越しには殴れない（BDS 1.26.70.3 12/25 bp/KaroBordM: 柱に着いて止まった、怒ったゾンビ・オオカミ・
+/// 鉄のゴーレムは、1.3〜1.7 先の人を 1 度も傷つけなかった。柱が無ければ 2〜5 回）
+pub(super) fn border_between(sh: &Shared, a: [f32; 3], c: [f32; 3]) -> bool {
+    border::any() && sh.world().is_some_and(|w| crosses_border([a[0], a[2]], [c[0], c[2]], |cx, cz| w.border_cols(cx, cz, &sh.blocks, sh.fallback_block)))
+}
+
+/// マス lo〜hi（x, z）に、ボーダーの柱が 1 本でもあるか
+pub(super) fn border_in(sh: &Shared, lo: [i32; 2], hi: [i32; 2]) -> bool {
+    if !border::any() {
+        return false;
+    }
+    let Some(w) = sh.world() else { return false };
+    let mut v = vec![];
+    border_walls(&[0.0; 6], lo.map(|v| v as f32), hi.map(|v| v as f32), 0.0, |cx, cz| w.border_cols(cx, cz, &sh.blocks, sh.fallback_block), &mut v);
+    !v.is_empty()
+}
+
+/// チャンクの柱の表（z ごとの x のビット）で、マス (x, z) がボーダーか
+fn has_col(c: &border::Cols, x: i32, z: i32) -> bool {
+    c[(z & 15) as usize] >> (x & 15) & 1 != 0
+}
+
+/// 上から見た線分 a → c（x, z）が、ボーダーの柱のマスを通るか。cols はチャンクの柱（KwfWorld::border_cols）
+fn crosses_border(a: [f32; 2], c: [f32; 2], mut cols: impl FnMut(i32, i32) -> Option<border::Cols>) -> bool {
+    let d = [c[0] - a[0], c[1] - a[1]];
+    let mut cell = [a[0].floor() as i32, a[1].floor() as i32];
+    let end = [c[0].floor() as i32, c[1].floor() as i32];
+    let (mut next, mut per) = ([f32::MAX; 2], [f32::MAX; 2]);
+    for i in 0..2 {
+        if d[i].abs() > 1e-9 {
+            next[i] = (if d[i] > 0.0 { cell[i] as f32 + 1.0 } else { cell[i] as f32 } - a[i]) / d[i];
+            per[i] = 1.0 / d[i].abs();
+        }
+    }
+    let mut near = ((i32::MIN, 0), None);
+    for _ in 0..256 {
+        let k = (cell[0] >> 4, cell[1] >> 4);
+        if near.0 != k {
+            near = (k, cols(k.0, k.1));
+        }
+        if near.1.as_ref().is_some_and(|b| has_col(b, cell[0], cell[1])) {
+            return true;
+        }
+        let i = if next[0] <= next[1] { 0 } else { 1 };
+        if cell == end || next[i] > 1.0 {
+            break;
+        }
+        cell[i] += d[i].signum() as i32;
+        next[i] += per[i];
+    }
+    false
+}
+
+/// ボーダーの柱の壁（world/border.rs）: lo〜hi（x・z）に掛かる柱を、上下に果てのない箱にして out へ足す。
+/// BDS 1.26.70.3 12/25（bp/KaroBord1。柱の向こうへ勢いをつけた）: ブロックの高さに関係なく、落とした物は −.125・ゾンビ −.3・豚 −.45・
+/// TNT −.49・ボート −.7（どれも体の箱がちょうど触れる所）で止まる。矢と雪玉は通る（thrown.rs はここを使わない）。
+/// 高さは ±∞ のまま渡す: clip の上下の軸では「埋まっている箱」の真ん中が数にならず、どちらへも縮めない（壁に触れたまま落ちる・跳べる）。
+/// wide は、体 b の箱に入っていない幅（片側。WIDE）。体の代わりに柱を横へ広げる。広げるともう重なる柱はそのまま
+fn border_walls(b: &Aabb, lo: [f32; 2], hi: [f32; 2], wide: f32, mut cols: impl FnMut(i32, i32) -> Option<border::Cols>, out: &mut Vec<Aabb>) {
+    let f = |v: f32| v.floor() as i32;
+    let ((x0, x1), (z0, z1)) = ((f(lo[0] - wide), f(hi[0] + wide)), (f(lo[1] - wide), f(hi[1] + wide)));
+    for cz in z0 >> 4..=z1 >> 4 {
+        for cx in x0 >> 4..=x1 >> 4 {
+            let Some(c) = cols(cx, cz) else { continue };
+            for z in z0.max(cz << 4)..=z1.min((cz << 4) + 15) {
+                for x in x0.max(cx << 4)..=x1.min((cx << 4) + 15) {
+                    if !has_col(&c, x, z) {
+                        continue;
+                    }
+                    let wall = |by: f32| [x as f32 - by, f32::NEG_INFINITY, z as f32 - by, x as f32 + 1.0 + by, f32::INFINITY, z as f32 + 1.0 + by];
+                    let far = wall(wide);
+                    out.push(if wide > 0.0 && inside(b, &far, slack(b)) { wall(0.0) } else { far });
+                }
+            }
+        }
+    }
+}
+
+/// Terrain を使わずに動く物（落ちている物・経験値の玉）の横の動き d（x, z）を、ボーダーの柱の手前までに縮める。
+/// pos は体の真ん中（x, z）、half は幅の半分
+pub(crate) fn border_stop(sh: &Shared, pos: [f32; 2], half: f32, d: [f32; 2]) -> [f32; 2] {
+    // 1 tick に 100 を超える動きは見ない（調べるチャンクが増えすぎる）
+    if !border::any() || d == [0.0; 2] || !d.iter().all(|v| v.abs() <= 100.0) {
+        return d;
+    }
+    let Some(w) = sh.world() else { return d };
+    stop_at_walls(pos, half, d, |cx, cz| w.border_cols(cx, cz, &sh.blocks, sh.fallback_block))
+}
+
+fn stop_at_walls(pos: [f32; 2], half: f32, d: [f32; 2], cols: impl FnMut(i32, i32) -> Option<border::Cols>) -> [f32; 2] {
+    let mut walls = vec![];
+    let mut b = [pos[0] - half, 0.0, pos[1] - half, pos[0] + half, 1.0, pos[1] + half];
+    let (lo, hi) = ([0, 1].map(|i| pos[i] - half + d[i].min(0.0) - 0.01), [0, 1].map(|i| pos[i] + half + d[i].max(0.0) + 0.01));
+    border_walls(&b, lo, hi, 0.0, cols, &mut walls);
+    if walls.is_empty() {
+        return d;
+    }
+    let dx = clip(0, &b, &walls, d[0]);
+    shift(&mut b, 0, dx);
+    [dx, clip(2, &b, &walls, d[1])]
+}
+
 /// 体の箱のまわりのブロックの箱を集める（世界の座標）。up = 段差を登って試すとき、体が上がる高さ（その分だけ上のマスも見る）
 fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], up: f32, out: &mut Vec<[f32; 6]>) {
     out.clear();
+    let snow_floor = DROP.with(|c| c.get()) > 2.5;
     let lo = [b[0].min(b[0] + d[0]) - 0.01, b[1].min(b[1] + d[1]) - STEP.with(|c| c.get()).max(0.6), b[2].min(b[2] + d[2]) - 0.01];
     let hi = [b[3].max(b[3] + d[0]) + 0.01, b[4].max(b[4] + d[1]).max(b[4] + up) + 0.01, b[5].max(b[5] + d[2]) + 0.01];
     for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
@@ -339,10 +620,18 @@ fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], up: f32, out:
                 if is_scaffold_box(bxs) && is_scaffold(sh, h) && !scaffold_collides(b[1], y) {
                     continue;
                 }
+                let corner;
+                let bxs = if let Conn::Stair(dir, top) = conn {
+                    corner = stair_shape(sh, &mut |q| t.block(sh, q), [x, y, z], dir, top);
+                    &corner[..]
+                } else {
+                    bxs
+                };
                 for bx in bxs {
-                    // 塀は当たりが 1.5 の高さ（表の箱は見た目の高さ 0.75〜1）
-                    let top = if conn == Conn::Wall { bx[4].max(1.5) } else { bx[4] };
-                    out.push([x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + top, z as f32 + bx[5]]);
+                    out.push([x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]]);
+                }
+                if snow_floor && h != sh.air && sh.blocks.by_hash(h).is_some_and(|b| b.name == "minecraft:powder_snow") {
+                    out.push([x as f32, y as f32, z as f32, x as f32 + 1.0, y as f32 + 0.9, z as f32 + 1.0]);
                 }
                 if matches!(conn, Conn::Fence(_) | Conn::Thin) {
                     for a in arms(t, sh, [x, y, z], conn) {
@@ -358,6 +647,12 @@ fn collect(t: &mut Terrain, sh: &Shared, b: [f32; 6], d: [f32; 3], up: f32, out:
     let floor = crate::world::terrain_gen::void_floor(crate::game::dim::current());
     if lo[1] < floor && b[1] >= floor - 1e-3 {
         out.push([lo[0] - 1.0, floor - 1.0, lo[2] - 1.0, hi[0] + 1.0, floor, hi[2] + 1.0]);
+    }
+    if border::any() {
+        if let Some(w) = sh.world() {
+            let wide = WIDE.with(|c| c.get());
+            border_walls(&b, [lo[0], lo[2]], [hi[0], hi[2]], wide, |cx, cz| w.border_cols(cx, cz, &sh.blocks, sh.fallback_block), out);
+        }
     }
     let (dim, me) = CUR.with(|c| c.get());
     if dim != i32::MIN {
@@ -502,6 +797,13 @@ fn slack(b: &Aabb) -> f32 {
     b.iter().fold(1e-3f32, |e, v| e.max(v.abs() * 2.5e-7))
 }
 
+/// 座標 at の所で、動いた長さ got が、動かしたかった長さ want に足りないか（何かに当たった）。遠い座標では位置の引き算の丸めが 1e-4 を
+/// 越えるので、幅は slack と同じ考え方（12/25 点検: x か z が 2048 を越える所で、クロスボウの花火が壁に当たったと数えられて目の前で爆発し、
+/// TNT の横の速さが消えていた）
+pub(super) fn blocked(at: f32, got: f32, want: f32) -> bool {
+    (got - want).abs() > (at.abs() * 2.5e-7).max(1e-3)
+}
+
 /// 箱どうしの重なり（軸ごと。負はすき間）
 fn overlap(a: &Aabb, o: &Aabb) -> [f32; 3] {
     [0, 1, 2].map(|i| (a[i + 3] - o[i]).min(o[i + 3] - a[i]))
@@ -577,6 +879,16 @@ pub fn depen(b: &Aabb, boxes: &[Aabb], moving: &[Aabb], hop: bool) -> Option<([f
     (v != [0.0; 3]).then_some((v, !hopped))
 }
 
+/// 階段なら、隣の階段でできる角まで入れた当たりの箱。n = まっすぐな形の箱の数（階段は 2 つ。ほかのブロックでは調べない）
+fn corner_boxes(t: &mut Terrain, sh: &Shared, p: [i32; 3], n: usize) -> Option<Vec<[f32; 6]>> {
+    if n < 2 {
+        return None;
+    }
+    let h = t.block(sh, p);
+    let Conn::Stair(dir, top) = conn_of(sh, h) else { return None };
+    Some(stair_shape(sh, &mut |q| t.block(sh, q), p, dir, top))
+}
+
 /// depen を、体のまわりのブロックで（pos = 足元の真ん中）。返すのは新しい位置と、次の tick も続けて見るか。
 /// minecraft.wiki「Entity」の「固いブロックが体に入ってきたときは、外へは動けるが中へは動けない」は move_box の側
 pub fn unstick(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, hop: bool) -> Option<([f32; 3], bool)> {
@@ -598,6 +910,14 @@ pub fn unstick(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, hop:
                     continue;
                 }
                 let going = is_moving(sh, t.block(sh, [x, y, z]));
+                // 階段の角（collect と同じ形。前はまっすぐな階段の形のままで、外の角の空いた所を埋まっていると見て、豚や牛を押し戻した）
+                let corner;
+                let bxs = if let Some(c) = corner_boxes(t, sh, [x, y, z], bxs.len()) {
+                    corner = c;
+                    &corner[..]
+                } else {
+                    bxs
+                };
                 for bx in bxs {
                     let o = [x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2], x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]];
                     // 下のマスから上へはみ出す箱（柵の 1.5）は、前と同じく埋まりに数えない
@@ -692,7 +1012,9 @@ pub fn box_free(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32) -> 
         r(2).all(|z| {
             r(1).all(|y| {
                 let o = [x as f32, y as f32, z as f32];
-                !t.walk_boxes(sh, [x, y, z]).iter().any(|c| (0..3).all(|i| b[i] < o[i] + c[i + 3] - 1e-3 && b[i + 3] > o[i] + c[i] + 1e-3))
+                let n = t.walk_boxes(sh, [x, y, z]).len();
+                let corner = corner_boxes(t, sh, [x, y, z], n);
+                !corner.as_deref().unwrap_or(t.walk_boxes(sh, [x, y, z])).iter().any(|c| (0..3).all(|i| b[i] < o[i] + c[i + 3] - 1e-3 && b[i + 3] > o[i] + c[i] + 1e-3))
             })
         })
     })
@@ -869,6 +1191,170 @@ mod step_headroom_tests {
                     assert!(pos[0] < ox as f32, "段を越えられない: {w} {ox} {pos:?}");
                 }
             }
+        }
+    }
+}
+
+/// 柵・塀・板ガラスの形と、爆発の陰（投げた物・矢・見通しと同じ箱）。数は BDS 1.26.70.3 の実測（12/24 bp/KaroFn1・KaroEx1・KaroSh1）
+#[cfg(test)]
+mod clip_tests {
+    use super::*;
+    use crate::game::blocks::state::{self, V};
+
+    fn shared() -> Shared {
+        let _ = crate::data::vanilla();
+        Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap())
+    }
+
+    /// y=99 に石の床・上は空気
+    fn ground(sh: &Shared) -> Terrain {
+        let stone = state::of(&sh.blocks, "minecraft:stone", &[]).unwrap();
+        let mut t = Terrain::default();
+        for x in -5..=5 {
+            for z in -5..=5 {
+                for y in 97..=106 {
+                    t.memo.insert([x, y, z], if y < 100 { stone } else { sh.air });
+                }
+            }
+        }
+        t
+    }
+
+    fn wall(sh: &Shared, north: &'static str, east: &'static str, south: &'static str) -> u32 {
+        state::of(
+            &sh.blocks,
+            "minecraft:cobblestone_wall",
+            &[("wall_connection_type_north", V::S(north)), ("wall_connection_type_east", V::S(east)), ("wall_connection_type_south", V::S(south))],
+        )
+        .unwrap()
+    }
+
+    /// 体の当たりは 1.5、投げた物の当たりは見た目の高さ
+    #[test]
+    fn fences_and_walls() {
+        let sh = shared();
+        let mut t = ground(&sh);
+        let top = |b: &[[f32; 6]]| b.iter().map(|x| x[4]).fold(0.0, f32::max);
+        let p = [0, 100, 0];
+        for (name, body, clip, n) in [("minecraft:oak_fence", 1.5, 1.0, 3), ("minecraft:nether_brick_fence", 1.5, 1.0, 3), ("minecraft:glass_pane", 1.0, 1.0, 3), ("minecraft:stone", 1.0, 1.0, 1)] {
+            let h = state::of(&sh.blocks, name, &[]).unwrap();
+            for z in -1..=1 {
+                t.memo.insert([0, 100, z], h);
+            }
+            let (a, b) = (shape_with(&sh, &mut |q| t.block(&sh, q), p, h), t.clip(&sh, p).into_owned());
+            // 投げた物の当たりは、柱と腕を囲む 1 つの箱（端まで届く）
+            assert_eq!((top(&a), top(&b), a.len(), b.len()), (body, clip, n, 1), "{name}");
+            assert_eq!((b[0][2], b[0][5]), (0.0, 1.0), "{name}");
+        }
+        // 直角につながった柵は、隅まで当たる 1 つの箱（体の当たりは腕のまま）
+        let f = state::of(&sh.blocks, "minecraft:oak_fence", &[]).unwrap();
+        t.memo.insert([0, 100, -1], sh.air);
+        t.memo.insert([1, 100, 0], f);
+        t.memo.insert([0, 100, 0], f);
+        t.memo.insert([0, 100, 1], f);
+        assert_eq!(t.clip(&sh, p).into_owned(), vec![[0.375, 0.0, 0.375, 1.0, 1.0, 1.0]]);
+        assert_eq!(shape_with(&sh, &mut |q| t.block(&sh, q), p, f).len(), 3);
+        t.memo.insert([1, 100, 0], sh.air);
+        // 塀は 1 つの箱: まっすぐは幅 0.375・投げた物の高さ 0.8125、柱があれば幅 0.5・高さ 1
+        let w = wall(&sh, "short", "none", "short");
+        t.memo.insert(p, w);
+        assert_eq!(shape_with(&sh, &mut |q| t.block(&sh, q), p, w), vec![[0.3125, 0.0, 0.0, 0.6875, 1.5, 1.0]]);
+        assert_eq!(t.clip(&sh, p).into_owned(), vec![[0.3125, 0.0, 0.0, 0.6875, 0.8125, 1.0]]);
+        let w = wall(&sh, "none", "tall", "short");
+        t.memo.insert(p, w);
+        assert_eq!(t.clip(&sh, p).into_owned(), vec![[0.25, 0.0, 0.25, 1.0, 1.0, 1.0]]);
+    }
+
+    /// 飾り壺とコーラスの茎は、矢の当たりが体の当たりと違う（bp/KaroPot1・KaroAr1）
+    #[test]
+    fn pot_and_chorus_clip() {
+        let sh = shared();
+        let p = [0, 100, 0];
+        let mut t = ground(&sh);
+        t.memo.insert(p, state::of(&sh.blocks, "minecraft:decorated_pot", &[]).unwrap());
+        assert_eq!(t.clip(&sh, p).into_owned(), vec![[0.0625, 0.0, 0.0625, 0.9375, 1.0, 0.9375]]);
+        assert!(t.boxes(&sh, p).iter().all(|b| b[0] < 0.05 && b[3] > 0.95));
+        for (down, up, lo, hi) in [(false, false, 0.125, 0.875), (true, false, 0.0, 0.875), (true, true, 0.0, 1.0)] {
+            t.memo.insert(p, state::of(&sh.blocks, "minecraft:chorus_plant", &[("minecraft:connection_down", V::B(down)), ("minecraft:connection_up", V::B(up)), ("minecraft:connection_east", V::B(true))]).unwrap());
+            assert_eq!(t.clip(&sh, p).into_owned(), vec![[0.125, lo, 0.125, 0.875, hi, 0.875]]);
+        }
+    }
+
+    /// 柵は、横に並んだゲートとだけつながる（ゲートの向きと直角の側）
+    #[test]
+    fn fence_beside_gate() {
+        let sh = shared();
+        let fence = state::of(&sh.blocks, "minecraft:oak_fence", &[]).unwrap();
+        for (dir, z, on) in [("north", 1, false), ("east", 1, true), ("west", -1, true), ("south", -1, false)] {
+            let mut t = ground(&sh);
+            t.memo.insert([0, 100, 0], fence);
+            t.memo.insert([0, 100, z], state::of(&sh.blocks, "minecraft:fence_gate", &[("minecraft:cardinal_direction", V::S(dir))]).unwrap());
+            let b = t.clip(&sh, [0, 100, 0]).into_owned();
+            assert_eq!((b.len(), b[0][2] == 0.0 || b[0][5] == 1.0), (1, on), "{dir}");
+        }
+    }
+
+    /// 階段の角（数は BDS 1.26.70.3 の落とし物: bp/KaroSt1 の「階段角外」「階段角内」）と、矢の当たりはまっすぐのまま
+    #[test]
+    fn stair_corners() {
+        let sh = shared();
+        let st = |d: i32, ud: bool| state::of(&sh.blocks, "minecraft:oak_stairs", &[("weirdo_direction", V::I(d as _)), ("upside_down_bit", V::B(ud))]).unwrap();
+        let p = [0, 100, 0];
+        let shape = |put: &[([i32; 3], u32)]| {
+            let mut t = ground(&sh);
+            for (q, h) in put {
+                t.memo.insert(*q, *h);
+            }
+            (shape_with(&sh, &mut |q| t.block(&sh, q), p, put[0].1), t.clip(&sh, p).into_owned())
+        };
+        let low = [0.0, 0.0, 0.0, 1.0, 0.5, 1.0];
+        let straight = vec![low, [0.5, 0.5, 0.0, 1.0, 1.0, 1.0]];
+        // 東が高い階段 1 つ
+        assert_eq!(shape(&[(p, st(0, false))]), (straight.clone(), straight.clone()));
+        // 東隣が南向き: 高いのは南東の 1/4 だけ
+        let (a, b) = shape(&[(p, st(0, false)), ([1, 100, 0], st(2, false))]);
+        assert_eq!((a, b), (vec![low, [0.5, 0.5, 0.5, 1.0, 1.0, 1.0]], straight.clone()));
+        // 西隣が南向き: 南西の 1/4 も高い
+        let (a, b) = shape(&[(p, st(0, false)), ([-1, 100, 0], st(2, false))]);
+        assert_eq!((a, b), (vec![low, [0.5, 0.5, 0.0, 1.0, 1.0, 1.0], [0.0, 0.5, 0.5, 0.5, 1.0, 1.0]], straight.clone()));
+        // 角になる先の隣が自分と同じ向きなら、まっすぐ（外は北・内は南を見る）
+        assert_eq!(shape(&[(p, st(0, false)), ([1, 100, 0], st(2, false)), ([0, 100, -1], st(0, false))]).0, straight);
+        assert_eq!(shape(&[(p, st(0, false)), ([-1, 100, 0], st(2, false)), ([0, 100, 1], st(0, false))]).0, straight);
+        // 上下が違う階段とは角にならない
+        assert_eq!(shape(&[(p, st(0, false)), ([1, 100, 0], st(2, true))]).0, straight);
+        // 逆さ
+        assert_eq!(shape(&[(p, st(3, true))]).0, vec![[0.0, 0.5, 0.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0, 0.5, 0.5]]);
+    }
+
+    /// 物陰の爆発で人が受ける傷（強さ 2・3 マス西・床から 0.5 上。壁は人のすぐ西）
+    #[test]
+    fn blast_cover() {
+        let sh = shared();
+        let of = |n: &str| state::of(&sh.blocks, n, &[]).unwrap();
+        let slab = state::of(&sh.blocks, "minecraft:smooth_stone_slab", &[("minecraft:vertical_half", V::S("bottom"))]).unwrap();
+        let col = |h: u32, n: i32| (-1..=1).flat_map(move |z| (0..n).map(move |y| ([-1, 100 + y, z], h))).collect::<Vec<_>>();
+        let walls = vec![([-1, 100, -1], wall(&sh, "none", "none", "short")), ([-1, 100, 0], wall(&sh, "short", "none", "short")), ([-1, 100, 1], wall(&sh, "short", "none", "none"))];
+        for (name, blocks, want) in [
+            ("なし", vec![], 5.159),
+            ("石 1 段", col(of("minecraft:stone"), 1), 1.703),
+            ("石 2 段", col(of("minecraft:stone"), 2), 1.0),
+            ("上だけ", vec![([-1, 101, 0], of("minecraft:stone"))], 3.303),
+            ("ハーフ", col(slab, 1), 3.303),
+            ("柵 1 段", col(of("minecraft:oak_fence"), 1), 1.952),
+            ("柵 2 段", col(of("minecraft:oak_fence"), 2), 1.0),
+            ("板ガラス 2 段", col(of("minecraft:glass_pane"), 2), 1.0),
+            ("葉 2 段", col(of("minecraft:oak_leaves"), 2), 1.0),
+            ("塀 1 段", walls, 2.471),
+        ] {
+            let mut t = ground(&sh);
+            for (p, h) in blocks {
+                t.memo.insert(p, h);
+            }
+            let (c, feet) = ([-2.5, 100.5, 0.5], [0.5, 100.0, 0.5]);
+            let near = 1.0 - (0..3).map(|i| (feet[i] - c[i] as f32).powi(2)).sum::<f32>().sqrt() / 4.0;
+            let i = near * super::super::thrown::seen(&mut t, &sh, c, feet, 0.6, 1.8);
+            let dmg = (i * i + i) / 2.0 * 28.0 + 1.0;
+            assert!((dmg - want).abs() < 0.01, "{name}: {dmg}（BDS {want}）");
         }
     }
 }
@@ -1107,5 +1593,116 @@ mod depen_tests {
             }
         }
         assert!(moves <= 3, "{moves} 回動いた: {p:?}");
+    }
+}
+
+/// ボーダーの柱（12/25 #1641）。数は BDS 1.26.70.3 の bp/KaroBord1
+#[cfg(test)]
+mod border_wall_tests {
+    use super::*;
+
+    /// z = at の 1 列が全部ボーダー
+    fn row(at: i32) -> impl Fn(i32, i32) -> Option<border::Cols> + Copy {
+        move |_, cz| {
+            (cz == at >> 4).then(|| {
+                let mut c: border::Cols = [0; 16];
+                c[(at & 15) as usize] = 0xffff;
+                c
+            })
+        }
+    }
+
+    /// collect と同じ範囲で柱を集めて、1 tick 動かす
+    fn step(pos: [f32; 3], w: f32, h: f32, d: [f32; 3], at: i32, ground: bool) -> Moved {
+        // ボートは幅 1.0 の箱で動き、足りない 0.2 ずつは柱のほうを広げる
+        let wide = (w - 1.0).max(0.0) / 2.0;
+        let b = aabb(pos, w.min(1.0), h);
+        let mut buf = vec![];
+        let (lo, hi) = ([0, 2].map(|i| b[i].min(b[i] + d[i]) - 0.01), [0, 2].map(|i| b[i + 3].max(b[i + 3] + d[i]) + 0.01));
+        border_walls(&b, lo, hi, wide, row(at), &mut buf);
+        slide(b, d, &buf, ground)
+    }
+
+    #[test]
+    fn bodies_stop_where_bds_stops_them() {
+        // 幅・高さ → 止まる z（豚・ゾンビ・ボート・TNT）。遅い歩きでも、1 tick に 3 動く勢いでも同じ
+        for (w, h, rest) in [(0.9, 0.9, -0.45), (0.6, 1.9, -0.3), (1.4, 0.455, -0.7), (0.98, 0.98, -0.49)] {
+            for v in [0.1, 0.9, 3.0] {
+                let mut p = [3.5, 104.0, -4.0];
+                let mut hit = false;
+                for _ in 0..60 {
+                    let m = step(p, w, h, [0.0, 0.0, v], 0, true);
+                    p = m.pos;
+                    hit |= m.hit_wall;
+                }
+                assert!((p[2] - rest).abs() < 1e-3 && hit, "幅 {w}・速さ {v}: {p:?}");
+                assert_eq!(p[1], 104.0, "段差のように登った");
+            }
+            // 反対側から
+            let mut p = [3.5, 104.0, 5.0];
+            for _ in 0..60 {
+                p = step(p, w, h, [0.0, 0.0, -0.4], 0, true).pos;
+            }
+            assert!((p[2] - (1.0 - rest)).abs() < 1e-3, "{p:?}");
+            // 触れたまま、壁に沿って動ける
+            let q = step(p, w, h, [0.2, 0.0, -0.4], 0, true).pos;
+            assert!((q[0] - 3.7).abs() < 1e-3 && (q[2] - p[2]).abs() < 1e-3, "{p:?} → {q:?}");
+        }
+        // 幅 1 の水路で柱に寄って置いたボート（本当の幅では重なっている）も、動ける
+        let q = step([3.5, 104.0, -0.5], 1.4, 0.455, [0.2, 0.0, 0.1], 0, true).pos;
+        assert!((q[0] - 3.7).abs() < 1e-3 && (q[2] + 0.5).abs() < 1e-3, "{q:?}");
+        // 落とした物（体の箱 0.25）
+        let mut z = -4.0f32;
+        for _ in 0..40 {
+            z += stop_at_walls([3.5, z], 0.125, [0.0, 0.9], row(0))[1];
+        }
+        assert!((z + 0.125).abs() < 1e-3, "{z}");
+        // 柱から離れた所・壁に沿った動きはそのまま
+        assert_eq!(stop_at_walls([3.5, -4.0], 0.125, [0.3, 0.9], row(0)), [0.3, 0.9]);
+        assert_eq!(stop_at_walls([3.5, -0.125], 0.125, [0.3, 0.2], row(0)), [0.3, 0.0]);
+    }
+
+    /// 壁に触れたまま落ちる・跳べる。もう柱の中にいる体も落ちて、外へは出られる。遠い座標（f32 の丸めが 0.016）でも同じ
+    #[test]
+    fn walls_never_hold_a_body_up() {
+        for (at, x) in [(0, 3.5), (215360, -152734.5)] {
+            for off in [-0.3f32, -0.2, 0.2, 0.5, 0.8, 1.3] {
+                let p = [x, 104.0, at as f32 + off];
+                for vz in [-0.1, 0.0, 0.1] {
+                    let down = step(p, 0.6, 1.9, [0.0, -0.5, vz], at, false);
+                    assert!((down.pos[1] - 103.5).abs() < 1e-3 && !down.on_ground, "{off} {vz} {:?}", down.pos);
+                    assert!((step(p, 0.6, 1.9, [0.0, 0.42, vz], at, false).pos[1] - 104.42).abs() < 1e-3);
+                }
+            }
+            let mut p = [x, 104.0, at as f32 + 0.2];
+            for _ in 0..12 {
+                p = step(p, 0.6, 1.9, [0.0, 0.0, -0.1], at, true).pos;
+            }
+            assert!(p[2] < at as f32 - 0.9, "中から出られない: {p:?}");
+        }
+    }
+
+    #[test]
+    fn sight_is_cut_by_a_column() {
+        let c = |a, b| crosses_border(a, b, row(0));
+        assert!(c([3.5, -5.5], [3.5, 5.0]));
+        assert!(c([3.5, 5.0], [3.5, -5.5]));
+        assert!(c([-20.3, -30.2], [14.7, 3.1]), "斜め・チャンクをまたぐ");
+        // こちら側どうし・壁に沿った線・1 マス
+        assert!(!c([3.5, -5.5], [3.5, -0.1]));
+        assert!(!c([-20.3, -0.5], [30.7, -0.5]));
+        assert!(!c([3.5, 1.2], [9.5, 7.0]));
+        assert!(!c([3.5, -5.5], [3.6, -5.4]));
+        // 1 本だけの柱: 横を通る線は切れない
+        let one = |_: i32, cz: i32| {
+            (cz == 0).then(|| {
+                let mut c: border::Cols = [0; 16];
+                c[0] = 1 << 3;
+                c
+            })
+        };
+        assert!(crosses_border([3.5, -3.0], [3.5, 3.0], one));
+        assert!(!crosses_border([4.5, -3.0], [4.5, 3.0], one));
+        assert!(!crosses_border([2.5, -3.0], [2.9, 3.0], one));
     }
 }

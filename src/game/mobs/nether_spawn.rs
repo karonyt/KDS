@@ -340,7 +340,7 @@ fn herd_spawn(m: &mut Mobs, shared: &Shared, at: [i32; 3], floor: Floor, dist: f
         m.spawn_why[4] += 1;
         return;
     }
-    if left <= 0 || (floor == Floor::Solid && t.defs[def].id == "minecraft:strider") || !spawn::roomy(&mut m.terrain_x[0], shared, &t.defs[def], [x, y, z]) {
+    if left <= 0 || (floor == Floor::Solid && t.defs[def].id == "minecraft:strider") || !spawn::roomy(&mut m.terrain_x[0], shared, &t.defs[def], [x, y, z], 0.0) {
         m.spawn_why[4] += 1;
         return;
     }

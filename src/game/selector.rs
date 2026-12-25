@@ -714,7 +714,7 @@ fn has_item(w: &W, s: &super::session::Session, h: &HasItem) -> bool {
 fn all_ents(w: &W, a: &SelArgs) -> Vec<Ent> {
     let mut v: Vec<Ent> = w.players().into_iter().map(Ent::Player).collect();
     v.extend(w.ents.items.keys().map(|&k| Ent::Item(k)));
-    v.extend(w.ents.mobs.list.values().filter(|m| m.dead.is_none()).map(|m| Ent::Mob(m.rid)));
+    v.extend(w.ents.mobs.list.values().filter(|m| m.dead.is_none() && m.health > 0.0).map(|m| Ent::Mob(m.rid)));
     v.extend(w.ents.mobs.proj_ids().into_iter().map(Ent::Proj));
     // 経験値オーブは何百個にもなるので、種類・家族・タグでどうせ合わないときは並べない
     if a.types.iter().all(|(t, neg)| *neg || t == super::xp::ORB_ID)

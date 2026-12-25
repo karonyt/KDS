@@ -1,6 +1,7 @@
 // karo-server が送った Java 版の clientbound のパケット（KARO_JAVA_DUMP）を、server.jar 26.3 の本物のデコーダで 1 つずつ読む。
 // 読み残し・読み過ぎ・例外を出す。設定の段階で届いたレジストリとタグから、クライアントと同じ道（RegistryDataLoader）でレジストリを作り、
 // プレイの段階はそれで読む。
+// 読めても、クライアントが当てはめる所で切れる物（エンティティの値の番号・型、体力の無い物への属性、無いボスバーの更新）も調べる。
 // 使い方: tools/java-check/check.sh <ダンプ>（README.md）
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -73,8 +74,10 @@ public class Check {
             if (p instanceof ClientboundRegistryDataPacket rd) regs.put(rd.registry(), rd.entries());
             if (p instanceof ClientboundUpdateTagsPacket ut && r.phase == 1) tags.putAll(ut.tags());
             if (p instanceof net.minecraft.network.protocol.game.ClientboundCommandsPacket cp) commands(cp);
+            if (p != null && r.phase == 2) apply(p, i);
         }
         for (var e : counts.entrySet()) System.out.printf("  %-45s OK %d・NG %d%n", e.getKey(), e.getValue()[0], e.getValue()[1]);
+        System.out.println("  エンティティの値を調べた種類: " + seen);
         System.out.println(ng == 0 ? "確認OK 全部のパケットを本物のデコーダで読めた（" + Math.min(i, recs.size()) + " 個）" : "確認NG " + ng + " 個");
         System.exit(ng == 0 ? 0 : 1);
     }
@@ -103,6 +106,94 @@ public class Check {
             while (c != null) { sb.append(" ← ").append(c.getClass().getSimpleName()).append(": ").append(c.getMessage()); c = c.getCause(); }
             System.out.printf("確認NG #%d %s（%d バイト・読んだ所 %d）%s%n", i, name, r.data.length, buf.readerIndex(), sb);
             return null;
+        }
+    }
+
+    // ---- クライアントの世界に当てはめる所（読めるのに切れる物）----
+    // 12/24: アドオンの粒（item_display）の明るさを 4 バイトで書いていて、読み終えることはできるのに次の番号が 240 になり、
+    // クライアントが「Index 240 out of bounds for length 25」で切れた（SynchedEntityData.assignValues）。
+    // 番号と型を、種類ごとの表（クラスの static な EntityDataAccessor。親まで）と見比べる
+    static Map<Integer, net.minecraft.world.entity.EntityType<?>> world = new HashMap<>();
+    static Map<net.minecraft.world.entity.EntityType<?>, Class<?>> classes;
+    static Map<Class<?>, Map<Integer, net.minecraft.network.syncher.EntityDataAccessor<?>>> tables = new HashMap<>();
+    static Map<String, Integer> seen = new TreeMap<>();
+    static Set<UUID> bars = new HashSet<>();
+    static int me = -1;
+
+    static Class<?> raw(java.lang.reflect.Type t) {
+        if (t instanceof Class<?> c) return c;
+        if (t instanceof java.lang.reflect.ParameterizedType p) return raw(p.getRawType());
+        if (t instanceof java.lang.reflect.WildcardType w) return raw(w.getUpperBounds()[0]);
+        return null;
+    }
+
+    // EntityType<X> の X（static な項目の型から）
+    static Class<?> classOf(net.minecraft.world.entity.EntityType<?> t) {
+        if (classes == null) {
+            classes = new HashMap<>();
+            for (String n : new String[] {"net.minecraft.world.entity.EntityType", "net.minecraft.world.entity.EntityTypes"}) {
+                Class<?> k;
+                try { k = Class.forName(n); } catch (ClassNotFoundException e) { continue; }
+                for (var f : k.getDeclaredFields()) {
+                    if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) || !net.minecraft.world.entity.EntityType.class.isAssignableFrom(f.getType())) continue;
+                    f.setAccessible(true);
+                    try {
+                        if (f.getGenericType() instanceof java.lang.reflect.ParameterizedType p) classes.put((net.minecraft.world.entity.EntityType<?>) f.get(null), raw(p.getActualTypeArguments()[0]));
+                    } catch (IllegalAccessException e) { throw new RuntimeException(e); }
+                }
+            }
+        }
+        return classes.get(t);
+    }
+
+    static Map<Integer, net.minecraft.network.syncher.EntityDataAccessor<?>> table(Class<?> c) {
+        return tables.computeIfAbsent(c, x -> {
+            Map<Integer, net.minecraft.network.syncher.EntityDataAccessor<?>> m = new HashMap<>();
+            for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass())
+                for (var f : k.getDeclaredFields())
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType() == net.minecraft.network.syncher.EntityDataAccessor.class) {
+                        f.setAccessible(true);
+                        try { var a = (net.minecraft.network.syncher.EntityDataAccessor<?>) f.get(null); m.put(a.id(), a); } catch (IllegalAccessException e) { throw new RuntimeException(e); }
+                    }
+            return m;
+        });
+    }
+
+    static void apply(Packet<?> p, int i) {
+        var player = net.minecraft.world.entity.EntityTypes.PLAYER;
+        if (p instanceof net.minecraft.network.protocol.game.ClientboundLoginPacket l) { world.clear(); me = l.playerId(); world.put(me, player); }
+        if (p instanceof net.minecraft.network.protocol.game.ClientboundRespawnPacket) { world.clear(); world.put(me, player); }
+        if (p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a) world.put(a.getId(), a.getType());
+        if (p instanceof net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket r) r.entityIds().forEach((int id) -> world.remove(id));
+        if (p instanceof net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket d) {
+            var t = world.get(d.id());
+            if (t == null) return; // クライアントは黙って捨てる
+            String name = BuiltInRegistries.ENTITY_TYPE.getKey(t).getPath();
+            seen.merge(name, 1, Integer::sum);
+            Class<?> c = classOf(t);
+            if (c == null) { ng++; System.out.println("確認NG #" + i + " " + name + " のクラスが分からない"); return; }
+            var m = table(c);
+            for (var v : d.packedItems()) {
+                var a = m.get(v.id());
+                if (a == null) { ng++; System.out.printf("確認NG #%d %s: 値の番号 %d は無い（0〜%d）。クライアントは切れる%n", i, name, v.id(), m.size() - 1); }
+                else if (a.serializer() != v.serializer()) { ng++; System.out.printf("確認NG #%d %s: 値の番号 %d の型が違う（%d ではなく %d）。クライアントは切れる%n", i, name, v.id(), net.minecraft.network.syncher.EntityDataSerializers.getSerializedId(v.serializer()), net.minecraft.network.syncher.EntityDataSerializers.getSerializedId(a.serializer())); }
+            }
+        }
+        if (p instanceof net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket u) {
+            var t = world.get(u.getEntityId());
+            Class<?> c = t == null ? null : classOf(t);
+            if (c != null && !net.minecraft.world.entity.LivingEntity.class.isAssignableFrom(c)) { ng++; System.out.printf("確認NG #%d %s: 体力の無い物に属性を送った。クライアントは切れる%n", i, BuiltInRegistries.ENTITY_TYPE.getKey(t).getPath()); }
+        }
+        if (p instanceof net.minecraft.network.protocol.game.ClientboundBossEventPacket b) {
+            b.dispatch(new net.minecraft.network.protocol.game.ClientboundBossEventPacket.Handler() {
+                void need(UUID id, String what) { if (!bars.contains(id)) { ng++; System.out.printf("確認NG #%d 無いボスバーの%sを変えた。クライアントは切れる%n", i, what); } }
+                public void add(UUID id, net.minecraft.network.chat.Component name, float progress, net.minecraft.world.BossEvent.BossBarColor color, net.minecraft.world.BossEvent.BossBarOverlay overlay, boolean darken, boolean music, boolean fog) { bars.add(id); }
+                public void remove(UUID id) { bars.remove(id); }
+                public void updateProgress(UUID id, float progress) { need(id, "割合"); }
+                public void updateName(UUID id, net.minecraft.network.chat.Component name) { need(id, "名前"); }
+                public void updateStyle(UUID id, net.minecraft.world.BossEvent.BossBarColor color, net.minecraft.world.BossEvent.BossBarOverlay overlay) { need(id, "色"); }
+                public void updateProperties(UUID id, boolean darken, boolean music, boolean fog) { need(id, "性質"); }
+            });
         }
     }
 

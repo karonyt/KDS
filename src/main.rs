@@ -776,6 +776,8 @@ fn main() -> std::io::Result<()> {
             wait = Duration::ZERO;
         }
         let mut evs = held.pace(net.poll(wait), ticked);
+        // ここから周の終わりまでは、保存のスレッドに写しを取らせない（周と周の間に取る）
+        let _round = karo_server::world::source::round();
         // 引き継ぎは、つないですぐにまとめて来る（来なかった人の分は捨てる）
         if started.elapsed() > Duration::from_secs(10) {
             held.left.clear();
@@ -1078,7 +1080,8 @@ fn main() -> std::io::Result<()> {
             karo_server::game::blocks::brittle::tick(&mut sessions, &shared, &mut outbox, &ents, t);
             karo_server::game::blocks::brush::tick(&mut sessions, &shared, &mut outbox, t);
             karo_server::game::lodestone::tick(&sessions, &shared, &mut outbox, t);
-            karo_server::game::beacon::tick(&mut sessions, &shared, t);
+            karo_server::game::beacon::tick(&mut sessions, &shared, &mut outbox, t);
+            karo_server::game::conduit::tick(&mut sessions, &shared, &mut ents, &mut outbox, &mut rng, t);
             karo_server::game::maps::tick(&mut sessions, &shared, &mut outbox, t);
             lap.mark("レッドストーン");
         }
@@ -1092,7 +1095,9 @@ fn main() -> std::io::Result<()> {
         lap.mark("ブロックの更新");
         // スクリプト（ScriptAPI。動いていなければ何もしない。src/script）
         for t in (ticked + 1).max(tick.saturating_sub(4))..=tick {
+            karo_server::world::watch::rs_script(true);
             karo_server::script::tick(&mut sessions, &shared, &mut outbox, &mut ents, &mut rng, t);
+            karo_server::world::watch::rs_script(false);
             karo_server::plugins::tick(&sessions, &mut outbox);
         }
         lap.mark("スクリプト");
@@ -1348,7 +1353,8 @@ fn main() -> std::io::Result<()> {
         encoder.drain(&mut net);
         net.flush();
         if tick_advanced {
-            for (&id, s) in sessions.iter() {
+            // Java の人は PlayerAuthInput を送らない（いつも「入力が来ない」になり、10 秒ごとに出て、全員が固まったかの数え方にも入っていた）
+            for (&id, s) in sessions.iter().filter(|(id, _)| !karo_server::java::is_java(**id)) {
                 karo_server::game::stall::watch(id, s, net.queued(id));
             }
             karo_server::game::stall::mass_check();

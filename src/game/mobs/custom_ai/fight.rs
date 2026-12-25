@@ -161,14 +161,26 @@ pub(super) fn move_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize, running: b
                     return false;
                 }
                 let tgt = [q[0] as f32 + 0.5, q[1] as f32, q[2] as f32 + 0.5];
-                if hdist(tgt, m.pos) <= radius + 0.5 && (m.pos[1] - tgt[1]).abs() < 1.5 {
-                    stop(m);
-                    // 踏む（20 tick おき）。卵の数を 1 つ減らす（BDS: 踏むたびに 1 つ割れ、最後の 1 つでブロックが消える）
-                    if (age + m.rid) % 20 == 0 {
-                        stomp_egg(c, q);
+                if hdist(tgt, m.pos) <= *radius && (m.pos[1] - tgt[1]).abs() < 1.5 {
+                    // 上で跳ねて、着いてから 3 秒で残りが全部なくなる（BDS 1.26.70.3 12/24 bp/KaroZe1。crops.rs の stomp と同じ）。
+                    // goal_t は、卵へ向かっている間は 0・着いたら着いた時
+                    let since = m.bpx.as_ref().unwrap().goal_t[i];
+                    if since == 0 {
+                        m.bpx.as_mut().unwrap().goal_t[i] = age.max(1);
+                    } else if age >= since + super::super::crops::STOMP_TICKS {
+                        op(Op::SetHash { at: q, hash: c.sh.air, force: false, fx: Some(h) });
+                        m.bpx.as_mut().unwrap().goal_t2[i] = 0;
+                        m.bpx.as_mut().unwrap().goal_t[i] = age + *interval as u64;
+                        stop(m);
+                        return false;
+                    } else if (age - since) % 30 == 10 && m.on_ground {
+                        m.vel[1] = 0.34;
                     }
+                    m.ai.goal = Some((tgt, *speed));
+                    m.ai.path.clear();
                     return true;
                 }
+                m.bpx.as_mut().unwrap().goal_t[i] = 0;
                 go(m, c, tgt, *speed);
                 return true;
             }
@@ -176,9 +188,14 @@ pub(super) fn move_goal(m: &mut Mob, c: &mut Ctx, g: &Goal, i: usize, running: b
                 return false;
             }
             m.bpx.as_mut().unwrap().goal_t[i] = age + *interval as u64;
+            // 探すのは 9 回に 1 回（interval 20 で、歩き出すまで平均 179 tick）
+            if c.rng.next() % 9 != 0 {
+                return false;
+            }
             match find_block(m, c, *range, *height, egg) {
                 Some(q) => {
                     m.bpx.as_mut().unwrap().goal_t2[i] = pack(q);
+                    m.bpx.as_mut().unwrap().goal_t[i] = 0;
                     true
                 }
                 None => false,
@@ -526,16 +543,4 @@ fn plain_of(n: &str) -> Option<&'static str> {
     INFESTED.iter().find(|x| x.1 == n).map(|x| x.0)
 }
 
-/// カメの卵を 1 つ割る（turtle_egg_count: one_egg → 消える・two_egg → one_egg …）
-fn stomp_egg(c: &mut Ctx, q: [i32; 3]) {
-    use crate::game::blocks::state::{self, V};
-    let h = c.t.block(c.sh, q);
-    let next = match state::get_s(&c.sh.blocks, h, "turtle_egg_count") {
-        Some("four_egg") => "three_egg",
-        Some("three_egg") => "two_egg",
-        Some("two_egg") => "one_egg",
-        _ => "",
-    };
-    let to = if next.is_empty() { c.sh.air } else { state::set(&c.sh.blocks, h, &[("turtle_egg_count", V::S(next))]) };
-    op(Op::SetHash { at: q, hash: to, force: false, fx: Some(h) });
-}
+

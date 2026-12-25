@@ -251,6 +251,20 @@ impl Store {
         self.player_ids.contains_key(key)
     }
 
+    /// xuid の付け替え（Java の人の前の ID → 今の XUID）。新しい方がまだ無く、古い方があるときだけ移す
+    pub fn rename_player_key(&mut self, old: &str, new: &str) -> bool {
+        if self.player_ids.contains_key(new) {
+            return false;
+        }
+        let Some(id) = self.player_ids.remove(old) else { return false };
+        self.player_ids.insert(new.to_string(), id);
+        if self.bds_merged.remove(old) {
+            self.bds_merged.insert(new.to_string());
+        }
+        self.dirty = true;
+        true
+    }
+
     /// BDS の UniqueID をそのまま id にする（BDS から来た人。アドオンが player.id で覚えた値とつながる）
     pub fn set_player_id(&mut self, key: &str, id: String) -> String {
         self.player_ids.insert(key.to_string(), id.clone());
@@ -614,6 +628,23 @@ mod tests {
         let a: serde_json::Value = serde_json::from_str(&s.to_body()).unwrap();
         let b: serde_json::Value = serde_json::from_str(&fresh.to_body()).unwrap();
         assert_eq!(a, b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_player_key_moves_id_once() {
+        let dir = std::env::temp_dir().join(format!("karo-store-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Store::load(&dir);
+        let id = s.player_id("java-00ff");
+        s.mark_bds_merged("java-00ff");
+        assert!(s.rename_player_key("java-00ff", "8000000000000000001"));
+        assert_eq!(s.player_id("8000000000000000001"), id);
+        assert!(s.bds_merged("8000000000000000001"));
+        assert!(!s.has_player("java-00ff"));
+        // 新しい方がもうあれば移さない
+        let _ = s.player_id("java-11aa");
+        assert!(!s.rename_player_key("java-11aa", "8000000000000000001"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

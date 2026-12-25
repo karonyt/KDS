@@ -84,23 +84,9 @@ fn mob_in(v: &nbt::Value) -> Option<usize> {
 }
 
 /// スポナー p（中心 c）から to まで、視線を遮るブロックが無いか（Java/BDS の TrialSpawner.inLineOfSight: 中心から目/湧く所へ当たり判定で clip）。
-/// スポナー自身のマスと行き先のマスは見ない。0.25 刻み。
+/// スポナー自身のマスと行き先のマスは見ない
 fn sight(t: &mut super::physics::Terrain, sh: &Shared, p: P, c: [f32; 3], to: [f32; 3]) -> bool {
-    let d = [to[0] - c[0], to[1] - c[1], to[2] - c[2]];
-    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let n = ((l / 0.25).ceil() as i32).clamp(1, 160);
-    let end = [to[0].floor() as i32, to[1].floor() as i32, to[2].floor() as i32];
-    for i in 1..n {
-        let k = i as f32 / n as f32;
-        let q = [(c[0] + d[0] * k).floor() as i32, (c[1] + d[1] * k).floor() as i32, (c[2] + d[2] * k).floor() as i32];
-        if q == p || q == end {
-            continue;
-        }
-        if t.boxes(sh, q).iter().any(|x| x[4] - x[1] > 0.5 && x[3] - x[0] > 0.5) {
-            return false;
-        }
-    }
-    true
+    super::physics::clear_line(t, sh, c, to, &[p, [to[0].floor() as i32, to[1].floor() as i32, to[2].floor() as i32]])
 }
 
 /// 人を見つける（Java/BDS の PlayerDetector: 範囲 r 以内・サバイバル/アドベンチャーで生きている人・スポナーから目まで視線が通る人だけ）。

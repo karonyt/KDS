@@ -2,13 +2,13 @@
 //! 値は BDS 1.26.66 の behavior_packs/vanilla/entities/*.json。フラグは BDS を gt-join で見て合わせた。
 //!
 //! - キツネ: 赤/雪（雪の積もる所）・口に物（大人 95% のうち fox_equipment の 20%）・落ちている物を拾う・食べ物は 28 秒で食べる・
-//!   人（10。信頼していない）とオオカミ・シロクマ（10）から逃げる・ウサギ/ニワトリ/魚を忍び寄って跳びかかる（12・5 で跳ぶ）・
-//!   昼の日陰で眠る（12 以内に動く者がいると起きる）・スイートベリーの茂みから食べる。
+//!   近くの人（信頼していない）・オオカミ・シロクマから離れる（avoid.rs）・ウサギ/ニワトリ/魚を忍び寄って跳びかかる（12・5 で跳ぶ）・
+//!   昼の日陰で眠る（12 以内に動く者がいると起きる）・スイートベリーの茂みから食べる・信頼している人を傷つけた者へ向かう（defend）。
 //! - パンダ: 遺伝子 2 つ（0〜15）で性格（怠け・心配性・遊び好き・攻撃的・弱い・茶色・ふつう）・竹/ケーキを持つと座って食べる・
-//!   怠け者は寝転ぶ・遊び好きは転がる・心配性は雷で怯えてほかのモブを避ける・攻撃的は殴り返す（6・仲間 41 も怒る）・
+//!   怠け者は寝転ぶ・遊び好きは転がる・心配性は雷で怯えてほかのモブと人を避ける（avoid.rs）・攻撃的は殴り返す（6・仲間 41 も怒る）・
 //!   弱い子はくしゃみ（スライムボール）。
 //! - ホッキョクグマ: 殴られると怒る（500 tick・6）・子の 16 以内に人が来ると大人が怒る・キツネを狙う・立ち上がって殴る。
-//! - ウサギ: 毛色（土地）・跳ねて進む・人（8）・オオカミ（4）・敵（4）から逃げる・ニンジン畑を食べる。
+//! - ウサギ: 毛色（土地）・跳ねて進む・近くの人・オオカミ・敵から離れる（avoid.rs）・ニンジン畑を食べる。
 //! - シルバーフィッシュ: 殴られると 20 以内の仲間も怒る・近くの虫食いブロックから仲間を呼ぶ・暇なら石に潜る。
 //! - 洞窟グモ: 噛むと毒（ノーマル 7 秒・ハード 15 秒）。
 //! - スノーゴーレム: 6 以内の敵に雪玉（1 秒ごと・10 まで）・歩いた跡に雪（温度 0.81 未満）・暑い所（1.0 より上）と水で傷む・
@@ -36,6 +36,8 @@ pub const F_STALKING: u32 = 91;
 /// st の値（キツネ）
 const FOX_SLEEP: u8 = 1;
 const FOX_POUNCE: u8 = 2;
+/// st の値（コウモリ）: ぶら下がっている
+pub(super) const BAT_HANG: u8 = 1;
 /// st の値（パンダ）
 const PANDA_SIT: u8 = 1;
 const PANDA_LAY: u8 = 2;
@@ -49,8 +51,6 @@ pub fn fix_def(d: &mut MobDef) {
         Special::Bat => {
             d.flies = true;
             d.gravity = false;
-            // float_wander は move_control なしで速さを直に決める（BDS のコウモリは 1 秒に 2〜3 ブロック飛ぶ）
-            d.speed = 0.35;
         }
         _ => super::more::fix_def(d),
     }
@@ -61,15 +61,15 @@ pub fn props(m: &Mob) -> Vec<(u32, i32)> {
 }
 
 /// 生き物の狙い・逃げる相手になるプレイヤー（サバイバル・アドベンチャー）
-fn live(s: &Session) -> bool {
+pub(super) fn live(s: &Session) -> bool {
     s.state == State::InGame && !s.dead && matches!(s.game_mode, 0 | 2)
 }
 
-fn sfeet(s: &Session) -> [f32; 3] {
+pub(super) fn sfeet(s: &Session) -> [f32; 3] {
     [s.position[0], s.position[1] - 1.62, s.position[2]]
 }
 
-fn held<'a>(shared: &'a Shared, s: &Session) -> &'a str {
+pub(super) fn held<'a>(shared: &'a Shared, s: &Session) -> &'a str {
     s.inv.held().map(|h| shared.tables.name(h.id)).unwrap_or("")
 }
 
@@ -195,12 +195,22 @@ pub fn init(m: &mut Mob, shared: &Shared, event: Option<&str>, rng: &mut Rng) {
                 5
             };
         }
+        // コウモリは、ぶら下がった姿で出る（BDS 1.26.70.3: AddActor に印 23。上が空いていれば、すぐ飛び立つ）
+        Special::Bat => {
+            m.ai.x.st = BAT_HANG;
+            set_flag(m, super::look::F_RESTING, true);
+        }
         _ => super::more::init(m, shared, event, rng),
     }
 }
 
 /// 読み込み（パンダの遺伝子は tame.rs が KaroProps に入れている）
 pub fn load(m: &mut Mob, c: &Compound) {
+    // 信頼している人（BDS と同じ名前: minecraft:trust の TrustedPlayersAmount と TrustedPlayer0…。人の番号は OwnerNew と同じ）
+    if m.def().special == Special::Fox {
+        let n = c.int("TrustedPlayersAmount").unwrap_or(0).clamp(0, 64);
+        m.ai.x.trust = (0..n).filter_map(|i| c.int(&format!("TrustedPlayer{i}"))).collect();
+    }
     if m.def().special == Special::Panda {
         m.variant = panda_kind(m.ai.x.props2[0], m.ai.x.props2[1]);
     }
@@ -208,6 +218,12 @@ pub fn load(m: &mut Mob, c: &Compound) {
 }
 
 pub fn save(m: &Mob, c: &mut Compound) {
+    if !m.ai.x.trust.is_empty() {
+        c.insert("TrustedPlayersAmount", Value::Int(m.ai.x.trust.len() as i32));
+        for (i, &k) in m.ai.x.trust.iter().enumerate() {
+            c.insert(format!("TrustedPlayer{i}"), Value::Long(k));
+        }
+    }
     super::more::save(m, c);
 }
 
@@ -297,12 +313,24 @@ static HIT_AT: Mutex<Vec<(u64, [f32; 3])>> = Mutex::new(Vec::new());
 pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
     let anger = ANGER.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     let hit_at = HIT_AT.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
-    for (from, p, r) in anger {
+    let (mut anger, mut n) = (anger, 0);
+    // 同じ（ピグリン, 人）の知らせは 1 回だけ。2 人が同じ tick に殴ると、互いの相手を書き換え合って終わらなかった（12/25 点検で見つけた）
+    let mut heard_by: std::collections::HashSet<(u64, ConnId)> = anger.iter().map(|a| (a.0, a.1)).collect();
+    while let Some(&(from, p, r)) = anger.get(n) {
+        n += 1;
+        // 狙えない人（クリエイティブなど）に殴られた者は怒らないので、仲間にも知らせない（mod.rs の anger）
+        if !super::huntable(p) {
+            continue;
+        }
+        let mut told: Vec<(u64, ConnId, f32)> = vec![];
         let Some(f) = m.list.get(&from) else { continue };
         let fp = hit_at.iter().find(|x| x.0 == from).map(|x| x.1).unwrap_or(f.pos);
         let (fd, fsp, fdef) = (f.dim, f.def().special, f.def());
         // ゾンビピグリン（Special なし）は同じ種類なら子も怒る（子にも pig_zombie_angry が付く）
         let same_id = fsp == Special::None;
+        // 傷つけた人が、傷つけられた者の追う距離の中か（外なら、仲間は怒るだけ）
+        let sight = super::ai::zombie_sight(f).unwrap_or(16.0);
+        let heard = sessions.get(&p).is_some_and(|s| ai::dist2(fp, [s.position[0], s.position[1] - 1.62, s.position[2]]) <= sight * sight);
         // 殴られた者も、知らせた順に狙い直す（BDS 1.26.70.3 12/23: 別々の人に殴られた 2 体は、どちらも最後に殴った人へ向かう。前は互いの相手が
         // 入れ替わり、目の前の人を 1 回殴っただけでやめた）
         if same_id {
@@ -323,7 +351,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
                     && (t.pos[2] - fp[2]).abs() <= hw + thw
                     && t.pos[1] <= fp[1] + fdef.height + r
                     && t.pos[1] + td.height >= fp[1] - r;
-                if td.id != fdef.id || !reach {
+                if td.id != fdef.id || !reach || (td.id == super::piglin::ID && t.is_baby()) {
                     continue;
                 }
             } else if ai::dist2(t.pos, fp) > r * r {
@@ -335,17 +363,29 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
                 continue; // broadcast_filters: panda_aggressive
             }
             // 知らされて狙い始めたゾンビピグリンは mob.warning（BDS 1.26.70.3: 殴られた 1 体のまわりの全員が鳴らす）
-            if same_id && t.ai.target != Some(p) {
-                let id = &t.def().id;
-                send_to(out, &t.viewers, &mob_sound(if t.is_baby() { "mob.warning.baby" } else { "mob.warning" }, t.eye(), id));
+            let pig = same_id && t.def().id == super::piglin::ID;
+            if same_id && !pig && t.ai.target != Some(p) {
+                send_to(out, &t.viewers, &voice(t, if t.is_baby() { "mob.warning.baby" } else { "mob.warning" }));
+            }
+            // 知らされて怒ったピグリンは、また仲間へ知らせる（BDS 1.26.70.3 12/24 bp/KaroPg4: 1 体を殴ると、列に並べた 28 先まで同じ tick に向いた。
+            // 前は殴られた者の 16 以内だけ。ゾンビピグリンは 12/23 の測りで広がらない）
+            if pig && (t.ai.target != Some(p) || t.ai.angry_until <= t.age) && heard_by.insert((t.rid, p)) {
+                told.push((t.rid, p, r));
             }
             if same_id && t.ai.target.is_none() {
                 t.ai.attack_cd = t.ai.attack_cd.max(20);
             }
             t.ai.target = Some(p);
-            t.ai.angry_until = if fsp == Special::Silverfish { u64::MAX } else { t.age + 500 };
+            // 遠い人は狙わない（ai::grudge_far）。BDS 1.26.70.3 12/24 bp/KaroRg4・KaroRg5・KaroTg1: オオカミ・シルバーフィッシュは人から 16 以内の仲間だけが
+            // 来る。ゾンビピグリンは、傷つけられた者が人から 13 なら 3 体に 1 体が 32 先からでも来て、傷つけられた者が 20・28 先なら誰も来ない
+            t.ai.x.grudge = Some(p);
+            if t.def().id == "minecraft:zombie_pigman" && !heard {
+                t.ai.target = None;
+            }
+            t.ai.angry_until = if fsp == Special::Silverfish { u64::MAX } else { t.age + if pig { 600 } else { 500 } };
             t.ai.goal = None;
         }
+        anger.extend(told);
     }
     let wake = WAKE.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     for from in wake {
@@ -367,6 +407,11 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
 
 pub fn damage(m: &mut Mob, dmg: f32, cause: &str) -> Option<f32> {
     let dmg = super::more2::damage(m, dmg, cause)?;
+    if m.def().special == Special::Bat && m.ai.x.st == BAT_HANG {
+        // ぶら下がっている間に傷ついたら飛び立つ（音なし。Java 版の Bat.hurt）
+        m.ai.x.st = 0;
+        set_flag(m, super::look::F_RESTING, false);
+    }
     match (m.def().special, cause) {
         (Special::Bat | Special::SnowGolem, "fall") => None,
         // キツネはスイートベリーの茂みで傷まない
@@ -402,6 +447,9 @@ pub fn on_melee_hit(s: &mut Session, d: &MobDef, difficulty: i32) {
 
 /// パンダの子の遺伝子（親から 1 つずつ・1/32 で入れ替わる）
 pub fn born(m: &mut Mobs, child: u64, a: u64, b: u64) {
+    if super::farm::born(m, child, a, b) {
+        return;
+    }
     let ga = m.list.get(&a).map(|x| x.ai.x.props2);
     let gb = m.list.get(&b).map(|x| x.ai.x.props2);
     let rng = &mut m.rng;
@@ -430,6 +478,82 @@ fn wake(m: &mut Mob) {
         m.ai.x.t1 = m.age + 40 + (m.rid % 100);
         set_flag(m, F_SLEEPING, false);
     }
+}
+
+/// 信頼している人を傷つけた者へ、キツネが向かう（12/25）。fox.json の trusting_fox の defend_trusted_target:
+/// within_radius 25・must_see false・aggro_sound mad、on_defend_start で docile_fox・昼寝を外して defending_fox
+/// （melee_box_attack。逃げる panic 2 より先の 1）と怒った声を付ける。minecraft.wiki Fox「In Bedrock, foxes that trust a
+/// player attack any mob (except goats) that harms their trusted player, including other players」。
+/// 相手がいなくなる（死ぬ・離れる）まで続く。相手がモブなら mobfight.rs、人なら think が見る
+pub(super) fn defend(m: &mut Mobs, harmed: &[(ConnId, super::wither::Tgt)], sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
+    use super::wither::Tgt;
+    for &(victim, by) in harmed {
+        let Some(key) = sessions.get(&victim).map(super::tame::owner_key) else { continue };
+        // 傷つけた者のいる所（信頼している別の人・ヤギ・狙えない人は除く）
+        let (at, dim, foe) = match by {
+            Tgt::M(r) => match m.list.get(&r).filter(|t| t.dead.is_none() && t.def().id != "minecraft:goat") {
+                Some(t) => (t.pos, t.dim, None),
+                None => continue,
+            },
+            Tgt::P(id) => match sessions.get(&id).filter(|s| id != victim && live(s)) {
+                Some(s) => (sfeet(s), s.dim, Some(super::tame::owner_key(s))),
+                None => continue,
+            },
+        };
+        let foxes: Vec<u64> = m
+            .list
+            .values()
+            .filter(|x| x.def().special == Special::Fox && x.dead.is_none() && x.dim == dim && x.ai.target.is_none() && x.mount.is_none())
+            .filter(|x| x.ai.x.trust.contains(&key) && !foe.is_some_and(|k| x.ai.x.trust.contains(&k)) && ai::dist2(x.pos, at) <= DEFEND * DEFEND)
+            .map(|x| x.rid)
+            .collect();
+        for f in foxes {
+            match by {
+                Tgt::M(r) if r != f => super::mobfight::aim(m, f, r),
+                Tgt::M(_) => continue,
+                Tgt::P(id) => {
+                    if let Some(x) = m.list.get_mut(&f) {
+                        x.ai.foe = None;
+                        x.ai.target = Some(id);
+                    }
+                }
+            }
+            let Some(x) = m.list.get_mut(&f) else { continue };
+            spooked(x); // 昼寝・狩りの構えをやめる
+            x.ai.x.prey = None;
+            x.ai.x.spot = None;
+            x.ai.x.cd2 = 0;
+            x.ai.x.flee_from = None;
+            x.ai.x.flee_until = 0;
+            x.ai.x.scared = 0;
+            x.ai.goal = None;
+            x.ai.path.clear();
+            send_to(out, &x.viewers, &voice(x, "mad"));
+        }
+    }
+}
+
+/// キツネが守りに向かう広さ（fox.json の defend_trusted_target の within_radius）
+const DEFEND: f32 = 25.0;
+
+/// 離れ始めた（avoid.rs）: 昼寝・狩りの構え・畑荒らし・座っているのをやめる
+pub(super) fn spooked(m: &mut Mob) {
+    match m.def().special {
+        Special::Fox => {
+            wake(m);
+            m.ai.x.st = 0;
+            set_flag(m, F_STALKING, false);
+            set_flag(m, F_INTERESTED, false);
+        }
+        Special::Rabbit => m.ai.x.cd2 = 0,
+        Special::Panda => stop_panda(m),
+        _ => {}
+    }
+}
+
+/// パンダが、離れるより先のことをしている: 食べている（snacking は priority 2）・雷で怯えている（scared 1）。avoid_mob_type は 5
+pub(super) fn fixed(m: &Mob) -> bool {
+    m.ai.x.st == PANDA_SIT && m.equipment.is_some() || has_flag(m, F_SCARED)
 }
 
 fn stop_panda(m: &mut Mob) {
@@ -514,28 +638,18 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
     let _ = rng;
 }
 
-/// キツネ: 逃げる相手・獲物・拾う物・茂み・食べる・眠り（5 tick ごと）
+/// キツネ: 獲物・拾う物・茂み・食べる・眠り（5 tick ごと）
 #[allow(clippy::too_many_arguments)]
 fn fox_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
     let mb = &m.list[&rid];
-    let (pos, dim, baby) = (mb.pos, mb.dim, mb.is_baby());
-    // オオカミ・ホッキョクグマから逃げる（10・走る 1.5）
-    let near: Vec<([f32; 3], [f32; 3])> = m
-        .list
-        .values()
-        .filter(|t| t.dim == dim && t.dead.is_none() && matches!(t.def().special, Special::Wolf | Special::PolarBear) && !(t.def().special == Special::Wolf && t.tamed) && ai::dist2(t.pos, pos) < 100.0)
-        .map(|t| (t.pos, t.eye()))
-        .collect();
-    // 見えている相手からだけ（BDS 1.26.70.3 12/23: 壁の向こうの部屋にオオカミがいても、ウサギ・ニワトリを噛み続けた。前は逃げ回って狩らなかった）
-    let eye = mb.eye();
-    let tr = m.terrain_in(dim);
-    let threat = near.iter().find(|t| super::more::clear_line(tr, shared, eye, t.1)).map(|t| t.0);
+    let (pos, dim, baby, scared) = (mb.pos, mb.dim, mb.is_baby(), mb.ai.x.scared != 0);
     // 獲物（nearest_prioritized_attackable_target: ウサギ・ニワトリ 12、魚 12）
     let prey_now = m.list[&rid].ai.x.prey;
     let mut prey = None;
     // 10 tick ごとに選び直す（reselect_targets）。見えている獲物を先に（前は初めに選んだ 1 匹を、壁の向こうでも追い続けて、目の前のウサギや
     // ニワトリを噛まなかった。BDS 1.26.70.3 12/23: 4 組とも 22〜66 tick で噛み始め、20 tick ごとに続けた）
-    if (prey_now.is_none() || (m.tick + rid) % 10 < 5) && !baby && threat.is_none() {
+    let fighting = m.list[&rid].ai.target.is_some(); // 信頼している人を守っている（defend）
+    if (prey_now.is_none() || (m.tick + rid) % 10 < 5) && !baby && !scared && !fighting {
         let mut found: Vec<(f32, u64, [f32; 3])> = m
             .list
             .values()
@@ -549,17 +663,13 @@ fn fox_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessio
         prey = found.iter().take(4).find(|t| super::more::clear_line(tr, shared, eye, t.2)).or(found.first().filter(|_| prey_now.is_none())).map(|t| t.1);
     }
     let prey_pos = prey.or(prey_now).and_then(|p| m.list.get(&p)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim).map(|t| t.pos);
-    // 眠りを覚ます者（nap の mob_detect: 12・高さ 6。キツネと信頼している人は除く）
-    let disturb = sessions.values().any(|s| live(s) && s.dim == dim && ai::dist2(sfeet(s), pos) < 144.0 && (sfeet(s)[1] - pos[1]).abs() < 6.0)
+    // 眠りを覚ます者（nap の mob_detect: 12・高さ 6。wake_mob_exceptions: キツネと、信頼している人・しゃがんでいる人は除く）
+    let trust = &m.list[&rid].ai.x.trust;
+    let disturb = sessions.values().any(|s| live(s) && s.dim == dim && ai::dist2(sfeet(s), pos) < 144.0 && (sfeet(s)[1] - pos[1]).abs() < 6.0 && !s.body.sneaking && !trust.contains(&super::tame::owner_key(s)))
         || m.list.values().any(|t| t.rid != rid && t.dim == dim && t.def().hostile && ai::dist2(t.pos, pos) < 144.0);
     let is_day = day(shared);
+    let lone = !sessions.values().any(|s| live(s) && s.dim == dim && ai::dist2(sfeet(s), pos) <= 256.0);
     let mb = m.list.get_mut(&rid).unwrap();
-    if let Some(t) = threat {
-        wake(mb);
-        mb.ai.x.flee_from = Some(t);
-        mb.ai.x.flee_until = mb.age + 20;
-        mb.ai.x.flee_speed = 1.5;
-    }
     if prey.is_some() {
         mb.ai.x.prey = prey;
     }
@@ -589,6 +699,9 @@ fn fox_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessio
     } else if mb.ai.x.st != FOX_SLEEP && mb.age >= mb.ai.x.t1 && rng.next() % 40 == 0 {
         mb.ai.x.t1 = mb.age + 40 + rng.range(0, 100) as u64; // cooldown 2〜7 秒
     }
+    // 鳴き声の名前（fox.json の scheduler: 眠っていれば sleep・夜に 16 より近くに人がいなければ screech・ほかはふつう。ambient.rs）
+    let v = if fighting { 3 } else if mb.ai.x.st == FOX_SLEEP { 2 } else { (!is_day && lone) as u16 };
+    super::ambient::shift(mb, v);
     // 食べ物をくわえていれば 28 秒で食べる（eat_carried_item）
     let held = mb.equipment.as_ref().map(|s| s.id);
     if let Some(h) = held {
@@ -634,7 +747,7 @@ fn fox_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessio
         }
     }
     // 茂みのスイートベリーを食べる（raid_garden: 12 以内・高さ 2。着いたら実を 1 段減らす）
-    if mb.ai.x.st == 0 && mb.ai.x.prey.is_none() && held.is_none() {
+    if mb.ai.x.st == 0 && mb.ai.x.prey.is_none() && held.is_none() && !fighting {
         fox_berries(mb, shared, sessions, out, rng);
     }
 }
@@ -764,7 +877,7 @@ fn panda_tick(mb: &mut Mob, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
                 mb.ai.x.st = PANDA_SNEEZE;
                 mb.ai.x.t2 = age + 20;
                 set_flag(mb, F_SNEEZING, true);
-                send_to(out, &mb.viewers, &mob_sound("sneeze", mb.center(), "minecraft:panda"));
+                send_to(out, &mb.viewers, &said(mb, "sneeze", mb.center()));
             } else if age >= mb.ai.x.cd && rng.f32() < if kind == 1 { 0.02 } else { 0.01 } / 20.0 {
                 // random_sitting
                 mb.ai.x.st = PANDA_SIT;
@@ -809,23 +922,10 @@ fn bear_tick(m: &mut Mobs, rid: u64, sessions: &HashMap<ConnId, Session>) {
     }
 }
 
-/// ウサギ: 逃げる相手・ニンジン畑（10 tick ごと）
+/// ウサギ: ニンジン畑（10 tick ごと）
 fn rabbit_tick(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
-    let mb = &m.list[&rid];
-    let (pos, dim) = (mb.pos, mb.dim);
-    let player = sessions.values().filter(|s| live(s) && s.dim == dim && ai::dist2(sfeet(s), pos) < 64.0 && !tempting(held(shared, s))).map(sfeet).next();
-    let other = m
-        .list
-        .values()
-        .filter(|t| t.dim == dim && t.dead.is_none() && ai::dist2(t.pos, pos) < 16.0 && (t.def().families.iter().any(|f| f == "wolf") || t.def().category == "monster"))
-        .map(|t| t.pos)
-        .next();
     let mb = m.list.get_mut(&rid).unwrap();
-    if let Some(f) = player.or(other) {
-        mb.ai.x.flee_from = Some(f);
-        mb.ai.x.flee_until = mb.age + 20;
-        mb.ai.x.flee_speed = if player.is_some() { 1.8 } else { 1.5 };
-        mb.ai.x.cd2 = 0;
+    if mb.ai.x.scared != 0 {
         return;
     }
     // ニンジン（raid_garden: 16 以内。着いたら育ちを 1 つ戻す・0 なら消す）
@@ -866,10 +966,6 @@ fn rabbit_tick(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &HashMap<ConnI
             }
         }
     }
-}
-
-fn tempting(h: &str) -> bool {
-    matches!(h.trim_start_matches("minecraft:"), "carrot" | "golden_carrot" | "dandelion")
 }
 
 /// 虫食いのブロック（石 → 虫食いの石）
@@ -949,31 +1045,34 @@ fn snow_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessi
             .min_by(|a, b| ai::dist2(a.pos, pos).total_cmp(&ai::dist2(b.pos, pos)))
             .map(|t| t.rid);
         let mb = m.list.get_mut(&rid).unwrap();
-        if mb.ai.x.prey.is_none() {
+        if mb.ai.x.prey.is_none() && tgt.is_some() {
             mb.ai.x.prey = tgt;
+            // 狙って 20 tick 後に 1 発目（BDS 1.26.70.3 12/24 bp/KaroAim1）
+            mb.ai.x.cd = age + 20;
+            send_to(out, &mb.viewers, &said(mb, "mob.warning", mb.eye()));
         }
     }
     let prey = m.list[&rid].ai.x.prey;
-    let tp = prey.and_then(|p| m.list.get(&p)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && ai::dist2(t.pos, pos) < 100.0).map(|t| [t.pos[0], t.pos[1] + t.def().height * 0.3, t.pos[2]]);
+    // 6 より離れたら忘れる（BDS: 雪玉で押されて 6 を出たハスクへは、もう投げなかった）
+    let tp = prey.and_then(|p| m.list.get(&p)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && ai::dist2(t.pos, pos) <= 36.0).map(|t| (t.center(), t.eye()));
+    // 壁の向こうの敵も狙うが、見えるまで投げない（snow_golem.json の nearest_attackable_target に must_see は無い。BDS: 隣の通路のハスクを
+    // 狙ったゴーレムは 260 tick の間 1 発も投げなかった）
+    let ready = tp.is_some() && age >= m.list[&rid].ai.x.cd;
+    let eye = m.list[&rid].eye();
+    let clear = ready && tp.is_some_and(|t| physics::sees(m.terrain_in(dim), shared, eye, t.1));
     let mb = m.list.get_mut(&rid).unwrap();
-    mb.ai.x.spot = tp;
+    mb.ai.x.spot = tp.map(|t| t.0);
     if tp.is_none() {
         mb.ai.x.prey = None;
     }
-    // 1 秒ごとに雪玉（ranged_attack attack_interval 1）
-    if let Some(to) = tp {
-        if age >= mb.ai.x.cd {
-            mb.ai.x.cd = age + 20;
-            let from = mb.eye();
-            let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
-            // 上へ持ち上げない（前は 距離×0.2 上を狙い、体の真ん中から 0.8 ほど上を通って、クモ・クリーパーなど背の低い敵の上を越えていた。
-            // 12/17 運営「敵対モブに雪玉を打たない」。BDS 1.26.70.3 で撮ると、雪玉は下向きに出て敵の体の下のほうに当たる: 距離 4 でゾンビ 7・クモ 5・クリーパー 3 回。
-            // 狙う高さ「体の 3 割」は撮った数発から決めた近い値）
-            let dy = to[1] - from[1];
-            let l = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
-            let v = [dx / l * 1.6, dy / l * 1.6, dz / l * 1.6];
-            let from = [from[0] + dx / l * 0.5, from[1], from[2] + dz / l * 0.5];
-            send_to(out, &mb.viewers, &mob_sound("shoot", mb.center(), "minecraft:snow_golem"));
+    // 1 秒ごとに雪玉（ranged_attack attack_interval 1。撃つ間はこれに 1 tick 足した長さ）
+    if let Some((to, _)) = tp {
+        if clear {
+            mb.ai.x.cd = age + 21;
+            // 敵の体の真ん中を狙う（aim.rs）。前は体の 3 割の高さへ、速さ 1.6 でまっすぐ。その前は 距離 × 0.2 上を狙い、クモ・クリーパーなど
+            // 背の低い敵の上を越えていた（12/17 運営「敵対モブに雪玉を打たない」）
+            let (from, v) = aim::aim(mb.pos, to, &aim::of(aim::Ball::Snow, mb.size().1, 0), rng);
+            send_to(out, &mb.viewers, &said(mb, "shoot", mb.center()));
             let _g = crate::game::dim::enter(dim);
             thrown::dispense_by(ents, sessions, shared, thrown::Kind::Snowball, from, v, rid, out);
         }
@@ -1014,6 +1113,16 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
     let age = m.age;
     match sp {
         Special::Fox => {
+            // 信頼している人を守る（defend）: 逃げる・誘い・狩りより先。人が相手のときは、離れすぎたらやめる（モブは mobfight.rs が見る）
+            if let Some(id) = m.ai.target {
+                if let Some(p) = c.players.iter().find(|p| p.id == id && p.targetable && ai::dist2(p.feet, m.pos) <= DEFEND * DEFEND).cloned() {
+                    ai::chase_and_hit(m, c, &p);
+                    return true;
+                }
+                m.ai.target = None;
+                m.ai.goal = None;
+                m.ai.path.clear();
+            }
             if m.ai.x.st == FOX_SLEEP {
                 m.ai.goal = None;
                 m.ai.path.clear();
@@ -1022,19 +1131,12 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
             if m.ai.panic_until > age {
                 return false;
             }
-            // 信頼していない人から逃げる（10。スニークは見ない）
-            if !m.tamed {
-                let near = c.players.iter().filter(|p| p.targetable && p.dim == m.dim).map(|p| (p.feet, ai::dist2(p.feet, m.pos))).filter(|x| x.1 < 100.0).min_by(|a, b| a.1.total_cmp(&b.1));
-                if let Some((f, d2)) = near {
-                    if !ai::tempt(m, c) {
-                        m.ai.x.flee_from = Some(f);
-                        m.ai.x.flee_until = age + 10;
-                        m.ai.x.flee_speed = if d2 < 36.0 { 1.5 } else { 1.0 };
-                        set_flag(m, F_STALKING, false);
-                        return true;
-                    }
-                    return true;
-                }
+            // 恋の相手（breed は priority 3）と、スイートベリーを持った人（tempt 4）は、狩り（7）より先
+            let loving = m.ai.mate.is_some();
+            if loving || ai::tempt(m, c) {
+                set_flag(m, F_STALKING, false);
+                set_flag(m, F_INTERESTED, false);
+                return !loving;
             }
             // 獲物へ忍び寄って跳ぶ（stalk_and_pounce_on_target: 12 まで 1.2・5 で跳ぶ・2 で噛む）
             if let (Some(prey), Some(s)) = (m.ai.x.prey, m.ai.x.spot) {
@@ -1119,20 +1221,11 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
                     return true;
                 }
             }
-            // 心配性: 雷の間は止まる・ほかのモブ（人も）を 16 から避ける
-            if m.variant == 2 && !m.is_baby() {
-                if has_flag(m, F_SCARED) {
-                    m.ai.goal = None;
-                    m.ai.path.clear();
-                    return true;
-                }
-                let near = c.players.iter().filter(|p| p.targetable && p.dim == m.dim && !p.held.ends_with("bamboo")).map(|p| p.feet).find(|f| ai::dist2(*f, m.pos) < 64.0);
-                if let Some(f) = near {
-                    m.ai.x.flee_from = Some(f);
-                    m.ai.x.flee_until = age + 20;
-                    m.ai.x.flee_speed = 1.5;
-                    return true;
-                }
+            // 心配性: 雷の間は止まる（ほかのモブと人を避けるのは avoid.rs）
+            if m.variant == 2 && !m.is_baby() && has_flag(m, F_SCARED) {
+                m.ai.goal = None;
+                m.ai.path.clear();
+                return true;
             }
             false
         }
@@ -1184,15 +1277,33 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
             false
         }
         Special::Bat => {
-            // float_wander: 横 10・縦 7・-2 下寄り、0.1〜0.35 秒ごとに選び直す
-            if m.ai.goal.is_none() || c.rng.next() % 6 == 0 {
-                if let Some(mut pt) = ai::random_spot(m, c, 10, 7) {
-                    pt[1] -= 2.0;
-                    if c.t.boxes(c.sh, [pt[0].floor() as i32, pt[1].floor() as i32, pt[2].floor() as i32]).is_empty() {
-                        ai::go_to(m, c, pt, 1.0);
+            // ぶら下がる（印 23）。統合版の bat.json には無く、本体の中の動き。BDS 1.26.70.3 は、天井の無い所ではすぐ音 takeoff（足元）で飛び立った
+            // （12/24 bp/KaroSn1）。真上が信号を通すブロックの間だけ・1/100 でぶら下がる・人が 4 以内に来たら飛び立つ・1/200 で向きを変える、は
+            // Java 版の Bat の数（天井のある所は BDS では測っていない）。前はいつも飛び回っていた
+            let h = m.size().1;
+            let up = [m.pos[0].floor() as i32, m.pos[1].floor() as i32 + 1, m.pos[2].floor() as i32];
+            if m.ai.x.st == BAT_HANG {
+                let near = c.players.iter().any(|p| ai::dist2(p.feet, m.pos) < 16.0);
+                if !near && crate::game::redstone::conductor(c.sh, c.t.block(c.sh, up)) {
+                    m.ai.goal = None;
+                    m.ai.path.clear();
+                    m.vel = [0.0; 3];
+                    m.pos[1] = up[1] as f32 - h;
+                    if c.rng.next() % 200 == 0 {
+                        m.yaw = c.rng.f32() * 360.0;
                     }
+                    return true;
                 }
+                m.ai.x.st = 0;
+                set_flag(m, super::look::F_RESTING, false);
+                c.actions.push(Action::Noise { mob: m.rid, name: "takeoff", at: m.pos, named: true });
+            } else if c.rng.next() % 100 == 0 && crate::game::redstone::conductor(c.sh, c.t.block(c.sh, up)) {
+                m.ai.x.st = BAT_HANG;
+                set_flag(m, super::look::F_RESTING, true);
+                super::fly::head_for(m, None);
+                return true;
             }
+            super::fly::roam(m, c, super::fly::Fly::Bat);
             true
         }
         Special::SnowGolem => {
@@ -1265,5 +1376,54 @@ pub fn on_event(m: &mut Mob, ev: &str) -> bool {
             true
         }
         _ => super::more::on_event(m, ev),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// 大人のピグリンのそばで、別々の 2 人が同じ tick に殴っても、知らせ合いが終わって、どちらも最後に殴った人へ向かう
+    /// （12/25 の点検: 2 体が互いの相手を 1 人目 → 2 人目 → 1 人目… と書き換え合い、tick が戻らなかった）
+    #[test]
+    fn two_players_hit_piglins_in_one_tick() {
+        const WHO: [ConnId; 2] = [9_001_225, 9_001_226];
+        let (tx, rx) = mpsc::channel::<()>();
+        let h = std::thread::spawn(move || {
+            let _ = crate::data::vanilla();
+            let sh = Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+            let (mut ms, mut sessions, mut out, mut rng) = (Mobs::default(), HashMap::new(), Outbox::new(), Rng::seeded(7));
+            let def = tables().find(super::super::piglin::ID).unwrap();
+            let [a, b] = [0.5f32, 4.5].map(|x| ms.spawn(&sh, def, [x, 200.0, 0.5], 0.0, true));
+            tx.send(()).unwrap();
+            // 1 体ずつ・同じ 1 体を 2 人で
+            for hit in [[a, b], [a, a]] {
+                // 知らせの列は全部の試験で 1 つなので、ほかの試験の分が混ざったら、やり直す
+                let ok = (0..50).any(|_| {
+                    for m in ms.list.values_mut() {
+                        m.baby_ticks = 0;
+                        (m.ai.target, m.ai.angry_until) = (None, 0);
+                    }
+                    for (rid, p) in hit.into_iter().zip(WHO) {
+                        ms.list.get_mut(&rid).unwrap().anger(Some(p), &mut rng, &mut out);
+                    }
+                    tick(&mut ms, &sh, &mut sessions, &mut out);
+                    [a, b].iter().all(|r| ms.list[r].ai.target == Some(WHO[1]))
+                });
+                assert!(ok, "{hit:?}: {:?}", [a, b].map(|r| ms.list[&r].ai.target));
+            }
+        });
+        let _ = rx.recv(); // 用意（表の読み込み）は計らない。終わると tx が消えて Disconnected になる
+        if rx.recv_timeout(Duration::from_secs(5)) == Err(mpsc::RecvTimeoutError::Timeout) {
+            // 回り続ける糸は止められず、列が伸びてメモリを使い切るので、試験のプロセスごと終わらせる
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "two_players_hit_piglins_in_one_tick: critters::tick が 5 秒たっても戻らない（怒りの知らせ合いが終わらない）");
+            std::process::exit(101);
+        }
+        if let Err(e) = h.join() {
+            std::panic::resume_unwind(e);
+        }
     }
 }

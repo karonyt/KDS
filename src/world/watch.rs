@@ -4,7 +4,7 @@
 //! 記録するのは「見張っているチャンク」の中の変化と、「気にするブロック」（コマンドブロックなど）が置かれたときだけ。
 //! どちらも読み取りロックと HashSet を 1 回ずつ引くだけなので、fill の 32768 個でも重くない。
 //! チャンクを読んだとき（network_chunk）に、ブロックエンティティに目印の文字列があるチャンクも知らせる。
-//! 次元: ビーコンの見張りは地上だけ。コマンドブロック（12/7 から）・レッドストーン・ホッパーの見張りは次元ごと（0 地上・1 ネザー・2 エンド）に分けてためる。
+//! 次元: コマンドブロック（12/7 から）・レッドストーン・ホッパーの見張りは次元ごと（0 地上・1 ネザー・2 エンド）に分けてためる。
 
 use std::collections::HashSet;
 use std::sync::{Mutex, RwLock};
@@ -36,6 +36,7 @@ pub fn note(dim: i32, p: [i32; 3], old: u32, rid: u32) {
     rs_note(dim, p, old, rid);
     hop_note(dim, p, old, rid);
     vib_note(dim, p, old, rid);
+    lamp_note(dim, p, old, rid);
     let w = &*WATCH;
     let d = di(dim);
     let hit = w.rids.read().is_ok_and(|r| !r.is_empty() && r.contains(&rid)) || w.chunks[d].read().is_ok_and(|c| !c.is_empty() && c.contains(&(p[0] >> 4, p[2] >> 4)));
@@ -74,9 +75,21 @@ pub fn take_changes(dim: i32) -> Vec<([i32; 3], u32)> {
 /// ブロックエンティティの目印（BDS の id。NBT の中にそのままの文字列で入る）
 pub const BE_MARKS: [&[u8]; 1] = [b"CommandBlock"];
 
-/// チャンクを読んだ（ブロックエンティティの生の並びを渡す）。目印があれば覚える。
-pub fn note_loaded(dim: i32, cx: i32, cz: i32, block_entities: &[u8]) {
-    if RS_ON.load(std::sync::atomic::Ordering::Relaxed) && block_entities.windows(16).any(|w| w == b"DaylightDetector") {
+/// moving_block（動いている途中のブロック）の番号。赤石を使うときだけ入る（0 = 使わない）
+static MOVING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_moving_rid(rid: u32) {
+    MOVING.store(rid, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn moving_rid() -> Option<u32> {
+    Some(MOVING.load(std::sync::atomic::Ordering::Relaxed)).filter(|&r| r != 0)
+}
+
+/// チャンクを読んだ（ブロックエンティティの生の並びと、moving_block が入っているかを渡す）。目印があれば覚える。
+pub fn note_loaded(dim: i32, cx: i32, cz: i32, block_entities: &[u8], moving: bool) {
+    // moving: 動いている途中のまま残った物（赤石が元へ戻す）
+    if RS_ON.load(std::sync::atomic::Ordering::Relaxed) && (moving || block_entities.windows(16).any(|w| w == b"DaylightDetector")) {
         if let Ok(mut l) = RS_LOADED[di(dim)].lock() {
             if l.len() < MAX_CHANGES && !l.contains(&(cx, cz)) {
                 l.push((cx, cz));
@@ -99,14 +112,12 @@ pub fn note_loaded(dim: i32, cx: i32, cz: i32, block_entities: &[u8]) {
             }
         }
     }
-    // ビーコンは地上だけ
-    if di(dim) != 0 {
-        return;
-    }
-    if block_entities.windows(6).any(|w| w == b"Beacon") {
-        if let Ok(mut l) = BEACON_LOADED.lock() {
-            if l.len() < MAX_CHANGES && !l.contains(&(cx, cz)) {
-                l.push((cx, cz));
+    for (k, (mark, _)) in LAMPS.iter().enumerate() {
+        if block_entities.windows(mark.len()).any(|w| w == *mark) {
+            if let Ok(mut l) = LAMP_CHUNKS[k].lock() {
+                if l.len() < MAX_CHANGES && !l.contains(&(dim, cx, cz)) {
+                    l.push((dim, cx, cz));
+                }
             }
         }
     }
@@ -120,12 +131,64 @@ pub fn smelt_take_loaded(dim: i32, n: usize) -> Vec<(i32, i32)> {
     SMELT_LOADED[di(dim)].lock().map(|mut l| { let k = l.len().min(n); l.drain(..k).collect() }).unwrap_or_default()
 }
 
-// ---- ビーコン（src/game/beacon.rs）: ブロックエンティティに "Beacon" のあるチャンク ----
-static BEACON_LOADED: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+// ---- ビーコン（src/game/beacon.rs）・コンジット（src/game/conduit.rs） ----
+// ブロックエンティティに目印のあるチャンクと、置かれた所（実体を保存していなかった古い物も）。どの次元も、次元の番号つきで 1 つの並びにためる。
+pub const BEACON: usize = 0;
+pub const CONDUIT: usize = 1;
+/// ブロックエンティティの目印・ブロックの名前
+const LAMPS: [(&[u8], &str); 2] = [(b"Beacon", "minecraft:beacon"), (b"Conduit", "minecraft:conduit")];
+/// ブロックの番号（0 = まだ知らない）
+static LAMP_RID: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+static LAMP_CHUNKS: [Mutex<Vec<(i32, i32, i32)>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+static LAMP_NEWS: [Mutex<Vec<(i32, [i32; 3], Lamp)>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
 
-/// ビーコンの入ったチャンクを取る
-pub fn beacon_take_loaded() -> Vec<(i32, i32)> {
-    BEACON_LOADED.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Lamp {
+    /// 置かれた
+    Put,
+    /// 読んだチャンクに、実体の無い物があった
+    Bare,
+    /// なくなった
+    Gone,
+}
+
+/// 知らせるブロックの番号を教える
+pub fn lamp_rid(kind: usize, rid: u32) {
+    LAMP_RID[kind].store(rid, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn lamp_push(kind: usize, dim: i32, p: [i32; 3], what: Lamp) {
+    if let Ok(mut l) = LAMP_NEWS[kind].lock() {
+        if l.len() < MAX_CHANGES {
+            l.push((dim, p, what));
+        }
+    }
+}
+
+fn lamp_note(dim: i32, p: [i32; 3], old: u32, rid: u32) {
+    if old == rid {
+        return;
+    }
+    for (k, r) in LAMP_RID.iter().enumerate() {
+        let r = r.load(std::sync::atomic::Ordering::Relaxed);
+        if r != 0 && (rid == r || old == r) {
+            lamp_push(k, dim, p, if rid == r { Lamp::Put } else { Lamp::Gone });
+        }
+    }
+}
+
+/// 送るときに見た目の実体を足したブロック（source.rs の missing_shown_bes）。実体が無いと、目印では見つからない
+pub fn lamp_bare(dim: i32, p: [i32; 3], name: &str) {
+    if let Some(k) = LAMPS.iter().position(|l| l.1 == name) {
+        lamp_push(k, dim, p, Lamp::Bare);
+    }
+}
+
+/// (読んだチャンク（次元, x, z）, 置かれた・見つかった・なくなった所（起きた順）) を取る
+pub fn lamp_take(kind: usize) -> (Vec<(i32, i32, i32)>, Vec<(i32, [i32; 3], Lamp)>) {
+    let chunks = LAMP_CHUNKS[kind].lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+    let news = LAMP_NEWS[kind].lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+    (chunks, news)
 }
 
 // ---- レッドストーン（src/game/redstone）の見張り ----
@@ -135,9 +198,19 @@ pub fn beacon_take_loaded() -> Vec<(i32, i32)> {
 /// ためる変化の上限（これに達したら、レッドストーンは読んだ写しを捨てて読み直す）
 pub const RS_MAX_CHANGES: usize = MAX_CHANGES * 4;
 static RS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static RS_CHANGES: [Mutex<Vec<([i32; 3], u32, u32)>>; crate::game::dim::SLOTS] = [const { Mutex::new(Vec::new()) }; crate::game::dim::SLOTS];
+static RS_CHANGES: [Mutex<Vec<RsChange>>; crate::game::dim::SLOTS] = [const { Mutex::new(Vec::new()) }; crate::game::dim::SLOTS];
 static RS_LOADED: [Mutex<Vec<(i32, i32)>>; crate::game::dim::SLOTS] = [const { Mutex::new(Vec::new()) }; crate::game::dim::SLOTS];
 thread_local!(static RS_QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// レッドストーンへ知らせる変化: 位置・前・後・スクリプトの番（script::tick）の中で起きたか
+pub type RsChange = ([i32; 3], u32, u32, bool);
+/// いまスクリプトの番か（main から。回路の番より後なので、次の tick の回路の番で受け取る）
+static RS_SCRIPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// スクリプトの番の始まり・終わり
+pub fn rs_script(on: bool) {
+    RS_SCRIPT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// レッドストーンの見張りを始める
 pub fn rs_enable() {
@@ -159,7 +232,7 @@ fn rs_note(dim: i32, p: [i32; 3], old: u32, rid: u32) {
     }
     if let Ok(mut c) = RS_CHANGES[di(dim)].lock() {
         if c.len() < RS_MAX_CHANGES {
-            c.push((p, old, rid));
+            c.push((p, old, rid, RS_SCRIPT.load(std::sync::atomic::Ordering::Relaxed)));
         }
     }
 }
@@ -254,11 +327,11 @@ pub fn hop_take_loaded(dim: i32) -> Vec<(i32, i32)> {
     HOP_LOADED[di(dim)].lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
 }
 
-pub fn rs_take(dim: i32) -> Vec<([i32; 3], u32, u32)> {
+pub fn rs_take(dim: i32) -> Vec<RsChange> {
     RS_CHANGES[di(dim)].lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default()
 }
 
-/// 日照センサーの入ったチャンクを取る
+/// 日照センサー・moving_block の入ったチャンクを取る
 pub fn rs_take_loaded(dim: i32) -> Vec<(i32, i32)> {
     RS_LOADED[di(dim)].lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
 }

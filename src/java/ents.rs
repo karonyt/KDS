@@ -10,6 +10,7 @@
 
 use super::codec::{Nbt, W};
 use super::data::JavaData;
+use super::fast::FastMap;
 use super::meta::{self, Meta};
 use super::play::{EYE, JI, JP, Roster, equip_raw, jitem, send_player_info, write_slot};
 use crate::game::items::Stack;
@@ -64,6 +65,24 @@ pub(crate) struct Tracked {
     rig: super::rig::State,
     /// 前に動かしてから歩いた距離
     rig_moved: f32,
+    /// 1 回だけの出来事で始まる動きの印（mob_look::cues）
+    cues: u8,
+    /// 声の種類（mob_look::voice）。fx.rs が音を選ぶ
+    pub(crate) voice: &'static str,
+}
+
+impl Tracked {
+    /// 体の幅と高さ（大人の大きさ × scale）
+    pub(crate) fn size(&self, data: &JavaData) -> [f32; 2] {
+        data.entities.get(self.ty as usize).map_or([0.6, 1.0], |e| [e.width * self.scale, e.height * self.scale])
+    }
+
+    /// 口もと（頭の向きへ体の幅の半分だけ前・高さの 3/4）
+    pub(crate) fn mouth(&self, data: &JavaData) -> [f32; 3] {
+        let [w, h] = self.size(data);
+        let (sin, cos) = (self.rot[2] as f32 / 256.0 * std::f32::consts::TAU).sin_cos();
+        [self.pos[0] - sin * w / 2.0, self.pos[1] + h * 0.75, self.pos[2] + cos * w / 2.0]
+    }
 }
 
 /// 1 人の Java の人の、見た目の控え
@@ -81,20 +100,78 @@ pub(crate) struct View {
     self_skin: Option<u8>,
 }
 
-/// 頭上の文字・物の見た目のエンティティの番号（本体の番号から作る。本体の番号は小さい数なので重ならない）
+// 見た目だけのエンティティの番号は、ぜんぶ負の側に置く。本体の番号は 1 から増え続けて（ワールドに覚えて次の起動へ続く。Earth は 12/24 に
+// 2.2 億、1 日に約 1,200 万）、正の側に置くと、そのうち本物とぶつかる（前は 0x2000_0000 = 5.4 億からが見た目用だった）。
+//   0x8… 物の見た目・0x9… 頭上の文字・0xA…〜0xB… 額縁（frames.rs）・0xC…〜0xD… 骨・0xE… 席・0xF0… 粒や文字の display（custom.rs の new_id）
+/// 頭上の文字の番号（本体の番号から作る）
 fn label_id(rid: u64) -> i32 {
-    0x3000_0000 | (rid as i32 & 0x0fff_ffff)
+    (0x9000_0000 | (rid as u32 & 0x0fff_ffff)) as i32
 }
+/// 物の見た目の番号
 fn visual_id(rid: u64) -> i32 {
-    0x2000_0000 | (rid as i32 & 0x0fff_ffff)
+    (0x8000_0000 | (rid as u32 & 0x0fff_ffff)) as i32
 }
 /// 骨ごとの item_display（rig.rs）の番号: 本体の番号 × 64 + 骨（形のある骨の順）
 fn bone_id(rid: u64, i: usize) -> i32 {
-    0x4000_0000 | ((rid as i32 & 0x00ff_ffff) << 6) | (i as i32 & 63)
+    (0xC000_0000 | ((rid as u32 & 0x007f_ffff) << 6) | (i as u32 & 63)) as i32
 }
 /// 独自の乗り物の席（見えない item_display。seat_points）の番号: 本体の番号 × 8 + 席
 pub(crate) fn seat_id(rid: u64, i: usize) -> i32 {
-    0x5000_0000 | ((rid as i32 & 0x00ff_ffff) << 3) | (i as i32 & 7)
+    (0xE000_0000 | ((rid as u32 & 0x01ff_ffff) << 3) | (i as u32 & 7)) as i32
+}
+
+/// Java から届いた entity id → 本体の番号。Java へは下 32 ビットだけを送っているので、見せている物の中から探して戻す。
+/// 入口（karo-gate）を通した統合版の人の番号は moving::PLAYER_BASE（2^40）＋接続の番号なので、届いた数のままでは見つからない
+/// （12/24: Java の人が統合版の人を右クリックしても殴っても、相手がいないことになっていた）
+pub(crate) fn rid_of<V>(ents: &FastMap<u64, V>, eid: i32) -> u64 {
+    let low = eid as u32 as u64;
+    for r in [low, crate::game::moving::PLAYER_BASE | low] {
+        if ents.contains_key(&r) {
+            return r;
+        }
+    }
+    ents.keys().copied().find(|r| *r as i32 == eid).unwrap_or(low)
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+
+    #[test]
+    fn looks_never_meet_the_real_ids() {
+        for rid in [1u64, 77, (1 << 24) + 5, 220_039_664, 0x1fff_ffff, 0x2000_0001, 0x5555_5555, 0x7fff_ffff, crate::game::moving::PLAYER_BASE + 5123] {
+            let mut all = vec![visual_id(rid), label_id(rid)];
+            all.extend((0..64).map(|i| bone_id(rid, i)));
+            all.extend((0..8).map(|i| seat_id(rid, i)));
+            for p in [[0, -64, 0], [511, 319, -512], [-1, 255, 1023], [960, 0, 5]] {
+                all.push(super::super::frames::eid_of(p));
+            }
+            let mut shown = super::super::custom::Shown::default();
+            all.push(shown.new_id());
+            all.push(shown.new_id());
+            // 本物は正の側（2^31 まで）なので、負なら重ならない
+            assert!(all.iter().all(|e| *e < 0), "{rid}: {all:x?}");
+            let n = all.len();
+            all.sort_unstable();
+            all.dedup();
+            assert_eq!(all.len(), n, "{rid}");
+        }
+    }
+
+    #[test]
+    fn clicked_id_goes_back_to_the_player() {
+        let mut m: FastMap<u64, ()> = Default::default();
+        let base = crate::game::moving::PLAYER_BASE;
+        let far = (3u64 << 40) + 9;
+        for r in [220_000_001u64, base + 5123, far] {
+            m.insert(r, ());
+        }
+        assert_eq!(rid_of(&m, 220_000_001), 220_000_001);
+        assert_eq!(rid_of(&m, 5123), base + 5123);
+        assert_eq!(rid_of(&m, 9), far);
+        // 見えていない相手は、届いた数のまま（ドラゴンの部位は dragon_parts.rs が直す）
+        assert_eq!(rid_of(&m, 1234), 1234);
+    }
 }
 
 /// 席の item_display を、統合版の人の目の高さに Java の人の目が来る所へ置くための上げ幅。
@@ -273,6 +350,13 @@ fn models() -> &'static HashMap<String, (String, f32)> {
     })
 }
 
+/// 表を先に読む（mod.rs の warmer）
+pub(crate) fn warm() {
+    let _ = table();
+    let _ = models();
+    super::ent_skin::warm();
+}
+
 fn lookup(id: &str) -> Option<&'static Row> {
     table().iter().find(|(k, _)| match k.strip_suffix('*') {
         Some(p) => id.starts_with(p),
@@ -445,6 +529,8 @@ enum Src<'a> {
     Item,
     Orb(i32),
     Hook,
+    /// 飛ぶ物（shot.rs）
+    Shot(super::shot::Look<'a>),
     /// 残留ポーションの雲・ドラゴンの息（半径・色・ドラゴンの息か）
     Cloud(f32, i32, bool),
 }
@@ -481,6 +567,10 @@ fn mob_equip_raw(m: &Mob) -> u64 {
 }
 
 fn mob_equip(data: &JavaData, shared: &Shared, m: &Mob) -> Vec<(u8, Option<JI>)> {
+    // 硫黄キューブが取り込んだブロックは、手ではなく体の枠（Java の SulfurCube.equipItem）
+    if m.def().id == "minecraft:sulfur_cube" {
+        return vec![(6, jitem(data, shared, m.equipment.as_ref()))];
+    }
     let mut e = vec![(0u8, jitem(data, shared, m.equipment.as_ref()))];
     if let Some(st) = &m.stand {
         // 防具立て: 頭・胴・脚・足
@@ -494,11 +584,9 @@ fn mob_equip(data: &JavaData, shared: &Shared, m: &Mob) -> Vec<(u8, Option<JI>)>
             e.push((*slot, jitem(data, shared, a.get(i).and_then(|x| x.as_ref()))));
         }
     }
-    let body = mob_body(m);
-    if body.is_some() || m.inv.is_some() || m.decor.is_some() {
-        e.push((6, jitem(data, shared, body)));
-    }
-    if m.saddled || m.inv.is_some() {
+    // 体（馬の鎧・じゅうたん・ハーネス）と鞍は、外した時も空で送る（送らないと Java の人には付いたままに見える）
+    if m.stand.is_none() {
+        e.push((6, jitem(data, shared, mob_body(m))));
         let saddle = if m.saddled { data.item_of("minecraft:saddle", 0).map(|i| (i as i32, 1u8, 0u32)) } else { None };
         e.push((7, saddle));
     }
@@ -677,6 +765,10 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
         // ボート・トロッコは統合版と Java で位置と向きの決め方が違う（vehicle_to_java）
         let (dy, dyaw) = vehicle_to_java(m);
         pos[1] -= dy;
+        // 眠っている村人は、枕の側のマスの真ん中（Java の LivingEntity.setPosToBed）
+        if let Some(b) = super::mob_look::bed(m) {
+            pos = [b[0] as f32 + 0.5, b[1] as f32 + 0.6875, b[2] as f32 + 0.5];
+        }
         seen.push(Seen {
             rid: m.rid,
             ty: sub.ty,
@@ -716,6 +808,10 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
             }
             let owner = if h.owner == jp.conn { Some(jp.rid) } else { sessions.get(&h.owner).map(|o| o.runtime_id) };
             let Some(owner) = owner else { continue };
+            // 寄ってくる魚の航跡・待つ間のしぶき（Java のサーバーと同じく 32 マスまで）
+            if let Some(st) = h.stir.filter(|_| (0..3).map(|i| (h.pos[i] - s.position[i]).powi(2)).sum::<f32>() < 32.0 * 32.0) {
+                super::fx::stir(jp, data, st);
+            }
             seen.push(Seen { rid: h.rid, ty: hook_ty, pos: h.pos, yaw: 0.0, pitch: 0.0, head: 0.0, health: 1.0, item: None, equip: Eq::None, on_ground: false, data: owner as i32, src: Src::Hook });
         }
     }
@@ -735,7 +831,7 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
             continue;
         }
         let Some(ty) = data.entity_of(p.name) else { continue };
-        seen.push(Seen { rid: p.rid, ty, pos: p.pos, yaw: p.yaw, pitch: p.pitch, head: p.yaw, health: 1.0, item: None, equip: Eq::None, on_ground: false, data: p.block.map(|b| data.state_of(b) as i32).unwrap_or(p.data), src: Src::Hook });
+        seen.push(Seen { rid: p.rid, ty, pos: p.pos, yaw: p.yaw, pitch: p.pitch, head: p.yaw, health: 1.0, item: None, equip: Eq::None, on_ground: false, data: p.block.map(|b| data.state_of(b) as i32).unwrap_or(p.data), src: Src::Shot(p.look) });
     }
     let rm: Vec<u64> = if jp.ents.is_empty() {
         vec![]
@@ -827,6 +923,10 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                 meta::cloud(&mut md, *r, *col, *dragon);
                 (1.0, 0.5)
             }
+            Src::Shot(look) => {
+                super::shot::put(&mut md, data, shared, *look, !jp.ents.contains_key(&x.rid));
+                (1.0, 0.25)
+            }
             Src::Item | Src::Hook => (1.0, 0.25),
         };
         // リード（持っている人・結び目。統合版は metadata 37、Java は SET_ENTITY_LINK）
@@ -915,7 +1015,7 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                     Src::Mob(m, _) if !label_only => add_seats(&tx, data, x.rid, &seat_points(m, x.pos, x.yaw)),
                     _ => 0,
                 };
-                let mut t = Tracked { pos: x.pos, rot, health: x.health, equip: eh, item: ih, meta: mh, scale, label: 0, mounted: false, visual, height, ty: x.ty, leash, gone: false, anim: Default::default(), bones, seats, seat_live: 0, rig: rig_state, rig_moved: 0.0 };
+                let mut t = Tracked { pos: x.pos, rot, health: x.health, equip: eh, item: ih, meta: mh, scale, label: 0, mounted: false, visual, height, ty: x.ty, leash, gone: false, anim: Default::default(), bones, seats, seat_live: 0, rig: rig_state, rig_moved: 0.0, cues: cues_of(data, &x), voice: voice_of(data, &x) };
                 set_label(&tx, data, &mut t, x.rid, is_player, lpos(x.pos), want_label.as_deref(), lh);
                 jp.ents.insert(x.rid, t);
             }
@@ -1025,7 +1125,17 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
                     }
                     if t.meta != mh && mh != 0 {
                         t.meta = mh;
+                        t.voice = voice_of(data, &x);
                         send_meta(&tx, data, x.rid as i32, &md);
+                    }
+                    let cues = cues_of(data, &x);
+                    if t.cues != cues {
+                        for ev in super::mob_look::events(t.cues, cues) {
+                            let mut w = pk!(data, "CLIENTBOUND_ENTITY_EVENT");
+                            w.i32(x.rid as i32).u8(ev);
+                            send(&tx, w);
+                        }
+                        t.cues = cues;
                     }
                     if (t.scale - scale).abs() > 1e-3 {
                         t.scale = scale;
@@ -1041,6 +1151,20 @@ pub(crate) fn sync(jp: &mut JP, s: &Session, sessions: &HashMap<ConnId, Session>
     }
     sync_names(jp, sessions, data);
     sync_self(jp, s, data);
+}
+
+fn cues_of(data: &JavaData, x: &Seen) -> u8 {
+    match &x.src {
+        Src::Mob(m, _) => super::mob_look::cues(jname(data, x.ty), m),
+        _ => 0,
+    }
+}
+
+fn voice_of(data: &JavaData, x: &Seen) -> &'static str {
+    match &x.src {
+        Src::Mob(m, _) => super::mob_look::voice(jname(data, x.ty), m),
+        _ => "",
+    }
 }
 
 /// 頭上の文字（text_display）を出す・変える・消す。人には乗せる（動きに付いてくる）
@@ -1206,7 +1330,7 @@ pub(crate) fn observe(jp: &mut JP, data: &JavaData, id: u32, p: &[u8]) {
                 if let Some(t) = jp.ents.get_mut(&rid) {
                     t.anim.attack();
                 }
-                let golem = matches!(jname(data, ty), "iron_golem" | "ravager" | "hoglin" | "zoglin" | "warden");
+                let golem = matches!(jname(data, ty), "iron_golem" | "ravager" | "hoglin" | "zoglin" | "warden" | "creaking" | "evoker_fangs");
                 if golem {
                     let mut w = pk!(data, "CLIENTBOUND_ENTITY_EVENT");
                     w.i32(rid as i32).u8(4);

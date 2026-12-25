@@ -1,5 +1,6 @@
 //! 雷（/summon lightning_bolt・召雷のトライデント）。dragonfly の entity/lightning.go にならう:
-//! 落ちた所の横 3・上 6 の箱の中の生き物に 5 の傷と 8 秒の火、ノーマル以上で足元に火。音は雷と爆発。
+//! 落ちた所の横 ±3・高さ 0〜9 の箱（in_bolt）に体が掛かる生き物に 5 の傷と 8 秒の火（防具立ては火だけ）、ノーマル以上で足元に火。音は雷と爆発。
+//! 落ちている物と経験値の玉は、ネザライトの物も含めて消える（take_struck）。
 //! 雷のエンティティは 1 秒で消す（見た目はクライアントが描く）。
 
 use super::*;
@@ -11,6 +12,23 @@ pub struct Bolt {
     viewers: HashSet<ConnId>,
     /// 落ちた避雷針（次元, 位置）
     rod: Option<(i32, [i32; 3])>,
+}
+
+/// 雷が当たるか。落ちた所の横 ±3・高さ 0〜9 の箱に、体の箱（足元 q・幅の半分 half・高さ h）が掛かっているか。
+/// BDS 1.26.70.3（12/24 bp/KaroAs3）: 落ちている物（幅 0.25）は横 3.1 まで・3.2 は外、防具立て（0.5）は 3.2 まで・3.4 は外、トロッコ（0.98）は 3.4 まで・
+/// 3.6 は外。四角なので斜めは 4.3 まで。上は 8 まで・9 は外、下は体の上の端が落ちた高さに届く物（防具立ては 1.5 下まで）。
+/// 前は体の真ん中の点で横 3・上 6 までしか見ていなかった
+pub fn in_bolt(p: [f32; 3], q: [f32; 3], half: f32, h: f32) -> bool {
+    (q[0] - p[0]).abs() < 3.0 + half && (q[2] - p[2]).abs() < 3.0 + half && q[1] + h > p[1] && q[1] < p[1] + 9.0
+}
+
+/// 落ちた雷（次元・所・雷の番号）。落ちている物と経験値の玉を消すのは entities.rs（ここからは見えない）
+static STRUCK: std::sync::Mutex<Vec<(i32, [f32; 3], u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// この tick に落ちた雷を取り出す。番号が雷より後の物（雷で壊れたトロッコが落とした物など）は消さない
+pub fn take_struck() -> Vec<(i32, [f32; 3], u64)> {
+    let mut s = STRUCK.lock().unwrap();
+    if s.is_empty() { vec![] } else { std::mem::take(&mut *s) }
 }
 
 /// 避雷針の powered_bit を変える
@@ -46,14 +64,16 @@ pub fn strike(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sess
     crate::script::events::other_spawned(rid, "minecraft:lightning_bolt", p, crate::game::dim::current());
     out.broadcast(sessions, &mob_sound("thunder", p, "minecraft:lightning_bolt"), None);
     out.broadcast(sessions, &mob_sound("explode", p, "minecraft:lightning_bolt"), None);
-    let inside = |q: [f32; 3], h: f32| (q[0] - p[0]).abs() <= 3.0 && (q[2] - p[2]).abs() <= 3.0 && q[1] + h >= p[1] - 0.5 && q[1] <= p[1] + 6.0;
+    let dim = crate::game::dim::current();
+    STRUCK.lock().unwrap().push((dim, p, rid));
     let by_name = by.and_then(|b| sessions.get(&b).map(|s| s.identity.display_name.clone()));
     for (_, s) in sessions.iter_mut() {
-        if s.state != State::InGame || s.dead {
+        // 次元も見る（前は見ておらず、地上の雷が、同じ座標のネザーにいる人やモブにも当たっていた）
+        if s.state != State::InGame || s.dead || s.dim != dim {
             continue;
         }
         let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
-        if !inside(feet, 1.8) {
+        if !in_bolt(p, feet, 0.3, 1.8) {
             continue;
         }
         let src = survival::Source { key: "death.attack.lightningBolt", armour: true, resistance: true, fire: false, attacker: by_name.clone() };
@@ -65,7 +85,8 @@ pub fn strike(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sess
     let mut turn: Vec<(u64, u64, &'static str)> = vec![];
     let peaceful = shared.body.difficulty() == 0;
     for mb in m.list.values_mut() {
-        if mb.dead.is_some() || !inside(mb.pos, mb.size().1) {
+        let (w, h) = mb.size();
+        if mb.dead.is_some() || mb.dim != dim || !in_bolt(p, mb.pos, w * 0.5, h) {
             continue;
         }
         // 銅のゴーレム: 傷まず、錆が 1 段取れる（damage_sensor。more.rs）
@@ -93,11 +114,13 @@ pub fn strike(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sess
         if id == "minecraft:mooshroom" {
             mb.variant = (mb.variant == 0) as i32;
             mb.meta_dirty = true;
-            send_to(out, &mb.viewers, &mob_sound("convert_mooshroom", mb.pos, "minecraft:mooshroom"));
+            send_to(out, &mb.viewers, &said(mb, "convert_mooshroom", mb.pos));
             continue;
         }
-        mb.hurt(5.0, &Hit { player: by.map(|b| (b, 0)), fire: false, from: None, kb: 0.0, cause: "lightning" }, out);
-        if !mb.def().fire_immune {
+        if mb.stand.is_none() {
+            mb.hurt(5.0, &Hit { player: by.map(|b| (b, 0)), fire: false, from: None, kb: 0.0, cause: "lightning" }, out);
+        }
+        if !mb.fireproof() {
             mb.fire_ticks = mb.fire_ticks.max(160);
             mb.meta_dirty = true;
         }
@@ -108,10 +131,9 @@ pub fn strike(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sess
     if shared.body.difficulty() >= 2 && shared.body.gamerules.bool("dofiretick") {
         let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
         let mut f = FIRES.lock().unwrap();
-        let d = crate::game::dim::current();
-        f.push((d, b));
+        f.push((dim, b));
         for _ in 0..4 {
-            f.push((d, [b[0] + m.rng.range(-1, 1), b[1] + m.rng.range(-1, 1), b[2] + m.rng.range(-1, 1)]));
+            f.push((dim, [b[0] + m.rng.range(-1, 1), b[1] + m.rng.range(-1, 1), b[2] + m.rng.range(-1, 1)]));
         }
     }
     let hit = [p[0].floor() as i32, (p[1] - 0.5).floor() as i32, p[2].floor() as i32];
@@ -120,7 +142,7 @@ pub fn strike(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sess
     let rod = [at, hit].into_iter().find(|q| set_rod(shared, *q, true));
     // 錆が落ちるのは当たった避雷針、無ければ足元のブロック
     crate::game::ticking::copper::lightning(shared, sessions, out, rod.unwrap_or(hit), &mut m.rng);
-    m.bolts.push(Bolt { rid, age: 0, viewers, rod: rod.map(|q| (crate::game::dim::current(), q)) });
+    m.bolts.push(Bolt { rid, age: 0, viewers, rod: rod.map(|q| (dim, q)) });
 }
 
 /// 雷でつける火（次元・マス）。次のブロックの tick で置く

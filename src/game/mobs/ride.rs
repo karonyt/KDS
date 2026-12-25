@@ -220,6 +220,22 @@ pub fn script_inventory_size(m: &Mob) -> Option<usize> {
     inventory_size(m)
 }
 
+/// 生まれつき懐いている（ラクダ・ラクダハスク・スケルトンホース。entities/*.json の元の成分に minecraft:is_tamed がある）:
+/// 乗っても暴れず、懐かせる必要が無い。前は野生の馬と同じで、乗って 2〜5 秒で振り落とされていた
+pub(crate) fn born_tame(d: &super::defs::MobDef) -> bool {
+    matches!(d.id.as_str(), "minecraft:camel" | "minecraft:camel_husk" | "minecraft:skeleton_horse")
+}
+
+/// 鞍なしで操れる（スケルトンホース。元の成分に input_ground_controlled と can_power_jump がある）
+fn bareback(d: &super::defs::MobDef) -> bool {
+    d.id == "minecraft:skeleton_horse"
+}
+
+/// ラクダの仲間（跳ぶキーでダッシュする。camel.json・camel_husk.json の dash_action）
+fn dashes(d: &super::defs::MobDef) -> bool {
+    matches!(d.special, super::newmob::Special::Camel | super::newmob::Special::CamelHusk)
+}
+
 fn is_horse(m: &Mob) -> bool {
     matches!(m.def().id.as_str(), "minecraft:horse" | "minecraft:skeleton_horse" | "minecraft:zombie_horse")
 }
@@ -383,7 +399,7 @@ pub fn mount(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, id: C
     m.meta_dirty = true;
     let d = m.def();
     // 行動パックのモブ（input_ground_controlled）は behavior.run_around_like_crazy があるときだけ暴れる（BDS の馬は run_around_like_crazy と tamemount）
-    if d.ride.as_ref().is_some_and(|r| r.control == Control::Ground) && !m.tamed && (d.custom.is_none() || d.bpx.as_deref().is_some_and(|x| x.goals.iter().any(|g| matches!(g.kind, crate::game::bp::entity::GoalKind::RunCrazy { .. })))) {
+    if d.ride.as_ref().is_some_and(|r| r.control == Control::Ground) && !m.tamed && !born_tame(d) && (d.custom.is_none() || d.bpx.as_deref().is_some_and(|x| x.goals.iter().any(|g| matches!(g.kind, crate::game::bp::entity::GoalKind::RunCrazy { .. })))) {
         // 暴れる（2〜5 秒）
         if m.temper == 0 {
             m.temper = rng.range(1, 100);
@@ -461,6 +477,21 @@ pub fn dismount_in(mobs: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, id:
             return;
         }
         s.teleport(p);
+        if ghast {
+            // #1545「降りると一瞬落ちる動きが入る」への手当て（本物のクライアントでは確かめていない）。
+            // 立てる印は同じ tick に付ける。前は次の tick で、届くまでの間、本人の画面では足もとに立てる物が無かった
+            super::more::ghast_hold(m, true, out);
+            // on_passenger_dismount: ここを家にする。最後の 1 人なら、ゴーグルを上げる音（detach。BDS 1.26.70.3 は降りた 2〜3 tick 後・足もと）
+            super::fly::settle(m);
+            if m.rider.is_none() {
+                m.ai.x.fly.detach_at = m.age + 2;
+            }
+            // BDS 1.26.70.3（12/23 par/bp/KaroGhB・KaroGhC）は、上へ動かした tick に「動き 0・地面の上」も送る。前は送っていなかった。
+            // BDS の順番は 動かす → 外す → これ。ここでは 外す → 動かす → これ（乗ったまま動かすと、クライアントが乗り物ごと動かしたことがある。上の説明）
+            if s.dim_changing.is_none() {
+                s.queue(crate::proto::packets_cmd::correct_player_move(p, [0.0; 3], 0.0, 0.0, true, s.client_tick));
+            }
+        }
         if super::dbg() {
             eprintln!("降りる: {} が {} {rid} から降りた {:?}", s.identity.display_name, m.def().id, p);
         }
@@ -587,7 +618,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             }
         }
         // ラクダのダッシュ（跳ぶキーを押した: 2.75 秒おき。dash_action の horizontal_momentum 20・vertical 0.6）
-        if d.special == super::newmob::Special::Camel && x.saddled {
+        if dashes(d) && x.saddled {
             let jumping = flags & ((1u128 << pk::input::JUMPING) | (1u128 << 3)) != 0;
             if jumping && x.jump_hold == 0 && x.age >= x.ai.x.cd {
                 x.ai.x.cd = x.age + 55;
@@ -693,12 +724,12 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
                 }
             }
             // 行動パックのモブは input_ground_controlled だけで動かせる（鞍・懐きは要らない）
-            (Control::Ground, _) if d.custom.is_some() || ((x.tamed || d.special == super::newmob::Special::Camel) && x.saddled) => {
+            (Control::Ground, _) if d.custom.is_some() || ((x.tamed || born_tame(d)) && (x.saddled || bareback(d))) => {
                 walk(x, yaw, fwd, side, x.move_speed.unwrap_or(d.speed) * 1.2);
                 // 跳ぶ: 押している間ためて、離したら跳ぶ（ジャンプのキー = Jumping 6・JumpDown 3）
                 let jumping = flags & ((1u128 << pk::input::JUMPING) | (1u128 << 3)) != 0;
                 let charge = d.custom.is_none() || d.bpx.as_deref().is_some_and(|b| b.power_jump == Some(true));
-                if d.special == super::newmob::Special::Camel {
+                if dashes(d) {
                     // ダッシュは上で
                 } else if !charge {
                     // 行動パックのモブで can_power_jump が無い: ためずに押したら跳ぶ（horse.jump_strength の強さ）
@@ -907,9 +938,11 @@ pub fn place_item(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
         if crate::script::kevents_dmg::spawn_before(def, at, s.dim, "SpawnEgg") {
             return true;
         }
-        ents.mobs.spawn(shared, def, at, yaw + 180.0, true);
+        let rid = ents.mobs.spawn(shared, def, at, yaw + 180.0, true);
+        let d = &t.defs[def];
         // 出た音は目の高さ（BDS 1.26.70.3: アレイ +0.51・コウモリ +0.765・ゾンビ +1.615 = 高さ × 0.85。12/10 までは鳴らしていなかった）
-        let snd = super::mob_sound("spawn", [at[0], at[1] + t.defs[def].height * 0.85, at[2]], &t.defs[def].id);
+        let eye = [at[0], at[1] + d.height * super::defs::head_rate(&d.id), at[2]];
+        let snd = super::sound_packet("spawn", eye, -1, &d.id, ents.mobs.list.get(&rid).is_some_and(|m| m.is_baby()), rid as i64);
         out.broadcast(sessions, &snd, None);
         if s.game_mode != 1 {
             super::life::use_held(sessions, shared, id, None, out);
@@ -1006,7 +1039,7 @@ pub fn feed_wild(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, s
         if m.leash.is_some_and(|l| l.0 == id) {
             return super::life::leash_interact(ents, sessions, shared, id, target, true, out);
         }
-        send_to(out, &m.viewers, &super::mob_sound("mad", [m.pos[0], m.pos[1] + d.height * 0.85, m.pos[2]], &d.id));
+        send_to(out, &m.viewers, &super::said(m, "mad", m.eye()));
         return true;
     }
     false
@@ -1064,7 +1097,7 @@ pub fn interact_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Se
             let n = inv.len().max(16);
             inv.resize(n, None);
         }
-        send_to(out, &m.viewers, &super::mob_sound("armor.equip_generic", m.center(), &m.def().id));
+        send_to(out, &m.viewers, &super::said(m, "armor.equip_generic", m.center()));
         if super::dbg() {
             eprintln!("持ち物: {} {target} にチェストを付けた", m.def().id);
         }
@@ -1109,7 +1142,7 @@ fn open_inventory(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, 
     let Some(n) = inventory_size(m) else { return false };
     let horse = horse_like(m);
     // ラクダは手なずけが無い（BDS は大人ならそのまま開く）
-    if horse && !m.tamed && !matches!(m.def().id.as_str(), "minecraft:camel" | "minecraft:camel_husk") {
+    if horse && !m.tamed && !born_tame(m.def()) {
         return false;
     }
     // 前の画面が閉じ切っていない: 何もしない（false だと、鞍を付ける・リードを外すなど、ほかの触り方へ進む）
@@ -1283,7 +1316,7 @@ pub fn inventory_changed(ents: &mut Entities, sessions: &mut HashMap<ConnId, Ses
             m.saddled = saddle;
             m.meta_dirty = true;
             if saddle {
-                send_to(out, &m.viewers, &super::mob_sound("saddle", m.center(), &m.def().id));
+                send_to(out, &m.viewers, &super::said(m, "saddle", m.center()));
             }
         }
     }
@@ -1387,8 +1420,8 @@ pub fn put_body(m: &mut Mob, st: &Stack, t: &crate::game::items::Tables, out: &m
     refresh_body(m, t);
     send_to(out, &m.viewers, &body_packet(m, t));
     // BDS 1.26.70.3: 馬鎧・ラマのカーペットは armor と armor.equip_generic の 2 つ
-    send_to(out, &m.viewers, &super::mob_sound("armor", m.center(), &m.def().id));
-    send_to(out, &m.viewers, &super::mob_sound("armor.equip_generic", m.center(), &m.def().id));
+    send_to(out, &m.viewers, &super::said(m, "armor", m.center()));
+    send_to(out, &m.viewers, &super::said(m, "armor.equip_generic", m.center()));
     true
 }
 
@@ -1728,7 +1761,7 @@ pub fn mob_riders(m: &mut Mobs, sessions: &mut HashMap<ConnId, Session>, out: &m
             vm.mob_riders = n;
             // 乗った音（BDS 1.26.70.3: /ride でも自分で乗っても、乗り物の位置で mount）
             if more && vm.def().vehicle.is_some() && vm.def().ride.as_ref().is_some_and(|d| !d.seats.is_empty()) {
-                send_to(out, &vm.viewers, &super::mob_sound("mount", vm.pos, &vm.def().id));
+                send_to(out, &vm.viewers, &super::said(vm, "mount", vm.pos));
             }
             if more && vm.rider.is_some() {
                 reseat(vm, sessions);
@@ -1885,9 +1918,8 @@ pub fn boost(ents: &mut crate::game::entities::Entities, sessions: &mut HashMap<
         }
         x.item_boost = (x.age + ticks as u64, mul);
         // BDS 1.26.70.3: 音 boost（体の高さ × 0.85）・速さの属性（0.25 → 0.7638）・走る印（flags 3）
-        let d = x.def();
-        let at = [x.pos[0], x.pos[1] + d.height * 0.85, x.pos[2]];
-        send_to(out, &x.viewers, &super::mob_sound("boost", at, &d.id));
+        let at = x.eye();
+        send_to(out, &x.viewers, &super::said(x, "boost", at));
         send_to(out, &x.viewers, &boost_attr(x, true));
         x.meta_dirty = true;
     }

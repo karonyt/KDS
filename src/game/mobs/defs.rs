@@ -266,6 +266,10 @@ pub struct MobDef {
     pub vehicle: Option<VehicleKind>,
     /// 決まった振る舞いを持つ新しいモブ（newmob.rs。ウォーデン・ブリーズ・カエルなど）
     pub special: super::newmob::Special,
+    /// 見た目の印・陸での跳ね方（look.rs。独自モブは空）
+    pub signs: super::look::Signs,
+    /// 水の生き物の泳ぎ方（swim.rs。独自モブは無し）
+    pub swim: Option<&'static super::swim::Swim>,
     /// 独自モブの部品（振る舞い・センサーなど。custom.rs・custom_ai.rs）。バニラは None
     pub bpx: Option<Box<crate::game::bp::entity::X>>,
 }
@@ -764,11 +768,16 @@ fn def_of(v: &Value) -> MobDef {
         professions,
         vehicle,
         special: super::newmob::Special::of(&id),
+        signs: super::look::of(&id),
+        swim: super::swim::of(&id),
         bpx: None,
         pushable: true,
         families,
         id,
     };
+    if let Some(r) = notice(&d.id) {
+        d.follow = r;
+    }
     nether_end_fixes(&mut d);
     super::newmob::fix_def(&mut d);
     d.pushable = !super::push::NOT_PUSHABLE.contains(&d.id.as_str());
@@ -790,6 +799,34 @@ fn baby_box(id: &str) -> Option<(f32, f32)> {
         "rabbit" => (0.6, 1.0),
         "camel" => (2.11, 3.11),
         "turtle" => (4.0, 1.333333),
+        _ => return None,
+    })
+}
+
+/// 目の高さ（体の高さに対する割合）。BDS 1.26.70.3 の getHeadLocation で測った（12/22 78 種）。鳴き声の出る所も同じ（12/24 bp/KaroSn1）。
+/// 前はどのモブも 0.85 で、ガスト・ハッピーガスト（体の真ん中）・パンダ・ブリーズの声と見通しの高さが違った
+pub fn head_rate(id: &str) -> f32 {
+    match id.strip_prefix("minecraft:").unwrap_or(id) {
+        "boat" | "chest_boat" => 0.822,
+        "breeze" => 0.7,
+        "panda" => 0.95,
+        "nautilus" | "zombie_nautilus" => 0.25,
+        "ghast" | "happy_ghast" | "minecart" | "chest_minecart" | "hopper_minecart" | "tnt_minecart" | "command_block_minecart" | "tnt" => 0.5,
+        "cushion" | "ender_crystal" | "endermite" | "pufferfish" | "fireworks_rocket" | "xp_orb" => 0.0,
+        _ => 0.85,
+    }
+}
+
+/// 人に気づく距離で、表（tools/mobs-from-bp.py。within_radius を使っている）と違うもの。
+/// BDS 1.26.70.3（12/24 bp/KaroRg1: 人のまわり 9〜35 に 14 体ずつ並べた）は、follow_range（書いていなければ 16）と、狙う相手の max_dist（同じく 16）の小さいほう。
+/// ゾンビ・ハスク・フロストバイト・ドラウンドは 16（within_radius の 25・12 は効いていない）、ウィッチは 10、エヴォーカーは 20（JSON の値。BDS では向かず動かずで
+/// 測れていない）、ガストは 28。前はゾンビが 25・ウィッチとエヴォーカーとガストが 32 先の人に気づいた。追うのをやめる距離は ai::gives_up
+fn notice(id: &str) -> Option<f32> {
+    Some(match id.strip_prefix("minecraft:")? {
+        "zombie" | "husk" | "frostbite" | "drowned" => 16.0,
+        "witch" => 10.0,
+        "evocation_illager" => 20.0,
+        "ghast" => 28.0,
         _ => return None,
     })
 }
@@ -854,6 +891,8 @@ fn nether_end_fixes(d: &mut MobDef) {
             d.brain = Brain::Melee;
             d.melee_speed = 1.0;
             d.follow = 8.0;
+            // must_see は書いていない（壁の向こうの人も狙う。BDS 1.26.70.3 12/24 bp/KaroVis1）
+            d.must_see = false;
         }
         // シュルカー: 落ちない・動かない（くっつく所とテレポートは shulker.rs）
         "minecraft:shulker" => {
@@ -884,7 +923,8 @@ fn nether_end_fixes(d: &mut MobDef) {
             d.flies = true;
             d.gravity = false;
             d.collide = false;
-            d.must_see = false;
+            d.must_see = true;
+            d.follow = 70.0;
             d.melee_speed = 1.0;
         }
         // ウィッチ: ポーションを投げる（3 秒おき・10 ブロック）
@@ -892,11 +932,13 @@ fn nether_end_fixes(d: &mut MobDef) {
             d.brain = Brain::Ranged;
             d.hostile = true;
             d.ranged = Some(("minecraft:splash_potion".into(), 3.0, 3.0, 10.0));
+            // must_see は書いていない（壁の向こうの人も狙う。投げるのは見えてから）
+            d.must_see = false;
         }
-        // エヴォーカー: 牙かヴェックス（5 秒おき・12 ブロック）
+        // エヴォーカー: 動きと呪文は evoker.rs
         "minecraft:evocation_illager" => {
             d.brain = Brain::Ranged;
-            d.ranged = Some(("minecraft:evocation_fang".into(), 5.0, 5.0, 12.0));
+            d.hostile = true;
         }
         // エンダードラゴン・エンドクリスタル: 動きは dragon.rs が持つ（重力なし）
         "minecraft:ender_dragon" | "minecraft:ender_crystal" => {

@@ -384,10 +384,9 @@ impl Engine {
                     be.insert("x", Value::Int(q[0]));
                     be.insert("y", Value::Int(q[1]));
                     be.insert("z", Value::Int(q[2]));
-                    if m.bes.get(i).is_some_and(|x| x.is_some()) {
-                        // 中身のあるものはワールドにも書いておく（途中で止まっても中身が消えない）
-                        w.set_be(q, Some(be.clone()));
-                    }
+                    // ワールドにも書いておく（BDS と同じ）。動いている途中の保存のあとに異常終了しても、起きてから restore_left が元の
+                    // ブロックと中身へ戻す。前は中身のある物だけ書いていて、ふつうのブロックは何だったのかが残らなかった
+                    w.set_be(q, Some(be.clone()));
                     w.fx(Fx::Be(q, be));
                     self.moving.insert(q, p);
                 }
@@ -422,9 +421,7 @@ impl Engine {
                     self.moving.remove(&dst);
                     let ent = m.bes.get(i).cloned().flatten();
                     if matches!(t.kind(w.get(dst)), K::Moving) {
-                        if ent.is_some() {
-                            w.set_be(dst, None);
-                        }
+                        w.set_be(dst, None);
                         self.put(t, w, dst, r);
                         // 動かされたオブザーバーは、着いた所で 1 回光る（BDS 1.26.70.3: 押す・引くどちらも。tools/use-cmp/obsclock.py）。
                         // 光ったまま動かされたものは消す予約をし直す（元の所の予約は別のブロックに当たって消えていた。
@@ -450,13 +447,15 @@ impl Engine {
                             // かまど・醸造台が燃えていれば続ける
                             w.fx(Fx::Attach(dst));
                         }
-                    } else if ent.is_some() {
-                        // 動いている途中で消された: 中身ごと落とす（消えない・増えない）。
+                    } else {
+                        // 動いている途中で消された: 記録を消し、中身のある物は中身ごと落とす（消えない・増えない）。
                         // その後に置かれたものの中身は消さない
                         if w.be(dst).is_some_and(|b| b.str("id") == Some("MovingBlock")) {
                             w.set_be(dst, None);
                         }
-                        w.fx(Fx::Drop(dst, r, ent));
+                        if ent.is_some() {
+                            w.fx(Fx::Drop(dst, r, ent));
+                        }
                     }
                     touched.push(q);
                     touched.push(dst);
@@ -512,6 +511,75 @@ impl Engine {
             }
             _ => {}
         }
+    }
+
+    /// 動いている途中のまま残った moving_block を、記録（MovingBlock）の元のブロックと中身へ戻す。当たるのは、保存の瞬間に動いていて、
+    /// そのあと異常終了した物と、BDS が動いている途中で保存したチャンク（BDS 1.26.70.3 は読むと動きの続きをして着かせる）。
+    /// 前は戻す所が無く、見えないのに置けないマスが残り、入れ物の中身も出せなかった（12/24 控えの写しで 22 マス）。
+    /// いま動いている物には触らない。戻したら true
+    pub fn restore_left(&mut self, t: &Table, w: &mut dyn World, p: P) -> bool {
+        if self.moving.contains_key(&p) || !matches!(t.kind(w.get(p)), K::Moving) {
+            return false;
+        }
+        let Some(be) = w.be(p) else { return false };
+        if be.str("id") != Some("MovingBlock") {
+            return self.restore_arrived(t, w, p, &be);
+        }
+        let r = be
+            .compound("movingBlock")
+            .and_then(|m| {
+                let name = m.str("name")?;
+                let b = w.blocks();
+                m.compound("states").and_then(|x| b.find(name, x)).or_else(|| b.default_of(name)).map(|s| s.network_hash)
+            })
+            .unwrap_or(t.air);
+        w.set_be(p, None);
+        self.put(t, w, p, r);
+        if let Some(ent) = be.compound("movingEntity") {
+            let mut ent = ent.clone();
+            ent.0.retain(|(k, _)| k != "forceunpair");
+            for (k, v) in ["x", "y", "z"].into_iter().zip(p) {
+                ent.insert(k, Value::Int(v));
+            }
+            w.set_be(p, Some(ent.clone()));
+            w.fx(Fx::Be(p, ent));
+            w.fx(Fx::Attach(p));
+        }
+        self.moved(p);
+        true
+    }
+
+    /// ブロックは途中（moving_block）・中身の記録だけ着いたあとの形、で残った入れ物。版 11 までは保存の写しを tick の途中でも取って
+    /// いたので、そのあと異常終了するとこうなった（12/24 の測定で 22 個のうち 21 個）。元のブロックの向きや色は記録に無いので、
+    /// その入れ物の既定の形に戻す（中身を出せるようにするのが目的）
+    fn restore_arrived(&mut self, t: &Table, w: &mut dyn World, p: P, be: &Compound) -> bool {
+        let Some(name) = be.str("id").and_then(crate::game::blocks::entity::block_of_be) else { return false };
+        let Some(r) = w.blocks().default_of(&format!("minecraft:{name}")).map(|s| s.network_hash) else { return false };
+        let be = be.clone();
+        w.set_be(p, None);
+        self.put(t, w, p, r);
+        w.set_be(p, Some(be.clone()));
+        w.fx(Fx::Be(p, be));
+        w.fx(Fx::Attach(p));
+        self.moved(p);
+        true
+    }
+
+    /// ピストン本体の記録（PistonArm）を、頭があるかどうかに合わせる。動いている途中の保存のあとに異常終了すると、記録だけ前の形
+    /// （BDS が保存した物は State 1・3）で残り、腕の無いピストンや、途中で止まった腕に見える。いま動いている物には触らない
+    pub fn settle_left(&mut self, t: &Table, w: &mut dyn World, p: P, be: &Compound) {
+        if self.moves.contains_key(&p) {
+            return;
+        }
+        let K::Piston { face, sticky, .. } = t.kind(w.get(p)) else { return };
+        let want: i8 = if is_head(t, w.get(side(p, face)), face) { 2 } else { 0 };
+        if matches!(be.get("State"), Some(Value::Byte(s)) if *s == want) {
+            return;
+        }
+        let v = want as f32 / 2.0;
+        let be = arm_be(p, want, v, v, sticky, &[], &[]);
+        w.set_be(p, Some(be.clone()));
+        w.fx(Fx::Be(p, be));
     }
 
     /// 動きを全部終わらせる（保存の前）

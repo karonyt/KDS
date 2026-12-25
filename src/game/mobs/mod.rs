@@ -9,6 +9,7 @@
 //! - ブロックは 1 tick の間だけ覚える（physics::Terrain）。
 
 pub mod thrown;
+mod aim;
 pub mod fishing;
 pub mod arrows;
 pub mod cloud;
@@ -18,7 +19,11 @@ pub mod tnt;
 pub mod lightning;
 pub mod ai;
 pub mod defs;
+pub mod avoid;
+pub mod look;
+pub mod crops;
 pub mod barter;
+pub mod piglin;
 pub mod hull;
 pub mod bucket;
 pub mod life;
@@ -32,8 +37,10 @@ pub mod custom_ai;
 pub mod trade;
 pub mod effect_fx;
 pub mod dragon;
+pub mod crystal;
 pub mod nether_spawn;
 pub mod outpost_spawn;
+pub mod hut_spawn;
 pub mod light;
 pub mod armor_stand;
 pub mod villager;
@@ -45,17 +52,23 @@ pub mod hive;
 pub mod sculk;
 pub mod spots;
 pub mod campfire;
+pub mod heart;
 pub mod bell;
 pub mod trial;
 pub mod spawner;
 pub mod vault_show;
 pub mod vlife;
 pub mod slime;
+pub mod swim;
 pub mod golem;
 pub mod llama;
 pub mod npc;
 pub mod phantom;
 pub mod vex;
+pub mod ghast;
+pub mod blaze;
+pub mod evoker;
+pub mod witch;
 pub mod vdoor;
 pub mod bp_gear;
 pub mod build;
@@ -70,6 +83,8 @@ pub mod wither;
 pub mod guardian;
 pub mod gear;
 pub mod tame;
+pub mod farm;
+pub mod fly;
 pub mod critters;
 pub mod more;
 pub mod more2;
@@ -113,6 +128,13 @@ pub struct Ai {
     pub path: Vec<[i32; 3]>,
     /// path と同じ長さ: 角を切らない所（扉・危ない所のそば）。長さが違えば切ってよい
     pub path_nocut: Vec<bool>,
+    /// path と同じ長さ: 足の高さ（点のマスの下の面から。ハーフの上は 0.5・土の道の上は −0.0625）。長さが違えば 0 と見る
+    pub path_floor: Vec<f32>,
+    /// ai::go_to が、まっすぐは行けないとして道で向かっている行き先。道を歩き終えたら、ここへ押し続けずに待つ（ai::steer）
+    pub routed: Option<[f32; 3]>,
+    /// 歩く速さの助走（ai::stride。止まると 0 から）と、それを進めた tick（age）
+    pub pace: f32,
+    pub pace_at: u64,
     /// 詰まりの見張り（Java の doStuckDetection: 100 tick ごとに動いた量を見る）
     pub stuck_at: u64,
     pub stuck_pos: [f32; 3],
@@ -290,7 +312,7 @@ pub struct Mob {
     pub boss: bool,
     /// エンドクリスタルの光線の先（BlockTarget 47）
     pub beam: Option<[i32; 3]>,
-    /// 置いたエンドクリスタル（台を見せない。dragon.rs の placed）
+    /// 人が置いたエンドクリスタル（台を見せない。保存は ShowBottom = 0）
     pub no_base: bool,
     /// 乗っているモブ（ラヴェジャーに乗る襲撃者。ride.rs の mob_riders）と、乗っている絵（SetActorLink）を送った人
     pub mount: Option<u64>,
@@ -365,6 +387,8 @@ pub struct Mob {
     pub cmd_killed: bool,
     /// クリエイティブのプレイヤーが壊した乗り物（何も落とさない）
     pub no_drop: bool,
+    /// 倒れた体が消える時に出す経験値（on_death が決める）
+    pub xp_due: i32,
     /// 頭が水の中（鳴き声の名前を ambient.in.water へ。ambient.rs）
     pub head_wet: bool,
     /// 初めて見せる時に一緒に送る音（分かれたスライムの born。BDS 1.26.66 で見た）
@@ -395,6 +419,16 @@ pub struct PlayerView {
     pub armor: u8,
     /// 体の幅の半分（人は 0.3。狙っているモブの写しはそのモブの幅: mobfight.rs）
     pub half: f32,
+    /// 金の防具を着けている・ピグリンが怒る箱を開けている（piglin.rs）
+    pub gold: bool,
+    pub guarded: bool,
+    /// 取引の画面を開いている相手（村人・行商人の番号）
+    pub trading: Option<u64>,
+    /// しゃがんでいる・かぶっているモブの頭（ai::veiled）
+    pub sneaking: bool,
+    pub skull: u8,
+    /// 体の高さ（撃つ弾は体の真ん中を狙う: ai::chest）
+    pub tall: f32,
 }
 
 /// AI が決めた、ほかを触る動き（あとでまとめて行う）。
@@ -407,6 +441,8 @@ pub enum Action {
     /// エンダーマンがブロックを持ち上げる（take）・置く
     EnderBlock { mob: u64, at: [i32; 3], take: bool },
     Sound { mob: u64, name: &'static str },
+    /// 声ではない音（目の高さではなく at で鳴る）。named は、種類の名前と子の印を付けるか
+    Noise { mob: u64, name: &'static str, at: [f32; 3], named: bool },
     /// エンダーマンが跳んだ（BDS 12/8: LevelEvent 1018 を元の場所と先に。LevelSoundEvent の teleport は送らない）
     Teleported { mob: u64, from: [f32; 3] },
     /// 新しいモブの動き（newmob.rs）
@@ -450,6 +486,10 @@ pub struct Mobs {
     /// プレイヤーの近く（tick-distance の中）のチャンク。人のいるチャンクが変わったときだけ作り直す
     near_set: crate::game::redstone::kind::Set<(i32, i32, i32)>,
     near_key: Vec<(i32, i32, i32)>,
+    /// エヴォーカーの牙と、呼んだヴェックスの寿命（evoker.rs）
+    pub magic: evoker::Magic,
+    /// いまいるモブが嫌う相手の印（avoid::scan）
+    dread: u16,
     /// 地上の地形の写し（ネザー・エンドは terrain_x）
     pub terrain: Terrain,
     pub terrain_x: [Terrain; crate::game::dim::SLOTS - 1],
@@ -492,6 +532,14 @@ pub struct Mobs {
     pub(super) boom_blocks: Option<Vec<(i32, [i32; 3], u32)>>,
     /// いまの爆発は TNT（ブロック・トロッコ）か。呼ぶ側が立てて、終わったら下ろす（壊したブロックが全部落ちる）
     pub boom_tnt: bool,
+    /// いまの爆発の (傷の距離を測る点, 殴られたときの飛び 0.4 も足すか)。爆発の中心（壊す光線・見えている割合・押す向き）と違うときだけ、
+    /// 呼ぶ側が立てる（explode が取り出す）。BDS 1.26.70.3 12/24 bp/KaroTn1・KaroTn2・KaroTn3: TNT は中心が底 + 0.061・距離は真ん中（底 + 0.49）
+    /// から、クリーパーは中心が足元・距離は足元 + 1.62 から、TNT 付きトロッコは中心が底・距離は位置（底 + 0.35）から
+    /// （ゴーレムの傷 7 点・土の穴の段ごとの数・段の上のウシとニワトリと人の傷 38 件から。前はどれも同じ点で、クリーパーの穴は広く浅かった）
+    pub(super) boom_from: Option<([f32; 3], bool)>,
+    /// いまの爆発の、スクリプトの explosion に渡す source（TNT・TNT 付きトロッコ。モブは explode の source から作る）。explode が取り出す。
+    /// BDS 1.26.70.3 12/24 bp/KaroMc1: minecraft:tnt・minecraft:tnt_minecart が入る。前は undefined だった
+    pub(super) boom_src: Option<serde_json::Value>,
     /// いまの爆発で傷つけないモブ（出てきたウィザー自身。wither.rs が立てて下ろす）
     pub boom_skip: Option<u64>,
     /// いまの爆発で壊すブロックの爆発耐性の上限（青い頭蓋骨の max_resistance 4）と、壊さないブロック（wither::immune）を見るか
@@ -507,7 +555,7 @@ pub struct Mobs {
 
 impl Default for Mobs {
     fn default() -> Self {
-        Self { load_more: false, held_items: HashMap::new(), list: Default::default(), arrows: HashMap::new(), shots_read: Default::default(), shots_gone: vec![], thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: Default::default(), unready: Default::default(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), uid_rid: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_skip: None, boom_max_res: None, push: Default::default(), found_items: vec![] }
+        Self { load_more: false, held_items: HashMap::new(), list: Default::default(), arrows: HashMap::new(), shots_read: Default::default(), shots_gone: vec![], thrown: HashMap::new(), eyes: vec![], strongholds: Default::default(), hooks: HashMap::new(), rockets: HashMap::new(), tnt: HashMap::new(), falling: HashMap::new(), falling_landed: vec![], clouds: HashMap::new(), bolts: vec![], bursts: vec![], loaded: Default::default(), unready: Default::default(), near_set: Default::default(), near_key: vec![], terrain: Terrain::default(), terrain_x: Default::default(), rng: Rng::new(), tick: 0, buf: vec![], last_us: 0, last_active: 0, sum_us: 0, max_us: 0, spawn_why: [0; 6], fight: Default::default(), raids: Default::default(), magic: Default::default(), dread: 0, light: Default::default(), newworld: Default::default(), village: Default::default(), bells: Default::default(), phantom_at: 0, knot_keys: HashMap::new(), uid_rid: HashMap::new(), reuse_rid: None, bds: Default::default(), boom_fx: Default::default(), boom_blocks: None, boom_tnt: false, boom_from: None, boom_src: None, boom_skip: None, boom_max_res: None, push: Default::default(), found_items: vec![] }
     }
 }
 
@@ -520,6 +568,15 @@ pub fn dbg() -> bool {
 }
 
 // ---- パケット ----
+
+/// BDS 1.26.70.3 が馬・ロバ・ラバ・ゾンビホースに送る BuoyancyData（121。12/24 bp/KaroSn1。horse.json ほかの minecraft:buoyant）。スケルトンホースには無い。
+/// 乗っている間はクライアントが馬を動かすので、これが無いと、乗ったまま深い水に入ると浮かない（クライアントの動きは確かめていない）
+const HORSE_BUOYANCY: &str = "{\"apply_gravity\":false,\"base_buoyancy\":1.0,\"big_wave_probability\":0.02999999932944775,\"big_wave_speed\":10.0,\"can_auto_step_from_liquid\":true,\"drag_down_on_buoyancy_removed\":0.0,\"liquid_blocks\":[\"minecraft:water\",\"minecraft:flowing_water\",\"minecraft:lava\",\"minecraft:flowing_lava\"],\"movement_type\":\"bobbing\"}\n";
+
+/// 水に浮く馬の仲間
+fn buoyant_horse(d: &MobDef) -> bool {
+    matches!(d.id.as_str(), "minecraft:horse" | "minecraft:donkey" | "minecraft:mule" | "minecraft:zombie_horse")
+}
 
 /// BDS 1.26.70.3 がボートに送る BuoyancyData（121）。そのままの文字列
 const BOAT_BUOYANCY: &str = r#"{"apply_gravity":true,"base_buoyancy":1.0,"big_wave_probability":0.02999999932944775,"big_wave_speed":10.0,"can_auto_step_from_liquid":false,"drag_down_on_buoyancy_removed":0.0,"liquid_blocks":["minecraft:water","minecraft:flowing_water"],"movement_type":"waves"}"#;
@@ -566,23 +623,34 @@ impl Mob {
     pub fn center(&self) -> [f32; 3] {
         [self.pos[0], self.pos[1] + self.size().1 / 2.0, self.pos[2]]
     }
-    pub fn eye(&self) -> [f32; 3] {
-        let d = self.def();
-        // シュルカー: BDS は大きさを 0.6 × 1.8 と送るが、体は 1 × 1 のマス（目はその真ん中。1.53 だと上のブロックの中から見ていて、
-        // 天井のある罠では人が見えず撃たなかった）
-        if d.id == shulker::ID {
-            return [self.pos[0], self.pos[1] + 0.5, self.pos[2]];
+    /// 目の高さ（足元から）
+    pub fn head(&self) -> f32 {
+        // シュルカー: BDS は大きさを 0.6 × 1.8 と送るが、体は 1 × 1 のマス（1.53 だと上のブロックの中から見ていて、
+        // 天井のある罠では人が見えず撃たなかった）。閉じているときの目は 0.392
+        if self.def().id == shulker::ID {
+            return 0.392;
         }
-        [self.pos[0], self.pos[1] + self.size().1 * 0.85, self.pos[2]]
+        self.size().1 * defs::head_rate(&self.def().id)
+    }
+    pub fn eye(&self) -> [f32; 3] {
+        [self.pos[0], self.pos[1] + self.head().max(0.02), self.pos[2]]
     }
     pub fn chunk(&self) -> (i32, i32) {
         ((self.pos[0].floor() as i32) >> 4, (self.pos[2].floor() as i32) >> 4)
     }
+    /// 統合版の人へ送っている印（0〜63・64〜127）。Java の人に見せる姿もこれで決める（java/mob_look.rs）
+    pub(crate) fn looks(&self) -> [i64; 2] {
+        [self.flags(), self.ai.x.hi | look::fixed2(self.def()) | vlife::sleep_flags(self) | bp_parts::flags2(self)]
+    }
+    /// 火が効かない（心臓から出たクリーキングも: creaking.json の spawned_by_creaking_heart の fire_immune）
+    pub(crate) fn fireproof(&self) -> bool {
+        self.def().fire_immune || heart::guarded(self)
+    }
     fn flags(&self) -> i64 {
         let d = self.def();
-        let mut f: i64 = (1 << 35) | ((d.collide as i64) << 48) | ((d.gravity as i64) << 49); // 息をしている・当たり判定・重力
+        let mut f: i64 = (1 << 35) | ((d.collide as i64) << 48) | look::fixed(d); // 息をしている・当たり判定・重力（49）ほか
         // BDS 1.26.70.3 と同じ印（12/10 tools/use-cmp/mobmeta.py）: 火が効かない 50・乗り物は積み重なる 37（上に立てる）
-        if d.fire_immune {
+        if self.fireproof() {
             f |= 1 << 50;
         }
         if d.vehicle.is_some() && d.id != "minecraft:command_block_minecart" {
@@ -621,7 +689,7 @@ impl Mob {
                 }
             }
         }
-        if self.fire_ticks > 0 && !d.fire_immune {
+        if self.fire_ticks > 0 && !self.fireproof() {
             f |= 1;
         }
         if self.ai.fuse >= 0 {
@@ -654,9 +722,13 @@ impl Mob {
         if matches!(d.id.as_str(), "minecraft:camel" | "minecraft:happy_ghast") {
             f |= 1 << 28;
         }
-        // 飛ぶ 21・歩ける 22（BDS 1.26.70.3 のハッピーガスト）
+        // 飛ぶ 21・歩ける 22（BDS 1.26.70.3 のハッピーガスト。22 は大人だけ）
         if d.special == newmob::Special::HappyGhast {
-            f |= (1 << 21) | (1 << 22);
+            f |= if self.is_baby() { 1 << 21 } else { (1 << 21) | (1 << 22) };
+        }
+        // 落ちる 49: 道を飛んでいない間のオウム（BDS 1.26.70.3 12/24 bp/KaroFl1）
+        if fly::heavy(self) {
+            f |= 1 << 49;
         }
         // オタマジャクシも子供の印が付く（BDS。大きさは変えない = life.rs の scale）
         if self.is_baby() {
@@ -671,7 +743,8 @@ impl Mob {
         if self.ai.tempted.is_some() {
             f |= 1 << 6;
         }
-        if self.boss && !self.no_base && d.id == "minecraft:ender_crystal" {
+        // コマンド・スクリプト・ドラゴンの柱の水晶は台つき、人が置いた物は台なし
+        if !self.no_base && d.id == crystal::ID {
             f |= 1 << 38; // 台を見せる（ShowBottom）
         }
         if self.chested {
@@ -683,7 +756,7 @@ impl Mob {
         if self.mount.is_some() && self.ai.jockey_seat.is_some() {
             f |= 1 << 2; // 乗っている（ジョッキー。jockey.rs）
         }
-        f | self.ai.x.lo
+        f | self.ai.x.lo | evoker::casting(self).0
     }
     fn write_meta(&self, w: &mut Writer) {
         let d = self.def();
@@ -697,7 +770,7 @@ impl Mob {
         // ボートは Collidable（121 = FlagsTwo の 57）: 人が上に立てる・すり抜けない。BDS 1.26.70.3 の boat は 92 = 1<<57（12/21 boat-1218 meta-b）。
         // 無いと実機はすり抜けて、人に押されて横へ動いた（12/21 かろん）
         let boat = d.vehicle == Some(defs::VehicleKind::Boat);
-        let flags2 = if d.special != newmob::Special::None || custom { self.ai.x.hi } else { 0 } | vlife::sleep_flags(self) | bp_parts::flags2(self) | ((boat as i64) << 57)
+        let flags2 = self.ai.x.hi | look::fixed2(d) | vlife::sleep_flags(self) | bp_parts::flags2(self) | ((boat as i64) << 57)
             // ハーネスを付けたハッピーガスト: 乗った人が動かす印（122 WASDAirControlled・123・125 上下の操作）。BDS 1.26.70.3 12/23 は
             // ハーネスを付けた tick に立つ。無いと、乗れてもクライアントが動かさない（12/22 #1545「乗れるが動かせない」）
             | if d.special == newmob::Special::HappyGhast && self.decor.is_some() { GHAST_DRIVE } else { 0 };
@@ -714,6 +787,7 @@ impl Mob {
             + (!custom && self.mark != 0) as u32
             + (self.color2 != 0) as u32
             + (d.id == "minecraft:goat") as u32
+            + (d.id == evoker::ID) as u32
             + (d.id == "minecraft:blaze" || d.id == "minecraft:ghast") as u32
             + ai::crossbow_mob(d) as u32
             + (self.def().brain == Brain::Enderman) as u32
@@ -727,6 +801,8 @@ impl Mob {
             + self.ai.jockey_seat.is_some() as u32
             + 5 * (self.ai.jockey_seat.is_none() && self.ai.ride_seat.is_some()) as u32
             + 2 * (d.vehicle == Some(defs::VehicleKind::Boat)) as u32
+            + 2 * buoyant_horse(d) as u32
+            + 2 * (d.special == newmob::Special::Warden) as u32
             + 3 * vehicle_box(&d.id).is_some() as u32;
         w.varu32(n);
         if let Some((kind, size)) = vehicle_box(&d.id) {
@@ -745,6 +821,19 @@ impl Mob {
             w.u8(1);
             ty(w, 121, 4);
             w.string(BOAT_BUOYANCY);
+        }
+        if buoyant_horse(d) {
+            ty(w, 119, 0);
+            w.u8(1);
+            ty(w, 121, 4);
+            w.string(HORSE_BUOYANCY);
+        }
+        if d.special == newmob::Special::Warden {
+            // 心音の間と音（HeartbeatIntervalTicks 125・HeartbeatSoundEvent 126）。クライアントが自分で鳴らす。前は送っていなくて、心音が無かった
+            ty(w, 125, 2);
+            w.vari32(ambient::heartbeat(ambient::top_anger(self)));
+            ty(w, 126, 2);
+            w.vari32(ambient::HEARTBEAT_SOUND);
         }
         if d.id == npc::ID {
             // BDS 1.26.70.3: 39 HasNPC（これが無いとクライアントは NPC と思わず、触っても編集画面を出さない）・40・41・100・112（npc.rs）
@@ -835,9 +924,14 @@ impl Mob {
             w.u8((self.ai.x.lo & (1 << 27) != 0) as u8);
         }
         if ai::crossbow_mob(d) {
-            // クロスボウの装填の量（22・byte。BDS 1.26.70.3 のピリジャー: 込める 22 tick の間 5 ずつ増えて 127・込め終わると 0。12/17 撮った）
+            // クロスボウの装填の量（22・byte。BDS 1.26.70.3 のピリジャー: 込める 25 tick の間 5・10・15 … 121・127、次の tick に 0。12/24 bp/KaroSn1）
             ty(w, 22, 0);
-            w.u8(if self.ai.xb > 0 { (self.ai.xb as u32 * 127 / 23).min(127) as u8 } else { 0 });
+            w.u8((self.ai.xb as u32 * 127 / ai::XB_CHARGE as u32).min(127) as u8);
+        }
+        if d.id == evoker::ID {
+            // 唱えている呪文の色（77）
+            ty(w, 77, 2);
+            w.vari32(evoker::casting(self).1);
         }
         if d.id == "minecraft:goat" {
             // 角の数（BDS は大人 2。送らないとクライアントは角なしで描く）
@@ -1029,18 +1123,44 @@ pub fn mob_sound(name: &str, pos: [f32; 3], entity: &str) -> Vec<u8> {
 
 /// extra つき（fall はぶつかったブロックの番号）
 pub fn mob_sound_x(name: &str, pos: [f32; 3], extra: i32, entity: &str) -> Vec<u8> {
-    sound_packet(name, pos, extra, entity, false)
+    sound_packet(name, pos, extra, entity, false, -1)
 }
 
-fn sound_packet(name: &str, pos: [f32; 3], extra: i32, entity: &str, baby: bool) -> Vec<u8> {
+/// uid は鳴らしたエンティティの番号（-1 = なし）。BDS 1.26.70.3 は、種類を書いた音にはいつも番号も書く（12/24 bp/KaroSn1 ほかの記録
+/// 2,700 件ほどで例外なし）。クライアントはこの番号のモブを見て、子の声や声の種類（sounds.json の variants。豚・ネコ・馬・硫黄キューブ
+/// など 10 種）を選ぶ。12/25 までの KDS はいつも -1 で、大人のふつうの声しか選べなかった
+fn sound_packet(name: &str, pos: [f32; 3], extra: i32, entity: &str, baby: bool, uid: i64) -> Vec<u8> {
     packet(123, |w| {
-        w.string(name).vec3(pos).vari32(extra).string(entity).bool(baby).bool(false).i64(-1).bool(false);
+        w.string(name).vec3(pos).vari32(extra).string(entity).bool(baby).bool(false).i64(uid).bool(false);
     })
+}
+
+/// そのモブが出した音（場所は呼ぶ側が決める）
+pub fn said(m: &Mob, name: &str, pos: [f32; 3]) -> Vec<u8> {
+    sound_packet(name, pos, -1, &m.def().id, m.is_baby(), m.rid as i64)
 }
 
 /// そのモブの声（目の高さ・種類・子供の印つき。子供の印があると、クライアントが高い声で鳴らす。BDS 1.26.70.3 12/23・par/OpVa〜Vc）
 pub fn voice(m: &Mob, name: &str) -> Vec<u8> {
-    sound_packet(name, m.eye(), -1, &m.def().id, m.is_baby())
+    said(m, name, m.eye())
+}
+
+/// 高い所から落ちて着いた: 土ぼこり（ActorEvent 38）と音。音の高さは、着く前の tick の位置（y）。傷が 4 を超えると fall.big で、続けて着いた
+/// ブロックの音（fall）。ブリーズは傷つかず、land だけ（BDS 1.26.70.3 12/24 bp/KaroSn1・KaroFl1・KaroWv1: クモ・洞窟グモ・カエル・牛・ゾンビ村人と、
+/// 着く前の tick までに 3 を超えて落ちたブリーズの 10 回。3 以下の 11 回は何も出ない）。前は、人とカエルのほかは、落ちても傷の声だけだった。
+/// 傷を受けない種類は土ぼこりだけ（bp/KaroTrap1・KaroCs4: マグマキューブ 24 回・ガスト 1 回。3.19 から落ちたスケルトンなど 50 体は何も出ない）
+fn land_noise(m: &Mob, below: u32, big: bool, hurt: bool, y: f32, out: &mut Outbox) {
+    send_to(out, &m.viewers, &pk::actor_event(m.rid, 38, 0));
+    let at = [m.pos[0], y, m.pos[2]];
+    if m.def().special == newmob::Special::Breeze {
+        send_to(out, &m.viewers, &said(m, "land", at));
+        return;
+    }
+    if !hurt {
+        return;
+    }
+    send_to(out, &m.viewers, &said(m, if big { "fall.big" } else { "fall.small" }, at));
+    send_to(out, &m.viewers, &sound_packet("fall", at, below as i32, &m.def().id, m.is_baby(), m.rid as i64));
 }
 
 /// 見えている人へ（コマンドから持ち物を変えたときなど）
@@ -1150,7 +1270,25 @@ impl Mobs {
                 shared.bump_entity_id(u);
                 u
             }
-            _ => shared.next_entity_id(),
+            _ => {
+                // 投げる型かどうかは番号で決まる。出来事が型を決めているときは、その型の番号が出るまで進める（番号は増えるだけなので、とばしてよい）
+                let mut rid = shared.next_entity_id();
+                let id = tables().defs[def].id.as_str();
+                if let Some(want) = ai::wants_throw(id, event) {
+                    let throws = |r: u64| match id {
+                        "minecraft:drowned" => ai::drowned_ranged_rid(r),
+                        "minecraft:piglin" => !ai::piglin_melee_rid(r),
+                        _ => ai::frostbite_ranged_rid(r),
+                    };
+                    for _ in 0..500 {
+                        if throws(rid) == want {
+                            break;
+                        }
+                        rid = shared.next_entity_id();
+                    }
+                }
+                rid
+            }
         };
         let d: &'static MobDef = &tables().defs[def];
         let mut ai = Ai { fuse: -1, ..Default::default() };
@@ -1163,7 +1301,7 @@ impl Mobs {
             // ドラウンドの投げる型（6.25%。ai.rs の drowned_ranged_rid）は、行動パックの ranged_equipment の表 drowned_ranged_equipment.json
             // （トライデント 1 本 + 8% で オウムガイの殻）を振る。前は近接の表（釣り竿 3.75%・殻 8%）だけで、トライデントのドラウンドは
             // 1 体も湧かなかった（12/20 運営「トライデントを持ったドラウンドがスポーンしない」）。ゾンビの変身（event なし）・拾った物は別
-            let ranged_drowned = d.id == "minecraft:drowned" && event.is_some_and(|e| e.ends_with("entity_spawned")) && ai::drowned_ranged_rid(rid);
+            let ranged_drowned = d.id == "minecraft:drowned" && event.is_some_and(|e| e.ends_with("entity_spawned") || ai::wants_throw(&d.id, event) == Some(true)) && ai::drowned_ranged_rid(rid);
             let t = if ranged_drowned { "loot_tables/entities/drowned_ranged_equipment.json" } else { t.as_str() };
             let ctx = defs::LootCtx { killed_by_player: false, looting: 0, on_fire: false, color: 0, difficulty: shared.body.difficulty(), luck: 0 };
             rolled = tables().roll(t, &ctx, &shared.tables, &mut self.rng);
@@ -1358,6 +1496,7 @@ impl Mobs {
             knot_wait: None,
             cmd_killed: false,
             no_drop: false,
+            xp_due: 0,
             head_wet: false,
             first_sounds: Vec::new(),
         };
@@ -1376,6 +1515,12 @@ impl Mobs {
             let p = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
             let mark = spawn::biome_tags_at(shared, p).map(villager::mark_of_biome).unwrap_or(0);
             self.list.get_mut(&rid).unwrap().mark = mark;
+        }
+        // 羊の毛の色も、湧いた所のバイオームで決まる（life.rs）
+        if d.id == "minecraft:sheep" && d.custom.is_none() && event.is_some_and(|e| e.ends_with("entity_spawned")) {
+            let p = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+            let colour = life::sheep_colour(spawn::biome_tags_at(shared, p).unwrap_or(&[]), self.rng.f32());
+            self.list.get_mut(&rid).unwrap().color = colour;
         }
         // スライム・マグマキューブの大きさ（slime.rs。読み込みは保存の Variant で load_chunk が付け替える）
         if slime::is_slime_id(&d.id) {
@@ -1397,6 +1542,9 @@ impl Mobs {
         if d.special != newmob::Special::None {
             let m = self.list.get_mut(&rid).unwrap();
             newmob::init(m, shared, event, &mut self.rng);
+        } else {
+            let m = self.list.get_mut(&rid).unwrap();
+            farm::init(m, shared, event, &mut self.rng);
         }
         if d.id == npc::ID {
             let m = self.list.get_mut(&rid).unwrap();
@@ -1501,6 +1649,9 @@ fn mob_nbt(m: &Mob, tags: &[String], shared: Option<&Shared>, knots: &HashMap<u6
     }
     c.insert("Persistent", Value::Byte(1));
     c.insert("Sheared", Value::Byte(m.sheared as i8));
+    if d.id == crystal::ID {
+        c.insert("ShowBottom", Value::Byte(!m.no_base as i8));
+    }
     if m.charged {
         c.insert("KaroCharged", Value::Byte(1));
     }
@@ -1715,7 +1866,7 @@ fn karo_key(k: &str) -> bool {
             "identifier" | "UniqueID" | "Pos" | "Rotation" | "Motion" | "OnGround" | "Fire" | "ActiveEffects" | "Persistent" | "Sheared" | "Color"
                 | "IsBaby" | "Age" | "InLove" | "BreedCooldown" | "Saddled" | "IsTamed" | "OwnerNew" | "LeasherID" | "LinksTag" | "Temper" | "Variant"
                 | "Offers" | "TradeExperience" | "TradeTier" | "Chested" | "ChestItems" | "CustomName" | "CustomNameVisible" | "Tags"
-                | "RawtextName" | "InterativeText" | "Actions"
+                | "RawtextName" | "InterativeText" | "Actions" | "ShowBottom"
                 | "Armor" | "Mainhand" | "Offhand" | "Pose" | "CanPickUpLoot" | "Sitting" | "properties"
                 | "LowTierCuredDiscount" | "HighTierCuredDiscount"
         )
@@ -1829,6 +1980,11 @@ impl Mobs {
         newmob::load(m, &c);
         armor_stand::load(m, &c, &shared.tables);
         gear::load(m, &c, &shared.tables);
+        piglin::loaded(m);
+        // 飲んでいる途中で止めたウィッチの薬（読み込んだあとは初めから。witch.rs）
+        if m.def().id == witch::ID && m.equipment.as_ref().is_some_and(|e| shared.tables.name(e.id) == "minecraft:potion") {
+            m.equipment = None;
+        }
         if let Some(Value::List(_, attrs)) = c.get("Attributes") {
             for a in attrs {
                 if let Value::Compound(a) = a {
@@ -1866,6 +2022,7 @@ impl Mobs {
             }
         }
         m.sheared = matches!(c.get("Sheared"), Some(Value::Byte(1)));
+        m.no_base = matches!(c.get("ShowBottom"), Some(Value::Byte(0)));
         // BDS の記録では definitions に +minecraft:charged_creeper が付く
         m.charged = matches!(c.get("KaroCharged"), Some(Value::Byte(1)))
             || matches!(c.get("definitions"), Some(Value::List(_, l)) if l.iter().any(|x| matches!(x, Value::String(s) if s == "+minecraft:charged_creeper")));
@@ -1959,7 +2116,8 @@ impl Mobs {
             m.strength = (c.int("Strength").unwrap_or(2).clamp(1, 5) as u8).max((used.saturating_sub(1).div_ceil(3)).min(5) as u8);
         }
         if let Some(Value::List(_, items)) = c.get("ChestItems") {
-            if let Some(n) = ride::inventory_size(m) {
+            // ピグリンの 8 枠は、触っても開かない（ride::inventory_size には入れない）
+            if let Some(n) = ride::inventory_size(m).or((m.def().id == piglin::ID).then_some(piglin::SLOTS)) {
                 let n = n.max(used);
                 let mut inv = vec![None; n];
                 for it in items {
@@ -2471,6 +2629,13 @@ impl Mob {
     /// 傷のない当たり（雪玉・卵・エンダーパール）: 赤くなって吹き飛ぶだけ（BDS 1.26.70.3: 出来事 2 data=3・横 0.4 上 0.4。体力の知らせは無い）。
     pub fn flinch(&mut self, hit: &Hit, out: &mut Outbox) -> bool {
         let d = self.def();
+        if d.id == crystal::ID && self.dead.is_none() {
+            return crystal::struck(self, hit.cause);
+        }
+        if heart::guarded(self) && self.dead.is_none() {
+            heart::struck(self, hit);
+            return true;
+        }
         if self.dead.is_some() || self.health <= 0.0 || self.stand.is_some() || self.hang.is_some() || d.vehicle.is_some() || d.id == npc::ID || self.age < self.immune_until {
             return false;
         }
@@ -2525,7 +2690,16 @@ impl Mob {
         if self.dead.is_some() || dmg <= 0.0 || ((hit.fire || hit.cause == "magma") && d.fire_immune) {
             return 0.0;
         }
+        // エンドクリスタルは、どの傷でも次の tick に爆発する（crystal.rs）
+        if d.id == crystal::ID {
+            return if crystal::struck(self, hit.cause) { dmg } else { 0.0 };
+        }
         let Some(dmg) = vanilla_sensor(&d.id, hit.cause, dmg) else { return 0.0 };
+        // 心臓から出たクリーキングは、奈落のほかでは傷つかず、揺れるだけ（heart.rs。/kill は mobs::kill で別）
+        if heart::guarded(self) && hit.cause != "void" {
+            heart::struck(self, hit);
+            return 0.0;
+        }
         // NPC は傷つかない（damage_sensor all・deals_damage no。/kill は mobs::kill で別）
         if d.id == npc::ID {
             return 0.0;
@@ -2534,18 +2708,20 @@ impl Mob {
         if self.hang.is_some() {
             return hanging::hurt(self, hit);
         }
-        // TNT 付きトロッコ: 爆発・火・落ちる・雷ですぐ爆発（cart.rs が次の tick に）
-        if cart::tnt_trigger(self, hit) {
-            return 0.0;
+        // TNT 付きトロッコ: 火で導火線に火がつく（cart.rs）。ほかの傷は、下のふつうのトロッコと同じ
+        if let Some(r) = cart::tnt_hurt(self, hit, dmg, out) {
+            return r;
         }
         // 防具立ては傷では壊れない（壊れ方は種類で決まる。armor_stand.rs）
         if self.stand.is_some() {
             return armor_stand::hurt(self, dmg, hit.cause, hit.player.is_some(), out);
         }
-        // ボート・トロッコを人が殴った: 丈夫さが減る（傷の出来事・吹き飛びは無い。hull.rs）
-        if d.vehicle.is_some() && hit.player.is_some() && hit.cause == "entity_attack" {
+        // ボート・トロッコ: どの原因の傷も丈夫さから引く（傷の出来事・無敵時間・吹き飛びは無い。hull.rs。前は人が殴ったときだけで、
+        // ほかは体力で数えていた）
+        if d.vehicle.is_some() {
             hull::hit(self, dmg);
-            return 0.0;
+            // 殴ったときの 0 は前のまま（呼ぶ側は、モブに傷が入ったときの後始末をしない）
+            return if hit.player.is_some() && hit.cause == "entity_attack" { 0.0 } else { dmg };
         }
         let mut dmg = dmg;
         // ブリーズ（落下・投げ物）・丸まったアルマジロ（newmob.rs）
@@ -2632,6 +2808,9 @@ impl Mob {
         if hit.player.is_none() && self.health > 0.0 {
             ai::env_panic(self, hit.cause);
         }
+        if d.id == piglin::ID && matches!(hit.cause, "entity_attack" | "projectile") {
+            piglin::attacked(self);
+        }
         // data は傷の種類（BDS は殴られたとき 2 = entity_attack。12/8 gt-join griefduel。ほかの種類は測っていないので 0 のまま）
         // 倒れる傷では出さない（BDS 1.26.70.3: 殴る・/damage・落ちるで倒れたときは死んだ知らせ 3 だけ）
         if self.health > 0.0 {
@@ -2640,10 +2819,11 @@ impl Mob {
         // 減った体力を知らせる（BDS 1.26.70.3: 傷のたびに UpdateAttributes の minecraft:health。12/10 までは送っていなかった）
         let max = self.max_hp();
         send_to(out, &self.viewers, &pk::update_attributes(self.rid, &[pk::Attr { name: "minecraft:health", min: 0.0, max, value: self.health.max(0.0), default: max }], 0));
-        // 人に殴られた村人は怒る（出来事 22。BDS 1.26.70.3）
-        if hit.player.is_some() && hit.cause == "entity_attack" && d.id == "minecraft:villager_v2" {
+        // 人に殴られた村人は怒る（出来事 22。BDS 1.26.70.3）。ネコも、倒れない傷なら同じ粒（12/24 bp/KaroSn1）
+        if hit.player.is_some() && hit.cause == "entity_attack" && (d.id == "minecraft:villager_v2" || d.id == "minecraft:cat" && self.health > 0.0) {
             send_to(out, &self.viewers, &pk::actor_event(self.rid, 22, 0));
         }
+        look::hurt(self, left, out);
         if let Some(f) = hit.from.filter(|_| d.id != shulker::ID) {
             // BDS 1.26.70.3 で tick ごとの位置を測った（12/10 tools/use-cmp/hit.py）: 横 0.4・上 0.4 で飛び出し、
             // 1 tick めは地面の摩擦（0.546）が効いて、そのあと空気（0.91）。横は 0.40→0.22→0.20→0.18、合わせて約 2.0 ブロック・高さ 1.15。
@@ -2702,7 +2882,22 @@ impl Mob {
         // アイアンゴーレムは、怒っている相手を別に覚えている（golem.rs）
         let aimed = |m: &Mob| m.aim().is_some();
         let had = aimed(self);
+        let was = (self.ai.target, self.ai.angry_until, self.ai.x.grudge, self.ai.x.pig);
         ai::on_hurt(self, by, rng);
+        // 狙えない人（クリエイティブなど）が傷つけても、狙わず、mob.warning も鳴らさない（BDS 1.26.70.3 12/24 bp/KaroSn1: クリエイティブの人が
+        // 傷つけた 82 種で、鳴らしたのはウォーデンと行商人〔と、つないだラマ。more.rs〕だけ。逃げる動物は逃げる）。倒れる一撃では全種が鳴らす。
+        // 前は 40 種ほどが鳴らして、1 tick だけ狙っていた
+        let mut by = by;
+        if let (Some(p), true) = (by, self.health > 0.0) {
+            if !huntable(p) {
+                (self.ai.target, self.ai.angry_until, self.ai.x.grudge, self.ai.x.pig) = was;
+                by = None;
+                if self.def().special == newmob::Special::Warden {
+                    self.ai.x.anger.retain(|a| a.0 != p);
+                    send_to(out, &self.viewers, &voice(self, "mob.warning"));
+                }
+            }
+        }
         // 人に倒されたモブは、どの種類でも倒した人を狙った形になる（BDS 1.26.70.3: ブタ・パンダ・オオカミなど、一撃で倒すと
         // 死んだ知らせのあとに SetActorData 6 = 倒した人と mob.warning。落ちる・/damage で倒れたときは無い。牛・羊は殴られただけでは狙わない）
         let d = self.def();
@@ -2713,14 +2908,15 @@ impl Mob {
         // 人が作ったゴーレム（build.rs）は人にやり返さない
         if let (true, Some(p)) = (self.def().id == "minecraft:iron_golem" && !self.player_made, by) {
             self.ai.x.owner = Some(p);
-            self.ai.x.until = self.age + 600;
+            // 自分を傷つけた人は、64 より離れるまで忘れない（12/24 bp/KaroTg1: 壁で隠れて 860 tick でも狙ったまま・離れると 64.5 で忘れた。
+            // iron_golem.json は hurt_by_target だけで怒りの長さは無く、follow_range 64）
+            self.ai.x.until = u64::MAX;
             self.ai.x.prey = None;
         }
         // 倒れる一撃でも鳴らす（BDS 1.26.70.3: ゾンビピグリン・オオカミ・ゴーレム・ハチ・パンダ・ラマ・シロクマを一撃で倒すと、
         // 死んだ知らせのあとに mob.warning が 1 回。反撃はしない）
         if !had && aimed(self) && self.dead.is_none() {
-            let id = self.def().id.clone();
-            send_to(out, &self.viewers, &mob_sound(if self.is_baby() { "mob.warning.baby" } else { "mob.warning" }, self.eye(), &id));
+            send_to(out, &self.viewers, &said(self, if self.is_baby() { "mob.warning.baby" } else { "mob.warning" }, self.eye()));
         }
         // 倒れたモブは tick で回らないので、ここで知らせる
         self.sync_aim(out);
@@ -2729,9 +2925,10 @@ impl Mob {
     pub(crate) fn aim(&self) -> Option<ConnId> {
         self.ai.target.or(if self.def().id == "minecraft:iron_golem" && self.ai.x.until > self.age { self.ai.x.owner } else { None })
     }
-    /// 狙う人が変わったら SetActorData の Target（6）だけを送る（BDS 1.26.70.3: 狙うと 6 = 人の id、やめると 6 = 0。ほかの値は付けない）
+    /// 狙う相手が変わったら SetActorData の Target（6）だけを送る（BDS 1.26.70.3: 狙うと 6 = 相手の id、やめると 6 = 0。ほかの値は付けない。
+    /// 相手がモブでも同じ〔12/24 bp/KaroAim1〕。前は人だけで、モブを狙っている間は 0 のままだった）
     fn sync_aim(&mut self, out: &mut Outbox) {
-        let aim = self.aim();
+        let aim = self.aim().or_else(|| self.ai.x.prey.map(mobfight::id_of));
         if aim == self.sent_aim || self.stand.is_some() || self.hang.is_some() {
             return;
         }
@@ -2740,7 +2937,8 @@ impl Mob {
         if self.def().special == newmob::Special::Guardian || self.beam_uid_set() {
             return;
         }
-        let uid = aim.and_then(|p| AIM_RIDS.lock().ok().and_then(|r| r.iter().find(|x| x.0 == p).map(|x| x.1))).unwrap_or(0) as i64;
+        let person = |p: ConnId| AIM_RIDS.lock().ok().and_then(|r| r.iter().find(|x| x.0 == p).map(|x| x.1));
+        let uid = aim.and_then(|p| mobfight::mob_of(p).or_else(|| person(p))).unwrap_or(0) as i64;
         let p = packet(39, |w| {
             w.varu64(self.rid);
             w.varu32(1);
@@ -2757,8 +2955,13 @@ impl Mob {
     }
 }
 
-/// 人の接続 → runtime id（狙う相手の知らせ用。tick のはじめに作り直す）
-static AIM_RIDS: std::sync::Mutex<Vec<(ConnId, u64)>> = std::sync::Mutex::new(Vec::new());
+/// 人の接続・runtime id（狙う相手の知らせ用）・モブが狙えるか（PlayerView::targetable）。tick のはじめに作り直す
+static AIM_RIDS: std::sync::Mutex<Vec<(ConnId, u64, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// モブが狙える人か（クリエイティブ・スペクテイター・倒れた人は狙えない）。まだ一覧に無い人（入ったばかり）は狙えることにする
+pub(super) fn huntable(p: ConnId) -> bool {
+    AIM_RIDS.lock().ok().and_then(|r| r.iter().find(|x| x.0 == p).map(|x| x.2)).unwrap_or(true)
+}
 
 /// モブがサボテンで傷を受けるか。BDS 1.26.70.3 で測った（12/21。サボテンの上にブロックを置いてからサボテンを置き、ニワトリを入れた）:
 /// - 乗っている面が サボテンの上 +0（サボテンの真上・感圧板・雪 1〜4 層）・+0.0625（カーペット）・+0.125（空のコンポスター）・
@@ -2886,6 +3089,9 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
     let rules = &shared.body.gamerules;
     // 持ち物（チェスト付きボート・ロバのチェスト）。行動パックの private な持ち物は落とさない（bp_gear.rs）
     bp_gear::drop_private(m);
+    if d.id == piglin::ID {
+        piglin::died(m);
+    }
     ride::drop_contents(m, shared, ents, sessions, out);
     // 乗り物はその物を落としてすぐ消える
     if let Some(item) = ride::vehicle_drop(m) {
@@ -2923,7 +3129,14 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
     // （BDS 1.26.70.3: 弓を持つスケルトン・ストレイ、剣を持つヴェックスはちょうど 5。12/10 mobdrops.py xp）
     let equip_n = m.gear.as_ref().map(|g| g.armor.iter().filter(|a| a.is_some()).count()).unwrap_or(0);
     if m.is_baby() && !zbaby {
-        // 子供は何も落とさない
+        // 子供は何も落とさない（ピグリンの子が拾って身に着けた物だけ落とす: BDS 1.26.70.3）
+        if d.id == piglin::ID && rules.bool("domobloot") {
+            let c = m.center();
+            for st in gear::picked_drops(m) {
+                let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
+                ents.spawn_item(shared, sessions, out, st, c, v, 10);
+            }
+        }
         return;
     }
     if rules.bool("domobloot") {
@@ -2946,14 +3159,18 @@ fn on_death(m: &mut Mob, shared: &Shared, ents: &mut Entities, sessions: &HashMa
             ents.spawn_item(shared, sessions, out, st, c, v, 10);
         }
     }
-    if by_player.is_some() && d.xp.1 > 0 {
+    // 経験値も domobloot が切れていれば出ない（BDS 1.26.70.3・12/25 par/bp/KaroMsA: ゾンビ・牛・ブレイズ・ウィッチ・ガーディアン・豚で 0 個）
+    if by_player.is_some() && d.xp.1 > 0 && rules.bool("domobloot") {
         let mut xp = if zbaby { 12 } else { rng.range(d.xp.0, d.xp.1) };
         // 装備の数 × 1〜3（BDS の式: 5 + query.equipment_count * Math.Random(1,3)）
         if let Some((lo, hi)) = d.xp_equip {
             xp += equip_n as i32 * rng.range(lo, hi);
         }
-        if xp > 0 {
+        // 玉は、倒れた時ではなく体が消える時に出る（同じ試験: 9 種とも 21 tick 後。落とし物は倒れた時）。ウィザーは測っていないので前のまま
+        if xp > 0 && d.id == wither::ID {
             ents.orbs.spawn(shared, sessions, out, m.center(), xp, rng);
+        } else {
+            m.xp_due = xp.max(0);
         }
     }
 }
@@ -3115,6 +3332,14 @@ pub fn interact_text(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, s
         // チェスト付き・ホッパー付きトロッコは箱を開く（BDS 1.26.70.3 に Interact 4 で名指しすると action.interact.opencontainer。
         // チェスト付きボートは action.interact.ride.boat で、下の乗り物と同じ。12/18 gt-join の !hover で撮った）
         "minecraft:chest_minecart" | "minecraft:hopper_minecart" => "action.interact.opencontainer".into(),
+        // 「点火する」（creeper.json・tnt_minecart.json の interact_text）。TNT 付きトロッコには乗れない
+        "minecraft:creeper" if !m.ai.lit && held_item.is_some_and(|h| shared.tables.name(h.id) == "minecraft:flint_and_steel") => "action.interact.creeper".into(),
+        "minecraft:tnt_minecart" => {
+            let light = held_item.is_some_and(|h| {
+                matches!(shared.tables.name(h.id), "minecraft:flint_and_steel" | "minecraft:fire_charge") || crate::game::survival::enchantments(h).iter().any(|e| e.0 == 13)
+            });
+            if light && m.ai.fuse < 0 && tnt::ignites(shared) { "action.interact.creeper".into() } else { String::new() }
+        }
         _ if d.vehicle.is_some() && m.rider.is_none() => {
             if d.id.contains("minecart") { "action.interact.ride.minecart".into() } else { "action.interact.ride.boat".into() }
         }
@@ -3174,14 +3399,16 @@ pub fn pick_entities(ents: &Entities, sessions: &HashMap<ConnId, Session>, id: C
 }
 
 /// プレイヤーがモブに触る（life.rs: 毛刈り・乳しぼり・染める・名札・リード・鞍・餌 → trade.rs: 村人と取引 → ride.rs: 乗る）。
-pub fn player_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, click: Option<[f32; 3]>, out: &mut Outbox, rng: &mut Rng) {
+pub fn player_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, target: u64, click: Option<[f32; 3]>, out: &mut Outbox, rng: &mut Rng) -> bool {
     if !sessions.get(&id).is_some_and(|s| !s.dead && s.game_mode != 6) {
-        return;
+        return false;
     }
     if !ents.mobs.has(target) {
-        // クライアントにだけ残っている実体（番号が古い）に触った
-        eprintln!("触る: {} が触った相手 {target} がいない", sessions[&id].identity.display_name);
-        return;
+        // 人に触った: ここでする事は無い（スクリプトへは players.rs が知らせる）。人でもなければ、クライアントにだけ残っている実体（番号が古い）
+        if !sessions.values().any(|s| s.runtime_id == target) {
+            eprintln!("触る: {} が触った相手 {target} がいない", sessions[&id].identity.display_name);
+        }
+        return false;
     }
     // クッションに座る（BDS 1.26.70.3: mount の音とつながり。座っている間にもう一度触っても何も起きない）
     if ents.mobs.list.get(&target).is_some_and(|m| matches!(m.hang.as_deref(), Some(hanging::Hang::Cushion { .. }))) {
@@ -3197,91 +3424,99 @@ pub fn player_interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Sessi
                 }
             }
         }
-        return;
+        return true;
     }
     // 絵画・結び目（hanging.rs）
     if ents.mobs.list.get(&target).is_some_and(|m| m.hang.is_some()) {
         hanging::interact(ents, sessions, shared, id, target, out);
-        return;
+        return true;
     }
     // 防具立て: 着せる・取る・姿勢（名札だけ life.rs）
     if ents.mobs.list.get(&target).is_some_and(|m| m.stand.is_some()) {
         if !armor_stand::interact(ents, sessions, shared, id, target, click, out) {
             life::interact(ents, sessions, shared, id, target, out, rng);
         }
-        return;
+        return true;
     }
     // NPC: 会話・編集の画面（npc.rs。BDS 1.26.70.3 はクリエイティブでもサバイバルでも NpcDialogue open を送る）
     if ents.mobs.list.get(&target).is_some_and(|m| m.def().id == npc::ID) {
         npc::interact(ents, sessions, id, target, out);
-        return;
+        return true;
     }
     // 眠っている村人に触る: 起きるだけ（取引の画面は開かない。BDS 1.26.70.3。vlife.rs）
     if ents.mobs.list.get_mut(&target).is_some_and(vlife::wake) {
-        return;
+        return true;
     }
     // リードでつなぐ・素手で外す（アレイ・馬なども、ほかの触り方より先。life.rs）
     if life::leash_interact(ents, sessions, shared, id, target, false, out) {
-        return;
+        return true;
     }
     // しゃがんで馬の仲間に触る: 鞍・チェストを持っていても、付けずに持ち物の画面を開く（ride.rs）
     if ride::sneak_open(ents, sessions, shared, id, target, out) {
-        return;
+        return true;
     }
     if life::egg_interact(ents, sessions, shared, id, target, out) {
-        return;
+        return true;
     }
     if newmob::interact(ents, sessions, shared, id, target, out) {
-        return;
+        return true;
     }
     if custom_ai::interact(ents, sessions, shared, id, target, out, rng) {
-        return;
+        return true;
     }
     if villager::interact(ents, sessions, shared, id, target, out, rng) {
-        return;
+        return true;
     }
     // ピグリンに金の延べ棒（barter.rs）
     if barter::interact(ents, sessions, shared, id, target, out) {
-        return;
+        return true;
     }
     if life::interact(ents, sessions, shared, id, target, out, rng) {
-        return;
+        return true;
     }
     if ride::interact_inventory(ents, sessions, shared, id, target, out) {
-        return;
+        return true;
     }
     if open_trade(ents, sessions, shared, id, target, out, rng) {
-        return;
+        return true;
     }
     // 取引の無い村人（職なし・ニート・子供）: 何も起きない（BDS 1.26.70.3 12/23・par/OpVa。haggle は画面が開いたときの声だった）
     if let Some(m) = ents.mobs.list.get(&target) {
         let d = m.def();
         if !d.professions.is_empty() && d.id != "minecraft:wandering_trader" && m.dead.is_none() {
-            return;
+            return false;
         }
     }
     // 野生の馬・ラマに食べ物や鞍（ride.rs。乗らない）
     if ride::feed_wild(ents, sessions, shared, id, target, out) {
-        return;
+        return true;
     }
     // 餌・鞍などが効かなかった物で触ったら、リードが外れる
     if life::leash_interact(ents, sessions, shared, id, target, true, out) {
-        return;
+        return true;
     }
     if ride::mount(ents, sessions, id, target, out, rng) {
-        // 乗った音（BDS 1.26.70.3: mount。乗り物の音として）
+        // 乗った音（BDS 1.26.70.3: mount。乗り物の音として）。ハッピーガストは足もとからで、1 人目の時は、ゴーグルを下ろす音（attach）も続く
+        // （12/23 par/bp/KaroGhA。on_passenger_mount）
         if let Some(m) = ents.mobs.list.get(&target) {
-            let d = m.def();
-            let snd = mob_sound("mount", [m.pos[0], m.pos[1] + d.height * 0.85, m.pos[2]], &d.id);
+            let ghast = m.def().special == newmob::Special::HappyGhast;
+            let mut snds = vec![if ghast { said(m, "mount", m.pos) } else { voice(m, "mount") }];
+            if ghast && m.rider_count() == 1 {
+                snds.push(said(m, "attach", m.pos));
+            }
             let mut to: Vec<ConnId> = m.viewers.iter().copied().collect();
             if !to.contains(&id) {
                 to.push(id);
             }
             for v in to {
-                out.push(v, snd.clone());
+                for snd in &snds {
+                    out.push(v, snd.clone());
+                }
             }
         }
+        return true;
     }
+    false
 }
 
 /// 行動パックのモブの trade_table・economy_trade_table（今の component_groups のもの）
@@ -3530,10 +3765,11 @@ pub fn teleport(ents: &mut Entities, rid: u64, pos: [f32; 3], rot: Option<[f32; 
             m.pitch = p;
         }
         m.ai.path.clear();
+        fly::moved(m);
         // 別の次元へ（execute in ... tp）: 見ている人から消し、次の見える範囲の処理で出し直す
         let d = crate::game::dim::current();
         // dimension_bound: 次元を移らない（KDS のモブはゲートを通らないので、別の次元への /tp だけを止める＝その次元のまま同じ座標へ。推測）
-        let bound = bp_parts::parts(m.def()).and_then(|p| p.dim_bound).is_some();
+        let bound = heart::guarded(m) || bp_parts::parts(m.def()).and_then(|p| p.dim_bound).is_some();
         if m.dim != d && bound {
             send_to(out, &m.viewers, &m.move_packet(true));
         } else if m.dim != d {
@@ -3635,12 +3871,18 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             invisible: s.body.effects.has(crate::game::effects::INVISIBILITY),
             armor: s.inv.armor.iter().take(4).filter(|a| a.is_some()).count() as u8,
             half: 0.3,
+            gold: piglin::wears_gold(&s.inv.armor, &shared.tables),
+            guarded: s.container.is_some_and(|c| piglin::guarded_box(shared, s.dim, c.pos)),
+            trading: s.trading.as_ref().map(|t| t.villager),
+            sneaking: s.body.sneaking,
+            skull: s.inv.armor[0].as_ref().map_or(0, |h| ai::skull_of(shared.tables.name(h.id))),
+            tall: s.body.height(),
         })
         .collect();
     // 次元ごとのプレイヤー（モブが見る・狙うのは同じ次元の人だけ）
     if let Ok(mut r) = AIM_RIDS.lock() {
         r.clear();
-        r.extend(players.iter().map(|p| (p.id, p.rid)));
+        r.extend(players.iter().map(|p| (p.id, p.rid, p.targetable)));
     }
     let by_dim: [Vec<PlayerView>; crate::game::dim::SLOTS] = std::array::from_fn(|d| players.iter().filter(|p| crate::game::dim::idx(p.dim) == d).cloned().collect());
     let difficulty = shared.body.difficulty();
@@ -3865,6 +4107,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         }
     }
 
+    // エンドクリスタル（crystal.rs）。消える物があるので、動かす順（ids）を決める前に
+    crystal::tick(&mut m, shared, ents, sessions, out, difficulty);
+    let crystal_def = tables().by_id.get(crystal::ID).copied().unwrap_or(usize::MAX);
+
     let mut ph: Vec<(&str, u128)> = vec![("前", started.elapsed().as_micros())];
     // 動かす
     let mut actions: Vec<Action> = vec![];
@@ -3896,8 +4142,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         let _dim = crate::game::dim::enter(mob.dim);
         let terrain = if mob.dim == 0 { terrain } else { &mut terrain_x[crate::game::dim::idx(mob.dim).max(1) - 1] };
         let players = &by_dim[crate::game::dim::idx(mob.dim)];
-        // ドラゴン戦のドラゴン・水晶は dragon.rs が動かす
-        if mob.boss {
+        // ドラゴン戦のドラゴン・水晶は dragon.rs、ほかのエンドクリスタルは crystal.rs が動かす
+        if mob.boss || mob.def == crystal_def {
             continue;
         }
         if mob.dead.is_some() {
@@ -3948,6 +4194,16 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             && !mob.rail
             && !mob.meta_dirty
             && !armor_stand::shaking(mob)
+            // 押された乗り物・防具立ては、止まるまで毎 tick 動かす（BDS 1.26.70.3 12/24 bp/KaroMc1。前は人から 24 より遠いと 1 tick おきで、
+            // 止まるまでに 2 倍かかった）。殴られて飛んでいるモブも同じ
+            && !((mob.def().vehicle.is_some() || mob.stand.is_some()) && mob.vel[0].abs() + mob.vel[2].abs() > 0.003)
+            && (mob.ai.stun == 0 || matches!(mob.def().brain, Brain::Vehicle | Brain::Stand))
+            // 導火線に火のついた物（start_exploding_forced のクリーパー）
+            && !mob.ai.lit
+            // 嫌いな相手から離れている
+            && mob.ai.x.scared == 0
+            // 薬を飲んでいるウィッチ（BDS 1.26.70.3 12/24 bp/KaroCs2: 人から離れていても、どれも 33 tick で飲み終えた。間引くと 63 tick かかる）
+            && !(witch::drinking(mob) && mob.def().id == witch::ID)
             && mob.health > 0.0
             // 奈落の床で止まっているモブは間引かない（傷の間隔が 2 倍・4 倍に延びる）
             && !crate::world::terrain_gen::in_void(mob.pos[1])
@@ -4012,6 +4268,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         if !had_target && mob.ai.target.is_some() {
             actions.push(Action::Sound { mob: rid, name: if mob.is_baby() { "mob.warning.baby" } else { "mob.warning" } });
         }
+        look::tick(mob, terrain, shared, &mut rng, out);
         // 体の動き
         let (fw, fh) = mob.size();
         let water = physics::in_water(terrain, shared, mob.pos, fh);
@@ -4045,6 +4302,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         let lava = physics::in_lava(terrain, shared, mob.pos)
             || [(-hw, -hw), (-hw, hw), (hw, -hw), (hw, hw)].iter().any(|&(dx, dz)| physics::in_lava(terrain, shared, [mob.pos[0] + dx, mob.pos[1] + 0.01, mob.pos[2] + dz]))
             || matches!(cauldron, Some((_, true)));
+        // この tick に着いたときの、落ちた高さ（crops.rs）
+        let mut fell = 0.0f32;
         // 眠っている村人は体を動かさない（ベッドの上 +0.6 に浮いたまま。vlife.rs の sleep_pose）
         let vel0 = mob.vel;
         // 流れる溶岩に運ばれる向き（ストライダーは溶岩の上に立つので除く）。触れているかは溶岩の高さではなくマスで見る:
@@ -4058,7 +4317,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         } else {
             None
         };
-        let idle = driven || mob.rail || vlife::is_sleeping(mob) || (!mob.nudged && !stirred && lava_flow.is_none() && (mob.on_ground || !d.gravity) && mob.ai.goal.is_none() && mob.vel.iter().all(|v| v.abs() < 1e-3) && !water && mob.age % 20 != 0);
+        let idle = driven || mob.rail || vlife::is_sleeping(mob) || (!mob.nudged && !stirred && lava_flow.is_none() && (mob.on_ground || !d.gravity) && mob.ai.goal.is_none() && mob.vel.iter().all(|v| v.abs() < 1e-3) && !water && !fly::busy(mob) && mob.age % 20 != 0);
         if !idle {
             let yaw0 = mob.yaw;
             ai::steer(mob, &mut ai::Ctx { sh: shared, t: terrain, players: foe.as_ref().map_or(&players[..], |f| &f[..]), tick: now, rng: &mut rng, sky, difficulty, path_budget: &mut path_budget, actions: &mut actions }, water);
@@ -4076,7 +4335,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 hull::unbury(mob, terrain, shared, off);
             }
             // 流れる水に押される（ゾンビピグリンなどが水流で流されない。12/16 運営）。落ちている物・経験値と同じ向き・強さ（fluid_push.rs。
-            // BDS の水路で測った 1 tick 0.014）。魚・イカ・イルカは自分で泳ぐ。ボートは hull.rs。
+            // BDS の水路で測った 1 tick 0.014）。水の生き物のほとんどは押されない（swim.rs の steady）。ボートは hull.rs。
             // 押すのは動く前（Java の baseTick の流れの押し → travel の move → 水の抵抗 0.8 の順）。前は動いたあとに足していて、
             // 1 tick に 0.056 しか流れなかった（BDS 1.26.70.3: 1 段の水路のゾンビピグリンは 1 tick に 0.067〜0.07。12/18 #1566）
             // 押すのは体の箱が水に触れていれば（Java の updateFluidHeightAndDoFluidPushing も箱の重なり）。前は体の真ん中の列（in_water）
@@ -4089,7 +4348,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                     ys.iter().any(|&y| matches!(shared.body.kinds.get(&terrain.fluid(shared, [(mob.pos[0] + dx).floor() as i32, y.floor() as i32, (mob.pos[2] + dz).floor() as i32])), Some(crate::game::survival::Kind::Water(_))))
                 })
             };
-            if touch && !(d.vehicle == Some(defs::VehicleKind::Boat) && hull::water_top(terrain, shared, mob.pos).is_some()) && !ai::is_swimmer(d) {
+            if touch && !(d.vehicle == Some(defs::VehicleKind::Boat) && hull::water_top(terrain, shared, mob.pos).is_some()) && !swim::steady(d) {
                 // 2 層目の水（泡の柱・水を含んだブロック）も流れに入れる（Terrain::fluid。12/18 #1566）
                 let mut get = |p: [i32; 3]| terrain.fluid(shared, p);
                 let (depth, f) = crate::game::fluid_push::push(shared, &mut get, mob.pos, fw / 2.0, mob.pos[1], fh);
@@ -4121,18 +4380,46 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             // 1 tick に 0.05・0.075・0.0875・0.094 と進む ＝（速さ + 0.1）× 0.5。Java の AbstractMinecart.comeOffTrack と同じ形）
             // 1 tick に動くのは 0.4 まで。宙では横の速さは減らない（同じく CpR.js・CpR2.js: 0.4 で弾くと落ちる間ずっと 0.4 ずつ・2.0 で弾いても地面で 0.2・0.1…）
             let cart = d.vehicle == Some(defs::VehicleKind::Minecart);
+            // 陸のボートも、動く前に横の速さを減らす: 足もとのブロックの滑りの 2 乗（BDS 1.26.70.3 12/24 bp/KaroMc1: 石・砂 0.36・氷 0.96。
+            // 前はモブと同じ 0.546 を動いたあとに掛けていて、押すと 5 倍遠くまで滑った）
+            // 水の上では 0.81・深く沈んでいる間は 0.9（BDS 1.26.70.3 12/24 bp/KaroDf1・KaroAs1: 0.405・0.328・0.2657…。前は動いたあとに 0.9）。
+            // 宙では減らない（0.405 のまま。前は 0.91）
+            let boat = d.vehicle == Some(defs::VehicleKind::Boat);
+            let afloat = if boat && off > 0.0 { hull::water_top(terrain, shared, mob.pos) } else { None };
+            let land_boat = boat && was_ground && afloat.is_none();
+            if let Some(top) = afloat {
+                let k = if hull::draught(mob, top) > 0.93 { 0.9 } else { 0.81 };
+                mob.vel[0] *= k;
+                mob.vel[2] *= k;
+            }
+            // スライムの上では、乗り物はさらに 0.4 倍（同じ測り: ボート 0.26・トロッコ 0.2）
+            let ground = (cart || land_boat) && was_ground;
+            let under = if ground { terrain.block(shared, [mob.pos[0].floor() as i32, (mob.pos[1] - off - 0.1).floor() as i32, mob.pos[2].floor() as i32]) } else { shared.air };
+            let slime = if ground && shared.blocks.by_hash(under).is_some_and(|b| b.name == "minecraft:slime") { 0.4 } else { 1.0 };
+            if land_boat {
+                let s = crate::game::bp::block::slip(&shared.blocks, under).unwrap_or(0.6);
+                mob.vel[0] *= s * s * slime;
+                mob.vel[2] *= s * s * slime;
+            }
             if cart {
-                let k = if was_ground { 0.5 } else { 1.0 };
+                let k = if was_ground { 0.5 * slime } else { 1.0 };
                 for i in [0, 2] {
                     mob.vel[i] = mob.vel[i].clamp(-cart::MAX, cart::MAX) * k;
                 }
+                // トロッコの重力は動く前（BDS 1.26.70.3 12/24 bp/KaroSt1: 出した最初の tick から 0.04・0.08・0.12 と落ちる。抵抗なし・下限 3.92）。
+                // 水の中でも同じに落ちて底へ着く（bp/KaroAs1。前は水の抵抗でゆっくり沈んだ）
+                mob.vel[1] = (mob.vel[1] - 0.04).max(-3.92);
             }
-            let stuck = bp_parts::stuck(terrain, shared, mob.pos, bw, bh, d);
+            // 乗り物は位置が体の底より高いので、触れているマスはその分だけ下で見る（ボートはさらに 0.375 下まで。bp/KaroSt1 のクモの巣・粉雪）
+            let sink = if d.vehicle == Some(defs::VehicleKind::Boat) { 2.0 * off } else { off };
+            let stuck = bp_parts::stuck(terrain, shared, [mob.pos[0], mob.pos[1] - sink, mob.pos[2]], bw, bh, d);
             let mv = match stuck {
                 Some(k) => [mob.vel[0] * k[0], mob.vel[1] * k[1], mob.vel[2] * k[0]],
                 None => mob.vel,
             };
             physics::STEP.with(|c| c.set(bp_parts::step_height(mob)));
+            physics::DROP.with(|c| c.set(mob.fall));
+            physics::WIDE.with(|c| c.set((mob.size().0 - bw).max(0.0) / 2.0));
             let r = if d.collide && cart {
                 let mut r = physics::move_cart(terrain, shared, [mob.pos[0], mob.pos[1] - off, mob.pos[2]], bw, bh, mv, &mut buf);
                 r.pos[1] += off;
@@ -4153,21 +4440,29 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 mob.fall = 0.0;
             }
             physics::STEP.with(|c| c.set(0.6));
+            physics::DROP.with(|c| c.set(0.0));
+            physics::WIDE.with(|c| c.set(0.0));
+            // ぶつかった先がボーダーの柱か。上に果てが無いので、岸のように跳び上がらず、クモも登らない（BDS 1.26.70.3 12/25 bp/KaroBordM: 怒ったクモは
+            // 柱の 0.7 手前で、床に着いたまま止まった）
+            let at_border = |v: [f32; 3]| physics::border_stop(shared, [r.pos[0], r.pos[2]], bw / 2.0, [v[0], v[2]]) != [v[0], v[2]];
             // ぶつかったら跳ぶのは、道なしでまっすぐ向かっている時だけ（道を歩く時は道の段差で跳ぶ: ai::steer）
             // 追いかけていない時（歩き回り・村人の行き先）は跳ばない（12/17 運営「ゾンビピグリンと村人がずっとジャンプし続ける」）
-            if r.hit_wall && mob.on_ground && mob.ai.goal.is_some() && mob.ai.path.is_empty() && mob.ai.jump_cd == 0 && d.brain != Brain::Spider && (mob.ai.target.is_some() || mob.ai.x.prey.is_some()) {
+            // 道で向かっていて、道の終わりに着いた時も跳ばない（壁ごしの相手。ai::steer が待たせる）
+            if r.hit_wall && mob.on_ground && mob.ai.goal.is_some_and(|(g, _)| mob.ai.routed != Some(g)) && mob.ai.path.is_empty() && mob.ai.jump_cd == 0 && d.brain != Brain::Spider && (mob.ai.target.is_some() || mob.ai.x.prey.is_some()) {
                 mob.vel[1] = 0.42;
                 mob.ai.jump_cd = 10;
             } else if r.hit_wall && water && mob.ai.goal.is_some() && {
                 // 水の中で岸にぶつかったら上がる（Java の LivingEntity.travel）。上がれるのは、0.6 上へずらした体が
                 // ぶつからない（岸を越えられる）時だけ（Java の isFree）。前は高い壁でも毎回 0.3 跳び、ガラスで囲った水流の中で
                 // ゾンビピグリンが跳ね続けて浮いていた（12/17 #1566 seam93・ika）
-                let mut get = |p: [i32; 3]| terrain.block(shared, p);
                 let to = [r.pos[0] + mob.vel[0], r.pos[1] + mob.vel[1].max(0.0) + 0.6, r.pos[2] + mob.vel[2]];
-                !crate::game::fluid_push::box_hits(shared, &mut get, to, bw / 2.0, to[1], bh)
+                // 水の生き物で上がるのは、陸も歩くものが水の上へ出る時だけ（Java の魚・イルカ・カメ・カエルなども、水の中の壁では跳ねない）
+                let stay = d.swim.is_some_and(|s| !s.walks || terrain.is_water(shared, to.map(|v| v.floor() as i32)));
+                let mut get = |p: [i32; 3]| terrain.block(shared, p);
+                !stay && !crate::game::fluid_push::box_hits(shared, &mut get, to, bw / 2.0, to[1], bh) && !at_border(mob.vel)
             } {
                 mob.vel[1] = 0.3;
-            } else if r.hit_wall && d.brain == Brain::Spider && mob.ai.goal.is_some() {
+            } else if r.hit_wall && d.brain == Brain::Spider && mob.ai.goal.is_some() && !at_border(mob.vel) {
                 mob.vel[1] = 0.2 / 0.98 + 0.08; // クモは壁を登る（このあと重力を引いて 1 tick に 0.2。BDS で測って 4 m/s）
             }
             // block_climber: はしご・ツタ・足場などの中では登り（ぶつかっている時）、落ちる速さは 0.15 まで（人と同じ値＝推測）
@@ -4204,14 +4499,19 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             // 行動パックの bounciness: 落ちてきた速さ×値で跳ね返る（硫黄キューブと同じ扱い: more2.rs。BDS の式は確かめていない）
             let bounce = d.bpx.as_deref().and_then(|x| x.bounce).unwrap_or(0.0);
             // 着いた足場: 落下の傷にかける割合と、跳ね返り（スライム・ベッド）
-            let floor = if landed { land_block(shared, terrain.block(shared, [mob.pos[0].floor() as i32, (mob.pos[1] - 0.2).floor() as i32, mob.pos[2].floor() as i32])) } else { (1.0, 0.0) };
+            let floor = if landed { land_block(shared, terrain.block(shared, [mob.pos[0].floor() as i32, (mob.pos[1] - off - 0.2).floor() as i32, mob.pos[2].floor() as i32])) } else { (1.0, 0.0) };
             if landed && bounce > 0.0 && mob.vel[1] < -0.15 {
                 mob.vel[1] = -mob.vel[1] * bounce.min(1.0);
                 mob.on_ground = false;
             } else if landed && floor.1 > 0.0 && mob.vel[1] < -0.15 {
                 // BDS 1.26.70.3 で毎 tick の位置を測った（12/22）: 着く前の速さ × 割合で上へ。その tick の重力は、着くまでに進んだ分だけ掛からない
+                // 12/24 bp/KaroSt1: 乗り物にはこの分が無く、ボートは同じ速さ・トロッコは 0.95 倍で跳ね返る。モブの分は 0.0767（ブタ・防具立て）
                 let part = ((before_y - mob.pos[1]) / -mob.vel[1]).clamp(0.0, 1.0);
-                mob.vel[1] = -mob.vel[1] * floor.1 + if d.vehicle.is_some() { 0.0 } else { 0.08 * part };
+                mob.vel[1] = match d.vehicle {
+                    Some(defs::VehicleKind::Boat) => -mob.vel[1] * floor.1,
+                    Some(defs::VehicleKind::Minecart) => -mob.vel[1] * floor.1 * 0.95,
+                    None => -mob.vel[1] * floor.1 + 0.0767 * part,
+                };
                 mob.on_ground = false;
             } else if mob.on_ground && mob.vel[1] < 0.0 {
                 mob.vel[1] = 0.0;
@@ -4228,7 +4528,16 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             if landed && crate::world::terrain_gen::in_void(mob.pos[1]) {
                 mob.fall = 0.0;
             }
+            // TNT 付きトロッコは、4 マス以上落ちて着くとすぐ爆発する（BDS 1.26.70.3 12/24 bp/KaroMc1: 3.95 は残り、4 で爆発。着いた tick の分も
+            // 数える。前は 3.5 から）
+            if landed && d.id == "minecraft:tnt_minecart" {
+                if mob.fall + (before_y - mob.pos[1]).max(0.0) >= 3.97 {
+                    mob.ai.fuse = 0;
+                }
+                mob.fall = 0.0;
+            }
             if landed {
+                fell = mob.fall;
                 // 粉雪に落ちたら傷つかない（BDS 1.26.70.3 12/22: 高さ 20 から 41 種。速いと 1 tick で雪を通り抜けて下の床に着くので、足のマスで見る）
                 if mob.fall > 3.0 {
                     let at = terrain.block(shared, [mob.pos[0].floor() as i32, (mob.pos[1] + 0.01).floor() as i32, mob.pos[2].floor() as i32]);
@@ -4249,10 +4558,16 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 }
                 // fall_damage: 落ちた傷の倍（bp_parts.rs）
                 // 量は 切り上げ(落ちた高さ × 足場の割合 − 3)。馬の仲間は高さが半分（BDS 1.26.70.3 で 40 種 × 8 つの足場 × 3 つの高さを測った 12/22）
-                if mob.fall > 3.0 && bp_parts::fall_mult(d) > 0.0 {
+                if mob.fall > 3.0 {
                     let legs = if matches!(d.id.as_str(), "minecraft:horse" | "minecraft:donkey" | "minecraft:mule" | "minecraft:llama" | "minecraft:trader_llama" | "minecraft:skeleton_horse" | "minecraft:zombie_horse") { 0.5 } else { 1.0 };
-                    let dmg = ((mob.fall * floor.0 * legs - 3.0) * bp_parts::fall_mult(d)).ceil();
-                    if dmg >= 1.0 && mob.hurt(dmg, &Hit { player: None, fire: false, from: None, kb: 0.0, cause: "fall" }, out) > 0.0 && mob.health <= 0.0 {
+                    let raw = mob.fall * floor.0 * legs - 3.0;
+                    let dmg = (raw * bp_parts::fall_mult(d)).ceil();
+                    let hurt = dmg >= 1.0 && mob.hurt(dmg, &Hit { player: None, fire: false, from: None, kb: 0.0, cause: "fall" }, out) > 0.0;
+                    if raw > 0.0 {
+                        let below = terrain.block(shared, [mob.pos[0].floor() as i32, (mob.pos[1] - 0.2).floor() as i32, mob.pos[2].floor() as i32]);
+                        land_noise(mob, below, dmg > 4.0, hurt, before_y, out);
+                    }
+                    if hurt && mob.health <= 0.0 {
                         died.push(rid);
                     }
                 }
@@ -4260,39 +4575,38 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             }
             // 重力・抵抗
             // ボートは水面に浮く（hull.rs。体の箱の真ん中で水を見る前の式だと、位置が水面より 0.6 下で止まっていた）
-            // 人が操縦しているハッピーガスト: 加速が 0.016 と小さく、小さな速さを 0 にすると東西南北から 12 度以内の向きへ飛べない（more2::ghast_drive）
-            let steered = d.special == newmob::Special::HappyGhast && mob.rider.is_some();
+            // 水の中の水の生き物（人が乗っているオウムガイは ride.rs が動かす）
+            let swims = d.swim.filter(|_| water && mob.rider.is_none());
+            // ハッピーガストは加速が 0.016 と小さく、小さな速さを 0 にすると東西南北から 12 度以内の向きへ飛べない（人が操縦している時も: more2::ghast_drive）。
+            // ほかの飛ぶモブと水の生き物も、1 tick に .003 より小さい加速が多い（アレイ・イカ・子ガメ）
+            let steered = swims.is_some() || fly::of(mob).is_some();
             let boat_top = if d.vehicle == Some(defs::VehicleKind::Boat) { hull::water_top(terrain, shared, mob.pos) } else { None };
             if let Some(top) = boat_top {
                 hull::float(mob, top);
-            } else if water && ai::is_swimmer(d) {
-                // 魚・イカ・イルカ: 浮かず沈まず、行き先へ泳ぐ（ai.rs の swim_move）
-                mob.vel[1] *= 0.8;
-                mob.vel[0] *= 0.8;
-                mob.vel[2] *= 0.8;
-                ai::swim_move(mob, ai::fish_speed(d));
+            } else if let Some(s) = swims {
+                // 泳ぐ力は動く前に足した（ai::steer。ガーディアンは guardian::think）
+                swim::drag(mob, s);
+                if d.collide {
+                    physics::bubble_push(terrain, shared, mob.pos, fw.min(1.0), fh, &mut mob.vel);
+                }
             } else if water && d.id == "minecraft:xp_orb" {
                 // コマンド・スクリプトで出した経験値オーブ（人が落とす物は xp.rs）。浮き方は fluid_push::orb_in_water と同じ
                 let c = [mob.pos[0].floor() as i32, mob.pos[1].floor() as i32, mob.pos[2].floor() as i32];
                 let depth = c[1] as f32 + if terrain.is_water(shared, [c[0], c[1] + 1, c[2]]) { 1.888 } else { 0.888 } - mob.pos[1];
                 super::fluid_push::orb_in_water(&mut mob.vel, depth, [0.0; 3]);
                 mob.vel = [mob.vel[0] * 0.98, mob.vel[1] * 0.98, mob.vel[2] * 0.98];
-            } else if water && d.families.iter().any(|f| f == "axolotl") {
-                // ウーパールーパーは浮かない（BDS の axolotl.json に behavior.float が無い。水の中で沈んで底を歩く・泳ぐ）。
-                // 前は陸の動物と同じく水面へ浮き上がり、水中で浮きっぱなしだった（12/14 運営）。水中の重力は Java の 0.02/4 ほどでゆっくり沈む
-                mob.vel[1] = mob.vel[1] * 0.8 - 0.005;
-                let wd = d.bpx.as_deref().and_then(|x| x.water_drag).unwrap_or(0.8);
-                mob.vel[0] *= wd;
-                mob.vel[2] *= wd;
-                // 狩りの間は相手へ 3 次元で泳ぐ（mobfight.rs）
-                if foe.is_some() && mob.ai.goal.is_some() {
-                    ai::swim_move(mob, 0.12);
-                }
-            } else if water {
+            } else if water && d.vehicle != Some(defs::VehicleKind::Minecart) {
                 mob.vel[1] = mob.vel[1] * 0.8 - 0.02;
                 // 浮く（behavior.float。Java の FloatGoal: 足から水面まで 0.4 より深い間だけ上へ）。
                 // BDS で測ると、牛は体の下 0.6〜0.9 を沈めて浮いている（前は体ごと水の上に出ていた）
-                if ai::floats(d) && terrain.is_water(shared, [mob.pos[0].floor() as i32, (mob.pos[1] + ai::float_depth(mob, fh)).floor() as i32, mob.pos[2].floor() as i32]) {
+                // 上へ掻くのは 5 tick のうち 4 回（Java の FloatGoal と同じ 0.8。BDS 1.26.70.3 12/24 bp/KaroAs2: 6 の深さから浮く牛・村人・クモなど 30 種は
+                // 1 tick に平均 0.06 ずつ。前は毎 tick 掻いて 0.1 ずつ）。ラクダとウサギは毎 tick。行動パックの独自モブは今までどおり毎 tick
+                let lift = ai::lift(mob, |y| terrain.is_water(shared, [mob.pos[0].floor() as i32, (mob.pos[1] + y).floor() as i32, mob.pos[2].floor() as i32]));
+                if let Some(up) = lift {
+                    mob.vel[1] += up;
+                } else if ai::floats(d) && !heart::still(mob) && terrain.is_water(shared, [mob.pos[0].floor() as i32, (mob.pos[1] + ai::float_depth(mob, fh)).floor() as i32, mob.pos[2].floor() as i32])
+                    && (d.custom.is_some() || matches!(d.id.as_str(), "minecraft:camel" | "minecraft:camel_husk" | "minecraft:rabbit") || rng.next() % 5 != 0)
+                {
                     mob.vel[1] += 0.04;
                 }
                 // water_movement の drag_factor（既定 0.8）
@@ -4307,8 +4621,11 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 if d.collide {
                     physics::bubble_push(terrain, shared, mob.pos, fw.min(1.0), fh, &mut mob.vel);
                 }
+            } else if let Some(k) = fly::of(mob) {
+                // 飛ぶ力は動く前に足した（ai::steer）
+                fly::drag(mob, k, was_ground);
             } else if !d.gravity {
-                // 重力なし（飛ぶ独自モブ）: 空気の抵抗だけ
+                // 重力なし（ガスト・ヴェックス・飛ぶ独自モブなど）: 空気の抵抗だけ
                 for v in mob.vel.iter_mut() {
                     *v *= 0.91;
                 }
@@ -4318,17 +4635,22 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             } else {
                 let last = mob.vel[1];
                 mob.vel[1] = match d.vehicle {
-                    // ボート・トロッコは重力が半分（BDS 1.26.70.3 で毎 tick の位置を測った 12/22: ボートは 0.04 と抵抗 0.98、トロッコは抵抗なし）
-                    Some(defs::VehicleKind::Boat) => last * 0.98 - 0.04,
-                    Some(defs::VehicleKind::Minecart) => (last - 0.04).max(-3.92),
+                    // ボート・トロッコは重力が半分（BDS 1.26.70.3 で毎 tick の位置を測った 12/22・12/24 bp/KaroSt1: ボートは重力 0.04 のあと抵抗 0.98）。
+                    // トロッコの重力は動く前に足した
+                    Some(defs::VehicleKind::Boat) => (last - 0.04) * 0.98,
+                    Some(defs::VehicleKind::Minecart) => last,
                     // コマンド・スクリプトで出した経験値オーブは落ちている物と同じ（BDS 1.26.70.3 12/22: 1 tick に 7.96→7.88→7.76）
                     None if d.id == "minecraft:xp_orb" => last * 0.98 - 0.04,
+                    None if d.signs.flop.is_some() => d.signs.flop.unwrap().fall(last, mob.on_ground),
+                    None if newmob::breeze_drag(mob) == Some(1.0) => last - 0.08,
                     _ => (last - 0.08) * 0.98,
                 };
-                if d.families.iter().any(|f| f == "chicken") && last < -0.1 {
-                    mob.vel[1] *= 0.6; // ニワトリはゆっくり落ちる（BDS: 落ちる速さ × 0.6 で 1 tick に 0.114）
+                if d.families.iter().any(|f| f == "chicken") && last < 0.0 {
+                    // ニワトリはゆっくり落ちる（BDS: 落ちる速さ × 0.6 で 1 tick に 0.114。12/24 bp/KaroVh1: 落ち始めから −0.078・−0.093・−0.102。
+                    // 前は速さが 0.1 を超えてから）
+                    mob.vel[1] *= 0.6;
                 }
-                // ブレイズ: ふだんはゆっくり降りる（落ちる速さ ×0.6）。狙う人の目が自分の目より上なら上がる（Java の Blaze.aiStep・customServerAiStep。
+                // ブレイズ: ふだんはゆっくり降りる（落ちる速さ ×0.6。Java の Blaze.aiStep。
                 // BDS の blaze.json も physics（重力あり）・navigation.walk）。前は重力なしで、湧いた高さに浮いたまま降りなかった（12/14 運営）
                 if d.id == "minecraft:blaze" {
                     // 溶岩の上では浮く（床の溶岩が抜けた穴にも落ちない。BDS 1.26.70.3・12/22 #1545: 床から 0.47〜0.63 の間を上下した）
@@ -4338,11 +4660,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                     if mob.vel[1] < 0.0 {
                         mob.vel[1] *= 0.6;
                     }
-                    let eye = mob.pos[1] + fh * 0.85;
-                    if let Some(p) = mob.ai.target.and_then(|t| foe.as_ref().map_or(&players[..], |f| &f[..]).iter().find(|p| p.id == t)) {
-                        if p.eye[1] > eye + 0.5 {
-                            mob.vel[1] += (0.3 - mob.vel[1]) * 0.3;
-                        }
+                    // 狙っている間の高さは blaze.rs が毎 tick 決める
+                    if blaze::hovers(mob) {
+                        mob.vel[1] = 0.0;
                     }
                 }
                 // 地面の滑り（氷・スライム・行動パックの friction。bp/block.rs の slip）
@@ -4363,8 +4683,11 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                 if !was_ground && bp_parts::parts(d).and_then(|p| p.uniform_air_drag).is_some() {
                     f = 0.98;
                 }
-                if cart {
+                if cart || boat {
                     f = 1.0; // 地面の分は動く前に掛けた。宙では減らない
+                }
+                if let Some(k) = newmob::breeze_drag(mob) {
+                    f = k;
                 }
                 mob.vel[0] *= f;
                 mob.vel[2] *= f;
@@ -4382,18 +4705,24 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         }
         // 燃える
         let was_fire = mob.fire_ticks > 0;
-        if lava && !d.fire_immune {
+        if lava && !mob.fireproof() {
             // 同じ tick に fire 1 → lava 3（合わせて 4）・火は 160 tick（BDS 1.26.70.3 で 11 種を測った 12/22。前は lava 4 が 1 回・火 300）
             mob.fire_ticks = mob.fire_ticks.max(160);
-            let a = mob.hurt(1.0, &Hit { player: None, fire: true, from: None, kb: 0.0, cause: "fire" }, out);
-            let b = if mob.health > 0.0 { mob.hurt(4.0, &Hit { player: None, fire: true, from: None, kb: 0.0, cause: "lava" }, out) } else { 0.0 };
-            if a + b > 0.0 && mob.health <= 0.0 {
-                died.push(rid);
+            if mob.stand.is_some() {
+                armor_stand::singe(mob, 0.05, &shared.tables, out);
+            } else {
+                // ボート・トロッコは決まった量を毎 tick（hull::touch_damage）
+                let ride = d.vehicle.map(|v| hull::touch_damage(v == defs::VehicleKind::Boat, hull::Touch::Lava));
+                let a = mob.hurt(ride.unwrap_or(1.0), &Hit { player: None, fire: true, from: None, kb: 0.0, cause: "fire" }, out);
+                let b = if mob.health > 0.0 && ride.is_none() { mob.hurt(4.0, &Hit { player: None, fire: true, from: None, kb: 0.0, cause: "lava" }, out) } else { 0.0 };
+                if a + b > 0.0 && mob.health <= 0.0 {
+                    died.push(rid);
+                }
             }
         }
         // 火・魂の火・火の点いた焚き火に触れたら燃える（12/12 資源4: モブが燃えなかった。プレイヤーは survival.rs の look_around）。
         // 体の箱にかかるマスを足元と体の真ん中の高さで見る。ダメージは火 1・魂の火 2（無敵時間は hurt の側）
-        if !lava && !water && !d.fire_immune {
+        if !lava && !water && !mob.fireproof() {
             let hw = fw.min(1.0) * 0.5 - 0.01;
             let (mut fire, mut camp) = (0.0f32, true);
             for y in [mob.pos[1] + 0.01, mob.pos[1] + fh * 0.5] {
@@ -4406,11 +4735,18 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                     }
                 }
             }
-            if fire > 0.0 {
+            // ボート・トロッコは焚き火では傷まない（BDS 1.26.70.3 12/24 bp/KaroSt2: 110 tick 乗せても残る。前は 60 tick で壊れた）
+            if fire > 0.0 && camp && mob.stand.is_some() {
+                armor_stand::prick(mob, &shared.tables, out);
+            } else if fire > 0.0 && mob.stand.is_some() {
+                mob.fire_ticks = mob.fire_ticks.max(160);
+                armor_stand::singe(mob, 0.05, &shared.tables, out);
+            } else if fire > 0.0 && !(camp && d.vehicle.is_some()) {
                 // 焚き火は傷だけで、火はつかない（BDS 1.26.70.3 12/22。前は 160 tick 燃えていた）
                 if !camp {
                     mob.fire_ticks = mob.fire_ticks.max(160);
                 }
+                let fire = d.vehicle.map_or(fire, |v| hull::touch_damage(v == defs::VehicleKind::Boat, hull::Touch::Fire(fire)));
                 if mob.hurt(fire, &Hit { player: None, fire: true, from: None, kb: 0.0, cause: "fire" }, out) > 0.0 && mob.health <= 0.0 {
                     died.push(rid);
                 }
@@ -4418,8 +4754,18 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         }
         // サボテン: 体の箱がかかるマスか、足もと −0.2 のマス（乗っているブロック）がサボテンなら 1（無敵時間は hurt の側）。
         // 前はモブがサボテンで傷を受けなかった（12/21 かろん: サボテンの上のコンポスターに入れたアルマジロが傷を受けない）
-        if !lava && cactus_touch(terrain, shared, mob.pos, fw.min(1.0), fh) && mob.hurt(1.0, &Hit { player: None, fire: false, from: None, kb: 0.0, cause: "contact" }, out) > 0.0 && mob.health <= 0.0 && !died.contains(&rid) {
-            died.push(rid);
+        // ボート・トロッコは 2〜4 tick で壊れる（hull::touch_damage。前は残った）。防具立てには効かない（BDS 1.26.70.3 12/24 bp/KaroAs1・KaroAs2・KaroMc1:
+        // 中でも横でも上でも体力 6 のまま。前は焚き火と同じに減って壊れた）
+        if !lava && mob.stand.is_none() && cactus_touch(terrain, shared, [mob.pos[0], mob.pos[1] - hull::base_offset(d), mob.pos[2]], fw.min(1.0), fh) {
+            let dmg = d.vehicle.map_or(1.0, |v| hull::touch_damage(v == defs::VehicleKind::Boat, hull::Touch::Cactus));
+            mob.hurt(dmg, &Hit { player: None, fire: false, from: None, kb: 0.0, cause: "contact" }, out);
+            if mob.health <= 0.0 && mob.dead.is_none() && !died.contains(&rid) {
+                died.push(rid);
+            }
+        }
+        // 畑を踏み荒らす・カメの卵を割る（crops.rs）
+        if let Some(act) = crops::step(mob, terrain, shared, fell, &mut rng) {
+            actions.push(Action::New { mob: rid, act });
         }
         // 溺れる・埋まる・マグマ・粉雪・ベリー・ウィザーローズ・奈落（env.rs）
         if env::tick(mob, terrain, shared, &env::Near { vel: vel0, water, raining }, out) && !died.contains(&rid) {
@@ -4461,7 +4807,9 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             // 減らす前の残りが 20 の倍数なら 1（BDS 1.26.70.3: setOnFire(3) の牛は 2・22・42 tick めの 3 回、火属性 I は当ててから 20・40・60 tick の 3 回。人と同じ）
             let burn = mob.fire_ticks % 20 == 0;
             mob.fire_ticks -= 1;
-            if burn && mob.hurt(1.0, &Hit { player: None, fire: true, from: None, kb: 0.0, cause: "fire_tick" }, out) > 0.0 && mob.health <= 0.0 {
+            if burn && mob.stand.is_some() {
+                armor_stand::singe(mob, 1.0, &shared.tables, out);
+            } else if burn && mob.hurt(1.0, &Hit { player: None, fire: true, from: None, kb: 0.0, cause: "fire_tick" }, out) > 0.0 && mob.health <= 0.0 {
                 died.push(rid);
             }
         }
@@ -4553,8 +4901,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     }
     m.buf = buf;
     ph.push(("動かす", started.elapsed().as_micros()));
-    // 死ぬ（スライムは分かれる: slime.rs）
-    let mut splits: Vec<(usize, i32, [f32; 3], i32)> = vec![];
+    // 死ぬ（スライムの仲間は分かれる: slime.rs）
+    let mut splits: Vec<slime::Split> = vec![];
     for (cell, at, hw) in doused {
         for pkt in crate::game::survival::cauldron_douse(shared, cell, at, hw) {
             out.broadcast(sessions, &pkt, None);
@@ -4574,7 +4922,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         }
     }
     // /kill などで体力 0 にされた止まっているモブ
-    let zero: Vec<u64> = m.list.values().filter(|x| x.dead.is_none() && x.health <= 0.0 && !x.boss).map(|x| x.rid).collect();
+    let zero: Vec<u64> = m.list.values().filter(|x| x.dead.is_none() && x.health <= 0.0 && !x.boss && x.def != crystal_def).map(|x| x.rid).collect();
     for rid in zero {
         let mob = m.list.get_mut(&rid).unwrap();
         let _dim = crate::game::dim::enter(mob.dim);
@@ -4590,31 +4938,41 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     for rid in gone {
         // スライムは倒れた体が消える時に分かれる（BDS 1.26.66: 死んで約 1 秒後に子の AddActor と親の RemoveActor が一緒）
         if let Some(mob) = m.list.get(&rid).filter(|x| x.dead.is_some()) {
-            splits.extend(slime::split(mob, &mut rng).into_iter().map(|(d, s, p)| (d, s, p, mob.dim)));
+            splits.extend(slime::split(mob, &mut rng));
+            if mob.xp_due > 0 {
+                let _dim = crate::game::dim::enter(mob.dim);
+                ents.orbs.spawn(shared, sessions, out, mob.center(), mob.xp_due, &mut rng);
+            }
         }
         m.remove(shared, rid, out);
     }
-    for (def, size, p, dim) in splits {
+    for slime::Split { n, def, size, at: p, yaw, dim } in splits {
         let _dim = crate::game::dim::enter(dim);
-        let rid = m.spawn_ex(shared, def, p, rng.f32() * 360.0, false, None);
-        if let Some(x) = m.list.get_mut(&rid) {
-            x.variant = size;
-            slime::apply(x, true);
-            x.vel = [(rng.f32() - 0.5) * 0.3, 0.3, (rng.f32() - 0.5) * 0.3];
-            // 子ごとに born（位置は大のスライムの目の高さ: 出た所 +2.08×0.85。BDS で大・中とも同じ）
-            if x.def().id == "minecraft:slime" {
-                x.first_sounds.push(("born", [p[0], p[1] + 2.08 * 0.85, p[2]]));
-            }
+        // 硫黄キューブの子は小（spawn_small）で出る
+        let sulfur = !slime::is_slime_id(&tables().defs[def].id);
+        for _ in 0..n {
+            let rid = m.spawn_ex(shared, def, p, yaw, false, sulfur.then_some("minecraft:spawn_small"));
+            let Some(x) = m.list.get_mut(&rid) else { continue };
+            // 子ごとに born。スライムとマグマキューブの位置は、大の目の高さ（出た所 +2.08×0.85。BDS では大・中のどちらから分かれても同じ）、
+            // 硫黄キューブは小の目の高さ（+0.49×0.85）
+            let up = if sulfur {
+                0.49 * 0.85
+            } else {
+                x.variant = size;
+                slime::apply(x, true);
+                2.08 * 0.85
+            };
+            x.first_sounds.push(("born", [p[0], p[1] + up, p[2]]));
         }
         if dbg() {
-            eprintln!("モブ: スライムが分かれた（大きさ {size}）{rid}");
+            eprintln!("モブ: {} が分かれた（大きさ {size} が {n} 体）", tables().defs[def].id);
         }
     }
     ph.push(("死", started.elapsed().as_micros()));
     // ほかを触る動き
     for a in actions {
         let mob = match &a {
-            Action::Melee { mob, .. } | Action::Shoot { mob, .. } | Action::Explode { mob } | Action::Lay { mob, .. } | Action::EatGrass { mob, .. } | Action::EnderBlock { mob, .. } | Action::Sound { mob, .. } | Action::Teleported { mob, .. } | Action::New { mob, .. } => *mob,
+            Action::Melee { mob, .. } | Action::Shoot { mob, .. } | Action::Explode { mob } | Action::Lay { mob, .. } | Action::EatGrass { mob, .. } | Action::EnderBlock { mob, .. } | Action::Sound { mob, .. } | Action::Noise { mob, .. } | Action::Teleported { mob, .. } | Action::New { mob, .. } => *mob,
         };
         let _dim = crate::game::dim::enter(m.list.get(&mob).map(|x| x.dim).unwrap_or(0));
         do_action(&mut m, a, shared, ents, sessions, out, &mut rng, difficulty);
@@ -4629,6 +4987,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     vlife::tick(&mut m, shared, ents, sessions, out, &mut rng);
     // 襲撃・パトロール（raid.rs。襲撃が無く、不吉な予感の人もいなければ数を見るだけ）
     raid::tick(&mut m, shared, ents, sessions, out, &mut rng, difficulty, &by_dim[0]);
+    evoker::tick(&mut m, ents, shared, sessions, out, &mut rng, difficulty);
     // アイアンゴーレム（golem.rs）・ファントム（phantom.rs）・ラヴェジャーに乗る襲撃者（ride.rs）
     golem::tick(&mut m, shared, sessions, out, &mut rng, &players, difficulty);
     shulker::tick(&mut m, shared, out, &mut rng);
@@ -4666,15 +5025,13 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     falling::tick(&mut m, ents, shared, sessions, out);
     cloud::tick(&mut m, ents, sessions, out);
     lightning::tick(&mut m, shared, out);
+    piglin::tick(&mut m, shared, ents, sessions, out);
     barter::tick(&mut m, shared, ents, sessions, out, &mut rng);
     hull::tick(&mut m, out);
     effect_fx::tick(&mut m, shared, sessions, out, &mut rng);
     ph.push(("矢など", started.elapsed().as_micros()));
     // エンダードラゴン戦（エンドに人がいるときだけ）
     dragon::tick(&mut m, shared, ents, sessions, out, &mut rng, &by_dim[2], difficulty);
-    if !m.fight.placed.is_empty() {
-        dragon::placed_tick(&mut m, shared, ents, sessions, out, &mut rng, difficulty);
-    }
     ph.push(("ドラゴン", started.elapsed().as_micros()));
     // 自然に湧く（1 人あたり 10 tick に 1 回。地上と、ネザー・エンド: nether_spawn.rs）。
     // 人を接続の番号で 10 組に分け、毎 tick 1 組ずつ試す。1 人が試す間隔と試し方は前（10 tick に 1 回、全員まとめて）と同じ。
@@ -4691,6 +5048,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
             ph.push(("海底神殿", started.elapsed().as_micros()));
             // 前哨基地の略奪者（outpost_spawn.rs。表 outpost-spots.txt のある鯖だけ）
             outpost_spawn::spawn(&mut m, shared, &g, &by_dim[0], &mut rng, difficulty, tick_dist);
+            // 沼の小屋のウィッチ（hut_spawn.rs）
+            hut_spawn::spawn(&mut m, shared, &g, &by_dim[0], &mut rng, difficulty, sky, tick_dist);
         }
         let g = group(1);
         if !g.is_empty() {
@@ -4736,7 +5095,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                     out.push(p.id, mob.speed_packet(v));
                 }
                 for (name, at) in &mob.first_sounds {
-                    out.push(p.id, sound_packet(name, *at, -1, &mob.def().id, mob.is_baby()));
+                    out.push(p.id, said(mob, name, *at));
                 }
                 if mob.stand.is_some() {
                     armor_stand::show_to(mob, &shared.tables, out, p.id);
@@ -4835,13 +5194,22 @@ thread_local! {
 
 fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, difficulty: i32) {
     match a {
+        // ボーダーの柱越しには殴れない（physics::border_between）
+        Action::Melee { mob, target, .. }
+            if m.list.get(&mob).is_some_and(|a| {
+                let to = match mobfight::mob_of(target) {
+                    Some(r) => m.list.get(&r).map(|t| t.pos),
+                    None => sessions.get(&target).map(|s| s.position),
+                };
+                to.is_some_and(|to| physics::border_between(shared, a.pos, to))
+            }) => {}
         Action::Melee { mob, target, dmg } if mobfight::mob_of(target).is_some() => {
             // 相手がモブ（mobfight.rs）。傷は難しさで変えない・手の武器の分は足す（BDS 1.26.70.3: 斧のヴィンディケーターは村人にも 13）
             let Some(mb) = m.list.get(&mob) else { return };
             let d = mb.def();
             let dmg = more::zoglin_damage(mb, rng.f32()).unwrap_or(dmg) + mb.equipment.as_ref().and_then(|e| shared.tables.info(e.id)).map(|i| i.attack.max(0) as f32).unwrap_or(0.0);
             send_to(out, &mb.viewers, &pk::actor_event(mob, 4, 0));
-            send_to(out, &mb.viewers, &mob_sound("attack", [mb.pos[0], mb.pos[1] + d.height * d.scale / 2.0, mb.pos[2]], &d.id));
+            send_to(out, &mb.viewers, &said(mb, "attack", [mb.pos[0], mb.pos[1] + d.height * d.scale / 2.0, mb.pos[2]]));
             mobfight::strike(m, mob, mobfight::mob_of(target).unwrap(), dmg, "entity_attack", difficulty, out, rng);
         }
         Action::Melee { mob, target, dmg } => {
@@ -4878,7 +5246,7 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
             send_to(out, &viewers, &pk::actor_event(mob, 4, 0));
             // BDS は殴るたびに LevelSoundEvent attack（音はモブの種類で決まる。12/8 gt-join griefconv）。
             // 高さは体の真ん中（BDS 1.26.70.3: ゾンビ +0.95・ゾグリン +0.7・ウィザースケルトン +1.206 = 2.01×1.2÷2。12/13 測った。前は目の高さ）
-            send_to(out, &viewers, &mob_sound("attack", [pos[0], pos[1] + d.height * d.scale / 2.0, pos[2]], &d.id));
+            send_to(out, &viewers, &sound_packet("attack", [pos[0], pos[1] + d.height * d.scale / 2.0, pos[2]], -1, &d.id, baby, mob as i64));
             if dealt > 0.0 {
                 // 飼い主を殴ったモブを飼っているオオカミが狙う・洞窟グモの毒（tame.rs）
                 tame::owner_hurt(target, mob);
@@ -4916,40 +5284,22 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
         Action::Shoot { mob, to } => {
             let Some(mb) = m.list.get(&mob) else { return };
             let d = mb.def();
-            // ウィッチはポーションを投げる・エヴォーカーは魔法（raid.rs）
+            // ウィッチはポーションを投げる（witch.rs）
             match d.ranged.as_ref().map(|r| r.0.as_str()) {
                 Some("minecraft:splash_potion") => {
-                    let from = mb.eye();
-                    let dist = ((to[0] - from[0]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
-                    // 遠ければ鈍化・ときどき毒・ふだんは負傷（Java の Witch.performRangedAttack に近い形）
-                    let meta = if dist >= 8.0 { 17 } else if rng.range(0, 3) == 0 { 25 } else { 23 };
-                    thrown::mob_potion(m, shared, sessions, mob, to, meta, out);
-                    return;
-                }
-                Some("minecraft:evocation_fang") => {
-                    raid::evoker_cast(m, shared, sessions, mob, to, out, rng);
+                    witch::throw(m, shared, sessions, mob, to, out, rng);
                     return;
                 }
                 // ドラウンド（投げる型）は手のトライデントを投げる（下の矢と同じ道。持っているのは出たときの 1 本で、投げても減らない）
                 _ if d.id == "minecraft:drowned" => {}
                 // フロストバイト（投げる型）は氷の玉
                 _ if d.id == "minecraft:frostbite" => {
-                    thrown::mob_throw(m, shared, sessions, mob, to, thrown::Kind::IceBall, "ice_ball.throw", out);
+                    thrown::mob_throw(m, shared, sessions, mob, to, thrown::Kind::IceBall, out, rng);
                     return;
                 }
                 _ => {}
             }
-            let from = mb.eye();
-            let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
-            let horiz = (dx * dx + dz * dz).sqrt();
-            let dy = to[1] - from[1] + horiz * 0.2;
-            let l = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
-            let spread = (14 - difficulty * 4) as f32 * 0.0075;
-            let mut v = [dx / l, dy / l, dz / l];
-            for x in v.iter_mut() {
-                *x += (rng.f32() - 0.5 + rng.f32() - 0.5) * spread;
-            }
-            // 火の玉（ガストは大・ブレイズは小）はまっすぐ飛ぶ（重力なし）
+            // 火の玉（ガストは大・ブレイズは小）
             let fireball = match d.ranged.as_ref().map(|r| r.0.as_str()) {
                 Some("minecraft:fireball") => 1,
                 Some("minecraft:small_fireball") => 2,
@@ -4957,32 +5307,7 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 _ if ai::is_llama(&d.id) => 5,
                 _ => 0,
             };
-            let v = if fireball == 4 {
-                // シュルカーの弾: 止まった所から、軸に沿って追う（arrows::shulker_steer）
-                [0.0; 3]
-            } else if fireball == 5 {
-                // ラマの唾: power 1.5・少し上へ。山なりは横の距離 ×0.1（BDS 1.26.66 でオオカミへ吐いた唾の向きが約 −5° だったのに合わせた。
-                // Java の ×0.2 だと重力 0.06 でも小さい相手の上を越える）
-                let up = to[1] - from[1] + horiz * 0.1;
-                let l = (dx * dx + up * up + dz * dz).sqrt().max(1e-3);
-                [dx / l * 1.5, up / l * 1.5, dz / l * 1.5]
-            } else if fireball > 0 {
-                let l = (dx * dx + (to[1] - from[1]).powi(2) + dz * dz).sqrt().max(1e-3);
-                [dx / l * 0.8, (to[1] - from[1]) / l * 0.8, dz / l * 0.8]
-            } else {
-                v.map(|x| x * 1.6)
-            };
             let rid = shared.next_entity_id();
-            let off = if fireball == 1 { 2.5 } else { 0.3 };
-            let start = [from[0] + v[0] * off, from[1] + if fireball == 1 { v[1] * off } else { 0.0 }, from[2] + v[2] * off];
-            // シュルカーの弾は相手の向きへ横に 1 ブロック・足元から 0.69 の所に出る（BDS 1.26.70.3: (2996.5, 100, 6.5) のシュルカーが
-            // (3000.5, 101, 0.5) の人へ撃った弾は (2997.05, 100.69, 5.67) に出た）
-            let start = if fireball == 4 {
-                let h = horiz.max(1e-3);
-                [mb.pos[0] + dx / h, mb.pos[1] + 0.69, mb.pos[2] + dz / h]
-            } else {
-                start
-            };
             let homing = if fireball == 4 { mb.ai.target } else { None };
             // ドラウンドのトライデント: 投げたあとは持ち主に戻らず（忠誠なし）、誰も拾えず、1 分（1200 tick）で消える
             // （wiki Drowned: thrown tridents cannot be picked up。Java の ThrownTrident も pickup DISALLOWED で 1200 tick）
@@ -4995,20 +5320,32 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                     arrows::Trident { loyalty: 0, channeling: e(32) > 0, impaling: e(29), slot: 0, item: item.clone() }
                 });
             let mob_thrown = trident.is_some();
+            // 出る所・狙い・ばらつきは、どの弾も同じ決まり（aim.rs）
+            let ball = match fireball {
+                1 => aim::Ball::Fireball,
+                2 => aim::Ball::SmallFireball,
+                4 => aim::Ball::Bullet,
+                5 => aim::Ball::Spit,
+                _ if mob_thrown => aim::Ball::Trident,
+                _ => aim::Ball::Arrow,
+            };
+            let (start, v) = aim::aim(mb.pos, to, &aim::of(ball, mb.size().1, difficulty), rng);
+            // シュルカーの弾: 止まった所から、軸に沿って追う（arrows::shulker_steer）
+            let v = if fireball == 4 { [0.0; 3] } else { v };
             let ex = arrows::ArrowEx { fireball, homing, trident, mob_thrown, tip: if fireball == 0 && !mob_thrown { arrows::mob_tip(&d.id) } else { 0 }, ..Default::default() };
             let a = Arrow { rid, pos: start, vel: v, owner: mob, owner_name: d.id.trim_start_matches("minecraft:").to_string(), age: 0, stuck: false, viewers: mb.viewers.clone(), shooter: None, ex, dim: mb.dim };
             let p = arrow_add(&a);
             send_to(out, &a.viewers, &p);
+            // 音は体の真ん中から。弓のほかは shoot（BDS 1.26.70.3 12/24 bp/KaroAim1: 略奪者とピグリンのクロスボウ・ブレイズ・シュルカー・ラマも）。
+            // 前は目の高さで、クロスボウは bow・シュルカーは shulker.shoot・ラマは spit だった
             let sound = match fireball {
-                1 => "shoot",
-                // ブレイズ: BDS 1.26.70.3 は shoot（12/14 撮った。blaze.shoot ではない）
-                2 => "shoot",
-                4 => "shulker.shoot",
-                5 => "spit",
-                _ if mob_thrown => "item.trident.throw",
-                _ => "bow",
+                0 if mob_thrown => "item.trident.throw",
+                0 if !ai::crossbow_mob(d) => "bow",
+                _ => "shoot",
             };
-            send_to(out, &mb.viewers, &mob_sound(sound, from, &d.id));
+            // シュルカーは開いた体の真ん中
+            let from = if fireball == 4 { [mb.pos[0], mb.pos[1] + 0.99, mb.pos[2]] } else { mb.center() };
+            send_to(out, &mb.viewers, &said(mb, sound, from));
             crate::script::events::other_spawned(rid, arrows::arrow_type(&a), a.pos, a.dim);
             m.arrows.insert(rid, a);
         }
@@ -5020,17 +5357,20 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
             let charged = mb.charged;
             let power = if charged { power * 2.0 } else { power };
             HEADS.with(|h| h.set(charged));
-            let c = mb.center();
+            let c = mb.pos;
+            m.boom_from = Some((blast_from(mb), true));
             m.remove(shared, mob, out);
             explode(m, shared, ents, sessions, out, rng, c, power, grief && shared.body.gamerules.bool("mobgriefing"), difficulty, Some(mob));
             HEADS.with(|h| h.set(false));
         }
         Action::Lay { mob, item } => {
             let Some(mb) = m.list.get(&mob) else { return };
-            let Some(info) = shared.tables.by_name(&item) else { return };
+            // ニワトリの卵は姿で決まる（farm.rs）。音は entities/*.json の spawn_sound（アルマジロの甲羅は plop ではない）
+            let Some(info) = shared.tables.by_name(farm::egg(mb).unwrap_or(item.as_str())) else { return };
             let st = Stack { id: info.id, meta: 0, count: 1, block_rid: 0, nbt: None, stack_id: 0 };
             let pos = mb.pos;
-            send_to(out, &mb.viewers, &mob_sound("plop", pos, &mb.def().id));
+            let snd = if mb.def().special == newmob::Special::Armadillo { "mob.armadillo.scute_drop" } else { "plop" };
+            send_to(out, &mb.viewers, &said(mb, snd, pos));
             ents.spawn_item(shared, sessions, out, st, [pos[0], pos[1] + 0.3, pos[2]], [0.0, 0.1, 0.0], 10);
         }
         Action::EatGrass { mob, at } => {
@@ -5099,7 +5439,7 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
         }
         Action::Sound { mob, name } => {
             if let Some(mb) = m.list.get(&mob) {
-                let p = mob_sound(name, mb.eye(), &mb.def().id);
+                let p = voice(mb, name);
                 if name == "ambient" {
                     // いつもの鳴き声は統合版のクライアントが自分で鳴らす（BDS 12/8: 牛・ゾンビ・村人・スケルトンを 2 分ずつ見て 0 回）。
                     // Java のクライアントは鳴らさないので Java の人にだけ送る（java/fx.rs が SOUND にする）
@@ -5109,6 +5449,11 @@ fn do_action(m: &mut Mobs, a: Action, shared: &Shared, ents: &mut Entities, sess
                 } else {
                     send_to(out, &mb.viewers, &p);
                 }
+            }
+        }
+        Action::Noise { mob, name, at, named } => {
+            if let Some(mb) = m.list.get(&mob) {
+                send_to(out, &mb.viewers, &if named { said(mb, name, at) } else { mob_sound(name, at, "") });
             }
         }
         Action::New { mob, act } => newmob::act(m, mob, act, shared, ents, sessions, out, rng, difficulty),
@@ -5125,13 +5470,26 @@ pub fn carried_stack(shared: &Shared, b: u32) -> Option<Stack> {
     Some(Stack { id: info.id, meta: 0, count: 1, block_rid: shared.tables.item_block(&n, 0), nbt: None, stack_id: 0 })
 }
 
+/// 生き物でない物（乗り物・エンドクリスタル・掛かっている物・経験値の玉）。投げたポーション・残留の雲・落ちてきたブロックが効かない
+/// （BDS 1.26.70.3 12/24 bp/KaroDf1: 負傷のスプラッシュと 7 マス上からの金床で、ボート・トロッコ・クリスタルとも残った。前は壊れた）
+pub(super) fn lifeless(m: &Mob) -> bool {
+    let d = m.def();
+    d.vehicle.is_some() || m.hang.is_some() || matches!(d.id.as_str(), "minecraft:ender_crystal" | "minecraft:xp_orb")
+}
+
+/// モブが起こす爆発の、傷の距離を測る点（Mobs::boom_from。クリーパーで足元 + 1.62 = 高さ × 0.9）
+pub(super) fn blast_from(m: &Mob) -> [f32; 3] {
+    [m.pos[0], m.pos[1] + m.size().1 * 0.9, m.pos[2]]
+}
+
 /// 爆発（Java と同じ光線の式: 16×16×16 の方向へ強さ×(0.7〜1.3) を 0.3 ずつ、(爆発耐性+0.3)×0.3 を引きながら進む）。
-/// 体へは 2×強さ の範囲で 衝撃 = (1-距離/(2×強さ))×見えている割合（exposure）。傷は (衝撃²+衝撃)/2×7×2×強さ+1、押す速さは 向き×衝撃。
-/// 押すのはプレイヤー・モブ・落ちている物・火のついた TNT。さえぎりはブロックを消す前の形で見る（Java と同じ順）。
+/// 体へは 2×強さ の範囲で 衝撃 = (1-距離/(2×強さ))×見えている割合（thrown::seen）。傷は (衝撃²+衝撃)/2×7×2×強さ+1、押す速さは 向き×衝撃。
+/// 押すのはプレイヤー・モブ・落ちている物・経験値・火のついた TNT・落ちているブロック・花火（矢・投げた物は消える）。さえぎりはブロックを消す前の形で見る（Java と同じ順）。
 /// 壊れる TNT ブロックはドロップせず、10〜39 tick で爆発する火のついた TNT になる。
 #[allow(clippy::too_many_arguments)]
 pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, c: [f32; 3], power: f32, break_blocks: bool, difficulty: i32, source: Option<u64>) {
     let dim = crate::game::dim::current();
+    let from = m.boom_from.take();
     // 1. 壊すブロックを決める（まだ消さない）
     let mut broken: Vec<[i32; 3]> = vec![];
     let mut olds: Vec<u32> = vec![];
@@ -5216,8 +5574,9 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
         }
     }
     // スクリプトの explosion（before: cancel で起こさない・壊すブロックを変える。after は壊したあと）
+    let boom_src = m.boom_src.take();
     let script_src = if crate::script::events::explosion_wanted() {
-        source.and_then(|r| m.list.get(&r)).map(crate::script::events::mdesc).unwrap_or(serde_json::Value::Null)
+        source.and_then(|r| m.list.get(&r)).map(crate::script::events::mdesc).or(boom_src).unwrap_or(serde_json::Value::Null)
     } else {
         serde_json::Value::Null
     };
@@ -5280,26 +5639,34 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
     // 2. 体へ（傷と押す）
     let reach = power * 2.0;
     let mut burnt: Vec<u64> = vec![];
+    let mut burnt_orbs: Vec<u64> = vec![];
     let from_wither = source.and_then(|r| m.list.get(&r)).is_some_and(|x| x.def().id == wither::ID);
     let name = if from_wither { "wither" } else { source.map(|_| "creeper").unwrap_or("tnt") };
     let skip = m.boom_skip;
     // 傷の原因: モブ・TNT は entityExplosion、エンドクリスタル・スクリプト（元なし）・ベッドは blockExplosion（BDS 1.26.70.3。ベッドは測っていない）
     let by_entity = source.is_some() || m.boom_tnt;
+    let by_mob = source.is_some() && from.is_none();
+    let (from, knock) = from.unwrap_or((c, by_entity));
     {
-        let Mobs { list, tnt, terrain, terrain_x, .. } = &mut *m;
+        let Mobs { list, tnt, arrows, thrown, falling, rockets, terrain, terrain_x, .. } = &mut *m;
         let terrain = if dim == 0 { terrain } else { &mut terrain_x[crate::game::dim::idx(dim).max(1) - 1] };
         // 衝撃（距離と見えている割合）と、押す向き（中心から目へ）
         // モブは体の幅の半分だけ近く数え、押す向きは 足元＋高さ×0.9 へ（half。BDS 1.26.70.3 で牛・ホグリン・ゴーレム・人を強さ 1/3/4・
         // 距離 0.8〜4 で測った 12/22。ウィンドチャージ wind_burst と同じ形。人は足元からの距離のまま）
-        let impact = |terrain: &mut Terrain, feet: [f32; 3], half: f32, bx: Option<[f32; 6]>, eye: [f32; 3]| -> Option<(f32, [f32; 3])> {
-            let dist = ((0..3).map(|i| (feet[i] - c[i]).powi(2)).sum::<f32>().sqrt() - half).max(0.0) / reach;
+        // 見えている割合は、体（幅 w・高さ h）の中に並べた点のうち、中心まで見通せる点の割合（thrown::seen。ウィンドチャージと同じ数え方）。
+        // BDS 1.26.70.3 12/24 bp/KaroEx1: 石・ハーフ・柵・板ガラス・葉・塀の 16 通りの陰で、ゴーレム・ウシ・ニワトリ・ゾンビ・人の傷 96 件が
+        // 全部この割合で合う。前は体の角と真ん中の 9 点を 0.3 刻みで見ていて、柵や板ガラスの後ろでは陰が無いのと同じ傷を受けた。
+        // 同じ場所に重なった TNT・落とし物は数え直さない
+        let mut last = ([f32::NAN; 3], (0.0f32, 0.0f32), 0.0f32);
+        let mut impact = |terrain: &mut Terrain, feet: [f32; 3], half: f32, size: (f32, f32), eye: [f32; 3]| -> Option<(f32, [f32; 3])> {
+            let dist = ((0..3).map(|i| (feet[i] - from[i]).powi(2)).sum::<f32>().sqrt() - half).max(0.0) / reach;
             if dist > 1.0 {
                 return None;
             }
-            let seen = match bx {
-                Some(b) => exposure(terrain, shared, c, b),
-                None => exposure_point(terrain, shared, c, eye),
-            };
+            if last.0 != feet || last.1 != size {
+                last = (feet, size, thrown::seen(terrain, shared, c, feet, size.0, size.1));
+            }
+            let seen = last.2;
             let imp = (1.0 - dist) * seen;
             let d = [eye[0] - c[0], eye[1] - c[1], eye[2] - c[2]];
             let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -5310,16 +5677,25 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
         let dmg_of = |imp: f32| (imp * imp + imp) / 2.0 * 7.0 * reach + 1.0;
         for (_, s) in sessions.iter_mut().filter(|(_, s)| s.state == State::InGame && !s.dead && s.dim == dim && s.game_mode != 6) {
             let feet = [s.position[0], s.position[1] - 1.62, s.position[2]];
-            let Some((imp, dir)) = impact(terrain, feet, 0.0, Some(physics::aabb(feet, 0.6, 1.8)), s.position) else { continue };
+            let Some((imp, dir)) = impact(terrain, feet, 0.0, (0.6, 1.8), s.position) else { continue };
             let dmg = dmg_of(imp);
             let dmg = if source.is_some() { difficulty_scale(dmg, difficulty.max(1)) } else { dmg };
             if crate::game::survival::try_block(s, shared, c, dmg, false) {
                 continue;
             }
             let src = crate::game::survival::Source { key: "death.attack.explosion.player", armour: true, resistance: true, fire: false, attacker: Some(format!("%entity.{name}.name")) };
-            crate::script::events::with_cause(if by_entity { "entityExplosion" } else { "blockExplosion" }, || crate::game::survival::hurt(s, shared, dmg, src));
-            if imp > 0.0 {
-                s.queue(pk::set_actor_motion(s.runtime_id, dir.map(|x| x * imp), 0));
+            let dealt = crate::script::events::with_cause(if by_entity { "entityExplosion" } else { "blockExplosion" }, || crate::game::survival::hurt(s, shared, dmg, src));
+            // TNT・モブの爆発は、殴られたときの飛び（横 0.4・上 0.4）も足される（BDS 1.26.70.3 12/24 bp/KaroTn3: TNT の横 2 で 0.986・0.857、陰で
+            // 衝撃 0 でも 0.4・0.4。スクリプト・エンドクリスタルの爆発では足されない。前は足しておらず、低く近くにしか飛ばなかった）
+            let kb = if knock && dealt > 0.0 && !s.dead {
+                let (x, z) = (s.position[0] - c[0], s.position[2] - c[2]);
+                let l = (x * x + z * z).sqrt().max(1e-3);
+                crate::game::combat::knockback([x / l, z / l], 0, false, crate::game::combat::kb_resist(s, shared))
+            } else {
+                [0.0; 3]
+            };
+            if imp > 0.0 || kb != [0.0; 3] {
+                s.queue(pk::set_actor_motion(s.runtime_id, [0, 1, 2].map(|i| kb[i] + dir[i] * imp), 0));
             }
         }
         for mb in list.values_mut() {
@@ -5327,20 +5703,32 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
                 continue;
             }
             let d = mb.def();
-            let Some((imp, dir)) = impact(terrain, mb.pos, mb.size().0 / 2.0, Some(physics::aabb(mb.pos, mb.size().0, mb.size().1)), [mb.pos[0], mb.pos[1] + mb.size().1 * 0.9, mb.pos[2]]) else { continue };
+            let Some((imp, dir)) = impact(terrain, mb.pos, mb.size().0 / 2.0, mb.size(), [mb.pos[0], mb.pos[1] + mb.size().1 * 0.9, mb.pos[2]]) else { continue };
             if from_wither {
                 if d.id == wither::ID {
                     continue;
                 }
                 mb.ai.x.withered = mb.age.max(1);
             }
-            mb.hurt(dmg_of(imp), &Hit { player: None, fire: false, from: None, kb: 0.0, cause: if by_entity { "entity_explosion" } else { "block_explosion" } }, out);
+            let fresh = mb.age >= mb.immune_until;
+            let dealt = if d.id == "minecraft:tnt_minecart" {
+                // 壊れずに、導火線に火がつく（cart.rs）。押されるのは同じ
+                cart::lit_by_blast(mb, dmg_of(imp), by_mob, rng, out);
+                0.0
+            } else {
+                mb.hurt(dmg_of(imp), &Hit { player: None, fire: false, from: None, kb: 0.0, cause: if by_entity { "entity_explosion" } else { "block_explosion" } }, out)
+            };
+            // 殴られたときの飛びも足される（上の人と同じ。無敵時間の間の続きの爆発では、衝撃の分だけ）
+            let kb = knock && fresh && dealt > 0.0 && mb.health > 0.0;
+            if kb {
+                mb.knock([mb.pos[0] - c[0], mb.pos[2] - c[2]], 0.4);
+            }
             // 帯電したクリーパー: ゾンビ・スケルトン・ウィザースケルトン・クリーパー・ピグリンの頭（1 回に 1 つ。minecraft.wiki Head）
             if mb.health <= 0.0 && head_of(&d.id).is_some() && HEADS.with(|h| h.replace(false)) {
                 mb.head_drop = true;
             }
             // 防具立ては爆発で消える（飛ばない）。掛かる物も飛ばない
-            if imp > 0.0 && mb.dead.is_none() && mb.hang.is_none() && mb.stand.is_none() {
+            if (imp > 0.0 || kb) && mb.dead.is_none() && mb.hang.is_none() && mb.stand.is_none() && d.id != crystal::ID {
                 let k = (1.0 - more2::kb_resist(mb).unwrap_or(d.kb_resist)).max(0.0);
                 // 地面にいたかは変えない（飛び出した tick は地面の摩擦が効く。BDS: 横 0.385→0.21→0.191）
                 mb.vel = [0, 1, 2].map(|i| mb.vel[i] + dir[i] * imp * k);
@@ -5353,7 +5741,8 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
                 continue;
             }
             let ctr = t.center();
-            if let Some((imp, dir)) = impact(terrain, t.pos, 0.0, None, ctr) {
+            // 体の幅の半分だけ近く数えるのは、モブと同じ（BDS 1.26.70.3 12/24 bp/KaroEx2: 強さ 2・横 2 で 0.607、強さ 4・横 5 で 0.433）
+            if let Some((imp, dir)) = impact(terrain, t.pos, 0.49, (0.98, 0.98), ctr) {
                 if imp > 0.0 {
                     tnt::push(t, dir.map(|x| x * imp));
                 }
@@ -5367,19 +5756,55 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
             // 物の位置は箱の真ん中（entities::ITEM_HALF）
             let ctr = e.pos;
             let feet = [e.pos[0], e.pos[1] - crate::game::entities::ITEM_HALF, e.pos[2]];
-            if let Some((imp, dir)) = impact(terrain, feet, 0.0, None, ctr) {
-                if imp > 0.0 {
-                    if shared.tables.name(e.stack.id) != "minecraft:nether_star" {
-                        e.health -= dmg_of(imp);
-                        if e.health <= 0.0 {
-                            burnt.push(e.rid);
-                            continue;
-                        }
+            if let Some((imp, dir)) = impact(terrain, feet, crate::game::entities::ITEM_HALF, (0.25, 0.25), ctr) {
+                // 遮る物の後ろ（見えている割合 0）でも、モブと同じく 1 は受ける（BDS 1.26.70.3 12/24 bp/KaroEx3: 壁の後ろの石は 5 回目で消えた）
+                if shared.tables.name(e.stack.id) != "minecraft:nether_star" {
+                    e.health -= dmg_of(imp);
+                    if e.health <= 0.0 {
+                        burnt.push(e.rid);
+                        continue;
                     }
+                }
+                if imp > 0.0 {
                     e.vel = [0, 1, 2].map(|i| e.vel[i] + dir[i] * imp);
                     e.on_ground = false;
                 }
             }
+        }
+        // 経験値の玉は、スクリプト・クリスタルの爆発では飛ぶだけ（BDS 1.26.70.3 12/24 bp/KaroEx2: 強さ 2・横 1 でも残って 0.672 で飛ぶ。向きは中心から
+        // 足元へ）。TNT・クリーパーの爆発では、届く範囲にあれば壁の後ろでも消える（bp/KaroTn4: TNT は横 7.4・クリーパーは横 5.9 も）
+        let mut orbs_gone = vec![];
+        for o in ents.orbs.list.values_mut().filter(|o| o.dim == dim) {
+            if let Some((imp, dir)) = impact(terrain, o.pos, 0.125, (0.25, 0.25), o.pos) {
+                if by_entity {
+                    orbs_gone.push(o.rid);
+                } else {
+                    o.vel = [0, 1, 2].map(|i| o.vel[i] + dir[i] * imp);
+                }
+            }
+        }
+        burnt_orbs = orbs_gone;
+        // 落ちているブロックは TNT と同じに、花火は経験値の玉と同じに飛ぶ（傷は受けない。BDS 1.26.70.3 12/24 bp/KaroEx3:
+        // 強さ 2・横 3 の砂は 0.362・花火は 0.281。前はどちらも動かなかった）
+        for f in falling.values_mut().filter(|f| f.dim == dim) {
+            if let Some((imp, dir)) = impact(terrain, f.pos, 0.49, (0.98, 0.98), [f.pos[0], f.pos[1] + 0.49, f.pos[2]]) {
+                f.vel = [0, 1, 2].map(|i| f.vel[i] + dir[i] * imp);
+            }
+        }
+        for k in rockets.values_mut().filter(|k| k.dim == dim && k.attached.is_none()) {
+            if let Some((imp, dir)) = impact(terrain, k.pos, 0.125, (0.25, 0.25), k.pos) {
+                k.vel = [0, 1, 2].map(|i| k.vel[i] + dir[i] * imp);
+            }
+        }
+        // 矢・投げた物は、スクリプトの爆発では、届く範囲にあれば遮る物の後ろでも消える（刺さった矢も飛んでいる矢も。bp/KaroEx3: 矢・雪玉・卵・
+        // 瓶・ポーション・風のチャージ。強さ 2 で横 3.9 は消え、4.6 は残る。bp/KaroVh1: パールも消え、トライデントは残る）。火の玉は測れていないので
+        // 前のまま。TNT・クリーパーの爆発では残って動きもしない（bp/KaroTn4 の矢。経験値の玉とは逆）
+        let near = |p: [f32; 3]| !by_entity && (0..3).map(|i| (p[i] - from[i]).powi(2)).sum::<f32>().sqrt() <= reach;
+        for a in arrows.values_mut().filter(|a| a.dim == dim && a.ex.trident.is_none() && a.ex.fireball == 0 && near(a.pos)) {
+            a.age = 2_000_000;
+        }
+        for t in thrown.values_mut().filter(|t| t.dim == dim && near(t.pos)) {
+            t.discard();
         }
     }
     for rid in burnt {
@@ -5388,6 +5813,9 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
             out.broadcast(sessions, &pk::remove_actor(rid as i64), None);
             shared.ws.entity_tags.lock().unwrap().remove(&rid);
         }
+    }
+    for rid in burnt_orbs {
+        ents.orbs.discard(sessions, out, rid, false);
     }
     if crate::script::events::explosion_wanted() {
         crate::script::events::exploded(shared, dim, script_src, &broken, &olds);
@@ -5556,46 +5984,6 @@ fn floor_i(x: f32) -> i32 {
     if (i as f32) > x { i - 1 } else { i }
 }
 
-/// 箱の 8 つの角（少し内側）と真ん中のうち、爆発の中心から見える割合。
-fn exposure(t: &mut Terrain, sh: &Shared, c: [f32; 3], b: [f32; 6]) -> f32 {
-    let mut seen = 0;
-    let lerp = |i: usize, f: f32| b[i] + (b[i + 3] - b[i]) * f;
-    for k in 0..9 {
-        let p = if k == 8 {
-            [lerp(0, 0.5), lerp(1, 0.5), lerp(2, 0.5)]
-        } else {
-            let f = |bit: usize| if k & bit != 0 { 0.9 } else { 0.1 };
-            [lerp(0, f(1)), lerp(1, f(2)), lerp(2, f(4))]
-        };
-        if ray_clear(t, sh, p, c) {
-            seen += 1;
-        }
-    }
-    seen as f32 / 9.0
-}
-
-/// 1 点だけ（落ちている物・TNT）
-fn exposure_point(t: &mut Terrain, sh: &Shared, c: [f32; 3], p: [f32; 3]) -> f32 {
-    if ray_clear(t, sh, p, c) { 1.0 } else { 0.0 }
-}
-
-/// from から to までブロックの箱に当たらないか（0.3 刻み。to の手前まで）
-fn ray_clear(t: &mut Terrain, sh: &Shared, from: [f32; 3], to: [f32; 3]) -> bool {
-    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let steps = (len / 0.3).ceil() as i32;
-    for i in 0..steps {
-        let f = i as f32 / steps as f32;
-        let p = [from[0] + d[0] * f, from[1] + d[1] * f, from[2] + d[2] * f];
-        let b = [floor_i(p[0]), floor_i(p[1]), floor_i(p[2])];
-        let l = [p[0] - b[0] as f32, p[1] - b[1] as f32, p[2] - b[2] as f32];
-        if t.boxes(sh, b).iter().any(|x| l[0] >= x[0] && l[0] <= x[3] && l[1] >= x[1] && l[1] <= x[4] && l[2] >= x[2] && l[2] <= x[5]) {
-            return false;
-        }
-    }
-    true
-}
-
 /// プレイヤーのまわりに湧かせる。
 /// 数はチャンクごとに 1 回だけ数え（モブの数に比例）、プレイヤーごとにはまわり 9×9 チャンクを足すだけ。
 /// 自然湧きを試す組（0〜9。接続の番号で決まり、入っている間は変わらない）
@@ -5618,7 +6006,7 @@ fn column_floors(m: &mut Mobs, shared: &Shared, x: i32, z: i32, py: i32, rng: &m
         }
         out.push((x, if top > floor { rng.range(floor, top - 1) } else { top }, z, true, false));
         y = floor - 1;
-    } else if path::walkable(t, shared, [x, top + 1, z], 2, true) && spawn::floor_ok(t, shared, [x, top, z]) && !t.is_water(shared, [x, top + 2, z]) {
+    } else if spawn::stand(t, shared, [x, top + 1, z], 2).is_some() && spawn::floor_ok(t, shared, [x, top, z]) && !t.is_water(shared, [x, top + 2, z]) {
         out.push((x, top + 1, z, false, false));
     }
     y = y.min(py + reach);
@@ -5631,7 +6019,7 @@ fn column_floors(m: &mut Mobs, shared: &Shared, x: i32, z: i32, py: i32, rng: &m
                 y -= 1;
             }
             out.push((x, y, z, true, true));
-        } else if path::walkable(t, shared, [x, y, z], 2, true) && spawn::floor_ok(t, shared, [x, y - 1, z]) && !t.is_water(shared, [x, y + 1, z]) {
+        } else if spawn::stand(t, shared, [x, y, z], 2).is_some() && spawn::floor_ok(t, shared, [x, y - 1, z]) && !t.is_water(shared, [x, y + 1, z]) {
             out.push((x, y, z, false, false));
         }
         y -= 1;
@@ -5695,7 +6083,9 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
     }
     for (x, y, z, water, cave_water) in tries {
         let top = m.terrain.sky_top(shared, x, z);
-        let here = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
+        // 雪の層の上なら、その上面へ出す（spawn::stand）
+        let up = if water { 0.0 } else { spawn::snow_top(&mut m.terrain, shared, [x, y, z]).unwrap_or(0.0) };
+        let here = [x as f32 + 0.5, y as f32 + up, z as f32 + 0.5];
         let nearest = nether_spawn::nearest(all, here);
         if !(nether_spawn::NEAR..=nether_spawn::REACH).contains(&nearest) {
             m.spawn_why[3] += 1;
@@ -5785,7 +6175,7 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
         let mut n = 0;
         // 馬・熱帯魚の群れは同じ見た目（herd の出来事 make_white など。1 体めに合わせる）
         let mut look: Option<(i32, i32, i32, i32)> = None;
-        if !water && !spawn::roomy(&mut m.terrain, shared, &t.defs[pick.def], [x, y, z]) {
+        if !water && !spawn::roomy(&mut m.terrain, shared, &t.defs[pick.def], [x, y, z], up) {
             m.spawn_why[4] += 1;
             continue;
         }
@@ -5807,7 +6197,7 @@ fn natural_spawn(m: &mut Mobs, shared: &Shared, players: &[PlayerView], all: &[P
             })
         };
         // 群れは全員が同じ場所に出る（12/23 BDS 1.26.70.3: ゾンビ・スケルトンの 2〜4 体が同じ座標。nether_spawn.rs の herd_spawn と同じ）
-        let at = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
+        let at = here;
         for i in 0..herd {
             if crate::script::kevents_dmg::spawn_before(pick.def, at, crate::game::dim::current(), "Natural") {
                 continue;

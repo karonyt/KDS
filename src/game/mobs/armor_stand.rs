@@ -9,7 +9,11 @@
 //!   - 人が撃った矢・トライデント: その人が殴ったのと同じ（サバイバルは揺れる・クリエイティブはすぐ壊れる）。
 //!     撃った人のいない矢（ディスペンサーなど）: 1 本ですぐ壊れる（1061 なし）。矢は消えて bow.hit の音。雪玉などは何も起きない。
 //!   - 爆発・/kill: 着ていた物だけ落として消える（防具立てのアイテム・音・破片なし）。奈落: 何も落とさず消える。
-//!   - 火・溶岩: 燃える見た目と ActorEvent 2 だけで傷つかない。落下: 音（1062）だけ。そのほかの傷も効かない。
+//!   - 火・溶岩に触れている間は 10 tick ごとに 0.05、燃えている間は 20 tick ごとに 1（どちらも着ている防具で減る。singe）。
+//!     焚き火は約 5 秒で壊れる（prick）。サボテンは効かない。雷は傷なしで 8 秒燃える。毒・衰弱・即時ダメージ・ウィザーローズは体力がそのまま減る。
+//!     体力がほぼ 0（GONE 以下）になったら壊れる（struck_by）。
+//!     落下: 音（1062）だけ。落ちてきた金床・ブロック、スクリプトの applyDamage（fire・fireTick と爆発のほか）は効かない。
+//!     どれで壊れても、着ていた物・持っていた物だけを落とす（12/24 bp/KaroAs1・KaroAs2）。
 //! - 保存: BDS と同じ名前（Armor・Mainhand・Offhand・Pose.PoseIndex）。
 
 use super::{send_to, Mob};
@@ -57,11 +61,13 @@ pub struct Stand {
     /// 一度でも揺れた（メタデータ 1 = StructuralIntegrity が 1 から -10 になる。BDS と同じ）
     pub shaken: bool,
     pub death: Death,
+    /// 焚き火・サボテンの次の傷が小さい方（0.05）か（prick）
+    light: bool,
 }
 
 impl Default for Stand {
     fn default() -> Self {
-        Stand { armor: Default::default(), offhand: None, pose: 0, hurt_time: 0, hurt_dir: 1, shaken: false, death: Death::Kill }
+        Stand { armor: Default::default(), offhand: None, pose: 0, hurt_time: 0, hurt_dir: 1, shaken: false, death: Death::Kill, light: false }
     }
 }
 
@@ -184,15 +190,22 @@ pub fn hurt(m: &mut Mob, dmg: f32, cause: &str, by_player: bool, out: &mut Outbo
             shot(m, None, out);
             return dmg;
         }
-        // 火・溶岩: 傷つかないが、BDS は当たるたびに（0.5 秒に 1 回）ActorEvent 2（data -1）を送る
-        "fire" | "fire_tick" | "lava" => {
-            if m.age >= m.immune_until {
-                m.immune_until = m.age + 10;
-                send_to(out, &m.viewers, &pk::actor_event(m.rid, 2, -1));
+        // 効果とウィザーローズ: 防具で減らず、体力がそのまま減る（10 tick の無敵つき）。BDS 1.26.70.3 12/24 bp/KaroAs1: 毒は 1 まで・猛毒と衰弱と
+        // ウィザーローズ（51 tick 目）は壊れる・即時ダメージは 1 回。前はどれも効かなかった。applyDamage の magic・wither は効かない（script/host/entity.rs）
+        "magic" | "wither" => {
+            if m.age < m.immune_until {
+                return 0.0;
             }
-            return 0.0;
+            struck_by(m, dmg, out);
+            return dmg;
         }
-        // 魔法など: 効かない
+        // applyDamage・/damage の fire は 5 秒燃える（bp/KaroAs2: 1・21・41・61・81 tick 目に 1）
+        "fire" => {
+            m.fire_ticks = m.fire_ticks.max(100);
+            m.meta_dirty = true;
+            return dmg;
+        }
+        // 雷・金床・落ちてきたブロック・とげなど: 効かない（前は壊れた）
         _ => return 0.0,
     };
     if let Some(st) = m.stand.as_mut() {
@@ -200,6 +213,57 @@ pub fn hurt(m: &mut Mob, dmg: f32, cause: &str, by_player: bool, out: &mut Outbo
     }
     m.health = 0.0;
     dmg
+}
+
+/// 防具立てが壊れる体力。BDS 1.26.70.3 12/24〜25 bp/KaroAs2・KaroAs4: 燃えて 0.82 → 0.08 になる tick に消え、火の中で 0.05・0.04 になると消える。
+/// 0.09・0.1・0.4 では残る（Java の 0.5 とは違う）。境はその間を取った。前は 0 まで残り、雷に打たれた物が 0.08 で立っていた
+const GONE: f32 = 0.085;
+
+/// 体力を減らして知らせる。これで壊れたら、着ていた物だけを落とす。残りが GONE 以下になったら壊れる
+fn struck_by(m: &mut Mob, dmg: f32, out: &mut Outbox) {
+    if let Some(st) = m.stand.as_mut() {
+        st.death = Death::Kill;
+    }
+    m.health -= dmg;
+    if m.health <= GONE {
+        m.health = 0.0;
+    }
+    m.immune_until = m.age + 10;
+    send_to(out, &m.viewers, &pk::actor_event(m.rid, 2, -1));
+}
+
+/// 触れている火・溶岩（0.05）と、燃えている傷（1）。mod.rs から毎 tick・10 tick の無敵つき。
+/// BDS 1.26.70.3 12/24 bp/KaroMc1・KaroAs1・KaroAs2: 火の中では 6 → 5.95 → 5.9 …、出たあとは 20 tick ごとに 1。鉄のヘルメットと金の
+/// チェストプレートを着ていると 0.036 と 0.74（防御 7 点の割合。survival.rs の式と同じ）。前は燃えても減らなかった
+pub fn singe(m: &mut Mob, dmg: f32, t: &Tables, out: &mut Outbox) {
+    if m.dead.is_some() || m.health <= 0.0 || m.age < m.immune_until {
+        return;
+    }
+    let Some(st) = m.stand.as_ref() else { return };
+    let pts = st.armor.iter().flatten().filter_map(|a| t.info(a.id)).map(|i| i.defence).sum::<f32>().min(20.0);
+    let tough: f32 = st.armor.iter().flatten().map(|a| crate::game::survival::toughness(t.name(a.id))).sum();
+    let cut = 0.04 * (pts * 0.2).max(pts - dmg / (2.0 + tough / 4.0));
+    struck_by(m, dmg * (1.0 - cut.max(0.0)), out);
+}
+
+/// スクリプトの applyDamage の fireTick: 燃えている傷（1）を 1 回受けるだけで、燃え続けない。BDS 1.26.70.3 12/24〜25 bp/KaroAs2・KaroAs4: 0.5・1・
+/// 3・10 のどれを渡しても 1（防具で減る）で、そのあと減らない。同じ tick の 2 回目は減らないが、返り値は true。前は効かなかった
+pub fn fire_tick(m: &mut Mob, t: &Tables, out: &mut Outbox) -> bool {
+    let ok = m.dead.is_none() && m.health > 0.0;
+    singe(m, 1.0, t, out);
+    ok
+}
+
+/// 焚き火に触れている（mod.rs から毎 tick）: 10 tick ごとに 1 と 0.05 を交互に受け、101 tick 目に壊れる
+/// （BDS 1.26.70.3 12/24 bp/KaroMc1・KaroSt1: 5 → 4.95 → 3.95 → 3.9 …。前は残った）
+pub fn prick(m: &mut Mob, t: &Tables, out: &mut Outbox) {
+    if m.dead.is_some() || m.health <= 0.0 || m.age < m.immune_until {
+        return;
+    }
+    let Some(st) = m.stand.as_mut() else { return };
+    st.light = !st.light;
+    let dmg = if st.light { 1.0 } else { 0.05 };
+    singe(m, dmg, t, out);
 }
 
 /// 着る場所（0 頭・1 胴・2 脚・3 足）。手に持たせる物は None。
@@ -346,7 +410,7 @@ pub fn replace(m: &mut Mob, slot: Slot, item: Option<Stack>, keep: bool, t: &Tab
     show(m, t, out);
     if let Some((name, y)) = snd {
         let p = [m.pos[0], m.pos[1] + h * y, m.pos[2]];
-        send_to(out, &m.viewers, &super::mob_sound(name, p, "minecraft:armor_stand"));
+        send_to(out, &m.viewers, &super::said(m, name, p));
     }
     Ok(())
 }
@@ -496,7 +560,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             };
             m.persistent = true;
             show(m, &shared.tables, out);
-            send_to(out, &m.viewers, &super::mob_sound("armor.equip_generic", c, "minecraft:armor_stand"));
+            send_to(out, &m.viewers, &super::said(m, "armor.equip_generic", c));
             if super::dbg() {
                 eprintln!("防具立て: {who} が {target} の {} に {held_name} を置く（あった物 {:?}）", slot.map(|i| ["頭", "胴", "脚", "足"][i]).unwrap_or("手"), old.as_ref().map(|o| shared.tables.name(o.id).to_string()));
             }

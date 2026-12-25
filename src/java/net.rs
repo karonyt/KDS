@@ -42,12 +42,20 @@ pub struct Joined {
     pub locale: String,
     pub skin_parts: u8,
     pub main_hand: i32,
+    /// 中継元が決めた XUID（中継されて来た人。proxy.rs）
+    pub xuid: Option<String>,
+    /// 中継（ロビーの KDS）を通って来た人。ほかの鯖への移動は中継元へ頼む
+    pub forwarded: bool,
 }
 
 pub enum ToMain {
     Ready(Box<Joined>),
     Packet(u64, Vec<u8>),
     Closed(u64, String),
+    /// 中継の行き先へつながった（本体はこの人を抜けさせてから proxy::start_pending を呼ぶ）
+    Switch(u64),
+    /// 中継の行き先へつなげなかった（理由）
+    SwitchFailed(u64, String),
 }
 
 /// 状態の一覧（ping）に出すもの（本体が書き換える）
@@ -146,19 +154,23 @@ impl Drop for OpenTicket {
 }
 
 /// 読む側（フレームを切り出す・復号・展開）
-struct Reader {
-    s: TcpStream,
-    buf: Vec<u8>,
-    pos: usize,
+pub(super) struct Reader {
+    pub(super) s: TcpStream,
+    pub(super) buf: Vec<u8>,
+    pub(super) pos: usize,
     cipher: Option<Cfb8>,
-    compressed: bool,
+    pub(super) compressed: bool,
     /// これを過ぎたら読まずに切る（入るまでの持ち時間）
-    deadline: Option<std::time::Instant>,
+    pub(super) deadline: Option<std::time::Instant>,
     /// 1 パケットの大きさの上限
-    max: usize,
+    pub(super) max: usize,
 }
 
 impl Reader {
+    /// 暗号なしで読む（中継の行き先へつないだ口）
+    pub(super) fn plain(s: TcpStream, deadline: Option<std::time::Instant>) -> Reader {
+        Reader { s, buf: vec![], pos: 0, cipher: None, compressed: false, deadline, max: 2 * 1024 * 1024 }
+    }
     fn fill(&mut self) -> io::Result<()> {
         if self.pos > 0 && self.pos == self.buf.len() {
             self.buf.clear();
@@ -202,7 +214,7 @@ impl Reader {
         Err(io::Error::new(io::ErrorKind::InvalidData, "長さが長すぎる"))
     }
     /// 1 パケット（番号 + 中身）
-    fn packet(&mut self) -> io::Result<Vec<u8>> {
+    pub(super) fn packet(&mut self) -> io::Result<Vec<u8>> {
         let len = self.varint()? as usize;
         if len == 0 || len > self.max {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("パケットの長さ {len}")));
@@ -305,7 +317,7 @@ fn write_by(s: &mut TcpStream, mut b: &[u8], limit: Duration) -> io::Result<()> 
     Ok(())
 }
 
-fn writer(mut s: TcpStream, rx: Receiver<WCmd>) {
+pub(super) fn writer(mut s: TcpStream, rx: Receiver<WCmd>) {
     let mut phase = 0u8;
     let mut threshold = -1;
     let mut cipher: Option<Cfb8> = None;
@@ -386,6 +398,8 @@ pub struct Ctx {
     pub status: Arc<Status>,
     pub to_main: Sender<ToMain>,
     pub next_id: std::sync::atomic::AtomicU64,
+    /// Java の人が入って来るとき、使う大きい表を先に読む（mod.rs の warmer。1 回だけ・別のスレッド）
+    pub warm: Box<dyn Fn() + Send + Sync>,
 }
 
 /// 待ち受けを始める（スレッド 1 本）。
@@ -602,7 +616,28 @@ fn conn(s: TcpStream, id: u64, addr: SocketAddr, ctx: &Ctx) -> io::Result<()> {
         login_disc("名前が正しくありません");
         return Err(io::Error::other("名前が正しくない"));
     }
-    let (uuid, name, props, online) = if ctx.status.online_mode {
+    (ctx.warm)();
+    // 中継の行き先（KARO_JAVA_BACKEND=1）: 中継元（ロビーの KDS）が確かめた人だけを入れる。Mojang の認証・暗号はしない
+    // （中継元が済ませている。中継元と行き先の間は内部の線）。名乗りは共有の秘密の HMAC で確かめる（proxy.rs）
+    let mut fwd_xuid: Option<String> = None;
+    let mut forwarded = false;
+    let mut addr = addr;
+    let (uuid, name, props, online) = if super::proxy::backend_mode() {
+        match super::proxy::accept_forward(&mut r, &tx, data, &name) {
+            Ok(f) => {
+                fwd_xuid = Some(f.xuid);
+                forwarded = true;
+                if let Some(a) = f.addr {
+                    addr = a;
+                }
+                (f.uuid, f.name, f.props, f.online)
+            }
+            Err(e) => {
+                login_disc("このサーバーへは直接入れません。ロビーから移動してください");
+                return Err(e);
+            }
+        }
+    } else if ctx.status.online_mode {
         let (key, der) = rsa_key();
         let mut token = [0u8; 4];
         getrandom::fill(&mut token).ok();
@@ -672,11 +707,116 @@ fn conn(s: TcpStream, id: u64, addr: SocketAddr, ctx: &Ctx) -> io::Result<()> {
             break;
         }
     }
+    let cfg = configure(&mut r, &tx, data, &uuid, &name, &host, port, Cfg::default())?;
+    let link = super::proxy::register(super::proxy::Info {
+        id,
+        tx: tx.clone(),
+        name: name.clone(),
+        uuid,
+        props: props.clone(),
+        online,
+        addr,
+        hs_host: host.clone(),
+        hs_port: port,
+        proto,
+        xuid: fwd_xuid.clone().unwrap_or_default(),
+        cfg: cfg.clone(),
+    });
+    // 抜けたら中継の行き先も閉じる
+    struct Unlink(u64);
+    impl Drop for Unlink {
+        fn drop(&mut self) {
+            super::proxy::client_closed(self.0);
+        }
+    }
+    let _unlink = Unlink(id);
+    if forwarded {
+        super::proxy::mark_forwarded(id, true);
+    }
+    r.deadline = None;
+    r.s.set_read_timeout(Some(Duration::from_secs(40)))?;
+    let joined = |cfg: &Cfg, xuid: Option<String>| {
+        Box::new(Joined {
+            id,
+            name: name.clone(),
+            uuid,
+            online,
+            props: props.clone(),
+            tx: tx.clone(),
+            addr,
+            view: cfg.view.clamp(2, 32),
+            locale: cfg.locale.clone(),
+            skin_parts: cfg.skin_parts,
+            main_hand: cfg.main_hand,
+            xuid,
+            forwarded,
+        })
+    };
+    ctx.to_main.send(ToMain::Ready(joined(&cfg, fwd_xuid.clone()))).map_err(|_| io::Error::other("本体が止まった"))?;
+    loop {
+        let p = r.packet()?;
+        match super::proxy::from_client(&link, p) {
+            super::proxy::Fwd::Main(p) => {
+                if ctx.to_main.send(ToMain::Packet(id, p)).is_err() {
+                    return Ok(());
+                }
+            }
+            super::proxy::Fwd::Done => {}
+            super::proxy::Fwd::Rejoin => {
+                // 行き先からこのサーバーへ戻ってきた: configuration をもう一度ここで済ませて、本体へ入れ直す
+                r.deadline = Some(std::time::Instant::now() + JOIN_DEADLINE);
+                let prev = super::proxy::cfg_of(&link);
+                let cfg = configure(&mut r, &tx, data, &uuid, &name, &host, port, prev)?;
+                r.deadline = None;
+                r.s.set_read_timeout(Some(Duration::from_secs(40)))?;
+                super::proxy::set_local(&link, cfg.clone());
+                let x = super::proxy::xuid_of(&link);
+                ctx.to_main.send(ToMain::Ready(joined(&cfg, (!x.is_empty()).then_some(x)))).map_err(|_| io::Error::other("本体が止まった"))?;
+            }
+        }
+    }
+}
+
+/// configuration で決まったこと（クライアントの設定）
+#[derive(Clone)]
+pub(super) struct Cfg {
+    pub view: i32,
+    pub locale: String,
+    pub skin_parts: u8,
+    pub main_hand: i32,
+    /// 最後に来た CLIENT_INFORMATION の中身（番号の後ろ。中継の行き先へそのまま渡す）
+    pub client_info: Option<Vec<u8>>,
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        Cfg { view: 8, locale: "en_us".into(), skin_parts: 0x7f, main_hand: 1, client_info: None }
+    }
+}
+
+/// CLIENT_INFORMATION の中身を読む（configuration・play で同じ形）
+pub(super) fn read_client_info(cfg: &mut Cfg, body: &[u8]) {
+    let mut rd = R::new(body);
+    if let Ok(l) = rd.string() {
+        cfg.locale = l;
+    }
+    cfg.view = rd.i8_or(cfg.view);
+    let _chat = rd.varint();
+    let _colors = rd.bool();
+    cfg.skin_parts = rd.u8().unwrap_or(cfg.skin_parts);
+    cfg.main_hand = rd.varint().unwrap_or(cfg.main_hand);
+    cfg.client_info = Some(body.to_vec());
+}
+
+/// configuration（入ったとき・中継の行き先から戻ってきたとき）。FINISH_CONFIGURATION の返事まで
+#[allow(clippy::too_many_arguments)]
+fn configure(r: &mut Reader, tx: &Sender<WCmd>, data: &'static JavaData, uuid: &[u8; 16], name: &str, host: &str, port: u16, init: Cfg) -> io::Result<Cfg> {
+    let send = |w: W| {
+        let _ = tx.send(WCmd::Pkt(w.finish()));
+    };
+    let uuid = *uuid;
+    let mut cfgv = init;
     // configuration
-    let mut view = 8;
-    let mut locale = String::from("en_us");
-    let mut skin_parts = 0x7f;
-    let mut main_hand = 1;
     {
         let mut w = pk(data, "configuration", "CLIENTBOUND_CUSTOM_PAYLOAD");
         w.string("minecraft:brand");
@@ -707,12 +847,7 @@ fn conn(s: TcpStream, id: u64, addr: SocketAddr, ctx: &Ctx) -> io::Result<()> {
             let _ = tx.send(WCmd::Phase(2));
         }
         if pid == cfg("SERVERBOUND_CLIENT_INFORMATION") {
-            locale = rd.string()?;
-            view = rd.i8_or(8);
-            let _chat = rd.varint();
-            let _colors = rd.bool();
-            skin_parts = rd.u8().unwrap_or(0x7f);
-            main_hand = rd.varint().unwrap_or(1);
+            read_client_info(&mut cfgv, &p[rd.off..]);
         } else if pid == cfg("SERVERBOUND_SELECT_KNOWN_PACKS") {
             // クライアントが minecraft:core の同じ版を持っていなければ、中身なしの RegistryData は読めない
             let n = rd.varint()?;
@@ -736,7 +871,7 @@ fn conn(s: TcpStream, id: u64, addr: SocketAddr, ctx: &Ctx) -> io::Result<()> {
             let _ = tx.send(WCmd::Pkt(super::config_tags_packet().clone()));
             // Java 用のリソースパック（あれば）。読み込みの返事が来るまで FINISH_CONFIGURATION を待つ（バニラと同じ）
             if let Some(p) = super::rpack::get() {
-                let url = super::rpack::url(p, &host, port);
+                let url = super::rpack::url(p, host, port);
                 let _ = tx.send(WCmd::Pkt(super::rpack::push_packet(data, p, &url)));
                 pack_wait = Some(std::time::Instant::now());
                 // 待つ間も切られないように keep_alive を送る（読む側は止まっているので別のスレッドで）
@@ -777,17 +912,7 @@ fn conn(s: TcpStream, id: u64, addr: SocketAddr, ctx: &Ctx) -> io::Result<()> {
         } else if pid == cfg("SERVERBOUND_KEEP_ALIVE") || pid == cfg("SERVERBOUND_CUSTOM_PAYLOAD") || pid == cfg("SERVERBOUND_PONG") || pid == cfg("SERVERBOUND_RESOURCE_PACK") {
         }
     }
-    r.deadline = None;
-    r.s.set_read_timeout(Some(Duration::from_secs(40)))?;
-    ctx.to_main
-        .send(ToMain::Ready(Box::new(Joined { id, name, uuid, online, props, tx: tx.clone(), addr, view: view.clamp(2, 32), locale, skin_parts, main_hand })))
-        .map_err(|_| io::Error::other("本体が止まった"))?;
-    loop {
-        let p = r.packet()?;
-        if ctx.to_main.send(ToMain::Packet(id, p)).is_err() {
-            return Ok(());
-        }
-    }
+    Ok(cfgv)
 }
 
 trait ReadI8 {

@@ -279,7 +279,7 @@ pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions:
                     }
                 };
                 if let Some((_, snd)) = a.sounds.iter().find(|s| lv >= s.0) {
-                    send_to(out, &mb.viewers, &mob_sound(snd, mb.eye(), &mb.def().id));
+                    send_to(out, &mb.viewers, &said(mb, snd, mb.eye()));
                 }
             }
         }
@@ -290,7 +290,7 @@ pub fn tick(m: &mut Mobs, sp: &Spots, sc: &mut Sculk, shared: &Shared, sessions:
             }
             let d2: f32 = (0..3).map(|i| (mb.pos[i] - v.pos[i]).powi(2)).sum();
             if d2 <= 16.0 * 16.0 && !muffled(shared, v.dim, v.pos, mb.eye()) {
-                newmob::warden_hear(mb, v.pos, v.by, v.kind == VKind::Projectile);
+                newmob::warden_hear(mb, v.pos, v.by, v.kind == VKind::Projectile, out);
             }
         }
         // アレイは音符ブロックを好きになる（16 以内・30 秒）

@@ -7,7 +7,8 @@
 //! - 傷の出来事（2）・体力の知らせ・吹き飛びは送らない。武器はふつうに傷む。知らせは変わった項目だけ、殴った次の tick から。
 //! - クリエイティブは 1 回で消える（何も落とさない。mod.rs の creative_break）。
 //!
-//! 爆発・矢・火など、殴る以外の傷は前のまま（体力で数える。BDS では測っていない）。
+//! 人が殴ったとき以外の傷（爆発・矢・火・applyDamage）も、同じ丈夫さから同じ割合で引く（BDS 1.26.70.3 12/24 bp/KaroFw1・KaroMc1・KaroTn4:
+//! applyDamage 1 を毎 tick でボート 5 回・トロッコ 6 回、矢はボート 1 本・トロッコ 2 本。爆発は傷 5.5 でトロッコが壊れ 4.8 で残る）。無敵時間は無い。
 
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 const FULL: f32 = 40.0;
 
-/// 人が殴った。壊れるなら体力を 0 にする（後始末は on_death）。
+/// 傷を受けた。壊れるなら体力を 0 にする（後始末は on_death）。
 pub(super) fn hit(m: &mut Mob, dmg: f32) {
     let boat = m.def().vehicle == Some(defs::VehicleKind::Boat);
     let x = &mut m.ai.x;
@@ -29,6 +30,25 @@ pub(super) fn hit(m: &mut Mob, dmg: f32) {
         m.health = 0.0;
     }
     ACTIVE.store(true, Ordering::Relaxed);
+}
+
+/// 火・溶岩・サボテンに触れている乗り物が 1 tick に受ける傷。BDS 1.26.70.3 12/24 bp/KaroMc1 で壊れるまでの tick から:
+/// 火 3・魂の火 2（どちらも同じ）・溶岩はボート 1 とトロッコ 3・サボテンの横はボート 2 とトロッコ 4。焚き火・マグマ・ベリー・ウィザーローズは傷まない。
+pub(super) fn touch_damage(boat: bool, what: Touch) -> f32 {
+    match (what, boat) {
+        (Touch::Fire(f), _) => f + 1.0,
+        (Touch::Lava, true) => 4.0,
+        (Touch::Lava, false) => 2.0,
+        (Touch::Cactus, true) => 2.5,
+        (Touch::Cactus, false) => 1.4,
+    }
+}
+
+pub(super) enum Touch {
+    /// 火の傷（火 1・魂の火 2）
+    Fire(f32),
+    Lava,
+    Cactus,
 }
 
 pub(super) fn tick(m: &mut Mobs, out: &mut Outbox) {
@@ -124,20 +144,27 @@ pub(super) fn water_top(t: &mut Terrain, sh: &Shared, pos: [f32; 3]) -> Option<f
     Some((y + 1) as f32)
 }
 
-/// 水に浮くボートの上下（top = water_top）。沈んでいれば深さに合わせて上へ、水面より上なら落ちる。水面のそばで止める。
+/// 水面のブロックの上面（top = water_top）から、ボートの底までの深さ。浮いて止まる所は 0.375
+pub(super) fn draught(m: &Mob, top: f32) -> f32 {
+    top - (m.pos[1] - 0.375)
+}
+
+/// 水に浮くボートの上下（top = water_top）。横の抵抗は動く前に掛ける（mod.rs の afloat）。
+/// BDS 1.26.70.3 で毎 tick の位置を測った（12/24 bp/KaroAs1・KaroAs2）: 速さは毎 tick 0.98 ×（速さ − 0.04 + 0.3 ×（目標 − 速さ））。
+/// 目標は、深い所と沈んでいる間は 0.21（1 tick に 0.072 ずつ上がる）、水面に近づくと 0.17 → 0.13 と下がって止まる。
+/// 底が水面から 0.24 入るまでは宙と同じに落ちるので、3 上から落とすと 0.9 ほど潜ってから、2 秒かけて浮く。前は 1 tick に 0.2 で浮き上がった。
+/// BDS のボートは止まったあとも波で ±0.04 揺れ続ける。位置を送り続けることになるので、ここでは止める
 pub(super) fn float(m: &mut Mob, top: f32) {
-    let dy = top - m.pos[1];
-    if dy > 0.0 {
-        m.vel[1] = m.vel[1] * 0.5 + (dy * 0.3).min(0.1);
-    } else {
-        m.vel[1] = (m.vel[1] - 0.04) * 0.5;
+    let low = draught(m, top);
+    let v = m.vel[1];
+    if low < 0.35 {
+        m.vel[1] = (v - 0.04) * 0.98;
+        return;
     }
-    // 水面に着いた: ぴったり置いて止める（毎 tick 揺れて位置を送り続けない）
-    if dy.abs() < 0.03 && m.vel[1].abs() < 0.04 {
+    let goal = if v < -0.01 || low > 0.93 { 0.21 } else { (0.1333 + 0.0585 * (low - 0.375)).max(0.0897 + 0.0985 * low).min(0.21) };
+    m.vel[1] = (v - 0.04 + 0.3 * (goal - v)) * 0.98;
+    if (low - 0.375).abs() < 0.01 && m.vel[1].abs() < 0.003 {
         m.pos[1] = top;
         m.vel[1] = 0.0;
     }
-    // 水の上を滑る（横の抵抗。陸の 0.546 よりよく滑る。BDS とは比べていない）
-    m.vel[0] *= 0.9;
-    m.vel[2] *= 0.9;
 }

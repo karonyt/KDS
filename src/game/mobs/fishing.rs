@@ -49,6 +49,30 @@ pub struct Hook {
     until_lured: i32,
     until_hooked: i32,
     nibble: i32,
+    /// 寄ってくる魚のいる向き（度。Java の FishingHook.fishAngle）
+    fish_angle: f32,
+    /// この tick の、浮きのまわりの水の動き（Java の人に見せる: java/ents.rs）
+    pub(crate) stir: Option<Stir>,
+}
+
+/// 浮きのまわりの水の動き。Java はサーバーが粒を送る（26.3 の FishingHook.catchingFish を javap で確かめた）。統合版は ActorEvent 11 を
+/// 受けたクライアントが泡を描く
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Stir {
+    /// 寄ってくる魚: 水面の所・浮きから見た向き（sin・cos）・泡も出すか
+    Fish([f32; 3], [f32; 2], bool),
+    /// 魚を待つ間のしぶき: 水面の所・粒の数
+    Splash([f32; 3], i32),
+}
+
+/// 待つ間のしぶきの出やすさ（残り 60 tick から増える）
+fn splash_odds(left: i32) -> f32 {
+    0.15 + match left {
+        ..20 => (20 - left) as f32 * 0.05,
+        20..40 => (40 - left) as f32 * 0.02,
+        40..60 => (60 - left) as f32 * 0.01,
+        _ => 0.0,
+    }
 }
 
 fn add_packet(h: &Hook) -> Vec<u8> {
@@ -77,8 +101,28 @@ fn add_packet(h: &Hook) -> Vec<u8> {
 
 /// 浮きが生き物に当たる広さ（相手の箱をこれだけ広げる）
 const HOOK_MARGIN: f32 = 0.3;
-/// 巻いて引き寄せるときの上向きの速さ
-const PULL_UP: f32 = 0.32;
+
+/// 巻いて引き寄せる速さ: 持ち主の体の中ほど（足 + 1.62 + 0.9）から相手の位置（人は目の高さ・モブは足）までの差 × 0.1 と、上へ √(その長さ) × 0.08。
+/// BDS 1.26.70.3（12/25 par/bp/KaroRod1）: 6 ブロック先の人 (0, .152314, −.6)・8.069 ブロック先の人 (0, .162085, −.806902)・
+/// 前に測った 7.1 ブロック先の地面の豚 上へ .32（次の tick は .24・.15）が、3 つともこの式で合う。前は上へいつも .32 で、人は本家の倍くらい浮いていた
+fn pull_speed(owner_feet: [f32; 3], target: [f32; 3]) -> [f32; 3] {
+    let v = [(owner_feet[0] - target[0]) * 0.1, (owner_feet[1] + 1.62 + 0.9 - target[1]) * 0.1, (owner_feet[2] - target[2]) * 0.1];
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    [v[0], v[1] + l.sqrt() * 0.08, v[2]]
+}
+
+/// 浮きが当たった人 p が赤くなって吹き飛ぶか。PvP が切れている相手・クリエイティブの相手は、浮きが掛かるだけ
+/// （BDS 1.26.70.3・12/25 par/bp/KaroRod1: gamerule pvp false とクリエイティブは傷 0 回・動かない。巻けばどちらも引かれる。#1639）
+fn strikes(shared: &Shared, sessions: &HashMap<ConnId, Session>, owner: ConnId, p: ConnId) -> bool {
+    let (Some(o), Some(t)) = (sessions.get(&owner), sessions.get(&p)) else { return false };
+    matches!(t.game_mode, 0 | 2) && (owner == p || crate::game::combat::pvp_allowed_by(shared, o, t, "projectile"))
+}
+
+/// KARO_ROD_PASS_PLAYERS=1（server.properties の rod-pass-players）の鯖では、吹き飛ばせない相手を浮きがすり抜ける（矢・雪玉と同じ。掛からないので引けない）
+fn pass_players() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("KARO_ROD_PASS_PLAYERS").is_ok_and(|v| v == "1" || v == "true"))
+}
 
 /// 浮きがひっかけた相手（SetActorData の 6 = 相手の id。BDS 1.26.70.3 は当たった tick に送る。糸が相手につながって見える）
 fn hooked_data(hook: u64, target: i64) -> Vec<u8> {
@@ -156,6 +200,8 @@ pub fn use_rod(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sha
         until_lured: 0,
         until_hooked: 0,
         nibble: 0,
+        fish_angle: 0.0,
+        stir: None,
     };
     send_to(out, &h.viewers, &add_packet(&h));
     // 音は 2 つ（どちらも浮きの種類つき）: disappeared は 0.9 上・throw は出た所
@@ -208,10 +254,8 @@ fn reel_hook(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, share
         State::HookedMob(m) => {
             // 引かれないもの（吹き飛びにくさ 1 以上・飛び道具のダメージを止める damage_sensor。#1576 のゲート）は動かさない（耐久は減る）
             if let Some(mb) = ents.mobs.list.get_mut(&m).filter(|mb| can_pull(mb)) {
-                let d = [owner_pos[0] - mb.pos[0], owner_pos[1] - mb.pos[1], owner_pos[2] - mb.pos[2]];
-                // 引く力 = 差 × 0.1、上へ 0.32（BDS 1.26.70.3: 7.1 ブロック先の地面の豚を巻くと、上へ 0.32・0.24・0.15… と動く。
-                // KDS は速さをそのまま最初の tick に動くので 0.32。前は差 × 0.1 だけで、ほとんど浮かなかった）
-                mb.vel = [mb.vel[0] + d[0] * 0.1, d[1] * 0.1 + PULL_UP, mb.vel[2] + d[2] * 0.1];
+                let d = pull_speed(owner_pos, mb.pos);
+                mb.vel = [mb.vel[0] + d[0], d[1], mb.vel[2] + d[2]];
                 mb.on_ground = false;
                 let v = mb.vel;
                 send_to(out, &mb.viewers, &pk::set_actor_motion(mb.rid, v, 0));
@@ -220,8 +264,7 @@ fn reel_hook(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, share
         }
         State::HookedPlayer(p) => {
             if let Some(o) = sessions.get_mut(&p) {
-                let d = [owner_pos[0] - o.position[0], owner_pos[1] - (o.position[1] - 1.62), owner_pos[2] - o.position[2]];
-                let v = [d[0] * 0.1, d[1] * 0.1 + PULL_UP, d[2] * 0.1];
+                let v = pull_speed(owner_pos, o.position);
                 let tick = o.client_tick;
                 o.queue(pk::set_actor_motion(o.runtime_id, v, tick));
             }
@@ -344,6 +387,7 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
     let now = *tick;
     for h in hooks.values_mut() {
         h.age += 1;
+        h.stir = None;
         // 持ち主が竿を持っていて、32 ブロック以内か
         let owner = sessions.get(&h.owner).filter(|s| s.state == crate::game::session::State::InGame && !s.dead && s.dim == h.dim);
         let ok = owner.is_some_and(|s| {
@@ -401,6 +445,9 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                         if s.state != crate::game::session::State::InGame || s.dead || s.game_mode == 6 || s.dim != h.dim || (id == h.owner && h.age < 5) {
                             continue;
                         }
+                        if pass_players() && !strikes(shared, sessions, h.owner, id) {
+                            continue;
+                        }
                         let f = [s.position[0], s.position[1] - 1.62, s.position[2]];
                         // 相手の箱を 0.3 広げて見る（Java の ProjectileUtil と同じ。前は 0.1 で、ひっかけにくかった）
                         if (p[0] - f[0]).abs() < 0.3 + HOOK_MARGIN && (p[2] - f[2]).abs() < 0.3 + HOOK_MARGIN && p[1] > f[1] - HOOK_MARGIN && p[1] < f[1] + 1.8 + HOOK_MARGIN {
@@ -415,9 +462,9 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                         stop = Some((p, State::HookedMob(r)));
                         break 'walk;
                     }
-                    for bx in terrain.boxes(shared, b) {
+                    for bx in terrain.clip(shared, b).iter() {
                         let l = [p[0] - b[0] as f32, p[1] - b[1] as f32, p[2] - b[2] as f32];
-                        if l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5] {
+                        if l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5] && !super::thrown::over(bx, b, h.pos, h.vel) {
                             // 止まる所 = 道すじが箱に入る点（BDS 1.26.70.3: 床なら床の高さちょうど）。
                             // 分からないときは、上から落ちたら上面に、横からなら少し手前に
                             let back = 0.15 / speed.max(0.01);
@@ -522,6 +569,14 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                             if rng.below(4) == 0 {
                                 events.push((h.rid, pk::actor_event(h.rid, 11, 0)));
                             }
+                            // Java の人には、残りの tick の 1/10 の遠さから、ふらつきながら浮きへ近づく魚の航跡を見せる
+                            h.fish_angle += (rng.f32() - rng.f32()) * 9.188;
+                            let (sin, cos) = h.fish_angle.to_radians().sin_cos();
+                            let far = h.until_hooked as f32 * 0.1;
+                            let at = [h.pos[0] + sin * far, b[1] as f32 + 1.0, h.pos[2] + cos * far];
+                            if terrain.is_water(shared, [at[0].floor() as i32, b[1], at[2].floor() as i32]) {
+                                h.stir = Some(Stir::Fish(at, [sin, cos], rng.f32() < 0.15));
+                            }
                         } else {
                             // かかった: 浮きが沈み、泡としぶき
                             h.vel[1] -= 0.4 * (0.6 + rng.f32() * 0.4);
@@ -537,7 +592,16 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                         }
                     } else if h.until_lured > 0 {
                         h.until_lured -= k;
+                        if rng.f32() < splash_odds(h.until_lured) {
+                            let (sin, cos) = (rng.f32() * std::f32::consts::TAU).sin_cos();
+                            let far = 2.5 + rng.f32() * 3.5;
+                            let at = [h.pos[0] + sin * far, b[1] as f32 + 1.0, h.pos[2] + cos * far];
+                            if terrain.is_water(shared, [at[0].floor() as i32, b[1], at[2].floor() as i32]) {
+                                h.stir = Some(Stir::Splash(at, 2 + rng.below(2)));
+                            }
+                        }
                         if h.until_lured <= 0 {
+                            h.fish_angle = rng.f32() * 360.0;
                             h.until_hooked = rng.range(20, 80);
                         }
                     } else {
@@ -571,13 +635,15 @@ pub(super) fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId,
                     mb.flinch(&hit, out);
                 }
             }
-            State::HookedPlayer(p) => {
+            State::HookedPlayer(p) if strikes(shared, sessions, owner, p) => {
                 let name = sessions.get(&owner).map(|s| s.identity.display_name.clone());
                 if let Some(s) = sessions.get_mut(&p) {
                     let src = crate::game::survival::Source { key: "death.attack.thrown", armour: true, resistance: true, fire: false, attacker: name };
-                    crate::game::survival::hurt(s, shared, 0.0001, src);
-                    let pkt = pk::set_actor_motion(s.runtime_id, [v[0] / l * 0.4, 0.3, v[2] / l * 0.4], 0);
-                    out.broadcast(sessions, &pkt, None);
+                    // アドオンが断った傷・傷を受けない人は、赤くも飛びもしない（12/25 #1639。浮きは掛かったまま＝本家と同じ）
+                    if crate::game::survival::hurt(s, shared, 0.0001, src) > 0.0 {
+                        let pkt = pk::set_actor_motion(s.runtime_id, [v[0] / l * 0.4, 0.4, v[2] / l * 0.4], 0);
+                        out.broadcast(sessions, &pkt, None);
+                    }
                 }
             }
             _ => {}
@@ -662,6 +728,15 @@ mod tests {
     use crate::game::items::Tables;
 
     /// 釣りの表: 古い名前（fish・clownfish・waterlily・dye）も今の物になる・宝釣り III で宝が増える・宝の弓/本はエンチャント付き
+    /// 巻いて引く速さ（BDS 1.26.70.3 の SetActorMotion と同じ数）
+    #[test]
+    fn pull_as_bds() {
+        let near = |a: [f32; 3], b: [f32; 3], e: f32| assert!((0..3).all(|i| (a[i] - b[i]).abs() < e), "{a:?} {b:?}");
+        near(pull_speed([5.5, 100.0, 0.5], [5.5, 101.62, 6.5]), [0.0, 0.152_313_56, -0.6], 1e-5);
+        near(pull_speed([5.5, 100.0, 0.5], [5.5, 101.62, 8.569_016]), [0.0, 0.162_084_79, -0.806_901_6], 1e-5);
+        near(pull_speed([0.0, 0.0, 0.0], [0.0, 0.0, 7.1]), [0.0, 0.32, -0.71], 0.003);
+    }
+
     #[test]
     fn fishing_loot() {
         let t = Tables::load(&crate::data::vanilla_items());

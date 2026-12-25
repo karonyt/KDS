@@ -6,7 +6,52 @@
 //!
 //! 表は ravager.json の breakable_blocks（古い名前）を今の名前へ広げたもの（leaves → *_leaves、red_flower → 花、double_plant → 背の高い草花 など）。
 
+use super::ai::{self, Ctx};
 use super::*;
+
+// ---- 噛みつき（minecraft:behavior.delayed_attack: attack_duration 0.75・hit_delay_pct 0.5・reach_multiplier 1.5） ----
+// BDS 1.26.70.3（12/24 bp/KaroSn1）: 届く所へ来た tick に印 85（DelayedAttack。look.rs）と attack.strong（足元）。5 tick ほど立ち止まり、
+// 7 tick 目に当てて（ActorEvent 4・attack・傷）、また相手へ歩き出す。印は 15 tick で下り、次は前の始めから 31 tick 後（more.rs の melee_cd）。
+// 前は溜めが無く、体が触れるほど近づいた tick に当てていた
+
+/// x.st: 噛みつきの途中（x.until = 始めた時）
+const BITE: u8 = 1;
+const BITE_LEN: u64 = 15;
+const BITE_HIT: u64 = 7;
+const BITE_STOP: u64 = 5;
+
+/// 噛みつきの途中か（印 85）
+pub(super) fn biting(m: &Mob) -> bool {
+    m.ai.x.st == BITE && m.age < m.ai.x.until + BITE_LEN
+}
+
+/// 狙っている相手がいる間（ai::think から、毎 tick）
+pub(super) fn fight(m: &mut Mob, c: &mut Ctx, p: &PlayerView) {
+    let d = m.def();
+    m.ai.look_at = Some(p.eye);
+    // 届く所: 足元どうしの距離の 2 乗 ≤ (幅 × 1.5)² + 相手の幅（reach_multiplier の式）。人には 3.03（BDS は 2.83 で始めた）
+    let near = ai::dist2(m.pos, p.feet) <= (d.width * 1.5).powi(2) + p.half * 2.0;
+    if biting(m) {
+        let t = m.age - m.ai.x.until;
+        if t == BITE_HIT && near {
+            c.actions.push(Action::Melee { mob: m.rid, target: p.id, dmg: d.attack });
+        }
+        if t < BITE_STOP {
+            m.ai.goal = None;
+            m.ai.path.clear();
+            return;
+        }
+    } else if near && m.ai.attack_cd == 0 && d.attack > 0.0 && ai::sees(c, m.eye(), p.eye) {
+        m.ai.x.st = BITE;
+        m.ai.x.until = m.age;
+        m.ai.attack_cd = more::melee_cd(m);
+        c.actions.push(Action::Noise { mob: m.rid, name: "attack.strong", at: m.pos, named: true });
+        m.ai.goal = None;
+        m.ai.path.clear();
+        return;
+    }
+    ai::go_to(m, c, p.feet, d.melee_speed);
+}
 
 /// 壊せるブロック（短い名前）
 pub fn breakable(n: &str) -> bool {

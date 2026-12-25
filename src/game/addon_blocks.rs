@@ -141,6 +141,7 @@ impl Block {
             xp: [0, 0],
             solid: [full; 6],
             boxes,
+            clip: None,
             item_speeds: p.item_speeds.clone().unwrap_or_default(),
         }
     }

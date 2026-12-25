@@ -216,6 +216,8 @@ pub(super) fn think(m: &mut Mob, c: &mut super::ai::Ctx, target: Option<PlayerVi
             // 狙い始めの 1 回目はすぐ。2 回目からは 10〜20 秒ごとに試し、7 回に 1 回だけ急降下する（下の BDS の測り）
             if std::mem::take(&mut f.first) || c.rng.next() % 7 == 0 {
                 f.swoop = true;
+                // 急降下の始めに鳴く（BDS 1.26.70.3 12/24 bp/KaroFl1: 3 体とも、狙い始めの mob.warning と同じ tick に swoop。体の真ん中）
+                c.actions.push(Action::Noise { mob: m.rid, name: "swoop", at: m.center(), named: true });
                 set_anchor_above(&mut f, p, c);
                 f.to = [p.feet[0], p.feet[1] + 0.9, p.feet[2]];
             } else {

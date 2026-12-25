@@ -237,24 +237,18 @@ pub fn may_use_on(s: &mut Session, shared: &Shared, pos: [i32; 3], face: u8, cli
     if name == "minecraft:scaffolding" && s.inv.held().is_some_and(|h| shared.tables.name(h.id) == "minecraft:scaffolding") {
         return true;
     }
-    // 見えない面（裏の面）: 目が面の外側にいるか（1 ブロックの余裕）
-    let (axis, sign, plane) = match face {
-        0 => (1, -1.0, pos[1] as f32),
-        1 => (1, 1.0, pos[1] as f32 + 1.0),
-        2 => (2, -1.0, pos[2] as f32),
-        3 => (2, 1.0, pos[2] as f32 + 1.0),
-        4 => (0, -1.0, pos[0] as f32),
-        _ => (0, 1.0, pos[0] as f32 + 1.0),
+    // 見えない面（裏の面）は断らない。押しっぱなしの続けて置く動き（ジャンプブリッジ・置き補助。タッチ/コントローラーも）は、直前に置いた
+    // ブロックの「向こう側の面」へ送ってくる。横の面は 12/14 から受けていた（本番「ブロックが置いて見えて消える」）。下の面も同じ:
+    // 12/24 Earth の記録で、土を下へ続けて置く人の 2 つ目（置いたばかりのブロックの下の面）を断っていた（45 分に 4 回・2 人）。
+    // 壁越しは下の line_blocked が見る
+    let (axis, plane) = match face {
+        0 => (1, pos[1] as f32),
+        1 => (1, pos[1] as f32 + 1.0),
+        2 => (2, pos[2] as f32),
+        3 => (2, pos[2] as f32 + 1.0),
+        4 => (0, pos[0] as f32),
+        _ => (0, pos[0] as f32 + 1.0),
     };
-    // 横の面（axis が縦でない）は、目が面の内側にいても受ける。ジャンプブリッジ・長押しの連続置き・置き補助（タッチ/コントローラー）は、
-    // 足元や前の空中のブロックの「向こう側の面」へ送ってくる（12/14 本番「ブロックが置いて見えて消える」。壁越しは下の line_blocked が見る）。
-    // 上下の面は今までどおり（目から 1 ブロックの余裕）
-    let margin = if axis == 1 { 1.0 } else { reach(s) + 1.0 };
-    if eyes.iter().all(|e| (e[axis] - plane) * sign < -margin) {
-        let eye = s.position;
-        flag(s, "見えない面への設置", format_args!("{:?} 面 {face}・目 {:?}", pos, eye.map(|v| (v * 10.0).round() / 10.0)));
-        return !enforce;
-    }
     // 壁越し: 目から当てた点までの線が、丸ごとの不透明なブロックの中を通る
     let ok_click = click.iter().all(|v| (-0.01..=1.01).contains(v));
     let mut at = if ok_click { [pos[0] as f32 + click[0], pos[1] as f32 + click[1], pos[2] as f32 + click[2]] } else { [pos[0] as f32 + 0.5, pos[1] as f32 + 0.5, pos[2] as f32 + 0.5] };

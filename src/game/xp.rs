@@ -6,6 +6,7 @@
 //! - 寄る相手はオーブごとに決まった間隔（12〜61 tick。番号順にずれる）で探す。天井・床・壁の向こうは、相手が決まってから拾う
 //! - 寄り方は pull と ZONE
 
+use super::entities::Dig;
 use super::players::Outbox;
 use super::session::{Session, Shared, State};
 use crate::nethernet::server::ConnId;
@@ -334,6 +335,15 @@ impl Orbs {
                 gone.push(o.rid);
                 continue;
             }
+            // 火・魂の火・溶岩に触れると 1 tick で消える（fluid_push::burns。BDS 1.26.70.3 12/24 bp/KaroAs2。サボテン・焚き火・マグマブロックでは残る）。前はどれでも残った
+            if let Some(w) = world {
+                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                let (lo, hi) = ([o.pos[0] - XP_HALF, o.pos[1], o.pos[2] - XP_HALF], [o.pos[0] + XP_HALF, o.pos[1] + 2.0 * XP_HALF, o.pos[2] + XP_HALF]);
+                if super::fluid_push::burns(shared, &mut get, lo, hi) > 0.0 {
+                    gone.push(o.rid);
+                    continue;
+                }
+            }
             // 寄る相手を探す（生きていて目から 8 ブロック以内、いちばん近い人。BDS は足元の 9 上＝目から 7.4 のオーブも寄ってくる）
             let alive = |s: &Session| s.state == State::InGame && !s.dead && s.game_mode != 6 && s.dim == o.dim;
             let near = |s: &Session| near_to(o.pos, s);
@@ -350,6 +360,40 @@ impl Orbs {
                     o.vel[i] += p[i];
                 }
             }
+            // ブロックに埋まったオーブ（ブロックを置かれた・ピストンで押された）は、落ちている物と同じに外へ出す（entities.rs の dig_out）。
+            // BDS 1.26.70.3 12/25 bp/KaroAs4: 横は物と同じ（−0.25 → −0.625）。四方がふさがっていれば 2 tick おいて、1 tick に上の面までの残りの 1/4 ずつ
+            // 上がる（石で 0.25・0.438・0.578 …。物の 0.272・0.477 とは違う）。焚き火などでは動かない。前は埋まったままだった
+            let mut buried = false;
+            if let Some(w) = world {
+                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                buried = super::fluid_push::box_hits(shared, &mut get, o.pos, XP_HALF, o.pos[1], 2.0 * XP_HALF);
+                if buried {
+                    let mut get = |q: [i32; 3]| {
+                        let r = get(q);
+                        if super::entities::is_arm(shared, r) || super::mobs::physics::is_moving(shared, r) { shared.air } else { r }
+                    };
+                    match super::entities::dig_out(shared, &mut get, [o.pos[0], o.pos[1] + XP_HALF, o.pos[2]]) {
+                        Some(Dig::To(q)) => {
+                            o.pos = [q[0], q[1] - XP_HALF, q[2]];
+                            (o.vel[0], o.vel[2]) = (0.0, 0.0);
+                            buried = false;
+                        }
+                        Some(Dig::Part(q)) => {
+                            o.pos = [q[0], q[1] - XP_HALF, q[2]];
+                            (o.vel[0], o.vel[2]) = (0.0, 0.0);
+                        }
+                        Some(Dig::Up(v)) => {
+                            let (ground, rest) = (std::mem::take(&mut o.on_ground), o.vel == [0.0; 3]);
+                            // v は 1/4 ×（残り + 0.25）。このあと重力の 0.04 が引かれるので、足しておく
+                            o.vel = [0.0, if ground { 0.0 } else { v - 0.0625 + 0.04 }, 0.0];
+                            if ground || rest {
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // 動く（空中と地面は落ちている物と同じ。水の中は流れに押されて浮く＝src/game/fluid_push.rs の orb_in_water）
             let wet = world.and_then(|w| {
                 let mut get = |p: [i32; 3]| super::fluid_push::merge(shared, w.layers_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or((shared.air, shared.air)));
@@ -360,14 +404,31 @@ impl Orbs {
                 Some((depth, f)) if depth > 0.0 || o.vel[1] < -0.02 => super::fluid_push::orb_in_water(&mut o.vel, depth, f),
                 _ => o.vel[1] -= 0.04,
             }
+            // クモの巣・粉雪の中では遅い（fluid_push::slowed）
+            let slow = world.and_then(|w| {
+                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                let (lo, hi) = ([o.pos[0] - XP_HALF, o.pos[1], o.pos[2] - XP_HALF], [o.pos[0] + XP_HALF, o.pos[1] + 2.0 * XP_HALF, o.pos[2] + XP_HALF]);
+                super::fluid_push::slowed(shared, &mut get, lo, hi)
+            });
+            if let Some(k) = slow {
+                o.vel = [o.vel[0] * k[0], o.vel[1] * k[1], o.vel[2] * k[0]];
+            }
             let mut np = [o.pos[0] + o.vel[0], o.pos[1] + o.vel[1], o.pos[2] + o.vel[2]];
             o.on_ground = false;
+            // ボーダーの柱で止まる（落ちている物と同じ。entities.rs）
+            let free = super::mobs::physics::border_stop(shared, [o.pos[0], o.pos[2]], XP_HALF, [o.vel[0], o.vel[2]]);
+            for (i, d) in [(0, free[0]), (2, free[1])] {
+                if d != o.vel[i] {
+                    np[i] = o.pos[i] + d;
+                    o.vel[i] = 0.0;
+                }
+            }
             // 横と上の当たり判定（壁・天井を抜けない）。前は下（床）しか見ておらず、人へ寄るときに壁を抜けていた（12/17 運営「経験値オーブが壁を貫通する」）。
             // もう埋まっているオーブ（ピストン・置かれたブロック）は止めない（落ちている物と同じ）
             if let Some(w) = world {
                 let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
                 let hits = |get: &mut dyn FnMut([i32; 3]) -> u32, c: [f32; 3]| super::fluid_push::box_hits(shared, &mut |q| get(q), c, XP_HALF, c[1], 2.0 * XP_HALF);
-                if !hits(&mut get, o.pos) {
+                if !buried {
                     if hits(&mut get, [np[0], o.pos[1], o.pos[2]]) {
                         np[0] = o.pos[0];
                         o.vel[0] = 0.0;
@@ -382,17 +443,14 @@ impl Orbs {
                     }
                 }
             }
-            if let Some(w) = world {
-                let (bx, bz) = (np[0].floor() as i32, np[2].floor() as i32);
-                for by in [np[1].floor() as i32, np[1].floor() as i32 - 1] {
-                    let h = w.block_at([bx, by, bz], &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-                    let top = shared.tables.boxes(h, shared.air).iter().map(|b| b[4]).fold(f32::MIN, f32::max);
-                    if top > f32::MIN && o.vel[1] <= 0.0 && np[1] < by as f32 + top && o.pos[1] >= by as f32 + top - 0.6 {
-                        np[1] = by as f32 + top;
-                        o.vel[1] = 0.0;
-                        o.on_ground = true;
-                        break;
-                    }
+            // 床: 体の四角（±XP_HALF）に掛かる箱の上面（落ちている物と同じ）。前は真ん中の列のいちばん高い箱だけを見ていて、柵や板ガラスの
+            // 柱に当たっていない所でも 1.5 の高さで空中に止まり、柵の腕の上では止まらなかった（BDS 1.26.70.3 12/24 bp/KaroFn2）
+            if let Some(w) = world.filter(|_| o.vel[1] <= 0.0) {
+                let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                if let Some(top) = super::fluid_push::floor_top(shared, &mut get, [np[0], np[2]], XP_HALF, o.pos[1], np[1]) {
+                    np[1] = top;
+                    o.vel[1] = 0.0;
+                    o.on_ground = true;
                 }
             }
             // 相手のすぐ近く: 速さとは別に、体の真ん中まで 1/8 ずつ近づく（壁・天井・床は抜けない）
@@ -405,7 +463,10 @@ impl Orbs {
                 let stuck = half < XP_HALF && hits(np, half);
                 for i in [0, 2, 1] {
                     let mut to = np;
-                    to[i] += (g[i] - np[i]) / 8.0;
+                    let mut d = [0.0; 3];
+                    d[i] = (g[i] - np[i]) / 8.0;
+                    let free = super::mobs::physics::border_stop(shared, [np[0], np[2]], XP_HALF, [d[0], d[2]]);
+                    to[i] += [free[0], d[1], free[1]][i];
                     if stuck || !hits(to, half) {
                         np = to;
                     }
@@ -434,6 +495,9 @@ impl Orbs {
             if o.on_ground && o.vel[0].abs() < 0.003 && o.vel[2].abs() < 0.003 {
                 o.vel[0] = 0.0;
                 o.vel[2] = 0.0;
+            }
+            if slow.is_some() {
+                o.vel = [0.0; 3];
             }
             let moved: f32 = (0..3).map(|i| (o.pos[i] - o.sent_pos[i]).powi(2)).sum();
             if moved > 0.0025 {

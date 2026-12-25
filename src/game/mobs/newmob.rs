@@ -214,12 +214,42 @@ pub struct X {
     pub owner_rid: u64,
     /// 最後に送った体力（UpdateAttributes）
     pub hp_sent: f32,
-    /// 逃げる相手の位置・いつまで・速さ（avoid_mob_type。ai::think が見る）
+    /// 離れる相手のいた所・いつまで（avoid.rs が延ばし続ける）・速さの倍率。離れるのは ai::think（ai::flee）
     pub flee_from: Option<[f32; 3]>,
     pub flee_until: u64,
     pub flee_speed: f32,
+    /// ハチが今の蜜で育てた作物の数（crops.rs）
+    pub crops: u8,
+    /// ゾンビの仲間が踏みに行くカメの卵と、着いた時（age。0 = 向かっている途中。crops.rs）
+    pub egg: Option<(P, u64)>,
+    /// 嫌いなブロックから離れている途中（avoid.rs）と、離れきったあと人を狙わない終わり（age）
+    pub avoiding: bool,
+    pub no_hunt: u64,
+    /// 嫌いなモブ・人から離れている（avoid.rs の scan。0 = いいえ・1 = 行き先を選ぶ・2 = 走っている）
+    pub scared: u8,
+    /// 走り始めた時（age）。離れていない間は、次に気づいてよい時
+    pub scared_at: u64,
+    /// 離れている相手・速さの倍率（7 より遠い時・近い時）・走っていく先
+    pub scared_by: Option<super::wither::Tgt>,
+    pub scared_run: [f32; 2],
+    pub scared_to: [f32; 3],
+    /// キツネが信頼している人（tame::owner_key）
+    pub trust: Vec<i64>,
+    /// 狙っている人と、その人を最後に見た時（age。ai::lost）
+    pub seen_by: ConnId,
+    pub seen_at: u64,
+    /// 傷つけられて狙っている人（自分から気づいて狙った人とは、追う距離が違う。ai::lost）
+    pub grudge: Option<ConnId>,
+    /// 撃つモブ: 狙っている相手を続けて見ている tick（ai.rs。20 で、届く所なら止まる）
+    pub sight: u32,
+    /// 撃つモブ: 狙っている相手が、前に見た時に隠れていたか（ai::seen）
+    pub hidden: bool,
+    /// エヴォーカーが唱えている呪文（evoker.rs）
+    pub cast: Option<Box<super::evoker::Cast>>,
     /// ピグリンが金を眺め終わる時（age。0 = 眺めていない。barter.rs）
     pub admire: u64,
+    /// ピグリンの怒り・取りに行く物（piglin.rs）
+    pub pig: super::piglin::Pig,
     /// 乗り物の丈夫さ（hull.rs）: 減った量（0 = 無傷の 40）・揺れの残り・揺れの向きが裏か・殴られた直後か
     pub hull_lost: f32,
     pub hull_shake: u8,
@@ -243,6 +273,17 @@ pub struct X {
     pub deaf: u64,
     /// オオカミ: 前に噛んでから、もう飛びかかった（tame.rs の leap）
     pub leapt: bool,
+    /// 怒り（印 25）の終わり（age。相手がいる間は u64::MAX）と、次に怒りの声を出す時（look.rs）
+    pub mad: u64,
+    pub growl: u64,
+    /// 前の tick の位置（ブリーズの印 34）
+    pub was: [f32; 3],
+    /// いつもの鳴き声の様子の番号（ambient.rs の by_mood）
+    pub amb: u16,
+    /// 水の生き物の泳ぎ（swim.rs）
+    pub swim: super::swim::Mem,
+    /// 飛ぶモブの飛び方（fly.rs）
+    pub fly: super::fly::Mem,
 }
 
 pub(super) fn set_flag(m: &mut Mob, bit: u32, on: bool) {
@@ -266,7 +307,10 @@ pub(super) fn fast() -> bool {
 pub fn props(m: &Mob) -> Vec<(u32, i32)> {
     match m.def().special {
         Special::Armadillo | Special::Bee => vec![(0, m.ai.x.prop)],
-        Special::None => vec![],
+        // 氷の玉を投げている間（minecraft:is_ranged_mode。投げる動きと殴る動きを、クライアントがこれで選ぶ。BDS 1.26.70.3 の
+        // bp/KaroAim1: 0 で出て、5 マスより遠い相手を狙うと 1。12/25 までは送っておらず、投げる時も殴る動きだった）
+        Special::None if m.def().id == "minecraft:frostbite" => vec![(0, (m.ai.x.props2[0] == 1 && super::ai::frostbite_ranged(m)) as i32)],
+        Special::None => super::farm::props(m),
         _ => super::tame::props(m),
     }
 }
@@ -291,6 +335,9 @@ pub fn init(m: &mut Mob, shared: &Shared, event: Option<&str>, rng: &mut Rng) {
         Special::Sniffer => m.ai.x.cd = if fast() { 100 } else { rng.range(400, 500) as u64 * 20 },
         Special::Wither => super::wither::init(m, shared.body.difficulty()),
         Special::Guardian => super::guardian::init(m),
+        Special::Breeze => m.ai.x.was = m.pos,
+        // 出た時から花を探す（ambient.pollinate）
+        Special::Bee => m.ai.x.amb = 1,
         _ => super::tame::init(m, shared, event, rng),
     }
 }
@@ -387,8 +434,10 @@ fn warden_ready(m: &mut Mob) {
     m.ai.x.cd = m.age + 200;
 }
 
-/// 振動を聞いた（sculk.rs から。16 以内）
-pub fn warden_hear(m: &mut Mob, at: [f32; 3], by: Option<ConnId>, projectile: bool) {
+/// 振動が届いた（sculk.rs から。16 以内）。聞いたら、触角が震える（ActorEvent 77。絵も音もクライアント）。怒りが増えた時は、続けて声
+/// （warden.json の on_increase_sounds: 増えたあと 40 からは listening_angry、ほかは listening）。BDS 1.26.70.3 12/24 bp/KaroSn1: 7 回聞いて、
+/// 人の音の 4 回だけ声が出た。前はどちらも無かった
+pub fn warden_hear(m: &mut Mob, at: [f32; 3], by: Option<ConnId>, projectile: bool, out: &mut Outbox) {
     // 一度聞くと次まで 2 秒ある（minecraft.wiki/w/Warden の 2-second cooldown）
     if m.ai.x.st == 2 || m.age < m.ai.x.deaf {
         return;
@@ -402,8 +451,11 @@ pub fn warden_hear(m: &mut Mob, at: [f32; 3], by: Option<ConnId>, projectile: bo
         m.ai.x.st = 5;
         m.ai.x.until = m.age;
     }
+    send_to(out, &m.viewers, &pk::actor_event(m.rid, 77, 0));
     if let Some(p) = by {
         add_anger(m, p, if projectile { 10 } else { 35 });
+        let s = voice(m, if super::ambient::top_anger(m) >= 40 { "listening_angry" } else { "listening" });
+        send_to(out, &m.viewers, &s);
     }
     // 嗅ぎつけた相手へ向かっている 5 秒は、ほかの音で行き先を変えない（12/23: 隣の部屋の戦いの音が続くと、着けない音の方を向いたまま、
     // 目の前の牛や人へ歩かなかった。BDS 1.26.70.3 は同じ並びでも歩いて襲った）
@@ -417,10 +469,7 @@ pub fn warden_hear(m: &mut Mob, at: [f32; 3], by: Option<ConnId>, projectile: bo
 pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
     match m.def().special {
         Special::Warden => warden(m, c),
-        Special::Breeze => {
-            m.fall = 0.0;
-            breeze(m, c)
-        }
+        Special::Breeze => breeze(m, c),
         Special::Frog => {
             if frog_jump(m, c) {
                 return true;
@@ -430,20 +479,10 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
                 ai::go_to(m, c, s, 2.0);
                 return true;
             }
-            false
+            frog_croak(m, c)
         }
-        Special::Tadpole => {
-            let e = m.pos;
-            if !c.t.is_water(c.sh, [e[0].floor() as i32, (e[1] + 0.2).floor() as i32, e[2].floor() as i32]) {
-                m.ai.x.cd2 += 1;
-                if m.ai.x.cd2 > 300 && m.age % 20 == 0 {
-                    c.actions.push(Action::New { mob: m.rid, act: Act::Hurt(1.0) });
-                }
-            } else {
-                m.ai.x.cd2 = 0;
-            }
-            false
-        }
+        // 陸で乾いて傷つくのは env.rs（前はここでも数えていて、二重に傷ついた）
+        Special::Tadpole => false,
         Special::Armadillo => {
             if m.ai.x.st != 0 {
                 m.ai.goal = None;
@@ -460,7 +499,7 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
             }
             if let Some(s) = m.ai.x.spot {
                 m.ai.look_at = Some(s);
-                let sp = if m.def().special == Special::Allay { 3.0 } else { 1.25 };
+                let sp = if m.def().special == Special::Allay { m.ai.x.fly.haste } else { 1.25 };
                 ai::go_to(m, c, s, sp);
                 return true;
             }
@@ -627,82 +666,214 @@ fn warden(m: &mut Mob, c: &mut Ctx) -> bool {
     true
 }
 
+// ---- ブリーズ ----
+// BDS 1.26.70.3 で、動かない人の前に 3 体置いて 680 tick の動き・印・音を並べた（12/24 bp/KaroFl1: 撃った 29 回・跳んだ 21 回・歩いた 7 回）:
+// - 撃つ（fire_at_target）: 印 88 を立てて止まり、15 tick 目に撃ち、19 tick 目に印を下ろす。次に撃てるのは 10 tick 後から
+// - 跳ぶ（jump_around_target）: 印を下ろしたのと同じ tick に、相手が 4〜20 なら 103 を立てて溜め、10 tick 目に跳ぶ。着いた次の tick に 103 を下ろし、
+//   その次の tick から、また撃つ構え
+// - 歩く（move_around_target）: 相手が 4 より近くて跳べない時は、相手から 4〜8 の所へ、まわりのどこへでも走る。着いたら、すぐ撃つ構え
+// 溜める音（charge・inhale）は、クライアントが印を見て鳴らす（公式のリソースパックの animation_controllers/breeze）。前は印が 43 で、構えも
+// 跳ぶ格好も見えず、音はサーバーが鳴らしていた。跳ぶのは、4〜8 の間にいる限り 2 秒に 1 回のくじだけだった
+
+/// 跳ぶのを溜めている・撃っている・跳んでいる・着いた tick・歩いている（x.st。x.until = 始めた時、x.spot = 行き先）
+const BZ_LEAP: u8 = 1;
+const BZ_SHOT: u8 = 2;
+const BZ_FLY: u8 = 3;
+const BZ_LAND: u8 = 4;
+const BZ_WALK: u8 = 5;
+
+/// 地面を滑っている（土ぼこりの絵）
+const F_MOVING: u32 = 34;
+
+/// 跳んでいる間の横の速さの割合（1 = 空気の抵抗なし。横は着くまで変わらず、縦は 1 tick に 0.08 ずつ。着いた次の tick だけ 0.91）
+pub(super) fn breeze_drag(m: &Mob) -> Option<f32> {
+    match (m.def().special, m.ai.x.st) {
+        (Special::Breeze, BZ_FLY) => Some(1.0),
+        (Special::Breeze, BZ_LAND) => Some(0.91),
+        _ => None,
+    }
+}
+
+/// 跳んで着く所: 相手の後ろ。相手の見ている向きの反対から左右へ、標準偏差 45 度のばらつき（Java の BreezeUtil.randomPointBehindTarget と同じ形）。
+/// 相手からの距離は、21 回の跳びの速さから戻すと 1.8〜3.7 だった（breeze.json の landing_distance_from_target は 4〜8。式の違いは分かっていない）。
+/// 頭の上 4 マスが空いていて、着く所かその 4 上が見えている時だけ
+fn breeze_landing(m: &Mob, c: &mut Ctx, p: &PlayerView) -> Option<[f32; 3]> {
+    let foot = [m.pos[0].floor() as i32, (m.pos[1] + 0.01).floor() as i32, m.pos[2].floor() as i32];
+    if (1..=4).any(|k| !c.t.boxes(c.sh, [foot[0], foot[1] + k, foot[2]]).is_empty()) {
+        return None;
+    }
+    let a = (p.yaw + 180.0 + super::aim::gauss(c.rng) * 45.0).to_radians();
+    let r = 1.75 + c.rng.f32() * 2.0;
+    let at = [p.feet[0] - a.sin() * r, p.feet[1], p.feet[2] + a.cos() * r];
+    // 高さは、10 までの上下でいちばん近い床（snap_to_surface_block_range）
+    let q = [at[0].floor() as i32, (at[1] + 0.01).floor() as i32, at[2].floor() as i32];
+    let y = (0..=10).find_map(|k| [q[1] - k, q[1] + k].into_iter().find_map(|y| super::path::spot(c.t, c.sh, [q[0], y, q[2]], 2, false).map(|f| y as f32 + f)))?;
+    let eye = m.eye();
+    (ai::sees(c, eye, [at[0], y + 0.5, at[2]]) || ai::sees(c, eye, [at[0], y + 4.5, at[2]])).then_some([at[0], y, at[2]])
+}
+
+/// そこへ跳ぶ速さ: 角度は 5 つからくじで選び、届くのに 1.4 を超える角度は選び直す（breeze.json の jump_angles・max_jump_velocity。21 回とも、
+/// この 5 つのどれかの角度だった）。重さ 0.08・空気の抵抗なし
+fn breeze_leap(from: [f32; 3], to: [f32; 3], rng: &mut Rng) -> Option<[f32; 3]> {
+    let (dx, dy, dz) = (to[0] - from[0], to[1] - from[1], to[2] - from[2]);
+    let d = dx.hypot(dz).max(0.01);
+    let mut angles = [40.0f32, 55.0, 60.0, 75.0, 80.0];
+    for i in (1..angles.len()).rev() {
+        angles.swap(i, rng.below(i as i32 + 1) as usize);
+    }
+    angles.into_iter().find_map(|a| {
+        let (s, k) = a.to_radians().sin_cos();
+        let q = 2.0 * k * (d * s - dy * k);
+        let v = if q > 0.0 { (d * d * 0.08 / q).sqrt() } else { f32::MAX };
+        (v <= 1.4).then(|| [dx / d * v * k, v * s, dz / d * v * k])
+    })
+}
+
 fn breeze(m: &mut Mob, c: &mut Ctx) -> bool {
     let age = m.age;
+    // 前の tick に 0.032 より動いていれば「滑っている」
+    let went = (m.pos[0] - m.ai.x.was[0]).hypot(m.pos[2] - m.ai.x.was[2]);
+    m.ai.x.was = m.pos;
+    set_flag(m, F_MOVING, went * went > 0.001);
+    if m.ai.x.st == BZ_FLY {
+        m.ai.goal = None;
+        m.ai.path.clear();
+        m.ai.look_at = m.ai.target.and_then(|id| c.players.iter().find(|p| p.id == id)).map(|p| p.eye);
+        let wet = m.vel[1] <= 0.0 && super::physics::in_water(c.t, c.sh, m.pos, m.size().1);
+        if m.on_ground || wet || age >= m.ai.x.until + 200 {
+            m.ai.x.st = BZ_LAND;
+            set_flag(m, F_JUMP_GOAL, false);
+            // 次に跳べるのは 10 tick 後（2 秒以内に傷ついていれば 2 tick 後）
+            m.ai.x.cd2 = age + if m.immune_until > 0 && age < m.immune_until + 30 { 2 } else { 10 };
+        }
+        return true;
+    }
+    if m.ai.x.st == BZ_LAND {
+        m.ai.x.st = 0;
+    }
     if m.ai.target.is_none() && (c.tick + m.rid) % 10 == 0 {
         if let Some(p) = ai::find_player(m, c, 24.0, true) {
             m.ai.target = Some(p.id);
         }
     }
     let target = m.ai.target.and_then(|id| c.players.iter().find(|p| p.id == id && p.targetable)).cloned();
-    let Some(p) = target else {
+    let Some(p) = target.filter(|p| ai::dist2(p.feet, m.pos) <= 24.0 * 24.0) else {
         m.ai.target = None;
         if m.ai.x.st != 0 {
             m.ai.x.st = 0;
-            set_flag(m, F_CHARGING, false);
+            m.ai.goal = None;
+            m.ai.path.clear();
+            set_flag(m, super::look::F_AIMING, false);
+            set_flag(m, F_JUMP_GOAL, false);
         }
         ai::idle_walk(m, c, 1.0);
         return true;
     };
     m.ai.look_at = Some(p.eye);
-    let dist = ai::dist2(p.feet, m.pos).sqrt();
-    if dist > 24.0 {
-        m.ai.target = None;
-        return true;
-    }
+    let t = age.saturating_sub(m.ai.x.until);
     match m.ai.x.st {
-        // 風のチャージをためている
-        2 => {
+        BZ_SHOT => {
             m.ai.goal = None;
-            if age >= m.ai.x.until {
-                c.actions.push(Action::New { mob: m.rid, act: Act::Wind([p.feet[0], p.feet[1] + 0.5, p.feet[2]]) });
-                m.ai.x.st = 0;
-                m.ai.x.cd = age + 25; // 当たる間隔 36〜44 tick（BDS 1.26.70.3。前は 29）
-                set_flag(m, F_CHARGING, false);
+            m.ai.path.clear();
+            if t == 15 {
+                c.actions.push(Action::New { mob: m.rid, act: Act::Wind(ai::chest(&p)) });
             }
-            return true;
+            if t < 19 {
+                return true;
+            }
+            m.ai.x.st = 0;
+            m.ai.x.cd = age + 10;
+            set_flag(m, super::look::F_AIMING, false);
         }
-        // 跳ぶのをためている
-        1 => {
+        BZ_LEAP => {
             m.ai.goal = None;
-            if age >= m.ai.x.until && m.on_ground {
-                // 相手から 4〜8 の所へ
-                let a = c.rng.f32() * std::f32::consts::TAU;
-                let r = 4.0 + c.rng.f32() * 4.0;
-                let land = [p.feet[0] + a.cos() * r, p.feet[1], p.feet[2] + a.sin() * r];
-                let (dx, dz) = (land[0] - m.pos[0], land[2] - m.pos[2]);
-                let h = (dx * dx + dz * dz).sqrt().max(0.01);
-                let angles = [40.0f32, 55.0, 60.0, 75.0, 80.0];
-                let ang = angles[(c.rng.next() % 5) as usize].to_radians();
-                // 重さ 0.08 で、その角度で h を跳ぶ速さ（1.4 まで）
-                let v = ((h * 0.08) / (2.0 * ang).sin().max(0.2)).sqrt().min(1.4);
-                m.vel = [dx / h * v * ang.cos(), v * ang.sin(), dz / h * v * ang.cos()];
-                m.on_ground = false;
-                m.ai.x.st = 0;
-                m.ai.x.cd2 = age + 10;
-                c.actions.push(Action::Sound { mob: m.rid, name: "jump" });
+            m.ai.path.clear();
+            if t < 10 {
+                return true;
             }
-            return true;
+            if let Some(v) = m.ai.x.spot.filter(|_| m.on_ground || super::physics::in_water(c.t, c.sh, m.pos, m.size().1)).and_then(|to| breeze_leap(m.pos, to, c.rng)) {
+                c.actions.push(Action::Noise { mob: m.rid, name: "jump", at: m.pos, named: true });
+                m.vel = v;
+                // 跳んだ tick だけ、0.265 余分に上がる（21 回とも 0.24〜0.27）
+                m.pos[1] += 0.265;
+                m.on_ground = false;
+                m.ai.x.st = BZ_FLY;
+                m.ai.x.until = age;
+                return true;
+            }
+            m.ai.x.st = 0;
+            m.ai.x.cd2 = age + 10;
+            set_flag(m, F_JUMP_GOAL, false);
+        }
+        BZ_WALK => {
+            let to = m.ai.x.spot.unwrap_or(m.pos);
+            let routed = m.ai.path_goal == Some(super::path::node_of(to, super::path::wide_of(super::body_box(m).0)));
+            let left = (to[0] - m.pos[0]).hypot(to[2] - m.pos[2]);
+            if left > 0.45 && !(routed && m.ai.path.is_empty()) && t < 200 {
+                if routed {
+                    m.ai.goal = Some((to, 1.2));
+                } else {
+                    ai::go_to(m, c, to, 1.2);
+                }
+                return true;
+            }
+            m.ai.x.st = 0;
+            m.ai.goal = None;
+            m.ai.path.clear();
         }
         _ => {}
     }
-    let see = (c.tick + m.rid) % 4 != 0 || ai::sees(c, m.eye(), p.eye);
-    if m.on_ground && m.ai.x.cd2 <= age && (dist < 4.0 || dist > 8.0 || c.rng.next() % 40 == 0) && dist <= 20.0 {
-        m.ai.x.st = 1;
-        m.ai.x.until = age + 10;
+    let dist = ai::dist2(p.feet, m.pos).sqrt();
+    if dist <= 16.0 && m.ai.x.cd <= age {
+        if ai::sees(c, m.eye(), p.eye) {
+            m.ai.goal = None;
+            m.ai.path.clear();
+            m.ai.x.st = BZ_SHOT;
+            m.ai.x.until = age;
+            set_flag(m, super::look::F_AIMING, true);
+            return true;
+        }
+        m.ai.x.cd = age + 5;
+    }
+    if !m.on_ground && !super::physics::in_water(c.t, c.sh, m.pos, m.size().1) {
         return true;
     }
-    if dist <= 16.0 && see && m.ai.x.cd <= age {
-        m.ai.x.st = 2;
-        m.ai.x.until = age + 15;
-        set_flag(m, F_CHARGING, true);
-        c.actions.push(Action::Sound { mob: m.rid, name: "charge" });
-        return true;
+    if (4.0..=20.0).contains(&dist) && m.ai.x.cd2 <= age && m.mount.is_none() {
+        if let Some(to) = breeze_landing(m, c, &p) {
+            m.ai.goal = None;
+            m.ai.path.clear();
+            m.ai.x.st = BZ_LEAP;
+            m.ai.x.until = age;
+            m.ai.x.spot = Some(to);
+            set_flag(m, F_JUMP_GOAL, true);
+            return true;
+        }
+        m.ai.x.cd2 = age + 5;
     }
-    if dist > 16.0 {
-        ai::go_to(m, c, p.feet, 1.0);
+    // 歩き出すのは、構えを下ろしてから 2 tick 後
+    if m.on_ground && age + 8 >= m.ai.x.cd {
+        let (a, r) = (c.rng.f32() * std::f32::consts::TAU, 4.0 + c.rng.f32() * 4.0);
+        let q = [(p.feet[0] + a.cos() * r).floor() as i32, (p.feet[1] + 0.01).floor() as i32, (p.feet[2] + a.sin() * r).floor() as i32];
+        let spot = [q[1], q[1] - 1, q[1] + 1].into_iter().find_map(|y| super::path::spot(c.t, c.sh, [q[0], y, q[2]], 2, false).map(|f| y as f32 + f));
+        if let Some(y) = spot {
+            let to = [q[0] as f32 + 0.5, y, q[2] as f32 + 0.5];
+            m.ai.x.st = BZ_WALK;
+            m.ai.x.until = age;
+            m.ai.x.spot = Some(to);
+            ai::go_to(m, c, to, 1.2);
+        }
     }
     true
+}
+
+/// ミツバチが外で働ける明るさ（8 より暗ければ、巣へ帰り、巣から出ない）。地上の雨の間は 0、ネザーとエンドはいつも昼と同じ（bee.json の
+/// shelter_detection: 夜か雨で、地上のバイオームの時だけ帰る）。前は、昼の雨で帰らず、巣からも出てきて、ネザーでも夜は帰っていた
+fn bee_light(shared: &Shared, dim: i32, sky: i32) -> i32 {
+    match dim {
+        0 if shared.ws.weather.lock().map(|w| w.rain).unwrap_or(false) => 0,
+        0 => sky,
+        _ => 15,
+    }
 }
 
 fn bee(m: &mut Mob, c: &mut Ctx) -> bool {
@@ -735,12 +906,7 @@ fn bee(m: &mut Mob, c: &mut Ctx) -> bool {
         return true;
     }
     if let Some(s) = m.ai.x.spot {
-        if m.ai.x.st == 2 {
-            // 花の上で蜜を集める
-            m.ai.goal = None;
-            m.vel = [0.0; 3];
-            return true;
-        }
+        // 蜜を集める間（st 2）も、花のマスの中で漂う（fly.rs）
         ai::go_to(m, c, s, 1.0);
         return true;
     }
@@ -761,6 +927,15 @@ pub enum Act {
     /// カエルが跳んだ・着いた（frog_jump）
     FrogJump([f32; 3]),
     FrogLand,
+    /// 畑を踏み荒らす・カメの卵を 1 つ割る・踏み終えて全部なくす（crops.rs）
+    Trample(P),
+    Egg(P),
+    EggGone(P),
+    /// エヴォーカーが呪文を選ぶ・進める（evoker.rs）
+    Spell,
+    /// ウィッチが薬を飲む・襲撃の仲間へ投げに行く（witch.rs）
+    Drink(super::witch::Sip),
+    Aid,
     /// 独自モブ（custom_ai/fight.rs）: 人へ傷（死因・防具で減るか）と吹き飛び（横, 上）。sonic_boom・guardian_attack
     Zap { target: ConnId, dmg: f32, key: &'static str, armour: bool, kb: [f32; 2], fx: bool },
 }
@@ -772,7 +947,7 @@ pub fn act(m: &mut Mobs, mob: u64, a: Act, shared: &Shared, ents: &mut Entities,
         Act::SonicBoom(target) if super::mobfight::mob_of(target).is_some() => {
             let r = super::mobfight::mob_of(target).unwrap();
             let Some(mb) = m.list.get(&mob) else { return };
-            send_to(out, &mb.viewers, &mob_sound("sonic_boom", mb.eye(), "minecraft:warden"));
+            send_to(out, &mb.viewers, &said(mb, "sonic_boom", mb.eye()));
             super::mobfight::strike(m, mob, r, 10.0, "sonic_boom", difficulty, out, rng);
         }
         Act::SonicBoom(target) => {
@@ -800,7 +975,13 @@ pub fn act(m: &mut Mobs, mob: u64, a: Act, shared: &Shared, ents: &mut Entities,
                 eprintln!("ウォーデン: {mob} のソニックブーム → {dealt:.1}");
             }
         }
-        Act::Wind(to) => thrown::mob_wind_charge(m, shared, sessions, mob, to, out),
+        Act::Wind(to) => thrown::mob_throw(m, shared, sessions, mob, to, thrown::Kind::WindCharge(true), out, rng),
+        Act::Spell => super::evoker::spell(m, mob, shared, sessions, out, rng),
+        Act::Drink(sip) => super::witch::drink(m, mob, sip, shared, out),
+        Act::Aid => super::witch::aid(m, mob),
+        Act::Trample(p) => super::crops::trample(m, mob, p, shared, sessions, out),
+        Act::Egg(p) => super::crops::crack(m, mob, p, false, shared, sessions, out),
+        Act::EggGone(p) => super::crops::crack(m, mob, p, true, shared, sessions, out),
         Act::Zap { target, dmg, key, armour, kb, fx } => {
             let Some(mb) = m.list.get(&mob) else { return };
             let (from, viewers, name) = (mb.eye(), mb.viewers.clone(), entity_name(&mb.def().id));
@@ -843,7 +1024,7 @@ pub fn act(m: &mut Mobs, mob: u64, a: Act, shared: &Shared, ents: &mut Entities,
         }
         Act::FrogJump(at) => {
             if let Some(mb) = m.list.get(&mob) {
-                send_to(out, &mb.viewers, &mob_sound("jump_to_block", at, "minecraft:frog"));
+                send_to(out, &mb.viewers, &said(mb, "jump_to_block", at));
             }
         }
         Act::FrogLand => {
@@ -855,8 +1036,8 @@ pub fn act(m: &mut Mobs, mob: u64, a: Act, shared: &Shared, ents: &mut Entities,
                 .unwrap_or(shared.air);
             let at = [p[0], p[1] + 0.1, p[2]];
             send_to(out, &mb.viewers, &pk::actor_event(mob, 38, 0));
-            send_to(out, &mb.viewers, &mob_sound("fall.small", at, "minecraft:frog"));
-            send_to(out, &mb.viewers, &super::mob_sound_x("fall", at, below as i32, "minecraft:frog"));
+            send_to(out, &mb.viewers, &said(mb, "fall.small", at));
+            send_to(out, &mb.viewers, &super::sound_packet("fall", at, below as i32, "minecraft:frog", false, mob as i64));
         }
         Act::Hurt(x) => {
             if let Some(mb) = m.list.get_mut(&mob) {
@@ -911,7 +1092,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
                 mb.equipment = Some(one);
                 mb.ai.x.owner = Some(id);
                 send_to(out, &mb.viewers, &crate::game::inventory::mob_equipment(mb.rid, &mb.equipment, 0, 0, &shared.tables));
-                send_to(out, &mb.viewers, &mob_sound("item_given", mb.center(), "minecraft:allay"));
+                send_to(out, &mb.viewers, &said(mb, "item_given", mb.center()));
                 let s = sessions.get_mut(&id).unwrap();
                 if s.game_mode != 1 {
                     let slot = s.inv.held_slot as usize;
@@ -965,7 +1146,7 @@ pub fn breed(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &Hash
         }
         Special::Sniffer => {
             let pos = x.pos;
-            send_to(out, &x.viewers, &mob_sound("plop", pos, "minecraft:sniffer"));
+            send_to(out, &x.viewers, &said(x, "plop", pos));
             if let Some(info) = shared.tables.by_name("minecraft:sniffer_egg") {
                 let st = Stack { id: info.id, meta: 0, count: 1, block_rid: shared.blocks.default_of("minecraft:sniffer_egg").map(|b| b.network_hash).unwrap_or(0), nbt: None, stack_id: 0 };
                 ents.spawn_item(shared, sessions, out, st, [pos[0], pos[1] + 0.3, pos[2]], [0.0, 0.1, 0.0], 10);
@@ -998,6 +1179,7 @@ pub struct World {
     /// ブロックの時計（カエルの卵が孵る・スニッファーの卵が割れる）: (次元, 位置) → tick
     due: HashMap<(i32, P), u64>,
     campfires: super::campfire::Campfires,
+    hearts: super::heart::Hearts,
 }
 
 /// 毎 tick（mod.rs の tick の終わりのほう）
@@ -1018,7 +1200,9 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
     trial::tick(m, &w.spots, &mut w.trial, shared, ents, sessions, out, rng, difficulty);
     super::spawner::tick(m, &w.spots, &mut w.spawners, shared, sessions, out, rng, difficulty, sky);
     super::campfire::tick(&w.spots, &mut w.campfires, shared, ents, sessions, out, rng);
+    super::heart::tick(m, &w.spots, &mut w.hearts, shared, sessions, out, rng, &edits, difficulty);
     blocks_tick(m, &mut w, shared, sessions, out, rng, sky);
+    super::crops::stomp_tick(m, &w.spots, shared, rng);
     mobs_tick(m, &mut w, shared, ents, sessions, out, rng, sky);
     m.newworld = w;
     super::tame::tick(m, shared, sessions, out);
@@ -1032,7 +1216,7 @@ fn blocks_tick(m: &mut Mobs, w: &mut World, shared: &Shared, sessions: &mut Hash
     }
     let f = fast();
     turtle_lay(m, shared, sessions, out, rng);
-    let list: Vec<((i32, P), Kind)> = w.spots.at.iter().filter(|(_, k)| matches!(k, Kind::FrogSpawn | Kind::SnifferEgg | Kind::TurtleEgg | Kind::Hive)).map(|(a, b)| (*a, *b)).collect();
+    let list: Vec<((i32, P), Kind)> = w.spots.at.iter().filter(|(_, k)| matches!(k, Kind::FrogSpawn | Kind::SnifferEgg | Kind::Hive)).map(|(a, b)| (*a, *b)).collect();
     w.due.retain(|k, _| w.spots.at.contains_key(k));
     for ((d, p), k) in list {
         let _dim = crate::game::dim::enter(d);
@@ -1090,44 +1274,9 @@ fn blocks_tick(m: &mut Mobs, w: &mut World, shared: &Shared, sessions: &mut Hash
                     }
                 }
             }
-            Kind::TurtleEgg => {
-                // 砂の上だけ。ランダム tick 1 回ごとに、夜明け前は必ず・ほかの時は 1/500 でひびが進む（minecraft.wiki Turtle Egg）
-                let sand = world.block_at([p[0], p[1] - 1, p[2]], &shared.blocks, shared.air, shared.fallback_block).is_some_and(|r| matches!(state::short(&shared.blocks, r), "sand" | "red_sand" | "suspicious_sand"));
-                let rate = match shared.body.gamerules.get("randomtickspeed") {
-                    Some(crate::game::survival::RuleValue::Int(i)) => i.max(0) as f32,
-                    _ => 1.0,
-                } * 2.5 * 20.0 / 4096.0;
-                let t = shared.time.load(std::sync::atomic::Ordering::Relaxed).rem_euclid(24000);
-                let dawn = (21600..22550).contains(&t);
-                if !sand || !f && (rng.f32() >= rate || !dawn && rng.range(0, 499) != 0) {
-                    continue;
-                }
-                match state::get_s(&shared.blocks, rid, "cracked_state") {
-                    Some(c @ ("no_cracks" | "cracked")) => {
-                        let n = if c == "no_cracks" { "cracked" } else { "max_cracked" };
-                        put_block(shared, sessions, out, p, state::set(&shared.blocks, rid, &[("cracked_state", V::S(n))]));
-                        out.broadcast(sessions, &mob_sound("block.turtle_egg.crack", center(p), "minecraft:turtle"), None);
-                    }
-                    _ => {
-                        let n = match state::get_s(&shared.blocks, rid, "turtle_egg_count") {
-                            Some("two_egg") => 2,
-                            Some("three_egg") => 3,
-                            Some("four_egg") => 4,
-                            _ => 1,
-                        };
-                        put_block(shared, sessions, out, p, shared.air);
-                        if let Some(def) = tables().find("minecraft:turtle") {
-                            for i in 0..n {
-                                m.spawn_ex(shared, def, [p[0] as f32 + 0.3 + i as f32 * 0.2, p[1] as f32, p[2] as f32 + 0.3], rng.f32() * 360.0, true, Some("minecraft:entity_born"));
-                            }
-                        }
-                        out.broadcast(sessions, &mob_sound("block.turtle_egg.hatch", center(p), "minecraft:turtle"), None);
-                    }
-                }
-            }
             Kind::Hive => {
                 // 中のハチはブロックエンティティ（Occupants）に持つ（hive.rs）
-                super::hive::tick(m, shared, sessions, out, rng, p, rid, sky, 20);
+                super::hive::tick(m, shared, sessions, out, rng, p, rid, bee_light(shared, d, sky), 20);
             }
             _ => {}
         }
@@ -1199,7 +1348,7 @@ fn turtle_lay(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>
     }
 }
 
-fn put_block(shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: P, rid: u32) {
+pub(super) fn put_block(shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox, p: P, rid: u32) {
     let Some(w) = shared.world() else { return };
     if w.set_block(p, rid, &shared.blocks, shared.air, shared.fallback_block) {
         out.broadcast(sessions, &pk::update_block(p, rid), None);
@@ -1223,6 +1372,10 @@ fn mobs_tick(m: &mut Mobs, w: &mut World, shared: &Shared, ents: &mut Entities, 
         let Some(mb) = m.list.get(&rid) else { continue };
         let dim = mb.dim;
         let _dim = crate::game::dim::enter(dim);
+        if sp == Special::Bee {
+            super::crops::pollinate(m, rid, shared, sessions, out, rng);
+        }
+        let Some(mb) = m.list.get(&rid) else { continue };
         match sp {
             Special::Frog if (now + rid) % 10 == 0 => frog_tick(m, rid, shared, sessions, out, rng),
             Special::Wither => super::wither::tick_one(m, rid, shared, ents, sessions, out, rng, shared.body.difficulty()),
@@ -1254,7 +1407,7 @@ fn mobs_tick(m: &mut Mobs, w: &mut World, shared: &Shared, ents: &mut Entities, 
                     armadillo_peek(mb, rng);
                     if mb.ai.x.st == 0 {
                         roll(mb, true);
-                        send_to(out, &mb.viewers, &mob_sound("mob.armadillo.roll", pos, "minecraft:armadillo"));
+                        send_to(out, &mb.viewers, &said(mb, "mob.armadillo.roll", pos));
                     }
                 } else if mb.ai.x.st != 0 && mb.age < mb.ai.x.calm + 86 {
                     // 6 tick でゆるみ・58 でほどけ始め・87 でほどける（BDS 1.26.70.3 12/23 に armadillo_state を毎 tick 読んだ）
@@ -1266,18 +1419,22 @@ fn mobs_tick(m: &mut Mobs, w: &mut World, shared: &Shared, ents: &mut Entities, 
                     }
                 } else if mb.ai.x.st != 0 {
                     roll(mb, false);
-                    send_to(out, &mb.viewers, &mob_sound("mob.armadillo.unroll", pos, "minecraft:armadillo"));
+                    send_to(out, &mb.viewers, &said(mb, "mob.armadillo.unroll", pos));
                 }
             }
             Special::Allay if (now + rid) % 5 == 0 => allay_tick(m, rid, shared, ents, sessions, out),
             Special::Sniffer if (now + rid) % 10 == 0 => sniffer_tick(m, rid, shared, ents, sessions, out, rng),
             Special::Bee if (now + rid) % 10 == 0 => bee_tick(m, w, rid, shared, out, rng, sky),
-            Special::Camel if mb.ai.x.hi != 0 && mb.age >= mb.ai.x.cd => {
+            Special::Camel | Special::CamelHusk if mb.ai.x.hi >> (F_DASH_TIMEOUT - 64) & 1 != 0 && mb.age >= mb.ai.x.cd => {
                 // ダッシュの待ちが終わった
                 let mb = m.list.get_mut(&rid).unwrap();
                 set_flag(mb, F_DASH_TIMEOUT, false);
             }
             Special::Warden | Special::Breeze | Special::Frog | Special::Armadillo | Special::Allay | Special::Camel | Special::Sniffer | Special::Bee => {}
+            Special::Creaking => {
+                super::heart::creaking(m, &w.spots, &mut w.hearts, rid, shared, out);
+                super::tame::tick_one(m, rid, shared, ents, sessions, out, rng, sky);
+            }
             _ => super::tame::tick_one(m, rid, shared, ents, sessions, out, rng, sky),
         }
     }
@@ -1318,8 +1475,11 @@ const ARMADILLO_STATES: [&str; 5] = ["unrolled", "rolled_up", "rolled_up_peeking
 /// 前は書かず、チャンクを読み直すたびにほどけた状態で始まって、サボテンの傷を 1 ずつ受けて倒れた（12/22 #1545。
 /// BDS 1.26.70.3: 離れて戻っても丸まったままで、体力は減らない）
 pub(super) fn save(m: &Mob, c: &mut Compound) {
-    if m.def().special != Special::Armadillo {
-        return;
+    match m.def().special {
+        Special::Armadillo => {}
+        Special::Creaking => return super::heart::save(m, c),
+        Special::HappyGhast => return super::fly::save(m, c),
+        _ => return super::farm::save(m, c),
     }
     let mut p = Compound::new();
     p.insert("minecraft:armadillo_state", Value::String(ARMADILLO_STATES[(m.ai.x.prop.clamp(0, 4)) as usize].into()));
@@ -1327,8 +1487,11 @@ pub(super) fn save(m: &Mob, c: &mut Compound) {
 }
 
 pub(super) fn load(m: &mut Mob, c: &Compound) {
-    if m.def().special != Special::Armadillo {
-        return;
+    match m.def().special {
+        Special::Armadillo => {}
+        Special::Creaking => return super::heart::load(m, c),
+        Special::HappyGhast => return super::fly::load(m, c),
+        _ => return super::farm::load(m, c),
     }
     let Some(Value::Compound(p)) = c.get("properties") else { return };
     if let Some(Value::String(s)) = p.get("minecraft:armadillo_state") {
@@ -1348,6 +1511,7 @@ fn roll(m: &mut Mob, on: bool) {
     m.ai.x.st = on as u8;
     m.ai.x.cd = 0;
     m.ai.x.prop = on as i32; // armadillo_state: 0 unrolled・1 rolled_up
+    set_flag(m, super::more::F_ROT_BLOCKED, on);
     m.ai.goal = None;
     m.meta_dirty = true;
 }
@@ -1451,6 +1615,14 @@ fn frog_drop(eaten: &str, variant: i32) -> Option<&'static str> {
     t.iter().find(|(k, var, _)| k == eaten && var.is_none_or(|x| x == variant)).map(|x| x.2.as_str())
 }
 
+/// アレイが、向かっていた所を忘れてそこで漂う
+fn forget_spot(m: &mut Mob) {
+    if m.ai.x.spot.take().is_some() {
+        m.ai.goal = None;
+        m.ai.path.clear();
+    }
+}
+
 fn allay_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox) {
     let mb = &m.list[&rid];
     let Some(want) = mb.equipment.clone() else { return };
@@ -1487,22 +1659,25 @@ fn allay_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sess
                     ents.spawn_item(shared, sessions, out, rest, it.pos, [0.0; 3], 0);
                 }
             }
-            mb.ai.x.spot = None;
+            forget_spot(mb);
         } else {
             mb.ai.x.spot = Some(ipos);
+            mb.ai.x.fly.haste = 6.0; // pickup_items
         }
         return;
     }
     // 届ける（音符ブロックが先）
     let dest = note.or(owner);
     let Some(to) = dest else {
-        mb.ai.x.spot = None;
+        forget_spot(mb);
         return;
     };
+    // go_and_give_items_to_noteblock・go_and_give_items_to_owner・stay_near_noteblock・follow_owner
+    mb.ai.x.fly.haste = 8.0;
     if mb.ai.x.carry.is_some() {
         if d2(to, pos) < 3.0 * 3.0 {
             let st = mb.ai.x.carry.take().unwrap();
-            mb.ai.x.spot = None;
+            forget_spot(mb);
             mb.ai.x.cd = age + 60;
             let viewers = mb.viewers.clone();
             send_to(out, &viewers, &mob_sound("item_thrown", pos, "minecraft:allay"));
@@ -1515,10 +1690,11 @@ fn allay_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, sess
         } else {
             mb.ai.x.spot = Some(to);
         }
-    } else if d2(to, pos) > 16.0 * 16.0 {
-        mb.ai.x.spot = Some(to);
     } else if d2(to, pos) < 4.0 * 4.0 {
-        mb.ai.x.spot = None;
+        forget_spot(mb);
+    } else if d2(to, pos) > 16.0 * 16.0 || mb.ai.x.spot.is_some() {
+        // 16 より離れたら、4 まで寄る
+        mb.ai.x.spot = Some(to);
     }
 }
 
@@ -1559,7 +1735,7 @@ fn sniffer_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
                     mb.ai.x.until = age + 600;
                     set_flag(mb, F_SCENTING, true);
                     set_flag(mb, F_SEARCHING, true);
-                    send_to(out, &mb.viewers.clone(), &mob_sound("scenting", pos, "minecraft:sniffer"));
+                    send_to(out, &mb.viewers.clone(), &said(mb, "scenting", pos));
                     if dbg() {
                         eprintln!("スニッファー: {rid} が {:?} を嗅ぎ当てた", s);
                     }
@@ -1612,7 +1788,11 @@ fn sniffer_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
 }
 
 fn bee_tick(m: &mut Mobs, w: &mut World, rid: u64, shared: &Shared, out: &mut Outbox, rng: &mut Rng, sky: i32) {
-    let mb = &m.list[&rid];
+    let mb = m.list.get_mut(&rid).unwrap();
+    let sky = bee_light(shared, mb.dim, sky);
+    // 花を探している間だけ羽音がする（look_for_food の ambient.pollinate）。蜜を持った・夜と雨・刺したあとは鳴かない
+    let seeking = !mb.ai.x.flag && mb.ai.x.st != 9 && sky >= 8;
+    super::ambient::shift(mb, seeking as u16);
     if mb.ai.target.is_some() || mb.ai.x.st == 9 {
         return;
     }
@@ -1690,6 +1870,7 @@ fn bee_tick(m: &mut Mobs, w: &mut World, rid: u64, shared: &Shared, out: &mut Ou
             mb.ai.x.until = 0;
             mb.ai.x.spot = None;
             mb.ai.x.flag = true;
+            mb.ai.x.crops = 0;
             mb.ai.x.prop = 1;
             mb.meta_dirty = true;
         }
@@ -1758,6 +1939,41 @@ pub fn use_block(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, s
     }
 }
 
+/// 鳴く（frog.json の behavior.croak: 4.5 秒・10〜20 秒おき・水と溶岩の外だけ。priority 9 で、獲物〔7・8〕・恋・誘いより後、跳ぶ〔10〕・
+/// 歩き回る・人を見るより先）。止まって喉をふくらませる（印 101）。音は送られない（BDS 1.26.70.3 12/24 bp/KaroSn1）。前は鳴かなかった
+fn frog_croak(m: &mut Mob, c: &mut Ctx) -> bool {
+    if m.ai.x.t2 == 0 {
+        m.ai.x.t2 = m.age + c.rng.range(200, 400) as u64;
+    }
+    let on = m.ai.x.t1 != 0;
+    if !on && m.age < m.ai.x.t2 {
+        return false;
+    }
+    let free = m.on_ground
+        && m.ai.panic_until <= m.age
+        && m.ai.tempted.is_none()
+        && m.love == 0
+        && m.leash.is_none()
+        && !super::physics::in_water(c.t, c.sh, m.pos, m.size().1)
+        && !super::physics::in_lava(c.t, c.sh, m.pos);
+    if on && (!free || m.age >= m.ai.x.t1) {
+        m.ai.x.t1 = 0;
+        m.ai.x.t2 = m.age + c.rng.range(200, 400) as u64;
+        set_flag(m, super::look::F_CROAKING, false);
+        return false;
+    }
+    if !on && free {
+        m.ai.x.t1 = m.age + 90;
+        set_flag(m, super::look::F_CROAKING, true);
+    }
+    if m.ai.x.t1 == 0 {
+        return false;
+    }
+    m.ai.goal = None;
+    m.ai.path.clear();
+    true
+}
+
 /// jump_to_block（frog.json: cooldown 5〜7 秒・search_width 8・search_height 4・水には跳ばない・スイレンの葉と大きなドリップリーフを 50% で好む）。
 /// BDS 1.26.66 で見たもの: 跳ぶ時に足の位置で jump_to_block の音と FlagsTwo の 103（JumpGoalJump）、およそ 5 ブロックを 1 秒弱で跳び、
 /// 着くと ActorEvent 38（GroundDust）・103 を消す・fall.small と fall（extra は下のブロック）。次に跳ぶのは着いてから 7〜9 秒（BDS で 3 回見た間隔に合わせた）
@@ -1781,7 +1997,7 @@ fn frog_jump(m: &mut Mob, c: &mut Ctx) -> bool {
         m.ai.x.cd = m.age + 140 + c.rng.next() % 41;
         return false;
     }
-    if m.age < m.ai.x.cd || !m.on_ground || m.ai.x.prey.is_some() || m.leash.is_some() || m.rider.is_some() || m.ai.target.is_some() {
+    if m.age < m.ai.x.cd || m.ai.x.t1 != 0 || !m.on_ground || m.ai.x.prey.is_some() || m.leash.is_some() || m.rider.is_some() || m.ai.target.is_some() {
         return false;
     }
     let base = [m.pos[0].floor() as i32, m.pos[1].floor() as i32, m.pos[2].floor() as i32];
@@ -1864,4 +2080,25 @@ fn frog_jump(m: &mut Mob, c: &mut Ctx) -> bool {
 /// 死因に出す名前（%entity.<名前>.name）
 pub fn entity_name(id: &str) -> String {
     format!("%entity.{}.name", id.strip_prefix("minecraft:").unwrap_or(id))
+}
+
+#[cfg(test)]
+mod breeze_tests {
+    use super::*;
+
+    #[test]
+    fn leap_lands_on_the_spot() {
+        let mut rng = Rng::seeded(7);
+        for to in [[6.0f32, 0.0, 3.0], [12.0, 2.0, 0.0], [4.0, -3.0, -4.0], [17.0, 0.0, 0.0]] {
+            for _ in 0..30 {
+                let v = breeze_leap([0.0; 3], to, &mut rng).unwrap();
+                assert!(v[0].hypot(v[1]).hypot(v[2]) <= 1.401, "{v:?}");
+                let t = to[0].hypot(to[2]) / v[0].hypot(v[2]);
+                let y = v[1] * t - 0.04 * t * t;
+                assert!((y - to[1]).abs() < 0.01, "{to:?} {y}");
+            }
+        }
+        // 1.4 では届かない所へは跳ばない
+        assert!(breeze_leap([0.0; 3], [30.0, 0.0, 0.0], &mut rng).is_none());
+    }
 }

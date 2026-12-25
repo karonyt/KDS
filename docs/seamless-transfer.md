@@ -61,3 +61,37 @@ Java 版の中継（`KARO_GATE_JAVA`）は口を増やしても 1 つだけ。
 ## 試し方
 
 `tools/move-test/run.sh`（入口 1 つ + 本体 2 つを手元で起こして gt-join-2670 で行き来する）。
+
+## Java 版の移動（中継・src/java/proxy.rs）
+
+Java の口を外に 1 つ（ロビー）だけ開けたまま、Java の人をほかの KDS へ移す（BungeeCord / Velocity と同じ考え）。
+ロビーの KDS が行き先の KDS へ Java の接続を張り、クライアントとの間で取り次ぐ。クライアントは切れず、
+START_CONFIGURATION → 行き先の configuration → 行き先の login（読み込みの画面が一瞬出る。Java の仕組み上ロード画面なしにはできない）。
+
+```
+# ロビー（中継元）: 行き先の名前=行き先の Java の口（内部の番地）。self はロビー自身。統合版のアドレス → 名前の対応
+KARO_JAVA_PORT=25565
+KARO_JAVA_PROXY="earth=203.0.113.10:25601,shigen1=203.0.113.10:25602,lobby=self"
+KARO_JAVA_PROXY_MAP="play.karon.jp:19133=earth,play.karon.jp:19140=shigen1,play.karon.jp:19132=lobby"
+KARO_JAVA_FORWARD_SECRET=<16 バイト以上の共有の秘密>   # 無ければ KARO_PEER_TOKEN
+
+# 行き先（Earth など）: 内部だけで待ち受ける Java の口・中継元の名乗りの無い接続は入れない
+KARO_JAVA_PORT=25601
+KARO_JAVA_BACKEND=1
+KARO_JAVA_FORWARD_SECRET=<同じ値>
+```
+
+- 移動の契機は今までと同じ（transferPlayer・/transfer・/server <名前>・アドオンの bds_enhancer の transfer）。
+  行き先が `KARO_JAVA_PROXY` の名前そのもの（口は何でも。`transfer @a earth 0` など）か、`KARO_JAVA_PROXY_MAP` に書いたアドレスなら中継。
+  表に無いアドレスは今までどおり Java の Transfer（KARO_JAVA_TRANSFER）。
+- 行き先にいる人の移動は、行き先の KDS が `karo:transfer`（play の CUSTOM_PAYLOAD）で中継元へ頼む。中継元が self なら
+  configuration からロビーへ入れ直し、ほかの名前ならつなぎ替える。
+- 名乗り: 行き先は login の CUSTOM_QUERY `karo:forward` に使い捨ての値を入れ、中継元は名前・UUID・XUID・肌の性質・本人の IP・時刻を
+  HMAC-SHA256（共有の秘密）で署名して返す。合わない・時刻が 60 秒より古い・返事が無い（直接つないだ）なら入れない。
+- 持ち物・位置はワールドごと（統合版の移動と同じ）。ロビーへ戻ると、ロビーで抜けたときの持ち物と位置。
+- 行き先の DISCONNECT（キック・BAN・止める）はそのまま本人へ届く（切れる）。DISCONNECT なしで行き先が落ちたら、プレイ中ならロビーへ戻す。
+  つなげない（行き先が止まっている）ときは移さずにチャットで知らせる。
+- 行き先の Java 用リソースパックの URL は本人が使ったホスト名と口（ロビー）を指す。ロビーの HTTP が行き先から取って返す。
+- XUID: Java の人は数字だけ（8000000000000000000〜8999999999999999999。UUID の SHA-256 から。表 `<ワールド>/java-xuids.tsv`）。
+  中継されて来た人は中継元の番号をそのまま使う。前の `java-<uuid>` の保存は初めて入ったときに移す。統合版の人へは出さない。
+- 試し方: `tools/java-bot/transfer.js`（roundtrip・dup・quit・down・lost）。

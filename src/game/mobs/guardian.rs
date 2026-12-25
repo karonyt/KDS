@@ -7,11 +7,12 @@
 //!   終わりに当てる。溜める間に相手が見えなくなる・16 より離れると外れる（Target を 0 に戻す）。
 //!   傷 = 魔法 1（ハード +2・エルダー +2）+ attack（5。難しさで変わる）。当てたら相手を忘れて次を探す（Java と同じ）。
 //! - トゲ: 動いていない間（Java の moving = false）に殴った相手へ 2（death.attack.thorns）。
-//! - 泳ぐ: random_swim（1/80 で 10×7 の中の水の所へ。速さは underwater_movement × speed_multiplier）。浮かない。
-//!   陸（水の外）で地面にいると、はねる（上へ 0.5・横へ ±0.4・向きはばらばら・flop の音）。
+//! - 泳ぐ: random_swim（1/80 で 10×7 の中の水の所へ）。着くと底へ沈む。速さ・揺れ・沈み方は swim.rs。
+//!   陸（水の外）で地面にいると、はねる（上へ 0.5・横へ ±0.4 を、残っている速さに足す・向きはばらばら・flop の音は跳んだあとの足元。12 tick ごと）。
+//!   陸でも同じように狙う（溜めている間は跳ねない。溜めが終わると跳ね、2 tick ほどでまた狙う。BDS 1.26.70.3 12/24 bp/KaroSn1）。
 //! - エルダー: (age + id) % 1200 == 0（KARO_NEWMOB_FAST=1 で 100）に、50 以内のサバイバル/アドベンチャーの人へ採掘速度低下 III（6000 tick）。
-//!   すでに III 以上で 1200 tick 以上残っている人には付けない。付けた人へ幽霊の絵と音（LevelEvent 2006 = ParticleSoundGuardianGhost）。
-//!   Java の人には game event 10（src/java/boss.rs が LevelEvent 2006 から作る）。
+//!   すでに III 以上で 1200 tick 以上残っている人には付けない。幽霊の絵と音は、付けた人の ActorEvent 35（BDS 1.26.70.3 12/24。前は LevelEvent 2006）。
+//!   Java の人には game event 10（src/java/fx.rs が ActorEvent 35 から作る）。
 //! - ドロップは loot_tables（プリズマリンの欠片・結晶・魚・エルダーはぬれたスポンジ・潮の鍛冶型）。
 
 use super::wither::Tgt;
@@ -55,21 +56,22 @@ pub fn beam_target(m: &Mob) -> i64 {
 pub fn think(m: &mut Mob, c: &mut super::ai::Ctx) -> bool {
     m.ai.goal = None;
     m.ai.path.clear();
+    // 動いている間、とげが引っ込んで尾を振る（絵が query.is_moving を見る）。前は送っていなくて、泳いでいてもとげが出たままだった
+    let on = moving(m);
+    super::newmob::set_flag(m, super::more2::F_MOVING, on);
     let water = physics::in_water(c.t, c.sh, m.pos, m.size().1);
     if !water {
-        // 陸: はねる
-        if m.on_ground {
-            let r = &mut *c.rng;
-            m.vel = [(r.f32() * 2.0 - 1.0) * 0.4, 0.5, (r.f32() * 2.0 - 1.0) * 0.4];
-            m.yaw = r.f32() * 360.0;
-            m.head_yaw = m.yaw;
-            m.on_ground = false;
-            c.actions.push(Action::Sound { mob: m.rid, name: "flop" });
+        // 陸: はねる。溜めている間は跳ねずに、相手を見る
+        if m.ai.x.st == ST_BEAM {
+            m.ai.look_at = m.ai.x.spot;
+        } else if m.on_ground {
+            super::ai::flop(m, c, 0.5, 0.4);
+            let at = [m.pos[0] + m.vel[0], m.pos[1] + m.vel[1], m.pos[2] + m.vel[2]];
+            c.actions.push(Action::Noise { mob: m.rid, name: "flop", at, named: true });
         }
         return true;
     }
     m.fall = 0.0;
-    let elder = m.def().id == ELDER;
     match m.ai.x.st {
         ST_BEAM => {
             // 溜めている間は止まる（ゆっくり）
@@ -81,39 +83,18 @@ pub fn think(m: &mut Mob, c: &mut super::ai::Ctx) -> bool {
         }
         _ => {}
     }
-    // 泳ぐ先（1/80 か、着いた・無いとき）
-    // 着いたら止まる（moving = false。トゲが出る）
-    if m.ai.x.spot.is_some_and(|s| super::ai::dist2(s, m.pos) < 1.0) && m.ai.x.st != ST_BEAM {
+    let Some(s) = m.def().swim else { return true };
+    // 着いたら止まる（moving = false。トゲが出る）。壁の角などで進めない時もやめる。次の行き先は 1/80
+    if m.ai.x.spot.is_some_and(|to| swim::arrived(m, s, to) || swim::stuck(m, to)) {
         m.ai.x.spot = None;
     }
-    let need = m.ai.x.spot.is_none();
-    if need && (c.rng.next() % 80 == 0 || m.ai.x.st == ST_FLEE) {
-        m.ai.x.spot = None;
-        for _ in 0..10 {
-            let p = [m.pos[0].floor() as i32 + c.rng.range(-10, 10), m.pos[1].floor() as i32 + c.rng.range(-7, 7), m.pos[2].floor() as i32 + c.rng.range(-10, 10)];
-            if c.t.is_water(c.sh, p) {
-                m.ai.x.spot = Some([p[0] as f32 + 0.5, p[1] as f32 + 0.1, p[2] as f32 + 0.5]);
-                break;
-            }
-        }
+    if m.ai.x.spot.is_none() && (c.rng.next() % s.every == 0 || m.ai.x.st == ST_FLEE || m.age == m.ai.x.t1) {
+        m.ai.x.spot = (0..10).find_map(|_| swim::spot(m, c, 10, 7, true));
+        m.ai.stuck_at = m.age;
+        m.ai.stuck_pos = m.pos;
     }
-    let speed = m.def().speed * if elder { 0.5 } else { 1.0 } * if m.ai.x.st == ST_FLEE { 1.5 } else { 1.0 };
-    match m.ai.x.spot {
-        Some(s) if m.ai.x.st != ST_BEAM => {
-            let d = [s[0] - m.pos[0], s[1] - m.pos[1], s[2] - m.pos[2]];
-            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
-            m.vel = [0, 1, 2].map(|i| m.vel[i] + (d[i] / l * speed - m.vel[i]) * 0.125);
-            if d[0].abs() + d[2].abs() > 0.05 {
-                m.yaw = super::ai::rotlerp(m.yaw, (-d[0].atan2(d[2])).to_degrees(), 30.0);
-            }
-            if m.ai.look_at.is_none() {
-                m.head_yaw = m.yaw;
-            }
-        }
-        _ => {
-            // 浮かない（水の浮きを打ち消す）・ゆっくり止まる
-            m.vel = [m.vel[0] * 0.9, (m.vel[1] * 0.9).min(0.0) - 0.004, m.vel[2] * 0.9];
-        }
+    if let Some(to) = m.ai.x.spot {
+        swim::push(m, s, to, s.mult * if m.ai.x.st == ST_FLEE { 1.5 } else { 1.0 });
     }
     true
 }
@@ -149,11 +130,11 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashMap<
                 continue;
             }
             s.add_effect(fx::MINING_FATIGUE, 2, 6000, true);
-            cursed.push((id, s.position));
+            cursed.push((id, s.runtime_id));
         }
-        // LevelEvent 2006（ParticleSoundGuardianGhost）は絵と音の両方
-        for (id, p) in cursed {
-            out.push(id, pk::level_event(2006, p, 0));
+        // 絵と音は、本人のクライアントが自分の番号の 35 を見た時に出す
+        for (id, me) in cursed {
+            out.push(id, pk::actor_event(me, 35, 0));
         }
     }
     // ---- 相手 ----
@@ -167,7 +148,7 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashMap<
     }
     // 相手がいない・遠い・見えない → 外れる
     if let Some(tt) = t {
-        let ok = tgt_eye(m, sessions, tt, dim).is_some_and(|(p, _)| super::ai::dist2(p, eye) < follow * follow) && water;
+        let ok = tgt_eye(m, sessions, tt, dim).is_some_and(|(p, _)| super::ai::dist2(p, eye) < follow * follow);
         let seen = ok && {
             let p = tgt_eye(m, sessions, tt, dim).unwrap().0;
             super::wither::line_clear(m.terrain_in(dim), shared, eye, p)
@@ -180,7 +161,7 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashMap<
             st = ST_SWIM;
         }
     }
-    if t.is_none() && water && st == ST_SWIM && (age + rid) % 5 == 0 {
+    if t.is_none() && st == ST_SWIM && (age + rid) % 5 == 0 {
         // いちばん近い見える相手
         let mut best: Option<(Tgt, f32)> = None;
         for (&id, s) in sessions.iter() {
@@ -234,17 +215,26 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashMap<
     let uid = t.and_then(|tt| tgt_eye(m, sessions, tt, dim)).map(|x| x.1).unwrap_or(0);
     let look = t.and_then(|tt| tgt_eye(m, sessions, tt, dim)).map(|x| x.0);
     let mb = m.list.get_mut(&rid).unwrap();
+    // 狙い始めに声（目の高さ）、10 tick 後に溜める音（ActorEvent 28。前はどちらも送っていなかった。BDS 1.26.70.3 12/24）
     if st == ST_BEAM && mb.ai.x.st != ST_BEAM {
+        send_to(out, &mb.viewers, &voice(mb, "mob.warning"));
+    }
+    if st == ST_BEAM && age == start + 10 {
+        send_to(out, &mb.viewers, &pk::actor_event(rid, 28, 0));
+    }
+    if st == ST_BEAM {
+        mb.ai.x.spot = look;
+        mb.ai.look_at = look;
+    } else if mb.ai.x.st == ST_BEAM {
+        // 撃ち終わった・見失った: すぐ次の所へ泳ぐ（Java の GuardianAttackGoal.stop が randomStrollGoal.trigger を呼ぶ。
+        // 前は、相手の目があった所へ泳いで行った）
+        mb.ai.x.spot = None;
+        mb.ai.x.t1 = age + 1;
+        mb.ai.look_at = None;
     }
     mb.ai.x.beam = t;
     mb.ai.x.st = st;
     mb.ai.x.until = start;
-    if st == ST_BEAM {
-        mb.ai.x.spot = look;
-        mb.ai.look_at = look;
-    } else if mb.ai.x.st != ST_FLEE && mb.ai.x.spot == look && look.is_some() {
-        mb.ai.x.spot = None;
-    }
     if uid != mb.ai.x.beam_uid {
         mb.ai.x.beam_uid = uid;
         mb.meta_dirty = true;

@@ -165,6 +165,16 @@ pub fn serve_http(s: TcpStream) -> io::Result<()> {
                 }
             }
         }
+        // 中継の行き先のパック（行き先の RESOURCE_PACK_PUSH の URL はこの口を指す。proxy.rs）: 出した行き先から取って返す
+        None if path.split('?').next().and_then(|f| f.strip_prefix('/')).and_then(super::proxy::pack_backend).is_some() => {
+            let file = path.split('?').next().unwrap_or("").trim_start_matches('/');
+            let addr = super::proxy::pack_backend(file).unwrap_or_default();
+            let sa: std::net::SocketAddr = std::net::ToSocketAddrs::to_socket_addrs(addr.as_str())?.next().ok_or_else(|| io::Error::other("行き先を引けない"))?;
+            let mut up = TcpStream::connect_timeout(&sa, std::time::Duration::from_secs(5))?;
+            up.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
+            write!(up, "{method} /{file} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")?;
+            io::copy(&mut up, &mut s)?;
+        }
         None => {
             let body = b"not found\n";
             write!(s, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
@@ -271,8 +281,61 @@ pub fn apply_blocks(from_bedrock: &mut std::collections::HashMap<u32, u32>, bloc
     eprintln!("java: リソースパックの独自ブロック {n} 状態を当てた（置き場がほかと重なって当てない {clash}・表に無く石になる {miss}{}）", if eg.is_empty() { String::new() } else { format!(" 例 {}", eg.join(" / ")) });
 }
 
-/// 26.3 の DataComponents の番号（equippable）
+/// 26.3 の DataComponents の番号（equippable・use_effects・food・consumable）
 const EQUIPPABLE: i32 = 32;
+const USE_EFFECTS: i32 = 5;
+const FOOD: i32 = 23;
+const CONSUMABLE: i32 = 24;
+
+/// 押している間ずっと使う独自の物（引いて撃つ弓・構える盾。Earth の物は use_duration 72000 秒）。
+/// 0.1 秒で使い終わるスキルの道具などは違う
+pub(crate) fn held_long(x: &crate::game::bp::item::ItemX) -> bool {
+    !x.ammo.is_empty() || x.use_ticks.is_some_and(|t| t >= 20 * 60)
+}
+
+/// 独自の物の、使う時間・動き・使っている間の歩く速さ・食べ物の値を部品にする。足した部品の数を返す。
+/// 土台（紙・パン）のままだと、弓はクライアントが「引いている」にならないので撃てず、盾は構える動きが出ない。
+/// 食べ物は、どれも 1.6 秒で食べ終わったように見える。
+/// 0.1 秒などの短い物には付けない: 本物のクライアントは、使う時間が過ぎると 1 つ減らして見せる
+fn use_parts(w: &mut W, x: Option<&crate::game::bp::item::ItemX>, food: Option<&(i32, f32, bool, Option<String>, u32)>) -> i32 {
+    let ticks = match food {
+        Some(f) => f.4,
+        // 1 時間（バニラの弓・盾と同じ）
+        None if x.is_some_and(held_long) => 72000,
+        None => return 0,
+    };
+    // 統合版の use_animation の番号 → 26.3 の ItemUseAnimation
+    let anim = match x.map(|x| x.anim) {
+        Some(1) => 1,  // eat
+        Some(2) => 2,  // drink
+        Some(3) => 3,  // block
+        Some(4) => 4,  // bow
+        Some(6) => 5,  // spear（トライデントの構え）
+        Some(9) => 6,  // crossbow
+        Some(10) => 7, // spyglass
+        Some(12) => 9, // brush
+        _ => 0,
+    };
+    // 使っている間の音（minecraft:sound_event の番号）: entity.generic.eat 702・entity.generic.drink 701・intentionally_empty 1119
+    let sound = match anim {
+        1 => 702,
+        2 => 701,
+        _ => 1119,
+    };
+    // 秒・動き・音・粒（食べる動きだけ）・使い終わったときの効果（なし。サーバーが付ける）
+    w.varint(CONSUMABLE).f32(ticks as f32 / 20.0).varint(anim).varint(sound + 1).bool(anim == 1).varint(0);
+    let mut n = 1;
+    if let Some(m) = x.and_then(|x| x.move_mod) {
+        // 走れるか・使ったときの振動・歩く速さの倍率
+        w.varint(USE_EFFECTS).bool(m >= 1.0).bool(true).f32(m);
+        n += 1;
+    }
+    if let Some((nutrition, modifier, always, ..)) = food {
+        w.varint(FOOD).varint(*nutrition).f32(*nutrition as f32 * *modifier * 2.0).bool(*always);
+        n += 1;
+    }
+    n
+}
 
 /// 独自アイテム → Java の物（土台の番号・数・部品）。表に無い物は None
 pub fn item(data: &JavaData, t: &crate::game::items::Tables, st: &crate::game::items::Stack) -> Option<(i32, u8, u32)> {
@@ -294,6 +357,7 @@ pub fn item(data: &JavaData, t: &crate::game::items::Tables, st: &crate::game::i
         w.varint(super::comp::MAX_DAMAGE).varint(d);
         n += 1;
     }
+    n += use_parts(&mut w, crate::game::bp::item::get(t.name(st.id)), t.addon_foods.get(&st.id));
     if m.head_model {
         // equippable（32）: 頭・着る音（item.armor.equip_leather 73）・防具の見た目なし（→ クライアントは頭に item model を描く）・
         // 画面の覆いなし・誰でも・発射装置で着る・入れ替えできる・傷む・右クリックで着ない・刈れない・刈る音（item.shears.snip 1447）
@@ -339,6 +403,40 @@ pub fn item_by_model(data: &JavaData, t: &crate::game::items::Tables, model: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 使う時間の部品: 弓と盾は 1 時間・食べ物は定義の時間・短い道具とふつうの物には付かない
+    #[test]
+    fn use_parts_by_kind() {
+        use crate::game::bp::item::ItemX;
+        let read = |x: Option<&ItemX>, f: Option<&(i32, f32, bool, Option<String>, u32)>| {
+            let mut w = W::new();
+            let n = use_parts(&mut w, x, f);
+            (n, w.0)
+        };
+        assert_eq!(read(None, None), (0, vec![]));
+        let tool = ItemX { use_ticks: Some(2), move_mod: Some(0.85), ..Default::default() };
+        assert_eq!(read(Some(&tool), None), (0, vec![]));
+        let bow = ItemX { ammo: vec!["minecraft:arrow".into()], use_ticks: Some(1_440_000), move_mod: Some(0.35), anim: 4, ..Default::default() };
+        let (n, b) = read(Some(&bow), None);
+        assert_eq!(n, 2);
+        let mut r = super::super::codec::R::new(&b);
+        assert_eq!((r.varint().unwrap(), r.f32().unwrap(), r.varint().unwrap(), r.varint().unwrap()), (CONSUMABLE, 3600.0, 4, 1120));
+        assert_eq!((r.bool().unwrap(), r.varint().unwrap()), (false, 0));
+        assert_eq!((r.varint().unwrap(), r.bool().unwrap(), r.bool().unwrap(), r.f32().unwrap()), (USE_EFFECTS, false, true, 0.35));
+        assert_eq!(r.off, b.len());
+        let shield = ItemX { use_ticks: Some(1_440_000), anim: 3, ..Default::default() };
+        assert!(held_long(&bow) && held_long(&shield) && !held_long(&tool));
+        assert_eq!(read(Some(&shield), None).0, 1);
+        // ラーメン: 3 秒
+        let ramen = ItemX { use_ticks: Some(60), anim: 1, ..Default::default() };
+        let (n, b) = read(Some(&ramen), Some(&(10, 0.5, false, None, 60)));
+        assert_eq!(n, 2);
+        let mut r = super::super::codec::R::new(&b);
+        assert_eq!((r.varint().unwrap(), r.f32().unwrap(), r.varint().unwrap(), r.varint().unwrap()), (CONSUMABLE, 3.0, 1, 703));
+        assert_eq!((r.bool().unwrap(), r.varint().unwrap()), (true, 0));
+        assert_eq!((r.varint().unwrap(), r.varint().unwrap(), r.f32().unwrap(), r.bool().unwrap()), (FOOD, 10, 10.0, false));
+        assert_eq!(r.off, b.len());
+    }
 
     #[test]
     fn actions() {

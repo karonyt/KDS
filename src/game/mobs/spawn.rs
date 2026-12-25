@@ -28,12 +28,34 @@ pub fn floor_ok(t: &mut Terrain, sh: &Shared, below: [i32; 3]) -> bool {
     !no_floor(sh).contains(&h)
 }
 
+/// 雪の層なら、その上にモブが立つ高さ（マスの底から。1 枚は 0・2 枚は 0.125 … 8 枚は 0.875。Terrain::walk_boxes）
+pub fn snow_top(t: &mut Terrain, sh: &Shared, p: [i32; 3]) -> Option<f32> {
+    let h = t.block(sh, p);
+    sh.tables.blocks.get(&h)?.snow.map(|n| n.min(7) as f32 * 0.125)
+}
+
+/// 湧く所の足のマス p に立てるか（頭まで tall マスが空き・下に立てる・水の中でない）。立てるなら、マスの底からの高さ。
+/// 足のマスの雪の層は、どの高さでも空と同じに見て、その上面へ出す。
+/// BDS 1.26.70.3（12/24・KaroSnw2。同じ広さの床に雪を 0・1・2・4・8 枚）で湧いた数は、夜の石の床 36・30・43・37・24、昼の草の床 52・39・34・31・54、
+/// 出た高さは 0・0・0.125・0.375・0.875。じゅうたんの床は 1・0 で、湧かない。
+/// 前は、雪のマスに当たりの箱があるので「立てない」と見て、雪の積もった地面に何も湧かなかった
+pub fn stand(t: &mut Terrain, sh: &Shared, p: [i32; 3], tall: i32) -> Option<f32> {
+    if super::path::walkable(t, sh, p, tall, true) {
+        return Some(0.0);
+    }
+    let up = snow_top(t, sh, p)?;
+    // 雪に持ち上がった分、頭の 1 つ上も空いていること
+    let clear = (1..=tall).all(|dy| t.passable(sh, [p[0], p[1] + dy, p[2]]));
+    (clear && t.standable(sh, [p[0], p[1] - 1, p[2]])).then_some(up)
+}
+
 /// 体が入るか: ブロックの真ん中に立てた体の箱に、当たるブロックが無いこと
 /// （minecraft.wiki Mob_spawning の Bedrock: "The bounding box of the mob must not intersect any solid blocks"）。
 /// 選んだあとで見る（入らなければその回は湧かない）。12/23 BDS 1.26.70.3 で、でこぼこの床ではクモ（重みはゾンビと同じ）が
 /// ゾンビの 1/6、玄武岩の三角州のマグマキューブ（重みはストライダーの 5 倍）が 50 秒に 10 群れだけだった。
-/// 箱は実体の JSON の components の箱（グループの箱が付く前）: マグマキューブ・スライムは 2.08、ホグリンは 0.6
-pub fn roomy(t: &mut Terrain, sh: &Shared, d: &super::defs::MobDef, p: [i32; 3]) -> bool {
+/// 箱は実体の JSON の components の箱（グループの箱が付く前）: マグマキューブ・スライムは 2.08、ホグリンは 0.6。
+/// up: 足のマスの床からの高さ（雪の層の上に出るとき。stand）。まわりの雪の層は、それより高いときだけ当たる
+pub fn roomy(t: &mut Terrain, sh: &Shared, d: &super::defs::MobDef, p: [i32; 3], up: f32) -> bool {
     let (w, h) = match d.id.as_str() {
         "minecraft:magma_cube" | "minecraft:slime" => (2.08, 2.08),
         "minecraft:hoglin" => (0.6, 1.9),
@@ -44,7 +66,14 @@ pub fn roomy(t: &mut Terrain, sh: &Shared, d: &super::defs::MobDef, p: [i32; 3])
     }
     let half = w / 2.0;
     let (a, b) = ((0.5 - half).floor() as i32, (0.5 + half).ceil() as i32 - 1);
-    (0..h.ceil() as i32).all(|dy| (a..=b).all(|dx| (a..=b).all(|dz| t.boxes(sh, [p[0] + dx, p[1] + dy, p[2] + dz]).is_empty())))
+    (0..(h + up).ceil() as i32).all(|dy| {
+        (a..=b).all(|dx| {
+            (a..=b).all(|dz| {
+                let q = [p[0] + dx, p[1] + dy, p[2] + dz];
+                t.boxes(sh, q).is_empty() || snow_top(t, sh, q).is_some_and(|s| dy as f32 + s <= up + 1e-3)
+            })
+        })
+    })
 }
 
 /// 湧かない床のブロック（状態ごとの番号）。上の面が固くないもの（下付きハーフ・葉・ハチミツ・チェストなど）と、湧かない名前（no_floor_name）
@@ -761,6 +790,86 @@ mod tests {
         assert_eq!(biome_in_data3d(&d, [0, -48, 0]), Some(4));
         assert_eq!(biome_in_data3d(&d, [0, -47, 0]), Some(21));
         assert_eq!(biome_in_data3d(&d, [0, -31, 0]), Some(21));
+    }
+}
+
+/// 雪の積もった地面（12/24）: 歩ける・湧ける・雪の上面へ出る。本物の Shared（バニラの表）の上で、Terrain の覚えにブロックを並べて試す
+#[cfg(test)]
+mod snow_tests {
+    use super::*;
+    use crate::game::blocks::state;
+    use crate::game::mobs::path;
+
+    fn shared() -> Shared {
+        let _ = crate::data::vanilla();
+        Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap())
+    }
+    /// y=199 に石の床、y=200 に f の物、その上は空気
+    fn field(sh: &Shared, f: impl Fn(i32, i32) -> u32) -> Terrain {
+        let stone = state::of(&sh.blocks, "minecraft:stone", &[]).unwrap();
+        let mut t = Terrain::default();
+        for x in -4..=8 {
+            for z in -4..=4 {
+                t.memo.insert([x, 199, z], stone);
+                t.memo.insert([x, 200, z], f(x, z));
+                for y in 201..=206 {
+                    t.memo.insert([x, y, z], sh.air);
+                }
+            }
+        }
+        t
+    }
+    fn snow(sh: &Shared, height: i32) -> u32 {
+        state::of(&sh.blocks, "minecraft:snow_layer", &[("height", state::V::I(height))]).unwrap()
+    }
+
+    #[test]
+    fn mobs_walk_over_snow() {
+        let sh = shared();
+        for height in 0..8 {
+            let s = snow(&sh, height);
+            let mut t = field(&sh, |_, _| s);
+            // 0.6 より高い雪（6 枚から）は、道の上では 1 つ上のマスに立つ
+            let y = if height < 5 { 200 } else { 201 };
+            let route = path::find(&mut t, &sh, [0, y, 0], [4, y, 0], 2, true, 2000);
+            assert_eq!(route.last().map(|p| (p[0], p[2])), Some((4, 0)), "雪 {} 枚の床で道が無い: {route:?}", height + 1);
+        }
+        // 1 枚の雪は体に当たらない・2 枚から当たる
+        let (one, two) = (snow(&sh, 0), snow(&sh, 1));
+        let mut t = field(&sh, |x, _| if x < 2 { one } else { two });
+        assert!(t.passable(&sh, [0, 200, 0]) && !t.passable(&sh, [2, 200, 0]));
+    }
+
+    #[test]
+    fn mobs_spawn_on_snow() {
+        let sh = shared();
+        for height in 0..8 {
+            let s = snow(&sh, height);
+            let mut t = field(&sh, |_, _| s);
+            assert_eq!(stand(&mut t, &sh, [0, 200, 0], 2), Some(height as f32 * 0.125), "雪 {} 枚", height + 1);
+            // 幅の広いモブ（クモ 1.4）も、同じ高さの雪の上なら入る
+            let spider = &crate::game::mobs::tables().defs[crate::game::mobs::tables().find("minecraft:spider").unwrap()];
+            assert!(roomy(&mut t, &sh, spider, [0, 200, 0], height as f32 * 0.125), "クモ・雪 {} 枚", height + 1);
+        }
+        let s = snow(&sh, 1);
+        // 低い天井: 雪に持ち上がって頭がつかえる所には出さない（1 枚なら出る）
+        let stone = state::of(&sh.blocks, "minecraft:stone", &[]).unwrap();
+        let mut t = field(&sh, |_, _| s);
+        t.memo.insert([0, 202, 0], stone);
+        assert_eq!(stand(&mut t, &sh, [0, 200, 0], 2), None);
+        t.memo.insert([0, 200, 0], snow(&sh, 0));
+        assert_eq!(stand(&mut t, &sh, [0, 200, 0], 2), Some(0.0));
+        // じゅうたんの床には湧かない（BDS と同じ）
+        let carpet = state::of(&sh.blocks, "minecraft:white_carpet", &[]).unwrap();
+        let mut t = field(&sh, |_, _| carpet);
+        assert_eq!(stand(&mut t, &sh, [0, 200, 0], 2), None);
+        // 隣の雪のほうが高い・隣が石: クモは入らない
+        let hi = snow(&sh, 4);
+        for side in [hi, stone] {
+            let mut t = field(&sh, |x, _| if x == 1 { side } else { s });
+            let spider = &crate::game::mobs::tables().defs[crate::game::mobs::tables().find("minecraft:spider").unwrap()];
+            assert!(!roomy(&mut t, &sh, spider, [0, 200, 0], 0.125));
+        }
     }
 }
 

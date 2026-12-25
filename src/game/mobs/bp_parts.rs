@@ -29,7 +29,8 @@ fn vanilla(id: &str) -> &'static [u32] {
         "cave_spider" | "creaking" | "enderman" | "phantom" | "shulker" | "spider" | "sulfur_cube" => &[89, 119],
         "drowned" | "frostbite" | "husk" | "skeleton" | "zombie" => &[89, 126],
         "happy_ghast" => &[89, 119, 124],
-        "armadillo" => &[89, 118, 127],
+        // 118 は丸まっている間だけ（newmob.rs。BDS 1.26.70.3 12/24: 傷ついて丸まった次の tick から）
+        "armadillo" => &[89, 127],
         "xp_orb" => &[127],
         _ => &[],
     }
@@ -170,7 +171,7 @@ pub(super) fn in_climbable(t: &mut physics::Terrain, sh: &Shared, pos: [f32; 3])
     })
 }
 
-/// 体が触れているマスに足止めのブロックがあれば (横, 縦) の倍（Java の makeStuckInBlock の値。BDS では測っていない）
+/// 体が触れているマスに足止めのブロックがあれば (横, 縦) の倍（Java の makeStuckInBlock の値。巣と粉雪は BDS 1.26.70.3 で同じ 12/24 bp/KaroSt1）
 pub(super) fn stuck(t: &mut physics::Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, d: &'static defs::MobDef) -> Option<[f32; 2]> {
     let r = w / 2.0 - 0.001;
     for x in (pos[0] - r).floor() as i32..=(pos[0] + r).floor() as i32 {
@@ -184,7 +185,8 @@ pub(super) fn stuck(t: &mut physics::Terrain, sh: &Shared, pos: [f32; 3], w: f32
                     "minecraft:sweet_berry_bush" => [0.8, 0.75],
                     _ => continue,
                 };
-                if slow_immune(d, n) {
+                // ボート・トロッコはベリーの茂みでは遅くならない（BDS 1.26.70.3 12/24 bp/KaroSt1）
+                if slow_immune(d, n) || d.vehicle.is_some() && n == "minecraft:sweet_berry_bush" {
                     continue;
                 }
                 return Some(k);

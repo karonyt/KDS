@@ -183,7 +183,8 @@ fn spawn_baby(tk: &mut Tk, id: &str, at: [f32; 3]) {
     }
 }
 
-/// カメの卵: 砂の上で、朝の前（21062〜21904）は必ず、ほかは 1/500 で 1 段進む。割れ目 2 段の次で子ガメ
+/// カメの卵: 砂の上で、朝の前（21062〜21904）は必ず、ほかは 1/500 で 1 段進む。割れ目 2 段の次で子ガメ。
+/// 12/24 まで mobs/newmob.rs にも同じ進み方があって、2 倍の速さで孵っていた（向こうを消した）
 pub fn turtle_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     if !(21062..=21904).contains(&tod(tk)) && tk.rand(500) != 0 {
         return;
@@ -211,7 +212,11 @@ pub fn turtle_random(tk: &mut Tk, p: [i32; 3], rid: u32) {
     tk.sound("block.turtle_egg.hatch", p);
     tk.set(p, tk.air());
     for i in 0..n {
-        spawn_baby(tk, "minecraft:turtle", [p[0] as f32 + 0.3 + i as f32 * 0.2, p[1] as f32, p[2] as f32 + 0.3]);
+        let at = [p[0] as f32 + 0.3 + i as f32 * 0.2, p[1] as f32, p[2] as f32 + 0.3];
+        if let Some(def) = tables().find("minecraft:turtle") {
+            let yaw = tk.f() * 360.0;
+            tk.ents.mobs.spawn_ex(tk.sh, def, at, yaw, true, Some("minecraft:entity_born"));
+        }
     }
 }
 
@@ -618,29 +623,16 @@ fn lichen_spread(tk: &mut Tk, p: [i32; 3], rid: u32) -> bool {
     false
 }
 
-// ---- きしむ心臓 ----
+// ---- クリーキングの心臓 ----
 
-/// 軸の向きの両側がペールオークの原木なら、昼は dormant・夜は awake、そうでなければ uprooted
-/// （BDS 1.26.70.3 12/22・bp/Ticknt2day/nig。時刻は minecraft.wiki「Creaking Heart」の 12600〜23400）
+/// 軸の向きの両側がペールオークの原木なら、昼は dormant・地上の夜は awake、そうでなければ uprooted（mobs/heart.rs の want。
+/// BDS 1.26.70.3 12/22・bp/Ticknt2day/nig）。12/25 までは、隣のチャンクがまだ無いと uprooted にしていた
 pub fn heart(tk: &mut Tk, p: [i32; 3], rid: u32) {
-    let axis = state::get_s(&tk.sh.blocks, rid, "pillar_axis").unwrap_or("y").to_string();
-    let d = match axis.as_str() {
-        "x" => [1, 0, 0],
-        "z" => [0, 0, 1],
-        _ => [0, 1, 0],
-    };
-    let ok = [d, [-d[0], -d[1], -d[2]]].iter().all(|&d| {
-        let r = tk.get(add(p, d));
-        matches!(name(tk, r), "pale_oak_log" | "stripped_pale_oak_log" | "pale_oak_wood" | "stripped_pale_oak_wood") && state::get_s(&tk.sh.blocks, r, "pillar_axis") == Some(axis.as_str())
-    });
-    let want = if !ok {
-        "uprooted"
-    } else if (12600..23401).contains(&tod(tk)) {
-        "awake"
-    } else {
-        "dormant"
-    };
-    if state::get_s(&tk.sh.blocks, rid, "creaking_heart_state") != Some(want) {
-        tk.set(p, state::set(&tk.sh.blocks, rid, &[("creaking_heart_state", V::S(want))]));
+    use crate::game::mobs::heart;
+    let (blocks, dim) = (&tk.sh.blocks, crate::game::dim::current());
+    let night = heart::night(tod(tk)) && dim == 0;
+    let want = heart::want(blocks, rid, p, |q| Some(tk.get(q)).filter(|&r| r != UNLOADED), night, heart::busy(dim, p));
+    if let Some(s) = want.filter(|s| state::get_s(blocks, rid, "creaking_heart_state") != Some(*s)) {
+        tk.set(p, state::set(blocks, rid, &[("creaking_heart_state", V::S(s))]));
     }
 }

@@ -1551,9 +1551,10 @@ async function frame (b) {
   const p = b.entity.position.floored()
   const q = p.offset(2, 0, 0)
   const raw = {}
-  b._client.on('spawn_entity', (d) => { if (d.entityId >= 0x60000000) { raw.add = d; console.log('  ADD_ENTITY', JSON.stringify(d)) } })
-  b._client.on('entity_metadata', (d) => { if (d.entityId >= 0x60000000) { raw.meta = d; console.log('  SET_ENTITY_DATA', JSON.stringify(d.metadata)) } })
-  b._client.on('entity_destroy', (d) => { if ((d.entityIds || []).some((x) => x >= 0x60000000)) raw.gone = true })
+  const isFrame = (id) => id < 0 && ((id >>> 29) === 5) // 額縁の番号（src/java/frames.rs の FRAME_BASE 0xA000_0000〜0xBFFF_FFFF）
+  b._client.on('spawn_entity', (d) => { if (isFrame(d.entityId)) { raw.add = d; console.log('  ADD_ENTITY', JSON.stringify(d)) } })
+  b._client.on('entity_metadata', (d) => { if (isFrame(d.entityId)) { raw.meta = d; console.log('  SET_ENTITY_DATA', JSON.stringify(d.metadata)) } })
+  b._client.on('entity_destroy', (d) => { if ((d.entityIds || []).some(isFrame)) raw.gone = true })
   b.chat(`/setblock ${q.x + 1} ${q.y} ${q.z} stone`)
   b.chat(`/setblock ${q.x} ${q.y} ${q.z} frame ["facing_direction"=4]`)
   b.chat(`/give .${name} diamond 3`)
@@ -1594,8 +1595,9 @@ async function frame (b) {
 async function frame2 (b) {
   const adds = []
   const metas = {}
-  b._client.on('spawn_entity', (d) => { if (d.entityId >= 0x60000000) adds.push(d) })
-  b._client.on('entity_metadata', (d) => { if (d.entityId >= 0x60000000) metas[d.entityId] = d.metadata })
+  const isFrame = (id) => id < 0 && ((id >>> 29) === 5) // 額縁の番号（src/java/frames.rs の FRAME_BASE 0xA000_0000〜0xBFFF_FFFF）
+  b._client.on('spawn_entity', (d) => { if (isFrame(d.entityId)) adds.push(d) })
+  b._client.on('entity_metadata', (d) => { if (isFrame(d.entityId)) metas[d.entityId] = d.metadata })
   const p = b.entity.position.floored()
   const up = p.offset(-2, 0, 2) // 床の上（上向き）
   const dn = p.offset(-2, 2, -2) // 天井の下（下向き）

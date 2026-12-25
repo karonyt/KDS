@@ -24,7 +24,7 @@
 //! - 部位の当たり（12/7）: 殴った所（ClickedPosition）・矢の当たった所が頭（体の前 4 ブロックより先）ならそのまま、ほかは 1/4 + min(傷, 1)（Java と同じ）。
 //! - 呼び直す（12/7）: 倒したあと、出口ゲートの縁の 4 か所（中心から東西南北に 3）にエンドクリスタルを置くと、
 //!   ゲートを閉じ → 水晶の光線が空へ → 柱を 1 本ずつ照らして爆発の絵 → 4 つが爆発して消え（ブロックは壊さない）、ドラゴンと柱の水晶が出る。
-//!   儀式の間の 4 つは壊れない。置いたクリスタル（placed）はどこでも、殴る・矢・爆発で壊れて爆発 6。保存しない（起動し直すと消える）。
+//!   儀式の間の 4 つは壊れない。置いた・出したクリスタルの壊れ方・保存は crystal.rs。
 //!
 //! 軽さ: エンドに人がいるときだけ動く。1 tick にするのは、ドラゴン 1 体と水晶 10 個・エンドにいる人の数だけ。
 //! 未: 外の島の地形・息の雲をガラス瓶で汲む・置いたクリスタルの保存。
@@ -68,11 +68,16 @@ pub struct Fight {
     /// ボスバーを出している人
     bar: HashSet<ConnId>,
     bar_hp: f32,
-    /// 置いたエンドクリスタル（どの次元でも。placed_tick）
-    pub placed: Vec<u64>,
     /// 呼び直しの儀式の tick と、使っている 4 つ
     respawn: Option<u32>,
     ritual: Vec<u64>,
+}
+
+impl Fight {
+    /// 呼び直しの儀式に使っている水晶か
+    pub(super) fn in_ritual(&self, rid: u64) -> bool {
+        self.ritual.contains(&rid)
+    }
 }
 
 impl Default for Fight {
@@ -95,7 +100,6 @@ impl Default for Fight {
             hit_at: HashMap::new(),
             bar: HashSet::new(),
             bar_hp: -1.0,
-            placed: vec![],
             respawn: None,
             ritual: vec![],
         }
@@ -418,13 +422,12 @@ pub fn place_crystal(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
         return false;
     }
     let Some(&def) = tables().by_id.get(CRYSTAL) else { return false };
-    let rid = ents.mobs.spawn(shared, def, p, 0.0, false);
+    // ふつうの物として残す（チャンクの記録に書く。前は書かず、止めると消えていた）。壊れ方は crystal.rs
+    let rid = ents.mobs.spawn(shared, def, p, 0.0, true);
     if let Some(x) = ents.mobs.list.get_mut(&rid) {
-        x.boss = true;
         x.no_base = true;
         x.on_ground = true;
     }
-    ents.mobs.fight.placed.push(rid);
     if dbg() {
         eprintln!("置く: エンドクリスタル {rid} {p:?}（次元 {d}）");
     }
@@ -432,34 +435,6 @@ pub fn place_crystal(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session
         super::life::use_held(sessions, shared, id, None, out);
     }
     true
-}
-
-/// 置いたクリスタルが壊れたら爆発（6）。儀式の 4 つは壊れない。
-pub fn placed_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, difficulty: i32) {
-    let mut boom = vec![];
-    let ritual = &m.fight.ritual;
-    let list = &mut m.list;
-    m.fight.placed.retain(|rid| match list.get_mut(rid) {
-        Some(c) if c.health > 0.0 && c.dead.is_none() => true,
-        Some(c) if ritual.contains(rid) => {
-            c.health = 1.0;
-            true
-        }
-        Some(c) => {
-            boom.push((*rid, c.pos, c.dim));
-            false
-        }
-        None => false,
-    });
-    for (rid, pos, d) in boom {
-        let _d = dim::enter(d);
-        m.remove(shared, rid, out);
-        let grief = shared.body.gamerules.bool("mobgriefing");
-        if dbg() {
-            eprintln!("エンド: 置いたクリスタル {rid} が壊れた {pos:?}");
-        }
-        explode(m, shared, ents, sessions, out, rng, [pos[0], pos[1], pos[2]], 6.0, grief, difficulty, None);
-    }
 }
 
 /// 出口ゲートの縁の 4 か所（中心から東西南北に 3、ゲートの面の上）
@@ -474,8 +449,7 @@ fn check_ritual(m: &mut Mobs) {
     }
     let mut use_ = vec![];
     for sp in ritual_spots(m.fight.portal_y) {
-        let found = m.fight.placed.iter().copied().find(|r| m.list.get(r).is_some_and(|c| c.dim == dim::END && c.health > 0.0 && c.pos[0].floor() as i32 == sp[0] && c.pos[2].floor() as i32 == sp[2] && (c.pos[1].floor() as i32 - sp[1]).abs() <= 1));
-        match found {
+        match crystal::free_at(m, sp) {
             Some(r) => use_.push(r),
             None => return,
         }
@@ -539,9 +513,9 @@ fn ritual_tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
     m.fight.respawn = None;
     for r in std::mem::take(&mut m.fight.ritual) {
         let Some(pos) = m.list.get(&r).map(|c| c.pos) else { continue };
-        m.fight.placed.retain(|x| *x != r);
+        let src = m.list.get(&r).map(crate::script::events::mdesc);
         m.remove(shared, r, out);
-        explode(m, shared, ents, sessions, out, rng, [pos[0], pos[1], pos[2]], 6.0, false, difficulty, None);
+        crystal::blow(m, shared, ents, sessions, out, rng, difficulty, src, pos, false);
     }
     {
         let mut s = shared.ws.end_fight.lock().unwrap();
@@ -597,7 +571,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         ritual_tick(m, shared, ents, sessions, out, rng, difficulty);
         return;
     }
-    if now % 10 == 0 && !m.fight.placed.is_empty() && m.fight.dragon.is_none() {
+    if now % 10 == 0 && m.fight.dragon.is_none() {
         let s = shared.ws.end_fight.lock().unwrap().clone();
         if s.killed && !s.active {
             check_ritual(m);
@@ -629,6 +603,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         }
     }
     for &(_, rid, pillar, pos) in broken.iter().rev() {
+        let src = m.list.get(&rid).map(crate::script::events::mdesc);
         m.remove(shared, rid, out);
         m.fight.crystals.retain(|c| c.0 != rid);
         {
@@ -637,7 +612,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mut H
         }
         shared.ws.mark_dirty();
         let grief = shared.body.gamerules.bool("mobgriefing");
-        explode(m, shared, ents, sessions, out, rng, [pos[0], pos[1], pos[2]], 6.0, grief, difficulty, None);
+        crystal::blow(m, shared, ents, sessions, out, rng, difficulty, src, pos, grief);
         if m.fight.healer == Some(rid) {
             m.fight.healer = None;
             if let Some(d) = m.list.get_mut(&drid) {

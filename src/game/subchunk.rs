@@ -54,9 +54,9 @@ pub fn level_chunk(sh: &Shared, dim: i32, x: i32, z: i32, cache: Option<u64>) ->
     let Some(w) = sh.world_in(dim) else { return Ok(None) };
     let pos = ChunkPos { x, z, dim };
     Ok(w.network_parts(pos, &sh.blocks, sh.air, sh.fallback_block, None, false)?.map(|p| match cache {
-        // biomes の最後の 1 バイトは縁（border blocks の数 0）
-        Some(conn) if p.biomes.len() > 1 => {
-            let (bio, border) = p.biomes.split_at(p.biomes.len() - 1);
+        // biomes の終わりは縁（ボーダーの柱の数 1 バイト + 柱。world/border.rs）
+        Some(conn) if p.biomes.len() > p.border => {
+            let (bio, border) = p.biomes.split_at(p.biomes.len() - p.border);
             let h = super::blobcache::xxh64(bio);
             super::blobcache::put(conn, vec![(h, bio.to_vec())]);
             pk::level_chunk_request_blobs(x, z, dim, p.count as i32, &[h], border)

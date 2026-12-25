@@ -437,7 +437,8 @@ fn run<'js>(c: &Ctx<'js>, dim: i32, o: &Object<'js>) -> Result<Value<'js>> {
         }
         if !q.players_only {
             for m in w.ents.mobs.list.values() {
-                if m.dead.is_some() || (dim >= 0 && m.dim != dim) {
+                // 倒れた瞬間（体力 0。倒れる処理はモブの tick）から出ない（BDS 1.26.70.3 12/24。前は倒した tick の間だけ残っていた）
+                if m.dead.is_some() || m.health <= 0.0 || (dim >= 0 && m.dim != dim) {
                     continue;
                 }
                 let p = [m.pos[0] as f64, (m.pos[1] - m.base_off()) as f64, m.pos[2] as f64];

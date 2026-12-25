@@ -12,6 +12,11 @@ use std::sync::OnceLock;
 
 const RESOLVABLE_PROFILE: i32 = 41;
 
+/// 表を先に読む（mod.rs の warmer）
+pub(crate) fn warm() {
+    let _ = table();
+}
+
 fn table() -> &'static HashMap<String, (Vec<String>, bool)> {
     static T: OnceLock<HashMap<String, (Vec<String>, bool)>> = OnceLock::new();
     T.get_or_init(|| {

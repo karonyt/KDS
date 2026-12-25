@@ -188,6 +188,7 @@ pub static MONUMENTS: std::sync::LazyLock<Later<[i32; 6]>> = std::sync::LazyLock
         v.iter().map(|s| [s.bb.x0, s.bb.y0, s.bb.z0, s.bb.x1, s.bb.y1, s.bb.z1]).collect()
     })
 });
+pub static HUT_SPOTS: std::sync::LazyLock<Later<[i32; 4]>> = std::sync::LazyLock::new(|| Later::new(hut_spots_in_chunk));
 pub static OUTPOST_SPOTS: std::sync::LazyLock<Later<[i32; 4]>> = std::sync::LazyLock::new(|| Later::new(outpost_spots_in_chunk));
 pub static FORTRESS_SPOTS: std::sync::LazyLock<Later<[i32; 4]>> = std::sync::LazyLock::new(|| Later::new(fortress_spots_in_chunk));
 
@@ -213,6 +214,25 @@ fn fortress_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
             if !out.contains(&spot) {
                 out.push(spot);
             }
+        }
+    }
+    out
+}
+
+/// このチャンクにある、地形生成が作った沼の小屋の湧き場所（x, z, 下の y, 上の y。12/25）。
+/// 統合版は小屋に 1 マスだけ: 床の上、作業台の 2 つ手前（minecraft.wiki Swamp_Hut）。作業台は部品の中の (3, 2, 6)・床は y 1 なので、
+/// (3, 2, 4) = 小屋の箱（7×7×9）の真ん中。高さは置くときに箱の中の地面の高さの平均へ動く（scattered.rs の average_ground）ので、
+/// 同じ平均を地形の計算から出し、床の上の 1 段と、ずれたときのために上下 1 を返す（屋根の上には届かない）
+fn hut_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
+    let Some(Server::Vanilla { shared, .. }) = get_dim(0) else { return vec![] };
+    let dim = &shared.ow.dim;
+    let mut out = vec![];
+    for s in shared.ow.structures.starts_in_chunk_of(dim, cx, cz, &|k| k.ends_with("swamp_hut")) {
+        for p in &s.pieces {
+            let b = p.core().bb;
+            let cols: Vec<i32> = (b.x0..=b.x1).flat_map(|x| (b.z0..=b.z1).map(move |z| (x, z))).map(|(x, z)| dim.base_height_hm(x, z, false)).collect();
+            let y0 = cols.iter().sum::<i32>() / (cols.len() as i32).max(1);
+            out.push([(b.x0 + b.x1) / 2, (b.z0 + b.z1) / 2, y0 + 1, y0 + 3]);
         }
     }
     out

@@ -171,6 +171,10 @@ pub struct BlockProps {
     pub item_speeds: Vec<(String, f32)>,
     /// 当たり判定の箱（0〜1 の座標, minX minY minZ maxX maxY maxZ）
     pub boxes: Vec<[f32; 6]>,
+    /// 投げた物・矢・見通し・爆発の陰が当たる箱（boxes と違う物だけ。Tables::clip_boxes・Terrain::clip）。
+    /// 柵・塀・フェンスゲートは、体の当たりが 1.5 の高さで、投げた物の当たりは見た目の高さ（1。BDS 1.26.70.3 12/24 bp/KaroFn1: 柵の横木に
+    /// 真上から落とした矢は 1.0 で刺さり、1.25 の高さを横に飛ばした雪玉・矢・ポーション・ウィンドチャージは柵も塀も越える。石の落とし物は 1.5 で止まる）
+    pub clip: Option<Vec<[f32; 6]>>,
     /// 面が固いか（下・上・北・南・西・東）
     pub solid: [bool; 6],
 }
@@ -276,6 +280,8 @@ pub struct Tables {
     pub recipes: HashMap<u32, Recipe>,
     /// 中身を引き継ぐレシピの番号（BDS の user_data_shapeless: シュルカーボックス・バンドルの染め直し。craft_special.rs）
     pub user_data_recipes: std::collections::HashSet<u32>,
+    /// 作業台で作った物に付いている中の情報（(番号, meta) → 花火の Fireworks・花火の星の FireworksItem と customColor・旗の Type）。`fill_made`
+    made_nbt: HashMap<(i16, u32), Compound>,
     /// クリエイティブの番号 → アイテム
     pub creative: HashMap<u32, Stack>,
     pub shield_id: i16,
@@ -452,6 +458,26 @@ mod fix_solid_tests {
     }
 }
 
+/// レシピの出来上がりに付く中の情報（recipes.json の NBTData）。型は BDS の CraftingData のとおり:
+/// 色の並び（FireworkColor・FireworkFade）は ByteArray、旗の Type と customColor は Int、ほかの数は Byte、空の Explosions は型 0 のリスト
+fn recipe_nbt(v: &serde_json::Value) -> Option<Compound> {
+    use serde_json::Value as J;
+    let o = v.as_object().filter(|o| !o.is_empty())?;
+    let mut c = Compound::new();
+    for (k, v) in o {
+        let x = match v {
+            J::Object(_) => Value::Compound(recipe_nbt(v).unwrap_or_default()),
+            J::Array(a) if k == "FireworkColor" || k == "FireworkFade" => Value::ByteArray(a.iter().map(|x| x.as_i64().unwrap_or(0) as u8).collect()),
+            J::Array(a) => Value::List(if a.is_empty() { 0 } else { 10 }, a.iter().filter_map(recipe_nbt).map(Value::Compound).collect()),
+            J::String(s) => Value::String(s.clone()),
+            v if k == "Type" || k == "customColor" => Value::Int(v.as_i64().unwrap_or(0) as i32),
+            v => Value::Byte(v.as_i64().unwrap_or(0) as i8),
+        };
+        c.insert(k.clone(), x);
+    }
+    Some(c)
+}
+
 fn states_from_json(v: &serde_json::Value) -> Compound {
     let mut c = Compound::new();
     for s in v.as_array().into_iter().flatten() {
@@ -592,14 +618,10 @@ impl Tables {
                         if matches!(b["name"].as_str(), Some("minecraft:mud" | "minecraft:soul_sand")) && a == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0] {
                             a[4] = 0.875;
                         }
-                        // 塀の当たりは 1.5（柵と同じ。表は見た目の高さ 0.8125〜1 のままで、モブが塀＋カーペットを越えていた。
-                        // BDS 1.26.70.3: 丸石の塀の上にカーペットを敷いた囲いから牛・羊・ニワトリ・ゾンビとも出ない 12/14）
-                        if states.get("wall_post_bit").is_some() {
-                            a[4] = 1.5;
-                        }
                         a
                     })
                     .collect(),
+                clip: None,
                 solid: {
                     let mut a = [false; 6];
                     for (i, v) in a.iter_mut().enumerate() {
@@ -622,6 +644,17 @@ impl Tables {
             }
             if p.boxes.is_empty() && name.ends_with("shulker_box") {
                 p.boxes = vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+            }
+            // 塀（wall_box）・柵・フェンスゲート: 体の当たりは 1.5、投げた物の当たりは見た目の高さ
+            if states.get("wall_post_bit").is_some() {
+                let (b, top) = wall_box(&states);
+                p.boxes = vec![b];
+                p.clip = Some(vec![[b[0], b[1], b[2], b[3], top, b[5]]]);
+            } else if name.ends_with("fence_gate") {
+                // 閉じたゲートは 1.5 のまま: 横からの矢には当たり、マスの上の面から入る矢は抜ける（mobs/thrown.rs の over。
+                // BDS 1.26.70.3 12/24 bp/KaroAr1: 真上から落とした矢は、向き・塀の中かどうかに関係なく 45 本とも下まで落ちた）
+            } else if p.boxes.iter().any(|b| b[4] > 1.0) {
+                p.clip = Some(p.boxes.iter().map(|b| [b[0], b[1], b[2], b[3], b[4].min(1.0), b[5]]).collect());
             }
             // 表（dragonfly）と BDS 1.26.70.3 の当たりが違う物（12/17。平らなワールドでブロックの真上と端から石を落とし、止まった高さを測った）
             match name {
@@ -650,9 +683,43 @@ impl Tables {
                     p.boxes.clear();
                     p.solid = [false; 6];
                 }
+                // ここから下は、全ブロックの全状態へ石を 9 点から落として見比べた分（BDS 1.26.70.3 12/24・bp/KaroSh1。表と違った物だけ）
+                // オークのトラップドア: 板の厚さは 0.1825（鉄・銅・ほかの木は表が 0.1825、オークだけ 0.1875）
+                "minecraft:trapdoor" => {
+                    for v in p.boxes.iter_mut().flatten() {
+                        *v = if *v == 0.1875 { 0.1825 } else if *v == 0.8125 { 0.8175 } else { *v };
+                    }
+                }
+                // スイレンの葉の上は 0.09375（表は 0.0156）
+                "minecraft:waterlily" => p.boxes = vec![[0.0625, 0.0, 0.0625, 0.9375, 0.09375, 0.9375]],
+                // 砥石: 立てて・天井は 1.0 まで、壁付けは上の面 0.875（表は 0.95・0.825。横は 0.825 までで、反対の側より細かった）
+                "minecraft:grindstone" => {
+                    for v in p.boxes.iter_mut().flatten() {
+                        *v = if *v == 0.95 { 1.0 } else if *v == 0.825 { 0.875 } else { *v };
+                    }
+                }
+                // ホッパーの中の底は 0.6875（表は 0.625。止めたホッパーに載せた石が 0.688 で止まる）
+                "minecraft:hopper" => p.boxes.iter_mut().filter(|b| b[4] == 0.625).for_each(|b| b[4] = 0.6875),
+                // わらのベッドの高さは 0.25（表はふつうのベッドと同じ 0.5625）
+                "minecraft:straw_bed" => p.boxes = vec![[0.0, 0.0, 0.0, 1.0, 0.25, 1.0]],
+                // 銅のゴーレムの像の高さは 0.875（表は丸ごとの箱）
+                n if n.ends_with("copper_golem_statue") => p.boxes = vec![[0.1875, 0.0, 0.1875, 0.8125, 0.875, 0.8125]],
+                // 棚キノコの上の面は 0.6875（表は 0.25）
+                "minecraft:shelf_mushroom" => p.boxes.iter_mut().for_each(|b| b[4] = 0.6875),
+                // 頭の facing_direction 0 は床に置いた形（表は天井に付いた形）
+                n if (n.ends_with("_head") || n.ends_with("_skull")) && states.int("facing_direction") == Some(0) => p.boxes = vec![[0.25, 0.0, 0.25, 0.75, 0.5, 0.75]],
+                // はしごの facing_direction 0・1 は当たりなし（表は 0 が丸ごとの箱）
+                "minecraft:ladder" if matches!(states.int("facing_direction"), Some(0 | 1)) => p.boxes.clear(),
+                // 鉄のドア: 表はどの状態も南向きの閉じた形のまま（ほかのドアは向き・開き・左右ごとにある）。BDS は木のドアと同じ形（bp/KaroSt1 の 16 通り）
+                "minecraft:iron_door" => p.boxes = vec![door_box(&states)],
+                // 階段: 表は minecraft:corner ごとに角の形。BDS は隣のブロックで決める（体の当たりは physics.rs の stair_shape）。矢はいつもまっすぐの形
+                n if n.ends_with("_stairs") => p.boxes = stair_box(&states).to_vec(),
                 // 醸造台: 表は台（0.125）と棒（1.0）。BDS は真ん中の棒の 0.875 にだけ当たり、台の上（端から 0.2・0.1）は床まで落ちる
                 "minecraft:brewing_stand" => p.boxes = vec![[0.4375, 0.0, 0.4375, 0.5625, 0.875, 0.5625]],
                 _ => {}
+            }
+            if let Some(b) = clip_only(name, &states) {
+                p.clip = Some(b);
             }
             // 26.70 で増えた状態（dragonfly の表には無い）: どちらの値にも同じ性質を付ける
             match crate::data::added_state(name).filter(|k| states.get(k).is_none()) {
@@ -832,7 +899,7 @@ impl Tables {
                 }
             }
         }
-        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, upper_half, fortune, recipes: HashMap::new(), user_data_recipes: Default::default(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), addon_foods: HashMap::new(), replaced: Default::default(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
+        let mut t = Tables { items, by_id, by_name, blocks: blocks.into_iter().collect(), drop_table, drop_fix, upper_half, fortune, recipes: HashMap::new(), user_data_recipes: Default::default(), made_nbt: HashMap::new(), creative: HashMap::new(), shield_id, item_blocks: HashMap::new(), workbenches: Default::default(), addon_foods: HashMap::new(), replaced: Default::default(), brewing: vec![], brewing_containers: vec![], smelt_pack: HashMap::new(), recipe_replaced: Default::default(), bundle_ids: Default::default() };
         t.load_recipes(&v.recipes, remap);
         t.load_creative(creative);
         // クリエイティブの一覧の見本のうち、BDS が /give・落とし物・ブロックを選ぶ（ピック）で使わない状態の物は、BDS の使う状態に直す。
@@ -889,7 +956,7 @@ impl Tables {
             meta: o["MetadataValue"].as_u64().unwrap_or(0) as u32,
             count: o["Count"].as_u64().unwrap_or(1) as u8,
             block_rid: o["BlockRuntimeID"].as_u64().unwrap_or(0) as u32,
-            nbt: None,
+            nbt: recipe_nbt(&o["NBTData"]),
             stack_id: 0,
         };
         for kind in ["shaped", "shapeless", "user_data_shapeless", "shaped_chemistry", "shapeless_chemistry"] {
@@ -898,6 +965,14 @@ impl Tables {
                 if kind == "user_data_shapeless" {
                     self.user_data_recipes.insert(nid as u32);
                 }
+                let outputs: Vec<Stack> = x["Output"].as_array().into_iter().flatten().map(out).collect();
+                for o in &outputs {
+                    // 星の入った花火は「その物の素の形」ではないので覚えない
+                    let plain = |n: &Compound| !matches!(n.compound("Fireworks").and_then(|f| f.get("Explosions")), Some(Value::List(_, l)) if !l.is_empty());
+                    if let Some(n) = o.nbt.as_ref().filter(|n| plain(n)) {
+                        self.made_nbt.entry((o.id, o.meta)).or_insert_with(|| n.clone());
+                    }
+                }
                 let shape = x["Width"].as_u64().map(|w| (w as u32, x["Height"].as_u64().unwrap_or(1) as u32));
                 self.recipes.insert(
                     nid as u32,
@@ -905,7 +980,7 @@ impl Tables {
                         id: x["RecipeID"].as_str().unwrap_or("").to_string(),
                         block: x["Block"].as_str().unwrap_or("").to_string(),
                         inputs: x["Input"].as_array().into_iter().flatten().map(desc).collect(),
-                        outputs: x["Output"].as_array().into_iter().flatten().map(out).collect(),
+                        outputs,
                         shape,
                     },
                 );
@@ -961,6 +1036,23 @@ impl Tables {
                     },
                 );
             }
+        }
+    }
+
+    /// 作業台で作る物の中の情報（花火・花火の星・旗）が無ければ補う。保存から読む時に使う。
+    /// 12/25 #1640: 前の版の KDS はレシピの出来上がりにこれを付けていなかった。持っている花火（中の情報つき）の上へ新しく作った花火を重ねられず、
+    /// クラフトを「違う物の上に置こうとした」で断っていた。その間に作られて残っている品も、ここで本来の形に戻る
+    pub fn fill_made(&self, s: &mut Stack, name: &str) {
+        if !(name.starts_with("minecraft:firework_") || name == "minecraft:banner") {
+            return;
+        }
+        let Some(made) = self.made_nbt.get(&(s.id, s.meta)) else { return };
+        if s.nbt.as_ref().is_some_and(|n| made.0.iter().any(|(k, _)| n.get(k).is_some())) {
+            return;
+        }
+        let n = s.nbt.get_or_insert_with(Compound::new);
+        for (k, v) in &made.0 {
+            n.insert(k.clone(), v.clone());
         }
     }
 
@@ -1061,6 +1153,97 @@ impl Rng {
     }
 }
 
+/// ドアの板（厚さ 3/16）。閉じていれば向きの反対の縁（南向き = 西の縁・西 = 北・北 = 東・東 = 南）、開くと、左開きは次の縁・右開きは前の縁
+fn door_box(st: &Compound) -> [f32; 6] {
+    let d = match st.str("minecraft:cardinal_direction") {
+        Some("south") => 0,
+        Some("west") => 1,
+        Some("north") => 2,
+        _ => 3,
+    };
+    let at = match (st.int("open_bit") == Some(1), st.int("door_hinge_bit") == Some(1)) {
+        (false, _) => d,
+        (true, false) => (d + 1) % 4,
+        (true, true) => (d + 3) % 4,
+    };
+    match at {
+        0 => [0.0, 0.0, 0.0, 0.1875, 1.0, 1.0],
+        1 => [0.0, 0.0, 0.0, 1.0, 1.0, 0.1875],
+        2 => [0.8125, 0.0, 0.0, 1.0, 1.0, 1.0],
+        _ => [0.0, 0.0, 0.8125, 1.0, 1.0, 1.0],
+    }
+}
+
+/// まっすぐな階段の板と高い側（weirdo_direction 0 東・1 西・2 南・3 北）
+fn stair_box(st: &Compound) -> [[f32; 6]; 2] {
+    let (a, b, c, d) = if st.int("upside_down_bit") == Some(1) { (0.5, 1.0, 0.0, 0.5) } else { (0.0, 0.5, 0.5, 1.0) };
+    let hi = match st.int("weirdo_direction") {
+        Some(0) | None => [0.5, c, 0.0, 1.0, d, 1.0],
+        Some(1) => [0.0, c, 0.0, 0.5, d, 1.0],
+        Some(2) => [0.0, c, 0.5, 1.0, d, 1.0],
+        _ => [0.0, c, 0.0, 1.0, d, 0.5],
+    };
+    [[0.0, a, 0.0, 1.0, b, 1.0], hi]
+}
+
+/// 投げた物・矢・見通しにだけ違う形で当たる物（体・落ちた物の当たりは boxes のまま）。
+/// BDS 1.26.70.3 12/24: 全ブロックへ真上から 9 点（bp/KaroSh2）、103 種へ真上から 45 点と真横から 64 本（bp/KaroAr1）の矢で測った
+fn clip_only(name: &str, st: &Compound) -> Option<Vec<[f32; 6]>> {
+    let on = |k: &str| st.int(k) == Some(1);
+    Some(match name {
+        // ホッパー: 上の段は中までふさがっていて、下は真ん中の箱と口だけ
+        "minecraft:hopper" => {
+            let mouth = match st.int("facing_direction") {
+                Some(2) => [0.375, 0.25, 0.0, 0.625, 0.5, 0.25],
+                Some(3) => [0.375, 0.25, 0.75, 0.625, 0.5, 1.0],
+                Some(4) => [0.0, 0.25, 0.375, 0.25, 0.5, 0.625],
+                Some(5) => [0.75, 0.25, 0.375, 1.0, 0.5, 0.625],
+                _ => [0.375, 0.0, 0.375, 0.625, 0.25, 0.625],
+            };
+            vec![[0.0, 0.625, 0.0, 1.0, 1.0, 1.0], [0.25, 0.25, 0.25, 0.75, 0.625, 0.75], mouth]
+        }
+        "minecraft:brewing_stand" => vec![[0.125, 0.0, 0.125, 0.875, 0.875, 0.875]],
+        // コーラスの茎: 横の枝は見ない。下・上につながっていれば、その端まで（BDS 1.26.70.3 12/25・bp/KaroShpA。前は状態の名前が違い、
+        // いつも真ん中の 0.125〜0.875 だけで、つながった茎の継ぎ目を矢が抜けた）
+        "minecraft:chorus_plant" => vec![[0.125, if on("minecraft:connection_down") { 0.0 } else { 0.125 }, 0.125, 0.875, if on("minecraft:connection_up") { 1.0 } else { 0.875 }, 0.875]],
+        "minecraft:cactus" => vec![[0.0625, 0.0, 0.0625, 0.9375, 1.0, 0.9375]],
+        // 飾り壺: 真横からの矢は 0.063 で止まる（体の当たりは 0.025〜0.975 のまま。bp/KaroPot1 の、割れる決まりを切った回）
+        "minecraft:decorated_pot" => vec![[0.0625, 0.0, 0.0625, 0.9375, 1.0, 0.9375]],
+        // 足場: 上の面の四隅だけ（真横からはどの高さも抜ける）
+        "minecraft:scaffolding" => [(0.0, 0.0), (0.875, 0.0), (0.0, 0.875), (0.875, 0.875)].map(|(x, z)| [x, 0.98, z, x + 0.125, 1.0, z + 0.125]).to_vec(),
+        // 大きなドリップリーフの葉: 真横からはマスのどの高さでも当たる
+        "minecraft:big_dripleaf" if on("big_dripleaf_head") && matches!(st.str("big_dripleaf_tilt"), Some("none" | "unstable")) => vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]],
+        "minecraft:shelf_mushroom" => {
+            // 壁の側から見た幅・高さ・奥行き
+            let (a, y, d) = if st.int("growth") == Some(0) { (0.1875, 0.5, 0.5) } else { (0.0625, 0.375, 0.6875) };
+            vec![match st.str("minecraft:cardinal_direction").or(st.str("cardinal_direction")) {
+                Some("north") => [a, y, 1.0 - d, 1.0 - a, 0.6875, 1.0],
+                Some("east") => [0.0, y, a, d, 0.6875, 1.0 - a],
+                Some("west") => [1.0 - d, y, a, 1.0, 0.6875, 1.0 - a],
+                _ => [a, y, 0.0, 1.0 - a, 0.6875, d],
+            }]
+        }
+        _ => return None,
+    })
+}
+
+/// 塀の当たりの箱と、投げた物に当たる高さ。塀は柱と腕を別々に持たず、つながる方へ端まで延ばした 1 つの箱
+/// （まっすぐ南北だけ・東西だけは、幅 0.375・投げた物の高さ 0.8125。ほかは幅 0.5・高さ 1。体の当たりはどれも高さ 1.5）
+fn wall_box(st: &Compound) -> ([f32; 6], f32) {
+    let on = |k: &str| st.str(k).is_some_and(|v| v != "none");
+    let (n, e, s, w) = (on("wall_connection_type_north"), on("wall_connection_type_east"), on("wall_connection_type_south"), on("wall_connection_type_west"));
+    let mut b = [if w { 0.0 } else { 0.25 }, 0.0, if n { 0.0 } else { 0.25 }, if e { 1.0 } else { 0.75 }, 1.5, if s { 1.0 } else { 0.75 }];
+    if n && s && !e && !w {
+        (b[0], b[3]) = (0.3125, 0.6875);
+        return (b, 0.8125);
+    }
+    if e && w && !n && !s {
+        (b[2], b[5]) = (0.3125, 0.6875);
+        return (b, 0.8125);
+    }
+    (b, 1.0)
+}
+
 impl Tables {
     /// 当たり判定のある箱（ブロックの性質が分からなければ丸ごと 1 つ）。
     pub fn boxes(&self, hash: u32, air: u32) -> Vec<[f32; 6]> {
@@ -1070,6 +1253,18 @@ impl Tables {
         match self.blocks.get(&hash) {
             Some(p) => p.boxes.clone(),
             None => vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]],
+        }
+    }
+
+    /// 投げた物・矢・見通し・爆発の陰が当たる箱（柵・板ガラス・鉄格子の腕は入っていない。腕まで見るのは mobs::physics の Terrain::clip）
+    pub fn clip_boxes(&self, hash: u32, air: u32) -> &[[f32; 6]] {
+        const FULL: [[f32; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+        if hash == air {
+            return &[];
+        }
+        match self.blocks.get(&hash) {
+            Some(p) => p.clip.as_deref().unwrap_or(&p.boxes),
+            None => &FULL,
         }
     }
 
@@ -1413,6 +1608,62 @@ pub fn has_silk_touch(nbt: &Compound) -> bool {
     match nbt.get("ench") {
         Some(Value::List(_, l)) => l.iter().any(|e| matches!(e, Value::Compound(c) if c.int("id") == Some(16))),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod made_nbt_tests {
+    use super::*;
+
+    /// 作業台で作った花火・花火の星・旗の中の情報が、クリエイティブの同じ物（BDS が送る形のまま）と型まで同じ（12/25 #1640）
+    #[test]
+    fn same_as_creative() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let mut seen = vec![];
+        for what in ["minecraft:firework_rocket", "minecraft:firework_star", "minecraft:banner"] {
+            let id = t.by_name(what).unwrap().id;
+            let all: Vec<&Stack> = t.creative.values().filter(|s| s.id == id).collect();
+            let mut n = 0;
+            for r in t.recipes.values() {
+                for o in r.outputs.iter().filter(|o| o.id == id) {
+                    let x = o.nbt.as_ref().unwrap_or_else(|| panic!("{} に中の情報が無い", r.id));
+                    assert!(all.iter().any(|c| c.meta == o.meta && c.nbt.as_ref() == Some(x)), "{} {x:?}", r.id);
+                    n += 1;
+                }
+            }
+            seen.push(n);
+        }
+        assert_eq!(seen, [21, 20, 16]);
+    }
+
+    /// 中の情報の無い品（前の版が作った物）は補い、有る品・ほかの品は変えない
+    #[test]
+    fn fills_only_missing() {
+        let t = Tables::load(&crate::data::vanilla_items());
+        let mk = |n: &str, meta: u32, nbt: Option<Compound>| Stack { id: t.by_name(n).unwrap().id, meta, count: 1, block_rid: 0, nbt, stack_id: 0 };
+        let fill = |n: &str, meta: u32, nbt: Option<Compound>| {
+            let mut s = mk(n, meta, nbt);
+            t.fill_made(&mut s, n);
+            s.nbt
+        };
+        let flight = |n: &Option<Compound>| n.as_ref().and_then(|n| n.compound("Fireworks")).and_then(|f| f.int("Flight"));
+        let plain = fill("minecraft:firework_rocket", 0, None);
+        assert_eq!(flight(&plain), Some(1));
+        assert!(matches!(plain.unwrap().compound("Fireworks").unwrap().get("Explosions"), Some(Value::List(_, l)) if l.is_empty()));
+        let long = Some(Compound::new().with("Fireworks", Value::Compound(Compound::new().with("Explosions", Value::List(10, vec![])).with("Flight", Value::Byte(3)))));
+        assert_eq!(fill("minecraft:firework_rocket", 0, long.clone()), long);
+        // 名前だけ付けた花火は、名前を残して補う
+        let named = fill("minecraft:firework_rocket", 0, Some(Compound::new().with("RepairCost", Value::Int(1))));
+        assert_eq!((flight(&named), named.unwrap().int("RepairCost")), (Some(1), Some(1)));
+        // 星は meta の色
+        let star = fill("minecraft:firework_star", 4, None).unwrap();
+        assert_eq!(star.compound("FireworksItem").unwrap().get("FireworkColor"), Some(&Value::ByteArray(vec![4])));
+        assert!(star.int("customColor").is_some());
+        // 旗: 普通の旗は Type 0、不吉な旗（1）はそのまま
+        assert_eq!(fill("minecraft:banner", 11, None).unwrap().int("Type"), Some(0));
+        assert_eq!(fill("minecraft:banner", 15, Some(Compound::new().with("Type", Value::Int(1)))).unwrap().int("Type"), Some(1));
+        assert_eq!(fill("minecraft:stone", 0, None), None);
+        assert_eq!(fill("minecraft:firework_rocket", 7, None), None);
     }
 }
 

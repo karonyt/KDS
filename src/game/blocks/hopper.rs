@@ -3,7 +3,8 @@
 //! バニラ（統合版）と同じ動き:
 //! - 8 tick（レッドストーンの 4 tick）に 1 回、向いている入れ物へ 1 個渡し（下か横。かまどは上から材料・横から燃料）、
 //!   上の入れ物から 1 個取る（かまどはできた物だけ・醸造台は瓶だけ）。上が入れ物でなければ、上の 1 ブロックに落ちている物を吸う。
-//!   堆肥箱へは堆肥にできる物を入れ、できた骨粉を取る。上のチェスト付き/ホッパー付きトロッコから取り、前のトロッコへ渡す。
+//!   堆肥箱へは堆肥にできる物を入れ、できた骨粉を取る。上の乗り物（チェスト付き/ホッパー付きトロッコ・チェスト付きボート）から取り、
+//!   前の乗り物へ渡す（体の箱が少しでもそのマスに掛かっていれば。holder_cells）。
 //!   空のジュークボックスへはレコードを 1 枚入れ（鳴り始める）、上のジュークボックスからは曲が終わったレコードだけ取る（jukebox.rs）。
 //! - 信号が来ている間（toggle_bit）は止まる（toggle_bit はレッドストーンが書く）。
 //! - 開いている人がいる入れ物は、開いている側（BlockWorld の loaded）を直し、見ている人へ InventorySlot を送る。
@@ -471,18 +472,12 @@ impl Hoppers {
         }
         self.wake(p, now);
     }
+    /// lo〜hi のマスのあるチャンクに、ホッパーがあるか
+    fn any_in(&self, lo: P, hi: P) -> bool {
+        (lo[0] >> 4..=hi[0] >> 4).any(|cx| (lo[2] >> 4..=hi[2] >> 4).any(|cz| self.by_chunk.contains_key(&(cx, cz))))
+    }
     fn wake_around(&mut self, q: P, now: u64) {
-        let (x0, x1, z0, z1) = ((q[0] - 2) >> 4, (q[0] + 2) >> 4, (q[2] - 2) >> 4, (q[2] + 2) >> 4);
-        let mut any = false;
-        'o: for cx in x0..=x1 {
-            for cz in z0..=z1 {
-                if self.by_chunk.contains_key(&(cx, cz)) {
-                    any = true;
-                    break 'o;
-                }
-            }
-        }
-        if !any {
+        if !self.any_in([q[0] - 2, 0, q[2] - 2], [q[0] + 2, 0, q[2] + 2]) {
             return;
         }
         for d in NEAR.iter() {
@@ -611,17 +606,22 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
             }
         }
     }
-    let mut carts_at: Map<P, u64> = Map::default();
+    let mut carts_at: Map<P, Vec<u64>> = Map::default();
     for m in ents.mobs.list.values() {
-        if m.dim != d || m.dead.is_some() || !matches!(m.def().id.as_str(), "minecraft:chest_minecart" | "minecraft:hopper_minecart") {
+        if m.dim != d {
             continue;
         }
-        let b = [m.pos[0].floor() as i32, (m.pos[1] + 0.0625).floor() as i32, m.pos[2].floor() as i32];
-        carts_at.insert(b, m.rid);
-        for f in 0..6u8 {
-            let q = side(b, f);
-            if g.st.contains_key(&q) {
-                g.poke(q, now);
+        let Some((lo, hi)) = holder_cells(m) else { continue };
+        if !g.any_in([lo[0] - 1, 0, lo[2] - 1], [hi[0] + 1, 0, hi[2] + 1]) {
+            continue;
+        }
+        for b in cells(lo, hi) {
+            carts_at.entry(b).or_default().push(m.rid);
+            for f in 0..6u8 {
+                let q = side(b, f);
+                if g.st.contains_key(&q) {
+                    g.poke(q, now);
+                }
             }
         }
     }
@@ -679,9 +679,9 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
             }
         }
         acc.finish();
-        // トロッコを開いている人の画面を合わせる
+        // 乗り物を開いている人の画面を合わせる
         let open: HashSet<u64> = cx.sessions.values().filter_map(|s| s.entity_inv.map(|e| e.0)).collect();
-        for rid in carts_at.values().filter(|r| open.contains(r)) {
+        for rid in open.iter().filter(|r| carts_at.values().any(|l| l.contains(r))) {
             if let Some(m) = cx.ents.mobs.list.get(rid) {
                 crate::game::mobs::ride::sync_viewers(m, cx.sessions, shared, None, cx.out);
             }
@@ -710,7 +710,7 @@ struct HopCtx<'a> {
     ents: &'a mut Entities,
     rng: &'a mut Rng,
     items_at: &'a Map<P, Vec<u64>>,
-    carts_at: &'a Map<P, u64>,
+    carts_at: &'a Map<P, Vec<u64>>,
     now: u64,
     ripen: Vec<(u64, P)>,
     /// 空のところへホッパーから受け取ったホッパー（8 tick 待たせる）
@@ -723,15 +723,61 @@ enum Run {
     Idle,
 }
 
-/// その位置のトロッコ（チェスト付き・ホッパー付き）。開いている人がいても出し入れする（BDS 1.26.70.3 で測った 12/23。画面は tick_dim が合わせる）
-fn cart_inv<'b>(cx: &'b mut HopCtx, q: P) -> Option<(u64, &'b mut Vec<Option<Stack>>)> {
-    let rid = *cx.carts_at.get(&q)?;
-    let m = cx.ents.mobs.list.get_mut(&rid)?;
+/// 入れ物つきの乗り物（チェスト付き・ホッパー付きのトロッコと、チェスト付きボート）の体の箱が掛かっているマス（小さい端と大きい端）。
+/// ふちがちょうど触れるだけのマスは入れない。
+///
+/// BDS 1.26.70.3 12/24（bp/KaroHopS）: ホッパーもドロッパーも、箱が少しでも掛かっていれば出し入れした（マスの真ん中から横へ、トロッコは
+/// 0.7・ボートは 0.95 ずれても動き、トロッコが 1.0 ずれると動かない）。満杯の乗り物の前では、ドロッパーは落とさずに持ったまま。
+/// ディスペンサーは乗り物へ入れず、いつも撃ち出す。前は真ん中のあるマスだけを見て、ボートとドロッパーは見ていなかった
+fn holder_cells(m: &crate::game::mobs::Mob) -> Option<(P, P)> {
+    if m.dead.is_some() || !matches!(m.def().id.as_str(), "minecraft:chest_minecart" | "minecraft:hopper_minecart" | "minecraft:chest_boat") {
+        return None;
+    }
+    Some(box_cells([m.pos[0], m.pos[1] - m.base_off(), m.pos[2]], m.size()))
+}
+
+/// 底の真ん中が at で、大きさが (幅, 高さ) の箱の掛かるマス
+fn box_cells(at: [f32; 3], (w, h): (f32, f32)) -> (P, P) {
+    let (lo, hi) = ([at[0] - w / 2.0, at[1], at[2] - w / 2.0], [at[0] + w / 2.0, at[1] + h, at[2] + w / 2.0]);
+    (lo.map(|v| (v + 1e-3).floor() as i32), hi.map(|v| (v - 1e-3).floor() as i32))
+}
+
+fn cells(lo: P, hi: P) -> impl Iterator<Item = P> {
+    (lo[0]..=hi[0]).flat_map(move |x| (lo[1]..=hi[1]).flat_map(move |y| (lo[2]..=hi[2]).map(move |z| [x, y, z])))
+}
+
+/// そのマスに体の箱が掛かっている、入れ物つきの乗り物（今の次元。いくつもあれば乱数で 1 つ）。ドロッパーの前（dispense.rs）
+pub fn holder_at(ents: &Entities, q: P, rng: &mut Rng) -> Option<u64> {
+    let d = crate::game::dim::current();
+    let l: Vec<u64> = ents
+        .mobs
+        .list
+        .values()
+        .filter(|m| m.dim == d && (m.pos[0] - q[0] as f32 - 0.5).abs() < 2.0 && (m.pos[2] - q[2] as f32 - 0.5).abs() < 2.0)
+        .filter(|m| holder_cells(m).is_some_and(|(lo, hi)| (0..3).all(|i| (lo[i]..=hi[i]).contains(&q[i]))))
+        .map(|m| m.rid)
+        .collect();
+    pick(&l, rng)
+}
+
+fn pick(l: &[u64], rng: &mut Rng) -> Option<u64> {
+    if l.len() > 1 { Some(l[rng.next() as usize % l.len()]) } else { l.first().copied() }
+}
+
+/// 乗り物の持ち物。開いている人がいても出し入れする（BDS 1.26.70.3 で測った 12/23。画面は呼んだ側が合わせる）
+pub fn holder_inv(ents: &mut Entities, rid: u64) -> Option<&mut Vec<Option<Stack>>> {
+    let m = ents.mobs.list.get_mut(&rid)?;
     let size = crate::game::mobs::ride::inventory_size(m)?;
     m.persistent = true;
     let inv = m.inv.get_or_insert_with(|| vec![None; size]);
     inv.resize(size, None);
-    Some((rid, inv))
+    Some(inv)
+}
+
+/// そのマスに掛かっている乗り物の持ち物
+fn cart_inv<'b>(cx: &'b mut HopCtx, q: P) -> Option<(u64, &'b mut Vec<Option<Stack>>)> {
+    let rid = pick(cx.carts_at.get(&q)?, cx.rng)?;
+    holder_inv(cx.ents, rid).map(|inv| (rid, inv))
 }
 
 fn run<'a>(acc: &mut Acc<'a>, bwo: &mut Option<std::sync::MutexGuard<'a, BlockWorld>>, cx: &mut HopCtx, rids: &HashSet<u32>, p: P) -> Run {
@@ -842,8 +888,8 @@ fn run<'a>(acc: &mut Acc<'a>, bwo: &mut Option<std::sync::MutexGuard<'a, BlockWo
                     let after = std::mem::replace(inv, b);
                     let to = cx.ents.mobs.list.get(&crid).map(|m| kc::at_entity(m, k)).unwrap_or(serde_json::Value::Null);
                     ok = !h.emit_locked(bwo, s, h.me(s, Some(i)), to, &st, 1)
-                        && match cart_inv(cx, q) {
-                            Some((_, inv)) => {
+                        && match holder_inv(cx.ents, crid) {
+                            Some(inv) => {
                                 *inv = after;
                                 true
                             }
@@ -932,14 +978,14 @@ fn run<'a>(acc: &mut Acc<'a>, bwo: &mut Option<std::sync::MutexGuard<'a, BlockWo
                     let from = cx.ents.mobs.list.get(&crid).map(|m| kc::at_entity(m, Some(k))).unwrap_or(serde_json::Value::Null);
                     // 止めた・JS がトロッコを消した・その場所が変わった: 戻す
                     let stop = h.emit_locked(bwo, s, from, to, &st, 1);
-                    match cart_inv(cx, u) {
-                        Some((_, inv)) if !stop && inv.get(k).cloned().flatten().is_some_and(|x| x.same_kind(&st)) => {
+                    match holder_inv(cx.ents, crid) {
+                        Some(inv) if !stop && inv.get(k).cloned().flatten().is_some_and(|x| x.same_kind(&st)) => {
                             take_one(inv, k);
                             moved = true;
                         }
                         _ => me.items = b,
                     }
-                } else if let Some((_, inv)) = cart_inv(cx, u) {
+                } else if let Some(inv) = holder_inv(cx.ents, crid) {
                     take_one(inv, k);
                     moved = true;
                 }
@@ -1033,4 +1079,25 @@ pub fn replace_slot(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, ou
     drop(bw);
     acc.finish();
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 出し入れするずれ（BDS 1.26.70.3 12/24 bp/KaroHopS。マスの真ん中から横へ）
+    #[test]
+    fn holders_reach_by_box() {
+        let near = |dx: f32, size: (f32, f32)| {
+            let (lo, hi) = box_cells([-7.5 + dx, 64.07, 3.5], size);
+            cells(lo, hi).any(|c| c == [-8, 64, 3])
+        };
+        let (cart, boat) = ((0.98, 0.7), (1.4, 0.455));
+        assert!([0.0, 0.45, 0.7, 0.95].into_iter().all(|d| near(d, cart) && near(-d, cart) && near(d, boat) && near(-d, boat)));
+        assert!(!near(1.0, cart) && !near(-1.0, cart));
+        // レールの上のトロッコは 1 マスだけ
+        assert_eq!(box_cells([0.5, 64.0625, 0.5], cart), ([0, 64, 0], [0, 64, 0]));
+        // となりのマスのふちに触れるだけ
+        assert_eq!(box_cells([1.0, 64.0, 0.5], (1.0, 1.0)), ([0, 64, 0], [1, 64, 0]));
+    }
 }

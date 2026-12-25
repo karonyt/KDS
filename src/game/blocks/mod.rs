@@ -84,7 +84,7 @@ pub struct BlockWorld {
     next_window: u8,
     smelt: Option<entity::SmeltTable>,
     last_tick: u64,
-    /// 燃えているかまどの次のパチパチ（block.furnace.lit）の tick
+    /// 燃えているかまど・溶鉱炉・燻製器の次のパチパチの tick
     crackle: HashMap<[i32; 3], u64>,
 }
 
@@ -129,6 +129,17 @@ pub fn sound_at(name: &str, at: [f32; 3], data: i32) -> Vec<u8> {
     packet(123, |w| {
         w.string(name).vec3(at).vari32(data).string(":").bool(false).bool(false).i64(-1).bool(false);
     })
+}
+
+/// くり返し鳴る音（コンジット・ビーコン・焚き火）を、今の次元で reach マス以内の人だけへ。遠い人には聞こえない
+pub fn sound_near(name: &str, at: [f32; 3], reach: f32, sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
+    let d = super::dim::current();
+    let mut pkt: Option<Vec<u8>> = None;
+    for (&id, s) in sessions {
+        if s.state == State::InGame && s.dim == d && (0..3).map(|i| (s.position[i] - at[i]).powi(2)).sum::<f32>() <= reach * reach {
+            out.push(id, pkt.get_or_insert_with(|| sound_at(name, at, -1)));
+        }
+    }
 }
 
 pub fn block_actor_data(p: [i32; 3], be: &Compound) -> Vec<u8> {
@@ -277,7 +288,83 @@ fn sign_use(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnId, p: [i3
 static OPEN_SIGN: std::sync::Mutex<Option<HashMap<ConnId, ([i32; 3], std::time::Instant)>>> = std::sync::Mutex::new(None);
 
 fn sign_opened(id: ConnId, p: [i32; 3]) {
-    OPEN_SIGN.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, (p, std::time::Instant::now()));
+    let now = std::time::Instant::now();
+    OPEN_SIGN.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, (p, now));
+    edit_note(EDITING.lock().unwrap().get_or_insert_with(HashMap::new), id, crate::game::dim::current(), p, now);
+}
+
+/// 編集画面を開かせた看板（人ごとに新しい 8 つ・1 時間）。看板の文字は、ここにある物の分だけ受ける（sign_may_edit）。
+/// OPEN_SIGN は「開き直さない」ための 3 秒の覚えで、ゆっくり書いている人の分は消えるので、別に持つ。
+/// 1 つだけにしないのは、続けて 2 枚置いて、1 枚目の画面の文字が 2 枚目を開いたあとに届くことがあるため
+type SignEdits = HashMap<ConnId, Vec<(i32, [i32; 3], std::time::Instant)>>;
+static EDITING: std::sync::Mutex<Option<SignEdits>> = std::sync::Mutex::new(None);
+const EDIT_KEEP: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn edit_note(m: &mut SignEdits, id: ConnId, dim: i32, p: [i32; 3], now: std::time::Instant) {
+    m.retain(|_, v| {
+        v.retain(|e| now.saturating_duration_since(e.2) < EDIT_KEEP);
+        !v.is_empty()
+    });
+    let v = m.entry(id).or_default();
+    v.retain(|e| (e.0, e.1) != (dim, p));
+    v.push((dim, p, now));
+    if v.len() > 8 {
+        v.remove(0);
+    }
+}
+
+fn edit_ok(mine: Option<&Vec<(i32, [i32; 3], std::time::Instant)>>, dim: i32, p: [i32; 3], now: std::time::Instant, swapped: bool) -> bool {
+    match mine {
+        Some(v) => v.iter().any(|e| (e.0, e.1) == (dim, p) && now.saturating_duration_since(e.2) < EDIT_KEEP),
+        None => swapped,
+    }
+}
+
+/// その人に編集画面を開かせた看板か（players.rs の Event::Block が、看板の文字を受ける前に見る）。
+/// 本体を入れ替えた時に開いていた画面は覚えていないので、入れ替えで引き継いだ人の分は 10 分だけ受ける
+pub fn sign_may_edit(id: ConnId, me: &Session, p: [i32; 3]) -> bool {
+    let swapped = me.resumed && crate::game::players::uptime_secs() < 600.0;
+    edit_ok(EDITING.lock().unwrap().as_ref().and_then(|m| m.get(&id)), me.dim, p, std::time::Instant::now(), swapped)
+}
+
+/// 今の看板の文字を送り直す（クライアントは書いたつもりなので）
+pub fn resend_sign(shared: &Shared, out: &mut Outbox, id: ConnId, p: [i32; 3]) {
+    let Some(w) = shared.world() else { return };
+    if let Some(be) = w.block_entity(p, &shared.blocks, shared.fallback_block).filter(|b| b.str("id").is_some()) {
+        out.push(id, block_actor_data(p, &with_pos(&be, p)));
+    }
+}
+
+#[cfg(test)]
+mod sign_edit_tests {
+    use super::{edit_note, edit_ok, SignEdits};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_signs_opened_for_the_player() {
+        let (mut m, t) = (SignEdits::new(), Instant::now());
+        let (a, b) = ([1, 64, 2], [2, 64, 2]);
+        edit_note(&mut m, 7, 0, a, t);
+        edit_note(&mut m, 7, 0, b, t);
+        // 続けて 2 枚置いた: どちらの文字も受ける。ゆっくり書いてもよい
+        assert!(edit_ok(m.get(&7), 0, a, t + Duration::from_secs(1200), false));
+        assert!(edit_ok(m.get(&7), 0, b, t, false));
+        // 開かせていない看板・別の次元の同じ座標・ほかの人
+        assert!(!edit_ok(m.get(&7), 0, [9, 64, 9], t, false));
+        assert!(!edit_ok(m.get(&7), 1, a, t, false));
+        assert!(!edit_ok(m.get(&8), 0, a, t, false));
+        // 入れ替えで引き継いだ人は、覚えが無い間だけ受ける
+        assert!(edit_ok(m.get(&8), 0, a, t, true));
+        assert!(!edit_ok(m.get(&7), 0, [9, 64, 9], t, true));
+        // 1 時間で忘れる・覚えるのは新しい 8 つ
+        assert!(!edit_ok(m.get(&7), 0, a, t + Duration::from_secs(3601), false));
+        for i in 0..8 {
+            edit_note(&mut m, 7, 0, [i, 70, 0], t);
+        }
+        assert!(!edit_ok(m.get(&7), 0, a, t, false) && edit_ok(m.get(&7), 0, [0, 70, 0], t, false));
+        edit_note(&mut m, 8, 0, a, t + Duration::from_secs(4000));
+        assert!(m.get(&7).is_none());
+    }
 }
 
 fn sign_is_open(id: ConnId, p: [i32; 3]) -> bool {
@@ -431,6 +518,13 @@ fn mark_unused() {
 }
 pub fn take_unused() -> bool {
     UNUSED.with(|c| c.replace(false))
+}
+thread_local! {
+    /// 直前の UseOn でブロックを置いた（Java の人が腕を振った理由。players.rs が take_placed で読む）
+    static PLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub fn take_placed() -> bool {
+    PLACED.with(|c| c.replace(false))
 }
 
 pub fn handle(
@@ -624,7 +718,16 @@ fn use_on<'s>(
     }
     // 花火: ブロックの当たった所から打ち上げる（同じく触るのが先。前は session.rs で先に打ち上げていた）
     if shared.tables.name(h.id) == "minecraft:firework_rocket" && sessions.get(&id).is_some_and(|s| s.game_mode != 6) {
-        let at = [pos[0] as f32 + click[0], pos[1] as f32 + click[1], pos[2] as f32 + click[2]];
+        // 体（幅・高さ 0.25）が面の外に出る所: 横の面は外へ 0.125、下の面は 0.25 下（BDS 1.26.70.3 12/24 bp/KaroTn4。前は当たった点そのまま）
+        let o = match face {
+            0 => [0.0, -0.25, 0.0],
+            2 => [0.0, 0.0, -0.125],
+            3 => [0.0, 0.0, 0.125],
+            4 => [-0.125, 0.0, 0.0],
+            5 => [0.125, 0.0, 0.0],
+            _ => [0.0; 3],
+        };
+        let at = [0, 1, 2].map(|i| pos[i] as f32 + click[i] + o[i]);
         if let Some(sl) = slot {
             let s = sessions.get_mut(&id).unwrap();
             let mut h2 = h.clone();
@@ -644,6 +747,18 @@ fn use_on<'s>(
             crate::game::mobs::fishing::use_rod(ents, sessions, shared, id, out, rng);
         }
         revert(c, out, id, &[other]);
+        return;
+    }
+    // ボーダーの柱には、クリエイティブの人しか置けない（ボート・防具立て・スポーンエッグ・火・液体。BDS 1.26.70.3・12/25 par/bp/KaroBord2）。
+    // ブロックは下で、置くマスごとに見る
+    let places = {
+        let n = shared.tables.name(h.id);
+        matches!(n, "minecraft:flint_and_steel" | "minecraft:fire_charge" | "minecraft:armor_stand" | "minecraft:end_crystal" | "minecraft:painting")
+            || ["bucket", "_boat", "_raft", "minecart", "_spawn_egg", "cushion"].iter().any(|t| n.ends_with(t)) && n != "minecraft:milk_bucket"
+    };
+    if places && crate::game::players::border_shut(&sessions[&id], shared, other) {
+        revert(c, out, id, &[pos, other]);
+        resend_slot(sessions, shared, out, id, slot);
         return;
     }
     // ボート・トロッコ・スポーンエッグ（mobs/ride.rs）
@@ -682,7 +797,7 @@ fn use_on<'s>(
     }
     let me = &sessions[&id];
     // アドベンチャーモード: 手の物の CanPlaceOn にクリックしたブロックがあれば置ける（players::adventure_may_place）
-    let edit = |q: [i32; 3]| crate::game::players::may_edit(me, shared, q) || crate::game::players::adventure_may_place(me, shared, q, clicked, &h);
+    let edit = |q: [i32; 3]| !crate::game::players::border_shut(me, shared, q) && (crate::game::players::may_edit(me, shared, q) || crate::game::players::adventure_may_place(me, shared, q, clicked, &h));
     if !edit(other) && !edit(pos) {
         revert(c, out, id, &[pos, other]);
         resend_slot(sessions, shared, out, id, slot);
@@ -693,7 +808,7 @@ fn use_on<'s>(
     let mob_in_way = plan.as_ref().is_some_and(|pl| !pl.ignore_bbox && pl.sets.iter().any(|(p, rid)| crate::game::mobs::blocks_placing(&ents.mobs, *p, *rid, shared)));
     let ok = plan.as_ref().is_some_and(|pl| {
         !me.ability_denied(crate::proto::packets::ability::BUILD)
-            && pl.sets.iter().all(|(p, rid)| (edit(*p) || c.name(*rid) == "scaffolding" && crate::game::players::may_stack(me, shared, pos, *p)) && (pl.ignore_bbox || !crate::game::players::player_inside_at(sessions, *p, *rid, shared, Some((id, at)))))
+            && pl.sets.iter().all(|(p, rid)| (edit(*p) || c.name(*rid) == "scaffolding" && !crate::game::players::border_shut(me, shared, *p) && crate::game::players::may_stack(me, shared, pos, *p)) && (pl.ignore_bbox || !crate::game::players::player_inside_at(sessions, *p, *rid, shared, Some((id, at)))))
             && !mob_in_way
     });
     let has_plan = plan.is_some();
@@ -828,6 +943,7 @@ fn use_on<'s>(
         let eq = inv::mob_equipment(me.runtime_id, &me.inv.held().cloned(), me.inv.held_slot, 0, &shared.tables);
         out.broadcast(sessions, &eq, Some(id));
     }
+    PLACED.with(|c| c.set(true));
     crate::script::events::placed(&sessions[&id], shared, p0);
     // ウィザースケルトンの頭でウィザーの形ができたら呼び出す（mobs/wither.rs）
     if c.name(r0) == "wither_skeleton_skull" {
@@ -1841,7 +1957,12 @@ fn after_remove(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Ses
     // 開いていれば閉じて書き出す
     force_close_at(c, bw, sessions, p, out);
     crate::game::loot::unpack_at(s, p);
-    let Some(be) = c.w.block_entity(p, &s.blocks, s.fallback_block) else { return };
+    let be = match c.w.block_entity(p, &s.blocks, s.fallback_block) {
+        Some(be) => be,
+        // ブロックエンティティの無い旗（/setblock で置いた物）は、色 0・種類 0 の旗として落ちる（BDS 1.26.70.3・12/25 par/bp/KaroRod1）
+        None if matches!(c.name(old), "standing_banner" | "wall_banner") => Compound::new().with("id", Value::String("Banner".into())),
+        None => return,
+    };
     c.w.set_block_entity(p, None, &s.blocks, s.fallback_block);
     removed_be(c, bw, sessions, p, &be, drops, out, ents, rng);
     // 名前（CustomName）は、そのブロック自身のアイテムの tag の display.Name へ（BDS 1.26.70.3: チェスト・樽・シュルカーで確かめた）
@@ -1959,16 +2080,14 @@ fn removed_be(c: &Ctx, bw: &mut BlockWorld, sessions: &mut HashMap<ConnId, Sessi
             for d in drops.iter_mut() {
                 if s.tables.name(d.id) == "minecraft:banner" {
                     d.meta = base;
-                    if pats.is_some() || ty != 0 {
-                        let mut tag = d.nbt.clone().unwrap_or_default();
-                        if let Some(p) = &pats {
-                            tag.insert("Patterns", Value::List(10, p.clone()));
-                        }
-                        if ty != 0 {
-                            tag.insert("Type", Value::Int(ty));
-                        }
-                        d.nbt = Some(tag);
+                    // Type は普通の旗（0）にも付く（無いと、作業台で作った旗と重ならない。12/25 BDS 1.26.70.3 par/bp/KaroRod1）。
+                    // BDS は BlockEntityVersion 0 も付けるが、作った旗と別の物になるだけなので付けない
+                    let mut tag = d.nbt.clone().unwrap_or_default();
+                    if let Some(p) = &pats {
+                        tag.insert("Patterns", Value::List(10, p.clone()));
                     }
+                    tag.insert("Type", Value::Int(ty));
+                    d.nbt = Some(tag);
                 }
             }
         }
@@ -2368,15 +2487,22 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, now: u64, 
             }
         }
     }
-    // 燃えているかまどのパチパチ（BDS: 火がついた次の tick と、そのあと 40〜100 tick ごと。12/8 撮った）
-    let lit: Vec<[i32; 3]> = bw.loaded.iter().filter(|(k, l)| l.smelter.is_some() && c.name(c.get(**k)) == "lit_furnace").map(|(k, _)| *k).collect();
-    bw.crackle.retain(|k, _| lit.contains(k));
-    for p in lit {
+    // 燃えているかまどのパチパチ（BDS: 火がついた次の tick と、そのあと 40〜100 tick ごと。12/8 撮った）。
+    // 溶鉱炉と燻製器は、公式の sounds.json に自分の音がある（間はかまどと同じとみた。測っていない）。12/25 までは、この 2 つは無音だった
+    let voice = |n: &str| match n {
+        "lit_furnace" => Some("block.furnace.lit"),
+        "lit_blast_furnace" => Some("block.blastfurnace.fire_crackle"),
+        "lit_smoker" => Some("block.smoker.smoke"),
+        _ => None,
+    };
+    let lit: Vec<([i32; 3], &'static str)> = bw.loaded.iter().filter(|(_, l)| l.smelter.is_some()).filter_map(|(k, _)| Some((*k, voice(c.name(c.get(*k)))?))).collect();
+    bw.crackle.retain(|k, _| lit.iter().any(|x| x.0 == *k));
+    for (p, name) in lit {
         let due = *bw.crackle.entry(p).or_insert(now + 1);
         if now >= due {
             let h = (now ^ (p[0] as u64).wrapping_mul(0x9E37_79B9) ^ (p[2] as u64).wrapping_mul(0x85EB_CA6B) ^ (p[1] as u64)).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
             bw.crackle.insert(p, now + 40 + h % 61);
-            out.broadcast(sessions, &sound("block.furnace.lit", p, -1), None);
+            out.broadcast(sessions, &sound(name, p, -1), None);
         }
     }
     // 醸造台

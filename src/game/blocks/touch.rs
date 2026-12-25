@@ -624,6 +624,16 @@ pub(super) fn use_on(c: &Ctx, sessions: &mut HashMap<ConnId, Session>, id: ConnI
             if !may {
                 return true;
             }
+            // 素手で触ったのに、いま選んでいる枠に物がある（同じ周で先に受け取った・持ち替えた）なら、上書きせずに送り直す
+            if slot.is_none() && hand.is_none() {
+                let me = sessions.get_mut(&id).unwrap();
+                if me.inv.held().is_some_and(|h| !h.is_empty()) {
+                    let sl = me.inv.held_slot as usize;
+                    me.resend_slot(sl);
+                    out.push(id, block_actor_data(p, &with_pos(&be, p)));
+                    return true;
+                }
+            }
             items[i] = hand;
             // 全部空なら Items を書かない（BDS は {id: Shelf} だけを送る）
             be.0.retain(|(k, _)| k != "Items" && k != "BlockEntityVersion");

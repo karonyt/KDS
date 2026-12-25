@@ -37,7 +37,10 @@ pub(super) fn target(w: &W, id: &str) -> Option<Ent> {
         return sess_by_rid(w, rid).map(|(c, _)| Ent::Player(c));
     }
     let r: u64 = id.parse().ok()?;
-    if w.ents.mobs.list.get(&r).is_some_and(|m| m.dead.is_none()) {
+    // 倒れたモブも、体が消えるまで（20 tick）は読める・有効（BDS 1.26.70.3・12/25 par/bp/KaroMsA: 体力 0 のまま isValid・位置・タグ・getEntity が
+    // 21 tick 通る。getEntities と @e には、倒れた瞬間から出ない → query.rs・selector.rs）。前は倒れた瞬間に無効で、
+    // entityDie の中で deadEntity.isValid を見るアドオンが何もせずに終わっていた
+    if w.ents.mobs.list.contains_key(&r) {
         return Some(Ent::Mob(r));
     }
     if w.ents.items.contains_key(&r) {

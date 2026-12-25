@@ -2,22 +2,6 @@
 
 use super::*;
 
-/// getHeadLocation の足もとからの高さ。ふつうは箱の高さの 85%、違う物は BDS 1.26.70.3 で測った割合（12/22。前はどのモブも 1.0）
-fn head_height(m: &crate::game::mobs::Mob) -> f32 {
-    let d = m.def();
-    let r = match d.id.strip_prefix("minecraft:").unwrap_or(&d.id) {
-        "boat" | "chest_boat" => 0.822,
-        "breeze" => 0.7,
-        "panda" => 0.95,
-        "shulker" => return 0.392,
-        "nautilus" | "zombie_nautilus" => 0.25,
-        "ghast" | "happy_ghast" | "minecart" | "chest_minecart" | "hopper_minecart" | "tnt_minecart" | "command_block_minecart" | "tnt" => 0.5,
-        "cushion" | "ender_crystal" | "endermite" | "pufferfish" | "fireworks_rocket" | "xp_orb" => 0.0,
-        _ => 0.85,
-    };
-    m.size().1 * r
-}
-
 pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<()> {
     #[allow(unused_variables)]
     let (pi, uuid, pack_name) = (p.pi, p.uuid.clone(), p.name.clone());
@@ -80,7 +64,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                         // BDS 1.26.66 の getHeadLocation は立っている人で足もと + 1.52（12/8 ent-probe で撮った）
                         let h = match e {
                             Ent::Player(cn) => w.sessions.get(&cn).map(|s| crate::game::survival::eye_pos(s, w.shared)[1] - s.position[1] + 1.52).unwrap_or(1.52),
-                            Ent::Mob(r) => w.ents.mobs.list.get(&r).map(head_height).unwrap_or(1.0),
+                            Ent::Mob(r) => w.ents.mobs.list.get(&r).map(|m| m.head()).unwrap_or(1.0),
                             // 落ちるブロックは箱の真ん中（BDS 1.26.70.3 12/23・bp/OpVa）
                             Ent::Proj(r) if w.ents.mobs.falling.contains_key(&r) => 0.49,
                             // 落ちている物・飛び道具は足もとと同じ（BDS 1.26.70.3）
@@ -132,7 +116,8 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
                         Ent::Item(_) => 5.0f64.into_js(&c),
                         Ent::Proj(_) => Ok(undef(&c)),
                     },
-                    "locale" => sess.map(|s| s.client.language_code.as_str()).filter(|l| !l.is_empty()).unwrap_or("en_US").into_js(&c),
+                    // Java の人は "ja_jp" の形で来る（CLIENT_INFORMATION）。統合版と同じ "ja_JP" の形にする（アドオンが locale を比べる）
+                    "locale" => sess.map(|s| locale_bedrock(&s.client.language_code)).filter(|l| !l.is_empty()).unwrap_or_else(|| "en_US".into()).into_js(&c),
                     // ClientSystemInfo: ログインの client data の MemoryTier（0〜4）・MaxViewDistance（チャンク）
                     "memtier" => sess.and_then(|s| s.client.raw["MemoryTier"].as_f64()).unwrap_or(4.0).into_js(&c),
                     "maxview" => sess.and_then(|s| s.client.raw["MaxViewDistance"].as_f64()).filter(|&v| v > 0.0).unwrap_or(32.0).into_js(&c),
@@ -395,9 +380,6 @@ fn block_name_at<'a>(w: &'a W<'_>, dim: i32, p: [f64; 3]) -> Option<&'a str> {
 fn flag(w: &W, rid: u64, code: u32) -> f64 {
     let b = |x: bool| if x { 1.0 } else { 0.0 };
     if let Some(m) = w.ents.mobs.list.get(&rid) {
-        if m.dead.is_some() {
-            return f64::NAN;
-        }
         let d = m.def();
         return match code {
             0 => b(m.on_ground),
@@ -413,7 +395,8 @@ fn flag(w: &W, rid: u64, code: u32) -> f64 {
             18 => m.dim as f64,
             19 => -1.0,
             21 => b(m.is_baby()),
-            22 => b(m.tamed),
+            // ラクダ・ラクダハスク・スケルトンホースは、生まれた時から minecraft:is_tamed を持つ
+            22 => b(m.tamed || crate::game::mobs::ride::born_tame(d)),
             26 => m.shown_speed() as f64,
             43 => m.move_speed.map_or(-1.0, |v| v as f64),
             27 => m.variant as f64,
@@ -487,7 +470,9 @@ fn flag(w: &W, rid: u64, code: u32) -> f64 {
         // InputInfo.getButtonState（ボタンを押しているか: JumpDown・SneakDown）・lastInputModeUsed（PlayerAuthInput の InputMode）
         44 => b(s.input_flags & (1u128 << crate::proto::packets::input::JUMP_DOWN) != 0),
         45 => b(s.input_flags & (1u128 << crate::proto::packets::input::SNEAK_DOWN) != 0),
-        46 => s.input_mode as f64,
+        // Java の人は PlayerAuthInput が無く 0 のまま。機種（device_os）は統合版の人に見せるため 1（Android）にしているので、
+        // 0 のままだと lastInputModeUsed が Touch になる。Java はキーボードとマウス（1）
+        46 => if s.input_mode == 0 && s.client.game_version.starts_with("java ") { 1.0 } else { s.input_mode as f64 },
         // 今の速さ（minecraft:movement の currentValue。書き換えた値か、0.1 × 効果）
         43 => bd.effects.movement() as f64,
         30 => s.client.device_os as f64,
@@ -512,7 +497,7 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
         Function::new(ctx.clone(), |id: String| -> f64 {
             with_w(|w| {
                 let r = rid_of(&id)?;
-                (w.ents.mobs.list.get(&r).is_some_and(|m| m.dead.is_none()) || w.ents.items.contains_key(&r) || w.ents.proj(r).is_some() || sess_by_rid(w, r).is_some()).then_some(r as f64)
+                (w.ents.mobs.list.contains_key(&r) || w.ents.items.contains_key(&r) || w.ents.proj(r).is_some() || sess_by_rid(w, r).is_some()).then_some(r as f64)
             })
             .flatten()
             .unwrap_or(-1.0)
@@ -640,8 +625,16 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
                     if snake == "suffocation" && crate::game::mobs::env::no_script_suffocation(&m.def().id) {
                         return false;
                     }
+                    // 防具立て: 効果の毒・衰弱は効くが、同じ種類の applyDamage は効かない（BDS 1.26.70.3 12/24 bp/KaroAs2）
+                    if m.stand.is_some() && matches!(snake, "magic" | "wither") {
+                        return false;
+                    }
+                    if m.stand.is_some() && snake == "fire_tick" {
+                        return crate::game::mobs::armor_stand::fire_tick(m, &w.shared.tables, w.out);
+                    }
                     // BDS 1.26.66: 傷を受けない間（直前の傷の無敵）に当てても true（体力は減らない。12/8 ent-probe）
-                    let iframe = m.dead.is_none() && m.age < m.immune_until;
+                    // 心臓から出たクリーキングも、傷つかないが true（BDS 1.26.70.3 12/24 bp/KaroCh1）
+                    let iframe = m.dead.is_none() && (m.age < m.immune_until || crate::game::mobs::heart::guarded(m));
                     let dealt = crate::script::events::nested(&c, || m.hurt(amount as f32, &hit, w.out));
                     // 相手つきの傷は殴ったのと同じく怒らせる・逃げさせる（BDS 1.26.70.3: ゾンビピグリン・ウォーデン・オオカミ・ハチ・パンダ・
                     // ラマ・イルカ・ゴーレム・オウムガイが殴り返した。12/22 まで KDS はどれも怒らなかった）
@@ -691,7 +684,8 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
         Function::new(ctx.clone(), |rid: f64, x: f64, y: f64, z: f64, add: bool| {
             with_w(|w| {
                 let r = rid as u64;
-                let v = [x as f32, y as f32, z as f32];
+                // 桁違いの値は、1 tick に動く範囲のブロックを全部見ることになって止まるので、ここで切る（数でない値は 0）
+                let v = [x, y, z].map(|q| if q.is_finite() { q.clamp(-100.0, 100.0) as f32 } else { 0.0 });
                 if let Some(m) = w.ents.mobs.list.get_mut(&r) {
                     // 地面にいたかは変えない（最初の tick は地面の摩擦が効く。BDS 1.26.70.3: 横 0.5 で 0.5→0.27→0.23）
                     m.vel = if add { [m.vel[0] + v[0], m.vel[1] + v[1], m.vel[2] + v[2]] } else { v };
@@ -1062,7 +1056,7 @@ fn cause_name(c: &str) -> &'static str {
 /// 視線の先のブロック（0.05 ずつ進めて、入ったブロックを順に見る）
 fn view_hit(w: &W, rid: u64, max: f64, flags: u32) -> Option<String> {
     let (dim, eye, rot) = if let Some(m) = w.ents.mobs.list.get(&rid) {
-        (m.dim, [m.pos[0] as f64, (m.pos[1] + m.size().1 * 0.85) as f64, m.pos[2] as f64], [m.pitch, m.yaw])
+        (m.dim, [m.pos[0] as f64, (m.pos[1] + m.head()) as f64, m.pos[2] as f64], [m.pitch, m.yaw])
     } else {
         let (_, s) = sess_by_rid(w, rid)?;
         (s.dim, [s.position[0] as f64, s.position[1] as f64, s.position[2] as f64], [s.pitch, s.yaw])
@@ -1185,4 +1179,25 @@ pub(crate) fn custom_nametag(rid: u64) -> Option<String> {
 /// 出た人の名札を忘れる
 pub(crate) fn forget_nametag(rid: u64) {
     let _ = NAMETAGS.try_with(|m| m.borrow_mut().remove(&rid));
+}
+
+/// 言語の名前を統合版の形に（"ja_jp" → "ja_JP"・"zh-tw" → "zh_TW"。統合版の "ja_JP" はそのまま）
+pub(crate) fn locale_bedrock(l: &str) -> String {
+    match l.split_once(['_', '-']) {
+        Some((a, b)) if !a.is_empty() && b.len() == 2 && b.chars().all(|c| c.is_ascii_alphabetic()) => format!("{}_{}", a.to_ascii_lowercase(), b.to_ascii_uppercase()),
+        _ => l.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    #[test]
+    fn locale_forms() {
+        assert_eq!(super::locale_bedrock("ja_jp"), "ja_JP");
+        assert_eq!(super::locale_bedrock("ja_JP"), "ja_JP");
+        assert_eq!(super::locale_bedrock("zh_tw"), "zh_TW");
+        assert_eq!(super::locale_bedrock("en-gb"), "en_GB");
+        assert_eq!(super::locale_bedrock("lzh"), "lzh");
+        assert_eq!(super::locale_bedrock(""), "");
+    }
 }

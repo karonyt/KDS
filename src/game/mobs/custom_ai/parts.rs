@@ -205,11 +205,15 @@ fn flock(m: &mut Mob, c: &mut Ctx, f: &crate::game::bp::entity::parts::Flock) {
     let _ = c;
 }
 
-/// 透明化した相手の見つかる距離の割合（is_hidden_when_invisible を持つ相手だけ。人は minecraft:player の部品）
+/// 見つかる距離の割合: しゃがんだ人は 0.8・透明化した相手（is_hidden_when_invisible を持つ相手だけ。人は minecraft:player の部品）は 0.7 × 防具の割合
 pub(super) fn visibility(o: &Snap, players: &[PlayerView]) -> f32 {
+    let mut low = 1.0;
     let (invisible, armor, hidden) = match o.id {
         Id::P(p) => match players.iter().find(|q| q.id == p) {
-            Some(q) => (q.invisible, q.armor, player_hidden()),
+            Some(q) => {
+                low = if q.sneaking { 0.8 } else { 1.0 };
+                (q.invisible, q.armor, player_hidden())
+            }
             None => return 1.0,
         },
         Id::M(_) => (
@@ -219,9 +223,9 @@ pub(super) fn visibility(o: &Snap, players: &[PlayerView]) -> f32 {
         ),
     };
     if !invisible || !hidden {
-        return 1.0;
+        return low;
     }
-    0.7 * (armor as f32 / 4.0).max(0.1)
+    low * 0.7 * (armor as f32 / 4.0).max(0.1)
 }
 
 fn player_hidden() -> bool {

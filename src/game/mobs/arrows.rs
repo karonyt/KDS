@@ -220,12 +220,7 @@ fn sweep_hit(terrain: &mut super::physics::Terrain, shared: &Shared, pos: [f32; 
                 for z in lo[2]..=hi[2] {
                     let cb = [x, y, z];
                     // 柵・板ガラス・鉄格子は隣とつながる腕も（BDS 1.26.70.3: 並べた板ガラスの下の面に、柱から外れた z 5.59 で刺さる）
-                    let conn = super::physics::conn_of(shared, terrain.block(shared, cb));
-                    let mut all: Vec<[f32; 6]> = terrain.boxes(shared, cb).to_vec();
-                    if !matches!(conn, super::physics::Conn::None) {
-                        all.extend(super::physics::arms(terrain, shared, cb, conn));
-                    }
-                    for bx in all.iter() {
+                    for bx in terrain.clip(shared, cb).iter() {
                         // 道すじと箱の交わり（入る時刻 ≦ 出る時刻。thrown::entry は入る側しか見ないので、ここで両方見る）
                         let (mut k_in, mut k_out) = (0.0f32, 1.0f32);
                         let mut miss = false;
@@ -240,6 +235,10 @@ fn sweep_hit(terrain: &mut super::physics::Terrain, shared: &Shared, pos: [f32; 
                                 k_in = k_in.max(k1.min(k2));
                                 k_out = k_out.min(k1.max(k2));
                             }
+                        }
+                        // 閉じたゲートは、マスより上から入る矢を止めない（thrown::over）
+                        if super::thrown::over(bx, cb, pos, vel) {
+                            continue;
                         }
                         if !miss && k_in <= k_out && best.is_none_or(|bb| k_in < bb.0) {
                             best = Some((k_in, cb, [0, 1, 2].map(|i| pos[i] + vel[i] * k_in)));
@@ -268,12 +267,7 @@ for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
     for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
         let b = [x, y, z];
         // 柵・板ガラス・鉄格子の腕にも刺さる（sweep_hit と同じ箱で見る。前は腕に刺さった矢が次の tick に外れ、また刺さるのを繰り返して宙に止まって見えた）
-        let conn = super::physics::conn_of(shared, terrain.block(shared, b));
-        let mut all: Vec<[f32; 6]> = terrain.boxes(shared, b).to_vec();
-        if !matches!(conn, super::physics::Conn::None) {
-            all.extend(super::physics::arms(terrain, shared, b, conn));
-        }
-        for bx in all.iter() {
+        for bx in terrain.clip(shared, b).iter() {
             let (bl, bh) = ([x as f32 + bx[0], y as f32 + bx[1], z as f32 + bx[2]], [x as f32 + bx[3], y as f32 + bx[4], z as f32 + bx[5]]);
             if (0..3).all(|i| lo[i] < bh[i] && hi[i] > bl[i]) {
                 // 覚え（Terrain）が古くないか、10 tick ごとにワールドで確かめる（壊された支えを覚えが持ったままだと、刺さった物が宙に残る）
@@ -322,11 +316,7 @@ fn off_stuck_block(a: &mut Arrow, terrain: &mut super::physics::Terrain, shared:
 /// 点 p がマス b の当たり（柵などの腕も）に触れているか（余裕 0.01）
 fn touches(p: [f32; 3], b: [i32; 3], terrain: &mut super::physics::Terrain, shared: &Shared) -> bool {
     let hit = |bx: &[f32; 6]| (0..3).all(|i| p[i] >= b[i] as f32 + bx[i] - 0.01 && p[i] <= b[i] as f32 + bx[i + 3] + 0.01);
-    if terrain.boxes(shared, b).iter().any(hit) {
-        return true;
-    }
-    let conn = super::physics::conn_of(shared, terrain.block(shared, b));
-    !matches!(conn, super::physics::Conn::None) && super::physics::arms(terrain, shared, b, conn).iter().any(hit)
+    terrain.clip(shared, b).iter().any(hit)
 }
 
 /// ピストンで動かした（redstone::shove）: 見ている人へ位置を送る。keep = 刺さったままにする（横から頭に押された）。
@@ -394,11 +384,50 @@ pub(crate) fn java_type(a: &Arrow) -> &'static str {
     }
 }
 
+/// 見た目の印（metadata の 0）。BDS 1.26.70.3 の bp/KaroAim1 ほか（矢 364 本・トライデント 63・火の玉 18・唾 3・シュルカーの弾 23）:
+/// - 5 見えない: 出た tick だけ。次の tick から 14・34（動いている）が付いて見える。前は撃った人の目の前に、出た瞬間から見えていた
+/// - 34 は止まると消える
+/// - 48 当たり・49 重力: 重力の無い火の玉にも付く。シュルカーの弾だけ 48 が無い（行動パックの minecraft:physics と同じ）
+/// - 13 会心: 後ろに粒が出る（クライアントが描く）。人が撃った、クロスボウの矢と、弓を引ききった矢（minecraft.wiki の Arrow
+///   「leave a trail of crit particles」）。前は送っておらず、粒が出なかった。BDS の人の矢の記録は無いので、この印だけは
+///   dragonfly と PMMP の送り方による
+/// - 52 エンチャントの光: 忠誠・串刺し・チャネリングのどれでも、投げたトライデントに付く
+fn arrow_flags(a: &Arrow) -> i64 {
+    let burning = a.ex.flame || matches!(a.ex.fireball, 1..=3);
+    let glint = a.ex.trident.as_ref().is_some_and(|t| !crate::game::survival::enchantments(&t.item).is_empty());
+    let mut f = burning as i64 | (1 << 49) | ((glint as i64) << 52);
+    if a.ex.fireball != 4 {
+        f |= 1 << 48;
+    }
+    if a.stuck {
+        return f | (1 << 14);
+    }
+    if a.age == 0 {
+        return f | (1 << 5);
+    }
+    let crit = a.ex.fireball == 0 && a.ex.trident.is_none() && a.shooter.is_some_and(|s| s.1);
+    f | (1 << 14) | (1 << 34) | ((crit as i64) << 13)
+}
+
+/// 見た目の印だけを送り直す（SetActorData）
+fn arrow_flags_packet(a: &Arrow) -> Vec<u8> {
+    packet(39, |w| {
+        w.varu64(a.rid).varu32(1).varu32(0).varu32(7).u8(7).vari64(arrow_flags(a));
+        w.varu32(0).varu32(0);
+        w.varu64(0);
+    })
+}
+
+/// 刺さって止まった: 会心は終わり（Java の AbstractArrow も、刺さると会心を消す）
+fn arrow_still(a: &mut Arrow, out: &mut Outbox) {
+    if let Some(s) = a.shooter.as_mut() {
+        s.1 = false;
+    }
+    send_to(out, &a.viewers, &arrow_flags_packet(a));
+}
+
 pub(super) fn arrow_add(a: &Arrow) -> Vec<u8> {
     let ty = arrow_type(a);
-    // 重力: 矢・トライデント・ラマの唾（シュルカーの弾は追うので重力なしで送る）
-    let gravity: i64 = if a.ex.fireball > 0 && a.ex.fireball != 5 { 0 } else { 1 << 49 };
-    let burning = a.ex.flame || matches!(a.ex.fireball, 1..=3);
     packet(13, |w| {
         w.vari64(a.rid as i64).varu64(a.rid).string(ty);
         let r = arrow_rot(a);
@@ -418,11 +447,7 @@ pub(super) fn arrow_add(a: &Arrow) -> Vec<u8> {
             w.u8(a.ex.tip as u8);
         }
         ty(w, 0, 7);
-        // 重力・当たり判定（48・49）、燃えている（0）
-        // エンチャントの光（52 = ENCHANTED）。BDS 1.26.70.3: 忠誠・串刺し・チャネリングのどれでも、投げたトライデントの AddActor に付く。
-        // 前は送っておらず、飛んでいる・刺さったトライデントが光らなかった
-        let glint = a.ex.trident.as_ref().is_some_and(|t| !crate::game::survival::enchantments(&t.item).is_empty());
-        w.vari64((1 << 48) | gravity | burning as i64 | ((glint as i64) << 52));
+        w.vari64(arrow_flags(a));
         ty(w, 5, 7);
         w.vari64(a.owner as i64); // 撃った者
         if blue {
@@ -492,7 +517,8 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
     let mut gone = vec![];
     // ピストンで押されたトライデントが触れたモブ（ループのあとで傷を入れる）
     let mut contacts: Vec<Contact> = vec![];
-    let mut strikes: Vec<([f32; 3], ConnId)> = vec![];
+    // 召雷のトライデントが当たった所（位置・次元・投げた人）
+    let mut strikes: Vec<([f32; 3], i32, ConnId)> = vec![];
     // モブの矢・火の玉が当たったモブ（撃った者, 当たった者）。あとで仕返しさせる（mobfight.rs）
     let mut struck: Vec<(u64, u64)> = vec![];
     // 火の矢が当たった TNT（位置, 次元）
@@ -523,6 +549,10 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
         let _dim = crate::game::dim::enter(a.dim);
         let terrain = if a.dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(a.dim).max(1) - 1] };
         a.age += 1;
+        // 出た次の tick から見える（arrow_flags）
+        if a.age == 2 {
+            send_to(out, &a.viewers, &arrow_flags_packet(a));
+        }
         if let Some(t) = a.ex.flight.as_mut() {
             *t = t.saturating_add(1);
         }
@@ -533,7 +563,8 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             let up = if a.ex.trident.is_some() { 0.175 } else { 0.125 };
             send_to(out, &a.viewers, &mob_sound("reappeared", [a.pos[0], a.pos[1] + up, a.pos[2]], arrow_type(a)));
         }
-        let keep_stuck = a.ex.pickup.is_some() || a.ex.trident.is_some();
+        // 矢は誰が撃っても 1200 tick 残る（BDS 1.26.70.3 12/24 bp/KaroDf1: サバイバル・クリエイティブ・無限の弓・スケルトン・ディスペンサー・スクリプトの
+        // どれも 1200。前は人とディスペンサーの矢だけで、スケルトンとスクリプトの矢は刺さって 100 tick で消えた）。
         // サバイバルで投げたトライデントは時間では消えない（Java の ThrownTrident: 拾える物は tickDespawn しない。
         // 統合版も地面に刺さったまま残る）。12/13 Earth「投げたトライデントが 1 分で消える」。奈落へ落ちたものは下の in_void で消える
         // /kill は age を 2_000_000 にする（proj_remove）。時間では消えないトライデントも、これだけは消す（12/16 運営「thrown_trident が kill で消えない」）
@@ -546,7 +577,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
         if fell && loyal && owner_conn(a, sessions).and_then(|sh| sessions.get(&sh)).is_some_and(|s| !s.dead && s.dim == a.dim) {
             a.ex.returning = true;
             a.vel = [0.0; 3];
-        } else if fell || a.age >= 2_000_000 || (!forever && (a.age > 1200 || (a.stuck && a.age > if keep_stuck { 1200 } else { 100 }))) {
+        } else if fell || a.age >= 2_000_000 || (!forever && a.age > 1200) {
             gone.push(a.rid);
             continue;
         }
@@ -837,9 +868,12 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                     enter = Some(e);
                 }
             }
-            for bx in terrain.boxes(shared, b).iter().filter(|_| !inside) {
+            for bx in terrain.clip(shared, b).iter().filter(|_| !inside) {
                 let l = [p[0] - b[0] as f32, p[1] - b[1] as f32, p[2] - b[2] as f32];
                 if l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5] {
+                    if super::thrown::over(bx, b, a.pos, a.vel) {
+                        continue;
+                    }
                     inside = true;
                     enter = super::thrown::entry(a.pos, a.vel, b, *bx, t);
                     break;
@@ -1034,6 +1068,14 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 }
                 a.ex.pierced.push(r);
             }
+            Some(Hit2::Mob(r)) if a.ex.flame && a.ex.fireball == 0 && list.get(&r).is_some_and(|mb| mb.def().id == "minecraft:tnt_minecart") => {
+                // 火のついた矢は、TNT 付きトロッコをすぐ爆発させる（BDS 1.26.70.3 12/24 bp/KaroMc1: 当たった tick。火のない矢は 2 本で壊れるだけ）
+                if let Some(mb) = list.get_mut(&r) {
+                    mb.ai.fuse = 0;
+                }
+                a.ex.pierced.push(r);
+                done = true;
+            }
             Some(Hit2::Mob(r)) => {
                 // 当たった音（BDS 1.26.66: 矢 bow.hit・トライデント item.trident.hit。12/8 gt-join cmb の音）
                 // 音の出どころは飛んできた物（BDS 1.26.70.3: ent = minecraft:arrow / minecraft:thrown_trident）
@@ -1090,7 +1132,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                     }
                     if let (Some(t), Some((sh, _, _))) = (&a.ex.trident, a.shooter) {
                         if t.channeling && thunder {
-                            strikes.push((mb.pos, sh));
+                            strikes.push((mb.pos, a.dim, sh));
                         }
                     }
                 }
@@ -1170,6 +1212,8 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                     }
                 }
                 if dealt > 0.0 {
+                    // 撃たれた人を信頼しているキツネ（critters.rs の defend）
+                    super::tame::harmed(id, a.shooter.map_or(super::wither::Tgt::M(a.owner), |t| super::wither::Tgt::P(t.0)));
                     if a.ex.flame {
                         survival::set_on_fire(s, 100);
                     }
@@ -1203,7 +1247,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                     }
                     if let (Some(t), Some((sh, _, _))) = (&a.ex.trident, a.shooter) {
                         if t.channeling && thunder {
-                            strikes.push(([spos[0], spos[1] - 1.62, spos[2]], sh));
+                            strikes.push(([spos[0], spos[1] - 1.62, spos[2]], a.dim, sh));
                         }
                     }
                 }
@@ -1247,9 +1291,12 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             gone.push(a.rid);
             continue;
         }
-        // 投げたトライデントが鍾乳石・つららに当たると壊す（当たったときの速さ > 0.6）。Java 26.4 の SpeleothemBlock.onProjectileHit から。
-        // BDS では未確認。壊したトライデントは刺さらず、速さを 0.2 倍にしてそこから落ちる（Java は刺さったブロックが消えると落ち直す）
-        if hit_block && !a.ex.returning && a.ex.trident.is_some() && speed > 0.6 {
+        // 飾り壺・コーラスの花を割った矢とトライデント、鍾乳石・つららを割ったトライデントは刺さらない: この tick は当たった所で止まり、次の tick から
+        // そのままの速さで飛び続ける（BDS 1.26.70.3 12/24 bp/KaroPot1: 2.4 の矢は壺の面 .0625 で止まって、次に .0625 + 2.376。刺さった音は鳴り、
+        // 矢の揺れ〔出来事 39〕は無い）。前は、矢は刺さって約 3 tick 後に落ち、トライデントは速さが 0.2 倍になって落ちていた
+        let mut through = false;
+        // 投げたトライデントが鍾乳石・つららに当たると壊す（当たったときの速さ > 0.6: Java 26.4 の SpeleothemBlock.onProjectileHit）
+        if hit_block && !a.ex.returning && a.ex.trident.is_some() && speed > 0.6 && shared.body.gamerules.bool("projectilescanbreakblocks") {
             let rid = terrain.block(shared, hit_at);
             let may = match a.shooter {
                 Some((sh, _, _)) => sessions.get(&sh).is_none_or(|s| crate::game::players::may_edit(s, shared, hit_at)),
@@ -1257,13 +1304,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             };
             if may && crate::game::blocks::speleothem::is(crate::game::blocks::state::short(&shared.blocks, rid)) {
                 spikes.push((hit_at, a.dim));
-                a.pos = stop;
-                a.vel = [a.vel[0] * 0.2, a.vel[1] * 0.2, a.vel[2] * 0.2];
-                send_to(out, &a.viewers, &mob_sound("item.trident.hit_ground", stop, ""));
-                send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
-                let mv = arrow_move(a, 0);
-                send_to(out, &a.viewers, &mv);
-                continue;
+                through = true;
             }
         }
         if hit_block && !a.ex.returning {
@@ -1274,11 +1315,25 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             if crate::game::blocks::state::short(&shared.blocks, rid) == "target" {
                 crate::game::redstone::target_hit(a.dim, hit_at, stop, a.ex.fireball == 0);
             }
-            crate::game::ticking::shot::hit(shared, a.dim, hit_at, rid, a.ex.flame || matches!(a.ex.fireball, 1 | 2));
+            through |= crate::game::ticking::shot::hit(shared, a.dim, hit_at, rid, a.ex.flame || matches!(a.ex.fireball, 1 | 2)) && a.ex.fireball == 0;
             // 大きなドリップリーフの葉は、飛び道具が当たるとすぐ傾く（ticking/dripleaf.rs）
             if crate::game::blocks::state::short(&shared.blocks, rid) == "big_dripleaf" {
                 crate::game::ticking::dripleaf::projectile_hit(a.dim, hit_at);
             }
+        }
+        if through {
+            super::sculk::vibrate(a.dim, stop, a.shooter.map(|x| x.0), super::sculk::VKind::Projectile);
+            let (snd, half) = if a.ex.trident.is_some() { ("item.trident.hit_ground", 0.175) } else { ("bow.hit", 0.125) };
+            send_to(out, &a.viewers, &mob_sound(snd, stop, arrow_type(a)));
+            if a.age <= 2 && a.shooter.is_some() {
+                send_to(out, &a.viewers, &mob_sound("reappeared", [stop[0], stop[1] + half, stop[2]], arrow_type(a)));
+            }
+            a.pos = stop;
+            let g = if a.ex.trident.is_some() { 0.1 } else { 0.05 };
+            a.vel = [a.vel[0] * 0.99, a.vel[1] * 0.99 - g, a.vel[2] * 0.99];
+            let mv = arrow_move(a, 0);
+            send_to(out, &a.viewers, &mv);
+            continue;
         }
         if hit_block && a.ex.fireball > 0 {
             if a.ex.fireball == 4 {
@@ -1311,6 +1366,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                 send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, [0.0; 3], 0));
                 let mv = arrow_move(a, 0);
                 send_to(out, &a.viewers, &mv);
+                arrow_still(a, out);
                 continue;
             }
             if a.ex.flame {
@@ -1341,6 +1397,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
             send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, [0.0; 3], 0));
             let mv = arrow_move(a, 2);
             send_to(out, &a.viewers, &mv);
+            arrow_still(a, out);
             // 刺さった音（BDS 1.26.70.3: 矢 bow.hit・トライデント item.trident.hit_ground。どちらも物の種類つき）。
             // 矢は震える（出来事 39・data 7）。出て 2 tick 以内に刺さったら reappeared もここで（物の真ん中）
             let early = age_was <= 2 && a.shooter.is_some();
@@ -1362,40 +1419,32 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
         a.pos = next;
         if a.ex.fireball == 4 {
             // シュルカーの弾: 軸に沿って曲がりながら人を追う（shulker_steer。BDS 1.26.70.3 の位置の動きと同じ形）
-            let to = a.ex.homing.and_then(|h| sessions.get(&h)).filter(|s| s.state == State::InGame && !s.dead && s.dim == a.dim).map(|s| [s.position[0], s.position[1] - 1.62, s.position[2]]);
+            let to = a.ex.homing.and_then(|h| sessions.get(&h)).filter(|s| s.state == State::InGame && !s.dead && s.dim == a.dim).map(|s| s.position);
             match to {
                 Some(t) => shulker_steer(a, terrain, shared, t, rng),
                 None => a.vel[1] -= 0.04,
             }
-            if a.age % 2 == 0 {
-                let mv = arrow_move(a, 0);
+            let mv = arrow_move(a, 0);
             send_to(out, &a.viewers, &mv);
-                send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
-            }
             if a.age > 200 || crate::world::terrain_gen::in_void(a.pos[1]) {
                 gone.push(a.rid);
             }
             continue;
         }
         if a.ex.fireball == 5 {
-            // ラマの唾: 重力 0.06（BP）・空気で 0.99
-            a.vel = [a.vel[0] * 0.99, a.vel[1] * 0.99 - 0.06, a.vel[2] * 0.99];
-            if a.age % 2 == 0 {
-                let mv = arrow_move(a, 0);
+            // ラマの唾: 重力 0.06・抵抗なし（llama_spit.json の gravity と inertia 1。BDS 1.26.70.3 12/24 bp/KaroAim1 も横の速さが変わらない）
+            a.vel[1] -= 0.06;
+            let mv = arrow_move(a, 0);
             send_to(out, &a.viewers, &mv);
-                send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
-            }
             if a.age > 100 || crate::world::terrain_gen::in_void(a.pos[1]) {
                 gone.push(a.rid);
             }
             continue;
         }
         if a.ex.fireball > 0 {
-            // 火の玉はまっすぐ（クライアントの見た目がずれないよう、ときどき位置を送る）
-            if a.age % 10 == 0 {
-                let mv = arrow_move(a, 0);
+            // 火の玉はまっすぐ
+            let mv = arrow_move(a, 0);
             send_to(out, &a.viewers, &mv);
-            }
             if a.age > 200 {
                 gone.push(a.rid);
             }
@@ -1404,12 +1453,10 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
         // 重さ: 矢 0.05・トライデント 0.1（thrown_trident.json の gravity。BDS 1.26.70.3 の tick ごとの位置と合う）
         let g = if a.ex.trident.is_some() { 0.1 } else { 0.05 };
         a.vel = [a.vel[0] * 0.99, a.vel[1] * 0.99 - g, a.vel[2] * 0.99];
-        // 飛んでいる間も位置と速さを送る（クライアント任せだと、その場で止まって見えることがある）。2 tick に 1 回
-        if a.age % 2 == 0 {
-            let mv = arrow_move(a, 0);
-            send_to(out, &a.viewers, &mv);
-            send_to(out, &a.viewers, &pk::set_actor_motion(a.rid, a.vel, 0));
-        }
+        // 飛んでいる間は毎 tick 位置を送る（クライアント任せだと、その場で止まって見えることがある）。BDS 1.26.70.3 も毎 tick 位置だけで、速さ
+        // （SetActorMotion）は送らない（12/24 bp/KaroAim1）。前は 2 tick に 1 回、位置と速さを送っていた
+        let mv = arrow_move(a, 0);
+        send_to(out, &a.viewers, &mv);
     }
     if lent {
         std::mem::swap(m, &mut ents.mobs);
@@ -1473,7 +1520,12 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
     for (by, to) in struck {
         super::mobfight::revenge(m, by, to, out, rng);
     }
-    for (p, by) in strikes {
+    for (p, dim, by) in strikes {
+        // 雷雨があるのは地上だけ（前は次元を見ておらず、地上が雷雨の間にネザーで当てると、地上の同じ x・z に落ちた）
+        if dim != 0 {
+            continue;
+        }
+        let _dim = crate::game::dim::enter(dim);
         super::lightning::strike(m, shared, sessions, out, p, Some(by));
     }
     for (p, by, d) in blasts {
@@ -1797,6 +1849,7 @@ impl ProjView {
         match self.ty {
             "minecraft:falling_block" | "minecraft:tnt" => (0.98, 0.98),
             "minecraft:area_effect_cloud" => (0.6, 1.8),
+            super::evoker::FANG => (1.0, 0.8),
             _ => (0.25, 0.25),
         }
     }
@@ -1810,9 +1863,9 @@ impl ProjView {
         }
     }
 
-    /// 飛び道具ではない物（落ちるブロック・雲・エンダーアイ）。家族は無い
+    /// 飛び道具ではない物（落ちるブロック・雲・エンダーアイ・エヴォーカーの牙）。家族は無い
     fn unlisted(&self) -> bool {
-        matches!(self.ty, "minecraft:falling_block" | "minecraft:area_effect_cloud" | super::eye::EYE_ID)
+        matches!(self.ty, "minecraft:falling_block" | "minecraft:area_effect_cloud" | super::eye::EYE_ID | super::evoker::FANG)
     }
 
     /// 名前の無い物として "" に合うか（同じ測定で、オーブ・落ちるブロック・雲は name: "" に入った）
@@ -1858,15 +1911,19 @@ impl Mobs {
         if let Some(e) = self.eyes.iter().find(|e| e.rid == r) {
             return Some(ProjView { pos: e.pos, vel: e.vel, dim: e.dim, ty: super::eye::EYE_ID, owner_conn: None, owner_mob: None });
         }
+        // エヴォーカーの牙（12/24・bp/KaroCs2: 出てから消えるまで 10 tick の間 isValid が true）
+        if let Some((_, pos, dim)) = self.magic.seen().find(|f| f.0 == r) {
+            return Some(ProjView { pos, vel: [0.0; 3], dim, ty: super::evoker::FANG, owner_conn: None, owner_mob: None });
+        }
         None
     }
 
-    /// 落ちるブロック・雲・エンダーアイをその場で消す（remove()・kill()・/kill）
+    /// 落ちるブロック・雲・エンダーアイ・エヴォーカーの牙をその場で消す（remove()・kill()・/kill）
     pub fn light_remove(&mut self, r: u64, out: &mut Outbox, died: bool) -> bool {
         let Some(p) = self.proj(r).filter(|p| p.unlisted()) else { return false };
         crate::script::events::light_removing(r, p.ty, p.pos, p.dim, died);
         let eye = self.eyes.iter().position(|e| e.rid == r);
-        let viewers = self.falling.remove(&r).map(|f| f.viewers).or_else(|| self.clouds.remove(&r).map(|c| c.viewers)).or_else(|| eye.map(|i| self.eyes.swap_remove(i).viewers)).unwrap_or_default();
+        let viewers = self.falling.remove(&r).map(|f| f.viewers).or_else(|| self.clouds.remove(&r).map(|c| c.viewers)).or_else(|| eye.map(|i| self.eyes.swap_remove(i).viewers)).or_else(|| self.magic.take(r)).unwrap_or_default();
         send_to(out, &viewers, &pk::remove_actor(r as i64));
         true
     }
@@ -1881,6 +1938,7 @@ impl Mobs {
         v.extend(self.falling.keys().copied());
         v.extend(self.clouds.keys().copied());
         v.extend(self.eyes.iter().map(|e| e.rid));
+        v.extend(self.magic.seen().map(|f| f.0));
         v
     }
 
@@ -1918,6 +1976,10 @@ impl Mobs {
         }
         if let Some(f) = self.falling.get_mut(&r) {
             f.vel = v;
+            return true;
+        }
+        if let Some(k) = self.rockets.get_mut(&r) {
+            k.vel = v;
             return true;
         }
         // 雲は速さを持つだけで動かない（BDS 1.26.70.3 12/23・bp/OpVa）
@@ -1959,6 +2021,10 @@ impl Mobs {
         }
         if let Some(t) = self.tnt.get_mut(&r) {
             t.pos = pos;
+            return true;
+        }
+        if let Some(k) = self.rockets.get_mut(&r) {
+            k.pos = pos;
             return true;
         }
         false
@@ -2248,7 +2314,9 @@ pub(super) fn show_arrows(m: &mut Mobs, players: &[PlayerView], sessions: &HashM
 
 const SHK_DIRS: [[i32; 3]; 6] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
 
-/// シュルカーの弾の向きを選ぶ（Java の ShulkerBullet.selectNextMoveDirection）。axis = 選ばない軸（0 x・1 y・2 z）
+/// シュルカーの弾の向きを選ぶ（Java の ShulkerBullet.selectNextMoveDirection）。axis = 選ばない軸（0 x・1 y・2 z）。
+/// feet は追う相手の位置で、人なら目の高さ（足元 + 1.62）を渡す（BDS 1.26.70.3 12/24 bp/KaroAim1 の 20 発の道すじ。前は足元で、
+/// 人の頭ではなく腰のあたりへ寄っていた）
 fn shulker_pick(a: &mut Arrow, terrain: &mut Terrain, shared: &Shared, feet: [f32; 3], axis: Option<u8>, rng: &mut Rng) {
     let tb = [feet[0].floor() as i32, (feet[1] + 0.9).floor() as i32, feet[2].floor() as i32];
     let mut goal = [tb[0] as f32 + 0.5, tb[1] as f32 + 0.9, tb[2] as f32 + 0.5];
@@ -2296,28 +2364,68 @@ fn shulker_pick(a: &mut Arrow, terrain: &mut Terrain, shared: &Shared, feet: [f3
 
 /// 毎 tick: 目当ての速さへ 0.2 ずつ寄せる（目当ては 1.025 倍ずつ速くなる）・向きを選び直す（Java の ShulkerBullet.tick）
 pub(super) fn shulker_steer(a: &mut Arrow, terrain: &mut Terrain, shared: &Shared, feet: [f32; 3], rng: &mut Rng) {
-    if a.age <= 1 && a.ex.shk_steps == 0 {
+    // 出た tick は選ぶだけ
+    let first = a.age <= 1 && a.ex.shk_steps == 0;
+    if first {
         shulker_pick(a, terrain, shared, feet, None, rng);
     }
-    if a.ex.shk_steps > 0 {
+    if !first && a.ex.shk_steps > 0 {
         a.ex.shk_steps -= 1;
         if a.ex.shk_steps == 0 {
             let ax = a.ex.shk_dir.map(|d| [1u8, 1, 2, 2, 0, 0][d as usize]);
             shulker_pick(a, terrain, shared, feet, ax, rng);
         }
     }
-    if let Some(d) = a.ex.shk_dir {
+    if let Some(d) = a.ex.shk_dir.filter(|_| !first) {
         let ax = [1usize, 1, 2, 2, 0, 0][d as usize];
         let b = [a.pos[0].floor() as i32, a.pos[1].floor() as i32, a.pos[2].floor() as i32];
         let o = SHK_DIRS[d as usize];
         let ahead = [b[0] + o[0], b[1] + o[1], b[2] + o[2]];
         let tb = [feet[0].floor() as i32, feet[1].floor() as i32, feet[2].floor() as i32];
-        if !terrain.boxes(shared, ahead).is_empty() || b[ax] == tb[ax] {
+        // 進む先か、その 1 つ下が固ければ選び直す（床のすぐ上を横に飛ぶと、1 tick で上へ向きを変える。BDS 1.26.70.3 12/24）
+        let solid = !terrain.boxes(shared, ahead).is_empty() || !terrain.boxes(shared, [ahead[0], ahead[1] - 1, ahead[2]]).is_empty();
+        if solid || b[ax] == tb[ax] {
             shulker_pick(a, terrain, shared, feet, Some(ax as u8), rng);
         }
     }
     for i in 0..3 {
         a.ex.shk_delta[i] = (a.ex.shk_delta[i] * 1.025).clamp(-1.0, 1.0);
         a.vel[i] += (a.ex.shk_delta[i] - a.vel[i]) * 0.2;
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+
+    fn arrow(fireball: u8, crit: bool) -> Arrow {
+        let ex = ArrowEx { fireball, ..Default::default() };
+        Arrow { rid: 1, pos: [0.0; 3], vel: [0.0, 0.0, 1.0], owner: 0, owner_name: String::new(), age: 0, stuck: false, viewers: HashSet::new(), shooter: Some((1, crit, 0)), ex, dim: 0 }
+    }
+
+    /// BDS 1.26.70.3 の、出た tick・次の tick・刺さったあとの印（arrow_flags の説明）
+    #[test]
+    fn flags_like_bds() {
+        let bits = |l: &[u32]| l.iter().fold(0i64, |f, b| f | (1i64 << b));
+        let mut a = arrow(0, false);
+        assert_eq!(arrow_flags(&a), bits(&[5, 48, 49]));
+        a.age = 1;
+        assert_eq!(arrow_flags(&a), bits(&[14, 34, 48, 49]));
+        a.stuck = true;
+        assert_eq!(arrow_flags(&a), bits(&[14, 48, 49]));
+        a.age = 0; // 刺さると数え直す
+        assert_eq!(arrow_flags(&a), bits(&[14, 48, 49]));
+        // 会心の粒は、飛んでいる間だけ
+        let mut a = arrow(0, true);
+        a.age = 2;
+        assert_eq!(arrow_flags(&a), bits(&[13, 14, 34, 48, 49]));
+        a.stuck = true;
+        assert_eq!(arrow_flags(&a), bits(&[14, 48, 49]));
+        // 火の玉・シュルカーの弾
+        for (k, want) in [(1, vec![0, 14, 34, 48, 49]), (2, vec![0, 14, 34, 48, 49]), (4, vec![14, 34, 49]), (5, vec![14, 34, 48, 49])] {
+            let mut a = arrow(k, false);
+            a.age = 1;
+            assert_eq!(arrow_flags(&a), bits(&want), "{k}");
+        }
     }
 }

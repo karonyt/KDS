@@ -72,7 +72,7 @@ pub fn java(be: &Compound) -> Option<(i32, Nbt)> {
 }
 
 /// 統合版のモブの名前 → Java の名前（entities.tsv の 2 列目 → 1 列目。同じ名前があればそれ、無ければ最初に当たったもの）
-fn java_mob(bedrock: &str) -> String {
+pub(super) fn java_mob(bedrock: &str) -> String {
     static T: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
     let t = T.get_or_init(|| {
         let mut m = std::collections::HashMap::new();

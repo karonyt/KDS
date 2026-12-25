@@ -9,6 +9,9 @@
 //!   （進まない）。5 つめ・焼けない物は何も起きない。600 tick で焼けた物がブロックの中心（y+0.5）から速さ (±0.07, 0.2, ±0.07) で出て、
 //!   ブロックエンティティが送り直される。魂の焚き火も同じ。
 //! - 焚き火の位置は spots.rs の一覧（人の近くのチャンクだけ）。人が離れている間は進まない。
+//! - パチパチという音（block.campfire.crackle）は、統合版ではサーバーが鳴らす（BDS 1.26.70.3 12/24 bp/KaroStp6・KaroStp9: 火の点いた焚き火 1 つ
+//!   につき 45〜52 tick に 1 回。ブロックの x・z の真ん中、y +0.2）。前は一度も送っていなくて、焚き火に音が無かった。Java 版はクライアントが
+//!   自分で鳴らす（java/fx.rs で捨てる）
 use super::spots::{Kind, Spots, P};
 use super::*;
 use crate::game::blocks::entity::SmeltTable;
@@ -56,10 +59,22 @@ fn slots(shared: &Shared, p: P) -> [Option<i32>; 4] {
     has
 }
 
+/// 火が点いていれば、聞こえる所の人へパチパチ。音量は 0.5〜1.5（公式の sounds.json）なので、遠くても 24 マスまで
+fn crackle(shared: &Shared, d: i32, p: P, sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
+    let _dim = crate::game::dim::enter(d);
+    let lit = shared.world().and_then(|w| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block)).is_some_and(|b| !state::get_b(&shared.blocks, b, "extinguished"));
+    if lit {
+        crate::game::blocks::sound_near("block.campfire.crackle", [p[0] as f32 + 0.5, p[1] as f32 + 0.2, p[2] as f32 + 0.5], 24.0, sessions, out);
+    }
+}
+
 pub fn tick(sp: &Spots, st: &mut Campfires, shared: &Shared, ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng) {
     st.at.retain(|k, _| sp.at.get(k) == Some(&Kind::Campfire));
     let gen_now = GEN.load(Ordering::Relaxed);
     for (&(d, p), _) in sp.at.iter().filter(|(_, k)| **k == Kind::Campfire) {
+        if rng.below(50) == 0 {
+            crackle(shared, d, p, sessions, out);
+        }
         let e = st.at.entry((d, p)).or_insert(([-1; 4], 0));
         if e.1 != gen_now {
             // 枠の有無だけ合わせる（進み具合は覚えているほうを使う）

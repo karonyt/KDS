@@ -418,7 +418,7 @@ pub fn process(
                 Event::SetBlock(p, rid) => {
                     // 元に戻すだけ（u32::MAX - 1）か、そのまま置く
                     let Some(w) = shared.world() else { continue };
-                    if rid != u32::MAX - 1 && may_edit(me, shared, p) {
+                    if rid != u32::MAX - 1 && may_edit(me, shared, p) && !border_shut(me, shared, p) {
                         let rid = if rid == u32::MAX { shared.air } else { rid };
                         if w.set_block(p, rid, &shared.blocks, shared.air, shared.fallback_block) {
                             let now = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
@@ -430,11 +430,31 @@ pub fn process(
                     out.push(id, pk::update_block(p, now));
                 }
                 Event::Block(mut ev) => {
+                    // 手の物は、包みが届いた時の写し。同じ周で先に扱った物で枠の中身が変わっていることがあるので、いまの枠で見直す
+                    // （物が替わっていれば断って送り直す。同じ物なら、数も中身もいまの物にする）
+                    if let super::blocks::BlockEv::UseOn { pos, face, held: Some(h), slot: Some(sl), .. } = &mut ev {
+                        match me.inv.main.get(*sl as usize).cloned().flatten().filter(|n| n.id == h.id && !n.is_empty()) {
+                            Some(n) => *h = n,
+                            None => {
+                                super::blocks::revert_use(shared, out, id, *pos, *face);
+                                sessions.get_mut(&id).unwrap().resend_slot(*sl as usize);
+                                continue;
+                            }
+                        }
+                    }
                     // スクリプト: playerInteractWithBlock（before で止める・after）。置くときの playerPlaceBlock は blocks/mod.rs
                     let mut after_use = None;
                     // karo の signChange（看板の文字。止めたら元の文字を送り直す・書き換え。src/script/kevents_text.rs）
                     let mut sign_after = None;
                     if let super::blocks::BlockEv::SignEdit(p, data) = &mut ev {
+                        // 編集画面を開かせていない看板の文字は受けない（統合版・Java とも）
+                        if !super::blocks::sign_may_edit(id, me, *p) {
+                            super::blocks::resend_sign(shared, out, id, *p);
+                            if let Some(me) = sessions.get_mut(&id) {
+                                super::anticheat::flag(me, "開いていない看板", format_args!("{p:?}"));
+                            }
+                            continue;
+                        }
                         match crate::script::kevents_text::sign_before(sessions, shared, id, *p, data, out) {
                             Err(()) => continue,
                             Ok(a) => sign_after = a,
@@ -460,9 +480,15 @@ pub fn process(
                             after_use = Some((*pos, *face, *click, me.inv.held().cloned(), *first));
                         }
                     }
-                    let _ = super::blocks::take_unused();
+                    let _ = (super::blocks::take_unused(), super::blocks::take_placed());
+                    let java_use = crate::java::is_java(id) && matches!(ev, super::blocks::BlockEv::UseOn { .. });
                     super::blocks::handle(sessions, shared, id, ev, out, ents, rng);
-                    let unused = super::blocks::take_unused();
+                    let (unused, put) = (super::blocks::take_unused(), super::blocks::take_placed());
+                    if java_use && !unused {
+                        if let Some(s) = sessions.get_mut(&id) {
+                            crate::java::input::hand_used(s, shared, if put { "Build" } else { "Interact" });
+                        }
+                    }
                     if let Some((pos, face, click, before, first)) = after_use.filter(|_| !unused) {
                         crate::script::events::interacted_block(&sessions[&id], shared, pos, face, click, before.as_ref(), first);
                     }
@@ -518,6 +544,7 @@ pub fn process(
                     // 岩盤など壊せない物はクリエイティブだけ
                     let ok = old != shared.air
                         && (may_edit(me, shared, p) || adventure_may_break(me, shared, p, old))
+                        && !border_shut(me, shared, p)
                         && !me.ability_denied(crate::proto::packets::ability::MINE)
                         // 火・魂の火は表の硬さが -1（壊せない扱い）だが、叩けば誰でも消せる（BDS 1.26.70.3・wiki Fire。12/19 火が消せない件）
                         && (me.game_mode == 1 || hard >= 0.0 || matches!(shared.blocks.by_hash(old).map(|b| b.name.as_str()), Some("minecraft:fire" | "minecraft:soul_fire")))
@@ -570,6 +597,10 @@ pub fn process(
                     }
                     // ブロックエンティティ・もう片方・支えの無くなったもの（src/game/blocks）
                     super::blocks::broken(sessions, shared, p, old, survival, Some((id, by_silk)), &mut drops, out, ents, rng);
+                    // 金のブロック・箱を壊すと、まわりのピグリンが怒る（mobs/piglin.rs）
+                    if let Some(b) = shared.blocks.by_hash(old) {
+                        super::mobs::piglin::broke(&mut ents.mobs, sessions, &b.name, p, sessions[&id].dim);
+                    }
                     for d in drops {
                         let v = [(rng.f32() - 0.5) * 0.2, 0.2, (rng.f32() - 0.5) * 0.2];
                         let pos = [p[0] as f32 + 0.25 + rng.f32() * 0.5, p[1] as f32 + 0.25 + rng.f32() * 0.5, p[2] as f32 + 0.25 + rng.f32() * 0.5];
@@ -722,6 +753,7 @@ pub fn process(
                 Event::CrossbowShoot => {
                     super::mobs::arrows::crossbow_shoot(ents, sessions, shared, id, out, rng);
                 }
+                Event::Stab => super::spear::stab(ents, sessions, shared, id, out, rng),
                 Event::ThrowTrident => {
                     super::mobs::arrows::throw_trident(ents, sessions, shared, id, out);
                 }
@@ -729,7 +761,7 @@ pub fn process(
                     Some(p) => super::mobs::firework::use_on_block(ents, sessions, shared, id, p, tag, out, rng),
                     None => {
                         let p = me.position;
-                        super::mobs::firework::launch(ents, sessions, shared, Some(id), p, [0.0; 3], tag, false, Some(id), out, rng);
+                        super::mobs::firework::launch(ents, sessions, shared, Some(id), p, tag, Some(id), out, rng);
                     }
                 },
                 Event::NpcRequest(b) => {
@@ -768,8 +800,13 @@ pub fn process(
                     if crate::script::active() && crate::script::events::interact_entity(sessions, shared, ents, id, target) {
                         continue;
                     }
-                    super::mobs::player_interact(ents, sessions, shared, id, target, click, out, rng);
+                    let did = super::mobs::player_interact(ents, sessions, shared, id, target, click, out, rng);
                     crate::script::events::interacted_entity(sessions, shared, ents, id, target, held_before.as_ref());
+                    if did && crate::java::is_java(id) {
+                        if let Some(s) = sessions.get_mut(&id) {
+                            crate::java::input::hand_used(s, shared, "Interact");
+                        }
+                    }
                 }
                 Event::UseAir => {
                     // スクリプトが itemUse を見ているとき（session.rs が回す）: before で止められる・after を積む
@@ -780,7 +817,12 @@ pub fn process(
                         continue;
                     }
                     crate::script::events::used(me, shared);
-                    super::survival::click_air(sessions.get_mut(&id).unwrap(), shared);
+                    let s = sessions.get_mut(&id).unwrap();
+                    let java_use = crate::java::is_java(id).then(|| crate::java::input::before_use(s, shared));
+                    super::survival::click_air(s, shared);
+                    if let Some(b) = java_use {
+                        crate::java::input::after_use(s, shared, b);
+                    }
                     super::mobs::ride::boost(ents, sessions, shared, id, out);
                 }
                 Event::LegacySlots(lid, slots) => {
@@ -824,6 +866,23 @@ pub fn process(
                     let Some(dirt) = shared.blocks.default_of("minecraft:dirt").map(|b| b.network_hash) else { continue };
                     if w.set_block(p, dirt, &shared.blocks, shared.air, shared.fallback_block) {
                         out.broadcast(sessions, &pk::update_block(p, dirt), None);
+                    }
+                }
+                Event::Egg(p, landed) => {
+                    // カメの卵が割れる（mobs/crops.rs と同じ見込み）。壊してはいけない所の卵は、畑と同じ karo.beforeEvents.farmlandTrample で止める
+                    use super::mobs::crops;
+                    if rng.next() % if landed { crops::EGG_FALL } else { crops::EGG_STEP } != 0 {
+                        continue;
+                    }
+                    let Some(w) = shared.world() else { continue };
+                    let cur = w.block_at(p, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    let Some(next) = crops::fewer_eggs(shared, cur) else { continue };
+                    if crate::script::kevents::trample_before(me, shared, p, 0.0, cur) {
+                        continue;
+                    }
+                    if w.set_block(p, next, &shared.blocks, shared.air, shared.fallback_block) {
+                        out.broadcast(sessions, &pk::update_block(p, next), None);
+                        out.broadcast(sessions, &crops::egg_fx(p, cur), None);
                     }
                 }
                 Event::EntityInv(closed) => {
@@ -1131,6 +1190,12 @@ pub(crate) fn adventure_may_place(me: &Session, shared: &super::session::Shared,
 fn can_destroy_matches(entry: &str, block: &str) -> bool {
     let e = entry.trim();
     if e.contains(':') { e == block } else { block.split_once(':').map_or(block, |x| x.1) == e }
+}
+
+/// ボーダーのある柱（world/border.rs）は、どの高さでも、サバイバル・アドベンチャーの人には壊せない・置けない。
+/// レバーに触る・骨粉をまくのはよいので、may_edit には入れず、壊す・置くの所だけで見る（BDS 1.26.70.3・12/25 par/bp/KaroBord1・2）
+pub(crate) fn border_shut(me: &Session, shared: &super::session::Shared, p: [i32; 3]) -> bool {
+    matches!(me.game_mode, 0 | 2) && shared.world().is_some_and(|w| crate::world::border::at(w, &shared.blocks, shared.fallback_block, p[0], p[2]))
 }
 
 /// 拒否ブロック（deny）の上の列か。下へ見て、先に見つかったのが deny なら不可・allow なら可（BDS と同じ）。

@@ -317,39 +317,22 @@ pub fn punch(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, attacker:
     true
 }
 
-/// モブ（ウィッチ）がスプラッシュポーションを投げる。持ち主の人はいない（ConnId::MAX）。
-pub fn mob_potion(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, mob: u64, to: [f32; 3], meta: u32, out: &mut Outbox) {
+/// モブが物を投げる: ウィッチの薬・フロストバイトの氷の玉・ブリーズの風のチャージ。出る所・狙い・ばらつきは aim.rs、音は体の真ん中から
+/// （BDS 1.26.70.3 12/24 bp/KaroAim1）。持ち主の人はいない（ConnId::MAX）
+#[allow(clippy::too_many_arguments)]
+pub fn mob_throw(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, mob: u64, to: [f32; 3], kind: Kind, out: &mut Outbox, rng: &mut Rng) {
     let Some(mb) = m.list.get(&mob) else { return };
-    let from = [mb.pos[0], mb.eye()[1] - 0.1, mb.pos[2]];
-    let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
-    let h = (dx * dx + dz * dz).sqrt();
-    let dy = to[1] - 1.1 - from[1] + h * 0.2;
-    let l = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
-    let vel = [dx / l * 0.75, dy / l * 0.75, dz / l * 0.75];
-    let rid = shared.next_entity_id();
-    let viewers: HashSet<ConnId> = mb.viewers.iter().copied().filter(|v| sessions.contains_key(v)).collect();
-    let t = Thrown::new(rid, Kind::Potion(meta, false), from, vel, ConnId::MAX, mob, viewers, mb.dim);
-    send_to(out, &t.viewers, &add_packet(&t));
-    send_to(out, &t.viewers, &mob_sound("throw", from, &mb.def().id));
-    crate::script::events::other_spawned(rid, t.kind.entity(), t.pos, t.dim);
-    m.thrown.insert(rid, t);
-}
-
-/// モブが物を投げる（フロストバイトの氷の玉）。power 1.5 の投げ物をまっすぐ狙う（遠いほど少し上へ）
-pub fn mob_throw(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, mob: u64, to: [f32; 3], kind: Kind, sound: &str, out: &mut Outbox) {
-    let Some(mb) = m.list.get(&mob) else { return };
-    let from = [mb.pos[0], mb.eye()[1] - 0.1, mb.pos[2]];
-    let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
-    let h = (dx * dx + dz * dz).sqrt();
-    let (power, _, _) = kind.physics();
-    let dy = to[1] - from[1] + h * 0.1;
-    let l = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
-    let vel = [dx / l * power, dy / l * power, dz / l * power];
+    let (ball, sound) = match kind {
+        Kind::Potion(..) => (aim::Ball::Potion, "throw"),
+        Kind::WindCharge(_) => (aim::Ball::Wind, "shoot"),
+        _ => (aim::Ball::Snow, "shoot"),
+    };
+    let (from, vel) = aim::aim(mb.pos, to, &aim::of(ball, mb.size().1, shared.body.difficulty()), rng);
     let rid = shared.next_entity_id();
     let viewers: HashSet<ConnId> = mb.viewers.iter().copied().filter(|v| sessions.contains_key(v)).collect();
     let t = Thrown::new(rid, kind, from, vel, ConnId::MAX, mob, viewers, mb.dim);
     send_to(out, &t.viewers, &add_packet(&t));
-    send_to(out, &t.viewers, &mob_sound(sound, from, &mb.def().id));
+    send_to(out, &t.viewers, &said(mb, sound, mb.center()));
     crate::script::events::other_spawned(rid, t.kind.entity(), t.pos, t.dim);
     m.thrown.insert(rid, t);
 }
@@ -378,24 +361,6 @@ pub fn dispense_by(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, sha
     ents.mobs.thrown.insert(rid, t);
 }
 
-/// ブリーズが風のチャージを撃つ（持ち主の人はいない。ConnId::MAX）
-pub fn mob_wind_charge(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId, Session>, mob: u64, to: [f32; 3], out: &mut Outbox) {
-    let Some(mb) = m.list.get(&mob) else { return };
-    let from = [mb.pos[0], mb.pos[1] + mb.def().height * 0.5 + 0.3, mb.pos[2]];
-    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
-    let speed = Kind::WindCharge(true).physics().0;
-    let vel = [d[0] / l * speed, d[1] / l * speed, d[2] / l * speed];
-    let rid = shared.next_entity_id();
-    let viewers: HashSet<ConnId> = mb.viewers.iter().copied().filter(|v| sessions.contains_key(v)).collect();
-    let start = [from[0] + vel[0], from[1] + vel[1], from[2] + vel[2]];
-    let t = Thrown::new(rid, Kind::WindCharge(true), start, vel, ConnId::MAX, mob, viewers, mb.dim);
-    send_to(out, &t.viewers, &add_packet(&t));
-    send_to(out, &t.viewers, &mob_sound("shoot", from, "minecraft:breeze"));
-    crate::script::events::other_spawned(rid, t.kind.entity(), t.pos, t.dim);
-    m.thrown.insert(rid, t);
-}
-
 /// 風のチャージの破裂（ブロックは壊さない）: 2×強さ の中を押す（(1−足元からの距離/(2×強さ))×knockback_scaling、向きは目の高さへ）、
 /// 強さの中のドア・トラップドア・フェンスゲート・レバーを切り替える（toggles_blocks）。
 /// 押す強さは BDS 1.26.66 で撮った値と合う（足元からの距離で決まる。目からの距離だと、足元で割ったとき 1.62 遠くなって弱かった。12/7 実機）。
@@ -403,7 +368,8 @@ pub fn mob_wind_charge(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId,
 #[allow(clippy::too_many_arguments)]
 pub fn wind_burst(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, c: [f32; 3], dim: i32, power: f32, kb: f32, skip_mob: Option<u64>) {
     let breeze = power > 2.0;
-    out.broadcast(sessions, &pk::level_event(3614, c, 1), None);
+    // ブリーズのチャージは 3610・data 3（BDS 1.26.70.3 12/24 bp/KaroSn1）
+    out.broadcast(sessions, &if breeze { pk::level_event(3610, c, 3) } else { pk::level_event(3614, c, 1) }, None);
     out.broadcast(sessions, &burst_particles(c, power), None);
     out.broadcast(sessions, &mob_sound(if breeze { "breeze_wind_charge.burst" } else { "wind_charge.burst" }, c, ""), None);
     let r = 2.0 * power;
@@ -431,7 +397,7 @@ pub fn wind_burst(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, 
         let Mobs { list, terrain, terrain_x, .. } = &mut *m;
         let terrain = if dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(dim).max(1) - 1] };
         for mb in list.values_mut() {
-            if mb.dim != dim || mb.dead.is_some() || Some(mb.rid) == skip_mob || mb.boss {
+            if mb.dim != dim || mb.dead.is_some() || Some(mb.rid) == skip_mob || mb.boss || mb.def().id == super::crystal::ID {
                 continue;
             }
             let d = mb.def();
@@ -543,6 +509,13 @@ pub(super) fn entry(pos: [f32; 3], vel: [f32; 3], b: [i32; 3], bx: [f32; 6], k: 
     (k0 >= 0.0 && k0 <= k).then(|| [pos[0] + vel[0] * k0, pos[1] + vel[1] * k0, pos[2] + vel[2] * k0])
 }
 
+/// 閉じたゲート（投げた物の箱の上の面が 1.5。items.rs）は、マスの上の面より上から箱に入る道すじを止めない。もう箱の中から始まる道すじも同じ
+/// （BDS 1.26.70.3 12/24 bp/KaroAr1: 真上から落とした矢は 45 本とも抜けて床まで落ち、真横からの矢は板に刺さる）
+pub(super) fn over(bx: &[f32; 6], b: [i32; 3], pos: [f32; 3], vel: [f32; 3]) -> bool {
+    bx[4] > 1.0
+        && ((0..3).all(|i| pos[i] > b[i] as f32 + bx[i] && pos[i] < b[i] as f32 + bx[i + 3]) || entry(pos, vel, b, *bx, 1.0).is_none_or(|e| e[1] > b[1] as f32 + 1.0))
+}
+
 enum HitWhat {
     Player(ConnId),
     Mob(u64),
@@ -566,62 +539,17 @@ fn face_of(q: [f32; 3], b: [i32; 3], bx: [f32; 6]) -> [f32; 3] {
     best.1
 }
 
-/// a から c まで、ブロックの箱に当たらずに見通せるか（通るマスを順にたどって、箱と線分を比べる）。
-fn clear_line(t: &mut super::physics::Terrain, sh: &Shared, a: [f32; 3], c: [f32; 3]) -> bool {
-    let d = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    let mut cell = [a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32];
-    let end = [c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32];
-    let step = [d[0].signum() as i32, d[1].signum() as i32, d[2].signum() as i32];
-    // 次のマスの境目までの割合
-    let mut next = [f32::MAX; 3];
-    let mut per = [f32::MAX; 3];
-    for i in 0..3 {
-        if d[i].abs() > 1e-9 {
-            let edge = if d[i] > 0.0 { cell[i] as f32 + 1.0 } else { cell[i] as f32 };
-            next[i] = (edge - a[i]) / d[i];
-            per[i] = 1.0 / d[i].abs();
-        }
-    }
-    for _ in 0..64 {
-        for bx in t.boxes(sh, cell) {
-            // 線分と箱（スラブ法）。触れるだけは当たりにしない
-            let (mut t0, mut t1) = (0.0f32, 1.0f32);
-            let mut miss = false;
-            for i in 0..3 {
-                let (lo, hi) = (cell[i] as f32 + bx[i], cell[i] as f32 + bx[i + 3]);
-                if d[i].abs() < 1e-9 {
-                    if a[i] <= lo || a[i] >= hi {
-                        miss = true;
-                        break;
-                    }
-                } else {
-                    let (u, v) = ((lo - a[i]) / d[i], (hi - a[i]) / d[i]);
-                    t0 = t0.max(u.min(v));
-                    t1 = t1.min(u.max(v));
-                }
-            }
-            if !miss && t1 - t0 > 1e-5 {
-                return false;
-            }
-        }
-        if cell == end {
-            break;
-        }
-        let i = if next[0] <= next[1] && next[0] <= next[2] { 0 } else if next[1] <= next[2] { 1 } else { 2 };
-        if next[i] > 1.0 {
-            break;
-        }
-        cell[i] += step[i];
-        next[i] += per[i];
-    }
-    true
-}
-
 /// 破裂の中心 c から、箱（足元 feet・幅 w・高さ h）がどれだけ見えるか（0〜1）。
 /// 箱の中に点を並べて（刻みは 1/(長さ×2+1)。横は余りの半分だけずらし、縦は 0.1 上げる）、中心まで見通せる点の割合。
 /// BDS 1.26.70.3: 柱の上のモブの、柱の正面で割ったときの飛び方 12 場面がこの数え方で合う
 /// （ブタ 24/27・15/27・3/27、ニワトリ 12/27・6/27、ウシ 30/36・12/36・6/36、ラクダ 125/150・77/150）。縦を上げないと下の段が全部陰になって合わない。
-fn seen(t: &mut super::physics::Terrain, sh: &Shared, c: [f32; 3], feet: [f32; 3], w: f32, h: f32) -> f32 {
+pub(super) fn seen(t: &mut super::physics::Terrain, sh: &Shared, c: [f32; 3], feet: [f32; 3], w: f32, h: f32) -> f32 {
+    // 中心と体を囲む箱に、当たりのあるブロックが 1 つも無ければ全部見える（開けた所の TNT・爆発で点を数えない）
+    let lo = [0, 1, 2].map(|i| (c[i].min(if i == 1 { feet[1] } else { feet[i] - w / 2.0 })).floor() as i32);
+    let hi = [0, 1, 2].map(|i| (c[i].max(if i == 1 { feet[1] + h + 0.1 } else { feet[i] + w / 2.0 })).floor() as i32);
+    if (lo[0]..=hi[0]).all(|x| (lo[2]..=hi[2]).all(|z| (lo[1]..=hi[1]).all(|y| t.boxes(sh, [x, y, z]).is_empty()))) && !super::physics::border_in(sh, [lo[0], lo[2]], [hi[0], hi[2]]) {
+        return 1.0;
+    }
     let (sx, sy) = (1.0 / (w * 2.0 + 1.0), 1.0 / (h * 2.0 + 1.0));
     let off = (1.0 - (1.0 / sx).floor() * sx) / 2.0;
     let (mut hit, mut all) = (0, 0);
@@ -632,7 +560,8 @@ fn seen(t: &mut super::physics::Terrain, sh: &Shared, c: [f32; 3], feet: [f32; 3
             let mut fz = 0.0f32;
             while fz <= 1.0 {
                 let p = [feet[0] - w / 2.0 + w * fx + off, feet[1] + h * fy + 0.1, feet[2] - w / 2.0 + w * fz + off];
-                if clear_line(t, sh, p, c) {
+                // ボーダーの柱の向こうは、上が開いていても陰（BDS 1.26.70.3 12/25 bp/KaroBordM: 3.5 先の牛の傷が 3.7 → 1）
+                if super::physics::sees(t, sh, p, c) {
                     hit += 1;
                 }
                 all += 1;
@@ -725,9 +654,12 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                     }
                 }
                 let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
-                for bx in terrain.boxes(shared, b) {
+                for bx in terrain.clip(shared, b).iter() {
                     let l = [p[0] - b[0] as f32, p[1] - b[1] as f32, p[2] - b[2] as f32];
                     if l[0] >= bx[0] && l[0] <= bx[3] && l[1] >= bx[1] && l[1] <= bx[4] && l[2] >= bx[2] && l[2] <= bx[5] {
+                        if over(bx, b, t.pos, t.vel) {
+                            continue;
+                        }
                         // 当たった所 = この tick の道すじが箱に入る点（BDS 1.26.70.3: 床なら y は床の高さちょうど）。
                         // 道すじの始まりがもう箱の中なら、少し手前に戻す（前のやり方）
                         let back = 0.3 / speed.max(0.01);
@@ -842,13 +774,16 @@ fn icon_crack(shared: &Shared, item: &str) -> i32 {
 fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, rng: &mut Rng, t: &Thrown, p: [f32; 3], what: HitWhat) {
     use crate::game::survival;
     let owner_name = sessions.get(&t.owner).map(|s| s.identity.display_name.clone());
-    // 当たった相手への小さなノックバック（雪玉・卵・パール）
+    // 当たった相手への小さなノックバック（雪玉・卵・パール）。横も上も 0.4（BDS 1.26.70.3・12/25 par/bp/KaroRod1: 前は上が 0.3 だった）
     let knock = |sessions: &mut HashMap<ConnId, Session>, out: &mut Outbox, id: ConnId| {
         if let Some(s) = sessions.get_mut(&id) {
             let src = survival::Source { key: "death.attack.thrown", armour: true, resistance: true, fire: false, attacker: owner_name.clone() };
-            survival::hurt(s, shared, 0.0001, src);
+            // アドオンが断った傷（beforeEvents.entityHurt）・傷を受けない人は、吹き飛びもしない（12/25 #1639 保護された場所で飛ばされていた）
+            if survival::hurt(s, shared, 0.0001, src) <= 0.0 {
+                return;
+            }
             let l = (t.vel[0] * t.vel[0] + t.vel[2] * t.vel[2]).sqrt().max(1e-3);
-            let pkt = pk::set_actor_motion(s.runtime_id, [t.vel[0] / l * 0.4, 0.3, t.vel[2] / l * 0.4], 0);
+            let pkt = pk::set_actor_motion(s.runtime_id, [t.vel[0] / l * 0.4, 0.4, t.vel[2] / l * 0.4], 0);
             out.broadcast(sessions, &pkt, None);
         }
     };
@@ -903,9 +838,11 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
             wind_burst(m, shared, sessions, out, c, t.dim, power, kb, breeze.then_some(t.owner_rid));
         }
         Kind::Snowball | Kind::IceBall | Kind::Egg(_) => {
-            // 当たった粒（particle_on_hit 6 個。雪玉は snowballpoof = 15、卵は iconcrack = 14 ＋ 卵の絵）
+            // 当たった粒（particle_on_hit 6 個。雪玉は snowballpoof = 15、卵は iconcrack = 14 ＋ 卵の絵、フロストバイトの氷は iceballbreak = 105。
+            // BDS 1.26.70.3 12/24 bp/KaroAim1: 氷は 402 回とも 105・雪玉は 18 回とも 15。前は氷も雪玉の白い粒だった）
             let data = match t.kind {
                 Kind::Egg(v) => icon_crack(shared, ["minecraft:egg", "minecraft:brown_egg", "minecraft:blue_egg"][v.min(2) as usize]),
+                Kind::IceBall => 105,
                 _ => 15,
             };
             for _ in 0..6 {
@@ -941,7 +878,13 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                 if let Some(def) = tables().find("minecraft:chicken") {
                     let n = if rng.range(0, 31) == 0 { 4 } else { 1 };
                     for _ in 0..n {
-                        m.spawn(shared, def, [p[0], p[1].floor() + 0.0, p[2]], rng.f32() * 360.0, false);
+                        // 出るのは子（egg.json の spawn_chance の spawn_baby。minecraft.wiki「Egg」: 1/8 でヒヨコ）。
+                        // 12/25 までは entity_spawned で出していて、20 回に 19 回は大人のニワトリだった
+                        let r = m.spawn_ex(shared, def, [p[0], p[1].floor() + 0.0, p[2]], rng.f32() * 360.0, false, Some("minecraft:entity_born"));
+                        // 茶色の卵は暑い所・青い卵は寒い所の姿（番号は climate_variant と同じ並び）
+                        if let (Kind::Egg(v), Some(c)) = (&t.kind, m.list.get_mut(&r)) {
+                            c.ai.x.prop = (*v).min(2) as i32;
+                        }
                     }
                 }
             }
@@ -1047,8 +990,10 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                     }
                 }
             }
+            // モブ（ウィッチ）の薬で傷ついたモブと、悪い効果をかけられたウィッチ
+            let (by_mob, mut stung) = (t.owner == ConnId::MAX && t.owner_rid != u64::MAX, Vec::new());
             for (_, mb) in m.list.iter_mut() {
-                if mb.dead.is_some() || mb.dim != t.dim {
+                if mb.dead.is_some() || mb.dim != t.dim || super::lifeless(mb) {
                     continue;
                 }
                 let (bw, bh) = mb.size();
@@ -1062,14 +1007,23 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                 }
                 for &(eid, amp, ticks) in &fx {
                     if effects::is_instant(eid) {
-                        mb.instant(eid, amp, k, false, Some(&src), out);
+                        if mb.instant(eid, amp, k, false, Some(&src), out) > 0.0 && by_mob {
+                            stung.push(mb.rid);
+                        }
                     } else {
                         let tk = (ticks as f32 * k * scale_t).round() as i32;
                         if tk >= 1 {
                             mb.add_effect(eid, amp, tk, true, out);
+                            if by_mob && mb.def().id == super::witch::ID && matches!(eid, effects::POISON | effects::WEAKNESS | effects::SLOWNESS) {
+                                stung.push(mb.rid);
+                            }
                         }
                     }
                 }
+            }
+            // 投げたウィッチに仕返しする（minecraft.wiki「Witch」の統合版: 傷つけたモブなら、ほかのウィッチや邪悪な村人にも薬を投げる）
+            for r in stung {
+                super::mobfight::revenge(m, t.owner_rid, r, out, rng);
             }
         }
     }

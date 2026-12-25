@@ -2,7 +2,7 @@
 //! 統合版はブロック＋ブロックエンティティ（ItemFrame / GlowItemFrame: Item・ItemRotation）、Java はエンティティ（item_frame / glow_item_frame）。
 //! - チャンクの中のブロックは空気にする（data.rs の fill_unmatched）。ここでは見える範囲の額縁をエンティティとして出す。
 //! - 番号（entity id）は額縁の座標から作る（FRAME_BASE | x 10 ビット・z 10 ビット・y 9 ビット）。見える範囲（最大 33 チャンク = 528 ブロック）では重ならない。
-//!   ほかのエンティティの番号（next_eid は 1 から増える・station.rs は負）とも重ならない。
+//!   ほかのエンティティの番号（本物は正の側・見た目だけの物の分け方は ents.rs の label_id の上）とも重ならない。
 //! - 中の物・回転が変わった（統合版の BlockActorData が届いた・ブロックが変わった）ら送り直す。壊れたら REMOVE_ENTITIES。
 //! - 叩く（ATTACK）→ 統合版の「壊す」（物が入っていれば物だけ落とす・空なら額縁を壊す。players.rs の Event::Break）、
 //!   使う（INTERACT）→ 額縁のブロックへの UseOn（入れる・回す。blocks の frame_use）。
@@ -23,7 +23,7 @@ macro_rules! pk {
     }};
 }
 
-const FRAME_BASE: i32 = 0x6000_0000;
+const FRAME_BASE: i32 = 0xA000_0000u32 as i32;
 /// 1 tick に読む（ブロックエンティティを調べる）チャンクの数の上限
 const SCAN_PER_TICK: usize = 16;
 

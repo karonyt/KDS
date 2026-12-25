@@ -286,6 +286,14 @@ impl JavaData {
                 }
             }
         }
+        // 統合版は水を 2 層目に持つので、1 層目のブロックは乾いた状態に当てる（水があれば、送る所で waterlogged を引く）。
+        // 既定が「水入り」のブロック（サンゴ・シーピクル・コンジット。32 種）は、既定に近い状態を選ぶと、陸に置いた物まで水入りに見えた（12/25 まで）
+        let dry: HashMap<u32, u32> = (0..n as u32).filter(|&i| waterlogged[i as usize] != i).map(|i| (waterlogged[i as usize], i)).collect();
+        for s in from_bedrock.values_mut() {
+            if let Some(&d) = dry.get(s) {
+                *s = d;
+            }
+        }
         let bidx = |name: &str| binfo.iter().find(|b| b.name == name).map(|b| b.default).unwrap_or(0);
         let stone = bidx("minecraft:stone");
         let air = bidx("minecraft:air");
@@ -405,6 +413,9 @@ impl JavaData {
             let n = match bedrock.trim_start_matches("minecraft:") {
                 "frostbite" => "minecraft:zombie",
                 "ice_ball" => "minecraft:snowball",
+                // 表では統合版の名前がスプラッシュポーション・ラマと同じなので、Java の名前で引く
+                // （12/25 まで、残留ポーションは投げた瓶が見えず、行商人のラマはゾンビに見えた）
+                "lingering_potion" | "trader_llama" => return self.entities.iter().position(|e| e.name == bedrock).map(|i| i as u32),
                 _ => return None,
             };
             self.entity_from.get(n).or_else(|| self.entity_from.get(n.trim_start_matches("minecraft:"))).copied()
@@ -529,5 +540,20 @@ mod dim_type_tests {
         assert!(matches!(get("logical_height"), Some(Nbt::Int(640))));
         assert!(matches!(get("has_skylight"), Some(Nbt::Byte(1))));
         assert!(matches!(get("attributes"), Some(Nbt::Compound(_))));
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    /// 1 層目のブロックは乾いた状態に当てる（既定が水入りのサンゴ・コンジットも）
+    #[test]
+    fn first_layer_is_dry() {
+        let _ = crate::data::vanilla();
+        let d = JavaData::load(&Blocks::load());
+        let wet: std::collections::HashSet<u32> = d.waterlogged.iter().enumerate().filter(|x| x.0 as u32 != *x.1).map(|x| *x.1).collect();
+        assert!(wet.len() > 1000);
+        assert!(d.from_bedrock.values().all(|s| !wet.contains(s)));
     }
 }

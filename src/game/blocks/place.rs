@@ -1739,10 +1739,12 @@ fn is_thin(c: &Ctx, rid: u32) -> bool {
     state::has(&c.shared.blocks, rid, "minecraft:connection_north") && !is_fence(n) && !matches!(n, "fire" | "soul_fire" | "chorus_plant")
 }
 
-/// 隣のブロックでつながりが決まる物（塀・板ガラス・鉄格子・柵・柵のゲート）。コマンドで置いたあとに計算し直す物（cmd_blocks::reshape_changes）
+/// 隣のブロックで形が決まる物（塀・板ガラス・鉄格子・柵・柵のゲートと、階段の角。階段も BDS 1.26.70.3 12/24 bp/KaroVh1 で、コマンド・
+/// setPermutation で置いた合わない角は none に直り、隣が消えても none に戻った。前は人が置いたときだけ）。コマンドで置いたあとに計算し直す物（cmd_blocks::reshape_changes）
+/// コーラスの茎も（BDS 1.26.70.3 12/25 bp/KaroShpA: setPermutation でも /setblock でも、エンドストーンの上の茎は置いた時点で下とつながっていた）
 pub fn shape_by_neighbours(c: &Ctx, rid: u32) -> bool {
     let n = c.name(rid);
-    is_wall(c, rid) || is_fence(n) || is_thin(c, rid) || n.ends_with("fence_gate")
+    is_wall(c, rid) || is_fence(n) || is_thin(c, rid) || n.ends_with("fence_gate") || n == "chorus_plant" || state::has(&c.shared.blocks, rid, "minecraft:corner")
 }
 
 /// 柵・板ガラス・塀・階段・柵のゲートの、隣で決まる状態を計算し直す。

@@ -134,20 +134,29 @@ pub fn client_event(m: &Mob, ev: u8, out: &mut crate::game::players::Outbox) {
     super::send_to(out, &m.viewers, &p);
 }
 
-/// 死んだら分かれる: (表の番号, 大きさ, 位置) の一覧（呼ぶ側が出す）
-pub fn split(m: &Mob, rng: &mut Rng) -> Vec<(usize, i32, [f32; 3])> {
-    if !is_slime(m) || m.variant <= 1 {
-        return vec![];
-    }
-    let half = size_of(m.variant) / 2;
-    let n = rng.range(2, 4);
-    (0..n)
-        .map(|_| {
-            let off = m.variant as f32 / 4.0;
-            let p = [m.pos[0] + (rng.f32() - 0.5) * off, m.pos[1] + 0.5, m.pos[2] + (rng.f32() - 0.5) * off];
-            (m.def, half, p)
-        })
-        .collect()
+/// 倒れて分かれる子（呼ぶ側が出す）: n 体・表の番号・大きさ・位置・向き・次元
+pub struct Split {
+    pub n: i32,
+    pub def: usize,
+    pub size: i32,
+    pub at: [f32; 3],
+    pub yaw: f32,
+    pub dim: i32,
+}
+
+/// 倒れた体が消える時に分かれる（スライム・マグマキューブは 2〜4 体、中の硫黄キューブは小 2 体）。
+/// 子は全部、親のいたマスの真ん中に、親と同じ向きで、止まって出る（BDS 1.26.70.3 12/24 の記録で、大 4 体・中 1 体のマグマキューブと
+/// 中の硫黄キューブ 1 体から出た 15 体。親が (15.96, 102.06, 19.48) なら 3 体とも (15.5, 102.5, 19.5)。スライムは測っていない）。
+/// 前は親のまわりにばらけた所から上へ跳ねさせて出し、硫黄キューブは倒れた次の tick に分かれていた
+pub fn split(m: &Mob, rng: &mut Rng) -> Option<Split> {
+    let n = if is_slime(m) && m.variant > 1 {
+        rng.range(2, 4)
+    } else if m.def().special == super::newmob::Special::SulfurCube && m.variant == 2 {
+        2
+    } else {
+        return None;
+    };
+    Some(Split { n, def: m.def, size: size_of(m.variant) / 2, at: m.pos.map(|v| v.floor() + 0.5), yaw: m.yaw, dim: m.dim })
 }
 
 /// MT19937 の最初の値（種 seed）
@@ -211,6 +220,31 @@ mod tests {
         let n = (-50..50).flat_map(|x| (-50..50).map(move |z| (x, z))).filter(|&(x, z)| is_slime_chunk(x, z)).count();
         // おおよそ 10%
         assert!((800..1200).contains(&n), "{n}");
+    }
+
+    /// 分かれる子: 親のいたマスの真ん中・親と同じ向き・半分の大きさ（BDS 1.26.70.3 12/24 の親の位置で）
+    #[test]
+    fn split_at_the_middle_of_the_cell() {
+        let _ = crate::data::vanilla();
+        let sh = crate::game::session::Shared::new(None, crate::config::Config::load(std::path::Path::new("")).unwrap());
+        let mut m = super::super::Mobs::default();
+        let mut rng = Rng::seeded(7);
+        let mut parts = |id: &str, variant: i32, pos: [f32; 3]| {
+            let rid = m.spawn(&sh, super::super::tables().find(id).unwrap(), pos, -37.97, false);
+            let x = m.list.get_mut(&rid).unwrap();
+            x.variant = variant;
+            split(x, &mut rng)
+        };
+        for (id, big, n) in [("minecraft:slime", 4, 2..=4), ("minecraft:magma_cube", 4, 2..=4), ("minecraft:magma_cube", 2, 2..=4), ("minecraft:sulfur_cube", 2, 2..=2)] {
+            let s = parts(id, big, [15.96, 102.06, 19.48]).unwrap();
+            assert!(n.contains(&s.n), "{id} {}", s.n);
+            assert_eq!((s.size, s.at, s.yaw, s.dim), (big / 2, [15.5, 102.5, 19.5], -37.97, 0), "{id}");
+        }
+        assert_eq!(parts("minecraft:slime", 2, [-0.2, 60.0, -3.7]).unwrap().at, [-0.5, 60.5, -3.5]);
+        // 小は分かれない。ほかのモブも
+        for id in ["minecraft:slime", "minecraft:magma_cube", "minecraft:sulfur_cube", "minecraft:zombie"] {
+            assert!(parts(id, 1, [0.0; 3]).is_none(), "{id}");
+        }
     }
 
     #[test]

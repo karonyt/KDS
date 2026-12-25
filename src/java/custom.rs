@@ -657,9 +657,9 @@ pub(crate) struct Shown {
 
 impl Shown {
     pub(crate) fn new_id(&mut self) -> i32 {
-        // エンティティの番号（本物の番号と重ならない上の方）
+        // エンティティの番号（見た目だけの物は負の側。分け方は ents.rs の label_id の上）
         self.next = self.next.wrapping_add(1) & 0x00ff_ffff;
-        0x7e00_0000 | self.next
+        0xF000_0000u32 as i32 | self.next
     }
 }
 
@@ -746,9 +746,12 @@ fn add_entity(fx: &mut Fx, jp: &JP, data: &JavaData, ty: i32, pos: [f32; 3]) -> 
 }
 
 /// 見た目の共通の値（billboard・明るさ・見える距離・回転・大きさ）
+///
+/// 型 1（INT）の値は varint（26.3 の EntityDataSerializers.INT = ByteBufCodecs.VAR_INT）。明るさを 4 バイトの整数で書いていた間は、
+/// 00 F0 00 F0 の F0 が次の番号と読まれ、粒が見えた Java の人が「Index 240 out of bounds for length 25」で切れていた（12/24）
 fn display_common(w: &mut W, billboard: u8, rot: [f32; 4], scale: [f32; 3]) {
     w.u8(15).varint(0).u8(billboard);
-    w.u8(16).varint(1).i32((15 << 4) | (15 << 20));
+    w.u8(16).varint(1).varint((15 << 4) | (15 << 20));
     w.u8(17).varint(3).f32(0.5);
     w.u8(13).varint(40).f32(rot[0]).f32(rot[1]).f32(rot[2]).f32(rot[3]);
     w.u8(12).varint(39).f32(scale[0]).f32(scale[1]).f32(scale[2]);
@@ -806,6 +809,15 @@ fn item_display(fx: &mut Fx, jp: &JP, data: &JavaData, d: &Def, pos: [f32; 3], c
     fx.disp.list.push_back(Disp { id, until: t + 1 + ticks as u64, later: Some((t + 1, w2.finish())) });
 }
 
+/// text_display の値（23 文字・25 背景の色・27 印。終わりの 0xff まで）
+fn text_meta(w: &mut W, text: &str) {
+    display_common(w, 3, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+    w.u8(23).varint(5).text(text);
+    w.u8(25).varint(1).varint(0);
+    w.u8(27).varint(0).u8(1);
+    w.u8(0xff);
+}
+
 /// 文字の粒（text_display・billboard center）
 pub(crate) fn text_display(fx: &mut Fx, jp: &JP, data: &JavaData, pos: [f32; 3], text: &str, life: f32) {
     if fx.disp.list.len() >= CAP {
@@ -814,11 +826,7 @@ pub(crate) fn text_display(fx: &mut Fx, jp: &JP, data: &JavaData, pos: [f32; 3],
     let id = add_entity(fx, jp, data, TEXT_DISPLAY, pos);
     let mut w = pk!(data, "CLIENTBOUND_SET_ENTITY_DATA");
     w.varint(id);
-    display_common(&mut w, 3, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
-    w.u8(23).varint(5).text(text);
-    w.u8(25).varint(1).i32(0);
-    w.u8(27).varint(0).u8(1);
-    w.u8(0xff);
+    text_meta(&mut w, text);
     send(jp, w);
     // 少し上へ浮かせる
     let ticks = (life * 20.0).round().max(1.0) as i32;
@@ -863,6 +871,65 @@ mod tests {
         assert_eq!(molang("1 - variable.particle_age / variable.particle_lifetime", 2.0), Some(1.0));
         assert_eq!(molang("math.random(0.2, 0.4)", 1.0).map(|v| (v * 10.0).round()), Some(3.0));
         assert_eq!(molang("variable.color.r", 1.0), None);
+    }
+
+    /// SET_ENTITY_DATA の中身を Java と同じ順に読む: (番号, 型, 値の長さ)。番号が n 以上なら落とす（Java の SynchedEntityData.assignValues と同じ）
+    fn walk(b: &[u8], n: u8) -> Vec<(u8, i32, i64)> {
+        let mut r = crate::java::codec::R::new(b);
+        let mut out = vec![];
+        loop {
+            let i = r.u8().unwrap();
+            if i == 0xff {
+                break;
+            }
+            assert!(i < n, "番号 {i} は {n} 個の外");
+            let ty = r.varint().unwrap();
+            let v = match ty {
+                0 => r.u8().unwrap() as i64,
+                1 => r.varint().unwrap() as i64,
+                3 => {
+                    r.off += 4;
+                    0
+                }
+                // 文字（NBT の文字列タグ 8）
+                5 => {
+                    assert_eq!(r.u8().unwrap(), 8);
+                    let l = u16::from_be_bytes([r.u8().unwrap(), r.u8().unwrap()]) as usize;
+                    r.off += l;
+                    l as i64
+                }
+                39 => {
+                    r.off += 12;
+                    0
+                }
+                40 => {
+                    r.off += 16;
+                    0
+                }
+                t => panic!("知らない型 {t}"),
+            };
+            out.push((i, ty, v));
+        }
+        assert_eq!(r.off, b.len(), "読み残し");
+        out
+    }
+
+    #[test]
+    fn display_values_read_back() {
+        let bright = (15 << 4) | (15 << 20);
+        // item_display は 25 個（0〜24）
+        let mut w = W::new();
+        display_common(&mut w, 3, [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+        w.u8(0xff);
+        let v = walk(&w.0, 25);
+        assert_eq!(v.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(), [(15, 0), (16, 1), (17, 3), (13, 40), (12, 39)]);
+        assert_eq!(v[1].2, bright);
+        // text_display は 28 個（0〜27）
+        let mut w = W::new();
+        text_meta(&mut w, "abc");
+        let v = walk(&w.0, 28);
+        assert_eq!(v[1].2, bright);
+        assert_eq!(v[5..], [(23, 5, 3), (25, 1, 0), (27, 0, 1)]);
     }
 
     #[test]

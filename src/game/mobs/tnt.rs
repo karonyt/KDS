@@ -234,11 +234,17 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
                 }
             }
             t.vel[1] -= 0.04;
+            // クモの巣・粉雪の中では遅い（fluid_push::slowed）
+            let (lo, hi) = ([t.pos[0] - OFFSET, t.pos[1], t.pos[2] - OFFSET], [t.pos[0] + OFFSET, t.pos[1] + SIZE, t.pos[2] + OFFSET]);
+            let slow = crate::game::fluid_push::slowed(shared, &mut |q| terrain.block(shared, q), lo, hi);
+            if let Some(k) = slow {
+                t.vel = [t.vel[0] * k[0], t.vel[1] * k[1], t.vel[2] * k[0]];
+            }
             let mv = physics::move_box(terrain, shared, t.pos, SIZE, SIZE, t.vel, buf, false);
             // ぶつかった軸の速さは消す
             let got = [mv.pos[0] - t.pos[0], mv.pos[1] - t.pos[1], mv.pos[2] - t.pos[2]];
             for i in 0..3 {
-                if (got[i] - t.vel[i]).abs() > 1e-4 {
+                if physics::blocked(t.pos[i], got[i], t.vel[i]) {
                     t.vel[i] = 0.0;
                 }
             }
@@ -247,6 +253,9 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
             t.vel = t.vel.map(|v| v * 0.98);
             if t.on_ground {
                 t.vel = [t.vel[0] * 0.7, t.vel[1] * -0.5, t.vel[2] * 0.7];
+            }
+            if slow.is_some() {
+                t.vel = [0.0; 3];
             }
             // 奈落（真ん中が下限の 16 マス下より下）では、爆発せずに消える
             if crate::world::terrain_gen::in_void(t.center()[1]) {
@@ -288,8 +297,10 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
             // tntexplodes が false: 爆発せずに消える
             continue;
         }
-        // 爆発の中心は箱の下から 1/16（Java の getY(0.0625)）
+        // 爆発の中心は箱の下から 1/16（Java の getY(0.0625)。BDS の土の穴も 102 個で同じ）。傷の距離は箱の真ん中から（Mobs::boom_from）
         let c = [t.pos[0], t.pos[1] + SIZE * 0.0625, t.pos[2]];
+        m.boom_from = Some((t.center(), true));
+        m.boom_src = Some(serde_json::json!({ "id": t.rid.to_string(), "p": 0, "t": "minecraft:tnt", "l": t.pos, "d": t.dim, "n": "" }));
         m.boom_tnt = true;
         explode(m, shared, ents, sessions, out, rng, c, 4.0, true, difficulty, None);
         m.boom_tnt = false;

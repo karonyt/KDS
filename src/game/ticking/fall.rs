@@ -39,22 +39,67 @@ pub(super) fn passable(tk: &mut Tk, p: [i32; 3]) -> bool {
     matches!(i.k, K::Liquid { .. }) || i.replaceable
 }
 
-pub fn neighbour(tk: &mut Tk, p: [i32; 3], rid: u32) {
-    if passable(tk, add(p, [0, -1, 0])) {
+/// 1 tick に落とし始める数・同時に落ちている数の上限（次元ごと）。超えた分は次の tick へ回す。
+/// 統合版は 1 チャンク・1 tick に 100 個ほどずつ（記録に残った予約の遅れから）。落ちている間は毎 tick 位置を送るので、
+/// 大きい崩れで人の回線と画面が詰まらないように、全体で抑える
+const CAP: usize = 100;
+const IN_AIR: usize = 1500;
+
+pub(super) fn full(tk: &Tk) -> bool {
+    tk.q.falls.begun >= CAP || tk.ents.mobs.falling.len() >= IN_AIR
+}
+
+/// 下が空いていれば落とす。人の近くでないチャンクでは、近くに来るまで待つ（Queue::falls）。落ちる・待つなら true
+pub fn neighbour(tk: &mut Tk, p: [i32; 3], rid: u32) -> bool {
+    if !passable(tk, add(p, [0, -1, 0])) {
+        return false;
+    }
+    if !tk.ticks(p) {
+        tk.q.fall_later(p, rid);
+    } else if full(tk) {
+        tk.q.fall_next(p, rid);
+    } else {
+        tk.q.falls.begun += 1;
         start(tk, p, rid);
+    }
+    true
+}
+
+/// 待っていた物の番が来た（まだ同じブロックなら、もう一度見る）
+pub(super) fn again(tk: &mut Tk, p: [i32; 3], rid: u32) {
+    if !tk.ticks(p) {
+        tk.q.fall_later(p, rid);
+        return;
+    }
+    if tk.get(p) != rid {
+        return;
+    }
+    match tk.info(rid).k {
+        K::Powder(c) => {
+            powder(tk, p, rid, c);
+        }
+        K::Snow if snow_stays(tk, p, rid) => {}
+        _ => {
+            neighbour(tk, p, rid);
+        }
     }
 }
 
-pub fn powder(tk: &mut Tk, p: [i32; 3], rid: u32, concrete: u32) {
+/// 雪の層がそこに載っていられるか
+pub(super) fn snow_stays(tk: &Tk, p: [i32; 3], rid: u32) -> bool {
+    crate::game::blocks::place::Ctx::new(tk.sh).is_some_and(|c| crate::game::blocks::place::can_stay(&c, p, rid))
+}
+
+/// コンクリートパウダー: 水に触れていれば固まる。固まる・落ちる・待つなら true
+pub fn powder(tk: &mut Tk, p: [i32; 3], rid: u32, concrete: u32) -> bool {
     for f in FACES {
         if let Some((r, _)) = tk.liquid(add(p, f)) {
             if matches!(tk.info(r).k, K::Liquid { t: super::kind::Liq::Water, .. }) {
-                tk.set(p, concrete);
-                return;
+                return tk.set(p, concrete);
             }
         }
     }
-    neighbour(tk, p, rid);
+    neighbour(tk, p, rid)
 }
 
 /// 落とし始める: ブロックを消して、落ちるエンティティ（mobs/falling.rs）にする。金床は当たると痛い（1 ブロック 2・上限 40）。

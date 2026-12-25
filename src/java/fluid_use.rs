@@ -37,7 +37,7 @@ pub(crate) fn target(s: &Session, shared: &Shared) -> Option<[i32; 3]> {
     let w = shared.world()?;
     let (y, p) = (s.yaw.to_radians(), s.pitch.to_radians());
     let dir = [-y.sin() * p.cos(), -p.sin(), y.cos() * p.cos()];
-    let eye = s.position;
+    let eye = crate::game::survival::eye_pos(s, shared);
     let mut last = [i32::MIN; 3];
     let mut t = 0.0f32;
     while t <= 5.0 {
@@ -81,6 +81,6 @@ pub(crate) fn use_on_fluid(s: &mut Session, shared: &Shared) -> bool {
     let Some(pos) = target(s, shared) else { return false };
     let held = s.inv.held().map(|h| crate::proto::packets::HeldItem { network_id: h.id, meta: h.meta, block_rid: h.block_rid }).unwrap_or(crate::proto::packets::HeldItem { network_id: 0, meta: 0, block_rid: 0 });
     let u = crate::proto::packets::UseItem { action: 0, pos, face: 1, hotbar: s.inv.held_slot as i32, held, block_rid: 0, player_pos: s.position, click: [0.5, 1.0, 0.5], trigger: 1, predicted: true };
-    s.use_item(u, shared);
+    s.use_item(u, crate::game::session::UseVia::Packet, shared);
     true
 }

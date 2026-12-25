@@ -3,18 +3,22 @@
 //! - ItemStackRequest の BeaconPayment（主・副の効果）: 鉄・金・ダイヤ・エメラルドのインゴット/宝石・ネザライトのインゴットを 1 つ使う。
 //!   選べる効果は段の数で決まる（1: 移動速度・採掘速度 / 2: 耐性・跳躍 / 3: 攻撃力 / 4: 副に再生か主の II）。
 //! - ブロックエンティティ {id "Beacon", primary, secondary} に保存し、BlockActorData で見せる。
-//! - 4 秒（80 tick）ごとに、段（下のピラミッド）と空（上のブロックが光を通す）を見て、
-//!   半径 10 + 10×段（高さは全部）の人に (9 + 2×段) 秒の効果を付ける。
+//! - 4 秒（80 tick）ごとに、段（下のピラミッド）と空（上のブロックが光を通す。岩盤は通す）を見る。動いていれば、
+//!   10 + 10×段 マスの四角（上へは全部）の中の人に (9 + 2×段) 秒の効果を付ける。どの次元でも働く。
+//! - 音: 動き出した・止まった（activate・deactivate）、動いている間 4 秒ごと（ambient）、効果を選んだ（power）。名前は公式の sounds.json と
+//!   minecraft.wiki「Beacon」の統合版の表、鳴る時は Java 26.3 の BeaconBlockEntity（BDS では測っていない）。
+//!   12/25 までは地上だけで、音は選んだ時の activate だけだった。
 //!
-//! 軽さ: 覚えるのは、ビーコンの入ったチャンクを読んだとき（world/watch.rs の目印 "Beacon"）・開いた・払ったときだけ。
-//! 見るのは 80 tick に 1 回、近くに人がいるビーコンだけ。今は地上だけ（コマンドブロックと同じ）。
+//! 軽さ: 覚えるのは、ビーコンの入ったチャンクを読んだとき・置かれたとき（world/watch.rs）・開いた・払ったときだけ。
+//! 見るのは 80 tick に 1 回、近くに人がいるビーコンだけ（同じ tick に固まらないよう、位置でずらす）。
 
+use super::blocks::{sound, sound_near};
 use super::effects;
 use super::players::Outbox;
 use super::session::{Session, Shared, State};
 use crate::nethernet::server::ConnId;
 use crate::proto::nbt::{Compound, Value};
-use crate::world::watch;
+use crate::world::watch::{self, Lamp};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -27,9 +31,20 @@ pub const PAYMENT_SLOT: usize = 27;
 struct Beacon {
     primary: i32,
     secondary: i32,
+    /// 前に見た時に動いていたか。まだ見ていなければ None（読み込んだだけでは、動き出した音を出さない）
+    on: Option<bool>,
 }
 
-static BEACONS: LazyLock<Mutex<HashMap<[i32; 3], Beacon>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// (次元, 位置) → 選んだ効果
+static BEACONS: LazyLock<Mutex<HashMap<(i32, [i32; 3]), Beacon>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 選んだ効果を覚える（動いているかは変えない）
+fn choose(p: [i32; 3], primary: i32, secondary: i32) -> Beacon {
+    let mut all = BEACONS.lock().unwrap();
+    let b = all.entry((super::dim::current(), p)).or_default();
+    (b.primary, b.secondary) = (primary, secondary);
+    *b
+}
 
 /// 支払いに使える物
 pub fn is_payment(name: &str) -> bool {
@@ -70,11 +85,11 @@ fn levels(shared: &Shared, p: [i32; 3]) -> i32 {
     4
 }
 
-/// 上が空まで光を通す（ガラスなどは通す。光を止めるブロックがあれば false）
+/// 上が空まで光を通す（ガラスなどは通す。光を止めるブロックがあれば false）。岩盤は通す（ネザーの天井の下でも働く。minecraft.wiki「Beacon」）
 fn sees_sky(shared: &Shared, p: [i32; 3]) -> bool {
     ((p[1] + 1)..crate::world::terrain_gen::y_cur().1).all(|y| {
         let h = get(shared, [p[0], y, p[2]]);
-        h == shared.air || shared.tables.blocks.get(&h).is_none_or(|b| b.diffuse.unwrap_or(15) < 15)
+        h == shared.air || shared.tables.blocks.get(&h).is_none_or(|b| b.diffuse.unwrap_or(15) < 15) || name(shared, h) == "minecraft:bedrock"
     })
 }
 
@@ -94,8 +109,8 @@ fn be_of(p: [i32; 3], b: Beacon) -> Compound {
 pub fn on_open(shared: &Shared, sessions: &HashMap<ConnId, Session>, id: ConnId, p: [i32; 3], out: &mut Outbox) {
     let Some(w) = shared.world() else { return };
     let be = w.block_entity(p, &shared.blocks, shared.fallback_block).filter(|b| b.str("id") == Some("Beacon"));
-    let b = be.as_ref().map(|c| Beacon { primary: c.int("primary").unwrap_or(0) as i32, secondary: c.int("secondary").unwrap_or(0) as i32 }).unwrap_or_default();
-    BEACONS.lock().unwrap().insert(p, b);
+    let chosen = |k: &str| be.as_ref().and_then(|c| c.int(k)).unwrap_or(0) as i32;
+    let b = choose(p, chosen("primary"), chosen("secondary"));
     if sessions.contains_key(&id) {
         out.push(id, super::blocks::block_actor_data(p, &be_of(p, b)));
     }
@@ -117,72 +132,114 @@ pub fn pay(shared: &Shared, sessions: &HashMap<ConnId, Session>, p: [i32; 3], pr
     }
     // 副: 4 段のときだけ。再生か、主と同じ（II）
     let secondary = if l >= 4 && (secondary == effects::REGENERATION || secondary == primary) { secondary } else { 0 };
-    let b = Beacon { primary, secondary };
-    BEACONS.lock().unwrap().insert(p, b);
-    let nbt = be_of(p, b);
+    let nbt = be_of(p, choose(p, primary, secondary));
     if let Some(w) = shared.world() {
         w.set_block_entity(p, Some(nbt.clone()), &shared.blocks, shared.fallback_block);
     }
     out.broadcast(sessions, &super::blocks::block_actor_data(p, &nbt), None);
-    out.broadcast(sessions, &super::blocks::sound("beacon.activate", p, 0), None);
+    out.broadcast(sessions, &sound("beacon.power", p, -1), None);
     if std::env::var_os("KARO_DEBUG").is_some() {
         eprintln!("ビーコン: {:?} 段 {l} 主 {primary} 副 {secondary}", p);
     }
     true
 }
 
-/// 毎 tick（main から）。読んだチャンクのビーコンを覚え、80 tick ごとに効果を配る。
-pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, now: u64) {
-    if let Some(w) = shared.world() {
-        for (cx, cz) in watch::beacon_take_loaded() {
-            for be in w.block_entities_in(cx, cz, &shared.blocks, shared.fallback_block) {
-                if be.str("id") != Some("Beacon") {
-                    continue;
-                }
-                let (Some(x), Some(y), Some(z)) = (be.int("x"), be.int("y"), be.int("z")) else { continue };
-                let b = Beacon { primary: be.int("primary").unwrap_or(0) as i32, secondary: be.int("secondary").unwrap_or(0) as i32 };
-                BEACONS.lock().unwrap().insert([x as i32, y as i32, z as i32], b);
-            }
-        }
-    }
-    if now % 80 != 0 {
+/// 近く（200 ブロック）にいる
+fn near(s: &Session, d: i32, p: [i32; 3]) -> bool {
+    s.state == State::InGame && s.dim == d && (s.position[0] - p[0] as f32).abs() < 200.0 && (s.position[2] - p[2] as f32).abs() < 200.0
+}
+
+/// 80 tick のうちの、見る番
+fn turn(p: [i32; 3]) -> u64 {
+    (p[0].wrapping_mul(31) ^ p[1].wrapping_mul(7) ^ p[2].wrapping_mul(17)).rem_euclid(80) as u64
+}
+
+/// 読んだチャンクの物と、置かれた物を覚える。壊された物は忘れる（動いていたら、止まった音）
+fn learn(shared: &Shared, sessions: &HashMap<ConnId, Session>, out: &mut Outbox) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| watch::lamp_rid(watch::BEACON, shared.blocks.default_of("minecraft:beacon").map_or(0, |b| b.network_hash)));
+    let (chunks, news) = watch::lamp_take(watch::BEACON);
+    if chunks.is_empty() && news.is_empty() {
         return;
     }
-    let list: Vec<([i32; 3], Beacon)> = BEACONS.lock().unwrap().iter().map(|(p, b)| (*p, *b)).collect();
-    for (p, b) in list {
-        if b.primary == 0 {
-            continue;
+    let mut all = BEACONS.lock().unwrap();
+    for (d, cx, cz) in chunks {
+        let Some(w) = shared.world_in(d) else { continue };
+        for be in w.block_entities_in(cx, cz, &shared.blocks, shared.fallback_block).iter().filter(|b| b.str("id") == Some("Beacon")) {
+            let (Some(x), Some(y), Some(z)) = (be.int("x"), be.int("y"), be.int("z")) else { continue };
+            let b = all.entry((d, [x as i32, y as i32, z as i32])).or_default();
+            (b.primary, b.secondary) = (be.int("primary").unwrap_or(0) as i32, be.int("secondary").unwrap_or(0) as i32);
         }
-        // 近く（200 ブロック）に人がいなければ見ない
-        let near = |s: &Session| s.state == State::InGame && s.dim == 0 && (s.position[0] - p[0] as f32).abs() < 200.0 && (s.position[2] - p[2] as f32).abs() < 200.0;
-        if !sessions.values().any(near) {
-            continue;
+    }
+    for (d, p, what) in news {
+        if what != Lamp::Gone {
+            all.entry((d, p)).or_insert(Beacon { on: (what == Lamp::Put).then_some(false), ..Default::default() });
+        } else if all.remove(&(d, p)).is_some_and(|b| b.on == Some(true)) {
+            let _dim = super::dim::enter(d);
+            out.broadcast(sessions, &sound("beacon.deactivate", p, -1), None);
         }
+    }
+}
+
+/// 毎 tick（main から）。読んだチャンクのビーコンを覚え、80 tick ごとに効果を配る。
+pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut Outbox, now: u64) {
+    learn(shared, sessions, out);
+    BEACONS.lock().unwrap().retain(|&(d, p), b| {
+        if turn(p) != now % 80 || !sessions.values().any(|s| near(s, d, p)) {
+            return true;
+        }
+        let _dim = super::dim::enter(d);
         if !name(shared, get(shared, p)).ends_with("beacon") {
-            BEACONS.lock().unwrap().remove(&p);
-            continue;
+            return false;
         }
         let l = levels(shared, p);
-        if l == 0 || !sees_sky(shared, p) {
+        let on = l > 0 && sees_sky(shared, p);
+        if b.on.is_some_and(|was| was != on) {
+            out.broadcast(sessions, &sound(if on { "beacon.activate" } else { "beacon.deactivate" }, p, -1), None);
+        }
+        b.on = Some(on);
+        if on {
+            sound_near("beacon.ambient", [p[0] as f32 + 0.5, p[1] as f32 + 0.5, p[2] as f32 + 0.5], 32.0, sessions, out);
+            if b.primary != 0 {
+                give(sessions, d, p, l, *b);
+            }
+        }
+        true
+    });
+}
+
+/// 四角の中か（x か z の 1 つ）。箱はブロックの角から測り、人の体の幅の半分 0.3 を足す（minecraft.wiki「Beacon」の統合版の表: 1 段で南と東へ
+/// 20・北と西へ 21 マス、に合う形。BDS では測っていない）
+fn within(a: f32, corner: i32, l: i32) -> bool {
+    (a - corner as f32).abs() < 10.0 + 10.0 * l as f32 + 0.3
+}
+
+/// 範囲の人へ効果を付ける
+fn give(sessions: &mut HashMap<ConnId, Session>, d: i32, p: [i32; 3], l: i32, b: Beacon) {
+    let ticks = (9 + 2 * l) * 20;
+    let amp = if l >= 4 && b.secondary == b.primary { 1 } else { 0 };
+    for s in sessions.values_mut() {
+        if !near(s, d, p) || s.dead || !within(s.position[0], p[0], l) || !within(s.position[2], p[2], l) || s.position[1] < p[1] as f32 - 10.0 - 10.0 * l as f32 {
             continue;
         }
-        let range = 10.0 + 10.0 * l as f32;
-        let ticks = (9 + 2 * l) * 20;
-        let amp = if l >= 4 && b.secondary == b.primary { 1 } else { 0 };
-        for s in sessions.values_mut() {
-            if !near(s) || s.dead {
-                continue;
-            }
-            let (dx, dz) = (s.position[0] - (p[0] as f32 + 0.5), s.position[2] - (p[2] as f32 + 0.5));
-            if dx.abs() > range || dz.abs() > range || s.position[1] < p[1] as f32 - range {
-                continue;
-            }
-            if primary_ok(b.primary, l) {
-                s.add_effect(b.primary, amp, ticks, true);
-            }
-            if l >= 4 && b.secondary == effects::REGENERATION {
-                s.add_effect(effects::REGENERATION, 0, ticks, true);
-            }
+        if primary_ok(b.primary, l) {
+            s.add_effect(b.primary, amp, ticks, true);
         }
+        if l >= 4 && b.secondary == effects::REGENERATION {
+            s.add_effect(effects::REGENERATION, 0, ticks, true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1 段: 角が 0 のビーコンから、南と東は 20 マスめ・北と西は 21 マスめに体が掛かるまで
+    #[test]
+    fn square_from_the_corner() {
+        assert!(within(20.2, 0, 1) && !within(20.4, 0, 1));
+        assert!(within(-20.2, 0, 1) && !within(-20.4, 0, 1));
+        assert!(within(50.2, 0, 4) && !within(50.4, 0, 4));
     }
 }

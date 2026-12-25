@@ -9,18 +9,26 @@ use std::sync::Mutex;
 /// 当たった所（次元, 位置, 火がついているか）
 static HITS: Mutex<Vec<(i32, [i32; 3], bool)>> = Mutex::new(Vec::new());
 
-/// 飛び道具がブロックに当たった。関係のあるブロックだけ溜める
-pub fn hit(shared: &Shared, dim: i32, p: [i32; 3], rid: u32, flame: bool) {
+/// アメジストのかたまり・芽生えたアメジスト・芽と結晶
+fn amethyst(n: &str) -> bool {
+    matches!(n, "amethyst_block" | "budding_amethyst" | "amethyst_cluster") || n.ends_with("_amethyst_bud")
+}
+
+/// 飛び道具がブロックに当たった。関係のあるブロックだけ溜める。割れる物（飾り壺・コーラスの花）なら true（矢・トライデントは刺さらずに飛び続ける）
+pub fn hit(shared: &Shared, dim: i32, p: [i32; 3], rid: u32, flame: bool) -> bool {
     let n = state::short(&shared.blocks, rid);
     let fire = flame && matches!(n, "campfire" | "soul_campfire");
-    if !(fire || matches!(n, "decorated_pot" | "chorus_flower")) {
-        return;
+    let frail = matches!(n, "decorated_pot" | "chorus_flower");
+    if !(fire || frail || amethyst(n)) {
+        return false;
     }
     if let Ok(mut v) = HITS.lock() {
         if v.len() < 1000 {
             v.push((dim, p, flame));
+            return frail && shared.body.gamerules.bool("projectilescanbreakblocks");
         }
     }
+    false
 }
 
 pub fn tick(tk: &mut Tk) {
@@ -37,7 +45,13 @@ pub fn tick(tk: &mut Tk) {
     for (p, flame) in mine {
         let old = tk.get(p);
         let n = state::short(&tk.sh.blocks, old).to_string();
+        // ブロックの角から鳴る音（BDS 1.26.70.3 12/24 bp/KaroPot1）
+        let corner = [p[0] as f32, p[1] as f32, p[2] as f32];
         match n.as_str() {
+            n if amethyst(n) => {
+                tk.send_near(p, super::super::blocks::sound_at("hit", corner, old as i32));
+                tk.send_near(p, super::super::blocks::sound_at("chime.amethyst_block", corner, -1));
+            }
             "campfire" | "soul_campfire" if flame => {
                 let r = state::set(&tk.sh.blocks, old, &[("extinguished", V::B(false))]);
                 if r != old && tk.set(p, r) {
@@ -62,6 +76,7 @@ pub fn tick(tk: &mut Tk) {
                     continue;
                 }
                 tk.level_event(2001, p, old as i32);
+                tk.send_near(p, super::super::blocks::sound_at("shatter_pot", corner, old as i32));
                 // 中に入れた物も落とす
                 super::super::blocks::broken(tk.sessions, tk.sh, p, old, false, None, &mut drops, tk.out, tk.ents, tk.rng);
                 tk.forget();

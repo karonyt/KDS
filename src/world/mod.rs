@@ -1,4 +1,5 @@
 pub mod backfill;
+pub mod border;
 pub mod bedrock;
 pub mod terrain_gen;
 pub mod kwf;

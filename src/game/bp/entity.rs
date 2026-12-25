@@ -943,6 +943,8 @@ pub struct X {
     pub on_equip: Option<Vec<(u8, Option<Trig>, Option<Trig>)>>,
     /// movement.*（basic・amphibious・hover・fly・generic・skip・sway・glide・jump・dolphin）の max_turn（1 tick に回る度。既定 30 は推測）
     pub max_turn: Option<f32>,
+    /// movement.* のうち basic か（歩く速さの助走がある。mobs/ai.rs の stride）
+    pub basic_move: Option<bool>,
     /// spell_effects（部品が付いたときに足す・消す効果。add は (効果, tick, 強さ)）
     pub spell: Option<SpellFx>,
     /// annotation.open_door（木の扉を開けて通る。vdoor.rs）
@@ -1214,7 +1216,7 @@ impl X {
         ov!(
             attack_effect, jump, breath, underwater_speed, flying_speed, nav, hurt_on, env, interacts, despawn, nameable, rideable, tameable, breedable, ageable, color, color2, spawn,
             transform, projectile, shooter, area, mob_effect, boss, angry, healable, dot, drying, addrider, home, scale_by_age, input_ground, npc, item_control, attack_cd,
-            entity_sensor, target_sensor, block_sensor, buoyant, xp_expr, break_blocks, explode_lit, jump_strength, power_jump, navx, inventory, shareables, drop_chance, trade, on_equip, max_turn, spell, open_door, equip,
+            entity_sensor, target_sensor, block_sensor, buoyant, xp_expr, break_blocks, explode_lit, jump_strength, power_jump, navx, inventory, shareables, drop_chance, trade, on_equip, max_turn, basic_move, spell, open_door, equip,
             exhaustion, insomnia, raid_trigger, group_size, celebrate, move_track, effect_immune, friction_mod, bounce, air_drag, water_drag, lava_speed, ambient, scheduler, teleport, equippable, offspring, rail, rail_max, rail_sensor, dash, boost, giveable, bribe, genetics, trusting, heartbeat, anger
         );
         self.life.overlay(&o.life);
@@ -1815,7 +1817,10 @@ impl X {
                 self.life.parse(k, v);
             }
             "movement.basic" | "movement.amphibious" | "movement.hover" | "movement.fly" | "movement.generic" | "movement.skip" | "movement.sway"
-            | "movement.glide" | "movement.jump" | "movement.dolphin" => self.max_turn = Some(f_or(v, "max_turn", 30.0)),
+            | "movement.glide" | "movement.jump" | "movement.dolphin" => {
+                self.max_turn = Some(f_or(v, "max_turn", 30.0));
+                self.basic_move = Some(k == "movement.basic");
+            }
             "spell_effects" => {
                 let add = v["add_effects"]
                     .as_array()

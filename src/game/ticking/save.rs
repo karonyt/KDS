@@ -19,9 +19,14 @@ pub struct Foreign {
     pub state: Compound,
 }
 
-/// 予約を動かすブロックか（液体・火・ドリップリーフの傾き）
+/// 落ちるブロックか（Queue::falls で待つ物）
+pub fn falls(k: &Kinds, rid: u32) -> bool {
+    matches!(k.get(rid).k, K::Falling | K::Powder(_) | K::Snow)
+}
+
+/// 予約を動かすブロックか（液体・火・ドリップリーフの傾き・落ちるブロック）
 pub fn handled(k: &Kinds, rid: u32) -> bool {
-    matches!(k.get(rid).k, K::Liquid { .. } | K::Fire | K::SoulFire | K::Dripleaf | K::Ghast | K::Bubble | K::Coral(_))
+    falls(k, rid) || matches!(k.get(rid).k, K::Liquid { .. } | K::Fire | K::SoulFire | K::Dripleaf | K::Ghast | K::Bubble | K::Coral(_))
 }
 
 /// 読む: (扱うもの (位置, ブロック, 残り tick), 扱わないもの)

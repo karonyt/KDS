@@ -838,6 +838,24 @@ fn dropper_fires_4_ticks_after_triggered() {
 }
 
 #[test]
+fn script_source_counts_from_its_own_tick() {
+    // BDS 1.26.70.3（bp/Tickrs・KaroHopS）: スクリプトの tick T に置いたレッドストーンブロックは、T+2 以降の最初の eval でドロッパーに届く。
+    // スクリプトの番は回路の番より後なので、回路が受け取るのは T+1。前は受け取った tick から数えていて、偶数の T で 2 tick 遅かった
+    for odd in 0..2u64 {
+        let mut h = H::new();
+        h.build(&[([10, Y, 0], b("dropper", &[("facing_direction", V::I(1))]))]);
+        h.run(odd);
+        let (t0, p) = (h.now, [10, Y, -1]);
+        let old = h.get(p);
+        h.w.m.insert(p, rsb());
+        h.e.changed_by_script(&data().t, &mut h.w, p, old, rsb(), t0 + 1);
+        h.run(4);
+        let trig = h.first([10, Y, 0], t0, |k| matches!(k, K::Dispenser { on: true, .. })).expect("triggered_bit が立つ");
+        assert_eq!(trig, 2 + (t0 & 1), "T = {t0}");
+    }
+}
+
+#[test]
 fn dispenser_fires_3_ticks_after_triggered() {
     // BDS 1.26.70.3（#1594 サトウキビの回収機。ticket-ops/incident-1594-cane/runs/b-lev）: triggered_bit が立った 3 tick 後に骨粉を使う
     let mut h = H::new();
@@ -901,6 +919,70 @@ fn piston_moves_chest_with_items() {
     assert_eq!(h.get([11, Y, 0]), chest);
     assert_eq!(count_of(h.w.bes.get(&[11, Y, 0]).expect("戻った所に中身")), 5);
     assert!(h.w.bes.get(&[12, Y, 0]).is_none(), "前の所に中身が残らない（増えない）");
+}
+
+#[test]
+fn left_moving_block_is_restored() {
+    // 動いている途中の保存のあとに異常終了した形: moving_block と記録（MovingBlock）だけがあり、動かしていたピストンの続きは無い
+    let mut h = H::new();
+    let chest = b("chest", &[("minecraft:cardinal_direction", V::S("north"))]);
+    h.build(&[([10, Y, 0], b("sticky_piston", &[("facing_direction", V::I(4))])), ([11, Y, 0], chest), ([12, Y, 0], data().stone)]);
+    h.w.bes.insert([11, Y, 0], chest_be([11, Y, 0], 5, None));
+    h.put([9, Y, 0], rsb());
+    for _ in 0..20 {
+        h.run(1);
+        if h.kind([12, Y, 0]) == K::Moving {
+            break;
+        }
+    }
+    assert_eq!((h.kind([12, Y, 0]), h.kind([13, Y, 0])), (K::Moving, K::Moving));
+    assert_eq!(h.w.bes.get(&[13, Y, 0]).and_then(|b| b.str("id")), Some("MovingBlock"), "中身の無い物も記録がある");
+    assert!(!h.e.restore_left(&data().t, &mut h.w, [12, Y, 0]), "いま動いている物には触らない");
+    // 起き直す
+    h.e = Engine::new();
+    for p in [[12, Y, 0], [13, Y, 0]] {
+        assert!(h.e.restore_left(&data().t, &mut h.w, p));
+        assert!(!h.e.restore_left(&data().t, &mut h.w, p), "2 回は戻さない");
+    }
+    assert_eq!((h.get([12, Y, 0]), h.get([13, Y, 0])), (chest, data().stone));
+    let be = h.w.bes.get(&[12, Y, 0]).expect("中身");
+    assert_eq!((count_of(be), be.int("x"), be.str("id")), (5, Some(12), Some("Chest")));
+    assert!(!h.w.bes.contains_key(&[13, Y, 0]), "ふつうのブロックに記録は残らない");
+    // ピストン本体の記録は、頭がある形（State 2）に合わせる
+    assert!(matches!(h.kind([11, Y, 0]), K::PistonHead { .. }));
+    let mut arm = Compound::new();
+    arm.insert("id", Value::String("PistonArm".into()));
+    arm.insert("State", Value::Byte(1));
+    h.e.settle_left(&data().t, &mut h.w, [10, Y, 0], &arm);
+    assert!(matches!(h.w.bes.get(&[10, Y, 0]).and_then(|b| b.get("State")), Some(Value::Byte(2))));
+}
+
+#[test]
+fn arrived_container_in_moving_block_is_restored() {
+    // ブロックは途中（moving_block）・中身の記録は着いたあとの形、で残った物（保存の写しを tick の途中で取っていた版 11 まで）
+    let mut h = H::new();
+    let moving = b("moving_block", &[]);
+    for (x, id) in [(12, "Chest"), (14, "Barrel"), (16, "ShulkerBox")] {
+        h.build(&[([x, Y, 0], moving)]);
+        let mut be = chest_be([x, Y, 0], 5, None);
+        be.insert("id", Value::String(id.into()));
+        h.w.bes.insert([x, Y, 0], be);
+        assert!(h.e.restore_left(&data().t, &mut h.w, [x, Y, 0]), "{id}");
+        assert!(!h.e.restore_left(&data().t, &mut h.w, [x, Y, 0]), "{id} 2 回は戻さない");
+        let be = h.w.bes.get(&[x, Y, 0]).expect("中身");
+        assert_eq!((count_of(be), be.int("x"), be.str("id")), (5, Some(x as i64), Some(id)));
+        assert_ne!(h.kind([x, Y, 0]), K::Moving, "{id}");
+    }
+    assert_eq!(h.get([12, Y, 0]), b("chest", &[]));
+    assert_eq!(h.get([14, Y, 0]), b("barrel", &[]));
+    assert_eq!(h.get([16, Y, 0]), b("undyed_shulker_box", &[]));
+    // 入れ物でない記録・記録の無い物には触らない
+    h.build(&[([18, Y, 0], moving), ([20, Y, 0], moving)]);
+    let mut be = chest_be([18, Y, 0], 5, None);
+    be.insert("id", Value::String("Sign".into()));
+    h.w.bes.insert([18, Y, 0], be);
+    assert!(!h.e.restore_left(&data().t, &mut h.w, [18, Y, 0]));
+    assert!(!h.e.restore_left(&data().t, &mut h.w, [20, Y, 0]));
 }
 
 #[test]
@@ -1130,6 +1212,8 @@ fn wire_points_to_neighbors_like_bds() {
         ("trapped_chest", vec![], true),
         ("chest", vec![], false),
         ("lightning_rod", vec![], true),
+        ("weathered_lightning_rod", vec![], true),
+        ("waxed_oxidized_lightning_rod", vec![], true),
         ("copper_bulb", vec![], false),
     ];
     let mut bad = vec![];

@@ -134,6 +134,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
         "eprop",
         Function::new(ctx.clone(), move |c: Ctx<'js>, rid: f64, name: String| -> Result<Value<'js>> {
             let mut arma = None;
+            let mut nectar = None;
             let r = with_w(|w| {
                 let Some(m) = w.ents.mobs.list.get(&(rid as u64)) else {
                     // プレイヤー: 定義にある名前なら今の値（書いた値は tick の終わりに入る）か既定
@@ -145,7 +146,11 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                     let v = player_props().get(&(rid as u64)).and_then(|v| v.get(i).copied()).unwrap_or(e.default_props()[i]);
                     return Some((e.props[i].kind.clone(), v));
                 };
-                // アルマジロの丸まり（BDS 1.26.70.3 は getProperty で読める。前は undefined）
+                // ハチの蜜・アルマジロの丸まり（BDS 1.26.70.3 は getProperty で読める。前は undefined）
+                if name == "minecraft:has_nectar" && m.def().id == "minecraft:bee" {
+                    nectar = Some(m.ai.x.flag);
+                    return None;
+                }
                 if name == "minecraft:armadillo_state" {
                     if let Some(s) = crate::game::mobs::newmob::armadillo_state(m) {
                         arma = Some(s);
@@ -159,6 +164,9 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
             .flatten();
             if let Some(s) = arma {
                 return s.into_js(&c);
+            }
+            if let Some(b) = nectar {
+                return b.into_js(&c);
             }
             match r {
                 Some((k, v)) => pval_js(&c, &k, v),
@@ -295,7 +303,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
     )?;
     // ItemCustomComponent.onBeforeDurabilityDamage が登録された（63-item-more.js。Rust はこれから耐久の前に JS を呼ぶ）
     o.set("idd_on", Function::new(ctx.clone(), || crate::script::events::want_item_dd())?)?;
-    // 出来事を起こす（独自モブは entity.json の events、バニラは minecraft:on_tame だけ）。起きたら true
+    // 出来事を起こす（独自モブは entity.json の events。バニラは /event entity と同じ物: mobs/tame.rs の on_event から）。起きたら true
     o.set(
         "eevent",
         Function::new(ctx.clone(), |rid: f64, name: String| -> bool {
@@ -306,6 +314,9 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, _p: &Pk) -> Result<
                         return Some(false);
                     }
                     crate::game::mobs::custom::fire(m, &name, w.rng);
+                    return Some(true);
+                }
+                if crate::game::mobs::tame::on_event(m, &name) {
                     return Some(true);
                 }
                 if name == "minecraft:on_tame" && (m.def().ride.is_some() || m.def().tame.is_some()) {

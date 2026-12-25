@@ -475,9 +475,11 @@ pub fn convert(j: &J) -> (Compound, Props) {
             _ => {}
         }
     }
-    if let Some((dur, _)) = use_modifiers {
+    if let Some((dur, mm)) = use_modifiers {
         p.x.use_ticks = Some((dur * 20.0).round().max(0.0) as u32);
+        p.x.move_mod = mm;
     }
+    p.x.anim = anim;
     if let Some((dur, mm)) = use_modifiers {
         use_ticks = (dur * 20.0).round() as i32;
         let mut um = Compound::new().with("emit_vibrations", byte(true));

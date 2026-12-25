@@ -1,10 +1,10 @@
 //! ゾンビの仲間が村人などのモブを狙って襲う（BDS の nearest_attackable_target。vanilla の zombie/husk/drowned/zombie_villager_v2.json どおり）。
 //!
 //! - 狙うモブ（人を追っていない間だけ。人は ai.rs の find_player が受け持つ）:
-//!   ゾンビ・ハスク: 村人・行商人（見えなくてよい）、アイアンゴーレム・スノーゴーレム（見える）、水の外の子ガメ（見える）。探すのは 25 ブロック。
-//!   ゾンビ村人: 同じもの（村人・行商人も見えるときだけ）。探すのは 35 ブロック（within_radius なし = max_dist）。
-//!   ドラウンド: 相手が水の中か夜のときだけ（子ガメは水の外）。探すのは 12 ブロック。
-//!   狙い続けるのは max_dist（ゾンビ 35・ドラウンド 20）まで。
+//!   ゾンビ・ハスク: 村人・行商人（見えなくてよい）、アイアンゴーレム・スノーゴーレム（見える）、水の外の子ガメ（見える）。
+//!   ゾンビ村人: 同じもの（村人・行商人も見えるときだけ）。
+//!   ドラウンド: 相手が水の中か夜のときだけ（子ガメは水の外）。
+//!   探すのも狙い続けるのも 16 まで、3 体に 1 体は max_dist（ゾンビ 35・ドラウンド 20）まで（ai::zombie_sight）。
 //! - 近づいて殴る（届く距離は ai.rs の chase_and_hit と同じ。間隔は melee_cd・傷は attack）。腕を振る ActorEvent 4 と attack の音。
 //! - 村人がゾンビの仲間に殺されたら（villager_v2.json の damage_sensor → become_zombie）: むずかしいは必ず、ふつうは 50% で
 //!   ゾンビ村人になる（職業・種類・名前・取引の段階を保つ。死んだときの落とし物・音は無し）。やさしいはならない。
@@ -17,9 +17,9 @@ use super::*;
 /// ゾンビの仲間の狙い方（探す半径・狙い続ける距離・村人も見えないといけない・ドラウンド）
 fn kind(id: &str) -> Option<(f32, f32, bool, bool)> {
     Some(match id {
-        "minecraft:zombie" | "minecraft:husk" | "minecraft:zombie_villager" | "minecraft:frostbite" => (25.0, 35.0, false, false),
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:zombie_villager" | "minecraft:frostbite" => (35.0, 35.0, false, false),
         "minecraft:zombie_villager_v2" => (35.0, 35.0, true, false),
-        "minecraft:drowned" => (12.0, 20.0, false, true),
+        "minecraft:drowned" => (20.0, 20.0, false, true),
         _ => return None,
     })
 }
@@ -42,7 +42,7 @@ pub fn revenge(m: &mut Mob, by: u64, out: &mut Outbox) {
     }
     if m.ai.x.prey != Some(by) {
         m.ai.attack_cd = m.ai.attack_cd.max(31); // 飛ばされて着地してから 20（BDS 1.26.70.3 12/23: 牛に傷つけられて 32 tick 後）
-        send_to(out, &m.viewers, &mob_sound(if m.is_baby() { "mob.warning.baby" } else { "mob.warning" }, m.eye(), &m.def().id));
+        send_to(out, &m.viewers, &said(m, if m.is_baby() { "mob.warning.baby" } else { "mob.warning" }, m.eye()));
     }
     m.ai.x.prey = Some(by);
     m.ai.x.until = m.age + REVENGE_TICKS;
@@ -94,7 +94,11 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, diff
         let (pos, dim, eye) = (x.pos, x.dim, x.eye());
         let hunt = kind(&x.def().id);
         // 仕返しだけの種類は探さない。怒りが切れたらやめる
-        let (radius, keep, see_villager, drowned) = hunt.unwrap_or((0.0, 35.0, false, false));
+        let (mut radius, mut keep, see_villager, drowned) = hunt.unwrap_or((0.0, 35.0, false, false));
+        // 人と同じ: ふつうは 16 まで、3 体に 1 体だけ 32〜40（ai::zombie_sight。within_radius の 25・12 は効かない: defs.rs の notice）
+        if let (Some(r), true) = (super::ai::zombie_sight(x), hunt.is_some()) {
+            (radius, keep) = (radius.min(r), keep.min(r));
+        }
         let calm = hunt.is_none() && x.age > x.ai.x.until;
         // 1. 今の相手がまだ狙えるか（max_dist まで）
         let cur = x.ai.x.prey.filter(|_| !calm).and_then(|r| m.list.get(&r)).filter(|t| t.dead.is_none() && t.health > 0.0 && t.dim == dim && d2(t.pos, pos) <= keep * keep).map(|t| t.rid);
@@ -136,7 +140,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, diff
         };
         if x.ai.x.prey != Some(r) {
             // 狙う相手を見つけた（mob.warning。ai.rs の人のときと同じ）
-            send_to(out, &x.viewers, &mob_sound(if x.is_baby() { "mob.warning.baby" } else { "mob.warning" }, x.eye(), &x.def().id));
+            send_to(out, &x.viewers, &said(x, if x.is_baby() { "mob.warning.baby" } else { "mob.warning" }, x.eye()));
             if dbg() {
                 eprintln!("{} {h}: モブ {r} を狙う", x.def().id);
             }
@@ -158,7 +162,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng, diff
         let dmg = d.attack + x.equipment.as_ref().and_then(|e| shared.tables.info(e.id)).map_or(0.0, |i| i.attack.max(0) as f32);
         // 腕を振る（BDS は ActorEvent 4）・attack の音（BDS は殴るたびに LevelSoundEvent attack。12/8 gt-join griefduel）
         send_to(out, &x.viewers, &pk::actor_event(h, 4, 0));
-        send_to(out, &x.viewers, &mob_sound("attack", x.eye(), &d.id));
+        send_to(out, &x.viewers, &said(x, "attack", x.eye()));
         // 飛ぶのは 1 回 2 ブロックほど（BDS の 1 対 1）
         super::mobfight::strike(m, h, r, dmg, "entity_attack", difficulty, out, rng);
         let Some(t) = m.list.get(&r) else { continue };

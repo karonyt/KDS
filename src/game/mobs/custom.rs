@@ -193,6 +193,11 @@ pub struct Snap {
 const PLAYER_FAM: [&str; 2] = ["player", "mob"];
 
 impl Snap {
+    /// 目の高さの点（人は 1.8 の 0.9 = 1.62）
+    pub fn eye(&self) -> [f32; 3] {
+        let r = self.def.map_or(0.9, |d| super::defs::head_rate(&d.id));
+        [self.pos[0], self.pos[1] + self.height * r, self.pos[2]]
+    }
     pub fn of_mob(m: &Mob) -> Snap {
         let d = m.def();
         Snap {
@@ -546,7 +551,7 @@ impl FEnv for MEnv<'_, '_> {
                 b(!(13000.0..23000.0).contains(&x))
             }
             T::IsUnderwater => {
-                let eye = [s.pos[0], s.pos[1] + s.height * 0.85, s.pos[2]];
+                let eye = s.eye();
                 b(match (self.w.sh, self.w.t.as_mut()) {
                     (Some(sh), Some(tt)) => tt.is_water(sh, [eye[0].floor() as i32, eye[1].floor() as i32, eye[2].floor() as i32]),
                     _ => false,
@@ -942,6 +947,8 @@ pub fn build(e: &EntityDef, idx: u32, groups: &[u16]) -> MobDef {
         // rail_movement: トロッコと同じにレールを走る（cart.rs）
         vehicle: (x.rail == Some(true)).then_some(super::defs::VehicleKind::Minecart),
         special: super::newmob::Special::None,
+        signs: Default::default(),
+        swim: None,
         families,
         bpx: Some(Box::new(bx)),
         pushable: c.pushable.unwrap_or(false) || c.pushable_by_entity == Some(true),

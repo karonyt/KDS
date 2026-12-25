@@ -3,6 +3,7 @@
 //! - 守る: 10 tick に 1 回、ゴーレムごとに 16 ブロック以内の敵（category monster。クリーパーは除く・Java の IronGolem と同じ）を
 //!   狙って歩き、届いたら殴る（7.5〜21.5 の傷・上へ放る。Java の値）。村人を殴った人（player_hit_villager）は
 //!   16 ブロック以内のゴーレムが 30 秒狙う（サバイバル・アドベンチャーだけ。噂の悪評とは別の簡単なもの）。
+//!   ゴーレム自身を傷つけた人は、64 より離れるまで狙い続ける（mod.rs の anger）。
 //! - 花: 8 ブロック以内に村人がいれば、まれに（10 tick ごとに 1/400 ≒ 3 分に 1 回）花を差し出す（ActorEvent 19、20 秒で 20 で下ろす）。
 //! - 状態は Ai の X を借りる（prey = 狙うモブ・owner = 狙う人・until = 怒りの終わり・cd = 花の終わり）。
 //!
@@ -12,6 +13,8 @@ use super::*;
 use std::sync::Mutex;
 
 const RANGE: f32 = 16.0;
+/// 怒っている人を追う距離（iron_golem.json の follow_range。12/24 bp/KaroTg1: 64.5 で忘れた。前は 32）
+const CHASE: f32 = 64.0;
 const FLOWER_TICKS: u64 = 400;
 const ANGRY_TICKS: u64 = 600;
 
@@ -66,7 +69,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         let Some(x) = m.list.get(&g) else { continue };
         let (pos, dim, age) = (x.pos, x.dim, x.age);
         // 1. 怒っている人
-        let angry = x.ai.x.owner.filter(|_| x.ai.x.until > age).and_then(|id| players.iter().find(|p| p.id == id && p.targetable && p.dim == dim && d2(p.feet, pos) <= (RANGE * 2.0).powi(2)));
+        let angry = x.ai.x.owner.filter(|_| x.ai.x.until > age).and_then(|id| players.iter().find(|p| p.id == id && p.targetable && p.dim == dim && d2(p.feet, pos) <= CHASE * CHASE));
         if let Some(p) = angry {
             let (pid, feet) = (p.id, p.feet);
             let x = m.list.get_mut(&g).unwrap();
@@ -76,11 +79,11 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             // BDS 1.26.70.3 で鈍化 255 のゴーレムを置いて測った（12/13）: 正面 1.80 で当たり 1.82・1.85・2.0 で当たらない・斜め 1.7/1.7 で当たる。
             // 12/13 までは丸く 2.5 で、2 ブロック先から殴っていた
             let vy = feet[1] - pos[1];
-            if (feet[0] - pos[0]).abs() <= 1.8 && (feet[2] - pos[2]).abs() <= 1.8 && vy > -1.5 && vy < 2.9 && x.ai.attack_cd == 0 {
+            if (feet[0] - pos[0]).abs() <= 1.8 && (feet[2] - pos[2]).abs() <= 1.8 && vy > -1.5 && vy < 2.9 && x.ai.attack_cd == 0 && !super::physics::border_between(shared, pos, feet) {
                 x.ai.attack_cd = 20;
                 send_to(out, &x.viewers, &pk::actor_event(g, 4, 0));
                 // 殴る音（BDS 1.26.70.3: 体の真ん中 +1.45 で attack。12/13 測った。前は送っていなかった）
-                send_to(out, &x.viewers, &mob_sound("attack", [pos[0], pos[1] + 1.45, pos[2]], "minecraft:iron_golem"));
+                send_to(out, &x.viewers, &said(x, "attack", [pos[0], pos[1] + 1.45, pos[2]]));
                 let dmg = difficulty_scale(rng.range(7, 21) as f32, difficulty);
                 if let Some(s) = sessions.get_mut(&pid) {
                     let src = crate::game::survival::Source { key: "death.attack.mob", armour: true, resistance: true, fire: false, attacker: Some("%entity.iron_golem.name".into()) };
@@ -161,7 +164,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
         match prey {
             Some((r, tp, tw)) => {
                 if x.ai.x.prey != Some(r) {
-                    send_to(out, &x.viewers, &mob_sound("mob.warning", x.eye(), "minecraft:iron_golem"));
+                    send_to(out, &x.viewers, &said(x, "mob.warning", x.eye()));
                 }
                 x.ai.x.prey = Some(r);
                 x.ai.goal = Some((tp, 1.0));

@@ -170,7 +170,7 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, sessions: &mut HashMap<Con
             c.radius -= c.on_use;
         }
         for (&r, mb) in list.iter_mut() {
-            if mb.dead.is_some() || mb.dim != c.dim || mb.boss || Some(r) == c.owner || c.targets.contains_key(&r) || !inside(c, mb.pos, mb.size().1) {
+            if mb.dead.is_some() || mb.dim != c.dim || mb.boss || super::lifeless(mb) || Some(r) == c.owner || c.targets.contains_key(&r) || !inside(c, mb.pos, mb.size().1) {
                 continue;
             }
             for &(id, amp, ticks) in &fx {

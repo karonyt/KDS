@@ -172,6 +172,8 @@ pub fn attack(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, attacker
         eprintln!("攻撃: {aname} → {} {dmg:.1}（クリティカル {critical}）与えた {dealt:.1} 残り {}", t.identity.display_name, t.health);
     }
     if dealt > 0.0 {
+        // 殴られた人を信頼しているキツネ（critters.rs の defend）
+        super::mobs::tame::harmed(tid, super::mobs::wither::Tgt::P(attacker));
         // ノックバック（BDS 1.26.66 で測った。ネザライトの防具 1 つで 10% 減る: 4 つで 0.4 → 0.24）
         let resist = kb_resist(t, shared);
         let (vx, vz) = (t.position[0] - apos[0], t.position[2] - apos[2]);

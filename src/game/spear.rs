@@ -79,16 +79,16 @@ pub fn override_damage() -> Option<f32> {
     OVERRIDE.with(|c| c.get())
 }
 
-/// 直線上の相手（runtime id, 距離, プレイヤーか）。近い順
-fn line_targets(sessions: &HashMap<ConnId, Session>, ents: &Entities, shared: &Shared, me: &Session, range: (f32, f32)) -> Vec<(u64, bool)> {
+/// 直線上の相手（runtime id, 距離, プレイヤーか）。近い順。margin = 相手の箱を広げる幅
+fn line_targets(sessions: &HashMap<ConnId, Session>, ents: &Entities, shared: &Shared, me: &Session, range: (f32, f32), margin: f32) -> Vec<(u64, bool)> {
     use crate::game::anticheat::{look_dir, ray_aabb};
     let eye = me.position;
     let d = look_dir(me.yaw, me.pitch);
     let wall = block_hit(shared, me.dim, eye, d, range.1);
     let mut v = vec![];
     let mut test = |rid: u64, min: [f32; 3], max: [f32; 3], player: bool| {
-        let lo = [min[0] - MARGIN, min[1] - MARGIN, min[2] - MARGIN];
-        let hi = [max[0] + MARGIN, max[1] + MARGIN, max[2] + MARGIN];
+        let lo = [min[0] - margin, min[1] - margin, min[2] - margin];
+        let hi = [max[0] + margin, max[1] + margin, max[2] + margin];
         if let Some(t) = ray_aabb(eye, d, lo, hi) {
             if t >= range.0 && t <= range.1 && wall.is_none_or(|w| t <= w) {
                 v.push((rid, t, player));
@@ -113,7 +113,8 @@ fn line_targets(sessions: &HashMap<ConnId, Session>, ents: &Entities, shared: &S
     v.into_iter().map(|x| (x.0, x.2)).collect()
 }
 
-/// 目から向き d へ、最初に当たるブロックの箱までの距離（max まで。0.05 ずつ進めて調べる）
+/// 目から向き d へ、最初に当たるブロックの箱までの距離（max まで。0.05 ずつ進めて調べる）。箱は投げた物・矢が当たる形
+/// （physics::clip_with。柵・塀の上は 1.0・0.8125 まで。体が乗る 1.5 ではない）
 fn block_hit(shared: &Shared, dim: i32, eye: [f32; 3], d: [f32; 3], max: f32) -> Option<f32> {
     let w = shared.world_in(dim)?;
     let mut t = 0.0f32;
@@ -125,7 +126,8 @@ fn block_hit(shared: &Shared, dim: i32, eye: [f32; 3], d: [f32; 3], max: f32) ->
         if b != last {
             last = b;
             let rid = w.block_at(b, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-            boxes = shared.tables.boxes(rid, shared.air);
+            let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+            boxes = crate::game::mobs::physics::clip_with(shared, &mut get, b, rid);
         }
         let l = [p[0] - b[0] as f32, p[1] - b[1] as f32, p[2] - b[2] as f32];
         if boxes.iter().any(|x| l[0] >= x[0] && l[0] <= x[3] && l[1] >= x[1] && l[1] <= x[4] && l[2] >= x[2] && l[2] <= x[5]) {
@@ -191,7 +193,7 @@ fn find_hits(sessions: &HashMap<ConnId, Session>, ents: &Entities, shared: &Shar
         let speed = dot(my);
         let speed_flat = dot(flat);
         let range = if s.game_mode == 1 { CREATIVE_REACH } else { REACH };
-        let targets = line_targets(sessions, ents, shared, s, range);
+        let targets = line_targets(sessions, ents, shared, s, range, MARGIN);
         if targets.is_empty() {
             continue;
         }
@@ -229,6 +231,28 @@ fn find_hits(sessions: &HashMap<ConnId, Session>, ents: &Entities, shared: &Shar
         DONE.with(|l| l.borrow_mut().retain(|k, _| seen.contains(k)));
     }
     out
+}
+
+/// Java の槍の突きの範囲と、相手の箱を広げる幅（26.3 の Item.Properties.spear が付ける attack_range: 2〜4.5・クリエイティブ 2〜6.5・0.125）
+const STAB_CREATIVE: (f32, f32) = (2.0, 6.5);
+const STAB_MARGIN: f32 = 0.125;
+
+/// 槍の突き（Java 版の人。PLAYER_ACTION の STAB）。統合版は殴る取引が相手ごとに届くが、Java のクライアントは「突いた」としか言わず、
+/// サーバーが見ている線の上の相手ぜんぶに当てる（26.3 の PiercingWeapon.attack）。前は STAB を読んでいなくて、槍で突いても何も起きなかった
+pub fn stab(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, id: ConnId, out: &mut crate::game::players::Outbox, rng: &mut crate::game::items::Rng) {
+    let Some(me) = sessions.get(&id).filter(|s| !s.dead && s.game_mode != 6 && !s.join_loading()) else { return };
+    let range = if me.game_mode == 1 { STAB_CREATIVE } else { REACH };
+    for (target, player) in line_targets(sessions, ents, shared, me, range, STAB_MARGIN) {
+        if crate::script::active() && crate::script::events::attack(sessions, shared, ents, id, target) {
+            continue;
+        }
+        if player {
+            crate::game::combat::attack(sessions, shared, id, target, out);
+        } else {
+            crate::game::mobs::player_attack(ents, sessions, shared, id, target, None, out, rng);
+        }
+        crate::script::events::clear_damager();
+    }
 }
 
 /// 毎 tick（players::process の頭）: 構えている槍の当たりを、ふつうに殴ったのと同じ道（スクリプト・PvP の決まり・耐久）で効かせる

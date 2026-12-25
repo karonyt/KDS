@@ -11,6 +11,7 @@
 pub(crate) mod enhancer;
 pub mod block_dyp;
 pub mod events;
+mod gc;
 pub mod host;
 pub mod kevents;
 pub mod kevents_cont;
@@ -255,6 +256,7 @@ struct Engine {
     packs: Vec<PackJs>,
     world_loaded: bool,
     stats: Stats,
+    gc: gc::Log,
 }
 
 impl Drop for Engine {
@@ -544,11 +546,29 @@ pub(crate) fn engine_busy() -> bool {
     ENGINE.with(|e| e.try_borrow_mut().is_err())
 }
 
+/// 失敗の文: 「種類: 文」と呼んだ道（本体の JS は除き、ファイルは scripts/ からの名前。BDS のログと同じ形）
+fn err_text(ex: &rquickjs::Exception) -> String {
+    let mut s = ex.as_object().get::<_, String>("name").unwrap_or_else(|_| "Error".into());
+    s.push_str(": ");
+    s.push_str(&ex.message().unwrap_or_default());
+    for l in ex.stack().unwrap_or_default().lines().filter(|l| !l.is_empty() && !l.contains("(eval_script")) {
+        s.push('\n');
+        match (l.find('('), l.find("/scripts/")) {
+            (Some(a), Some(b)) if a < b => {
+                s.push_str(&l[..=a]);
+                s.push_str(&l[b + 9..]);
+            }
+            _ => s.push_str(l),
+        }
+    }
+    s
+}
+
 pub(crate) fn report_err(ctx: &Ctx, what: &str, e: rquickjs::Error) {
     if let rquickjs::Error::Exception = e {
         let v = ctx.catch();
         let msg = if let Some(ex) = v.as_exception() {
-            format!("{}\n{}", ex.message().unwrap_or_default(), ex.stack().unwrap_or_default())
+            err_text(ex)
         } else {
             format!("{v:?}")
         };
@@ -587,7 +607,7 @@ fn drain(ctx: &Ctx, what: &str) {
                 let v = e.into_value(ctx).ok();
                 let msg = v
                     .as_ref()
-                    .and_then(|v| v.as_exception().map(|ex| format!("{}\n{}", ex.message().unwrap_or_default(), ex.stack().unwrap_or_default())))
+                    .and_then(|v| v.as_exception().map(err_text))
                     .unwrap_or_else(|| format!("{v:?}"));
                 script_err(what, &format!("Promise の中で: {msg}"));
             }
@@ -631,7 +651,7 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
         }
         let msg = reason
             .as_exception()
-            .map(|ex| format!("{}\n{}", ex.message().unwrap_or_default(), ex.stack().unwrap_or_default()))
+            .map(err_text)
             .or_else(|| ctx.json_stringify(reason.clone()).ok().flatten().map(|s| s.to_string().unwrap_or_default()))
             .unwrap_or_default();
         UNHANDLED.with(|u| u.borrow_mut().push((key, msg)));
@@ -727,7 +747,11 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
         }
         out.push(PackJs { name: p.name.clone(), ctx });
     }
-    // 読み込みで出た輪になったごみを先に片付ける（次に物を作るときに 1 回。次に片付ける大きさも、そのとき QuickJS が決める）
+    // 読み込みで出た輪になったごみを先に片付ける（次に物を作るときに 1 回。次に片付ける大きさも、そのとき QuickJS が決める）。
+    // そのあとは、新しく作られた物だけの小さい掃除で済ませる（gc.rs）
+    if let Some(p) = out.first() {
+        p.ctx.with(|c| gc::start(&c));
+    }
     rt.set_gc_threshold(0);
     if share::count() > 0 {
         eprintln!("script: パックの間で共有したデータ {} 個（share.rs）", share::count());
@@ -737,7 +761,7 @@ pub fn init(root: &Path, world: Option<&Path>, sh: &Shared) {
         eprintln!("script-mem: GC の後 {:.1} MB（使用 {:.1} MB・オブジェクト {}）", m.malloc_size as f64 / 1e6, m.memory_used_size as f64 / 1e6, m.obj_count);
     }
     let stats =Stats { on: std::env::var_os("KARO_SCRIPT_STATS").is_some(), ..Default::default() };
-    ENGINE.with(|e| *e.borrow_mut() = Some(Engine { rt, packs: out, world_loaded: false, stats }));
+    ENGINE.with(|e| *e.borrow_mut() = Some(Engine { rt, packs: out, world_loaded: false, stats, gc: gc::Log::default() }));
     ACTIVE.store(true, Ordering::SeqCst);
     // system.beforeEvents.startup（独自コマンドなどを登録する）
     ENGINE.with(|e| {
@@ -914,6 +938,9 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         if tick % 600 == 0 && !shared.ws.save_hold.load(Ordering::SeqCst) {
             st(|s| s.store.save_if_dirty(false));
         }
+        if let Some(p) = eng.packs.first() {
+            p.ctx.with(|c| eng.gc.tick(&c, tick));
+        }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let s = &mut eng.stats;
         if s.on {
@@ -1057,6 +1084,11 @@ fn drain_entity_dps() {
             eprintln!("script: BDS のモブの動的プロパティ {n} 件（{owners} 体）を取り込んだ");
         }
     });
+}
+
+/// プレイヤーの記録の鍵（xuid）を付け替える（Java の人の前の ID → 今の XUID。java/play.rs）。移したら true
+pub fn rename_player_key(old: &str, new: &str) -> bool {
+    st(|st| st.store.rename_player_key(old, new)).unwrap_or(false)
 }
 
 /// プレイヤーのスクリプトの id（入ったときに決めたもの。スクリプトが動いていなければ None。src/console.rs の listd）

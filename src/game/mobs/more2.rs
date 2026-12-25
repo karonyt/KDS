@@ -79,10 +79,11 @@ pub fn trader_schedule(m: &mut Mobs, shared: &Shared, sessions: &HashMap<ConnId,
         let t = m.terrain_in(0);
         let top = t.sky_top(shared, x, z);
         let y = top + 1;
-        if t.is_water(shared, [x, top, z]) || !path::walkable(t, shared, [x, y, z], 2, true) {
+        if t.is_water(shared, [x, top, z]) {
             continue;
         }
-        let nid = m.spawn_ex(shared, def, [x as f32 + 0.5, y as f32, z as f32 + 0.5], rng.f32() * 360.0, false, Some("minecraft:entity_spawned"));
+        let Some(up) = super::spawn::stand(t, shared, [x, y, z], 2) else { continue };
+        let nid = m.spawn_ex(shared, def, [x as f32 + 0.5, y as f32 + up, z as f32 + 0.5], rng.f32() * 360.0, false, Some("minecraft:entity_spawned"));
         if let Some(t) = m.list.get_mut(&nid) {
             t.dim = 0;
         }
@@ -150,7 +151,7 @@ fn absorb(m: &mut Mob, one: Stack, arch: i32, shared: &Shared, out: &mut Outbox)
     m.ai.x.props2[2] = 0;
     m.meta_dirty = true;
     send_to(out, &m.viewers, &crate::game::inventory::mob_equipment(m.rid, &m.equipment, 0, 0, &shared.tables));
-    send_to(out, &m.viewers, &mob_sound("absorb_block", m.center(), "minecraft:sulfur_cube"));
+    send_to(out, &m.viewers, &said(m, "absorb_block", m.center()));
     if dbg() {
         eprintln!("残りのモブ: 硫黄キューブ {} が {} を取り込んだ（{}）", m.rid, shared.tables.name(m.equipment.as_ref().unwrap().id), ARCH_NAMES[arch as usize]);
     }
@@ -184,7 +185,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             let arch = archetype(&item);
             if item == "minecraft:shears" && !sneaking && has_block(mb) {
                 let b = eject(mb, shared, out);
-                send_to(out, &mb.viewers, &mob_sound("shear", pos, "minecraft:sulfur_cube"));
+                send_to(out, &mb.viewers, &said(mb, "shear", pos));
                 if let Some(b) = b {
                     ents.spawn_item(shared, sessions, out, b, pos, [0.0, 0.2, 0.0], 10);
                 }
@@ -212,7 +213,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             // 花を切る（copper_golem_shear.json: ポピー）
             mb.ai.x.props2[2] = 0;
             mb.meta_dirty = true;
-            send_to(out, &mb.viewers, &mob_sound("shear", pos, "minecraft:copper_golem"));
+            send_to(out, &mb.viewers, &said(mb, "shear", pos));
             if let Some(p) = stack(shared, "minecraft:poppy") {
                 ents.spawn_item(shared, sessions, out, p, pos, [0.0, 0.2, 0.0], 10);
             }
@@ -270,8 +271,11 @@ pub fn damage(m: &mut Mob, dmg: f32, cause: &str) -> Option<f32> {
     }
 }
 
-/// 吹き飛びにくさ（archetype の knockback_resistance。負なら大きく飛ぶ）
+/// 吹き飛びにくさ（archetype の knockback_resistance。負なら大きく飛ぶ）。動けないクリーキングは 1（immobile の組）
 pub fn kb_resist(m: &Mob) -> Option<f32> {
+    if super::heart::still(m) {
+        return Some(1.0);
+    }
     (m.def().special == Special::SulfurCube && has_block(m)).then(|| ARCHS[m.ai.x.prop.clamp(0, 12) as usize].kb_res)
 }
 
@@ -340,8 +344,9 @@ pub fn sulfur_tick(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities,
         if mb.ai.x.props2[2] > 0 {
             mb.ai.x.props2[2] -= 1;
             if mb.ai.x.props2[2] == 0 {
-                let c = mb.center();
+                let c = mb.pos;
                 let grief = shared.body.gamerules.bool("mobgriefing");
+                m.boom_from = Some((super::blast_from(mb), true));
                 m.remove(shared, rid, out);
                 super::explode(m, shared, ents, sessions, out, rng, c, 3.0, grief, difficulty, Some(rid));
                 return;
@@ -552,7 +557,7 @@ pub fn copper_tick(m: &mut Mobs, rid: u64, shared: &Shared, sessions: &mut HashM
         let flower = mb.ai.x.props2[2] != 0;
         let held = mb.equipment.take();
         let c = mb.center();
-        send_to(out, &mb.viewers, &mob_sound("deactivate", pos, "minecraft:copper_golem"));
+        send_to(out, &mb.viewers, &said(mb, "deactivate", pos));
         if let Some(w) = shared.world() {
             if w.set_block(p, b, &shared.blocks, shared.air, shared.fallback_block) {
                 out.broadcast(sessions, &pk::update_block(p, b), None);

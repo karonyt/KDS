@@ -24,6 +24,8 @@ pub enum Event {
     BookEdit(Box<crate::script::kevents_text::BookReq>),
     /// 畑に落ちた（畑の位置・落ちた高さ）。踏み荒らすかは players.rs で決める（スクリプトの karo.beforeEvents.farmlandTrample で止められる）
     Trample([i32; 3], f32),
+    /// カメの卵に乗っている（卵の位置・この tick に落ちて着いたか）。割れるかは players.rs（crops.rs と同じ見込み）
+    Egg([i32; 3], bool),
     Joined,
     Moved,
     Chat(String),
@@ -60,6 +62,8 @@ pub enum Event {
     CrossbowShoot,
     /// トライデントを投げる
     ThrowTrident,
+    /// 槍の突き（Java 版の人だけ。当たる相手はサーバーが見ている線の上で探す。spear.rs の stab）
+    Stab,
     /// 花火を打ち上げる（ブロックの当たった所。None ならエリトラで付ける）・アイテムの tag
     Firework(Option<[f32; 3]>, Option<crate::proto::nbt::Compound>),
     /// ping を測り終えた（知らせる人・ms）
@@ -118,6 +122,15 @@ pub enum Event {
     RideBoost,
     /// エンダーアイを投げる（mobs/eye.rs）。使った手の枠（投げるのは次の tick なので、そのときには持ち替えていることがある）
     EnderEye(u8),
+}
+
+/// 使う取引（ブロックへのクリックなど）の届き方
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum UseVia {
+    /// InventoryTransaction（Java の人の分も）
+    Packet,
+    /// PlayerAuthInput の中（PerformItemInteraction）
+    Input,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -467,7 +480,7 @@ pub struct Session {
     pub health: f32,
     pub dead: bool,
     /// 落ちた高さ（地面に着いたら 3 を超えた分がダメージ）
-    fall_distance: f32,
+    pub(crate) fall_distance: f32,
     /// メイスで殴ったときの落ちた高さと時刻（tick）。殴るのは後の tick にまとめて処理するので、同じ送りの中で着地すると
     /// 落ちた高さが 0 に戻って落下攻撃にならず、落下の傷も受けていた。受け取った時点の高さを覚えておく
     pub smash_fall: (f32, u64),
@@ -533,8 +546,8 @@ pub struct Session {
     pub handed_over: bool,
     /// 引き継いだ直後に、ContainerClose についてクライアントが警告してきた数
     close_warns: u32,
-    /// 同じクリックを 2 度扱わない（tick, 位置, 面）
-    last_use: (u64, [i32; 3], u8, bool),
+    /// 同じクリックを 2 度扱わない（tick, 位置, 面, 客の予測, 当てた所, 届き方）
+    last_use: ((u64, [i32; 3], u8, bool, [u32; 3]), (UseVia, [u32; 3])),
     /// 経験値・タグ・出現地点・霧（world_state.rs）
     pub extra: super::world_state::PlayerExtra,
     /// 空腹・効果・経験値・燃える・空気など（survival.rs）
@@ -703,7 +716,7 @@ impl Session {
             near_players: None,
             bookshelves: 0,
             enchant_offer: vec![],
-            last_use: (u64::MAX, [0; 3], 0, false),
+            last_use: ((u64::MAX, [0; 3], 0, false, [0; 3]), (UseVia::Packet, [0; 3])),
             screen_at: 0,
             closing: 0,
             closed: vec![],
@@ -1398,7 +1411,7 @@ impl Session {
                         if u.action == 1 {
                             self.click_air_or_defer(shared);
                         }
-                        self.use_item(u, shared);
+                        self.use_item(u, UseVia::Input, shared);
                     }
                 }
                 // 使う（ItemInteractionData）に付いていた legacy の番号: 上の処理が積んだ出来事のあとで枠の番号を覚える
@@ -1433,7 +1446,7 @@ impl Session {
                         if u.action == 1 {
                             self.click_air_or_defer(shared);
                         }
-                        self.use_item(u, shared);
+                        self.use_item(u, UseVia::Packet, shared);
                     }
                     // 1 = 攻撃
                     pk::Transaction::OnEntity { target, action: 1, click, hotbar, held } => {
@@ -2271,7 +2284,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn use_item(&mut self, u: pk::UseItem, shared: &Shared) {
+    pub(crate) fn use_item(&mut self, u: pk::UseItem, via: UseVia, shared: &Shared) {
         match u.action {
             // 0 = ブロックをクリック（触る・置く。src/game/blocks で処理）
             0 => {
@@ -2279,13 +2292,19 @@ impl Session {
                     return;
                 }
                 let quiet = u.quiet();
-                // 同じクリックが InventoryTransaction と PlayerAuthInput の両方で来ても 1 度だけ。
+                // 同じクリックが 2 回届いても 1 度だけ: InventoryTransaction と PlayerAuthInput の両方で来た物と、体の位置まで同じ物
+                // （客が 1 回のクリックを 2 回送ることがある。PocketMine-MP の handleUseItemTransaction も同じ物を捨てている）。
+                // 当てた所が違えば別のクリック。前はマスと面だけで数えていて、草や雪の層を置き換えた土の上へ次の tick に続けて置いた分
+                // （クリックするマスと面が同じ・高さが違う）が、通信のゆらぎで同じ tick に届くと黙って捨てられ、客の画面にだけ残っていた
+                // （12/24 Earth の記録: 直後にその上へ置こうとして「空気への設置」で断られる）。
                 // 押しっぱなしの、客も失敗と見た使用（quiet）と、すぐあとの成功は別（通信が詰まって同じ tick に届くと、成功のほうを捨てていた）
-                if self.last_use == (self.tick, u.pos, u.face, quiet) {
+                let key = (self.tick, u.pos, u.face, quiet, u.click.map(f32::to_bits));
+                let from = (via, u.player_pos.map(f32::to_bits));
+                if self.last_use.0 == key && (self.last_use.1 .0 != via || self.last_use.1 .1 == from.1) {
                     return;
                 }
-                self.last_use = (self.tick, u.pos, u.face, quiet);
-                // チート対策: 届く距離・空気への設置・見えない面・壁越し（src/game/anticheat/blocks.rs）
+                self.last_use = (key, from);
+                // チート対策: 届く距離・空気への設置・壁越し（src/game/anticheat/blocks.rs）
                 if !super::anticheat::blocks::may_use_on(self, shared, u.pos, u.face, u.click) {
                     self.refuse_use(shared, u.pos, u.face);
                     return;
@@ -2406,11 +2425,21 @@ impl Session {
         // 取引の要求（netId は NET_ID_BASE から）を断ったときも、画面を送り直す（traded が空）
         let trade_req = reqs.iter().flat_map(|q| q.actions.iter()).any(|a| matches!(a, super::inventory::Action::CraftRecipe { recipe, .. } | super::inventory::Action::AutoCraft { recipe, .. } if *recipe >= super::mobs::trade::NET_ID_BASE));
         if !traded.is_empty() || trade_req {
-            if let Some(t) = &self.trading {
+            if let Some(t) = &mut self.trading {
                 if traded.is_empty() {
                     eprintln!("取引: {} の取引の要求が通らなかった。画面を送り直す", self.identity.display_name);
                 }
-                self.events.push(Event::Traded(t.villager, traded));
+                // 画面の回数はここで進める（村人の回数は Event::Traded で進む。それまでに来た次の要求も、今の回数で確かめる）
+                for &(i, n) in &traded {
+                    if let Some((_, o)) = t.offers.iter_mut().find(|(k, _)| *k == i) {
+                        o.uses += n as i32;
+                    }
+                }
+                // 続けて通った取引（Java のシフトクリック）は 1 回にまとめる。声と画面の送り直しも 1 回（統合版でまとめて買ったときと同じ）
+                match self.events.last_mut() {
+                    Some(Event::Traded(v, done)) if *v == t.villager && !done.is_empty() && !traded.is_empty() => done.extend(traded),
+                    _ => self.events.push(Event::Traded(t.villager, traded)),
+                }
             }
         }
         if self.entity_inv.is_some() && self.inv.opened != opened_before {
@@ -3005,7 +3034,7 @@ impl Session {
                 for z in [(pz - 0.3).floor() as i32, (pz + 0.3).floor() as i32] {
                     for by in by_lo..=by_hi {
                         let h = block([x, by, z]);
-                        for b in shared.tables.boxes(h, shared.air) {
+                        for b in crate::game::mobs::physics::shape_with(shared, &mut block, [x, by, z], h) {
                             let top = by as f32 + b[4];
                             let overlap = px + 0.3 > x as f32 + b[0] && px - 0.3 < x as f32 + b[3] && pz + 0.3 > z as f32 + b[2] && pz - 0.3 < z as f32 + b[5];
                             let crossed = dy < 0.0 && top > feet && top - feet <= 0.6 && top <= prev_feet + 0.06;
@@ -3056,6 +3085,12 @@ impl Session {
                 // （BDS 1.26.70.3 の模擬プレイヤー: 角度 0〜45 度・下向き 0.15〜0.54 で 168 回とも耕地のまま。ただ落ちたときは 1.0 で 2 割・1.4 で 6 割・2.0 で全部。#1610）
                 if self.fall_distance > 0.5 && !self.body.gliding && name(h) == "minecraft:farmland" {
                     self.events.push(Event::Trample(at, self.fall_distance));
+                }
+                // カメの卵: 落ちて着いたとき 1/3・乗っている間は 1 tick に 1/100 で 1 つ割れる。しゃがんでいれば割れない
+                // （BDS 1.26.70.3 の模擬プレイヤー 12/24 bp/KaroMb2: 高さ 1・3 から 80 回落として着いたとき 37 回・そのあと 60 tick で 15 回、
+                // しゃがんで乗ると 2400 tick に 1 回）
+                if !self.body.sneaking && name(h) == "minecraft:turtle_egg" {
+                    self.events.push(Event::Egg(at, self.fall_distance > 0.5));
                 }
                 // とがった鍾乳石・つららの先に落ちた: 落ちた高さ + 2.5 の 2 倍（Java の SpeleothemBlock.fallOn）
                 if self.fall_distance > 0.5 && super::blocks::speleothem::is_spike(&shared.blocks, h) {
@@ -3550,6 +3585,7 @@ impl Event {
         #[allow(unreachable_patterns)]
         match self {
             Event::Trample { .. } => "Trample",
+            Event::Egg { .. } => "Egg",
             Event::Joined { .. } => "Joined",
             Event::Moved { .. } => "Moved",
             Event::Chat { .. } => "Chat",
@@ -3569,6 +3605,7 @@ impl Event {
             Event::BpShoot { .. } => "BpShoot",
             Event::CrossbowShoot { .. } => "CrossbowShoot",
             Event::ThrowTrident { .. } => "ThrowTrident",
+            Event::Stab => "Stab",
             Event::Firework { .. } => "Firework",
             Event::PingResult { .. } => "PingResult",
             Event::Crack { .. } => "Crack",

@@ -6,7 +6,7 @@
 //! - 熱帯魚とウーパールーパーは、名前の後ろに付く呼び名（BodyID・ColorID・Color2ID と AppendCustomName）も tag に入る。
 //! - 置くと水のブロックとモブ（ブロックの底の真ん中）が出る。音は spawn と、使った人の足元の bucket.empty.fish。
 
-use super::{mob_sound, send_to};
+use super::{mob_sound, said, send_to};
 use crate::game::entities::Entities;
 use crate::game::items::Stack;
 use crate::game::players::Outbox;
@@ -151,7 +151,7 @@ pub fn release(ents: &mut Entities, sessions: &HashMap<ConnId, Session>, shared:
         m.persistent = true;
         // 出てきた音は、新しく出たときだけ（すくったモブを戻したときは鳴らない）
         if saved.is_none() {
-            let snd = mob_sound("spawn", [pos[0], pos[1] + m.def().height * 0.85, pos[2]], mob);
+            let snd = said(m, "spawn", [pos[0], pos[1] + m.head(), pos[2]]);
             let near: Vec<ConnId> = sessions.iter().filter(|(_, s)| s.wants_chunk(at[0] >> 4, at[2] >> 4)).map(|(c, _)| *c).collect();
             send_to(out, &near.into_iter().collect(), &snd);
         }

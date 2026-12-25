@@ -2,16 +2,15 @@
 //!
 //! - オオカミ: 骨で 33% なつく（on_tame: 首輪 14・体力 40・攻撃 4・座れる・染められる・鎧）。触ると座る/立つ。
 //!   野生は 16 以内の羊・ウサギ・キツネ・スケルトン類・陸の子ガメを狙い（狙うと怒る: 赤い目・25 秒・20 以内の野生のオオカミにも）、
-//!   24 以内のラマから 42% で逃げる。殴られたら殴った人を狙う。飛びかかる（2〜4・0.4）。
+//!   近くのラマから離れる（avoid.rs）。殴られたら殴った人を狙う。飛びかかる（2〜4・0.4）。
 //!   飼ったものは飼い主に付いて行き（10 から 2 まで）・12 より離れるとそばへ跳ぶ・飼い主を殴ったモブ/飼い主が殴ったモブを狙う・
 //!   16 以内のスケルトン類を狙う。骨や肉を持った人を首をかしげて見る（Interested）。水から出ると体を振る（Shaking 2 秒）。
 //!   肉で回復（healable の量）・満タンなら恋。オオカミの鎧（付ける・ハサミで外す・座っている時に甲羅で 8 直す）は傷を全部受ける。
 //!   体力は UpdateAttributes で送る（尻尾の高さ）。
-//! - ネコ: 魚・鮭で 33% なつく（首輪 14・体力 20）。野生は 10 以内の人から逃げ（魚を持っていれば寄る）、8 以内のウサギ・陸の子ガメを
+//! - ネコ: 魚・鮭で 33% なつく（首輪 14・体力 20）。野生は近くの人から離れ（avoid.rs。魚を持っていれば寄る）、8 以内のウサギ・陸の子ガメを
 //!   忍び寄って（0.6）4 から走って（1.33）殴る（4）。飼ったものは座る/立つ・付いて行く（10/2）・12 でそばへ。
 //!   飼い主がベッドで寝ると 10 以内なら寝床へ行って一緒に寝る（Sleeping）。朝に起きると 70% で cat_gift の物を飼い主のそばに落とす。
 //! - ヤマネコ: 魚・鮭で 33% 信頼（Trusting。逃げなくなり、繁殖する）。8 以内のニワトリ・陸の子ガメを狩る（3）。
-//! - クリーパーは 6 以内のネコ・ヤマネコから（1.2）、ファントムは 16 以内から逃げる（avoid_mob_type。ai::think の逃げる）。
 //! - オウム: 種で 33% なつく。座る/立つ・付いて行く（5/1）・12 でそばへ。飼った/座っていないオウムは 2 以内の人の肩へ乗る
 //!   （find_mount・start_delay 5 秒。SetActorLink・席は player.json の rideable: 右 0.4・左 −0.4）。人が落ちる（0.5 より）・
 //!   水の中・飛ぶ・眠る・死ぬ・殴られると降りる。ジュークボックスが鳴っている 3.5 以内で踊る（Dancing）。
@@ -32,7 +31,7 @@ pub const F_DANCING: u32 = 51;
 pub const F_SLEEPING: u32 = 76;
 
 /// オウムの状態（X::st）: 肩に乗っている
-const ST_SHOULDER: u8 = 7;
+pub(super) const ST_SHOULDER: u8 = 7;
 /// ネコの状態: 寝床へ・寝ている
 const ST_TO_BED: u8 = 1;
 const ST_IN_BED: u8 = 2;
@@ -424,7 +423,19 @@ pub fn owner_attacked(attacker: ConnId, target: u64) {
     }
 }
 
+/// 人を傷つけた者（モブか人）。その人を信頼しているキツネが向かう（critters.rs の defend）
+static HARMED: Mutex<Vec<(ConnId, super::wither::Tgt)>> = Mutex::new(Vec::new());
+
+pub fn harmed(victim: ConnId, by: super::wither::Tgt) {
+    if let Ok(mut v) = HARMED.lock() {
+        if v.len() < 64 {
+            v.push((victim, by));
+        }
+    }
+}
+
 pub fn owner_hurt(victim: ConnId, by: u64) {
+    harmed(victim, super::wither::Tgt::M(by));
     if let Ok(mut v) = HURTS.lock() {
         if v.len() < 64 {
             v.push((victim, by));
@@ -454,8 +465,8 @@ pub fn born(m: &mut Mobs, child: u64, a: u64, b: u64) {
         c.tamed = true;
         c.owner = oa;
         on_tamed(c);
-        // combine_parent_colors: 首輪は親のどちらか
-        c.color = if c.rid % 2 == 0 { ca } else { cb };
+        // combine_parent_colors: 首輪は親の色を混ぜた色（混ざらない組はどちらか。life.rs）
+        c.color = super::life::child_colour(ca, cb, c.rid % 2 == 0);
         c.health = c.max_hp();
     }
     if sp == Special::Ocelot {
@@ -506,12 +517,18 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
             }
         }
     }
-    for (src, pos, dim, p) in anger {
+    let harm = HARMED.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    if !harm.is_empty() {
+        super::critters::defend(m, &harm, sessions, out);
+    }
+    // 狙えない人（クリエイティブなど）に殴られたオオカミは怒らないので、仲間にも知らせない（mod.rs の anger）
+    for (src, pos, dim, p) in anger.into_iter().filter(|a| super::huntable(a.3)) {
         for w in m.list.values_mut() {
             // もう相手のいるオオカミは乗り換えない（BDS 1.26.70.3 12/23: 別々の人・牛に殴られた 3 頭は、それぞれ自分の相手を噛み続けた。
             // 前は互いの相手が入れ替わり、1 回噛んだだけでやめた）
             if w.rid != src && w.ai.target.is_none() && w.def().special == Special::Wolf && !w.tamed && w.dead.is_none() && w.dim == dim && ai::dist2(w.pos, pos) <= 20.0 * 20.0 && !w.is_baby() {
                 w.ai.target = Some(p);
+                w.ai.x.grudge = Some(p); // 人から 16 より遠い者は来ない（ai::grudge_far）
                 w.ai.angry_until = w.age + 500;
             }
         }
@@ -530,27 +547,8 @@ pub fn tick(m: &mut Mobs, shared: &Shared, sessions: &mut HashMap<ConnId, Sessio
     }
     shoulder_tick(m, shared, sessions, out);
     super::critters::tick(m, shared, sessions, out);
-    // クリーパー・ファントムをネコから逃がす（10 tick に 1 回。ネコ・ヤマネコのいる次元だけ）
-    if now % 10 == 3 {
-        let cats: Vec<([f32; 3], i32)> = m.list.values().filter(|x| x.dead.is_none() && matches!(x.def().special, Special::Cat | Special::Ocelot)).map(|x| (x.pos, x.dim)).collect();
-        if !cats.is_empty() {
-            for x in m.list.values_mut() {
-                let (r, sp) = match x.def().id.as_str() {
-                    "minecraft:creeper" => (6.0, 1.2),
-                    "minecraft:phantom" => (16.0, 1.0),
-                    _ => continue,
-                };
-                if x.dead.is_some() {
-                    continue;
-                }
-                if let Some(c) = cats.iter().filter(|c| c.1 == x.dim && ai::dist2(c.0, x.pos) < r * r).min_by(|a, b| ai::dist2(a.0, x.pos).total_cmp(&ai::dist2(b.0, x.pos))) {
-                    x.ai.x.flee_from = Some(c.0);
-                    x.ai.x.flee_until = x.age + 20;
-                    x.ai.x.flee_speed = sp;
-                }
-            }
-        }
-    }
+    super::avoid::scan(m, shared, sessions);
+    super::swim::puff(m, shared, sessions, out);
 }
 
 /// 種類ごとの、ほかのモブ・人を見る所（newmob::mobs_tick から毎 tick）
@@ -585,7 +583,7 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
         send_to(out, &mb.viewers, &ride::body_packet(mb, &shared.tables));
         if mb.ai.x.t2 == 1 {
             mb.ai.x.t2 = 0;
-            send_to(out, &mb.viewers, &mob_sound("armor.break_wolf", mb.center(), "minecraft:wolf"));
+            send_to(out, &mb.viewers, &said(mb, "armor.break_wolf", mb.center()));
         }
     }
     // 怒った赤い目（野生のオオカミが狙っている間）
@@ -599,9 +597,6 @@ pub fn tick_one(m: &mut Mobs, rid: u64, shared: &Shared, ents: &mut Entities, se
     match sp {
         Special::Wolf | Special::Cat | Special::Ocelot => hunt(m, rid),
         _ => {}
-    }
-    if sp == Special::Wolf && (now + rid) % 20 == 0 {
-        llama_fear(m, shared, rid, rng);
     }
     if sp == Special::Cat {
         cat_bed(m, rid, shared, sessions, rng);
@@ -660,29 +655,6 @@ fn hunt(m: &mut Mobs, rid: u64) {
         }
         if dbg() {
             eprintln!("飼う動物: {} {rid} が {t} を狙う", mb.def().id);
-        }
-    }
-}
-
-/// 野生のオオカミは 24 以内のラマを怖がる（強さ × 0.14。強さはわからないので 3 として 42%）
-fn llama_fear(m: &mut Mobs, shared: &Shared, rid: u64, rng: &mut Rng) {
-    let mb = &m.list[&rid];
-    if mb.tamed || mb.ai.x.flee_until > mb.age || mb.age < mb.ai.x.t2 {
-        return;
-    }
-    let (pos, dim, eye) = (mb.pos, mb.dim, mb.eye());
-    let llama = m.list.values().find(|t| t.dim == dim && t.dead.is_none() && ai::is_llama(&t.def().id) && ai::dist2(t.pos, pos) < 24.0 * 24.0).map(|t| (t.pos, t.eye()));
-    // 見えているラマだけ（BDS 1.26.70.3 12/23: 壁の向こうにラマがいても、殴ってきた牛を噛み続けた）
-    let llama = llama.filter(|l| super::more::clear_line(m.terrain_in(dim), shared, eye, l.1)).map(|l| l.0);
-    let mb = m.list.get_mut(&rid).unwrap();
-    if let Some(lp) = llama {
-        mb.ai.x.t2 = mb.age + 200;
-        if rng.f32() < 0.42 {
-            mb.ai.x.flee_from = Some(lp);
-            mb.ai.x.flee_until = mb.age + 100;
-            mb.ai.x.flee_speed = 1.5;
-            mb.ai.x.prey = None;
-            mb.ai.x.spot = None;
         }
     }
 }
@@ -987,28 +959,13 @@ pub fn think(m: &mut Mob, c: &mut Ctx) -> bool {
             return true;
         }
     }
-    // 野生のネコ・信頼していないヤマネコ: 魚を持っていれば寄る、持っていない人からは逃げる（10）
-    if matches!(sp, Special::Cat | Special::Ocelot) && !m.tamed && !(sp == Special::Ocelot && m.ai.x.flag) {
-        if ai::tempt(m, c) {
-            return true;
-        }
-        let near = c.players.iter().filter(|p| p.targetable || p.dim == m.dim).map(|p| (p.feet, ai::dist2(p.feet, m.pos))).filter(|x| x.1 < 100.0).min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((f, d2)) = near {
-            m.ai.x.flee_from = Some(f);
-            m.ai.x.flee_until = age + 20;
-            m.ai.x.flee_speed = if d2 < 49.0 { 1.33 } else { 0.8 };
-            return true;
-        }
-    } else if ai::tempt(m, c) {
+    // 食べ物を持った人に寄る（野生のネコ・ヤマネコが人から離れるのは avoid.rs）
+    if ai::tempt(m, c) {
         return true;
     }
     // ふだん
-    if d.flies {
-        if m.ai.goal.is_none() && c.rng.next() % 60 == 0 {
-            if let Some(pt) = ai::random_spot(m, c, 15, 1) {
-                ai::go_to(m, c, pt, 1.0);
-            }
-        }
+    if let Some(k) = super::fly::of(m) {
+        super::fly::roam(m, c, k);
         ai::look_near(m, c);
         return true;
     }
@@ -1095,6 +1052,7 @@ pub fn act(m: &mut Mobs, mob: u64, a: Act, shared: &Shared, sessions: &mut HashM
             mb.ai.goal = None;
             mb.ai.path.clear();
             mb.fall = 0.0;
+            super::fly::moved(mb);
             mb.sent_pos = p;
             send_to(out, &mb.viewers, &mb.move_packet(true));
             if dbg() {
@@ -1173,7 +1131,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
     // クッキー（オウム）: 致死毒
     if sp == Special::Parrot && short == "cookie" && m.ai.x.st != ST_SHOULDER {
         m.add_effect(crate::game::effects::FATAL_POISON, 0, 1000, true, out);
-        send_to(out, &m.viewers, &mob_sound("eat", m.eye(), &m.def().id));
+        send_to(out, &m.viewers, &said(m, "eat", m.eye()));
         use_one(sessions, id);
         return true;
     }
@@ -1215,7 +1173,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             one.stack_id = 0;
             m.decor = Some(one);
             m.ai.x.body_dirty = true;
-            send_to(out, &m.viewers, &mob_sound("armor.equip_wolf", m.center(), "minecraft:wolf"));
+            send_to(out, &m.viewers, &said(m, "armor.equip_wolf", m.center()));
             use_one(sessions, id);
             return true;
         }
@@ -1223,7 +1181,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             let a = m.decor.take().unwrap();
             m.ai.x.body_dirty = true;
             let pos = m.center();
-            send_to(out, &m.viewers, &mob_sound("armor.unequip_wolf", pos, "minecraft:wolf"));
+            send_to(out, &m.viewers, &said(m, "armor.unequip_wolf", pos));
             ents.spawn_item(shared, sessions, out, a, pos, [0.0, 0.2, 0.0], 10);
             return true;
         }
@@ -1233,7 +1191,7 @@ pub fn interact(ents: &mut Entities, sessions: &mut HashMap<ConnId, Session>, sh
             crate::game::enchant::set_damage(&mut a, d);
             m.decor = Some(a);
             m.ai.x.body_dirty = true;
-            send_to(out, &m.viewers, &mob_sound("armor.repair_wolf", m.center(), "minecraft:wolf"));
+            send_to(out, &m.viewers, &said(m, "armor.repair_wolf", m.center()));
             use_one(sessions, id);
             return true;
         }

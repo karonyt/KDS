@@ -56,7 +56,7 @@ fn breath(id: &str) -> Option<(bool, bool, u16)> {
 pub fn no_script_suffocation(id: &str) -> bool {
     !matches!(
         id.strip_prefix("minecraft:").unwrap_or(""),
-        "" | "blaze" | "cod" | "copper_golem" | "creaking" | "glow_squid" | "iron_golem" | "nautilus" | "pufferfish" | "salmon" | "squid" | "strider" | "tadpole" | "tropicalfish" | "vex"
+        "" | "blaze" | "cod" | "copper_golem" | "creaking" | "ender_crystal" | "glow_squid" | "iron_golem" | "nautilus" | "pufferfish" | "salmon" | "squid" | "strider" | "tadpole" | "tropicalfish" | "vex"
     )
 }
 
@@ -89,9 +89,20 @@ pub struct Near {
     pub raining: bool,
 }
 
+/// 足もとの段の、体の箱がかかるマスにウィザーローズがあるか
+fn in_rose(m: &Mob, t: &mut physics::Terrain, sh: &Shared) -> bool {
+    let (hw, y) = ((m.size().0 * 0.5 - 0.01).max(0.0), (m.pos[1] + 0.01).floor() as i32);
+    let r = |v: f32| (v - hw).floor() as i32..=(v + hw).floor() as i32;
+    r(m.pos[0]).any(|x| r(m.pos[2]).any(|z| matches!(t.kind(sh, [x, y, z]), Some(Kind::WitherRose))))
+}
+
 /// 1 体の 1 tick。体力が尽きたら true
 pub(super) fn tick(m: &mut Mob, t: &mut physics::Terrain, sh: &Shared, n: &Near, out: &mut Outbox) -> bool {
     let d: &'static defs::MobDef = m.def();
+    // 防具立てはウィザーローズだけ: 触れている間 10 tick ごとに 1 で、51 tick 目に壊れる（BDS 1.26.70.3 12/24 bp/KaroAs1。前は残った）
+    if m.stand.is_some() && m.dead.is_none() && m.health > 0.0 {
+        return m.age >= m.immune_until && in_rose(m, t, sh) && m.hurt(1.0, &hit("wither"), out) > 0.0 && m.health <= 0.0;
+    }
     if d.vehicle.is_some() || m.stand.is_some() || m.hang.is_some() || m.dead.is_some() || m.health <= 0.0 || m.boss || d.id == super::npc::ID {
         return false;
     }
@@ -172,7 +183,7 @@ pub(super) fn tick(m: &mut Mob, t: &mut physics::Terrain, sh: &Shared, n: &Near,
         }
     }
     // 足の下のマグマ（体の真ん中の下のマス）
-    if m.on_ground && !d.fire_immune && m.pos[1] - m.pos[1].floor() < 0.06 {
+    if m.on_ground && !m.fireproof() && m.pos[1] - m.pos[1].floor() < 0.06 {
         let q = [m.pos[0].floor() as i32, (m.pos[1] - 0.05).floor() as i32, m.pos[2].floor() as i32];
         if matches!(t.kind(sh, q), Some(Kind::Magma)) {
             dmg[4] = (1.0, "magma");
@@ -206,7 +217,8 @@ pub(super) fn tick(m: &mut Mob, t: &mut physics::Terrain, sh: &Shared, n: &Near,
     if berry && !matches!(id, "fox" | "bee") && (n.vel[0].abs() >= 0.003 || n.vel[2].abs() >= 0.003) {
         dmg[5] = (1.0, "contact");
     }
-    if rose && !more::immune(m, fx::WITHER) {
+    // エンドクリスタルはウィザーローズでは爆発しない（BDS 1.26.70.3 12/24 bp/KaroFw1。前は触れた tick に爆発した）
+    if rose && id != "ender_crystal" && !more::immune(m, fx::WITHER) {
         dmg[6] = (1.0, "wither");
         if !m.effects.has(fx::WITHER) || m.age % 20 == 0 {
             m.add_effect(fx::WITHER, 0, 40, true, out);

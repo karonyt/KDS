@@ -514,6 +514,8 @@
             const t = blockId(typeof id === "string" ? id : id.id);
             if (t === "minecraft:player") throw new KaroError("Cannot spawn a player");
             if (NOT_SUMMONABLE.has(t)) throw ierr("InvalidArgumentError", `Invalid value passed to argument [0]. '${t}' is not summonable (is_summonable is set to false in the entity definition file).`);
+            // エヴォーカーの牙は /summon では出せるが、スクリプトの種類には無い（BDS 1.26.70.3・12/24 par/bp/KaroCs2）
+            if (t === "minecraft:evocation_fang") throw ierr("InvalidArgumentError", `Invalid value passed to argument [0]. '${t}' is not a valid entity type.`);
             const r = N.spawn_mob(this._i, t, l.x, l.y, l.z, o?.initialRotation ?? NaN, o?.spawnEvent ?? null);
             if (!r) {
                 // 雷・花火などモブでないものはコマンドで

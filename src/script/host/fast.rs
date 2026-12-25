@@ -12,10 +12,10 @@ use rquickjs::ArrayBuffer;
 /// 共有の Float64Array の大きさ（f64 の数）
 const FB_LEN: usize = 16;
 
-/// runtime id → 物。entity.rs の flag（N.ef）と同じ順: 生きているモブ（死んだモブは無し）・落ちている物・プレイヤー・飛び道具
+/// runtime id → 物。entity.rs の flag（N.ef）と同じ順: モブ（倒れて体が消えるまでも。mod.rs の target）・落ちている物・プレイヤー・飛び道具
 pub(super) fn ent_of_rid(w: &W, rid: u64) -> Option<Ent> {
-    if let Some(m) = w.ents.mobs.list.get(&rid) {
-        return m.dead.is_none().then_some(Ent::Mob(rid));
+    if w.ents.mobs.list.contains_key(&rid) {
+        return Some(Ent::Mob(rid));
     }
     if w.ents.items.contains_key(&rid) {
         return Some(Ent::Item(rid));
