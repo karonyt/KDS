@@ -1027,7 +1027,9 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
                         5 => 1.0,
                         _ => 0.0,
                     };
-                    if dmg > 0.0 {
+                    // 閉じたシュルカーに、シュルカーの弾は効かない（BDS 1.26.70.3 12/26 bp/KaroDup2: 傷 0）
+                    let shut = a.ex.fireball == 4 && mb.def().id == super::shulker::ID && super::shulker::shut(mb);
+                    if dmg > 0.0 && !shut {
                         let kb = if matches!(a.ex.fireball, 2 | 4) { 0.4 } else { 0.0 };
                         let h = Hit { player, fire: a.ex.fireball == 2, from: Some(a.pos), kb, cause: "projectile" };
                         if a.ex.fireball == 1 && player.is_some() {

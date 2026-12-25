@@ -1330,6 +1330,7 @@ pub fn shutdown(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
     if !active() {
         return;
     }
+    let from = st(|s| s.http.mark()).unwrap_or(0);
     {
         let _g = set_host(Host { sessions, shared, out, ents, rng, tick });
         ENGINE.with(|e| {
@@ -1337,6 +1338,11 @@ pub fn shutdown(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &
             let Some(eng) = g.as_ref() else { return };
             emit_all(eng, "shutdown", "{}");
         });
+    }
+    // 合図の中で送った http（ためていたログなど）が出ていくのを待つ。相手が返事をしなくても 3 秒まで
+    let left = st(|s| s.http.wait_since(from, std::time::Duration::from_secs(3))).unwrap_or(0);
+    if left > 0 {
+        eprintln!("script: 止める時の http が {left} 件終わらなかった");
     }
     drop_gone_at_stop(ents);
     st(|s| s.store.save_if_dirty(true));

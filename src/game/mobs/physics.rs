@@ -1055,6 +1055,16 @@ pub fn in_lava(t: &mut Terrain, sh: &Shared, pos: [f32; 3]) -> bool {
     matches!(t.kind(sh, [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32]), Some(Kind::Lava))
 }
 
+/// 体の箱が溶岩のマスにかかるか（溶岩の深さは見ない）。下の端から inset 上・上の端から inset 下の間のマスを見る。
+/// inset 0.4 なら溶岩の傷、0.001 なら触れているだけ（火の傷 1 と火）。BDS 1.26.70.3 12/26（bp/KaroLav1〜3・#1560）: 高さ 2.9 のゴーレムは
+/// 3 段目の溶岩に、足が 0.5 で溶岩の傷・0.125〜0.375 で火の傷だけ・0 で何も無し。1.9 のゾンビ・スケルトンも 2 段目に 0.5 から。
+/// 流れの深さ 2・4・6 とも同じ。水の中でも同じ。前は足もとしか見ず、頭の高さに浮かせた溶岩が効かなかった
+pub fn body_lava(t: &mut Terrain, sh: &Shared, pos: [f32; 3], w: f32, h: f32, inset: f32) -> bool {
+    let r = |c: f32| (c - w).floor() as i32..=(c + w).floor() as i32;
+    let (lo, hi) = (pos[1] + inset, pos[1] + h - inset + 1e-4);
+    lo <= hi && (lo.floor() as i32..=hi.floor() as i32).any(|y| r(pos[0]).any(|x| r(pos[2]).any(|z| matches!(t.kind(sh, [x, y, z]), Some(Kind::Lava)))))
+}
+
 /// 泡の柱に押される（#1566 資源2 のピグリントラップ: ソウルサンドの泡でゾンビピグリンを処理層のトライデントの下まで持ち上げる）。
 /// 体の箱が触れている泡の柱のマスごとに、上向き（ソウルサンド）は速さを 0.06 ずつ足して 0.7 まで・下向き（マグマ）は 0.03 ずつ引いて -0.3 まで。
 /// 柱のいちばん上（真上が空気）は、上向き 0.1 ずつ 1.8 まで・下向き -0.9 まで（Java の BubbleColumnBlock.entityInside → Entity.onInsideBubbleColumn・

@@ -170,6 +170,27 @@ impl Http {
     pub fn take_done(&mut self) -> Vec<Done> {
         self.rx.try_iter().collect()
     }
+
+    /// 次に頼む番号（wait_since の始まり）
+    pub fn mark(&self) -> u32 {
+        self.next
+    }
+
+    /// 番号 from より後に頼んだ物が全部終わるまで待つ（最大 max）。終わらなかった数を返す。
+    /// 止める時だけ使う: system.beforeEvents.shutdown の中で送った物が、本体が終わって途中で消えないように
+    /// （12/26: 止めるたびに、アドオンがためていた設置・破壊・死亡のログが届いていなかった）
+    pub fn wait_since(&mut self, from: u32, max: Duration) -> u32 {
+        let mut left = self.next.saturating_sub(from);
+        let end = std::time::Instant::now() + max;
+        while left > 0 {
+            match self.rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+                Ok(d) if d.id >= from => left -= 1,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        left
+    }
 }
 
 fn run(agents: &mut HashMap<u64, ureq::Agent>, r: Req, to: Option<&str>) -> Done {
@@ -211,6 +232,28 @@ fn run(agents: &mut HashMap<u64, ureq::Agent>, r: Req, to: Option<&str>) -> Done
 
 #[cfg(test)]
 mod tests {
+    /// 止める時は、合図のあとに頼んだ物だけを待つ（前から待っている受け取り待ちの要求には付き合わない）
+    #[test]
+    fn waits_only_for_new_requests() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (done_tx, rx) = mpsc::channel();
+        let (tx, _req) = mpsc::channel();
+        let mut h = super::Http { tx: Some(tx), rx, done_tx: done_tx.clone(), next: 5 };
+        let from = h.mark();
+        assert_eq!(h.wait_since(from, Duration::from_secs(5)), 0, "何も頼んでいなければ待たない");
+        h.next = 7;
+        let done = |id| super::Done { pack: 0, id, status: 200, body: String::new(), headers: "[]".into() };
+        std::thread::spawn(move || {
+            for id in [3, 6, 5] {
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = done_tx.send(done(id));
+            }
+        });
+        assert_eq!(h.wait_since(from, Duration::from_secs(5)), 0, "新しい 2 つが終わった");
+        h.next = 8;
+        assert_eq!(h.wait_since(7, Duration::from_millis(50)), 1, "終わらない物は上限で切り上げる");
+    }
     #[test]
     fn rewrite() {
         assert_eq!(super::rewrite("http://10.0.0.1:28901/api/x?a=1", Some("http://127.0.0.1:39329")), "http://127.0.0.1:39329/api/x?a=1");

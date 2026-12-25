@@ -16,8 +16,9 @@
 //!   今いる所に留まるのは面があれば良い（開く場所が無くても動かない。BDS で上をガラスにしても留まった）。
 //!   体力が半分を切る傷で 1/4（Java の Shulker.hurt）・付ける面が無くなった時。
 //! - 弾がシュルカーに当たる: 傷 4 と浮遊。開いていればテレポートし、元の所に同じ色のシュルカーが出る（複製）。
-//!   近く（±8 の箱）のシュルカーの数 n で (n-1)/5 の確率で出ない（Java の hitByShulkerBullet）。BDS で 2 体並べると
-//!   25 秒で 5 体増え、出た所はどれも弾が当たったシュルカーの元の所だった。
+//!   近く（±4.5）のほかのシュルカーの数で出ない割合が決まる（crowded）。BDS で 2 体並べると
+//!   25 秒で 5 体増え、出た所はどれも弾が当たったシュルカーの元の所だった。とどめの弾なら移り先が無くても出る
+//!   （12/26 bp/KaroDuel2: 装置の形で 132 回とも出た）。閉じていると弾の傷は 0・防具 20 は閉じている時だけ。
 //! - BDS は当たりの大きさを 0.6 × 1.8 と送る（metadata 53/54）。弾の当たりもこの箱（BDS で上を通る弾が当たって増えた）。
 //!   目の高さだけは足元 + 0.5（mod.rs の eye。天井のある罠で人が見えるように）。
 use super::*;
@@ -185,6 +186,28 @@ pub fn hurt(mb: &mut Mob, bullet: bool) {
     }
 }
 
+/// 複製で仲間を数える範囲（中心どうし。BDS 1.26.70.3 12/26 bp/KaroDup11: 6 体を 4 マス離すと 15 回とも出ず、5 マスなら 28 回とも出た。
+/// 前は Java の ±8 で、離れた 1 体のせいで出直せないことがあった #1545）
+const CROWD: f32 = 4.5;
+
+/// 仲間の数ごとの、複製が出ない割合。BDS 1.26.70.3 で数えた（12/26 bp/KaroDup4・7・11。Java の (n-1)/5 より低い）:
+/// 0〜1 体 0/200 以上・2 体 23/207・3 体 19/94・4 体 56/111・6 体 38/38。5 体は測っていないので間を取った
+fn crowded(n: usize) -> f32 {
+    match n {
+        0 | 1 => 0.0,
+        2 => 0.11,
+        3 => 0.2,
+        4 => 0.5,
+        5 => 0.75,
+        _ => 1.0,
+    }
+}
+
+/// 閉じている（覗いてもいない）
+pub fn shut(mb: &Mob) -> bool {
+    mb.ai.x.shk.peek == 0
+}
+
 /// 閉じていると矢は弾かれる（Java の Shulker.hurt。弾・殴る・爆発は通る）
 pub fn deflects(mb: &Mob, cause: &str, arrow: bool) -> bool {
     mb.ai.x.shk.peek == 0 && cause == "projectile" && arrow
@@ -193,10 +216,19 @@ pub fn deflects(mb: &Mob, cause: &str, arrow: bool) -> bool {
 /// 毎 tick（mod.rs の tick から。考え（ai.rs）の後）
 pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
     let rids: Vec<u64> = m.list.iter().filter(|(_, x)| x.dead.is_none() && x.def().id == ID).map(|(r, _)| *r).collect();
-    if rids.is_empty() {
+    let mut dupes: Vec<([i32; 3], [f32; 3], i32, i32, i32, u64)> = vec![];
+    // とどめの弾: 移り先が無くても、倒れた所に同じ色の 1 体が出る（BDS 1.26.70.3 12/26 bp/KaroDuel1: 72 回とも元のマスに体力 30 で出た。
+    // Java の teleportSomewhere が「生きていなければ true」を返すのと同じ）。前は倒れた物を見ておらず、仲間の弾で減る一方だった（#1545）
+    for (rid, x) in m.list.iter_mut().filter(|(_, x)| x.dead.is_some() && x.def().id == ID) {
+        if std::mem::take(&mut x.ai.x.shk.bullet) {
+            if let Some(at) = x.ai.x.shk.at {
+                dupes.push((at, [at[0] as f32 + 0.5, at[1] as f32, at[2] as f32 + 0.5], x.variant, x.color, x.dim, *rid));
+            }
+        }
+    }
+    if rids.is_empty() && dupes.is_empty() {
         return;
     }
-    let mut dupes: Vec<([i32; 3], i32, i32, i32, u64)> = vec![];
     // シュルカーのいるマス（テレポート先・開く場所に選ばない。Java の isPositionBlocked と noCollision のシュルカー）
     let mut taken: Vec<(i32, [i32; 3])> = rids.iter().filter_map(|r| m.list.get(r)).filter_map(|x| x.ai.x.shk.at.map(|a| (x.dim, a))).collect();
     for rid in rids {
@@ -242,7 +274,7 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
             mb.ai.x.shk.bullet = false;
         }
         if std::mem::take(&mut mb.ai.x.shk.bullet) && !moved && mb.ai.x.shk.peek > 0 && teleport(mb, t, shared, &tk, rng, out) {
-            dupes.push((at, mb.variant, mb.color, dim, rid));
+            dupes.push((at, mb.pos, mb.variant, mb.color, dim, rid));
             moved = true;
         }
         // 付ける面が無くなった: ほかの面・無ければテレポート
@@ -286,16 +318,14 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
             }
         }
     }
-    // 複製: 元の所に同じ色。±8 の箱のシュルカーの数で (n-1)/5 の確率で出ない
-    for (at, variant, color, dim, from) in dupes {
+    // 複製: 元の所に同じ色。当たった物のまわり（移ったなら移った先）に仲間が多いと出ない
+    for (at, near, variant, color, dim, from) in dupes {
         let c = [at[0] as f32 + 0.5, at[1] as f32, at[2] as f32 + 0.5];
-        let n = m.list.values().filter(|x| x.dead.is_none() && x.dim == dim && x.def().id == ID && (0..3).all(|i| (x.pos[i] - c[i]).abs() <= 8.5)).count();
-        let f = (n as f32 - 1.0) / 5.0;
-        if rng.f32() < f {
+        let n = m.list.values().filter(|x| x.rid != from && x.dead.is_none() && x.dim == dim && x.def().id == ID && (0..3).all(|i| (x.pos[i] - near[i]).abs() <= CROWD)).count();
+        if rng.f32() < crowded(n) {
             continue;
         }
         let Some(def) = tables().find(ID) else { continue };
-        let _ = from;
         let _dim = crate::game::dim::enter(dim);
         let r = m.spawn(shared, def, c, 0.0, true);
         if let Some(nb) = m.list.get_mut(&r) {
@@ -342,6 +372,13 @@ mod tests {
         assert!((p(0.3) - 0.2061).abs() < 1e-3);
         assert!((p(0.1) - 0.0245).abs() < 1e-3);
         assert!((p(1.0) - 1.0).abs() < 1e-6);
+    }
+
+    /// 仲間が 1 体までなら複製は必ず出る・6 体で出ない
+    #[test]
+    fn crowd_bds() {
+        assert_eq!((super::crowded(0), super::crowded(1), super::crowded(6), super::crowded(9)), (0.0, 0.0, 1.0, 1.0));
+        assert!((1..6).all(|n| super::crowded(n) < super::crowded(n + 1)));
     }
 
     #[test]

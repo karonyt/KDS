@@ -4466,7 +4466,8 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
         let hw = fw.min(1.0) * 0.5 - 0.01;
         let lava = physics::in_lava(terrain, shared, mob.pos)
             || [(-hw, -hw), (-hw, hw), (hw, -hw), (hw, hw)].iter().any(|&(dx, dz)| physics::in_lava(terrain, shared, [mob.pos[0] + dx, mob.pos[1] + 0.01, mob.pos[2] + dz]))
-            || matches!(cauldron, Some((_, true)));
+            || matches!(cauldron, Some((_, true)))
+            || (!d.fire_immune && d.vehicle.is_none() && physics::body_lava(terrain, shared, mob.pos, hw, fh, 0.4));
         // この tick に着いたときの、落ちた高さ（crops.rs）
         let mut fell = 0.0f32;
         // 眠っている村人は体を動かさない（ベッドの上 +0.6 に浮いたまま。vlife.rs の sleep_pose）
@@ -4911,6 +4912,10 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
                         camp &= matches!(k, Some(crate::game::survival::Kind::Campfire(_)));
                     }
                 }
+            }
+            // 頭の先だけが溶岩に触れている（溶岩の傷は無く、火の傷だけ。body_lava）
+            if d.vehicle.is_none() && mob.stand.is_none() && physics::body_lava(terrain, shared, mob.pos, hw, fh, 0.001) {
+                (fire, camp) = (fire.max(1.0), false);
             }
             // ボート・トロッコは焚き火では傷まない（BDS 1.26.70.3 12/24 bp/KaroSt2: 110 tick 乗せても残る。前は 60 tick で壊れた）
             if fire > 0.0 && camp && mob.stand.is_some() {
