@@ -8,7 +8,7 @@ pub(super) fn register<'js>(ctx: &Ctx<'js>, o: &Object<'js>, p: &Pk) -> Result<(
     o.set(
         "script_event",
         Function::new(ctx.clone(), |id: String, msg: String| {
-            st(|s| s.queue.push(crate::script::Ev::ScriptEvent { id, msg, source: None }));
+            st(|s| s.queue.push(crate::script::Ev::ScriptEvent { id, msg, source: Default::default() }));
         })?,
     )?;
     o.set(

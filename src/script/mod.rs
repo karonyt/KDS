@@ -233,15 +233,72 @@ pub(crate) const EMITTED: &[&str] = &[
 ];
 
 /// ゲームからスクリプトへ渡す出来事（tick でまとめて渡す）
+/// コマンドの出どころ（scriptevent の sourceType・sourceEntity・initiator・sourceBlock と、独自コマンドの CustomCommandOrigin）。
+/// BDS 1.26.70.3（12/26 KaroNp1。#1652）: NPC の会話（ボタン・開いた・閉じた）から直接 → NPCDialogue・その NPC・押した人。
+/// コマンドブロックから直接 → Block・そのブロック。それ以外と、間に execute が入ったとき → 実行者がいれば Entity（initiator は無し）、いなければ Server
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Source {
+    pub entity: Option<String>,
+    pub player: bool,
+    pub npc_by: Option<String>,
+    pub block: Option<([i32; 3], i32)>,
+}
+
+impl Source {
+    fn json(&self) -> serde_json::Value {
+        let ty = match self {
+            Source { npc_by: Some(_), .. } => "NPCDialogue",
+            Source { entity: Some(_), .. } => "Entity",
+            Source { block: Some(_), .. } => "Block",
+            _ => "Server",
+        };
+        serde_json::json!({"type": ty, "source": self.entity, "player": self.player, "by": self.npc_by, "block": self.block.map(|(p, d)| [p[0], p[1], p[2], d])})
+    }
+}
+
+/// 次に動かす行が、execute などを挟まずに来た所
+#[derive(Clone, Copy)]
+pub enum Direct {
+    /// NPC の会話（NPC の番号・押した人の番号）
+    Npc(u64, u64),
+    Block([i32; 3], i32),
+}
+
+thread_local! {
+    static DIRECT: std::cell::Cell<Option<Direct>> = const { std::cell::Cell::new(None) };
+}
+
+/// run_line の直前に置き、終わったら None にする（command_block.rs・commands::tick）
+pub fn set_direct(d: Option<Direct>) {
+    DIRECT.with(|c| c.set(d));
+}
+
+/// コマンドの出どころ。印（DIRECT）は 1 回で消す（この先で動くスクリプトが打ったコマンドに付かないように）
+fn source_of(w: &commands::W, ctx: &commands::Ctx) -> Source {
+    let direct = DIRECT.with(|c| if w.depth == 0 { c.take() } else { None });
+    let pid = |rt: u64| st(|st| st.id_of.get(&rt).cloned()).flatten();
+    match ctx.executor {
+        Some(Ent::Player(c)) => Source { entity: w.sessions.get(&c).and_then(|s| pid(s.runtime_id)), player: true, ..Default::default() },
+        Some(Ent::Mob(r)) | Some(Ent::Item(r)) | Some(Ent::Proj(r)) => {
+            let npc_by = match direct {
+                Some(Direct::Npc(n, by)) if n == r => pid(by),
+                _ => None,
+            };
+            Source { entity: Some(r.to_string()), npc_by, ..Default::default() }
+        }
+        None => Source { block: match direct { Some(Direct::Block(p, d)) => Some((p, d)), _ => None }, ..Default::default() },
+    }
+}
+
 pub(crate) enum Ev {
     Join { id: String, name: String },
     Spawn { id: String, initial: bool },
     Leave { id: String, name: String },
     Chat { rid: u64, id: String, name: String, xuid: String, msg: String },
-    ScriptEvent { id: String, msg: String, source: Option<String> },
+    ScriptEvent { id: String, msg: String, source: Source },
     Form { form: u32, data: Option<String>, cancel: i32 },
     /// 文脈の中で打たれた独自コマンド（入れ子になったので後で動かす）
-    Cmd { pack: usize, name: String, source: Option<String>, line: String },
+    Cmd { pack: usize, name: String, source: Source, line: String },
     /// A イベントの after（events.rs が積む。名前と JSON をそのまま __karo_emit へ）
     Js { name: &'static str, json: String },
 }
@@ -1015,7 +1072,7 @@ fn dispatch(eng: &mut Engine, ev: Ev) {
             }
         }
         Ev::ScriptEvent { id, msg, source } => {
-            emit_all(eng, "scriptEvent", &serde_json::json!({"id": id, "message": msg, "source": source}).to_string());
+            emit_all(eng, "scriptEvent", &serde_json::json!({"id": id, "message": msg, "src": source.json()}).to_string());
         }
         Ev::Form { form, data, cancel } => {
             let Some((pack, _)) = st(|s| s.forms.remove(&form)).flatten() else { return };
@@ -1036,7 +1093,7 @@ fn dispatch(eng: &mut Engine, ev: Ev) {
         Ev::Cmd { pack, name, source, line } => {
             if let Some(p) = eng.packs.get(pack) {
                 p.ctx.with(|ctx| {
-                    run_cmd_js(&ctx, &p.name, &name, source.as_deref(), &line);
+                    run_cmd_js(&ctx, &p.name, &name, &source, &line);
                     drain(&ctx, &p.name);
                 });
             }
@@ -1044,10 +1101,10 @@ fn dispatch(eng: &mut Engine, ev: Ev) {
     }
 }
 
-fn run_cmd_js(ctx: &Ctx, pack: &str, name: &str, source: Option<&str>, line: &str) -> Option<(i32, String)> {
+fn run_cmd_js(ctx: &Ctx, pack: &str, name: &str, source: &Source, line: &str) -> Option<(i32, String)> {
     let f: Function = ctx.globals().get("__karo_cmd").ok()?;
     watch(Duration::from_secs(10));
-    let r = f.call::<_, String>((name, source.unwrap_or(""), line));
+    let r = f.call::<_, String>((name, source.json().to_string(), line));
     unwatch();
     match r {
         Ok(s) => serde_json::from_str::<(i32, String)>(&s).ok(),
@@ -1186,11 +1243,7 @@ pub fn on_scriptevent(w: &commands::W, ctx: &commands::Ctx, rest: &str) -> bool 
     }
     let rest = rest.trim();
     let (id, msg) = rest.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim_start())).unwrap_or((rest, ""));
-    let source = match ctx.executor {
-        Some(Ent::Player(c)) => w.sessions.get(&c).and_then(|s| st(|st| st.id_of.get(&s.runtime_id).cloned()).flatten()),
-        Some(Ent::Mob(r)) | Some(Ent::Item(r)) | Some(Ent::Proj(r)) => Some(r.to_string()),
-        None => None,
-    };
+    let source = source_of(w, ctx);
     st(|st| st.queue.push(Ev::ScriptEvent { id: id.to_string(), msg: msg.to_string(), source }));
     true
 }
@@ -1227,10 +1280,7 @@ pub fn custom_command(w: &mut commands::W, ctx: &commands::Ctx, word: &str, rest
         o.err("commands.generic.error.permissions", vec![full]);
         return Some(());
     }
-    let source = match ctx.executor {
-        Some(Ent::Player(c)) => w.sessions.get(&c).and_then(|s| st(|st| st.id_of.get(&s.runtime_id).cloned()).flatten()),
-        _ => None,
-    };
+    let source = source_of(w, ctx);
     eprintln!("script: 独自コマンド /{full} {rest}");
     let _g = set_host(host_from_w(w));
     let res = ENGINE.with(|e| {
@@ -1238,7 +1288,7 @@ pub fn custom_command(w: &mut commands::W, ctx: &commands::Ctx, word: &str, rest
         let eng = g.as_ref()?;
         let p = eng.packs.get(pack)?;
         Some(p.ctx.with(|c| {
-            let r = run_cmd_js(&c, &p.name, &full, source.as_deref(), rest);
+            let r = run_cmd_js(&c, &p.name, &full, &source, rest);
             drain(&c, &p.name);
             r
         }))

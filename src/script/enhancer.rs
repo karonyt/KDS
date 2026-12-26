@@ -43,8 +43,8 @@ pub(crate) fn on_join(s: &Session, q: &mut Vec<super::Ev>) {
     let xuid = &s.identity.xuid;
     // pfid: BDS のログはオンラインのときだけ PlayFab の ID が入る
     let pfid = if s.identity.authenticated { cd_str(s, "PlayFabId") } else { String::new() };
-    q.push(super::Ev::ScriptEvent { id: "system:on_join".into(), msg: format!("{name}|{xuid}"), source: None });
-    q.push(super::Ev::ScriptEvent { id: "system:on_spawn".into(), msg: format!("{name}|{xuid}|{pfid}"), source: None });
+    q.push(super::Ev::ScriptEvent { id: "system:on_join".into(), msg: format!("{name}|{xuid}"), source: Default::default() });
+    q.push(super::Ev::ScriptEvent { id: "system:on_spawn".into(), msg: format!("{name}|{xuid}|{pfid}"), source: Default::default() });
 }
 
 pub(crate) fn log_time() -> String {
@@ -85,7 +85,7 @@ fn script_id(s: &Session) -> String {
 }
 
 fn push_event(id: &str, msg: String) -> Option<()> {
-    super::st(|st| st.queue.push(super::Ev::ScriptEvent { id: id.into(), msg, source: None }))
+    super::st(|st| st.queue.push(super::Ev::ScriptEvent { id: id.into(), msg, source: Default::default() }))
 }
 
 /// コマンドの返事を文字にする（BDS の en_US の文）

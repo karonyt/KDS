@@ -3467,7 +3467,7 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         return;
     }
     let mut w = W { sessions, shared, ents, out, rng, tick, depth: 0, ran: 0 };
-    for (who, line) in bp_cmds {
+    for (who, line, by) in bp_cmds {
         let (executor, pos, rot, dim, name) = match who {
             Some(super::mobs::custom::Id::M(r)) => match w.ents.mobs.list.get(&r) {
                 Some(m) => (Some(Ent::Mob(r)), [m.pos[0] as f64, m.pos[1] as f64, m.pos[2] as f64], [m.yaw, m.pitch], m.dim, m.name.clone().unwrap_or_else(|| m.def().id.clone())),
@@ -3483,7 +3483,12 @@ pub fn tick(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
         let mut o = Out::default();
         let _d = super::dim::enter(dim);
         crate::script::kevents_text::mark("Entity");
+        crate::script::set_direct(match (ctx.executor, by) {
+            (Some(Ent::Mob(n)), Some(by)) => Some(crate::script::Direct::Npc(n, by)),
+            _ => None,
+        });
         run_line(&mut w, &ctx, line.trim_start_matches('/'), &mut o);
+        crate::script::set_direct(None);
     }
     if !tick_fns.is_empty() {
         let spawn = shared.ws.world_spawn.lock().unwrap().map(|p| [p[0] as f64 + 0.5, p[1] as f64, p[2] as f64 + 0.5]).unwrap_or([0.0; 3]);

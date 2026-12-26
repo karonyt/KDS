@@ -286,11 +286,11 @@ thread_local! {
     pub static DEFER: RefCell<Vec<(Id, String, Option<Id>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// queue_command の溜まり（実行者のモブ, 行）。commands::tick が取り出す
-static CMDS: std::sync::Mutex<Vec<(Option<Id>, String)>> = std::sync::Mutex::new(Vec::new());
+/// queue_command の溜まり（実行者のモブ, 行, NPC の会話なら押した人の番号）。commands::tick が取り出す
+static CMDS: std::sync::Mutex<Vec<(Option<Id>, String, Option<u64>)>> = std::sync::Mutex::new(Vec::new());
 
 /// queue_command・アニメーションのコマンドを全部取り出す（commands::tick から）
-pub fn take_commands() -> Vec<(Option<Id>, String)> {
+pub fn take_commands() -> Vec<(Option<Id>, String, Option<u64>)> {
     let mut g = CMDS.lock().unwrap();
     if g.is_empty() {
         return vec![];
@@ -302,10 +302,18 @@ pub fn queue_cmd_pub(who: Option<Id>, line: &str) {
     queue_cmd(who, line)
 }
 
+/// NPC の会話のコマンド（ボタン・開いた・閉じた）。実行者は NPC、by は押した人の番号（スクリプトの initiator になる）
+pub fn queue_npc_cmd(npc: u64, by: u64, line: &str) {
+    let mut g = CMDS.lock().unwrap();
+    if g.len() < 4096 {
+        g.push((Some(Id::M(npc)), line.to_string(), Some(by)));
+    }
+}
+
 fn queue_cmd(who: Option<Id>, line: &str) {
     let mut g = CMDS.lock().unwrap();
     if g.len() < 4096 {
-        g.push((who, line.to_string()));
+        g.push((who, line.to_string(), None));
     }
 }
 

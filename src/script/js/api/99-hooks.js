@@ -72,8 +72,8 @@
                 return ev.cancel ? 1 : 0;
             }
             case "scriptEvent": {
-                const src = a.source ? entityOf(a.source, "player") : undefined;
-                SA.scriptEventReceive._fire({ id: a.id, message: a.message, sourceEntity: src, initiator: src, sourceType: src ? "Entity" : "Server" },
+                const o = cmdSource(a.src);
+                SA.scriptEventReceive._fire({ id: a.id, message: a.message, sourceEntity: o.src, initiator: o.by, sourceType: o.type, sourceBlock: o.block },
                     (o) => !o?.namespaces || o.namespaces.includes(a.id.split(":")[0]));
                 return 0;
             }

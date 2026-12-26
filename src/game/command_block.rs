@@ -823,7 +823,9 @@ fn exec_one(_c: &BCtx, g: &mut CbWorld, w: &mut W, p: [i32; 3], now: u64) -> boo
         w.depth = 0;
         w.ran = 0;
         crate::script::kevents_text::mark("CommandBlock");
+        crate::script::set_direct(Some(crate::script::Direct::Block(p, ctx.dim)));
         commands::run_line(w, &ctx, &before.command, &mut o);
+        crate::script::set_direct(None);
     }
     let took = t0.elapsed();
     if took >= HEAVY && now >= g.heavy_logged.get(&p).copied().unwrap_or(0) {

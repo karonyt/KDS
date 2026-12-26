@@ -358,7 +358,7 @@ pub fn on_request(
         let who = &s.identity.display_name;
         let who = if who.contains(' ') { format!("\"{who}\"") } else { who.to_string() };
         for l in run {
-            super::custom::queue_cmd_pub(Some(super::custom::Id::M(npc)), &l.replace("@initiator", &who));
+            super::custom::queue_npc_cmd(npc, s.runtime_id, &l.replace("@initiator", &who));
         }
     }
 }

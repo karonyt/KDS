@@ -217,7 +217,7 @@ pub fn on_request(player_rt: u64, player_name: &str, npc: u64, req: u8, action: 
     let who = if player_name.contains(' ') { format!("\"{player_name}\"") } else { player_name.to_string() };
     let run = |lines: &[String]| {
         for l in lines {
-            super::mobs::custom::queue_cmd_pub(Some(super::mobs::custom::Id::M(npc)), &l.replace("@initiator", &who));
+            super::mobs::custom::queue_npc_cmd(npc, player_rt, &l.replace("@initiator", &who));
         }
     };
     match req {

@@ -199,8 +199,14 @@
         }
     }
     // 独自コマンドを動かす → [状態, 文]（状態 0 成功・1 失敗・2 引数が読めない）
-    function runCustom(c, name, src, rest, dim) {
-        const origin = new CustomCommandOrigin(src, src ? "Entity" : "Server");
+    // Rust の Source（script/mod.rs）→ 出どころ。まだ触っていない NPC・モブも、プレイヤーと取り違えない（#1652）
+    function cmdSource(a) {
+        const b = a?.block;
+        return { type: a?.type ?? "Server", src: a?.source ? entityOf(a.source, a.player ? "player" : undefined) : undefined, by: a?.by ? entityOf(a.by, "player") : undefined,
+            block: b ? dims[b[3]]?.getBlock({ x: b[0], y: b[1], z: b[2] }) : undefined };
+    }
+    function runCustom(c, name, src, rest, dim, o) {
+        const origin = new CustomCommandOrigin(src, o?.type ?? (src ? "Entity" : "Server"), o?.by, o?.block);
         const full = rest ? `${name} ${rest}` : name;
         const off = name.length + 1;
         const toks = tokenize(rest).map((x) => ({ t: x.t, at: x.at + off, end: x.end + off }));
@@ -238,13 +244,13 @@
         const hit = [...commands.entries()].filter(([k]) => k.split(":")[1] === n);
         return hit.length === 1 ? hit[0] : [undefined, undefined];
     }
-    g.__karo_cmd = function (name, sourceId, line) {
+    g.__karo_cmd = function (name, source, line) {
         const [full, c] = findCommand(name);
         if (!c) return JSON.stringify([1, `commands.generic.unknown`]);
-        const src = sourceId ? entityOf(sourceId, "player") : undefined;
-        const dim = src?.isValid ? dimIndex(src.dimension.id) : 0;
+        const o = cmdSource(JSON.parse(source)), src = o.src;
+        const dim = src?.isValid ? dimIndex(src.dimension.id) : (o.block ? dimIndex(o.block.dimension.id) : 0);
         try {
-            return JSON.stringify(runCustom(c, full, src, String(line ?? ""), dim));
+            return JSON.stringify(runCustom(c, full, src, String(line ?? ""), dim, o));
         } catch (e) {
             console.error(`[custom command ${name}]`, e);
             return JSON.stringify([1, String(e?.message ?? e)]);
