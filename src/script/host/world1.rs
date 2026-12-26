@@ -9,7 +9,7 @@ use super::*;
 use crate::game::ticking::kind;
 use serde_json::json;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 type J = serde_json::Value;
 
 /// JS の時間切れ（mod.rs の interrupt handler が立てる）
@@ -89,7 +89,6 @@ fn rule_json(v: crate::game::survival::RuleValue) -> serde_json::Value {
 pub(crate) fn tick(w: &mut W) {
     use crate::script::events::{after, before, wants};
     super::blockcomp::tick(w);
-    trip_wire(w);
     // 前の tick に時間切れで止めた JS があれば watchdogTerminate（止めるのは JS の実行だけで、サーバーは止めない）
     if WATCHDOG.swap(false, std::sync::atomic::Ordering::Relaxed) {
         let b = bit("SystemBeforeEvents.watchdogTerminate");
@@ -809,32 +808,14 @@ pub(crate) fn redstone_sound(shared: &crate::game::session::Shared, dim: i32, na
     }
 }
 
-/// tripWireTrip: プレイヤーの足がトリップワイヤーに入った tick に出す（モブ・アイテムはまだ見ない）
-fn trip_wire(w: &mut W) {
-    thread_local! {
-        static ON: RefCell<HashSet<(i32, [i32; 3])>> = RefCell::new(HashSet::new());
-    }
-    let b = bit("WorldAfterEvents.tripWireTrip");
-    if !crate::script::events::wants(b) {
-        return;
-    }
-    let sh = w.shared;
-    let mut now: HashSet<(i32, [i32; 3])> = HashSet::new();
-    let mut srcs: HashMap<(i32, [i32; 3]), Vec<J>> = HashMap::new();
-    for s in w.sessions.values().filter(|s| s.state == crate::game::session::State::InGame && !s.dead) {
-        let feet = [s.position[0].floor() as i32, (s.position[1] - 1.62 + 0.01).floor() as i32, s.position[2].floor() as i32];
-        let Some(rid) = sh.world_in(s.dim).and_then(|wd| wd.block_at(feet, &sh.blocks, sh.air, sh.fallback_block)) else { continue };
-        if crate::game::blocks::state::name(&sh.blocks, rid) != "minecraft:trip_wire" {
-            continue;
-        }
-        now.insert((s.dim, feet));
-        srcs.entry((s.dim, feet)).or_default().push(crate::script::events::pdesc(s));
-    }
-    let old = ON.with(|o| std::mem::replace(&mut *o.borrow_mut(), now.clone()));
-    for k in now.difference(&old) {
-        let rid = sh.world_in(k.0).and_then(|wd| wd.block_at(k.1, &sh.blocks, sh.air, sh.fallback_block)).unwrap_or(0);
-        crate::script::events::after(b, json!({ "block": crate::script::events::bdesc(sh, k.0, k.1, rid), "on": true, "src": srcs.remove(k).unwrap_or_default() }));
-    }
+/// tripWireTrip を購読しているか
+pub(crate) fn wants_trip() -> bool {
+    crate::script::events::wants(bit("WorldAfterEvents.tripWireTrip"))
+}
+
+/// tripWireTrip: 糸が踏まれた（src = かかっている物）・離れた（src なし）。isPowered はどちらも true（BDS 1.26.70.3 12/26 par/bp/KaroTw1）
+pub(crate) fn trip_wire(shared: &crate::game::session::Shared, dim: i32, p: [i32; 3], rid: u32, src: Vec<J>) {
+    crate::script::events::after(bit("WorldAfterEvents.tripWireTrip"), json!({ "block": crate::script::events::bdesc(shared, dim, p, rid), "on": true, "src": src }));
 }
 
 // ---- world.getPackSettings（manifest.json の settings の既定値。プレイヤーが変えた値は ServerBoundPackSettingChange で直す） ----

@@ -1755,7 +1755,7 @@ fn is_wall(c: &Ctx, rid: u32) -> bool {
 }
 fn is_thin(c: &Ctx, rid: u32) -> bool {
     let n = c.name(rid);
-    state::has(&c.shared.blocks, rid, "minecraft:connection_north") && !is_fence(n) && !matches!(n, "fire" | "soul_fire" | "chorus_plant")
+    state::has(&c.shared.blocks, rid, "minecraft:connection_north") && !is_fence(n) && !matches!(n, "fire" | "soul_fire" | "chorus_plant" | "trip_wire")
 }
 
 /// 隣のブロックで形が決まる物（塀・板ガラス・鉄格子・柵・柵のゲートと、階段の角。階段も BDS 1.26.70.3 12/24 bp/KaroVh1 で、コマンド・
@@ -1763,7 +1763,7 @@ fn is_thin(c: &Ctx, rid: u32) -> bool {
 /// コーラスの茎も（BDS 1.26.70.3 12/25 bp/KaroShpA: setPermutation でも /setblock でも、エンドストーンの上の茎は置いた時点で下とつながっていた）
 pub fn shape_by_neighbours(c: &Ctx, rid: u32) -> bool {
     let n = c.name(rid);
-    is_wall(c, rid) || is_fence(n) || is_thin(c, rid) || n.ends_with("fence_gate") || n == "chorus_plant" || state::has(&c.shared.blocks, rid, "minecraft:corner")
+    is_wall(c, rid) || is_fence(n) || is_thin(c, rid) || n.ends_with("fence_gate") || matches!(n, "chorus_plant" | "trip_wire") || state::has(&c.shared.blocks, rid, "minecraft:corner")
 }
 
 /// 柵・板ガラス・塀・階段・柵のゲートの、隣で決まる状態を計算し直す。
@@ -1814,6 +1814,24 @@ pub fn derive(c: &Ctx, p: [i32; 3], rid: u32) -> u32 {
             let sn = c.name(c.get(side(p, f)));
             ch.push((k, V::B(sn == "chorus_plant" || sn == "chorus_flower" || (f == 0 && sn == "end_stone"))));
         }
+        return c.set(rid, &ch);
+    }
+    // 糸: 隣の糸と、こちらを向いたフックへ（BDS 1.26.70.3 12/26 bp/KaroSt9: 石にはつながらない。前は板ガラスと同じに見ていて、
+    // 見た目だけでなく、モブが糸に引っかかって落ちなかった）
+    if n == "trip_wire" {
+        // (状態, 面, その面にあるフックがこちらを向く direction)
+        let ch: Vec<(&str, V)> = [("minecraft:connection_north", 2u8, 0), ("minecraft:connection_east", 5, 1), ("minecraft:connection_south", 3, 2), ("minecraft:connection_west", 4, 3)]
+            .into_iter()
+            .map(|(k, f, toward)| {
+                let sb = c.get(side(p, f));
+                let on = match c.name(sb) {
+                    "trip_wire" => true,
+                    "tripwire_hook" => c.i(sb, "direction") == Some(toward),
+                    _ => false,
+                };
+                (k, V::B(on))
+            })
+            .collect();
         return c.set(rid, &ch);
     }
     let fence = is_fence(n);

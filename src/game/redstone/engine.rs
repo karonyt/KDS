@@ -20,7 +20,7 @@
 //! 線は触った線のつながり（網）だけを、強さの段ごとに一度で計算する（同じ線を何度も更新しない）。
 //! 1 tick の仕事の上限 `MAX_WORK` を超えたら残りを次の eval へ回す。
 
-use super::kind::{opp, side, Plate, Table, BREAKS, HAS_BE, HONEY, HORIZ, IMMOVABLE, JUKEBOX, K, LIQUID, MEASURABLE, P, SLIME};
+use super::kind::{self, opp, side, Plate, Table, Trip, BREAKS, HAS_BE, HONEY, HORIZ, IMMOVABLE, JUKEBOX, K, LIQUID, MEASURABLE, P, SLIME};
 use crate::data::Blocks;
 use crate::game::blocks::state::{self, V};
 use crate::proto::nbt::{Compound, Value};
@@ -29,6 +29,8 @@ use super::repeater::{Rep, SETTLE};
 use std::collections::{BTreeMap, VecDeque};
 
 mod piston;
+mod tripwire;
+pub use tripwire::WIRE_TOP;
 
 /// 1 tick の仕事（触った位置を調べる・線を計算する・部品を評価する、の数）の上限
 pub const MAX_WORK: usize = 10_000;
@@ -69,6 +71,9 @@ pub trait World {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fx {
     Sound(&'static str, P, i32),
+    /// トリップワイヤーのフックの音（ブロックの下から 0.1）・糸から離れた
+    Trip(&'static str, P, i32),
+    TripOff(P),
     /// BlockActorData を送る（ワールドへは書かない。書くものは set_be で別に書く）
     Be(P, Compound),
     /// コマンドブロックの信号
@@ -125,12 +130,15 @@ enum Task {
     Tnt(P),
     /// 的ブロックの信号を切る
     TargetOff(P),
+    /// 踏まれている糸を見直す・フックの線を計算し直す（tripwire.rs）
+    Trip(P),
+    Hook(P),
 }
 
 impl Task {
     fn pos(&self) -> P {
         match self {
-            Task::Shape(p) | Task::ObsOn(p) | Task::ObsOff(p) | Task::Seen(p) | Task::LampOff(p) | Task::LampOn(p) | Task::Fire(p) | Task::Bulb(p, _) | Task::ObsPiston(p, _) | Task::LampOffFront(p) | Task::Piston(p) | Task::Plate(p) | Task::Tnt(p) | Task::TargetOff(p) => *p,
+            Task::Shape(p) | Task::ObsOn(p) | Task::ObsOff(p) | Task::Seen(p) | Task::LampOff(p) | Task::LampOn(p) | Task::Fire(p) | Task::Bulb(p, _) | Task::ObsPiston(p, _) | Task::LampOffFront(p) | Task::Piston(p) | Task::Plate(p) | Task::Tnt(p) | Task::TargetOff(p) | Task::Trip(p) | Task::Hook(p) => *p,
         }
     }
 
@@ -249,6 +257,11 @@ pub struct Engine {
     plates: HashMap<P, u64>,
     /// 感圧板の上に乗っている数（最後に見た tick の）
     plate_counts: HashMap<P, (u32, u32)>,
+    /// 踏まれていて見直しの予約がある糸・いま体がかかっている糸（tripwire.rs）
+    trips: HashSet<P>,
+    trip_now: HashSet<P>,
+    /// 糸が置かれた（動かないモブの覚えを捨てる。mod.rs）
+    pub trip_dirty: bool,
     /// 日照センサー
     pub daylight: HashSet<P>,
     /// 当たった的ブロック（位置 → (強さ, 切れる tick)）
@@ -876,6 +889,7 @@ impl Engine {
         }
         self.after_change(t, w, p, old, new, false);
         self.piston_lost(t, w, p, old, new);
+        self.trip_placed(t, w, p, old, new);
     }
 
     /// スクリプトの番に起きた変化。その番は回路の番より後なので、受け取るのは次の tick（now）になるが、変わったのは 1 つ前の tick。
@@ -1011,6 +1025,8 @@ impl Engine {
                 }
             }
             Task::Plate(p) => self.plate_check(t, w, p),
+            Task::Trip(p) => self.trip_check(t, w, p),
+            Task::Hook(p) => self.hook_check(t, w, p),
             Task::Tnt(p) => w.fx(Fx::Explode(p)),
             Task::TargetOff(p) => {
                 if self.target_on.get(&p).is_some_and(|x| x.1 <= now) {
@@ -2458,6 +2474,8 @@ impl Engine {
                     Task::Fire(p) => row("fire", p, b, &at),
                     Task::Bulb(p, on) => row(if *on { "bulbon" } else { "bulboff" }, p, b, &at),
                     Task::Plate(p) => row("plate", p, b, &at),
+                    Task::Trip(p) => row("trip", p, b, &at),
+                    Task::Hook(p) => row("hook", p, b, &at),
                     Task::Shape(p) => row("shape", p, b, &at),
                     _ => {}
                 }
@@ -2527,6 +2545,11 @@ impl Engine {
                 "fire" => Task::Fire(p),
                 "bulbon" | "bulboff" => Task::Bulb(p, f[0] == "bulbon"),
                 "plate" => Task::Plate(p),
+                "trip" => {
+                    self.trips.insert(p);
+                    Task::Trip(p)
+                }
+                "hook" => Task::Hook(p),
                 "tnt" => Task::Tnt(p),
                 "obson" => {
                     self.obs_pending.insert(p);

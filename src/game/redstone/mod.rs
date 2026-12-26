@@ -99,6 +99,123 @@ pub fn consumer_powered(dim: i32, p: P) -> bool {
 /// 飛び道具が当たった的ブロック（次元, 位置, 強さ, tick 数）。次の回路の tick で engine へ渡す
 static TARGET_HITS: Mutex<Vec<(i32, P, u8, u64)>> = Mutex::new(Vec::new());
 
+/// 人が壊した・爆発で消えた糸（次元, 位置, ハサミか）。次の回路の tick で engine へ渡す（engine/tripwire.rs）
+static TRIP_CUTS: Mutex<Vec<(i32, P, bool)>> = Mutex::new(Vec::new());
+
+/// 糸なら書いておく（players.rs の壊した所・mobs の explode から）
+pub fn trip_cut(shared: &Shared, dim: i32, p: P, old: u32, shears: bool) {
+    if state::name(&shared.blocks, old) == "minecraft:trip_wire" {
+        if let Ok(mut v) = TRIP_CUTS.lock() {
+            v.push((dim, p, shears));
+        }
+    }
+}
+
+/// 動かない物がかかっている糸の覚え（次元ごと: 番号 → (位置, 糸)）
+static TRIP_SEEN: Mutex<Vec<(i32, kind::Map<u64, ([f32; 3], Vec<P>)>)>> = Mutex::new(Vec::new());
+
+/// 体の箱（底の真ん中 at・幅・高さ）がかかっている糸
+fn trip_cells(t: &Table, w: &mut Wd, at: [f32; 3], wide: f32, tall: f32) -> Vec<P> {
+    let r = (wide / 2.0 - 1e-4).max(0.0);
+    let mut v = vec![];
+    for y in at[1].floor() as i32..=(at[1] + tall).floor() as i32 {
+        if at[1] >= y as f32 + engine::WIRE_TOP || at[1] + tall <= y as f32 {
+            continue;
+        }
+        for x in (at[0] - r).floor() as i32..=(at[0] + r).floor() as i32 {
+            for z in (at[2] - r).floor() as i32..=(at[2] + r).floor() as i32 {
+                if matches!(t.trip(w.get([x, y, z])), Some(kind::Trip::Wire { .. })) {
+                    v.push([x, y, z]);
+                }
+            }
+        }
+    }
+    v
+}
+
+/// 糸を踏んでいる物を集めて、回路へ渡す。人は毎 tick、ほかは 2 tick に 1 回見る（動いていない物は覚えを使う）
+fn trips(g: &mut Glue, t: &Table, w: &mut Wd, sessions: &HashMap<ConnId, Session>, ents: &Entities, shared: &Shared, d: i32, now: u64) {
+    let cuts: Vec<(P, bool)> = TRIP_CUTS.lock().map(|mut v| {
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *v).into_iter().partition(|x| x.0 == d);
+        *v = rest;
+        mine.into_iter().map(|x| (x.1, x.2)).collect()
+    }).unwrap_or_default();
+    for (p, shears) in cuts {
+        g.e.trip_cut(t, w, p, shears, now);
+    }
+    let Ok(mut all) = TRIP_SEEN.lock() else { return };
+    let i = all.iter().position(|x| x.0 == d).unwrap_or_else(|| {
+        all.push((d, Default::default()));
+        all.len() - 1
+    });
+    let seen = &mut all[i].1;
+    if std::mem::take(&mut g.e.trip_dirty) {
+        seen.clear();
+    }
+    if now % 2 == 0 {
+        let mut next: kind::Map<u64, ([f32; 3], Vec<P>)> = Default::default();
+        let mut look = |w: &mut Wd, id: u64, at: [f32; 3], wide: f32, tall: f32| {
+            let v = match seen.remove(&id) {
+                Some((was, v)) if was == at => v,
+                _ => trip_cells(t, w, at, wide, tall),
+            };
+            next.insert(id, (at, v));
+        };
+        for m in ents.mobs.list.values() {
+            if m.dim == d && m.hang.is_none() && !matches!(m.def().id.as_str(), "minecraft:xp_orb" | "minecraft:lightning_bolt") {
+                let (wide, tall) = m.size();
+                look(w, m.rid, [m.pos[0], m.pos[1] - m.base_off(), m.pos[2]], wide, tall);
+            }
+        }
+        for it in ents.items.values().filter(|i| i.dim == d) {
+            look(w, it.rid, [it.pos[0], it.pos[1] - super::entities::ITEM_HALF, it.pos[2]], 0.25, 0.25);
+        }
+        *seen = next;
+    }
+    // 速い物・すぐ消える物は毎 tick 見る。投げた物は当たった tick に消えるので、次に進む分も見る（途中にブロックがあればそこまで）
+    let mut quick: Vec<(u64, Vec<P>)> = vec![];
+    for (id, at, vel, wide) in ents.mobs.wire_steppers(d) {
+        let far = vel.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        let n = (far / 0.2).ceil().clamp(0.0, 40.0) as i32;
+        let mut v: Vec<P> = vec![];
+        for i in 0..=n {
+            let k = if n == 0 { 0.0 } else { i as f32 / n as f32 };
+            let q = [at[0] + vel[0] * k, at[1] + vel[1] * k, at[2] + vel[2] * k];
+            let r = w.get(q.map(|x| x.floor() as i32));
+            if i > 0 && r != t.air && t.trip(r).is_none() {
+                break;
+            }
+            for c in trip_cells(t, w, q, wide, wide) {
+                if !v.contains(&c) {
+                    v.push(c);
+                }
+            }
+        }
+        if !v.is_empty() {
+            quick.push((id, v));
+        }
+    }
+    let mut cells: kind::Set<P> = seen.values().flat_map(|x| x.1.iter().copied()).collect();
+    let walks = |s: &&Session| s.state == State::InGame && s.dim == d && !s.dead && s.game_mode != 6;
+    let foot = |s: &Session| [s.position[0], s.position[1] - 1.62, s.position[2]];
+    for s in sessions.values().filter(walks) {
+        cells.extend(trip_cells(t, w, foot(s), 0.6, 1.8));
+    }
+    cells.extend(quick.iter().flat_map(|x| x.1.iter().copied()));
+    cells.retain(|&p| w.active(p));
+    let begun = g.e.trips_tick(t, w, cells, now);
+    if begun.is_empty() || !crate::script::host::world1::wants_trip() {
+        return;
+    }
+    for p in begun {
+        let mut src: Vec<serde_json::Value> = sessions.values().filter(walks).filter(|s| trip_cells(t, w, foot(s), 0.6, 1.8).contains(&p)).map(crate::script::events::pdesc).collect();
+        for id in all[i].1.iter().filter(|x| x.1 .1.contains(&p)).map(|x| x.0).chain(quick.iter().filter(|x| x.1.contains(&p)).map(|x| &x.0)) {
+            src.push(ents.mobs.list.get(id).map(crate::script::events::mdesc).unwrap_or_else(|| crate::script::events::target_desc(sessions, ents, *id)));
+        }
+        crate::script::host::world1::trip_wire(shared, d, p, w.get(p), src);
+    }
+}
+
 /// 飛び道具が的ブロックに当たった（mobs/arrows.rs・thrown.rs から）。hit = 当たった所（ブロックの面の上の位置）
 pub fn target_hit(dim: i32, p: P, hit: [f32; 3], arrow: bool) {
     let power = target_power(p, hit);
@@ -526,6 +643,7 @@ fn tick_dim(sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out: &mut 
                 crate::script::events::plate_pushed(src, shared, d, p, r, old, power);
             }
         }
+        trips(g, t, &mut w, sessions, ents, shared, d, now);
         // 3) 予約と回路（この tick に動き出すピストンの入れ物は、先に画面を閉じて中身を書かせる）
         let due = g.e.detach_due();
         if !due.is_empty() {
@@ -671,6 +789,14 @@ fn apply(c: &BCtx, sessions: &mut HashMap<ConnId, Session>, shared: &Shared, out
                 let pkt = if name == "fizz" || name.starts_with("piston.") || matches!(name, "activate" | "deactivate") { sound_corner(name, p, data) } else { super::blocks::sound(name, p, data) };
                 out.broadcast(sessions, &pkt, None);
                 crate::script::host::world1::redstone_sound(shared, super::dim::current(), name, p, data);
+            }
+            Fx::Trip(name, p, data) => out.broadcast(sessions, &super::blocks::sound_at(name, [p[0] as f32 + 0.5, p[1] as f32 + 0.1, p[2] as f32 + 0.5], data), None),
+            Fx::TripOff(p) => {
+                if crate::script::host::world1::wants_trip() {
+                    let d = super::dim::current();
+                    let rid = shared.world().and_then(|w| w.block_at(p, &shared.blocks, shared.air, shared.fallback_block)).unwrap_or(0);
+                    crate::script::host::world1::trip_wire(shared, d, p, rid, vec![]);
+                }
             }
             Fx::Be(p, be) => out.broadcast(sessions, &super::blocks::block_actor_data(p, &be), None),
             // コマンドブロック（今の次元。12/7 からネザー・エンドも）

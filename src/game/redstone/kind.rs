@@ -176,8 +176,18 @@ pub const NO_PULL: u16 = 1 << 14;
 /// ジュークボックス（再生中だけまわりへ信号 15。blocks/jukebox.rs の playing）
 pub const JUKEBOX: u16 = 1 << 15;
 
+/// トリップワイヤーの糸とフック（engine/tripwire.rs）
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Trip {
+    /// on = 踏まれている（powered_bit）・cut = ハサミの印（disarmed_bit）
+    Wire { on: bool, cut: bool },
+    /// dir = direction（0 南・1 西・2 北・3 東）・tied = つながっている（attached_bit）
+    Hook { dir: u8, tied: bool, on: bool },
+}
+
 pub struct Table {
     pub air: u32,
+    trips: HashMap<u32, Trip>,
     kinds: HashMap<u32, K>,
     flags: HashMap<u32, u16>,
     /// 線が向く（形がつながる）種類以外のブロック: ジュークボックス・トラップチェスト・避雷針・スカルクセンサー・立てた鐘（BDS 1.26.70.3 で測った）
@@ -293,6 +303,7 @@ fn measurable(n: &str) -> bool {
 impl Table {
     pub fn build(blocks: &Blocks, tables: &Tables, air: u32) -> Table {
         let mut kinds = HashMap::new();
+        let mut trips = HashMap::new();
         let mut flags = HashMap::new();
         let mut wire_link = std::collections::HashSet::new();
         for s in &blocks.states {
@@ -363,6 +374,11 @@ impl Table {
             };
             if k != K::Other {
                 kinds.insert(rid, k);
+            }
+            match n {
+                "trip_wire" => drop(trips.insert(rid, Trip::Wire { on: gi("powered_bit") != 0, cut: gi("disarmed_bit") != 0 })),
+                "tripwire_hook" => drop(trips.insert(rid, Trip::Hook { dir: gi("direction").clamp(0, 3) as u8, tied: gi("attached_bit") != 0, on: gi("powered_bit") != 0 })),
+                _ => {}
             }
             // 面の性質
             let props = tables.blocks.get(&rid);
@@ -482,12 +498,16 @@ impl Table {
                 flags.insert(rid, f);
             }
         }
-        Table { air, kinds, flags, wire_link }
+        Table { air, trips, kinds, flags, wire_link }
     }
 
     #[inline]
     pub fn kind(&self, rid: u32) -> K {
         self.kinds.get(&rid).copied().unwrap_or(K::Other)
+    }
+    #[inline]
+    pub fn trip(&self, rid: u32) -> Option<Trip> {
+        self.trips.get(&rid).copied()
     }
     /// 線が向くブロック（種類で決まらない分）
     #[inline]

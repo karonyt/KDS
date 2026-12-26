@@ -596,6 +596,7 @@ pub fn process(
                         }
                     }
                     // ブロックエンティティ・もう片方・支えの無くなったもの（src/game/blocks）
+                    super::redstone::trip_cut(shared, sessions[&id].dim, p, old, sessions[&id].inv.held().is_some_and(|h| shared.tables.name(h.id) == "minecraft:shears"));
                     super::blocks::broken(sessions, shared, p, old, survival, Some((id, by_silk)), &mut drops, out, ents, rng);
                     // 金のブロック・箱を壊すと、まわりのピグリンが怒る（mobs/piglin.rs）
                     if let Some(b) = shared.blocks.by_hash(old) {

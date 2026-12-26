@@ -322,7 +322,7 @@ pub(crate) fn conn_of(sh: &Shared, h: u32) -> Conn {
         Some(n) if n.ends_with("_fence") || n == "fence" => Conn::Fence(n != "nether_brick_fence"),
         Some(n) if n.ends_with("fence_gate") => Conn::Gate(matches!(crate::game::blocks::state::get_s(&sh.blocks, h, "minecraft:cardinal_direction"), Some("north" | "south") | None)),
         Some(_) if has("wall_post_bit") => Conn::Wall,
-        Some(n) if has("minecraft:connection_north") && !matches!(n, "fire" | "soul_fire" | "chorus_plant") => Conn::Thin,
+        Some(n) if has("minecraft:connection_north") && !matches!(n, "fire" | "soul_fire" | "chorus_plant" | "trip_wire") => Conn::Thin,
         Some(n) if n.ends_with("_stairs") => {
             let i = |k: &str| crate::game::blocks::state::get_i(&sh.blocks, h, k).unwrap_or(0);
             Conn::Stair(i("weirdo_direction") as u8 & 3, i("upside_down_bit") == 1)

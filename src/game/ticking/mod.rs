@@ -1172,7 +1172,7 @@ fn neighbour(tk: &mut Tk, q: [i32; 3], mut changed: [i32; 3]) {
                 // 支えの要らない物なので、壊れることはない。コマンドの分は cmd_blocks::reshape_changes）
                 let n = crate::game::blocks::state::short(&tk.sh.blocks, a);
                 let has = |k| crate::game::blocks::state::has(&tk.sh.blocks, a, k);
-                if n == "chorus_plant" {
+                if matches!(n, "chorus_plant" | "trip_wire") {
                     // コーラスの茎も置いた時点で隣とつながる（BDS 1.26.70.3 12/25・bp/KaroShpA。支えは、隣が変わった時に見る）
                     let d = crate::game::blocks::place::Ctx::new(tk.sh).map_or(a, |c| crate::game::blocks::place::derive(&c, q, a));
                     if d != a {

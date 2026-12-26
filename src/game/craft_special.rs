@@ -175,8 +175,22 @@ pub fn find(t: &Tables, grid: &[Cell]) -> Result<Special, String> {
         out.count = 1;
         out.stack_id = 0;
         let mut tag = out.nbt.clone().unwrap_or_default();
+        // BDS 1.26.70.3（12/26 bp/KaroUi1）: {Base, Damage: 0, Type: 0}。旗の中の情報を写し、模様の無い旗なら Patterns は付かない。
+        // BDS で作られて残っている Earth の盾 30 枚余りも Type つき。前は Type が無く、模様の無い旗で空の Patterns を付けていた
+        for k in ["Type", "Patterns", "BlockEntityVersion"] {
+            if let Some(v) = banner.nbt.as_ref().and_then(|n| n.get(k)) {
+                if !matches!(v, Value::List(_, l) if l.is_empty()) {
+                    tag.insert(k, v.clone());
+                }
+            }
+        }
+        if tag.get("Type").is_none() {
+            tag.insert("Type", Value::Int(0));
+        }
+        if tag.get("Damage").is_none() {
+            tag.insert("Damage", Value::Int(0));
+        }
         tag.insert("Base", Value::Int(banner.meta as i32));
-        tag.insert("Patterns", Value::List(10, pats(banner).unwrap_or_default()));
         out.nbt = Some(tag);
         return mk("shield_decoration", out);
     }

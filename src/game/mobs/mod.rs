@@ -1033,7 +1033,8 @@ impl Mob {
         let d = self.def();
         packet(13, |w| {
             w.vari64(self.rid as i64).varu64(self.rid).string(&d.id);
-            w.vec3(self.pos).vec3(self.vel).f32(self.pitch).f32(self.yaw).f32(self.head_yaw).f32(self.yaw);
+            let [yaw, head, body] = shulker::sent_yaw(self).unwrap_or([self.yaw, self.head_yaw, self.yaw]);
+            w.vec3(self.pos).vec3(self.vel).f32(self.pitch).f32(yaw).f32(head).f32(body);
             // 体力（クライアントの表示用）と、馬の跳ぶ力（クライアントが跳ぶのを予測する）
             let jump = self.jump_strength > 0.0;
             // バニラの乗れるモブも同じ（BDS 1.26.70.3 12/22: ハッピーガストの AddActor に movement 0.016 ほか。前は体力だけで、
@@ -1290,6 +1291,20 @@ fn fades(mob: &mut Mob, players: &[PlayerView], tick_dist: i32, now: u64, rng: &
 
 fn no_despawn(d: &MobDef) -> bool {
     d.custom.is_none() && NO_DESPAWN.contains(&d.id.as_str())
+}
+
+impl Mobs {
+    /// 糸を踏む、モブと落とし物のほかの物（番号・箱の底の真ん中・次の tick に消えうる物の動き・幅）。redstone の trips
+    pub(crate) fn wire_steppers(&self, d: i32) -> Vec<(u64, [f32; 3], [f32; 3], f32)> {
+        let z = [0.0f32; 3];
+        let mut v = vec![];
+        v.extend(self.arrows.values().filter(|a| a.dim == d).map(|a| (a.rid, a.pos, if a.stuck { z } else { a.vel }, 0.25)));
+        v.extend(self.thrown.values().filter(|a| a.dim == d).map(|a| (a.rid, a.pos, a.vel, 0.25)));
+        v.extend(self.rockets.values().filter(|a| a.dim == d).map(|a| (a.rid, a.pos, z, 0.25)));
+        v.extend(self.tnt.values().filter(|a| a.dim == d).map(|a| (a.rid, a.pos, z, 0.98)));
+        v.extend(self.falling.values().filter(|a| a.dim == d).map(|a| (a.rid, a.pos, a.vel, 0.98)));
+        v
+    }
 }
 
 impl Mobs {
@@ -2026,6 +2041,17 @@ impl Mobs {
     pub(crate) fn restore_one(&mut self, shared: &Shared, def: usize, c: &Compound, p: [f32; 3]) -> u64 {
         let rot = float_list(&c, "Rotation").unwrap_or_default();
         let rid = self.spawn_ex(shared, def, [p[0], p[1], p[2]], rot.first().copied().unwrap_or(0.0), true, None);
+        // 地形生成が構造物と一緒に置いたもの（worldgen の server.rs）: まだ持ち物が無いので、湧いた時と同じ表を振る
+        if c.int("KaroNew") == Some(1) {
+            let d = &tables().defs[def];
+            if let Some(t) = &d.equipment {
+                let ctx = defs::LootCtx { killed_by_player: false, looting: 0, on_fire: false, color: 0, difficulty: shared.body.difficulty(), luck: 0 };
+                let rolled = tables().roll(t, &ctx, &shared.tables, &mut self.rng);
+                if let (false, Some(m)) = (rolled.is_empty(), self.list.get_mut(&rid)) {
+                    gear::on_spawn(m, rolled, &shared.tables, &mut self.rng, defs::regional(shared.body.difficulty()));
+                }
+            }
+        }
         self.reuse_rid = None;
         let m = self.list.get_mut(&rid).unwrap();
         m.bds_extra = bds_extra_of(&c);
@@ -2168,7 +2194,8 @@ impl Mobs {
         m.cure = cure_of(&c);
         vlife::load(m, &c);
         m.raid_id = c.int("KaroRaid").unwrap_or(0).max(0) as u32;
-        m.captain = c.int("KaroCaptain") == Some(1);
+        // IsIllagerCaptain は BDS の記録と、できた時から前哨基地に居る隊長（worldgen の jigsaw.rs）
+        m.captain = c.int("KaroCaptain").or(c.int("IsIllagerCaptain")) == Some(1);
         m.ai.x.rm.patrol = c.int("KaroPatrol") == Some(1);
         m.carried = c.int("KaroCarried").map(|b| b as u32).filter(|b| shared.blocks.by_hash(*b).is_some());
         m.door_break = c.int("KaroBreakDoors").unwrap_or(0).clamp(0, 2) as u8;
@@ -5230,6 +5257,7 @@ pub fn tick(ents: &mut Entities, shared: &Shared, sessions: &mut HashMap<ConnId,
     // 人を接続の番号で 10 組に分け、毎 tick 1 組ずつ試す。1 人が試す間隔と試し方は前（10 tick に 1 回、全員まとめて）と同じ。
     // まとめて試すと、200 人で明るさの計算（1 回 2〜3ms）が重なり、その tick だけ 20〜40ms 跳ねていた。
     // 「24 マス以内に人がいれば湧かない」は、組に関係なく同じ次元の全員で見る。
+    crate::worldgen::server::GEN_RAIDERS.store(shared.body.gamerules.bool("domobspawning"), std::sync::atomic::Ordering::Relaxed);
     if shared.body.gamerules.bool("domobspawning") {
         let group = |d: usize| -> Vec<PlayerView> { by_dim[d].iter().filter(|p| spawn_slot(p.id) == now % 10).cloned().collect() };
         let g = group(0);
@@ -6022,6 +6050,9 @@ pub fn explode(m: &mut Mobs, shared: &Shared, ents: &mut Entities, sessions: &mu
         return;
     }
     let Some(w) = shared.world() else { return };
+    for (&b, &o) in broken.iter().zip(&olds) {
+        crate::game::redstone::trip_cut(shared, dim, b, o, false);
+    }
     let changes: Vec<([i32; 3], u32)> = broken.iter().map(|&b| (b, shared.air)).collect();
     // チェストなども壊れて中身が落ちる（BDS 1.26.70.3: 強さ 2.4 の爆発でチェストは 6 回中 6 回壊れた 12/22。前の KDS は壊さなかった）
     let bes = crate::game::blocks::replaced::with_be(shared, &broken);

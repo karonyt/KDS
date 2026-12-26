@@ -403,7 +403,15 @@ pub struct TEnt {
     villager: bool,
     baby: bool,
     nitwit: bool,
+    /// 前哨基地の略奪者（true = 隊長）。位置は型の角の数そのまま（ブロックの角）を回す
+    guard: Option<bool>,
 }
+
+/// 前哨基地の塔に、できた時から居る略奪者（型の中の位置・隊長か）。統合版の型（structures/pillageroutpost/watchtower.nbt・watchtower_overgrown.nbt）の
+/// data の印 pillager・captain の位置で、Java の型には無い。BDS 1.26.70.3 に作らせた 5 基（向き 3 通り）の 40 体と全部合う（12/26 bp/KaroOp9）:
+/// ブロックの角（+0.5 しない）に向き 0 で立ち、角の柱に当たる分だけ押し出される。8 体とも残り（Persistent）、隊長は 1 体。
+/// domobspawning が false の間にできた基地には居ない（server.rs の install_entities）
+const GUARDS: [([i32; 3], bool); 8] = [([7, 1, 7], false), ([4, 6, 4], false), ([10, 6, 4], false), ([7, 6, 7], false), ([10, 6, 10], false), ([8, 10, 7], false), ([7, 14, 3], false), ([7, 14, 11], true)];
 
 /// Java の id → 統合版の id（置かないものは None）
 fn bedrock_entity(id: &str) -> Option<&'static str> {
@@ -725,14 +733,16 @@ impl Jigsaw {
         // 型のエンティティ。structures.json は NBT を持たないので、子ども（Age）・ニート（VillagerData）は型の名前から
         // （village/*/villagers/baby・nitwit、zombie/villagers/nitwit）。猫・羊の色は finalizeSpawn が選び直すので持たない
         let short = name.rsplit('/').next().unwrap_or("");
+        let guards = if name.ends_with("pillager_outpost/watchtower") { &GUARDS[..] } else { &[] };
         let ents = t
             .entities
             .iter()
             .filter_map(|te| {
                 let bid = bedrock_entity(&te.id)?;
                 let villager = bid.ends_with("villager_v2");
-                Some(TEnt { pos: te.block, exact: te.pos, yaw: te.yaw, id: bid, villager, baby: villager && short == "baby", nitwit: villager && short == "nitwit" })
+                Some(TEnt { pos: te.block, exact: te.pos, yaw: te.yaw, id: bid, villager, baby: villager && short == "baby", nitwit: villager && short == "nitwit", guard: None })
             })
+            .chain(guards.iter().map(|&(pos, captain)| TEnt { pos, exact: pos.map(f64::from), yaw: 0.0, id: "minecraft:pillager", villager: false, baby: false, nitwit: false, guard: Some(captain) }))
             .collect();
         Tpl { size: t.size, t: Some(t), order: plain, ids: all_ids, jigs, ents, name: name.to_string() }
     }
@@ -1411,6 +1421,12 @@ impl JPiece {
         for e in &tpl.ents {
             let bp = add(template::rotate_pos(e.pos, self.rot), self.pos);
             if !chunk.inside(bp[0], bp[1], bp[2]) {
+                continue;
+            }
+            if let Some(captain) = e.guard {
+                use crate::proto::nbt::{Compound, Value};
+                let extra = captain.then(|| Compound::new().with("IsIllagerCaptain", Value::Byte(1)));
+                p.lv.add_entity(Ent { id: e.id, pos: bp.map(|v| v as f32), yaw: 0.0, loot: None, extra });
                 continue;
             }
             let f = e.exact;

@@ -2183,6 +2183,18 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
     }
     // 次の点が高く、すぐ近くなら跳ぶ（Java: 高さの差 > 段差 0.6・横の距離² < max(1, 幅)）。階段の低い側からは、跳ばずに歩いて上がる
     let dy = next[1] - m.pos[1];
+    // 跳んでも届かない高さ（1.25）の点: 落ちる前に探した道が残っている。跳ばずに、今の場所から探し直す（10 tick に 1 回まで）。
+    // BDS 1.26.70.3（12/26 bp/KaroTrS3）: 2 マスの溝へ落ちたスケルトンは底でほとんど跳ばない（宙にいたのは 3%）。前は落ちる前の道の
+    // 2 マス上の点を追って底で跳び続けた（27〜40%。溝から外を撃つ数も 6 対 34）
+    if dy > 1.3 && m.on_ground && !water && !climber && !m.ai.path.is_empty() && !d.flies && !super::slime::is_slime(m) && !super::bp_parts::in_climbable(c.t, c.sh, m.pos) {
+        if m.age >= m.ai.path_at + 10 {
+            m.ai.path.clear();
+            m.ai.path_nocut.clear();
+            m.ai.path_floor.clear();
+            m.ai.path_goal = None;
+        }
+        return;
+    }
     if dy > 0.6 && dx * dx + dz * dz < d.width.max(1.0) && m.on_ground && m.ai.jump_cd == 0 && !m.ai.path.first().is_some_and(|&p| path::by_stairs(c.t, c.sh, p, dx, dz)) {
         m.vel[1] = 0.42;
         m.ai.jump_cd = 10;

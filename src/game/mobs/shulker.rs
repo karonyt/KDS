@@ -13,7 +13,7 @@
 //!   石の箱に 1 マスの穴 40 と縦 2 マスの穴 4 を作って付く面を外すと、20 回のうち行った 8 回はどれも縦 2 マスの穴だった。
 //!   移り先のマス・開く 1 マスとも空気（minecraft:air）だけ。ボタン・感圧板・松明・カーペット・雪・草なども不可（12/18 運営の指示）。
 //!   付ける面が無くなったら、行けるまで毎 tick 試す（4 秒で半分ほどが動いた。前は 20 tick おき）。
-//!   今いる所に留まるのは面があれば良い（開く場所が無くても動かない。BDS で上をガラスにしても留まった）。
+//!   今いる所に留まるのは、面があって開く側がふさがれていない間（can_stay。ガラスなら留まる）。自分のマスに置かれても移る（fills_own）。
 //!   体力が半分を切る傷で 1/4（Java の Shulker.hurt）・付ける面が無くなった時。
 //! - 弾がシュルカーに当たる: 傷 4 と浮遊。開いていればテレポートし、元の所に同じ色のシュルカーが出る（複製）。
 //!   近く（±4.5）のほかのシュルカーの数で出ない割合が決まる（crowded）。BDS で 2 体並べると
@@ -133,10 +133,35 @@ fn room(t: &mut Terrain, sh: &Shared, f: [i32; 3]) -> bool {
     free(t, sh, f)
 }
 
+/// 今いるマスに留まれるか: 付く面があり、開く側（面の反対の 1 マス）が「くっつけるブロック」でふさがれていない。
+/// BDS 1.26.70.3（12/26 bp/KaroShk4 の cube、700 種）: 開く側に置いて移った物は、くっつく物の一覧と同じ（ガラス・階段・水などでは留まる）
 fn can_stay(t: &mut Terrain, sh: &Shared, p: [i32; 3], face: u8) -> bool {
     let d = DIRS[face as usize];
     let r = t.block(sh, [p[0] + d[0], p[1] + d[1], p[2] + d[2]]);
-    attachable(sh, r)
+    attachable(sh, r) && !fills(sh, t.block(sh, [p[0] - d[0], p[1] - d[1], p[2] - d[2]]))
+}
+
+/// 開く側をふさぐブロック。落ちる物（砂など）はその場に残らないので見ない（BDS でも移らなかった）
+fn fills(sh: &Shared, rid: u32) -> bool {
+    attachable(sh, rid) && !falls(crate::game::blocks::state::short(&sh.blocks, rid))
+}
+
+fn falls(n: &str) -> bool {
+    matches!(n, "sand" | "red_sand" | "gravel" | "anvil" | "chipped_anvil" | "damaged_anvil" | "dragon_egg") || n.ends_with("concrete_powder")
+}
+
+/// 自分のマスに置かれると移るブロック（同じ測り）: くっつく物から OWN_STAY を除き、水・溶岩・光る物・TNT を足した物
+fn fills_own(sh: &Shared, rid: u32) -> bool {
+    if rid == sh.air {
+        return false;
+    }
+    let n = crate::game::blocks::state::short(&sh.blocks, rid);
+    matches!(n, "water" | "flowing_water" | "lava" | "flowing_lava" | "beacon" | "glowstone" | "sea_lantern" | "tnt") || (fills(sh, rid) && !own_stay(n))
+}
+
+fn own_stay(n: &str) -> bool {
+    n.ends_with("copper_grate")
+        || matches!(n, "chorus_flower" | "compound_creator" | "farmland" | "grass_path" | "invisible_bedrock" | "lab_table" | "mangrove_roots" | "material_reducer" | "piston" | "sticky_piston")
 }
 
 /// ±8 のどこかへ（Java の teleportSomewhere: 5 回）
@@ -277,9 +302,10 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
             dupes.push((at, mb.pos, mb.variant, mb.color, dim, rid));
             moved = true;
         }
-        // 付ける面が無くなった: ほかの面・無ければテレポート
-        if !moved && !can_stay(t, shared, at, mb.ai.x.shk.face) {
-            if let Some(f) = find_face(t, shared, at) {
+        // 付ける面が無くなった・開く側がふさがれた: ほかの面・無ければテレポート。自分のマスに置かれたら、面があっても移る
+        let own = !moved && fills_own(shared, t.block(shared, at));
+        if !moved && (own || !can_stay(t, shared, at, mb.ai.x.shk.face)) {
+            if let Some(f) = (0..6).find(|&f| !own && can_stay(t, shared, at, f)) {
                 mb.ai.x.shk.face = f;
                 mb.meta_dirty = true;
             } else if age >= mb.ai.x.shk.retry && !teleport(mb, t, shared, &tk, rng, out) {
@@ -327,14 +353,25 @@ pub fn tick(m: &mut Mobs, shared: &Shared, out: &mut Outbox, rng: &mut Rng) {
         }
         let Some(def) = tables().find(ID) else { continue };
         let _dim = crate::game::dim::enter(dim);
+        // 付く面も先に決める: 見せるのは同じ tick の後ろなので、あとで決めると最初の 0.1 秒だけ床（0）と送る。BDS 1.26.70.3 は
+        // 140 体とも最初から天井（1）と送っていた（12/26 bp/KaroDuel2。KDS は 174 体とも 0 → 1）
+        let t = if dim == 0 { &mut m.terrain } else { &mut m.terrain_x[crate::game::dim::idx(dim).max(1) - 1] };
+        let face = find_face(t, shared, at);
         let r = m.spawn(shared, def, c, 0.0, true);
         if let Some(nb) = m.list.get_mut(&r) {
             nb.dim = dim;
             nb.variant = variant;
             nb.color = color;
-            nb.ai.x.shk.at = None;
+            nb.ai.x.shk.at = face.map(|_| at);
+            nb.ai.x.shk.face = face.unwrap_or(0);
         }
     }
+}
+
+/// AddActor に書く向き（体・頭・胴）。シュルカーは向きを持たず、BDS 1.26.70.3 はどの面でも -180・0・0 と送る（12/26 の記録
+/// shk4b・duel2b・dup11b の 5,000 体以上。出た tick だけ 0・0・0）。前は保存の向き（90 など）をそのまま送っていた（#1545）
+pub fn sent_yaw(m: &Mob) -> Option<[f32; 3]> {
+    is(m).then_some([-180.0, 0.0, 0.0])
 }
 
 /// metadata の数と中身（mod.rs の write_meta）

@@ -1043,6 +1043,14 @@ impl Tables {
     /// 12/25 #1640: 前の版の KDS はレシピの出来上がりにこれを付けていなかった。持っている花火（中の情報つき）の上へ新しく作った花火を重ねられず、
     /// クラフトを「違う物の上に置こうとした」で断っていた。その間に作られて残っている品も、ここで本来の形に戻る
     pub fn fill_made(&self, s: &mut Stack, name: &str) {
+        // 12/26 までの KDS が作った旗の盾: 種類（Type）が無く、模様が無いと空の Patterns が付いていた（craft_special.rs）
+        if name == "minecraft:shield" {
+            if let Some(n) = s.nbt.as_mut().filter(|n| n.get("Base").is_some() && n.get("Type").is_none()) {
+                n.0.retain(|(k, v)| k != "Patterns" || !matches!(v, Value::List(_, l) if l.is_empty()));
+                n.insert("Type", Value::Int(0));
+            }
+            return;
+        }
         if !(name.starts_with("minecraft:firework_") || name == "minecraft:banner") {
             return;
         }

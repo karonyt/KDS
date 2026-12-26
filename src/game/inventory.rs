@@ -1314,7 +1314,9 @@ impl PlayerInventory {
                     if st.kind != station::ANVIL {
                         return Err("金床を開いていない".into());
                     }
-                    let name = req.filters.get(*filter as usize).map(|x| x.as_str());
+                    // 名前の欄が来なければ「名前なし」（BDS 1.26.70.3 12/26 bp/KaroUi1: 欄なしでも空の文字でも名前が消えて 1 レベル。材料があっても同じ）。
+                    // 前は欄なしを「名前に触らない」と読み、付けた名前を消して元に戻す要求を「何もしていない」で断っていた
+                    let name = Some(req.filters.get(*filter as usize).map_or("", |x| x.as_str()));
                     let input = self.get(Inv::Ui, ui_slot::ANVIL_INPUT).cloned().ok_or("金床に物が無い")?;
                     let material = self.get(Inv::Ui, ui_slot::ANVIL_MATERIAL).cloned();
                     let (mut out, cost, used) = super::enchant::anvil(t, &input, material.as_ref(), name, creative)?;
@@ -1694,7 +1696,7 @@ impl PlayerInventory {
     }
 
     /// 作業台の特別なレシピ（BDS の multi。どの UUID がどれかは確かめていないので、並べた物で決める）
-    /// - 盾 + 旗 → 旗の色（Base）と模様（Patterns）の付いた盾（模様の付いた盾には付けない）
+    /// - 盾 + 旗 → 旗の色（Base）と模様（Patterns）・種類（Type）の付いた盾（模様の付いた盾には付けない）
     /// - 模様のある旗 + 同じ色の無地の旗 → 模様を写した旗（元の旗は残す）
     fn crafting_multi(&mut self, t: &Tables, changes: &mut Vec<Change>, setc: &SetC<'_>, who: &crate::script::kevents_maps::Who) -> std::result::Result<Stack, String> {
         // 作業台の場所（2×2 は 28〜31、3×3 は 32〜40）。中身の決まりは craft_special.rs（Java と同じ）
@@ -1870,7 +1872,7 @@ impl PlayerInventory {
                         if let Some(k) = st.kev.as_deref_mut() {
                             k.discard();
                         }
-                        eprintln!("持ち物: 要求 {} を断った: {e}（{:?}）", req.id, req.actions);
+                        eprintln!("持ち物: 要求 {} を断った: {e}（{:?}{}）", req.id, req.actions, if req.filters.is_empty() { String::new() } else { format!(" 文字 {:?}", req.filters) });
                         // 番号がずれたまま続けると、何をしても戻される。持ち物を丸ごと送り直してそろえる
                         self.rejected = true;
                         self.changes.remove(&req.id);

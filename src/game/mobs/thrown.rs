@@ -113,6 +113,7 @@ fn byte_angle(a: f32) -> u8 {
     ((a.rem_euclid(360.0)) / 360.0 * 256.0) as i32 as u8
 }
 
+#[derive(Clone)]
 pub struct Thrown {
     pub rid: u64,
     pub kind: Kind,
@@ -711,11 +712,22 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
         }
     }
     for (rid, p, what) in landed {
-        let Some(t) = m.thrown.remove(&rid) else { continue };
+        // 当たりの傷が終わるまで一覧に残す（矢と同じ。前は先に取り除いていて、アドオンの entityHurt から風玉が「もう無い」に見え、
+        // damagingProjectile の getComponent が InvalidEntityError になっていた。12/26 資源2 のブリーズ）
+        let Some(t) = m.thrown.get(&rid).cloned() else { continue };
         let _dim = crate::game::dim::enter(t.dim);
         // karo の projectileHit（before。取消すると何も起きずに消える）と、正式の projectileHitEntity・projectileHitBlock（after）
-        let cancel = script_hit(m, shared, sessions, &t, p, &what);
-        crate::script::events::proj_gone(rid, t.kind.entity());
+        let lent = crate::script::active();
+        if lent {
+            std::mem::swap(m, &mut ents.mobs);
+        }
+        let cancel = script_hit(if lent { &ents.mobs } else { &*m }, shared, sessions, &t, p, &what);
+        if lent {
+            std::mem::swap(m, &mut ents.mobs);
+        }
+        if cancel || !matches!(t.kind, Kind::WindCharge(_)) {
+            m.thrown.remove(&rid);
+        }
         if t.age == 1 {
             // 出た tick に当たった: 当たった粒・音はいま、RemoveActor は次の tick（BDS 1.26.70.3: 1 ブロック先の村人に雪玉 → 粒は出た tick、
             // SetActorData と RemoveActor は次の tick）。同じ tick に AddActor と RemoveActor を送ると、クライアントに投げた物が空中に残った（12/12 資源4）
@@ -723,10 +735,11 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
         } else {
             send_to(out, &t.viewers, &pk::remove_actor(rid as i64));
         }
-        if cancel {
-            continue;
+        if !cancel {
+            land(m, ents, shared, sessions, out, rng, &t, p, what);
         }
-        land(m, ents, shared, sessions, out, rng, &t, p, what);
+        m.thrown.remove(&rid);
+        crate::script::events::proj_gone(rid, t.kind.entity());
     }
     for rid in gone {
         if let Some(t) = m.thrown.remove(&rid) {
@@ -807,6 +820,15 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
         Kind::WindCharge(breeze) => {
             // 当たった相手に 1（ノックバックつき）、そのあと破裂（power 1.2・knockback 1.22 / ブリーズ 3.0・0.6）
             let by = (t.owner != ConnId::MAX).then_some((t.owner, 0));
+            // 傷の間はモブと風玉を ents へ戻す（arrows.rs の lent と同じ。アドオンの entityHurt から読めるように）
+            let lent = crate::script::active();
+            if lent {
+                std::mem::swap(m, &mut ents.mobs);
+            }
+            let mut back = None;
+            {
+            // SAFETY: lent のとき本物は ents.mobs にある。この中で ents には触れない
+            let m: &mut Mobs = if lent { unsafe { &mut *(&mut ents.mobs as *mut Mobs) } } else { &mut *m };
             match what {
                 // ディスペンサーの（持ち主のいない）ウィンドチャージは人を傷つけない（BDS 1.26.66 で確かめた。押すのは破裂で）
                 HitWhat::Player(_) if t.owner_rid == u64::MAX => {}
@@ -830,10 +852,18 @@ fn land(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions: &mut HashM
                         mb.hurt(1.0, &Hit { player: by, fire: false, from: Some([mb.pos[0] - t.vel[0], mb.pos[1], mb.pos[2] - t.vel[2]]), kb: 0.0, cause: "wind_charge" }, out);
                     }
                     if by.is_none() {
-                        super::mobfight::revenge(m, t.owner_rid, r, out, rng);
+                        back = Some(r);
                     }
                 }
                 HitWhat::Block(..) => {}
+            }
+            }
+            if lent {
+                std::mem::swap(m, &mut ents.mobs);
+            }
+            m.thrown.remove(&t.rid);
+            if let Some(r) = back {
+                super::mobfight::revenge(m, t.owner_rid, r, out, rng);
             }
             let (power, kb) = if breeze { (3.0, 0.6) } else { (1.2, 1.22) };
             // ブロックに当たったときは、当たった面から 0.25 離れた所で破裂

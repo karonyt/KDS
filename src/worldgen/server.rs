@@ -194,7 +194,8 @@ pub static FORTRESS_SPOTS: std::sync::LazyLock<Later<[i32; 4]>> = std::sync::Laz
 
 /// このチャンクにある、地形生成が作ったネザー要塞の湧き場所（x, z, 下の y, 上の y）。
 /// 統合版の要塞の湧き（構造物の湧き）は、要塞の部品の箱をチャンクで切った箱ごとに 1 列: x・z は切った箱の真ん中
-/// （(小 + 大) / 2 を 0 の方へ切り捨て）、高さは箱の下から上。12/19 BDS 1.26.70.3 で、資源1 の古い要塞の 6 か所の湧き場所が
+/// （(小 + 大) / 2。合計が奇数なら大きい方。12/26 BDS 1.26.70.3 bp/KaroFo1: 正と負の座標の 47 か所が全部合った。前は 0 の方へ切り捨てで、
+/// 正の座標では 1 マス小さい方へずれていた）、高さは箱の下から上。12/19 BDS 1.26.70.3 で、資源1 の古い要塞の 6 か所の湧き場所が
 /// 19 マスの橋の箱をチャンクで切った真ん中と合った（推測の形。BDS の要塞の部品そのものは読めないので、6 か所で確かめただけ）。
 /// 出典: minecraft.wiki Mob_spawning（Bedrock: "Structure spawn attempts occur at specific relative X and Z coordinates"）・
 /// Nether_Fortress（Bedrock: 湧く所は 4〜11 マスおきの列・"structure spawns occur in the northwest corner of blocks"）
@@ -210,7 +211,7 @@ fn fortress_spots_in_chunk(cx: i32, cz: i32) -> Vec<[i32; 4]> {
             if x0 > x1 || z0 > z1 {
                 continue;
             }
-            let spot = [(x0 + x1) / 2, (z0 + z1) / 2, b.y0, b.y1];
+            let spot = [(x0 + x1 + 1) >> 1, (z0 + z1 + 1) >> 1, b.y0, b.y1];
             if !out.contains(&spot) {
                 out.push(spot);
             }
@@ -916,14 +917,20 @@ fn install_bes(w: &crate::world::source::KwfWorld, g: &Generated, blocks: &crate
     w.set_block_entities(items, blocks, fallback);
 }
 
+/// 前哨基地を作る時に略奪者を居させるか（ゲームルール domobspawning。mobs::tick が毎 tick 入れる）。BDS 1.26.70.3 12/26 bp/KaroOp9: false の間に
+/// できた 7 か所には 1 体も居ない
+pub static GEN_RAIDERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// 構造物のエンティティを、チャンクの 0x32 の記録（BDS の古い形。mobs の load_chunk が読む）にする
 fn install_entities(w: &crate::world::source::KwfWorld, g: &Generated, blocks: &crate::data::Blocks, fallback: u32) {
     use crate::proto::nbt::{Compound, Value};
-    if g.entities.is_empty() {
+    let raiders = GEN_RAIDERS.load(std::sync::atomic::Ordering::Relaxed);
+    let list: Vec<_> = g.entities.iter().filter(|e| raiders || e.id != "minecraft:pillager").collect();
+    if list.is_empty() {
         return;
     }
     let mut wr = crate::proto::io::Writer::new();
-    for e in &g.entities {
+    for e in list {
         let mut c = Compound::new();
         c.insert("identifier", Value::String(e.id.into()));
         c.insert("Pos", Value::List(5, e.pos.iter().map(|&v| Value::Float(v)).collect()));
@@ -932,6 +939,10 @@ fn install_entities(w: &crate::world::source::KwfWorld, g: &Generated, blocks: &
         c.insert("OnGround", Value::Byte(1));
         c.insert("Persistent", Value::Byte(1));
         c.insert("definitions", Value::List(8, vec![Value::String(format!("+{}", e.id))]));
+        // 読む時に、湧いた時と同じ持ち物の表を振る（mobs の load）。前は木の館のヴィンディケーターが斧を持たずに出ていた
+        if matches!(e.id, "minecraft:pillager" | "minecraft:vindicator") {
+            c.insert("KaroNew", Value::Byte(1));
+        }
         if let Some((loot, seed)) = e.loot {
             c.insert("LootTable", Value::String(loot.into()));
             c.insert("LootTableSeed", Value::Int(seed as i32));
