@@ -2608,3 +2608,37 @@ mod push_body {
         assert!(near(r[1][0], 7.0), "向かい合う: {r:?}");
     }
 }
+
+/// 前の版で置いて、つながっていないままの糸の列（attached_bit 0）も、踏めば信号が出て、離れてもつながったまま。/set で切った糸は何も起こさない
+#[test]
+fn old_tripwire_row_wakes_when_stepped() {
+    use super::kind::Trip;
+    let d = data();
+    let mut h = H::new();
+    let row = |i: i32| [10 + i, Y, 0];
+    h.w.m.insert([9, Y, 0], d.stone);
+    h.w.m.insert([15, Y, 0], d.stone);
+    h.w.m.insert(row(0), b("tripwire_hook", &[("direction", V::I(3))]));
+    h.w.m.insert(row(4), b("tripwire_hook", &[("direction", V::I(1))]));
+    for i in 1..4 {
+        h.w.m.insert(row(i), b("trip_wire", &[("suspended_bit", V::B(true))]));
+    }
+    let hook = |h: &mut H, i: i32| match d.t.trip(h.w.get(row(i))) {
+        Some(Trip::Hook { tied, on, .. }) => (tied, on),
+        x => panic!("{x:?}"),
+    };
+    h.run(30);
+    assert_eq!(hook(&mut h, 0), (false, false));
+    let mut cells = super::kind::Set::default();
+    cells.insert(row(2));
+    let now = h.now;
+    assert_eq!(h.e.trips_tick(&d.t, &mut h.w, cells, now), vec![row(2)]);
+    assert_eq!((hook(&mut h, 0), hook(&mut h, 4)), ((true, true), (true, true)));
+    let now = h.now;
+    h.e.trips_tick(&d.t, &mut h.w, Default::default(), now);
+    h.run(24);
+    assert_eq!((hook(&mut h, 0), hook(&mut h, 4)), ((true, false), (true, false)));
+    h.put(row(2), d.air);
+    h.run(30);
+    assert_eq!(hook(&mut h, 0), (true, false));
+}

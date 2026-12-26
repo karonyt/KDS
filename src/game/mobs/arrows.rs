@@ -546,6 +546,9 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
     let mm: &mut Mobs = if lent { unsafe { &mut *(&mut ents.mobs as *mut Mobs) } } else { unsafe { &mut *(m as *mut Mobs) } };
     let Mobs { arrows, terrain, terrain_x, list, .. } = mm;
     for a in arrows.values_mut() {
+        // 前の矢が当たっても傷の処理まで行かなかった（閉じたシュルカー・盾・PvP の無い相手など）時の「誰の・どの矢の傷か」を捨てる。
+        // 残ると、次の別の傷（火・落下・ほかの人の傷）がその矢の傷として entityHurt に出ていた（12/26 Earth の InvalidEntityError）
+        crate::script::events::clear_damager();
         let _dim = crate::game::dim::enter(a.dim);
         let terrain = if a.dim == 0 { &mut *terrain } else { &mut terrain_x[crate::game::dim::idx(a.dim).max(1) - 1] };
         a.age += 1;
@@ -1480,6 +1483,7 @@ pub(super) fn tick_arrows(m: &mut Mobs, ents: &mut Entities, shared: &Shared, se
     if lent {
         std::mem::swap(m, &mut ents.mobs);
     }
+    crate::script::events::clear_damager();
     // ピストンのトライデントの傷（持ち主つき）。モブを ents へ戻し、スクリプトからモブ・トライデント・持ち主が見える形で入れる（lend と同じ）
     if !contacts.is_empty() {
         let lent = crate::script::active();

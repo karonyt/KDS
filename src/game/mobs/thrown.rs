@@ -737,6 +737,7 @@ pub(super) fn tick(m: &mut Mobs, ents: &mut Entities, shared: &Shared, sessions:
         }
         if !cancel {
             land(m, ents, shared, sessions, out, rng, &t, p, what);
+            crate::script::events::clear_damager(); // 傷にならなかった当たりの分を残さない（arrows.rs と同じ）
         }
         m.thrown.remove(&rid);
         crate::script::events::proj_gone(rid, t.kind.entity());
