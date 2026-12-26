@@ -564,6 +564,36 @@ fn register_b<'js>(ctx: &Ctx<'js>, o: &Object<'js>) -> Result<()> {
             .unwrap_or(false)
         })?,
     )?;
+    // karo.mobs.setTarget: モブの狙う人を決める（番号が負なら外す）。モブでない・人がいない・別のディメンションなら false
+    o.set(
+        "mobtarget",
+        Function::new(ctx.clone(), |rid: f64, player: f64| -> bool {
+            with_w(|w| {
+                let r = rid as u64;
+                let to = if player < 0.0 {
+                    None
+                } else {
+                    let Some((cn, _)) = sess_by_rid(w, player as u64) else { return false };
+                    let dim = w.dim_of(Ent::Player(cn));
+                    if w.ents.mobs.list.get(&r).is_none_or(|m| m.dim != dim) {
+                        return false;
+                    }
+                    Some(cn)
+                };
+                let Some(m) = w.ents.mobs.list.get_mut(&r) else { return false };
+                if m.ai.target == to && to.is_some() {
+                    return true;
+                }
+                m.ai.target = to;
+                if let Some(st) = m.bpx.as_mut() {
+                    st.prey = None;
+                }
+                true
+            })
+            .unwrap_or(false)
+        })?,
+    )?;
+
     // 傷を与える（applyDamage）: 量・cause（EntityDamageCause）・相手の Entity.id（無ければ ""）。効いたら true
     o.set(
         "edmg",

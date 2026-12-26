@@ -102,6 +102,7 @@ const JS_PARTS: &[(&str, &str)] = &[
     ("99-karo-view.js", include_str!("js/api/99-karo-view.js")),
     // karo.blocks（ブロックをまとめて置く）
     ("99-karo-blocks.js", include_str!("js/api/99-karo-blocks.js")),
+    ("99-karo-mobs.js", include_str!("js/api/99-karo-mobs.js")),
     ("99-prof.js", include_str!("js/api/99-prof.js")),
     ("99-early.js", include_str!("js/api/99-early.js")),
 ];
