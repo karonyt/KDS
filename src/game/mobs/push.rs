@@ -1,12 +1,16 @@
 //! エンティティの押し合い（人がモブを押す・モブどうし・トロッコ・ボート）。12/12 資源4「エンティティを押せない」。
 //!
 //! BDS 1.26.70.3 で測った（tools/gt-join の pushcap。平らな石の上・牛 0.9 幅・人 0.6 幅）:
-//! - モブどうし: 体の箱（幅の半分の和 + 0.2 の正方形・高さが重なる）に入ると、
+//! - モブどうし: 体の箱（幅の半分の和の正方形・高さが重なる。余白 0.2 は下の「余白」）に入ると、
 //!   d = max(|dx|,|dz|)・d' = √d・f = min(1, 1/d') として、双方の速さに ±(dx,dz)/d' × f × 0.1 を足す
 //!   （Java の pushEntities の 0.05 を両方の tick で 2 回ぶん）。動く前に足し、そのあと地面の摩擦 0.546。
 //!   0.3 ずらした牛 2 頭: 2 tick ごとの位置 −0.0548・−0.2772・−0.5287・−0.6036・−0.626 が BDS と同じ。
 //!   0.92・0.95・1.0 ずらすと 1 回だけ・1.1 では押さない。斜め (0.3, 0.2) は x が 1 次元の 0.3 と同じ・z は 2/3。
 //!   ほぼ同じ所（0.05 以下）・同じ所の 2 頭は押し合わない（√(dx²+dz²) < 0.1 は飛ばす）。
+//! - 余白（12/26・pack-tests の KaroPs2・Ps3・Ps4）: 1 体ずつが自分の届く範囲の相手と 0.05 で押し合う（両方が届けば合わせて 0.1）。
+//!   届く範囲は、定義の format_version が 1.26.40 より前の種類だけ + 0.2（牛・村人・ゴーレム・クリーパー・ロバ）。
+//!   新しい種類（スケルトン・ゾンビ・豚・馬・カメ・クモ）は体の幅だけ。牛とスケルトンのすき間 0.02〜0.17 は牛の分だけ＝半分の強さ。
+//!   12/26 まで全部の種類に + 0.2 を付けていて、溝のスケルトンが押されて外へ出ていた。
 //! - 人がモブを押す: 人の箱（幅 0.6・高さ 1.8）とモブの箱が重なっていれば、モブだけに上と同じ式で 0.1。
 //!   重なりはモブの 1 tick 前の位置で見る（BDS: 動き出したあとは 0.92 離れても押した。止まっている牛は 0.76 で押さない）。
 //!   人は押されない（統合版は人の動きをクライアントが決める。重なった牛から人へは何も送られなかった: MovePlayer・
@@ -48,6 +52,31 @@ pub const NOT_PUSHABLE: &[&str] = &[
     "minecraft:wind_charge_projectile", "minecraft:xp_orb", "minecraft:leash_knot", "minecraft:painting", "minecraft:falling_block", "minecraft:item",
 ];
 
+/// 押す範囲に余白 0.2 の無いバニラの種類（data/vanilla/1.26.66/bp/entities の format_version が 1.26.40 以上）
+pub const NO_SLACK: &[&str] = &[
+    "minecraft:armor_stand", "minecraft:arrow", "minecraft:axolotl", "minecraft:blaze", "minecraft:bogged", "minecraft:breeze",
+    "minecraft:breeze_wind_charge_projectile", "minecraft:camel_husk", "minecraft:cat", "minecraft:cave_spider", "minecraft:chicken",
+    "minecraft:creaking", "minecraft:cushion", "minecraft:dolphin", "minecraft:dragon_fireball", "minecraft:drowned", "minecraft:egg",
+    "minecraft:elder_guardian", "minecraft:ender_dragon", "minecraft:ender_pearl", "minecraft:enderman", "minecraft:endermite",
+    "minecraft:evocation_illager", "minecraft:fireball", "minecraft:fireworks_rocket", "minecraft:fishing_hook", "minecraft:fox", "minecraft:frog",
+    "minecraft:frostbite", "minecraft:guardian", "minecraft:horse", "minecraft:husk", "minecraft:ice_ball", "minecraft:lingering_potion",
+    "minecraft:llama", "minecraft:llama_spit", "minecraft:magma_cube", "minecraft:nautilus", "minecraft:ocelot", "minecraft:panda",
+    "minecraft:parched", "minecraft:phantom", "minecraft:pig", "minecraft:piglin", "minecraft:pillager", "minecraft:player", "minecraft:polar_bear",
+    "minecraft:rabbit", "minecraft:sheep", "minecraft:shulker", "minecraft:shulker_bullet", "minecraft:silverfish", "minecraft:skeleton",
+    "minecraft:skeleton_horse", "minecraft:small_fireball", "minecraft:snow_golem", "minecraft:snowball", "minecraft:spider",
+    "minecraft:splash_potion", "minecraft:stray", "minecraft:strider", "minecraft:sulfur_cube", "minecraft:thrown_trident", "minecraft:trader_llama",
+    "minecraft:turtle", "minecraft:vindicator", "minecraft:wind_charge_projectile", "minecraft:wither", "minecraft:wither_skeleton",
+    "minecraft:wither_skull", "minecraft:wither_skull_dangerous", "minecraft:wolf", "minecraft:xp_bottle", "minecraft:zoglin", "minecraft:zombie",
+    "minecraft:zombie_horse", "minecraft:zombie_nautilus", "minecraft:zombie_pigman", "minecraft:zombie_villager_v2",
+];
+/// 余白のある種類の、押す範囲の余り
+const SLACK: f32 = 0.2;
+
+/// a と b のうち、相手に届いているのは何体か（0〜2）。gap = 真ん中どうしの離れ（軸ごとの大きいほう）・sum = 幅の半分の和
+fn reaching(gap: f32, sum: f32, a_slack: f32, b_slack: f32) -> u8 {
+    (gap < sum + a_slack) as u8 + (gap < sum + b_slack) as u8
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Mob,
@@ -64,6 +93,8 @@ struct Body {
     h: f32,
     kind: Kind,
     pushable: bool,
+    /// 押す範囲の余り（SLACK か 0）
+    slack: f32,
     /// 乗り物: 触れたモブを乗せる席が空いている・モブ: 乗せられる
     takes: bool,
     can_ride: bool,
@@ -143,6 +174,7 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
             kind,
             // 動けないクリーキングは押されない（pushable_by_entity は mobile の組だけ）
             pushable: d.pushable && !driven && !super::heart::still(mb),
+            slack: if d.push_slack { SLACK } else { 0.0 },
             takes: kind == Kind::Cart && super::ride::takes(mb),
             can_ride: kind == Kind::Mob && super::ride::can_be_taken(mb),
         });
@@ -209,7 +241,11 @@ pub(super) fn tick(m: &mut Mobs, sessions: &HashMap<ConnId, Session>, st: &mut P
                         }
                         _ => {
                             let Some(v) = legacy(dx, dz) else { continue };
-                            (K, K, v)
+                            let k = K * 0.5 * reaching(dx.abs().max(dz.abs()), a.hw + b.hw, a.slack, b.slack) as f32;
+                            if k == 0.0 {
+                                continue;
+                            }
+                            (k, k, v)
                         }
                     };
                     count[i] += 1;
@@ -292,3 +328,23 @@ fn stats_on() -> bool {
     *ON.get_or_init(|| std::env::var("KARO_PUSH_STATS").is_ok_and(|v| v != "0"))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BDS 1.26.70.3 で押した・押さなかったすき間（12/26 KaroPs4）
+    #[test]
+    fn reach_by_kind() {
+        let slack = |id: &str| if NO_SLACK.contains(&id) { 0.0 } else { SLACK };
+        let n = |a: &str, b: &str, sum: f32, over: f32| reaching(sum + over, sum, slack(a), slack(b));
+        assert_eq!(n("minecraft:cow", "minecraft:cow", 0.9, 0.17), 2);
+        assert_eq!(n("minecraft:cow", "minecraft:cow", 0.9, 0.21), 0);
+        assert_eq!(n("minecraft:skeleton", "minecraft:skeleton", 0.6, 0.02), 0);
+        assert_eq!(n("minecraft:skeleton", "minecraft:skeleton", 0.6, -0.04), 2);
+        assert_eq!(n("minecraft:cow", "minecraft:skeleton", 0.75, 0.17), 1);
+        assert_eq!(n("minecraft:turtle", "minecraft:turtle", 1.2, 0.02), 0);
+        assert_eq!(n("minecraft:donkey", "minecraft:donkey", 1.4, 0.17), 2);
+        assert_eq!(n("minecraft:horse", "minecraft:horse", 1.4, 0.02), 0);
+    }
+}

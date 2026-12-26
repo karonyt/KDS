@@ -230,6 +230,8 @@ pub struct MobDef {
     pub collide: bool,
     /// 人・モブに押される（push.rs。バニラは push::NOT_PUSHABLE 以外・行動パックは pushable / pushable_by_entity）
     pub pushable: bool,
+    /// 押す範囲に余白 0.2 がある（push.rs。バニラは push::NO_SLACK 以外・行動パックは format_version が 1.26.40 より前）
+    pub push_slack: bool,
     /// 飛ぶ（can_fly か重力なし。道を探さずまっすぐ）
     pub flies: bool,
     pub climbs: bool,
@@ -772,6 +774,7 @@ fn def_of(v: &Value) -> MobDef {
         swim: super::swim::of(&id),
         bpx: None,
         pushable: true,
+        push_slack: true,
         families,
         id,
     };
@@ -781,6 +784,7 @@ fn def_of(v: &Value) -> MobDef {
     nether_end_fixes(&mut d);
     super::newmob::fix_def(&mut d);
     d.pushable = !super::push::NOT_PUSHABLE.contains(&d.id.as_str());
+    d.push_slack = !super::push::NO_SLACK.contains(&d.id.as_str());
     d
 }
 

@@ -564,7 +564,10 @@ fn hurts(k: Kind) -> bool {
         Kind::Lava => !g.lava && !opts().is_some_and(|o| o.lava),
         Kind::Fire(n) => !g.fire && !(g.soul_fire && n > 1.5),
         Kind::Campfire(_) => !g.fireproof,
-        Kind::SweetBerry(_) => !BERRY_OK.with(|b| b.get()),
+        // 育ち具合 0（苗）は傷つけないので、草と同じに通る（BDS 1.26.70.3 12/26 bp/KaroTrS7・KaroBer1: 底が茂みの溝に置いたスケルトンは、
+        // 苗のマスへだけ歩いた。ゾンビ・村人も苗だけは渡る。
+        // 牛・豚は苗も避ける〔prickly〕。前は誰もが苗も避けて、落ちた所から動かなかった）
+        Kind::SweetBerry(g) => g > 0 && !BERRY_OK.with(|b| b.get()),
         Kind::Cactus => true,
         _ => false,
     }

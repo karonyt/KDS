@@ -952,6 +952,7 @@ pub fn build(e: &EntityDef, idx: u32, groups: &[u16]) -> MobDef {
         families,
         bpx: Some(Box::new(bx)),
         pushable: c.pushable.unwrap_or(false) || c.pushable_by_entity == Some(true),
+        push_slack: e.push_slack,
     }
 }
 

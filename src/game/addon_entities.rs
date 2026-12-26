@@ -228,6 +228,8 @@ pub struct EntityDef {
     pub events: HashMap<String, Ev>,
     /// description の animations・scripts（行動パックのアニメーションとアニメーションコントローラー。bp/anim.rs）
     pub anims: super::bp::anim::Refs,
+    /// 押し合いの範囲に余白がある（format_version が 1.26.40 より前。mobs/push.rs）
+    pub push_slack: bool,
 }
 
 impl EntityDef {
@@ -637,6 +639,7 @@ pub fn parse_entity(j: &J) -> Option<EntityDef> {
         category: d["spawn_category"].as_str().unwrap_or("").to_string(),
         base,
         anims: super::bp::anim::Refs::parse(d),
+        push_slack: super::addon::version_num(&j["format_version"]) < super::addon::ver(1, 26, 40),
         props,
         groups,
         events,

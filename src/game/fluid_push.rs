@@ -197,6 +197,31 @@ fn lava_as_water(sh: &Shared) -> &'static crate::game::redstone::kind::Map<u32, 
     })
 }
 
+/// 落ちている物の push。深さは、体の上の端のマスの上にも水が続いていれば、その水面まで数える。
+/// push は体の箱が掛かるマスしか見ないので、体（高さ 0.25）がマスの上の端のすぐ下にちょうど収まると深さが 0.25〜0.264 になり、
+/// 浅い所（FLOAT_DEPTH）と見て重力で落としていた ＝ 深い水で、マスの境目ごとに押し戻されて浮き上がれなかった
+/// （BDS 1.26.70.3 12/26 KaroIt5: 深さ 4 の水の底に出した物は、水面まで浮いて隣の水へ出る）
+pub fn push_item(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32; 3], half: f32, bottom: f32, h: f32) -> (f32, [f32; 3]) {
+    let (depth, f) = push(sh, get, center, half, bottom, h);
+    if depth <= 0.0 || depth > FLOAT_DEPTH {
+        return (depth, f);
+    }
+    // 上の端のマスが水面でない（面が 1.0 ＝ 上も水）ときだけ、1 つ上の水面までにする
+    let e = 0.001;
+    let y = (bottom + h - e).floor() as i32;
+    let mut deep = depth;
+    for x in (center[0] - half + e).floor() as i32..=(center[0] + half - e).floor() as i32 {
+        for z in (center[2] - half + e).floor() as i32..=(center[2] + half - e).floor() as i32 {
+            if surface(sh, get, [x, y, z]) == Some(1.0) {
+                if let Some(t) = surface(sh, get, [x, y + 1, z]) {
+                    deep = deep.max((y + 1) as f32 + t - bottom);
+                }
+            }
+        }
+    }
+    (deep, f)
+}
+
 /// 溶岩に入っている深さ（溶岩の面 − 体の下端。入っていなければ 0）。引数は push と同じ
 pub fn lava_depth(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32; 3], half: f32, bottom: f32, h: f32) -> f32 {
     let e = 0.001;
@@ -209,6 +234,12 @@ pub fn lava_depth(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f
             for y in y0..=y1 {
                 if let Some(top) = lava_surface(sh, get, [x, y, z]) {
                     depth = depth.max(y as f32 + top - bottom);
+                    // 上にも溶岩が続いていれば、その面まで（push_item と同じ）
+                    if y == y1 && top == 1.0 {
+                        if let Some(t) = lava_surface(sh, get, [x, y + 1, z]) {
+                            depth = depth.max((y + 1) as f32 + t - bottom);
+                        }
+                    }
                 }
             }
         }
@@ -342,6 +373,58 @@ pub fn box_hits(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32
         }
     }
     false
+}
+
+/// 横へ d だけ動く体の箱が壁に当たるとき、壁に付いた体の真ん中（axis は 0 か 2）。当たらなければ None。もう重なっている箱は見ない。
+/// 位置は壁の面から出す（動く前の位置に足すと、遠い座標では 0.0002 ほどずれる。石臼に付いた物の真ん中はちょうどマスの境目で、
+/// ずれると足元の摩擦が隣のブロックになる。#1651）
+#[allow(clippy::too_many_arguments)]
+pub fn clip_side(sh: &Shared, get: &mut impl FnMut([i32; 3]) -> u32, center: [f32; 3], half: f32, bottom: f32, h: f32, axis: usize, d: f32) -> Option<f32> {
+    if d == 0.0 {
+        return None;
+    }
+    let e = 0.001;
+    let (lo, hi) = ([center[0] - half, bottom, center[2] - half], [center[0] + half, bottom + h, center[2] + half]);
+    // 動く道すじ全部のマス
+    let (mut from, mut to) = (lo.map(|v| v + e), hi.map(|v| v - e));
+    from[axis] = from[axis].min(from[axis] + d);
+    to[axis] = to[axis].max(to[axis] + d);
+    let mut hit: Option<f32> = None;
+    for x in from[0].floor() as i32..=to[0].floor() as i32 {
+        for y in from[1].floor() as i32..=to[1].floor() as i32 {
+            for z in from[2].floor() as i32..=to[2].floor() as i32 {
+                let r = get([x, y, z]);
+                if r == sh.air {
+                    continue;
+                }
+                for b in super::mobs::physics::shape_with(sh, get, [x, y, z], r) {
+                    let (bl, bh) = ([x as f32 + b[0], y as f32 + b[1], z as f32 + b[2]], [x as f32 + b[3], y as f32 + b[4], z as f32 + b[5]]);
+                    if (0..3).any(|i| i != axis && !(lo[i] + e < bh[i] && hi[i] - e > bl[i])) {
+                        continue;
+                    }
+                    if let Some(c) = clip_1d(center[axis], half, bl[axis], bh[axis], d) {
+                        hit = Some(match hit {
+                            Some(o) if d > 0.0 => o.min(c),
+                            Some(o) => o.max(c),
+                            None => c,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    hit
+}
+
+/// 1 つの軸で、真ん中 c・半分の幅 half の体が d 動くと箱 bl〜bh に当たるなら、付いたときの真ん中（0.001 までの重なりは触れているだけと見る）
+fn clip_1d(c: f32, half: f32, bl: f32, bh: f32, d: f32) -> Option<f32> {
+    if d > 0.0 && bl >= c + half - 0.001 && c + half + d > bl {
+        Some(bl - half)
+    } else if d < 0.0 && bh <= c - half + 0.001 && c - half + d < bh {
+        Some(bh + half)
+    } else {
+        None
+    }
 }
 
 /// 落ちている物・経験値の玉・TNT がクモの巣・粉雪に入っているときの、動く量の倍（横, 縦）。動いたあと速さは 0 に戻す。
@@ -481,5 +564,23 @@ mod tests {
         let mut v = [0.0; 3];
         item_in_water(&mut v, 0.3, [0.0; 3]);
         assert!((v[1] - ITEM_BUOY).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::clip_1d;
+
+    /// ホッパーのくぼみの壁（4.875）に、幅 0.25 の物は 4.750 で付く（BDS 1.26.70.3 12/26 KaroIt3）
+    #[test]
+    fn stops_flush() {
+        let at = |c: f32, d: f32| clip_1d(c, 0.125, 4.875, 5.0, d);
+        assert_eq!(at(4.708, 0.2), Some(4.75));
+        assert_eq!(at(4.75, 0.2), Some(4.75));
+        assert_eq!(at(4.3, 0.2), None);
+        assert_eq!(at(5.2, -0.2), Some(5.125));
+        assert_eq!(at(4.75, -0.1), None);
+        // #1651: 遠い座標の石臼（-3217 + 0.125）に付くと、真ん中はちょうど青氷のマスの端
+        assert_eq!(clip_1d(-3217.1003, 0.125, -3216.875, -3216.125, 0.2), Some(-3217.0));
     }
 }

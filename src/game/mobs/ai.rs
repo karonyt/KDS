@@ -2044,7 +2044,14 @@ pub fn steer(m: &mut Mob, c: &mut Ctx, water: bool) {
     let climber = d.brain == Brain::Spider && m.ai.target.is_none() && !((m.pos[0] - goal[0]).abs() < reach && (m.pos[2] - goal[2]).abs() < reach && (m.pos[1] - goal[1]).abs() < 1.0);
     // 道の次の点（1 tick に 1 つまで進める）
     if let (Some(&w), Some(wp)) = (m.ai.path.first(), next_point(&m.ai, wide)) {
-        let at = (m.pos[0] - wp[0]).abs() < reach && (m.pos[2] - wp[2]).abs() < reach && (m.pos[1] - wp[1]).abs() < 1.0;
+        let mut at = (m.pos[0] - wp[0]).abs() < reach && (m.pos[2] - wp[2]).abs() < reach && (m.pos[1] - wp[1]).abs() < 1.0;
+        // 歩き回りの最後の点は、手前 0.6（横のまっすぐの距離）で着いたと見て歩くのをやめる。見るのは 2 tick に 1 回で、やめるのは次の tick なので、
+        // 0.57 で見ると止まる所が合う（BDS 1.26.70.3 12/26 bp/KaroWy1: 長さ 3 の箱のスケルトン・ゾンビ・村人・牛は、床では真ん中の 0.43〜0.56 手前で
+        // 力を抜いて滑り、苗の茂みでは 0.56〜0.58 手前で止まった。前は 0.45 まで寄り、溝の底では仲間を外の見える列まで押していた）。
+        // 幅が 1 マスより広いモブ・歩き回りでない行き先（仕事場・追いかける相手など）は測っていないので前のまま
+        if !at && wide == 1 && basic_move(d) && m.ai.path.len() == 1 && m.ai.target.is_none() && m.ai.stroll_goal == Some(goal) && (m.age + m.rid) % 2 == 0 {
+            at = hdist2(m.pos, wp) < 0.57 * 0.57 && (m.pos[1] - wp[1]).abs() < 1.0;
+        }
         let nocut = m.ai.path_nocut.len() == m.ai.path.len() && m.ai.path_nocut[0];
         let cut = !nocut && m.ai.path.len() >= 2 && target_next_in_direction(m.pos, w, m.ai.path[1], wide);
         if at || cut {

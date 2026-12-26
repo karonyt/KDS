@@ -311,7 +311,7 @@ impl Entities {
                 // 2 層目の水（ボタンなどに水を含ませた水源）も水として見る（fluid_push::merge）
                 let mut get = |q: [i32; 3]| super::fluid_push::merge(shared, w.layers_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or((shared.air, shared.air)));
                 super::fluid_push::touching(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF)
-                    .then(|| super::fluid_push::push(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF))
+                    .then(|| super::fluid_push::push_item(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF))
             });
             // ブロックに埋まった物・階段と醸造台のマスに入った物を外へ出す（dig_out）。
             // 前は埋まったまま止まり、満タンの巣をディスペンサーで刈ったハニカムが巣の中に残っていた（12/14 運営報告）
@@ -400,21 +400,6 @@ impl Entities {
                         e.vel[i] = 0.0;
                     }
                 }
-                // 横の当たり判定（壁を抜けない。前は見ておらず、水路の終わりの壁を抜けていた）
-                if let Some(w) = world {
-                    let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
-                    let bottom = e.pos[1] - ITEM_HALF;
-                    // もう埋まっている物（ピストンなど）は止めない
-                    let stuck = super::fluid_push::box_hits(shared, &mut get, e.pos, ITEM_HALF, bottom, 2.0 * ITEM_HALF);
-                    if !stuck && super::fluid_push::box_hits(shared, &mut get, [np[0], e.pos[1], e.pos[2]], ITEM_HALF, bottom, 2.0 * ITEM_HALF) {
-                        np[0] = e.pos[0];
-                        e.vel[0] = 0.0;
-                    }
-                    if !stuck && super::fluid_push::box_hits(shared, &mut get, [np[0], e.pos[1], np[2]], ITEM_HALF, bottom, 2.0 * ITEM_HALF) {
-                        np[2] = e.pos[2];
-                        e.vel[2] = 0.0;
-                    }
-                }
                 // 上の当たり判定（頭の上のブロックの箱の下面で止める）。12/19 #1588: 前は上へは見ておらず、上向きの速さ（壊した
                 // ブロックの落とし物・下向きのドロッパー・ディスペンサーは上へ 0.2）で天井や出したドロッパーの中へ入り、埋まった物の
                 // 押し出し（周りが丸ごとのブロックなら上）で石の柱を地上まで上っていた（Earth: 天井のシュルカーボックスを壊すと
@@ -425,7 +410,7 @@ impl Entities {
                         let stuck = super::fluid_push::box_hits(shared, &mut get, e.pos, ITEM_HALF, e.pos[1] - ITEM_HALF, 2.0 * ITEM_HALF);
                         if !stuck {
                             let e2 = 0.001;
-                            let (lo, hi) = ([np[0] - ITEM_HALF + e2, np[2] - ITEM_HALF + e2], [np[0] + ITEM_HALF - e2, np[2] + ITEM_HALF - e2]);
+                            let (lo, hi) = ([e.pos[0] - ITEM_HALF + e2, e.pos[2] - ITEM_HALF + e2], [e.pos[0] + ITEM_HALF - e2, e.pos[2] + ITEM_HALF - e2]);
                             let (top, old_top) = (np[1] + ITEM_HALF, e.pos[1] + ITEM_HALF);
                             let mut ceil: Option<f32> = None;
                             for by in (old_top.floor() as i32)..=(top.floor() as i32) {
@@ -458,7 +443,7 @@ impl Entities {
                     // 物の足元の四角（±ITEM_HALF）に掛かる箱だけを見る。前は真ん中の列のブロックの一番高い箱を見ていて、
                     // フェンスの柱の横（柱に当たっていない所）で 1.5 の高さの空中に止まり、柱に半分掛かった物は柱を抜けていた（12/14）
                     let e2 = 0.001;
-                    let (lo, hi) = ([np[0] - ITEM_HALF + e2, np[2] - ITEM_HALF + e2], [np[0] + ITEM_HALF - e2, np[2] + ITEM_HALF - e2]);
+                    let (lo, hi) = ([e.pos[0] - ITEM_HALF + e2, e.pos[2] - ITEM_HALF + e2], [e.pos[0] + ITEM_HALF - e2, e.pos[2] + ITEM_HALF - e2]);
                     let (bot, old_bot) = (np[1] - ITEM_HALF, e.pos[1] - ITEM_HALF);
                     let mut land: Option<f32> = None;
                     // 前の底のマスから今の底の 1 つ下まで見る。速く落ちると 1 tick で薄い箱（雪 1 層・カーペット・感圧板・コンポスターの底）の
@@ -494,13 +479,32 @@ impl Entities {
                         np[1] = top + ITEM_HALF;
                         // スライム・ベッドの上では跳ねる（BDS 1.26.70.3 で毎 tick の位置を測った 12/22）
                         let back = if e.vel[1] < -0.15 {
-                            let under = [np[0].floor() as i32, (top - 0.05).floor() as i32, np[2].floor() as i32];
+                            let under = [e.pos[0].floor() as i32, (top - 0.05).floor() as i32, e.pos[2].floor() as i32];
                             super::mobs::land_block(shared, w.block_at(under, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air)).1
                         } else {
                             0.0
                         };
                         e.vel[1] = -e.vel[1] * back;
                         e.on_ground = back == 0.0;
+                    }
+                }
+                // 横の当たり判定。本家は 縦 → x → z の順に動かし、壁にぴったり付くまで進む（BDS 1.26.70.3 12/26 pack-tests の KaroIt3:
+                // 満杯のホッパーの上を流れる物は、縁に乗ったまま くぼみを越える。くぼみの壁では 4.750 で止まる）。
+                // 前は横を先に動かし、当たる tick の動きを丸ごと捨てていた（くぼみに落ち、壁の 0.02〜0.22 手前で止まった）
+                if let Some(w) = world {
+                    let mut get = |q: [i32; 3]| w.block_at(q, &shared.blocks, shared.air, shared.fallback_block).unwrap_or(shared.air);
+                    let bottom = np[1] - ITEM_HALF;
+                    // もう埋まっている物（ピストンなど）は止めない
+                    if !super::fluid_push::box_hits(shared, &mut get, [e.pos[0], np[1], e.pos[2]], ITEM_HALF, bottom, 2.0 * ITEM_HALF) {
+                        let mut at = [e.pos[0], np[1], e.pos[2]];
+                        for i in [0, 2] {
+                            let d = np[i] - e.pos[i];
+                            if let Some(c) = super::fluid_push::clip_side(shared, &mut get, at, ITEM_HALF, bottom, 2.0 * ITEM_HALF, i, d) {
+                                np[i] = c;
+                                e.vel[i] = 0.0;
+                            }
+                            at[i] = np[i];
+                        }
                     }
                 }
                 // 奈落（下限の 16 マス下より下）では消える
